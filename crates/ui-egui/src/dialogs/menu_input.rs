@@ -11,6 +11,8 @@ pub enum MenuInput {
         doc: u64,
         page: figcraft_doc::NodeId,
         ids: Vec<figcraft_doc::NodeId>,
+        // A document edit can reuse an ID after undo. Keep the original snapshot alive.
+        snapshot: std::sync::Arc<figcraft_doc::Document>,
     },
     /// The frame Motion keys the selected frame's layers towards (`motion.fromStates`).
     MotionFromStates,
@@ -76,8 +78,8 @@ fn states_keyed(app: &mut FigApp, out: &serde_json::Value) {
 /// command so the same validation and undo behaviour apply as for programmatic callers.
 pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
     let Some(mut input) = app.ui.menu_input.take() else { return };
-    if let MenuInput::MoveToPage { doc, page, .. } = &input
-        && !app.session.ds().is_ok_and(|ds| ds.uid == *doc && ds.page == *page)
+    if let MenuInput::MoveToPage { doc, page, snapshot, .. } = &input
+        && !app.session.ds().is_ok_and(|ds| ds.uid == *doc && ds.page == *page && std::sync::Arc::ptr_eq(&ds.doc, snapshot))
     {
         return;
     }

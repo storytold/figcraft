@@ -423,6 +423,28 @@ fn the_context_menu_moves_selected_layers_to_another_page() {
         assert_eq!(doc.node(layer).unwrap().parent, Some(destination));
     }
     assert_eq!(doc.node(c).unwrap().parent, Some(source));
+    assert_eq!(u.app.session.selection(), vec![c], "the unrelated selection is preserved");
+}
+
+#[test]
+fn move_to_page_does_not_move_a_replacement_layer_after_undo() {
+    let mut s = Session::new();
+    let source = s.page().unwrap();
+    let destination = id(&s.execute("page.add", &json!({})).unwrap());
+    s.execute("page.select", &json!({"id": source})).unwrap();
+    let original = id(&s.execute("frame.create", &json!({"width": 100, "height": 60})).unwrap());
+    s.set_selection(vec![original]);
+    let mut u = Ui::new(s);
+    crate::menus::invoke(&mut u.app, "object.moveToPage");
+    assert!(matches!(&u.app.ui.menu_input, Some(crate::dialogs::MenuInput::MoveToPage { .. })));
+    assert!(u.app.session.undo().unwrap());
+    let replacement = id(&u.app.session.execute("frame.create", &json!({"width": 50, "height": 30})).unwrap());
+    assert_eq!(replacement, original, "undo allowed the ID to be reused");
+    u.frame(vec![]);
+    assert!(u.app.ui.menu_input.is_none(), "the stale picker closes");
+    let doc = u.app.session.doc().unwrap();
+    assert_eq!(doc.page_of(replacement), Some(source));
+    assert_ne!(doc.page_of(replacement), Some(destination));
 }
 
 #[test]

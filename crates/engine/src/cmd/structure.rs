@@ -1109,9 +1109,12 @@ fn move_to_page(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("object.moveToPage", "a divider holds no layers"));
     }
     for i in z_sorted(doc, &roots(doc, &ids)) {
-        doc.reparent(i, page, None)?;
+        if doc.page_of(i) != Some(page) {
+            doc.reparent(i, page, None)?;
+        }
     }
-    s.set_selection(vec![]);
+    // Keep unrelated selected layers on the current page; moved layers are no longer selectable here.
+    s.set_selection(s.selection());
     ok()
 }
 

@@ -35,7 +35,7 @@ fn preference_actions_open_preferences_without_changing_values() {
 fn menu_entries_collect_required_arguments_before_running() {
     let mut ui = Ui::new(Session::new());
     let ds = ui.app.session.ds().unwrap();
-    let move_to_page = MenuInput::MoveToPage { doc: ds.uid, page: ds.page, ids: ui.app.session.selection() };
+    let move_to_page = MenuInput::MoveToPage { doc: ds.uid, page: ds.page, ids: ui.app.session.selection(), snapshot: ds.doc.clone() };
     for (id, expected) in [
         ("text.link", MenuInput::Link(String::new())),
         ("vector.offset", MenuInput::Offset(0.0)),
