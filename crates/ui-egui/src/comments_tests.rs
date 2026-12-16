@@ -382,7 +382,8 @@ fn a_thread_dropped_at_the_canvas_bottom_moves_with_its_header_from_where_it_sho
     click_pin(&mut u, 100.0, 100.0);
     let beside = popover(&u);
     let grip = beside.min + vec2(60.0, 20.0);
-    drag(&mut u, grip, pos2(grip.x, u.size.y - 2.0));
+    let bottom = pos2(grip.x, u.size.y - 2.0);
+    drag(&mut u, grip, bottom);
     let low = popover(&u);
     assert!(low.min.y > beside.min.y && low.max.y <= u.app.canvas.rect.max.y + 1.0, "it stays whole on the canvas: {low:?}");
     // A short drag up from its header, as it shows, moves it that far.
