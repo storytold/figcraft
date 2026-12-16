@@ -1574,22 +1574,32 @@ mod tests {
         u.ctx.data(|d| d.get_temp::<std::sync::Arc<super::Listing>>(egui::Id::unique("asset_listing"))).expect("a cached listing").key.1
     }
 
-    /// Two open files with equal revisions, search and libraries whose components share a node id:
-    /// each file in front lists, draws and places its own component in the first frame after the
-    /// switch.
+    /// Two saved files open with equal revisions, search and libraries whose components share a
+    /// node id: each file in front lists, draws and places its own component in the first frame
+    /// after the switch.
     #[test]
     fn switching_files_shows_and_places_the_front_files_components() {
+        let dir = std::env::temp_dir().join(format!("figcraft-asset-tab-switch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ids = Vec::new();
         let mut s = Session::new();
-        let first = component(&mut s, "First button", "");
-        ok(&mut s, "file.new", json!({}));
-        let second = component(&mut s, "Second button", "");
-        assert_eq!(first, second, "the files reuse a node id");
-        let id = figcraft_doc::NodeId(first.as_u64().unwrap());
+        for (file, name) in [("first.figcraft", "First button"), ("second.figcraft", "Second button")] {
+            let path = dir.join(file).to_string_lossy().into_owned();
+            let mut f = Session::new();
+            ids.push(component(&mut f, name, ""));
+            ok(&mut f, "file.saveAs", json!({"path": path}));
+            ok(&mut s, "file.open", json!({"path": path}));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(ids[0], ids[1], "the files reuse a node id");
+        let id = figcraft_doc::NodeId(ids[0].as_u64().unwrap());
+        let tab = |s: &Session, file: &str| s.docs.iter().position(|d| d.path.as_deref().is_some_and(|p| p.ends_with(file))).expect(file);
         let mut u = Ui::new(s);
         u.app.ui.left_tab = crate::LeftTab::Assets;
         u.frame(vec![]);
         let mut last_thumb = local_thumb(&u, id);
-        for (index, shown, other) in [(0, "First button", "Second button"), (1, "Second button", "First button")] {
+        for (file, shown, other) in [("first.figcraft", "First button", "Second button"), ("second.figcraft", "Second button", "First button")] {
+            let index = tab(&u.app.session, file);
             // Opening and editing bump revisions differently: give the incoming file the revision
             // the outgoing listing was built for, so only the file tells the two apart.
             let revision = listed_revision(&u);
@@ -1606,10 +1616,16 @@ mod tests {
             assert!(thumb.is_some() && thumb != last_thumb, "{shown} draws its own thumbnail");
             last_thumb = thumb;
             // The thumbnail, above the name.
+            let before = u.app.session.ds().unwrap().doc.clone();
             click(&mut u, tile - egui::vec2(0.0, 30.0));
             let ds = u.app.session.ds().unwrap();
-            let placed = ds.selection.first().and_then(|i| ds.doc.node(*i)).map(|n| n.name.clone());
-            assert_eq!(placed.as_deref(), Some(shown), "placing from the panel inserts the front file's component");
+            let placed = ds.selection.first().copied().filter(|i| before.node(*i).is_none()).expect("the click inserts a new layer and selects it");
+            let main = match ds.doc.node(placed).map(|n| &n.kind) {
+                Some(figcraft_doc::NodeKind::Instance { component, .. }) => *component,
+                kind => panic!("the click inserts an instance, not {kind:?}"),
+            };
+            assert_eq!(main, id);
+            assert_eq!(ds.doc.node(main).map(|n| n.name.as_str()), Some(shown), "the instance is of the front file's component");
             // The listing catches up with the placement before the next switch.
             u.frame(vec![]);
         }
