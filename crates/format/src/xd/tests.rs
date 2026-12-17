@@ -336,3 +336,16 @@ fn a_skipped_twin_past_the_limit_still_leaves_text_unlinked() {
     assert_eq!(named(&doc, "Title").styles.text, None, "the skipped twin makes the match ambiguous");
     assert_eq!(named(&doc, "Text").styles.text.as_deref(), Some("xd-text-1"), "unique matches still link");
 }
+
+#[test]
+fn a_member_with_too_many_json_values_is_refused() {
+    let dense = format!("[{}0]", "0,".repeat(super::MAX_JSON_VALUES));
+    let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    z.start_file("mimetype", SimpleFileOptions::default()).unwrap();
+    z.write_all(b"application/vnd.adobe.sparkler.project+dcxucf").unwrap();
+    z.start_file("manifest", SimpleFileOptions::default()).unwrap();
+    z.write_all(dense.as_bytes()).unwrap();
+    let bytes = z.finish().unwrap().into_inner();
+    let err = import(&bytes, "dense.xd").unwrap_err().to_string();
+    assert!(err.contains("value budget"), "{err}");
+}
