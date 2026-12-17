@@ -3608,8 +3608,12 @@ turned off 0°.
   layers in it (the frame not selected) starts a marquee, as on the canvas; an empty frame
   is picked and dragged. Locked layers (selectable with `select.set`) get no handles and stay put
   when the rest of the selection is dragged. `select.all` / `select.inverse` skip hidden and locked
-  layers. `select.matching` (Alt+Cmd/Ctrl+A) selects every layer on the page with the name and
-  type of the first selected layer. `select.matchingVariants` (Q in design files; a board's Q is
+  layers. `select.matching` (Alt+Cmd/Ctrl+A) selects the layer at the place of the first selected
+  layer in each top-level layer of its section (of its component set for a layer in a variant, of
+  the page outside sections): the same name and type under ancestors of the same names, as deep
+  down, whatever the top-level layers are called; among same-named siblings, the one at the same
+  place in the layer order. A selected top-level layer selects the top-level layers of its name
+  and type beside it. `select.matchingVariants` (Q in design files; a board's Q is
   the sticky tool) selects each selected layer inside a variant (a main component made inside a
   variant included) and its match in every other variant of its set, so one edit reaches them all:
   the layer of the same type at the same name path, or for a text layer still named by its

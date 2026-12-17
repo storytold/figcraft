@@ -295,16 +295,16 @@ fn select_matching_leaves_out_a_layer_of_another_kind_under_the_same_name() {
 }
 
 #[test]
-fn select_matching_stays_page_wide_and_q_wants_a_layer_inside_a_variant() {
+fn select_matching_pairs_the_label_of_each_variant_and_q_wants_a_layer_inside_a_variant() {
     let mut s = Session::new();
     let [small, large, _] = set(&mut s);
     let loose = idv(&ex(&mut s, "text.create", json!({"text": "x", "x": 0, "y": 400, "props": {"name": "Label"}})));
-    let label_l = layer(&s, large, "Label");
-    // Select matching layers, from inside a variant or not: every layer of the name and type on the page.
-    for from in [label_l, loose] {
-        let sel = select_matching(&mut s, &[from]);
-        assert!(sel.contains(&loose) && sel.contains(&label_l) && sel.contains(&layer(&s, small, "Label")), "{sel:?}");
-    }
+    let (label_s, label_l) = (layer(&s, small, "Label"), layer(&s, large, "Label"));
+    // Select matching layers: the Label of each variant, whatever the variant is called; the loose
+    // Label sits elsewhere and matches only top-level Labels.
+    let sel = select_matching(&mut s, &[label_l]);
+    assert!(sel.contains(&label_s) && sel.contains(&label_l) && !sel.contains(&loose), "{sel:?}");
+    assert_eq!(select_matching(&mut s, &[loose]), [loose]);
     // Q: a variant itself, or a layer outside variants, is no layer inside a variant.
     for from in [small, loose] {
         ex(&mut s, "select.set", json!({"ids": [from]}));

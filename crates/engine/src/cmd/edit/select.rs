@@ -124,12 +124,42 @@ pub(super) fn select_sibling(s: &mut Session, dir: i64) -> Result<Value> {
     Ok(json!({"selection": [id]}))
 }
 
-/// What `select.matching` selects: every layer on `page` with the name and type of the first of
-/// `sel`. The canvas previews the same set before the command runs.
+/// What `select.matching` selects: the layer at the place of the first of `sel` in every top-level
+/// layer beside its own (in its section, its variant set, or loose on `page`). That is the layer of
+/// the same name and type under ancestors of the same names, as deep down; top-level names may
+/// differ, and among same-named siblings it is the one at the same place in the layer order. A
+/// top-level layer matches the top-level layers of its name and type beside it. The canvas
+/// previews the same set before the command runs.
 pub fn matching_layers(doc: &Document, page: NodeId, sel: &[NodeId]) -> Vec<NodeId> {
-    let Some(first) = sel.first().and_then(|i| doc.node(*i)) else { return Vec::new() };
-    let ty = first.kind.type_name();
-    doc.subtree(page).into_iter().filter(|i| doc.node(*i).is_some_and(|n| n.name == first.name && n.kind.type_name() == ty)).collect()
+    let Some(&first) = sel.first() else { return Vec::new() };
+    // The chain from the top-level layer down to `first`, and what holds that top-level layer.
+    let mut path = vec![first];
+    let scope = loop {
+        let Some(p) = path.last().and_then(|i| doc.node(*i)).and_then(|n| n.parent).and_then(|p| doc.node(p)) else { return Vec::new() };
+        if p.id == page || matches!(p.kind, figcraft_doc::NodeKind::Section { .. } | figcraft_doc::NodeKind::ComponentSet { .. }) {
+            break p;
+        }
+        path.push(p.id);
+    };
+    path.reverse();
+    let leaf = path.len() - 1;
+    let alike = |a: &Node, b: &Node, k: usize| a.name == b.name && (k < leaf || a.kind.type_name() == b.kind.type_name());
+    // The children of `parent` alike to `n` at level `k`, in the layer order.
+    let alike_in = |parent: NodeId, n: &Node, k: usize| -> Vec<NodeId> {
+        doc.node(parent).map_or_else(Vec::new, |p| p.children.iter().copied().filter(|c| doc.node(*c).is_some_and(|c| alike(c, n, k))).collect())
+    };
+    let Some(top) = doc.node(path[0]) else { return Vec::new() };
+    if leaf == 0 {
+        return alike_in(scope.id, top, 0);
+    }
+    // Each level's rank among its alike siblings; a top-level layer without the place adds nothing.
+    let mut steps = Vec::new();
+    for (k, w) in path.windows(2).enumerate() {
+        let Some(n) = doc.node(w[1]) else { return Vec::new() };
+        let Some(rank) = alike_in(w[0], n, k + 1).iter().position(|c| *c == w[1]) else { return Vec::new() };
+        steps.push((n, k + 1, rank));
+    }
+    scope.children.iter().filter_map(|t| steps.iter().try_fold(*t, |at, (n, k, rank)| alike_in(at, n, *k).get(*rank).copied())).collect()
 }
 
 pub(super) fn select_matching(s: &mut Session, _p: &Value) -> Result<Value> {
