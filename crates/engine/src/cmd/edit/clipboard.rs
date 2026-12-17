@@ -466,7 +466,10 @@ fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_vari
         for (layer, component) in crate::cmd::component::adopt_into_sets(doc, &arriving)? {
             out.iter_mut().filter(|o| **o == layer).for_each(|o| *o = component);
         }
-        crate::cmd::component::fit_set(doc, parent);
+        // The set grows around the variants that came in; pasting only instances changes nothing.
+        if !layers.is_empty() {
+            crate::cmd::component::fit_set(doc, parent);
+        }
     }
     Ok(out)
 }

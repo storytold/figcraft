@@ -46,7 +46,8 @@ pub fn variant_name(pairs: &BTreeMap<String, String>, order: &[String]) -> Strin
 /// Variant properties of a set: property → values, in first-seen order.
 pub fn variant_options(doc: &Document, set: NodeId) -> Vec<(String, Vec<String>)> {
     let mut out: Vec<(String, Vec<String>)> = Vec::new();
-    for c in doc.node(set).map(|s| s.children.clone()).unwrap_or_default() {
+    // Only variants name options: a plain layer called "State=Pill" in the set is none.
+    for c in variants_in(doc, set) {
         let Some(cn) = doc.node(c) else { continue };
         for kv in cn.name.split(',') {
             let Some((k, v)) = kv.split_once('=') else { continue };
@@ -95,18 +96,19 @@ pub fn find_variant_changing(doc: &Document, set: NodeId, wanted: &BTreeMap<Stri
 
 /// The variant of `set` that the property values `bound` (variables' values) ask for, chosen the
 /// same way whichever variant an instance shows now, so a refresh settles and never flips between
-/// two variants that each match some of them: the one matching the most properties, the properties
-/// in the order the set lists them (the first outweighs the rest); then the one that keeps
-/// the most of the other properties of `current`; then `current` itself, then the first in layer
-/// order. A value that no variant has is skipped by the caller.
+/// two variants that each match some of them: the one matching the most values; of those, the one
+/// matching the first properties in the order the set lists them; then the one that keeps the most
+/// of the other properties of `current`; then `current` itself, then the first in layer order. A
+/// value that no variant has is skipped by the caller.
 pub fn find_variant_bound(doc: &Document, set: NodeId, bound: &BTreeMap<String, String>, current: NodeId) -> Option<NodeId> {
     let order: Vec<String> = variant_options(doc, set).into_iter().map(|(name, _)| name).collect();
     let now = doc.node(current).map(|n| variant_props(&n.name)).unwrap_or_default();
     let key = |c: NodeId| {
         let props = doc.node(c).map(|n| variant_props(&n.name)).unwrap_or_default();
         let matches: Vec<bool> = order.iter().filter(|o| bound.contains_key(*o)).map(|o| props.get(o) == bound.get(o)).collect();
+        let matched = matches.iter().filter(|m| **m).count();
         let kept = now.iter().filter(|(k, v)| !bound.contains_key(*k) && props.get(*k) == Some(*v)).count();
-        (matches, kept, c == current)
+        (matched, matches, kept, c == current)
     };
     let mut best = None;
     for c in variants_in(doc, set) {

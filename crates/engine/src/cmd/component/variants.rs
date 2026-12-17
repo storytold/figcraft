@@ -208,7 +208,6 @@ pub(crate) fn adopt_into_sets(doc: &mut Document, moved: &[(NodeId, Option<NodeI
                 if matches!(n.kind, NodeKind::Group) {
                     n.fills.clear();
                     n.clip = false;
-                    n.blend = figcraft_color::BlendMode::PassThrough;
                 }
                 n.kind = NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new() };
                 // A new component is not the main it was made from.

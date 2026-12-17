@@ -306,6 +306,59 @@ fn variables_naming_two_variants_each_in_part_settle_on_one() {
 }
 
 #[test]
+fn variables_pick_the_variant_matching_the_most_values() {
+    use figcraft_doc::VariableValue;
+    let mut s = Session::new();
+    // The first variant matches only the first property; the second matches the other two.
+    let set = named_set(&mut s, &["State=On, Size=S, Theme=Light", "State=Off, Size=L, Theme=Dark"]);
+    let kids = s.doc().unwrap().node(set).unwrap().children.clone();
+    let inst = id(&ex(&mut s, "instance.create", json!({"component": kids[0], "x": 600, "y": 0})));
+    let bindings = [
+        ("State".to_string(), VariableValue::String("On".into())),
+        ("Size".to_string(), VariableValue::String("L".into())),
+        ("Theme".to_string(), VariableValue::String("Dark".into())),
+    ];
+    let shown = |s: &Session| match &s.doc().unwrap().node(inst).unwrap().kind {
+        NodeKind::Instance { component, .. } => *component,
+        other => panic!("{other:?}"),
+    };
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        crate::cmd::component::apply_prop_bindings(s.doc_mut().unwrap(), inst, &bindings);
+        seen.push(shown(&s));
+    }
+    assert_eq!(seen, [kids[1]; 3], "two of three values beat one, and a refresh settles");
+    // Asked from the other variant too, it is the same one.
+    let wanted: std::collections::BTreeMap<String, String> =
+        [("State", "On"), ("Size", "L"), ("Theme", "Dark")].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    let best = crate::components::find_variant_bound(s.doc().unwrap(), set, &wanted, kids[0]);
+    assert_eq!(best, Some(kids[1]));
+}
+
+#[test]
+fn a_group_keeps_its_blend_mode_as_a_variant_and_a_plain_layer_adds_no_option() {
+    let mut s = Session::new();
+    let set = named_set(&mut s, &["State=A", "State=B"]);
+    let a = id(&ex(&mut s, "shape.rectangle", json!({"x": 600, "y": 0, "width": 40, "height": 40})));
+    let b = id(&ex(&mut s, "shape.rectangle", json!({"x": 650, "y": 0, "width": 40, "height": 40})));
+    let group = id(&ex(&mut s, "object.group", json!({"ids": [a, b]})));
+    let doc = s.doc_mut().unwrap();
+    doc.reparent(group, set, None).unwrap();
+    doc.get_mut(group).unwrap().blend = figcraft_color::BlendMode::Multiply;
+    crate::cmd::component::adopt_into_sets(doc, &[(group, None)]).unwrap();
+    let node = doc.node(group).unwrap();
+    assert!(matches!(node.kind, NodeKind::Component { .. }));
+    assert_eq!(node.blend, figcraft_color::BlendMode::Multiply, "the group's blend mode goes with it");
+    // A plain layer named like a variant doesn't add its value to the options.
+    let rect = id(&ex(&mut s, "shape.rectangle", json!({"x": 700, "y": 0, "width": 40, "height": 40})));
+    let doc = s.doc_mut().unwrap();
+    doc.reparent(rect, set, None).unwrap();
+    doc.get_mut(rect).unwrap().name = "State=Pill".into();
+    let options = crate::components::variant_options(doc, set);
+    assert!(options.iter().all(|(_, values)| !values.iter().any(|v| v == "Pill")), "{options:?}");
+}
+
+#[test]
 fn a_plain_layer_named_like_a_variant_is_not_one() {
     let mut s = Session::new();
     let set = named_set(&mut s, &["State=A", "State=B"]);
