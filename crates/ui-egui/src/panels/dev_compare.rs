@@ -45,11 +45,13 @@ pub struct CompareView {
     /// The change row under the pointer (its layer is highlighted).
     hovered: Option<NodeId>,
     cache: Option<Cached>,
+    /// The ids of the saved versions (oldest first) and those of them that touch the layer.
+    history: Option<(Vec<String>, Vec<String>)>,
 }
 
 impl CompareView {
     pub fn new(id: NodeId, version: Option<String>) -> Self {
-        Self { id, mode: Mode::default(), split: 0.5, version, hovered: None, cache: None }
+        Self { id, mode: Mode::default(), split: 0.5, version, hovered: None, cache: None, history: None }
     }
 
     /// The view `dev.compare {show}` (or `ui.set`) asks for: `data` holds the layer's `id` and the
@@ -73,6 +75,26 @@ struct Cached {
 
 /// A saved version as the picker lists it: (id, name, when).
 type VersionRow = (String, String, u64);
+
+/// The ids of the saved `versions` (oldest first) that touch layer `id`: the oldest, as the
+/// baseline, and each in which the layer or what's under it isn't as in the version saved before
+/// (one that can't be read is kept). Versions that only changed other layers are left out.
+fn touching(versions: &[figcraft_format::Version], id: NodeId) -> Vec<String> {
+    let mut before: Option<Arc<Document>> = None;
+    let mut out = Vec::new();
+    for v in versions {
+        let doc = v.document().ok();
+        let touched = match (&before, &doc) {
+            (Some(b), Some(d)) => b.contains(id) != d.contains(id) || devcompare::compare_with(b, d, id).changed,
+            _ => true,
+        };
+        if touched {
+            out.push(v.id.clone());
+        }
+        before = doc;
+    }
+    out
+}
 
 /// One version rendered: its texture, the page area it shows and where each listed layer is.
 pub(crate) struct Shot {
@@ -149,10 +171,17 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     let Some(node) = doc.node(view.id) else { return };
     let status = node.dev_status;
     let ready = !status.is_none();
-    // Newest first; a version deleted meanwhile falls back to the handoff snapshot (or the newest
-    // version, for a layer without a handoff status).
-    let versions: Vec<VersionRow> = ds.versions.iter().rev().map(|v| (v.id.clone(), v.name.clone(), v.time)).collect();
-    if view.version.as_ref().is_some_and(|v| !versions.iter().any(|(id, ..)| id == v)) || (!ready && view.version.is_none()) {
+    // Worked out again only when a version is saved or deleted (each is read and compared).
+    let ids: Vec<String> = ds.versions.iter().map(|v| v.id.clone()).collect();
+    if view.history.as_ref().is_none_or(|(k, _)| *k != ids) {
+        view.history = Some((ids, touching(&ds.versions, view.id)));
+    }
+    let kept = view.history.as_ref().map_or(&[][..], |(_, k)| k.as_slice());
+    // The versions that touch the layer, newest first; a version deleted meanwhile falls back to
+    // the handoff snapshot (or the newest of them, for a layer without a handoff status).
+    let versions: Vec<VersionRow> =
+        ds.versions.iter().rev().filter(|v| kept.contains(&v.id)).map(|v| (v.id.clone(), v.name.clone(), v.time)).collect();
+    if view.version.as_ref().is_some_and(|v| !ds.versions.iter().any(|x| x.id == *v)) || (!ready && view.version.is_none()) {
         view.version = if ready { None } else { versions.first().map(|(id, ..)| id.clone()) };
     }
     if view.version.is_none() && !ready {
@@ -173,7 +202,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         let after = Shot::of_changes(ctx, &doc, view.id, &cmp.changes, false);
         view.cache = Some(Cached { doc: doc.clone(), version: view.version.clone(), version_doc, cmp, before, after });
     }
-    let version_name = view.version.as_ref().and_then(|v| versions.iter().find(|(id, ..)| id == v)).map(|(_, name, _)| name.clone());
+    let version_name = view.version.as_ref().and_then(|v| ds.versions.iter().find(|x| x.id == *v)).map(|x| x.name.clone());
     let t = Tokens::get(ctx);
     let screen = ctx.content_rect();
     let size = vec2(1120.0_f32.min(screen.width() - 64.0).max(560.0), 700.0_f32.min(screen.height() - 96.0).max(320.0));
@@ -207,7 +236,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
                     }
                 });
             });
-            if let Some(a) = footer(ui, &t, &cache.cmp, status, &versions, view.version.as_deref()) {
+            if let Some(a) = footer(ui, &t, &cache.cmp, status, &versions, view.version.as_deref(), version_name.as_deref()) {
                 action = Some(a);
             }
         });
@@ -517,8 +546,16 @@ pub(crate) fn property_lines<'a>(ui: &mut Ui, t: &Tokens, depth: usize, lines: i
 
 /// Resolve and Close, and left of them what it compares with: the snapshot from when it was
 /// given its handoff `status` (none: no snapshot) or one of the saved `versions` (`version`, the
-/// one picked).
-fn footer(ui: &mut Ui, t: &Tokens, cmp: &Comparison, status: DevStatus, versions: &[VersionRow], version: Option<&str>) -> Option<Action> {
+/// one picked, named `version_name`: kept when another tool picked a version left out of the list).
+fn footer(
+    ui: &mut Ui,
+    t: &Tokens,
+    cmp: &Comparison,
+    status: DevStatus,
+    versions: &[VersionRow],
+    version: Option<&str>,
+    version_name: Option<&str>,
+) -> Option<Action> {
     let completed = status == DevStatus::Completed;
     let marked = if completed { tr("When marked completed") } else { tr("When marked ready") };
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), BAR_H + 1.0), Sense::hover());
@@ -529,9 +566,7 @@ fn footer(ui: &mut Ui, t: &Tokens, cmp: &Comparison, status: DevStatus, versions
         ui.spacing_mut().item_spacing.x = 8.0;
         if !versions.is_empty() {
             widgets::label(ui, tr("Compare with"), t.text_secondary);
-            let picked = version.and_then(|v| versions.iter().find(|(id, ..)| id == v));
-            let label = picked.map_or_else(|| marked.to_string(), |(_, name, _)| name.clone());
-            let resp = widgets::dropdown(ui, &label, 220.0, Some(Icon::Clock));
+            let resp = widgets::dropdown(ui, version_name.unwrap_or(marked), 220.0, Some(Icon::Clock));
             crate::right::menu_popup(&resp).show(|ui| {
                 if !status.is_none() && crate::right::menu_check(ui, version.is_none(), marked, "") {
                     out = Some(Action::Against(None));
@@ -564,4 +599,42 @@ fn footer(ui: &mut Ui, t: &Tokens, cmp: &Comparison, status: DevStatus, versions
         }
     });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use figcraft_engine::Session;
+    use serde_json::Value;
+
+    fn ex(s: &mut Session, cmd: &str, p: Value) -> Value {
+        s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"))
+    }
+
+    fn id(v: &Value) -> NodeId {
+        NodeId(v["id"].as_u64().unwrap())
+    }
+
+    #[test]
+    fn the_picker_skips_versions_that_only_changed_other_layers() {
+        let mut s = Session::new();
+        let focused = id(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 200, "name": "Focused"})));
+        let child = id(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40, "parent": focused})));
+        let sibling = id(&ex(&mut s, "frame.create", json!({"x": 300, "y": 0, "width": 200, "height": 200, "name": "Sibling"})));
+        let base = ex(&mut s, "file.saveVersion", json!({"name": "Baseline"}))["id"].as_str().unwrap().to_string();
+        ex(&mut s, "node.set", json!({"id": sibling, "props": {"width": 260}}));
+        let other = ex(&mut s, "file.saveVersion", json!({"name": "Sibling only"}))["id"].as_str().unwrap().to_string();
+        ex(&mut s, "node.set", json!({"id": child, "props": {"width": 60}}));
+        let edit = ex(&mut s, "file.saveVersion", json!({"name": "Child"}))["id"].as_str().unwrap().to_string();
+
+        let ds = s.ds().unwrap();
+        assert_eq!(touching(&ds.versions, focused), [base.clone(), edit.clone()]);
+        assert_eq!(touching(&ds.versions, sibling), [base.clone(), other], "the sibling's own history keeps its edit");
+        // Picking the child revision compares with its copy of the frame: the later edit isn't there.
+        ex(&mut s, "node.set", json!({"id": child, "props": {"width": 80}}));
+        let ds = s.ds().unwrap();
+        let picked = ds.versions.iter().find(|v| v.id == edit).unwrap().document().unwrap();
+        let cmp = devcompare::compare_with(&picked, &ds.doc, focused);
+        assert!(cmp.changes.iter().any(|c| c.id == child), "the child changed since that version");
+    }
 }
