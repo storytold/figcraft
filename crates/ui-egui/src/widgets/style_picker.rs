@@ -1635,13 +1635,15 @@ fn folder_rename_id() -> Id {
 
 /// The Design panel's Local styles (shown with nothing selected): this file's styles by type
 /// (text, colour, effect, grid), then by folder. A click edits a style; right-click offers edit,
-/// duplicate and delete; a row dragged by its grip moves (into the folder it lands in, renamed to
-/// match); right-click on a folder renames it (and the styles in it).
+/// copy (to paste into another file), duplicate and delete; a row dragged by its grip moves (into
+/// the folder it lands in, renamed to match); right-click on a folder renames it (and the styles
+/// in it).
 pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
     let t = Tokens::get(ui.ctx());
     let renaming: Option<String> = ui.data(|d| d.get_temp(folder_rename_id()));
     let mut run: Option<(&'static str, Value)> = None;
     let mut edit: Option<(StyleSlot, String)> = None;
+    let mut copy: Option<&Style> = None;
     for slot in [StyleSlot::Text, StyleSlot::Fill, StyleSlot::Effect, StyleSlot::Grid] {
         let groups = by_folder(library::local_styles(doc).filter(|s| slot.holds(&s.kind)));
         if groups.is_empty() {
@@ -1718,6 +1720,10 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
                         edit = Some((slot, s.id.clone()));
                         ui.close();
                     }
+                    if crate::right::menu_item(ui, tr("Copy style"), "") {
+                        copy = Some(*s);
+                        ui.close();
+                    }
                     if crate::right::menu_item(ui, tr("Duplicate"), "") {
                         run = Some(("style.duplicate", json!({"style": s.id})));
                         ui.close();
@@ -1740,6 +1746,48 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
     if let Some((slot, id)) = edit {
         edit_local(app, ui, slot, &id);
     }
+    if let Some(s) = copy {
+        copy_style(app, s);
+    }
+}
+
+/// What Copy style puts on the system clipboard before the style's JSON. It starts as our clipboard
+/// marker does, so a paste never makes a text layer of it.
+const STYLE_CLIP: &str = "figcraft://clipboard/style\n";
+
+/// Copy style `s` to the system clipboard as a definition any file can paste ([`paste_style`]).
+fn copy_style(app: &mut FigApp, s: &Style) {
+    // Its variable bindings name this file's variables: the copy keeps their resolved values.
+    let def = Style { bound: Default::default(), ..s.clone() };
+    if let Ok(text) = serde_json::to_string(&def) {
+        app.clipboard_set_text(&format!("{STYLE_CLIP}{text}"));
+    }
+}
+
+/// Paste `text` (the system clipboard's) when it is a style from Copy style: a new, independent local
+/// style with its name, description and values, at the end of this file's styles, and no layer.
+/// `false` when the text is no copied style.
+pub(crate) fn paste_style(app: &mut FigApp, text: &str) -> bool {
+    let Some(def) = text.strip_prefix(STYLE_CLIP).and_then(|j| serde_json::from_str::<Style>(j).ok()) else { return false };
+    if crate::menus::dev_mode_refuses(app, "style.create") {
+        return true;
+    }
+    let value = match &def.kind {
+        StyleKind::Paint { paints } => json!(paints),
+        StyleKind::Effect { effects } => json!(effects),
+        StyleKind::Grid { grids } => json!(grids),
+        StyleKind::Animation { animation } => json!(animation),
+        // `style.create` takes a text style's character and paragraph values in one object.
+        StyleKind::Text { style, paragraph } => {
+            let mut v = json!(style);
+            if let (Some(m), Value::Object(p)) = (v.as_object_mut(), json!(paragraph)) {
+                m.extend(p);
+            }
+            v
+        }
+    };
+    app.run("style.create", json!({"type": def.kind.type_name(), "name": def.name, "description": def.description, "value": value}));
+    true
 }
 
 #[cfg(test)]

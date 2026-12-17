@@ -473,6 +473,8 @@ mod stroke_row_tests;
 #[cfg(test)]
 mod stroke_settings_tests;
 #[cfg(test)]
+mod style_copy_tests;
+#[cfg(test)]
 mod style_folder_rename_tests;
 #[cfg(test)]
 mod style_props_tests;
