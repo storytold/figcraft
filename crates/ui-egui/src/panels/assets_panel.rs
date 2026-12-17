@@ -1,4 +1,5 @@
-//! The Assets tab: components as thumbnail tiles filed in folders (their page, the frames holding
+//! The Assets tab: components as thumbnail tiles, or as a list of rows with their full names,
+//! filed in folders (their page, the frames holding
 //! them, then the slashes in their names; a folder folds away), searched by name or description,
 //! clicked to place or dragged onto the canvas to drop an instance into the frame or auto layout slot under the pointer
 //! (with Alt held, onto an instance to swap it), and styles (click to apply to the selection), for
@@ -33,6 +34,9 @@ use crate::widgets::{flip_rect, flip_x, rtl, start_align};
 
 const TILE_LABEL: f32 = 22.0;
 const TILE_GAP: f32 = 8.0;
+/// A list row's height (two lines of name) and its thumbnail's side.
+const LIST_ROW: f32 = 40.0;
+const LIST_THUMB: f32 = 28.0;
 /// Re-check thumbnails at most this often (seconds) while the document changes.
 const THUMB_REFRESH: f64 = 0.4;
 /// Thumbnails kept (those out of view go first beyond this).
@@ -362,7 +366,13 @@ pub(crate) fn refresh_libraries(app: &mut FigApp, ctx: &egui::Context) {
     }
 }
 
-/// The search field with the design-system map and libraries buttons; returns the lowercase query.
+/// Whether components show as a list of rows with their full names rather than as tiles.
+fn list_view_id() -> Id {
+    Id::unique("asset_list_view")
+}
+
+/// The search field with the grid/list, design-system map and libraries buttons; returns the
+/// lowercase query.
 fn search_row(app: &mut FigApp, ui: &mut Ui, w: f32) -> String {
     let t = Tokens::get(ui.ctx());
     let filter_id = Id::unique("asset_filter");
@@ -370,7 +380,7 @@ fn search_row(app: &mut FigApp, ui: &mut Ui, w: f32) -> String {
     let (fr, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
     // Mirrored, the field starts at the row's right end and the Libraries button ends it on the left.
     let rtl = rtl(ui);
-    let field = flip_rect(rtl, fr, Rect::from_min_max(pos2(fr.min.x + 12.0, fr.min.y + 8.0), pos2(fr.max.x - 72.0, fr.max.y - 4.0)));
+    let field = flip_rect(rtl, fr, Rect::from_min_max(pos2(fr.min.x + 12.0, fr.min.y + 8.0), pos2(fr.max.x - 100.0, fr.max.y - 4.0)));
     let r = crate::widgets::search_box(ui, field, Id::unique("asset_filter_field"), &mut filter, tr("Search assets"));
     if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         filter.clear();
@@ -388,6 +398,12 @@ fn search_row(app: &mut FigApp, ui: &mut Ui, w: f32) -> String {
     let mr = br.translate(vec2(if rtl { 28.0 } else { -28.0 }, 0.0));
     if crate::widgets::icon_button_at(ui, Id::unique("asset_map_btn"), mr, Icon::Branch, tr("Design system map")) {
         app.ui.design_map = true;
+    }
+    let vr = mr.translate(vec2(if rtl { 28.0 } else { -28.0 }, 0.0));
+    let list = ui.data(|d| d.get_temp::<bool>(list_view_id())).unwrap_or(false);
+    let (icon, tip) = if list { (Icon::ViewGrid, tr("Show as grid")) } else { (Icon::ViewList, tr("Show as list")) };
+    if crate::widgets::icon_button_at(ui, Id::unique("asset_view_btn"), vr, icon, tip) {
+        ui.data_mut(|d| d.insert_temp(list_view_id(), !list));
     }
     filter.trim().to_lowercase()
 }
@@ -478,6 +494,7 @@ fn folders(
     wanted: &mut Vec<(Source, NodeId)>,
     act: &mut Option<Act>,
 ) {
+    let as_list = ui.data(|d| d.get_temp::<bool>(list_view_id())).unwrap_or(false);
     for f in list {
         if !f.name.is_empty() {
             let open = searching || !collapsed.contains(&f.key);
@@ -488,7 +505,115 @@ fn folders(
                 continue;
             }
         }
-        tiles(ui, w, src, &f.tiles, thumbs, wanted, act);
+        if as_list {
+            rows(ui, w, src, &f.tiles, thumbs, wanted, act);
+        } else {
+            tiles(ui, w, src, &f.tiles, thumbs, wanted, act);
+        }
+    }
+}
+
+/// The range of `count` items laid out `per_row` to a row of height `row_h` from `top` that shows
+/// in the clip rect, and the range with one row more on each side (whose thumbnails are wanted, so
+/// scrolling finds them ready); in items.
+fn visible(ui: &Ui, top: f32, row_h: f32, per_row: usize, count: usize) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
+    let rows = count.div_ceil(per_row);
+    let clip = ui.clip_rect();
+    let first = (((clip.min.y - top) / row_h).floor().max(0.0) as usize).min(rows);
+    let last = (((clip.max.y - top) / row_h).ceil().max(0.0) as usize).min(rows);
+    let near = first.saturating_sub(1)..(last + 1).min(rows);
+    let items = |r: std::ops::Range<usize>| r.start * per_row..(r.end * per_row).min(count);
+    (items(first..last), items(near))
+}
+
+/// The component's thumbnail fitted into `r` less `inset` (its icon until the thumbnail renders).
+fn paint_thumb(ui: &Ui, r: Rect, inset: f32, src: &Source, item: &Tile, thumbs: &Thumbs) {
+    match thumbs.map.get(&(src.clone(), item.id)).and_then(Option::as_ref) {
+        Some(tex) => {
+            let size = tex.size_vec2();
+            // Fit the space, never past 1:1 physical pixels (small components stay crisp).
+            let inner = r.shrink(inset);
+            let fit = (inner.width() / size.x).min(inner.height() / size.y).min(1.0 / ui.ctx().pixels_per_point());
+            let img = Rect::from_center_size(r.center(), size * fit);
+            ui.painter().image(tex.id(), img, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        None => icons::paint(
+            ui.painter(),
+            Rect::from_center_size(r.center(), vec2(20.0, 20.0).min(r.size())),
+            if item.set { Icon::ComponentSet } else { Icon::Component },
+            COMPONENT,
+        ),
+    }
+}
+
+/// What a tile or a list row does: its menu (Hide when publishing, View documentation), its
+/// tooltip and name, a drag that drops an instance and a click that places one.
+fn asset_response(resp: egui::Response, src: &Source, item: &Tile, act: &mut Option<Act>) {
+    let local = *src == Source::Local;
+    if local || !item.docs_url.is_empty() {
+        crate::right::context_popup(&resp).show(|ui| {
+            if local && crate::right::menu_check(ui, item.hidden, tr("Hide when publishing"), "") {
+                *act = Some(Act::Hide(item.id, !item.hidden));
+                ui.close();
+            }
+            // Lined up with Hide when publishing when that shows.
+            let view = |ui: &mut Ui| {
+                let label = tr("View documentation");
+                if local { crate::right::menu_item_beside_checks(ui, label, "") } else { crate::right::menu_item(ui, label, "") }
+            };
+            if !item.docs_url.is_empty() && view(ui) {
+                *act = Some(Act::OpenDocs(item.docs_url.clone()));
+                ui.close();
+            }
+        });
+    }
+    // The name heads the tooltip, with the description under it.
+    let heading = if item.description.is_empty() { item.name.clone() } else { format!("{}\n{}", item.name, item.description) };
+    let resp = resp.tip(trf(
+        "{name}\nDrag onto the canvas, or click to place in the middle of the view.\nHold Alt (Option) while dropping onto an instance to swap it.",
+        &[("name", &heading)],
+    ));
+    if resp.drag_started() {
+        *act = Some(Act::Drag(AssetDrag { src: src.clone(), component: item.id, set: item.set }));
+    }
+    if resp.clicked() {
+        *act = Some(Act::Place(src.clone(), item.id));
+    }
+}
+
+/// One row per component: a small thumbnail and its full name (wrapped onto a second line when it
+/// runs long, so names that differ near their end tell apart); only the rows in view are laid out.
+fn rows(ui: &mut Ui, w: f32, src: &Source, list: &[Tile], thumbs: &Thumbs, wanted: &mut Vec<(Source, NodeId)>, act: &mut Option<Act>) {
+    let t = Tokens::get(ui.ctx());
+    let rtl = rtl(ui);
+    let (all, _) = ui.allocate_exact_size(vec2(w, list.len() as f32 * LIST_ROW), Sense::hover());
+    let (shown, near) = visible(ui, all.min.y, LIST_ROW, 1, list.len());
+    wanted.extend(list[near].iter().map(|i| (src.clone(), i.id)));
+    let name_x = PAD + LIST_THUMB + 8.0;
+    for (k, item) in list.iter().enumerate().take(shown.end).skip(shown.start) {
+        let row = Rect::from_min_size(pos2(all.min.x, all.min.y + k as f32 * LIST_ROW), vec2(w, LIST_ROW));
+        let resp = ui.interact(row, Id::unique(("asset", src, item.id.0)), Sense::click_and_drag());
+        if resp.hovered() {
+            ui.painter().rect_filled(row.shrink2(vec2(8.0, 1.0)), CornerRadius::same(5), t.hover);
+        }
+        let thumb =
+            flip_rect(rtl, row, Rect::from_center_size(pos2(row.min.x + PAD + LIST_THUMB / 2.0, row.center().y), vec2(LIST_THUMB, LIST_THUMB)));
+        ui.painter().rect_filled(thumb, CornerRadius::same(4), t.field);
+        paint_thumb(ui, thumb, 2.0, src, item, thumbs);
+        let own_hidden = *src == Source::Local && item.hidden;
+        let mut end = PAD;
+        if own_hidden {
+            let badge = flip_rect(rtl, row, Rect::from_center_size(pos2(row.max.x - PAD - 8.0, row.center().y), vec2(16.0, 16.0)));
+            icons::paint(ui.painter(), badge, Icon::EyeOff, t.icon_secondary);
+            end += 22.0;
+        }
+        let colour = if own_hidden { t.text_secondary } else { t.text };
+        let mut job = egui::text::LayoutJob::simple(item.name.clone(), regular(11.0), colour, (w - name_x - end).max(40.0));
+        job.wrap.max_rows = 2;
+        let galley = ui.painter().layout_job(job);
+        let x = if rtl { row.max.x - name_x - galley.size().x } else { row.min.x + name_x };
+        ui.painter().galley(pos2(x, row.center().y - galley.size().y / 2.0), galley, colour);
+        asset_response(resp, src, item, act);
     }
 }
 
@@ -511,15 +636,10 @@ fn tiles(ui: &mut Ui, w: f32, src: &Source, list: &[Tile], thumbs: &Thumbs, want
     let rtl = rtl(ui);
     let tile = ((w - PAD * 2.0 - TILE_GAP) / 2.0).max(40.0);
     let row_h = tile + TILE_LABEL + TILE_GAP;
-    let rows = list.len().div_ceil(2);
-    let (all, _) = ui.allocate_exact_size(vec2(w, rows as f32 * row_h), Sense::hover());
-    let clip = ui.clip_rect();
-    let first = (((clip.min.y - all.min.y) / row_h).floor().max(0.0) as usize).min(rows);
-    let last = (((clip.max.y - all.min.y) / row_h).ceil().max(0.0) as usize).min(rows);
-    // Thumbnails for one row more on each side, so scrolling finds them ready.
-    let near = first.saturating_sub(1)..(last + 1).min(rows);
-    wanted.extend(list.iter().skip(near.start * 2).take((near.end - near.start) * 2).map(|i| (src.clone(), i.id)));
-    for row in first..last {
+    let (all, _) = ui.allocate_exact_size(vec2(w, list.len().div_ceil(2) as f32 * row_h), Sense::hover());
+    let (shown, near) = visible(ui, all.min.y, row_h, 2, list.len());
+    wanted.extend(list[near].iter().map(|i| (src.clone(), i.id)));
+    for row in shown.start / 2..shown.end.div_ceil(2) {
         let y = all.min.y + row as f32 * row_h;
         for (k, item) in list.iter().skip(row * 2).take(2).enumerate() {
             let r = flip_rect(rtl, all, Rect::from_min_size(pos2(all.min.x + PAD + k as f32 * (tile + TILE_GAP), y), vec2(tile, tile)));
@@ -533,22 +653,7 @@ fn tiles(ui: &mut Ui, w: f32, src: &Source, list: &[Tile], thumbs: &Thumbs, want
             if resp.hovered() {
                 ui.painter().rect_stroke(r, CornerRadius::same(6), Stroke::new(1.0, COMPONENT), egui::StrokeKind::Inside);
             }
-            match thumbs.map.get(&(src.clone(), item.id)).and_then(Option::as_ref) {
-                Some(tex) => {
-                    let size = tex.size_vec2();
-                    // Fit the tile, never past 1:1 physical pixels (small components stay crisp).
-                    let inner = r.shrink(14.0);
-                    let fit = (inner.width() / size.x).min(inner.height() / size.y).min(1.0 / ui.ctx().pixels_per_point());
-                    let img = Rect::from_center_size(r.center(), size * fit);
-                    ui.painter().image(tex.id(), img, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                }
-                None => icons::paint(
-                    ui.painter(),
-                    Rect::from_center_size(r.center(), vec2(20.0, 20.0)),
-                    if item.set { Icon::ComponentSet } else { Icon::Component },
-                    COMPONENT,
-                ),
-            }
+            paint_thumb(ui, r, 14.0, src, item, thumbs);
             let label = Rect::from_min_size(pos2(x, r.max.y + 2.0), vec2(tile, TILE_LABEL - 4.0));
             // Hidden when publishing: a crossed eye on the tile and a dimmer name.
             let own_hidden = *src == Source::Local && item.hidden;
@@ -559,36 +664,7 @@ fn tiles(ui: &mut Ui, w: f32, src: &Source, list: &[Tile], thumbs: &Thumbs, want
             let name_colour = if own_hidden { t.text_secondary } else { t.text };
             let name_at = pos2(if rtl { r.max.x } else { x }, label.center().y);
             crate::bidi::paint_name_from(ui.painter(), name_at, rtl, &item.label, regular(11.0), name_colour, tile);
-            let local = *src == Source::Local;
-            if local || !item.docs_url.is_empty() {
-                crate::right::context_popup(&resp).show(|ui| {
-                    if local && crate::right::menu_check(ui, item.hidden, tr("Hide when publishing"), "") {
-                        *act = Some(Act::Hide(item.id, !item.hidden));
-                        ui.close();
-                    }
-                    // Lined up with Hide when publishing when that shows.
-                    let view = |ui: &mut Ui| {
-                        let label = tr("View documentation");
-                        if local { crate::right::menu_item_beside_checks(ui, label, "") } else { crate::right::menu_item(ui, label, "") }
-                    };
-                    if !item.docs_url.is_empty() && view(ui) {
-                        *act = Some(Act::OpenDocs(item.docs_url.clone()));
-                        ui.close();
-                    }
-                });
-            }
-            // The name heads the tooltip, with the description under it.
-            let heading = if item.description.is_empty() { item.name.clone() } else { format!("{}\n{}", item.name, item.description) };
-            let resp = resp.on_hover_text(trf(
-                "{name}\nDrag onto the canvas, or click to place in the middle of the view.\nHold Alt (Option) while dropping onto an instance to swap it.",
-                &[("name", &heading)],
-            ));
-            if resp.drag_started() {
-                *act = Some(Act::Drag(AssetDrag { src: src.clone(), component: item.id, set: item.set }));
-            }
-            if resp.clicked() {
-                *act = Some(Act::Place(src.clone(), item.id));
-            }
+            asset_response(resp, src, item, act);
         }
     }
 }
@@ -1548,5 +1624,77 @@ mod tests {
 
         ok(&mut u.app.session, "node.set", json!({"id": local, "props": {"description": "Primary action"}}));
         assert_eq!(found(&u, "zorblax"), (vec![], vec!["Kit button".to_string()]), "only the local result goes");
+    }
+
+    /// The names drawn in the Assets panel, with whether each was cut short, and their centres.
+    fn drawn(u: &mut Ui) -> Vec<(String, bool, egui::Pos2)> {
+        crate::live_tests::flat(&u.frame_output(vec![]).shapes)
+            .into_iter()
+            .filter_map(|s| match s {
+                egui::Shape::Text(t) if t.pos.x < 320.0 => Some((t.galley.text().to_string(), t.galley.elided, t.pos + t.galley.size() / 2.0)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn press(u: &mut Ui, label: &str) {
+        u.ctx.enable_accesskit();
+        let b = crate::component_swap_default_tests::tree(u)
+            .into_iter()
+            .find(|n| n.label().is_some_and(|l| l.starts_with(label)) && n.bounds().is_some())
+            .unwrap_or_else(|| panic!("no {label:?} button"));
+        crate::component_swap_default_tests::click(u, crate::component_swap_default_tests::centre(&b));
+    }
+
+    #[test]
+    fn the_list_view_shows_full_names_of_the_same_search_and_drops_the_same_component() {
+        let dir = std::env::temp_dir().join(format!("figcraft-asset-list-view-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kit.figcraft").to_string_lossy().into_owned();
+        let left = "Toolbar button with a trailing chevron on the left";
+        let right = "Toolbar button with a trailing chevron on the right";
+        let mut kit = Session::new();
+        for name in [left, right, "Kit card"] {
+            component(&mut kit, name, "");
+        }
+        ok(&mut kit, "library.publish", json!({}));
+        ok(&mut kit, "file.saveAs", json!({"path": path}));
+        let mut s = Session::new();
+        ok(&mut s, "library.add", json!({"path": path}));
+        s.libraries.load(&path).unwrap();
+        let mut u = Ui::new(s);
+        let _ = std::fs::remove_dir_all(&dir);
+        u.app.ui.left_tab = crate::LeftTab::Assets;
+        u.ctx.data_mut(|d| d.insert_temp(egui::Id::unique("asset_filter"), "toolbar".to_string()));
+        u.frame(vec![]);
+        let grid = drawn(&mut u);
+        assert!(grid.iter().any(|(t, cut, _)| t == right && *cut), "a tile cuts the long name short: {grid:?}");
+
+        press(&mut u, "Show as list");
+        let list = drawn(&mut u);
+        let full = |name: &str| list.iter().find(|(t, cut, _)| t == name && !cut).map(|(.., p)| *p);
+        assert!(full(left).is_some(), "the list shows each full name: {list:?}");
+        assert!(!list.iter().any(|(t, ..)| t == "Kit card"), "the search still applies");
+        let row = full(right).expect("the right-hand component's row");
+        let to = egui::pos2(800.0, 450.0);
+        u.drag_to(row, to);
+        u.button(to, false);
+        u.frame(vec![]);
+        let doc = u.app.session.doc().unwrap();
+        let placed: Vec<&str> = doc
+            .nodes()
+            .filter_map(|n| match n.kind {
+                figcraft_doc::NodeKind::Instance { component, .. } => doc.node(component).map(|c| c.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(placed, [right], "the dragged row drops an instance of its own component");
+
+        press(&mut u, "Show as grid");
+        let back = drawn(&mut u);
+        assert!(
+            back.iter().any(|(t, cut, _)| t == right && *cut) && !back.iter().any(|(t, ..)| t == "Kit card"),
+            "back to tiles, same search: {back:?}"
+        );
     }
 }
