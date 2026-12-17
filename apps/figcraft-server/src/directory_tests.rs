@@ -9,6 +9,7 @@
 //! address's budget, sent only to clients that read them, and cleared by the operator.
 
 use std::path::Path;
+use std::sync::Mutex;
 
 use figcraft_collab::message::{
     ClientMsg, OpenPlugins, PLUGIN_HOSTS, PLUGIN_RATINGS, PLUGIN_TEAM_LIBRARIES, PROTOCOL, PluginRating, PluginReply, PluginReq, ServerMsg,
@@ -770,4 +771,40 @@ fn people_rate_installed_plugins_over_the_network() {
     let e = cy.execute("plugin.directory.rate", &json!({"plugin": ID, "stars": 0})).unwrap_err().to_string();
     assert!(e.contains("1 to 5"), "{e}");
     server.stop();
+}
+
+static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+struct Capture;
+
+impl log::Log for Capture {
+    fn enabled(&self, _: &log::Metadata) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record) {
+        if let Ok(mut w) = WARNINGS.lock() {
+            w.push(record.args().to_string());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+#[test]
+fn index_entry_with_a_bad_hash_is_skipped_without_probing_its_path() {
+    let dir = TempDir::new("plugins-bad-sha");
+    let mut store = Store::open(dir.path(), cfg(dir.path(), |_| {})).unwrap();
+    store.directory().publish(&bundle(ID, "1.0.0")).unwrap();
+    drop(store);
+    let index = dir.path().join(PLUGINS).join(INDEX);
+    let mut all: serde_json::Value = serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
+    all[0]["sha256"] = json!("bad\u{0}/hash");
+    std::fs::write(&index, serde_json::to_vec(&all).unwrap()).unwrap();
+    static LOG: Capture = Capture;
+    log::set_logger(&LOG).expect("another logger is already installed; this test needs to be the only installer");
+    log::set_max_level(log::LevelFilter::Warn);
+    let store = Store::open(dir.path(), cfg(dir.path(), |_| {})).unwrap();
+    assert!(store.problems().iter().any(|p| p.contains(ID) && p.contains("damaged")), "{:?}", store.problems());
+    assert!(WARNINGS.lock().unwrap().iter().all(|w| !w.contains("can't read the size")), "{:?}", WARNINGS.lock().unwrap());
 }
