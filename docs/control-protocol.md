@@ -295,8 +295,9 @@ texture (`canvas.previewLatencyMs`, `canvas.refineLatencyMs`, on a monotonic clo
 included in the browser too; the GPU upload and presenting the frame come after; `null` until
 there was one), and the share of the canvas only the page colour covered last frame, no render
 reaching it (`canvas.uncovered`, 0 to 1: past the canvas image the desktop shows a coarse image of the
-area around the view). `importReport` holds the Import report window's content (`{name, pages, layers, images, appended, placed, exported, warnings, warningCount}`,
-`null` while none is open). The window opens only for a file the user opened or imported in the app
+area around the view). `importReport` holds the Import report window's content (`{name, pages, layers, images, appended, placed, exported, warnings, advice, warningCount}`:
+`warnings` is what was left out or changed and `warningCount` how many there were; `advice` is what an export
+says about the written file (a fallback font), never counted; `null` while none is open). The window opens only for a file the user opened or imported in the app
 (File ▸ Open or Import, Open recent, a recent file on the home screen, a drop, a paste, the system's open event).
 Emulated user input counts as the user's action: `ui.input` and `ui.key` (for example a Cmd+V paste or a click
 on a menu item) can open it. Commands sent through this channel with `engine.execute`, MCP, `window.new {path}`

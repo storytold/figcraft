@@ -145,8 +145,11 @@ impl Report {
     }
 
     pub fn inspect(&self) -> Value {
+        // What was left out or changed, and apart from it the advice about a written file.
+        let (warnings, advice) = self.notes.split_at(self.notes.len() - self.advice.min(self.notes.len()));
         json!({"name": self.name, "pages": self.pages, "layers": self.layers, "images": self.images,
-            "appended": self.appended, "placed": self.placed, "exported": self.exported, "warnings": self.notes, "warningCount": self.note_count})
+            "appended": self.appended, "placed": self.placed, "exported": self.exported, "warnings": warnings, "advice": advice,
+            "warningCount": self.note_count})
     }
 }
 
@@ -182,6 +185,11 @@ pub fn capture(app: &mut FigApp, command: &str, params: &Value, result: &Value) 
 /// `warnings`), so they can tell which content and links the written file lacks.
 pub fn capture_export(app: &mut FigApp, name: &str, result: &Value) {
     if let Some(report) = Report::from_export(name, result) {
+        // Advice alone doesn't take the place of a report that says what an import or an earlier
+        // export left out: the user may not have read it yet.
+        if report.note_count == 0 && app.ui.import_report.is_some() {
+            return;
+        }
         keep(app, report);
     }
 }
