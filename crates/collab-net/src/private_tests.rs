@@ -1,0 +1,187 @@
+//! Private sessions over loopback: who waits sees nothing until they are let in, an invite works
+//! once, and it brings back only the client that came in with it.
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use figcraft_collab::Limits;
+use figcraft_collab::message::{Access, Resume};
+use figcraft_doc::Document;
+use figcraft_engine::live::{Event, Knock, Status};
+
+use crate::guest::{Guest, GuestConfig};
+use crate::host::{Host, HostConfig};
+use crate::invite::Invite;
+use crate::loopback_tests::{Probe, fast_limits, quick};
+use crate::net::NetLimits;
+
+fn private_host(limits: NetLimits) -> (Host, Probe) {
+    let probe = Probe::new();
+    let mut doc = Document::new("Shared file");
+    doc.repair();
+    let cfg = HostConfig {
+        addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        any_port_if_taken: false,
+        file: "0123456789abcdef".into(),
+        token: "AbCdEfGhIjKlMnOpQrStUv".into(),
+        view_token: None,
+        comment_token: None,
+        doc,
+        name: "Hana".into(),
+        limits,
+        core: Limits::default(),
+        tls: false,
+        private: true,
+    };
+    (Host::start(cfg, probe.inbox.clone()).unwrap(), probe)
+}
+
+fn invite(host: &Host, access: Access) -> Invite {
+    let (_, token) = host.invite(access).unwrap();
+    Invite { server: host.endpoint(host.addr().to_string()), file: host.file().to_string(), token }
+}
+
+fn join_with(cfg: GuestConfig) -> (Guest, Probe) {
+    let probe = Probe::new();
+    (Guest::start(cfg, probe.inbox.clone()).unwrap(), probe)
+}
+
+fn join(invite: &Invite, name: &str) -> (Guest, Probe) {
+    join_with(quick(GuestConfig::new(invite.clone(), name.into())))
+}
+
+fn waiting(e: &[Event]) -> &[Knock] {
+    e.iter().rev().find_map(|e| if let Event::Lobby { waiting, .. } = e { Some(waiting.as_slice()) } else { None }).unwrap_or(&[])
+}
+
+fn welcomes(e: &[Event]) -> usize {
+    e.iter().filter(|e| matches!(e, Event::Sync(figcraft_collab::message::ServerMsg::Welcome { .. }))).count()
+}
+
+fn failed(e: &[Event]) -> bool {
+    e.iter().any(|e| matches!(e, Event::Status(Status::Failed { .. })))
+}
+
+/// Wait until `n` people wait; the last of them.
+fn knock(host: &mut Probe, n: usize) -> Knock {
+    host.wait("a knock", |e| waiting(e).len() == n);
+    waiting(&host.events).last().unwrap().clone()
+}
+
+#[test]
+fn someone_waits_unseen_until_let_in_and_both_ends_have_one_code() {
+    let (mut host, mut hp) = private_host(fast_limits());
+    let inv = invite(&host, Access::View);
+    assert!(inv.server.secure && inv.server.cert.is_some());
+    let (mut g, mut gp) = join(&inv, "Ada");
+    let k = knock(&mut hp, 1);
+    gp.wait("the code", |e| e.iter().any(|e| matches!(e, Event::Code(_))));
+    let code = gp.events.iter().find_map(|e| if let Event::Code(c) = e { Some(c.clone()) } else { None });
+    assert!(code.is_some() && code == k.code && k.shows_code, "{code:?} {k:?}");
+    assert_eq!((k.name.as_str(), k.access), ("Ada", Access::View));
+    std::thread::sleep(Duration::from_millis(200));
+    gp.events.extend(gp.inbox.drain());
+    assert!(welcomes(&gp.events) == 0 && hp.joined().is_empty(), "nothing before being let in: {:?}", gp.events);
+    host.answer(k.id, true);
+    gp.wait("the welcome", |e| welcomes(e) == 1);
+    let access = gp.events.iter().find_map(|e| if let Event::Welcome { info, .. } = e { Some(info.access) } else { None });
+    assert_eq!(access, Some(Access::View));
+    hp.wait("the newcomer", |e| waiting(e).is_empty() && e.iter().any(|e| matches!(e, Event::PeerJoined(_))));
+    g.leave();
+    host.stop();
+}
+
+#[test]
+fn an_invite_works_for_one_person_and_the_sessions_own_token_for_nobody() {
+    let (mut host, mut hp) = private_host(fast_limits());
+    let inv = invite(&host, Access::Edit);
+    let (_a, mut ap) = join(&inv, "Ada");
+    knock(&mut hp, 1);
+    let (_b, mut bp) = join(&inv, "Bo");
+    let second = knock(&mut hp, 2);
+    let first = waiting(&hp.events)[0].clone();
+    // The same link got around: each has a connection, so a code, of their own.
+    assert_ne!(first.code, second.code);
+    host.answer(first.id, true);
+    ap.wait("the welcome", |e| welcomes(e) == 1);
+    bp.wait("a refusal", failed);
+    let (_c, mut cp) = join(&inv, "Cy");
+    cp.wait("a refusal", failed);
+    let own = Invite { token: "AbCdEfGhIjKlMnOpQrStUv".into(), ..inv };
+    let (_d, mut dp) = join(&own, "Di");
+    dp.wait("a refusal", failed);
+    host.stop();
+}
+
+#[test]
+fn turning_someone_away_ends_their_invite() {
+    let (mut host, mut hp) = private_host(fast_limits());
+    let inv = invite(&host, Access::Edit);
+    let (_a, mut ap) = join(&inv, "Ada");
+    let k = knock(&mut hp, 1);
+    host.answer(k.id, false);
+    ap.wait("a refusal", failed);
+    let (_b, mut bp) = join(&inv, "Ada");
+    bp.wait("a refusal", failed);
+    assert_eq!(welcomes(&ap.events) + welcomes(&bp.events), 0);
+    host.stop();
+}
+
+#[test]
+fn a_dropped_guest_comes_back_without_asking_and_nobody_else_with_their_invite() {
+    let (mut host, mut hp) = private_host(fast_limits());
+    let inv = invite(&host, Access::Edit);
+    let (_a, mut ap) = join(&inv, "Ada");
+    let k = knock(&mut hp, 1);
+    host.answer(k.id, true);
+    ap.wait("the welcome", |e| welcomes(e) == 1);
+    let me = ap.me();
+    host.cut_connections();
+    ap.wait("the welcome back", |e| welcomes(e) == 2);
+    assert_eq!(ap.me(), me);
+    // Someone with the link who claims to be them, without the secret their welcome carried.
+    let session = ap.events.iter().find_map(|e| match e {
+        Event::Sync(figcraft_collab::message::ServerMsg::Welcome { session, .. }) => Some(*session),
+        _ => None,
+    });
+    let resume = Some(Resume { session: session.unwrap(), client_id: me, seq: 0, secret: 1 });
+    let (_b, mut bp) = join_with(GuestConfig { resume, ..quick(GuestConfig::new(inv.clone(), "Ada".into())) });
+    bp.wait("a refusal", failed);
+    // Removed: their invite no longer brings them back.
+    host.remove(me);
+    ap.wait("the end", |e| e.iter().any(|e| matches!(e, Event::Ended { .. })));
+    let (_c, mut cp) = join(&inv, "Ada");
+    cp.wait("a refusal", failed);
+    host.stop();
+}
+
+#[test]
+fn waiting_outlasts_the_silence_a_client_gives_up_after() {
+    // As a released client does: it gives up once the host has been silent for its idle timeout.
+    let (mut host, mut hp) = private_host(NetLimits { keepalive: Duration::from_millis(300), ..fast_limits() });
+    let inv = invite(&host, Access::Edit);
+    let mut cfg = quick(GuestConfig::new(inv, "Ada".into()));
+    cfg.limits.idle_timeout = Duration::from_millis(1500);
+    let (_a, mut ap) = join_with(cfg);
+    let k = knock(&mut hp, 1);
+    std::thread::sleep(Duration::from_millis(3500));
+    ap.events.extend(ap.inbox.drain());
+    assert!(!failed(&ap.events), "{:?}", ap.events);
+    host.answer(k.id, true);
+    ap.wait("the welcome", |e| welcomes(e) == 1);
+    host.stop();
+}
+
+#[test]
+fn who_hangs_up_stops_waiting_and_stopping_lets_go_of_the_rest() {
+    let (mut host, mut hp) = private_host(NetLimits { keepalive: Duration::from_millis(150), ..fast_limits() });
+    let (inv, other) = (invite(&host, Access::Edit), invite(&host, Access::Edit));
+    let (mut a, _ap) = join(&inv, "Ada");
+    knock(&mut hp, 1);
+    let (_b, mut bp) = join(&other, "Bo");
+    knock(&mut hp, 2);
+    a.leave();
+    hp.wait("one left", |e| waiting(e).len() == 1 && waiting(e)[0].name == "Bo");
+    host.stop();
+    bp.wait("the end", |e| failed(e) || e.iter().any(|e| matches!(e, Event::Ended { .. })));
+}

@@ -1,0 +1,334 @@
+//! Opening one TCP port on the home router while a private session is shared with people on other
+//! networks: UPnP IGD, found by SSDP and asked with SOAP. [`Forward`] runs it on a thread of its
+//! own, keeps the mapping going, and removes it when it is dropped (Stop sharing).
+//!
+//! Adapted from `veil-portmap` (Veil, MIT OR Apache-2.0, same author), which maps UDP for calls.
+//!
+//! Invariants:
+//! - One port, TCP only, to this machine's own address on the local network. Only ever asked for
+//!   by the person hosting (`collab.outside`), never by sharing alone.
+//! - An answer to the search is trusted only from a local address, and only if the description it
+//!   names is on that very address ([`text::RouterUrl`]): another device can't send us elsewhere.
+//!   One that lies about the outside address gains nothing: the invite pins our certificate, and
+//!   a guest sends no secret before it has seen that certificate.
+//! - HTTP goes to that address only: no redirects, no proxy, at most [`MAX_BODY`] bytes, and
+//!   [`HTTP_TIMEOUT`] per request.
+//! - A router whose own outside address isn't public sits behind another one (often the
+//!   provider's): its mapping lets nobody in, so it is removed and reported.
+//! - Mappings last [`LIFETIME`] and are renewed, so a crash leaves one that ends by itself.
+//!
+//! No child process ever runs here (a hidden one to read the routing table looks like malware).
+//!
+//! shortcut: UPnP only. PCP and NAT-PMP need the default gateway's address, which the standard
+//! library can't read; add them when a shared crate reads it natively.
+//! shortcut: a router that allows permanent mappings only (error 725) gets one, removed when
+//! sharing stops; after a crash it stays until someone removes the "FigCraft" entry. Nothing
+//! listens behind it then. Remove it at the next start if that turns out to matter.
+
+mod text;
+
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use text::RouterUrl;
+
+/// The lease asked for, renewed at half of it.
+const LIFETIME: Duration = Duration::from_secs(20 * 60);
+/// How long to wait after a renewal that failed, while the lease still runs.
+const RETRY: Duration = Duration::from_secs(60);
+/// How long Stop sharing waits for the mapping to be removed.
+const CLOSE_LIMIT: Duration = Duration::from_millis(800);
+/// How long to listen for routers after asking.
+const SEARCH_TIME: Duration = Duration::from_millis(1500);
+const HTTP_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_BODY: u64 = 64 * 1024;
+const SSDP: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(239, 255, 255, 250), 1900);
+const SEARCH_TARGETS: [&str; 2] = ["urn:schemas-upnp-org:device:InternetGatewayDevice:1", "urn:schemas-upnp-org:device:InternetGatewayDevice:2"];
+
+/// UPnP error codes acted on.
+const CONFLICT: u16 = 718;
+const ONLY_PERMANENT: u16 = 725;
+
+/// A router's WAN connection service.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Router {
+    control: RouterUrl,
+    service: String,
+}
+
+/// A failed request: the UPnP error code when the router gave one.
+#[derive(Debug)]
+struct Failed {
+    code: Option<u16>,
+    text: String,
+}
+
+impl Failed {
+    fn new(text: impl Into<String>) -> Self {
+        Self { code: None, text: text.into() }
+    }
+}
+
+/// A port held open on the router until this is dropped.
+pub(crate) struct Forward {
+    /// Where people outside reach the port, once it is open.
+    address: Arc<Mutex<Option<SocketAddrV4>>>,
+    /// Dropped to end the thread.
+    stop: Option<Sender<()>>,
+    done: Receiver<()>,
+}
+
+impl Forward {
+    /// Ask the router for `local`'s port. `report` gets the outside address once it is open (again
+    /// if it changes), or why it isn't (and then nothing more happens).
+    pub(crate) fn start(local: SocketAddrV4, report: impl Fn(Result<SocketAddrV4, String>) + Send + 'static) -> std::io::Result<Self> {
+        Self::with(local, move || discover(*local.ip()), report)
+    }
+
+    fn with(
+        local: SocketAddrV4,
+        find: impl FnOnce() -> Result<Router, String> + Send + 'static,
+        report: impl Fn(Result<SocketAddrV4, String>) + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let address: Arc<Mutex<Option<SocketAddrV4>>> = Arc::default();
+        let (stop, stopped) = channel();
+        let (finished, done) = channel();
+        let at = address.clone();
+        std::thread::Builder::new().name("port-forward".into()).spawn(move || {
+            hold(local, find, &stopped, |r| {
+                *at.lock().unwrap_or_else(PoisonError::into_inner) = r.as_ref().ok().copied();
+                report(r);
+            });
+            let _ = finished.send(());
+        })?;
+        Ok(Self { address, stop: Some(stop), done })
+    }
+
+    pub(crate) fn address(&self) -> Option<SocketAddrV4> {
+        *self.address.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for Forward {
+    fn drop(&mut self) {
+        self.stop = None;
+        // Long enough for a router that answers; its thread goes on after that by itself.
+        let _ = self.done.recv_timeout(CLOSE_LIMIT);
+    }
+}
+
+/// The thread of a [`Forward`]: open, renew until `stopped`, remove.
+fn hold(local: SocketAddrV4, find: impl FnOnce() -> Result<Router, String>, stopped: &Receiver<()>, report: impl Fn(Result<SocketAddrV4, String>)) {
+    let over = || !matches!(stopped.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+    let found = find();
+    // Stopped while searching: nothing is asked for.
+    if over() {
+        return;
+    }
+    let mut lease = match found.and_then(|router| Lease::open(router, local)) {
+        Ok(l) => l,
+        Err(why) => return report(Err(why)),
+    };
+    if !over() {
+        report(Ok(lease.outside));
+    }
+    let mut wait = LIFETIME / 2;
+    while stopped.recv_timeout(wait) == Err(RecvTimeoutError::Timeout) {
+        let before = lease.outside;
+        match lease.renew() {
+            Ok(()) => {
+                wait = LIFETIME / 2;
+                if lease.outside != before {
+                    report(Ok(lease.outside));
+                }
+            }
+            Err(_) if lease.granted.elapsed() + RETRY < LIFETIME => wait = RETRY,
+            Err(why) => {
+                report(Err(format!("the router stopped letting people in: {why}")));
+                break;
+            }
+        }
+    }
+    lease.close();
+}
+
+/// One mapping on the router.
+struct Lease {
+    router: Router,
+    local: SocketAddrV4,
+    outside: SocketAddrV4,
+    permanent: bool,
+    granted: Instant,
+}
+
+impl Lease {
+    fn open(router: Router, local: SocketAddrV4) -> Result<Self, String> {
+        let ip = public_ip(&router)?;
+        let mut last = String::new();
+        // The same port outside, or a spare one when another device has it.
+        for port in [local.port(), spare_port(), spare_port()] {
+            let mut made = add(&router, port, local, LIFETIME);
+            let permanent = made.as_ref().is_err_and(|e| e.code == Some(ONLY_PERMANENT));
+            if permanent {
+                made = add(&router, port, local, Duration::ZERO);
+            }
+            match made {
+                Ok(()) => return Ok(Self { router, local, outside: SocketAddrV4::new(ip, port), permanent, granted: Instant::now() }),
+                Err(e) if e.code == Some(CONFLICT) => last = e.text,
+                Err(e) => return Err(e.text),
+            }
+        }
+        Err(last)
+    }
+
+    /// Ask for the mapping again, and where it is now (a provider may change the address).
+    fn renew(&mut self) -> Result<(), String> {
+        let lease = if self.permanent { Duration::ZERO } else { LIFETIME };
+        add(&self.router, self.outside.port(), self.local, lease).map_err(|e| e.text)?;
+        self.granted = Instant::now();
+        self.outside.set_ip(public_ip(&self.router)?);
+        Ok(())
+    }
+
+    fn close(self) {
+        let port = self.outside.port().to_string();
+        let args = [("NewRemoteHost", ""), ("NewExternalPort", port.as_str()), ("NewProtocol", "TCP")];
+        if let Err(e) = call(&self.router, "DeletePortMapping", &args) {
+            log::warn!("private session: the router kept the port open: {}", e.text);
+        }
+    }
+}
+
+/// Map TCP `port` on the router to `local` for `lease` (zero is permanent).
+fn add(router: &Router, port: u16, local: SocketAddrV4, lease: Duration) -> Result<(), Failed> {
+    let (port, inside) = (port.to_string(), local.port().to_string());
+    let (client, lease) = (local.ip().to_string(), lease.as_secs().to_string());
+    let args = [
+        ("NewRemoteHost", ""),
+        ("NewExternalPort", port.as_str()),
+        ("NewProtocol", "TCP"),
+        ("NewInternalPort", inside.as_str()),
+        ("NewInternalClient", client.as_str()),
+        ("NewEnabled", "1"),
+        ("NewPortMappingDescription", "FigCraft"),
+        ("NewLeaseDuration", lease.as_str()),
+    ];
+    call(router, "AddPortMapping", &args).map(drop)
+}
+
+/// The router's outside address, when people outside can reach it.
+fn public_ip(router: &Router) -> Result<Ipv4Addr, String> {
+    let body = call(router, "GetExternalIPAddress", &[]).map_err(|e| e.text)?;
+    let ip = text::element(&body, "NewExternalIPAddress").and_then(|ip| ip.parse().ok());
+    let ip: Ipv4Addr = ip.ok_or("the router gave no outside address")?;
+    match is_public(ip) {
+        true => Ok(ip),
+        false => Err("your internet provider shares one address between customers, so people outside can't reach this computer".into()),
+    }
+}
+
+/// Search the network `local` is on for a router that maps ports.
+fn discover(local: Ipv4Addr) -> Result<Router, String> {
+    if !is_local(local) {
+        return Err("this computer isn't behind a home router on that network".into());
+    }
+    let cant = |e: std::io::Error| format!("can't search the network: {e}");
+    let socket = UdpSocket::bind(SocketAddr::new(local.into(), 0)).map_err(cant)?;
+    for target in SEARCH_TARGETS {
+        let search = format!("M-SEARCH * HTTP/1.1\r\nHOST: {SSDP}\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: {target}\r\n\r\n");
+        socket.send_to(search.as_bytes(), SSDP).map_err(cant)?;
+    }
+    let deadline = Instant::now() + SEARCH_TIME;
+    let mut buf = [0u8; 2048];
+    let mut tried: Vec<RouterUrl> = Vec::new();
+    let mut last = "no router on this network opens ports for apps (UPnP may be off in its settings)".to_string();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(last);
+        }
+        socket.set_read_timeout(Some(left)).map_err(cant)?;
+        let Ok((n, SocketAddr::V4(from))) = socket.recv_from(&mut buf) else { continue };
+        let Some(url) = buf.get(..n).and_then(|d| trusted_location(d, *from.ip())) else { continue };
+        // A device that answers over and over can't keep us here.
+        if tried.contains(&url) || tried.len() >= 4 {
+            continue;
+        }
+        tried.push(url.clone());
+        match describe(&url) {
+            Ok(router) => return Ok(router),
+            Err(e) => last = e,
+        }
+    }
+}
+
+/// The description URL in a search answer from `from`, if it may be trusted.
+fn trusted_location(data: &[u8], from: Ipv4Addr) -> Option<RouterUrl> {
+    let url = RouterUrl::parse(text::ssdp_location(std::str::from_utf8(data).ok()?)?)?;
+    (is_local(from) && url.host == from).then_some(url)
+}
+
+/// Read the device description at `url` and find its WAN connection service.
+fn describe(url: &RouterUrl) -> Result<Router, String> {
+    let mut response = agent().get(url.to_string()).call().map_err(|e| format!("can't read the router's description: {e}"))?;
+    if response.status().as_u16() != 200 {
+        return Err(format!("the router answered {}", response.status().as_u16()));
+    }
+    let (service, control) = text::wan_service(&read(&mut response)?).ok_or("the router offers no port mapping")?;
+    let control = url.join(&control).ok_or("the router's control address isn't on the router")?;
+    Ok(Router { control, service })
+}
+
+fn call(router: &Router, action: &str, args: &[(&str, &str)]) -> Result<String, Failed> {
+    let sent = agent()
+        .post(router.control.to_string())
+        .header("SOAPAction", format!("\"{}#{action}\"", router.service))
+        .content_type("text/xml; charset=\"utf-8\"")
+        .send(text::soap(&router.service, action, args));
+    let mut response = sent.map_err(|e| Failed::new(format!("can't reach the router: {e}")))?;
+    let status = response.status().as_u16();
+    let body = read(&mut response).map_err(Failed::new)?;
+    if status == 200 {
+        return Ok(body);
+    }
+    let code = text::error_code(&body);
+    let text = match code {
+        Some(CONFLICT) => "the port is already open for another device".into(),
+        Some(606) => "the router doesn't let apps open ports (it is turned off in its settings)".into(),
+        Some(c) => format!("the router refused ({c})"),
+        None => format!("the router answered {status}"),
+    };
+    Err(Failed { code, text })
+}
+
+fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder().timeout_global(Some(HTTP_TIMEOUT)).http_status_as_error(false).max_redirects(0).proxy(None).build().new_agent()
+}
+
+fn read(response: &mut ureq::http::Response<ureq::Body>) -> Result<String, String> {
+    response.body_mut().with_config().limit(MAX_BODY).read_to_string().map_err(|e| format!("can't read the router's answer: {e}"))
+}
+
+/// An address anyone on the internet can send to.
+fn is_public(ip: Ipv4Addr) -> bool {
+    let [a, ..] = ip.octets();
+    !(a == 0 || a >= 224 || ip.is_loopback() || is_local(ip) || ip.is_documentation())
+}
+
+/// An address on a local network: private, link-local, or shared by a provider (RFC 6598).
+fn is_local(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    ip.is_private() || ip.is_link_local() || (a == 100 && (64..128).contains(&b))
+}
+
+/// A random port in the dynamic range.
+fn spare_port() -> u16 {
+    let mut b = [0u8; 2];
+    let _ = getrandom::fill(&mut b);
+    49152 + u16::from_be_bytes(b) % 16384
+}
+
+#[cfg(test)]
+mod tests;

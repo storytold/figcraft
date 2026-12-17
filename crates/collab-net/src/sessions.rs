@@ -40,6 +40,12 @@ impl<T> Sessions<T> {
         self.running.get(&id).map(|(session, _)| session)
     }
 
+    /// Session `id`, to change (only a host needs it, and the browser build has none).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn get_mut(&mut self, id: SessionId) -> Option<&mut T> {
+        self.running.get_mut(&id).map(|(session, _)| session)
+    }
+
     /// Every session's id, oldest first.
     pub(crate) fn ids(&self) -> Vec<SessionId> {
         self.running.keys().copied().collect()

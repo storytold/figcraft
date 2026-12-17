@@ -32,6 +32,7 @@ use crate::theme::{ACCENT, Tokens, regular, semibold};
 use crate::widgets;
 
 pub mod agent;
+pub mod private;
 
 /// In the browser: what joining needs (a page can't host, and https pages can't reach `ws://`).
 const BROWSER_NOTE: &str = tr_noop(
@@ -119,6 +120,8 @@ pub struct LiveUi {
     focus_join: bool,
     /// Share on the local network (else online, through the server in Preferences).
     pub local: bool,
+    /// Share privately instead, with people let in one by one ([`private`]).
+    pub private: bool,
     /// What the code a local network share starts with lets people do: edit, or only look (the
     /// edit code then doesn't show until it is picked).
     pub local_access: Access,
@@ -610,6 +613,10 @@ pub fn connection_banner(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) ->
 /// While you spotlight, or someone does and you stopped following them: a banner on the canvas to
 /// stop, or to follow again.
 pub fn spotlight_banner(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) {
+    // Someone waiting to be let in comes first: the two share one place.
+    if private::knock_banner(app, ctx, canvas) {
+        return;
+    }
     let live = app.session.live();
     let (text, button, cmd, params) = if live.spotlighting {
         (tr("You're spotlighting: others are asked to follow your view").to_string(), tr("Stop"), "collab.spotlight", json!({"on": false}))
@@ -808,6 +815,7 @@ pub fn share_popover(app: &mut FigApp, anchor: &egui::Response) {
             let publishing = status == Status::Connecting && role.is_none() && app.session.live().doc_uid.is_some();
             let (line, col) = match (&status, role) {
                 (Status::Off, _) => (String::new(), t.text_secondary),
+                (Status::Live, _) if share.as_ref().is_some_and(|s| s.via == Via::Private) => (private::status_line(others), t.success),
                 // On the server and not shared at the moment: the file is its owner's alone.
                 (Status::Live, _) if share.as_ref().is_some_and(|s| s.links.is_none()) => (tr("Not shared").to_string(), t.text_secondary),
                 (Status::Live, _) if share.as_ref().is_some_and(|s| s.via == Via::Online) => {
@@ -840,6 +848,7 @@ pub fn share_popover(app: &mut FigApp, anchor: &egui::Response) {
             }
             match (&status, role, &share) {
                 (Status::Off | Status::Failed { .. }, ..) => start_ui(app, ui, &t),
+                (Status::Live, _, Some(share)) if share.via == Via::Private => private::share_ui(app, ui, &t),
                 (Status::Live, _, Some(share)) if share.links.is_none() => private_ui(app, ui, &t, share),
                 (_, _, Some(share)) => share_ui(app, ui, &t, share),
                 (Status::Live, Some(Role::Host), _) => host_ui(app, ui),
@@ -1038,6 +1047,9 @@ fn joining_dialog(app: &mut FigApp, ctx: &egui::Context) -> bool {
                     ui.add(egui::Spinner::new().size(14.0));
                     widgets::label(ui, tr("Joining live session…"), t.text);
                 });
+                if let Some((id, _)) = app.ui.live.joining {
+                    private::code_line(app, ui, &t, id);
+                }
             }
             Some(reason) => widgets::label(ui, reason, t.danger),
         }
@@ -1098,13 +1110,18 @@ fn start_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
         return;
     }
     // Without a server in Preferences only the local network is left.
-    let local = hosts && (app.ui.live.local || server.is_empty());
-    if server.is_empty() {
-        widgets::label(ui, tr("Sharing on the local network (online sharing is off: no server is set in Preferences)."), t.text_secondary);
-    } else if hosts && let Some(i) = widgets::segmented_text(ui, &[tr("Online"), tr("Local network")], usize::from(local)) {
-        app.ui.live.local = i == 1;
+    let private = hosts && app.ui.live.private;
+    let local = hosts && !private && (app.ui.live.local || server.is_empty());
+    if hosts {
+        private::mode_choice(ui, &mut app.ui.live, !server.is_empty());
     }
-    if local {
+    if server.is_empty() && !private {
+        widgets::label(ui, tr("Sharing on the local network (online sharing is off: no server is set in Preferences)."), t.text_secondary);
+    }
+    if private {
+        widgets::label(ui, tr(private::NOTE), t.text_secondary);
+        local_access_choice(app, ui);
+    } else if local {
         widgets::label(ui, tr("People on your network join with a code. Nothing goes through a server."), t.text_secondary);
         local_access_choice(app, ui);
     } else {
@@ -1112,9 +1129,9 @@ fn start_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
         expiry_choice(app, ui, t);
     }
     if widgets::button(ui, tr("Start sharing"), true, true).clicked() {
-        start_sharing(app, local, &server);
+        start_sharing(app, local || private, &server);
     }
-    join_and_advanced(app, ui, t, |app, ui, t| share_advanced(app, ui, t, local, &server));
+    join_and_advanced(app, ui, t, |app, ui, t| share_advanced(app, ui, t, local || private, &server));
 }
 
 /// What the code of a local network share lets people do, picked before it starts: edit the file,
@@ -1146,10 +1163,14 @@ fn online_share_params(app: &FigApp) -> Value {
     params
 }
 
-/// Start sharing the open file on the local network, or online on `server` (the one in
-/// Preferences).
+/// Start sharing the open file from this app (`local`: on the local network, or privately), or
+/// online on `server` (the one in Preferences).
 fn start_sharing(app: &mut FigApp, local: bool, server: &str) {
-    let mut params = if local { json!({"via": "local", "access": app.ui.live.local_access.id()}) } else { online_share_params(app) };
+    let mut params = if local {
+        json!({"via": if app.ui.live.private { "private" } else { "local" }, "access": app.ui.live.local_access.id()})
+    } else {
+        online_share_params(app)
+    };
     if local && app.ui.live.this_computer {
         params["bind"] = json!("local");
     }

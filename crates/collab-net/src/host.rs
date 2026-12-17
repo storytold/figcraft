@@ -5,7 +5,8 @@
 //! [`Inbox`]. When the host stops, the session ends for everyone.
 
 use std::io;
-use std::net::{SocketAddr, TcpListener};
+use std::net::{SocketAddr, SocketAddrV4, TcpListener};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use figcraft_collab::message::{Access, ClientMsg, Hello, PROTOCOL, Peer, Presence, ServerMsg};
 use figcraft_collab::{Outgoing, Server, same_secret};
@@ -18,6 +19,7 @@ use crate::inbox::Inbox;
 use crate::invite::Endpoint;
 pub use crate::join::ENDED;
 use crate::net::NetLimits;
+use crate::portmap::Forward;
 
 /// What a hosted session needs.
 pub struct HostConfig {
@@ -44,6 +46,10 @@ pub struct HostConfig {
     /// connect over it, to exactly that certificate ([`Host::cert_sha256`] for their links). For
     /// a host others reach over a network, where the token would otherwise travel in the clear.
     pub tls: bool,
+    /// A private session: nobody gets in with `token`; each person joins with an invite of their
+    /// own ([`Host::invite`]), once, and waits until the person hosting lets them in
+    /// ([`Host::answer`]). Always over TLS.
+    pub private: bool,
 }
 
 /// A running session host. Dropping it stops it.
@@ -51,6 +57,13 @@ pub struct Host {
     hosting: Hosting,
     me: Peer,
     cert_sha256: Option<[u8; 32]>,
+    file: String,
+    private: bool,
+    /// The last invite's number.
+    invites: AtomicU32,
+    /// Where the port is open to people on other networks, while the person hosting wants it.
+    outside: Option<Forward>,
+    inbox: Inbox,
 }
 
 /// The app's one file and its tokens: whoever has the edit token edits, whoever has the view
@@ -61,11 +74,17 @@ struct OneFile {
     token: String,
     view: Option<String>,
     comment: Option<String>,
+    /// A private session: the lobby decides who gets in, never a token on its own (a team library
+    /// connection or the like gets nothing).
+    private: bool,
 }
 
 impl Backend for OneFile {
     /// Let in a hello for `file` with `token`, with what its token allows.
     fn admit(&mut self, file: &str, token: &str) -> Result<Admission, String> {
+        if self.private {
+            return Err("this session is private: join it with its invite link".into());
+        }
         if file != self.file {
             return Err("this invite is for another file or an earlier session".into());
         }
@@ -113,7 +132,7 @@ impl Host {
             )));
         }
         // A new certificate each session: an old invite's pin never matches a later session.
-        let (tls, cert_sha256) = match cfg.tls {
+        let (tls, cert_sha256) = match cfg.tls || cfg.private {
             true => {
                 let cert = crate::cert::generate().map_err(io::Error::other)?;
                 (Some(crate::cert::server_config(&cert).map_err(io::Error::other)?), Some(cert.sha256))
@@ -152,10 +171,10 @@ impl Host {
             }
         }
         let me = server.peers().find(|p| p.client_id == me).cloned().ok_or_else(|| io::Error::other("the host didn't join its own session"))?;
-        let backend = OneFile { file: cfg.file.clone(), token: cfg.token, view: cfg.view_token, comment: cfg.comment_token };
-        let local = Local { file: cfg.file, server, id: me.client_id, inbox };
+        let backend = OneFile { file: cfg.file.clone(), token: cfg.token, view: cfg.view_token, comment: cfg.comment_token, private: cfg.private };
+        let local = Local { file: cfg.file.clone(), server, id: me.client_id, inbox: inbox.clone(), lobby: cfg.private };
         let hosting = Hosting::start(listener, backend, cfg.limits, Some(local), tls)?;
-        Ok(Host { hosting, me, cert_sha256 })
+        Ok(Host { hosting, me, cert_sha256, file: cfg.file, private: cfg.private, invites: AtomicU32::new(0), outside: None, inbox })
     }
 
     /// Where it listens.
@@ -203,6 +222,54 @@ impl Host {
         self.hosting.remove(id);
     }
 
+    /// A new invite to a private session, for one person, with `access`: its number and secret.
+    pub fn invite(&self, access: Access) -> Result<(u32, String), String> {
+        if !self.private {
+            return Err("this session isn't private: its own link is its invite".into());
+        }
+        let token = crate::token::secret()?;
+        let id = self.invites.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        self.hosting.invite(id, token.clone(), access);
+        Ok((id, token))
+    }
+
+    /// Let in, or turn away, who waits as `request`.
+    pub fn answer(&self, request: u32, admit: bool) {
+        self.hosting.answer(request, admit);
+    }
+
+    /// Open the session's port on the home router for people on other networks, or close it. Only
+    /// a private session, where an invite alone lets nobody in. Returns at once: what the router
+    /// says arrives as [`Event::Outside`].
+    pub fn outside(&mut self, open: bool) -> Result<(), String> {
+        if !self.private {
+            return Err("only a private session can be opened to other networks".into());
+        }
+        // Closes one that is open, or on its way.
+        self.outside = None;
+        if !open {
+            return Ok(());
+        }
+        let SocketAddr::V4(at) = self.addr() else { return Err("the router opens ports for IPv4 addresses only".into()) };
+        if at.ip().is_loopback() {
+            return Err("this session is shared on this computer only".into());
+        }
+        let inbox = self.inbox.clone();
+        let report = move |r: Result<SocketAddrV4, String>| inbox.push(Event::Outside(r.map(|a| a.to_string())));
+        self.outside = Some(Forward::start(at, report).map_err(|e| format!("can't ask the router: {e}"))?);
+        Ok(())
+    }
+
+    /// Where people outside reach the session, once its port is open to them.
+    pub fn outside_address(&self) -> Option<SocketAddr> {
+        self.outside.as_ref().and_then(Forward::address).map(SocketAddr::V4)
+    }
+
+    /// The session's file id (in its invites).
+    pub fn file(&self) -> &str {
+        &self.file
+    }
+
     /// Cut every connection as a network failure would (no close frame).
     #[cfg(test)]
     pub(crate) fn cut_connections(&self) {
@@ -211,6 +278,7 @@ impl Host {
 
     /// End the session: everyone is told and disconnected, the port is released.
     pub fn stop(&mut self) {
+        self.outside = None;
         self.hosting.stop();
     }
 }

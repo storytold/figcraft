@@ -1,7 +1,8 @@
 use figcraft_doc::NodeId;
 
 use super::host::hosting_json;
-use super::types::{NO_SESSION, SessionId, Share, SharedLink, Status};
+use super::private::Private;
+use super::types::{NO_SESSION, SessionId, Share, SharedLink, Status, Via};
 use super::{
     Access, Arc, Client, EditingText, EngineError, EngineRecompute, FollowedView, Live, Result, ServerMsg, Session, Value, ViewState, bad, busy,
     close, code, editing_of, json,
@@ -576,7 +577,7 @@ impl Session {
                 json!({
                     "via": sh.via,
                     "access": sh.access.id(),
-                    "shared": sh.links.is_some(),
+                    "shared": sh.links.is_some() || sh.via == Via::Private,
                     "editCode": code(edit),
                     "viewCode": code(view),
                     "commentCode": code(comment),
@@ -586,6 +587,8 @@ impl Session {
                     "expires": sh.links.as_ref().and_then(|s| s.expires),
                 })
             }),
+            "private": l.private.as_ref().map(Private::json),
+            "sessionCode": l.code,
             "hosting": l.hosting.as_ref().map(hosting_json),
             "follow": l.follow,
             "signals": l.signals,

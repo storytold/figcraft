@@ -68,6 +68,7 @@ mod events;
 mod high_five;
 mod host;
 mod join;
+mod private;
 mod sync;
 mod types;
 
@@ -77,6 +78,7 @@ pub use host::{MAX_REPORT, hosting_json, with_key};
 pub(crate) use host::{clean_shared, share_answer};
 pub use join::{can_remove_people, specs};
 pub(crate) use join::{join_library_main, start_join};
+pub use private::{Invitation, Knock, Outside, Private};
 pub use types::{
     Bind, DEFAULT_SERVER, Event, HostOptions, HttpResponse, LiveLink, MAX_NAME, MAX_PEERS, MAX_SELECTION, MAX_WEB_BYTES, NO_HOSTING, NO_HTTP,
     NO_SESSION, NO_WEB, NetReply, NetRequest, ONLINE_OFF, PEOPLE, PageInfo, PublishOptions, Published, Role, SessionId, SessionInfo, Share, Shared,
@@ -137,6 +139,10 @@ pub struct Live {
     pub published: Option<Published>,
     /// The session was started by sharing with a join code (`collab.share`): how, and its codes.
     pub share: Option<Share>,
+    /// A private session this app hosts: who waits to be let in, and its unused invites.
+    pub private: Option<Private>,
+    /// Joining a host on its own certificate: the code to read to them if they ask who you are.
+    pub code: Option<String>,
     /// What the server of the file you're in says about its hosting (operator, terms, expiry);
     /// a server that says it takes reports (`collab.report`).
     pub hosting: Option<HostInfo>,
@@ -232,6 +238,10 @@ impl Live {
         let info = self.info.as_ref();
         match &self.share {
             Some(sh) if sh.via == Via::Local => info.and_then(|i| i.way_in(sh.access)).unzip(),
+            // Each invite is one person's: the latest one nobody has used.
+            Some(sh) if sh.via == Via::Private => {
+                self.private.as_ref().and_then(|p| p.invites.last()).map(|i| (i.way.link.as_str(), i.way.url.as_str())).unzip()
+            }
             _ => (info.map(|i| i.link.as_str()), info.map(|i| i.url.as_str())),
         }
     }
@@ -355,7 +365,7 @@ impl Live {
     /// yours on a server that only you get into now, `None` no session (or one still on its way).
     pub fn shared(&self) -> Option<bool> {
         let there = matches!(self.status, Status::Live | Status::Reconnecting { .. });
-        there.then(|| self.share.as_ref().is_none_or(|s| s.links.is_some()))
+        there.then(|| self.share.as_ref().is_none_or(|s| s.links.is_some() || s.via == Via::Private))
     }
 
     /// The name of the session's file, once known.

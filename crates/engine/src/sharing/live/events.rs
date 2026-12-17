@@ -56,6 +56,7 @@ fn welcome_in(live: &mut Live, mut info: SessionInfo, peers: Vec<Peer>) {
         info.pages = old.pages.clone();
     }
     live.status = Status::Live;
+    live.code = None;
     live.info = Some(info);
     live.peers = peers.into_iter().take(MAX_PEERS).map(|p| (p.client_id, p)).collect();
     live.presence.retain(|id, _| live.peers.contains_key(id));
@@ -221,6 +222,7 @@ impl Session {
             Event::Library { link, reply } => return self.library_answer(&link, reply),
             Event::LibraryPublished { library, version } => return self.library_published(id, &library, version),
             Event::Net { job, reply } => return self.background_answer(job, *reply),
+            Event::Outside(r) => return super::private::outside_now(self, id, r),
             e => e,
         };
         // A session left meanwhile: what was still on its way is dropped.
@@ -252,6 +254,12 @@ impl Session {
                 }
                 live.peers.insert(p.client_id, p);
             }
+            Event::Lobby { waiting, closed } => {
+                if let Some(name) = live.private.as_mut().and_then(|p| p.update(waiting, &closed)) {
+                    self.message = Some(format!("{name} asks to join{behind}: let them in or turn them away in Share"));
+                }
+            }
+            Event::Code(code) => live.code = Some(code),
             Event::PeerLeft(peer) => {
                 live.presence.remove(&peer);
                 live.chats.remove(&peer);
@@ -318,7 +326,7 @@ impl Session {
                     Some(error.map_or_else(|| "Your report was sent to the server's operator".into(), |e| format!("The report wasn't sent: {e}")));
             }
             // Answered above.
-            Event::Library { .. } | Event::LibraryPublished { .. } | Event::Net { .. } => {}
+            Event::Library { .. } | Event::LibraryPublished { .. } | Event::Net { .. } | Event::Outside(_) => {}
         }
     }
 

@@ -243,6 +243,7 @@ fn serve(mut stream: TcpStream, conn: u64, hub: &Sender<HubIn>, limits: NetLimit
         None if health_check(&mut stream, Instant::now() + limits.hello_timeout) => return,
         None => None,
     };
+    let code = tls.as_ref().and_then(|t| crate::tls::session_code(t));
     let peer = match stream.peer_addr() {
         Ok(a) => a.ip().to_canonical(),
         Err(e) => {
@@ -361,8 +362,9 @@ fn serve(mut stream: TcpStream, conn: u64, hub: &Sender<HubIn>, limits: NetLimit
                     end(Some(BUSY));
                 } else {
                     let (admitted, verdict) = sync_channel(1);
-                    let opened =
-                        sock.try_clone().is_ok_and(|s| hub.send(HubIn::Open { conn, ip, first, out: out.clone(), sock: s, bytes, admitted }).is_ok());
+                    let opened = sock
+                        .try_clone()
+                        .is_ok_and(|s| hub.send(HubIn::Open { conn, ip, first, out: out.clone(), sock: s, bytes, admitted, code }).is_ok());
                     // Nothing more is read until the hub took the connection in (its token checked):
                     // only then may it send messages of the full size.
                     if opened && verdict.recv().is_ok() && ws.get_ref().set_read_timeout(Some(idle)).is_ok() {
