@@ -45,10 +45,12 @@ const READ_METHODS: &[&str] = &["document.inspect", "node.get", "ui.render", "ui
 
 /// Whether the window may run one call (`method` with `params`) for a Developer Mode turn: what
 /// the reading tools send, and nothing else. The window checks every call with it, so a tool the
-/// agent's own gate let through by mistake still changes nothing.
+/// agent's own gate let through by mistake still changes nothing. `ui.render` and `ui.screenshot`
+/// are let through only without a `path`, which would make them write a file.
 pub fn dispatch_allows(method: &str, params: &Value) -> bool {
     match method {
         "engine.execute" => params.get("command").and_then(Value::as_str).is_some_and(|c| READ_COMMANDS.contains(&c) || HELPER_COMMANDS.contains(&c)),
+        "ui.render" | "ui.screenshot" => !params.get("path").is_some_and(Value::is_string),
         m => READ_METHODS.contains(&m),
     }
 }
@@ -320,6 +322,12 @@ mod tests {
         // The window's own check: reading calls pass, edits and gestures don't.
         assert!(dispatch_allows("engine.execute", &json!({"command": "inspect.code"})));
         assert!(dispatch_allows("node.get", &json!({"id": 1})));
+        // A render or screenshot is read-only until it is given a file to write.
+        assert!(dispatch_allows("ui.render", &json!({})));
+        assert!(dispatch_allows("ui.render", &json!({"ids": [1], "scale": 2})));
+        assert!(!dispatch_allows("ui.render", &json!({"path": "x.png"})));
+        assert!(dispatch_allows("ui.screenshot", &json!({})));
+        assert!(!dispatch_allows("ui.screenshot", &json!({"path": "x.png"})));
         for (method, params) in [
             ("engine.execute", json!({"command": "node.create"})),
             ("engine.execute", json!({"command": "file.exportLayers"})),
