@@ -544,6 +544,11 @@ fn as_masking_made_it(doc: &Document, n: &Node) -> bool {
         && n.measurements.is_empty()
         // Another layer's measurement can end on the group; the layers would not be what it measures.
         && !doc.nodes().any(|o| o.measurements.iter().any(|m| m.to == Some(n.id)))
+        // A board connector can end on it too.
+        && !doc.nodes().any(|o| match &o.board {
+            Some(figcraft_doc::BoardItem::Connector(c)) => [&c.from, &c.to].into_iter().any(|e| matches!(e, figcraft_doc::End::Node { node, .. } if *node == n.id)),
+            _ => false,
+        })
         // Its visibility or content may be driven by a component property, and as an operand of a
         // boolean group it is one shape: the layers inside would not be.
         && n.prop_refs.is_empty()

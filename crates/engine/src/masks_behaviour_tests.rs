@@ -126,6 +126,7 @@ fn release_mask_keeps_a_group_with_a_note_or_constraints() {
         "component property",
         "boolean operand",
         "locked proportions",
+        "board connector",
     ] {
         let mut s = Session::new();
         let a = rect(&mut s, 0.0, 0.0, 50.0, 50.0, "#000000", None);
@@ -157,6 +158,14 @@ fn release_mask_keeps_a_group_with_a_note_or_constraints() {
             }
             "boolean operand" => {
                 s.doc_mut().unwrap().get_mut(g).unwrap().bool_op = Some(figcraft_doc::BoolOp::Subtract);
+            }
+            "board connector" => {
+                // A connector on the board ends on the group.
+                let line = rect(&mut s, 300.0, 0.0, 20.0, 20.0, "#00FF00", None);
+                let end = figcraft_doc::End::Node { node: g, side: figcraft_doc::Side::Right, at: None };
+                let to = figcraft_doc::End::Point { x: 500.0, y: 0.0 };
+                let link = figcraft_doc::Connector { from: end, to, routing: figcraft_doc::Routing::Straight, path: None, branch: false };
+                s.doc_mut().unwrap().get_mut(line).unwrap().board = Some(figcraft_doc::BoardItem::Connector(link));
             }
             "locked proportions" => {
                 s.doc_mut().unwrap().get_mut(g).unwrap().constrain_proportions = true;
