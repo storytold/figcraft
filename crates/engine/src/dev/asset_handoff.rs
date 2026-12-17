@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use figcraft_color::{Paint, PaintKind};
-use figcraft_doc::{Document, ExportFormat, ImageData, NodeId};
+use figcraft_doc::{Document, ExportFormat, ExportSetting, ExportSize, ImageData, NodeId};
 use serde_json::{Value, json};
 
 use crate::cmd::CommandSpec;
@@ -148,32 +148,59 @@ fn collect(doc: &Document, listed: &[Asset]) -> (BTreeMap<String, File>, Vec<Val
         if asset.kind == AssetKind::Image {
             continue;
         }
-        let name = doc.node(asset.id).map(|n| n.name.clone()).unwrap_or_default();
         for setting in &asset.settings {
-            let scale = export_scale(doc, &[asset.id], setting);
-            let bytes = match export_file(doc, &[asset.id], setting, scale) {
-                Ok((bytes, _)) => bytes,
-                Err(e) => {
-                    skipped.push(json!({"id": asset.id, "name": name, "why": e.to_string()}));
-                    continue;
-                }
-            };
-            let hash = figcraft_format::image_hash(&bytes);
-            let vector = matches!(setting.format, ExportFormat::Svg);
-            let file = File {
-                name: format!("{}.{}", file_stem(&hash), setting.format.ext()),
-                hash,
-                bytes: Arc::new(bytes),
-                source: if vector { "vector" } else { "rendered" },
-                format: setting.format.ext().to_string(),
-                size: None,
-                layers: vec![json!({"id": asset.id, "name": name})],
-                adjustments: vec![],
-            };
-            add(&mut files, file);
+            render(doc, asset.id, setting, &mut files, &mut skipped);
         }
     }
     (files, skipped)
+}
+
+/// Adds layer `id` drawn by export `setting`, or why it can't be.
+fn render(doc: &Document, id: NodeId, setting: &ExportSetting, files: &mut BTreeMap<String, File>, skipped: &mut Vec<Value>) {
+    let name = doc.node(id).map(|n| n.name.clone()).unwrap_or_default();
+    let scale = export_scale(doc, &[id], setting);
+    let bytes = match export_file(doc, &[id], setting, scale) {
+        Ok((bytes, _)) => bytes,
+        Err(e) => {
+            skipped.push(json!({"id": id, "name": name, "why": e.to_string()}));
+            return;
+        }
+    };
+    let hash = figcraft_format::image_hash(&bytes);
+    let vector = matches!(setting.format, ExportFormat::Svg);
+    let file = File {
+        name: format!("{}.{}", file_stem(&hash), setting.format.ext()),
+        hash,
+        bytes: Arc::new(bytes),
+        source: if vector { "vector" } else { "rendered" },
+        format: setting.format.ext().to_string(),
+        size: None,
+        layers: vec![json!({"id": id, "name": name})],
+        adjustments: vec![],
+    };
+    add(files, file);
+}
+
+/// The `fallback` export setting: how requested layers without export settings render, if asked.
+fn fallback_setting(cmd: &str, p: &Value) -> Result<Option<ExportSetting>> {
+    let f = match get(p, "fallback") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Object(f)) => f,
+        Some(_) => return Err(bad(cmd, "fallback: {format?, scale?}")),
+    };
+    let format = match f.get("format") {
+        None | Some(Value::Null) => ExportFormat::Png,
+        Some(Value::String(s)) => ExportFormat::from_ext(s).ok_or_else(|| bad(cmd, "fallback.format: png|jpg|svg|pdf|webp|xml"))?,
+        Some(_) => return Err(bad(cmd, "fallback.format: png|jpg|svg|pdf|webp|xml")),
+    };
+    let size = match f.get("scale") {
+        None | Some(Value::Null) => ExportSize::default(),
+        Some(v) => v
+            .as_f64()
+            .and_then(|value| ExportSize::Scale { value }.checked())
+            .ok_or_else(|| bad(cmd, format!("fallback.scale: a number above 0, up to {}", ExportSize::MAX_SCALE)))?,
+    };
+    Ok(Some(ExportSetting { format, size, ..Default::default() }))
 }
 
 /// Whether `path` already holds exactly `file`.
@@ -189,12 +216,21 @@ fn export_assets(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::String(d)) if !d.trim().is_empty() => Some(d.clone()),
         Some(_) => return Err(bad(cmd, "dir: a folder")),
     };
+    let fallback = fallback_setting(cmd, p)?;
     let doc = s.doc()?;
     // Nothing named and nothing selected: the whole page. Anything named must be layers.
     let named = get(p, "ids").is_some() || get(p, "id").is_some();
     let ids = if !named && s.selection().is_empty() { vec![s.page()?] } else { req_targets(cmd, s, p)? };
     let found = assets(doc, &ids);
-    let (files, skipped) = collect(doc, &found);
+    let (mut files, mut skipped) = collect(doc, &found);
+    // A requested layer with no export settings of its own renders whole, next to its parts.
+    if let Some(setting) = &fallback {
+        for &id in &ids {
+            if doc.node(id).is_some_and(|n| n.exports.is_empty() && !n.is_page()) {
+                render(doc, id, setting, &mut files, &mut skipped);
+            }
+        }
+    }
     let mut listed = Vec::with_capacity(files.len());
     let (mut written, mut reused) = (0usize, 0usize);
     for file in files.values() {
@@ -242,7 +278,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![spec!(
         "file.exportAssets",
         "Export assets",
-        "{ids? (default the selection, else the page), dir? (write them there; without it they are only listed)}  the images and vectors in and under the layers as files named by their content: images as the file's original bytes, vectors as SVG, layers with export settings by those settings. A file already there isn't written again  → {assets: [{file, hash, source: original|vector|rendered, format, bytes, width?, height?, layers, adjustments?, path?}], skipped: [{id, name, why}], dir?, written?, reused?, truncated?}",
+        "{ids? (default the selection, else the page), dir? (write them there; without it they are only listed), fallback? {format? (png), scale? (1)} (also render each requested layer that has no export settings, whole)}  the images and vectors in and under the layers as files named by their content: images as the file's original bytes, vectors as SVG, layers with export settings by those settings. A file already there isn't written again  → {assets: [{file, hash, source: original|vector|rendered, format, bytes, width?, height?, layers, adjustments?, path?}], skipped: [{id, name, why}], dir?, written?, reused?, truncated?}",
         false,
         export_assets
     )]

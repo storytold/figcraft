@@ -211,3 +211,48 @@ fn a_rotation_is_reported_as_it_is_drawn() {
     assert_eq!(rotated(&mut s, 30_000_001)[0]["changes"]["rotation"], 90, "no overflow");
     assert!(rotated(&mut s, i32::MIN).is_null(), "i32::MIN is whole turns");
 }
+
+/// A 100 × 50 frame holding `bytes`, at `x`.
+fn frame_with_image(s: &mut Session, x: i32, bytes: &[u8]) -> u64 {
+    let frame = s.execute("node.create", &json!({"type": "frame", "x": x, "y": 0, "width": 100, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    s.execute("image.place", &json!({"data": data, "parent": frame, "x": 0, "y": 0, "width": 100, "height": 50})).unwrap();
+    frame
+}
+
+#[test]
+fn a_fallback_renders_requested_layers_without_settings_next_to_their_parts() {
+    let (mut s, dir) = (session(), folder("fallback"));
+    let photo = image_bytes(image::ImageFormat::Jpeg, 9);
+    let plain = frame_with_image(&mut s, 0, &photo);
+    let configured = s.execute("node.create", &json!({"type": "frame", "x": 200, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    s.execute("export.add", &json!({"ids": [configured], "setting": {"size": "1x", "format": "svg"}})).unwrap();
+    let params = json!({"ids": [plain, configured], "dir": dir, "fallback": {"format": "png", "scale": 2}});
+
+    let first = export(&mut s, params.clone());
+    let of = |layer: u64, source: &str| {
+        assets(&first).iter().find(|a| a["source"] == source && a["layers"].as_array().unwrap().iter().any(|l| l["id"] == layer)).cloned()
+    };
+    let composite = of(plain, "rendered").expect("the plain frame rendered");
+    let png = image::open(composite["path"].as_str().unwrap()).unwrap();
+    assert_eq!((png.width(), png.height()), (200, 100), "at the fallback scale");
+    let original = assets(&first).iter().find(|a| a["source"] == "original").expect("the photo itself");
+    assert_eq!(std::fs::read(original["path"].as_str().unwrap()).unwrap(), photo);
+    assert!(of(configured, "vector").is_some(), "its own setting: {first}");
+    assert!(of(configured, "rendered").is_none(), "no fallback for a layer with settings: {first}");
+    assert_eq!(first["written"], 3, "{first}");
+
+    let second = export(&mut s, params);
+    assert_eq!((second["written"].as_u64(), second["reused"].as_u64()), (Some(0), Some(3)));
+}
+
+#[test]
+fn without_a_fallback_a_plain_frame_gives_only_its_parts_and_a_bad_one_is_refused() {
+    let mut s = session();
+    let plain = frame_with_image(&mut s, 0, &image_bytes(image::ImageFormat::Png, 10));
+    let v = export(&mut s, json!({"ids": [plain]}));
+    assert!(assets(&v).iter().all(|a| a["source"] == "original"), "{v}");
+    for bad in [json!({"scale": 0}), json!({"format": "gifx"}), json!("png")] {
+        assert!(s.execute("file.exportAssets", &json!({"ids": [plain], "fallback": bad})).is_err(), "{bad}");
+    }
+}
