@@ -552,6 +552,14 @@ fn as_masking_made_it(doc: &Document, n: &Node) -> bool {
         // Its visibility or content may be driven by a component property, and as an operand of a
         // boolean group it is one shape: the layers inside would not be.
         && n.prop_refs.is_empty()
+        // A prototype action on another layer can send the viewer to the group (scroll to, navigate,
+        // open as an overlay…): the layers would not be what it goes to.
+        && !doc.nodes().any(|o| o.interactions.iter().any(|i| figcraft_doc::proto::walk(&i.actions).any(|a| a.dest() == Some(n.id))))
+        // Fixed or sticky in a scrolling frame is the group's own: its layers would scroll.
+        && n.scroll_position == Default::default()
+        // A copy in a component instance keeps the structure of its main: ungrouping it there is
+        // refused and takes the whole command with it, so only its mask is released.
+        && !crate::assets::components::inside_instance(doc, n.id)
         && n.bool_op.is_none()
         && !n.constrain_proportions
         && !n.parent.and_then(|p| doc.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::BooleanOp { .. }))
