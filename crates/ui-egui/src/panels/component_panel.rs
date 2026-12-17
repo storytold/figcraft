@@ -232,11 +232,12 @@ fn fill_choices(comps: &[(NodeId, String)], only_preferred: bool) -> &[(NodeId, 
 
 /// The fill menu of slot `slot` inside an instance: its preferred components first, then every
 /// component of `comps` ([`fill_choices`]), under a search field as in the swap menus; then, in
-/// place while those scroll, select the slot and reset it to the main's default content.
+/// place while those scroll, select the slot, clear it and reset it to the main's default content.
 fn slot_fill(app: &mut FigApp, ui: &mut Ui, doc: &Document, slot: NodeId, preferred: &[NodeId], comps: &[(NodeId, String)], w: f32) {
     let edited = slot_edited(doc, slot);
-    let label = match (edited, doc.node(slot).map_or(0, |n| n.children.len())) {
-        (false, 0) => tr("Empty").to_string(),
+    let count = doc.node(slot).map_or(0, |n| n.children.len());
+    let label = match (edited, count) {
+        (_, 0) => tr("Empty").to_string(),
         (false, _) => tr("Default content").to_string(),
         (true, k) => trn("{n} layers", k, &[]),
     };
@@ -255,6 +256,10 @@ fn slot_fill(app: &mut FigApp, ui: &mut Ui, doc: &Document, slot: NodeId, prefer
     let footer = |ui: &mut Ui| {
         if menu_item(ui, tr("Select slot"), "") {
             cmd = Some(("select.set", json!({"ids": [slot.0]})));
+            ui.close();
+        }
+        if count > 0 && menu_item(ui, tr("Clear slot"), "") {
+            cmd = Some(("instance.clearSlot", json!({"id": slot.0})));
             ui.close();
         }
         if edited && menu_item(ui, tr("Reset slot"), "") {

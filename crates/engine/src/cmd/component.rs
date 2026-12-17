@@ -20,7 +20,9 @@ mod instance;
 mod props;
 mod variants;
 
-use instance::{detach, make_slot, push_changes, remove_slot, reset_instance, reset_override, reset_slot, restore_main, slot_insert, swap};
+use instance::{
+    clear_slot, detach, make_slot, push_changes, remove_slot, reset_instance, reset_override, reset_slot, restore_main, slot_insert, swap,
+};
 pub(crate) use instance::{swap_at, swap_instance};
 use props::{add_prop, bind_prop, delete_prop, edit_prop, set_props};
 pub(crate) use props::{apply_prop_bindings, check_prop_binding, describe_props};
@@ -176,6 +178,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "{id? (a slot inside an instance, or the instance with `slot`), slot?}  (back to the main's default content)",
             true,
             reset_slot
+        ),
+        spec!(
+            "instance.clearSlot",
+            "Clear slot",
+            "{id? (a slot inside an instance, or the instance with `slot`), slot?}  (leaves it empty on purpose; instance.resetSlot brings back the main's default content) → {id, changed}",
+            true,
+            clear_slot
         ),
         spec!(
             "component.hideWhenPublishing",
