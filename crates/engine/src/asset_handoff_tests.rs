@@ -193,6 +193,43 @@ fn a_malformed_target_is_refused_rather_than_read_as_the_selection() {
     }
 }
 
+/// `file.exportImage` writes the imported file of a cropped layer byte for byte after a save and
+/// reopen, while a 1× render of the layer is the crop.
+#[test]
+fn the_original_of_a_cropped_image_survives_a_save_and_its_render_is_the_crop() {
+    let dir = folder("original-image");
+    let jpeg = {
+        let img = image::RgbImage::from_fn(1200, 800, |x, y| image::Rgb([(x % 256) as u8, (y % 256) as u8, 40]));
+        let mut out = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Jpeg).unwrap();
+        out
+    };
+    let mut s = session();
+    let id = place(&mut s, &jpeg);
+    s.execute("node.set", &json!({"ids": [id], "props": {"width": 120, "height": 120}})).unwrap();
+    let saved = dir.join("cropped.figcraft");
+    s.execute("file.save", &json!({"path": saved})).unwrap();
+    let mut s = Session::empty();
+    s.execute("file.open", &json!({"path": saved})).unwrap();
+
+    let out = dir.join("photo.jpg");
+    let r = s.execute("file.exportImage", &json!({"ids": [id], "path": out})).unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), jpeg, "the imported file, not re-encoded or cropped");
+    assert_eq!((r["format"].as_str(), r["width"].as_u64(), r["height"].as_u64()), (Some("jpg"), Some(1200), Some(800)));
+    assert!(r.get("data").is_none(), "written, not returned");
+
+    let png = s.execute("file.export", &json!({"ids": [id], "format": "png", "scale": 1})).unwrap();
+    let png = base64::engine::general_purpose::STANDARD.decode(png["data"].as_str().unwrap()).unwrap();
+    let rendered = image::load_from_memory(&png).unwrap();
+    assert_eq!((rendered.width(), rendered.height()), (120, 120), "the layer at its canvas size");
+
+    for p in [json!({"ids": [id]}), json!({"ids": [id], "path": ""}), json!({"ids": [id], "path": 3})] {
+        assert!(s.execute("file.exportImage", &p).is_err(), "{p}");
+    }
+    let rect = s.execute("node.create", &json!({"type": "rectangle", "width": 10, "height": 10})).unwrap();
+    assert!(s.execute("file.exportImage", &json!({"ids": [rect["id"]], "path": dir.join("none.png")})).is_err(), "no image fill");
+}
+
 /// A rotation is reported as the renderer draws it: whole quarter turns, `rem_euclid(4)` of them.
 #[test]
 fn a_rotation_is_reported_as_it_is_drawn() {
