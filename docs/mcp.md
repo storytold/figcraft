@@ -2217,9 +2217,10 @@ most when it can't be reached).
   don't reach it.
 - `instance.swapAt {component, x, y}` swaps the instance at a page point: of the instances under
   it (innermost first), the first showing a variant of the same component set, else the innermost
-  (never one inside the dropped component); only text layers keep their overrides. The Assets
-  panel does this when a component is dropped onto an instance with Alt (Option) held,
-  highlighting that instance while dragging.
+  (never one inside the dropped component); with `nested: true`, the innermost one. Only text
+  layers keep their overrides. The Assets panel does this when a component is dropped onto an
+  instance with Alt (Option) held, highlighting that instance while dragging; with Alt+Ctrl
+  (Option+Command) held, it targets the innermost (nested) instance.
 - Instance swap properties offer **preferred values**: `component.addProperty {type:
   "instanceSwap", default, preferred? [component or set ids]}` and `component.editProperty {name,
   preferred}`; `component.properties` lists them, and the Design panel's swap menus show them first.
