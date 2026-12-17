@@ -372,7 +372,7 @@ fn a_timeline_whose_files_all_fail_to_open_encodes_no_sound() {
 /// until its file opened: both formats carry the sound at its place, for the timeline's length.
 #[test]
 fn a_track_late_on_the_timeline_plays_at_its_place_in_both_formats() {
-    use crate::video::{CodecId, Mp4Encoder, WebmWriter};
+    use crate::video::{CodecId, DEFAULT_QUALITY, Mp4Encoder, WebmWriter};
     use figcraft_doc::anim::motion::AudioTrack;
     let wav = crate::audio::test_wav(500, 8000);
     let track = AudioTrack { start_ms: 1500, ..AudioTrack::new(0, "Tune", "abc", 500) };
@@ -380,9 +380,9 @@ fn a_track_late_on_the_timeline_plays_at_its_place_in_both_formats() {
     let frame = [90u8, 90, 90, 255].repeat(16);
     let (sound, lost) = soundtrack(&wav, track.clone(), ms, CodecId::Aac);
     assert!(lost.is_empty(), "{lost:?}");
-    let mut mp4 = Mp4Encoder::with_sound(4, 4, 10, sound).unwrap();
+    let mut mp4 = Mp4Encoder::with_sound(4, 4, 10, sound, DEFAULT_QUALITY).unwrap();
     let (sound, _) = soundtrack(&wav, track, ms, CodecId::Opus);
-    let mut webm = WebmWriter::with_sound(4, 4, 10, sound).unwrap();
+    let mut webm = WebmWriter::with_sound(4, 4, 10, sound, DEFAULT_QUALITY).unwrap();
     for _ in 0..25 {
         mp4.push(&frame).unwrap();
         webm.push(&frame).unwrap();
@@ -397,5 +397,52 @@ fn a_track_late_on_the_timeline_plays_at_its_place_in_both_formats() {
         let (before, during, after) = (loudest(0, 1400), loudest(1600, 1900), loudest(2100, 2500));
         assert!(during > 0.2, "{format}: the tone plays while the track does: {during}");
         assert!(before < during / 10.0 && after < during / 10.0, "{format}: quiet before and after it: {before} {during} {after}");
+    }
+}
+
+/// A lower quality makes a smaller file of the same picture size, timing and frames, in both formats.
+#[test]
+fn a_lower_quality_video_is_smaller_with_the_same_size_timing_and_frames() {
+    use crate::video::{DEFAULT_QUALITY, Mp4Encoder, WebmWriter};
+    let (w, h, fps, count) = (64u32, 48u32, 10u32, 12u32);
+    // Fine detail that moves every frame, so the encoder has something to give up.
+    let frame = |f: u32| -> Vec<u8> {
+        (0..w * h)
+            .flat_map(|i| {
+                let (x, y) = (i % w + f * 3, i / w + f);
+                let v = |k: u32| ((x * 37 + y * 91 + k * 53) ^ (x * y + k)) as u8;
+                [v(0), v(1), v(2), 255]
+            })
+            .collect()
+    };
+    let mp4 = |q| {
+        let mut out = Mp4Encoder::with_sound(w, h, fps, None, q).unwrap();
+        (0..count).for_each(|f| out.push(&frame(f)).unwrap());
+        out.finish(u64::from(count * 1000 / fps)).unwrap()
+    };
+    let webm = |q| {
+        let mut out = WebmWriter::with_sound(w, h, fps, None, q).unwrap();
+        (0..count).for_each(|f| out.push(&frame(f)).unwrap());
+        out.finish().unwrap()
+    };
+    let shape = |bytes: &[u8]| {
+        let mut p = Player::new(Clip::open(Arc::new(bytes.to_vec())).expect("plays")).unwrap();
+        let (secs, per_frame) = p.clip().timing();
+        assert!((0..count).all(|f| p.frame_at((f64::from(f) + 0.5) / f64::from(fps)).is_some()), "every frame decodes");
+        (crate::video::size(bytes), (secs * 1e6).round(), (secs / per_frame).round())
+    };
+    for (format, make) in [("mp4", &mp4 as &dyn Fn(u8) -> Vec<u8>), ("webm", &webm)] {
+        let files: Vec<Vec<u8>> = [20, 50, DEFAULT_QUALITY, 95].into_iter().map(make).collect();
+        assert!(
+            files.windows(2).all(|p| p[0].len() < p[1].len()),
+            "{format}: each quality up is larger: {:?}",
+            files.iter().map(Vec::len).collect::<Vec<_>>()
+        );
+        let shapes: Vec<_> = files.iter().map(|f| shape(f)).collect();
+        assert!(shapes.iter().all(|s| *s == shapes[0]), "{format}: {shapes:?}");
+        assert_eq!(shapes[0].2, f64::from(count), "{format}: every frame is kept");
+        // Past either end is that end, not a crash.
+        assert_eq!(make(0), make(1), "{format}");
+        assert_eq!(make(255), make(100), "{format}");
     }
 }
