@@ -85,6 +85,23 @@ fn a_layer_pasted_into_a_set_becomes_a_variant() {
 }
 
 #[test]
+fn a_section_pasted_into_a_set_does_not_resize_it() {
+    let mut s = Session::new();
+    let set = set(&mut s);
+    let size = |s: &Session| {
+        let n = s.doc().unwrap().node(set).unwrap();
+        (n.width, n.height)
+    };
+    let before = size(&s);
+    let sec = id(&ex(&mut s, "node.create", json!({"type": "section", "x": 900, "y": 0, "width": 400, "height": 300})));
+    ex(&mut s, "select.set", json!({"ids": [sec]}));
+    ex(&mut s, "edit.copy", json!({}));
+    ex(&mut s, "edit.paste", json!({"parent": set}));
+    // Adoption leaves a section alone, so there is nothing for the set to grow around.
+    assert_eq!(size(&s), before);
+}
+
+#[test]
 fn a_layer_dragged_into_a_set_becomes_a_variant() {
     let mut s = Session::new();
     let set = set(&mut s);
