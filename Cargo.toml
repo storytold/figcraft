@@ -276,3 +276,13 @@ hayro-syntax = { git = "https://github.com/storytold/craft-libs", rev = "6086036
 hayro-jbig2 = { git = "https://github.com/storytold/craft-libs", rev = "6086036ba1adcaca4dc460da2810a870b02a837a" }
 vello_cpu = { git = "https://github.com/storytold/craft-libs", rev = "6086036ba1adcaca4dc460da2810a870b02a837a" }
 vello_common = { git = "https://github.com/storytold/craft-libs", rev = "6086036ba1adcaca4dc460da2810a870b02a837a" }
+
+# TODO(wgpu-hal > 30.0.2): remove after an upstream release supports non-stretch
+# DX12 HWND presentation, and FigCraft verifies it (gfx-rs/wgpu#10196).
+# Keep the Metal sRGB fix from 30.0.2 and the HWND fix from storytold/wgpu#7.
+# Pin the internal path dependencies together so their Rust types match.
+wgpu-hal = { git = "https://github.com/storytold/wgpu", rev = "a49e5136308037c0dea29a06bda5f63c9d3ff1f2" }
+wgpu-types = { git = "https://github.com/storytold/wgpu", rev = "a49e5136308037c0dea29a06bda5f63c9d3ff1f2" }
+wgpu-naga-bridge = { git = "https://github.com/storytold/wgpu", rev = "a49e5136308037c0dea29a06bda5f63c9d3ff1f2" }
+naga = { git = "https://github.com/storytold/wgpu", rev = "a49e5136308037c0dea29a06bda5f63c9d3ff1f2" }
+naga-types = { git = "https://github.com/storytold/wgpu", rev = "a49e5136308037c0dea29a06bda5f63c9d3ff1f2" }
