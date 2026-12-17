@@ -500,7 +500,7 @@ fn release_mask(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         }
         let masks: Vec<NodeId> = n.children.iter().copied().filter(|c| doc.node(*c).is_some_and(|c| c.is_mask)).collect();
-        if !masks.is_empty() && as_masking_made_it(n) && !spent.contains(&i) {
+        if !masks.is_empty() && as_masking_made_it(doc, n) && !spent.contains(&i) {
             spent.push(i);
         }
         unmask.extend(masks);
@@ -526,7 +526,7 @@ fn release_mask(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Whether group `n` is still as Use as mask made it, so that ungrouping it loses nothing: its
 /// name, and no property of its own that its layers would be drawn or laid out without.
-fn as_masking_made_it(n: &Node) -> bool {
+fn as_masking_made_it(doc: &Document, n: &Node) -> bool {
     n.name == MASK_GROUP
         && n.visible
         && !n.locked
@@ -542,6 +542,14 @@ fn as_masking_made_it(n: &Node) -> bool {
         && n.plugin_data.is_empty()
         && n.dev_resources.is_empty()
         && n.measurements.is_empty()
+        // Another layer's measurement can end on the group; the layers would not be what it measures.
+        && !doc.nodes().any(|o| o.measurements.iter().any(|m| m.to == Some(n.id)))
+        // Its visibility or content may be driven by a component property, and as an operand of a
+        // boolean group it is one shape: the layers inside would not be.
+        && n.prop_refs.is_empty()
+        && n.bool_op.is_none()
+        && !n.constrain_proportions
+        && !n.parent.and_then(|p| doc.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::BooleanOp { .. }))
         && n.constraints == Default::default()
         && n.interactions.is_empty()
         && n.bound.is_empty()

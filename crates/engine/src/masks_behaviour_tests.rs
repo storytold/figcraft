@@ -116,7 +116,17 @@ fn release_mask_on_a_mask_group_gives_the_layers_back() {
 #[test]
 fn release_mask_keeps_a_group_with_a_note_or_constraints() {
     // A note, constraints, plugin data, a dev resource or a measurement belong to the group.
-    for kept in ["constraints", "note", "plugin data", "dev resource", "measurement"] {
+    for kept in [
+        "constraints",
+        "note",
+        "plugin data",
+        "dev resource",
+        "measurement",
+        "measured by another layer",
+        "component property",
+        "boolean operand",
+        "locked proportions",
+    ] {
         let mut s = Session::new();
         let a = rect(&mut s, 0.0, 0.0, 50.0, 50.0, "#000000", None);
         let b = rect(&mut s, 10.0, 10.0, 50.0, 50.0, "#FF0000", None);
@@ -135,6 +145,21 @@ fn release_mask_keeps_a_group_with_a_note_or_constraints() {
             "dev resource" => {
                 let link = figcraft_doc::DevResource { url: "https://example.com/spec".into(), name: "Spec".into() };
                 s.doc_mut().unwrap().get_mut(g).unwrap().dev_resources.push(link);
+            }
+            "measured by another layer" => {
+                // The measurement is stored on the other layer and ends on the group.
+                let other = rect(&mut s, 300.0, 0.0, 20.0, 20.0, "#00FF00", None);
+                let gap = figcraft_doc::Measurement { to: Some(g), side: None };
+                s.doc_mut().unwrap().get_mut(other).unwrap().measurements.push(gap);
+            }
+            "component property" => {
+                s.doc_mut().unwrap().get_mut(g).unwrap().prop_refs.insert("visible".into(), "Show mask".into());
+            }
+            "boolean operand" => {
+                s.doc_mut().unwrap().get_mut(g).unwrap().bool_op = Some(figcraft_doc::BoolOp::Subtract);
+            }
+            "locked proportions" => {
+                s.doc_mut().unwrap().get_mut(g).unwrap().constrain_proportions = true;
             }
             _ => {
                 let gap = figcraft_doc::Measurement { to: Some(a), side: None };
