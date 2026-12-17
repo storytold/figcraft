@@ -2153,7 +2153,9 @@ most when it can't be reached).
   happened in it); an insertion is an instance placed, pasted or duplicated, not one nested in
   another instance. `actionsKnown` is false from a server that doesn't keep weeks. `library` is an
   enabled team library; omit it for the active document's own library on its server.
-- `library.swap {from, to}` (any two enabled libraries, files or team) re-points every instance,
+- `library.swap {from, to}` (any two enabled libraries, files or team; `from` may also be the id of
+  a removed library whose copies the file still uses, which `library.list` names in `missing` with
+  those copies) re-points every instance,
   style and variable copied from `from` to the published asset of the same name in `to` (variants
   by name in their set, styles by name and type, variables by collection, name and type, modes by
   name), keeping overrides; one undo step → `{components, styles, variables, unmatched: [names

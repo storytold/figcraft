@@ -77,7 +77,7 @@ fn match_components(doc: &Document, records: &[ImportedComponent], m: &LibraryMa
 }
 
 /// `from`'s copies in `doc`, each by its local id with its name as [`Swapped::dropped`] gives it.
-fn copies_of(doc: &Document, from: &str) -> Vec<(String, String)> {
+pub(crate) fn copies_of(doc: &Document, from: &str) -> Vec<(String, String)> {
     let libs = &doc.libraries;
     let coll_name = |id: &str| doc.variables.collection_by_id(id).map(|c| c.name.clone()).unwrap_or_default();
     let components = libs
