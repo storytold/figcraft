@@ -336,6 +336,58 @@ fn local_styles_list_draws_by_type_and_folder() {
     assert_eq!(editing.as_deref(), Some("Danger"), "a local style opens in the style editor");
 }
 
+#[test]
+fn a_new_folder_gathers_the_picked_local_styles_in_one_undoable_step() {
+    let mut s = Session::new();
+    let mut linked = Vec::new();
+    for (name, c) in [("Red", "#F24822"), ("Green", "#14AE5C"), ("Blue", "#0D99FF")] {
+        s.execute("style.create", &json!({"type": "paint", "name": name, "value": [{"type": "solid", "color": c}]})).unwrap();
+        let r = figcraft_engine::params::id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"])
+            .unwrap();
+        s.execute("style.apply", &json!({"ids": [r], "style": name, "target": "fill"})).unwrap();
+        linked.push(r);
+    }
+    s.execute("select.none", &json!({})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    let press = |p: Pos2, button, pressed, modifiers| egui::Event::PointerButton { pos: p, button, pressed, modifiers };
+    let texts = drawn_texts(&mut u);
+    // Ctrl/⌘-click picks Red and Blue (no editor opens).
+    for name in ["Red", "Blue"] {
+        let p = text_at(&texts, name);
+        let m = egui::Modifiers::COMMAND;
+        u.frame_with(vec![egui::Event::PointerMoved(p), press(p, egui::PointerButton::Primary, true, m)], m);
+        u.frame_with(vec![press(p, egui::PointerButton::Primary, false, m)], m);
+    }
+    u.frame(vec![]);
+    assert!(u.app.ui.style_picker.is_none(), "picking doesn't open the style editor");
+    // Right-click one of them: New folder, typed in place.
+    let blue = text_at(&texts, "Blue");
+    u.frame(vec![egui::Event::PointerMoved(blue), press(blue, egui::PointerButton::Secondary, true, Default::default())]);
+    u.frame(vec![press(blue, egui::PointerButton::Secondary, false, Default::default())]);
+    let item = text_at(&drawn_texts(&mut u), "New folder");
+    click(&mut u, item);
+    u.frame(vec![]);
+    u.frame(vec![egui::Event::Text("Primary".into())]);
+    u.frame(vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+    u.frame(vec![]);
+    let names = |u: &crate::layers_drag_tests::Ui| {
+        let doc = u.app.session.doc().unwrap();
+        linked
+            .iter()
+            .map(|r| doc.node(*r).and_then(|n| StyleSlot::Fill.linked(n)).and_then(|id| doc.style(&id).map(|st| st.name.clone())))
+            .collect::<Vec<_>>()
+    };
+    // Both picked styles are in the folder, still linked to their layers, listed together.
+    assert_eq!(names(&u), [Some("Primary/Red".to_string()), Some("Green".into()), Some("Primary/Blue".into())]);
+    let doc = u.app.session.doc().unwrap();
+    let groups = by_folder(library::local_styles(doc));
+    let primary = groups.iter().find(|(f, _)| *f == "Primary").map(|(_, l)| l.iter().map(|s| s.name.as_str()).collect::<Vec<_>>());
+    assert_eq!(primary, Some(vec!["Primary/Red", "Primary/Blue"]));
+    // One undo restores both names.
+    u.app.run("edit.undo", json!({}));
+    assert_eq!(names(&u), [Some("Red".to_string()), Some("Green".into()), Some("Blue".into())]);
+}
+
 fn edit_local_for_test(app: &mut FigApp, ctx: &egui::Context) {
     let mut out = ctx.run_ui(RawInput::default(), |ui| edit_local(app, ui, StyleSlot::Fill, "Danger"));
     out.textures_delta.clear();
