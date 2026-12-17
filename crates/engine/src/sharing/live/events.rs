@@ -233,8 +233,9 @@ impl Session {
             // What the server sent before the connection ended for good (in this same poll too)
             // was its last word.
             Event::Status(Status::Failed { reason }) => {
-                self.live_take_decisions(id);
+                let last_word = self.live_last_word(id);
                 self.live_fail(id, reason);
+                self.with_last_word(last_word);
             }
             Event::Status(Status::Off) => {
                 self.live_take_decisions(id);
@@ -286,7 +287,7 @@ impl Session {
                 let joined = live.syncing() && live.role() == Some(Role::Guest);
                 let text = if behind.is_empty() { reason.clone() } else { format!("{}: {reason}", behind.trim_start()) };
                 // What came before the end (in this same poll too) was the server's last word.
-                self.live_take_decisions(id);
+                let last_word = self.live_last_word(id);
                 if joined {
                     // The tab says so and stays yours: it doesn't pass for a file of your own.
                     self.live_fail(id, reason);
@@ -294,6 +295,7 @@ impl Session {
                     self.live.end(id);
                 }
                 self.message = Some(text);
+                self.with_last_word(last_word);
             }
             Event::Published(p) => {
                 // Shared with a code: the popover shows it, nothing more to say.
@@ -685,6 +687,27 @@ impl Session {
             live.status = Status::Connecting;
         }
         Ok(())
+    }
+
+    /// Take what the server said last in session `id`, which is ending
+    /// ([`live_take_decisions`](Self::live_take_decisions)), and return the message that brought
+    /// (a review it refused, and why), so the end's own message doesn't hide it.
+    fn live_last_word(&mut self, id: SessionId) -> Option<String> {
+        let before = self.message.take();
+        self.live_take_decisions(id);
+        let said = self.message.take();
+        self.message = before;
+        said
+    }
+
+    /// The message says why a session ended, then `last_word`, what the server said before it.
+    fn with_last_word(&mut self, last_word: Option<String>) {
+        if let Some(said) = last_word {
+            self.message = Some(match self.message.take() {
+                Some(end) => format!("{end}. {said}"),
+                None => said,
+            });
+        }
     }
 
     /// Session `id` is over with a message: it couldn't be joined, it was refused or ended for

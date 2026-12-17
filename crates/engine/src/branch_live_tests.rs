@@ -967,6 +967,58 @@ fn a_creation_the_server_took_before_its_echo_was_lost_opens_no_copy() {
     assert!(room.s(0).doc().unwrap().contains(made));
 }
 
+#[test]
+fn a_deletion_lost_with_the_connection_and_undone_meanwhile_leaves_the_layer() {
+    let mut room = Room::new(base(), 2, 48);
+    room.settle();
+    let (_, r) = frame_and_rect(room.server.document());
+    let id = ok(room.s(0), "branch.create", json!({"name": "Undo"}))["id"].as_str().unwrap().to_string();
+    room.settle();
+    // The deletion goes out, and is lost with the connection; it is undone before the reconnect.
+    ok(room.s(0), "edit.delete", json!({"ids": [r]}));
+    room.s(0).live_sync();
+    room.disconnect(0);
+    room.settle();
+    ok(room.s(0), "edit.undo", json!({}));
+    room.settle();
+    room.reconnect(0);
+    room.settle();
+    assert!(room.s(0).doc().unwrap().contains(r), "the tab has the layer back");
+    ok(room.s(1), "branch.open", json!({"id": id}));
+    assert!(room.s(1).doc().unwrap().contains(r), "and so does the branch everyone gets");
+    assert!(!has_unsynced_copy(room.s(0)));
+}
+
+#[test]
+fn a_branch_archived_while_its_tab_showed_a_version_closes_with_the_last_edit_on_reconnect() {
+    let mut room = Room::new(base(), 2, 49);
+    room.settle();
+    let (_, r) = frame_and_rect(room.server.document());
+    let id = ok(room.s(0), "branch.create", json!({"name": "Archived away"}))["id"].as_str().unwrap().to_string();
+    room.settle();
+    let s = room.s(0);
+    let main = s.docs[crate::branches::file_tab(s)].uid;
+    ok(room.s(0), "version.preview", json!({"index": 0}));
+    room.disconnect(0);
+    ok(room.s(1), "branch.open", json!({"id": id}));
+    ok(room.s(1), "node.set", json!({"id": r, "props": {"name": "Peer's last edit"}}));
+    room.settle();
+    ok(room.s(1), "branch.archive", json!({"id": id}));
+    room.settle();
+    room.reconnect(0);
+    room.settle();
+    let s = room.s(0);
+    assert!(s.docs.iter().all(|d| d.branch_of.is_none()), "the branch's tab closed");
+    assert!(!has_unsynced_copy(s), "it had nothing unsent");
+    assert_eq!(s.docs[s.active].uid, main);
+    let path = temp_file("archived-while-previewing");
+    ok(s, "file.saveAs", json!({"path": path}));
+    let reopened = reopen(&path);
+    let b = reopened.ds().unwrap().branches.iter().find(|b| b.id == id).unwrap().clone();
+    assert_eq!(b.state, figcraft_format::BranchState::Archived);
+    assert_eq!(b.head.node(r).unwrap().name, "Peer's last edit");
+}
+
 /// The names in branch `id`'s history as `s` has it (its tab's when open).
 fn branch_history(s: &Session, id: &str) -> Vec<String> {
     let main = s.docs[crate::branches::file_tab(s)].uid;
@@ -2541,6 +2593,20 @@ fn review_notes_move_with_a_file_saved_somewhere_else() {
     let _ = (std::fs::remove_file(&first), std::fs::remove_file(&moved));
     let drafts = ok(&mut s, "branch.reviewDrafts", json!({"id":id}));
     assert_eq!(drafts[0][1]["note"], "Check the spacing");
+}
+
+#[test]
+fn a_review_refused_as_the_session_ends_says_why() {
+    let (mut s, script, mut server, peer) = reviewing_guest(&base());
+    let id = ok(&mut s, "branch.create", json!({}))["id"].clone();
+    exchange(&mut s, &script, &mut server, peer);
+    ok(&mut s, "branch.requestReview", json!({"id":id,"reviewer":"Pat","note":"Check the spacing"}));
+    let refused = figcraft_collab::BranchEvent::ReviewRejected { id: id.as_str().unwrap().into(), reason: "the reviewer list is full".into() };
+    push(&script, vec![Event::Sync(figcraft_collab::ServerMsg::Branch(Box::new(refused))), Event::Ended { reason: "The server stopped".into() }]);
+    poll(&mut s);
+    let said = s.message.clone().unwrap_or_default();
+    assert!(said.contains("The server stopped") && said.contains("the reviewer list is full"), "{said}");
+    assert_eq!(ok(&mut s, "branch.reviewDrafts", json!({"id":id}))[0][1]["note"], "Check the spacing");
 }
 
 #[test]

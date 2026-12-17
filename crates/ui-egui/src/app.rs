@@ -622,6 +622,9 @@ impl FigApp {
         // changed), from the window with its file.
         let windows = &self.windows;
         self.session.live_sync_in(|uid| uid.map_or(0, |u| windows.of(u)) == windows.current);
+        // What that applied (a review request that waited for a preview to end) is said now,
+        // not when the network next brings something.
+        self.toast_live_message(&ctx);
         crate::live::agent::follow_check(self);
         if self.session.live_backlog() {
             ctx.request_repaint();
@@ -631,6 +634,14 @@ impl FigApp {
         // field or an open palette owns the platform IME instead; the early `home`/present paths
         // above make the same single idle observation.
         self.observe_ime(&ctx, !typing && !self.field_focus && self.ui.palette.is_none());
+    }
+
+    /// Say what live sync left in the session's message.
+    fn toast_live_message(&mut self, ctx: &egui::Context) {
+        if let Some(m) = self.session.message.take() {
+            self.toast(live::failure_text(&m));
+            ctx.request_repaint();
+        }
     }
 }
 

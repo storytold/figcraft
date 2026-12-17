@@ -285,8 +285,11 @@ fn review_dialog_acts_on_its_own_file_with_another_in_front() {
     let front = u.app.session.active;
     u.frames(2, Vec::new);
     let approve = find_text(&u.frame_output(vec![]), "Approve").unwrap();
+    let window = u.app.windows.current;
+    let shown = u.app.windows.presentation(&u.app.session, window);
     click(&mut u, approve);
     assert_eq!(u.app.session.active, front, "the file in front stays there");
+    assert_eq!(u.app.windows.presentation(&u.app.session, window), shown, "and the window never showed another");
     let main = u.app.session.docs.iter().find(|d| d.branches.iter().any(|x| x.id == b)).unwrap();
     assert_eq!(main.branches[0].reviewers["Lee"].decision, figcraft_doc::branch_review::Decision::Approved);
 }
@@ -303,6 +306,44 @@ fn branch_list_marks_the_current_reviewers_invitation() {
     assert!(find_text(&ui.frame_output(vec![]), "Awaiting your review").is_some());
     ui.run("branch.approve", json!({}));
     assert!(find_text(&ui.frame_output(vec![]), "Awaiting your review").is_none());
+}
+
+#[test]
+fn a_review_invitation_waiting_behind_a_preview_is_said_when_it_ends() {
+    use crate::live_tests::Harness;
+    use crate::online_tests::toast;
+    use figcraft_doc::branch_review::{BranchReview, Decision};
+    use figcraft_engine::figcraft_collab::{BranchEvent, BranchStatus, ServerMsg, SharedBranch};
+    use figcraft_engine::live::Event::Sync;
+    let (mut h, _) = Harness::new();
+    h.joined();
+    h.sync();
+    let event = |e| Sync(ServerMsg::Branch(Box::new(e)));
+    let branch = SharedBranch {
+        id: "draft".into(),
+        name: "Draft".into(),
+        client: 1,
+        rev: 1,
+        time: 1,
+        status: BranchStatus::Active,
+        base_diff: vec![],
+        head_diff: vec![],
+    };
+    h.send(vec![event(BranchEvent::ReviewsReady), Sync(ServerMsg::Branches(vec![branch]))]);
+    h.frames(2);
+    h.app.run("branch.open", json!({"id":"draft"})).unwrap();
+    h.app.run("file.saveVersion", json!({"name":"First"})).unwrap();
+    h.app.run("version.preview", json!({"index":0})).unwrap();
+    h.frames(2);
+    // Hana asks Ada for a review while the branch's tab shows a version: it waits for the tab.
+    let reviewers = [("Ada Lovelace".into(), BranchReview { decision: Decision::Requested, note: String::new() })].into();
+    h.send(vec![event(BranchEvent::Reviews { id: "draft".into(), reviewers })]);
+    h.frames(2);
+    assert!(!toast(&h).contains("asked to review"), "not yet: {}", toast(&h));
+    // The preview ends, and nothing more comes from the network.
+    h.app.run("version.exitPreview", json!({}));
+    h.frames(2);
+    assert!(toast(&h).contains("asked to review"), "{}", toast(&h));
 }
 
 #[test]

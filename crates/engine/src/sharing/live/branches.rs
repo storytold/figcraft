@@ -667,6 +667,7 @@ impl Session {
         let mut view_rep = head_rep.clone();
         let mut to_send = None;
         let tab_base = previous.as_ref().map(SyncedBranch::since);
+        let mut beside = false;
         if can_edit
             && let Some(old) = previous
             && !old.pending.is_empty()
@@ -675,13 +676,14 @@ impl Session {
             // into one that was moved into it meanwhile), or that can't go on it at all (it was
             // merged or archived meanwhile), aren't sent: the design they were in opens beside
             // the file, so none is lost. A layer the server already has was made by an edit it
-            // took before the connection dropped (the layer's id is yours): that edit isn't lost.
-            let head = head_rep.document();
+            // took before the connection dropped (the layer's id is yours, and the replay up to
+            // that edit has it): that edit isn't lost.
             let mut replayed = head_rep.clone();
             let mut partial = false;
             for batch in &old.pending {
+                let made = replayed.document();
                 let batch: Vec<Change> =
-                    batch.iter().filter(|c| !matches!(c, Change::Create { id, .. } if head.node(*id).is_some())).cloned().collect();
+                    batch.iter().filter(|c| !matches!(c, Change::Create { id, .. } if made.node(*id).is_some())).cloned().collect();
                 partial |= !replayed.apply(&batch, Mode::Lenient).is_ok_and(|a| a.skipped == 0);
             }
             let net = diff(&head_rep, replayed.document()).ok().filter(|net| !net.changes.is_empty());
@@ -690,6 +692,7 @@ impl Session {
                 let tab = branches::tab_of(self, main_uid, &wb.id).and_then(|t| self.docs.get(t));
                 let mine = tab.map_or_else(|| Arc::new(old.view.document().clone()), |t| t.document_itself().clone());
                 self.branch_design_beside(main_uid, &wb.id, &mine, active);
+                beside = true;
             }
             if let Some(net) = net.filter(|_| active) {
                 view_rep = net.replica;
@@ -713,7 +716,7 @@ impl Session {
                     view: view_rep,
                     pending,
                     synced: head_doc.clone(),
-                    tab_base,
+                    tab_base: tab_base.clone(),
                     rev: wb.rev,
                     confirmed_on_server: true,
                     reviews_ready: false,
@@ -741,8 +744,30 @@ impl Session {
                 });
             }
         }
-        self.update_open_branch_tab(session_id, main_uid, &id, head_doc);
+        if state == BranchState::Active {
+            self.update_open_branch_tab(session_id, main_uid, &id, head_doc);
+        } else if let Some(tab) = branches::tab_of(self, main_uid, &id).and_then(|t| self.docs.get(t)) {
+            // The branch was closed while you were away: its tab closes, as when it is closed
+            // while you are here. What the tab has that it never sent (it was busy, showing a
+            // version) opens beside the file first.
+            let mine = tab.document_itself().clone();
+            let unsent = tab_base.is_some_and(|since| diff(&Replica::new((*since).clone()), &mine).is_ok_and(|d| !d.changes.is_empty()));
+            if unsent && !beside {
+                self.branch_design_beside(main_uid, &id, &mine, false);
+            }
+            self.close_branch_tabs(main_uid, &id);
+        }
         to_send
+    }
+
+    /// Branch `id` of main file `main_uid` was closed: its tabs close, and main shows where the
+    /// branch did.
+    fn close_branch_tabs(&mut self, main_uid: u64, id: &str) {
+        let was_active = branches::tab_of(self, main_uid, id) == Some(self.active);
+        branches::close_tabs(self, main_uid, Some(id));
+        if was_active && let Some(mi) = self.docs.iter().position(|d| d.uid == main_uid) {
+            self.active = mi;
+        }
     }
 
     /// The server's list of branch `id`'s reviews (on joining, or once a review of yours was
@@ -956,11 +981,7 @@ impl Session {
                         self.keep_review_drafts(main_uid, &id, pending);
                     }
                     if author != me {
-                        let was_active = branches::tab_of(self, main_uid, &id) == Some(self.active);
-                        branches::close_tabs(self, main_uid, Some(&id));
-                        if was_active && let Some(mi) = self.docs.iter().position(|d| d.uid == main_uid) {
-                            self.active = mi;
-                        }
+                        self.close_branch_tabs(main_uid, &id);
                     }
                 }
                 if author != me

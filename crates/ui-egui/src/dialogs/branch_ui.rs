@@ -301,7 +301,9 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
 }
 
 /// Run `cmd` on the file the dialog shows (the tab with uid `main`), whichever tab is in front:
-/// branch commands act on the file in front. The tab in front stays there unless `cmd` moved it.
+/// branch commands act on the file in front. The tab in front stays there unless `cmd` moved it,
+/// and the window takes note of what it shows only then: the file it acted on in between was
+/// never shown (a screenshot under way goes on).
 fn run_on(app: &mut FigApp, main: u64, cmd: &str, params: serde_json::Value) -> Option<serde_json::Value> {
     let front = app.session.docs.get(app.session.active).map(|d| (d.uid, d.branch_of.as_ref().map(|(m, _)| *m)));
     if front.is_some_and(|(uid, of)| uid == main || of == Some(main)) {
@@ -309,12 +311,14 @@ fn run_on(app: &mut FigApp, main: u64, cmd: &str, params: serde_json::Value) -> 
     }
     let mi = app.session.docs.iter().position(|d| d.uid == main)?;
     app.session.active = mi;
-    let result = app.run(cmd, params);
+    let result = app.session.execute(cmd, &params);
     let still = app.session.docs.get(app.session.active).is_some_and(|d| d.uid == main);
     if still && let Some(i) = front.and_then(|(uid, _)| app.session.docs.iter().position(|d| d.uid == uid)) {
         app.session.active = i;
     }
-    result
+    app.handle_ui_requests();
+    app.observe_presentation();
+    result.map_err(|e| app.failed(cmd, &e)).ok()
 }
 
 /// A section title with a count.
