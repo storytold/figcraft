@@ -230,6 +230,10 @@ pub(crate) fn take_character_fills(n: &mut Node) {
         t.style.fills = None;
         for r in &mut t.runs {
             r.style.fills = None;
+            // A mention's chars show the layer's fills too once it is plain text again.
+            if let Some(m) = r.style.mention.as_deref_mut() {
+                m.fills = None;
+            }
         }
         t.normalize();
     }

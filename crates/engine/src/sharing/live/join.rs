@@ -3,8 +3,8 @@ use super::host::{
 };
 use super::types::{Published, Role, SessionId, Share, Shared, Status, join_target};
 use super::{
-    Admin, AdminReply, CommandSpec, EngineError, Live, NodeId, Result, Resume, Session, Value, bad, display_name, get, json, num, req_string, spec,
-    string,
+    Admin, AdminReply, CommandSpec, EngineError, LibraryMain, Live, NodeId, Result, Resume, Session, Value, bad, display_name, get, json, num,
+    req_string, spec, string,
 };
 
 fn join(s: &mut Session, p: &Value) -> Result<Value> {
@@ -14,10 +14,24 @@ fn join(s: &mut Session, p: &Value) -> Result<Value> {
         None => req_string(CMD, p, "link").map_err(|_| bad(CMD, "give the join `code` you were told, or the invite `link`"))?,
     };
     let (typed, layer) = link_and_layer(&typed);
+    join_on(s, typed, layer, None)
+}
+
+/// Go to main component on an instance from a team library: join the library's file with its
+/// `link` and open on its main `main`; once it is selected there, Return to instance goes back to
+/// `instance` in the tab with uid `from`. Not run as `collab.join`, so the link, which holds the
+/// library's token, stays out of the command journal; the same server checks apply.
+pub(crate) fn join_library_main(s: &mut Session, link: &str, main: NodeId, from: u64, instance: NodeId, name: &str) -> Result<Value> {
+    join_on(s, link, Some(main), Some(LibraryMain { from, instance, name: name.to_string() }))
+}
+
+fn join_on(s: &mut Session, typed: &str, layer: Option<NodeId>, library_main: Option<LibraryMain>) -> Result<Value> {
+    const CMD: &str = "collab.join";
     let link = join_target(&s.prefs.publish_server, typed).map_err(|e| bad(CMD, e))?;
     let id = start_join(s, CMD, &link, None, None, None)?;
     if let Some(live) = s.live.sessions.get_mut(&id) {
         live.open_on = layer;
+        live.library_main = library_main;
     }
     Ok(s.live.get(id).map_or(Value::Null, |l| s.summary(l)))
 }
@@ -322,7 +336,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "collab.emote",
             "Emote",
-            "{kind: heart|thumbsUp|laugh|fire|clap, x?, y? (page coordinates on the current page; omit both for your pointer in the session)} → {kind, x, y, shared}: a reaction that floats up and fades there for about 1.5 s, for you and everyone in the open file's live session, design files and boards alike; never in the file or the undo history. Needs a live session whose host reads signals",
+            "{kind: heart|thumbsUp|laugh|fire|clap, x?, y? (page coordinates on the current page; omit both for your pointer in the session)} → {kind, x, y, shared, played (false within 0.15 s of your last one: nothing plays), retryIn? (then: seconds until one would)}: a reaction that floats up and fades there for about 1.5 s, for you and everyone in the open file's live session, design files and boards alike; never in the file or the undo history. Needs a live session whose host reads signals",
             false,
             crate::board::session_emote_cmd
         ),
@@ -336,7 +350,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "collab.spotlight",
             "Spotlight me",
-            "{on? (default: toggle)} → {spotlighting}: everyone in the session follows your view and page until they move theirs",
+            "{on? (default: toggle)} → {spotlighting}: asks everyone in the session to follow your view and page; those who follow spotlights (pref.followSpotlight, on by default) do until they move theirs, the others can follow by hand",
             false,
             spotlight
         ),

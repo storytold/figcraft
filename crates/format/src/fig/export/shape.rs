@@ -354,7 +354,12 @@ impl<'d> Exporter<'d> {
     pub(super) fn stroke_geometry(&mut self, n: &Node, boxy: bool, f: &mut Fields) {
         let sp = &n.stroke;
         let (w, h, weight) = (n.width, n.height, sp.weight);
-        let plain = n.strokes.iter().any(|p| p.visible) && sp.dashes.is_empty() && sp.sides.is_none() && sp.profile().is_none() && sp.brush.is_none();
+        let plain = n.strokes.iter().any(|p| p.visible)
+            && sp.dashes.is_empty()
+            && sp.sides.is_none()
+            && sp.profile().is_none()
+            && sp.brush.is_none()
+            && sp.dynamic.is_none();
         if !(plain && weight.is_finite() && weight > 0.0 && w.is_finite() && h.is_finite()) {
             return;
         }

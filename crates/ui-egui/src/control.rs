@@ -547,7 +547,10 @@ pub fn background(app: &mut FigApp, ctx: &Context) {
     {
         crate::control_async::poll(app, ctx);
         let roots = app.automation_roots.clone();
-        let calls = app.chat.take_bridge_calls(roots);
+        // The mode of the window the turn works in, not of the main window.
+        let turn_window = app.chat.turn_window().unwrap_or(app.windows.focused);
+        let developer_mode = crate::windows::as_window(app, turn_window, |app| crate::chat::developer_mode(app)).unwrap_or(false);
+        let calls = app.chat.take_bridge_calls(roots, developer_mode);
         app.control_queue.extend(calls);
     }
     let now = app.clock.now();
@@ -829,6 +832,14 @@ fn route_queued(app: &mut FigApp, ctx: &Context, viewport: egui::ViewportId, now
         app.control_queue.push(r);
         return;
     }
+    // An in-app agent call checks this window's mode before any path can start its work (a save
+    // or a video export runs on a worker without reaching `handle`).
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Err(e) = crate::chat::refuse_in_developer_mode(app, &r.method, &r.params) {
+        let _ = r.reply.send(ControlReply { id: r.id, result: Err(e) });
+        ctx.request_repaint();
+        return;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if crate::control_async::waits_for_save(app, &r) {
         app.control_queue.push(r);
@@ -1066,10 +1077,11 @@ fn ui_key(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String> {
     let key = p.get("key").and_then(Value::as_str).ok_or("`key` required")?;
     let m = figcraft_engine::keymap::Mods { shift: b(p, "shift"), alt: b(p, "alt"), cmd: b(p, "cmd"), ctrl: b(p, "ctrl") };
     let platform = crate::shortcuts::platform();
-    use figcraft_engine::keymap::{Context, lookup, normalize};
+    use figcraft_engine::keymap::{Context, lookup_where, normalize};
     // Text editing keys go to the editor (after the shortcuts live while editing).
     if app.session.ds().map(|d| d.text_edit.is_some()).unwrap_or(false) {
-        if let Some(bd) = lookup(platform, Context::Text, key, m).filter(|bd| (m.cmd || m.alt || m.ctrl) && crate::shortcuts::applies(app, bd)) {
+        if let Some(bd) = lookup_where(platform, Context::Text, key, m, |bd| crate::shortcuts::applies(app, bd)).filter(|_| m.cmd || m.alt || m.ctrl)
+        {
             crate::menus::invoke(app, bd.id);
             return Ok(json!({"command": bd.id}));
         }
@@ -1093,7 +1105,7 @@ fn ui_key(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String> {
         let r = crate::comments::step(app, ctx, if matches!(key, "ArrowUp" | "Up") { -1 } else { 1 });
         return Ok(json!({"comment": r.and_then(|v| v.get("id").cloned())}));
     }
-    if let Some(bd) = lookup(platform, Context::Canvas, key, m).filter(|bd| crate::shortcuts::applies(app, bd)) {
+    if let Some(bd) = lookup_where(platform, Context::Canvas, key, m, |bd| crate::shortcuts::applies(app, bd)) {
         crate::shortcuts::run_binding(app, bd.id);
         return Ok(json!({"command": bd.id}));
     }
@@ -1278,6 +1290,7 @@ fn ui_set_view(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), String>
             "agent" => crate::LeftTab::Agent,
             #[cfg(not(target_arch = "wasm32"))]
             "icons" => crate::LeftTab::Icons,
+            "shapes" => crate::LeftTab::Shapes,
             _ => crate::LeftTab::File,
         };
     }
@@ -1480,12 +1493,13 @@ fn ui_set_panels(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), Strin
         app.ui.expanded.clear();
     }
     // The interaction editor popover in the Prototype panel: [layer id, index]; null closes it.
+    let viewport = crate::windows::viewport(app.windows.current);
     match p.get("protoEditor") {
-        Some(Value::Null) => crate::proto_panel::open_editor(ctx, None),
+        Some(Value::Null) => crate::proto_panel::open_editor_in(ctx, viewport, None),
         Some(Value::Array(a)) => {
             let id = a.first().and_then(Value::as_u64).ok_or("protoEditor: [layer id, interaction index]")?;
             let k = a.get(1).and_then(Value::as_u64).unwrap_or(0) as usize;
-            crate::proto_panel::open_editor(ctx, Some((figcraft_doc::NodeId(id), k)));
+            crate::proto_panel::open_editor_in(ctx, viewport, Some((figcraft_doc::NodeId(id), k)));
         }
         _ => {}
     }
@@ -1678,6 +1692,9 @@ pub fn handle(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Resul
     // panel can tell its steps from the person's (Undo answer takes back only the agent's).
     #[cfg(not(target_arch = "wasm32"))]
     {
+        // An in-app agent call checks this window's mode here, as it runs, not where it was queued.
+        let unmarked = crate::chat::refuse_in_developer_mode(app, method, p)?;
+        let p = unmarked.as_ref().unwrap_or(p);
         let ours = app.chat.running && p.get("agent").and_then(Value::as_str) == Some(figcraft_agent::AGENT_NAME);
         let before = if ours { app.chat.before_agent_call(&app.session) } else { None };
         let r = handle_method(app, ctx, method, p);

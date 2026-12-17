@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use figcraft_collab::message::{
     self, Admin, AdminReply, ClientMsg, HostInfo, LibraryReply, LibraryReq, Manage, OpenHosting, OpenLibrary, OpenPlugins, PROTOCOL, PluginReads,
-    PluginReply, PluginReq, ServerMsg,
+    PluginReply, PluginReq, ServerMsg, ServerReads,
 };
 use figcraft_engine::live::{Event, NetReply, NetRequest, Shared, Status};
 
@@ -31,6 +31,13 @@ pub(crate) struct Exchange {
     answers: Answers,
     /// The server let the connection in (its first answer came).
     ready: bool,
+    /// What the server's ready answer said it reads beyond the protocol (`ReadyGuid`,
+    /// `ReadyWith`): a deferred publish upload carries token properties only to a server that
+    /// reads them, and a repeat only to one that reads repeats.
+    reads: ServerReads,
+    /// A publish upload to build once the server let this connection in (and said whether it
+    /// reads tokens): the document snapshot is only built then, with the answer known.
+    upload: Option<(String, Arc<figcraft_doc::Document>)>,
     /// A request is out.
     asked: bool,
     /// What the server's plugin directory lists of an entry (the hosts plugins read from the web,
@@ -98,7 +105,17 @@ impl Exchange {
     }
 
     fn opened(server: Endpoint, open: ClientMsg, requests: VecDeque<ClientMsg>) -> Self {
-        Self { server, open, requests, answers: Answers::default(), ready: false, asked: false, plugin_lists: PluginReads::Plain }
+        Self {
+            server,
+            open,
+            requests,
+            answers: Answers::default(),
+            ready: false,
+            reads: ServerReads::default(),
+            upload: None,
+            asked: false,
+            plugin_lists: PluginReads::Plain,
+        }
     }
 
     /// The connection's first message.
@@ -134,10 +151,28 @@ impl Exchange {
             ServerMsg::Admin(r) if self.asked => self.answers.replies.push(r.read()),
             ServerMsg::Admin(r) if !self.ready && matches!(self.open, ClientMsg::Manage(_)) => match *r {
                 AdminReply::Ready => self.ready = true,
+                AdminReply::ReadyGuid => {
+                    self.ready = true;
+                    self.reads = ServerReads { node_guid: true, repeat: false };
+                }
+                AdminReply::ReadyWith(words) => {
+                    self.ready = true;
+                    self.reads = ServerReads::of(&words);
+                }
                 other => return Err(format!("the server answered {other:?} instead of letting this connection manage files")),
             },
             ServerMsg::Hosting(info) if !self.ready && matches!(self.open, ClientMsg::OpenHosting(_)) => {
                 self.ready = true;
+                self.answers.hosting = Some(*info);
+            }
+            ServerMsg::HostingGuid(info) if !self.ready && matches!(self.open, ClientMsg::OpenHosting(_)) => {
+                self.ready = true;
+                self.reads = ServerReads { node_guid: true, repeat: false };
+                self.answers.hosting = Some(*info);
+            }
+            ServerMsg::HostingWith(info, words) if !self.ready && matches!(self.open, ClientMsg::OpenHosting(_)) => {
+                self.ready = true;
+                self.reads = ServerReads::of(&words);
                 self.answers.hosting = Some(*info);
             }
             ServerMsg::Library(r) if self.asked => self.answers.library = Some(*r),
@@ -157,6 +192,15 @@ impl Exchange {
             _ => return Err("the server sent something other than an answer".into()),
         }
         self.asked = false;
+        // A deferred publish upload is built now that the ready answer is known: token
+        // properties ride along only when the server proved it reads them (ReadyGuid, ReadyWith),
+        // and a repeat goes only to a server that reads repeats.
+        if self.ready
+            && let Some((name, doc)) = self.upload.take()
+        {
+            let upload = requests::upload(&name, &doc, self.reads)?;
+            self.requests.push_front(ClientMsg::Admin(upload));
+        }
         let mut next = self.requests.pop_front();
         // A plugin that reads from the web or enables team libraries isn't published where those
         // couldn't be shown, and an older server can't read a rating.
@@ -180,11 +224,10 @@ fn not_published(e: &str) -> Next {
 /// [`Event::Published`] and, to share, [`Event::Shared`], then the join.
 pub(crate) fn publish(job: Publish) -> Next {
     let Publish { server, key, name, doc, share, expires } = job;
-    let upload = match requests::upload(&name, &doc) {
-        Ok(r) => r,
-        Err(e) => return not_published(&e),
-    };
-    let ex = Exchange::new(server.clone(), key.as_deref(), "", "", vec![upload]);
+    // The upload is built only once the server let this connection in (and said whether it
+    // reads layer tokens), so an older server never receives a token property it can't decode.
+    let mut ex = Exchange::new(server.clone(), key.as_deref(), "", "", Vec::new());
+    ex.upload = Some((name, doc));
     Next::Ask(
         Box::new(ex),
         Box::new(move |answers| {

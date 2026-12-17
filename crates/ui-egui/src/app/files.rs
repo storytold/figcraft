@@ -182,9 +182,12 @@ impl FigApp {
             &["penpot", "svg", "png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "heic", "heif", "avif", "figcraft", "fig", "jam", "sketch", "xd"]
         };
         // Camera raw files place as the image they develop to; videos as a layer with a video fill.
-        let exts: Vec<&str> =
+        let mut exts: Vec<&str> =
             exts.iter().chain(figcraft_format::raw::openable_extensions()).chain(&figcraft_format::video::EXTENSIONS).copied().collect();
         if !place {
+            if self.session.doc().is_ok_and(figcraft_engine::board::is_board) {
+                exts.push("csv");
+            }
             self.pick_file(i18n::tr("Import"), &exts, true, |app, file| {
                 app.run_user("file.import", file);
             });
@@ -330,7 +333,9 @@ impl FigApp {
         if let Some(Some(i)) = index {
             self.session.active = i;
         }
+        self.dialog_front = before;
         done(self, picked);
+        self.dialog_front = None;
         if doc.is_some()
             && self.session.ds().ok().map(|d| d.uid) == doc
             && let Some(i) = before.and_then(|u| self.session.docs.iter().position(|d| d.uid == u))

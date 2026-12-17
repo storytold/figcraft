@@ -9,6 +9,7 @@ description = "FigCraft SVG export (shapes, gradients, images, strokes, effects 
 workspace = true
 
 [dependencies]
+craft-image-codecs = { workspace = true }
 craft-xml = { workspace = true }
 craft-svg = { workspace = true }
 figcraft-geom = { workspace = true }

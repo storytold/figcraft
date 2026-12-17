@@ -64,6 +64,18 @@ pub fn variant_options(doc: &Document, set: NodeId) -> Vec<(String, Vec<String>)
     out
 }
 
+/// The variants of `set` whose property `prop` is `value`, in layer order; none when `set` isn't a
+/// component set.
+pub fn variants_with(doc: &Document, set: NodeId, prop: &str, value: &str) -> Vec<NodeId> {
+    let kids = doc.node(set).filter(|s| matches!(s.kind, NodeKind::ComponentSet { .. })).map(|s| s.children.as_slice()).unwrap_or_default();
+    kids.iter()
+        .copied()
+        .filter(|c| {
+            doc.node(*c).is_some_and(|n| matches!(n.kind, NodeKind::Component { .. }) && variant_props(&n.name).get(prop).is_some_and(|v| v == value))
+        })
+        .collect()
+}
+
 /// The variant in `set` matching `wanted` best: all given properties equal, or else the most.
 pub fn find_variant(doc: &Document, set: NodeId, wanted: &BTreeMap<String, String>) -> Option<NodeId> {
     let s = doc.node(set)?;

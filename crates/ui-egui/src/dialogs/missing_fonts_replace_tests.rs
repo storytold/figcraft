@@ -49,6 +49,25 @@ fn replacing_a_family_takes_it_off_the_list_in_one_undo_step() {
     assert_eq!(listed(&u), ["FigCraft Missing Stay", "FigCraft Missing Swap"], "one undo brings it back to the window");
 }
 
+#[test]
+fn clicking_a_filtered_replacement_updates_both_layers() {
+    let Some(to) = installed() else { return };
+    let mut u = Ui::new(Session::new());
+    for text in ["1", "100"] {
+        u.app.run("text.create", json!({"text": text, "x": 0, "y": 0, "props": {"fontFamily": "FigCraft Missing Click"}}));
+    }
+    u.app.run("text.missingFonts", json!({}));
+    crate::missing_fonts_tests::click_button(&mut u, "Replace…");
+    u.frame(vec![egui::Event::Text(to.clone())]);
+    crate::missing_fonts_tests::click_button(&mut u, &to);
+    assert!(listed(&u).is_empty());
+    let after = u.app.session.execute("text.usedFonts", &json!({})).unwrap();
+    assert!(after["fonts"].as_array().unwrap().iter().any(|f| f["family"] == to));
+    u.app.run("edit.undo", json!({}));
+    u.frame(vec![]);
+    assert_eq!(u.app.inspect()["missingFonts"]["families"][0]["layers"], 2);
+}
+
 /// Searches a picker for `query` and presses Enter: the family it picks.
 fn search_and_enter(installed_only: bool, query: &str) -> Option<String> {
     let ctx = egui::Context::default();

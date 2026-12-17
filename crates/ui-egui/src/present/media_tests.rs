@@ -16,11 +16,15 @@ fn ex(s: &mut Session, cmd: &str, p: Value) -> Value {
 /// Screen A holding a video layer with playback `options` and `interactions` (trigger, action) on
 /// it, and screen B; A presented. An action's `dest` is "video" or "B".
 fn presented(options: Value, interactions: &[(Value, Value)]) -> Harness {
+    presented_clip(figcraft_format::video::test_clip(&[30, 220, 120]).unwrap(), options, interactions)
+}
+
+/// [`presented`], the video layer filled with the video file `bytes`.
+fn presented_clip(bytes: Vec<u8>, options: Value, interactions: &[(Value, Value)]) -> Harness {
     let mut s = Session::new();
     let a = id(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 300, "height": 400, "name": "A"})));
     let b = id(&ex(&mut s, "frame.create", json!({"x": 400, "y": 0, "width": 300, "height": 400, "name": "B"})));
     let video = id(&ex(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 64, "height": 64, "parent": a})));
-    let bytes = figcraft_format::video::test_clip(&[30, 220, 120]).unwrap();
     let doc = s.doc_mut().unwrap();
     let (hash, ..) = figcraft_format::add_image(doc, bytes).unwrap();
     doc.get_mut(video).unwrap().fills = vec![Paint::image(hash, ImageScaleMode::Fill)];
@@ -113,6 +117,63 @@ fn a_video_that_doesnt_loop_holds_its_last_frame_and_fires_after_video_ends() {
     assert_eq!(screen(&u), json!("A"), "not before its end");
     u.frames(20, Vec::new);
     assert_eq!(screen(&u), json!("B"), "after its end");
+}
+
+/// The grey the presenter last drew at the video's middle: the red of screen A's newest uploaded
+/// picture there (the video layer is 64 × 64 at 20, 20 on the 300 × 400 screen).
+fn shown_grey(u: &Harness) -> u8 {
+    let p = u.app.ui.present.as_ref().expect("presenting");
+    let (_, img) = p.uploaded.iter().rev().find(|(id, _)| id.is_some()).expect("screen A was drawn");
+    let [w, h] = img.size;
+    let (x, y) = (52 * w / 300, 52 * h / 400);
+    img.pixels[y * w + x].r()
+}
+
+/// Steps the harness a frame at a time until the video has played into `lo..hi` seconds (as the
+/// presenter counts them: a looping video's time runs on past its end).
+fn play_until(u: &mut Harness, lo: f64, hi: f64) {
+    for _ in 0..120 {
+        let at = video(u).0;
+        if (lo..hi).contains(&at) {
+            return;
+        }
+        assert!(at < hi, "it played past {hi}: {at}");
+        u.frame(Vec::new());
+    }
+    panic!("it never reached {lo}: {}", video(u).0);
+}
+
+#[test]
+fn a_vp8_webm_fill_plays_by_its_options() {
+    // Three frames 0.1 s apart: dark, light, mid grey; 0.3 s in all.
+    let vp8 = || figcraft_format::video::test_vp8_webm(&[30, 220, 120]).unwrap();
+    let (dark, light, mid) = (|g: u8| g < 80, |g: u8| g > 170, |g: u8| (80..=170).contains(&g));
+    // Defaults: it plays from the start, muted, through its frames and round to the first again.
+    let mut u = presented_clip(vp8(), json!({}), &[]);
+    play_until(&mut u, 0.13, 0.17);
+    let (_, playing, muted) = video(&u);
+    assert!(playing && muted, "it plays by itself, muted");
+    assert!(light(shown_grey(&u)), "its second frame shows: {}", shown_grey(&u));
+    play_until(&mut u, 0.33, 0.37);
+    assert!(video(&u).1, "it plays on past its end");
+    assert!(dark(shown_grey(&u)), "looped, its first frame shows again: {}", shown_grey(&u));
+    // Unmuted and without autoplay, it waits on its first frame until played, then moves on.
+    let mut u = presented_clip(vp8(), json!({"autoplay": false, "mute": false}), &[(key("L"), op("play"))]);
+    u.frames(10, Vec::new);
+    assert_eq!(video(&u), (0.0, false, false), "it waits, unmuted");
+    assert!(dark(shown_grey(&u)), "on its first frame: {}", shown_grey(&u));
+    press(&mut u, Key::L);
+    play_until(&mut u, 0.13, 0.17);
+    assert!(video(&u).1, "played");
+    assert!(light(shown_grey(&u)), "played, it moves on to its second frame: {}", shown_grey(&u));
+    // Without loop, it holds its last frame.
+    let mut u = presented_clip(vp8(), json!({"loop": false}), &[]);
+    u.frames(30, Vec::new);
+    let (at, playing, _) = video(&u);
+    assert!(!playing && at > 0.2 && at < 0.3, "held on its last frame: {at}");
+    assert!(mid(shown_grey(&u)), "its last frame shows: {}", shown_grey(&u));
+    u.frames(6, Vec::new);
+    assert!(mid(shown_grey(&u)), "and stays: {}", shown_grey(&u));
 }
 
 #[test]

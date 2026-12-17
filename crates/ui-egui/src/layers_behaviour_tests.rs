@@ -690,6 +690,69 @@ fn the_page_menu_sets_the_opening_page_and_not_on_dividers() {
     assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
 }
 
+/// The pages list's menu marks a page for board stickers (`library.setStickers`), and unmarks it.
+#[test]
+fn the_page_menu_offers_a_pages_components_as_board_stickers() {
+    let mut s = Session::new();
+    let p1 = s.page().unwrap();
+    let p2 = id(s.execute("page.add", &json!({})).unwrap());
+    s.execute("page.select", &json!({"id": p1})).unwrap();
+    let mut u = Ui::new(s);
+    let r2 = page_row(&mut u, p2, p1);
+    u.app.session.execute("page.select", &json!({"id": p1})).unwrap();
+    u.frame(vec![]);
+    let marked = |u: &Ui| u.app.session.doc().unwrap().libraries.stickers.pages.contains(&p2);
+    for want in [true, false] {
+        u.frame(vec![
+            Event::PointerMoved(r2),
+            Event::PointerButton { pos: r2, button: egui::PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE },
+        ]);
+        u.frame(vec![Event::PointerButton { pos: r2, button: egui::PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE }]);
+        let shapes: Vec<egui::Shape> = u.frame_output(vec![]).shapes.into_iter().map(|c| c.shape).collect();
+        // The item's label follows its check (or the room for one).
+        let item = crate::live_tests::texts(&shapes)
+            .into_iter()
+            .find(|(t, ..)| t.ends_with(" Offer as board stickers"))
+            .map(|(_, p, size)| p + size / 2.0)
+            .expect("the page's menu offers it");
+        u.frame(vec![Event::PointerMoved(item)]);
+        u.button(item, true);
+        u.button(item, false);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        assert_eq!(marked(&u), want);
+    }
+    assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+}
+
+/// The publish form's "Offer every component as a board sticker" makes the file a sticker library,
+/// but not while it is inspected: Developer Mode edits nothing.
+#[test]
+fn the_publish_forms_sticker_library_option_edits_only_in_design() {
+    let mut s = Session::new();
+    s.execute("style.create", &json!({"type": "paint", "name": "Brand", "value": [{"type": "solid", "color": "#0D99FF"}]})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.left_tab = crate::LeftTab::Assets;
+    u.app.ui.libraries = true;
+    let sticker_library = |u: &Ui| u.app.session.doc().unwrap().libraries.stickers.library;
+    for (tab, want) in [(crate::RightTab::Inspect, false), (crate::RightTab::Design, true)] {
+        u.app.ui.right_tab = tab;
+        let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
+        // The label's start: the checkbox row is narrower than the label.
+        let at = crate::live_tests::texts(&shapes)
+            .into_iter()
+            .find(|(t, ..)| t == "Offer every component as a board sticker")
+            .map(|(_, p, size)| p + egui::vec2(8.0, size.y / 2.0))
+            .expect("the publish form offers it");
+        u.frame(vec![Event::PointerMoved(at)]);
+        u.button(at, true);
+        u.button(at, false);
+        u.frame(vec![]);
+        assert_eq!(sticker_library(&u), want);
+    }
+}
+
 /// Right-clicks `at` in the pages list and returns the menu's "Copy link to page" item, if shown.
 fn copy_link_item(u: &mut Ui, at: Pos2) -> Option<Pos2> {
     u.frame(vec![
@@ -1104,4 +1167,65 @@ fn an_icon_double_click_becomes_the_range_anchor() {
     let d_row = u.row_at(d);
     click(&mut u, d_row, SHIFT);
     assert_eq!(sorted(u.app.session.selection()), sorted(vec![b, c, d]), "the range from the icon's layer");
+}
+
+/// Forty rectangles (the first made is the last row) in a window 800 wide, where the toolbar
+/// reaches over the Layers panel beside the canvas; what the toolbar covers, and the x of the
+/// rows' eyes.
+fn long_list_under_the_toolbar() -> (Ui, Vec<NodeId>, egui::Rect, f32) {
+    let mut s = Session::new();
+    let ids: Vec<_> = (0..40).map(|i| rect(&mut s, &format!("r{i}"), 0.0, None)).collect();
+    s.execute("select.none", &json!({})).unwrap();
+    let mut u = Ui::new(s);
+    u.screen = egui::vec2(800.0, 900.0);
+    u.frame(vec![]);
+    u.frame(vec![]);
+    let bar = crate::toolbar::covered(crate::toolbar::kind(&u.app), &u.app, &u.ctx, u.app.canvas.rect);
+    // The eye's column: 24 in from the panel's edge by the canvas.
+    let eye = u.app.canvas.rect.min.x - 24.0;
+    assert!(bar.x_range().contains(eye), "the toolbar {bar:?} reaches over the eyes at {eye}");
+    (u, ids, bar, eye)
+}
+
+fn children(u: &Ui) -> Vec<NodeId> {
+    u.app.session.doc().unwrap().node(u.app.session.page().unwrap()).unwrap().children.clone()
+}
+
+/// Scrolled to its end, the list's last row comes clear of the toolbar reaching over the panel, and
+/// its eye and padlock take the clicks.
+#[test]
+fn the_last_rows_eye_scrolls_clear_of_the_toolbar() {
+    let (mut u, ids, bar, eye) = long_list_under_the_toolbar();
+    let wheel = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -10000.0),
+        modifiers: Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+    };
+    u.frame(vec![Event::PointerMoved(egui::pos2(150.0, 500.0)), wheel]);
+    for _ in 0..30 {
+        u.frame(vec![]);
+    }
+    let last = u.row_at(ids[0]);
+    assert!(last.y + 12.0 < bar.min.y, "the last row at {last:?} clears the toolbar {bar:?}");
+    click(&mut u, Pos2::new(eye, last.y), Modifiers::NONE);
+    assert!(!u.app.session.doc().unwrap().node(ids[0]).unwrap().visible, "the last row's eye hid its layer");
+    // The padlock is beside the eye, 22 nearer the name.
+    click(&mut u, Pos2::new(eye - 22.0, last.y), Modifiers::NONE);
+    assert!(u.app.session.doc().unwrap().node(ids[0]).unwrap().locked, "the last row's padlock locked its layer");
+}
+
+/// A layer dragged and released over the toolbar, where it reaches over the Layers panel, lands
+/// nowhere.
+#[test]
+fn a_layer_released_over_the_toolbar_stays_where_it_was() {
+    let (mut u, ids, bar, eye) = long_list_under_the_toolbar();
+    let before = children(&u);
+    let from = u.row_at(ids[39]);
+    let to = Pos2::new(eye, bar.center().y);
+    u.drag_to(from, to);
+    u.button(to, false);
+    u.frame(vec![]);
+    assert_eq!(children(&u), before, "the release over the toolbar moved no layer");
 }

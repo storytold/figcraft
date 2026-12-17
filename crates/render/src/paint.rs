@@ -179,11 +179,12 @@ pub fn prepare_at(paint: &Paint, w: f64, h: f64, scale: f64, doc: &Document, tim
             shader.map(Prepared::Shader)
         }
         PaintKind::Image(img) => {
-            let data = doc.images.get(&img.image);
+            let (hash, filters) = doc.rendered_image(img);
+            let data = doc.images.get(hash);
             // Only the presenter moves videos on (at 0 they show their first frame, no decoder needed).
             let time =
                 if time > 0.0 || img.video.playhead.is_some() { crate::images::video_at(img, data, time).map_or(time, |(at, _)| at) } else { time };
-            let moving = crate::images::frame_at(&img.image, data, &img.filters, doc.color_profile, time);
+            let moving = crate::images::frame_at(hash, data, filters, doc.color_profile, time);
             let pm = match &moving {
                 Some(f) => f.clone(),
                 None => still(img, data, w, h, scale, doc, preview)?,
@@ -205,7 +206,7 @@ pub fn prepare_at(paint: &Paint, w: f64, h: f64, scale: f64, doc: &Document, tim
             // A GIF's later frames each show once per loop: not worth caching padded.
             let padded = match moving {
                 Some(_) => Arc::new(crate::images::pad(&pm)?),
-                None => crate::images::padded(&img.image, &img.filters, doc.color_profile, &pm, preview)?,
+                None => crate::images::padded(hash, filters, doc.color_profile, &pm, preview)?,
             };
             let transform = Transform::from_translate(-1.0, -1.0).post_concat(transform);
             Some(Prepared::Pattern { pixmap: padded, mode: SpreadMode::Pad, quality: FilterQuality::Bicubic, opacity: op, transform })
@@ -220,6 +221,7 @@ pub fn prepare_at(paint: &Paint, w: f64, h: f64, scale: f64, doc: &Document, tim
 /// Tiles keep the image: their size is in its pixels.
 /// shortcut: tiles shown much smaller can still alias; scale their transform with the copy if that turns up.
 fn still(img: &ImagePaint, data: Option<&ImageData>, w: f64, h: f64, scale: f64, doc: &Document, preview: bool) -> Option<Arc<Pixmap>> {
+    let (hash, filters) = doc.rendered_image(img);
     let (iw, ih) = data.map_or((0, 0), |d| (d.width, d.height));
     if img.scale_mode != ImageScaleMode::Tile && iw > 0 && ih > 0 {
         let t = image_transform(img, f64::from(iw), f64::from(ih), w, h);
@@ -227,9 +229,9 @@ fn still(img: &ImagePaint, data: Option<&ImageData>, w: f64, h: f64, scale: f64,
         let stretch = max_stretch(t.sx.into(), t.ky.into(), t.kx.into(), t.sy.into());
         let side = scale * stretch * f64::from(iw.max(ih));
         let pick = if preview { crate::images::shown } else { crate::images::filtered };
-        return pick(&img.image, data, &img.filters, doc.color_profile, side);
+        return pick(hash, data, filters, doc.color_profile, side);
     }
-    crate::images::get(&img.image, data, &img.filters, doc.color_profile)
+    crate::images::get(hash, data, filters, doc.color_profile)
 }
 
 /// The most the linear map `[a c; b d]` stretches any direction (its largest singular value): the
@@ -248,12 +250,13 @@ pub(crate) fn fills_box_opaque(doc: &Document, img: &ImagePaint, w: f64, h: f64)
     // Once the image has been looked at in full, its opacity and size are all this needs: asking
     // for the full image again decoded it again whenever the cache had let it go, and the full
     // image took room in the cache from the copies the canvas draws.
-    if let Some((opaque, iw, ih)) = crate::images::known_opaque(&img.image) {
+    let (hash, filters) = doc.rendered_image(img);
+    if let Some((opaque, iw, ih)) = crate::images::known_opaque(hash) {
         return opaque && (img.scale_mode == ImageScaleMode::Tile || covers_box(img, f64::from(iw), f64::from(ih), w, h));
     }
-    let Some(pm) = crate::images::get(&img.image, doc.images.get(&img.image), &img.filters, doc.color_profile) else { return false };
+    let Some(pm) = crate::images::get(hash, doc.images.get(hash), filters, doc.color_profile) else { return false };
     (img.scale_mode == ImageScaleMode::Tile || covers_box(img, f64::from(pm.width()), f64::from(pm.height()), w, h))
-        && crate::images::opaque(&img.image, &pm)
+        && crate::images::opaque(hash, &pm)
 }
 
 /// Whether an image paint covers its whole `w` × `h` box: Fill always, Crop when its frame does.

@@ -315,8 +315,7 @@ pub(crate) fn binding_scope(doc: &Document, before: &Document, touched: &BTreeSe
         const SIZES: &[&str] = &["width", "height", "w", "h", "minWidth", "maxWidth", "minHeight", "maxHeight"];
         let mut resized = BTreeSet::new();
         for n in doc.nodes() {
-            let regions = n.linked_regions().any(|(_, r)| r.bound.values().any(|v| revalued.contains(v)));
-            if !n.bound.values().any(|v| revalued.contains(v)) && !regions && !style_vars::uses_any(n, &styles) {
+            if !n.bound_variables().any(|v| revalued.contains(v)) && !style_vars::uses_any(n, &styles) {
                 continue;
             }
             out.insert(n.id);
@@ -369,14 +368,14 @@ pub(crate) fn revalued_variables(now: &figcraft_doc::Variables, was: &figcraft_d
     }
 }
 
-/// Flag the frames and sections marked ready for dev (before this edit) that contain a layer whose
-/// design `touched` changed (added, removed or edited; the handoff status itself and hiding a
-/// section's contents don't count).
+/// Flag the frames and sections marked ready for dev or completed (before this edit) that contain a
+/// layer whose design `touched` changed (added, removed or edited; the handoff status itself and
+/// hiding a section's contents don't count).
 fn mark_dev_changes(doc: &mut Document, before: &Document, touched: &BTreeSet<NodeId>) {
-    let ready = |d: &Document, id: NodeId| d.node(id).is_some_and(|n| n.dev_status == figcraft_doc::DevStatus::ReadyForDev);
+    let ready = |d: &Document, id: NodeId| d.node(id).is_some_and(|n| !n.dev_status.is_none());
     let mut changed: BTreeSet<NodeId> = BTreeSet::new();
     for &id in touched {
-        // Ready-for-dev frames around it first (the cheap test).
+        // Marked frames around it first (the cheap test).
         let mut chain = vec![id];
         chain.extend(if doc.contains(id) { doc.ancestors(id) } else { before.ancestors(id) });
         chain.retain(|m| ready(before, *m) && ready(doc, *m));
@@ -405,7 +404,7 @@ fn mark_dev_changes(doc: &mut Document, before: &Document, touched: &BTreeSet<No
     }
     // Snapshots last until the change is resolved, the layer is marked again or it's deleted.
     if !doc.dev_snapshots.is_empty() {
-        let keep = |d: &Document, id: NodeId| d.node(id).is_some_and(|n| n.dev_status == figcraft_doc::DevStatus::ReadyForDev && n.dev_changed);
+        let keep = |d: &Document, id: NodeId| d.node(id).is_some_and(|n| n.has_dev_change());
         let stale: Vec<NodeId> = doc.dev_snapshots.keys().copied().filter(|id| !keep(doc, *id)).collect();
         for id in stale {
             doc.dev_snapshots.remove(&id);
