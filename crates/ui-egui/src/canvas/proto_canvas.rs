@@ -1,6 +1,6 @@
 //! Prototype connections on the canvas (Prototype tab): noodles from layers to the frames they
 //! act on, a "+" connection handle on selected layers that drags out a new Navigate interaction,
-//! and clicking a noodle to edit its interaction.
+//! and clicking a noodle to edit its interaction (Shift-click picks several to retarget at once).
 
 use std::sync::Arc;
 
@@ -234,12 +234,13 @@ pub fn draw(app: &FigApp, painter: &egui::Painter) {
     let (doc, page, sel) = (&ds.doc, ds.page, &ds.selection);
     let ctx = painter.ctx();
     let open = crate::proto_panel::editor(ctx);
+    let picked = crate::proto_panel::picked(ctx, doc, sel);
     let hover = ctx.input(|i| i.pointer.hover_pos());
     let dragging: Option<Drag> = ctx.data(|d| d.get_temp(drag_id()));
     overlay_ghost::draw(app, painter, doc, page);
     for nd in noodles(app, ctx, doc, page) {
         let selected = sel.contains(&nd.source);
-        let is_open = open == Some((nd.source, nd.index));
+        let is_open = open == Some((nd.source, nd.index)) || picked.contains(&(nd.source, nd.index));
         let near = dragging.is_none() && hover.is_some_and(|q| bezier_distance(&nd.pts, q) < 5.0);
         let col = if selected || is_open || near {
             crate::theme::canvas_accent(painter.ctx())
@@ -374,13 +375,25 @@ pub fn input(app: &mut FigApp, ui: &egui::Ui, resp: &egui::Response) -> bool {
         .filter(|n| bezier_distance(&n.pts, pos) < 5.0)
         .min_by(|a, b| bezier_distance(&a.pts, pos).total_cmp(&bezier_distance(&b.pts, pos)));
     if let Some(n) = hit {
-        app.session.set_selection(vec![n.source]);
-        crate::proto_panel::open_editor(&ctx, Some((n.source, n.index)));
+        let c = (n.source, n.index);
+        // Shift adds the connection to those selected, or takes it out.
+        let mut picked = Vec::new();
+        if ctx.input(|i| i.modifiers.shift) {
+            picked = crate::proto_panel::picked(&ctx, &doc, &sel);
+            if picked.is_empty() {
+                picked.extend(crate::proto_panel::editor(&ctx));
+            }
+        }
+        match picked.iter().position(|p| *p == c) {
+            Some(i) => {
+                picked.remove(i);
+            }
+            None => picked.push(c),
+        }
+        crate::proto_panel::pick(app, &ctx, picked);
         return true;
     }
-    if pressed && crate::proto_panel::editor(&ctx).is_some() {
-        crate::proto_panel::open_editor(&ctx, None);
-    }
+    crate::proto_panel::open_editor(&ctx, None);
     false
 }
 
@@ -466,6 +479,75 @@ mod tests {
             matches!(links[0].actions.as_slice(), [figcraft_doc::proto::Action::Navigate { dest, .. }] if *dest == b),
             "to the frame that scrolled in"
         );
+    }
+
+    /// Shift-clicking two navigation wires selects both (their layers too), and a destination
+    /// picked for them points both at it in one undo step; another interaction of a button, ahead
+    /// of its navigation in its list, keeps its own destination. Delete then removes just those two.
+    #[test]
+    fn shift_clicked_connections_change_destination_together() {
+        use egui::{Event, Modifiers, PointerButton};
+        use figcraft_doc::proto::Action;
+        let mut s = figcraft_engine::Session::new();
+        let mut make = |p: Value| crate::present_tests::id(&s.execute("node.create", &p).unwrap());
+        let a = make(json!({"type": "frame", "x": 0, "y": 0, "width": 300, "height": 400}));
+        let b1 = make(json!({"type": "rectangle", "parent": a, "x": 20, "y": 30, "width": 80, "height": 30}));
+        let b2 = make(json!({"type": "rectangle", "parent": a, "x": 20, "y": 330, "width": 80, "height": 30}));
+        let old = make(json!({"type": "frame", "x": 500, "y": 0, "width": 300, "height": 400}));
+        let hover = make(json!({"type": "frame", "x": 500, "y": 600, "width": 300, "height": 400}));
+        let new = make(json!({"type": "frame", "x": 1000, "y": 0, "width": 300, "height": 400}));
+        s.execute("proto.interaction.add", &json!({"ids": [b2], "trigger": {"type": "onHover"}, "dest": hover})).unwrap();
+        for b in [b1, b2] {
+            s.execute("proto.interaction.add", &json!({"ids": [b], "dest": old})).unwrap();
+        }
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        u.app.ui.right_tab = RightTab::Prototype;
+        u.app.run("view.zoomFit", json!({}));
+        u.frame(vec![]);
+        let (doc, page) = u.app.session.ds().map(|ds| (ds.doc.clone(), ds.page)).unwrap();
+        let wire = |u: &crate::layers_drag_tests::Ui, c: (NodeId, usize)| {
+            let nd = noodles(&u.app, &u.ctx, &doc, page).into_iter().find(|n| (n.source, n.index) == c).expect("drawn");
+            bezier(&nd.pts, 0.5)
+        };
+        let clock = std::cell::Cell::new(100.0);
+        let click = |u: &mut crate::layers_drag_tests::Ui, p: Pos2, modifiers: Modifiers| {
+            // A second apart: separate clicks, never a double-click.
+            clock.set(clock.get() + 1.0);
+            u.advance_clock(clock.get());
+            for pressed in [true, false] {
+                let press = Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers };
+                u.frame_with(vec![Event::PointerMoved(p), press], modifiers);
+            }
+        };
+        let (w1, w2) = (wire(&u, (b1, 0)), wire(&u, (b2, 1)));
+        click(&mut u, w1, Modifiers::NONE);
+        click(&mut u, w2, Modifiers::SHIFT);
+        let sel = u.app.session.ds().unwrap().selection.clone();
+        assert_eq!(crate::proto_panel::picked(&u.ctx, &doc, &sel), vec![(b1, 0), (b2, 1)]);
+        assert_eq!(crate::proto_panel::editor(&u.ctx), None, "edited together, not one at a time");
+        assert!(sel.contains(&b1) && sel.contains(&b2) && sel.len() == 2);
+
+        let navs = |u: &crate::layers_drag_tests::Ui| {
+            let doc = u.app.session.doc().unwrap();
+            [(b1, 0), (b2, 0), (b2, 1)].map(|(n, k)| doc.node(n).unwrap().interactions[k].actions.clone())
+        };
+        let before = navs(&u);
+        crate::proto_panel::retarget(&mut u.app, &doc, &[(b1, 0), (b2, 1)], new);
+        let after = navs(&u);
+        let to = |d| vec![Action::Navigate { dest: d, preserve_scroll: false }];
+        assert_eq!(after, [to(new), to(hover), to(new)], "both reach the new frame; the hover stays");
+        u.app.run("edit.undo", json!({}));
+        assert_eq!(navs(&u), before, "one undo restores both");
+
+        // Shift-clicking one of them again leaves the other, open in the editor.
+        u.frame(vec![]);
+        click(&mut u, w2, Modifiers::SHIFT);
+        assert_eq!(crate::proto_panel::editor(&u.ctx), Some((b1, 0)));
+        click(&mut u, w2, Modifiers::SHIFT);
+        assert!(crate::proto_panel::delete_selected_interaction(&mut u.app, &u.ctx));
+        let doc = u.app.session.doc().unwrap();
+        assert!(doc.node(b1).unwrap().interactions.is_empty());
+        assert_eq!(doc.node(b2).unwrap().interactions.iter().map(|i| i.actions.clone()).collect::<Vec<_>>(), [to(hover)]);
     }
 
     #[test]
