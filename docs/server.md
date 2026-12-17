@@ -389,7 +389,8 @@ which other files use without anyone copying the library file around.
   and counts an undo and a redo once. A server from before these counts refuses the reports
   (nothing comes of it) and Show usage says it doesn't count them.
 - **Swapping.** `library.swap` (the swap button by an enabled library) moves a file's instances,
-  styles and variables from one library to another's of the same names, keeping overrides.
+  styles and variables from one library to another's of the same names, keeping overrides. Its
+  menu also offers **Swap to a library file…**, which enables the file it picks for the swap.
 
 The app never waits for the server: publishing, adding a library by its link and **Show usage**
 send their requests on a thread of their own, show that they're on their way (with **Cancel**) and

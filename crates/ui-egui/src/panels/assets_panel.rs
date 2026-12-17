@@ -6,8 +6,9 @@
 //! with a "Library updates available" banner. The
 //! libraries view publishes this file as a library (to the file, or to its server for the team,
 //! with how other files use it), enables library files and team libraries (by a share link), and
-//! swaps one library for another. The design-system map view ([`super::design_map`]) shows which
-//! components use which, and which lack documentation.
+//! swaps one library for another (enabled, or a library file picked for the swap). The
+//! design-system map view ([`super::design_map`]) shows which components use which, and which lack
+//! documentation.
 //!
 //! Thousands of assets stay smooth: only the tiles in view are laid out, and thumbnails render
 //! when their tile first shows (a few per frame), are cached, and re-render only when their
@@ -62,6 +63,7 @@ const USAGE_PERIODS: [(u64, &str, &str); 3] = [
 ];
 const ADD: &str = "library.add";
 const CHECK: &str = "library.check";
+const SWAP: &str = "library.swap";
 
 /// Where an asset comes from: this file or an enabled library (its id).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1367,8 +1369,7 @@ fn enabled_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
     if doc.libraries.enabled.is_empty() {
         hint(ui, tr("No libraries yet. Add a .figcraft file that was published as a library, or paste a team library's link."));
     }
-    let (mut remove, mut swap) = (None, None);
-    let swappable = doc.libraries.enabled.len() > 1;
+    let (mut remove, mut swap, mut swap_to_file) = (None, None, None);
     let rtl = rtl(ui);
     for l in &doc.libraries.enabled {
         let (r, _) = ui.allocate_exact_size(vec2(w, 44.0), Sense::hover());
@@ -1397,7 +1398,7 @@ fn enabled_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
             None if is_server_link(&l.path) => (tr("Not checked yet").into(), t.text_secondary),
             None => (tr("Not read yet").into(), t.text_secondary),
         };
-        let text_w = w - PAD - if swappable { 72.0 } else { 44.0 };
+        let text_w = w - PAD - 72.0;
         let name = ui.painter().layout_no_wrap(l.name.clone(), semibold(11.0), t.text);
         let line = ui.painter().layout(status.0, regular(10.0), status.1, text_w);
         // Mirrored, the name and status start at the row's right end and its buttons end it on the left.
@@ -1416,24 +1417,31 @@ fn enabled_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
         if xr.clicked() {
             remove = Some(l.id.clone());
         }
-        if swappable {
-            let sw = Rect::from_center_size(pos2(flip_x(rtl, r, r.max.x - 52.0), r.center().y), vec2(24.0, 24.0));
-            let sr = ui
-                .interact(sw, Id::unique(("asset_lib_swap", &l.id)), Sense::click())
-                .tip(tr("Swap library: use another library's assets of the same names"));
-            if sr.hovered() {
-                ui.painter().rect_filled(sw, CornerRadius::same(5), t.hover);
-            }
-            icons::paint(ui.painter(), crate::widgets::icon_glyph_rect(sw), Icon::Swap, t.icon);
-            crate::right::menu_popup(&sr).show(|ui| {
-                for other in doc.libraries.enabled.iter().filter(|o| o.id != l.id) {
-                    if crate::right::menu_item(ui, &trf("Swap to {name}", &[("name", &other.name)]), "") {
-                        swap = Some((l.id.clone(), other.id.clone()));
-                        ui.close();
-                    }
-                }
-            });
+        let sw = Rect::from_center_size(pos2(flip_x(rtl, r, r.max.x - 52.0), r.center().y), vec2(24.0, 24.0));
+        let sr = ui
+            .interact(sw, Id::unique(("asset_lib_swap", &l.id)), Sense::click())
+            .tip(tr("Swap library: use another library's assets of the same names"));
+        if sr.hovered() {
+            ui.painter().rect_filled(sw, CornerRadius::same(5), t.hover);
         }
+        icons::paint(ui.painter(), crate::widgets::icon_glyph_rect(sw), Icon::Swap, t.icon);
+        crate::right::menu_popup(&sr).show(|ui| {
+            let mut others = doc.libraries.enabled.iter().filter(|o| o.id != l.id).peekable();
+            let listed = others.peek().is_some();
+            for other in others {
+                if crate::right::menu_item(ui, &trf("Swap to {name}", &[("name", &other.name)]), "") {
+                    swap = Some((l.id.clone(), other.id.clone()));
+                    ui.close();
+                }
+            }
+            if listed {
+                crate::menus::separator(ui);
+            }
+            if crate::right::menu_item(ui, tr("Swap to a library file…"), "") {
+                swap_to_file = Some(l.id.clone());
+                ui.close();
+            }
+        });
     }
     // A file names its team libraries' servers: they are contacted only once you say so (#1097).
     let unchecked = doc.libraries.enabled.iter().any(|l| is_server_link(&l.path) && !app.session.library_allowed(&l.path));
@@ -1473,16 +1481,14 @@ fn enabled_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
         app.run("library.remove", json!({"id": id}));
     }
     if let Some((from, to)) = swap
-        && !crate::menus::dev_mode_refuses(app, "library.swap")
-        && let Some(r) = app.run("library.swap", json!({"from": from, "to": to}))
+        && !crate::menus::dev_mode_refuses(app, SWAP)
     {
-        let moved = ["components", "styles", "variables"].iter().map(|k| r[*k].as_u64().unwrap_or(0)).sum::<u64>();
-        let missed = r["unmatched"].as_array().map_or(0, Vec::len);
-        app.toast(if missed == 0 {
-            trn("Swapped {n} assets", moved as usize, &[])
-        } else {
-            trn("Swapped {n} assets; {missed} had no match and still use the old library", moved as usize, &[("missed", &missed)])
-        });
+        run_swap(app, json!({"from": from, "to": to}));
+    }
+    if let Some(from) = swap_to_file
+        && !crate::menus::dev_mode_refuses(app, SWAP)
+    {
+        swap_to_picked_file(app, from);
     }
     if add && !crate::menus::dev_mode_refuses(app, ADD) {
         app.pick_open(tr("Add library"), &["figcraft"], |app, p| {
@@ -1491,6 +1497,24 @@ fn enabled_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
             }
         });
     }
+}
+
+/// Swap library `from` to a library file the user picks (enabled by the swap); a cancelled
+/// picker changes nothing.
+fn swap_to_picked_file(app: &mut FigApp, from: String) {
+    app.pick_open(tr("Swap library"), &["figcraft"], move |app, p| run_swap(app, json!({"from": from, "to": p.to_string_lossy()})));
+}
+
+/// Run `library.swap` with `params` and say what moved.
+fn run_swap(app: &mut FigApp, params: Value) {
+    let Some(r) = app.run(SWAP, params) else { return };
+    let moved = ["components", "styles", "variables"].iter().map(|k| r[*k].as_u64().unwrap_or(0)).sum::<u64>();
+    let missed = r["unmatched"].as_array().map_or(0, Vec::len);
+    app.toast(if missed == 0 {
+        trn("Swapped {n} assets", moved as usize, &[])
+    } else {
+        trn("Swapped {n} assets; {missed} had no match and still use the old library", moved as usize, &[("missed", &missed)])
+    });
 }
 
 /// "Added the library …" after `library.add` answered `r`.
@@ -1535,6 +1559,51 @@ mod tests {
         let l = build_listing(&u.app, doc, q, (0, 0, q.to_string(), 0));
         let names = |f: &[super::Folder]| f.iter().flat_map(|f| f.tiles.iter().map(|t| t.name.clone())).collect();
         (names(&l.local), l.libraries.iter().flat_map(|s| names(&s.tiles)).collect())
+    }
+
+    /// Every file picker answers `self.0` (`None`: cancelled).
+    struct Picks(Option<std::path::PathBuf>);
+
+    impl crate::Services for Picks {
+        fn pick_open(&mut self, _title: &str, _exts: &[&str]) -> crate::DialogFuture {
+            Box::pin(std::future::ready(self.0.clone()))
+        }
+    }
+
+    /// With one library enabled, its swap menu offers a library file: a cancelled picker changes
+    /// nothing, a picked one is enabled and the instance moves to it.
+    #[test]
+    fn the_only_library_swaps_to_a_picked_file() {
+        use crate::plugins_browse_tests::{centre, click, named};
+        let dir = std::env::temp_dir().join(format!("figcraft-asset-swap-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ids = Vec::new();
+        for file in ["a.figcraft", "b.figcraft"] {
+            let mut kit = Session::new();
+            component(&mut kit, "Button", "");
+            ids.push(ok(&mut kit, "library.publish", json!({}))["id"].clone());
+            ok(&mut kit, "file.saveAs", json!({"path": dir.join(file).to_string_lossy()}));
+        }
+        let mut s = Session::new();
+        ok(&mut s, "library.add", json!({"path": dir.join("a.figcraft").to_string_lossy()}));
+        ok(&mut s, "library.place", json!({"library": ids[0], "component": "Button"}));
+        let mut u = Ui::new(s);
+        u.app.ui.left_tab = crate::LeftTab::Assets;
+        u.app.ui.libraries = true;
+        let enabled = |u: &Ui| u.app.session.doc().unwrap().libraries.enabled.iter().map(|l| json!(l.id)).collect::<Vec<_>>();
+
+        for (pick, want) in [(None, &ids[0]), (Some(dir.join("b.figcraft")), &ids[1])] {
+            u.app.services = Box::new(Picks(pick));
+            let swap = named(&mut u, "Swap library: use another library's assets of the same names");
+            assert_eq!(swap.len(), 1, "the only library has a swap button");
+            click(&mut u, centre(&swap[0]));
+            let item = named(&mut u, "Swap to a library file…");
+            assert_eq!(item.len(), 1, "the menu offers a library file");
+            click(&mut u, centre(&item[0]));
+            u.app.poll_dialog(&u.ctx.clone());
+            assert_eq!(enabled(&u), [want.clone()]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

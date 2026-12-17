@@ -76,7 +76,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.swap",
             "Swap library",
-            "{from (an enabled library: id, name or path), to (another enabled library)}  re-points every component instance, style and variable copied from `from` to the published one of the same name in `to` (instances keep their overrides) → {components, styles, variables, unmatched: [names still from `from`], dropped: [names of `from`'s copies nothing used (a component imported but not placed, a variable imported but not bound): removed, not moved], removed (nothing of `from` is used any more: it was removed)}",
+            "{from (an enabled library: id, name or path), to (another enabled library; or a library file or team library link not enabled yet, enabled by the swap as library.add does)}  re-points every component instance, style and variable copied from `from` to the published one of the same name in `to` (instances keep their overrides) → {components, styles, variables, unmatched: [names still from `from`], dropped: [names of `from`'s copies nothing used (a component imported but not placed, a variable imported but not bound): removed, not moved], removed (nothing of `from` is used any more: it was removed)}",
             true,
             swap_cmd
         ),
@@ -756,7 +756,15 @@ fn swap_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "library.swap";
     let from = req_string(cmd, p, "from")?;
     let from = find_link(s.doc()?, &from).map(|l| l.id.clone()).ok_or_else(|| bad(cmd, format!("no enabled library `{from}`")))?;
-    let to = req_string(cmd, p, "to")?;
+    let mut to = req_string(cmd, p, "to")?;
+    // A file or link not enabled yet is enabled first; a failed swap rolls that back too.
+    if find_link(s.doc()?, &to).is_none() {
+        let added = add(s, &json!({"path": to})).map_err(|e| match e {
+            EngineError::Waiting => e,
+            e => bad(cmd, format!("`{to}` is no enabled library, and it can't be added: {e}")),
+        })?;
+        to = added["id"].as_str().unwrap_or_default().to_string();
+    }
     let (link, lib) = library(s, cmd, &json!({"library": to}))?;
     if link.id == from {
         return Err(bad(cmd, "`from` and `to` are the same library"));

@@ -143,6 +143,57 @@ fn swap_moves_instances_styles_and_variables_by_name() {
     assert!(s.execute("library.swap", &json!({"from": a, "to": b})).is_err());
 }
 
+/// With only A enabled, a swap can name B's file: B is enabled by the swap, the instance moves to
+/// it with its override and follows B's later updates. A file that is no library leaves the
+/// libraries as they were.
+#[test]
+fn swap_to_a_library_file_not_enabled_yet_enables_it() {
+    let dir = Scratch(std::env::temp_dir().join(format!("figcraft-libswap-file-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let (pa, pb) = (dir.0.join("a.figcraft").to_string_lossy().into_owned(), dir.0.join("b.figcraft").to_string_lossy().into_owned());
+    let a = library(&pa, "#0000ff", &[]);
+    let b = library(&pb, "#00ff00", &[]);
+    let plain = dir.0.join("plain.figcraft").to_string_lossy().into_owned();
+    ex(&mut Session::new(), "file.saveAs", json!({"path": plain}));
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": pa}));
+    let inst = idv(&ex(&mut s, "library.place", json!({"library": a, "component": "Button", "x": 0, "y": 0})));
+    let label = s.doc().unwrap().node(inst).unwrap().children[0];
+    ex(&mut s, "text.set", json!({"id": label, "characters": "Buy"}));
+    let enabled = |s: &Session| s.doc().unwrap().libraries.enabled.iter().map(|l| l.id.clone()).collect::<Vec<_>>();
+
+    for refused in [plain.as_str(), "no such library"] {
+        assert!(s.execute("library.swap", &json!({"from": a, "to": refused})).is_err(), "{refused}");
+        assert_eq!(enabled(&s), [a.clone()], "{refused}: nothing enabled");
+    }
+    let r = ex(&mut s, "library.swap", json!({"from": a, "to": pb}));
+    assert_eq!((r["components"].as_u64(), &r["removed"]), (Some(1), &json!(true)), "{r}");
+    assert_eq!(enabled(&s), [b.clone()]);
+    let text = |s: &Session| {
+        let doc = s.doc().unwrap();
+        doc.node(doc.node(inst).unwrap().children[0]).unwrap().kind.text().map(|t| t.characters.clone())
+    };
+    assert_eq!(library_of(s.doc().unwrap(), main_of(&s, inst)), Some(b.as_str()));
+    assert_eq!(text(&s).as_deref(), Some("Buy"), "the override stays");
+
+    // B publishes a new Button colour: the instance follows it, keeping its override.
+    let mut lib = Session::new();
+    ex(&mut lib, "file.open", json!({"path": pb}));
+    let button = lib.doc().unwrap().nodes().find(|n| n.name == "Button" && matches!(n.kind, NodeKind::Component { .. })).unwrap().id;
+    ex(&mut lib, "node.set", json!({"id": button, "props": {"fill": "#ff0000"}}));
+    ex(&mut lib, "library.publish", json!({}));
+    ex(&mut lib, "file.save", json!({}));
+    ex(&mut s, "library.acceptUpdates", json!({}));
+    let fill = s.doc().unwrap().node(inst).unwrap().fills[0].solid_color().unwrap().to_hex();
+    assert_eq!((fill.as_str(), text(&s).as_deref()), ("FF0000", Some("Buy")));
+
+    // One undo of each brings A back, enabled alone.
+    s.undo().unwrap();
+    s.undo().unwrap();
+    assert_eq!(enabled(&s), [a.clone()]);
+    assert_eq!(library_of(s.doc().unwrap(), main_of(&s, inst)), Some(a.as_str()));
+}
+
 #[test]
 fn stored_variable_ids_keep_library_swap_matches_on_the_real_copies() {
     let dir = Scratch(std::env::temp_dir().join(format!("figcraft-libswap-ids-{}", std::process::id())));
