@@ -1022,7 +1022,13 @@ fn publish_form(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
         crate::widgets::sublabels(ui, tr("Components"), None);
         for c in &all.components {
             let name = doc.node(*c).map(|n| n.name.as_str()).unwrap_or_default();
-            if check(ui, format!("c{}", c.0), def.components.contains(c), name) {
+            let label = match doc.libraries.moved_from(*c) {
+                Some(m) => {
+                    trf("{name} · moved from {component} in {library}", &[("name", &name), ("component", &m.name), ("library", &m.library_name)])
+                }
+                None => name.to_string(),
+            };
+            if check(ui, format!("c{}", c.0), def.components.contains(c), &label) {
                 include.push(json!(c.0));
             } else {
                 exclude.push(json!(c.0));

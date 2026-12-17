@@ -35,6 +35,9 @@ pub(super) fn store_clipboard(
         })
         .map(|(root, _)| *root)
         .collect();
+    let offered = |id: &NodeId| s.clipboard.source.as_ref().and_then(|d| d.published.as_ref()?.manifest.component(*id)).is_some_and(|a| a.published);
+    s.clipboard.moved_components =
+        if cmd == "edit.cut" { nodes.iter().flat_map(|(_, sub)| sub).map(|n| n.id).filter(offered).collect() } else { BTreeSet::new() };
     s.clipboard.nodes = nodes;
     s.clipboard.images = images;
     s.clipboard.bounds = bounds;
@@ -260,6 +263,7 @@ pub(super) fn paste_design_layers(s: &mut Session, p: &Value) -> Result<Value> {
         source: Some(doc),
         source_path: None,
         copied_components: BTreeSet::new(),
+        moved_components: BTreeSet::new(),
         layers_generation,
     };
     let mut out = paste(s, p)?;
@@ -449,6 +453,7 @@ fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_vari
             crate::library::retain_design_mains(doc, src, &mut all)?;
         }
         crate::library::adopt_pasted(doc, src, clip.source_path.as_deref(), &all)?;
+        crate::library::record_moved(doc, src, &clip.moved_components, &all);
         if clip.source_doc == 0 {
             crate::library::link_waiting_design_instances(doc);
         }

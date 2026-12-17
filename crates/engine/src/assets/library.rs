@@ -17,8 +17,8 @@ use std::sync::Arc;
 use figcraft_doc::proto::Action;
 use figcraft_doc::{
     Collection, CollectionId, Document, ImportedComponent, ImportedRecord, ImportedStyle, LibraryAsset, LibraryCollection, LibraryLink,
-    LibraryManifest, LibraryStyle, LibraryVariable, Node, NodeGuid, NodeId, NodeKind, PropDef, PublishedLibrary, Style, StyleKind, Variable,
-    VariableId, Variables, node_images, paint_images, used_images,
+    LibraryManifest, LibraryStyle, LibraryVariable, MovedComponent, Node, NodeGuid, NodeId, NodeKind, PropDef, PublishedLibrary, Style, StyleKind,
+    Variable, VariableId, Variables, node_images, paint_images, used_images,
 };
 use serde_json::Value;
 
@@ -1719,6 +1719,27 @@ pub fn published_main(doc: &mut Document, src: &Document, src_path: Option<&str>
         return Ok(None);
     }
     Ok(from_published(doc, src, src_path, &[root])?.get(&main).copied())
+}
+
+/// Record in `doc` which library asset each of `moved` (mains a cut took out of `src`, which
+/// publishes them) was, for those pasted (`map`: `src`'s ids → `doc`'s), so this file's publish
+/// review tells them from new components. A main whose move `doc` already holds is a copy.
+pub fn record_moved(doc: &mut Document, src: &Document, moved: &BTreeSet<NodeId>, map: &BTreeMap<NodeId, NodeId>) {
+    let Some(lib) = src.published.as_ref() else { return };
+    let m = &lib.manifest;
+    if doc.published.as_ref().is_some_and(|own| own.manifest.id == m.id) {
+        return;
+    }
+    for key in moved {
+        let (Some(root), Some(asset)) = (map.get(key), m.component(*key)) else { continue };
+        if doc.libraries.moved.iter().any(|x| x.library == m.id && x.key == *key && doc.contains(x.root)) {
+            continue;
+        }
+        let record = MovedComponent { root: *root, library: m.id.clone(), library_name: m.name.clone(), key: *key, name: asset.name.clone() };
+        let libs = doc.libraries_mut();
+        libs.moved.retain(|x| !(x.library == record.library && x.key == record.key));
+        libs.moved.push(record);
+    }
 }
 
 /// Refuse edits of library copies, except by library commands (and imports of other files,

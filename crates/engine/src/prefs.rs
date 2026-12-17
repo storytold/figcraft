@@ -422,6 +422,9 @@ pub struct Clipboard {
     pub source_doc: u64,
     /// Copied component/set roots, excluding cuts and originals discarded by undo (ids are reused).
     pub copied_components: std::collections::BTreeSet<NodeId>,
+    /// Published component/set roots a cut took out of the file that publishes them, while
+    /// undo hasn't brought them back: a paste into another file records where they came from.
+    pub moved_components: std::collections::BTreeSet<NodeId>,
     /// Monotonic generation of the copied layers (contents, images, bounds and source). A UI
     /// clipboard mirror records it, so a later programmatic copy that never touched the system
     /// clipboard is not mistaken for the user's own copy just because the text still matches.

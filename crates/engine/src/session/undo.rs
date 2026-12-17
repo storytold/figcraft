@@ -320,6 +320,8 @@ impl Session {
                 doc.node(*id)
                     .is_some_and(|n| matches!(n.kind, figcraft_doc::NodeKind::Component { .. } | figcraft_doc::NodeKind::ComponentSet { .. }))
             });
+            // A cut undone left its mains in their library: pasting them is no longer a move.
+            self.clipboard.moved_components.retain(|id| !doc.contains(*id));
         }
         Ok(true)
     }
