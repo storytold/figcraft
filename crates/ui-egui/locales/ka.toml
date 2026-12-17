@@ -2046,7 +2046,6 @@ status = "draft — reviewed by a native speaker, awaiting a maintainer's approv
 "You" = "თქვენ"
 "You edited the file while the agent worked, so Undo answer is off for this turn; use Edit › Undo." = "აგენტის მუშაობისას ფაილი შეცვალეთ, ამიტომ „პასუხის დაბრუნება“ ამ ჯერზე გამორთულია; გამოიყენეთ რედაქტირება › დაბრუნება."
 "You'll get the shared file as a new tab and edit it together." = "გაზიარებულ ფაილს ახალ ჩანართად მიიღებთ და ერთად დაარედაქტირებთ."
-"You're spotlighting: everyone follows your view" = "ყურადღება თქვენზეა: ყველა თქვენს ხედს მიჰყვება"
 "Your copy of the file stays open" = "თქვენი ფაილის ასლი ღია რჩება"
 "Your copy stays open; the file stays on the server" = "თქვენი ასლი ღია რჩება; ფაილი სერვერზე რჩება"
 "Your name" = "თქვენი სახელი"

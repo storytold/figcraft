@@ -16,7 +16,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "image.adjust",
             "Adjust image",
-            "{ids?, target? (fill|stroke, default fill), index? (default every image paint), preset? (vivid|muted|warm|cool|blackAndWhite|fade|reset, or the name of a preset saved in the file), filters? ({exposure, contrast, saturation, temperature, tint, highlights, shadows}: each -1..1, applied over the preset)}  sets the adjustments of the layers' image paints; returns {changed}",
+            "{ids?, target? (fill|stroke, default fill), index? (default every image paint), preset? (vivid|muted|warm|cool|blackAndWhite|fade|reset, or the name of a preset saved in the file), filters? ({exposure, contrast, saturation, temperature, tint, highlights, shadows}: each -1..1, applied over the preset; optional model uses the stored contrast units of a returned preset)}  sets the adjustments of the layers' image paints; returns {changed}",
             true,
             adjust
         ),
@@ -44,7 +44,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "image.savePreset",
             "Save image preset",
-            "{name, filters? (default the adjustments of the first image paint of `ids`/the selection), ids?, target?, index?}  saved in the file; a preset with the same name is replaced",
+            "{name, filters? (accepts a filters object returned by image.presets, including its model; default the adjustments of the first image paint of `ids`/the selection), ids?, target?, index?}  saved in the file; a preset with the same name is replaced",
             true,
             save_preset
         ),
@@ -100,6 +100,13 @@ pub fn specs() -> Vec<CommandSpec> {
             false,
             data
         ),
+        spec!(
+            "image.altText",
+            "Image alt text",
+            "{ids?, index? (an image fill; default every image fill), alt? (what the image shows, read by screen readers as its name in a presented prototype; \"\": none, the image is decoration)}  sets the alt text of the layers' image fills (each layer needs one; GIFs and videos are image fills too), or without `alt` reads the first one's → {alt}",
+            true,
+            alt_text
+        ),
         spec!("image.presets", "Image presets", "{} → {builtIn: [{id, label, filters}], saved: [{name, filters}]}", false, |s, _| {
             let built_in: Vec<Value> = ImageFilters::PRESETS.iter().map(|(id, label, f)| json!({"id": id, "label": label, "filters": f})).collect();
             Ok(json!({"builtIn": built_in, "saved": s.doc()?.image_presets}))
@@ -111,6 +118,67 @@ pub fn specs() -> Vec<CommandSpec> {
 const MAX_NAME: usize = 100;
 /// The most presets a file keeps.
 const MAX_PRESETS: usize = 500;
+
+/// The most characters an alt text keeps.
+const MAX_ALT: usize = 1000;
+
+fn alt_text(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "image.altText";
+    let ids = req_targets(cmd, s, p)?;
+    let index = match get(p, "index") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(req_index(cmd, p, "index")?),
+    };
+    let alt = match get(p, "alt") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(a)) => Some(a.trim().chars().take(MAX_ALT).collect::<String>()),
+        Some(_) => return Err(bad(cmd, "alt: text")),
+    };
+    // Where each layer's image fills the edit goes to are (all of them, or the one at `index`).
+    let images = |fills: &[Paint]| -> Vec<usize> {
+        fills.iter().enumerate().filter(|(i, f)| index.is_none_or(|k| k == *i) && matches!(f.kind, PaintKind::Image(_))).map(|(i, _)| i).collect()
+    };
+    let doc = s.doc()?;
+    let mut targets = Vec::with_capacity(ids.len());
+    for id in ids {
+        // A text's fills are what its characters show, as the Fill section lists them.
+        let fills = crate::cmd::lists::character_fills(doc.get(id)?)
+            .ok_or_else(|| bad(cmd, format!("the characters of layer {id} have different fills: give them one fill first")))?;
+        let at = images(&fills);
+        let Some(&first) = at.first() else {
+            return Err(bad(
+                cmd,
+                match index {
+                    Some(k) if k < fills.len() => format!("fill {k} of layer {id} isn't an image fill"),
+                    Some(k) => format!("layer {id} has no fill {k}"),
+                    None => format!("layer {id} has no image fill"),
+                },
+            ));
+        };
+        // Without `alt` it only reads: the document stays as it is (no undo step).
+        let Some(alt) = &alt else {
+            let read = fills.get(first).and_then(|f| match &f.kind {
+                PaintKind::Image(img) => Some(img.alt.as_str()),
+                _ => None,
+            });
+            return Ok(json!({"alt": read.unwrap_or_default()}));
+        };
+        targets.push((id, at, alt.clone()));
+    }
+    let doc = s.doc_mut()?;
+    for (id, at, alt) in targets {
+        let n = doc.get_mut(id)?;
+        // The list the characters shared becomes the layer's, in the same order (as `image.adjust`).
+        crate::cmd::lists::take_character_fills(n);
+        let fills = &mut n.fills;
+        for k in at {
+            if let Some(PaintKind::Image(img)) = fills.get_mut(k).map(|f| &mut f.kind) {
+                img.alt.clone_from(&alt);
+            }
+        }
+    }
+    Ok(json!({"alt": alt.unwrap_or_default()}))
+}
 
 /// Whether `p` asks for strokes (`target: stroke`) rather than fills.
 fn strokes(cmd: &str, p: &Value) -> Result<bool> {
@@ -129,9 +197,15 @@ pub fn find_preset(doc: &Document, name: &str) -> Option<ImageFilters> {
 /// `base` with the adjustments `v` names (an object of -1..1 numbers) set.
 fn with_values(cmd: &str, base: ImageFilters, v: &Value) -> Result<ImageFilters> {
     let Value::Object(m) = v else { return Err(bad(cmd, "filters: an object of adjustments")) };
-    let mut f = base;
+    let model =
+        m.get("model").map(|v| serde_json::from_value(v.clone()).map_err(|_| bad(cmd, "filters.model: unknown adjustment model"))).transpose()?;
+    let mut f = model.map_or(base, |model| base.in_model(model));
     for (k, val) in m {
+        if k == "model" {
+            continue;
+        }
         let x = f64_of(val).ok_or_else(|| bad(cmd, format!("filters.{k}: a number")))? as f32;
+        let x = if k == "contrast" && model.is_none() { f.model.from_panel_contrast(x.clamp(-1., 1.)) } else { x };
         let slot = match k.as_str() {
             "exposure" => &mut f.exposure,
             "contrast" => &mut f.contrast,
@@ -190,7 +264,7 @@ fn adjust(s: &mut Session, p: &Value) -> Result<Value> {
             if index.is_some_and(|k| k != i) {
                 continue;
             }
-            let base = preset.unwrap_or(img.filters);
+            let base = preset.map(|v| v.in_model(img.filters.model)).unwrap_or(img.filters);
             img.filters = match values {
                 Some(v) => with_values(cmd, base, v)?,
                 None => base,
@@ -294,7 +368,12 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
 /// isn't an image becomes one, filling its layer.
 fn set_image(paint: &mut Paint, image: &str) {
     match &mut paint.kind {
-        PaintKind::Image(img) => img.image = image.to_string(),
+        PaintKind::Image(img) => {
+            if img.image != image {
+                img.image = image.to_string();
+                img.rendition = None;
+            }
+        }
         kind => *kind = Paint::image(image.to_string(), ImageScaleMode::Fill).kind,
     }
 }

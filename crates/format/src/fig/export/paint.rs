@@ -90,7 +90,7 @@ impl<'d> Exporter<'d> {
                         "paintFilter",
                         o(vec![
                             ("exposure", fl(f64::from(x.exposure))),
-                            ("contrast", fl(f64::from(x.contrast))),
+                            ("contrast", fl(f64::from(x.archive_contrast()))),
                             ("vibrance", fl(f64::from(x.saturation))),
                             ("temperature", fl(f64::from(x.temperature))),
                             ("tint", fl(0.0 - f64::from(x.tint))),
@@ -188,6 +188,9 @@ impl<'d> Exporter<'d> {
         }
         if sp.brush.is_some() {
             self.warn("brush strokes were written as plain strokes");
+        }
+        if sp.dynamic.is_some() {
+            self.warn("dynamic strokes were written as plain strokes");
         }
         if [sp.cap_start, sp.cap_end].contains(&StrokeCap::ReversedTriangle) {
             self.warn("reversed triangle stroke ends were written as triangle arrows");

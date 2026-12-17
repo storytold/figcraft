@@ -64,6 +64,27 @@ pub struct SavedWindow {
     pub right_tab: String,
     pub left_collapsed: bool,
     pub panel_widths: Option<[f32; 2]>,
+    /// Its tab groups, which `tabs` name by their place here.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<SavedGroup>,
+}
+
+/// A window's tab group.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct SavedGroup {
+    pub name: String,
+    pub color: String,
+    pub folded: bool,
+}
+
+impl SavedGroup {
+    fn read(v: &Value) -> Option<Self> {
+        v.as_object()?;
+        let name: String =
+            v.get("name").and_then(Value::as_str).unwrap_or_default().chars().filter(|c| !c.is_control()).take(crate::tab_groups::MAX_NAME).collect();
+        let color = v.get("color").and_then(Value::as_str).and_then(crate::tab_groups::color).unwrap_or(crate::tab_groups::COLORS[0]);
+        Some(Self { name, color: color.into(), folded: v.get("folded").and_then(Value::as_bool).unwrap_or(false) })
+    }
 }
 
 /// A tab: a saved file, one of your online files, or a branch of a saved file.
@@ -83,6 +104,9 @@ pub struct SavedTab {
     pub page: usize,
     /// The view: the page point at the centre, and the zoom.
     pub view: Option<[f64; 3]>,
+    /// Its tab group, by its place among the window's `groups`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<usize>,
 }
 
 /// `n` finite numbers.
@@ -124,7 +148,9 @@ impl SavedTab {
         let page = v.get("page").and_then(Value::as_u64).map_or(0, |p| p.min(100_000) as usize);
         let far = |n: f64| n.clamp(-1e9, 1e9);
         let view = numbers::<3>(v.get("view")).map(|[x, y, z]| [far(x), far(y), z.clamp(ViewState::MIN_ZOOM, ViewState::MAX_ZOOM)]);
-        Some(Self { path, branch, server, file, page, view })
+        // Checked against the window's groups when it is read.
+        let group = v.get("group").and_then(Value::as_u64).and_then(|g| usize::try_from(g).ok());
+        Some(Self { path, branch, server, file, page, view, group })
     }
 
     /// The same file (and branch) as `other`.
@@ -160,6 +186,21 @@ impl SavedWindow {
             }
             tabs.push(tab);
         }
+        let listed = v.get("groups").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        // A malformed group is skipped; tabs keep naming the groups they named (by their saved place).
+        let mut groups: Vec<SavedGroup> = Vec::new();
+        let places: Vec<Option<usize>> = listed
+            .iter()
+            .take(MAX_TABS)
+            .map(|g| {
+                let g = SavedGroup::read(g)?;
+                groups.push(g);
+                Some(groups.len() - 1)
+            })
+            .collect();
+        for tab in &mut tabs {
+            tab.group = tab.group.and_then(|g| places.get(g).copied().flatten());
+        }
         Some(Self {
             rect: rect(v.get("rect")),
             maximized: flag("maximized"),
@@ -172,6 +213,7 @@ impl SavedWindow {
             right_tab: text(v.get("rightTab"), 32).unwrap_or_default(),
             left_collapsed: flag("leftCollapsed"),
             panel_widths: numbers::<2>(v.get("panelWidths")).map(|w| w.map(|w| (w as f32).clamp(0.0, 10_000.0))),
+            groups,
         })
     }
 }
@@ -206,6 +248,8 @@ struct Pending {
     tab: SavedTab,
     /// The tab before it in its window (`None`: it leads).
     after: Option<u64>,
+    /// The tab group it goes in (made again as it was when the group is gone by then).
+    group: Option<crate::tab_groups::TabGroup>,
 }
 
 /// A restored online file that arrived from its server, or the tab of one whose server couldn't
@@ -274,6 +318,40 @@ impl State {
         self.unreachable.iter()
     }
 
+    /// Tab group `id` was ungrouped: the online files on their way no longer go in it.
+    pub(crate) fn leave_group(&mut self, id: u64) {
+        for p in &mut self.pending {
+            if p.group.as_ref().is_some_and(|g| g.id == id) {
+                p.group = None;
+            }
+        }
+    }
+
+    /// Tab group `g` was named, coloured or folded: the online files on their way that go in it
+    /// make it again (when it is gone by then) and save it as it is now.
+    pub(crate) fn group_changed(&mut self, g: &crate::tab_groups::TabGroup) {
+        for saved in self.pending.iter_mut().filter_map(|p| p.group.as_mut()).filter(|s| s.id == g.id) {
+            saved.name = g.name.clone();
+            saved.color = g.color;
+            saved.folded = g.folded;
+        }
+    }
+
+    /// The tab groups the online files on their way go in (by their join), for a batch to put back
+    /// when it fails ([`Self::put_back_groups`]).
+    pub(crate) fn pending_groups(&self) -> Vec<(u64, Option<crate::tab_groups::TabGroup>)> {
+        self.pending.iter().map(|p| (p.session, p.group.clone())).collect()
+    }
+
+    /// The groups of the online files still on their way as [`Self::pending_groups`] gave them.
+    pub(crate) fn put_back_groups(&mut self, groups: Vec<(u64, Option<crate::tab_groups::TabGroup>)>) {
+        for (session, group) in groups {
+            if let Some(p) = self.pending.iter_mut().find(|p| p.session == session) {
+                p.group = group;
+            }
+        }
+    }
+
     /// Try again is joining a file that couldn't be reached.
     pub fn retrying(&self) -> bool {
         self.unreachable.iter().any(|u| u.session.is_some())
@@ -291,18 +369,35 @@ impl State {
     /// last. With it, which of them is to be in front: one on its way that was (it comes to the
     /// front when it arrives).
     pub fn with_joining(&self, open: Vec<(u64, SavedTab)>, here: impl Fn(usize) -> bool) -> (Vec<SavedTab>, Option<usize>) {
+        let (tabs, front) = self.interleave(open, here);
+        (tabs.into_iter().map(|(_, tab)| tab).collect(), front)
+    }
+
+    /// [`Self::with_joining`], each tab with where it comes from.
+    fn interleave(&self, open: Vec<(u64, SavedTab)>, here: impl Fn(usize) -> bool) -> (Vec<(Source, SavedTab)>, Option<usize>) {
         let mine: Vec<&Pending> = self.pending.iter().filter(|p| here(p.window)).collect();
-        let waiting = |after: Option<u64>| mine.iter().filter(move |p| p.after == after).map(|p| p.tab.clone());
+        let waiting = |after: Option<u64>| {
+            mine.iter().filter(move |p| p.after == after).map(|p| (Source::Joining(p.group.as_ref().map(|g| g.id)), p.tab.clone()))
+        };
         let placed: Vec<u64> = open.iter().map(|(uid, _)| *uid).collect();
-        let mut tabs: Vec<SavedTab> = waiting(None).collect();
+        let mut tabs: Vec<(Source, SavedTab)> = waiting(None).collect();
         for (uid, tab) in open {
-            tabs.push(tab);
+            tabs.push((Source::Open(uid), tab));
             tabs.extend(waiting(Some(uid)));
         }
-        tabs.extend(mine.iter().filter(|p| p.after.is_some_and(|a| !placed.contains(&a))).map(|p| p.tab.clone()));
-        let front = mine.iter().find(|p| p.front).and_then(|p| tabs.iter().position(|t| *t == p.tab));
+        let lost = mine.iter().filter(|p| p.after.is_some_and(|a| !placed.contains(&a)));
+        tabs.extend(lost.map(|p| (Source::Joining(p.group.as_ref().map(|g| g.id)), p.tab.clone())));
+        let front = mine.iter().find(|p| p.front).and_then(|p| tabs.iter().position(|(s, t)| matches!(s, Source::Joining(_)) && *t == p.tab));
         (tabs, front)
     }
+}
+
+/// Where a tab of a saved window comes from: an open document, or an online file on its way back
+/// (with the id of the tab group it goes in).
+#[derive(Clone, Copy)]
+enum Source {
+    Open(u64),
+    Joining(Option<u64>),
 }
 
 /// Show `tab`'s page and view in its document.
@@ -335,7 +430,43 @@ impl Session {
         if d.path.is_none() && file.is_none() {
             return None;
         }
-        Some(SavedTab { path: d.path.clone(), branch: None, server, file, page, view })
+        Some(SavedTab { path: d.path.clone(), branch: None, server, file, page, view, group: None })
+    }
+
+    /// A window's tabs for a saved session ([`State::with_joining`]: its open tabs `open` and the
+    /// online files on their way to it), which of them is in front (`active`, or one on its way that
+    /// was) and its tab groups in the order they come, each tab naming the place of its group
+    /// there. A file on its way keeps the group it goes in, even one none of the open tabs is in.
+    pub fn saved_window_tabs(
+        &self,
+        open: Vec<(u64, SavedTab)>,
+        active: Option<u64>,
+        here: impl Fn(usize) -> bool,
+    ) -> (Vec<SavedTab>, Option<usize>, Vec<SavedGroup>) {
+        let (tabs, waiting_front) = self.restore.interleave(open, here);
+        let front = waiting_front.or_else(|| tabs.iter().position(|(s, _)| matches!(s, Source::Open(uid) if Some(*uid) == active)));
+        // A group's own state, or as it was saved when it is only on its way (none of it is open).
+        let group = |id: u64| {
+            let on_way = || self.restore.pending.iter().filter_map(|p| p.group.as_ref()).find(|g| g.id == id);
+            self.tab_groups.get(id).or_else(on_way).map(|g| SavedGroup { name: g.name.clone(), color: g.color.into(), folded: g.folded })
+        };
+        let (mut ids, mut groups): (Vec<u64>, Vec<SavedGroup>) = (Vec::new(), Vec::new());
+        let mut out = Vec::with_capacity(tabs.len());
+        for (source, mut tab) in tabs {
+            let id = match source {
+                Source::Open(uid) => self.tab_groups.of(uid).map(|g| g.id),
+                Source::Joining(id) => id,
+            };
+            tab.group = id.and_then(|id| {
+                ids.iter().position(|i| *i == id).or_else(|| {
+                    groups.push(group(id)?);
+                    ids.push(id);
+                    Some(groups.len() - 1)
+                })
+            });
+            out.push(tab);
+        }
+        (out, front, groups)
     }
 
     /// Move open document `uid` to just after document `after` (`None`: before every other).
@@ -361,6 +492,8 @@ impl Session {
             Some(at) => self.docs[at] = d,
             None => self.docs.insert(from, d),
         }
+        // It keeps the tab's group too.
+        self.tab_groups.replace(was, uid);
         let last = self.docs.len().saturating_sub(1);
         self.active = active.and_then(|a| self.docs.iter().position(|d| d.uid == a)).unwrap_or(self.active.min(last));
     }
@@ -427,6 +560,22 @@ impl Session {
             for later in rest.iter_mut().filter(|l| l.window == p.window && l.after == p.after) {
                 later.after = Some(uid);
             }
+            if let Some(g) = &p.group {
+                // Its group was gone (none of its other tabs came back yet): it is made again,
+                // for the tabs of it still on their way too.
+                let id = if self.tab_groups.get(g.id).is_some() {
+                    g.id
+                } else {
+                    let id = self.tab_groups.create(&[], g.name.clone(), Some(g.color), g.folded);
+                    for later in rest.iter_mut().chain(self.restore.pending.iter_mut()).filter_map(|l| l.group.as_mut()).filter(|l| l.id == g.id) {
+                        later.id = id;
+                    }
+                    id
+                };
+                self.tab_groups.add(id, &[uid]);
+            }
+            // In its group, or out of one its neighbours went into meanwhile: groups stay whole.
+            self.normalize_tab_groups();
             out.push(Arrival { uid, window: p.window, front: p.front, replaces: None });
         }
         out
@@ -561,6 +710,10 @@ fn restore(s: &mut Session, p: &Value) -> Result<Value> {
     let (mut front_doc, mut last) = (None, None);
     for (k, w) in saved.windows.iter().enumerate() {
         let (mut docs, mut front) = (Vec::new(), None);
+        // Its groups, for its tabs to join (one none of them came back to is gone again).
+        let color = |c: &str| crate::tab_groups::color(c).unwrap_or(crate::tab_groups::COLORS[0]);
+        let groups: Vec<u64> = w.groups.iter().map(|g| s.tab_groups.create(&[], g.name.clone(), Some(color(&g.color)), g.folded)).collect();
+        let group_of = |tab: &SavedTab| tab.group.and_then(|g| groups.get(g)).copied();
         for (i, tab) in w.tabs.iter().enumerate() {
             let came = match open(s, tab) {
                 // Its tab says why, and tries again from there.
@@ -582,6 +735,9 @@ fn restore(s: &mut Session, p: &Value) -> Result<Value> {
                         }
                     }
                     s.tab_after(uid, last);
+                    if let Some(id) = group_of(tab) {
+                        s.tab_groups.add(id, &[uid]);
+                    }
                     docs.push(uid);
                     last = Some(uid);
                     if i == w.front {
@@ -591,7 +747,10 @@ fn restore(s: &mut Session, p: &Value) -> Result<Value> {
                 Opened::Joining(session) => {
                     joining += 1;
                     s.restore.pending.retain(|p| p.session != session);
-                    s.restore.pending.push(Pending { session, window: k, front: i == w.front, tab: tab.clone(), after: docs.last().copied() });
+                    let group = group_of(tab).and_then(|id| s.tab_groups.get(id)).cloned();
+                    // A saved session lists it with the groups of its window as they are then.
+                    let tab = SavedTab { group: None, ..tab.clone() };
+                    s.restore.pending.push(Pending { session, window: k, front: i == w.front, tab, after: docs.last().copied(), group });
                 }
                 Opened::Missing | Opened::Unreachable(_) => missing.push(tab.name()),
             }
@@ -599,6 +758,7 @@ fn restore(s: &mut Session, p: &Value) -> Result<Value> {
         front_doc = front_doc.or(front).or(docs.first().copied());
         windows.push(Placed { saved: w.clone(), docs, front });
     }
+    s.normalize_tab_groups();
     if let Some(i) = front_doc.and_then(|u| s.docs.iter().position(|d| d.uid == u)) {
         s.active = i;
     }
@@ -648,7 +808,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "session.restore",
             "Restore last session",
-            "{session? (a saved session, as the control channel's `ui.inspect` gives it under `session.saved`: {windows: [{tabs: [{path, branch?} | {server, file}, page?, view?: [cx, cy, zoom]], front?, rect?: [x, y, width, height], scale? (pixels a point of its screen: rect is in its points; without it, in the main window's), maximized?, fullscreen?}]}; default: the one kept with the preferences, or the last run's when this run started without it)} → {windows, opened (tabs opened now), joining (your online files on their way from their servers), unreachable: [names of your online files whose server couldn't be reached: each is a tab all the same, which says why, until `session.retry`], missing: [names of files that are gone]}: opens the saved windows' tabs again in order, with their page and view (a file that is open already is used as it is), and the app puts them in their windows where they were (a window that would be off every screen moves onto one). An online file whose server fails the join later becomes such a tab too. Headless (CLI, MCP): the tabs only",
+            "{session? (a saved session, as the control channel's `ui.inspect` gives it under `session.saved`: {windows: [{tabs: [{path, branch?} | {server, file}, page?, view?: [cx, cy, zoom], group? (its place in groups)], front?, groups?: [{name, color, folded}] (its tab groups), rect?: [x, y, width, height], scale? (pixels a point of its screen: rect is in its points; without it, in the main window's), maximized?, fullscreen?}]}; default: the one kept with the preferences, or the last run's when this run started without it)} → {windows, opened (tabs opened now), joining (your online files on their way from their servers), unreachable: [names of your online files whose server couldn't be reached: each is a tab all the same, which says why, until `session.retry`], missing: [names of files that are gone]}: opens the saved windows' tabs again in order, with their page and view (a file that is open already is used as it is), and the app puts them in their windows where they were (a window that would be off every screen moves onto one). An online file whose server fails the join later becomes such a tab too. Headless (CLI, MCP): the tabs only",
             false,
             restore
         ),

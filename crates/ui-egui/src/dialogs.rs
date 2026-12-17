@@ -296,6 +296,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                     (tr("Invert zoom direction"), prefs.invert_zoom, "pref.invertZoom"),
                     (tr("Scroll wheel changes number fields"), prefs.wheel_steps_fields, "pref.wheelStepsFields"),
                     (tr("Reduce motion"), prefs.reduce_motion, "pref.reduceMotion"),
+                    (tr("Follow when someone spotlights"), prefs.follow_spotlight, "pref.followSpotlight"),
                 ] {
                     if crate::widgets::checkbox(ui, val, label) {
                         toggles.push(cmd);
@@ -372,6 +373,8 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                     }
                 });
                 ui.add_space(8.0);
+                #[cfg(not(target_arch = "wasm32"))]
+                crate::design_paste::preferences(app, ui);
                 interface_size(app, ui, prefs.ui_scale);
                 ui.add_space(8.0);
                 crate::board_bar::grid_settings(app, ui);
@@ -386,6 +389,8 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                         }
                     }
                 });
+                ui.add_space(8.0);
+                accent_color(app, ui);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.label(tr("Language"));
@@ -537,6 +542,49 @@ fn agent_settings(app: &mut FigApp, ctx: &Context) {
     if !open {
         app.ui.agent_settings = false;
         ctx.data_mut(|d| d.remove::<String>(refused));
+    }
+}
+
+/// Preferences ▸ Accent color: the interface's colour for selection, focus, active tools and
+/// primary buttons. A preset by name (each with a dot of its colour), or any hex colour typed in
+/// the field; the field shows the colour in force.
+fn accent_color(app: &mut FigApp, ui: &mut egui::Ui) {
+    let saved = &app.session.prefs.accent;
+    let current = if saved.is_empty() { figcraft_engine::DEFAULT_ACCENT.to_string() } else { saved.clone() };
+    let mut pick = None;
+    ui.label(tr("Accent color"));
+    // The presets wrap onto more lines where their names (in a longer language, at a larger
+    // interface size) don't fit the dialog's width; each keeps its dot beside its name.
+    ui.horizontal_wrapped(|ui| {
+        for (name, hex) in figcraft_engine::ACCENT_PRESETS {
+            let label = match name {
+                "green" => tr("Green"),
+                "blue" => tr("Blue"),
+                "purple" => tr("Purple"),
+                _ => tr("Orange"),
+            };
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                ui.painter().circle_filled(dot.center(), 5.0, crate::theme::accent_color(hex));
+                if ui.selectable_label(current == hex, label).clicked() {
+                    pick = Some(name.to_string());
+                }
+            });
+        }
+    });
+    // Any colour as hex, on a line of its own.
+    ui.horizontal(|ui| {
+        let name = tr("Accent color (hex)");
+        ui.label(name);
+        let typed = crate::widgets::text_field_named(ui, egui::Id::unique("pref_accent_color"), &current, 72.0, name);
+        // A preset clicked while the field had focus ends the edit in the same frame: the click wins.
+        if pick.is_none() {
+            pick = typed;
+        }
+    });
+    if let Some(color) = pick {
+        app.run("pref.accentColor", json!({"color": color}));
+        ui.ctx().request_repaint();
     }
 }
 

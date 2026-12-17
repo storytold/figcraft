@@ -215,11 +215,14 @@ fn arrow(painter: &egui::Painter, pts: &[Pos2; 4], col: Color32) {
     painter.add(Shape::convex_polygon(vec![tip, tip - dir * 8.0 + n * 4.5, tip - dir * 8.0 - n * 4.5], col, Stroke::NONE));
 }
 
-fn plus_handle(painter: &egui::Painter, c: Pos2, hot: bool) {
-    painter.circle_filled(c, HANDLE_R + if hot { 1.0 } else { 0.0 }, crate::theme::canvas_accent(painter.ctx()));
+pub(crate) fn plus_handle(painter: &egui::Painter, c: Pos2, hot: bool) {
+    let fill = crate::theme::canvas_accent(painter.ctx());
+    // The "+" in ink that reads on the fill: white, or black on a white or near-white accent.
+    let ink = crate::theme::ink_on(fill);
+    painter.circle_filled(c, HANDLE_R + if hot { 1.0 } else { 0.0 }, fill);
     painter.circle_stroke(c, HANDLE_R + if hot { 1.0 } else { 0.0 }, Stroke::new(1.5, Color32::WHITE));
-    painter.line_segment([c - vec2(3.5, 0.0), c + vec2(3.5, 0.0)], Stroke::new(1.5, Color32::WHITE));
-    painter.line_segment([c - vec2(0.0, 3.5), c + vec2(0.0, 3.5)], Stroke::new(1.5, Color32::WHITE));
+    painter.line_segment([c - vec2(3.5, 0.0), c + vec2(3.5, 0.0)], Stroke::new(1.5, ink));
+    painter.line_segment([c - vec2(0.0, 3.5), c + vec2(0.0, 3.5)], Stroke::new(1.5, ink));
 }
 
 /// Draw connections, handles and a connection being dragged.
@@ -309,6 +312,11 @@ pub fn input(app: &mut FigApp, ui: &egui::Ui, resp: &egui::Response) -> bool {
             ctx.data_mut(|d| d.remove::<Drag>(drag_id()));
         }
         overlay_ghost::end(app, &ctx);
+        return false;
+    }
+    // A colour picker's eyedropper takes the press: sampling a colour for the picker (an overlay
+    // background's, edited in the interaction editor) keeps the editor and its picker open.
+    if drag.is_none() && app.session.tool.pick_only {
         return false;
     }
     let (pos, pressed, down, released) = ctx.input(|i| {

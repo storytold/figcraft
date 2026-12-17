@@ -280,6 +280,32 @@ get the same code from `collab.embedCode {target: "file" | "frame" | "prototype"
 - **Who is shown.** Each open embed is in the file as a viewer, under the name its browser has in
   Preferences, as anyone who joins with the view link is.
 
+### Controlling a prototype from its host page
+
+A prototype iframe sends its immediate parent a `message` when the first frame appears and each
+time the shown frame changes, including changes made inside the player. The data is an object
+such as `{ type: "figcraft:prototype-frame-change", frameId: "12" }`. The frame ID is a decimal
+string so JavaScript can represent every layer ID exactly.
+
+Listen before loading the iframe. Check both `event.source === iframe.contentWindow` and
+`event.origin === new URL(iframe.src).origin` before reading the event. After the first event,
+send a command with `iframe.contentWindow.postMessage({ type }, new URL(iframe.src).origin)`.
+
+| Command type | Effect |
+| --- | --- |
+| `figcraft:prototype-next` | Show the next top-level frame on this page, if there is one. |
+| `figcraft:prototype-back` | Close the top overlay, or return to the last visited frame if history is available. |
+| `figcraft:prototype-restart` | Clear playback history and return to the prototype's starting frame. |
+
+Commands take only the `type` field. A command that leaves the same frame on screen produces no
+frame-change event. The iframe checks the sender window and the HTTP(S) origin supplied by the
+browser in the iframe's referrer. Use `referrerpolicy="origin"` on the iframe if your page would
+otherwise suppress this referrer. File and frame embeds have no player message interface.
+
+To try the [test host page](prototype-host.html), serve it over HTTP(S) and paste the prototype
+iframe's `src` URL. Use a starting frame with a following frame and no automatic transitions.
+The page checks the initial event, Next, Back, and Restart in sequence.
+
 ## Joining
 
 A [join code](#sharing-with-a-join-code) is the short way in. Share links look like the desktop
@@ -919,14 +945,17 @@ Set `web_url = "https://figcraft.example.com/app/"` for browser links and
 `/app/embed`.
 
 **In Docker instead of systemd.** [`packaging/server/Dockerfile`](../packaging/server/Dockerfile)
-builds a small image (the binary on a distroless base, no shell) that runs as an unprivileged
-user, keeps its files in the `/data` volume and stops gracefully on `docker stop`. Build it from
+builds a small image (the binary on a [Docker Hardened Images](https://dhi.io) static base, no
+shell) that runs as an unprivileged user (uid 65532), keeps its files in the `/data` volume and
+stops gracefully on `docker stop`. Build it from
 the repository root, give it a settings file with your `public_url`, and publish its port on the
 loopback interface only (ports Docker publishes bypass `ufw`), with the proxy from step 4 in front
 (connections then come from Docker's bridge, so a `trusted_proxy` is that bridge's gateway address,
-`172.17.0.1` by default):
+`172.17.0.1` by default). Its base images come from `dhi.io`, which wants a login (a free Docker
+account) before the first build:
 
 ```sh
+docker login dhi.io
 docker build -f packaging/server/Dockerfile -t figcraft-server .
 sudo install -d /etc/figcraft-server
 printf 'listen = "0.0.0.0:47900"\ndata = "/data"\npublic_url = "wss://figcraft.example.com/"\n' | sudo tee /etc/figcraft-server/server.toml
@@ -949,6 +978,7 @@ proxy's connections from Docker's address range (`172.16.0.0/12`; set
 ```sh
 cd packaging/server
 echo FIGCRAFT_SERVER_PUBLIC_URL=wss://figcraft.example.com/ > .env
+docker login dhi.io
 docker compose up -d --build
 docker compose exec figcraft-server figcraft-server --config /etc/figcraft-server/server.toml key
 ```
@@ -969,6 +999,8 @@ so: upgrade apps and server together when the release notes say the protocol cha
 sudo systemctl restart figcraft-server
 ```
 
+With Docker or Compose, run `docker login dhi.io` first: the rebuild pulls the base images from
+`dhi.io`, so it fails without the login, also for an installation first built on the earlier bases.
 With Docker: rebuild the image, then `docker rm -f figcraft-server` and the `docker run` above
 again (the volume keeps the files); with Compose, `docker compose up -d --build` in
 `packaging/server` (it reads `.env` again).

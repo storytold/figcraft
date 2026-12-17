@@ -99,6 +99,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "run_command",
     "batch",
     "create_node",
+    "mermaid_to_board",
     "set_properties",
     "inspect_document",
     "get_node",
@@ -128,6 +129,7 @@ const DOCUMENT_TOOLS: &[&str] = &[
     "run_command",
     "batch",
     "create_node",
+    "mermaid_to_board",
     "set_properties",
     "inspect_document",
     "get_node",
@@ -226,6 +228,20 @@ fn tools() -> Vec<Value> {
                     "outline": outline_schema(),
                 }),
                 &["type"],
+            ),
+            false,
+        ),
+        tool(
+            "mermaid_to_board",
+            "Mermaid flowchart to board",
+            "Turn a Mermaid flowchart into editable board objects on the open board: each node becomes a shape with its text (rectangle, rounded, stadium, circle, diamond, hexagon, database, subroutine, parallelograms, trapezoids) and each link a connector joining them, with its label, arrowheads and dotted or thick line, laid out along the diagram's direction (TD, TB, BT, LR, RL). The connectors follow the shapes when they move; it is one undo step and comes back selected, with `nodes` mapping each diagram id to its layer. Other diagram kinds, subgraphs, classes and styles are refused with the reason, and nothing is placed. Boards only (file.newBoard makes one).",
+            obj(
+                json!({
+                    "source": string("The diagram's Mermaid text, starting with `flowchart` or `graph` and its direction"),
+                    "x": num("Its left edge on the page (default centred in the view)"),
+                    "y": num("Its top edge on the page (default centred in the view)")
+                }),
+                &["source"],
             ),
             false,
         ),
@@ -370,7 +386,7 @@ fn tools() -> Vec<Value> {
         tool(
             "export",
             "Export",
-            "Export layers (default: the selection, else every top-level layer of the current page) as png, jpg, svg, webp, pdf or xml (an Android Vector Drawable, with `warnings` for what it changed or left out, per `vdCompat`) at `scale`, or the whole file as `fig` (experimental: written from public format knowledge, with `warnings` for what was left out; other apps may not open every file), or the page's Motion timeline as a `webm` video (of the one layer in `ids`, else of the whole current page; desktop only) (PDF: with `bleed`, `cropMarks`, `bleedMarks`, `cmyk` and `outputIntent` for print; options `contentsOnly`, `includeBoundingBox`, and for SVG `svgOutlineText`, `svgIdAttribute`, `svgSimplifyStroke`; for XML `svgIdAttribute` and `vdCompat`; for png, jpg and webp `colorProfile`). With `path` the file is written there (absolute path recommended) and the result says where. Without `path`: png/jpg/webp come back as an image content block, svg as text, xml as text followed by `{format, warnings}`, other formats as base64 `data`.",
+            "Export layers (default: the selection, else every top-level layer of the current page) as png, jpg, svg, webp, pdf or xml (an Android Vector Drawable, with `warnings` for what it changed or left out, per `vdCompat`) at `scale`, or the whole file as `fig` (experimental: written from public format knowledge, with `warnings` for what was left out; other apps may not open every file), or the page's Motion timeline as a `webm` video with its audio tracks mixed in (of the one layer in `ids`, else of the whole current page; desktop only) (PDF: with `bleed`, `cropMarks`, `bleedMarks`, `cmyk` and `outputIntent` for print; options `contentsOnly`, `includeBoundingBox`, and for SVG `svgOutlineText`, `svgIdAttribute`, `svgSimplifyStroke`; for XML `svgIdAttribute` and `vdCompat`; for png, jpg and webp `colorProfile`). With `path` the file is written there (absolute path recommended) and the result says where. Without `path`: png/jpg/webp come back as an image content block, svg as text, xml as text followed by `{format, warnings}`, other formats as base64 `data`.",
             obj(
                 json!({
                     "ids": ids_schema("Layers to export (several are composited into one image)"),
@@ -782,6 +798,7 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
         "run_command" => run_command(b, &a),
         "batch" => batch(b, &a),
         "create_node" => create_node(b, &a),
+        "mermaid_to_board" => exec(b, "board.mermaid", Value::Object(a)).map(|v| ToolResult::json(&v)),
         "set_properties" => set_properties(b, &a),
         "inspect_document" => inspect_document(b, &a),
         "get_node" => get_node(b, &a),

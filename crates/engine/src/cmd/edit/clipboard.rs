@@ -65,14 +65,31 @@ fn copied(doc: &Document, ids: &[NodeId]) -> Copied {
     (nodes, images, bounds)
 }
 
+/// Every paint that can reference image bytes when a layer crosses a document boundary.
+pub(super) fn layer_paints(n: &Node) -> impl Iterator<Item = &figcraft_color::Paint> {
+    let regions = match &n.kind {
+        NodeKind::Vector { network } => network.regions.as_slice(),
+        _ => &[],
+    };
+    let region_paints = regions.iter().filter_map(|r| r.fills.as_deref()).flatten();
+    let text_paints = n
+        .kind
+        .text()
+        .into_iter()
+        .flat_map(|t| std::iter::once(&t.style).chain(t.runs.iter().map(|r| &r.style)).filter_map(|s| s.fills.as_deref()).flatten());
+    n.fills.iter().chain(&n.strokes).chain(region_paints).chain(text_paints)
+}
+
 /// The images the paints of `nodes` use, taken from `doc` into `images`.
 pub(super) fn collect_images(doc: &Document, nodes: &[Node], images: &mut BTreeMap<String, ImageData>) {
     for n in nodes {
-        for p in n.fills.iter().chain(n.strokes.iter()) {
-            if let figcraft_color::PaintKind::Image(img) = &p.kind
-                && let Some(d) = doc.images.get(&img.image)
-            {
-                images.insert(img.image.clone(), d.materialize().unwrap_or_else(|| d.clone()));
+        for p in layer_paints(n) {
+            if let figcraft_color::PaintKind::Image(img) = &p.kind {
+                for hash in img.assets() {
+                    if let Some(d) = doc.images.get(hash) {
+                        images.entry(hash.to_owned()).or_insert_with(|| d.materialize().unwrap_or_else(|| d.clone()));
+                    }
+                }
             }
         }
     }
@@ -117,19 +134,64 @@ const META_CLOSE: &str = "(/figmeta)";
 /// The key of the file the layers were copied from, from the metadata span of the clipboard's
 /// HTML; a copy's layer ids are only unique within that file. `None` when the HTML has none.
 pub fn design_clipboard_file(html: &str) -> Option<String> {
+    design_clipboard_metadata(html).map(|m| m.file)
+}
+
+/// Source-file identity and optional expiring image locations from a native design copy.
+/// These URLs stay out of document data, command parameters and journals.
+pub struct DesignClipboardMetadata {
+    pub file: String,
+    pub images: BTreeMap<String, String>,
+    pub selected_nodes: Vec<String>,
+}
+
+pub fn design_clipboard_metadata(html: &str) -> Option<DesignClipboardMetadata> {
     use base64::Engine as _;
     let start = html.find(META_OPEN)? + META_OPEN.len();
     let len = html.get(start..)?.find(META_CLOSE)?;
     let span = html.get(start..start + len)?;
     // Checked before the span is copied: the HTML may be hundreds of megabytes.
-    if span.len() > 64 * 1024 {
+    if span.len() > 8 * 1024 * 1024 {
         return None;
     }
     let b64: String = span.chars().filter(|c| !c.is_ascii_whitespace()).collect();
     let bytes =
         base64::engine::general_purpose::STANDARD.decode(&b64).or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&b64)).ok()?;
     let meta: Value = serde_json::from_slice(&bytes).ok()?;
-    meta.get("fileKey").and_then(Value::as_str).filter(|k| !k.is_empty() && k.len() <= 128).map(str::to_string)
+    let file = meta.get("fileKey")?.as_str().filter(|k| super::design_images::valid_file_key(k))?.to_owned();
+    let images = meta
+        .get("imageHashes")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| super::design_images::valid_reference(k))
+        .filter_map(|(k, u)| Some((k.clone(), u.as_str().filter(|url| url.len() <= 16384)?.to_owned())))
+        .collect();
+    let selected_nodes = meta.get("selectedNodeData").and_then(Value::as_str).and_then(selected_source_ids).unwrap_or_default();
+    Some(DesignClipboardMetadata { file, images, selected_nodes })
+}
+
+fn selected_source_ids(records: &str) -> Option<Vec<String>> {
+    if records.len() > 512 {
+        return None;
+    }
+    let mut ids = Vec::new();
+    for record in records.split([',', ';']) {
+        let mut fields = record.split('|');
+        let id = fields.next()?;
+        let flags: Vec<_> = fields.collect();
+        if ids.len() >= 4
+            || !super::design_images::valid_node_id(id)
+            || flags.len() != 3
+            || !flags.iter().all(|v| !v.is_empty() && v.len() <= 10 && v.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return None;
+        }
+        if !ids.iter().any(|existing| existing == id) {
+            ids.push(id.to_owned());
+        }
+    }
+    Some(ids)
 }
 
 /// Paste design layers from clipboard HTML or base64 `data`: decode and reject missing,
@@ -143,9 +205,18 @@ pub(super) fn paste_design_layers(s: &mut Session, p: &Value) -> Result<Value> {
         (None, Some(d)) => clip_base64(&d).ok_or_else(|| bad(CMD, "`data` is not base64 of at most 256 MB"))?,
         (None, None) => return Err(bad(CMD, "pass `html` or `data`")),
     };
-    let file_key =
-        string(p, "html").as_deref().and_then(design_clipboard_file).or_else(|| string(p, "fileKey").filter(|k| !k.is_empty() && k.len() <= 128));
-    let mut other = crate::cmd::file::load_fig_pasted(&bytes, "Pasted layers").ok_or_else(|| bad(CMD, "the data is not copied design layers"))??;
+    let file_key = string(p, "html")
+        .as_deref()
+        .and_then(design_clipboard_file)
+        .or_else(|| string(p, "fileKey").filter(|k| super::design_images::valid_file_key(k)));
+    let images = super::design_images::supplied(p.get("imageData")).map_err(|why| bad(CMD, why))?;
+    // A corrupt or oversized optional appearance sidecar cannot prevent pasting the editable layers.
+    let (renditions, rendition_warning) = match super::design_images::renditions(p.get("imageRenditions")) {
+        Ok(r) => (r, None),
+        Err(why) => (Default::default(), Some(format!("source-rendered image appearances were skipped: {why}"))),
+    };
+    let mut other = crate::cmd::file::load_fig_pasted(&bytes, "Pasted layers", &|r| images.get(r).cloned(), &renditions)
+        .ok_or_else(|| bad(CMD, "the data is not copied design layers"))??;
     if let Some(key) = &file_key {
         // Layer ids are unique within one file only: mains keep the file they came from.
         let ids: Vec<NodeId> = other.doc.ids().collect();
@@ -198,15 +269,17 @@ pub(super) fn paste_design_layers(s: &mut Session, p: &Value) -> Result<Value> {
         out["missingImages"] = json!(missing);
     }
     let mut warnings: Vec<String> = other.issues.clone();
+    warnings.extend(rendition_warning);
     {
         let d = s.doc()?;
-        let unlinked = pasted
-            .iter()
-            .flat_map(|r| d.subtree(*r))
-            .filter_map(|i| d.node(i))
-            .any(|n| matches!(&n.kind, NodeKind::Instance { component, .. } if !d.contains(*component)));
+        let unlinked = pasted.iter().flat_map(|r| d.subtree(*r)).filter_map(|i| d.node(i)).any(|n| {
+            matches!(&n.kind, NodeKind::Instance { component, .. } if !d.contains(*component))
+                || (matches!(n.kind, NodeKind::Frame) && n.plugin_data.contains_key("fig.main"))
+        });
         if unlinked {
-            warnings.push("instances of components not in this file stay unlinked (paste their main components first)".into());
+            warnings.push(
+                "some main components were absent from the copy. Pasting those components from the same source file will link their instances".into(),
+            );
         }
     }
     if !warnings.is_empty() {
@@ -227,7 +300,7 @@ fn layers_missing_images(doc: &figcraft_doc::Document, ids: &[NodeId]) -> Vec<St
     };
     let mut names: Vec<String> = Vec::new();
     for n in ids.iter().flat_map(|i| doc.subtree(*i)).filter_map(|i| doc.node(i)) {
-        if n.fills.iter().chain(&n.strokes).any(missing) && !names.contains(&n.name) {
+        if layer_paints(n).any(missing) && !names.contains(&n.name) {
             names.push(n.name.clone());
             if names.len() == MAX_MISSING_NAMED {
                 break;
@@ -309,6 +382,21 @@ fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_vari
     let mut out = Vec::new();
     let mut all = BTreeMap::new();
     for (root, nodes) in &clip.nodes {
+        if clip.source_doc == 0
+            && let Some(original) = nodes.first()
+            && let Some(main) = crate::library::retained_main(doc, original)
+        {
+            let destination = if parent == main || doc.is_ancestor(main, parent) { page } else { parent };
+            if matches!(original.kind, NodeKind::ComponentSet { .. })
+                && let Some(src) = foreign
+            {
+                crate::library::complete_retained_set(doc, src, *root, main, &mut all)?;
+            }
+            doc.reparent(main, destination, None)?;
+            doc.get_mut(main)?.transform = doc.world_transform(destination).inverse() * shift * original.transform;
+            out.push(main);
+            continue;
+        }
         let copied_main = nodes.first().filter(|n| clip.copied_components.contains(root) && matches!(n.kind, NodeKind::Component { .. }));
         let main = match (copied_main, foreign) {
             (Some(_), _) if copy_local => {
@@ -357,7 +445,13 @@ fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_vari
         clip.nodes.iter().flat_map(|(_, nodes)| nodes).filter_map(|n| Some((*all.get(&n.id)?, n.board.clone()?))).collect();
     crate::board::rejoin(doc, &originals, &all, !copy_local);
     if let Some(src) = foreign {
+        if clip.source_doc == 0 {
+            crate::library::retain_design_mains(doc, src, &mut all)?;
+        }
         crate::library::adopt_pasted(doc, src, clip.source_path.as_deref(), &all)?;
+        if clip.source_doc == 0 {
+            crate::library::link_waiting_design_instances(doc);
+        }
     }
     drop_dangling_bindings(doc, all.values().copied());
     crate::library::count_inserted(doc, &out);
@@ -374,6 +468,8 @@ fn drop_dangling_bindings(doc: &mut Document, pasted: impl Iterator<Item = NodeI
         let known: std::collections::BTreeSet<String> = doc.variables.variables.iter().map(|v| v.id.clone()).collect();
         if let Ok(n) = doc.get_mut(id) {
             n.bound = kept;
+            // Interactions keep the timing they had.
+            n.map_interaction_variables(|v| known.get(v).cloned());
             // A vector region's paints, as the layer's.
             if let figcraft_doc::NodeKind::Vector { network } = &mut n.kind
                 && network.regions.iter().any(|r| r.bound.values().any(|v| !known.contains(v)))
@@ -727,6 +823,7 @@ pub(super) fn copy_props_of(doc: &Document, id: NodeId) -> Value {
         "strokeJoin": n.stroke.join, "miterLimit": n.stroke.miter_limit, "dashes": n.stroke.dashes,
         "dashCap": n.stroke.dash_cap,
         "widthProfile": super::super::props::width_points_json(n.stroke.width_profile.as_ref()), "brush": n.stroke.brush,
+        "dynamicStroke": n.stroke.dynamic,
         "effects": n.effects, "opacity": n.opacity, "blend": n.blend,
     });
     // A vector rounds each anchor on its own (`vector.edit.cornerRadius` keeps the radii in the

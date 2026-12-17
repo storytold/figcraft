@@ -13,8 +13,9 @@ use figcraft_collab::message::{AssetUsage, FileDetached, LibraryReply, LibraryRe
 use super::CommandSpec;
 use crate::library::{
     Pending, Selection, absolute_path, accept_updates, asset_root, default_selection, find_link, guideline_documents, import, import_styles,
-    import_variables, is_remote_variable, pending, prune, publish, publishable, published_collections, published_variables,
+    import_variables, is_remote_variable, listed_links, pending, prune, publish, publishable, published_collections, published_variables,
 };
+use crate::library_builtin::is_builtin_link;
 use crate::library_relink::{matches, relink, unlinked};
 use crate::library_server::{archive, is_mode_key, is_server_link, mode_key, read_archive, shown_path};
 use crate::live::{NetReply, NetRequest, PublishOptions};
@@ -38,9 +39,16 @@ pub fn specs() -> Vec<CommandSpec> {
             publish_cmd
         ),
         spec!(
+            "library.setStickers",
+            "Offer as board stickers",
+            "{library? (true: every component this file's library publishes is a board sticker), pages? [page ids], stickers? (whether the components on `pages` are board stickers; default true)} → {library, pages}  marks what this file's library offers as stickers in boards' Stamp flyout (board.stickers); publish the library for files using it to see the change. With no params, says what is marked",
+            true,
+            set_stickers
+        ),
+        spec!(
             "library.list",
             "List libraries",
-            "{assets? (also list each library's components, styles, variable collections and variables, and what this file can publish), documents? (also each library's guideline documents, the Markdown document layers it was published with: [{name, markdown}]; from the version this file already has when its server can't be asked)}  → enabled libraries (version, updates, errors) and this file's published library",
+            "{assets? (also list each library's components, styles, variable collections and variables, and what this file can publish), documents? (also each library's guideline documents, the Markdown document layers it was published with: [{name, markdown}]; from the version this file already has when its server can't be asked)}  → enabled libraries (version, updates, errors), then the built-in ones (`builtin`: shipped with FigCraft, usable in every file without adding them; the first use enables one), and this file's published library",
             false,
             list
         ),
@@ -54,7 +62,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.add",
             "Add library",
-            "{path (.figcraft file published as a library, or a share link of a file on a server: a view link is enough; or the file's team-list link, figcraft://join?…&team=1, which keeps no token in the document)}",
+            "{path (.figcraft file published as a library, or a share link of a file on a server: a view link is enough; or the file's team-list link, figcraft://join?…&team=1, which keeps no token in the document; or a built-in library's `builtin:` path from library.list)}",
             true,
             add
         ),
@@ -201,7 +209,7 @@ fn with(p: &Value, keys: &[&str], mut base: Value) -> Value {
     base
 }
 
-/// An enabled library of the active document (`library` param), read from its file.
+/// An enabled (or built-in) library of the active document (`library` param), read from its file.
 pub(crate) fn library(s: &mut Session, cmd: &str, p: &Value) -> Result<(LibraryLink, Arc<PublishedLibrary>)> {
     let key = req_string(cmd, p, "library")?;
     let link = find_link(s.doc()?, &key)
@@ -386,6 +394,50 @@ fn published_json(sel: &Selection, lib: &PublishedLibrary) -> Value {
         "collections": sel.collections.len(),
         "variables": m.variables.iter().filter(|v| v.published).count(),
     })
+}
+
+/// `library.setStickers`: mark the whole library, or pages, as offering board stickers.
+fn set_stickers(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "library.setStickers";
+    let flag = |key: &str| match get(p, key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(bad(cmd, format!("`{key}` is true or false"))),
+    };
+    let (library, on) = (flag("library")?, flag("stickers")?);
+    let doc = s.doc()?;
+    let pages: Vec<NodeId> = match get(p, "pages") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| id_of(v).filter(|id| doc.pages.contains(id)).ok_or_else(|| bad(cmd, format!("{v} is not a page of this file"))))
+            .collect::<Result<_>>()?,
+        Some(_) => return Err(bad(cmd, "`pages` is a list of page ids")),
+    };
+    if on.is_some() && pages.is_empty() {
+        return Err(bad(cmd, "`stickers` says what `pages` become: name the pages"));
+    }
+    let on = on.unwrap_or(true);
+    let marks = &doc.libraries.stickers;
+    let changed = library.is_some_and(|l| l != marks.library) || pages.iter().any(|pg| marks.pages.contains(pg) != on);
+    if changed {
+        let marks = &mut s.doc_mut()?.libraries_mut().stickers;
+        if let Some(l) = library {
+            marks.library = l;
+        }
+        for pg in pages {
+            if on {
+                marks.pages.insert(pg);
+            } else {
+                marks.pages.remove(&pg);
+            }
+        }
+    }
+    let doc = s.doc()?;
+    let marks = &doc.libraries.stickers;
+    // Pages deleted since they were marked are left out.
+    let pages: Vec<NodeId> = doc.pages.iter().filter(|pg| marks.pages.contains(pg)).copied().collect();
+    Ok(json!({"library": marks.library, "pages": pages}))
 }
 
 fn publish_cmd(s: &mut Session, p: &Value) -> Result<Value> {
@@ -730,10 +782,10 @@ fn assets_json(lib: &PublishedLibrary) -> Value {
 fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let with_assets = boolean(p, "assets").unwrap_or(false);
     let with_documents = boolean(p, "documents").unwrap_or(false);
-    let links = s.doc()?.libraries.enabled.clone();
+    let links: Vec<LibraryLink> = listed_links(s.doc()?).cloned().collect();
     let mut out = Vec::new();
     for l in links {
-        let mut e = json!({"id": l.id, "name": l.name, "path": l.path, "server": is_server_link(&l.path), "seenVersion": l.version});
+        let mut e = json!({"id": l.id, "name": l.name, "path": l.path, "server": is_server_link(&l.path), "builtin": is_builtin_link(&l.path), "seenVersion": l.version});
         match s.fetch_library(&l.path, true) {
             Ok(lib) if lib.manifest.id == l.id => {
                 e["version"] = json!(lib.manifest.version);
@@ -782,7 +834,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "library.add";
     let raw = req_string(cmd, p, "path")?;
-    let path = if is_server_link(&raw) { raw.trim().to_string() } else { absolute_path(raw.trim()) };
+    let path = if is_server_link(&raw) || is_builtin_link(raw.trim()) { raw.trim().to_string() } else { absolute_path(raw.trim()) };
     let lib = s.load_library(&path)?;
     if is_server_link(&path) {
         // Added by you: its server may be checked for updates from now on (#1097).

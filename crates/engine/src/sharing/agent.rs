@@ -48,6 +48,22 @@ impl AgentPresence {
     }
 }
 
+/// Whether the window's Agent tab has an AI model to send a request to, as the app last said
+/// ([`Session::agent_model`]). Headless sessions (CLI, MCP, the browser) never have one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AgentModel {
+    /// No model is connected.
+    #[default]
+    None,
+    /// A model is connected and free.
+    Ready,
+    /// A model is connected and working on a request.
+    Busy,
+    /// A model is connected through a command-line agent, which runs with the tools of the
+    /// person's own setup, so it is not sent a request that wants only text back.
+    ToolsOnly,
+}
+
 /// Following the agent named `name` at work in file `doc`: the view the follow last left (page,
 /// centre, zoom), any other view meaning the user moved it; and the count of files chosen to be in
 /// front then ([`Session::document_selection_revision`]), so choosing another one ends it.
@@ -128,6 +144,15 @@ impl Session {
     /// following it.
     pub fn agent_unfollow(&mut self) -> bool {
         self.agent_follow.take().is_some()
+    }
+
+    /// The view of file `doc` moved by (`dx`, `dy`) without the user moving it
+    /// ([`Session::view_kept_in_place`]): the agent follow's last view moves along.
+    pub(crate) fn agent_follow_shift(&mut self, doc: u64, dx: f64, dy: f64) {
+        if let Some(f) = self.agent_follow.as_mut().filter(|f| f.doc == doc) {
+            f.shown.1 += dx;
+            f.shown.2 += dy;
+        }
     }
 
     /// The file whose view follows the agent, while one does.

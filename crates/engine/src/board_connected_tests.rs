@@ -157,7 +157,7 @@ fn the_next_one_is_of_the_kind_asked_for() {
     assert!(matches!(node(&s, c).board, Some(BoardItem::Shape { shape: BoardShape::Rectangle, .. })));
     assert_eq!((node(&s, c).width, node(&s, c).height), (node(&s, fresh).width, node(&s, fresh).height), "a new shape's size");
     assert_eq!(colour(&s, c), node(&s, st).fills[0].solid_color(), "the sticky's colour");
-    assert!(s.execute("board.addConnected", &json!({"id": a, "shape": "cloud"})).is_err());
+    assert!(s.execute("board.addConnected", &json!({"id": a, "shape": "blob"})).is_err());
 }
 
 /// `style` (the connector type chosen in the picker): the connector is made in that style, in the

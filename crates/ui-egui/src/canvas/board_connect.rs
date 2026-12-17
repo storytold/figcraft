@@ -125,7 +125,7 @@ fn end_pick(ctx: &egui::Context) {
 pub(crate) fn paint_disc(p: &egui::Painter, c: Pos2, hot: bool, t: &Tokens, accent: Color32) -> Stroke {
     p.circle_filled(c, RADIUS, if hot { accent } else { t.panel });
     p.circle_stroke(c, RADIUS, Stroke::new(1.0, if hot { accent } else { t.border }));
-    Stroke::new(1.5, if hot { Color32::WHITE } else { t.text_secondary })
+    Stroke::new(1.5, if hot { crate::theme::ink_on(accent) } else { t.text_secondary })
 }
 
 /// A "+" with arms `arm` long centred on `c`.
@@ -188,7 +188,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     let t = Tokens::get(ctx);
     let accent = crate::theme::canvas_accent(ctx);
     // Not over the toolbar at the bottom of the canvas.
-    let toolbar = crate::toolbar::pill_rect(app.canvas.rect, crate::toolbar::bar_width(app)).expand(RADIUS);
+    let toolbar = crate::toolbar::bar_rect(app, ctx).expand(RADIUS);
     let mut picked = None;
     let mut started = None;
     let mut let_go = false;

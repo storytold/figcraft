@@ -29,7 +29,7 @@ fn painted(u: &mut Ui, events: Vec<Event>, modifiers: Modifiers) -> Vec<Shape> {
 }
 
 /// Whether a hover-weight outline runs around `id` on screen.
-fn outlined(u: &Ui, shapes: &[Shape], id: NodeId) -> bool {
+pub(crate) fn outlined(u: &Ui, shapes: &[Shape], id: NodeId) -> bool {
     let b = u.app.session.doc().unwrap().world_bounds(id).unwrap();
     let want = Rect::from_two_pos(u.app.to_screen(b.x0, b.y0), u.app.to_screen(b.x1, b.y1));
     shapes.iter().any(|s| match s {
@@ -116,4 +116,43 @@ fn shift_on_the_palettes_pending_action_outlines_its_matches() {
     painted(&mut u, vec![], Modifiers::SHIFT);
     let shapes = painted(&mut u, vec![], Modifiers::SHIFT);
     assert!(!outlined(&u, &shapes, b), "only Select matching previews");
+}
+
+fn press_q(u: &mut Ui) {
+    let q = |pressed| Event::Key { key: egui::Key::Q, physical_key: Some(egui::Key::Q), pressed, repeat: false, modifiers: Modifiers::NONE };
+    u.frame(vec![q(true), q(false)]);
+    u.frame(vec![]);
+}
+
+#[test]
+fn q_on_a_layer_in_a_variant_selects_its_matches_and_stays_the_stickys_key_on_boards() {
+    // Another test may move Q's command to other keys for a while: wait for the default keys.
+    let _keys = crate::shortcuts_tests::user_keys();
+    let mut s = Session::new();
+    let mut variants = Vec::new();
+    let mut bgs = Vec::new();
+    for (k, name) in ["Size=S", "Size=L"].into_iter().enumerate() {
+        let f = s.execute("frame.create", &json!({"x": k * 200, "y": 0, "width": 120, "height": 40, "name": name})).unwrap();
+        let f = NodeId(f["id"].as_u64().unwrap());
+        let r = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 120, "height": 40, "parent": f, "props": {"name": "Bg"}})).unwrap();
+        bgs.push(NodeId(r["id"].as_u64().unwrap()));
+        let c = s.execute("component.create", &json!({"ids": [f]})).unwrap();
+        variants.push(NodeId(c["id"].as_u64().unwrap()));
+    }
+    s.execute("component.combineVariants", &json!({"ids": variants})).unwrap();
+    s.execute("select.set", &json!({"ids": [bgs[0]]})).unwrap();
+    let mut u = Ui::new(s);
+    let tool = u.app.session.tool.tool;
+
+    press_q(&mut u);
+    assert_eq!(u.app.session.selection(), bgs, "Q selected the Bg of every variant");
+    assert_eq!(u.app.session.tool.tool, tool, "and picked no tool");
+    u.app.run("node.set", json!({"props": {"opacity": 0.5}}));
+    let doc = u.app.session.doc().unwrap();
+    assert!(bgs.iter().all(|b| doc.node(*b).unwrap().opacity == 0.5), "one edit reached both");
+
+    u.app.run("file.newBoard", json!({}));
+    u.frame(vec![]);
+    press_q(&mut u);
+    assert_eq!(u.app.session.tool.tool, figcraft_engine::ToolId::Sticky, "on a board Q is still the sticky tool");
 }
