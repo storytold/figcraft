@@ -45,7 +45,12 @@ fn disagreements(c: &Case) -> Vec<(f64, f64, bool)> {
         while x <= c.size.0 + reach {
             let p = Point::new(x, y);
             if !near_edge(p) {
-                let painted = area.winding(p) != 0;
+                // As the canvas fills it: per-side borders are even-odd, so where two contours
+                // overlap nothing is painted.
+                let painted = match crate::draw::stroke_rule(n, true) {
+                    tiny_skia::FillRule::EvenOdd => area.winding(p) % 2 != 0,
+                    _ => area.winding(p) != 0,
+                };
                 let hit = figcraft_doc::geometry::hit_leaf(&d, page, p, 0.0, None) == Some(r);
                 if painted != hit {
                     bad.push((x, y, painted));
@@ -102,6 +107,13 @@ fn a_border_is_hit_where_the_renderer_paints_it() {
             align,
             join: StrokeJoin::Miter,
         });
+    }
+    // Square corners paint a strip per side, as wide as it says: more than the box is high too,
+    // and where two strips overlap nothing is painted.
+    for align in [StrokeAlign::Inside, StrokeAlign::Center, StrokeAlign::Outside] {
+        for sides in [[0.0, 0.0, 80.0, 0.0], [40.0, 0.0, 40.0, 0.0], [20.0, 70.0, 20.0, 10.0], [0.0, 90.0, 0.0, 90.0]] {
+            cases.push(Case { size: (100.0, 60.0), radius: 0.0, style: CornerStyle::Round, smoothing: 0.0, sides, align, join: StrokeJoin::Miter });
+        }
     }
     let mut report = Vec::new();
     for (k, c) in cases.iter().enumerate() {

@@ -155,11 +155,33 @@ fn hits_side_strokes(n: &Node, path: &BezPath, lp: Point, tol: f64) -> bool {
     if t + r + b + l <= 0.0 {
         return false;
     }
-    // Round (and square) corners: the edges the renderer paints between.
-    if n.corners.style.is_round() || n.corners.uniform() == Some(0.0) {
+    // Square corners: the renderer paints a strip for each side, as wide as the side says even
+    // where that is more than the box.
+    if n.corners.uniform() == Some(0.0) {
+        return square_border_covers(n, [t, r, b, l], out, lp, tol);
+    }
+    // Round corners: the edges the renderer paints between.
+    if n.corners.style.is_round() {
         return round_border_covers(n, path, [t, r, b, l], out, lp, tol);
     }
     cut_border_covers(n, path, [t, r, b, l], lp, tol)
+}
+
+/// Whether `lp` is on the border of `n` with square corners: the strips the renderer paints
+/// (`rect_side_strokes`), top and bottom across the whole width of the border and left and right
+/// between them, filled even-odd, so where two strips overlap nothing is painted.
+fn square_border_covers(n: &Node, sides: [f64; 4], out: f64, lp: Point, tol: f64) -> bool {
+    let [t, r, b, l] = sides;
+    let (x0, y0, x1, y1) = (-l * out, -t * out, n.width + r * out, n.height + b * out);
+    let strips = [
+        (t > 0.0).then(|| Rect::new(x0, y0, x1, y0 + t)),
+        (b > 0.0).then(|| Rect::new(x0, y1 - b, x1, y1)),
+        (l > 0.0).then(|| Rect::new(x0, y0 + t, x0 + l, y1 - b)),
+        (r > 0.0).then(|| Rect::new(x1 - r, y0 + t, x1, y1 - b)),
+    ];
+    // A strip squeezed to nothing between the others can come out inverted: it is the same area.
+    let painted = |p: Point| strips.iter().flatten().filter(|s| s.abs().contains(p)).count() % 2 == 1;
+    painted(lp) || (tol > 0.0 && [(tol, 0.0), (-tol, 0.0), (0.0, tol), (0.0, -tol)].iter().any(|(dx, dy)| painted(Point::new(lp.x + dx, lp.y + dy))))
 }
 
 /// Whether `lp` is on the border of `n` with round (or square) corners, between the edges
@@ -168,7 +190,7 @@ fn hits_side_strokes(n: &Node, path: &BezPath, lp: Point, tol: f64) -> bool {
 /// reaching outside lies within its widest side of it.
 fn round_border_covers(n: &Node, path: &BezPath, sides: [f64; 4], out: f64, lp: Point, tol: f64) -> bool {
     let edges = figcraft_geom::border_edges(n.width, n.height, n.corners.radii, sides, out);
-    if n.corners.smoothing <= 0.0 || n.corners.uniform() == Some(0.0) {
+    if n.corners.smoothing <= 0.0 {
         return edges.covers(lp, tol);
     }
     // As the renderer draws it: each edge is smoothed where all its corners are circular, else
@@ -214,6 +236,10 @@ pub(crate) fn centred_band(n: &Node, path: &BezPath, width: f64) -> BezPath {
 /// the lines from the corners to the middle.
 fn cut_border_covers(n: &Node, path: &BezPath, sides: [f64; 4], lp: Point, tol: f64) -> bool {
     let (w, h) = (n.width, n.height);
+    // A width profile or a brush makes the stroke wider than its weight somewhere along it: the
+    // widest it gets is taken everywhere, so what is painted is never out of reach.
+    let wide = n.stroke.reach_scale();
+    let sides = sides.map(|s| s * wide);
     let widest = sides.into_iter().fold(0.0, f64::max);
     // How far from the outline a miter tip can reach.
     let tip = if n.stroke.join == crate::StrokeJoin::Miter { n.stroke.miter_limit.clamp(1.0, 100.0) } else { 1.0 };
