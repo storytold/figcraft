@@ -142,7 +142,15 @@ fn a_frames_outer_border_is_hit_where_the_renderer_paints_it() {
     for align in [StrokeAlign::Center, StrokeAlign::Outside] {
         for join in [StrokeJoin::Miter, StrokeJoin::Bevel, StrokeJoin::Round] {
             for limit in [1.1, 4.0] {
-                for (radius, smoothing) in [(0.0, 0.0), (20.0, 0.0), (60.0, 0.0), (60.0, 1.0)] {
+                for (radius, smoothing, dashes) in [
+                    (0.0, 0.0, vec![]),
+                    (20.0, 0.0, vec![]),
+                    (60.0, 0.0, vec![]),
+                    (60.0, 1.0, vec![]),
+                    // Dash gaps are not painted.
+                    (0.0, 0.0, vec![10.0, 30.0]),
+                    (20.0, 0.0, vec![6.0, 6.0, 24.0]),
+                ] {
                     let mut d = Document::new("x");
                     let page = d.first_page().unwrap();
                     let f = d.create(page, NodeKind::Frame, "F", 0.0, 0.0, 200.0, 140.0).unwrap();
@@ -151,6 +159,7 @@ fn a_frames_outer_border_is_hit_where_the_renderer_paints_it() {
                     n.strokes = vec![Paint::solid(Color::BLACK)];
                     (n.stroke.weight, n.stroke.align, n.stroke.join, n.stroke.miter_limit) = (14.0, align, join, limit);
                     (n.corners.radii, n.corners.smoothing) = ([radius; 4], smoothing);
+                    n.stroke.dashes = dashes.clone();
                     let n = d.node(f).unwrap();
                     let path = figcraft_doc::geometry::shape_path(n).unwrap();
                     let area = crate::draw::stroke_area(n, &path, true);
@@ -175,7 +184,7 @@ fn a_frames_outer_border_is_hit_where_the_renderer_paints_it() {
                     }
                     if !bad.is_empty() {
                         report.push(format!(
-                            "{align:?} {join:?} limit {limit} radius {radius} smoothing {smoothing}: {} points, first {:?}",
+                            "{align:?} {join:?} limit {limit} radius {radius} smoothing {smoothing} dashes {dashes:?}: {} points, first {:?}",
                             bad.len(),
                             &bad[..bad.len().min(3)]
                         ));

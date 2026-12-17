@@ -125,10 +125,11 @@ fn in_clip_shape(n: &Node, lp: Point) -> bool {
 
 /// Whether `lp` is on the part of frame `n`'s border that lies outside its box, where the renderer
 /// paints it: per-side widths are [`hits_side_strokes`]'s, and a single width is the stroke
-/// as [`figcraft_render`]'s `stroke_area` has it: for a plain box with round or square corners the
+/// as the renderer's `stroke_area` has it: for a plain box with round or square corners the
 /// ring between the box grown by the width (a square corner stays a sharp miter whatever the miter
-/// limit) and the box; otherwise the shape outlined with the node's own joins and miter limit,
-/// cut to the outside of the shape. Dash gaps are not looked for, as for every stroke.
+/// limit) and the box; otherwise the shape outlined with the node's own joins, miter limit and
+/// dashes, cut to the outside of the shape. Where a width profile or a brush widens the stroke,
+/// the widest it gets is taken all along it.
 fn hits_outer_border(n: &Node, lp: Point, tol: f64) -> bool {
     let out = match n.stroke.align {
         StrokeAlign::Inside => return false,
@@ -136,7 +137,7 @@ fn hits_outer_border(n: &Node, lp: Point, tol: f64) -> bool {
         StrokeAlign::Outside => 1.0,
     };
     let sides = n.stroke.sides.filter(|_| n.kind.has_independent_corners());
-    let widest = sides.map_or_else(|| n.stroke.weight.max(0.0), |sides| sides.into_iter().fold(0.0, f64::max));
+    let widest = sides.map_or_else(|| n.stroke.weight.max(0.0), |sides| sides.into_iter().fold(0.0, f64::max)) * n.stroke.reach_scale();
     // No border reaches past the box grown by its widest side, and a miter tip beyond that by its
     // limit: most points stop here.
     let tip = if n.stroke.join == crate::StrokeJoin::Miter { n.stroke.miter_limit.clamp(1.0, 100.0) } else { 1.0 };
@@ -155,6 +156,7 @@ fn hits_outer_border(n: &Node, lp: Point, tol: f64) -> bool {
     if let Some(ring) = outside_ring(n, weight) {
         return outside && on(&ring);
     }
+    let weight = weight * n.stroke.reach_scale();
     let band = centred_band(n, &path, if n.stroke.align == StrokeAlign::Center { weight } else { weight * 2.0 });
     outside && on(&band)
 }
@@ -290,17 +292,64 @@ fn round_border_covers(n: &Node, path: &BezPath, sides: [f64; 4], out: f64, lp: 
         }
 }
 
-/// `path` stroked `width` wide centred on it, with the node's own joins and miter limit: what the
-/// renderer outlines, so a miter tip is where it is painted.
+/// `path` stroked `width` wide centred on it, with the node's own joins, miter limit and dashes:
+/// what the renderer outlines, so a miter tip is where it is painted and a dash gap is empty.
 pub(crate) fn centred_band(n: &Node, path: &BezPath, width: f64) -> BezPath {
-    use figcraft_geom::kurbo::{Join, Stroke, StrokeOpts, stroke};
+    use figcraft_geom::kurbo::{Cap, Join, Stroke, StrokeOpts, stroke};
     let join = match n.stroke.join {
         crate::StrokeJoin::Miter => Join::Miter,
         crate::StrokeJoin::Bevel => Join::Bevel,
         crate::StrokeJoin::Round => Join::Round,
     };
-    let style = Stroke::new(width.clamp(0.0, 1.0e6)).with_join(join).with_miter_limit(n.stroke.miter_limit.clamp(1.0, 100.0));
-    stroke(path.iter(), &style, &StrokeOpts::default(), 0.05)
+    let cap = match n.stroke.band_caps()[0].shape() {
+        crate::StrokeCap::Round => Cap::Round,
+        crate::StrokeCap::Square => Cap::Square,
+        _ => Cap::Butt,
+    };
+    let style = Stroke::new(width.clamp(0.0, 1.0e6)).with_join(join).with_miter_limit(n.stroke.miter_limit.clamp(1.0, 100.0)).with_caps(cap);
+    let opts = StrokeOpts::default();
+    let Some(pattern) = border_dashes(n, path) else { return stroke(path.iter(), &style, &opts, 0.05) };
+    // The pattern restarts on each subpath, and a closed one runs it as it is.
+    let mut out = BezPath::new();
+    for sub in figcraft_geom::split_subpaths(path) {
+        let closed = matches!(sub.elements().last(), Some(figcraft_geom::kurbo::PathEl::ClosePath));
+        let (dashes, offset) = if closed { (pattern.clone(), 0.0) } else { open_dashes(sub.perimeter(0.05), &pattern) };
+        out.extend(stroke(sub.iter(), &style.clone().with_dashes(offset, dashes), &opts, 0.05));
+    }
+    out
+}
+
+/// The most dashes the renderer makes of a dashed stroke; past that it draws solid.
+const MAX_DASHES: f64 = 20_000.0;
+
+/// The dash pattern the renderer strokes `path` with under `n`'s stroke (`pathops`' `stroke_dashes`),
+/// or `None` when it draws solid.
+fn border_dashes(n: &Node, path: &BezPath) -> Option<Vec<f64>> {
+    let dashes: Vec<f64> = n.stroke.dashes.iter().copied().filter(|d| d.is_finite() && *d >= 0.0).collect();
+    if dashes.is_empty() || dashes.iter().sum::<f64>() <= 0.01 {
+        return None;
+    }
+    let pattern = if dashes.len() % 2 == 1 { [dashes.clone(), dashes].concat() } else { dashes };
+    // A zero-length dash is a dot where its cap draws one.
+    let dots = n.stroke.band_caps().into_iter().any(|c| c.shape() == crate::StrokeCap::Round) || n.stroke.dash_cap == Some(crate::StrokeCap::Square);
+    let pattern: Vec<f64> = pattern.into_iter().map(|d| if dots && d == 0.0 { 1e-3 } else { d }).collect();
+    let subpaths = path.elements().iter().filter(|e| matches!(e, figcraft_geom::kurbo::PathEl::MoveTo(_))).count() as f64;
+    let total: f64 = pattern.iter().sum();
+    let length = path.perimeter(1.0) + subpaths * total;
+    (length / total * (pattern.len() as f64) < MAX_DASHES).then_some(pattern)
+}
+
+/// How an open line `len` long draws `pattern`: whole patterns, dashes and gaps scaled together,
+/// starting halfway through the first dash (as `pathops`' `line_dashes`).
+fn open_dashes(len: f64, pattern: &[f64]) -> (Vec<f64>, f64) {
+    let total: f64 = pattern.iter().sum();
+    if !(len > 1e-9 && total > 0.0) {
+        return (pattern.to_vec(), 0.0);
+    }
+    let scale = len / ((len / total + 0.01).floor().max(1.0) * total);
+    let fitted: Vec<f64> = pattern.iter().map(|d| d * scale).collect();
+    let offset = fitted.first().map_or(0.0, |d| d / 2.0);
+    (fitted, offset)
 }
 
 /// Whether `lp` is on the border of `n` with cut corners (chamfered, concave…), where the
@@ -421,14 +470,43 @@ fn lets_through(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize) -
 /// Whether a stroke of mask `n` marks it: a visible one with some opacity and colour, and for a
 /// luminance mask one that isn't black.
 fn strokes_mark(n: &Node) -> bool {
+    /// Whether `color` draws in mask `n`: it shows, and in a luminance mask is not black.
+    fn marks(n: &Node, color: figcraft_color::Color) -> bool {
+        color.a > 0.0 && (n.mask_type != crate::MaskType::Luminance || color.luminance() > 0.0)
+    }
     n.strokes.iter().any(|p| {
         p.visible
             && p.opacity > 0.0
             && match &p.kind {
-                PaintKind::Solid { color } => color.a > 0.0 && (n.mask_type != crate::MaskType::Luminance || color.luminance() > 0.0),
+                PaintKind::Solid { color } => marks(n, *color),
+                // A gradient marks where one of its colours does.
+                PaintKind::Gradient(g) => g.stops.iter().any(|s| marks(n, s.color)),
                 _ => true,
             }
     })
+}
+
+/// Whether a stroke of luminance mask `n` is opaque black, so it blacks out the fill below it.
+fn paints_over_black(n: &Node) -> bool {
+    n.mask_type == crate::MaskType::Luminance
+        && n.strokes
+            .iter()
+            .any(|p| p.visible && p.opacity >= 1.0 && matches!(&p.kind, PaintKind::Solid { color } if color.a >= 1.0 && color.luminance() <= 0.0))
+}
+
+/// Whether the stroke of `n` lies over its fill at `lp`: per-side widths where they are painted,
+/// else the band centred on the outline, which an outside stroke leaves out of the shape.
+fn stroke_covers_fill(n: &Node, lp: Point) -> bool {
+    let Some(path) = shape_path(n).filter(|_| n.has_visible_stroke()) else { return false };
+    if n.stroke.sides.is_some() && n.kind.has_independent_corners() {
+        return hits_side_strokes(n, &path, lp, 0.0);
+    }
+    let width = match n.stroke.align {
+        StrokeAlign::Outside => return false,
+        StrokeAlign::Center => n.stroke.weight,
+        StrokeAlign::Inside => n.stroke.weight * 2.0,
+    };
+    centred_band(n, &path, width).winding(lp) != 0
 }
 
 /// Whether mask `id` draws at `pt` (its shape, or for a group or frame what its layers draw:
@@ -443,7 +521,7 @@ fn covers(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize, outline
     } else if !outline && n.has_visible_stroke() && !strokes_mark(n) {
         // A stroke that draws nothing (no opacity, or black in a luminance mask) masks nothing: the
         // mask is its box (a frame) or what its own fills cover.
-        if n.kind.is_frame_like() {
+        let fill = if n.kind.is_frame_like() {
             in_frame_shape(n, doc.world_transform(id).inverse() * pt, 0.0)
         } else {
             let mut bare = n.clone();
@@ -451,7 +529,10 @@ fn covers(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize, outline
             bare.stroke.sides = None;
             bare.stroke.weight = 0.0;
             n.fills.iter().any(|f| f.visible) && hits_node_itself(doc, id, &bare, pt, 0.0, false, None)
-        }
+        };
+        // An opaque black stroke in a luminance mask paints over the fill under it: there the mask
+        // is black.
+        fill && !(paints_over_black(n) && stroke_covers_fill(n, doc.world_transform(id).inverse() * pt))
     } else {
         hits_node_itself(doc, id, n, pt, 0.0, false, None)
     };
@@ -528,13 +609,18 @@ pub struct HitOpts {
 /// Whether `pt` hits `n` itself for a pick with `opts` ([`hits_node_itself`], but see
 /// [`HitOpts::deep`]).
 fn hits_self(doc: &Document, id: NodeId, n: &Node, pt: Point, tol: f64, outline: bool, opts: HitOpts, image: ImageCoverage) -> bool {
-    let see_through = opts.deep
+    !sees_through(doc, n, outline, opts) && hits_node_itself(doc, id, n, pt, tol, outline, image)
+}
+
+/// Whether a deep pick looks through frame `n` (a frame inside another one, with nothing filled)
+/// instead of taking it.
+fn sees_through(doc: &Document, n: &Node, outline: bool, opts: HitOpts) -> bool {
+    opts.deep
         && !outline
         && n.kind.is_frame_like()
         && !n.is_board_atom()
         && !is_board(doc, n)
-        && !n.fills.iter().any(|f| f.visible && f.opacity > 0.0);
-    !see_through && hits_node_itself(doc, id, n, pt, tol, outline, image)
+        && !n.fills.iter().any(|f| f.visible && f.opacity > 0.0)
 }
 
 /// Whether `n` sits on the page or directly in a section: a top-level frame, which a pick
@@ -572,8 +658,9 @@ fn hit_rec(
         let lp = doc.world_transform(id).inverse() * pt;
         if !in_clip_shape(n, lp) {
             // Past the clip only the frame itself is there: its border, or the cut part of its box.
+            // That is `hits_node_itself` already: it is not worked out a second time.
             let own = in_frame_shape(n, lp, 0.0) || (!outline && hits_outer_border(n, lp, tol));
-            return (own && hits_self(doc, id, n, pt, tol, outline, opts, image)).then_some(id);
+            return (own && !sees_through(doc, n, outline, opts)).then_some(id);
         }
     }
     // A boolean group is hit where its result is (without one: where an operand is). The leaf is
