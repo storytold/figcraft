@@ -414,11 +414,13 @@ fn properties_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId) {
     let plus = header_with_plus(ui, tr("Properties"), tr("Create component property"));
     menu_popup(&plus).width(180.0).show(|ui| {
         let swap_default = comps.iter().map(|(c, _)| *c).find(|c| *c != owner && first != Some(*c));
-        let items: [(&str, &str, Value); 4] = [
+        let items: [(&str, &str, Value); 5] = [
             (tr("Boolean"), "boolean", json!(true)),
             (if is_set { tr("Variant") } else { tr("Variant (creates a component set)") }, "variant", json!("Default")),
             (tr("Text"), "text", json!("Text")),
             (tr("Instance swap"), "instanceSwap", swap_default.map(|c| json!(c.0)).unwrap_or(Value::Null)),
+            // Unassigned: a frame's Slot row picks it later.
+            (tr("Slot"), "slot", Value::Null),
         ];
         for (label, ty, default) in items {
             if ty == "instanceSwap" && default.is_null() {

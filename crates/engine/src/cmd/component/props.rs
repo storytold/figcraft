@@ -330,9 +330,10 @@ pub(super) fn add_prop_for(cmd: &str, s: &mut Session, p: &Value) -> Result<Valu
             s.set_selection(vec![set]);
             return Ok(json!({"id": set}));
         }
+        // Without a layer the slot is defined unassigned: `component.bindProperty` gives it a frame later.
         "slot" => {
-            if !layer_node.as_ref().is_some_and(|n| matches!(n.kind, NodeKind::Frame)) {
-                return Err(bad(cmd, "a slot is a frame inside the component: select one (or pass `layer`)"));
+            if layer_node.as_ref().is_some_and(|n| !matches!(n.kind, NodeKind::Frame)) {
+                return Err(bad(cmd, "a slot is a frame inside the component: select one, or the component to define the slot unassigned"));
             }
             PropDef::Slot { preferred: preferred_arg(cmd, doc, p)?, settings: SlotSettings::default() }
         }
