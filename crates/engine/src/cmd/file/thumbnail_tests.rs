@@ -139,6 +139,33 @@ fn custom_thumbnails_keep_the_size_limit_and_aspect_ratio() {
 }
 
 #[test]
+fn restoring_the_default_thumbnail_keeps_the_frame_and_undoes() {
+    let (mut s, _, _) = scene();
+    let default = picture(s.doc().unwrap());
+    assert!(s.execute("object.restoreThumbnail", &json!({})).is_err(), "nothing to restore");
+    let doc = s.doc_mut().unwrap();
+    let page = doc.add_page("Cover page");
+    let cover = doc.create(page, NodeKind::Frame, "Cover", 0.0, 0.0, 100.0, 100.0).unwrap();
+    doc.get_mut(cover).unwrap().fills = vec![Paint::solid(GREEN)];
+    // The editor works on the cover's page, where undo takes its steps back.
+    s.ds_mut().unwrap().page = page;
+    choose(&mut s, cover);
+    let custom = picture(s.doc().unwrap());
+    assert_ne!(custom, default);
+    s.execute("object.restoreThumbnail", &json!({})).unwrap();
+    let saved = file_bytes(s.ds().unwrap()).unwrap();
+    let png = figcraft_format::thumbnail::thumbnail_png(std::io::Cursor::new(&saved)).unwrap();
+    assert_eq!(image::load_from_memory(&png).unwrap().to_rgba8(), default, "the saved cover is the first page");
+    let (reopened, _) = super::load::load_bytes(&saved, "cover.figcraft").unwrap();
+    assert!(reopened.node(cover).is_some_and(|n| n.name == "Cover"), "the chosen frame stays in the file");
+    assert_eq!(picture(&reopened), default);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(picture(s.doc().unwrap()), custom, "undo brings the custom cover back");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(picture(s.doc().unwrap()), default);
+}
+
+#[test]
 fn native_save_and_fig_export_embed_the_same_chosen_thumbnail() {
     let (mut s, cover, _) = scene();
     choose(&mut s, cover);

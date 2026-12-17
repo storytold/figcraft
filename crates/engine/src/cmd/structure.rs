@@ -143,16 +143,22 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("object.setThumbnail", "Set as thumbnail", "{id?}", true, |s, p| {
             let id = targets(s, p).first().copied().ok_or_else(|| bad("object.setThumbnail", "select a frame"))?;
             let doc = s.doc_mut()?;
-            for n in doc.ids().collect::<Vec<_>>() {
-                if let Some(node) = doc.node(n)
-                    && node.plugin_data.contains_key("figcraft.thumbnail")
-                {
-                    doc.get_mut(n)?.plugin_data.remove("figcraft.thumbnail");
-                }
-            }
+            clear_thumbnail(doc)?;
             doc.get_mut(id)?.plugin_data.insert("figcraft.thumbnail".into(), "true".into());
             ok()
         }),
+        spec!(
+            "object.restoreThumbnail",
+            "Restore default thumbnail",
+            "{}  the file's cover goes back to the first page; the chosen frame stays",
+            true,
+            |s, _| {
+                if !clear_thumbnail(s.doc_mut()?)? {
+                    return Err(EngineError::Disabled("object.restoreThumbnail".into(), "the file has no custom thumbnail".into()));
+                }
+                ok()
+            }
+        ),
         spec!("object.rasterize", "Rasterize selection", "{ids?, scale? (default 2)}", true, rasterize),
         spec!("vector.reverse", "Reverse path direction", "{ids?}", true, |s, p| {
             for i in req_targets("vector.reverse", s, p)? {
@@ -1155,6 +1161,15 @@ fn layout_add(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.set_selection(targets.clone());
     Ok(json!({"ids": targets}))
+}
+
+/// Takes the custom thumbnail flag off every layer; whether any had it.
+fn clear_thumbnail(doc: &mut Document) -> Result<bool> {
+    let flagged: Vec<NodeId> = doc.ids().filter(|n| doc.node(*n).is_some_and(|node| node.plugin_data.contains_key("figcraft.thumbnail"))).collect();
+    for n in &flagged {
+        doc.get_mut(*n)?.plugin_data.remove("figcraft.thumbnail");
+    }
+    Ok(!flagged.is_empty())
 }
 
 fn move_to_page(s: &mut Session, p: &Value) -> Result<Value> {
