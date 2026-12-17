@@ -380,13 +380,11 @@ fn clipboard_pixels(app: &mut FigApp) -> Option<(Vec<u8>, (u32, u32))> {
         .or_else(|| with_pixel_size(encoded_clipboard_image(app)?))
 }
 
-const MAX_PASTED_IMAGE_PIXELS: u64 = 100_000_000;
-
 fn with_pixel_size(png: Vec<u8>) -> Option<(Vec<u8>, (u32, u32))> {
     use image::ImageDecoder as _;
     let decoder = image::ImageReader::new(std::io::Cursor::new(&png)).with_guessed_format().ok()?.into_decoder().ok()?;
     let (w, h) = decoder.dimensions();
-    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_PASTED_IMAGE_PIXELS {
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > crate::services::MAX_PASTED_IMAGE_PIXELS {
         return None;
     }
     image::DynamicImage::from_decoder(decoder).ok()?;

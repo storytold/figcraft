@@ -813,3 +813,28 @@ fn native_cut_and_paste_preserves_a_tree_too_deep_for_svg() {
     assert_eq!(w.named("Deep cut"), 1);
     assert_eq!(w.named("Level"), figcraft_render::MAX_EXPORT_DEPTH + 1);
 }
+
+/// A PNG whose header declares `w` x `h` pixels, with a valid header checksum and no pixel data.
+fn png_declaring(w: u32, h: u32) -> Vec<u8> {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(1, 1).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let mut png = png.into_inner();
+    png[16..20].copy_from_slice(&w.to_be_bytes());
+    png[20..24].copy_from_slice(&h.to_be_bytes());
+    let crc = crc32(&png[12..29]);
+    png[29..33].copy_from_slice(&crc.to_be_bytes());
+    png
+}
+
+/// The Agent panel's attachments get the same size limits as the canvas paste (#3781).
+#[test]
+fn an_agent_attachment_is_refused_before_decoding_when_its_header_declares_too_many_pixels() {
+    // Just over the pixel limit, yet under the image crate's own allocation cap: only our check refuses it.
+    assert!(crate::chat::oversized_image(&png_declaring(10_001, 10_000)).is_some());
+    assert!(crate::chat::oversized_image(&png_declaring(4, 4)).is_none());
+    assert!(crate::chat::oversized_image(b"not an image").is_none());
+    let mut chat = crate::chat::Chat::default();
+    chat.attach_png(&egui::Context::default(), "Huge".into(), &png_declaring(10_001, 10_000));
+    assert!(chat.images.is_empty());
+    assert!(chat.error.is_some());
+}

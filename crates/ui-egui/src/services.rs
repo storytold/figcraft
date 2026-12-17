@@ -2,6 +2,8 @@ use super::{Arc, FigApp, Future, PathBuf, Pin, Session, Value, Wake, i18n, json}
 use figcraft_engine::cmd::file::FileSnapshot;
 
 pub const MAX_CLIPBOARD_PNG_BYTES: usize = 256 * 1024 * 1024;
+/// The most pixels a pasted or attached image may declare before it is decoded.
+pub(crate) const MAX_PASTED_IMAGE_PIXELS: u64 = 100_000_000;
 
 /// Platform services the app crate provides (file dialogs, clipboard, URLs).
 pub trait Services {

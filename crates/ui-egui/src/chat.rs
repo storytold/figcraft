@@ -1248,6 +1248,10 @@ impl Chat {
             self.error = Some(trf("At most {count} images go with one request.", &[("count", &MAX_IMAGES)]));
             return;
         }
+        if let Some(why) = oversized_image(bytes) {
+            self.error = Some(trf("Can't attach {name}: {error}", &[("name", &name), ("error", &why)]));
+            return;
+        }
         let decoded = match image::load_from_memory(bytes) {
             Ok(i) => i,
             Err(e) => {
@@ -4161,6 +4165,16 @@ fn attach_render(app: &mut FigApp, ctx: &egui::Context) {
     }
 }
 
+/// Why `bytes` is too big to decode for an attachment: too many encoded bytes, or declared pixels
+/// (read from the header, before any pixel is allocated). Same limits as the canvas paste.
+pub(crate) fn oversized_image(bytes: &[u8]) -> Option<String> {
+    if bytes.len() > crate::MAX_CLIPBOARD_PNG_BYTES {
+        return Some(tr("the image file is too large").to_string());
+    }
+    let (w, h) = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok()?;
+    (u64::from(w) * u64::from(h) > crate::services::MAX_PASTED_IMAGE_PIXELS).then(|| tr("the image has too many pixels").to_string())
+}
+
 /// Images dropped on the Agent panel are attached instead of placed on the canvas.
 fn take_dropped_images(app: &mut FigApp, ctx: &egui::Context, panel: egui::Rect) {
     let over = ctx.input(|i| i.pointer.latest_pos().or(i.pointer.hover_pos())).is_some_and(|p| panel.contains(p));
@@ -4177,6 +4191,11 @@ fn take_dropped_images(app: &mut FigApp, ctx: &egui::Context, panel: egui::Rect)
     });
     for f in dropped {
         let name = f.path().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| tr("Dropped image").to_string());
+        let too_big = std::fs::metadata(f.path()).is_ok_and(|m| m.len() > crate::MAX_CLIPBOARD_PNG_BYTES as u64);
+        if too_big {
+            app.chat.error = Some(trf("Can't attach {name}: {error}", &[("name", &name), ("error", &tr("the image file is too large"))]));
+            continue;
+        }
         match f.bytes() {
             Ok(b) => app.chat.attach_png(ctx, name, &b),
             Err(e) => app.chat.error = Some(trf("Can't read {name}: {error}", &[("name", &name), ("error", &e)])),
