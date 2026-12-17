@@ -98,6 +98,8 @@ pub(crate) fn finite(a: Affine) -> bool {
 
 const MAX_NODES: usize = 100_000;
 const MAX_DEPTH: usize = 128;
+/// Pixels all of an import's pattern tiles may add up to (sixteen of the largest tile).
+const MAX_TILE_PIXELS: f64 = 64.0 * 1024.0 * 1024.0;
 
 pub(crate) struct Ctx<'a> {
     pub doc: &'a mut Document,
@@ -110,6 +112,8 @@ pub(crate) struct Ctx<'a> {
     pattern_depth: usize,
     /// Tiles drawn so far, by pattern and scale (see [`paint`]'s `render_tile`).
     tiles: HashMap<(*const usvg::Pattern, u64), Option<paint::Tile>>,
+    /// Pixels of the tiles drawn so far, against [`MAX_TILE_PIXELS`].
+    tile_pixels: f64,
     /// The document image key of each embedded image's bytes already added, so an image a
     /// pattern paints on many shapes is hashed once, not once per shape.
     image_keys: HashMap<*const Vec<u8>, String>,
@@ -125,6 +129,7 @@ impl<'a> Ctx<'a> {
             fonts: None,
             pattern_depth: 0,
             tiles: HashMap::new(),
+            tile_pixels: 0.0,
             image_keys: HashMap::new(),
         }
     }

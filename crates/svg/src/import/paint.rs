@@ -262,7 +262,9 @@ fn render_tile(cx: &mut Ctx, pat: &usvg::Pattern, tile: Affine) -> Option<Tile> 
     }
     let r = pat.rect();
     let (rw, rh) = (f64::from(r.width()), f64::from(r.height()));
-    let k = (length_scale(tile) * 2.0).max(0.01).min(MAX_TILE / rw.max(rh));
+    // Rounded up to a power of two, so shapes of slightly different scales share one tile.
+    let k = (length_scale(tile) * 2.0).max(0.01);
+    let k = 2f64.powf(k.log2().ceil()).min(MAX_TILE / rw.max(rh));
     // The tile depends only on the pattern and the scale; the tree outlives the import, so its
     // address names the pattern (ids repeat across embedded documents).
     let key = (std::ptr::from_ref(pat), k.to_bits());
@@ -282,21 +284,28 @@ fn draw_tile(cx: &mut Ctx, pat: &usvg::Pattern, k: f64) -> Option<Tile> {
     if !(pw.is_finite() && ph.is_finite()) || pw > MAX_TILE || ph > MAX_TILE || cx.full() {
         return None;
     }
+    if cx.tile_pixels + pw * ph > super::MAX_TILE_PIXELS {
+        cx.note("some pattern fills were left out: the file needs more tile images than an import draws");
+        return None;
+    }
+    cx.tile_pixels += pw * ph;
     let mut sub = Document::new("Pattern");
     let page = sub.first_page()?;
     let frame = sub.create(page, NodeKind::Frame, "Tile", 0.0, 0.0, rw, rh).ok()?;
     if let Some(f) = sub.node_mut(frame) {
         f.fills.clear();
     }
-    let (notes, count) = {
+    let (notes, count, tile_pixels) = {
         let mut scx = Ctx::new(&mut sub);
         scx.count = cx.count;
+        scx.tile_pixels = cx.tile_pixels;
         scx.pattern_depth = cx.pattern_depth + 1;
         let (content, base) = unstale(pat.root());
         children(&mut scx, content, frame, base, 0);
-        (std::mem::take(&mut scx.notes), scx.count)
+        (std::mem::take(&mut scx.notes), scx.count, scx.tile_pixels)
     };
     cx.count = count;
+    cx.tile_pixels = tile_pixels;
     cx.notes.extend(notes);
     let view = figcraft_render::View { origin: (0.0, 0.0), scale: k, width: pw as u32, height: ph as u32 };
     let mut pix = figcraft_render::Pixmap::new(pw as u32, ph as u32)?;

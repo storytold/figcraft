@@ -5,7 +5,7 @@ use figcraft_color::{Paint, PaintKind};
 use figcraft_doc::{Document, NodeKind};
 use figcraft_geom::Affine;
 
-use super::{Ctx, MAX_NODES, children, import_svg_with_notes};
+use super::{Ctx, MAX_NODES, MAX_TILE_PIXELS, children, import_svg_with_notes};
 
 fn svg(defs: &str, body: &str) -> String {
     format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs>{defs}</defs>{body}</svg>"##)
@@ -14,14 +14,20 @@ fn svg(defs: &str, body: &str) -> String {
 /// What importing `data` with `spent` layers of the budget already used leaves behind: the tiles
 /// drawn, the layers counted and the notes.
 fn walk(data: &str, spent: usize) -> (usize, usize, Vec<String>) {
+    walk_within(data, spent, 0.0)
+}
+
+/// [`walk`] with `pixels` of the tile pixel budget already used too.
+fn walk_within(data: &str, spent: usize, pixels: f64) -> (usize, usize, Vec<String>) {
     let tree = usvg::Tree::from_data(data.as_bytes(), &usvg::Options::default()).unwrap();
     let mut d = Document::new("tiles");
     let page = d.first_page().unwrap();
     let frame = d.create(page, NodeKind::Frame, "f", 0.0, 0.0, 100.0, 100.0).unwrap();
     let mut cx = Ctx::new(&mut d);
     cx.count = spent;
+    cx.tile_pixels = pixels;
     children(&mut cx, tree.root(), frame, Affine::IDENTITY, 0);
-    (cx.tiles.len(), cx.count, cx.notes.into_iter().collect())
+    (cx.tiles.values().flatten().count(), cx.count, cx.notes.into_iter().collect())
 }
 
 const DOTS: &str = r##"<pattern id="p" patternUnits="userSpaceOnUse" width="10" height="10"><circle cx="5" cy="5" r="3"/><rect width="2" height="2"/><rect x="8" width="2" height="2"/></pattern>"##;
@@ -65,14 +71,13 @@ fn a_reused_tile_is_the_tile_a_single_use_draws() {
 
 #[test]
 fn a_nested_pattern_bomb_is_refused_within_the_budget() {
-    // Pattern `a` holds 50 layers, each filled with pattern `b` at its own scale (a tile each),
-    // and `b` holds 50 layers: 2,601 layers from one rectangle (each of `a`'s layers comes with
+    // Pattern `a` holds 50 layers, each filled with a pattern of its own (a tile each), and each
+    // of those holds 50 layers: 2,601 layers from one rectangle (each of `a`'s layers comes with
     // the group carrying its transform).
     let b: String = (0..50).map(|_| r#"<rect width="1" height="1"/>"#).collect();
-    let a: String = (1..=50).map(|i| format!(r#"<rect transform="scale(1.{i:02})" width="1" height="1" fill="url(#b)"/>"#)).collect();
-    let defs = format!(
-        r#"<pattern id="b" patternUnits="userSpaceOnUse" width="4" height="4">{b}</pattern><pattern id="a" patternUnits="userSpaceOnUse" width="4" height="4">{a}</pattern>"#
-    );
+    let bs: String = (1..=50).map(|i| format!(r#"<pattern id="b{i}" patternUnits="userSpaceOnUse" width="4" height="4">{b}</pattern>"#)).collect();
+    let a: String = (1..=50).map(|i| format!(r#"<rect transform="scale(1.{i:02})" width="1" height="1" fill="url(#b{i})"/>"#)).collect();
+    let defs = format!(r#"{bs}<pattern id="a" patternUnits="userSpaceOnUse" width="4" height="4">{a}</pattern>"#);
     let data = svg(&defs, r#"<rect width="40" height="40" fill="url(#a)"/>"#);
     // Every tile's layers count.
     assert_eq!(walk(&data, 0).1, 2601);
@@ -80,4 +85,26 @@ fn a_nested_pattern_bomb_is_refused_within_the_budget() {
     let (_, count, notes) = walk(&data, MAX_NODES - 500);
     assert!(count <= MAX_NODES, "{count}");
     assert!(notes.iter().any(|n| n.contains("the rest was left out")), "{notes:?}");
+    // With room for `a`'s 8x8 tile only, the tiles inside it are left out.
+    let (tiles, count, notes) = walk_within(&data, 0, MAX_TILE_PIXELS - 64.0);
+    assert_eq!((tiles, count), (1, 101));
+    assert!(notes.iter().any(|n| n.contains("more tile images")), "{notes:?}");
+}
+
+#[test]
+fn shapes_of_slightly_different_scales_share_tiles() {
+    // Scales 1.00 to 2.99: tiles at 2, 4 and 8 pixels to the unit, not 200 tiles.
+    let rect = |i: u32| format!(r#"<rect transform="scale({})" width="10" height="10" fill="url(#p)"/>"#, 1.0 + f64::from(i) / 100.0);
+    let uses: String = (0..200).map(rect).collect();
+    let (tiles, _, _) = walk(&svg(DOTS, &uses), 0);
+    assert!(tiles <= 3, "{tiles}");
+}
+
+#[test]
+fn tiles_stop_at_the_pixel_budget() {
+    let data = svg(DOTS, r#"<rect width="40" height="40" fill="url(#p)"/>"#);
+    assert_eq!(walk_within(&data, 0, MAX_TILE_PIXELS - 400.0).0, 1);
+    let (tiles, _, notes) = walk_within(&data, 0, MAX_TILE_PIXELS - 399.0);
+    assert_eq!(tiles, 0);
+    assert!(notes.iter().any(|n| n.contains("more tile images")), "{notes:?}");
 }
