@@ -1622,6 +1622,128 @@ fn a_fully_transparent_gradient_stroke_masks_nothing() {
 }
 
 #[test]
+fn a_frames_outer_border_follows_its_width_profile_where_the_pointer_is() {
+    // An outside 10 px border, four times as wide along the right edge (the path runs clockwise
+    // from the top left, so the right edge is a quarter to a half of the way).
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let f = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let n = d.get_mut(f).unwrap();
+    n.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+    (n.stroke.weight, n.stroke.align) = (10.0, StrokeAlign::Outside);
+    n.stroke.width_profile = Some(crate::WidthProfile::new([(0.0, 1.0), (0.2, 1.0), (0.3, 4.0), (0.5, 4.0), (0.6, 1.0), (1.0, 1.0)]));
+    let hit = |x: f64, y: f64| crate::geometry::hit_leaf(&d, p, figcraft_geom::Point::new(x, y), 1.0, None);
+    assert_eq!(hit(125.0, 60.0), Some(f), "the wide part reaches 40 px out");
+    assert_eq!(hit(-25.0, 50.0), None, "the narrow part reaches 10 px, not the 40 of the widest");
+    assert_eq!(hit(-8.0, 50.0), Some(f));
+}
+
+#[test]
+fn per_side_borders_on_square_corners_keep_the_widths_as_set_under_a_profile() {
+    // The renderer paints these strips at the widths as set whatever the profile says, so a point
+    // in the 20 px outside border is hit with a profile that shrinks everything to a quarter.
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let f = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let n = d.get_mut(f).unwrap();
+    n.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+    (n.stroke.weight, n.stroke.align, n.stroke.sides) = (0.0, StrokeAlign::Outside, Some([20.0; 4]));
+    n.stroke.join = crate::StrokeJoin::Bevel;
+    n.stroke.width_profile = Some(crate::WidthProfile::new([(0.0, 0.25), (1.0, 0.25)]));
+    let hit = |x: f64, y: f64| crate::geometry::hit_leaf(&d, p, figcraft_geom::Point::new(x, y), 1.0, None);
+    assert_eq!(hit(-10.0, 50.0), Some(f));
+    assert_eq!(hit(-30.0, 50.0), None);
+}
+
+#[test]
+fn a_dashed_border_keeps_its_start_and_end_caps_apart() {
+    // A 10 px outside border with 10 px dashes along the top edge: the first dash starts butt
+    // and ends round, so the round end reaches past the dash and the butt start does not.
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let f = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let n = d.get_mut(f).unwrap();
+    n.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+    (n.stroke.weight, n.stroke.align, n.stroke.dashes) = (10.0, StrokeAlign::Outside, vec![10.0, 90.0]);
+    (n.stroke.cap_start, n.stroke.cap_end) = (crate::StrokeCap::None, crate::StrokeCap::Round);
+    let hit = |x: f64, y: f64| crate::geometry::hit_leaf(&d, p, figcraft_geom::Point::new(x, y), 0.0, None);
+    assert_eq!(hit(14.0, -5.0), Some(f), "the round end");
+    assert_eq!(hit(-4.0, -5.0), None, "the butt start");
+}
+
+#[test]
+fn a_mask_stroke_is_read_where_the_pointer_is_and_in_draw_order() {
+    use crate::MaskType;
+    use figcraft_color::{BlendMode, Color, ColorStop, Gradient, GradientKind, Paint, PaintKind};
+    let mask = |d: &mut Document, p, kind: NodeKind| {
+        let m = d.create(p, kind, "M", 0.0, 0.0, 50.0, 50.0).unwrap();
+        let n = d.get_mut(m).unwrap();
+        (n.is_mask, n.mask_type, n.clip) = (true, MaskType::Luminance, false);
+        (n.stroke.weight, n.stroke.align) = (20.0, StrokeAlign::Center);
+        m
+    };
+    let at = |d: &Document, p, x: f64, y: f64| crate::geometry::hit_leaf(d, p, figcraft_geom::Point::new(x, y), 0.0, None);
+    // A white stroke fading in from the left edge masks nothing where it is still clear.
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let m = mask(&mut d, p, NodeKind::Rectangle);
+    let n = d.get_mut(m).unwrap();
+    n.fills.clear();
+    n.stroke.align = StrokeAlign::Outside;
+    let fade = Gradient {
+        kind: GradientKind::Linear,
+        stops: vec![ColorStop { position: 0.0, color: Color::WHITE.with_alpha(0.0) }, ColorStop { position: 1.0, color: Color::WHITE }],
+        from: (0.0, 0.5),
+        to: (1.0, 0.5),
+        width: (0.0, 1.0),
+    };
+    n.strokes = vec![Paint { kind: PaintKind::Gradient(fade), ..Paint::solid(Color::WHITE) }];
+    let content = d.create(p, NodeKind::Rectangle, "C", -50.0, -50.0, 200.0, 200.0).unwrap();
+    assert_ne!(at(&d, p, -10.0, 25.0), Some(content), "clear at the left");
+    assert_eq!(at(&d, p, 60.0, 25.0), Some(content), "opaque at the right");
+    // A white stroke under an opaque black one shows nothing where they overlap.
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let m = mask(&mut d, p, NodeKind::Frame);
+    let n = d.get_mut(m).unwrap();
+    n.fills.clear();
+    n.strokes = vec![Paint::solid(Color::WHITE), Paint::solid(Color::BLACK)];
+    let content = d.create(p, NodeKind::Rectangle, "C", -50.0, -50.0, 200.0, 200.0).unwrap();
+    assert_ne!(at(&d, p, 5.0, 25.0), Some(content));
+    // The other way round it does.
+    d.get_mut(m).unwrap().strokes = vec![Paint::solid(Color::BLACK), Paint::solid(Color::WHITE)];
+    assert_eq!(at(&d, p, 5.0, 25.0), Some(content));
+    // A black stroke that lightens (Screen) leaves the white fill under it as it is.
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let m = mask(&mut d, p, NodeKind::Frame);
+    let n = d.get_mut(m).unwrap();
+    n.fills = vec![Paint::solid(Color::WHITE)];
+    n.strokes = vec![Paint { blend: BlendMode::Screen, ..Paint::solid(Color::BLACK) }];
+    let content = d.create(p, NodeKind::Rectangle, "C", -50.0, -50.0, 200.0, 200.0).unwrap();
+    assert_eq!(at(&d, p, 5.0, 25.0), Some(content));
+}
+
+#[test]
+fn a_luminance_masks_profiled_stroke_blacks_out_only_what_it_reaches() {
+    use crate::MaskType;
+    // A black 20 px stroke scaled to a quarter reaches 2.5 px inside the white box.
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let mask = d.create(p, NodeKind::Frame, "M", 0.0, 0.0, 50.0, 50.0).unwrap();
+    let n = d.get_mut(mask).unwrap();
+    (n.is_mask, n.mask_type, n.clip) = (true, MaskType::Luminance, false);
+    n.fills = vec![figcraft_color::Paint::solid(figcraft_color::Color::WHITE)];
+    n.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+    (n.stroke.weight, n.stroke.align) = (20.0, StrokeAlign::Center);
+    n.stroke.width_profile = Some(crate::WidthProfile::new([(0.0, 0.25), (1.0, 0.25)]));
+    let content = d.create(p, NodeKind::Rectangle, "C", -50.0, -50.0, 200.0, 200.0).unwrap();
+    let hit = |x: f64, y: f64| crate::geometry::hit_leaf(&d, p, figcraft_geom::Point::new(x, y), 0.0, None);
+    assert_eq!(hit(5.0, 25.0), Some(content));
+    assert_ne!(hit(1.0, 25.0), Some(content));
+}
+
+#[test]
 fn a_clipping_frames_layers_are_not_hit_where_its_rounded_corner_cuts_them() {
     let mut d = Document::new("x");
     let p = page(&d);

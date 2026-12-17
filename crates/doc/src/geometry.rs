@@ -129,8 +129,8 @@ fn in_clip_shape(n: &Node, lp: Point) -> bool {
 /// as the renderer's `stroke_area` has it: for a plain box with round or square corners the
 /// ring between the box grown by the width (a square corner stays a sharp miter whatever the miter
 /// limit) and the box; otherwise the shape outlined with the node's own joins, miter limit and
-/// dashes, cut to the outside of the shape. Where a width profile or a brush widens the stroke,
-/// the widest it gets is taken all along it.
+/// dashes, cut to the outside of the shape. A width profile is read where the pointer is
+/// ([`profiled_covers`]); a brush widens the stroke to the widest it gets all along it.
 fn hits_outer_border(n: &Node, lp: Point, tol: f64) -> bool {
     let out = match n.stroke.align {
         StrokeAlign::Inside => return false,
@@ -138,7 +138,11 @@ fn hits_outer_border(n: &Node, lp: Point, tol: f64) -> bool {
         StrokeAlign::Outside => 1.0,
     };
     let sides = n.stroke.sides.filter(|_| n.kind.has_independent_corners());
-    let widest = sides.map_or_else(|| n.stroke.weight.max(0.0), |sides| sides.into_iter().fold(0.0, f64::max)) * n.stroke.reach_scale();
+    // Square and round per-side borders are painted at the widths as set; a width profile or a
+    // brush widens a single width and cut-corner sides.
+    let as_set = sides.is_some() && (n.corners.uniform() == Some(0.0) || n.corners.style.is_round());
+    let widest = sides.map_or_else(|| n.stroke.weight.max(0.0), |sides| sides.into_iter().fold(0.0, f64::max))
+        * if as_set { 1.0 } else { n.stroke.reach_scale() };
     // No border reaches past the box grown by its widest side, and a miter tip beyond that by its
     // limit: most points stop here.
     let tip = if n.stroke.join == crate::StrokeJoin::Miter { n.stroke.miter_limit.clamp(1.0, 100.0) } else { 1.0 };
@@ -156,6 +160,9 @@ fn hits_outer_border(n: &Node, lp: Point, tol: f64) -> bool {
     let on = |p: &BezPath| p.winding(lp) != 0 || near_path(p, lp, tol);
     if let Some(ring) = outside_ring(n, weight) {
         return outside && on(&ring);
+    }
+    if let Some(hit) = profiled_covers(n, &path, lp, weight, tol) {
+        return outside && hit;
     }
     let weight = weight * n.stroke.reach_scale();
     let band = centred_band(n, &path, if n.stroke.align == StrokeAlign::Center { weight } else { weight * 2.0 });
@@ -302,12 +309,17 @@ pub(crate) fn centred_band(n: &Node, path: &BezPath, width: f64) -> BezPath {
         crate::StrokeJoin::Bevel => Join::Bevel,
         crate::StrokeJoin::Round => Join::Round,
     };
-    let cap = match n.stroke.band_caps()[0].shape() {
+    let cap = |c: crate::StrokeCap| match c.shape() {
         crate::StrokeCap::Round => Cap::Round,
         crate::StrokeCap::Square => Cap::Square,
         _ => Cap::Butt,
     };
-    let style = Stroke::new(width.clamp(0.0, 1.0e6)).with_join(join).with_miter_limit(n.stroke.miter_limit.clamp(1.0, 100.0)).with_caps(cap);
+    let [start, end] = n.stroke.band_caps();
+    let style = Stroke::new(width.clamp(0.0, 1.0e6))
+        .with_join(join)
+        .with_miter_limit(n.stroke.miter_limit.clamp(1.0, 100.0))
+        .with_start_cap(cap(start))
+        .with_end_cap(cap(end));
     let opts = StrokeOpts::default();
     let Some(pattern) = border_dashes(n, path) else { return stroke(path.iter(), &style, &opts, 0.05) };
     // The pattern restarts on each subpath, and a closed one runs it as it is.
@@ -384,12 +396,7 @@ fn cut_border_covers(n: &Node, path: &BezPath, sides: [f64; 4], lp: Point, tol: 
             // How far the painted stroke reaches from the outline where the pointer is: the
             // profile's width at the nearest point, on the side the pointer is on. An inside or
             // outside border paints twice that and keeps the half on its own side.
-            (true, Some(at)) => {
-                let (l, r) = n.stroke.profile().map_or((1.0, 1.0), |p| p.sides_at(at.t));
-                let side = if at.left { l } else { r };
-                let reach = if n.stroke.align == StrokeAlign::Center { weight * side / 2.0 } else { weight * side };
-                (BezPath::new(), at.distance <= reach + tol)
-            }
+            (true, Some(at)) => (BezPath::new(), at.distance <= profile_reach(n, at, weight) + tol),
             (true, None) => (BezPath::new(), false),
             _ => {
                 let band = centred_band(n, path, if n.stroke.align == StrokeAlign::Center { weight } else { weight * 2.0 });
@@ -421,6 +428,26 @@ fn cut_border_covers(n: &Node, path: &BezPath, sides: [f64; 4], lp: Point, tol: 
         part.close_path();
         part.winding(lp) != 0
     })
+}
+
+/// How far from the outline a stroke of `weight` (a border side's width, or the stroke's)
+/// reaches at `at` under `n`'s width profile, on the side of the path the pointer is: a centred
+/// stroke has half of it each side, and an inside or outside one is painted double and cut to its
+/// side.
+fn profile_reach(n: &Node, at: &ProfilePosition, weight: f64) -> f64 {
+    let (l, r) = n.stroke.profile().map_or((1.0, 1.0), |p| p.sides_at(at.t));
+    let side = if at.left { l } else { r };
+    if n.stroke.align == StrokeAlign::Center { weight * side / 2.0 } else { weight * side }
+}
+
+/// Whether a stroke of `weight` under `n`'s width profile covers `lp` (within `tol`), the profile
+/// read at the point of `path` nearest to it. `None` where there is no profile to read, or a brush
+/// that has its own shape.
+fn profiled_covers(n: &Node, path: &BezPath, lp: Point, weight: f64, tol: f64) -> Option<bool> {
+    if n.stroke.brush.is_some() || n.stroke.profile().is_none() {
+        return None;
+    }
+    Some(profile_position(path, lp).is_some_and(|at| at.distance <= profile_reach(n, &at, weight) + tol))
 }
 
 /// Where `lp` stands against `path` for a width profile: how far the nearest point of the path
@@ -650,27 +677,139 @@ fn strokes_mark(n: &Node) -> bool {
     })
 }
 
-/// Whether a stroke of luminance mask `n` is opaque black, so it blacks out the fill below it.
-fn paints_over_black(n: &Node) -> bool {
-    n.mask_type == crate::MaskType::Luminance
-        && n.strokes
-            .iter()
-            .any(|p| p.visible && p.opacity >= 1.0 && matches!(&p.kind, PaintKind::Solid { color } if color.a >= 1.0 && color.luminance() <= 0.0))
+/// What the strokes of mask `n` paint at one point, drawn bottom to top.
+struct StrokeInk {
+    /// Something that draws in the mask is there (not black, in a luminance mask).
+    marks: bool,
+    /// An opaque black covers everything under it there, fill included.
+    black: bool,
 }
 
-/// Whether the stroke of `n` lies over its fill at `lp`: per-side widths where they are painted,
-/// else the band centred on the outline, which an outside stroke leaves out of the shape.
-fn stroke_covers_fill(n: &Node, lp: Point) -> bool {
-    let Some(path) = shape_path(n).filter(|_| n.has_visible_stroke()) else { return false };
-    if n.stroke.sides.is_some() && n.kind.has_independent_corners() {
-        return hits_side_strokes(n, &path, lp, 0.0);
+/// The colour `p` paints at local point `lp` of node `n`, its opacity in the alpha; `None` where
+/// that can't be told (an image, a pattern, an angular or diamond gradient).
+fn paint_colour_at(p: &Paint, n: &Node, lp: Point) -> Option<figcraft_color::Color> {
+    use figcraft_color::GradientKind;
+    let opacity = p.opacity.clamp(0.0, 1.0);
+    let with_opacity = |c: figcraft_color::Color| c.with_alpha(c.a * opacity);
+    match &p.kind {
+        PaintKind::Solid { color } => Some(with_opacity(*color)),
+        PaintKind::Gradient(g) if matches!(g.kind, GradientKind::Linear | GradientKind::Radial) => {
+            // The unit box the renderer maps its handles to: (0,0) is the start, (1,0) the end of the
+            // main axis and (0,1) the end of the secondary one.
+            let (w, h) = (n.width.max(1e-6), n.height.max(1e-6));
+            let (f, t, k) = ((g.from.0 * w, g.from.1 * h), (g.to.0 * w, g.to.1 * h), (g.width.0 * w, g.width.1 * h));
+            let frame = figcraft_geom::Affine::new([t.0 - f.0, t.1 - f.1, k.0 - f.0, k.1 - f.1, f.0, f.1]);
+            if frame.determinant().abs() < 1e-12 {
+                return None;
+            }
+            let u = frame.inverse() * lp;
+            let along = if g.kind == GradientKind::Linear { u.x } else { u.x.hypot(u.y) };
+            Some(with_opacity(g.sample(along.clamp(0.0, 1.0) as f32)))
+        }
+        _ => None,
     }
-    let width = match n.stroke.align {
-        StrokeAlign::Outside => return false,
-        StrokeAlign::Center => n.stroke.weight,
-        StrokeAlign::Inside => n.stroke.weight * 2.0,
+}
+
+/// What the strokes of `n` paint at `lp`, each over the ones below it by its blend mode: an opaque
+/// stroke covers what is under it, a partly transparent one leaves it showing, and a black one in
+/// a luminance mask draws nothing except where it covers (black Screen or Lighten changes nothing).
+fn stroke_ink(n: &Node, lp: Point) -> StrokeInk {
+    use figcraft_color::BlendMode;
+    let luminance = n.mask_type == crate::MaskType::Luminance;
+    let (mut marks, mut black) = (false, false);
+    for p in n.strokes.iter().filter(|p| p.visible && p.opacity > 0.0) {
+        let Some(c) = paint_colour_at(p, n, lp) else {
+            // Not told here: it may draw.
+            (marks, black) = (true, false);
+            continue;
+        };
+        if c.a <= 0.0 {
+            continue;
+        }
+        let shows = !luminance || c.luminance() > 0.0;
+        let opaque = c.a >= 0.999;
+        match p.blend {
+            BlendMode::Normal | BlendMode::PassThrough => {
+                if opaque {
+                    (marks, black) = (shows, !shows);
+                } else if shows {
+                    (marks, black) = (true, false);
+                }
+            }
+            // Darkening: black over anything is black; a colour over black stays black.
+            BlendMode::Darken | BlendMode::Multiply | BlendMode::PlusDarker | BlendMode::ColorBurn => {
+                if !shows {
+                    if opaque {
+                        (marks, black) = (false, true);
+                    }
+                } else if !black {
+                    marks = true;
+                }
+            }
+            // Lightening: black changes nothing, and a colour lifts what is under it.
+            BlendMode::Lighten | BlendMode::Screen | BlendMode::PlusLighter | BlendMode::ColorDodge => {
+                if shows {
+                    (marks, black) = (true, false);
+                }
+            }
+            _ => {
+                if shows {
+                    (marks, black) = (true, false);
+                }
+            }
+        }
+    }
+    StrokeInk { marks, black }
+}
+
+/// Whether the stroke of `n` is painted at local point `lp`: per-side widths where they are
+/// painted, else the stroke on its side of the outline (the profile read where the pointer is).
+fn stroke_area(n: &Node, path: &BezPath, lp: Point) -> bool {
+    if !n.has_visible_stroke() {
+        return false;
+    }
+    if n.stroke.sides.is_some() && n.kind.has_independent_corners() {
+        return hits_side_strokes(n, path, lp, 0.0);
+    }
+    let inside = path.winding(lp) != 0;
+    match n.stroke.align {
+        StrokeAlign::Inside if !inside => return false,
+        StrokeAlign::Outside if inside => return false,
+        _ => {}
+    }
+    let weight = n.stroke.weight;
+    if n.stroke.align == StrokeAlign::Outside
+        && let Some(ring) = outside_ring(n, weight)
+    {
+        return ring.winding(lp) != 0;
+    }
+    if let Some(hit) = profiled_covers(n, path, lp, weight, 0.0) {
+        return hit;
+    }
+    let weight = weight * n.stroke.reach_scale();
+    centred_band(n, path, if n.stroke.align == StrokeAlign::Center { weight } else { weight * 2.0 }).winding(lp) != 0
+}
+
+/// Whether mask layer `n` (a shape or a frame with a stroke) draws at `pt`: its fill, and where
+/// its stroke is painted, what the strokes paint there in draw order.
+fn painted_mask_covers(doc: &Document, id: NodeId, n: &Node, pt: Point) -> bool {
+    let lp = doc.world_transform(id).inverse() * pt;
+    let Some(path) = shape_path(n) else { return hits_node_itself(doc, id, n, pt, 0.0, false, None) };
+    // A frame is its box; a shape is what its own fills cover.
+    let fill = if n.kind.is_frame_like() {
+        in_frame_shape(n, lp, 0.0)
+    } else {
+        let mut bare = n.clone();
+        bare.strokes.clear();
+        bare.stroke.sides = None;
+        bare.stroke.weight = 0.0;
+        n.fills.iter().any(|f| f.visible) && hits_node_itself(doc, id, &bare, pt, 0.0, false, None)
     };
-    centred_band(n, &path, width).winding(lp) != 0
+    if !stroke_area(n, &path, lp) {
+        return fill;
+    }
+    let ink = stroke_ink(n, lp);
+    !ink.black && (ink.marks || fill)
 }
 
 /// Whether mask `id` draws at `pt` (its shape, or for a group or frame what its layers draw:
@@ -685,22 +824,18 @@ fn covers(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize, result:
     {
         return hit;
     }
-    let itself = if n.has_visible_stroke() && !strokes_mark(n) {
+    let paintable =
+        n.kind.is_frame_like() || matches!(n.kind, NodeKind::Rectangle | NodeKind::Ellipse { .. } | NodeKind::Polygon { .. } | NodeKind::Star { .. });
+    let itself = if n.has_visible_stroke() && paintable {
+        painted_mask_covers(doc, id, n, pt)
+    } else if n.has_visible_stroke() && !strokes_mark(n) {
         // A stroke that draws nothing (no opacity, or black in a luminance mask) masks nothing: the
-        // mask is its box (a frame) or what its own fills cover.
-        let lp = doc.world_transform(id).inverse() * pt;
-        let fill = if n.kind.is_frame_like() {
-            in_frame_shape(n, lp, 0.0)
-        } else {
-            let mut bare = n.clone();
-            bare.strokes.clear();
-            bare.stroke.sides = None;
-            bare.stroke.weight = 0.0;
-            n.fills.iter().any(|f| f.visible) && hits_node_itself(doc, id, &bare, pt, 0.0, false, None)
-        };
-        // An opaque black stroke in a luminance mask paints over the fill under it: there the mask
-        // is black.
-        fill && !(paints_over_black(n) && stroke_covers_fill(n, lp))
+        // mask is what its own fills cover.
+        let mut bare = n.clone();
+        bare.strokes.clear();
+        bare.stroke.sides = None;
+        bare.stroke.weight = 0.0;
+        n.fills.iter().any(|f| f.visible) && hits_node_itself(doc, id, &bare, pt, 0.0, false, None)
     } else {
         hits_node_itself(doc, id, n, pt, 0.0, false, None)
     };

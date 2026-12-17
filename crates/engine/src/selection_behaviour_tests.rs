@@ -180,6 +180,21 @@ fn clicking_selects_by_the_documented_rules() {
     }
 }
 
+#[test]
+fn a_click_on_the_outer_border_of_a_frame_with_layers_selects_the_frame() {
+    let mut s = Session::new();
+    let f = id(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
+    rect(&mut s, 20.0, 20.0, Some(f));
+    ex(&mut s, "node.set", json!({"id": f, "props": {"strokes": ["#000000"], "strokeWeight": 10, "strokeAlign": "outside"}}));
+    // The border is outside the box, so there is no background to start a marquee from.
+    click(&mut s, -5.0, 50.0, NONE);
+    assert_eq!(s.selection(), vec![f], "a click on the outside border selects the frame");
+    // Inside the box the background still behaves like the canvas.
+    ex(&mut s, "select.set", json!({"ids": []}));
+    click(&mut s, 90.0, 90.0, NONE);
+    assert!(s.selection().is_empty(), "a click on the background inside the box selects nothing");
+}
+
 /// A screen with a device chrome overlay: the top-level frame `screen` (0,0 390×844) holds a text
 /// at (40,200), the rectangle `content` (40,300) and, above them, `inst`, an unfilled instance of
 /// a component the size of the screen with a status bar (`status`) at the top and a home
