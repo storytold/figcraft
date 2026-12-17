@@ -25,7 +25,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "variable.import",
             "Import variables",
-            "{variables (the local variables JSON, as variable.export writes it: an object, JSON text or a path to a regular file of at most 256 MiB; `variableCollections` and `variables` under `meta` or at the top level; a top-level `textStyles` array, a FigCraft extension, adds this file's text styles by name with their variable bindings re-pointed; or design tokens in the DTCG format, read when it holds a `$value`: each top-level group a collection, top-level tokens one named Tokens, each token a variable named by its path; color, dimension (px, rem at 16 px), number, fontWeight, duration (ms), fontFamily, strings, booleans and aliases, the modes variable.export lists under $extensions, else this file's collection's default mode; composite tokens are skipped with a warning)}  collections join this file's collection of the same name (values by mode name; new modes and variables are added, a variable of another type is skipped), others are added  → {collections (added), variables (added), updated, styles {added, updated}, warnings (also when it holds no variables, or fewer than its collections list)}",
+            "{variables (the local variables JSON, as variable.export writes it: an object, JSON text or a path to a regular file of at most 256 MiB; `variableCollections` and `variables` under `meta` or at the top level; a top-level `textStyles` array, a FigCraft extension, adds this file's text styles by name with their variable bindings re-pointed; or design tokens in the DTCG format, read when it holds a `$value`: each top-level group a collection, top-level tokens one named Tokens, each token a variable named by its path; color, dimension (px, rem at 16 px), number, fontWeight, duration (ms), fontFamily, strings, booleans and aliases, the modes variable.export lists under $extensions, else this file's collection's default mode; composite tokens are skipped with a warning), collection? (a collection of this file, id or name; with mode), mode? (its mode, id or name: every value goes into that one mode, from each of the file's collections' mode of that name, else its first mode; variables join that collection's by name, new ones are added, text styles aren't read; in an extended collection a value other than the inherited one becomes that mode's override and the inherited value clears it)}  without collection, collections join this file's collection of the same name (values by mode name; new modes and variables are added, a variable of another type is skipped), others are added  → {collections (added), variables (added), updated, styles {added, updated}, warnings (also when it holds no variables, or fewer than its collections list)}",
             true,
             import
         ),
@@ -520,10 +520,24 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let v = super::file::variables_param(cmd, p, true)?
         .ok_or_else(|| bad(cmd, "`variables` (the variables JSON: an object, JSON text or a path) required"))?;
     let doc = s.doc_mut()?;
+    // One mode of one collection of this file to read the values into: (collection, mode, its name).
+    let target = match string(p, "collection") {
+        Some(c) => {
+            let coll = doc.variables.collection(&c).filter(|x| !is_remote_collection(doc, &x.id)).ok_or_else(|| bad(cmd, "no such collection"))?;
+            let m = string(p, "mode").and_then(|m| coll.find_mode(&m)).ok_or_else(|| bad(cmd, "`mode`: a mode of the collection"))?;
+            Some((coll.id.clone(), m.id.clone(), m.name.clone()))
+        }
+        None if get(p, "mode").is_some() => return Err(bad(cmd, "`mode` needs a `collection`")),
+        None => None,
+    };
     let tokens = figcraft_format::dtcg::is_tokens(&v);
     let read = if tokens {
-        // A collection that lists no modes fills the default mode of this file's collection of its name.
-        let default_mode = |name: &str| doc.variables.collections.iter().find(|c| c.name == name)?.modes.first().map(|m| m.name.clone());
+        // A collection that lists no modes fills the target mode, else the default mode of this
+        // file's collection of its name.
+        let default_mode = |name: &str| match &target {
+            Some((_, _, mode)) => Some(mode.clone()),
+            None => doc.variables.collections.iter().find(|c| c.name == name)?.modes.first().map(|m| m.name.clone()),
+        };
         figcraft_format::dtcg::import(&v, doc.color_profile, &default_mode)
     } else {
         figcraft_format::rest::read_variables(&v)
@@ -533,6 +547,13 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let mut colls: BTreeMap<CollectionId, (CollectionId, BTreeMap<ModeId, ModeId>)> = BTreeMap::new();
     let mut added_colls = 0usize;
     for c in &src.collections {
+        if let Some((cid, mid, name)) = &target {
+            // Every collection's mode of the target's name, else its first, fills the target mode.
+            if let Some(m) = c.modes.iter().find(|m| m.name == *name).or(c.modes.first()) {
+                colls.insert(c.id.clone(), (cid.clone(), BTreeMap::from([(m.id.clone(), mid.clone())])));
+            }
+            continue;
+        }
         // Never a library copy (read-only) or an extended collection (its modes are inherited).
         let same = doc.variables.collections.iter().find(|x| x.name == c.name && x.extends.is_none() && !is_remote_collection(doc, &x.id));
         let cid = match same.map(|x| x.id.clone()) {
@@ -617,7 +638,19 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 other => other.clone(),
             };
+            // An inherited variable's value: the parent's resets the override, any other overrides it.
+            let vars = &doc.variables;
+            let inherited = vars
+                .get_by_id(local)
+                .and_then(|x| x.extends.as_ref())
+                .and_then(|e| vars.get_by_id(e))
+                .map(|parent| parent.values.get(lm) == Some(&val));
             if let Some(slot) = doc.variables.variables.iter_mut().find(|x| x.id == *local) {
+                if inherited == Some(true) {
+                    slot.overrides.remove(lm);
+                } else if inherited == Some(false) {
+                    slot.overrides.insert(lm.clone());
+                }
                 slot.values.insert(lm.clone(), val);
             }
         }
@@ -632,7 +665,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    let (styles_added, styles_updated) = match v.get("textStyles").filter(|_| !tokens) {
+    let (styles_added, styles_updated) = match v.get("textStyles").filter(|_| !tokens && target.is_none()) {
         Some(entries) => import_text_styles(doc, entries, &ids, &mut warnings),
         None => (0, 0),
     };

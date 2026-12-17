@@ -4,8 +4,9 @@
 //! value's variable button turns it into an alias of another variable (a library one too).
 //! A collection (this file's or a library's) can be extended: a collection of this file with its
 //! modes and variables, whose overridden values are marked (with a reset). Import and export read
-//! and write the variables JSON (or CSS). Everything goes through `variable.*` / `library.*`
-//! commands, so it's undoable and the same over MCP.
+//! and write the variables JSON (or CSS); a mode header's menu imports a file into that one mode.
+//! Everything goes through `variable.*` / `library.*` commands, so it's undoable and the same over
+//! MCP.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
@@ -455,7 +456,7 @@ fn header(app: &mut FigApp, ui: &mut Ui, open: &mut bool) {
         }
     });
     if widgets::button(&mut bar, tr("Import…"), false, true).on_hover_text(tr("Add or update collections from a variables JSON")).clicked() {
-        import_dialog(app);
+        import_dialog(app, None);
     }
     ui.painter().text(pos2(r.min.x + 16.0, r.center().y), Align2::LEFT_CENTER, tr("Local variables"), semibold(13.0), t.text);
     if widgets::icon_button_at(
@@ -542,13 +543,18 @@ pub(crate) fn import_params(file: &Value) -> Result<Value, String> {
 }
 
 /// Import a variables JSON or design tokens file picked in an open dialog: by its path, or by its
-/// contents where the platform picks contents (the browser).
-pub(crate) fn import_dialog(app: &mut FigApp) {
-    app.pick_file(tr("Import variables"), &["json"], true, |app, file| {
-        let params = match import_params(&file) {
+/// contents where the platform picks contents (the browser). `into` (collection, mode): every value
+/// goes into that one mode.
+pub(crate) fn import_dialog(app: &mut FigApp, into: Option<(String, String)>) {
+    app.pick_file(tr("Import variables"), &["json"], true, move |app, file| {
+        let mut params = match import_params(&file) {
             Ok(params) => params,
             Err(why) => return app.show_error(why),
         };
+        if let Some((collection, mode)) = into {
+            params["collection"] = json!(collection);
+            params["mode"] = json!(mode);
+        }
         let Some(r) = app.run("variable.import", params) else { return };
         let (added, updated) = (r["variables"].as_u64().unwrap_or(0), r["updated"].as_u64().unwrap_or(0));
         let skipped = r["warnings"].as_array().map_or(0, Vec::len);
@@ -1589,8 +1595,9 @@ fn new_group(vars: &Variables, coll: &Collection, picked: &[&Variable]) -> Optio
     Some((group, steps))
 }
 
-/// Draw a collection's mode header row with rename, duplicate, reorder and delete actions
-/// and an add-mode button when the collection is editable and not extended.
+/// Draw a collection's mode header row with an import-into-mode action when the collection is of
+/// this file, rename, duplicate, reorder and delete actions and an add-mode button when it is
+/// editable and not extended.
 fn header_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st: &mut Editor, width: f32) {
     let t = Tokens::get(ui.ctx());
     // An extended collection has the modes of the one it extends.
@@ -1620,10 +1627,18 @@ fn header_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
             st.sort_before = st.sort.clone();
             st.sort = Some(Sort::clicked(st.sort.as_ref(), Some(&m.id)));
         }
-        if !editable {
+        if !view.editable() {
             continue;
         }
         crate::right::context_popup(&resp).show(|ui| {
+            // Extended collections too: values that differ from the inherited ones become overrides.
+            if menu_item(ui, tr("Import into this mode…"), "") {
+                import_dialog(app, Some((coll.id.clone(), m.id.clone())));
+                ui.close();
+            }
+            if !editable {
+                return;
+            }
             if menu_item(ui, tr("Rename mode"), "") {
                 start_rename(st, target.clone());
                 ui.close();
