@@ -1346,6 +1346,54 @@ fn a_border_on_cut_corners_is_hit_where_it_is_painted() {
 }
 
 #[test]
+fn a_thick_square_border_is_hit_where_its_strip_goes_past_the_box() {
+    // The strip of a side is as wide as the side says, even where that is more than the box is
+    // high: an 80 px inside bottom border on a 60 px box paints up to 20 px above it.
+    for (sides, align, (x, y), painted) in [
+        ([0.0, 0.0, 80.0, 0.0], StrokeAlign::Inside, (50.0, -12.0), true),
+        ([0.0, 0.0, 80.0, 0.0], StrokeAlign::Inside, (50.0, -30.0), false),
+        ([0.0, 0.0, 80.0, 0.0], StrokeAlign::Inside, (50.0, 30.0), true),
+        // Outside it grows downwards instead.
+        ([0.0, 0.0, 80.0, 0.0], StrokeAlign::Outside, (50.0, 120.0), true),
+        ([0.0, 0.0, 80.0, 0.0], StrokeAlign::Outside, (50.0, 150.0), false),
+        // Beside the strip, past the box's sides, nothing is painted.
+        ([0.0, 0.0, 80.0, 0.0], StrokeAlign::Inside, (130.0, 30.0), false),
+    ] {
+        let mut d = Document::new("x");
+        let p = page(&d);
+        let r = d.create(p, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 60.0).unwrap();
+        let n = d.get_mut(r).unwrap();
+        n.fills.clear();
+        n.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+        (n.stroke.weight, n.stroke.sides, n.stroke.align) = (80.0, Some(sides), align);
+        let hit = crate::geometry::hit_leaf(&d, p, figcraft_geom::Point::new(x, y), 2.0, None);
+        assert_eq!(hit, painted.then_some(r), "{align:?} at ({x}, {y})");
+    }
+}
+
+#[test]
+fn a_cut_border_with_a_width_profile_is_hit_where_the_profile_widens_it() {
+    use figcraft_geom::CornerStyle;
+    // The profile triples the top border's width: a 20 px border centred on the top edge paints
+    // up to 30 px above it, not 10.
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let r = d.create(p, NodeKind::Rectangle, "R", 0.0, 0.0, 200.0, 100.0).unwrap();
+    let n = d.get_mut(r).unwrap();
+    n.fills.clear();
+    n.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+    (n.stroke.weight, n.stroke.sides, n.stroke.align) = (20.0, Some([20.0, 0.0, 0.0, 0.0]), StrokeAlign::Center);
+    n.stroke.width_profile = Some(crate::WidthProfile::new([(0.0, 3.0), (1.0, 3.0)]));
+    (n.corners.radii, n.corners.style) = ([40.0; 4], CornerStyle::Chamfer);
+    let at = |d: &Document, x: f64, y: f64| crate::geometry::hit_leaf(d, p, figcraft_geom::Point::new(x, y), 2.0, None);
+    assert_eq!(at(&d, 100.0, -20.0), Some(r));
+    assert_eq!(at(&d, 100.0, -40.0), None);
+    // Without the profile it stays at 10.
+    d.get_mut(r).unwrap().stroke.width_profile = None;
+    assert_eq!(at(&d, 100.0, -20.0), None);
+}
+
+#[test]
 fn a_border_on_smoothed_corners_is_hit_where_it_is_painted() {
     // A smoothed corner leaves the corner more than the ellipse does: what the ellipse still
     // counts outside the painted edge is not the border.

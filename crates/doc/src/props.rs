@@ -199,8 +199,14 @@ impl StrokeProps {
     /// The widest the stroke gets anywhere along the path (the weight, scaled by a width profile
     /// and widened by a brush's reach).
     pub fn max_weight(&self) -> f64 {
+        self.weight * self.reach_scale()
+    }
+
+    /// How many times wider than its weight the stroke gets at the widest (1 for a plain one): a
+    /// width profile's largest scale, widened by a brush's reach.
+    pub fn reach_scale(&self) -> f64 {
         let scale = self.profile().map_or(1.0, WidthProfile::max_scale);
-        self.weight * self.brush.as_ref().map_or(scale, |b| b.reach_factor(scale))
+        self.brush.as_ref().map_or(scale, |b| b.reach_factor(scale))
     }
 
     /// The miter limit as the angle (degrees) below which joins bevel: limit = 1 / sin(angle / 2),
