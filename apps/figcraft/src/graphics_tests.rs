@@ -367,6 +367,13 @@ fn the_start_after_a_failure_tries_the_gpu_the_first_start_did_not() {
     assert_eq!(choose(&adapters, Some(AMD), high, true), Some(1), "not the integrated GPU that just failed");
     // With only the monitors' GPU it is tried again rather than nothing.
     assert_eq!(choose(&adapters[1..], Some(NVIDIA), high, true), Some(0));
+    // Direct3D 12 also lists WARP, which draws on the processor: no other GPU to try, so the
+    // monitors' GPU again, and the attempts after it (Vulkan, OpenGL) still come.
+    let warp = adapter(DeviceType::Cpu, Backend::Dx12, (0x1414, 0x8c));
+    let one_gpu = [warp.clone(), adapter(DeviceType::DiscreteGpu, Backend::Dx12, NVIDIA)];
+    assert_eq!(choose(&one_gpu, Some(NVIDIA), high, true), Some(1), "not the processor");
+    let both = [warp, adapter(DeviceType::DiscreteGpu, Backend::Dx12, NVIDIA), adapter(DeviceType::IntegratedGpu, Backend::Dx12, AMD)];
+    assert_eq!(choose(&both, Some(NVIDIA), high, true), Some(2), "the other hardware GPU, not the processor");
 }
 
 #[test]

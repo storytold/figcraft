@@ -290,10 +290,13 @@ fn monitors_gpu() -> Option<PciId> {
 /// (`monitors`, [`monitor_gpu`]), otherwise the first of the kind `preference` asks for, ranked as
 /// wgpu ranks them. With `other` (the high-performance start after one failed) the first of that
 /// kind that isn't on the monitors' GPU, so the start after a failure tries the other GPU whichever
-/// drives the monitors; the monitors' GPU when there is no other. None when there are no adapters.
+/// drives the monitors; the monitors' GPU when there is no other. The processor (Direct3D 12's
+/// WARP, llvmpipe) is no other GPU: a start after a failure that drew there would keep drawing on
+/// the processor instead of trying the next backend. None when there are no adapters.
 pub fn choose(adapters: &[AdapterInfo], monitors: Option<PciId>, preference: PowerPreference, other: bool) -> Option<usize> {
     let on_monitors = |a: &AdapterInfo| monitors.is_some_and(|(vendor, device)| device != 0 && a.vendor == vendor && a.device == device);
-    let others = adapters.iter().any(|a| !on_monitors(a));
+    let another_gpu = |a: &AdapterInfo| !on_monitors(a) && a.device_type != DeviceType::Cpu;
+    let others = adapters.iter().any(another_gpu);
     if !other && let Some(i) = adapters.iter().position(on_monitors) {
         return Some(i);
     }
@@ -306,7 +309,7 @@ pub fn choose(adapters: &[AdapterInfo], monitors: Option<PciId>, preference: Pow
         (DeviceType::VirtualGpu, _) => 3,
         (DeviceType::Cpu, _) => 4,
     };
-    adapters.iter().enumerate().filter(|(_, a)| !(other && others && on_monitors(a))).min_by_key(|(_, a)| rank(a)).map(|(i, _)| i)
+    adapters.iter().enumerate().filter(|(_, a)| !(other && others) || another_gpu(a)).min_by_key(|(_, a)| rank(a)).map(|(i, _)| i)
 }
 
 /// Draw on `monitors`, the GPU that drives the monitors ([`monitor_gpu`]), among the adapters that
