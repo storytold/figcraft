@@ -1,0 +1,200 @@
+//! Private sessions: the open file hosted from this app for people let in one by one, with no
+//! server in between (`collab.share {via: "private"}`). Each person gets an invite of their own
+//! that works once (`collab.invite`); whoever uses it waits, seeing nothing of the file, until the
+//! person hosting lets them in or turns them away (`collab.admit`, `collab.decline`). The
+//! transport holds them (`figcraft-collab-net`'s lobby): the engine keeps what the host decides on.
+//! There is no join code: a code has no room for the pin of the session's certificate, so a code's
+//! join isn't encrypted. Never give a private session one.
+
+use super::host::{access_param, start_host};
+use super::types::{Bind, NO_SESSION, SessionId, Share, Via, WayIn};
+use super::{Access, EngineError, Live, Result, Role, Serialize, Session, Status, Value, bad, get, json, unavailable};
+
+/// Someone waiting to be let into a private session this app hosts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Knock {
+    /// The request's number (`collab.admit`, `collab.decline`).
+    pub id: u32,
+    /// The name they gave: anyone may give any.
+    pub name: String,
+    pub address: String,
+    /// What their invite lets them do.
+    pub access: Access,
+    /// Their connection's code: theirs shows the same one only if they are who holds it.
+    pub code: Option<String>,
+    /// Their app shows them the code (one from before private sessions doesn't).
+    pub shows_code: bool,
+}
+
+/// An invite to a private session, for one person.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Invitation {
+    pub id: u32,
+    pub access: Access,
+    /// It carries the invite's secret.
+    pub way: WayIn,
+}
+
+/// Whether people on other networks can reach a private session this app hosts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Outside {
+    /// Not asked for: only who reaches this machine's own address.
+    #[default]
+    Off,
+    /// The router is being asked.
+    Asking,
+    /// The router lets people in at this address; invites name it.
+    Open(String),
+    Failed(String),
+}
+
+impl Outside {
+    fn json(&self) -> Value {
+        match self {
+            Self::Off => json!({"status": "off"}),
+            Self::Asking => json!({"status": "asking"}),
+            Self::Open(address) => json!({"status": "open", "address": address}),
+            Self::Failed(reason) => json!({"status": "failed", "reason": reason}),
+        }
+    }
+}
+
+/// A private session this app hosts, as the person hosting sees it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Private {
+    /// Who waits to be let in, in the order they came.
+    pub waiting: Vec<Knock>,
+    /// The invites nobody has used, oldest first.
+    pub invites: Vec<Invitation>,
+    pub outside: Outside,
+}
+
+impl Private {
+    /// What happened in the lobby: who waits now, and invites that let nobody in any more. The
+    /// name of someone who wasn't waiting before.
+    pub(super) fn update(&mut self, waiting: Vec<Knock>, closed: &[u32]) -> Option<String> {
+        let new = waiting.iter().find(|k| self.waiting.iter().all(|o| o.id != k.id)).map(|k| k.name.clone());
+        self.waiting = waiting;
+        self.invites.retain(|i| !closed.contains(&i.id));
+        new
+    }
+
+    /// As `collab.peers` gives it.
+    pub(super) fn json(&self) -> Value {
+        let invites = self.invites.iter().map(|i| json!({"id": i.id, "access": i.access.id(), "link": i.way.link, "url": i.way.url}));
+        json!({"waiting": self.waiting, "invites": invites.collect::<Vec<_>>(), "outside": self.outside.json()})
+    }
+}
+
+/// `collab.share {via: "private"}`: host the open file privately, with a first invite.
+pub(super) fn share(s: &mut Session, cmd: &str, p: &Value) -> Result<Value> {
+    let access = access_param(cmd, p)?.unwrap_or_default();
+    let id = start_host(s, cmd, p, Bind::Lan, super::host::Hosted::Private)?;
+    if let Some(live) = s.live.sessions.get_mut(&id) {
+        live.share = Some(Share { via: Via::Private, server: String::new(), access, links: None });
+        live.private = Some(Private::default());
+    }
+    // No session nobody can be invited to.
+    if let Err(e) = add_invite(s, cmd, id, access) {
+        s.live.end(id);
+        return Err(e);
+    }
+    Ok(s.live_summary())
+}
+
+/// Make an invite to private session `id`.
+fn add_invite(s: &mut Session, cmd: &str, id: SessionId, access: Access) -> Result<Invitation> {
+    let link = s.live.link.as_deref_mut().ok_or_else(|| unavailable(cmd))?;
+    let made = link.invite(id, access).map_err(EngineError::Other)?;
+    if let Some(p) = s.live.sessions.get_mut(&id).and_then(|l| l.private.as_mut()) {
+        p.invites.push(made.clone());
+    }
+    Ok(made)
+}
+
+/// The private session the open file is hosted in.
+fn hosted<'a>(s: &'a Session, cmd: &str) -> Result<(&'a Live, &'a Private)> {
+    let live = s.live();
+    let private = live.private.as_ref().filter(|_| live.status == Status::Live && live.role() == Some(Role::Host) && live.id != NO_SESSION);
+    private.map(|p| (live, p)).ok_or_else(|| bad(cmd, "the open file isn't in a private session this app hosts (collab.share {via: \"private\"})"))
+}
+
+/// `collab.invite`: one more invite to the open file's private session.
+pub(super) fn invite(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "collab.invite";
+    let access = access_param(CMD, p)?.unwrap_or_default();
+    let id = hosted(s, CMD)?.0.id;
+    let made = add_invite(s, CMD, id, access)?;
+    Ok(json!({"invite": made.id, "access": made.access.id(), "link": made.way.link, "url": made.way.url}))
+}
+
+/// `collab.outside`: let people on other networks reach the open file's private session, through
+/// the home router, or no longer.
+pub(super) fn outside(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "collab.outside";
+    let on = match get(p, "on") {
+        None => true,
+        Some(v) => v.as_bool().ok_or_else(|| bad(CMD, "`on` must be true or false"))?,
+    };
+    // It changes the router, outside the work automation roots confine.
+    if crate::file_access::current().is_some() {
+        return Err(EngineError::Disabled(CMD.into(), crate::file_access::NETWORK_REFUSED.into()));
+    }
+    let id = hosted(s, CMD)?.0.id;
+    let link = s.live.link.as_deref_mut().ok_or_else(|| unavailable(CMD))?;
+    link.outside(id, on).map_err(EngineError::Other)?;
+    set_outside(s, id, if on { Outside::Asking } else { Outside::Off });
+    Ok(s.live_summary())
+}
+
+/// What the router said about private session `id`.
+pub(super) fn outside_now(s: &mut Session, id: SessionId, r: std::result::Result<String, String>) {
+    // Turned off, or over, meanwhile: late news.
+    let Some(p) = s.live.sessions.get(&id).and_then(|l| l.private.as_ref()).filter(|p| p.outside != Outside::Off) else { return };
+    let first = p.outside == Outside::Asking;
+    s.message = Some(match &r {
+        Ok(_) if first => "People on other networks can join now: send them the new invite link".into(),
+        Ok(_) => "Your internet address changed: send a new invite link to people on other networks".into(),
+        Err(why) => format!("People on other networks can't join: {why}"),
+    });
+    set_outside(s, id, r.map_or_else(Outside::Failed, Outside::Open));
+}
+
+/// Private session `id` is reached as `outside` says: its unused invites name where.
+fn set_outside(s: &mut Session, id: SessionId, outside: Outside) {
+    let Some(p) = s.live.sessions.get_mut(&id).and_then(|l| l.private.as_mut()) else { return };
+    p.outside = outside;
+    let Some(link) = s.live.link.as_deref_mut() else { return };
+    for i in &mut p.invites {
+        if let Some(way) = link.readdress(id, &i.way.link) {
+            i.way = way;
+        }
+    }
+}
+
+pub(super) fn admit(s: &mut Session, p: &Value) -> Result<Value> {
+    answer(s, "collab.admit", p, true)
+}
+
+pub(super) fn decline(s: &mut Session, p: &Value) -> Result<Value> {
+    answer(s, "collab.decline", p, false)
+}
+
+/// Let in, or turn away, who waits as `request`.
+fn answer(s: &mut Session, cmd: &str, p: &Value, admit: bool) -> Result<Value> {
+    let request = get(p, "request").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
+    let request =
+        request.ok_or_else(|| bad(cmd, "`request` must be the number of someone waiting (collab.peers lists them under private.waiting)"))?;
+    let (live, private) = hosted(s, cmd)?;
+    let name = private.waiting.iter().find(|k| k.id == request).map(|k| k.name.clone());
+    let name = name.ok_or_else(|| bad(cmd, format!("nobody waits as request {request}")))?;
+    let id = live.id;
+    let link = s.live.link.as_deref_mut().ok_or_else(|| unavailable(cmd))?;
+    link.answer(id, request, admit).map_err(EngineError::Other)?;
+    // Answered once: they leave the list now, not when the transport says so.
+    if let Some(p) = s.live.sessions.get_mut(&id).and_then(|l| l.private.as_mut()) {
+        p.waiting.retain(|k| k.id != request);
+    }
+    Ok(json!({"request": request, "name": name, "admitted": admit}))
+}

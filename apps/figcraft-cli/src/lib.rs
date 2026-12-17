@@ -262,7 +262,7 @@ fn attach_token(addr: &str, app: &craft_control::auth::App) -> Option<String> {
 }
 
 /// The roots a headless MCP session is confined to: both kinds are required, and the servers in
-/// `allowed_servers` (ws:// or wss:// addresses without a query or key) are the only ones
+/// `allowed_servers` (ws:// or wss:// addresses, see [`allowed_servers`]) are the only ones
 /// `collab.join`, `collab.publish` and `collab.share` may reach.
 fn mcp_roots(roots: &RootArgs, allowed_servers: &[String]) -> CliResult<figcraft_engine::file_access::Roots> {
     if roots.automation_read_root.is_empty() || roots.automation_write_root.is_empty() {
@@ -272,7 +272,8 @@ fn mcp_roots(roots: &RootArgs, allowed_servers: &[String]) -> CliResult<figcraft
     Ok(roots.with_allowed_servers(self::allowed_servers(allowed_servers)?))
 }
 
-/// `--automation-allow-server`: ws:// or wss:// server URLs without a query or key.
+/// `--automation-allow-server`: ws:// or wss:// server URLs without a query or key, but for the
+/// `cert=` pin of a session an app hosts with its own certificate.
 fn allowed_servers(allowed_servers: &[String]) -> CliResult<Vec<String>> {
     allowed_servers
         .iter()
@@ -499,8 +500,14 @@ mod mcp_roots_tests {
         let allowed = mcp_roots(&roots, &[server]).unwrap();
         assert_eq!(allowed.allowed_servers(), ["wss://figcraft.example.com:443/"]);
 
-        let with_key = "wss://figcraft.example.com/?key=secret".to_string();
-        assert!(matches!(mcp_roots(&roots, &[with_key]), Err(CliError::Usage(message)) if !message.contains("secret")));
+        // A certificate's pin stays with its address; a key is refused beside it too.
+        let pin = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc";
+        let pinned = format!("wss://10.0.0.1:47900/?cert={pin}");
+        assert_eq!(mcp_roots(&roots, std::slice::from_ref(&pinned)).unwrap().allowed_servers(), [pinned.as_str()]);
+        for bad in ["wss://figcraft.example.com/?key=secret".to_string(), format!("{pinned}&key=secret"), "wss://figcraft.example.com/?".to_string()]
+        {
+            assert!(matches!(mcp_roots(&roots, &[bad]), Err(CliError::Usage(message)) if !message.contains("secret")));
+        }
         let _ = std::fs::remove_dir_all(path);
     }
 }

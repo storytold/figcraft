@@ -12,8 +12,8 @@ use egui::{Event, Key, Shape};
 use figcraft_engine::figcraft_collab::code::{self, Local};
 use figcraft_engine::figcraft_collab::message::ClientMsg;
 use figcraft_engine::live::{
-    Access, DEFAULT_SERVER, Event as LiveEvent, HostOptions, LiveLink, NetReply, NetRequest, Peer, Presence, PublishOptions, Published, Role,
-    SessionInfo, Shared as SharedLinks, SharedLink, Status, WayIn,
+    Access, DEFAULT_SERVER, Event as LiveEvent, HostOptions, Invitation, Knock, LiveLink, NetReply, NetRequest, Peer, Presence, PublishOptions,
+    Published, Role, SessionInfo, Shared as SharedLinks, SharedLink, Status, WayIn,
 };
 use serde_json::json;
 
@@ -26,6 +26,10 @@ struct Script {
     published: Vec<PublishOptions>,
     joined: Vec<String>,
     left: usize,
+    /// Who was let into a private session (`true`) or turned away.
+    answered: Vec<(u32, bool)>,
+    /// Asked to open a private session to other networks, or to close it.
+    outside: Vec<bool>,
     events: Vec<LiveEvent>,
     session: u64,
     copied: Vec<String>,
@@ -133,6 +137,18 @@ impl LiveLink for Link {
         let reply: NetReply = self.request(req);
         self.0.lock().unwrap().answers.push(LiveEvent::Net { job, reply: Box::new(reply) });
         true
+    }
+    fn invite(&mut self, _: u64, access: Access) -> Result<Invitation, String> {
+        let link = "figcraft://join?server=wss://192.168.1.20:47900/&cert=c&file=f&token=invite".to_string();
+        Ok(Invitation { id: 1, access, way: WayIn { url: String::new(), link } })
+    }
+    fn outside(&mut self, _: u64, open: bool) -> Result<(), String> {
+        self.0.lock().unwrap().outside.push(open);
+        Ok(())
+    }
+    fn answer(&mut self, _: u64, request: u32, admit: bool) -> Result<(), String> {
+        self.0.lock().unwrap().answered.push((request, admit));
+        Ok(())
     }
     fn leave(&mut self, _: u64) {
         self.0.lock().unwrap().left += 1;
@@ -704,4 +720,47 @@ fn an_open_popover_asks_for_no_frames() {
     assert!(h.goes_quiet(), "sharing, with the code showing");
     let (shapes, delay) = h.frame(vec![]);
     assert!(has_text(&shapes, "K7M-2QX-9TD") && delay >= Duration::from_secs(1));
+}
+
+/// A private session: an invite link and no code, and whoever waits shows on the canvas with the
+/// code to compare, also while the popover is closed, until they are answered.
+#[test]
+fn a_private_session_shows_who_waits_until_they_are_answered() {
+    let (mut h, script) = harness();
+    let shapes = open(&mut h);
+    let shapes = click(&mut h, &shapes, "Private");
+    let shapes = click(&mut h, &shapes, "Start sharing");
+    assert!(script.lock().unwrap().hosted.iter().all(|o| o.private));
+    assert!(has_text(&shapes, "Invite link (Can edit)") && has_text(&shapes, "Invite to view") && !has_text(&shapes, "Copy code"));
+    // Other networks: only when asked, and a router that refuses says why.
+    assert!(script.lock().unwrap().outside.is_empty());
+    let shapes = click(&mut h, &shapes, "Let people on other networks join");
+    assert!(script.lock().unwrap().outside == [true] && has_text(&shapes, "Asking your router…"));
+    script.lock().unwrap().events.push(LiveEvent::Outside(Err("UPnP is off".into())));
+    assert!(has_text(&h.frames(3), "Your router didn't open it: UPnP is off"));
+    let knock = |id, shows_code| Knock {
+        id,
+        name: "Hana".into(),
+        address: "10.0.0.7".into(),
+        access: Access::Edit,
+        code: Some("1234 5678".into()),
+        shows_code,
+    };
+    key(&mut h, Key::Escape);
+    h.frames(3);
+    script.lock().unwrap().events.push(LiveEvent::Lobby { waiting: vec![knock(1, true)], closed: vec![] });
+    let shapes = h.frames(3);
+    assert!(has_text(&shapes, "Hana asks to join") && has_text(&shapes, "Their code must be 1234 5678"));
+    click(&mut h, &shapes, "Let in");
+    assert_eq!(script.lock().unwrap().answered, [(1, true)]);
+    // An older app shows its person no code: the host isn't told to expect one.
+    script.lock().unwrap().events.push(LiveEvent::Lobby { waiting: vec![knock(2, false)], closed: vec![1] });
+    let shapes = h.frames(3);
+    assert!(
+        has_text(&shapes, "Their FigCraft is too old to show a code: make sure it is them another way.")
+            && !has_text(&shapes, "Their code must be 1234 5678")
+    );
+    click(&mut h, &shapes, "Turn away");
+    assert_eq!(script.lock().unwrap().answered.last(), Some(&(2, false)));
+    assert!(!has_text(&h.frames(3), "Hana asks to join"));
 }

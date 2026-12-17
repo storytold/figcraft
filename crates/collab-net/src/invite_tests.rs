@@ -239,4 +239,6 @@ fn an_allowed_server_allows_only_its_own_certificate() {
     assert!(!Endpoint::pinned("10.0.0.1:47900", [8; 32]).is_within(&allowed));
     let by_authority = Endpoint { cert: None, ..allowed.clone() };
     assert!(!allowed.is_within(&by_authority), "a pin bypasses the authorities the allowed server is checked with");
+    // What an allowlist keeps of it reads back as it was.
+    assert_eq!(Endpoint::parse(&allowed.address()), Ok((allowed, vec![])));
 }

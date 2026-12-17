@@ -8,8 +8,8 @@ use std::time::Duration;
 use figcraft_collab::code;
 use figcraft_collab::message::{Access, Admin, AdminReply, ClientMsg, LibraryReply, LibraryReq, PluginReply, PluginReq};
 use figcraft_engine::live::{
-    Bind, Event, HostInfo, HostOptions, HttpResponse, LiveLink, NO_SESSION, NetReply, NetRequest, PageInfo, Presence, PublishOptions, Published,
-    Resume, Role, SessionId, SessionInfo, Shared, WayIn, WebPage,
+    Bind, Event, HostInfo, HostOptions, HttpResponse, Invitation, LiveLink, NO_SESSION, NetReply, NetRequest, PageInfo, Presence, PublishOptions,
+    Published, Resume, Role, SessionId, SessionInfo, Shared, WayIn, WebPage,
 };
 
 use crate::guest::{Guest, GuestConfig, Publish, upload_file};
@@ -29,7 +29,7 @@ pub const DEFAULT_PORT: u16 = 47900;
 const CONNECT: Duration = Duration::from_secs(5);
 
 enum Active {
-    Host(Host),
+    Host(Box<Host>),
     Guest(Guest),
 }
 
@@ -154,6 +154,12 @@ pub(crate) fn reachable(addr: SocketAddr) -> SocketAddr {
     SocketAddr::new(ip, addr.port())
 }
 
+/// Where the invites of private session `h` send people: its address outside while the router lets
+/// people in, else its own.
+fn invite_server(h: &Host) -> Endpoint {
+    h.endpoint(h.outside_address().unwrap_or_else(|| reachable(h.addr())).to_string())
+}
+
 /// `server` is within one of the automation allowlist's servers (each without a query or key).
 fn allowed(server: &Endpoint, allowed_servers: &[String]) -> bool {
     allowed_servers.iter().any(|allowed| Endpoint::parse(allowed).is_ok_and(|(endpoint, query)| query.is_empty() && server.is_within(&endpoint)))
@@ -206,6 +212,7 @@ impl LiveLink for NetLink {
             // join code stays plain: a code has no room for the pin, and the code's joiners would
             // fail against TLS (and share the token with the link's).
             tls: !ip.is_loopback() && !o.short,
+            private: o.private,
         };
         let host = Host::start(cfg, inbox.clone()).map_err(|e| format!("can't listen on {ip}: {e}"))?;
         // Listening on every interface (`0.0.0.0`, `::`), the links name an address others reach.
@@ -217,6 +224,8 @@ impl LiveLink for NetLink {
         };
         let (view, comment) = (view_token.map(way_in), comment_token.map(way_in));
         let invite = Invite { server, file, token };
+        // A private session has no link of its own: each person gets an invite (`invite`).
+        let (link, url) = if o.private { (String::new(), String::new()) } else { (invite.link(), invite.url()) };
         let info = SessionInfo {
             role: Role::Host,
             me: host.me().client_id,
@@ -224,15 +233,15 @@ impl LiveLink for NetLink {
             color: host.me().color.clone(),
             file_name,
             pages,
-            link: invite.link(),
-            url: invite.url(),
+            link,
+            url,
             address: at,
             network: !ip.is_loopback(),
             access: Access::Edit,
             view,
             comment,
         };
-        self.started(session, Active::Host(host), inbox);
+        self.started(session, Active::Host(Box::new(host)), inbox);
         Ok(info)
     }
 
@@ -365,6 +374,30 @@ impl LiveLink for NetLink {
             Some(Active::Guest(_)) => Err("only the person hosting can remove people from this session".into()),
             None => Err("this session is over".into()),
         }
+    }
+
+    fn invite(&mut self, session: SessionId, access: Access) -> Result<Invitation, String> {
+        let Some(Active::Host(h)) = self.sessions.get(session) else { return Err("this app doesn't host this session".into()) };
+        let (id, token) = h.invite(access)?;
+        let invite = Invite { server: invite_server(h), file: h.file().to_string(), token };
+        Ok(Invitation { id, access, way: WayIn { link: invite.link(), url: invite.url() } })
+    }
+
+    fn outside(&mut self, session: SessionId, open: bool) -> Result<(), String> {
+        let Some(Active::Host(h)) = self.sessions.get_mut(session) else { return Err("this app doesn't host this session".into()) };
+        h.outside(open)
+    }
+
+    fn readdress(&mut self, session: SessionId, link: &str) -> Option<WayIn> {
+        let Some(Active::Host(h)) = self.sessions.get(session) else { return None };
+        let invite = Invite { server: invite_server(h), ..Invite::parse(link).ok()? };
+        Some(WayIn { link: invite.link(), url: invite.url() })
+    }
+
+    fn answer(&mut self, session: SessionId, request: u32, admit: bool) -> Result<(), String> {
+        let Some(Active::Host(h)) = self.sessions.get(session) else { return Err("this app doesn't host this session".into()) };
+        h.answer(request, admit);
+        Ok(())
     }
 
     fn leave(&mut self, session: SessionId) {
