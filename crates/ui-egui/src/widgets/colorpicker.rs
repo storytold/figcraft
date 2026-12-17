@@ -1575,12 +1575,19 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
                 }
             }
         }
-        // The colours used on this page or the recent ones, as the dropdown over them chooses.
-        let sources = [page_colors(app, ui), app.session.recent_colors.iter().take(14).copied().collect()];
+        // The colours used on this page, the recent ones or an enabled library's, as the dropdown
+        // over them chooses.
+        let mut sources = vec![
+            (tr("On this page").to_string(), page_colors(app, ui)),
+            (tr("Recent colors").to_string(), app.session.recent_colors.iter().take(14).copied().collect()),
+        ];
+        if let Ok(doc) = app.session.doc() {
+            sources.extend(library_colors(&crate::variable_ui::libraries(app, doc)));
+        }
         if let Some(chosen) = swatch_source(ui, &sources) {
             // Inset on both sides: `add_space` would only indent the first row of a wrap.
             inset(ui, |ui| {
-                for c in sources.get(chosen).into_iter().flatten() {
+                for c in sources.get(chosen).into_iter().flat_map(|(_, colors)| colors) {
                     if widgets::swatch(ui, &Paint::solid(*c), 14.0).on_hover_text(c.to_hex()).clicked() {
                         set_color(app, &target, &mut paint, *c, sel_stop_id, ui);
                     }
@@ -1634,30 +1641,51 @@ pub fn close(app: &mut FigApp) {
     clear_picker_ui(app);
 }
 
-/// The colours the swatches under the dropdown can show, in its order: the page's, the recent ones.
-const SWATCH_SOURCES: [&str; 2] = [tr_noop("On this page"), tr_noop("Recent colors")];
+/// Each enabled library's published paint styles that are one solid paint, under the library's
+/// name: the colour with the paint's opacity as its alpha. A swatch copies it in, unlinked, so the
+/// paint stays editable and keeps it when the style changes.
+fn library_colors(libs: &[Arc<figcraft_doc::PublishedLibrary>]) -> Vec<(String, Vec<Color>)> {
+    libs.iter()
+        .map(|l| {
+            let colors = l
+                .doc
+                .styles
+                .iter()
+                .filter(|s| l.manifest.style(&s.id).is_some_and(|x| x.published))
+                .filter_map(|s| match &s.kind {
+                    figcraft_doc::StyleKind::Paint { paints } => match paints.as_slice() {
+                        [p] => p.solid_color(),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect();
+            (l.manifest.name.clone(), colors)
+        })
+        .collect()
+}
 
-/// The dropdown over the picker's swatches: which of `sources` (as [`SWATCH_SOURCES`] names them)
-/// they show, kept while the app runs. A source without colours isn't offered, and the one chosen
-/// gives way to the first that has some; None, drawing nothing, when none has.
-fn swatch_source(ui: &mut Ui, sources: &[Vec<Color>; 2]) -> Option<usize> {
+/// The dropdown over the picker's swatches: which of `sources` (by name) they show, kept by name
+/// while the app runs. A source without colours isn't offered, and the one chosen gives way to the
+/// first that has some; None, drawing nothing, when none has.
+fn swatch_source(ui: &mut Ui, sources: &[(String, Vec<Color>)]) -> Option<usize> {
     let id = Id::unique("cp_swatch_source");
-    let offered: Vec<usize> = (0..sources.len()).filter(|i| sources.get(*i).is_some_and(|s| !s.is_empty())).collect();
-    let kept: usize = ui.data(|d| d.get_temp(id)).unwrap_or(0);
-    let chosen = if offered.contains(&kept) { kept } else { *offered.first()? };
+    let offered: Vec<usize> = (0..sources.len()).filter(|i| sources.get(*i).is_some_and(|(_, s)| !s.is_empty())).collect();
+    let name = |i: usize| sources.get(i).map_or("", |(n, _)| n.as_str());
+    let find = |kept: Option<String>| kept.and_then(|k| offered.iter().copied().find(|i| name(*i) == k));
+    let chosen = find(ui.data(|d| d.get_temp(id))).or_else(|| offered.first().copied())?;
     widgets::start_row(ui, 16.0, |ui| {
-        let resp = widgets::start_dropdown(ui, tr(SWATCH_SOURCES.get(chosen).copied().unwrap_or_default()), 112.0, None)
-            .on_hover_text(tr("Colors to pick from"));
+        let resp = widgets::start_dropdown(ui, name(chosen), 112.0, None).on_hover_text(tr("Colors to pick from"));
         crate::right::menu_popup(&resp).show(|ui| {
             for i in &offered {
-                if crate::right::menu_check(ui, *i == chosen, tr(SWATCH_SOURCES.get(*i).copied().unwrap_or_default()), "") {
-                    ui.data_mut(|d| d.insert_temp(id, *i));
+                if crate::right::menu_check(ui, *i == chosen, name(*i), "") {
+                    ui.data_mut(|d| d.insert_temp(id, name(*i).to_string()));
                     ui.close();
                 }
             }
         });
     });
-    Some(ui.data(|d| d.get_temp(id)).filter(|i| offered.contains(i)).unwrap_or(chosen))
+    Some(find(ui.data(|d| d.get_temp(id))).unwrap_or(chosen))
 }
 
 /// Swatches wrapped in rows inset 16 points from both sides of the picker, from its start edge
@@ -2263,6 +2291,66 @@ mod tests {
         let c = Color::from_hex("#445566").unwrap();
         write(&mut u.app, &target, &Paint::solid(c), false);
         assert_eq!(u.app.session.recent_colors, vec![c]);
+    }
+
+    /// A library named `name` publishing a paint style per entry of `paints` (all but the last),
+    /// the last one kept unpublished.
+    fn library(name: &str, paints: Vec<Vec<Paint>>) -> Arc<figcraft_doc::PublishedLibrary> {
+        let mut doc = figcraft_doc::Document::new(name);
+        let mut manifest = figcraft_doc::LibraryManifest { id: name.into(), name: name.into(), ..Default::default() };
+        let last = paints.len().saturating_sub(1);
+        for (i, paints) in paints.into_iter().enumerate() {
+            let id = format!("{name}-{i}");
+            doc.styles.push(figcraft_doc::Style {
+                id: id.clone(),
+                name: id.clone(),
+                description: String::new(),
+                kind: figcraft_doc::StyleKind::Paint { paints },
+                bound: Default::default(),
+            });
+            manifest.styles.push(figcraft_doc::LibraryStyle { id, kind: "paint".into(), published: i != last, ..Default::default() });
+        }
+        Arc::new(figcraft_doc::PublishedLibrary { manifest, doc: Arc::new(doc) })
+    }
+
+    #[test]
+    fn library_sources_offer_published_solid_paints_with_their_alpha() {
+        let red = Color::from_hex("#ff0000").unwrap();
+        let blue = Color::from_hex("#0d6efd80").unwrap();
+        let hidden = Color::from_hex("#00ff00").unwrap();
+        let grad = Paint::gradient(Gradient::default_for(GradientKind::Linear, red));
+        let libs = [
+            library("A", vec![vec![Paint::solid(red)], vec![Paint::solid(hidden)]]),
+            library("B", vec![vec![Paint::solid(blue)], vec![grad], vec![Paint::solid(red), Paint::solid(blue)], vec![Paint::solid(hidden)]]),
+        ];
+        let sources = library_colors(&libs);
+        assert_eq!(sources, vec![("A".to_string(), vec![red]), ("B".to_string(), vec![blue])]);
+    }
+
+    #[test]
+    fn a_library_swatch_sets_a_gradient_stop_to_its_exact_colour_unlinked() {
+        let mut s = Session::new();
+        let id = NodeId(s.execute("shape.rectangle", &json!({"width":40,"height":40})).unwrap()["id"].as_u64().unwrap());
+        let mut app = FigApp::new(s, Box::new(crate::NoServices));
+        let target = PickerTarget::Paint { fills: true, index: 0, ids: vec![id] };
+        write(&mut app, &target, &Paint::gradient(Gradient::default_for(GradientKind::Linear, Color::from_hex("#ff0000").unwrap())), false);
+        let tint = Color::from_hex("#0d6efd80").unwrap();
+        let libs = [
+            library("A", vec![vec![Paint::solid(Color::from_hex("#123456").unwrap())], vec![]]),
+            library("B", vec![vec![Paint::solid(tint)], vec![]]),
+        ];
+        let picked = library_colors(&libs)[1].1[0];
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.data_mut(|d| d.insert_temp(stop_id(), 1usize));
+            let mut paint = current_paint(&app, &target).unwrap();
+            set_color(&mut app, &target, &mut paint, picked, stop_id(), ui);
+        });
+        let node = app.session.doc().unwrap().node(id).unwrap().clone();
+        let PaintKind::Gradient(g) = &node.fills[0].kind else { panic!("still a gradient") };
+        assert_eq!(g.stops[1].color.to_rgba8(), tint.to_rgba8(), "the exact colour and alpha");
+        assert_ne!(g.stops[0].color.to_rgba8(), tint.to_rgba8(), "only the selected stop");
+        assert!(node.styles.fill.is_none(), "copied, not linked to the style");
     }
 }
 
