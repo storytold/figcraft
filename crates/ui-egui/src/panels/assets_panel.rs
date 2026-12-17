@@ -1,5 +1,5 @@
 //! The Assets tab: components as thumbnail tiles filed in folders (their page, the frames holding
-//! them, then the slashes in their names; a folder folds away), searched by name or description,
+//! them, then the slashes in their names; a folder folds away with its subfolders), searched by name or description,
 //! clicked to place or dragged onto the canvas to drop an instance into the frame or auto layout slot under the pointer
 //! (with Alt held, onto an instance to swap it), and styles (click to apply to the selection), for
 //! this file, for every enabled library and for the built-in ones (under a heading of their own),
@@ -33,6 +33,8 @@ use crate::widgets::{flip_rect, flip_x, rtl, start_align};
 
 const TILE_LABEL: f32 = 22.0;
 const TILE_GAP: f32 = 8.0;
+/// How far a subfolder's heading sits in from its folder's.
+const FOLDER_INDENT: f32 = 12.0;
 /// Re-check thumbnails at most this often (seconds) while the document changes.
 const THUMB_REFRESH: f64 = 0.4;
 /// Thumbnails kept (those out of view go first beyond this).
@@ -86,38 +88,81 @@ struct Tile {
 }
 
 impl Tile {
-    /// Asset `id` of `doc` with its folder (the folders joined), when search `q` finds it in its
+    /// Asset `id` of `doc` with its folders (outermost first), when search `q` finds it in its
     /// name or its description.
-    fn found(doc: &Document, id: NodeId, name: &str, set: bool, q: &str) -> Option<(String, Self)> {
+    fn found(doc: &Document, id: NodeId, name: &str, set: bool, q: &str) -> Option<(Vec<String>, Self)> {
         let (description, docs_url) = figcraft_engine::components::component_docs(doc, id);
         if !matches(name, q) && !matches(&description, q) {
             return None;
         }
         let (folders, label) = library::asset_folder(doc, id);
         let label = if label.is_empty() { name.to_string() } else { label };
-        Some((folders.join(" / "), Self { id, name: name.to_string(), label, set, hidden: library::hidden_name(name), description, docs_url }))
+        Some((folders, Self { id, name: name.to_string(), label, set, hidden: library::hidden_name(name), description, docs_url }))
     }
 }
 
-/// Tiles under one folder heading (an empty name: no heading).
+/// The tiles filed directly in one folder (an empty path: at the top, under no heading).
 #[derive(Clone)]
 struct Folder {
-    /// Remembers whether the folder is folded away.
-    key: String,
-    name: String,
+    /// The folder and the folders holding it, outermost first.
+    path: Vec<String>,
+    /// Per level of `path`, the key that remembers whether that folder is folded away.
+    keys: Vec<String>,
     tiles: Vec<Tile>,
 }
 
-/// `tiles` (with their folders) sorted and gathered by folder, for the source keyed `src`.
-fn foldered(src: &str, mut tiles: Vec<(String, Tile)>) -> Vec<Folder> {
+/// `tiles` (with their folders) sorted and gathered by folder, for the source keyed `src`; a
+/// folder's subfolders follow it.
+fn foldered(src: &str, mut tiles: Vec<(Vec<String>, Tile)>) -> Vec<Folder> {
+    let lower = |p: &Vec<String>| p.iter().map(|s| s.to_lowercase()).collect::<Vec<_>>();
     tiles.sort_by(|(fa, a), (fb, b)| {
-        fa.to_lowercase().cmp(&fb.to_lowercase()).then(a.label.to_lowercase().cmp(&b.label.to_lowercase())).then(a.id.cmp(&b.id))
+        lower(fa).cmp(&lower(fb)).then(fa.cmp(fb)).then(a.label.to_lowercase().cmp(&b.label.to_lowercase())).then(a.id.cmp(&b.id))
     });
     let mut out: Vec<Folder> = Vec::new();
-    for (folder, t) in tiles {
+    for (path, t) in tiles {
         match out.last_mut() {
-            Some(f) if f.name == folder => f.tiles.push(t),
-            _ => out.push(Folder { key: format!("{src}/{folder}"), name: folder, tiles: vec![t] }),
+            Some(f) if f.path == path => f.tiles.push(t),
+            _ => {
+                // A NUL never shows in a trimmed layer name, so the joined levels can't collide.
+                let keys = (1..=path.len()).map(|n| format!("{src}/{}", path[..n].join("\0"))).collect();
+                out.push(Folder { path, keys, tiles: vec![t] });
+            }
+        }
+    }
+    out
+}
+
+/// A row of the folder tree as drawn.
+enum Row<'a> {
+    /// A folder's heading, `depth` folders deep.
+    Heading {
+        key: &'a str,
+        name: &'a str,
+        depth: usize,
+        open: bool,
+    },
+    Tiles(&'a [Tile]),
+}
+
+/// The rows `list` shows as a tree, one level at a time: each folder's heading once, and what
+/// is inside a folder only while it and every folder holding it are `open`.
+fn tree_rows<'a>(list: &'a [Folder], open: impl Fn(&str) -> bool) -> Vec<Row<'a>> {
+    let mut out = Vec::new();
+    let mut prev: &[String] = &[];
+    for f in list {
+        // The levels the previous folder shares already have their headings.
+        let shared = prev.iter().zip(&f.path).take_while(|(a, b)| a == b).count();
+        prev = &f.path;
+        let mut shown = true;
+        for (depth, (name, key)) in f.path.iter().zip(&f.keys).enumerate() {
+            let o = open(key);
+            if shown && depth >= shared {
+                out.push(Row::Heading { key, name, depth, open: o });
+            }
+            shown &= o;
+        }
+        if shown {
+            out.push(Row::Tiles(&f.tiles));
         }
     }
     out
@@ -442,14 +487,17 @@ fn start_row<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     }
 }
 
-/// A library's (or, with `folder`, a folder's) title row with its open/closed chevron; returns
-/// whether it was clicked.
-fn fold_title(ui: &mut Ui, w: f32, name: &str, open: bool, folder: bool) -> bool {
+/// A library's (or, with the `depth` of a folder, that folder's) title row with its open/closed
+/// chevron; returns whether it was clicked.
+fn fold_title(ui: &mut Ui, w: f32, name: &str, open: bool, depth: Option<usize>) -> bool {
     let t = Tokens::get(ui.ctx());
+    let folder = depth.is_some();
     let (hr, resp) = ui.allocate_exact_size(vec2(w, if folder { 26.0 } else { 32.0 }), Sense::click());
-    // At the row's start: its right end when mirrored, with a closed chevron pointing left.
+    // At the row's start (its right end when mirrored, with a closed chevron pointing left),
+    // a subfolder in from the folder holding it.
     let rtl = rtl(ui);
-    let chevron = Rect::from_center_size(pos2(hr.min.x + PAD + 5.0, hr.center().y), vec2(12.0, 12.0));
+    let indent = depth.unwrap_or(0) as f32 * FOLDER_INDENT;
+    let chevron = Rect::from_center_size(pos2(hr.min.x + PAD + indent + 5.0, hr.center().y), vec2(12.0, 12.0));
     let name_x = chevron.max.x + 6.0;
     let chevron = flip_rect(rtl, hr, chevron);
     icons::paint(ui.painter(), chevron, crate::widgets::disclosure_icon(open, rtl), t.icon_secondary);
@@ -478,17 +526,15 @@ fn folders(
     wanted: &mut Vec<(Source, NodeId)>,
     act: &mut Option<Act>,
 ) {
-    for f in list {
-        if !f.name.is_empty() {
-            let open = searching || !collapsed.contains(&f.key);
-            if fold_title(ui, w, &f.name, open, true) {
-                *act = Some(Act::Toggle(f.key.clone()));
+    for row in tree_rows(list, |k| searching || !collapsed.contains(k)) {
+        match row {
+            Row::Heading { key, name, depth, open } => {
+                if fold_title(ui, w, name, open, Some(depth)) {
+                    *act = Some(Act::Toggle(key.to_string()));
+                }
             }
-            if !open {
-                continue;
-            }
+            Row::Tiles(list) => tiles(ui, w, src, list, thumbs, wanted, act),
         }
-        tiles(ui, w, src, &f.tiles, thumbs, wanted, act);
     }
 }
 
@@ -755,7 +801,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
                 title(ui, w, tr("Built-in libraries"));
             }
             let open = !q.is_empty() || !collapsed.contains(&sec.id);
-            if fold_title(ui, w, &sec.name, open, false) {
+            if fold_title(ui, w, &sec.name, open, None) {
                 act = Some(Act::Toggle(sec.id.clone()));
             }
             if !open {
@@ -1548,5 +1594,62 @@ mod tests {
 
         ok(&mut u.app.session, "node.set", json!({"id": local, "props": {"description": "Primary action"}}));
         assert_eq!(found(&u, "zorblax"), (vec![], vec!["Kit button".to_string()]), "only the local result goes");
+    }
+
+    /// The headings (indented by depth) and tile labels `list` shows with the folders keyed by
+    /// `closed` folded away.
+    fn shown(list: &[super::Folder], closed: &[&str]) -> Vec<String> {
+        let key = |path: &str| format!("/{}", path.replace('/', "\0"));
+        let closed: Vec<String> = closed.iter().copied().map(key).collect();
+        super::tree_rows(list, |k| !closed.iter().any(|c| c == k))
+            .into_iter()
+            .flat_map(|r| match r {
+                super::Row::Heading { name, depth, .. } => vec![format!("{}{name}", "  ".repeat(depth))],
+                super::Row::Tiles(t) => t.iter().map(|t| t.label.clone()).collect(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn folders_nest_and_fold_one_level_at_a_time() {
+        let tile = |n: u64, path: &str, label: &str| {
+            let path: Vec<String> = path.split('/').map(str::to_string).collect();
+            let name = label.to_string();
+            let t = super::Tile {
+                id: figcraft_doc::NodeId(n),
+                label: name.clone(),
+                name,
+                set: false,
+                hidden: false,
+                description: String::new(),
+                docs_url: String::new(),
+            };
+            (path, t)
+        };
+        let list = super::foldered(
+            "",
+            vec![
+                tile(1, "Page 2/Controls", "Button"),
+                tile(2, "Page 1/Icons/Small", "Arrow"),
+                tile(3, "Page 1/Icons/Large", "Star"),
+                tile(4, "Page 1/Icons/Small", "Check"),
+                tile(5, "Page 1/Icons", "Logo"),
+            ],
+        );
+        assert_eq!(
+            shown(&list, &[]),
+            ["Page 1", "  Icons", "Logo", "    Large", "Star", "    Small", "Arrow", "Check", "Page 2", "  Controls", "Button"],
+            "each folder heads its subfolders once"
+        );
+        assert_eq!(
+            shown(&list, &["Page 1/Icons"]),
+            ["Page 1", "  Icons", "Page 2", "  Controls", "Button"],
+            "folding Icons hides both its branches, and Controls stays"
+        );
+        assert_eq!(
+            shown(&list, &["Page 1/Icons/Large"]),
+            ["Page 1", "  Icons", "Logo", "    Large", "    Small", "Arrow", "Check", "Page 2", "  Controls", "Button"],
+            "Small opens while Large stays folded"
+        );
     }
 }
