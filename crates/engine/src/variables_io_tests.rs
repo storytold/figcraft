@@ -954,6 +954,36 @@ fn design_tokens_export_and_import_round_trip() {
     assert_eq!(dark["Theme"]["accent"]["$value"], "{Theme.color.primary}", "an alias in that mode is a reference");
 }
 
+// One mode exported by itself (`onlyMode`) holds that mode's values alone, nested by name, and
+// reads back as a collection of that one mode; the whole-collection export still lists every mode.
+#[test]
+fn design_tokens_export_one_mode_alone() {
+    let mut s = Session::new();
+    theme(&mut s);
+    let tokens = |s: &mut Session, p: Value| -> Value { serde_json::from_str(ex(s, "variable.export", p)["text"].as_str().unwrap()).unwrap() };
+    let dark = tokens(&mut s, json!({"format": "dtcg", "collections": ["Theme"], "mode": "Dark", "onlyMode": true}));
+    let modes = |f: &Value| f["Theme"]["$extensions"][figcraft_format::dtcg::EXTENSION]["modes"].clone();
+    assert_eq!(modes(&dark), json!(["Dark"]));
+    let text = dark.to_string();
+    assert!(!text.contains("Light"), "{text}");
+    let primary = &dark["Theme"]["color"]["primary"];
+    assert!(primary.get("$extensions").is_none(), "no other mode's values: {primary}");
+    assert_eq!(dark["Theme"]["radius"]["$value"]["value"], 6.5);
+
+    let whole = tokens(&mut s, json!({"format": "dtcg"}));
+    assert_eq!(modes(&whole), json!(["Light", "Dark"]), "the whole collection still lists every mode");
+    let in_mode = |m: &str| whole["Theme"]["color"]["primary"]["$extensions"][figcraft_format::dtcg::EXTENSION]["modes"][m].clone();
+    assert_eq!(primary["$value"], in_mode("Dark"), "a nested name keeps its groups and Dark's value");
+    assert_ne!(in_mode("Light"), in_mode("Dark"));
+
+    let mut t = Session::new();
+    ex(&mut t, "variable.import", json!({"variables": dark}));
+    let coll = t.doc().unwrap().variables.collection("Theme").unwrap().clone();
+    assert_eq!(coll.modes.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Dark"]);
+    let radius = t.doc().unwrap().variables.get("radius").unwrap().clone();
+    assert_eq!(radius.values.get(&coll.modes[0].id), Some(&VariableValue::Number(6.5)));
+}
+
 // A tokens file without our extensions fills the default mode of this file's collection of the
 // same name, instead of adding a mode.
 #[test]

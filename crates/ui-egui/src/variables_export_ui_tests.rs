@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use figcraft_engine::Session;
 use serde_json::{Value, json};
 
-use crate::variables_panel::export_dialog;
+use crate::variables_panel::{export_dialog, export_mode_dialog};
 use crate::{FigApp, NoServices, Services};
 
 pub(crate) type Downloads = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
@@ -86,6 +86,24 @@ fn an_export_that_leaves_something_out_says_what() {
     assert!(name.ends_with(".variables.cs"), "{name}");
     let said = toast(&app);
     assert!(said.contains(name.as_str()) && said.contains("Contrast"), "{said}");
+}
+
+#[test]
+fn a_mode_exports_alone_from_its_header() {
+    let (mut app, got) = browser(true);
+    let doc = app.session.doc().unwrap();
+    let coll = doc.variables.collection("Theme").unwrap().clone();
+    let dark = coll.modes.iter().find(|m| m.name == "Dark").unwrap().clone();
+    export_mode_dialog(&mut app, &coll, &dark);
+    let got = got.lock().unwrap();
+    let [(name, bytes)] = got.as_slice() else { panic!("one download, got {}", got.len()) };
+    assert!(name.contains("Dark") && name.ends_with(".tokens.json"), "{name}");
+    let tokens: Value = serde_json::from_slice(bytes).unwrap();
+    let whole = app.session.execute("variable.export", &json!({"format": "dtcg"})).unwrap()["text"].as_str().unwrap().to_string();
+    let whole: Value = serde_json::from_str(&whole).unwrap();
+    let primary = &whole["Theme"]["color"]["primary"]["$extensions"]["ai.storyteller.figcraft"]["modes"];
+    assert_eq!(tokens["Theme"]["color"]["primary"]["$value"], primary["Dark"], "{tokens}");
+    assert!(!tokens.to_string().contains("Light"), "{tokens}");
 }
 
 #[test]

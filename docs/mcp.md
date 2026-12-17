@@ -2491,7 +2491,9 @@ characters) or as DTCG design tokens
 (`format: "dtcg"`, format 2025.10: a group per collection, a token per variable nested by the `/`
 parts of its name, colours as `colorSpace`/`components` objects, numbers as px dimensions or plain
 numbers, aliases as `{group.token}`; strings, booleans, every mode's value and scopes under
-`$extensions.ai.storyteller.figcraft`; `mode` names the mode written as `$value`, else the default;
+`$extensions.ai.storyteller.figcraft`; `mode` names the mode written as `$value` (by id or name), else the default;
+`onlyMode: true` writes that mode alone, its values and no other mode's, as a mode column's
+Export mode as design tokens… does for its collection;
 `warnings` lists what was left out), and
 returns `{text}` (or writes `path` and returns `{path}`). The JSON format also carries a top-level `textStyles` array beside `meta`, a FigCraft extension (the REST `styles` metadata has no values): each entry is what `style.list {type: "text"}` returns (`name`, `style`, `paragraph`, and `bound` holding the ids `meta.variables` is keyed by, which it holds only for the variables of the exported local collections, so a file's own export with `collections` left out of it names variables its `meta` lacks, and an import keeps such a binding on the style it replaces; an entry's `style` keys are snake_case and its `bound` keys camelCase, `bound.fontSize` binding `style.font_size`); CSS, Tailwind and Dart are variables only. `variable.import {variables}` (an object,
 JSON text or a path to a regular file of at most 256 MiB;

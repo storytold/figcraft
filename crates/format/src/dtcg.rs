@@ -24,9 +24,10 @@ const MAX_WARNINGS: usize = 50;
 /// Pixels to a `rem`, as browsers default.
 const REM_PX: f64 = 16.0;
 
-/// `colls` of `vars` as a DTCG file. Each token's `$value` is its value in the mode named `mode`
+/// `colls` of `vars` as a DTCG file. Each token's `$value` is its value in the mode `mode` (id or name)
 /// (a collection without it, and every collection when `None`, in its default mode) and every
-/// mode's value is listed under `$extensions`. Colours are in `profile`, the file's colour profile.
+/// mode's value is listed under `$extensions`; with `only`, that mode alone is, so the file holds one
+/// mode's values (a mode exported by itself). Colours are in `profile`, the file's colour profile.
 /// `unitless`: a number variable written as a plain number rather than a px dimension (opacity,
 /// font weight). Colour calculations are written as the colour they show; the warnings name what
 /// was left out.
@@ -35,6 +36,7 @@ pub fn export(
     colls: &[&Collection],
     profile: ColorProfile,
     mode: Option<&str>,
+    only: bool,
     unitless: &dyn Fn(&Variable) -> bool,
 ) -> (Value, Vec<String>) {
     let flattener = vars.flattener();
@@ -42,14 +44,16 @@ pub fn export(
     let mut root = Map::new();
     let mut warnings = Vec::new();
     for c in colls {
-        let Some(shown) = mode.and_then(|m| c.modes.iter().find(|x| x.name == m)).or(c.modes.first()) else { continue };
+        let named = |m: &str| c.modes.iter().find(|x| x.id == m).or_else(|| c.modes.iter().find(|x| x.name == m));
+        let Some(shown) = mode.and_then(named).or(c.modes.first()) else { continue };
+        let modes: Vec<&Mode> = if only { vec![shown] } else { c.modes.iter().collect() };
         let key = segment(&c.name);
         if root.contains_key(&key) {
             warnings.push(format!("collection `{}` was left out: another collection writes the same group", c.name));
             continue;
         }
         let mut group = Map::new();
-        group.insert("$extensions".into(), json!({ EXTENSION: { "modes": c.modes.iter().map(|m| m.name.as_str()).collect::<Vec<_>>() } }));
+        group.insert("$extensions".into(), json!({ EXTENSION: { "modes": modes.iter().map(|m| m.name.as_str()).collect::<Vec<_>>() } }));
         for v in vars.variables.iter().filter(|v| v.collection == c.id) {
             if v.kind == VariableType::Easing {
                 warnings.push(format!("`{}` was left out: design tokens have no easing type", v.name));
@@ -85,8 +89,8 @@ pub fn export(
                 token.insert("$description".into(), json!(v.description));
             }
             let mut ext = Map::new();
-            if c.modes.len() > 1 {
-                let modes: Map<String, Value> = c.modes.iter().filter_map(|m| Some((m.name.clone(), value_in(m)?))).collect();
+            if modes.len() > 1 {
+                let modes: Map<String, Value> = modes.iter().filter_map(|m| Some((m.name.clone(), value_in(m)?))).collect();
                 ext.insert("modes".into(), Value::Object(modes));
             }
             if let Some(scopes) = &v.scopes {

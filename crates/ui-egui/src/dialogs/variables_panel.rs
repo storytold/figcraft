@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Weak};
 
 use egui::{Align2, Context, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
-use figcraft_doc::{Collection, Document, PublishedLibrary, Variable, VariableType, VariableValue, Variables, scopes_for};
+use figcraft_doc::{Collection, Document, Mode, PublishedLibrary, Variable, VariableType, VariableValue, Variables, scopes_for};
 use figcraft_engine::cmd::variables::{natural_cmp, tidy_name};
 use figcraft_engine::library;
 use serde_json::{Value, json};
@@ -480,8 +480,21 @@ pub(crate) fn export_dialog(app: &mut FigApp, format: &str) {
         _ => ("variables", format),
     };
     let name = app.session.doc().map(|d| format!("{}.{kind}.{ext}", d.name)).unwrap_or_else(|_| format!("{kind}.{ext}"));
+    save_export(app, name, ext, json!({"format": format}));
+}
+
+/// Export `mode` of `coll` by itself as design tokens: that mode's values alone, named after the
+/// collection and mode.
+pub(crate) fn export_mode_dialog(app: &mut FigApp, coll: &Collection, mode: &Mode) {
+    let name = format!("{} {}.tokens.json", coll.name, mode.name);
+    save_export(app, name, "json", json!({"format": "dtcg", "collections": [coll.id], "mode": mode.id, "onlyMode": true}));
+}
+
+/// Run `variable.export` with `params` into a file picked in a save dialog (`name` offered, of
+/// extension `ext`), or as the download `name` where the platform has no save dialogs.
+fn save_export(app: &mut FigApp, name: String, ext: &str, mut params: Value) {
     if app.services.downloads() {
-        let Some(r) = app.run("variable.export", json!({"format": format})) else { return };
+        let Some(r) = app.run("variable.export", params) else { return };
         let text = r["text"].as_str().unwrap_or_default();
         if app.services.download(&name, text.as_bytes()) {
             exported(app, &name, &r);
@@ -490,10 +503,9 @@ pub(crate) fn export_dialog(app: &mut FigApp, format: &str) {
         }
         return;
     }
-    let format = format.to_owned();
-    let ext = ext.to_owned();
-    app.pick_save(tr("Export variables"), &name, &[&ext], move |app, p| {
-        if let Some(r) = app.run("variable.export", json!({"format": format, "path": p.to_string_lossy()})) {
+    app.pick_save(tr("Export variables"), &name, &[ext], move |app, p| {
+        params["path"] = json!(p.to_string_lossy());
+        if let Some(r) = app.run("variable.export", params) {
             let file = p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
             exported(app, &file, &r);
         }
@@ -1589,7 +1601,7 @@ fn new_group(vars: &Variables, coll: &Collection, picked: &[&Variable]) -> Optio
     Some((group, steps))
 }
 
-/// Draw a collection's mode header row with rename, duplicate, reorder and delete actions
+/// Draw a collection's mode header row with rename, duplicate, reorder, delete and export actions
 /// and an add-mode button when the collection is editable and not extended.
 fn header_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st: &mut Editor, width: f32) {
     let t = Tokens::get(ui.ctx());
@@ -1650,6 +1662,11 @@ fn header_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
             }
             if coll.modes.len() > 1 && menu_item(ui, tr("Delete mode"), "") {
                 app.run("variable.removeMode", json!({"collection": coll.id, "mode": m.id}));
+                ui.close();
+            }
+            ui.separator();
+            if menu_item(ui, tr("Export mode as design tokens…"), "") {
+                export_mode_dialog(app, coll, m);
                 ui.close();
             }
         });
