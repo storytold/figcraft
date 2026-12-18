@@ -2092,7 +2092,7 @@ build has no file system, so there the commands that read library files return a
   page point, default the view's centre) copies the component, with the components and styles it
   uses, into the file as a read-only main component and places an instance; `library.import
   {library, component}` only copies it (then `instance.create`, `instance.swap`…);
-  `library.swapAt {library, component, x, y}` copies it and swaps the instance at that page point to
+  `library.swapAt {library, component, x, y, nested?}` copies it and swaps the instance at that page point to
   it (as `instance.swapAt`, below).
   `library.applyStyle {library, style, ids?, target?}` copies a style in (linked, read-only) and
   applies it. Instances of library components behave like any instance: overrides, properties,
@@ -2235,11 +2235,12 @@ most when it can't be reached).
   swapped on their own (an override of the instance they're in); a swapped nested instance keeps
   what its outer main overrode on matching layers as its own, so later edits of those in the main
   don't reach it.
-- `instance.swapAt {component, x, y}` swaps the instance at a page point: of the instances under
+- `instance.swapAt {component, x, y, nested?}` swaps the instance at a page point: of the instances under
   it (innermost first), the first showing a variant of the same component set, else the innermost
-  (never one inside the dropped component); only text layers keep their overrides. The Assets
-  panel does this when a component is dropped onto an instance with Alt (Option) held,
-  highlighting that instance while dragging.
+  (never one inside the dropped component); with `nested: true`, the innermost one. Only text
+  layers keep their overrides. The Assets panel does this when a component is dropped onto an
+  instance with Alt (Option) held, highlighting that instance while dragging; with Alt+Ctrl
+  (Option+Command) held, it targets the innermost (nested) instance.
 - Instance swap properties offer **preferred values**: `component.addProperty {type:
   "instanceSwap", default, preferred? [component or set ids]}` and `component.editProperty {name,
   preferred}`; `component.properties` lists them, and the Design panel's swap menus show them first.

@@ -413,7 +413,9 @@ pub(crate) fn swap_at(s: &mut Session, p: &Value) -> Result<Value> {
     let page = s.page()?;
     let doc = s.doc()?;
     let c = main_of(doc, c).ok_or_else(|| bad(cmd, "`component` must be a component or component set"))?;
-    let family = crate::drop::swap_family(doc, c);
+    // `nested`: the innermost instance, even when an enclosing one shows the same component set.
+    let nested = boolean(p, "nested").unwrap_or(false);
+    let family = crate::drop::swap_family(doc, c).filter(|_| !nested);
     let target = crate::drop::swap_target(doc, page, pt, family.as_deref(), Some(c))
         .ok_or_else(|| EngineError::Disabled(cmd.into(), "there is no instance at that point to swap".into()))?;
     keep_text_overrides(s.doc_mut()?, target);

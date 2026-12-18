@@ -967,10 +967,11 @@ fn apply_style(app: &mut FigApp, src: &Source, style: &str) {
 }
 
 /// Swap the instance at page point (`x`, `y`) to component `id` of `src`.
-fn swap_at(app: &mut FigApp, src: &Source, id: NodeId, x: f64, y: f64) {
+/// `nested`: the innermost instance there, not an enclosing one of the same component set.
+fn swap_at(app: &mut FigApp, src: &Source, id: NodeId, x: f64, y: f64, nested: bool) {
     let (cmd, params) = match src {
-        Source::Local => ("instance.swapAt", json!({"component": id, "x": x, "y": y})),
-        Source::Library(lib) => ("library.swapAt", json!({"library": lib, "component": id, "x": x, "y": y})),
+        Source::Local => ("instance.swapAt", json!({"component": id, "x": x, "y": y, "nested": nested})),
+        Source::Library(lib) => ("library.swapAt", json!({"library": lib, "component": id, "x": x, "y": y, "nested": nested})),
     };
     if !crate::menus::dev_mode_refuses(app, cmd) {
         app.run(cmd, params);
@@ -992,18 +993,24 @@ fn drag_family(doc: &Document, libs: &HashMap<String, Arc<Document>>, drag: &Ass
 }
 
 /// While a component is dragged: a ghost at the pointer and, over the canvas, the frame or auto
-/// layout slot it would drop into, or with Alt held the instance it would swap. Releasing over the
-/// canvas places the instance (or swaps that one).
+/// layout slot it would drop into, or with Alt held the instance it would swap (with Ctrl / Command
+/// too, the innermost one). Releasing over the canvas places the instance (or swaps that one).
 fn drag_feedback(app: &mut FigApp, ui: &mut Ui, doc: &Document, libs: &HashMap<String, Arc<Document>>, tex: Option<egui::TextureHandle>) {
     let Some(drag) = ui.data(|d| d.get_temp::<AssetDrag>(drag_id())) else { return };
-    let (pointer, released, alt) = ui.input(|i| (i.pointer.hover_pos(), i.pointer.any_released(), i.modifiers.alt));
+    let (pointer, released, mods) = ui.input(|i| (i.pointer.hover_pos(), i.pointer.any_released(), i.modifiers));
+    let nested = mods.alt && mods.command;
     let over_canvas = pointer.filter(|p| app.canvas.rect.contains(*p));
     let page = app.session.ds().map(|d| d.page).ok();
     let at = over_canvas.zip(page).map(|(p, page)| (app.to_page(p), page));
     // With Alt: the instance under the pointer (never one inside the dragged component itself).
-    let swap = at.filter(|_| alt).and_then(|(pt, page)| {
-        let own = matches!(drag.src, Source::Local).then_some(drag.component);
-        figcraft_engine::drop::swap_target(doc, page, pt, drag_family(doc, libs, &drag).as_deref(), own)
+    let swap = at.filter(|_| mods.alt).and_then(|(pt, page)| {
+        let own = match drag.src {
+            Source::Local if drag.set => Some(figcraft_engine::components::default_variant(doc, drag.component)?),
+            Source::Local => Some(drag.component),
+            Source::Library(_) => None,
+        };
+        let family = drag_family(doc, libs, &drag).filter(|_| !nested);
+        figcraft_engine::drop::swap_target(doc, page, pt, family.as_deref(), own)
     });
     let slot = at.filter(|_| swap.is_none()).map(|(pt, page)| (pt, figcraft_engine::drop::slot(doc, page, pt)));
     let ov = &mut app.session.tool.overlay;
@@ -1020,7 +1027,7 @@ fn drag_feedback(app: &mut FigApp, ui: &mut Ui, doc: &Document, libs: &HashMap<S
         ov.insert_line = None;
         ov.swap_target = None;
         match (swap, at, slot) {
-            (Some(_), Some((pt, _)), _) => swap_at(app, &drag.src, drag.component, pt.x, pt.y),
+            (Some(_), Some((pt, _)), _) => swap_at(app, &drag.src, drag.component, pt.x, pt.y, nested),
             (None, _, Some((pt, _))) => place(app, &drag.src, drag.component, pt.x, pt.y),
             _ => {}
         }
@@ -1866,6 +1873,50 @@ mod tests {
         consumer.libraries.load(path.to_str().unwrap()).unwrap();
         assert_eq!(found(&Ui::new(consumer), "tab isolation kit").1, ["Button"]);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn nested_set_drop_highlights_and_swaps_the_icon_inside_another_variant() {
+        use egui::{Event, Id, Modifiers, PointerButton};
+        use figcraft_doc::{NodeId, NodeKind};
+
+        let mut s = Session::new();
+        let create = |s: &mut Session, cmd, params| NodeId(ok(s, cmd, params)["id"].as_u64().unwrap());
+        let frame = |s: &mut Session, x| create(s, "frame.create", json!({"x": x, "y": 100, "width": 40, "height": 40}));
+        let frames = [100, 200, 300].map(|x| frame(&mut s, x));
+        let set = create(&mut s, "component.createSet", json!({"ids": frames}));
+        let [a, b, c]: [NodeId; 3] = s.doc().unwrap().node(set).unwrap().children[..].try_into().unwrap();
+        let icon_frame = frame(&mut s, 400);
+        let icon_main = create(&mut s, "component.create", json!({"ids": [icon_frame]}));
+        let instance = |s: &mut Session, main, parent| create(s, "instance.create", json!({"component": main, "parent": parent, "x": 0, "y": 0}));
+        let source_icon = instance(&mut s, icon_main, c);
+        let card = instance(&mut s, c, b);
+        let doc = s.doc().unwrap();
+        let icon = doc.node(card).unwrap().children.iter().copied().find(|id| doc.node(*id).unwrap().source == Some(source_icon)).unwrap();
+        let center = doc.world_bounds(icon).unwrap().center();
+
+        let mut u = Ui::new(s);
+        u.app.ui.left_tab = crate::LeftTab::Assets;
+        u.frame(vec![]);
+        let tile = u.ctx.read_response(Id::unique(("asset", super::Source::Local, set.0))).unwrap().rect.center();
+        let target = u.app.to_screen(center.x, center.y);
+        u.drag_to(tile, target);
+        let modifiers = Modifiers::ALT | Modifiers::COMMAND;
+        u.frame_with(vec![Event::PointerMoved(target)], modifiers);
+        assert_eq!(u.app.session.tool.overlay.swap_target, Some(icon));
+        u.frame_with(vec![Event::PointerButton { pos: target, button: PointerButton::Primary, pressed: false, modifiers }], modifiers);
+
+        let check = |s: &Session, expected| {
+            let doc = s.doc().unwrap();
+            for (id, parent, main) in [(card, b, c), (icon, card, expected), (source_icon, c, icon_main)] {
+                let n = doc.node(id).unwrap();
+                assert_eq!(n.parent, Some(parent));
+                assert!(matches!(n.kind, NodeKind::Instance { component, .. } if component == main));
+            }
+        };
+        check(&u.app.session, a);
+        u.app.session.undo().unwrap();
+        check(&u.app.session, icon_main);
     }
 
     #[test]
