@@ -1280,24 +1280,31 @@ pub(crate) fn action_fields(app: &mut FigApp, ui: &mut Ui, doc: &Document, page:
                         }
                     };
                     if let Some(done) = scrub {
-                        // Another action took the slot during the drag (a reorder or a replacement
-                        // made elsewhere): the drag ends there, as its own undo step before that
-                        // edit, and the rest of it leaves the newcomer alone.
-                        if let Some(held) = held_scrub(ui.ctx(), document, slot)
-                            && held
-                                .last
-                                .as_ref()
-                                .is_none_or(|(owner, _)| Some(owner) != crate::colorpicker::OverlayOwner::for_slot(app, slot).as_ref())
-                        {
-                            if let Some((_, after)) = held.last {
-                                split_scrub(app, after);
+                        if let Some(held) = held_scrub(ui.ctx(), document, slot) {
+                            let owner = crate::colorpicker::OverlayOwner::for_slot(app, slot);
+                            match held.last {
+                                Some((was, after)) if Some(&was) == owner.as_ref() => {
+                                    // Edits made elsewhere since its last write (a rename of
+                                    // another layer) are a step of their own, and the drag goes on.
+                                    if app.session.ds().is_ok_and(|d| !std::sync::Arc::ptr_eq(&d.doc, &after) && *d.doc != *after) {
+                                        split_scrub(app, after);
+                                    }
+                                }
+                                // Another action took the slot during the drag (a reorder or a
+                                // replacement made elsewhere): the drag ends there, as its own undo
+                                // step before that edit, and the rest of it leaves the newcomer alone.
+                                last => {
+                                    if let Some((_, after)) = last {
+                                        split_scrub(app, after);
+                                    }
+                                    if done {
+                                        ui.ctx().data_mut(|d| d.remove::<OvbgScrub>(ovbg_scrub_id()));
+                                    } else {
+                                        note_scrub(ui.ctx(), document, slot, None);
+                                    }
+                                    return;
+                                }
                             }
-                            if done {
-                                ui.ctx().data_mut(|d| d.remove::<OvbgScrub>(ovbg_scrub_id()));
-                            } else {
-                                note_scrub(ui.ctx(), document, slot, None);
-                            }
-                            return;
                         }
                         // A scrub shows on the overlay's backdrop as it moves and undoes as one step.
                         let _ = app.session.begin_interaction(OVBG_SCRUB);

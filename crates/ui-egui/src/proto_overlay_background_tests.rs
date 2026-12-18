@@ -634,6 +634,33 @@ fn a_reorder_during_a_held_scrub_leaves_the_newcomer_alone() {
     }
 }
 
+/// An edit of another layer made elsewhere during a held opacity scrub (a rename through the
+/// control channel) doesn't join the scrub's undo step: it undoes apart from the scrub.
+#[test]
+fn a_rename_elsewhere_during_a_held_scrub_undoes_apart_from_it() {
+    let (mut u, a, _, btn) = setup();
+    let steps = undo_steps(&u);
+    let name = |u: &Ui| u.app.session.doc().unwrap().node(a).unwrap().name.clone();
+    let before = name(&u);
+    let (from, scrubbed) = start_scrub(&mut u, btn);
+    u.app.run("node.set", json!({"ids": [a], "props": {"name": "Renamed"}})).unwrap();
+    for k in 6..=10 {
+        u.frame(vec![Event::PointerMoved(pos2(from.x + 8.0 * k as f32, from.y))]);
+    }
+    u.frame(vec![pointer(pos2(from.x + 80.0, from.y), false)]);
+    settle(&mut u);
+    let end = background(&u, btn).expect("a background").a;
+    assert!(end > scrubbed, "the drag went on after the rename: {scrubbed} then {end}");
+    assert!(u.app.session.ds().unwrap().interaction.is_none(), "the scrub was finished");
+    assert!(u.app.session.undo().unwrap());
+    assert_eq!((name(&u).as_str(), background(&u, btn).map(|c| c.a)), ("Renamed", Some(scrubbed)), "the rest of the drag undone first");
+    assert!(u.app.session.undo().unwrap());
+    assert_eq!((name(&u), background(&u, btn).map(|c| c.a)), (before, Some(scrubbed)), "then the rename, keeping the scrub");
+    assert!(u.app.session.undo().unwrap());
+    assert_eq!(background(&u, btn).map(|c| c.to_rgba8()), Some(dim().to_rgba8()), "then the scrub before it");
+    assert_eq!(undo_steps(&u), steps, "nothing else joined");
+}
+
 /// Delete during a drag of the picker's alpha finishes the drag first: the first undo brings the
 /// interaction back at the dragged opacity, the second restores the opacity it had.
 #[test]
