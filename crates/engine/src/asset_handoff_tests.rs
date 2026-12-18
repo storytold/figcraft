@@ -193,6 +193,71 @@ fn a_malformed_target_is_refused_rather_than_read_as_the_selection() {
     }
 }
 
+#[test]
+fn avif_source_survives_reopening() {
+    // A 4 x 4 blue square generated with FFmpeg's color source and libaom-av1.
+    let bytes = base64::engine::general_purpose::STANDARD.decode("AAAAIGZ0eXBhdmlmAAAAAGF2aWZtaWYxbWlhZk1BMUIAAAD5bWV0YQAAAAAAAAAvaGRscgAAAAAAAAAAcGljdAAAAAAAAAAAAAAAAFBpY3R1cmVIYW5kbGVyAAAAAA5waXRtAAAAAAABAAAAHmlsb2MAAAAARAAAAQABAAAAAQAAASEAAAAgAAAAKGlpbmYAAAAAAAEAAAAaaW5mZQIAAAAAAQAAYXYwMUNvbG9yAAAAAGppcHJwAAAAS2lwY28AAAAUaXNwZQAAAAAAAAAEAAAABAAAABBwaXhpAAAAAAMICAgAAAAMYXYxQ4EADAAAAAATY29scm5jbHgAAgACAAIAAAAAF2lwbWEAAAAAAAAAAQABBAECgwQAAAAobWRhdAoJAAAAAI+bXzAIMhMQAMAAAAKAAAAAsBNRPxROfLRg").unwrap();
+    let dir = folder("avif");
+    let mut s = session();
+    let id = place(&mut s, &bytes);
+    let saved = dir.join("photo.figcraft");
+    s.execute("file.save", &json!({"path": saved})).unwrap();
+    let mut s = Session::empty();
+    s.execute("file.open", &json!({"path": saved})).unwrap();
+    assert_eq!(crate::asset_handoff::original_ext(s.doc().unwrap(), figcraft_doc::NodeId(id), 0), Some("avif"));
+    let path = dir.join("photo.avif");
+    let reply = s.execute("file.exportImage", &json!({"id": id, "path": path})).unwrap();
+    assert_eq!(reply["format"], "avif");
+    assert_eq!((reply["width"].as_u64(), reply["height"].as_u64()), (Some(4), Some(4)));
+    assert!(reply.get("data").is_none());
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+}
+
+#[test]
+fn inspect_lists_and_exports_a_texts_shared_image_fill() {
+    let mut s = session();
+    let bytes = image_bytes(image::ImageFormat::Jpeg, 17);
+    let image = place(&mut s, &bytes);
+    let fills = s.doc().unwrap().get(figcraft_doc::NodeId(image)).unwrap().fills.clone();
+    let text = s.execute("text.create", &json!({"text": "word"})).unwrap()["id"].clone();
+    s.execute("text.style", &json!({"id": text, "start": 0, "end": 4, "textFills": fills})).unwrap();
+    let id = figcraft_doc::NodeId(text.as_u64().unwrap());
+    let doc = s.doc().unwrap();
+    let listed = crate::devinspect::assets(doc, &[id]);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].kind, crate::devinspect::AssetKind::Image);
+    assert_eq!(crate::asset_handoff::original_ext(doc, id, 0), Some("jpg"));
+    let path = folder("text-source").join("text.jpg");
+    s.execute("file.exportImage", &json!({"id": id, "index": 0, "path": path})).unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+    assert_eq!(export(&mut s, json!({"id": id}))["assets"][0]["format"], "jpg");
+
+    // The JPEG still paints the spans on either side of a solid character.
+    s.execute("text.style", &json!({"id": id, "start": 1, "end": 2, "textFills": [{"type": "solid", "color": "#ff0000"}]})).unwrap();
+    let doc = s.doc().unwrap();
+    let mixed = crate::devinspect::assets(doc, &[id]);
+    assert_eq!(mixed.len(), 1);
+    assert_eq!(mixed[0].exports, ["PNG 1x"]);
+    assert_eq!(crate::asset_handoff::original_ext(doc, id, 0), None);
+    let handed = export(&mut s, json!({"id": id}));
+    assert_eq!(assets(&handed).len(), 1);
+    let original = &assets(&handed)[0];
+    assert_eq!(original["hash"], figcraft_format::image_hash(&bytes));
+    assert_eq!(original["layers"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn original_export_requires_a_path_and_an_image() {
+    let mut s = session();
+    let dir = folder("invalid-original");
+    let id = place(&mut s, &image_bytes(image::ImageFormat::Png, 18));
+    for p in [json!({"ids": [id]}), json!({"ids": [id], "path": ""}), json!({"ids": [id], "path": 3})] {
+        assert!(s.execute("file.exportImage", &p).is_err(), "{p}");
+    }
+    let rect = s.execute("node.create", &json!({"type": "rectangle", "width": 10, "height": 10})).unwrap();
+    assert!(s.execute("file.exportImage", &json!({"ids": [rect["id"]], "path": dir.join("none.png")})).is_err(), "no image fill");
+}
+
 /// A rotation is reported as the renderer draws it: whole quarter turns, `rem_euclid(4)` of them.
 #[test]
 fn a_rotation_is_reported_as_it_is_drawn() {
