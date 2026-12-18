@@ -105,9 +105,7 @@ fn setting_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &Expo
         let size_w = e.format.is_raster().then_some(52.0);
         let suffix_w = (ui.available_width() - size_w.map_or(0.0, |w| w + gap) - format_w - button * 2.0 - gap * 3.0).max(32.0);
         if let Some(size_w) = size_w {
-            let presets: Vec<String> =
-                ExportSize::SCALES.iter().map(|value| ExportSize::Scale { value: *value }.label()).chain(["512w".into(), "512h".into()]).collect();
-            if let Some(s) = widgets::combo_field(ui, Id::unique(("export_size", i)), &e.size.label(), size_w, &presets)
+            if let Some(s) = widgets::combo_field(ui, Id::unique(("export_size", i)), &e.size.label(), size_w, &size_presets())
                 && ExportSize::parse(&s) != Some(e.size)
             {
                 app.run("export.update", json!({"ids": ids, "index": i, "size": s}));
@@ -165,6 +163,11 @@ fn setting_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &Expo
         active = true;
     }
     active
+}
+
+/// The sizes an export setting's size field offers: the scales, then a width and a height.
+pub(crate) fn size_presets() -> Vec<String> {
+    ExportSize::SCALES.iter().map(|value| ExportSize::Scale { value: *value }.label()).chain(["512w".into(), "512h".into()]).collect()
 }
 
 /// A JPG setting's quality: a field from 1 to 100 (`quality`, the setting's own made safe). A typed
@@ -486,6 +489,8 @@ pub(crate) fn wide_button(ui: &mut Ui, label: &str) -> bool {
     row(ui, 40.0, |ui| {
         let w = ui.available_width();
         let (r, resp) = ui.allocate_exact_size(vec2(w, FIELD_H), Sense::click());
+        // Named as written: a layer name's double space is not a shortcut.
+        crate::a11y::named_button(&resp, label);
         if resp.hovered() {
             ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
         }
@@ -554,7 +559,7 @@ pub(crate) fn export_files_if(app: &mut FigApp, mut params: Value, still: impl F
 
 /// What a `file.exportLayers` result `r` wrote. With a `layout`, the layers the engine's file
 /// limit left out come first; Android Vector Drawables say what they changed or left out.
-fn exported_toast(app: &mut FigApp, r: &Value, layout: bool) {
+pub(crate) fn exported_toast(app: &mut FigApp, r: &Value, layout: bool) {
     let files = r["files"].as_array().map_or(&[][..], Vec::as_slice);
     let left_out = if layout { r["skipped"].as_u64().unwrap_or(0) as usize } else { 0 };
     let changed = files.iter().any(|f| f["warnings"].as_array().is_some_and(|w| !w.is_empty()));
@@ -585,7 +590,7 @@ pub(crate) fn save_one_if(app: &mut FigApp, ids: &[NodeId], setting: &ExportSett
         if let Some(r) = app.run("file.export", params)
             && app.download(file, &r)
         {
-            app.toast(trf("Exported {name}", &[("name", &file)]));
+            app.toast(exported_one(&r, file));
         }
         return;
     }
@@ -596,13 +601,18 @@ pub(crate) fn save_one_if(app: &mut FigApp, ids: &[NodeId], setting: &ExportSett
         params["path"] = json!(p.to_string_lossy());
         if let Some(r) = app.run("file.export", params) {
             let name = p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-            // Android Vector Drawables say what they changed or left out.
-            app.toast(match r["warnings"].as_array().map_or(0, Vec::len) {
-                0 => trf("Exported {name}", &[("name", &name)]),
-                n => trn("Exported {name}; {n} kinds of content were changed or left out", n, &[("name", &name)]),
-            });
+            app.toast(exported_one(&r, &name));
         }
     });
+}
+
+/// What a `file.export` result `r` wrote as `name`: Android Vector Drawables say what they changed
+/// or left out.
+fn exported_one(r: &Value, name: &str) -> String {
+    match r["warnings"].as_array().map_or(0, Vec::len) {
+        0 => trf("Exported {name}", &[("name", &name)]),
+        n => trn("Exported {name}; {n} kinds of content were changed or left out", n, &[("name", &name)]),
+    }
 }
 
 /// The file name a one-off export of `ids` suggests: the first layer's name (or `fallback`) with

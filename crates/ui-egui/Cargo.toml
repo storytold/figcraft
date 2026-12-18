@@ -68,3 +68,6 @@ craft-automation = { workspace = true, features = ["agents", "ui"] }
 craft-control = { workspace = true }
 # Colour emoji (COLR, sbix, CBDT) in the UI from the system's emoji face; the web build has none.
 craft-ui = { workspace = true, features = ["color_fonts"] }
+# Inspect's folder exports publish each file with a rename that never replaces one already there
+# (`panels/right/inspect.rs`), also on file systems without hard links.
+tempfile = "3"

@@ -1213,7 +1213,6 @@ status = "draft — reviewed by a native speaker, awaiting a maintainer's approv
 "Next or previous control" = "შემდეგი ან წინა მართვის ელემენტი"
 "Next ready for dev" = "შემდეგი მზად დეველოპერისთვის"
 "Next size option" = "ზომის შემდეგი ვარიანტი"
-"No assets: no export settings, icons or images. Add export settings in the Design tab." = "რესურსები არ არის: არც ექსპორტის პარამეტრები, არც ხატულები, არც გამოსახულებები. ექსპორტის პარამეტრები დაამატეთ „დიზაინის“ ჩანართზე."
 "No boolean variables fit here." = "აქ არცერთი ლოგიკური ცვლადი არ ერგება."
 "No boolean variables yet. Create them in Local variables." = "ლოგიკური ცვლადები ჯერ არ არის. შექმენით ისინი ლოკალურ ცვლადებში."
 "No branches. A branch is a copy of the file to try changes in, then review and merge." = "განშტოებები არ არის. განშტოება ფაილის ასლია, რომელშიც ცვლილებებს ცდით, შემდეგ კი განიხილავთ და შერწყამთ."
