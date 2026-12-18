@@ -1640,7 +1640,10 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                 // A protected hard link (Linux) may deny the backup while a
                 // writable parent still allows replacing the entry: this
                 // write then replaces it without a recovery copy.
+                #[cfg(unix)]
                 let mut unbacked_replace = false;
+                #[cfg(not(unix))]
+                let unbacked_replace = false;
                 let backed_up: Option<PathBuf> = match parent_dir.metadata(file_name) {
                     Ok(old) if !old.is_dir() => {
                         // Capture BEFORE creating the backup: capturing by
@@ -1952,7 +1955,9 @@ fn verify_root_itself(dir: &cap_std::fs::Dir, root: &Path, asked: &Path) -> Resu
 /// handle (cap-primitives' `remove_file` builds the broken UNC path, see
 /// [`is_unc_root`]): on Windows the file is opened relative to the handle with
 /// `DELETE_ON_CLOSE` and deleted when that handle drops; the caller must have
-/// closed its own handle to the file first.
+/// closed its own handle to the file first. On Windows, if the file has the
+/// read-only attribute, it is cleared first because `DELETE_ON_CLOSE` is
+/// refused for read-only files (MS-FSA 2.1.5.1).
 #[cfg(not(target_arch = "wasm32"))]
 fn remove_anchored(parent: &cap_std::fs::Dir, name: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
@@ -1965,11 +1970,28 @@ fn remove_anchored(parent: &cap_std::fs::Dir, name: &Path) -> std::io::Result<()
         // closing deletes the link, never what it points at.
         const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
         const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        // Windows refuses DELETE_ON_CLOSE for read-only files (MS-FSA 2.1.5.1).
+        // Clear the read-only attribute first if present, then retry.
         let mut options = cap_std::fs::OpenOptions::new();
         options.read(true).custom_flags(FILE_FLAG_DELETE_ON_CLOSE | FILE_OPEN_REPARSE_POINT);
-        let file = parent.open_with(name, &options)?;
-        drop(file);
-        Ok(())
+        match parent.open_with(name, &options) {
+            Ok(file) => {
+                drop(file);
+                Ok(())
+            }
+            Err(e) if e.raw_os_error() == Some(5) => {
+                // ERROR_ACCESS_DENIED (5) — likely read-only. Clear the attribute and retry.
+                if let Ok(meta) = parent.metadata(name) {
+                    let mut perms = meta.permissions();
+                    perms.set_readonly(false);
+                    let _ = parent.set_permissions(name, perms);
+                }
+                let file = parent.open_with(name, &options)?;
+                drop(file);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
     #[cfg(not(windows))]
     {
