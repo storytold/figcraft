@@ -65,6 +65,35 @@ fn roundtrip_with_versions() {
 }
 
 #[test]
+fn publication_roundtrips_at_the_history_byte_limit() {
+    let doc = Document::new("Edited after publishing");
+    let published = Arc::new(Document::new("As published"));
+    let versions =
+        [Version::new("v1", "Before", "", 1, Arc::new(doc.clone())), Version::new("v2", "Published library", "Kit note", 2, published.clone())];
+    let saved = save_bytes_with_versions(&doc, None, &versions).unwrap();
+    let loaded = load_bytes_with_versions(&saved).unwrap();
+    let limit: u64 = loaded
+        .versions
+        .iter()
+        .map(|v| match &v.snapshot {
+            Snapshot::Stored(s) => s.compressed_len(),
+            Snapshot::Doc(_) => panic!("expected a stored snapshot"),
+        })
+        .sum();
+    let save = |limit, history: &[Version]| {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        version_store::write_archive_with_limit(&mut writer, &doc, None, history, &[], None, limit)?;
+        Ok::<_, FormatError>(writer.finish().map_err(io_err)?.into_inner())
+    };
+    for history in [versions.as_slice(), &loaded.versions] {
+        let reopened = load_bytes_with_versions(&save(limit, history).unwrap()).unwrap();
+        assert_eq!(reopened.versions[1].description, "Kit note");
+        assert_eq!(reopened.versions[1].document().unwrap(), published);
+        assert!(save(limit - 1, history).unwrap_err().to_string().contains("history exceeds"));
+    }
+}
+
+#[test]
 fn files_without_versions_load_unchanged() {
     let mut d = Document::new("Old");
     let (h, ..) = add_image(&mut d, png(3)).unwrap();

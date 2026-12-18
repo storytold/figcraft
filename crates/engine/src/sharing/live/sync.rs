@@ -193,7 +193,9 @@ impl Session {
     pub(super) fn live_deferred(&mut self, id: SessionId) {
         let Some(live) = self.live.sessions.get(&id).filter(|l| !l.deferred.is_empty() && l.syncing()) else { return };
         let Some(uid) = live.doc_uid else { return };
-        if self.docs.iter().find(|d| d.uid == uid).is_none_or(busy) {
+        // Rollback restores the saved branch list and history. Keep incoming events in order
+        // until that decision is final, so a peer's version cannot look locally deleted.
+        if self.holds_pending_publication(uid) || self.docs.iter().find(|d| d.uid == uid).is_none_or(busy) {
             return;
         }
         // Your own edits first: the client replays them over what others did.

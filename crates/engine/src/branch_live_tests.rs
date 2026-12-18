@@ -1187,16 +1187,28 @@ fn a_refused_publication_on_a_shared_branch_reaches_no_one() {
     let id = ok(room.s(0), "branch.create", json!({"name": "Kit"}))["id"].as_str().unwrap().to_string();
     ok(room.s(0), "component.create", json!({"ids": [r]}));
     room.settle();
+    ok(room.s(1), "branch.open", json!({"id": id}));
+    ok(room.s(0), "version.preview", json!({"index": 0}));
+    ok(room.s(1), "file.saveVersion", json!({"name": "Peer snapshot"}));
+    room.settle();
+    assert_eq!(branch_history(room.s(0), &id), ["Branch created"]);
     let note = json!({"description": "Kit note"});
     let batch = json!({"commands": [
+        {"command": "version.exitPreview"},
         {"command": "library.publish", "params": note},
         {"command": "collab.cursor", "params": {"x": 1, "y": 2}},
         {"command": "node.set", "params": {"id": 999_999_999, "props": {"name": "Nope"}}},
     ]});
-    assert!(room.s(0).execute("command.batch", &batch).is_err());
+    let error = room.s(0).execute("command.batch", &batch).unwrap_err();
+    assert!(matches!(error, crate::EngineError::NoNode(NodeId(999_999_999))) || error.to_string().contains("step 3"), "{error}");
+    ok(room.s(0), "version.exitPreview", json!({}));
     room.settle();
-    assert_eq!(branch_history(room.s(1), &id), ["Branch created"]);
+    let expected = ["Branch created", "Peer snapshot"];
+    assert_eq!(branch_history(room.s(0), &id), expected);
+    assert_eq!(branch_history(room.s(1), &id), expected);
+    let kept = room.server.state().unwrap();
+    assert_eq!(kept.branch_versions[0].versions.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), expected);
     ok(room.s(0), "library.publish", note);
     room.settle();
-    assert_eq!(branch_history(room.s(1), &id), ["Branch created", "Published library"]);
+    assert_eq!(branch_history(room.s(1), &id), ["Branch created", "Peer snapshot", "Published library"]);
 }
