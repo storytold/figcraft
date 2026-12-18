@@ -1271,3 +1271,72 @@ fn shared_folder_overwrite_of_an_unowned_destination_works_without_a_copy() {
     assert!(leftovers.is_empty(), "no staging or backup left behind: {leftovers:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The local admin-share spelling of `local` (`C:\...` → `\\localhost\C$\...`),
+/// or `None` when `local` is not on a drive letter.
+#[cfg(windows)]
+fn admin_share_spelling(local: &Path) -> Option<String> {
+    let shown = super::shown(&std::fs::canonicalize(local).ok()?);
+    let (drive, rest) = shown.split_once(r":\")?;
+    if drive.len() != 1 || !drive.as_bytes()[0].is_ascii_alphabetic() {
+        return None;
+    }
+    Some(format!(r"\\localhost\{}$\{rest}", drive.to_ascii_uppercase()))
+}
+
+/// Regression test for the separate UNC writer path (#3559 review): a
+/// confined export under a real UNC write root (the local admin share, e.g.
+/// `\\localhost\C$\...`) publishes a new file into an existing share folder,
+/// replaces an existing destination there, refuses a missing folder naming
+/// the first missing folder, and leaves neither staging nor backup files
+/// behind. Skipped where no local admin share is reachable.
+#[cfg(windows)]
+#[test]
+fn unc_root_export_publishes_into_existing_folders_and_refuses_a_missing_one() {
+    let local = std::env::temp_dir().join(format!("figcraft-unc-export-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(local.join("root/existing/deep")).unwrap();
+    std::fs::write(local.join("root/existing/old.txt"), b"old bytes").unwrap();
+    let Some(root_unc) = admin_share_spelling(&local.join("root")) else {
+        eprintln!("skipped: the temp folder is not on a drive letter, so there is no admin share to test through");
+        let _ = std::fs::remove_dir_all(&local);
+        return;
+    };
+    if !std::fs::metadata(&root_unc).is_ok_and(|m| m.is_dir()) {
+        eprintln!("skipped: the local admin share is not reachable at {root_unc}");
+        let _ = std::fs::remove_dir_all(&local);
+        return;
+    }
+    let roots = Arc::new(Roots::new(&[], std::slice::from_ref(&root_unc)).expect("the share folder is a write root"));
+    let new_dest = format!(r"{root_unc}\existing\new.txt");
+    let nested_dest = format!(r"{root_unc}\existing\deep\nested.txt");
+    let old_dest = format!(r"{root_unc}\existing\old.txt");
+    let missing_dest = format!(r"{root_unc}\missing\deeper\out.bin");
+    let first_missing = format!(r"{root_unc}\missing");
+    confined(Some(&roots), || {
+        super::write(&new_dest, b"bytes from the share path").expect("a new file in an existing share folder is published");
+        super::write(&nested_dest, b"nested bytes").expect("the anchored walk reaches an existing nested share folder");
+        super::write(&old_dest, b"replacement bytes").expect("an existing file in a share folder is replaced");
+        let refused = super::write(&missing_dest, b"x").expect_err("creating a missing folder on a share is refused").to_string();
+        assert!(refused.contains(&format!("the folder {first_missing} does not exist")), "the refusal names the first missing folder: {refused}");
+        assert!(refused.contains("network write root"), "the refusal says the root is a network root: {refused}");
+    });
+    assert_eq!(std::fs::read(local.join("root/existing/new.txt")).unwrap(), b"bytes from the share path");
+    assert_eq!(std::fs::read(local.join("root/existing/deep/nested.txt")).unwrap(), b"nested bytes");
+    assert_eq!(std::fs::read(local.join("root/existing/old.txt")).unwrap(), b"replacement bytes");
+    assert!(!local.join("root/missing").exists(), "a refused write creates no folder");
+    let mut leftovers = Vec::new();
+    let mut pending = vec![local.join("root")];
+    while let Some(folder) = pending.pop() {
+        for entry in std::fs::read_dir(&folder).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.path().is_dir() {
+                pending.push(entry.path());
+            } else if name.contains(".tmp-figcraft") || name.contains(".bak-figcraft") {
+                leftovers.push(name);
+            }
+        }
+    }
+    assert!(leftovers.is_empty(), "no staging or backup file is left behind: {leftovers:?}");
+    let _ = std::fs::remove_dir_all(&local);
+}

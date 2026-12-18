@@ -2268,6 +2268,13 @@ fn write_anchored_unc_existing(root: &Path, root_dir: &cap_std::fs::Dir, resolve
                     }
                     return Err(refused("the destination changed while it was being written"));
                 }
+                // Release the destination-identity handle the backup captured
+                // (opened FILE_READ_ATTRIBUTES): on a share an open handle to
+                // the destination makes the replacing pathname rename fail
+                // with access denied even though it allows delete sharing, so
+                // the overwrite would always be refused. Its last use was the
+                // pre-commit identity check just above.
+                drop(backed_dest);
                 unc_parent_gate(&parent_dir, &parent_path, &backed_up, &tmp)?;
                 let commit_result = if linked { Ok(()) } else { std::fs::rename(&staging_path, resolved) };
                 return match commit_result {
