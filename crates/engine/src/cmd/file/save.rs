@@ -235,10 +235,16 @@ fn wants_data(p: &Value) -> bool {
 /// Without a path the file comes back as base64 `data` for the caller to deliver (#969). Saved
 /// to another file, the document takes that file's name, as its tab does.
 fn save_to(s: &mut Session, path: Option<String>, overwrite: bool) -> Result<Value> {
+    // An export: it carries no publication or version history.
     if let Some(path) = path.as_deref().filter(|p| ext(p) == "fig") {
         return export_fig(s, &json!({"path": path}));
     }
     let i = crate::branches::file_tab(s);
+    // Written now, the file (or a copy of it) would keep a publication a later step of the batch
+    // can still refuse.
+    if s.docs.get(i).is_some_and(|d| s.holds_pending_publication(d.uid)) {
+        return Err(EngineError::Other("a library was published earlier in this batch: save this file after the batch".into()));
+    }
     let Some(path) = path else {
         // A download writes over no file.
         let ds = s.docs.get(i).ok_or(EngineError::NoDocument)?;

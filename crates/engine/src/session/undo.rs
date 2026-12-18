@@ -3,6 +3,10 @@ use super::{
     Value, cmd, components, figcraft_collab, json, normalize, textpreview,
 };
 
+/// The checks every edit goes through run on a batch's whole edit inside its group, so a refusal
+/// leaves the undo and redo history as it was (as `command.batch`, which runs them again after).
+const BATCH: &str = "command.batch";
+
 /// Why undo and redo of a live session's file are refused inside a batch.
 const LIVE_HISTORY_IN_GROUP: &str = "in a live session, undo and redo reach collaborators at once: run them on their own, not in a batch";
 
@@ -19,6 +23,24 @@ struct GroupDocCheckpoint {
     group_step: Option<usize>,
     /// A rolled-back `image.syncEdits` must leave its saves to be taken in again.
     image_edits: Vec<cmd::image::ImageEdit>,
+    /// The version shown in place of `doc` (and the document it set aside).
+    preview: Option<crate::VersionPreview>,
+}
+
+/// A tab's version history before a command added to it (a library publication's entry), kept
+/// until the outermost command ends: any command or group around the change that fails puts it
+/// back ([`Session::keep_versions`]).
+pub(crate) struct VersionRollback {
+    uid: u64,
+    state: crate::doc_state::VersionState,
+    /// The tab of the file the branches belong to (the main file's, for a branch tab): its
+    /// branches, designs and histories (a branch tab's sync and new branches change them), and
+    /// its unsaved-history flag.
+    file: u64,
+    branches: Vec<figcraft_format::Branch>,
+    changed: bool,
+    /// What the command published: no file holding it is written until the call ends.
+    published: Option<Arc<figcraft_doc::PublishedLibrary>>,
 }
 
 struct GroupCheckpoint {
@@ -347,6 +369,11 @@ impl Session {
         self.ui_requests.push(UiRequest { kind: kind.to_string(), data });
     }
 
+    /// The active tab as an edit starts, for [`Session::check_edit_of`].
+    fn edit_start(&self) -> Option<(Arc<Document>, Vec<NodeId>, NodeId, u64)> {
+        self.ds().ok().map(|d| (d.doc.clone(), d.selection.clone(), d.page, d.uid))
+    }
+
     /// Run several commands as one undo step. A param value `{"$step": n}` is replaced by the `id`
     /// in the result of the earlier step `n`, and `{"$ref": "name"}` by the `id` in the result of
     /// the earlier step whose `as` is `name`; either takes a `field`, a key or slash path (`ids/0`)
@@ -355,10 +382,12 @@ impl Session {
     /// except inside a nested `command.batch` step: its references are to its own steps.
     pub fn batch(&mut self, label: &str, steps: &[BatchStep]) -> Result<Vec<Value>> {
         let mut scope = BatchScope::new(steps)?;
+        let start = self.edit_start();
         let (reported, results) = self.grouped(label, |s| {
             for step in steps {
                 s.batch_step(&mut scope, &step.command, &step.params)?;
             }
+            s.check_edit_of(BATCH, &start)?;
             Ok((scope.reported(), scope.into_results()))
         })?;
         self.plugins.reported = Some(crate::plugins::Reported::Steps(reported));
@@ -368,6 +397,7 @@ impl Session {
     /// Run every step, rolling back failed steps and returning each outcome, still as one undo step.
     pub(crate) fn batch_continue(&mut self, label: &str, steps: &[BatchStep]) -> Result<Vec<Value>> {
         let mut scope = BatchScope::new(steps)?;
+        let start = self.edit_start();
         let (outcomes, reported) = self.grouped(label, |s| {
             let mut outcomes = Vec::with_capacity(steps.len());
             for (i, step) in steps.iter().enumerate() {
@@ -385,6 +415,7 @@ impl Session {
                 };
                 outcomes.push(outcome);
             }
+            s.check_edit_of(BATCH, &start)?;
             Ok((outcomes, scope.reported()))
         })?;
         self.plugins.reported = Some(crate::plugins::Reported::Outcomes(reported));
@@ -453,6 +484,7 @@ impl Session {
         let before = self.group_checkpoint(label.is_some());
         let stand_ins_mark = crate::fonts::stand_ins_mark(self);
         let recents = crate::board::sticker_recents_mark(self);
+        let versions_mark = self.version_rollback.len();
         // A panic in `f` ends the group like a failure, then goes on to the caller's guard (#1085);
         // the stand-in error only drives the rollback and is never returned.
         let (result, panic) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self))) {
@@ -467,6 +499,8 @@ impl Session {
 
         if result.is_err() {
             self.restore_group_checkpoint(before, label.is_none());
+            // After the tabs the group closed are back.
+            self.roll_back_versions(versions_mark);
         } else {
             let mut changed = Vec::new();
             let stand_ins = crate::fonts::changed_stand_ins(self);
@@ -499,6 +533,7 @@ impl Session {
             // A rollback can also drop tabs opened inside the group, so check every panel's owner.
             if self.at_outermost() {
                 self.plugins.prune_panels(&self.docs);
+                self.version_rollback.clear();
             }
             self.closed_in_group.clear();
             self.flush_pending_events();
@@ -511,6 +546,51 @@ impl Session {
             std::panic::resume_unwind(payload);
         }
         result
+    }
+
+    /// Keep the active tab's version history as it is, before a command adds a version to it for
+    /// the library it just published.
+    pub(crate) fn keep_versions(&mut self) -> Result<()> {
+        let ds = self.ds()?;
+        let main = ds.branch_of.as_ref().and_then(|(m, _)| self.docs.iter().find(|d| d.uid == *m));
+        let file = main.unwrap_or(ds);
+        let kept = VersionRollback {
+            uid: ds.uid,
+            state: ds.version_state(),
+            file: file.uid,
+            branches: file.branches.clone(),
+            changed: file.versions_changed,
+            published: ds.doc.published.clone(),
+        };
+        self.version_rollback.push(kept);
+        Ok(())
+    }
+
+    /// Whether the file in tab `uid` holds a publication of the current call that a refusal
+    /// around it can still take back, so it isn't written yet: the file published (or holds the
+    /// branch that did), or its design, a branch of it or a branch tab of it carries the library
+    /// (a copy of the file, a branch made from it).
+    pub(crate) fn holds_pending_publication(&self, uid: u64) -> bool {
+        let pending = |doc: &Document| {
+            doc.published.as_ref().is_some_and(|p| self.version_rollback.iter().any(|k| k.published.as_ref().is_some_and(|q| Arc::ptr_eq(p, q))))
+        };
+        let of_file = |d: &DocState| d.uid == uid || d.branch_of.as_ref().is_some_and(|(m, _)| *m == uid);
+        self.version_rollback.iter().any(|k| k.uid == uid || k.file == uid)
+            || self.docs.iter().any(|d| of_file(d) && pending(d.document_itself()))
+            || self.docs.iter().find(|d| d.uid == uid).is_some_and(|d| d.branches.iter().any(|b| pending(&b.head)))
+    }
+
+    /// Put back the version histories kept since `mark`, newest first (a command or group failed).
+    pub(crate) fn roll_back_versions(&mut self, mark: usize) {
+        while self.version_rollback.len() > mark {
+            let Some(kept) = self.version_rollback.pop() else { break };
+            if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == kept.uid) {
+                ds.restore_version_state(kept.state);
+            }
+            if let Some(f) = self.docs.iter_mut().find(|d| d.uid == kept.file) {
+                (f.branches, f.versions_changed) = (kept.branches, kept.changed);
+            }
+        }
     }
 
     /// `own_step`: the group becomes an undo step of its own (it has a label), so its edits don't
@@ -531,6 +611,7 @@ impl Session {
                 limit: ds.history.limit,
                 group_step: ds.history.group_step,
                 image_edits: ds.image_edits.clone(),
+                preview: ds.preview.clone(),
             })
             .collect();
         let before = GroupCheckpoint {
@@ -582,6 +663,7 @@ impl Session {
                 ds.history.limit = saved.limit;
                 ds.history.group_step = saved.group_step;
                 ds.image_edits = saved.image_edits;
+                ds.preview = saved.preview;
                 cmd::image::forget_own_writes(ds);
             }
         }

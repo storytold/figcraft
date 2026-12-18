@@ -621,7 +621,8 @@ fn library_survives_saving_with_versions() {
     // Reopened: both the version history and the library are there.
     let mut back = Session::empty();
     ex(&mut back, "file.open", json!({"path": path}));
-    assert_eq!(ex(&mut back, "version.list", json!({})).as_array().map(Vec::len), Some(1));
+    // The publication's own entry and the version saved after it.
+    assert_eq!(ex(&mut back, "version.list", json!({})).as_array().map(Vec::len), Some(2));
     assert_eq!(back.doc().unwrap().published.as_ref().map(|p| p.manifest.id.clone()), r["id"].as_str().map(str::to_string));
     // Restoring a version keeps what the file published; saved again, other files can use it.
     ex(&mut back, "version.restore", json!({"index": 0}));
@@ -632,6 +633,174 @@ fn library_survives_saving_with_versions() {
     assert_eq!(added["id"], r["id"]);
     ex(&mut user, "library.place", json!({"library": added["id"], "component": "Card", "x": 0, "y": 0}));
     healthy(&user);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn publishing_records_one_history_entry_with_its_note() {
+    let d = dir("publish-history");
+    let path = path_str(&d.join("kit.figcraft"));
+    let mut s = Session::new();
+    let k = kit(&mut s);
+    let note = "Buttons get a brand fill";
+    let r = ex(&mut s, "library.publish", json!({"description": note}));
+    assert_eq!(r["historyVersion"]["description"], note, "{r}");
+    // A refused publication (nothing changed) adds nothing.
+    assert!(s.execute("library.publish", &json!({"description": note})).is_err());
+    // Edits after publishing don't reach the recorded entry.
+    ex(&mut s, "node.set", json!({"id": k.button, "props": {"fill": "#ff0000"}}));
+    ex(&mut s, "file.saveAs", json!({"path": path}));
+    let mut back = Session::empty();
+    ex(&mut back, "file.open", json!({"path": path}));
+    let list = ex(&mut back, "version.list", json!({}));
+    let entries = list.as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{list}");
+    assert_eq!(entries[0]["description"], note);
+    assert_ne!(fill(&back, k.button), "0000FF", "the file has the later edit");
+    ex(&mut back, "version.preview", json!({"id": entries[0]["id"]}));
+    assert_eq!(fill(&back, k.button), "0000FF", "the entry shows the component as published");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A publication refused at any point leaves the library, the history, the version shown, the
+/// undo and redo steps and the unsaved state as they were, and nothing on disk: from a version
+/// shown, in a batch a later step aborts or that is refused as a whole, when normalising fails,
+/// with a history full of named versions.
+#[test]
+fn a_refused_publication_changes_neither_library_nor_history() {
+    let state = |s: &Session| {
+        let ds = s.ds().unwrap();
+        let versions = ds.versions.iter().map(|v| v.id.clone()).collect::<Vec<_>>();
+        let flags = (ds.document_itself().published.is_some(), ds.is_dirty(), ds.preview.is_some(), ds.changed_since_checkpoint());
+        (versions, flags, s.undo_depth())
+    };
+    let note = json!({"description": "Refused note"});
+    let invalid = json!({"command": "node.set", "params": {"id": 999_999_999, "props": {"name": "Nope"}}});
+    // A version shown is read-only, also to a repeated publication.
+    let mut s = Session::new();
+    let k = kit(&mut s);
+    ex(&mut s, "file.saveVersion", json!({"name": "Mine"}));
+    ex(&mut s, "version.preview", json!({"index": 0}));
+    let before = state(&s);
+    assert!(s.execute("library.publish", &note).is_err());
+    assert_eq!(state(&s), before);
+    ex(&mut s, "version.exitPreview", json!({}));
+    ex(&mut s, "node.set", json!({"id": k.button, "props": {"fill": "#ff0000"}}));
+    ex(&mut s, "library.publish", note.clone());
+    ex(&mut s, "version.preview", json!({"index": 0}));
+    let before = state(&s);
+    assert!(s.execute("edit.repeat", &json!({})).is_err());
+    assert_eq!(state(&s), before);
+    // A batch that leaves the version shown, publishes again and fails shows that version again,
+    // with the design worked on behind it.
+    let again = json!({"command": "library.publish", "params": {"description": "Another note"}});
+    let exit = json!({"command": "version.exitPreview", "params": {}});
+    assert!(s.execute("command.batch", &json!({"commands": [exit, again, invalid]})).is_err());
+    assert_eq!(state(&s), before);
+    ex(&mut s, "version.exitPreview", json!({}));
+    assert_eq!(fill(&s, k.button), "FF0000");
+    // A batch whose second publication is refused (nothing changed) takes the first back too; an
+    // edit taken back before stays to be redone.
+    let mut s = Session::new();
+    let k = kit(&mut s);
+    ex(&mut s, "node.set", json!({"id": k.card, "props": {"name": "Edited"}}));
+    s.undo().unwrap();
+    let before = state(&s);
+    let step = json!({"command": "library.publish", "params": note});
+    assert!(s.execute("command.batch", &json!({"commands": [step, step]})).is_err());
+    assert_eq!(state(&s), before);
+    // A batch that shows the new entry, then fails on an edit (a version shown is read-only),
+    // leaves the file itself shown, without the publication.
+    let preview = json!({"command": "version.preview", "params": {"index": 0}});
+    let edit = json!({"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 10, "height": 10}});
+    assert!(s.execute("command.batch", &json!({"commands": [step, preview, edit]})).is_err());
+    assert_eq!(state(&s), before);
+    // Its steps succeed, but the batch is refused: it leaves a version shown in place of an edit.
+    assert!(s.execute("command.batch", &json!({"commands": [step, preview]})).is_err());
+    assert_eq!(state(&s), before);
+    // Normalising the publication fails: the history goes back with the library.
+    crate::derived::PANIC.with(|p| p.set(true));
+    let r = s.execute("library.publish", &note);
+    crate::derived::PANIC.with(|p| p.set(false));
+    assert!(matches!(r, Err(EngineError::Internal { .. })), "{r:?}");
+    assert_eq!(state(&s), before);
+    // No file is written, a copy of it neither, while a later step can still refuse the publication.
+    let d = dir("publish-batch-save");
+    let path = d.join("kit.figcraft");
+    let save = json!({"command": "file.saveAs", "params": {"path": path_str(&path)}});
+    assert!(s.execute("command.batch", &json!({"commands": [step, save, invalid]})).is_err());
+    assert_eq!(state(&s), before);
+    let duplicate = json!({"command": "file.duplicate", "params": {}});
+    assert!(s.execute("command.batch", &json!({"commands": [step, duplicate, save, invalid]})).is_err());
+    assert_eq!(s.docs.len(), 1);
+    assert_eq!(state(&s), before);
+    assert!(!path.exists());
+    // No branch is made from a publication still pending (a live session would share it at once).
+    let branches = ex(&mut s, "branch.list", json!({}));
+    let branch = json!({"command": "branch.create", "params": {"name": "Explore"}});
+    let e = s.execute("command.batch", &json!({"commands": [step, branch, invalid]})).unwrap_err();
+    assert!(e.to_string().contains("change branches after the batch"), "{e}");
+    assert_eq!(ex(&mut s, "branch.list", json!({})), branches);
+    assert_eq!(state(&s), before);
+    // Another file, which holds nothing of the publication, saves.
+    let mut t = Session::new();
+    kit(&mut t);
+    ex(&mut t, "file.new", json!({"name": "Other"}));
+    ex(&mut t, "doc.switch", json!({"index": 0}));
+    let other = json!({"command": "doc.switch", "params": {"index": 1}});
+    ex(&mut t, "command.batch", json!({"commands": [step, other, save]}));
+    assert!(path.exists());
+    // An export carries no publication: it goes through.
+    let fig = d.join("kit.fig");
+    let export = json!({"command": "file.saveAs", "params": {"path": path_str(&fig)}});
+    let mut t = Session::new();
+    kit(&mut t);
+    ex(&mut t, "command.batch", json!({"commands": [step, export]}));
+    assert!(fig.exists() && t.ds().unwrap().versions.len() == 1);
+    let _ = std::fs::remove_dir_all(&d);
+    s.redo().unwrap();
+    assert_eq!(node(&s, k.card).name, "Edited");
+    // No room for the entry: no publication either.
+    let mut s = Session::new();
+    kit(&mut s);
+    for _ in 0..figcraft_format::MAX_VERSIONS {
+        ex(&mut s, "file.saveVersion", json!({}));
+    }
+    let before = state(&s);
+    let e = s.execute("library.publish", &note).unwrap_err();
+    assert!(e.to_string().contains("full"), "{e}");
+    assert_eq!(state(&s), before);
+}
+
+/// On a branch, a refused batch of publications leaves the branch's history and design in the
+/// main file as they were too (the next step copies the branch tab's there): saved, it has none.
+#[test]
+fn a_refused_publication_on_a_branch_leaves_the_branch_history() {
+    let d = dir("publish-branch");
+    let path = path_str(&d.join("kit.figcraft"));
+    let mut s = Session::new();
+    kit(&mut s);
+    let id = ex(&mut s, "branch.create", json!({"name": "Explore"}))["id"].clone();
+    let names = |s: &mut Session| ex(s, "version.list", json!({})).as_array().unwrap().iter().map(|v| v["name"].clone()).collect::<Vec<_>>();
+    let before = names(&mut s);
+    let step = json!({"command": "library.publish", "params": {"description": "Branch note"}});
+    assert!(s.execute("command.batch", &json!({"commands": [step, step]})).is_err());
+    assert_eq!(names(&mut s), before);
+    ex(&mut s, "doc.switch", json!({"index": 0}));
+    ex(&mut s, "file.saveAs", json!({"path": path}));
+    let mut back = Session::empty();
+    ex(&mut back, "file.open", json!({"path": path}));
+    ex(&mut back, "branch.open", json!({"id": id}));
+    assert_eq!(names(&mut back), before);
+    // A refused batch that opened the branch leaves its design without the publication too: the
+    // branch publishes for the first time afterwards.
+    ex(&mut s, "file.close", json!({"index": 1}));
+    let open = json!({"command": "branch.open", "params": {"id": id}});
+    let invalid = json!({"command": "node.set", "params": {"id": 999_999_999, "props": {"name": "Nope"}}});
+    assert!(s.execute("command.batch", &json!({"commands": [open, step, invalid]})).is_err());
+    ex(&mut s, "branch.open", json!({"id": id}));
+    assert_eq!(names(&mut s), before);
+    assert_eq!(ex(&mut s, "library.publish", json!({"description": "Branch note"}))["version"], 1);
     let _ = std::fs::remove_dir_all(&d);
 }
 
