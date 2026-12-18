@@ -796,7 +796,8 @@ pub fn status(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
         row(ui, 32.0, |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             if !focused
-                && widgets::button(ui, tr("Focus view"), false, !previewing)
+                && ui
+                    .add_enabled(!previewing, |ui: &mut Ui| widgets::button(ui, tr("Focus view"), false, true))
                     .on_hover_text(tr("Show only this on the canvas"))
                     .on_disabled_hover_text(tr("Go back to the current version to use focus view"))
                     .clicked()
