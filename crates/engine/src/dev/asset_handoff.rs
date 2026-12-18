@@ -40,19 +40,6 @@ struct File {
     adjustments: Vec<Value>,
 }
 
-/// The extension encoded image `bytes` go by, from their signature.
-fn image_kind(b: &[u8]) -> Option<&'static str> {
-    match b {
-        [0x89, b'P', b'N', b'G', ..] => Some("png"),
-        [0xFF, 0xD8, ..] => Some("jpg"),
-        [b'G', b'I', b'F', ..] => Some("gif"),
-        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some("webp"),
-        [b'I', b'I', 42, 0, ..] | [b'M', b'M', 0, 42, ..] => Some("tiff"),
-        [b'B', b'M', ..] => Some("bmp"),
-        _ => None,
-    }
-}
-
 /// What paint `p` of a layer changes about its image, beyond the original's bytes.
 fn adjustments(p: &Paint) -> Option<Value> {
     let PaintKind::Image(i) = &p.kind else { return None };
@@ -100,9 +87,17 @@ pub(crate) struct HandedImage<'a> {
 pub(crate) fn image_file<'a>(doc: &'a Document, key: &str) -> std::result::Result<HandedImage<'a>, &'static str> {
     let data = doc.images.get(key).ok_or("the file doesn't hold this image")?;
     let bytes = data.bytes().filter(|b| !b.is_empty()).ok_or("the file doesn't hold this image")?;
-    let ext = image_kind(&bytes).ok_or("not an image format a project can use as it is")?;
+    let ext = figcraft_format::image_extension(&bytes).ok_or("not an image format a project can use as it is")?;
     let hash = figcraft_format::image_hash(&bytes);
     Ok(HandedImage { data, bytes, hash, ext })
+}
+
+/// The extension of the original file behind fill `index` of layer `id` (its fills as shown: a
+/// text's characters'), when that fill is an image the file holds in a format a project can use.
+pub fn original_ext(doc: &Document, id: NodeId, index: usize) -> Option<&'static str> {
+    let fills = crate::cmd::lists::displayed_fills(doc.node(id)?)?;
+    let PaintKind::Image(paint) = &fills.get(index)?.kind else { return None };
+    figcraft_format::image_extension(&doc.images.get(&paint.image)?.bytes()?)
 }
 
 /// The name a handed-over file goes by, before its extension: the start of its content `hash`.
@@ -113,8 +108,13 @@ pub(crate) fn file_stem(hash: &str) -> &str {
 /// The image paints of layer `id`: their original bytes, or why one can't be handed over.
 fn image_files(doc: &Document, id: NodeId, files: &mut BTreeMap<String, File>, skipped: &mut Vec<Value>) {
     let Some(n) = doc.node(id) else { return };
-    for p in n.fills.iter().chain(&n.strokes).filter(|p| p.visible) {
+    let mut seen = Vec::new();
+    for p in crate::cmd::lists::effective_fill_lists(n).flatten().chain(&n.strokes).filter(|p| p.visible) {
         let PaintKind::Image(paint) = &p.kind else { continue };
+        if seen.contains(&p) {
+            continue;
+        }
+        seen.push(p);
         let handed = match image_file(doc, &paint.image) {
             Ok(file) => file,
             Err(why) => {
@@ -238,12 +238,39 @@ fn export_assets(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
+/// One image paint's original file written to `path`, as `image.data` reads it.
+fn export_image(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "file.exportImage";
+    let path = match get(p, "path") {
+        Some(Value::String(path)) if !path.trim().is_empty() => path.clone(),
+        _ => return Err(bad(cmd, "path: the file to write")),
+    };
+    let key = crate::cmd::image::data_key(s, p)?;
+    let file = image_file(s.doc()?, &key).map_err(|why| bad(cmd, why))?;
+    file_access::write(&path, &file.bytes)?;
+    let mut out = crate::cmd::image::data_reply(&key, file.ext, file.data, file.bytes.len(), String::new());
+    if let Some(o) = out.as_object_mut() {
+        o.remove("data");
+    }
+    out["path"] = json!(path);
+    Ok(out)
+}
+
 pub fn specs() -> Vec<CommandSpec> {
-    vec![spec!(
-        "file.exportAssets",
-        "Export assets",
-        "{ids? (default the selection, else the page), dir? (write them there; without it they are only listed)}  the images and vectors in and under the layers as files named by their content: images as the file's original bytes, vectors as SVG, layers with export settings by those settings. A file already there isn't written again  → {assets: [{file, hash, source: original|vector|rendered, format, bytes, width?, height?, layers, adjustments?, path?}], skipped: [{id, name, why}], dir?, written?, reused?, truncated?}",
-        false,
-        export_assets
-    )]
+    vec![
+        spec!(
+            "file.exportAssets",
+            "Export assets",
+            "{ids? (default the selection, else the page), dir? (write them there; without it they are only listed)}  the images and vectors in and under the layers as files named by their content: images as the file's original bytes, vectors as SVG, layers with export settings by those settings. A file already there isn't written again  → {assets: [{file, hash, source: original|vector|rendered, format, bytes, width?, height?, layers, adjustments?, path?}], skipped: [{id, name, why}], dir?, written?, reused?, truncated?}",
+            false,
+            export_assets
+        ),
+        spec!(
+            "file.exportImage",
+            "Export original image",
+            "{path, image (the key a paint's `image` names) | ids? (one layer), target? (fill|stroke, default fill), index? (default its top image paint)}  writes the image as the file it was imported from, byte for byte, never re-encoded or cropped (`file.export` renders the layer; `image.data` returns the bytes)  → {image, format (source file extension), width, height, bytes, path}",
+            false,
+            export_image
+        ),
+    ]
 }

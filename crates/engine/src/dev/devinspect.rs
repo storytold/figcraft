@@ -94,7 +94,7 @@ fn asset_kind(doc: &Document, n: &Node) -> Option<AssetKind> {
         Some(AssetKind::Export)
     } else if n.width <= ICON_MAX && n.height <= ICON_MAX && vector_only(doc, n.id, 0, &mut paths) && paths {
         Some(AssetKind::Icon)
-    } else if n.fills.iter().any(|p| p.visible && matches!(p.kind, PaintKind::Image(_))) {
+    } else if crate::cmd::lists::effective_fill_lists(n).flatten().any(|p| p.visible && matches!(p.kind, PaintKind::Image(_))) {
         Some(AssetKind::Image)
     } else {
         None
