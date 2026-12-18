@@ -1711,11 +1711,12 @@ mod tests {
         let l = listing(&u);
         assert_eq!((l.key.2.as_str(), &l.key.3), ("badge", &Some(Source::Library(ids[1].clone()))), "searching the second library");
         assert_eq!(sources(&l), (vec![ids[1].clone()], 0), "only the second library's Badge");
-        let tiles = t.iter().filter(|(s, p, _)| s == "Badge" && p.x < 320.0).count();
-        assert_eq!(tiles, 1, "one Badge tile shows: {t:?}");
-        // The thumbnail, above the tile's name (the leftmost Badge: not the layer on the canvas).
+        // Result tiles are below the source dropdown; the search field also paints "Badge".
+        let mut tiles = t.iter().filter(|(s, p, _)| s == "Badge" && p.x < 320.0 && p.y > dropdown.y);
+        let (_, pos, size) = tiles.next().expect("a Badge tile below the dropdown");
+        assert!(tiles.next().is_none(), "only one Badge tile shows: {t:?}");
         let before = u.app.session.ds().unwrap().doc.clone();
-        click(&mut u, centre(&t, "Badge") - egui::vec2(0.0, 30.0));
+        click(&mut u, *pos + *size / 2.0 - egui::vec2(0.0, 30.0));
         let ds = u.app.session.ds().unwrap();
         let placed = ds.selection.first().copied().filter(|i| before.node(*i).is_none()).expect("the click inserts a new layer and selects it");
         let Some(figcraft_doc::NodeKind::Instance { component, .. }) = ds.doc.node(placed).map(|n| &n.kind) else { panic!("not an instance") };
