@@ -108,9 +108,13 @@ pub(crate) fn file_stem(hash: &str) -> &str {
 /// The image paints of layer `id`: their original bytes, or why one can't be handed over.
 fn image_files(doc: &Document, id: NodeId, files: &mut BTreeMap<String, File>, skipped: &mut Vec<Value>) {
     let Some(n) = doc.node(id) else { return };
-    let fills = crate::cmd::lists::displayed_fills(n).unwrap_or(&n.fills);
-    for p in fills.iter().chain(&n.strokes).filter(|p| p.visible) {
+    let mut seen = Vec::new();
+    for p in crate::cmd::lists::effective_fill_lists(n).flatten().chain(&n.strokes).filter(|p| p.visible) {
         let PaintKind::Image(paint) = &p.kind else { continue };
+        if seen.contains(&p) {
+            continue;
+        }
+        seen.push(p);
         let handed = match image_file(doc, &paint.image) {
             Ok(file) => file,
             Err(why) => {

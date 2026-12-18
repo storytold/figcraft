@@ -231,6 +231,19 @@ fn inspect_lists_and_exports_a_texts_shared_image_fill() {
     s.execute("file.exportImage", &json!({"id": id, "index": 0, "path": path})).unwrap();
     assert_eq!(std::fs::read(path).unwrap(), bytes);
     assert_eq!(export(&mut s, json!({"id": id}))["assets"][0]["format"], "jpg");
+
+    // The JPEG still paints the spans on either side of a solid character.
+    s.execute("text.style", &json!({"id": id, "start": 1, "end": 2, "textFills": [{"type": "solid", "color": "#ff0000"}]})).unwrap();
+    let doc = s.doc().unwrap();
+    let mixed = crate::devinspect::assets(doc, &[id]);
+    assert_eq!(mixed.len(), 1);
+    assert_eq!(mixed[0].exports, ["PNG 1x"]);
+    assert_eq!(crate::asset_handoff::original_ext(doc, id, 0), None);
+    let handed = export(&mut s, json!({"id": id}));
+    assert_eq!(assets(&handed).len(), 1);
+    let original = &assets(&handed)[0];
+    assert_eq!(original["hash"], figcraft_format::image_hash(&bytes));
+    assert_eq!(original["layers"].as_array().unwrap().len(), 1);
 }
 
 #[test]
