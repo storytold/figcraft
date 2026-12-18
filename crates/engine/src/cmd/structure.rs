@@ -1,6 +1,6 @@
 //! Structure: groups, frames, masks, boolean groups, flatten, outline stroke, auto layout, pages.
 
-use figcraft_color::{Color, Paint};
+use figcraft_color::{BlendMode, Color, Paint};
 use figcraft_doc::{
     AutoLayout, BoolOp, Corners, Document, LayoutMode, MainAlign, Node, NodeId, NodeKind, Region, RegionPaintSpace, Segment, Sizing, StrokeAlign,
     StrokeJoin, StrokeProps, VectorNetwork, WindingRule, proto,
@@ -67,12 +67,13 @@ pub fn specs() -> Vec<CommandSpec> {
             resize_to_fit
         ),
         spec!("object.mask", "Use as mask", "{ids?}", true, mask),
-        spec!("object.releaseMask", "Release mask", "{ids?}", true, |s, p| {
-            for i in req_targets("object.releaseMask", s, p)? {
-                s.doc_mut()?.get_mut(i)?.is_mask = false;
-            }
-            ok()
-        }),
+        spec!(
+            "object.releaseMask",
+            "Release mask",
+            "{ids?} (masks, or groups with a mask in them: a \"Mask group\" is ungrouped too)",
+            true,
+            release_mask
+        ),
         spec!("bool.union", "Union selection", BOOL_PARAMS, true, |s, p| crate::booleans::apply(s, "bool.union", p, BoolOp::Union)),
         spec!("bool.subtract", "Subtract selection", BOOL_PARAMS, true, |s, p| crate::booleans::apply(s, "bool.subtract", p, BoolOp::Subtract)),
         spec!("bool.intersect", "Intersect selection", BOOL_PARAMS, true, |s, p| crate::booleans::apply(s, "bool.intersect", p, BoolOp::Intersect)),
@@ -498,7 +499,7 @@ fn mask(s: &mut Session, p: &Value) -> Result<Value> {
         return ok();
     }
     // Group, then the bottom-most child is the mask.
-    let r = wrap(s, &json!({"ids": ids, "name": "Mask group"}), "object.mask", Wrap::Group)?;
+    let r = wrap(s, &json!({"ids": ids, "name": MASK_GROUP}), "object.mask", Wrap::Group)?;
     let gid = id_of(&r["id"]).ok_or_else(|| EngineError::Other("group failed".into()))?;
     let doc = s.doc_mut()?;
     if let Some(first) = doc.get(gid)?.children.first().copied() {
@@ -506,6 +507,102 @@ fn mask(s: &mut Session, p: &Value) -> Result<Value> {
     }
     Ok(r)
 }
+
+/// The masks among `ids` become plain layers. So do the masks in a group named in `ids` (#3317),
+/// and a group that Use as mask made and nobody has since changed is ungrouped: one step back to
+/// the layers it was made from.
+fn release_mask(s: &mut Session, p: &Value) -> Result<Value> {
+    let ids = req_targets("object.releaseMask", s, p)?;
+    // What was selected before: it stays selected, whichever layers the command was given.
+    let selected = s.selection();
+    let doc = s.doc_mut()?;
+    // Read everything before changing anything, so the order of the targets doesn't matter.
+    let mut unmask = Vec::new();
+    let mut spent = Vec::new();
+    for i in ids {
+        let n = doc.get(i)?;
+        if n.is_mask {
+            unmask.push(i);
+            continue;
+        }
+        if !matches!(n.kind, NodeKind::Group) {
+            continue;
+        }
+        let masks: Vec<NodeId> = n.children.iter().copied().filter(|c| doc.node(*c).is_some_and(|c| c.is_mask)).collect();
+        if !masks.is_empty() && as_masking_made_it(doc, n) && !spent.contains(&i) {
+            spent.push(i);
+        }
+        unmask.extend(masks);
+    }
+    for i in unmask {
+        doc.get_mut(i)?.is_mask = false;
+    }
+    if !spent.is_empty() {
+        ungroup(s, &json!({"ids": spent}))?;
+        // Ungroup selects the layers it gave back; what else was selected stays selected.
+        let given = s.selection();
+        let doc = s.doc()?;
+        let mut keep: Vec<NodeId> = selected.into_iter().filter(|t| !spent.contains(t) && doc.node(*t).is_some()).collect();
+        for g in given {
+            if !keep.contains(&g) {
+                keep.push(g);
+            }
+        }
+        s.set_selection(keep);
+    }
+    ok()
+}
+
+/// Whether group `n` is still as Use as mask made it, so that ungrouping it loses nothing: its
+/// name, and no property of its own that its layers would be drawn or laid out without.
+fn as_masking_made_it(doc: &Document, n: &Node) -> bool {
+    n.name == MASK_GROUP
+        && n.visible
+        && !n.locked
+        && n.opacity >= 1.0
+        // A Normal group blends its layers among themselves first; a new one passes through.
+        && n.blend == BlendMode::PassThrough
+        && n.effects.is_empty()
+        && n.fills.is_empty()
+        && n.strokes.is_empty()
+        && n.exports.is_empty()
+        // A note stays with the group, and its constraints are not the layers'.
+        && n.annotations.is_empty()
+        && n.plugin_data.is_empty()
+        && n.dev_resources.is_empty()
+        && n.measurements.is_empty()
+        // Another layer's measurement can end on the group; the layers would not be what it measures.
+        && !doc.nodes().any(|o| o.measurements.iter().any(|m| m.to == Some(n.id)))
+        // A board connector can end on it too.
+        && !doc.nodes().any(|o| match &o.board {
+            Some(figcraft_doc::BoardItem::Connector(c)) => [&c.from, &c.to].into_iter().any(|e| matches!(e, figcraft_doc::End::Node { node, .. } if *node == n.id)),
+            _ => false,
+        })
+        // Its visibility or content may be driven by a component property, and as an operand of a
+        // boolean group it is one shape: the layers inside would not be.
+        && n.prop_refs.is_empty()
+        // A prototype action on another layer can send the viewer to the group (scroll to, navigate,
+        // open as an overlay…): the layers would not be what it goes to.
+        && !doc.nodes().any(|o| o.interactions.iter().any(|i| figcraft_doc::proto::walk(&i.actions).any(|a| a.dest() == Some(n.id))))
+        // Fixed or sticky in a scrolling frame is the group's own: its layers would scroll.
+        && n.scroll_position == Default::default()
+        // A copy in a component instance keeps the structure of its main: ungrouping it there is
+        // refused and takes the whole command with it, so only its mask is released.
+        && !crate::assets::components::inside_instance(doc, n.id)
+        && n.bool_op.is_none()
+        && !n.constrain_proportions
+        && !n.parent.and_then(|p| doc.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::BooleanOp { .. }))
+        && n.constraints == Default::default()
+        && n.interactions.is_empty()
+        && n.bound.is_empty()
+        && n.var_modes.is_empty()
+        && n.styles == Default::default()
+        && n.child_layout == Default::default()
+        && n.motion == Default::default()
+}
+
+/// The name Use as mask gives the group it makes.
+const MASK_GROUP: &str = "Mask group";
 
 /// Whether the mask button turns into "Release mask" for `ids`: every one of them is a mask
 /// already, so the button shows as on and takes the masks off instead of masking again.

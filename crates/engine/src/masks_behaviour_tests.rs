@@ -83,6 +83,189 @@ fn use_as_mask_groups_the_layers_over_the_bottom_one() {
 }
 
 #[test]
+fn release_mask_on_a_mask_group_gives_the_layers_back() {
+    // #3317. A group the user changed is their own: its mask comes off and it stays.
+    let changes =
+        [None, Some(("name", json!("Avatar"))), Some(("opacity", json!(0.5))), Some(("blendMode", json!("normal"))), Some(("visible", json!(false)))];
+    for change in changes {
+        let changed = change.is_some();
+        let mut s = Session::new();
+        let a = rect(&mut s, 0.0, 0.0, 50.0, 50.0, "#000000", None);
+        let b = rect(&mut s, 10.0, 10.0, 50.0, 50.0, "#FF0000", None);
+        let page = s.page().unwrap();
+        let g = id(ex(&mut s, "object.mask", json!({"ids": [a, b]})));
+        if let Some((property, value)) = &change {
+            ex(&mut s, "node.set", json!({"id": g, "props": {*property: value}}));
+        }
+        ex(&mut s, "object.releaseMask", json!({"ids": [g]}));
+        let doc = s.doc().unwrap();
+        assert!(!doc.node(a).unwrap().is_mask, "{change:?}");
+        if changed {
+            assert_eq!(doc.node(g).unwrap().children, vec![a, b]);
+        } else {
+            assert_eq!(doc.node(page).unwrap().children, vec![a, b]);
+            assert_eq!(s.selection(), vec![a, b]);
+        }
+        // One step back to the mask group.
+        s.undo().unwrap();
+        assert!(s.doc().unwrap().node(a).unwrap().is_mask, "{change:?}");
+        assert_eq!(s.doc().unwrap().node(a).unwrap().parent, Some(g), "{change:?}");
+    }
+}
+
+#[test]
+fn release_mask_keeps_a_group_with_a_note_or_constraints() {
+    // A note, constraints, plugin data, a dev resource or a measurement belong to the group.
+    for kept in [
+        "constraints",
+        "note",
+        "plugin data",
+        "dev resource",
+        "measurement",
+        "measured by another layer",
+        "component property",
+        "boolean operand",
+        "locked proportions",
+        "board connector",
+        "prototype destination",
+        "fixed position",
+    ] {
+        let mut s = Session::new();
+        let a = rect(&mut s, 0.0, 0.0, 50.0, 50.0, "#000000", None);
+        let b = rect(&mut s, 10.0, 10.0, 50.0, 50.0, "#FF0000", None);
+        let g = id(ex(&mut s, "object.mask", json!({"ids": [a, b]})));
+        match kept {
+            "constraints" => {
+                ex(&mut s, "node.set", json!({"id": g, "props": {"constraints": {"horizontal": "right"}}}));
+            }
+            "note" => {
+                let note = figcraft_doc::Annotation { label: "Crop to the circle".into(), properties: Vec::new(), category: None };
+                s.doc_mut().unwrap().get_mut(g).unwrap().annotations.push(note);
+            }
+            "plugin data" => {
+                s.doc_mut().unwrap().get_mut(g).unwrap().plugin_data.insert("crop".into(), "circle".into());
+            }
+            "dev resource" => {
+                let link = figcraft_doc::DevResource { url: "https://example.com/spec".into(), name: "Spec".into() };
+                s.doc_mut().unwrap().get_mut(g).unwrap().dev_resources.push(link);
+            }
+            "measured by another layer" => {
+                // The measurement is stored on the other layer and ends on the group.
+                let other = rect(&mut s, 300.0, 0.0, 20.0, 20.0, "#00FF00", None);
+                let gap = figcraft_doc::Measurement { to: Some(g), side: None };
+                s.doc_mut().unwrap().get_mut(other).unwrap().measurements.push(gap);
+            }
+            "component property" => {
+                s.doc_mut().unwrap().get_mut(g).unwrap().prop_refs.insert("visible".into(), "Show mask".into());
+            }
+            "boolean operand" => {
+                s.doc_mut().unwrap().get_mut(g).unwrap().bool_op = Some(figcraft_doc::BoolOp::Subtract);
+            }
+            "board connector" => {
+                // A connector on the board ends on the group.
+                let line = rect(&mut s, 300.0, 0.0, 20.0, 20.0, "#00FF00", None);
+                let end = figcraft_doc::End::Node { node: g, side: figcraft_doc::Side::Right, at: None };
+                let to = figcraft_doc::End::Point { x: 500.0, y: 0.0 };
+                let link = figcraft_doc::Connector { from: end, to, routing: figcraft_doc::Routing::Straight, path: None, branch: false };
+                s.doc_mut().unwrap().get_mut(line).unwrap().board = Some(figcraft_doc::BoardItem::Connector(link));
+            }
+            "locked proportions" => {
+                s.doc_mut().unwrap().get_mut(g).unwrap().constrain_proportions = true;
+            }
+            "prototype destination" => {
+                // A button elsewhere scrolls to the group.
+                let button = rect(&mut s, 300.0, 0.0, 20.0, 20.0, "#00FF00", None);
+                let action = figcraft_doc::proto::Action::ScrollTo { dest: g, offset: [0.0, 0.0] };
+                let trigger = figcraft_doc::proto::Interaction {
+                    trigger: figcraft_doc::proto::Trigger::OnClick,
+                    actions: vec![action],
+                    transition: figcraft_doc::proto::Transition::Instant,
+                    duration_ms: 0,
+                    easing: Default::default(),
+                    delay_ms: 0,
+                    bound: Default::default(),
+                };
+                s.doc_mut().unwrap().get_mut(button).unwrap().interactions.push(trigger);
+            }
+            "fixed position" => {
+                s.doc_mut().unwrap().get_mut(g).unwrap().scroll_position = figcraft_doc::proto::ScrollPosition::Fixed;
+            }
+            _ => {
+                let gap = figcraft_doc::Measurement { to: Some(a), side: None };
+                s.doc_mut().unwrap().get_mut(g).unwrap().measurements.push(gap);
+            }
+        }
+        ex(&mut s, "object.releaseMask", json!({"ids": [g]}));
+        let doc = s.doc().unwrap();
+        assert!(!doc.node(a).unwrap().is_mask, "{kept}");
+        assert_eq!(doc.node(a).unwrap().parent, Some(g), "{kept}");
+    }
+}
+
+#[test]
+fn release_mask_in_an_instance_only_releases_the_mask() {
+    // A mask group in a component, copied into an instance: ungrouping there would change the
+    // structure of the copy, which the instance refuses (and the command with it). Release it as a
+    // mask, together with an ordinary layer's group in the same command.
+    let mut s = Session::new();
+    let a = rect(&mut s, 0.0, 0.0, 50.0, 50.0, "#000000", None);
+    let b = rect(&mut s, 10.0, 10.0, 50.0, 50.0, "#FF0000", None);
+    let g = id(ex(&mut s, "object.mask", json!({"ids": [a, b]})));
+    let card = id(ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
+    ex(&mut s, "node.reparent", json!({"ids": [g], "parent": card}));
+    let comp = id(ex(&mut s, "component.create", json!({"ids": [card]})));
+    let inst = id(ex(&mut s, "instance.create", json!({"component": comp, "x": 300, "y": 0})));
+    let copy = s.doc().unwrap().node(inst).unwrap().children[0];
+    let copy_mask = s.doc().unwrap().node(copy).unwrap().children[0];
+    let c = rect(&mut s, 0.0, 200.0, 50.0, 50.0, "#000000", None);
+    let d = rect(&mut s, 10.0, 210.0, 50.0, 50.0, "#FF0000", None);
+    let plain = id(ex(&mut s, "object.mask", json!({"ids": [c, d]})));
+    ex(&mut s, "object.releaseMask", json!({"ids": [copy, plain]}));
+    let doc = s.doc().unwrap();
+    assert!(!doc.node(copy_mask).unwrap().is_mask, "the copy's mask is released");
+    assert_eq!(doc.node(copy_mask).unwrap().parent, Some(copy), "its group stays in the instance");
+    assert!(doc.node(plain).is_none(), "the other group, out of any instance, is ungrouped in the same command");
+}
+
+#[test]
+fn release_mask_keeps_the_other_selected_layers_selected() {
+    let mut s = Session::new();
+    let a = rect(&mut s, 0.0, 0.0, 50.0, 50.0, "#000000", None);
+    let b = rect(&mut s, 10.0, 10.0, 50.0, 50.0, "#FF0000", None);
+    let c = rect(&mut s, 200.0, 0.0, 50.0, 50.0, "#00FF00", None);
+    let d = rect(&mut s, 210.0, 10.0, 50.0, 50.0, "#0000FF", None);
+    let plain = id(ex(&mut s, "object.mask", json!({"ids": [a, b]})));
+    let renamed = id(ex(&mut s, "object.mask", json!({"ids": [c, d]})));
+    ex(&mut s, "node.set", json!({"id": renamed, "props": {"name": "Avatar"}}));
+    ex(&mut s, "object.releaseMask", json!({"ids": [plain, renamed]}));
+    let selected = s.selection();
+    assert!(selected.contains(&renamed) && selected.contains(&a) && selected.contains(&b), "{selected:?}");
+    // Given ids that are not the selection: what was selected stays selected.
+    s.undo().unwrap();
+    s.set_selection(vec![renamed, d]);
+    ex(&mut s, "object.releaseMask", json!({"ids": [plain]}));
+    let selected = s.selection();
+    assert!(selected.contains(&renamed) && selected.contains(&d), "{selected:?}");
+    assert!(selected.contains(&a) && selected.contains(&b) && !selected.contains(&plain), "{selected:?}");
+}
+
+#[test]
+fn release_mask_does_the_same_whichever_target_comes_first() {
+    for group_first in [false, true] {
+        let mut s = Session::new();
+        let a = rect(&mut s, 0.0, 0.0, 50.0, 50.0, "#000000", None);
+        let b = rect(&mut s, 10.0, 10.0, 50.0, 50.0, "#FF0000", None);
+        let page = s.page().unwrap();
+        let g = id(ex(&mut s, "object.mask", json!({"ids": [a, b]})));
+        let ids = if group_first { [g, a] } else { [a, g] };
+        ex(&mut s, "object.releaseMask", json!({"ids": ids}));
+        let doc = s.doc().unwrap();
+        assert!(!doc.node(a).unwrap().is_mask, "group first {group_first}");
+        assert_eq!(doc.node(page).unwrap().children, vec![a, b], "group first {group_first}");
+    }
+}
+
+#[test]
 fn the_mask_button_offers_release_mask_when_the_selection_is_masks() {
     // Parity: with a mask selected the mask button shows as on and reads Release mask; with
     // anything else selected (or a mask and a plain layer) it is Use as mask again.
