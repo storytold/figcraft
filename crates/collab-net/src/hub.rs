@@ -50,6 +50,7 @@ mod backend;
 mod conn;
 mod hosting;
 mod limits;
+mod lobby;
 mod queue;
 
 pub use backend::{Backend, Closing, Handled, OpenFile};
@@ -92,6 +93,8 @@ struct Pending {
     ip: IpAddr,
     /// Told when it is taken in.
     admitted: SyncSender<()>,
+    /// Its TLS session's code.
+    code: Option<String>,
 }
 
 /// A connection the hub took in.
@@ -168,14 +171,17 @@ struct Hub<B> {
     /// Addresses ([`ip_key`]) removed from each open file: they can't join it again until its
     /// session closes (the file is closed or removed; the entry goes with it).
     barred: HashMap<String, HashSet<IpAddr>>,
+    /// A private session: who waits to be let in, and its invites.
+    lobby: Option<lobby::Lobby>,
 }
 
 impl<B: Backend> Hub<B> {
     fn run(mut self, rx: &Receiver<HubIn>) {
         'run: loop {
-            // Presence held back, and whatever the backend does on its own (letting go of a file
-            // everyone left): both come due without anyone connecting.
-            let due = earliest(self.rooms.values().flat_map(|r| r.throttles.values().map(Throttle::due)).chain([self.backend.wake_at()]));
+            // Presence held back, whoever waits in the lobby, and whatever the backend does on its own
+            // (letting go of a file everyone left): all come due without anyone connecting.
+            let throttles = self.rooms.values().flat_map(|r| r.throttles.values().map(Throttle::due));
+            let due = earliest(throttles.chain(self.lobby.iter().map(lobby::Lobby::due)).chain([self.backend.wake_at()]));
             let first = match due {
                 Some(d) => match rx.recv_timeout(d.saturating_duration_since(Instant::now())) {
                     Ok(m) => Some(m),
@@ -209,16 +215,17 @@ impl<B: Backend> Hub<B> {
             Closing::Ended => (CloseCode::Away, ENDED),
             Closing::Restarting => (CloseCode::Restart, RESTARTING),
         };
-        for c in self.conns.values() {
-            if c.out.tx.try_send(Out::Close(code, why.into())).is_err() {
-                shutdown(&c.sock);
+        let waiting = self.lobby.iter().flat_map(lobby::Lobby::lines);
+        for (out, sock) in self.conns.values().map(|c| (&c.out, &c.sock)).chain(waiting) {
+            if out.tx.try_send(Out::Close(code, why.into())).is_err() {
+                shutdown(sock);
             }
         }
     }
 
     fn handle(&mut self, m: HubIn) {
         match m {
-            HubIn::Open { conn, ip, first, out, sock, bytes, admitted } => {
+            HubIn::Open { conn, ip, first, out, sock, bytes, admitted, code } => {
                 self.in_flight.give(bytes);
                 // The operator (with the server key) gets in from anywhere; everyone else is
                 // checked (blocked addresses, connection rates).
@@ -227,8 +234,9 @@ impl<B: Backend> Hub<B> {
                     log::info!("event=refused ip={ip} reason={why:?}");
                     return refuse(&out, &why);
                 }
-                let c = Pending { out, sock, ip, admitted };
+                let c = Pending { out, sock, ip, admitted, code };
                 match first {
+                    ClientMsg::Hello(hello) if self.lobby.is_some() => self.knock(conn, hello, c),
                     ClientMsg::Hello(hello) => self.join(conn, hello, c),
                     ClientMsg::Manage(m) => self.manage(conn, &m, c),
                     ClientMsg::OpenLibrary(o) => self.open_library(conn, o, c),
@@ -267,6 +275,12 @@ impl<B: Backend> Hub<B> {
                 {
                     log::info!("live session: couldn't remove client {id}: {why}");
                 }
+            }
+            HubIn::Invite { id, token, access, kept } => {
+                let _ = kept.try_send(self.invite(id, token, access));
+            }
+            HubIn::Answer { request, admit, done } => {
+                let _ = done.try_send(self.answer_knock(request, admit));
             }
             #[cfg(test)]
             HubIn::Cut => {
@@ -394,7 +408,7 @@ impl<B: Backend> Hub<B> {
         self.outbox.extend(outs.into_iter().map(|o| (file.to_string(), o)));
     }
 
-    fn join(&mut self, conn: u64, mut hello: Hello, c: Pending) {
+    fn join(&mut self, conn: u64, hello: Hello, c: Pending) {
         let admission = match self.backend.admit(&hello.file, &hello.token) {
             Ok(a) => a,
             Err(why) => return refuse(&c.out, &why),
@@ -403,6 +417,12 @@ impl<B: Backend> Hub<B> {
             log::info!("event=refused ip={} reason=removed", c.ip);
             return refuse(&c.out, BARRED);
         }
+        self.seat(conn, hello, c, admission);
+    }
+
+    /// Put connection `c`, admitted with `admission`, in the session its hello names: its client
+    /// id (`None`: the session refused it, and it was told).
+    fn seat(&mut self, conn: u64, mut hello: Hello, c: Pending, admission: Admission) -> Option<u32> {
         let hosting = reads_hosting(&hello.client_version);
         let notices = message::reads_library_notices(&hello.client_version);
         let packed = message::reads_packed(&hello.client_version);
@@ -414,11 +434,14 @@ impl<B: Backend> Hub<B> {
                 Ok(server) => {
                     self.rooms.insert(file.clone(), Room::new(server));
                 }
-                Err(why) => return refuse(&c.out, &why),
+                Err(why) => {
+                    refuse(&c.out, &why);
+                    return None;
+                }
             }
         }
         let info = if hosting { self.backend.hosting(&file) } else { None };
-        let Some(room) = self.rooms.get_mut(&file) else { return };
+        let room = self.rooms.get_mut(&file)?;
         // Colours: the first one nobody has.
         let taken: Vec<&str> = room.server.peers().map(|p| p.color.as_str()).collect();
         let color = PEOPLE.iter().find(|c| !taken.contains(c)).copied().unwrap_or(PEOPLE[taken.len() % PEOPLE.len()]);
@@ -453,14 +476,17 @@ impl<B: Backend> Hub<B> {
                     Conn { out: c.out, sock: c.sock, kind: Kind::Joined { file: file.clone(), id, link: admission.link, notices }, ip: c.ip },
                 );
                 self.queue(&file, more);
+                Some(id)
             }
             Err(ServerMsg::Refused { reason }) => {
                 refuse(&c.out, &reason);
                 self.close_if_empty(&file);
+                None
             }
             Err(_) => {
                 refuse(&c.out, "refused");
                 self.close_if_empty(&file);
+                None
             }
         }
     }
@@ -484,6 +510,9 @@ impl<B: Backend> Hub<B> {
             shutdown(&c.sock);
         }
         self.gone(conn);
+        if let Some(l) = self.lobby.as_mut() {
+            l.revoke(id);
+        }
         Ok(())
     }
 
@@ -788,6 +817,7 @@ impl<B: Backend> Hub<B> {
     }
 
     fn flush_due(&mut self, now: Instant) {
+        self.tend_lobby(now);
         let mut outs = Vec::new();
         for (file, room) in &mut self.rooms {
             let due: Vec<(u32, Presence)> = room.throttles.iter_mut().filter_map(|(id, t)| t.take_due(now).map(|p| (*id, p))).collect();

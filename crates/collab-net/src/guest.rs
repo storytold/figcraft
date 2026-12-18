@@ -271,6 +271,12 @@ fn session(
     attempt: &mut u32,
 ) -> Outcome {
     let Conn { reader, mut writer, sock } = c;
+    // Before the hello: a host that lets people in one by one asks for it.
+    if cfg.invite.server.cert.is_some()
+        && let Some(code) = reader.get_ref().code()
+    {
+        inbox.push(Event::Code(code));
+    }
     let upload = Arc::new(Mutex::new(Upload::default()));
     let reader = {
         let ctx = ReaderCtx { inbox: inbox.clone(), tx: me.clone(), epoch, cfg: cfg.clone(), resume: resume.clone(), upload: upload.clone() };

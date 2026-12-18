@@ -45,6 +45,8 @@ pub mod manage;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod net;
 #[cfg(not(target_arch = "wasm32"))]
+mod portmap;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod tls;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod token;
@@ -78,6 +80,8 @@ mod invite_tests;
 mod links_tests;
 #[cfg(test)]
 mod loopback_tests;
+#[cfg(test)]
+mod private_tests;
 #[cfg(test)]
 mod rename_tests;
 #[cfg(test)]

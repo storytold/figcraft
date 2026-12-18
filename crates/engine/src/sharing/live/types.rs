@@ -1,3 +1,4 @@
+use super::private::{Invitation, Kept, Knock, Opened};
 use super::{
     Access, Admin, AdminReply, Arc, ClientMsg, Code, Document, HostInfo, IpAddr, LibraryReply, LibraryReq, NO_TEAM_LIBRARIES, Peer, PluginReply,
     PluginReq, Presence, Resume, Serialize, ServerMsg, Signal, code,
@@ -203,6 +204,8 @@ pub enum Via {
     Online,
     /// From this app, to people on the same network.
     Local,
+    /// From this app, to people with an invite of their own whom you let in one by one.
+    Private,
 }
 
 /// One way into a shared file: an invite link, and the join code that stands for it.
@@ -313,6 +316,29 @@ pub enum Event {
         peers: Vec<Peer>,
     },
     PeerJoined(Peer),
+    /// A private session this app hosts: everyone waiting to be let in now, and the invites that
+    /// let nobody in any more.
+    Lobby {
+        waiting: Vec<Knock>,
+        closed: Vec<u32>,
+    },
+    /// A private session this app hosts: where people on other networks reach it now, or why they
+    /// can't. `attempt` is the number [`LiveLink::outside`] gave when it was asked for: news of an
+    /// earlier attempt is out of date.
+    Outside {
+        attempt: u32,
+        result: std::result::Result<Opened, String>,
+    },
+    /// A private session this app hosts stopped letting other networks in (attempt `attempt`), and
+    /// the router didn't remove an outside port, or didn't say whether it had opened it or whose
+    /// it is now. People outside may still reach it.
+    OutsideKept {
+        attempt: u32,
+        kept: Kept,
+    },
+    /// The code of your connection to a host on its own certificate, to read to them when they let
+    /// people in one by one.
+    Code(String),
     PeerLeft(u32),
     Presence(u32, Presence),
     /// Someone's cursor chat or spotlight, or (about you) the host's [`Signal::READY`].
@@ -449,6 +475,8 @@ pub enum NetReply {
     Http(std::result::Result<HttpResponse, String>),
 }
 
+/// What a link that can't host private sessions says.
+pub const NO_PRIVATE: &str = "private sessions need the desktop app or the MCP server";
 /// What a session without the network says about servers' hosting.
 pub const NO_HOSTING: &str = "publishing to a server needs the desktop app or the MCP server";
 /// What a session that doesn't fetch web pages says (the browser build, scripts without the network).
@@ -509,6 +537,9 @@ pub struct HostOptions {
     /// react to and resolve comment threads, and the session refuses their other changes
     /// ([`SessionInfo::comment`]).
     pub comment: bool,
+    /// A private session: nobody gets in but with an invite of their own ([`LiveLink::invite`]),
+    /// and once let in ([`LiveLink::answer`]).
+    pub private: bool,
 }
 
 /// What [`LiveLink::publish`] needs to put the open file on a server.
@@ -649,6 +680,27 @@ pub trait LiveLink: Send {
     /// disconnected and can't join again from their address while it runs. Returns at once.
     fn remove(&mut self, _session: SessionId, _client: u32) -> std::result::Result<(), String> {
         Err("removing people needs the desktop app or the MCP server".into())
+    }
+    /// A new invite, for one person, to private session `session`, which this link hosts.
+    fn invite(&mut self, _session: SessionId, _access: Access) -> std::result::Result<Invitation, String> {
+        Err(NO_PRIVATE.into())
+    }
+    /// Let people on other networks reach private session `session`, which this link hosts (or no
+    /// longer): the home router is asked for the port. Returns at once with the number of this
+    /// attempt; [`Event::Outside`] follows with the same number.
+    fn outside(&mut self, _session: SessionId, _open: bool) -> std::result::Result<u32, String> {
+        Err(NO_PRIVATE.into())
+    }
+    /// Invite `link` of private session `session` with the address people reach it at now.
+    fn readdress(&mut self, _session: SessionId, _link: &str) -> Option<WayIn> {
+        None
+    }
+    /// Let in, or turn away, who waits as `request` in private session `session`. An error says
+    /// why someone who was to be let in didn't get in (they stopped waiting, their address was
+    /// removed, the session is full), or that nothing was done: they had stopped waiting before
+    /// they were turned away (their invite stays), or the session didn't answer in time.
+    fn answer(&mut self, _session: SessionId, _request: u32, _admit: bool) -> std::result::Result<(), String> {
+        Err(NO_PRIVATE.into())
     }
     /// End session `session` (stop hosting or leave); the others go on. Nothing for a session
     /// that is over already.

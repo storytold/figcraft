@@ -6,11 +6,13 @@
 
 use std::io;
 use std::net::{SocketAddr, TcpListener};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use figcraft_collab::message::{Access, ClientMsg, Hello, PROTOCOL, Peer, Presence, ServerMsg};
 use figcraft_collab::{Outgoing, Server, same_secret};
 use figcraft_doc::Document;
-use figcraft_engine::live::{Event, PEOPLE};
+use figcraft_engine::live::{Event, Kept, Opened, PEOPLE};
 
 pub use crate::hub::REMOVED;
 use crate::hub::{Admission, Backend, Closing, Hosting, Local, clean_name, to_local};
@@ -18,6 +20,7 @@ use crate::inbox::Inbox;
 use crate::invite::Endpoint;
 pub use crate::join::ENDED;
 use crate::net::NetLimits;
+use crate::portmap::{Forward, Report};
 
 /// What a hosted session needs.
 pub struct HostConfig {
@@ -44,6 +47,10 @@ pub struct HostConfig {
     /// connect over it, to exactly that certificate ([`Host::cert_sha256`] for their links). For
     /// a host others reach over a network, where the token would otherwise travel in the clear.
     pub tls: bool,
+    /// A private session: nobody gets in with `token`; each person joins with an invite of their
+    /// own ([`Host::invite`]), once, and waits until the person hosting lets them in
+    /// ([`Host::answer`]). Always over TLS.
+    pub private: bool,
 }
 
 /// A running session host. Dropping it stops it.
@@ -51,6 +58,21 @@ pub struct Host {
     hosting: Hosting,
     me: Peer,
     cert_sha256: Option<[u8; 32]>,
+    file: String,
+    private: bool,
+    /// The last invite's number.
+    invites: AtomicU32,
+    /// Where the port is open to people on other networks, while the person hosting wants it.
+    outside: Option<Forward>,
+    /// The number of the last time the router was asked ([`Event::Outside`] names it).
+    attempt: u32,
+    inbox: Inbox,
+    /// Hears of a port the router kept once the session is over, when nobody reads `inbox` any
+    /// more ([`outlasting`](Self::outlasting)).
+    after: Option<Inbox>,
+    /// Stopped: what the router still says goes to `after`. Held while router news is handed on
+    /// ([`reporter`]), so none lands in `inbox` once [`stop`](Self::stop) has emptied it of that.
+    over: Arc<Mutex<bool>>,
 }
 
 /// The app's one file and its tokens: whoever has the edit token edits, whoever has the view
@@ -61,11 +83,17 @@ struct OneFile {
     token: String,
     view: Option<String>,
     comment: Option<String>,
+    /// A private session: the lobby decides who gets in, never a token on its own (a team library
+    /// connection or the like gets nothing).
+    private: bool,
 }
 
 impl Backend for OneFile {
     /// Let in a hello for `file` with `token`, with what its token allows.
     fn admit(&mut self, file: &str, token: &str) -> Result<Admission, String> {
+        if self.private {
+            return Err("this session is private: join it with its invite link".into());
+        }
         if file != self.file {
             return Err("this invite is for another file or an earlier session".into());
         }
@@ -113,7 +141,7 @@ impl Host {
             )));
         }
         // A new certificate each session: an old invite's pin never matches a later session.
-        let (tls, cert_sha256) = match cfg.tls {
+        let (tls, cert_sha256) = match cfg.tls || cfg.private {
             true => {
                 let cert = crate::cert::generate().map_err(io::Error::other)?;
                 (Some(crate::cert::server_config(&cert).map_err(io::Error::other)?), Some(cert.sha256))
@@ -152,10 +180,22 @@ impl Host {
             }
         }
         let me = server.peers().find(|p| p.client_id == me).cloned().ok_or_else(|| io::Error::other("the host didn't join its own session"))?;
-        let backend = OneFile { file: cfg.file.clone(), token: cfg.token, view: cfg.view_token, comment: cfg.comment_token };
-        let local = Local { file: cfg.file, server, id: me.client_id, inbox };
+        let backend = OneFile { file: cfg.file.clone(), token: cfg.token, view: cfg.view_token, comment: cfg.comment_token, private: cfg.private };
+        let local = Local { file: cfg.file.clone(), server, id: me.client_id, inbox: inbox.clone(), lobby: cfg.private };
         let hosting = Hosting::start(listener, backend, cfg.limits, Some(local), tls)?;
-        Ok(Host { hosting, me, cert_sha256 })
+        Ok(Host {
+            hosting,
+            me,
+            cert_sha256,
+            file: cfg.file,
+            private: cfg.private,
+            invites: AtomicU32::new(0),
+            outside: None,
+            attempt: 0,
+            inbox,
+            after: None,
+            over: Arc::default(),
+        })
     }
 
     /// Where it listens.
@@ -203,6 +243,78 @@ impl Host {
         self.hosting.remove(id);
     }
 
+    /// A new invite to a private session, for one person, with `access`: its number and secret.
+    pub fn invite(&self, access: Access) -> Result<(u32, String), String> {
+        if !self.private {
+            return Err("this session isn't private: its own link is its invite".into());
+        }
+        let token = crate::token::secret()?;
+        let id = self.invites.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        match self.hosting.invite(id, token.clone(), access) {
+            Some(true) => Ok((id, token)),
+            Some(false) => Err("this session has made all the invites it can: stop sharing and share again for more".into()),
+            None => Err("the session didn't answer in time: try again".into()),
+        }
+    }
+
+    /// Let in, or turn away, who waits as `request`. An error says why someone who was to be let
+    /// in didn't get in (they stopped waiting, their address was removed, the session is full), or
+    /// that nothing was done: they had stopped waiting before they were turned away (their invite
+    /// stays), or the session didn't answer in time.
+    pub fn answer(&self, request: u32, admit: bool) -> Result<(), String> {
+        self.hosting.answer(request, admit)
+    }
+
+    /// Open the session's port on the home router for people on other networks, or close it. Only
+    /// a private session, where an invite alone lets nobody in. Returns at once, with the number
+    /// of this attempt: what the router says arrives as [`Event::Outside`] with that number, so
+    /// news of an earlier attempt can be told apart; a mapping the router didn't remove as
+    /// [`Event::OutsideKept`].
+    pub fn outside(&mut self, open: bool) -> Result<u32, String> {
+        if !self.private {
+            return Err("only a private session can be opened to other networks".into());
+        }
+        // Closes one that is open, or on its way, without waiting for the router: the next one
+        // for this port waits for it instead, in this session or a later one, so its late removal
+        // can't take the new mapping away.
+        if let Some(before) = self.outside.take() {
+            before.retire();
+        }
+        if !open {
+            return Ok(self.attempt);
+        }
+        // The address others reach, when it listens on every interface.
+        let SocketAddr::V4(at) = crate::link::reachable(self.addr()) else { return Err("the router opens ports for IPv4 addresses only".into()) };
+        if at.ip().is_loopback() {
+            return Err("this session is shared on this computer only".into());
+        }
+        self.attempt = self.attempt.saturating_add(1);
+        let attempt = self.attempt;
+        self.outside = Some(Forward::start(at, self.reporter(attempt)).map_err(|e| format!("can't ask the router: {e}"))?);
+        Ok(attempt)
+    }
+
+    /// Where attempt `attempt`'s router news goes (see [`reporter`]).
+    pub(crate) fn reporter(&self, attempt: u32) -> impl Fn(Report) + Send + 'static {
+        reporter(attempt, self.inbox.clone(), self.after.clone(), self.over.clone())
+    }
+
+    /// An inbox that is still read once this session is over: a port the router keeps after Stop
+    /// sharing is told there ([`Event::OutsideKept`]), since the session's own inbox is gone then.
+    pub fn outlasting(&mut self, inbox: Inbox) {
+        self.after = Some(inbox);
+    }
+
+    /// Where people outside reach the session, once its port is open to them.
+    pub fn outside_address(&self) -> Option<SocketAddr> {
+        self.outside.as_ref().and_then(Forward::address).map(SocketAddr::V4)
+    }
+
+    /// The session's file id (in its invites).
+    pub fn file(&self) -> &str {
+        &self.file
+    }
+
     /// Cut every connection as a network failure would (no close frame).
     #[cfg(test)]
     pub(crate) fn cut_connections(&self) {
@@ -211,6 +323,62 @@ impl Host {
 
     /// End the session: everyone is told and disconnected, the port is released.
     pub fn stop(&mut self) {
+        {
+            let mut over = self.over.lock().unwrap_or_else(PoisonError::into_inner);
+            *over = true;
+            // Nobody reads the session's inbox from here on: a kept port that waits there is told
+            // where someone still listens. Under the lock, so a report on its way lands on one
+            // side of this or the other, never in an inbox that was emptied already.
+            if let Some(after) = &self.after {
+                for kept in self.inbox.take(|e| matches!(e, Event::OutsideKept { .. })) {
+                    after.push(kept);
+                }
+            }
+        }
+        self.outside = None;
         self.hosting.stop();
+    }
+}
+
+/// Where attempt `attempt`'s router news goes: the session's `inbox` while it runs. Once it is
+/// `over` nobody reads that, so a port the router kept is told to `after`; the rest is about a
+/// session that is gone. `over` stays locked until the news is handed on ([`Host::stop`]).
+fn reporter(attempt: u32, inbox: Inbox, after: Option<Inbox>, over: Arc<Mutex<bool>>) -> impl Fn(Report) + Send + 'static {
+    move |r: Report| {
+        let over = over.lock().unwrap_or_else(PoisonError::into_inner);
+        let ended = *over;
+        match r {
+            Report::Kept { router, port, why } => {
+                let kept = Kept { router: router.to_string(), port, why };
+                after.as_ref().filter(|_| ended).unwrap_or(&inbox).push(Event::OutsideKept { attempt, kept });
+            }
+            _ if ended => {}
+            Report::Open { at, router } => {
+                inbox.push(Event::Outside { attempt, result: Ok(Opened { address: at.to_string(), router: router.to_string() }) });
+            }
+            Report::Failed(why) => inbox.push(Event::Outside { attempt, result: Err(why) }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// After Stop sharing nobody reads the session's inbox: a port the router kept is told where
+    /// someone still listens, and the rest of that session's router news is dropped.
+    #[test]
+    fn a_port_kept_after_the_session_is_over_is_still_told() {
+        let (inbox, after) = (Inbox::new(Arc::new(|| {})), Inbox::new(Arc::new(|| {})));
+        let over = Arc::new(Mutex::new(false));
+        let report = reporter(3, inbox.clone(), Some(after.clone()), over.clone());
+        let kept = || Report::Kept { router: [192, 168, 1, 1].into(), port: 47900, why: "refused".into() };
+        report(kept());
+        assert_eq!(inbox.drain().len(), 1, "while it runs, the session hears it");
+        *over.lock().unwrap() = true;
+        report(Report::Failed("late".into()));
+        report(kept());
+        assert!(inbox.drain().is_empty());
+        assert!(matches!(after.drain().as_slice(), [Event::OutsideKept { attempt: 3, .. }]));
     }
 }

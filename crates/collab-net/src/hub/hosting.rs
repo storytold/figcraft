@@ -5,9 +5,13 @@ use super::conn::{Shared, accept};
 use super::limits::PerAddress;
 use super::queue::{Blocks, HubIn, InFlight};
 use super::{
-    Arc, AtomicBool, AtomicUsize, ClientMsg, Duration, HashMap, Hub, Inbox, Instant, JoinHandle, MAX_NAME, NetLimits, Ordering, Presence, Readers,
-    Room, Sender, Server, SocketAddr, TcpListener, channel, io,
+    Access, Arc, AtomicBool, AtomicUsize, ClientMsg, Duration, HashMap, Hub, Inbox, Instant, JoinHandle, MAX_NAME, NetLimits, Ordering, Presence,
+    Readers, Room, Sender, Server, SocketAddr, TcpListener, channel, io,
 };
+
+/// How long the person hosting waits for the hub to keep a new invite (it answers between two
+/// messages).
+const INVITE_WAIT: Duration = Duration::from_secs(2);
 
 /// The person hosting an app session: in the file's session without a socket.
 pub(crate) struct Local {
@@ -16,6 +20,8 @@ pub(crate) struct Local {
     /// Their client id (they joined `server` already).
     pub id: u32,
     pub inbox: Inbox,
+    /// A private session: whoever joins waits to be let in ([`super::lobby`]).
+    pub lobby: bool,
 }
 
 pub(super) fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> io::Result<JoinHandle<()>> {
@@ -68,8 +74,10 @@ impl Hosting {
             outbox: Vec::new(),
             in_flight: in_flight.clone(),
             barred: HashMap::new(),
+            lobby: None,
         };
         if let Some(l) = local {
+            hub.lobby = l.lobby.then(|| super::lobby::Lobby::new(l.inbox.clone(), limits.keepalive / 3));
             let mut room = Room::new(l.server);
             room.local = Some((l.id, l.inbox));
             hub.rooms.insert(l.file.clone(), room);
@@ -165,6 +173,25 @@ impl Hosting {
     /// [`HubIn::Remove`]).
     pub(crate) fn remove(&self, id: u32) {
         let _ = self.hub.send(HubIn::Remove(id));
+    }
+
+    /// The person hosting a private session made invite `id` ([`HubIn::Invite`]): whether the
+    /// lobby kept it (`None` when the session is over, or its hub doesn't answer in time: nothing
+    /// says the lobby is full then).
+    pub(crate) fn invite(&self, id: u32, token: String, access: Access) -> Option<bool> {
+        let (kept, answer) = std::sync::mpsc::sync_channel(1);
+        self.hub.send(HubIn::Invite { id, token, access, kept }).ok()?;
+        answer.recv_timeout(INVITE_WAIT).ok()
+    }
+
+    /// They let in, or turn away, who waits as `request` ([`HubIn::Answer`]).
+    /// The hub's word on it: an error when they were to be let in and didn't get in, when they
+    /// had stopped waiting before either answer, and when the session is over or its hub doesn't
+    /// answer in time.
+    pub(crate) fn answer(&self, request: u32, admit: bool) -> Result<(), String> {
+        let (done, answer) = std::sync::mpsc::sync_channel(1);
+        self.hub.send(HubIn::Answer { request, admit, done }).map_err(|_| "this session is over".to_string())?;
+        answer.recv_timeout(INVITE_WAIT).unwrap_or_else(|_| Err("the session didn't answer in time: look at who is in it".into()))
     }
 
     /// Cut every connection as a network failure would (no close frame).

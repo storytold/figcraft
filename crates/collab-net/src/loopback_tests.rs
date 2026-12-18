@@ -101,6 +101,7 @@ pub(crate) fn host_on_loopback(limits: NetLimits, core: Limits, tls: bool) -> (H
         limits,
         core,
         tls,
+        private: false,
     };
     let host = Host::start(cfg, probe.inbox.clone()).unwrap();
     let invite = Invite { server: host.endpoint(host.addr().to_string()), file: FILE.into(), token: TOKEN.into() };
@@ -296,6 +297,7 @@ fn a_view_token_lets_people_look_and_not_edit() {
             limits: fast_limits(),
             core: Limits::default(),
             tls: false,
+            private: false,
         }
     };
     let same = Host::start(cfg(TOKEN), probe.inbox.clone()).err().expect("a view token equal to the edit token is refused");
@@ -336,6 +338,7 @@ fn a_comment_token_lets_people_comment_and_not_edit() {
             limits: fast_limits(),
             core: Limits::default(),
             tls: false,
+            private: false,
         }
     };
     for taken in [TOKEN, VIEW] {
@@ -389,6 +392,7 @@ fn a_file_with_review_settings_past_the_limits_is_not_shared() {
         limits: fast_limits(),
         core: Limits::default(),
         tls: false,
+        private: false,
     };
     let e = Host::start(cfg, probe.inbox.clone()).err().expect("settings past the limits are refused");
     let text = e.to_string();
@@ -846,6 +850,7 @@ fn welcomes_are_packed_only_for_clients_that_read_them() {
         limits: fast_limits(),
         core: Limits::default(),
         tls: false,
+        private: false,
     };
     let mut host = Host::start(cfg, probe.inbox.clone()).unwrap();
     let invite = Invite { server: host.endpoint(host.addr().to_string()), file: FILE.into(), token: TOKEN.into() };
@@ -1034,6 +1039,7 @@ fn a_welcome_over_the_size_limit_says_the_file_is_too_large() {
         limits: fast_limits(),
         core: Limits::default(),
         tls: false,
+        private: false,
     };
     let mut host = Host::start(cfg, probe.inbox.clone()).unwrap();
     let invite = Invite::new(host.addr().to_string(), FILE, TOKEN);

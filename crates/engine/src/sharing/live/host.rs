@@ -56,14 +56,25 @@ fn check_sharable(cmd: &str, doc: &figcraft_doc::Document) -> Result<()> {
 
 /// `collab.host`: host the open file (on this machine unless `p` says where) with an invite link.
 pub(super) fn host(s: &mut Session, p: &Value) -> Result<Value> {
-    start_host(s, "collab.host", p, Bind::Local, false)?;
+    start_host(s, "collab.host", p, Bind::Local, Hosted::Link)?;
     Ok(s.live_summary())
 }
 
-/// Start hosting the open file for command `cmd` (on `bind` unless `p` says where; `short`: shared
-/// with join codes, so with secrets a code can carry, and besides the edit one a secret for looking
-/// only and one for looking and commenting): the new session.
-fn start_host(s: &mut Session, cmd: &str, p: &Value, bind: Bind, short: bool) -> Result<SessionId> {
+/// How others get into a file this app hosts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Hosted {
+    /// With the session's link.
+    Link,
+    /// With join codes: secrets a code can carry, and besides the edit one a secret for looking only
+    /// and one for looking and commenting.
+    Codes,
+    /// With invites of their own, let in one by one ([`super::private`]).
+    Private,
+}
+
+/// Start hosting the open file for command `cmd` (on `bind` unless `p` says where): the new
+/// session.
+pub(super) fn start_host(s: &mut Session, cmd: &str, p: &Value, bind: Bind, how: Hosted) -> Result<SessionId> {
     let port = match get(p, "port") {
         None => None,
         Some(v) => Some(v.as_u64().and_then(|n| u16::try_from(n).ok()).ok_or_else(|| bad(cmd, "`port` must be a whole number from 0 to 65535"))?),
@@ -76,7 +87,16 @@ fn start_host(s: &mut Session, cmd: &str, p: &Value, bind: Bind, short: bool) ->
     };
     let (doc, uid) = s.ds().map(|ds| (ds.doc.clone(), ds.uid))?;
     check_sharable(cmd, &doc)?;
-    let opts = HostOptions { port, bind, name: display_name(&s.prefs), doc, short, view: short, comment: short };
+    let opts = HostOptions {
+        port,
+        bind,
+        name: display_name(&s.prefs),
+        doc,
+        short: how == Hosted::Codes,
+        view: how == Hosted::Codes,
+        comment: how == Hosted::Codes,
+        private: how == Hosted::Private,
+    };
     let (id, info) =
         s.live.start(cmd, None, |l, id| l.host(id, opts).map_err(|e| EngineError::Other(format!("couldn't start the live session: {e}"))))?;
     s.live.open(Live { id, status: Status::Live, info: Some(info), doc_uid: Some(uid), tab: Some(uid), ..Live::default() });
@@ -124,23 +144,31 @@ pub(crate) fn expires_param(cmd: &str, p: &Value) -> Result<Option<u64>> {
 }
 
 /// The `access` parameter of `cmd`, if given.
-fn access_param(cmd: &str, p: &Value) -> Result<Option<Access>> {
-    string(p, "access").map(|a| Access::parse(&a).ok_or_else(|| bad(cmd, "`access` must be \"edit\", \"comment\" or \"view\""))).transpose()
+pub(super) fn access_param(cmd: &str, p: &Value) -> Result<Option<Access>> {
+    // Anything given that isn't one of the three is refused, a list or an object too: left out by
+    // mistake it would fall back to edit, more than was asked for.
+    match get(p, "access") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_str().and_then(Access::parse).map(Some).ok_or_else(|| bad(cmd, "`access` must be \"edit\", \"comment\" or \"view\"")),
+    }
 }
 
 /// `collab.share`: share the open file with join codes, online or on the local network, or (shared
 /// already) switch which code shows.
 pub(super) fn share(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "collab.share";
-    let via = match string(p, "via").as_deref().map(str::trim) {
-        None | Some("online") => Via::Online,
-        Some("local") => Via::Local,
-        Some(_) => return Err(bad(CMD, "`via` must be \"online\" or \"local\"")),
+    // Anything given that isn't one of the three is refused, a list or an object too: read as left
+    // out, a mistyped "private" would send the file to a server.
+    let via = match get(p, "via").map(|v| v.as_str().map(str::trim)) {
+        None | Some(Some("online")) => Via::Online,
+        Some(Some("local")) => Via::Local,
+        Some(Some("private")) => Via::Private,
+        Some(_) => return Err(bad(CMD, "`via` must be \"online\", \"local\" or \"private\"")),
     };
     let access = access_param(CMD, p)?;
     let expires = expires_param(CMD, p)?;
-    if expires.is_some() && via == Via::Local {
-        return Err(bad(CMD, "`expires` is for sharing online: a local network share ends when its session does"));
+    if expires.is_some() && via != Via::Online {
+        return Err(bad(CMD, "`expires` is for sharing online: what this app hosts ends when its session does"));
     }
     // A share of this file is there already: only which code is shown changes, or (the file is
     // on the server, not shared at the moment) it gets new links and codes. Nothing is published
@@ -151,6 +179,12 @@ pub(super) fn share(s: &mut Session, p: &Value) -> Result<Value> {
                 CMD,
                 "this file is shared the other way already: stop sharing it first (collab.stop), or leave its session (collab.leave)",
             ));
+        }
+        if shared == Via::Private {
+            return match access {
+                Some(_) => Err(bad(CMD, "each person has an invite of their own in a private session: make another (collab.invite)")),
+                None => Ok(s.live_summary()),
+            };
         }
         let unshared = s.live().share.as_ref().is_some_and(|sh| sh.via == Via::Online && sh.links.is_none());
         if expires.is_some() && !unshared {
@@ -168,11 +202,15 @@ pub(super) fn share(s: &mut Session, p: &Value) -> Result<Value> {
         }
         return Ok(s.live_summary());
     }
+    if via == Via::Private {
+        return super::private::share(s, CMD, p);
+    }
     let access = access.unwrap_or_default();
     let mut server = String::new();
     let id = match via {
-        Via::Local => start_host(s, CMD, p, Bind::Lan, true)?,
-        Via::Online => {
+        Via::Local => start_host(s, CMD, p, Bind::Lan, Hosted::Codes)?,
+        // (A private session started above.)
+        Via::Online | Via::Private => {
             server = string(p, "server").unwrap_or_else(|| s.prefs.publish_server.clone()).trim().to_string();
             if server.is_empty() {
                 return Err(EngineError::Disabled(CMD.into(), ONLINE_OFF.into()));
