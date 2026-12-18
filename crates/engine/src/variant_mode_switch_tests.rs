@@ -454,11 +454,22 @@ fn boolean_and_number_variables_select_variants_when_the_mode_switches() {
 /// A number picks the variant spelled with all its digits: `1.234` is not `1.23`.
 #[test]
 fn a_number_variable_selects_the_variant_with_its_exact_value() {
+    check_mode_variants("number", json!({"Light": 1.23, "Dark": 1.234}), &["1.23", "1.234"], [0, 1]);
+}
+
+#[test]
+fn boolean_variant_names_accept_title_case_and_prefer_exact_matches() {
+    let modes = json!({"Light": false, "Dark": true});
+    check_mode_variants("boolean", modes.clone(), &["False", "True"], [0, 1]);
+    check_mode_variants("boolean", modes, &["False", "True", "false", "true"], [2, 3]);
+}
+
+fn check_mode_variants(kind: &str, modes: Value, names: &[&str], expected: [usize; 2]) {
     let mut s = Session::new();
     ex(&mut s, "file.new", json!({}));
     ex(&mut s, "variable.createCollection", json!({"name": "Scheme", "modes": ["Light", "Dark"]}));
-    ex(&mut s, "variable.create", json!({"collection": "Scheme", "name": "Size", "type": "number", "values": {"Light": 1.23, "Dark": 1.234}}));
-    let comps: Vec<u64> = ["1.23", "1.234"]
+    ex(&mut s, "variable.create", json!({"collection": "Scheme", "name": "Size", "type": kind, "values": modes}));
+    let comps: Vec<u64> = names
         .iter()
         .enumerate()
         .map(|(k, v)| {
@@ -474,11 +485,11 @@ fn a_number_variable_selects_the_variant_with_its_exact_value() {
         NodeKind::Instance { component, .. } => component.0,
         _ => panic!("not an instance"),
     };
-    assert_eq!(shown(&s), comps[0]);
+    assert_eq!(shown(&s), comps[expected[0]]);
     ex(&mut s, "variable.setMode", json!({"ids": [screen], "collection": "Scheme", "mode": "Dark"}));
-    assert_eq!(shown(&s), comps[1]);
+    assert_eq!(shown(&s), comps[expected[1]]);
     ex(&mut s, "variable.setMode", json!({"ids": [screen], "collection": "Scheme", "mode": "Light"}));
-    assert_eq!(shown(&s), comps[0]);
+    assert_eq!(shown(&s), comps[expected[0]]);
 }
 
 /// A variant property takes string, number and boolean variables, never a colour.

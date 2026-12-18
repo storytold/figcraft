@@ -51,8 +51,13 @@ pub(crate) fn apply_prop_bindings(doc: &mut Document, id: NodeId, sets: &[(Strin
                 VariableValue::Boolean(b) => b.to_string(),
                 _ => continue,
             };
-            if options.iter().any(|(o, vals)| o == name && vals.contains(&t)) {
+            let Some((_, values)) = options.iter().find(|(axis, _)| axis == name) else { continue };
+            if values.contains(&t) {
                 wanted.insert(name.clone(), t);
+            } else if matches!(val, VariableValue::Boolean(_))
+                && let Some(value) = values.iter().find(|value| value.eq_ignore_ascii_case(&t))
+            {
+                wanted.insert(name.clone(), value.clone());
             }
         }
         if wanted != current
