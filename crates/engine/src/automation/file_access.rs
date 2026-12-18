@@ -1040,6 +1040,12 @@ fn remove_created(created: Vec<CreatedDir>) {
 /// open-handle identity; `None` when the destination could not be looked
 /// at at all (the caller must not treat that as a confirmed replacement:
 /// the recovery copy is kept, never discarded on an unknown).
+///
+/// The entry is looked at as itself, never through a link at the name
+/// (`symlink_metadata`): `rename(2)` moves a symbolic link, not what it
+/// points at, so a relative link to the moved staged file would pass an
+/// identity check that followed it and publish a link while reporting the
+/// staged bytes (and the post-commit check would follow it again and agree).
 #[cfg(not(target_arch = "wasm32"))]
 fn dest_is_staged(
     parent: &cap_std::fs::Dir,
@@ -1047,22 +1053,24 @@ fn dest_is_staged(
     staged_meta: &Option<cap_std::fs::Metadata>,
     staged_id: Option<&same_file::Handle>,
 ) -> Option<bool> {
+    let entry = parent.symlink_metadata(name).ok();
     #[cfg(unix)]
     {
         use cap_std::fs::MetadataExt as _;
-        if let (Some(sm), Ok(dm)) = (staged_meta, parent.metadata(name)) {
+        // Compare the entry itself (lstat, never through a link) against the
+        // recorded metadata: this also keeps a backed FIFO destination equal
+        // to the metadata captured for it, without a read-open.
+        if let (Some(sm), Some(dm)) = (staged_meta, entry.as_ref()) {
             return Some(sm.dev() == dm.dev() && sm.ino() == dm.ino());
         }
     }
     #[cfg(not(unix))]
     let _ = staged_meta;
-    // A special file (FIFO/socket/device) is never the staged regular
-    // file: answer without opening it — a read-open of a FIFO blocks
-    // until a writer appears. (Directories keep the unknown path below:
-    // their read-open simply fails.)
-    if let Ok(m) = parent.metadata(name)
-        && !m.is_file()
-        && !m.is_dir()
+    // Without a metadata identity to compare: a link or a special file
+    // (FIFO/socket/device) is never the staged regular file, and a read-open
+    // would follow a link or block on a FIFO.
+    if let Some(m) = &entry
+        && (m.is_symlink() || (!m.is_file() && !m.is_dir()))
     {
         return Some(false);
     }
@@ -1074,7 +1082,9 @@ fn dest_is_staged(
     {
         use cap_std::fs::OpenOptionsExt as _;
         let mut attr_opts = cap_std::fs::OpenOptions::new();
-        attr_opts.access_mode(0x0080).custom_flags(0x0200_0000);
+        // FILE_READ_ATTRIBUTES with FILE_OPEN_REPARSE_POINT (0x0020_0000): the
+        // entry itself, never a link's target.
+        attr_opts.access_mode(0x0080).custom_flags(0x0200_0000 | 0x0020_0000);
         if let Ok(f) = parent.open_with(name, &attr_opts) {
             return file_identity(&f).map(|now| &now == staged_id);
         }
@@ -1082,6 +1092,20 @@ fn dest_is_staged(
     // Non-blocking open: the entry may have been swapped for a FIFO after
     // the metadata check above, and a plain read-open would hang here.
     open_read_no_block(parent, name).ok().and_then(|f| file_identity(&f)).map(|now| &now == staged_id)
+}
+
+/// Remove the staging entry `name` in `parent` only while it is confirmed to
+/// still be the file this call staged (`Some(true)`): an entry that is now
+/// another writer's (`Some(false)`) and one that could not be looked at at
+/// all (`None` — a dangling link, a file the account may not open) are both
+/// left alone. Cleanup may never delete an entry this call cannot prove it
+/// wrote; an unidentifiable replacement is exactly the case the guarantee
+/// ("another writer's entry survives") is for.
+#[cfg(not(target_arch = "wasm32"))]
+fn remove_staged_if_ours(parent: &cap_std::fs::Dir, name: &Path, staged_meta: &Option<cap_std::fs::Metadata>, staged_id: Option<&same_file::Handle>) {
+    if dest_is_staged(parent, name, staged_meta, staged_id) == Some(true) {
+        let _ = parent.remove_file(name);
+    }
 }
 
 /// A destination identity captured with its backup: its metadata and (where
@@ -1404,12 +1428,25 @@ fn copy_backup(parent: &cap_std::fs::Dir, src_name: &Path, bak_name: &Path) -> s
     }
     let mut write_opts = cap_std::fs::OpenOptions::new();
     write_opts.write(true).create_new(true);
+    // Claim the backup with no access for anybody else AT CREATION, before a
+    // single source byte exists: the folder's default ACL (Unix) or the ACL
+    // inherited from the folder (Windows) may grant other accounts access to a
+    // newly created file, so a private source must not have its recovery copy
+    // readable even for the moment until the source's own permissions are
+    // applied below. Unix: the mode a file is created with becomes the ACL
+    // mask, so named entries inherited from the folder stay ineffective even
+    // then.
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt as _;
+        write_opts.mode(0o600);
+    }
     let mut dst = parent.open_with(bak_name, &write_opts)?;
     // Restrict the backup BEFORE any source bytes are written into it, and
     // propagate a failure to do so: the copy must not silently widen access
-    // (on Windows the inherited ACL may differ from the source's — no
+    // (on Windows the inherited ACL may still differ from the source's — no
     // ACL-carrying API is available without unsafe FFI — so a backup whose
-    // readonly state cannot be matched is removed and the write refuses).
+    // permissions cannot be matched is removed and the write refuses).
     // Permissions come from the opened source handle, not a by-name stat:
     // a concurrent replacement of `src_name` must not lend its permissions
     // to this backup.
@@ -1422,10 +1459,20 @@ fn copy_backup(parent: &cap_std::fs::Dir, src_name: &Path, bak_name: &Path) -> s
         let src_meta = src.metadata()?;
         let dst_meta = dst.metadata()?;
         if src_meta.permissions().readonly() != dst_meta.permissions().readonly() {
-            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "backup permissions do not match the destination"))
-        } else {
-            Ok(())
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "backup permissions do not match the destination"));
         }
+        // Unix: the whole mode, not only the read-only bit — a backup left
+        // with group or other access the source does not have (a partial
+        // chmod, a filesystem that ignores one) would expose the source's
+        // private contents through the retained copy.
+        #[cfg(unix)]
+        {
+            use cap_std::fs::PermissionsExt as _;
+            if src_meta.permissions().mode() & 0o7777 != dst_meta.permissions().mode() & 0o7777 {
+                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "backup permissions do not match the destination"));
+            }
+        }
+        Ok(())
     });
     match verified {
         Ok(()) => Ok(()),
@@ -1445,6 +1492,107 @@ fn copy_backup(parent: &cap_std::fs::Dir, src_name: &Path, bak_name: &Path) -> s
         }
     }
 }
+
+/// Open the folder this call has just created at `name` in `parent`, to record
+/// it as created: the entry must still be a real folder — not a link another
+/// operation put at the name (a link followed here would record its target as
+/// created, and cleanup would then remove a folder this write never made) — and
+/// the handle opened must be the folder the name's own metadata names. A
+/// vanished entry answers `NotFound` (the caller recreates it); anything else
+/// refuses.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_created_dir(parent: &cap_std::fs::Dir, name: &std::ffi::OsStr) -> std::io::Result<cap_std::fs::Dir> {
+    let refused = |why: &str| std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("automation path rejected: {why}"));
+    let entry = parent.symlink_metadata(name)?;
+    if entry.is_symlink() || !entry.is_dir() {
+        return Err(refused("a folder on the way is not a folder"));
+    }
+    let dir = parent.open_dir(name)?;
+    let opened = dir.metadata(".")?;
+    if !opened.is_dir() {
+        return Err(refused("a folder on the way is not a folder"));
+    }
+    // The same folder by metadata identity where the platform gives one
+    // (device and inode on Unix): a name swapped between the two lookups above
+    // would otherwise record another folder as this call's creation.
+    #[cfg(unix)]
+    {
+        use cap_std::fs::MetadataExt as _;
+        if entry.dev() != opened.dev() || entry.ino() != opened.ino() {
+            return Err(refused("the folder created was replaced while it was being created"));
+        }
+    }
+    Ok(dir)
+}
+
+/// Test-only seams: callbacks that run at the two points no check can guard —
+/// after a pathname check and immediately before the anchored operation it
+/// guards, and after the replacing commit and before what it published is
+/// verified. A retained folder handle follows its folder when it is renamed and
+/// a replacing rename swaps whatever sits at the name (gap 46), so a test can
+/// only put the race inside those windows through a seam like this. Production
+/// builds compile them away.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod seams {
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn FnOnce()>;
+    type Slot = RefCell<Option<Hook>>;
+
+    thread_local! {
+        static AFTER_CHECK: Slot = const { RefCell::new(None) };
+        static AFTER_COMMIT: Slot = const { RefCell::new(None) };
+    }
+
+    fn run(slot: &'static std::thread::LocalKey<Slot>) {
+        let hook = slot.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// Run the next check-to-operation window's callback, while `name` under
+    /// `parent` is created or written into.
+    pub(super) fn arm_after_check(hook: impl FnOnce() + 'static) {
+        AFTER_CHECK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    /// Run the next post-commit callback, while the verified destination is
+    /// compared against what the commit published.
+    pub(super) fn arm_after_commit(hook: impl FnOnce() + 'static) {
+        AFTER_COMMIT.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn after_check() {
+        run(&AFTER_CHECK);
+    }
+
+    pub(super) fn after_commit() {
+        run(&AFTER_COMMIT);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+use seams::{after_check as run_after_check, after_commit as run_after_commit};
+
+/// Arm the check-to-operation seam for the next anchored creation or write
+/// (tests only; see `seams`).
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn arm_after_check(hook: impl FnOnce() + 'static) {
+    seams::arm_after_check(hook);
+}
+
+/// Arm the post-commit seam for the next replacing commit (tests only).
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn arm_after_commit(hook: impl FnOnce() + 'static) {
+    seams::arm_after_commit(hook);
+}
+
+#[cfg(not(all(test, not(target_arch = "wasm32"))))]
+fn run_after_check() {}
+
+#[cfg(not(all(test, not(target_arch = "wasm32"))))]
+fn run_after_commit() {}
 
 /// Walk (creating as needed) `rel` under the anchored `root_dir`, returning
 /// the deepest folder's handle plus every folder this call created. Each
@@ -1504,9 +1652,14 @@ fn ensure_parent_anchored(root_dir: &cap_std::fs::Dir, root: &Path, rel: &Path) 
                         remove_created(created);
                         return Err(refused("a folder on the way changed while it was being created"));
                     }
+                    // The window between that check and the `mkdir` below
+                    // cannot be closed (gap 46); a folder created in it is
+                    // removed through its retained handle by the checks that
+                    // follow, leaving the moved folder as it was.
+                    run_after_check();
                     match cur.create_dir(name) {
-                        Ok(()) => match cur.open_dir(name) {
-                            Ok(next) if next.metadata(".").is_ok_and(|m| m.is_dir()) => {
+                        Ok(()) => match open_created_dir(&cur, name) {
+                            Ok(next) => {
                                 // Record the open handle to the folder just
                                 // created: it is the identity cleanup removes
                                 // through, so a replacement that takes the
@@ -1535,11 +1688,6 @@ fn ensure_parent_anchored(root_dir: &cap_std::fs::Dir, root: &Path, rel: &Path) 
                                 drop(cur);
                                 remove_created(created);
                                 return Err(e);
-                            }
-                            Ok(_) => {
-                                drop(cur);
-                                remove_created(created);
-                                return Err(refused("a folder on the way is not a folder"));
                             }
                         },
                         // Another creator won the race: the folder is there, but
@@ -1631,6 +1779,12 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
         remove_created(created);
         return Err(refused("the destination folder changed while it was being written"));
     }
+    // The window between that check and the staging file's creation cannot be
+    // closed — a retained handle follows its folder when it is renamed
+    // (gap 46) — so the byte-writing below is rolled back through the same
+    // handle when the check after it fails, leaving the moved folder as it
+    // was. (`run_after_check` is the test seam inside this window.)
+    run_after_check();
     let mut options = cap_std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     for _ in 0..3 {
@@ -1773,7 +1927,7 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                             // above still guards the commit.
                             None if unbacked_replace => None,
                             None => {
-                                let _ = parent_dir.remove_file(&tmp);
+                                remove_staged_if_ours(&parent_dir, &tmp, &staged_meta, Some(&staged_id));
                                 drop(parent_dir);
                                 remove_created(created);
                                 return Err(std::io::Error::new(
@@ -1793,7 +1947,7 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                     // rather than replacing without knowing whether a
                     // previous file needs a recovery copy.
                     Err(e) => {
-                        let _ = parent_dir.remove_file(&tmp);
+                        remove_staged_if_ours(&parent_dir, &tmp, &staged_meta, Some(&staged_id));
                         drop(parent_dir);
                         remove_created(created);
                         return Err(e);
@@ -1811,14 +1965,14 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                     match try_link_commit(&parent_dir, &tmp, Path::new(file_name)) {
                         Ok(LinkCommit::Linked) => true,
                         Ok(LinkCommit::Appeared) => {
-                            let _ = parent_dir.remove_file(&tmp);
+                            remove_staged_if_ours(&parent_dir, &tmp, &staged_meta, Some(&staged_id));
                             drop(parent_dir);
                             remove_created(created);
                             return Err(refused("the destination appeared while it was being written"));
                         }
                         Ok(LinkCommit::Rename) => false,
                         Err(e) => {
-                            let _ = parent_dir.remove_file(&tmp);
+                            remove_staged_if_ours(&parent_dir, &tmp, &staged_meta, Some(&staged_id));
                             drop(parent_dir);
                             remove_created(created);
                             return Err(e);
@@ -1844,12 +1998,12 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                     &backed_dest,
                     unbacked_replace,
                 ) {
-                    // Remove the staging name only while it still is the
-                    // file this call staged: a replacement there belongs
-                    // to another writer and is left in place.
-                    if dest_is_staged(&parent_dir, Path::new(&tmp), &staged_meta, Some(&staged_id)) != Some(false) {
-                        let _ = parent_dir.remove_file(&tmp);
-                    }
+                    // Remove the staging name only while it is confirmed to
+                    // still be the file this call staged: a replacement there
+                    // belongs to another writer (and an entry that cannot be
+                    // identified at all is not proof of ours either), so it is
+                    // left in place.
+                    remove_staged_if_ours(&parent_dir, &tmp, &staged_meta, Some(&staged_id));
                     backed_up.iter().for_each(|bak| {
                         let _ = parent_dir.remove_file(bak);
                     });
@@ -1858,6 +2012,9 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                     return Err(e);
                 }
                 let commit_result = if linked { Ok(()) } else { parent_dir.rename(&tmp, &parent_dir, file_name) };
+                // Test seam: the window between the replacing commit and the
+                // verification of what it published.
+                run_after_commit();
                 return match commit_result {
                     Ok(()) => {
                         // Destination identity through the PARENT HANDLE,
@@ -1966,7 +2123,7 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                         if let Some(bak) = &backed_up {
                             let _ = parent_dir.remove_file(bak);
                         }
-                        let _ = parent_dir.remove_file(&tmp);
+                        remove_staged_if_ours(&parent_dir, &tmp, &staged_meta, Some(&staged_id));
                         drop(parent_dir);
                         remove_created(created);
                         Err(e)
@@ -2030,7 +2187,13 @@ fn verify_root_itself(dir: &cap_std::fs::Dir, root: &Path, asked: &Path) -> Resu
 /// `DELETE_ON_CLOSE` and deleted when that handle drops; the caller must have
 /// closed its own handle to the file first. On Windows, if the file has the
 /// read-only attribute, it is cleared first because `DELETE_ON_CLOSE` is
-/// refused for read-only files (MS-FSA 2.1.5.1).
+/// refused for read-only files (MS-FSA 2.1.5.1) — through a handle to the entry
+/// itself, and only while the entry is the file's one and only name: clearing
+/// the attribute through the pathname fails on a share (cap-primitives rebuilds
+/// the UNC path, cap-std#453) and its error used to be dropped, leaving
+/// read-only staging and backup files behind, while a hard-linked backup shares
+/// the destination's attributes and must not change them (if it is unlinked,
+/// the destination is still the file the backup was taken from).
 #[cfg(not(target_arch = "wasm32"))]
 fn remove_anchored(parent: &cap_std::fs::Dir, name: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
@@ -2053,12 +2216,26 @@ fn remove_anchored(parent: &cap_std::fs::Dir, name: &Path) -> std::io::Result<()
                 Ok(())
             }
             Err(e) if e.raw_os_error() == Some(5) => {
-                // ERROR_ACCESS_DENIED (5) — likely read-only. Clear the attribute and retry.
-                if let Ok(meta) = parent.metadata(name) {
-                    let mut perms = meta.permissions();
-                    perms.set_readonly(false);
-                    let _ = parent.set_permissions(name, perms);
+                // ERROR_ACCESS_DENIED (5) — likely read-only. Clear the attribute
+                // on a handle to the entry (FILE_READ_ATTRIBUTES |
+                // FILE_WRITE_ATTRIBUTES, reparse point not followed) and retry.
+                const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+                use cap_std::fs::MetadataExt as _;
+                let mut attr_opts = cap_std::fs::OpenOptions::new();
+                attr_opts.access_mode(0x0080 | FILE_WRITE_ATTRIBUTES).custom_flags(FILE_OPEN_REPARSE_POINT);
+                let entry = parent.open_with(name, &attr_opts)?;
+                // A hard-linked backup still shares the destination's attributes:
+                // clearing the read-only bit would change the destination too, so
+                // only an entry with exactly one name may have it cleared (an
+                // unavailable link count is no proof of that).
+                let links = entry.metadata().ok().and_then(|m| m.number_of_links());
+                if links != Some(1) {
+                    return Err(e);
                 }
+                let mut perms = entry.metadata()?.permissions();
+                perms.set_readonly(false);
+                entry.set_permissions(perms)?;
+                drop(entry);
                 let file = parent.open_with(name, &options)?;
                 drop(file);
                 Ok(())

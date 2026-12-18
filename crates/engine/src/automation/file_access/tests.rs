@@ -1350,7 +1350,7 @@ fn unc_root_export_publishes_into_existing_folders_and_refuses_a_missing_one() {
 #[test]
 fn pre_commit_refusal_refuses_a_replaced_staging_entry() {
     let f = Fixture::new("staging-replaced");
-    let dir = cap_std::fs::Dir::open_ambient_dir(&f.0.join("root"), cap_std::ambient_authority()).unwrap();
+    let dir = cap_std::fs::Dir::open_ambient_dir(f.0.join("root"), cap_std::ambient_authority()).unwrap();
     let staging = Path::new("out.figcraft.tmp-figcraft-test");
     let dest = Path::new("out.figcraft");
     std::fs::write(f.0.join("root/out.figcraft"), b"original destination").unwrap();
@@ -1387,4 +1387,235 @@ fn mismatch_after_commit_keeps_and_names_the_recovery_backup() {
     assert!(shown.contains("previous file is kept at") && shown.contains("out.figcraft.bak-figcraft-7-3"), "{shown}");
     let unbacked = super::mismatch_after_commit_error(&None).to_string();
     assert!(unbacked.contains("(no backup was possible)"), "{unbacked}");
+}
+
+/// Regression for the link-at-the-staging-name hole: a replacing rename moves
+/// the entry itself, so a relative symbolic link to the staged file (moved to a
+/// sibling name) left at the staging name is NOT the staged file — neither the
+/// pre-commit guard nor the post-commit verification may follow it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_link_at_the_staging_name_is_not_the_staged_file() {
+    let f = Fixture::new("staging-link");
+    let dir = cap_std::fs::Dir::open_ambient_dir(f.0.join("root"), cap_std::ambient_authority()).unwrap();
+    let staging = Path::new("out.figcraft.tmp-figcraft-test");
+    let dest = Path::new("out.figcraft");
+    std::fs::write(f.0.join("root/out.figcraft"), b"original destination").unwrap();
+    std::fs::write(f.0.join("root").join(staging), b"staged bytes").unwrap();
+    let staged = dir.open(staging).unwrap();
+    let staged_meta = staged.metadata().ok();
+    let staged_id = super::file_identity(&staged).expect("the staged handle has an identity");
+    drop(staged);
+    let no_backup: Option<PathBuf> = None;
+    let no_dest: super::BackedDest = None;
+    assert_eq!(super::dest_is_staged(&dir, staging, &staged_meta, Some(&staged_id)), Some(true), "the staged file itself still verifies");
+    // Another writer moves the staged file to a sibling name and leaves a
+    // relative link to it at the staging name: the rename would publish the
+    // link, and the link's target is still the staged bytes.
+    std::fs::rename(f.0.join("root").join(staging), f.0.join("root/elsewhere")).unwrap();
+    if !symlink_file(Path::new("elsewhere"), &f.0.join("root").join(staging)) {
+        eprintln!("skipped: symbolic links are not available here");
+        return;
+    }
+    assert_eq!(
+        super::dest_is_staged(&dir, staging, &staged_meta, Some(&staged_id)),
+        Some(false),
+        "a link at the staging name is not the staged file, though it points at it"
+    );
+    let e = super::pre_commit_refusal(&dir, dest.as_os_str(), staging, &staged_meta, Some(&staged_id), false, &no_backup, &no_dest, true)
+        .expect("a link at the staging name must refuse the replacing commit");
+    assert!(e.to_string().contains("staged file changed"), "{e}");
+    // The same for the destination check after a commit: a link left at the
+    // destination name is not the file that was written.
+    std::fs::remove_file(f.0.join("root/out.figcraft")).unwrap();
+    assert!(symlink_file(Path::new("elsewhere"), &f.0.join("root/out.figcraft")), "the destination link is created");
+    assert_eq!(super::dest_is_staged(&dir, dest, &staged_meta, Some(&staged_id)), Some(false), "a link at the destination is not the committed file");
+    assert_eq!(std::fs::read(f.0.join("root/elsewhere")).unwrap(), b"staged bytes");
+}
+
+/// Regression for the cleanup guarantee: the staging name is removed only while
+/// it is confirmed to still be the staged file. An entry that cannot be
+/// identified at all (no metadata identity to compare, and an open that fails —
+/// here a file no account may read) is left in place, never deleted.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[test]
+fn cleanup_leaves_an_unidentified_staging_replacement_in_place() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = Fixture::new("cleanup-unidentified");
+    let dir = cap_std::fs::Dir::open_ambient_dir(f.0.join("root"), cap_std::ambient_authority()).unwrap();
+    let staging = Path::new("out.figcraft.tmp-figcraft-test");
+    let replacement = f.0.join("root").join(staging);
+    std::fs::write(&replacement, b"another writer's entry").unwrap();
+    std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Our own staged file, whose identity no longer matches anything on disk.
+    std::fs::write(f.0.join("root/ours"), b"staged bytes").unwrap();
+    let ours = dir.open("ours").unwrap();
+    let our_id = super::file_identity(&ours).expect("the staged handle has an identity");
+    drop(ours);
+    std::fs::remove_file(f.0.join("root/ours")).unwrap();
+    // No metadata identity (the staged metadata is unknown), so the check can
+    // only answer through the open, which fails for the unreadable entry.
+    let no_meta: Option<cap_std::fs::Metadata> = None;
+    assert_ne!(
+        super::dest_is_staged(&dir, staging, &no_meta, Some(&our_id)),
+        Some(true),
+        "an entry that cannot be looked at is never confirmed as ours"
+    );
+    super::remove_staged_if_ours(&dir, staging, &no_meta, Some(&our_id));
+    assert!(std::fs::symlink_metadata(&replacement).is_ok(), "the unidentifiable replacement survives the cleanup");
+    let _ = std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o600));
+
+    // A staging name that still is the staged file is removed, as before.
+    let f2 = Fixture::new("cleanup-ours");
+    let dir2 = cap_std::fs::Dir::open_ambient_dir(f2.0.join("root"), cap_std::ambient_authority()).unwrap();
+    std::fs::write(f2.0.join("root").join(staging), b"staged bytes").unwrap();
+    let staged = dir2.open(staging).unwrap();
+    let meta = staged.metadata().ok();
+    let id = super::file_identity(&staged).expect("the staged handle has an identity");
+    drop(staged);
+    super::remove_staged_if_ours(&dir2, staging, &meta, Some(&id));
+    assert!(std::fs::symlink_metadata(f2.0.join("root").join(staging)).is_err(), "the staged file itself is removed");
+}
+
+/// Cleanup leaves a replacement folder in place even when that folder is empty:
+/// an empty folder is what a name-based removal would delete, so this is the
+/// case that tells the recorded identity apart from the name. (The existing
+/// replacement test makes the folder non-empty, which `rmdir` refuses anyway.)
+#[cfg(unix)]
+#[test]
+fn cleanup_leaves_an_empty_replacement_folder_in_place() {
+    let f = Fixture::new("cleanup-empty-replacement");
+    let roots = Arc::new(f.rw());
+    let root_dir = roots.write_dirs[0].try_clone().unwrap();
+    let root = roots.write[0].clone();
+    let (parent, created) = super::ensure_parent_anchored(&root_dir, &root, Path::new("a/b")).unwrap();
+    drop(parent);
+    std::fs::remove_dir(f.p("root/a/b")).unwrap();
+    std::fs::create_dir(f.p("root/a/b")).unwrap();
+    super::remove_created(created);
+    assert!(Path::new(&f.p("root/a/b")).is_dir(), "the empty replacement folder is left in place");
+}
+
+/// A folder this write created is recorded only when the created name is still
+/// a real folder: a link put at that name (which `open_dir` would follow) is
+/// refused instead of recording its target as this write's creation.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[test]
+fn a_created_folder_name_that_is_a_link_is_not_recorded() {
+    let f = Fixture::new("created-link");
+    let dir = cap_std::fs::Dir::open_ambient_dir(f.0.join("root"), cap_std::ambient_authority()).unwrap();
+    std::fs::create_dir(f.0.join("root/real")).unwrap();
+    super::open_created_dir(&dir, std::ffi::OsStr::new("real")).expect("a real folder opens");
+    let missing = super::open_created_dir(&dir, std::ffi::OsStr::new("absent")).expect_err("a missing name stays NotFound");
+    assert_eq!(missing.kind(), std::io::ErrorKind::NotFound, "the caller recreates a vanished folder");
+    if !symlink_dir(&f.0.join("root/sub"), &f.0.join("root/link")) {
+        eprintln!("skipped: symbolic links are not available here");
+        return;
+    }
+    let err = super::open_created_dir(&dir, std::ffi::OsStr::new("link")).expect_err("a link is not the folder this call created");
+    assert!(err.to_string().contains("not a folder"), "{err}");
+}
+
+/// A copied recovery backup keeps the source's own permissions — the whole
+/// mode, not only the read-only bit — so a private destination is never
+/// exposed through its backup.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[test]
+fn a_copied_recovery_backup_keeps_the_sources_permissions() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = Fixture::new("copy-backup-mode");
+    let dir = cap_std::fs::Dir::open_ambient_dir(f.0.join("root"), cap_std::ambient_authority()).unwrap();
+    for mode in [0o600, 0o640, 0o400, 0o644] {
+        let src = f.0.join("root/src.bin");
+        let _ = std::fs::remove_file(&src);
+        std::fs::write(&src, b"private bytes").unwrap();
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(mode)).unwrap();
+        let bak = PathBuf::from(format!("src.bin.bak-figcraft-{mode:o}"));
+        super::copy_backup(&dir, Path::new("src.bin"), &bak).expect("the backup is copied");
+        let meta = std::fs::metadata(f.0.join("root").join(&bak)).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o7777, mode, "the backup has the source's own mode ({mode:o})");
+        assert_eq!(std::fs::read(f.0.join("root").join(&bak)).unwrap(), b"private bytes");
+        assert_eq!(meta.permissions().mode() & !mode & 0o077, 0, "no group or other access the source does not grant ({mode:o})");
+    }
+}
+
+/// The check before an anchored creation cannot close the window before the
+/// operation it guards — a retained folder handle follows its folder when it is
+/// renamed (gap 46). The bytes it stages in that window are rolled back through
+/// the same handle, so the moved folder is left exactly as it was: no staging
+/// file and nothing published.
+#[cfg(unix)]
+#[test]
+fn a_parent_moved_before_staging_keeps_the_moved_folder_untouched() {
+    let f = Fixture::new("moved-staging");
+    let roots = Arc::new(f.rw());
+    let target = f.p("root/sub/out.figcraft");
+    let moved = f.0.join("moved-root");
+    let (from, to) = (roots.write[0].clone(), moved.clone());
+    super::arm_after_check(move || {
+        std::fs::rename(from, to).expect("the root is moved inside the check-to-write window");
+    });
+    confined(Some(&roots), || {
+        let e = super::write(&target, b"new bytes").expect_err("a folder moved mid-write refuses the write");
+        assert!(e.to_string().contains("changed while it was being written"), "{e}");
+    });
+    assert!(moved.join("sub").is_dir(), "the moved folder is still there");
+    let leftovers: Vec<_> = std::fs::read_dir(moved.join("sub")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    assert!(leftovers.is_empty(), "the moved folder holds no staging file: {leftovers:?}");
+    assert!(!moved.join("sub/out.figcraft").exists(), "nothing was published in the moved folder");
+}
+
+/// The same window for folder creation: a folder created in a parent that moved
+/// inside the window is removed again through its retained handle, so the moved
+/// folder keeps no folder this write created.
+#[cfg(unix)]
+#[test]
+fn a_parent_moved_before_creating_a_folder_keeps_the_moved_folder_untouched() {
+    let f = Fixture::new("moved-mkdir");
+    let roots = Arc::new(f.rw());
+    let target = f.p("root/fresh/out.figcraft");
+    let moved = f.0.join("moved-root");
+    let (from, to) = (roots.write[0].clone(), moved.clone());
+    super::arm_after_check(move || {
+        std::fs::rename(from, to).expect("the root is moved inside the check-to-create window");
+    });
+    confined(Some(&roots), || {
+        let e = super::write(&target, b"new bytes").expect_err("a folder moved mid-create refuses the write");
+        assert!(e.to_string().contains("changed while it was being created"), "{e}");
+    });
+    assert!(moved.is_dir(), "the moved folder is still there");
+    let leftovers: Vec<_> = std::fs::read_dir(&moved).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    assert_eq!(leftovers, vec!["in.txt".to_string(), "sub".to_string()], "the moved folder holds only what it held before: {leftovers:?}");
+}
+
+/// A commit whose published entry is no longer the staged file (another writer
+/// published between the rename and its verification) keeps the recovery copy
+/// on disk and names it in the error: the previous file is not lost, and the
+/// newer export stays.
+#[cfg(unix)]
+#[test]
+fn a_commit_whose_entry_is_not_the_staged_file_keeps_the_backup_on_disk() {
+    let f = Fixture::new("commit-mismatch");
+    let roots = Arc::new(f.rw());
+    let target = f.p("root/in.txt");
+    let dir = f.0.join("root");
+    super::arm_after_commit(move || {
+        std::fs::remove_file(dir.join("in.txt")).expect("the committed name is removed inside the commit window");
+        std::fs::write(dir.join("in.txt"), b"another writer's export").expect("another export takes the name");
+    });
+    confined(Some(&roots), || {
+        let e = super::write(&target, b"our bytes").expect_err("a destination that is not our staged file is not reported as success");
+        let shown = e.to_string();
+        assert!(shown.contains("the previous file is kept at"), "{shown}");
+        assert!(shown.contains(".bak-figcraft"), "the error names the recovery copy: {shown}");
+    });
+    let backups: Vec<_> = std::fs::read_dir(f.0.join("root"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().contains(".bak-figcraft")))
+        .collect();
+    assert_eq!(backups.len(), 1, "exactly one recovery copy is kept: {backups:?}");
+    assert_eq!(std::fs::read(&backups[0]).unwrap(), b"in", "the recovery copy holds the previous file's bytes");
+    assert_eq!(std::fs::read(&target).unwrap(), b"another writer's export", "the newer export stays in place");
 }
