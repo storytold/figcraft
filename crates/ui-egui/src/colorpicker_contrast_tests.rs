@@ -83,10 +83,11 @@ fn lines_on_the_area(u: &mut Ui) -> usize {
 #[test]
 fn grey_text_fails_aa_and_the_level_switches_to_aaa() {
     let mut u = picker_on_grey_text(None, None);
-    assert_eq!(contrast_names(&mut u), ["Contrast 4.4:1, fails AA"], "#777 on white is just short of 4.5:1");
+    assert!(contrast_names(&mut u).is_empty(), "the ratio starts hidden");
     assert!(!nodes(&mut u).iter().any(|n| n.label() == Some("AAA")), "closed, the section has no level choice");
     click(&mut u, "Contrast");
     assert!(u.app.session.prefs.contrast_open, "opening the section is kept in the preferences");
+    assert_eq!(contrast_names(&mut u), ["Contrast 4.4:1, fails AA"], "#777 on white is just short of 4.5:1");
     click(&mut u, "AAA");
     assert_eq!(contrast_names(&mut u), ["Contrast 4.4:1, fails AAA"]);
     assert!(u.app.session.prefs.contrast_aaa, "the level is kept in the preferences");
@@ -108,6 +109,7 @@ fn a_category_picked_by_hand_changes_what_passes() {
 #[test]
 fn a_click_on_a_failing_result_moves_the_colour_to_one_that_passes() {
     let mut u = picker_on_grey_text(None, None);
+    click(&mut u, "Contrast");
     let before = u.app.session.doc().unwrap().clone();
     click(&mut u, "Contrast 4.4:1, fails AA");
     let names = contrast_names(&mut u);
@@ -134,6 +136,7 @@ fn the_fix_keeps_a_translucent_fills_opacity() {
     assert!(colour_alpha(&fill(&u)) < 1.0 && fill(&u).opacity < 1.0, "the alpha is in both the colour and the paint: {:?}", fill(&u));
     // The alpha that shows: the paint's opacity folded into its colour's.
     let alpha = |u: &Ui| fill(u).solid_color().unwrap().a;
+    click(&mut u, "Contrast");
     let before = alpha(&u);
     let names = contrast_names(&mut u);
     assert!(names.len() == 1 && names[0].ends_with("fails AA"), "{names:?}");
@@ -152,17 +155,19 @@ fn an_open_section_draws_where_colours_pass_on_the_colour_area() {
     assert!(lines_on_the_area(&mut u) > 0, "open, a line parts the darker colours that pass on white");
     click(&mut u, "Contrast");
     assert_eq!(lines_on_the_area(&mut u), 0, "closing it takes the lines away");
+    assert!(contrast_names(&mut u).is_empty(), "closing it also hides the ratio");
 }
 
 #[test]
 fn no_ratio_over_a_gradient_and_no_row_for_a_stroke() {
     let gradient = json!([{"type": "linearGradient", "stops": ["#ff0000", "#0000ff"]}]);
     let mut u = picker_on_grey_text(Some(gradient), None);
+    click(&mut u, "Contrast");
     assert_eq!(contrast_names(&mut u), ["Contrast: no solid color behind"], "a gradient behind has no single ratio");
-    u.app.session.prefs.contrast_open = true;
     nodes(&mut u);
     assert_eq!(lines_on_the_area(&mut u), 0, "nor any line");
     let mut u = picker_on_grey_text(None, Some(|t| PickerTarget::Paint { fills: false, index: 0, ids: vec![t] }));
+    assert!(!nodes(&mut u).iter().any(|n| n.label() == Some("Contrast")));
     assert!(contrast_names(&mut u).is_empty(), "a stroke's picker has no contrast row");
 }
 
@@ -191,7 +196,12 @@ fn a_variable_from_libraries_binds_the_paint_the_picker_edited() {
     u.app.ui.style_grid = false;
     u.app.ui.picker = Some(PickerTarget::Paint { fills: true, index: 1, ids: vec![r] });
     click(&mut u, "Libraries");
-    nodes(&mut u);
+    let library = nodes(&mut u);
+    let control = |label| library.iter().find(|n| n.label() == Some(label)).unwrap_or_else(|| panic!("missing {label}"));
+    let search = control("Search color styles and variables").bounds().unwrap();
+    let view = control("Show as grid").bounds().unwrap();
+    assert!(search.x1 <= view.x0 && search.y0 < view.y1 && search.y1 > view.y0, "search and view share a row");
+    assert!(!library.iter().flat_map(|n| [n.label(), n.value()]).flatten().any(|s| s.starts_with("No styles yet")));
     click(&mut u, "accent");
     let doc = u.app.session.doc().unwrap();
     let n = doc.node(r).unwrap();

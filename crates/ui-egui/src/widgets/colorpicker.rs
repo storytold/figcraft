@@ -1459,9 +1459,9 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
         }
         // Until a file is chosen the Image tab shows its placeholder, not the paint it will replace.
         let placeholder = image_pending(ui.ctx(), &target);
-        let mut edit_color: Option<Color> = match &paint.kind {
-            PaintKind::Solid { color } if !placeholder => Some(color.with_alpha(color.a * paint.opacity)),
-            _ => None,
+        let (mut edit_color, contrast_target) = match &paint.kind {
+            PaintKind::Solid { color } if !placeholder => (Some(color.with_alpha(color.a * paint.opacity)), contrast_layer(app, &target)),
+            _ => (None, None),
         };
         let sel_stop_id = stop_id();
         if let (PaintKind::Gradient(g), false) = (paint.kind.clone(), placeholder) {
@@ -1554,8 +1554,8 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
             if done {
                 finish(app);
             }
-            if matches!(paint.kind, PaintKind::Solid { .. })
-                && let Some((id, at)) = contrast_layer(app, &target)
+            if app.session.prefs.contrast_open
+                && let Some((id, at)) = contrast_target
                 && contrast_row(app, ui, id, at, &t)
             {
                 // The failing result was clicked: the nearest colour of this hue that passes.
@@ -1584,6 +1584,19 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
                     if widgets::swatch(ui, &Paint::solid(*c), 14.0).on_hover_text(c.to_hex()).clicked() {
                         set_color(app, &target, &mut paint, *c, sel_stop_id, ui);
                     }
+                }
+            });
+        }
+        if contrast_target.is_some() {
+            widgets::start_row(ui, 16.0, |ui| {
+                let open = app.session.prefs.contrast_open;
+                let label = tr("Contrast");
+                let toggle =
+                    widgets::button(ui, label, open, true).on_hover_text(tr("Show the level's choice and where colors pass on the color area"));
+                crate::a11y::disclosure(&toggle, label, open);
+                if toggle.clicked() {
+                    app.session.prefs.contrast_open = !open;
+                    app.save_prefs();
                 }
             });
         }
@@ -1739,16 +1752,11 @@ fn category_name(c: Category) -> &'static str {
     }
 }
 
-/// The contrast section: a header that opens and closes it, with the WCAG contrast of the edited
-/// fill against what is behind its layer at its other end and a pass or fail mark (a check or a
-/// cross, not colour alone) for the level chosen; a failing result is a button that asks for the
-/// nearest colour that passes (true when clicked). Open, it shows the category judged by, what
-/// it needs and the AA or AAA choice, and the colour area draws its lines. The choices are kept
-/// in the preferences.
+/// The open section shows the contrast ratio, category and level. Clicking a failing ratio
+/// requests the nearest passing colour.
 fn contrast_row(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Option<usize>, t: &Tokens) -> bool {
     let contrast = app.session.doc().ok().and_then(|d| figcraft_engine::contrast::of_layer(d, id, at));
     let aaa = app.session.prefs.contrast_aaa;
-    let open = app.session.prefs.contrast_open;
     let level = if aaa { "AAA" } else { "AA" };
     let mut fails = false;
     // What the header's end shows, its accessible name and description, the pass or fail mark,
@@ -1775,25 +1783,10 @@ fn contrast_row(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Option<usize>, t:
         }
     };
     let rtl = widgets::rtl(ui);
-    // 1. The header, inset 16 from the picker's sides: the chevron and "Contrast" at its start.
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), widgets::FIELD_H), Sense::hover());
-    let inner = Rect::from_min_max(pos2(row.min.x + 16.0, row.min.y), pos2(row.max.x - 16.0, row.max.y));
-    let label = tr("Contrast");
-    let title = ui.painter().layout_no_wrap(label.to_string(), regular(11.0), t.text_secondary);
-    // The chevron's box starts 6 before the inset, so the chevron itself lines up with the rows'.
-    let toggle_r = widgets::flip_rect(rtl, row, Rect::from_min_size(pos2(inner.min.x - 6.0, row.min.y), vec2(title.size().x + 26.0, row.height())));
-    let toggle = ui.interact(toggle_r, Id::unique("cp_contrast_open"), Sense::click());
-    // A disclosure, not the button a tip would name it as.
-    let toggle = toggle.on_hover_text(tr("Show the level's choice and where colors pass on the color area"));
-    crate::a11y::disclosure(&toggle, label, open);
-    if toggle.hovered() {
-        ui.painter().rect_filled(toggle_r, CornerRadius::same(4), t.hover);
-    }
-    let chevron = Rect::from_center_size(pos2(widgets::flip_x(rtl, toggle_r, toggle_r.min.x + 11.0), row.center().y), vec2(10.0, 10.0));
-    icons::paint(ui.painter(), chevron, widgets::disclosure_icon(open, rtl), t.icon_secondary);
-    let title_x = if rtl { toggle_r.max.x - 22.0 - title.size().x } else { toggle_r.min.x + 22.0 };
-    ui.painter().galley(pos2(title_x, row.center().y - title.size().y / 2.0), title, t.text_secondary);
-    // 2. At its end, the ratio with the mark and the level, or why there is none.
+    let inner = row.shrink2(vec2(16.0, 0.0));
+    let (start, align) = if rtl { (inner.right_center(), Align2::RIGHT_CENTER) } else { (inner.left_center(), Align2::LEFT_CENTER) };
+    ui.painter().text(start, align, tr("Contrast"), regular(11.0), t.text_secondary);
     let color = if mark.is_some() { t.text } else { t.text_secondary };
     let ratio = ui.painter().layout_no_wrap(shown, regular(11.0), color);
     let level_g = mark.map(|_| ui.painter().layout_no_wrap(level.to_string(), regular(11.0), color));
@@ -1827,14 +1820,6 @@ fn contrast_row(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Option<usize>, t:
         let r = place(x, g.size().x);
         ui.painter().galley(pos2(r.min.x, row.center().y - g.size().y / 2.0), g, color);
     }
-    if toggle.clicked() {
-        app.session.prefs.contrast_open = !open;
-        app.save_prefs();
-    }
-    if !open {
-        return fix_clicked;
-    }
-    // 3. Open: the category judged by, the layer's own unless one is picked by hand.
     let picked = app.session.prefs.contrast_category;
     let automatic = match contrast.map(|c| c.category()) {
         Some(c) => trf("{category} (automatic)", &[("category", &category_name(c))]),
@@ -1861,7 +1846,7 @@ fn contrast_row(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Option<usize>, t:
         app.session.prefs.contrast_category = c;
         app.save_prefs();
     }
-    // 4. What the level needs at the start, the level's choice at the end.
+    // What the level needs at the start, the level's choice at the end.
     let mut chosen = None;
     widgets::start_row(ui, 16.0, |ui| {
         if let Some(needs) = &needs {
