@@ -202,15 +202,14 @@ pub(crate) fn copy_group(from: &Node, to: &mut Node, g: &str) {
         "fills" => {
             to.fills = from.fills.clone();
             to.styles.fill = from.styles.fill.clone();
-            // A vector's region paints are its fills too.
-            if let (NodeKind::Vector { network: a }, NodeKind::Vector { network: b }) = (&from.kind, &mut to.kind)
-                && a.regions.len() == b.regions.len()
+        }
+        // One vector region's paints, link and bindings (`regionFill/<index>`).
+        _ if g.starts_with(REGION_FILL) => {
+            if let Some(i) = g.strip_prefix(REGION_FILL).and_then(|i| i.parse::<usize>().ok())
+                && let (NodeKind::Vector { network: a }, NodeKind::Vector { network: b }) = (&from.kind, &mut to.kind)
+                && let (Some(source), Some(target)) = (a.regions.get(i), b.regions.get_mut(i))
             {
-                for (x, y) in a.regions.iter().zip(b.regions.iter_mut()) {
-                    y.fills = x.fills.clone();
-                    y.fill_style = x.fill_style.clone();
-                    y.bound = x.bound.clone();
-                }
+                target.take_fills_of(source);
             }
         }
         "strokes" => {
@@ -354,6 +353,10 @@ pub(crate) fn path_map(doc: &Document, root: NodeId, src_names: bool) -> BTreeMa
 /// (`componentProperties/<name>`): a boolean property takes a boolean variable, a text property a
 /// string variable.
 pub const PROP_BINDING: &str = "componentProperties/";
+
+/// The override group of one vector region's paints (`regionFill/<index>`): a region that kept
+/// the paints it showed when its style was deleted, apart from the layer's own `fills`.
+pub(crate) const REGION_FILL: &str = "regionFill/";
 
 /// Give `to` the component property bindings of instance `from` (they go with its property
 /// values, which an instance keeps across rebuilds).

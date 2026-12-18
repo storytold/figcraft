@@ -276,6 +276,9 @@ fn deleting_styles_keeps_an_instance_showing_its_own_modes() {
     for n in [inst_shape, inst_vector] {
         assert!(!node(&s, n).overrides.contains("fills"), "no fill override before the delete");
     }
+    // The main vector's own fill is apart from its region's: editing it leaves the dark region be.
+    run(&mut s, "node.set", json!({"id": vector, "props": {"fills": ["#FF0000"]}}));
+    assert_eq!(region_hex(&s, inst_vector), before.3, "a layer-wide fill edit keeps the region's colour");
     run(&mut s, "style.delete", json!({"styles": [surface, other]}));
     assert!(s.doc().unwrap().styles.is_empty());
     assert_eq!(shown(&s), before, "every layer and region looks the same");
@@ -283,12 +286,19 @@ fn deleting_styles_keeps_an_instance_showing_its_own_modes() {
     assert!([vector, inst_vector].iter().all(|n| region_style(&s, *n).is_none()), "the regions lost theirs");
     s.undo().unwrap();
     assert_eq!(s.doc().unwrap().styles.len(), 2);
+    assert_eq!(shown(&s), before, "undo restores the links in each layer's mode");
     for (n, st) in [(shape, &surface), (inst_shape, &surface), (other_layer, &other)] {
         assert_eq!(link(&s, n, "paint").as_deref(), Some(st.as_str()), "{n:?}: link back");
     }
     for n in [vector, inst_vector] {
         assert_eq!(region_style(&s, n).as_deref(), Some(surface.as_str()), "{n:?}: region link back");
     }
+    // An instance vector with a fill of its own still takes the main's region edits.
+    run(&mut s, "node.set", json!({"id": inst_vector, "props": {"fills": ["#00FF00"]}}));
+    assert!(node(&s, inst_vector).overrides.contains("fills"));
+    run(&mut s, "fill.set", json!({"ids": [vector], "regions": [0], "index": 0, "color": "#0000FF"}));
+    assert_eq!(region_hex(&s, inst_vector), "0000FF", "the main's region edit reaches the instance");
+    assert_eq!(hex(&s, inst_vector), ["00FF00"], "the instance keeps its layer fill");
 }
 
 /// The colour of a vector's first region.
