@@ -598,7 +598,9 @@ fn variant_properties_follow_string_variables() {
         NodeKind::Instance { component, .. } => component,
         _ => panic!(),
     };
-    assert!(s.execute("variable.bind", &json!({"ids": [i], "field": "componentProperties/State", "variable": "count"})).is_err());
+    // A number naming no variant (`1`) binds and leaves the variant as it is.
+    ex(&mut s, "variable.bind", json!({"ids": [i], "field": "componentProperties/State", "variable": "count"}));
+    assert_eq!(main(&s), variants[0]);
     ex(&mut s, "variable.bind", json!({"ids": [i], "field": "componentProperties/State", "variable": "state"}));
     assert_eq!(main(&s), variants[0]);
     ex(&mut s, "variable.setMode", json!({"ids": [i], "collection": "UI", "mode": "Busy"}));
