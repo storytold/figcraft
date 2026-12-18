@@ -40,8 +40,8 @@ pub const READ_COMMANDS: &[&str] = &[
 /// `component_mappings`, `design_documents`).
 const HELPER_COMMANDS: &[&str] = &["codeConnect.list", "library.list"];
 
-/// The window methods the reading tools call beside `engine.execute`.
-const READ_METHODS: &[&str] = &["document.inspect", "node.get", "ui.render", "ui.screenshot", "ui.inspect"];
+/// The window methods the reading tools call beside `engine.execute` and `ui.render`.
+const READ_METHODS: &[&str] = &["document.inspect", "node.get", "ui.screenshot", "ui.inspect"];
 
 /// Whether the window may run one call (`method` with `params`) for a Developer Mode turn: what
 /// the reading tools send, and nothing else. The window checks every call with it, so a tool the
@@ -49,6 +49,7 @@ const READ_METHODS: &[&str] = &["document.inspect", "node.get", "ui.render", "ui
 pub fn dispatch_allows(method: &str, params: &Value) -> bool {
     match method {
         "engine.execute" => params.get("command").and_then(Value::as_str).is_some_and(|c| READ_COMMANDS.contains(&c) || HELPER_COMMANDS.contains(&c)),
+        "ui.render" => params.get("path").is_none(),
         m => READ_METHODS.contains(&m),
     }
 }
@@ -320,7 +321,9 @@ mod tests {
         // The window's own check: reading calls pass, edits and gestures don't.
         assert!(dispatch_allows("engine.execute", &json!({"command": "inspect.code"})));
         assert!(dispatch_allows("node.get", &json!({"id": 1})));
+        assert!(dispatch_allows("ui.render", &json!({"ids": [1], "scale": 2})));
         for (method, params) in [
+            ("ui.render", json!({"ids": [1], "scale": 2, "path": "preview.png"})),
             ("engine.execute", json!({"command": "node.create"})),
             ("engine.execute", json!({"command": "file.exportLayers"})),
             ("engine.execute", json!({})),

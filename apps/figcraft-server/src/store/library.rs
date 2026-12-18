@@ -40,7 +40,8 @@ fn known_assets(counts: Vec<(String, u32)>) -> Vec<(String, u32)> {
 
 /// A kept list of statistics, or an empty one when it is missing or damaged (it starts over).
 fn read_kept<T: serde::de::DeserializeOwned>(path: &Path) -> Vec<T> {
-    if !path.exists() {
+    // Missing: empty. A stat error falls through so read_capped reports it below.
+    if !path.try_exists().unwrap_or(true) {
         return Vec::new();
     }
     let bytes = match disk::read_capped(path, MAX_USAGE_FILE) {
