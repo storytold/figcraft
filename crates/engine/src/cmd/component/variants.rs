@@ -98,11 +98,11 @@ fn slash_variants(names: &[String], taken: &BTreeSet<String>) -> Option<(Option<
 /// Wrap `ids` (z-sorted main components) in a new component set, each with the component
 /// properties any of them has. Slash-named components become the variants of a set named after
 /// their shared first segment ([`slash_variants`]); otherwise names not already in prop=value
-/// form become "Property 1=Default", "Property 1=VariantN". Returns the set.
+/// form get "Default" or "VariantN" under the first free numbered property. Returns the set.
 fn make_variant_set(cmd: &str, doc: &mut Document, ids: &[NodeId]) -> Result<NodeId> {
     let names: Vec<String> = ids.iter().map(|i| doc.node(*i).map(|n| n.name.clone()).unwrap_or_default()).collect();
     // Component properties the variants will share: a variant property can't take their names.
-    let taken: BTreeSet<String> = ids
+    let mut taken: BTreeSet<String> = ids
         .iter()
         .filter_map(|i| match doc.node(*i).map(|n| &n.kind) {
             Some(NodeKind::Component { props, .. }) => Some(props.keys().cloned()),
@@ -119,6 +119,7 @@ fn make_variant_set(cmd: &str, doc: &mut Document, ids: &[NodeId]) -> Result<Nod
             doc.get_mut(*i)?.name = name;
         }
     } else {
+        taken.extend(names.iter().flat_map(|name| variant_props(name).into_keys()));
         let prop = free_props(&taken).next().unwrap_or_default();
         for (k, i) in ids.iter().enumerate() {
             let node = doc.get_mut(*i)?;

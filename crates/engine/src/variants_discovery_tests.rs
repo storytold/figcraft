@@ -275,6 +275,24 @@ fn numbered_fallback_leaves_an_existing_property_name_alone() {
     healthy(&s);
 }
 
+#[test]
+fn numbered_fallback_skips_explicit_variant_properties() {
+    let mut s = Session::new();
+    let explicit = component(&mut s, "Property 2=Variant2", 0.0);
+    let fallback = component(&mut s, "Chip/Small", 200.0);
+    let label = idv(&ex(&mut s, "text.create", json!({"text": "Chip", "parent": explicit, "props": {"name": "Label"}})));
+    ex(&mut s, "component.addProperty", json!({"id": explicit, "name": "Property 1", "type": "text", "layer": label}));
+    let set = idv(&ex(&mut s, "component.combineVariants", json!({"ids": [explicit, fallback]})));
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": set})));
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"Property 1": "Buy"}}));
+    assert_eq!(crate::components::tests::chars(&s, kids(&s, i)[1]), "Buy");
+    for (prop, target) in [("Property 3", fallback), ("Property 2", explicit)] {
+        ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {prop: "Variant2"}}));
+        assert!(matches!(node(&s, i).kind, NodeKind::Instance { component, .. } if component == target));
+    }
+    healthy(&s);
+}
+
 /// A value every component shares is still a choice: the set is named after the first segment only.
 /// A comma in that first segment doesn't stop the rest becoming values.
 #[test]
