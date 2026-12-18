@@ -82,7 +82,7 @@ fn someone_waits_unseen_until_let_in_and_both_ends_have_one_code() {
     std::thread::sleep(Duration::from_millis(200));
     gp.events.extend(gp.inbox.drain());
     assert!(welcomes(&gp.events) == 0 && hp.joined().is_empty(), "nothing before being let in: {:?}", gp.events);
-    host.answer(k.id, true);
+    host.answer(k.id, true).unwrap();
     gp.wait("the welcome", |e| welcomes(e) == 1);
     let access = gp.events.iter().find_map(|e| if let Event::Welcome { info, .. } = e { Some(info.access) } else { None });
     assert_eq!(access, Some(Access::View));
@@ -102,7 +102,7 @@ fn an_invite_works_for_one_person_and_the_sessions_own_token_for_nobody() {
     let first = waiting(&hp.events)[0].clone();
     // The same link got around: each has a connection, so a code, of their own.
     assert_ne!(first.code, second.code);
-    host.answer(first.id, true);
+    host.answer(first.id, true).unwrap();
     ap.wait("the welcome", |e| welcomes(e) == 1);
     bp.wait("a refusal", failed);
     let (_c, mut cp) = join(&inv, "Cy");
@@ -119,7 +119,7 @@ fn turning_someone_away_ends_their_invite() {
     let inv = invite(&host, Access::Edit);
     let (_a, mut ap) = join(&inv, "Ada");
     let k = knock(&mut hp, 1);
-    host.answer(k.id, false);
+    host.answer(k.id, false).unwrap();
     ap.wait("a refusal", failed);
     let (_b, mut bp) = join(&inv, "Ada");
     bp.wait("a refusal", failed);
@@ -133,7 +133,7 @@ fn a_dropped_guest_comes_back_without_asking_and_nobody_else_with_their_invite()
     let inv = invite(&host, Access::Edit);
     let (_a, mut ap) = join(&inv, "Ada");
     let k = knock(&mut hp, 1);
-    host.answer(k.id, true);
+    host.answer(k.id, true).unwrap();
     ap.wait("the welcome", |e| welcomes(e) == 1);
     let me = ap.me();
     host.cut_connections();
@@ -167,7 +167,7 @@ fn waiting_outlasts_the_silence_a_client_gives_up_after() {
     std::thread::sleep(Duration::from_millis(3500));
     ap.events.extend(ap.inbox.drain());
     assert!(!failed(&ap.events), "{:?}", ap.events);
-    host.answer(k.id, true);
+    host.answer(k.id, true).unwrap();
     ap.wait("the welcome", |e| welcomes(e) == 1);
     host.stop();
 }
@@ -194,13 +194,13 @@ fn someone_waiting_at_a_removed_address_isnt_let_in() {
     let (first, second) = (invite(&host, Access::Edit), invite(&host, Access::Edit));
     let (_a, mut ap) = join(&first, "Ada");
     let k = knock(&mut hp, 1);
-    host.answer(k.id, true);
+    host.answer(k.id, true).unwrap();
     ap.wait("the welcome", |e| welcomes(e) == 1);
     let (_b, mut bp) = join(&second, "Bo");
     let waits = knock(&mut hp, 1);
     host.remove(ap.me());
     ap.wait("the end", |e| e.iter().any(|e| matches!(e, Event::Ended { .. })));
-    host.answer(waits.id, true);
+    assert!(host.answer(waits.id, true).is_err(), "the host is told they did not get in");
     bp.wait("a refusal", failed);
     assert_eq!(welcomes(&bp.events), 0);
     host.stop();

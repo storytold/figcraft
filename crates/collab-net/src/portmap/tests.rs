@@ -12,14 +12,15 @@ const SERVICE: &str = "urn:schemas-upnp-org:service:WANIPConnection:1";
 const PUBLIC: &str = "81.2.69.160";
 
 /// What the fake router holds: its outside address, ports other devices have, whether it refuses
-/// leases, whether it refuses to remove a mapping, and the mappings made (outside port to lease
-/// seconds).
+/// leases, whether it refuses to remove a mapping, whether it makes a mapping and then answers
+/// nothing that can be read, and the mappings made (outside port to lease seconds).
 #[derive(Default)]
 struct Home {
     ip: String,
     taken: Vec<u16>,
     permanent_only: bool,
     keeps: bool,
+    garbles: bool,
     open: BTreeMap<u16, String>,
 }
 
@@ -69,6 +70,11 @@ fn answer(request: &str, home: &mut Home) -> (u16, String) {
         home.open.remove(&port);
         return (200, String::new());
     }
+    if request.contains("#GetSpecificPortMappingEntry") {
+        let (client, inside) = (LOCAL.ip(), LOCAL.port());
+        let entry = format!("<NewInternalPort>{inside}</NewInternalPort><NewInternalClient>{client}</NewInternalClient>");
+        return if home.open.contains_key(&port) { (200, entry) } else { refuse(714) };
+    }
     assert_eq!((field("NewProtocol"), field("NewInternalClient")), ("TCP".into(), LOCAL.ip().to_string()));
     let lease = field("NewLeaseDuration");
     if home.taken.contains(&port) {
@@ -78,6 +84,9 @@ fn answer(request: &str, home: &mut Home) -> (u16, String) {
         return refuse(ONLY_PERMANENT);
     }
     home.open.insert(port, lease);
+    if home.garbles {
+        return (500, String::new());
+    }
     (200, String::new())
 }
 
@@ -216,6 +225,24 @@ fn a_mapping_the_router_keeps_is_reported() {
     let (f, opened, more) = forward_and_more(r);
     opened.unwrap();
     drop(f);
+    assert!(matches!(more.recv_timeout(Duration::from_secs(10)), Ok(Report::Kept(_))));
+    assert!(!home.lock().unwrap().open.is_empty());
+}
+
+/// A router that makes the mapping and then answers nothing that can be read: the port isn't
+/// reported open, and the mapping doesn't stay behind. When the router won't remove it either,
+/// whoever asked is told it may still be open.
+#[test]
+fn a_mapping_made_without_the_routers_word_doesnt_stay_behind() {
+    let (r, home) = router(Home { ip: PUBLIC.into(), garbles: true, ..Home::default() });
+    let (_f, opened, more) = forward_and_more(r);
+    assert!(opened.is_err());
+    assert!(home.lock().unwrap().open.is_empty());
+    assert!(more.recv_timeout(Duration::from_millis(300)).is_err(), "nothing is left to warn about");
+
+    let (r, home) = router(Home { ip: PUBLIC.into(), garbles: true, keeps: true, ..Home::default() });
+    let (_f, opened, more) = forward_and_more(r);
+    assert!(opened.is_err());
     assert!(matches!(more.recv_timeout(Duration::from_secs(10)), Ok(Report::Kept(_))));
     assert!(!home.lock().unwrap().open.is_empty());
 }

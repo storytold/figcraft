@@ -694,7 +694,9 @@ pub trait LiveLink: Send {
     fn readdress(&mut self, _session: SessionId, _link: &str) -> Option<WayIn> {
         None
     }
-    /// Let in, or turn away, who waits as `request` in private session `session`. Returns at once.
+    /// Let in, or turn away, who waits as `request` in private session `session`. An error says
+    /// why someone who was to be let in didn't get in (they stopped waiting, their address was
+    /// removed, the session is full).
     fn answer(&mut self, _session: SessionId, _request: u32, _admit: bool) -> std::result::Result<(), String> {
         Err(NO_PRIVATE.into())
     }

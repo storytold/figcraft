@@ -251,7 +251,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "collab.admit",
             "Let in",
-            "{request (someone waiting: an id in `collab.peers`'s `private.waiting`)} → {request, name, admitted: true}: they get the file. Their name is whatever they typed: compare `code` with the one their app shows them first (`showsCode` false: an app too old to show it)",
+            "{request (someone waiting: an id in `collab.peers`'s `private.waiting`)} → {request, name, admitted: true}: they get the file. It fails, and says why, when they didn't get in (they stopped waiting, someone at their address was removed, the session is full). Their name is whatever they typed: compare `code` with the one their app shows them first (`showsCode` false: an app too old to show it)",
             false,
             super::private::admit
         ),

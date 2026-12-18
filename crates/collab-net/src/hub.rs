@@ -279,7 +279,9 @@ impl<B: Backend> Hub<B> {
             HubIn::Invite { id, token, access, kept } => {
                 let _ = kept.try_send(self.invite(id, token, access));
             }
-            HubIn::Answer { request, admit } => self.answer_knock(request, admit),
+            HubIn::Answer { request, admit, done } => {
+                let _ = done.try_send(self.answer_knock(request, admit));
+            }
             #[cfg(test)]
             HubIn::Cut => {
                 for c in self.conns.values() {

@@ -6,7 +6,8 @@
 
 use std::io;
 use std::net::{SocketAddr, TcpListener};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Receiver;
 
 use figcraft_collab::message::{Access, ClientMsg, Hello, PROTOCOL, Peer, Presence, ServerMsg};
@@ -69,6 +70,11 @@ pub struct Host {
     /// The number of the last time the router was asked ([`Event::Outside`] names it).
     attempt: u32,
     inbox: Inbox,
+    /// Hears of a port the router kept once the session is over, when nobody reads `inbox` any
+    /// more ([`outlasting`](Self::outlasting)).
+    after: Option<Inbox>,
+    /// Stopped: what the router still says goes to `after`.
+    over: Arc<AtomicBool>,
 }
 
 /// The app's one file and its tokens: whoever has the edit token edits, whoever has the view
@@ -190,6 +196,8 @@ impl Host {
             closing: None,
             attempt: 0,
             inbox,
+            after: None,
+            over: Arc::default(),
         })
     }
 
@@ -251,9 +259,10 @@ impl Host {
         Ok((id, token))
     }
 
-    /// Let in, or turn away, who waits as `request`.
-    pub fn answer(&self, request: u32, admit: bool) {
-        self.hosting.answer(request, admit);
+    /// Let in, or turn away, who waits as `request`. An error says why someone who was to be let
+    /// in didn't get in (they stopped waiting, their address was removed, the session is full).
+    pub fn answer(&self, request: u32, admit: bool) -> Result<(), String> {
+        self.hosting.answer(request, admit)
     }
 
     /// Open the session's port on the home router for people on other networks, or close it. Only
@@ -279,16 +288,16 @@ impl Host {
             return Err("this session is shared on this computer only".into());
         }
         self.attempt = self.attempt.saturating_add(1);
-        let (attempt, inbox) = (self.attempt, self.inbox.clone());
-        let report = move |r: Report| {
-            inbox.push(match r {
-                Report::Open(at) => Event::Outside { attempt, result: Ok(at.to_string()) },
-                Report::Failed(why) => Event::Outside { attempt, result: Err(why) },
-                Report::Kept(why) => Event::OutsideKept { attempt, why },
-            });
-        };
+        let attempt = self.attempt;
+        let report = reporter(attempt, self.inbox.clone(), self.after.clone(), self.over.clone());
         self.outside = Some(Forward::start(at, self.closing.take(), report).map_err(|e| format!("can't ask the router: {e}"))?);
         Ok(attempt)
+    }
+
+    /// An inbox that is still read once this session is over: a port the router keeps after Stop
+    /// sharing is told there ([`Event::OutsideKept`]), since the session's own inbox is gone then.
+    pub fn outlasting(&mut self, inbox: Inbox) {
+        self.after = Some(inbox);
     }
 
     /// Where people outside reach the session, once its port is open to them.
@@ -309,7 +318,44 @@ impl Host {
 
     /// End the session: everyone is told and disconnected, the port is released.
     pub fn stop(&mut self) {
+        self.over.store(true, Ordering::SeqCst);
         self.outside = None;
         self.hosting.stop();
+    }
+}
+
+/// Where attempt `attempt`'s router news goes: the session's `inbox` while it runs. Once it is
+/// `over` nobody reads that, so a port the router kept is told to `after`; the rest is about a
+/// session that is gone.
+fn reporter(attempt: u32, inbox: Inbox, after: Option<Inbox>, over: Arc<AtomicBool>) -> impl Fn(Report) + Send + 'static {
+    move |r: Report| {
+        let ended = over.load(Ordering::SeqCst);
+        match r {
+            Report::Kept(why) => after.as_ref().filter(|_| ended).unwrap_or(&inbox).push(Event::OutsideKept { attempt, why }),
+            _ if ended => {}
+            Report::Open(at) => inbox.push(Event::Outside { attempt, result: Ok(at.to_string()) }),
+            Report::Failed(why) => inbox.push(Event::Outside { attempt, result: Err(why) }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// After Stop sharing nobody reads the session's inbox: a port the router kept is told where
+    /// someone still listens, and the rest of that session's router news is dropped.
+    #[test]
+    fn a_port_kept_after_the_session_is_over_is_still_told() {
+        let (inbox, after) = (Inbox::new(Arc::new(|| {})), Inbox::new(Arc::new(|| {})));
+        let over = Arc::new(AtomicBool::new(false));
+        let report = reporter(3, inbox.clone(), Some(after.clone()), over.clone());
+        report(Report::Kept("refused".into()));
+        assert_eq!(inbox.drain().len(), 1, "while it runs, the session hears it");
+        over.store(true, Ordering::SeqCst);
+        report(Report::Failed("late".into()));
+        report(Report::Kept("refused".into()));
+        assert!(inbox.drain().is_empty());
+        assert!(matches!(after.drain().as_slice(), [Event::OutsideKept { attempt: 3, .. }]));
     }
 }

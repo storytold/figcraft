@@ -166,9 +166,12 @@ fn hold(local: SocketAddrV4, find: impl FnOnce() -> Result<Router, String>, stop
     if over() {
         return;
     }
-    let mut lease = match found.and_then(|router| Lease::open(router, local)) {
+    let mut lease = match found.map_err(Unopened::from).and_then(|router| Lease::open(router, local)) {
         Ok(l) => l,
-        Err(why) => return report(Report::Failed(why)),
+        Err(e) => {
+            report(Report::Failed(e.why));
+            return e.kept.map(Report::Kept).map_or((), report);
+        }
     };
     if !over() {
         report(Report::Open(lease.outside));
@@ -196,6 +199,21 @@ fn hold(local: SocketAddrV4, find: impl FnOnce() -> Result<Router, String>, stop
     }
 }
 
+/// Why no mapping was opened, and why one may be on the router all the same.
+#[derive(Debug)]
+struct Unopened {
+    why: String,
+    /// The router gave no word on a request, turned out to have made the mapping, and didn't
+    /// remove it when asked: why.
+    kept: Option<String>,
+}
+
+impl From<String> for Unopened {
+    fn from(why: String) -> Self {
+        Self { why, kept: None }
+    }
+}
+
 /// One mapping on the router.
 struct Lease {
     router: Router,
@@ -208,7 +226,7 @@ struct Lease {
 }
 
 impl Lease {
-    fn open(router: Router, local: SocketAddrV4) -> Result<Self, String> {
+    fn open(router: Router, local: SocketAddrV4) -> Result<Self, Unopened> {
         let ip = public_ip(&router)?;
         let mut last = String::new();
         // The same port outside, or a spare one when another device has it.
@@ -221,10 +239,13 @@ impl Lease {
             match made {
                 Ok(()) => return Ok(Self { router, local, outside: SocketAddrV4::new(ip, port), permanent, good: Instant::now() }),
                 Err(e) if e.code == Some(CONFLICT) => last = e.text,
-                Err(e) => return Err(e.text),
+                // No word from the router (no answer, or one that can't be read): it may have
+                // made the mapping all the same, and nothing would ever remove it.
+                Err(e) if e.code.is_none() => return Err(Unopened { kept: undo(&router, port, local), why: e.text }),
+                Err(e) => return Err(e.text.into()),
             }
         }
-        Err(last)
+        Err(last.into())
     }
 
     /// Ask for the mapping again, and where it is now (a provider may change the address).
@@ -238,10 +259,27 @@ impl Lease {
 
     /// Remove the mapping; why the router kept it, when it did.
     fn close(self) -> Result<(), String> {
-        let port = self.outside.port().to_string();
-        let args = [("NewRemoteHost", ""), ("NewExternalPort", port.as_str()), ("NewProtocol", "TCP")];
-        call(&self.router, "DeletePortMapping", &args).map(drop).map_err(|e| e.text)
+        remove(&self.router, self.outside.port())
     }
+}
+
+/// Remove the mapping of TCP `port`; why the router kept it, when it did.
+fn remove(router: &Router, port: u16) -> Result<(), String> {
+    let port = port.to_string();
+    let args = [("NewRemoteHost", ""), ("NewExternalPort", port.as_str()), ("NewProtocol", "TCP")];
+    call(router, "DeletePortMapping", &args).map(drop).map_err(|e| e.text)
+}
+
+/// After a request for `port` the router gave no word on: remove the mapping when the router has
+/// it and it leads to `local` (another device's is left alone). Why it is still there, when the
+/// router keeps it. A router that can't be asked leaves this unknown, and nothing is said.
+fn undo(router: &Router, port: u16, local: SocketAddrV4) -> Option<String> {
+    let outside = port.to_string();
+    let args = [("NewRemoteHost", ""), ("NewExternalPort", outside.as_str()), ("NewProtocol", "TCP")];
+    let entry = call(router, "GetSpecificPortMappingEntry", &args).ok()?;
+    let is = |name: &str, value: String| text::element(&entry, name).is_some_and(|v| v == value);
+    let ours = is("NewInternalClient", local.ip().to_string()) && is("NewInternalPort", local.port().to_string());
+    ours.then(|| remove(router, port).err()).flatten()
 }
 
 /// Map TCP `port` on the router to `local` for `lease` (zero is permanent).

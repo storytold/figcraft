@@ -2974,8 +2974,12 @@ only: a host stops hosting it, a guest leaves it.
   `collab.invite {access?: "edit" | "comment" | "view"}` makes another → `{invite, access, link, url}`: each is
   for one person and works once. `collab.admit {request}` lets in who waits as `request` (an `id` in
   `waiting`), `collab.decline {request}` turns them away and ends their invite; both return
-  `{request, name, admitted}`. A name is whatever was typed: have the person read out the code their
-  app shows (`sessionCode` in their `collab.peers` while they join) and compare it with `code`.
+  `{request, name, admitted}`. `collab.admit` fails, and says why, when they didn't get in: they
+  stopped waiting, someone at their address was removed, or the session is full. A name is whatever
+  was typed: have the person read out the code their app shows and compare it with `code`. Theirs is
+  `sessionCode` in their `collab.peers` while they join; when the file they have open is in a
+  session already, that one is the open file's, and the join's code is in `sessions[]`, in the
+  entry whose `session` is the id `collab.join` returned.
   `showsCode` false: their app is from before private sessions and shows none. FigCraft 0.19.0 and
   later can join. `collab.outside {on?}` (default true) asks the home router to let people on other
   networks reach the session, which opens that port to the internet while it is on; `private.outside`
