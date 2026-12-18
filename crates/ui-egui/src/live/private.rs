@@ -2,6 +2,9 @@
 //! person, who waits to be let in (in the popover and in a banner on the canvas, so a closed popover
 //! hides nobody), and, for whoever joins, the code to read to the host. Everything acts through
 //! `collab.invite`, `collab.outside`, `collab.admit` and `collab.decline`.
+//!
+//! Invariant: Let in is never drawn without what it grants. Both places that answer someone draw
+//! [`answer_buttons`], which puts the access label of their invite beside the decision.
 
 use egui::{Rect, Ui};
 use figcraft_engine::live::{Access, Knock, Outside, SessionId, Status};
@@ -55,9 +58,9 @@ pub fn share_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
         widgets::label(ui, tr(CHECK_NOTE), t.text_secondary);
     }
     for k in &private.waiting {
-        widgets::label(ui, &format!("{} · {} · {}", k.name, k.address, access_label(k.access)), t.text);
+        widgets::label(ui, &format!("{} · {}", k.name, k.address), t.text);
         widgets::label(ui, &code_text(k), t.text_secondary);
-        ui.horizontal(|ui| answer_buttons(app, ui, k));
+        ui.horizontal(|ui| answer_buttons(app, ui, t, k));
     }
     match private.invites.last() {
         Some(i) => {
@@ -130,7 +133,11 @@ fn code_text(k: &Knock) -> String {
     }
 }
 
-fn answer_buttons(app: &mut FigApp, ui: &mut Ui, k: &Knock) {
+/// The decision on whoever waits as `k`, with what Let in grants them beside it: the access of
+/// their invite, in the words the invite link shows. The popover and the canvas banner both draw
+/// this, so the host reads the same label wherever they answer.
+fn answer_buttons(app: &mut FigApp, ui: &mut Ui, t: &Tokens, k: &Knock) {
+    widgets::label(ui, access_label(k.access), t.text);
     if widgets::button(ui, tr("Let in"), true, true).clicked() {
         app.run("collab.admit", json!({"request": k.id}));
     }
@@ -149,7 +156,7 @@ pub fn knock_banner(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) -> bool
             ui.label(egui::RichText::new(trf("{name} asks to join", &[("name", &k.name)])).font(semibold(11.0)).color(t.text));
             ui.label(egui::RichText::new(code_text(&k)).font(regular(11.0)).color(t.text_secondary));
         });
-        answer_buttons(app, ui, &k);
+        answer_buttons(app, ui, &t, &k);
     });
     true
 }
