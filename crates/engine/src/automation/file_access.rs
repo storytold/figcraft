@@ -543,6 +543,10 @@ fn shown(p: &Path) -> String {
     }
 }
 
+/// How many times [`resolve`] looks at a path again when a name it was told
+/// doesn't exist turns out to be there (another writer created it meanwhile).
+const SECOND_LOOKS: u8 = 8;
+
 /// `path` made absolute and resolved: links followed, and for a path that doesn't exist yet its
 /// nearest existing folder resolved with the rest appended (plain names only).
 fn resolve(path: &Path) -> std::result::Result<PathBuf, String> {
@@ -552,6 +556,10 @@ fn resolve(path: &Path) -> std::result::Result<PathBuf, String> {
     let abs = std::path::absolute(path).map_err(|e| e.to_string())?;
     let mut rest: Vec<OsString> = Vec::new();
     let mut at = abs.as_path();
+    // How often a name that exists after all is looked up again: another
+    // writer creating the same missing folders can make one appear between
+    // the two looks below. Bounded, so a path that keeps failing still fails.
+    let mut second_looks = 0u8;
     loop {
         match std::fs::canonicalize(at) {
             Ok(mut base) => {
@@ -559,9 +567,19 @@ fn resolve(path: &Path) -> std::result::Result<PathBuf, String> {
                 return Ok(base);
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // Writing through a link that leads nowhere would create its target, wherever it is.
-                if std::fs::symlink_metadata(at).is_ok() {
-                    return Err("a link that leads nowhere".into());
+                match std::fs::symlink_metadata(at) {
+                    // Writing through a link that leads nowhere would create its target, wherever it is.
+                    Ok(meta) if meta.file_type().is_symlink() => return Err("a link that leads nowhere".into()),
+                    // A folder (or file) that isn't a link is there after all:
+                    // it was made while `at` was being looked up — a
+                    // concurrent writer creating the same parent chain — so
+                    // resolve it now instead of refusing it as a dead link.
+                    Ok(_) if second_looks < SECOND_LOOKS => {
+                        second_looks += 1;
+                        continue;
+                    }
+                    Ok(_) => return Err(e.to_string()),
+                    Err(_) => {}
                 }
                 match at.components().next_back() {
                     Some(Component::Normal(name)) => {
