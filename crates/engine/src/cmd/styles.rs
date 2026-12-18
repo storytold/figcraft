@@ -237,7 +237,7 @@ pub(crate) fn text_targets(cmd: &str, s: &Session, p: &Value) -> Result<Vec<Text
         return Ok(req_targets(cmd, s, p)?.into_iter().map(|i| (i, Some(range))).collect());
     }
     let given = targets(s, p);
-    if let Some((id, a, b)) = crate::textedit::selected_range(s)
+    if let Some((id, a, b)) = crate::textedit::styling_range(s)
         && a < b
         && given == [id]
     {
@@ -471,7 +471,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let name = style_name(cmd, &req_string(cmd, p, "name")?)?;
     let from = id(p, "from").or_else(|| s.selection().first().copied());
     // A text style made while editing text takes (and links) the selected chars.
-    let range = match (t.as_str(), crate::textedit::selected_range(s)) {
+    let range = match (t.as_str(), crate::textedit::styling_range(s)) {
         ("text", Some((tid, a, b))) if a < b && from.is_none_or(|f| f == tid) && get(p, "value").is_none() => Some((tid, a, b)),
         _ => None,
     };

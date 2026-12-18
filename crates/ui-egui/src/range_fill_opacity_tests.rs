@@ -60,6 +60,19 @@ fn range_opacity(u: &mut Ui) -> (Pos2, String) {
     (p, n.value().unwrap_or_default().to_string())
 }
 
+#[test]
+fn caret_shows_the_fill_of_its_run_and_an_edit_stays_in_that_run() {
+    let (mut u, t) = edited_text(2, 2);
+    assert_eq!(fill_row_control(&mut u, "Edit colour").1.value(), Some("FF0000"));
+    let other = paint_at(&u, t, 5);
+    type_opacity(&mut u, "50");
+    assert_eq!(paint_at(&u, t, 0).opacity, 0.5);
+    assert_eq!(paint_at(&u, t, 4).opacity, 0.5);
+    assert_eq!(paint_at(&u, t, 5), other);
+    figcraft_engine::textedit::set_caret(&mut u.app.session, 6, false).unwrap();
+    assert_eq!(range_opacity(&mut u).1, "100%");
+}
+
 fn key(u: &mut Ui, key: Key, modifiers: Modifiers) {
     let event = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
     u.frame_with(vec![event(true), event(false)], modifiers);
@@ -411,6 +424,7 @@ fn opacity_is_enabled_only_if_some_selected_characters_have_a_fill() {
     let (mut u, t) = edited_text(6, 11);
     u.app.session.execute("text.style", &json!({"id": t, "start": 6, "end": 11, "textFills": []})).unwrap();
     assert!(fill_row_control(&mut u, "Opacity").1.is_disabled());
+    assert_eq!(fill_row_control(&mut u, "Edit colour").1.value(), Some("None"));
 
     // Include one character that inherits the layer's paint.
     u.app.session.ds_mut().unwrap().text_edit.as_mut().unwrap().anchor = 5;

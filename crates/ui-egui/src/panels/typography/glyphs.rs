@@ -295,7 +295,9 @@ mod tests {
         doc.insert(Node::new(id, NodeKind::Text(td.into()), "t", 10.0, 10.0), page, None).unwrap();
         assert_eq!(target_styles(&doc, &[id], Some((id, 0, 5))).len(), 1);
         assert_eq!(target_styles(&doc, &[id], Some((id, 4, 8))).len(), 2);
-        assert_eq!(target_styles(&doc, &[id], Some((id, 3, 3))).len(), 2);
+        for (caret, size) in [(0, a.font_size), (6, a.font_size), (7, 40.0), (11, 40.0)] {
+            assert_eq!(uniform(&target_styles(&doc, &[id], Some((id, caret, caret))), |s| s.font_size), Some(size));
+        }
         assert_eq!(target_styles(&doc, &[id], None).len(), 2);
     }
 }
