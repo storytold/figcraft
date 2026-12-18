@@ -13,7 +13,8 @@ const PUBLIC: &str = "81.2.69.160";
 
 /// What the fake router holds: its outside address, ports other devices have, whether it refuses
 /// leases, whether it refuses to remove a mapping, whether it makes a mapping and then answers
-/// nothing that can be read, and the mappings made (outside port to lease seconds).
+/// nothing that can be read, the status it answers a question about a mapping with and nothing
+/// else, and the mappings made (outside port to lease seconds).
 #[derive(Default)]
 struct Home {
     ip: String,
@@ -21,6 +22,7 @@ struct Home {
     permanent_only: bool,
     keeps: bool,
     garbles: bool,
+    blank_lookup: Option<u16>,
     open: BTreeMap<u16, String>,
 }
 
@@ -70,6 +72,9 @@ fn answer(request: &str, home: &mut Home) -> (u16, String) {
         home.open.remove(&port);
         return (200, String::new());
     }
+    if let Some(status) = home.blank_lookup.filter(|_| request.contains("#GetSpecificPortMappingEntry")) {
+        return (status, String::new());
+    }
     if request.contains("#GetSpecificPortMappingEntry") {
         let (client, inside) = (LOCAL.ip(), LOCAL.port());
         let entry = format!("<NewInternalPort>{inside}</NewInternalPort><NewInternalClient>{client}</NewInternalClient>");
@@ -96,7 +101,7 @@ fn forward_and_more(router: Router) -> (Forward, Result<SocketAddrV4, String>, m
     let f = Forward::with(LOCAL, None, move || Ok(router), move |r| drop(tx.send(r))).unwrap();
     let first = match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
         Report::Open(at) => Ok(at),
-        Report::Failed(why) | Report::Kept(why) => Err(why),
+        Report::Failed(why) | Report::Kept { why, .. } => Err(why),
     };
     (f, first, rx)
 }
@@ -223,9 +228,9 @@ fn a_renewal_without_a_public_address_confirms_nothing() {
 fn a_mapping_the_router_keeps_is_reported() {
     let (r, home) = router(Home { ip: PUBLIC.into(), keeps: true, ..Home::default() });
     let (f, opened, more) = forward_and_more(r);
-    opened.unwrap();
+    let port = opened.unwrap().port();
     drop(f);
-    assert!(matches!(more.recv_timeout(Duration::from_secs(10)), Ok(Report::Kept(_))));
+    assert_eq!(more.recv_timeout(Duration::from_secs(10)).map(|r| matches!(r, Report::Kept { port: p, .. } if p == port)), Ok(true));
     assert!(!home.lock().unwrap().open.is_empty());
 }
 
@@ -243,8 +248,43 @@ fn a_mapping_made_without_the_routers_word_doesnt_stay_behind() {
     let (r, home) = router(Home { ip: PUBLIC.into(), garbles: true, keeps: true, ..Home::default() });
     let (_f, opened, more) = forward_and_more(r);
     assert!(opened.is_err());
-    assert!(matches!(more.recv_timeout(Duration::from_secs(10)), Ok(Report::Kept(_))));
+    assert!(matches!(more.recv_timeout(Duration::from_secs(10)), Ok(Report::Kept { .. })));
     assert!(!home.lock().unwrap().open.is_empty());
+}
+
+/// The same router, and then it can't be asked whether the mapping is there (no answer that can be
+/// read, or one without the mapping's fields): nothing proves the port is closed, so whoever asked
+/// is told it may be open.
+#[test]
+fn a_mapping_the_router_cant_be_asked_about_is_reported() {
+    for status in [500, 200] {
+        let (r, home) = router(Home { ip: PUBLIC.into(), garbles: true, blank_lookup: Some(status), ..Home::default() });
+        let (_f, opened, more) = forward_and_more(r);
+        assert!(opened.is_err(), "{status}");
+        let left: Vec<u16> = home.lock().unwrap().open.keys().copied().collect();
+        assert_eq!(
+            more.recv_timeout(Duration::from_secs(10)).map(|r| matches!(r, Report::Kept { port, .. } if left == [port])),
+            Ok(true),
+            "{status}"
+        );
+    }
+}
+
+/// A forward before this one that is still with the router when the wait is up: the new one fails
+/// and asks for nothing, and it isn't done until the old one is, so the next still waits its turn.
+#[test]
+fn a_replacement_fails_when_the_forward_before_it_doesnt_finish() {
+    let (old, before) = mpsc::channel::<()>();
+    let (tx, rx) = mpsc::channel();
+    let waiting = std::thread::spawn(move || turn(&before, Duration::from_millis(20), &|r| drop(tx.send(r))));
+    assert!(matches!(rx.recv_timeout(Duration::from_secs(10)), Ok(Report::Failed(_))));
+    assert!(!waiting.is_finished(), "the old forward hasn't finished");
+    drop(old);
+    assert!(!waiting.join().unwrap());
+    // One that finishes in time lets the next go on, with nothing reported.
+    let (old, before) = mpsc::channel::<()>();
+    drop(old);
+    assert!(turn(&before, Duration::from_secs(10), &|_| panic!("nothing to report")));
 }
 
 #[test]

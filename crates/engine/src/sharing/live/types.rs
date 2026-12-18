@@ -330,9 +330,11 @@ pub enum Event {
         result: std::result::Result<String, String>,
     },
     /// A private session this app hosts stopped letting other networks in (attempt `attempt`), and
-    /// the router didn't remove the port it had opened: why. People outside may still reach it.
+    /// the router didn't remove outside port `port`, or didn't say whether it had opened it: why.
+    /// People outside may still reach it.
     OutsideKept {
         attempt: u32,
+        port: u16,
         why: String,
     },
     /// The code of your connection to a host on its own certificate, to read to them when they let

@@ -18,7 +18,8 @@
 //! - Mappings last [`LIFETIME`] and are renewed, so a crash leaves one that ends by itself.
 //! - One [`Forward`] at a time talks to the router about a port: a replacement is given the one
 //!   before it and starts only once that one has removed its mapping ([`Forward::retire`]), so a
-//!   late removal never takes the new mapping away.
+//!   late removal never takes the new mapping away. One that is still not done after [`SETTLE`]
+//!   makes the replacement fail: it asks the router for nothing.
 //! - An address is advertised only while the router confirms both the mapping and a public
 //!   address ([`Lease::good`]); a mapping the router didn't remove is reported ([`Report::Kept`]).
 //!
@@ -46,7 +47,7 @@ const RETRY: Duration = Duration::from_secs(60);
 /// How long Stop sharing waits for the mapping to be removed.
 const CLOSE_LIMIT: Duration = Duration::from_millis(800);
 /// The longest a new [`Forward`] waits for the one before it to finish with the router (each of its
-/// requests ends within [`HTTP_TIMEOUT`], so it does end).
+/// requests ends within [`HTTP_TIMEOUT`], so it does end). Past it the new one fails ([`turn`]).
 const SETTLE: Duration = Duration::from_secs(30);
 /// How long to listen for routers after asking.
 const SEARCH_TIME: Duration = Duration::from_millis(1500);
@@ -57,6 +58,8 @@ const SEARCH_TARGETS: [&str; 2] = ["urn:schemas-upnp-org:device:InternetGatewayD
 
 /// UPnP error codes acted on.
 const CONFLICT: u16 = 718;
+/// The router has no mapping for the port asked about.
+const NO_ENTRY: u16 = 714;
 const ONLY_PERMANENT: u16 = 725;
 
 /// A router's WAN connection service.
@@ -86,8 +89,9 @@ pub(crate) enum Report {
     Open(SocketAddrV4),
     /// It isn't open, or no longer: why. Only [`Report::Kept`] may follow.
     Failed(String),
-    /// Asked to remove the mapping, the router didn't: its port may still be open. Why.
-    Kept(String),
+    /// Asked to remove the mapping of `port`, the router didn't, or it gave no word on whether it
+    /// made one: the port may still be open. Why.
+    Kept { port: u16, why: String },
 }
 
 /// A port held open on the router until this is dropped or retired.
@@ -119,14 +123,12 @@ impl Forward {
         let (finished, done) = channel();
         let at = address.clone();
         std::thread::Builder::new().name("port-forward".into()).spawn(move || {
-            // Its thread's end (the sender dropped) is as good as its word.
-            if let Some(before) = after {
-                let _ = before.recv_timeout(SETTLE);
+            if after.is_none_or(|before| turn(&before, SETTLE, &report)) {
+                hold(local, find, &stopped, |r| {
+                    *at.lock().unwrap_or_else(PoisonError::into_inner) = if let Report::Open(a) = &r { Some(*a) } else { None };
+                    report(r);
+                });
             }
-            hold(local, find, &stopped, |r| {
-                *at.lock().unwrap_or_else(PoisonError::into_inner) = if let Report::Open(a) = &r { Some(*a) } else { None };
-                report(r);
-            });
             let _ = finished.send(());
         })?;
         Ok(Self { address, stop: Some(stop), done: Some(done) })
@@ -154,6 +156,19 @@ impl Drop for Forward {
     }
 }
 
+/// Wait for the forward `before` this one to finish with the router: its thread's end (the sender
+/// dropped) is as good as its word. False when it hasn't within `limit`: asking now, its late
+/// removal could take the new mapping away, so the failure is reported and nothing is asked for.
+/// It returns only once the one before has finished, so whatever comes next still waits for it.
+fn turn(before: &Receiver<()>, limit: Duration, report: &impl Fn(Report)) -> bool {
+    if before.recv_timeout(limit) != Err(RecvTimeoutError::Timeout) {
+        return true;
+    }
+    report(Report::Failed("the router is still busy with the last request: try again in a moment".into()));
+    let _ = before.recv();
+    false
+}
+
 /// The thread of a [`Forward`]: open, renew until `stopped`, remove.
 fn hold(local: SocketAddrV4, find: impl FnOnce() -> Result<Router, String>, stopped: &Receiver<()>, report: impl Fn(Report)) {
     let over = || !matches!(stopped.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
@@ -170,7 +185,7 @@ fn hold(local: SocketAddrV4, find: impl FnOnce() -> Result<Router, String>, stop
         Ok(l) => l,
         Err(e) => {
             report(Report::Failed(e.why));
-            return e.kept.map(Report::Kept).map_or((), report);
+            return e.kept.map(|(port, why)| Report::Kept { port, why }).map_or((), report);
         }
     };
     if !over() {
@@ -193,9 +208,10 @@ fn hold(local: SocketAddrV4, find: impl FnOnce() -> Result<Router, String>, stop
             }
         }
     }
+    let port = lease.outside.port();
     if let Err(why) = lease.close() {
         log::warn!("private session: the router kept the port open: {why}");
-        report(Report::Kept(why));
+        report(Report::Kept { port, why });
     }
 }
 
@@ -203,9 +219,9 @@ fn hold(local: SocketAddrV4, find: impl FnOnce() -> Result<Router, String>, stop
 #[derive(Debug)]
 struct Unopened {
     why: String,
-    /// The router gave no word on a request, turned out to have made the mapping, and didn't
-    /// remove it when asked: why.
-    kept: Option<String>,
+    /// The router gave no word on a request for this port, and the mapping may be there: it made
+    /// one and didn't remove it when asked, or it couldn't be asked. Why.
+    kept: Option<(u16, String)>,
 }
 
 impl From<String> for Unopened {
@@ -241,7 +257,7 @@ impl Lease {
                 Err(e) if e.code == Some(CONFLICT) => last = e.text,
                 // No word from the router (no answer, or one that can't be read): it may have
                 // made the mapping all the same, and nothing would ever remove it.
-                Err(e) if e.code.is_none() => return Err(Unopened { kept: undo(&router, port, local), why: e.text }),
+                Err(e) if e.code.is_none() => return Err(Unopened { kept: undo(&router, port, local).map(|why| (port, why)), why: e.text }),
                 Err(e) => return Err(e.text.into()),
             }
         }
@@ -271,14 +287,22 @@ fn remove(router: &Router, port: u16) -> Result<(), String> {
 }
 
 /// After a request for `port` the router gave no word on: remove the mapping when the router has
-/// it and it leads to `local` (another device's is left alone). Why it is still there, when the
-/// router keeps it. A router that can't be asked leaves this unknown, and nothing is said.
+/// it and it leads to `local` (another device's is left alone). Why it may still be there: the
+/// router keeps it, or it didn't say whether it has it or where it leads. Nothing only when the
+/// router says there is none, or names another device.
 fn undo(router: &Router, port: u16, local: SocketAddrV4) -> Option<String> {
     let outside = port.to_string();
     let args = [("NewRemoteHost", ""), ("NewExternalPort", outside.as_str()), ("NewProtocol", "TCP")];
-    let entry = call(router, "GetSpecificPortMappingEntry", &args).ok()?;
-    let is = |name: &str, value: String| text::element(&entry, name).is_some_and(|v| v == value);
-    let ours = is("NewInternalClient", local.ip().to_string()) && is("NewInternalPort", local.port().to_string());
+    let unknown = |why: &str| Some(format!("it may have opened port {port} and didn't say ({why})"));
+    let entry = match call(router, "GetSpecificPortMappingEntry", &args) {
+        Ok(entry) => entry,
+        Err(e) if e.code == Some(NO_ENTRY) => return None,
+        Err(e) => return unknown(&e.text),
+    };
+    let (Some(client), Some(inside)) = (text::element(&entry, "NewInternalClient"), text::element(&entry, "NewInternalPort")) else {
+        return unknown("its answer about the port can't be read");
+    };
+    let ours = client == local.ip().to_string() && inside == local.port().to_string();
     ours.then(|| remove(router, port).err()).flatten()
 }
 

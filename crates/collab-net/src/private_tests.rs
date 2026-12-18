@@ -218,3 +218,26 @@ fn an_invite_the_lobby_has_no_room_for_isnt_handed_out() {
     knock(&mut hp, 1);
     host.stop();
 }
+
+/// Stop sharing while a port the router kept still waits unread in the session's inbox, and then
+/// another is told once the session is over: the link, which outlives the session, hands on both.
+#[test]
+fn a_port_the_router_kept_is_told_through_stop_sharing() {
+    use figcraft_engine::live::{Bind, HostOptions, LiveLink, NO_SESSION};
+
+    use crate::portmap::Report;
+
+    let mut link = crate::NetLink::new(std::sync::Arc::new(|| {}));
+    let mut doc = Document::new("Shared file");
+    doc.repair();
+    let doc = std::sync::Arc::new(doc);
+    let o = HostOptions { port: None, bind: Bind::Local, name: "Hana".into(), doc, short: false, view: false, comment: false, private: true };
+    link.host(7, o).unwrap();
+    let report = link.host_handle(7).unwrap().reporter(1);
+    let kept = |port| Report::Kept { port, why: "refused".into() };
+    report(kept(47900));
+    link.leave(7);
+    report(kept(47901));
+    let told = link.poll().into_iter().filter_map(|(id, e)| if let Event::OutsideKept { port, .. } = e { Some((id, port)) } else { None });
+    assert_eq!(told.collect::<Vec<_>>(), [(NO_SESSION, 47900), (NO_SESSION, 47901)]);
+}

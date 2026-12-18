@@ -404,6 +404,9 @@ pub struct Lives {
     /// Team library fetches a server's notice asked for that waited for an earlier check to finish
     /// (sent from [`Session::live_poll`]).
     pub(crate) library_notices: Vec<(String, LibraryReq)>,
+    /// Why the router kept ports of private sessions that ended before the person hosting was
+    /// told ([`private::Private::left`]): said at the next [`Session::live_poll`].
+    pub(crate) left: Vec<String>,
 }
 
 impl Lives {
@@ -513,7 +516,11 @@ impl Lives {
     /// End session `id` (stop hosting or leave) and forget it.
     pub(crate) fn end(&mut self, id: SessionId) -> Option<Live> {
         self.leave(id);
-        self.sessions.remove(&id)
+        let ended = self.sessions.remove(&id);
+        // A port the router kept is the router's to keep, session or not: it is still told.
+        let left = ended.as_ref().and_then(|l| l.private.as_ref()).map(|p| p.left.iter().map(|(_, why)| why.clone()));
+        self.left.extend(left.into_iter().flatten());
+        ended
     }
 
     /// Tell the link session `id` is over.

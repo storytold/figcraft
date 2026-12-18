@@ -41,7 +41,7 @@ fn a_port_the_router_kept_stays_shown() {
         s.message = None;
         s.live_poll();
     };
-    let kept = |attempt| Event::OutsideKept { attempt, why: "refused".into() };
+    let kept = |attempt| Event::OutsideKept { attempt, port: 47900, why: "refused".into() };
 
     ex(&mut s, "collab.outside", json!({}));
     tell(&mut s, Event::Outside { attempt: 1, result: Err("the router stopped".into()) });
@@ -59,6 +59,55 @@ fn a_port_the_router_kept_stays_shown() {
     ex(&mut s, "collab.stop", json!({}));
     tell(&mut s, kept(2));
     assert!(s.message.as_deref().is_some_and(|m| m.contains("kept the port open")));
+}
+
+/// A port an earlier attempt left on the router, told while the attempt that replaced it has no
+/// answer yet. The replacement doesn't prove the port is gone: the host is told unless it opened
+/// that very port.
+#[test]
+fn a_port_an_earlier_attempt_left_is_told_unless_the_next_one_took_it_over() {
+    let outside = |s: &mut Session| ex(s, "collab.peers", json!({}))["private"]["outside"].clone();
+    let kept_said = |s: &Session| s.message.as_deref().is_some_and(|m| m.contains("kept the port open"));
+    let old = Event::OutsideKept { attempt: 1, port: 47900, why: "refused".into() };
+    // Two attempts, the first one's port kept, and what the second one says.
+    let replaced = |second: Option<Event>| {
+        let (mut s, script) = session();
+        ex(&mut s, "collab.share", json!({"via": "private"}));
+        ex(&mut s, "collab.outside", json!({}));
+        ex(&mut s, "collab.outside", json!({}));
+        script.lock().unwrap().events.push(old.clone());
+        s.live_poll();
+        assert!(!kept_said(&s) && outside(&mut s)["status"] == "asking", "the second attempt may take the port over");
+        script.lock().unwrap().events.extend(second);
+        s.live_poll();
+        s
+    };
+    let opened = |at: &str| Some(Event::Outside { attempt: 2, result: Ok(at.into()) });
+
+    let mut s = replaced(Some(Event::Outside { attempt: 2, result: Err("no router".into()) }));
+    assert!(kept_said(&s), "the replacement failed: the old port may still be open");
+    assert_eq!(outside(&mut s), json!({"status": "kept", "reason": "refused"}));
+
+    let mut s = replaced(opened("81.2.69.160:51234"));
+    assert!(kept_said(&s), "the replacement took another port: the old one is left behind");
+    assert_eq!(outside(&mut s)["status"], "open");
+
+    let mut s = replaced(opened("81.2.69.160:47900"));
+    assert!(!kept_said(&s), "the port people come in through isn't to be removed");
+    assert_eq!(outside(&mut s)["status"], "open");
+
+    // Turned off before the replacement answered: nothing will take the old port over.
+    let mut s = replaced(None);
+    ex(&mut s, "collab.outside", json!({"on": false}));
+    assert!(kept_said(&s));
+    assert_eq!(outside(&mut s)["status"], "kept");
+
+    // Stop sharing before it answered: the session is gone, and the port is still told.
+    let mut s = replaced(None);
+    ex(&mut s, "collab.stop", json!({}));
+    s.message = None;
+    s.live_poll();
+    assert!(kept_said(&s));
 }
 
 /// Confined to automation roots, the home router isn't asked for anything.
