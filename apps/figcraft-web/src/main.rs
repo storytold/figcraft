@@ -3,15 +3,15 @@
 //! Runs the same [`figcraft_ui_egui::FigApp`] as the desktop app through eframe's web runner
 //! (wgpu: WebGPU where available, WebGL2 otherwise). Build with `trunk build --release` from this
 //! directory to test locally; the site lands in `dist/web`. A site to deploy is built with
-//! `packaging/web/package.sh`, which adds the flags that keep the wasm under the hosts' 25 MiB
-//! file cap (see `packaging/web/README.md`).
+//! `packaging/web/package.sh`, which compresses the wasm for hosts with a 25 MiB file cap
+//! (see `packaging/web/README.md`).
 //!
 //! Differences from the desktop app:
 //! - no TCP control server (browsers can't listen on sockets);
 //! - no native file dialogs yet: the session starts with one new document;
 //! - links open in a new browser tab;
-//! - of the preferences, the page keeps only your name and your own keyboard shortcuts across
-//!   reloads (`kept.rs`);
+//! - of the preferences, the page keeps your name, keyboard shortcuts, board timer music,
+//!   recent stickers, spotlight following and new mask visibility across reloads (`kept.rs`);
 //! - an internal error (a panic) can't be caught, so it stops the page: the files with unsaved
 //!   changes are kept in the page's storage and open again on the next reload (`recovery.rs`);
 //! - fonts: the built-in ones, and on request (the font menu's "Use fonts installed on this

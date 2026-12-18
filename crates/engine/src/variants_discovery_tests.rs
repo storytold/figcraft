@@ -240,14 +240,11 @@ fn one_property_at_a_time_reaches_a_set_with_missing_combinations() {
     let b = component(&mut s, "Chip/Large/Bold", 200.0);
     let set = idv(&ex(&mut s, "component.combineVariants", json!({"ids": [a, b]})));
     let i = idv(&ex(&mut s, "instance.create", json!({"component": set, "x": 0, "y": 200})));
-    let main = |s: &Session| match node(s, i).kind {
-        NodeKind::Instance { component, .. } => component,
-        _ => unreachable!(),
-    };
-    assert_eq!(main(&s), a);
+    let uses_main = |s: &Session, target| matches!(node(s, i).kind, NodeKind::Instance { component, .. } if component == target);
+    assert!(uses_main(&s, a));
     for (prop, value, to) in [("Property 1", "Large", b), ("Property 1", "Small", a), ("Property 2", "Bold", b), ("Property 2", "Quiet", a)] {
         ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {prop: value}}));
-        assert_eq!(main(&s), to, "{prop}={value}");
+        assert!(uses_main(&s, to), "{prop}={value}");
     }
     healthy(&s);
 }

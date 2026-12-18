@@ -348,7 +348,9 @@ which other files use without anyone copying the library file around.
   yet is kept there first). The server keeps the latest version of each file's library. Each asset
   keeps the version it last changed in, so files using the library update only what changed; the
   server's version is the one that counts, so when someone published since, the next publish
-  follows it. Publishing needs an edit link: a view link's publish is refused.
+  follows it. Publishing needs an edit link: a view link's publish is refused. A library publishes
+  from its main file: merge a branch's edits first, then publish from the main file (a publish from
+  a branch tab, to the server or to the file, is refused).
 - **Using.** In another file, paste one of the library file's links (a **view link** is enough)
   into **Assets ▸ Libraries** (`library.add {path: <link>}`). The library is listed in the Assets
   panel like a library file: placing a component or applying a style copies it in as a read-only
@@ -945,14 +947,17 @@ Set `web_url = "https://figcraft.example.com/app/"` for browser links and
 `/app/embed`.
 
 **In Docker instead of systemd.** [`packaging/server/Dockerfile`](../packaging/server/Dockerfile)
-builds a small image (the binary on a distroless base, no shell) that runs as an unprivileged
-user, keeps its files in the `/data` volume and stops gracefully on `docker stop`. Build it from
+builds a small image (the binary on a [Docker Hardened Images](https://dhi.io) static base, no
+shell) that runs as an unprivileged user (uid 65532), keeps its files in the `/data` volume and
+stops gracefully on `docker stop`. Build it from
 the repository root, give it a settings file with your `public_url`, and publish its port on the
 loopback interface only (ports Docker publishes bypass `ufw`), with the proxy from step 4 in front
 (connections then come from Docker's bridge, so a `trusted_proxy` is that bridge's gateway address,
-`172.17.0.1` by default):
+`172.17.0.1` by default). Its base images come from `dhi.io`, which wants a login (a free Docker
+account) before the first build:
 
 ```sh
+docker login dhi.io
 docker build -f packaging/server/Dockerfile -t figcraft-server .
 sudo install -d /etc/figcraft-server
 printf 'listen = "0.0.0.0:47900"\ndata = "/data"\npublic_url = "wss://figcraft.example.com/"\n' | sudo tee /etc/figcraft-server/server.toml
@@ -975,6 +980,7 @@ proxy's connections from Docker's address range (`172.16.0.0/12`; set
 ```sh
 cd packaging/server
 echo FIGCRAFT_SERVER_PUBLIC_URL=wss://figcraft.example.com/ > .env
+docker login dhi.io
 docker compose up -d --build
 docker compose exec figcraft-server figcraft-server --config /etc/figcraft-server/server.toml key
 ```
@@ -995,6 +1001,8 @@ so: upgrade apps and server together when the release notes say the protocol cha
 sudo systemctl restart figcraft-server
 ```
 
+With Docker or Compose, run `docker login dhi.io` first: the rebuild pulls the base images from
+`dhi.io`, so it fails without the login, also for an installation first built on the earlier bases.
 With Docker: rebuild the image, then `docker rm -f figcraft-server` and the `docker run` above
 again (the volume keeps the files); with Compose, `docker compose up -d --build` in
 `packaging/server` (it reads `.env` again).
