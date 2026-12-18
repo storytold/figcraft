@@ -8,7 +8,8 @@ use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use figcraft_collab::message::{Access, Admin, AdminReply, FileRow, LinkInfo, NewLink, PluginEntry, PluginReply, PluginReq, ReportInfo};
+use figcraft_collab::change::Prop;
+use figcraft_collab::message::{Access, Admin, AdminReply, FileRow, LinkInfo, NewLink, PluginEntry, PluginReply, PluginReq, ReportInfo, ServerReads};
 use figcraft_collab::{Change, Replica};
 use figcraft_collab_net::hub::Backend;
 use figcraft_collab_net::{Endpoint, Invite, manage};
@@ -421,12 +422,24 @@ fn key(cfg: &Config, rotate: bool) -> Result<String, String> {
 }
 
 /// The publish request for a snapshot: token properties ride along only when the receiving
-/// server proved it reads them (its `ReadyGuid` handshake answer — a local store of this build
-/// always qualifies). Otherwise they are stripped: a daemon from before tokens couldn't decode
-/// the property at all, and a current one derives tokens for the tokenless creations.
-pub(crate) fn publish_request(name: &str, snapshot: Vec<Change>, guid_capable: bool) -> Admin {
-    let snapshot = if guid_capable { snapshot } else { figcraft_collab::change::strip_guid_changes(snapshot) };
-    Admin::Publish { name: name.to_string(), snapshot }
+/// server proved it reads them (its `ReadyGuid` or `ReadyWith` handshake answer — a local store
+/// of this build always qualifies). Otherwise they are stripped: a daemon from before tokens
+/// couldn't decode the property at all, and a current one derives tokens for the tokenless
+/// creations. A snapshot with a repeat is refused for a daemon that doesn't read repeats: it
+/// couldn't decode them, and leaving them out would publish another drawing.
+pub(crate) fn publish_request(name: &str, snapshot: Vec<Change>, reads: ServerReads) -> Result<Admin, String> {
+    let repeats = |c: &Change| match c {
+        Change::Create { props, .. } => props.iter().any(|(p, _)| *p == Prop::Repeat),
+        Change::Set { prop, .. } => *prop == Prop::Repeat,
+        _ => false,
+    };
+    if !reads.repeat && snapshot.iter().any(repeats) {
+        return Err(
+            "the running server is older than repeats and couldn't keep them: apply the repeats or take them off first, or update the server".into(),
+        );
+    }
+    let snapshot = if reads.node_guid { snapshot } else { figcraft_collab::change::strip_guid_changes(snapshot) };
+    Ok(Admin::Publish { name: name.to_string(), snapshot })
 }
 
 /// Publish the file at `path` as the operator: on the data directory, or through the running
@@ -438,7 +451,7 @@ fn add_file(cfg: &Config, path: &Path, name: Option<&str>) -> Result<String, Str
     // On this machine the store is this build (tokens kept); through a running daemon the
     // request is built only once its handshake answer is known (see `publish_request`).
     let reply = match Store::try_open(&cfg.data, cfg.store())? {
-        Some(mut store) => store.admin(std::net::Ipv4Addr::LOCALHOST.into(), publish_request(&name, snapshot, true), &|_| None).reply,
+        Some(mut store) => store.admin(std::net::Ipv4Addr::LOCALHOST.into(), publish_request(&name, snapshot, ServerReads::ALL)?, &|_| None).reply,
         None => {
             let addr = running(&cfg.data)?;
             let key = std::fs::read_to_string(cfg.data.join(KEY)).map_err(|e| format!("can't read the server key: {e}"))?;
@@ -446,7 +459,7 @@ fn add_file(cfg: &Config, path: &Path, name: Option<&str>) -> Result<String, Str
             let (replies, _) = manage::request_capable(
                 &Endpoint::plain(addr.to_string()),
                 key.trim(),
-                move |guid_capable| Ok(vec![publish_request(&name, snapshot, guid_capable)]),
+                move |reads| Ok(vec![publish_request(&name, snapshot, reads)?]),
                 &cfg.net(),
                 Duration::from_secs(5),
             )?;

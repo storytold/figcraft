@@ -3027,7 +3027,7 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "figcraft"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "arboard",
  "chrono",
@@ -3075,7 +3075,7 @@ dependencies = [
 
 [[package]]
 name = "figcraft-agent"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "base64 0.22.1",
  "figcraft-color",
@@ -3095,7 +3095,7 @@ dependencies = [
 
 [[package]]
 name = "figcraft-cli"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "clap",
  "clap_complete",
@@ -3117,7 +3117,7 @@ dependencies = [
 
 [[package]]
 name = "figcraft-collab"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -3135,7 +3135,7 @@ dependencies = [
 
 [[package]]
 name = "figcraft-collab-net"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "base64 0.22.1",
  "figcraft-collab",
@@ -3161,7 +3161,7 @@ dependencies = [
 
 [[package]]
 name = "figcraft-color"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "kurbo",
  "moxcms",
@@ -3171,7 +3171,7 @@ dependencies = [
 
 [[package]]
 name = "figcraft-doc"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "figcraft-color",
  "figcraft-geom",
@@ -3186,7 +3186,7 @@ dependencies = [
 
 [[package]]
 name = "figcraft-engine"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "base64 0.22.1",
  "cap-std",
@@ -3230,7 +3230,7 @@ dependencies = [
 
 [[package]]
 name = "figcraft-format"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "craft-audio",
  "craft-color",
@@ -3264,7 +3264,7 @@ dependencies = [
 
 [[package]]
 name = "figcraft-geom"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "kurbo",
  "serde",
@@ -3272,7 +3272,7 @@ dependencies = [
 
 [[package]]
 name = "figcraft-layout"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "figcraft-doc",
  "figcraft-geom",
@@ -3280,7 +3280,7 @@ dependencies = [
 
 [[package]]
 name = "figcraft-mcp"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "base64 0.22.1",
  "craft-automation",
@@ -3288,6 +3288,7 @@ dependencies = [
  "figcraft-collab-net",
  "figcraft-doc",
  "figcraft-engine",
+ "figcraft-format",
  "figcraft-geom",
  "figcraft-render",
  "image",
@@ -3298,7 +3299,7 @@ dependencies = [
 
 [[package]]
 name = "figcraft-pathops"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "figcraft-doc",
  "figcraft-geom",
@@ -3307,7 +3308,7 @@ dependencies = [
 
 [[package]]
 name = "figcraft-pdf"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "craft-pdf",
  "figcraft-color",
@@ -3325,7 +3326,7 @@ dependencies = [
 
 [[package]]
 name = "figcraft-plugin"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "figcraft-color",
  "serde",
@@ -3338,7 +3339,7 @@ dependencies = [
 
 [[package]]
 name = "figcraft-render"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "craft-gif",
  "craft-image-codecs",
@@ -3359,7 +3360,7 @@ dependencies = [
 
 [[package]]
 name = "figcraft-server"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "chrono",
  "crc32fast",
@@ -3384,7 +3385,7 @@ dependencies = [
 
 [[package]]
 name = "figcraft-svg"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "base64 0.22.1",
  "craft-image-codecs",
@@ -3403,7 +3404,7 @@ dependencies = [
 
 [[package]]
 name = "figcraft-text"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "core-text",
  "craft-font-catalog",
@@ -3422,7 +3423,7 @@ dependencies = [
 
 [[package]]
 name = "figcraft-ui-egui"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "base64 0.22.1",
  "brotli 9.1.3",
@@ -3461,7 +3462,7 @@ dependencies = [
 
 [[package]]
 name = "figcraft-vectordrawable"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "craft-vectordrawable",
  "figcraft-color",
@@ -3476,7 +3477,7 @@ dependencies = [
 
 [[package]]
 name = "figcraft-web"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "base64 0.22.1",
  "craft-web-api",
@@ -3551,9 +3552,9 @@ dependencies = [
 
 [[package]]
 name = "fmv-macos-events"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "90642cf66dde7f205dc8b42dfe57b47d0f3a29f571b832742883ef512e23fe55"
+checksum = "8386efe5eb0d78f7e11475fb41c683b3f38dc367d2e104097f18c7c9dec553b2"
 dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -9474,7 +9475,7 @@ checksum = "9440ea3e5aeabb0ac63af70daf835274065238cdd0cec83418f417eae38bacee"
 
 [[package]]
 name = "xtask"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "base64 0.22.1",
  "figcraft-engine",

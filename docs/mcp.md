@@ -642,7 +642,7 @@ whatever FigCraft's settings say, as above.
   `start`/`end` raises or lowers only those chars; it wins over the layer's `sups` / `subs`
   features, which move onto the chars the first time a position is set.
 - **Icon libraries** (desktop): `icons.libraries` lists the openly licensed icon sets FigCraft
-  can download (Phosphor Icons and Bootstrap Icons, both MIT), whether each is downloaded, and
+  can download (Phosphor Icons, Bootstrap Icons and Hugeicons Free, all MIT), whether each is downloaded, and
   whether downloading them is allowed (`{allowed, libraries: [{id, name, licence, variants,
   installed, state?}]}`). `icons.download {library}` downloads one in the background: a pinned npm
   archive, checked against its size and sha256, unpacked into FigCraft's icons folder. Like
@@ -652,7 +652,11 @@ whatever FigCraft's settings say, as above.
   and `icons.insert {library, name, variant?, size?, color?, x?, y?}` places one as a frame of
   vector layers centred on the point (default: the middle of the view), `size` px wide (default
   24) and drawn in `color` (default black), and selects it (`{id}`). Variants: Phosphor
-  `regular`, `thin`, `light`, `bold`, `fill`, `duotone`; Bootstrap `regular`, `fill`.
+  `regular`, `thin`, `light`, `bold`, `fill`, `duotone`; Bootstrap `regular`, `fill`; Hugeicons Free
+  `regular` (Stroke Rounded). For example, after `icons.download {"library":"hugeicons"}` finishes,
+  `icons.search {"library":"hugeicons","query":"home"}` lists matching names and
+  `icons.insert {"library":"hugeicons","name":"home-01"}` places one. FigCraft reads the SVG
+  shapes from the free package without running its code and stores its MIT licence beside the icons.
   `icons.sketch {strokes, query?, library?, variant?, limit?}` finds icons by drawing: `strokes` is
   a list of strokes, each a list of points `[x, y]` or `{x, y}` (any units, y down, at most 20000
   points), and the answer is the icons ranked by how like the drawing their shape is
@@ -724,6 +728,29 @@ whatever FigCraft's settings say, as above.
   animation styles: saving to one leaves them out and says so. In the app, the clip window's
   Style menu lists this file's and the enabled libraries' animation styles, each playing on a
   small sample, and picks one through the same commands.
+- **Animation export**: `run_command` `motion.export {page?, node?, format?, path?, scale?, fps?}`
+  writes a page's Motion timeline as an animated GIF (`format` is `gif`, the default; `css` is
+  below): the page's first visible top-level frame (not one in a hidden section) that holds
+  animation that plays (tracks and clips switched off, and animation on hidden layers, don't
+  count), or `node` (a page whose animation is in no such frame asks for `node`),
+  rendered like a PNG export (fills hidden from exports left out) at every 1/fps up to the
+  duration, looping forever when the timeline loops and playing once otherwise. It returns `path`
+  and `bytes` (or base64 `data` without `path`), `frames`, `fps`, `width`, `height` and
+  `warnings`. GIF times frames in hundredths of a second: each frame starts where its time rounds
+  to and the last lasts until the timeline ends, so the GIF lasts as long as the timeline. GIF
+  frames last at least 1/50 s, so a timeline faster than 50 fps (such as the default 60 fps) is
+  refused unless `fps` (1 to 50) picks the GIF's rate; a rate that isn't a multiple of the
+  timeline's (lower, or 30 for 24) leaves frames of the timeline between the GIF's out, named in
+  `warnings`, and an `fps` that isn't a number is refused. A last frame too short for GIF to play
+  joins the one before it, and when it is a frame of the timeline `warnings` says so too. GIF pixels are opaque or clear: semi-transparent
+  ones (soft edges, a layer fading over nothing) lose their transparency, named in `warnings`. A
+  page without animation, more than 1000 GIF frames, more than 256 megapixels over all frames, or
+  more than 16,384 px per side is refused with the reason. In the window, an agent's GIF export,
+  like a video's, is drawn on a worker, so the window stays responsive. File ▸ Export animation as
+  GIF… and the timeline's Export button ask which frame when more than one visible frame is
+  animated, and for the lower rate when the timeline is faster than 50 fps, then where to save;
+  they draw the GIF on a worker too, and in the browser make it a frame at a time before
+  downloading it, so the editor keeps answering.
 - **Motion as CSS**: `motion.export {format: "css", page?, node?, path?}` writes the page's
   timeline (or one layer's) as one `@keyframes` rule and one class rule per animated layer, named
   as the layer's class in the HTML code of its page (`inspect.code {language: "html"}` on the
@@ -740,18 +767,21 @@ whatever FigCraft's settings say, as above.
   stroke tracks are left out, each named in `warnings`; when nothing else is animated, `layers` is
   0 and nothing is written. Without `path` the CSS comes back as `text`.
 - **Motion as WebM video**: `motion.export {format: "webm", page?, node?, scale? | size?,
-  contentsOnly?, includeBoundingBox?, path?}` (or the `export` tool with `format: "webm"` or a
+  contentsOnly?, includeBoundingBox?, fps?, path?}` (or the `export` tool with `format: "webm"` or a
   `path` ending in `.webm`, or Motion timeline as WebM video in File ▸ Export…) draws the same
   frames as the MP4 (see Motion as video below), refused for the same reasons, and writes them as
-  a VP9 video in a WebM file, BT.709, each frame lasting 1/fps so the file's duration counts the
-  last one. It holds pictures only: the page's audio tracks are left out, and `warnings` says so.
+  a VP9 video in a WebM file, BT.709, each frame lasting 1/fps and the last ending with the
+  timeline (cut short when the timeline ends between frames), so the file lasts as long as the
+  timeline. The page's audio tracks are mixed in as the MP4's are, as Opus (48 kHz stereo); a
+  track left out is named in `warnings`. Picture and sound end together.
   A frame is drawn as a PNG export with `contentsOnly` and `includeBoundingBox` draws it, at
   `scale` (default 1), or at `size` (`2x`, `512w`, `512h`, taken over `scale` as `file.export`
   takes it, the width or height being the whole video's). Returns
   `{format, frames, fps, width, height, warnings}` (the size encoded: an odd side is one pixel
   larger than the render, its edge repeated), with `path` and `bytes`, or the file as base64
   `data` without `path`. As the MP4 does, in the desktop window it runs on a background thread
-  (the dialog's export with its toast counting the frames drawn, then what was left out).
+  (the dialog's export, after asking the frame rate, with its toast counting the frames drawn,
+  then what was left out).
 - **Motion as JSON**: `motion.export {format: "json", page?, node?, path?}` writes the page's
   timeline (or one layer's) as a JSON file for developers to rebuild the animation in code. In the
   app, File ▸ Export… lists it as Motion timeline as JSON when the page has an animation. It
@@ -809,19 +839,40 @@ whatever FigCraft's settings say, as above.
     in px, Scale and Size multiply (a factor per axis), Rotation adds degrees and Opacity
     multiplies the opacity (`from` and `to` are numbers for those two). `mode` (`in`, `out`,
     `custom`) says how the clip was set up: in ends at the layer as it is, out starts there.
-- **Motion as video**: `motion.export {format: "mp4", page?, node?, path?, scale?}` renders the
-  page's timeline as an H.264 MP4: one frame per frame of the timeline at its frame rate, for its
-  duration (a looping timeline plays once), every track and clip evaluated at that frame's time.
+- **Motion as video**: `motion.export {format: "mp4", page?, node?, path?, scale?, fps?, contentsOnly?, includeBoundingBox?, nodeBox?}` renders the
+  page's timeline as an H.264 MP4: one frame every 1/fps for its duration (a looping timeline
+  plays once), every track and clip evaluated at that frame's time. `fps` (a whole number from 1
+  to 240) picks the video's frame rate, else it is the timeline's; the document's timeline keeps
+  its own, so a 2-second timeline at 30 fps exported at 15 fps is 30 frames over the same 2
+  seconds.
   Each frame is drawn as a PNG export at `scale` (default 1, up to 64) draws the page's top-level
   layers, or `node`, in sRGB over white (a video has no transparency), over one area that holds
-  every frame, so a layer that moves stays in the picture. It answers
-  `{format, frames, fps, duration (ms), width, height}` with `path` and `bytes`, or base64 `data`
-  without `path`. Refused with the reason, before anything is drawn: when nothing there is
+  every frame, so a layer that moves stays in the picture (with `includeBoundingBox`, the area its
+  own box covers over the timeline). With `nodeBox` (and `node` a layer, not a page; in a WebM
+  too) the area is instead `node`'s own box as designed, upright at its width and height however
+  it is turned on the canvas, and held still: every frame is drawn in that layer's design space,
+  so the timeline moves, turns and scales it there, and what goes past the box, the layer itself
+  included, is cut off. The
+  page's audio tracks (`motion.audio`)
+  are mixed into the video as AAC (48 kHz stereo) the way the preview plays them: each track's kept
+  part (`trimIn` to `trimOut`) from its `start`, at its `volume`, over the timeline's duration and
+  cut at its end. Each file is decoded as the timeline reaches its track, so any number of tracks
+  of any length fit. A track whose file is missing or can't be read is left out, one whose file
+  stops being readable partway, or ends before its trim does, stops there, and one whose trim starts past its file's end is
+  silent; each is named in `warnings`. A page without audio has no sound track. It
+  answers `{format, frames, fps, duration (ms), width, height}` (and `warnings` when a track was
+  left out or cut) with `path` and `bytes`, or base64 `data` without `path`. Refused with the reason, before anything is drawn: when `fps` isn't a whole number from 1 to 240, when nothing there is
   animated, past 3600 frames, past 2 billion pixels over all frames, with a side past 8192 pixels,
   and in the browser version, which has no video encoder. In the desktop window the export runs
   on a background thread, so the window stays responsive and the call answers when the file is
-  done. File ▸ Export animation as MP4… exports
-  the current page the same way on a background thread, its toast counting the frames drawn, and `figcraft-cli export --format mp4` does too (`docs/cli.md`).
+  done. File ▸ Export animation as MP4… first asks the frame rate (the timeline's to start with),
+  then exports the current page the same way on a background thread, its toast counting the frames drawn, and `figcraft-cli export --format mp4` does too (`docs/cli.md`).
+  With one animated top-level frame selected, File ▸ Export… also offers Selected frame as MP4
+  video and Selected frame as WebM video, which ask the frame rate the same way: that frame alone
+  (`node`) at its designed size (`nodeBox`), at 1×, saved under the frame's name (characters a
+  file name can't hold, such as `/`, become `_`). Both video codecs need even sides, so an odd
+  width or height is encoded one pixel larger, its edge repeated: a 321 × 180 frame gives a
+  322 × 180 video.
 - **Variables**: `variable.bind` refuses a variable of a type the field doesn't take (a colour on
   `width`); scopes only filter pickers. `variable.delete` / `variable.deleteCollection` unbind the
   layers using them (they keep their last value) and give aliases to them their values. An
@@ -887,9 +938,9 @@ a later step can use `{"$step": 0, "field": "ids/0"}` to target the first match.
 | `batch {commands: [{command, params}], label?}` | Several commands as one undo step (`command.batch`), which keeps one copy of the document however many steps there are (an `edit.undo` step undoes the batch's edits so far together); all-or-nothing for open documents and their document state. Failed inner commands are removed from the journal; preferences, clipboard, tool state and UI requests are not rolled back. A step can use what an earlier step returned: name it with `"as": "card"` and `{"$ref": "card"}` anywhere in a later step's params becomes the `id` in its result (`{"$step": n}` does the same by zero-based position); `"field"` takes another key or a slash path such as `ids/0` (see Step references below). |
 | `create_node {type, x, y, width, height, parent, index, name, text, path, props, fields?, outline?}` | Create a frame, rectangle, ellipse, polygon, star, line, arrow, text, vector, section, component or slice; returns `{id, node}`. `warnings` reports a fontFamily that isn't installed (with where to get it) or a fontStyle that draws in another face. `fields` / `outline` shrink `node` as they do for `get_node`; a bad option is an error and creates nothing. |
 | `mermaid_to_board {source, x?, y?}` | A Mermaid flowchart as editable board objects on the open board: shapes with text joined by connectors that follow them, laid out along the diagram's direction, in one undo step (`board.mermaid`, below under Boards). Returns `{direction, ids, nodes, connectors}`; what a board can't draw is refused with the reason. |
-| `set_properties {ids, props, fields?, outline?}` | `node.set` on layers (geometry, fills, strokes, effects, corner radius, auto layout, sizing, constraints, masks (`isMask`, `maskType: alpha\|vector\|luminance`, `showMask`: the mask also draws as a layer under what it masks), handoff status (`devStatus: none\|readyForDev\|completed`; marking again clears "Changed"), a section's `sectionContentsHidden`, text…); returns the updated layers (up to 20) and `warnings` (a fontFamily that isn't installed, with where to get it; a fontStyle that draws in another face), which `fields` / `outline` shrink as they do for `get_node`; a bad option is an error and sets nothing. |
+| `set_properties {ids, props, fields?, outline?}` | `node.set` on layers (geometry, fills, strokes, effects, corner radius, auto layout, sizing, constraints, masks (`isMask`, `maskType: alpha\|vector\|luminance`, `showMask`: the mask also draws as a layer under what it masks), a group's repeat (`repeat: {kind: radial\|horizontal\|vertical, count, offset}` or `null`: its layers drawn `count` times around a circle `offset` below its centre or in a row or column `offset` apart; repeats inside repeats draw at most 10,000 copies together, and an edit that would take one past that (a new repeat, a move into a repeated group, a main component edit its instances would multiply) is refused, while one a file brings in stays as it is through edits, Undo and Redo; a group inside an instance takes its repeat from the main component; `get_node` shows `repeat.drawn: false` when the copy cap keeps a repeat from drawing (repeats around it already multiply past 10,000), and `true` otherwise, a repeat reopened from a file included; `run_command` `object.applyRepeat` makes the copies real layers, the copies of several layers each in a group of their own, outer repeats before the ones in them (refused when holding the copies would change the box of a group a pattern tiles, auto layout included), and `object.ungroup`, `vector.flatten`, `component.create` (and its multiple and set forms) on the group itself, and `bool.subtractEach` / `bool.intersectEach` on layers in it refuse a repeated group until then; SVG and PDF export write the copies of the layers they export as those layers), handoff status (`devStatus: none\|readyForDev\|completed`; marking again clears "Changed"), a section's `sectionContentsHidden`, text…); returns the updated layers (up to 20) and `warnings` (a fontFamily that isn't installed, with where to get it; a fontStyle that draws in another face), which `fields` / `outline` shrink as they do for `get_node`; a bad option is an error and sets nothing. |
 | `create_node {type, x, y, width, height, parent, index, name, text, path, props, children}` | Create a frame, rectangle, ellipse, polygon, star, line, arrow, text, vector, section, component or slice; returns `{id, node}`. `warnings` reports a fontFamily that isn't installed (with where to get it) or a fontStyle that draws in another face. `children` makes the layers inside it in the same call and undo step: each takes the same keys but `parent`, its own `children` included, and the result's `children` mirrors the tree (`[{id, children?}, …]`), so a batch step names any of them with a `field` path such as `children/1/id`. A refused child is named by its place (`children[1].children[0]: …`) and nothing is made (#2185). |
-| `set_properties {ids, props}` | `node.set` on layers (geometry, fills, strokes, effects, corner radius, auto layout, sizing, constraints, masks (`isMask`, `maskType: alpha\|vector\|luminance`, `showMask`: the mask also draws as a layer under what it masks), handoff status (`devStatus: none\|readyForDev\|completed`; marking again clears "Changed"), a section's `sectionContentsHidden`, text…); returns the updated layers. |
+| `set_properties {ids, props}` | `node.set` on layers (geometry, fills, strokes, effects, corner radius, auto layout, sizing, constraints, masks (`isMask`, `maskType: alpha\|vector\|luminance`, `showMask`: the mask also draws as a layer under what it masks), a group's repeat (`repeat: {kind: radial\|horizontal\|vertical, count, offset}` or `null`: its layers drawn `count` times around a circle `offset` below its centre or in a row or column `offset` apart; repeats inside repeats draw at most 10,000 copies together, and an edit that would take one past that (a new repeat, a move into a repeated group, a main component edit its instances would multiply) is refused, while one a file brings in stays as it is through edits, Undo and Redo; a group inside an instance takes its repeat from the main component; `get_node` shows `repeat.drawn: false` when the copy cap keeps a repeat from drawing (repeats around it already multiply past 10,000), and `true` otherwise, a repeat reopened from a file included; `run_command` `object.applyRepeat` makes the copies real layers, the copies of several layers each in a group of their own, outer repeats before the ones in them (refused when holding the copies would change the box of a group a pattern tiles, auto layout included), and `object.ungroup`, `vector.flatten`, `component.create` (and its multiple and set forms) on the group itself, and `bool.subtractEach` / `bool.intersectEach` on layers in it refuse a repeated group until then; SVG and PDF export write the copies of the layers they export as those layers), handoff status (`devStatus: none\|readyForDev\|completed`; marking again clears "Changed"), a section's `sectionContentsHidden`, text…); returns the updated layers. |
 | `inspect_document {depth, allPages, fields?, outline?}` | The document as JSON (its `id`, layer tree, styles, selection, history); `fields` selects layer properties, `outline: true` gives a compact tree (below). The tools that act on a document also take `document` (see Naming the document below). |
 | `get_node {id, depth, fields?, outline?}` | One layer as JSON; takes the same `fields` and `outline` options; `pluginData` (`{key: value}`, values as strings) when the layer or page has layer data written with `set_properties {props: {pluginData}}`. |
 | `design_documents {id?}` | The file's design-language documents: every Markdown document layer on every page, nested ones included, as `{documents: [{id, name, page, markdown}]}` with each source whole, however deeply nested; the guideline documents of enabled libraries follow as `{library, name, markdown}`; `id` reads one of the file's as `{documents: [{id, name, markdown}]}` (an error when it is no document). See [Markdown documents](#markdown-documents). |
@@ -1174,7 +1225,7 @@ one undo step and returns the ids it made:
 - `board.mindMapFold {id?, folded?}` → `{id, folded, count}`: folds the branches of the given (or
   selected, or edited) node, which must have nodes under it, or unfolds them with `folded: false`
   (no `folded`: the other way). Folded, the branches leaving the node and every node and branch
-  under them are hidden, and the map lays itself out without them; `count` is how many nodes hang
+  under them, with the branches' labels, are hidden, and the map lays itself out without them; `count` is how many nodes hang
   under it. Unfolded, they show again where the layout puts them, and a fold made further down
   stays. The flag is the node's own (`mindNode` with `folded: true`), so it is saved with the board
   and synced in live sessions. A layer already hidden by hand when a fold reaches it is recorded on
@@ -1231,11 +1282,23 @@ one undo step and returns the ids it made:
   build, scripts without the network and a server with automation roots refuse with a reason and leave the card as it was.
 - `board.openLink {id?}` → `{id, url}`: asks the app to open the card's page in the browser.
 - `board.shape {shape, x, y, width?, height?, text?, color?, parent?}` → `{id, text}`: a shape with centred,
-  wrapping text: `rectangle roundedRectangle ellipse diamond triangle triangleDown parallelogramRight parallelogramLeft trapezoid pentagon hexagon octagon star plus arrowLeft arrowRight chevron speechBubble database queue document multipleDocuments file folder predefinedProcess manualInput internalStorage shield summingJunction or`.
-  It grows taller to fit its text (downwards; both ways about its centre for `ellipse diamond hexagon octagon summingJunction or`)
+  wrapping text: `rectangle roundedRectangle ellipse diamond triangle triangleDown parallelogramRight parallelogramLeft trapezoid pentagon hexagon octagon star plus arrowLeft arrowRight chevron speechBubble database queue document multipleDocuments file folder predefinedProcess manualInput internalStorage shield summingJunction or`
+  (the toolbar's shapes), and the More shapes sets' `server cloud user firewall browser mobileDevice action state finalNode sendSignal receiveSignal page pageGroup milestone`.
+  It grows taller to fit its text (downwards; both ways about its centre for `ellipse diamond hexagon octagon summingJunction or cloud finalNode`)
   and shrinks back to the height it was given. A height given shorter than the text is kept, the text
   cut off with an ellipsis, and typing doesn't grow it. Text set to
   truncate (`textAutoResize`) is left as it is.
+- `board.shapes {query?}` → `[{set, name, shapes: [{id, name}]}]`: the sets of shapes with text, in order:
+  `basic`, `flowchart`, `architecture` (architecture and network: server, database, cloud, user, queue, firewall,
+  browser window, mobile device), `uml` (UML activity and state: action, decision diamond, state, final node, send
+  and receive signal) and `journey` (journey and site map: user, web page, page group, milestone, chevron, speech
+  bubble, arrow). A shape can be in more than one set. `query` keeps the shapes whose English name, other words for
+  them (`data` finds the database, `person` the user) or the name of the set being listed hold every word of it, any
+  case (a set's name finds only the shapes under it), and leaves out sets with none; every `id` is a kind
+  `board.shape` takes.
+- `board.moreShapes {}` → `{}`: opens the More shapes panel beside the board in the app; boards only. A minimized
+  interface (`view.minimize`) shows its sidebars again, so the panel shows. The panel searches the same sets; a click on a shape places it in the middle of the view, and a drag places it
+  where it is let go.
 - `board.fitShape {ids?}` → `{ids}`: shapes with text (default the selection) made shorter than their
   text fit it again and go on growing as they are typed in; anything that isn't a shape with text refuses.
 - `board.connector {from, to, fromSide?, toSide?, fromAt?, toAt?, style?: straight|elbow|curved, startCap?, endCap?, label?}`
@@ -1246,6 +1309,18 @@ one undo step and returns the ids it made:
   one leaves and arrives along the sides. The connector re-routes itself whenever what it joins
   moves or resizes, also when someone else in a live session moves it; a deleted end stays where it
   was as a point. `board.label {id, text}` sets its label (empty removes it).
+- `board.mention {name, id?}` → `{id, text, name}`: an @mention of `name` (a leading `@` is fine; 1
+  to 80 characters on one line), bold and blue, kept in the text as a run that names the person, so
+  it saves, undoes and syncs in a live session with the text. While typing in board text it goes in
+  place of the selection or the `@` typed before the caret, then a space, as picking a name from the
+  `@` picker does in the app; otherwise at the end of the text of `id` (a sticky, shape, text, mind
+  map node or connector; default the selection), and a connector without a label gets one. Typing
+  beside a mention leaves it as it is; a mention edited to read anything else is plain text again.
+  Code blocks take none. `board.mentions {page?}` (a page id, or `"all"`; default the current page)
+  → `{mentions: [{id, text, page, name, start, end}]}` lists them: the object holding each (a
+  label's connector), its text layer and its chars. `board.people` → `{people, you}` gives the names
+  the `@` picker offers: the people of the live session, everyone in the comments and every name
+  already @mentioned in comments or board text, once each in any case.
 - `board.reattach {id?, end: from|to, target, side?, at?}` → `{id}`: moves one end of a connector
   (default the selected one; its label stands for it) onto `target`, a layer id or an `{x, y}`
   page point where the end stays free. Refused when both ends would be on one layer or the target
@@ -1276,6 +1351,27 @@ one undo step and returns the ids it made:
   sticks to what it lands on; it resizes, its picture with it, and turns like any layer. One undo
   step. `tool.stamp {sticker}` makes clicks place that sticker; `tool.stamp {stamp}` goes back to
   stamps.
+- Library stickers: a library file marks what it offers as stickers with
+  `library.setStickers {library?, pages?, stickers?}` → `{library, pages}` (one undo step):
+  `library: true` makes it a sticker library, every published component a sticker; `pages` (page
+  ids) are marked, or unmarked with `stickers: false`, and their published components are
+  stickers. The marks are saved with the file and published with the library (republish after a
+  change). In the app, a page's menu in the Pages list has "Offer as board stickers", and the
+  publish form "Offer every component as a board sticker". `board.stickers {query?, recents?}`
+  lists the built-in stickers, then each library's as `{component, name, library, libraryName}`;
+  `query` keeps those whose name holds it (any case), and `recents: true` lists the stickers placed
+  last instead (newest first, at most eight, kept with the preferences; a library sticker only
+  while its library is enabled). `board.sticker {component, library?, x?, y?}` →
+  `{id, name, component, library}` places one: the component is copied in and an instance of it,
+  at its own size, centred there, sticks to the object under it and moves with it as a built-in
+  sticker does. It counts as one insertion in the library's usage, and is one undo step.
+  `component` is the id or name from `board.stickers`; `library` (id, name or path) is needed only
+  when two enabled libraries have it. `tool.stamp {component, library?}` makes clicks place it.
+  In the Stamp flyout a sticker is picked with a click; one in the Recents row or a library's group
+  can also be dragged onto the board and is placed where it is let go (the six built-in cells below
+  them take clicks only). Only team libraries you added or checked (`library.check`) are asked
+  for their stickers; another is listed once it has been fetched. A recent library sticker's menu has "Show in its library", which scrolls to its
+  library's group.
 - `board.tape {x1, y1, x2, y2, pattern?: stripes|dots|grid|plain|image, path? | data?, color?}` →
   `{id}`: a see-through strip of washi tape 32 wide with torn ends, from the first point to the
   second at any angle (1 to 10000 apart); `board.setColor` recolours it. With `pattern: image`, a
@@ -1339,7 +1435,7 @@ one undo step and returns the ids it made:
   with it, and each column keeps at least 40), or which row `resizeRow` makes at least `size` tall (the line under it included; it still grows with its text, and keeps at least 41); `id` may be the table or any layer in it. `board.setColor {ids, color}` colours a cell through its text id from `cells`, or every cell through the table's id.
 - Tools for `pointer`: `tool.sticky {color?}`, `tool.shape {shape?}`, `tool.connector {style?: straight|elbow|curved}`
   (drag from one object to another), `tool.marker {color?}`, `tool.highlighter {color?}`,
-  `tool.pens {save?, tool?, use?, remove?}` (up to three saved Marker or Highlighter inks, kept with the preferences: `save: true` keeps the ink in hand in the next free slot, `save: 1`–`3` into that slot (one in use, which it replaces, or the next free one; the ink another pen keeps is refused), `tool` naming whose ink; `use: n` takes up that pen's tool and ink; `remove: n`; returns `{pens: [{slot, tool, color, weight}], active?}`), `tool.inkLasso` (draw a loop around marker and highlighter strokes to select them, Shift adding to the selection; the Move tool then takes over), `tool.eraser {mode?, size?}` (drag over strokes: `mode: stroke`, the default, takes each stroke it touches whole; `mode: point` cuts only the part under it, `size` small, medium or large; the mode and size stay for the session; returns `{tool, mode, size}`), `tool.stamp {stamp? | sticker?}`, `tool.mindMap` (a click places a mind map, the first node's text starting
+  `tool.pens {save?, tool?, use?, remove?}` (up to three saved Marker or Highlighter inks, kept with the preferences: `save: true` keeps the ink in hand in the next free slot, `save: 1`–`3` into that slot (one in use, which it replaces, or the next free one; the ink another pen keeps is refused), `tool` naming whose ink; `use: n` takes up that pen's tool and ink; `remove: n`; returns `{pens: [{slot, tool, color, weight}], active?}`), `tool.inkLasso` (draw a loop around marker and highlighter strokes to select them, Shift adding to the selection; the Move tool then takes over), `tool.eraser {mode?, size?}` (drag over strokes: `mode: stroke`, the default, takes each stroke it touches whole; `mode: point` cuts only the part under it, `size` small, medium or large; the mode and size stay for the session; returns `{tool, mode, size}`), `tool.stamp {stamp? | sticker? | component?, library?}`, `tool.mindMap` (a click places a mind map, the first node's text starting
   there, and types in it), `tool.codeBlock` (a click places a code block centred there and types in
   it); Text and Section are the usual tools.
 
@@ -1458,9 +1554,9 @@ Assets panel's publish form lists the documents that go along under Guidelines.
 `run_command` with `object.wrapInSection {ids?, name?}` (Wrap in new section: layers on the page or
 in a section, with some room around them), `section.toggleContents {ids?, hidden?}` (a section
 hiding its contents shows only its name and outline; its layers aren't drawn or hit, and the layers
-panel dims them), `object.resizeToFit`. A frame or section marked `devStatus: readyForDev` turns
-"Changed" (`devChanged: true` in `get_node`) when a layer in it is edited, added or removed;
-`dev.resolveChange {ids?, reason?}` returns it to Ready for dev and keeps the reason (`devNote`).
+panel dims them), `object.resizeToFit`. A frame or section marked `devStatus: readyForDev` or `completed`
+turns "Changed" (`devChanged: true` in `get_node`) when a layer in it is edited, added or removed;
+`dev.resolveChange {ids?, reason?}` clears the change, keeps its status and keeps the reason (`devNote`).
 Frames in sections are top-level frames (flows can start there; `proto.flow.add`); a "Navigate to"
 whose destination is a section shows the frame of it shown last in the presentation, else its
 first.
@@ -1639,6 +1735,16 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   0.75 to 3 (outside the range it stops at the nearest end; `"auto"` is 1). Omit `scale` to read it.
   The canvas zoom is separate. A window too small for a size above 100 % draws a smaller one until
   it is larger; the choice is kept. In the browser the interface always follows the browser's zoom.
+- `pref.accentColor {color?}`: the interface's accent colour (selection outlines and handles,
+  focus rings, active tools and toggles, primary buttons, selected rows and text selection; also
+  Preferences ▸ Accent color). `color` is a preset name (`green`, the default, `blue`, `purple`,
+  `orange`), `default`, or a hex colour (`#0D99FF`, `#08F`, with or without `#`); anything else is
+  refused and the accent stays. The light and dark themes each derive readable shades of it.
+  Collaborators' colours do not change. Kept in the preferences as `accent` (`#RRGGBB`; not saved
+  for the default). Attached to an open window, this changes the desktop app's accent and it is
+  saved with its preferences; a `--headless` server changes only its own session, and the choice
+  is gone when that process exits. Omit `color` to read it. Returns `{color, preset}` (`preset` is null for a
+  custom colour).
 - `pref.shortcut {id, keys?, reset?, replace?}`: a command's own keys (#2036), kept in the
   preferences: `keys` (`["Shift+Cmd+L"]`, the keymap's notation, Cmd being Ctrl on Windows and
   Linux; at most 4; `[]` for none) replace its default keys on every platform, and a command with
@@ -1889,7 +1995,14 @@ blocks: `proto.conditional.addBlock {index, path, else?, expression? | condition
 the else, `proto.conditional.setCondition {index, path, block, expression | condition}` and
 `proto.conditional.removeBlock {index, path, block}` (removing the if when only an else is left
 removes the whole conditional). Every one is an undo step and applies to all `ids` given (layers
-with the same interactions). Flows `proto.flow.add` / `rename` / `remove`,
+with the same interactions). The first wire between two screens of a page that are in no prototype
+yet (no flow starts at either and no wire leads to or from either) starts a flow at the source
+screen, named `Flow N`, in the same undo step; it comes from any interaction or action edit that
+makes that wire, and `proto.interaction.add` answers it as `flow {name, start}`. `proto.flow.add`
+keeps a flow that already starts at its frame, name and all, so to name that flow add it before
+wiring (`proto.flow.add {start: A, name: "Main flow"}`, then wire A to B) or rename the automatic
+start afterwards (`proto.flow.rename {start: A, name: "Main flow"}`); the page's flows are in
+`inspect_document` under `flows`. Flows `proto.flow.add` / `rename` / `remove`,
 and the device, its rotation and the background `proto.settings {page?, device?, background?,
 rotation?, color?, width?, height?, responsive?}` (`page`: another page of the file by id, changed
 without the page on screen or the selection moving; default the page on screen; `None`, `iPhone 16`, `iPhone 16 Pro Max`,
@@ -1929,7 +2042,12 @@ in `inspect_ui` (`presenter`, `preview`: screen, scroll, `scale`, `zoom`, `pan`,
 `ui.set {presentScroll: [x, y]}` scrolls its screen (see [control-protocol.md](control-protocol.md)).
 The presenter's Options menu offers Responsive next to the size options (without a device) or
 Responsive / Fixed size (on one), the same `proto.settings {responsive}`; its flow picker lists each
-flow with its description.
+flow with its description. A description marked formatted (`proto.flow.rename {formatted: true}`,
+the Prototype panel's Format description box; a new flow starts formatted, and editing the
+description keeps its mode) is Markdown: its
+`**bold**`, `*italics*`, numbered and bulleted lists and `[links](https://…)` show formatted in the
+picker, and only an `https` link to a host opens (through the same notice as a prototype's own
+links). Any other description, such as one from an older file, shows exactly as written.
 
 ### Motion audio
 
@@ -1947,7 +2065,8 @@ playhead with it. Elsewhere they keep their place and timing but are silent, and
 add sound files either) or "Silent: no sound output" (no output device, or it stopped). A file
 that can't be decoded says "Can't be played", as does one that doesn't fit in the memory the preview
 keeps for decoded sound (256 MiB, about 11 minutes of 48 kHz sound across a page's tracks); it
-plays once deleting other tracks makes room. Sound isn't part of any export yet.
+plays once deleting other tracks makes room. The MP4 and WebM exports carry the tracks' sound,
+mixed the same way (see Motion as video and Motion as WebM video above); the desktop builds only.
 
 `motion.audio {path | data, name?, page?, start?}` adds a track (`data` is base64; `page` is the
 current page when left out; `start` in ms), `motion.audioUpdate {id, page?, start?, trimIn?,
@@ -2518,7 +2637,7 @@ name and the comments stay, comments on layers the version lacks staying where t
 design it replaces is first kept as an autosave unless a version of it was just saved or restored),
 `version.rename {id | index, name, description?}` (a titled autosave becomes a named version),
 `version.delete {id | index}` and
-`version.duplicate {id | index}` (opens the version as a new document tab).
+`version.duplicate {id | index}` (opens the version's design as a new document tab, without its comment threads).
 `version.compare {from, to?, show?}` compares two versions without editing anything: each side is a
 version id or index, or `"current"` (the default for `to`: the file as it is now, also while
 another version is shown). It returns `{name, from, to, changed, added, removed, modified,
@@ -3171,15 +3290,15 @@ ask for other permissions); `plugin.directory.publish {path | plugin, server}` a
   (`node.set {devStatus: none|readyForDev|completed}`; other layers are refused a status).
   `inspect.readyForDev {status?: readyForDev|changed|completed|any, page?}` lists them across pages
   (or on one page) in page and layer order: `{items: [{id, name, page, status, changed}]}`
-  (`changed`: ready for dev and edited since). The Inspect tab sets the status of the selected
-  frames and, with nothing selected, lists them with a status filter (Ready for dev, Changed,
-  Completed, Any status; changed ones carry a Changed badge; click one to go to it, or its focus
+  (`changed`: ready for dev or completed, and edited since). The Inspect tab sets the status of the selected
+  frames and, with nothing selected, lists them with a status filter (Ready for dev, Changed (either
+  status), Completed, Any status; changed ones carry a Changed or Completed, changed badge; click one to go to it, or its focus
   button to open it in the focus view). In the app's Developer Mode the canvas only inspects: presses
   select (and pan, and comment), never move, resize, draw or edit text and vectors, and the menus
   and shortcuts refuse commands that edit the design (Developer Mode's own annotations, statuses, dev
   resources, measurements, code connections and comments still work); choosing a drawing tool in
   the toolbar goes back to the design, and the layers panel only selects and expands. Commands sent over MCP or the control channel aren't affected.
-- **Compare changes:** when a layer marked Ready for dev first changes (it turns "Changed"), the
+- **Compare changes:** when a layer marked Ready for dev or Completed first changes (it turns "Changed"), the
   file keeps a copy of it and everything in it as it was just before that edit (saved in the
   `.figcraft` file only while there is a change; resolving the change, marking it again, another
   status or deleting it drops the copy, so the next change compares with that state).
@@ -3193,15 +3312,21 @@ ask for other permissions); `plugin.directory.publish {path | plugin, server}` a
   the frame changed before copies were kept (an older file). `show: true` opens the compare view in
   the app: before and now side by side (or overlaid with a slider), changed layers outlined (added
   green, changed orange, removed red), the list of changes and Resolve change. With `version` (an id
-  from `version.list`) any top-level frame or section, ready for dev or not, is compared with that
-  saved version instead (a layer the version doesn't have was added as a whole); the compare view
-  picks it at the bottom (Compare with: When marked ready, or a version; a frame that isn't ready
-  for dev compares with the newest version), and `ui.set {devCompareVersion}` sets it.
+  from `version.list`) any top-level frame or section, with a status or not, is compared with that
+  saved version instead (a layer the version doesn't have was added as a whole); without it a
+  ready-for-dev or completed layer is compared with its copy. The compare view picks it at the
+  bottom (Compare with: When marked ready or When marked completed, or a version; a frame without a
+  status compares with the newest version), and `ui.set {devCompareVersion}` sets it.
 - **Focus view:** `dev.focus {id? | direction: next|previous}` → `{id, name, page, index, count}`
   shows one top-level frame or section alone on the canvas (fitted, selected, other layers neither
   drawn nor hit), switching page when needed; `direction` steps through the ready-for-dev frames
   across pages, wrapping around. `dev.unfocus {}` ends it, as do Escape (once the frame or nothing
-  is selected), leaving the page or deleting the frame. The app shows a bar with the frame's name
+  is selected), leaving the page or deleting the frame. `dev.unfocus`, Escape and the bar's exit
+  control return to the page, centre and zoom where focus began, even after stepping to other pages
+  (the current view stays when that page was deleted); going to another page by hand (the Pages
+  list, selecting a layer there such as a Ready for dev row, opening a comment, undo) ends focus where it is,
+  and the next focus starts from the view then. Viewing a saved version suspends focus view
+  (`dev.focus` is refused and `dev.unfocus` leaves it be); Back to current version brings it back. The app shows a bar with the frame's name
   and status, Compare changes, previous / next and exit; `inspect_ui` reports `devFocus`.
 
 ### Effects
@@ -3528,7 +3653,16 @@ turned off 0°.
   layers in it (the frame not selected) starts a marquee, as on the canvas; an empty frame
   is picked and dragged. Locked layers (selectable with `select.set`) get no handles and stay put
   when the rest of the selection is dragged. `select.all` / `select.inverse` skip hidden and locked
-  layers.
+  layers. `select.matching` (Alt+Cmd/Ctrl+A) selects every layer on the page with the name and
+  type of the first selected layer. `select.matchingVariants` (Q in design files; a board's Q is
+  the sticky tool) selects each selected layer inside a variant (a main component made inside a
+  variant included) and its match in every other variant of its set, so one edit reaches them all:
+  the layer of the same type at the same name path, or for a text layer still named by its
+  characters, the such text of the same text style (link, font, size, spacing, case, axes) in the
+  parent at the same name path that it pairs with by x and y (each text in one pair at most, the
+  pairing that moves the texts least in all, so rows a variant shifts together keep their
+  order), whatever it reads; a variant with no such text left for it adds none. It
+  is refused unless the first selected layer is inside a variant.
 - **Transform gestures**: with `pointer`, `shift` keeps proportions, `alt` resizes from the centre
   (both together too), dragging past the opposite edge flips (several layers mirror and flip);
   groups and several layers scale each layer along its own axes, keeping its rotation and flip;
@@ -3604,8 +3738,19 @@ Smart-selection spacing (movable siblings in rows, columns or aligned grids):
 `horizontal` and `vertical` are optional page-unit gaps (at least one is required, magnitude at
 most 1,000,000). The first column/row stays fixed; subsequent tracks move without changing sizes,
 parents or offsets inside each track. Nonuniform gaps become uniform. Normal auto-layout flow
-children, locked/hidden layers and instance internals are excluded. Interactive callers may pass
-`fromGesture: true` inside an interaction to keep using its original tracks during a scrub.
+children, locked/hidden layers and instance internals are excluded. An axis whose tracks don't
+follow one another (a track that ends at or past where the next one ends, such as a wide layer
+lined up with the first or last layer of a row) has no uniform spacing and is refused.
+`between: [before, after]` with one of `horizontal` or `vertical` sets only the gap between two
+neighbouring layers (`after` is the next layer past `before` in its row, or column): `after` and
+the layers that follow it in that row move by the change, so the row's other gaps keep their size
+and other rows stay where they are. This also works on such an axis. A layer beside several
+smaller ones (a wide layer above a row) has a gap to each. The edit is refused when it would also
+change a gap in another row, as with a tall layer that is the neighbour of a layer in each of two
+rows, or move layers through a gap that lies wholly in another row; and when a moving layer would
+run further into a layer that stays, in this row or reaching into it. Only `after` may move onto
+`before` (a negative gap); the layers that follow it may not. `between` takes exactly two layer ids. Interactive callers may pass `fromGesture: true` inside an interaction to
+keep using its original tracks during a scrub.
 
 Align and distribute as one undo step:
 

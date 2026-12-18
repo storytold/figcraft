@@ -216,14 +216,16 @@ tar -xzf figcraft-<v>-freebsd-x86_64.tar.gz --strip-components 1 -C /usr/local
 
 `packaging/web/package.sh` runs `trunk build --release` in `apps/figcraft-web` (`Trunk.toml`:
 `public_url = "./"`, output `dist/web`) with `-Zlocation-detail=none` (no file:line in panic
-messages; `RUSTC_BOOTSTRAP=1` for that build only), fails if a `.wasm` exceeds 25 MiB, and zips the site
-with sample `_headers`/`.htaccess` and the hosting guide. The app uses WebGPU with a WebGL2
-fallback; `?webgl` forces WebGL2. 0.1.0: wasm 17.7 MiB raw, 6.7 MiB gzip, 4.4 MiB Brotli.
+messages, `RUSTC_BOOTSTRAP=1` for that build only). In the staging copy, Python 3 compresses
+the module with gzip and updates the preload, integrity digest and startup code. The packaged
+page streams the decompressed response to wasm-bindgen. Packaging fails if any staged file
+exceeds 25 MiB. The ZIP includes sample `_headers`/`.htaccess` and the hosting guide. The app
+uses WebGPU with a WebGL2 fallback. Use `?webgl` to force WebGL2.
 `apps/figcraft-web/.cargo/config.toml` builds it with wasm SIMD (`+simd128`), which keeps the
-glyph rasterizer's scalar fallback out of the module. A plain `trunk build --release` lacks the
-location flag and is over the gate: use it for local testing, and `package.sh` for any site you deploy.
+glyph rasterizer's scalar fallback out of the module. Use `dist/web` for local tests. Deploy
+the site from the ZIP. Run `packaging/web/package.sh --skip-build` to repackage the same output.
 
-The wasm is built with the size-optimised `web-release` Cargo profile (`opt-level = "s"`, fat
+The wasm is built with the size-optimised `web-release` Cargo profile (`opt-level = "z"`, fat
 LTO, one codegen unit; `data-cargo-profile` in `apps/figcraft-web/index.html`) and then
 `wasm-opt -Oz`, which needs the wasm features rustc emits by default passed explicitly
 (`data-wasm-opt-params`). Sizes: 0.2.0 21.1 MiB and 0.3.0 25.8 MiB (failed the gate; the plugin

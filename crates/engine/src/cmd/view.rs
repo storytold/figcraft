@@ -562,6 +562,35 @@ pub fn specs() -> Vec<CommandSpec> {
             s.prefs.theme = "system".into();
             ok()
         }),
+        spec!(
+            "pref.accentColor",
+            "Accent color",
+            "{color? (green|blue|purple|orange|default, or a hex colour #RRGGBB or #RGB; omit: just read it)} → {color (#RRGGBB), preset (its name, or null for another colour)}: the interface's colour for selection, focus, active tools and primary buttons; the light and dark themes each take a readable shade of it; collaborators' colours are unchanged",
+            false,
+            |s, p| {
+                const CMD: &str = "pref.accentColor";
+                if get(p, "color").is_some() {
+                    let color = req_string(CMD, p, "color")?;
+                    let accent = crate::parse_accent(&color).ok_or_else(|| {
+                        bad(
+                            CMD,
+                            format!(
+                                "`{}` is not a colour: give green, blue, purple, orange, default or a hex colour such as #0D99FF",
+                                color.chars().take(40).collect::<String>()
+                            ),
+                        )
+                    })?;
+                    if accent != s.prefs.accent {
+                        s.prefs.accent = accent;
+                        // Kept at once, like the other preferences a command changes.
+                        s.prefs_unsaved = true;
+                    }
+                }
+                let color = if s.prefs.accent.is_empty() { crate::DEFAULT_ACCENT } else { s.prefs.accent.as_str() };
+                let preset = crate::ACCENT_PRESETS.iter().find(|(_, hex)| *hex == color).map(|(name, _)| *name);
+                Ok(json!({"color": color, "preset": preset}))
+            }
+        ),
         spec!("pref.keepTool", "Keep tool selected after use", "{on?}", false, |s, p| pref(s, p, |x| &mut x.keep_tool)),
         spec!(
             "pref.shapeColorFromSelection",
@@ -1019,6 +1048,41 @@ mod start_on_home_tests {
         assert_eq!(s.execute("pref.startOnHome", &json!({"on": false})).unwrap()["on"], false);
         let old: crate::Prefs = serde_json::from_value(json!({"theme": "dark"})).unwrap();
         assert!(!old.start_on_home);
+    }
+
+    #[test]
+    fn the_accent_colour_takes_presets_and_hex_and_persists() {
+        let mut s = Session::new();
+        let read = s.execute("pref.accentColor", &json!({})).unwrap();
+        assert_eq!((read["color"].as_str(), read["preset"].as_str()), (Some(crate::DEFAULT_ACCENT), Some("green")), "the built-in green");
+        assert!(!s.prefs_unsaved, "reading it leaves nothing to save");
+        assert_eq!(s.execute("pref.accentColor", &json!({"color": "Blue"})).unwrap()["preset"], "blue");
+        assert!(s.prefs_unsaved, "a change is kept at once");
+        let blue = s.prefs.accent.clone();
+        assert!(!blue.is_empty());
+        // Saved next to the theme and read back.
+        let saved = serde_json::to_value(&s.prefs).unwrap();
+        assert_eq!(saved["accent"], blue.as_str());
+        let back: crate::Prefs = serde_json::from_value(saved).unwrap();
+        assert_eq!(back.accent, blue);
+        // A hex colour, short or long, with or without `#`, in any case.
+        let set = s.execute("pref.accentColor", &json!({"color": "f80"})).unwrap();
+        assert_eq!((set["color"].as_str(), set["preset"].as_str()), (Some("#FF8800"), None));
+        assert_eq!(s.execute("pref.accentColor", &json!({"color": "#0d99ff"})).unwrap()["color"], blue.as_str(), "the blue preset's own value");
+        // Not a colour: refused, and the accent stays.
+        s.prefs_unsaved = false;
+        for junk in [json!("#12345"), json!("teal"), json!("#GGGGGG"), json!(""), json!(5), json!("#0D99FF; x")] {
+            assert!(s.execute("pref.accentColor", &json!({"color": junk})).is_err(), "{junk} is refused");
+        }
+        assert!(s.prefs.accent == blue && !s.prefs_unsaved, "a refused colour leaves nothing to save");
+        // Back to the built-in green: nothing is saved for it, and older settings files read as it.
+        s.execute("pref.accentColor", &json!({"color": "default"})).unwrap();
+        assert!(s.prefs_unsaved, "the reset is kept at once too");
+        assert!(s.prefs.accent.is_empty() && serde_json::to_value(&s.prefs).unwrap().get("accent").is_none());
+        for (saved, want) in [(json!("#0D99FF"), "#0D99FF"), (json!("nonsense"), ""), (json!(7), ""), (json!(null), "")] {
+            let p: crate::Prefs = serde_json::from_value(json!({"theme": "dark", "accent": saved})).unwrap();
+            assert_eq!((p.theme.as_str(), p.accent.as_str()), ("dark", want), "a hand-edited accent costs only itself");
+        }
     }
 
     #[test]

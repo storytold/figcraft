@@ -67,6 +67,20 @@ fn inline_marks_style_the_text_between_them() {
 }
 
 #[test]
+fn a_link_address_keeps_parentheses_that_pair_up() {
+    let r = md_inline("[Guide](https://example.com/Guide_(beta)) and (more)");
+    assert_eq!(r.text, "Guide and (more)");
+    assert_eq!(r.spans, [(0, 5, MdStyle::Link("https://example.com/Guide_(beta)".into()))]);
+    // With a title after it, the address keeps its parentheses and the title shows nowhere.
+    let r = md_inline("[Guide](https://example.com/Guide_(beta) \"Participant (guide)\") next");
+    assert_eq!(r.text, "Guide next");
+    assert_eq!(r.spans, [(0, 5, MdStyle::Link("https://example.com/Guide_(beta)".into()))]);
+    // One that doesn't pair up ends at the first `)`, as before.
+    let r = md_inline("[a](https://e.org/x(y) z");
+    assert_eq!(r.spans, [(0, 1, MdStyle::Link("https://e.org/x(y".into()))]);
+}
+
+#[test]
 fn marks_without_a_partner_and_escaped_ones_show_as_written() {
     for (src, shown) in [("2 * 3 * 4", "2 * 3 * 4"), ("\\*not\\*", "*not*"), ("[x] (y)", "[x] (y)"), ("``a`", "``a`"), ("** a**", "** a**")] {
         let r = md_inline(src);
@@ -79,7 +93,14 @@ fn marks_without_a_partner_and_escaped_ones_show_as_written() {
 /// a partner is remembered, so this is linear, not quadratic) and keep the spans inside the text.
 #[test]
 fn long_runs_of_openers_are_read() {
-    for src in ["[".repeat(100_000), "*a ".repeat(50_000), "[a](".repeat(30_000), format!("{}x{}", "[".repeat(5_000), "](u)".repeat(5_000))] {
+    for src in [
+        "[".repeat(100_000),
+        "*a ".repeat(50_000),
+        "[a](".repeat(30_000),
+        format!("{}x{}", "[".repeat(5_000), "](u)".repeat(5_000)),
+        format!("{})", "[a](b(".repeat(30_000)),
+        "[a](b()".repeat(30_000),
+    ] {
         let r = md_inline(&src);
         assert!(r.text.chars().count() <= src.chars().count());
         assert!(r.spans.iter().all(|(a, b, _)| a < b && *b <= r.text.chars().count()));

@@ -209,3 +209,19 @@ fn a_field_edit_syncs_in_a_live_session() {
     assert_eq!(theirs.plugin_data.get("figcraft.widget.state").map(String::as_str), Some(r#"{"label":"Shared"}"#));
     assert!(theirs.plugin_data.contains_key("figcraft.widget.menu"), "the menu travels with the widget");
 }
+
+/// A field's editing can't be cut into steps (a checkpoint, as an opacity edit beside the typing
+/// asks for): what was typed still goes to the plugin when editing ends, as one undo step.
+#[test]
+fn a_checkpoint_leaves_a_fields_typing_to_reach_the_plugin() {
+    let (mut s, w) = session();
+    let field = node(&s, w).children[0];
+    textedit::begin(&mut s, field, None, false).unwrap();
+    assert!(textedit::is_widget_field(&s));
+    textedit::insert(&mut s, "Hi").unwrap();
+    let undo = undo_len(&s);
+    assert!(!textedit::checkpoint(&mut s).unwrap(), "nothing is cut");
+    assert_eq!(undo_len(&s), undo);
+    textedit::end(&mut s).unwrap();
+    assert_eq!((state(&mut s, w), label(&s, w), undo_len(&s)), (json!({"label": "Hi"}), "Hi".into(), undo + 1));
+}

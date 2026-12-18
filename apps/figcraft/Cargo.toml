@@ -91,7 +91,7 @@ pollster = "1"
 # EffectCraft and PhotoCraft) registers the handler behind a safe API (Objective-C interop needs
 # unsafe, which the workspace forbids). Pinned exactly: review the diff before bumping.
 [target.'cfg(target_os = "macos")'.dependencies]
-fmv-macos-events = "=0.1.0"
+fmv-macos-events = "=0.2.0"
 # Publish text and the corresponding SVG file URL together on one pasteboard item.
 objc2 = "0.6"
 tempfile = "3"

@@ -48,7 +48,7 @@ use open::{import, open_recent, refresh, remember_closed, reopen_closed, revert}
 pub(crate) use save::save_ends_preview;
 #[cfg(not(target_arch = "wasm32"))]
 pub use save::{CompletedNativeSave, PreparedNativeSave};
-pub use save::{FileSnapshot, file_bytes, file_bytes_at, thumbnail};
+pub use save::{FileSnapshot, can_be_cover, file_bytes, file_bytes_at, thumbnail};
 use save::{cancel_saves, color_profile, mark_saved, save, save_as};
 pub use version::MAX_AUTOSAVES;
 pub(crate) use version::{add_version, keep_in_history, read_version, unique_id};
@@ -348,12 +348,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "version.duplicate",
             "Duplicate version",
-            "{id | index}  open the version as a new document; returns its tab `index`",
+            "{id | index}  open the version as a new document without its comments; returns its tab `index`",
             false,
             |s, p| {
                 let ds = s.ds()?;
                 let v = ds.versions.get(version_index("version.duplicate", ds, p)?).ok_or_else(|| bad("version.duplicate", "no such version"))?;
                 let mut doc = (*read_version(v)?).clone();
+                // The copy carries the design, not the source file's review threads.
+                doc.comments.clear();
                 doc.name = format!("{} ({})", ds.doc.name, v.name);
                 doc.take_dirty();
                 s.docs.push(DocState::new(doc, None));
@@ -484,13 +486,7 @@ fn encode_file(doc: &Document, ids: &[NodeId], setting: &ExportSetting, scale: f
             // JPG has no alpha: the render is flattened over white in the document's profile
             // before the conversion, so translucent pixels match what the document shows.
             if setting.format == ExportFormat::Jpg && !conversion.is_identity() {
-                for [r, g, b, a] in pix.data_mut().as_chunks_mut::<4>().0.iter_mut() {
-                    let under = 255 - *a;
-                    *r = r.saturating_add(under);
-                    *g = g.saturating_add(under);
-                    *b = b.saturating_add(under);
-                    *a = 255;
-                }
+                figcraft_render::flatten_over_white(&mut pix);
             }
             conversion.apply_pixels(pix.data_mut());
             let bytes = figcraft_render::encode_export_with(&pix, setting.format, profile, setting.quality());

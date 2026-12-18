@@ -170,6 +170,7 @@ fn legacy_welcome_without_secret_preserves_access_and_snapshot() {
             access,
             secret: 0,
             guid_capable: false,
+            repeat_capable: false,
         };
         let mut legacy = encode(&welcome).unwrap();
         assert_eq!(legacy.pop(), Some(0), "omit only the final reconnect secret");
@@ -183,6 +184,21 @@ fn legacy_welcome_without_secret_preserves_access_and_snapshot() {
         legacy[0] = WIRE_VERSION + 1;
         assert!(crate::message::decode_server(&legacy, usize::MAX).is_err(), "keep the wire version check");
     }
+}
+
+/// A welcome to a client that reads layer tokens but not repeats (or from a server older than
+/// repeats) ends at the token flag: it still reads, as not reading repeats.
+#[test]
+fn a_welcome_without_the_repeat_flag_reads_as_not_reading_repeats() {
+    let Some(ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret, .. }) =
+        samples().1.into_iter().find(|m| matches!(m, ServerMsg::Welcome { .. }))
+    else {
+        panic!("no welcome sample")
+    };
+    let welcome =
+        ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret, guid_capable: true, repeat_capable: false };
+    let bytes = encode(&welcome).unwrap();
+    assert_eq!(crate::message::decode_server(&bytes, bytes.len()).unwrap(), welcome);
 }
 
 #[test]
@@ -305,6 +321,7 @@ fn samples() -> (Vec<ClientMsg>, Vec<ServerMsg>) {
             access: Access::Edit,
             secret: 0x5EC2E7,
             guid_capable: true,
+            repeat_capable: true,
         },
         ServerMsg::Welcome {
             session: 77,
@@ -316,6 +333,7 @@ fn samples() -> (Vec<ClientMsg>, Vec<ServerMsg>) {
             access: Access::View,
             secret: 1,
             guid_capable: true,
+            repeat_capable: true,
         },
         ServerMsg::Changes(Accepted { seq: 11, author: 4, batch_id: 2, changes: vec![set.clone(), Change::Delete { id: NodeId(5) }] }),
         ServerMsg::Reject { batch_id: 3, reason: "no".into(), fixes: vec![set] },

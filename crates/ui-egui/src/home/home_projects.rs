@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use egui::{Align2, CornerRadius, Id, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Align2, Color32, CornerRadius, Id, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_engine::file_access::{Access, allowed};
 use figcraft_engine::projects::{Favorite, Folder, ProjectFile, Projects};
 use serde_json::{Value, json};
@@ -281,10 +281,12 @@ pub(crate) fn drag_file(ui: &Ui, resp: &Response, path: &str) {
     }
 }
 
-/// `resp` takes files dropped on it: lit while one is held over it; the file dropped.
-fn dropped_on(ui: &Ui, t: &Tokens, resp: &Response, rect: Rect, radius: u8) -> Option<String> {
+/// `resp` takes files dropped on it: lit while one is held over it, in the accent's shade that
+/// shows on each of its `grounds` (the fills painted under the border); the file dropped.
+fn dropped_on(ui: &Ui, t: &Tokens, resp: &Response, rect: Rect, grounds: &[Color32], radius: u8) -> Option<String> {
     if resp.dnd_hover_payload::<DraggedFile>().is_some() {
-        ui.painter().rect_stroke(rect, CornerRadius::same(radius), Stroke::new(2.0, t.accent), StrokeKind::Inside);
+        let cue = crate::theme::accent_over_all(t, grounds);
+        ui.painter().rect_stroke(rect, CornerRadius::same(radius), Stroke::new(2.0, cue), StrokeKind::Inside);
     }
     resp.dnd_release_payload::<DraggedFile>().map(|f| f.0.clone())
 }
@@ -508,7 +510,7 @@ pub(crate) fn sidebar(app: &mut FigApp, ui: &mut Ui, t: &Tokens, area: Rect) {
                 ui.painter().text(pos2(x + 34.0, r.center().y), Align2::LEFT_CENTER, text, regular(12.0), t.text);
                 match row {
                     Row::Folder(folder) => {
-                        if let Some(path) = dropped_on(ui, t, &resp, r, 5) {
+                        if let Some(path) = dropped_on(ui, t, &resp, r, &[t.panel, t.hover, t.selected_row], 5) {
                             action = Some(FolderAction::Drop(path, folder.id.clone()));
                         }
                         if resp.clicked() {
@@ -846,7 +848,8 @@ fn folder_detail(p: &Projects, id: &str) -> String {
 /// A folder's card or row: a click opens it, a right-click offers its menu, files drop on it.
 fn folder_interact(ui: &mut Ui, t: &Tokens, p: &Projects, id: &str, resp: &Response, rect: Rect, radius: u8) -> Option<FolderAction> {
     let mut action = None;
-    if let Some(path) = dropped_on(ui, t, resp, rect, radius) {
+    // Cards and rows are lit on hover over the panel; a card's border also crosses its picture.
+    if let Some(path) = dropped_on(ui, t, resp, rect, &[t.panel, t.hover, t.field], radius) {
         action = Some(FolderAction::Drop(path, id.to_string()));
     }
     if resp.clicked() {

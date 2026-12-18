@@ -255,6 +255,9 @@ pub fn scroll_focus(nav: &mut Nav, ui: &Ui) {
 #[derive(Clone, Default)]
 struct Shared {
     canvas: Option<Id>,
+    /// A control on the canvas that keeps the canvas's keys while it has the keyboard (the option
+    /// the arrows reach in the board text's @mention picker: typing goes on in the text).
+    canvas_part: Option<Id>,
     /// The root `Ui::scope_id` of the frame. A resizable panel's real `__resize` widget is
     /// `root_scope.with(<panel salt>).with("__resize")`; FigCraft's panels are fixed, so its own
     /// `panel_edge` and `pages_edge` IDs are the ones to exclude today.
@@ -283,8 +286,14 @@ pub fn canvas_id(ctx: &Context) -> Option<Id> {
 /// Whether a widget other than the canvas has the keyboard (a field, a focused button): the
 /// canvas shortcuts stay off then.
 pub fn field_focused(ctx: &Context) -> bool {
-    let canvas = shared(ctx, |s| s.canvas);
-    ctx.memory(|m| m.focused()).is_some_and(|f| Some(f) != canvas)
+    let (canvas, part) = shared(ctx, |s| (s.canvas, s.canvas_part));
+    ctx.memory(|m| m.focused()).is_some_and(|f| Some(f) != canvas && Some(f) != part)
+}
+
+/// Set (or with None, clear) the control on the canvas that keeps the canvas's keys while it has
+/// the keyboard ([`field_focused`] is false for it).
+pub fn set_canvas_part(ctx: &Context, id: Option<Id>) {
+    shared(ctx, |s| s.canvas_part = id);
 }
 
 /// The frame number a field last spent its Escape on.
