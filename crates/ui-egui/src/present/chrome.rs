@@ -764,7 +764,7 @@ pub struct Pane {
     /// The editor selects and shows each screen the prototype reaches (the bar's Follow button,
     /// [`Pane::set_follow`]).
     pub follow: bool,
-    /// Following was just turned on: the screen on now is shown too.
+    /// The current screen still needs revealing, either after enabling Follow or after a held navigation.
     reveal_pending: bool,
     /// The screen just shown in the editor and the canvas it was last fitted in: fitted again
     /// while the canvas changes around the new selection (the Design panel opening for it).
@@ -1023,7 +1023,9 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
     let (doc, selected) = (ds.doc.clone(), selected_frame(ds));
     pane.player.sync(&doc, now);
     // Deselecting and coming back to the same frame keeps the preview where it got to.
-    if selected.is_some() && selected != pane.selected {
+    // A dragged layer can change containing frames before release. Let a pending reveal win
+    // over that change so restarting at the drop target cannot discard playback history.
+    if !pane.reveal_pending && selected.is_some() && selected != pane.selected {
         pane.selected = selected;
         if let Some(f) = selected.filter(|f| *f != pane.player.current) {
             pane.player.restart(f, now);
@@ -1120,7 +1122,8 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
         pane.set_follow(!pane.follow);
     }
     let held = entering_text || app.session.tool.busy();
-    if pane.follow && !held && (Some(pane.player.current) != pane.selected || pane.reveal_pending) {
+    pane.reveal_pending |= pane.follow && Some(pane.player.current) != pane.selected;
+    if pane.reveal_pending && !held {
         pane.reveal_pending = false;
         pane.reveal(app);
     }

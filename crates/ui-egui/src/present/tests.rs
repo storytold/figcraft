@@ -1471,11 +1471,8 @@ fn preview_pane_follow_across_pages_keeps_the_page_left_at_its_view() {
     assert_eq!((back.cx, back.cy, back.zoom), (left.cx, left.cy, left.zoom));
 }
 
-/// A timed step taken while a layer is being dragged on the canvas waits for the drag to end: the
-/// layer moves by the drag alone, then the screen reached is selected and shown, the way back kept.
-#[test]
-fn preview_pane_follow_waits_for_a_layer_drag_to_end() {
-    let (mut u, a, b, card) = crate::present_tests::setup();
+/// Drag the card 30 points within A and hold it there until playback reaches off-screen B.
+fn hold_drag_through_navigation(u: &mut Ui, a: NodeId, b: NodeId, card: NodeId) -> egui::Pos2 {
     u.run("node.set", json!({"id": b, "props": {"x": 9000, "y": 7000}}));
     let delay = json!({"id": a, "trigger": {"type": "afterDelay", "ms": 100}, "action": {"type": "navigate", "dest": b}, "transition": {"type": "instant"}, "durationMs": 0});
     u.run("proto.interaction.add", delay);
@@ -1496,10 +1493,48 @@ fn preview_pane_follow_waits_for_a_layer_drag_to_end() {
     }
     assert_eq!(u.preview()["current"], json!(b), "the timed step ran");
     assert_eq!(u.app.session.selection(), vec![card], "not during the drag");
+    to
+}
+
+#[test]
+fn preview_pane_follow_waits_for_a_layer_drag_to_end() {
+    let (mut u, a, b, card) = crate::present_tests::setup();
+    let before = u.app.session.doc().unwrap().world_bounds(card).unwrap();
+    let to = hold_drag_through_navigation(&mut u, a, b, card);
     u.button(to, false);
     u.frames(3, Vec::new);
     let after = u.app.session.doc().unwrap().world_bounds(card).unwrap();
     assert!((after.x0 - before.x0 - 30.0).abs() < 1.0 && (after.y0 - before.y0).abs() < 1.0, "{before:?} → {after:?}");
     assert_eq!(u.app.session.selection(), vec![b], "shown once the drag ended");
     assert_eq!(u.preview()["history"], json!([a]));
+}
+
+#[test]
+fn preview_pane_follow_keeps_navigation_when_a_drag_reparents_the_layer() {
+    let (mut u, a, b, card) = crate::present_tests::setup();
+    let c = id(&u.run("frame.create", json!({"x": -240, "y": 50, "width": 220, "height": 200, "props": {"layout": "vertical"}})));
+    u.run("select.set", json!({"ids": [card]}));
+    hold_drag_through_navigation(&mut u, a, b, card);
+
+    let ds = u.app.session.ds().unwrap();
+    let center = ds.doc.world_bounds(c).unwrap().center();
+    let (x, y) = ds.view.page_to_screen(center.x, center.y);
+    let drop_at = u.app.canvas.rect.min + vec2(x as f32, y as f32);
+    u.frame(vec![egui::Event::PointerMoved(drop_at)]);
+    assert_eq!(u.app.session.doc().unwrap().node(card).unwrap().parent, Some(c));
+    assert_eq!(u.app.session.selection(), vec![card]);
+    assert_eq!(u.preview()["current"], json!(b));
+    u.button(drop_at, false);
+    u.frames(3, Vec::new);
+    let ds = u.app.session.ds().unwrap();
+    assert_eq!(ds.doc.node(card).unwrap().parent, Some(c));
+    assert_eq!(ds.selection, vec![b]);
+    let center = ds.doc.world_bounds(b).unwrap().center();
+    let (x, y) = ds.view.page_to_screen(center.x, center.y);
+    assert!(u.app.canvas.rect.contains(u.app.canvas.rect.min + vec2(x as f32, y as f32)));
+    assert_eq!(u.preview()["history"], json!([a]));
+    u.app.ui.preview.as_mut().unwrap().player.back(u.time);
+    u.frame(vec![]);
+    assert_eq!(u.preview()["current"], json!(a));
+    assert_eq!(u.app.session.selection(), vec![a]);
 }
