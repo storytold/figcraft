@@ -4,7 +4,7 @@ use super::instance::preferred_arg;
 use super::variants::{fit_set, wrap_in_set};
 use super::{
     BTreeMap, Document, NodeId, NodeKind, PROP_BINDING, PropDef, Result, SLOT, Session, Value, VariableType, VariableValue, bad, boolean,
-    default_variant, find_variant, get, id, id_of, inside_instance, instances_of, json, main_of, malformed_variants, ok, owning_component,
+    default_variant, find_variant_keeping, get, id, id_of, inside_instance, instances_of, json, main_of, malformed_variants, ok, owning_component,
     prop_default_value, req_string, req_targets, set_boolean_default, set_value_default, slot_edited, slots_of, string, takes_value, targets,
     variant_conflicts, variant_name, variant_options, variant_props, variant_set,
 };
@@ -42,7 +42,7 @@ pub(crate) fn apply_prop_bindings(doc: &mut Document, id: NodeId, sets: &[(Strin
     if let Some(set) = variant_set(doc, component) {
         let options = variant_options(doc, set);
         let current = doc.node(component).map(|c| variant_props(&c.name)).unwrap_or_default();
-        let mut wanted = current.clone();
+        let mut given = BTreeMap::new();
         for (name, val) in sets {
             let t = match val {
                 VariableValue::String(t) => t.clone(),
@@ -53,15 +53,17 @@ pub(crate) fn apply_prop_bindings(doc: &mut Document, id: NodeId, sets: &[(Strin
             };
             let Some((_, values)) = options.iter().find(|(axis, _)| axis == name) else { continue };
             if values.contains(&t) {
-                wanted.insert(name.clone(), t);
+                given.insert(name.clone(), t);
             } else if matches!(val, VariableValue::Boolean(_))
                 && let Some(value) = values.iter().find(|value| value.eq_ignore_ascii_case(&t))
             {
-                wanted.insert(name.clone(), value.clone());
+                given.insert(name.clone(), value.clone());
             }
         }
+        let mut wanted = current.clone();
+        wanted.extend(given.clone());
         if wanted != current
-            && let Some(target) = find_variant(doc, set, &wanted)
+            && let Some(target) = find_variant_keeping(doc, set, &given, &wanted)
             && let Ok(n) = doc.get_mut(id)
             && let NodeKind::Instance { component: c, .. } = &mut n.kind
         {
@@ -125,6 +127,7 @@ pub(super) fn set_props(s: &mut Session, p: &Value) -> Result<Value> {
         let set = variant_set(doc, component);
         let options = set.map(|s| variant_options(doc, s)).unwrap_or_default();
         let mut wanted = doc.node(component).map(|c| variant_props(&c.name)).unwrap_or_default();
+        let mut given = BTreeMap::new();
         let mut target = component;
         let mut rest = Vec::new();
         for (k, v) in &props {
@@ -133,6 +136,7 @@ pub(super) fn set_props(s: &mut Session, p: &Value) -> Result<Value> {
                 if !vals.contains(&val) {
                     return Err(bad(cmd, format!("`{k}` must be one of {vals:?}")));
                 }
+                given.insert(k.clone(), val.clone());
                 wanted.insert(k.clone(), val);
             } else {
                 rest.push((k.clone(), v.clone()));
@@ -141,7 +145,7 @@ pub(super) fn set_props(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(set) = set
             && wanted != doc.node(component).map(|c| variant_props(&c.name)).unwrap_or_default()
         {
-            target = find_variant(doc, set, &wanted).unwrap_or(component);
+            target = find_variant_keeping(doc, set, &given, &wanted).unwrap_or(component);
         }
         let defs = match doc.node(target).map(|n| &n.kind) {
             Some(NodeKind::Component { props, .. }) => props.clone(),

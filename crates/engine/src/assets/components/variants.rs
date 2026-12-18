@@ -113,6 +113,24 @@ pub fn find_variant(doc: &Document, set: NodeId, wanted: &BTreeMap<String, Strin
     s.children.iter().copied().filter(|c| score(c).is_some()).max_by_key(|c| score(c).unwrap_or(0))
 }
 
+/// The variant in `set` with every `given` value that keeps the most of `wanted` (the first on a
+/// tie), so switching one property in a set that lacks the combination still switches it;
+/// [`find_variant`] of `wanted` when no variant has all of `given`.
+pub fn find_variant_keeping(doc: &Document, set: NodeId, given: &BTreeMap<String, String>, wanted: &BTreeMap<String, String>) -> Option<NodeId> {
+    let mut best: Option<(usize, NodeId)> = None;
+    for c in &doc.node(set)?.children {
+        let Some(p) = doc.node(*c).map(|n| variant_props(&n.name)) else { continue };
+        if !given.iter().all(|(k, v)| p.get(k) == Some(v)) {
+            continue;
+        }
+        let score = wanted.iter().filter(|(k, v)| p.get(*k) == Some(*v)).count();
+        if best.is_none_or(|(b, _)| score > b) {
+            best = Some((score, *c));
+        }
+    }
+    best.map(|(_, c)| c).or_else(|| find_variant(doc, set, wanted))
+}
+
 /// Check that every instance mirrors its main's layer structure (tests and diagnostics): each
 /// layer's `source` is the main layer at the same place, swapped nested instances mirror their
 /// own main, slots holding the instance's own content aren't compared. Returns the problems found.
