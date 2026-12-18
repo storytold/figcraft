@@ -1229,13 +1229,14 @@ pub(crate) fn usage_answer(ui: &mut Ui, w: f32, id: Id, v: &Value) {
     let all_id = id.with(("all", kind));
     let all = ui.data(|d| d.get_temp::<bool>(all_id)).unwrap_or(false);
     let rows = if all { usize::MAX } else { USAGE_ROWS };
-    if kind == "components" {
+    let listed = if kind == "components" {
         component_rows(ui, w, id, v, known, rows);
+        v[kind].as_array().map_or(0, Vec::len)
     } else {
-        asset_rows(ui, w, id, v, kind, rows);
-    }
+        asset_rows(ui, w, id, v, kind, rows)
+    };
     // A longer list shows its first rows until asked for the rest.
-    if v[kind].as_array().map_or(0, Vec::len) > USAGE_ROWS {
+    if listed > USAGE_ROWS {
         let mut clicked = false;
         ui.horizontal(|ui| {
             ui.add_space(PAD);
@@ -1276,10 +1277,41 @@ fn with_inserted(used: String, n: u64) -> String {
 
 /// Show usage's first `rows` rows for a style, variable or variable mode list (a mode named with
 /// its collection, as two collections often share mode names), each with its weeks' chart when
-/// the server counts them.
-fn asset_rows(ui: &mut Ui, w: f32, id: Id, v: &Value, kind: &str, rows: usize) {
+/// the server counts them; the rows of the collection chosen alone, in the order chosen, before
+/// they are cut to `rows`. Returns how many rows the filter leaves.
+fn asset_rows(ui: &mut Ui, w: f32, id: Id, v: &Value, kind: &str, rows: usize) -> usize {
     let actions = v["assetActionsKnown"].as_bool().unwrap_or(false);
-    for (i, a) in v[kind].as_array().into_iter().flatten().take(rows).enumerate() {
+    let all = v[kind].as_array().map_or(&[][..], Vec::as_slice);
+    let names = usage_collections(all);
+    let collection = if names.is_empty() {
+        None
+    } else {
+        let choice_id = id.with(("collection", kind));
+        let kept = ui.data(|d| d.get_temp::<String>(choice_id));
+        let at = kept.and_then(|c| names.iter().position(|n| *n == c)).map_or(0, |i| i + 1);
+        let labels: Vec<&str> = std::iter::once(tr("All collections")).chain(names.iter().copied()).collect();
+        let at = usage_choice(ui, w, &labels, at);
+        let chosen = at.checked_sub(1).and_then(|i| names.get(i)).copied();
+        ui.data_mut(|d| match chosen {
+            Some(c) => {
+                d.insert_temp(choice_id, c.to_string());
+            }
+            None => d.remove::<String>(choice_id),
+        });
+        chosen
+    };
+    // The order is by insertions, so only from a server that counts them.
+    let order = if actions {
+        let order_id = id.with(("order", kind));
+        let labels: Vec<&str> = USAGE_ORDERS.iter().map(|o| tr(o)).collect();
+        let at = usage_choice(ui, w, &labels, ui.data(|d| d.get_temp::<usize>(order_id)).unwrap_or(0));
+        ui.data_mut(|d| d.insert_temp(order_id, at));
+        at
+    } else {
+        0
+    };
+    let listed = usage_listed(all, collection, order);
+    for &(i, a) in listed.iter().take(rows) {
         let (n, f) = (a["layers"].as_u64().unwrap_or(0), a["files"].as_u64().unwrap_or(0));
         let counts = trf("{instances} in {files}", &[("instances", &trn("{n} layers", n as usize, &[])), ("files", &files_n(f))]);
         let counts = with_detached(true, with_inserted(counts, a["insertions"].as_u64().unwrap_or(0)), a["detachments"].as_u64().unwrap_or(0));
@@ -1293,6 +1325,51 @@ fn asset_rows(ui: &mut Ui, w: f32, id: Id, v: &Value, kind: &str, rows: usize) {
             usage_chart(ui, w, id.with((kind, i)), &name, v, a);
         }
     }
+    listed.len()
+}
+
+/// The orders Show usage lists styles, variables and variable modes in: the server's (most layers
+/// first), most inserted first, fewest inserted first.
+const USAGE_ORDERS: [&str; 3] = [tr_noop("Most used"), tr_noop("Most inserted"), tr_noop("Fewest inserted")];
+
+/// The collections the rows `rows` are in, each once, in the order they first come.
+pub(crate) fn usage_collections(rows: &[Value]) -> Vec<&str> {
+    let mut names: Vec<&str> = Vec::new();
+    for c in rows.iter().filter_map(|r| r["collection"].as_str()) {
+        if !names.contains(&c) {
+            names.push(c);
+        }
+    }
+    names
+}
+
+/// The rows of `rows` in `collection` (all of them for `None`), each with its index in `rows`, in
+/// the [`USAGE_ORDERS`] order at `order`; rows with equal insertions keep the server's order.
+pub(crate) fn usage_listed<'a>(rows: &'a [Value], collection: Option<&str>, order: usize) -> Vec<(usize, &'a Value)> {
+    let mut listed: Vec<_> = rows.iter().enumerate().filter(|(_, r)| collection.is_none_or(|c| r["collection"].as_str() == Some(c))).collect();
+    let inserted = |r: &Value| r["insertions"].as_u64().unwrap_or(0);
+    match order {
+        1 => listed.sort_by_key(|(_, r)| std::cmp::Reverse(inserted(r))),
+        2 => listed.sort_by_key(|(_, r)| inserted(r)),
+        _ => {}
+    }
+    listed
+}
+
+/// A Show usage dropdown of `labels` with `at` chosen; the choice made.
+fn usage_choice(ui: &mut Ui, w: f32, labels: &[&str], mut at: usize) -> usize {
+    start_row(ui, |ui| {
+        let resp = crate::widgets::dropdown(ui, labels.get(at).copied().unwrap_or(""), w - PAD * 2.0, None);
+        crate::right::menu_popup(&resp).width(w - PAD * 2.0).show(|ui| {
+            for (i, label) in labels.iter().enumerate() {
+                if crate::right::menu_item(ui, label, "") {
+                    at = i;
+                    ui.close();
+                }
+            }
+        });
+    });
+    at
 }
 
 /// The chart of the row `row` of the answer `v`, week by week over its period.
@@ -1344,19 +1421,8 @@ fn usage_kind(ui: &mut Ui, w: f32, id: Id, v: &Value) -> Option<&'static str> {
         return Some(KINDS[0].0);
     }
     let id = id.with("kind");
-    let mut at = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0);
-    start_row(ui, |ui| {
-        let chosen = KINDS.get(at).map_or("", |k| tr(k.1));
-        let resp = crate::widgets::dropdown(ui, chosen, w - PAD * 2.0, None);
-        crate::right::menu_popup(&resp).width(w - PAD * 2.0).show(|ui| {
-            for (i, k) in KINDS.iter().enumerate() {
-                if crate::right::menu_item(ui, tr(k.1), "") {
-                    at = i;
-                    ui.close();
-                }
-            }
-        });
-    });
+    let labels: Vec<&str> = KINDS.iter().map(|k| tr(k.1)).collect();
+    let at = usage_choice(ui, w, &labels, ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0));
     ui.data_mut(|d| d.insert_temp(id, at));
     Some(KINDS.get(at)?.0)
 }
