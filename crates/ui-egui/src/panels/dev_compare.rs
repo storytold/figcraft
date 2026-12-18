@@ -63,7 +63,10 @@ impl CompareView {
 
     fn history(&mut self, versions: &[figcraft_format::Version]) -> &[String] {
         if !self.history.0.iter().eq(versions.iter().map(|v| &v.id)) {
-            self.history = (versions.iter().map(|v| v.id.clone()).collect(), touching(versions, self.id));
+            self.history = (
+                versions.iter().map(|v| v.id.clone()).collect(),
+                devcompare::focused_versions(versions, self.id).map(|i| versions[i].id.clone()).collect(),
+            );
         }
         &self.history.1
     }
@@ -89,32 +92,6 @@ struct Cached {
 
 /// A saved version as the picker lists it: (id, name, when).
 type VersionRow = (String, String, u64);
-
-/// The ids of the saved `versions` (oldest first) that touch layer `id`: the oldest, as the
-/// baseline, and each in which the layer or what's under it isn't as in the version saved before
-/// (one that can't be read is kept). Versions that only changed other layers are left out.
-fn touching(versions: &[figcraft_format::Version], id: NodeId) -> Vec<String> {
-    let mut before: Option<Arc<Document>> = None;
-    let mut out = Vec::new();
-    for v in versions {
-        let doc = v.document().ok();
-        let touched = match (&before, &doc) {
-            (Some(b), Some(d)) => subtree_changed(b, d, id),
-            _ => true,
-        };
-        if touched {
-            out.push(v.id.clone());
-        }
-        before = doc;
-    }
-    out
-}
-
-fn subtree_changed(before: &Document, now: &Document, id: NodeId) -> bool {
-    // Child lists are part of the node's design, so this also catches removals and reordering.
-    before.contains(id) != now.contains(id)
-        || now.subtree(id).into_iter().any(|layer| !before.node(layer).zip(now.node(layer)).is_some_and(|(old, new)| old.same_design(new)))
-}
 
 /// One version rendered: its texture, the page area it shows and where each listed layer is.
 pub(crate) struct Shot {
@@ -210,11 +187,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             None => None,
         };
         let (cmp, before) = match &version_doc {
-            Some(b) => {
-                let mut cmp = devcompare::compare_with(b, &doc, view.id);
-                cmp.changed = cmp.changed || subtree_changed(b, &doc, view.id);
-                (cmp, Some(b.clone()))
-            }
+            Some(b) => (devcompare::compare_with(b, &doc, view.id), Some(b.clone())),
             None if view.version.is_some() => (devcompare::empty(&doc, view.id), None),
             None => (devcompare::compare(&doc, view.id), devcompare::before_doc(&doc, view.id).map(Arc::new)),
         };
@@ -648,8 +621,23 @@ mod tests {
         let edit = ex(&mut s, "file.saveVersion", json!({"name": "Child"}))["id"].as_str().unwrap().to_string();
 
         let ds = s.ds().unwrap();
-        assert_eq!(touching(&ds.versions, focused), [base.clone(), edit.clone()]);
-        assert_eq!(touching(&ds.versions, sibling), [base.clone(), other], "the sibling's own history keeps its edit");
+        assert_eq!(CompareView::new(focused, None).history(&ds.versions), [base.clone(), edit.clone()]);
+        assert_eq!(CompareView::new(sibling, None).history(&ds.versions), [base.clone(), other], "the sibling's own history keeps its edit");
+    }
+
+    #[test]
+    fn focused_history_keeps_a_stacking_change() {
+        let mut s = Session::new();
+        let frame = json!({"x": 0, "y": 0, "width": 100, "height": 100});
+        let focused = id(&ex(&mut s, "frame.create", frame.clone()));
+        ex(&mut s, "frame.create", frame);
+        let base = ex(&mut s, "file.saveVersion", json!({"name": "Baseline"}));
+        ex(&mut s, "arrange.front", json!({"ids": [focused]}));
+        let front = ex(&mut s, "file.saveVersion", json!({"name": "Front"}));
+        assert_eq!(ex(&mut s, "version.list", json!({"layer": focused})), json!([base, front]));
+        let cmp = ex(&mut s, "dev.compare", json!({"id": focused, "version": base["id"]}));
+        assert_eq!(cmp["changes"][0]["id"], json!(focused));
+        assert_eq!(cmp["changes"][0]["properties"][0]["property"], "order");
     }
 
     #[test]
@@ -683,12 +671,18 @@ mod tests {
         let focused = id(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 200})));
         let child = id(&ex(&mut s, "image.place", json!({"parent": focused, "data": png(0), "width": 40, "height": 40})));
         let baseline = ex(&mut s, "file.saveVersion", json!({"name": "Baseline"}))["id"].clone();
+        ex(&mut s, "frame.create", json!({"x": 500, "y": 0, "width": 200, "height": 200}));
+        ex(&mut s, "file.saveVersion", json!({"name": "Unrelated sibling"}));
         let original = s.doc().unwrap().node(child).unwrap().fills.clone();
         ex(&mut s, "image.replace", json!({"ids": [child], "data": png(255)}));
         let edit = ex(&mut s, "file.saveVersion", json!({"name": "New image"}))["id"].clone();
         let replacement = s.doc().unwrap().node(child).unwrap().fills.clone();
         ex(&mut s, "frame.create", json!({"x": 300, "y": 0, "width": 200, "height": 200}));
         let sibling = ex(&mut s, "file.saveVersion", json!({"name": "Sibling only"}))["id"].clone();
+        let history = ex(&mut s, "version.list", json!({"layer": focused}));
+        let listed: Vec<_> = history.as_array().unwrap().iter().map(|v| (&v["id"], &v["index"])).collect();
+        assert_eq!(listed, [(&baseline, &json!(0)), (&edit, &json!(2))]);
+        assert_eq!(ex(&mut s, "dev.compare", json!({"id": focused, "version": baseline}))["changed"], true);
         ex(&mut s, "select.set", json!({"ids": [focused]}));
         let mut u = Ui::new(s);
         u.ctx.enable_accesskit();

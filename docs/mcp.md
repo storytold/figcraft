@@ -630,7 +630,7 @@ whatever FigCraft's settings say, as above.
   `start`/`end` raises or lowers only those chars; it wins over the layer's `sups` / `subs`
   features, which move onto the chars the first time a position is set.
 - **Icon libraries** (desktop): `icons.libraries` lists the openly licensed icon sets FigCraft
-  can download (Phosphor Icons and Bootstrap Icons, both MIT), whether each is downloaded, and
+  can download (Phosphor Icons, Bootstrap Icons and Hugeicons Free, all MIT), whether each is downloaded, and
   whether downloading them is allowed (`{allowed, libraries: [{id, name, licence, variants,
   installed, state?}]}`). `icons.download {library}` downloads one in the background: a pinned npm
   archive, checked against its size and sha256, unpacked into FigCraft's icons folder. Like
@@ -640,7 +640,11 @@ whatever FigCraft's settings say, as above.
   and `icons.insert {library, name, variant?, size?, color?, x?, y?}` places one as a frame of
   vector layers centred on the point (default: the middle of the view), `size` px wide (default
   24) and drawn in `color` (default black), and selects it (`{id}`). Variants: Phosphor
-  `regular`, `thin`, `light`, `bold`, `fill`, `duotone`; Bootstrap `regular`, `fill`.
+  `regular`, `thin`, `light`, `bold`, `fill`, `duotone`; Bootstrap `regular`, `fill`; Hugeicons Free
+  `regular` (Stroke Rounded). For example, after `icons.download {"library":"hugeicons"}` finishes,
+  `icons.search {"library":"hugeicons","query":"home"}` lists matching names and
+  `icons.insert {"library":"hugeicons","name":"home-01"}` places one. FigCraft reads the SVG
+  shapes from the free package without running its code and stores its MIT licence beside the icons.
   `icons.sketch {strokes, query?, library?, variant?, limit?}` finds icons by drawing: `strokes` is
   a list of strokes, each a list of points `[x, y]` or `{x, y}` (any units, y down, at most 20000
   points), and the answer is the icons ranked by how like the drawing their shape is
@@ -712,13 +716,15 @@ whatever FigCraft's settings say, as above.
   animation styles: saving to one leaves them out and says so. In the app, the clip window's
   Style menu lists this file's and the enabled libraries' animation styles, each playing on a
   small sample, and picks one through the same commands.
-- **Animation export**: `run_command` `motion.export {page?, node?, format?, path?, scale?, fps?}`
+- **Animation export**: `run_command` `motion.export {page?, node?, format?, path?, scale?, fps?, loop?}`
   writes a page's Motion timeline as an animated GIF (`format` is `gif`, the default; `css` is
   below): the page's first visible top-level frame (not one in a hidden section) that holds
   animation that plays (tracks and clips switched off, and animation on hidden layers, don't
   count), or `node` (a page whose animation is in no such frame asks for `node`),
   rendered like a PNG export (fills hidden from exports left out) at every 1/fps up to the
-  duration, looping forever when the timeline loops and playing once otherwise. It returns `path`
+  duration, looping forever when `loop` is true and playing once when it is false (without it, as
+  the timeline does; the timeline's own setting stays as it is, and a `loop` that isn't true or
+  false is refused). It returns `path`
   and `bytes` (or base64 `data` without `path`), `frames`, `fps`, `width`, `height` and
   `warnings`. GIF times frames in hundredths of a second: each frame starts where its time rounds
   to and the last lasts until the timeline ends, so the GIF lasts as long as the timeline. GIF
@@ -731,8 +737,8 @@ whatever FigCraft's settings say, as above.
   page without animation, more than 1000 GIF frames, more than 256 megapixels over all frames, or
   more than 16,384 px per side is refused with the reason. In the window, an agent's GIF export,
   like a video's, is drawn on a worker, so the window stays responsive. File ▸ Export animation as
-  GIF… and the timeline's Export button ask which frame when more than one visible frame is
-  animated, and for the lower rate when the timeline is faster than 50 fps, then where to save;
+  GIF… and the timeline's Export button ask whether the GIF plays once or loops (at first as the
+  timeline does), which frame when more than one visible frame is animated, and for the lower rate when the timeline is faster than 50 fps, then where to save;
   they draw the GIF on a worker too, and in the browser make it a frame at a time before
   downloading it, so the editor keeps answering.
 - **Motion as CSS**: `motion.export {format: "css", page?, node?, path?}` writes the page's
@@ -823,7 +829,7 @@ whatever FigCraft's settings say, as above.
     in px, Scale and Size multiply (a factor per axis), Rotation adds degrees and Opacity
     multiplies the opacity (`from` and `to` are numbers for those two). `mode` (`in`, `out`,
     `custom`) says how the clip was set up: in ends at the layer as it is, out starts there.
-- **Motion as video**: `motion.export {format: "mp4", page?, node?, path?, scale?, fps?}` renders the
+- **Motion as video**: `motion.export {format: "mp4", page?, node?, path?, scale?, fps?, contentsOnly?, includeBoundingBox?, nodeBox?}` renders the
   page's timeline as an H.264 MP4: one frame every 1/fps for its duration (a looping timeline
   plays once), every track and clip evaluated at that frame's time. `fps` (a whole number from 1
   to 240) picks the video's frame rate, else it is the timeline's; the document's timeline keeps
@@ -831,7 +837,13 @@ whatever FigCraft's settings say, as above.
   seconds.
   Each frame is drawn as a PNG export at `scale` (default 1, up to 64) draws the page's top-level
   layers, or `node`, in sRGB over white (a video has no transparency), over one area that holds
-  every frame, so a layer that moves stays in the picture. The page's audio tracks (`motion.audio`)
+  every frame, so a layer that moves stays in the picture (with `includeBoundingBox`, the area its
+  own box covers over the timeline). With `nodeBox` (and `node` a layer, not a page; in a WebM
+  too) the area is instead `node`'s own box as designed, upright at its width and height however
+  it is turned on the canvas, and held still: every frame is drawn in that layer's design space,
+  so the timeline moves, turns and scales it there, and what goes past the box, the layer itself
+  included, is cut off. The
+  page's audio tracks (`motion.audio`)
   are mixed into the video as AAC (48 kHz stereo) the way the preview plays them: each track's kept
   part (`trimIn` to `trimOut`) from its `start`, at its `volume`, over the timeline's duration and
   cut at its end. Each file is decoded as the timeline reaches its track, so any number of tracks
@@ -845,6 +857,12 @@ whatever FigCraft's settings say, as above.
   on a background thread, so the window stays responsive and the call answers when the file is
   done. File ▸ Export animation as MP4… first asks the frame rate (the timeline's to start with),
   then exports the current page the same way on a background thread, its toast counting the frames drawn, and `figcraft-cli export --format mp4` does too (`docs/cli.md`).
+  With one animated top-level frame selected, File ▸ Export… also offers Selected frame as MP4
+  video and Selected frame as WebM video, which ask the frame rate the same way: that frame alone
+  (`node`) at its designed size (`nodeBox`), at 1×, saved under the frame's name (characters a
+  file name can't hold, such as `/`, become `_`). Both video codecs need even sides, so an odd
+  width or height is encoded one pixel larger, its edge repeated: a 321 × 180 frame gives a
+  322 × 180 video.
 - **Variables**: `variable.bind` refuses a variable of a type the field doesn't take (a colour on
   `width`); scopes only filter pickers. `variable.delete` / `variable.deleteCollection` unbind the
   layers using them (they keep their last value) and give aliases to them their values. An
@@ -1967,7 +1985,14 @@ blocks: `proto.conditional.addBlock {index, path, else?, expression? | condition
 the else, `proto.conditional.setCondition {index, path, block, expression | condition}` and
 `proto.conditional.removeBlock {index, path, block}` (removing the if when only an else is left
 removes the whole conditional). Every one is an undo step and applies to all `ids` given (layers
-with the same interactions). Flows `proto.flow.add` / `rename` / `remove`,
+with the same interactions). The first wire between two screens of a page that are in no prototype
+yet (no flow starts at either and no wire leads to or from either) starts a flow at the source
+screen, named `Flow N`, in the same undo step; it comes from any interaction or action edit that
+makes that wire, and `proto.interaction.add` answers it as `flow {name, start}`. `proto.flow.add`
+keeps a flow that already starts at its frame, name and all, so to name that flow add it before
+wiring (`proto.flow.add {start: A, name: "Main flow"}`, then wire A to B) or rename the automatic
+start afterwards (`proto.flow.rename {start: A, name: "Main flow"}`); the page's flows are in
+`inspect_document` under `flows`. Flows `proto.flow.add` / `rename` / `remove`,
 and the device, its rotation and the background `proto.settings {page?, device?, background?,
 rotation?, color?, width?, height?, responsive?}` (`page`: another page of the file by id, changed
 without the page on screen or the selection moving; default the page on screen; `None`, `iPhone 16`, `iPhone 16 Pro Max`,
@@ -2007,7 +2032,12 @@ in `inspect_ui` (`presenter`, `preview`: screen, scroll, `scale`, `zoom`, `pan`,
 `ui.set {presentScroll: [x, y]}` scrolls its screen (see [control-protocol.md](control-protocol.md)).
 The presenter's Options menu offers Responsive next to the size options (without a device) or
 Responsive / Fixed size (on one), the same `proto.settings {responsive}`; its flow picker lists each
-flow with its description.
+flow with its description. A description marked formatted (`proto.flow.rename {formatted: true}`,
+the Prototype panel's Format description box; a new flow starts formatted, and editing the
+description keeps its mode) is Markdown: its
+`**bold**`, `*italics*`, numbered and bulleted lists and `[links](https://…)` show formatted in the
+picker, and only an `https` link to a host opens (through the same notice as a prototype's own
+links). Any other description, such as one from an older file, shows exactly as written.
 
 ### Motion audio
 
@@ -3281,7 +3311,12 @@ ask for other permissions); `plugin.directory.publish {path | plugin, server}` a
   shows one top-level frame or section alone on the canvas (fitted, selected, other layers neither
   drawn nor hit), switching page when needed; `direction` steps through the ready-for-dev frames
   across pages, wrapping around. `dev.unfocus {}` ends it, as do Escape (once the frame or nothing
-  is selected), leaving the page or deleting the frame. The app shows a bar with the frame's name
+  is selected), leaving the page or deleting the frame. `dev.unfocus`, Escape and the bar's exit
+  control return to the page, centre and zoom where focus began, even after stepping to other pages
+  (the current view stays when that page was deleted); going to another page by hand (the Pages
+  list, selecting a layer there such as a Ready for dev row, opening a comment, undo) ends focus where it is,
+  and the next focus starts from the view then. Viewing a saved version suspends focus view
+  (`dev.focus` is refused and `dev.unfocus` leaves it be); Back to current version brings it back. The app shows a bar with the frame's name
   and status, Compare changes, previous / next and exit; `inspect_ui` reports `devFocus`.
 
 ### Effects
