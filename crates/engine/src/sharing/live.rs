@@ -78,7 +78,7 @@ pub use host::{MAX_REPORT, hosting_json, with_key};
 pub(crate) use host::{clean_shared, share_answer};
 pub use join::{can_remove_people, specs};
 pub(crate) use join::{join_library_main, start_join};
-pub use private::{Invitation, Knock, Outside, Private};
+pub use private::{Invitation, Kept, Knock, Opened, Outside, Private};
 pub use types::{
     Bind, DEFAULT_SERVER, Event, HostOptions, HttpResponse, LiveLink, MAX_NAME, MAX_PEERS, MAX_SELECTION, MAX_WEB_BYTES, NO_HOSTING, NO_HTTP,
     NO_SESSION, NO_WEB, NetReply, NetRequest, ONLINE_OFF, PEOPLE, PageInfo, PublishOptions, Published, Role, SessionId, SessionInfo, Share, Shared,
@@ -404,9 +404,12 @@ pub struct Lives {
     /// Team library fetches a server's notice asked for that waited for an earlier check to finish
     /// (sent from [`Session::live_poll`]).
     pub(crate) library_notices: Vec<(String, LibraryReq)>,
-    /// Why the router kept ports of private sessions that ended before the person hosting was
-    /// told ([`private::Private::left`]): said at the next [`Session::live_poll`].
-    pub(crate) left: Vec<String>,
+    /// Ports a router kept of private sessions that ended before the person hosting was told
+    /// ([`private::Private::left`]): said at the next [`Session::live_poll`].
+    pub(crate) left: Vec<Kept>,
+    /// What to say about kept ports, gathered while a pass runs and said once at its end
+    /// ([`private::say_kept`]).
+    pub(crate) told: Vec<String>,
 }
 
 impl Lives {
@@ -518,7 +521,7 @@ impl Lives {
         self.leave(id);
         let ended = self.sessions.remove(&id);
         // A port the router kept is the router's to keep, session or not: it is still told.
-        let left = ended.as_ref().and_then(|l| l.private.as_ref()).map(|p| p.left.iter().map(|(_, why)| why.clone()));
+        let left = ended.as_ref().and_then(|l| l.private.as_ref()).map(|p| p.left.iter().cloned());
         self.left.extend(left.into_iter().flatten());
         ended
     }

@@ -7,13 +7,12 @@
 use std::io;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use figcraft_collab::message::{Access, ClientMsg, Hello, PROTOCOL, Peer, Presence, ServerMsg};
 use figcraft_collab::{Outgoing, Server, same_secret};
 use figcraft_doc::Document;
-use figcraft_engine::live::{Event, PEOPLE};
+use figcraft_engine::live::{Event, Kept, Opened, PEOPLE};
 
 pub use crate::hub::REMOVED;
 use crate::hub::{Admission, Backend, Closing, Hosting, Local, clean_name, to_local};
@@ -65,8 +64,6 @@ pub struct Host {
     invites: AtomicU32,
     /// Where the port is open to people on other networks, while the person hosting wants it.
     outside: Option<Forward>,
-    /// The forward before, still removing its mapping: the next one waits for it.
-    closing: Option<Receiver<()>>,
     /// The number of the last time the router was asked ([`Event::Outside`] names it).
     attempt: u32,
     inbox: Inbox,
@@ -194,7 +191,6 @@ impl Host {
             private: cfg.private,
             invites: AtomicU32::new(0),
             outside: None,
-            closing: None,
             attempt: 0,
             inbox,
             after: None,
@@ -276,9 +272,10 @@ impl Host {
             return Err("only a private session can be opened to other networks".into());
         }
         // Closes one that is open, or on its way, without waiting for the router: the next one
-        // waits for it instead, so its late removal can't take the new mapping away.
-        if let Some(before) = self.outside.take().and_then(Forward::retire) {
-            self.closing = Some(before);
+        // for this port waits for it instead, in this session or a later one, so its late removal
+        // can't take the new mapping away.
+        if let Some(before) = self.outside.take() {
+            before.retire();
         }
         if !open {
             return Ok(self.attempt);
@@ -290,7 +287,7 @@ impl Host {
         }
         self.attempt = self.attempt.saturating_add(1);
         let attempt = self.attempt;
-        self.outside = Some(Forward::start(at, self.closing.take(), self.reporter(attempt)).map_err(|e| format!("can't ask the router: {e}"))?);
+        self.outside = Some(Forward::start(at, self.reporter(attempt)).map_err(|e| format!("can't ask the router: {e}"))?);
         Ok(attempt)
     }
 
@@ -348,9 +345,14 @@ fn reporter(attempt: u32, inbox: Inbox, after: Option<Inbox>, over: Arc<Mutex<bo
         let over = over.lock().unwrap_or_else(PoisonError::into_inner);
         let ended = *over;
         match r {
-            Report::Kept { port, why } => after.as_ref().filter(|_| ended).unwrap_or(&inbox).push(Event::OutsideKept { attempt, port, why }),
+            Report::Kept { router, port, why } => {
+                let kept = Kept { router: router.to_string(), port, why };
+                after.as_ref().filter(|_| ended).unwrap_or(&inbox).push(Event::OutsideKept { attempt, kept });
+            }
             _ if ended => {}
-            Report::Open(at) => inbox.push(Event::Outside { attempt, result: Ok(at.to_string()) }),
+            Report::Open { at, router } => {
+                inbox.push(Event::Outside { attempt, result: Ok(Opened { address: at.to_string(), router: router.to_string() }) });
+            }
             Report::Failed(why) => inbox.push(Event::Outside { attempt, result: Err(why) }),
         }
     }
@@ -367,7 +369,7 @@ mod tests {
         let (inbox, after) = (Inbox::new(Arc::new(|| {})), Inbox::new(Arc::new(|| {})));
         let over = Arc::new(Mutex::new(false));
         let report = reporter(3, inbox.clone(), Some(after.clone()), over.clone());
-        let kept = || Report::Kept { port: 47900, why: "refused".into() };
+        let kept = || Report::Kept { router: [192, 168, 1, 1].into(), port: 47900, why: "refused".into() };
         report(kept());
         assert_eq!(inbox.drain().len(), 1, "while it runs, the session hears it");
         *over.lock().unwrap() = true;

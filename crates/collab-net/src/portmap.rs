@@ -16,10 +16,12 @@
 //! - A router whose own outside address isn't public sits behind another one (often the
 //!   provider's): its mapping lets nobody in, so it is removed and reported.
 //! - Mappings last [`LIFETIME`] and are renewed, so a crash leaves one that ends by itself.
-//! - One [`Forward`] at a time talks to the router about a port: a replacement is given the one
-//!   before it and starts only once that one has removed its mapping ([`Forward::retire`]), so a
-//!   late removal never takes the new mapping away. One that is still not done after [`SETTLE`]
-//!   makes the replacement fail: it asks the router for nothing.
+//! - One [`Forward`] at a time talks to the router about a port: the next one for that port,
+//!   from this session or a later one, starts only once the one before it has finished there
+//!   ([`queue`]), so a late removal never takes the new mapping away. One that is still not done
+//!   after [`SETTLE`] makes the next fail: it asks the router for nothing.
+//! - A mapping is removed only while the router says it leads to this machine ([`owner`]): a
+//!   port that went to another device since is left alone.
 //! - An address is advertised only while the router confirms both the mapping and a public
 //!   address ([`Lease::good`]); a mapping the router didn't remove is reported ([`Report::Kept`]).
 //!
@@ -31,6 +33,7 @@
 //! sharing stops; after a crash it stays until someone removes the "FigCraft" entry. Nothing
 //! listens behind it then. Remove it at the next start if that turns out to matter.
 
+mod queue;
 mod text;
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
@@ -38,6 +41,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use queue::{Leaving, turn};
 use text::RouterUrl;
 
 /// The lease asked for, renewed at half of it.
@@ -46,8 +50,8 @@ const LIFETIME: Duration = Duration::from_secs(20 * 60);
 const RETRY: Duration = Duration::from_secs(60);
 /// How long Stop sharing waits for the mapping to be removed.
 const CLOSE_LIMIT: Duration = Duration::from_millis(800);
-/// The longest a new [`Forward`] waits for the one before it to finish with the router (each of its
-/// requests ends within [`HTTP_TIMEOUT`], so it does end). Past it the new one fails ([`turn`]).
+/// The longest a new [`Forward`] waits for those before it to finish with the router (each of their
+/// requests ends within [`HTTP_TIMEOUT`], so they do end). Past it the new one fails ([`turn`]).
 const SETTLE: Duration = Duration::from_secs(30);
 /// How long to listen for routers after asking.
 const SEARCH_TIME: Duration = Duration::from_millis(1500);
@@ -85,13 +89,13 @@ impl Failed {
 /// What a [`Forward`] tells whoever started it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Report {
-    /// The port is open at this address outside (told again when the address changes).
-    Open(SocketAddrV4),
+    /// The port is open at this address outside, on `router` (told again when the address changes).
+    Open { at: SocketAddrV4, router: Ipv4Addr },
     /// It isn't open, or no longer: why. Only [`Report::Kept`] may follow.
     Failed(String),
-    /// Asked to remove the mapping of `port`, the router didn't, or it gave no word on whether it
-    /// made one: the port may still be open. Why.
-    Kept { port: u16, why: String },
+    /// Asked to remove the mapping of `port`, `router` didn't, or it gave no word on whether it
+    /// made one or whose it is now: the port may still be open. Why.
+    Kept { router: Ipv4Addr, port: u16, why: String },
 }
 
 /// A port held open on the router until this is dropped or retired.
@@ -102,71 +106,71 @@ pub(crate) struct Forward {
     stop: Option<Sender<()>>,
     /// Hears from the thread when it has finished with the router.
     done: Option<Receiver<()>>,
+    /// The local port it is for.
+    port: u16,
+    /// Where it is left for the next one to wait for, when it stops before it has finished.
+    leaving: Arc<Leaving>,
 }
 
 impl Forward {
-    /// Ask the router for `local`'s port, once the forward `after` came from has finished
-    /// ([`retire`](Self::retire)). `report` gets the outside address once it is open (again if it
-    /// changes), or why it isn't.
-    pub(crate) fn start(local: SocketAddrV4, after: Option<Receiver<()>>, report: impl Fn(Report) + Send + 'static) -> std::io::Result<Self> {
-        Self::with(local, after, move || discover(*local.ip()), report)
+    /// Ask the router for `local`'s port, once every forward for that port stopped before has
+    /// finished there. `report` gets the outside address once it is open (again if it changes), or
+    /// why it isn't.
+    pub(crate) fn start(local: SocketAddrV4, report: impl Fn(Report) + Send + 'static) -> std::io::Result<Self> {
+        Self::with(local, Leaving::shared(), move || discover(*local.ip()), report)
     }
 
     fn with(
         local: SocketAddrV4,
-        after: Option<Receiver<()>>,
+        leaving: Arc<Leaving>,
         find: impl FnOnce() -> Result<Router, String> + Send + 'static,
         report: impl Fn(Report) + Send + 'static,
     ) -> std::io::Result<Self> {
         let address: Arc<Mutex<Option<SocketAddrV4>>> = Arc::default();
         let (stop, stopped) = channel();
         let (finished, done) = channel();
-        let at = address.clone();
+        let (at, stopped_before) = (address.clone(), leaving.clone());
         std::thread::Builder::new().name("port-forward".into()).spawn(move || {
-            if after.is_none_or(|before| turn(&before, SETTLE, &report)) {
+            // Taken on this thread: when it can't be started, nothing is taken and the next one
+            // still waits for them.
+            let before = stopped_before.take(local.port());
+            let busy = || report(Report::Failed("the router is still busy with the last request: try again in a moment".into()));
+            if turn(&before, SETTLE, busy) {
                 hold(local, find, &stopped, |r| {
-                    *at.lock().unwrap_or_else(PoisonError::into_inner) = if let Report::Open(a) = &r { Some(*a) } else { None };
+                    *at.lock().unwrap_or_else(PoisonError::into_inner) = if let Report::Open { at, .. } = &r { Some(*at) } else { None };
                     report(r);
                 });
             }
             let _ = finished.send(());
         })?;
-        Ok(Self { address, stop: Some(stop), done: Some(done) })
+        Ok(Self { address, stop: Some(stop), done: Some(done), port: local.port(), leaving })
     }
 
     pub(crate) fn address(&self) -> Option<SocketAddrV4> {
         *self.address.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Stop it without waiting: its thread removes the mapping by itself. What the next forward
-    /// for the same port waits on ([`start`](Self::start)).
-    pub(crate) fn retire(mut self) -> Option<Receiver<()>> {
+    /// Stop it without waiting: its thread removes the mapping by itself, and the next forward for
+    /// the same port waits for that ([`start`](Self::start)).
+    pub(crate) fn retire(mut self) {
         self.stop = None;
-        self.done.take()
+        if let Some(done) = self.done.take() {
+            self.leaving.add(self.port, done);
+        }
     }
 }
 
 impl Drop for Forward {
     fn drop(&mut self) {
         self.stop = None;
-        // Long enough for a router that answers; its thread goes on after that by itself.
-        if let Some(done) = self.done.take() {
-            let _ = done.recv_timeout(CLOSE_LIMIT);
+        // Long enough for a router that answers; its thread goes on after that by itself, and the
+        // next forward for the port, in this session or another, waits for it.
+        if let Some(done) = self.done.take()
+            && done.recv_timeout(CLOSE_LIMIT) == Err(RecvTimeoutError::Timeout)
+        {
+            self.leaving.add(self.port, done);
         }
     }
-}
-
-/// Wait for the forward `before` this one to finish with the router: its thread's end (the sender
-/// dropped) is as good as its word. False when it hasn't within `limit`: asking now, its late
-/// removal could take the new mapping away, so the failure is reported and nothing is asked for.
-/// It returns only once the one before has finished, so whatever comes next still waits for it.
-fn turn(before: &Receiver<()>, limit: Duration, report: &impl Fn(Report)) -> bool {
-    if before.recv_timeout(limit) != Err(RecvTimeoutError::Timeout) {
-        return true;
-    }
-    report(Report::Failed("the router is still busy with the last request: try again in a moment".into()));
-    let _ = before.recv();
-    false
 }
 
 /// The thread of a [`Forward`]: open, renew until `stopped`, remove.
@@ -181,15 +185,25 @@ fn hold(local: SocketAddrV4, find: impl FnOnce() -> Result<Router, String>, stop
     if over() {
         return;
     }
-    let mut lease = match found.map_err(Unopened::from).and_then(|router| Lease::open(router, local)) {
+    let router = match found {
+        Ok(router) => router,
+        Err(why) => return report(Report::Failed(why)),
+    };
+    let home = router.control.host;
+    let ip = public_ip(&router);
+    // Stopped while the router was asked where it is: no mapping is asked for.
+    if over() {
+        return;
+    }
+    let mut lease = match ip.map_err(Unopened::from).and_then(|ip| Lease::open(router, ip, local)) {
         Ok(l) => l,
         Err(e) => {
             report(Report::Failed(e.why));
-            return e.kept.map(|(port, why)| Report::Kept { port, why }).map_or((), report);
+            return e.kept.map(|(port, why)| Report::Kept { router: home, port, why }).map_or((), report);
         }
     };
     if !over() {
-        report(Report::Open(lease.outside));
+        report(Report::Open { at: lease.outside, router: home });
     }
     let mut wait = LIFETIME / 2;
     while stopped.recv_timeout(wait) == Err(RecvTimeoutError::Timeout) {
@@ -198,7 +212,7 @@ fn hold(local: SocketAddrV4, find: impl FnOnce() -> Result<Router, String>, stop
             Ok(()) => {
                 wait = LIFETIME / 2;
                 if lease.outside != before {
-                    report(Report::Open(lease.outside));
+                    report(Report::Open { at: lease.outside, router: home });
                 }
             }
             Err(_) if lease.good.elapsed() + RETRY < LIFETIME => wait = RETRY,
@@ -211,7 +225,7 @@ fn hold(local: SocketAddrV4, find: impl FnOnce() -> Result<Router, String>, stop
     let port = lease.outside.port();
     if let Err(why) = lease.close() {
         log::warn!("private session: the router kept the port open: {why}");
-        report(Report::Kept { port, why });
+        report(Report::Kept { router: home, port, why });
     }
 }
 
@@ -239,11 +253,13 @@ struct Lease {
     /// When the router last confirmed both the mapping and a public address. A renewal that gets
     /// the mapping and no public address doesn't count: the address given out may be dead.
     good: Instant,
+    /// The router granted the mapping the last time it was asked for it.
+    held: bool,
 }
 
 impl Lease {
-    fn open(router: Router, local: SocketAddrV4) -> Result<Self, Unopened> {
-        let ip = public_ip(&router)?;
+    /// Map a port on `router`, whose outside address is `ip`, to `local`.
+    fn open(router: Router, ip: Ipv4Addr, local: SocketAddrV4) -> Result<Self, Unopened> {
         let mut last = String::new();
         // The same port outside, or a spare one when another device has it.
         for port in [local.port(), spare_port(), spare_port()] {
@@ -253,7 +269,7 @@ impl Lease {
                 made = add(&router, port, local, Duration::ZERO);
             }
             match made {
-                Ok(()) => return Ok(Self { router, local, outside: SocketAddrV4::new(ip, port), permanent, good: Instant::now() }),
+                Ok(()) => return Ok(Self { router, local, outside: SocketAddrV4::new(ip, port), permanent, good: Instant::now(), held: true }),
                 Err(e) if e.code == Some(CONFLICT) => last = e.text,
                 // No word from the router (no answer, or one that can't be read): it may have
                 // made the mapping all the same, and nothing would ever remove it.
@@ -267,15 +283,58 @@ impl Lease {
     /// Ask for the mapping again, and where it is now (a provider may change the address).
     fn renew(&mut self) -> Result<(), String> {
         let lease = if self.permanent { Duration::ZERO } else { LIFETIME };
-        add(&self.router, self.outside.port(), self.local, lease).map_err(|e| e.text)?;
+        let made = add(&self.router, self.outside.port(), self.local, lease);
+        self.held = made.is_ok();
+        made.map_err(|e| e.text)?;
         self.outside.set_ip(public_ip(&self.router)?);
         self.good = Instant::now();
         Ok(())
     }
 
-    /// Remove the mapping; why the router kept it, when it did.
+    /// Remove the mapping while it is still this machine's; why the router kept it, when it did.
     fn close(self) -> Result<(), String> {
-        remove(&self.router, self.outside.port())
+        let port = self.outside.port();
+        match owner(&self.router, port, self.local) {
+            Ok(Owner::Us) => remove(&self.router, port),
+            // Gone already, or another device's since (the lease ran out, the router started
+            // again): not ours to remove.
+            Ok(Owner::Nobody | Owner::Other) => Ok(()),
+            // No word on whose it is. The router's last answer made it ours, so it is removed;
+            // after a renewal it refused it may be anyone's, so it is left and told.
+            Err(_) if self.held => remove(&self.router, port),
+            Err(why) => Err(format!("it didn't say whose port {port} is now ({why})")),
+        }
+    }
+}
+
+/// Whose a mapping on the router is.
+#[derive(Debug, PartialEq, Eq)]
+enum Owner {
+    /// It leads to this machine's address and port.
+    Us,
+    /// It leads somewhere else.
+    Other,
+    /// The router has no mapping there.
+    Nobody,
+}
+
+/// Whose the mapping of TCP `port` is, seen from `local`. An error when the router gave no answer
+/// that settles it: none at all, or one whose address or port can't be read (empty, or not an
+/// IPv4 address and a port number). Such an answer is never taken for another device's.
+fn owner(router: &Router, port: u16, local: SocketAddrV4) -> Result<Owner, String> {
+    let outside = port.to_string();
+    let args = [("NewRemoteHost", ""), ("NewExternalPort", outside.as_str()), ("NewProtocol", "TCP")];
+    let entry = match call(router, "GetSpecificPortMappingEntry", &args) {
+        Ok(entry) => entry,
+        Err(e) if e.code == Some(NO_ENTRY) => return Ok(Owner::Nobody),
+        Err(e) => return Err(e.text),
+    };
+    let client = text::element(&entry, "NewInternalClient").and_then(|c| c.parse::<Ipv4Addr>().ok());
+    let inside = text::element(&entry, "NewInternalPort").and_then(|p| p.parse::<u16>().ok());
+    match (client, inside) {
+        (Some(client), Some(inside)) if SocketAddrV4::new(client, inside) == local => Ok(Owner::Us),
+        (Some(_), Some(_)) => Ok(Owner::Other),
+        _ => Err("its answer about the port can't be read".into()),
     }
 }
 
@@ -291,19 +350,11 @@ fn remove(router: &Router, port: u16) -> Result<(), String> {
 /// router keeps it, or it didn't say whether it has it or where it leads. Nothing only when the
 /// router says there is none, or names another device.
 fn undo(router: &Router, port: u16, local: SocketAddrV4) -> Option<String> {
-    let outside = port.to_string();
-    let args = [("NewRemoteHost", ""), ("NewExternalPort", outside.as_str()), ("NewProtocol", "TCP")];
-    let unknown = |why: &str| Some(format!("it may have opened port {port} and didn't say ({why})"));
-    let entry = match call(router, "GetSpecificPortMappingEntry", &args) {
-        Ok(entry) => entry,
-        Err(e) if e.code == Some(NO_ENTRY) => return None,
-        Err(e) => return unknown(&e.text),
-    };
-    let (Some(client), Some(inside)) = (text::element(&entry, "NewInternalClient"), text::element(&entry, "NewInternalPort")) else {
-        return unknown("its answer about the port can't be read");
-    };
-    let ours = client == local.ip().to_string() && inside == local.port().to_string();
-    ours.then(|| remove(router, port).err()).flatten()
+    match owner(router, port, local) {
+        Ok(Owner::Us) => remove(router, port).err(),
+        Ok(Owner::Nobody | Owner::Other) => None,
+        Err(why) => Some(format!("it may have opened port {port} and didn't say ({why})")),
+    }
 }
 
 /// Map TCP `port` on the router to `local` for `lease` (zero is permanent).
