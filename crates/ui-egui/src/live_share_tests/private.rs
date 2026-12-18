@@ -3,9 +3,10 @@
 
 use egui::{Event, Key, PointerButton};
 use figcraft_engine::live::{Access, Event as LiveEvent, Knock};
+use serde_json::json;
 
 use super::{click, harness, key, open};
-use crate::live_tests::{has_text, text_center, texts};
+use crate::live_tests::{Harness, has_text, text_center, texts};
 
 /// Someone waiting with an invite for `access`.
 fn knock(id: u32, access: Access, shows_code: bool) -> Knock {
@@ -108,4 +109,36 @@ fn a_press_on_let_in_doesnt_carry_over_to_the_next_person() {
     let shapes = h.frames(1);
     click(&mut h, &shapes, "Let in");
     assert_eq!(script.lock().unwrap().answered, [(2, true)]);
+}
+
+/// Two files, each in a private session of its own, each with someone waiting as request 1 (every
+/// session numbers its requests from one). The host presses Let in on one file's banner and the
+/// other file comes to the front before the release: its banner sits in the same place, and the
+/// click that was for someone else lets nobody in.
+#[test]
+fn a_press_on_let_in_doesnt_carry_over_to_another_files_session() {
+    let (mut h, script) = harness();
+    let share = |h: &mut Harness| {
+        h.app.session.execute("collab.share", &json!({"via": "private"})).unwrap();
+        script.lock().unwrap().events.push(LiveEvent::Lobby { waiting: vec![knock(1, Access::Edit, true)], closed: vec![] });
+        h.frames(3)
+    };
+    share(&mut h);
+    h.app.session.execute("file.new", &json!({})).unwrap();
+    let at = text_center(&share(&mut h), "Let in");
+    let button = |pressed| {
+        vec![Event::PointerMoved(at), Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() }]
+    };
+    h.frame(button(true));
+    h.app.session.execute("doc.switch", &json!({"index": 0})).unwrap();
+    let other = h.frames(2);
+    assert_eq!(text_center(&other, "Let in"), at, "the other file's banner is under the pointer");
+    h.frame(button(false));
+    h.frames(2);
+    let answered = script.lock().unwrap().answered.clone();
+    assert_eq!(answered, [], "nobody on the other file was looked at");
+    // A whole click on the file in front answers its own person.
+    let shapes = h.frames(1);
+    click(&mut h, &shapes, "Let in");
+    assert_eq!(script.lock().unwrap().answered, [(1, true)]);
 }

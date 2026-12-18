@@ -183,8 +183,11 @@ impl Session {
         let events = link.poll();
         // This pass decides afresh whether time runs out with batches left.
         let sliced = std::mem::take(&mut self.live.sliced);
-        if events.is_empty() && !sliced {
+        if events.is_empty() && !sliced && self.live.left.is_empty() {
             return false;
+        }
+        for why in std::mem::take(&mut self.live.left) {
+            super::private::tell_kept(self, super::types::NO_SESSION, why);
         }
         // A ready_for(nodeGuid) anywhere in this batch proves the server reads tokens on this
         // connection: apply it before anything flushes (a welcome below may merge offline work
@@ -223,7 +226,7 @@ impl Session {
             Event::LibraryPublished { library, version } => return self.library_published(id, &library, version),
             Event::Net { job, reply } => return self.background_answer(job, *reply),
             Event::Outside { attempt, result } => return super::private::outside_now(self, id, attempt, result),
-            Event::OutsideKept { attempt, why } => return super::private::outside_kept(self, id, attempt, why),
+            Event::OutsideKept { attempt, port, why } => return super::private::outside_kept(self, id, attempt, port, why),
             e => e,
         };
         // A session left meanwhile: what was still on its way is dropped.

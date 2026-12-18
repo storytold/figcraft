@@ -6,9 +6,9 @@
 
 use std::io;
 use std::net::{SocketAddr, TcpListener};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use figcraft_collab::message::{Access, ClientMsg, Hello, PROTOCOL, Peer, Presence, ServerMsg};
 use figcraft_collab::{Outgoing, Server, same_secret};
@@ -73,8 +73,9 @@ pub struct Host {
     /// Hears of a port the router kept once the session is over, when nobody reads `inbox` any
     /// more ([`outlasting`](Self::outlasting)).
     after: Option<Inbox>,
-    /// Stopped: what the router still says goes to `after`.
-    over: Arc<AtomicBool>,
+    /// Stopped: what the router still says goes to `after`. Held while router news is handed on
+    /// ([`reporter`]), so none lands in `inbox` once [`stop`](Self::stop) has emptied it of that.
+    over: Arc<Mutex<bool>>,
 }
 
 /// The app's one file and its tokens: whoever has the edit token edits, whoever has the view
@@ -289,9 +290,13 @@ impl Host {
         }
         self.attempt = self.attempt.saturating_add(1);
         let attempt = self.attempt;
-        let report = reporter(attempt, self.inbox.clone(), self.after.clone(), self.over.clone());
-        self.outside = Some(Forward::start(at, self.closing.take(), report).map_err(|e| format!("can't ask the router: {e}"))?);
+        self.outside = Some(Forward::start(at, self.closing.take(), self.reporter(attempt)).map_err(|e| format!("can't ask the router: {e}"))?);
         Ok(attempt)
+    }
+
+    /// Where attempt `attempt`'s router news goes (see [`reporter`]).
+    pub(crate) fn reporter(&self, attempt: u32) -> impl Fn(Report) + Send + 'static {
+        reporter(attempt, self.inbox.clone(), self.after.clone(), self.over.clone())
     }
 
     /// An inbox that is still read once this session is over: a port the router keeps after Stop
@@ -318,7 +323,18 @@ impl Host {
 
     /// End the session: everyone is told and disconnected, the port is released.
     pub fn stop(&mut self) {
-        self.over.store(true, Ordering::SeqCst);
+        {
+            let mut over = self.over.lock().unwrap_or_else(PoisonError::into_inner);
+            *over = true;
+            // Nobody reads the session's inbox from here on: a kept port that waits there is told
+            // where someone still listens. Under the lock, so a report on its way lands on one
+            // side of this or the other, never in an inbox that was emptied already.
+            if let Some(after) = &self.after {
+                for kept in self.inbox.take(|e| matches!(e, Event::OutsideKept { .. })) {
+                    after.push(kept);
+                }
+            }
+        }
         self.outside = None;
         self.hosting.stop();
     }
@@ -326,12 +342,13 @@ impl Host {
 
 /// Where attempt `attempt`'s router news goes: the session's `inbox` while it runs. Once it is
 /// `over` nobody reads that, so a port the router kept is told to `after`; the rest is about a
-/// session that is gone.
-fn reporter(attempt: u32, inbox: Inbox, after: Option<Inbox>, over: Arc<AtomicBool>) -> impl Fn(Report) + Send + 'static {
+/// session that is gone. `over` stays locked until the news is handed on ([`Host::stop`]).
+fn reporter(attempt: u32, inbox: Inbox, after: Option<Inbox>, over: Arc<Mutex<bool>>) -> impl Fn(Report) + Send + 'static {
     move |r: Report| {
-        let ended = over.load(Ordering::SeqCst);
+        let over = over.lock().unwrap_or_else(PoisonError::into_inner);
+        let ended = *over;
         match r {
-            Report::Kept(why) => after.as_ref().filter(|_| ended).unwrap_or(&inbox).push(Event::OutsideKept { attempt, why }),
+            Report::Kept { port, why } => after.as_ref().filter(|_| ended).unwrap_or(&inbox).push(Event::OutsideKept { attempt, port, why }),
             _ if ended => {}
             Report::Open(at) => inbox.push(Event::Outside { attempt, result: Ok(at.to_string()) }),
             Report::Failed(why) => inbox.push(Event::Outside { attempt, result: Err(why) }),
@@ -348,13 +365,14 @@ mod tests {
     #[test]
     fn a_port_kept_after_the_session_is_over_is_still_told() {
         let (inbox, after) = (Inbox::new(Arc::new(|| {})), Inbox::new(Arc::new(|| {})));
-        let over = Arc::new(AtomicBool::new(false));
+        let over = Arc::new(Mutex::new(false));
         let report = reporter(3, inbox.clone(), Some(after.clone()), over.clone());
-        report(Report::Kept("refused".into()));
+        let kept = || Report::Kept { port: 47900, why: "refused".into() };
+        report(kept());
         assert_eq!(inbox.drain().len(), 1, "while it runs, the session hears it");
-        over.store(true, Ordering::SeqCst);
+        *over.lock().unwrap() = true;
         report(Report::Failed("late".into()));
-        report(Report::Kept("refused".into()));
+        report(kept());
         assert!(inbox.drain().is_empty());
         assert!(matches!(after.drain().as_slice(), [Event::OutsideKept { attempt: 3, .. }]));
     }

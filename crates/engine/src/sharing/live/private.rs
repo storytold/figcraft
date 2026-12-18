@@ -74,6 +74,9 @@ pub struct Private {
     pub outside: Outside,
     /// The number of the last time the router was asked: only its news counts.
     pub attempt: u32,
+    /// Ports the router kept from earlier attempts (outside port, why), while the attempt that
+    /// replaced them has no answer yet: it may take the same port over, or leave it behind.
+    pub left: Vec<(u16, String)>,
 }
 
 impl Private {
@@ -158,6 +161,10 @@ pub(super) fn outside(s: &mut Session, p: &Value) -> Result<Value> {
     if on || !kept {
         set_outside(s, id, if on { Outside::Asking } else { Outside::Off });
     }
+    // Off before the last attempt answered: nothing takes over what the ones before it left.
+    if !on {
+        tell_left(s, id, None);
+    }
     Ok(s.live_summary())
 }
 
@@ -172,19 +179,49 @@ pub(super) fn outside_now(s: &mut Session, id: SessionId, attempt: u32, r: std::
         Ok(_) => "Your internet address changed: send a new invite link to people on other networks".into(),
         Err(why) => format!("People on other networks can't join: {why}"),
     });
+    let open = r.as_ref().ok().and_then(|at| port_of(at));
     set_outside(s, id, r.map_or_else(Outside::Failed, Outside::Open));
+    tell_left(s, id, open);
 }
 
-/// The router didn't remove the port of private session `id` when attempt `attempt` was turned off.
-/// Said also when the session is over (Stop sharing): the port is the router's to keep either way.
-pub(super) fn outside_kept(s: &mut Session, id: SessionId, attempt: u32, why: String) {
-    let private = s.live.sessions.get(&id).and_then(|l| l.private.as_ref());
-    // Asked again meanwhile: that attempt has the port now, and the host must not be told to
-    // remove what people come in through.
-    if private.is_some_and(|p| p.attempt != attempt) {
-        return;
+/// The outside port in an address the router gave.
+fn port_of(address: &str) -> Option<u16> {
+    address.parse::<std::net::SocketAddr>().ok().map(|a| a.port())
+}
+
+/// The router didn't remove outside port `port` of private session `id` when attempt `attempt`
+/// ended. Said also when the session is over (Stop sharing): the port is the router's to keep
+/// either way.
+pub(super) fn outside_kept(s: &mut Session, id: SessionId, attempt: u32, port: u16, why: String) {
+    // Asked again meanwhile. A newer attempt doesn't prove the port is gone: only one that opened
+    // the same port has it now, and then the host must not be told to remove what people come in
+    // through. One with no answer yet decides it when it has one ([`tell_left`]).
+    if let Some(p) = s.live.sessions.get_mut(&id).and_then(|l| l.private.as_mut()).filter(|p| p.attempt != attempt) {
+        match &p.outside {
+            Outside::Asking => return p.left.push((port, why)),
+            Outside::Open(at) if port_of(at) == Some(port) => return,
+            _ => {}
+        }
     }
+    tell_kept(s, id, why);
+}
+
+/// The attempt of private session `id` that replaced earlier ones has its answer (`open`: the
+/// outside port it opened, if it did), or was turned off: the ports those left on the router are
+/// told now, but one it took over.
+fn tell_left(s: &mut Session, id: SessionId, open: Option<u16>) {
+    let Some(p) = s.live.sessions.get_mut(&id).and_then(|l| l.private.as_mut()) else { return };
+    for (port, why) in std::mem::take(&mut p.left) {
+        if Some(port) != open {
+            tell_kept(s, id, why);
+        }
+    }
+}
+
+/// Tell the person hosting that the router kept a port of private session `id` (over, or not).
+pub(super) fn tell_kept(s: &mut Session, id: SessionId, why: String) {
     // Turned off, or failed (a renewal the router stopped answering): either way it is still there.
+    let private = s.live.sessions.get(&id).and_then(|l| l.private.as_ref());
     let shows = private.is_some_and(|p| matches!(p.outside, Outside::Off | Outside::Failed(_)));
     s.message = Some(format!("Your router kept the port open: {why}. Remove the FigCraft entry in its settings"));
     if shows {
