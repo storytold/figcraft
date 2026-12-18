@@ -2639,13 +2639,20 @@ window. Headless returns immediately; the control method behind it is `events.po
 Named snapshots of the document, kept in the `.figcraft` file (they persist once the file is saved;
 a new, renamed or deleted version marks the file as changed). Driven with `run_command`:
 `file.saveVersion {name?, description?}` (returns `{id, index, name, description, time}`; untitled
-versions are named "Version N"), `version.list` (oldest first; `time` is Unix seconds),
+versions are named "Version N"), `version.list {layer?}` (oldest first; `time` is Unix seconds),
 `version.restore {id | index}` (replaces the design with the version as one undo step; the file
 name and the comments stay, comments on layers the version lacks staying where they were, and the
 design it replaces is first kept as an autosave unless a version of it was just saved or restored),
 `version.rename {id | index, name, description?}` (a titled autosave becomes a named version),
 `version.delete {id | index}` and
 `version.duplicate {id | index}` (opens the version's design as a new document tab, without its comment threads).
+
+To list a layer's history, pass `{"command":"version.list","params":{"layer":42}}` to
+`run_command`, using the layer's ID. The result keeps the first saved version as a baseline
+and subsequent revisions that affect the layer or its descendants. Indices refer to the full
+history. For example, if revision 1 changes only a sibling and revision 2 edits a child,
+the focused list returns indices 0 and 2.
+
 `version.compare {from, to?, show?}` compares two versions without editing anything: each side is a
 version id or index, or `"current"` (the default for `to`: the file as it is now, also while
 another version is shown). It returns `{name, from, to, changed, added, removed, modified,

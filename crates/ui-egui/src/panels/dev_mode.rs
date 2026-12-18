@@ -790,9 +790,8 @@ pub fn status(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
         let changed = doc.node(*id).is_some_and(|n| n.has_dev_change());
         let ds = app.session.ds().ok();
         let focused = ds.and_then(figcraft_engine::DocState::focused) == Some(*id);
+        let has_versions = ds.is_some_and(|d| !d.versions.is_empty());
         let previewing = ds.is_some_and(|d| d.preview.is_some());
-        // Unchanged since it was marked (or not ready for dev): compared with the newest saved version.
-        let newest = ds.and_then(|d| d.versions.last()).map(|v| v.id.clone()).filter(|_| !changed);
         row(ui, 32.0, |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             if !focused
@@ -812,8 +811,12 @@ pub fn status(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
             } else {
                 tr("What changed since a saved version")
             };
-            if (changed || newest.is_some()) && widgets::button(ui, tr("Compare changes"), changed, true).on_hover_text(tip).clicked() {
-                app.run("dev.compare", json!({"id": id, "version": newest, "show": true}));
+            if (changed || has_versions) && widgets::button(ui, tr("Compare changes"), changed, true).on_hover_text(tip).clicked() {
+                if changed {
+                    app.run("dev.compare", json!({"id": id, "show": true}));
+                } else if let Ok(ds) = app.session.ds() {
+                    app.ui.dev.compare = Some(crate::dev_compare::CompareView::latest(*id, &ds.versions));
+                }
             }
         });
     }
