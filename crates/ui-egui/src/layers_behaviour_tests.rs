@@ -1012,6 +1012,14 @@ fn search_fields_keep_their_text_in_the_middle() {
     u.app.ui.left_tab = crate::LeftTab::Assets;
     let off = off_centre(&mut u, "Search assets");
     assert!(off < 1.0, "Search assets is {off} points off the middle");
+    // The variables window's search sat low too (#3728).
+    u.app.session.execute("variable.createCollection", &json!({"name": "Spacing"})).unwrap();
+    u.app.ui.variables = Some(Default::default());
+    u.frame(vec![]);
+    // Measure the field at its normal fill colour after the window fades in.
+    u.advance_clock(u.ctx.input(|i| i.time) + f64::from(u.ctx.global_style().animation_time));
+    let off = off_centre(&mut u, "Search");
+    assert!(off < 1.0, "the variables search is {off} points off the middle");
 }
 
 #[test]
