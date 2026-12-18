@@ -427,16 +427,20 @@ fn a_click_on_the_canvas_dismisses_the_mention_names_of_a_thread_moved_aside() {
 #[test]
 fn a_thread_moved_aside_stays_whole_on_a_canvas_that_narrows() {
     let (mut u, c) = thread_moved_aside();
+    u.size.x = 1000.0;
+    u.frames(3, Vec::new);
     let wide = popover(&u);
-    u.size.x -= 300.0;
+    u.app.ui.right_width = 450.0;
     u.frames(3, Vec::new);
     let canvas = u.app.canvas.rect;
     let now = popover(&u);
-    assert!(canvas.max.x < wide.max.x, "the canvas narrowed past it: {canvas:?} vs {wide:?}");
+    assert!(canvas.width() < wide.width(), "the canvas is narrower than the open thread: {canvas:?} vs {wide:?}");
+    let reply = u.ctx.read_response(crate::comments::reply_id(c)).unwrap().rect;
+    assert!(now.contains_rect(reply), "the Reply field fits inside the narrowed thread");
     assert!(canvas.contains_rect(now.shrink(0.5)), "{now:?} inside {canvas:?}");
     assert_eq!(comments(&u)["open"], c);
     // A click on the canvas still leaves it open: it is still aside.
-    let p = u.app.to_screen(-200.0, 200.0);
+    let p = canvas.left_bottom() + vec2(30.0, -80.0);
     click(&mut u, p);
     assert_eq!(comments(&u)["open"], c);
 }
@@ -469,7 +473,13 @@ fn move_aside_in_the_threads_menu_moves_it_without_a_drag() {
     click_pin(&mut u, 100.0, 100.0);
     let beside = popover(&u);
     let more = labelled(&mut u, "More", beside);
-    click(&mut u, more.center());
+    let press = more.center();
+    let release = press + vec2(2.0, 1.0);
+    u.button(press, true);
+    u.frame(vec![Event::PointerMoved(release)]);
+    u.button(release, false);
+    u.frame(vec![]);
+    assert!(u.app.ui.comments.aside.is_none(), "a slight movement while clicking More leaves the thread anchored");
     let item = labelled(&mut u, "Move aside", egui::Rect::EVERYTHING);
     click(&mut u, item.center());
     let aside = popover(&u);

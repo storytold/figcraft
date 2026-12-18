@@ -636,7 +636,7 @@ fn composer(ui: &mut Ui, id: Id, text: &mut String, hint: &str, people: &[String
                 .font(regular(12.0))
                 .frame(egui::Frame::NONE)
                 .desired_rows(1)
-                .desired_width(ui.available_width() - 30.0)
+                .desired_width((ui.available_width() - 24.0 - ui.spacing().item_spacing.x).max(0.0))
                 .show(ui);
             let resp = out.response.response;
             if claim && !resp.has_focus() && !crate::a11y::field_focused(ui.ctx()) {
@@ -1090,39 +1090,13 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
         .show(ctx, |ui| {
             // Where it shows: egui moves a window that would leave the screen up or left of `at`.
             let at = ui.max_rect().min;
-            popover_frame(&t).show(ui, |ui| {
-                ui.set_width(POPOVER_W - 24.0);
-                // The header's free space drags the popover aside (its buttons, added later, take their
-                // own clicks). It follows the pointer by where it was grabbed, so a move that comes
-                // with the release lands too.
-                let handle = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 24.0));
-                let grip = ui.interact(handle, Id::new(("comment_thread_move", id)), egui::Sense::drag());
-                if grip.drag_started()
-                    && let Some(o) = ctx.input(|i| i.pointer.press_origin())
-                {
-                    ctx.data_mut(|d| d.insert_temp(grip.id, o - at));
-                }
-                if grip.dragged() || grip.drag_stopped() {
-                    let grab = ctx.data(|d| d.get_temp::<Vec2>(grip.id));
-                    // Where the button let go: a lifted finger's pointer is gone by now.
-                    let release = |i: &egui::InputState| {
-                        i.events.iter().rev().find_map(|e| match e {
-                            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
-                            _ => None,
-                        })
-                    };
-                    let to = ctx.input(|i| if grip.drag_stopped() { release(i).or(i.pointer.latest_pos()) } else { i.pointer.latest_pos() });
-                    moved_to = grab.zip(to).map(|(g, p)| p - g);
-                }
-                if grip.dragged() {
-                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-                } else if grip.hovered() {
-                    ctx.set_cursor_icon(egui::CursorIcon::Grab);
-                }
-                // Header: resolve, more, close.
-                ui.horizontal(|ui| {
-                    ui.add(egui::Label::new(egui::RichText::new(tr("Comment")).font(semibold(12.0)).color(t.text)).selectable(false));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let frame = popover_frame(&t);
+            let default_width = POPOVER_W - 24.0;
+            let width = if aside.is_some() { default_width.min(bounds.width() - frame.total_margin().sum().x).max(0.0) } else { default_width };
+            frame.show(ui, |ui| {
+                ui.set_width(width);
+                let grip = ui
+                    .allocate_ui_with_layout(vec2(width, 24.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if icons::button(ui, Icon::Close, 24.0, false, tr("Close")).clicked() {
                             act = Some(Act::Close);
                         }
@@ -1160,10 +1134,39 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
                         if icons::button(ui, Icon::Check, 24.0, c.resolved, tip).clicked() {
                             act = Some(Act::Run("comment.resolve", json!({"id": id, "resolved": !c.resolved})));
                         }
-                    });
-                });
+                        let handle = ui.available_rect_before_wrap();
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(tr("Comment")).font(semibold(12.0)).color(t.text)).truncate().selectable(false),
+                            );
+                        });
+                        ui.interact(handle, Id::new(("comment_thread_move", id)), egui::Sense::drag())
+                    })
+                    .inner;
+                if grip.drag_started()
+                    && let Some(o) = ctx.input(|i| i.pointer.press_origin())
+                {
+                    ctx.data_mut(|d| d.insert_temp(grip.id, o - at));
+                }
+                if grip.dragged() || grip.drag_stopped() {
+                    let grab = ctx.data(|d| d.get_temp::<Vec2>(grip.id));
+                    // Where the button let go: a lifted finger's pointer is gone by now.
+                    let release = |i: &egui::InputState| {
+                        i.events.iter().rev().find_map(|e| match e {
+                            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
+                            _ => None,
+                        })
+                    };
+                    let to = ctx.input(|i| if grip.drag_stopped() { release(i).or(i.pointer.latest_pos()) } else { i.pointer.latest_pos() });
+                    moved_to = grab.zip(to).map(|(g, p)| p - g);
+                }
+                if grip.dragged() {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                } else if grip.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                }
                 ui.add_space(8.0);
-                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().hscroll(width < default_width).max_height(320.0).show(ui, |ui| {
                     for (i, m) in c.messages().enumerate() {
                         message(ui, &cx, i, m, &mut editing, &mut pick, &mut act);
                     }
