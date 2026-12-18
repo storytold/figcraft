@@ -446,3 +446,69 @@ pub(super) fn inspect(app: &mut FigApp, ui: &mut Ui) {
     }
     crate::dev_mode::plugins_section(app, ui);
 }
+
+#[cfg(test)]
+mod tests {
+    use base64::Engine as _;
+    use figcraft_engine::Session;
+    use serde_json::json;
+
+    use crate::component_swap_default_tests::{centre, click, tree};
+    use crate::layers_drag_tests::Ui;
+
+    #[test]
+    fn inspect_downloads_the_original_and_the_chosen_crop_after_reopen() {
+        struct Picker(std::path::PathBuf);
+        impl crate::Services for Picker {
+            fn pick_save(&mut self, _: &str, name: &str, _: &[&str]) -> crate::DialogFuture {
+                Box::pin(std::future::ready(Some(self.0.join(name))))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("figcraft-inspect-crop-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut jpeg = Vec::new();
+        // Only the off-center 120 x 120 region has these two colors.
+        let source = image::RgbImage::from_fn(1200, 800, |x, y| {
+            image::Rgb(if (900..1020).contains(&x) && (200..320).contains(&y) {
+                if y < 260 { [255, 0, 0] } else { [0, 255, 0] }
+            } else {
+                [0, 0, 255]
+            })
+        });
+        source.write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg).unwrap();
+        let mut s = Session::new();
+        let data = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+        let id = crate::present_tests::id(&s.execute("image.place", &json!({"data": data})).unwrap());
+        let mut fills = s.doc().unwrap().get(id).unwrap().fills.clone();
+        let figcraft_color::PaintKind::Image(image) = &mut fills[0].kind else { panic!("placed image") };
+        image.scale_mode = figcraft_color::ImageScaleMode::Crop;
+        image.crop = Some([0.1, 0.0, 0.0, 0.15, 0.75, 0.25]);
+        s.execute("node.set", &json!({"id": id, "props": {"name": "Photo", "width": 120, "height": 120, "fills": fills}})).unwrap();
+        let path = dir.join("crop.figcraft");
+        s.execute("file.save", &json!({"path": path})).unwrap();
+
+        let mut s = Session::empty();
+        s.execute("file.open", &json!({"path": path})).unwrap();
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let mut u = Ui::new(s);
+        u.app.services = Box::new(Picker(dir.clone()));
+        u.app.ui.right_tab = crate::RightTab::Inspect;
+        u.screen.y = 1600.0;
+        u.ctx.enable_accesskit();
+        for format in ["Original", "PNG"] {
+            for label in ["Format", format, "Export Photo"] {
+                let node = tree(&mut u).into_iter().find(|n| n.label() == Some(label)).unwrap_or_else(|| panic!("missing {label}"));
+                click(&mut u, centre(&node));
+            }
+            u.frame(vec![]);
+        }
+        assert_eq!(std::fs::read(dir.join("Photo.jpg")).unwrap(), jpeg);
+        let rendered = image::open(dir.join("Photo.png")).unwrap().into_rgba8();
+        assert_eq!(rendered.dimensions(), (120, 120));
+        for (x, y, expected) in [(15, 15, [255, 0, 0, 255]), (100, 100, [0, 255, 0, 255])] {
+            assert!(rendered.get_pixel(x, y).0.iter().zip(expected).all(|(a, b)| a.abs_diff(b) < 8));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

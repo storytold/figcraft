@@ -193,36 +193,51 @@ fn a_malformed_target_is_refused_rather_than_read_as_the_selection() {
     }
 }
 
-/// `file.exportImage` writes the imported file of a cropped layer byte for byte after a save and
-/// reopen, while a 1× render of the layer is the crop.
 #[test]
-fn the_original_of_a_cropped_image_survives_a_save_and_its_render_is_the_crop() {
-    let dir = folder("original-image");
-    let jpeg = {
-        let img = image::RgbImage::from_fn(1200, 800, |x, y| image::Rgb([(x % 256) as u8, (y % 256) as u8, 40]));
-        let mut out = Vec::new();
-        img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Jpeg).unwrap();
-        out
-    };
+fn avif_source_survives_reopening() {
+    // A 4 x 4 blue square generated with FFmpeg's color source and libaom-av1.
+    let bytes = base64::engine::general_purpose::STANDARD.decode("AAAAIGZ0eXBhdmlmAAAAAGF2aWZtaWYxbWlhZk1BMUIAAAD5bWV0YQAAAAAAAAAvaGRscgAAAAAAAAAAcGljdAAAAAAAAAAAAAAAAFBpY3R1cmVIYW5kbGVyAAAAAA5waXRtAAAAAAABAAAAHmlsb2MAAAAARAAAAQABAAAAAQAAASEAAAAgAAAAKGlpbmYAAAAAAAEAAAAaaW5mZQIAAAAAAQAAYXYwMUNvbG9yAAAAAGppcHJwAAAAS2lwY28AAAAUaXNwZQAAAAAAAAAEAAAABAAAABBwaXhpAAAAAAMICAgAAAAMYXYxQ4EADAAAAAATY29scm5jbHgAAgACAAIAAAAAF2lwbWEAAAAAAAAAAQABBAECgwQAAAAobWRhdAoJAAAAAI+bXzAIMhMQAMAAAAKAAAAAsBNRPxROfLRg").unwrap();
+    let dir = folder("avif");
     let mut s = session();
-    let id = place(&mut s, &jpeg);
-    s.execute("node.set", &json!({"ids": [id], "props": {"width": 120, "height": 120}})).unwrap();
-    let saved = dir.join("cropped.figcraft");
+    let id = place(&mut s, &bytes);
+    let saved = dir.join("photo.figcraft");
     s.execute("file.save", &json!({"path": saved})).unwrap();
     let mut s = Session::empty();
     s.execute("file.open", &json!({"path": saved})).unwrap();
+    assert_eq!(crate::asset_handoff::original_ext(s.doc().unwrap(), figcraft_doc::NodeId(id), 0), Some("avif"));
+    let path = dir.join("photo.avif");
+    let reply = s.execute("file.exportImage", &json!({"id": id, "path": path})).unwrap();
+    assert_eq!(reply["format"], "avif");
+    assert_eq!((reply["width"].as_u64(), reply["height"].as_u64()), (Some(4), Some(4)));
+    assert!(reply.get("data").is_none());
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+}
 
-    let out = dir.join("photo.jpg");
-    let r = s.execute("file.exportImage", &json!({"ids": [id], "path": out})).unwrap();
-    assert_eq!(std::fs::read(&out).unwrap(), jpeg, "the imported file, not re-encoded or cropped");
-    assert_eq!((r["format"].as_str(), r["width"].as_u64(), r["height"].as_u64()), (Some("jpg"), Some(1200), Some(800)));
-    assert!(r.get("data").is_none(), "written, not returned");
+#[test]
+fn inspect_lists_and_exports_a_texts_shared_image_fill() {
+    let mut s = session();
+    let bytes = image_bytes(image::ImageFormat::Jpeg, 17);
+    let image = place(&mut s, &bytes);
+    let fills = s.doc().unwrap().get(figcraft_doc::NodeId(image)).unwrap().fills.clone();
+    let text = s.execute("text.create", &json!({"text": "word"})).unwrap()["id"].clone();
+    s.execute("text.style", &json!({"id": text, "start": 0, "end": 4, "textFills": fills})).unwrap();
+    let id = figcraft_doc::NodeId(text.as_u64().unwrap());
+    let doc = s.doc().unwrap();
+    let listed = crate::devinspect::assets(doc, &[id]);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].kind, crate::devinspect::AssetKind::Image);
+    assert_eq!(crate::asset_handoff::original_ext(doc, id, 0), Some("jpg"));
+    let path = folder("text-source").join("text.jpg");
+    s.execute("file.exportImage", &json!({"id": id, "index": 0, "path": path})).unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+    assert_eq!(export(&mut s, json!({"id": id}))["assets"][0]["format"], "jpg");
+}
 
-    let png = s.execute("file.export", &json!({"ids": [id], "format": "png", "scale": 1})).unwrap();
-    let png = base64::engine::general_purpose::STANDARD.decode(png["data"].as_str().unwrap()).unwrap();
-    let rendered = image::load_from_memory(&png).unwrap();
-    assert_eq!((rendered.width(), rendered.height()), (120, 120), "the layer at its canvas size");
-
+#[test]
+fn original_export_requires_a_path_and_an_image() {
+    let mut s = session();
+    let dir = folder("invalid-original");
+    let id = place(&mut s, &image_bytes(image::ImageFormat::Png, 18));
     for p in [json!({"ids": [id]}), json!({"ids": [id], "path": ""}), json!({"ids": [id], "path": 3})] {
         assert!(s.execute("file.exportImage", &p).is_err(), "{p}");
     }

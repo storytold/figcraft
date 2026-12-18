@@ -40,19 +40,6 @@ struct File {
     adjustments: Vec<Value>,
 }
 
-/// The extension encoded image `bytes` go by, from their signature.
-fn image_kind(b: &[u8]) -> Option<&'static str> {
-    match b {
-        [0x89, b'P', b'N', b'G', ..] => Some("png"),
-        [0xFF, 0xD8, ..] => Some("jpg"),
-        [b'G', b'I', b'F', ..] => Some("gif"),
-        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some("webp"),
-        [b'I', b'I', 42, 0, ..] | [b'M', b'M', 0, 42, ..] => Some("tiff"),
-        [b'B', b'M', ..] => Some("bmp"),
-        _ => None,
-    }
-}
-
 /// What paint `p` of a layer changes about its image, beyond the original's bytes.
 fn adjustments(p: &Paint) -> Option<Value> {
     let PaintKind::Image(i) = &p.kind else { return None };
@@ -100,7 +87,7 @@ pub(crate) struct HandedImage<'a> {
 pub(crate) fn image_file<'a>(doc: &'a Document, key: &str) -> std::result::Result<HandedImage<'a>, &'static str> {
     let data = doc.images.get(key).ok_or("the file doesn't hold this image")?;
     let bytes = data.bytes().filter(|b| !b.is_empty()).ok_or("the file doesn't hold this image")?;
-    let ext = image_kind(&bytes).ok_or("not an image format a project can use as it is")?;
+    let ext = figcraft_format::image_extension(&bytes).ok_or("not an image format a project can use as it is")?;
     let hash = figcraft_format::image_hash(&bytes);
     Ok(HandedImage { data, bytes, hash, ext })
 }
@@ -108,9 +95,9 @@ pub(crate) fn image_file<'a>(doc: &'a Document, key: &str) -> std::result::Resul
 /// The extension of the original file behind fill `index` of layer `id` (its fills as shown: a
 /// text's characters'), when that fill is an image the file holds in a format a project can use.
 pub fn original_ext(doc: &Document, id: NodeId, index: usize) -> Option<&'static str> {
-    let fills = crate::cmd::lists::character_fills(doc.node(id)?)?;
+    let fills = crate::cmd::lists::displayed_fills(doc.node(id)?)?;
     let PaintKind::Image(paint) = &fills.get(index)?.kind else { return None };
-    image_kind(&doc.images.get(&paint.image)?.bytes()?)
+    figcraft_format::image_extension(&doc.images.get(&paint.image)?.bytes()?)
 }
 
 /// The name a handed-over file goes by, before its extension: the start of its content `hash`.
@@ -121,7 +108,8 @@ pub(crate) fn file_stem(hash: &str) -> &str {
 /// The image paints of layer `id`: their original bytes, or why one can't be handed over.
 fn image_files(doc: &Document, id: NodeId, files: &mut BTreeMap<String, File>, skipped: &mut Vec<Value>) {
     let Some(n) = doc.node(id) else { return };
-    for p in n.fills.iter().chain(&n.strokes).filter(|p| p.visible) {
+    let fills = crate::cmd::lists::displayed_fills(n).unwrap_or(&n.fills);
+    for p in fills.iter().chain(&n.strokes).filter(|p| p.visible) {
         let PaintKind::Image(paint) = &p.kind else { continue };
         let handed = match image_file(doc, &paint.image) {
             Ok(file) => file,
@@ -276,7 +264,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "file.exportImage",
             "Export original image",
-            "{path, image (the key a paint's `image` names) | ids? (one layer), target? (fill|stroke, default fill), index? (default its top image paint)}  writes the image as the file it was imported from, byte for byte, never re-encoded or cropped (`file.export` renders the layer; `image.data` returns the bytes)  → {image, format (png|jpg|gif|webp|tiff|bmp), width, height, bytes, path}",
+            "{path, image (the key a paint's `image` names) | ids? (one layer), target? (fill|stroke, default fill), index? (default its top image paint)}  writes the image as the file it was imported from, byte for byte, never re-encoded or cropped (`file.export` renders the layer; `image.data` returns the bytes)  → {image, format (source file extension), width, height, bytes, path}",
             false,
             export_image
         ),

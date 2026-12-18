@@ -195,10 +195,15 @@ fn paint_field_kept(old: &figcraft_color::Paint, new: &figcraft_color::Paint, fi
 /// fills if some characters are colored differently than others", the developer documentation's
 /// `fills`). Any other layer: its fills.
 pub fn character_fills(n: &Node) -> Option<Vec<figcraft_color::Paint>> {
-    let NodeKind::Text(t) = &n.kind else { return Some(n.fills.clone()) };
+    displayed_fills(n).map(<[_]>::to_vec)
+}
+
+/// The shared fills Inspect shows, borrowed so discovering assets does not copy paints.
+pub(crate) fn displayed_fills(n: &Node) -> Option<&[figcraft_color::Paint]> {
+    let NodeKind::Text(t) = &n.kind else { return Some(&n.fills) };
     let mut spans = t.spans().into_iter().map(|(_, _, st)| st.fills.as_ref().unwrap_or(&n.fills));
-    let first = spans.next().unwrap_or(&n.fills).clone();
-    spans.all(|f| *f == first).then_some(first)
+    let first = spans.next().unwrap_or(&n.fills);
+    spans.all(|f| f == first).then_some(first)
 }
 
 /// Whether any character of a text carries fills of its own (on its base style or a run).
