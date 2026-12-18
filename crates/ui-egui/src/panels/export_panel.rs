@@ -742,8 +742,6 @@ mod tests {
         assert!(!shown.iter().any(|(l, _)| l == "Page 1@2x.png"), "page A's stay with page A");
     }
 
-    /// A suffix typed on page A and not yet committed stays with page A: switching to page B, whose
-    /// first setting has the same suffix, and pressing Enter leaves B's setting as it was.
     #[test]
     fn a_suffix_draft_stays_on_the_page_it_was_typed_on() {
         let mut s = Session::new();
@@ -758,12 +756,19 @@ mod tests {
         let (_, at) = shown.iter().find(|(l, _)| l == "-v").expect("page A's suffix field");
         click(&mut u, *at);
         u.frame(vec![egui::Event::Text("-draft".into())]);
-        u.app.run("page.select", json!({"id": b}));
-        u.frame(vec![]);
-        let enter = |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
-        u.frame(vec![enter(true), enter(false)]);
-        u.frame(vec![]);
-        assert_eq!(suffixes(&u.app.session, b), ["-v"], "page A's draft never reaches page B");
+        let page_row = |name: &str| shown.iter().find(|(label, _)| label == name).unwrap().1;
+        let at_b = page_row("B");
+        u.frame(vec![egui::Event::PointerMoved(at_b)]);
+        // A quick click can arrive as one frame, with no intervening draw on pointer down.
+        let button = |pressed| egui::Event::PointerButton { pos: at_b, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        u.frame(vec![button(true), button(false)]);
+        assert_eq!(u.app.session.page().unwrap(), b);
+        click(&mut u, page_row("Page 1"));
+        assert_eq!(u.app.session.page().unwrap(), a);
+        assert_eq!(suffixes(&u.app.session, a), ["-draft"]);
+        assert_eq!(suffixes(&u.app.session, b), ["-v"]);
+        u.app.run("edit.undo", json!({}));
+        assert_eq!(suffixes(&u.app.session, a), ["-v"]);
     }
 
     /// A format menu opened on page A closes when page B shows instead: no choice in it can

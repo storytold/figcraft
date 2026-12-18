@@ -175,16 +175,17 @@ pub fn rail(app: &mut FigApp, ui: &mut Ui) -> bool {
 
 /// Draw the left panel: versions when open, otherwise the file/Assets header with in-place
 /// file rename, branch/version menu and collapse control, followed by Pages and Layers or Assets.
-pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
+/// Returns the clicked page so the frame can finish editing the current page before switching.
+pub fn left_panel(app: &mut FigApp, ui: &mut Ui) -> Option<NodeId> {
     if app.ui.versions.open {
         crate::versions::panel(app, ui);
-        return;
+        return None;
     }
     // The Agent tab is the conversation alone: no file header, Pages or Layers.
     #[cfg(not(target_arch = "wasm32"))]
     if app.ui.left_tab == LeftTab::Agent {
         crate::chat::panel(app, ui);
-        return;
+        return None;
     }
     let t = Tokens::get(ui.ctx());
     let full = ui.max_rect();
@@ -244,8 +245,9 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
     match app.ui.left_tab {
         // The browser build has no agent: its tab shows the file.
         LeftTab::File | LeftTab::Agent => {
-            pages(app, ui);
+            let selected = pages(app, ui);
             layers(app, ui);
+            return selected;
         }
         #[cfg(not(target_arch = "wasm32"))]
         LeftTab::Icons => crate::icons_panel::show(app, ui),
@@ -256,6 +258,7 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
         LeftTab::Plugins => crate::dialogs::plugins_ui::docked(app, ui),
         LeftTab::Shapes => crate::shapes_panel::show(app, ui),
     }
+    None
 }
 
 /// Branch and version control trigger below the file name: shows Main or the active branch,
@@ -429,7 +432,7 @@ fn branch_header(app: &mut FigApp, ui: &mut Ui, head: Rect, rtl: bool) {
 
 /// Draw the page list with open/search/add controls, filtering, selection, rename,
 /// reorder/drag and layer drop-to-page; Dev Mode allows opening pages but blocks mutations.
-fn pages(app: &mut FigApp, ui: &mut Ui) {
+fn pages(app: &mut FigApp, ui: &mut Ui) -> Option<NodeId> {
     let t = Tokens::get(ui.ctx());
     // Dev Mode only inspects: rows open pages, but don't add, rename, reorder, duplicate or delete.
     let dev = app.ui.right_tab == crate::RightTab::Inspect;
@@ -475,12 +478,12 @@ fn pages(app: &mut FigApp, ui: &mut Ui) {
         }
     }
     if !app.ui.pages_open {
-        return;
+        return None;
     }
     if app.ui.page_search {
         search_field(ui, w, search_id, tr("Search pages"), &mut app.ui.page_filter, &mut app.ui.page_search, sresp.clicked());
     }
-    let Ok(ds) = app.session.ds() else { return };
+    let ds = app.session.ds().ok()?;
     let pages: Vec<(NodeId, String, bool)> =
         ds.doc.pages.iter().filter_map(|p| ds.doc.node(*p).map(|n| (*p, n.name.clone(), ds.doc.is_divider(*p)))).collect();
     let filter = app.ui.page_filter.trim().to_lowercase();
@@ -647,13 +650,9 @@ fn pages(app: &mut FigApp, ui: &mut Ui) {
             app.toast(trf("Moved to {name}", &[("name", &name)]));
         }
     }
-    if let Some(p) = select
-        && p != cur
-    {
-        app.run("page.select", json!({"id": p}));
-    }
     // `inner_rect` is the room the list was given; a short list shrinks to its rows.
     pages_edge(app, ui, moved.inner_rect.height().min(moved.content_size.y));
+    select.filter(|p| *p != cur)
 }
 
 /// The Pages list has the keyboard: a page row (or the add-page button) of the open file was
