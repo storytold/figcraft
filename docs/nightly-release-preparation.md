@@ -1,4 +1,4 @@
-# Windows, Linux and macOS release-ref nightly: supervised manual go-live
+# Windows, Linux and macOS (Apple silicon and Intel) release-ref nightly: supervised manual go-live
 
 **Enabled for supervised manual runs, not yet qualified.** The producer (`nightly.yml`, main) and the
 signer (`nightly-sign.yml`, on the dedicated `nightly-signer` branch) keep only their exact context guards and run when one of the reviewed
@@ -63,10 +63,39 @@ main's latest finished Sonar analysis, so when to dispatch matters:
   producer and, once it succeeds, the signer, before another `main` push lands a newer analysis.
 
 **Platform rows.** The producer caller lists
-`platforms: '["windows-x86_64","linux-x86_64","macos-aarch64"]'` on its single job: one producer
+`platforms: '["windows-x86_64","linux-x86_64","macos-aarch64","macos-x86_64"]'` on its single job: one producer
 run builds every listed platform for one all-or-nothing release (one failed or skipped platform stops
 that night's release), and the release-ref signer admits platforms only from the protected policy, so
-there is no separate Linux or macOS caller job and the signer caller has no platform input.
+there is no separate Linux or macOS caller job and the signer caller has no platform input. The two
+macOS rows (Apple silicon and Intel) are separate archives signed with the same Apple team identity,
+and the producer declaration lists both or neither.
+
+## Cutover to a new platform row
+
+Adding a row (such as `macos-x86_64`) changes what the signer requires from every producer run, so a
+producer run started before the change has no artifact for the new row and the signer refuses that
+whole nightly. The scheduled producer dispatches the signer automatically when it finishes, so a
+run that started from the old declaration and finishes after `nightly-signer` advances is stranded.
+Advance `nightly-signer` only when all of these hold:
+
+1. **The producer on `main` already declares the new row.** The scheduled or dispatched producer
+   runs from `main`, so the `main` change that adds the platform to `nightly.yml` (and builds it)
+   lands first; until it does, every new producer run lacks the new artifact.
+2. **Nothing is in flight on either side.** Neither the producer nor the signer has a run that is
+   not completed, and the next scheduled producer run is not about to start:
+   ```bash
+   for wf in nightly.yml nightly-sign.yml; do
+     gh run list -R storytold/figcraft --workflow "$wf" --limit 50 \
+       --json databaseId,status,headSha,createdAt --jq '.[] | select(.status != "completed")'
+   done   # must print nothing
+   ```
+   Let a producer run started from the old declaration finish and be signed before the advance, or
+   cancel it; do not dispatch the signer on such a run afterwards, since the new policy refuses it.
+3. **The settings script's `advance`** then runs its usual checks (no queued signer run, the
+   trust-closure scan, the full diff of `.github/` and `packaging/`) and fast-forwards the branch.
+
+If a producer run from the old declaration is stranded anyway, do not rerun it: start a fresh
+producer run on `main` and dispatch the signer with that run, as under **First runs**.
 
 ## Installed policy values and their sources
 
@@ -77,7 +106,7 @@ there is no separate Linux or macOS caller job and the signer caller has no plat
 | `producer_tooling_revision`, `signer_tooling_revision`, `producer_workflow_ref` | `be00e5cc…` (craft-common-actions exact-analysis admission, #371 after #370 and #369, following #364) | The callers' pin |
 | `manual_actors` / `automatic_signer_actors` | the five release managers / `[]` | release-managers team (id 19837241) members; equals the producer caller's `manual-actors` |
 | `max_age_seconds`, `max_artifact_bytes` | `86400`, `2147483648` | Go-live checklist |
-| `platforms` | three rows | Storytold stable signing identities (`windows-x86_64`, `linux-x86_64`, `macos-aarch64`) |
+| `platforms` | four rows | Storytold stable signing identities (`windows-x86_64`, `linux-x86_64`, `macos-aarch64`, `macos-x86_64`; both macOS rows use the same Apple team) |
 | `candidate_policy.required_workflows` | CI (`ci.yml`, workflow `379864519`), `gate / gate (artcraft-k8s-main)` | Workflow list API and latest `main` push CI run |
 | `candidate_policy.sonar` | `storytold` / `storytold_figcraft`, app `12526` | `sonar-project.properties` |
 | Sonar `issue_types` / `debt` | `VULNERABILITY` / `[]` | Refresh from SonarCloud before promoting policy to `release` |
@@ -111,7 +140,8 @@ the compilation step:
 |---|---|---|
 | Windows | `pwsh packaging/windows/package.ps1 -Arch x64 -Nightly -BuildOnly` (through `packaging/windows/nightly.ps1`) | `packaging/windows/sign.ps1 -Required` in the release-ref signer |
 | Linux | `bash packaging/linux/nightly.sh --arch x86_64` | the shared signer's detached `.asc` (`.github/nightly-linux-signing-key.asc`) |
-| macOS | `bash packaging/macos/nightly.sh --arch aarch64` | `packaging/macos/nightly-sign.sh`, checked by `packaging/macos/nightly-verify.sh` |
+| macOS (Apple silicon) | `bash packaging/macos/nightly.sh --arch aarch64` on a native Apple silicon Mac | `packaging/macos/nightly-sign.sh --arch aarch64`, checked by `packaging/macos/nightly-verify.sh` |
+| macOS (Intel) | `bash packaging/macos/nightly.sh --arch x86_64` on a native Intel Mac | `packaging/macos/nightly-sign.sh --arch x86_64`, checked by `packaging/macos/nightly-verify.sh` |
 
 Inputs, all required: `FIGCRAFT_BUILD_CHANNEL=nightly-v1`, `FIGCRAFT_VERSION`
 (`X.Y.Z-nightly.YYYYMMDD.<run>.<attempt>.g<sha12>`), `FIGCRAFT_BUILD_SHA` (40 hex) and
