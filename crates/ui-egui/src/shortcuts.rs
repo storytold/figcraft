@@ -922,6 +922,11 @@ fn text_keys(app: &mut FigApp, ctx: &Context, events: &[Event], ime_input: Optio
     // The browser sends Shift/Alt+Cmd/Ctrl+V's keys along with its paste event: the chord on the
     // key, not the modifiers still held when the paste is handled, says to match the style.
     let match_style = events.iter().any(|e| matches!(e, Event::Key { key: Key::V, pressed: true, modifiers: m, .. } if match_style_chord(*m)));
+    // With copied properties, Paste properties' chord pastes them onto the selected chars or the run
+    // at the caret, as on the canvas: the characters on the clipboard stay out.
+    let paste_props = events
+        .iter()
+        .any(|e| matches!(e, Event::Key { key, physical_key, pressed: true, modifiers: m, .. } if pastes_props(app, *key, *physical_key, *m)));
     for ev in events {
         if reject_ime && matches!(ev, Event::Ime(_)) {
             continue;
@@ -933,6 +938,7 @@ fn text_keys(app: &mut FigApp, ctx: &Context, events: &[Event], ime_input: Optio
                 }
             }
             Event::Ime(ime) => ime_event(app, ctx, ime),
+            Event::Paste(_) if paste_props => {}
             Event::Paste(t) => paste_text(app, ctx, t, match_style),
             // An image copied in another app, while typing in a mind map node: it goes on the node.
             Event::PasteImage(_) if !paste_in_batch => {
@@ -940,6 +946,13 @@ fn text_keys(app: &mut FigApp, ctx: &Context, events: &[Event], ime_input: Optio
             }
             Event::Copy => copy_or_cut(app, ctx, false),
             Event::Cut => copy_or_cut(app, ctx, true),
+            // During a composition the chord is the IME's: neither properties nor characters paste.
+            Event::Key { key, physical_key, pressed: true, modifiers: m, .. } if pastes_props(app, *key, *physical_key, *m) => {
+                if !composing(app) {
+                    app.run("edit.pasteProperties", json!({}));
+                }
+                skip_text = true;
+            }
             // On the desktop the chord comes without a paste event: paste the clipboard's characters.
             Event::Key { key: Key::V, pressed: true, modifiers: m, .. } if match_style_chord(*m) => {
                 if !paste_in_batch
@@ -981,6 +994,17 @@ fn insert_text(app: &mut FigApp, ctx: &Context, t: &str) {
 /// paste key (Shift+Insert), which keeps the copied formatting.
 fn match_style_chord(m: Modifiers) -> bool {
     m.command && (m.alt || m.shift)
+}
+
+/// Whether `key` with `m` held is Paste properties' chord (as the keymap has it, the user's own
+/// included) while properties are copied. With none copied, Alt+Cmd/Ctrl+V matches the style.
+fn pastes_props(app: &FigApp, key: Key, physical: Option<Key>, m: Modifiers) -> bool {
+    app.session.clipboard.props.is_some() && lookup_live(app, keymap::Context::Text, key, physical, m).is_some_and(|b| b.id == "edit.pasteProperties")
+}
+
+/// Whether the text being edited has an IME composition going.
+fn composing(app: &FigApp) -> bool {
+    app.session.ds().is_ok_and(|d| d.text_edit.as_ref().is_some_and(|te| te.preedit.is_some()))
 }
 
 /// Paste `t` into the edit: with the formatting it was copied with when it's the characters
@@ -1072,7 +1096,7 @@ fn copy_or_cut(app: &mut FigApp, ctx: &Context, cut: bool) {
 /// swallowed (a shortcut that changed committed text/selection is also an application edit).
 fn text_key_event(app: &mut FigApp, ctx: &Context, key: Key, physical: Option<Key>, m: Modifiers) -> bool {
     // Keys during a composition are the IME's (Enter picks a candidate, Escape cancels).
-    if app.session.ds().is_ok_and(|d| d.text_edit.as_ref().is_some_and(|te| te.preedit.is_some())) {
+    if composing(app) {
         return false;
     }
     if m.command || m.alt || m.ctrl {

@@ -114,3 +114,359 @@ fn a_binding_on_what_the_copy_doesnt_carry_stays() {
     let nt = s.doc().unwrap().node(t).unwrap();
     assert!(before.is_some() && nt.bound.get("fontSize") == before.as_ref(), "a frame carries no font size: {:?}", nt.bound);
 }
+
+#[test]
+fn text_being_edited_takes_the_copy_on_the_selected_chars_or_the_run_at_the_caret() {
+    let mut s = Session::new();
+    let label = id(s.execute("text.create", &json!({"text": "Label", "x": 0, "y": 0})).unwrap());
+    s.execute("node.set", &json!({"ids": [label], "props": {"fontStyle": "Bold", "fontSize": 24}})).unwrap();
+    let t = id(s.execute("text.create", &json!({"text": "one two three", "x": 0, "y": 100})).unwrap());
+    s.execute("node.set", &json!({"ids": [t], "props": {"fontSize": 40, "start": 8, "end": 13}})).unwrap();
+    s.execute("edit.copyProperties", &json!({"id": label})).unwrap();
+    let look = |s: &Session, i: usize| {
+        let st = s.doc().unwrap().node(t).unwrap().kind.text().unwrap().style_at(i).clone();
+        (st.font_style, st.font_size)
+    };
+    let (plain, big) = (look(&s, 0), look(&s, 10));
+    let bold = ("Bold".to_string(), 24.0);
+
+    s.execute("text.edit.begin", &json!({"id": t, "caret": 0})).unwrap();
+    s.execute("text.edit.selectWord", &json!({"index": 5})).unwrap();
+    s.execute("edit.pasteProperties", &json!({})).unwrap();
+    assert_eq!((look(&s, 3), look(&s, 4), look(&s, 6), look(&s, 7)), (plain.clone(), bold.clone(), bold.clone(), plain.clone()), "only the word");
+    assert_eq!(look(&s, 10), big);
+
+    s.execute("text.edit.caret", &json!({"index": 10})).unwrap();
+    s.execute("edit.pasteProperties", &json!({})).unwrap();
+    assert_eq!((look(&s, 7), look(&s, 8), look(&s, 12)), (plain.clone(), bold.clone(), bold.clone()), "only the run at the caret");
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((look(&s, 5), look(&s, 10)), (bold, big), "each paste is its own step");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(look(&s, 5), plain);
+}
+
+/// A text layer reading `chars`, being edited with chars `a..b` selected (a collapsed caret when
+/// they're equal), after copying the properties of `label`.
+fn editing(s: &mut Session, label: NodeId, chars: &str, a: usize, b: usize) -> NodeId {
+    let t = id(s.execute("text.create", &json!({"text": chars, "x": 0, "y": 100})).unwrap());
+    s.execute("edit.copyProperties", &json!({"id": label})).unwrap();
+    s.execute("text.edit.begin", &json!({"id": t, "caret": a})).unwrap();
+    s.execute("text.edit.caret", &json!({"index": b, "extend": true})).unwrap();
+    t
+}
+
+fn style_at(s: &Session, t: NodeId, i: usize) -> figcraft_doc::TextStyle {
+    s.doc().unwrap().node(t).unwrap().kind.text().unwrap().style_at(i).clone()
+}
+
+#[test]
+fn a_pasted_size_sticks_on_chars_of_a_text_bound_to_a_size() {
+    let mut s = Session::new();
+    let label = id(s.execute("text.create", &json!({"text": "Label", "x": 0, "y": 0, "props": {"fontSize": 24}})).unwrap());
+    s.execute("variable.createCollection", &json!({"name": "Tokens"})).unwrap();
+    s.execute("variable.create", &json!({"collection": "Tokens", "name": "body", "type": "number", "value": 18})).unwrap();
+    let t = id(s.execute("text.create", &json!({"text": "one two three", "x": 0, "y": 100})).unwrap());
+    s.execute("variable.bind", &json!({"ids": [t], "field": "fontSize", "variable": "body"})).unwrap();
+    s.execute("edit.copyProperties", &json!({"id": label})).unwrap();
+    s.execute("text.edit.begin", &json!({"id": t, "caret": 4})).unwrap();
+    s.execute("text.edit.caret", &json!({"index": 7, "extend": true})).unwrap();
+
+    s.execute("edit.pasteProperties", &json!({})).unwrap();
+    assert!(style_at(&s, t, 5).font_size > style_at(&s, t, 0).font_size, "the word takes the copied size");
+    assert_eq!(style_at(&s, t, 0).font_size, style_at(&s, t, 10).font_size, "the rest keeps the variable's");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(style_at(&s, t, 5).font_size, style_at(&s, t, 0).font_size);
+    assert!(s.doc().unwrap().node(t).unwrap().bound.contains_key("fontSize"), "undo gives the binding back");
+}
+
+#[test]
+fn chars_take_the_fill_the_copied_texts_characters_show() {
+    let mut s = Session::new();
+    let label = id(s.execute("text.create", &json!({"text": "Red", "x": 0, "y": 0})).unwrap());
+    // Coloured with all its characters selected: its chars are red, its layer fill isn't.
+    s.execute("node.set", &json!({"ids": [label], "props": {"textFills": [{"type": "solid", "color": "#FF0000"}], "start": 0, "end": 3}})).unwrap();
+    let layer_fill = s.doc().unwrap().node(label).unwrap().fills.clone();
+    let red = style_at(&s, label, 0).fills;
+    assert!(red.is_some() && red.as_ref() != Some(&layer_fill));
+    let t = editing(&mut s, label, "one two", 4, 7);
+
+    s.execute("edit.pasteProperties", &json!({})).unwrap();
+    assert_eq!(style_at(&s, t, 5).fills, red, "the word shows the label's red");
+    assert_ne!(style_at(&s, t, 0).fills, red, "its neighbours keep their own fill");
+}
+
+#[test]
+fn malformed_targets_are_refused_while_editing_text() {
+    let mut s = Session::new();
+    let label = id(s.execute("text.create", &json!({"text": "Label", "x": 0, "y": 0, "props": {"fontSize": 24}})).unwrap());
+    let t = editing(&mut s, label, "one two", 4, 7);
+    let before = style_at(&s, t, 5);
+    let steps = s.ds().unwrap().history.undo.len();
+    assert!(s.execute("edit.pasteProperties", &json!({"ids": ["invalid", t.0]})).is_err());
+    assert_eq!(style_at(&s, t, 5), before, "the text is as it was");
+    assert_eq!(s.ds().unwrap().history.undo.len(), steps, "and so is the history");
+}
+
+/// A big bold label's properties copied, and two variants' centred "Go" labels edited together.
+/// Returns the labels.
+fn variant_labels(s: &mut Session) -> Vec<NodeId> {
+    let label = id(s.execute("text.create", &json!({"text": "Label", "x": 0, "y": 300, "props": {"fontStyle": "Bold", "fontSize": 48}})).unwrap());
+    s.execute("edit.copyProperties", &json!({"id": label})).unwrap();
+    let mut variants = Vec::new();
+    let mut texts = Vec::new();
+    for (k, size) in ["S", "L"].into_iter().enumerate() {
+        let f = id(s
+            .execute("frame.create", &json!({"x": k as f64 * 200.0, "y": 0, "width": 120, "height": 40, "name": format!("Size={size}")}))
+            .unwrap());
+        texts.push(id(s
+            .execute("text.create", &json!({"text": "Go", "x": 10, "y": 10, "parent": f, "props": {"name": "Label", "textAlign": "center"}}))
+            .unwrap()));
+        variants.push(id(s.execute("component.create", &json!({"ids": [f]})).unwrap()));
+    }
+    s.execute("component.combineVariants", &json!({"ids": variants})).unwrap();
+    s.execute("component.multiEditVariants", &json!({"on": true})).unwrap();
+    texts
+}
+
+#[test]
+fn the_run_at_the_caret_stays_in_its_variant() {
+    let mut s = Session::new();
+    let texts = variant_labels(&mut s);
+    let plain = style_at(&s, texts[1], 0);
+    let at = |s: &Session, t: NodeId| s.doc().unwrap().node(t).unwrap().transform;
+    let (place, place_s) = (at(&s, texts[1]), at(&s, texts[0]));
+
+    s.execute("text.edit.begin", &json!({"id": texts[0], "caret": 1})).unwrap();
+    s.execute("edit.pasteProperties", &json!({})).unwrap();
+    assert_eq!(style_at(&s, texts[0], 0).font_style, "Bold", "the run at the caret takes the copy");
+    assert_ne!(at(&s, texts[0]), place_s, "the bigger centred text grew about its middle");
+    assert_eq!((style_at(&s, texts[1], 0), at(&s, texts[1])), (plain.clone(), place), "the other variant's text is its own, where it was");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(style_at(&s, texts[0], 0).font_style, "Bold");
+    assert_eq!((style_at(&s, texts[1], 0), at(&s, texts[1])), (plain, place), "through undo and redo");
+}
+
+#[test]
+fn typing_before_a_paste_reaches_the_other_variant() {
+    let mut s = Session::new();
+    let texts = variant_labels(&mut s);
+    let plain = style_at(&s, texts[1], 0);
+    let chars = |s: &Session, t: NodeId| s.doc().unwrap().node(t).unwrap().kind.text().unwrap().characters.clone();
+
+    s.execute("text.edit.begin", &json!({"id": texts[0], "caret": 2})).unwrap();
+    s.execute("text.edit.insert", &json!({"text": "!"})).unwrap();
+    s.execute("text.edit.caret", &json!({"index": 0, "extend": true})).unwrap();
+    s.execute("edit.pasteProperties", &json!({})).unwrap();
+    assert!(s.ds().unwrap().text_edit.is_some(), "editing goes on");
+    s.execute("text.edit.end", &json!({})).unwrap();
+    assert_eq!(chars(&s, texts[1]), chars(&s, texts[0]), "the typing went over");
+    assert_eq!(style_at(&s, texts[0], 0).font_style, "Bold");
+    assert_eq!(style_at(&s, texts[1], 0), plain, "the paste stayed in its variant");
+}
+
+#[test]
+fn a_run_over_the_whole_label_is_the_look_copied() {
+    let mut s = Session::new();
+    let label = id(s.execute("text.create", &json!({"text": "xLabel", "x": 0, "y": 0})).unwrap());
+    s.execute("node.set", &json!({"ids": [label], "props": {"fontStyle": "Bold", "start": 1, "end": 6}})).unwrap();
+    // The regular x goes: every char left is in the bold run.
+    s.execute("text.edit.begin", &json!({"id": label, "caret": 1})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "Backspace"})).unwrap();
+    s.execute("text.edit.end", &json!({})).unwrap();
+    assert_eq!(style_at(&s, label, 0).font_style, "Bold");
+    let t = editing(&mut s, label, "one two", 4, 7);
+    s.execute("edit.pasteProperties", &json!({})).unwrap();
+    assert_eq!(style_at(&s, t, 5).font_style, "Bold", "the word takes the look the label shows");
+}
+
+#[test]
+fn a_fill_on_one_word_keeps_the_texts_size_variable() {
+    let mut s = Session::new();
+    let label = id(s.execute("text.create", &json!({"text": "Label", "x": 0, "y": 0, "props": {"fontSize": 18}})).unwrap());
+    s.execute("node.set", &json!({"ids": [label], "props": {"fills": [{"type": "solid", "color": "#FF0000"}]}})).unwrap();
+    s.execute("variable.createCollection", &json!({"name": "Tokens"})).unwrap();
+    s.execute("variable.create", &json!({"collection": "Tokens", "name": "body", "type": "number", "value": 18})).unwrap();
+    let t = id(s.execute("text.create", &json!({"text": "one two three", "x": 0, "y": 100})).unwrap());
+    s.execute("variable.bind", &json!({"ids": [t], "field": "fontSize", "variable": "body"})).unwrap();
+    s.execute("edit.copyProperties", &json!({"id": label})).unwrap();
+    s.execute("text.edit.begin", &json!({"id": t, "caret": 4})).unwrap();
+    s.execute("text.edit.caret", &json!({"index": 7, "extend": true})).unwrap();
+
+    s.execute("edit.pasteProperties", &json!({})).unwrap();
+    assert_ne!(style_at(&s, t, 5).fills, style_at(&s, t, 0).fills, "the word takes the label's fill");
+    s.execute("text.edit.end", &json!({})).unwrap();
+    s.execute("variable.set", &json!({"variable": "body", "value": 30})).unwrap();
+    let sizes: Vec<f64> = [0, 5, 10].iter().map(|i| style_at(&s, t, *i).font_size).collect();
+    assert_eq!(sizes, [30.0; 3], "every char still follows the variable");
+}
+
+#[test]
+fn an_unlinked_copy_on_the_only_run_unlinks_the_layer() {
+    let mut s = Session::new();
+    let label = id(s.execute("text.create", &json!({"text": "Label", "x": 0, "y": 0})).unwrap());
+    let st = s.execute("style.create", &json!({"type": "text", "name": "Body", "value": {"fontSize": 20}})).unwrap()["id"].clone();
+    let t = id(s.execute("text.create", &json!({"text": "Linked", "x": 0, "y": 100})).unwrap());
+    s.execute("style.apply", &json!({"ids": [t], "style": st})).unwrap();
+    let linked = s.doc().unwrap().node(t).unwrap().styles.text.clone();
+    assert!(linked.is_some());
+    s.execute("edit.copyProperties", &json!({"id": label})).unwrap();
+    s.execute("text.edit.begin", &json!({"id": t, "caret": 3})).unwrap();
+
+    s.execute("edit.pasteProperties", &json!({})).unwrap();
+    let n = s.doc().unwrap().node(t).unwrap();
+    assert!(n.styles.text.is_none() && style_at(&s, t, 0).style_id.is_none(), "no shared style is left: {:?}", n.styles.text);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().node(t).unwrap().styles.text, linked, "undo gives the link back");
+}
+
+#[test]
+fn the_same_paste_again_is_no_undo_step() {
+    let mut s = Session::new();
+    let label = id(s.execute("text.create", &json!({"text": "Label", "x": 0, "y": 0, "props": {"fontStyle": "Bold"}})).unwrap());
+    let t = editing(&mut s, label, "one two", 4, 7);
+    let plain = style_at(&s, t, 5);
+    s.execute("edit.pasteProperties", &json!({})).unwrap();
+    s.execute("edit.pasteProperties", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(style_at(&s, t, 5), plain, "one undo takes the paste back");
+}
+
+#[test]
+fn longer_characters_keep_the_texts_size_variable() {
+    let mut s = Session::new();
+    s.execute("variable.createCollection", &json!({"name": "Tokens"})).unwrap();
+    s.execute("variable.create", &json!({"collection": "Tokens", "name": "body", "type": "number", "value": 18})).unwrap();
+    let t = id(s.execute("text.create", &json!({"text": "Go", "x": 0, "y": 0})).unwrap());
+    s.execute("variable.bind", &json!({"ids": [t], "field": "fontSize", "variable": "body"})).unwrap();
+
+    s.execute("node.set", &json!({"ids": [t], "props": {"characters": "Go further"}})).unwrap();
+    assert!(s.doc().unwrap().node(t).unwrap().bound.contains_key("fontSize"), "new text changes no size");
+    s.execute("variable.set", &json!({"variable": "body", "value": 30})).unwrap();
+    assert_eq!((style_at(&s, t, 0).font_size, style_at(&s, t, 9).font_size), (30.0, 30.0), "the new text follows the variable");
+}
+
+#[test]
+fn a_mixed_text_copies_the_layers_own_look() {
+    let mut s = Session::new();
+    let source = id(s.execute("text.create", &json!({"text": "Bold rest", "x": 0, "y": 0})).unwrap());
+    s.execute("node.set", &json!({"ids": [source], "props": {"fontStyle": "Bold", "start": 0, "end": 4}})).unwrap();
+    let target = id(s.execute("text.create", &json!({"text": "Target", "x": 0, "y": 100})).unwrap());
+    copy_onto(&mut s, source, target);
+    assert_eq!(style_at(&s, target, 0).font_style, style_at(&s, source, 6).font_style, "the opening word's bold isn't the layer's");
+}
+
+#[test]
+fn at_the_start_of_a_run_the_paste_takes_the_run_typing_joins() {
+    let mut s = Session::new();
+    let label = id(s.execute("text.create", &json!({"text": "Label", "x": 0, "y": 0, "props": {"fontSize": 30}})).unwrap());
+    s.execute("edit.copyProperties", &json!({"id": label})).unwrap();
+    let t = id(s.execute("text.create", &json!({"text": "one two", "x": 0, "y": 100})).unwrap());
+    s.execute("node.set", &json!({"ids": [t], "props": {"fontStyle": "Bold", "start": 4, "end": 7}})).unwrap();
+    s.execute("text.edit.begin", &json!({"id": t, "caret": 4})).unwrap();
+
+    s.execute("edit.pasteProperties", &json!({})).unwrap();
+    assert_eq!(style_at(&s, t, 5).font_size, 30.0, "the bold word after the caret, as typing there would be");
+    assert_ne!(style_at(&s, t, 2).font_size, 30.0, "not the regular text before it");
+}
+
+#[test]
+fn an_image_fill_pasted_onto_chars_in_another_file_brings_its_image() {
+    let mut s = Session::new();
+    let label = id(s.execute("text.create", &json!({"text": "Label", "x": 0, "y": 0})).unwrap());
+    let data = figcraft_doc::ImageData::new(std::sync::Arc::new(vec![1, 2, 3]), 2, 2);
+    {
+        let doc = s.doc_mut().unwrap();
+        doc.images.insert("pic".into(), data.clone());
+        doc.get_mut(label).unwrap().fills = vec![figcraft_color::Paint::image("pic", figcraft_color::ImageScaleMode::Fill)];
+    }
+    s.execute("edit.copyProperties", &json!({"id": label})).unwrap();
+    s.execute("file.new", &json!({})).unwrap();
+    let t = id(s.execute("text.create", &json!({"text": "one two", "x": 0, "y": 0})).unwrap());
+    s.execute("text.edit.begin", &json!({"id": t, "caret": 4})).unwrap();
+    s.execute("text.edit.caret", &json!({"index": 7, "extend": true})).unwrap();
+    s.execute("edit.pasteProperties", &json!({})).unwrap();
+    let fills = style_at(&s, t, 5).fills.unwrap_or_default();
+    let key = match fills.first().map(|p| &p.kind) {
+        Some(figcraft_color::PaintKind::Image(img)) => img.image.clone(),
+        other => panic!("the word takes the image fill: {other:?}"),
+    };
+    assert_eq!(s.doc().unwrap().images.get(&key), Some(&data), "its image is in this file");
+    assert!(style_at(&s, t, 0).fills.is_none(), "the other word keeps the layer's fill");
+}
+
+/// Text "a" with `line_height`, in a group repeated 1000 times down a column.
+fn repeated_text(s: &mut Session, line_height: f64) -> NodeId {
+    let t = id(s.execute("text.create", &json!({"text": "a", "x": 0, "y": 0, "props": {"lineHeight": line_height}})).unwrap());
+    let g = id(s.execute("object.group", &json!({"ids": [t]})).unwrap());
+    s.execute("node.set", &json!({"ids": [g], "props": {"repeat": {"kind": "vertical", "count": 1000}}})).unwrap();
+    t
+}
+
+/// A step to redo (which a recorded paste would clear), `props` copied, and text `t` edited with
+/// `typed` typed on the canvas at its end.
+fn typed_with_redo(s: &mut Session, t: NodeId, typed: &str, props: Value) {
+    s.execute("shape.rectangle", &json!({"x": -900, "y": -900, "width": 10, "height": 10})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.clipboard.props = Some(props);
+    s.clipboard.props_source_doc = s.ds().unwrap().uid;
+    let end = s.doc().unwrap().node(t).unwrap().kind.text().unwrap().char_count();
+    s.execute("text.edit.begin", &json!({"id": t, "caret": end})).unwrap();
+    crate::textedit::insert(s, typed).unwrap();
+}
+
+/// Paste properties is refused for a repeat, and the edit of `t` goes on where it was with its
+/// typing (`t` shows `chars`), the history and the file as they were.
+fn assert_refused(s: &mut Session, t: NodeId, chars: &str) {
+    let history = |s: &Session| (s.ds().unwrap().history.undo.len(), s.ds().unwrap().history.redo.len());
+    let (steps, edit, doc) = (history(s), s.ds().unwrap().text_edit.clone(), s.doc().unwrap().clone());
+    let refused = s.execute("edit.pasteProperties", &json!({}));
+    assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("repeat")), "refused for the repeat: {refused:?}");
+    let te = s.ds().unwrap().text_edit.clone();
+    assert_eq!(te.map(|te| (te.id, te.caret, te.anchor)), edit.map(|te| (te.id, te.caret, te.anchor)), "the edit goes on where it was");
+    assert_eq!(s.doc().unwrap().node(t).unwrap().kind.text().unwrap().characters, chars, "with its typing");
+    assert_eq!((history(s), s.doc().unwrap()), (steps, &doc), "and the history and the file as they were");
+}
+
+#[test]
+fn a_paste_taking_a_repeat_past_the_number_range_is_refused() {
+    let mut s = Session::new();
+    // One line of either height keeps the copies in range; the pasted one takes them past it.
+    let t = repeated_text(&mut s, 1e303);
+    typed_with_redo(&mut s, t, "x", json!({"lineHeight": 1e306}));
+    assert_refused(&mut s, t, "ax");
+}
+
+#[test]
+fn typing_that_takes_a_repeat_past_the_range_refuses_the_paste_that_would_bring_it_back() {
+    let mut s = Session::new();
+    // One tall line keeps the copies in range, two take them past it, and the pasted line height
+    // would bring them back: undoing the paste would bring back what the typing did.
+    let t = repeated_text(&mut s, 1e305);
+    typed_with_redo(&mut s, t, "\nx", json!({"lineHeight": 10}));
+    assert_refused(&mut s, t, "a\nx");
+}
+
+#[test]
+fn typing_that_would_overflow_a_repeated_counterpart_refuses_the_paste() {
+    let mut s = Session::new();
+    let texts = variant_labels(&mut s);
+    // Each label in a group of the same name, the other variant's repeated down in a column: one
+    // line keeps its copies in the number range, two lines would take them past it.
+    s.execute("component.multiEditVariants", &json!({"on": false})).unwrap();
+    let mut groups = Vec::new();
+    for t in &texts {
+        s.execute("node.set", &json!({"ids": [t], "props": {"lineHeight": 1e305}})).unwrap();
+        let g = id(s.execute("object.group", &json!({"ids": [t]})).unwrap());
+        s.execute("node.set", &json!({"ids": [g], "props": {"name": "Box"}})).unwrap();
+        groups.push(g);
+    }
+    s.execute("node.set", &json!({"ids": [groups[1]], "props": {"repeat": {"kind": "vertical", "count": 1000}}})).unwrap();
+    s.execute("component.multiEditVariants", &json!({"on": true})).unwrap();
+    let props = s.clipboard.props.clone().unwrap();
+    typed_with_redo(&mut s, texts[0], "\nx", props);
+    let other = |s: &Session| s.doc().unwrap().node(texts[1]).unwrap().kind.text().unwrap().characters.clone();
+    assert_eq!(other(&s), "Go", "the typing goes over when the edit ends");
+    assert_refused(&mut s, texts[0], "Go\nx");
+}
