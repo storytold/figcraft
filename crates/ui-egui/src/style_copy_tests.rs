@@ -12,7 +12,7 @@ use serde_json::json;
 
 use crate::Services;
 use crate::layers_drag_tests::Ui;
-use crate::live_tests::{flat, text_center};
+use crate::live_tests::{flat, text_center, texts};
 
 /// The test machine's system clipboard.
 struct Clip(Rc<RefCell<Option<String>>>);
@@ -63,7 +63,7 @@ fn styles(u: &Ui) -> Vec<Style> {
 }
 
 /// File "Source" with an effect style of two shadows, a text style with paragraph settings and a
-/// colour style, and file "Target" (shown) with a style of its own; the system clipboard.
+/// colour style, and file "Target" (shown) without styles; the system clipboard.
 fn setup() -> (Ui, Rc<RefCell<Option<String>>>) {
     let mut s = Session::empty();
     s.execute("file.new", &json!({"name": "Source"})).unwrap();
@@ -73,7 +73,6 @@ fn setup() -> (Ui, Rc<RefCell<Option<String>>>) {
     s.execute("style.create", &json!({"type": "text", "name": "Heading", "description": "Titles", "value": text})).unwrap();
     s.execute("style.create", &json!({"type": "paint", "name": "Brand/Primary", "value": [{"type": "solid", "color": "#0D99FF"}]})).unwrap();
     s.execute("file.new", &json!({"name": "Target"})).unwrap();
-    s.execute("style.create", &json!({"type": "paint", "name": "Existing", "value": [{"type": "solid", "color": "#000000"}]})).unwrap();
     let mut u = Ui::new(s);
     let clip = Rc::new(RefCell::new(None));
     u.app.services = Box::new(Clip(clip.clone()));
@@ -84,12 +83,17 @@ fn setup() -> (Ui, Rc<RefCell<Option<String>>>) {
 #[test]
 fn a_copied_style_pastes_into_another_file_as_an_independent_style_at_the_end() {
     let (mut u, clip) = setup();
+    u.app.run("style.create", json!({"type": "grid", "name": "Existing", "value": []})).unwrap();
+    let mut previous = "Existing";
     let nodes_before = u.app.session.doc().unwrap().ids().count();
     for label in ["Elevation", "Heading", "Primary"] {
         switch(&mut u, "Source");
         copy_style(&mut u, label);
         switch(&mut u, "Target");
         paste(&mut u, &clip);
+        let rows = flat(&u.frame_output(vec![]).shapes);
+        assert!(text_center(&rows, previous).y < text_center(&rows, label).y, "{label} appears below {previous}");
+        previous = label;
         assert!(u.app.ui.last_error.is_none(), "{label}: {:?}", u.app.ui.last_error);
     }
     switch(&mut u, "Source");
@@ -120,4 +124,68 @@ fn a_copied_style_is_never_pasted_as_a_text_layer() {
     let doc = u.app.session.doc().unwrap();
     assert_eq!(doc.ids().count(), nodes, "no layer");
     assert_eq!(doc.styles.iter().filter(|s| s.name == "Elevation").count(), 2, "pasted into its own file, it is a second style");
+}
+
+#[test]
+fn pasting_into_an_empty_file_shows_one_editable_effect_style() {
+    let (mut u, clip) = setup();
+    switch(&mut u, "Source");
+    let source = styles(&u).remove(0);
+    copy_style(&mut u, "Elevation");
+    switch(&mut u, "Target");
+    let nodes = u.app.session.doc().unwrap().ids().count();
+    paste(&mut u, &clip);
+    let doc = u.app.session.doc().unwrap();
+    assert_eq!(doc.ids().count(), nodes);
+    assert_eq!(doc.styles.len(), 1);
+    assert_eq!(doc.styles[0].kind, source.kind);
+    let rows = flat(&u.frame_output(vec![]).shapes);
+    assert_eq!(texts(&rows).iter().filter(|(label, _, _)| label == "Elevation").count(), 1);
+    let editor = click(&mut u, text_center(&rows, "Elevation"), PointerButton::Primary);
+    assert!(texts(&editor).iter().any(|(label, _, _)| label == "Description"));
+}
+
+#[test]
+fn truncated_style_paste_reports_an_error_even_with_copied_layers() {
+    let (mut u, clip) = setup();
+    u.app.run("shape.rectangle", json!({})).unwrap();
+    u.app.run("edit.copy", json!({})).unwrap();
+    let nodes = u.app.session.doc().unwrap().ids().count();
+    switch(&mut u, "Source");
+    copy_style(&mut u, "Elevation");
+    clip.borrow_mut().as_mut().unwrap().pop();
+    switch(&mut u, "Target");
+    paste(&mut u, &clip);
+    let doc = u.app.session.doc().unwrap();
+    assert_eq!(doc.ids().count(), nodes);
+    assert!(doc.styles.is_empty());
+    assert!(u.app.ui.last_error.is_some());
+}
+
+#[test]
+fn pasted_image_style_applies_after_reopening_the_destination() {
+    let (mut u, clip) = setup();
+    switch(&mut u, "Source");
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(3, 2, image::Rgba([12, 34, 56, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let bytes = png.into_inner();
+    let (hash, _, _) = figcraft_format::add_image(u.app.session.doc_mut().unwrap(), bytes.clone()).unwrap();
+    let paint = figcraft_color::Paint::image(hash, figcraft_color::ImageScaleMode::Fit);
+    u.app.run("style.create", json!({"type": "paint", "name": "Photo", "value": [paint]})).unwrap();
+    copy_style(&mut u, "Photo");
+    // Whitespace keeps the payload valid while taking it past the editor input limit.
+    let padding = " ".repeat(craft_ui::runtime::egui::input::INPUT_TEXT_LIMIT);
+    clip.borrow_mut().as_mut().unwrap().insert_str(crate::widgets::style_picker::STYLE_CLIP.len(), &padding);
+    switch(&mut u, "Target");
+    paste(&mut u, &clip);
+    let archive = figcraft_format::save_bytes(u.app.session.doc().unwrap(), None).unwrap();
+    let (doc, _) = figcraft_format::load_bytes(&archive).unwrap();
+    let mut reopened = Session::with_document(doc);
+    let id = reopened.execute("shape.rectangle", &json!({})).unwrap()["id"].clone();
+    reopened.execute("style.apply", &json!({"ids": [id], "style": "Photo", "target": "fill"})).unwrap();
+    let doc = reopened.doc().unwrap();
+    let rect = doc.node(serde_json::from_value(id).unwrap()).unwrap();
+    assert_eq!(rect.fills, [paint]);
+    let figcraft_color::PaintKind::Image(img) = &rect.fills[0].kind else { panic!("expected image fill") };
+    assert_eq!(doc.images[&img.image].bytes().unwrap().as_slice(), bytes);
 }

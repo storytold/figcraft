@@ -326,7 +326,8 @@ fn local_styles_list_draws_by_type_and_folder() {
     let mut t = 0.0;
     // Nothing selected: the Design panel shows the page, with Local styles; a folder rename in
     // progress draws its field.
-    ctx.data_mut(|d| d.insert_temp(folder_rename_id(), "Brand".to_string()));
+    let primary = app.session.doc().unwrap().style("Brand/Primary").unwrap().id.clone();
+    ctx.data_mut(|d| d.insert_temp(folder_rename_id(), primary));
     for _ in 0..3 {
         frame(&ctx, &mut app, &mut t);
     }

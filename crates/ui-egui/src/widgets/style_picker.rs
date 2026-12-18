@@ -1634,7 +1634,7 @@ fn folder_rename_id() -> Id {
 }
 
 /// The Design panel's Local styles (shown with nothing selected): this file's styles by type
-/// (text, colour, effect, grid), then by folder. A click edits a style; right-click offers edit,
+/// and folder, with adjacent styles sharing headings in document order. A click edits a style; right-click offers edit,
 /// copy (to paste into another file), duplicate and delete; a row dragged by its grip moves (into
 /// the folder it lands in, renamed to match); right-click on a folder renames it (and the styles
 /// in it).
@@ -1644,25 +1644,31 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
     let mut run: Option<(&'static str, Value)> = None;
     let mut edit: Option<(StyleSlot, String)> = None;
     let mut copy: Option<&Style> = None;
-    for slot in [StyleSlot::Text, StyleSlot::Fill, StyleSlot::Effect, StyleSlot::Grid] {
-        let groups = by_folder(library::local_styles(doc).filter(|s| slot.holds(&s.kind)));
-        if groups.is_empty() {
-            continue;
-        }
+    let shown: Vec<_> = library::local_styles(doc).filter(|s| !matches!(s.kind, StyleKind::Animation { .. })).collect();
+    let mut drag = crate::list_drag::ListDrag::in_order(ui, "local_styles");
+    let mut index = 0;
+    for section in shown.chunk_by(|a, b| a.kind.type_name() == b.kind.type_name()) {
+        let slot = match section[0].kind {
+            StyleKind::Paint { .. } => StyleSlot::Fill,
+            StyleKind::Text { .. } => StyleSlot::Text,
+            StyleKind::Effect { .. } => StyleSlot::Effect,
+            StyleKind::Grid { .. } => StyleSlot::Grid,
+            StyleKind::Animation { .. } => continue,
+        };
         crate::right::row(ui, 24.0, |ui| widgets::label(ui, slot.title(), t.text_secondary));
-        let mut drag = crate::list_drag::ListDrag::in_order(ui, ("local_styles", slot.key()));
-        let mut shown: Vec<&Style> = Vec::new();
-        for (f, list) in &groups {
+        for list in section.chunk_by(|a, b| folder(&a.name) == folder(&b.name)) {
+            let first = list[0];
+            let f = folder(&first.name);
             let indent = if f.is_empty() { 0.0 } else { 12.0 };
             if !f.is_empty() {
                 let w = ui.available_width();
                 let (r, resp) = ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
                 let text_r = Rect::from_min_max(pos2(r.min.x + widgets::PAD, r.min.y + 2.0), pos2(r.max.x - widgets::PAD, r.max.y - 2.0));
-                if renaming.as_deref() == Some(*f) {
+                if renaming.as_deref() == Some(&first.id) {
                     // Focused as it is first drawn: a focus asked for before its field is drawn
                     // isn't in the screen reader tree (UI Automation aborts the app, #224).
                     let start = ui.data_mut(|d| d.remove_temp::<bool>(folder_rename_id().with("start"))).unwrap_or(false);
-                    let (out, open) = widgets::rename_field(ui, folder_rename_id().with(*f), f, text_r, regular(11.0), start);
+                    let (out, open) = widgets::rename_field(ui, folder_rename_id().with(&first.id), f, text_r, regular(11.0), start);
                     if let Some(name) = out {
                         run = Some(("style.renameFolder", json!({"folder": f, "name": name})));
                     }
@@ -1670,20 +1676,18 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
                         ui.data_mut(|d| d.remove::<String>(folder_rename_id()));
                     }
                 } else {
-                    let resp = resp.tip(*f);
+                    let resp = resp.tip(f);
                     crate::bidi::paint_name(ui.painter(), text_r.left_center(), f, semibold(11.0), t.text, text_r.width());
                     crate::right::context_popup(&resp).show(|ui| {
                         if crate::right::menu_item(ui, tr("Rename folder"), "") {
-                            ui.data_mut(|d| d.insert_temp(folder_rename_id(), f.to_string()));
+                            ui.data_mut(|d| d.insert_temp(folder_rename_id(), first.id.clone()));
                             ui.data_mut(|d| d.insert_temp(folder_rename_id().with("start"), true));
                             ui.close();
                         }
                     });
                 }
             }
-            for s in list {
-                let index = shown.len();
-                shown.push(s);
+            for &s in list {
                 let w = ui.available_width();
                 let (r, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
                 if resp.hovered() {
@@ -1721,7 +1725,7 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
                         ui.close();
                     }
                     if crate::right::menu_item(ui, tr("Copy style"), "") {
-                        copy = Some(*s);
+                        copy = Some(s);
                         ui.close();
                     }
                     if crate::right::menu_item(ui, tr("Duplicate"), "") {
@@ -1734,11 +1738,12 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
                     }
                 });
                 drag.row(ui, index, r, r, || leaf(&s.name).to_string());
+                index += 1;
             }
         }
-        if let Some(q) = drag.finish(ui).and_then(|(from, to)| drop_move(&shown, from, to)) {
-            run = Some(("style.move", q));
-        }
+    }
+    if let Some(q) = drag.finish(ui).and_then(|(from, to)| drop_move(&shown, from, to)) {
+        run = Some(("style.move", q));
     }
     if let Some((cmd, q)) = run {
         app.run(cmd, q);
@@ -1747,48 +1752,13 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
         edit_local(app, ui, slot, &id);
     }
     if let Some(s) = copy {
-        copy_style(app, s);
+        copy_style(app, s, doc);
     }
 }
 
-/// What Copy style puts on the system clipboard before the style's JSON. It starts as our clipboard
-/// marker does, so a paste never makes a text layer of it.
-const STYLE_CLIP: &str = "figcraft://clipboard/style\n";
-
-/// Copy style `s` to the system clipboard as a definition any file can paste ([`paste_style`]).
-fn copy_style(app: &mut FigApp, s: &Style) {
-    // Its variable bindings name this file's variables: the copy keeps their resolved values.
-    let def = Style { bound: Default::default(), ..s.clone() };
-    if let Ok(text) = serde_json::to_string(&def) {
-        app.clipboard_set_text(&format!("{STYLE_CLIP}{text}"));
-    }
-}
-
-/// Paste `text` (the system clipboard's) when it is a style from Copy style: a new, independent local
-/// style with its name, description and values, at the end of this file's styles, and no layer.
-/// `false` when the text is no copied style.
-pub(crate) fn paste_style(app: &mut FigApp, text: &str) -> bool {
-    let Some(def) = text.strip_prefix(STYLE_CLIP).and_then(|j| serde_json::from_str::<Style>(j).ok()) else { return false };
-    if crate::menus::dev_mode_refuses(app, "style.create") {
-        return true;
-    }
-    let value = match &def.kind {
-        StyleKind::Paint { paints } => json!(paints),
-        StyleKind::Effect { effects } => json!(effects),
-        StyleKind::Grid { grids } => json!(grids),
-        StyleKind::Animation { animation } => json!(animation),
-        // `style.create` takes a text style's character and paragraph values in one object.
-        StyleKind::Text { style, paragraph } => {
-            let mut v = json!(style);
-            if let (Some(m), Value::Object(p)) = (v.as_object_mut(), json!(paragraph)) {
-                m.extend(p);
-            }
-            v
-        }
-    };
-    app.run("style.create", json!({"type": def.kind.type_name(), "name": def.name, "description": def.description, "value": value}));
-    true
-}
+mod clipboard;
+use clipboard::copy_style;
+pub(crate) use clipboard::{STYLE_CLIP, paste_style};
 
 #[cfg(test)]
 mod tests;
