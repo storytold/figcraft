@@ -1317,6 +1317,15 @@ fn component_rows(ui: &mut Ui, w: f32, id: Id, v: &Value, known: bool, rows: usi
         };
         let added = if actions { c["insertions"].as_u64().unwrap_or(0) } else { 0 };
         usage_row(ui, w, name, &with_inserted(right, added));
+        // A set's variants, indented under it.
+        for x in c["variants"].as_array().into_iter().flatten() {
+            let name = x["name"].as_str().unwrap_or(tr("(no longer published)"));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.add_space(PAD);
+                usage_row(ui, w - PAD, name, &instances_n(x["instances"].as_u64().unwrap_or(0)));
+            });
+        }
         if actions {
             usage_chart(ui, w, id.with(("components", i)), name, v, c);
         }

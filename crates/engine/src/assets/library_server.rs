@@ -70,22 +70,28 @@ pub fn read_archive(bytes: &[u8]) -> std::result::Result<PublishedLibrary, Strin
 }
 
 /// How `doc` uses library `library`: its instances of each of the library's components (outside
-/// the library copies themselves), as the server's usage report.
+/// the library copies themselves), as the server's usage report. An instance of a set's variant
+/// counts under the variant's id in the library, so the set's usage breaks down by variant.
 // shortcut: files are told apart by their names (a file has no id of its own) and a file that
 // removes the library stays in the reports; send a file id and a removal once files have ids.
 pub fn usage(doc: &Document, library: &str) -> Usage {
     let store = doc.library_store();
     let mut counts = std::collections::BTreeMap::<NodeId, u32>::new();
-    let records: std::collections::BTreeMap<NodeId, NodeId> =
-        doc.libraries.components.iter().filter(|r| r.library == library).map(|r| (r.root, r.key)).collect();
+    let records: std::collections::BTreeMap<NodeId, &figcraft_doc::ImportedComponent> =
+        doc.libraries.components.iter().filter(|r| r.library == library).map(|r| (r.root, r)).collect();
     if !records.is_empty() {
-        // One component's asset root is looked up once, however many instances use it.
-        let mut roots = std::collections::BTreeMap::<NodeId, Option<NodeId>>::new();
+        // One component's library id is looked up once, however many instances use it.
+        let mut keys = std::collections::BTreeMap::<NodeId, Option<NodeId>>::new();
+        let key_of = |component: NodeId| {
+            let r = records.get(&crate::library::asset_root(doc, component)?)?;
+            let variant = doc.node(component).and_then(|c| c.parent) == Some(r.root)
+                && doc.node(r.root).is_some_and(|s| matches!(s.kind, NodeKind::ComponentSet { .. }));
+            Some(if variant { r.ids.iter().find(|(_, l)| **l == component).map_or(r.key, |(k, _)| *k) } else { r.key })
+        };
         for n in doc.nodes() {
             if let NodeKind::Instance { component, .. } = &n.kind
                 && store.is_none_or(|st| doc.page_of(n.id) != Some(st))
-                && let Some(key) =
-                    roots.entry(*component).or_insert_with(|| crate::library::asset_root(doc, *component)).and_then(|r| records.get(&r))
+                && let Some(key) = keys.entry(*component).or_insert_with(|| key_of(*component))
             {
                 let c = counts.entry(*key).or_default();
                 *c = c.saturating_add(1);

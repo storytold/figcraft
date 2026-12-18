@@ -600,6 +600,9 @@ fn library_variants_swaps_and_undo() {
     ex(&mut s, "instance.swap", json!({"ids": [icon], "component": b}));
     assert!(matches!(node(&s, icon).kind, NodeKind::Instance { component, .. } if component == b));
     healthy(&s);
+    // Usage counts a variant's instance under the variant, not its set; a component under itself.
+    let used = crate::library_server::usage(s.doc().unwrap(), &lid).components;
+    assert!(used.contains(&(variants[1], 1)) && used.len() == 2, "{used:?}");
     // Undo goes back step by step, to before the first copy.
     for _ in 0..5 {
         s.undo().unwrap();
