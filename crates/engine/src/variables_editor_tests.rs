@@ -347,12 +347,12 @@ fn values_of(s: &Session, collection: &str) -> Vec<(String, Option<figcraft_doc:
 fn copied_variables_paste_into_another_files_collection_as_one_undo_step() {
     let mut s = Session::new();
     ex(&mut s, "variable.createCollection", json!({"name": "Source", "modes": ["Value"]}));
-    ex(&mut s, "variable.create", json!({"collection": "Source", "name": "space/sm", "type": "number", "value": 8}));
+    ex(&mut s, "variable.create", json!({"collection": "Source", "name": "space / small", "type": "number", "value": 8}));
     ex(&mut s, "variable.create", json!({"collection": "Source", "name": "skipped", "type": "boolean", "value": true}));
     ex(&mut s, "variable.create", json!({"collection": "Source", "name": "brand", "type": "color", "value": "#0D99FF"}));
     let source = values_of(&s, "Source");
     // Two nonadjacent variables, the one between them left out.
-    let text = ex(&mut s, "variable.copy", json!({"variables": ["space/sm", "brand"]}))["text"].clone();
+    let text = ex(&mut s, "variable.copy", json!({"variables": ["space / small", "brand"]}))["text"].clone();
     ex(&mut s, "file.new", json!({"name": "Other"}));
     ex(&mut s, "variable.createCollection", json!({"name": "Target", "modes": ["Value"]}));
     ex(&mut s, "variable.create", json!({"collection": "Target", "name": "kept", "type": "string", "value": "hi"}));
@@ -366,6 +366,18 @@ fn copied_variables_paste_into_another_files_collection_as_one_undo_step() {
     assert_eq!(values_of(&s, "Target"), before, "one undo takes the whole paste away");
     s.active = 0;
     assert_eq!(values_of(&s, "Source"), source, "the originals stay");
+}
+
+#[test]
+fn paste_uses_the_first_modes_value_when_mode_names_repeat() {
+    let mut s = Session::new();
+    tokens(&mut s);
+    ex(&mut s, "variable.set", json!({"variable": "space/sm", "mode": "Dark", "value": 20}));
+    ex(&mut s, "variable.renameMode", json!({"collection": "Tokens", "mode": "Dark", "name": "Light"}));
+    let text = ex(&mut s, "variable.copy", json!({"variables": ["space/sm"]}))["text"].clone();
+    ex(&mut s, "variable.createCollection", json!({"name": "Target", "modes": ["Contrast"]}));
+    ex(&mut s, "variable.paste", json!({"collection": "Target", "variables": text}));
+    assert_eq!(values_of(&s, "Target"), values_of(&s, "Tokens")[..1]);
 }
 
 #[test]

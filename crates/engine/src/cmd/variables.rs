@@ -302,15 +302,19 @@ fn copy_variables(s: &mut Session, p: &Value) -> Result<Value> {
         let v = k.as_str().and_then(|k| vars.get(k)).ok_or_else(|| bad(cmd, format!("no variable {k}")))?;
         let coll = vars.collection_by_id(&v.collection).ok_or_else(|| bad(cmd, "variable has no collection"))?;
         // The value each mode shows: aliases and calculations read variables the paste's file may lack.
-        let values: serde_json::Map<String, Value> = coll
-            .modes
-            .iter()
-            .filter_map(|m| {
-                let shown = vars.resolve(&v.id, &std::collections::BTreeMap::from([(coll.id.clone(), m.id.clone())]))?;
-                Some((m.name.clone(), plain_value(&shown)?))
-            })
-            .collect();
-        list.push(json!({"name": v.name, "type": v.kind.id(), "description": v.description, "default": coll.modes.first().map(|m| &m.name), "values": values}));
+        let mut values = serde_json::Map::new();
+        let mut default_value = None;
+        for (i, m) in coll.modes.iter().enumerate() {
+            if let Some(value) =
+                vars.resolve(&v.id, &std::collections::BTreeMap::from([(coll.id.clone(), m.id.clone())])).and_then(|v| plain_value(&v))
+            {
+                if i == 0 {
+                    default_value = Some(value.clone());
+                }
+                values.insert(m.name.clone(), value);
+            }
+        }
+        list.push(json!({"name": v.name, "type": v.kind.id(), "description": v.description, "defaultValue": default_value, "values": values}));
     }
     Ok(json!({"text": json!({COPIED: list}).to_string()}))
 }
@@ -331,18 +335,17 @@ fn paste_variables(s: &mut Session, p: &Value) -> Result<Value> {
         .ok_or_else(|| bad(cmd, "no such collection of this file"))?;
     let mut ids = Vec::with_capacity(list.len());
     for v in &list {
-        let name = tidy_name(v.get("name").and_then(Value::as_str).unwrap_or_default());
-        if name.is_empty() {
-            return Err(bad(cmd, "a copied variable has no name"));
-        }
+        let name = v.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).ok_or_else(|| bad(cmd, "a copied variable has no name"))?;
         let vars = &s.doc()?.variables.variables;
         let taken = |n: &str| vars.iter().any(|x| x.collection == coll.id && x.name == n);
-        let name = if taken(&name) { copy_name(&name, taken).ok_or_else(|| bad(cmd, "too many copies"))? } else { name };
+        let name = if taken(name) { copy_name(name, taken).ok_or_else(|| bad(cmd, "too many copies"))? } else { name.to_owned() };
         let copied = v.get("values").and_then(Value::as_object).cloned().unwrap_or_default();
         let values: serde_json::Map<String, Value> =
             copied.iter().filter(|(k, _)| coll.modes.iter().any(|m| &m.name == *k)).map(|(k, x)| (k.clone(), x.clone())).collect();
         let mut params = json!({"collection": coll.id, "name": name, "type": v["type"], "description": v["description"], "values": values});
-        if let Some(d) = v.get("default").and_then(Value::as_str).and_then(|d| copied.get(d)) {
+        if let Some(d) =
+            v.get("defaultValue").filter(|d| !d.is_null()).or_else(|| v.get("default").and_then(Value::as_str).and_then(|d| copied.get(d)))
+        {
             params["value"] = d.clone();
         }
         ids.push(super::styles::var_create(s, &params)?["id"].clone());

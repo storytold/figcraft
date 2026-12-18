@@ -388,7 +388,14 @@ fn copy_variables(app: &mut FigApp, ids: &[&str]) {
 /// another) into the collection shown, selected; the canvas never sees those keys then.
 fn clipboard_keys(app: &mut FigApp, ctx: &Context) {
     let Some(st) = app.ui.variables.as_ref() else { return };
-    if st.rename.is_some() || egui::Popup::is_any_open(ctx) || !has_clipboard_keys(ctx) {
+    if ctx.current_pass_index() > 0 || st.rename.is_some() || egui::Popup::is_any_open(ctx) || !has_clipboard_keys(ctx) {
+        return;
+    }
+    if crate::a11y::field_focused(ctx)
+        && let Some((id, key, modifiers)) = crate::a11y::binding_pressed(ctx, &["edit.undo", "edit.redo"])
+    {
+        ctx.input_mut(|i| i.consume_key(modifiers, key));
+        crate::shortcuts::run_binding(app, id);
         return;
     }
     let chord = |e: &egui::Event, k: egui::Key| matches!(e, egui::Event::Key { key, pressed: true, modifiers, .. } if *key == k && modifiers.command);
@@ -409,16 +416,51 @@ fn clipboard_keys(app: &mut FigApp, ctx: &Context) {
     });
     let Some(text) = pasted else { return };
     ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Paste(_)) && !chord(e, egui::Key::V)));
+    paste_variables(app, &coll, &text);
+}
+
+fn paste_variables(app: &mut FigApp, coll: &str, text: &str) {
     let ids = app
         .run("variable.paste", json!({"collection": coll, "variables": text}))
         .and_then(|r| r["ids"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect::<Vec<_>>()));
     if let (Some(ids), Some(st)) = (ids, app.ui.variables.as_mut()) {
         // The pasted names may be outside the group shown or the search, which would hide them.
+        st.library = None;
+        st.collection = Some(coll.to_owned());
         st.group = None;
         st.query.clear();
         st.anchor = ids.first().cloned();
         st.selected = ids;
     }
+}
+
+/// Menu paste has no platform paste event. Pin the clipboard read to the file and row it was requested in.
+fn paste_from_menu(app: &mut FigApp, collection: String) {
+    use crate::services::Picked;
+    if app.control_synthetic {
+        return;
+    }
+    app.start_pick(
+        |services| {
+            let read = services.clipboard_read_text();
+            Box::pin(async move {
+                Some(match read.await {
+                    Ok(text) => Picked::Contents(String::new(), text.unwrap_or_default().into_bytes()),
+                    Err(()) => Picked::Unreadable(tr("Couldn't read the clipboard.").to_string()),
+                })
+            })
+        },
+        true,
+        move |app, picked| match picked {
+            Picked::Contents(_, bytes) => {
+                if let Ok(text) = std::str::from_utf8(&bytes) {
+                    paste_variables(app, &collection, text);
+                }
+            }
+            Picked::Unreadable(why) => app.toast(why),
+            _ => {}
+        },
+    );
 }
 
 /// Show the editor while it's open (call once per frame).
@@ -920,6 +962,10 @@ fn collection_row(app: &mut FigApp, ui: &mut Ui, view: &View, c: &Collection, st
             ui.close();
         }
         if view.editable() {
+            if menu_item(ui, tr("Paste"), &crate::toolbar::pretty_shortcut("Cmd+V")) {
+                paste_from_menu(app, c.id.clone());
+                ui.close();
+            }
             move_items(app, ui, "variable.moveCollection", |down| step_collection(view, c, down));
             sort_items(app, ui, "variable.sortCollections", json!({}));
         }
