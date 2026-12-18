@@ -641,6 +641,32 @@ mod tests {
     }
 
     #[test]
+    fn focused_history_keeps_siblings_crossing_in_opposite_directions() {
+        let mut s = Session::new();
+        let mut frame = json!({"x": 0, "y": 0, "width": 100, "height": 100});
+        let bottom = id(&ex(&mut s, "frame.create", frame.clone()));
+        let focused = id(&ex(&mut s, "frame.create", frame.clone()));
+        frame["name"] = json!("Top");
+        let top = id(&ex(&mut s, "frame.create", frame));
+        let base = ex(&mut s, "file.saveVersion", json!({"name": "Baseline"}));
+        ex(&mut s, "arrange.front", json!({"ids": [bottom]}));
+        ex(&mut s, "arrange.back", json!({"ids": [top]}));
+        let swapped = ex(&mut s, "file.saveVersion", json!({"name": "Swapped"}));
+
+        assert_eq!(
+            CompareView::new(focused, None).history(&s.ds().unwrap().versions),
+            [base["id"].as_str().unwrap(), swapped["id"].as_str().unwrap()]
+        );
+        assert_eq!(ex(&mut s, "version.list", json!({"layer": focused})), json!([base, swapped]));
+        let cmp = ex(&mut s, "dev.compare", json!({"id": focused, "version": base["id"]}));
+        assert_eq!(cmp["changes"][0]["id"], json!(focused));
+        let change = &cmp["changes"][0]["properties"][0];
+        assert_eq!(change["property"], "order");
+        assert_eq!(change["before"], "below Top");
+        assert_eq!(change["after"], "above Top");
+    }
+
+    #[test]
     fn inspector_opens_and_picks_the_focused_image_revisions() {
         use crate::present_tests::Ui;
         use base64::Engine as _;
