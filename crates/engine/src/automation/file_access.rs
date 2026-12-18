@@ -1707,6 +1707,11 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                         }
                         match bak {
                             Some(bak) => Some(bak),
+                            // The protected-link denial replaces the entry
+                            // without a backup copy (the old file may be
+                            // unreadable); the destination identity captured
+                            // above still guards the commit.
+                            None if unbacked_replace => None,
                             None => {
                                 let _ = parent_dir.remove_file(&tmp);
                                 drop(parent_dir);

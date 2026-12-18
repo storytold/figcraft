@@ -1199,3 +1199,75 @@ fn protected_link_denial_is_a_file_specific_denial_not_unsupported() {
     assert!(!super::protected_link_denied(&dir, &std::io::Error::new(std::io::ErrorKind::PermissionDenied, "no raw EPERM")));
     let _ = std::fs::remove_dir_all(&d);
 }
+/// The helper half of
+/// [`shared_folder_overwrite_of_an_unowned_destination_works_without_a_copy`]:
+/// runs as the unprivileged user the driver test drops to (`setpriv`).
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[test]
+#[ignore = "driver test runs it as an unprivileged user (two owners)"]
+fn overwrites_a_protected_destination_without_a_copy_helper() {
+    let file = std::env::var("FIGCRAFT_PROTECTED_FILE").expect("the driver test sets FIGCRAFT_PROTECTED_FILE");
+    let path = PathBuf::from(&file);
+    let parent = path.parent().expect("the protected file has a parent folder").to_string_lossy().into_owned();
+    let roots = Roots::new(&[], std::slice::from_ref(&parent)).expect("the folder is a write root");
+    confined(Some(&Arc::new(roots)), || {
+        super::write(&path, b"new export from the other user").expect("the protected destination is replaced without a copy");
+    });
+}
+
+/// Regression test for shared Linux folders (`fs.protected_hardlinks`): the
+/// destination belongs to another user and cannot be read, the folder is
+/// writable and not sticky. The writer must replace the entry without a
+/// backup copy (as the pre-#3559 writer did), not refuse because the copy
+/// fallback cannot read the file. Two owners need root to set up, and root
+/// itself never gets the protected-link denial (CAP_FOWNER), so the driver
+/// runs as root and drops the writing child to an unprivileged uid through
+/// `setpriv`; without root the test is skipped.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[test]
+fn shared_folder_overwrite_of_an_unowned_destination_works_without_a_copy() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let is_root =
+        std::process::Command::new("id").arg("-u").output().is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "0");
+    if !is_root {
+        eprintln!("skipped: needs root to set up two owners (protected hard links do not deny root)");
+        return;
+    }
+    let unpriv_uid: u32 = std::env::var("FIGCRAFT_TEST_UNPRIV_UID").ok().and_then(|v| v.parse().ok()).unwrap_or(65534);
+    let dir = std::env::temp_dir().join(format!("figcraft-two-owners-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("export.bin");
+    std::fs::write(&file, b"old export owned by root").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // Parent folder: owned by root, writable by everyone, not sticky, so the
+    // other user may replace entries (the base writer's allowed overwrite).
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let out = std::process::Command::new("setpriv")
+        .arg(format!("--reuid={unpriv_uid}"))
+        .arg(format!("--regid={unpriv_uid}"))
+        .arg("--clear-groups")
+        .arg(&exe)
+        .arg("--exact")
+        .arg("automation::file_access::tests::overwrites_a_protected_destination_without_a_copy_helper")
+        .arg("--ignored")
+        .arg("--nocapture")
+        .env("FIGCRAFT_PROTECTED_FILE", &file)
+        .output()
+        .expect("setpriv runs the helper test as the unprivileged user");
+    assert!(
+        out.status.success(),
+        "the unprivileged overwrite must succeed without a copy backup; stdout: {}; stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), b"new export from the other user", "the destination holds the new bytes");
+    let leftovers: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp-figcraft") || e.file_name().to_string_lossy().contains(".bak-figcraft"))
+        .collect();
+    assert!(leftovers.is_empty(), "no staging or backup left behind: {leftovers:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
