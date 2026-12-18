@@ -265,15 +265,33 @@ fn render_tile(cx: &mut Ctx, pat: &usvg::Pattern, tile: Affine) -> Option<Tile> 
     // Rounded up to a power of two, so shapes of slightly different scales share one tile.
     let k = (length_scale(tile) * 2.0).max(0.01);
     let k = 2f64.powf(k.log2().ceil()).min(MAX_TILE / rw.max(rh));
-    // The tile depends only on the pattern and the scale; the tree outlives the import, so its
-    // address names the pattern (ids repeat across embedded documents).
-    let key = (std::ptr::from_ref(pat), k.to_bits());
+    // The tile depends only on what the pattern draws, its size and the scale. Hashed per pattern
+    // object (the tree outlives the import, so its address names it), as each use of a pattern in
+    // `objectBoundingBox` units is a separate object that draws the same as another of equal bounds.
+    let content = *cx.tile_contents.entry(std::ptr::from_ref(pat)).or_insert_with(|| contents(pat));
+    let key = (content, rw.to_bits(), rh.to_bits(), k.to_bits());
     if let Some(t) = cx.tiles.get(&key) {
         return t.clone();
     }
     let t = draw_tile(cx, pat, k);
     cx.tiles.insert(key, t.clone());
     t
+}
+
+/// A hash of what `pat` draws: its layers, not where they sit on the page.
+fn contents(pat: &usvg::Pattern) -> u64 {
+    use std::fmt::Write;
+    use std::hash::Hasher;
+    struct Hashing(std::collections::hash_map::DefaultHasher);
+    impl Write for Hashing {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0.write(s.as_bytes());
+            Ok(())
+        }
+    }
+    let mut h = Hashing(std::collections::hash_map::DefaultHasher::new());
+    let _ = write!(h, "{:?}", pat.root());
+    h.0.finish()
 }
 
 /// [`render_tile`]'s drawing at scale `k`, its layers counted in the import's layer budget.

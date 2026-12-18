@@ -101,6 +101,22 @@ fn shapes_of_slightly_different_scales_share_tiles() {
 }
 
 #[test]
+fn uses_of_a_default_unit_pattern_with_equal_bounds_share_a_tile() {
+    // No `patternUnits`: the pattern is in `objectBoundingBox` units, one object per use.
+    let defs = r##"<pattern id="p" width="0.5" height="0.5"><circle cx="0.25" cy="0.25" r="0.2"/></pattern>"##;
+    let uses: String = (0..20).map(|i| format!(r#"<rect x="{}" y="0" width="10" height="10" fill="url(#p)"/>"#, i * 12)).collect();
+    let data = svg(defs, &uses);
+    let (tiles, _, notes) = walk(&data, 0);
+    assert_eq!(tiles, 1);
+    assert!(notes.is_empty(), "{notes:?}");
+    // Each shape keeps its fill.
+    assert!(fills(&data).len() >= 20);
+    // Another size is another tile.
+    let wider = format!(r#"{uses}<rect y="20" width="30" height="10" fill="url(#p)"/>"#);
+    assert_eq!(walk(&svg(defs, &wider), 0).0, 2);
+}
+
+#[test]
 fn tiles_stop_at_the_pixel_budget() {
     let data = svg(DOTS, r#"<rect width="40" height="40" fill="url(#p)"/>"#);
     assert_eq!(walk_within(&data, 0, MAX_TILE_PIXELS - 400.0).0, 1);

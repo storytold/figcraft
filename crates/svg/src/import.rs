@@ -110,8 +110,11 @@ pub(crate) struct Ctx<'a> {
     fonts: Option<text::Fonts>,
     /// Patterns being drawn into tile images (inside one another).
     pattern_depth: usize,
-    /// Tiles drawn so far, by pattern and scale (see [`paint`]'s `render_tile`).
-    tiles: HashMap<(*const usvg::Pattern, u64), Option<paint::Tile>>,
+    /// Tiles drawn so far, by what the pattern draws, its size and the scale (see [`paint`]'s `render_tile`).
+    tiles: HashMap<(u64, u64, u64, u64), Option<paint::Tile>>,
+    /// What each pattern draws, as a hash: patterns in the default `objectBoundingBox` units are one
+    /// object per use, and the uses of equal bounds draw the same.
+    tile_contents: HashMap<*const usvg::Pattern, u64>,
     /// Pixels of the tiles drawn so far, against [`MAX_TILE_PIXELS`].
     tile_pixels: f64,
     /// The document image key of each embedded image's bytes already added, so an image a
@@ -129,6 +132,7 @@ impl<'a> Ctx<'a> {
             fonts: None,
             pattern_depth: 0,
             tiles: HashMap::new(),
+            tile_contents: HashMap::new(),
             tile_pixels: 0.0,
             image_keys: HashMap::new(),
         }
