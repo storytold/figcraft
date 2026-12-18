@@ -716,13 +716,15 @@ whatever FigCraft's settings say, as above.
   animation styles: saving to one leaves them out and says so. In the app, the clip window's
   Style menu lists this file's and the enabled libraries' animation styles, each playing on a
   small sample, and picks one through the same commands.
-- **Animation export**: `run_command` `motion.export {page?, node?, format?, path?, scale?, fps?}`
+- **Animation export**: `run_command` `motion.export {page?, node?, format?, path?, scale?, fps?, loop?}`
   writes a page's Motion timeline as an animated GIF (`format` is `gif`, the default; `css` is
   below): the page's first visible top-level frame (not one in a hidden section) that holds
   animation that plays (tracks and clips switched off, and animation on hidden layers, don't
   count), or `node` (a page whose animation is in no such frame asks for `node`),
   rendered like a PNG export (fills hidden from exports left out) at every 1/fps up to the
-  duration, looping forever when the timeline loops and playing once otherwise. It returns `path`
+  duration, looping forever when `loop` is true and playing once when it is false (without it, as
+  the timeline does; the timeline's own setting stays as it is, and a `loop` that isn't true or
+  false is refused). It returns `path`
   and `bytes` (or base64 `data` without `path`), `frames`, `fps`, `width`, `height` and
   `warnings`. GIF times frames in hundredths of a second: each frame starts where its time rounds
   to and the last lasts until the timeline ends, so the GIF lasts as long as the timeline. GIF
@@ -735,8 +737,8 @@ whatever FigCraft's settings say, as above.
   page without animation, more than 1000 GIF frames, more than 256 megapixels over all frames, or
   more than 16,384 px per side is refused with the reason. In the window, an agent's GIF export,
   like a video's, is drawn on a worker, so the window stays responsive. File ▸ Export animation as
-  GIF… and the timeline's Export button ask which frame when more than one visible frame is
-  animated, and for the lower rate when the timeline is faster than 50 fps, then where to save;
+  GIF… and the timeline's Export button ask whether the GIF plays once or loops (at first as the
+  timeline does), which frame when more than one visible frame is animated, and for the lower rate when the timeline is faster than 50 fps, then where to save;
   they draw the GIF on a worker too, and in the browser make it a frame at a time before
   downloading it, so the editor keeps answering.
 - **Motion as CSS**: `motion.export {format: "css", page?, node?, path?}` writes the page's

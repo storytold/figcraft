@@ -325,30 +325,38 @@ pub fn invoke(app: &mut FigApp, id: &str) {
 }
 
 /// The Motion timeline of `page` (else the open page) of the file in front as an animated GIF.
-/// When there is something to choose first, a dialog asks for it
-/// ([`crate::dialogs::MenuInput::GifExport`]): which frame, when more than one visible frame is
-/// animated, and a lower rate, when the timeline is faster than a GIF plays. Otherwise
-/// [`export_motion_gif_at`] the animated frame at the timeline's rate.
+/// A dialog asks first ([`crate::dialogs::MenuInput::GifExport`]) whether the GIF repeats, which
+/// frame, when more than one visible frame is animated, and a lower rate, when the timeline is
+/// faster than a GIF plays.
 pub(crate) fn export_motion_gif(app: &mut FigApp, page: Option<figcraft_doc::NodeId>) {
     let Some(page) = page.or_else(|| app.session.page().ok()) else { return };
     let Ok(ds) = app.session.ds() else { return };
-    let (doc, fps) = (ds.uid, ds.doc.timelines.get(&page).copied().unwrap_or_default().sanitized().fps);
+    let timeline = ds.doc.timelines.get(&page).copied().unwrap_or_default().sanitized();
+    let (doc, fps, looping) = (ds.uid, timeline.fps, timeline.looping);
     let frames = figcraft_engine::cmd::animation::gif_frames(&ds.doc, page);
-    if frames.len() > 1 || fps > figcraft_engine::cmd::animation::MAX_GIF_FPS {
-        app.ui.menu_input = Some(crate::dialogs::MenuInput::GifExport { doc, page, fps, frames, node: None });
+    if frames.is_empty() {
+        // Nothing to choose: the command says why it can't export.
+        export_motion_gif_at(app, doc, page, None, None, looping);
         return;
     }
-    // No frame or one: the command exports that one, or says why it can't.
-    export_motion_gif_at(app, doc, page, None, None);
+    app.ui.menu_input = Some(crate::dialogs::MenuInput::GifExport { doc, page, fps, frames, node: None, looping });
 }
 
 /// `page`'s Motion timeline in the file `doc` (a document uid) as an animated GIF of `node` (else
-/// the page's first animated frame) at `fps` (else the timeline's rate): through a save dialog,
+/// the page's first animated frame) at `fps` (else the timeline's rate), repeating forever when
+/// `looping` and playing once otherwise: through a save dialog,
 /// drawn and encoded off the UI thread as a video is, or as a browser download made a step a frame
 /// ([`poll_gif_export`]). The file and page are fixed when the export starts, so they are the ones
 /// exported whichever is open when the dialog answers; a file closed meanwhile exports nothing.
-pub(crate) fn export_motion_gif_at(app: &mut FigApp, doc: u64, page: figcraft_doc::NodeId, node: Option<figcraft_doc::NodeId>, fps: Option<u32>) {
-    let mut params = json!({"format": "gif", "page": page.0});
+pub(crate) fn export_motion_gif_at(
+    app: &mut FigApp,
+    doc: u64,
+    page: figcraft_doc::NodeId,
+    node: Option<figcraft_doc::NodeId>,
+    fps: Option<u32>,
+    looping: bool,
+) {
+    let mut params = json!({"format": "gif", "page": page.0, "loop": looping});
     if let Some(node) = node {
         params["node"] = json!(node.0);
     }
