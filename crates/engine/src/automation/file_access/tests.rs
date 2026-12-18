@@ -1584,7 +1584,8 @@ fn a_parent_moved_before_creating_a_folder_keeps_the_moved_folder_untouched() {
         assert!(e.to_string().contains("changed while it was being created"), "{e}");
     });
     assert!(moved.is_dir(), "the moved folder is still there");
-    let leftovers: Vec<_> = std::fs::read_dir(&moved).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    let mut leftovers: Vec<_> = std::fs::read_dir(&moved).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    leftovers.sort();
     assert_eq!(leftovers, vec!["in.txt".to_string(), "sub".to_string()], "the moved folder holds only what it held before: {leftovers:?}");
 }
 

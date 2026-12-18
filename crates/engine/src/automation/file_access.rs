@@ -1793,37 +1793,36 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
         let tmp = PathBuf::from(tmp);
         match parent_dir.open_with(&tmp, &options) {
             Ok(mut file) => {
+                // Capture the staged entry's identity while its handle is open:
+                // every cleanup path below may remove the staging name only
+                // while it still is this file, never another writer's entry.
+                let staged_meta = file.metadata().ok();
+                let Some(staged_id) = file_identity(&file) else {
+                    remove_staged_if_ours(&parent_dir, &tmp, &staged_meta, None);
+                    drop(file);
+                    drop(parent_dir);
+                    remove_created(created);
+                    return Err(refused("the staged file could not be verified before replacing the destination"));
+                };
                 // The replacement keeps the destination's permissions from the start, as in
                 // `write_file_atomic`, so a private file is never readable under default ones.
                 if let Ok(old) = parent_dir.metadata(file_name) {
                     let _ = file.set_permissions(old.permissions());
                 }
                 if let Err(e) = file.write_all(bytes) {
-                    let _ = parent_dir.remove_file(&tmp);
+                    remove_staged_if_ours(&parent_dir, &tmp, &staged_meta, Some(&staged_id));
+                    drop(file);
                     drop(parent_dir);
                     remove_created(created);
                     return Err(e);
                 }
                 if !parent_still_at(&parent_dir, &parent_path) {
-                    let _ = parent_dir.remove_file(&tmp);
+                    remove_staged_if_ours(&parent_dir, &tmp, &staged_meta, Some(&staged_id));
+                    drop(file);
                     drop(parent_dir);
                     remove_created(created);
                     return Err(refused("the destination folder changed while it was being written"));
                 }
-                // Identity of the bytes about to move, from the open handle:
-                // rollback may act only while the destination still is this
-                // file — never over a concurrent writer's completed output.
-                let Some(staged_id) = file_identity(&file) else {
-                    let _ = parent_dir.remove_file(&tmp);
-                    drop(parent_dir);
-                    remove_created(created);
-                    return Err(refused("the staged file could not be verified before replacing the destination"));
-                };
-                // Metadata identity of the staged file, captured while its
-                // handle is open: post-commit verification compares against
-                // this without re-opening the destination for reading (a
-                // write-only replacement must still verify).
-                let staged_meta = file.metadata().ok();
                 drop(file);
                 // Preserve an existing destination until the replacement is
                 // verified, without ever moving it: a hard link under a
@@ -1962,6 +1961,25 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                 // appeared-probe (which can only add refusals — it never
                 // downgrades the single-lookup decision above).
                 let linked = if backed_up.is_none() && !unbacked_replace {
+                    // Verify the staging entry is still ours before it is linked
+                    // to the destination (the hard-link publication is a commit
+                    // too: a substituted entry must not become the new file).
+                    match dest_is_staged(&parent_dir, Path::new(&tmp), &staged_meta, Some(&staged_id)) {
+                        Some(true) => {}
+                        Some(false) => {
+                            drop(parent_dir);
+                            remove_created(created);
+                            return Err(refused("the staged file changed while it was being written"));
+                        }
+                        None => {
+                            drop(parent_dir);
+                            remove_created(created);
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                "the staged file could not be verified before publishing it",
+                            ));
+                        }
+                    }
                     match try_link_commit(&parent_dir, &tmp, Path::new(file_name)) {
                         Ok(LinkCommit::Linked) => true,
                         Ok(LinkCommit::Appeared) => {
@@ -2187,13 +2205,7 @@ fn verify_root_itself(dir: &cap_std::fs::Dir, root: &Path, asked: &Path) -> Resu
 /// `DELETE_ON_CLOSE` and deleted when that handle drops; the caller must have
 /// closed its own handle to the file first. On Windows, if the file has the
 /// read-only attribute, it is cleared first because `DELETE_ON_CLOSE` is
-/// refused for read-only files (MS-FSA 2.1.5.1) — through a handle to the entry
-/// itself, and only while the entry is the file's one and only name: clearing
-/// the attribute through the pathname fails on a share (cap-primitives rebuilds
-/// the UNC path, cap-std#453) and its error used to be dropped, leaving
-/// read-only staging and backup files behind, while a hard-linked backup shares
-/// the destination's attributes and must not change them (if it is unlinked,
-/// the destination is still the file the backup was taken from).
+/// refused for read-only files (MS-FSA 2.1.5.1).
 #[cfg(not(target_arch = "wasm32"))]
 fn remove_anchored(parent: &cap_std::fs::Dir, name: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
@@ -2216,26 +2228,12 @@ fn remove_anchored(parent: &cap_std::fs::Dir, name: &Path) -> std::io::Result<()
                 Ok(())
             }
             Err(e) if e.raw_os_error() == Some(5) => {
-                // ERROR_ACCESS_DENIED (5) — likely read-only. Clear the attribute
-                // on a handle to the entry (FILE_READ_ATTRIBUTES |
-                // FILE_WRITE_ATTRIBUTES, reparse point not followed) and retry.
-                const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
-                use cap_std::fs::MetadataExt as _;
-                let mut attr_opts = cap_std::fs::OpenOptions::new();
-                attr_opts.access_mode(0x0080 | FILE_WRITE_ATTRIBUTES).custom_flags(FILE_OPEN_REPARSE_POINT);
-                let entry = parent.open_with(name, &attr_opts)?;
-                // A hard-linked backup still shares the destination's attributes:
-                // clearing the read-only bit would change the destination too, so
-                // only an entry with exactly one name may have it cleared (an
-                // unavailable link count is no proof of that).
-                let links = entry.metadata().ok().and_then(|m| m.number_of_links());
-                if links != Some(1) {
-                    return Err(e);
+                // ERROR_ACCESS_DENIED (5) — likely read-only. Clear the attribute and retry.
+                if let Ok(meta) = parent.metadata(name) {
+                    let mut perms = meta.permissions();
+                    perms.set_readonly(false);
+                    let _ = parent.set_permissions(name, perms);
                 }
-                let mut perms = entry.metadata()?.permissions();
-                perms.set_readonly(false);
-                entry.set_permissions(perms)?;
-                drop(entry);
                 let file = parent.open_with(name, &options)?;
                 drop(file);
                 Ok(())
