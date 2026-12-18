@@ -140,18 +140,35 @@ pub(super) fn element(text: &str, name: &str) -> Option<String> {
     None
 }
 
-/// Each `<name>...</name>` block, by local name, outermost only.
+/// Each `<name>...</name>` block, by local name (any namespace prefix, attributes or none),
+/// outermost only.
 fn blocks<'a>(text: &'a str, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
-    let open = format!("<{name}>");
-    let close = format!("</{name}>");
     let mut rest = text;
     std::iter::from_fn(move || {
-        let start = rest.find(&open)? + open.len();
-        let len = rest[start..].find(&close)?;
+        let (_, start) = tag(rest, name, false)?;
+        let (len, end) = tag(&rest[start..], name, true)?;
         let block = &rest[start..start + len];
-        rest = &rest[start + len + close.len()..];
+        rest = &rest[start + end..];
         Some(block)
     })
+}
+
+/// The next opening tag called `name` (any namespace prefix), or the next closing one: where it
+/// starts and where the text after it starts. `<` and `>` are ASCII, so both are char boundaries.
+fn tag(text: &str, name: &str, closing: bool) -> Option<(usize, usize)> {
+    let mut at = 0;
+    while let Some(start) = text[at..].find('<').map(|i| at + i) {
+        let end = start + text[start..].find('>')?;
+        let inner = &text[start + 1..end];
+        let (closes, inner) = inner.strip_prefix('/').map_or((false, inner), |rest| (true, rest));
+        let tag_name = inner.split_whitespace().next().unwrap_or("");
+        let local = tag_name.rsplit(':').next().unwrap_or(tag_name);
+        if closes == closing && local == name && !inner.ends_with('/') {
+            return Some((start, end + 1));
+        }
+        at = end + 1;
+    }
+    None
 }
 
 fn decode(text: &str) -> String {
@@ -190,6 +207,20 @@ mod tests {
         let evil = DESCRIPTION.replace("WANIPConnection:1</serviceType>", "WANIPConnection:1\"><x>\r\n</serviceType>");
         let (service, _) = wan_service(&evil).unwrap_or_default();
         assert!(service.contains("WANPPPConnection"), "the odd one is skipped");
+    }
+
+    /// A router may write its description with a namespace prefix on every element, or put
+    /// attributes on `<service>`: the service is the same one.
+    #[test]
+    fn finds_the_service_behind_a_namespace_prefix() {
+        let plain = wan_service(DESCRIPTION);
+        let prefixed = DESCRIPTION.replace("</", "</d:").replace("<s", "<d:s").replace("<c", "<d:c");
+        assert!(prefixed.contains("<d:service>") && prefixed.contains("</d:service>"));
+        assert_eq!(wan_service(&prefixed), plain);
+        assert_eq!(wan_service(&DESCRIPTION.replace("<service>", "<service id=\"a\">")), plain);
+        // Elements that only start with the name are not it, and an unclosed block ends the list.
+        assert_eq!(wan_service("<serviceList><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType></serviceList>"), None);
+        assert_eq!(wan_service(&DESCRIPTION.replace("</service>", "")), None);
     }
 
     #[test]
