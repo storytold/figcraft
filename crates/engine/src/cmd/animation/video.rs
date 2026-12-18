@@ -7,13 +7,13 @@
 use super::LaidOutText;
 use super::smil::{export_setting, exported};
 use crate::cmd::file::{backdrop_layers, drawn_layers, export_area};
-use crate::params::{num, string};
+use crate::params::{boolean, num, opt_id, string};
 use crate::{EngineError, Result, Session, bad};
 use figcraft_doc::anim::motion::{self, TimelineSettings};
 use figcraft_doc::{Document, ExportSetting, ExportSize, NodeId};
 use figcraft_format::audio::Voice;
 use figcraft_format::video::{CodecId, MAX_SIDE, Mp4Encoder, Soundtrack, WebmWriter};
-use figcraft_geom::Rect;
+use figcraft_geom::{Affine, Rect};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -54,6 +54,9 @@ pub struct Job {
     webm: bool,
     setting: ExportSetting,
     scale: Option<f64>,
+    fps: Option<u32>,
+    /// `nodeBox`: the layer whose box as designed every frame shows, instead of the area they all cover.
+    fixed: Option<NodeId>,
     path: Option<PathBuf>,
 }
 
@@ -64,11 +67,20 @@ impl Job {
         crate::board::refuse_on_board(s, CMD)?;
         let (page, ids) = exported(s, p)?;
         let webm = string(p, "format").is_some_and(|f| f.trim().eq_ignore_ascii_case("webm"));
-        // A WebM reads file.export's PNG options, and as there `size` (parsed into them) wins over `scale`.
-        let (setting, sized) =
-            if webm { (export_setting(p, "png")?, p.get("size").is_some_and(|v| !v.is_null())) } else { (ExportSetting::default(), false) };
+        // Both read file.export's PNG options (`contentsOnly`, `includeBoundingBox`); in a WebM, as
+        // there, `size` (parsed into them) wins over `scale`.
+        let setting = export_setting(p, "png")?;
+        let sized = webm && p.get("size").is_some_and(|v| !v.is_null());
         let scale = (!sized).then(|| num(p, "scale").unwrap_or(1.0));
-        Ok(Job { doc: Arc::clone(&s.ds()?.doc), page, ids, webm, setting, scale, path: string(p, "path").map(PathBuf::from) })
+        let fps = super::export_fps(CMD, p, TimelineSettings::MAX_FPS)?;
+        let doc = Arc::clone(&s.ds()?.doc);
+        // A layer named itself, not a page standing for its layers.
+        let fixed = match (boolean(p, "nodeBox").unwrap_or(false), opt_id(CMD, p, "node")?) {
+            (false, _) => None,
+            (true, Some(n)) if doc.node(n).is_some_and(|n| !n.is_page()) => Some(n),
+            (true, _) => return Err(bad(CMD, "`nodeBox` needs a `node` that is a layer, not a page")),
+        };
+        Ok(Job { doc, page, ids, webm, setting, scale, fps, fixed, path: string(p, "path").map(PathBuf::from) })
     }
 
     /// The job, writing its video to `path`.
@@ -81,11 +93,9 @@ impl Job {
     /// all) after each frame.
     pub fn run(self, progress: &dyn Fn(u32, u32)) -> Result<Value> {
         let (doc, page, ids) = (&self.doc, self.page, &self.ids);
-        let v = if self.webm {
-            webm(doc, page, ids, self.setting, self.scale, progress)?
-        } else {
-            mp4(doc, page, ids, self.scale.unwrap_or(1.0), progress)?
-        };
+        // A scale always, but in a WebM given a `size`.
+        let frames = Frames::new(doc, page, ids, self.setting, self.scale, self.fps, self.fixed)?;
+        let v = if self.webm { webm(frames, progress)? } else { mp4(frames, progress)? };
         let mut r = json!({"format": if self.webm { "webm" } else { "mp4" }, "frames": v.frames, "fps": v.fps, "width": v.width, "height": v.height});
         if self.webm {
             r["warnings"] = json!(v.warnings);
@@ -121,11 +131,10 @@ fn deliver(path: Option<PathBuf>, bytes: &[u8], mut r: Value) -> Result<Value> {
     Ok(r)
 }
 
-/// `ids` (on `page`: its top-level layers, or one layer) as an MP4 of the page's timeline at
-/// `scale`; refused with the reason when nothing they show is animated or past the budgets.
-/// `progress` hears (frames drawn, frames in all) after each frame.
-pub fn mp4(doc: &Document, page: NodeId, ids: &[NodeId], scale: f64, progress: &dyn Fn(u32, u32)) -> Result<Video> {
-    let frames = Frames::new(doc, page, ids, ExportSetting::default(), Some(scale))?;
+/// `frames` (see [`Frames::new`]) as an H.264 MP4 with the page's sound as AAC. `progress` hears
+/// (frames drawn, frames in all) after each frame.
+pub fn mp4(frames: Frames, progress: &dyn Fn(u32, u32)) -> Result<Video> {
+    let (doc, page) = (frames.doc, frames.page);
     let timeline = frames.timeline;
     let (sound, warnings) = soundtrack(doc, page, timeline.duration_ms, CodecId::Aac)?;
     let mut video = Mp4Encoder::with_sound(frames.width, frames.height, timeline.fps, sound).map_err(EngineError::Other)?;
@@ -138,15 +147,16 @@ pub fn mp4(doc: &Document, page: NodeId, ids: &[NodeId], scale: f64, progress: &
     Ok(Video { bytes, frames: frames.count, fps: timeline.fps, duration_ms: timeline.duration_ms, width, height, warnings })
 }
 
-/// `ids` (on `page`) drawn with `setting` as a VP9 WebM of the page's timeline at `scale`, else at
-/// the setting's size of the area the frames cover, with the page's sound as Opus; refused as
-/// [`mp4`] is. `progress` hears (frames drawn, frames in all) after each frame.
-pub fn webm(doc: &Document, page: NodeId, ids: &[NodeId], setting: ExportSetting, scale: Option<f64>, progress: &dyn Fn(u32, u32)) -> Result<Video> {
-    let frames = Frames::new(doc, page, ids, setting, scale)?;
+/// `frames` (see [`Frames::new`]) as a VP9 WebM with the page's sound as Opus. `progress` hears
+/// (frames drawn, frames in all) after each frame.
+pub fn webm(frames: Frames, progress: &dyn Fn(u32, u32)) -> Result<Video> {
+    let (doc, page) = (frames.doc, frames.page);
     let timeline = frames.timeline;
     let (sound, warnings) = soundtrack(doc, page, timeline.duration_ms, CodecId::Opus)?;
     let encode_err = |e: String| EngineError::Other(format!("WebM export failed: {e}"));
-    let mut out = WebmWriter::with_sound(frames.width, frames.height, timeline.fps, sound).map_err(encode_err)?;
+    // The last frame ends with the timeline, sound or not: at a rate it isn't whole frames at, cut short.
+    let mut out =
+        WebmWriter::for_timeline(frames.width, frames.height, timeline.fps, sound, Some(u64::from(timeline.duration_ms))).map_err(encode_err)?;
     for i in 0..frames.count {
         out.push(&frames.render(i)?).map_err(encode_err)?;
         progress(i + 1, frames.count);
@@ -187,8 +197,8 @@ fn soundtrack(doc: &Document, page: NodeId, duration_ms: u32, codec: CodecId) ->
     Ok((sound, warnings))
 }
 
-/// The frames of a video export: `ids` through the page's timeline, one per frame of its rate,
-/// all over one area.
+/// The frames of a video export: `ids` through the page's timeline, one per frame of the video's
+/// rate, all over one area.
 pub struct Frames<'a> {
     doc: &'a Document,
     page: NodeId,
@@ -196,6 +206,9 @@ pub struct Frames<'a> {
     setting: ExportSetting,
     area: Rect,
     scale: f64,
+    /// With a fixed layer, what takes the page into its design space.
+    design: Option<Affine>,
+    /// The page's timeline at the video's rate: its own, or the one the export chose.
     pub timeline: TimelineSettings,
     /// How many, and their size in pixels.
     pub count: u32,
@@ -205,9 +218,20 @@ pub struct Frames<'a> {
 
 impl<'a> Frames<'a> {
     /// `ids` (on `page`: its top-level layers, or one layer) drawn with `setting` at `scale`, else
-    /// at the setting's size of the area all frames cover; refused with the reason when nothing
-    /// they show is animated or past the budgets.
-    pub fn new(doc: &'a Document, page: NodeId, ids: &'a [NodeId], setting: ExportSetting, scale: Option<f64>) -> Result<Self> {
+    /// at the setting's size of the area all frames cover, `fps` frames a second (else the
+    /// timeline's rate). With a `fixed` layer, the area is that layer's own box as designed, its
+    /// width and height upright whatever its rotation: every frame is drawn in that layer's design
+    /// space, so the timeline still moves, turns and scales it there, and what leaves the box is
+    /// cut off. Refused with the reason when nothing they show is animated or past the budgets.
+    pub fn new(
+        doc: &'a Document,
+        page: NodeId,
+        ids: &'a [NodeId],
+        setting: ExportSetting,
+        scale: Option<f64>,
+        fps: Option<u32>,
+        fixed: Option<NodeId>,
+    ) -> Result<Self> {
         if let Some(scale) = scale
             && !(scale.is_finite() && scale > 0.0 && scale <= ExportSize::MAX_SCALE)
         {
@@ -222,7 +246,9 @@ impl<'a> Frames<'a> {
             };
             return Err(bad(CMD, format!("{what}: add keyframes or an animation clip on the timeline first")));
         }
-        let timeline = doc.timelines.get(&page).copied().unwrap_or_default();
+        let mut timeline = doc.timelines.get(&page).copied().unwrap_or_default();
+        // A rate chosen for the video samples the same timeline more or less often; the document keeps its own.
+        timeline.fps = fps.unwrap_or(timeline.fps);
         let count = timeline.frame_count();
         if count > MAX_FRAMES {
             return Err(bad(
@@ -233,11 +259,19 @@ impl<'a> Frames<'a> {
                 ),
             ));
         }
-        let mut frames = Frames { doc, page, ids, setting, area: Rect::ZERO, scale: 1.0, timeline, count, width: 0, height: 0 };
-        // The area grows frame by frame; at a scale given, past a budget it is refused there, before
-        // the frames left.
-        let mut area: Option<Rect> = None;
-        for i in 0..count {
+        let mut frames = Frames { doc, page, ids, setting, area: Rect::ZERO, scale: 1.0, design: None, timeline, count, width: 0, height: 0 };
+        // A fixed layer's box as designed, in its own space, before the timeline changes it.
+        let mut area = None;
+        if let Some(n) = fixed {
+            let world = doc.world_transform(n);
+            let node = doc.node(n).filter(|_| world.determinant().abs() > 1e-12);
+            let node = node.ok_or_else(|| bad(CMD, format!("layer {} has no box to export", n.0)))?;
+            (area, frames.design) = (Some(node.local_rect()), Some(world.inverse()));
+        }
+        // Otherwise the area grows frame by frame; at a scale given, past a budget it is refused
+        // there, before the frames left.
+        let measured = if fixed.is_some() { 0 } else { count };
+        for i in 0..measured {
             if let Some(a) = export_area(&frames.at(i), ids, &frames.setting) {
                 let grown = area.map_or(a, |b| b.union(a));
                 if let Some(scale) = scale {
@@ -253,9 +287,18 @@ impl<'a> Frames<'a> {
         Ok(frames)
     }
 
-    /// The page as the timeline has it at frame `i`.
+    /// The page as the timeline has it at frame `i`; with a fixed layer, in that layer's design space.
     fn at(&self, i: u32) -> Document {
-        motion::evaluate_measured(self.doc, self.page, f64::from(self.timeline.frame_time_ms(i)), &LaidOutText)
+        let mut frame = motion::evaluate_measured(self.doc, self.page, f64::from(self.timeline.frame_time_ms(i)), &LaidOutText);
+        if let Some(design) = self.design {
+            // The page's top-level layers sit in page space: moving them all moves everything.
+            for id in frame.node(self.page).map(|p| p.children.clone()).unwrap_or_default() {
+                if let Some(n) = frame.node_mut(id) {
+                    n.transform = design * n.transform;
+                }
+            }
+        }
+        frame
     }
 
     /// Frame `i`, drawn as a raster export draws it, as straight sRGB RGBA.

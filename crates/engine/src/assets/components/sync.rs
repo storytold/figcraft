@@ -501,6 +501,10 @@ fn fresh_root(
     fresh.constrain_proportions = root.constrain_proportions;
     // How the instance combines in a boolean group it sits in is its own.
     fresh.bool_op = root.bool_op;
+    // A board's library sticker is an instance: who placed it and what it sticks to are its own.
+    if matches!(root.board, Some(figcraft_doc::BoardItem::Sticker { .. })) {
+        fresh.board = root.board.clone();
+    }
     // A swapped nested instance keeps the name its layer was given in the outer main.
     let renamed = nested_copy
         && root.source.and_then(|s| doc.node(s)).is_some_and(|s| match &s.kind {

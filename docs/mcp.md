@@ -630,7 +630,7 @@ whatever FigCraft's settings say, as above.
   `start`/`end` raises or lowers only those chars; it wins over the layer's `sups` / `subs`
   features, which move onto the chars the first time a position is set.
 - **Icon libraries** (desktop): `icons.libraries` lists the openly licensed icon sets FigCraft
-  can download (Phosphor Icons and Bootstrap Icons, both MIT), whether each is downloaded, and
+  can download (Phosphor Icons, Bootstrap Icons and Hugeicons Free, all MIT), whether each is downloaded, and
   whether downloading them is allowed (`{allowed, libraries: [{id, name, licence, variants,
   installed, state?}]}`). `icons.download {library}` downloads one in the background: a pinned npm
   archive, checked against its size and sha256, unpacked into FigCraft's icons folder. Like
@@ -640,7 +640,11 @@ whatever FigCraft's settings say, as above.
   and `icons.insert {library, name, variant?, size?, color?, x?, y?}` places one as a frame of
   vector layers centred on the point (default: the middle of the view), `size` px wide (default
   24) and drawn in `color` (default black), and selects it (`{id}`). Variants: Phosphor
-  `regular`, `thin`, `light`, `bold`, `fill`, `duotone`; Bootstrap `regular`, `fill`.
+  `regular`, `thin`, `light`, `bold`, `fill`, `duotone`; Bootstrap `regular`, `fill`; Hugeicons Free
+  `regular` (Stroke Rounded). For example, after `icons.download {"library":"hugeicons"}` finishes,
+  `icons.search {"library":"hugeicons","query":"home"}` lists matching names and
+  `icons.insert {"library":"hugeicons","name":"home-01"}` places one. FigCraft reads the SVG
+  shapes from the free package without running its code and stores its MIT licence beside the icons.
   `icons.sketch {strokes, query?, library?, variant?, limit?}` finds icons by drawing: `strokes` is
   a list of strokes, each a list of points `[x, y]` or `{x, y}` (any units, y down, at most 20000
   points), and the answer is the icons ranked by how like the drawing their shape is
@@ -751,20 +755,21 @@ whatever FigCraft's settings say, as above.
   stroke tracks are left out, each named in `warnings`; when nothing else is animated, `layers` is
   0 and nothing is written. Without `path` the CSS comes back as `text`.
 - **Motion as WebM video**: `motion.export {format: "webm", page?, node?, scale? | size?,
-  contentsOnly?, includeBoundingBox?, path?}` (or the `export` tool with `format: "webm"` or a
+  contentsOnly?, includeBoundingBox?, fps?, path?}` (or the `export` tool with `format: "webm"` or a
   `path` ending in `.webm`, or Motion timeline as WebM video in File ▸ Export…) draws the same
   frames as the MP4 (see Motion as video below), refused for the same reasons, and writes them as
-  a VP9 video in a WebM file, BT.709, each frame lasting 1/fps so the file's duration counts the
-  last one. The page's audio tracks are mixed in as the MP4's are, as Opus (48 kHz stereo); a
-  track left out is named in `warnings`. With sound, the last frame ends with the timeline (cut
-  short when the timeline ends between frames), so picture and sound end together.
+  a VP9 video in a WebM file, BT.709, each frame lasting 1/fps and the last ending with the
+  timeline (cut short when the timeline ends between frames), so the file lasts as long as the
+  timeline. The page's audio tracks are mixed in as the MP4's are, as Opus (48 kHz stereo); a
+  track left out is named in `warnings`. Picture and sound end together.
   A frame is drawn as a PNG export with `contentsOnly` and `includeBoundingBox` draws it, at
   `scale` (default 1), or at `size` (`2x`, `512w`, `512h`, taken over `scale` as `file.export`
   takes it, the width or height being the whole video's). Returns
   `{format, frames, fps, width, height, warnings}` (the size encoded: an odd side is one pixel
   larger than the render, its edge repeated), with `path` and `bytes`, or the file as base64
   `data` without `path`. As the MP4 does, in the desktop window it runs on a background thread
-  (the dialog's export with its toast counting the frames drawn, then what was left out).
+  (the dialog's export, after asking the frame rate, with its toast counting the frames drawn,
+  then what was left out).
 - **Motion as JSON**: `motion.export {format: "json", page?, node?, path?}` writes the page's
   timeline (or one layer's) as a JSON file for developers to rebuild the animation in code. In the
   app, File ▸ Export… lists it as Motion timeline as JSON when the page has an animation. It
@@ -822,12 +827,21 @@ whatever FigCraft's settings say, as above.
     in px, Scale and Size multiply (a factor per axis), Rotation adds degrees and Opacity
     multiplies the opacity (`from` and `to` are numbers for those two). `mode` (`in`, `out`,
     `custom`) says how the clip was set up: in ends at the layer as it is, out starts there.
-- **Motion as video**: `motion.export {format: "mp4", page?, node?, path?, scale?}` renders the
-  page's timeline as an H.264 MP4: one frame per frame of the timeline at its frame rate, for its
-  duration (a looping timeline plays once), every track and clip evaluated at that frame's time.
+- **Motion as video**: `motion.export {format: "mp4", page?, node?, path?, scale?, fps?, contentsOnly?, includeBoundingBox?, nodeBox?}` renders the
+  page's timeline as an H.264 MP4: one frame every 1/fps for its duration (a looping timeline
+  plays once), every track and clip evaluated at that frame's time. `fps` (a whole number from 1
+  to 240) picks the video's frame rate, else it is the timeline's; the document's timeline keeps
+  its own, so a 2-second timeline at 30 fps exported at 15 fps is 30 frames over the same 2
+  seconds.
   Each frame is drawn as a PNG export at `scale` (default 1, up to 64) draws the page's top-level
   layers, or `node`, in sRGB over white (a video has no transparency), over one area that holds
-  every frame, so a layer that moves stays in the picture. The page's audio tracks (`motion.audio`)
+  every frame, so a layer that moves stays in the picture (with `includeBoundingBox`, the area its
+  own box covers over the timeline). With `nodeBox` (and `node` a layer, not a page; in a WebM
+  too) the area is instead `node`'s own box as designed, upright at its width and height however
+  it is turned on the canvas, and held still: every frame is drawn in that layer's design space,
+  so the timeline moves, turns and scales it there, and what goes past the box, the layer itself
+  included, is cut off. The
+  page's audio tracks (`motion.audio`)
   are mixed into the video as AAC (48 kHz stereo) the way the preview plays them: each track's kept
   part (`trimIn` to `trimOut`) from its `start`, at its `volume`, over the timeline's duration and
   cut at its end. Each file is decoded as the timeline reaches its track, so any number of tracks
@@ -835,12 +849,18 @@ whatever FigCraft's settings say, as above.
   stops being readable partway, or ends before its trim does, stops there, and one whose trim starts past its file's end is
   silent; each is named in `warnings`. A page without audio has no sound track. It
   answers `{format, frames, fps, duration (ms), width, height}` (and `warnings` when a track was
-  left out or cut) with `path` and `bytes`, or base64 `data` without `path`. Refused with the reason, before anything is drawn: when nothing there is
+  left out or cut) with `path` and `bytes`, or base64 `data` without `path`. Refused with the reason, before anything is drawn: when `fps` isn't a whole number from 1 to 240, when nothing there is
   animated, past 3600 frames, past 2 billion pixels over all frames, with a side past 8192 pixels,
   and in the browser version, which has no video encoder. In the desktop window the export runs
   on a background thread, so the window stays responsive and the call answers when the file is
-  done. File ▸ Export animation as MP4… exports
-  the current page the same way on a background thread, its toast counting the frames drawn, and `figcraft-cli export --format mp4` does too (`docs/cli.md`).
+  done. File ▸ Export animation as MP4… first asks the frame rate (the timeline's to start with),
+  then exports the current page the same way on a background thread, its toast counting the frames drawn, and `figcraft-cli export --format mp4` does too (`docs/cli.md`).
+  With one animated top-level frame selected, File ▸ Export… also offers Selected frame as MP4
+  video and Selected frame as WebM video, which ask the frame rate the same way: that frame alone
+  (`node`) at its designed size (`nodeBox`), at 1×, saved under the frame's name (characters a
+  file name can't hold, such as `/`, become `_`). Both video codecs need even sides, so an odd
+  width or height is encoded one pixel larger, its edge repeated: a 321 × 180 frame gives a
+  322 × 180 video.
 - **Variables**: `variable.bind` refuses a variable of a type the field doesn't take (a colour on
   `width`); scopes only filter pickers. `variable.delete` / `variable.deleteCollection` unbind the
   layers using them (they keep their last value) and give aliases to them their values. An
@@ -1319,6 +1339,27 @@ one undo step and returns the ids it made:
   sticks to what it lands on; it resizes, its picture with it, and turns like any layer. One undo
   step. `tool.stamp {sticker}` makes clicks place that sticker; `tool.stamp {stamp}` goes back to
   stamps.
+- Library stickers: a library file marks what it offers as stickers with
+  `library.setStickers {library?, pages?, stickers?}` → `{library, pages}` (one undo step):
+  `library: true` makes it a sticker library, every published component a sticker; `pages` (page
+  ids) are marked, or unmarked with `stickers: false`, and their published components are
+  stickers. The marks are saved with the file and published with the library (republish after a
+  change). In the app, a page's menu in the Pages list has "Offer as board stickers", and the
+  publish form "Offer every component as a board sticker". `board.stickers {query?, recents?}`
+  lists the built-in stickers, then each library's as `{component, name, library, libraryName}`;
+  `query` keeps those whose name holds it (any case), and `recents: true` lists the stickers placed
+  last instead (newest first, at most eight, kept with the preferences; a library sticker only
+  while its library is enabled). `board.sticker {component, library?, x?, y?}` →
+  `{id, name, component, library}` places one: the component is copied in and an instance of it,
+  at its own size, centred there, sticks to the object under it and moves with it as a built-in
+  sticker does. It counts as one insertion in the library's usage, and is one undo step.
+  `component` is the id or name from `board.stickers`; `library` (id, name or path) is needed only
+  when two enabled libraries have it. `tool.stamp {component, library?}` makes clicks place it.
+  In the Stamp flyout a sticker is picked with a click; one in the Recents row or a library's group
+  can also be dragged onto the board and is placed where it is let go (the six built-in cells below
+  them take clicks only). Only team libraries you added or checked (`library.check`) are asked
+  for their stickers; another is listed once it has been fetched. A recent library sticker's menu has "Show in its library", which scrolls to its
+  library's group.
 - `board.tape {x1, y1, x2, y2, pattern?: stripes|dots|grid|plain|image, path? | data?, color?}` →
   `{id}`: a see-through strip of washi tape 32 wide with torn ends, from the first point to the
   second at any angle (1 to 10000 apart); `board.setColor` recolours it. With `pattern: image`, a
@@ -1382,7 +1423,7 @@ one undo step and returns the ids it made:
   with it, and each column keeps at least 40), or which row `resizeRow` makes at least `size` tall (the line under it included; it still grows with its text, and keeps at least 41); `id` may be the table or any layer in it. `board.setColor {ids, color}` colours a cell through its text id from `cells`, or every cell through the table's id.
 - Tools for `pointer`: `tool.sticky {color?}`, `tool.shape {shape?}`, `tool.connector {style?: straight|elbow|curved}`
   (drag from one object to another), `tool.marker {color?}`, `tool.highlighter {color?}`,
-  `tool.pens {save?, tool?, use?, remove?}` (up to three saved Marker or Highlighter inks, kept with the preferences: `save: true` keeps the ink in hand in the next free slot, `save: 1`–`3` into that slot (one in use, which it replaces, or the next free one; the ink another pen keeps is refused), `tool` naming whose ink; `use: n` takes up that pen's tool and ink; `remove: n`; returns `{pens: [{slot, tool, color, weight}], active?}`), `tool.inkLasso` (draw a loop around marker and highlighter strokes to select them, Shift adding to the selection; the Move tool then takes over), `tool.eraser {mode?, size?}` (drag over strokes: `mode: stroke`, the default, takes each stroke it touches whole; `mode: point` cuts only the part under it, `size` small, medium or large; the mode and size stay for the session; returns `{tool, mode, size}`), `tool.stamp {stamp? | sticker?}`, `tool.mindMap` (a click places a mind map, the first node's text starting
+  `tool.pens {save?, tool?, use?, remove?}` (up to three saved Marker or Highlighter inks, kept with the preferences: `save: true` keeps the ink in hand in the next free slot, `save: 1`–`3` into that slot (one in use, which it replaces, or the next free one; the ink another pen keeps is refused), `tool` naming whose ink; `use: n` takes up that pen's tool and ink; `remove: n`; returns `{pens: [{slot, tool, color, weight}], active?}`), `tool.inkLasso` (draw a loop around marker and highlighter strokes to select them, Shift adding to the selection; the Move tool then takes over), `tool.eraser {mode?, size?}` (drag over strokes: `mode: stroke`, the default, takes each stroke it touches whole; `mode: point` cuts only the part under it, `size` small, medium or large; the mode and size stay for the session; returns `{tool, mode, size}`), `tool.stamp {stamp? | sticker? | component?, library?}`, `tool.mindMap` (a click places a mind map, the first node's text starting
   there, and types in it), `tool.codeBlock` (a click places a code block centred there and types in
   it); Text and Section are the usual tools.
 
@@ -1501,9 +1542,9 @@ Assets panel's publish form lists the documents that go along under Guidelines.
 `run_command` with `object.wrapInSection {ids?, name?}` (Wrap in new section: layers on the page or
 in a section, with some room around them), `section.toggleContents {ids?, hidden?}` (a section
 hiding its contents shows only its name and outline; its layers aren't drawn or hit, and the layers
-panel dims them), `object.resizeToFit`. A frame or section marked `devStatus: readyForDev` turns
-"Changed" (`devChanged: true` in `get_node`) when a layer in it is edited, added or removed;
-`dev.resolveChange {ids?, reason?}` returns it to Ready for dev and keeps the reason (`devNote`).
+panel dims them), `object.resizeToFit`. A frame or section marked `devStatus: readyForDev` or `completed`
+turns "Changed" (`devChanged: true` in `get_node`) when a layer in it is edited, added or removed;
+`dev.resolveChange {ids?, reason?}` clears the change, keeps its status and keeps the reason (`devNote`).
 Frames in sections are top-level frames (flows can start there; `proto.flow.add`); a "Navigate to"
 whose destination is a section shows the frame of it shown last in the presentation, else its
 first.
@@ -1942,7 +1983,14 @@ blocks: `proto.conditional.addBlock {index, path, else?, expression? | condition
 the else, `proto.conditional.setCondition {index, path, block, expression | condition}` and
 `proto.conditional.removeBlock {index, path, block}` (removing the if when only an else is left
 removes the whole conditional). Every one is an undo step and applies to all `ids` given (layers
-with the same interactions). Flows `proto.flow.add` / `rename` / `remove`,
+with the same interactions). The first wire between two screens of a page that are in no prototype
+yet (no flow starts at either and no wire leads to or from either) starts a flow at the source
+screen, named `Flow N`, in the same undo step; it comes from any interaction or action edit that
+makes that wire, and `proto.interaction.add` answers it as `flow {name, start}`. `proto.flow.add`
+keeps a flow that already starts at its frame, name and all, so to name that flow add it before
+wiring (`proto.flow.add {start: A, name: "Main flow"}`, then wire A to B) or rename the automatic
+start afterwards (`proto.flow.rename {start: A, name: "Main flow"}`); the page's flows are in
+`inspect_document` under `flows`. Flows `proto.flow.add` / `rename` / `remove`,
 and the device, its rotation and the background `proto.settings {page?, device?, background?,
 rotation?, color?, width?, height?, responsive?}` (`page`: another page of the file by id, changed
 without the page on screen or the selection moving; default the page on screen; `None`, `iPhone 16`, `iPhone 16 Pro Max`,
@@ -1982,7 +2030,12 @@ in `inspect_ui` (`presenter`, `preview`: screen, scroll, `scale`, `zoom`, `pan`,
 `ui.set {presentScroll: [x, y]}` scrolls its screen (see [control-protocol.md](control-protocol.md)).
 The presenter's Options menu offers Responsive next to the size options (without a device) or
 Responsive / Fixed size (on one), the same `proto.settings {responsive}`; its flow picker lists each
-flow with its description.
+flow with its description. A description marked formatted (`proto.flow.rename {formatted: true}`,
+the Prototype panel's Format description box; a new flow starts formatted, and editing the
+description keeps its mode) is Markdown: its
+`**bold**`, `*italics*`, numbered and bulleted lists and `[links](https://…)` show formatted in the
+picker, and only an `https` link to a host opens (through the same notice as a prototype's own
+links). Any other description, such as one from an older file, shows exactly as written.
 
 ### Motion audio
 
@@ -2572,7 +2625,7 @@ name and the comments stay, comments on layers the version lacks staying where t
 design it replaces is first kept as an autosave unless a version of it was just saved or restored),
 `version.rename {id | index, name, description?}` (a titled autosave becomes a named version),
 `version.delete {id | index}` and
-`version.duplicate {id | index}` (opens the version as a new document tab).
+`version.duplicate {id | index}` (opens the version's design as a new document tab, without its comment threads).
 `version.compare {from, to?, show?}` compares two versions without editing anything: each side is a
 version id or index, or `"current"` (the default for `to`: the file as it is now, also while
 another version is shown). It returns `{name, from, to, changed, added, removed, modified,
@@ -3225,15 +3278,15 @@ ask for other permissions); `plugin.directory.publish {path | plugin, server}` a
   (`node.set {devStatus: none|readyForDev|completed}`; other layers are refused a status).
   `inspect.readyForDev {status?: readyForDev|changed|completed|any, page?}` lists them across pages
   (or on one page) in page and layer order: `{items: [{id, name, page, status, changed}]}`
-  (`changed`: ready for dev and edited since). The Inspect tab sets the status of the selected
-  frames and, with nothing selected, lists them with a status filter (Ready for dev, Changed,
-  Completed, Any status; changed ones carry a Changed badge; click one to go to it, or its focus
+  (`changed`: ready for dev or completed, and edited since). The Inspect tab sets the status of the selected
+  frames and, with nothing selected, lists them with a status filter (Ready for dev, Changed (either
+  status), Completed, Any status; changed ones carry a Changed or Completed, changed badge; click one to go to it, or its focus
   button to open it in the focus view). In the app's Developer Mode the canvas only inspects: presses
   select (and pan, and comment), never move, resize, draw or edit text and vectors, and the menus
   and shortcuts refuse commands that edit the design (Developer Mode's own annotations, statuses, dev
   resources, measurements, code connections and comments still work); choosing a drawing tool in
   the toolbar goes back to the design, and the layers panel only selects and expands. Commands sent over MCP or the control channel aren't affected.
-- **Compare changes:** when a layer marked Ready for dev first changes (it turns "Changed"), the
+- **Compare changes:** when a layer marked Ready for dev or Completed first changes (it turns "Changed"), the
   file keeps a copy of it and everything in it as it was just before that edit (saved in the
   `.figcraft` file only while there is a change; resolving the change, marking it again, another
   status or deleting it drops the copy, so the next change compares with that state).
@@ -3247,15 +3300,21 @@ ask for other permissions); `plugin.directory.publish {path | plugin, server}` a
   the frame changed before copies were kept (an older file). `show: true` opens the compare view in
   the app: before and now side by side (or overlaid with a slider), changed layers outlined (added
   green, changed orange, removed red), the list of changes and Resolve change. With `version` (an id
-  from `version.list`) any top-level frame or section, ready for dev or not, is compared with that
-  saved version instead (a layer the version doesn't have was added as a whole); the compare view
-  picks it at the bottom (Compare with: When marked ready, or a version; a frame that isn't ready
-  for dev compares with the newest version), and `ui.set {devCompareVersion}` sets it.
+  from `version.list`) any top-level frame or section, with a status or not, is compared with that
+  saved version instead (a layer the version doesn't have was added as a whole); without it a
+  ready-for-dev or completed layer is compared with its copy. The compare view picks it at the
+  bottom (Compare with: When marked ready or When marked completed, or a version; a frame without a
+  status compares with the newest version), and `ui.set {devCompareVersion}` sets it.
 - **Focus view:** `dev.focus {id? | direction: next|previous}` → `{id, name, page, index, count}`
   shows one top-level frame or section alone on the canvas (fitted, selected, other layers neither
   drawn nor hit), switching page when needed; `direction` steps through the ready-for-dev frames
   across pages, wrapping around. `dev.unfocus {}` ends it, as do Escape (once the frame or nothing
-  is selected), leaving the page or deleting the frame. The app shows a bar with the frame's name
+  is selected), leaving the page or deleting the frame. `dev.unfocus`, Escape and the bar's exit
+  control return to the page, centre and zoom where focus began, even after stepping to other pages
+  (the current view stays when that page was deleted); going to another page by hand (the Pages
+  list, selecting a layer there such as a Ready for dev row, opening a comment, undo) ends focus where it is,
+  and the next focus starts from the view then. Viewing a saved version suspends focus view
+  (`dev.focus` is refused and `dev.unfocus` leaves it be); Back to current version brings it back. The app shows a bar with the frame's name
   and status, Compare changes, previous / next and exit; `inspect_ui` reports `devFocus`.
 
 ### Effects

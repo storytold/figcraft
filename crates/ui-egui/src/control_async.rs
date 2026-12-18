@@ -141,15 +141,10 @@ fn finish(app: &mut FigApp, done: DoneSave) {
     }
 }
 
-/// Export the current page's Motion timeline as a video in `format` (`mp4` or `webm`) to `path` on
-/// a worker thread, from a snapshot of the document: the window stays responsive, the toast counts
-/// the frames drawn, and says where the file went (and what it left out) or why it failed.
-pub(crate) fn spawn_video_export(app: &mut FigApp, path: PathBuf, format: &str) {
-    spawn_motion_export(app, path, json!({"format": format}));
-}
-
-/// Export the Motion timeline as `params` asks `motion.export` (a video, or a GIF of the page and
-/// rate it names) to `path` on a worker thread, as [`spawn_video_export`] does.
+/// Export the Motion timeline as `params` asks `motion.export` (a video, or a GIF, of the page and
+/// rate it names) to `path` on a worker thread, from a snapshot of the document: the window stays
+/// responsive, the toast counts the frames drawn, and says where the file went (and what it left
+/// out) or why it failed.
 pub(crate) fn spawn_motion_export(app: &mut FigApp, path: PathBuf, params: Value) {
     if let Some(v) = &app.async_control.video {
         app.toast(if v.gif { tr("A GIF is already being exported") } else { tr("A video is already being exported") });
@@ -431,6 +426,62 @@ mod video_tests {
         app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default()
     }
 
+    /// Answers the frame rate a video export asks with the rate it offers.
+    fn export_at_offered_rate(app: &mut FigApp) {
+        let Some(crate::dialogs::MenuInput::VideoExport { doc, page, format, fps, node }) = app.ui.menu_input.take() else {
+            panic!("the export asks for the frame rate")
+        };
+        crate::menus::export_video_at(app, doc, page, format, fps, node);
+    }
+
+    /// The desktop video export asks the frame rate, the timeline's to start with: a two-second,
+    /// 30 fps timeline exported at 15 fps typed into the dialog's field plays two seconds at 15
+    /// frames a second in both formats; reopened, the dialog offers 30 again and exports at it, the
+    /// timeline left as it was.
+    #[test]
+    fn the_desktop_video_export_takes_the_frame_rate_chosen() {
+        let dir = std::env::temp_dir().join(format!("figcraft-video-rate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::new();
+        let r = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone();
+        for (time, x) in [(0, 0), (500, 80)] {
+            s.execute("motion.keyframe", &json!({"ids": [r], "property": "Position", "time": time, "value": {"Vec2": {"x": x, "y": 0}}})).unwrap();
+        }
+        s.execute("motion.timeline", &json!({"duration": 2000, "fps": 30})).unwrap();
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        u.ctx.enable_accesskit();
+        let field = "Frames per second";
+        for format in ["mp4", "webm"] {
+            for (typed, rate) in [(Some("15"), 15u32), (None, 30)] {
+                let out = dir.join(format!("{rate}.{format}"));
+                u.app.services = Box::new(SaveTo(out.clone()));
+                crate::menus::export_motion(&mut u.app, format, None);
+                // The window is laid out on its first frame and drawn from the next.
+                u.frame(vec![]);
+                assert_eq!(crate::field_tests::field(&mut u, field).1, "30", "{format}: the timeline's rate to start with");
+                if let Some(typed) = typed {
+                    crate::field_tests::type_into(&mut u, field, typed, egui::Key::Enter);
+                    assert_eq!(crate::field_tests::field(&mut u, field).1, typed, "{format}: the rate typed is kept");
+                }
+                crate::missing_fonts_tests::click_button(&mut u, "Export video");
+                for _ in 0..3 {
+                    u.frame(vec![]);
+                }
+                super::finish_video(&mut u.app);
+                assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+                let bytes = std::fs::read(&out).expect("the video, where the save dialog said");
+                let (secs, frame) = figcraft_format::video::Clip::open(std::sync::Arc::new(bytes)).expect("a video the reader plays").timing();
+                assert!(
+                    (secs - 2.0).abs() < 1e-3 && (frame * f64::from(rate) - 1.0).abs() < 1e-3,
+                    "{format} at {rate} fps: {secs} s, {frame} s a frame"
+                );
+            }
+        }
+        let ds = u.app.session.ds().unwrap();
+        assert_eq!(ds.doc.timelines[&ds.page].fps, 30, "the timeline keeps its own rate");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// An agent's `motion.export {format: "mp4" | "webm"}` runs on a worker and answers the command's
     /// result; a request confined to one folder can't write outside it.
     #[test]
@@ -535,11 +586,12 @@ mod video_tests {
         }
         let mut app = FigApp::new(s, Box::new(SaveTo(out.clone())));
         crate::menus::invoke(&mut app, "motion.export");
+        export_at_offered_rate(&mut app);
         app.poll_dialog(&egui::Context::default());
         assert!(app.async_control.video.is_some(), "running on its worker");
         assert!(toast(&app).starts_with("Exporting video"), "{}", toast(&app));
         // A second export waits for the first.
-        super::spawn_video_export(&mut app, dir.join("other.mp4"), "mp4");
+        super::spawn_motion_export(&mut app, dir.join("other.mp4"), json!({"format": "mp4"}));
         assert_eq!(toast(&app), "A video is already being exported");
         super::finish_video(&mut app);
         assert_eq!(toast(&app), "Exported slide.mp4");
@@ -563,7 +615,8 @@ mod video_tests {
         let wav = base64::engine::general_purpose::STANDARD.encode(figcraft_format::audio::test_wav(300, 8000));
         s.execute("motion.audio", &json!({"data": wav})).unwrap();
         let mut app = FigApp::new(s, Box::new(SaveTo(out.clone())));
-        crate::menus::export_motion(&mut app, "webm");
+        crate::menus::export_motion(&mut app, "webm", None);
+        export_at_offered_rate(&mut app);
         app.poll_dialog(&egui::Context::default());
         assert!(app.async_control.video.is_some(), "running on its worker");
         super::finish_video(&mut app);
@@ -573,5 +626,138 @@ mod video_tests {
         let go = std::sync::atomic::AtomicBool::new(false);
         assert!(figcraft_format::audio::decode(&bytes, usize::MAX, &go).is_ok_and(|s| !s.frames.is_empty()), "with its sound");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// How many pixels of `p` are clearly `want` (`[r, g, b]` each strong or absent).
+    fn count(p: &figcraft_format::video::Picture, want: [bool; 3]) -> usize {
+        p.rgba.chunks_exact(4).filter(|px| (0..3).all(|c| if want[c] { px[c] > 160 } else { px[c] < 90 })).count()
+    }
+
+    /// With the second of two distant animated frames selected, File ▸ Export… › Selected frame as
+    /// MP4 / WebM video shows that frame's animation alone, in the frame's designed box at 1×,
+    /// upright though the frame is turned on the canvas, even though its square runs past an
+    /// unclipped edge and the frame itself grows and slides; the whole-page command still shows
+    /// both frames.
+    #[test]
+    fn a_selected_frames_video_shows_that_frame_alone() {
+        use crate::export_preview_tests::{click, labelled};
+        use figcraft_format::video::{Clip, Player};
+        let dir = std::env::temp_dir().join(format!("figcraft-frame-video-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::new();
+        let id = |v: serde_json::Value| figcraft_doc::NodeId(v["id"].as_u64().unwrap());
+        let frame = |s: &mut Session, x: i32| id(s.execute("frame.create", &json!({"x": x, "y": 0, "width": 320, "height": 180})).unwrap());
+        let square = |s: &mut Session, f: figcraft_doc::NodeId, fill: &str| {
+            let r = json!({"parent": f.0, "x": 20, "y": 70, "width": 40, "height": 40, "props": {"fill": fill}});
+            id(s.execute("shape.rectangle", &r).unwrap())
+        };
+        // The first frame: a red square fading in where it stands.
+        let first = frame(&mut s, 0);
+        let red = square(&mut s, first, "#ff0000");
+        for (time, value) in [(0, 0.5), (600, 1.0)] {
+            s.execute("motion.keyframe", &json!({"ids": [red.0], "property": "Opacity", "time": time, "value": {"Scalar": value}})).unwrap();
+        }
+        // The second, far away and not clipping: a blue square sliding out past its right edge.
+        let second = frame(&mut s, 2000);
+        s.execute("node.set", &json!({"ids": [second.0], "props": {"clipsContent": false}})).unwrap();
+        let blue = square(&mut s, second, "#0000ff");
+        let at = s.doc().unwrap().node(blue).map(figcraft_doc::anim::motion::eval::base_position).unwrap();
+        let (x, y) = (at.x, at.y);
+        for (time, dx) in [(0.0, 0.0), (600.0, 400.0)] {
+            let value = json!({"Vec2": {"x": x + dx, "y": y}});
+            s.execute("motion.keyframe", &json!({"ids": [blue.0], "property": "Position", "time": time, "value": value})).unwrap();
+        }
+        // The green frame, turned a quarter on the canvas, itself grows from half its size, then
+        // slides away: the video stays its designed 320 × 180, upright, throughout.
+        s.execute("node.set", &json!({"ids": [second.0], "props": {"fill": "#00ff00", "rotation": 90}})).unwrap();
+        for (time, k) in [(0, 0.5), (300, 1.0)] {
+            let value = json!({"Vec2": {"x": k, "y": k}});
+            s.execute("motion.keyframe", &json!({"ids": [second.0], "property": "Scale", "time": time, "value": value})).unwrap();
+        }
+        let at = s.doc().unwrap().node(second).map(figcraft_doc::anim::motion::eval::base_position).unwrap();
+        for (time, dx) in [(300.0, 0.0), (600.0, 320.0)] {
+            let value = json!({"Vec2": {"x": at.x + dx, "y": at.y}});
+            s.execute("motion.keyframe", &json!({"ids": [second.0], "property": "Position", "time": time, "value": value})).unwrap();
+        }
+        s.execute("motion.timeline", &json!({"duration": 600, "fps": 10})).unwrap();
+        s.execute("select.set", &json!({"ids": [second.0]})).unwrap();
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        u.screen = egui::vec2(1600.0, 2400.0);
+        u.frame(vec![]);
+        let export = |u: &mut crate::layers_drag_tests::Ui, label: &str, out: PathBuf| {
+            u.app.services = Box::new(SaveTo(out.clone()));
+            crate::menus::invoke(&mut u.app, "file.export");
+            let rows = labelled(u);
+            let at = rows.iter().find(|(l, _)| l == label).map(|r| r.1).unwrap_or_else(|| panic!("no {label} row in {rows:?}"));
+            click(u, at);
+            export_at_offered_rate(&mut u.app);
+            u.app.poll_dialog(&u.ctx.clone());
+            super::finish_video(&mut u.app);
+            std::fs::read(&out).unwrap_or_else(|e| panic!("{label}: {e}"))
+        };
+        for (label, ext) in [("Selected frame as MP4 video", "mp4"), ("Selected frame as WebM video", "webm")] {
+            let bytes = export(&mut u, label, dir.join(format!("second.{ext}")));
+            let mut player =
+                Clip::open(std::sync::Arc::new(bytes)).and_then(Player::new).unwrap_or_else(|| panic!("{label}: a video the reader plays"));
+            let (total, _) = player.clip().timing();
+            let early = player.frame_at(0.0).expect("its first picture");
+            let grown = player.frame_at(0.3).expect("the picture once the frame has grown");
+            let late = player.frame_at(total * 0.95).expect("a late picture");
+            for p in [&early, &grown, &late] {
+                assert_eq!((p.width, p.height), (320, 180), "{label}: the frame's designed size at 1×");
+            }
+            let green = |p| count(p, [false, true, false]);
+            assert!(green(&early) * 2 < green(&grown), "{label}: the frame grows from half its size: {} → {}", green(&early), green(&grown));
+            assert!(green(&grown) > 320 * 180 * 3 / 4, "{label}: and then fills the video: {}", green(&grown));
+            assert!(green(&late) * 2 < green(&grown), "{label}: before it slides out of it: {}", green(&late));
+            assert!(count(&early, [false, false, true]) > 100, "{label}: the second frame's blue square shows at the start");
+            assert!(count(&late, [false, false, true]) < 20, "{label}: and has slid out past the frame's edge by the end");
+            for p in [&early, &grown, &late] {
+                assert!(count(p, [true, false, false]) < 20, "{label}: the first frame's red square is not in it");
+            }
+        }
+        // The whole-page command still exports both frames.
+        let out = dir.join("page.mp4");
+        u.app.services = Box::new(SaveTo(out.clone()));
+        crate::menus::invoke(&mut u.app, "motion.export");
+        export_at_offered_rate(&mut u.app);
+        u.app.poll_dialog(&u.ctx.clone());
+        super::finish_video(&mut u.app);
+        let (w, _) = figcraft_format::video::size(&std::fs::read(&out).unwrap()).expect("a video the reader plays");
+        assert!(w > 2000, "the page's video spans both frames, not {w} pixels");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A save dialog that keeps the name it suggests and is cancelled.
+    struct Suggested(std::rc::Rc<std::cell::RefCell<Vec<String>>>);
+
+    impl Services for Suggested {
+        fn pick_save(&mut self, _title: &str, name: &str, _exts: &[&str]) -> DialogFuture {
+            self.0.borrow_mut().push(name.to_string());
+            Box::pin(std::future::ready(None))
+        }
+    }
+
+    /// A selected frame named with a `/` suggests a name a file can have, in both formats.
+    #[test]
+    fn a_selected_frames_video_suggests_a_file_name_without_path_separators() {
+        let mut s = Session::new();
+        let f = s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 320, "height": 180})).unwrap()["id"].clone();
+        s.execute("node.set", &json!({"ids": [f], "props": {"name": "Hero / Desktop"}})).unwrap();
+        s.execute("motion.keyframe", &json!({"ids": [f], "property": "Opacity", "time": 0, "value": {"Scalar": 0.5}})).unwrap();
+        let frame = figcraft_doc::NodeId(f.as_u64().unwrap());
+        let names = std::rc::Rc::default();
+        let mut app = FigApp::new(s, Box::new(Suggested(std::rc::Rc::clone(&names))));
+        for format in ["mp4", "webm"] {
+            crate::menus::export_motion(&mut app, format, Some(frame));
+            export_at_offered_rate(&mut app);
+            app.poll_dialog(&egui::Context::default());
+        }
+        let names = names.borrow();
+        assert_eq!(names.len(), 2, "a save dialog for each format: {names:?}");
+        for (name, ext) in names.iter().zip(["mp4", "webm"]) {
+            assert!(name.starts_with("Hero") && name.ends_with(&format!(".{ext}")), "named after the frame: {name}");
+            assert!(!name.contains(['/', '\\']), "no path separator in {name}");
+        }
     }
 }
