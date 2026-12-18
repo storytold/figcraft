@@ -1340,3 +1340,51 @@ fn unc_root_export_publishes_into_existing_folders_and_refuses_a_missing_one() {
     assert!(leftovers.is_empty(), "no staging or backup file is left behind: {leftovers:?}");
     let _ = std::fs::remove_dir_all(&local);
 }
+
+/// Regression: a replacing commit (the protected-link unbacked path in
+/// particular) must not rename a staging entry another writer swapped in
+/// after this call wrote it. The pre-commit guard refuses while the
+/// destination still holds the previous contents; an unchanged staging
+/// entry still proceeds.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pre_commit_refusal_refuses_a_replaced_staging_entry() {
+    let f = Fixture::new("staging-replaced");
+    let dir = cap_std::fs::Dir::open_ambient_dir(&f.0.join("root"), cap_std::ambient_authority()).unwrap();
+    let staging = Path::new("out.figcraft.tmp-figcraft-test");
+    let dest = Path::new("out.figcraft");
+    std::fs::write(f.0.join("root/out.figcraft"), b"original destination").unwrap();
+    std::fs::write(f.0.join("root").join(staging), b"staged bytes").unwrap();
+    let staged = dir.open(staging).unwrap();
+    let staged_meta = staged.metadata().ok();
+    let staged_id = super::file_identity(&staged).expect("the staged handle has an identity");
+    drop(staged);
+    let no_backup: Option<PathBuf> = None;
+    let no_dest: super::BackedDest = None;
+    assert!(
+        super::pre_commit_refusal(&dir, dest.as_os_str(), staging, &staged_meta, Some(&staged_id), false, &no_backup, &no_dest, true).is_none(),
+        "an unchanged staging file may commit"
+    );
+    // Another writer replaces the staging name before the rename.
+    std::fs::remove_file(f.0.join("root").join(staging)).unwrap();
+    std::fs::write(f.0.join("root").join(staging), b"another writer's entry").unwrap();
+    let e = super::pre_commit_refusal(&dir, dest.as_os_str(), staging, &staged_meta, Some(&staged_id), false, &no_backup, &no_dest, true)
+        .expect("a replaced staging entry must refuse the replacing commit");
+    assert!(e.to_string().contains("staged file changed"), "{e}");
+    assert_eq!(std::fs::read(f.0.join("root/out.figcraft")).unwrap(), b"original destination");
+}
+
+/// Regression for the changed mismatch handling: when the committed entry
+/// is not the staged file, the recovery backup is kept and named in the
+/// error (and an unbacked mismatch says no backup was possible).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn mismatch_after_commit_keeps_and_names_the_recovery_backup() {
+    let bak = PathBuf::from("out.figcraft.bak-figcraft-7-3");
+    let with_backup = super::mismatch_after_commit_error(&Some(bak.clone()));
+    assert_eq!(with_backup.kind(), std::io::ErrorKind::PermissionDenied);
+    let shown = with_backup.to_string();
+    assert!(shown.contains("previous file is kept at") && shown.contains("out.figcraft.bak-figcraft-7-3"), "{shown}");
+    let unbacked = super::mismatch_after_commit_error(&None).to_string();
+    assert!(unbacked.contains("(no backup was possible)"), "{unbacked}");
+}

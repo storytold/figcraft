@@ -1109,11 +1109,34 @@ fn backed_dest_replaced(parent: &cap_std::fs::Dir, name: &Path, backed_dest: &Ba
 fn pre_commit_refusal(
     parent: &cap_std::fs::Dir,
     file_name: &std::ffi::OsStr,
+    staging_name: &Path,
+    staged_meta: &Option<cap_std::fs::Metadata>,
+    staged_id: Option<&same_file::Handle>,
     linked: bool,
     backed_up: &Option<PathBuf>,
     backed_dest: &BackedDest,
     unbacked_replace: bool,
 ) -> Option<std::io::Error> {
+    // A replacing rename (and the unbacked protected-link commit in
+    // particular) must publish the bytes this call staged: if the staging
+    // name was swapped for another writer's entry, renaming it would put
+    // that file at the destination and, with no recovery copy, lose the
+    // previous destination. Verify it immediately before the commit; the
+    // single rename window remains the documented residual gap (gap 46).
+    if !linked {
+        match dest_is_staged(parent, staging_name, staged_meta, staged_id) {
+            Some(true) => {}
+            Some(false) => {
+                return Some(std::io::Error::new(std::io::ErrorKind::InvalidInput, "the staged file changed while it was being written"));
+            }
+            None => {
+                return Some(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "the staged file could not be verified before replacing the destination",
+                ));
+            }
+        }
+    }
     if !linked && backed_up.is_none() && !unbacked_replace {
         match dest_appeared_during_staging(parent, file_name) {
             Ok(true) => {
@@ -1552,6 +1575,22 @@ fn ensure_parent_anchored(root_dir: &cap_std::fs::Dir, root: &Path, rel: &Path) 
     Ok((cur, created))
 }
 
+/// The error for a committed destination whose entry is not the staged
+/// file (another writer published after us, or the staging name was
+/// replaced before the rename): keep and name any recovery backup instead
+/// of discarding it. Extracted so the mismatch wording and backup path are
+/// covered by a unit test.
+#[cfg(not(target_arch = "wasm32"))]
+fn mismatch_after_commit_error(backed_up: &Option<PathBuf>) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        match backed_up {
+            Some(bak) => format!("the entry at the destination is not the file that was written; the previous file is kept at {}", bak.display()),
+            None => "the entry at the destination is not the file that was written (no backup was possible)".to_string(),
+        },
+    )
+}
+
 /// Write `bytes` to `resolved` (already authorized, inside `root`) with every step anchored
 /// at a handle to `root` or a folder under it: the missing parents are created through the
 /// root handle, the staging file is created exclusively in the parent handle, and the rename
@@ -1794,8 +1833,23 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                 // (backed) — the newer file stays in both cases, and the
                 // staging file (plus the now-stale backup link, if any)
                 // is removed. The remaining window is the rename itself.
-                if let Some(e) = pre_commit_refusal(&parent_dir, file_name, linked, &backed_up, &backed_dest, unbacked_replace) {
-                    let _ = parent_dir.remove_file(&tmp);
+                if let Some(e) = pre_commit_refusal(
+                    &parent_dir,
+                    file_name,
+                    &tmp,
+                    &staged_meta,
+                    Some(&staged_id),
+                    linked,
+                    &backed_up,
+                    &backed_dest,
+                    unbacked_replace,
+                ) {
+                    // Remove the staging name only while it still is the
+                    // file this call staged: a replacement there belongs
+                    // to another writer and is left in place.
+                    if dest_is_staged(&parent_dir, Path::new(&tmp), &staged_meta, Some(&staged_id)) != Some(false) {
+                        let _ = parent_dir.remove_file(&tmp);
+                    }
                     backed_up.iter().for_each(|bak| {
                         let _ = parent_dir.remove_file(bak);
                     });
@@ -1888,16 +1942,7 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                             // say where it is.
                             drop(parent_dir);
                             remove_created(created);
-                            Err(std::io::Error::new(
-                                std::io::ErrorKind::PermissionDenied,
-                                match &backed_up {
-                                    Some(bak) => format!(
-                                        "the entry at the destination is not the file that was written; the previous file is kept at {}",
-                                        bak.display()
-                                    ),
-                                    None => "the entry at the destination is not the file that was written (no backup was possible)".to_string(),
-                                },
-                            ))
+                            Err(mismatch_after_commit_error(&backed_up))
                         } else {
                             // The destination could not be looked at at all:
                             // never discard the recovery copy on an unknown.
@@ -2286,6 +2331,26 @@ fn write_anchored_unc_existing(root: &Path, root_dir: &cap_std::fs::Dir, resolve
                 // pre-commit identity check just above.
                 drop(backed_dest);
                 unc_parent_gate(&parent_dir, &parent_path, &backed_up, &tmp)?;
+                // Same staging-entry guard as the local writer: the pathname
+                // rename must publish the bytes this call staged, never a
+                // replacement another writer put at the staging name.
+                if !linked {
+                    match dest_is_staged(&parent_dir, Path::new(&tmp), &staged_meta, Some(&staged_id)) {
+                        Some(true) => {}
+                        Some(false) => {
+                            if let Some((bak_name, _)) = &backed_up {
+                                let _ = remove_anchored(&parent_dir, bak_name);
+                            }
+                            return Err(refused("the staged file changed while it was being written"));
+                        }
+                        None => {
+                            if let Some((bak_name, _)) = &backed_up {
+                                let _ = remove_anchored(&parent_dir, bak_name);
+                            }
+                            return Err(refused("the staged file could not be verified before replacing the destination"));
+                        }
+                    }
+                }
                 let commit_result = if linked { Ok(()) } else { std::fs::rename(&staging_path, resolved) };
                 return match commit_result {
                     Ok(()) => {
