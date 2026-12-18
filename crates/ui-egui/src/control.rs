@@ -569,6 +569,13 @@ pub fn background(app: &mut FigApp, ctx: &Context) {
             // Hidden, minimised, or with visibility the platform has not reported: admit it now
             // so the request gets its deadline and a forced paint. Waiting for a frame that may
             // never draw would leave it queued past the transport's own timeout with no reply.
+            // The window it runs in checks its own mode first: a capture queued in Design that
+            // would write a file is refused once that window is in Developer Mode.
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(Err(e)) = crate::windows::as_window(app, target, |app| crate::chat::refuse_in_developer_mode(app, &r.method, &r.params)) {
+                let _ = r.reply.send(ControlReply { id: r.id, result: Err(e) });
+                continue;
+            }
             admit(app, r, target, now);
             continue;
         }
@@ -822,6 +829,13 @@ fn route_queued(app: &mut FigApp, ctx: &Context, viewport: egui::ViewportId, now
         return;
     }
     if r.method == "ui.screenshot" {
+        // The mode of the window that captures decides, before the capture is admitted.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Err(e) = crate::chat::refuse_in_developer_mode(app, &r.method, &r.params) {
+            let _ = r.reply.send(ControlReply { id: r.id, result: Err(e) });
+            ctx.request_repaint();
+            return;
+        }
         admit(app, r, target, now);
         return;
     }

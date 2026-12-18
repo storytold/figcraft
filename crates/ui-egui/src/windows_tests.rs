@@ -1032,3 +1032,51 @@ fn another_window_drawing_keeps_return_to_instance() {
     app.run("component.returnToInstance", json!({}));
     assert_eq!(app.session.ds().unwrap().selection, vec![inst]);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_agent_screenshot_with_a_path_queued_in_design_is_refused_once_its_window_is_in_developer_mode() {
+    let dir = std::env::temp_dir().join(format!("figcraft-agent-shot-mode-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("shot.png");
+    let mut s = Session::empty();
+    for n in ["A", "B"] {
+        s.execute("file.new", &json!({"name": n})).unwrap();
+    }
+    let ctx = crate::framework::headless_context();
+    ctx.set_embed_viewports(false);
+    let mut app = FigApp::new(s, Box::new(NoServices));
+    frame(&ctx, &mut app, false);
+    let w = crate::control::handle(&mut app, &ctx, "window.new", &json!({"index": 0})).unwrap()["window"].as_u64().unwrap();
+    frame(&ctx, &mut app, false);
+    let other = crate::windows::viewport(w);
+    let set_mode = |app: &mut FigApp, inspect: bool| {
+        crate::windows::as_window(app, w, |app| app.ui.right_tab = if inspect { crate::RightTab::Inspect } else { crate::RightTab::Design });
+    };
+    let path = file.to_string_lossy().to_string();
+    let refused = "Developer Mode only inspects";
+
+    // The background route: queued in Design for a covered window that is in Developer Mode by then.
+    set_mode(&mut app, true);
+    let shot = request(&mut app, "ui.screenshot", json!({"window": w, "path": path, crate::chat::READ_ONLY_MARK: false}));
+    logic(&ctx, &mut app, &[other]);
+    assert!(shot.try_recv().expect("answered").result.unwrap_err().contains(refused));
+    assert!(app.capture.shots.is_empty(), "not admitted");
+    assert!(!file.exists(), "nothing written");
+    // The same capture without a path is still admitted.
+    let image = request(&mut app, "ui.screenshot", json!({"window": w, crate::chat::READ_ONLY_MARK: false}));
+    logic(&ctx, &mut app, &[other]);
+    assert!(image.try_recv().is_err(), "waits for its capture");
+    assert_eq!(app.capture.shots.len(), 1, "admitted");
+
+    // The visible route: the main window switches to Developer Mode before its frame admits it.
+    app.capture.shots.clear();
+    let main = request(&mut app, "ui.screenshot", json!({"window": 0, "path": path, crate::chat::READ_ONLY_MARK: false}));
+    app.ui.right_tab = crate::RightTab::Inspect;
+    logic(&ctx, &mut app, &[]);
+    frame(&ctx, &mut app, false);
+    assert!(main.try_recv().expect("answered").result.unwrap_err().contains(refused));
+    assert!(app.capture.shots.is_empty(), "not admitted");
+    assert!(!file.exists(), "nothing written");
+    let _ = std::fs::remove_dir_all(&dir);
+}
