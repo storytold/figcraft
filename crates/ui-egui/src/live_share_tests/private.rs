@@ -1,11 +1,11 @@
 //! Private sessions in the Share popover and on the canvas: the invite, who waits, and what the
 //! host is shown before they answer.
 
-use egui::Key;
+use egui::{Event, Key, PointerButton};
 use figcraft_engine::live::{Access, Event as LiveEvent, Knock};
 
 use super::{click, harness, key, open};
-use crate::live_tests::{has_text, texts};
+use crate::live_tests::{has_text, text_center, texts};
 
 /// Someone waiting with an invite for `access`.
 fn knock(id: u32, access: Access, shows_code: bool) -> Knock {
@@ -26,7 +26,7 @@ fn a_private_session_shows_who_waits_until_they_are_answered() {
     assert!(script.lock().unwrap().outside.is_empty());
     let shapes = click(&mut h, &shapes, "Let people on other networks join");
     assert!(script.lock().unwrap().outside == [true] && has_text(&shapes, "Asking your router…"));
-    script.lock().unwrap().events.push(LiveEvent::Outside(Err("UPnP is off".into())));
+    script.lock().unwrap().events.push(LiveEvent::Outside { attempt: 1, result: Err("UPnP is off".into()) });
     assert!(has_text(&h.frames(3), "Your router didn't open it: UPnP is off"));
     key(&mut h, Key::Escape);
     h.frames(3);
@@ -80,4 +80,32 @@ fn let_in_shows_the_access_it_grants_on_the_canvas_and_in_the_popover() {
             }
         }
     }
+}
+
+/// The person in front stops waiting between the press on Let in and its release: the next person
+/// moves into their place, and the click that was for someone else lets nobody in.
+#[test]
+fn a_press_on_let_in_doesnt_carry_over_to_the_next_person() {
+    let (mut h, script) = harness();
+    let shapes = open(&mut h);
+    let shapes = click(&mut h, &shapes, "Private");
+    click(&mut h, &shapes, "Start sharing");
+    key(&mut h, Key::Escape);
+    h.frames(3);
+    let waiting = |ids: &[u32]| LiveEvent::Lobby { waiting: ids.iter().map(|id| knock(*id, Access::Edit, true)).collect(), closed: vec![] };
+    script.lock().unwrap().events.push(waiting(&[1, 2]));
+    let at = text_center(&h.frames(3), "Let in");
+    let button = |pressed| {
+        vec![Event::PointerMoved(at), Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() }]
+    };
+    h.frame(button(true));
+    script.lock().unwrap().events.push(waiting(&[2]));
+    h.frames(2);
+    h.frame(button(false));
+    h.frames(2);
+    assert_eq!(script.lock().unwrap().answered, []);
+    // A whole click on who is in front now answers them.
+    let shapes = h.frames(1);
+    click(&mut h, &shapes, "Let in");
+    assert_eq!(script.lock().unwrap().answered, [(2, true)]);
 }

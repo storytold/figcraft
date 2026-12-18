@@ -9,6 +9,10 @@ use super::{
     Readers, Room, Sender, Server, SocketAddr, TcpListener, channel, io,
 };
 
+/// How long the person hosting waits for the hub to keep a new invite (it answers between two
+/// messages).
+const INVITE_WAIT: Duration = Duration::from_secs(2);
+
 /// The person hosting an app session: in the file's session without a socket.
 pub(crate) struct Local {
     pub file: String,
@@ -171,9 +175,11 @@ impl Hosting {
         let _ = self.hub.send(HubIn::Remove(id));
     }
 
-    /// The person hosting a private session made invite `id` ([`HubIn::Invite`]).
-    pub(crate) fn invite(&self, id: u32, token: String, access: Access) {
-        let _ = self.hub.send(HubIn::Invite { id, token, access });
+    /// The person hosting a private session made invite `id` ([`HubIn::Invite`]): whether the
+    /// lobby kept it (`false` too when the session is over, or its hub doesn't answer in time).
+    pub(crate) fn invite(&self, id: u32, token: String, access: Access) -> bool {
+        let (kept, answer) = std::sync::mpsc::sync_channel(1);
+        self.hub.send(HubIn::Invite { id, token, access, kept }).is_ok() && answer.recv_timeout(INVITE_WAIT).unwrap_or(false)
     }
 
     /// They let in, or turn away, who waits as `request` ([`HubIn::Answer`]).

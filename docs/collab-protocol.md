@@ -792,7 +792,9 @@ resuming with its offline edits, and leaving the session going back to snapshot 
     The person hosting sees the name given, the address and what the invite allows, and lets them
     in (`collab.admit {request}`) or turns them away (`collab.decline {request}`, which also ends
     the invite). At most 16 people wait at once, two per invite, ten minutes each. Letting one in
-    turns away whoever else waits with the same invite.
+    turns away whoever else waits with the same invite. Someone waiting from an address the host
+    removed meanwhile is refused instead. A session keeps 256 invites; past that `collab.invite`
+    fails.
   - **Code to compare.** Both ends of a TLS connection work out the same eight digits from it (the
     exporter, label `EXPORTER-figcraft-session-code`). The host sees the code of who waits; their
     app shows them theirs to read out. Someone who got hold of a leaked link has another connection,
@@ -814,7 +816,11 @@ resuming with its offline edits, and leaving the session going back to snapshot 
     crash leaves behind. It fails, and says why, when no router answers, the router refuses, or the
     router itself has no public address (the provider shares one between customers).
     Only a router that answers from a local address and describes itself at that same address is
-    asked. Guests need nothing new.
+    asked. Guests need nothing new. Turned off and on again, the new request waits until the old
+    mapping is removed, and news of an earlier request is ignored (each is numbered). The address
+    is given out only while the router confirms both the mapping and a public address. A router
+    that doesn't remove the mapping when asked is reported (`private.outside.status` `kept`): the
+    port may still be open there, though an invite and the host are still needed to get in.
   - Not there: hole punching or a relay for hosts whose router can't do that (a VPN or a port
     forwarded by hand still works), and PCP or NAT-PMP. The browser can't join (it can't pin a
     certificate).

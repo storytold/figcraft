@@ -229,6 +229,8 @@ pub(super) enum HubIn {
         id: u32,
         token: String,
         access: Access,
+        /// Told whether the lobby kept it (it keeps only so many).
+        kept: SyncSender<bool>,
     },
     /// The person hosting a private session lets in, or turns away, who waits as `request`.
     Answer {

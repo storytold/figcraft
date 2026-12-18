@@ -546,6 +546,7 @@ impl Session {
                     "link": o.invite().0,
                     "peers": o.peers.len(),
                     "upload": o.upload(),
+                    "sessionCode": o.code,
                 })
             })
             .collect();

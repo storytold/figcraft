@@ -124,12 +124,12 @@ impl Lobby {
 }
 
 impl<B: Backend> Hub<B> {
-    pub(super) fn invite(&mut self, id: u32, token: String, access: Access) {
-        let Some(l) = self.lobby.as_mut() else { return };
-        if l.tickets.len() >= MAX_INVITES {
-            return l.tell(vec![id]);
-        }
+    /// Keep invite `id`: whether there was room for it. The person hosting waits for the answer,
+    /// so an invite the lobby didn't keep is never handed out.
+    pub(super) fn invite(&mut self, id: u32, token: String, access: Access) -> bool {
+        let Some(l) = self.lobby.as_mut().filter(|l| l.tickets.len() < MAX_INVITES) else { return false };
         l.tickets.push(Ticket { id, token, access, state: State::Open });
+        true
     }
 
     /// A hello to a private session: a client coming back goes in, someone new waits.
@@ -181,6 +181,13 @@ impl<B: Backend> Hub<B> {
             l.tickets.retain(|t| t.id != ticket);
             l.turn_away(ticket, USED);
             return l.tell(vec![ticket]);
+        }
+        // Someone at their address was removed while they waited: that address stays out, as it
+        // does for a new hello. The invite is still theirs, from another address.
+        if self.local.as_ref().and_then(|file| self.barred.get(file)).is_some_and(|b| b.contains(&w.c.ip)) {
+            log::info!("event=refused ip={} reason=removed", w.c.ip);
+            refuse(&w.c.out, BARRED);
+            return l.tell(Vec::new());
         }
         let seated = self.seat(w.conn, w.hello, w.c, Admission { access: w.access, link: None });
         let Some(l) = self.lobby.as_mut() else { return };

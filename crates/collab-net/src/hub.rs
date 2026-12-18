@@ -276,7 +276,9 @@ impl<B: Backend> Hub<B> {
                     log::info!("live session: couldn't remove client {id}: {why}");
                 }
             }
-            HubIn::Invite { id, token, access } => self.invite(id, token, access),
+            HubIn::Invite { id, token, access, kept } => {
+                let _ = kept.try_send(self.invite(id, token, access));
+            }
             HubIn::Answer { request, admit } => self.answer_knock(request, admit),
             #[cfg(test)]
             HubIn::Cut => {

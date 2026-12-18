@@ -145,7 +145,12 @@ pub(crate) fn expires_param(cmd: &str, p: &Value) -> Result<Option<u64>> {
 
 /// The `access` parameter of `cmd`, if given.
 pub(super) fn access_param(cmd: &str, p: &Value) -> Result<Option<Access>> {
-    string(p, "access").map(|a| Access::parse(&a).ok_or_else(|| bad(cmd, "`access` must be \"edit\", \"comment\" or \"view\""))).transpose()
+    // Anything given that isn't one of the three is refused, a list or an object too: left out by
+    // mistake it would fall back to edit, more than was asked for.
+    match get(p, "access") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_str().and_then(Access::parse).map(Some).ok_or_else(|| bad(cmd, "`access` must be \"edit\", \"comment\" or \"view\"")),
+    }
 }
 
 /// `collab.share`: share the open file with join codes, online or on the local network, or (shared

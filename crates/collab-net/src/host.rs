@@ -5,8 +5,9 @@
 //! [`Inbox`]. When the host stops, the session ends for everyone.
 
 use std::io;
-use std::net::{SocketAddr, SocketAddrV4, TcpListener};
+use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::Receiver;
 
 use figcraft_collab::message::{Access, ClientMsg, Hello, PROTOCOL, Peer, Presence, ServerMsg};
 use figcraft_collab::{Outgoing, Server, same_secret};
@@ -19,7 +20,7 @@ use crate::inbox::Inbox;
 use crate::invite::Endpoint;
 pub use crate::join::ENDED;
 use crate::net::NetLimits;
-use crate::portmap::Forward;
+use crate::portmap::{Forward, Report};
 
 /// What a hosted session needs.
 pub struct HostConfig {
@@ -63,6 +64,10 @@ pub struct Host {
     invites: AtomicU32,
     /// Where the port is open to people on other networks, while the person hosting wants it.
     outside: Option<Forward>,
+    /// The forward before, still removing its mapping: the next one waits for it.
+    closing: Option<Receiver<()>>,
+    /// The number of the last time the router was asked ([`Event::Outside`] names it).
+    attempt: u32,
     inbox: Inbox,
 }
 
@@ -174,7 +179,18 @@ impl Host {
         let backend = OneFile { file: cfg.file.clone(), token: cfg.token, view: cfg.view_token, comment: cfg.comment_token, private: cfg.private };
         let local = Local { file: cfg.file.clone(), server, id: me.client_id, inbox: inbox.clone(), lobby: cfg.private };
         let hosting = Hosting::start(listener, backend, cfg.limits, Some(local), tls)?;
-        Ok(Host { hosting, me, cert_sha256, file: cfg.file, private: cfg.private, invites: AtomicU32::new(0), outside: None, inbox })
+        Ok(Host {
+            hosting,
+            me,
+            cert_sha256,
+            file: cfg.file,
+            private: cfg.private,
+            invites: AtomicU32::new(0),
+            outside: None,
+            closing: None,
+            attempt: 0,
+            inbox,
+        })
     }
 
     /// Where it listens.
@@ -229,7 +245,9 @@ impl Host {
         }
         let token = crate::token::secret()?;
         let id = self.invites.fetch_add(1, Ordering::Relaxed).saturating_add(1);
-        self.hosting.invite(id, token.clone(), access);
+        if !self.hosting.invite(id, token.clone(), access) {
+            return Err("this session has made all the invites it can: stop sharing and share again for more".into());
+        }
         Ok((id, token))
     }
 
@@ -239,25 +257,38 @@ impl Host {
     }
 
     /// Open the session's port on the home router for people on other networks, or close it. Only
-    /// a private session, where an invite alone lets nobody in. Returns at once: what the router
-    /// says arrives as [`Event::Outside`].
-    pub fn outside(&mut self, open: bool) -> Result<(), String> {
+    /// a private session, where an invite alone lets nobody in. Returns at once, with the number
+    /// of this attempt: what the router says arrives as [`Event::Outside`] with that number, so
+    /// news of an earlier attempt can be told apart; a mapping the router didn't remove as
+    /// [`Event::OutsideKept`].
+    pub fn outside(&mut self, open: bool) -> Result<u32, String> {
         if !self.private {
             return Err("only a private session can be opened to other networks".into());
         }
-        // Closes one that is open, or on its way.
-        self.outside = None;
-        if !open {
-            return Ok(());
+        // Closes one that is open, or on its way, without waiting for the router: the next one
+        // waits for it instead, so its late removal can't take the new mapping away.
+        if let Some(before) = self.outside.take().and_then(Forward::retire) {
+            self.closing = Some(before);
         }
-        let SocketAddr::V4(at) = self.addr() else { return Err("the router opens ports for IPv4 addresses only".into()) };
+        if !open {
+            return Ok(self.attempt);
+        }
+        // The address others reach, when it listens on every interface.
+        let SocketAddr::V4(at) = crate::link::reachable(self.addr()) else { return Err("the router opens ports for IPv4 addresses only".into()) };
         if at.ip().is_loopback() {
             return Err("this session is shared on this computer only".into());
         }
-        let inbox = self.inbox.clone();
-        let report = move |r: Result<SocketAddrV4, String>| inbox.push(Event::Outside(r.map(|a| a.to_string())));
-        self.outside = Some(Forward::start(at, report).map_err(|e| format!("can't ask the router: {e}"))?);
-        Ok(())
+        self.attempt = self.attempt.saturating_add(1);
+        let (attempt, inbox) = (self.attempt, self.inbox.clone());
+        let report = move |r: Report| {
+            inbox.push(match r {
+                Report::Open(at) => Event::Outside { attempt, result: Ok(at.to_string()) },
+                Report::Failed(why) => Event::Outside { attempt, result: Err(why) },
+                Report::Kept(why) => Event::OutsideKept { attempt, why },
+            });
+        };
+        self.outside = Some(Forward::start(at, self.closing.take(), report).map_err(|e| format!("can't ask the router: {e}"))?);
+        Ok(attempt)
     }
 
     /// Where people outside reach the session, once its port is open to them.

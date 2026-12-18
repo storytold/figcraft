@@ -318,6 +318,10 @@ know what sharing does:
   them and disconnects everyone else.
 - **Share ▸ Local network involves no server**, but it is not encrypted either: your app hosts
   the session and others connect to it directly, so use it on networks you trust.
+- **Share ▸ Private involves no server and is encrypted.** Your app hosts the session, and each
+  person gets an invite link that works once. A link alone opens nothing: they wait until you let
+  them in, and you can compare a code with them first. "Let people on other networks join" is off
+  until you turn it on; it asks your router to open one port while you share.
 - **No guarantees.** The public server is offered as is, without backups or uptime promises, and
   files on it can be removed. Keep your own saved copy of anything you share.
 

@@ -323,8 +323,18 @@ pub enum Event {
         closed: Vec<u32>,
     },
     /// A private session this app hosts: where people on other networks reach it now, or why they
-    /// can't ([`LiveLink::outside`]).
-    Outside(std::result::Result<String, String>),
+    /// can't. `attempt` is the number [`LiveLink::outside`] gave when it was asked for: news of an
+    /// earlier attempt is out of date.
+    Outside {
+        attempt: u32,
+        result: std::result::Result<String, String>,
+    },
+    /// A private session this app hosts stopped letting other networks in (attempt `attempt`), and
+    /// the router didn't remove the port it had opened: why. People outside may still reach it.
+    OutsideKept {
+        attempt: u32,
+        why: String,
+    },
     /// The code of your connection to a host on its own certificate, to read to them when they let
     /// people in one by one.
     Code(String),
@@ -675,8 +685,9 @@ pub trait LiveLink: Send {
         Err(NO_PRIVATE.into())
     }
     /// Let people on other networks reach private session `session`, which this link hosts (or no
-    /// longer): the home router is asked for the port. Returns at once; [`Event::Outside`] follows.
-    fn outside(&mut self, _session: SessionId, _open: bool) -> std::result::Result<(), String> {
+    /// longer): the home router is asked for the port. Returns at once with the number of this
+    /// attempt; [`Event::Outside`] follows with the same number.
+    fn outside(&mut self, _session: SessionId, _open: bool) -> std::result::Result<u32, String> {
         Err(NO_PRIVATE.into())
     }
     /// Invite `link` of private session `session` with the address people reach it at now.

@@ -118,9 +118,11 @@ impl LiveLink for Link {
         let link = format!("figcraft://join?server=wss://192.168.1.20:47900/&cert=c&file=f&token=invite{}", s.invited);
         Ok(Invitation { id: s.invited, access, way: WayIn { url: mock_url(&link), link } })
     }
-    fn outside(&mut self, _: u64, open: bool) -> Result<(), String> {
-        self.0.lock().unwrap().outside.push(open);
-        Ok(())
+    fn outside(&mut self, _: u64, open: bool) -> Result<u32, String> {
+        let mut s = self.0.lock().unwrap();
+        s.outside.push(open);
+        // As the transport numbers them: each time it is asked to open.
+        Ok(s.outside.iter().filter(|on| **on).count() as u32)
     }
     fn readdress(&mut self, _: u64, link: &str) -> Option<WayIn> {
         let open = self.0.lock().unwrap().outside.last() == Some(&true);
@@ -640,7 +642,8 @@ fn a_private_session_opens_to_other_networks_when_asked() {
     assert!(script.lock().unwrap().outside.is_empty() && start["private"]["outside"]["status"] == "off");
     let r = ex(&mut s, "collab.outside", json!({}));
     assert_eq!(r["private"]["outside"]["status"], "asking");
-    script.lock().unwrap().events.push(Event::Outside(Ok("81.2.69.160:47900".into())));
+    let opened = |attempt| Event::Outside { attempt, result: Ok("81.2.69.160:47900".into()) };
+    script.lock().unwrap().events.push(opened(1));
     s.live_poll();
     let r = ex(&mut s, "collab.peers", json!({}));
     assert_eq!(r["private"]["outside"], json!({"status": "open", "address": "81.2.69.160:47900"}));
@@ -648,14 +651,46 @@ fn a_private_session_opens_to_other_networks_when_asked() {
 
     let r = ex(&mut s, "collab.outside", json!({"on": false}));
     assert_eq!((&r["private"]["outside"]["status"], &r["link"]), (&json!("off"), &start["link"]));
-    script.lock().unwrap().events.push(Event::Outside(Ok("81.2.69.160:47900".into())));
+    script.lock().unwrap().events.push(opened(1));
     s.live_poll();
     assert_eq!(ex(&mut s, "collab.peers", json!({}))["private"]["outside"]["status"], "off");
 
+    // Asked again: what the first attempt still had to say is not about this one.
     ex(&mut s, "collab.outside", json!({}));
-    script.lock().unwrap().events.push(Event::Outside(Err("no router".into())));
+    script.lock().unwrap().events.push(Event::Outside { attempt: 1, result: Err("the first attempt's router".into()) });
+    s.live_poll();
+    assert_eq!(ex(&mut s, "collab.peers", json!({}))["private"]["outside"]["status"], "asking");
+    script.lock().unwrap().events.push(opened(2));
+    script.lock().unwrap().events.push(Event::Outside { attempt: 1, result: Err("the first attempt's router".into()) });
+    script.lock().unwrap().events.push(Event::OutsideKept { attempt: 1, why: "refused".into() });
+    s.live_poll();
+    assert_eq!(ex(&mut s, "collab.peers", json!({}))["private"]["outside"]["status"], "open");
+    script.lock().unwrap().events.push(Event::Outside { attempt: 2, result: Err("no router".into()) });
     s.live_poll();
     assert_eq!(ex(&mut s, "collab.peers", json!({}))["private"]["outside"], json!({"status": "failed", "reason": "no router"}));
+
+    // Turned off, and the router didn't remove the port: the host is told it may still be open.
+    ex(&mut s, "collab.outside", json!({}));
+    script.lock().unwrap().events.push(opened(3));
+    s.live_poll();
+    ex(&mut s, "collab.outside", json!({"on": false}));
+    script.lock().unwrap().events.push(Event::OutsideKept { attempt: 3, why: "refused".into() });
+    s.live_poll();
+    assert_eq!(ex(&mut s, "collab.peers", json!({}))["private"]["outside"], json!({"status": "kept", "reason": "refused"}));
+    assert!(s.message.as_deref().is_some_and(|m| m.contains("kept the port open")));
+}
+
+/// An `access` that isn't one of the three is refused, never read as the default (edit).
+#[test]
+fn an_invite_with_an_access_that_cant_be_read_is_refused() {
+    let (mut s, script) = session();
+    for bad in [json!(["view"]), json!({"level": "view"}), json!(1), json!("look")] {
+        assert!(err(&mut s, "collab.share", json!({"via": "private", "access": bad})).contains("`access`"), "{bad}");
+    }
+    assert!(script.lock().unwrap().hosted.is_empty());
+    ex(&mut s, "collab.share", json!({"via": "private"}));
+    assert!(err(&mut s, "collab.invite", json!({"access": ["view"]})).contains("`access`"));
+    assert_eq!(script.lock().unwrap().invited, 1);
 }
 
 /// The lobby's commands need a private session: an ordinary hosted one has no lobby.

@@ -16,6 +16,11 @@
 //! - A router whose own outside address isn't public sits behind another one (often the
 //!   provider's): its mapping lets nobody in, so it is removed and reported.
 //! - Mappings last [`LIFETIME`] and are renewed, so a crash leaves one that ends by itself.
+//! - One [`Forward`] at a time talks to the router about a port: a replacement is given the one
+//!   before it and starts only once that one has removed its mapping ([`Forward::retire`]), so a
+//!   late removal never takes the new mapping away.
+//! - An address is advertised only while the router confirms both the mapping and a public
+//!   address ([`Lease::good`]); a mapping the router didn't remove is reported ([`Report::Kept`]).
 //!
 //! No child process ever runs here (a hidden one to read the routing table looks like malware).
 //!
@@ -40,6 +45,9 @@ const LIFETIME: Duration = Duration::from_secs(20 * 60);
 const RETRY: Duration = Duration::from_secs(60);
 /// How long Stop sharing waits for the mapping to be removed.
 const CLOSE_LIMIT: Duration = Duration::from_millis(800);
+/// The longest a new [`Forward`] waits for the one before it to finish with the router (each of its
+/// requests ends within [`HTTP_TIMEOUT`], so it does end).
+const SETTLE: Duration = Duration::from_secs(30);
 /// How long to listen for routers after asking.
 const SEARCH_TIME: Duration = Duration::from_millis(1500);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -71,43 +79,68 @@ impl Failed {
     }
 }
 
-/// A port held open on the router until this is dropped.
+/// What a [`Forward`] tells whoever started it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Report {
+    /// The port is open at this address outside (told again when the address changes).
+    Open(SocketAddrV4),
+    /// It isn't open, or no longer: why. Only [`Report::Kept`] may follow.
+    Failed(String),
+    /// Asked to remove the mapping, the router didn't: its port may still be open. Why.
+    Kept(String),
+}
+
+/// A port held open on the router until this is dropped or retired.
 pub(crate) struct Forward {
     /// Where people outside reach the port, once it is open.
     address: Arc<Mutex<Option<SocketAddrV4>>>,
     /// Dropped to end the thread.
     stop: Option<Sender<()>>,
-    done: Receiver<()>,
+    /// Hears from the thread when it has finished with the router.
+    done: Option<Receiver<()>>,
 }
 
 impl Forward {
-    /// Ask the router for `local`'s port. `report` gets the outside address once it is open (again
-    /// if it changes), or why it isn't (and then nothing more happens).
-    pub(crate) fn start(local: SocketAddrV4, report: impl Fn(Result<SocketAddrV4, String>) + Send + 'static) -> std::io::Result<Self> {
-        Self::with(local, move || discover(*local.ip()), report)
+    /// Ask the router for `local`'s port, once the forward `after` came from has finished
+    /// ([`retire`](Self::retire)). `report` gets the outside address once it is open (again if it
+    /// changes), or why it isn't.
+    pub(crate) fn start(local: SocketAddrV4, after: Option<Receiver<()>>, report: impl Fn(Report) + Send + 'static) -> std::io::Result<Self> {
+        Self::with(local, after, move || discover(*local.ip()), report)
     }
 
     fn with(
         local: SocketAddrV4,
+        after: Option<Receiver<()>>,
         find: impl FnOnce() -> Result<Router, String> + Send + 'static,
-        report: impl Fn(Result<SocketAddrV4, String>) + Send + 'static,
+        report: impl Fn(Report) + Send + 'static,
     ) -> std::io::Result<Self> {
         let address: Arc<Mutex<Option<SocketAddrV4>>> = Arc::default();
         let (stop, stopped) = channel();
         let (finished, done) = channel();
         let at = address.clone();
         std::thread::Builder::new().name("port-forward".into()).spawn(move || {
+            // Its thread's end (the sender dropped) is as good as its word.
+            if let Some(before) = after {
+                let _ = before.recv_timeout(SETTLE);
+            }
             hold(local, find, &stopped, |r| {
-                *at.lock().unwrap_or_else(PoisonError::into_inner) = r.as_ref().ok().copied();
+                *at.lock().unwrap_or_else(PoisonError::into_inner) = if let Report::Open(a) = &r { Some(*a) } else { None };
                 report(r);
             });
             let _ = finished.send(());
         })?;
-        Ok(Self { address, stop: Some(stop), done })
+        Ok(Self { address, stop: Some(stop), done: Some(done) })
     }
 
     pub(crate) fn address(&self) -> Option<SocketAddrV4> {
         *self.address.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Stop it without waiting: its thread removes the mapping by itself. What the next forward
+    /// for the same port waits on ([`start`](Self::start)).
+    pub(crate) fn retire(mut self) -> Option<Receiver<()>> {
+        self.stop = None;
+        self.done.take()
     }
 }
 
@@ -115,13 +148,19 @@ impl Drop for Forward {
     fn drop(&mut self) {
         self.stop = None;
         // Long enough for a router that answers; its thread goes on after that by itself.
-        let _ = self.done.recv_timeout(CLOSE_LIMIT);
+        if let Some(done) = self.done.take() {
+            let _ = done.recv_timeout(CLOSE_LIMIT);
+        }
     }
 }
 
 /// The thread of a [`Forward`]: open, renew until `stopped`, remove.
-fn hold(local: SocketAddrV4, find: impl FnOnce() -> Result<Router, String>, stopped: &Receiver<()>, report: impl Fn(Result<SocketAddrV4, String>)) {
+fn hold(local: SocketAddrV4, find: impl FnOnce() -> Result<Router, String>, stopped: &Receiver<()>, report: impl Fn(Report)) {
     let over = || !matches!(stopped.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+    // Stopped while it waited its turn: nothing is searched for.
+    if over() {
+        return;
+    }
     let found = find();
     // Stopped while searching: nothing is asked for.
     if over() {
@@ -129,10 +168,10 @@ fn hold(local: SocketAddrV4, find: impl FnOnce() -> Result<Router, String>, stop
     }
     let mut lease = match found.and_then(|router| Lease::open(router, local)) {
         Ok(l) => l,
-        Err(why) => return report(Err(why)),
+        Err(why) => return report(Report::Failed(why)),
     };
     if !over() {
-        report(Ok(lease.outside));
+        report(Report::Open(lease.outside));
     }
     let mut wait = LIFETIME / 2;
     while stopped.recv_timeout(wait) == Err(RecvTimeoutError::Timeout) {
@@ -141,17 +180,20 @@ fn hold(local: SocketAddrV4, find: impl FnOnce() -> Result<Router, String>, stop
             Ok(()) => {
                 wait = LIFETIME / 2;
                 if lease.outside != before {
-                    report(Ok(lease.outside));
+                    report(Report::Open(lease.outside));
                 }
             }
-            Err(_) if lease.granted.elapsed() + RETRY < LIFETIME => wait = RETRY,
+            Err(_) if lease.good.elapsed() + RETRY < LIFETIME => wait = RETRY,
             Err(why) => {
-                report(Err(format!("the router stopped letting people in: {why}")));
+                report(Report::Failed(format!("the router stopped letting people in: {why}")));
                 break;
             }
         }
     }
-    lease.close();
+    if let Err(why) = lease.close() {
+        log::warn!("private session: the router kept the port open: {why}");
+        report(Report::Kept(why));
+    }
 }
 
 /// One mapping on the router.
@@ -160,7 +202,9 @@ struct Lease {
     local: SocketAddrV4,
     outside: SocketAddrV4,
     permanent: bool,
-    granted: Instant,
+    /// When the router last confirmed both the mapping and a public address. A renewal that gets
+    /// the mapping and no public address doesn't count: the address given out may be dead.
+    good: Instant,
 }
 
 impl Lease {
@@ -175,7 +219,7 @@ impl Lease {
                 made = add(&router, port, local, Duration::ZERO);
             }
             match made {
-                Ok(()) => return Ok(Self { router, local, outside: SocketAddrV4::new(ip, port), permanent, granted: Instant::now() }),
+                Ok(()) => return Ok(Self { router, local, outside: SocketAddrV4::new(ip, port), permanent, good: Instant::now() }),
                 Err(e) if e.code == Some(CONFLICT) => last = e.text,
                 Err(e) => return Err(e.text),
             }
@@ -187,17 +231,16 @@ impl Lease {
     fn renew(&mut self) -> Result<(), String> {
         let lease = if self.permanent { Duration::ZERO } else { LIFETIME };
         add(&self.router, self.outside.port(), self.local, lease).map_err(|e| e.text)?;
-        self.granted = Instant::now();
         self.outside.set_ip(public_ip(&self.router)?);
+        self.good = Instant::now();
         Ok(())
     }
 
-    fn close(self) {
+    /// Remove the mapping; why the router kept it, when it did.
+    fn close(self) -> Result<(), String> {
         let port = self.outside.port().to_string();
         let args = [("NewRemoteHost", ""), ("NewExternalPort", port.as_str()), ("NewProtocol", "TCP")];
-        if let Err(e) = call(&self.router, "DeletePortMapping", &args) {
-            log::warn!("private session: the router kept the port open: {}", e.text);
-        }
+        call(&self.router, "DeletePortMapping", &args).map(drop).map_err(|e| e.text)
     }
 }
 

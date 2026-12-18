@@ -47,6 +47,9 @@ pub enum Outside {
     /// The router lets people in at this address; invites name it.
     Open(String),
     Failed(String),
+    /// Turned off, and the router didn't remove the port it had opened (why): people outside may
+    /// still reach it. They still need an invite, and to be let in.
+    Kept(String),
 }
 
 impl Outside {
@@ -56,6 +59,7 @@ impl Outside {
             Self::Asking => json!({"status": "asking"}),
             Self::Open(address) => json!({"status": "open", "address": address}),
             Self::Failed(reason) => json!({"status": "failed", "reason": reason}),
+            Self::Kept(reason) => json!({"status": "kept", "reason": reason}),
         }
     }
 }
@@ -68,6 +72,8 @@ pub struct Private {
     /// The invites nobody has used, oldest first.
     pub invites: Vec<Invitation>,
     pub outside: Outside,
+    /// The number of the last time the router was asked: only its news counts.
+    pub attempt: u32,
 }
 
 impl Private {
@@ -143,15 +149,19 @@ pub(super) fn outside(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let id = hosted(s, CMD)?.0.id;
     let link = s.live.link.as_deref_mut().ok_or_else(|| unavailable(CMD))?;
-    link.outside(id, on).map_err(EngineError::Other)?;
+    let attempt = link.outside(id, on).map_err(EngineError::Other)?;
+    if let Some(p) = s.live.sessions.get_mut(&id).and_then(|l| l.private.as_mut()) {
+        p.attempt = attempt;
+    }
     set_outside(s, id, if on { Outside::Asking } else { Outside::Off });
     Ok(s.live_summary())
 }
 
-/// What the router said about private session `id`.
-pub(super) fn outside_now(s: &mut Session, id: SessionId, r: std::result::Result<String, String>) {
-    // Turned off, or over, meanwhile: late news.
-    let Some(p) = s.live.sessions.get(&id).and_then(|l| l.private.as_ref()).filter(|p| p.outside != Outside::Off) else { return };
+/// What the router said about private session `id`, asked as `attempt`.
+pub(super) fn outside_now(s: &mut Session, id: SessionId, attempt: u32, r: std::result::Result<String, String>) {
+    // Turned off, asked again, or over, meanwhile: late news.
+    let current = |p: &&Private| p.attempt == attempt && matches!(p.outside, Outside::Asking | Outside::Open(_));
+    let Some(p) = s.live.sessions.get(&id).and_then(|l| l.private.as_ref()).filter(current) else { return };
     let first = p.outside == Outside::Asking;
     s.message = Some(match &r {
         Ok(_) if first => "People on other networks can join now: send them the new invite link".into(),
@@ -159,6 +169,17 @@ pub(super) fn outside_now(s: &mut Session, id: SessionId, r: std::result::Result
         Err(why) => format!("People on other networks can't join: {why}"),
     });
     set_outside(s, id, r.map_or_else(Outside::Failed, Outside::Open));
+}
+
+/// The router didn't remove the port of private session `id` when attempt `attempt` was turned off.
+/// Said also when the session is over (Stop sharing): the port is the router's to keep either way.
+pub(super) fn outside_kept(s: &mut Session, id: SessionId, attempt: u32, why: String) {
+    s.message = Some(format!("Your router kept the port open: {why}. Remove the FigCraft entry in its settings"));
+    // Asked again meanwhile: that attempt has the port now.
+    let off = |p: &&Private| p.attempt == attempt && p.outside == Outside::Off;
+    if s.live.sessions.get(&id).and_then(|l| l.private.as_ref()).filter(off).is_some() {
+        set_outside(s, id, Outside::Kept(why));
+    }
 }
 
 /// Private session `id` is reached as `outside` says: its unused invites name where.
