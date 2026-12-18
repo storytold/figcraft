@@ -222,7 +222,8 @@ impl Session {
             Event::Library { link, reply } => return self.library_answer(&link, reply),
             Event::LibraryPublished { library, version } => return self.library_published(id, &library, version),
             Event::Net { job, reply } => return self.background_answer(job, *reply),
-            Event::Outside(r) => return super::private::outside_now(self, id, r),
+            Event::Outside { attempt, result } => return super::private::outside_now(self, id, attempt, result),
+            Event::OutsideKept { attempt, why } => return super::private::outside_kept(self, id, attempt, why),
             e => e,
         };
         // A session left meanwhile: what was still on its way is dropped.
@@ -326,7 +327,7 @@ impl Session {
                     Some(error.map_or_else(|| "Your report was sent to the server's operator".into(), |e| format!("The report wasn't sent: {e}")));
             }
             // Answered above.
-            Event::Library { .. } | Event::LibraryPublished { .. } | Event::Net { .. } | Event::Outside(_) => {}
+            Event::Library { .. } | Event::LibraryPublished { .. } | Event::Net { .. } | Event::Outside { .. } | Event::OutsideKept { .. } => {}
         }
     }
 

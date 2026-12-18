@@ -185,3 +185,36 @@ fn who_hangs_up_stops_waiting_and_stopping_lets_go_of_the_rest() {
     host.stop();
     bp.wait("the end", |e| failed(e) || e.iter().any(|e| matches!(e, Event::Ended { .. })));
 }
+
+/// Removing someone bars their address. Whoever already waits from that address stays out too,
+/// also when the host then presses Let in.
+#[test]
+fn someone_waiting_at_a_removed_address_isnt_let_in() {
+    let (mut host, mut hp) = private_host(fast_limits());
+    let (first, second) = (invite(&host, Access::Edit), invite(&host, Access::Edit));
+    let (_a, mut ap) = join(&first, "Ada");
+    let k = knock(&mut hp, 1);
+    host.answer(k.id, true);
+    ap.wait("the welcome", |e| welcomes(e) == 1);
+    let (_b, mut bp) = join(&second, "Bo");
+    let waits = knock(&mut hp, 1);
+    host.remove(ap.me());
+    ap.wait("the end", |e| e.iter().any(|e| matches!(e, Event::Ended { .. })));
+    host.answer(waits.id, true);
+    bp.wait("a refusal", failed);
+    assert_eq!(welcomes(&bp.events), 0);
+    host.stop();
+}
+
+/// A session keeps only so many invites: past that, making one fails, and no link that can't
+/// work is handed out. The ones made before still let people knock.
+#[test]
+fn an_invite_the_lobby_has_no_room_for_isnt_handed_out() {
+    let (mut host, mut hp) = private_host(fast_limits());
+    let first = invite(&host, Access::Edit);
+    let made = (0..100_000).take_while(|_| host.invite(Access::View).is_ok()).count();
+    assert!(made > 0 && host.invite(Access::View).is_err(), "{made}");
+    let (_a, _ap) = join(&first, "Ada");
+    knock(&mut hp, 1);
+    host.stop();
+}

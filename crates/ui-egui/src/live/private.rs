@@ -108,6 +108,7 @@ fn outside_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens, outside: &Outside) {
         Outside::Asking => tr("Asking your router…").to_string(),
         Outside::Open(address) => trf("Open at {address}. Copy the invite link again: it names this address now.", &[("address", address)]),
         Outside::Failed(why) => trf("Your router didn't open it: {reason}", &[("reason", why)]),
+        Outside::Kept(why) => trf("Your router kept the port open: {reason}. Remove the FigCraft entry in its settings.", &[("reason", why)]),
     };
     widgets::label(ui, &text, t.text_secondary);
 }
@@ -136,14 +137,20 @@ fn code_text(k: &Knock) -> String {
 /// The decision on whoever waits as `k`, with what Let in grants them beside it: the access of
 /// their invite, in the words the invite link shows. The popover and the canvas banner both draw
 /// this, so the host reads the same label wherever they answer.
+///
+/// The buttons are named after the request, not after where they sit: when the person in front
+/// stops waiting between a press and its release, the next person's buttons take their place, and
+/// a click must not carry over to someone the host hasn't looked at.
 fn answer_buttons(app: &mut FigApp, ui: &mut Ui, t: &Tokens, k: &Knock) {
     widgets::label(ui, access_label(k.access), t.text);
-    if widgets::button(ui, tr("Let in"), true, true).clicked() {
-        app.run("collab.admit", json!({"request": k.id}));
-    }
-    if widgets::button(ui, tr("Turn away"), false, true).on_hover_text(tr("They are refused, and their invite stops working")).clicked() {
-        app.run("collab.decline", json!({"request": k.id}));
-    }
+    ui.push_id(("knock", k.id), |ui| {
+        if widgets::button(ui, tr("Let in"), true, true).clicked() {
+            app.run("collab.admit", json!({"request": k.id}));
+        }
+        if widgets::button(ui, tr("Turn away"), false, true).on_hover_text(tr("They are refused, and their invite stops working")).clicked() {
+            app.run("collab.decline", json!({"request": k.id}));
+        }
+    });
 }
 
 /// Someone waits to be let into the private session of the file in front: a banner on the canvas

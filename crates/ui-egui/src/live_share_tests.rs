@@ -144,9 +144,9 @@ impl LiveLink for Link {
         let link = "figcraft://join?server=wss://192.168.1.20:47900/&cert=c&file=f&token=invite".to_string();
         Ok(Invitation { id: 1, access, way: WayIn { url: String::new(), link } })
     }
-    fn outside(&mut self, _: u64, open: bool) -> Result<(), String> {
+    fn outside(&mut self, _: u64, open: bool) -> Result<u32, String> {
         self.0.lock().unwrap().outside.push(open);
-        Ok(())
+        Ok(1)
     }
     fn answer(&mut self, _: u64, request: u32, admit: bool) -> Result<(), String> {
         self.0.lock().unwrap().answered.push((request, admit));

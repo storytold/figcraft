@@ -383,7 +383,7 @@ impl LiveLink for NetLink {
         Ok(Invitation { id, access, way: WayIn { link: invite.link(), url: invite.url() } })
     }
 
-    fn outside(&mut self, session: SessionId, open: bool) -> Result<(), String> {
+    fn outside(&mut self, session: SessionId, open: bool) -> Result<u32, String> {
         let Some(Active::Host(h)) = self.sessions.get_mut(session) else { return Err("this app doesn't host this session".into()) };
         h.outside(open)
     }
