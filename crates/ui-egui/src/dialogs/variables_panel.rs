@@ -191,6 +191,15 @@ fn new_group_item(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection,
     }
 }
 
+/// The Copy menu item, for the variables `vars` (in table order): Cmd/Ctrl+V over a collection of
+/// this file or another pastes them.
+fn copy_item(app: &mut FigApp, ui: &mut Ui, vars: &[&Variable]) {
+    if menu_item(ui, tr("Copy"), &crate::toolbar::pretty_shortcut("Cmd+C")) {
+        copy_variables(app, &vars.iter().map(|v| v.id.as_str()).collect::<Vec<_>>());
+        ui.close();
+    }
+}
+
 /// The context menu of a row that is part of a selection of several: delete, move to a group (a
 /// new one or one of the collection's) and scope act on all of them.
 fn bulk_menu(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, vars: &[&Variable], st: &mut Editor) {
@@ -200,6 +209,7 @@ fn bulk_menu(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, vars
         st.bulk_tab = 0;
         ui.close();
     }
+    copy_item(app, ui, vars);
     if menu_item(ui, &trn("Delete {n} variables", n, &[]), "") {
         bulk_run(app, "Delete variables", vars, |v| Some(("variable.delete", json!({"variable": v.id}))));
         ui.close();
@@ -348,6 +358,67 @@ pub fn keys(app: &mut FigApp, ctx: &Context) {
         st.group_drag = None;
         st.collection_drag = None;
     }
+    clipboard_keys(app, ctx);
+}
+
+/// The editor window's id.
+fn window_id() -> Id {
+    Id::unique("variables_window")
+}
+
+/// Whether Cmd/Ctrl+C and Cmd/Ctrl+V go to the editor: one of its rows has the keyboard, or
+/// nothing but the canvas has and the pointer is over it. A text field keeps its own copy and paste.
+fn has_clipboard_keys(ctx: &Context) -> bool {
+    let ours = |l: egui::LayerId| l.id == window_id();
+    match ctx.memory(|m| m.focused()).filter(|_| crate::a11y::field_focused(ctx)) {
+        Some(f) => egui::text_edit::TextEditState::load(ctx, f).is_none() && ctx.read_response(f).is_some_and(|r| ours(r.layer_id)),
+        None => ctx.pointer_hover_pos().and_then(|p| ctx.layer_id_at(p)).is_some_and(ours),
+    }
+}
+
+/// Copy this file's variables `ids` to the clipboard as text `variable.paste` reads, in this file
+/// or another.
+fn copy_variables(app: &mut FigApp, ids: &[&str]) {
+    if let Some(text) = app.run("variable.copy", json!({"variables": ids})).and_then(|r| r["text"].as_str().map(str::to_string)) {
+        app.clipboard_set_text(&text);
+    }
+}
+
+/// Cmd/Ctrl+C copies the selected variables, Cmd/Ctrl+V pastes copied ones (from this file or
+/// another) into the collection shown, selected; the canvas never sees those keys then.
+fn clipboard_keys(app: &mut FigApp, ctx: &Context) {
+    let Some(st) = app.ui.variables.as_ref() else { return };
+    if st.rename.is_some() || egui::Popup::is_any_open(ctx) || !has_clipboard_keys(ctx) {
+        return;
+    }
+    let chord = |e: &egui::Event, k: egui::Key| matches!(e, egui::Event::Key { key, pressed: true, modifiers, .. } if *key == k && modifiers.command);
+    let copy = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)));
+    let ids: Vec<String> = st.order.iter().filter(|id| st.selected.contains(id)).cloned().collect();
+    // Library collections are read-only.
+    let coll = st.collection.clone().filter(|_| st.library.is_none());
+    if copy && !ids.is_empty() {
+        ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Copy) && !chord(e, egui::Key::C)));
+        copy_variables(app, &ids.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+    let Some(coll) = coll else { return };
+    let pasted = ctx.input(|i| {
+        i.events.iter().find_map(|e| match e {
+            egui::Event::Paste(t) if figcraft_engine::cmd::variables::is_copied_variables(t) => Some(t.clone()),
+            _ => None,
+        })
+    });
+    let Some(text) = pasted else { return };
+    ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Paste(_)) && !chord(e, egui::Key::V)));
+    let ids = app
+        .run("variable.paste", json!({"collection": coll, "variables": text}))
+        .and_then(|r| r["ids"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect::<Vec<_>>()));
+    if let (Some(ids), Some(st)) = (ids, app.ui.variables.as_mut()) {
+        // The pasted names may be outside the group shown or the search, which would hide them.
+        st.group = None;
+        st.query.clear();
+        st.anchor = ids.first().cloned();
+        st.selected = ids;
+    }
 }
 
 /// Show the editor while it's open (call once per frame).
@@ -389,7 +460,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     let size = vec2(880.0_f32.min(screen.width() - 80.0), 480.0_f32.min(screen.height() - 120.0)).clamp(min, max);
     let mut open = true;
     egui::Window::new(tr("Local variables"))
-        .id(Id::unique("variables_window"))
+        .id(window_id())
         .title_bar(false)
         .collapsible(false)
         .resizable(true)
@@ -1775,6 +1846,7 @@ fn var_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, v: &Va
                 app.run("variable.resetOverride", json!({"variable": v.id}));
                 ui.close();
             }
+            copy_item(app, ui, &[v]);
             if menu_item(ui, tr("Duplicate"), "") {
                 app.run("variable.duplicate", json!({"variable": v.id}));
                 ui.close();
