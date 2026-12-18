@@ -1,5 +1,6 @@
 //! The Assets tab: components as thumbnail tiles filed in folders (their page, the frames holding
-//! them, then the slashes in their names; a folder folds away), searched by name or description,
+//! them, then the slashes in their names; local components hidden from publishing share a single
+//! Hidden folder across pages), searched by name or description,
 //! clicked to place or dragged onto the canvas to drop an instance into the frame or auto layout slot under the pointer
 //! (with Alt held, onto an instance to swap it), and styles (click to apply to the selection), for
 //! this file, for every enabled library and for the built-in ones (under a heading of their own),
@@ -53,6 +54,8 @@ const USAGE_ROWS: usize = 8;
 pub(super) const PAD: f32 = 16.0;
 /// The team library commands the panel runs without waiting for the server.
 const TO_SERVER: &str = "library.publishToServer";
+/// The key of the folder holding this file's components hidden from publishing.
+const HIDDEN_FOLDER: &str = "local-hidden";
 const USAGE: &str = "library.usage";
 /// The periods Show usage counts insertions and detachments over: days, the choice's label and
 /// the summary's.
@@ -300,14 +303,27 @@ fn libraries_key(app: &FigApp, doc: &Document) -> u64 {
 /// (the update count still covers every library).
 fn build_listing(app: &FigApp, doc: &Document, q: &str, only: Option<&Source>, key: ListingKey) -> Listing {
     let shows = |s: &Source| only.is_none_or(|o| o == s);
-    let local = shows(&Source::Local);
     // Another source chosen: this file's assets aren't even walked.
-    let (local_tiles, local_styles) = if local {
-        let tiles = library::local_components(doc)
-            .into_iter()
-            .filter_map(|id| doc.node(id).and_then(|n| Tile::found(doc, id, &n.name, matches!(n.kind, NodeKind::ComponentSet { .. }), q)))
-            .collect();
-        (tiles, library::local_styles(doc).filter(|s| matches(&s.name, q)).map(StyleRow::of).collect())
+    let (local, local_styles) = if shows(&Source::Local) {
+        let (mut visible, mut hidden) = (Vec::new(), Vec::new());
+        for id in library::local_components(doc) {
+            let Some(n) = doc.node(id) else { continue };
+            let Some((folder, mut tile)) = Tile::found(doc, id, &n.name, matches!(n.kind, NodeKind::ComponentSet { .. }), q) else { continue };
+            if tile.hidden {
+                // Keep the full name now that the heading no longer supplies the path.
+                tile.label.clone_from(&tile.name);
+                hidden.push(tile);
+            } else {
+                visible.push((folder, tile));
+            }
+        }
+        let mut local = foldered("", visible);
+        if !hidden.is_empty() {
+            hidden.sort_by_cached_key(|tile| (tile.label.to_lowercase(), tile.id));
+            // Translated when drawn: the cached listing outlives a change of interface language.
+            local.push(Folder { key: HIDDEN_FOLDER.into(), name: "Hidden".into(), tiles: hidden });
+        }
+        (local, library::local_styles(doc).filter(|s| matches(&s.name, q)).map(StyleRow::of).collect())
     } else {
         (Vec::new(), Vec::new())
     };
@@ -342,7 +358,7 @@ fn build_listing(app: &FigApp, doc: &Document, q: &str, only: Option<&Source>, k
             libraries.push(sec);
         }
     }
-    Listing { key, local: foldered("", local_tiles), local_styles, libraries, updates }
+    Listing { key, local, local_styles, libraries, updates }
 }
 
 /// Re-read enabled library files that changed on disk (throttled), every logic tick whether or not
@@ -380,6 +396,32 @@ pub(crate) fn refresh_libraries(app: &mut FigApp, ctx: &egui::Context) {
             app.session.refresh_server_libraries();
             ctx.data_mut(|d| d.insert_temp(sid, now));
         }
+    }
+}
+
+fn publish_form_id(file: u64) -> Id {
+    Id::unique(("asset_publish_form", file))
+}
+
+/// Drop the publish form's choices for components that moved between Components and Hidden,
+/// every logic tick, so one hidden and restored while the form was not drawn starts again from
+/// its default instead of reviving the choice made before.
+pub(crate) fn forget_moved_publish_choices(app: &FigApp, ctx: &egui::Context) {
+    let Ok(ds) = app.session.ds() else { return };
+    let form_id = publish_form_id(ds.uid);
+    let Some(mut form) = ctx.data(|d| d.get_temp::<PublishForm>(form_id)) else { return };
+    let doc = &ds.doc;
+    let before = form.picked.len();
+    form.picked.retain(|key, _| {
+        let (hidden, id) = match key.split_at_checked(1) {
+            Some(("c", id)) => (false, id),
+            Some(("h", id)) => (true, id),
+            _ => return true,
+        };
+        id.parse().ok().and_then(|id| doc.node(NodeId(id))).is_none_or(|n| library::hidden_name(&n.name) == hidden)
+    });
+    if form.picked.len() != before {
+        ctx.data_mut(|d| d.insert_temp(form_id, form));
     }
 }
 
@@ -543,6 +585,7 @@ fn fold_title(ui: &mut Ui, w: f32, name: &str, open: bool, folder: bool) -> bool
         (true, true) => tr("Folder: click to collapse"),
         (true, false) => tr("Folder: click to expand"),
     };
+    crate::a11y::disclosure(&resp, name, open);
     resp.on_hover_text(tip).clicked()
 }
 
@@ -562,7 +605,8 @@ fn folders(
     for f in list {
         if !f.name.is_empty() {
             let open = searching || !collapsed.contains(&f.key);
-            if fold_title(ui, w, &f.name, open, true) {
+            let name = if f.key == HIDDEN_FOLDER { tr("Hidden") } else { f.name.as_str() };
+            if fold_title(ui, w, name, open, true) {
                 *act = Some(Act::Toggle(f.key.clone()));
             }
             if !open {
@@ -631,15 +675,8 @@ fn tiles(ui: &mut Ui, w: f32, src: &Source, list: &[Tile], thumbs: &Thumbs, want
                 ),
             }
             let label = Rect::from_min_size(pos2(x, r.max.y + 2.0), vec2(tile, TILE_LABEL - 4.0));
-            // Hidden when publishing: a crossed eye on the tile and a dimmer name.
-            let own_hidden = *src == Source::Local && item.hidden;
-            if own_hidden {
-                let badge = flip_rect(rtl, r, Rect::from_min_size(r.right_top() + vec2(-22.0, 6.0), vec2(16.0, 16.0)));
-                icons::paint(ui.painter(), badge, Icon::EyeOff, t.icon_secondary);
-            }
-            let name_colour = if own_hidden { t.text_secondary } else { t.text };
             let name_at = pos2(if rtl { r.max.x } else { x }, label.center().y);
-            crate::bidi::paint_name_from(ui.painter(), name_at, rtl, &item.label, regular(11.0), name_colour, tile);
+            crate::bidi::paint_name_from(ui.painter(), name_at, rtl, &item.label, regular(11.0), t.text, tile);
             let local = *src == Source::Local;
             if local || !item.docs_url.is_empty() {
                 crate::right::context_popup(&resp).show(|ui| {
@@ -1019,7 +1056,8 @@ fn ghost(ui: &Ui, p: Pos2, set: bool, tex: Option<egui::TextureHandle>) {
     }
 }
 
-/// Publish choices the user changed (`c<id>` / `s<id>` → offered) and the description.
+/// Publish choices the user changed (`c<id>` / `h<id>` for a visible or hidden component,
+/// `s<id>`, `v<id>` → offered) and the description.
 #[derive(Clone, Default)]
 struct PublishForm {
     picked: HashMap<String, bool>,
@@ -1070,7 +1108,7 @@ fn libraries_view(app: &mut FigApp, ui: &mut Ui) {
 fn publish_form(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
     // Each open file keeps its own choices: asset ids repeat across files.
     let file = app.session.ds().map_or(0, |d| d.uid);
-    let form_id = Id::unique(("asset_publish_form", file));
+    let form_id = publish_form_id(file);
     let mut form: PublishForm = ui.data(|d| d.get_temp(form_id)).unwrap_or_default();
     title(ui, w, tr("This file"));
     let m = doc.published.as_ref().map(|p| &p.manifest);
@@ -1110,11 +1148,17 @@ fn publish_form(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
         }
         on
     };
-    if !all.components.is_empty() {
-        crate::widgets::sublabels(ui, tr("Components"), None);
-        for c in &all.components {
-            let name = doc.node(*c).map(|n| n.name.as_str()).unwrap_or_default();
-            if check(ui, format!("c{}", c.0), def.components.contains(c), name) {
+    let (hidden, visible): (Vec<_>, Vec<_>) = all.components.iter().filter_map(|c| doc.node(*c)).partition(|n| library::hidden_name(&n.name));
+    // Keyed by section: a choice made before hiding or restoring a component must not override
+    // its new default (`forget_moved_publish_choices` drops it once the component moves).
+    for (heading, prefix, rows) in [(tr("Components"), "c", visible), (tr("Hidden"), "h", hidden)] {
+        if rows.is_empty() {
+            continue;
+        }
+        crate::widgets::sublabels(ui, heading, None);
+        for n in rows {
+            let c = n.id;
+            if check(ui, format!("{prefix}{}", c.0), def.components.contains(&c), &n.name) {
                 include.push(json!(c.0));
             } else {
                 exclude.push(json!(c.0));
@@ -1733,6 +1777,95 @@ mod tests {
         assert_eq!(u.app.session.doc().unwrap().libraries.enabled.len(), 2, "both stay enabled");
         // Placing reads the library file again, so it is removed only at the end.
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hidden_components_share_one_section_across_pages_and_restore_individually() {
+        let dir = std::env::temp_dir().join(format!("figcraft-hidden-assets-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kit.figcraft").to_string_lossy().into_owned();
+        let mut kit = Session::new();
+        let button = component(&mut kit, "Button", "Cross-page kit");
+        ok(&mut kit, "component.hideWhenPublishing", json!({"ids": [button], "on": true}));
+        let page = ok(&mut kit, "page.add", json!({"name": "Cards"}));
+        ok(&mut kit, "page.select", json!({"id": page["id"]}));
+        let card = component(&mut kit, ".Kit/Card", "Cross-page kit");
+        ok(&mut kit, "file.saveAs", json!({"path": path}));
+        let mut u = Ui::new(kit);
+        u.app.ui.left_tab = crate::LeftTab::Assets;
+        let rows = |u: &mut Ui| {
+            texts(&flat(&u.frame_output(vec![]).shapes)).into_iter().filter(|(_, p, _)| p.x < 240.0).map(|(t, ..)| t).collect::<Vec<_>>()
+        };
+        let names = rows(&mut u);
+        assert!(names.windows(3).any(|w| w == ["Hidden", ".Button", ".Kit/Card"]), "{names:?}");
+        assert_eq!(found(&u, "card").0, [".Kit/Card"]);
+
+        u.ctx.enable_accesskit();
+        let expanded = |u: &mut Ui| {
+            crate::plugins_browse_tests::named(u, "Hidden")
+                .into_iter()
+                .find(|n| n.role() == egui::accesskit::Role::Button)
+                .and_then(|n| n.is_expanded())
+        };
+        assert_eq!(expanded(&mut u), Some(true));
+        press(&mut u, "Hidden");
+        assert_eq!(expanded(&mut u), Some(false));
+        let hide = |u: &mut Ui, id: &Value, on: bool| {
+            ok(&mut u.app.session, "component.hideWhenPublishing", json!({"ids": [id], "on": on}));
+            u.frame(vec![]);
+        };
+        u.app.ui.libraries = true;
+        let names = rows(&mut u);
+        assert_eq!(names.iter().filter(|t| *t == "Hidden").count(), 1);
+        assert!(!names.iter().any(|t| t == "Components"));
+        // Choices made in one section don't survive a trip to the other and back, made while
+        // the form is not drawn: the card's opt-in and the button's opt-out both go.
+        press(&mut u, ".Kit/Card");
+        hide(&mut u, &button, false);
+        press(&mut u, "Button");
+        u.app.ui.libraries = false;
+        for (id, there) in [(&button, true), (&card, false)] {
+            hide(&mut u, id, there);
+            hide(&mut u, id, !there);
+        }
+        u.app.ui.libraries = true;
+        let names = rows(&mut u);
+        assert!(names.windows(4).any(|w| w == ["Components", "Button", "Hidden", ".Kit/Card"]), "{names:?}");
+        press(&mut u, "Publish");
+        for id in [button, card] {
+            ok(&mut u.app.session, "instance.place", json!({"component": id, "x": 10, "y": 20}));
+        }
+        let mut consumer = Session::new();
+        ok(&mut consumer, "library.add", json!({"path": path}));
+        consumer.libraries.load(&path).unwrap();
+        let consumer = Ui::new(consumer);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(found(&consumer, "cross-page kit").1, ["Button"]);
+    }
+
+    #[test]
+    fn hidden_component_in_another_file_preserves_publish_choices() {
+        let mut s = Session::new();
+        let excluded = component(&mut s, "Card", "Tab isolation kit");
+        component(&mut s, "Button", "Tab isolation kit");
+        let path = std::env::temp_dir().join(format!("figcraft-hidden-other-file-{}.figcraft", std::process::id()));
+        ok(&mut s, "file.saveAs", json!({"path": path}));
+        let mut u = Ui::new(s);
+        u.app.ui.left_tab = crate::LeftTab::Assets;
+        u.app.ui.libraries = true;
+        press(&mut u, "Card");
+
+        ok(&mut u.app.session, "file.new", json!({"name": "Other"}));
+        assert_eq!(component(&mut u.app.session, ".Private", ""), excluded);
+        u.frame(vec![]);
+        ok(&mut u.app.session, "doc.switch", json!({"index": 0}));
+        press(&mut u, "Publish");
+
+        let mut consumer = Session::new();
+        ok(&mut consumer, "library.add", json!({"path": path}));
+        consumer.libraries.load(path.to_str().unwrap()).unwrap();
+        assert_eq!(found(&Ui::new(consumer), "tab isolation kit").1, ["Button"]);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
