@@ -54,7 +54,11 @@ pub use link::web_address;
 pub use mention::{board_reads, count_board_read, mention_people, mention_people_with, takes_mentions};
 pub(crate) use pens::read as read_pens;
 pub use pens::{InkPen, MAX_PENS, active_pen};
-pub use sticker::specs as sticker_specs;
+pub use sticker::{
+    LibrarySticker, MAX_RECENT_STICKERS, StickerLibrary, StickerRef, library_stickers, matching_stickers, recent_stickers, specs as sticker_specs,
+    sticker_libraries, sticker_matches,
+};
+pub(crate) use sticker::{read_recents as read_sticker_recents, recents_mark as sticker_recents_mark, settle_recents as settle_sticker_recents};
 pub use tape::{TAPE_OPACITY, specs as tape_specs};
 
 /// Whether the selection `sel` is one code block (only its width is kept) or one strip of washi
@@ -199,8 +203,9 @@ pub struct BoardTool {
     pub sticky_size: f64,
     pub shape: BoardShape,
     pub stamp: Stamp,
-    /// The sticker the Stamp tool places instead of a stamp, when one was picked.
-    pub sticker: Option<figcraft_doc::Sticker>,
+    /// The sticker the Stamp tool places instead of a stamp (built in or from a library), when one
+    /// was picked.
+    pub sticker: Option<StickerRef>,
     pub routing: Routing,
     pub marker: Color,
     pub highlighter: Color,
@@ -585,12 +590,12 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "tool.stamp",
             "Stamp",
-            "{stamp? | sticker? (a sticker id from board.stickers)} (a click places the stamp, or the sticker when one was picked; picking a stamp goes back to stamps)",
+            "{stamp? | sticker? (a sticker id from board.stickers) | component?, library? (a library sticker from board.stickers, as board.sticker takes it)} (a click places the stamp, or the sticker when one was picked; picking a stamp goes back to stamps)",
             false,
             |s, p| {
                 // Everything is checked before the tool keeps a choice, so a refused call changes nothing.
                 let stamp = string(p, "stamp").map(|v| stamp_of("tool.stamp", &v)).transpose()?;
-                let sticker = sticker::tool_sticker(p)?;
+                let sticker = sticker::tool_sticker(s, p)?;
                 if stamp.is_some() && sticker.is_some() {
                     return Err(bad("tool.stamp", "give `stamp` or `sticker`, not both"));
                 }
@@ -601,6 +606,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 if sticker.is_some() {
                     s.tool.board.sticker = sticker;
                 }
+                sticker::picked_sticker(s);
                 Ok(r)
             }
         ),

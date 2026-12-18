@@ -116,7 +116,7 @@ fn the_stamp_flyout_picks_a_sticker_that_a_click_places() {
     let of = Stamp::ALL.len() + Sticker::ALL.len();
     let rocket = Stamp::ALL.len() + Sticker::ALL.iter().position(|k| *k == Sticker::Rocket).unwrap();
     pick_option(&mut u, 7, rocket, of);
-    assert_eq!((u.app.session.tool.tool, u.app.session.tool.board.sticker), (ToolId::Stamp, Some(Sticker::Rocket)));
+    assert_eq!((u.app.session.tool.tool, u.app.session.tool.board.sticker.clone()), (ToolId::Stamp, Some(Sticker::Rocket.into())));
     // Opened again, it lists every sticker by name, the picked one on.
     let caret = pos2(group_x(&u, 7) + 42.0, pill(&u).center().y);
     click(&mut u, caret);
@@ -130,9 +130,222 @@ fn the_stamp_flyout_picks_a_sticker_that_a_click_places() {
     click(&mut u, at);
     let doc = u.app.session.doc().unwrap();
     let placed = doc.nodes().find(|n| matches!(n.board, Some(BoardItem::Sticker { .. }))).expect("a sticker placed");
-    assert!(matches!(placed.board, Some(BoardItem::Sticker { sticker: Sticker::Rocket, on: Some(o), .. }) if o == sticky));
+    assert!(matches!(placed.board, Some(BoardItem::Sticker { sticker: Some(Sticker::Rocket), on: Some(o), .. }) if o == sticky));
     let c = doc.world_bounds(placed.id).unwrap().center();
     assert!((c.x - 100.0).abs() < 1.0 && (c.y - 100.0).abs() < 1.0, "at the click: {c:?}");
+}
+
+/// The named controls on screen and where they are. AccessKit must be on.
+fn named(u: &mut Ui) -> Vec<(String, Rect)> {
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    nodes
+        .iter()
+        .filter_map(|(_, n)| Some((n.label()?, n.bounds()?)))
+        .map(|(l, b)| (l.to_string(), Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32))))
+        .collect()
+}
+
+/// A saved, published library file named `name` whose components `stickers` are on a page marked
+/// for stickers and `others` on another page; its path.
+fn sticker_library_file(name: &str, tag: &str, stickers: &[&str], others: &[&str]) -> std::path::PathBuf {
+    let mut lib = Session::new();
+    lib.execute("file.rename", &json!({"name": name})).unwrap();
+    let first = lib.page().unwrap();
+    for (i, c) in stickers.iter().chain(others).enumerate() {
+        if i == stickers.len() {
+            lib.execute("page.add", &json!({"name": "Parts"})).unwrap();
+        }
+        let f = id(&lib.execute("frame.create", &json!({"x": i as f64 * 200.0, "y": 0, "width": 60, "height": 60, "name": c})).unwrap());
+        lib.execute("component.create", &json!({"ids": [f.0]})).unwrap();
+    }
+    lib.execute("library.setStickers", &json!({"pages": [first]})).unwrap();
+    lib.execute("library.publish", &json!({})).unwrap();
+    let file = format!("figcraft-ui-stickers-{tag}-{name}-{}-{:?}.figcraft", std::process::id(), std::thread::current().id());
+    let path = std::env::temp_dir().join(file.replace(' ', "-"));
+    lib.execute("file.save", &json!({"path": path.to_string_lossy()})).unwrap();
+    path
+}
+
+/// A board with library "Kit" enabled: its components "Heart badge" and "Star badge" on a page
+/// marked for stickers, "Button" on another page; and a sticky at the page's origin (its id).
+/// `before`: sticker libraries (a name and its stickers) enabled ahead of it.
+fn board_with_sticker_libraries(tag: &str, before: &[(&str, &[&str])]) -> (Ui, NodeId) {
+    let mut paths: Vec<_> = before.iter().map(|(name, stickers)| sticker_library_file(name, tag, stickers, &[])).collect();
+    paths.push(sticker_library_file("Kit", tag, &["Heart badge", "Star badge"], &["Button"]));
+    let mut u = board();
+    for path in paths {
+        u.app.session.execute("library.add", &json!({"path": path.to_string_lossy()})).unwrap();
+    }
+    let sticky = id(&u.app.session.execute("board.sticky", &json!({"x": 0, "y": 0})).unwrap());
+    u.frame(vec![]);
+    (u, sticky)
+}
+
+fn board_with_sticker_library(tag: &str) -> (Ui, NodeId) {
+    board_with_sticker_libraries(tag, &[])
+}
+
+/// The Stamp flyout's caret.
+fn stamp_caret(u: &Ui) -> Pos2 {
+    pos2(group_x(u, 7) + 42.0, pill(u).center().y)
+}
+
+/// The library stickers placed (instances), and what each sticks to.
+fn library_stickers_placed(u: &Ui) -> Vec<Option<NodeId>> {
+    let doc = u.app.session.doc().unwrap();
+    doc.nodes()
+        .filter_map(|n| match n.board {
+            Some(BoardItem::Sticker { sticker: None, on, .. }) if matches!(n.kind, figcraft_doc::NodeKind::Instance { .. }) => Some(on),
+            _ => None,
+        })
+        .collect()
+}
+
+/// With a sticker library enabled, the Stamp flyout lists the stickers from its page marked for
+/// them by name under the library's name; the search keeps those whose name holds what is typed,
+/// the built-in ones too; one picked, a click on the board places an instance of its component
+/// stuck to the sticky there, and the flyout's Recents then offer it.
+#[test]
+fn the_stamp_flyout_searches_and_picks_library_stickers() {
+    let (mut u, sticky) = board_with_sticker_library("pick");
+    u.ctx.enable_accesskit();
+    let caret = stamp_caret(&u);
+    click(&mut u, caret);
+    let shown = named(&mut u);
+    let has = |shown: &[(String, Rect)], name: &str| shown.iter().any(|(l, _)| l == name);
+    for name in ["Search stickers", "Kit", "Heart badge", "Star badge", "Sun sticker"] {
+        assert!(has(&shown, name), "{name} in the flyout");
+    }
+    assert!(!has(&shown, "Button"), "only the marked page's components");
+    // Typed into the search, only the matching stickers stay.
+    let field = shown.iter().find(|(l, _)| l == "Search stickers").unwrap().1;
+    click(&mut u, field.center());
+    u.frame(vec![Event::Text("HEA".into())]);
+    let shown = named(&mut u);
+    assert!(has(&shown, "Heart badge"));
+    assert!(!has(&shown, "Star badge") && !has(&shown, "Sun sticker"), "the others are filtered out");
+    let heart = shown.iter().find(|(l, _)| l == "Heart badge").unwrap().1;
+    click(&mut u, heart.center());
+    assert!(matches!(&u.app.session.tool.board.sticker, Some(figcraft_engine::board::StickerRef::Library { .. })));
+    assert_eq!(u.app.ui.tool_flyout, None, "a pick closes the flyout");
+    let at = u.app.to_screen(100.0, 100.0);
+    click(&mut u, at);
+    assert_eq!(library_stickers_placed(&u), [Some(sticky)], "an instance stuck to the sticky");
+    // Opened again with the search cleared, its Recents offer it.
+    u.ctx.data_mut(|d| d.remove::<String>(egui::Id::unique("sticker_query")));
+    click(&mut u, caret);
+    let shown = named(&mut u);
+    assert!(has(&shown, "Recents"));
+    assert!(shown.iter().filter(|(l, _)| l == "Heart badge").count() >= 2, "in Recents and in its library");
+}
+
+/// A library sticker dragged out of the Stamp flyout with the primary button and released over a
+/// sticky is placed where the button came up, as one instance stuck to the sticky. Released over
+/// the flyout, the toolbar or the bar over the selection, dragged with the secondary button or
+/// cancelled with Escape, nothing is placed.
+#[test]
+fn a_library_sticker_dragged_from_the_flyout_onto_a_sticky_sticks_to_it() {
+    let (mut u, sticky) = board_with_sticker_library("drag");
+    u.ctx.enable_accesskit();
+    let caret = stamp_caret(&u);
+    // Press `button` at `from`, move to `to`, then `end` (the release, and what follows it).
+    let drag = |u: &mut Ui, button: PointerButton, from: Pos2, to: Pos2, end: Vec<Event>| {
+        u.frame(vec![Event::PointerMoved(from), Event::PointerButton { pos: from, button, pressed: true, modifiers: Modifiers::NONE }]);
+        for k in 1..=4 {
+            u.frame(vec![Event::PointerMoved(from + (to - from) * k as f32 / 4.0)]);
+        }
+        u.frame(end);
+        u.frame(vec![]);
+    };
+    let release = |button, pos| Event::PointerButton { pos, button, pressed: false, modifiers: Modifiers::NONE };
+    let open = |u: &mut Ui| {
+        if u.app.ui.tool_flyout.is_none() {
+            click(u, caret);
+        }
+        named(u).into_iter().find(|(l, _)| l == "Star badge").expect("Star badge in the flyout").1.center()
+    };
+    let on_sticky = u.app.to_screen(20.0, 20.0);
+    let star = open(&mut u);
+    // Released over the flyout itself: nothing.
+    let near = star + egui::vec2(40.0, 0.0);
+    drag(&mut u, PointerButton::Primary, star, near, vec![release(PointerButton::Primary, near)]);
+    assert!(library_stickers_placed(&u).is_empty(), "nothing placed over the flyout");
+    // Dragged with the secondary button: nothing.
+    let star = open(&mut u);
+    drag(&mut u, PointerButton::Secondary, star, on_sticky, vec![release(PointerButton::Secondary, on_sticky)]);
+    assert!(library_stickers_placed(&u).is_empty(), "a secondary-button drag places nothing");
+    egui::Popup::close_all(&u.ctx);
+    // Escape cancels the drag: nothing, even released over the sticky after.
+    let star = open(&mut u);
+    let escape = Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    drag(&mut u, PointerButton::Primary, star, on_sticky, vec![escape.clone()]);
+    u.frame(vec![release(PointerButton::Primary, on_sticky)]);
+    assert!(library_stickers_placed(&u).is_empty(), "a cancelled drag places nothing");
+    // Escape and then the release in the same frame: nothing either.
+    let star = open(&mut u);
+    drag(&mut u, PointerButton::Primary, star, on_sticky, vec![escape, release(PointerButton::Primary, on_sticky)]);
+    assert!(library_stickers_placed(&u).is_empty(), "cancelled before the release in the same frame");
+    // Released over the floating toolbar, or over the bar above the selected sticky: nothing.
+    let on_toolbar = pill(&u).center();
+    let star = open(&mut u);
+    drag(&mut u, PointerButton::Primary, star, on_toolbar, vec![release(PointerButton::Primary, on_toolbar)]);
+    assert!(library_stickers_placed(&u).is_empty(), "nothing placed under the toolbar");
+    select(&mut u, &[sticky]);
+    let on_bar = bar(&u).expect("the bar over the selected sticky").center();
+    let star = open(&mut u);
+    drag(&mut u, PointerButton::Primary, star, on_bar, vec![release(PointerButton::Primary, on_bar)]);
+    assert!(library_stickers_placed(&u).is_empty(), "nothing placed under the selection bar");
+    select(&mut u, &[]);
+    // Released over the sticky, the pointer moving on in the same frame: placed where it came up.
+    let star = open(&mut u);
+    let away = u.app.to_screen(400.0, 400.0);
+    drag(&mut u, PointerButton::Primary, star, on_sticky, vec![release(PointerButton::Primary, on_sticky), Event::PointerMoved(away)]);
+    assert_eq!(library_stickers_placed(&u), [Some(sticky)], "one instance stuck to the sticky");
+    assert_eq!(u.app.ui.tool_flyout, None, "the drop closes the flyout");
+    let doc = u.app.session.doc().unwrap();
+    let placed = doc.nodes().find(|n| matches!(n.board, Some(BoardItem::Sticker { sticker: None, .. }))).unwrap();
+    assert_eq!(placed.name, "Star badge");
+    let c = doc.world_bounds(placed.id).unwrap().center();
+    assert!((c.x - 20.0).abs() < 1.0 && (c.y - 20.0).abs() < 1.0, "where it was let go: {c:?}");
+}
+
+/// A recent library sticker's menu scrolls the library groups to its library's (out of view below
+/// four others) and focuses its first sticker, which keeps the focus.
+#[test]
+fn a_recent_library_sticker_shows_its_library() {
+    let before: [(&str, &[&str]); 4] = [("Set A", &["A one", "A two"]), ("Set B", &["B one"]), ("Set C", &["C one"]), ("Set D", &["D one"])];
+    let (mut u, _) = board_with_sticker_libraries("reveal", &before);
+    u.app.session.execute("board.sticker", &json!({"component": "Star badge", "x": 300, "y": 300})).unwrap();
+    u.ctx.enable_accesskit();
+    let caret = stamp_caret(&u);
+    click(&mut u, caret);
+    // In the flyout (the layers list names the placed one too), the Recents' one is above the
+    // library's group: its menu.
+    let canvas = u.app.canvas.rect;
+    let recent = named(&mut u)
+        .into_iter()
+        .filter(|(l, r)| l == "Star badge" && canvas.contains(r.center()))
+        .map(|(_, r)| r)
+        .min_by(|a, b| a.min.y.total_cmp(&b.min.y));
+    let recent = recent.expect("in Recents");
+    u.frame(vec![
+        Event::PointerMoved(recent.center()),
+        Event::PointerButton { pos: recent.center(), button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE },
+    ]);
+    u.frame(vec![Event::PointerButton { pos: recent.center(), button: PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE }]);
+    let shown = named(&mut u);
+    assert!(!shown.iter().any(|(l, _)| l == "Heart badge"), "Kit's group starts out of view");
+    let item = shown.into_iter().find(|(l, _)| l == "Show in its library").expect("the recent sticker's menu").1;
+    click(&mut u, item.center());
+    // The scroll takes a few frames.
+    for _ in 0..30 {
+        u.frame(vec![]);
+    }
+    let focused = u.ctx.memory(|m| m.focused()).expect("a sticker focused");
+    let first = named(&mut u).into_iter().find(|(l, _)| l == "Heart badge").expect("Kit's first sticker in view").1;
+    let focused_rect = u.ctx.read_response(focused).map(|r| r.rect);
+    assert_eq!(focused_rect, Some(first), "the library's first sticker has the focus");
+    assert!(u.app.ui.tool_flyout.is_some(), "the flyout stays open");
 }
 
 #[test]

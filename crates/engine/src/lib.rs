@@ -168,6 +168,8 @@ pub struct Session {
     group_depth: usize,
     /// Nesting depth of [`Session::execute`] (a batch runs its steps inside it).
     exec_depth: usize,
+    /// A command runs as part of the open gesture ([`Session::execute_in_gesture`]).
+    in_gesture: bool,
     /// A change of the font stand-ins made by the commands running now: settled when the outermost
     /// command or group ends ([`fonts::settle_stand_ins`]).
     pub(crate) stand_in_change: Option<fonts::StandInChange>,
@@ -300,6 +302,8 @@ mod board_ink_hold_tests;
 mod board_ink_lasso_tests;
 #[cfg(test)]
 mod board_ink_pens_tests;
+#[cfg(test)]
+mod board_library_sticker_tests;
 #[cfg(test)]
 mod board_link_tests;
 #[cfg(test)]

@@ -141,8 +141,12 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         spec!("object.moveToPage", "Move to page", "{ids?, page}", true, move_to_page),
         spec!("object.setThumbnail", "Set as thumbnail", "{id?}", true, |s, p| {
-            let id = targets(s, p).first().copied().ok_or_else(|| bad("object.setThumbnail", "select a frame"))?;
+            let id = targets(s, p).first().copied();
             let doc = s.doc_mut()?;
+            // Checked before the current cover is cleared, so a refused choice keeps it.
+            let id = id
+                .filter(|&id| super::file::can_be_cover(doc, id))
+                .ok_or_else(|| bad("object.setThumbnail", "select a frame, or a section on a board"))?;
             for n in doc.ids().collect::<Vec<_>>() {
                 if let Some(node) = doc.node(n)
                     && node.plugin_data.contains_key("figcraft.thumbnail")
@@ -150,7 +154,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     doc.get_mut(n)?.plugin_data.remove("figcraft.thumbnail");
                 }
             }
-            doc.get_mut(id)?.plugin_data.insert("figcraft.thumbnail".into(), "true".into());
+            let n = doc.get_mut(id)?;
+            n.plugin_data.insert("figcraft.thumbnail".into(), format!("{:032x}", n.guid.0));
             ok()
         }),
         spec!("object.rasterize", "Rasterize selection", "{ids?, scale? (default 2)}", true, rasterize),
@@ -266,7 +271,17 @@ pub(crate) fn group(s: &mut Session, ids: &[NodeId], name: &str) -> Result<NodeI
 fn wrap(s: &mut Session, p: &Value, cmd: &str, w: Wrap) -> Result<Value> {
     let ids = req_targets(cmd, s, p)?;
     let doc = s.doc_mut()?;
-    let ids = z_sorted(doc, &roots(doc, &ids));
+    let ids = roots(doc, &ids);
+    let parent_of = |i: &NodeId| doc.node(*i).and_then(|n| n.parent);
+    let siblings = ids.first().map(parent_of).is_some_and(|p| ids.iter().all(|i| parent_of(i) == p));
+    let ids = if siblings {
+        // Siblings stack in their parent's order: no need to walk the whole page.
+        let mut ids = ids;
+        ids.sort_by_key(|i| doc.index_in_parent(*i));
+        ids
+    } else {
+        z_sorted(doc, &ids)
+    };
     let top = *ids.last().ok_or_else(|| bad(cmd, "nothing selected"))?;
     let parent = doc.get(top)?.parent.ok_or_else(|| bad(cmd, "can't group a page"))?;
     // Sections sit on the page or in sections, never in frames or groups.
@@ -1083,13 +1098,34 @@ fn layout_add(s: &mut Session, p: &Value) -> Result<Value> {
         }
         ids
     } else {
-        // Wrap non-frames in a new frame without a fill, then add auto layout to it.
-        let r = wrap(s, &json!({"ids": ids}), "layout.add", Wrap::Frame)?;
-        let fid = id_of(&r["id"]).ok_or_else(|| EngineError::Other("wrap failed".into()))?;
-        let f = s.doc_mut()?.get_mut(fid)?;
-        f.fills.clear();
-        f.clip = false;
-        vec![fid]
+        // Wrap the selected layers of each parent in a new frame of their own, without a fill,
+        // then add auto layout to each: siblings stay together, every parent keeps its own.
+        let mut by_parent: Vec<(Option<NodeId>, Vec<NodeId>)> = Vec::new();
+        for i in roots(doc, &ids) {
+            let parent = doc.node(i).and_then(|n| n.parent);
+            match by_parent.iter_mut().find(|(p, _)| *p == parent) {
+                Some((_, siblings)) => siblings.push(i),
+                None => by_parent.push((parent, vec![i])),
+            }
+        }
+        // Number the new frames from one scan of the document rather than one per frame.
+        let first = doc.next_name("Frame");
+        let number = first.strip_prefix("Frame ").and_then(|k| k.parse::<u64>().ok());
+        let mut made = Vec::with_capacity(by_parent.len());
+        for (k, (_, siblings)) in by_parent.into_iter().enumerate() {
+            let mut p = json!({"ids": siblings});
+            // Past the largest number, `wrap` names the frame itself.
+            if let Some(n) = number.and_then(|n| n.checked_add(k as u64)) {
+                p["name"] = json!(format!("Frame {n}"));
+            }
+            let r = wrap(s, &p, "layout.add", Wrap::Frame)?;
+            let fid = id_of(&r["id"]).ok_or_else(|| EngineError::Other("wrap failed".into()))?;
+            let f = s.doc_mut()?.get_mut(fid)?;
+            f.fills.clear();
+            f.clip = false;
+            made.push(fid);
+        }
+        made
     };
     let doc = s.doc_mut()?;
     for f in &targets {
