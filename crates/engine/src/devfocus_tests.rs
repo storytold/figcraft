@@ -148,6 +148,7 @@ fn a_version_preview_keeps_focus_and_its_entry_view() {
     ex(&mut s, "file.saveVersion", json!({"name": "Before the frame"}));
     let a = frame(&mut s, 0.0, "Login");
     ex(&mut s, "node.set", json!({"ids": [a], "props": {"devStatus": "readyForDev"}}));
+    ex(&mut s, "file.saveVersion", json!({"name": "With the frame"}));
     ex(&mut s, "page.select", json!({"id": first}));
     let view = &mut s.ds_mut().unwrap().view;
     let entry = (-120.5, 480.0, 3.0);
@@ -161,6 +162,12 @@ fn a_version_preview_keeps_focus_and_its_entry_view() {
     assert_eq!(s.page().unwrap(), first);
     ex(&mut s, "view.zoom50", json!({}));
     ex(&mut s, "view.pan", json!({"dx": 5, "dy": -3}));
+    let view = &s.ds().unwrap().view;
+    let preview_view = (view.cx, view.cy, view.zoom);
+    ex(&mut s, "version.preview", json!({"index": 1}));
+    let view = &s.ds().unwrap().view;
+    assert_eq!((view.cx, view.cy, view.zoom), preview_view, "switching versions keeps the preview viewport");
+    assert_eq!(s.page().unwrap(), first);
     ex(&mut s, "version.exitPreview", json!({}));
     assert_eq!(s.page().unwrap(), second);
     assert_eq!(focused(&s), Some(a));

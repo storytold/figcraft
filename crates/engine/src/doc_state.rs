@@ -519,16 +519,14 @@ impl DocState {
 
     /// Show `version` in place of the document (or switch to it from another preview).
     pub fn start_preview(&mut self, id: &str, name: &str, time: u64, doc: Arc<Document>) {
-        self.end_preview();
-        self.preview = Some(VersionPreview {
-            id: id.to_string(),
-            name: name.to_string(),
-            time,
-            doc: std::mem::replace(&mut self.doc, doc),
-            selection: std::mem::take(&mut self.selection),
-            page: self.page,
-            view: (self.view.cx, self.view.cy, self.view.zoom),
-        });
+        let previous_doc = std::mem::replace(&mut self.doc, doc);
+        let previous_selection = std::mem::take(&mut self.selection);
+        // A switch replaces the displayed snapshot while the original live state stays suspended.
+        let (doc, selection, page, view) = match self.preview.take() {
+            Some(live) => (live.doc, live.selection, live.page, live.view),
+            None => (previous_doc, previous_selection, self.page, (self.view.cx, self.view.cy, self.view.zoom)),
+        };
+        self.preview = Some(VersionPreview { id: id.to_string(), name: name.to_string(), time, doc, selection, page, view });
         self.page = Some(self.page)
             .filter(|pg| self.doc.pages.contains(pg))
             .or_else(|| self.doc.current_page.filter(|pg| self.doc.pages.contains(pg)))
