@@ -4,9 +4,9 @@ use super::instance::preferred_arg;
 use super::variants::{fit_set, wrap_in_set};
 use super::{
     BTreeMap, Document, NodeId, NodeKind, PROP_BINDING, PropDef, Result, SLOT, Session, Value, VariableType, VariableValue, bad, boolean,
-    default_variant, find_variant, get, id, id_of, inside_instance, instances_of, json, main_of, ok, owning_component, prop_default_value,
-    req_string, req_targets, set_boolean_default, set_value_default, slot_edited, slots_of, string, takes_value, targets, variant_conflicts,
-    variant_name, variant_options, variant_props, variant_set,
+    default_variant, find_variant, get, id, id_of, inside_instance, instances_of, json, main_of, malformed_variants, ok, owning_component,
+    prop_default_value, req_string, req_targets, set_boolean_default, set_value_default, slot_edited, slots_of, string, takes_value, targets,
+    variant_conflicts, variant_name, variant_options, variant_props, variant_set,
 };
 use crate::components::{instance_prop_list, prop_list};
 
@@ -728,5 +728,6 @@ pub(crate) fn describe_props(doc: &Document, id: NodeId) -> Value {
     }
     let set = variant_set(doc, comp);
     let conflicts = set.map(|s| variant_conflicts(doc, s)).unwrap_or_default();
-    json!({"component": comp, "set": set, "properties": list, "conflicts": conflicts})
+    let malformed = set.map(|s| malformed_variants(doc, s)).unwrap_or_default();
+    json!({"component": comp, "set": set, "properties": list, "conflicts": conflicts, "malformed": malformed})
 }
