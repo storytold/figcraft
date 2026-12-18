@@ -11,7 +11,8 @@
 //! - A layer inside a component: bind its visibility / text / instance to a property, or make a
 //!   frame a slot.
 //! - A slot inside an instance (and an instance's slot properties): fill it with components
-//!   (preferred ones first), select it, reset it to the main's default content.
+//!   (preferred ones first, then local ones and those of enabled libraries), select it, reset it
+//!   to the main's default content.
 
 use egui::{Id, Sense, Ui, vec2};
 use figcraft_doc::{Document, Node, NodeId, NodeKind, PropDef, SlotSettings, VariableType};
@@ -220,20 +221,24 @@ fn slot_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, slot: NodeId, nam
     row(ui, 32.0, |ui| {
         prop_label(ui, name, Icon::Slot);
         let w = ui.available_width().max(60.0);
-        slot_fill(app, ui, doc, slot, preferred, fill_choices(&comps, only_preferred), w);
+        slot_fill(app, ui, doc, slot, preferred, &comps, only_preferred, w);
     });
 }
 
-/// The components a slot's fill menu lists after its preferred ones: none when it takes only
-/// preferred components, else every local component `comps`.
-fn fill_choices(comps: &[(NodeId, String)], only_preferred: bool) -> &[(NodeId, String)] {
-    if only_preferred { &[] } else { comps }
-}
-
-/// The fill menu of slot `slot` inside an instance: its preferred components first, then every
-/// component of `comps` ([`fill_choices`]), under a search field as in the swap menus; then, in
-/// place while those scroll, select the slot and reset it to the main's default content.
-fn slot_fill(app: &mut FigApp, ui: &mut Ui, doc: &Document, slot: NodeId, preferred: &[NodeId], comps: &[(NodeId, String)], w: f32) {
+/// The fill menu of slot `slot` inside an instance: its preferred components first, then (unless
+/// it takes `only_preferred` ones) every local component of `comps` and the published components
+/// of enabled libraries, under a search field as in the swap menus; then, in place while those
+/// scroll, select the slot and reset it to the main's default content.
+fn slot_fill(
+    app: &mut FigApp,
+    ui: &mut Ui,
+    doc: &Document,
+    slot: NodeId,
+    preferred: &[NodeId],
+    comps: &[(NodeId, String)],
+    only_preferred: bool,
+    w: f32,
+) {
     let edited = slot_edited(doc, slot);
     let label = match (edited, doc.node(slot).map_or(0, |n| n.children.len())) {
         (false, 0) => tr("Empty").to_string(),
@@ -242,12 +247,14 @@ fn slot_fill(app: &mut FigApp, ui: &mut Ui, doc: &Document, slot: NodeId, prefer
     };
     let resp = widgets::dropdown(ui, &label, w, Some(Icon::Slot)).on_hover_text(tr("Add content to this slot"));
     let groups = || {
-        let preferred: Vec<(NodeId, &str)> = preferred.iter().filter_map(|c| doc.node(*c).map(|n| (*c, n.name.as_str()))).collect();
-        // Never a component the slot is part of.
-        let all: Vec<(NodeId, &str)> = comps.iter().filter(|(c, _)| !doc.is_ancestor(*c, slot)).map(|(c, n)| (*c, n.as_str())).collect();
-        let mut groups = vec![(Some(tr("Preferred")), preferred)];
-        if !comps.is_empty() {
+        let local = |c: NodeId, n| (SwapTarget::Local(c), n);
+        let preferred = preferred.iter().filter_map(|c| doc.node(*c).map(|n| local(*c, n.name.as_str()))).collect();
+        let mut groups: CompGroups<SwapTarget> = vec![(Some(tr("Preferred")), preferred)];
+        if !only_preferred {
+            // Never a component the slot is part of.
+            let all = comps.iter().filter(|(c, _)| !doc.is_ancestor(*c, slot)).map(|(c, n)| local(*c, n.as_str())).collect();
             groups.push((Some(tr("All components")), all));
+            groups.extend(library_groups(app, doc));
         }
         groups
     };
@@ -262,8 +269,15 @@ fn slot_fill(app: &mut FigApp, ui: &mut Ui, doc: &Document, slot: NodeId, prefer
             ui.close();
         }
     };
-    if let Some(c) = component_menu_with(ui, &resp, w.max(200.0), groups, |_| false, false, Some(footer)) {
-        app.run("instance.slotInsert", json!({"id": slot, "component": c.0}));
+    match component_menu_with(ui, &resp, w.max(200.0), groups, |_| false, false, Some(footer)) {
+        Some(SwapTarget::Local(c)) => {
+            app.run("instance.slotInsert", json!({"id": slot, "component": c.0}));
+        }
+        Some(SwapTarget::Library(lib, key)) => {
+            let params = with_library_component(tr("Add content to this slot"), lib, key, "instance.slotInsert", json!({"id": slot}));
+            app.run("command.batch", params);
+        }
+        None => {}
     }
     if let Some((name, params)) = cmd {
         app.run(name, params);
@@ -1101,11 +1115,8 @@ fn instance_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, n: &Node) {
                     app.run("instance.swap", json!({"ids": [id], "component": c.0}));
                 }
                 SwapTarget::Library(lib, key) => {
-                    // Import and swap in one undo step, with the same override rules as a local pick.
-                    let params = json!({"label": tr("Swap instance"), "commands": [
-                        {"command": "library.import", "params": {"library": lib, "component": key}},
-                        {"command": "instance.swap", "params": {"ids": [id], "component": {"$step": 0, "field": "component"}}}
-                    ]});
+                    // The same override rules as a local pick.
+                    let params = with_library_component(tr("Swap instance"), lib, key, "instance.swap", json!({"ids": [id]}));
                     app.run("command.batch", params);
                 }
             }
@@ -1299,7 +1310,7 @@ fn instance_props(app: &mut FigApp, ui: &mut Ui, doc: &Document, ids: &[NodeId],
                 PropDef::Variant { .. } => {}
                 PropDef::Slot { preferred, settings } => {
                     if let Some((slot, _)) = slots.iter().find(|(_, name)| *name == k) {
-                        slot_fill(app, ui, doc, *slot, &preferred, fill_choices(comps, settings.preferred_only), w);
+                        slot_fill(app, ui, doc, *slot, &preferred, comps, settings.preferred_only, w);
                     }
                 }
             }
@@ -1347,14 +1358,15 @@ pub(crate) fn swap_dropdown(
 /// A component menu's groups: a heading (or none) and its components (id, name).
 type CompGroups<'a, T> = Vec<(Option<&'a str>, Vec<(T, &'a str)>)>;
 
+/// A component a swap or slot menu offers: a local one, or one of an enabled library (its id
+/// and the component's id there).
 #[derive(Clone, Copy)]
 enum SwapTarget<'a> {
     Local(NodeId),
     Library(&'a str, NodeId),
 }
 
-/// Local components by page, then published components by enabled library. Snapshot ids
-/// are only meaningful within their library, even when they coincide with a local id.
+/// Local components by page, then [`library_groups`].
 fn swap_groups<'a>(app: &'a FigApp, doc: &'a Document, comps: &'a [(NodeId, String)]) -> CompGroups<'a, SwapTarget<'a>> {
     let mut groups: CompGroups<SwapTarget> = Vec::new();
     let mut page = None;
@@ -1368,11 +1380,27 @@ fn swap_groups<'a>(app: &'a FigApp, doc: &'a Document, comps: &'a [(NodeId, Stri
             cs.push((SwapTarget::Local(*c), name.as_str()));
         }
     }
-    for (link, lib) in library::read_libraries(&app.session.libraries, doc) {
-        let rows = lib.manifest.components.iter().filter(|a| a.published).map(|a| (SwapTarget::Library(&link.id, a.id), a.name.as_str())).collect();
-        groups.push((Some(&lib.manifest.name), rows));
-    }
+    groups.extend(library_groups(app, doc));
     groups
+}
+
+/// The published components of each enabled library, under its name. Snapshot ids are only
+/// meaningful within their library, even when they coincide with a local id.
+fn library_groups<'a>(app: &'a FigApp, doc: &'a Document) -> impl Iterator<Item = (Option<&'a str>, Vec<(SwapTarget<'a>, &'a str)>)> {
+    library::read_libraries(&app.session.libraries, doc).map(|(link, lib)| {
+        let rows = lib.manifest.components.iter().filter(|a| a.published).map(|a| (SwapTarget::Library(&link.id, a.id), a.name.as_str())).collect();
+        (Some(lib.manifest.name.as_str()), rows)
+    })
+}
+
+/// The `command.batch` params that import library `lib`'s component `key` and run `command` with
+/// `params` on it (its `component` set to the imported copy), as one undo step `label`.
+fn with_library_component(label: &str, lib: &str, key: NodeId, command: &str, mut params: Value) -> Value {
+    params["component"] = json!({"$step": 0, "field": "component"});
+    json!({"label": label, "commands": [
+        {"command": "library.import", "params": {"library": lib, "component": key}},
+        {"command": command, "params": params}
+    ]})
 }
 
 /// `comps` as one group's components.

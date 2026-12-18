@@ -821,6 +821,14 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                     !sel.is_empty() && sel.iter().all(|id| doc.node(*id).and_then(figcraft_engine::cmd::image::top_image_fill).is_some())
                 });
                 let crop = images && sel.len() == 1;
+                // Instances of one main offer the components related to it to swap to.
+                let related = app
+                    .session
+                    .doc()
+                    .ok()
+                    .and_then(|doc| Some(related_components(doc, shared_main(doc, &ids)?, &crate::component_panel::local_components(app, ui, doc))))
+                    .unwrap_or_default();
+                let swap = i18n::command("instance.swap", "Swap instance");
                 let copy_link = i18n::command("edit.copyLink", "Copy link to selection");
                 let mut entries: Vec<(&str, &str)> = if has_sel {
                     vec![
@@ -903,6 +911,9 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                     && let Some(at) = entries.iter().position(|e| e.1 == "component.create")
                 {
                     entries[at] = (tr("Go to main component"), "component.goToMain");
+                    if !related.is_empty() {
+                        entries.insert(at + 1, (&*swap, SWAP_RELATED));
+                    }
                 }
                 // A component or component set has nothing to create (#892).
                 if app.session.doc().ok().is_some_and(|doc| !figcraft_engine::cmd::component::can_create(doc, &ids)) {
@@ -946,6 +957,22 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                         }
                         continue;
                     }
+                    if *id == SWAP_RELATED {
+                        let picked = submenu(ui, SWAP_RELATED, label, &t, |ui| {
+                            let mut picked = None;
+                            for (c, name) in &related {
+                                if item(ui, name, "", true, false, &t) {
+                                    picked = Some(*c);
+                                }
+                            }
+                            picked
+                        });
+                        if let Some(c) = picked {
+                            app.run("instance.swap", json!({"ids": ids, "component": c.0}));
+                            close = true;
+                        }
+                        continue;
+                    }
                     let sc = crate::shortcuts::shortcut(id).unwrap_or("");
                     if item(ui, label, sc, available(id), false, &t) {
                         if *id == "edit.paste" {
@@ -978,6 +1005,48 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
 
 /// The context menu's Copy as submenu: its key in the tree, and the marker row in the entries.
 const COPY_AS: &str = "Copy as";
+
+/// The context menu's submenu of components related to an instance's main: its key in the tree,
+/// and the marker row in the entries.
+const SWAP_RELATED: &str = "Swap related";
+
+/// The main component the instances `ids` share (a variant's is its set, as in the swap menus), if
+/// they are all instances of one main that is in the file.
+fn shared_main(doc: &figcraft_doc::Document, ids: &[figcraft_doc::NodeId]) -> Option<figcraft_doc::NodeId> {
+    let main_of = |i: &figcraft_doc::NodeId| match doc.node(*i).map(|n| &n.kind) {
+        Some(figcraft_doc::NodeKind::Instance { component, .. }) => {
+            Some(figcraft_engine::components::variant_set(doc, *component).unwrap_or(*component))
+        }
+        _ => None,
+    };
+    let main = ids.first().and_then(main_of)?;
+    (doc.contains(main) && ids.iter().all(|i| main_of(i) == Some(main))).then_some(main)
+}
+
+/// The components of `comps` related to `main`, not `main` itself: those in the same nearest
+/// enclosing frame (groups and sections between don't count, and a main with no frame around it
+/// has none), or named under the same slash folders ("Icons/…"), each segment trimmed as in the
+/// Assets panel.
+fn related_components(
+    doc: &figcraft_doc::Document,
+    main: figcraft_doc::NodeId,
+    comps: &[(figcraft_doc::NodeId, String)],
+) -> Vec<(figcraft_doc::NodeId, String)> {
+    let frame = |id| doc.ancestors(id).into_iter().find(|a| doc.node(*a).is_some_and(|n| matches!(n.kind, figcraft_doc::NodeKind::Frame)));
+    fn folders(name: &str) -> Vec<&str> {
+        let mut parts: Vec<&str> = name.split('/').map(str::trim).filter(|p| !p.is_empty()).collect();
+        parts.pop();
+        parts
+    }
+    let (main_frame, main_folders) = (frame(main), doc.node(main).map(|m| folders(&m.name)).unwrap_or_default());
+    comps
+        .iter()
+        .filter(|(c, name)| {
+            *c != main && ((main_frame.is_some() && frame(*c) == main_frame) || (!main_folders.is_empty() && folders(name) == main_folders))
+        })
+        .cloned()
+        .collect()
+}
 
 #[cfg(test)]
 mod plugin_gate_tests {
