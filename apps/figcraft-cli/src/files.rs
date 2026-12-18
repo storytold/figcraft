@@ -492,7 +492,7 @@ fn refuse_dropping_images_from_script(input: Option<(&str, usize)>, active: &fig
 pub fn convert(input: &str, out: &str, libraries: &[String], strict: bool, io: &mut Io) -> CliResult<i32> {
     let (loaded, _) = figcraft_engine::cmd::file::load_path(input, None).map_err(|e| CliError::Failed(format!("can't open {input}: {e}")))?;
     refuse_dropping_images(input, out, loaded.images_past_budget)?;
-    if ext(input) == "penpot" {
+    if matches!(ext(input).as_str(), "penpot" | "xd") {
         for note in &loaded.issues {
             errln!(io, "note: {note}");
         }

@@ -336,3 +336,58 @@ fn a_skipped_twin_past_the_limit_still_leaves_text_unlinked() {
     assert_eq!(named(&doc, "Title").styles.text, None, "the skipped twin makes the match ambiguous");
     assert_eq!(named(&doc, "Text").styles.text.as_deref(), Some("xd-text-1"), "unique matches still link");
 }
+
+#[test]
+fn a_member_with_too_many_json_values_is_refused() {
+    let dense = format!("[{}0]", "0,".repeat(super::MAX_JSON_VALUES));
+    let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    z.start_file("mimetype", SimpleFileOptions::default()).unwrap();
+    z.write_all(b"application/vnd.adobe.sparkler.project+dcxucf").unwrap();
+    z.start_file("manifest", SimpleFileOptions::default()).unwrap();
+    z.write_all(dense.as_bytes()).unwrap();
+    let bytes = z.finish().unwrap().into_inner();
+    let err = import(&bytes, "dense.xd").unwrap_err().to_string();
+    assert!(err.contains("value budget"), "{err}");
+}
+
+/// An archive whose manifest, shared resources and `artboard-a1` each carry that many extra JSON
+/// values: every member fits the budget alone, together they can pass it.
+fn padded_archive(manifest_pad: usize, resources_pad: usize, board_pad: usize) -> Vec<u8> {
+    let pad = |n: usize| format!(r#""pad": [{}0]"#, "0,".repeat(n));
+    let bounds = r#"{"x": 0, "y": 0, "width": 400, "height": 300}"#;
+    let board_entry = format!(r#"{{"path": "artboard-a1", "name": "Home", "uxdesign#bounds": {bounds}}}"#);
+    let artwork = format!(r#"{{"path": "artwork", "children": [{{"path": "pasteboard"}}, {board_entry}]}}"#);
+    let manifest = format!(r#"{{"children": [{artwork}], {}}}"#, pad(manifest_pad));
+    let resources = format!(r#"{{"resources": {{}}, {}}}"#, pad(resources_pad));
+    let board = format!(r#"{{"children": [{{"type": "artboard", "artboard": {{"children": []}}}}], {}}}"#, pad(board_pad));
+    let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    z.start_file("mimetype", SimpleFileOptions::default()).unwrap();
+    z.write_all(b"application/vnd.adobe.sparkler.project+dcxucf").unwrap();
+    for (name, body) in [
+        ("manifest", manifest),
+        ("resources/graphics/graphicContent.agc", resources),
+        ("artwork/pasteboard/graphics/graphicContent.agc", r#"{"children": []}"#.to_string()),
+        ("artwork/artboard-a1/graphics/graphicContent.agc", board),
+    ] {
+        z.start_file(name, SimpleFileOptions::default()).unwrap();
+        z.write_all(body.as_bytes()).unwrap();
+    }
+    z.finish().unwrap().into_inner()
+}
+
+#[test]
+fn shared_resources_over_the_budget_are_skipped_with_a_note() {
+    let part = super::MAX_JSON_VALUES * 3 / 8;
+    let (doc, warnings) = import(&padded_archive(part * 2, part, 0), "design.xd").unwrap();
+    assert!(warnings.iter().any(|w| w.contains("shared colors")), "{warnings:?}");
+    assert!(doc.nodes().any(|n| n.name == "Home"), "the artboards still open");
+}
+
+#[test]
+fn json_members_draw_on_one_budget() {
+    let part = super::MAX_JSON_VALUES * 3 / 8;
+    let (doc, warnings) = import(&padded_archive(part, part, part), "design.xd").unwrap();
+    assert!(!warnings.iter().any(|w| w.contains("shared colors")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains("damaged were skipped")), "the artboard past the shared budget is skipped: {warnings:?}");
+    assert!(!doc.nodes().any(|n| n.name == "Home"));
+}

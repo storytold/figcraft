@@ -45,6 +45,8 @@ const MAX_ENTRIES: u64 = 100_000;
 /// Most bytes all members read may expand to together, and most one JSON member may.
 const MAX_TOTAL: u64 = 1 << 30;
 const MAX_JSON: u64 = 256 << 20;
+/// Most JSON values (containers and members) all parsed members may hold together.
+const MAX_JSON_VALUES: usize = 4_000_000;
 const MAX_NOTES: usize = 100;
 /// Longest SVG path data read for one shape.
 const MAX_PATH: usize = 4 << 20;
@@ -67,10 +69,18 @@ pub fn import(bytes: &[u8], name: &str) -> Result<(Document, Vec<String>), Forma
     if !zip.read("mimetype", 256).ok().flatten().is_some_and(|m| m.starts_with(MIME)) {
         return Err(corrupt("not an XD file (no XD project type in `mimetype`)"));
     }
-    let manifest = read_json(&mut zip, "manifest")?.ok_or_else(|| corrupt("the file has no `manifest`"))?;
-    let resources = read_json(&mut zip, "resources/graphics/graphicContent.agc").ok().flatten().unwrap_or(Value::Null);
+    let mut json_values = MAX_JSON_VALUES;
+    let manifest = read_json(&mut zip, "manifest", &mut json_values)?.ok_or_else(|| corrupt("the file has no `manifest`"))?;
+    let mut warnings = Vec::new();
+    let resources = match read_json(&mut zip, "resources/graphics/graphicContent.agc", &mut json_values) {
+        Ok(found) => found.unwrap_or(Value::Null),
+        Err(e) => {
+            warnings.push(format!("the shared colors, gradients, clip paths and text styles were skipped ({e})"));
+            Value::Null
+        }
+    };
     let max_nodes = crate::fig::layer_budget(bytes.len());
-    let mut cx = Cx { resources: &resources, warnings: Vec::new(), seen: BTreeSet::new(), ids: 0, nodes: 0, max_nodes, text_styles: BTreeMap::new() };
+    let mut cx = Cx { resources: &resources, warnings, seen: BTreeSet::new(), ids: 0, nodes: 0, max_nodes, text_styles: BTreeMap::new() };
     let definitions = cx.assets();
     let artwork = list(&manifest, "children").iter().find(|c| str_of(c, "path") == Some("artwork"));
     let mut layers = Vec::new();
@@ -79,7 +89,7 @@ pub fn import(bytes: &[u8], name: &str) -> Result<(Document, Vec<String>), Forma
             cx.warn("artboards with an unreadable folder name were skipped");
             continue;
         };
-        let agc = match read_json(&mut zip, &format!("artwork/{folder}/graphics/graphicContent.agc")) {
+        let agc = match read_json(&mut zip, &format!("artwork/{folder}/graphics/graphicContent.agc"), &mut json_values) {
             Ok(Some(agc)) => agc,
             _ => {
                 cx.warn("artboards whose layers are missing or damaged were skipped");
@@ -674,8 +684,31 @@ fn argb_color(v: u64) -> Value {
     json!({"r": ch(16), "g": ch(8), "b": ch(0), "a": ch(24)})
 }
 
-fn read_json(zip: &mut craft_zip::Archive<'_>, name: &str) -> Result<Option<Value>, FormatError> {
+/// Read a JSON member, refusing it before serde builds its tree when it would take `values` (the
+/// import-wide budget) below zero. Outside strings each container, comma and colon covers at least
+/// one value or key, and the root counts one, so this overestimates; serde still checks the syntax.
+fn read_json(zip: &mut craft_zip::Archive<'_>, name: &str, values: &mut usize) -> Result<Option<Value>, FormatError> {
     let Some(bytes) = zip.read(name, MAX_JSON).map_err(|e| corrupt(e.to_string()))? else { return Ok(None) };
+    let (mut count, mut quoted, mut escaped) = (1_usize, false, false);
+    for &byte in &bytes {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                quoted = false;
+            }
+        } else if byte == b'"' {
+            quoted = true;
+        } else if matches!(byte, b'[' | b'{' | b',' | b':') {
+            count += 1;
+        }
+    }
+    if count > *values {
+        return Err(corrupt(format!("{name}: JSON structure exceeds import value budget")));
+    }
+    *values -= count;
     serde_json::from_slice(&bytes).map(Some).map_err(|e| corrupt(format!("{name}: {e}")))
 }
 

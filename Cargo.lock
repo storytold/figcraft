@@ -3101,6 +3101,7 @@ dependencies = [
  "figcraft-text",
  "serde_json",
  "thiserror 2.0.21",
+ "zip",
 ]
 
 [[package]]
