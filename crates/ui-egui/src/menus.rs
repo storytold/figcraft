@@ -18,6 +18,8 @@ mod palette;
 mod select_layer;
 mod tree;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use clipboard::decode_pasted_image;
 pub use clipboard::paste;
 pub(crate) use clipboard::paste_event;
 use clipboard::text_layers_text;
@@ -832,9 +834,18 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                 // Instances of one main offer the components related to it to swap to.
                 let related = app
                     .session
-                    .doc()
+                    .ds()
                     .ok()
-                    .and_then(|doc| Some(related_components(doc, shared_main(doc, &ids)?, &crate::component_panel::local_components(app, ui, doc))))
+                    .and_then(|ds| {
+                        let doc = &ds.doc;
+                        let main = shared_main(doc, &ids)?;
+                        Some(crate::selection_cache::cached(ui.ctx(), "canvas_swap_choices", doc, &ids, &[], || {
+                            let mut related = related_components(doc, main, &crate::component_panel::local_components(app, ui, doc));
+                            let mut allowed = figcraft_engine::components::swap_cycle_filter(doc, &ids);
+                            related.retain(|(c, _)| allowed(*c));
+                            std::sync::Arc::new(related)
+                        }))
+                    })
                     .unwrap_or_default();
                 let swap = i18n::command("instance.swap", "Swap instance");
                 let copy_link = i18n::command("edit.copyLink", "Copy link to selection");
@@ -885,6 +896,13 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                         (tr("Pixel grid"), "view.pixelGrid"),
                     ]
                 };
+                let restore;
+                if let [id] = ids.as_slice()
+                    && app.session.doc().is_ok_and(|doc| figcraft_engine::cmd::file::is_chosen_cover(doc, *id))
+                {
+                    restore = i18n::command("object.restoreThumbnail", "Restore default thumbnail");
+                    entries.insert(0, (&restore, "object.restoreThumbnail"));
+                }
                 if let Some(label) = section_toggle
                     && let Some(at) = entries.iter().position(|e| e.1 == "object.toggleLock")
                 {
@@ -968,7 +986,7 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                     if *id == SWAP_RELATED {
                         let picked = submenu(ui, SWAP_RELATED, label, &t, |ui| {
                             let mut picked = None;
-                            for (c, name) in &related {
+                            for (c, name) in related.iter() {
                                 if item(ui, name, "", true, false, &t) {
                                     picked = Some(*c);
                                 }
@@ -976,7 +994,9 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                             picked
                         });
                         if let Some(c) = picked {
-                            app.run("instance.swap", json!({"ids": ids, "component": c.0}));
+                            if !dev_mode_refuses(app, "instance.swap") {
+                                app.run("instance.swap", json!({"ids": ids, "component": c.0}));
+                            }
                             close = true;
                         }
                         continue;

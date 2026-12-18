@@ -1706,6 +1706,7 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   its value as the arrow keys do (up adds, Shift the big step; a trackpad steps every 24 points);
   off by default, when the wheel only scrolls the panels. A field without the keyboard never takes
   the wheel (#286).
+- `pref.showNewMasks {on?}` makes new masks start with **Show mask** enabled. Defaults to off.
 - `pref.shapeColorFromSelection {on?}`: New shapes use the selected layer's color (off by
   default). On, rectangles, ellipses, polygons and stars drawn or clicked with their tools take the
   top visible solid fill of the selected layer, over the default properties; with nothing selected,
@@ -2082,7 +2083,8 @@ build has no file system, so there the commands that read library files return a
   (`variable.update {variable, hiddenFromPublishing: true}`). Components, styles and variables that
   published assets use (a component's bound variables, a variable's alias targets) come along,
   unoffered. Each asset keeps the version it last changed in; publishing with no changes is refused.
-  Save the file (`file.save`) so other files see the new version.
+  To publish branch edits, merge them with `branch.merge`, then run `library.publish` from the main
+  tab. Save the file (`file.save`) so other files see the new version.
 - **Enable**: `library.add {path}` / `library.remove {id}` (id, name or path) / `library.list
   {assets?}` (versions, pending updates, errors; with `assets: true` each library's components,
   styles, variable collections (with their modes) and variables, and what this file can publish). Libraries are read read-only with size limits, and read
@@ -2091,7 +2093,7 @@ build has no file system, so there the commands that read library files return a
   page point, default the view's centre) copies the component, with the components and styles it
   uses, into the file as a read-only main component and places an instance; `library.import
   {library, component}` only copies it (then `instance.create`, `instance.swap`…);
-  `library.swapAt {library, component, x, y}` copies it and swaps the instance at that page point to
+  `library.swapAt {library, component, x, y, nested?}` copies it and swaps the instance at that page point to
   it (as `instance.swapAt`, below).
   `library.applyStyle {library, style, ids?, target?}` copies a style in (linked, read-only) and
   applies it. Instances of library components behave like any instance: overrides, properties,
@@ -2140,8 +2142,9 @@ A file kept on a `figcraft-server` ([`server.md`](server.md#team-libraries)) can
 other files use through one of its share links. Each call waits for the server (a few seconds at
 most when it can't be reached).
 
-- `library.publishToServer {server?, key?, description?, include?, exclude?}` publishes the active
-  document's library as the next version of the one the server keeps under the file (selection and
+- `library.publishToServer {server?, key?, description?, include?, exclude?}` refuses requests from
+  a branch tab before uploading anything. Merge the edits with `branch.merge`, then publish from
+  the main tab. This publishes the next library version the server keeps under the file (selection and
   per-asset versions as `library.publish`, following the server's version): `server` is an edit
   link of the file, or omit it while the document is in a live session on a server with edit
   access; with the server's address and key (`ws://host:47900/?key=…`, or `key`) the document is
@@ -2205,7 +2208,10 @@ most when it can't be reached).
   thumbnail) is the one in the set's top-left corner; `component.editProperty {name, default}`
   moves the chosen variant there, `{name, index}` reorders variant properties (the variants'
   names follow). `component.properties` on a set reports `conflicts`: variants sharing one
-  combination of values.
+  combination of values, and `malformed`: variants whose name isn't a list of `Property=Value`
+  pairs (such as `Busy`) or that names a property twice, whose values can't be chosen until they
+  are renamed. Deleting the last variant property names every variant `Default`. A set with
+  those names reports no malformed variants.
 - **Boolean properties**: on the main component, a boolean property's value is the visibility of
   the layers bound to it. `component.addProperty {type: "boolean", default, layer}`,
   `component.bindProperty {field: "visible"}` and `component.editProperty {name, default}` show or
@@ -2233,11 +2239,12 @@ most when it can't be reached).
   swapped on their own (an override of the instance they're in); a swapped nested instance keeps
   what its outer main overrode on matching layers as its own, so later edits of those in the main
   don't reach it.
-- `instance.swapAt {component, x, y}` swaps the instance at a page point: of the instances under
+- `instance.swapAt {component, x, y, nested?}` swaps the instance at a page point: of the instances under
   it (innermost first), the first showing a variant of the same component set, else the innermost
-  (never one inside the dropped component); only text layers keep their overrides. The Assets
-  panel does this when a component is dropped onto an instance with Alt (Option) held,
-  highlighting that instance while dragging.
+  (never one inside the dropped component); with `nested: true`, the innermost one. Only text
+  layers keep their overrides. The Assets panel does this when a component is dropped onto an
+  instance with Alt (Option) held, highlighting that instance while dragging; with Alt+Ctrl
+  (Option+Command) held, it targets the innermost (nested) instance.
 - Instance swap properties offer **preferred values**: `component.addProperty {type:
   "instanceSwap", default, preferred? [component or set ids]}` and `component.editProperty {name,
   preferred}`; `component.properties` lists them, and the Design panel's swap menus show them first.
@@ -2511,7 +2518,7 @@ JSON text or a path to a regular file of at most 256 MiB;
 `variableCollections` and `variables` under `meta` or at the top level) reads
 one back: a collection joins this file's collection of the same name
 (values matched by mode name, new modes and variables added, a same-named variable of another type
-skipped with a warning; library copies and extended collections are never targets), others are
+skipped with a warning; this name-based merge excludes library copies and extended collections), others are
 added; aliases are checked for loops; a `textStyles` array is read too (a style joins this file's text style of the same name, others are added; bindings follow the imported variables; one to a variable the JSON lacks (unless the style it replaces already holds that id), to a field the style lacks or to a variable of another type is dropped with a warning; at most 10,000 styles and 32 bindings each are read); it returns `{collections, variables, updated, styles: {added, updated}, warnings}`,
 with a warning when the JSON holds no variables (`no variables found: expected meta.variables …`)
 or fewer than its collections list in `variableIds`. A file holding a `$value` reads as DTCG design
@@ -2522,6 +2529,17 @@ modes the export listed, else into the default mode of this file's collection of
 tokens are skipped and counted in `warnings`. The
 Variables editor's Import… and Export… buttons do the same through file dialogs.
 
+To import into one mode, open its column header menu in the Variables editor (right-click or
+focus it and press Shift+F10) and choose **Import into this mode…**. The equivalent command is
+`variable.import {variables, collection, mode}`. Supply both the collection and its mode by
+name or ID. Each source collection contributes values from its mode of the same name, or its
+first mode if there is no match. Variables match by name, and new names create variables.
+If multiple source variables would map to the same name, the command rejects the import.
+This form skips text styles and accepts local extended collections. For an inherited variable,
+a different value creates an override in the selected mode. Importing the parent's value clears
+that override. Resetting the override restores the parent's value. Existing sibling modes keep
+their values.
+
 Strokes take colour styles and variables like fills: `style.apply {style, target: "stroke"}` links
 a colour style to the strokes (`styles.stroke`; edits of the style follow, `style.detach {which:
 "stroke"}` keeps the colour), and `variable.bind` binds `strokeWeight` and each side's weight on its
@@ -2531,10 +2549,10 @@ number variables scoped for stroke weights.
 
 `variable.bind` also binds gradient stops (`fills/<i>/stops/<j>/color`, `strokes/<i>/stops/<j>/color`;
 the binding follows its stop when an earlier stop is removed and its paint when the list is
-reordered) and variant properties of instances (`componentProperties/<property>` with a string
-variable: the instance shows the variant its value names; a value naming no variant changes
-nothing). The colour picker binds the selected stop; the Design panel's variant dropdowns take a
-string variable.
+reordered) and variant properties of instances (`componentProperties/<property>` with a string,
+number or boolean variable: the instance shows the variant its value names, a number or boolean
+as it reads, such as `2` or `true`; a value naming no variant changes nothing). The colour picker binds the selected stop; the Design panel's variant dropdowns take a
+string, number or boolean variable.
 
 ### Comments
 
@@ -3323,7 +3341,9 @@ ask for other permissions); `plugin.directory.publish {path | plugin, server}` a
   (the current view stays when that page was deleted); going to another page by hand (the Pages
   list, selecting a layer there such as a Ready for dev row, opening a comment, undo) ends focus where it is,
   and the next focus starts from the view then. Viewing a saved version suspends focus view
-  (`dev.focus` is refused and `dev.unfocus` leaves it be); Back to current version brings it back. The app shows a bar with the frame's name
+  (`dev.focus` is refused and `dev.unfocus` leaves it be). Switching saved versions keeps the preview's
+  centre and zoom. Back to current version restores the focused frame on its pre-preview page, at its
+  pre-preview centre and zoom. The app shows a bar with the frame's name
   and status, Compare changes, previous / next and exit; `inspect_ui` reports `devFocus`.
 
 ### Effects
