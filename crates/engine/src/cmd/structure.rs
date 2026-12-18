@@ -147,17 +147,25 @@ pub fn specs() -> Vec<CommandSpec> {
             let id = id
                 .filter(|&id| super::file::can_be_cover(doc, id))
                 .ok_or_else(|| bad("object.setThumbnail", "select a frame, or a section on a board"))?;
-            for n in doc.ids().collect::<Vec<_>>() {
-                if let Some(node) = doc.node(n)
-                    && node.plugin_data.contains_key("figcraft.thumbnail")
-                {
-                    doc.get_mut(n)?.plugin_data.remove("figcraft.thumbnail");
-                }
-            }
+            clear_thumbnail(doc)?;
             let n = doc.get_mut(id)?;
             n.plugin_data.insert("figcraft.thumbnail".into(), format!("{:032x}", n.guid.0));
             ok()
         }),
+        spec!(
+            "object.restoreThumbnail",
+            "Restore default thumbnail",
+            "{}  the file's cover goes back to the first page; the chosen frame stays",
+            true,
+            |s, _| {
+                let doc = s.doc_mut()?;
+                if !doc.ids().any(|id| super::file::is_chosen_cover(doc, id)) {
+                    return Err(EngineError::Disabled("object.restoreThumbnail".into(), "the file has no custom thumbnail".into()));
+                }
+                clear_thumbnail(doc)?;
+                ok()
+            }
+        ),
         spec!("object.rasterize", "Rasterize selection", "{ids?, scale? (default 2)}", true, rasterize),
         spec!("vector.reverse", "Reverse path direction", "{ids?}", true, |s, p| {
             for i in req_targets("vector.reverse", s, p)? {
@@ -1160,6 +1168,15 @@ fn layout_add(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.set_selection(targets.clone());
     Ok(json!({"ids": targets}))
+}
+
+/// Takes the custom thumbnail flag off every layer, including copies of a former cover.
+fn clear_thumbnail(doc: &mut Document) -> Result<()> {
+    let flagged: Vec<NodeId> = doc.ids().filter(|n| doc.node(*n).is_some_and(|node| node.plugin_data.contains_key("figcraft.thumbnail"))).collect();
+    for n in flagged {
+        doc.get_mut(n)?.plugin_data.remove("figcraft.thumbnail");
+    }
+    Ok(())
 }
 
 fn move_to_page(s: &mut Session, p: &Value) -> Result<Value> {
