@@ -17,6 +17,8 @@ use crate::live::{
 };
 use crate::{EngineError, Session};
 
+mod private;
+
 /// What the link was asked to do, and the events it hands out next (as the session started last).
 #[derive(Default)]
 struct Script {
@@ -33,6 +35,8 @@ struct Script {
     /// Asked to open a private session to other networks, or to close it.
     outside: Vec<bool>,
     answered: Vec<(u64, u32, bool)>,
+    /// What the session says of the next answers: why whoever was to be let in didn't get in.
+    not_let_in: Option<String>,
     events: Vec<Event>,
     session: u64,
 }
@@ -131,8 +135,9 @@ impl LiveLink for Link {
         Some(WayIn { url: mock_url(&link), link })
     }
     fn answer(&mut self, session: u64, request: u32, admit: bool) -> Result<(), String> {
-        self.0.lock().unwrap().answered.push((session, request, admit));
-        Ok(())
+        let mut s = self.0.lock().unwrap();
+        s.answered.push((session, request, admit));
+        s.not_let_in.clone().map_or(Ok(()), Err)
     }
     fn leave(&mut self, session: u64) {
         self.0.lock().unwrap().left.push(session);

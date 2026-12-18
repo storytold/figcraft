@@ -236,6 +236,8 @@ pub(super) enum HubIn {
     Answer {
         request: u32,
         admit: bool,
+        /// Told what came of it: why they didn't get in, when they were to be let in and didn't.
+        done: SyncSender<Result<(), String>>,
     },
     /// Cut every connection without a word (tests: a network failure).
     #[cfg(test)]

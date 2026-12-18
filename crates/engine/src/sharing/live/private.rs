@@ -153,7 +153,11 @@ pub(super) fn outside(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(p) = s.live.sessions.get_mut(&id).and_then(|l| l.private.as_mut()) {
         p.attempt = attempt;
     }
-    set_outside(s, id, if on { Outside::Asking } else { Outside::Off });
+    // Off again while the router still has the port: nothing new was asked of it, so that stands.
+    let kept = s.live.sessions.get(&id).and_then(|l| l.private.as_ref()).is_some_and(|p| matches!(p.outside, Outside::Kept(_)));
+    if on || !kept {
+        set_outside(s, id, if on { Outside::Asking } else { Outside::Off });
+    }
     Ok(s.live_summary())
 }
 
@@ -174,10 +178,16 @@ pub(super) fn outside_now(s: &mut Session, id: SessionId, attempt: u32, r: std::
 /// The router didn't remove the port of private session `id` when attempt `attempt` was turned off.
 /// Said also when the session is over (Stop sharing): the port is the router's to keep either way.
 pub(super) fn outside_kept(s: &mut Session, id: SessionId, attempt: u32, why: String) {
+    let private = s.live.sessions.get(&id).and_then(|l| l.private.as_ref());
+    // Asked again meanwhile: that attempt has the port now, and the host must not be told to
+    // remove what people come in through.
+    if private.is_some_and(|p| p.attempt != attempt) {
+        return;
+    }
+    // Turned off, or failed (a renewal the router stopped answering): either way it is still there.
+    let shows = private.is_some_and(|p| matches!(p.outside, Outside::Off | Outside::Failed(_)));
     s.message = Some(format!("Your router kept the port open: {why}. Remove the FigCraft entry in its settings"));
-    // Asked again meanwhile: that attempt has the port now.
-    let off = |p: &&Private| p.attempt == attempt && p.outside == Outside::Off;
-    if s.live.sessions.get(&id).and_then(|l| l.private.as_ref()).filter(off).is_some() {
+    if shows {
         set_outside(s, id, Outside::Kept(why));
     }
 }

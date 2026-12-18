@@ -817,7 +817,8 @@ resuming with its offline edits, and leaving the session going back to snapshot 
     router itself has no public address (the provider shares one between customers).
     Only a router that answers from a local address and describes itself at that same address is
     asked. Guests need nothing new. Turned off and on again, the new request waits until the old
-    mapping is removed, and news of an earlier request is ignored (each is numbered). The address
+    one has finished with the router (at most 30 seconds; whether or not the router removed the
+    mapping), and news of an earlier request is ignored (each is numbered). The address
     is given out only while the router confirms both the mapping and a public address. A router
     that doesn't remove the mapping when asked is reported (`private.outside.status` `kept`): the
     port may still be open there, though an invite and the host are still needed to get in.

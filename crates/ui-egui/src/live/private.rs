@@ -138,12 +138,14 @@ fn code_text(k: &Knock) -> String {
 /// their invite, in the words the invite link shows. The popover and the canvas banner both draw
 /// this, so the host reads the same label wherever they answer.
 ///
-/// The buttons are named after the request, not after where they sit: when the person in front
-/// stops waiting between a press and its release, the next person's buttons take their place, and
-/// a click must not carry over to someone the host hasn't looked at.
+/// The buttons are named after the session and the request, not after where they sit: when the
+/// person in front stops waiting between a press and its release, or the host switches to another
+/// file with its own session (each numbers its requests from one), other buttons take their place,
+/// and a click must not carry over to someone the host hasn't looked at.
 fn answer_buttons(app: &mut FigApp, ui: &mut Ui, t: &Tokens, k: &Knock) {
     widgets::label(ui, access_label(k.access), t.text);
-    ui.push_id(("knock", k.id), |ui| {
+    let session = app.session.live().id;
+    ui.push_id(("knock", session, k.id), |ui| {
         if widgets::button(ui, tr("Let in"), true, true).clicked() {
             app.run("collab.admit", json!({"request": k.id}));
         }

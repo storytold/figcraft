@@ -171,33 +171,41 @@ impl<B: Backend> Hub<B> {
     }
 
     /// The person hosting lets in, or turns away, who waits as `request`.
-    pub(super) fn answer_knock(&mut self, request: u32, admit: bool) {
-        let Some(l) = self.lobby.as_mut() else { return };
-        let Some(w) = l.waiting.remove(&request) else { return };
+    /// What came of it: an error says why someone who was to be let in didn't get in.
+    pub(super) fn answer_knock(&mut self, request: u32, admit: bool) -> Result<(), String> {
+        let gone = || "they stopped waiting before you answered".to_string();
+        let l = self.lobby.as_mut().ok_or_else(gone)?;
+        let w = l.waiting.remove(&request).ok_or_else(gone)?;
         let ticket = w.ticket;
         if !admit {
             // The invite goes too: whoever holds it isn't who it was for.
             refuse(&w.c.out, DECLINED);
             l.tickets.retain(|t| t.id != ticket);
             l.turn_away(ticket, USED);
-            return l.tell(vec![ticket]);
+            l.tell(vec![ticket]);
+            return Ok(());
         }
         // Someone at their address was removed while they waited: that address stays out, as it
         // does for a new hello. The invite is still theirs, from another address.
         if self.local.as_ref().and_then(|file| self.barred.get(file)).is_some_and(|b| b.contains(&w.c.ip)) {
             log::info!("event=refused ip={} reason=removed", w.c.ip);
             refuse(&w.c.out, BARRED);
-            return l.tell(Vec::new());
+            l.tell(Vec::new());
+            return Err("they weren't let in: someone at their address was removed from this session".into());
         }
         let seated = self.seat(w.conn, w.hello, w.c, Admission { access: w.access, link: None });
-        let Some(l) = self.lobby.as_mut() else { return };
+        let l = self.lobby.as_mut().ok_or_else(gone)?;
         // The session refused them (it is full): the invite is still theirs.
-        let Some(id) = seated else { return l.tell(Vec::new()) };
+        let Some(id) = seated else {
+            l.tell(Vec::new());
+            return Err("they weren't let in: the session had no room for them".into());
+        };
         for t in l.tickets.iter_mut().filter(|t| t.id == ticket) {
             t.state = State::Used(id);
         }
         l.turn_away(ticket, USED);
         l.tell(vec![ticket]);
+        Ok(())
     }
 
     /// Keep who waits connected; let go of who hung up or waited too long.

@@ -212,6 +212,11 @@ fn a_join_shows_where_it_started_until_its_file_opens() {
     run(&mut s, "file.new", json!({}));
     let p = s.live_summary();
     assert_eq!((&p["status"], &p["sessions"][0]["status"], &p["sessions"][0]["document"]), (&json!("off"), &json!("connecting"), &Value::Null));
+    // Its code, to read to a host who lets people in one by one, is in that list too: the file in
+    // front has none.
+    feed(&mut s, &script, join, vec![Event::Code("1234 5678".into())]);
+    let p = s.live_summary();
+    assert_eq!((&p["sessionCode"], &p["sessions"][0]["sessionCode"]), (&Value::Null, &json!("1234 5678")));
     // Its file opens as a tab of its own, in front, with the session.
     let mut theirs = figcraft_doc::Document::new("Team file");
     theirs.repair();

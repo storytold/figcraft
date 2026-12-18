@@ -214,7 +214,9 @@ impl LiveLink for NetLink {
             tls: !ip.is_loopback() && !o.short,
             private: o.private,
         };
-        let host = Host::start(cfg, inbox.clone()).map_err(|e| format!("can't listen on {ip}: {e}"))?;
+        let mut host = Host::start(cfg, inbox.clone()).map_err(|e| format!("can't listen on {ip}: {e}"))?;
+        // What outlives sessions hears of a port the router keeps after this one is stopped.
+        host.outlasting(self.libraries.clone());
         // Listening on every interface (`0.0.0.0`, `::`), the links name an address others reach.
         let at = reachable(host.addr()).to_string();
         let server = host.endpoint(at.clone());
@@ -396,8 +398,7 @@ impl LiveLink for NetLink {
 
     fn answer(&mut self, session: SessionId, request: u32, admit: bool) -> Result<(), String> {
         let Some(Active::Host(h)) = self.sessions.get(session) else { return Err("this app doesn't host this session".into()) };
-        h.answer(request, admit);
-        Ok(())
+        h.answer(request, admit)
     }
 
     fn leave(&mut self, session: SessionId) {

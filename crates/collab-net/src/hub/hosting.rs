@@ -183,8 +183,12 @@ impl Hosting {
     }
 
     /// They let in, or turn away, who waits as `request` ([`HubIn::Answer`]).
-    pub(crate) fn answer(&self, request: u32, admit: bool) {
-        let _ = self.hub.send(HubIn::Answer { request, admit });
+    /// The hub's word on it: an error when they were to be let in and didn't get in (the
+    /// session is over, or its hub doesn't answer in time, too).
+    pub(crate) fn answer(&self, request: u32, admit: bool) -> Result<(), String> {
+        let (done, answer) = std::sync::mpsc::sync_channel(1);
+        self.hub.send(HubIn::Answer { request, admit, done }).map_err(|_| "this session is over".to_string())?;
+        answer.recv_timeout(INVITE_WAIT).unwrap_or_else(|_| Err("the session didn't answer in time: look at who is in it".into()))
     }
 
     /// Cut every connection as a network failure would (no close frame).

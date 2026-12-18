@@ -157,10 +157,12 @@ pub(super) fn access_param(cmd: &str, p: &Value) -> Result<Option<Access>> {
 /// already) switch which code shows.
 pub(super) fn share(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "collab.share";
-    let via = match string(p, "via").as_deref().map(str::trim) {
-        None | Some("online") => Via::Online,
-        Some("local") => Via::Local,
-        Some("private") => Via::Private,
+    // Anything given that isn't one of the three is refused, a list or an object too: read as left
+    // out, a mistyped "private" would send the file to a server.
+    let via = match get(p, "via").map(|v| v.as_str().map(str::trim)) {
+        None | Some(Some("online")) => Via::Online,
+        Some(Some("local")) => Via::Local,
+        Some(Some("private")) => Via::Private,
         Some(_) => return Err(bad(CMD, "`via` must be \"online\", \"local\" or \"private\"")),
     };
     let access = access_param(CMD, p)?;
