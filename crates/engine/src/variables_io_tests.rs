@@ -1009,6 +1009,36 @@ fn tokens_imported_into_an_extended_mode_override_only_what_differs() {
     healthy(&s);
 }
 
+#[test]
+fn ambiguous_mode_import_preserves_variables_and_aliases() {
+    let mut s = Session::new();
+    let file = json!({
+        "Brand": {"primary": {"$type": "color", "$value": "#ff0000"}, "foreground": {"$value": "{Brand.primary}"}},
+        "Accent": {"primary": {"$type": "color", "$value": "#0000ff"}, "background": {"$value": "{Accent.primary}"}}
+    });
+    let r = ex(&mut s, "variable.import", json!({"variables": file}));
+    assert_eq!(r["variables"], 4);
+    assert_eq!(r["updated"], 0);
+    let mode = s.doc().unwrap().variables.collection("Brand").unwrap().modes[0].id.clone();
+    let before = ex(&mut s, "variable.export", json!({}));
+    let err = s.execute("variable.import", &json!({"variables": file, "collection": "Brand", "mode": mode})).unwrap_err().to_string();
+    assert!(err.contains("ambiguous") && err.contains("primary"), "{err}");
+    assert_eq!(ex(&mut s, "variable.export", json!({})), before, "both colors and alias targets survive");
+}
+
+#[test]
+fn malformed_import_target_cannot_fall_back_to_importing_the_file() {
+    let mut s = Session::new();
+    let file = json!({"variableCollections": {}, "variables": {}, "textStyles": [{"name": "Body", "style": {}}]});
+    let before = ex(&mut s, "variable.export", json!({}));
+    for target in [json!({"collection": ["Brand"]}), json!({"collection": {}}), json!({"collection": null}), json!({"mode": null})] {
+        let mut params = target;
+        params["variables"] = file.clone();
+        assert!(s.execute("variable.import", &params).is_err(), "{params}");
+        assert_eq!(ex(&mut s, "variable.export", json!({})), before);
+    }
+}
+
 // A tokens file of only an empty collection (#3499) reads back: it has no `$value` anywhere, only
 // the modes our extension lists.
 #[test]

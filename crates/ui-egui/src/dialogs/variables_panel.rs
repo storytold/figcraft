@@ -631,6 +631,14 @@ fn focus_row(ui: &Ui, resp: &egui::Response, r: Rect, (name, path): (&str, &str)
     if path != name {
         crate::a11y::describe(resp, path);
     }
+    restore_row_focus(ui, resp, r, st);
+    if resp.has_focus() {
+        crate::a11y::own_focus(resp);
+        ui.painter().rect_stroke(r, CornerRadius::same(5), Stroke::new(2.0, Tokens::get(ui.ctx()).focus), StrokeKind::Inside);
+    }
+}
+
+fn restore_row_focus(ui: &Ui, resp: &egui::Response, r: Rect, st: &mut Editor) {
     let due = st.focus == Some(resp.id);
     if due {
         st.focus = None;
@@ -638,10 +646,6 @@ fn focus_row(ui: &Ui, resp: &egui::Response, r: Rect, (name, path): (&str, &str)
     }
     if due || resp.gained_focus() {
         scroll_to_row(ui, r);
-    }
-    if resp.has_focus() {
-        crate::a11y::own_focus(resp);
-        ui.painter().rect_stroke(r, CornerRadius::same(5), Stroke::new(2.0, Tokens::get(ui.ctx()).focus), StrokeKind::Inside);
     }
 }
 
@@ -1630,7 +1634,8 @@ fn header_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
         if !view.editable() {
             continue;
         }
-        crate::right::context_popup(&resp).show(|ui| {
+        restore_row_focus(ui, &resp, cell, st);
+        let closed = crate::right::row_menu(&resp, cell, |ui| {
             // Extended collections too: values that differ from the inherited ones become overrides.
             if menu_item(ui, tr("Import into this mode…"), "") {
                 import_dialog(app, Some((coll.id.clone(), m.id.clone())));
@@ -1668,6 +1673,9 @@ fn header_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
                 ui.close();
             }
         });
+        if closed {
+            st.give_back(resp.id);
+        }
     }
     let x = r.min.x + NAME_W + coll.modes.len() as f32 * MODE_W;
     if editable

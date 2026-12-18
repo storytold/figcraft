@@ -515,21 +515,28 @@ fn uno(doc: &Document, colls: &[&Collection], warnings: &mut Vec<String>) -> Str
     out
 }
 
+/// The destination collection, mode and mode name when importing into one column.
+fn import_target(doc: &Document, p: &Value) -> Result<Option<(CollectionId, ModeId, String)>> {
+    let cmd = "variable.import";
+    match p.get("collection") {
+        Some(c) => {
+            let c = c.as_str().ok_or_else(|| bad(cmd, "`collection`: a collection id or name"))?;
+            let coll = doc.variables.collection(c).filter(|x| !is_remote_collection(doc, &x.id)).ok_or_else(|| bad(cmd, "no such collection"))?;
+            let m =
+                p.get("mode").and_then(Value::as_str).and_then(|m| coll.find_mode(m)).ok_or_else(|| bad(cmd, "`mode`: a mode of the collection"))?;
+            Ok(Some((coll.id.clone(), m.id.clone(), m.name.clone())))
+        }
+        None if p.get("mode").is_some() => Err(bad(cmd, "`mode` needs a `collection`")),
+        None => Ok(None),
+    }
+}
+
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "variable.import";
     let v = super::file::variables_param(cmd, p, true)?
         .ok_or_else(|| bad(cmd, "`variables` (the variables JSON: an object, JSON text or a path) required"))?;
     let doc = s.doc_mut()?;
-    // One mode of one collection of this file to read the values into: (collection, mode, its name).
-    let target = match string(p, "collection") {
-        Some(c) => {
-            let coll = doc.variables.collection(&c).filter(|x| !is_remote_collection(doc, &x.id)).ok_or_else(|| bad(cmd, "no such collection"))?;
-            let m = string(p, "mode").and_then(|m| coll.find_mode(&m)).ok_or_else(|| bad(cmd, "`mode`: a mode of the collection"))?;
-            Some((coll.id.clone(), m.id.clone(), m.name.clone()))
-        }
-        None if get(p, "mode").is_some() => return Err(bad(cmd, "`mode` needs a `collection`")),
-        None => None,
-    };
+    let target = import_target(doc, p)?;
     let tokens = figcraft_format::dtcg::is_tokens(&v);
     let read = if tokens {
         // A collection that lists no modes fills the target mode, else the default mode of this
@@ -589,6 +596,12 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             modes.insert(m.id.clone(), mid);
         }
         colls.insert(c.id.clone(), (cid, modes));
+    }
+    if target.is_some() {
+        let mut names = BTreeSet::new();
+        if let Some(v) = src.variables.iter().find(|v| colls.contains_key(&v.collection) && !names.insert(&v.name)) {
+            return Err(bad(cmd, format!("ambiguous import: multiple source variables named `{}` target the same mode", v.name)));
+        }
     }
     // Every variable's id here first (aliases point at any of them), then the values.
     let mut ids: BTreeMap<VariableId, VariableId> = BTreeMap::new();
