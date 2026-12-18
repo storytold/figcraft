@@ -15,7 +15,7 @@ without a window.
 
 ### In the open FigCraft window
 
-1. In FigCraft, open **Preferences › AI agents…** and tick **Let AI agents use this window** (off
+1. In FigCraft, open **Preferences › Integrations › AI agents…** and tick **Let AI agents use this window** (off
    by default; **Allow Agent Control** stays on). With the Craft suite's `AI-MCP` flag on, that
    page has no such checkbox: turn on the ArtCraft Launcher's *Settings › AI agents* switch for
    FigCraft instead (see below). FigCraft starts listening at once, no restart: on
@@ -26,7 +26,7 @@ without a window.
 2. Register `figcraft-cli mcp` with both automation roots and no `--headless`. Like every agent
    entry point it refuses to start without them. Every call carries them, and the window runs it
    only while the folders it confines that call to lie inside them, checked with the very folders
-   the call then runs under: the agent folders (Preferences › AI agents…; `Documents/ArtCraft/Agents/FigCraft` unless you picked your
+   the call then runs under: the agent folders (Preferences › Integrations › AI agents…; `Documents/ArtCraft/Agents/FigCraft` unless you picked your
    own), or the roots FigCraft was started with. Otherwise the call says so and nothing reaches the
    window. Giving the agent folder itself as both roots is enough. It picks its route when it
    starts: if agents were still off then, it runs headless in those folders, so restart the MCP
@@ -96,7 +96,7 @@ The server lives in `crates/mcp` (`figcraft-mcp`) and is started by the CLI:
 
 | Command | Backend |
 |---|---|
-| `figcraft-cli mcp` (both roots) | **The open app**: chosen when the server starts. If agents may use FigCraft then (Preferences › AI agents, or the ArtCraft Launcher's switch with the `AI-MCP` flag, see [Set up](#in-the-open-figcraft-window)), each call goes to the open FigCraft window while they still may, which runs it only while its agent folders lie inside the roots (otherwise the call fails and says why, with no fallback to headless); while it is closed, the saved *When FigCraft is closed* setting decides (start it by default), or `--when-closed launch\|headless\|error` instead. Otherwise the server is headless in the roots for its whole run: restart it after turning agents on. |
+| `figcraft-cli mcp` (both roots) | **The open app**: chosen when the server starts. If agents may use FigCraft then (Preferences › Integrations › AI agents, or the ArtCraft Launcher's switch with the `AI-MCP` flag, see [Set up](#in-the-open-figcraft-window)), each call goes to the open FigCraft window while they still may, which runs it only while its agent folders lie inside the roots (otherwise the call fails and says why, with no fallback to headless); while it is closed, the saved *When FigCraft is closed* setting decides (start it by default), or `--when-closed launch\|headless\|error` instead. Otherwise the server is headless in the roots for its whole run: restart it after turning agents on. |
 | `figcraft-cli mcp --headless` | **Headless**: an in-process engine session with one untitled document. No window; renders with the CPU renderer. |
 | `figcraft-cli mcp --attach <port>` | **Attached** (deprecated, goes in a future release; it prints a line saying so): drives a running FigCraft app through its control channel (`figcraft --control <port>`). The user sees every change live. |
 
@@ -308,7 +308,7 @@ The Linux AppImage bundles the CLI: `FigCraft.AppImage cli <args>` runs `figcraf
 ### Claude Code
 
 ```sh
-# the open FigCraft window (turn on agents in Preferences › AI agents… first)
+# the open FigCraft window (turn on agents in Preferences › Integrations › AI agents… first)
 claude mcp add figcraft-window -- /path/to/figcraft-cli mcp --automation-read-root AGENT_FOLDER --automation-write-root AGENT_FOLDER
 # headless, confined to two folders
 claude mcp add figcraft -- /path/to/figcraft-cli mcp --headless --automation-read-root DIR --automation-write-root DIR
@@ -716,13 +716,15 @@ whatever FigCraft's settings say, as above.
   animation styles: saving to one leaves them out and says so. In the app, the clip window's
   Style menu lists this file's and the enabled libraries' animation styles, each playing on a
   small sample, and picks one through the same commands.
-- **Animation export**: `run_command` `motion.export {page?, node?, format?, path?, scale?, fps?}`
+- **Animation export**: `run_command` `motion.export {page?, node?, format?, path?, scale?, fps?, loop?}`
   writes a page's Motion timeline as an animated GIF (`format` is `gif`, the default; `css` is
   below): the page's first visible top-level frame (not one in a hidden section) that holds
   animation that plays (tracks and clips switched off, and animation on hidden layers, don't
   count), or `node` (a page whose animation is in no such frame asks for `node`),
   rendered like a PNG export (fills hidden from exports left out) at every 1/fps up to the
-  duration, looping forever when the timeline loops and playing once otherwise. It returns `path`
+  duration, looping forever when `loop` is true and playing once when it is false (without it, as
+  the timeline does; the timeline's own setting stays as it is, and a `loop` that isn't true or
+  false is refused). It returns `path`
   and `bytes` (or base64 `data` without `path`), `frames`, `fps`, `width`, `height` and
   `warnings`. GIF times frames in hundredths of a second: each frame starts where its time rounds
   to and the last lasts until the timeline ends, so the GIF lasts as long as the timeline. GIF
@@ -735,8 +737,8 @@ whatever FigCraft's settings say, as above.
   page without animation, more than 1000 GIF frames, more than 256 megapixels over all frames, or
   more than 16,384 px per side is refused with the reason. In the window, an agent's GIF export,
   like a video's, is drawn on a worker, so the window stays responsive. File ▸ Export animation as
-  GIF… and the timeline's Export button ask which frame when more than one visible frame is
-  animated, and for the lower rate when the timeline is faster than 50 fps, then where to save;
+  GIF… and the timeline's Export button ask whether the GIF plays once or loops (at first as the
+  timeline does), which frame when more than one visible frame is animated, and for the lower rate when the timeline is faster than 50 fps, then where to save;
   they draw the GIF on a worker too, and in the browser make it a frame at a time before
   downloading it, so the editor keeps answering.
 - **Motion as CSS**: `motion.export {format: "css", page?, node?, path?}` writes the page's
@@ -1704,6 +1706,7 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   its value as the arrow keys do (up adds, Shift the big step; a trackpad steps every 24 points);
   off by default, when the wheel only scrolls the panels. A field without the keyboard never takes
   the wheel (#286).
+- `pref.showNewMasks {on?}` makes new masks start with **Show mask** enabled. Defaults to off.
 - `pref.shapeColorFromSelection {on?}`: New shapes use the selected layer's color (off by
   default). On, rectangles, ellipses, polygons and stars drawn or clicked with their tools take the
   top visible solid fill of the selected layer, over the default properties; with nothing selected,
@@ -1725,7 +1728,7 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   it is larger; the choice is kept. In the browser the interface always follows the browser's zoom.
 - `pref.accentColor {color?}`: the interface's accent colour (selection outlines and handles,
   focus rings, active tools and toggles, primary buttons, selected rows and text selection; also
-  Preferences ▸ Accent color). `color` is a preset name (`green`, the default, `blue`, `purple`,
+  Preferences ▸ Appearance ▸ Accent color). `color` is a preset name (`green`, the default, `blue`, `purple`,
   `orange`), `default`, or a hex colour (`#0D99FF`, `#08F`, with or without `#`); anything else is
   refused and the accent stays. The light and dark themes each derive readable shades of it.
   Collaborators' colours do not change. Kept in the preferences as `accent` (`#RRGGBB`; not saved
@@ -1983,7 +1986,14 @@ blocks: `proto.conditional.addBlock {index, path, else?, expression? | condition
 the else, `proto.conditional.setCondition {index, path, block, expression | condition}` and
 `proto.conditional.removeBlock {index, path, block}` (removing the if when only an else is left
 removes the whole conditional). Every one is an undo step and applies to all `ids` given (layers
-with the same interactions). Flows `proto.flow.add` / `rename` / `remove`,
+with the same interactions). The first wire between two screens of a page that are in no prototype
+yet (no flow starts at either and no wire leads to or from either) starts a flow at the source
+screen, named `Flow N`, in the same undo step; it comes from any interaction or action edit that
+makes that wire, and `proto.interaction.add` answers it as `flow {name, start}`. `proto.flow.add`
+keeps a flow that already starts at its frame, name and all, so to name that flow add it before
+wiring (`proto.flow.add {start: A, name: "Main flow"}`, then wire A to B) or rename the automatic
+start afterwards (`proto.flow.rename {start: A, name: "Main flow"}`); the page's flows are in
+`inspect_document` under `flows`. Flows `proto.flow.add` / `rename` / `remove`,
 and the device, its rotation and the background `proto.settings {page?, device?, background?,
 rotation?, color?, width?, height?, responsive?}` (`page`: another page of the file by id, changed
 without the page on screen or the selection moving; default the page on screen; `None`, `iPhone 16`, `iPhone 16 Pro Max`,
@@ -2073,7 +2083,8 @@ build has no file system, so there the commands that read library files return a
   (`variable.update {variable, hiddenFromPublishing: true}`). Components, styles and variables that
   published assets use (a component's bound variables, a variable's alias targets) come along,
   unoffered. Each asset keeps the version it last changed in; publishing with no changes is refused.
-  Save the file (`file.save`) so other files see the new version.
+  To publish branch edits, merge them with `branch.merge`, then run `library.publish` from the main
+  tab. Save the file (`file.save`) so other files see the new version.
 - **Enable**: `library.add {path}` / `library.remove {id}` (id, name or path) / `library.list
   {assets?}` (versions, pending updates, errors; with `assets: true` each library's components,
   styles, variable collections (with their modes) and variables, and what this file can publish). Libraries are read read-only with size limits, and read
@@ -2082,7 +2093,7 @@ build has no file system, so there the commands that read library files return a
   page point, default the view's centre) copies the component, with the components and styles it
   uses, into the file as a read-only main component and places an instance; `library.import
   {library, component}` only copies it (then `instance.create`, `instance.swap`…);
-  `library.swapAt {library, component, x, y}` copies it and swaps the instance at that page point to
+  `library.swapAt {library, component, x, y, nested?}` copies it and swaps the instance at that page point to
   it (as `instance.swapAt`, below).
   `library.applyStyle {library, style, ids?, target?}` copies a style in (linked, read-only) and
   applies it. Instances of library components behave like any instance: overrides, properties,
@@ -2131,8 +2142,9 @@ A file kept on a `figcraft-server` ([`server.md`](server.md#team-libraries)) can
 other files use through one of its share links. Each call waits for the server (a few seconds at
 most when it can't be reached).
 
-- `library.publishToServer {server?, key?, description?, include?, exclude?}` publishes the active
-  document's library as the next version of the one the server keeps under the file (selection and
+- `library.publishToServer {server?, key?, description?, include?, exclude?}` refuses requests from
+  a branch tab before uploading anything. Merge the edits with `branch.merge`, then publish from
+  the main tab. This publishes the next library version the server keeps under the file (selection and
   per-asset versions as `library.publish`, following the server's version): `server` is an edit
   link of the file, or omit it while the document is in a live session on a server with edit
   access; with the server's address and key (`ws://host:47900/?key=…`, or `key`) the document is
@@ -2224,11 +2236,12 @@ most when it can't be reached).
   swapped on their own (an override of the instance they're in); a swapped nested instance keeps
   what its outer main overrode on matching layers as its own, so later edits of those in the main
   don't reach it.
-- `instance.swapAt {component, x, y}` swaps the instance at a page point: of the instances under
+- `instance.swapAt {component, x, y, nested?}` swaps the instance at a page point: of the instances under
   it (innermost first), the first showing a variant of the same component set, else the innermost
-  (never one inside the dropped component); only text layers keep their overrides. The Assets
-  panel does this when a component is dropped onto an instance with Alt (Option) held,
-  highlighting that instance while dragging.
+  (never one inside the dropped component); with `nested: true`, the innermost one. Only text
+  layers keep their overrides. The Assets panel does this when a component is dropped onto an
+  instance with Alt (Option) held, highlighting that instance while dragging; with Alt+Ctrl
+  (Option+Command) held, it targets the innermost (nested) instance.
 - Instance swap properties offer **preferred values**: `component.addProperty {type:
   "instanceSwap", default, preferred? [component or set ids]}` and `component.editProperty {name,
   preferred}`; `component.properties` lists them, and the Design panel's swap menus show them first.

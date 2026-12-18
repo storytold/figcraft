@@ -283,6 +283,13 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
             scrolling_body(ui, |ui| {
                 ui.set_width(360.0);
                 preferences(app, ui, &t);
+                if let Some(id) = ui.memory(|m| m.focused().filter(|id| !m.had_focus_last_frame(*id)))
+                    && let Some(control) = ctx.read_response(id)
+                    && control.layer_id == ui.layer_id()
+                    && ui.min_rect().contains(control.rect.center())
+                {
+                    ui.scroll_to_rect_animation(control.rect, None, egui::style::ScrollAnimation::none());
+                }
             })
         });
         if !open {
@@ -325,6 +332,7 @@ fn preferences(app: &mut FigApp, ui: &mut egui::Ui, t: &Tokens) {
         &[
             (tr("Keep tool selected after use"), prefs.keep_tool, "pref.keepTool"),
             (tr("New shapes use the selected layer's color"), prefs.shape_color_from_selection, "pref.shapeColorFromSelection"),
+            (tr("Show new masks by default"), prefs.show_new_masks, "pref.showNewMasks"),
             (tr("Rename duplicated layers"), prefs.rename_duplicates, "pref.renameDuplicates"),
             (tr("Use number keys for opacity"), prefs.number_keys_opacity, "pref.numberKeysOpacity"),
             (tr("Scroll wheel changes number fields"), prefs.wheel_steps_fields, "pref.wheelStepsFields"),

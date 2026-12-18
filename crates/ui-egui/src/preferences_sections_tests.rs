@@ -14,9 +14,10 @@ const SECTIONS: [&str; 5] = ["General", "Appearance", "Canvas", "Collaboration",
 
 /// Each switch, its section and the preference it sets.
 type Switch = (&'static str, &'static str, fn(&Prefs) -> bool);
-const SWITCHES: [Switch; 15] = [
+const SWITCHES: [Switch; 16] = [
     ("Keep tool selected after use", "General", |p| p.keep_tool),
     ("New shapes use the selected layer's color", "General", |p| p.shape_color_from_selection),
+    ("Show new masks by default", "General", |p| p.show_new_masks),
     ("Rename duplicated layers", "General", |p| p.rename_duplicates),
     ("Use number keys for opacity", "General", |p| p.number_keys_opacity),
     ("Scroll wheel changes number fields", "General", |p| p.wheel_steps_fields),
@@ -125,6 +126,52 @@ fn optional_controls_appear_once_with_their_sections() {
         let mut rows = nodes.iter().filter(|n| n.label() == Some(label) || n.value() == Some(label));
         assert!(top(rows.next().expect(label)) > integrations);
         assert!(rows.next().is_none(), "{label} appears twice");
+    }
+}
+
+#[test]
+fn tab_keeps_the_focused_preference_visible_in_a_short_window() {
+    use egui::accesskit::{Action, ActionRequest, TreeId};
+    use egui::{Event, Key, Modifiers};
+
+    let mut u = Ui::new(Session::new());
+    u.screen.y = 600.0;
+    u.ctx.enable_accesskit();
+    u.app.ui.preferences = true;
+    let tree = nodes(&mut u);
+    let first = "Keep tool selected after use";
+    let last = "Keep unsaved files when quitting";
+    assert!(top(unique(&tree, last, Role::CheckBox)) > f64::from(u.screen.y));
+    let tree = u.frame_output(vec![]).platform_output.accesskit_update.unwrap();
+    let start = tree.nodes.iter().find(|(_, n)| n.label() == Some(first)).unwrap().0;
+    u.frame(vec![Event::AccessKitActionRequest(ActionRequest { action: Action::Focus, target_tree: TreeId::ROOT, target_node: start, data: None })]);
+
+    let press = |u: &mut Ui, key, modifiers| {
+        let events = [true, false].map(|pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
+        u.frame_with(events.into(), modifiers);
+    };
+    for (modifiers, destination) in [(Modifiers::NONE, last), (Modifiers::SHIFT, first)] {
+        for step in 0..100 {
+            press(&mut u, Key::Tab, modifiers);
+            // Shift+Tab defers focus a pass, then the scroll area applies the new offset at layout.
+            for _ in 0..3 {
+                u.frame(vec![]);
+            }
+            let tree = u.frame_output(vec![]).platform_output.accesskit_update.unwrap();
+            let id = u.ctx.memory(|m| m.focused()).expect("Tab focuses a control");
+            let response = u.ctx.read_response(id).unwrap();
+            let label = tree.nodes.iter().find(|(k, _)| *k == id.accesskit_id()).and_then(|(_, n)| n.label());
+            assert!(response.interact_rect.contains_rect(response.rect), "{label:?} is clipped: {:?} of {:?}", response.interact_rect, response.rect);
+            if label == Some(destination) {
+                break;
+            }
+            assert!(step < 99, "Tab must reach {destination}");
+        }
+        if destination == last {
+            let before = u.app.session.prefs.keep_unsaved;
+            press(&mut u, Key::Space, Modifiers::NONE);
+            assert_ne!(u.app.session.prefs.keep_unsaved, before);
+        }
     }
 }
 

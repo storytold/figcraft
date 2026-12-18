@@ -259,7 +259,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "instance.swapAt",
             "Swap instance at point",
-            "{component (component or set: its default variant), x, y (page point)}  swaps the instance there (preferring one showing the same component set; Alt-drop from the Assets panel); only text layers keep their overrides (by matching names)",
+            "{component (component or set: its default variant), x, y (page point), nested? (the innermost instance there)}  swaps the instance there (preferring one showing the same component set unless nested; Alt-drop from the Assets panel, nested with Alt+Ctrl / Option+Command); only text layers keep their overrides (by matching names)",
             true,
             swap_at
         ),

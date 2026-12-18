@@ -21,6 +21,16 @@ Rust crate dependencies keep their own licenses (MIT, Apache-2.0, BSD, ISC, Zlib
 default fonts, CDLA-Permissive-2.0 for the root certificate list webpki-roots compiles in, and
 similar permissive licenses); see each crate's metadata.
 
+FreeBSD package dependencies
+----------------------------
+The FreeBSD .pkg declares these system packages as dependencies
+(packaging/freebsd/runtime-deps). They are installed by pkg from the FreeBSD
+package repository and keep their own licences; none of their code or files is
+bundled in this repository or in the package. Licences as the FreeBSD ports
+declare them: fontconfig, libX11, libXcursor, libXi, libxkbcommon, mesa-dri,
+mesa-libs and wayland: MIT; vulkan-loader: Apache-2.0; libglvnd: MIT and
+Apache-2.0.
+
 Linux Wayland window decorations
 -------------------------------
 sctk-adwaita 0.10.1 (https://github.com/PolyMeilex/sctk-adwaita,

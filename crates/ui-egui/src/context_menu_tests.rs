@@ -110,6 +110,48 @@ fn copy_as_swiftui_and_compose_copy_the_frames_code_and_wait_for_a_selection() {
 }
 
 #[test]
+fn restoring_the_thumbnail_from_the_cover_frames_canvas_menu() {
+    use figcraft_engine::cmd::file::{file_bytes, load_bytes, thumbnail};
+
+    let mut s = Session::new();
+    s.execute("frame.create", &json!({"width": 200, "height": 50})).unwrap();
+    let first_page = thumbnail(s.doc().unwrap()).unwrap();
+    s.execute("page.add", &json!({})).unwrap();
+    s.execute("frame.create", &json!({"x": -120, "y": 0, "width": 60, "height": 60})).unwrap();
+    let cover = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 60, "height": 60, "name": "Cover"})).unwrap());
+    s.execute("object.setThumbnail", &json!({"id": cover})).unwrap();
+    let chosen = thumbnail(s.doc().unwrap()).unwrap();
+    assert_ne!(chosen, first_page);
+    let mut u = Ui::new(s);
+    let label = "Restore default thumbnail";
+    let open_menu = |u: &mut Ui, x| {
+        let at = u.app.to_screen(x, 30.0);
+        crate::canvas::open_context_menu(&mut u.app, at, false);
+        u.frame(vec![]);
+        flat(&u.frame_output(vec![]).shapes)
+    };
+    assert!(!has_text(&open_menu(&mut u, -90.0), label), "another frame cannot restore the cover");
+    let restore = |u: &mut Ui| {
+        let at = text_center(&open_menu(u, 30.0), label);
+        u.button(at, true);
+        u.button(at, false);
+        assert!(u.app.ui.context_menu.is_none());
+        assert_eq!(thumbnail(u.app.session.doc().unwrap()).unwrap(), first_page);
+    };
+    restore(&mut u);
+    assert!(!has_text(&open_menu(&mut u, 30.0), label));
+    u.app.ui.context_menu = None;
+    u.frame(vec![]);
+    u.app.session.undo().unwrap();
+    assert_eq!(thumbnail(u.app.session.doc().unwrap()).unwrap(), chosen);
+    restore(&mut u);
+    let bytes = file_bytes(u.app.session.ds().unwrap()).unwrap();
+    assert_eq!(figcraft_format::thumbnail::thumbnail_png(std::io::Cursor::new(&bytes)).unwrap(), first_page);
+    let (reopened, _) = load_bytes(&bytes, "cover.figcraft").unwrap();
+    assert_eq!(reopened.get(cover).unwrap().name, "Cover");
+}
+
+#[test]
 fn the_context_menu_offers_go_to_main_for_an_instance() {
     // Right-clicking an instance reaches its main component: the menu offers "Go to main
     // component" instead of "Create component" (which is for plain layers).
