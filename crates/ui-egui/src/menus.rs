@@ -885,6 +885,13 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                         (tr("Pixel grid"), "view.pixelGrid"),
                     ]
                 };
+                let restore;
+                if let [id] = ids.as_slice()
+                    && app.session.doc().is_ok_and(|doc| figcraft_engine::cmd::file::is_chosen_cover(doc, *id))
+                {
+                    restore = i18n::command("object.restoreThumbnail", "Restore default thumbnail");
+                    entries.insert(0, (&restore, "object.restoreThumbnail"));
+                }
                 if let Some(label) = section_toggle
                     && let Some(at) = entries.iter().position(|e| e.1 == "object.toggleLock")
                 {
