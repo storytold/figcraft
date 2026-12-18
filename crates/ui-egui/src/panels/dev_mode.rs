@@ -1220,8 +1220,7 @@ pub fn ready_list(app: &mut FigApp, ui: &mut Ui) {
     let key = (ds.uid, ds.revision, filter);
     if app.ui.dev.ready_key != Some(key) {
         let (status, changed_only) = FILTERS.get(filter).map_or((None, false), |f| (f.0, f.1));
-        app.ui.dev.ready = devinspect::dev_items(&ds.doc, status, None);
-        app.ui.dev.ready.retain(|i| i.changed || !changed_only);
+        app.ui.dev.ready = devinspect::dev_items(&ds.doc, status, changed_only, None);
         app.ui.dev.ready_key = Some(key);
     }
     let doc = ds.doc.clone();
@@ -1313,7 +1312,7 @@ pub fn focus_bar(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) {
     let doc = ds.doc.clone();
     let key = (ds.uid, ds.revision);
     if app.ui.dev.focus_key != Some(key) {
-        app.ui.dev.focus_list = devinspect::dev_items(&doc, Some(DevStatus::ReadyForDev), None).into_iter().map(|i| i.id).collect();
+        app.ui.dev.focus_list = devinspect::dev_items(&doc, Some(DevStatus::ReadyForDev), false, None).into_iter().map(|i| i.id).collect();
         app.ui.dev.focus_key = Some(key);
     }
     let Some(n) = doc.node(id) else { return };
