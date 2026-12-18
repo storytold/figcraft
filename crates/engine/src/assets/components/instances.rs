@@ -56,7 +56,7 @@ pub fn create_instance_at(doc: &mut Document, component: NodeId, parent: NodeId,
 /// the defaults, except that a text or instance swap property takes what `comp`'s own layer bound
 /// to it shows (the first, in layer order): a set's variants share one default, but each can show
 /// its own text or icon.
-fn start_props(doc: &Document, comp: &Node) -> BTreeMap<String, Value> {
+pub(super) fn start_props(doc: &Document, comp: &Node) -> BTreeMap<String, Value> {
     let mut out = default_props(comp);
     let mut taken = Vec::new();
     for d in own_layers(doc, comp.id) {
