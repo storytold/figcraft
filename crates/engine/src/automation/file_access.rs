@@ -1879,15 +1879,25 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                                 }
                             }
                         } else if dest_match == Some(false) {
-                            // Another writer's completed replacement sits at
-                            // the destination: leave it untouched (removing
-                            // our backup link only) and report the failure.
-                            if let Some(bak) = &backed_up {
-                                let _ = parent_dir.remove_file(bak);
-                            }
+                            // The entry at the destination is not the staged
+                            // file we verified: either another writer published
+                            // after us, or our staging name was replaced before
+                            // the rename and that replacement was committed.
+                            // We cannot tell which from here, so never discard
+                            // the previous destination: keep the backup and
+                            // say where it is.
                             drop(parent_dir);
                             remove_created(created);
-                            Err(refused("the destination was replaced by a concurrent write while it was being written"))
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                match &backed_up {
+                                    Some(bak) => format!(
+                                        "the entry at the destination is not the file that was written; the previous file is kept at {}",
+                                        bak.display()
+                                    ),
+                                    None => "the entry at the destination is not the file that was written (no backup was possible)".to_string(),
+                                },
+                            ))
                         } else {
                             // The destination could not be looked at at all:
                             // never discard the recovery copy on an unknown.
@@ -2347,13 +2357,21 @@ fn write_anchored_unc_existing(root: &Path, root_dir: &cap_std::fs::Dir, resolve
                                 })),
                             }
                         } else if dest_match == Some(false) {
-                            // Another writer's completed replacement sits at
-                            // the destination: leave it untouched (removing
-                            // our backup link only) and report the failure.
-                            if let Some((bak_name, _)) = &backed_up {
-                                let _ = remove_anchored(&parent_dir, bak_name);
-                            }
-                            Err(refused("the destination was replaced by a concurrent write while it was being written"))
+                            // The entry at the destination is not the staged
+                            // file we verified: another writer may have
+                            // published, or the staging name may have been
+                            // replaced before the pathname rename committed it.
+                            // Keep the recovery copy in either case and name it.
+                            Err(EngineError::Other(match &backed_up {
+                                Some((bak_name, _)) => format!(
+                                    "automation path rejected: the entry at the destination is not the file that was written; the previous file is kept under backup name {} in the destination folder",
+                                    bak_name.display()
+                                ),
+                                None => {
+                                    "automation path rejected: the entry at the destination is not the file that was written (no backup was possible)"
+                                        .to_string()
+                                }
+                            }))
                         } else {
                             // The destination could not be looked at at all:
                             // never discard the recovery copy on an unknown.
