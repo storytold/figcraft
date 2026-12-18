@@ -2518,7 +2518,7 @@ JSON text or a path to a regular file of at most 256 MiB;
 `variableCollections` and `variables` under `meta` or at the top level) reads
 one back: a collection joins this file's collection of the same name
 (values matched by mode name, new modes and variables added, a same-named variable of another type
-skipped with a warning; library copies and extended collections are never targets), others are
+skipped with a warning; this name-based merge excludes library copies and extended collections), others are
 added; aliases are checked for loops; a `textStyles` array is read too (a style joins this file's text style of the same name, others are added; bindings follow the imported variables; one to a variable the JSON lacks (unless the style it replaces already holds that id), to a field the style lacks or to a variable of another type is dropped with a warning; at most 10,000 styles and 32 bindings each are read); it returns `{collections, variables, updated, styles: {added, updated}, warnings}`,
 with a warning when the JSON holds no variables (`no variables found: expected meta.variables …`)
 or fewer than its collections list in `variableIds`. A file holding a `$value` reads as DTCG design
@@ -2528,6 +2528,17 @@ variable named by its path, types handed down from groups; `color`, `dimension` 
 modes the export listed, else into the default mode of this file's collection of that name; composite
 tokens are skipped and counted in `warnings`. The
 Variables editor's Import… and Export… buttons do the same through file dialogs.
+
+To import into one mode, open its column header menu in the Variables editor (right-click or
+focus it and press Shift+F10) and choose **Import into this mode…**. The equivalent command is
+`variable.import {variables, collection, mode}`. Supply both the collection and its mode by
+name or ID. Each source collection contributes values from its mode of the same name, or its
+first mode if there is no match. Variables match by name, and new names create variables.
+If multiple source variables would map to the same name, the command rejects the import.
+This form skips text styles and accepts local extended collections. For an inherited variable,
+a different value creates an override in the selected mode. Importing the parent's value clears
+that override. Resetting the override restores the parent's value. Existing sibling modes keep
+their values.
 
 Strokes take colour styles and variables like fills: `style.apply {style, target: "stroke"}` links
 a colour style to the strokes (`styles.stroke`; edits of the style follow, `style.detach {which:
