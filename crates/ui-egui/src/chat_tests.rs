@@ -21,6 +21,15 @@ fn attachment_limits_apply_before_decoding() {
     assert_eq!(chat.images.len(), 1);
     assert!(chat.error.is_none());
 
+    // Change only the logical screen dimensions of the generated one-pixel GIF.
+    let mut oversized = bytes.clone();
+    oversized[6..10].fill(0xff);
+    chat.attach_png(&ctx, "oversized.gif".into(), &oversized);
+    assert_eq!(chat.images.len(), 1);
+    let dimension_error = image::ImageError::Limits(image::error::LimitErrorKind::DimensionError.into());
+    assert!(chat.error.as_deref().unwrap().contains(&dimension_error.to_string()));
+
+    chat.error = None;
     bytes.resize(crate::MAX_CLIPBOARD_PNG_BYTES + 1, 0);
     chat.attach_png(&ctx, "padded.gif".into(), &bytes);
     assert_eq!(chat.images.len(), 1);
