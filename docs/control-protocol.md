@@ -144,7 +144,10 @@ sharing and reconnecting through one named server back in: a `ws://` or `wss://`
 by scheme, host, port and path prefix as `docs/mcp.md` › Confining file access describes. It only
 applies with a root, and a malformed one stops the app at startup. A root on a network share (a UNC path such as
 `\\server\share\…`, or a mounted network drive) is the exception: files read and written inside it,
-documents saved there included, go to that file server. Without the flags nothing changes. The flags arrived in FigCraft 0.7.0: 0.6.0 and earlier ignore
+documents saved there included, go to that file server. Creating missing folders under a root
+spelled as a UNC path is refused, though (creation cannot be anchored to a handle on a share yet;
+exports into existing folders there proceed bracketed, and a share mounted under an ordinary path
+does not take that branch); see `docs/mcp.md` › Confining file access. Without the flags nothing changes. The flags arrived in FigCraft 0.7.0: 0.6.0 and earlier ignore
 them and confine nothing.
 
 Not confined: opening the files given on the command line when the app starts and the documents

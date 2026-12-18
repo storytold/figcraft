@@ -73,3 +73,9 @@ are as the FreeBSD ports declare them.
 | Path | Contributor | Source | Licence | Review |
 |---|---|---|---|---|
 | `crates/ui-egui/locales/ar.toml` | @hussain-hz with OpenAI Codex (AI-assisted) | Original Arabic wording from FigCraft's English catalog and engine command labels; no proprietary localisation consulted | MIT OR Apache-2.0 | Draft; native-speaker review and maintainer approval pending |
+
+## Rust dependency: cap-std
+
+| Crate | Source | Licence | Notes |
+|---|---|---|---|
+| `cap-std` 4.0.3 (with `cap-primitives`) | [bytecodealliance/cap-std](https://github.com/bytecodealliance/cap-std) | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Handle-anchored filesystem access for the confined writer; see `NOTICE`. Added by the confined-write change — the engine previously had no cap-std dependency. |

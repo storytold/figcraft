@@ -194,7 +194,10 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   headless or for the open window. Attached MCP takes neither flag; the attached app's roots govern
   its file access.
 - The roots must be existing folders: a missing one, or a file, stops the server at startup.
-  `initialize`'s `instructions` name the folders, so the agent knows where it may work.
+  `initialize`'s `instructions` name the folders, so the agent knows where it may work. (Until
+  gap 46 closes: registration opens write roots for reading on macOS and Windows, so a
+  write-and-search-only drop folder can be refused there; on Windows a registered root also
+  cannot be renamed or deleted while the session runs.)
 - **What is covered:** everything a call does, because the engine reaches the file system through
   one module (`crates/engine/src/automation/file_access.rs`), and `crates/engine/clippy.toml` refuses `std::fs`
   anywhere else in the engine, so a command added later is covered too. That is `open_file` (and the
@@ -235,7 +238,16 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   `--automation-allow-server` flags name. One exception: a root on a network
   share (a UNC path such as `\\server\share\…`, or a mounted network drive) is still a root, so
   reading and writing inside it reaches that file server, and saving there sends the document to
-  it. Give only roots you would let the agent's files go to.
+  it. Give only roots you would let the agent's files go to. Inside a write root *spelled as
+  a UNC path* (`\\server\share\…`, `\\?\UNC\…`), creating missing folders through the
+  confined shared writer is refused with an error naming the root: folder creation cannot
+  be anchored to a handle on a network share yet (cap-std#453), so it is not done through a
+  pathname a concurrent change could redirect outside the root. Exports into folders that
+  already exist there proceed through the anchored staging path (pathname link and
+  rename operations bracketed by parent identity checks — cap-std#453 means they cannot
+  be anchored to the handle). A share mounted under an ordinary path is not
+  detected by spelling and does not take that branch; reading inside either kind of root
+  is unaffected.
 - **Joining and publishing on one approved server:** add one or more
   `--automation-allow-server wss://figcraft.example.com/` flags. Each URL must be a `ws://` or
   `wss://` server address with no query or key. A join link, or the server address of

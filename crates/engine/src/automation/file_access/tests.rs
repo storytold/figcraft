@@ -30,6 +30,161 @@ fn generated_export_paths_escape_device_components_and_preserve_other_names() {
     }
 }
 
+/// Hard-link failure classification (`link_unsupported`, the production
+/// classifier): the copy/rename fallback triggers only on positive
+/// "no hard links here" evidence (an `Unsupported`-kind error, or on
+/// Windows `ERROR_INVALID_FUNCTION`), never on ordinary
+/// permission/not-found errors — those must refuse, not fall back. Bare
+/// Unix `EPERM` is deliberately not classified here: `link_unsupported`
+/// requires probe evidence for it (see
+/// `unix_eperm_is_a_denial_when_the_volume_supports_hard_links`).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hardlink_fallback_classification() {
+    use std::io::ErrorKind;
+    let d = std::env::temp_dir().join(format!("figcraft-hlclass-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let dir = cap_std::fs::Dir::open_ambient_dir(&d, cap_std::ambient_authority()).unwrap();
+    let unsupported = |e: &std::io::Error| super::link_unsupported(&dir, e);
+    assert!(unsupported(&std::io::Error::new(ErrorKind::Unsupported, "x")));
+    assert!(!unsupported(&std::io::Error::new(ErrorKind::PermissionDenied, "x")));
+    assert!(!unsupported(&std::io::Error::new(ErrorKind::NotFound, "x")));
+    assert!(!unsupported(&std::io::Error::new(ErrorKind::AlreadyExists, "x")));
+    // Raw OS error 1 is `ERROR_INVALID_FUNCTION` on Windows (exFAT's
+    // no-hard-links answer); on Unix it is bare EPERM, which this
+    // classifier never accepts without probe evidence.
+    #[cfg(windows)]
+    assert!(unsupported(&std::io::Error::from_raw_os_error(1)));
+    #[cfg(any(windows, unix))]
+    assert!(!unsupported(&std::io::Error::from_raw_os_error(13)));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The probe links a file the same call just created in the same directory,
+/// so its own failure is directory-general evidence: `Unsupported` and
+/// `EPERM` (FAT32's `link(2)` answer, and a deny-all-links policy's) both
+/// prove links unavailable here and route to the copy/rename fallbacks,
+/// instead of failing every confined export on a hard-link-less volume.
+/// Ambiguous failures stay inconclusive.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[test]
+fn probe_link_verdict_classifies_directory_wide_link_refusals_as_unsupported() {
+    use std::io::ErrorKind;
+    assert_eq!(super::probe_link_verdict(&Ok(())), Some(true));
+    assert_eq!(super::probe_link_verdict(&Err(std::io::Error::new(ErrorKind::Unsupported, "x"))), Some(false));
+    assert_eq!(super::probe_link_verdict(&Err(std::io::Error::from_raw_os_error(1))), Some(false), "EPERM from linking our own probe file");
+    assert_eq!(super::probe_link_verdict(&Err(std::io::Error::from_raw_os_error(13))), None, "EACCES stays inconclusive");
+    assert_eq!(super::probe_link_verdict(&Err(std::io::Error::new(ErrorKind::NotFound, "x"))), None);
+}
+
+/// On a volume that supports hard links (any local temp dir), a Unix
+/// `EPERM` from `link(2)` is a policy denial for that file, not
+/// "unsupported": the probe distinguishes it from VFAT's answer, so the
+/// writer refuses instead of falling back.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[test]
+fn unix_eperm_is_a_denial_when_the_volume_supports_hard_links() {
+    let d = std::env::temp_dir().join(format!("figcraft-hlprobe-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let dir = cap_std::fs::Dir::open_ambient_dir(&d, cap_std::ambient_authority()).unwrap();
+    let eperm = std::io::Error::from_raw_os_error(1);
+    assert!(!super::link_unsupported(&dir, &eperm));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Opening a FIFO for reading must not block: `copy_backup`'s source open
+/// carries `O_NONBLOCK` on the Unix targets where a correct flag value is
+/// wired (Linux generic and the BSDs/macOS use different literals), so a
+/// destination swapped for a named pipe after the metadata check opens
+/// immediately (and the caller's handle check then refuses it) instead of
+/// hanging the export until a writer appears. Without the flag this test
+/// hangs rather than fails.
+#[cfg(all(
+    any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "riscv64",
+                target_arch = "s390x"
+            )
+        ),
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ),
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn opening_a_fifo_for_read_does_not_block() {
+    let d = std::env::temp_dir().join(format!("figcraft-fifo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let fifo = d.join("pipe");
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success());
+    assert!(made, "mkfifo failed");
+    let dir = cap_std::fs::Dir::open_ambient_dir(&d, cap_std::ambient_authority()).unwrap();
+    let opened = super::open_read_no_block(&dir, Path::new("pipe")).expect("a FIFO opens without blocking");
+    assert!(!opened.metadata().unwrap().is_file(), "the handle names the FIFO, so the caller's check refuses it");
+    drop(opened);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Writing over an existing FIFO completes on Unix: the backup branch
+/// accepts any non-directory entry and hard-linking the FIFO succeeds, so
+/// the backup-identity capture must not open the destination for reading
+/// (that blocks until a writer appears). The staged rename then replaces
+/// the FIFO like any other destination.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[test]
+fn writing_over_an_existing_fifo_completes() {
+    let f = Fixture::new("fifo-dest");
+    let fifo = f.p("root/pipe");
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success());
+    assert!(made, "mkfifo failed");
+    let roots = f.rw();
+    confined(Some(&Arc::new(roots)), || {
+        super::write(f.p("root/pipe"), b"bytes").expect("writing over a FIFO must not hang");
+    });
+    assert_eq!(std::fs::read(f.p("root/pipe")).unwrap(), b"bytes");
+    assert!(std::fs::metadata(f.p("root/pipe")).unwrap().is_file(), "the FIFO was replaced by the regular file");
+}
+
+/// A probe that cannot even create its probe file is inconclusive (not
+/// "unsupported"): with the directory read-only, every probe attempt fails
+/// before linking, so a bare `EPERM` keeps refusing instead of falling back.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[test]
+fn an_inconclusive_probe_keeps_an_eperm_refusal() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let d = std::env::temp_dir().join(format!("figcraft-hlprobe-ro-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let dir = cap_std::fs::Dir::open_ambient_dir(&d, cap_std::ambient_authority()).unwrap();
+    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o555)).unwrap();
+    // A privileged runner can create the probe file despite 0555 and would
+    // pass this test through the successful-probe path without covering
+    // the inconclusive branch: skip loudly there (the relocation tests in
+    // this module skip the same way) instead of passing silently.
+    if super::hardlink_probe(&dir).is_some() {
+        eprintln!("skipped: this runner can create the probe file in a read-only directory (privileged)");
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        return;
+    }
+    let eperm = std::io::Error::from_raw_os_error(1);
+    assert!(!super::link_unsupported(&dir, &eperm), "no probe evidence, no fallback");
+    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A fresh folder for one test: `<tmp>/figcraft-roots-<name>-<pid>`, holding `root/`, `root2/`
 /// (a sibling whose name starts like the root's) and `outside/`.
 struct Fixture(PathBuf);
@@ -195,6 +350,213 @@ fn links_that_lead_out_of_a_root_are_outside() {
     // A link inside the root to the root is fine.
     assert!(symlink_dir(&f.0.join("root/sub"), &f.0.join("root/alias")));
     assert!(r.check(Path::new(&f.p("root/alias/x.png")), Access::Write).is_ok());
+}
+
+#[test]
+fn writing_creates_the_missing_parents_inside_a_root() {
+    let f = Fixture::new("make-parents");
+    confined(Some(&Arc::new(f.rw())), || {
+        super::write(f.p("root/a/b/c.png"), b"png").unwrap();
+        assert_eq!(std::fs::read(f.p("root/a/b/c.png")).unwrap(), b"png");
+        // Writing the same confined file again replaces it whole.
+        super::write(f.p("root/a/b/c.png"), b"png2").unwrap();
+        assert_eq!(std::fs::read(f.p("root/a/b/c.png")).unwrap(), b"png2");
+        super::create_dir_all(f.p("root/x/y")).unwrap();
+        assert!(f.0.join("root/x/y").is_dir());
+        // The root itself needs no creation, and its retained handle confirms it.
+        super::create_dir_all(f.p("root")).unwrap();
+        // A file in the way of a folder stays an error, and nothing is created past it.
+        std::fs::write(f.0.join("root/blocker"), b"file").unwrap();
+        assert!(super::create_dir_all(f.p("root/blocker/sub")).is_err());
+        assert!(super::write(f.p("root/blocker/x.png"), b"x").is_err());
+        assert!(!f.0.join("root/blocker/sub").exists());
+    });
+}
+
+#[test]
+fn writing_through_a_link_that_stays_inside_the_root_still_works() {
+    let f = Fixture::new("alias-write");
+    if !symlink_dir(&f.0.join("root/sub"), &f.0.join("root/alias")) {
+        eprintln!("skipped: this system doesn't let tests make symbolic links");
+        return;
+    }
+    confined(Some(&Arc::new(f.rw())), || {
+        // The link sits between the root and missing folders: resolution lands
+        // inside the root, the folders are made there, and no link component
+        // is created through.
+        super::write(f.p("root/alias/new/deep.png"), b"png").unwrap();
+        assert_eq!(std::fs::read(f.p("root/sub/new/deep.png")).unwrap(), b"png");
+    });
+}
+
+#[test]
+fn writing_through_a_file_link_outside_the_root_to_a_target_inside_it() {
+    // The regression behind #3559's first review: an existing output-file link
+    // that sits *outside* the write root but points to a file *inside* it must
+    // be allowed (the complete destination is authorized first), and the write
+    // must land on the target — not be refused for its parent being outside,
+    // and not touch anything outside.
+    let f = Fixture::new("file-link-in");
+    std::fs::write(f.p("root/target.png"), b"old").unwrap();
+    if !symlink_file(&f.0.join("root/target.png"), &f.0.join("outside/link.png")) {
+        eprintln!("skipped: this system doesn't let tests make symbolic links");
+        return;
+    }
+    confined(Some(&Arc::new(f.rw())), || {
+        super::write(f.p("outside/link.png"), b"new").unwrap();
+        assert_eq!(std::fs::read(f.p("root/target.png")).unwrap(), b"new");
+        // Nothing but the link itself exists outside.
+        assert_eq!(std::fs::read_dir(f.p("outside")).unwrap().count(), 2, "secret.txt and the link");
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn unc_roots_are_detected_for_the_confined_refusal() {
+    use super::is_unc_root;
+    // cap-std cannot operate under a UNC root (its final-path lookup always
+    // returns an extended path that cap-primitives then mishandles), so
+    // confined creation/writes there fail closed; local roots use the handles.
+    assert!(is_unc_root(Path::new(r"\\?\UNC\server\share\out")));
+    assert!(is_unc_root(Path::new(r"\\server\share\out")));
+    assert!(!is_unc_root(Path::new(r"\\?\C:\work\out")));
+    assert!(!is_unc_root(Path::new(r"C:\work\out")));
+    assert!(!is_unc_root(Path::new("/work/out")));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_root_removed_after_roots_new_is_refused() {
+    // Removed outright: the retained handle still describes the folder, but
+    // the pathname is gone, so creating the root itself must fail. (On
+    // Windows an open handle keeps the folder from being removed at all.)
+    let f = Fixture::new("root-gone");
+    std::fs::create_dir_all(f.0.join("empty")).unwrap();
+    let gone = f.p("empty");
+    let roots = Roots::new(&[], std::slice::from_ref(&gone)).unwrap();
+    std::fs::remove_dir(f.0.join("empty")).unwrap();
+    confined(Some(&Arc::new(roots)), || {
+        assert!(super::create_dir_all(&gone).is_err(), "the removed root must not report success");
+    });
+}
+
+#[test]
+fn a_root_relocated_after_roots_new_is_refused() {
+    // Relocated: a different folder now sits at the authorized pathname. It
+    // exists and canonicalizes to itself, but it is not the folder the
+    // retained handle was opened for (file identity).
+    let f = Fixture::new("root-moved");
+    std::fs::create_dir_all(f.0.join("moved")).unwrap();
+    let path = f.p("moved");
+    let roots = Roots::new(&[], std::slice::from_ref(&path)).unwrap();
+    if std::fs::rename(f.0.join("moved"), f.0.join("moved-away")).is_err() {
+        eprintln!("skipped: this system won't rename a folder with an open handle");
+        return;
+    }
+    std::fs::create_dir(f.0.join("moved")).unwrap();
+    confined(Some(&Arc::new(roots)), || {
+        assert!(super::create_dir_all(&path).is_err(), "a different folder at the pathname is not the authorized root");
+        // The same refusal covers the descendant-creation and file-write paths:
+        // nothing may be created in (or written through) the replacement folder.
+        let descendant = format!("{path}/sub");
+        assert!(super::create_dir_all(&descendant).is_err(), "descendant creation under a relocated root is refused");
+        let file = format!("{path}/sub/file.txt");
+        assert!(super::write(&file, b"x").is_err(), "writing under a relocated root is refused");
+        assert!(!f.0.join("moved/sub").exists(), "nothing was created in the replacement folder");
+        assert!(!f.0.join("moved-away/sub").exists(), "nothing was created in the original folder either");
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn parallel_creation_of_the_same_missing_folder_succeeds_for_both() {
+    // Two confined writers racing to create the same missing parent chain:
+    // the loser of a component `mkdir` race must observe the folder as
+    // found (not `AlreadyExists` failure) and go on to write its file.
+    let f = Fixture::new("parallel-create");
+    let roots = Arc::new(f.rw());
+    let mut handles = Vec::new();
+    for name in ["one.txt", "two.txt"] {
+        let roots = Arc::clone(&roots);
+        let dir = f.p("root/a/b/c");
+        let file = f.p(&format!("root/a/b/c/{name}"));
+        handles.push(std::thread::spawn(move || {
+            confined(Some(&roots), || {
+                super::create_dir_all(dir).expect("parallel creation succeeds for both");
+                super::write(file, name.as_bytes()).expect("the write lands");
+            });
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("writer thread finished");
+    }
+    assert_eq!(std::fs::read(f.p("root/a/b/c/one.txt")).unwrap(), b"one.txt");
+    assert_eq!(std::fs::read(f.p("root/a/b/c/two.txt")).unwrap(), b"two.txt");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_network_root_refusal_names_the_root_and_the_asked_path() {
+    // Confined creation/write under a UNC root fails closed (cap-std cannot
+    // anchor mkdir/rename there): the refusal names what was asked and the
+    // root it sits under, without showing the verbatim prefix.
+    let err = super::unc_confined_refusal(Path::new(r"\\?\UNC\server\share\out"), Path::new(r"C:\asked\file.txt"), None);
+    let msg = format!("{err}");
+    assert!(msg.contains("network write root"), "{msg}");
+    assert!(msg.contains("cap-std#453"), "{msg}");
+    assert!(!msg.contains(r"\\?\"), "no verbatim prefix in the message: {msg}");
+    // With a first missing component, the refusal names that folder (the
+    // anchored walk stops there), not only the deeper requested path.
+    let err = super::unc_confined_refusal(
+        Path::new(r"\\?\UNC\server\share\out"),
+        Path::new(r"\\?\UNC\server\share\out\a\b\c"),
+        Some(Path::new(r"\\?\UNC\server\share\out\a\b")),
+    );
+    let msg = format!("{err}");
+    assert!(msg.contains(r"the folder \\server\share\out\a\b does not exist"), "{msg}");
+    assert!(!msg.contains(r"\\?\"), "no verbatim prefix in the message: {msg}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_regular_file_as_the_final_folder_component_is_refused() {
+    // A regular file is not a folder component — neither as the final
+    // component of a folder creation (where a lenient exists-check could
+    // accept it) nor on the way to a file write. The file stays untouched.
+    let f = Fixture::new("final-file-component");
+    let roots = f.rw();
+    std::fs::write(f.p("root/afile"), b"x").unwrap();
+    confined(Some(&Arc::new(roots)), || {
+        assert!(super::create_dir_all(f.p("root/afile")).is_err(), "the file as final component is not a folder to create");
+        assert!(super::create_dir_all(f.p("root/afile/sub")).is_err());
+        assert!(super::write(f.p("root/afile/file.txt"), b"x").is_err());
+        assert_eq!(std::fs::read(f.p("root/afile")).unwrap(), b"x", "the file is untouched");
+        assert!(!Path::new(&f.p("root/afile")).is_dir());
+        assert!(!Path::new(&f.p("root/afile/file.txt")).exists());
+        // Replacing an existing *folder* destination still fails cleanly
+        // through the anchored writer, with no staging left behind.
+        let as_dir = f.p("root/x/y/z.txt");
+        std::fs::create_dir_all(&as_dir).unwrap();
+        assert!(super::write(as_dir.clone(), b"x").is_err());
+        let leftovers: Vec<_> = std::fs::read_dir(f.p("root/x/y"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-figcraft") || e.file_name().to_string_lossy().contains(".bak-figcraft"))
+            .collect();
+        assert!(leftovers.is_empty(), "no staging or backup left behind: {leftovers:?}");
+        assert!(Path::new(&as_dir).is_dir());
+        // And a normal confined nested write (with an existing destination
+        // to back up and replace) still lands whole.
+        assert!(super::write(f.p("root/a/b/c.txt"), b"data").is_ok());
+        assert!(super::write(f.p("root/a/b/c.txt"), b"data2").is_ok());
+        assert_eq!(std::fs::read(f.p("root/a/b/c.txt")).unwrap(), b"data2");
+        let leftovers: Vec<_> = std::fs::read_dir(f.p("root/a/b"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-figcraft") || e.file_name().to_string_lossy().contains(".bak-figcraft"))
+            .collect();
+        assert!(leftovers.is_empty(), "no staging or backup left behind after success: {leftovers:?}");
+    });
 }
 
 #[cfg(windows)]
@@ -796,4 +1158,465 @@ fn stamps_detect_same_size_atomic_replacements_with_identical_timestamps() {
     confined(Some(&Arc::new(f.rw())), || {
         assert!(super::stamp(f.p("outside/secret.txt")).unwrap_err().to_string().contains("automation path rejected"));
     });
+}
+
+/// Cleanup removes only the folders this write created: the open handle
+/// recorded at creation is the identity, and removal goes through it
+/// (`remove_open_dir`), so a same-named replacement folder is left in place
+/// with its contents.
+#[cfg(unix)]
+#[test]
+fn cleanup_leaves_a_replacement_folder_in_place() {
+    let f = Fixture::new("cleanup-replacement");
+    let roots = Arc::new(f.rw());
+    let root_dir = roots.write_dirs[0].try_clone().unwrap();
+    let root = roots.write[0].clone();
+    let (parent, created) = super::ensure_parent_anchored(&root_dir, &root, Path::new("a/b")).unwrap();
+    drop(parent);
+    assert!(Path::new(&f.p("root/a/b")).is_dir());
+    // Another operation replaces the deepest folder this write created.
+    std::fs::remove_dir(f.p("root/a/b")).unwrap();
+    std::fs::create_dir(f.p("root/a/b")).unwrap();
+    std::fs::write(f.p("root/a/b/keep.txt"), b"another writer").unwrap();
+    super::remove_created(created);
+    assert!(Path::new(&f.p("root/a/b")).is_dir(), "the replacement folder is left in place");
+    assert_eq!(std::fs::read(f.p("root/a/b/keep.txt")).unwrap(), b"another writer");
+}
+
+/// On a volume that supports hard links, an `EPERM` from linking a file we
+/// do not own (Linux protected hard links) is the file-specific denial that
+/// falls back to replacing the entry unbacked; no other error does.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[test]
+fn protected_link_denial_is_a_file_specific_denial_not_unsupported() {
+    let d = std::env::temp_dir().join(format!("figcraft-hlprotected-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let dir = cap_std::fs::Dir::open_ambient_dir(&d, cap_std::ambient_authority()).unwrap();
+    let eperm = std::io::Error::from_raw_os_error(1);
+    assert!(super::protected_link_denied(&dir, &eperm), "EPERM on a linking volume is the protected-destination denial");
+    assert!(!super::link_unsupported(&dir, &eperm));
+    assert!(!super::protected_link_denied(&dir, &std::io::Error::new(std::io::ErrorKind::PermissionDenied, "no raw EPERM")));
+    let _ = std::fs::remove_dir_all(&d);
+}
+/// The helper half of
+/// [`shared_folder_overwrite_of_an_unowned_destination_works_without_a_copy`]:
+/// runs as the unprivileged user the driver test drops to (`setpriv`).
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[test]
+#[ignore = "driver test runs it as an unprivileged user (two owners)"]
+fn overwrites_a_protected_destination_without_a_copy_helper() {
+    let file = std::env::var("FIGCRAFT_PROTECTED_FILE").expect("the driver test sets FIGCRAFT_PROTECTED_FILE");
+    let path = PathBuf::from(&file);
+    let parent = path.parent().expect("the protected file has a parent folder").to_string_lossy().into_owned();
+    let roots = Roots::new(&[], std::slice::from_ref(&parent)).expect("the folder is a write root");
+    confined(Some(&Arc::new(roots)), || {
+        super::write(&path, b"new export from the other user").expect("the protected destination is replaced without a copy");
+    });
+}
+
+/// Regression test for shared Linux folders (`fs.protected_hardlinks`): the
+/// destination belongs to another user and cannot be read, the folder is
+/// writable and not sticky. The writer must replace the entry without a
+/// backup copy (as the pre-#3559 writer did), not refuse because the copy
+/// fallback cannot read the file. Two owners need root to set up, and root
+/// itself never gets the protected-link denial (CAP_FOWNER), so the driver
+/// runs as root and drops the writing child to an unprivileged uid through
+/// `setpriv`; without root the test is skipped.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[test]
+fn shared_folder_overwrite_of_an_unowned_destination_works_without_a_copy() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let is_root =
+        std::process::Command::new("id").arg("-u").output().is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "0");
+    if !is_root {
+        eprintln!("skipped: needs root to set up two owners (protected hard links do not deny root)");
+        return;
+    }
+    let unpriv_uid: u32 = std::env::var("FIGCRAFT_TEST_UNPRIV_UID").ok().and_then(|v| v.parse().ok()).unwrap_or(65534);
+    let dir = std::env::temp_dir().join(format!("figcraft-two-owners-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("export.bin");
+    std::fs::write(&file, b"old export owned by root").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // Parent folder: owned by root, writable by everyone, not sticky, so the
+    // other user may replace entries (the base writer's allowed overwrite).
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let out = std::process::Command::new("setpriv")
+        .arg(format!("--reuid={unpriv_uid}"))
+        .arg(format!("--regid={unpriv_uid}"))
+        .arg("--clear-groups")
+        .arg(&exe)
+        .arg("--exact")
+        .arg("automation::file_access::tests::overwrites_a_protected_destination_without_a_copy_helper")
+        .arg("--ignored")
+        .arg("--nocapture")
+        .env("FIGCRAFT_PROTECTED_FILE", &file)
+        .output()
+        .expect("setpriv runs the helper test as the unprivileged user");
+    assert!(
+        out.status.success(),
+        "the unprivileged overwrite must succeed without a copy backup; stdout: {}; stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), b"new export from the other user", "the destination holds the new bytes");
+    let leftovers: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp-figcraft") || e.file_name().to_string_lossy().contains(".bak-figcraft"))
+        .collect();
+    assert!(leftovers.is_empty(), "no staging or backup left behind: {leftovers:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The local admin-share spelling of `local` (`C:\...` → `\\localhost\C$\...`),
+/// or `None` when `local` is not on a drive letter.
+#[cfg(windows)]
+fn admin_share_spelling(local: &Path) -> Option<String> {
+    let shown = super::shown(&std::fs::canonicalize(local).ok()?);
+    let (drive, rest) = shown.split_once(r":\")?;
+    if drive.len() != 1 || !drive.as_bytes()[0].is_ascii_alphabetic() {
+        return None;
+    }
+    Some(format!(r"\\localhost\{}$\{rest}", drive.to_ascii_uppercase()))
+}
+
+/// Regression test for the separate UNC writer path (#3559 review): a
+/// confined export under a real UNC write root (the local admin share, e.g.
+/// `\\localhost\C$\...`) publishes a new file into an existing share folder,
+/// replaces an existing destination there, refuses a missing folder naming
+/// the first missing folder, and leaves neither staging nor backup files
+/// behind. Skipped where no local admin share is reachable.
+#[cfg(windows)]
+#[test]
+fn unc_root_export_publishes_into_existing_folders_and_refuses_a_missing_one() {
+    let local = std::env::temp_dir().join(format!("figcraft-unc-export-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(local.join("root/existing/deep")).unwrap();
+    std::fs::write(local.join("root/existing/old.txt"), b"old bytes").unwrap();
+    let Some(root_unc) = admin_share_spelling(&local.join("root")) else {
+        eprintln!("skipped: the temp folder is not on a drive letter, so there is no admin share to test through");
+        let _ = std::fs::remove_dir_all(&local);
+        return;
+    };
+    if !std::fs::metadata(&root_unc).is_ok_and(|m| m.is_dir()) {
+        eprintln!("skipped: the local admin share is not reachable at {root_unc}");
+        let _ = std::fs::remove_dir_all(&local);
+        return;
+    }
+    let roots = Arc::new(Roots::new(&[], std::slice::from_ref(&root_unc)).expect("the share folder is a write root"));
+    let new_dest = format!(r"{root_unc}\existing\new.txt");
+    let nested_dest = format!(r"{root_unc}\existing\deep\nested.txt");
+    let old_dest = format!(r"{root_unc}\existing\old.txt");
+    let missing_dest = format!(r"{root_unc}\missing\deeper\out.bin");
+    let first_missing = format!(r"{root_unc}\missing");
+    confined(Some(&roots), || {
+        super::write(&new_dest, b"bytes from the share path").expect("a new file in an existing share folder is published");
+        super::write(&nested_dest, b"nested bytes").expect("the anchored walk reaches an existing nested share folder");
+        super::write(&old_dest, b"replacement bytes").expect("an existing file in a share folder is replaced");
+        let refused = super::write(&missing_dest, b"x").expect_err("creating a missing folder on a share is refused").to_string();
+        assert!(refused.contains(&format!("the folder {first_missing} does not exist")), "the refusal names the first missing folder: {refused}");
+        assert!(refused.contains("network write root"), "the refusal says the root is a network root: {refused}");
+    });
+    assert_eq!(std::fs::read(local.join("root/existing/new.txt")).unwrap(), b"bytes from the share path");
+    assert_eq!(std::fs::read(local.join("root/existing/deep/nested.txt")).unwrap(), b"nested bytes");
+    assert_eq!(std::fs::read(local.join("root/existing/old.txt")).unwrap(), b"replacement bytes");
+    assert!(!local.join("root/missing").exists(), "a refused write creates no folder");
+    let mut leftovers = Vec::new();
+    let mut pending = vec![local.join("root")];
+    while let Some(folder) = pending.pop() {
+        for entry in std::fs::read_dir(&folder).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.path().is_dir() {
+                pending.push(entry.path());
+            } else if name.contains(".tmp-figcraft") || name.contains(".bak-figcraft") {
+                leftovers.push(name);
+            }
+        }
+    }
+    assert!(leftovers.is_empty(), "no staging or backup file is left behind: {leftovers:?}");
+    let _ = std::fs::remove_dir_all(&local);
+}
+
+/// Regression: a replacing commit (the protected-link unbacked path in
+/// particular) must not rename a staging entry another writer swapped in
+/// after this call wrote it. The pre-commit guard refuses while the
+/// destination still holds the previous contents; an unchanged staging
+/// entry still proceeds.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pre_commit_refusal_refuses_a_replaced_staging_entry() {
+    let f = Fixture::new("staging-replaced");
+    let dir = cap_std::fs::Dir::open_ambient_dir(f.0.join("root"), cap_std::ambient_authority()).unwrap();
+    let staging = Path::new("out.figcraft.tmp-figcraft-test");
+    let dest = Path::new("out.figcraft");
+    std::fs::write(f.0.join("root/out.figcraft"), b"original destination").unwrap();
+    std::fs::write(f.0.join("root").join(staging), b"staged bytes").unwrap();
+    let staged = dir.open(staging).unwrap();
+    let staged_meta = staged.metadata().ok();
+    let staged_id = super::file_identity(&staged).expect("the staged handle has an identity");
+    drop(staged);
+    let no_backup: Option<PathBuf> = None;
+    let no_dest: super::BackedDest = None;
+    assert!(
+        super::pre_commit_refusal(&dir, dest.as_os_str(), staging, &staged_meta, Some(&staged_id), false, &no_backup, &no_dest, true).is_none(),
+        "an unchanged staging file may commit"
+    );
+    // Another writer replaces the staging name before the rename.
+    std::fs::remove_file(f.0.join("root").join(staging)).unwrap();
+    std::fs::write(f.0.join("root").join(staging), b"another writer's entry").unwrap();
+    let e = super::pre_commit_refusal(&dir, dest.as_os_str(), staging, &staged_meta, Some(&staged_id), false, &no_backup, &no_dest, true)
+        .expect("a replaced staging entry must refuse the replacing commit");
+    assert!(e.to_string().contains("staged file changed"), "{e}");
+    assert_eq!(std::fs::read(f.0.join("root/out.figcraft")).unwrap(), b"original destination");
+}
+
+/// Regression for the changed mismatch handling: when the committed entry
+/// is not the staged file, the recovery backup is kept and named in the
+/// error (and an unbacked mismatch says no backup was possible).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn mismatch_after_commit_keeps_and_names_the_recovery_backup() {
+    let bak = PathBuf::from("out.figcraft.bak-figcraft-7-3");
+    let with_backup = super::mismatch_after_commit_error(&Some(bak.clone()));
+    assert_eq!(with_backup.kind(), std::io::ErrorKind::PermissionDenied);
+    let shown = with_backup.to_string();
+    assert!(shown.contains("previous file is kept at") && shown.contains("out.figcraft.bak-figcraft-7-3"), "{shown}");
+    let unbacked = super::mismatch_after_commit_error(&None).to_string();
+    assert!(unbacked.contains("(no backup was possible)"), "{unbacked}");
+}
+
+/// Regression for the link-at-the-staging-name hole: a replacing rename moves
+/// the entry itself, so a relative symbolic link to the staged file (moved to a
+/// sibling name) left at the staging name is NOT the staged file — neither the
+/// pre-commit guard nor the post-commit verification may follow it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_link_at_the_staging_name_is_not_the_staged_file() {
+    let f = Fixture::new("staging-link");
+    let dir = cap_std::fs::Dir::open_ambient_dir(f.0.join("root"), cap_std::ambient_authority()).unwrap();
+    let staging = Path::new("out.figcraft.tmp-figcraft-test");
+    let dest = Path::new("out.figcraft");
+    std::fs::write(f.0.join("root/out.figcraft"), b"original destination").unwrap();
+    std::fs::write(f.0.join("root").join(staging), b"staged bytes").unwrap();
+    let staged = dir.open(staging).unwrap();
+    let staged_meta = staged.metadata().ok();
+    let staged_id = super::file_identity(&staged).expect("the staged handle has an identity");
+    drop(staged);
+    let no_backup: Option<PathBuf> = None;
+    let no_dest: super::BackedDest = None;
+    assert_eq!(super::dest_is_staged(&dir, staging, &staged_meta, Some(&staged_id)), Some(true), "the staged file itself still verifies");
+    // Another writer moves the staged file to a sibling name and leaves a
+    // relative link to it at the staging name: the rename would publish the
+    // link, and the link's target is still the staged bytes.
+    std::fs::rename(f.0.join("root").join(staging), f.0.join("root/elsewhere")).unwrap();
+    if !symlink_file(Path::new("elsewhere"), &f.0.join("root").join(staging)) {
+        eprintln!("skipped: symbolic links are not available here");
+        return;
+    }
+    assert_eq!(
+        super::dest_is_staged(&dir, staging, &staged_meta, Some(&staged_id)),
+        Some(false),
+        "a link at the staging name is not the staged file, though it points at it"
+    );
+    let e = super::pre_commit_refusal(&dir, dest.as_os_str(), staging, &staged_meta, Some(&staged_id), false, &no_backup, &no_dest, true)
+        .expect("a link at the staging name must refuse the replacing commit");
+    assert!(e.to_string().contains("staged file changed"), "{e}");
+    // The same for the destination check after a commit: a link left at the
+    // destination name is not the file that was written.
+    std::fs::remove_file(f.0.join("root/out.figcraft")).unwrap();
+    assert!(symlink_file(Path::new("elsewhere"), &f.0.join("root/out.figcraft")), "the destination link is created");
+    assert_eq!(super::dest_is_staged(&dir, dest, &staged_meta, Some(&staged_id)), Some(false), "a link at the destination is not the committed file");
+    assert_eq!(std::fs::read(f.0.join("root/elsewhere")).unwrap(), b"staged bytes");
+}
+
+/// Regression for the cleanup guarantee: the staging name is removed only while
+/// it is confirmed to still be the staged file. An entry that cannot be
+/// identified at all (no metadata identity to compare, and an open that fails —
+/// here a file no account may read) is left in place, never deleted.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[test]
+fn cleanup_leaves_an_unidentified_staging_replacement_in_place() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = Fixture::new("cleanup-unidentified");
+    let dir = cap_std::fs::Dir::open_ambient_dir(f.0.join("root"), cap_std::ambient_authority()).unwrap();
+    let staging = Path::new("out.figcraft.tmp-figcraft-test");
+    let replacement = f.0.join("root").join(staging);
+    std::fs::write(&replacement, b"another writer's entry").unwrap();
+    std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Our own staged file, whose identity no longer matches anything on disk.
+    std::fs::write(f.0.join("root/ours"), b"staged bytes").unwrap();
+    let ours = dir.open("ours").unwrap();
+    let our_id = super::file_identity(&ours).expect("the staged handle has an identity");
+    drop(ours);
+    std::fs::remove_file(f.0.join("root/ours")).unwrap();
+    // No metadata identity (the staged metadata is unknown), so the check can
+    // only answer through the open, which fails for the unreadable entry.
+    let no_meta: Option<cap_std::fs::Metadata> = None;
+    assert_ne!(
+        super::dest_is_staged(&dir, staging, &no_meta, Some(&our_id)),
+        Some(true),
+        "an entry that cannot be looked at is never confirmed as ours"
+    );
+    super::remove_staged_if_ours(&dir, staging, &no_meta, Some(&our_id));
+    assert!(std::fs::symlink_metadata(&replacement).is_ok(), "the unidentifiable replacement survives the cleanup");
+    let _ = std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o600));
+
+    // A staging name that still is the staged file is removed, as before.
+    let f2 = Fixture::new("cleanup-ours");
+    let dir2 = cap_std::fs::Dir::open_ambient_dir(f2.0.join("root"), cap_std::ambient_authority()).unwrap();
+    std::fs::write(f2.0.join("root").join(staging), b"staged bytes").unwrap();
+    let staged = dir2.open(staging).unwrap();
+    let meta = staged.metadata().ok();
+    let id = super::file_identity(&staged).expect("the staged handle has an identity");
+    drop(staged);
+    super::remove_staged_if_ours(&dir2, staging, &meta, Some(&id));
+    assert!(std::fs::symlink_metadata(f2.0.join("root").join(staging)).is_err(), "the staged file itself is removed");
+}
+
+/// Cleanup leaves a replacement folder in place even when that folder is empty:
+/// an empty folder is what a name-based removal would delete, so this is the
+/// case that tells the recorded identity apart from the name. (The existing
+/// replacement test makes the folder non-empty, which `rmdir` refuses anyway.)
+#[cfg(unix)]
+#[test]
+fn cleanup_leaves_an_empty_replacement_folder_in_place() {
+    let f = Fixture::new("cleanup-empty-replacement");
+    let roots = Arc::new(f.rw());
+    let root_dir = roots.write_dirs[0].try_clone().unwrap();
+    let root = roots.write[0].clone();
+    let (parent, created) = super::ensure_parent_anchored(&root_dir, &root, Path::new("a/b")).unwrap();
+    drop(parent);
+    std::fs::remove_dir(f.p("root/a/b")).unwrap();
+    std::fs::create_dir(f.p("root/a/b")).unwrap();
+    super::remove_created(created);
+    assert!(Path::new(&f.p("root/a/b")).is_dir(), "the empty replacement folder is left in place");
+}
+
+/// A folder this write created is recorded only when the created name is still
+/// a real folder: a link put at that name (which `open_dir` would follow) is
+/// refused instead of recording its target as this write's creation.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[test]
+fn a_created_folder_name_that_is_a_link_is_not_recorded() {
+    let f = Fixture::new("created-link");
+    let dir = cap_std::fs::Dir::open_ambient_dir(f.0.join("root"), cap_std::ambient_authority()).unwrap();
+    std::fs::create_dir(f.0.join("root/real")).unwrap();
+    super::open_created_dir(&dir, std::ffi::OsStr::new("real")).expect("a real folder opens");
+    let missing = super::open_created_dir(&dir, std::ffi::OsStr::new("absent")).expect_err("a missing name stays NotFound");
+    assert_eq!(missing.kind(), std::io::ErrorKind::NotFound, "the caller recreates a vanished folder");
+    if !symlink_dir(&f.0.join("root/sub"), &f.0.join("root/link")) {
+        eprintln!("skipped: symbolic links are not available here");
+        return;
+    }
+    let err = super::open_created_dir(&dir, std::ffi::OsStr::new("link")).expect_err("a link is not the folder this call created");
+    assert!(err.to_string().contains("not a folder"), "{err}");
+}
+
+/// A copied recovery backup keeps the source's own permissions — the whole
+/// mode, not only the read-only bit — so a private destination is never
+/// exposed through its backup.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[test]
+fn a_copied_recovery_backup_keeps_the_sources_permissions() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = Fixture::new("copy-backup-mode");
+    let dir = cap_std::fs::Dir::open_ambient_dir(f.0.join("root"), cap_std::ambient_authority()).unwrap();
+    for mode in [0o600, 0o640, 0o400, 0o644] {
+        let src = f.0.join("root/src.bin");
+        let _ = std::fs::remove_file(&src);
+        std::fs::write(&src, b"private bytes").unwrap();
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(mode)).unwrap();
+        let bak = PathBuf::from(format!("src.bin.bak-figcraft-{mode:o}"));
+        super::copy_backup(&dir, Path::new("src.bin"), &bak).expect("the backup is copied");
+        let meta = std::fs::metadata(f.0.join("root").join(&bak)).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o7777, mode, "the backup has the source's own mode ({mode:o})");
+        assert_eq!(std::fs::read(f.0.join("root").join(&bak)).unwrap(), b"private bytes");
+        assert_eq!(meta.permissions().mode() & !mode & 0o077, 0, "no group or other access the source does not grant ({mode:o})");
+    }
+}
+
+/// The check before an anchored creation cannot close the window before the
+/// operation it guards — a retained folder handle follows its folder when it is
+/// renamed (gap 46). The bytes it stages in that window are rolled back through
+/// the same handle, so the moved folder is left exactly as it was: no staging
+/// file and nothing published.
+#[cfg(unix)]
+#[test]
+fn a_parent_moved_before_staging_keeps_the_moved_folder_untouched() {
+    let f = Fixture::new("moved-staging");
+    let roots = Arc::new(f.rw());
+    let target = f.p("root/sub/out.figcraft");
+    let moved = f.0.join("moved-root");
+    let (from, to) = (roots.write[0].clone(), moved.clone());
+    super::arm_after_check(move || {
+        std::fs::rename(from, to).expect("the root is moved inside the check-to-write window");
+    });
+    confined(Some(&roots), || {
+        let e = super::write(&target, b"new bytes").expect_err("a folder moved mid-write refuses the write");
+        assert!(e.to_string().contains("changed while it was being written"), "{e}");
+    });
+    assert!(moved.join("sub").is_dir(), "the moved folder is still there");
+    let leftovers: Vec<_> = std::fs::read_dir(moved.join("sub")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    assert!(leftovers.is_empty(), "the moved folder holds no staging file: {leftovers:?}");
+    assert!(!moved.join("sub/out.figcraft").exists(), "nothing was published in the moved folder");
+}
+
+/// The same window for folder creation: a folder created in a parent that moved
+/// inside the window is removed again through its retained handle, so the moved
+/// folder keeps no folder this write created.
+#[cfg(unix)]
+#[test]
+fn a_parent_moved_before_creating_a_folder_keeps_the_moved_folder_untouched() {
+    let f = Fixture::new("moved-mkdir");
+    let roots = Arc::new(f.rw());
+    let target = f.p("root/fresh/out.figcraft");
+    let moved = f.0.join("moved-root");
+    let (from, to) = (roots.write[0].clone(), moved.clone());
+    super::arm_after_check(move || {
+        std::fs::rename(from, to).expect("the root is moved inside the check-to-create window");
+    });
+    confined(Some(&roots), || {
+        let e = super::write(&target, b"new bytes").expect_err("a folder moved mid-create refuses the write");
+        assert!(e.to_string().contains("changed while it was being created"), "{e}");
+    });
+    assert!(moved.is_dir(), "the moved folder is still there");
+    let mut leftovers: Vec<_> = std::fs::read_dir(&moved).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    leftovers.sort();
+    assert_eq!(leftovers, vec!["in.txt".to_string(), "sub".to_string()], "the moved folder holds only what it held before: {leftovers:?}");
+}
+
+/// A commit whose published entry is no longer the staged file (another writer
+/// published between the rename and its verification) keeps the recovery copy
+/// on disk and names it in the error: the previous file is not lost, and the
+/// newer export stays.
+#[cfg(unix)]
+#[test]
+fn a_commit_whose_entry_is_not_the_staged_file_keeps_the_backup_on_disk() {
+    let f = Fixture::new("commit-mismatch");
+    let roots = Arc::new(f.rw());
+    let target = f.p("root/in.txt");
+    let dir = f.0.join("root");
+    super::arm_after_commit(move || {
+        std::fs::remove_file(dir.join("in.txt")).expect("the committed name is removed inside the commit window");
+        std::fs::write(dir.join("in.txt"), b"another writer's export").expect("another export takes the name");
+    });
+    confined(Some(&roots), || {
+        let e = super::write(&target, b"our bytes").expect_err("a destination that is not our staged file is not reported as success");
+        let shown = e.to_string();
+        assert!(shown.contains("the previous file is kept at"), "{shown}");
+        assert!(shown.contains(".bak-figcraft"), "the error names the recovery copy: {shown}");
+    });
+    let backups: Vec<_> = std::fs::read_dir(f.0.join("root"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().contains(".bak-figcraft")))
+        .collect();
+    assert_eq!(backups.len(), 1, "exactly one recovery copy is kept: {backups:?}");
+    assert_eq!(std::fs::read(&backups[0]).unwrap(), b"in", "the recovery copy holds the previous file's bytes");
+    assert_eq!(std::fs::read(&target).unwrap(), b"another writer's export", "the newer export stays in place");
 }
