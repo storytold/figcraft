@@ -1983,7 +1983,14 @@ blocks: `proto.conditional.addBlock {index, path, else?, expression? | condition
 the else, `proto.conditional.setCondition {index, path, block, expression | condition}` and
 `proto.conditional.removeBlock {index, path, block}` (removing the if when only an else is left
 removes the whole conditional). Every one is an undo step and applies to all `ids` given (layers
-with the same interactions). Flows `proto.flow.add` / `rename` / `remove`,
+with the same interactions). The first wire between two screens of a page that are in no prototype
+yet (no flow starts at either and no wire leads to or from either) starts a flow at the source
+screen, named `Flow N`, in the same undo step; it comes from any interaction or action edit that
+makes that wire, and `proto.interaction.add` answers it as `flow {name, start}`. `proto.flow.add`
+keeps a flow that already starts at its frame, name and all, so to name that flow add it before
+wiring (`proto.flow.add {start: A, name: "Main flow"}`, then wire A to B) or rename the automatic
+start afterwards (`proto.flow.rename {start: A, name: "Main flow"}`); the page's flows are in
+`inspect_document` under `flows`. Flows `proto.flow.add` / `rename` / `remove`,
 and the device, its rotation and the background `proto.settings {page?, device?, background?,
 rotation?, color?, width?, height?, responsive?}` (`page`: another page of the file by id, changed
 without the page on screen or the selection moving; default the page on screen; `None`, `iPhone 16`, `iPhone 16 Pro Max`,
