@@ -54,7 +54,7 @@ mod variables;
 #[cfg(test)]
 mod video_tests;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use figcraft_doc::color::{ImageFilterModel, Paint, PaintKind};
@@ -1550,10 +1550,10 @@ impl<'a> Ctx<'a> {
         let owner = |doc: &Document, id: NodeId| {
             doc.ancestors(id).into_iter().find(|a| doc.node(*a).is_some_and(|n| matches!(n.kind, NodeKind::Component { .. })))
         };
-        let mut uses: BTreeMap<NodeId, BTreeSet<NodeId>> = BTreeMap::new();
+        let mut uses: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
         for (inst, c, _) in &links {
             if let Some(o) = owner(&self.doc, *inst) {
-                uses.entry(o).or_default().insert(*c);
+                uses.entry(o).or_default().push(*c);
             }
         }
         let groups = cycle_groups(&uses);
@@ -1738,16 +1738,17 @@ pub fn short_prop_name(raw: &str) -> &str {
 }
 
 /// The strongly connected component of every component that takes part in `uses`, found once in
-/// linear time. A link from `o` to `c` lies on a cycle exactly when both share a component.
-fn cycle_groups(uses: &BTreeMap<NodeId, BTreeSet<NodeId>>) -> BTreeMap<NodeId, usize> {
+/// linear time with hash lookups, so each link check is a constant-time lookup. A link from `o` to `c`
+/// lies on a cycle exactly when both share a component.
+fn cycle_groups(uses: &HashMap<NodeId, Vec<NodeId>>) -> HashMap<NodeId, usize> {
     struct Walk<'g> {
-        uses: &'g BTreeMap<NodeId, BTreeSet<NodeId>>,
-        index: BTreeMap<NodeId, usize>,
-        low: BTreeMap<NodeId, usize>,
-        on_stack: BTreeSet<NodeId>,
+        uses: &'g HashMap<NodeId, Vec<NodeId>>,
+        index: HashMap<NodeId, usize>,
+        low: HashMap<NodeId, usize>,
+        on_stack: HashSet<NodeId>,
         stack: Vec<NodeId>,
         work: Vec<(NodeId, std::vec::IntoIter<NodeId>)>,
-        group: BTreeMap<NodeId, usize>,
+        group: HashMap<NodeId, usize>,
         groups: usize,
     }
     impl Walk<'_> {
@@ -1795,12 +1796,12 @@ fn cycle_groups(uses: &BTreeMap<NodeId, BTreeSet<NodeId>>) -> BTreeMap<NodeId, u
     }
     let mut walk = Walk {
         uses,
-        index: BTreeMap::new(),
-        low: BTreeMap::new(),
-        on_stack: BTreeSet::new(),
+        index: HashMap::new(),
+        low: HashMap::new(),
+        on_stack: HashSet::new(),
         stack: Vec::new(),
         work: Vec::new(),
-        group: BTreeMap::new(),
+        group: HashMap::new(),
         groups: 0,
     };
     for n in uses.keys().chain(uses.values().flatten()).copied() {
