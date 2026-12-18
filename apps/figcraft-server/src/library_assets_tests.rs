@@ -87,6 +87,41 @@ fn styles_and_variables_are_counted_per_layer_and_file() {
     server.stop();
 }
 
+#[test]
+fn published_assets_nobody_uses_are_listed_with_zero() {
+    let dir = TempDir::new("library-assets-unused");
+    let cfg = config(dir.path());
+    let mut server = crate::start(&cfg).unwrap();
+    let addr = server.addr();
+    let mut a = session("Ada");
+    for (x, name) in [(0, "Brand"), (100, "Muted")] {
+        let r = rect(&mut a, x);
+        ex(&mut a, "style.create", json!({"type": "paint", "name": name, "from": r}));
+    }
+    for (y, name) in [(100, "Card"), (200, "Chip")] {
+        let f = id(&ex(&mut a, "frame.create", json!({"x": 0, "y": y, "width": 100, "height": 40, "name": name})));
+        ex(&mut a, "component.create", json!({"ids": [f]}));
+    }
+    let p = publish(&mut a, dir.path(), addr);
+    ex(&mut a, "library.publishToServer", json!({}));
+
+    let mut b = session("Bo");
+    let lid = ex(&mut b, "library.add", json!({"path": p.view}))["id"].as_str().unwrap().to_string();
+    let one = rect(&mut b, 0);
+    ex(&mut b, "library.applyStyle", json!({"library": lid, "style": "Brand", "ids": [one]}));
+    ex(&mut b, "library.place", json!({"library": lid, "component": "Card", "x": 300, "y": 0}));
+
+    let u = usage_when(&mut a, &mut b, |u| u["styles"][0]["layers"] == 1 && u["instances"] == 1);
+    let row =
+        |kind: &str, name: &str| u[kind].as_array().unwrap().iter().find(|r| r["name"] == name).cloned().unwrap_or_else(|| panic!("no {name}: {u}"));
+    assert!(row("components", "Card")["instances"].as_u64() > Some(0), "{u}");
+    assert!(row("styles", "Brand")["layers"].as_u64() > Some(0), "{u}");
+    // The untouched pair is measured: a zero, not unknown.
+    assert_eq!((row("components", "Chip")["instances"].clone(), row("components", "Chip")["files"].clone()), (json!(0), json!(0)), "{u}");
+    assert_eq!((row("styles", "Muted")["layers"].clone(), row("styles", "Muted")["files"].clone()), (json!(0), json!(0)), "{u}");
+    server.stop();
+}
+
 /// Reports from the wire: names cleaned, counts capped and long ids dropped, one count per id; the
 /// reports survive the server's restart, and a server's list has only files that use something.
 #[test]
