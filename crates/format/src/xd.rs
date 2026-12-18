@@ -71,9 +71,16 @@ pub fn import(bytes: &[u8], name: &str) -> Result<(Document, Vec<String>), Forma
     }
     let mut json_values = MAX_JSON_VALUES;
     let manifest = read_json(&mut zip, "manifest", &mut json_values)?.ok_or_else(|| corrupt("the file has no `manifest`"))?;
-    let resources = read_json(&mut zip, "resources/graphics/graphicContent.agc", &mut json_values).ok().flatten().unwrap_or(Value::Null);
+    let mut warnings = Vec::new();
+    let resources = match read_json(&mut zip, "resources/graphics/graphicContent.agc", &mut json_values) {
+        Ok(found) => found.unwrap_or(Value::Null),
+        Err(e) => {
+            warnings.push(format!("the shared colors, gradients, clip paths and text styles were skipped ({e})"));
+            Value::Null
+        }
+    };
     let max_nodes = crate::fig::layer_budget(bytes.len());
-    let mut cx = Cx { resources: &resources, warnings: Vec::new(), seen: BTreeSet::new(), ids: 0, nodes: 0, max_nodes, text_styles: BTreeMap::new() };
+    let mut cx = Cx { resources: &resources, warnings, seen: BTreeSet::new(), ids: 0, nodes: 0, max_nodes, text_styles: BTreeMap::new() };
     let definitions = cx.assets();
     let artwork = list(&manifest, "children").iter().find(|c| str_of(c, "path") == Some("artwork"));
     let mut layers = Vec::new();

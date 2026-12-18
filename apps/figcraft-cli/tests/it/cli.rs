@@ -53,6 +53,32 @@ fn penpot_import_notes_reach_convert_export_and_render() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// Converting an XD file reports what the import left out, as Penpot's notes are.
+#[test]
+fn xd_import_notes_reach_convert() {
+    use std::io::Write as _;
+    let d = tmp("xd-notes");
+    let pad = |n: usize| format!(r#""pad": [{}0]"#, "0,".repeat(n));
+    let artwork = r#"{"path": "artwork", "children": [{"path": "artboard-a1", "name": "Home"}]}"#;
+    let manifest = format!(r#"{{"children": [{artwork}], {}}}"#, pad(500_000));
+    // Together with the manifest, more JSON values than one import reads.
+    let board = format!(r#"{{"children": [{{"type": "artboard", "artboard": {{"children": []}}}}], {}}}"#, pad(3_900_000));
+    let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    z.start_file("mimetype", zip::write::SimpleFileOptions::default()).unwrap();
+    z.write_all(b"application/vnd.adobe.sparkler.project+dcxucf").unwrap();
+    z.start_file("manifest", zip::write::SimpleFileOptions::default()).unwrap();
+    z.write_all(manifest.as_bytes()).unwrap();
+    z.start_file("artwork/artboard-a1/graphics/graphicContent.agc", zip::write::SimpleFileOptions::default()).unwrap();
+    z.write_all(board.as_bytes()).unwrap();
+    let input = d.join("source.xd");
+    std::fs::write(&input, z.finish().unwrap().into_inner()).unwrap();
+    let out = bin().arg("convert").arg(&input).arg(d.join("out.figcraft")).output().unwrap();
+    let notes = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{notes}");
+    assert!(notes.contains("note: artboards whose layers are missing or damaged were skipped"), "{notes}");
+    let _ = std::fs::remove_dir_all(d);
+}
+
 #[test]
 fn option_terminator_allows_dash_prefixed_filenames() {
     let dir = tmp("option-terminator");
