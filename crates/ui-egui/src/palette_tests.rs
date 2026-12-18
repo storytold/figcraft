@@ -50,6 +50,23 @@ fn query_filters_to_matches() {
     assert!(crate::menus::command_sections("zzz-no-such-action").iter().all(|(_, r)| r.is_empty()));
 }
 
+/// The nested menu breadcrumb is part of the accessible search result, and remains there
+/// when the command is listed in Recents. A top-level grouping alone cannot identify its submenu.
+#[test]
+fn search_and_recent_rows_expose_the_nested_menu_path() {
+    let mut u = Ui::new(Session::new());
+    crate::menus::record_recent(&mut u.app, "command:edit.copyAsCss");
+    crate::menus::set_palette(&mut u.app.ui, true);
+    u.app.ui.palette = Some("Copy as CSS".into());
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let update = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update");
+    let labels: Vec<_> = update.nodes.iter().filter_map(|(_, n)| n.label()).collect();
+    let rows: Vec<_> = labels.iter().filter(|label| label.starts_with("Copy as CSS,")).collect();
+    assert!(rows.len() >= 2, "the search and recent rows are both exposed: {labels:?}");
+    assert!(rows.iter().all(|label| label.contains("Edit ▸ Copy as")), "both rows name their submenu: {rows:?}");
+}
+
 /// The handoff mode is "Developer Mode", and the name it had before is still a search term: a
 /// person who knows "Dev Mode" finds the command, and its row reads the new name.
 #[test]
@@ -95,6 +112,60 @@ fn used_plugin_resolves_to_a_recent_row() {
     let row = crate::menus::recent_row(&u.app, "plugin:dev.local.solar-icons/panel", "").expect("a used plugin stays in Recents");
     assert_eq!(row.label, "Solar icons — Panel");
     assert!(crate::menus::recent_row(&u.app, "plugin:dev.local.solar-icons/panel", "zzz").is_none(), "the query filters recents");
+
+    crate::menus::set_palette(&mut u.app.ui, true);
+    u.app.ui.palette = Some("Solar icons — Panel".into());
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let update = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update");
+    let labels: Vec<_> = update.nodes.iter().filter_map(|(_, n)| n.label()).collect();
+    let rows: Vec<_> = labels.iter().filter(|label| label.starts_with("Solar icons — Panel,")).collect();
+    assert!(rows.len() >= 2, "the plugin search and recent rows are both exposed: {labels:?}");
+    assert!(rows.iter().all(|label| label.contains("Plugins ▸ Solar icons")), "both rows name their plugin submenu: {rows:?}");
+}
+
+/// Single-command plugins, widgets and toolbar-only commands use their real menu locations.
+#[test]
+fn search_and_recent_rows_expose_only_real_menu_paths() {
+    let cases = [
+        (
+            "plugin:dev.local.solo/run",
+            "Solo icons",
+            Some("Solo icons, Plugins, Plugin"),
+            Some(json!({"id": "dev.local.solo", "name": "Solo icons", "main": "solo.wasm", "api": 4, "commands": [{"id": "run", "label": "Run"}]})),
+        ),
+        (
+            "widget:dev.local.tally",
+            "Tally",
+            Some("Tally, Plugins ▸ Widgets, Widget"),
+            Some(json!({
+                "id": "dev.local.tally", "name": "Tally", "version": "1.0.0", "main": "tally.wasm",
+                "api": 3, "widget": true, "permissions": {"access": "read"}
+            })),
+        ),
+        ("command:tool.rectangle", "Rectangle", None, None),
+    ];
+    for (key, query, expected, manifest) in cases {
+        let mut u = Ui::new(Session::new());
+        if let Some(manifest) = manifest {
+            let plugin: figcraft_engine::plugins::InstalledPlugin = serde_json::from_value(json!({"manifest": manifest})).unwrap();
+            u.app.session.prefs.plugins.push(plugin);
+        }
+        crate::menus::record_recent(&mut u.app, key);
+        crate::menus::set_palette(&mut u.app.ui, true);
+        u.app.ui.palette = Some(query.into());
+        u.ctx.enable_accesskit();
+        u.frame(vec![]);
+        let update = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update");
+        let prefix = format!("{query},");
+        let labels: Vec<_> = update.nodes.iter().filter_map(|(_, n)| n.label()).filter(|label| *label == query || label.starts_with(&prefix)).collect();
+        assert!(labels.len() >= 2, "expected search and recent rows for {key}: {labels:?}");
+        if let Some(expected) = expected {
+            assert!(labels.iter().all(|label| *label == expected), "{labels:?}");
+        } else {
+            assert!(labels.iter().all(|label| !label.contains("Tools")), "{labels:?}");
+        }
+    }
 }
 
 /// A press outside the panel closes it; the opening press is spared once.
