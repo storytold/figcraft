@@ -176,15 +176,18 @@ impl Hosting {
     }
 
     /// The person hosting a private session made invite `id` ([`HubIn::Invite`]): whether the
-    /// lobby kept it (`false` too when the session is over, or its hub doesn't answer in time).
-    pub(crate) fn invite(&self, id: u32, token: String, access: Access) -> bool {
+    /// lobby kept it (`None` when the session is over, or its hub doesn't answer in time: nothing
+    /// says the lobby is full then).
+    pub(crate) fn invite(&self, id: u32, token: String, access: Access) -> Option<bool> {
         let (kept, answer) = std::sync::mpsc::sync_channel(1);
-        self.hub.send(HubIn::Invite { id, token, access, kept }).is_ok() && answer.recv_timeout(INVITE_WAIT).unwrap_or(false)
+        self.hub.send(HubIn::Invite { id, token, access, kept }).ok()?;
+        answer.recv_timeout(INVITE_WAIT).ok()
     }
 
     /// They let in, or turn away, who waits as `request` ([`HubIn::Answer`]).
-    /// The hub's word on it: an error when they were to be let in and didn't get in (the
-    /// session is over, or its hub doesn't answer in time, too).
+    /// The hub's word on it: an error when they were to be let in and didn't get in, when they
+    /// had stopped waiting before either answer, and when the session is over or its hub doesn't
+    /// answer in time.
     pub(crate) fn answer(&self, request: u32, admit: bool) -> Result<(), String> {
         let (done, answer) = std::sync::mpsc::sync_channel(1);
         self.hub.send(HubIn::Answer { request, admit, done }).map_err(|_| "this session is over".to_string())?;

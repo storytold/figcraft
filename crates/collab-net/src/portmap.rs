@@ -21,7 +21,8 @@
 //!   ([`queue`]), so a late removal never takes the new mapping away. One that is still not done
 //!   after [`SETTLE`] makes the next fail: it asks the router for nothing.
 //! - A mapping is removed only while the router says it leads to this machine ([`owner`]): a
-//!   port that went to another device since is left alone.
+//!   port that went to another device since is left alone, and so is one the router gives no
+//!   readable word on (it is reported instead).
 //! - An address is advertised only while the router confirms both the mapping and a public
 //!   address ([`Lease::good`]); a mapping the router didn't remove is reported ([`Report::Kept`]).
 //!
@@ -106,8 +107,9 @@ pub(crate) struct Forward {
     stop: Option<Sender<()>>,
     /// Hears from the thread when it has finished with the router.
     done: Option<Receiver<()>>,
-    /// The local port it is for.
+    /// The local port it is for, and its place among the forwards ([`Leaving::enter`]).
     port: u16,
+    place: u64,
     /// Where it is left for the next one to wait for, when it stops before it has finished.
     leaving: Arc<Leaving>,
 }
@@ -130,10 +132,12 @@ impl Forward {
         let (stop, stopped) = channel();
         let (finished, done) = channel();
         let (at, stopped_before) = (address.clone(), leaving.clone());
+        let place = leaving.enter();
         std::thread::Builder::new().name("port-forward".into()).spawn(move || {
             // Taken on this thread: when it can't be started, nothing is taken and the next one
-            // still waits for them.
-            let before = stopped_before.take(local.port());
+            // still waits for them. Only those ahead of it: stopped before it first runs, its own
+            // end is in that list too.
+            let before = stopped_before.take(place, local.port());
             let busy = || report(Report::Failed("the router is still busy with the last request: try again in a moment".into()));
             if turn(&before, SETTLE, busy) {
                 hold(local, find, &stopped, |r| {
@@ -143,7 +147,7 @@ impl Forward {
             }
             let _ = finished.send(());
         })?;
-        Ok(Self { address, stop: Some(stop), done: Some(done), port: local.port(), leaving })
+        Ok(Self { address, stop: Some(stop), done: Some(done), port: local.port(), place, leaving })
     }
 
     pub(crate) fn address(&self) -> Option<SocketAddrV4> {
@@ -155,7 +159,7 @@ impl Forward {
     pub(crate) fn retire(mut self) {
         self.stop = None;
         if let Some(done) = self.done.take() {
-            self.leaving.add(self.port, done);
+            self.leaving.add(self.place, self.port, done);
         }
     }
 }
@@ -168,7 +172,7 @@ impl Drop for Forward {
         if let Some(done) = self.done.take()
             && done.recv_timeout(CLOSE_LIMIT) == Err(RecvTimeoutError::Timeout)
         {
-            self.leaving.add(self.port, done);
+            self.leaving.add(self.place, self.port, done);
         }
     }
 }
@@ -195,10 +199,13 @@ fn hold(local: SocketAddrV4, find: impl FnOnce() -> Result<Router, String>, stop
     if over() {
         return;
     }
-    let mut lease = match ip.map_err(Unopened::from).and_then(|ip| Lease::open(router, ip, local)) {
+    let mut lease = match ip.map_err(Unopened::from).and_then(|ip| Lease::open(router, ip, local, &over)) {
         Ok(l) => l,
         Err(e) => {
-            report(Report::Failed(e.why));
+            // Stopped meanwhile: nobody waits to hear why. A port it may have left is still told.
+            if !over() {
+                report(Report::Failed(e.why));
+            }
             return e.kept.map(|(port, why)| Report::Kept { router: home, port, why }).map_or((), report);
         }
     };
@@ -253,23 +260,30 @@ struct Lease {
     /// When the router last confirmed both the mapping and a public address. A renewal that gets
     /// the mapping and no public address doesn't count: the address given out may be dead.
     good: Instant,
-    /// The router granted the mapping the last time it was asked for it.
-    held: bool,
 }
 
 impl Lease {
-    /// Map a port on `router`, whose outside address is `ip`, to `local`.
-    fn open(router: Router, ip: Ipv4Addr, local: SocketAddrV4) -> Result<Self, Unopened> {
+    /// Map a port on `router`, whose outside address is `ip`, to `local`. Once `over` says the
+    /// forward was stopped, the router is asked for nothing more: no other port, and no mapping
+    /// without an end.
+    fn open(router: Router, ip: Ipv4Addr, local: SocketAddrV4, over: &dyn Fn() -> bool) -> Result<Self, Unopened> {
+        let stopped = || Unopened::from("sharing with other networks was turned off".to_string());
         let mut last = String::new();
         // The same port outside, or a spare one when another device has it.
         for port in [local.port(), spare_port(), spare_port()] {
+            if over() {
+                return Err(stopped());
+            }
             let mut made = add(&router, port, local, LIFETIME);
             let permanent = made.as_ref().is_err_and(|e| e.code == Some(ONLY_PERMANENT));
             if permanent {
+                if over() {
+                    return Err(stopped());
+                }
                 made = add(&router, port, local, Duration::ZERO);
             }
             match made {
-                Ok(()) => return Ok(Self { router, local, outside: SocketAddrV4::new(ip, port), permanent, good: Instant::now(), held: true }),
+                Ok(()) => return Ok(Self { router, local, outside: SocketAddrV4::new(ip, port), permanent, good: Instant::now() }),
                 Err(e) if e.code == Some(CONFLICT) => last = e.text,
                 // No word from the router (no answer, or one that can't be read): it may have
                 // made the mapping all the same, and nothing would ever remove it.
@@ -283,9 +297,7 @@ impl Lease {
     /// Ask for the mapping again, and where it is now (a provider may change the address).
     fn renew(&mut self) -> Result<(), String> {
         let lease = if self.permanent { Duration::ZERO } else { LIFETIME };
-        let made = add(&self.router, self.outside.port(), self.local, lease);
-        self.held = made.is_ok();
-        made.map_err(|e| e.text)?;
+        add(&self.router, self.outside.port(), self.local, lease).map_err(|e| e.text)?;
         self.outside.set_ip(public_ip(&self.router)?);
         self.good = Instant::now();
         Ok(())
@@ -299,9 +311,8 @@ impl Lease {
             // Gone already, or another device's since (the lease ran out, the router started
             // again): not ours to remove.
             Ok(Owner::Nobody | Owner::Other) => Ok(()),
-            // No word on whose it is. The router's last answer made it ours, so it is removed;
-            // after a renewal it refused it may be anyone's, so it is left and told.
-            Err(_) if self.held => remove(&self.router, port),
+            // No word on whose it is now. An earlier answer doesn't settle it (the router may
+            // have started again since), so nothing is removed on a guess: it is told.
             Err(why) => Err(format!("it didn't say whose port {port} is now ({why})")),
         }
     }

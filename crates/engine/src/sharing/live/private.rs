@@ -106,6 +106,9 @@ pub struct Private {
     /// Ports a router kept from earlier attempts, while the attempt that replaced them has no
     /// answer yet: it may take the same port over on that router, or leave it behind.
     pub left: Vec<Kept>,
+    /// Kept ports the host was told of while another port was open or asked for, so `outside`
+    /// couldn't show them: shown once that one is off or has failed ([`show_held`]).
+    pub held: Vec<Kept>,
 }
 
 impl Private {
@@ -186,8 +189,11 @@ pub(super) fn outside(s: &mut Session, p: &Value) -> Result<Value> {
         p.attempt = attempt;
         // Asked again while a router still has a port: the new attempt may take it over, or leave
         // it behind, and then it is told again ([`tell_left`]).
-        if let (true, Outside::Kept(k)) = (on, &p.outside) {
-            p.left.push(k.clone());
+        if on {
+            if let Outside::Kept(k) = &p.outside {
+                p.left.push(k.clone());
+            }
+            p.left.append(&mut p.held);
         }
     }
     // Off again while the router still has the port: nothing new was asked of it, so that stands.
@@ -199,6 +205,7 @@ pub(super) fn outside(s: &mut Session, p: &Value) -> Result<Value> {
     if !on {
         tell_left(s, id, None);
     }
+    show_held(s, id);
     say_kept(s);
     Ok(s.live_summary())
 }
@@ -220,6 +227,7 @@ pub(super) fn outside_now(s: &mut Session, id: SessionId, attempt: u32, r: std::
     }
     set_outside(s, id, r.map_or_else(Outside::Failed, |o| Outside::Open(o.address)));
     tell_left(s, id, open.as_ref().map(|(router, port)| (router.as_str(), *port)));
+    show_held(s, id);
 }
 
 /// The outside port in an address the router gave.
@@ -264,6 +272,18 @@ pub(super) fn tell_kept(s: &mut Session, id: SessionId, kept: Kept) {
     let shows = private.is_some_and(|p| matches!(p.outside, Outside::Off | Outside::Failed(_)));
     s.live.told.push(kept.told());
     if shows {
+        set_outside(s, id, Outside::Kept(kept));
+    } else if let Some(p) = s.live.sessions.get_mut(&id).and_then(|l| l.private.as_mut()) {
+        p.held.push(kept);
+    }
+}
+
+/// Private session `id` has no port open or asked for any more: a kept port that couldn't show
+/// while it had is shown now, so turning the newer one off doesn't read as nothing left open.
+fn show_held(s: &mut Session, id: SessionId) {
+    let Some(p) = s.live.sessions.get_mut(&id).and_then(|l| l.private.as_mut()) else { return };
+    if matches!(p.outside, Outside::Off | Outside::Failed(_)) && !p.held.is_empty() {
+        let kept = p.held.remove(0);
         set_outside(s, id, Outside::Kept(kept));
     }
 }

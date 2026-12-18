@@ -241,3 +241,33 @@ fn a_port_the_router_kept_is_told_through_stop_sharing() {
     let told = link.poll().into_iter().filter_map(|(id, e)| if let Event::OutsideKept { kept, .. } = e { Some((id, kept.port)) } else { None });
     assert_eq!(told.collect::<Vec<_>>(), [(NO_SESSION, 47900), (NO_SESSION, 47901)]);
 }
+
+/// A private session hosted for other machines with the app's own limits gives one address only a
+/// share of its connections, so one address on the internet can't hold them all and keep the
+/// people invited out. One on this computer only keeps the app's limits as they are.
+#[test]
+fn a_private_session_on_the_network_gives_one_address_only_a_share() {
+    use std::io::Read;
+    use std::net::TcpStream;
+
+    let app = NetLimits::default();
+    let limits = crate::link::private_limits(app, [192, 168, 1, 20].into());
+    assert!(limits.max_per_address > 0 && limits.max_per_address < limits.max_connections && limits.reserve_for_sessions > 0);
+    assert_eq!(crate::link::private_limits(app, [127, 0, 0, 1].into()).max_per_address, app.max_per_address);
+    let (mut host, _hp) = private_host(NetLimits { hello_timeout: Duration::from_secs(30), ..limits });
+    let _idle: Vec<TcpStream> = (0..limits.max_per_address).map(|_| TcpStream::connect(host.addr()).unwrap()).collect();
+    let start = std::time::Instant::now();
+    while host.connections() < limits.max_per_address {
+        assert!(start.elapsed() < Duration::from_secs(10), "the idle connections never counted");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Far shorter than the hello's deadline: the host closes one more instead of waiting for it.
+    let mut more = TcpStream::connect(host.addr()).unwrap();
+    more.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let read = more.read(&mut [0u8; 1]);
+    assert!(
+        matches!(read, Ok(0)) || read.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset),
+        "a connection past its address's share was kept open: {read:?}"
+    );
+    host.stop();
+}

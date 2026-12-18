@@ -2975,7 +2975,9 @@ only: a host stops hosting it, a guest leaves it.
   for one person and works once. `collab.admit {request}` lets in who waits as `request` (an `id` in
   `waiting`), `collab.decline {request}` turns them away and ends their invite; both return
   `{request, name, admitted}`. `collab.admit` fails, and says why, when they didn't get in: they
-  stopped waiting, someone at their address was removed, or the session is full. A name is whatever
+  stopped waiting, someone at their address was removed, or the session is full. `collab.decline`
+  fails when they had already stopped waiting (nothing is turned away then, and their invite stays
+  valid), and either fails when the session doesn't answer in time. A name is whatever
   was typed: have the person read out the code their app shows and compare it with `code`. Theirs is
   `sessionCode` in their `collab.peers` while they join: always read it from `sessions[]`, in the
   entry whose `session` is the id `collab.join` returned. The top-level `sessionCode` is the open
