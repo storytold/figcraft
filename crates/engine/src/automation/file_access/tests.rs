@@ -1159,3 +1159,43 @@ fn stamps_detect_same_size_atomic_replacements_with_identical_timestamps() {
         assert!(super::stamp(f.p("outside/secret.txt")).unwrap_err().to_string().contains("automation path rejected"));
     });
 }
+
+/// Cleanup removes only the folders this write created: the open handle
+/// recorded at creation is the identity, and removal goes through it
+/// (`remove_open_dir`), so a same-named replacement folder is left in place
+/// with its contents.
+#[cfg(unix)]
+#[test]
+fn cleanup_leaves_a_replacement_folder_in_place() {
+    let f = Fixture::new("cleanup-replacement");
+    let roots = Arc::new(f.rw());
+    let root_dir = roots.write_dirs[0].try_clone().unwrap();
+    let root = roots.write[0].clone();
+    let (parent, created) = super::ensure_parent_anchored(&root_dir, &root, Path::new("a/b")).unwrap();
+    drop(parent);
+    assert!(Path::new(&f.p("root/a/b")).is_dir());
+    // Another operation replaces the deepest folder this write created.
+    std::fs::remove_dir(f.p("root/a/b")).unwrap();
+    std::fs::create_dir(f.p("root/a/b")).unwrap();
+    std::fs::write(f.p("root/a/b/keep.txt"), b"another writer").unwrap();
+    super::remove_created(created);
+    assert!(Path::new(&f.p("root/a/b")).is_dir(), "the replacement folder is left in place");
+    assert_eq!(std::fs::read(f.p("root/a/b/keep.txt")).unwrap(), b"another writer");
+}
+
+/// On a volume that supports hard links, an `EPERM` from linking a file we
+/// do not own (Linux protected hard links) is the file-specific denial that
+/// falls back to replacing the entry unbacked; no other error does.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[test]
+fn protected_link_denial_is_a_file_specific_denial_not_unsupported() {
+    let d = std::env::temp_dir().join(format!("figcraft-hlprotected-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let dir = cap_std::fs::Dir::open_ambient_dir(&d, cap_std::ambient_authority()).unwrap();
+    let eperm = std::io::Error::from_raw_os_error(1);
+    assert!(super::protected_link_denied(&dir, &eperm), "EPERM on a linking volume is the protected-destination denial");
+    assert!(!super::link_unsupported(&dir, &eperm));
+    assert!(!super::protected_link_denied(&dir, &std::io::Error::new(std::io::ErrorKind::PermissionDenied, "no raw EPERM")));
+    let _ = std::fs::remove_dir_all(&d);
+}

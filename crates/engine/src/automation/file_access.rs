@@ -982,25 +982,35 @@ fn parent_still_at(parent_dir: &cap_std::fs::Dir, parent_path: &Path) -> bool {
 }
 
 /// One folder created by [`ensure_parent_anchored`]: its parent handle, its
-/// name in that parent, and its identity as created.
+/// name in that parent, and the open handle to the folder itself — the
+/// identity recorded at creation.
 #[cfg(not(target_arch = "wasm32"))]
-type CreatedDir = (cap_std::fs::Dir, std::ffi::OsString, same_file::Handle);
+type CreatedDir = (cap_std::fs::Dir, std::ffi::OsString, cap_std::fs::Dir);
+
+/// The file identity of an open folder handle.
+#[cfg(not(target_arch = "wasm32"))]
+fn dir_identity(dir: &cap_std::fs::Dir) -> Option<same_file::Handle> {
+    same_file::Handle::from_file(dir.try_clone().ok()?.into_std_file()).ok()
+}
 
 /// Remove exactly the folders `created` records, deepest first, through
-/// their retained parent handles — and only while the entry in that parent
-/// still *is* the folder this operation created (identity compared): a
-/// same-named replacement by another operation is never deleted, and a
-/// folder whose tree moved away is still reachable through its parent
-/// handle chain, unlike removal by pathname from the root.
+/// their retained parent handles — and only while the name in that parent
+/// still opens the folder this operation created (compared with the handle
+/// recorded at creation). Removal goes through that recorded handle
+/// (`remove_open_dir`), so a same-named replacement by another operation is
+/// never deleted even if the name changes between the check and the removal.
 #[cfg(not(target_arch = "wasm32"))]
 fn remove_created(created: Vec<CreatedDir>) {
-    for (parent, name, id) in created.into_iter().rev() {
-        let still_ours = parent.open_dir(&name).and_then(|d| same_file::Handle::from_file(d.try_clone()?.into_std_file())).is_ok_and(|now| now == id);
-        // Drop the recorded identity handle before removing: on Windows a
-        // live directory handle without delete sharing blocks the removal.
-        drop(id);
+    for (parent, name, dir) in created.into_iter().rev() {
+        let still_ours = parent
+            .open_dir(&name)
+            .ok()
+            .and_then(|now| Some((dir_identity(&now)?, dir_identity(&dir)?)))
+            .is_some_and(|(now, recorded)| now == recorded);
         if still_ours {
-            let _ = parent.remove_dir(&name);
+            // Handle-based removal: removes the folder this write created,
+            // whatever the name now points at.
+            let _ = dir.remove_open_dir();
         }
     }
 }
@@ -1056,15 +1066,16 @@ fn dest_is_staged(
     open_read_no_block(parent, name).ok().and_then(|f| file_identity(&f)).map(|now| &now == staged_id)
 }
 
+/// A destination identity captured with its backup: its metadata and (where
+/// available) an open handle, re-verified before the replacing commit.
+#[cfg(not(target_arch = "wasm32"))]
+type BackedDest = Option<(Option<cap_std::fs::Metadata>, Option<same_file::Handle>)>;
+
 /// Whether the destination was confirmed replaced after its backup was
 /// taken (see [`write_anchored`]): only a confirmed identity change counts,
 /// an unknown (`None`) proceeds as before.
 #[cfg(not(target_arch = "wasm32"))]
-fn backed_dest_replaced(
-    parent: &cap_std::fs::Dir,
-    name: &Path,
-    backed_dest: &Option<(Option<cap_std::fs::Metadata>, Option<same_file::Handle>)>,
-) -> bool {
+fn backed_dest_replaced(parent: &cap_std::fs::Dir, name: &Path, backed_dest: &BackedDest) -> bool {
     backed_dest.as_ref().is_some_and(|(meta, id)| dest_is_staged(parent, name, meta, id.as_ref()) == Some(false))
 }
 
@@ -1082,9 +1093,10 @@ fn pre_commit_refusal(
     file_name: &std::ffi::OsStr,
     linked: bool,
     backed_up: &Option<PathBuf>,
-    backed_dest: &Option<(Option<cap_std::fs::Metadata>, Option<same_file::Handle>)>,
+    backed_dest: &BackedDest,
+    unbacked_replace: bool,
 ) -> Option<std::io::Error> {
-    if !linked && backed_up.is_none() {
+    if !linked && backed_up.is_none() && !unbacked_replace {
         match dest_appeared_during_staging(parent, file_name) {
             Ok(true) => {
                 return Some(std::io::Error::new(std::io::ErrorKind::InvalidInput, "the destination appeared while it was being written"));
@@ -1211,6 +1223,16 @@ fn link_unsupported(parent: &cap_std::fs::Dir, e: &std::io::Error) -> bool {
         let _ = parent;
         false
     }
+}
+
+/// Whether a hard-link failure is the file-specific denial of a protected
+/// destination on a volume that does support links (Linux
+/// `fs.protected_hardlinks`: linking a file we do not own is `EPERM` even in
+/// a folder where links work). Only positive probe evidence counts; an
+/// inconclusive probe keeps refusing.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+fn protected_link_denied(parent: &cap_std::fs::Dir, e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(1) && matches!(hardlink_probe(parent), Some(true))
 }
 
 /// Outcome of publishing a staged file by hard link instead of replacing
@@ -1444,15 +1466,19 @@ fn ensure_parent_anchored(root_dir: &cap_std::fs::Dir, root: &Path, rel: &Path) 
                     match cur.create_dir(name) {
                         Ok(()) => match cur.open_dir(name) {
                             Ok(next) if next.metadata(".").is_ok_and(|m| m.is_dir()) => {
-                                let Some(id) = next.try_clone().and_then(|d| same_file::Handle::from_file(d.into_std_file())).ok() else {
-                                    drop(next);
-                                    drop(cur);
-                                    remove_created(created);
-                                    return Err(refused("a created folder could not be verified"));
-                                };
-                                match cur.try_clone() {
-                                    Ok(clone) => created.push((clone, name.to_os_string(), id)),
-                                    Err(e) => {
+                                // Record the open handle to the folder just
+                                // created: it is the identity cleanup removes
+                                // through, so a replacement that takes the
+                                // name later is left in place.
+                                match (cur.try_clone(), next.try_clone()) {
+                                    (Ok(parent_clone), Ok(recorded)) => created.push((parent_clone, name.to_os_string(), recorded)),
+                                    (Ok(_), Err(_)) => {
+                                        drop(next);
+                                        drop(cur);
+                                        remove_created(created);
+                                        return Err(refused("a created folder could not be verified"));
+                                    }
+                                    (Err(e), _) => {
                                         drop(next);
                                         drop(cur);
                                         remove_created(created);
@@ -1522,6 +1548,9 @@ fn ensure_parent_anchored(root_dir: &cap_std::fs::Dir, root: &Path, rel: &Path) 
 /// single atomic rename) and restored atomically on failure, so a refused write leaves
 /// it as it was. Mirrors [`figcraft_format::write_file_atomic`]'s staging discipline.
 #[cfg(not(target_arch = "wasm32"))]
+// One long function on purpose: every step shares the staging file, the backup
+// and the cleanup state; splitting it would thread those through helpers.
+#[allow(clippy::cognitive_complexity)]
 fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -1607,7 +1636,11 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                 // (and preserved) instead of being overwritten by the
                 // rename and then lost when verification rejects the
                 // commit. The remaining window is the rename itself.
-                let mut backed_dest: Option<(Option<cap_std::fs::Metadata>, Option<same_file::Handle>)> = None;
+                let mut backed_dest: BackedDest = None;
+                // A protected hard link (Linux) may deny the backup while a
+                // writable parent still allows replacing the entry: this
+                // write then replaces it without a recovery copy.
+                let mut unbacked_replace = false;
                 let backed_up: Option<PathBuf> = match parent_dir.metadata(file_name) {
                     Ok(old) if !old.is_dir() => {
                         // Capture BEFORE creating the backup: capturing by
@@ -1639,6 +1672,21 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                                 // could replace. An unreadable destination
                                 // fails the copy and refuses below, as before.
                                 Err(e) if link_unsupported(&parent_dir, &e) || e.kind() == std::io::ErrorKind::PermissionDenied => {
+                                    // A protected hard link (Linux
+                                    // fs.protected_hardlinks) denies linking a
+                                    // destination we do not own even though the
+                                    // volume supports links: the base writer
+                                    // could still replace the entry through a
+                                    // writable parent folder, so replace it
+                                    // without reading the old file (it may be
+                                    // unreadable). The destination identity
+                                    // captured above still guards against a
+                                    // concurrent writer below.
+                                    #[cfg(unix)]
+                                    if protected_link_denied(&parent_dir, &e) {
+                                        unbacked_replace = true;
+                                        break;
+                                    }
                                     match copy_backup(&parent_dir, Path::new(file_name), &candidate) {
                                         Ok(()) => {
                                             bak = Some(candidate);
@@ -1694,7 +1742,7 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                 // volumes the rename below remains, still guarded by the
                 // appeared-probe (which can only add refusals — it never
                 // downgrades the single-lookup decision above).
-                let linked = if backed_up.is_none() {
+                let linked = if backed_up.is_none() && !unbacked_replace {
                     match try_link_commit(&parent_dir, &tmp, Path::new(file_name)) {
                         Ok(LinkCommit::Linked) => true,
                         Ok(LinkCommit::Appeared) => {
@@ -1720,7 +1768,7 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                 // (backed) — the newer file stays in both cases, and the
                 // staging file (plus the now-stale backup link, if any)
                 // is removed. The remaining window is the rename itself.
-                if let Some(e) = pre_commit_refusal(&parent_dir, file_name, linked, &backed_up, &backed_dest) {
+                if let Some(e) = pre_commit_refusal(&parent_dir, file_name, linked, &backed_up, &backed_dest, unbacked_replace) {
                     let _ = parent_dir.remove_file(&tmp);
                     backed_up.iter().for_each(|bak| {
                         let _ = parent_dir.remove_file(bak);
@@ -1935,14 +1983,25 @@ fn remove_anchored(parent: &cap_std::fs::Dir, name: &Path) -> std::io::Result<()
 /// this refuse, since an unbacked replacement could lose the previous
 /// file on a rejected commit.
 #[cfg(not(target_arch = "wasm32"))]
-fn unc_backup(parent_dir: &cap_std::fs::Dir, resolved: &Path, parent_path: &Path, file_name: &std::ffi::OsStr) -> Result<Option<(PathBuf, PathBuf)>> {
+fn unc_backup(
+    parent_dir: &cap_std::fs::Dir,
+    resolved: &Path,
+    parent_path: &Path,
+    file_name: &std::ffi::OsStr,
+) -> Result<(Option<(PathBuf, PathBuf)>, BackedDest)> {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static BACKUP_SEQ: AtomicU64 = AtomicU64::new(0);
     let dest_meta = parent_dir.metadata(file_name);
     let dest_exists = dest_meta.as_ref().is_ok_and(|m| !m.is_dir());
     let mut backup_error: Option<std::io::Error> = None;
+    // Identity of the destination the backup is taken from, captured with
+    // it: re-verified immediately before the replacing commit so a
+    // destination another writer replaced after the backup was taken is
+    // refused (and preserved) instead of being overwritten.
+    let mut backed_dest: BackedDest = None;
     let backed_up: Option<(PathBuf, PathBuf)> = match dest_meta {
         Ok(old) if !old.is_dir() => {
+            backed_dest = Some((Some(old.clone()), identity_at(parent_dir, Path::new(file_name))));
             let mut bak = None;
             for _ in 0..16 {
                 let mut name = file_name.to_os_string();
@@ -1989,7 +2048,7 @@ fn unc_backup(parent_dir: &cap_std::fs::Dir, resolved: &Path, parent_path: &Path
             }
         )));
     }
-    Ok(backed_up)
+    Ok((backed_up, backed_dest))
 }
 
 /// The [`write_anchored`] counterpart for a root on another computer, where
@@ -2099,7 +2158,7 @@ fn write_anchored_unc_existing(root: &Path, root_dir: &cap_std::fs::Dir, resolve
                 // this without re-opening the destination for reading.
                 let staged_meta = file.metadata().ok();
                 drop(file);
-                let backed_up = match unc_backup(&parent_dir, resolved, &parent_path, file_name) {
+                let (backed_up, backed_dest) = match unc_backup(&parent_dir, resolved, &parent_path, file_name) {
                     Ok(bak) => bak,
                     Err(e) => {
                         let _ = remove_anchored(&parent_dir, &tmp);
@@ -2153,6 +2212,16 @@ fn write_anchored_unc_existing(root: &Path, root_dir: &cap_std::fs::Dir, resolve
                             return Err(io_err(resolved, e));
                         }
                     }
+                }
+                // A destination confirmed replaced after its backup was
+                // taken must not be overwritten: the newer export stays and
+                // our now-stale backup is removed.
+                if backed_dest_replaced(&parent_dir, Path::new(file_name), &backed_dest) {
+                    let _ = remove_anchored(&parent_dir, &tmp);
+                    if let Some((bak_name, _)) = &backed_up {
+                        let _ = remove_anchored(&parent_dir, bak_name);
+                    }
+                    return Err(refused("the destination changed while it was being written"));
                 }
                 unc_parent_gate(&parent_dir, &parent_path, &backed_up, &tmp)?;
                 let commit_result = if linked { Ok(()) } else { std::fs::rename(&staging_path, resolved) };
