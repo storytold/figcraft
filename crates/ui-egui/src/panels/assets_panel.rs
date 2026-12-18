@@ -709,6 +709,8 @@ struct Preview {
     set: NodeId,
     variant: NodeId,
     image: Option<egui::TextureHandle>,
+    /// File revision, page and canvas centre used to place the preview instance.
+    destination: (u64, u64, NodeId, f64, f64),
     /// The frame it was last drawn in.
     frame: u64,
 }
@@ -724,17 +726,24 @@ fn imported_set(doc: &Document, src: &Source, set: NodeId) -> Option<NodeId> {
         .find_map(|r| r.ids.get(&set).copied().filter(|l| doc.contains(*l)))
 }
 
-/// `doc` with `id` drawn upright at its place: an instance's root takes only a translation.
-fn upright(doc: &Document, id: NodeId) -> Document {
-    let mut out = doc.clone();
-    let parent = doc.node(id).and_then(|n| n.parent).map_or(figcraft_geom::Affine::IDENTITY, |p| doc.world_transform(p));
-    let local = parent.inverse() * figcraft_geom::Affine::translate(doc.world_transform(id).translation());
-    if local.is_finite()
-        && let Some(n) = out.node_mut(id)
-    {
-        n.transform = local;
-    }
-    out
+/// Place a disposable instance at the actual insertion point so its layout and bindings settle
+/// under the same parent as the eventual instance. Only the scratch session records the edit.
+fn preview_instance(session: &figcraft_engine::Session, src: &Source, variant: NodeId) -> Option<(Arc<Document>, NodeId)> {
+    let ds = session.ds().ok()?;
+    let mut scratch = figcraft_engine::Session::new();
+    let destination = scratch.ds_mut().ok()?;
+    destination.doc = ds.doc.clone();
+    destination.page = ds.page;
+    let component = match src {
+        Source::Local => variant,
+        Source::Library(id) => {
+            let link = library::find_link(&ds.doc, id)?;
+            let lib = session.libraries.cached(&link.path)?.ok()?;
+            *library::import(destination.doc_mut(), lib, &[variant], false).ok()?.get(&variant)?
+        }
+    };
+    let placed = scratch.execute("instance.place", &json!({"component": component, "x": ds.view.cx, "y": ds.view.cy})).ok()?;
+    Some((scratch.ds().ok()?.doc.clone(), figcraft_engine::params::id_of(&placed["id"])?))
 }
 
 /// Whether the variant preview is open (drawn this frame or the last, so one left behind by a
@@ -746,9 +755,11 @@ pub(crate) fn previewing(ctx: &egui::Context) -> bool {
 
 /// Show the variant preview; on Insert, `act` places the chosen variant and the snapshot it was
 /// chosen from is returned.
-fn preview(ui: &Ui, sources: &[(Source, Arc<Document>)], act: &mut Option<Act>) -> Option<Arc<Document>> {
+fn preview(ui: &Ui, session: &figcraft_engine::Session, sources: &[(Source, Arc<Document>)], act: &mut Option<Act>) -> Option<Arc<Document>> {
     let id = Id::unique("asset_preview");
     let opening = matches!(act, Some(Act::Preview(..)));
+    let ds = session.ds().ok()?;
+    let destination = (ds.uid, ds.revision, ds.page, ds.view.cx, ds.view.cy);
     let mut p = if let Some(Act::Preview(src, set)) = act {
         let tile = (src.clone(), *set);
         let (_, file) = sources.first()?;
@@ -758,7 +769,7 @@ fn preview(ui: &Ui, sources: &[(Source, Arc<Document>)], act: &mut Option<Act>) 
         };
         let (_, doc) = sources.iter().find(|(s, _)| *s == src)?;
         let variant = figcraft_engine::components::default_variant(doc, set)?;
-        Preview { tile, src, doc: doc.clone(), set, variant, image: None, frame: 0 }
+        Preview { tile, src, doc: doc.clone(), set, variant, image: None, destination, frame: 0 }
     } else {
         let mut p = ui.data(|d| d.get_temp::<Preview>(id))?;
         match sources.iter().find(|(s, _)| *s == p.src) {
@@ -794,8 +805,10 @@ fn preview(ui: &Ui, sources: &[(Source, Arc<Document>)], act: &mut Option<Act>) 
                 }
             }
         });
-        if opening || previous != p.variant {
-            p.image = thumbnail(ui.ctx(), &upright(doc, p.variant), p.variant, rect.height() * ui.ctx().pixels_per_point());
+        if opening || previous != p.variant || p.destination != destination {
+            p.destination = destination;
+            p.image = preview_instance(session, &p.src, p.variant)
+                .and_then(|(doc, instance)| thumbnail(ui.ctx(), &doc, instance, rect.height() * ui.ctx().pixels_per_point()));
         }
         if let Some(tex) = &p.image {
             let size = tex.size_vec2();
@@ -940,7 +953,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
     let drag = ui.data(|d| d.get_temp::<AssetDrag>(drag_id()));
     let tex = drag.as_ref().and_then(|d| thumbs.map.get(&(d.src.clone(), d.component)).cloned().flatten());
     ui.data_mut(|d| d.insert_temp(Id::unique("asset_thumbs"), thumbs));
-    let shown = preview(ui, &sources, &mut act);
+    let shown = preview(ui, &app.session, &sources, &mut act);
     match act {
         Some(Act::Drag(d)) => ui.data_mut(|m| {
             m.insert_temp(drag_id(), d);
@@ -1751,19 +1764,47 @@ mod tests {
         let mut s = Session::new();
         size_set(&mut s);
         let second = s.doc().unwrap().nodes().find(|n| n.name == "Size=Large").unwrap().id;
+        ok(&mut s, "variable.createCollection", json!({"name": "Theme", "modes": ["Light", "Dark"]}));
+        ok(
+            &mut s,
+            "variable.create",
+            json!({"collection": "Theme", "name": "Surface", "type": "color",
+            "values": {"Light": "#FFFFFF", "Dark": "#111111"}}),
+        );
+        ok(&mut s, "variable.bind", json!({"ids": [second], "field": "fill", "variable": "Surface"}));
+        let destination = ok(&mut s, "page.add", json!({"name": "Destination"}))["id"].clone();
+        ok(&mut s, "variable.setMode", json!({"ids": [destination], "collection": "Theme", "mode": "Dark"}));
         let mut u = assets(s);
         let before = u.app.session.ds().unwrap().doc.clone();
         let showing = |u: &mut Ui, label: &str| tree(u).iter().any(|n| n.role() == Role::Image && n.label() == Some(label));
+        let fill = |doc: &figcraft_doc::Document, id| {
+            let pix = super::thumbnail_pixmap(doc, id, 64.0).unwrap();
+            let image = crate::render_worker::screen_image(&pix, doc.color_profile);
+            image[(image.width() / 2, image.height() / 2)]
+        };
         for action in ["Cancel", "Insert instance"] {
             press(&mut u, "Size options");
             assert!(showing(&mut u, "Size=Small"));
-            press(&mut u, "Size=Large");
+            let at = centre(tree(&mut u).iter().find(|n| n.role() == Role::Button && n.label() == Some("Size=Large")).unwrap());
+            u.button(at, true);
+            // Keep the texture upload from the release frame to sample the image the dialog displays.
+            let release = egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() };
+            u.app.before_input(&u.ctx);
+            let mut out = u.ctx.run_ui(egui::RawInput { events: vec![release], ..Default::default() }, |ui| u.app.ui(ui));
+            let preview = u.ctx.data(|d| d.get_temp::<super::Preview>(egui::Id::unique("asset_preview"))).unwrap();
+            let texture = preview.image.unwrap().id();
+            let egui::ImageData::Color(image) = &out.textures_delta.set[&texture][0].image;
+            let shown = image[(image.width() / 2, image.height() / 2)];
+            out.textures_delta.clear();
+            assert_ne!(shown, fill(&before, second), "the destination mode changes the displayed fill");
             assert!(showing(&mut u, "Size=Large"));
             assert!(std::sync::Arc::ptr_eq(&before, &u.app.session.ds().unwrap().doc));
             tap(&mut u, action);
             if action == "Cancel" {
                 u.frame(vec![]);
                 assert!(std::sync::Arc::ptr_eq(&before, &u.app.session.ds().unwrap().doc));
+            } else {
+                assert_eq!(shown, fill(u.app.session.doc().unwrap(), u.app.session.selection()[0]));
             }
         }
         assert_eq!(links(&u), [second]);
@@ -1902,12 +1943,14 @@ mod tests {
         ok(&mut s, "node.set", json!({"id": holder, "props": {"rotation": 45}}));
         let doc = s.doc().unwrap();
         let wide = doc.nodes().find(|n| n.name == "Size=Wide").unwrap().id;
-        let shape = |d: &figcraft_doc::Document| {
-            let p = super::thumbnail_pixmap(d, wide, 64.0).unwrap();
+        s.ds_mut().unwrap().view.cx = 500.0;
+        let shape = |d: &figcraft_doc::Document, id| {
+            let p = super::thumbnail_pixmap(d, id, 64.0).unwrap();
             p.width() as f32 / p.height() as f32
         };
-        assert!(shape(doc) < 2.0, "turned on the page, its bounds are near square");
-        assert!(shape(&super::upright(doc, wide)) > 4.0, "upright, it is as wide as it is drawn");
+        assert!(shape(s.doc().unwrap(), wide) < 2.0, "turned on the page, its bounds are near square");
+        let (preview, instance) = super::preview_instance(&s, &super::Source::Local, wide).unwrap();
+        assert!(shape(&preview, instance) > 4.0, "upright, it is as wide as it is drawn");
     }
 
     /// A component named `name` whose description is `description`.
