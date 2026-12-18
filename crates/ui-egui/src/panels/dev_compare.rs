@@ -46,12 +46,26 @@ pub struct CompareView {
     hovered: Option<NodeId>,
     cache: Option<Cached>,
     /// The ids of the saved versions (oldest first) and those of them that touch the layer.
-    history: Option<(Vec<String>, Vec<String>)>,
+    history: (Vec<String>, Vec<String>),
 }
 
 impl CompareView {
     pub fn new(id: NodeId, version: Option<String>) -> Self {
-        Self { id, mode: Mode::default(), split: 0.5, version, hovered: None, cache: None, history: None }
+        Self { id, mode: Mode::default(), split: 0.5, version, hovered: None, cache: None, history: Default::default() }
+    }
+
+    /// Open the Inspector's saved-version comparison at the newest entry in its menu.
+    pub(super) fn latest(id: NodeId, versions: &[figcraft_format::Version]) -> Self {
+        let mut view = Self::new(id, None);
+        view.version = view.history(versions).last().cloned();
+        view
+    }
+
+    fn history(&mut self, versions: &[figcraft_format::Version]) -> &[String] {
+        if !self.history.0.iter().eq(versions.iter().map(|v| &v.id)) {
+            self.history = (versions.iter().map(|v| v.id.clone()).collect(), touching(versions, self.id));
+        }
+        &self.history.1
     }
 
     /// The view `dev.compare {show}` (or `ui.set`) asks for: `data` holds the layer's `id` and the
@@ -85,7 +99,7 @@ fn touching(versions: &[figcraft_format::Version], id: NodeId) -> Vec<String> {
     for v in versions {
         let doc = v.document().ok();
         let touched = match (&before, &doc) {
-            (Some(b), Some(d)) => b.contains(id) != d.contains(id) || devcompare::compare_with(b, d, id).changed,
+            (Some(b), Some(d)) => subtree_changed(b, d, id),
             _ => true,
         };
         if touched {
@@ -94,6 +108,12 @@ fn touching(versions: &[figcraft_format::Version], id: NodeId) -> Vec<String> {
         before = doc;
     }
     out
+}
+
+fn subtree_changed(before: &Document, now: &Document, id: NodeId) -> bool {
+    // Child lists are part of the node's design, so this also catches removals and reordering.
+    before.contains(id) != now.contains(id)
+        || now.subtree(id).into_iter().any(|layer| !before.node(layer).zip(now.node(layer)).is_some_and(|(old, new)| old.same_design(new)))
 }
 
 /// One version rendered: its texture, the page area it shows and where each listed layer is.
@@ -172,11 +192,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     let status = node.dev_status;
     let ready = !status.is_none();
     // Worked out again only when a version is saved or deleted (each is read and compared).
-    let ids: Vec<String> = ds.versions.iter().map(|v| v.id.clone()).collect();
-    if view.history.as_ref().is_none_or(|(k, _)| *k != ids) {
-        view.history = Some((ids, touching(&ds.versions, view.id)));
-    }
-    let kept = view.history.as_ref().map_or(&[][..], |(_, k)| k.as_slice());
+    let kept = view.history(&ds.versions);
     // The versions that touch the layer, newest first; a version deleted meanwhile falls back to
     // the handoff snapshot (or the newest of them, for a layer without a handoff status).
     let versions: Vec<VersionRow> =
@@ -194,7 +210,11 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             None => None,
         };
         let (cmp, before) = match &version_doc {
-            Some(b) => (devcompare::compare_with(b, &doc, view.id), Some(b.clone())),
+            Some(b) => {
+                let mut cmp = devcompare::compare_with(b, &doc, view.id);
+                cmp.changed = cmp.changed || subtree_changed(b, &doc, view.id);
+                (cmp, Some(b.clone()))
+            }
             None if view.version.is_some() => (devcompare::empty(&doc, view.id), None),
             None => (devcompare::compare(&doc, view.id), devcompare::before_doc(&doc, view.id).map(Arc::new)),
         };
@@ -451,7 +471,7 @@ fn list(ui: &mut Ui, t: &Tokens, cmp: &Comparison, from_version: bool, hovered: 
     let summary = if !cmp.snapshot {
         tr("Changes unknown").to_string()
     } else if cmp.changes.is_empty() {
-        tr("No changes").to_string()
+        if from_version && cmp.changed { tr("Changed") } else { tr("No changes") }.to_string()
     } else {
         let parts: Vec<String> = [(cmp.modified, tr_noop("{n} changed")), (cmp.added, tr_noop("{n} added")), (cmp.removed, tr_noop("{n} removed"))]
             .iter()
@@ -630,11 +650,63 @@ mod tests {
         let ds = s.ds().unwrap();
         assert_eq!(touching(&ds.versions, focused), [base.clone(), edit.clone()]);
         assert_eq!(touching(&ds.versions, sibling), [base.clone(), other], "the sibling's own history keeps its edit");
-        // Picking the child revision compares with its copy of the frame: the later edit isn't there.
-        ex(&mut s, "node.set", json!({"id": child, "props": {"width": 80}}));
-        let ds = s.ds().unwrap();
-        let picked = ds.versions.iter().find(|v| v.id == edit).unwrap().document().unwrap();
-        let cmp = devcompare::compare_with(&picked, &ds.doc, focused);
-        assert!(cmp.changes.iter().any(|c| c.id == child), "the child changed since that version");
+    }
+
+    #[test]
+    fn inspector_opens_and_picks_the_focused_image_revisions() {
+        use crate::present_tests::Ui;
+        use base64::Engine as _;
+        use egui::accesskit::Role;
+
+        fn png(red: u8) -> String {
+            let image = image::RgbaImage::from_pixel(2, 2, image::Rgba([red, 0, 0, 255]));
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+            base64::engine::general_purpose::STANDARD.encode(bytes.into_inner())
+        }
+
+        fn click(u: &mut Ui, role: Role, label: &str) {
+            let nodes = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
+            let bounds = nodes
+                .iter()
+                .map(|(_, n)| n)
+                .find(|n| n.role() == role && (n.label() == Some(label) || n.value() == Some(label)))
+                .and_then(|n| n.bounds())
+                .unwrap_or_else(|| panic!("missing {label}"));
+            let at = pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32);
+            u.button(at, true);
+            u.button(at, false);
+            u.frames(2, Vec::new);
+        }
+
+        let mut s = Session::new();
+        let focused = id(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 200})));
+        let child = id(&ex(&mut s, "image.place", json!({"parent": focused, "data": png(0), "width": 40, "height": 40})));
+        let baseline = ex(&mut s, "file.saveVersion", json!({"name": "Baseline"}))["id"].clone();
+        let original = s.doc().unwrap().node(child).unwrap().fills.clone();
+        ex(&mut s, "image.replace", json!({"ids": [child], "data": png(255)}));
+        let edit = ex(&mut s, "file.saveVersion", json!({"name": "New image"}))["id"].clone();
+        let replacement = s.doc().unwrap().node(child).unwrap().fills.clone();
+        ex(&mut s, "frame.create", json!({"x": 300, "y": 0, "width": 200, "height": 200}));
+        let sibling = ex(&mut s, "file.saveVersion", json!({"name": "Sibling only"}))["id"].clone();
+        ex(&mut s, "select.set", json!({"ids": [focused]}));
+        let mut u = Ui::new(s);
+        u.ctx.enable_accesskit();
+        u.app.ui.right_tab = crate::RightTab::Inspect;
+        u.frames(2, Vec::new);
+        click(&mut u, Role::Button, "Compare changes");
+        assert_eq!(u.app.inspect()["devCompare"]["version"], edit);
+        for (from, to, version, fills, changed) in
+            [("New image", "Baseline", baseline, original, true), ("Baseline", "New image", edit, replacement, false)]
+        {
+            click(&mut u, Role::ComboBox, from);
+            click(&mut u, Role::MenuItemCheckBox, to);
+            assert_eq!(u.app.inspect()["devCompare"]["version"], version);
+            let cache = u.app.ui.dev.compare.as_ref().unwrap().cache.as_ref().unwrap();
+            assert_eq!(cache.version_doc.as_ref().unwrap().node(child).unwrap().fills, fills);
+            assert_eq!(cache.cmp.changed, changed);
+        }
+        u.run("dev.compare", json!({"id": focused, "version": sibling, "show": true}));
+        assert_eq!(u.app.inspect()["devCompare"]["version"], sibling);
     }
 }
