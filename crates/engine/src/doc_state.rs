@@ -301,6 +301,8 @@ pub struct VersionPreview {
     pub(crate) doc: Arc<Document>,
     pub(crate) selection: Vec<NodeId>,
     pub(crate) page: NodeId,
+    /// The live canvas centre and zoom, put back with a focus view the preview suspended.
+    pub(crate) view: (f64, f64, f64),
 }
 
 /// Why edits are refused while a version is shown.
@@ -525,6 +527,7 @@ impl DocState {
             doc: std::mem::replace(&mut self.doc, doc),
             selection: std::mem::take(&mut self.selection),
             page: self.page,
+            view: (self.view.cx, self.view.cy, self.view.zoom),
         });
         self.page = Some(self.page)
             .filter(|pg| self.doc.pages.contains(pg))
@@ -537,7 +540,8 @@ impl DocState {
         self.revision += 1;
     }
 
-    /// End a version preview, putting the document, selection and page back. False when none.
+    /// End a version preview, putting the document, selection and page back, and the view too when
+    /// a focus view comes back with them. False when none.
     pub fn end_preview(&mut self) -> bool {
         let Some(p) = self.preview.take() else { return false };
         self.doc = p.doc;
@@ -547,6 +551,9 @@ impl DocState {
         self.vector_edit = None;
         self.interaction = None;
         self.clean_selection();
+        if self.focused().is_some() {
+            (self.view.cx, self.view.cy, self.view.zoom) = p.view;
+        }
         self.revision += 1;
         true
     }
