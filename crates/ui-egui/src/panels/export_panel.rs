@@ -744,31 +744,41 @@ mod tests {
 
     #[test]
     fn a_suffix_draft_stays_on_the_page_it_was_typed_on() {
-        let mut s = Session::new();
-        let a = s.page().unwrap();
-        ex(&mut s, "export.add", json!({"ids": [a], "setting": {"suffix": "-v"}}));
-        ex(&mut s, "page.add", json!({"name": "B"}));
-        let b = s.page().unwrap();
-        ex(&mut s, "export.add", json!({"ids": [b], "setting": {"suffix": "-v"}}));
-        ex(&mut s, "page.select", json!({"id": a}));
-        let mut u = crate::layers_drag_tests::Ui::new(s);
-        let shown = labelled(&mut u);
-        let (_, at) = shown.iter().find(|(l, _)| l == "-v").expect("page A's suffix field");
-        click(&mut u, *at);
-        u.frame(vec![egui::Event::Text("-draft".into())]);
-        let page_row = |name: &str| shown.iter().find(|(label, _)| label == name).unwrap().1;
-        let at_b = page_row("B");
-        u.frame(vec![egui::Event::PointerMoved(at_b)]);
-        // A quick click can arrive as one frame, with no intervening draw on pointer down.
-        let button = |pressed| egui::Event::PointerButton { pos: at_b, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-        u.frame(vec![button(true), button(false)]);
-        assert_eq!(u.app.session.page().unwrap(), b);
-        click(&mut u, page_row("Page 1"));
-        assert_eq!(u.app.session.page().unwrap(), a);
-        assert_eq!(suffixes(&u.app.session, a), ["-draft"]);
-        assert_eq!(suffixes(&u.app.session, b), ["-v"]);
-        u.app.run("edit.undo", json!({}));
-        assert_eq!(suffixes(&u.app.session, a), ["-v"]);
+        use egui::accesskit::Role;
+
+        for (role, target) in [(Role::ListBoxOption, "B"), (Role::Button, "Add new page")] {
+            let mut s = Session::new();
+            let a = s.page().unwrap();
+            ex(&mut s, "export.add", json!({"ids": [a], "setting": {"suffix": "-v"}}));
+            ex(&mut s, "page.add", json!({"name": "B"}));
+            let b = s.page().unwrap();
+            ex(&mut s, "export.add", json!({"ids": [b], "setting": {"suffix": "-v"}}));
+            ex(&mut s, "page.select", json!({"id": a}));
+            let mut u = crate::layers_drag_tests::Ui::new(s);
+            let shown = labelled(&mut u);
+            let (_, at) = shown.iter().find(|(l, _)| l == "-v").expect("page A's suffix field");
+            click(&mut u, *at);
+            u.frame(vec![egui::Event::Text("-draft".into())]);
+            let page_row = |name: &str| shown.iter().find(|(label, _)| label == name).unwrap().1;
+            let pos = crate::panel_width_tests::control(&mut u, role, target).unwrap();
+            u.frame(vec![egui::Event::PointerMoved(pos)]);
+            // A quick click can arrive as one frame, with no intervening draw on pointer down.
+            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            u.frame(vec![button(true), button(false)]);
+            let opened = u.app.session.page().unwrap();
+            if target == "B" {
+                assert_eq!(opened, b);
+            } else {
+                assert!(![a, b].contains(&opened));
+                assert!(suffixes(&u.app.session, opened).is_empty());
+            }
+            click(&mut u, page_row("Page 1"));
+            assert_eq!(u.app.session.page().unwrap(), a);
+            assert_eq!(suffixes(&u.app.session, a), ["-draft"]);
+            assert_eq!(suffixes(&u.app.session, b), ["-v"]);
+            u.app.run("edit.undo", json!({}));
+            assert_eq!(suffixes(&u.app.session, a), ["-v"]);
+        }
     }
 
     /// A format menu opened on page A closes when page B shows instead: no choice in it can

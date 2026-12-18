@@ -495,7 +495,7 @@ impl FigApp {
             let room = ui.available_rect_before_wrap();
             if start != mirrored { (room.min.x + w, 1.0) } else { (room.max.x - w, -1.0) }
         };
-        let mut selected_page = None;
+        let mut page_action = None;
         if left_open {
             if !narrow {
                 let (x, grows) = edge(ui, true, left_w);
@@ -516,7 +516,7 @@ impl FigApp {
                         LeftTab::Shapes => i18n::tr("More shapes"),
                     };
                     a11y::region(&mut self.ui.nav, ui, a11y::Region::Layers, egui::accesskit::Role::Pane, label);
-                    selected_page = self.above_toolbar(ui, bar, layers::left_panel);
+                    page_action = self.above_toolbar(ui, bar, layers::left_panel);
                 });
         }
         self.ui.right_panel_rect = None;
@@ -546,9 +546,11 @@ impl FigApp {
                 });
         }
         // Let the outgoing page's fields commit on focus loss before replacing their rows.
-        if let Some(page) = selected_page {
-            self.run("page.select", json!({"id": page}));
-        }
+        match page_action {
+            Some(layers::PageAction::Add) => self.run("page.add", json!({})),
+            Some(layers::PageAction::Select(page)) => self.run("page.select", json!({"id": page})),
+            None => None,
+        };
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.canvas)).show(ui, |ui| {
             let worker = self.worker.take();
             let mut worker = worker.unwrap_or_else(|| render_worker::Worker::new(ctx.clone()));

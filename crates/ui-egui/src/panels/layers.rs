@@ -173,10 +173,15 @@ pub fn rail(app: &mut FigApp, ui: &mut Ui) -> bool {
     focused
 }
 
+pub(crate) enum PageAction {
+    Add,
+    Select(NodeId),
+}
+
 /// Draw the left panel: versions when open, otherwise the file/Assets header with in-place
 /// file rename, branch/version menu and collapse control, followed by Pages and Layers or Assets.
-/// Returns the clicked page so the frame can finish editing the current page before switching.
-pub fn left_panel(app: &mut FigApp, ui: &mut Ui) -> Option<NodeId> {
+/// Returns the page action so the frame can finish editing the current page before switching.
+pub(crate) fn left_panel(app: &mut FigApp, ui: &mut Ui) -> Option<PageAction> {
     if app.ui.versions.open {
         crate::versions::panel(app, ui);
         return None;
@@ -245,9 +250,9 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) -> Option<NodeId> {
     match app.ui.left_tab {
         // The browser build has no agent: its tab shows the file.
         LeftTab::File | LeftTab::Agent => {
-            let selected = pages(app, ui);
+            let action = pages(app, ui);
             layers(app, ui);
-            return selected;
+            return action;
         }
         #[cfg(not(target_arch = "wasm32"))]
         LeftTab::Icons => crate::icons_panel::show(app, ui),
@@ -432,7 +437,7 @@ fn branch_header(app: &mut FigApp, ui: &mut Ui, head: Rect, rtl: bool) {
 
 /// Draw the page list with open/search/add controls, filtering, selection, rename,
 /// reorder/drag and layer drop-to-page; Dev Mode allows opening pages but blocks mutations.
-fn pages(app: &mut FigApp, ui: &mut Ui) -> Option<NodeId> {
+fn pages(app: &mut FigApp, ui: &mut Ui) -> Option<PageAction> {
     let t = Tokens::get(ui.ctx());
     // Dev Mode only inspects: rows open pages, but don't add, rename, reorder, duplicate or delete.
     let dev = app.ui.right_tab == crate::RightTab::Inspect;
@@ -471,14 +476,15 @@ fn pages(app: &mut FigApp, ui: &mut Ui) -> Option<NodeId> {
         ui.painter().rect_filled(ar, CornerRadius::same(5), t.hover);
     }
     icons::paint(ui.painter(), crate::widgets::icon_glyph_rect(ar), Icon::Plus, t.icon);
+    let mut action = None;
     if aresp.clicked() {
         app.ui.pages_focus = app.session.ds().ok().map(|d| d.uid);
         if !crate::menus::dev_mode_refuses(app, "page.add") {
-            app.run("page.add", json!({}));
+            action = Some(PageAction::Add);
         }
     }
     if !app.ui.pages_open {
-        return None;
+        return action;
     }
     if app.ui.page_search {
         search_field(ui, w, search_id, tr("Search pages"), &mut app.ui.page_filter, &mut app.ui.page_search, sresp.clicked());
@@ -491,7 +497,6 @@ fn pages(app: &mut FigApp, ui: &mut Ui) -> Option<NodeId> {
     let cur = ds.page;
     let uid = ds.uid;
     let sel = ds.selection.clone();
-    let mut select = None;
     let mut rename_done: Option<(NodeId, String)> = None;
     // Layers dragged from the list onto another page move there.
     let dragging: Option<NodeId> = ui.data(|d| d.get_temp(layer_drag_id()));
@@ -568,7 +573,9 @@ fn pages(app: &mut FigApp, ui: &mut Ui) -> Option<NodeId> {
                 crate::bidi::paint_name_from(ui.painter(), at, rtl, &name, font, t.text, r.width() - 14.0);
             }
             if resp.clicked() && !divider {
-                select = Some(id);
+                if id != cur {
+                    action = Some(PageAction::Select(id));
+                }
                 app.ui.pages_focus = Some(uid);
                 app.ui.layers_focus = false;
             }
@@ -652,7 +659,7 @@ fn pages(app: &mut FigApp, ui: &mut Ui) -> Option<NodeId> {
     }
     // `inner_rect` is the room the list was given; a short list shrinks to its rows.
     pages_edge(app, ui, moved.inner_rect.height().min(moved.content_size.y));
-    select.filter(|p| *p != cur)
+    action
 }
 
 /// The Pages list has the keyboard: a page row (or the add-page button) of the open file was
