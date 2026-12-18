@@ -1358,7 +1358,7 @@ impl<'a> Ctx<'a> {
             if self.doc.page_of(id) == Some(page)
                 && let Some(NodeKind::Page { flows, .. }) = self.doc.node_mut(page).map(|n| &mut n.kind)
             {
-                flows.push(Flow { name, start: id, description: String::new() });
+                flows.push(Flow { name, start: id, description: String::new(), formatted: false });
             }
         }
         if self.missing_images > 0 && !fig {

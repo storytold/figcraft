@@ -255,6 +255,8 @@ pub struct Stat {
     pub modified: Option<u64>,
     /// Where the platform keeps it.
     pub created: Option<u64>,
+    /// The full modification time and the size, which tell a resave within the same second apart.
+    pub version: Option<(std::time::SystemTime, u64)>,
 }
 
 /// A recent file as the screen shows it.
@@ -322,8 +324,8 @@ pub fn sorted(mut files: Vec<Shown>, sort: Sort) -> Vec<Shown> {
 
 /// A file's picture as the screen has it.
 struct Ready {
-    /// The modification time of the file it was read from.
-    modified: Option<u64>,
+    /// The [`Stat::version`] of the file it was read from.
+    version: Option<(std::time::SystemTime, u64)>,
     page: Option<Color32>,
     texture: Option<egui::TextureHandle>,
     kind: figcraft_doc::FileKind,
@@ -340,8 +342,8 @@ struct Known {
     pending: bool,
     /// The picture shown (an older one stays until a changed file's new one is in).
     shown: Option<Ready>,
-    /// The picture being read, by the file's modification time.
-    wanted: Option<Option<u64>>,
+    /// The picture being read, by the file's [`Stat::version`].
+    wanted: Option<Option<(std::time::SystemTime, u64)>>,
     /// What the file is, read without its picture ([`Recents::discover_kind`]), and whether that
     /// was asked for.
     kind: Option<figcraft_doc::FileKind>,
@@ -369,13 +371,13 @@ const RECHECK_SECS: f64 = 2.0;
 
 enum Job {
     Stat(String),
-    Preview(String, Option<u64>),
+    Preview(String, Option<(std::time::SystemTime, u64)>),
     Kind(String),
 }
 
 enum Reply {
     Stat(String, Stat),
-    Preview(String, Option<u64>, Preview),
+    Preview(String, Option<(std::time::SystemTime, u64)>, Preview),
     Kind(String, figcraft_doc::FileKind),
 }
 
@@ -391,12 +393,13 @@ fn run(job: Job) -> Reply {
                 exists: meta.is_some(),
                 modified: meta.as_ref().and_then(|m| secs(m.modified())),
                 created: meta.as_ref().and_then(|m| secs(m.created())),
+                version: meta.as_ref().and_then(|m| Some((m.modified().ok()?, m.len()))),
             };
             Reply::Stat(path, stat)
         }
-        Job::Preview(path, modified) => {
+        Job::Preview(path, version) => {
             let preview = figcraft_format::thumbnail::file_preview(Path::new(&path), PICTURE_PX);
-            Reply::Preview(path, modified, preview)
+            Reply::Preview(path, version, preview)
         }
         Job::Kind(path) => {
             let kind = figcraft_format::thumbnail::file_preview(Path::new(&path), 1).kind;
@@ -493,9 +496,9 @@ impl Recents {
                         k.pending = false;
                     }
                 }
-                Reply::Preview(path, modified, preview) => {
+                Reply::Preview(path, version, preview) => {
                     if let Some(k) = self.files.get_mut(&path)
-                        && k.wanted == Some(modified)
+                        && k.wanted == Some(version)
                     {
                         let texture = preview.picture.map(|p| {
                             let size = [p.width as usize, p.height as usize];
@@ -505,7 +508,7 @@ impl Recents {
                         let page = preview.page.map(|[r, g, b, a]| crate::theme::c32(figcraft_color::Color { r, g, b, a }));
                         // A changed file's new picture shows at once; a first one fades in.
                         let arrived = if k.shown.is_some() { f64::NEG_INFINITY } else { time };
-                        k.shown = Some(Ready { modified, page, texture, kind: preview.kind, arrived });
+                        k.shown = Some(Ready { version, page, texture, kind: preview.kind, arrived });
                         k.wanted = None;
                     }
                 }
@@ -538,13 +541,13 @@ impl Recents {
     pub(crate) fn picture(&mut self, path: &str, visible: bool, time: f64) -> Option<(Option<Color32>, Option<egui::TextureHandle>, f32)> {
         let k = self.files.get_mut(path)?;
         let stat = k.stat.filter(|s| s.exists)?;
-        let current = k.shown.as_ref().is_some_and(|r| r.modified == stat.modified) || k.wanted == Some(stat.modified);
+        let current = k.shown.as_ref().is_some_and(|r| r.version == stat.version) || k.wanted == Some(stat.version);
         if visible
             && !current
             && let Some(loader) = self.loader.as_mut()
         {
-            loader.submit(Job::Preview(path.to_string(), stat.modified));
-            k.wanted = Some(stat.modified);
+            loader.submit(Job::Preview(path.to_string(), stat.version));
+            k.wanted = Some(stat.version);
         }
         let r = k.shown.as_ref()?;
         Some((r.page, r.texture.clone(), (((time - r.arrived) / FADE_SECS) as f32).clamp(0.0, 1.0)))

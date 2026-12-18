@@ -141,10 +141,15 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         spec!("object.moveToPage", "Move to page", "{ids?, page}", true, move_to_page),
         spec!("object.setThumbnail", "Set as thumbnail", "{id?}", true, |s, p| {
-            let id = targets(s, p).first().copied().ok_or_else(|| bad("object.setThumbnail", "select a frame"))?;
+            let id = targets(s, p).first().copied();
             let doc = s.doc_mut()?;
+            // Checked before the current cover is cleared, so a refused choice keeps it.
+            let id = id
+                .filter(|&id| super::file::can_be_cover(doc, id))
+                .ok_or_else(|| bad("object.setThumbnail", "select a frame, or a section on a board"))?;
             clear_thumbnail(doc)?;
-            doc.get_mut(id)?.plugin_data.insert("figcraft.thumbnail".into(), "true".into());
+            let n = doc.get_mut(id)?;
+            n.plugin_data.insert("figcraft.thumbnail".into(), format!("{:032x}", n.guid.0));
             ok()
         }),
         spec!(
@@ -153,9 +158,11 @@ pub fn specs() -> Vec<CommandSpec> {
             "{}  the file's cover goes back to the first page; the chosen frame stays",
             true,
             |s, _| {
-                if !clear_thumbnail(s.doc_mut()?)? {
+                let doc = s.doc_mut()?;
+                if !doc.ids().any(|id| super::file::is_chosen_cover(doc, id)) {
                     return Err(EngineError::Disabled("object.restoreThumbnail".into(), "the file has no custom thumbnail".into()));
                 }
+                clear_thumbnail(doc)?;
                 ok()
             }
         ),
@@ -1163,13 +1170,13 @@ fn layout_add(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"ids": targets}))
 }
 
-/// Takes the custom thumbnail flag off every layer; whether any had it.
-fn clear_thumbnail(doc: &mut Document) -> Result<bool> {
+/// Takes the custom thumbnail flag off every layer, including copies of a former cover.
+fn clear_thumbnail(doc: &mut Document) -> Result<()> {
     let flagged: Vec<NodeId> = doc.ids().filter(|n| doc.node(*n).is_some_and(|node| node.plugin_data.contains_key("figcraft.thumbnail"))).collect();
-    for n in &flagged {
-        doc.get_mut(*n)?.plugin_data.remove("figcraft.thumbnail");
+    for n in flagged {
+        doc.get_mut(n)?.plugin_data.remove("figcraft.thumbnail");
     }
-    Ok(!flagged.is_empty())
+    Ok(())
 }
 
 fn move_to_page(s: &mut Session, p: &Value) -> Result<Value> {
