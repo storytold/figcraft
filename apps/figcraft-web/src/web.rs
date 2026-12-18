@@ -461,7 +461,7 @@ impl Services for WebServices {
             return true;
         }
         if let Some(bridge) = &self.host {
-            return bridge.post_save(name, bytes, None);
+            return bridge.post_save(name, bytes, None, false);
         }
         match download(name, bytes) {
             Ok(()) => true,
@@ -474,12 +474,12 @@ impl Services for WebServices {
     /// The document's own file (Save, Save As): as [`download`](Self::download), except that a
     /// host that confirms saves gets it with an `id` and it stays unsaved until the host answers
     /// ([`crate::host`]).
-    fn deliver_document(&mut self, name: &str, bytes: &[u8], file: FileSnapshot) -> Delivery {
+    fn deliver_document(&mut self, name: &str, bytes: &[u8], file: FileSnapshot, save_as: bool) -> Delivery {
         if crate::api::capture(name, bytes) {
             return Delivery::Saved;
         }
         if let Some(bridge) = &self.host {
-            return bridge.post_document(name, bytes, file, now_ms(), &self.ctx);
+            return bridge.post_document(name, bytes, file, save_as, now_ms(), &self.ctx);
         }
         if self.download(name, bytes) { Delivery::Saved } else { Delivery::Refused }
     }
