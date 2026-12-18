@@ -18,6 +18,8 @@ mod palette;
 mod select_layer;
 mod tree;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use clipboard::decode_pasted_image;
 pub use clipboard::paste;
 pub(crate) use clipboard::paste_event;
 use clipboard::text_layers_text;

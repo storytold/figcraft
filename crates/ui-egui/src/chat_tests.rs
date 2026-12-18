@@ -11,6 +11,23 @@ use crate::control::ControlReply;
 use figcraft_agent::ChatEvent;
 
 #[test]
+fn attachment_limits_apply_before_decoding() {
+    let ctx = egui::Context::default();
+    let mut chat = Chat::default();
+    let mut gif = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(1, 1).write_to(&mut gif, image::ImageFormat::Gif).unwrap();
+    let mut bytes = gif.into_inner();
+    chat.attach_png(&ctx, "small.gif".into(), &bytes);
+    assert_eq!(chat.images.len(), 1);
+    assert!(chat.error.is_none());
+
+    bytes.resize(crate::MAX_CLIPBOARD_PNG_BYTES + 1, 0);
+    chat.attach_png(&ctx, "padded.gif".into(), &bytes);
+    assert_eq!(chat.images.len(), 1);
+    assert!(chat.error.is_some());
+}
+
+#[test]
 fn streamed_text_and_tool_cards_fold_into_the_conversation() {
     let mut chat = Chat::default();
     chat.apply(ChatEvent::Text("Hel".into()));
