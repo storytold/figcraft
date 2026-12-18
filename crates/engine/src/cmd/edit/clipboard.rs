@@ -25,6 +25,12 @@ pub(super) fn store_clipboard(
 ) -> Result<()> {
     let ds = s.ds()?;
     let (source, source_path, uid) = (ds.doc.clone(), ds.path.clone(), ds.uid);
+    s.clipboard.moved_components = if cmd == "edit.cut" {
+        nodes.iter().flat_map(|(_, sub)| sub).filter_map(|n| crate::library::cut_origin(&source, n.id)).collect()
+    } else {
+        Vec::new()
+    };
+    s.clipboard.undone_cut = None;
     s.clipboard.source = Some(source);
     s.clipboard.source_path = source_path;
     s.clipboard.source_doc = uid;
@@ -35,9 +41,6 @@ pub(super) fn store_clipboard(
         })
         .map(|(root, _)| *root)
         .collect();
-    let offered = |id: &NodeId| s.clipboard.source.as_ref().and_then(|d| d.published.as_ref()?.manifest.component(*id)).is_some_and(|a| a.published);
-    s.clipboard.moved_components =
-        if cmd == "edit.cut" { nodes.iter().flat_map(|(_, sub)| sub).map(|n| n.id).filter(offered).collect() } else { BTreeSet::new() };
     s.clipboard.nodes = nodes;
     s.clipboard.images = images;
     s.clipboard.bounds = bounds;
@@ -263,7 +266,8 @@ pub(super) fn paste_design_layers(s: &mut Session, p: &Value) -> Result<Value> {
         source: Some(doc),
         source_path: None,
         copied_components: BTreeSet::new(),
-        moved_components: BTreeSet::new(),
+        moved_components: Vec::new(),
+        undone_cut: None,
         layers_generation,
     };
     let mut out = paste(s, p)?;
@@ -453,10 +457,12 @@ fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_vari
             crate::library::retain_design_mains(doc, src, &mut all)?;
         }
         crate::library::adopt_pasted(doc, src, clip.source_path.as_deref(), &all)?;
-        crate::library::record_moved(doc, src, &clip.moved_components, &all);
         if clip.source_doc == 0 {
             crate::library::link_waiting_design_instances(doc);
         }
+    }
+    if clip.undone_cut.is_none() {
+        crate::library::record_moved(doc, &clip.moved_components, &all);
     }
     drop_dangling_bindings(doc, all.values().copied());
     crate::library::count_inserted(doc, &out);

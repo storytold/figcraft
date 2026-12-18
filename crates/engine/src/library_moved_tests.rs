@@ -39,6 +39,8 @@ fn a_cut_published_main_names_its_library_in_the_destination_review() {
     let library_name = s.docs[0].doc.published.as_ref().unwrap().manifest.name.clone();
     s.active = 0;
     ex(&mut s, "edit.cut", json!({"ids": [main.0]}));
+    ex(&mut s, "edit.undo", json!({}));
+    ex(&mut s, "edit.redo", json!({}));
     s.active = 1;
     let moved = paste(&mut s);
     let again = paste(&mut s);
@@ -66,4 +68,37 @@ fn a_cut_undone_before_the_paste_moves_nothing() {
     s.active = 1;
     let copy = paste(&mut s);
     assert!(review(&mut s, copy).get("movedFrom").is_none(), "the main is still in its library");
+}
+
+#[test]
+fn a_local_cut_moves_the_review_origin_to_the_new_page() {
+    let (mut s, lid, main) = library_and_destination();
+    s.active = 0;
+    ex(&mut s, "edit.cut", json!({"ids": [main.0]}));
+    s.active = 1;
+    let moved = paste(&mut s);
+    ex(&mut s, "edit.cut", json!({"ids": [moved.0]}));
+    ex(&mut s, "page.add", json!({"name": "Other page"}));
+    let repositioned = paste(&mut s);
+    let origin = review(&mut s, repositioned)["movedFrom"].clone();
+    assert_eq!(origin["library"], lid);
+    assert_eq!(origin["component"], main.0);
+    let repeat = paste(&mut s);
+    assert!(review(&mut s, repeat).get("movedFrom").is_none());
+    ex(&mut s, "edit.copy", json!({"ids": [repositioned.0]}));
+    let copy = paste(&mut s);
+    assert!(s.doc().unwrap().libraries.moved_from(copy).is_none());
+}
+
+#[test]
+fn redo_preserves_a_replacement_clipboard() {
+    let (mut s, _, main) = library_and_destination();
+    s.active = 0;
+    ex(&mut s, "edit.cut", json!({"ids": [main.0]}));
+    ex(&mut s, "edit.undo", json!({}));
+    ex(&mut s, "edit.copy", json!({"ids": [main.0]}));
+    ex(&mut s, "edit.redo", json!({}));
+    s.active = 1;
+    let copy = paste(&mut s);
+    assert!(s.doc().unwrap().libraries.moved_from(copy).is_none());
 }

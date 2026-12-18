@@ -1721,24 +1721,30 @@ pub fn published_main(doc: &mut Document, src: &Document, src_path: Option<&str>
     Ok(from_published(doc, src, src_path, &[root])?.get(&main).copied())
 }
 
-/// Record in `doc` which library asset each of `moved` (mains a cut took out of `src`, which
-/// publishes them) was, for those pasted (`map`: `src`'s ids → `doc`'s), so this file's publish
-/// review tells them from new components. A main whose move `doc` already holds is a copy.
-pub fn record_moved(doc: &mut Document, src: &Document, moved: &BTreeSet<NodeId>, map: &BTreeMap<NodeId, NodeId>) {
-    let Some(lib) = src.published.as_ref() else { return };
-    let m = &lib.manifest;
-    if doc.published.as_ref().is_some_and(|own| own.manifest.id == m.id) {
-        return;
+/// The library identity carried by a cut, including a main already moved into this file.
+pub(crate) fn cut_origin(doc: &Document, root: NodeId) -> Option<MovedComponent> {
+    if let Some(origin) = doc.libraries.moved_from(root) {
+        return Some(origin.clone());
     }
-    for key in moved {
-        let (Some(root), Some(asset)) = (map.get(key), m.component(*key)) else { continue };
-        if doc.libraries.moved.iter().any(|x| x.library == m.id && x.key == *key && doc.contains(x.root)) {
+    let m = &doc.published.as_ref()?.manifest;
+    let asset = m.component(root).filter(|a| a.published)?;
+    Some(MovedComponent { root, library: m.id.clone(), library_name: m.name.clone(), key: root, name: asset.name.clone() })
+}
+
+/// Attach each cut main's origin to its pasted root. Later pastes are copies while that root exists.
+pub(crate) fn record_moved(doc: &mut Document, moved: &[MovedComponent], map: &BTreeMap<NodeId, NodeId>) {
+    for origin in moved {
+        let Some(&root) = map.get(&origin.root) else { continue };
+        if doc.published.as_ref().is_some_and(|own| own.manifest.id == origin.library) {
             continue;
         }
-        let record = MovedComponent { root: *root, library: m.id.clone(), library_name: m.name.clone(), key: *key, name: asset.name.clone() };
+        let same_asset = |x: &MovedComponent| x.library == origin.library && x.key == origin.key;
+        if doc.libraries.moved.iter().any(|x| same_asset(x) && doc.contains(x.root)) {
+            continue;
+        }
         let libs = doc.libraries_mut();
-        libs.moved.retain(|x| !(x.library == record.library && x.key == record.key));
-        libs.moved.push(record);
+        libs.moved.retain(|x| !same_asset(x));
+        libs.moved.push(MovedComponent { root, ..origin.clone() });
     }
 }
 
