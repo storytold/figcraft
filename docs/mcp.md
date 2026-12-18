@@ -2194,7 +2194,8 @@ most when it can't be reached).
   names follow). `component.properties` on a set reports `conflicts`: variants sharing one
   combination of values, and `malformed`: variants whose name isn't a list of `Property=Value`
   pairs (such as `Busy`) or that names a property twice, whose values can't be chosen until they
-  are renamed; a set without variant properties reports none.
+  are renamed. Deleting the last variant property names every variant `Default`. A set with
+  those names reports no malformed variants.
 - **Boolean properties**: on the main component, a boolean property's value is the visibility of
   the layers bound to it. `component.addProperty {type: "boolean", default, layer}`,
   `component.bindProperty {field: "visible"}` and `component.editProperty {name, default}` show or

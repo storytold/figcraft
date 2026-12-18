@@ -887,7 +887,11 @@ fn a_variant_name_without_a_value_is_reported_until_renamed() {
     assert_eq!(p["malformed"], json!([v[1].0]), "{p}");
     assert_eq!(p["conflicts"], json!([]), "a lone malformed name is not a conflict");
     assert_eq!(p["properties"][0]["options"], json!(["Idle"]), "{p}");
-    // Renaming it back clears the report, and an instance can choose Busy again.
+    ex(&mut s, "node.set", json!({"ids": [v[0]], "props": {"name": "Idle"}}));
+    assert_eq!(props(&mut s)["malformed"], json!([v[0].0, v[1].0]));
+    ex(&mut s, "node.set", json!({"ids": [v[0]], "props": {"name": "State=Idle"}}));
+    assert_eq!(props(&mut s)["malformed"], json!([v[1].0]));
+    // Restoring Busy clears the remaining diagnostic and makes it selectable again.
     ex(&mut s, "node.set", json!({"ids": [v[1]], "props": {"name": "State=Busy"}}));
     let p = props(&mut s);
     assert_eq!(p["malformed"], json!([]), "{p}");

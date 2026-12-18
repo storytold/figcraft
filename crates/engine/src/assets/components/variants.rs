@@ -34,7 +34,7 @@ pub fn malformed_variants(doc: &Document, set: NodeId) -> Vec<NodeId> {
     let kids = doc.node(set).map(|s| s.children.as_slice()).unwrap_or_default();
     let names: Vec<(NodeId, &str)> =
         kids.iter().filter_map(|c| doc.node(*c).filter(|n| matches!(n.kind, NodeKind::Component { .. })).map(|n| (*c, n.name.as_str()))).collect();
-    if !names.iter().any(|(_, name)| name.contains('=')) {
+    if names.iter().all(|(_, name)| *name == "Default") {
         return Vec::new();
     }
     let malformed = |name: &str| {
