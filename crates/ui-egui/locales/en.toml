@@ -8,6 +8,10 @@
 name = "English"
 
 [ui]
+"General" = "General"
+"Collaboration" = "Collaboration"
+"Files" = "Files"
+"Integrations" = "Integrations"
 "% of all commits" = "% of all commits"
 "(no longer published)" = "(no longer published)"
 "({n} warnings: some entries were skipped)" = { one = "({n} warning: some entries were skipped)", other = "({n} warnings: some entries were skipped)" }
