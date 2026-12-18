@@ -5,7 +5,7 @@
 //! and a second export writes nothing. A result says of every file what it is (`source`), so an
 //! agent never takes a render for an original.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use figcraft_color::{Paint, PaintKind};
@@ -219,16 +219,28 @@ fn export_assets(s: &mut Session, p: &Value) -> Result<Value> {
     let fallback = fallback_setting(cmd, p)?;
     let doc = s.doc()?;
     // Nothing named and nothing selected: the whole page. Anything named must be layers.
-    let named = get(p, "ids").is_some() || get(p, "id").is_some();
-    let ids = if !named && s.selection().is_empty() { vec![s.page()?] } else { req_targets(cmd, s, p)? };
+    let named = ["ids", "id"].iter().any(|key| get(p, key).is_some_and(|v| !v.is_null()));
+    let mut ids = if !named && s.selection().is_empty() { vec![s.page()?] } else { req_targets(cmd, s, p)? };
+    if named && fallback.is_some() {
+        let mut seen = HashSet::new();
+        ids.retain(|id| seen.insert(*id));
+    }
     let found = assets(doc, &ids);
     let (mut files, mut skipped) = collect(doc, &found);
     // A requested layer with no export settings of its own renders whole, next to its parts.
-    if let Some(setting) = &fallback {
+    let mut truncated = found.len() >= MAX_ASSETS;
+    if named && let Some(setting) = &fallback {
+        let mut layers: HashSet<_> = found.iter().map(|asset| asset.id).collect();
         for &id in &ids {
-            if doc.node(id).is_some_and(|n| n.exports.is_empty() && !n.is_page()) {
-                render(doc, id, setting, &mut files, &mut skipped);
+            if !doc.node(id).is_some_and(|n| n.visible && !n.is_page() && n.exports.is_empty()) {
+                continue;
             }
+            if layers.len() >= MAX_ASSETS && !layers.contains(&id) {
+                truncated = true;
+                continue;
+            }
+            layers.insert(id);
+            render(doc, id, setting, &mut files, &mut skipped);
         }
     }
     let mut listed = Vec::with_capacity(files.len());
@@ -263,7 +275,7 @@ fn export_assets(s: &mut Session, p: &Value) -> Result<Value> {
         listed.push(entry);
     }
     let mut out = json!({"assets": listed, "skipped": skipped});
-    if found.len() >= MAX_ASSETS {
+    if truncated {
         out["truncated"] = json!({"maxAssets": MAX_ASSETS, "hint": "call again with the ids of the parts you need"});
     }
     if let Some(d) = &dir {

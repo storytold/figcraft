@@ -150,10 +150,12 @@ fn an_image_the_file_lacks_is_skipped_with_a_reason() {
 
 #[test]
 fn hidden_layers_stay_out() {
-    let mut s = session();
-    let id = place(&mut s, &image_bytes(image::ImageFormat::Png, 9));
+    let (mut s, dir) = (session(), folder("hidden"));
+    let id = frame_with_image(&mut s, 0, &image_bytes(image::ImageFormat::Png, 9));
     s.execute("node.set", &json!({"ids": [id], "props": {"visible": false}})).unwrap();
     assert!(assets(&export(&mut s, json!({"ids": [id]}))).is_empty());
+    assert!(assets(&export(&mut s, json!({"ids": [id], "fallback": {}, "dir": dir}))).is_empty());
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
 }
 
 #[test]
@@ -236,6 +238,14 @@ fn a_fallback_renders_requested_layers_without_settings_next_to_their_parts() {
     let composite = of(plain, "rendered").expect("the plain frame rendered");
     let png = image::open(composite["path"].as_str().unwrap()).unwrap();
     assert_eq!((png.width(), png.height()), (200, 100), "at the fallback scale");
+    let composite = png.to_rgba8();
+    let jpeg = image::load_from_memory(&photo).unwrap().to_rgb8();
+    for (x, y) in [(2, 2), (13, 5)] {
+        let pixel = composite.get_pixel((2 * x + 1) * 200 / 32, (2 * y + 1) * 100 / 16);
+        let expected = jpeg.get_pixel(x, y);
+        assert_eq!(pixel[3], 255);
+        assert!((0..3).all(|i| pixel[i].abs_diff(expected[i]) < 24), "{pixel:?} at ({x}, {y}), expected {expected:?}");
+    }
     let original = assets(&first).iter().find(|a| a["source"] == "original").expect("the photo itself");
     assert_eq!(std::fs::read(original["path"].as_str().unwrap()).unwrap(), photo);
     assert!(of(configured, "vector").is_some(), "its own setting: {first}");
@@ -244,6 +254,43 @@ fn a_fallback_renders_requested_layers_without_settings_next_to_their_parts() {
 
     let second = export(&mut s, params);
     assert_eq!((second["written"].as_u64(), second["reused"].as_u64()), (Some(0), Some(3)));
+}
+
+#[test]
+fn only_named_roots_receive_a_fallback_render() {
+    let mut s = session();
+    let frame = frame_with_image(&mut s, 0, &image_bytes(image::ImageFormat::Jpeg, 17));
+    s.execute("select.set", &json!({"ids": [frame]})).unwrap();
+    for params in [json!({"fallback": {}}), json!({"ids": null, "fallback": {}})] {
+        let listed = export(&mut s, params);
+        assert_eq!(assets(&listed).len(), 1);
+        assert_eq!(assets(&listed)[0]["source"], "original");
+    }
+    for params in [json!({"id": frame, "fallback": {}}), json!({"ids": [frame, frame], "fallback": {}})] {
+        let listed = export(&mut s, params);
+        let rendered = assets(&listed).iter().find(|a| a["source"] == "rendered").unwrap();
+        assert_eq!(rendered["layers"].as_array().unwrap().len(), 1);
+        assert_eq!(rendered["layers"][0]["id"], frame);
+    }
+}
+
+#[test]
+fn fallback_roots_share_the_layer_limit_with_discovered_assets() {
+    let mut s = session();
+    let mut ids = Vec::new();
+    let limit = crate::devinspect::MAX_ASSETS;
+    for _ in 0..=limit {
+        let frame = s.execute("node.create", &json!({"type": "frame", "width": 2, "height": 2})).unwrap();
+        ids.push(frame["id"].clone());
+    }
+    let data = base64::engine::general_purpose::STANDARD.encode(image_bytes(image::ImageFormat::Jpeg, 7));
+    s.execute("image.place", &json!({"parent": ids[0], "data": data, "width": 2})).unwrap();
+    let listed = export(&mut s, json!({"ids": ids, "fallback": {}}));
+    assert_eq!(listed["truncated"]["maxAssets"], limit);
+    let layers: Vec<_> = assets(&listed).iter().flat_map(|a| a["layers"].as_array().unwrap()).map(|l| &l["id"]).collect();
+    assert_eq!(layers.len(), limit);
+    assert!(layers.contains(&&ids[limit - 2]));
+    assert!(!layers.contains(&&ids[limit - 1]));
 }
 
 #[test]
