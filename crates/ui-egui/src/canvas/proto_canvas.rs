@@ -37,6 +37,7 @@ struct StartDrag {
     start: NodeId,
     press: Pos2,
     pos: Pos2,
+    dragged: bool,
 }
 
 fn start_drag_id() -> Id {
@@ -172,13 +173,7 @@ pub(crate) fn handles(app: &FigApp, doc: &Document, sel: &[NodeId]) -> Vec<(Node
 fn frame_at(app: &FigApp, doc: &Document, page: NodeId, p: Pos2) -> Option<NodeId> {
     let pt = app.to_page(p);
     let under = |i: &NodeId| doc.world_bounds(*i).is_some_and(|b| b.contains(pt));
-    top_frame_at(app, doc, page, p).or_else(|| doc.sections_in(page).into_iter().rev().find(under))
-}
-
-/// The top-level frame under a screen point, top-most first.
-fn top_frame_at(app: &FigApp, doc: &Document, page: NodeId, p: Pos2) -> Option<NodeId> {
-    let pt = app.to_page(p);
-    doc.top_frames(page).into_iter().rev().find(|i| doc.world_bounds(*i).is_some_and(|b| b.contains(pt)))
+    doc.top_frames(page).into_iter().rev().find(under).or_else(|| doc.sections_in(page).into_iter().rev().find(under))
 }
 
 fn flows_of(doc: &Document, page: NodeId) -> &[Flow] {
@@ -213,7 +208,10 @@ fn paint_tag(painter: &egui::Painter, galley: Arc<Galley>, r: Rect) {
 /// Where a dragged flow start would land: a top-level frame other than its own where no flow
 /// starts yet.
 fn start_target(app: &FigApp, doc: &Document, page: NodeId, start: NodeId, p: Pos2) -> Option<NodeId> {
-    top_frame_at(app, doc, page, p).filter(|f| *f != start && !flows_of(doc, page).iter().any(|x| x.start == *f))
+    let pt = app.to_page(p);
+    let hit = app.session.hit_pick_opts(doc, page, pt, 0.0, figcraft_doc::geometry::HitOpts { locked: true, deep: false })?;
+    let frame = doc.top_level_frame(hit)?;
+    (frame != start && doc.world_bounds(frame)?.contains(pt) && !flows_of(doc, page).iter().any(|f| f.start == frame)).then_some(frame)
 }
 
 /// Where a dragged connection would land.
@@ -330,7 +328,7 @@ pub fn draw(app: &FigApp, painter: &egui::Painter) {
         arrow(painter, &nd.pts, col);
     }
     for (start, galley, r) in start_tags(app, painter, doc, page) {
-        match moving.filter(|m| m.start == start) {
+        match moving.filter(|m| m.dragged && m.start == start) {
             Some(m) => {
                 if let Some(t) = start_target(app, doc, page, start, m.pos)
                     && let Some(fr) = screen_rect(app, doc, t)
@@ -409,19 +407,23 @@ pub fn input(app: &mut FigApp, ui: &egui::Ui, resp: &egui::Response) -> bool {
     if let Some(mut m) = moving {
         if let Some(p) = pos.or_else(|| ctx.input(|i| i.pointer.latest_pos())) {
             m.pos = p;
+            m.dragged |= p.distance(m.press) >= 4.0;
         }
         ctx.request_repaint();
         ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-        if down && !released {
+        if m.dragged && down && !released {
             super::autopan::pan(app, &ctx, m.pos);
         }
         if released || !down {
             ctx.data_mut(|d| d.remove::<StartDrag>(start_drag_id()));
-            if let Some(to) = start_target(app, &doc, page, m.start, m.pos) {
-                app.run("proto.flow.move", json!({"start": m.start, "to": to}));
-            } else if m.pos.distance(m.press) < 4.0 {
+            if !m.dragged {
                 // A click on the tag selects the flow's frame.
                 app.session.set_selection(vec![m.start]);
+            } else if let Some(to) = start_target(app, &doc, page, m.start, m.pos)
+                && app.run("proto.flow.move", json!({"start": m.start, "to": to})).is_some()
+                && sel.first().and_then(|id| doc.top_level_frame(*id)) == Some(m.start)
+            {
+                app.session.set_selection(vec![to]);
             }
         } else {
             ctx.data_mut(|d| d.insert_temp(start_drag_id(), m));
@@ -474,7 +476,7 @@ pub fn input(app: &mut FigApp, ui: &egui::Ui, resp: &egui::Response) -> bool {
         return true;
     }
     if let Some(start) = over_tag {
-        ctx.data_mut(|m| m.insert_temp(start_drag_id(), StartDrag { start, press: pos, pos }));
+        ctx.data_mut(|m| m.insert_temp(start_drag_id(), StartDrag { start, press: pos, pos, dragged: false }));
         return true;
     }
     let hit = noodles(app, &ctx, &doc, page)
@@ -583,10 +585,13 @@ mod tests {
         use egui::Event;
         let mut s = figcraft_engine::Session::new();
         let mut frame = |x: i32| crate::present_tests::id(&s.execute("frame.create", &json!({"x": x, "y": 0, "width": 200, "height": 150})).unwrap());
-        let (a, b, c) = (frame(0), frame(300), frame(600));
+        // The frame behind B is farther right (later in reading order). The one above B is hidden.
+        let (a, _behind, b, hidden, c) = (frame(0), frame(350), frame(300), frame(320), frame(600));
+        s.execute("node.set", &json!({"id": hidden, "props": {"visible": false}})).unwrap();
         s.execute("proto.flow.add", &json!({"start": a, "name": "Checkout"})).unwrap();
         s.execute("proto.flow.rename", &json!({"start": a, "description": "Pay"})).unwrap();
         s.execute("proto.flow.add", &json!({"start": c})).unwrap();
+        s.execute("select.set", &json!({"ids": [a]})).unwrap();
         let mut u = crate::layers_drag_tests::Ui::new(s);
         u.app.ui.right_tab = RightTab::Prototype;
         u.app.run("view.zoomFit", json!({}));
@@ -611,10 +616,40 @@ mod tests {
         let moved = flows(&u);
         assert_eq!(moved[0], (b, "Checkout".to_string(), "Pay".to_string()));
         assert_eq!(moved.len(), 2, "still one entry for the flow");
+        // The toolbar's Preview command has no explicit start and prefers the selection.
+        u.app.run("proto.preview", json!({})).unwrap();
+        u.frame(vec![]);
+        assert_eq!(u.app.inspect()["preview"]["current"], json!(b));
+        u.app.run("proto.closePreview", json!({})).unwrap();
+        u.frame(vec![]);
         drag(&mut u, b, c);
         assert_eq!(flows(&u), moved, "another flow's start takes no second flow");
         u.app.run("edit.undo", json!({}));
         assert_eq!(flows(&u)[0].0, a);
+    }
+
+    #[test]
+    fn clicking_a_flow_tag_over_another_frame_only_selects_its_start() {
+        let mut s = figcraft_engine::Session::new();
+        let mut frame = |y| crate::present_tests::id(&s.execute("frame.create", &json!({"x": 0, "y": y, "width": 200, "height": 150})).unwrap());
+        let (a, b) = (frame(0), frame(-150));
+        s.execute("proto.flow.add", &json!({"start": a})).unwrap();
+        s.execute("select.set", &json!({"ids": [b]})).unwrap();
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        u.app.ui.right_tab = RightTab::Prototype;
+        u.app.run("view.zoomFit", json!({}));
+        u.frame(vec![]);
+        u.frame(vec![]);
+        let doc = u.app.session.doc().unwrap().clone();
+        let page = u.app.session.page().unwrap();
+        let tag = start_tags(&u.app, &u.ctx.layer_painter(egui::LayerId::background()), &doc, page)[0].2.center();
+        assert_eq!(start_target(&u.app, &doc, page, a, tag), Some(b));
+        let history = u.app.session.undo_depth();
+        u.button(tag, true);
+        u.button(tag, false);
+        assert_eq!(u.app.session.selection(), vec![a]);
+        assert_eq!(flows_of(u.app.session.doc().unwrap(), page)[0].start, a);
+        assert_eq!(u.app.session.undo_depth(), history);
     }
 
     #[test]
