@@ -1,4 +1,4 @@
-use super::private::{Invitation, Knock};
+use super::private::{Invitation, Kept, Knock, Opened};
 use super::{
     Access, Admin, AdminReply, Arc, ClientMsg, Code, Document, HostInfo, IpAddr, LibraryReply, LibraryReq, NO_TEAM_LIBRARIES, Peer, PluginReply,
     PluginReq, Presence, Resume, Serialize, ServerMsg, Signal, code,
@@ -327,15 +327,14 @@ pub enum Event {
     /// earlier attempt is out of date.
     Outside {
         attempt: u32,
-        result: std::result::Result<String, String>,
+        result: std::result::Result<Opened, String>,
     },
     /// A private session this app hosts stopped letting other networks in (attempt `attempt`), and
-    /// the router didn't remove outside port `port`, or didn't say whether it had opened it: why.
-    /// People outside may still reach it.
+    /// the router didn't remove an outside port, or didn't say whether it had opened it or whose
+    /// it is now. People outside may still reach it.
     OutsideKept {
         attempt: u32,
-        port: u16,
-        why: String,
+        kept: Kept,
     },
     /// The code of your connection to a host on its own certificate, to read to them when they let
     /// people in one by one.

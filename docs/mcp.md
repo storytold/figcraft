@@ -2983,9 +2983,11 @@ only: a host stops hosting it, a guest leaves it.
   `showsCode` false: their app is from before private sessions and shows none. FigCraft 0.19.0 and
   later can join. `collab.outside {on?}` (default true) asks the home router to let people on other
   networks reach the session, which opens that port to the internet while it is on; `private.outside`
-  then is `{status: "off" | "asking" | "open" | "failed" | "kept", address?, reason?}`, and the invites not
-  used yet name the open address (`kept`: turned off, and the router didn't remove the port, so
-  remove its FigCraft entry in the router's settings). Refused while automation roots confine the app.
+  then is `{status: "off" | "asking" | "open" | "failed" | "kept", address?, reason?, port?, router?}`, and the invites not
+  used yet name the open address (`kept`: the router at `router`, its address on your network, didn't
+  remove outside port `port`, so remove the FigCraft entry for that port in its settings; asking again
+  keeps `kept` unless the new request opens that same port on that router). Refused while automation
+  roots confine the app.
 - `collab.removePerson {client}` removes that person from the session: they are told the session
   is over for them (they keep their copy and don't reconnect), and their address can't join the
   file again while the session runs. Only the person hosting, or the owner of a

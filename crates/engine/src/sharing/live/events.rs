@@ -186,8 +186,8 @@ impl Session {
         if events.is_empty() && !sliced && self.live.left.is_empty() {
             return false;
         }
-        for why in std::mem::take(&mut self.live.left) {
-            super::private::tell_kept(self, super::types::NO_SESSION, why);
+        for kept in std::mem::take(&mut self.live.left) {
+            super::private::tell_kept(self, super::types::NO_SESSION, kept);
         }
         // A ready_for(nodeGuid) anywhere in this batch proves the server reads tokens on this
         // connection: apply it before anything flushes (a welcome below may merge offline work
@@ -217,6 +217,7 @@ impl Session {
             self.live_kept(id);
         }
         self.online_recoveries();
+        super::private::say_kept(self);
         true
     }
 
@@ -226,7 +227,7 @@ impl Session {
             Event::LibraryPublished { library, version } => return self.library_published(id, &library, version),
             Event::Net { job, reply } => return self.background_answer(job, *reply),
             Event::Outside { attempt, result } => return super::private::outside_now(self, id, attempt, result),
-            Event::OutsideKept { attempt, port, why } => return super::private::outside_kept(self, id, attempt, port, why),
+            Event::OutsideKept { attempt, kept } => return super::private::outside_kept(self, id, attempt, kept),
             e => e,
         };
         // A session left meanwhile: what was still on its way is dropped.

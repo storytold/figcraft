@@ -30,6 +30,8 @@ struct Script {
     left: usize,
     /// Who was let into a private session (`true`) or turned away.
     answered: Vec<(u32, bool)>,
+    /// The session each answer was for.
+    answered_in: Vec<u64>,
     /// Asked to open a private session to other networks, or to close it.
     outside: Vec<bool>,
     events: Vec<LiveEvent>,
@@ -148,8 +150,10 @@ impl LiveLink for Link {
         self.0.lock().unwrap().outside.push(open);
         Ok(1)
     }
-    fn answer(&mut self, _: u64, request: u32, admit: bool) -> Result<(), String> {
-        self.0.lock().unwrap().answered.push((request, admit));
+    fn answer(&mut self, session: u64, request: u32, admit: bool) -> Result<(), String> {
+        let mut s = self.0.lock().unwrap();
+        s.answered.push((request, admit));
+        s.answered_in.push(session);
         Ok(())
     }
     fn leave(&mut self, _: u64) {

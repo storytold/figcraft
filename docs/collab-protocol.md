@@ -816,11 +816,14 @@ resuming with its offline edits, and leaving the session going back to snapshot 
     crash leaves behind. It fails, and says why, when no router answers, the router refuses, or the
     router itself has no public address (the provider shares one between customers).
     Only a router that answers from a local address and describes itself at that same address is
-    asked. Guests need nothing new. Turned off and on again, the new request waits until the old
-    one has finished with the router (at most 30 seconds; whether or not the router removed the
-    mapping), and news of an earlier request is ignored (each is numbered). The address
-    is given out only while the router confirms both the mapping and a public address. A router
-    that doesn't remove the mapping when asked is reported (`private.outside.status` `kept`): the
+    asked. Guests need nothing new. Turned off and on again, or sharing stopped and started again
+    on the same port, the new request waits until the old one has finished with the router (at
+    most 30 seconds; whether or not the router removed the mapping), and news of an earlier request
+    is ignored (each is numbered). The address is given out only while the router confirms both the
+    mapping and a public address. Removal names only the outside port, so the router is asked first
+    where that port leads: one that leads to another device by then is left alone. A router
+    that doesn't remove the mapping when asked, or doesn't say whose it is, is reported
+    (`private.outside.status` `kept`, with the router's address and the port): the
     port may still be open there, though an invite and the host are still needed to get in.
   - Not there: hole punching or a relay for hosts whose router can't do that (a VPN or a port
     forwarded by hand still works), and PCP or NAT-PMP. The browser can't join (it can't pin a

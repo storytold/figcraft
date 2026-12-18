@@ -234,10 +234,10 @@ fn a_port_the_router_kept_is_told_through_stop_sharing() {
     let o = HostOptions { port: None, bind: Bind::Local, name: "Hana".into(), doc, short: false, view: false, comment: false, private: true };
     link.host(7, o).unwrap();
     let report = link.host_handle(7).unwrap().reporter(1);
-    let kept = |port| Report::Kept { port, why: "refused".into() };
+    let kept = |port| Report::Kept { router: [192, 168, 1, 1].into(), port, why: "refused".into() };
     report(kept(47900));
     link.leave(7);
     report(kept(47901));
-    let told = link.poll().into_iter().filter_map(|(id, e)| if let Event::OutsideKept { port, .. } = e { Some((id, port)) } else { None });
+    let told = link.poll().into_iter().filter_map(|(id, e)| if let Event::OutsideKept { kept, .. } = e { Some((id, kept.port)) } else { None });
     assert_eq!(told.collect::<Vec<_>>(), [(NO_SESSION, 47900), (NO_SESSION, 47901)]);
 }

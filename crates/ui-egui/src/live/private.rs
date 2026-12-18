@@ -108,7 +108,10 @@ fn outside_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens, outside: &Outside) {
         Outside::Asking => tr("Asking your router…").to_string(),
         Outside::Open(address) => trf("Open at {address}. Copy the invite link again: it names this address now.", &[("address", address)]),
         Outside::Failed(why) => trf("Your router didn't open it: {reason}", &[("reason", why)]),
-        Outside::Kept(why) => trf("Your router kept the port open: {reason}. Remove the FigCraft entry in its settings.", &[("reason", why)]),
+        Outside::Kept(k) => trf(
+            "Your router ({router}) kept port {port} open: {reason}. Remove the FigCraft entry for port {port} in its settings.",
+            &[("router", &k.router), ("port", &k.port), ("reason", &k.why)],
+        ),
     };
     widgets::label(ui, &text, t.text_secondary);
 }

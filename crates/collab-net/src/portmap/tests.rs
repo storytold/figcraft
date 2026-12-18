@@ -14,7 +14,10 @@ const PUBLIC: &str = "81.2.69.160";
 /// What the fake router holds: its outside address, ports other devices have, whether it refuses
 /// leases, whether it refuses to remove a mapping, whether it makes a mapping and then answers
 /// nothing that can be read, the status it answers a question about a mapping with and nothing
-/// else, and the mappings made (outside port to lease seconds).
+/// else, where it says a mapping leads when that isn't to [`LOCAL`] (address and port, as it
+/// writes them), a stop in the middle of answering for its outside address (it says it got there,
+/// then waits for word), how often it was asked for a mapping, and the mappings made (outside
+/// port to lease seconds).
 #[derive(Default)]
 struct Home {
     ip: String,
@@ -23,6 +26,9 @@ struct Home {
     keeps: bool,
     garbles: bool,
     blank_lookup: Option<u16>,
+    leads_to: Option<(String, String)>,
+    pause: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    asked: u32,
     open: BTreeMap<u16, String>,
 }
 
@@ -32,9 +38,14 @@ fn router(home: Home) -> (Router, Arc<Mutex<Home>>) {
     let home = Arc::new(Mutex::new(home));
     let held = home.clone();
     std::thread::spawn(move || {
+        let pause = held.lock().unwrap().pause.take();
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
             let request = read_request(&mut stream);
+            if let Some((entered, go)) = pause.as_ref().filter(|_| request.contains("#GetExternalIPAddress")) {
+                let _ = entered.send(());
+                let _ = go.recv();
+            }
             let (status, body) = answer(&request, &mut held.lock().unwrap());
             let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
             stream.write_all((head + &body).as_bytes()).unwrap();
@@ -76,12 +87,13 @@ fn answer(request: &str, home: &mut Home) -> (u16, String) {
         return (status, String::new());
     }
     if request.contains("#GetSpecificPortMappingEntry") {
-        let (client, inside) = (LOCAL.ip(), LOCAL.port());
+        let (client, inside) = home.leads_to.clone().unwrap_or((LOCAL.ip().to_string(), LOCAL.port().to_string()));
         let entry = format!("<NewInternalPort>{inside}</NewInternalPort><NewInternalClient>{client}</NewInternalClient>");
         return if home.open.contains_key(&port) { (200, entry) } else { refuse(714) };
     }
     assert_eq!((field("NewProtocol"), field("NewInternalClient")), ("TCP".into(), LOCAL.ip().to_string()));
     let lease = field("NewLeaseDuration");
+    home.asked += 1;
     if home.taken.contains(&port) {
         return refuse(CONFLICT);
     }
@@ -98,9 +110,9 @@ fn answer(request: &str, home: &mut Home) -> (u16, String) {
 /// Opens a forward on `router`; what it reported first, and what it reports after.
 fn forward_and_more(router: Router) -> (Forward, Result<SocketAddrV4, String>, mpsc::Receiver<Report>) {
     let (tx, rx) = mpsc::channel();
-    let f = Forward::with(LOCAL, None, move || Ok(router), move |r| drop(tx.send(r))).unwrap();
+    let f = Forward::with(LOCAL, Arc::default(), move || Ok(router), move |r| drop(tx.send(r))).unwrap();
     let first = match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
-        Report::Open(at) => Ok(at),
+        Report::Open { at, .. } => Ok(at),
         Report::Failed(why) | Report::Kept { why, .. } => Err(why),
     };
     (f, first, rx)
@@ -164,7 +176,7 @@ fn stopping_during_the_search_opens_nothing() {
         let _ = wait.recv();
         Ok(r)
     };
-    let f = Forward::with(LOCAL, None, find, move |r: Report| tx.send(r).unwrap()).unwrap();
+    let f = Forward::with(LOCAL, Arc::default(), find, move |r: Report| tx.send(r).unwrap()).unwrap();
     // (One stopped before its search begins doesn't search at all.)
     entered.recv_timeout(Duration::from_secs(10)).unwrap();
     drop(f);
@@ -174,38 +186,71 @@ fn stopping_during_the_search_opens_nothing() {
     assert!(home.lock().unwrap().open.is_empty());
 }
 
-/// Off, then on again at once: the new forward asks the router for nothing until the one before it
-/// has finished there, so the old one's removal can't take the new mapping away.
+/// Stop sharing while the router is asked for its outside address: no mapping is asked for after
+/// that (one made then would be open until it was removed again, or for good if that failed).
+#[test]
+fn stopping_while_the_router_is_asked_where_it_is_opens_nothing() {
+    let (reached, entered) = mpsc::channel();
+    let (go, wait) = mpsc::channel();
+    let (r, home) = router(Home { ip: PUBLIC.into(), pause: Some((reached, wait)), ..Home::default() });
+    let (tx, rx) = mpsc::channel();
+    let f = Forward::with(LOCAL, Arc::default(), move || Ok(r), move |r: Report| drop(tx.send(r))).unwrap();
+    entered.recv_timeout(Duration::from_secs(10)).unwrap();
+    drop(f);
+    go.send(()).unwrap();
+    assert!(rx.recv().is_err(), "nothing is reported, and its thread ends");
+    assert_eq!(home.lock().unwrap().asked, 0);
+}
+
+/// Off, then on again at once, or Stop sharing and a new session on the same port: the new forward
+/// asks the router for nothing until the one before it has finished there, so the old one's
+/// removal can't take the new mapping away. Nothing ties the two but the port and what every
+/// session shares ([`Leaving`]).
 #[test]
 fn a_replacement_waits_for_the_forward_before_it() {
-    let (r, home) = router(Home { ip: PUBLIC.into(), ..Home::default() });
-    let order = Arc::new(Mutex::new(Vec::new()));
-    let (go, wait) = mpsc::channel::<()>();
-    let (searching, entered) = mpsc::channel::<()>();
-    let (first_order, first_router) = (order.clone(), r.clone());
-    let slow = move || {
-        searching.send(()).unwrap();
-        let _ = wait.recv();
-        first_order.lock().unwrap().push("first");
-        Ok(first_router)
-    };
-    let first = Forward::with(LOCAL, None, slow, |_| {}).unwrap();
-    // Retired in the middle of its work with the router.
-    entered.recv_timeout(Duration::from_secs(10)).unwrap();
-    let before = first.retire();
-    let (tx, rx) = mpsc::channel();
-    let second_order = order.clone();
-    let find = move || {
-        second_order.lock().unwrap().push("second");
-        Ok(r)
-    };
-    let _second = Forward::with(LOCAL, before, find, move |r| drop(tx.send(r))).unwrap();
-    // The first is still with the router: the second has not started.
-    assert!(rx.recv_timeout(Duration::from_millis(200)).is_err() && order.lock().unwrap().is_empty());
-    go.send(()).unwrap();
-    let Report::Open(at) = rx.recv_timeout(Duration::from_secs(10)).unwrap() else { panic!("the second forward opens") };
-    assert_eq!(*order.lock().unwrap(), ["first", "second"]);
-    assert!(home.lock().unwrap().open.contains_key(&at.port()));
+    type Stop = fn(Forward);
+    let ways: [(&str, Stop); 2] = [("off and on", Forward::retire), ("stop sharing, then share again", |f| drop(f))];
+    for (way, stop) in ways {
+        let (r, home) = router(Home { ip: PUBLIC.into(), ..Home::default() });
+        let leaving: Arc<Leaving> = Arc::default();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let (go, wait) = mpsc::channel::<()>();
+        let (searching, entered) = mpsc::channel::<()>();
+        let (first_order, first_router) = (order.clone(), r.clone());
+        let slow = move || {
+            searching.send(()).unwrap();
+            let _ = wait.recv();
+            first_order.lock().unwrap().push("first");
+            Ok(first_router)
+        };
+        let first = Forward::with(LOCAL, leaving.clone(), slow, |_| {}).unwrap();
+        // Stopped in the middle of its work with the router.
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        stop(first);
+        let (tx, rx) = mpsc::channel();
+        let second_order = order.clone();
+        let find = move || {
+            second_order.lock().unwrap().push("second");
+            Ok(r)
+        };
+        let _second = Forward::with(LOCAL, leaving, find, move |r| drop(tx.send(r))).unwrap();
+        // The first is still with the router: the second has not started.
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err() && order.lock().unwrap().is_empty(), "{way}");
+        go.send(()).unwrap();
+        let Report::Open { at, .. } = rx.recv_timeout(Duration::from_secs(10)).unwrap() else { panic!("{way}: the second forward opens") };
+        assert_eq!(*order.lock().unwrap(), ["first", "second"], "{way}");
+        assert!(home.lock().unwrap().open.contains_key(&at.port()), "{way}");
+    }
+}
+
+/// A forward for another port doesn't wait: its mapping isn't the one a late removal names.
+#[test]
+fn a_forward_for_another_port_doesnt_wait() {
+    let leaving = Leaving::default();
+    let (_busy, other) = mpsc::channel::<()>();
+    leaving.add(LOCAL.port() + 1, other);
+    assert!(leaving.take(LOCAL.port()).is_empty());
+    assert_eq!(leaving.take(LOCAL.port() + 1).len(), 1);
 }
 
 /// A router that grants the mapping but no longer has a public address: the renewal fails and
@@ -213,7 +258,7 @@ fn a_replacement_waits_for_the_forward_before_it() {
 #[test]
 fn a_renewal_without_a_public_address_confirms_nothing() {
     let (r, home) = router(Home { ip: PUBLIC.into(), ..Home::default() });
-    let mut lease = Lease::open(r, LOCAL).unwrap();
+    let mut lease = Lease::open(r.clone(), public_ip(&r).unwrap(), LOCAL).unwrap();
     let confirmed = lease.good;
     home.lock().unwrap().ip = "100.64.0.9".into();
     assert!(lease.renew().is_err());
@@ -270,21 +315,64 @@ fn a_mapping_the_router_cant_be_asked_about_is_reported() {
     }
 }
 
+/// The router says the mapping leads nowhere that can be read (nothing, a name, a port that isn't
+/// a number): that isn't another device's mapping, so nothing proves the port is closed and
+/// whoever asked is told it may be open. Nothing is removed on a guess.
+#[test]
+fn a_mapping_whose_owner_cant_be_read_is_reported() {
+    for leads_to in [("", ""), ("192.168.1.20", "x"), ("router.lan", "47900")] {
+        let said = Some((leads_to.0.to_string(), leads_to.1.to_string()));
+        let (r, home) = router(Home { ip: PUBLIC.into(), garbles: true, leads_to: said, ..Home::default() });
+        let (_f, opened, more) = forward_and_more(r);
+        assert!(opened.is_err(), "{leads_to:?}");
+        assert!(matches!(more.recv_timeout(Duration::from_secs(10)), Ok(Report::Kept { .. })), "{leads_to:?}");
+        assert!(!home.lock().unwrap().open.is_empty(), "{leads_to:?}");
+    }
+}
+
+/// Removal names only the outside port, so the router is asked first where the port leads. One
+/// that went to another device since (the lease ran out, the router started again) is left alone.
+/// With no word on where it leads, it is removed only when the router's last answer made it ours.
+#[test]
+fn a_port_that_went_to_another_device_isnt_removed() {
+    let opened = || {
+        let (r, home) = router(Home { ip: PUBLIC.into(), ..Home::default() });
+        (Lease::open(r.clone(), public_ip(&r).unwrap(), LOCAL).unwrap(), home)
+    };
+    let (lease, home) = opened();
+    home.lock().unwrap().leads_to = Some(("192.168.1.77".into(), "47900".into()));
+    assert_eq!(lease.close(), Ok(()));
+    assert!(!home.lock().unwrap().open.is_empty(), "the other device keeps its port");
+
+    let unreadable = Some((String::new(), String::new()));
+    let (lease, home) = opened();
+    home.lock().unwrap().leads_to = unreadable.clone();
+    assert_eq!(lease.close(), Ok(()));
+    assert!(home.lock().unwrap().open.is_empty(), "ours by the router's last word: removed");
+
+    let (mut lease, home) = opened();
+    home.lock().unwrap().taken.push(LOCAL.port());
+    assert!(lease.renew().is_err());
+    home.lock().unwrap().leads_to = unreadable;
+    assert!(lease.close().is_err(), "it may be anyone's now: told");
+    assert!(!home.lock().unwrap().open.is_empty(), "and left alone");
+}
+
 /// A forward before this one that is still with the router when the wait is up: the new one fails
 /// and asks for nothing, and it isn't done until the old one is, so the next still waits its turn.
 #[test]
 fn a_replacement_fails_when_the_forward_before_it_doesnt_finish() {
     let (old, before) = mpsc::channel::<()>();
     let (tx, rx) = mpsc::channel();
-    let waiting = std::thread::spawn(move || turn(&before, Duration::from_millis(20), &|r| drop(tx.send(r))));
-    assert!(matches!(rx.recv_timeout(Duration::from_secs(10)), Ok(Report::Failed(_))));
+    let waiting = std::thread::spawn(move || turn(&[before], Duration::from_millis(20), || tx.send(()).unwrap()));
+    assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(()), "it says the router is busy");
     assert!(!waiting.is_finished(), "the old forward hasn't finished");
     drop(old);
     assert!(!waiting.join().unwrap());
     // One that finishes in time lets the next go on, with nothing reported.
     let (old, before) = mpsc::channel::<()>();
     drop(old);
-    assert!(turn(&before, Duration::from_secs(10), &|_| panic!("nothing to report")));
+    assert!(turn(&[before], Duration::from_secs(10), || panic!("nothing to report")));
 }
 
 #[test]

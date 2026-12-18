@@ -647,7 +647,7 @@ fn a_private_session_opens_to_other_networks_when_asked() {
     assert!(script.lock().unwrap().outside.is_empty() && start["private"]["outside"]["status"] == "off");
     let r = ex(&mut s, "collab.outside", json!({}));
     assert_eq!(r["private"]["outside"]["status"], "asking");
-    let opened = |attempt| Event::Outside { attempt, result: Ok("81.2.69.160:47900".into()) };
+    let opened = |attempt| Event::Outside { attempt, result: Ok(private::opened("81.2.69.160:47900")) };
     script.lock().unwrap().events.push(opened(1));
     s.live_poll();
     let r = ex(&mut s, "collab.peers", json!({}));
@@ -667,7 +667,7 @@ fn a_private_session_opens_to_other_networks_when_asked() {
     assert_eq!(ex(&mut s, "collab.peers", json!({}))["private"]["outside"]["status"], "asking");
     script.lock().unwrap().events.push(opened(2));
     script.lock().unwrap().events.push(Event::Outside { attempt: 1, result: Err("the first attempt's router".into()) });
-    script.lock().unwrap().events.push(Event::OutsideKept { attempt: 1, port: 47900, why: "refused".into() });
+    script.lock().unwrap().events.push(Event::OutsideKept { attempt: 1, kept: private::kept(47900) });
     s.live_poll();
     assert_eq!(ex(&mut s, "collab.peers", json!({}))["private"]["outside"]["status"], "open");
     script.lock().unwrap().events.push(Event::Outside { attempt: 2, result: Err("no router".into()) });
@@ -679,10 +679,10 @@ fn a_private_session_opens_to_other_networks_when_asked() {
     script.lock().unwrap().events.push(opened(3));
     s.live_poll();
     ex(&mut s, "collab.outside", json!({"on": false}));
-    script.lock().unwrap().events.push(Event::OutsideKept { attempt: 3, port: 47900, why: "refused".into() });
+    script.lock().unwrap().events.push(Event::OutsideKept { attempt: 3, kept: private::kept(47900) });
     s.live_poll();
-    assert_eq!(ex(&mut s, "collab.peers", json!({}))["private"]["outside"], json!({"status": "kept", "reason": "refused"}));
-    assert!(s.message.as_deref().is_some_and(|m| m.contains("kept the port open")));
+    assert_eq!(ex(&mut s, "collab.peers", json!({}))["private"]["outside"]["status"], "kept");
+    assert!(s.message.as_deref().is_some_and(|m| m.contains("kept port 47900 open")));
 }
 
 /// An `access` that isn't one of the three is refused, never read as the default (edit).

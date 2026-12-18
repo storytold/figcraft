@@ -124,8 +124,10 @@ fn a_press_on_let_in_doesnt_carry_over_to_another_files_session() {
         h.frames(3)
     };
     share(&mut h);
+    let first = h.app.session.live().id;
     h.app.session.execute("file.new", &json!({})).unwrap();
     let at = text_center(&share(&mut h), "Let in");
+    assert_ne!(h.app.session.live().id, first, "each file has a session of its own");
     let button = |pressed| {
         vec![Event::PointerMoved(at), Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() }]
     };
@@ -137,8 +139,11 @@ fn a_press_on_let_in_doesnt_carry_over_to_another_files_session() {
     h.frames(2);
     let answered = script.lock().unwrap().answered.clone();
     assert_eq!(answered, [], "nobody on the other file was looked at");
-    // A whole click on the file in front answers its own person.
+    // A whole click on the file in front answers its own person: request 1 of that file's
+    // session, not the other file's request 1.
     let shapes = h.frames(1);
     click(&mut h, &shapes, "Let in");
-    assert_eq!(script.lock().unwrap().answered, [(1, true)]);
+    let answered = script.lock().unwrap().answered.clone();
+    let answered_in = script.lock().unwrap().answered_in.clone();
+    assert_eq!((answered, answered_in), (vec![(1, true)], vec![first]));
 }
