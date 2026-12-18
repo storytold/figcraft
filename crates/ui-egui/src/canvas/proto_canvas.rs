@@ -398,8 +398,9 @@ pub fn input(app: &mut FigApp, ui: &egui::Ui, resp: &egui::Response) -> bool {
         ctx.data_mut(|m| m.insert_temp(drag_id(), Drag { source, from: app.to_page(from), pos }));
         return true;
     }
-    let hit = noodles(app, &ctx, &doc, page)
-        .into_iter()
+    let drawn = noodles(app, &ctx, &doc, page);
+    let hit = drawn
+        .iter()
         .filter(|n| bezier_distance(&n.pts, pos) < 5.0)
         .min_by(|a, b| bezier_distance(&a.pts, pos).total_cmp(&bezier_distance(&b.pts, pos)));
     if let Some(n) = hit {
@@ -408,9 +409,7 @@ pub fn input(app: &mut FigApp, ui: &egui::Ui, resp: &egui::Response) -> bool {
         let mut picked = Vec::new();
         if ctx.input(|i| i.modifiers.shift) {
             picked = crate::proto_panel::picked(&ctx, ctx.viewport_id(), ds);
-            if picked.is_empty() {
-                picked.extend(crate::proto_panel::editor(&ctx));
-            }
+            picked.retain(|c| drawn.iter().any(|wire| (wire.source, wire.index) == *c));
         }
         match picked.iter().position(|p| *p == c) {
             Some(i) => {
@@ -522,8 +521,18 @@ mod tests {
         connection_workflow(true);
     }
 
+    fn click(u: &mut crate::layers_drag_tests::Ui, p: Pos2, modifiers: egui::Modifiers) {
+        use egui::{Event, PointerButton};
+        // A second apart: separate clicks, never a double-click.
+        u.advance_clock(u.ctx.input(|i| i.time) + 1.0);
+        for pressed in [true, false] {
+            let press = Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers };
+            u.frame_with(vec![Event::PointerMoved(p), press], modifiers);
+        }
+    }
+
     fn connection_workflow(marquee: bool) {
-        use egui::{Event, Modifiers, PointerButton};
+        use egui::{Event, Modifiers};
         use figcraft_doc::proto::Action;
         let mut s = figcraft_engine::Session::new();
         let mut make = |p: Value| crate::present_tests::id(&s.execute("node.create", &p).unwrap());
@@ -550,16 +559,6 @@ mod tests {
         let wire = |u: &crate::layers_drag_tests::Ui, c: (NodeId, usize)| {
             let nd = noodles(&u.app, &u.ctx, &doc, page).into_iter().find(|n| (n.source, n.index) == c).expect("drawn");
             bezier(&nd.pts, 0.5)
-        };
-        let clock = std::cell::Cell::new(100.0);
-        let click = |u: &mut crate::layers_drag_tests::Ui, p: Pos2, modifiers: Modifiers| {
-            // A second apart: separate clicks, never a double-click.
-            clock.set(clock.get() + 1.0);
-            u.advance_clock(clock.get());
-            for pressed in [true, false] {
-                let press = Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers };
-                u.frame_with(vec![Event::PointerMoved(p), press], modifiers);
-            }
         };
         let (w1, w2) = (wire(&u, (b1, 0)), wire(&u, (b2, 1)));
         if marquee {
@@ -621,6 +620,46 @@ mod tests {
         let doc = u.app.session.doc().unwrap();
         assert!(doc.node(b1).unwrap().interactions.is_empty());
         assert_eq!(doc.node(b2).unwrap().interactions.iter().map(|i| i.actions.clone()).collect::<Vec<_>>(), [before[1].clone()]);
+    }
+
+    #[test]
+    fn shift_click_excludes_a_replaced_wire_and_a_sidebar_interaction() {
+        let mut s = figcraft_engine::Session::new();
+        let mut frame = |x, y| crate::present_tests::id(&s.execute("frame.create", &json!({"x":x,"y":y,"width":100,"height":100})).unwrap());
+        let a = frame(0, 0);
+        let b = frame(0, 400);
+        let dest = frame(400, 400);
+        for (source, target) in [(a, b), (a, dest), (b, dest)] {
+            s.execute("proto.interaction.add", &json!({"ids":[source],"dest":target})).unwrap();
+        }
+        s.execute("proto.interaction.add", &json!({"ids":[a],"action":{"type":"back"}})).unwrap();
+        s.set_selection(vec![a]);
+        let original = s.doc().unwrap().node(a).unwrap().interactions.clone();
+        s.execute("proto.interaction.remove", &json!({"ids":[a],"index":0})).unwrap();
+
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        u.app.ui.right_tab = RightTab::Prototype;
+        u.app.run("view.zoomFit", json!({}));
+        u.frame(vec![]);
+        let ds = u.app.session.ds().unwrap();
+        let drawn = noodles(&u.app, &u.ctx, &ds.doc, ds.page);
+        let midpoint = |source| bezier(&drawn.iter().find(|n| n.source == source).unwrap().pts, 0.5);
+        click(&mut u, midpoint(a), egui::Modifiers::NONE);
+        assert_eq!(crate::proto_panel::editor(&u.ctx), Some((a, 0)));
+        u.app.run("edit.undo", json!({}));
+
+        for sidebar in [false, true] {
+            if sidebar {
+                u.app.session.set_selection(vec![a]);
+                crate::proto_panel::open_editor(&u.ctx, Some((a, 2)));
+            }
+            click(&mut u, midpoint(b), egui::Modifiers::SHIFT);
+            assert!(crate::proto_panel::delete_selected_interaction(&mut u.app, &u.ctx));
+            let doc = u.app.session.doc().unwrap();
+            assert_eq!(doc.node(a).unwrap().interactions, original);
+            assert!(doc.node(b).unwrap().interactions.is_empty());
+            u.app.run("edit.undo", json!({}));
+        }
     }
 
     #[test]

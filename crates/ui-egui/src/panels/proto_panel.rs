@@ -156,7 +156,7 @@ pub(crate) fn finish_lost_scrub(app: &mut FigApp, ctx: &egui::Context, drawn_thi
     app.session.active = active;
 }
 
-/// Connections (layer, interaction index) selected together on the canvas, when there are several.
+/// Connections (layer, interaction index) selected on the canvas.
 fn picked_id(viewport: egui::ViewportId) -> Id {
     Id::unique("proto_picked").with(viewport)
 }
@@ -180,7 +180,7 @@ pub fn pick(app: &mut FigApp, ctx: &egui::Context, wires: Vec<(NodeId, usize)>) 
     }
     app.session.set_selection(ids);
     open_editor(ctx, wires.first().copied().filter(|_| wires.len() == 1));
-    if wires.len() > 1
+    if !wires.is_empty()
         && let Ok(ds) = app.session.ds()
     {
         let picked = Picked { document: ds.uid, wires, current: ds.doc.clone(), previous: vec![] };
@@ -289,7 +289,7 @@ pub fn delete_selected_interaction(app: &mut FigApp, ctx: &egui::Context) -> boo
     if matches!(&app.ui.picker, Some(crate::colorpicker::PickerTarget::OverlayBackground { document, .. }) if *document == uid) {
         crate::colorpicker::close(app);
     }
-    if !wires.is_empty() {
+    if wires.len() > 1 {
         app.ui.pages_focus = None;
         wires.sort_by_key(|c| std::cmp::Reverse(c.1));
         let steps: Vec<Value> =
@@ -581,7 +581,7 @@ pub fn prototype(app: &mut FigApp, ui: &mut Ui) {
         return;
     }
     let picked = picked(ui.ctx(), ui.ctx().viewport_id(), ds);
-    if !picked.is_empty() {
+    if picked.len() > 1 {
         picked_connections(app, ui, &doc, page, &picked);
         return;
     }
