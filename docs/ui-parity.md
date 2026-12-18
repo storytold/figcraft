@@ -144,6 +144,10 @@ interaction feel only partly compared: the interactions measured so far, case by
 
 ## Keyboard shortcuts
 
+Cmd/Ctrl+C copies the selected layers and the properties of the first selected layer.
+Use Cmd/Ctrl+V to paste the layers, or select a destination and press Alt+Cmd/Ctrl+V to apply
+the copied properties. Alt+Cmd/Ctrl+C copies properties alone.
+
 One keymap (`figcraft_engine::keymap`) drives the menus, the canvas, the shortcuts panel, the
 control channel and MCP `key`. `crates/engine/src/shortcut_parity_tests.rs` holds one row per
 shortcut in the public documentation (the help centre's feature articles: keyboard layouts, text
@@ -253,6 +257,7 @@ This audit records candidates for subsequent fixes; their behaviour is unchanged
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-18 | patch | #3801: Paste properties now works after copying layers with Cmd/Ctrl+C. |
 | 2026-12-14 | patch | #3620: small interface text looked jagged at 100% scale, most of all light text on the dark theme. Each letter was drawn at one of four quarter-pixel offsets, so the same letter's stems were sharp in one place and smeared over two pixel columns in the next. Every glyph now starts on a whole pixel, so a letter looks the same wherever it falls and labels read evenly, in both themes (`theme::visuals`). Test: `theme::tests::a_letter_looks_the_same_wherever_it_falls_on_a_line`. |
 | 2026-12-13 | patch | #3624: a fill or stroke linked to a colour style took two rows in the Design panel, the style's name over the paint's own row with its hex value and opacity, so it read as two colours. The style's name now stands in the paint's row where its hex value was, as a bound colour variable's name does: a chip with the name's last part (the whole name on hover) that opens the style picker, and a Detach style button beside it with the pointer over the field or the keyboard on the chip. The row keeps its swatch, opacity, visibility, export and remove buttons and its copy menu, and each paint of a style with several has its own row; a colour variable picked from a row's chip binds that paint, while a style picked there goes on the whole list. A linked image fill keeps its Crop image button, which crops that row's image, in the place of the Detach style button (the name keeps its room; Detach style is in the row's right-click menu and the style picker). A text whose characters have a fill of their own shows that fill's value, never the layer's style or variable name, with the layer's style on its row above; a shared image fill there keeps its Crop image button and Alt text field. A styled paint with a variable bound as well shows the variable's name, with Detach style in the row's right-click menu. Motion mode keeps the style's row above the paint rows, which show the keyed colours. The swatch and the chips show a focus ring when tabbed to. Tests: `linked_style_row_tests`, `bound_paint_chip_tests`. |
 | 2026-12-11 | patch | #3574: showing or hiding the sidebars (Show/Hide UI, the left sidebar, Minimize) or resizing a panel moved the page on screen: the view kept its centre, so the page slid by half the change or by the left panel's width. The page now stays where it is and the canvas only shows more or less of it; a resized window still keeps the centre. Regression: `panel_width_tests::minimize_ui_hides_the_panels_and_keeps_their_widths`. Numbers unchanged. |
