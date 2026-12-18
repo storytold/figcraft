@@ -440,7 +440,16 @@ fn set_stickers(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"library": marks.library, "pages": pages}))
 }
 
+/// A library publishes from its main file: a branch's edits reach consumers once merged.
+fn main_file_only(s: &Session, cmd: &str) -> Result<()> {
+    if s.ds()?.branch_of.is_some() {
+        return Err(EngineError::Disabled(cmd.into(), "this tab is a branch: merge it into the main file, then publish from there".into()));
+    }
+    Ok(())
+}
+
 fn publish_cmd(s: &mut Session, p: &Value) -> Result<Value> {
+    main_file_only(s, "library.publish")?;
     let doc = s.doc()?;
     let prev = doc.published.clone();
     let (sel, description) = publish_args("library.publish", doc, p, prev.as_ref().map(|l| &l.manifest))?;
@@ -457,6 +466,7 @@ fn unexpected(r: &LibraryReply) -> EngineError {
 
 fn publish_to_server(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "library.publishToServer";
+    main_file_only(s, cmd)?;
     let key = string(p, "key").map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
     let server = string(p, "server").map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
     let (doc, uid) = s.ds().map(|ds| (ds.doc.clone(), ds.uid))?;

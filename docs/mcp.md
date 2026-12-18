@@ -2082,7 +2082,8 @@ build has no file system, so there the commands that read library files return a
   (`variable.update {variable, hiddenFromPublishing: true}`). Components, styles and variables that
   published assets use (a component's bound variables, a variable's alias targets) come along,
   unoffered. Each asset keeps the version it last changed in; publishing with no changes is refused.
-  Save the file (`file.save`) so other files see the new version.
+  To publish branch edits, merge them with `branch.merge`, then run `library.publish` from the main
+  tab. Save the file (`file.save`) so other files see the new version.
 - **Enable**: `library.add {path}` / `library.remove {id}` (id, name or path) / `library.list
   {assets?}` (versions, pending updates, errors; with `assets: true` each library's components,
   styles, variable collections (with their modes) and variables, and what this file can publish). Libraries are read read-only with size limits, and read
@@ -2140,8 +2141,9 @@ A file kept on a `figcraft-server` ([`server.md`](server.md#team-libraries)) can
 other files use through one of its share links. Each call waits for the server (a few seconds at
 most when it can't be reached).
 
-- `library.publishToServer {server?, key?, description?, include?, exclude?}` publishes the active
-  document's library as the next version of the one the server keeps under the file (selection and
+- `library.publishToServer {server?, key?, description?, include?, exclude?}` refuses requests from
+  a branch tab before uploading anything. Merge the edits with `branch.merge`, then publish from
+  the main tab. This publishes the next library version the server keeps under the file (selection and
   per-asset versions as `library.publish`, following the server's version): `server` is an edit
   link of the file, or omit it while the document is in a live session on a server with edit
   access; with the server's address and key (`ws://host:47900/?key=…`, or `key`) the document is
