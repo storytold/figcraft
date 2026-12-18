@@ -826,7 +826,11 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                     .session
                     .doc()
                     .ok()
-                    .and_then(|doc| Some(related_components(doc, shared_main(doc, &ids)?, &crate::component_panel::local_components(app, ui, doc))))
+                    .and_then(|doc| {
+                        let mut related = related_components(doc, shared_main(doc, &ids)?, &crate::component_panel::local_components(app, ui, doc));
+                        related.retain(|(c, _)| can_swap_to(doc, &ids, *c));
+                        Some(related)
+                    })
                     .unwrap_or_default();
                 let swap = i18n::command("instance.swap", "Swap instance");
                 let copy_link = i18n::command("edit.copyLink", "Copy link to selection");
@@ -1021,6 +1025,16 @@ fn shared_main(doc: &figcraft_doc::Document, ids: &[figcraft_doc::NodeId]) -> Op
     };
     let main = ids.first().and_then(main_of)?;
     (doc.contains(main) && ids.iter().all(|i| main_of(i) == Some(main))).then_some(main)
+}
+
+/// Whether `instance.swap` can make every instance of `ids` show `c`: it resolves a set to its
+/// default variant, and refuses a main that would come to contain itself.
+fn can_swap_to(doc: &figcraft_doc::Document, ids: &[figcraft_doc::NodeId], c: figcraft_doc::NodeId) -> bool {
+    let main = match doc.node(c).map(|n| &n.kind) {
+        Some(figcraft_doc::NodeKind::ComponentSet { .. }) => figcraft_engine::components::default_variant(doc, c),
+        _ => Some(c),
+    };
+    main.is_some_and(|m| ids.iter().all(|i| !figcraft_engine::components::would_contain_itself(doc, m, *i)))
 }
 
 /// The components of `comps` related to `main`, not `main` itself: those in the same nearest

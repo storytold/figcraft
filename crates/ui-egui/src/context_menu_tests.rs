@@ -190,6 +190,30 @@ fn an_instances_context_menu_swaps_to_a_component_in_its_mains_frame() {
 }
 
 #[test]
+fn an_instances_context_menu_leaves_out_mains_that_would_contain_themselves() {
+    let mut s = Session::new();
+    let icons = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 200, "height": 60, "name": "Icons"})).unwrap());
+    let arrow = component(&mut s, "Arrow", 10, 10, Some(icons));
+    let badge = component(&mut s, "Badge", 50, 10, Some(icons));
+    let check = component(&mut s, "Check", 90, 10, Some(icons));
+    // Badge shows an Arrow: swapping that Arrow to Badge would put Badge inside itself.
+    let nested = id(&s.execute("instance.create", &json!({"component": arrow, "x": 0, "y": 0, "parent": badge})).unwrap());
+    let mut u = Ui::new(s);
+    u.frame(vec![]);
+    let rows = swap_rows(&mut u, nested);
+    let row = |name: &str| rows.iter().find(|r| r.0 == name).map(|r| r.1);
+    assert!(row("Badge").is_none(), "the main holding the instance isn't offered");
+    let steps = u.app.session.ds().unwrap().history.undo.len();
+    crate::component_swap_default_tests::click(&mut u, row("Check").expect("another icon in the frame is offered"));
+    let main = match u.app.session.doc().unwrap().node(nested).unwrap().kind {
+        figcraft_doc::NodeKind::Instance { component, .. } => Some(component),
+        _ => None,
+    };
+    assert_eq!(main, Some(check), "the instance swaps to it");
+    assert_eq!(u.app.session.ds().unwrap().history.undo.len(), steps + 1, "in one undo step");
+}
+
+#[test]
 fn an_instances_context_menu_relates_components_by_name_path() {
     let mut s = Session::new();
     // Each name segment is trimmed, as the Assets panel files them.
