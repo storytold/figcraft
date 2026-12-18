@@ -12,6 +12,11 @@ pub fn copy_to_clipboard(s: &mut Session, cmd: &str, ids: &[NodeId]) -> Result<(
         return Err(EngineError::Disabled(cmd.into(), "pages can't be copied; use page.duplicate".into()));
     }
     let (nodes, images, bounds) = copied(&ds.doc, &layers);
+    if cmd == "edit.copy"
+        && let Some(&first) = layers.first()
+    {
+        store_layer_props(s, first)?;
+    }
     store_clipboard(s, cmd, nodes, images, bounds)
 }
 
@@ -861,10 +866,14 @@ pub(super) fn copy_props_of(doc: &Document, id: NodeId) -> Value {
 
 pub(super) fn copy_props(s: &mut Session, p: &Value) -> Result<Value> {
     let id = targets(s, p).first().copied().ok_or_else(|| bad("edit.copyProperties", "select one layer"))?;
-    let v = copy_props_of(s.doc()?, id);
-    s.clipboard.props = Some(v.clone());
-    s.clipboard.props_source_doc = s.ds()?.uid;
-    Ok(v)
+    store_layer_props(s, id).cloned()
+}
+
+fn store_layer_props(s: &mut Session, id: NodeId) -> Result<&Value> {
+    let ds = s.ds()?;
+    let props = copy_props_of(&ds.doc, id);
+    s.clipboard.props_source_doc = ds.uid;
+    Ok(s.clipboard.props.insert(props))
 }
 
 /// Whether copied property `k` links to a shared style: `fontStyle` and `cornerStyle` are values
