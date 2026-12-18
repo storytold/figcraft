@@ -25,6 +25,8 @@ SPEC.loader.exec_module(PLIST)
 COMMIT = "b" * 40
 VERSION = "0.18.1-nightly.20261124.4567.1.g" + COMMIT[:12]
 ASSET = f"figcraft-{VERSION}-macos-aarch64-nightly.zip"
+# The feed architecture name and the Mach-O architecture `uname -m` and `lipo -archs` report for it.
+CPUS = {"aarch64": "arm64", "x86_64": "x86_64"}
 APP = "FigCraft Nightly.app"
 APP_NOTICES = ("README.md", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "ATTRIBUTION.md")
 OPTIONAL_NOTICES = ("LICENSE", "COPYRIGHT")
@@ -49,9 +51,9 @@ with open(os.environ["SHIM_LOG"], "a") as log:
     log.write(json.dumps([name] + args) + "\n")
 team = os.environ.get("SHIM_TEAM", "")
 if name == "uname":
-    print({"-s": "Darwin", "-m": "arm64"}.get(args[0], "Darwin"))
+    print({"-s": "Darwin", "-m": os.environ.get("SHIM_HOST_CPU", "arm64")}.get(args[0], "Darwin"))
 elif name == "lipo":
-    print("arm64")
+    print(os.environ.get("SHIM_LIPO", "arm64"))
 elif name == "ditto":
     paths = [a for a in args if not a.startswith("-")]
     src, dst = paths
@@ -124,7 +126,9 @@ TOOLS = ("uname", "lipo", "ditto", "plutil", "security", "codesign", "xcrun", "s
 
 
 class Fixture:
-    def __init__(self, test):
+    def __init__(self, test, arch="aarch64"):
+        self.arch = arch
+        self.asset = ASSET.replace("-macos-aarch64-", f"-macos-{arch}-")
         self.directory = tempfile.TemporaryDirectory()
         test.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name).resolve()
@@ -144,8 +148,8 @@ class Fixture:
         self.dist.mkdir()
         self.signed = self.root / "signed"
         self.signed.mkdir()
-        self.input = self.dist / ASSET
-        self.output = self.signed / ASSET
+        self.input = self.dist / self.asset
+        self.output = self.signed / self.asset
         # Every script runs from a directory with modules a Python helper must not import (-I).
         self.cwd = self.root / "cwd"
         self.cwd.mkdir()
@@ -217,20 +221,21 @@ class Fixture:
         # The existing cargo stub fails for every invocation. Only this producer fixture emits a GUI.
         (self.bin / "cargo").write_text(
             '#!/bin/sh\nset -eu\n'
-            'gui="$CARGO_TARGET_DIR/aarch64-apple-darwin/release/figcraft"\n'
+            f'gui="$CARGO_TARGET_DIR/{self.arch}-apple-darwin/release/figcraft"\n'
             'mkdir -p "$(dirname "$gui")"\n'
             "printf \"#!/bin/sh\\necho 'FigCraft %s (nightly-v1)'\\n\" \"$FIGCRAFT_VERSION\" >\"$gui\"\n",
         )
-        result = self.run(checkout / "packaging/macos/nightly.sh", "--arch", "aarch64", **dict.fromkeys(SECRETS),
+        result = self.run(checkout / "packaging/macos/nightly.sh", "--arch", self.arch, **dict.fromkeys(SECRETS),
                           DIST=str(self.dist), CARGO_TARGET_DIR=str(self.root / "target"), CRAFT_FONTS_DIR=str(fonts),
                           FIGCRAFT_BUILD_CHANNEL="nightly-v1", FIGCRAFT_VERSION=version,
                           FIGCRAFT_BUILD_SHA=commit, FIGCRAFT_BUILD_DATE="2026-11-24")
         assert result.returncode == 0, result.stdout
-        return self.dist / ASSET.replace(VERSION, version)
+        return self.dist / self.asset.replace(VERSION, version)
 
     def env(self, **changes):
         env = {"PATH": f"{self.bin}:{os.environ['PATH']}", "HOME": str(self.root), "SHIM_LOG": str(self.log),
-               "SHIM_TEAM": TEAM, "SHIM_IDENTITY": IDENTITY, "RUNNER_TEMP": str(self.temp), **SECRETS}
+               "SHIM_TEAM": TEAM, "SHIM_IDENTITY": IDENTITY, "RUNNER_TEMP": str(self.temp),
+               "SHIM_HOST_CPU": CPUS[self.arch], "SHIM_LIPO": CPUS[self.arch], **SECRETS}
         env.update(changes)
         return {key: value for key, value in env.items() if value is not None}
 
@@ -241,7 +246,7 @@ class Fixture:
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180)
 
     def sign(self, **env):
-        return self.run("nightly-sign.sh", "--arch", "aarch64", "--input", self.input, "--output", self.output, **env)
+        return self.run("nightly-sign.sh", "--arch", self.arch, "--input", self.input, "--output", self.output, **env)
 
     def calls(self):
         if not self.log.exists():
@@ -264,6 +269,7 @@ DETAILS = (f"Identifier=ai.storyteller.figcraft.nightly\nCodeDirectory v=20500 s
 class Checks(unittest.TestCase):
     def test_the_version_comes_only_from_a_prepared_nightly_asset_name(self):
         self.assertEqual(lib("mac_nightly_version_from_asset", ASSET), (0, VERSION))
+        self.assertEqual(lib("mac_nightly_version_from_asset", ASSET.replace("aarch64", "x86_64")), (0, VERSION))
         for name in (f"figcraft-0.18.1-macos-aarch64.zip", f"figcraft-{VERSION}-macos-universal-nightly.zip",
                      f"figcraft-{VERSION}-linux-x86_64-nightly.tar.gz", ASSET.replace(".g", ".x"), "../" + ASSET):
             with self.subTest(name=name):
@@ -421,6 +427,28 @@ class Sign(unittest.TestCase):
                 self.assert_refused_untouched(result)
                 self.assertNotIn("ditto", [call[0] for call in self.f.calls()], "refused before unpacking")
 
+    def test_signs_the_intel_archive_and_checks_its_mach_o_architecture(self):
+        intel = Fixture(self, "x86_64")
+        intel.bundle()
+        result = intel.sign()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertTrue(intel.output.is_file())
+        self.assertIn("-macos-x86_64-nightly.zip", intel.output.name)
+
+    def test_refuses_an_archive_for_another_architecture(self):
+        # An Intel name with Apple silicon code, an Apple silicon name with Intel code, and a name
+        # that differs from --arch are all refused before anything is signed.
+        cases = (("x86_64", {"SHIM_LIPO": "arm64"}, None), ("aarch64", {"SHIM_LIPO": "x86_64"}, None),
+                 ("aarch64", {"SHIM_LIPO": "x86_64 arm64"}, None), ("x86_64", {}, "aarch64"))
+        for arch, env, flag in cases:
+            with self.subTest(arch=arch, env=env, flag=flag):
+                f = Fixture(self, arch)
+                f.bundle()
+                result = f.run("nightly-sign.sh", "--arch", flag or arch, "--input", f.input, "--output", f.output, **env)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertFalse(f.output.exists())
+                self.assertNotIn("codesign", [call[0] for call in f.calls()])
+
     def test_a_rejected_notarization_publishes_nothing_and_removes_the_keychain(self):
         result = self.f.sign(SHIM_NOTARY="Invalid")
         self.assert_refused_untouched(result, signed=True)
@@ -472,6 +500,18 @@ class Verify(unittest.TestCase):
         self.assertEqual(self.verify("--expect", "signed", "--team", TEAM).returncode, 0)
         self.assertNotEqual(self.verify("--expect", "signed", "--team", TEAM, SHIM_TEAM="ZZZZZ99999").returncode, 0)
 
+    def test_runs_only_on_a_native_host_of_the_archive_architecture(self):
+        for arch, other in (("aarch64", "x86_64"), ("x86_64", "arm64")):
+            with self.subTest(arch=arch):
+                f = Fixture(self, arch)
+                f.bundle()
+                run = lambda **env: f.run("nightly-verify.sh", "--input", f.input, "--expect", "unsigned",
+                                          **{name: None for name in SECRETS}, **env)
+                result = run()
+                self.assertEqual(result.returncode, 0, result.stdout)
+                self.assertNotEqual(run(SHIM_HOST_CPU=other).returncode, 0, "another host CPU")
+                self.assertNotEqual(run(SHIM_LIPO=other).returncode, 0, "another Mach-O architecture")
+
     def test_refuses_to_run_the_payload_beside_signing_material(self):
         self.f.bundle()
         for name in ("APPLE_PASSWORD", "APPLE_CERTIFICATE", "MACOS_KEYCHAIN"):
@@ -485,9 +525,15 @@ class Verify(unittest.TestCase):
 
 class Build(unittest.TestCase):
     def test_unsigned_archive_has_launcher_layout_and_keeps_all_notices(self):
-        f = Fixture(self)
+        for arch in CPUS:
+            with self.subTest(arch=arch):
+                self.check_unsigned_archive(arch)
+
+    def check_unsigned_archive(self, arch):
+        f = Fixture(self, arch)
         fonts = {"fixture-one": b"generated font notice one", "fixture-two": b"generated font notice two"}
         archive = f.package(fonts)
+        self.assertTrue(archive.name.endswith(f"-macos-{arch}-nightly.zip"), archive.name)
         source = HERE.parents[1]
         resources = f"{APP}/Contents/Resources"
         icon = "figcraft-nightly.icns"
@@ -517,6 +563,16 @@ class Build(unittest.TestCase):
             self.assertTrue(stat.S_ISREG(mode) and mode & stat.S_IXUSR)
         result = f.run("nightly-verify.sh", "--input", archive, "--expect", "unsigned", **dict.fromkeys(SECRETS))
         self.assertEqual(result.returncode, 0, result.stdout)
+
+    def test_compilation_refuses_a_host_of_another_architecture(self):
+        for arch, other in (("aarch64", "x86_64"), ("x86_64", "arm64")):
+            with self.subTest(arch=arch):
+                f = Fixture(self, arch)
+                result = f.run("nightly.sh", "--arch", arch, **dict.fromkeys(SECRETS), SHIM_HOST_CPU=other,
+                               FIGCRAFT_BUILD_CHANNEL="nightly-v1", FIGCRAFT_VERSION=VERSION)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("native Mac", result.stdout)
+                self.assertNotIn("cargo", [call[0] for call in f.calls()])
 
     def test_compilation_refuses_signing_material_before_building(self):
         f = Fixture(self)
