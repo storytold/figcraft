@@ -243,14 +243,50 @@ fn a_replacement_waits_for_the_forward_before_it() {
     }
 }
 
-/// A forward for another port doesn't wait: its mapping isn't the one a late removal names.
+/// A forward waits only for those ahead of it, for its own port: another port's mapping isn't the
+/// one a late removal names, and its own end (it may be stopped before its thread first runs) is
+/// nothing to wait for. What it leaves is for the next one.
 #[test]
-fn a_forward_for_another_port_doesnt_wait() {
+fn a_forward_waits_only_for_those_ahead_of_it_on_its_port() {
     let leaving = Leaving::default();
+    let (first, second) = (leaving.enter(), leaving.enter());
     let (_busy, other) = mpsc::channel::<()>();
-    leaving.add(LOCAL.port() + 1, other);
-    assert!(leaving.take(LOCAL.port()).is_empty());
-    assert_eq!(leaving.take(LOCAL.port() + 1).len(), 1);
+    leaving.add(first, LOCAL.port() + 1, other);
+    assert!(leaving.take(second, LOCAL.port()).is_empty(), "another port");
+    let (_own, done) = mpsc::channel::<()>();
+    leaving.add(second, LOCAL.port(), done);
+    assert!(leaving.take(second, LOCAL.port()).is_empty(), "its own end");
+    assert!(leaving.take(first, LOCAL.port()).is_empty(), "one that came after it");
+    assert_eq!(leaving.take(leaving.enter(), LOCAL.port()).len(), 1);
+}
+
+/// Turned off at once, before the forward's thread first runs: it ends, and the next one's turn
+/// comes (it would wait for ever on a forward that waited for itself).
+#[test]
+fn a_forward_stopped_before_it_runs_still_ends() {
+    for _ in 0..50 {
+        let (r, _home) = router(Home { ip: PUBLIC.into(), ..Home::default() });
+        let leaving: Arc<Leaving> = Arc::default();
+        Forward::with(LOCAL, leaving.clone(), || Err("no router".into()), |_| {}).unwrap().retire();
+        let (tx, rx) = mpsc::channel();
+        let _next = Forward::with(LOCAL, leaving, move || Ok(r), move |r| drop(tx.send(r))).unwrap();
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(10)), Ok(Report::Open { .. })));
+    }
+}
+
+/// Stop sharing while the router answers the first request for a mapping with "taken" or "only
+/// without an end": no other port and no permanent mapping is asked for after that.
+#[test]
+fn stopping_during_the_first_request_asks_for_nothing_more() {
+    for home in [Home { taken: vec![LOCAL.port()], ..Home::default() }, Home { permanent_only: true, ..Home::default() }] {
+        let (r, home) = router(Home { ip: PUBLIC.into(), ..home });
+        let ip = public_ip(&r).unwrap();
+        // Stopped by the time the router has answered once.
+        let asked = home.clone();
+        assert!(Lease::open(r, ip, LOCAL, &|| asked.lock().unwrap().asked > 0).is_err());
+        let home = home.lock().unwrap();
+        assert_eq!((home.asked, home.open.len()), (1, 0));
+    }
 }
 
 /// A router that grants the mapping but no longer has a public address: the renewal fails and
@@ -258,7 +294,7 @@ fn a_forward_for_another_port_doesnt_wait() {
 #[test]
 fn a_renewal_without_a_public_address_confirms_nothing() {
     let (r, home) = router(Home { ip: PUBLIC.into(), ..Home::default() });
-    let mut lease = Lease::open(r.clone(), public_ip(&r).unwrap(), LOCAL).unwrap();
+    let mut lease = Lease::open(r.clone(), public_ip(&r).unwrap(), LOCAL, &|| false).unwrap();
     let confirmed = lease.good;
     home.lock().unwrap().ip = "100.64.0.9".into();
     assert!(lease.renew().is_err());
@@ -332,29 +368,21 @@ fn a_mapping_whose_owner_cant_be_read_is_reported() {
 
 /// Removal names only the outside port, so the router is asked first where the port leads. One
 /// that went to another device since (the lease ran out, the router started again) is left alone.
-/// With no word on where it leads, it is removed only when the router's last answer made it ours.
+/// With no word that can be read on where it leads, nothing is removed on a guess: it is told.
 #[test]
 fn a_port_that_went_to_another_device_isnt_removed() {
     let opened = || {
         let (r, home) = router(Home { ip: PUBLIC.into(), ..Home::default() });
-        (Lease::open(r.clone(), public_ip(&r).unwrap(), LOCAL).unwrap(), home)
+        (Lease::open(r.clone(), public_ip(&r).unwrap(), LOCAL, &|| false).unwrap(), home)
     };
     let (lease, home) = opened();
     home.lock().unwrap().leads_to = Some(("192.168.1.77".into(), "47900".into()));
     assert_eq!(lease.close(), Ok(()));
     assert!(!home.lock().unwrap().open.is_empty(), "the other device keeps its port");
 
-    let unreadable = Some((String::new(), String::new()));
     let (lease, home) = opened();
-    home.lock().unwrap().leads_to = unreadable.clone();
-    assert_eq!(lease.close(), Ok(()));
-    assert!(home.lock().unwrap().open.is_empty(), "ours by the router's last word: removed");
-
-    let (mut lease, home) = opened();
-    home.lock().unwrap().taken.push(LOCAL.port());
-    assert!(lease.renew().is_err());
-    home.lock().unwrap().leads_to = unreadable;
-    assert!(lease.close().is_err(), "it may be anyone's now: told");
+    home.lock().unwrap().leads_to = Some((String::new(), String::new()));
+    assert!(lease.close().is_err(), "it may be anyone's: told");
     assert!(!home.lock().unwrap().open.is_empty(), "and left alone");
 }
 

@@ -8,15 +8,27 @@
 //!   order as off and on within one session.
 //! - A forward takes what it waits for on its own thread, so one whose thread can't be started
 //!   takes nothing and the next still waits.
+//! - Each forward has a place in line ([`Leaving::enter`]) and waits only for those ahead of it:
+//!   never for itself (it may be stopped before its thread first runs), and what a later one
+//!   left is not its to take.
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-/// Forwards that were stopped and may still be with the router: the local port each was for, and
-/// what hears when its thread has finished there.
+/// A stopped forward that may still be with the router.
+struct Left {
+    /// Its place in line.
+    place: u64,
+    /// The local port it was for.
+    port: u16,
+    /// Hears when its thread has finished with the router.
+    done: Receiver<()>,
+}
+
+/// Forwards that were stopped and may still be with the router, and the next place in line.
 #[derive(Default)]
-pub(super) struct Leaving(Mutex<Vec<(u16, Receiver<()>)>>);
+pub(super) struct Leaving(Mutex<(u64, Vec<Left>)>);
 
 impl Leaving {
     /// The one every session this app hosts shares.
@@ -25,20 +37,28 @@ impl Leaving {
         ALL.clone()
     }
 
-    /// A forward for `port` was stopped: `done` hears when it has finished with the router.
-    pub(super) fn add(&self, port: u16, done: Receiver<()>) {
+    /// A new forward's place in line: behind every one made before it.
+    pub(super) fn enter(&self) -> u64 {
         let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        // Those that finished with nobody after them are forgotten here.
-        all.retain(|(_, d)| d.try_recv() == Err(TryRecvError::Empty));
-        all.push((port, done));
+        all.0 += 1;
+        all.0
     }
 
-    /// The stopped forwards for `port`, for the next one to wait for.
-    pub(super) fn take(&self, port: u16) -> Vec<Receiver<()>> {
+    /// The forward at `place`, for `port`, was stopped: `done` hears when it has finished with the
+    /// router.
+    pub(super) fn add(&self, place: u64, port: u16, done: Receiver<()>) {
         let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *all).into_iter().partition(|(p, _)| *p == port);
-        *all = rest;
-        mine.into_iter().map(|(_, done)| done).collect()
+        // Those that finished with nobody after them are forgotten here.
+        all.1.retain(|l| l.done.try_recv() == Err(TryRecvError::Empty));
+        all.1.push(Left { place, port, done });
+    }
+
+    /// The stopped forwards for `port` ahead of `place`, for the one there to wait for.
+    pub(super) fn take(&self, place: u64, port: u16) -> Vec<Receiver<()>> {
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (ahead, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut all.1).into_iter().partition(|l| l.port == port && l.place < place);
+        all.1 = rest;
+        ahead.into_iter().map(|l| l.done).collect()
     }
 }
 

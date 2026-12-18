@@ -58,6 +58,25 @@ pub struct NetLink {
     wake: Waker,
 }
 
+/// Most connections one address may hold to a private session hosted for other machines, and how
+/// many of all connections only sessions may take. A private session can be opened to the internet
+/// (`collab.outside`), where one address could otherwise hold every connection, reopening each as
+/// its hello times out, and keep the people invited out.
+/// shortcut: people behind one shared address (an office) count as one address, so at most this
+/// many of them join from there; raise it, or count per invite, if that turns out to matter.
+const PRIVATE_PER_ADDRESS: usize = 4;
+const PRIVATE_RESERVE: usize = 8;
+
+/// The limits a private session listening on `ip` is hosted with: `base`, with a share per address
+/// where `base` has none. One on this computer only is reached by nobody else, and keeps `base`.
+pub(crate) fn private_limits(base: NetLimits, ip: IpAddr) -> NetLimits {
+    if ip.is_loopback() {
+        return base;
+    }
+    let max_per_address = if base.max_per_address == 0 { PRIVATE_PER_ADDRESS } else { base.max_per_address };
+    NetLimits { max_per_address, reserve_for_sessions: base.reserve_for_sessions.max(PRIVATE_RESERVE), ..base }
+}
+
 impl NetLink {
     /// `wake` is called (from network threads) whenever something arrives for the UI.
     pub fn new(wake: Waker) -> Self {
@@ -205,7 +224,7 @@ impl LiveLink for NetLink {
             comment_token: comment_token.clone(),
             doc,
             name: o.name,
-            limits: self.limits,
+            limits: if o.private { private_limits(self.limits, ip) } else { self.limits },
             core: figcraft_collab::Limits::default(),
             // Reachable from other machines: the token mustn't cross the network in the clear, so
             // the session serves TLS to its own certificate, which its links pin. A session with a

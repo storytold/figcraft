@@ -154,6 +154,9 @@ fn a_port_an_earlier_attempt_left_is_told_unless_the_next_one_took_it_over() {
     let mut s = replaced(opened("81.2.69.160:51234"));
     assert!(kept_said(&s), "the replacement took another port: the old one is left behind");
     assert_eq!(outside(&mut s)["status"], "open");
+    // The replacement is turned off, and the router removes it: the old port is still there.
+    ex(&mut s, "collab.outside", json!({"on": false}));
+    assert_eq!((&outside(&mut s)["status"], &outside(&mut s)["port"]), (&json!("kept"), &json!(47900)));
 
     let mut s = replaced(opened("81.2.69.160:47900"));
     assert!(!kept_said(&s), "the port people come in through isn't to be removed");
