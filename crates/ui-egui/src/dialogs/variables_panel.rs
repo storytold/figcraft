@@ -1377,19 +1377,7 @@ fn table(app: &mut FigApp, ui: &mut Ui, view: &View, st: &mut Editor) {
         if view.editable() { ui.painter().layout_no_wrap(tr("+ Create variable").to_string(), regular(11.0), t.text).size().x + 24.0 } else { 0.0 };
     let (field_w, top_create) = header_widths(sr.width(), create_w);
     let field = Rect::from_min_size(pos2(sr.min.x + 16.0, sr.center().y - 12.0), vec2(field_w, 24.0));
-    ui.painter().rect_filled(field, CornerRadius::same(5), t.field);
-    icons::paint(ui.painter(), Rect::from_center_size(pos2(field.min.x + 13.0, field.center().y), vec2(12.0, 12.0)), Icon::Search, t.icon_secondary);
-    let mut child = ui.new_child(
-        UiBuilder::new().max_rect(Rect::from_min_max(pos2(field.min.x + 24.0, field.min.y + 4.0), pos2(field.max.x - 4.0, field.max.y - 4.0))),
-    );
-    let r = child.add(
-        egui::TextEdit::singleline(&mut st.query)
-            .frame(egui::Frame::NONE)
-            .hint_text(tr("Search"))
-            .font(regular(11.0))
-            .align(egui::Align2::LEFT_CENTER),
-    );
-    crate::widgets::select_all_on_focus(ui, &r, &st.query);
+    widgets::search_box(ui, field, Id::unique("variables_search"), &mut st.query, tr("Search"));
     let menu = Rect::from_min_size(pos2(field.max.x + 8.0, field.min.y), vec2(120.0, field.height()));
     sort_menu(&mut ui.new_child(UiBuilder::new().max_rect(menu)), coll, st);
     let note = Rect::from_min_max(pos2(menu.max.x + 16.0, sr.min.y + 8.0), pos2(sr.max.x - 16.0, sr.max.y - 8.0));
