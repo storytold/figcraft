@@ -1,0 +1,66 @@
+# Dependency policy for `cargo deny check` (licences, advisories, bans, sources).
+# Run from the repository root: `cargo deny check`. The plug-in workspace (`plugins/`) has its
+# own lockfile and is not covered here.
+
+[graph]
+all-features = true
+
+[advisories]
+# RustSec advisories: vulnerabilities and yanked crates fail the check. Unmaintained and unsound
+# notices are reported for workspace dependencies only. An advisory accepted on purpose goes in
+# `ignore` with the reason, e.g. { id = "RUSTSEC-0000-0000", reason = "..." }.
+yanked = "deny"
+unmaintained = "workspace"
+unsound = "workspace"
+ignore = []
+
+[licenses]
+# Permissive licences compatible with shipping FigCraft under MIT OR Apache-2.0.
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "BSL-1.0",
+]
+confidence-threshold = 0.9
+
+# Licences outside the allowlist, accepted for one crate each.
+exceptions = [
+    # File-level copyleft: the crates are used unmodified from crates.io.
+    { allow = ["MPL-2.0"], crate = "imbl" },
+    { allow = ["MPL-2.0"], crate = "imbl-sized-chunks" },
+    { allow = ["MPL-2.0"], crate = "option-ext" },
+    # Bundled fonts of the default UI typeface.
+    { allow = ["OFL-1.1", "Ubuntu-font-1.0"], crate = "epaint_default_fonts" },
+    # Independent JPEG Group licence on the encoder's DCT code.
+    { allow = ["IJG"], crate = "jpeg-encoder" },
+    # Mozilla's root certificate data.
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-root-certs" },
+]
+
+[licenses.private]
+# Workspace crates are licensed through `[workspace.package]`; unpublished ones are not checked.
+ignore = true
+
+[bans]
+# Several versions of a crate are common in a tree this size; report them without failing.
+multiple-versions = "warn"
+# Workspace crates depend on each other by path and on craft-libs by pinned git rev, with no
+# version requirement; the lockfile and `[sources]` pin those instead.
+wildcards = "allow"
+
+[sources]
+# crates.io, plus git dependencies from the storytold organisation only.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+
+[sources.allow-org]
+github = ["storytold"]
