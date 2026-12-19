@@ -30,6 +30,12 @@ pub(super) fn store_clipboard(
 ) -> Result<()> {
     let ds = s.ds()?;
     let (source, source_path, uid) = (ds.doc.clone(), ds.path.clone(), ds.uid);
+    s.clipboard.moved_components = if cmd == "edit.cut" {
+        nodes.iter().flat_map(|(_, sub)| sub).filter_map(|n| crate::library::cut_origin(&source, n.id)).collect()
+    } else {
+        Vec::new()
+    };
+    s.clipboard.undone_cut = None;
     s.clipboard.source = Some(source);
     s.clipboard.source_path = source_path;
     s.clipboard.source_doc = uid;
@@ -265,6 +271,8 @@ pub(super) fn paste_design_layers(s: &mut Session, p: &Value) -> Result<Value> {
         source: Some(doc),
         source_path: None,
         copied_components: BTreeSet::new(),
+        moved_components: Vec::new(),
+        undone_cut: None,
         layers_generation,
     };
     let mut out = paste(s, p)?;
@@ -457,6 +465,9 @@ fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_vari
         if clip.source_doc == 0 {
             crate::library::link_waiting_design_instances(doc);
         }
+    }
+    if clip.undone_cut.is_none() {
+        crate::library::record_moved(doc, &clip.moved_components, &all);
     }
     drop_dangling_bindings(doc, all.values().copied());
     crate::library::count_inserted(doc, &out);

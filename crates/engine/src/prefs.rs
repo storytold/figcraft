@@ -424,6 +424,10 @@ pub struct Clipboard {
     pub source_doc: u64,
     /// Copied component/set roots, excluding cuts and originals discarded by undo (ids are reused).
     pub copied_components: std::collections::BTreeSet<NodeId>,
+    /// Published identities of mains on the clipboard from the current cut.
+    pub moved_components: Vec<figcraft_doc::MovedComponent>,
+    /// While the cut is undone, only redoing that history step can reactivate its origins.
+    pub(crate) undone_cut: Option<Arc<crate::Footprint>>,
     /// Monotonic generation of the copied layers (contents, images, bounds and source). A UI
     /// clipboard mirror records it, so a later programmatic copy that never touched the system
     /// clipboard is not mistaken for the user's own copy just because the text still matches.

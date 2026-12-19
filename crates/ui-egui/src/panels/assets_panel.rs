@@ -622,7 +622,8 @@ pub(super) fn hint(ui: &mut Ui, text: &str) {
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width();
     let galley = ui.painter().layout(text.to_string(), regular(11.0), t.text_secondary, (w - PAD * 2.0).max(40.0));
-    let (r, _) = ui.allocate_exact_size(vec2(w, galley.size().y + 12.0), Sense::hover());
+    let (r, resp) = ui.allocate_exact_size(vec2(w, galley.size().y + 12.0), Sense::hover());
+    crate::a11y::label(&resp, text);
     // Mirrored, the text ends `PAD` in from the right edge, where its lines start.
     let x = if rtl(ui) { r.max.x - PAD - galley.size().x } else { r.min.x + PAD };
     ui.painter().galley(pos2(x, r.min.y + 2.0), galley, t.text_secondary);
@@ -1165,7 +1166,11 @@ fn publish_form(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
         crate::widgets::sublabels(ui, heading, None);
         for n in rows {
             let c = n.id;
-            if check(ui, format!("{prefix}{}", c.0), def.components.contains(&c), &n.name) {
+            let checked = check(ui, format!("{prefix}{}", c.0), def.components.contains(&c), &n.name);
+            if let Some(m) = doc.libraries.moved_from(c) {
+                hint(ui, &trf("Moved from {component} in {library}", &[("component", &m.name), ("library", &m.library_name)]));
+            }
+            if checked {
                 include.push(json!(c.0));
             } else {
                 exclude.push(json!(c.0));
@@ -1917,6 +1922,34 @@ mod tests {
         check(&u.app.session, a);
         u.app.session.undo().unwrap();
         check(&u.app.session, icon_main);
+    }
+
+    #[test]
+    fn publish_review_wraps_the_complete_origin_inside_the_assets_panel() {
+        let library = "Product Design System for Customer Applications";
+        let name = "Navigation / Primary Button with Leading Icon";
+        let mut s = Session::new();
+        ok(&mut s, "file.new", json!({"name": library}));
+        let main = component(&mut s, name, "");
+        ok(&mut s, "library.publish", json!({}));
+        ok(&mut s, "edit.cut", json!({"ids": [main]}));
+        ok(&mut s, "file.new", json!({"name": "Destination"}));
+        ok(&mut s, "edit.paste", json!({}));
+        let mut u = Ui::new(s);
+        u.app.ui.left_tab = crate::LeftTab::Assets;
+        u.app.ui.libraries = true;
+        let shapes = flat(&u.frame_output(vec![]).shapes);
+        let origin = format!("Moved from {name} in {library}");
+        let label = shapes
+            .iter()
+            .find_map(|s| match s {
+                egui::Shape::Text(t) if t.galley.text() == origin => Some(t),
+                _ => None,
+            })
+            .expect("the complete source component and library names");
+        assert!(label.galley.rows.len() > 1 && !label.galley.elided);
+        let right = u.app.canvas.rect.left();
+        assert!(label.pos.x >= right - crate::PANEL_DEFAULT && label.pos.x + label.galley.size().x <= right);
     }
 
     #[test]
