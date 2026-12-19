@@ -156,6 +156,9 @@ pub(super) enum Carry {
 
 /// Copy the overridden property groups of `from` onto `to`.
 pub(super) fn carry_overrides(from: &Node, to: &mut Node, what: Carry) {
+    if what != Carry::Geometry {
+        to.overrides = from.overrides.iter().filter(|g| !g.starts_with(REGION_FILL)).cloned().collect();
+    }
     for g in &from.overrides {
         let geo = matches!(g.as_str(), "size" | "position");
         match what {
@@ -164,11 +167,29 @@ pub(super) fn carry_overrides(from: &Node, to: &mut Node, what: Carry) {
             Carry::Geometry if !geo => continue,
             _ => {}
         }
-        copy_group(from, to, g);
+        if let Some(index) = g.strip_prefix(REGION_FILL) {
+            if let Some(i) = copy_region_fill(from, to, index) {
+                to.overrides.insert(format!("{REGION_FILL}{i}"));
+            }
+        } else {
+            copy_group(from, to, g);
+        }
     }
-    if what != Carry::Geometry {
-        to.overrides = from.overrides.clone();
-    }
+}
+
+/// Region indices shift when the main unfills a face. Carry the override to the region
+/// with the same boundary, returning its new index, or drop it if that face is gone.
+fn copy_region_fill(from: &Node, to: &mut Node, index: &str) -> Option<usize> {
+    let (NodeKind::Vector { network: old }, NodeKind::Vector { network: new }) = (&from.kind, &mut to.kind) else { return None };
+    let index = index.parse::<usize>().ok()?;
+    let source = old.regions.get(index)?;
+    let target = if new.regions.get(index).is_some_and(|r| r.loops == source.loops) {
+        index
+    } else {
+        new.regions.iter().position(|r| r.loops == source.loops)?
+    };
+    new.regions[target].take_fills_of(source);
+    Some(target)
 }
 
 /// An instance switched from variant `was` to `new`: its resizing (sizing and min / max per axis)
@@ -205,12 +226,7 @@ pub(crate) fn copy_group(from: &Node, to: &mut Node, g: &str) {
         }
         // One vector region's paints, link and bindings (`regionFill/<index>`).
         _ if g.starts_with(REGION_FILL) => {
-            if let Some(i) = g.strip_prefix(REGION_FILL).and_then(|i| i.parse::<usize>().ok())
-                && let (NodeKind::Vector { network: a }, NodeKind::Vector { network: b }) = (&from.kind, &mut to.kind)
-                && let (Some(source), Some(target)) = (a.regions.get(i), b.regions.get_mut(i))
-            {
-                target.take_fills_of(source);
-            }
+            copy_region_fill(from, to, &g[REGION_FILL.len()..]);
         }
         "strokes" => {
             to.strokes = from.strokes.clone();
@@ -445,6 +461,13 @@ pub(super) fn sync_instance_from(doc: &mut Document, inst: NodeId, before: Optio
     }
     let kept = slot_content(doc, inst);
     sync_instance_depth(doc, inst, 0, BTreeMap::new(), before);
+    // Rebuilt vectors inherited paints from the main. Resolve their surviving style links
+    // in the instance's modes while leaving detached regions with their carried paints.
+    for id in doc.subtree(inst) {
+        if doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Vector { .. })) {
+            crate::cmd::styles::follow_region_styles(doc, id, None);
+        }
+    }
     restore_slot_content(doc, kept);
     if rescale {
         if let Err(e) = crate::cmd::arrange::scale_node(doc, inst, factor) {

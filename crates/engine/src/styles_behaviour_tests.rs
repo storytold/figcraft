@@ -244,18 +244,22 @@ fn deleting_styles_keeps_an_instance_showing_its_own_modes() {
     run(&mut s, "variable.set", json!({"variable": "surface", "mode": "Dark", "value": "#000000"}));
     let surface = sid(run(&mut s, "style.create", json!({"type": "paint", "name": "Surface", "value": ["#FFFFFF"]})));
     run(&mut s, "style.bind", json!({"style": surface, "field": "fill", "variable": "surface"}));
-    // The main: a rectangle filled with the style and a vector whose region is.
+    run(&mut s, "variable.create", json!({"collection": "Tokens", "name": "accent", "type": "color", "value": "#FFFFFF"}));
+    run(&mut s, "variable.set", json!({"variable": "accent", "mode": "Dark", "value": "#FF00FF"}));
+    let accent = sid(run(&mut s, "style.create", json!({"type": "paint", "name": "Accent", "value": ["#FFFFFF"]})));
+    run(&mut s, "style.bind", json!({"style": accent, "field": "fill", "variable": "accent"}));
     let shape = rect(&mut s, 0.0);
-    let vector = id(run(&mut s, "vector.create", json!({"points": [[0, 60], [30, 60], [30, 90]], "closed": true})));
+    run(&mut s, "style.apply", json!({"ids": [shape], "style": surface}));
+    let vector = id(run(&mut s, "vector.create", json!({"path": "M0 60h30v30z M40 60h30v30z"})));
     {
         let n = s.doc_mut().unwrap().get_mut(vector).unwrap();
         let NodeKind::Vector { network } = &mut n.kind else { panic!("a vector") };
-        let segments = (0..network.segments.len()).collect();
-        network.regions = vec![Region { loops: vec![segments], fills: Some(vec![Paint::solid(Color::WHITE)]), ..Default::default() }];
-    }
-    run(&mut s, "style.apply", json!({"ids": [shape], "style": surface}));
-    if let NodeKind::Vector { network } = &mut s.doc_mut().unwrap().get_mut(vector).unwrap().kind {
-        network.regions[0].fill_style = Some(surface.clone());
+        network.regions = network
+            .faces()
+            .into_iter()
+            .zip([&surface, &accent])
+            .map(|(face, style)| Region { fill_style: Some(style.clone()), fills: Some(vec![Paint::solid(Color::WHITE)]), ..face.region() })
+            .collect();
     }
     let main = id(run(&mut s, "component.create", json!({"ids": [shape, vector]})));
     // The instance goes into a frame already in the dark mode: no mode switch edits it.
@@ -279,19 +283,25 @@ fn deleting_styles_keeps_an_instance_showing_its_own_modes() {
     // The main vector's own fill is apart from its region's: editing it leaves the dark region be.
     run(&mut s, "node.set", json!({"id": vector, "props": {"fills": ["#FF0000"]}}));
     assert_eq!(region_hex(&s, inst_vector), before.3, "a layer-wide fill edit keeps the region's colour");
+    let surviving = regions(&s, inst_vector)[1].clone();
+    assert_eq!(surviving.fill_style.as_ref(), Some(&accent));
+    assert_ne!(surviving.fills, regions(&s, vector)[1].fills);
     run(&mut s, "style.delete", json!({"styles": [surface, other]}));
-    assert!(s.doc().unwrap().styles.is_empty());
+    assert_eq!(regions(&s, inst_vector)[1], surviving, "the surviving link still shows its Dark paint");
+    assert_eq!(s.doc().unwrap().styles.len(), 1);
     assert_eq!(shown(&s), before, "every layer and region looks the same");
     assert!([shape, inst_shape, other_layer].iter().all(|n| link(&s, *n, "paint").is_none()), "the layers lost their links");
-    assert!([vector, inst_vector].iter().all(|n| region_style(&s, *n).is_none()), "the regions lost theirs");
+    assert!([vector, inst_vector].iter().all(|n| regions(&s, *n)[0].fill_style.is_none()), "the regions lost theirs");
+    unfill_first_face_keeps_the_other(&mut s, vector, inst_vector, &surviving);
     s.undo().unwrap();
-    assert_eq!(s.doc().unwrap().styles.len(), 2);
+    s.undo().unwrap();
+    assert_eq!(s.doc().unwrap().styles.len(), 3);
     assert_eq!(shown(&s), before, "undo restores the links in each layer's mode");
     for (n, st) in [(shape, &surface), (inst_shape, &surface), (other_layer, &other)] {
         assert_eq!(link(&s, n, "paint").as_deref(), Some(st.as_str()), "{n:?}: link back");
     }
     for n in [vector, inst_vector] {
-        assert_eq!(region_style(&s, n).as_deref(), Some(surface.as_str()), "{n:?}: region link back");
+        assert_eq!(regions(&s, n)[0].fill_style.as_deref(), Some(surface.as_str()), "{n:?}: region link back");
     }
     // An instance vector with a fill of its own still takes the main's region edits.
     run(&mut s, "node.set", json!({"id": inst_vector, "props": {"fills": ["#00FF00"]}}));
@@ -301,20 +311,25 @@ fn deleting_styles_keeps_an_instance_showing_its_own_modes() {
     assert_eq!(hex(&s, inst_vector), ["00FF00"], "the instance keeps its layer fill");
 }
 
-/// The colour of a vector's first region.
-fn region_hex(s: &Session, n: NodeId) -> String {
-    match &node(s, n).kind {
-        NodeKind::Vector { network } => network.regions[0].fills.iter().flatten().filter_map(|p| p.solid_color()).map(|c| c.to_hex()).collect(),
-        k => panic!("not a vector: {k:?}"),
-    }
+/// Unfilling the main's first face (whose detached paint the instance kept) drops that override
+/// and leaves the instance's other face with its own paint and link.
+fn unfill_first_face_keeps_the_other(s: &mut Session, vector: NodeId, inst_vector: NodeId, surviving: &Region) {
+    run(s, "vector.edit.begin", json!({"id": vector}));
+    let result = run(s, "vector.edit.paint", json!({"x": 20, "y": 65}));
+    assert_eq!(result["filled"], false);
+    let [remaining] = regions(s, inst_vector) else { panic!("one face should remain") };
+    assert_eq!(remaining.loops, surviving.loops);
+    assert_eq!(remaining.fill_style, surviving.fill_style);
+    assert_eq!(remaining.fills, surviving.fills, "unfilling the detached face keeps the other face's paint");
+    assert!(!node(s, inst_vector).overrides.iter().any(|g| g.starts_with(crate::components::REGION_FILL)));
 }
 
-/// The style a vector's first region follows.
-fn region_style(s: &Session, n: NodeId) -> Option<String> {
-    match &node(s, n).kind {
-        NodeKind::Vector { network } => network.regions[0].fill_style.clone(),
-        _ => None,
-    }
+fn regions(s: &Session, id: NodeId) -> &[Region] {
+    &crate::vectoredit::network(s.doc().unwrap(), id).expect("a vector").regions
+}
+
+fn region_hex(s: &Session, id: NodeId) -> String {
+    regions(s, id)[0].fills.iter().flatten().filter_map(|p| p.solid_color()).map(|c| c.to_hex()).collect()
 }
 
 #[test]
