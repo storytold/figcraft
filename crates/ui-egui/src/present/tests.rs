@@ -1199,6 +1199,7 @@ fn preview_pane_follow_selects_and_shows_the_screen_reached() {
     u.run("node.set", json!({"id": b, "props": {"x": 9000, "y": 7000}}));
     u.run("proto.interaction.add", json!({"id": a, "trigger": {"type": "onClick"}, "action": {"type": "navigate", "dest": b}}));
     u.run("proto.preview", json!({}));
+    u.frames(3, Vec::new);
     // B on screen: inside the canvas and clear of the floating pane.
     let shown_beside_pane = |u: &Ui| {
         let ds = u.app.session.ds().unwrap();
