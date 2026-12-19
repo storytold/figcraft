@@ -36,6 +36,12 @@ offers a few example requests, or the connection choices when nothing is connect
   selected show above it (text: rewrite, translate, type hierarchy; a component: states, a check,
   a description; frames: spacing, auto layout, variations; instances and other layers their own).
   A click sends one.
+- **Tone dial.** With text selected, two sliders under the suggestions set the tone of a rewrite:
+  Formal to Casual and Concise to Expanded, each in five steps. Tab reaches them and the arrow keys
+  move each along its axis (Home and End go to either end). The line below names the tone, read
+  out as it changes. **Rewrite in this tone** sends the request: the agent edits the selected text
+  layers in place, as one version whatever the Versions setting says. The answer's Undo takes the
+  rewrite back. With no model connected, the dial says so and offers **Connect a model…** instead.
 - **Design system.** A request carries the file's styles (`style.list`), variables
   (`variable.list`) and components (names and ids; a variant set once), with an instruction to
   build with them (`{$var}`, `fillStyle`, `textStyle`, `effectStyle`, `instance.create`) and to
@@ -109,6 +115,105 @@ offers a few example requests, or the connection choices when nothing is connect
   with the selection attached and the composer focused) and *Agent quick actions* (tidy up, make a
   component with variants, three variations, a contrast check), which send at once. ⌘⇧M
   (Ctrl+Shift+M) does what *Ask agent…* does.
+- **Rename layers.** *Rename layers* (`object.renameFromContent`) names the selected layers and
+  everything in them after their content, in one step: the canvas's context menu, the Actions
+  palette, and the Agent tab's asks for any selection (*Rename the layers from their content*).
+  From the context menu it renames the layers the menu was opened on: right-clicking one row of
+  the layers panel renames that layer and what it holds, not the rest of the selection.
+  The window asks the connected model on its own, outside the conversation and with no tools, so
+  the composer's draft, attachments and versions setting are untouched: each layer's kind, name,
+  text (its first 160 characters), the component an instance comes from and the layer it is in,
+  150 layers per request, every layer of the selection. Each layer to rename also carries a short
+  summary of what it holds, read from the whole selection (up to 12 entries, each once, nearest
+  first: texts, overrides in instances included, then components, then hand-given names in the
+  room left), so a container is named from its contents even when they fall in another request.
+  What a layer to rename holds beyond its own request and that summary (text, components or
+  hand-given names, in any later part of 150 layers, whether that part renames layers or not) is
+  first summed up by the model: one phrase per layer and part (up to 200 characters), about that
+  layer's own contents only, quoting the telling text; text counts as covered only when the
+  summary quotes all of it (an entry cut to 60 characters doesn't). Layers that hold the same
+  layers of a part share one phrase, and one request asks for at most 20 phrases about at most
+  600 layer ids. The layer carries those phrases, so an
+  override deep in a long list still reaches the request naming its frame, and a nested frame is
+  not described by its sibling's text. Every request is sized for the connected model: what it
+  sends and the answer it asks for fit the model's context window and answer length (an
+  estimate on the safe side), so a small model gets more, smaller requests. The limits are the
+  ones the Agent tab sizes its requests by: what the model's endpoint reports (asked once per
+  rename), else the connection's own; a request asks for an answer no longer than that. An
+  endpoint that reports no answer length isn't sent one and may stop answers at a shorter
+  limit of its own: when it cuts a naming or summing-up request short, that request alone is
+  asked again in two halves (half its names, or half its phrases), down to one name or one
+  phrase about one layer, and everything already answered is kept. A request takes as many layers as fit; a frame whose
+  text follows it is planned together with that text where they fit, so it needs no phrase about
+  it. A naming request
+  writes each phrase once, however many of its layers carry it, and keeps room for one phrase
+  per layer that may get some (one holding something that neither the request itself lists nor
+  its summary quotes in full); when a request's phrases take more, the model first joins a
+  layer's phrases into one (each phrase is kept short enough, quoting included, that two
+  always fit such a request). When the model cuts its answer to such a join short, the window
+  joins those phrases itself instead: the start of each, in order, cut to the room of one phrase,
+  so later phrases may be left out. The rename then goes on to the names. A model whose window can't take even one layer is refused before
+  anything is sent; one with room for names but not for phrases is refused only when the
+  selection needs phrases. A file shown at an earlier version, or one
+  that can't be edited in a live session, is refused before the model is asked. Only a model
+  connected with an API key is asked: a command-line agent (Claude Code, Codex, OpenCode) runs
+  with the tools, hooks and MCP servers of its own setup, so with one connected the command is
+  refused and says why, before anything is sent. An answer that isn't the JSON asked for, leaves
+  out a layer of its request or gives one back the default name it has is asked for once more; if
+  that one falls short too, nothing is renamed and the window says so. It keeps only names for the
+  layers it asked about and applies them with the same command (`names`), as one undo step of its
+  own, and each to its own layer only, even while matching layers of all variants are edited
+  together, and with the instances that follow a renamed component in the same step, so Undo
+  from an instance's page takes it back. Names that arrive during a drag or resize wait for it to
+  end; names that arrive after switching to Inspect are dropped, and so is a name for a layer that
+  was removed meanwhile, even if a new layer took its id (the other selected layers are still
+  renamed). The command checks them again against the selection and
+  the rule, skips a name a layer already has (it stays a default name), and refuses them, leaving
+  undo and redo as they were, while an earlier version is shown. A selection of more than 5,000
+  layers, or more than 1,000 to rename, is refused before anything is sent. **Only default names change**: a name
+  the app gave ("Frame 12", "Rectangle 3", "Text", "Union") is replaced. A name given by hand
+  (Rename, Batch rename, `node.set {name}`; marked on the layer, so a typed "Frame 12" is kept too),
+  a text layer named after its own first line, an instance named after its component and a
+  library's read-only copy stay. An instance's contents follow its component and are never
+  renamed, but they are sent as context: their text, overrides included, says what the instance is
+  for. Files from before the mark have
+  none: there a default-looking name is renamed. A selection with no default name is refused.
+  With no model connected the command is refused and says so, whatever is selected (a notice in the
+  window; the error in CLI and MCP results); while a rename is waiting for the model it says that
+  instead. A call that names a file behind the tab in front (`document`) is refused too, before the
+  model is asked: the names would come back to the file in front. Without a model, `list: true` returns the same description and `names` applies names an
+  MCP client chose, to the layers of `ids` (or the selection) only.
+- **Generate vector.** *Generate vector* (`vector.generate {prompt, size?, stroke?}`) draws a
+  description, such as "a settings gear", as an icon of editable vector layers. Type the
+  description in the Agent tab's composer and choose **Make an editable icon** above it (the
+  description is drawn, not sent to the agent), or pick the empty conversation's *Draw a settings
+  gear icon with rounded strokes*. From the Actions palette it opens the Agent tab for the
+  description (the browser version has no Agent tab and doesn't list it). The window asks the connected model on its own, outside the conversation and with
+  no tools, for SVG drawn with strokes on a 24-unit grid, and imports the answer with FigCraft's
+  own SVG importer: a frame of vector layers named after the description, whose strokes stay
+  strokes, with their weight, caps and joins, not outlined. The frame is what gets selected: to
+  edit points, select a shape inside it (double-click into the frame, or pick it in the layers
+  panel) and press Enter for vector edit mode. It is sized so its longer side is `size` (24 px by default; strokes scale with it,
+  or are all `stroke` px wide when that is given), placed in the middle of the one selected frame
+  (put inside it), else in the middle of the view, selected, and recorded as one undo step. The
+  drawing must contain at least one editable stroke when you specify `stroke`. If the drawing
+  has none, the command asks you to try again. Filled details can appear alongside strokes. The
+  place, page included, is taken when the command runs: selecting another frame or going to
+  another page while the model draws doesn't move it (it is selected only when it lands on the
+  page shown), and a frame deleted meanwhile leaves the drawing in the middle of that frame's
+  page's view (as that page was last left). The importer's limits apply: markup it can't read (an
+  answer cut off before `</svg>` included) is refused with its reason, and so is a drawing with no
+  shapes, or with text or images, which have no points to edit; nothing changes then. An answer
+  the model was cut off in at its length limit is never placed: the window says so, with what the
+  importer says of the SVG it began. When the importer had to leave parts out (past its depth or
+  layer limits, or something it can't represent), the notice after placing says what. The description stays in the
+  composer until the drawing is placed, so after a failure it is there to try again. With no model connected, or only a
+  command-line agent, the command is refused and says why before anything is sent; one drawing is
+  made at a time, and a file shown at an earlier version, one that can't be edited in a live
+  session, or one behind the tab in front is refused too. A drawing that arrives during a drag
+  waits for it to end; one that arrives in Inspect or after another file came to the front is
+  dropped. With `svg` (markup of an MCP client's own) no model is asked, and `parent`, `x` and
+  `y` choose the frame and the point the middle goes to.
 - **Images.** The composer's **+** pastes an image from the clipboard or attaches a render of the
   selection (`file.export` PNG); ⌘V in the composer attaches a clipboard image; an image dropped
   on the Agent tab is attached instead of placed on the canvas. Images are scaled to 1568 px at
@@ -118,7 +223,12 @@ offers a few example requests, or the connection choices when nothing is connect
   under `agent-chats/cli/attachments/`.
 - **Messages.** *Copy* under an answer, *Edit* under the last request (it goes back in the box),
   *Try again* on a failed turn. A request typed while the agent works is queued above the composer
-  (removable) and sent when the turn ends; a failed turn holds the queue.
+  (removable) and sent when the turn ends; a failed turn holds the queue. A request queued in
+  Developer Mode is sent read-only, even if the window is back in Design by then, and so is *Try
+  again* on a request that was sent in Developer Mode. Each error's *Try again* sends the request
+  that failed there, and the conversation keeps which requests were sent in Developer Mode, so a
+  chat opened again later retries them read-only too (the saved history keeps that mark with its
+  request).
 - **History.** The clock in the header lists this file's chats; *New chat* keeps the last one there.
   Each chat is `<slug>[-<time>].ui.json` / `.context.json`, and `<slug>.current` names the one
   shown. *Delete this chat* removes its files.
@@ -298,6 +408,59 @@ Auto, a confined app (`--automation-read-root`) confines the agent's writes.
 Every command runs with `agent: "FigCraft Agent"`, so the app shows the agent's avatar and outline
 while it works and signs the comments it makes.
 
+## Developer Mode: reading without editing
+
+While the window is in Developer Mode (the Inspect tab, Shift+D), the agent can be asked about the
+design but changes nothing. A request sent then gets a read-only tool set (`figcraft_agent::readonly`)
+and a note in its instructions saying so:
+
+- the reading tools: `inspect_document`, `get_node`, `design_documents`, `design_context`,
+  `component_mappings`, `screenshot` and the skills;
+- `read_command`, which runs only reading commands: code (`inspect.code`, `inspect.componentCode`),
+  properties, the comparisons (`dev.compare` since a frame was marked ready for dev or since a saved
+  version, `version.compare` for the whole file), `version.list`, `inspect.assets`,
+  `inspect.readyForDev`, comments, variables and styles;
+- `offer_export`, which lists the assets in and under layers (the ids it names, else the selection
+  then; export settings, icons as SVG, images as PNG) as a card in the conversation with an
+  **Export** button. The card keeps those layers, not only the assets found, so a refresh finds an
+  asset added under them later. The card shows the first few
+  files, each by the whole name it will be written under with its format and size (one file: the
+  name its save dialog suggests), and a header that opens to list every one.
+  Nothing is written until the person clicks Export; the click writes the files the card stood
+  for when it was shown (each layer, file name and setting), a save dialog for one file, a folder
+  for several. It works only while the file the list came from is in front, also when the dialog
+  closes (switching to another file while it is open writes nothing); a card read back from
+  an earlier session can't be told from another file of the same name, so the agent is asked again.
+  If the files changed since (one added under a listed frame, one gone, a new suffix or format, or
+  a layer undone and made again under the same id), also while the save dialog or folder picker was
+  open, nothing is written: the card shows the list as it is now, to be confirmed again. When none
+  of its assets are left, the card says there is nothing to export and has no Export button.
+
+Asking for a frame's React code shows `inspect.code`'s text whole, in a code block with Copy,
+however much of it the model is sent (a tool result is clipped for the model). Asking what changed
+since a saved version gets the comparison's list: the result of `dev.compare` or `version.compare`
+is shown whole too, as JSON in a block with Copy, while the model sums it up.
+
+Any other tool is refused with a message saying Developer Mode only inspects. That includes one
+the model remembers from earlier in the conversation, and a call made after the person switched to
+Developer Mode during a turn. A turn works in the window whose panel sends it, whichever window
+has focus, and its mode is taken from that window when it is sent and goes with it: a turn sent in Developer Mode stays read-only to its end, even if the
+person switches back to Design meanwhile. A turn sent in Design that continues after the window
+switches to Developer Mode sends its next requests with the reading tools and the mode note.
+FigCraft checks every call the agent makes, whether the
+Agent tab is showing or not, against the mode of the window the turn works in (not the main
+window's), and runs only reads while either holds. Each call is checked again by the window it
+reaches, with that window's own mode, before anything starts, also a call that waited for a later
+frame or one that runs on a worker (a save, a video export): a separate window in Developer Mode
+refuses an edit or a save queued while it was in Design. A command-line agent gets
+the same tool list and refusals from FigCraft's endpoint. Every resumed Codex request states the
+current mode because Codex gets the system prompt only when the conversation starts. Other
+command-line agents receive a reminder when the mode changes. If that turn stops or fails, the
+next request states its mode even if the person has switched back. The program controls its own
+tools, including its shell and file edits. The panel says it is in Developer Mode above the
+composer, offers reading requests on an empty conversation, and leaves out the editing asks and the
+Versions setting. Switching back to Design gives the next request the full tool set again.
+
 ## Self-review
 
 When a turn changed the canvas and **Look at the canvas after each change** is on (Connections ›
@@ -373,7 +536,7 @@ frame that only holds it, pages and library copies are left out.
   **Undo**. Undo walks back every undo step the answer made at once, and is offered only for the
   last answer, made in this run of the app, on the document in front, while nothing else changed
   since (otherwise its hint points to Edit › Undo). After it, **Redo** brings the changes back on
-  the same terms.
+  the same terms. Neither works in Developer Mode.
 
 ## The seams: every line this module adds to upstream files
 

@@ -243,10 +243,22 @@ pub(crate) fn settle_routes(doc: &mut Document, before: &Document, touched: &BTr
             place_route(doc, id, &pts, c.routing);
         }
     }
-    for (label, connector) in labels {
-        if rerouted.contains(&connector) || touched.contains(&connector) || hit(doc, label) {
-            place_label(doc, label, connector);
-        }
+    let todo: Vec<(NodeId, NodeId)> = labels
+        .into_iter()
+        .filter(|&(label, connector)| {
+            // An object moved onto a label, or off (or onto) the middle of its route, slides it
+            // along its elbow, even when the connector itself didn't move.
+            let covered =
+                [doc.world_bounds(label), label_home(doc, label, connector)].into_iter().flatten().any(|b| moved.iter().any(|m| m.overlaps(b)));
+            rerouted.contains(&connector) || touched.contains(&connector) || hit(doc, label) || covered
+        })
+        .collect();
+    // Labels still to place are where they were before the edit: the ones placed after them keep
+    // clear of where the earlier ones went.
+    let mut pending: BTreeSet<NodeId> = todo.iter().map(|(l, _)| *l).collect();
+    for (label, connector) in todo {
+        pending.remove(&label);
+        place_label(doc, label, connector, &pending);
     }
 }
 
@@ -359,13 +371,46 @@ fn carry_free_ends(doc: &Document, before: &Document, touched: &BTreeSet<NodeId>
     moved
 }
 
-/// Label `label` at the middle of connector `connector`; gone with it when it is gone.
-fn place_label(doc: &mut Document, label: NodeId, connector: NodeId) {
-    let Some(mid) = doc.node(connector).and_then(|_| route_mid(doc, connector)) else {
+/// Label `label` at the middle of connector `connector`; gone with it when it is gone. On an elbow
+/// that goes around objects, a label that would cover one, or the label of another connector
+/// joining the same objects (other than those `pending`, still to be placed), slides along the
+/// route to the nearest place clear of them and of the objects it joins.
+fn place_label(doc: &mut Document, label: NodeId, connector: NodeId, pending: &BTreeSet<NodeId>) {
+    let pts = doc.node(connector).and_then(|_| route_page_points(doc, connector)).unwrap_or_default();
+    let total: f64 = pts.windows(2).map(|s| (s[1] - s[0]).hypot()).sum();
+    let Some(mid) = point_along(&pts, total / 2.0) else {
         let _ = doc.remove(label);
         return;
     };
     let Some(n) = doc.node(label) else { return };
+    let (blocks, ends) = match &doc.node(connector).and_then(|c| c.board.as_ref()) {
+        Some(BoardItem::Connector(c)) if c.routing == Routing::Elbow && c.path.is_none() => {
+            let mut b = obstacles(doc, c);
+            b.extend(sibling_labels(doc, label, connector, c, pending));
+            let ends = [c.from.node(), c.to.node()].into_iter().flatten().filter_map(|e| doc.world_bounds(e)).collect();
+            (b, ends)
+        }
+        _ => (Vec::new(), Vec::new()),
+    };
+    let size = (n.width, n.height);
+    let off = |p: Point, rects: &[Rect]| {
+        let r = Rect::from_center_size(p, size);
+        !rects.iter().any(|b| b.intersect(r).area() > 0.0)
+    };
+    const TRIES: usize = 256;
+    let step = total / (2 * TRIES) as f64;
+    // Nothing in the way keeps it at the middle (even over the ends of a short connector); else
+    // the nearest place clear of the ends too.
+    let mid = if off(mid, &blocks) {
+        mid
+    } else {
+        (0..=TRIES)
+            .flat_map(|i| [total / 2.0 - i as f64 * step, total / 2.0 + i as f64 * step])
+            .filter(|d| (0.0..=total).contains(d))
+            .filter_map(|d| point_along(&pts, d))
+            .find(|p| off(*p, &blocks) && off(*p, &ends))
+            .unwrap_or(mid)
+    };
     let pw = n.parent.map_or(Affine::IDENTITY, |p| doc.world_transform(p));
     let local = pw.inverse() * mid;
     let t = Affine::translate((local.x - n.width / 2.0, local.y - n.height / 2.0));
@@ -376,6 +421,35 @@ fn place_label(doc: &mut Document, label: NodeId, connector: NodeId) {
     }
 }
 
+/// Where the labels (other than `label` and those `pending`) of the other connectors joining the
+/// same two objects as connector `id` (`c`) are on the page: a detour can put two such routes on
+/// one run, and their labels on one another.
+fn sibling_labels(doc: &Document, label: NodeId, id: NodeId, c: &Connector, pending: &BTreeSet<NodeId>) -> Vec<Rect> {
+    let pair = |c: &Connector| {
+        let (a, b) = (c.from.node()?, c.to.node()?);
+        Some((a.min(b), a.max(b)))
+    };
+    let Some(mine) = pair(c) else { return Vec::new() };
+    doc.nodes()
+        .filter(|n| n.id != label && !pending.contains(&n.id))
+        .filter_map(|n| match n.board {
+            Some(BoardItem::Label { connector }) if connector != id => Some((n.id, connector)),
+            _ => None,
+        })
+        .filter(|(_, k)| matches!(doc.node(*k).and_then(|k| k.board.as_ref()), Some(BoardItem::Connector(k)) if pair(k) == Some(mine)))
+        .filter_map(|(l, _)| doc.world_bounds(l))
+        .collect()
+}
+
+/// Where connector `connector`'s label `label` sits when nothing is in its way: at the middle of
+/// the route, on the page.
+fn label_home(doc: &Document, label: NodeId, connector: NodeId) -> Option<Rect> {
+    let pts = route_page_points(doc, connector)?;
+    let total: f64 = pts.windows(2).map(|s| (s[1] - s[0]).hypot()).sum();
+    let n = doc.node(label)?;
+    Some(Rect::from_center_size(point_along(&pts, total / 2.0)?, (n.width, n.height)))
+}
+
 /// Connector `id`'s first and last points on the page as it is drawn now.
 pub(super) fn ends_now(doc: &Document, id: NodeId) -> Option<(Point, Point)> {
     let NodeKind::Vector { network } = &doc.node(id)?.kind else { return None };
@@ -383,8 +457,8 @@ pub(super) fn ends_now(doc: &Document, id: NodeId) -> Option<(Point, Point)> {
     Some((w * network.vertices.first()?.point(), w * network.vertices.last()?.point()))
 }
 
-/// The middle of connector `id`'s route by length, on the page.
-fn route_mid(doc: &Document, id: NodeId) -> Option<Point> {
+/// Connector `id`'s route as drawn, flattened to points on the page.
+fn route_page_points(doc: &Document, id: NodeId) -> Option<Vec<Point>> {
     let NodeKind::Vector { network } = &doc.node(id)?.kind else { return None };
     let w = doc.world_transform(id);
     let mut pts: Vec<Point> = Vec::new();
@@ -393,8 +467,11 @@ fn route_mid(doc: &Document, id: NodeId) -> Option<Point> {
             pts.push(w * p);
         }
     });
-    let total: f64 = pts.windows(2).map(|s| (s[1] - s[0]).hypot()).sum();
-    let mut left = total / 2.0;
+    Some(pts)
+}
+
+/// The point `left` (from 0 to its length) along the line through `pts`.
+fn point_along(pts: &[Point], mut left: f64) -> Option<Point> {
     for s in pts.windows(2) {
         let (a, b) = (s[0], s[1]);
         let l = (b - a).hypot();
@@ -403,7 +480,7 @@ fn route_mid(doc: &Document, id: NodeId) -> Option<Point> {
         }
         left -= l;
     }
-    pts.first().copied()
+    pts.last().copied()
 }
 
 /// The path through a route's page points `pts` (see [`route`]): one curve for a curved

@@ -84,6 +84,26 @@ fn an_instance_swap_property_can_not_close_a_loop() {
     ex(&mut s, "instance.setProperties", json!({"ids": [in_card], "properties": {"Icon": star}}));
 }
 
+#[test]
+fn swap_choices_check_carried_properties_across_the_whole_selection() {
+    let mut s = Session::new();
+    let old = component(&mut s, "Old", 0.0);
+    let new = component(&mut s, "New", 200.0);
+    let left = component(&mut s, "Left", 400.0);
+    let right = component(&mut s, "Right", 600.0);
+    // The same-named values become dependencies only on the replacement main.
+    ex(&mut s, "component.addProperty", json!({"id": old, "name": "Icon", "type": "text", "default": right.to_string()}));
+    ex(&mut s, "component.addProperty", json!({"id": new, "name": "Icon", "type": "instanceSwap", "default": old}));
+    let a = instance(&mut s, old, left);
+    let b = instance(&mut s, old, right);
+    ex(&mut s, "instance.setProperties", json!({"ids": [b], "properties": {"Icon": left.to_string()}}));
+    let doc = s.doc().unwrap();
+    assert!(crate::components::swap_cycle_filter(doc, &[a])(new));
+    assert!(crate::components::swap_cycle_filter(doc, &[b])(new));
+    assert!(!crate::components::swap_cycle_filter(doc, &[a, b])(new));
+    refused(&mut s, "instance.swap", json!({"ids": [a, b], "component": new}));
+}
+
 /// A set of two variants, "State=On" holding an instance of "State=Off". Returns (on, off, the Off
 /// instance in On).
 fn nested_variants(s: &mut Session) -> (NodeId, NodeId, NodeId) {

@@ -54,7 +54,7 @@ mod variables;
 #[cfg(test)]
 mod video_tests;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use figcraft_doc::color::{ImageFilterModel, Paint, PaintKind};
@@ -453,6 +453,8 @@ pub(crate) struct Ctx<'a> {
     flows: Vec<(NodeId, String, String)>,
     /// Board connectors and labels, resolved once every layer is imported (their ends name layers).
     pending_boards: Vec<(NodeId, &'a Value)>,
+    /// Folded mind map nodes whose `keptHidden` names layers, resolved with the board items.
+    pending_kept: Vec<(NodeId, &'a Value)>,
     /// Layers with prototype interactions, resolved once every layer is imported.
     protos: Vec<(NodeId, &'a Value)>,
     /// Layers that carry overlay settings (position, background, outside clicks), by REST id.
@@ -499,6 +501,7 @@ impl<'a> Ctx<'a> {
             set_defs: BTreeMap::new(),
             flows: Vec::new(),
             pending_boards: Vec::new(),
+            pending_kept: Vec::new(),
             protos: Vec::new(),
             overlay_meta: BTreeMap::new(),
             var_kinds: BTreeMap::new(),
@@ -861,7 +864,13 @@ impl<'a> Ctx<'a> {
                 text(b, "language").and_then(figcraft_doc::CodeLanguage::from_id).map(|language| figcraft_doc::BoardItem::CodeBlock { language })
             }
             Some("table") if frame => Some(figcraft_doc::BoardItem::Table),
-            Some("mindNode") if frame => Some(figcraft_doc::BoardItem::MindNode { folded: false, kept_hidden: Default::default() }),
+            Some("mindNode") if frame => {
+                let folded = b.get("folded").and_then(Value::as_bool) == Some(true);
+                if folded && !list(b, "keptHidden").is_empty() {
+                    self.pending_kept.push((n.id, b));
+                }
+                Some(figcraft_doc::BoardItem::MindNode { folded, kept_hidden: Default::default() })
+            }
             _ => None,
         };
         match item {
@@ -971,6 +980,14 @@ impl<'a> Ctx<'a> {
         }
         if unresolved > 0 {
             self.warn(format!("{unresolved} stamps weren't stuck to the object under them: the board has too many layers to look through"));
+        }
+        // A folded mind map node's record of the layers under it hidden by hand (`keptHidden`, REST
+        // ids): those it names that came in.
+        for (id, b) in std::mem::take(&mut self.pending_kept) {
+            let kept: BTreeSet<NodeId> = list(b, "keptHidden").iter().filter_map(Value::as_str).filter_map(|r| self.ids.get(r).copied()).collect();
+            if let Some(figcraft_doc::BoardItem::MindNode { kept_hidden, .. }) = self.doc.node_mut(id).and_then(|n| n.board.as_mut()) {
+                *kept_hidden = kept;
+            }
         }
     }
 
@@ -1341,7 +1358,7 @@ impl<'a> Ctx<'a> {
             if self.doc.page_of(id) == Some(page)
                 && let Some(NodeKind::Page { flows, .. }) = self.doc.node_mut(page).map(|n| &mut n.kind)
             {
-                flows.push(Flow { name, start: id, description: String::new() });
+                flows.push(Flow { name, start: id, description: String::new(), formatted: false });
             }
         }
         if self.missing_images > 0 && !fig {
@@ -1533,15 +1550,16 @@ impl<'a> Ctx<'a> {
         let owner = |doc: &Document, id: NodeId| {
             doc.ancestors(id).into_iter().find(|a| doc.node(*a).is_some_and(|n| matches!(n.kind, NodeKind::Component { .. })))
         };
-        let mut uses: BTreeMap<NodeId, BTreeSet<NodeId>> = BTreeMap::new();
+        let mut uses: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
         for (inst, c, _) in &links {
             if let Some(o) = owner(&self.doc, *inst) {
-                uses.entry(o).or_default().insert(*c);
+                uses.entry(o).or_default().push(*c);
             }
         }
+        let groups = cycle_groups(&uses);
         let mut linked = Vec::new();
         for (inst, c, j) in links {
-            if owner(&self.doc, inst).is_some_and(|o| reaches(&uses, c, o)) {
+            if owner(&self.doc, inst).is_some_and(|o| groups.get(&o).is_some_and(|g| groups.get(&c) == Some(g))) {
                 self.warn("instances that would nest a component inside itself were imported as frames");
                 continue;
             }
@@ -1719,19 +1737,79 @@ pub fn short_prop_name(raw: &str) -> &str {
     }
 }
 
-/// Whether component `to` is reachable from component `from` through the instances inside them.
-fn reaches(uses: &BTreeMap<NodeId, BTreeSet<NodeId>>, from: NodeId, to: NodeId) -> bool {
-    let mut seen = BTreeSet::new();
-    let mut stack = vec![from];
-    while let Some(c) = stack.pop() {
-        if c == to {
-            return true;
+/// The strongly connected component of every component that takes part in `uses`, found once in
+/// linear time with hash lookups, so each link check is a constant-time lookup. A link from `o` to `c`
+/// lies on a cycle exactly when both share a component.
+fn cycle_groups(uses: &HashMap<NodeId, Vec<NodeId>>) -> HashMap<NodeId, usize> {
+    struct Walk<'g> {
+        uses: &'g HashMap<NodeId, Vec<NodeId>>,
+        index: HashMap<NodeId, usize>,
+        low: HashMap<NodeId, usize>,
+        on_stack: HashSet<NodeId>,
+        stack: Vec<NodeId>,
+        work: Vec<(NodeId, std::vec::IntoIter<NodeId>)>,
+        group: HashMap<NodeId, usize>,
+        groups: usize,
+    }
+    impl Walk<'_> {
+        fn enter(&mut self, n: NodeId) {
+            let at = self.index.len();
+            self.index.insert(n, at);
+            self.low.insert(n, at);
+            self.stack.push(n);
+            self.on_stack.insert(n);
+            let children: Vec<NodeId> = self.uses.get(&n).into_iter().flatten().copied().collect();
+            self.work.push((n, children.into_iter()));
         }
-        if seen.insert(c) {
-            stack.extend(uses.get(&c).into_iter().flatten().copied());
+        fn run(&mut self, start: NodeId) {
+            self.enter(start);
+            while let Some((n, children)) = self.work.last_mut() {
+                let n = *n;
+                if let Some(m) = children.next() {
+                    if !self.index.contains_key(&m) {
+                        self.enter(m);
+                    } else if self.on_stack.contains(&m) {
+                        let m_index = self.index.get(&m).copied().unwrap_or(0);
+                        let low = self.low.get(&n).copied().unwrap_or(0);
+                        self.low.insert(n, low.min(m_index));
+                    }
+                    continue;
+                }
+                self.work.pop();
+                let low = self.low.get(&n).copied().unwrap_or(0);
+                if self.index.get(&n).copied() == Some(low) {
+                    while let Some(top) = self.stack.pop() {
+                        self.on_stack.remove(&top);
+                        self.group.insert(top, self.groups);
+                        if top == n {
+                            break;
+                        }
+                    }
+                    self.groups += 1;
+                }
+                if let Some((parent, _)) = self.work.last() {
+                    let parent_low = self.low.get(parent).copied().unwrap_or(0);
+                    self.low.insert(*parent, parent_low.min(low));
+                }
+            }
         }
     }
-    false
+    let mut walk = Walk {
+        uses,
+        index: HashMap::new(),
+        low: HashMap::new(),
+        on_stack: HashSet::new(),
+        stack: Vec::new(),
+        work: Vec::new(),
+        group: HashMap::new(),
+        groups: 0,
+    };
+    for n in uses.keys().chain(uses.values().flatten()).copied() {
+        if !walk.index.contains_key(&n) {
+            walk.run(n);
+        }
+    }
+    walk.group
 }
 
 /// The override group of an overridden field name.

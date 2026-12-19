@@ -194,17 +194,7 @@ pub fn end(s: &mut Session) -> Result<()> {
             it.doc = doc;
         }
     }
-    // Editing variants together: the text goes to the matching layers of the other variants, in
-    // the same undo step (cancelling the edit puts the start back, theirs included).
-    let ds = s.ds_mut()?;
-    if ds.view.variant_multi_edit
-        && let Some(start) = ds.interaction.as_ref().map(|it| it.doc.clone())
-    {
-        let typed = ds.doc.clone();
-        let doc = ds.doc_mut();
-        crate::components::mirror_variant_edits(doc, &start, crate::components::VariantEdit { text: Some(te.id), ..Default::default() });
-        crate::normalize(doc, &typed);
-    }
+    mirror_to_variants(s, te.id)?;
     s.commit_interaction()?;
     let ds = s.ds_mut()?;
     if let Some(o) = owner {
@@ -212,6 +202,52 @@ pub fn end(s: &mut Session) -> Result<()> {
     }
     ds.revision += 1;
     Ok(())
+}
+
+/// Editing variants together: the text of `id` goes to the matching layers of the other variants,
+/// in the editing session's undo step (cancelling the edit puts the start back, theirs included).
+fn mirror_to_variants(s: &mut Session, id: NodeId) -> Result<()> {
+    let ds = s.ds_mut()?;
+    if ds.view.variant_multi_edit
+        && let Some(start) = ds.interaction.as_ref().map(|it| it.doc.clone())
+    {
+        let typed = ds.doc.clone();
+        let doc = ds.doc_mut();
+        crate::components::mirror_variant_edits(doc, &start, crate::components::VariantEdit { text: Some(id), ..Default::default() });
+        crate::normalize(doc, &typed);
+    }
+    Ok(())
+}
+
+/// Close the editing session so far as one undo step, as [`end`] does (the text goes to the other
+/// variants when they are edited together), and stay in the text with its caret and selection:
+/// an edit made beside the typing (a selected range's fill opacity) is then a step of its own.
+/// [`resume`] opens the next session. A widget's editable field is left alone, as its value goes
+/// to its plugin only when editing ends: `false` then, and when nothing is being edited.
+pub fn checkpoint(s: &mut Session) -> Result<bool> {
+    let Some(te) = s.ds()?.text_edit.clone() else { return Ok(false) };
+    if is_widget_field(s) {
+        return Ok(false);
+    }
+    mirror_to_variants(s, te.id)?;
+    s.commit_interaction()?;
+    Ok(true)
+}
+
+/// Open the editing session of the text being edited again (one undo step when it ends), after
+/// [`checkpoint`] and an edit of its own; nothing while another edit is open.
+pub fn resume(s: &mut Session) -> Result<()> {
+    if s.ds()?.text_edit.is_some() && s.ds()?.interaction.is_none() {
+        s.begin_interaction("Edit text")?;
+    }
+    Ok(())
+}
+
+/// Whether the text being edited is a widget's editable field, whose value its plugin sets when
+/// editing ends (`widget.setText`).
+pub fn is_widget_field(s: &Session) -> bool {
+    let Some(te) = s.ds().ok().and_then(|d| d.text_edit.as_ref()) else { return false };
+    s.doc().is_ok_and(|d| crate::widgets::field_of(d, te.id).is_some())
 }
 
 fn range(te: &TextEdit) -> (usize, usize) {
@@ -409,6 +445,28 @@ fn insert_model(s: &mut Session, text: &str, ime_commit: bool) -> Result<ImeInse
         te.anchor = te.caret;
     })?;
     Ok(outcome)
+}
+
+/// Type an @mention of `name` in place of the selection, or of the `@query` typed just before the
+/// caret: `@name` as one mention run styled by `look`, then a space (the caret goes after it).
+pub fn insert_mention(s: &mut Session, name: &str, look: impl Fn(&mut figcraft_doc::TextStyle)) -> Result<()> {
+    edit(s, |t, te| {
+        let (mut a, b) = range(te);
+        if a == b
+            && let Some((at, _)) = t.mention_trigger(a)
+        {
+            a = at;
+        }
+        let typed = format!("@{name}");
+        let end = a + typed.chars().count();
+        t.replace_range(a, b, &typed);
+        t.mark_mention(a, end, name, &look);
+        if t.characters.chars().nth(end) != Some(' ') {
+            t.replace_range(end, end, " ");
+        }
+        te.caret = end + 1;
+        te.anchor = te.caret;
+    })
 }
 
 /// The largest number a typed `N. ` can start a numbered list at.
@@ -1150,15 +1208,62 @@ pub fn insert_rich(s: &mut Session, rich: &RichText) -> Result<()> {
             (*from, *to, style)
         })
         .collect();
+    let spans = whole_mentions(&rich.text, spans);
     edit(s, |t, te| {
         let (a, b) = range(te);
         t.replace_range(a, b, &rich.text);
-        for (from, to, style) in &spans {
+        // Mentions go on as runs of their own, after the rest (which may take the whole text as its
+        // base style), each with a key no mention of this text has.
+        let first = t.next_mention_key();
+        let (mentions, rest): (Vec<_>, Vec<_>) = spans.iter().partition(|(_, _, st)| st.mention.is_some());
+        for (from, to, style) in rest {
             t.restyle(a + from, a + to, |x| *x = style.clone());
+        }
+        for (from, to, style) in mentions {
+            let mut style = style.clone();
+            if let Some(m) = style.mention.as_mut() {
+                m.key = first.saturating_add(m.key);
+            }
+            t.restyle_runs(a + from, a + to, |x| *x = style.clone());
         }
         te.caret = a + rich.text.chars().count();
         te.anchor = te.caret;
     })
+}
+
+/// Copied `spans` of `text` with only whole mentions kept: one copied in part (its chars don't read
+/// `@` and its name) is plain text again. The kept ones are numbered 0, 1, … in order as their keys.
+fn whole_mentions(text: &str, mut spans: Vec<(usize, usize, figcraft_doc::TextStyle)>) -> Vec<(usize, usize, figcraft_doc::TextStyle)> {
+    let chars: Vec<char> = text.chars().collect();
+    let same = |a: &figcraft_doc::TextStyle, b: &figcraft_doc::TextStyle| match (&a.mention, &b.mention) {
+        (Some(x), Some(y)) => x.name == y.name && x.key == y.key,
+        _ => false,
+    };
+    let mut i = 0;
+    let mut kept = 0;
+    while i < spans.len() {
+        let Some((from, _, style)) = spans.get(i).filter(|sp| sp.2.mention.is_some()).cloned() else {
+            i += 1;
+            continue;
+        };
+        // The spans of one mention (split where it was formatted in part).
+        let mut j = i + 1;
+        while spans.get(j).is_some_and(|sp| spans.get(j - 1).is_some_and(|p| p.1 == sp.0) && same(&sp.2, &style)) {
+            j += 1;
+        }
+        let to = spans.get(j - 1).map_or(from, |sp| sp.1);
+        let name = style.mention.as_ref().map(|m| m.name.as_str()).unwrap_or_default();
+        let whole = chars.get(from..to).is_some_and(|c| c.first() == Some(&'@') && c.iter().skip(1).copied().eq(name.chars()));
+        for sp in spans.iter_mut().take(j).skip(i) {
+            match sp.2.mention.as_mut() {
+                Some(m) if whole => m.key = kept,
+                _ => sp.2.unmention(),
+            }
+        }
+        kept += u32::from(whole);
+        i = j;
+    }
+    spans
 }
 
 /// The selected range while editing (for styling commands), or None.

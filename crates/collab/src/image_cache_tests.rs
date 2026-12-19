@@ -113,6 +113,7 @@ fn a_client_with_an_image_cache_gets_the_document_without_the_pictures() {
             access: Default::default(),
             secret: 0,
             guid_capable: false,
+            repeat_capable: false,
         };
         Client::join(w).unwrap().document().images.keys().cloned().collect::<Vec<_>>()
     };
@@ -187,6 +188,7 @@ fn image_bytes_never_come_from_the_wire_in_a_lean_welcome() {
         access: Default::default(),
         secret: 0,
         guid_capable: false,
+        repeat_capable: false,
     };
     let json: ServerMsg = message::decode_json(&message::encode_json(&msg).unwrap(), usize::MAX).unwrap();
     for mut m in [wire(&msg), json] {
@@ -231,6 +233,7 @@ fn a_lean_welcome_inside_a_lean_welcome_is_refused_before_it_is_read() {
         access: Default::default(),
         secret: 0,
         guid_capable: false,
+        repeat_capable: false,
     };
     // One lean welcome reads; two nested don't.
     assert!(message::decode_server(&message::encode(&welcome(lean(CatchUp::Snapshot(Vec::new())))).unwrap(), usize::MAX).is_ok());

@@ -297,7 +297,10 @@ Hours in this narrative are the builders' estimates; the tables above supersede 
    the right, wrapped lines hanging from the right, the paragraph indent on the right, trailing
    spaces hanging outside the line (canvas, PNG, PDF and SVG). A behaviour suite from the public
    documentation (`crates/text/src/behaviour_tests.rs`, `crates/engine/src/text_behaviour_tests.rs`):
-   Auto / % / px line heights with the leading split above and below every line, letter spacing in
+   Auto / % / px line heights with the leading split above and below each line by its own font
+   (consecutive lines whose styles all set one px height, whatever their fonts and sizes, keep
+   their baselines that height apart, plus any paragraph or list spacing between them: each leans
+   from its centre as the first of the run does), letter spacing in
    % and px, paragraph spacing and indent (start-aligned text only), resizing and truncation,
    decorations from the font's metrics; CJK line breaking (between ideographs, kana and Hangul, no
    break inside Latin words, kinsoku to JIS X 4051 for closing and opening punctuation, small kana
@@ -433,7 +436,7 @@ Hours in this narrative are the builders' estimates; the tables above supersede 
    collections, modes, aliases, scopes, layer bindings and explicit modes).
    Export panel: a row per export setting (typed or preset sizes like `2x` / `512w` / `512h`, PNG,
    JPG, WebP, SVG and PDF, suffix, advanced options: ignore overlapping layers, include bounding box for text layers, and for
-   SVG outline text, id attributes and simplified strokes), a preview, and "Export N layers" (`file.exportLayers`) in the
+   SVG outline text, id attributes and simplified strokes), a preview of the active setting for one selected layer (transparency kept for PNG, on white for JPG; hidden for several layers, which still export), and "Export N layers" (`file.exportLayers`) in the
    panel and the Export dialog. Paste from other apps: images, SVG and text (the newest clipboard
    content wins over our own copy; pasted SVG lands centred in the view), and layers copied from
    another design app (`edit.pasteDesignLayers`: the `.fig` canvas in the clipboard's HTML read
@@ -633,7 +636,7 @@ found in this review, now a gap. *Out of scope*: a separate product or an owner 
 | 18 Plugins and widgets | plugin runtime, panels, widgets, a directory | own WASM runtime and directory | [6](gaps.md#6-plugins-widgets-without-timers-a-self-hosted-directory-but-no-public-catalogue-figmas-plugins-dont-run) | — | running the reference tool's JavaScript plugins (owner decision) |
 | 21 AI | in-app assistant, first draft, rename layers, image tools (generate several options, select an object in an image, erase, expand), visual search, generated plugins, generated vectors, assistant skills, the assistant in the handoff mode | the in-app agent with skills (the area's 0% predates it) | [19](gaps.md#19-ai-features) | — | prompt-to-app (a separate product) |
 | Platforms | desktop, browser, mobile apps | desktop and browser | mobile ([20](gaps.md#20-mobile-apps)) | — | — |
-| 22 Boards (whiteboards) | stickies, shapes with text, connectors, ink, stamps and emotes, washi tape, timer, voting, templates, tables, mind maps, code blocks, link cards, widgets, sessions, `.jam` files | stickies and sticky stacks, shapes with text, connectors, ink, stamps, stickers and emotes, washi tape, timer and voting, widgets and sessions; templates, tables, mind maps, code blocks, link cards and `.jam` files in part ([boards-parity](boards-parity.md)) | a vote's own prompt, community templates and saving your own, table row and column grabbers, picking several cells and Tab between them, org chart boxes, branch colour themes, players and descriptions in link cards, timer music, shape libraries, audio and huddles, board AI, the rest of `.jam` import and export ([24](gaps.md#24-boards-the-whiteboard-tail)) | — | — |
+| 22 Boards (whiteboards) | stickies, shapes with text, connectors, ink, stamps and emotes, washi tape, timer, voting, templates, tables, mind maps, code blocks, link cards, widgets, sessions, `.jam` files | stickies and sticky stacks, shapes with text and the More shapes library (five built-in diagram sets), connectors, ink, stamps, stickers and emotes, washi tape, timer and voting, widgets and sessions; templates, tables, mind maps, code blocks, link cards and `.jam` files in part ([boards-parity](boards-parity.md)) | a vote's own prompt, community templates and saving your own, table row and column grabbers, picking several cells and Tab between them, org chart boxes, branch colour themes, players and descriptions in link cards, timer music, community or imported shape libraries, audio and huddles, board AI, the rest of `.jam` import and export ([24](gaps.md#24-boards-the-whiteboard-tail)) | — | — |
 | Other products | slides, sites, prompt-to-app, marketing assets | — | — | — | separate products ([Weights](#weights)) |
 
 ### Announced June to December 2026
@@ -686,7 +689,7 @@ plugins), and grepped the code for each feature. Briefs are in [`gaps.md`](gaps.
 
 | Area | Missing or partial in FigCraft | Gap |
 |---|---|---|
-| Selection, editing in bulk | Shift-align each layer to its own parent; matching layers lit up with Shift; paste into several frames; typing into several text layers; editing matching layers across variants; find and replace across pages with a type filter and a results list; the "+" beside a frame that duplicates it | [35](gaps.md#35-editing-in-bulk-and-finding) |
+| Selection, editing in bulk | Shift-align each layer to its own parent; matching layers lit up with Shift; paste into several frames; typing into several text layers; find and replace across pages with a type filter and a results list; the "+" beside a frame that duplicates it | [35](gaps.md#35-editing-in-bulk-and-finding) |
 | Text | OpenType features past the 12 offered (old-style and proportional figures, stylistic sets 6–20, character variants, swashes, ordinals, capital spacing, all small caps, discretionary ligatures, kerning off); font picker filters | [36](gaps.md#36-typography-details-in-the-panel) |
 | Paint, images, export | contrast category by hand and a fix to the nearest passing colour; crop presets, slider and Resize to fit; placing several images in turn; a fill hidden from exports; Copy as SwiftUI or Compose code | [37](gaps.md#37-images-colour-and-export-details) |
 | Drawing tools | repeat transforms; brushes made from a vector; brush direction; dynamic strokes; picking up a stroke's style; Split vector; measuring in vector edit mode | [38](gaps.md#38-drawing-tools-the-tail) |
@@ -788,6 +791,7 @@ Carried over from the ROADMAP's "Shipped so far" (2026-10-10). The test count th
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-18 | minor | #3788: Preferences can enable **Show mask** when a layer becomes a mask, including the bottom layer of a new mask group. Opening a file keeps each mask's saved visibility. |
 | 2026-12-11 | minor | A feature-by-feature review against the reference tool's public help center, its release notes of 1 June to 10 December 2026 and its developer documentation: [Found feature by feature](#found-feature-by-feature-2026-12-11) lists what FigCraft lacks (gaps 35–45, and new items in gaps 19, 20 and 24); the release table gains 1–22 June, the October conference's design-system items, 23 October and 10 December; the 2026-12-09 tables and areas 20 and Hardware follow what landed 2026-12-09 and 2026-12-10. Numbers unchanged until the area table is re-measured. |
 | 2026-12-10 | minor | The 30 September 2026 timeline release (audio tracks, text animated by character, word or line, saved styles, Lottie export) reconciled: audio and text animation are gap 33. The AI releases of October to December listed under gap 19. Numbers unchanged. |
 | 2026-12-10 | minor | [Missing features found in the 2026-12-09 review](#missing-features-found-in-the-2026-12-09-review): the reference tool's public release notes of 23 June to 4 December 2026 reconciled with the code, release by release ([Announced June to December 2026](#announced-june-to-december-2026)); four more features missing (gaps 29–32). Numbers unchanged. |

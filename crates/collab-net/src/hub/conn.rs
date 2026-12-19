@@ -1,5 +1,5 @@
 use super::hosting::{Open, spawn};
-use super::limits::{PerAddress, ip_key};
+use super::limits::{Counted, PerAddress, ip_key};
 use super::queue::{Blocks, HubIn, InFlight, Line, Out, wide_block};
 use super::{
     Arc, AtomicBool, AtomicUsize, Bucket, Bytes, ClientMsg, CloseCode, CloseFrame, Duplex, Duration, ErrorResponse, Instant, IpAddr, Message, Meter,
@@ -84,6 +84,8 @@ fn forwarded_for(req: &Request) -> Option<IpAddr> {
 #[derive(Clone)]
 pub(super) struct Shared {
     pub(super) per_address: PerAddress,
+    /// Connections per address still in their TLS and WebSocket handshakes (direct clients).
+    pub(super) handshaking: PerAddress,
     pub(super) queued: Arc<AtomicUsize>,
     pub(super) in_flight: InFlight,
     pub(super) blocks: Blocks,
@@ -97,8 +99,8 @@ pub(super) struct Shared {
 pub(super) fn accept(listener: &TcpListener, hub: &Sender<HubIn>, stop: &AtomicBool, open: &Arc<AtomicUsize>, limits: NetLimits, shared: Shared) {
     let mut next = 0u64;
     while !stop.load(Ordering::SeqCst) {
-        let stream = match listener.accept() {
-            Ok((s, _)) => s,
+        let (stream, from) = match listener.accept() {
+            Ok(accepted) => accepted,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 std::thread::sleep(ACCEPT_POLL);
                 continue;
@@ -124,11 +126,26 @@ pub(super) fn accept(listener: &TcpListener, hub: &Sender<HubIn>, stop: &AtomicB
             log::info!("live session: too many connections; refusing one");
             continue;
         }
+        // A client that connects directly may have only its share of connections in the TLS and
+        // WebSocket handshakes at once, so one address can't hold every slot with handshakes it
+        // never finishes. (Behind the trusted proxy the client's address is known only after the
+        // handshake.)
+        let peer = from.ip().to_canonical();
+        let handshaking = if limits.trusted_proxy.is_some_and(|p| p.contains(peer)) {
+            None
+        } else {
+            let ip = ip_key(peer);
+            let Some(counted) = shared.handshaking.enter_all(ip, limits.max_per_address, limits.max_connections) else {
+                log::info!("event=refused ip={ip} reason=connections_per_address");
+                continue;
+            };
+            Some(counted)
+        };
         open.fetch_add(1, Ordering::Relaxed);
         let guard = Open(open.clone());
         next += 1;
         let (conn, hub, shared) = (next, hub.clone(), shared.clone());
-        if let Err(e) = spawn("live-conn", move || serve(stream, conn, &hub, limits, guard, &shared)) {
+        if let Err(e) = spawn("live-conn", move || serve(stream, conn, &hub, limits, guard, handshaking, &shared)) {
             log::warn!("live session: can't start a connection thread: {e}");
         }
     }
@@ -204,8 +221,9 @@ fn too_large(max: usize) -> String {
     }
 }
 
-/// One connection's reader (the writer runs on its own thread).
-fn serve(mut stream: TcpStream, conn: u64, hub: &Sender<HubIn>, limits: NetLimits, open: Open, shared: &Shared) {
+/// One connection's reader (the writer runs on its own thread). `handshaking` counts it in its
+/// address's handshakes until the WebSocket handshake is done.
+fn serve(mut stream: TcpStream, conn: u64, hub: &Sender<HubIn>, limits: NetLimits, open: Open, handshaking: Option<Vec<Counted>>, shared: &Shared) {
     let _ = stream.set_nodelay(true);
     let hello_deadline = Instant::now() + limits.hello_timeout;
     if stream.set_read_timeout(Some(limits.hello_timeout)).is_err() || stream.set_write_timeout(Some(limits.write_timeout)).is_err() {
@@ -260,6 +278,7 @@ fn serve(mut stream: TcpStream, conn: u64, hub: &Sender<HubIn>, limits: NetLimit
             return;
         }
     };
+    drop(handshaking);
     if proxied && forwarded.is_none() {
         log::debug!("live session: connection {conn} came through the proxy without X-Forwarded-For");
     }

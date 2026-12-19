@@ -94,6 +94,33 @@ pub enum Context {
     Both,
 }
 
+/// Which files a binding is live in. Two bindings live in different files may share a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// Every file.
+    Any,
+    /// Boards only.
+    Boards,
+    /// Design files only.
+    Designs,
+}
+
+impl Scope {
+    /// Whether a binding of this scope is live in a board (`true`) or a design file.
+    pub fn fits(self, board: bool) -> bool {
+        match self {
+            Scope::Any => true,
+            Scope::Boards => board,
+            Scope::Designs => !board,
+        }
+    }
+
+    /// Whether bindings of the two scopes are live in some file together.
+    pub fn overlaps(self, other: Scope) -> bool {
+        self == other || self == Scope::Any || other == Scope::Any
+    }
+}
+
 /// One command's default keys.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Binding {
@@ -107,11 +134,22 @@ pub struct Binding {
     /// Windows/Linux keys; empty: the macOS keys with `Cmd` read as Ctrl.
     pub other: &'static [&'static str],
     pub context: Context,
+    pub scope: Scope,
 }
 
 impl Binding {
     const fn new(group: Group, id: &'static str, mac: &'static [&'static str]) -> Self {
-        Self { group, id, label: "", mac, other: &[], context: Context::Canvas }
+        Self { group, id, label: "", mac, other: &[], context: Context::Canvas, scope: Scope::Any }
+    }
+    /// Live in boards only.
+    const fn boards(mut self) -> Self {
+        self.scope = Scope::Boards;
+        self
+    }
+    /// Live in design files only.
+    const fn designs(mut self) -> Self {
+        self.scope = Scope::Designs;
+        self
     }
     /// Different keys on Windows and Linux.
     const fn win(mut self, keys: &'static [&'static str]) -> Self {
@@ -203,8 +241,9 @@ pub static KEYS: &[Binding] = &[
     k(Tools, "tool.comment", &["C"]),
     k(Tools, "tool.annotation", &["Shift+T"]),
     k(Tools, "tool.shapeBuilder", &["Shift+M"]),
-    // Board tools (on boards only), on keys nothing else uses.
-    k(Tools, "tool.sticky", &["Q"]),
+    // Board tools (on boards only), on keys nothing else uses. Q is the sticky's on boards only: in
+    // design files it selects matching layers in all variants.
+    k(Tools, "tool.sticky", &["Q"]).boards(),
     k(Tools, "tool.shape", &["B"]),
     k(Tools, "tool.connector", &["X"]),
     k(Tools, "tool.marker", &["M"]),
@@ -300,6 +339,7 @@ pub static KEYS: &[Binding] = &[
     k(Selection, "select.all", &["Cmd+A"]),
     k(Selection, "select.inverse", &["Shift+Cmd+A"]),
     k(Selection, "select.matching", &["Alt+Cmd+A"]),
+    k(Selection, "select.matchingVariants", &["Q"]).designs(),
     k(Selection, "select.none", &["Escape"]),
     k(Selection, "select.children", &["Enter"]),
     k(Selection, "select.parent", &["Shift+Enter", "\\"]),
@@ -524,9 +564,20 @@ pub fn matches(spec: &str, platform: Platform, key: &str, mods: Mods) -> bool {
 }
 
 /// The binding `key` with these modifiers fires in `context` on `platform` (the user's own keys
-/// in place of a command's defaults).
+/// in place of a command's defaults), in any file: where a board's and a design file's bindings
+/// share the key, the first. [`lookup_in`] picks by the file.
 pub fn lookup(platform: Platform, context: Context, key: &str, mods: Mods) -> Option<&'static Binding> {
-    active().filter(|b| b.live_in(context)).find(|b| b.keys(platform).iter().any(|s| matches(s, platform, key, mods)))
+    lookup_where(platform, context, key, mods, |_| true)
+}
+
+/// [`lookup`] in a board (`board`) or a design file.
+pub fn lookup_in(platform: Platform, context: Context, board: bool, key: &str, mods: Mods) -> Option<&'static Binding> {
+    lookup_where(platform, context, key, mods, |b| b.scope.fits(board))
+}
+
+/// [`lookup`] among the bindings `keep` lets through.
+pub fn lookup_where(platform: Platform, context: Context, key: &str, mods: Mods, keep: impl Fn(&Binding) -> bool) -> Option<&'static Binding> {
+    active().filter(|b| b.live_in(context) && keep(b)).find(|b| b.keys(platform).iter().any(|s| matches(s, platform, key, mods)))
 }
 
 /// A command's keys on `platform` (all its bindings, the menu's first; the user's own if they chose

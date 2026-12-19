@@ -196,9 +196,21 @@ are identical.
   and shapes with text (all 30 kinds, their colours, line, text and size) as FigJam's own objects,
   its connectors as FigJam connectors (each end attached to the layer it joins by its side, or a
   free point; straight, elbow or curved, with a path reshaped by hand; caps, dashes, weight, colour,
-  and the label as the connector's text), and every other layer as `--format fig` writes it. Ink
-  strokes, tables, code blocks, stamps, stickers, mind maps, washi tape and link cards are written
-  as their plain layers, with a `note:`
+  and the label as the connector's text), its mind maps as their nodes (each a frame holding its
+  text, every node but the first naming its parent and its place among its siblings, so the map
+  opens again with every node and branch, and the font, emphasis, colour and links on a node's
+  text; a map of one node, the side each branch grows on, an org chart and a fold, with what
+  it hides and what under it was hidden by hand, are kept, and a branch with a label, or one
+  hidden by hand, is written as its connector and opens as the branch, with its label, shown or
+  hidden as it was; the other branches' own look and the nodes' text sizes, line heights, letter
+  spacing and variable font axis values are not kept, with a `note:` line; a map with a node holding a picture, drawing a box, turned, in another frame or
+  section than its first node, or more than a million units from its page's or frame's origin is
+  written as frames joined by connectors, unfolded (a layer hidden by hand stays hidden), with a
+  `note:` line naming the node; a second branch reaching a node, or a branch with an end moved off the map's nodes
+  (onto a shape, or a free point), is written as a connector, and
+  nodes in a loop of branches as frames joined by connectors, each with a `note:` line), and
+  every other layer as `--format fig` writes it. Ink strokes, tables, code blocks, stamps,
+  stickers, washi tape and link cards are written as their plain layers, with a `note:`
   line each naming the object, so `--strict` refuses them. A sticky or shape holding other layers
   of its own (an image or shape put inside it) keeps them as a plain frame, with a `note:` line too. A design file is refused (export it as `.fig`). Checked by
   opening the file again in FigCraft; not yet checked in FigJam.
@@ -223,9 +235,13 @@ are identical.
   nothing animated, more than 3600 frames, more than 2 billion pixels in all or a side past 8192
   pixels is refused with the reason. It is `motion.export {format: "mp4"}` (see `docs/mcp.md`).
 - `--format webm` (or an `<out>` ending in `.webm`) writes the same frames as a VP9 video in a
-  WebM file, refused for the same reasons. It holds pictures only: the page's audio tracks are
-  left out, with a `note:` line saying so. It is `motion.export {format: "webm"}`.
-- `--strict` (with `fig`, `jam`, `penpot`, `xml` or `webm`, the formats that report what they can't hold) turns
+  WebM file, refused for the same reasons. It is `motion.export {format: "webm"}`.
+- Both video formats carry the page's audio tracks, mixed as the timeline preview plays them
+  (each track's trimmed part from its start, at its volume, cut at the end of the timeline): AAC
+  in an MP4, Opus in a WebM. A track whose sound file can't be read is left out (or stops where
+  it can't be read further or the file ends before its trim does, or is silent when its trim starts past the file's end) with a `note:`
+  line naming it; with `--strict`, nothing is written instead.
+- `--strict` (with `fig`, `jam`, `penpot`, `xml`, `mp4` or `webm`, the formats that report what they can't hold) turns
   those notes into a failure: when the export would leave out or change anything, nothing is
   written or replaced, and the command exits 1 with the reasons on one `error:` line. A folder of
   drawables is written only when none of its files leaves anything out. With another format, or

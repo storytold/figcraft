@@ -245,6 +245,10 @@ impl FigApp {
                     }
                 }
                 "document.editSource" => self.edit_document_source(),
+                #[cfg(not(target_arch = "wasm32"))]
+                "agent.renameLayers" => crate::rename_layers::start(self, &r.data),
+                #[cfg(not(target_arch = "wasm32"))]
+                "agent.generateVector" => crate::generate_vector::start(self, &r.data),
                 // A document's variable link (`document.followLink`): the engine found the variable.
                 "variable.open" => {
                     if let (Some(c), Some(id)) = (r.data["collection"].as_str(), r.data["id"].as_str()) {
@@ -280,6 +284,11 @@ impl FigApp {
                 "panel.layers" => self.ui.left_tab = LeftTab::File,
                 "panel.assets" => {
                     self.ui.left_tab = LeftTab::Assets;
+                    self.ui.open_left_panel();
+                    self.ui.versions = Default::default();
+                }
+                "panel.moreShapes" => {
+                    self.ui.left_tab = LeftTab::Shapes;
                     self.ui.open_left_panel();
                     self.ui.versions = Default::default();
                 }
@@ -474,11 +483,13 @@ impl FigApp {
         crate::control::background(self, ctx);
         self.restore.main_was = self.session.ds().ok().map(|d| d.uid);
         // What happened in a live session (the network woke us for it).
+        let panels = plugins_ui::panel_windows_now(self);
         if self.session.live_poll() {
             if let Some(m) = self.session.message.take() {
                 self.toast(live::failure_text(&m));
             }
             self.background_done(ctx);
+            plugins_ui::wake_detached_panels(self, ctx, &panels);
         }
         // A pass applies others' batches for a limited time: the rest come next frame.
         if self.session.live_backlog() {
@@ -494,6 +505,7 @@ impl FigApp {
         updates_ui::tick(self, ctx);
         crate::plugins_ui::check_updates(self, ctx);
         crate::assets_panel::refresh_libraries(self, ctx);
+        crate::assets_panel::forget_moved_publish_choices(self, ctx);
         // The timer music follows a pause, stop or 0:00 that arrived while the window is hidden;
         // it asks to be woken when the soonest timer runs out.
         crate::timer_music::sync(self, ctx);

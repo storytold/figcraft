@@ -22,6 +22,43 @@ fn read_ui_scale<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<
     Ok(Value::deserialize(d)?.as_f64().and_then(clamp_ui_scale).unwrap_or(1.0))
 }
 
+/// The interface's built-in accent: FigCraft's green.
+pub const DEFAULT_ACCENT: &str = "#02DA96";
+
+/// The accent colours Preferences offers, by name (`pref.accentColor` takes the names too). Green
+/// is the built-in one.
+pub const ACCENT_PRESETS: [(&str, &str); 4] = [("green", DEFAULT_ACCENT), ("blue", "#0D99FF"), ("purple", "#9747FF"), ("orange", "#FF7A00")];
+
+/// `color` as the accent the preferences keep: a preset's name (any case), or a hex colour as
+/// `#RGB` or `#RRGGBB` (the `#` optional), written `#RRGGBB` in capitals. The built-in green (by
+/// name or value) and "default" are `""`. Anything else: `None`.
+pub fn parse_accent(color: &str) -> Option<String> {
+    let color = color.trim();
+    if color.eq_ignore_ascii_case("default") {
+        return Some(String::new());
+    }
+    let hex = match ACCENT_PRESETS.iter().find(|(name, _)| name.eq_ignore_ascii_case(color)) {
+        Some((_, hex)) => hex.trim_start_matches('#').to_string(),
+        None => color.strip_prefix('#').unwrap_or(color).to_ascii_uppercase(),
+    };
+    if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let hex = match hex.len() {
+        3 => hex.chars().flat_map(|c| [c, c]).collect(),
+        6 => hex,
+        _ => return None,
+    };
+    let hex = format!("#{hex}");
+    Some(if hex == DEFAULT_ACCENT { String::new() } else { hex })
+}
+
+/// Reads the saved accent; anything that isn't a colour reads as the built-in green, so a settings
+/// file edited by hand never costs the other preferences.
+fn read_accent<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    Ok(Value::deserialize(d)?.as_str().and_then(parse_accent).unwrap_or_default())
+}
+
 /// App-wide preferences that commands read (nudge amounts, behaviours).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -33,6 +70,7 @@ pub struct Prefs {
     /// the selected layer instead of the default grey (`pref.shapeColorFromSelection`, off by
     /// default).
     pub shape_color_from_selection: bool,
+    pub show_new_masks: bool,
     pub rename_duplicates: bool,
     pub highlight_on_hover: bool,
     pub number_keys_opacity: bool,
@@ -52,6 +90,11 @@ pub struct Prefs {
     pub wheel_steps_fields: bool,
     /// "system" by default; an explicit "light" or "dark" choice stays saved.
     pub theme: String,
+    /// The interface's accent colour (selection, focus, active tools, primary buttons) as
+    /// `#RRGGBB` (`pref.accentColor`); empty: the built-in green ([`DEFAULT_ACCENT`]). Anything
+    /// else in a settings file edited by hand reads as empty.
+    #[serde(skip_serializing_if = "String::is_empty", deserialize_with = "read_accent")]
+    pub accent: String,
     /// The widths of the main window's left and right panels (the interface keeps them within its
     /// limits; other windows have their own while they are open).
     pub panel_widths: (f32, f32),
@@ -178,6 +221,10 @@ pub struct Prefs {
     /// The saved pens for board ink (`tool.pens`), at most [`crate::board::MAX_PENS`].
     #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::board::read_pens")]
     pub ink_pens: Vec<crate::board::InkPen>,
+    /// The stickers placed last (the Stamp flyout's Recents), newest first, at most
+    /// [`crate::board::MAX_RECENT_STICKERS`].
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::board::read_sticker_recents")]
+    pub sticker_recents: Vec<crate::board::StickerRef>,
     /// The music this computer plays while a board's timer runs (`board.timerMusic`).
     #[serde(deserialize_with = "crate::timer_music::read")]
     pub timer_music: crate::timer_music::TimerMusic,
@@ -270,6 +317,7 @@ impl Default for Prefs {
             nudge_big: 10.0,
             keep_tool: false,
             shape_color_from_selection: false,
+            show_new_masks: false,
             rename_duplicates: false,
             highlight_on_hover: true,
             number_keys_opacity: true,
@@ -279,6 +327,7 @@ impl Default for Prefs {
             invert_zoom: false,
             wheel_steps_fields: false,
             theme: "system".into(),
+            accent: String::new(),
             panel_widths: (240.0, 240.0),
             pages_height: None,
             language: "system".into(),
@@ -316,6 +365,7 @@ impl Default for Prefs {
             design_review_ignored: BTreeMap::new(),
             board_grid: Default::default(),
             ink_pens: Vec::new(),
+            sticker_recents: Vec::new(),
             timer_music: Default::default(),
             recent_actions: Vec::new(),
             team_libraries: Vec::new(),

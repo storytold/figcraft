@@ -246,3 +246,48 @@ fn the_toolbar_strip_is_zero_when_the_interface_is_hidden() {
     u.frame(vec![]);
     assert_eq!(u.app.session.ds().unwrap().view.bottom_inset, 0.0, "hidden");
 }
+
+/// Puts these commands' default keys back when the test ends, a failing one too.
+struct DefaultKeys<'a>(&'a mut Ui, &'static [&'static str]);
+
+impl Drop for DefaultKeys<'_> {
+    fn drop(&mut self) {
+        for id in self.1 {
+            self.0.app.run("pref.shortcut", json!({"id": id, "reset": true}));
+        }
+    }
+}
+
+/// A copy event (Cmd/Ctrl+C delivered on its own, without its key) runs what the chord does in the
+/// file in front: a design file's binding in a design file, never on a board.
+#[test]
+fn a_copy_event_runs_the_chords_binding_for_the_file_in_front() {
+    let _keys = user_keys();
+    let mut s = Session::new();
+    let mut variants = Vec::new();
+    let mut bgs = Vec::new();
+    for (k, name) in ["Size=S", "Size=L"].into_iter().enumerate() {
+        let f = id(s.execute("frame.create", &json!({"x": k * 200, "y": 0, "width": 120, "height": 40, "name": name})).unwrap());
+        bgs.push(id(s
+            .execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 120, "height": 40, "parent": f, "props": {"name": "Bg"}}))
+            .unwrap()));
+        variants.push(id(s.execute("component.create", &json!({"ids": [f]})).unwrap()));
+    }
+    s.execute("component.combineVariants", &json!({"ids": variants})).unwrap();
+    s.execute("select.set", &json!({"ids": [bgs[0]]})).unwrap();
+    let mut u = Ui::new(s);
+    let u = DefaultKeys(&mut u, &["select.matchingVariants", "edit.copy"]);
+    u.0.app.run("pref.shortcut", json!({"id": "select.matchingVariants", "keys": ["Cmd+C"], "replace": true})).unwrap();
+
+    u.0.frame_with(vec![Event::Copy], Modifiers::COMMAND);
+    assert_eq!(u.0.app.session.selection(), bgs, "in a design file the chord's design binding ran");
+    assert!(u.0.app.session.clipboard.nodes.is_empty(), "and nothing was copied");
+
+    u.0.app.run("file.newBoard", json!({})).unwrap();
+    let sticky = id(u.0.app.session.execute("board.sticky", &json!({"x": 0, "y": 0})).unwrap());
+    u.0.app.session.execute("select.set", &json!({"ids": [sticky]})).unwrap();
+    u.0.frame(vec![]);
+    u.0.frame_with(vec![Event::Copy], Modifiers::COMMAND);
+    assert_eq!(u.0.app.session.selection(), [sticky], "on a board the design binding stays out");
+    assert!(!u.0.app.session.clipboard.nodes.is_empty(), "and the copy event copies");
+}
