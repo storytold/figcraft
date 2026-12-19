@@ -132,15 +132,18 @@ fn hits_path(n: &Node, path: &BezPath, lp: Point, tol: f64, inside: bool, image:
     }
     // Only a stroke with nothing filled gets the wider band: a filled shape's edge keeps the plain one.
     let stroke_only = n.has_visible_stroke() && !filled;
-    let reach = (n.stroke.max_weight() / 2.0).max(if stroke_only { tol * STROKE_REACH } else { tol });
+    // A per-side border replaces the overall weight ([`hits_side_strokes`] has its widths).
+    let per_side = n.stroke.sides.is_some() && n.kind.has_independent_corners();
+    let half_weight = if per_side { 0.0 } else { n.stroke.max_weight() / 2.0 };
+    let reach = half_weight.max(if stroke_only { tol * STROKE_REACH } else { tol });
     if !path.bounding_box().inflate(reach, reach).contains(lp) {
         return false;
     }
     near_path(path, lp, reach)
 }
 
-/// Whether `lp` is on one of `n`'s per-side borders, across its whole width. Where corners are
-/// rounded, `lp` must also be on the shape `path`, or as near it as the borders reach outside.
+/// Whether `lp` is on one of `n`'s per-side borders, across its whole width, where the renderer
+/// paints it (`path` is the shape's outline).
 fn hits_side_strokes(n: &Node, path: &BezPath, lp: Point, tol: f64) -> bool {
     let Some(sides) = n.stroke.sides.filter(|_| n.kind.has_independent_corners() && n.has_visible_stroke()) else { return false };
     let [t, r, b, l] = sides.map(|w| w.max(0.0));
@@ -150,16 +153,216 @@ fn hits_side_strokes(n: &Node, path: &BezPath, lp: Point, tol: f64) -> bool {
         StrokeAlign::Center => 0.5,
         StrokeAlign::Outside => 1.0,
     };
+    if t + r + b + l <= 0.0 {
+        return false;
+    }
+    // Square corners: the renderer paints a strip for each side, as wide as the side says even
+    // where that is more than the box.
+    if n.corners.uniform() == Some(0.0) {
+        return square_border_covers(n, [t, r, b, l], out, lp, tol);
+    }
+    // Round corners: the edges the renderer paints between.
+    if n.corners.style.is_round() {
+        return round_border_covers(n, path, [t, r, b, l], out, lp, tol);
+    }
+    cut_border_covers(n, path, [t, r, b, l], lp, tol)
+}
+
+/// Whether `lp` is on the border of `n` with square corners: the strips the renderer paints
+/// (`rect_side_strokes`), top and bottom across the whole width of the border and left and right
+/// between them, filled even-odd, so where two strips overlap nothing is painted.
+fn square_border_covers(n: &Node, sides: [f64; 4], out: f64, lp: Point, tol: f64) -> bool {
+    let [t, r, b, l] = sides;
     let (x0, y0, x1, y1) = (-l * out, -t * out, n.width + r * out, n.height + b * out);
-    lp.x >= x0 - tol
-        && lp.x <= x1 + tol
-        && lp.y >= y0 - tol
-        && lp.y <= y1 + tol
-        && ((t > 0.0 && lp.y <= y0 + t + tol)
-            || (b > 0.0 && lp.y >= y1 - b - tol)
-            || (l > 0.0 && lp.x <= x0 + l + tol)
-            || (r > 0.0 && lp.x >= x1 - r - tol))
-        && (n.corners.uniform() == Some(0.0) || path.winding(lp) != 0 || near_path(path, lp, tol + out * t.max(r).max(b).max(l)))
+    let strips = [
+        (t > 0.0).then(|| Rect::new(x0, y0, x1, y0 + t)),
+        (b > 0.0).then(|| Rect::new(x0, y1 - b, x1, y1)),
+        (l > 0.0).then(|| Rect::new(x0, y0 + t, x0 + l, y1 - b)),
+        (r > 0.0).then(|| Rect::new(x1 - r, y0 + t, x1, y1 - b)),
+    ];
+    // A strip squeezed to nothing between the others can come out inverted: it is the same area.
+    let painted = |p: Point| strips.iter().flatten().filter(|s| s.abs().contains(p)).count() % 2 == 1;
+    painted(lp) || (tol > 0.0 && [(tol, 0.0), (-tol, 0.0), (0.0, tol), (0.0, -tol)].iter().any(|(dx, dy)| painted(Point::new(lp.x + dx, lp.y + dy))))
+}
+
+/// Whether `lp` is on the border of `n` with round (or square) corners, between the edges
+/// `sides` (see [`figcraft_geom::border_edges`]). Those edges know no corner smoothing, so a
+/// smoothed corner is held to its own outline: an inside border lies in the shape, and a border
+/// reaching outside lies within its widest side of it.
+fn round_border_covers(n: &Node, path: &BezPath, sides: [f64; 4], out: f64, lp: Point, tol: f64) -> bool {
+    let edges = figcraft_geom::border_edges(n.width, n.height, n.corners.radii, sides, out);
+    if n.corners.smoothing <= 0.0 {
+        return edges.covers(lp, tol);
+    }
+    // As the renderer draws it: each edge is smoothed where all its corners are circular, else
+    // it is a plain quarter-ellipse rectangle, and the border is what lies in the outer edge and
+    // out of the hole. An inside border's outer edge is the shape's own outline.
+    let smoothed = |r: Rect, radii: [(f64, f64); 4]| {
+        radii.iter().all(|(rx, ry)| rx == ry).then(|| {
+            let mut p = figcraft_geom::rounded_rect(r.width(), r.height(), radii.map(|(rx, _)| rx), n.corners.smoothing);
+            p.apply_affine(figcraft_geom::Affine::translate((r.x0, r.y0)));
+            p
+        })
+    };
+    let on = |p: &BezPath| p.winding(lp) != 0 || near_path(p, lp, tol);
+    let in_outer = match n.stroke.align {
+        StrokeAlign::Inside => on(path),
+        _ => smoothed(edges.outer, edges.outer_radii).map_or_else(|| edges.in_outer(lp, tol), |p| on(&p)),
+    };
+    in_outer
+        && match edges.inner {
+            None => true,
+            Some(hole) => {
+                smoothed(hole, edges.inner_radii).map_or_else(|| edges.out_of_hole(lp, tol), |p| p.winding(lp) == 0 || near_path(&p, lp, tol))
+            }
+        }
+}
+
+/// `path` stroked `width` wide centred on it, with the node's own joins and miter limit: what the
+/// renderer outlines, so a miter tip is where it is painted.
+pub(crate) fn centred_band(n: &Node, path: &BezPath, width: f64) -> BezPath {
+    use figcraft_geom::kurbo::{Join, Stroke, StrokeOpts, stroke};
+    let join = match n.stroke.join {
+        crate::StrokeJoin::Miter => Join::Miter,
+        crate::StrokeJoin::Bevel => Join::Bevel,
+        crate::StrokeJoin::Round => Join::Round,
+    };
+    let style = Stroke::new(width.clamp(0.0, 1.0e6)).with_join(join).with_miter_limit(n.stroke.miter_limit.clamp(1.0, 100.0));
+    stroke(path.iter(), &style, &StrokeOpts::default(), 0.05)
+}
+
+/// Whether `lp` is on the border of `n` with cut corners (chamfered, concave…), where the
+/// renderer outlines the shape at each side's width (centred; twice the width cut to the inside
+/// or the outside of the shape) and keeps each side's stroke to its own part of the shape, between
+/// the lines from the corners to the middle.
+fn cut_border_covers(n: &Node, path: &BezPath, sides: [f64; 4], lp: Point, tol: f64) -> bool {
+    let (w, h) = (n.width, n.height);
+    // A width profile or a brush makes the stroke wider than its weight somewhere along it: the
+    // widest it gets bounds where anything can be painted. A plain width profile is then read at
+    // the pointer (`profiled_reach`); a brush has no position along the path, so it keeps the
+    // widest everywhere.
+    let wide = n.stroke.reach_scale();
+    let local = n.stroke.brush.is_none() && n.stroke.profile().is_some();
+    let widest = sides.into_iter().fold(0.0, f64::max) * wide;
+    let sides = if local { sides } else { sides.map(|s| s * wide) };
+    // How far from the outline a miter tip can reach.
+    let tip = if n.stroke.join == crate::StrokeJoin::Miter { n.stroke.miter_limit.clamp(1.0, 100.0) } else { 1.0 };
+    let reach = widest * tip + tol;
+    if !path.bounding_box().inflate(reach, reach).contains(lp) {
+        return false;
+    }
+    let inside = path.winding(lp) != 0;
+    let on_outline = near_path(path, lp, tol);
+    let mid = w.min(h) / 2.0;
+    let centre = [(mid, mid), (w - mid, mid), (w - mid, h - mid), (mid, h - mid)];
+    let even = sides.iter().all(|s| *s == sides[0]);
+    let nearest = if local { profile_position(path, lp) } else { None };
+    sides.into_iter().enumerate().filter(|(_, weight)| *weight > 0.0).any(|(i, weight)| {
+        let (band, in_band) = match (local, &nearest) {
+            // How far the painted stroke reaches from the outline where the pointer is: the
+            // profile's width at the nearest point, on the side the pointer is on. An inside or
+            // outside border paints twice that and keeps the half on its own side.
+            (true, Some(at)) => {
+                let (l, r) = n.stroke.profile().map_or((1.0, 1.0), |p| p.sides_at(at.t));
+                let side = if at.left { l } else { r };
+                let reach = if n.stroke.align == StrokeAlign::Center { weight * side / 2.0 } else { weight * side };
+                (BezPath::new(), at.distance <= reach + tol)
+            }
+            (true, None) => (BezPath::new(), false),
+            _ => {
+                let band = centred_band(n, path, if n.stroke.align == StrokeAlign::Center { weight } else { weight * 2.0 });
+                let hit = band.winding(lp) != 0 || near_path(&band, lp, tol);
+                (band, hit)
+            }
+        };
+        // Inside and outside keep the half of the band on that side of the outline.
+        let on_side = match n.stroke.align {
+            StrokeAlign::Center => true,
+            StrokeAlign::Inside => inside || on_outline,
+            StrokeAlign::Outside => !inside || on_outline,
+        };
+        if !(in_band && on_side) {
+            return false;
+        }
+        if even {
+            return true;
+        }
+        let b = if local { path.bounding_box().inflate(widest, widest) } else { band.bounding_box() };
+        let pad = 1.0 + (-b.x0).max(-b.y0).max(b.x1 - w).max(b.y1 - h).max(0.0);
+        let corner = [(-pad, -pad), (w + pad, -pad), (w + pad, h + pad), (-pad, h + pad)];
+        let next = (i + 1) % 4;
+        let mut part = BezPath::new();
+        part.move_to(corner[i]);
+        part.line_to(corner[next]);
+        part.line_to(centre[next]);
+        part.line_to(centre[i]);
+        part.close_path();
+        part.winding(lp) != 0
+    })
+}
+
+/// Where `lp` stands against `path` for a width profile: how far the nearest point of the path
+/// is, how far along its subpath that point lies (0 to 1, by length, as the profile counts it)
+/// and whether `lp` is on the left of the path there (looking along it on screen, y down).
+struct ProfilePosition {
+    distance: f64,
+    t: f64,
+    left: bool,
+}
+
+fn profile_position(path: &BezPath, lp: Point) -> Option<ProfilePosition> {
+    use figcraft_geom::kurbo::{ParamCurve, ParamCurveArclen, ParamCurveDeriv, ParamCurveNearest, PathEl, PathSeg};
+    // The segments of each subpath on its own, a closed one with its closing line.
+    let mut subpaths: Vec<Vec<PathSeg>> = Vec::new();
+    let (mut start, mut cur) = (Point::ZERO, Point::ZERO);
+    for el in path.elements() {
+        let seg = match *el {
+            PathEl::MoveTo(p) => {
+                subpaths.push(Vec::new());
+                (start, cur) = (p, p);
+                continue;
+            }
+            PathEl::LineTo(p) => PathSeg::Line(figcraft_geom::kurbo::Line::new(cur, p)),
+            PathEl::QuadTo(a, p) => PathSeg::Quad(figcraft_geom::kurbo::QuadBez::new(cur, a, p)),
+            PathEl::CurveTo(a, b, p) => PathSeg::Cubic(figcraft_geom::kurbo::CubicBez::new(cur, a, b, p)),
+            PathEl::ClosePath => {
+                if cur.distance(start) < 1e-9 {
+                    continue;
+                }
+                PathSeg::Line(figcraft_geom::kurbo::Line::new(cur, start))
+            }
+        };
+        cur = if matches!(el, PathEl::ClosePath) { start } else { seg.end() };
+        subpaths.last_mut()?.push(seg);
+    }
+    const ACC: f64 = 0.05;
+    let mut best: Option<ProfilePosition> = None;
+    for segs in subpaths.iter().filter(|s| !s.is_empty()) {
+        let lengths: Vec<f64> = segs.iter().map(|s| s.arclen(ACC)).collect();
+        let total: f64 = lengths.iter().sum();
+        let mut before = 0.0;
+        for (seg, len) in segs.iter().zip(&lengths) {
+            let near = seg.nearest(lp, ACC);
+            let distance = near.distance_sq.sqrt();
+            if best.as_ref().is_none_or(|b| distance < b.distance) {
+                let along = before + seg.subsegment(0.0..near.t).arclen(ACC);
+                let d = match seg {
+                    PathSeg::Line(l) => l.p1 - l.p0,
+                    PathSeg::Quad(q) => q.deriv().eval(near.t).to_vec2(),
+                    PathSeg::Cubic(c) => c.deriv().eval(near.t).to_vec2(),
+                };
+                let to_point = lp - seg.eval(near.t);
+                best = Some(ProfilePosition {
+                    distance,
+                    t: if total > 1e-12 { (along / total).clamp(0.0, 1.0) } else { 0.0 },
+                    // The left normal of a direction (dx, dy) on screen is (dy, -dx).
+                    left: d.y * to_point.x - d.x * to_point.y > 0.0,
+                });
+            }
+            before += len;
+        }
+    }
+    best
 }
 
 /// Whether a visible fill of `n` covers local point `lp`: an image fill only where its pixels show.

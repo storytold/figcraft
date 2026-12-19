@@ -243,9 +243,15 @@ impl StrokeProps {
 
     /// [`Self::max_weight`] of a band `weight` wide (one of a rectangle's individual side weights).
     pub fn max_weight_at(&self, weight: f64) -> f64 {
-        let scale = self.profile().map_or(1.0, WidthProfile::max_scale);
         let wiggle = self.dynamic.as_ref().map_or(0.0, |d| d.sanitized().wiggle);
-        weight * self.brush.as_ref().map_or(scale, |b| b.reach_factor(scale)) + 2.0 * wiggle
+        weight * self.reach_scale() + 2.0 * wiggle
+    }
+
+    /// How many times wider than its weight the stroke gets at the widest (1 for a plain one): a
+    /// width profile's largest scale, widened by a brush's reach.
+    pub fn reach_scale(&self) -> f64 {
+        let scale = self.profile().map_or(1.0, WidthProfile::max_scale);
+        self.brush.as_ref().map_or(scale, |b| b.reach_factor(scale))
     }
 
     /// The miter limit as the angle (degrees) below which joins bevel: limit = 1 / sin(angle / 2),
