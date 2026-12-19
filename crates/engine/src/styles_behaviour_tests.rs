@@ -204,6 +204,78 @@ fn deleting_a_used_style_keeps_the_values() {
 }
 
 #[test]
+fn deleting_several_styles_is_one_undo_step() {
+    // Documented: several local styles, adjacent or not, can be deleted together; their layers keep
+    // what they show. Docs silent on undo; pinned: one step brings every style and link back.
+    let mut s = Session::new();
+    let rows = styled(&mut s);
+    // The paint style on the rectangle and the text style on the text: not adjacent in the list.
+    let picked = [&rows[0], &rows[4]];
+    let before: Vec<String> = picked.iter().map(|(l, _, k)| shown(&s, *l, k)).collect();
+    let styles_before = s.doc().unwrap().styles.len();
+    run(&mut s, "style.delete", json!({"styles": [picked[0].1, picked[1].1]}));
+    for ((layer, st, kind), was) in picked.iter().zip(&before) {
+        assert!(s.doc().unwrap().style(st).is_none(), "{kind}: definition gone");
+        assert_eq!(link(&s, *layer, kind), None, "{kind}: unlinked");
+        assert_eq!(&shown(&s, *layer, kind), was, "{kind}: values kept");
+    }
+    assert_eq!(link(&s, rows[1].0, "stroke").as_deref(), Some(rows[1].1.as_str()), "an unpicked style stays linked");
+    // A bad id or a non-string entry deletes nothing.
+    for bad in [json!("nope"), json!(null), json!(7)] {
+        assert!(s.execute("style.delete", &json!({"styles": [rows[2].1, bad]})).is_err(), "{bad}");
+        assert!(s.doc().unwrap().style(&rows[2].1).is_some(), "{bad}: the valid style stays");
+        assert_eq!(link(&s, rows[2].0, "effect").as_deref(), Some(rows[2].1.as_str()), "{bad}: its link stays");
+    }
+    s.undo().unwrap();
+    assert_eq!(s.doc().unwrap().styles.len(), styles_before, "both definitions back");
+    for (layer, st, kind) in picked {
+        assert_eq!(link(&s, *layer, kind).as_deref(), Some(st.as_str()), "{kind}: link back");
+    }
+}
+
+#[test]
+fn deleting_styles_keeps_an_instance_showing_its_own_modes() {
+    // Docs: deleted styles leave layers looking the same. Pinned: an instance in another mode than
+    // its main keeps the colour it showed, and one undo brings back every link.
+    let mut s = Session::new();
+    run(&mut s, "variable.createCollection", json!({"name": "Tokens", "modes": ["Light", "Dark"]}));
+    run(&mut s, "variable.create", json!({"collection": "Tokens", "name": "surface", "type": "color", "value": "#FFFFFF"}));
+    run(&mut s, "variable.set", json!({"variable": "surface", "mode": "Dark", "value": "#000000"}));
+    let surface = sid(run(&mut s, "style.create", json!({"type": "paint", "name": "Surface", "value": ["#FFFFFF"]})));
+    run(&mut s, "style.bind", json!({"style": surface, "field": "fill", "variable": "surface"}));
+    let shape = rect(&mut s, 0.0);
+    let main = id(run(&mut s, "component.create", json!({"ids": [shape]})));
+    run(&mut s, "style.apply", json!({"ids": [main], "style": surface}));
+    let inst = id(run(&mut s, "instance.create", json!({"component": main, "x": 200, "y": 0})));
+    run(&mut s, "variable.setMode", json!({"ids": [inst], "collection": "Tokens", "mode": "Dark"}));
+    let other_layer = rect(&mut s, 400.0);
+    let other = sid(run(&mut s, "style.create", json!({"type": "paint", "name": "Other", "from": other_layer})));
+    let before = (hex(&s, main), hex(&s, inst), hex(&s, other_layer));
+    assert_ne!(before.0, before.1, "the instance shows the dark mode");
+    run(&mut s, "style.delete", json!({"styles": [surface, other]}));
+    assert!(s.doc().unwrap().styles.is_empty());
+    assert_eq!((hex(&s, main), hex(&s, inst), hex(&s, other_layer)), before, "every layer looks the same");
+    assert!([main, inst, other_layer].iter().all(|n| link(&s, *n, "paint").is_none()), "and lost its link");
+    s.undo().unwrap();
+    assert_eq!(s.doc().unwrap().styles.len(), 2);
+    for (n, st) in [(main, &surface), (inst, &surface), (other_layer, &other)] {
+        assert_eq!(link(&s, n, "paint").as_deref(), Some(st.as_str()), "{n:?}: link back");
+    }
+}
+
+#[test]
+fn deleting_by_id_list_never_matches_a_style_named_like_an_id() {
+    // Docs silent; pinned: the listed ids are exact, so a style renamed to another's id stays.
+    let mut s = Session::new();
+    let ids: Vec<String> =
+        ["A", "B", "C"].iter().map(|n| sid(run(&mut s, "style.create", json!({"type": "paint", "name": n, "value": ["#FF0000"]})))).collect();
+    run(&mut s, "style.update", json!({"style": ids[0], "name": ids[1]}));
+    run(&mut s, "style.delete", json!({"styles": [ids[1], ids[2]]}));
+    let left: Vec<String> = s.doc().unwrap().styles.iter().map(|st| st.id.clone()).collect();
+    assert_eq!(left, [ids[0].clone()]);
+}
+
+#[test]
 fn editing_a_styled_property_detaches_that_style_only() {
     // Docs silent on direct edits (the panel shows the style until it's detached); pinned: a value
     // of the layer's own is no longer the style's, so that link goes and later style edits don't

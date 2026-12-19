@@ -919,6 +919,7 @@ name = "English"
 "Scrubbing at 1/2" = "Scrubbing at 1/2"
 "Scrubbing at 1/4" = "Scrubbing at 1/4"
 "Delete {n} variables" = { one = "Delete {n} variable", other = "Delete {n} variables" }
+"Delete {n} styles" = { one = "Delete {n} style", other = "Delete {n} styles" }
 "Move out of any group" = "Move out of any group"
 "Move to" = "Move to"
 "Move to group {group}" = "Move to group {group}"
