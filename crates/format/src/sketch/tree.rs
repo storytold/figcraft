@@ -291,6 +291,8 @@ pub(crate) fn layer(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, root: 
         node.insert("children".into(), Value::Array(kids));
         super::stack::apply(l, &mut node);
     }
+    // A shape group's operand is wrapped (if at all) once the group's own style replaced its own.
+    let node = if cx.operand_fill.is_some() { node } else { bordered(node) };
     Some(fade(cx, l, node, world, w, h))
 }
 
@@ -395,6 +397,319 @@ pub(crate) fn styles(cx: &mut Cx, l: &Value, w: f64, h: f64, node: &mut JsonMap<
         super::style::apply(cx, st, w, h, node);
     }
     cx.shared.link(&cx.style_defs, l, node);
+    // Borders split over copies aren't the shared style's border colours on the layer itself.
+    if node.contains_key(super::style::MORE_BORDERS)
+        && let Some(styles) = node.get_mut("styles").and_then(Value::as_object_mut)
+    {
+        styles.remove("stroke");
+    }
+}
+
+/// Keys a stroked copy doesn't take from its layer: what it is (id, children, component), what it
+/// paints besides its border, and what it does (masking, links, exports, grids, auto layout).
+const NOT_COPIED: [&str; 35] = [
+    "id",
+    "children",
+    "fills",
+    "effects",
+    "strokes",
+    "strokeWeight",
+    "strokeAlign",
+    "individualStrokeWeights",
+    "styles",
+    "isMask",
+    "maskType",
+    "componentId",
+    "interactions",
+    "exportSettings",
+    "layoutGrids",
+    "flowStartingPoints",
+    "layoutMode",
+    "itemSpacing",
+    "primaryAxisAlignItems",
+    "counterAxisAlignItems",
+    "layoutWrap",
+    "counterAxisSpacing",
+    "paddingLeft",
+    "paddingTop",
+    "paddingRight",
+    "paddingBottom",
+    "itemReverseZIndex",
+    "strokesIncludedInLayout",
+    "primaryAxisSizingMode",
+    "counterAxisSizingMode",
+    "layoutPositioning",
+    "layoutSizingHorizontal",
+    "layoutSizingVertical",
+    "layoutGrow",
+    "layoutAlign",
+];
+
+/// Layer `node` with borders its own strokes can't carry (see [`border_copies`]) as a frame in its
+/// place (no fill, no clipping) holding the layer and the stroked copies above it, stretched to
+/// it, so they move, resize and fade as one: an auto layout lays the frame out as the item and
+/// its constraints resize the layer and copies together. The frame takes the layer's id (stacks,
+/// links and overrides find it), place, visibility, opacity, blend mode and export settings (an
+/// export draws the borders too), the layer a new id.
+/// Its layer blurs go on the frame too, blurring the layer and its borders as one.
+/// A component or instance keeps its place and identity (instances link to their component by
+/// it): all its borders, its own strokes the bottom run, become copies over its layers, outside
+/// its auto layout (see [`bordered_in_place`]).
+/// Other layers, and masks (a frame would stop them masking the layers above; see [`children`]),
+/// as they are.
+fn bordered(mut node: JsonMap<String, Value>) -> JsonMap<String, Value> {
+    if !node.contains_key(super::style::MORE_BORDERS) || node.get("isMask").and_then(Value::as_bool) == Some(true) {
+        return node;
+    }
+    let size = node.get("size").cloned().unwrap_or_else(|| json!({"x": 0.0, "y": 0.0}));
+    let abs = node.get("absoluteBoundingBox").cloned().unwrap_or_else(|| {
+        // A layer on the page: its transform is its place on the page.
+        let t = node.get("relativeTransform");
+        let at = |r: usize, c: usize| {
+            t.and_then(|t| t.get(r)).and_then(|r| r.get(c)).and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(if r == c {
+                1.0
+            } else {
+                0.0
+            })
+        };
+        let n = |k: &str| size.get(k).and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(0.0);
+        let world = Affine::new([at(0, 0), at(1, 0), at(0, 1), at(1, 1), at(0, 2), at(1, 2)]);
+        let bb = world.transform_rect_bbox(Rect::new(0.0, 0.0, n("x"), n("y")));
+        json!({"x": bb.x0, "y": bb.y0, "width": bb.width(), "height": bb.height()})
+    });
+    if matches!(node.get("type").and_then(Value::as_str), Some("COMPONENT" | "INSTANCE")) {
+        bordered_in_place(&mut node, abs);
+        return node;
+    }
+    // Layer blurs: of the whole, on the frame.
+    let mut blurs = Vec::new();
+    if let Some(Value::Array(effects)) = node.get_mut("effects") {
+        let (blur, rest): (Vec<Value>, Vec<Value>) =
+            std::mem::take(effects).into_iter().partition(|e| e.get("type").and_then(Value::as_str) == Some("LAYER_BLUR"));
+        *effects = rest;
+        blurs = blur;
+    }
+    let mut group = JsonMap::new();
+    if !blurs.is_empty() {
+        group.insert("effects".into(), Value::Array(blurs));
+    }
+    group.insert("type".into(), json!("FRAME"));
+    for k in ["id", "name", "relativeTransform", "constraints", "visible", "locked", "opacity", "blendMode", "exportSettings"] {
+        if let Some(v) = node.remove(k) {
+            group.insert(k.into(), v);
+        }
+    }
+    group.insert("size".into(), size);
+    group.insert("absoluteBoundingBox".into(), abs.clone());
+    group.insert("clipsContent".into(), json!(false));
+    group.insert("fills".into(), json!([]));
+    if let Some(id) = group.get("id").and_then(Value::as_str) {
+        node.insert("id".into(), json!(format!("{id}-bordered")));
+    }
+    node.insert("name".into(), group.get("name").cloned().unwrap_or_else(|| json!("Layer")));
+    node.insert("relativeTransform".into(), json!([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]));
+    node.insert("absoluteBoundingBox".into(), abs);
+    node.insert("visible".into(), json!(true));
+    // The layer and its copies fill the frame, whatever resizes it.
+    node.insert("constraints".into(), json!({"horizontal": "LEFT_RIGHT", "vertical": "TOP_BOTTOM"}));
+    let copies = border_copies(&mut node);
+    group.insert("children".into(), Value::Array(std::iter::once(Value::Object(node)).chain(copies).collect()));
+    group
+}
+
+/// [`bordered`] for a component or instance `node` (placed at `abs`): its own strokes and the
+/// borders it can't carry as stroked copies stretched over its layers, above them, out of its auto
+/// layout; it composites, fades and blurs them with its layers.
+/// One that clips its layers would clip the copies too: it clips no more, and its layers go into a
+/// frame of its size and corners that clips them in its place (see [`clipped_content`]), with the
+/// copies above that frame, outside its clip.
+fn bordered_in_place(node: &mut JsonMap<String, Value>, abs: Value) {
+    let mut own = JsonMap::new();
+    for k in ["strokes", "strokeWeight", "strokeAlign", "individualStrokeWeights"] {
+        if let Some(v) = node.remove(k) {
+            own.insert(k.into(), v);
+        }
+    }
+    if let Some(Value::Array(runs)) = node.get_mut(super::style::MORE_BORDERS) {
+        runs.insert(0, Value::Object(own));
+    }
+    if node.get("clipsContent").and_then(Value::as_bool) == Some(true) {
+        clipped_content(node, &abs);
+    }
+    let stacked = node.contains_key("layoutMode");
+    let copies: Vec<Value> = border_copies(node)
+        .into_iter()
+        .map(|mut c| {
+            if let Some(m) = c.as_object_mut() {
+                for k in ["opacity", "blendMode", "locked"] {
+                    m.remove(k);
+                }
+                m.insert("visible".into(), json!(true));
+                m.insert("relativeTransform".into(), json!([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]));
+                m.insert("absoluteBoundingBox".into(), abs.clone());
+                m.insert("constraints".into(), json!({"horizontal": "LEFT_RIGHT", "vertical": "TOP_BOTTOM"}));
+                if stacked {
+                    m.insert("layoutPositioning".into(), json!("ABSOLUTE"));
+                }
+            }
+            c
+        })
+        .collect();
+    let first_on_top = node.get("itemReverseZIndex").and_then(Value::as_bool) == Some(true);
+    let kids = node.entry("children").or_insert_with(|| json!([]));
+    if let Value::Array(kids) = kids {
+        if first_on_top {
+            // The first layer draws on top: the copies go first, the topmost first.
+            let old = std::mem::take(kids);
+            kids.extend(copies.into_iter().rev());
+            kids.extend(old);
+        } else {
+            kids.extend(copies);
+        }
+    }
+}
+
+/// Auto layout settings of a frame, which [`clipped_content`] hands to the frame inside it.
+const LAYOUT: [&str; 14] = [
+    "layoutMode",
+    "itemSpacing",
+    "primaryAxisAlignItems",
+    "counterAxisAlignItems",
+    "layoutWrap",
+    "counterAxisSpacing",
+    "paddingLeft",
+    "paddingTop",
+    "paddingRight",
+    "paddingBottom",
+    "itemReverseZIndex",
+    "strokesIncludedInLayout",
+    "primaryAxisSizingMode",
+    "counterAxisSizingMode",
+];
+
+/// Move the layers of clipping component or instance `node` (placed at `abs`) into a frame that
+/// clips them in its place: its size and corners, stretched to it, the only layer it lays out.
+/// `node` clips no more, so what it draws over that frame isn't clipped. Its auto layout goes to
+/// the frame, which fills it where it has a fixed size and hugs its layers where it hugs, so it
+/// still hugs them. The frame's id follows the component's, so an instance's matches its
+/// component's.
+fn clipped_content(node: &mut JsonMap<String, Value>, abs: &Value) {
+    let id = match (node.get("type").and_then(Value::as_str), node.get("id").and_then(Value::as_str)) {
+        (Some("INSTANCE"), Some(id)) => {
+            let main = node.get("componentId").and_then(Value::as_str).unwrap_or("main");
+            format!("{id};{main}-content")
+        }
+        (_, Some(id)) => format!("{id}-content"),
+        _ => "content".into(),
+    };
+    let mut content = JsonMap::new();
+    content.insert("type".into(), json!("FRAME"));
+    content.insert("id".into(), json!(id));
+    content.insert("name".into(), json!("Content"));
+    content.insert("visible".into(), json!(true));
+    content.insert("size".into(), node.get("size").cloned().unwrap_or_else(|| json!({"x": 0.0, "y": 0.0})));
+    content.insert("relativeTransform".into(), json!([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]));
+    content.insert("absoluteBoundingBox".into(), abs.clone());
+    content.insert("constraints".into(), json!({"horizontal": "LEFT_RIGHT", "vertical": "TOP_BOTTOM"}));
+    content.insert("clipsContent".into(), json!(true));
+    content.insert("fills".into(), json!([]));
+    for k in ["cornerRadius", "rectangleCornerRadii", "cornerSmoothing", "cornerStyle"] {
+        if let Some(v) = node.get(k) {
+            content.insert(k.into(), v.clone());
+        }
+    }
+    for k in LAYOUT {
+        if let Some(v) = node.remove(k) {
+            content.insert(k.into(), v);
+        }
+    }
+    if let Some(mode) = content.get("layoutMode").cloned() {
+        let row = mode.as_str() == Some("HORIZONTAL");
+        let sizing = |k: &str| content.get(k).cloned().unwrap_or_else(|| json!("FIXED"));
+        let (main, cross) = (sizing("primaryAxisSizingMode"), sizing("counterAxisSizingMode"));
+        // `node` lays out the frame alone, hugging it where it hugged its layers.
+        node.insert("layoutMode".into(), mode);
+        node.insert("itemSpacing".into(), json!(0.0));
+        node.insert("primaryAxisSizingMode".into(), main.clone());
+        node.insert("counterAxisSizingMode".into(), cross.clone());
+        let fill = |s: &Value| s.as_str() != Some("AUTO");
+        let item = |s: &Value| if fill(s) { "FILL" } else { "HUG" };
+        let (h, v) = if row { (item(&main), item(&cross)) } else { (item(&cross), item(&main)) };
+        content.insert("layoutSizingHorizontal".into(), json!(h));
+        content.insert("layoutSizingVertical".into(), json!(v));
+        if fill(&main) {
+            content.insert("layoutGrow".into(), json!(1));
+        }
+        if fill(&cross) {
+            content.insert("layoutAlign".into(), json!("STRETCH"));
+        }
+    }
+    content.insert("children".into(), node.remove("children").unwrap_or_else(|| json!([])));
+    node.insert("clipsContent".into(), json!(false));
+    node.insert("children".into(), json!([Value::Object(content)]));
+}
+
+/// The borders of `node` its own strokes can't carry (other widths or positions, see
+/// `style::MORE_BORDERS`), taken out of it, as stroked copies of it to draw right above it, bottom
+/// to top: same place, shape, dashes and ends, no fills and no effects.
+/// Each is named after the layer with " (border)"; a frame's, component's or instance's is an
+/// empty frame.
+pub(crate) fn border_copies(node: &mut JsonMap<String, Value>) -> Vec<Value> {
+    let Some(Value::Array(runs)) = node.remove(super::style::MORE_BORDERS) else { return Vec::new() };
+    let mut base = JsonMap::new();
+    for (k, v) in node.iter().filter(|(k, _)| !NOT_COPIED.contains(&k.as_str())) {
+        base.insert(k.clone(), v.clone());
+    }
+    match base.get("type").and_then(Value::as_str) {
+        Some("FRAME" | "GROUP" | "COMPONENT" | "INSTANCE") => {
+            base.insert("type".into(), json!("FRAME"));
+            base.insert("children".into(), json!([]));
+            base.insert("clipsContent".into(), json!(false));
+        }
+        // A boolean operation's shape is its operands.
+        Some("BOOLEAN_OPERATION") => {
+            let mut kids = node.get("children").cloned().unwrap_or_else(|| json!([]));
+            without_ids(&mut kids, 0);
+            base.insert("children".into(), kids);
+        }
+        _ => {}
+    }
+    let name = node.get("name").and_then(Value::as_str).unwrap_or("Layer");
+    base.insert("name".into(), json!(format!("{name} (border)")));
+    // A text's runs paint no glyphs of their own either.
+    if let Some(table) = base.get_mut("styleOverrideTable").and_then(Value::as_object_mut) {
+        for s in table.values_mut().filter_map(Value::as_object_mut) {
+            s.remove("fills");
+        }
+    }
+    base.insert("fills".into(), json!([]));
+    runs.into_iter()
+        .filter_map(|r| match r {
+            Value::Object(r) => {
+                let mut copy = base.clone();
+                copy.extend(r);
+                Some(Value::Object(copy))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// `v` (REST JSON) and the layers in it without ids.
+fn without_ids(v: &mut Value, depth: usize) {
+    if depth > 256 {
+        return;
+    }
+    match v {
+        Value::Array(a) => a.iter_mut().for_each(|k| without_ids(k, depth + 1)),
+        Value::Object(m) => {
+            m.remove("id");
+            if let Some(kids) = m.get_mut("children") {
+                without_ids(kids, depth + 1);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Layer `l`'s prototype link, export settings, layout grids (frames) and notes.
@@ -559,12 +874,28 @@ pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), 
             let breaks = bool_field(c, "shouldBreakMaskChain") == Some(true) || bool_field(c, "hasClippingMask") == Some(true);
             layer(cx, c, world, depth + 1, root).map(|n| (breaks, n))
         })
-        .flat_map(|(breaks, n)| match drawn_mask(&n) {
+        .flat_map(|(breaks, n)| {
             // Sketch also draws a mask with its own style, under what it clips; a FigCraft mask
-            // only clips, so a plain copy of it goes underneath.
+            // only clips, so a plain copy of it goes underneath, with its border copies (see
+            // `bordered`), and the mask only clips.
             // The copy ends an earlier mask's chain as the mask itself would.
-            Some(copy) => vec![(breaks, true, copy), (breaks, false, n)],
-            None => vec![(breaks, false, n)],
+            let copy = match drawn_mask(&n) {
+                Some(Value::Object(m)) => Some(Value::Object(bordered(m))),
+                _ => None,
+            };
+            let n = match n {
+                Value::Object(mut m) => {
+                    if m.get("isMask").and_then(Value::as_bool) == Some(true) {
+                        m.remove(super::style::MORE_BORDERS);
+                    }
+                    Value::Object(bordered(m))
+                }
+                other => other,
+            };
+            match copy {
+                Some(copy) => vec![(breaks, true, copy), (breaks, false, n)],
+                None => vec![(breaks, false, n)],
+            }
         })
         .collect();
     let mut out = Vec::new();
