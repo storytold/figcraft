@@ -313,7 +313,7 @@ fn a_thread_dragged_aside_stays_open_while_the_design_is_edited_and_reopens_at_i
     let beside = popover(&u);
     // Drag it aside by its header; the last move comes with the release and the pointer then goes,
     // as when a finger lifts.
-    let (from, to) = (beside.min + vec2(60.0, 20.0), beside.min + vec2(60.0, 320.0));
+    let (from, to) = (beside.min + vec2(60.0, 20.0), beside.min + vec2(-240.0, 220.0));
     u.button(from, true);
     for k in 1..=3 {
         u.frame(vec![Event::PointerMoved(from + (to - from) * (k as f32 / 4.0))]);
@@ -322,9 +322,11 @@ fn a_thread_dragged_aside_stays_open_while_the_design_is_edited_and_reopens_at_i
     u.frame(vec![Event::PointerMoved(to), release, Event::PointerGone]);
     u.frame(vec![]);
     let aside = popover(&u);
-    assert!(aside.min.distance(beside.min + vec2(0.0, 300.0)) < 1.0, "it lands where it was dropped: {beside:?} -> {aside:?}");
+    assert!(aside.min.distance(beside.min + vec2(-300.0, 200.0)) < 1.0, "it lands where it was dropped: {beside:?} -> {aside:?}");
     // The button's label is edited on the canvas while the thread stays open: the keys go to it.
-    let p = u.app.to_screen(104.0, 108.0);
+    // Its middle, clear of the selection's handles whatever the font's size.
+    let b = u.app.session.doc().unwrap().world_bounds(label).unwrap();
+    let p = u.app.to_screen((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0);
     double_click(&mut u, p);
     assert!(u.app.session.ds().unwrap().text_edit.is_some(), "editing the label");
     u.frame(vec![Event::Text("Shop".into())]);
@@ -405,6 +407,8 @@ fn thread_moved_aside() -> (Ui, u64) {
     click(&mut u, more.center());
     let item = labelled(&mut u, "Move aside", egui::Rect::EVERYTHING);
     click(&mut u, item.center());
+    // The frame after the move lays the window out in its new place.
+    u.frame(vec![]);
     (u, c)
 }
 
@@ -443,6 +447,61 @@ fn a_thread_moved_aside_stays_whole_on_a_canvas_that_narrows() {
     let p = canvas.left_bottom() + vec2(30.0, -80.0);
     click(&mut u, p);
     assert_eq!(comments(&u)["open"], c);
+}
+
+#[test]
+fn a_moved_thread_scrolls_above_the_timeline_and_accepts_a_reply() {
+    let (mut u, c) = thread_moved_aside();
+    for i in 0..12 {
+        u.app.run("comment.reply", json!({"id": c, "text": format!("Review note {i}")}));
+    }
+    u.size.y = 420.0;
+    crate::motion::set_open(&mut u.app, true);
+    u.app.ui.motion.timeline_h = 300.0;
+    u.frames(3, Vec::new);
+    let canvas = u.app.canvas.rect;
+    let thread = popover(&u);
+    assert!(canvas.height() < 200.0 && canvas.contains_rect(thread.shrink(0.5)), "{thread:?} on {canvas:?}");
+    let first = |u: &Ui| u.ctx.read_response(egui::Id::unique(("comment_msg_react", c, 0_usize))).unwrap().rect;
+    let before = first(&u);
+    u.frame(vec![
+        Event::PointerMoved(pos2(thread.center().x, before.center().y)),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            source: egui::MouseWheelSource::Unknown,
+            delta: vec2(0.0, -80.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    u.frames(5, Vec::new);
+    assert!(first(&u).top() < before.top(), "the messages scroll");
+    let reply = u.ctx.read_response(crate::comments::reply_id(c)).unwrap().rect;
+    assert!(thread.contains_rect(reply));
+    click(&mut u, reply.center());
+    u.frame(vec![Event::Text("Done".into())]);
+    key(&mut u, Key::Enter, Modifiers::NONE);
+    assert_eq!(u.app.session.doc().unwrap().comment(c).unwrap().replies.last().unwrap().text, "Done");
+}
+
+#[test]
+fn a_moved_thread_resumes_with_its_draft_after_narrow_properties_closes() {
+    let (mut u, c) = thread_moved_aside();
+    let field = crate::comments::reply_id(c);
+    let reply = u.ctx.read_response(field).unwrap().rect;
+    click(&mut u, reply.center());
+    u.frame(vec![Event::Text("In progress".into())]);
+    u.size.x = 390.0;
+    u.app.ui.mobile_panel = Some(crate::MobilePanel::Right);
+    u.frames(3, Vec::new);
+    assert!(u.app.canvas.rect.width() < 80.0);
+    assert!(u.ctx.read_response(field).is_none(), "the thread yields the strip to the canvas");
+    assert_eq!(comments(&u)["open"], c);
+    u.app.ui.mobile_panel = None;
+    u.frames(3, Vec::new);
+    assert!(u.app.canvas.rect.contains_rect(popover(&u).shrink(0.5)));
+    assert!(u.ctx.read_response(field).is_some());
+    assert_eq!(u.app.ui.comments.reply, "In progress");
 }
 
 #[test]

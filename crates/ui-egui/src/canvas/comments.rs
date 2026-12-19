@@ -1066,6 +1066,15 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
         app.ui.comments.close();
         return;
     };
+    let aside = app.ui.comments.aside;
+    let frame = popover_frame(&t);
+    let room = bounds.size() - frame.total_margin().sum();
+    // A side panel can leave only a strip of canvas. Keep the thread and its draft until
+    // the header buttons and a usable reply field fit again.
+    if aside.is_some() && (room.x < 120.0 || room.y < 96.0) {
+        app.ui.comments.mention = MentionPick::default();
+        return;
+    }
     let people = ds.doc.comment_people();
     let me = me(app);
     if c.is_unread(&me) && !previewing {
@@ -1076,7 +1085,6 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
     let mut pick = std::mem::take(&mut app.ui.comments.mention);
     let mut act: Option<Act> = None;
     let cx = ThreadCtx { c: &c, me: &me, people: &people };
-    let aside = app.ui.comments.aside;
     // A moved window stays whole inside `bounds` as they are now (a panel widened since): at its
     // last size, while the moved place is kept for when there's room again.
     let inside = |p: Pos2, size: Vec2| p.clamp(bounds.min, (bounds.max - size).max(bounds.min));
@@ -1084,17 +1092,19 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
     let at = aside.map_or_else(|| popover_pos(anchor, bounds), |p| inside(p, last));
     let mut moved_to: Option<Pos2> = None;
     let mut asked = false;
-    let shown = egui::Area::new(Id::unique("comment_thread"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(at)
+    let area = egui::Area::new(Id::unique("comment_thread")).order(egui::Order::Foreground).fixed_pos(at);
+    let area = if aside.is_some() { area.constrain_to(bounds) } else { area };
+    let shown = area
         .show(ctx, |ui| {
             // Where it shows: egui moves a window that would leave the screen up or left of `at`.
             let at = ui.max_rect().min;
-            let frame = popover_frame(&t);
             let default_width = POPOVER_W - 24.0;
-            let width = if aside.is_some() { default_width.min(bounds.width() - frame.total_margin().sum().x).max(0.0) } else { default_width };
+            let width = if aside.is_some() { default_width.min(room.x) } else { default_width };
             frame.show(ui, |ui| {
                 ui.set_width(width);
+                if aside.is_some() {
+                    ui.set_max_height(room.y);
+                }
                 let grip = ui
                     .allocate_ui_with_layout(vec2(width, 24.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if icons::button(ui, Icon::Close, 24.0, false, tr("Close")).clicked() {
@@ -1140,7 +1150,7 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
                                 egui::Label::new(egui::RichText::new(tr("Comment")).font(semibold(12.0)).color(t.text)).truncate().selectable(false),
                             );
                         });
-                        ui.interact(handle, Id::new(("comment_thread_move", id)), egui::Sense::drag())
+                        ui.interact(handle, Id::unique(("comment_thread_move", id)), egui::Sense::drag())
                     })
                     .inner;
                 if grip.drag_started()
@@ -1166,12 +1176,26 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
                     ctx.set_cursor_icon(egui::CursorIcon::Grab);
                 }
                 ui.add_space(8.0);
-                egui::ScrollArea::vertical().hscroll(width < default_width).max_height(320.0).show(ui, |ui| {
+                // Leave at least a composer row. A multiline reply or its mention list can
+                // scroll independently in the remaining space.
+                let mut messages = egui::ScrollArea::vertical().hscroll(width < default_width).max_height(320.0);
+                if aside.is_some() {
+                    let remaining = ui.available_height() - ui.spacing().item_spacing.y;
+                    let reply_height = (remaining * 0.35).max(36.0);
+                    messages = messages.min_scrolled_height(0.0).max_height((remaining - reply_height).clamp(0.0, 320.0));
+                }
+                messages.show(ui, |ui| {
                     for (i, m) in c.messages().enumerate() {
                         message(ui, &cx, i, m, &mut editing, &mut pick, &mut act);
                     }
                 });
-                if composer(ui, reply_id(id), &mut reply, tr("Reply"), &people, &me, &mut pick) {
+                let mut compose = |ui: &mut Ui| composer(ui, reply_id(id), &mut reply, tr("Reply"), &people, &me, &mut pick);
+                let post = if aside.is_some() {
+                    egui::ScrollArea::vertical().id_salt("thread_reply").min_scrolled_height(0.0).show(ui, compose).inner
+                } else {
+                    compose(ui)
+                };
+                if post {
                     act = Some(Act::Run("comment.reply", json!({"id": id, "text": reply.trim()})));
                 }
             });
