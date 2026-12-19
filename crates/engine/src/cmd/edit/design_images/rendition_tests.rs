@@ -14,6 +14,18 @@ fn png(color: [u8; 4], width: u32) -> Vec<u8> {
 const SOURCE: [u8; 4] = [15, 139, 73, 255];
 const AUTHORED: [u8; 4] = [224, 71, 127, 255];
 
+#[test]
+fn supplied_originals_share_a_decoded_pixel_allowance() {
+    let first = png(SOURCE, 3);
+    let other = png(AUTHORED, 4);
+    let rows = json!({
+        (figcraft_format::fig::image_reference(&first)): STANDARD.encode(first),
+        (figcraft_format::fig::image_reference(&other)): STANDARD.encode(other),
+    });
+    assert_eq!(supplied_with_pixels(Some(&rows), 56).unwrap().len(), 2);
+    assert_eq!(supplied_with_pixels(Some(&rows), 55).unwrap_err(), "image data exceeds the paste decoded pixel limit");
+}
+
 fn fixture() -> (String, Value, ImageFilters) {
     let filters = ImageFilters {
         exposure: 0.25,

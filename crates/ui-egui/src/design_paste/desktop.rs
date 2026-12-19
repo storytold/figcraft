@@ -92,10 +92,12 @@ pub(crate) fn poll(app: &mut FigApp) {
     };
     if !app.windows.exists(p.window) || !app.session.docs.iter().any(|d| d.uid == p.uid) {
         app.design_paste.pending = None;
-        return;
+        return super::appearances::poll(app);
     }
-    if app.windows.current != p.window || app.control_synthetic || app.session.ds().is_ok_and(|d| d.interaction.is_some() || d.text_preview.is_some())
-    {
+    if app.windows.current != p.window {
+        return super::appearances::poll(app);
+    }
+    if app.control_synthetic || app.session.ds().is_ok_and(|d| d.interaction.is_some() || d.text_preview.is_some()) {
         return;
     }
     let result = match p.result.try_recv() {
@@ -142,14 +144,21 @@ fn read_fills(dir: Option<&Path>, source: &figcraft_engine::cmd::edit::DesignCli
     let cache = dir.map(|d| d.join(CACHE).join(&source.file));
     let mut map = serde_json::Map::new();
     let mut absent = Vec::new();
-    let mut budget = MAX_TOTAL;
+    let mut budget = design_images::RecoveryBudget::new(MAX_TOTAL);
     let mut disk_left = MAX_TOTAL;
     for key in refs {
         if let Some(bytes) = cache.as_ref().and_then(|c| file_access::read_capped(c.join(&key), disk_left.min(MAX_BYTES) as u64).ok()) {
             disk_left -= bytes.len();
-            if figcraft_format::fig::image_reference(&bytes) == key && design_images::readable(&bytes) {
-                budget -= bytes.len();
-                map.insert(key, Value::String(STANDARD.encode(bytes)));
+            if figcraft_format::fig::image_reference(&bytes) == key {
+                // Downloading the same bytes cannot fix a decode failure or a full budget.
+                match budget.accept_cached_original(&bytes) {
+                    Ok(()) => {
+                        map.insert(key, Value::String(STANDARD.encode(bytes)));
+                    }
+                    Err(why) => {
+                        problem.get_or_insert(why);
+                    }
+                }
                 continue;
             }
         }
@@ -174,7 +183,6 @@ fn read_fills(dir: Option<&Path>, source: &figcraft_engine::cmd::edit::DesignCli
             map.insert(key, Value::String(STANDARD.encode(bytes)));
         }
     };
-    let mut budget = design_images::RecoveryBudget::new(budget);
     let (direct, direct_issue) = design_images::fetch_signed(&source.images, &absent, &mut budget);
     absent.retain(|k| !direct.contains_key(k));
     accept(direct);
@@ -188,7 +196,7 @@ fn read_fills(dir: Option<&Path>, source: &figcraft_engine::cmd::edit::DesignCli
             problem = problem.or(note);
             accept(images);
         } else {
-            problem = problem.or(direct_issue).or(Some(SETUP));
+            problem.get_or_insert(unauthenticated_note(direct_issue));
         }
     }
     if let (Some(dir), Some(token)) = (dir, token) {
@@ -197,18 +205,35 @@ fn read_fills(dir: Option<&Path>, source: &figcraft_engine::cmd::edit::DesignCli
     (Value::Object(map), renditions, problem)
 }
 
+fn unauthenticated_note(issue: Option<&'static str>) -> &'static str {
+    match issue {
+        None | Some(design_images::SIGNED_ACCESS_DENIED) => SETUP,
+        Some(other) => other,
+    }
+}
+
 /// Stop adding cache files at 512 MiB. The paste itself still receives all of its images.
 pub(super) fn cache_space(file_folder: &Path) -> usize {
     let mut room = 512 * 1024 * 1024_usize;
     let Some(root) = file_folder.parent() else { return 0 };
-    let Ok(folders) = std::fs::read_dir(root) else { return room };
+    let folders = match std::fs::read_dir(root) {
+        Ok(folders) => folders,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return room,
+        Err(_) => return 0,
+    };
     let mut inspected = 0;
-    for folder in folders.flatten() {
-        if !folder.file_type().is_ok_and(|t| t.is_dir()) {
+    for folder in folders {
+        let Ok(folder) = folder else { return 0 };
+        let Ok(kind) = folder.file_type() else { return 0 };
+        if !kind.is_dir() {
+            if kind.is_symlink() {
+                return 0;
+            }
             continue;
         }
         let Ok(files) = std::fs::read_dir(folder.path()) else { return 0 };
-        for file in files.flatten() {
+        for file in files {
+            let Ok(file) = file else { return 0 };
             inspected += 1;
             if inspected >= 16384 {
                 return 0;
@@ -266,6 +291,20 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn expired_links_offer_setup_but_preserve_unrelated_failures() {
+        assert_eq!(unauthenticated_note(Some(design_images::SIGNED_ACCESS_DENIED)), SETUP);
+        assert_eq!(unauthenticated_note(Some("rate limit")), "rate limit");
+    }
+
+    #[test]
+    fn only_a_missing_cache_gets_an_unchecked_allowance() {
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(cache_space(&exe.join("file")), 0);
+        let missing = std::env::temp_dir().join(format!("figcraft-missing-cache-{}", std::process::id()));
+        assert_eq!(cache_space(&missing.join("file")), 512 * 1024 * 1024);
+    }
+
+    #[test]
     fn completion_pastes_in_one_step_and_never_targets_a_changed_document() {
         // An original clipboard archive, generated through the same commands as a user file.
         let mut source = Session::new();
@@ -290,6 +329,14 @@ mod tests {
             if change {
                 app.session.execute("shape.ellipse", &json!({"width":30,"height":30})).unwrap();
                 app.session.execute("edit.undo", &json!({})).unwrap();
+            }
+            if !change && !gesture {
+                let window = crate::windows::push(&mut app, Default::default(), Default::default());
+                app.design_paste.pending.as_mut().unwrap().window = window;
+                app.design_paste.appearances = Some(super::super::appearances::completed_for_test());
+                poll(&mut app);
+                assert!(app.design_paste.appearances.is_none());
+                app.design_paste.pending.as_mut().unwrap().window = 0;
             }
             let count = app.session.doc().unwrap().nodes().count();
             send.send((Value::Null, Value::Null, None)).unwrap();

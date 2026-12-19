@@ -22,8 +22,7 @@ pub fn valid_reference(key: &str) -> bool {
     key.len() == 40 && key.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-/// Use the renderer's guarded decoder to reject truncated or unsupported pixels. A successful
-/// decode is cached under the same content hash that the importer and canvas use later.
+/// Pixel allowance for a batch of clipboard raster images.
 pub const MAX_RENDITION_PIXELS: u64 = 96_000_000;
 
 /// Bounds a set of previously verified still PNGs without decoding it a second time.
@@ -36,17 +35,32 @@ pub fn rendition_pixels(bytes: &[u8]) -> Option<u64> {
     Some(u64::from(width) * u64::from(height))
 }
 
-pub fn readable(bytes: &[u8]) -> bool {
-    let mut scratch = figcraft_doc::Document::new("Image");
+/// Charge dimensions before invoking the full decoder, even if the body later proves unreadable.
+pub fn validate_raster(bytes: &[u8], pixels: &mut u64) -> Result<(), &'static str> {
+    const INVALID: &str = "image data contains an unreadable or oversized image";
     if bytes.len() > MAX_BYTES {
-        return false;
+        return Err(INVALID);
     }
-    let Ok((hash, w, h)) = figcraft_format::add_image(&mut scratch, bytes.to_vec()) else { return false };
-    u64::from(w) * u64::from(h) <= 64_000_000
+    let count =
+        figcraft_format::charge_raster_pixels(bytes, pixels).map_err(|_| INVALID)?.ok_or("image data exceeds the paste decoded pixel limit")?;
+    let mut scratch = figcraft_doc::Document::new("Image");
+    let (hash, w, h) = figcraft_format::add_image(&mut scratch, bytes.to_vec()).map_err(|_| INVALID)?;
+    if w != 0
+        && h != 0
+        && u64::from(w) * u64::from(h) <= count
         && figcraft_render::images::get(&hash, scratch.images.get(&hash), &Default::default(), scratch.color_profile).is_some()
+    {
+        Ok(())
+    } else {
+        Err(INVALID)
+    }
 }
 
 pub(super) fn supplied(input: Option<&Value>) -> Result<BTreeMap<String, Vec<u8>>, &'static str> {
+    supplied_with_pixels(input, MAX_RENDITION_PIXELS)
+}
+
+fn supplied_with_pixels(input: Option<&Value>, mut pixels: u64) -> Result<BTreeMap<String, Vec<u8>>, &'static str> {
     let mut images = BTreeMap::new();
     let Some(input) = input else { return Ok(images) };
     let map = input.as_object().filter(|m| m.len() <= MAX_COUNT).ok_or("imageData must map at most 128 image references to base64")?;
@@ -58,9 +72,10 @@ pub(super) fn supplied(input: Option<&Value>) -> Result<BTreeMap<String, Vec<u8>
         let limit = remaining.min(MAX_BYTES);
         let data = data.as_str().filter(|s| s.len() <= limit.div_ceil(3) * 4).ok_or("imageData exceeds the paste byte limit")?;
         let bytes = STANDARD.decode(data).map_err(|_| "imageData must contain base64 raster images")?;
-        if bytes.len() > limit || !readable(&bytes) {
+        if bytes.len() > limit {
             return Err("imageData contains an unreadable or oversized image");
         }
+        validate_raster(&bytes, &mut pixels)?;
         remaining -= bytes.len();
         images.insert(key.clone(), bytes);
     }
@@ -70,7 +85,7 @@ pub(super) fn supplied(input: Option<&Value>) -> Result<BTreeMap<String, Vec<u8>
 #[cfg(not(target_arch = "wasm32"))]
 mod remote;
 #[cfg(not(target_arch = "wasm32"))]
-pub use remote::{RecoveryBudget, fetch, fetch_appearances, fetch_signed};
+pub use remote::{RecoveryBudget, SIGNED_ACCESS_DENIED, fetch, fetch_appearances, fetch_signed};
 
 mod renditions;
 pub use renditions::apply_renditions;

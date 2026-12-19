@@ -66,11 +66,7 @@ pub(super) fn read(dir: Option<&Path>, doc: &figcraft_doc::Document) -> Value {
         }
         let Ok(bytes) = figcraft_engine::file_access::read_capped(path, budget.min(design_images::MAX_BYTES) as u64) else { continue };
         budget -= bytes.len();
-        if bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-            && let Some(count) = design_images::rendition_pixels(&bytes).filter(|count| *count <= pixels)
-            && design_images::readable(&bytes)
-        {
-            pixels -= count;
+        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && design_images::validate_raster(&bytes, &mut pixels).is_ok() {
             rows.push(json!({"imageRef":key,"filters":filters,"data":STANDARD.encode(bytes)}));
         }
     }
@@ -136,6 +132,13 @@ pub(super) struct Pending {
     uid: u64,
     revision: u64,
     result: Receiver<Result<MatchedAppearances, String>>,
+}
+
+#[cfg(test)]
+pub(super) fn completed_for_test() -> Pending {
+    let (send, result) = std::sync::mpsc::channel();
+    send.send(Err("No matching images".into())).unwrap();
+    Pending { window: 0, uid: 0, revision: 0, result }
 }
 
 fn start(app: &mut FigApp, file: Value) {
