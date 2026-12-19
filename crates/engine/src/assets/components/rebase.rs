@@ -235,7 +235,7 @@ pub fn rebase_instance_with(doc: &mut Document, inst: NodeId, mains: &mut MainPa
                 .into_iter()
                 .filter(|g| !matches!(g.as_str(), "name" | "exports" | "interactions") && !from_variables.contains(&g.as_str()))
                 .chain(rebound_groups(n, m).into_iter().map(str::to_string))
-                .filter(|g| placed_source.is_some() || !matches!(g.as_str(), "resizing" | "modes"))
+                .filter(|g| placed_source.is_some() || !matches!(g.as_str(), "resizing" | "modes" | "props"))
                 .collect();
             let named = if placed_source.is_some() { n.name != m.name } else { n.name != default_instance_name(doc, component) };
             if named {
@@ -259,8 +259,8 @@ pub fn rebase_instance_with(doc: &mut Document, inst: NodeId, mains: &mut MainPa
     }
     if let Some(n) = doc.node_mut(inst) {
         n.source = root_base;
-        // A top-level instance's resizing and modes are its own (a nested one's override its main
-        // layer's).
+        // A top-level instance's resizing, modes and bound properties are its own (a nested one's
+        // override its main layer's).
         n.overrides.retain(|g| {
             !matches!(g.as_str(), "component" | "props" | "position") && (placed_source.is_some() || !matches!(g.as_str(), "resizing" | "modes"))
         });
