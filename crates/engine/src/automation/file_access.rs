@@ -779,19 +779,37 @@ pub fn save_native_file<Held>(
     extra_stores: &[Arc<dyn figcraft_doc::ImageLoader>],
     before_replace: impl FnOnce() -> Result<Held>,
 ) -> Result<u64> {
+    save_native_stamped(path, doc, thumbnail_png, versions, branches, extra_stores, before_replace).map(|(bytes, _)| bytes)
+}
+
+/// Also return the saved generation for the editor's deferred acknowledgement.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn save_native_stamped<Held>(
+    path: impl AsRef<Path>,
+    doc: &figcraft_doc::Document,
+    thumbnail_png: Option<&[u8]>,
+    versions: &[figcraft_format::Version],
+    branches: &[figcraft_format::Branch],
+    extra_stores: &[Arc<dyn figcraft_doc::ImageLoader>],
+    before_replace: impl FnOnce() -> Result<Held>,
+) -> Result<(u64, Option<Stamp>)> {
     let path = path.as_ref();
     let dest = allow(path, Access::Write)?;
     let mut refused = None;
-    let check = || {
+    let mut generation = None;
+    let check = |staged: &Path| {
+        // The rename preserves the staged file's identity and timestamps.
+        // Reading the destination after returning would race the next writer.
+        generation = stamp(staged).ok();
         before_replace().map_err(|e| {
             let format_error = figcraft_format::FormatError::Io(e.to_string());
             refused = Some(e);
             format_error
         })
     };
-    let written = figcraft_format::save_file_with_history(doc, &dest, thumbnail_png, versions, branches, extra_stores, check);
+    let written = figcraft_format::save_file_with_staged_check(doc, &dest, thumbnail_png, versions, branches, extra_stores, check);
     // The refusal keeps its own error, not the format crate's wording of it.
-    refused.map_or_else(|| written.map_err(|e| EngineError::Other(e.to_string())), Err)
+    refused.map_or_else(|| written.map(|bytes| (bytes, generation)).map_err(|e| EngineError::Other(e.to_string())), Err)
 }
 
 /// Write `bytes` to `path` through a uniquely named staging file and one atomic rename (see

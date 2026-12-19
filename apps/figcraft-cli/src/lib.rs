@@ -28,6 +28,7 @@ mod args;
 mod diff;
 mod files;
 mod live;
+mod merge_file;
 mod perf;
 
 use std::ffi::OsString;
@@ -95,6 +96,7 @@ fn dispatch(cli: Cli, io: &mut Io) -> CliResult<i32> {
     }
     match cli.command {
         Command::Info(a) => confined(&a.roots, || files::info(&a.file, a.json, io)),
+        Command::MergeFile(a) => confined(&a.roots, || merge_file::run(&a)),
         Command::Diff(a) => confined(&a.roots, || diff::diff(&a.a, &a.b, a.json, io)),
         Command::Export(a) => {
             let target = files::Target {

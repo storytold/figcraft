@@ -130,3 +130,17 @@ fn a_revert_while_a_save_is_written_keeps_the_file() {
 fn closing_without_saving_while_a_save_is_written_keeps_the_file() {
     discarded_while_written("close", "file.close", json!({"force": true}));
 }
+
+#[test]
+fn background_acknowledgement_does_not_adopt_a_later_writers_generation() {
+    let path = file("generation");
+    let mut s = Session::new();
+    let saved = PreparedNativeSave::prepare(&mut s, &json!({"path":path})).unwrap().unwrap().write().unwrap();
+    let our_stamp = crate::file_access::stamp(&path).unwrap();
+    figcraft_format::save_file(&figcraft_doc::Document::new("Other"), std::path::Path::new(&path), None).unwrap();
+    saved.commit(&mut s);
+    assert_eq!(s.ds().unwrap().on_disk.as_ref(), Some(&our_stamp));
+    s.execute("page.rename", &json!({"name":"Edit"})).unwrap();
+    assert!(s.execute("file.save", &json!({})).unwrap_err().to_string().contains("changed on disk"));
+    std::fs::remove_file(path).unwrap();
+}

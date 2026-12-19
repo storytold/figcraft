@@ -14,14 +14,15 @@
 //! styles, variables, comments, in another id space) gets new ids there as it merges
 //! ([`super::branch_ids`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub use figcraft_collab::merge::Side;
 use figcraft_collab::merge::{self, Conflict, Key, Plan};
 use figcraft_collab::{Change, Entry, Prop, Target};
 use figcraft_doc::ids::space_of;
-use figcraft_doc::{Document, NodeId};
+use figcraft_doc::plugin_store::{MAX_PLUGIN_STORES, plugin_store_refusal};
+use figcraft_doc::{Document, NodeId, PublishedLibrary};
 use figcraft_format::Branch;
 pub use figcraft_format::BranchState;
 use serde::Serialize;
@@ -31,6 +32,235 @@ use crate::cmd::CommandSpec;
 use crate::devcompare::{self, ChangeKind, LayerChange, PropChange};
 use crate::params::{get, string};
 use crate::{DocState, EngineError, Result, Session, bad, normalize, spec};
+
+/// Merge independently saved copies of a design. Both copies may have allocated
+/// the same ids since the fork. Move incoming additions and their references
+/// above the ids in all three copies before comparing properties. Incoming
+/// embedded branches and saved versions that hold those additions follow the
+/// same mapping.
+pub fn merge_documents(base: &Document, local_file: &figcraft_format::Loaded, remote_file: &mut figcraft_format::Loaded) -> Result<Document> {
+    let (ours, theirs) = (&local_file.doc, &remote_file.doc);
+    // A later merge from a branch whose ids changed can otherwise apply an
+    // edit to an unrelated layer that still occupies the old number.
+    for node in base.nodes() {
+        if [ours, theirs].iter().any(|doc| doc.node(node.id).is_some_and(|n| n.guid != node.guid)) {
+            return Err(EngineError::Other(format!("layer {} has changed identity", node.id.0)));
+        }
+    }
+    for side in [ours, theirs] {
+        check_moved_assets(base, side)?;
+    }
+    let renamed = super::branch_ids::independent(base, local_file, remote_file).map_err(EngineError::Other)?;
+    let theirs = &remote_file.doc;
+    let incoming = renamed.as_ref().map_or(theirs, |(r, _)| &r.doc);
+    let plan = merge::plan(base, incoming, ours).map_err(|e| EngineError::Other(e.to_string()))?;
+    let (mut merged, touched) = plan.merge(ours, Side::Branch, &|_| None).map_err(|e| EngineError::Other(e.to_string()))?;
+    if let Some((r, moved)) = &renamed {
+        merged.reserve_ids(r.last);
+        record_moved_assets(&mut merged, ours, theirs, moved)?;
+    }
+    // Past these limits a file keeps only some of its plugin data.
+    let stores = &merged.plugin_data;
+    if stores.len() > MAX_PLUGIN_STORES || stores.iter().any(|(id, data)| plugin_store_refusal(id, data).is_some()) {
+        return Err(EngineError::Other("the merged file would hold more plugin data than it can keep".into()));
+    }
+    // In-app branches have their own names and opening pages. Independent
+    // copies share these fields. Publications live outside the merge plan too.
+    merged.name = file_field("name", &base.name, &ours.name, &incoming.name)?;
+    let choice = crate::cmd::page::opening_choice;
+    let opening = file_field("opening page", &choice(base), &choice(ours), &choice(incoming))?;
+    merged.current_page = opening.or_else(|| ours.current_page.filter(|id| merged.pages.contains(id))).or_else(|| merged.first_page());
+    // PublishedLibrary's PartialEq only compares manifests. Two concurrent
+    // publishes can have identical version counters and different content.
+    let publication = |doc: &Document| {
+        doc.published
+            .as_ref()
+            .map(|p| figcraft_format::to_json(&p.doc).map(|value| (p.manifest.clone(), value)))
+            .transpose()
+            .map_err(|e| EngineError::Other(e.to_string()))
+    };
+    let (original, local, remote) = (publication(base)?, publication(ours)?, publication(incoming)?);
+    let publisher = if local == original {
+        incoming
+    } else if remote != original && local != remote {
+        return Err(EngineError::Other("conflicting published library snapshots".into()));
+    } else {
+        ours
+    };
+    merged.published = publisher.published.clone();
+    // A publication names what it published by number. Check the final design
+    // so that neither incoming edits nor renumbering can reuse that number.
+    if let Some(publication) = merged.published.as_deref() {
+        let components = published_layers(publication);
+        let moved = local == original && renamed.as_ref().is_some_and(|(_, ids)| ids.nodes.iter().any(|id| components.contains_key(id)));
+        if moved || different_layers(&components, base, &merged) || claims_another(publication, base, publisher, &merged) {
+            return Err(EngineError::Other("conflicting published library: it would name the other side's layers or assets".into()));
+        }
+    }
+    merged.mark_dirty(touched);
+    normalize(&mut merged, ours);
+    if let Some(problem) = merged.validate().first() {
+        return Err(EngineError::Other(format!("invalid merged design: {problem}")));
+    }
+    Ok(merged)
+}
+
+/// Document plugin data under which a Git merge records the style, variable and collection ids
+/// that two copies had both given out, each with what kept the id (`<id>@<content>`).
+pub(crate) const MOVED_ASSETS: &str = "figcraft.merge";
+
+/// The content of the style, variable or collection `id`, as a short token.
+fn asset_token(doc: &Document, id: &str) -> Result<Option<String>> {
+    let json = if let Some(style) = doc.styles.iter().find(|s| s.id == id) {
+        serde_json::to_vec(style)
+    } else if let Some(variable) = doc.variables.get_by_id(id) {
+        serde_json::to_vec(variable)
+    } else if let Some(collection) = doc.variables.collection_by_id(id) {
+        serde_json::to_vec(collection)
+    } else {
+        return Ok(None);
+    };
+    let json = json.map_err(|e| EngineError::Other(e.to_string()))?;
+    // FNV-1a: stored in files, so it must not change between builds.
+    let hash = json.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3));
+    Ok(Some(format!("{hash:016x}")))
+}
+
+// Assets have no layer GUID. Where a merge since `base` moved one off an id,
+// `base` may be from the line it came from: then its references by that number
+// mean the moved asset, so only a base holding what kept the number can be used.
+fn check_moved_assets(base: &Document, side: &Document) -> Result<()> {
+    let Some(records) = side.plugin_data.get(MOVED_ASSETS) else { return Ok(()) };
+    let known = base.plugin_data.get(MOVED_ASSETS);
+    for record in records.keys().filter(|r| known.is_none_or(|k| !k.contains_key(*r))) {
+        let Some((id, kept)) = record.rsplit_once('@') else { continue };
+        if asset_token(base, id)?.is_some_and(|token| token != kept) {
+            return Err(EngineError::Other(format!("ambiguous asset id {id} after renumbering")));
+        }
+    }
+    Ok(())
+}
+
+fn record_moved_assets(merged: &mut Document, ours: &Document, theirs: &Document, moved: &super::branch_ids::Wanted) -> Result<()> {
+    for id in moved.styles.iter().chain(&moved.variables).chain(&moved.collections) {
+        if let Some(token) = asset_token(ours, id)? {
+            // A token shared by both original assets cannot identify which
+            // line of development a later base came from.
+            let kept = if asset_token(theirs, id)?.as_deref() == Some(&token) { "" } else { &token };
+            merged.plugin_data.entry(MOVED_ASSETS.into()).or_default().insert(format!("{id}@{kept}"), String::new());
+        }
+    }
+    Ok(())
+}
+
+fn published_layers(publication: &PublishedLibrary) -> BTreeMap<NodeId, figcraft_doc::NodeGuid> {
+    let mut layers = BTreeMap::new();
+    for component in &publication.manifest.components {
+        for id in publication.doc.subtree(component.id) {
+            if let Some(node) = publication.doc.node(id) {
+                layers.insert(id, node.guid);
+            }
+        }
+    }
+    layers
+}
+
+fn different_layers(layers: &BTreeMap<NodeId, figcraft_doc::NodeGuid>, base: &Document, doc: &Document) -> bool {
+    layers.iter().any(|(&id, &guid)| doc.node(id).is_some_and(|n| n.guid != guid || (guid.is_zero() && !base.contains(id))))
+}
+
+/// Restoring a retained version keeps the file's current publication. Even a
+/// number missing from the live design can then name an unrelated component.
+pub fn check_published_history(base: &Document, main: &Document, versions: &[figcraft_format::Version]) -> Result<()> {
+    let Some(publication) = main.published.as_deref() else { return Ok(()) };
+    let layers = published_layers(publication);
+    if !layers.is_empty() {
+        for v in versions {
+            let doc = v.document().map_err(|e| EngineError::Other(e.to_string()))?;
+            if different_layers(&layers, base, &doc) {
+                return Err(EngineError::Other("conflicting published library: restoring a version would change component identity".into()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether a published id would now name a different item in the merged design.
+fn claims_another(publication: &PublishedLibrary, base: &Document, publisher: &Document, merged: &Document) -> bool {
+    let manifest = &publication.manifest;
+    // Assets have no GUID. Compare with the publisher's live assets after
+    // remapping, which may include unpublished edits to the same asset.
+    manifest.styles.iter().any(|s| base.style(&s.id).is_none() && merged.style(&s.id).is_some_and(|o| publisher.style(&s.id) != Some(o)))
+        || manifest.variables.iter().any(|v| {
+            base.variables.get_by_id(&v.id).is_none()
+                && merged.variables.get_by_id(&v.id).is_some_and(|o| publisher.variables.get_by_id(&v.id) != Some(o))
+        })
+        || manifest.collections.iter().any(|c| {
+            base.variables.collection_by_id(&c.id).is_none()
+                && merged.variables.collection_by_id(&c.id).is_some_and(|o| publisher.variables.collection_by_id(&c.id) != Some(o))
+        })
+}
+
+/// Check that each active embedded branch of a Git-merged `main` can still be reviewed and merged
+/// in the app. Opening a branch hands out ids above the branch's own layers in its id space, so one
+/// whose space `main` now uses further, or another branch has, moves to a space of its own.
+/// Existing additions can share a space when their ids do not overlap.
+pub fn keep_reviewable(branches: &mut [Branch], main: &Document) -> Result<()> {
+    let spaces = branches.iter().flat_map(|b| [b.client, b.head.highest_id_space()]);
+    let mut top = spaces.chain([main.highest_id_space()]).max().unwrap_or(0);
+    let mut additions = BTreeSet::new();
+    let mut clients = BTreeMap::<u32, usize>::new();
+    for branch in branches.iter().filter(|b| b.state == BranchState::Active) {
+        *clients.entry(branch.client).or_default() += 1;
+        let old: BTreeSet<_> = super::branch_ids::allocated_ids(&branch.base).collect();
+        for id in super::branch_ids::allocated_ids(&branch.head).collect::<BTreeSet<_>>().difference(&old) {
+            if !additions.insert(*id) {
+                return Err(EngineError::Other(format!("embedded branch {} has overlapping layer ids", branch.id)));
+            }
+        }
+    }
+    for branch in branches.iter_mut().filter(|b| b.state == BranchState::Active) {
+        let shared_space = clients.get(&branch.client).is_some_and(|count| *count > 1);
+        let (base, head) = (&branch.base, &branch.head);
+        let refused = |why: &str| EngineError::Other(format!("embedded branch {} {why}", branch.id));
+        if base.nodes().any(|n| main.node(n.id).is_some_and(|m| m.guid != n.guid)) {
+            return Err(refused("has overlapping layer ids"));
+        }
+        let style = head.styles.iter().any(|s| base.style(&s.id).is_none() && main.style(&s.id).is_some_and(|m| m != s));
+        let variable = head
+            .variables
+            .variables
+            .iter()
+            .any(|v| base.variables.get_by_id(&v.id).is_none() && main.variables.get_by_id(&v.id).is_some_and(|m| m != v));
+        let collection = head
+            .variables
+            .collections
+            .iter()
+            .any(|c| base.variables.collection_by_id(&c.id).is_none() && main.variables.collection_by_id(&c.id).is_some_and(|m| m != c));
+        let added = |d: &Document, id: u64| d.comments.iter().find(|c| c.id == id).cloned();
+        let comment = head.comments.iter().any(|c| added(base, c.id).is_none() && added(main, c.id).is_some_and(|m| m != *c));
+        if style || variable || collection || comment {
+            return Err(refused("adds something under an id the merged file gave to something else"));
+        }
+        merge::plan(base, head, main).map_err(|e| refused(&format!("could not be reviewed: {e}")))?;
+        let own = head.ids().filter(|n| space_of(n.0) == branch.client).map(|n| n.0).max();
+        if branch.client != 0 && (shared_space || super::branch_ids::highest_in(main, branch.client) > own) {
+            top = top.checked_add(1).ok_or_else(|| refused("has no id space left"))?;
+            branch.client = top;
+        }
+    }
+    Ok(())
+}
+
+fn file_field<T: PartialEq + Clone>(name: &str, base: &T, ours: &T, theirs: &T) -> Result<T> {
+    if ours == base {
+        Ok(theirs.clone())
+    } else if theirs == base || ours == theirs {
+        Ok(ours.clone())
+    } else {
+        Err(EngineError::Other(format!("conflicting edits to the file's {name}")))
+    }
+}
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![

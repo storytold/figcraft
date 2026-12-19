@@ -6,7 +6,7 @@ use figcraft_doc::{Document, NodeId};
 
 use crate::change::{Change, Json, Prop};
 use crate::frac::{self, FIRST_KEY, KEY_RESPACE_LEN};
-use crate::replica::{Replica, create_change, create_change_restoring};
+use crate::replica::{Positions, Replica, create_change, create_change_restoring};
 use crate::{Error, docprops};
 
 /// The result of [`diff`]: the changes, and the replica of the edited document (with the position
@@ -25,7 +25,7 @@ pub struct Diff {
 /// so the cost follows the size of the edit, not of the document. Children that were added, moved
 /// or reordered get new position keys; their siblings keep theirs.
 pub fn diff(from: &Replica, to: &Document) -> Result<Diff, Error> {
-    diff_inner(from, to, false)
+    diff_inner(from, to, false, &Positions::new())
 }
 
 /// [`diff`] for serializing a replica state (branch and version diffs in saved state and on the
@@ -33,13 +33,22 @@ pub fn diff(from: &Replica, to: &Document) -> Result<Diff, Error> {
 /// explicitly, zero included, so restoring them reproduces identity exactly — derivation on
 /// replay is only for creations that arrive genuinely tokenless. Live edits go through [`diff`].
 pub fn diff_restoring(from: &Replica, to: &Document) -> Result<Diff, Error> {
-    diff_inner(from, to, true)
+    diff_inner(from, to, true, &Positions::new())
 }
 
-fn diff_inner(from: &Replica, to: &Document, explicit_tokens: bool) -> Result<Diff, Error> {
+/// [`diff_restoring`] with the position keys of some added layers given (`beside`): two diffs of
+/// `from` given the same keys sort what each put around those layers the same way.
+pub(crate) fn diff_beside(from: &Replica, to: &Document, beside: &Positions) -> Result<Diff, Error> {
+    diff_inner(from, to, true, beside)
+}
+
+fn diff_inner(from: &Replica, to: &Document, explicit_tokens: bool, beside: &Positions) -> Result<Diff, Error> {
     let a = from.document();
     let ids = to.changed_ids(a, usize::MAX).unwrap_or_default();
     let mut positions = from.positions().clone();
+    for (id, key) in beside {
+        positions.insert(*id, key.clone());
+    }
     let (mut fields, mut added, mut removed) = (Vec::new(), Vec::new(), BTreeSet::new());
     // Parents whose children need keys (`None`: the page list).
     let mut parents: BTreeSet<Option<NodeId>> = BTreeSet::new();
@@ -82,8 +91,15 @@ fn diff_inner(from: &Replica, to: &Document, explicit_tokens: bool) -> Result<Di
                 None => continue,
             },
         };
-        // A child keeps its key only if it was under the same parent before.
-        let old = |c: NodeId| a.node(c).filter(|n| n.parent == p).and_then(|_| from.positions().get(&c)).map(String::as_str);
+        // A child keeps its key only if it was under the same parent before (a new one: the key
+        // given beside).
+        let old = |c: NodeId| {
+            let key = match a.node(c) {
+                Some(n) => (n.parent == p).then(|| from.positions().get(&c)).flatten(),
+                None => beside.get(&c),
+            };
+            key.map(String::as_str)
+        };
         for (c, k) in keys_for(kids, old)? {
             positions.insert(c, k.clone());
             rekeyed.insert(c, k);
@@ -91,7 +107,7 @@ fn diff_inner(from: &Replica, to: &Document, explicit_tokens: bool) -> Result<Di
     }
     // Unlisted pages (the library store) still need a key.
     for id in &added {
-        if !rekeyed.contains_key(id) && to.node(*id).is_some_and(|n| n.parent.is_none()) {
+        if !rekeyed.contains_key(id) && !beside.contains_key(id) && to.node(*id).is_some_and(|n| n.parent.is_none()) {
             positions.insert(*id, FIRST_KEY.to_string());
         }
     }
@@ -197,7 +213,7 @@ fn respace(kids: &[NodeId], olds: &[Option<&str>]) -> Result<Vec<(NodeId, String
 }
 
 /// Which entries form a longest strictly increasing subsequence of the present keys.
-fn increasing_run(keys: &[Option<&str>]) -> Vec<bool> {
+pub(crate) fn increasing_run(keys: &[Option<&str>]) -> Vec<bool> {
     // Patience sorting: `tails[l]` is the index ending the best run of length l + 1.
     let mut tails: Vec<usize> = Vec::new();
     let mut prev: Vec<Option<usize>> = vec![None; keys.len()];
