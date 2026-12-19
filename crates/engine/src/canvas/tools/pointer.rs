@@ -240,6 +240,10 @@ impl Session {
                 ToolId::Document => self.document_down(ev),
                 ToolId::Pen => self.pen_down(ev),
                 ToolId::Pencil => {
+                    // Cmd/Ctrl-click on a stroke picks up its style instead of drawing.
+                    if ev.cmd && self.pencil_pick_up(ev)? {
+                        return Ok(());
+                    }
                     // The preview draws in the colour the stroke will have (#1741).
                     self.tool.overlay.pen_color = self.pencil_color_at(ev.p()).ok();
                     self.tool.gesture = Gesture::Pencil { points: vec![ev.p()], pressure: vec![ev.pressure] };
