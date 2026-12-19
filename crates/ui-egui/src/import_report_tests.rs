@@ -50,6 +50,53 @@ fn report_retention_is_bounded_and_truncates_only_at_character_boundaries() {
 }
 
 #[test]
+fn an_export_with_only_advice_still_gets_a_report_that_counts_nothing_as_left_out() {
+    let advice = "text in a font the file doesn't carry falls back to another font in Figma";
+    let result = json!({"warnings": [], "notes": [advice]});
+    let report = Report::from_export("Synthetic.fig", &result).expect("advice alone is worth a report");
+    assert_eq!(report.notes.len(), 1);
+    assert_eq!(report.note_count, 0, "nothing was left out");
+    assert_eq!(report.inspect()["warningCount"], 0);
+    // The inspected state keeps advice apart from what was left out.
+    let inspected = report.inspect();
+    assert_eq!((inspected["warnings"].as_array().map(Vec::len), inspected["advice"].as_array().map(Vec::len)), (Some(0), Some(1)));
+    assert!(report.exported);
+    // Neither warnings nor advice: no report.
+    assert!(Report::from_export("Synthetic.fig", &json!({"warnings": [], "notes": []})).is_none());
+    assert!(Report::from_export("Synthetic.fig", &json!({})).is_none());
+}
+
+#[test]
+fn advice_alone_does_not_replace_a_report_that_says_what_was_left_out() {
+    let mut app = FigApp::new(Session::new(), Box::new(NoServices));
+    let left_out = json!({"warnings": ["blend modes were dropped"]});
+    crate::import_report::capture_export(&mut app, "First.fig", &left_out);
+    let advice = json!({"warnings": [], "notes": ["text falls back to another font"]});
+    crate::import_report::capture_export(&mut app, "Second.fig", &advice);
+    let kept = app.ui.import_report.as_ref().expect("a report");
+    assert_eq!((kept.name.as_str(), kept.note_count), ("First.fig", 1));
+    // With nothing to lose the advice shows.
+    app.ui.import_report = None;
+    crate::import_report::capture_export(&mut app, "Second.fig", &advice);
+    assert_eq!(app.ui.import_report.as_ref().map(|r| r.name.as_str()), Some("Second.fig"));
+    // What an export left out replaces the report, as before.
+    crate::import_report::capture_export(&mut app, "Third.fig", &left_out);
+    assert_eq!(app.ui.import_report.as_ref().map(|r| r.name.as_str()), Some("Third.fig"));
+}
+
+#[test]
+fn an_exports_advice_is_listed_after_what_it_left_out_without_being_counted() {
+    let result = json!({"warnings": ["blend modes were dropped", "a link was dropped"], "notes": ["text falls back to another font"]});
+    let report = Report::from_export("Synthetic.fig", &result).unwrap();
+    assert_eq!((report.notes.len(), report.note_count, report.advice), (3, 2, 1));
+    assert_eq!(report.notes[2], "text falls back to another font");
+    // The bounded list: advice never pushes it past the limit, and omissions count warnings only.
+    let many: Vec<_> = (0..MAX_NOTES + 5).map(|i| format!("warning {i}")).collect();
+    let report = Report::from_export("Synthetic.fig", &json!({"warnings": many, "notes": ["advice"]})).unwrap();
+    assert_eq!((report.notes.len(), report.note_count, report.advice), (MAX_NOTES, MAX_NOTES + 5, 0));
+}
+
+#[test]
 fn note_text_keeps_the_repeat_suffix_and_unknown_notes() {
     let base = "instances of components that aren't in the file were imported as frames";
     let repeated = note_text(&format!("{base} (×122)"));

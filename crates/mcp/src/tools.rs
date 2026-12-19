@@ -1365,8 +1365,11 @@ fn export(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, Str
         }
         other => {
             let mut out = json!({"format": other, "bytes": bytes.len(), "data": base64::engine::general_purpose::STANDARD.encode(&bytes)});
-            if let Some(w) = r.get("warnings") {
-                out["warnings"] = w.clone();
+            // What was left out, and advice about the written file (a fallback font, say).
+            for key in ["warnings", "notes"] {
+                if let Some(v) = r.get(key) {
+                    out[key] = v.clone();
+                }
             }
             Ok(ToolResult::json(&out))
         }

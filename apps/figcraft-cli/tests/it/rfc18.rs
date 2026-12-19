@@ -262,6 +262,17 @@ fn strict_refuses_to_write_what_would_leave_content_out() {
         assert!(!std::path::Path::new(&absent).exists(), "{args:?} wrote {absent}");
         assert_eq!(std::fs::read(&previous).unwrap(), b"previous export", "{args:?} replaced {previous}");
     }
+    // Advice about the fallback font a line can break with elsewhere is no content left out: the
+    // file is written under --strict, the advice printed.
+    let arabic = path("arabic.figcraft");
+    let text = r#"{"command": "text.create", "params": {"text": "Hi سلام you", "x": 0, "y": 0, "props": {"fontFamily": "Inter"}}}"#;
+    std::fs::write(&script, format!("[{text}]")).unwrap();
+    let made = invoke(["run", script.as_str(), "--out", arabic.as_str()]);
+    assert_eq!(made.code, 0, "{}", made.err);
+    let advised = path("advised.fig");
+    let got = invoke(["export", arabic.as_str(), "-o", advised.as_str(), "--strict"]);
+    assert_eq!(got.code, 0, "{}", got.err);
+    assert!(std::path::Path::new(&advised).exists(), "{}", got.err);
     // Without --strict the same export writes the file and notes what it left out.
     let got = invoke(["export", noted.as_str(), "-o", absent.as_str()]);
     assert_eq!(got.code, 0, "{}", got.err);

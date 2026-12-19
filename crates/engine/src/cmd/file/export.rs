@@ -150,13 +150,19 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn export_fig(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = s.doc()?;
     let (bytes, warnings) = fig_bytes(doc)?;
-    match string(p, "path") {
+    // Advice beside the warnings, not among them: nothing was left out.
+    let notes = fig_notes(doc);
+    let mut result = match string(p, "path") {
         Some(path) => {
             write(&path, &bytes)?;
-            Ok(json!({"path": path, "bytes": bytes.len(), "format": "fig", "warnings": warnings}))
+            json!({"path": path, "bytes": bytes.len(), "format": "fig", "warnings": warnings})
         }
-        None => Ok(json!({"format": "fig", "data": base64::engine::general_purpose::STANDARD.encode(&bytes), "warnings": warnings})),
+        None => json!({"format": "fig", "data": base64::engine::general_purpose::STANDARD.encode(&bytes), "warnings": warnings}),
+    };
+    if !notes.is_empty() {
+        result["notes"] = json!(notes);
     }
+    Ok(result)
 }
 
 /// A board as a FigJam `.jam` file (experimental, as `.fig`), with the warnings about what was
@@ -222,6 +228,31 @@ pub fn penpot_bytes(doc: &Document) -> Result<(Vec<u8>, Vec<String>)> {
 /// `doc` as a `.fig` file (with a thumbnail) and the warnings about what was left out.
 pub fn fig_bytes(doc: &Document) -> Result<(Vec<u8>, Vec<String>)> {
     figcraft_format::fig::export(doc, thumbnail(doc).as_deref()).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// What to tell about a `.fig` export of `doc` that left nothing out (#2524): the file is whole, but
+/// a line can break differently where it opens. Not a warning, so `--strict` and the count of what
+/// was left out don't take it for lost content.
+pub fn fig_notes(doc: &Document) -> Vec<String> {
+    fallback_font_note(doc).into_iter().collect()
+}
+
+/// What to say about characters drawn here with a fallback font. The file names only the
+/// text's own font, and the app that opens it chooses its own fallback for the characters that
+/// font lacks, whose face and widths we can't tell: a line may break differently there. Only text
+/// on the pages is looked at, the file has no other.
+fn fallback_font_note(doc: &Document) -> Option<String> {
+    let families: std::collections::BTreeSet<String> = doc
+        .pages
+        .iter()
+        .flat_map(|page| doc.subtree(*page))
+        .filter_map(|id| doc.node(id)?.kind.text())
+        .flat_map(figcraft_text::fallback_families)
+        .collect();
+    let list = families.into_iter().collect::<Vec<_>>().join(", ");
+    (!list.is_empty()).then(|| {
+        format!("characters a text's font lacks are drawn here with {list}; the app that opens the file picks its own font for them, so lines can break differently there")
+    })
 }
 
 /// The scale that gives `ids` (their export area together) `setting`'s export size.

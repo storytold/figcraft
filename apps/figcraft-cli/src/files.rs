@@ -191,6 +191,10 @@ fn jam_bytes(doc: &Document, out: &str, strict: bool, io: &mut Io) -> CliResult<
 fn fig_bytes(doc: &Document, out: &str, strict: bool, io: &mut Io) -> CliResult<Vec<u8>> {
     let (bytes, warnings) = figcraft_engine::cmd::file::fig_bytes(doc).map_err(|e| CliError::Failed(e.to_string()))?;
     notes(out, warnings, strict, io)?;
+    // Advice, not lost content: printed, and never a reason for `--strict` to refuse the file.
+    for advice in figcraft_engine::cmd::file::fig_notes(doc) {
+        errln!(io, "note: {advice}");
+    }
     Ok(bytes)
 }
 

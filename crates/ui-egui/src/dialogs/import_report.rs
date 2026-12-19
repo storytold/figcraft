@@ -30,7 +30,11 @@ pub struct Report {
     pub notes: Vec<String>,
     /// `notes` as the window shows them, in the UI language (worked out once, not every frame).
     pub shown: Vec<String>,
+    /// How many notes there are in all: what the file left out or changed, not `advice`.
     pub note_count: usize,
+    /// How many of `notes` are advice about the written file (an export's), listed with the rest
+    /// but not counted in `note_count`.
+    pub advice: usize,
 }
 
 impl Report {
@@ -77,15 +81,20 @@ impl Report {
             notes: Vec::new(),
             shown: Vec::new(),
             note_count: 0,
+            advice: 0,
         };
         report.add_notes(warnings);
         Some(report)
     }
 
-    /// What an export of the file `name` left out or changed (its result's `warnings`); `None`
-    /// when it left nothing out.
+    /// What an export of the file `name` left out or changed (its result's `warnings`) and what
+    /// is worth knowing about the written file (its `notes`); `None` when there is neither.
     pub fn from_export(name: &str, result: &Value) -> Option<Self> {
-        let warnings = result.get("warnings").and_then(Value::as_array).filter(|w| !w.is_empty())?;
+        let list = |key: &str| result.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        let (warnings, advice) = (list("warnings"), list("notes"));
+        if warnings.is_empty() && advice.is_empty() {
+            return None;
+        }
         let mut report = Self {
             name: name.chars().take(512).collect(),
             pages: None,
@@ -98,8 +107,16 @@ impl Report {
             notes: Vec::new(),
             shown: Vec::new(),
             note_count: 0,
+            advice: 0,
         };
         report.add_notes(warnings);
+        // Advice about the written file is listed with them, though it isn't counted as left out.
+        for note in advice.iter().filter_map(Value::as_str) {
+            if report.notes.len() < MAX_NOTES {
+                report.keep_note(note);
+                report.advice += 1;
+            }
+        }
         // The writers' notes are lower-case fragments in English, shown as sentences.
         report.shown = report.shown.iter().map(|n| sentence(n)).collect();
         Some(report)
@@ -114,18 +131,25 @@ impl Report {
     fn add_note(&mut self, note: &str) {
         self.note_count = self.note_count.saturating_add(1);
         if self.notes.len() < MAX_NOTES {
-            let mut text: String = note.chars().take(MAX_NOTE_CHARS).collect();
-            if note.chars().nth(MAX_NOTE_CHARS).is_some() {
-                text.push('…');
-            }
-            self.shown.push(note_text(&text));
-            self.notes.push(text);
+            self.keep_note(note);
         }
     }
 
+    fn keep_note(&mut self, note: &str) {
+        let mut text: String = note.chars().take(MAX_NOTE_CHARS).collect();
+        if note.chars().nth(MAX_NOTE_CHARS).is_some() {
+            text.push('…');
+        }
+        self.shown.push(note_text(&text));
+        self.notes.push(text);
+    }
+
     pub fn inspect(&self) -> Value {
+        // What was left out or changed, and apart from it the advice about a written file.
+        let (warnings, advice) = self.notes.split_at(self.notes.len() - self.advice.min(self.notes.len()));
         json!({"name": self.name, "pages": self.pages, "layers": self.layers, "images": self.images,
-            "appended": self.appended, "placed": self.placed, "exported": self.exported, "warnings": self.notes, "warningCount": self.note_count})
+            "appended": self.appended, "placed": self.placed, "exported": self.exported, "warnings": warnings, "advice": advice,
+            "warningCount": self.note_count})
     }
 }
 
@@ -165,6 +189,11 @@ pub fn capture(app: &mut FigApp, command: &str, params: &Value, result: &Value) 
 /// `warnings`), so they can tell which content and links the written file lacks.
 pub fn capture_export(app: &mut FigApp, name: &str, result: &Value) {
     if let Some(report) = Report::from_export(name, result) {
+        // Advice alone doesn't take the place of a report that says what an import or an earlier
+        // export left out: the user may not have read it yet.
+        if report.note_count == 0 && app.ui.import_report.is_some() {
+            return;
+        }
         keep(app, report);
     }
 }
@@ -208,19 +237,20 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             ui.label(tr("No compatibility warnings reported"));
         } else {
             ui.label(RichText::new(tr("Compatibility notes")).strong());
-            let intro = if report.exported {
-                tr("The exported file can't hold everything in this document yet. The notes list what was left out or changed in it; this document is unchanged.")
+            let intro = if report.exported && report.note_count == 0 {
+                // Advice only: nothing was left out, so there is nothing to explain.
+                None
+            } else if report.exported {
+                Some(tr("The exported file can't hold everything in this document yet. The notes list what was left out or changed in it; this document is unchanged."))
             } else {
-                tr(
+                Some(tr(
                     "FigCraft doesn't support every feature of these files yet. The notes list what was left out or changed in the imported copy; the original file is unchanged.",
-                )
+                ))
             };
-            ui.label(
-                RichText::new(intro)
-                .color(t.text_secondary)
-                .font(regular(11.0)),
-            );
-            ui.add_space(4.0);
+            if let Some(intro) = intro {
+                ui.label(RichText::new(intro).color(t.text_secondary).font(regular(11.0)));
+                ui.add_space(4.0);
+            }
             egui::ScrollArea::vertical().id_salt("import_report_notes").max_height(260.0).show(ui, |ui| {
                 for note in &report.shown {
                     ui.label(note);
@@ -228,7 +258,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
                 }
             });
         }
-        let omitted = report.note_count.saturating_sub(report.notes.len());
+        let omitted = report.note_count.saturating_sub(report.notes.len() - report.advice);
         if omitted > 0 {
             ui.label(trn("{n} more notes omitted from this report", omitted, &[]));
         }
