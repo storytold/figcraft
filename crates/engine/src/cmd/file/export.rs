@@ -89,10 +89,21 @@ pub fn clipboard_selection_name<'a>(doc: &'a Document, ids: &[NodeId]) -> &'a st
 
 /// The selected layers as clipboard SVG, with their exact names and hidden state.
 pub fn copy_svg(doc: &Document, ids: &[NodeId]) -> Option<String> {
+    clipboard_svg(doc, ids, true)
+}
+
+/// Ordinary Copy and Cut keep simple labels editable in readers that accept SVG text.
+/// Explicit Copy as SVG retains its portable outlined lettering.
+pub fn copy_editable_svg(doc: &Document, ids: &[NodeId]) -> Option<String> {
+    clipboard_svg(doc, ids, false)
+}
+
+fn clipboard_svg(doc: &Document, ids: &[NodeId], outline_text: bool) -> Option<String> {
     let setting = ExportSetting::default();
     let area = export_area(doc, ids, &setting)?;
     let name = clipboard_selection_name(doc, ids);
-    let opts = figcraft_svg::SvgOptions { bounds: Some(area), clipboard_name: Some(name.to_owned()), ..Default::default() };
+    let opts =
+        figcraft_svg::SvgOptions { bounds: Some(area), clipboard_name: Some(name.to_owned()), include_ids: true, outline_text, ..Default::default() };
     figcraft_svg::export_svg(&doc.in_srgb(), &drawn_layers(doc, ids, &setting), &opts)
 }
 

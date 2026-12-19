@@ -228,6 +228,12 @@ fn copying_text_layers_puts_their_text_on_the_clipboard() {
     p.app.session.execute("select.set", &json!({"ids": [r, a["id"]]})).unwrap();
     p.copy();
     assert!(p.clipboard.contains("<svg"), "a selection with other layers stays SVG");
+    assert!(p.clipboard.contains("<text") && p.clipboard.contains("Hello"));
+    let regular = p.clipboard.clone();
+    p.frame_then(vec![], |app| crate::menus::invoke(app, "edit.copyAsSvg"));
+    assert!(!p.clipboard.contains("<text"), "explicit SVG copy keeps outlines");
+    p.frame_then(vec![], |app| crate::menus::invoke(app, "edit.cut"));
+    assert_eq!(p.clipboard, regular, "cut exports the same editable layers before removal");
 }
 
 #[test]

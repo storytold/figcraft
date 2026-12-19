@@ -168,26 +168,30 @@ impl<'a> Ctx<'a> {
     }
 }
 
-/// A layer name from an SVG `id`: `_xHH_` escapes (written for spaces and punctuation) decoded.
+/// Decode layer name escapes with two, four or six hex digits per Unicode scalar.
 pub(crate) fn layer_name(id: &str, fallback: &str) -> String {
     if id.is_empty() {
         return fallback.to_string();
     }
     let mut out = String::new();
     let mut rest = id;
-    while let Some(i) = rest.find("_x") {
-        let (head, tail) = rest.split_at(i);
+    while let Some((head, encoded)) = rest.split_once("_x") {
         out.push_str(head);
-        let hex = tail.get(2..4).filter(|_| tail.get(4..5) == Some("_"));
-        match hex.and_then(|h| u8::from_str_radix(h, 16).ok()).map(char::from) {
-            Some(c) if !c.is_control() => {
-                out.push(c);
-                rest = tail.get(5..).unwrap_or("");
+        let escape = [2, 4, 6].into_iter().find_map(|digits| {
+            let hex = encoded.get(..digits)?;
+            let after = encoded.get(digits..)?.strip_prefix('_')?;
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
             }
-            _ => {
-                out.push_str("_x");
-                rest = tail.get(2..).unwrap_or("");
-            }
+            let ch = char::from_u32(u32::from_str_radix(hex, 16).ok()?)?;
+            (!ch.is_control() && craft_xml::is_xml_char(ch)).then_some((ch, after))
+        });
+        if let Some((ch, after)) = escape {
+            out.push(ch);
+            rest = after;
+        } else {
+            out.push_str("_x");
+            rest = encoded;
         }
     }
     out.push_str(rest);
@@ -714,6 +718,10 @@ fn options(data: &[u8], images: &images::Embedded) -> usvg::Options<'static> {
     let mut o = usvg::Options { image_href_resolver: images.resolver(), ..Default::default() };
     if data.windows(4).any(|w| w == b"text") {
         text::prepare(&mut o);
+        // usvg drops direction before building its chunks. Supply a physical
+        // right anchor only for spans emitted by our clipboard writer. A single
+        // attribute selector lets a document class override this default.
+        o.style_sheet = Some(r#"[data-figcraft-rtl-start="true"] { text-anchor: end }"#.into());
     }
     o
 }
