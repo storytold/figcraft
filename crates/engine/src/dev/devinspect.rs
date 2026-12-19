@@ -251,8 +251,9 @@ pub fn has_status(doc: &Document, id: NodeId) -> bool {
 }
 
 /// The layers with handoff status `status` (`None`: any status) on `page` (`None`: every page),
-/// in page and layer order (bounded). Only layers that can carry a status are listed.
-pub fn dev_items(doc: &Document, status: Option<DevStatus>, page: Option<NodeId>) -> Vec<DevItem> {
+/// in page and layer order (bounded), only those changed since they were marked when
+/// `changed_only`. Only layers that can carry a status are listed.
+pub fn dev_items(doc: &Document, status: Option<DevStatus>, changed_only: bool, page: Option<NodeId>) -> Vec<DevItem> {
     let mut out = Vec::new();
     let mut visited = 0usize;
     for pg in doc.pages.iter().copied().filter(|pg| page.is_none_or(|p| p == *pg)) {
@@ -263,8 +264,8 @@ pub fn dev_items(doc: &Document, status: Option<DevStatus>, page: Option<NodeId>
                 return out;
             }
             let Some(n) = doc.node(id) else { continue };
-            if !n.dev_status.is_none() && status.is_none_or(|s| s == n.dev_status) && has_status(doc, id) {
-                let changed = n.has_dev_change();
+            let changed = n.has_dev_change();
+            if !n.dev_status.is_none() && status.is_none_or(|s| s == n.dev_status) && (changed || !changed_only) && has_status(doc, id) {
                 out.push(DevItem { id, name: n.name.clone(), page: pg, status: n.dev_status, changed });
             }
             stack.extend(n.children.iter().rev().copied());
@@ -300,8 +301,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     Some(v) => Some(id_of(v).filter(|pg| doc.pages.contains(pg)).ok_or_else(|| crate::bad(cmd, "page: a page id"))?),
                     None => None,
                 };
-                let mut items = dev_items(doc, status, page);
-                items.retain(|i| i.changed || !changed_only);
+                let items = dev_items(doc, status, changed_only, page);
                 Ok(json!({"items": serde_json::to_value(items).unwrap_or(Value::Null)}))
             }
         ),

@@ -984,13 +984,15 @@ fn off_centre(u: &mut Ui, hint: &str) -> f32 {
     let frame = u.frame_output(vec![]);
     let mut shapes = Vec::new();
     frame.shapes.iter().for_each(|c| walk(&c.shape, &mut shapes));
-    let text = shapes.iter().find_map(|s| match s {
+    // Work back through paint order: the canvas behind a floating field can have the same fill.
+    let mut shapes = shapes.into_iter().rev();
+    let text = shapes.find_map(|s| match s {
         egui::Shape::Text(t) if t.galley.text() == hint => Some(t.galley.rect.translate(t.pos.to_vec2()).center()),
         _ => None,
     });
     let text = text.unwrap_or_else(|| panic!("no {hint:?}"));
     let fill = crate::theme::Tokens::get(&u.ctx).field;
-    let field = shapes.iter().find_map(|s| match s {
+    let field = shapes.find_map(|s| match s {
         egui::Shape::Rect(r) if r.fill == fill && r.rect.contains(text) => Some(r.rect),
         _ => None,
     });
