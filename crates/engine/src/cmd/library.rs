@@ -125,13 +125,13 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.swapAt",
             "Swap instance to library component",
-            "{library, component (id or name of a published component, set or variant), x, y (page point)}  copies the component in and swaps the instance there to it (as instance.swapAt)",
+            "{library, component (id or name of a published component, set or variant), x, y (page point), nested?}  copies the component in and swaps the instance there to it (as instance.swapAt)",
             true,
             |s, p| {
                 let (_, lib, key) = component_arg(s, "library.swapAt", p)?;
                 let map = import(s.doc_mut()?, &lib, &[key], false)?;
                 let local = map.get(&key).copied().ok_or_else(|| EngineError::Other("the component didn't import".into()))?;
-                super::component::swap_at(s, &with(p, &["x", "y"], json!({"component": local})))
+                super::component::swap_at(s, &with(p, &["x", "y", "nested"], json!({"component": local})))
             }
         ),
         spec!(
@@ -440,7 +440,16 @@ fn set_stickers(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"library": marks.library, "pages": pages}))
 }
 
+/// A library publishes from its main file: a branch's edits reach consumers once merged.
+fn main_file_only(s: &Session, cmd: &str) -> Result<()> {
+    if s.ds()?.branch_of.is_some() {
+        return Err(EngineError::Disabled(cmd.into(), "this tab is a branch: merge it into the main file, then publish from there".into()));
+    }
+    Ok(())
+}
+
 fn publish_cmd(s: &mut Session, p: &Value) -> Result<Value> {
+    main_file_only(s, "library.publish")?;
     let doc = s.doc()?;
     let prev = doc.published.clone();
     let (sel, description) = publish_args("library.publish", doc, p, prev.as_ref().map(|l| &l.manifest))?;
@@ -457,6 +466,7 @@ fn unexpected(r: &LibraryReply) -> EngineError {
 
 fn publish_to_server(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "library.publishToServer";
+    main_file_only(s, cmd)?;
     let key = string(p, "key").map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
     let server = string(p, "server").map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
     let (doc, uid) = s.ds().map(|ds| (ds.doc.clone(), ds.uid))?;

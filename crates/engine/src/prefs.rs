@@ -70,6 +70,7 @@ pub struct Prefs {
     /// the selected layer instead of the default grey (`pref.shapeColorFromSelection`, off by
     /// default).
     pub shape_color_from_selection: bool,
+    pub show_new_masks: bool,
     pub rename_duplicates: bool,
     pub highlight_on_hover: bool,
     pub number_keys_opacity: bool,
@@ -316,6 +317,7 @@ impl Default for Prefs {
             nudge_big: 10.0,
             keep_tool: false,
             shape_color_from_selection: false,
+            show_new_masks: false,
             rename_duplicates: false,
             highlight_on_hover: true,
             number_keys_opacity: true,

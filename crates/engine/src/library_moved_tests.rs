@@ -91,6 +91,31 @@ fn a_local_cut_moves_the_review_origin_to_the_new_page() {
 }
 
 #[test]
+fn a_main_republished_in_its_destination_moves_on_from_that_library() {
+    let (mut s, first, main) = library_and_destination();
+    s.active = 0;
+    ex(&mut s, "edit.cut", json!({"ids": [main.0]}));
+    s.active = 1;
+    let moved = paste(&mut s);
+    ex(&mut s, "object.rename", json!({"ids": [moved.0], "name": "Tile"}));
+    let second = ex(&mut s, "library.publish", json!({}))["id"].as_str().unwrap().to_string();
+    assert_ne!(second, first);
+    ex(&mut s, "edit.cut", json!({"ids": [moved.0]}));
+    ex(&mut s, "file.new", json!({"name": "Third"}));
+    let again = paste(&mut s);
+    let origin = review(&mut s, again)["movedFrom"].clone();
+    assert_eq!(origin["library"], second, "{origin}");
+    assert_eq!(origin["component"], moved.0);
+    assert_eq!(origin["name"], "Tile");
+
+    // Back into the first library: still a move, from the library that published it last.
+    ex(&mut s, "edit.cut", json!({"ids": [again.0]}));
+    s.active = 0;
+    let back = paste(&mut s);
+    assert_eq!(review(&mut s, back)["movedFrom"]["library"], second);
+}
+
+#[test]
 fn redo_preserves_a_replacement_clipboard() {
     let (mut s, _, main) = library_and_destination();
     s.active = 0;

@@ -1721,14 +1721,15 @@ pub fn published_main(doc: &mut Document, src: &Document, src_path: Option<&str>
     Ok(from_published(doc, src, src_path, &[root])?.get(&main).copied())
 }
 
-/// The library identity carried by a cut, including a main already moved into this file.
+/// The library identity carried by a cut: this file's published asset, else the origin of a main
+/// moved into this file that it has not published yet.
 pub(crate) fn cut_origin(doc: &Document, root: NodeId) -> Option<MovedComponent> {
-    if let Some(origin) = doc.libraries.moved_from(root) {
-        return Some(origin.clone());
-    }
-    let m = &doc.published.as_ref()?.manifest;
-    let asset = m.component(root).filter(|a| a.published)?;
-    Some(MovedComponent { root, library: m.id.clone(), library_name: m.name.clone(), key: root, name: asset.name.clone() })
+    let published = doc.published.as_ref().and_then(|l| {
+        let m = &l.manifest;
+        let asset = m.component(root).filter(|a| a.published)?;
+        Some(MovedComponent { root, library: m.id.clone(), library_name: m.name.clone(), key: root, name: asset.name.clone() })
+    });
+    published.or_else(|| doc.libraries.moved_from(root).cloned())
 }
 
 /// Attach each cut main's origin to its pasted root. Later pastes are copies while that root exists.

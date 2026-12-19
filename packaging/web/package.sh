@@ -42,7 +42,7 @@ cp "$HERE/_headers" "$HERE/.htaccess" "$WORK/$NAME/"
 cp "$HERE/README.md" "$WORK/$NAME/HOSTING.md"
 copy_docs "$WORK/$NAME"
 # Compress only the staging copy so --skip-build can reuse Trunk's output.
-python3 "$HERE/package_site.py" "$WORK/$NAME" "${FIGCRAFT_WASM_MAX_BYTES:-26214400}"
+(cd "$WORK/$NAME" && python3 "$HERE/package_site.py" "${FIGCRAFT_WASM_MAX_BYTES:-26214400}")
 rm -f "$DIST/$NAME.zip"
 (cd "$WORK" && zip -qr9 "$DIST/$NAME.zip" "$NAME")
 echo "wrote $DIST/$NAME.zip"
