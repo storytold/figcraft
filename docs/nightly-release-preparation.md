@@ -1,9 +1,11 @@
-# Windows, Linux and macOS (Apple silicon and Intel) release-ref nightly: supervised manual go-live
+# FigCraft nightlies on Windows, Linux and macOS
 
-**Enabled for supervised manual runs, not yet qualified.** The producer (`nightly.yml`, main) and the
-signer (`nightly-sign.yml`, on the dedicated `nightly-signer` branch) keep only their exact context guards and run when one of the reviewed
-manual actors dispatches them. There is no schedule or automatic completion dispatcher yet. The installed
-policy [`.github/nightly-signing-policy.json`](../.github/nightly-signing-policy.json) is the v3 policy
+The unsigned producer (`nightly.yml`) runs daily at 02:30 UTC on `main` or by manual dispatch.
+When a scheduled producer succeeds on its first attempt, `nightly-dispatch.yml` sends its run ID
+and attempt to `nightly-sign.yml` on the protected `nightly-signer` branch. The signer validates
+the request independently. A reviewed manual actor must dispatch the signer for manual builds or reruns.
+
+The installed policy [`.github/nightly-signing-policy.json`](../.github/nightly-signing-policy.json) is the v3 policy
 for FigCraft. `producer_workflow_id` is the registered `nightly.yml` workflow id, read with:
 
 ```bash
@@ -13,19 +15,9 @@ gh api repos/storytold/figcraft/actions/workflows/nightly.yml --jq .id
 The callers pass no platform secrets. The unsigned reusable caller's maximum OIDC/attestation
 permissions are for its isolated attester; its compiler narrows to contents and Actions read
 only, with no OIDC, attestation write, release environment or platform signing secrets.
-Shared tooling is pinned to `be00e5ccd18b68e950c8a08532f2230e7c3d0cba`, the craft-common-actions
-main commit that merged [#371](https://github.com/storytold/craft-common-actions/pull/371) (the
-candidate is admitted on the built commit's own Sonar analysis, not main's latest) after
-[#370](https://github.com/storytold/craft-common-actions/pull/370) (the Windows and macOS nightly
-registry rows for the 14 apps) and
-[#369](https://github.com/storytold/craft-common-actions/pull/369) (shared helper checkouts kept out
-of the app's clean-source check, and macOS on `macos-15`), following
-[#364](https://github.com/storytold/craft-common-actions/pull/364) (the signer may run on the
-policy's signer branch) and [#363](https://github.com/storytold/craft-common-actions/pull/363) (the
-multi-app pipeline, which makes the signer's `app-name` input required and admits any reviewed
-registry app), with #342 (`a4f6fd51`, policy v3 and the `platforms` input) and #339 (`605d5876`)
-earlier. Both callers name it in `uses` and `tooling-revision`. A pin is reviewed source
-availability, not provider, queue, native signing or crypto qualification.
+Both callers use `storytold/craft-common-actions` at `main`. Their `tooling-revision` inputs
+and the installed policy must agree with this reference.
+
 **Signer branch.** The signer runs on `refs/heads/nightly-signer`, not on the stable `release`
 branch, so nightly signer files never need a stable release sync. The policy's `release_branch`
 names it, the signer's guard requires it and its caller passes `app-name`. The branch only
@@ -34,33 +26,26 @@ queued signer run, a trust-closure scan, then the full diff of `.github/` and `p
 existing `release` environment must admit `nightly-signer` alongside `release` before the first
 dispatch (a repository settings change, not a workflow one). Its trust closure is all of `.github/`
 and `packaging/`, including `packaging/env.sh`, which `import-cert.sh` sources with the Apple keys.
-On that branch only the pinned `nightly-sign.yml` caller may reach an environment: no app workflow
+On that branch only the reviewed `nightly-sign.yml` caller may reach an environment: no app workflow
 binds one, nothing else calls `nightly-release.yml`, and the only caller of the shared stable
 `release.yml` is `release.yml`, whose callee must carry the stable-only environment guard. The
 contract tests check the in-repo part on every main PR; the settings scan also resolves the callee.
 Stable releases still come only from `refs/heads/release`. History does not carry over a switch
 between `release` and `nightly-signer`, so the switch happens before the first publication.
 
-Existing stable workflows are unchanged.
+**Shared pipeline.** The shared workflows use the FigCraft row in `nightly-apps.json`.
+[craft-common-actions #541](https://github.com/storytold/craft-common-actions/pull/541) adds
+the Intel macOS target when requested alongside the reviewed Apple silicon bundle.
 
-**The shared pipeline is included.** This pin contains craft-common-actions #363, which runs the
-shared nightly pipeline for any reviewed `nightly-apps.json` registry app: the signer passes
-`app-name` and the shared scripts derive this app's names from that row, so no shared-workflow port
-is still outstanding. The app's registry row is the admission boundary for what the producer may build, and
-each platform needs its own reviewed target row there.
-
-**First runs.** The first runs are manual dispatches in this order: `nightly.yml` on `main` (only a
-listed manual actor passes the producer's plan step), then `nightly-sign.yml` on `nightly-signer` with that
-producer run ID and attempt, by a listed manual actor.
+**Manual runs.** A listed manual actor dispatches `nightly.yml` on `main`. After it succeeds,
+dispatch `nightly-sign.yml` on `nightly-signer` with that producer's run ID and attempt.
 
 **Manual actors.** `bflatastic`, `dylanmtaylor`, `echelon`, `FredApps` and `skylartaylor`, in the
 producer's `manual-actors` and the policy's `manual_actors`. The list mirrors the `release-managers`
 team (id 19837241), leaving out `echelon-robot`; update it by PR in both places when the team changes.
 
-**Admission timing.** The candidate check reads the newest CI run on the candidate commit and
-main's latest finished Sonar analysis, so when to dispatch matters:
-- Pick a quiet `main`, wait for its CI and SonarCloud analysis to finish green, then dispatch the
-  producer and, once it succeeds, the signer, before another `main` push lands a newer analysis.
+**Admission timing.** Wait for CI and SonarCloud to finish on the exact candidate commit.
+The signer checks the evidence for that commit.
 
 **Platform rows.** The producer caller lists
 `platforms: '["windows-x86_64","linux-x86_64","macos-aarch64","macos-x86_64"]'` on its single job: one producer
@@ -72,30 +57,34 @@ and the producer declaration lists both or neither.
 
 ## Cutover to a new platform row
 
-Adding a row (such as `macos-x86_64`) changes what the signer requires from every producer run, so a
-producer run started before the change has no artifact for the new row and the signer refuses that
-whole nightly. The scheduled producer dispatches the signer automatically when it finishes, so a
-run that started from the old declaration and finishes after `nightly-signer` advances is stranded.
-Advance `nightly-signer` only when all of these hold:
+The producer and protected signer must agree on the platform set. Coordinate both changes
+between scheduled builds, with time to drain outstanding runs before the next 02:30 UTC start.
 
-1. **The producer on `main` already declares the new row.** The scheduled or dispatched producer
-   runs from `main`, so the `main` change that adds the platform to `nightly.yml` (and builds it)
-   lands first; until it does, every new producer run lacks the new artifact.
-2. **Nothing is in flight on either side.** Neither the producer nor the signer has a run that is
-   not completed, and the next scheduled producer run is not about to start:
+1. **Drain the old declaration.** Pause manual dispatches and check all three workflows.
+
    ```bash
-   for wf in nightly.yml nightly-sign.yml; do
+   for wf in nightly.yml nightly-dispatch.yml nightly-sign.yml; do
      gh run list -R storytold/figcraft --workflow "$wf" --limit 50 \
        --json databaseId,status,headSha,createdAt --jq '.[] | select(.status != "completed")'
-   done   # must print nothing
+   done
    ```
-   Let a producer run started from the old declaration finish and be signed before the advance, or
-   cancel it; do not dispatch the signer on such a run afterwards, since the new policy refuses it.
-3. **The settings script's `advance`** then runs its usual checks (no queued signer run, the
-   trust-closure scan, the full diff of `.github/` and `packaging/`) and fast-forwards the branch.
 
-If a producer run from the old declaration is stranded anyway, do not rerun it: start a fresh
-producer run on `main` and dispatch the signer with that run, as under **First runs**.
+   Wait for an empty result. A completion event can still be queued before its dispatcher appears
+   in the list. For each successful old scheduled first attempt, confirm that its dispatcher has
+   finished and any signer it requested has completed. Reconcile failed or missing dispatches
+   before proceeding. Finish or cancel outstanding manual work too.
+2. **Land the producer change on `main`.** Keep manual runs paused. Do not dispatch the
+   signer for a new-platform build until the protected policy includes the new row.
+   If a scheduled build starts during this gap, stop the cutover and cancel the build before
+   it can trigger automatic dispatch. If it has already finished, account for the dispatcher
+   and any signer run before continuing.
+3. **Repeat the drain check and advance the signer.** Confirm that `main` declares all four rows
+   and the next scheduled run is clear of the cutover. The settings script's `advance` checks for
+   queued signer jobs, scans the trust closure and reviews the full `.github/` and `packaging/`
+   diff before fast-forwarding `nightly-signer`.
+4. **Verify the protected policy matches the producer** before resuming dispatches.
+   For a stranded run, start a fresh producer on `main` and follow **Manual runs**.
+   Never submit an old three-platform build to the four-platform signer.
 
 ## Installed policy values and their sources
 
@@ -103,13 +92,13 @@ producer run on `main` and dispatch the signer with that run, as under **First r
 |---|---|---|
 | `repository_id` | `1412112308` | `gh api repos/storytold/figcraft --jq .id` |
 | `producer_workflow_id` | `429731005` | `gh api repos/storytold/figcraft/actions/workflows/nightly.yml` (path `.github/workflows/nightly.yml`, state `active`) |
-| `producer_tooling_revision`, `signer_tooling_revision`, `producer_workflow_ref` | `be00e5cc…` (craft-common-actions exact-analysis admission, #371 after #370 and #369, following #364) | The callers' pin |
-| `manual_actors` / `automatic_signer_actors` | the five release managers / `[]` | release-managers team (id 19837241) members; equals the producer caller's `manual-actors` |
+| `producer_tooling_revision`, `signer_tooling_revision`, `producer_workflow_ref` | `main` for both revisions and `nightly-unsigned.yml@main` for the producer workflow | Shared workflow references in both callers |
+| `manual_actors` / `automatic_signer_actors` | the five release managers / `github-actions[bot]` | Producer's `manual-actors` and the completion dispatcher |
 | `max_age_seconds`, `max_artifact_bytes` | `86400`, `2147483648` | Go-live checklist |
 | `platforms` | four rows | Storytold stable signing identities (`windows-x86_64`, `linux-x86_64`, `macos-aarch64`, `macos-x86_64`; both macOS rows use the same Apple team) |
 | `candidate_policy.required_workflows` | CI (`ci.yml`, workflow `379864519`), `gate / gate (artcraft-k8s-main)` | Workflow list API and latest `main` push CI run |
 | `candidate_policy.sonar` | `storytold` / `storytold_figcraft`, app `12526` | `sonar-project.properties` |
-| Sonar `issue_types` / `debt` | `VULNERABILITY` / `[]` | Refresh from SonarCloud before promoting policy to `release` |
+| Sonar `issue_types` / `debt` | `VULNERABILITY` / `[]` | Refresh from SonarCloud before advancing `nightly-signer` |
 
 The candidate check refuses whenever main's unresolved vulnerability set differs from `debt`, whether
 an issue is new or fixed, and whenever a required condition fails or a listed CI job is renamed. Refresh
@@ -117,17 +106,17 @@ those values and `producer_workflow_id` in the same reviewed change that `nightl
 
 ## Ownership and interface
 
-- `.github/workflows/nightly.yml`: default-main registration of the unsigned producer, named
-  `FigCraft unsigned nightly`, enabled for manual dispatch by `manual-actors`; no signing secrets
-  may be passed or inherited.
-- `.github/workflows/nightly-sign.yml`: top-level signer registration, enabled for manual dispatch
+- `.github/workflows/nightly.yml` runs the scheduled and manual unsigned producer
+  `FigCraft unsigned nightly` on `main`. It receives no signing secrets.
+- `.github/workflows/nightly-dispatch.yml` checks completed producer events and requests
+  signing only for successful first attempts of scheduled runs.
+- `.github/workflows/nightly-sign.yml` accepts `workflow_dispatch` from the dispatcher or a manual actor
   on `nightly-signer`, which carries a reviewed main commit. It rejects wrong repository/event/actual
   branch, including same-name tags. Its constant whole-run concurrency (`figcraft-nightly-release`) is
   distinct from stable and cancellation is off. The caller itself
   passes no credentials; only the shared callee's sign jobs bind the `release` environment.
 - Shared reusable entrypoints are `nightly-unsigned.yml` and `nightly-release.yml` in
-  `storytold/craft-common-actions`. Both must resolve to a **real reviewed public immutable commit**;
-  the defining workflow SHA and tooling input must match.
+  `storytold/craft-common-actions`. Both callers use `@main` and pass `tooling-revision: main`.
 - `packaging/windows/sign.ps1 -Required` is the app-owned Windows adapter. Invoke it only from the
   immutable **release execution SHA** checkout, never the producer's main source or extracted archive.
 
@@ -164,12 +153,12 @@ profile at `$XDG_DATA_HOME/figcraft-nightly/profile`.
 
 `python3 packaging/nightly-release-tests.py` verifies the nightly workflow and policy contracts locally:
 - Exact context guards on `nightly.yml` and `nightly-sign.yml` (reading every `if:` form and continuation line).
-- No registered nightly schedule (`workflow_dispatch` only).
+- Daily 02:30 UTC producer schedule, manual dispatch triggers and completion dispatcher on `main`.
 - Signer root concurrency serialization (`figcraft-nightly-release`, `cancel-in-progress: false`).
 - No cache actions, cache setup options, `environment:`, or `secrets:` in the app callers.
-- Matching `uses` and `tooling-revision` 40-hex commit pin across both callers and the installed policy.
-- Exact `manual_actors` match between `nightly.yml` and `.github/nightly-signing-policy.json`, with empty `automatic_signer_actors`.
+- Matching `uses` and `tooling-revision` references to `main` across both callers and the installed policy.
+- Exact `manual_actors` match between `nightly.yml` and `.github/nightly-signing-policy.json`, with `github-actions[bot]` as the sole automatic signer actor.
 - Policy v3 schema, platform list/trust anchor shapes, required CI workflow check, and `sonar-project.properties` alignment.
 - The `nightly-signer` trust-closure scan: no app workflow binds `environment:`, only
-  `nightly-sign.yml` calls `nightly-release.yml` at a 40-hex SHA, and the only caller of the
+  `nightly-sign.yml` calls `nightly-release.yml@main`, and the only caller of the
   shared stable `release.yml` is `release.yml`.
