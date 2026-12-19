@@ -100,6 +100,8 @@ const MAX_NODES: usize = 100_000;
 const MAX_DEPTH: usize = 128;
 /// Pixels all of an import's pattern tiles may add up to (sixteen of the largest tile).
 const MAX_TILE_PIXELS: f64 = 64.0 * 1024.0 * 1024.0;
+/// Layers, path points and gradient stops an import hashes to tell which patterns draw the same.
+const MAX_HASH_WORK: usize = 1 << 22;
 
 pub(crate) struct Ctx<'a> {
     pub doc: &'a mut Document,
@@ -117,6 +119,8 @@ pub(crate) struct Ctx<'a> {
     tile_contents: HashMap<*const usvg::Pattern, u64>,
     /// Pixels of the tiles drawn so far, against [`MAX_TILE_PIXELS`].
     tile_pixels: f64,
+    /// What is left of [`MAX_HASH_WORK`]; patterns met after that are told apart by their address.
+    hash_work: usize,
     /// The document image key of each embedded image's bytes already added, so an image a
     /// pattern paints on many shapes is hashed once, not once per shape.
     image_keys: HashMap<*const Vec<u8>, String>,
@@ -134,6 +138,7 @@ impl<'a> Ctx<'a> {
             tiles: HashMap::new(),
             tile_contents: HashMap::new(),
             tile_pixels: 0.0,
+            hash_work: MAX_HASH_WORK,
             image_keys: HashMap::new(),
         }
     }

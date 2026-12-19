@@ -276,7 +276,7 @@ fn render_tile(cx: &mut Ctx, pat: &usvg::Pattern, tile: Affine) -> Option<Tile> 
     // The tile depends only on what the pattern draws, its size and the scale. Hashed per pattern
     // object (the tree outlives the import, so its address names it), as each use of a pattern in
     // `objectBoundingBox` units is a separate object that draws the same as another of equal bounds.
-    let content = *cx.tile_contents.entry(std::ptr::from_ref(pat)).or_insert_with(|| contents(pat));
+    let content = *cx.tile_contents.entry(std::ptr::from_ref(pat)).or_insert_with(|| contents(pat, &mut cx.hash_work));
     let key = (content, rw.to_bits(), rh.to_bits(), k.to_bits());
     if let Some(t) = cx.tiles.get(&key) {
         return t.clone();
@@ -286,61 +286,124 @@ fn render_tile(cx: &mut Ctx, pat: &usvg::Pattern, tile: Affine) -> Option<Tile> 
     t
 }
 
-/// Most nodes [`keyable`] looks at before it gives up.
-const MAX_KEY_VISITS: usize = 4096;
-
-/// Whether `g` (and every pattern, clip and mask under it) can be named by its printed form: it
-/// holds no image (whose pixels the print leaves out) or filter, and is small enough to print.
-/// `visits` counts every node seen, a pattern once for each use of it, so it bounds the printing.
-fn keyable(g: &usvg::Group, visits: &mut usize) -> bool {
-    *visits += 1;
-    if *visits > MAX_KEY_VISITS || !g.filters().is_empty() || !masks_keyable(g, visits) {
-        return false;
-    }
-    g.children().iter().all(|n| match n {
-        usvg::Node::Group(sub) => keyable(sub, visits),
-        usvg::Node::Image(_) => false,
-        usvg::Node::Text(t) => keyable(t.flattened(), visits),
-        usvg::Node::Path(p) => {
-            *visits += 1;
-            p.fill().is_none_or(|f| paint_keyable(f.paint(), visits)) && p.stroke().is_none_or(|s| paint_keyable(s.paint(), visits))
-        }
-    })
-}
-
-/// [`keyable`] for `g`'s clip path and mask (one level of each).
-fn masks_keyable(g: &usvg::Group, visits: &mut usize) -> bool {
-    g.clip_path().is_none_or(|c| c.clip_path().is_none() && keyable(c.root(), visits))
-        && g.mask().is_none_or(|m| m.mask().is_none() && keyable(m.root(), visits))
-}
-
-/// [`keyable`] for a pattern used as a paint.
-fn paint_keyable(p: &usvg::Paint, visits: &mut usize) -> bool {
-    match p {
-        usvg::Paint::Pattern(pat) => keyable(pat.root(), visits),
-        _ => true,
-    }
-}
-
 /// What names `pat`'s tile: a hash of what it draws (its layers, not where they sit on the page),
-/// or its own address when that can't be told from its printed form (it holds an image, or is too
-/// big to print), so such a pattern only shares a tile with its own uses.
-fn contents(pat: &usvg::Pattern) -> u64 {
-    use std::fmt::Write;
+/// or its own address when that can't be hashed (it holds an image, a filter or text, or `work` ran
+/// out), so such a pattern only shares a tile with its own uses.
+pub(crate) fn contents(pat: &usvg::Pattern, work: &mut usize) -> u64 {
     use std::hash::Hasher;
-    struct Hashing(std::collections::hash_map::DefaultHasher);
-    impl Write for Hashing {
-        fn write_str(&mut self, s: &str) -> std::fmt::Result {
-            self.0.write(s.as_bytes());
-            Ok(())
+    let mut c = Contents { hash: std::collections::hash_map::DefaultHasher::new(), work };
+    match c.group(pat.root()) {
+        Some(()) => c.hash.finish(),
+        None => std::ptr::from_ref(pat).addr() as u64,
+    }
+}
+
+/// Hashes what a pattern draws, without the ids usvg makes up for each use of a paint. Everything
+/// looked at is taken off `work`, a nested pattern once for each use of it, as patterns nested in
+/// patterns can multiply without end. `None` from any step: the content can't be hashed.
+struct Contents<'a> {
+    hash: std::collections::hash_map::DefaultHasher,
+    work: &'a mut usize,
+}
+
+impl std::fmt::Write for Contents<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        std::hash::Hasher::write(&mut self.hash, s.as_bytes());
+        Ok(())
+    }
+}
+
+impl Contents<'_> {
+    fn spend(&mut self, n: usize) -> Option<()> {
+        *self.work = self.work.checked_sub(n)?;
+        Some(())
+    }
+
+    fn put(&mut self, v: &impl std::fmt::Debug) {
+        use std::fmt::Write;
+        let _ = write!(self, "{v:?};");
+    }
+
+    fn group(&mut self, g: &usvg::Group) -> Option<()> {
+        self.spend(1)?;
+        if !g.filters().is_empty() {
+            return None;
+        }
+        self.put(&("group", g.transform(), g.abs_transform(), g.opacity(), g.blend_mode(), g.isolate(), g.children().len()));
+        if let Some(c) = g.clip_path() {
+            self.clip(c)?;
+        }
+        if let Some(m) = g.mask() {
+            self.mask(m)?;
+        }
+        for n in g.children() {
+            match n {
+                usvg::Node::Group(sub) => self.group(sub)?,
+                usvg::Node::Path(p) => self.path(p)?,
+                // An image's pixels and a text's fonts aren't hashed.
+                usvg::Node::Image(_) | usvg::Node::Text(_) => return None,
+            }
+        }
+        Some(())
+    }
+
+    fn clip(&mut self, c: &usvg::ClipPath) -> Option<()> {
+        self.put(&("clip", c.transform(), c.clip_path().is_some()));
+        if let Some(outer) = c.clip_path() {
+            self.clip(outer)?;
+        }
+        self.group(c.root())
+    }
+
+    fn mask(&mut self, m: &usvg::Mask) -> Option<()> {
+        self.put(&("mask", m.rect(), m.kind(), m.mask().is_some()));
+        if let Some(outer) = m.mask() {
+            self.mask(outer)?;
+        }
+        self.group(m.root())
+    }
+
+    fn path(&mut self, p: &usvg::Path) -> Option<()> {
+        self.spend(1 + p.data().points().len())?;
+        self.put(&("path", p.is_visible(), p.paint_order(), p.rendering_mode(), p.abs_transform(), p.data()));
+        if let Some(f) = p.fill() {
+            self.put(&("fill", f.opacity(), f.rule()));
+            self.paint(f.paint())?;
+        }
+        if let Some(s) = p.stroke() {
+            self.spend(s.dasharray().map_or(0, <[f32]>::len))?;
+            self.put(&("stroke", s.opacity(), s.width(), s.miterlimit(), s.linecap(), s.linejoin(), s.dasharray(), s.dashoffset()));
+            self.paint(s.paint())?;
+        }
+        Some(())
+    }
+
+    fn paint(&mut self, p: &usvg::Paint) -> Option<()> {
+        match p {
+            usvg::Paint::Color(c) => {
+                self.put(c);
+                Some(())
+            }
+            usvg::Paint::LinearGradient(g) => {
+                self.put(&("linear", g.x1(), g.y1(), g.x2(), g.y2()));
+                self.gradient(g)
+            }
+            usvg::Paint::RadialGradient(g) => {
+                self.put(&("radial", g.cx(), g.cy(), g.r(), g.fx(), g.fy(), g.fr()));
+                self.gradient(g)
+            }
+            usvg::Paint::Pattern(pat) => {
+                self.put(&("pattern", pat.transform(), pat.rect()));
+                self.group(pat.root())
+            }
         }
     }
-    if !keyable(pat.root(), &mut 0) {
-        return std::ptr::from_ref(pat).addr() as u64;
+
+    fn gradient(&mut self, g: &usvg::BaseGradient) -> Option<()> {
+        self.spend(g.stops().len())?;
+        self.put(&(g.transform(), g.spread_method(), g.stops()));
+        Some(())
     }
-    let mut h = Hashing(std::collections::hash_map::DefaultHasher::new());
-    let _ = write!(h, "{:?}", pat.root());
-    h.0.finish()
 }
 
 /// [`render_tile`]'s drawing at scale `k`, its layers counted in the import's layer budget.
@@ -362,17 +425,19 @@ fn draw_tile(cx: &mut Ctx, pat: &usvg::Pattern, k: f64) -> Option<Tile> {
     if let Some(f) = sub.node_mut(frame) {
         f.fills.clear();
     }
-    let (notes, count, tile_pixels) = {
+    let (notes, count, tile_pixels, hash_work) = {
         let mut scx = Ctx::new(&mut sub);
         scx.count = cx.count;
         scx.tile_pixels = cx.tile_pixels;
+        scx.hash_work = cx.hash_work;
         scx.pattern_depth = cx.pattern_depth + 1;
         let (content, base) = unstale(pat.root());
         children(&mut scx, content, frame, base, 0);
-        (std::mem::take(&mut scx.notes), scx.count, scx.tile_pixels)
+        (std::mem::take(&mut scx.notes), scx.count, scx.tile_pixels, scx.hash_work)
     };
     cx.count = count;
     cx.tile_pixels = tile_pixels;
+    cx.hash_work = hash_work;
     cx.notes.extend(notes);
     let view = figcraft_render::View { origin: (0.0, 0.0), scale: k, width: pw as u32, height: ph as u32 };
     let mut pix = figcraft_render::Pixmap::new(pw as u32, ph as u32)?;

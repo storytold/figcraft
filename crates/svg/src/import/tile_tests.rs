@@ -6,7 +6,8 @@ use figcraft_color::{Paint, PaintKind};
 use figcraft_doc::{Document, NodeKind};
 use figcraft_geom::Affine;
 
-use super::{Ctx, MAX_NODES, MAX_TILE_PIXELS, children, import_svg_with_notes};
+use super::paint::contents;
+use super::{Ctx, MAX_HASH_WORK, MAX_NODES, MAX_TILE_PIXELS, children, import_svg_with_notes};
 
 fn svg(defs: &str, body: &str) -> String {
     format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs>{defs}</defs>{body}</svg>"##)
@@ -130,8 +131,7 @@ fn tiles_stop_at_the_pixel_budget() {
 
 #[test]
 fn patterns_holding_different_images_of_one_size_keep_their_own_tiles() {
-    // The images print the same (their pixels aren't part of the printed form), so such patterns
-    // are named by themselves, not by what they print.
+    // An image's pixels aren't hashed, so such patterns are told apart by their address.
     let image = |colour: &str| {
         let inner = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="{colour}"/></svg>"#);
         format!(r#"<image width="10" height="10" href="data:image/svg+xml;base64,{}"/>"#, base64::engine::general_purpose::STANDARD.encode(inner))
@@ -146,18 +146,44 @@ fn patterns_holding_different_images_of_one_size_keep_their_own_tiles() {
 }
 
 #[test]
-fn a_pattern_too_big_to_print_is_keyed_by_itself_and_still_imports() {
-    // Each pattern fills two shapes with the next: printed in full the chain is 2^12 copies.
-    let mut defs = String::from(r#"<pattern id="p0" patternUnits="userSpaceOnUse" width="4" height="4"><rect width="1" height="1"/></pattern>"#);
+fn uses_of_a_default_unit_pattern_holding_a_gradient_share_a_tile() {
+    // Both the pattern and its gradient are in bounding-box units: usvg gives each use its own copy
+    // of the gradient, under an id of its own.
+    let stops = |colour: &str| format!(r##"<stop offset="0" stop-color="{colour}"/><stop offset="1" stop-color="#ffffff"/>"##);
+    let gradient = |id: &str, colour: &str| format!(r#"<linearGradient id="{id}">{}</linearGradient>"#, stops(colour));
+    let pattern = |id: &str, paint: &str| {
+        format!(r#"<pattern id="{id}" width="0.5" height="0.5"><rect width="4" height="4" fill="url(#{paint})"/></pattern>"#)
+    };
+    let (red, blue) = (gradient("g", "#ff0000"), gradient("h", "#0000ff"));
+    let defs = format!("{red}{blue}{}{}", pattern("p", "g"), pattern("q", "h"));
+    let uses: String = (0..5).map(|i| format!(r#"<rect x="{}" width="10" height="10" fill="url(#p)"/>"#, i * 12)).collect();
+    assert_eq!(walk(&svg(&defs, &uses), 0).0, 1);
+    // Another gradient is another tile.
+    let other = format!(r#"{uses}<rect y="20" width="10" height="10" fill="url(#q)"/>"#);
+    assert_eq!(walk(&svg(&defs, &other), 0).0, 2);
+}
+
+#[test]
+fn hashing_nested_patterns_stops_at_its_budget() {
+    // Each pattern fills two shapes with the one before: in full the chain is 2^12 copies.
+    let open = |i: u32| format!(r#"<pattern id="p{i}" patternUnits="userSpaceOnUse" width="4" height="4">"#);
+    let mut defs = format!(r#"{}<rect width="1" height="1"/></pattern>"#, open(0));
     for i in 1..=12 {
-        let (open, prev) = (format!(r#"<pattern id="p{i}" patternUnits="userSpaceOnUse" width="4" height="4">"#), i - 1);
-        let a = format!(r##"<rect width="1" height="1" fill="url(#p{prev})"/>"##);
-        let b = format!(r##"<rect x="2" width="1" height="1" fill="url(#p{prev})"/>"##);
-        defs += &format!("{open}{a}{b}</pattern>");
+        let fill = format!(r#"width="1" height="1" fill="url(#p{})""#, i - 1);
+        defs += &format!(r#"{}<rect {fill}/><rect x="2" {fill}/></pattern>"#, open(i));
     }
-    let data = svg(&defs, r##"<rect width="40" height="40" fill="url(#p12)"/>"##);
-    let (tiles, _, _) = walk(&data, 0);
-    assert!(tiles >= 1, "{tiles}");
+    let data = svg(&defs, r#"<rect width="40" height="40" fill="url(#p12)"/>"#);
+    let tree = usvg::Tree::from_data(data.as_bytes(), &usvg::Options::default()).unwrap();
+    let pat = tree.patterns().iter().find(|p| p.id() == "p12").unwrap();
+    let address = std::ptr::from_ref::<usvg::Pattern>(pat).addr() as u64;
+    let mut work = 1000;
+    assert_eq!(contents(pat, &mut work), address, "past the budget the pattern is named by itself");
+    assert!(work < 1000, "{work}");
+    let mut work = MAX_HASH_WORK;
+    assert_ne!(contents(pat, &mut work), address);
+    assert!(MAX_HASH_WORK - work > 4096, "each use of a nested pattern is counted: {work}");
+    // It still imports.
+    assert!(walk(&data, 0).0 >= 1);
 }
 
 #[test]
