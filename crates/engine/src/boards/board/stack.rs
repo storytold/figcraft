@@ -469,7 +469,7 @@ fn columns(cmd: &str, p: &Value, count: usize) -> Result<usize> {
 
 /// Where each of `sizes` goes in a grid of `cols` columns, from the origin: columns as wide as the
 /// widest sticky, rows as tall as their tallest, [`STICKY_GAP`] apart.
-fn grid(sizes: &[(f64, f64)], cols: usize) -> Vec<(f64, f64)> {
+pub(super) fn grid(sizes: &[(f64, f64)], cols: usize) -> Vec<(f64, f64)> {
     let cell = sizes.iter().map(|s| s.0).fold(0.0, f64::max) + STICKY_GAP;
     let (mut out, mut y) = (Vec::with_capacity(sizes.len()), 0.0);
     for row in sizes.chunks(cols.max(1)) {
