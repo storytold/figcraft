@@ -291,6 +291,8 @@ mod layout_settings_tests;
 #[cfg(test)]
 mod library_beacon_tests;
 #[cfg(test)]
+mod library_swap_review_tests;
+#[cfg(test)]
 mod link_paste_tests;
 #[cfg(test)]
 mod linked_style_row_tests;

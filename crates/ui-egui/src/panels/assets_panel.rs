@@ -1075,6 +1075,21 @@ struct PublishForm {
     seen: u64,
 }
 
+/// A library swap under review: `library.swapMatches`'s answer and the matches unchecked (by id).
+/// Kept per file ([`swap_review_id`]), so it is only ever confirmed in the file it reviewed.
+#[derive(Clone)]
+struct SwapReview {
+    from: String,
+    to: String,
+    matches: Arc<Value>,
+    off: HashSet<String>,
+}
+
+/// Where the active file's swap review is kept.
+fn swap_review_id(app: &FigApp) -> Id {
+    Id::unique(("asset_swap_review", app.session.ds().map_or(0, |d| d.uid)))
+}
+
 /// A view's header: Back to assets (true when clicked) and the view's `name`, then a separator.
 pub(super) fn back_header(ui: &mut Ui, w: f32, id: &str, name: &str) -> bool {
     let t = Tokens::get(ui.ctx());
@@ -1585,6 +1600,14 @@ fn enabled_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
             });
         }
     }
+    if let Some((from, to)) = swap
+        && !crate::menus::dev_mode_refuses(app, "library.swap")
+        && let Some(matches) = app.run("library.swapMatches", json!({"from": from, "to": to}))
+    {
+        let id = swap_review_id(app);
+        ui.data_mut(|d| d.insert_temp(id, SwapReview { from, to, matches: Arc::new(matches), off: HashSet::new() }));
+    }
+    swap_review(app, ui, w, doc);
     // A file names its team libraries' servers: they are contacted only once you say so (#1097).
     let unchecked = doc.libraries.enabled.iter().any(|l| is_server_link(&l.path) && !app.session.library_allowed(&l.path));
     if unchecked {
@@ -1622,18 +1645,6 @@ fn enabled_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
     {
         app.run("library.remove", json!({"id": id}));
     }
-    if let Some((from, to)) = swap
-        && !crate::menus::dev_mode_refuses(app, "library.swap")
-        && let Some(r) = app.run("library.swap", json!({"from": from, "to": to}))
-    {
-        let moved = ["components", "styles", "variables"].iter().map(|k| r[*k].as_u64().unwrap_or(0)).sum::<u64>();
-        let missed = r["unmatched"].as_array().map_or(0, Vec::len);
-        app.toast(if missed == 0 {
-            trn("Swapped {n} assets", moved as usize, &[])
-        } else {
-            trn("Swapped {n} assets; {missed} had no match and still use the old library", moved as usize, &[("missed", &missed)])
-        });
-    }
     if add && !crate::menus::dev_mode_refuses(app, ADD) {
         app.pick_open(tr("Add library"), &["figcraft"], |app, p| {
             if let Some(r) = app.run(ADD, json!({"path": p.to_string_lossy()})) {
@@ -1641,6 +1652,76 @@ fn enabled_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
             }
         });
     }
+}
+
+/// The swap chosen by a library's swap button, for review: each component match checked (an
+/// unchecked one stays on the old library), what has no match, then Cancel or Swap. With every
+/// match checked the swap moves styles and variables too; otherwise only the checked components.
+fn swap_review(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
+    let id = swap_review_id(app);
+    let Some(mut review) = ui.data(|d| d.get_temp::<SwapReview>(id)) else { return };
+    let name = |lib: &str| doc.libraries.enabled.iter().find(|l| l.id == lib).map_or_else(|| lib.to_string(), |l| l.name.clone());
+    ui.add_space(4.0);
+    title(ui, w, &trf("Swap {from} to {to}", &[("from", &name(&review.from)), ("to", &name(&review.to))]));
+    let answer = review.matches.clone();
+    let matches = answer["components"].as_array().map(Vec::as_slice).unwrap_or_default();
+    for m in matches {
+        let key = m["id"].to_string();
+        let on = !review.off.contains(&key);
+        let mut clicked = false;
+        start_row(ui, |ui| clicked = crate::widgets::checkbox(ui, on, m["name"].as_str().unwrap_or_default()));
+        if clicked && on {
+            review.off.insert(key);
+        } else if clicked {
+            review.off.remove(&key);
+        }
+        let missing: Vec<&str> = m["missing"].as_array().map(|v| v.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+        if !missing.is_empty() {
+            hint(ui, &trf("No variant of the same name for {names}: those instances stay", &[("names", &missing.join(", "))]));
+        }
+    }
+    let unmatched = answer["unmatched"].as_array().map_or(0, Vec::len);
+    if unmatched > 0 {
+        hint(ui, &trn("{n} components have no match and stay", unmatched, &[]));
+    }
+    if !review.off.is_empty() {
+        hint(ui, tr("Styles and variables are swapped only with every component checked"));
+    }
+    let (mut cancel, mut confirm) = (false, false);
+    start_row(ui, |ui| {
+        cancel = crate::widgets::button(ui, tr("Cancel"), false, true).clicked();
+        confirm = crate::widgets::button(ui, tr("Swap"), true, matches.is_empty() || review.off.len() < matches.len()).clicked();
+    });
+    if !(cancel || confirm) {
+        ui.data_mut(|d| d.insert_temp(id, review));
+        return;
+    }
+    ui.data_mut(|d| d.remove::<SwapReview>(id));
+    if cancel || crate::menus::dev_mode_refuses(app, "library.swap") {
+        return;
+    }
+    // `expect`: the swap checks the reviewed matches against the library it applies, and swaps
+    // nothing when they changed since (in the file or a library), answering the current ones.
+    let mut p = json!({"from": review.from, "to": review.to, "expect": *answer});
+    if !review.off.is_empty() {
+        p["components"] = matches.iter().filter(|m| !review.off.contains(&m["id"].to_string())).map(|m| m["id"].clone()).collect();
+    }
+    let Some(r) = app.run("library.swap", p) else { return };
+    if r["changed"].as_bool() == Some(true) {
+        let ids: HashSet<String> = r["review"]["components"].as_array().map(|v| v.iter().map(|m| m["id"].to_string()).collect()).unwrap_or_default();
+        review.off.retain(|k| ids.contains(k));
+        review.matches = Arc::new(r["review"].clone());
+        ui.data_mut(|d| d.insert_temp(id, review));
+        app.toast(tr("The matches changed since the review: check them, then swap again"));
+        return;
+    }
+    let moved = ["components", "styles", "variables"].iter().map(|k| r[*k].as_u64().unwrap_or(0)).sum::<u64>();
+    let missed = r["unmatched"].as_array().map_or(0, Vec::len);
+    app.toast(if missed == 0 {
+        trn("Swapped {n} assets", moved as usize, &[])
+    } else {
+        trn("Swapped {n} assets; {missed} had no match and still use the old library", moved as usize, &[("missed", &missed)])
+    });
 }
 
 /// "Added the library …" after `library.add` answered `r`.
