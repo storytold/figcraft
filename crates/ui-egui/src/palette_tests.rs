@@ -371,3 +371,19 @@ fn the_assets_search_offers_the_built_in_kit_only_while_enabled() {
     u.app.session.execute("library.remove", &json!({"id": added["id"]})).unwrap();
     assert!(!kit(&u), "the disabled kit's Button isn't");
 }
+
+#[test]
+fn the_actions_palette_offers_version_history_and_opens_it() {
+    for q in ["version history", "version", "version.list"] {
+        let mut u = Ui::new(Session::new());
+        let keys: Vec<String> = crate::menus::command_sections(q).into_iter().flat_map(|(_, rows)| rows).map(|r| r.key).collect();
+        // The data-only command would close the palette and show nothing.
+        assert!(!keys.contains(&"command:version.list".to_string()), "{q}: {keys:?}");
+        if q == "version.list" {
+            continue;
+        }
+        assert!(keys.contains(&"command:file.versionHistory".to_string()), "{q}: {keys:?}");
+        crate::menus::run_action(&mut u.app, "command:file.versionHistory");
+        assert!(u.app.ui.versions.open, "{q}: the version history panel opens");
+    }
+}
