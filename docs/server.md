@@ -348,7 +348,9 @@ which other files use without anyone copying the library file around.
   yet is kept there first). The server keeps the latest version of each file's library. Each asset
   keeps the version it last changed in, so files using the library update only what changed; the
   server's version is the one that counts, so when someone published since, the next publish
-  follows it. Publishing needs an edit link: a view link's publish is refused.
+  follows it. Publishing needs an edit link: a view link's publish is refused. A library publishes
+  from its main file: merge a branch's edits first, then publish from the main file (a publish from
+  a branch tab, to the server or to the file, is refused).
 - **Using.** In another file, paste one of the library file's links (a **view link** is enough)
   into **Assets ▸ Libraries** (`library.add {path: <link>}`). The library is listed in the Assets
   panel like a library file: placing a component or applying a style copies it in as a read-only

@@ -247,7 +247,7 @@ fn pan_view(app: &mut FigApp, ctx: &egui::Context, pos: Pos2, mods: &egui::Modif
     // not: the engine gets its release here, as it does over the canvas or off it.
     if app.canvas.dragging && !ctx.input(|i| i.pointer.primary_down()) {
         app.canvas.dragging = false;
-        send(app, PointerKind::Up, pos, mods);
+        send(app, ctx, PointerKind::Up, pos, mods);
     }
     if !middle_down && !ctx.input(|i| i.pointer.primary_down()) {
         app.canvas.middle_pan = None;
@@ -356,7 +356,7 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
         if app.canvas.dragging && !ctx.input(|i| i.pointer.primary_down()) {
             app.canvas.dragging = false;
             if let Some(at) = hover_pos.or_else(|| app.canvas.last_pointer.map(|p| app.to_screen(p.x, p.y))) {
-                send(app, PointerKind::Up, at, &mods);
+                send(app, &ctx, PointerKind::Up, at, &mods);
             }
         }
         pan_past_edge(app, &ctx, &mods);
@@ -498,13 +498,13 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     }
     if let Some(k) = kind {
         let at = if matches!(k, PointerKind::Down) { press_pos.unwrap_or(pos) } else { pos };
-        send(app, k, at, &mods);
+        send(app, &ctx, k, at, &mods);
         // The pointer also let go within this frame (a quick click, or a slow frame): the tools get
         // the release too, so the press's gesture ends — a quick click with a shape tool still
         // draws and returns to Move, and a double-click right after drawing finds the Move tool.
         if matches!(k, PointerKind::Down) && primary_released {
             app.canvas.dragging = false;
-            send(app, PointerKind::Up, release_pos.unwrap_or(pos), &mods);
+            send(app, &ctx, PointerKind::Up, release_pos.unwrap_or(pos), &mods);
         }
     }
     frame_for_ink_hold(app, &ctx);
@@ -554,7 +554,7 @@ fn pan_past_edge(app: &mut FigApp, ctx: &egui::Context, mods: &egui::Modifiers) 
         && let Some(at) = ctx.input(|i| i.pointer.latest_pos())
         && super::autopan::pan(app, ctx, at)
     {
-        send(app, PointerKind::Move, at, mods);
+        send(app, ctx, PointerKind::Move, at, mods);
     }
 }
 
@@ -565,12 +565,12 @@ fn crop_mode_multi_click(app: &mut FigApp, resp: &egui::Response, pos: Pos2, mod
         return false;
     }
     if std::mem::take(&mut app.canvas.dragging) {
-        send(app, PointerKind::Up, pos, mods);
+        send(app, &resp.ctx, PointerKind::Up, pos, mods);
     }
     true
 }
 
-fn send(app: &mut FigApp, kind: PointerKind, pos: Pos2, m: &egui::Modifiers) {
+fn send(app: &mut FigApp, ctx: &egui::Context, kind: PointerKind, pos: Pos2, m: &egui::Modifiers) {
     let ev = pointer_event(app, kind, pos, m);
     // A hover where nothing changed since the last one finds what that one found (the state is
     // taken after it ran: what it set, such as the hovered layer, is part of it).
@@ -581,6 +581,20 @@ fn send(app: &mut FigApp, kind: PointerKind, pos: Pos2, m: &egui::Modifiers) {
     if kind == PointerKind::Up {
         app.canvas.pressure = None;
     }
+    // The tool clears its marquee on release. Keep its fixed corner and use the actual
+    // release point, which may differ from the last move.
+    let marquee = (kind == PointerKind::Up && app.ui.right_tab == crate::RightTab::Prototype && app.ui.present.is_none())
+        .then(|| {
+            let [x0, y0, x1, y1] = app.session.tool.overlay.marquee?;
+            let ds = app.session.ds().ok()?;
+            if !app.session.tool.autopans(ds.view.zoom) {
+                return None;
+            }
+            let last = app.canvas.last_pointer?;
+            let start = app.to_screen(if last.x == x0 { x1 } else { x0 }, if last.y == y0 { y1 } else { y0 });
+            Some(Rect::from_two_pos(start, pos))
+        })
+        .flatten();
     app.canvas.last_pointer = Some(Point::new(ev.x, ev.y));
     // A gesture something else committed under the held button (a colour picker closing on this
     // press) leaves the rest of its drag with nothing to edit: that is not worth saying.
@@ -588,6 +602,9 @@ fn send(app: &mut FigApp, kind: PointerKind, pos: Pos2, m: &egui::Modifiers) {
         && !matches!(e, figcraft_engine::EngineError::NoGesture)
     {
         app.toast(e.to_string());
+    }
+    if let Some(rect) = marquee {
+        crate::proto_canvas::marquee(app, ctx, rect);
     }
     // The release ends a crop resize of the layer (#3347): it went to the tool with Cmd/Ctrl.
     if kind == PointerKind::Up {
