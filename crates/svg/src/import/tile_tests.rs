@@ -1,6 +1,7 @@
 //! Pattern tiles: drawn once per pattern and scale in an import, their layers counted in the
 //! import's layer budget.
 
+use base64::Engine as _;
 use figcraft_color::{Paint, PaintKind};
 use figcraft_doc::{Document, NodeKind};
 use figcraft_geom::Affine;
@@ -74,8 +75,10 @@ fn a_nested_pattern_bomb_is_refused_within_the_budget() {
     // Pattern `a` holds 50 layers, each filled with a pattern of its own (a tile each), and each
     // of those holds 50 layers: 2,601 layers from one rectangle (each of `a`'s layers comes with
     // the group carrying its transform).
-    let b: String = (0..50).map(|_| r#"<rect width="1" height="1"/>"#).collect();
-    let bs: String = (1..=50).map(|i| format!(r#"<pattern id="b{i}" patternUnits="userSpaceOnUse" width="4" height="4">{b}</pattern>"#)).collect();
+    // Each inner pattern draws something of its own, or the 50 would share one tile.
+    let b = |i: u32| -> String { (0..50).map(|_| format!(r#"<rect width="1" height="{}"/>"#, 1.0 + f64::from(i) / 100.0)).collect() };
+    let inner = |i: u32| format!(r#"<pattern id="b{i}" patternUnits="userSpaceOnUse" width="4" height="4">{}</pattern>"#, b(i));
+    let bs: String = (1..=50).map(inner).collect();
     let a: String = (1..=50).map(|i| format!(r#"<rect transform="scale(1.{i:02})" width="1" height="1" fill="url(#b{i})"/>"#)).collect();
     let defs = format!(r#"{bs}<pattern id="a" patternUnits="userSpaceOnUse" width="4" height="4">{a}</pattern>"#);
     let data = svg(&defs, r#"<rect width="40" height="40" fill="url(#a)"/>"#);
@@ -123,4 +126,52 @@ fn tiles_stop_at_the_pixel_budget() {
     let (tiles, _, notes) = walk_within(&data, 0, MAX_TILE_PIXELS - 399.0);
     assert_eq!(tiles, 0);
     assert!(notes.iter().any(|n| n.contains("more tile images")), "{notes:?}");
+}
+
+#[test]
+fn patterns_holding_different_images_of_one_size_keep_their_own_tiles() {
+    // The images print the same (their pixels aren't part of the printed form), so such patterns
+    // are named by themselves, not by what they print.
+    let image = |colour: &str| {
+        let inner = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="{colour}"/></svg>"#);
+        format!(r#"<image width="10" height="10" href="data:image/svg+xml;base64,{}"/>"#, base64::engine::general_purpose::STANDARD.encode(inner))
+    };
+    let pattern = |id: &str, colour: &str| {
+        format!(r#"<pattern id="{id}" patternUnits="userSpaceOnUse" width="10" height="10">{}<rect width="2" height="2"/></pattern>"#, image(colour))
+    };
+    let defs = format!("{}{}", pattern("a", "#ff0000"), pattern("b", "#0000ff"));
+    let body = r##"<rect width="40" height="40" fill="url(#a)"/><rect x="50" width="40" height="40" fill="url(#b)"/>"##;
+    let (tiles, _, _) = walk(&svg(&defs, body), 0);
+    assert_eq!(tiles, 2);
+}
+
+#[test]
+fn a_pattern_too_big_to_print_is_keyed_by_itself_and_still_imports() {
+    // Each pattern fills two shapes with the next: printed in full the chain is 2^12 copies.
+    let mut defs = String::from(r#"<pattern id="p0" patternUnits="userSpaceOnUse" width="4" height="4"><rect width="1" height="1"/></pattern>"#);
+    for i in 1..=12 {
+        let (open, prev) = (format!(r#"<pattern id="p{i}" patternUnits="userSpaceOnUse" width="4" height="4">"#), i - 1);
+        let a = format!(r##"<rect width="1" height="1" fill="url(#p{prev})"/>"##);
+        let b = format!(r##"<rect x="2" width="1" height="1" fill="url(#p{prev})"/>"##);
+        defs += &format!("{open}{a}{b}</pattern>");
+    }
+    let data = svg(&defs, r##"<rect width="40" height="40" fill="url(#p12)"/>"##);
+    let (tiles, _, _) = walk(&data, 0);
+    assert!(tiles >= 1, "{tiles}");
+}
+
+#[test]
+fn a_tile_of_fractional_size_still_repeats_after_its_scale_is_rounded() {
+    // At 3 pixels to the unit the tile is 2 x 4 pixels, at the rounded 4 it would be 3 x 5: not
+    // the same factor on both axes.
+    let defs = r##"<pattern id="p" patternUnits="userSpaceOnUse" width="0.625" height="1.25"><rect width="0.625" height="1.25"/></pattern>"##;
+    let (fills, notes) = {
+        let data = svg(defs, r##"<rect transform="scale(1.5)" width="10" height="10" fill="url(#p)"/>"##);
+        let mut d = Document::new("fractional");
+        let page = d.first_page().unwrap();
+        let imported = import_svg_with_notes(&mut d, data.as_bytes(), page, 0.0, 0.0, "x").unwrap();
+        (fills(&data).len(), imported.notes)
+    };
+    assert_eq!(fills, 1);
+    assert!(notes.iter().all(|n| !n.contains("left out")), "{notes:?}");
 }

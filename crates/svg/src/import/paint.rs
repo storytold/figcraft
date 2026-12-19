@@ -263,8 +263,16 @@ fn render_tile(cx: &mut Ctx, pat: &usvg::Pattern, tile: Affine) -> Option<Tile> 
     let r = pat.rect();
     let (rw, rh) = (f64::from(r.width()), f64::from(r.height()));
     // Rounded up to a power of two, so shapes of slightly different scales share one tile.
-    let k = (length_scale(tile) * 2.0).max(0.01);
-    let k = 2f64.powf(k.log2().ceil()).min(MAX_TILE / rw.max(rh));
+    let raw = (length_scale(tile) * 2.0).max(0.01);
+    let limit = MAX_TILE / rw.max(rh);
+    // The pixel sides are whole numbers: a scale that rounds them to different factors on the two
+    // axes can't be repeated at the tile's period, so a scale that works is kept as it is.
+    let even = |k: f64| {
+        let (sx, sy) = (rw / (rw * k).ceil().max(1.0), rh / (rh * k).ceil().max(1.0));
+        (sx - sy).abs() <= 1e-6 * sx
+    };
+    let bucket = 2f64.powf(raw.log2().ceil()).min(limit);
+    let k = if !even(bucket) && even(raw.min(limit)) { raw.min(limit) } else { bucket };
     // The tile depends only on what the pattern draws, its size and the scale. Hashed per pattern
     // object (the tree outlives the import, so its address names it), as each use of a pattern in
     // `objectBoundingBox` units is a separate object that draws the same as another of equal bounds.
@@ -278,7 +286,45 @@ fn render_tile(cx: &mut Ctx, pat: &usvg::Pattern, tile: Affine) -> Option<Tile> 
     t
 }
 
-/// A hash of what `pat` draws: its layers, not where they sit on the page.
+/// Most nodes [`keyable`] looks at before it gives up.
+const MAX_KEY_VISITS: usize = 4096;
+
+/// Whether `g` (and every pattern, clip and mask under it) can be named by its printed form: it
+/// holds no image (whose pixels the print leaves out) or filter, and is small enough to print.
+/// `visits` counts every node seen, a pattern once for each use of it, so it bounds the printing.
+fn keyable(g: &usvg::Group, visits: &mut usize) -> bool {
+    *visits += 1;
+    if *visits > MAX_KEY_VISITS || !g.filters().is_empty() || !masks_keyable(g, visits) {
+        return false;
+    }
+    g.children().iter().all(|n| match n {
+        usvg::Node::Group(sub) => keyable(sub, visits),
+        usvg::Node::Image(_) => false,
+        usvg::Node::Text(t) => keyable(t.flattened(), visits),
+        usvg::Node::Path(p) => {
+            *visits += 1;
+            p.fill().is_none_or(|f| paint_keyable(f.paint(), visits)) && p.stroke().is_none_or(|s| paint_keyable(s.paint(), visits))
+        }
+    })
+}
+
+/// [`keyable`] for `g`'s clip path and mask (one level of each).
+fn masks_keyable(g: &usvg::Group, visits: &mut usize) -> bool {
+    g.clip_path().is_none_or(|c| c.clip_path().is_none() && keyable(c.root(), visits))
+        && g.mask().is_none_or(|m| m.mask().is_none() && keyable(m.root(), visits))
+}
+
+/// [`keyable`] for a pattern used as a paint.
+fn paint_keyable(p: &usvg::Paint, visits: &mut usize) -> bool {
+    match p {
+        usvg::Paint::Pattern(pat) => keyable(pat.root(), visits),
+        _ => true,
+    }
+}
+
+/// What names `pat`'s tile: a hash of what it draws (its layers, not where they sit on the page),
+/// or its own address when that can't be told from its printed form (it holds an image, or is too
+/// big to print), so such a pattern only shares a tile with its own uses.
 fn contents(pat: &usvg::Pattern) -> u64 {
     use std::fmt::Write;
     use std::hash::Hasher;
@@ -288,6 +334,9 @@ fn contents(pat: &usvg::Pattern) -> u64 {
             self.0.write(s.as_bytes());
             Ok(())
         }
+    }
+    if !keyable(pat.root(), &mut 0) {
+        return std::ptr::from_ref(pat).addr() as u64;
     }
     let mut h = Hashing(std::collections::hash_map::DefaultHasher::new());
     let _ = write!(h, "{:?}", pat.root());
