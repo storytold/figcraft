@@ -319,7 +319,9 @@ models. A refused key, an unreachable host and a missing local server each get a
 
 Everything else — endpoint, key, model by hand, reasoning, reads images, prices, the review pass —
 is under **Advanced** on the Connections screen. Switching model or connection is the model chip
-in the composer.
+in the composer. Type in **Search models** to filter model ids (including provider prefixes);
+the current model appears first when it matches. A new opening starts with an empty search.
+Connection switching and Manage connections remain available while filtering.
 
 Connections are stored in `<settings folder>/agents.json`, mode `0600` on Unix because the file
 holds API keys. A connection left with neither a key nor a model (an older, half-finished setup)

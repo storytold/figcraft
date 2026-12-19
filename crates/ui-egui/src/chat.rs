@@ -1965,17 +1965,41 @@ impl Chat {
             .filter(|(i, _)| *i != self.agents.active)
             .map(|(i, p)| (i, format!("{} · {}", p.name, if p.model.is_empty() { tr(p.model_label()) } else { p.model.as_str() })))
             .collect();
-        crate::right::menu_popup(&resp).show(|ui| {
-            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                if cli && crate::right::menu_item(ui, &check_mark(current.is_empty(), tr("Default model")), "") {
-                    *action = Some(Action::UseModel(String::new()));
-                    ui.close();
-                }
-                for m in &models {
-                    if crate::right::menu_item(ui, &check_mark(*m == current, m), "") {
-                        *action = Some(Action::UseModel(m.clone()));
+        let just_opened = resp.clicked();
+        let query_id = resp.id.with("model_query");
+        let search_id = resp.id.with("model_search");
+        crate::right::menu_popup(&resp).width(240.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            let mut query: String = ui.data(|d| d.get_temp(query_id)).unwrap_or_default();
+            if just_opened {
+                query.clear();
+            }
+            let (field, _) = ui.allocate_exact_size(vec2(ui.available_width(), widgets::FIELD_H), Sense::hover());
+            let search = widgets::search_box(ui, field, search_id, &mut query, tr("Search models"));
+            a11y::text(&search, tr("Search models"), &query);
+            if just_opened {
+                search.request_focus();
+            }
+            ui.data_mut(|d| d.insert_temp(query_id, query.clone()));
+            let query = query.trim().to_lowercase();
+            let default_label = tr("Default model");
+            let matches = matching_models(&models, &current, &query, cli.then_some(default_label));
+            // The popup offers last pass's height. Restore the full height available to the
+            // list, as combo_menu does, then let the scroll area shrink to its contents.
+            ui.set_max_height(ui.min_rect().height() + 320.0 + ui.spacing().item_spacing.y);
+            let mut scroll = egui::ScrollArea::vertical().max_height(320.0);
+            if just_opened || search.changed() {
+                scroll = scroll.vertical_scroll_offset(0.0);
+            }
+            scroll.show(ui, |ui| {
+                for &model in &matches {
+                    let label = if model.is_empty() { default_label } else { model };
+                    if crate::right::menu_item(ui, &check_mark(model == current, label), "") {
+                        *action = Some(Action::UseModel(model.to_owned()));
                         ui.close();
                     }
+                }
+                if matches.is_empty() {
+                    widgets::label(ui, tr("No models match"), t.text_tertiary);
                 }
                 if !others.is_empty() {
                     ui.separator();
@@ -2397,6 +2421,135 @@ fn send_button(ui: &mut Ui, t: &Tokens, running: bool, enabled: bool) -> bool {
         a11y::disabled(&resp);
     }
     resp.on_hover_text(name).clicked()
+}
+
+/// Filter model ids and the CLI's optional default row (an empty model id), keeping the
+/// selected option first when it matches. The default stays before the other unselected models.
+fn matching_models<'a>(models: &'a [String], current: &'a str, query: &str, default_label: Option<&str>) -> Vec<&'a str> {
+    let mut matches = Vec::new();
+    // The active model may have been entered manually or omitted by a refreshed provider list.
+    if !current.is_empty() && current.to_lowercase().contains(query) {
+        matches.push(current);
+    }
+    if default_label.is_some_and(|label| label.to_lowercase().contains(query)) {
+        matches.push("");
+    }
+    matches.extend(models.iter().map(String::as_str).filter(|model| !model.is_empty() && *model != current && model.to_lowercase().contains(query)));
+    matches
+}
+
+#[cfg(test)]
+mod model_search_tests {
+    use super::{Chat, matching_models};
+
+    #[test]
+    fn model_picker_shrinks_and_regrows_when_clearing_search() {
+        use egui::{Event, Key, Modifiers, Pos2, RawInput, Rect, vec2};
+        use egui::accesskit::{Node, Role};
+
+        let mut chat = Chat::default();
+        let mut provider = figcraft_agent::Provider::new("Test", figcraft_agent::ApiKind::OpenAiCompletions, "https://x.test/v1");
+        provider.models = (0..40).map(|i| format!("model-{i:02}")).collect();
+        provider.model = provider.models[0].clone();
+        chat.agents.providers.push(provider);
+        chat.agents.active = 0;
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, false, 0);
+        crate::theme::apply(&ctx, crate::theme::Tokens::light());
+        ctx.enable_accesskit();
+        let mut time = 0.0;
+        let mut frame = |events: Vec<Event>| -> Vec<Node> {
+            time += 1.0 / 60.0;
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 800.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| {
+                let tokens = crate::theme::Tokens::get(ui.ctx());
+                chat.model_chip(ui, &tokens, &mut None);
+            });
+            out.platform_output.accesskit_update.map(|u| u.nodes.into_iter().map(|(_, n)| n).collect()).unwrap_or_default()
+        };
+        let mut settle = |events| {
+            frame(events);
+            let mut nodes = Vec::new();
+            for _ in 0..4 {
+                nodes = frame(vec![]);
+            }
+            nodes
+        };
+        let nodes = settle(vec![]);
+        let chip = nodes.iter().find(|n| n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with("Model:"))).expect("model chip");
+        let bounds = chip.bounds().unwrap();
+        let at = Pos2::new(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32);
+        let before: Vec<egui::LayerId> = ctx.memory(|m| m.layer_ids().collect());
+        let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        settle(vec![Event::PointerMoved(at), button(true)]);
+        settle(vec![button(false)]);
+        let menu_rect = || {
+            let layers: Vec<egui::LayerId> = ctx.memory(|m| m.layer_ids().collect());
+            layers
+                .into_iter()
+                .filter(|l| l.order == egui::Order::Foreground && !before.contains(l))
+                .filter_map(|l| ctx.memory(|m| m.area_rect(l.id)))
+                .max_by(|a, b| a.height().total_cmp(&b.height()))
+                .expect("model picker is open")
+        };
+        let open = menu_rect();
+        assert!(open.height() > 100.0, "the long list is visible: {open:?}");
+        settle(vec![Event::Text("zzzz".into())]);
+        let empty = menu_rect();
+        assert!(empty.height() < open.height() - 20.0, "no matches shrink the picker: {empty:?}");
+        let mut nodes = Vec::new();
+        for _ in 0..4 {
+            nodes = settle(vec![Event::Key {
+                key: Key::Backspace,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        let again = menu_rect();
+        assert!((again.height() - open.height()).abs() < 1.0, "clearing the search restores the original height: {again:?}");
+        assert!(nodes.iter().any(|n| {
+            n.role() == Role::MenuItem && n.label().is_some_and(|l| l.contains("model-00")) && n.bounds().is_some_and(|b| {
+                again.contains(Pos2::new(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+            })
+        }), "the first model is visible again");
+    }
+
+    #[test]
+    fn model_search_filters_provider_prefixes_and_keeps_the_selected_match_first() {
+        let models = ["openai/gpt-small", "other/model", "openai/gpt-large", "OPENAI/another"].map(String::from);
+        let names = |query: &str| matching_models(&models, "openai/gpt-large", query, None);
+        assert_eq!(names("openai/"), ["openai/gpt-large", "openai/gpt-small", "OPENAI/another"]);
+        assert_eq!(names("small"), ["openai/gpt-small"]);
+        assert!(names("missing").is_empty());
+        assert_eq!(names(""), ["openai/gpt-large", "openai/gpt-small", "other/model", "OPENAI/another"]);
+    }
+
+    #[test]
+    fn manually_selected_model_survives_provider_refresh() {
+        let models = ["sonnet", "haiku"].map(String::from);
+        assert_eq!(matching_models(&models, "custom/opus", "", Some("Default model")), ["custom/opus", "", "sonnet", "haiku"]);
+        assert_eq!(matching_models(&models, "custom/opus", "custom/opus", None), ["custom/opus"]);
+        assert_eq!(matching_models(&models, "custom/opus", "sonnet", None), ["sonnet"]);
+        assert_eq!(matching_models(&[], "custom/opus", "", None), ["custom/opus"]);
+        let refreshed = ["sonnet", "custom/opus", "haiku"].map(String::from);
+        assert_eq!(matching_models(&refreshed, "custom/opus", "", None), ["custom/opus", "sonnet", "haiku"]);
+    }
+
+    #[test]
+    fn selected_cli_model_precedes_the_default_row() {
+        let models = ["sonnet", "opus"].map(String::from);
+        assert_eq!(matching_models(&models, "opus", "", Some("Default model")), ["opus", "", "sonnet"]);
+        assert_eq!(matching_models(&models, "", "", Some("Default model")), ["", "sonnet", "opus"]);
+        assert_eq!(matching_models(&models, "opus", "default", Some("Default model")), [""]);
+        assert_eq!(matching_models(&models, "opus", "opus", Some("Default model")), ["opus"]);
+    }
 }
 
 fn check_mark(on: bool, label: &str) -> String {
