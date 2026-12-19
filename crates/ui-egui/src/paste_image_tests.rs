@@ -746,6 +746,17 @@ fn an_oversized_css_event_reaches_its_final_declaration_on_the_design_canvas() {
 }
 
 #[test]
+fn a_child_selector_keeps_the_full_css_event() {
+    let mut w = Win::new();
+    let padding = " ".repeat(craft_ui::runtime::egui::input::INPUT_TEXT_LIMIT);
+    w.frame(vec![Event::Paste(format!(".card > .title {{ width:20px;{padding}height:43px; }}"))]);
+    let doc = w.app.session.doc().unwrap();
+    let title = doc.nodes().find(|n| n.name == ".card > .title").expect("pasted CSS layer");
+    assert_eq!((title.width, title.height), (20., 43.));
+    assert_eq!(w.texts(), 0);
+}
+
+#[test]
 fn same_prefix_canvas_pastes_keep_their_own_full_document() {
     let mut w = Win::new();
     let limit = craft_ui::runtime::egui::input::INPUT_TEXT_LIMIT;
