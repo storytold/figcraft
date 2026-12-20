@@ -1657,9 +1657,9 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
         }
     }
     shown.extend_from_slice(tail);
-    let mut drag = crate::list_drag::ListDrag::in_order(ui, "local_styles");
-    let mut index = 0;
     for section in shown.chunk_by(|a, b| a.kind.type_name() == b.kind.type_name()) {
+        let mut drag = crate::list_drag::ListDrag::in_order(ui, ("local_styles", &section[0].id));
+        let mut index = 0;
         let slot = match section[0].kind {
             StyleKind::Paint { .. } => StyleSlot::Fill,
             StyleKind::Text { .. } => StyleSlot::Text,
@@ -1732,6 +1732,19 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
                 if resp.clicked() {
                     edit = Some((slot, s.id.clone()));
                 }
+                if resp.has_focus()
+                    && ui.input_mut(|i| {
+                        if i.modifiers.alt || i.modifiers.shift {
+                            return false;
+                        }
+                        let key = i.consume_key(egui::Modifiers::COMMAND, egui::Key::C);
+                        let before = i.events.len();
+                        i.events.retain(|e| !matches!(e, egui::Event::Copy));
+                        key || i.events.len() != before
+                    })
+                {
+                    copy = Some(s);
+                }
                 let closed = crate::right::row_menu(&resp, r, |ui| {
                     if crate::right::menu_item(ui, tr("Edit style"), "") {
                         edit = Some((slot, s.id.clone()));
@@ -1757,9 +1770,9 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
                 index += 1;
             }
         }
-    }
-    if let Some(q) = drag.finish(ui).and_then(|(from, to)| drop_move(&shown, from, to)) {
-        run = Some(("style.move", q));
+        if let Some(q) = drag.finish(ui).and_then(|(from, to)| drop_move(section, from, to)) {
+            run = Some(("style.move", q));
+        }
     }
     if let Some((cmd, q)) = run {
         app.run(cmd, q);

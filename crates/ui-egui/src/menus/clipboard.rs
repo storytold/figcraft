@@ -14,23 +14,17 @@ pub fn paste(app: &mut FigApp, event_text: Option<&str>, at: Option<(f64, f64)>)
     paste_event(app, event_text, at, true);
 }
 
-/// Paste from a menu item (Edit › Paste, Paste here), which brings no paste event. The browser can
-/// read its clipboard only without waiting ([`paste_when_read`]); elsewhere [`paste`] reads it.
+/// Read a menu paste without holding the window thread. A style belongs to the originating
+/// file. Canvas content also needs the page where the paste was requested.
 pub(crate) fn paste_from_menu(app: &mut FigApp, at: Option<(f64, f64)>) {
-    if cfg!(target_arch = "wasm32") {
-        paste_when_read(app, at);
-    } else {
-        paste(app, None, at);
-    }
-}
-
-/// A menu paste in the browser waits for permission and stays with the originating file.
-pub(crate) fn paste_when_read(app: &mut FigApp, at: Option<(f64, f64)>) {
     if app.control_synthetic {
         return paste(app, None, at);
     }
+    let page = app.session.page().ok();
     read_for_paste(app, crate::i18n::tr("Couldn't read the clipboard, so nothing was pasted."), move |app, text| {
-        paste(app, Some(&text), at);
+        if app.session.page().ok() == page || text.starts_with(crate::widgets::style_picker::STYLE_CLIP) {
+            paste(app, Some(&text), at);
+        }
     });
 }
 
@@ -43,17 +37,6 @@ pub(crate) fn paste_event(app: &mut FigApp, event_text: Option<&str>, at: Option
         if !(at.is_none() && crate::property_rows::paste(app)) && !dev_mode_refuses(app, "edit.paste") {
             app.run("edit.paste", at.map_or(json!({}), |(x, y)| json!({"x": x, "y": y})));
         }
-        return;
-    }
-    // Only HTML that holds readable design data takes this path; other HTML pastes as before.
-    let html = app.services.clipboard_get_html();
-    if let Some((html, bytes)) = html.as_deref().and_then(|h| figcraft_engine::cmd::edit::design_clipboard_buffer(h).map(|bytes| (h, bytes))) {
-        if dev_mode_refuses(app, "edit.paste") {
-            return;
-        }
-        let source = figcraft_engine::cmd::edit::design_clipboard_metadata(html);
-        let text = event_text.map(str::to_owned).or_else(|| app.services.clipboard_get_text()).unwrap_or_default();
-        crate::design_paste::paste(app, bytes, source, text, at);
         return;
     }
     // The text the platform handed over with the paste event is the system clipboard's text: the
@@ -69,6 +52,17 @@ pub(crate) fn paste_event(app: &mut FigApp, event_text: Option<&str>, at: Option
     };
     // A style copied from a Local styles list (this file's or another's) joins this file's styles.
     if sys_text.as_deref().is_some_and(|t| crate::widgets::style_picker::paste_style(app, t)) {
+        return;
+    }
+    // Only HTML that holds readable design data takes this path; other HTML pastes as before.
+    let html = app.services.clipboard_get_html();
+    if let Some((html, bytes)) = html.as_deref().and_then(|h| figcraft_engine::cmd::edit::design_clipboard_buffer(h).map(|bytes| (h, bytes))) {
+        if dev_mode_refuses(app, "edit.paste") {
+            return;
+        }
+        let source = figcraft_engine::cmd::edit::design_clipboard_metadata(html);
+        let text = sys_text.map(|t| t.into_owned()).unwrap_or_default();
+        crate::design_paste::paste(app, bytes, source, text, at);
         return;
     }
     // The text matching `last_copy` means the system clipboard still holds what we mirrored only

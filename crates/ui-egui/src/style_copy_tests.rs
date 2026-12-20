@@ -33,6 +33,9 @@ impl Services for Browser {
     fn clipboard_set_text(&mut self, s: &str) {
         *self.0.borrow_mut() = Some(s.to_string());
     }
+    fn clipboard_get_html(&mut self) -> Option<String> {
+        panic!("a style paste must finish before reading other clipboard formats");
+    }
     fn clipboard_read_text(&mut self) -> TextFuture {
         Box::pin(std::future::ready(self.0.borrow().clone().map(Some).ok_or(())))
     }
@@ -262,6 +265,8 @@ fn a_style_is_copied_from_its_row_with_the_keyboard() {
         press(&mut u, egui::Key::Tab, Modifiers::NONE);
     }
     assert_eq!(crate::a11y::focused_name(&u.ctx), "Elevation", "the style's row takes the keyboard, named as it shows");
+    u.frame_with(vec![Event::Copy], Modifiers::COMMAND);
+    let shortcut_copy = clip.borrow_mut().take().expect("the focused row owns the copy shortcut");
     press(&mut u, egui::Key::F10, Modifiers::SHIFT);
     u.frame(vec![]);
     for _ in 0..8 {
@@ -274,6 +279,7 @@ fn a_style_is_copied_from_its_row_with_the_keyboard() {
     press(&mut u, egui::Key::Enter, Modifiers::NONE);
     u.frame(vec![]);
     assert!(clip.borrow().as_deref().is_some_and(|t| t.starts_with(crate::widgets::style_picker::STYLE_CLIP)));
+    assert_eq!(clip.borrow().as_deref(), Some(shortcut_copy.as_str()), "shortcut and menu copy the same definition");
     to_region(&mut u, crate::a11y::Region::Canvas);
     press(&mut u, egui::Key::Tab, Modifiers::CTRL | Modifiers::COMMAND);
     assert_eq!(u.app.session.doc().unwrap().name, "Target");
@@ -282,7 +288,7 @@ fn a_style_is_copied_from_its_row_with_the_keyboard() {
 }
 
 #[test]
-fn a_menu_paste_in_the_browser_waits_for_the_clipboard_and_adds_the_style() {
+fn a_menu_paste_reads_a_style_before_other_formats_and_keeps_its_file() {
     let (mut u, _) = setup();
     let clip = Rc::new(RefCell::new(None));
     u.app.services = Box::new(Browser(clip.clone()));
@@ -294,18 +300,57 @@ fn a_menu_paste_in_the_browser_waits_for_the_clipboard_and_adds_the_style() {
     switch(&mut u, "Source");
     copy_style(&mut u, "Elevation");
     switch(&mut u, "Target");
-    crate::menus::paste_when_read(&mut u.app, Some((10.0, 10.0)));
+    crate::menus::paste_from_menu(&mut u.app, Some((10.0, 10.0)));
+    u.app.run("page.add", json!({})).unwrap();
+    let nodes_after_page = u.app.session.doc().unwrap().ids().count();
+    assert!(nodes_after_page > nodes);
     switch(&mut u, "Source");
     assert_eq!(styles(&u).len(), 3);
     switch(&mut u, "Target");
     u.frame(vec![]);
     let doc = u.app.session.doc().unwrap();
-    assert_eq!(doc.ids().count(), nodes, "no layer");
+    assert_eq!(doc.ids().count(), nodes_after_page, "no layer");
     assert_eq!(doc.styles.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Elevation"]);
     // Denying the next read must not paste the older layer either.
     *clip.borrow_mut() = None;
-    crate::menus::paste_when_read(&mut u.app, Some((10.0, 10.0)));
+    crate::menus::paste_from_menu(&mut u.app, Some((10.0, 10.0)));
+    u.frame(vec![]);
+    assert_eq!(u.app.session.doc().unwrap().ids().count(), nodes_after_page);
+    assert!(u.app.ui.toast.as_ref().is_some_and(|(msg, _)| msg.contains("Couldn't read the clipboard")));
+}
+
+#[test]
+fn delayed_canvas_paste_is_cancelled_when_the_page_changes() {
+    let (mut u, clip) = setup();
+    *clip.borrow_mut() = Some("plain text".into());
+    crate::menus::paste_from_menu(&mut u.app, Some((10.0, 10.0)));
+    let old_page = u.app.session.page().unwrap();
+    u.app.run("page.add", json!({})).unwrap();
+    assert_ne!(old_page, u.app.session.page().unwrap());
+    let nodes = u.app.session.doc().unwrap().ids().count();
     u.frame(vec![]);
     assert_eq!(u.app.session.doc().unwrap().ids().count(), nodes);
-    assert!(u.app.ui.toast.as_ref().is_some_and(|(msg, _)| msg.contains("Couldn't read the clipboard")));
+}
+
+#[test]
+fn a_colour_row_only_moves_within_its_section() {
+    let (mut u, _) = setup();
+    for name in ["Brand/Primary", "Brand/Accent"] {
+        u.app.run("style.create", json!({"type": "paint", "name": name, "value": ["#FF0000"]})).unwrap();
+    }
+    u.app.run("style.create", json!({"type": "effect", "name": "Depth/Shadow", "value": []})).unwrap();
+    let before = styles(&u);
+    let rows = flat(&u.frame_output(vec![]).shapes);
+    let grip = crate::list_drag::grip_id(("local_styles", &before[0].id), 0);
+    let from = u.ctx.read_response(grip).unwrap().rect.center();
+    let shadow = text_center(&rows, "Shadow");
+    u.drag_to(from, shadow);
+    u.button(shadow, false);
+    assert_eq!(styles(&u), before);
+
+    let below_accent = text_center(&rows, "Accent") + egui::vec2(0.0, 5.0);
+    u.drag_to(from, below_accent);
+    u.button(below_accent, false);
+    let names: Vec<_> = styles(&u).into_iter().filter(|s| s.kind.type_name() == "paint").map(|s| s.name).collect();
+    assert_eq!(names, ["Brand/Accent", "Brand/Primary"]);
 }
