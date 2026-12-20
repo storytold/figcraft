@@ -109,6 +109,66 @@ fn a_tool_call_becomes_a_control_request_and_its_answer_comes_back() {
 }
 
 #[test]
+fn a_request_of_a_call_that_is_no_longer_wanted_never_runs() {
+    let (bridge, remote) = figcraft_agent::bridge::pair("Test Agent", Arc::new(|| {}));
+    let mut chat = Chat::default();
+    chat.bridge = Some(bridge);
+    // A command-line agent's tool call, as FigTools makes its requests.
+    let remote = remote.gated();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = stop.clone();
+    remote.set_wanted(Some(Arc::new(move || !flag.load(std::sync::atomic::Ordering::Relaxed))));
+    let sender = remote.clone();
+    let agent = std::thread::spawn(move || sender.request("engine.execute", json!({"command": "frame.create"})));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut requests = Vec::new();
+    while requests.is_empty() && Instant::now() < deadline {
+        requests = chat.take_bridge_calls(None, false);
+        if requests.is_empty() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    assert_eq!(requests.len(), 1, "queued for the window while the call was wanted");
+    // Stop comes before the window runs it: the window's own check refuses it, before any pump.
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(!requests[0].state.start(), "the window does not start it");
+    assert!(requests[0].is_cancelled(), "and skips it");
+    chat.pump();
+    let answer = agent.join().expect("the agent thread finished");
+    assert_eq!(answer, Err(figcraft_agent::bridge::NOT_WANTED.to_string()));
+    // And the call sends nothing more.
+    assert_eq!(remote.request("engine.execute", json!({"command": "frame.create"})), Err(figcraft_agent::bridge::NOT_WANTED.to_string()));
+    assert!(chat.take_bridge_calls(None, false).is_empty());
+}
+
+#[test]
+fn an_approval_whose_call_stopped_waiting_leaves_and_the_others_stay() {
+    let mut chat = Chat::default();
+    let mut answers = Vec::new();
+    for id in ["a", "b"] {
+        let (reply, answer) = std::sync::mpsc::channel();
+        answers.push(answer);
+        chat.apply(ChatEvent::Permission { id: id.into(), name: "save_file".into(), args: json!({}), reason: "writes a file".into(), reply });
+    }
+    chat.apply(ChatEvent::PermissionExpired { id: "a".into() });
+    assert_eq!(chat.approval_ids(), vec!["b"], "only the card still waited for stays");
+}
+
+#[test]
+fn a_turn_with_saturated_token_counts_still_ends_with_its_stats() {
+    let mut chat = Chat::default();
+    // A program reported counts that saturated, in this turn and in one before it.
+    for (before, now) in [((1, 0), (u64::MAX, 1)), ((u64::MAX, 0), (u64::MAX, 10))] {
+        chat.started_turn(figcraft_agent::Usage { input: before.0, output: before.1 });
+        chat.usage = figcraft_agent::Usage { input: now.0, output: now.1 };
+        chat.entries.clear();
+        chat.finish_turn(&figcraft_engine::Session::new());
+        assert!(chat.entries.iter().any(|e| matches!(e, Entry::Stats { tokens, .. } if *tokens > 0)), "{before:?} -> {now:?}: the turn's stats");
+    }
+}
+
+#[test]
 fn conversations_are_saved_per_document_and_do_not_share_a_slug() {
     let dir = std::env::temp_dir().join(format!("figcraft-chat-ui-{}", std::process::id()));
     let mut chat = Chat::default();
