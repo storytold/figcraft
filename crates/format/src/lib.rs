@@ -216,6 +216,71 @@ pub fn keeps_stored_orientation(bytes: &[u8]) -> bool {
     !matches!(craft_image_codecs::detect(bytes), Some(craft_image_codecs::Format::Heif | craft_image_codecs::Format::Avif))
 }
 
+/// Reserve a pasted picture's pixel cost before rendering. An exhausted batch
+/// returns Ok(None). A malformed or oversized picture returns an error.
+pub fn charge_raster_pixels(bytes: &[u8], remaining: &mut u64) -> Result<Option<u64>, String> {
+    const MAX_IMAGE: u64 = 64_000_000;
+    let area = |w: u32, h: u32| u64::from(w) * u64::from(h);
+    #[cfg(not(target_arch = "wasm32"))]
+    let format = craft_image_codecs::detect(bytes);
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(format, Some(craft_image_codecs::Format::Heif)) {
+        let info = craft_heif::probe(bytes).map_err(|e| e.to_string())?;
+        let declared = area(info.coded_width, info.coded_height).max(area(info.width, info.height));
+        if declared == 0 || declared > MAX_IMAGE {
+            return Err("invalid or oversized raster".into());
+        }
+        if declared > *remaining {
+            return Ok(None);
+        }
+        // HEIF's ispe can be smaller than the SPS picture or grid canvas.
+        // Allow some block padding in the reservation. Only the decoder can
+        // verify the real bounds, so enforce that exact ceiling on every SPS
+        // and the assembled canvas and never refund based on the cropped size.
+        let padded = |edge: u32| u64::from(edge).next_multiple_of(32);
+        let budget = padded(info.coded_width).saturating_mul(padded(info.coded_height)).max(declared);
+        let reserved = budget.min(MAX_IMAGE).min(*remaining);
+        *remaining -= reserved;
+        let options = craft_heif::Options { max_pixels: reserved, ..Default::default() };
+        return match craft_heif::decode(bytes, &options) {
+            Ok(_) => Ok(Some(reserved)),
+            Err(craft_heif::Error::Limit(_)) if reserved < budget.min(MAX_IMAGE) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        };
+    }
+    let (w, h) = craft_image_codecs::probe_allocation_size(bytes).map_err(|e| e.to_string())?;
+    let cost = area(w, h);
+    if cost == 0 || cost > MAX_IMAGE {
+        return Err("invalid or oversized raster".into());
+    }
+    if cost > *remaining {
+        return Ok(None);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(format, Some(craft_image_codecs::Format::Avif)) && bytes.windows(4).any(|w| w == b"clap") {
+        // The AVIF header probe reports the crop, even for grids. The codec can
+        // enforce a ceiling on the full canvas before allocating it. Reserve that
+        // ceiling and refund only the unused share after a successful stored decode.
+        // A coincidental marker in compressed data only triggers the stricter check.
+        let reserved = (*remaining).min(MAX_IMAGE);
+        *remaining -= reserved;
+        let options = craft_image_codecs::DecodeOptions {
+            limits: craft_image_codecs::Limits { max_pixels: reserved, ..Default::default() },
+            keep_orientation: true,
+        };
+        let image = match craft_image_codecs::decode_with(bytes, &options) {
+            Ok(image) => image,
+            Err(craft_image_codecs::CodecError::LimitExceeded(_)) if reserved < MAX_IMAGE => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        let cost = cost.max(area(image.width(), image.height()));
+        *remaining += reserved.checked_sub(cost).ok_or("AVIF exceeds its pixel reservation")?;
+        return Ok(Some(cost));
+    }
+    *remaining -= cost;
+    Ok(Some(cost))
+}
+
 /// Pixel dimensions of encoded image `bytes` as they decode: as stored (without the EXIF
 /// orientation swap), a HEIF or AVIF as shown ([`keeps_stored_orientation`]), a video its picture.
 fn stored_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
