@@ -350,10 +350,14 @@ fn deleting_paint_styles_keeps_text_bounds_and_the_surviving_face_paint() {
     );
     let family = "Style Bounds Test";
     figcraft_text::load_font_bytes(crate::text_behaviour_tests::synthetic_mono_font(family));
-    let label = id(run(&mut s, "text.create", json!({"text": "Hello", "props": {"fontFamily": family, "textAutoResize": "widthAndHeight"}})));
+    let make_label =
+        |s: &mut Session| id(run(s, "text.create", json!({"text": "Hello", "props": {"fontFamily": family, "textAutoResize": "widthAndHeight"}})));
+    let label = make_label(&mut s);
     let body = sid(run(&mut s, "style.create", json!({"type": "text", "name": "Body", "from": label})));
     run(&mut s, "style.bind", json!({"style": body, "field": "fontSize", "variable": "size"}));
-    let vector = id(run(&mut s, "vector.create", json!({"path": "M0 0h30v30z M40 0h30v30z"})));
+    let direct = make_label(&mut s);
+    run(&mut s, "variable.bind", json!({"ids": [direct], "field": "fontSize", "variable": "size"}));
+    let vector = id(run(&mut s, "vector.create", json!({"path": "M0 15L30 0v30z M40 0h30v30z"})));
     let paint = sid(run(&mut s, "style.create", json!({"type": "paint", "name": "Base", "from": vector})));
     let ink = sid(run(&mut s, "style.create", json!({"type": "paint", "name": "Ink", "value": ["#FFFFFF"]})));
     run(&mut s, "style.bind", json!({"style": ink, "field": "fill", "variable": "ink"}));
@@ -361,12 +365,12 @@ fn deleting_paint_styles_keeps_text_bounds_and_the_surviving_face_paint() {
     let NodeKind::Vector { network } = &mut n.kind else { panic!("a vector") };
     network.regions = network.faces().into_iter().map(|f| f.region()).collect();
     network.regions[1].fill_style = Some(ink.clone());
-    let main = id(run(&mut s, "component.create", json!({"ids": [label, vector]})));
+    let main = id(run(&mut s, "component.create", json!({"ids": [label, direct, vector]})));
     let dark = id(run(&mut s, "node.create", json!({"type": "frame", "x": 300, "width": 200, "height": 200})));
     run(&mut s, "variable.setMode", json!({"ids": [dark], "collection": "Tokens", "mode": "Dark"}));
     let inst = id(run(&mut s, "instance.create", json!({"component": main, "parent": dark})));
     let copy = |src| node(&s, inst).children.into_iter().find(|c| node(&s, *c).source == Some(src)).unwrap();
-    let (inst_label, inst_vector) = (copy(label), copy(vector));
+    let (inst_label, inst_direct, inst_vector) = (copy(label), copy(direct), copy(vector));
     let bounds = |s: &Session, id| {
         let n = node(s, id);
         (n.width, n.height)
@@ -375,20 +379,33 @@ fn deleting_paint_styles_keeps_text_bounds_and_the_surviving_face_paint() {
     let light = bounds(&s, label);
     assert_eq!(font_size(&s, inst_label), 32.0);
     assert!(before.0 > light.0 && before.1 > light.1, "Dark {before:?}, Light {light:?}");
+    assert_eq!(bounds(&s, inst_direct), before);
+    let binding = node(&s, inst_direct).bound["fontSize"].clone();
     let boundary = regions(&s, inst_vector)[1].loops.clone();
     let fills = regions(&s, inst_vector)[1].fills.clone();
     assert_ne!(fills, regions(&s, vector)[1].fills);
     run(&mut s, "style.delete", json!({"styles": [paint, ink]}));
     assert_eq!(font_size(&s, inst_label), 32.0);
     assert_eq!(link(&s, inst_label, "text"), Some(body));
+    assert_eq!(node(&s, inst_direct).bound.get("fontSize"), Some(&binding));
+    assert_eq!(font_size(&s, inst_direct), 32.0);
+    assert_eq!(bounds(&s, inst_direct), before);
     assert_eq!(bounds(&s, inst_label), before);
     run(&mut s, "vector.edit.begin", json!({"id": vector}));
     let segment = regions(&s, vector)[0].loops[0][0];
     run(&mut s, "vector.edit.delete", json!({"segments": [segment]}));
-    let remaining = regions(&s, inst_vector).last().unwrap();
-    assert_ne!(remaining.loops, boundary, "the surviving boundary's segments were renumbered");
-    assert_eq!(remaining.fills, fills);
-    assert!(remaining.fill_style.is_none());
+    let check_face = |s: &Session| {
+        let remaining = regions(s, inst_vector).last().unwrap();
+        assert_ne!(remaining.loops, boundary, "the surviving boundary's segments were renumbered");
+        assert_eq!(remaining.fills, fills);
+        assert!(remaining.fill_style.is_none());
+    };
+    check_face(&s);
+    s.undo().unwrap();
+    let origin = node(&s, vector).transform;
+    run(&mut s, "vector.edit.delete", json!({"vertices": [0]}));
+    assert_ne!(node(&s, vector).transform, origin, "removing the left tip moves the local origin");
+    check_face(&s);
 }
 
 fn region_hex(s: &Session, id: NodeId) -> String {
