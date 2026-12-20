@@ -1631,6 +1631,9 @@ fn drop_move(shown: &[&Style], from: usize, to: usize) -> Option<Value> {
 /// `style.move` for a new folder `name` around the `picked` styles of `shown` (display order):
 /// inside the folder of the first of them, where that one is listed.
 fn new_folder(shown: &[&Style], picked: &[String], name: &str) -> Option<Value> {
+    if name.split('/').all(|part| part.trim().is_empty()) {
+        return None;
+    }
     let members: Vec<&Style> = shown.iter().copied().filter(|s| picked.contains(&s.id)).collect();
     let first = members.first()?;
     let parent = folder(&first.name);
@@ -1647,26 +1650,46 @@ fn folder_rename_id() -> Id {
     Id::unique("local_style_folder_rename")
 }
 
-/// The ids of the Local styles picked with Ctrl/⌘- or Shift-click (temp data).
-fn picked_id() -> Id {
-    Id::unique("local_style_picked")
+#[derive(Clone, Default)]
+struct StyleSelection {
+    ids: Vec<String>,
+    anchor: Option<String>,
 }
 
-/// The folder being named around picked Local styles: their type's key and ids (temp data).
-fn new_folder_id() -> Id {
-    Id::unique("local_style_new_folder")
+impl StyleSelection {
+    fn pick(&mut self, shown: &[&Style], index: usize, range: bool) {
+        let anchor = self.anchor.as_ref().and_then(|id| shown.iter().position(|s| s.id == *id));
+        // Folders belong to one style type. A pick in another section starts a new selection.
+        if anchor.is_none() {
+            self.ids.clear();
+        }
+        if let Some(start) = anchor.filter(|_| range) {
+            self.ids = shown[start.min(index)..=start.max(index)].iter().map(|s| s.id.clone()).collect();
+        } else {
+            let id = &shown[index].id;
+            self.anchor = Some(id.clone());
+            if self.ids.contains(id) {
+                self.ids.retain(|other| other != id);
+            } else {
+                self.ids.push(id.clone());
+            }
+        }
+    }
 }
 
 /// The Design panel's Local styles (shown with nothing selected): this file's styles by type
-/// (text, colour, effect, grid), then by folder. A click edits a style, Ctrl/⌘- or Shift-click
-/// picks several; right-click offers edit, duplicate, delete and a new folder around the picked
-/// styles (named in place); a row dragged by its grip moves (into the folder it lands in, renamed
-/// to match); right-click on a folder renames it (and the styles in it).
+/// (text, colour, effect, grid), then by folder. A click edits a style, Ctrl/⌘-click or Space
+/// toggles it and Shift-click picks a range. Right-click or Shift+F10 offers edit, duplicate,
+/// delete and a new folder around the picked styles (named in place). Dragging a row moves it
+/// into the folder it lands in. Right-click on a folder renames it and the styles in it.
 pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
     let t = Tokens::get(ui.ctx());
     let renaming: Option<String> = ui.data(|d| d.get_temp(folder_rename_id()));
-    let mut picked: Vec<String> = ui.data(|d| d.get_temp(picked_id())).unwrap_or_default();
-    let grouping: Option<(String, Vec<String>)> = ui.data(|d| d.get_temp(new_folder_id()));
+    let Ok(uid) = app.session.ds().map(|ds| ds.uid) else { return };
+    let selection_id = Id::unique(("local_style_selection", uid));
+    let new_folder_id = selection_id.with("new_folder");
+    let mut picked: StyleSelection = ui.data(|d| d.get_temp(selection_id)).unwrap_or_default();
+    let grouping: Option<(String, Vec<String>)> = ui.data(|d| d.get_temp(new_folder_id));
     let mut run: Option<(&'static str, Value)> = None;
     let mut edit: Option<(StyleSlot, String)> = None;
     for slot in [StyleSlot::Text, StyleSlot::Fill, StyleSlot::Effect, StyleSlot::Grid] {
@@ -1717,19 +1740,25 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
                     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
                     let text_r =
                         Rect::from_min_max(pos2(r.min.x + widgets::PAD + indent, r.min.y + 2.0), pos2(r.max.x - widgets::PAD, r.max.y - 2.0));
-                    let start = ui.data_mut(|d| d.remove_temp::<bool>(new_folder_id().with("start"))).unwrap_or(false);
-                    let (out, open) = widgets::rename_field(ui, new_folder_id().with("name"), "", text_r, regular(11.0), start);
+                    let start = ui.data_mut(|d| d.remove_temp::<bool>(new_folder_id.with("start"))).unwrap_or(false);
+                    let (out, mut open) = widgets::rename_field(ui, new_folder_id.with("name"), "", text_r, regular(11.0), start);
                     if let Some(name) = out {
-                        run = new_folder(&shown, ids, &name).map(|q| ("style.move", q));
-                        picked.clear();
+                        if let Some(q) = new_folder(&shown, ids, &name) {
+                            run = Some(("style.move", q));
+                            picked = StyleSelection::default();
+                        } else {
+                            ui.data_mut(|d| d.insert_temp(new_folder_id.with("start"), true));
+                            open = true;
+                        }
                     }
                     if !open {
-                        ui.data_mut(|d| d.remove::<(String, Vec<String>)>(new_folder_id()));
+                        ui.data_mut(|d| d.remove::<(String, Vec<String>)>(new_folder_id));
                     }
                 }
                 let w = ui.available_width();
-                let (r, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
-                let is_picked = picked.contains(&s.id);
+                let (_, r) = ui.allocate_space(vec2(w, 28.0));
+                let resp = ui.interact(r, selection_id.with(&s.id), Sense::click());
+                let is_picked = picked.ids.contains(&s.id);
                 if is_picked {
                     ui.painter().rect_filled(r, CornerRadius::ZERO, t.selected_row);
                 } else if resp.hovered() {
@@ -1759,29 +1788,29 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
                 let tip = if s.description.is_empty() { s.name.clone() } else { format!("{}\n{}", s.name, s.description) };
                 let resp = resp.tip(tip);
                 crate::a11y::list_item(&resp, leaf(&s.name), is_picked);
-                if resp.clicked() {
-                    if ui.input(|i| i.modifiers.command || i.modifiers.shift) {
-                        if is_picked {
-                            picked.retain(|id| *id != s.id);
-                        } else {
-                            picked.push(s.id.clone());
-                        }
+                let space = resp.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space));
+                if space || resp.clicked() {
+                    let mods = ui.input(|i| i.modifiers);
+                    if space || mods.command || mods.shift {
+                        picked.pick(&shown, index, mods.shift);
                     } else {
-                        picked.clear();
+                        picked = StyleSelection { ids: Vec::new(), anchor: Some(s.id.clone()) };
                         edit = Some((slot, s.id.clone()));
                     }
                 }
-                crate::right::context_popup(&resp).show(|ui| {
+                if crate::right::row_menu(&resp, r, |ui| {
                     if crate::right::menu_item(ui, tr("Edit style"), "") {
                         edit = Some((slot, s.id.clone()));
                         ui.close();
                     }
                     if crate::right::menu_item(ui, tr("New folder"), "") {
                         // Around the picked styles when this is one of them, else around this one.
-                        let ids = if is_picked { picked.clone() } else { vec![s.id.clone()] };
+                        if !is_picked {
+                            picked = StyleSelection { ids: vec![s.id.clone()], anchor: Some(s.id.clone()) };
+                        }
                         ui.data_mut(|d| {
-                            d.insert_temp(new_folder_id(), (slot.key().to_string(), ids));
-                            d.insert_temp(new_folder_id().with("start"), true);
+                            d.insert_temp(new_folder_id, (slot.key().to_string(), picked.ids.clone()));
+                            d.insert_temp(new_folder_id.with("start"), true);
                         });
                         ui.close();
                     }
@@ -1793,7 +1822,9 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
                         run = Some(("style.delete", json!({"style": s.id})));
                         ui.close();
                     }
-                });
+                }) {
+                    resp.request_focus();
+                }
                 drag.row(ui, index, r, r, || leaf(&s.name).to_string());
                 index += 1;
             }
@@ -1802,7 +1833,7 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
             run = Some(("style.move", q));
         }
     }
-    ui.data_mut(|d| d.insert_temp(picked_id(), picked));
+    ui.data_mut(|d| d.insert_temp(selection_id, picked));
     if let Some((cmd, q)) = run {
         app.run(cmd, q);
     }

@@ -336,6 +336,105 @@ fn local_styles_list_draws_by_type_and_folder() {
     assert_eq!(editing.as_deref(), Some("Danger"), "a local style opens in the style editor");
 }
 
+fn style_key(u: &mut crate::layers_drag_tests::Ui, key: egui::Key, modifiers: egui::Modifiers) {
+    for pressed in [true, false] {
+        u.frame_with(vec![egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }], modifiers);
+    }
+    u.frame(vec![]);
+}
+
+fn style_click(u: &mut crate::layers_drag_tests::Ui, pos: Pos2, button: egui::PointerButton, modifiers: egui::Modifiers) {
+    for pressed in [true, false] {
+        u.frame_with(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button, pressed, modifiers }], modifiers);
+    }
+}
+
+fn picked_rows(u: &mut crate::layers_drag_tests::Ui) -> Vec<String> {
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
+    u.app
+        .session
+        .doc()
+        .unwrap()
+        .styles
+        .iter()
+        .filter_map(|style| {
+            let row = nodes
+                .iter()
+                .map(|(_, n)| n)
+                .find(|n| n.role() == egui::accesskit::Role::ListBoxOption && n.label() == Some(style.name.as_str()))
+                .unwrap();
+            row.is_selected().unwrap().then(|| style.name.clone())
+        })
+        .collect()
+}
+
+#[test]
+fn local_style_range_and_folder_draft_stay_in_their_type_and_file() {
+    use egui::{Modifiers, PointerButton};
+    let mut s = Session::new();
+    for (kind, name, value) in [
+        ("text", "Body", json!({"fontSize": 14})),
+        ("paint", "One", json!(["#112233"])),
+        ("paint", "Two", json!(["#223344"])),
+        ("paint", "Three", json!(["#334455"])),
+    ] {
+        s.execute("style.create", &json!({"type": kind, "name": name, "value": value})).unwrap();
+    }
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    u.ctx.enable_accesskit();
+    let texts = drawn_texts(&mut u);
+    for name in ["Body", "Three"] {
+        style_click(&mut u, text_at(&texts, name), PointerButton::Primary, Modifiers::COMMAND);
+        assert_eq!(picked_rows(&mut u), [name]);
+    }
+    style_click(&mut u, text_at(&texts, "One"), PointerButton::Primary, Modifiers::SHIFT);
+    assert_eq!(picked_rows(&mut u), ["One", "Two", "Three"]);
+    style_click(&mut u, text_at(&texts, "Two"), PointerButton::Primary, Modifiers::COMMAND);
+    assert_eq!(picked_rows(&mut u), ["One", "Three"]);
+    style_click(&mut u, text_at(&texts, "One"), PointerButton::Secondary, Modifiers::NONE);
+    let item = text_at(&drawn_texts(&mut u), "New folder");
+    click(&mut u, item);
+    u.frame(vec![]);
+    u.frame(vec![egui::Event::Text("First file".into())]);
+    assert!(u.ctx.text_edit_focused(), "the original tab is naming a folder");
+    u.app.session.execute("file.duplicate", &json!({})).unwrap();
+    u.frame(vec![]);
+    assert!(picked_rows(&mut u).is_empty());
+    assert!(!u.ctx.text_edit_focused(), "the copied tab has no pending folder");
+    style_key(&mut u, egui::Key::Enter, Modifiers::NONE);
+    let names: Vec<_> = u.app.session.doc().unwrap().styles.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["Body", "One", "Two", "Three"]);
+}
+
+#[test]
+fn local_style_folder_can_be_named_entirely_from_the_keyboard() {
+    use egui::{Key, Modifiers};
+    let mut u = many_styles(StyleSlot::Fill, "", 3, None);
+    u.app.run("select.none", json!({}));
+    u.frame(vec![]);
+    style_key(&mut u, Key::F6, Modifiers::NONE);
+    for target in ["Style 00", "Style 02"] {
+        for _ in 0..160 {
+            if crate::a11y::focused_name(&u.ctx) == target {
+                break;
+            }
+            style_key(&mut u, Key::Tab, Modifiers::NONE);
+        }
+        assert_eq!(crate::a11y::focused_name(&u.ctx), target);
+        style_key(&mut u, Key::Space, Modifiers::NONE);
+    }
+    assert_eq!(picked_rows(&mut u), ["Style 00", "Style 02"]);
+    style_key(&mut u, Key::F10, Modifiers::SHIFT);
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "Edit style");
+    style_key(&mut u, Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "New folder");
+    style_key(&mut u, Key::Enter, Modifiers::NONE);
+    u.frame(vec![egui::Event::Text("Tones".into())]);
+    style_key(&mut u, Key::Enter, Modifiers::NONE);
+    let names: Vec<_> = u.app.session.doc().unwrap().styles.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["Tones/Style 00", "Tones/Style 02", "Style 01"]);
+}
+
 #[test]
 fn a_new_folder_gathers_the_picked_local_styles_in_one_undoable_step() {
     let mut s = Session::new();
@@ -349,27 +448,26 @@ fn a_new_folder_gathers_the_picked_local_styles_in_one_undoable_step() {
     }
     s.execute("select.none", &json!({})).unwrap();
     let mut u = crate::layers_drag_tests::Ui::new(s);
-    let press = |p: Pos2, button, pressed, modifiers| egui::Event::PointerButton { pos: p, button, pressed, modifiers };
     let texts = drawn_texts(&mut u);
     // Ctrl/⌘-click picks Red and Blue (no editor opens).
     for name in ["Red", "Blue"] {
         let p = text_at(&texts, name);
-        let m = egui::Modifiers::COMMAND;
-        u.frame_with(vec![egui::Event::PointerMoved(p), press(p, egui::PointerButton::Primary, true, m)], m);
-        u.frame_with(vec![press(p, egui::PointerButton::Primary, false, m)], m);
+        style_click(&mut u, p, egui::PointerButton::Primary, egui::Modifiers::COMMAND);
     }
     u.frame(vec![]);
     assert!(u.app.ui.style_picker.is_none(), "picking doesn't open the style editor");
     // Right-click one of them: New folder, typed in place.
     let blue = text_at(&texts, "Blue");
-    u.frame(vec![egui::Event::PointerMoved(blue), press(blue, egui::PointerButton::Secondary, true, Default::default())]);
-    u.frame(vec![press(blue, egui::PointerButton::Secondary, false, Default::default())]);
+    style_click(&mut u, blue, egui::PointerButton::Secondary, egui::Modifiers::NONE);
     let item = text_at(&drawn_texts(&mut u), "New folder");
     click(&mut u, item);
     u.frame(vec![]);
+    u.frame(vec![egui::Event::Text("///".into())]);
+    style_key(&mut u, egui::Key::Enter, egui::Modifiers::NONE);
+    let before: Vec<_> = u.app.session.doc().unwrap().styles.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(before, ["Red", "Green", "Blue"]);
     u.frame(vec![egui::Event::Text("Primary".into())]);
-    u.frame(vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
-    u.frame(vec![]);
+    style_key(&mut u, egui::Key::Enter, egui::Modifiers::NONE);
     let names = |u: &crate::layers_drag_tests::Ui| {
         let doc = u.app.session.doc().unwrap();
         linked

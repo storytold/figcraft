@@ -996,14 +996,6 @@ pub fn tab(resp: &Response, label: &str, selected: bool) {
     });
 }
 
-/// An item of a list that can be picked (Ctrl/⌘-click), selected while picked.
-pub fn list_item(resp: &Response, label: &str, selected: bool) {
-    node(resp, label, |n| {
-        n.set_role(Role::ListItem);
-        n.set_selected(selected);
-    });
-}
-
 pub fn checkbox(resp: &Response, label: &str, on: bool) {
     checkbox_tri(resp, label, Some(on));
 }
