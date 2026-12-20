@@ -1319,27 +1319,31 @@ fn preview_pane_follow_moves_the_focus_view_to_the_screen_reached() {
 fn preview_pane_follow_makes_room_when_the_pane_covers_the_canvas() {
     let (mut u, a, b, _) = crate::present_tests::setup();
     u.size = vec2(820.0, 540.0);
-    u.run("node.set", json!({"id": b, "props": {"x": 9000, "y": 7000}}));
+    u.run("node.set", json!({"id": b, "props": {"x": 9000, "y": 7000, "width": 1920}}));
     u.run("proto.interaction.add", json!({"id": a, "trigger": {"type": "onClick"}, "action": {"type": "navigate", "dest": b}}));
     u.run("proto.preview", json!({"start": a, "follow": true}));
     u.frames(3, Vec::new);
 
-    // Lay out the saved preview window at the full size of the editor.
     let screen = Rect::from_min_size(egui::Pos2::ZERO, u.size);
-    let _ = u.ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-        egui::Window::new("Preview").id(pane_id()).title_bar(false).fixed_rect(screen).show(ui.ctx(), |ui| {
-            ui.allocate_space(ui.available_size());
+    let canvas = u.app.canvas.rect;
+    for left in [screen.left(), canvas.left() + 4.0] {
+        let cover = Rect::from_min_max(pos2(left, screen.top()), screen.max);
+        u.time += 1.0 / 60.0;
+        let _ = u.ctx.run_ui(egui::RawInput { time: Some(u.time), screen_rect: Some(screen), ..Default::default() }, |ui| {
+            egui::Window::new("Preview").id(pane_id()).title_bar(false).fixed_rect(cover).show(ui.ctx(), |ui| {
+                ui.allocate_space(ui.available_size());
+            });
         });
-    });
-    u.frames(3, Vec::new);
-    assert!(u.pane().contains_rect(u.app.canvas.rect), "{:?} over {:?}", u.pane(), u.app.canvas.rect);
-    click_pane(&mut u);
-    assert_eq!(u.app.session.selection(), vec![b]);
-    assert!(shown_beside_pane(&u, b));
-    assert_eq!(u.preview()["history"], json!([a]));
-    u.app.ui.preview.as_mut().unwrap().player.back(u.time);
-    u.frames(2, Vec::new);
-    assert_eq!(u.app.session.selection(), vec![a]);
+        u.frames(3, Vec::new);
+        assert_eq!(u.pane().intersect(canvas), cover.intersect(canvas));
+        click_pane(&mut u);
+        assert_eq!(u.app.session.selection(), vec![b]);
+        assert!(shown_beside_pane(&u, b));
+        assert_eq!(u.preview()["history"], json!([a]));
+        u.app.ui.preview.as_mut().unwrap().player.back(u.time);
+        u.frames(2, Vec::new);
+        assert_eq!(u.app.session.selection(), vec![a]);
+    }
 }
 
 #[test]

@@ -1043,7 +1043,8 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
     let entering_text = ds.text_edit.is_some() || ctx.text_edit_focused();
     let can_pop = pops_out(ctx);
     let windowed = pane.window && can_pop;
-    let usable = usable_canvas(canvas, if ds.focused().is_some() { FOCUS_BAR_H } else { 0.0 }, ds.view.bottom_inset as f32);
+    let top = if ds.focused().is_some() { FOCUS_BAR_H } else { 0.0 };
+    let bottom = ds.view.bottom_inset as f32;
     let chrome = Chrome {
         pane: true,
         bar_h: 36.0,
@@ -1093,15 +1094,31 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
         }
     } else {
         let mut bounds = ctx.content_rect();
-        // If the previous layout hid the entire canvas, leave its left half for the
-        // followed frame. Fit against the window's actual bounds after this layout.
+        let min_size = vec2(220.0, 260.0);
+        let usable = usable_canvas(canvas, top, bottom);
+        let previous = ctx.memory(|m| m.area_rect(pane_id()));
+        // Keep the pane where it is if any exposed strip fits the frame at minimum zoom.
         if pane.follow
-            && let Some((_, last)) = &mut pane.fitting
+            && let Some((frame, _)) = pane.fitting
+            && let Some(b) = doc.world_bounds(frame)
+            && let Some(covered) = previous
             && usable.is_positive()
-            && ctx.memory(|m| m.area_rect(pane_id()).is_some_and(|r| r.contains_rect(usable)))
+            && overlaps(usable, covered)
+            && (covered.contains_rect(usable) || fits(usable, b) && !beside_pane(canvas, covered, top, bottom, b).is_some_and(|r| fits(r, b)))
         {
-            bounds.min.x = usable.center().x;
-            *last = Rect::NOTHING;
+            let width = (b.width() * figcraft_engine::ViewState::MIN_ZOOM).ceil() as f32;
+            let height = (b.height() * figcraft_engine::ViewState::MIN_ZOOM).ceil() as f32;
+            if usable.left() + width <= bounds.right() - min_size.x {
+                bounds.min.x = (usable.left() + width).max(usable.center().x).min(bounds.right() - min_size.x);
+            } else if usable.right() - width >= bounds.left() + min_size.x {
+                bounds.max.x = usable.right() - width;
+            } else if usable.top() + height <= bounds.bottom() - min_size.y {
+                bounds.min.y = usable.top() + height;
+            } else if usable.bottom() - height >= bounds.top() + min_size.y {
+                bounds.max.y = usable.bottom() - height;
+            } else {
+                bounds.min.x = usable.center().x;
+            }
         }
         egui::Window::new(tr("Prototype preview"))
             .id(pane_id())
@@ -1109,7 +1126,7 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
             .collapsible(false)
             .resizable(true)
             .default_size(vec2(320.0, 600.0))
-            .min_size(vec2(220.0, 260.0))
+            .min_size(min_size)
             .default_pos(pos2(canvas.max.x - 336.0, canvas.min.y + 16.0))
             .constrain_to(bounds)
             .frame(egui::Frame::window(&style).fill(t.panel).inner_margin(egui::Margin::same(0)))
@@ -1118,6 +1135,12 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
                 copy_link = pane_link_key(ui, &pane.player, rect, chrome, false);
                 action = player(&mut pane.player, ui, rect, now, chrome);
             });
+        if bounds != ctx.content_rect()
+            && previous != ctx.memory(|m| m.area_rect(pane_id()))
+            && let Some((_, last)) = &mut pane.fitting
+        {
+            *last = Rect::NOTHING;
+        }
     }
     if let Some(shown) = copy_link {
         app.clipboard_set_text(&figcraft_engine::cmd::proto::present_link(shown));
