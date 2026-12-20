@@ -12,9 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
+use craft_agent::Status as CliStatus;
 use egui::{Align, CornerRadius, Layout, Margin, RichText, Sense, Stroke, Ui, pos2, vec2};
 use figcraft_agent::bridge::{self, Bridge};
-use figcraft_agent::cli::Status as CliStatus;
 use figcraft_agent::config::Reasoning;
 use figcraft_agent::{AGENT_NAME, AgentsFile, ApiKind, ChatEvent, PRESETS, Provider, SUBSCRIPTIONS, Usage, Worker};
 use serde::{Deserialize, Serialize};
@@ -1315,7 +1315,8 @@ impl Chat {
         let (tx, rx) = channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let found: Vec<(ApiKind, CliStatus)> = SUBSCRIPTIONS.iter().map(|s| (s.kind, figcraft_agent::cli::status(s.kind))).collect();
+            let found: Vec<(ApiKind, CliStatus)> =
+                SUBSCRIPTIONS.iter().filter_map(|s| Some((s.kind, craft_agent::status(s.kind.cli_kind()?)))).collect();
             let _ = tx.send(found);
             ctx.request_repaint();
         });
@@ -3418,7 +3419,9 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
 pub(crate) fn request_context(app: &mut FigApp, layers: &[LayerRef], words: &str, images: &[figcraft_agent::neutral::Image]) -> Option<String> {
     let selection = selection_context(app, layers);
     let pages = pages_context(app);
-    let skills = skills_catalog(&mut app.chat);
+    // A command-line agent gets the catalog with every request from craft-agent.
+    let cli = app.chat.agents.active().is_some_and(|p| p.kind.is_cli());
+    let skills = if cli { None } else { skills_catalog(&mut app.chat) };
     // An image the model reads counts whole against the request; one it can't read leaves a note.
     let vision = app.chat.agents.active().is_some_and(|p| p.vision);
     let asked = words.len() + if vision { images.iter().map(|i| i.data.len()).sum() } else { 100 };

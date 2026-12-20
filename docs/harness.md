@@ -101,16 +101,18 @@ offers a few example requests, or the connection choices when nothing is connect
 - **Screenshot check.** The agent can take a screenshot whenever it needs to. **Always check with
   a screenshot** in the composer's **+** menu (also Connections › Advanced) makes it take one
   after every answer that changed the canvas and fix what differs from the request.
-- **Skills.** Named instructions for a kind of work (`crates/agent/src/skills.rs`). Five come
+- **Skills.** Named instructions for a kind of work (`crates/agent/src/skills.rs`, on craft-agent's
+  skills from craft-libs). Five come
   with the app (mobile app screen, landing page, design review, design system setup, dark mode); the person's own are Markdown files in `agent-skills/` beside `agents.json`
   (`---` header with `name` and `description`, then the instructions), and one with a built-in
   skill's name replaces it. The book icon in the header opens the Skills screen: the list, a
   read-only view of a built-in skill (*Make a copy to edit*), and an editor (name, when to use
   it, instructions; Save, Delete). Typing `/` at the start of a word lists the skills; the pick
   becomes a chip and its instructions go with the request (the bubble shows `/Name`). The model
-  is told the list (names and descriptions, once per conversation and again when it changed) and
-  loads one with the `load_skill` tool: the API-key loop answers it itself, and the loopback MCP
-  endpoint adds it to FigCraft's tools for Claude Code, Codex and OpenCode.
+  is told the list (names and descriptions; through an API key once per conversation and again
+  when it changed, through Claude Code, Codex and OpenCode with every request) and loads one with
+  the `load_skill` tool: the API-key loop answers it itself, and the loopback MCP endpoint adds it
+  to FigCraft's tools for the command-line agents.
 - **Ask agent.** The canvas's context menu, for a selection, starts with *Ask agent…* (open the tab
   with the selection attached and the composer focused) and *Agent quick actions* (tidy up, make a
   component with variants, three variations, a contrast check), which send at once. ⌘⇧M
@@ -283,18 +285,22 @@ can't pass a line break in an argument, so those two then get the request on sta
 Copy button; the install command is the one for the platform (`CliPreset::install_command`; Codex
 on Windows: its PowerShell installer).
 
-A turn runs the program once, non-interactively, and reads its JSON event stream (`cli.rs`): Claude
+The command-line agents run through craft-libs' `craft-agent` crate; FigCraft hands it its tools
+and rules (`crates/agent/src/tools.rs`). A turn runs the program once, non-interactively, and reads
+its JSON event stream (craft-agent's `cli`): Claude
 Code with `-p --output-format stream-json --include-partial-messages`, Codex with `exec --json`,
 OpenCode with `run --format json`. The program keeps the conversation and the next turn resumes it
 by the session id it reported (kept in `<slug>.context.json`). Its built-in tools are left out
 (Claude Code: `--tools "" --strict-mcp-config`; OpenCode: an agent whose only tools are
 `figcraft_*`; Codex: a read-only sandbox) and FigCraft's tools are attached over MCP:
 
-`mcp_http.rs` serves `figcraft_mcp::Server` on `127.0.0.1:<random port>/mcp` for the length of the
-conversation (Streamable HTTP, JSON answers only). It needs the bearer token handed to the child,
-and refuses a request with an `Origin` header or a non-loopback `Host`. Its tool calls go through
-the same Ask/Auto gate and the same bridge as the in-app loop, and their cards reach the panel from
-there, so the conversation looks the same whichever way the model is reached. The model picker
+craft-agent's `mcp_http` serves FigCraft's tools on `127.0.0.1:<random port>/mcp` for the length of
+the conversation (Streamable HTTP, JSON answers only). It needs the bearer token handed to the run of
+the program, a new one for each run, and refuses a request with an `Origin` header or a non-loopback
+`Host`. Its tool calls go through the same Ask/Auto gate and Developer Mode rules as the in-app loop,
+then to a thread of FigCraft's that runs them through the same bridge and control queue
+(`tools::serve`), and their cards reach the panel from there, so the conversation looks the same
+whichever way the model is reached. The model picker
 offers the program's own aliases (Claude Code: sonnet, opus, haiku; OpenCode: `opencode models`),
 with **Default model** leaving the choice to the program.
 
