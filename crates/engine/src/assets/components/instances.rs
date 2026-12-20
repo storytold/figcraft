@@ -186,6 +186,21 @@ fn copy_region_fill(from: &Node, to: &mut Node, index: &str) -> Option<usize> {
     // Splitting an edge keeps its index on one half and inserts the appended segment
     // beside it in each loop (on either side, depending on traversal direction).
     let same_face = |r: &figcraft_doc::Region| {
+        // Removing edges compacts segment indices. Compare the edges those indices
+        // now refer to, since the old loop numbers can even identify a different face.
+        if new.segments.len() < old.segments.len() {
+            return r.loops.len() == source.loops.len()
+                && r.loops.iter().zip(&source.loops).all(|(after, before)| {
+                    after.len() == before.len()
+                        && after.iter().zip(before).all(|(&a, &b)| {
+                            if old.vertices.len() == new.vertices.len() {
+                                new.segments.get(a).zip(old.segments.get(b)).is_some_and(|(x, y)| (x.a, x.b) == (y.a, y.b))
+                            } else {
+                                new.cubic(a).zip(old.cubic(b)).is_some_and(|(x, y)| x == y)
+                            }
+                        })
+                });
+        }
         r.loops == source.loops
             || (new.segments.len() > old.segments.len()
                 && r.loops.len() == source.loops.len()
@@ -467,8 +482,17 @@ pub(super) fn sync_instance_from(doc: &mut Document, inst: NodeId, before: Optio
     sync_instance_depth(doc, inst, 0, BTreeMap::new(), before);
     // Rebuilt layers inherited cached values from the main. Resolve surviving bound styles
     // in their new context before comparing the rebuilt layers to the instance snapshot.
-    let rebuilt = doc.subtree(inst).into_iter().collect();
-    crate::style_vars::refresh(doc, None, Some(&rebuilt));
+    if doc.styles.iter().any(|s| !s.bound.is_empty()) {
+        let rebuilt: super::BTreeSet<_> = doc.subtree(inst).into_iter().collect();
+        let labels: Vec<_> = rebuilt.iter().filter_map(|id| doc.node_arc(*id)).filter(|n| n.kind.text().is_some()).cloned().collect();
+        crate::style_vars::refresh(doc, None, Some(&rebuilt));
+        let remeasure = labels
+            .into_iter()
+            .filter(|n| doc.node_arc(n.id).is_some_and(|new| !std::sync::Arc::ptr_eq(new, n) && new.kind != n.kind))
+            .map(|n| n.id)
+            .collect();
+        super::sync::remeasure_text(doc, remeasure);
+    }
     restore_slot_content(doc, kept);
     if rescale {
         if let Err(e) = crate::cmd::arrange::scale_node(doc, inst, factor) {

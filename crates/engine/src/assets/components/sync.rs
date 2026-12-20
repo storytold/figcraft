@@ -379,7 +379,7 @@ fn apply_enclosing_props(
 }
 
 /// Text whose characters or style differ from the main re-measures.
-fn remeasure_text(doc: &mut Document, remeasure: Vec<NodeId>) {
+pub(super) fn remeasure_text(doc: &mut Document, remeasure: Vec<NodeId>) {
     for nid in remeasure {
         if let Some(n) = doc.node(nid)
             && let Some((w, h)) = figcraft_text::auto_size(n)
