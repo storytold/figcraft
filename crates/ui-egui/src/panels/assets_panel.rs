@@ -1382,7 +1382,7 @@ fn usage_row(ui: &mut Ui, w: f32, name: &str, counts: &str) {
 /// over the same period, to follow a move from one library to its replacement. Shown with two or
 /// more team libraries this file may contact; each Compare asks both servers (one request at a
 /// time, as Show usage's: starting one stops the other).
-fn compare_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
+pub(crate) fn compare_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
     let team: Vec<_> = doc.libraries.enabled.iter().filter(|l| is_server_link(&l.path) && app.session.library_allowed(&l.path)).collect();
     if team.len() < 2 {
         return;
@@ -1390,7 +1390,15 @@ fn compare_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
     crate::widgets::separator(ui);
     title(ui, w, tr("Compare libraries"));
     hint(ui, tr("Components inserted from two team libraries, week by week"));
-    let id = Id::unique("asset_library_compare");
+    let Ok(document) = app.session.ds().map(|d| d.uid) else { return };
+    let id = Id::unique(("asset_library_compare", document));
+    let mut names = HashSet::new();
+    let number_choices = team.iter().any(|lib| !names.insert(&lib.name));
+    let labels: Vec<_> = team
+        .iter()
+        .enumerate()
+        .map(|(i, lib)| if number_choices { trf("{number}. {name}", &[("number", &(i + 1)), ("name", &lib.name)]) } else { lib.name.clone() })
+        .collect();
     let kept: [String; 2] = ui.data(|d| d.get_temp(id.with("picks"))).unwrap_or_default();
     // A library no longer listed falls back to the first or the second.
     let mut picks = [0, 1].map(|i| team.iter().position(|l| l.id == kept[i]).unwrap_or(i));
@@ -1400,10 +1408,10 @@ fn compare_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
             if n > 0 {
                 ui.add_space(8.0);
             }
-            let resp = crate::widgets::dropdown(ui, &team[*at].name, half, None);
+            let resp = crate::widgets::dropdown(ui, &labels[*at], half, None);
             crate::right::menu_popup(&resp).width(half).show(|ui| {
-                for (i, l) in team.iter().enumerate() {
-                    if crate::right::menu_item(ui, &l.name, "") {
+                for (i, label) in labels.iter().enumerate() {
+                    if crate::right::menu_item(ui, label, "") {
                         *at = i;
                         ui.close();
                     }
@@ -1432,29 +1440,36 @@ fn compare_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
     if stop {
         app.cancel_background(USAGE);
     }
-    let shown = ui.data(|d| d.get_temp::<Arc<[Value; 2]>>(id));
+    let result_id = id.with(&libs);
+    let shown = ui.data(|d| d.get_temp::<Arc<[Value; 2]>>(result_id));
     let days = shown.as_ref().and_then(|v| v[0]["days"].as_u64()).unwrap_or(USAGE_PERIODS[0].0);
     let period = (!loading && shown.is_some()).then(|| usage_period(ui, w, days)).flatten();
     if two && (ask || period.is_some()) {
-        let [first, second] = libs;
-        let days = period.unwrap_or(days);
-        // Both over the same period: the second is asked for once the first has answered.
-        let done: crate::Done = Box::new(move |app, ctx, a| {
-            let both: crate::Done = Box::new(move |_, ctx, b| ctx.data_mut(|d| d.insert_temp(id, Arc::new([a, b]))));
-            app.run_background(ctx, USAGE, json!({"library": second, "days": days}), both);
-        });
-        app.run_background(&ui.ctx().clone(), USAGE, json!({"library": first, "days": days}), done);
+        request_comparison(app, ui.ctx(), document, result_id, libs, period.unwrap_or(days));
     }
     match shown {
-        Some(pair) => compare_answer(ui, w, id, &pair),
+        Some(pair) => compare_answer(ui, w, result_id, &pair, picks.map(|i| labels[i].as_str())),
         None => ui.add_space(8.0),
     }
 }
 
+fn request_comparison(app: &mut FigApp, ctx: &egui::Context, document: u64, result_id: Id, [first, second]: [String; 2], days: u64) {
+    let done: crate::Done = Box::new(move |app, ctx, a| {
+        let Some(index) = app.session.docs.iter().position(|d| d.uid == document) else { return };
+        let active = app.session.active;
+        app.session.active = index;
+        let both: crate::Done = Box::new(move |_, ctx, b| {
+            ctx.data_mut(|d| d.insert_temp(result_id, Arc::new([a, b])));
+        });
+        app.run_background(ctx, USAGE, json!({"library": second, "days": days}), both);
+        app.session.active = active;
+    });
+    app.run_background(ctx, USAGE, json!({"library": first, "days": days}), done);
+}
+
 /// Compare libraries' answer: each library's insertions in the period, then a row a week, the
 /// latest first, with each library's count in its own column (the choice of all rows kept with `id`).
-pub(crate) fn compare_answer(ui: &mut Ui, w: f32, id: Id, pair: &[Value; 2]) {
-    let names = pair.each_ref().map(|v| v["name"].as_str().unwrap_or_default());
+pub(crate) fn compare_answer(ui: &mut Ui, w: f32, id: Id, pair: &[Value; 2], names: [&str; 2]) {
     let mut counted = true;
     for (v, name) in pair.iter().zip(names) {
         if v["actionsKnown"].as_bool() != Some(true) {
@@ -1469,11 +1484,18 @@ pub(crate) fn compare_answer(ui: &mut Ui, w: f32, id: Id, pair: &[Value; 2]) {
     let days = pair[0]["days"].as_u64().unwrap_or(USAGE_PERIODS[0].0);
     let label = USAGE_PERIODS.iter().find(|p| p.0 == days).map_or(USAGE_PERIODS[0].2, |p| p.2);
     hint(ui, tr(label));
-    for (v, name) in pair.iter().zip(names) {
-        hint(ui, &trf("{name}: {counts}", &[("name", &name), ("counts", &inserted_n(v["insertions"].as_u64().unwrap_or(0)))]));
+    let weeks = compared_weeks(&pair[0], &pair[1]);
+    if weeks.is_empty() {
+        hint(ui, tr("No shared weeks to compare"));
+        return;
+    }
+    if pair[0]["periodWeeks"] != pair[1]["periodWeeks"] {
+        hint(ui, tr("Totals include only weeks covered by both libraries"));
+    }
+    for (total, name) in [weeks.iter().map(|w| w.1).sum(), weeks.iter().map(|w| w.2).sum()].into_iter().zip(names) {
+        hint(ui, &trf("{name}: {counts}", &[("name", &name), ("counts", &inserted_n(total))]));
     }
     compare_row(ui, w, [tr("Week of"), names[0], names[1]], true);
-    let weeks = compared_weeks(&pair[0], &pair[1]);
     let all_id = id.with("all");
     let all = ui.data(|d| d.get_temp::<bool>(all_id)).unwrap_or(false);
     for (start, a, b) in weeks.iter().rev().take(if all { usize::MAX } else { USAGE_ROWS }) {
@@ -1489,21 +1511,14 @@ pub(crate) fn compare_answer(ui: &mut Ui, w: f32, id: Id, pair: &[Value; 2]) {
     ui.add_space(8.0);
 }
 
-/// The weeks of two Show usage answers side by side: every week either period overlaps (two
-/// answers asked for a little apart can straddle a Monday), ascending, with each library's
-/// component insertions in it, 0 for a week without any.
+/// Only compare weeks covered by both responses. Older responses establish coverage
+/// for the weeks they explicitly report.
 pub(crate) fn compared_weeks(a: &Value, b: &Value) -> Vec<(u64, u64, u64)> {
-    let starts = |v: &Value| {
-        let listed = v["periodWeeks"].as_array().into_iter().flatten().filter_map(Value::as_u64);
-        listed.chain(v["weeks"].as_array().into_iter().flatten().filter_map(|w| w["week"].as_u64())).collect::<Vec<_>>()
+    let counts = |v: &Value| {
+        super::usage_chart::series(&v["periodWeeks"], v).into_iter().map(|w| (w.start, w.inserted)).collect::<std::collections::BTreeMap<_, _>>()
     };
-    let mut period = starts(a);
-    period.extend(starts(b));
-    period.sort_unstable();
-    period.dedup();
-    let period = json!(period);
-    let (a, b) = (super::usage_chart::series(&period, a), super::usage_chart::series(&period, b));
-    a.iter().zip(&b).map(|(a, b)| (a.start, a.inserted, b.inserted)).collect()
+    let right = counts(b);
+    counts(a).into_iter().filter_map(|(date, left)| Some((date, left, *right.get(&date)?))).collect()
 }
 
 /// A Compare libraries row: three columns, the week and each library's count (`head`: their titles).

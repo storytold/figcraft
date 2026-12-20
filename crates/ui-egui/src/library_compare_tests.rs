@@ -2,10 +2,18 @@
 //! each library's component insertions in that week's row, and the weeks kept in step when the
 //! two answers' periods don't start on the same Monday.
 
+use std::sync::Arc;
+
+use egui::{Context, Event, Id, PointerButton, Pos2, RawInput, Shape};
+use figcraft_doc::library::{LibraryManifest, PublishedLibrary};
+use figcraft_engine::Session;
+use figcraft_engine::figcraft_collab::message::{ClientMsg, LibraryReply, LibraryReq, WeekActions};
+use figcraft_engine::live::{Event as LiveEvent, HostOptions, LiveLink, NetReply, NetRequest, Presence, SessionInfo};
 use serde_json::{Value, json};
 
-use crate::live_tests::{flat, has_text};
-use crate::panels::assets_panel::{compare_answer, compared_weeks};
+use crate::live_tests::{flat, has_text, text_center};
+use crate::panels::assets_panel::{compare_answer, compare_libraries, compared_weeks};
+use crate::{FigApp, NoServices};
 
 const WEEK: u64 = 7 * 86_400;
 /// A Monday, 2026-11-30 00:00 UTC.
@@ -36,7 +44,11 @@ fn periods_that_start_on_different_mondays_stay_aligned_by_date() {
     // The second answer came after a Monday passed: its period has moved on a week.
     let old = answer("Old kit", 90, &[MONDAY, MONDAY + WEEK], &[(MONDAY, 4), (MONDAY + WEEK, 3)]);
     let new = answer("New kit", 90, &[MONDAY + WEEK, MONDAY + 2 * WEEK], &[(MONDAY + WEEK, 6), (MONDAY + 2 * WEEK, 1)]);
-    assert_eq!(compared_weeks(&old, &new), vec![(MONDAY, 4, 0), (MONDAY + WEEK, 3, 6), (MONDAY + 2 * WEEK, 0, 1)]);
+    assert_eq!(compared_weeks(&old, &new), vec![(MONDAY + WEEK, 3, 6)]);
+    let shapes = drawn(&[old.clone(), new.clone()]);
+    for text in ["Past 90 days", "Old kit: 3 inserted", "New kit: 6 inserted", "2026-12-07"] {
+        assert!(has_text(&shapes, text), "{text}");
+    }
     // Without the period's weeks (an older answer), the counted weeks still line up.
     let bare = |v: &Value| json!({"weeks": v["weeks"]});
     assert_eq!(compared_weeks(&bare(&old), &bare(&new)), compared_weeks(&old, &new));
@@ -44,7 +56,9 @@ fn periods_that_start_on_different_mondays_stay_aligned_by_date() {
 
 fn drawn(pair: &[Value; 2]) -> Vec<egui::Shape> {
     let ctx = egui::Context::default();
-    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| compare_answer(ui, 600.0, egui::Id::unique("library_compare_tests"), pair));
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        compare_answer(ui, 600.0, egui::Id::unique("library_compare_tests"), pair, pair.each_ref().map(|v| v["name"].as_str().unwrap()))
+    });
     out.textures_delta.clear();
     flat(&out.shapes)
 }
@@ -65,4 +79,120 @@ fn a_server_without_weekly_counts_says_so_for_its_library() {
     let shapes = drawn(&pair);
     assert!(has_text(&shapes, "New kit: this server doesn't count insertions"));
     assert!(!has_text(&shapes, "Week of"), "no table with one side missing");
+}
+
+#[test]
+fn disjoint_reporting_windows_do_not_show_zero_totals() {
+    let shapes = drawn(&[answer("Old kit", 30, &[MONDAY], &[]), answer("New kit", 30, &[MONDAY + WEEK], &[])]);
+    assert!(has_text(&shapes, "No shared weeks to compare"));
+    assert!(!has_text(&shapes, "Week of"));
+}
+
+/// Hold the first usage reply until the next poll. Both libraries report on the
+/// same completed week, so the test can run on either side of a Monday.
+struct TeamServer {
+    pending: Option<LiveEvent>,
+    week: u64,
+}
+
+impl LiveLink for TeamServer {
+    fn host(&mut self, _: u64, _: HostOptions) -> Result<SessionInfo, String> {
+        Err("Test server only supports library requests".into())
+    }
+    fn join(&mut self, _: u64, _: &str, _: &str) -> Result<(), String> {
+        Err("Test server only supports library requests".into())
+    }
+    fn leave(&mut self, _: u64) {}
+    fn presence(&mut self, _: u64, _: &Presence) {}
+    fn send(&mut self, _: u64, _: ClientMsg) {}
+    fn poll(&mut self) -> Vec<(u64, LiveEvent)> {
+        self.pending.take().map(|e| (0, e)).into_iter().collect()
+    }
+
+    fn background(&mut self, job: u64, req: NetRequest) -> bool {
+        if matches!(req, NetRequest::Library { link, req: LibraryReq::Usage } if link.ends_with("/a")) {
+            self.pending = Some(LiveEvent::Net { job, reply: Box::new(NetReply::Library(Ok(LibraryReply::Usage(vec![])))) });
+            true
+        } else {
+            false
+        }
+    }
+
+    fn library(&mut self, link: &str, req: LibraryReq) -> Result<LibraryReply, String> {
+        Ok(match req {
+            LibraryReq::Usage => LibraryReply::Usage(vec![]),
+            LibraryReq::Detached => LibraryReply::Detached(vec![]),
+            LibraryReq::Assets => LibraryReply::Assets(vec![]),
+            LibraryReq::AssetActions => LibraryReply::AssetActions(vec![]),
+            LibraryReq::Actions => LibraryReply::Actions(vec![WeekActions {
+                week: self.week,
+                component: figcraft_doc::NodeId(1),
+                insertions: if link.ends_with("/a") { 9 } else { 2 },
+                detachments: 0,
+            }]),
+            _ => return Err("Unexpected library request".into()),
+        })
+    }
+}
+
+fn panel(app: &mut FigApp, ctx: &Context, events: Vec<Event>) -> Vec<Shape> {
+    let doc = app.session.ds().unwrap().doc.clone();
+    let mut out = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| compare_libraries(app, ui, 600., &doc));
+    out.textures_delta.clear();
+    flat(&out.shapes)
+}
+
+fn click(app: &mut FigApp, ctx: &Context, at: Pos2) {
+    for pressed in [true, false] {
+        panel(
+            app,
+            ctx,
+            vec![Event::PointerMoved(at), Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() }],
+        );
+    }
+}
+
+#[test]
+fn pending_comparison_follows_its_document_and_library_ids() {
+    let mut session = Session::new();
+    let now = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now());
+    let monday = now.date_naive().week(chrono::Weekday::Mon).first_day();
+    let week = monday.and_time(chrono::NaiveTime::MIN).and_utc().timestamp() as u64 - WEEK;
+    session.live.install(Box::new(TeamServer { pending: None, week }));
+    for id in ["a", "b", "c"] {
+        let path = format!("ws://localhost/{id}");
+        let manifest = LibraryManifest { id: id.into(), name: "Design System".into(), version: 1, ..Default::default() };
+        session.libraries.insert(&path, Ok(Arc::new(PublishedLibrary { manifest, doc: session.ds().unwrap().doc.clone() })));
+        session.execute("library.add", &json!({"path":path})).unwrap();
+    }
+    let mut app = FigApp::new(session, Box::new(NoServices));
+    let ctx = crate::framework::headless_context();
+    let picks = Id::unique(("asset_library_compare", app.session.ds().unwrap().uid)).with("picks");
+    let initial = panel(&mut app, &ctx, vec![]);
+    assert!(has_text(&initial, "1. Design System"));
+    assert!(has_text(&initial, "2. Design System"));
+    click(&mut app, &ctx, text_center(&initial, "Compare"));
+    assert!(app.session.waiting_for("library.usage"));
+    ctx.data_mut(|d| d.insert_temp(picks, ["a".to_string(), "c".to_string()]));
+    app.session.execute("file.new", &json!({})).unwrap();
+    app.background_tick(&ctx);
+    assert_eq!(app.session.active, 1);
+    assert!(!app.session.waiting_for("library.usage"));
+    for id in ["a", "b"] {
+        app.session.execute("library.add", &json!({"path": format!("ws://localhost/{id}")})).unwrap();
+    }
+    assert!(!has_text(&panel(&mut app, &ctx, vec![]), "Week of"), "the same pair in a different file has its own comparison");
+    app.session.active = 0;
+    let other_pair = panel(&mut app, &ctx, vec![]);
+    assert!(has_text(&other_pair, "3. Design System"));
+    assert!(!has_text(&other_pair, "Week of"));
+    ctx.data_mut(|d| d.insert_temp(picks, ["a".to_string(), "b".to_string()]));
+    let compared = panel(&mut app, &ctx, vec![]);
+    assert!(has_text(&compared, "1. Design System: 9 inserted"));
+    assert!(has_text(&compared, "2. Design System: 2 inserted"));
+    click(&mut app, &ctx, text_center(&compared, "90 days"));
+    app.background_tick(&ctx);
+    assert!(has_text(&panel(&mut app, &ctx, vec![]), "Past 90 days"));
+    app.session.execute("library.remove", &json!({"id":"b"})).unwrap();
+    assert!(!has_text(&panel(&mut app, &ctx, vec![]), "Week of"));
 }
