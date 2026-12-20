@@ -17,8 +17,8 @@ use std::sync::Arc;
 use figcraft_doc::proto::Action;
 use figcraft_doc::{
     Collection, CollectionId, Document, ImportedComponent, ImportedRecord, ImportedStyle, LibraryAsset, LibraryCollection, LibraryLink,
-    LibraryManifest, LibraryStyle, LibraryVariable, Node, NodeGuid, NodeId, NodeKind, PropDef, PublishedLibrary, Style, StyleKind, Variable,
-    VariableId, Variables, node_images, paint_images, used_images,
+    LibraryManifest, LibraryStyle, LibraryVariable, MovedComponent, Node, NodeGuid, NodeId, NodeKind, PropDef, PublishedLibrary, Style, StyleKind,
+    Variable, VariableId, Variables, node_images, paint_images, used_images,
 };
 use serde_json::Value;
 
@@ -1719,6 +1719,34 @@ pub fn published_main(doc: &mut Document, src: &Document, src_path: Option<&str>
         return Ok(None);
     }
     Ok(from_published(doc, src, src_path, &[root])?.get(&main).copied())
+}
+
+/// The library identity carried by a cut: this file's published asset, else the origin of a main
+/// moved into this file that it has not published yet.
+pub(crate) fn cut_origin(doc: &Document, root: NodeId) -> Option<MovedComponent> {
+    let published = doc.published.as_ref().and_then(|l| {
+        let m = &l.manifest;
+        let asset = m.component(root).filter(|a| a.published)?;
+        Some(MovedComponent { root, library: m.id.clone(), library_name: m.name.clone(), key: root, name: asset.name.clone() })
+    });
+    published.or_else(|| doc.libraries.moved_from(root).cloned())
+}
+
+/// Attach each cut main's origin to its pasted root. Later pastes are copies while that root exists.
+pub(crate) fn record_moved(doc: &mut Document, moved: &[MovedComponent], map: &BTreeMap<NodeId, NodeId>) {
+    for origin in moved {
+        let Some(&root) = map.get(&origin.root) else { continue };
+        if doc.published.as_ref().is_some_and(|own| own.manifest.id == origin.library) {
+            continue;
+        }
+        let same_asset = |x: &MovedComponent| x.library == origin.library && x.key == origin.key;
+        if doc.libraries.moved.iter().any(|x| same_asset(x) && doc.contains(x.root)) {
+            continue;
+        }
+        let libs = doc.libraries_mut();
+        libs.moved.retain(|x| !same_asset(x));
+        libs.moved.push(MovedComponent { root, ..origin.clone() });
+    }
 }
 
 /// Refuse edits of library copies, except by library commands (and imports of other files,
