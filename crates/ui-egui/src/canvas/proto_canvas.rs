@@ -36,6 +36,7 @@ fn drag_id() -> Id {
 struct StartDrag {
     start: NodeId,
     press: Pos2,
+    grab_offset: egui::Vec2,
     pos: Pos2,
     dragged: bool,
 }
@@ -185,9 +186,13 @@ fn flows_of(doc: &Document, page: NodeId) -> &[Flow] {
 
 /// Each flow's tag: the flow's name after a play mark, above its starting frame's name label.
 fn start_tags(app: &FigApp, painter: &egui::Painter, doc: &Document, page: NodeId) -> Vec<(NodeId, Arc<Galley>, Rect)> {
+    // Only frames that show a name label on the canvas get a tag (the same rule as the labels).
+    let focus = app.session.ds().ok().and_then(|ds| ds.focused());
+    let shown = super::rulers::boards(doc, page);
     let ink = crate::theme::ink_on(crate::theme::canvas_accent(painter.ctx()));
     flows_of(doc, page)
         .iter()
+        .filter(|f| shown.contains(&f.start) && focus.is_none_or(|x| x == f.start))
         .filter_map(|f| {
             let r = screen_rect(app, doc, f.start)?;
             let galley = crate::bidi::name_galley(painter, &f.name, crate::theme::semibold(11.0), ink, 240.0);
@@ -208,6 +213,9 @@ fn paint_tag(painter: &egui::Painter, galley: Arc<Galley>, r: Rect) {
 /// Where a dragged flow start would land: a top-level frame other than its own where no flow
 /// starts yet.
 fn start_target(app: &FigApp, doc: &Document, page: NodeId, start: NodeId, p: Pos2) -> Option<NodeId> {
+    if !app.canvas.rect.contains(p) {
+        return None;
+    }
     let pt = app.to_page(p);
     let hit = app.session.hit_pick_opts(doc, page, pt, 0.0, figcraft_doc::geometry::HitOpts { locked: true, deep: false })?;
     let frame = doc.top_level_frame(hit)?;
@@ -335,7 +343,7 @@ pub fn draw(app: &FigApp, painter: &egui::Painter) {
                 {
                     painter.rect_stroke(fr, CornerRadius::ZERO, Stroke::new(2.0, crate::theme::canvas_accent(ctx)), StrokeKind::Outside);
                 }
-                paint_tag(painter, galley, r.translate(m.pos - m.press));
+                paint_tag(painter, galley, Rect::from_min_size(m.pos - m.grab_offset, r.size()));
             }
             None => paint_tag(painter, galley, r),
         }
@@ -416,12 +424,12 @@ pub fn input(app: &mut FigApp, ui: &egui::Ui, resp: &egui::Response) -> bool {
         }
         if released || !down {
             ctx.data_mut(|d| d.remove::<StartDrag>(start_drag_id()));
+            let Some(drop_pos) = pos.filter(|p| released && app.canvas.rect.contains(*p)) else { return true };
             if !m.dragged {
                 // A click on the tag selects the flow's frame.
                 app.session.set_selection(vec![m.start]);
-            } else if let Some(to) = start_target(app, &doc, page, m.start, m.pos)
+            } else if let Some(to) = start_target(app, &doc, page, m.start, drop_pos)
                 && app.run("proto.flow.move", json!({"start": m.start, "to": to})).is_some()
-                && sel.first().and_then(|id| doc.top_level_frame(*id)) == Some(m.start)
             {
                 app.session.set_selection(vec![to]);
             }
@@ -462,7 +470,7 @@ pub fn input(app: &mut FigApp, ui: &egui::Ui, resp: &egui::Response) -> bool {
         return false;
     }
     let over_handle = handles(app, &doc, &sel).into_iter().find(|(_, c)| c.distance(pos) <= HANDLE_R + 3.0);
-    let over_tag = start_tags(app, ui.painter(), &doc, page).into_iter().rev().find(|(_, _, r)| r.contains(pos)).map(|(start, ..)| start);
+    let over_tag = start_tags(app, ui.painter(), &doc, page).into_iter().rev().find(|(_, _, r)| r.contains(pos));
     if over_handle.is_some() {
         ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
     } else if over_tag.is_some() {
@@ -475,8 +483,8 @@ pub fn input(app: &mut FigApp, ui: &egui::Ui, resp: &egui::Response) -> bool {
         ctx.data_mut(|m| m.insert_temp(drag_id(), Drag { source, from: app.to_page(from), pos }));
         return true;
     }
-    if let Some(start) = over_tag {
-        ctx.data_mut(|m| m.insert_temp(start_drag_id(), StartDrag { start, press: pos, pos, dragged: false }));
+    if let Some((start, _, tag)) = over_tag {
+        ctx.data_mut(|m| m.insert_temp(start_drag_id(), StartDrag { start, press: pos, grab_offset: pos - tag.min, pos, dragged: false }));
         return true;
     }
     let hit = noodles(app, &ctx, &doc, page)
@@ -588,10 +596,10 @@ mod tests {
         // The frame behind B is farther right (later in reading order). The one above B is hidden.
         let (a, _behind, b, hidden, c) = (frame(0), frame(350), frame(300), frame(320), frame(600));
         s.execute("node.set", &json!({"id": hidden, "props": {"visible": false}})).unwrap();
+        s.execute("proto.flow.add", &json!({"start": c})).unwrap();
         s.execute("proto.flow.add", &json!({"start": a, "name": "Checkout"})).unwrap();
         s.execute("proto.flow.rename", &json!({"start": a, "description": "Pay"})).unwrap();
-        s.execute("proto.flow.add", &json!({"start": c})).unwrap();
-        s.execute("select.set", &json!({"ids": [a]})).unwrap();
+        s.execute("select.none", &json!({})).unwrap();
         let mut u = crate::layers_drag_tests::Ui::new(s);
         u.app.ui.right_tab = RightTab::Prototype;
         u.app.run("view.zoomFit", json!({}));
@@ -614,7 +622,8 @@ mod tests {
         };
         drag(&mut u, a, b);
         let moved = flows(&u);
-        assert_eq!(moved[0], (b, "Checkout".to_string(), "Pay".to_string()));
+        assert_eq!(moved[0].0, c);
+        assert_eq!(moved[1], (b, "Checkout".to_string(), "Pay".to_string()));
         assert_eq!(moved.len(), 2, "still one entry for the flow");
         // The toolbar's Preview command has no explicit start and prefers the selection.
         u.app.run("proto.preview", json!({})).unwrap();
@@ -625,7 +634,7 @@ mod tests {
         drag(&mut u, b, c);
         assert_eq!(flows(&u), moved, "another flow's start takes no second flow");
         u.app.run("edit.undo", json!({}));
-        assert_eq!(flows(&u)[0].0, a);
+        assert_eq!(flows(&u)[1].0, a);
     }
 
     #[test]
@@ -650,6 +659,63 @@ mod tests {
         assert_eq!(u.app.session.selection(), vec![a]);
         assert_eq!(flows_of(u.app.session.doc().unwrap(), page)[0].start, a);
         assert_eq!(u.app.session.undo_depth(), history);
+    }
+
+    #[test]
+    fn a_tag_stays_under_the_pointer_while_panning_and_cancels_over_the_sidebar() {
+        let mut s = figcraft_engine::Session::new();
+        let a = crate::present_tests::id(&s.execute("frame.create", &json!({"x": -200, "y": -80, "width": 100, "height": 100})).unwrap());
+        let b = crate::present_tests::id(&s.execute("frame.create", &json!({"x": 200, "y": -200, "width": 1500, "height": 400})).unwrap());
+        s.execute("proto.flow.add", &json!({"start": a})).unwrap();
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        u.app.ui.right_tab = RightTab::Prototype;
+        let view = &mut u.app.session.ds_mut().unwrap().view;
+        view.zoom = 1.0;
+        view.cx = 0.0;
+        view.cy = 0.0;
+        u.frame(vec![]);
+        u.frame(vec![]);
+        let doc = u.app.session.doc().unwrap().clone();
+        let page = u.app.session.page().unwrap();
+        let tag = start_tags(&u.app, &u.ctx.layer_painter(egui::LayerId::background()), &doc, page)[0].2;
+        let offset = vec2(5.0, 4.0);
+        let edge = pos2(u.app.canvas.rect.right() - 2.0, tag.min.y + offset.y);
+        let history = u.app.session.undo_depth();
+        u.button(tag.min + offset, true);
+        u.frame(vec![egui::Event::PointerMoved(edge)]);
+        let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
+        assert!(u.app.session.ds().unwrap().view.cx > 0.0);
+        assert!(
+            shapes
+                .iter()
+                .any(|s| matches!(s, Shape::Rect(r) if r.rect.min.distance(edge - offset) < 0.01 && (r.rect.size() - tag.size()).length() < 0.01))
+        );
+        let outside = edge + vec2(12.0, 0.0);
+        assert!(screen_rect(&u.app, &doc, b).unwrap().contains(outside));
+        u.button(outside, false);
+        assert_eq!(flows_of(u.app.session.doc().unwrap(), page)[0].start, a);
+        assert_eq!(u.app.session.undo_depth(), history);
+    }
+
+    #[test]
+    fn hidden_frames_and_collapsed_section_contents_keep_their_flows_without_canvas_tags() {
+        let mut s = figcraft_engine::Session::new();
+        let section = crate::present_tests::id(&s.execute("node.create", &json!({"type": "section"})).unwrap());
+        let a = crate::present_tests::id(&s.execute("frame.create", &json!({"parent": section})).unwrap());
+        s.execute("proto.flow.add", &json!({"start": a})).unwrap();
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        let page = u.app.session.page().unwrap();
+        let tags = |u: &crate::layers_drag_tests::Ui| {
+            let doc = u.app.session.doc().unwrap();
+            assert_eq!(flows_of(doc, page)[0].start, a);
+            start_tags(&u.app, &u.ctx.layer_painter(egui::LayerId::background()), doc, page)
+        };
+        assert_eq!(tags(&u).len(), 1);
+        u.app.run("node.set", json!({"id": a, "props": {"visible": false}})).unwrap();
+        assert!(tags(&u).is_empty());
+        u.app.run("node.set", json!({"id": a, "props": {"visible": true}})).unwrap();
+        u.app.run("section.toggleContents", json!({"ids": [section], "hidden": true})).unwrap();
+        assert!(tags(&u).is_empty());
     }
 
     #[test]
