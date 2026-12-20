@@ -96,7 +96,7 @@ pub(crate) fn choices(options: Options, board: &BoardTool, current: ToolId) -> V
             .chain(Sticker::ALL.iter().map(|k| Choice {
                 label: k.label(),
                 params: json!({"sticker": k.id()}),
-                on: board.sticker == Some(*k),
+                on: board.sticker == Some((*k).into()),
                 mark: Mark::Sticker(*k),
                 tool: None,
                 run: None,
@@ -998,7 +998,8 @@ pub fn stamp_author(app: &FigApp, painter: &egui::Painter, pointer: Option<Pos2>
     let (Some(at), Ok(ds)) = (pointer, app.session.ds()) else { return };
     let Some(n) = ds.hover.and_then(|h| ds.doc.node(h)) else { return };
     let Some(BoardItem::Stamp { author, .. } | BoardItem::Sticker { author, .. }) = &n.board else { return };
-    if author.is_empty() || !matches!(n.kind, NodeKind::Frame) {
+    // A library sticker is an instance of its component.
+    if author.is_empty() || !matches!(n.kind, NodeKind::Frame | NodeKind::Instance { .. }) {
         return;
     }
     let t = Tokens::get(painter.ctx());

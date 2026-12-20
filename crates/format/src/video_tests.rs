@@ -425,11 +425,21 @@ fn a_lower_quality_video_is_smaller_with_the_same_size_timing_and_frames() {
         (0..count).for_each(|f| out.push(&frame(f)).unwrap());
         out.finish().unwrap()
     };
-    let shape = |bytes: &[u8]| {
-        let mut p = Player::new(Clip::open(Arc::new(bytes.to_vec())).expect("plays")).unwrap();
-        let (secs, per_frame) = p.clip().timing();
-        assert!((0..count).all(|f| p.frame_at((f64::from(f) + 0.5) / f64::from(fps)).is_some()), "every frame decodes");
-        (crate::video::size(bytes), (secs * 1e6).round(), (secs / per_frame).round())
+    let decodes = |bytes: &[u8]| -> Option<bool> {
+        let clip = Clip::open(Arc::new(bytes.to_vec()))?;
+        let mut decoder = super::TrackDecoder::with_options(&clip.params()?, super::DECODER).ok()?;
+        let mut pictures = Vec::new();
+        for (i, pts) in clip.pts().into_iter().enumerate() {
+            pictures.extend(decoder.decode(&clip.read(i)?, pts).ok()?);
+        }
+        pictures.extend(decoder.flush().ok()?);
+        Some(
+            pictures.len() == count as usize
+                && (clip.timing().0 - f64::from(count) / f64::from(fps)).abs() < 1e-9
+                && pictures.iter().enumerate().all(|(i, p)| {
+                    (p.width(), p.height()) == (w, h) && p.pts.is_some_and(|pts| (pts as f64 / clip.rate - i as f64 / f64::from(fps)).abs() < 1e-9)
+                }),
+        )
     };
     for (format, make) in [("mp4", &mp4 as &dyn Fn(u8) -> Vec<u8>), ("webm", &webm)] {
         let files: Vec<Vec<u8>> = [20, 50, DEFAULT_QUALITY, 95].into_iter().map(make).collect();
@@ -438,9 +448,13 @@ fn a_lower_quality_video_is_smaller_with_the_same_size_timing_and_frames() {
             "{format}: each quality up is larger: {:?}",
             files.iter().map(Vec::len).collect::<Vec<_>>()
         );
-        let shapes: Vec<_> = files.iter().map(|f| shape(f)).collect();
-        assert!(shapes.iter().all(|s| *s == shapes[0]), "{format}: {shapes:?}");
-        assert_eq!(shapes[0].2, f64::from(count), "{format}: every frame is kept");
+        assert!(files.iter().all(|bytes| decodes(bytes) == Some(true)), "{format}: every expected picture decodes on time");
+        let mut damaged = files[0].clone();
+        let packet = Clip::open(Arc::new(damaged.clone())).unwrap().read(count as usize - 1).unwrap();
+        let offset = damaged.windows(packet.len()).position(|data| data == packet).unwrap();
+        damaged[offset..offset + packet.len()].fill(0xff);
+        assert!(poster(&damaged).is_some(), "{format}: the first frame still plays");
+        assert_ne!(decodes(&damaged), Some(true), "{format}: the damaged later sample is detected");
         // Past either end is that end, not a crash.
         assert_eq!(make(0), make(1), "{format}");
         assert_eq!(make(255), make(100), "{format}");

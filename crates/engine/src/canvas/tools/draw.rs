@@ -241,7 +241,7 @@ impl Session {
                         self.commit_interaction()?;
                         // Duplicate repeats a free Alt-drag's step (an auto layout places its own).
                         if duplicate && !in_al && moving.len() == sources.len() {
-                            self.ds_mut()?.last_duplicate = Some(crate::cmd::edit::Duplicated { sources, copies: moving });
+                            self.ds_mut()?.last_duplicate = Some(crate::cmd::edit::Duplicated { sources, copies: moving, row: Vec::new() });
                         }
                     }
                 } else {
