@@ -553,6 +553,8 @@ pub struct WebmWriter {
     held: Option<(i64, bool, Vec<u8>)>,
     /// Nanoseconds a timestamp tick lasts.
     tick_ns: u64,
+    /// When the last frame stops showing: the end of the timeline, else a whole frame after it starts.
+    end_ns: Option<u64>,
 }
 
 impl WebmWriter {
@@ -563,6 +565,13 @@ impl WebmWriter {
 
     /// [`new`](Self::new), the video carrying `sound` (encoded as Opus) as its second track.
     pub fn with_sound(width: u32, height: u32, fps: u32, sound: Option<Soundtrack>) -> Result<WebmWriter, String> {
+        Self::for_timeline(width, height, fps, sound, None)
+    }
+
+    /// [`with_sound`](Self::with_sound) for a timeline `millis` long (else as long as the sound,
+    /// or whole frames): the last frame ends with it, cut short when it ends between frames, with
+    /// or without sound.
+    pub fn for_timeline(width: u32, height: u32, fps: u32, sound: Option<Soundtrack>, millis: Option<u64>) -> Result<WebmWriter, String> {
         if !fits(width, height) {
             return Err(format!("a {width} × {height} video is too large; videos up to {MAX_SIDE} pixels a side can be written"));
         }
@@ -579,19 +588,20 @@ impl WebmWriter {
         // Every frame shows this long, the last one included, so the file's duration counts it.
         spec.default_duration_ns = Some(frame_ns);
         let mut tracks = vec![spec];
+        let end_ns = millis.map(|ms| ms.saturating_mul(1_000_000)).or_else(|| sound.as_ref().map(|s| s.frames * 1_000_000_000 / u64::from(MIX_RATE)));
         // One tick a frame: millisecond ticks would round 1/60 or 1/240 s, and a reader adding the
-        // rounded frames up would loop early or late. Sound comes in packets of 20 ms, and its last
-        // frame shows only until the timeline ends, as little as a thousandth of a frame (a
+        // rounded frames up would loop early or late. Sound comes in packets of 20 ms, and the
+        // last frame shows only until the timeline ends, as little as a thousandth of a frame (a
         // timeline is whole ms, a frame 1000/fps ms): then a frame is a thousand ticks, so the
         // shortest last frame is still a tick long (a cluster then holds at most 30 frames).
-        let mut timestamp_scale = frame_ns;
+        let between = sound.is_some() || millis.is_some_and(|ms| ms.saturating_mul(u64::from(fps)) % 1000 != 0);
+        let timestamp_scale = if between { (frame_ns / 1000).max(1) } else { frame_ns };
         if let Some(sound) = &sound {
             // A WebM can't cut a packet short (this writer has no DiscardPadding): the stream must
             // end with the timeline, as `Soundtrack::encode` makes an Opus one.
             if sound.padding() > 0 {
                 return Err("the sound would play past the end of the timeline".into());
             }
-            timestamp_scale = (frame_ns / 1000).max(1);
             let mut opus = matroska::TrackSpec::new(matroska::TrackKind::Audio, "A_OPUS");
             opus.codec_private = sound.extradata.clone();
             opus.audio = Some((f64::from(MIX_RATE), 2, None));
@@ -613,6 +623,7 @@ impl WebmWriter {
             sound,
             held: None,
             tick_ns: timestamp_scale,
+            end_ns,
         })
     }
 
@@ -671,18 +682,15 @@ impl WebmWriter {
         Ok(())
     }
 
-    /// The finished file. With sound, the last frame shows until the sound ends, at the end of the
-    /// timeline (a timeline between frame boundaries cuts it short), so picture and sound end
-    /// together and a looping player starts both over at once.
+    /// The finished file. The last frame shows until the timeline ends (as long as its sound, or
+    /// [`for_timeline`](Self::for_timeline)'s length; a timeline between frame boundaries cuts it
+    /// short), so picture and sound end together and a looping player starts both over at once.
     pub fn finish(mut self) -> Result<Vec<u8>, String> {
         if let Some((pts, key, data)) = self.held.take() {
-            let mut shows = self.frame_ns;
-            if let Some((sound, _)) = &self.sound {
-                let end_ns = sound.frames * 1_000_000_000 / u64::from(MIX_RATE);
-                // At least a tick, so the block keeps a duration of its own (a reader would take
-                // a frame without one for a whole frame).
-                shows = end_ns.saturating_sub(u64::try_from(pts).unwrap_or(0)).clamp(self.tick_ns, self.frame_ns);
-            }
+            // At least a tick, so the block keeps a duration of its own (a reader would take a
+            // frame without one for a whole frame).
+            let shows =
+                self.end_ns.map_or(self.frame_ns, |end| end.saturating_sub(u64::try_from(pts).unwrap_or(0)).clamp(self.tick_ns, self.frame_ns));
             self.mux.write_frame(0, pts, key, &data, Some(shows)).map_err(|e| e.to_string())?;
         }
         self.write_sound(None)?;

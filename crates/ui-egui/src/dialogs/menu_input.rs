@@ -11,13 +11,27 @@ pub enum MenuInput {
     /// The frame Motion keys the selected frame's layers towards (`motion.fromStates`).
     MotionFromStates,
     /// What to export `page`'s timeline (at `fps`) in the file `doc` (a document uid) as a GIF
-    /// of (`motion.export {format: "gif", node, fps}`): `node`, one of its animated `frames` when
-    /// there are several, and a lower rate when `fps` is faster than a GIF plays.
+    /// of (`motion.export {format: "gif", node, fps, loop}`): `node`, one of its animated `frames`
+    /// when there are several, a lower rate when `fps` is faster than a GIF plays, and whether the
+    /// GIF repeats (`looping`, at first as the timeline does).
     GifExport {
         doc: u64,
         page: figcraft_doc::NodeId,
         fps: u32,
         frames: Vec<figcraft_doc::NodeId>,
+        node: Option<figcraft_doc::NodeId>,
+        looping: bool,
+    },
+    /// The frame rate to export `page`'s timeline in the file `doc` (a document uid) at as a
+    /// `format` (`mp4`, `webm`) video (`motion.export {format, page, fps}`): the timeline's own to
+    /// start with, which the export leaves as it is; of `node` alone, a top-level frame at its own
+    /// size, when there is one. The browser version has no video encoder.
+    #[cfg(not(target_arch = "wasm32"))]
+    VideoExport {
+        doc: u64,
+        page: figcraft_doc::NodeId,
+        format: &'static str,
+        fps: u32,
         node: Option<figcraft_doc::NodeId>,
     },
 }
@@ -80,11 +94,19 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
         MenuInput::MoveToPage => i18n::command("object.moveToPage", "Move to page"),
         MenuInput::MotionFromStates => i18n::command("motion.fromStates", "Keyframes from two states"),
         MenuInput::GifExport { .. } => tr("Export as GIF").into(),
+        #[cfg(not(target_arch = "wasm32"))]
+        MenuInput::VideoExport { format: "webm", .. } => tr("Export as WebM video").into(),
+        #[cfg(not(target_arch = "wasm32"))]
+        MenuInput::VideoExport { .. } => tr("Export as MP4 video").into(),
     };
     let mut open = true;
     let mut action: Option<(&str, serde_json::Value)> = None;
-    type GifAt = (u64, figcraft_doc::NodeId, Option<figcraft_doc::NodeId>, Option<u32>);
+    type GifAt = (u64, figcraft_doc::NodeId, Option<figcraft_doc::NodeId>, Option<u32>, bool);
     let mut gif_at: Option<GifAt> = None;
+    #[cfg(not(target_arch = "wasm32"))]
+    type VideoAt = (u64, figcraft_doc::NodeId, &'static str, u32, Option<figcraft_doc::NodeId>);
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut video_at: Option<VideoAt> = None;
     window(&title, ctx).open(&mut open).show(ctx, |ui| {
         ui.set_width(320.0);
         match &mut input {
@@ -167,7 +189,7 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
                 }
                 _ => crate::widgets::label(ui, tr("Select the frame to animate from"), t.text_secondary),
             },
-            MenuInput::GifExport { doc, page, fps, frames, node } => {
+            MenuInput::GifExport { doc, page, fps, frames, node, looping } => {
                 // Named from the file the export started in, whichever is in front now.
                 let file = app.session.docs.iter().find(|d| d.uid == *doc).map(|d| &d.doc);
                 let name = |f: figcraft_doc::NodeId| file.and_then(|d| d.node(f)).map_or_else(|| f.0.to_string(), |n| n.name.clone());
@@ -186,6 +208,11 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
                         None => tr("Pick the frame to export").to_string(),
                     };
                     crate::widgets::label(ui, &picked, t.text_secondary);
+                }
+                // How this GIF plays, whatever the timeline does.
+                crate::widgets::label(ui, tr("Playback"), t.text_secondary);
+                if let Some(i) = crate::widgets::segmented_text(ui, &[tr("Play once"), tr("Loop")], usize::from(*looping)) {
+                    *looping = i == 1;
                 }
                 let chosen = frames.len() <= 1 || node.is_some();
                 let max = figcraft_engine::cmd::animation::MAX_GIF_FPS;
@@ -206,15 +233,38 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
                             None => tr("Export GIF").to_string(),
                         };
                         if crate::widgets::button(ui, &label, true, chosen).clicked() && chosen {
-                            gif_at = Some((*doc, *page, *node, rate));
+                            gif_at = Some((*doc, *page, *node, rate, *looping));
                         }
+                    }
+                });
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            MenuInput::VideoExport { doc, page, format, fps, node } => {
+                ui.horizontal(|ui| {
+                    let name = tr("Frames per second");
+                    crate::widgets::label(ui, name, t.text_secondary);
+                    let id = egui::Id::unique("menu_input_video_fps");
+                    if let Some(crate::widgets::FieldEdit::Set(v) | crate::widgets::FieldEdit::Scrub(v, _)) =
+                        crate::widgets::number_field(ui, id, crate::widgets::Lead::Named(name), Some(f64::from(*fps)), "", 56.0, 1.0)
+                        && v.is_finite()
+                    {
+                        // The rates `motion.export` takes: whole frames, up to a timeline's fastest.
+                        *fps = v.round().clamp(1.0, f64::from(figcraft_doc::anim::motion::TimelineSettings::MAX_FPS)) as u32;
+                    }
+                    if crate::widgets::button(ui, tr("Export video"), true, true).clicked() {
+                        video_at = Some((*doc, *page, *format, *fps, *node));
                     }
                 });
             }
         }
     });
-    if let Some((doc, page, node, rate)) = gif_at {
-        crate::menus::export_motion_gif_at(app, doc, page, node, rate);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some((doc, page, format, fps, node)) = video_at {
+        crate::menus::export_video_at(app, doc, page, format, fps, node);
+        return;
+    }
+    if let Some((doc, page, node, rate, looping)) = gif_at {
+        crate::menus::export_motion_gif_at(app, doc, page, node, rate, looping);
     } else if let Some((id, params)) = action {
         let from_states = id == "motion.fromStates";
         if let Some(out) = app.run(id, params)

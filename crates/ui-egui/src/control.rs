@@ -547,7 +547,10 @@ pub fn background(app: &mut FigApp, ctx: &Context) {
     {
         crate::control_async::poll(app, ctx);
         let roots = app.automation_roots.clone();
-        let calls = app.chat.take_bridge_calls(roots);
+        // The mode of the window the turn works in, not of the main window.
+        let turn_window = app.chat.turn_window().unwrap_or(app.windows.focused);
+        let developer_mode = crate::windows::as_window(app, turn_window, |app| crate::chat::developer_mode(app)).unwrap_or(false);
+        let calls = app.chat.take_bridge_calls(roots, developer_mode);
         app.control_queue.extend(calls);
     }
     let now = app.clock.now();
@@ -827,6 +830,14 @@ fn route_queued(app: &mut FigApp, ctx: &Context, viewport: egui::ViewportId, now
         // file switch can't send the batch's keys or pointer into another document (#1503).
         ctx.request_repaint();
         app.control_queue.push(r);
+        return;
+    }
+    // An in-app agent call checks this window's mode before any path can start its work (a save
+    // or a video export runs on a worker without reaching `handle`).
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Err(e) = crate::chat::refuse_in_developer_mode(app, &r.method, &r.params) {
+        let _ = r.reply.send(ControlReply { id: r.id, result: Err(e) });
+        ctx.request_repaint();
         return;
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -1506,6 +1517,10 @@ fn ui_set_panels(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), Strin
     if let Some(on) = p.get("previewWindow").and_then(Value::as_bool) {
         app.ui.preview.as_mut().ok_or("no preview is open")?.window = on;
     }
+    // The open preview pane's following: the editor selects and shows each screen it reaches.
+    if let Some(on) = p.get("previewFollow").and_then(Value::as_bool) {
+        app.ui.preview.as_mut().ok_or("no preview is open")?.set_follow(on);
+    }
     // The presentation in a window of its own: false or null closes the window, ending it.
     if matches!(p.get("presentWindow"), Some(Value::Bool(false) | Value::Null)) {
         app.ui.present_window = None;
@@ -1681,6 +1696,9 @@ pub fn handle(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Resul
     // panel can tell its steps from the person's (Undo answer takes back only the agent's).
     #[cfg(not(target_arch = "wasm32"))]
     {
+        // An in-app agent call checks this window's mode here, as it runs, not where it was queued.
+        let unmarked = crate::chat::refuse_in_developer_mode(app, method, p)?;
+        let p = unmarked.as_ref().unwrap_or(p);
         let ours = app.chat.running && p.get("agent").and_then(Value::as_str) == Some(figcraft_agent::AGENT_NAME);
         let before = if ours { app.chat.before_agent_call(&app.session) } else { None };
         let r = handle_method(app, ctx, method, p);

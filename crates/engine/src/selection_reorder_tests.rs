@@ -382,6 +382,55 @@ fn rows_and_columns_with_offsets_across_them_keep_their_offsets_and_gaps() {
 }
 
 #[test]
+fn deleting_marked_layers_closes_the_gaps_and_one_undo_restores_all() {
+    for vertical in [false, true] {
+        let mut s = Session::new();
+        let mut ids = vec![];
+        for at in [0., 62., 124., 186., 248.] {
+            ids.push(if vertical { rect(&mut s, 0., at, 50., 50., None) } else { rect(&mut s, at, 0., 50., 50., None) });
+        }
+        s.execute("select.set", &json!({"ids":ids})).unwrap();
+        let before = s.doc().unwrap().clone();
+        let at = |s: &Session, id| if vertical { xy(s, id).1 } else { xy(s, id).0 };
+        let r = s.execute("edit.delete", &json!({"ids":[ids[3],ids[1]],"closeGaps":ids})).unwrap();
+        assert_eq!(r["deleted"].as_array().unwrap().len(), 2);
+        let doc = s.doc().unwrap();
+        assert!(!doc.contains(ids[1]) && !doc.contains(ids[3]));
+        let left = [ids[0], ids[2], ids[4]];
+        // In order, with the 12 px gaps of the selection.
+        assert_eq!(left.map(|id| at(&s, id)), [0., 62., 124.]);
+        assert_eq!(s.selection(), left);
+        s.undo().unwrap();
+        assert_eq!(s.doc().unwrap(), &before);
+    }
+}
+
+#[test]
+fn closing_gaps_refuses_layers_outside_the_selection_or_uneven_gaps() {
+    let mut s = Session::new();
+    let ids: Vec<_> = [0., 62., 124.].into_iter().map(|x| rect(&mut s, x, 0., 50., 50., None)).collect();
+    let other = rect(&mut s, 0., 300., 50., 50., None);
+    let far = rect(&mut s, 250., 0., 50., 50., None);
+    let before = s.doc().unwrap().clone();
+    assert!(s.execute("edit.delete", &json!({"ids":[other],"closeGaps":ids})).is_err());
+    assert!(s.execute("edit.delete", &json!({"ids":[ids[1]],"closeGaps":[ids[0],ids[1],ids[2],far]})).is_err());
+    assert!(s.execute("edit.delete", &json!({"ids":[ids[1]],"closeGaps":"no"})).is_err());
+    assert_eq!(s.doc().unwrap(), &before);
+}
+
+#[test]
+fn deleting_from_a_grid_moves_the_layers_below_up_in_their_column() {
+    let mut s = Session::new();
+    let ids: Vec<_> = [(0., 0.), (62., 0.), (0., 62.), (62., 62.)].into_iter().map(|(x, y)| rect(&mut s, x, y, 50., 50., None)).collect();
+    s.execute("select.set", &json!({"ids":ids})).unwrap();
+    let before = s.doc().unwrap().clone();
+    s.execute("edit.delete", &json!({"ids":[ids[0]],"closeGaps":ids})).unwrap();
+    assert_eq!([xy(&s, ids[1]), xy(&s, ids[2]), xy(&s, ids[3])], [(62., 0.), (0., 0.), (62., 62.)]);
+    s.undo().unwrap();
+    assert_eq!(s.doc().unwrap(), &before);
+}
+
+#[test]
 fn duplicating_marked_layers_inserts_each_copy_after_its_original_and_keeps_the_gap() {
     for vertical in [false, true] {
         let mut s = Session::new();
@@ -477,4 +526,32 @@ fn duplicating_marked_layers_refuses_what_has_no_row_or_column_place() {
         assert!(s.execute("edit.duplicate", &p).is_err(), "{p}");
         assert_eq!(s.doc().unwrap(), &before);
     }
+}
+
+#[test]
+fn deleting_from_a_grid_with_unequal_rows_leaves_the_other_columns_in_place() {
+    let mut s = Session::new();
+    let ids: Vec<_> =
+        [(0., 0., 30.), (62., 0., 30.), (0., 42., 50.), (62., 42., 50.)].into_iter().map(|(x, y, h)| rect(&mut s, x, y, 50., h, None)).collect();
+    s.execute("select.set", &json!({"ids":ids})).unwrap();
+    let before = s.doc().unwrap().clone();
+    s.execute("edit.delete", &json!({"ids":[ids[0]],"closeGaps":ids})).unwrap();
+    assert_eq!([xy(&s, ids[2]), xy(&s, ids[1]), xy(&s, ids[3])], [(0., 0.), (62., 0.), (62., 42.)]);
+    s.undo().unwrap();
+    assert_eq!(s.doc().unwrap(), &before);
+}
+
+#[test]
+fn deleting_the_bottom_of_a_grid_column_leaves_the_layers_above_in_place() {
+    let mut s = Session::new();
+    let ids: Vec<_> =
+        [0., 62., 124.].into_iter().flat_map(|y| [(0., y, 30.), (62., y, 50.)]).map(|(x, y, h)| rect(&mut s, x, y, 50., h, None)).collect::<Vec<_>>();
+    s.execute("select.set", &json!({"ids":ids})).unwrap();
+    let before = s.doc().unwrap().clone();
+    let kept: Vec<_> = ids.iter().copied().filter(|id| *id != ids[4]).collect();
+    let at: Vec<_> = kept.iter().map(|id| xy(&s, *id)).collect();
+    s.execute("edit.delete", &json!({"ids":[ids[4]],"closeGaps":ids})).unwrap();
+    assert_eq!(kept.iter().map(|id| xy(&s, *id)).collect::<Vec<_>>(), at, "nothing was below the deleted layer");
+    s.undo().unwrap();
+    assert_eq!(s.doc().unwrap(), &before);
 }

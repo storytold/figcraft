@@ -31,6 +31,8 @@ mod nudge_rotated_parent_tests;
 #[cfg(test)]
 mod paste_frames_tests;
 #[cfg(test)]
+mod select_matching_tests;
+#[cfg(test)]
 mod vector_clipboard_tests;
 
 pub(crate) use clipboard::apply_copied_props;
@@ -151,7 +153,13 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         spec!("edit.undo", "Undo", HISTORY_PARAMS, false, |s, p| travel(s, p, false)),
         spec!("edit.redo", "Redo", HISTORY_PARAMS, false, |s, p| travel(s, p, true)),
-        spec!("edit.delete", "Delete", "{ids?} → {deleted, hidden, orphaned? (surviving instances that lost their main)}", true, delete),
+        spec!(
+            "edit.delete",
+            "Delete",
+            "{ids?, closeGaps?} → {deleted, hidden, orphaned? (surviving instances that lost their main)} (closeGaps: the evenly spaced selection the ids belong to; the rest close up and stay selected)",
+            true,
+            delete
+        ),
         spec!(
             "edit.duplicate",
             "Duplicate",
@@ -691,7 +699,10 @@ pub fn select_and_page(s: &mut Session, ids: Vec<NodeId>) -> Result<()> {
         if !doc.pages.contains(&pg) {
             return Err(EngineError::Disabled("select".into(), format!("{first} isn't on a page (it is a library component)")));
         }
-        s.ds_mut()?.page = pg;
+        let ds = s.ds_mut()?;
+        ds.page = pg;
+        // Leaving the page ends focus view (`dev.focus` keeps its entry view across its own steps).
+        ds.end_stale_focus();
     }
     s.set_selection(ids);
     Ok(())
@@ -714,6 +725,34 @@ pub fn z_sorted(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
 
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = req_targets("edit.delete", s, p)?;
+    // Layers of an evenly spaced selection that stay, and where they go once the gaps close.
+    let closing = match get(p, "closeGaps") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(a)) => {
+            let all = a
+                .iter()
+                .map(|v| id_of(v).ok_or_else(|| bad("edit.delete", "`closeGaps`: every entry must be a node id")))
+                .collect::<Result<Vec<_>>>()?;
+            let layout = crate::selection_reorder::ReorderLayout::new(s.doc()?, &all)
+                .ok_or_else(|| bad("edit.delete", "`closeGaps` takes a row, column or grid with even gaps"))?;
+            let moves = layout.closed_positions(&ids).ok_or_else(|| bad("edit.delete", "the deleted layers must belong to `closeGaps`"))?;
+            Some(moves)
+        }
+        Some(_) => return Err(bad("edit.delete", "`closeGaps` must be an array of node ids")),
+    };
+    if let Some(moves) = closing {
+        let ids: Vec<_> = ids.into_iter().collect::<BTreeSet<_>>().into_iter().collect();
+        let doc = s.doc_mut()?;
+        for i in &ids {
+            doc.remove(*i)?;
+        }
+        for (id, at) in &moves {
+            let now = doc.world_bounds(*id).ok_or_else(|| bad("edit.delete", "layer is no longer available"))?;
+            super::arrange::move_world(doc, *id, at.x - now.x0, at.y - now.y0)?;
+        }
+        s.set_selection(moves.into_iter().map(|(id, _)| id).collect());
+        return Ok(json!({"deleted": ids, "hidden": []}));
+    }
     let doc = s.doc_mut()?;
     let ids = roots(doc, &ids);
     // A layer inside an instance can't be removed: Delete hides it instead, an override ("Figma

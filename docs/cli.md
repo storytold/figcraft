@@ -432,7 +432,7 @@ machines.
 ### `mcp [--headless | --attach PORT | --when-closed launch|headless|error] [--automation-read-root DIR]… [--automation-write-root DIR]… [--automation-allow-server URL]…`
 
 Serve MCP on stdio, in one of two setups ([mcp.md › Set up](mcp.md#set-up)). In the open window:
-turn on agents for FigCraft (Preferences › AI agents… › Let AI agents use this window; with the
+turn on agents for FigCraft (Preferences › Integrations › AI agents… › Let AI agents use this window; with the
 Craft suite's `AI-MCP` flag, the ArtCraft Launcher's *Settings › AI agents* switch instead) and
 register `figcraft-cli mcp --automation-read-root DIR --automation-write-root DIR`, with roots that
 hold FigCraft's agent folders (a call reaches the window only while they do), which finds the window
@@ -460,7 +460,7 @@ The one-shot `run` has no network link.
 
 The desktop app's own command line is `figcraft [--control PORT] [--fresh] [files…]
 [figcraft://join?…]`: files and an invite link open in front of the windows and tabs from last
-time, which open again by themselves (unless Preferences ▸ Start on the Home screen); `--fresh`
+time, which open again by themselves (unless Preferences ▸ General ▸ Start on the Home screen); `--fresh`
 starts without them once (`session.restore` still brings them back in that run). Holding Shift
 while the app starts does the same as `--fresh`: the Home screen opens, with Restore last session
 on offer. The key is read on Windows, macOS and X11; on Wayland the app can't tell whether it is
