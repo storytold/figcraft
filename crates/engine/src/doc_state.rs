@@ -252,6 +252,8 @@ pub struct DocState {
     checkpoint: Option<Arc<Document>>,
     /// Dev Mode focus view: the frame or section shown alone on the canvas (see [`Self::focused`]).
     pub focus: Option<NodeId>,
+    /// Canvas position before entering focus view, kept across steps.
+    pub(crate) focus_entry: Option<crate::PageView>,
     /// The ruler guide clicked last: its page or frame and index (see [`Self::selected_guide`]).
     pub guide: Option<(NodeId, usize)>,
     /// The selection's rotation origin, when moved or shown (see [`rotation_origin`]; not saved).
@@ -344,6 +346,7 @@ impl DocState {
             preview: None,
             text_preview: None,
             focus: None,
+            focus_entry: None,
             guide: None,
             rotation_origin: None,
             view_from_prefs: false,
@@ -566,13 +569,14 @@ impl DocState {
     /// Fit the current page's content (or centre on the origin when empty).
     /// Show `page` at the view it was left at in this session, or one that fits its content the
     /// first time; the page shown till now keeps its view for when it comes back. The page shown
-    /// already keeps its view.
+    /// already keeps its view. Leaving the page ends focus view and forgets where it began.
     pub fn open_page(&mut self, page: NodeId) {
         if page == self.page {
             return;
         }
         self.page_views.insert(self.page, (self.view.cx, self.view.cy, self.view.zoom));
         self.page = page;
+        self.end_stale_focus();
         match self.page_views.get(&page) {
             Some(&(cx, cy, zoom)) => (self.view.cx, self.view.cy, self.view.zoom) = (cx, cy, zoom),
             None => self.zoom_to_fit(),
@@ -621,9 +625,20 @@ impl DocState {
         }
     }
 
-    /// The layer the focus view shows, while it exists on the current page.
+    /// The layer the focus view shows, while it exists on the current page. A version preview
+    /// suspends it: the session belongs to the live document and comes back with it.
     pub fn focused(&self) -> Option<NodeId> {
-        self.focus.filter(|f| self.doc.page_of(*f) == Some(self.page))
+        self.focus.filter(|f| self.preview.is_none() && self.doc.page_of(*f) == Some(self.page))
+    }
+
+    /// Focus view ends, and forgets where it began, once its frame is gone or another page shows.
+    /// A version preview is checked against the live document and page it puts back, so browsing
+    /// the preview keeps the session.
+    pub(crate) fn end_stale_focus(&mut self) {
+        let (live, shown) = self.preview.as_ref().map_or((&self.doc, self.page), |p| (&p.doc, p.page));
+        if self.focus.is_some_and(|f| live.page_of(f) != Some(shown)) {
+            (self.focus, self.focus_entry) = (None, None);
+        }
     }
 
     /// Drop selected ids that no longer exist or aren't on the current page.
@@ -642,6 +657,7 @@ impl DocState {
         if self.vector_edit.as_mut().is_some_and(|ve| doc.page_of(ve.id) != Some(page) || !ve.clamp_doc(&doc)) {
             self.vector_edit = None;
         }
+        self.end_stale_focus();
         // A moved rotation origin lasts as long as its selection.
         if self.rotation_origin.as_ref().is_some_and(|o| o.ids != self.selection) {
             self.rotation_origin = None;

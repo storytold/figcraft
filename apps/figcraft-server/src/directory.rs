@@ -153,7 +153,7 @@ impl Directory {
             }
         }
         let index = d.dir.join(INDEX);
-        let _ = fs::remove_file(disk::temp_of(&index));
+        disk::remove_stale(&disk::temp_of(&index));
         if !index.exists() {
             return (d, problems);
         }
@@ -167,8 +167,10 @@ impl Directory {
                 }
             };
         for e in all {
-            let size = fs::metadata(d.file(&e.sha256)).map(|m| m.len()).ok();
-            if !valid_id(&e.id) || parse_version(&e.version).is_none() || !valid_sha(&e.sha256) || size != Some(e.bytes) {
+            // The size is probed only for a well-formed hash: a raw one would go into the path and the log.
+            let intact =
+                valid_id(&e.id) && parse_version(&e.version).is_some() && valid_sha(&e.sha256) && disk::len_of(&d.file(&e.sha256)) == Some(e.bytes);
+            if !intact {
                 problems.push(format!(
                     "plugin directory: skipped {} {}: its bundle is missing or damaged",
                     e.id.escape_debug(),

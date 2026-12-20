@@ -354,9 +354,10 @@ fn inline_into(c: &[char], depth: usize, text: &mut Vec<char>, spans: &mut Vec<(
             && ch == '['
             && let Some(close) = closers.find(c, i + 1, ']', 1)
             && c.get(close + 1) == Some(&'(')
-            && let Some(end) = closers.find(c, close + 2, ')', 1)
+            && let Some(first) = closers.find(c, close + 2, ')', 1)
         {
-            let dest: String = c.get(close + 2..end).unwrap_or(&[]).iter().collect();
+            let (dest_end, end) = link_dest(c, close + 2).unwrap_or((first, first));
+            let dest: String = c.get(close + 2..dest_end).unwrap_or(&[]).iter().collect();
             let url = dest.split_whitespace().next().unwrap_or("").trim_start_matches('<').trim_end_matches('>').to_string();
             let start = text.len();
             inline_into(c.get(i + 1..close).unwrap_or(&[]), depth + 1, text, spans);
@@ -393,6 +394,49 @@ fn inline_into(c: &[char], depth: usize, text: &mut Vec<char>, spans: &mut Vec<(
         text.push(ch);
         i += 1;
     }
+}
+
+/// The longest link address looked through for parentheses that pair up, so text with many
+/// unclosed links is not scanned again for each.
+const MAX_DEST: usize = 2048;
+
+/// A link's address starting at `from`, its parentheses paired up
+/// (`https://example.com/Guide_(beta)`), then an optional title in `"…"` or `'…'`: where the address
+/// ends and where the `)` closing the link is. None when the parentheses don't pair up or the link
+/// doesn't close within [`MAX_DEST`] characters.
+fn link_dest(c: &[char], from: usize) -> Option<(usize, usize)> {
+    let limit = c.len().min(from + MAX_DEST);
+    let (mut depth, mut j) = (0usize, from);
+    let dest_end = loop {
+        if j >= limit {
+            return None;
+        }
+        match c.get(j)? {
+            '\\' => j += 1,
+            '(' => depth += 1,
+            ')' if depth == 0 => return Some((j, j)),
+            ')' => depth -= 1,
+            ch if ch.is_whitespace() && depth == 0 => break j,
+            ch if ch.is_whitespace() => return None,
+            _ => {}
+        }
+        j += 1;
+    };
+    let skip_space = |mut k: usize| {
+        while k < limit && c.get(k).is_some_and(|ch| ch.is_whitespace()) {
+            k += 1;
+        }
+        k
+    };
+    let mut k = skip_space(dest_end);
+    if let Some(&quote) = c.get(k).filter(|q| matches!(**q, '"' | '\'')) {
+        k += 1;
+        while k < limit && c.get(k) != Some(&quote) {
+            k += if c.get(k) == Some(&'\\') { 2 } else { 1 };
+        }
+        k = skip_space(k + 1);
+    }
+    (k < limit && c.get(k) == Some(&')')).then_some((dest_end, k))
 }
 
 /// Where the first closing mark of each kind (its char and run length) at or after a point is,

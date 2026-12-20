@@ -202,6 +202,47 @@ fn an_odd_sized_export_reports_the_size_it_encoded() {
     assert!(reported.0 > 21 && reported.1 > 13, "odd sides are encoded a pixel larger: {reported:?}");
 }
 
+/// `includeBoundingBox` still holds a sliding layer's box over the whole timeline, while `nodeBox`
+/// keeps the layer's box as designed, scaled or moved, in either format.
+#[test]
+fn node_box_holds_the_designed_box_and_the_bounding_box_still_follows_the_slide() {
+    let (mut s, id) = moving_rectangle();
+    ex(&mut s, "motion.keyframe", json!({"ids": [id], "property": "Scale", "time": 0, "value": AnimValue::Vec2(Vec2::new(0.5, 0.5))}));
+    ex(&mut s, "motion.keyframe", json!({"ids": [id], "property": "Scale", "time": 500, "value": AnimValue::Vec2(Vec2::new(1.0, 1.0))}));
+    let size = |s: &mut Session, p: Value| {
+        let out = ex(s, "motion.export", p);
+        (out["width"].as_u64().expect("width"), out["height"].as_u64().expect("height"))
+    };
+    let (w, _) = size(&mut s, json!({"node": id, "format": "webm", "includeBoundingBox": true}));
+    assert!(w > 2 * 20, "the bounding box covers the whole slide: {w}");
+    for format in ["mp4", "webm"] {
+        assert_eq!(size(&mut s, json!({"node": id, "format": format, "nodeBox": true})), (20, 20), "{format}: the designed box at 1×");
+    }
+    assert!(s.execute("motion.export", &json!({"format": "webm", "nodeBox": true})).is_err(), "nodeBox names no box without a node");
+    // A page is not a layer, whether it holds one layer or more.
+    let page = s.page().expect("page").0;
+    for _ in 0..2 {
+        let refused = s.execute("motion.export", &json!({"node": page, "format": "mp4", "nodeBox": true}));
+        assert!(refused.is_err(), "a page's id is refused: {refused:?}");
+        ex(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 10, "height": 10}));
+    }
+}
+
+/// A layer turned on the canvas exports upright at its own width and height with `nodeBox`.
+#[test]
+fn node_box_keeps_a_turned_layers_design_size() {
+    let mut s = Session::new();
+    let id = ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 30, "height": 10, "props": {"rotation": 90}}))["id"].as_u64().expect("id");
+    ex(&mut s, "motion.keyframe", json!({"ids": [id], "property": "Opacity", "time": 0, "value": {"Scalar": 0.5}}));
+    ex(&mut s, "motion.timeline", json!({"duration": 100, "fps": 10}));
+    let turned = ex(&mut s, "motion.export", json!({"node": id, "format": "mp4"}));
+    assert!(turned["height"].as_u64() > turned["width"].as_u64(), "without it, the canvas's upright box: {turned}");
+    for format in ["mp4", "webm"] {
+        let out = ex(&mut s, "motion.export", json!({"node": id, "format": format, "nodeBox": true}));
+        assert_eq!((out["width"].as_u64(), out["height"].as_u64()), (Some(30), Some(10)), "{format}: its own width and height");
+    }
+}
+
 #[test]
 fn a_webm_export_beyond_the_frame_budget_is_refused() {
     let (mut s, id) = moving_rectangle();

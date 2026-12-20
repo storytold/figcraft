@@ -91,6 +91,8 @@ pub struct CanvasState {
     /// it is sharper (after a zoom out it covers the middle of the view at a finer scale), until
     /// the refined image of the new view comes.
     sharp: Option<(egui::TextureHandle, figcraft_render::View)>,
+    /// While the full image is shown, keep the small preview texture for the next zoom.
+    spare_preview: Option<egui::TextureHandle>,
     /// Refined images of the files and pages shown before, newest first: switching back to one
     /// shows its image at once while it renders again, instead of a blank canvas (and, where
     /// renders are slow, a coarse preview).
@@ -227,6 +229,7 @@ impl Default for CanvasState {
             highlighter: None,
             tex_frame: None,
             sharp: None,
+            spare_preview: None,
             kept: Vec::new(),
             surround: None,
             submitted: None,
@@ -350,6 +353,7 @@ impl CanvasState {
             }
             self.tex_coarse = false;
             self.sharp = None;
+            self.spare_preview = None;
             // The worker's image is of the other file or page: this texture is none of its.
             self.tex_frame = None;
             self.tex_skipped = false;
@@ -367,15 +371,15 @@ impl CanvasState {
         self.kept.retain(|k| open(k.of.0));
     }
 
-    /// Show a finished render. A coarse preview over a refined image sets that image aside
-    /// ([`Self::sharp`]) on a texture of its own; a refined image drops it.
+    /// Keep each resolution on its own texture so the renderer can update both in place
+    /// through a zoom, without reallocating the full-size image on every refinement.
     fn take_render(&mut self, ctx: &egui::Context, done: render_worker::Done, filter: egui::TextureOptions) {
-        if !done.coarse {
-            self.sharp = None;
-        } else if !self.tex_coarse
-            && let (Some(texture), Some(view)) = (self.texture.take(), self.tex_view.clone())
-        {
-            self.sharp = Some((texture, view));
+        if done.coarse && !self.tex_coarse {
+            self.sharp = self.texture.take().zip(self.tex_view.take());
+            self.texture = self.spare_preview.take();
+        } else if !done.coarse && self.tex_coarse {
+            self.spare_preview = self.texture.take();
+            self.texture = self.sharp.take().map(|(texture, _)| texture);
         }
         self.take_pixels(ctx, done.image, filter);
         self.tex_frame = (done.frame != 0 && !done.coarse).then_some(done.frame);
@@ -682,8 +686,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     reflow::step(app, &ctx, web_time::Instant::now());
     request_render(app, worker, &ctx, ppp, max_texture_side, dots, preview);
     drag_sprite::drop_orphan(&mut app.canvas);
-    // Every finished render is shown, even when a newer one is already on its way: renders finish
-    // in order, and an edit every frame (a drag) would otherwise never show until it stopped.
+    // Keep showing edits while a newer one is on its way (e.g. a drag), subject to render::shows.
     let shown = app.session.ds().map(|ds| (ds.uid, ds.page)).ok();
     let docs = &app.session.docs;
     app.canvas.switch_texture(shown, |uid| docs.iter().any(|d| d.uid == uid));

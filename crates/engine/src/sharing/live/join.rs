@@ -3,8 +3,8 @@ use super::host::{
 };
 use super::types::{Published, Role, SessionId, Share, Shared, Status, join_target};
 use super::{
-    Admin, AdminReply, CommandSpec, EngineError, Live, NodeId, Result, Resume, Session, Value, bad, display_name, get, json, num, req_string, spec,
-    string,
+    Admin, AdminReply, CommandSpec, EngineError, LibraryMain, Live, NodeId, Result, Resume, Session, Value, bad, display_name, get, json, num,
+    req_string, spec, string,
 };
 
 fn join(s: &mut Session, p: &Value) -> Result<Value> {
@@ -14,10 +14,24 @@ fn join(s: &mut Session, p: &Value) -> Result<Value> {
         None => req_string(CMD, p, "link").map_err(|_| bad(CMD, "give the join `code` you were told, or the invite `link`"))?,
     };
     let (typed, layer) = link_and_layer(&typed);
+    join_on(s, typed, layer, None)
+}
+
+/// Go to main component on an instance from a team library: join the library's file with its
+/// `link` and open on its main `main`; once it is selected there, Return to instance goes back to
+/// `instance` in the tab with uid `from`. Not run as `collab.join`, so the link, which holds the
+/// library's token, stays out of the command journal; the same server checks apply.
+pub(crate) fn join_library_main(s: &mut Session, link: &str, main: NodeId, from: u64, instance: NodeId, name: &str) -> Result<Value> {
+    join_on(s, link, Some(main), Some(LibraryMain { from, instance, name: name.to_string() }))
+}
+
+fn join_on(s: &mut Session, typed: &str, layer: Option<NodeId>, library_main: Option<LibraryMain>) -> Result<Value> {
+    const CMD: &str = "collab.join";
     let link = join_target(&s.prefs.publish_server, typed).map_err(|e| bad(CMD, e))?;
     let id = start_join(s, CMD, &link, None, None, None)?;
     if let Some(live) = s.live.sessions.get_mut(&id) {
         live.open_on = layer;
+        live.library_main = library_main;
     }
     Ok(s.live.get(id).map_or(Value::Null, |l| s.summary(l)))
 }

@@ -697,7 +697,10 @@ pub fn select_and_page(s: &mut Session, ids: Vec<NodeId>) -> Result<()> {
         if !doc.pages.contains(&pg) {
             return Err(EngineError::Disabled("select".into(), format!("{first} isn't on a page (it is a library component)")));
         }
-        s.ds_mut()?.page = pg;
+        let ds = s.ds_mut()?;
+        ds.page = pg;
+        // Leaving the page ends focus view (`dev.focus` keeps its entry view across its own steps).
+        ds.end_stale_focus();
     }
     s.set_selection(ids);
     Ok(())

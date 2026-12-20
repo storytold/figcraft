@@ -519,9 +519,19 @@ pub(crate) fn export_layers(app: &mut FigApp, ids: &[NodeId], assets: bool) {
 
 /// Run `file.exportLayers` with `params` into a folder the user picks. No folders in the browser,
 /// and it lets a page start one download at a time: the files arrive together as one zip (#969).
-pub(crate) fn export_files(app: &mut FigApp, mut params: Value) {
+pub(crate) fn export_files(app: &mut FigApp, params: Value) {
+    export_files_if(app, params, |_, _| true);
+}
+
+/// [`export_files`], written only when `still` holds just before writing (after the folder is
+/// picked): what was confirmed may have changed while the picker was open. `still` may bring the
+/// parameters up to date with the file as it is then.
+pub(crate) fn export_files_if(app: &mut FigApp, mut params: Value, still: impl FnOnce(&mut FigApp, &mut Value) -> bool + 'static) {
     let layout = params.get("layout").is_some();
     if app.services.downloads() {
+        if !still(app, &mut params) {
+            return;
+        }
         let name = format!("{}.zip", app.session.doc().map_or("Export", |d| d.name.as_str()));
         params["zip"] = json!(true);
         if let Some(r) = app.run("file.exportLayers", params)
@@ -532,6 +542,9 @@ pub(crate) fn export_files(app: &mut FigApp, mut params: Value) {
         return;
     }
     app.pick_folder(tr("Export"), move |app, dir| {
+        if !still(app, &mut params) {
+            return;
+        }
         params["dir"] = json!(dir.to_string_lossy());
         if let Some(r) = app.run("file.exportLayers", params) {
             exported_toast(app, &r, layout);
@@ -556,10 +569,19 @@ fn exported_toast(app: &mut FigApp, r: &Value, layout: bool) {
 
 /// Export `ids` together as one file with `setting`, through a save dialog suggesting `file`.
 pub(crate) fn save_one(app: &mut FigApp, ids: &[NodeId], setting: &ExportSetting, file: &str) {
+    save_one_if(app, ids, setting, file, |_| true);
+}
+
+/// [`save_one`], written only when `still` holds just before writing (after the file is picked):
+/// what was confirmed may have changed while the save dialog was open.
+pub(crate) fn save_one_if(app: &mut FigApp, ids: &[NodeId], setting: &ExportSetting, file: &str, still: impl FnOnce(&mut FigApp) -> bool + 'static) {
     let ext = setting.format.ext();
     let mut params = setting_params(setting);
     params["ids"] = json!(ids);
     if app.services.downloads() {
+        if !still(app) {
+            return;
+        }
         if let Some(r) = app.run("file.export", params)
             && app.download(file, &r)
         {
@@ -568,6 +590,9 @@ pub(crate) fn save_one(app: &mut FigApp, ids: &[NodeId], setting: &ExportSetting
         return;
     }
     app.pick_save(tr("Export"), file, &[ext], move |app, p| {
+        if !still(app) {
+            return;
+        }
         params["path"] = json!(p.to_string_lossy());
         if let Some(r) = app.run("file.export", params) {
             let name = p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();

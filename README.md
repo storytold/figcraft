@@ -188,7 +188,7 @@ exposes to agents, and exported at 2x by FigCraft's own renderer. The source fil
     </td>
     <td width="50%" valign="top">
       <h3>Components that scale</h3>
-      Main components, instances with overrides that survive edits, component sets with variants, properties, swap instance, detach, reset overrides and go to main component, and an Assets panel with live thumbnails, search and drag-to-canvas into frames and auto layout. Local styles and variables (colour, number, string, boolean) with modes, aliases and scopes, edited in a Variables table and bound to fills, strokes, effects, layout grids and instance properties. Fills, strokes, effects and layout grids reorder by dragging their rows.
+      Main components, instances with overrides that survive edits, component sets with variants, properties, swap instance, detach, reset overrides and go to main component, and an Assets panel with live thumbnails, search and drag-to-canvas into frames and auto layout. Use the button beside Assets search to switch between the thumbnail grid and a list showing full component names. Local styles and variables (colour, number, string, boolean) with modes, aliases and scopes, edited in a Variables table and bound to fills, strokes, effects, layout grids and instance properties. Fills, strokes, effects and layout grids reorder by dragging their rows.
     </td>
   </tr>
   <tr>
@@ -273,6 +273,8 @@ git clone https://github.com/storytold/craft-fonts ../craft-fonts
 If you clone it after a first build, run `cargo clean -p figcraft-text` once so the next build embeds the fonts.
 
 **Start from a template.** The home screen's Templates tab has nine starter files (a mobile app, a landing page, a dashboard, a design system starter, a wireframe kit, social post sizes, presentation slides, an icon set starter with 54 line icons and a watch face starter), also under File ▸ New from template…. They are built in code from original, synthetic content, so scripts and agents can open them too: `file.newFromTemplate {template}` ([`docs/mcp.md`](docs/mcp.md#starter-templates)).
+
+**Choose a file's cover.** Select a frame, or on a board a section, and choose Object ▸ Set as thumbnail. The next save shows only that layer in the file's thumbnail and on its Home card. Delete the layer and save again to go back to the overview of the first page (`object.setThumbnail {id}`).
 
 For the web build, install [trunk](https://trunkrs.dev/) and run `cargo xtask wasm`.
 

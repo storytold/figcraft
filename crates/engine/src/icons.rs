@@ -2,8 +2,8 @@
 //! placed as vector layers at any size, in any colour and in any of the set's variants. Desktop
 //! only.
 //!
-//! Each library is one pinned npm package archive. Its size and sha256 are checked before its SVGs
-//! are unpacked into `<icons folder>/<library>/<variant>/<name>.svg`, with the library's licence
+//! Each library is one pinned npm package archive. Its size and sha256 are checked before its icons
+//! are saved as `<icons folder>/<library>/<variant>/<name>.svg`, with the library's licence
 //! beside them. As with fonts, nothing is downloaded until the user allows it in the app's own
 //! window ([`allow_downloads`], which is not a command). After that, agents can download too.
 // shortcut: FigCraft's own folder and list. A suite-wide icon store belongs in craft-libs once a
@@ -27,6 +27,12 @@ use crate::{EngineError, Result, Session, bad, spec};
 #[path = "icons_sketch.rs"]
 pub mod sketch;
 
+#[path = "icons_hugeicons.rs"]
+mod hugeicons;
+
+/// Read a single icon's vector data as SVG when the package doesn't ship standalone SVGs.
+type ToSvg = fn(&[u8]) -> Option<String>;
+
 /// An icon set: where its archive comes from and how its files map to variants and names.
 pub struct Library {
     /// The id commands name it by.
@@ -40,12 +46,13 @@ pub struct Library {
     sha256: &'static str,
     /// An archive path → `<variant>/<name>.svg`, or None for a file that isn't an icon.
     place: fn(&str) -> Option<String>,
+    to_svg: Option<ToSvg>,
 }
 
 const PHOSPHOR_WEIGHTS: [&str; 6] = ["regular", "thin", "light", "bold", "fill", "duotone"];
 
 /// The libraries the Icons tab offers.
-pub const LIBRARIES: [Library; 2] = [
+pub const LIBRARIES: [Library; 3] = [
     Library {
         id: "phosphor",
         name: "Phosphor Icons",
@@ -55,6 +62,7 @@ pub const LIBRARIES: [Library; 2] = [
         size: 1_443_064,
         sha256: "313332be6190b724da24107addd781799b48bf76b13963f24501112ffe1baadd",
         place: place_phosphor,
+        to_svg: None,
     },
     Library {
         id: "bootstrap",
@@ -65,6 +73,18 @@ pub const LIBRARIES: [Library; 2] = [
         size: 883_452,
         sha256: "7b5960145e1ab14a49a117f96a9e5a54a94fdf07f21e302d9e4f88d73dd19f9c",
         place: place_bootstrap,
+        to_svg: None,
+    },
+    Library {
+        id: "hugeicons",
+        name: "Hugeicons Free",
+        licence: "MIT",
+        variants: &["regular"],
+        url: "https://registry.npmjs.org/@hugeicons/core-free-icons/-/core-free-icons-4.5.0.tgz",
+        size: 13_566_589,
+        sha256: "bf8d9738c585555670542a97794dbc437451fe7521c658e24c774765df16b942",
+        place: hugeicons::place,
+        to_svg: Some(hugeicons::svg),
     },
 ];
 
@@ -217,25 +237,32 @@ fn unpack_into(lib: &Library, tgz: &[u8], into: &Path) -> std::result::Result<us
     let part = into.join(format!("{}.part", lib.id));
     let _ = fa::remove_dir_all(&part);
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(tgz));
-    let (mut icons, mut total) = (0, 0u64);
+    let (mut icons, mut total, mut licence) = (0, 0u64, false);
     for entry in archive.entries().map_err(|e| fail(&e))? {
         let mut entry = entry.map_err(|e| fail(&e))?;
         let path = entry.path().map_err(|e| fail(&e))?.to_string_lossy().into_owned();
-        let to = if path == "package/LICENSE" { Some("LICENSE".to_string()) } else { (lib.place)(&path) };
+        let to = if matches!(path.as_str(), "package/LICENSE" | "package/LICENSE.md") { Some("LICENSE".to_string()) } else { (lib.place)(&path) };
         let Some(to) = to.filter(|_| entry.size() <= MAX_SVG) else { continue };
-        total += entry.size();
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).map_err(|e| fail(&e))?;
+        if to == "LICENSE" {
+            licence = !bytes.iter().all(u8::is_ascii_whitespace);
+        } else if let Some(convert) = lib.to_svg {
+            let svg = convert(&bytes).filter(|s| s.len() as u64 <= MAX_SVG).ok_or_else(|| fail(&format_args!("invalid icon in {path}")))?;
+            bytes = svg.into_bytes();
+        }
+        total += entry.size().max(bytes.len() as u64);
         if total > MAX_UNPACKED {
             return Err(format!("{} unpacks to more than {} MB", lib.name, MAX_UNPACKED / 1024 / 1024));
         }
-        let mut bytes = Vec::new();
-        entry.read_to_end(&mut bytes).map_err(|e| fail(&e))?;
         let file = part.join(&to);
         file.parent().map_or(Ok(()), fa::create_dir_all).and_then(|()| fa::write(&file, &bytes)).map_err(|e| fail(&e))?;
         icons += usize::from(to != "LICENSE");
     }
-    if icons == 0 {
+    if icons == 0 || !licence {
         let _ = fa::remove_dir_all(&part);
-        return Err(format!("{}'s archive has no icons", lib.name));
+        let missing = if icons == 0 { "icons" } else { "licence" };
+        return Err(format!("{}'s archive has no {missing}", lib.name));
     }
     let dest = into.join(lib.id);
     if fa::exists(&dest) {
@@ -384,14 +411,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "icons.libraries",
             "Icon libraries",
-            "{}  the icon libraries (Phosphor Icons, Bootstrap Icons), whether each is downloaded, and whether downloading them is turned on → {allowed, libraries: [{id, name, licence, variants, installed, state?: downloading|failed, done?, total?, error?}]}",
+            "{}  the icon libraries (Phosphor Icons, Bootstrap Icons, Hugeicons Free), whether each is downloaded, and whether downloading them is turned on → {allowed, libraries: [{id, name, licence, variants, installed, state?: downloading|failed, done?, total?, error?}]}",
             false,
             |_, _| Ok(json!({"allowed": downloads_allowed(), "libraries": LIBRARIES.iter().map(state_json).collect::<Vec<_>>()}))
         ),
         spec!(
             "icons.download",
             "Download icon library",
-            "{library}  downloads an icon library (a pinned, checksum-verified npm archive) on a thread of its own and unpacks its SVGs into FigCraft's icons folder; refused while the user has downloading icons turned off (only the user turns it on, with Download in the Icons tab). Call again or call icons.libraries to see its progress → {id, name, installed, state?: downloading|failed, done?, total?, error?}",
+            "{library}  downloads an icon library (a pinned, checksum-verified npm archive) on a thread of its own and saves its icons as SVGs in FigCraft's icons folder; refused while the user has downloading icons turned off (only the user turns it on, with Download in the Icons tab). Call again or call icons.libraries to see its progress → {id, name, installed, state?: downloading|failed, done?, total?, error?}",
             false,
             download
         ),
@@ -405,7 +432,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "icons.insert",
             "Insert icon",
-            "{library, name, variant? (Phosphor: regular|thin|light|bold|fill|duotone; Bootstrap: regular|fill), size? (px, 1–4096, default 24), color? (hex or CSS name, default black), x?, y? (its centre; default: the middle of the view)}  places a downloaded icon as a frame of vector layers on the current page and selects it → {id}",
+            "{library, name, variant? (Phosphor: regular|thin|light|bold|fill|duotone; Bootstrap: regular|fill; Hugeicons Free: regular), size? (px, 1–4096, default 24), color? (hex or CSS name, default black), x?, y? (its centre; default: the middle of the view)}  places a downloaded icon as a frame of vector layers on the current page and selects it → {id}",
             true,
             insert
         ),

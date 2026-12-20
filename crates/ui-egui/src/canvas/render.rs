@@ -41,9 +41,19 @@ pub(crate) fn shows(c: &CanvasState, done: &Done, shown: Option<(u64, NodeId)>) 
     if done.coarse && refined && done.seq <= seq {
         return false;
     }
-    let refined_here =
-        refined && view.zip(c.want_view.as_ref()).is_some_and(|(have, want)| have.scale.to_bits() == want.scale.to_bits() && covers(have, want));
-    !(done.coarse && refined_here)
+    if let Some((have, want)) = view.zip(c.want_view.as_ref())
+        && covers(have, want)
+    {
+        // Zooming back out can overtake a close-up. Keep the whole view on screen
+        // until a render arrives that won't leave holes around its edges.
+        if !covers(&done.view, want) {
+            return false;
+        }
+        if done.coarse && refined && have.scale.to_bits() == want.scale.to_bits() {
+            return false;
+        }
+    }
+    true
 }
 
 /// Whether `outer` shows all of the page that `inner` does.

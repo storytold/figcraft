@@ -40,6 +40,19 @@ pub struct Gate {
     pub edited: Arc<AtomicBool>,
     /// The skills `load_skill` answers from (a tool this endpoint adds to FigCraft's own).
     pub skills: crate::skills::SkillBook,
+    /// Developer Mode (shared with the panel): only the read-only tools are listed and run
+    /// ([`crate::readonly`]).
+    pub read_only: Arc<AtomicBool>,
+    /// The running turn started in Developer Mode: it stays read-only to its end, whatever the
+    /// window does meanwhile.
+    pub turn_read_only: Arc<AtomicBool>,
+}
+
+impl Gate {
+    /// Developer Mode holds for this call: the turn started in it, or the window is in it now.
+    fn reading_only(&self) -> bool {
+        self.turn_read_only.load(Ordering::Relaxed) || self.read_only.load(Ordering::Relaxed)
+    }
 }
 
 /// A running endpoint; dropping it stops the listener.
@@ -115,6 +128,9 @@ fn handle_gated(server: &mut figcraft_mcp::Server, own: &mut Remote, gate: &Gate
             if let Some(tools) = answer.pointer_mut("/result/tools").and_then(Value::as_array_mut) {
                 tools.push(crate::skills::tool_definition());
                 tools.push(crate::brief::tool_definition());
+                if gate.reading_only() {
+                    *tools = crate::readonly::tool_definitions(tools);
+                }
             }
             return Some(answer);
         }
@@ -132,6 +148,39 @@ fn handle_gated(server: &mut figcraft_mcp::Server, own: &mut Remote, gate: &Gate
     if gate.cancel.load(Ordering::Relaxed) {
         (gate.sink)(ChatEvent::ToolEnd { id: call_id, name: name.clone(), ok: false, title: name, text: "Stopped by the user".into() });
         return refuse("Not run: the user stopped the agent".into());
+    }
+    if gate.reading_only()
+        && let Some(reason) = crate::readonly::refusal(&name, &args)
+    {
+        (gate.sink)(ChatEvent::ToolEnd {
+            id: call_id,
+            name: name.clone(),
+            ok: false,
+            title: crate::session::tool_title(&name, &args),
+            text: crate::session::summarize(&reason),
+        });
+        return refuse(format!("Not run: {reason}"));
+    }
+    if name == crate::readonly::READ_TOOL || name == crate::readonly::OFFER_TOOL {
+        let (result, offer) = if name == crate::readonly::OFFER_TOOL {
+            crate::readonly::offer(own, &args)
+        } else {
+            (crate::readonly::read(own, &args), Default::default())
+        };
+        (gate.sink)(ChatEvent::ToolEnd {
+            id: call_id,
+            name: name.clone(),
+            ok: !result.is_error,
+            title: crate::session::tool_title(&name, &args),
+            text: crate::session::summarize(result.first_text()),
+        });
+        if !offer.assets.is_empty() {
+            (gate.sink)(ChatEvent::ExportOffer(offer));
+        }
+        if let Some((language, code)) = crate::readonly::shown_code(&name, &args, &result) {
+            (gate.sink)(ChatEvent::Code { language, code });
+        }
+        return Some(json!({"jsonrpc": "2.0", "id": id, "result": result.to_value()}));
     }
     if name == crate::brief::TOOL_NAME {
         let (text, ok) = crate::brief::call(own, &args);
@@ -476,6 +525,47 @@ mod tests {
         let raw = format!("POST /mcp HTTP/1.1\r\nX-Long: {}", "a".repeat(MAX_HEADERS * 2));
         let mut reader = BufReader::new(raw.as_bytes());
         assert_eq!(read_request(&mut reader).err(), Some(431));
+    }
+
+    fn gate(live: bool, turn: bool) -> Gate {
+        Gate {
+            permission: Arc::new(AtomicU8::new(1)),
+            sink: Arc::new(|_| {}),
+            cancel: Arc::new(AtomicBool::new(false)),
+            edited: Arc::new(AtomicBool::new(false)),
+            skills: Arc::new(std::sync::RwLock::new(Vec::new())),
+            read_only: Arc::new(AtomicBool::new(live)),
+            turn_read_only: Arc::new(AtomicBool::new(turn)),
+        }
+    }
+
+    #[test]
+    fn a_command_line_turn_reads_only_when_it_started_in_developer_mode_or_the_window_is_in_it() {
+        let (bridge, remote) = crate::bridge::pair("Test", Arc::new(|| {}));
+        drop(bridge);
+        let mut own = remote.clone();
+        let mut server = figcraft_mcp::Server::new(Box::new(remote));
+        let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+        let create = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "create_node", "arguments": {"type": "frame"}}});
+        let names = |answer: Option<Value>| -> Vec<String> {
+            answer
+                .and_then(|a| a.pointer("/result/tools").and_then(Value::as_array).cloned())
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        };
+        // Started in Developer Mode and the window left it since; or entered it during the turn.
+        for (live, turn) in [(false, true), (true, false)] {
+            let g = gate(live, turn);
+            let tools = names(handle_gated(&mut server, &mut own, &g, list.clone()));
+            assert!(tools.iter().any(|t| t == crate::readonly::READ_TOOL) && !tools.iter().any(|t| t == "create_node"), "{live} {turn}: {tools:?}");
+            let answer = handle_gated(&mut server, &mut own, &g, create.clone()).unwrap_or_default();
+            assert_eq!(answer.pointer("/result/isError"), Some(&json!(true)), "{answer}");
+            assert!(answer.to_string().contains("Developer Mode only inspects"), "{answer}");
+        }
+        let tools = names(handle_gated(&mut server, &mut own, &gate(false, false), list));
+        assert!(tools.iter().any(|t| t == "create_node"), "outside it every tool is listed: {tools:?}");
     }
 
     #[test]

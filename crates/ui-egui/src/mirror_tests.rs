@@ -487,10 +487,10 @@ fn the_assets_panel_mirrors_from_its_right_end() {
     let mut english = assets_ui(false);
     let ltr = assets_layout(&mut english);
     // English, from the panel's left edge (its 1 pt border first), as before: the search field
-    // with its magnifier and hint, the design-system map and Libraries buttons after it, the
-    // folder's chevron and name, the first tile and its name, the style's swatch and name.
+    // with its magnifier and hint, the grid/list, design-system map and Libraries buttons after
+    // it, the folder's chevron and name, the first tile and its name, the style's swatch and name.
     let english_layout = AssetsLayout {
-        search_field: (13.0, 166.0),
+        search_field: (13.0, 138.0),
         search_text: 37.0,
         libraries_button: 212.0,
         map_button: 184.0,

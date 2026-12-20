@@ -333,7 +333,9 @@ impl FigApp {
         if let Some(Some(i)) = index {
             self.session.active = i;
         }
+        self.dialog_front = before;
         done(self, picked);
+        self.dialog_front = None;
         if doc.is_some()
             && self.session.ds().ok().map(|d| d.uid) == doc
             && let Some(i) = before.and_then(|u| self.session.docs.iter().position(|d| d.uid == u))

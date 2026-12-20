@@ -4,8 +4,8 @@ use figcraft_collab::merge::{self, Side};
 
 use super::types::{Event, MAX_PEERS, PageInfo, Role, SessionId, SessionInfo, Status};
 use super::{
-    Access, Arc, Client, ClientMsg, DocState, Document, EngineError, Live, NodeId, PUBLISHING, Peer, Presence, Result, Resume, ServerMsg, Session,
-    Signal, ToolId, display_name, editing_hint, editing_of, limited_by, sanitize, tool_left,
+    Access, Arc, Client, ClientMsg, DocState, Document, EngineError, LibraryMain, Live, NodeId, PUBLISHING, Peer, Presence, Result, Resume,
+    ServerMsg, Session, Signal, ToolId, display_name, editing_hint, editing_of, limited_by, sanitize, tool_left,
 };
 
 /// What a live session's document holding components that contain each other's instances shows
@@ -607,9 +607,30 @@ impl Session {
         live.deferred.clear();
         live.stranded = None;
         let open_on = live.open_on.take();
+        let library_main = live.library_main.take();
         self.live.send(id, merged);
         if let Some(layer) = open_on.filter(|_| self.tab() == Some(uid)) {
             self.live_open_on(layer);
+            if let Some(back) = library_main {
+                self.live_library_main_opened(layer, back);
+            }
+        }
+    }
+
+    /// A team library's file that Go to main component joined is open on `main`: with the main
+    /// selected there, Return to instance goes back; a main the file no longer has is said so.
+    fn live_library_main_opened(&mut self, main: NodeId, back: LibraryMain) {
+        let found = self.ds().is_ok_and(|ds| {
+            ds.selection == [main]
+                && ds
+                    .doc
+                    .node(main)
+                    .is_some_and(|n| matches!(n.kind, figcraft_doc::NodeKind::Component { .. } | figcraft_doc::NodeKind::ComponentSet { .. }))
+        });
+        if found {
+            self.set_return_point(back.from, back.instance);
+        } else {
+            self.message = Some(format!("{}: the main component isn't in this file any more", back.name));
         }
     }
 

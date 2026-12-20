@@ -107,8 +107,9 @@ enum ExportChoice {
     Jam,
     /// A board's selected stickies or table as CSV.
     Csv,
-    /// The page's Motion timeline in a format (`motion.export {format}`): json, or webm, a video.
-    Motion(&'static str),
+    /// The page's Motion timeline in a format (`motion.export {format}`): json, or webm, a video;
+    /// a video of one top-level frame when it names one.
+    Motion(&'static str, Option<figcraft_doc::NodeId>),
 }
 
 /// The app project layouts the Export dialog offers: `layout`, its row and the files it writes.
@@ -131,6 +132,11 @@ pub(super) fn export_dialog(app: &mut FigApp, ctx: &Context) {
     let (doc, page) = (ds.doc.clone(), ds.page);
     let board = figcraft_engine::board::is_board(&doc);
     let animated = !figcraft_doc::anim::motion::animated_nodes(&doc, page).is_empty();
+    // The one selected layer, when it is a top-level frame whose animation plays: a video of it alone.
+    let animated_frame = match sel[..] {
+        [f] if cfg!(not(target_arch = "wasm32")) && figcraft_engine::cmd::animation::gif_frames(&doc, page).contains(&f) => Some(f),
+        _ => None,
+    };
     let ids = if sel.is_empty() { doc.node(page).map(|p| p.children.clone()).unwrap_or_default() } else { sel.clone() };
     // With nothing selected, every layer on the page that has export settings.
     let with_settings = if sel.is_empty() { exportable_layers(&doc, page) } else { sel };
@@ -219,12 +225,24 @@ pub(super) fn export_dialog(app: &mut FigApp, ctx: &Context) {
                 ui.add_space(4.0);
                 let tip = tr("Every animated layer's keyframes, easing and clips, for developers");
                 if row_tip(ui, tr("Motion timeline as JSON"), Some(tip)) {
-                    choice = Some(ExportChoice::Motion("json"));
+                    choice = Some(ExportChoice::Motion("json", None));
                 }
                 // The browser version has no video encoder: no row it would refuse.
                 let tip = tr("Every frame of the timeline at its frame rate, as a WebM video");
                 if cfg!(not(target_arch = "wasm32")) && row_tip(ui, tr("Motion timeline as WebM video"), Some(tip)) {
-                    choice = Some(ExportChoice::Motion("webm"));
+                    choice = Some(ExportChoice::Motion("webm", None));
+                }
+                divider(ui);
+            }
+            if let Some(frame) = animated_frame {
+                caption(ui, tr("The selected frame's animation"));
+                ui.add_space(4.0);
+                let tip = tr("The selected frame alone, at its own size, every frame of the timeline at its frame rate");
+                if row_tip(ui, tr("Selected frame as MP4 video"), Some(tip)) {
+                    choice = Some(ExportChoice::Motion("mp4", Some(frame)));
+                }
+                if row_tip(ui, tr("Selected frame as WebM video"), Some(tip)) {
+                    choice = Some(ExportChoice::Motion("webm", Some(frame)));
                 }
                 divider(ui);
             }
@@ -271,7 +289,7 @@ pub(super) fn export_dialog(app: &mut FigApp, ctx: &Context) {
                 Err(_) => app.toast(tr("Select one table, or stickies, to export as CSV")),
             }
         }
-        Some(ExportChoice::Motion(format)) => crate::menus::export_motion(app, format),
+        Some(ExportChoice::Motion(format, node)) => crate::menus::export_motion(app, format, node),
         None => {}
     }
     if close {
