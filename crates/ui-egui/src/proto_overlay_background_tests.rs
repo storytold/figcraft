@@ -659,6 +659,50 @@ fn control_renames_during_a_held_scrub_undo_independently() {
     assert_eq!(undo_steps(&u), steps);
 }
 
+#[test]
+fn control_batch_switching_tabs_during_a_held_scrub_keeps_renames_separate() {
+    let (mut u, a, _, btn) = setup();
+    let original = u.app.session.ds().unwrap().uid;
+    let first = u.app.session.active;
+    u.app.run("file.new", json!({"name": "Other"})).unwrap();
+    let other = u.app.session.active;
+    u.app.run("doc.switch", json!({"index": first})).unwrap();
+    open_editor(&mut u, btn);
+    let steps = undo_steps(&u);
+    let (_, scrubbed) = start_scrub(&mut u, btn);
+
+    let rename = |name: &str| json!({"command": "node.set", "params": {"ids": [a], "props": {"name": name}}});
+    let batch = json!({"command": "command.batch", "params": {"commands": [rename("First"), {"command": "doc.switch", "params": {"index": other}}]}});
+    crate::control::handle(&mut u.app, &u.ctx, "engine.execute", &batch).unwrap();
+    let mut second = rename("Second");
+    second["document"] = json!(original);
+    crate::control::handle(&mut u.app, &u.ctx, "engine.execute", &second).unwrap();
+    assert_eq!(u.app.session.active, other);
+    u.app.run("doc.switch", json!({"index": first})).unwrap();
+    for (name, alpha) in [("First", scrubbed), ("A", scrubbed), ("A", dim().a)] {
+        assert!(u.app.session.undo().unwrap());
+        assert_eq!(u.app.session.doc().unwrap().node(a).unwrap().name, name);
+        assert_eq!(background(&u, btn).unwrap().a, alpha);
+    }
+    assert_eq!(undo_steps(&u), steps);
+}
+
+#[test]
+fn marking_a_comment_read_during_a_held_scrub_survives_undo() {
+    let (mut u, _, _, btn) = setup();
+    u.app.run("comment.add", json!({"x": 0, "y": 0, "text": "Check opacity", "author": "Sam"})).unwrap();
+    let unread = |u: &Ui| u.app.session.doc().unwrap().comments[0].is_unread("You");
+    assert!(unread(&u));
+    let steps = undo_steps(&u);
+    let (from, _) = start_scrub(&mut u, btn);
+    crate::control::handle(&mut u.app, &u.ctx, "engine.execute", &json!({"command": "comment.markRead"})).unwrap();
+    u.frame(vec![pointer(pos2(from.x + 40.0, from.y), false)]);
+    assert!(u.app.session.undo().unwrap());
+    assert!(!unread(&u));
+    assert_eq!(background(&u, btn).unwrap().a, dim().a);
+    assert_eq!(undo_steps(&u), steps);
+}
+
 /// Delete during a drag of the picker's alpha finishes the drag first: the first undo brings the
 /// interaction back at the dragged opacity, the second restores the opacity it had.
 #[test]

@@ -101,14 +101,32 @@ fn scrub_write(app: &FigApp, slot: &Slot) -> Option<ScrubWrite> {
 /// A control queue can drain several edits between frames. Split at the first document change
 /// so subsequent requests run with normal command history until the drag resumes.
 pub(crate) fn split_control_scrub(session: &mut Session, ctx: &egui::Context) {
-    let Ok(ds) = session.ds() else { return };
-    if ds.interaction.as_ref().is_some_and(|it| it.label == OVBG_SCRUB)
-        && let Some(scrub) = ctx.data(|d| d.get_temp::<OvbgScrub>(ovbg_scrub_id()))
-        && scrub.document == ds.uid
-        && let Some((_, after)) = scrub.last
-    {
-        split_changed_scrub(session, after);
+    let Some(mut scrub) = ctx.data(|d| d.get_temp::<OvbgScrub>(ovbg_scrub_id())) else { return };
+    let Some((_, after)) = &mut scrub.last else { return };
+    let Some(index) = session.docs.iter().position(|ds| ds.uid == scrub.document) else { return };
+    let ds = &mut session.docs[index];
+    let Some(it) = ds.interaction.as_mut().filter(|it| it.label == OVBG_SCRUB) else { return };
+    if std::sync::Arc::ptr_eq(&ds.doc, after) {
+        return;
     }
+    // Read receipts have no undo step. If only receipts changed, carry them into both
+    // snapshots so the next scrub update and the eventual undo retain them.
+    if ds.doc.comments.len() == after.comments.len() && ds.doc.comments.iter().zip(&after.comments).any(|(a, b)| a.read_by != b.read_by) {
+        let mut with_receipts = (**after).clone();
+        for (saved, current) in with_receipts.comments.iter_mut().zip(&ds.doc.comments) {
+            saved.read_by.clone_from(&current.read_by);
+        }
+        if with_receipts == *ds.doc {
+            std::sync::Arc::make_mut(&mut it.doc).comments.clone_from(&ds.doc.comments);
+            *after = ds.doc.clone();
+            ctx.data_mut(|d| d.insert_temp(ovbg_scrub_id(), scrub));
+            return;
+        }
+    }
+    // A batch may have switched tabs after editing the scrubbed file.
+    let active = std::mem::replace(&mut session.active, index);
+    split_changed_scrub(session, after.clone());
+    session.active = active;
 }
 
 fn split_changed_scrub(session: &mut Session, after: std::sync::Arc<Document>) {
