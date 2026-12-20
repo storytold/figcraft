@@ -250,6 +250,8 @@ fn deleting_styles_keeps_an_instance_showing_its_own_modes() {
     run(&mut s, "style.bind", json!({"style": accent, "field": "fill", "variable": "accent"}));
     let shape = rect(&mut s, 0.0);
     run(&mut s, "style.apply", json!({"ids": [shape], "style": surface}));
+    let accent_shape = rect(&mut s, 80.0);
+    run(&mut s, "style.apply", json!({"ids": [accent_shape], "style": accent}));
     let vector = id(run(&mut s, "vector.create", json!({"path": "M0 60h30v30z M40 60h30v30z"})));
     {
         let n = s.doc_mut().unwrap().get_mut(vector).unwrap();
@@ -261,7 +263,7 @@ fn deleting_styles_keeps_an_instance_showing_its_own_modes() {
             .map(|(face, style)| Region { fill_style: Some(style.clone()), fills: Some(vec![Paint::solid(Color::WHITE)]), ..face.region() })
             .collect();
     }
-    let main = id(run(&mut s, "component.create", json!({"ids": [shape, vector]})));
+    let main = id(run(&mut s, "component.create", json!({"ids": [shape, vector, accent_shape]})));
     // The instance goes into a frame already in the dark mode: no mode switch edits it.
     let dark = id(run(&mut s, "node.create", json!({"type": "frame", "x": 300, "y": 0, "width": 200, "height": 200})));
     run(&mut s, "variable.setMode", json!({"ids": [dark], "collection": "Tokens", "mode": "Dark"}));
@@ -287,13 +289,15 @@ fn deleting_styles_keeps_an_instance_showing_its_own_modes() {
     assert_eq!(surviving.fill_style.as_ref(), Some(&accent));
     assert_ne!(surviving.fills, regions(&s, vector)[1].fills);
     run(&mut s, "style.delete", json!({"styles": [surface, other]}));
+    let inst_accent = copy_of(&s, accent_shape);
+    assert_eq!(hex(&s, inst_accent), ["FF00FF"]);
+    assert_eq!(link(&s, inst_accent, "paint").as_ref(), Some(&accent));
     assert_eq!(regions(&s, inst_vector)[1], surviving, "the surviving link still shows its Dark paint");
     assert_eq!(s.doc().unwrap().styles.len(), 1);
     assert_eq!(shown(&s), before, "every layer and region looks the same");
     assert!([shape, inst_shape, other_layer].iter().all(|n| link(&s, *n, "paint").is_none()), "the layers lost their links");
     assert!([vector, inst_vector].iter().all(|n| regions(&s, *n)[0].fill_style.is_none()), "the regions lost theirs");
     unfill_first_face_keeps_the_other(&mut s, vector, inst_vector, &surviving);
-    s.undo().unwrap();
     s.undo().unwrap();
     assert_eq!(s.doc().unwrap().styles.len(), 3);
     assert_eq!(shown(&s), before, "undo restores the links in each layer's mode");
@@ -315,6 +319,10 @@ fn deleting_styles_keeps_an_instance_showing_its_own_modes() {
 /// and leaves the instance's other face with its own paint and link.
 fn unfill_first_face_keeps_the_other(s: &mut Session, vector: NodeId, inst_vector: NodeId, surviving: &Region) {
     run(s, "vector.edit.begin", json!({"id": vector}));
+    let segment = regions(s, vector)[0].loops[0][0];
+    run(s, "vector.edit.addVertex", json!({"segment": segment}));
+    assert_eq!(region_hex(s, inst_vector), "000000", "splitting an edge keeps the detached face's Dark paint");
+    assert!(regions(s, inst_vector)[0].fill_style.is_none());
     let result = run(s, "vector.edit.paint", json!({"x": 20, "y": 65}));
     assert_eq!(result["filled"], false);
     let [remaining] = regions(s, inst_vector) else { panic!("one face should remain") };
@@ -322,6 +330,8 @@ fn unfill_first_face_keeps_the_other(s: &mut Session, vector: NodeId, inst_vecto
     assert_eq!(remaining.fill_style, surviving.fill_style);
     assert_eq!(remaining.fills, surviving.fills, "unfilling the detached face keeps the other face's paint");
     assert!(!node(s, inst_vector).overrides.iter().any(|g| g.starts_with(crate::components::REGION_FILL)));
+    s.undo().unwrap(); // Unfill.
+    s.undo().unwrap(); // Split.
 }
 
 fn regions(s: &Session, id: NodeId) -> &[Region] {

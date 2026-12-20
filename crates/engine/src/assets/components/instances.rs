@@ -183,11 +183,15 @@ fn copy_region_fill(from: &Node, to: &mut Node, index: &str) -> Option<usize> {
     let (NodeKind::Vector { network: old }, NodeKind::Vector { network: new }) = (&from.kind, &mut to.kind) else { return None };
     let index = index.parse::<usize>().ok()?;
     let source = old.regions.get(index)?;
-    let target = if new.regions.get(index).is_some_and(|r| r.loops == source.loops) {
-        index
-    } else {
-        new.regions.iter().position(|r| r.loops == source.loops)?
+    // Splitting an edge keeps its index on one half and inserts the appended segment
+    // beside it in each loop (on either side, depending on traversal direction).
+    let same_face = |r: &figcraft_doc::Region| {
+        r.loops == source.loops
+            || (new.segments.len() > old.segments.len()
+                && r.loops.len() == source.loops.len()
+                && r.loops.iter().zip(&source.loops).all(|(after, before)| after.iter().filter(|&&seg| seg < old.segments.len()).eq(before)))
     };
+    let target = if new.regions.get(index).is_some_and(same_face) { index } else { new.regions.iter().position(same_face)? };
     new.regions[target].take_fills_of(source);
     Some(target)
 }
@@ -461,13 +465,10 @@ pub(super) fn sync_instance_from(doc: &mut Document, inst: NodeId, before: Optio
     }
     let kept = slot_content(doc, inst);
     sync_instance_depth(doc, inst, 0, BTreeMap::new(), before);
-    // Rebuilt vectors inherited paints from the main. Resolve their surviving style links
-    // in the instance's modes while leaving detached regions with their carried paints.
-    for id in doc.subtree(inst) {
-        if doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Vector { .. })) {
-            crate::cmd::styles::follow_region_styles(doc, id, None);
-        }
-    }
+    // Rebuilt layers inherited cached values from the main. Resolve surviving bound styles
+    // in their new context before comparing the rebuilt layers to the instance snapshot.
+    let rebuilt = doc.subtree(inst).into_iter().collect();
+    crate::style_vars::refresh(doc, None, Some(&rebuilt));
     restore_slot_content(doc, kept);
     if rescale {
         if let Err(e) = crate::cmd::arrange::scale_node(doc, inst, factor) {
