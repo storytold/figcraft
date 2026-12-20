@@ -204,6 +204,16 @@ fn edited_mixed_opacity() -> (Ui, NodeId) {
 }
 
 #[test]
+fn caret_run_opacity_drag_continues_past_the_neighbors_opacity() {
+    let (mut u, t) = edited_mixed_opacity();
+    figcraft_engine::textedit::set_caret(&mut u.app.session, 2, false).unwrap();
+    let seen = scrub_opacity(&mut u, t, 3, 100.0);
+    assert!(seen.contains(&0.6), "{seen:?}");
+    assert_eq!(paint_at(&u, t, 4).opacity, 0.75);
+    assert_eq!(paint_at(&u, t, 5).opacity, 0.6);
+}
+
+#[test]
 fn a_mixed_opacity_steps_and_scrubs_each_part_from_its_own_value() {
     let (mut u, t) = edited_mixed_opacity();
     let opacities = |u: &Ui| (paint_at(u, t, 3).opacity, paint_at(u, t, 6).opacity);

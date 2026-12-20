@@ -401,7 +401,7 @@ fn shared_opacity(parts: &[(usize, usize, Vec<Paint>)]) -> Option<f64> {
 /// Commit the range's typed opacity on a press elsewhere, once a frame before any panel draws: a
 /// click on another layer, page, file or tab removes the row before its editor sees focus loss.
 pub(crate) fn commit_range_opacity(app: &mut FigApp, ui: &mut Ui) {
-    let Some(range @ (id, start, end)) = figcraft_engine::textedit::styling_range(&app.session).filter(|(_, a, b)| a < b) else { return };
+    let Some(range @ (id, start, end)) = crate::typography::formatting_range(app, ui).filter(|(_, a, b)| a < b) else { return };
     let value = || shared_opacity(&range_parts(app.session.doc().ok()?, id, start, end));
     if let Some(edit) = widgets::commit_number_draft(ui, range_opacity_id(app, range), value, "%") {
         set_range_opacity(app, ui.ctx(), range, edit);
@@ -540,7 +540,7 @@ fn finish_range_opacity(app: &mut FigApp, (id, start, end): (NodeId, usize, usiz
 /// then shows its colour at the playhead and carries a keyframe diamond. `None` in the Design panel.
 pub(crate) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], fills: bool, keyframe: Option<NodeId>) {
     if fills
-        && let Some((id, a, b)) = figcraft_engine::textedit::styling_range(&app.session)
+        && let Some((id, a, b)) = crate::typography::formatting_range(app, ui)
         && a < b
         && sel.contains(&id)
     {

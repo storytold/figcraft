@@ -555,7 +555,8 @@ whatever FigCraft's settings say, as above.
   when given (`text.style {id, start, end, …}` does the same). Styled ranges come back as
   `styledRuns`. Variable fonts: `fontVariations` (alias `variationSettings`) sets axis values in
   user units, e.g. `{"wght": 550, "wdth": 85}` (`null` = back to what the style name implies);
-  `text.setVariations {variations, replace?}` merges instead. `text.fonts {family, style?, axes: true}`
+  `text.setVariations {variations, replace?}` merges axis values. During text editing it targets the selected
+  characters or the style run at the caret. `text.fonts {family, style?, axes: true}`
   lists a font's axes and named instances (named instances are also valid `fontStyle` values).
   `text.calculate {ids?}` replaces each text layer whose text is an expression (`12 * 4 + 3`,
   `spacing * 2` with variables read in the layer's modes, `"Total: " + 3 * 5`) with its value, one

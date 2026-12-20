@@ -140,13 +140,45 @@ pub(crate) fn target_styles(doc: &Document, ids: &[NodeId], range: Option<(NodeI
     out
 }
 
+#[derive(Clone, Copy)]
+struct CaretRange {
+    caret: (u64, usize),
+    pass: u64,
+    drag: Option<Id>,
+    bounds: (NodeId, usize, usize),
+}
+
+/// Resolve a caret once for the inspector pass. During a drag the run can merge with
+/// its neighbour, so keep its original bounds through the release frame.
+pub(crate) fn formatting_range(app: &FigApp, ui: &Ui) -> Option<(NodeId, usize, usize)> {
+    use figcraft_engine::textedit;
+    let selected @ (_, a, b) = textedit::selected_range(&app.session)?;
+    if a != b {
+        return Some(selected);
+    }
+    let ctx = ui.ctx();
+    let key = Id::unique(("caret_formatting_range", ctx.viewport_id()));
+    let caret = (app.session.ds().ok()?.text_edit.as_ref()?.editing_session, a);
+    let pass = ctx.cumulative_pass_nr();
+    let drag = ctx.dragged_id().or_else(|| ctx.drag_stopped_id());
+    if let Some(held) = ctx.data(|d| d.get_temp::<CaretRange>(key))
+        && caret == held.caret
+        && (pass == held.pass || (drag.is_some() && drag == held.drag && ctx.drag_started_id().is_none()))
+    {
+        return Some(held.bounds);
+    }
+    let bounds = textedit::styling_range(&app.session)?;
+    ctx.data_mut(|d| d.insert_temp(key, CaretRange { caret, pass, drag, bounds }));
+    Some(bounds)
+}
+
 pub fn typography(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     let ids: Vec<NodeId> = sel.iter().copied().filter(|i| matches!(doc.node(*i).map(|n| &n.kind), Some(NodeKind::Text(_)))).collect();
     if ids.is_empty() {
         return;
     }
     // While editing a range, character edits apply to it.
-    let range = figcraft_engine::textedit::styling_range(&app.session);
+    let range = formatting_range(app, ui);
     let editing = range.is_some();
     let styles = target_styles(doc, &ids, range);
     let apply_style = |app: &mut FigApp, key: &str, v: Value| commit_text(app, &ids, range, json!({ key: v }));
