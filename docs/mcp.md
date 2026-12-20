@@ -935,7 +935,7 @@ a later step can use `{"$step": 0, "field": "ids/0"}` to target the first match.
 | `get_node {id, depth, fields?, outline?}` | One layer as JSON; takes the same `fields` and `outline` options; `pluginData` (`{key: value}`, values as strings) when the layer or page has layer data written with `set_properties {props: {pluginData}}`. |
 | `design_documents {id?}` | The file's design-language documents: every Markdown document layer on every page, nested ones included, as `{documents: [{id, name, page, markdown}]}` with each source whole, however deeply nested; the guideline documents of enabled libraries follow as `{library, name, markdown}`; `id` reads one of the file's as `{documents: [{id, name, markdown}]}` (an error when it is no document). See [Markdown documents](#markdown-documents). |
 | `design_context {ids?, scope?, depth?, maxNodes?, maxBytes?}` | Everything needed to build a design in one read: see [Design context](#design-context). |
-| `export_assets {ids?, dir?, dryRun?}` | Write the selection's images and vectors into `dir` as files named by their content: see [Asset handoff](#asset-handoff). |
+| `export_assets {ids?, dir?, dryRun?, fallback?}` | Write the selection's images and vectors into `dir` as files named by their content: see [Asset handoff](#asset-handoff). |
 | `compare_design {image, id?, density?, tolerance?}` | Compare a capture of the built page with a frame, on this computer: see [Visual verification](#visual-verification). |
 | `component_mappings {ids?, unmapped?, root?}` | Which code component each design component is: `import`, `name`, `source` (and `sourceFound` under `root`, default the server's folder), a ready `snippet`, `properties` with variants, and `values` that need translating. |
 | `sync_mappings {direction, path?}` | Apply a code repository's `figcraft.connect.json` to the open design (`import`) or write the design's mappings to it (`export`); `path` defaults to that file in the server's folder. |
@@ -997,9 +997,14 @@ files the call writes are confined like any other (see Confining file access).
 - **Vectors** go through the SVG export: `source: "vector"`.
 - **Layers with export settings** go through those settings: `source: "rendered"`, or `vector` for
   SVG. Their images are listed as originals too.
+- **Layers without export settings** can also be rendered whole when explicitly named in `ids`.
+  Pass `"fallback": {"format": "png", "scale": 2}` for a 2× PNG alongside their discovered assets.
+  An empty fallback object defaults to PNG at 1×. Discovered assets and fallback roots share the
+  200-layer limit. With a fallback, explicitly requested layers take priority over their descendants.
 
 Each file is named `<first 16 hex digits of its SHA-256>.<extension>`, so one asset has one file, used
-by every layer in `layers`. Exporting again rewrites nothing unless the file there differs
+by every layer in `layers`. A layer entry includes `warnings` when its exporter omits or approximates
+content, including image fills omitted from XML. Exporting again rewrites nothing unless the file there differs
 (`written`, `reused`). `adjustments` lists what a layer does that isn't in the image's bytes (filters,
 crop, rotation, opacity), which code has to apply. `skipped` says why an asset couldn't be handed over,
 and hidden layers stay out. It reads what `inspect.assets` finds, up to 200 layers per call

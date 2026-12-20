@@ -88,7 +88,7 @@ fn vector_only(doc: &Document, id: NodeId, depth: usize, paths: &mut bool) -> bo
 }
 
 /// Why `n` is an asset, if it is one.
-fn asset_kind(doc: &Document, n: &Node) -> Option<AssetKind> {
+pub(crate) fn asset_kind(doc: &Document, n: &Node) -> Option<AssetKind> {
     let mut paths = false;
     if !n.exports.is_empty() {
         Some(AssetKind::Export)

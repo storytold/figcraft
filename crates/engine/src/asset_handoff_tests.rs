@@ -113,6 +113,10 @@ fn a_vector_is_svg_and_says_so() {
     let a = &assets(&v)[0];
     assert_eq!((a["source"].as_str(), a["format"].as_str()), (Some("vector"), Some("svg")));
     assert!(std::fs::read_to_string(a["path"].as_str().unwrap()).unwrap().contains("<svg"));
+    let listed = export(&mut s, json!({"ids": [id], "fallback": {"format": "svg", "scale": 2}}));
+    assert_eq!(assets(&listed).len(), 1);
+    assert_eq!(assets(&listed)[0]["layers"], a["layers"]);
+    assert_eq!(a["layers"].as_array().unwrap().len(), 1);
 }
 
 #[test]
@@ -150,10 +154,12 @@ fn an_image_the_file_lacks_is_skipped_with_a_reason() {
 
 #[test]
 fn hidden_layers_stay_out() {
-    let mut s = session();
-    let id = place(&mut s, &image_bytes(image::ImageFormat::Png, 9));
+    let (mut s, dir) = (session(), folder("hidden"));
+    let id = frame_with_image(&mut s, 0, &image_bytes(image::ImageFormat::Png, 9));
     s.execute("node.set", &json!({"ids": [id], "props": {"visible": false}})).unwrap();
     assert!(assets(&export(&mut s, json!({"ids": [id]}))).is_empty());
+    assert!(assets(&export(&mut s, json!({"ids": [id], "fallback": {}, "dir": dir}))).is_empty());
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
 }
 
 #[test]
@@ -275,4 +281,123 @@ fn a_rotation_is_reported_as_it_is_drawn() {
     assert_eq!(rotated(&mut s, 1)[0]["changes"]["rotation"], 90);
     assert_eq!(rotated(&mut s, 30_000_001)[0]["changes"]["rotation"], 90, "no overflow");
     assert!(rotated(&mut s, i32::MIN).is_null(), "i32::MIN is whole turns");
+}
+
+/// A 100 × 50 frame holding `bytes`, at `x`.
+fn frame_with_image(s: &mut Session, x: i32, bytes: &[u8]) -> u64 {
+    let frame = s.execute("node.create", &json!({"type": "frame", "x": x, "y": 0, "width": 100, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    s.execute("image.place", &json!({"data": data, "parent": frame, "x": 0, "y": 0, "width": 100, "height": 50})).unwrap();
+    frame
+}
+
+#[test]
+fn a_fallback_renders_requested_layers_without_settings_next_to_their_parts() {
+    let (mut s, dir) = (session(), folder("fallback"));
+    let photo = image_bytes(image::ImageFormat::Jpeg, 9);
+    let plain = frame_with_image(&mut s, 0, &photo);
+    let configured = s.execute("node.create", &json!({"type": "frame", "x": 200, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    s.execute("export.add", &json!({"ids": [configured], "setting": {"size": "1x", "format": "svg"}})).unwrap();
+    let params = json!({"ids": [plain, configured], "dir": dir, "fallback": {"format": "png", "scale": 2}});
+
+    let first = export(&mut s, params.clone());
+    let of = |layer: u64, source: &str| {
+        assets(&first).iter().find(|a| a["source"] == source && a["layers"].as_array().unwrap().iter().any(|l| l["id"] == layer)).cloned()
+    };
+    let composite = of(plain, "rendered").expect("the plain frame rendered");
+    let png = image::open(composite["path"].as_str().unwrap()).unwrap();
+    assert_eq!((png.width(), png.height()), (200, 100), "at the fallback scale");
+    let composite = png.to_rgba8();
+    let jpeg = image::load_from_memory(&photo).unwrap().to_rgb8();
+    for (x, y) in [(2, 2), (13, 5)] {
+        let pixel = composite.get_pixel((2 * x + 1) * 200 / 32, (2 * y + 1) * 100 / 16);
+        let expected = jpeg.get_pixel(x, y);
+        assert_eq!(pixel[3], 255);
+        assert!((0..3).all(|i| pixel[i].abs_diff(expected[i]) < 24), "{pixel:?} at ({x}, {y}), expected {expected:?}");
+    }
+    let original = assets(&first).iter().find(|a| a["source"] == "original").expect("the photo itself");
+    assert_eq!(std::fs::read(original["path"].as_str().unwrap()).unwrap(), photo);
+    assert!(of(configured, "vector").is_some(), "its own setting: {first}");
+    assert!(of(configured, "rendered").is_none(), "no fallback for a layer with settings: {first}");
+    assert_eq!(first["written"], 3, "{first}");
+
+    let second = export(&mut s, params);
+    assert_eq!((second["written"].as_u64(), second["reused"].as_u64()), (Some(0), Some(3)));
+}
+
+#[test]
+fn xml_fallback_lists_the_omitted_photo_on_the_rendered_layer() {
+    let mut s = session();
+    let frame = frame_with_image(&mut s, 0, &image_bytes(image::ImageFormat::Jpeg, 9));
+    let listed = export(&mut s, json!({"ids": [frame], "fallback": {"format": "xml"}}));
+    let xml = assets(&listed).iter().find(|a| a["format"] == "xml").unwrap();
+    let layer = &xml["layers"][0];
+    assert_eq!(layer["id"], frame);
+    assert!(layer["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("image fills were left out")));
+    assert!(assets(&listed).iter().any(|a| a["source"] == "original" && a["format"] == "jpg"));
+}
+
+#[test]
+fn only_named_roots_receive_a_fallback_render() {
+    let mut s = session();
+    let frame = frame_with_image(&mut s, 0, &image_bytes(image::ImageFormat::Jpeg, 17));
+    s.execute("select.set", &json!({"ids": [frame]})).unwrap();
+    for params in [json!({"fallback": {}}), json!({"ids": null, "fallback": {}})] {
+        let listed = export(&mut s, params);
+        assert_eq!(assets(&listed).len(), 1);
+        assert_eq!(assets(&listed)[0]["source"], "original");
+    }
+    for params in [json!({"id": frame, "fallback": {}}), json!({"ids": [frame, frame], "fallback": {}})] {
+        let listed = export(&mut s, params);
+        let rendered = assets(&listed).iter().find(|a| a["source"] == "rendered").unwrap();
+        assert_eq!(rendered["layers"].as_array().unwrap().len(), 1);
+        assert_eq!(rendered["layers"][0]["id"], frame);
+    }
+}
+
+#[test]
+fn fallback_roots_share_the_layer_limit_with_discovered_assets() {
+    let mut s = session();
+    let mut ids = Vec::new();
+    let limit = crate::devinspect::MAX_ASSETS;
+    for _ in 0..=limit {
+        let frame = s.execute("node.create", &json!({"type": "frame", "width": 2, "height": 2})).unwrap();
+        ids.push(frame["id"].clone());
+    }
+    let data = base64::engine::general_purpose::STANDARD.encode(image_bytes(image::ImageFormat::Jpeg, 7));
+    s.execute("image.place", &json!({"parent": ids[0], "data": data, "width": 2})).unwrap();
+    let listed = export(&mut s, json!({"ids": ids, "fallback": {}}));
+    assert_eq!(listed["truncated"]["maxAssets"], limit);
+    let layers: Vec<_> = assets(&listed).iter().flat_map(|a| a["layers"].as_array().unwrap()).map(|l| &l["id"]).collect();
+    assert_eq!(layers.len(), limit);
+    assert!(ids[..limit].iter().all(|id| layers.contains(&id)));
+    assert!(!layers.contains(&&ids[limit]));
+}
+
+#[test]
+fn a_full_frame_keeps_its_requested_render_in_a_dry_run() {
+    let mut s = session();
+    let frame = s.execute("node.create", &json!({"type": "frame", "width": 2, "height": 2})).unwrap()["id"].clone();
+    let data = base64::engine::general_purpose::STANDARD.encode(image_bytes(image::ImageFormat::Jpeg, 7));
+    let limit = crate::devinspect::MAX_ASSETS;
+    for _ in 0..limit {
+        s.execute("image.place", &json!({"parent": frame, "data": data, "width": 2})).unwrap();
+    }
+    let listed = export(&mut s, json!({"ids": [frame], "fallback": {}}));
+    assert_eq!(listed["truncated"]["maxAssets"], limit);
+    let png = assets(&listed).iter().find(|a| a["format"] == "png").unwrap();
+    assert_eq!(png["layers"][0]["id"], frame);
+    let photo = assets(&listed).iter().find(|a| a["source"] == "original").unwrap();
+    assert_eq!(photo["layers"].as_array().unwrap().len(), limit - 1);
+}
+
+#[test]
+fn without_a_fallback_a_plain_frame_gives_only_its_parts_and_a_bad_one_is_refused() {
+    let mut s = session();
+    let plain = frame_with_image(&mut s, 0, &image_bytes(image::ImageFormat::Png, 10));
+    let v = export(&mut s, json!({"ids": [plain]}));
+    assert!(assets(&v).iter().all(|a| a["source"] == "original"), "{v}");
+    for bad in [json!({"scale": 0}), json!({"format": "gifx"}), json!("png")] {
+        assert!(s.execute("file.exportAssets", &json!({"ids": [plain], "fallback": bad})).is_err(), "{bad}");
+    }
 }
