@@ -9,6 +9,7 @@ use figcraft_doc::proto::{
     ScrollPosition, Transition, Trigger, is_gamepad_button,
 };
 use figcraft_doc::{Document, Node, NodeId, NodeKind, VariableValue, proto};
+use figcraft_engine::Session;
 use serde_json::{Value, json};
 
 use crate::FigApp;
@@ -97,21 +98,40 @@ fn scrub_write(app: &FigApp, slot: &Slot) -> Option<ScrubWrite> {
     Some((crate::colorpicker::OverlayOwner::for_slot(app, slot)?, app.session.ds().ok()?.doc.clone()))
 }
 
+/// A control queue can drain several edits between frames. Split at the first document change
+/// so subsequent requests run with normal command history until the drag resumes.
+pub(crate) fn split_control_scrub(session: &mut Session, ctx: &egui::Context) {
+    let Ok(ds) = session.ds() else { return };
+    if ds.interaction.as_ref().is_some_and(|it| it.label == OVBG_SCRUB)
+        && let Some(scrub) = ctx.data(|d| d.get_temp::<OvbgScrub>(ovbg_scrub_id()))
+        && scrub.document == ds.uid
+        && let Some((_, after)) = scrub.last
+    {
+        split_changed_scrub(session, after);
+    }
+}
+
+fn split_changed_scrub(session: &mut Session, after: std::sync::Arc<Document>) {
+    if session.ds().is_ok_and(|d| !std::sync::Arc::ptr_eq(&d.doc, &after) && *d.doc != *after) {
+        split_scrub(session, after);
+    }
+}
+
 /// Commit the open opacity scrub as its last write left the file (`after`), then what edits made
 /// elsewhere joined its gesture since (another action moved into its slot) as a step of their own.
-fn split_scrub(app: &mut FigApp, after: std::sync::Arc<Document>) {
-    let Ok(ds) = app.session.ds_mut() else { return };
+fn split_scrub(session: &mut Session, after: std::sync::Arc<Document>) {
+    let Ok(ds) = session.ds_mut() else { return };
     if ds.interaction.as_ref().is_none_or(|it| it.label != OVBG_SCRUB) {
         return;
     }
     let joined = std::mem::replace(&mut ds.doc, after);
-    let _ = app.session.commit_interaction();
+    let _ = session.commit_interaction();
     // Should the second step not open, the file still keeps the joined edits.
-    let _ = app.session.begin_interaction(JOINED);
-    if let Ok(ds) = app.session.ds_mut() {
+    let _ = session.begin_interaction(JOINED);
+    if let Ok(ds) = session.ds_mut() {
         ds.doc = joined;
     }
-    let _ = app.session.commit_interaction();
+    let _ = session.commit_interaction();
 }
 
 /// Finish an overlay background opacity scrub whose row went away before the drag ended: its
@@ -146,7 +166,7 @@ pub(crate) fn finish_lost_scrub(app: &mut FigApp, ctx: &egui::Context, drawn_thi
     // Edits made elsewhere since its last write (a reorder that took its row away) are a step of
     // their own.
     match scrub.last {
-        Some((_, after)) => split_scrub(app, after),
+        Some((_, after)) => split_scrub(&mut app.session, after),
         None => {
             let _ = app.session.commit_interaction();
         }
@@ -1286,16 +1306,14 @@ pub(crate) fn action_fields(app: &mut FigApp, ui: &mut Ui, doc: &Document, page:
                                 Some((was, after)) if Some(&was) == owner.as_ref() => {
                                     // Edits made elsewhere since its last write (a rename of
                                     // another layer) are a step of their own, and the drag goes on.
-                                    if app.session.ds().is_ok_and(|d| !std::sync::Arc::ptr_eq(&d.doc, &after) && *d.doc != *after) {
-                                        split_scrub(app, after);
-                                    }
+                                    split_changed_scrub(&mut app.session, after);
                                 }
                                 // Another action took the slot during the drag (a reorder or a
                                 // replacement made elsewhere): the drag ends there, as its own undo
                                 // step before that edit, and the rest of it leaves the newcomer alone.
                                 last => {
                                     if let Some((_, after)) = last {
-                                        split_scrub(app, after);
+                                        split_scrub(&mut app.session, after);
                                     }
                                     if done {
                                         ui.ctx().data_mut(|d| d.remove::<OvbgScrub>(ovbg_scrub_id()));

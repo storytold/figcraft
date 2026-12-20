@@ -634,31 +634,29 @@ fn a_reorder_during_a_held_scrub_leaves_the_newcomer_alone() {
     }
 }
 
-/// An edit of another layer made elsewhere during a held opacity scrub (a rename through the
-/// control channel) doesn't join the scrub's undo step: it undoes apart from the scrub.
+/// Independent control requests between frames each keep their place in the scrub's undo history.
 #[test]
-fn a_rename_elsewhere_during_a_held_scrub_undoes_apart_from_it() {
-    let (mut u, a, _, btn) = setup();
+fn control_renames_during_a_held_scrub_undo_independently() {
+    let (mut u, a, o, btn) = setup();
     let steps = undo_steps(&u);
-    let name = |u: &Ui| u.app.session.doc().unwrap().node(a).unwrap().name.clone();
-    let before = name(&u);
     let (from, scrubbed) = start_scrub(&mut u, btn);
-    u.app.run("node.set", json!({"ids": [a], "props": {"name": "Renamed"}})).unwrap();
+    for (node, name) in [(a, "First"), (o, "Second")] {
+        let request = json!({"command": "node.set", "params": {"ids": [node], "props": {"name": name}}});
+        crate::control::handle(&mut u.app, &u.ctx, "engine.execute", &request).unwrap();
+    }
     for k in 6..=10 {
         u.frame(vec![Event::PointerMoved(pos2(from.x + 8.0 * k as f32, from.y))]);
     }
     u.frame(vec![pointer(pos2(from.x + 80.0, from.y), false)]);
     settle(&mut u);
-    let end = background(&u, btn).expect("a background").a;
-    assert!(end > scrubbed, "the drag went on after the rename: {scrubbed} then {end}");
+    assert!(background(&u, btn).unwrap().a > scrubbed, "the drag continued after the renames");
     assert!(u.app.session.ds().unwrap().interaction.is_none(), "the scrub was finished");
-    assert!(u.app.session.undo().unwrap());
-    assert_eq!((name(&u).as_str(), background(&u, btn).map(|c| c.a)), ("Renamed", Some(scrubbed)), "the rest of the drag undone first");
-    assert!(u.app.session.undo().unwrap());
-    assert_eq!((name(&u), background(&u, btn).map(|c| c.a)), (before, Some(scrubbed)), "then the rename, keeping the scrub");
-    assert!(u.app.session.undo().unwrap());
-    assert_eq!(background(&u, btn).map(|c| c.to_rgba8()), Some(dim().to_rgba8()), "then the scrub before it");
-    assert_eq!(undo_steps(&u), steps, "nothing else joined");
+    for (first, second, alpha) in [("First", "Second", scrubbed), ("First", "O", scrubbed), ("A", "O", scrubbed), ("A", "O", dim().a)] {
+        assert!(u.app.session.undo().unwrap());
+        let doc = u.app.session.doc().unwrap();
+        assert_eq!((doc.node(a).unwrap().name.as_str(), doc.node(o).unwrap().name.as_str(), background(&u, btn).unwrap().a), (first, second, alpha));
+    }
+    assert_eq!(undo_steps(&u), steps);
 }
 
 /// Delete during a drag of the picker's alpha finishes the drag first: the first undo brings the
