@@ -497,39 +497,52 @@ fn dev_mode_assets_panel_places_and_applies_nothing() {
 fn dev_mode_assets_panel_accepts_no_library_updates() {
     let dir = std::env::temp_dir().join(format!("figcraft-dev-mode-updates-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("Library.figcraft");
-    let mut lib = Session::new();
-    lib.execute("style.create", &json!({"type": "paint", "name": "Brand", "value": [{"type": "solid", "color": "#0000FF"}]})).unwrap();
-    lib.execute("library.publish", &json!({})).unwrap();
-    lib.execute("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
     let mut s = Session::new();
-    let added = s.execute("library.add", &json!({"path": path.to_string_lossy()})).unwrap();
-    let r = id(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40, "height": 40})).unwrap());
-    s.execute("select.set", &json!({"ids": [r]})).unwrap();
-    s.execute("library.applyStyle", &json!({"library": added["id"], "style": "Brand"})).unwrap();
-    lib.execute("style.update", &json!({"style": "Brand", "value": "#00FF00"})).unwrap();
-    lib.execute("library.publish", &json!({})).unwrap();
-    lib.execute("file.save", &json!({})).unwrap();
+    let releases = [("Brand", "New accent"), ("Icons", "Brighter strokes")];
+    for (name, note) in releases {
+        let path = dir.join(format!("{name}.figcraft"));
+        let mut lib = Session::new();
+        lib.execute("file.rename", &json!({"name": name})).unwrap();
+        lib.execute("style.create", &json!({"type": "paint", "name": name, "value": [{"type": "solid", "color": "#0000FF"}]})).unwrap();
+        lib.execute("library.publish", &json!({})).unwrap();
+        lib.execute("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
+        let added = s.execute("library.add", &json!({"path": path.to_string_lossy()})).unwrap();
+        let r = id(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40, "height": 40})).unwrap());
+        s.execute("select.set", &json!({"ids": [r]})).unwrap();
+        s.execute("library.applyStyle", &json!({"library": added["id"], "style": name})).unwrap();
+        lib.execute("style.update", &json!({"style": name, "value": "#00FF00"})).unwrap();
+        lib.execute("library.publish", &json!({"description": note})).unwrap();
+        lib.execute("file.save", &json!({})).unwrap();
+    }
     let mut u = crate::layers_drag_tests::Ui::new(s);
     u.app.ui.left_tab = crate::LeftTab::Assets;
-    u.app.ui.right_tab = crate::RightTab::Inspect;
     let updates = |u: &mut crate::layers_drag_tests::Ui| u.app.session.execute("library.updates", &json!({})).unwrap()["count"].as_u64();
-    let update = |u: &mut crate::layers_drag_tests::Ui| {
-        let s = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
-        let at = crate::live_tests::text_center(&s, "Update");
+    let press = |u: &mut crate::layers_drag_tests::Ui, label: &str| {
+        let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
+        let at = crate::live_tests::text_center(&shapes, label);
         u.button(at, true);
         u.button(at, false);
         u.frame(vec![]);
     };
-    assert_eq!(updates(&mut u), Some(1));
-    update(&mut u);
-    assert_eq!(updates(&mut u), Some(1), "Update in Dev Mode pulls nothing in");
+    assert_eq!(updates(&mut u), Some(2));
+    press(&mut u, "Review");
+    let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
+    let rows = crate::live_tests::texts(&shapes);
+    for (name, note) in releases {
+        let heading = format!("{name} v2");
+        let i = rows.iter().position(|(t, _, _)| *t == heading).expect("library and version");
+        assert_eq!(rows[i + 1].0, note);
+    }
+    assert_eq!(updates(&mut u), Some(2), "opening the review accepts neither release");
+    assert!(u.app.session.doc().unwrap().libraries.enabled.iter().all(|link| link.version == 1));
+    u.app.ui.right_tab = crate::RightTab::Inspect;
+    press(&mut u, "Update");
+    assert_eq!(updates(&mut u), Some(2), "Update in Dev Mode pulls nothing in");
     assert!(u.app.ui.toast.as_ref().is_some_and(|(m, _)| m.contains("Shift+D")));
     u.app.ui.right_tab = crate::RightTab::Design;
-    update(&mut u);
-    assert_eq!(updates(&mut u), Some(0), "in the design it does");
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_dir(&dir);
+    press(&mut u, "Update");
+    assert_eq!(updates(&mut u), Some(0), "in the design it accepts both");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

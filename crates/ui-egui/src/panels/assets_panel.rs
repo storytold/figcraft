@@ -158,6 +158,7 @@ struct Listing {
     libraries: Vec<Section>,
     /// Library components and styles in this file with a newer published version.
     updates: usize,
+    pending: Vec<Arc<figcraft_doc::PublishedLibrary>>,
 }
 
 /// Rendered thumbnails keyed by source and component (None: it renders to nothing), and the
@@ -299,13 +300,18 @@ fn build_listing(app: &FigApp, doc: &Document, q: &str, key: (u64, u64, String, 
         .collect();
     let local_styles = library::local_styles(doc).filter(|s| matches(&s.name, q)).map(StyleRow::of).collect();
     let mut updates = 0;
+    let mut pending = Vec::new();
     let mut libraries = Vec::new();
     for l in library::listed_links(doc) {
         let builtin = is_builtin_link(&l.path);
         let mut sec = Section { id: l.id.clone(), name: l.name.clone(), builtin, doc: None, error: None, tiles: Vec::new(), styles: Vec::new() };
         match app.session.libraries.cached(&l.path) {
             Some(Ok(lib)) if lib.manifest.id == l.id => {
-                updates += library::pending(doc, lib).count();
+                let count = library::pending(doc, lib).count();
+                if count > 0 {
+                    updates += count;
+                    pending.push(lib.clone());
+                }
                 let m = &lib.manifest;
                 sec.name = m.name.clone();
                 sec.tiles = foldered(
@@ -325,7 +331,7 @@ fn build_listing(app: &FigApp, doc: &Document, q: &str, key: (u64, u64, String, 
             libraries.push(sec);
         }
     }
-    Listing { key, local: foldered("", local), local_styles, libraries, updates }
+    Listing { key, local: foldered("", local), local_styles, libraries, updates, pending }
 }
 
 /// Re-read enabled library files that changed on disk (throttled), every logic tick whether or not
@@ -396,8 +402,9 @@ fn search_row(app: &mut FigApp, ui: &mut Ui, w: f32) -> String {
     filter.trim().to_lowercase()
 }
 
-/// "Library updates available" with a button that pulls them in.
-fn updates_banner(app: &mut FigApp, ui: &mut Ui, w: f32, count: usize) {
+/// Toggle the review for the pending releases shown in this file.
+fn updates_banner(ui: &mut Ui, w: f32, count: usize, id: Id) -> bool {
+    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
     let t = Tokens::get(ui.ctx());
     let (row, _) = ui.allocate_exact_size(vec2(w, 44.0), Sense::hover());
     let r = Rect::from_min_max(pos2(row.min.x + 12.0, row.min.y + 4.0), pos2(row.max.x - 12.0, row.max.y - 4.0));
@@ -406,19 +413,37 @@ fn updates_banner(app: &mut FigApp, ui: &mut Ui, w: f32, count: usize) {
     ui.interact(r, Id::unique("asset_updates"), Sense::hover()).on_hover_text(what);
     let rtl = rtl(ui);
     ui.painter().text(pos2(flip_x(rtl, r, r.min.x + 10.0), r.center().y), start_align(rtl), tr("Library updates available"), semibold(11.0), t.text);
-    // The Update button at the banner's end: its left end when mirrored.
+    // The review button at the banner's end: its left end when mirrored.
     let end = flip_rect(rtl, r, Rect::from_min_max(pos2(r.max.x - 70.0, r.min.y + 6.0), pos2(r.max.x - 6.0, r.max.y)));
     let mut builder = egui::UiBuilder::new().max_rect(end);
     if rtl {
         builder = builder.layout(egui::Layout::right_to_left(egui::Align::Min));
     }
     let mut child = ui.new_child(builder);
-    if crate::widgets::button(&mut child, tr("Update"), true, true).clicked()
+    if crate::widgets::button(&mut child, if open { tr("Close") } else { tr("Review") }, true, true).clicked() {
+        open = !open;
+        ui.data_mut(|d| d.insert_temp(id, open));
+    }
+    open
+}
+
+fn update_review(app: &mut FigApp, ui: &mut Ui, listing: &Listing, id: Id) {
+    for lib in &listing.pending {
+        let m = &lib.manifest;
+        ui.group(|ui| {
+            ui.strong(trf("{name} v{version}", &[("name", &m.name), ("version", &m.version)]));
+            if !m.description.is_empty() {
+                ui.add(egui::Label::new(m.description.as_str()).wrap());
+            }
+        });
+    }
+    if crate::widgets::button(ui, tr("Update"), true, true).clicked()
         && !crate::menus::dev_mode_refuses(app, "library.acceptUpdates")
-        && let Some(v) = app.run("library.acceptUpdates", json!({}))
+        && let Some(v) = app.run("library.acceptUpdates", json!({"ids": listing.pending.iter().map(|lib| &lib.manifest.id).collect::<Vec<_>>()}))
     {
         let (c, s) = (v["components"].as_u64().unwrap_or(0), v["styles"].as_u64().unwrap_or(0));
         let (c, s) = (trn("{n} components", c as usize, &[]), trn("{n} styles", s as usize, &[]));
+        ui.data_mut(|d| d.remove::<bool>(id));
         app.toast(trf("Updated {components} and {styles}", &[("components", &c), ("styles", &s)]));
     }
 }
@@ -722,8 +747,10 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
             l
         }
     };
-    if listing.updates > 0 {
-        updates_banner(app, ui, w, listing.updates);
+    let review_id = Id::unique("asset_update_review").with(uid);
+    if listing.updates > 0 && updates_banner(ui, w, listing.updates, review_id) {
+        egui::ScrollArea::vertical().id_salt("asset_update_notes").show(ui, |ui| update_review(app, ui, &listing, review_id));
+        return;
     }
     let mut thumbs: Thumbs = ui.data(|d| d.get_temp(Id::unique("asset_thumbs"))).unwrap_or_default();
     if thumbs.local_uid != uid {
