@@ -1689,6 +1689,7 @@ name = "English"
 "No text styles yet. Click + to create one from the selected text." = "No text styles yet. Click + to create one from the selected text."
 "No variables fit here." = "No variables fit here."
 "No variables yet. Create them in Local variables." = "No variables yet. Create them in Local variables."
+"No variant of the same name for {names}: those instances stay" = "No variant of the same name for {names}: those instances stay"
 "No votes yet" = "No votes yet"
 "Nobody else is here yet" = "Nobody else is here yet"
 "Noise" = "Noise"
@@ -2388,6 +2389,7 @@ name = "English"
 "Strong line every" = "Strong line every"
 "Style" = "Style"
 "Styles" = "Styles"
+"Styles and variables are swapped only with every component checked" = "Styles and variables are swapped only with every component checked"
 "Stylistic set 1" = "Stylistic set 1"
 "Stylistic set 2" = "Stylistic set 2"
 "Stylistic set 3" = "Stylistic set 3"
@@ -2410,12 +2412,14 @@ name = "English"
 "Suffix" = "Suffix"
 "Superscript" = "Superscript"
 "Suspend snapping while dragging" = "Suspend snapping while dragging"
+"Swap" = "Swap"
 "Swap instance" = "Swap instance"
 "Swap library: use another library's assets of the same names" = "Swap library: use another library's assets of the same names"
 "Swap orientation" = "Swap orientation"
 "Swap overlay" = "Swap overlay"
 "Swap to {name}" = "Swap to {name}"
 "Swap width and height" = "Swap width and height"
+"Swap {from} to {to}" = "Swap {from} to {to}"
 "Swapped instance" = "Swapped instance"
 "Swapped {n} assets" = { one = "Swapped {n} asset", other = "Swapped {n} assets" }
 "Swapped {n} assets; {missed} had no match and still use the old library" = { one = "Swapped {n} asset; {missed} had no match and still use the old library", other = "Swapped {n} assets; {missed} had no match and still use the old library" }
@@ -2462,6 +2466,7 @@ name = "English"
 "The file now holds another library (\"{name}\")" = "The file now holds another library (\"{name}\")"
 "The files you shared or published online from this computer. They stay on their server until you remove them." = "The files you shared or published online from this computer. They stay on their server until you remove them."
 "The link carries the session's secret: share it only with people you invite." = "The link carries the session's secret: share it only with people you invite."
+"The matches changed since the review: check them, then swap again" = "The matches changed since the review: check them, then swap again"
 "The name in your online files and on the server. The document inside keeps its own name." = "The name in your online files and on the server. The document inside keeps its own name."
 "The selected characters have no fill" = "The selected characters have no fill"
 "The selection uses several text styles: click to apply one" = "The selection uses several text styles: click to apply one"
@@ -2891,6 +2896,7 @@ name = "English"
 "{n} columns" = { one = "{n} column", other = "{n} columns" }
 "{n} components" = { one = "{n} component", other = "{n} components" }
 "{n} components and styles have newer versions" = { one = "{n} component or style has a newer version", other = "{n} components and styles have newer versions" }
+"{n} components have no match and stay" = { one = "{n} component has no match and stays", other = "{n} components have no match and stay" }
 "{n} conflicts to resolve" = { one = "{n} conflict to resolve", other = "{n} conflicts to resolve" }
 "{n} days ago" = { one = "{n} day ago", other = "{n} days ago" }
 "{n} files go in it" = { one = "{n} file goes in it", other = "{n} files go in it" }
