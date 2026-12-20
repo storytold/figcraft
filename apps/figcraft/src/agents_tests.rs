@@ -163,20 +163,38 @@ fn a_second_launch_on_a_taken_port_keeps_the_first_ones_token() {
     let _ = std::fs::remove_dir_all(control_folder().unwrap());
 }
 
-// `wait_for_changes` (`events.poll`) comes wrapped with the CLI's roots like every other call; the
-// forwarder reads its own parameters from inside, so an unknown topic is still refused.
+// `wait_for_changes` (`events.poll`) comes wrapped with the CLI's roots like every other call: it
+// is answered only while the window's agent folders lie inside them (rule 18), as the log names the
+// window's documents, and the forwarder reads its own parameters from inside, so an unknown topic is
+// still refused.
 #[test]
-fn a_wrapped_event_poll_keeps_its_parameters() {
+fn a_wrapped_event_poll_runs_only_inside_its_roots_and_keeps_its_parameters() {
     use figcraft_engine::file_access::wrap_within;
+    let dir = folder("poll");
+    let (inside, outside) = (dir.join("in"), dir.join("out"));
+    for f in [&inside, &outside] {
+        std::fs::create_dir_all(f).unwrap();
+    }
+    let at = |f: &Path| [f.display().to_string()];
+    let events = Arc::new(EventLog::default());
+    events.push("comment.added", "Elsewhere", outside.join("other.figcraft").to_str(), json!({"commentId": 7}));
+    let agent = Arc::new(Roots::new(&at(&inside), &at(&inside)).unwrap());
     let (requests, from_link) = mpsc::channel();
     let _forwarding =
-        control_server::forward_agents(from_link, || None, Arc::default(), Arc::new(Mutex::new(None)), Arc::new(EventLog::default())).unwrap();
-    let poll = |topics: serde_json::Value| {
-        let params = wrap_within(json!({"topics": topics, "timeoutMs": 0}), &json!({"read": [], "write": []}));
+        control_server::forward_agents(from_link, move || Some(agent.clone()), Arc::default(), Arc::new(Mutex::new(None)), events).unwrap();
+    let poll = |given: &Path, topics: serde_json::Value| {
+        let roots = Roots::new(&at(given), &at(given)).unwrap();
+        let params = wrap_within(json!({"topics": topics, "timeoutMs": 0}), &roots.to_json());
         let (request, reply) = control_server::AgentRequest::new("events.poll", params);
         requests.send(request.with_deadline()).unwrap();
         reply.recv_timeout(Duration::from_secs(10)).unwrap()
     };
-    assert_eq!(poll(json!(["nope"]))["ok"], false, "the topics inside the wrapping were read");
-    assert_eq!(poll(json!([]))["ok"], true);
+
+    let refused = poll(&outside, json!([]));
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert!(!refused.to_string().contains("Elsewhere"), "no event reaches it: {refused}");
+    assert_eq!(poll(&dir, json!(["nope"]))["ok"], false, "the topics inside the wrapping were read");
+    let answered = poll(&dir, json!([]));
+    assert_eq!(answered["result"]["events"][0]["document"], "Elsewhere", "{answered}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

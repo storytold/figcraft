@@ -572,17 +572,17 @@ pub fn forward_agents(
                 let (params, within) = figcraft_engine::file_access::unwrap_within(request.params);
                 let reply = if request.method == figcraft_engine::file_access::WITHIN_PROBE {
                     json!({"ok": true, "result": {"within": true}})
-                } else if request.method == "events.poll" {
-                    match event_poll(&events, &params) {
-                        Ok(result) => json!({"ok": true, "result": result}),
-                        Err(error) => json!({"ok": false, "error": error}),
-                    }
                 } else {
                     // The roots this request runs under, resolved once: a request that names the
-                    // roots its sender was given runs only while these lie inside them (rule 18).
+                    // roots its sender was given runs only while these lie inside them (rule 18),
+                    // `events.poll` too, as the log reports on the window's documents.
                     let roots = roots();
                     match within.map(|within| figcraft_engine::file_access::lies_within(roots.as_deref(), &within)) {
                         Some(Err(error)) => json!({"ok": false, "error": error}),
+                        _ if request.method == "events.poll" => match event_poll(&events, &params) {
+                            Ok(result) => json!({"ok": true, "result": result}),
+                            Err(error) => json!({"ok": false, "error": error}),
+                        },
                         _ => {
                             let ui = Ui { queue: &queue, ctx: &ctx, waiting: Some(&gates) };
                             match ui.run(Value::Null, request.method, params, roots, waits, &|| {}) {
