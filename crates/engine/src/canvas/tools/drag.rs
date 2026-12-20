@@ -1073,11 +1073,12 @@ fn a_component_drag_lands_where_the_button_goes_up_not_at_the_last_move() {
         let frame = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
         let main = idv(&ex(&mut s, "component.create", json!({"ids": [frame]})));
         s.pointer(&event(PointerKind::Down, 50.0, true)).unwrap();
+        s.pointer(&event(PointerKind::Move, 200.0, true)).unwrap();
         s.pointer(&event(PointerKind::Move, 250.0, alt)).unwrap();
         s.pointer(&event(PointerKind::Up, 400.0, alt)).unwrap();
         let [dropped] = s.selection()[..] else { panic!("one layer selected") };
         let x0 = s.doc().unwrap().world_bounds(dropped).unwrap().x0;
-        assert!(x0 > 300.0, "at the release, past the last move (alt {alt}): {x0}");
+        assert_eq!(x0, 350.0, "the drop keeps the 50-point grab offset (alt {alt})");
         if alt {
             assert!(matches!(node(&s, dropped).kind, NodeKind::Instance { component, .. } if component == main));
             assert_eq!(s.doc().unwrap().world_bounds(main).unwrap().x0, 0.0);

@@ -192,7 +192,7 @@ impl Session {
         // reads the last move to tell whether it lands elsewhere (`up`).
         if !matches!(ev.kind, PointerKind::Move | PointerKind::Up) {
             self.tool.last_move = None;
-        } else if self.tool.busy() {
+        } else if ev.kind == PointerKind::Move && self.tool.busy() {
             // A marker or highlighter stroke that rested long enough goes on: the rest makes a shape.
             if self.tool.last_move.as_ref() == Some(ev) && !self.ink_hold_due() {
                 return Ok(());
