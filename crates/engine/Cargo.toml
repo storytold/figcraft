@@ -60,7 +60,5 @@ craft-heif = { workspace = true, features = ["test-support"] }
 wat = { workspace = true }
 # Writes the DNG files the camera raw tests open.
 craft-raw = { workspace = true }
-# Writes the 4:2:0 JPEG the PDF image quality tests place (already in the tree through figcraft-render).
-craft-image-codecs = { workspace = true }
 # Parses the Android layout XML the code tests generate (already in the tree through figcraft-vectordrawable).
 roxmltree = "0.21"

@@ -13,9 +13,9 @@ use crate::params::id_of;
 enum Photo {
     /// Detailed (noise), as a PNG.
     Png,
-    /// Detailed, as a lossless WebP.
+    /// Detailed, as a lossy WebP.
     WebP,
-    /// Detailed, as an optimized JPEG: quality 30, chroma at half resolution (4:2:0), smaller than
+    /// Detailed, as an optimized JPEG: quality 25, chroma at half resolution (4:2:0), smaller than
     /// the full-size JPEG low quality tries first.
     Jpeg,
     /// Two flat colours, as a PNG.
@@ -38,20 +38,17 @@ impl Photo {
     }
 
     fn bytes(self) -> Vec<u8> {
-        let photo = self.pixels();
-        let mut file = Vec::new();
-        let mut out = std::io::Cursor::new(&mut file);
+        // Both fixtures use Pillow's Image.frombytes("RGB", (160, 120), random.Random(312).randbytes(160 * 120 * 3)).
+        // The WebP was saved with quality=3, method=6 and the JPEG with quality=25, optimize=True, subsampling=2.
         match self {
-            Photo::Png | Photo::Flat => photo.write_to(&mut out, image::ImageFormat::Png).unwrap(),
-            Photo::WebP => photo.write_to(&mut out, image::ImageFormat::WebP).unwrap(),
-            // The `image` encoder keeps full chroma; this one halves it.
-            Photo::Jpeg => {
-                let img = craft_image_codecs::Image::from_u8(400, 300, craft_image_codecs::ChannelLayout::Rgb, photo.into_raw()).unwrap();
-                let opts = craft_image_codecs::EncodeOptions { jpeg_quality: 30, jpeg_chroma_subsampling: true, ..Default::default() };
-                return craft_image_codecs::encode(&img, craft_image_codecs::Format::Jpeg, &opts).unwrap();
+            Photo::WebP => include_bytes!("pdf_quality_tests/noise.webp").to_vec(),
+            Photo::Jpeg => include_bytes!("pdf_quality_tests/noise.jpg").to_vec(),
+            Photo::Png | Photo::Flat => {
+                let mut out = std::io::Cursor::new(Vec::new());
+                self.pixels().write_to(&mut out, image::ImageFormat::Png).unwrap();
+                out.into_inner()
             }
         }
-        file
     }
 }
 
@@ -67,22 +64,17 @@ fn luma_sampling(jpeg: &[u8]) -> Option<u8> {
     }
 }
 
-/// The full-size JPEG a low-quality export tries first for `photo`'s pixels.
-fn low_jpeg(photo: &image::RgbImage) -> Vec<u8> {
-    let mut p = figcraft_render::Pixmap::new(photo.width(), photo.height()).unwrap();
-    for (px, rgb) in p.data_mut().chunks_exact_mut(4).zip(photo.pixels()) {
-        let [r, g, b] = rgb.0;
-        px.copy_from_slice(&[r, g, b, 255]);
-    }
-    figcraft_render::encode_jpeg(&p, figcraft_doc::color::Color::WHITE, 40).unwrap()
-}
-
 #[test]
-fn the_optimized_jpeg_is_compact_and_four_two_zero() {
+fn compact_sources_are_smaller_than_the_full_size_low_quality_jpeg() {
+    let webp = Photo::WebP.bytes();
     let jpeg = Photo::Jpeg.bytes();
+    assert_eq!(&webp[12..16], b"VP8 ", "lossy WebP");
     assert_eq!(luma_sampling(&jpeg), Some(0x22), "4:2:0");
-    let candidate = low_jpeg(&Photo::Jpeg.pixels());
-    assert!(jpeg.len() < candidate.len(), "smaller than the full-size candidate: {} {}", jpeg.len(), candidate.len());
+    for (name, source) in [("WebP", webp), ("JPEG", jpeg)] {
+        let decoded = figcraft_render::images::decode(&source).unwrap();
+        let candidate = figcraft_render::encode_jpeg(&decoded, figcraft_doc::color::Color::WHITE, 40).unwrap();
+        assert!(source.len() < candidate.len(), "{name}: source {}, candidate {}", source.len(), candidate.len());
+    }
 }
 
 /// A 400 × 300 frame (selected) holding a detailed photograph (a PNG) and a line of text.
@@ -142,8 +134,14 @@ fn lower_quality_makes_smaller_files_with_the_same_pages_and_text() {
         assert!(low.len() < medium.len() && medium.len() <= high.len(), "{photo:?} {print}: {} {} {}", low.len(), medium.len(), high.len());
         assert!(low.len() < high.len(), "{photo:?} {print}");
         assert_eq!(export(&mut s, f, None, &print).len(), medium.len(), "{photo:?} {print}: medium is the default");
+        if matches!(photo, Photo::WebP) {
+            // High embeds decoded WebP pixels. Low can keep every pixel at a smaller embedded size.
+            assert!(String::from_utf8_lossy(&low).contains("/Width 160"), "the full-size JPEG fits");
+        }
         let page = page_and_text(&high);
-        assert!(!page.0.is_empty() && page.1, "{photo:?} {print}: {page:?}");
+        // Without the text's font (Inter) it can't be embedded.
+        let has_font = figcraft_text::find_face("Inter", "Regular").is_some();
+        assert!(!page.0.is_empty() && (page.1 || !has_font), "{photo:?} {print}: {page:?}");
         for file in [&low, &medium] {
             assert_eq!(page_and_text(file), page, "{photo:?} {print}");
         }
@@ -170,7 +168,12 @@ fn bad_qualities_are_refused() {
 
 #[test]
 fn an_export_setting_keeps_its_quality_through_save_and_reopen() {
-    for (name, photo, print) in [("rgb", Photo::Png, json!({})), ("jpeg", Photo::Jpeg, json!({})), ("cmyk", Photo::Png, json!({"cmyk": true}))] {
+    for (name, photo, print) in [
+        ("rgb", Photo::Png, json!({})),
+        ("jpeg", Photo::Jpeg, json!({})),
+        ("webp", Photo::WebP, json!({})),
+        ("cmyk", Photo::Png, json!({"cmyk": true})),
+    ] {
         reopened_batch_uses_the_saved_quality(name, photo, &print);
     }
 }
