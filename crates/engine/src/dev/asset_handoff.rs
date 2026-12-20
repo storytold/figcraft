@@ -159,14 +159,18 @@ fn collect(doc: &Document, listed: &[Asset]) -> (BTreeMap<String, File>, Vec<Val
 fn render(doc: &Document, id: NodeId, setting: &ExportSetting, files: &mut BTreeMap<String, File>, skipped: &mut Vec<Value>) {
     let name = doc.node(id).map(|n| n.name.clone()).unwrap_or_default();
     let scale = export_scale(doc, &[id], setting);
-    let bytes = match export_file(doc, &[id], setting, scale) {
-        Ok((bytes, _)) => bytes,
+    let (bytes, warnings) = match export_file(doc, &[id], setting, scale) {
+        Ok(output) => output,
         Err(e) => {
             skipped.push(json!({"id": id, "name": name, "why": e.to_string()}));
             return;
         }
     };
     let hash = figcraft_format::image_hash(&bytes);
+    let mut layer = json!({"id": id, "name": name});
+    if !warnings.is_empty() {
+        layer["warnings"] = json!(warnings);
+    }
     let vector = matches!(setting.format, ExportFormat::Svg);
     let file = File {
         name: format!("{}.{}", file_stem(&hash), setting.format.ext()),
@@ -175,7 +179,7 @@ fn render(doc: &Document, id: NodeId, setting: &ExportSetting, files: &mut BTree
         source: if vector { "vector" } else { "rendered" },
         format: setting.format.ext().to_string(),
         size: None,
-        layers: vec![json!({"id": id, "name": name})],
+        layers: vec![layer],
         adjustments: vec![],
     };
     add(files, file);
@@ -239,6 +243,10 @@ fn export_assets(s: &mut Session, p: &Value) -> Result<Value> {
                 truncated = true;
                 continue;
             }
+            // SVG ignores pixel scale, so an icon's discovered SVG already satisfies this fallback.
+            if setting.format == ExportFormat::Svg && found.iter().any(|a| a.id == id && a.kind == AssetKind::Icon) {
+                continue;
+            }
             layers.insert(id);
             render(doc, id, setting, &mut files, &mut skipped);
         }
@@ -290,7 +298,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![spec!(
         "file.exportAssets",
         "Export assets",
-        "{ids? (default the selection, else the page), dir? (write them there; without it they are only listed), fallback? {format? (png), scale? (1)} (also render each requested layer that has no export settings, whole)}  the images and vectors in and under the layers as files named by their content: images as the file's original bytes, vectors as SVG, layers with export settings by those settings. A file already there isn't written again  → {assets: [{file, hash, source: original|vector|rendered, format, bytes, width?, height?, layers, adjustments?, path?}], skipped: [{id, name, why}], dir?, written?, reused?, truncated?}",
+        "{ids? (default the selection, else the page), dir? (write them there; without it they are only listed), fallback? {format? (png), scale? (1)} (also render each requested layer that has no export settings, whole)}  the images and vectors in and under the layers as files named by their content: images as the file's original bytes, vectors as SVG, layers with export settings by those settings. A file already there isn't written again  → {assets: [{file, hash, source: original|vector|rendered, format, bytes, width?, height?, layers: [{id, name, warnings?}], adjustments?, path?}], skipped: [{id, name, why}], dir?, written?, reused?, truncated?}",
         false,
         export_assets
     )]

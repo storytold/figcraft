@@ -985,7 +985,8 @@ files the call writes are confined like any other (see Confining file access).
   200-layer limit.
 
 Each file is named `<first 16 hex digits of its SHA-256>.<extension>`, so one asset has one file, used
-by every layer in `layers`. Exporting again rewrites nothing unless the file there differs
+by every layer in `layers`. A layer entry includes `warnings` when its exporter omits or approximates
+content, including image fills omitted from XML. Exporting again rewrites nothing unless the file there differs
 (`written`, `reused`). `adjustments` lists what a layer does that isn't in the image's bytes (filters,
 crop, rotation, opacity), which code has to apply. `skipped` says why an asset couldn't be handed over,
 and hidden layers stay out. It reads what `inspect.assets` finds, up to 200 layers per call

@@ -113,6 +113,10 @@ fn a_vector_is_svg_and_says_so() {
     let a = &assets(&v)[0];
     assert_eq!((a["source"].as_str(), a["format"].as_str()), (Some("vector"), Some("svg")));
     assert!(std::fs::read_to_string(a["path"].as_str().unwrap()).unwrap().contains("<svg"));
+    let listed = export(&mut s, json!({"ids": [id], "fallback": {"format": "svg", "scale": 2}}));
+    assert_eq!(assets(&listed).len(), 1);
+    assert_eq!(assets(&listed)[0]["layers"], a["layers"]);
+    assert_eq!(a["layers"].as_array().unwrap().len(), 1);
 }
 
 #[test]
@@ -254,6 +258,18 @@ fn a_fallback_renders_requested_layers_without_settings_next_to_their_parts() {
 
     let second = export(&mut s, params);
     assert_eq!((second["written"].as_u64(), second["reused"].as_u64()), (Some(0), Some(3)));
+}
+
+#[test]
+fn xml_fallback_lists_the_omitted_photo_on_the_rendered_layer() {
+    let mut s = session();
+    let frame = frame_with_image(&mut s, 0, &image_bytes(image::ImageFormat::Jpeg, 9));
+    let listed = export(&mut s, json!({"ids": [frame], "fallback": {"format": "xml"}}));
+    let xml = assets(&listed).iter().find(|a| a["format"] == "xml").unwrap();
+    let layer = &xml["layers"][0];
+    assert_eq!(layer["id"], frame);
+    assert!(layer["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("image fills were left out")));
+    assert!(assets(&listed).iter().any(|a| a["source"] == "original" && a["format"] == "jpg"));
 }
 
 #[test]
