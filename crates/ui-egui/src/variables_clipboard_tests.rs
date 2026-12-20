@@ -1,5 +1,5 @@
 //! Copying variables in the Local variables window: Cmd/Ctrl+C copies the selected rows, Cmd/Ctrl+V
-//! over the window pastes them into the collection shown, in this file or another, as one undo step.
+//! over the window pastes them into the focused collection or the one shown, in this file or another, as one undo step.
 
 use std::sync::{Arc, Mutex};
 
@@ -98,7 +98,7 @@ fn cross_file_paste(paste: Paste) {
     let text = copied.lock().unwrap().last().cloned().expect("the selection is on the clipboard");
 
     u.app.run("file.new", json!({}));
-    if matches!(paste, Paste::Menu) {
+    if !matches!(paste, Paste::OverWindow) {
         u.app.run("variable.createCollection", json!({"name": "Other collection"}));
     }
     u.app.run("variable.createCollection", json!({"name": "Target"}));
@@ -120,9 +120,19 @@ fn cross_file_paste(paste: Paste) {
             click(&mut u, paste, PointerButton::Primary, Modifiers::NONE);
         }
         Paste::FocusedRow => {
-            let id = &u.app.session.doc().unwrap().variables.collection("Target").unwrap().id;
-            u.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("vars_collection", None::<&str>, id))));
-            u.frame(vec![]);
+            let other = row(&mut u, "Other collection");
+            click(&mut u, other, PointerButton::Primary, Modifiers::NONE);
+            assert!(u.app.ui.variables.as_ref().unwrap().order.is_empty(), "the displayed collection is empty");
+            // Tab also visits controls in the app behind the window.
+            for _ in 0..200 {
+                for pressed in [true, false] {
+                    u.frame(vec![Event::Key { key: Key::Tab, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }]);
+                }
+                if crate::a11y::focused_name(&u.ctx) == "Target" {
+                    break;
+                }
+            }
+            assert!(u.app.ui.variables.as_ref().unwrap().order.is_empty(), "Tab leaves the empty collection displayed");
             assert_eq!(crate::a11y::focused_name(&u.ctx), "Target");
             u.frame_with(vec![Event::Paste(text)], Modifiers::COMMAND);
         }
@@ -146,4 +156,43 @@ fn cross_file_paste(paste: Paste) {
     assert_eq!(variables(&u), before, "one undo takes both away");
     u.app.run("doc.nextTab", json!({}));
     assert_eq!(variables(&u), source, "the originals stay");
+}
+
+#[test]
+fn menu_and_keyboard_copy_mixed_selections_in_table_order() {
+    let mut s = Session::new();
+    s.execute("variable.createCollection", &json!({"name": "Base"})).unwrap();
+    s.execute("variable.create", &json!({"collection": "Base", "name": "inherited", "type": "number", "value": 1})).unwrap();
+    s.execute("variable.extendCollection", &json!({"collection": "Base", "name": "Extended"})).unwrap();
+    for name in ["first local", "second local"] {
+        s.execute("variable.create", &json!({"collection": "Extended", "name": name, "type": "number", "value": 2})).unwrap();
+    }
+    let copied = Arc::new(Mutex::new(Vec::new()));
+    let mut u = Ui::new(s);
+    u.app.services = Box::new(Copied(copied.clone()));
+    u.app.ui.variables = Some(crate::dialogs::variables_panel::Editor::on(Some("Extended".into())));
+    for _ in 0..5 {
+        u.frame(vec![]);
+    }
+    let second = row(&mut u, "second local");
+    click(&mut u, second, PointerButton::Primary, Modifiers::NONE);
+    let inherited = row(&mut u, "inherited");
+    click(&mut u, inherited, PointerButton::Primary, Modifiers::COMMAND);
+    for names in [vec!["inherited", "second local"], vec!["inherited", "first local", "second local"]] {
+        if names.len() == 3 {
+            let first = row(&mut u, "first local");
+            click(&mut u, first, PointerButton::Primary, Modifiers::COMMAND);
+        }
+        u.frame_with(vec![Event::Copy], Modifiers::COMMAND);
+        click(&mut u, inherited, PointerButton::Secondary, Modifiers::NONE);
+        let copy = row(&mut u, "Copy");
+        click(&mut u, copy, PointerButton::Primary, Modifiers::NONE);
+        let mut texts = copied.lock().unwrap();
+        assert_eq!(texts.len(), 2);
+        assert_eq!(texts[0], texts[1]);
+        let payload: serde_json::Value = serde_json::from_str(&texts[0]).unwrap();
+        let rows = payload["figcraftVariables"].as_array().unwrap();
+        assert_eq!(rows.iter().map(|r| r["name"].as_str().unwrap()).collect::<Vec<_>>(), names);
+        texts.clear();
+    }
 }
