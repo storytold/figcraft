@@ -100,7 +100,7 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   `.figcraft` path. Layers copied from another design app paste (`edit.pasteDesignLayers`, and
   Cmd/Ctrl+V when the clipboard's HTML holds a `.fig` canvas): read like a `.fig` file, with its
   warnings, size-checked (256 MB) before decoding. On desktop, the paste can restore missing
-  fills from signed image links on the clipboard. A read-only token in Preferences → Clipboard
+  fills from signed image links on the clipboard. A read-only token in Preferences → Integrations → Clipboard
   images also supports copies with expired or absent links. The paste reports unresolved fills.
 - **Fixed (2026-10-26, #1341):** generated FigJam sticky notes and shapes with text keep their
   background, text, typography, text paint and saved child bounds, including sticky author lines,
@@ -265,7 +265,7 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   messages and number formatting; CJK UI text on the web without the craft-fonts CJK build.
 - **Evidence (measured from source):** the layer landed 2026-10-11: catalogs in
   `crates/ui-egui/locales/` (measured 2026-11-03: 1,975 UI keys plus 641 command labels and 31
-  menu wordings, 2,647 entries), Preferences ▸ Language, `pref.language`; `en.toml` is complete,
+  menu wordings, 2,647 entries), Preferences ▸ General ▸ Language, `pref.language`; `en.toml` is complete,
   Spanish is held to completeness by the check, and the French, German, Brazilian Portuguese,
   Japanese, Korean, Simplified Chinese and Traditional Chinese machine drafts cover 95–100%
   (the Traditional Chinese draft covers all 2,647 entries; strings added since the other drafts

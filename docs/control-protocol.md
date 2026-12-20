@@ -28,7 +28,7 @@ app that can't write the file doesn't listen.
 **The agents channel.** While the person lets agents use FigCraft, the window also serves the same
 methods on a loopback port of the suite's agents channel (craft-libs
 `craft_automation::agents::AgentLink`, the same in every Craft app). The consent is the person's
-own: Preferences › AI agents… › Let AI agents use this window (`connectAgents` in the preferences,
+own: Preferences › Integrations › AI agents… › Let AI agents use this window (`connectAgents` in the preferences,
 off by default, as PhotoCraft saves it; a saved Control Port alone is no consent). Allow Agent Control off refuses agents either way. With the Craft suite's `AI-MCP` flag, the
 ArtCraft Launcher's agents switch decides instead. Only the person changes these: `pref.agents`
 refuses a change from any control-channel request (the agents channel, `--control`, the in-app
@@ -547,7 +547,7 @@ request, and `figcraft-cli mcp` sends it nothing else: the call fails and says t
 ### `app.quit {}`
 
 Close the app (every window, without asking about unsaved changes). Their changes are lost,
-unless Preferences ▸ Keep unsaved files when quitting (`pref.keepUnsaved`) is on and their recovery
+unless Preferences ▸ Files ▸ Keep unsaved files when quitting (`pref.keepUnsaved`) is on and their recovery
 copies could be written: then they open again, unsaved, at the next start. With that preference
 on, a copy that can't be written refuses the quit with an error and leaves the files open.
 

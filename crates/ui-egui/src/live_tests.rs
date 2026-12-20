@@ -114,6 +114,30 @@ impl Harness {
         }
     }
 
+    /// Preferences open, scrolled down a step at a time until `text` shows whole (the dialog
+    /// scrolls once it is taller than the window).
+    pub(crate) fn preferences_showing(&mut self, text: &str) -> Vec<Shape> {
+        self.app.ui.preferences = true;
+        let mut shapes = self.frames(3);
+        let over = text_center(&shapes, "Keep tool selected after use");
+        let bottom = self.ctx.content_rect().max.y - 40.0;
+        for _ in 0..40 {
+            if texts(&shapes).iter().any(|(t, p, size)| t == text && p.y + size.y < bottom) {
+                break;
+            }
+            let wheel = Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                source: egui::MouseWheelSource::Unknown,
+                delta: vec2(0.0, -60.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.frame(vec![Event::PointerMoved(over), wheel]);
+            shapes = self.frames(5);
+        }
+        shapes
+    }
+
     pub(crate) fn send(&mut self, e: Vec<LiveEvent>) {
         self.events.lock().unwrap().extend(e);
     }
