@@ -303,6 +303,29 @@ pub fn unreadable(name: &str) -> String {
     i18n::trf("Couldn't read {name}.", &[("name", &name)])
 }
 
+/// Whether the file at `path`, dropped or pasted from another app, can't be read because FigCraft
+/// runs in its Flatpak (`sandboxed`) and the file isn't in a folder the Flatpak can see. Another app
+/// hands over the file's path on the host; in the sandbox only the host folders granted in
+/// `packaging/linux/flatpak` are there, so the path of a file anywhere else is reported missing.
+/// Any other error (no permission, not a folder) isn't blamed on the sandbox.
+pub(crate) fn hidden_by_sandbox(path: &std::path::Path, sandboxed: bool) -> bool {
+    sandboxed && path.is_absolute() && matches!(path.try_exists(), Ok(false))
+}
+
+/// What the user is told about file `name` that [`hidden_by_sandbox`]: why, and the folders the
+/// Flatpak can see (the ones its manifests grant).
+pub(crate) fn sandbox_unreadable(name: &str) -> String {
+    i18n::trf(
+        "Couldn't read {name}: FigCraft can't see the folder it's in. Save or move it to Pictures, Documents or Downloads and try again.",
+        &[("name", &name)],
+    )
+}
+
+/// Whether FigCraft runs inside its Flatpak.
+pub(crate) fn in_flatpak() -> bool {
+    cfg!(target_os = "linux") && std::path::Path::new("/.flatpak-info").exists()
+}
+
 /// Why a document handed to a page hosting the browser build counts as not saved when the page
 /// never answered: it waited `ms` milliseconds (shown in seconds to a tenth: "1.5 seconds").
 pub fn save_unconfirmed(ms: u64) -> String {

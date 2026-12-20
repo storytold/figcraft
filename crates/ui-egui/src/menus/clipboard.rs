@@ -59,7 +59,14 @@ pub(crate) fn paste_event(app: &mut FigApp, event_text: Option<&str>, at: Option
         // pixels; a read error must not turn it into a successful paste of the icon.
         let image = if let Some(path) = file {
             let read = figcraft_engine::file_access::read_capped(&path, figcraft_doc::ImageData::MAX_BYTES)
-                .map_err(|e| e.to_string())
+                .map_err(|e| {
+                    if crate::services::hidden_by_sandbox(&path, crate::services::in_flatpak()) {
+                        let name = path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy());
+                        crate::services::sandbox_unreadable(&name)
+                    } else {
+                        e.to_string()
+                    }
+                })
                 .and_then(|bytes| with_pixel_size(bytes).ok_or_else(|| crate::unreadable(&path.to_string_lossy())));
             match read {
                 Ok(image) => Some(image),
