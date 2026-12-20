@@ -61,6 +61,7 @@ fn a_slot_defined_unassigned_takes_a_frame_later() {
     let body = idv(&ex(&mut s, "frame.create", json!({"x": 150, "y": 10, "width": 40, "height": 30, "parent": c, "name": "Body"})));
     // A layer that can't be a slot is still refused; the component alone defines it unassigned.
     refused(&mut s, "component.addProperty", json!({"id": c, "name": "Body", "type": "slot", "layer": title}));
+    refused(&mut s, "component.addProperty", json!({"id": c, "name": "Body", "type": "slot", "layer": "bad-id"}));
     ex(&mut s, "component.addProperty", json!({"id": c, "name": "Body", "type": "slot"}));
     let slot_props = |s: &mut Session| props_of(s, c).into_iter().filter(|p| p["name"] == "Body").collect::<Vec<_>>();
     assert_eq!(slot_props(&mut s)[0]["layers"], json!([]));

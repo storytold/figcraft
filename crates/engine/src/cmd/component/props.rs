@@ -9,6 +9,7 @@ use super::{
     variant_name, variant_options, variant_props, variant_set,
 };
 use crate::components::{instance_prop_list, prop_list};
+use crate::params::opt_id;
 
 /// Whether instance `id` has a component property `name` that a `kind` variable can drive (a
 /// boolean property takes a boolean variable, a text or variant property a string one).
@@ -285,8 +286,9 @@ pub(super) fn add_prop_for(cmd: &str, s: &mut Session, p: &Value) -> Result<Valu
     }
     let owner = Owner::resolve(doc, target).ok_or_else(|| bad(cmd, "select a component, a component set or a layer inside a component"))?;
     // A layer selected inside the component gets bound to the new property.
-    let layer = id(p, "layer")
-        .or_else(|| (target != owner.id() && !matches!(doc.node(target).map(|n| &n.kind), Some(NodeKind::Component { .. }))).then_some(target));
+    let layer = if t.eq_ignore_ascii_case("slot") { opt_id(cmd, p, "layer")? } else { id(p, "layer") };
+    let layer =
+        layer.or_else(|| (target != owner.id() && !matches!(doc.node(target).map(|n| &n.kind), Some(NodeKind::Component { .. }))).then_some(target));
     let comps = owner.components(doc);
     let variants = match &owner {
         Owner::Set(s) => variant_options(doc, *s),

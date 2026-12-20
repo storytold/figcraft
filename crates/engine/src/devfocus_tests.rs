@@ -72,6 +72,147 @@ fn focus_shows_one_frame_and_steps_through_ready_ones() {
 }
 
 #[test]
+fn leaving_focus_restores_the_entry_view_across_pages() {
+    let mut s = Session::new();
+    let first = s.page().unwrap();
+    let a = frame(&mut s, 0.0, "Login");
+    let second = idv(&ex(&mut s, "page.add", json!({"name": "Settings"})));
+    let b = frame(&mut s, 300.0, "Profile");
+    ex(&mut s, "node.set", json!({"ids": [a, b], "props": {"devStatus": "readyForDev"}}));
+    ex(&mut s, "page.select", json!({"id": first}));
+
+    for escape in [false, true] {
+        let view = &mut s.ds_mut().unwrap().view;
+        let entry = (-120.5, 480.0, if escape { 0.75 } else { 3.0 });
+        (view.cx, view.cy, view.zoom) = entry;
+        ex(&mut s, "dev.focus", json!({"id": a}));
+        ex(&mut s, "dev.focus", json!({"direction": "next"}));
+        assert_eq!(s.page().unwrap(), second);
+        s.ds_mut().unwrap().view.vh = 900.0;
+        if escape {
+            s.escape().unwrap();
+        } else {
+            ex(&mut s, "dev.unfocus", json!({}));
+        }
+        assert_eq!(focused(&s), None);
+        assert_eq!(s.page().unwrap(), first);
+        assert!(s.selection().is_empty());
+        let view = &s.ds().unwrap().view;
+        assert_eq!((view.cx, view.cy, view.zoom), entry);
+        assert_eq!(view.vh, 900.0);
+    }
+}
+
+#[test]
+fn switching_pages_by_hand_ends_focus_and_forgets_its_entry() {
+    let mut s = Session::new();
+    let first = s.page().unwrap();
+    let a = frame(&mut s, 0.0, "Login");
+    let second = idv(&ex(&mut s, "page.add", json!({"name": "Settings"})));
+    let b = frame(&mut s, 300.0, "Profile");
+    ex(&mut s, "node.set", json!({"ids": [a, b], "props": {"devStatus": "readyForDev"}}));
+    let on_second = ex(&mut s, "comment.add", json!({"x": 900, "y": 900, "text": "Second"}))["id"].clone();
+    ex(&mut s, "page.select", json!({"id": first}));
+    let on_first = ex(&mut s, "comment.add", json!({"x": 900, "y": 900, "text": "First"}))["id"].clone();
+    for route in ["page.select", "select.set", "comment.open"] {
+        ex(&mut s, "page.select", json!({"id": first}));
+        ex(&mut s, "dev.focus", json!({"id": a}));
+        ex(&mut s, "dev.focus", json!({"direction": "next"}));
+        let (there, back) = match route {
+            "page.select" => (json!({"id": first}), json!({"id": second})),
+            // The Ready for dev list selects a row, switching page.
+            "select.set" => (json!({"ids": [a]}), json!({"ids": [b]})),
+            _ => (json!({"id": on_first}), json!({"id": on_second})),
+        };
+        ex(&mut s, route, there);
+        ex(&mut s, route, back);
+        assert_eq!(s.page().unwrap(), second);
+        assert_eq!(focused(&s), None);
+        let view = s.ds().unwrap().view.clone();
+        ex(&mut s, "dev.unfocus", json!({}));
+        assert_eq!(s.page().unwrap(), second);
+        assert_eq!(s.ds().unwrap().view, view);
+        // The next focus starts from here, not from the forgotten entry.
+        ex(&mut s, "dev.focus", json!({"id": a}));
+        ex(&mut s, "dev.unfocus", json!({}));
+        assert_eq!(s.page().unwrap(), second);
+        assert_eq!(s.ds().unwrap().view, view);
+    }
+}
+
+#[test]
+fn a_version_preview_keeps_focus_and_its_entry_view() {
+    let mut s = Session::new();
+    let first = s.page().unwrap();
+    ex(&mut s, "page.add", json!({"name": "Settings"}));
+    ex(&mut s, "page.select", json!({"id": first}));
+    ex(&mut s, "file.saveVersion", json!({"name": "Before the frame"}));
+    let a = frame(&mut s, 0.0, "Login");
+    ex(&mut s, "node.set", json!({"ids": [a], "props": {"devStatus": "readyForDev"}}));
+    let view = &mut s.ds_mut().unwrap().view;
+    let entry = (-120.5, 480.0, 3.0);
+    (view.cx, view.cy, view.zoom) = entry;
+    ex(&mut s, "dev.focus", json!({"id": a}));
+    ex(&mut s, "version.preview", json!({"index": 0}));
+    // Browsing the preview's pages leaves the live focus session alone.
+    ex(&mut s, "view.nextPage", json!({}));
+    assert_ne!(s.page().unwrap(), first);
+    ex(&mut s, "version.exitPreview", json!({}));
+    assert_eq!(focused(&s), Some(a));
+    ex(&mut s, "dev.unfocus", json!({}));
+    assert_eq!(s.page().unwrap(), first);
+    let view = &s.ds().unwrap().view;
+    assert_eq!((view.cx, view.cy, view.zoom), entry);
+}
+
+#[test]
+fn a_version_preview_suspends_focus_on_a_frame_it_also_holds() {
+    let mut s = Session::new();
+    let first = s.page().unwrap();
+    let a = frame(&mut s, 0.0, "Login");
+    let second = idv(&ex(&mut s, "page.add", json!({"name": "Settings"})));
+    let b = frame(&mut s, 300.0, "Profile");
+    ex(&mut s, "node.set", json!({"ids": [a, b], "props": {"devStatus": "readyForDev"}}));
+    ex(&mut s, "file.saveVersion", json!({"name": "Both frames"}));
+    ex(&mut s, "page.select", json!({"id": first}));
+    let view = &mut s.ds_mut().unwrap().view;
+    let entry = (-120.5, 480.0, 3.0);
+    (view.cx, view.cy, view.zoom) = entry;
+    ex(&mut s, "dev.focus", json!({"id": a}));
+    ex(&mut s, "dev.focus", json!({"direction": "next"}));
+    ex(&mut s, "version.preview", json!({"index": 0}));
+    ex(&mut s, "view.prevPage", json!({}));
+    ex(&mut s, "view.nextPage", json!({}));
+    assert_eq!(s.page().unwrap(), second);
+    assert_eq!(focused(&s), None, "the preview shows no focus view");
+    s.escape().unwrap();
+    ex(&mut s, "dev.unfocus", json!({}));
+    assert!(s.execute("dev.focus", &json!({"id": a})).is_err(), "the preview's frames don't open in focus view");
+    assert_eq!(s.page().unwrap(), second, "the preview stays where it was");
+    ex(&mut s, "version.exitPreview", json!({}));
+    assert_eq!(focused(&s), Some(b));
+    s.escape().unwrap();
+    assert_eq!(s.page().unwrap(), first);
+    let view = &s.ds().unwrap().view;
+    assert_eq!((view.cx, view.cy, view.zoom), entry);
+}
+
+#[test]
+fn leaving_focus_skips_a_deleted_entry_page() {
+    let mut s = Session::new();
+    let first = s.page().unwrap();
+    let target = frame(&mut s, 0.0, "Login");
+    let entry = idv(&ex(&mut s, "page.add", json!({"name": "Temporary"})));
+    ex(&mut s, "dev.focus", json!({"id": target}));
+    ex(&mut s, "page.delete", json!({"id": entry}));
+    let view = s.ds().unwrap().view.clone();
+    ex(&mut s, "dev.unfocus", json!({}));
+    assert_eq!(focused(&s), None);
+    assert_eq!(s.page().unwrap(), first);
+    assert_eq!(s.ds().unwrap().view, view);
+}
+
+#[test]
 fn only_the_focused_frame_is_hit_and_escape_leaves() {
     let mut s = Session::new();
     let a = frame(&mut s, 0.0, "A");
