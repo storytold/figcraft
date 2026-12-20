@@ -58,7 +58,10 @@ fn center_of(n: &Node) -> Pos2 {
 fn click(u: &mut Ui, label: &str) {
     let all = nodes(u);
     let found = all.iter().find(|n| n.label() == Some(label) || n.value() == Some(label));
-    let at = center_of(found.unwrap_or_else(|| panic!("no control named {label}")));
+    let control = found.unwrap_or_else(|| panic!("no control named {label}"));
+    let bounds = control.bounds().unwrap();
+    assert!(bounds.y0 >= 0.0 && bounds.y1 <= f64::from(u.screen.y), "{label} must fit vertically in the window: {bounds:?}");
+    let at = center_of(control);
     u.button(at, true);
     u.button(at, false);
     u.frame(vec![]);
@@ -78,6 +81,43 @@ fn lines_on_the_area(u: &mut Ui) -> usize {
             _ => false,
         })
         .count()
+}
+
+#[test]
+fn contrast_stays_reachable_at_minimum_height_and_after_reopening() {
+    let mut u = picker_on_grey_text(None, None);
+    u.screen.y = 500.0;
+    let target = u.app.ui.picker.clone();
+    for open in [true, false, true] {
+        click(&mut u, "Contrast");
+        assert_eq!(u.app.session.prefs.contrast_open, open);
+    }
+    crate::colorpicker::close(&mut u.app);
+    u.frame(vec![]);
+    u.app.ui.picker = target;
+    click(&mut u, "Contrast");
+    assert!(!u.app.session.prefs.contrast_open);
+}
+
+#[test]
+fn enter_toggles_contrast_twice_without_moving_focus() {
+    use egui::accesskit::{Action, ActionRequest, TreeId};
+
+    let mut u = picker_on_grey_text(None, None);
+    nodes(&mut u);
+    let update = u.frame_output(vec![]).platform_output.accesskit_update.unwrap();
+    let (toggle, _) = update.nodes.into_iter().find(|(_, n)| n.label() == Some("Contrast")).unwrap();
+    u.frame(vec![egui::Event::AccessKitActionRequest(ActionRequest {
+        action: Action::Focus,
+        target_tree: TreeId::ROOT,
+        target_node: toggle,
+        data: None,
+    })]);
+    for open in [true, false] {
+        crate::component_swap_search_tests::key(&mut u, egui::Key::Enter);
+        assert_eq!(u.app.session.prefs.contrast_open, open);
+        assert_eq!(u.frame_output(vec![]).platform_output.accesskit_update.unwrap().focus, toggle);
+    }
 }
 
 #[test]
