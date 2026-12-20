@@ -603,6 +603,8 @@ mod library_builtin_tests;
 #[cfg(test)]
 mod library_mode_counts_tests;
 #[cfg(test)]
+mod library_moved_tests;
+#[cfg(test)]
 mod library_path_tests;
 #[cfg(test)]
 mod library_range_styles_tests;

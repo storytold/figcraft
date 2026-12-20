@@ -4,8 +4,9 @@
 //! value's variable button turns it into an alias of another variable (a library one too).
 //! A collection (this file's or a library's) can be extended: a collection of this file with its
 //! modes and variables, whose overridden values are marked (with a reset). Import and export read
-//! and write the variables JSON (or CSS). Everything goes through `variable.*` / `library.*`
-//! commands, so it's undoable and the same over MCP.
+//! and write the variables JSON (or CSS); a mode header's menu imports a file into that one mode.
+//! Everything goes through `variable.*` / `library.*` commands, so it's undoable and the same over
+//! MCP.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
@@ -455,7 +456,7 @@ fn header(app: &mut FigApp, ui: &mut Ui, open: &mut bool) {
         }
     });
     if widgets::button(&mut bar, tr("Import…"), false, true).on_hover_text(tr("Add or update collections from a variables JSON")).clicked() {
-        import_dialog(app);
+        import_dialog(app, None);
     }
     ui.painter().text(pos2(r.min.x + 16.0, r.center().y), Align2::LEFT_CENTER, tr("Local variables"), semibold(13.0), t.text);
     if widgets::icon_button_at(
@@ -542,13 +543,18 @@ pub(crate) fn import_params(file: &Value) -> Result<Value, String> {
 }
 
 /// Import a variables JSON or design tokens file picked in an open dialog: by its path, or by its
-/// contents where the platform picks contents (the browser).
-pub(crate) fn import_dialog(app: &mut FigApp) {
-    app.pick_file(tr("Import variables"), &["json"], true, |app, file| {
-        let params = match import_params(&file) {
+/// contents where the platform picks contents (the browser). `into` (collection, mode): every value
+/// goes into that one mode.
+pub(crate) fn import_dialog(app: &mut FigApp, into: Option<(String, String)>) {
+    app.pick_file(tr("Import variables"), &["json"], true, move |app, file| {
+        let mut params = match import_params(&file) {
             Ok(params) => params,
             Err(why) => return app.show_error(why),
         };
+        if let Some((collection, mode)) = into {
+            params["collection"] = json!(collection);
+            params["mode"] = json!(mode);
+        }
         let Some(r) = app.run("variable.import", params) else { return };
         let (added, updated) = (r["variables"].as_u64().unwrap_or(0), r["updated"].as_u64().unwrap_or(0));
         let skipped = r["warnings"].as_array().map_or(0, Vec::len);
@@ -625,6 +631,14 @@ fn focus_row(ui: &Ui, resp: &egui::Response, r: Rect, (name, path): (&str, &str)
     if path != name {
         crate::a11y::describe(resp, path);
     }
+    restore_row_focus(ui, resp, r, st);
+    if resp.has_focus() {
+        crate::a11y::own_focus(resp);
+        ui.painter().rect_stroke(r, CornerRadius::same(5), Stroke::new(2.0, Tokens::get(ui.ctx()).focus), StrokeKind::Inside);
+    }
+}
+
+fn restore_row_focus(ui: &Ui, resp: &egui::Response, r: Rect, st: &mut Editor) {
     let due = st.focus == Some(resp.id);
     if due {
         st.focus = None;
@@ -632,10 +646,6 @@ fn focus_row(ui: &Ui, resp: &egui::Response, r: Rect, (name, path): (&str, &str)
     }
     if due || resp.gained_focus() {
         scroll_to_row(ui, r);
-    }
-    if resp.has_focus() {
-        crate::a11y::own_focus(resp);
-        ui.painter().rect_stroke(r, CornerRadius::same(5), Stroke::new(2.0, Tokens::get(ui.ctx()).focus), StrokeKind::Inside);
     }
 }
 
@@ -1367,19 +1377,7 @@ fn table(app: &mut FigApp, ui: &mut Ui, view: &View, st: &mut Editor) {
         if view.editable() { ui.painter().layout_no_wrap(tr("+ Create variable").to_string(), regular(11.0), t.text).size().x + 24.0 } else { 0.0 };
     let (field_w, top_create) = header_widths(sr.width(), create_w);
     let field = Rect::from_min_size(pos2(sr.min.x + 16.0, sr.center().y - 12.0), vec2(field_w, 24.0));
-    ui.painter().rect_filled(field, CornerRadius::same(5), t.field);
-    icons::paint(ui.painter(), Rect::from_center_size(pos2(field.min.x + 13.0, field.center().y), vec2(12.0, 12.0)), Icon::Search, t.icon_secondary);
-    let mut child = ui.new_child(
-        UiBuilder::new().max_rect(Rect::from_min_max(pos2(field.min.x + 24.0, field.min.y + 4.0), pos2(field.max.x - 4.0, field.max.y - 4.0))),
-    );
-    let r = child.add(
-        egui::TextEdit::singleline(&mut st.query)
-            .frame(egui::Frame::NONE)
-            .hint_text(tr("Search"))
-            .font(regular(11.0))
-            .align(egui::Align2::LEFT_CENTER),
-    );
-    crate::widgets::select_all_on_focus(ui, &r, &st.query);
+    widgets::search_box(ui, field, Id::unique("variables_search"), &mut st.query, tr("Search"));
     let menu = Rect::from_min_size(pos2(field.max.x + 8.0, field.min.y), vec2(120.0, field.height()));
     sort_menu(&mut ui.new_child(UiBuilder::new().max_rect(menu)), coll, st);
     let note = Rect::from_min_max(pos2(menu.max.x + 16.0, sr.min.y + 8.0), pos2(sr.max.x - 16.0, sr.max.y - 8.0));
@@ -1589,8 +1587,9 @@ fn new_group(vars: &Variables, coll: &Collection, picked: &[&Variable]) -> Optio
     Some((group, steps))
 }
 
-/// Draw a collection's mode header row with rename, duplicate, reorder and delete actions
-/// and an add-mode button when the collection is editable and not extended.
+/// Draw a collection's mode header row with an import-into-mode action when the collection is of
+/// this file, rename, duplicate, reorder and delete actions and an add-mode button when it is
+/// editable and not extended.
 fn header_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st: &mut Editor, width: f32) {
     let t = Tokens::get(ui.ctx());
     // An extended collection has the modes of the one it extends.
@@ -1620,10 +1619,19 @@ fn header_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
             st.sort_before = st.sort.clone();
             st.sort = Some(Sort::clicked(st.sort.as_ref(), Some(&m.id)));
         }
-        if !editable {
+        if !view.editable() {
             continue;
         }
-        crate::right::context_popup(&resp).show(|ui| {
+        restore_row_focus(ui, &resp, cell, st);
+        let closed = crate::right::row_menu(&resp, cell, |ui| {
+            // Extended collections too: values that differ from the inherited ones become overrides.
+            if menu_item(ui, tr("Import into this mode…"), "") {
+                import_dialog(app, Some((coll.id.clone(), m.id.clone())));
+                ui.close();
+            }
+            if !editable {
+                return;
+            }
             if menu_item(ui, tr("Rename mode"), "") {
                 start_rename(st, target.clone());
                 ui.close();
@@ -1653,6 +1661,9 @@ fn header_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
                 ui.close();
             }
         });
+        if closed {
+            st.give_back(resp.id);
+        }
     }
     let x = r.min.x + NAME_W + coll.modes.len() as f32 * MODE_W;
     if editable

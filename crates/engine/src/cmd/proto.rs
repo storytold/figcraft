@@ -71,7 +71,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let name = start_flow(doc, page, start, string(p, "name"))?;
             Ok(json!({"name": name, "start": start}))
         }),
-        spec!("proto.flow.rename", "Rename flow", "{start, name?, description?}", true, |s, p| {
+        spec!("proto.flow.rename", "Rename flow", "{start, name?, description?, formatted?: the description is Markdown}", true, |s, p| {
             let cmd = "proto.flow.rename";
             let start = req_id(cmd, p, "start")?;
             let name = string(p, "name").map(|n| n.trim().to_string());
@@ -87,6 +87,9 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             if let Some(d) = desc {
                 f.description = d;
+            }
+            if let Some(on) = boolean(p, "formatted") {
+                f.formatted = on;
             }
             ok()
         }),
@@ -129,11 +132,12 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "proto.preview",
             "Open prototype preview",
-            "{start? (frame id; default as proto.present), window? (true: in an OS window of its own, for another screen, where the app can open one; default false)}  a floating preview pane over the canvas that follows edits live",
+            "{start? (frame id; default as proto.present), window? (true: in an OS window of its own, for another screen, where the app can open one; default false), follow? (true: the editor selects and shows each screen the prototype reaches; default false)}  a floating preview pane over the canvas that follows edits live",
             false,
             |s, p| {
                 let start = start_frame(s, p, "proto.preview")?;
-                s.request_ui("preview", json!({"start": start, "window": boolean(p, "window").unwrap_or(false)}));
+                let (window, follow) = (boolean(p, "window").unwrap_or(false), boolean(p, "follow").unwrap_or(false));
+                s.request_ui("preview", json!({"start": start, "window": window, "follow": follow}));
                 Ok(json!({"start": start}))
             }
         ),
@@ -363,7 +367,8 @@ fn start_frame(s: &Session, p: &Value, cmd: &str) -> Result<NodeId> {
 }
 
 /// Start a flow at top-level frame `start` of `page`, named `name` (blank or none: the first unused
-/// "Flow N"); a flow already starting there stays as it is. Returns the flow's name.
+/// "Flow N"); a flow already starting there stays as it is. Returns the flow's name. A new flow's
+/// description is formatted (it has nothing written before formatting to keep as it is).
 pub(super) fn start_flow(doc: &mut Document, page: NodeId, start: NodeId, name: Option<String>) -> Result<String> {
     let NodeKind::Page { flows, .. } = &mut doc.get_mut(page)?.kind else { return Ok(String::new()) };
     if let Some(f) = flows.iter().find(|f| f.start == start) {
@@ -376,7 +381,7 @@ pub(super) fn start_flow(doc: &mut Document, page: NodeId, start: NodeId, name: 
         }
         format!("Flow {k}")
     });
-    flows.push(Flow { name: name.clone(), start, description: String::new() });
+    flows.push(Flow { name: name.clone(), start, description: String::new(), formatted: true });
     Ok(name)
 }
 
@@ -974,6 +979,12 @@ mod tests {
         let flows = page_flows(&s);
         assert_eq!(flows.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Flow 1", "Checkout"]);
         assert_eq!(flows[1].description, "Pay");
+        assert!(flows[1].formatted, "a new flow's description is formatted");
+        s.execute("proto.flow.rename", &json!({"start": b, "formatted": false})).unwrap();
+        assert!(!page_flows(&s)[1].formatted);
+        // Changing the name or the description alone keeps the description's mode.
+        s.execute("proto.flow.rename", &json!({"start": b, "name": "Pay", "description": "**Pay**"})).unwrap();
+        assert!(!page_flows(&s)[1].formatted);
         assert!(s.execute("proto.flow.rename", &json!({"start": b, "name": "  "})).is_err());
         assert!(s.execute("proto.flow.rename", &json!({"start": 4242, "name": "x"})).is_err());
         // Only top-level frames start flows.
