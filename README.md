@@ -198,7 +198,7 @@ exposes to agents, and exported at 2x by FigCraft's own renderer. The source fil
     </td>
     <td width="50%" valign="top">
       <h3>Paints and effects</h3>
-      Solid, linear, radial, angular and diamond gradients with on-canvas handles, image fills (fill, fit, crop, tile) with adjustments and presets, video fills (MP4 and MOV with H.264, and WebM with VP9, VP8 or AV1, in the desktop app) that you play, pause and scrub from the fill picker to preview them on the canvas without changing the file, multiple fills and strokes, every blend mode, drop and inner shadows (spread offsets the outline exactly), layer and background blur (uniform or progressive), noise (mono, duo, multi), texture, shader (generated waves, rings, swirl or plasma between two colours) and glass (refraction, dispersion, frost, light), masks. Turn on **Preferences ▸ Show new masks by default** to keep the mask layer visible under the layers it masks. You can change **Show mask** for an individual mask in Appearance. Files are sRGB or Display P3, with exports tagged with the file's colour profile.
+      Solid, linear, radial, angular and diamond gradients with on-canvas handles, image fills (fill, fit, crop, tile) with adjustments and presets, video fills (MP4 and MOV with H.264, and WebM with VP9, VP8 or AV1, in the desktop app) that you play, pause and scrub from the fill picker to preview them on the canvas without changing the file, multiple fills and strokes, every blend mode, drop and inner shadows (spread offsets the outline exactly), layer and background blur (uniform or progressive), noise (mono, duo, multi), texture, shader (generated waves, rings, swirl or plasma between two colours) and glass (refraction, dispersion, frost, light), masks. Turn on **Preferences ▸ General ▸ Show new masks by default** to keep the mask layer visible under the layers it masks. You can change **Show mask** for an individual mask in Appearance. Files are sRGB or Display P3, with exports tagged with the file's colour profile.
     </td>
   </tr>
   <tr>
@@ -230,7 +230,7 @@ figcraft-cli run build-card.json --out card.figcraft
 # Every command, with its parameters
 figcraft-cli commands --filter autoLayout
 
-# Let an agent work in the open window over MCP (once agents are on in Preferences › AI agents,
+# Let an agent work in the open window over MCP (once agents are on in Preferences › Integrations › AI agents,
 # or in the ArtCraft Launcher's switch with the suite's AI-MCP flag)
 figcraft-cli mcp --automation-read-root AGENT_FOLDER --automation-write-root AGENT_FOLDER
 # Or headless: the files its calls name stay inside these folders (docs/mcp.md lists the exceptions)
