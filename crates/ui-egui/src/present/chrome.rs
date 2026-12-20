@@ -812,7 +812,7 @@ impl Pane {
             return;
         }
         let refocus = ds
-            .focus
+            .focused()
             .filter(|f| *f != frame && ds.doc.page_of(*f) == ds.doc.page_of(frame))
             .map(|_| figcraft_engine::devinspect::has_status(&ds.doc, frame));
         let elsewhere = ds.doc.page_of(frame).filter(|p| *p != ds.page);
@@ -885,7 +885,7 @@ pub(super) fn overlaps(a: Rect, b: Rect) -> bool {
 /// `b` largest, in canvas points, clear of `top` and `bottom` points at the canvas's top and bottom
 /// (Focus view's bar, the bottom toolbar). `None` when the pane covers none of that area or all of it.
 pub(super) fn beside_pane(canvas: Rect, pane: Rect, top: f32, bottom: f32, b: figcraft_geom::Rect) -> Option<Rect> {
-    let area = Rect::from_min_max(pos2(canvas.min.x, canvas.min.y + top.max(0.0)), pos2(canvas.max.x, canvas.max.y - bottom.max(0.0)));
+    let area = usable_canvas(canvas, top, bottom);
     if !overlaps(area, pane) {
         return None;
     }
@@ -902,6 +902,10 @@ pub(super) fn beside_pane(canvas: Rect, pane: Rect, top: f32, bottom: f32, b: fi
         // the one that shows it largest.
         .max_by(|x, y| fits(*x, b).cmp(&fits(*y, b)).then(fit_zoom(*x, b).total_cmp(&fit_zoom(*y, b))))
         .map(|r| r.translate(-canvas.min.to_vec2()))
+}
+
+fn usable_canvas(canvas: Rect, top: f32, bottom: f32) -> Rect {
+    Rect::from_min_max(pos2(canvas.min.x, canvas.min.y + top.max(0.0)), pos2(canvas.max.x, canvas.max.y - bottom.max(0.0)))
 }
 
 /// Whether page rectangle `b` fits whole in `free` at the smallest zoom, without margins.
@@ -1039,6 +1043,7 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
     let entering_text = ds.text_edit.is_some() || ctx.text_edit_focused();
     let can_pop = pops_out(ctx);
     let windowed = pane.window && can_pop;
+    let usable = usable_canvas(canvas, if ds.focused().is_some() { FOCUS_BAR_H } else { 0.0 }, ds.view.bottom_inset as f32);
     let chrome = Chrome {
         pane: true,
         bar_h: 36.0,
@@ -1087,6 +1092,17 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
             crate::clock::repaint_in(ctx, until - now);
         }
     } else {
+        let mut bounds = ctx.content_rect();
+        // If the previous layout hid the entire canvas, leave its left half for the
+        // followed frame. Fit against the window's actual bounds after this layout.
+        if pane.follow
+            && let Some((_, last)) = &mut pane.fitting
+            && usable.is_positive()
+            && ctx.memory(|m| m.area_rect(pane_id()).is_some_and(|r| r.contains_rect(usable)))
+        {
+            bounds.min.x = usable.center().x;
+            *last = Rect::NOTHING;
+        }
         egui::Window::new(tr("Prototype preview"))
             .id(pane_id())
             .title_bar(false)
@@ -1095,7 +1111,7 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
             .default_size(vec2(320.0, 600.0))
             .min_size(vec2(220.0, 260.0))
             .default_pos(pos2(canvas.max.x - 336.0, canvas.min.y + 16.0))
-            .constrain_to(ctx.content_rect())
+            .constrain_to(bounds)
             .frame(egui::Frame::window(&style).fill(t.panel).inner_margin(egui::Margin::same(0)))
             .show(ctx, |ui| {
                 let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());

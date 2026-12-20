@@ -1189,6 +1189,24 @@ fn a_detail_rendering_slower_than_the_display_is_waited_for_while_a_shader_plays
     go_tx.send(()).unwrap();
 }
 
+fn shown_beside_pane(u: &Ui, frame: NodeId) -> bool {
+    let ds = u.app.session.ds().unwrap();
+    let r = ds.doc.world_bounds(frame).unwrap();
+    let at = |x: f64, y: f64| {
+        let (sx, sy) = ds.view.page_to_screen(x, y);
+        u.app.canvas.rect.min + vec2(sx as f32, sy as f32)
+    };
+    let on_screen = Rect::from_min_max(at(r.x0, r.y0), at(r.x1, r.y1));
+    u.app.canvas.rect.contains_rect(on_screen) && !super::chrome::overlaps(on_screen, u.pane())
+}
+
+fn click_pane(u: &mut Ui) {
+    let at = u.pane().center();
+    u.button(at, true);
+    u.button(at, false);
+    u.frames(3, Vec::new);
+}
+
 /// With Follow on, a hotspot in the preview pane that leads to an off-screen frame selects that
 /// frame in the editor and brings it into view beside the pane, keeping the way back; with it off
 /// the canvas stays. Turning it on from the keyboard shows the screen reached already.
@@ -1200,30 +1218,13 @@ fn preview_pane_follow_selects_and_shows_the_screen_reached() {
     u.run("proto.interaction.add", json!({"id": a, "trigger": {"type": "onClick"}, "action": {"type": "navigate", "dest": b}}));
     u.run("proto.preview", json!({}));
     u.frames(3, Vec::new);
-    // B on screen: inside the canvas and clear of the floating pane.
-    let shown_beside_pane = |u: &Ui| {
-        let ds = u.app.session.ds().unwrap();
-        let r = ds.doc.world_bounds(b).unwrap();
-        let at = |x: f64, y: f64| {
-            let (sx, sy) = ds.view.page_to_screen(x, y);
-            u.app.canvas.rect.min + vec2(sx as f32, sy as f32)
-        };
-        let on_screen = Rect::from_min_max(at(r.x0, r.y0), at(r.x1, r.y1));
-        u.app.canvas.rect.contains_rect(on_screen) && !super::chrome::overlaps(on_screen, u.pane())
-    };
-    let click = |u: &mut Ui| {
-        let at = u.pane().center();
-        u.button(at, true);
-        u.button(at, false);
-        u.frames(2, Vec::new);
-    };
     // Off (the default): the prototype moves on, the editor stays where it was.
     let view = u.app.session.ds().unwrap().view.clone();
-    click(&mut u);
+    click_pane(&mut u);
     assert_eq!(u.preview()["current"], json!(b));
     assert_eq!(u.app.session.selection(), vec![card]);
     assert_eq!(u.app.session.ds().unwrap().view, view);
-    assert!(!shown_beside_pane(&u), "B starts off-screen");
+    assert!(!shown_beside_pane(&u, b), "B starts off-screen");
     // Turned on from the keyboard (the button keeps the focus): B, reached already, is shown.
     u.ctx.enable_accesskit();
     let tree = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update");
@@ -1236,18 +1237,18 @@ fn preview_pane_follow_selects_and_shows_the_screen_reached() {
     u.frames(2, Vec::new);
     assert!(u.app.ui.preview.as_ref().unwrap().follow);
     assert_eq!(u.app.session.selection(), vec![b]);
-    assert!(shown_beside_pane(&u));
+    assert!(shown_beside_pane(&u, b));
     assert_eq!(u.preview()["history"], json!([a]), "playback keeps the way back");
     // On: the same connection played again selects B and shows it beside the pane, not behind it.
     let now = u.time;
     u.app.ui.preview.as_mut().unwrap().player.restart(a, now);
     u.frames(2, Vec::new);
     assert_eq!(u.app.session.selection(), vec![a], "the restarted screen is followed too");
-    click(&mut u);
+    click_pane(&mut u);
     assert_eq!(u.preview()["current"], json!(b), "not restarted by the editor's new selection");
     assert_eq!(u.preview()["history"], json!([a]));
     assert_eq!(u.app.session.selection(), vec![b]);
-    assert!(shown_beside_pane(&u));
+    assert!(shown_beside_pane(&u, b));
 }
 
 /// Where page rectangle `b` lands on screen when followed beside `pane` on `canvas`, with `top` and
@@ -1312,6 +1313,50 @@ fn preview_pane_follow_moves_the_focus_view_to_the_screen_reached() {
     assert_eq!(u.preview()["current"], json!(b));
     let ds = u.app.session.ds().unwrap();
     assert_eq!((ds.focused(), ds.selection.clone()), (Some(b), vec![b]));
+}
+
+#[test]
+fn preview_pane_follow_makes_room_when_the_pane_covers_the_canvas() {
+    let (mut u, a, b, _) = crate::present_tests::setup();
+    u.size = vec2(820.0, 540.0);
+    u.run("node.set", json!({"id": b, "props": {"x": 9000, "y": 7000}}));
+    u.run("proto.interaction.add", json!({"id": a, "trigger": {"type": "onClick"}, "action": {"type": "navigate", "dest": b}}));
+    u.run("proto.preview", json!({"start": a, "follow": true}));
+    u.frames(3, Vec::new);
+
+    // Lay out the saved preview window at the full size of the editor.
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, u.size);
+    let _ = u.ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        egui::Window::new("Preview").id(pane_id()).title_bar(false).fixed_rect(screen).show(ui.ctx(), |ui| {
+            ui.allocate_space(ui.available_size());
+        });
+    });
+    u.frames(3, Vec::new);
+    assert!(u.pane().contains_rect(u.app.canvas.rect), "{:?} over {:?}", u.pane(), u.app.canvas.rect);
+    click_pane(&mut u);
+    assert_eq!(u.app.session.selection(), vec![b]);
+    assert!(shown_beside_pane(&u, b));
+    assert_eq!(u.preview()["history"], json!([a]));
+    u.app.ui.preview.as_mut().unwrap().player.back(u.time);
+    u.frames(2, Vec::new);
+    assert_eq!(u.app.session.selection(), vec![a]);
+}
+
+#[test]
+fn preview_pane_follow_reveals_the_saved_screen_while_live_focus_is_suspended() {
+    let (mut u, a, b, _) = crate::present_tests::setup();
+    u.run("node.set", json!({"ids": [a, b], "props": {"devStatus": "readyForDev"}}));
+    u.run("proto.interaction.add", json!({"id": a, "trigger": {"type": "onClick"}, "action": {"type": "navigate", "dest": b}}));
+    u.run("file.saveVersion", json!({"name": "Both screens"}));
+    u.run("dev.focus", json!({"id": a}));
+    u.run("version.preview", json!({"index": 0}));
+    u.run("proto.preview", json!({"start": a, "follow": true}));
+    u.frames(3, Vec::new);
+    click_pane(&mut u);
+    assert_eq!(u.app.session.selection(), vec![b]);
+    assert!(shown_beside_pane(&u, b));
+    u.run("version.exitPreview", json!({}));
+    assert_eq!(u.app.session.ds().unwrap().focused(), Some(a));
 }
 
 /// Automation turns following on and off in the open pane (`ui.set {previewFollow}`) and reads it
