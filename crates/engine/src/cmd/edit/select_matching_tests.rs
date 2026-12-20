@@ -61,6 +61,20 @@ fn the_icon_at_the_same_place_in_each_screen_of_the_section_only() {
 }
 
 #[test]
+fn matching_skips_a_nested_section_beside_the_screen() {
+    let mut s = Session::new();
+    let outer = section(&mut s, 0.0);
+    let (_, icons, _) = screen(&mut s, outer, "Home", 1);
+    let inner = id_of(&ex(&mut s, "node.create", json!({"type": "section", "parent": outer}))["id"]).unwrap();
+    let header = make(&mut s, "frame.create", Some(inner), "Header");
+    let nested = make(&mut s, "shape.rectangle", Some(header), "Icon");
+    assert_eq!(s.doc().unwrap().node(inner).unwrap().parent, Some(outer), "the inner section sits in the outer one");
+
+    assert_eq!(matching(&mut s, icons[0]), [icons[0]]);
+    assert!(!s.selection().contains(&nested));
+}
+
+#[test]
 fn an_extra_ancestor_or_another_type_is_no_match() {
     let mut s = Session::new();
     let sec = section(&mut s, 0.0);

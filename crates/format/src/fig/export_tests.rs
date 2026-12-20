@@ -586,7 +586,7 @@ pub(super) fn generate(seed: u64) -> Document {
         }
         let start = g.doc.node(*page).unwrap().children.iter().copied().find(|c| g.frames.contains(c));
         if let (Some(start), Some(NodeKind::Page { flows, .. })) = (start, g.doc.node_mut(*page).map(|n| &mut n.kind)) {
-            flows.push(Flow { name: "Main flow".into(), start, description: String::new() });
+            flows.push(Flow { name: "Main flow".into(), start, description: String::new(), formatted: false });
         }
     }
     g.interactions();

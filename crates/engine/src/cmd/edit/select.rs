@@ -132,18 +132,19 @@ pub(super) fn select_sibling(s: &mut Session, dir: i64) -> Result<Value> {
 /// previews the same set before the command runs.
 pub fn matching_layers(doc: &Document, page: NodeId, sel: &[NodeId]) -> Vec<NodeId> {
     let Some(&first) = sel.first() else { return Vec::new() };
+    let is_scope = |n: &Node| n.id == page || matches!(n.kind, figcraft_doc::NodeKind::Section { .. } | figcraft_doc::NodeKind::ComponentSet { .. });
     // The chain from the top-level layer down to `first`, and what holds that top-level layer.
     let mut path = vec![first];
     let scope = loop {
         let Some(p) = path.last().and_then(|i| doc.node(*i)).and_then(|n| n.parent).and_then(|p| doc.node(p)) else { return Vec::new() };
-        if p.id == page || matches!(p.kind, figcraft_doc::NodeKind::Section { .. } | figcraft_doc::NodeKind::ComponentSet { .. }) {
+        if is_scope(p) {
             break p;
         }
         path.push(p.id);
     };
     path.reverse();
     let leaf = path.len() - 1;
-    let alike = |a: &Node, b: &Node, k: usize| a.name == b.name && (k < leaf || a.kind.type_name() == b.kind.type_name());
+    let alike = |a: &Node, b: &Node, k: usize| a.name == b.name && if k < leaf { !is_scope(a) } else { a.kind.type_name() == b.kind.type_name() };
     // The children of `parent` alike to `n` at level `k`, in the layer order.
     let alike_in = |parent: NodeId, n: &Node, k: usize| -> Vec<NodeId> {
         doc.node(parent).map_or_else(Vec::new, |p| p.children.iter().copied().filter(|c| doc.node(*c).is_some_and(|c| alike(c, n, k))).collect())
@@ -159,7 +160,13 @@ pub fn matching_layers(doc: &Document, page: NodeId, sel: &[NodeId]) -> Vec<Node
         let Some(rank) = alike_in(w[0], n, k + 1).iter().position(|c| *c == w[1]) else { return Vec::new() };
         steps.push((n, k + 1, rank));
     }
-    scope.children.iter().filter_map(|t| steps.iter().try_fold(*t, |at, (n, k, rank)| alike_in(at, n, *k).get(*rank).copied())).collect()
+    scope
+        .children
+        .iter()
+        .copied()
+        .filter(|t| doc.node(*t).is_some_and(|n| !is_scope(n)))
+        .filter_map(|t| steps.iter().try_fold(t, |at, (n, k, rank)| alike_in(at, n, *k).get(*rank).copied()))
+        .collect()
 }
 
 pub(super) fn select_matching(s: &mut Session, _p: &Value) -> Result<Value> {

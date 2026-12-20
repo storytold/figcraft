@@ -5,7 +5,7 @@ author, source and licence. `cargo xtask assets` fails if a file under `assets/`
 `docs/images/` is missing from this list.
 
 FigCraft's user-interface icons are drawn in code (`crates/ui-egui/src/icons.rs`): original work,
-MIT OR Apache-2.0. No third-party icon sets are used.
+MIT OR Apache-2.0. The optional libraries below are for use in documents.
 
 ## Assets in this repository
 
@@ -16,6 +16,13 @@ MIT OR Apache-2.0. No third-party icon sets are used.
 | `docs/images/` (all screenshots and exports: `shot-*.png`, `art-*.png`) | FigCraft contributors | Screenshots of FigCraft showing synthetic demo documents made in FigCraft, and PNG exports of those documents by FigCraft's renderer | MIT OR Apache-2.0 | No third-party artwork |
 | `assets/libraries/` (`ui-kit.json`, `ui-kit.figcraft`) | FigCraft contributors | Original work: the built-in UI kit library, made in FigCraft by running the command script `ui-kit.json` with `figcraft-cli run` (see [`assets/libraries/README.md`](assets/libraries/README.md)); invented copy, shapes and colours, no images, no embedded fonts, no third-party kit | MIT OR Apache-2.0 | Text names Inter (OFL, from craft-fonts or the system); the font itself is not embedded |
 | `examples/*.figcraft` | FigCraft contributors | Synthetic demo documents built through FigCraft's command API; invented copy, shapes and vectors drawn from scratch, no images or embedded fonts | MIT OR Apache-2.0 | Text uses Inter (OFL, from craft-fonts or the system); no third-party artwork |
+
+## Icon libraries downloaded on request
+
+| Path | Author | Source | Licence | Notes |
+|---|---|---|---|---|
+| `FigCraft/Icons/hugeicons/` (app data) | Hugeicons | [Hugeicons Free, Stroke Rounded](https://github.com/hugeicons/hugeicons/tree/main/packages/core-free-icons), [@hugeicons/core-free-icons 4.5.0](https://registry.npmjs.org/@hugeicons/core-free-icons/-/core-free-icons-4.5.0.tgz) | MIT, copyright (c) 2025 Hugeicons, full text in `NOTICE` | On request, FigCraft verifies the archive, converts the icon data to SVG and keeps `LICENSE.md` as `LICENSE` beside the icons. No icons are bundled. |
+| `crates/engine/src/icons_tests.rs` (`MARK`) | FigCraft contributors | Original synthetic path and circle in the package's data format, packed by `tgz` in the test | MIT OR Apache-2.0 | No third-party geometry |
 
 ## Fonts (build input, not in this repository)
 
@@ -37,6 +44,23 @@ The central catalog also contains Adobe-authored Source Sans 3 and Source Serif 
 FigCraft filters both families from every build in accordance with its asset policy.
 
 egui's default fonts (compiled into the `egui`/`epaint` crates) keep their own licences (OFL / Apache-2.0 / Ubuntu Font Licence); see those crates.
+
+## FreeBSD package dependencies (not bundled)
+
+The FreeBSD `.pkg` declares these system packages as dependencies in
+[`packaging/freebsd/runtime-deps`](packaging/freebsd/runtime-deps). `pkg` installs them from the
+FreeBSD package repository; no file of theirs is in this repository or in the package. Licences
+are as the FreeBSD ports declare them.
+
+| Package | Licence | FreeBSD port | Use |
+|---|---|---|---|
+| `fontconfig` | MIT | `x11-fonts/fontconfig` | System font lookup (fontique) |
+| `libX11`, `libXcursor`, `libXi` | MIT | `x11/libX11`, `x11/libXcursor`, `x11/libXi` | X11 windowing and input (winit) |
+| `libxkbcommon` | MIT | `x11/libxkbcommon` | Keyboard layouts (winit) |
+| `wayland` | MIT | `graphics/wayland` | Wayland windowing (winit) |
+| `vulkan-loader` | Apache-2.0 | `graphics/vulkan-loader` | Vulkan rendering (wgpu) |
+| `libglvnd` | MIT AND Apache-2.0 | `graphics/libglvnd` | `libEGL.so.1` and `libGL.so.1` for the OpenGL fallback |
+| `mesa-libs`, `mesa-dri` | MIT | `graphics/mesa-libs`, `graphics/mesa-dri` | EGL implementation and GPU drivers |
 
 ## egui dependency font icons
 
