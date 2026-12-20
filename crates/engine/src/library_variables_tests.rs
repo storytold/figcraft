@@ -861,6 +861,51 @@ fn accepting_updates_keeps_variables_only_library_styles_use() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+#[test]
+fn refreshing_a_linked_component_keeps_retired_modes_cleared() {
+    let d = dir("retired-component");
+    let theme_path = path_str(&d.join("theme.figcraft"));
+    let kit_path = path_str(&d.join("kit.figcraft"));
+    let mut tokens = Session::new();
+    theme(&mut tokens);
+    ex(&mut tokens, "variable.addMode", json!({"collection": "Theme", "name": "Brand"}));
+    ex(&mut tokens, "variable.set", json!({"variable": "primary", "mode": "Brand", "value": "#ff00ff"}));
+    let theme_id = publish_to(&mut tokens, &theme_path);
+
+    let mut kit = Session::new();
+    ex(&mut kit, "library.add", json!({"path": theme_path}));
+    let chip = idv(&ex(&mut kit, "frame.create", json!({"name": "Chip", "x": 0, "y": 0, "width": 40, "height": 20})));
+    ex(&mut kit, "library.bindVariable", json!({"library": theme_id, "variable": "primary", "field": "fill", "ids": [chip]}));
+    ex(&mut kit, "library.setVariableMode", json!({"library": theme_id, "collection": "Theme", "mode": "Brand", "ids": [chip]}));
+    let main = idv(&ex(&mut kit, "component.create", json!({"ids": [chip]})));
+    let kit_id = publish_to(&mut kit, &kit_path);
+
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": theme_path}));
+    ex(&mut s, "library.add", json!({"path": kit_path}));
+    let outer = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
+    ex(&mut s, "library.setVariableMode", json!({"library": theme_id, "collection": "Theme", "mode": "Dark", "ids": [outer]}));
+    let inst = idv(&ex(&mut s, "library.place", json!({"library": kit_id, "component": "Chip", "x": 0, "y": 0})));
+    ex(&mut s, "node.reparent", json!({"ids": [inst], "parent": outer}));
+    assert_eq!(fill(&s, inst), "FF00FF");
+
+    ex(&mut tokens, "variable.removeMode", json!({"collection": "Theme", "mode": "Brand"}));
+    republish(&mut tokens);
+    ex(&mut kit, "node.set", json!({"ids": [main], "props": {"name": "Chip v2"}}));
+    republish(&mut kit);
+    let updated = ex(&mut s, "library.acceptUpdates", json!({}));
+    assert_eq!(updated["collections"], 1);
+    assert_eq!(updated["components"], 1);
+    assert_eq!(fill(&s, inst), "FFFFFF");
+
+    let path = path_str(&d.join("app.figcraft"));
+    ex(&mut s, "file.saveAs", json!({"path": path}));
+    let mut reopened = Session::empty();
+    ex(&mut reopened, "file.open", json!({"path": path}));
+    assert_eq!(fill(&reopened, inst), "FFFFFF", "the instance inherits Dark after reopening");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A mode the library drops: layers set to it (on the copy or an extension of it) inherit the mode
 /// around them again, other layers keep theirs, and undo brings the mode and the setting back.
 #[test]
