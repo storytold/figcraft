@@ -351,6 +351,8 @@ struct UsageCache {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct UsageEntry {
     usage: Usage,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    variants: figcraft_collab::message::VariantCounts,
     #[serde(default)]
     updated: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

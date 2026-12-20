@@ -91,12 +91,13 @@ fn directory(req: PluginReq) -> PluginReply {
 
 fn library(w: &mut Wire, req: LibraryReq) -> LibraryReply {
     match (req, &w.library) {
-        (LibraryReq::Fetch { .. }, Some(a)) => LibraryReply::Library { version: 1, archive: a.clone() },
-        (LibraryReq::Fetch { .. }, None) => LibraryReply::Empty,
+        (LibraryReq::Fetch { .. } | LibraryReq::FetchWithVariants { .. }, Some(a)) => LibraryReply::Library { version: 1, archive: a.clone() },
+        (LibraryReq::Fetch { .. } | LibraryReq::FetchWithVariants { .. }, None) => LibraryReply::Empty,
         (LibraryReq::Publish { archive }, _) => {
             w.library = Some(archive);
             LibraryReply::Published { version: 1 }
         }
+        (LibraryReq::UsageWithVariants, _) => LibraryReply::UsageWithVariants(Vec::new()),
         (LibraryReq::Usage, _) => LibraryReply::Usage(Vec::new()),
         (LibraryReq::ReportDetached(_) | LibraryReq::ReportInserted(_) | LibraryReq::ReportAssets(_) | LibraryReq::ReportAssetActions(_), _) => {
             LibraryReply::Noted

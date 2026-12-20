@@ -2526,6 +2526,7 @@ name = "English"
 "Union" = "Union"
 "Unions" = "Unions"
 "Unfold {n} topics" = { one = "Unfold {n} topic", other = "Unfold {n} topics" }
+"Unknown variant" = "Unknown variant"
 "Unknown — treated as sRGB" = "Unknown — treated as sRGB"
 "Unlock all" = "Unlock all"
 "Unread" = "Unread"

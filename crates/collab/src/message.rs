@@ -72,6 +72,9 @@ pub const DELTA_SNAPSHOT: &str = "delta-snapshot";
 /// published while they are in a file (older ones keep asking now and then).
 pub const LIBRARY_NOTICES: &str = "library-notices";
 
+/// Capability announced when opening a library connection for variant usage.
+pub const VARIANT_USAGE: &str = "variant-usage";
+
 /// The word a client puts in its [`Hello::client_version`] when it reads
 /// [`ServerMsg::BranchVersion`]: a server syncs the version history of shared branches only with
 /// clients that say so (older ones keep a branch's history on their own computer).
@@ -132,7 +135,7 @@ pub const NO_PLUGIN_RATINGS: &str = "this server's plugin directory doesn't keep
 /// The `client_version` this build announces: its version, then what it reads beyond the protocol.
 pub fn client_version() -> String {
     format!(
-        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES} {PLUGIN_RATINGS} {PLUGIN_DATA} {LINK_EXPIRY} {HIGH_FIVES} {NODE_GUID} {REPEAT}",
+        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES} {PLUGIN_RATINGS} {PLUGIN_DATA} {LINK_EXPIRY} {HIGH_FIVES} {NODE_GUID} {REPEAT} {VARIANT_USAGE}",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -282,6 +285,11 @@ pub fn reads_plugin_ratings(client_version: &str) -> bool {
 /// A [`Hello::client_version`] that announces [`LIBRARY_NOTICES`].
 pub fn reads_library_notices(client_version: &str) -> bool {
     announces(client_version, LIBRARY_NOTICES)
+}
+
+/// Whether a library client accepts a ready reply with support for per-variant usage.
+pub fn reads_variant_usage(client_version: &str) -> bool {
+    announces(client_version, VARIANT_USAGE)
 }
 
 /// Join a file's session.
@@ -1179,6 +1187,9 @@ pub struct Usage {
     pub components: Vec<(NodeId, u32)>,
 }
 
+/// Current instance counts keyed by (published set, variant) in the reporting file.
+pub type VariantCounts = Vec<((NodeId, NodeId), u32)>;
+
 /// Most styles and most variables of one library one file reports using.
 pub const MAX_ASSET_USAGE: usize = 250;
 
@@ -1239,10 +1250,15 @@ pub struct WeekActions<K = NodeId> {
 pub enum LibraryReq {
     /// The file's library, unless the server's version is `have`; `usage` reports how the asking
     /// file uses it.
-    Fetch { have: Option<u64>, usage: Option<Usage> },
+    Fetch {
+        have: Option<u64>,
+        usage: Option<Usage>,
+    },
     /// Keep `archive` (a `.figcraft` archive holding the published library) as the file's library.
     /// Needs an edit link; the library must be the one kept (same id) at a newer version.
-    Publish { archive: Vec<u8> },
+    Publish {
+        archive: Vec<u8>,
+    },
     /// The usage reports of the files that use the library.
     Usage,
     // Variants below are newer: a server from before them can't read them (it refuses the
@@ -1269,6 +1285,23 @@ pub enum LibraryReq {
     /// The library's styles' and variables' insertions and detachments week by week (answered with
     /// [`LibraryReply::AssetActions`]).
     AssetActions,
+    FetchWithVariants {
+        have: Option<u64>,
+        usage: Usage,
+        variants: VariantCounts,
+    },
+    UsageWithVariants,
+}
+
+impl LibraryReq {
+    /// Use the original aggregate-only requests when the server sends a plain ready reply.
+    pub fn without_variants(self) -> Self {
+        match self {
+            Self::FetchWithVariants { have, usage, .. } => Self::Fetch { have, usage: Some(usage) },
+            Self::UsageWithVariants => Self::Usage,
+            req => req,
+        }
+    }
 }
 
 /// The answer to a [`LibraryReq`] (the first one on a connection answers [`OpenLibrary`]).
@@ -1305,6 +1338,10 @@ pub enum LibraryReply {
     Actions(Vec<WeekActions>),
     Assets(Vec<AssetUsage>),
     AssetActions(Vec<WeekActions<String>>),
+    ReadyWithVariants {
+        access: Access,
+    },
+    UsageWithVariants(Vec<(FileUsage, VariantCounts)>),
 }
 
 /// Opens a connection to a server's plugin directory (instead of [`Hello`]). Anyone who can reach

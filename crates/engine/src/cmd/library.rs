@@ -2,7 +2,7 @@
 //! enable, use and update other libraries (their components, styles and variables), swap one for
 //! another, and see how files use a team library.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use figcraft_doc::{Document, ImportedComponent, ImportedRecord, LibraryLink, LibraryManifest, NodeId, PublishedLibrary, VariableId};
@@ -69,7 +69,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.usage",
             "Library usage",
-            "{library? (an enabled team library: id, name or link; omit for this file's library on its server), days? (the period insertions and detachments are counted over: 1–365, default 30)}  → what files report: {id, name, instances, detached, detachesKnown (false: the server keeps no detaches), days, insertions, detachments, actionsKnown (false: the server keeps no weekly counts), weeks: [{week (its Monday, seconds since 1970 UTC), insertions, detachments}], periodWeeks: [the Monday of every week the period overlaps, ascending], files: [{name, updated, instances, detached}], components: [{id, name, instances, files, detached, insertions, detachments, weeks, variants: [{id, name, instances}] (a component set's instances by variant, the most used first; empty for a component)}], assetsKnown, assetActionsKnown, styles: [{id, name, type, layers, files, insertions, detachments, weeks}], variables: [{id, name, collection, layers, files, insertions, detachments, weeks}], modes: [{id, name, collection, layers, files, insertions}]}; `detached` is every instance a file has detached, `insertions` and `detachments` those of the weeks in the period, `weeks` one row's week by week (an insertion is an instance placed, pasted or duplicated; a style or variable applied, or a variable mode set, on a layer, or content using it pasted or duplicated); a mode's `layers` are those that set it",
+            "{library? (an enabled team library: id, name or link; omit for this file's library on its server), days? (the period insertions and detachments are counted over: 1–365, default 30)}  → what files report: {id, name, instances, detached, detachesKnown (false: the server keeps no detaches), days, insertions, detachments, actionsKnown (false: the server keeps no weekly counts), weeks: [{week (its Monday, seconds since 1970 UTC), insertions, detachments}], periodWeeks: [the Monday of every week the period overlaps, ascending], files: [{name, updated, instances, detached}], components: [{id, name, instances, files, detached, insertions, detachments, weeks, variants: [{id, name, instances}] (a component set's instances by variant, the most used first, including unused variants), unknownVariantInstances (instances reported for the set without variant detail)}], assetsKnown, assetActionsKnown, styles: [{id, name, type, layers, files, insertions, detachments, weeks}], variables: [{id, name, collection, layers, files, insertions, detachments, weeks}], modes: [{id, name, collection, layers, files, insertions}]}; `detached` is every instance a file has detached, `insertions` and `detachments` those of the weeks in the period, `weeks` one row's week by week (an insertion is an instance placed, pasted or duplicated; a style or variable applied, or a variable mode set, on a layer, or content using it pasted or duplicated); a mode's `layers` are those that set it",
             false,
             usage_cmd
         ),
@@ -522,8 +522,9 @@ fn usage_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         None => s.server_link().ok_or_else(|| bad(cmd, "name an enabled team library, or open this file from its server"))?,
     };
     let lib = s.load_library(&link)?;
-    let files = match s.library_request(&link, LibraryReq::Usage)? {
-        LibraryReply::Usage(f) => f,
+    let files = match s.library_request(&link, LibraryReq::UsageWithVariants)? {
+        LibraryReply::UsageWithVariants(f) => f,
+        LibraryReply::Usage(f) => f.into_iter().map(|row| (row, Vec::new())).collect(),
         other => return Err(unexpected(&other)),
     };
     let detached = detach_reports(s.library_request(&link, LibraryReq::Detached))?;
@@ -543,30 +544,20 @@ fn usage_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let modes = snapshot_modes(&lib);
     // The variables' reports, or (`modes`) their variable modes'.
     let reported = |modes: bool| assets.iter().flatten().flat_map(|a| &a.variables).filter(move |(id, _)| is_mode_key(id) == modes);
-    // A variant (reported under its own id) → its set, among the published sets.
-    let set_of: std::collections::BTreeMap<NodeId, NodeId> = m
-        .components
-        .iter()
-        .filter(|a| a.set)
-        .flat_map(|a| lib.doc.node(a.id).into_iter().flat_map(|s| s.children.iter().map(move |v| (*v, a.id))))
-        .collect();
-    // Component → (instances, files using it, instances detached); a set's instances by variant.
-    let mut per: std::collections::BTreeMap<NodeId, (u64, u64, u64)> = std::collections::BTreeMap::new();
-    let mut variants: std::collections::BTreeMap<NodeId, std::collections::BTreeMap<NodeId, u64>> = std::collections::BTreeMap::new();
+    // Component → (instances, files using it, instances detached).
+    let mut per = BTreeMap::<NodeId, (u64, u64, u64)>::new();
+    let mut variants = BTreeMap::<NodeId, BTreeMap<NodeId, u64>>::new();
     let mut rows = Vec::new();
-    for f in &files {
+    for (f, detail) in &files {
         let mut n = 0u64;
-        let mut used = std::collections::BTreeSet::new();
         for (c, k) in &f.usage.components {
-            let set = set_of.get(c).copied();
-            let row = set.unwrap_or(*c);
-            let e = per.entry(row).or_default();
+            let e = per.entry(*c).or_default();
             e.0 += u64::from(*k);
-            e.1 += u64::from(used.insert(row));
+            e.1 += 1;
             n += u64::from(*k);
-            if set.is_some() {
-                *variants.entry(row).or_default().entry(*c).or_default() += u64::from(*k);
-            }
+        }
+        for ((set, variant), count) in detail {
+            *variants.entry(*set).or_default().entry(*variant).or_default() += u64::from(*count);
         }
         let gone = detached.iter().flatten().filter(|d| d.detached.file == f.usage.file).flat_map(|d| &d.detached.components);
         rows.push(json!({"name": f.usage.file, "updated": f.updated, "instances": n, "detached": gone.map(|(_, k)| u64::from(*k)).sum::<u64>()}));
@@ -579,6 +570,20 @@ fn usage_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     for c in actions.per.keys() {
         per.entry(*c).or_default();
     }
+    for asset in m.components.iter().filter(|a| a.set) {
+        if !asset.published && !per.contains_key(&asset.id) {
+            continue;
+        }
+        per.entry(asset.id).or_default();
+        let counts = variants.entry(asset.id).or_default();
+        if let Some(set) = lib.doc.node(asset.id) {
+            for &child in &set.children {
+                if lib.doc.node(child).is_some_and(|n| matches!(n.kind, figcraft_doc::NodeKind::Component { .. })) {
+                    counts.entry(child).or_default();
+                }
+            }
+        }
+    }
     let mut comps: Vec<(NodeId, (u64, u64, u64))> = per.into_iter().collect();
     comps.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(b.1.2.cmp(&a.1.2)).then(a.0.cmp(&b.0)));
     let components: Vec<Value> = comps
@@ -586,10 +591,12 @@ fn usage_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|(c, (n, f, d))| {
             let (ins, det) = actions.per.get(c).copied().unwrap_or_default();
             let w = by_week.get(c).cloned().unwrap_or_default();
-            let mut vs: Vec<(NodeId, u64)> = variants.get(c).map(|v| v.iter().map(|(v, n)| (*v, *n)).collect()).unwrap_or_default();
+            let counts = variants.remove(c);
+            let unknown = counts.as_ref().map_or(0, |v| n.saturating_sub(v.values().sum()));
+            let mut vs: Vec<_> = counts.into_iter().flatten().collect();
             vs.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
             let vs: Vec<Value> = vs.iter().map(|(v, n)| json!({"id": v, "name": lib.doc.node(*v).map(|x| x.name.clone()), "instances": n})).collect();
-            json!({"id": c, "name": m.component(*c).map(|a| a.name.clone()), "instances": n, "files": f, "detached": d, "insertions": ins, "detachments": det, "weeks": w, "variants": vs})
+            json!({"id": c, "name": m.component(*c).map(|a| a.name.clone()), "instances": n, "files": f, "detached": d, "insertions": ins, "detachments": det, "weeks": w, "variants": vs, "unknownVariantInstances": unknown})
         })
         .collect();
     Ok(json!({

@@ -1,4 +1,4 @@
-use figcraft_collab::message::MAX_ASSET_USAGE;
+use figcraft_collab::message::{MAX_ASSET_USAGE, VariantCounts};
 
 use super::{
     ACTIONS, ASSET_ACTIONS, Action, AssetActions, AssetUsage, BUSY_DOWNLOADS, Cursor, Detached, FILES, FileDetached, FileUsage, IpAddr, LIBRARY,
@@ -81,6 +81,10 @@ fn grow<K: PartialEq + Clone>(peaks: &mut Vec<(K, u32, u32)>, counts: &[(K, u32)
 }
 
 impl UsageEntry {
+    fn file_usage(&self) -> FileUsage {
+        FileUsage { usage: self.usage.clone(), updated: self.updated }
+    }
+
     /// Raise this file's highest `kind` totals to `counts`; what grew past them, by how much.
     /// A detach total reported before peaks were kept starts from that report.
     fn grow_peaks(&mut self, counts: &[(NodeId, u32)], kind: Count) -> Vec<(NodeId, u32)> {
@@ -210,7 +214,12 @@ impl Store {
     /// The usage reports kept for a file's library (none when it has no library).
     pub fn library_usage(&mut self, file: &str) -> Result<Vec<FileUsage>, String> {
         let list = self.usage_of(file)?.map(|u| u.list.as_slice()).unwrap_or_default();
-        Ok(list.iter().filter(|e| e.updated > 0).map(|e| FileUsage { usage: e.usage.clone(), updated: e.updated }).collect())
+        Ok(list.iter().filter(|e| e.updated > 0).map(UsageEntry::file_usage).collect())
+    }
+
+    pub fn library_usage_with_variants(&mut self, file: &str) -> Result<Vec<(FileUsage, VariantCounts)>, String> {
+        let list = self.usage_of(file)?.map(|u| u.list.as_slice()).unwrap_or_default();
+        Ok(list.iter().filter(|e| e.updated > 0).map(|e| (e.file_usage(), e.variants.clone())).collect())
     }
 
     /// The detach reports kept for a file's library (none when it has no library).
@@ -241,11 +250,27 @@ impl Store {
     /// Keep how one file uses a file's library (in memory; written when it changed, at most every
     /// [`USAGE_WRITE_EVERY`] seconds).
     pub fn report_usage(&mut self, file: &str, usage: Usage) -> Result<(), String> {
+        self.report_usage_with_variants(file, usage, Vec::new())
+    }
+
+    pub fn report_usage_with_variants(&mut self, file: &str, usage: Usage, variants: VariantCounts) -> Result<(), String> {
         self.report(file, &usage.file, usage.components, |e, components| {
-            if e.updated > 0 && e.usage.components == components {
+            let mut variants = cleaned(variants);
+            // Detail can spend only the retained total of its own set.
+            if !variants.is_empty() {
+                let mut remaining: std::collections::BTreeMap<_, _> = components.iter().copied().collect();
+                variants.retain_mut(|((set, _), count)| {
+                    let Some(left) = remaining.get_mut(set) else { return false };
+                    *count = (*count).min(*left);
+                    *left -= *count;
+                    *count > 0
+                });
+            }
+            if e.updated > 0 && e.usage.components == components && e.variants == variants {
                 return false;
             }
             e.usage.components = components;
+            e.variants = variants;
             e.updated = now();
             true
         })

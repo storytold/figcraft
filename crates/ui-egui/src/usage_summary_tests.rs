@@ -76,6 +76,18 @@ fn show_usage_draws_the_totals_the_period_and_the_list_chosen() {
 }
 
 #[test]
+fn show_usage_lists_unused_variants_and_instances_with_unknown_variant() {
+    let v = json!({"files": [{}, {}], "instances": 4, "components": [{
+        "name": "Chip", "instances": 4, "files": 2, "unknownVariantInstances": 3,
+        "variants": [{"name": "Default", "instances": 1}, {"name": "Pressed", "instances": 0}]
+    }]});
+    let shapes = drawn(&v, 0);
+    for label in ["Chip", "Default", "1 instance", "Pressed", "0 instances", "Unknown variant", "3 instances"] {
+        assert!(has_text(&shapes, label), "{label}");
+    }
+}
+
+#[test]
 fn show_usage_from_an_older_server_says_what_it_doesnt_count() {
     let shapes = drawn(&json!({"files": [{}, {}], "instances": 5, "components": []}), 0);
     for text in [

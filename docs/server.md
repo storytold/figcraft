@@ -377,8 +377,11 @@ which other files use without anyone copying the library file around.
   (`library.usage`) lists the files and the instances and detaches of each component, the
   insertions and detachments of the past 30 days, 90 days or year, and, by its Type choice, the
   layers and files using each style and variable with their insertions and detachments, and
-  those setting each variable mode with its insertions. Applying a style or variable, or setting
-  a mode, or copying or duplicating content that uses it, inserts it, and the Detach button
+  those setting each variable mode with its insertions. Each published component set lists the current
+  instance count for every variant, including zero. **Unknown variant** counts instances for which
+  the report has no variant detail. Older apps report only set totals, and each file can report
+  counts for up to 1,000 variants separately from its 1,000 component totals. Applying a style or
+  variable, or setting a mode, or copying or duplicating content that uses it, inserts it, and the Detach button
   detaches it. Under each component, style and variable (not variable modes) a small chart shows
   the period week by week: insertions rise above its middle line and detachments hang below it. Point
   at a week, or Tab to the chart and step through the weeks with ← and →, to see that week's date

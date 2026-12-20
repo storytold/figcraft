@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 use std::sync::Arc;
 
-use figcraft_collab::message::{AssetActions, AssetUsage, Detached, LibraryReply, LibraryReq, MAX_ASSET_USAGE, Usage};
+use figcraft_collab::message::{AssetActions, AssetUsage, Detached, LibraryReply, LibraryReq, MAX_ASSET_USAGE, Usage, VariantCounts};
 use figcraft_doc::{DetachCount, Document, ImportedRecord, NodeId, NodeKind, PublishedLibrary};
 
 use crate::live::{NetReply, NetRequest};
@@ -71,34 +71,51 @@ pub fn read_archive(bytes: &[u8]) -> std::result::Result<PublishedLibrary, Strin
 
 /// How `doc` uses library `library`: its instances of each of the library's components (outside
 /// the library copies themselves), as the server's usage report. An instance of a set's variant
-/// counts under the variant's id in the library, so the set's usage breaks down by variant.
+/// contributes both to its set's total and to the separate variant breakdown.
 // shortcut: files are told apart by their names (a file has no id of its own) and a file that
 // removes the library stays in the reports; send a file id and a removal once files have ids.
 pub fn usage(doc: &Document, library: &str) -> Usage {
+    usage_with_variants(doc, library).0
+}
+
+pub(crate) fn usage_with_variants(doc: &Document, library: &str) -> (Usage, VariantCounts) {
     let store = doc.library_store();
-    let mut counts = std::collections::BTreeMap::<NodeId, u32>::new();
-    let records: std::collections::BTreeMap<NodeId, &figcraft_doc::ImportedComponent> =
+    let mut counts = BTreeMap::<NodeId, u32>::new();
+    let mut variants = BTreeMap::<(NodeId, NodeId), u32>::new();
+    let records: BTreeMap<NodeId, &figcraft_doc::ImportedComponent> =
         doc.libraries.components.iter().filter(|r| r.library == library).map(|r| (r.root, r)).collect();
     if !records.is_empty() {
         // One component's library id is looked up once, however many instances use it.
-        let mut keys = std::collections::BTreeMap::<NodeId, Option<NodeId>>::new();
+        let mut keys = BTreeMap::new();
         let key_of = |component: NodeId| {
             let r = records.get(&crate::library::asset_root(doc, component)?)?;
             let variant = doc.node(component).and_then(|c| c.parent) == Some(r.root)
                 && doc.node(r.root).is_some_and(|s| matches!(s.kind, NodeKind::ComponentSet { .. }));
-            Some(if variant { r.ids.iter().find(|(_, l)| **l == component).map_or(r.key, |(k, _)| *k) } else { r.key })
+            let id = if variant { r.ids.iter().find(|(_, l)| **l == component).map(|(k, _)| *k) } else { None };
+            Some((r.key, id))
         };
         for n in doc.nodes() {
             if let NodeKind::Instance { component, .. } = &n.kind
                 && store.is_none_or(|st| doc.page_of(n.id) != Some(st))
-                && let Some(key) = keys.entry(*component).or_insert_with(|| key_of(*component))
+                && let Some((key, variant)) = keys.entry(*component).or_insert_with(|| key_of(*component))
             {
                 let c = counts.entry(*key).or_default();
                 *c = c.saturating_add(1);
+                if let Some(id) = variant {
+                    let count = variants.entry((*key, *id)).or_default();
+                    *count = count.saturating_add(1);
+                }
             }
         }
     }
-    Usage { file: doc.name.clone(), components: counts.into_iter().take(MAX_USAGE).collect() }
+    (Usage { file: doc.name.clone(), components: counts.into_iter().take(MAX_USAGE).collect() }, variants.into_iter().take(MAX_USAGE).collect())
+}
+
+fn fetch_request(have: Option<u64>, report: Option<(Usage, VariantCounts)>) -> LibraryReq {
+    match report {
+        Some((usage, variants)) if !variants.is_empty() => LibraryReq::FetchWithVariants { have, usage, variants },
+        report => LibraryReq::Fetch { have, usage: report.map(|(usage, _)| usage) },
+    }
 }
 
 /// What starts the key of a library's variable mode in its style and variable reports.
@@ -290,9 +307,9 @@ impl Session {
         }
         let usage = self.doc().ok().map(|d| {
             let id = d.libraries.enabled.iter().find(|l| l.path == path).map(|l| l.id.clone()).unwrap_or_default();
-            usage(d, &id)
+            usage_with_variants(d, &id)
         });
-        let reply = match self.net(NetRequest::Library { link: path.to_string(), req: LibraryReq::Fetch { have, usage } }) {
+        let reply = match self.net(NetRequest::Library { link: path.to_string(), req: fetch_request(have, usage) }) {
             Ok((NetReply::Library(r), _)) => r,
             Ok(_) => Err("the server answered something else".into()),
             Err(EngineError::Waiting) => return Err(EngineError::Waiting),
@@ -349,7 +366,7 @@ impl Session {
                     asset_usage(doc, &l.id).map(LibraryReq::ReportAssets),
                 ];
                 let asset_reports = asset_action_reports(doc, &l.id).into_iter().map(LibraryReq::ReportAssetActions);
-                let fetch = LibraryReq::Fetch { have, usage: Some(usage(doc, &l.id)) };
+                let fetch = fetch_request(have, Some(usage_with_variants(doc, &l.id)));
                 std::iter::once(fetch).chain(reports.into_iter().flatten()).chain(asset_reports).map(|req| (l.path.clone(), req))
             })
             .collect();
@@ -385,7 +402,7 @@ impl Session {
                     Some(Ok(lib)) => Some(lib.manifest.version),
                     _ => None,
                 };
-                (l.path.clone(), LibraryReq::Fetch { have, usage: Some(usage(&doc, &l.id)) })
+                (l.path.clone(), fetch_request(have, Some(usage_with_variants(&doc, &l.id))))
             })
             .collect();
         // Confined to automation roots, nothing reaches a server (#1095).
