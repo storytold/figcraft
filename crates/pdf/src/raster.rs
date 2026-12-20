@@ -11,7 +11,7 @@
 //!   node on the page, and placed under its content.
 //! - Plus darker: the layer and what lies under it, see [`crate::plus_darker`].
 
-use figcraft_color::BlendMode;
+use figcraft_color::{BlendMode, PaintKind};
 use figcraft_doc::{EffectKind, NodeId};
 use figcraft_geom::{Affine, Rect};
 use figcraft_render::{Alone, Pixmap, View, backdrop, shadow};
@@ -21,7 +21,7 @@ use krilla::image::Image;
 use crate::print::Ink;
 use krilla::surface::Surface;
 
-use crate::draw::{Exporter, MAX_RASTER_SIDE, affine_ok, blend, norm, to_xf};
+use crate::draw::{Exporter, MAX_RASTER_SIDE, affine_ok, blend, norm, quality_image, to_xf};
 
 /// An image covering `rect` (document page coordinates).
 pub(crate) struct Raster {
@@ -116,7 +116,14 @@ impl Exporter<'_> {
         };
         let Some(pix) = pix else { return };
         // The renderer applied opacity; the blend mode applies against the PDF backdrop.
-        self.place_raster(s, &Raster::new(&pix, Self::view_rect(&view), self.ink()), 1.0, n.blend);
+        let rect = Self::view_rect(&view);
+        let raster = if n.fills.iter().any(|p| p.visible && matches!(p.kind, PaintKind::Image(_))) {
+            let image = quality_image(&pix, self.ink(), self.opts.image_quality, None);
+            Raster { image, rect, px: (pix.width(), pix.height()) }
+        } else {
+            Raster::new(&pix, rect, self.ink())
+        };
+        self.place_raster(s, &raster, 1.0, n.blend);
     }
 
     /// Node `id`'s background blurs and glass as an image over its shape, drawn by the renderer

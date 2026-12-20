@@ -248,6 +248,28 @@ fn downsampled(pm: &tiny_skia::Pixmap, k: f32) -> Option<tiny_skia::Pixmap> {
     Some(out)
 }
 
+/// Encode source or rendered pixels for an image, keeping an original encoding when it fits best.
+pub(crate) fn quality_image(pm: &tiny_skia::Pixmap, ink: Ink, quality: PdfImageQuality, original: Option<Image>) -> Image {
+    let full = || ink.bitmap(figcraft_render::to_rgba8(pm), pm.width(), pm.height());
+    match reduction(quality) {
+        None => original.unwrap_or_else(full),
+        // An opaque RGB image as a JPEG, then as a smaller one, when that makes the file
+        // smaller than what high quality writes; else that.
+        Some((q, k)) if ink == Ink::Rgb && pm.pixels().iter().all(|p| p.alpha() == u8::MAX) => {
+            let kept = original.unwrap_or_else(full);
+            let limit = embedded_size(&kept);
+            let smaller = |i: &Image| limit.is_none_or(|l| embedded_size(i).is_some_and(|n| n < l));
+            let jpeg = |p: &tiny_skia::Pixmap| {
+                let bytes = figcraft_render::encode_jpeg(p, figcraft_color::Color::WHITE, q).ok()?;
+                Image::from_jpeg(krilla::Data::from(bytes), true).ok()
+            };
+            jpeg(pm).filter(|i| smaller(i)).or_else(|| downsampled(pm, k).and_then(|p| jpeg(&p)).filter(|i| smaller(i))).unwrap_or(kept)
+        }
+        // What a JPEG can't hold keeps fewer pixels instead, drawn at the same size.
+        Some((_, k)) => downsampled(pm, k).map_or_else(full, |p| ink.bitmap(figcraft_render::to_rgba8(&p), p.width(), p.height())),
+    }
+}
+
 /// The bytes `image` adds to a PDF, measured as a one-page file holding only it (the same for
 /// every image, so sizes compare).
 fn embedded_size(image: &Image) -> Option<usize> {
@@ -602,25 +624,7 @@ impl<'a> Exporter<'a> {
                     }
                 })
                 .filter(|i| i.size() == (pw, ph));
-            let full = || ink.bitmap(figcraft_render::to_rgba8(&pm), pw, ph);
-            let opaque_rgb = ink == Ink::Rgb && pm.pixels().iter().all(|p| p.alpha() == u8::MAX);
-            let image = match reduction(self.opts.image_quality) {
-                None => original.unwrap_or_else(full),
-                // An opaque RGB image as a JPEG, then as a smaller one, when that makes the file
-                // smaller than what high quality writes; else that.
-                Some((q, k)) if opaque_rgb => {
-                    let kept = original.unwrap_or_else(full);
-                    let limit = embedded_size(&kept);
-                    let smaller = |i: &Image| limit.is_none_or(|l| embedded_size(i).is_some_and(|n| n < l));
-                    let jpeg = |p: &tiny_skia::Pixmap| {
-                        let bytes = figcraft_render::encode_jpeg(p, figcraft_color::Color::WHITE, q).ok()?;
-                        Image::from_jpeg(krilla::Data::from(bytes), true).ok()
-                    };
-                    jpeg(&*pm).filter(|i| smaller(i)).or_else(|| downsampled(&pm, k).and_then(|p| jpeg(&p)).filter(|i| smaller(i))).unwrap_or(kept)
-                }
-                // What a JPEG can't hold keeps fewer pixels instead, drawn at the same size.
-                Some((_, k)) => downsampled(&pm, k).map_or_else(full, |p| ink.bitmap(figcraft_render::to_rgba8(&p), p.width(), p.height())),
-            };
+            let image = quality_image(&pm, ink, self.opts.image_quality, original);
             (image, pw, ph)
         });
         self.images.insert(key, made.clone());

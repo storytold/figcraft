@@ -15,6 +15,8 @@ enum Photo {
     Png,
     /// Detailed, as a lossy WebP.
     WebP,
+    /// The detailed PNG with a subtle layer blur and translucent edges.
+    Blurred,
     /// Detailed, as an optimized JPEG: quality 25, chroma at half resolution (4:2:0), smaller than
     /// the full-size JPEG low quality tries first.
     Jpeg,
@@ -43,7 +45,7 @@ impl Photo {
         match self {
             Photo::WebP => include_bytes!("pdf_quality_tests/noise.webp").to_vec(),
             Photo::Jpeg => include_bytes!("pdf_quality_tests/noise.jpg").to_vec(),
-            Photo::Png | Photo::Flat => {
+            Photo::Png | Photo::Blurred | Photo::Flat => {
                 let mut out = std::io::Cursor::new(Vec::new());
                 self.pixels().write_to(&mut out, image::ImageFormat::Png).unwrap();
                 out.into_inner()
@@ -87,8 +89,14 @@ fn session_with(photo: Photo) -> (Session, NodeId) {
     let mut s = Session::new();
     let f = id_of(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 400, "height": 300, "name": "Poster"})).unwrap()["id"]).unwrap();
     let data = base64::engine::general_purpose::STANDARD.encode(photo.bytes());
-    s.execute("image.place", &json!({"data": data, "x": 0, "y": 0, "width": 400, "height": 300, "parent": f})).unwrap();
-    s.execute("text.create", &json!({"text": "Selectable", "x": 20, "y": 20, "parent": f})).unwrap();
+    let image = s.execute("image.place", &json!({"data": data, "x": 0, "y": 0, "width": 400, "height": 300, "parent": f})).unwrap();
+    if matches!(photo, Photo::Blurred) {
+        s.execute("node.set", &json!({"id": image["id"], "props": {"opacity": 0.9}})).unwrap();
+        s.execute("effect.add", &json!({"ids": [image["id"]], "effect": {"type": "layerBlur", "radius": 1}})).unwrap();
+    }
+    let families = figcraft_text::load_font_bytes(epaint_default_fonts::HACK_REGULAR.to_vec());
+    s.execute("text.create", &json!({"text": "Selectable", "x": 20, "y": 20, "parent": f, "props": {"fontFamily": families.first().unwrap()}}))
+        .unwrap();
     s.set_selection(vec![f]);
     (s, f)
 }
@@ -117,18 +125,54 @@ fn export(s: &mut Session, f: NodeId, quality: Option<&str>, print: &Value) -> V
     pdf(&s.execute("file.export", &p).unwrap())
 }
 
-/// The page's MediaBox, and whether the text is real (selectable) text: a font with a Unicode map.
-fn page_and_text(pdf: &[u8]) -> (String, bool) {
-    let t = String::from_utf8_lossy(pdf);
-    let media = t.split("/MediaBox").nth(1).and_then(|m| m.split(']').next()).unwrap_or_default().to_string();
-    (media, t.contains("/ToUnicode"))
+/// Read the actual glyphs painted by the page and return its media box for comparison.
+fn check_text(pdf: &[u8]) -> figcraft_geom::Rect {
+    use craft_pdf::interpret::font::Glyph;
+    use craft_pdf::interpret::hayro_cmap::BfString;
+    use craft_pdf::interpret::{
+        BlendMode, ClipPath, Context, Device, GlyphDrawMode, Image, InterpreterCache, Paint, PathDrawMode, RectExt, SoftMask,
+    };
+    use figcraft_geom::{Affine, BezPath};
+    struct Text(String);
+    impl Device<'_> for Text {
+        fn draw_glyph(&mut self, glyph: &Glyph<'_>, _: Affine, _: Affine, _: &Paint<'_>, _: &GlyphDrawMode) {
+            match glyph.as_unicode().expect("glyph maps to Unicode") {
+                BfString::Char(c) => self.0.push(c),
+                BfString::String(s) => self.0.push_str(&s),
+            }
+        }
+        fn set_soft_mask(&mut self, _: Option<SoftMask<'_>>) {}
+        fn set_blend_mode(&mut self, _: BlendMode) {}
+        fn draw_path(&mut self, _: &BezPath, _: Affine, _: &Paint<'_>, _: &PathDrawMode) {}
+        fn push_clip_path(&mut self, _: &ClipPath) {}
+        fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'_>>, _: BlendMode) {}
+        fn draw_image(&mut self, _: Image<'_, '_>, _: Affine) {}
+        fn pop_clip_path(&mut self) {}
+        fn pop_transparency_group(&mut self) {}
+    }
+    let pdf = craft_pdf::open_slice(pdf, None).unwrap();
+    assert_eq!(pdf.pages().len(), 1);
+    let page = &pdf.pages()[0];
+    let media = page.media_box().to_kurbo();
+    let cache = InterpreterCache::new();
+    let mut ctx = Context::new(Affine::IDENTITY, media, &cache, pdf.xref(), Default::default());
+    let mut text = Text(String::new());
+    craft_pdf::interpret_page(page, &mut ctx, &mut text).unwrap();
+    assert_eq!(text.0, "Selectable");
+    media
 }
 
 #[test]
 fn lower_quality_makes_smaller_files_with_the_same_pages_and_text() {
     // A PNG and a WebP (written into the file as compressed pixels), a JPEG already smaller than
     // a full-size JPEG at low quality would be, and CMYK colour, which a JPEG can't carry.
-    for (photo, print) in [(Photo::Png, json!({})), (Photo::WebP, json!({})), (Photo::Jpeg, json!({})), (Photo::Png, json!({"cmyk": true}))] {
+    for (photo, print) in [
+        (Photo::Blurred, json!({})),
+        (Photo::Png, json!({})),
+        (Photo::WebP, json!({})),
+        (Photo::Jpeg, json!({})),
+        (Photo::Png, json!({"cmyk": true})),
+    ] {
         let (mut s, f) = session_with(photo);
         let [low, medium, high] = ["low", "medium", "high"].map(|q| export(&mut s, f, Some(q), &print));
         assert!(low.len() < medium.len() && medium.len() <= high.len(), "{photo:?} {print}: {} {} {}", low.len(), medium.len(), high.len());
@@ -138,12 +182,14 @@ fn lower_quality_makes_smaller_files_with_the_same_pages_and_text() {
             // High embeds decoded WebP pixels. Low can keep every pixel at a smaller embedded size.
             assert!(String::from_utf8_lossy(&low).contains("/Width 160"), "the full-size JPEG fits");
         }
-        let page = page_and_text(&high);
-        // Without the text's font (Inter) it can't be embedded.
-        let has_font = figcraft_text::find_face("Inter", "Regular").is_some();
-        assert!(!page.0.is_empty() && (page.1 || !has_font), "{photo:?} {print}: {page:?}");
+        if matches!(photo, Photo::Blurred) {
+            for file in [&low, &high] {
+                assert!(String::from_utf8_lossy(file).contains("/SMask"), "photo retains its transparency");
+            }
+        }
+        let page = check_text(&high);
         for file in [&low, &medium] {
-            assert_eq!(page_and_text(file), page, "{photo:?} {print}");
+            assert_eq!(check_text(file), page, "{photo:?} {print}");
         }
     }
 }
@@ -207,7 +253,7 @@ fn reopened_batch_uses_the_saved_quality(name: &str, photo: Photo, print: &Value
     let (low, high) = (export(&mut t, f, Some("low"), print), export(&mut t, f, Some("high"), print));
     assert_eq!(batch.len(), low.len(), "{name}: exported at its own low quality");
     assert!(batch.len() < high.len(), "{name}");
-    assert_eq!(page_and_text(&batch), page_and_text(&high), "{name}");
+    assert_eq!(check_text(&batch), check_text(&high), "{name}");
 }
 
 #[test]
