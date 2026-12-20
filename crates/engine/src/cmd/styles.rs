@@ -1291,7 +1291,7 @@ fn var_value(cmd: &str, vars: &Variables, kind: VariableType, for_id: Option<&Va
 /// then `value` for the modes left, then its type's default). Every value is checked before the
 /// variable exists (alias targets, calculation operands, the 32-variable limit), so a refused one
 /// leaves nothing behind.
-fn var_create(s: &mut Session, p: &Value) -> Result<Value> {
+pub(super) fn var_create(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "variable.create";
     let c = req_string(cmd, p, "collection")?;
     let name = req_string(cmd, p, "name")?;

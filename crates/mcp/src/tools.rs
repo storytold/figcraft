@@ -328,6 +328,8 @@ fn tools() -> Vec<Value> {
                 json!({
                     "ids": ids_schema("Layers (default the selection, else the page)"),
                     "dir": string("Folder to write to, absolute or relative to where this server runs (required unless dryRun)"),
+                    "fallback": {"type": "object", "description": "Also render visible layers named in ids that have no export settings",
+                        "properties": {"format": string("png (default), jpg, svg, pdf, webp or xml"), "scale": num("Pixel scale (default 1, max 64)")}},
                     "dryRun": boolean("List the files without writing them")
                 }),
                 &[],
@@ -595,8 +597,10 @@ fn design_documents(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolR
 /// `file.exportAssets` into `dir`, made absolute here: an attached app runs in another folder.
 fn export_assets(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, String> {
     let mut params = Map::new();
-    if let Some(ids) = a.get("ids") {
-        params.insert("ids".into(), ids.clone());
+    for key in ["ids", "fallback"] {
+        if let Some(value) = a.get(key) {
+            params.insert(key.into(), value.clone());
+        }
     }
     let dry = a.get("dryRun").and_then(Value::as_bool).unwrap_or(false);
     match (s_arg(a, "dir")?, dry) {

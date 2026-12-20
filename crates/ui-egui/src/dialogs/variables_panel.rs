@@ -192,6 +192,19 @@ fn new_group_item(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection,
     }
 }
 
+/// The selected rows in table order, including inherited variables.
+fn copy_selection(st: &Editor) -> Vec<String> {
+    let selected: std::collections::HashSet<_> = st.selected.iter().collect();
+    st.order.iter().filter(|id| selected.contains(id)).cloned().collect()
+}
+
+fn copy_item(app: &mut FigApp, ui: &mut Ui, ids: impl FnOnce() -> Vec<String>) {
+    if menu_item(ui, tr("Copy"), &crate::toolbar::pretty_shortcut("Cmd+C")) {
+        copy_variables(app, &ids());
+        ui.close();
+    }
+}
+
 /// The context menu of a row that is part of a selection of several: delete, move to a group (a
 /// new one or one of the collection's) and scope act on all of them.
 fn bulk_menu(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, vars: &[&Variable], st: &mut Editor) {
@@ -201,6 +214,7 @@ fn bulk_menu(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, vars
         st.bulk_tab = 0;
         ui.close();
     }
+    copy_item(app, ui, || copy_selection(st));
     if menu_item(ui, &trn("Delete {n} variables", n, &[]), "") {
         bulk_run(app, "Delete variables", vars, |v| Some(("variable.delete", json!({"variable": v.id}))));
         ui.close();
@@ -349,6 +363,126 @@ pub fn keys(app: &mut FigApp, ctx: &Context) {
         st.group_drag = None;
         st.collection_drag = None;
     }
+    clipboard_keys(app, ctx);
+}
+
+/// The editor window's id.
+fn window_id() -> Id {
+    Id::unique("variables_window")
+}
+
+/// Whether Cmd/Ctrl+C and Cmd/Ctrl+V go to the editor: one of its rows has the keyboard, or
+/// nothing but the canvas has and the pointer is over it. A text field keeps its own copy and paste.
+fn has_clipboard_keys(ctx: &Context) -> bool {
+    let ours = |l: egui::LayerId| l.id == window_id();
+    match ctx.memory(|m| m.focused()).filter(|_| crate::a11y::field_focused(ctx)) {
+        Some(f) => egui::text_edit::TextEditState::load(ctx, f).is_none() && ctx.read_response(f).is_some_and(|r| ours(r.layer_id)),
+        None => ctx.pointer_hover_pos().and_then(|p| ctx.layer_id_at(p)).is_some_and(ours),
+    }
+}
+
+/// Copy this file's variables `ids` to the clipboard as text `variable.paste` reads, in this file
+/// or another.
+fn copy_variables(app: &mut FigApp, ids: &[String]) {
+    if let Some(text) = app.run("variable.copy", json!({"variables": ids})).and_then(|r| r["text"].as_str().map(str::to_string)) {
+        app.clipboard_set_text(&text);
+    }
+}
+
+/// Cmd/Ctrl+C copies the selected variables, Cmd/Ctrl+V pastes copied ones (from this file or
+/// another) into the focused collection row or the collection shown.
+fn clipboard_keys(app: &mut FigApp, ctx: &Context) {
+    let Some(st) = app.ui.variables.as_ref() else { return };
+    if ctx.current_pass_index() > 0 || st.rename.is_some() || egui::Popup::is_any_open(ctx) || !has_clipboard_keys(ctx) {
+        return;
+    }
+    if crate::a11y::field_focused(ctx)
+        && let Some((id, key, modifiers)) = crate::a11y::binding_pressed(ctx, &["edit.undo", "edit.redo"])
+    {
+        ctx.input_mut(|i| i.consume_key(modifiers, key));
+        crate::shortcuts::run_binding(app, id);
+        return;
+    }
+    let chord = |e: &egui::Event, k: egui::Key| matches!(e, egui::Event::Key { key, pressed: true, modifiers, .. } if *key == k && modifiers.command);
+    let copy = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)));
+    if copy && !st.selected.is_empty() {
+        let ids = copy_selection(st);
+        if !ids.is_empty() {
+            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Copy) && !chord(e, egui::Key::C)));
+            copy_variables(app, &ids);
+        }
+    }
+    let pasted = ctx.input(|i| {
+        i.events.iter().find_map(|e| match e {
+            egui::Event::Paste(t) if figcraft_engine::cmd::variables::is_copied_variables(t) => Some(t.clone()),
+            _ => None,
+        })
+    });
+    let Some(text) = pasted else { return };
+    let Some(coll) = paste_destination(app, ctx) else { return };
+    ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Paste(_)) && !chord(e, egui::Key::V)));
+    paste_variables(app, &coll, &text);
+}
+
+/// A focused sidebar collection takes precedence over the displayed table.
+fn paste_destination(app: &FigApp, ctx: &Context) -> Option<String> {
+    if let Some(focus) = ctx.memory(|m| m.focused()) {
+        let doc = app.session.doc().ok()?;
+        if let Some(c) = library::local_collections(doc).find(|c| collection_id(None, c) == focus) {
+            return Some(c.id.clone());
+        }
+        for (_, lib) in library::read_libraries(&app.session.libraries, doc) {
+            if library::published_collections(lib).any(|c| collection_id(Some(&lib.manifest.id), c) == focus) {
+                return None;
+            }
+        }
+    }
+    let st = app.ui.variables.as_ref()?;
+    st.collection.clone().filter(|_| st.library.is_none())
+}
+
+fn paste_variables(app: &mut FigApp, coll: &str, text: &str) {
+    let ids = app
+        .run("variable.paste", json!({"collection": coll, "variables": text}))
+        .and_then(|r| r["ids"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect::<Vec<_>>()));
+    if let (Some(ids), Some(st)) = (ids, app.ui.variables.as_mut()) {
+        // The pasted names may be outside the group shown or the search, which would hide them.
+        st.library = None;
+        st.collection = Some(coll.to_owned());
+        st.group = None;
+        st.query.clear();
+        st.anchor = ids.first().cloned();
+        st.selected = ids;
+    }
+}
+
+/// Menu paste has no platform paste event. Pin the clipboard read to the file and row it was requested in.
+fn paste_from_menu(app: &mut FigApp, collection: String) {
+    use crate::services::Picked;
+    if app.control_synthetic {
+        return;
+    }
+    app.start_pick(
+        |services| {
+            let read = services.clipboard_read_text();
+            Box::pin(async move {
+                Some(match read.await {
+                    Ok(text) => Picked::Contents(String::new(), text.unwrap_or_default().into_bytes()),
+                    Err(()) => Picked::Unreadable(tr("Couldn't read the clipboard.").to_string()),
+                })
+            })
+        },
+        true,
+        move |app, picked| match picked {
+            Picked::Contents(_, bytes) => {
+                if let Ok(text) = std::str::from_utf8(&bytes) {
+                    paste_variables(app, &collection, text);
+                }
+            }
+            Picked::Unreadable(why) => app.toast(why),
+            _ => {}
+        },
+    );
 }
 
 /// Show the editor while it's open (call once per frame).
@@ -390,7 +524,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     let size = vec2(880.0_f32.min(screen.width() - 80.0), 480.0_f32.min(screen.height() - 120.0)).clamp(min, max);
     let mut open = true;
     egui::Window::new(tr("Local variables"))
-        .id(Id::unique("variables_window"))
+        .id(window_id())
         .title_bar(false)
         .collapsible(false)
         .resizable(true)
@@ -422,7 +556,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     bulk_details(app, ctx, &doc.variables, &mut st);
     // The row due the keyboard is gone (deleted from its menu): the collection shown takes it.
     if due.is_some() && st.focus == due {
-        st.focus = coll.map(|c| collection_id(view, c)).filter(|id| due != Some(*id));
+        st.focus = coll.map(|c| collection_id(view.id(), c)).filter(|id| due != Some(*id));
     }
     if st.focus.is_some() {
         ctx.request_repaint();
@@ -608,8 +742,8 @@ fn rename_field(ui: &mut Ui, st: &mut Editor, target: &Rename, value: &str, rect
 
 /// The egui id of collection `c`'s row in the sidebar. The rows' ids are their own rather than
 /// their place's, so a row that moves keeps the keyboard.
-fn collection_id(view: &View, c: &Collection) -> Id {
-    Id::unique(("vars_collection", view.id(), &c.id))
+fn collection_id(library: Option<&str>, c: &Collection) -> Id {
+    Id::unique(("vars_collection", library, &c.id))
 }
 
 /// The egui id of the row of `coll`'s group `g` ("" = All variables) in the sidebar.
@@ -800,7 +934,7 @@ fn collection_row(app: &mut FigApp, ui: &mut Ui, view: &View, c: &Collection, st
     // This file's collections drag to a new place in the list.
     let sense = if view.editable() { Sense::click_and_drag() } else { Sense::click() };
     let (r, _) = ui.allocate_exact_size(vec2(SIDEBAR_W, 30.0), Sense::hover());
-    let resp = ui.interact(r, collection_id(view, c), sense);
+    let resp = ui.interact(r, collection_id(view.id(), c), sense);
     if resp.drag_started_by(egui::PointerButton::Primary)
         && let Ok(ds) = app.session.ds()
     {
@@ -859,6 +993,10 @@ fn collection_row(app: &mut FigApp, ui: &mut Ui, view: &View, c: &Collection, st
             ui.close();
         }
         if view.editable() {
+            if menu_item(ui, tr("Paste"), &crate::toolbar::pretty_shortcut("Cmd+V")) {
+                paste_from_menu(app, c.id.clone());
+                ui.close();
+            }
             move_items(app, ui, "variable.moveCollection", |down| step_collection(view, c, down));
             sort_items(app, ui, "variable.sortCollections", json!({}));
         }
@@ -1786,6 +1924,7 @@ fn var_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, v: &Va
                 app.run("variable.resetOverride", json!({"variable": v.id}));
                 ui.close();
             }
+            copy_item(app, ui, || if st.selected.contains(&v.id) { copy_selection(st) } else { vec![v.id.clone()] });
             if menu_item(ui, tr("Duplicate"), "") {
                 app.run("variable.duplicate", json!({"variable": v.id}));
                 ui.close();

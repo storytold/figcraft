@@ -48,7 +48,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.list",
             "List libraries",
-            "{assets? (also list each library's components, styles, variable collections and variables, and what this file can publish), documents? (also each library's guideline documents, the Markdown document layers it was published with: [{name, markdown}]; from the version this file already has when its server can't be asked)}  → enabled libraries (version, updates, errors), then the built-in ones (`builtin`: shipped with FigCraft, usable in every file without adding them; the first use enables one), and this file's published library",
+            "{assets? (also list each library's components, styles, variable collections and variables, and what this file can publish: a component cut from a library file and pasted here names that library and its component there in `movedFrom` {library, libraryName, component, name}),documents? (also each library's guideline documents, the Markdown document layers it was published with: [{name, markdown}]; from the version this file already has when its server can't be asked)}  → enabled libraries (version, updates, errors), then the built-in ones (`builtin`: shipped with FigCraft, usable in every file without adding them; the first use enables one), and this file's published library",
             false,
             list
         ),
@@ -832,8 +832,15 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let mut res = json!({"libraries": out, "published": published});
     if with_assets {
         let (def, all) = (default_selection(doc, doc.published.as_ref().map(|l| &l.manifest)), publishable(doc));
+        let component = |c: &NodeId, name: &str| {
+            let mut v = json!({"id": c, "name": name, "selected": def.components.contains(c)});
+            if let Some(m) = doc.libraries.moved_from(*c) {
+                v["movedFrom"] = json!({"library": m.library, "libraryName": m.library_name, "component": m.key, "name": m.name});
+            }
+            v
+        };
         res["publishable"] = json!({
-            "components": all.components.iter().filter_map(|c| doc.node(*c).map(|n| json!({"id": c, "name": n.name, "selected": def.components.contains(c)}))).collect::<Vec<_>>(),
+            "components": all.components.iter().filter_map(|c| doc.node(*c).map(|n| component(c, &n.name))).collect::<Vec<_>>(),
             "styles": all.styles.iter().filter_map(|x| doc.style(x).map(|st| json!({"id": st.id, "name": st.name, "selected": def.styles.contains(x)}))).collect::<Vec<_>>(),
             "collections": all.collections.iter().filter_map(|x| doc.variables.collection_by_id(x).map(|c| json!({"id": c.id, "name": c.name, "selected": def.collections.contains(x)}))).collect::<Vec<_>>(),
         });

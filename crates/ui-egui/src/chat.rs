@@ -12,15 +12,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
+use craft_agent::Status as CliStatus;
 use egui::{Align, CornerRadius, Layout, Margin, RichText, Sense, Stroke, Ui, pos2, vec2};
 use figcraft_agent::bridge::{self, Bridge};
-use figcraft_agent::cli::Status as CliStatus;
 use figcraft_agent::config::Reasoning;
 use figcraft_agent::{AGENT_NAME, AgentsFile, ApiKind, ChatEvent, PRESETS, Provider, SUBSCRIPTIONS, Usage, Worker};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::control::{ControlReply, ControlRequest, RequestGate};
+use crate::control::{ControlReply, ControlRequest, RequestGate, RequestState};
 use crate::i18n::{tr, trf};
 use crate::theme::{Tokens, regular, semibold};
 use crate::widgets::{self, PAD};
@@ -235,6 +235,8 @@ pub enum Action {
 }
 
 struct Approval {
+    /// The call's id, so its card goes when the call stops waiting.
+    id: String,
     reason: String,
     name: String,
     args: Value,
@@ -242,7 +244,9 @@ struct Approval {
 }
 
 /// A tool call's answer on its way back to the agent thread.
-type ReplyForward = (Receiver<ControlReply>, Sender<Result<Value, String>>);
+/// A tool call's answer on its way back to the agent thread, with whether the call is still
+/// wanted and the gate of the request the window runs for it.
+type ReplyForward = (Receiver<ControlReply>, Sender<Result<Value, String>>, Option<craft_agent::Wanted>, RequestGate);
 
 /// A model list being fetched: the provider it belongs to and the thread's answer.
 /// A model list being fetched: the connection's row, what identified it then (a row removed
@@ -560,9 +564,10 @@ impl Chat {
                     self.last_ended = Some(self.entries.len() - 1);
                 }
             }
-            ChatEvent::Permission { id: _, name, args, reason, reply } => {
-                self.approvals.push(Approval { reason, name, args, reply });
+            ChatEvent::Permission { id, name, args, reason, reply } => {
+                self.approvals.push(Approval { id, reason, name, args, reply });
             }
+            ChatEvent::PermissionExpired { id } => self.approvals.retain(|a| a.id != id),
             ChatEvent::ExportOffer(offer) => {
                 let roots = offer_ids(offer.roots);
                 self.entries.push(Entry::Exports { assets: offer.assets, document: self.document, jobs: None, roots });
@@ -589,6 +594,19 @@ impl Chat {
                 }
             }
         }
+    }
+
+    /// The ids of the calls waiting for an Allow, oldest first.
+    #[cfg(test)]
+    pub(crate) fn approval_ids(&self) -> Vec<&str> {
+        self.approvals.iter().map(|a| a.id.as_str()).collect()
+    }
+
+    /// A turn started now, with `before` used up to then.
+    #[cfg(test)]
+    pub(crate) fn started_turn(&mut self, before: Usage) {
+        self.turn_started = Some(std::time::Instant::now());
+        self.usage_before = before;
     }
 
     fn drop_empty_answer(&mut self) {
@@ -694,9 +712,16 @@ impl Chat {
     pub(crate) fn pump(&mut self) {
         let mut i = 0;
         while i < self.pending.len() {
+            // A request of a call that is no longer wanted runs nothing unless the window started it.
+            let (_, _, wanted, gate) = &self.pending[i];
+            if wanted.as_ref().is_some_and(|w| !w()) && gate.cancel_if_open() == RequestState::Cancelled {
+                let (_, out, _, _) = self.pending.remove(i);
+                let _ = out.send(Err(figcraft_agent::bridge::NOT_WANTED.into()));
+                continue;
+            }
             match self.pending[i].0.try_recv() {
                 Ok(reply) => {
-                    let (_, out) = self.pending.remove(i);
+                    let (_, out, _, _) = self.pending.remove(i);
                     let _ = out.send(reply.result);
                 }
                 Err(TryRecvError::Empty) => i += 1,
@@ -723,14 +748,22 @@ impl Chat {
         }
         let reading = developer_mode || (self.running && self.turn_read_only);
         let mut requests = Vec::new();
+        // What Stop or a turn's end took back since the last frame runs nothing.
+        self.pump();
         let Some(bridge) = &self.bridge else { return requests };
         while let Ok(call) = bridge.calls.try_recv() {
+            if call.wanted.as_ref().is_some_and(|w| !w()) {
+                let _ = call.reply.send(Err(figcraft_agent::bridge::NOT_WANTED.into()));
+                continue;
+            }
             if reading && !figcraft_agent::readonly::dispatch_allows(&call.method, &call.params) {
                 let _ = call.reply.send(Err("Developer Mode only inspects: switch to Design (Shift+D) to edit".into()));
                 continue;
             }
             let (tx, rx) = channel();
-            self.pending.push((rx, call.reply));
+            // The window checks it again as it starts the request, whatever order its queue runs in.
+            let state = RequestGate::while_wanted(call.wanted.clone());
+            self.pending.push((rx, call.reply, call.wanted, state.clone()));
             let mut params = call.params;
             // The window the call reaches checks this, with its own mode, as it runs it.
             params[READ_ONLY_MARK] = json!(self.running && self.turn_read_only);
@@ -743,7 +776,7 @@ impl Chat {
             {
                 params["document"] = json!(document);
             }
-            requests.push(ControlRequest { id: json!(0), method: call.method, params, reply: tx, state: RequestGate::new(), roots: roots.clone() });
+            requests.push(ControlRequest { id: json!(0), method: call.method, params, reply: tx, state, roots: roots.clone() });
         }
         requests
     }
@@ -925,7 +958,9 @@ impl Chat {
         if let Some(start) = self.turn_started.take()
             && !matches!(self.entries.last(), Some(Entry::Error(_)))
         {
-            let tokens = (self.usage.input + self.usage.output).saturating_sub(self.usage_before.input + self.usage_before.output);
+            // A program's counts saturate rather than overflow: each count's change first, then their sum.
+            let (now, before) = (self.usage, self.usage_before);
+            let tokens = now.input.saturating_sub(before.input).saturating_add(now.output.saturating_sub(before.output));
             self.entries.push(Entry::Stats { secs: start.elapsed().as_secs(), tokens });
         }
         let Some(before) = self.turn_doc.take() else { return };
@@ -1315,7 +1350,8 @@ impl Chat {
         let (tx, rx) = channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let found: Vec<(ApiKind, CliStatus)> = SUBSCRIPTIONS.iter().map(|s| (s.kind, figcraft_agent::cli::status(s.kind))).collect();
+            let found: Vec<(ApiKind, CliStatus)> =
+                SUBSCRIPTIONS.iter().filter_map(|s| Some((s.kind, craft_agent::status(s.kind.cli_kind()?)))).collect();
             let _ = tx.send(found);
             ctx.request_repaint();
         });
@@ -1927,7 +1963,7 @@ impl Chat {
                     });
                 });
         });
-        if self.usage.input + self.usage.output > 0 {
+        if self.usage.input.saturating_add(self.usage.output) > 0 {
             inset(ui, |ui| {
                 ui.add_space(2.0);
                 ui.label(RichText::new(self.usage_line()).font(regular(9.5)).color(t.text_tertiary));
@@ -3222,16 +3258,16 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
             app.chat.save();
         }
         Some(Action::Allow(i)) => {
-            if let Some(a) = app.chat.approvals.get(i) {
-                let _ = a.reply.send(true);
+            // Only this card is answered: another call may be waiting for its own.
+            if i < app.chat.approvals.len() {
+                let _ = app.chat.approvals.remove(i).reply.send(true);
             }
-            app.chat.approvals.clear();
         }
         Some(Action::Deny(i)) => {
-            if let Some(a) = app.chat.approvals.get(i) {
-                let _ = a.reply.send(false);
+            // Only this card is answered: another call may be waiting for its own.
+            if i < app.chat.approvals.len() {
+                let _ = app.chat.approvals.remove(i).reply.send(false);
             }
-            app.chat.approvals.clear();
         }
         Some(Action::RefreshCli) => {
             app.chat.cli.clear();
@@ -3418,7 +3454,9 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
 pub(crate) fn request_context(app: &mut FigApp, layers: &[LayerRef], words: &str, images: &[figcraft_agent::neutral::Image]) -> Option<String> {
     let selection = selection_context(app, layers);
     let pages = pages_context(app);
-    let skills = skills_catalog(&mut app.chat);
+    // A command-line agent gets the catalog with every request from craft-agent.
+    let cli = app.chat.agents.active().is_some_and(|p| p.kind.is_cli());
+    let skills = if cli { None } else { skills_catalog(&mut app.chat) };
     // An image the model reads counts whole against the request; one it can't read leaves a note.
     let vision = app.chat.agents.active().is_some_and(|p| p.vision);
     let asked = words.len() + if vision { images.iter().map(|i| i.data.len()).sum() } else { 100 };

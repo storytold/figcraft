@@ -282,157 +282,13 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
         window(tr("Preferences"), ctx).open(&mut open).show(ctx, |ui| {
             scrolling_body(ui, |ui| {
                 ui.set_width(360.0);
-                let prefs = app.session.prefs.clone();
-                let mut toggles = vec![];
-                for (label, val, cmd) in [
-                    (tr("Keep tool selected after use"), prefs.keep_tool, "pref.keepTool"),
-                    (tr("New shapes use the selected layer's color"), prefs.shape_color_from_selection, "pref.shapeColorFromSelection"),
-                    (tr("Show new masks by default"), prefs.show_new_masks, "pref.showNewMasks"),
-                    (tr("Highlight layers on hover"), prefs.highlight_on_hover, "pref.highlightHover"),
-                    (tr("Rename duplicated layers"), prefs.rename_duplicates, "pref.renameDuplicates"),
-                    (tr("Show dimensions on objects"), prefs.show_dimensions, "pref.showDimensions"),
-                    (tr("Use number keys for opacity"), prefs.number_keys_opacity, "pref.numberKeysOpacity"),
-                    (tr("Redraw layers while dragging"), prefs.live_drag, "pref.liveDrag"),
-                    (tr("Scroll wheel zoom"), prefs.scroll_wheel_zoom, "pref.scrollWheelZoom"),
-                    (tr("Invert zoom direction"), prefs.invert_zoom, "pref.invertZoom"),
-                    (tr("Scroll wheel changes number fields"), prefs.wheel_steps_fields, "pref.wheelStepsFields"),
-                    (tr("Reduce motion"), prefs.reduce_motion, "pref.reduceMotion"),
-                    (tr("Follow when someone spotlights"), prefs.follow_spotlight, "pref.followSpotlight"),
-                ] {
-                    if crate::widgets::checkbox(ui, val, label) {
-                        toggles.push(cmd);
-                    }
-                }
-                if app.services.reduce_motion() {
-                    crate::widgets::label(ui, tr("Your system asks for reduced motion: animations stay off."), t.text_secondary);
-                }
-                // The browser has no files to save to.
-                if !cfg!(target_arch = "wasm32") && crate::widgets::checkbox(ui, prefs.auto_save, tr("Save files automatically")) {
-                    toggles.push("pref.autoSave");
-                }
-                if !cfg!(target_arch = "wasm32") && crate::widgets::checkbox(ui, prefs.start_on_home, tr("Start on the Home screen")) {
-                    toggles.push("pref.startOnHome");
-                }
-                if !cfg!(target_arch = "wasm32") && crate::widgets::checkbox(ui, prefs.keep_unsaved, tr("Keep unsaved files when quitting")) {
-                    toggles.push("pref.keepUnsaved");
-                }
-                if !cfg!(target_arch = "wasm32") && prefs.keep_unsaved {
-                    let note = if app.services.keeps_unsaved() {
-                        tr("Quitting doesn't ask to save: files with unsaved changes open again at the next start, still unsaved.")
-                    } else {
-                        tr("Unsaved files can't be kept on this computer right now: quitting asks to save them.")
-                    };
-                    crate::widgets::label(ui, note, t.text_secondary);
-                }
-                for c in toggles {
-                    app.run(c, json!({}));
-                }
-                // Where the app registers itself as the opener of invite links (Windows).
-                if let Some(on) = app.session.invite_links_on() {
-                    if crate::widgets::checkbox(ui, on, tr("Open invite links in FigCraft")) {
-                        app.run("collab.registerLinks", json!({"on": !on}));
-                    }
-                    crate::widgets::label(
-                        ui,
-                        tr("figcraft:// links from a browser, chat or email open this app and join the session."),
-                        t.text_secondary,
-                    );
-                }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label(tr("Your name"));
-                    crate::live::name_field(app, ui, egui::Id::unique("pref_user_name"), 160.0);
-                });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label(tr("Server for online sharing"));
-                    // Where Share ▸ Online keeps files and join codes are asked; no key here
-                    // (preferences are saved as text).
-                    let name = tr("Server for online sharing");
-                    if let Some(url) =
-                        crate::widgets::text_field_named(ui, egui::Id::unique("pref_publish_server"), &prefs.publish_server, 220.0, name)
-                    {
-                        app.run("pref.publishServer", json!({"url": url}));
-                    }
-                    let usual = prefs.publish_server == figcraft_engine::live::DEFAULT_SERVER;
-                    if crate::widgets::button(ui, tr("Reset"), false, !usual).on_hover_text(tr("Back to the FigCraft server")).clicked() {
-                        app.run("pref.publishServer", json!({}));
-                    }
-                });
-                if prefs.publish_server.is_empty() {
-                    crate::widgets::label(ui, tr("Online sharing is off: files are shared on the local network only."), t.text_secondary);
-                }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label(tr("Nudge amount"));
-                    let mut small = prefs.nudge_small;
-                    let mut big = prefs.nudge_big;
-                    let a = ui.add(egui::DragValue::new(&mut small).range(0.1..=100.0));
-                    let b = ui.add(egui::DragValue::new(&mut big).range(1.0..=1000.0));
-                    if a.changed() || b.changed() {
-                        app.run("pref.nudge", json!({"small": small, "big": big}));
-                    }
-                });
-                ui.add_space(8.0);
-                #[cfg(not(target_arch = "wasm32"))]
-                crate::design_paste::preferences(app, ui);
-                interface_size(app, ui, prefs.ui_scale);
-                ui.add_space(8.0);
-                crate::board_bar::grid_settings(app, ui);
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label(tr("Theme"));
-                    for (l, c) in
-                        [(tr_noop("Light"), "view.themeLight"), (tr_noop("Dark"), "view.themeDark"), (tr_noop("System"), "view.themeSystem")]
-                    {
-                        if ui.selectable_label(app.session.prefs.theme.eq_ignore_ascii_case(l), tr(l)).clicked() {
-                            app.run(c, json!({}));
-                        }
-                    }
-                });
-                ui.add_space(8.0);
-                accent_color(app, ui);
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label(tr("Language"));
-                    // Each language by its own name; System follows the OS (the browser on the web).
-                    let langs = || {
-                        [("system", tr("System"))]
-                            .into_iter()
-                            .chain(i18n::languages().iter().filter(|l| crate::cjk::can_show(l.code)).map(|l| (l.code, l.name)))
-                    };
-                    let on = |code: &str| app.session.prefs.language.eq_ignore_ascii_case(code);
-                    let selected = langs().find(|(code, _)| on(code)).map_or(tr("System"), |(_, name)| name);
-                    let resp = crate::widgets::dropdown(ui, selected, 220.0, None);
-                    let mut pick = None;
-                    // Vertical-only fallback: keep the menu anchored to the dropdown's start edge.
-                    let alt = if ui.style().right_to_left { &[egui::RectAlign::TOP_END] } else { &[egui::RectAlign::TOP_START] };
-                    crate::right::menu_popup(&resp).align_alternatives(alt).show(|ui| {
-                        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                            for (code, name) in langs() {
-                                if crate::right::menu_check(ui, on(code), name, "") {
-                                    pick = Some(code);
-                                    ui.close();
-                                }
-                            }
-                        });
-                    });
-                    if let Some(code) = pick {
-                        app.run("pref.language", json!({"language": code}));
-                        ui.ctx().request_repaint();
-                    }
-                });
-                if let Some(lang) = i18n::current().filter(|l| l.draft) {
-                    let note = trf("{language}: draft translation, waiting for a native speaker's review.", &[("language", &lang.name)]);
-                    crate::widgets::label(ui, &note, t.text_secondary);
-                }
-                // Whether agents may use the open window and what they may do, in a window of its own.
-                #[cfg(not(target_arch = "wasm32"))]
-                if app.agents.is_some() {
-                    ui.add_space(8.0);
-                    if crate::widgets::button(ui, tr("AI agents…"), false, true).clicked() {
-                        app.ui.agent_settings = true;
-                    }
+                preferences(app, ui, &t);
+                if let Some(id) = ui.memory(|m| m.focused().filter(|id| !m.had_focus_last_frame(*id)))
+                    && let Some(control) = ctx.read_response(id)
+                    && control.layer_id == ui.layer_id()
+                    && ui.min_rect().contains(control.rect.center())
+                {
+                    ui.scroll_to_rect_animation(control.rect, None, egui::style::ScrollAnimation::none());
                 }
             })
         });
@@ -462,6 +318,196 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     crate::windows::confirm_close(app, ctx);
     crate::windows::confirm_close_tab(app, ctx);
     crate::import_report::show_retry(app, ctx);
+}
+
+/// Preferences, in sections by what they set: General, Appearance, Canvas, Collaboration, then on
+/// the desktop Files and Integrations (the browser has no files to save to).
+fn preferences(app: &mut FigApp, ui: &mut egui::Ui, t: &Tokens) {
+    let prefs = app.session.prefs.clone();
+    let desktop = !cfg!(target_arch = "wasm32");
+    pref_heading(ui, t, tr("General"), true);
+    pref_checks(
+        app,
+        ui,
+        &[
+            (tr("Keep tool selected after use"), prefs.keep_tool, "pref.keepTool"),
+            (tr("New shapes use the selected layer's color"), prefs.shape_color_from_selection, "pref.shapeColorFromSelection"),
+            (tr("Show new masks by default"), prefs.show_new_masks, "pref.showNewMasks"),
+            (tr("Rename duplicated layers"), prefs.rename_duplicates, "pref.renameDuplicates"),
+            (tr("Use number keys for opacity"), prefs.number_keys_opacity, "pref.numberKeysOpacity"),
+            (tr("Scroll wheel changes number fields"), prefs.wheel_steps_fields, "pref.wheelStepsFields"),
+        ],
+    );
+    if desktop {
+        pref_checks(app, ui, &[(tr("Start on the Home screen"), prefs.start_on_home, "pref.startOnHome")]);
+    }
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(tr("Nudge amount"));
+        let mut small = prefs.nudge_small;
+        let mut big = prefs.nudge_big;
+        let a = ui.add(egui::DragValue::new(&mut small).range(0.1..=100.0));
+        let b = ui.add(egui::DragValue::new(&mut big).range(1.0..=1000.0));
+        if a.changed() || b.changed() {
+            app.run("pref.nudge", json!({"small": small, "big": big}));
+        }
+    });
+    ui.add_space(8.0);
+    language(app, ui, t);
+
+    pref_heading(ui, t, tr("Appearance"), false);
+    ui.horizontal(|ui| {
+        ui.label(tr("Theme"));
+        for (l, c) in [(tr_noop("Light"), "view.themeLight"), (tr_noop("Dark"), "view.themeDark"), (tr_noop("System"), "view.themeSystem")] {
+            if ui.selectable_label(app.session.prefs.theme.eq_ignore_ascii_case(l), tr(l)).clicked() {
+                app.run(c, json!({}));
+            }
+        }
+    });
+    ui.add_space(8.0);
+    accent_color(app, ui);
+    ui.add_space(8.0);
+    interface_size(app, ui, prefs.ui_scale);
+    ui.add_space(4.0);
+    pref_checks(app, ui, &[(tr("Reduce motion"), prefs.reduce_motion, "pref.reduceMotion")]);
+    if app.services.reduce_motion() {
+        crate::widgets::label(ui, tr("Your system asks for reduced motion: animations stay off."), t.text_secondary);
+    }
+
+    pref_heading(ui, t, tr("Canvas"), false);
+    pref_checks(
+        app,
+        ui,
+        &[
+            (tr("Highlight layers on hover"), prefs.highlight_on_hover, "pref.highlightHover"),
+            (tr("Show dimensions on objects"), prefs.show_dimensions, "pref.showDimensions"),
+            (tr("Redraw layers while dragging"), prefs.live_drag, "pref.liveDrag"),
+            (tr("Scroll wheel zoom"), prefs.scroll_wheel_zoom, "pref.scrollWheelZoom"),
+            (tr("Invert zoom direction"), prefs.invert_zoom, "pref.invertZoom"),
+        ],
+    );
+    ui.add_space(8.0);
+    crate::board_bar::grid_settings(app, ui);
+
+    pref_heading(ui, t, tr("Collaboration"), false);
+    ui.horizontal(|ui| {
+        ui.label(tr("Your name"));
+        crate::live::name_field(app, ui, egui::Id::unique("pref_user_name"), 160.0);
+    });
+    ui.add_space(4.0);
+    pref_checks(app, ui, &[(tr("Follow when someone spotlights"), prefs.follow_spotlight, "pref.followSpotlight")]);
+    // Where the app registers itself as the opener of invite links (Windows).
+    if let Some(on) = app.session.invite_links_on() {
+        if crate::widgets::checkbox(ui, on, tr("Open invite links in FigCraft")) {
+            app.run("collab.registerLinks", json!({"on": !on}));
+        }
+        crate::widgets::label(ui, tr("figcraft:// links from a browser, chat or email open this app and join the session."), t.text_secondary);
+    }
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.label(tr("Server for online sharing"));
+        // Where Share ▸ Online keeps files and join codes are asked; no key here
+        // (preferences are saved as text).
+        let name = tr("Server for online sharing");
+        if let Some(url) = crate::widgets::text_field_named(ui, egui::Id::unique("pref_publish_server"), &prefs.publish_server, 220.0, name) {
+            app.run("pref.publishServer", json!({"url": url}));
+        }
+        let usual = prefs.publish_server == figcraft_engine::live::DEFAULT_SERVER;
+        if crate::widgets::button(ui, tr("Reset"), false, !usual).on_hover_text(tr("Back to the FigCraft server")).clicked() {
+            app.run("pref.publishServer", json!({}));
+        }
+    });
+    if prefs.publish_server.is_empty() {
+        crate::widgets::label(ui, tr("Online sharing is off: files are shared on the local network only."), t.text_secondary);
+    }
+
+    if desktop {
+        pref_heading(ui, t, tr("Files"), false);
+        pref_checks(
+            app,
+            ui,
+            &[
+                (tr("Save files automatically"), prefs.auto_save, "pref.autoSave"),
+                (tr("Keep unsaved files when quitting"), prefs.keep_unsaved, "pref.keepUnsaved"),
+            ],
+        );
+        if prefs.keep_unsaved {
+            let note = if app.services.keeps_unsaved() {
+                tr("Quitting doesn't ask to save: files with unsaved changes open again at the next start, still unsaved.")
+            } else {
+                tr("Unsaved files can't be kept on this computer right now: quitting asks to save them.")
+            };
+            crate::widgets::label(ui, note, t.text_secondary);
+        }
+    }
+
+    // Images pasted from other design apps, and whether agents may use the open window (in a
+    // window of its own); a heading only when there is either.
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.services.design_image_dir().is_some() || app.agents.is_some() {
+        pref_heading(ui, t, tr("Integrations"), false);
+        crate::design_paste::preferences(app, ui);
+        if app.agents.is_some() && crate::widgets::button(ui, tr("AI agents…"), false, true).clicked() {
+            app.ui.agent_settings = true;
+        }
+    }
+}
+
+fn pref_checks(app: &mut FigApp, ui: &mut egui::Ui, rows: &[(&str, bool, &str)]) {
+    for &(label, on, cmd) in rows {
+        if crate::widgets::checkbox(ui, on, label) {
+            app.run(cmd, json!({}));
+        }
+    }
+}
+
+/// A Preferences section's heading: a rule after the section before it, then its title, which
+/// screen readers list as a heading.
+fn pref_heading(ui: &mut egui::Ui, t: &Tokens, title: &str, first: bool) {
+    if !first {
+        ui.add_space(12.0);
+        crate::widgets::separator(ui);
+        ui.add_space(4.0);
+    }
+    let resp = ui.label(RichText::new(title).font(semibold(12.0)).color(t.text));
+    crate::a11y::heading(&resp, title);
+    ui.add_space(4.0);
+}
+
+/// Preferences ▸ Language: each language by its own name; System follows the OS (the browser on
+/// the web). A draft translation says so under it.
+fn language(app: &mut FigApp, ui: &mut egui::Ui, t: &Tokens) {
+    ui.horizontal(|ui| {
+        ui.label(tr("Language"));
+        let langs = || {
+            [("system", tr("System"))].into_iter().chain(i18n::languages().iter().filter(|l| crate::cjk::can_show(l.code)).map(|l| (l.code, l.name)))
+        };
+        let on = |code: &str| app.session.prefs.language.eq_ignore_ascii_case(code);
+        let selected = langs().find(|(code, _)| on(code)).map_or(tr("System"), |(_, name)| name);
+        let resp = crate::widgets::dropdown(ui, selected, 220.0, None);
+        crate::a11y::combo(&resp, tr("Language"), selected, crate::a11y::menu_open(&resp));
+        let mut pick = None;
+        // Vertical-only fallback: keep the menu anchored to the dropdown's start edge.
+        let alt = if ui.style().right_to_left { &[egui::RectAlign::TOP_END] } else { &[egui::RectAlign::TOP_START] };
+        crate::right::menu_popup(&resp).align_alternatives(alt).show(|ui| {
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                for (code, name) in langs() {
+                    if crate::right::menu_check(ui, on(code), name, "") {
+                        pick = Some(code);
+                        ui.close();
+                    }
+                }
+            });
+        });
+        if let Some(code) = pick {
+            app.run("pref.language", json!({"language": code}));
+            ui.ctx().request_repaint();
+        }
+    });
+    if let Some(lang) = i18n::current().filter(|l| l.draft) {
+        let note = trf("{language}: draft translation, waiting for a native speaker's review.", &[("language", &lang.name)]);
+        crate::widgets::label(ui, &note, t.text_secondary);
+    }
 }
 
 /// Preferences › AI agents…: the shared Agents page over the saved agent settings. Without the

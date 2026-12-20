@@ -5,16 +5,16 @@
 //! and a second export writes nothing. A result says of every file what it is (`source`), so an
 //! agent never takes a render for an original.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use figcraft_color::{Paint, PaintKind};
-use figcraft_doc::{Document, ExportFormat, ImageData, NodeId};
+use figcraft_doc::{Document, ExportFormat, ExportSetting, ExportSize, ImageData, NodeId};
 use serde_json::{Value, json};
 
 use crate::cmd::CommandSpec;
 use crate::cmd::file::{export_file, export_scale};
-use crate::devinspect::{Asset, AssetKind, MAX_ASSETS, assets};
+use crate::devinspect::{AssetKind, MAX_ASSETS, asset_kind, assets};
 use crate::file_access;
 use crate::params::{get, req_targets};
 use crate::{Result, Session, bad, spec};
@@ -138,42 +138,56 @@ fn image_files(doc: &Document, id: NodeId, files: &mut BTreeMap<String, File>, s
     }
 }
 
-/// The files the assets in and under `ids` make, and what can't be handed over.
-fn collect(doc: &Document, listed: &[Asset]) -> (BTreeMap<String, File>, Vec<Value>) {
-    let mut files = BTreeMap::new();
-    let mut skipped = Vec::new();
-    for asset in listed {
-        // A layer's export settings say how it renders; its images stay available as they are.
-        image_files(doc, asset.id, &mut files, &mut skipped);
-        if asset.kind == AssetKind::Image {
-            continue;
+/// Adds layer `id` drawn by export `setting`, or why it can't be.
+fn render(doc: &Document, id: NodeId, setting: &ExportSetting, files: &mut BTreeMap<String, File>, skipped: &mut Vec<Value>) {
+    let name = doc.node(id).map(|n| n.name.clone()).unwrap_or_default();
+    let scale = export_scale(doc, &[id], setting);
+    let (bytes, warnings) = match export_file(doc, &[id], setting, scale) {
+        Ok(output) => output,
+        Err(e) => {
+            skipped.push(json!({"id": id, "name": name, "why": e.to_string()}));
+            return;
         }
-        let name = doc.node(asset.id).map(|n| n.name.clone()).unwrap_or_default();
-        for setting in &asset.settings {
-            let scale = export_scale(doc, &[asset.id], setting);
-            let bytes = match export_file(doc, &[asset.id], setting, scale) {
-                Ok((bytes, _)) => bytes,
-                Err(e) => {
-                    skipped.push(json!({"id": asset.id, "name": name, "why": e.to_string()}));
-                    continue;
-                }
-            };
-            let hash = figcraft_format::image_hash(&bytes);
-            let vector = matches!(setting.format, ExportFormat::Svg);
-            let file = File {
-                name: format!("{}.{}", file_stem(&hash), setting.format.ext()),
-                hash,
-                bytes: Arc::new(bytes),
-                source: if vector { "vector" } else { "rendered" },
-                format: setting.format.ext().to_string(),
-                size: None,
-                layers: vec![json!({"id": asset.id, "name": name})],
-                adjustments: vec![],
-            };
-            add(&mut files, file);
-        }
+    };
+    let hash = figcraft_format::image_hash(&bytes);
+    let mut layer = json!({"id": id, "name": name});
+    if !warnings.is_empty() {
+        layer["warnings"] = json!(warnings);
     }
-    (files, skipped)
+    let vector = matches!(setting.format, ExportFormat::Svg);
+    let file = File {
+        name: format!("{}.{}", file_stem(&hash), setting.format.ext()),
+        hash,
+        bytes: Arc::new(bytes),
+        source: if vector { "vector" } else { "rendered" },
+        format: setting.format.ext().to_string(),
+        size: None,
+        layers: vec![layer],
+        adjustments: vec![],
+    };
+    add(files, file);
+}
+
+/// The `fallback` export setting: how requested layers without export settings render, if asked.
+fn fallback_setting(cmd: &str, p: &Value) -> Result<Option<ExportSetting>> {
+    let f = match get(p, "fallback") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Object(f)) => f,
+        Some(_) => return Err(bad(cmd, "fallback: {format?, scale?}")),
+    };
+    let format = match f.get("format") {
+        None | Some(Value::Null) => ExportFormat::Png,
+        Some(Value::String(s)) => ExportFormat::from_ext(s).ok_or_else(|| bad(cmd, "fallback.format: png|jpg|svg|pdf|webp|xml"))?,
+        Some(_) => return Err(bad(cmd, "fallback.format: png|jpg|svg|pdf|webp|xml")),
+    };
+    let size = match f.get("scale") {
+        None | Some(Value::Null) => ExportSize::default(),
+        Some(v) => v
+            .as_f64()
+            .and_then(|value| ExportSize::Scale { value }.checked())
+            .ok_or_else(|| bad(cmd, format!("fallback.scale: a number above 0, up to {}", ExportSize::MAX_SCALE)))?,
+    };
+    Ok(Some(ExportSetting { format, size, ..Default::default() }))
 }
 
 /// Whether `path` already holds exactly `file`.
@@ -189,12 +203,59 @@ fn export_assets(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::String(d)) if !d.trim().is_empty() => Some(d.clone()),
         Some(_) => return Err(bad(cmd, "dir: a folder")),
     };
+    let fallback = fallback_setting(cmd, p)?;
     let doc = s.doc()?;
     // Nothing named and nothing selected: the whole page. Anything named must be layers.
-    let named = get(p, "ids").is_some() || get(p, "id").is_some();
-    let ids = if !named && s.selection().is_empty() { vec![s.page()?] } else { req_targets(cmd, s, p)? };
+    let named = ["ids", "id"].iter().any(|key| get(p, key).is_some_and(|v| !v.is_null()));
+    let mut ids = if !named && s.selection().is_empty() { vec![s.page()?] } else { req_targets(cmd, s, p)? };
+    let mut files = BTreeMap::new();
+    let mut skipped = Vec::new();
+    let mut roots = HashSet::new();
+    let mut truncated = false;
+    // Reserve the shared layer budget for named roots before collecting their parts.
+    if named && let Some(setting) = &fallback {
+        let mut seen = HashSet::new();
+        ids.retain(|id| seen.insert(*id));
+        for &id in &ids {
+            let Some(n) = doc.node(id).filter(|n| n.visible && !n.is_page()) else { continue };
+            if roots.len() == MAX_ASSETS {
+                truncated = true;
+                break;
+            }
+            roots.insert(id);
+            image_files(doc, id, &mut files, &mut skipped);
+            if n.exports.is_empty() {
+                // Keep the icon's usual SVG unless the fallback already produces it.
+                if setting.format != ExportFormat::Svg && asset_kind(doc, n) == Some(AssetKind::Icon) {
+                    render(doc, id, &ExportSetting { format: ExportFormat::Svg, ..Default::default() }, &mut files, &mut skipped);
+                }
+                render(doc, id, setting, &mut files, &mut skipped);
+            } else {
+                for export in &n.exports {
+                    render(doc, id, export, &mut files, &mut skipped);
+                }
+            }
+        }
+    }
     let found = assets(doc, &ids);
-    let (files, skipped) = collect(doc, &found);
+    truncated |= found.len() == MAX_ASSETS;
+    let mut remaining = MAX_ASSETS - roots.len();
+    for asset in found {
+        if roots.contains(&asset.id) {
+            continue;
+        }
+        if remaining == 0 {
+            truncated = true;
+            break;
+        }
+        remaining -= 1;
+        image_files(doc, asset.id, &mut files, &mut skipped);
+        if asset.kind != AssetKind::Image {
+            for setting in &asset.settings {
+                render(doc, asset.id, setting, &mut files, &mut skipped);
+            }
+        }
+    }
     let mut listed = Vec::with_capacity(files.len());
     let (mut written, mut reused) = (0usize, 0usize);
     for file in files.values() {
@@ -227,7 +288,7 @@ fn export_assets(s: &mut Session, p: &Value) -> Result<Value> {
         listed.push(entry);
     }
     let mut out = json!({"assets": listed, "skipped": skipped});
-    if found.len() >= MAX_ASSETS {
+    if truncated {
         out["truncated"] = json!({"maxAssets": MAX_ASSETS, "hint": "call again with the ids of the parts you need"});
     }
     if let Some(d) = &dir {
@@ -261,7 +322,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "file.exportAssets",
             "Export assets",
-            "{ids? (default the selection, else the page), dir? (write them there; without it they are only listed)}  the images and vectors in and under the layers as files named by their content: images as the file's original bytes, vectors as SVG, layers with export settings by those settings. A file already there isn't written again  → {assets: [{file, hash, source: original|vector|rendered, format, bytes, width?, height?, layers, adjustments?, path?}], skipped: [{id, name, why}], dir?, written?, reused?, truncated?}",
+            "{ids? (default the selection, else the page), dir? (write them there; without it they are only listed), fallback? {format? (png), scale? (1)} (also render each requested layer that has no export settings, whole)}  the images and vectors in and under the layers as files named by their content: images as the file's original bytes, vectors as SVG, layers with export settings by those settings. A file already there isn't written again  → {assets: [{file, hash, source: original|vector|rendered, format, bytes, width?, height?, layers: [{id, name, warnings?}], adjustments?, path?}], skipped: [{id, name, why}], dir?, written?, reused?, truncated?}",
             false,
             export_assets
         ),

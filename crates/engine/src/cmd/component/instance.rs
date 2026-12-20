@@ -243,6 +243,21 @@ pub(super) fn reset_slot(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"id": slot, "changed": changed}))
 }
 
+pub(super) fn clear_slot(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "instance.clearSlot";
+    let id = req_targets(cmd, s, p)?[0];
+    let doc = s.doc()?;
+    let slot = instance_slot(cmd, doc, id, string(p, "slot").as_deref())?;
+    let changed = !doc.get(slot)?.children.is_empty();
+    // Empty on purpose: the instance's own (empty) content, so the main's default stays for Reset.
+    if changed {
+        let doc = s.doc_mut()?;
+        doc.remove_children(slot)?;
+        doc.get_mut(slot)?.overrides.insert(SLOT.into());
+    }
+    Ok(json!({"id": slot, "changed": changed}))
+}
+
 pub(super) fn push_changes(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.pushChanges";
     let i = targets(s, p).first().copied().ok_or_else(|| bad(cmd, "select an instance"))?;
