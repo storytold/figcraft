@@ -254,10 +254,17 @@ fn an_inherited_variable_takes_its_description_and_scopes_from_the_parent() {
 
     let d = dir("described");
     let path = d.join("described.figcraft").to_string_lossy().into_owned();
+    // Older files could save the parent's edit alongside the child's previous metadata.
+    let expected = s.doc().unwrap().variables.clone();
+    let stale = s.doc_mut().unwrap().variables.variables.iter_mut().find(|v| v.id == primary).unwrap();
+    stale.description = "Old description".into();
+    stale.scopes = None;
     ex(&mut s, "file.saveAs", json!({"path": path}));
     let mut t = Session::empty();
     ex(&mut t, "file.open", json!({"path": path}));
-    assert_eq!(t.doc().unwrap().variables, s.doc().unwrap().variables);
+    assert_eq!(t.doc().unwrap().variables, expected);
+    let child = var(&t, &ext, "primary");
+    assert!(child.in_scope("FRAME_FILL") && !child.in_scope("STROKE_COLOR"));
     assert_eq!(value(&t, &ext, "primary", "Light"), "FF0000");
     std::fs::remove_dir_all(&d).ok();
 }

@@ -2072,13 +2072,17 @@ fn details(app: &mut FigApp, ctx: &Context, vars: &Variables, st: &mut Editor) {
         .frame(egui::Frame::window(&ctx.global_style()).fill(t.panel).inner_margin(egui::Margin::same(16)))
         .show(ctx, |ui| {
             ui.set_width(260.0);
+            let inherited = v.extends.is_some();
             widgets::label(ui, tr("Name"), t.text_secondary);
             if let Some(n) = widgets::text_field(ui, Id::unique(("var_detail_name", &v.id)), &v.name, 260.0, "") {
                 app.run("variable.update", json!({"variable": v.id, "name": n}));
             }
             ui.add_space(6.0);
             widgets::label(ui, tr("Description"), t.text_secondary);
-            if let Some(d) = widgets::text_field(ui, Id::unique(("var_detail_desc", &v.id)), &v.description, 260.0, tr("What it's for")) {
+            if inherited {
+                ui.label(if v.description.is_empty() { tr("No description") } else { &v.description });
+                widgets::label(ui, tr("Edit the description and scope in the parent collection."), t.text_secondary);
+            } else if let Some(d) = widgets::text_field(ui, Id::unique(("var_detail_desc", &v.id)), &v.description, 260.0, tr("What it's for")) {
                 app.run("variable.update", json!({"variable": v.id, "description": d}));
             }
             ui.add_space(6.0);
@@ -2104,6 +2108,9 @@ fn details(app: &mut FigApp, ctx: &Context, vars: &Variables, st: &mut Editor) {
             }
             ui.add_space(10.0);
             widgets::label(ui, tr("Scoping: where pickers offer it"), t.text_secondary);
+            if inherited {
+                ui.disable();
+            }
             // "All" off hides it everywhere; on, from everywhere it fits.
             if widgets::checkbox(ui, v.scopes.is_none(), tr("All supported properties")) {
                 app.run("variable.update", json!({"variable": v.id, "scopes": if v.scopes.is_none() { json!([]) } else { Value::Null }}));

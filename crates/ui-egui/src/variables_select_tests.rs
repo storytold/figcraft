@@ -586,3 +586,30 @@ fn edit_variables_is_not_offered_when_every_selected_variable_is_inherited() {
     let menu = flat(&u.frame_output(vec![]).shapes);
     assert!(!has_text(&menu, "Edit variables"), "inherited variables are edited in their own collection");
 }
+
+#[test]
+fn variable_details_edit_description_and_scope_only_on_the_parent() {
+    for inherited in [false, true] {
+        let mut u = typed_window(["color"; 3]);
+        u.app.session.execute("variable.update", &json!({"variable": "bravo", "description": "Spacing token"})).unwrap();
+        u.app.session.execute("variable.extendCollection", &json!({"collection": "Theme"})).unwrap();
+        let collection = if inherited { "Theme (extended)" } else { "Theme" };
+        u.app.ui.variables = Some(crate::dialogs::variables_panel::Editor::on(Some(collection.into())));
+        for _ in 0..10 {
+            u.frame(vec![]);
+        }
+        let p = row(&mut u, "bravo");
+        click(&mut u, p, PointerButton::Secondary, Modifiers::NONE);
+        let menu = flat(&u.frame_output(vec![]).shapes);
+        click(&mut u, text_center(&menu, "Edit variable"), PointerButton::Primary, Modifiers::NONE);
+        let details = flat(&u.frame_output(vec![]).shapes);
+        click(&mut u, text_center(&details, "Spacing token"), PointerButton::Primary, Modifiers::NONE);
+        u.frame(vec![Event::Text("Updated description".into())]);
+        click(&mut u, text_center(&details, "All supported properties"), PointerButton::Primary, Modifiers::NONE);
+        let vars = &u.app.session.doc().unwrap().variables;
+        let variable = vars.variables.iter().find(|v| v.name == "bravo" && v.extends.is_some() == inherited).unwrap();
+        assert_eq!(variable.description, if inherited { "Spacing token" } else { "Updated description" });
+        assert_eq!(variable.scopes.is_none(), inherited);
+        assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+    }
+}
