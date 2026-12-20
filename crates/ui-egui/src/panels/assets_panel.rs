@@ -734,15 +734,17 @@ fn preview_instance(session: &figcraft_engine::Session, src: &Source, variant: N
     let destination = scratch.ds_mut().ok()?;
     destination.doc = ds.doc.clone();
     destination.page = ds.page;
-    let component = match src {
-        Source::Local => variant,
+    let (x, y) = (ds.view.cx, ds.view.cy);
+    let placed = match src {
+        Source::Local => scratch.execute("instance.place", &json!({"component": variant, "x": x, "y": y})).ok()?,
         Source::Library(id) => {
             let link = library::find_link(&ds.doc, id)?;
             let lib = session.libraries.cached(&link.path)?.ok()?;
-            *library::import(destination.doc_mut(), lib, &[variant], false).ok()?.get(&variant)?
+            let placed = figcraft_engine::cmd::library::place_from(&mut scratch, lib, variant, x, y).ok()?;
+            figcraft_engine::normalize(scratch.doc_mut().ok()?, &ds.doc);
+            placed
         }
     };
-    let placed = scratch.execute("instance.place", &json!({"component": component, "x": ds.view.cx, "y": ds.view.cy})).ok()?;
     Some((scratch.ds().ok()?.doc.clone(), figcraft_engine::params::id_of(&placed["id"])?))
 }
 
@@ -1791,6 +1793,8 @@ mod tests {
             let release = egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() };
             u.app.before_input(&u.ctx);
             let mut out = u.ctx.run_ui(egui::RawInput { events: vec![release], ..Default::default() }, |ui| u.app.ui(ui));
+            // This frame bypassed the harness, so resume its clock at egui's release time.
+            u.advance_clock(u.ctx.input(|i| i.time));
             let preview = u.ctx.data(|d| d.get_temp::<super::Preview>(egui::Id::unique("asset_preview"))).unwrap();
             let texture = preview.image.unwrap().id();
             let egui::ImageData::Color(image) = &out.textures_delta.set[&texture][0].image;
@@ -1859,6 +1863,37 @@ mod tests {
         press(&mut u, "Insert instance");
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(links(&u).iter().filter(|c| **c == large).count(), 1, "one instance of the file's copy of the shown variant");
+    }
+
+    #[test]
+    fn first_library_preview_applies_newly_imported_text_styles() {
+        let mut kit = Session::new();
+        size_set(&mut kit);
+        let variant = kit.doc().unwrap().nodes().find(|n| n.name == "Size=Large").unwrap().id;
+        let label = ok(&mut kit, "text.create", json!({"parent": variant, "text": "Large"}))["id"].clone();
+        let style = ok(&mut kit, "style.create", json!({"name": "Label", "type": "text", "value": {"fontSize": 18}}))["id"].clone();
+        ok(&mut kit, "style.apply", json!({"id": label, "style": style}));
+        ok(&mut kit, "node.set", json!({"id": label, "props": {"fontSize": 30}}));
+        let lib = ok(&mut kit, "library.publish", json!({}))["id"].as_str().unwrap().to_owned();
+        let publication = kit.doc().unwrap().published.clone().unwrap();
+        let label_size = |doc: &figcraft_doc::Document, root| {
+            let label = doc.node(root).unwrap().children.iter().find_map(|id| doc.node(*id)?.kind.text()).unwrap();
+            label.style_at(0).font_size
+        };
+        assert_eq!(label_size(&publication.doc, variant), 30.0);
+        let path = "figcraft://library.test/variant-preview";
+        let mut s = Session::new();
+        s.libraries.insert(path, Ok(publication));
+        ok(&mut s, "library.add", json!({"path": path}));
+        let (preview, shown) = super::preview_instance(&s, &super::Source::Library(lib.clone()), variant).unwrap();
+        assert!(s.doc().unwrap().libraries.styles.is_empty());
+        let placed = ok(&mut s, "library.place", json!({"library": lib, "component": variant}));
+        let instance = figcraft_engine::params::id_of(&placed["id"]).unwrap();
+        let doc = s.doc().unwrap();
+        assert_eq!(label_size(doc, instance), 18.0);
+        assert_eq!(label_size(&preview, shown), label_size(doc, instance));
+        let rendered = super::thumbnail_pixmap(doc, instance, 128.0).unwrap();
+        assert_eq!(super::thumbnail_pixmap(&preview, shown, 128.0).unwrap().data(), rendered.data());
     }
 
     /// A refresh that reads the same publication again keeps the preview and its choice.
@@ -1932,9 +1967,9 @@ mod tests {
         assert_eq!(links(&u).len(), 1);
     }
 
-    /// An instance's root is upright on the page, so a variant inside a turned frame previews upright.
+    /// The preview takes its orientation from the destination, even when the main is in a turned frame.
     #[test]
-    fn a_variant_in_a_turned_frame_previews_upright() {
+    fn a_variant_previews_with_the_destination_orientation() {
         let mut s = Session::new();
         let a = ok(&mut s, "frame.create", json!({"name": "Size=Wide", "width": 80, "height": 10}))["id"].clone();
         let b = ok(&mut s, "frame.create", json!({"name": "Size=Narrow", "y": 50, "width": 10, "height": 10}))["id"].clone();
@@ -1951,6 +1986,18 @@ mod tests {
         assert!(shape(s.doc().unwrap(), wide) < 2.0, "turned on the page, its bounds are near square");
         let (preview, instance) = super::preview_instance(&s, &super::Source::Local, wide).unwrap();
         assert!(shape(&preview, instance) > 4.0, "upright, it is as wide as it is drawn");
+
+        let frame = ok(&mut s, "frame.create", json!({"x": 500, "width": 200, "height": 200}))["id"].clone();
+        ok(&mut s, "node.set", json!({"id": frame, "props": {"rotation": 45}}));
+        let center = s.doc().unwrap().world_bounds(figcraft_engine::params::id_of(&frame).unwrap()).unwrap().center();
+        let view = &mut s.ds_mut().unwrap().view;
+        (view.cx, view.cy) = (center.x, center.y);
+        let (preview, shown) = super::preview_instance(&s, &super::Source::Local, wide).unwrap();
+        let placed = ok(&mut s, "instance.place", json!({"component": wide, "x": center.x, "y": center.y}));
+        assert_eq!(placed["parent"], frame);
+        let instance = figcraft_engine::params::id_of(&placed["id"]).unwrap();
+        assert!(shape(&preview, shown) < 2.0);
+        assert_eq!(shape(&preview, shown), shape(s.doc().unwrap(), instance));
     }
 
     /// A component named `name` whose description is `description`.

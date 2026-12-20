@@ -1057,7 +1057,13 @@ fn place(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let (cx, cy) = s.ds().map(|d| (d.view.cx, d.view.cy))?;
     let (x, y) = (num(p, "x").unwrap_or(cx), num(p, "y").unwrap_or(cy));
-    let map = import(s.doc_mut()?, &lib, &[key], false)?;
+    place_from(s, &lib, key, x, y)
+}
+
+/// Import and place from a resolved publication in the caller's edit. A preview uses its cached
+/// publication and normalizes the scratch document against its state before this edit.
+pub fn place_from(s: &mut Session, lib: &PublishedLibrary, key: NodeId, x: f64, y: f64) -> Result<Value> {
+    let map = import(s.doc_mut()?, lib, &[key], false)?;
     let local = map.get(&key).copied().ok_or_else(|| EngineError::Other("the component didn't import".into()))?;
     let mut out = super::component::place(s, &json!({"component": local, "x": x, "y": y}))?;
     out["component"] = json!(local);
