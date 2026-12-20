@@ -597,7 +597,7 @@ pub fn focus_reply(ctx: &egui::Context, thread: u64, at: usize) {
 /// A text field with a send button: Enter posts (Shift+Enter starts a new line); typing `@` offers
 /// the names in `people` (arrows choose, Enter or Tab or a click inserts, Escape dismisses).
 /// Returns true when the text is posted.
-fn composer(ui: &mut Ui, id: Id, text: &mut String, hint: &str, people: &[String], me: &str, pick: &mut MentionPick) -> bool {
+fn composer(ui: &mut Ui, id: Id, text: &mut String, hint: &str, people: &[String], me: &str, pick: &mut MentionPick, focus_on_appear: bool) -> bool {
     let t = Tokens::get(ui.ctx());
     let ctx = ui.ctx().clone();
     let mut submit = false;
@@ -625,9 +625,8 @@ fn composer(ui: &mut Ui, id: Id, text: &mut String, hint: &str, people: &[String
     }
     let frame = egui::Frame::NONE.fill(t.field).corner_radius(CornerRadius::same(6)).inner_margin(egui::Margin::symmetric(8, 6));
     let mut cursor = None;
-    // It takes the keyboard when it appears, or when nothing has it: never from the canvas (a
-    // design edit beside a thread moved aside), which a press there gave it.
-    let claim = ctx.read_response(id).is_none() || ctx.memory(|m| m.focused().is_none());
+    // A moved thread can reappear after a resize while the canvas still has the keyboard.
+    let claim = (focus_on_appear && ctx.read_response(id).is_none()) || ctx.memory(|m| m.focused().is_none());
     frame.show(ui, |ui| {
         ui.horizontal(|ui| {
             let out = egui::TextEdit::multiline(text)
@@ -879,7 +878,7 @@ fn message(
                 ui.horizontal(|ui| {
                     ui.add_space(indent);
                     ui.vertical(|ui| {
-                        if composer(ui, Id::unique(("comment_edit", id, i)), text, tr("Edit comment"), cx.people, cx.me, pick) {
+                        if composer(ui, Id::unique(("comment_edit", id, i)), text, tr("Edit comment"), cx.people, cx.me, pick, true) {
                             let mut p = message_params(id, i);
                             p["text"] = json!(text.trim());
                             *act = Some(Act::Run("comment.edit", p));
@@ -1011,7 +1010,7 @@ fn draft_composer(app: &mut FigApp, ctx: &egui::Context, at: Pos2, bounds: Rect,
     egui::Area::new(Id::unique("comment_draft")).order(egui::Order::Foreground).fixed_pos(popover_pos(at, bounds)).show(ctx, |ui| {
         popover_frame(&t).show(ui, |ui| {
             ui.set_width(POPOVER_W - 24.0);
-            post = composer(ui, Id::unique("comment_draft_text"), &mut text, tr("Add a comment"), &people, &me, &mut pick);
+            post = composer(ui, Id::unique("comment_draft_text"), &mut text, tr("Add a comment"), &people, &me, &mut pick, true);
         });
     });
     app.ui.comments.mention = pick;
@@ -1189,7 +1188,7 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
                         message(ui, &cx, i, m, &mut editing, &mut pick, &mut act);
                     }
                 });
-                let mut compose = |ui: &mut Ui| composer(ui, reply_id(id), &mut reply, tr("Reply"), &people, &me, &mut pick);
+                let mut compose = |ui: &mut Ui| composer(ui, reply_id(id), &mut reply, tr("Reply"), &people, &me, &mut pick, aside.is_none());
                 let post = if aside.is_some() {
                     egui::ScrollArea::vertical().id_salt("thread_reply").min_scrolled_height(0.0).show(ui, compose).inner
                 } else {

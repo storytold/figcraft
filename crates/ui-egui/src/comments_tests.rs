@@ -497,10 +497,17 @@ fn a_moved_thread_resumes_with_its_draft_after_narrow_properties_closes() {
     assert!(u.app.canvas.rect.width() < 80.0);
     assert!(u.ctx.read_response(field).is_none(), "the thread yields the strip to the canvas");
     assert_eq!(comments(&u)["open"], c);
+    let label = id(&u.run("text.create", json!({"text": "Buy", "x": 100, "y": 100})));
+    figcraft_engine::textedit::begin(&mut u.app.session, label, Some(3), false).unwrap();
+    let canvas = crate::a11y::canvas_id(&u.ctx).unwrap();
+    u.ctx.memory_mut(|m| m.request_focus(canvas));
     u.app.ui.mobile_panel = None;
+    u.size.x = 1000.0;
     u.frames(3, Vec::new);
     assert!(u.app.canvas.rect.contains_rect(popover(&u).shrink(0.5)));
     assert!(u.ctx.read_response(field).is_some());
+    u.frame(vec![Event::Text(" now".into())]);
+    assert_eq!(characters(&u, label), "Buy now", "typing still edits the label");
     assert_eq!(u.app.ui.comments.reply, "In progress");
 }
 
