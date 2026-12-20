@@ -630,7 +630,7 @@ whatever FigCraft's settings say, as above.
   `start`/`end` raises or lowers only those chars; it wins over the layer's `sups` / `subs`
   features, which move onto the chars the first time a position is set.
 - **Icon libraries** (desktop): `icons.libraries` lists the openly licensed icon sets FigCraft
-  can download (Phosphor Icons and Bootstrap Icons, both MIT), whether each is downloaded, and
+  can download (Phosphor Icons, Bootstrap Icons and Hugeicons Free, all MIT), whether each is downloaded, and
   whether downloading them is allowed (`{allowed, libraries: [{id, name, licence, variants,
   installed, state?}]}`). `icons.download {library}` downloads one in the background: a pinned npm
   archive, checked against its size and sha256, unpacked into FigCraft's icons folder. Like
@@ -640,7 +640,11 @@ whatever FigCraft's settings say, as above.
   and `icons.insert {library, name, variant?, size?, color?, x?, y?}` places one as a frame of
   vector layers centred on the point (default: the middle of the view), `size` px wide (default
   24) and drawn in `color` (default black), and selects it (`{id}`). Variants: Phosphor
-  `regular`, `thin`, `light`, `bold`, `fill`, `duotone`; Bootstrap `regular`, `fill`.
+  `regular`, `thin`, `light`, `bold`, `fill`, `duotone`; Bootstrap `regular`, `fill`; Hugeicons Free
+  `regular` (Stroke Rounded). For example, after `icons.download {"library":"hugeicons"}` finishes,
+  `icons.search {"library":"hugeicons","query":"home"}` lists matching names and
+  `icons.insert {"library":"hugeicons","name":"home-01"}` places one. FigCraft reads the SVG
+  shapes from the free package without running its code and stores its MIT licence beside the icons.
   `icons.sketch {strokes, query?, library?, variant?, limit?}` finds icons by drawing: `strokes` is
   a list of strokes, each a list of points `[x, y]` or `{x, y}` (any units, y down, at most 20000
   points), and the answer is the icons ranked by how like the drawing their shape is
@@ -712,13 +716,15 @@ whatever FigCraft's settings say, as above.
   animation styles: saving to one leaves them out and says so. In the app, the clip window's
   Style menu lists this file's and the enabled libraries' animation styles, each playing on a
   small sample, and picks one through the same commands.
-- **Animation export**: `run_command` `motion.export {page?, node?, format?, path?, scale?, fps?}`
+- **Animation export**: `run_command` `motion.export {page?, node?, format?, path?, scale?, fps?, loop?}`
   writes a page's Motion timeline as an animated GIF (`format` is `gif`, the default; `css` is
   below): the page's first visible top-level frame (not one in a hidden section) that holds
   animation that plays (tracks and clips switched off, and animation on hidden layers, don't
   count), or `node` (a page whose animation is in no such frame asks for `node`),
   rendered like a PNG export (fills hidden from exports left out) at every 1/fps up to the
-  duration, looping forever when the timeline loops and playing once otherwise. It returns `path`
+  duration, looping forever when `loop` is true and playing once when it is false (without it, as
+  the timeline does; the timeline's own setting stays as it is, and a `loop` that isn't true or
+  false is refused). It returns `path`
   and `bytes` (or base64 `data` without `path`), `frames`, `fps`, `width`, `height` and
   `warnings`. GIF times frames in hundredths of a second: each frame starts where its time rounds
   to and the last lasts until the timeline ends, so the GIF lasts as long as the timeline. GIF
@@ -731,8 +737,8 @@ whatever FigCraft's settings say, as above.
   page without animation, more than 1000 GIF frames, more than 256 megapixels over all frames, or
   more than 16,384 px per side is refused with the reason. In the window, an agent's GIF export,
   like a video's, is drawn on a worker, so the window stays responsive. File ▸ Export animation as
-  GIF… and the timeline's Export button ask which frame when more than one visible frame is
-  animated, and for the lower rate when the timeline is faster than 50 fps, then where to save;
+  GIF… and the timeline's Export button ask whether the GIF plays once or loops (at first as the
+  timeline does), which frame when more than one visible frame is animated, and for the lower rate when the timeline is faster than 50 fps, then where to save;
   they draw the GIF on a worker too, and in the browser make it a frame at a time before
   downloading it, so the editor keeps answering.
 - **Motion as CSS**: `motion.export {format: "css", page?, node?, path?}` writes the page's
@@ -1979,7 +1985,14 @@ blocks: `proto.conditional.addBlock {index, path, else?, expression? | condition
 the else, `proto.conditional.setCondition {index, path, block, expression | condition}` and
 `proto.conditional.removeBlock {index, path, block}` (removing the if when only an else is left
 removes the whole conditional). Every one is an undo step and applies to all `ids` given (layers
-with the same interactions). Flows `proto.flow.add` / `rename` / `remove`,
+with the same interactions). The first wire between two screens of a page that are in no prototype
+yet (no flow starts at either and no wire leads to or from either) starts a flow at the source
+screen, named `Flow N`, in the same undo step; it comes from any interaction or action edit that
+makes that wire, and `proto.interaction.add` answers it as `flow {name, start}`. `proto.flow.add`
+keeps a flow that already starts at its frame, name and all, so to name that flow add it before
+wiring (`proto.flow.add {start: A, name: "Main flow"}`, then wire A to B) or rename the automatic
+start afterwards (`proto.flow.rename {start: A, name: "Main flow"}`); the page's flows are in
+`inspect_document` under `flows`. Flows `proto.flow.add` / `rename` / `remove`,
 and the device, its rotation and the background `proto.settings {page?, device?, background?,
 rotation?, color?, width?, height?, responsive?}` (`page`: another page of the file by id, changed
 without the page on screen or the selection moving; default the page on screen; `None`, `iPhone 16`, `iPhone 16 Pro Max`,
@@ -3298,7 +3311,12 @@ ask for other permissions); `plugin.directory.publish {path | plugin, server}` a
   shows one top-level frame or section alone on the canvas (fitted, selected, other layers neither
   drawn nor hit), switching page when needed; `direction` steps through the ready-for-dev frames
   across pages, wrapping around. `dev.unfocus {}` ends it, as do Escape (once the frame or nothing
-  is selected), leaving the page or deleting the frame. The app shows a bar with the frame's name
+  is selected), leaving the page or deleting the frame. `dev.unfocus`, Escape and the bar's exit
+  control return to the page, centre and zoom where focus began, even after stepping to other pages
+  (the current view stays when that page was deleted); going to another page by hand (the Pages
+  list, selecting a layer there such as a Ready for dev row, opening a comment, undo) ends focus where it is,
+  and the next focus starts from the view then. Viewing a saved version suspends focus view
+  (`dev.focus` is refused and `dev.unfocus` leaves it be); Back to current version brings it back. The app shows a bar with the frame's name
   and status, Compare changes, previous / next and exit; `inspect_ui` reports `devFocus`.
 
 ### Effects

@@ -384,15 +384,11 @@ fn a_modifier_confirm_swaps_the_selected_instance() {
     assert_eq!(main0, alpha);
     let confirm = |u: &mut Ui, modifiers: Modifiers| {
         // Keyboard only: the Actions shortcut opens the palette on All, Tab moves to Assets.
-        let cmd = if crate::shortcuts::platform() == figcraft_engine::keymap::Platform::Mac {
-            Modifiers::MAC_CMD | Modifiers::COMMAND
-        } else {
-            Modifiers::CTRL | Modifiers::COMMAND
-        };
-        crate::shortcuts_tests::press(u, Key::K, cmd);
+        crate::shortcuts_tests::press(u, Key::K, Modifiers::COMMAND);
         u.frame(vec![]);
         assert!(u.app.ui.palette.is_some() && u.app.ui.palette_tab == crate::menus::PaletteTab::All, "the Actions shortcut opens the palette");
         crate::shortcuts_tests::press(u, Key::Tab, Modifiers::NONE);
+        assert!(u.app.ui.palette_tab == crate::menus::PaletteTab::Assets, "Tab moves forward");
         crate::shortcuts_tests::press(u, Key::Tab, Modifiers::SHIFT);
         assert!(u.app.ui.palette_tab == crate::menus::PaletteTab::All, "Shift+Tab moves back");
         // Typed straight after Tab, in the same frame: the search field still has the keys.
@@ -404,6 +400,8 @@ fn a_modifier_confirm_swaps_the_selected_instance() {
         let k = |pressed| Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers };
         // The modifier is let go later in the same frame: the press's own modifiers count.
         u.frame_with(vec![k(true), k(false), Event::ModifiersChanged(Modifiers::NONE)], modifiers);
+        // The closed field lets go of the keyboard over the next two frames, as an idle app repaints.
+        u.frame(vec![]);
         u.frame(vec![]);
         assert!(u.app.ui.palette.is_none(), "confirming closes the palette");
     };

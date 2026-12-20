@@ -90,18 +90,18 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
                 let inner = bar_w - 16.0;
                 ui.set_width(inner);
                 ui.set_height(PALETTE_H);
+                // Tab switches palette tabs. Keep it out of focus traversal even on the frame we request focus.
+                let filter = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: false };
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut q)
                         .hint_text(tr("Search actions, layers and tools"))
                         .desired_width(inner - 16.0)
                         .font(regular(14.0))
-                        // Tab and Shift+Tab stay with the field (focus traversal would take them):
-                        // they switch the palette's tabs.
-                        .event_filter(egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: false })
+                        .event_filter(filter)
                         .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(8))),
                 );
                 if !menu_open {
-                    r.request_focus();
+                    ui.memory_mut(|m| m.request_focus_with_filter(r.id, filter));
                 }
                 crate::widgets::select_all_on_focus(ui, &r, &q);
                 // A new search starts again at the first row.
