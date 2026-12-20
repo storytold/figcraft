@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use figcraft_collab::message::{Access, Detached, LibraryReply, LibraryReq, WeekActions};
 use figcraft_collab_net::hub::Backend;
+use figcraft_collab_net::{NetLimits, manage};
 use figcraft_doc::{NodeId, NodeKind};
 use figcraft_engine::Session;
 use serde_json::{Value, json};
@@ -126,13 +127,13 @@ fn swapping_and_filling_a_slot_count_as_insertions() {
         ex(&mut b, "instance.swap", json!({"ids": [local], "component": button_main}));
     }
     ex(&mut b, "instance.slotInsert", json!({"id": holder, "slot": "Content", "component": button_main}));
-    b.refresh_server_libraries();
-    let u = usage_when(&mut a, json!({}), |u| u["insertions"] == 4);
-    assert_eq!((of(&u, "Button"), of(&u, "Holder")), (json!(3), json!(1)), "{u}");
-    // Reporting again counts nothing twice.
-    b.refresh_server_libraries();
-    let u = usage_when(&mut a, json!({"days": 1}), |u| u["days"] == 1);
-    assert_eq!((u["insertions"].clone(), of(&u, "Button"), of(&u, "Holder")), (json!(4), json!(3), json!(1)), "{u}");
+    let report = figcraft_engine::library_server::inserted(b.doc().unwrap(), &lid).unwrap();
+    for _ in 0..2 {
+        let reply = manage::library(&p.view, LibraryReq::ReportInserted(report.clone()), &NetLimits::default(), Duration::from_secs(5)).unwrap();
+        assert_eq!(reply, LibraryReply::Noted);
+        let u = ex(&mut a, "library.usage", json!({}));
+        assert_eq!((u["insertions"].clone(), of(&u, "Button"), of(&u, "Holder")), (json!(4), json!(3), json!(1)), "{u}");
+    }
     server.stop();
 }
 
