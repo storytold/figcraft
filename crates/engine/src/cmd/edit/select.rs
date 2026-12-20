@@ -145,9 +145,15 @@ pub fn matching_layers(doc: &Document, page: NodeId, sel: &[NodeId]) -> Vec<Node
     path.reverse();
     let leaf = path.len() - 1;
     let alike = |a: &Node, b: &Node, k: usize| a.name == b.name && if k < leaf { !is_scope(a) } else { a.kind.type_name() == b.kind.type_name() };
-    // The children of `parent` alike to `n` at level `k`, in the layer order.
+    // Rank duplicates in Layers panel order: vertical flows run forward, other parents back to front.
     let alike_in = |parent: NodeId, n: &Node, k: usize| -> Vec<NodeId> {
-        doc.node(parent).map_or_else(Vec::new, |p| p.children.iter().copied().filter(|c| doc.node(*c).is_some_and(|c| alike(c, n, k))).collect())
+        let Some(p) = doc.node(parent) else { return Vec::new() };
+        let children = p.children.iter().copied().filter(|c| doc.node(*c).is_some_and(|c| alike(c, n, k)));
+        if k == 0 || p.layout.as_ref().is_some_and(|layout| layout.mode == figcraft_doc::LayoutMode::Vertical) {
+            children.collect()
+        } else {
+            children.rev().collect()
+        }
     };
     let Some(top) = doc.node(path[0]) else { return Vec::new() };
     if leaf == 0 {

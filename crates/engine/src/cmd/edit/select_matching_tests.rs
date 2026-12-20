@@ -43,7 +43,7 @@ fn matching(s: &mut Session, from: NodeId) -> Vec<NodeId> {
 fn the_icon_at_the_same_place_in_each_screen_of_the_section_only() {
     let mut s = Session::new();
     let (one, other) = (section(&mut s, 0.0), section(&mut s, 5000.0));
-    let (home, home_icons, home_footer) = screen(&mut s, one, "Home", 2);
+    let (home, home_icons, home_footer) = screen(&mut s, one, "Home", 3);
     let (_, settings_icons, _) = screen(&mut s, one, "Settings", 2);
     let (_, short_icons, _) = screen(&mut s, one, "Profile", 1);
     let (_, far_icons, _) = screen(&mut s, other, "Home", 2);
@@ -51,13 +51,26 @@ fn the_icon_at_the_same_place_in_each_screen_of_the_section_only() {
 
     // The second Header icon: each screen's second, whatever the screen is called; not the Footer's,
     // not a screen with one Header icon, and nothing in the other section.
-    assert_eq!(matching(&mut s, home_icons[1]), [home_icons[1], settings_icons[1]]);
+    assert_eq!(matching(&mut s, home_icons[1]), [home_icons[1], settings_icons[0]]);
     // The first is paired by its order among the Icons too.
-    assert_eq!(matching(&mut s, settings_icons[0]), [home_icons[0], settings_icons[0], short_icons[0]]);
+    assert_eq!(matching(&mut s, settings_icons[1]), [home_icons[2], settings_icons[1], short_icons[0]]);
     // The other section's icon matches within its own section only.
     assert_eq!(matching(&mut s, far_icons[1]), [far_icons[1]]);
     // A Footer icon: the Footers' icons.
     assert!(matching(&mut s, home_footer).len() == 3 && !s.selection().contains(&home_icons[0]));
+}
+
+#[test]
+fn matching_counts_forward_in_a_vertical_header() {
+    let mut s = Session::new();
+    let sec = section(&mut s, 0.0);
+    let (_, home, _) = screen(&mut s, sec, "Home", 2);
+    let (_, settings, _) = screen(&mut s, sec, "Settings", 2);
+    let header = s.doc().unwrap().get(settings[0]).unwrap().parent.unwrap();
+    ex(&mut s, "node.set", json!({"id": header, "props": {"layout": "vertical"}}));
+
+    assert_eq!(matching(&mut s, home[1]), [home[1], settings[0]]);
+    assert_eq!(matching(&mut s, settings[1]), [home[0], settings[1]]);
 }
 
 #[test]
