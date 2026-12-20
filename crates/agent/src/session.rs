@@ -55,6 +55,8 @@ pub enum ChatEvent {
     ToolEnd { id: String, name: String, ok: bool, title: String, text: String },
     /// The agent wants to do something outside the canvas; `reply` takes the person's answer.
     Permission { id: String, name: String, args: Value, reason: String, reply: Sender<bool> },
+    /// The call `id` stopped waiting for its Allow (its run ended, or no answer in time): its card goes.
+    PermissionExpired { id: String },
     /// Assets the agent offers to export (Developer Mode): written only when the person confirms.
     ExportOffer(crate::readonly::Offer),
     /// Code a layer's `inspect.code` returned (Developer Mode), whole: shown as it is, however
@@ -359,6 +361,29 @@ impl Agent {
         Err(format!("the agent stopped after {max_steps} steps without finishing; ask it to continue (set {MAX_STEPS_ENV} for a higher limit)"))
     }
 
+    /// Start the thread that answers the command-line agent's tool calls, once. A failed start
+    /// keeps the bridge, so the next turn tries again.
+    fn serve_tools(&mut self) -> Result<(), String> {
+        if self.tool_bridge.is_none() {
+            return Ok(());
+        }
+        let slot = Arc::new(std::sync::Mutex::new(self.tool_bridge.take()));
+        let (theirs, remote) = (slot.clone(), self.backend.clone());
+        let started = std::thread::Builder::new().name("figcraft-agent-tools".into()).spawn(move || {
+            let bridge = theirs.lock().ok().and_then(|mut b| b.take());
+            if let Some(bridge) = bridge {
+                crate::tools::serve(bridge, remote);
+            }
+        });
+        match started {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                self.tool_bridge = slot.lock().ok().and_then(|mut b| b.take());
+                Err(format!("can't serve FigCraft's tools: {e}"))
+            }
+        }
+    }
+
     /// One turn through an installed command-line agent: craft-agent starts the program, which
     /// runs its own loop and calls FigCraft's tools over MCP; the tool cards reach the panel from
     /// the MCP side.
@@ -370,12 +395,7 @@ impl Agent {
         cancel: &Arc<AtomicBool>,
     ) -> Result<(), String> {
         let sink = self.sink.clone().ok_or_else(|| "the agent has no panel to report to".to_string())?;
-        if let Some(bridge) = self.tool_bridge.take() {
-            let remote = self.backend.clone();
-            if let Err(e) = std::thread::Builder::new().name("figcraft-agent-tools".into()).spawn(move || crate::tools::serve(bridge, remote)) {
-                return Err(format!("can't serve FigCraft's tools: {e}"));
-            }
-        }
+        self.serve_tools()?;
         // The panel's switches and skills are the same for both kinds of connection.
         self.cli.permission = self.permission.clone();
         self.cli.review = self.review.clone();
@@ -909,12 +929,12 @@ pub(crate) fn from_cli(event: craft_agent::ChatEvent) -> Option<ChatEvent> {
         Cli::ToolStart { id, name, args } => ChatEvent::ToolStart { id, name, args },
         Cli::ToolEnd { id, name, ok, title, text } => ChatEvent::ToolEnd { id, name, ok, title, text },
         Cli::Permission { id, name, args, reason, reply } => ChatEvent::Permission { id, name, args, reason, reply },
+        Cli::PermissionExpired { id } => ChatEvent::PermissionExpired { id },
         Cli::Shown(craft_agent::Shown::Code { language, code }) => ChatEvent::Code { language, code },
         Cli::Shown(craft_agent::Shown::App(card)) => ChatEvent::ExportOffer(serde_json::from_value(card).ok()?),
         Cli::Usage(u) => ChatEvent::Usage(Usage { input: u.input, output: u.output }),
         Cli::Error(e) => ChatEvent::Error(e),
         Cli::Done { stopped } => ChatEvent::Done { stopped },
-        // The panel keeps an Allow whose call stopped waiting until the turn ends, as before.
         _ => return None,
     })
 }
@@ -1810,13 +1830,18 @@ mod tests {
             let cli = kind.cli_kind().expect("a command-line agent");
             let mut agent = agent_for("https://api.example.com/v1", "m");
             agent.set_provider(Provider::new("Agent", kind, ""));
-            // Its last turn ran in Developer Mode.
-            agent.cli.set_resume(Some(craft_agent::Resume::new(cli, "s-1", Some(true))));
-            agent.save_history(&path).expect("saved");
+            // Its last turn ran in Developer Mode, in Design, or was interrupted while the mode changed.
+            for mode in [Some(true), Some(false), None] {
+                agent.cli.set_resume(Some(craft_agent::Resume::new(cli, "s-1", mode)));
+                agent.save_history(&path).expect("saved");
+                let mut back = agent_for("https://api.example.com/v1", "m");
+                back.set_provider(Provider::new("Agent", kind, ""));
+                back.load_history(&path).expect("loaded");
+                assert_eq!(back.cli.resume(), Some(craft_agent::Resume::new(cli, "s-1", mode)), "{kind:?} {mode:?}");
+            }
             let mut back = agent_for("https://api.example.com/v1", "m");
             back.set_provider(Provider::new("Agent", kind, ""));
             back.load_history(&path).expect("loaded");
-            assert_eq!(back.cli.resume(), Some(craft_agent::Resume::new(cli, "s-1", Some(true))), "{kind:?}");
             // An API connection runs no program: its conversation starts over there.
             back.set_provider(Provider::new("DeepSeek", ApiKind::OpenAiCompletions, "https://api.example.com/v1"));
             assert_eq!(back.cli.resume(), None, "{kind:?}");

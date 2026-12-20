@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use craft_agent::{AgentContext, AgentTools, ReadOnly, Review, Roots, Shown, ToolResult};
+use craft_agent::{AgentContext, AgentTools, ReadOnly, Review, Roots, Shown, ToolResult, Wanted};
 use serde_json::{Value, json};
 
 use crate::bridge::Remote;
@@ -21,7 +21,9 @@ pub struct FigTools {
 
 impl FigTools {
     pub fn new(remote: Remote) -> Self {
-        Self { server: figcraft_mcp::Server::new(Box::new(remote.clone())), own: remote }
+        // Its own slot: every request of a call carries that call's check to the window.
+        let own = remote.gated();
+        Self { server: figcraft_mcp::Server::new(Box::new(own.clone())), own }
     }
 }
 
@@ -41,6 +43,15 @@ impl AgentTools for FigTools {
 
     /// The roots are not applied here: the window's control queue applies its own automation roots
     /// to every call, as it does for the API connections (#3866).
+    /// Each control request the call makes carries `wanted`: the window drops one that is still
+    /// queued once the turn was stopped or is over, and the call makes no more.
+    fn call_while(&mut self, name: &str, args: &Value, roots: &Roots, wanted: &Wanted) -> ToolResult {
+        self.own.set_wanted(Some(wanted.clone()));
+        let result = self.call(name, args, roots);
+        self.own.set_wanted(None);
+        result
+    }
+
     fn call(&mut self, name: &str, args: &Value, _roots: &Roots) -> ToolResult {
         if name == crate::readonly::READ_TOOL {
             let result = crate::readonly::read(&mut self.own, args);
