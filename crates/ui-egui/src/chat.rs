@@ -761,7 +761,8 @@ impl Chat {
                 continue;
             }
             let (tx, rx) = channel();
-            let state = RequestGate::new();
+            // The window checks it again as it starts the request, whatever order its queue runs in.
+            let state = RequestGate::while_wanted(call.wanted.clone());
             self.pending.push((rx, call.reply, call.wanted, state.clone()));
             let mut params = call.params;
             // The window the call reaches checks this, with its own mode, as it runs it.
@@ -957,9 +958,9 @@ impl Chat {
         if let Some(start) = self.turn_started.take()
             && !matches!(self.entries.last(), Some(Entry::Error(_)))
         {
-            // A program's counts saturate rather than overflow; so do their sums here.
-            let total = |u: &Usage| u.input.saturating_add(u.output);
-            let tokens = total(&self.usage).saturating_sub(total(&self.usage_before));
+            // A program's counts saturate rather than overflow: each count's change first, then their sum.
+            let (now, before) = (self.usage, self.usage_before);
+            let tokens = now.input.saturating_sub(before.input).saturating_add(now.output.saturating_sub(before.output));
             self.entries.push(Entry::Stats { secs: start.elapsed().as_secs(), tokens });
         }
         let Some(before) = self.turn_doc.take() else { return };

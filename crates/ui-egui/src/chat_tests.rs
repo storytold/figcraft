@@ -130,10 +130,11 @@ fn a_request_of_a_call_that_is_no_longer_wanted_never_runs() {
         }
     }
     assert_eq!(requests.len(), 1, "queued for the window while the call was wanted");
-    // Stop comes before the window runs it.
+    // Stop comes before the window runs it: the window's own check refuses it, before any pump.
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(!requests[0].state.start(), "the window does not start it");
+    assert!(requests[0].is_cancelled(), "and skips it");
     chat.pump();
-    assert!(requests[0].is_cancelled(), "the window skips it");
     let answer = agent.join().expect("the agent thread finished");
     assert_eq!(answer, Err(figcraft_agent::bridge::NOT_WANTED.to_string()));
     // And the call sends nothing more.
@@ -157,11 +158,14 @@ fn an_approval_whose_call_stopped_waiting_leaves_and_the_others_stay() {
 #[test]
 fn a_turn_with_saturated_token_counts_still_ends_with_its_stats() {
     let mut chat = Chat::default();
-    chat.started_turn(figcraft_agent::Usage { input: 1, output: 0 });
-    // A program reported counts that saturated.
-    chat.usage = figcraft_agent::Usage { input: u64::MAX, output: 1 };
-    chat.finish_turn(&figcraft_engine::Session::new());
-    assert!(chat.entries.iter().any(|e| matches!(e, Entry::Stats { tokens, .. } if *tokens > 0)), "the turn's stats");
+    // A program reported counts that saturated, in this turn and in one before it.
+    for (before, now) in [((1, 0), (u64::MAX, 1)), ((u64::MAX, 0), (u64::MAX, 10))] {
+        chat.started_turn(figcraft_agent::Usage { input: before.0, output: before.1 });
+        chat.usage = figcraft_agent::Usage { input: now.0, output: now.1 };
+        chat.entries.clear();
+        chat.finish_turn(&figcraft_engine::Session::new());
+        assert!(chat.entries.iter().any(|e| matches!(e, Entry::Stats { tokens, .. } if *tokens > 0)), "{before:?} -> {now:?}: the turn's stats");
+    }
 }
 
 #[test]

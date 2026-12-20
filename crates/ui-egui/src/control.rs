@@ -72,7 +72,13 @@ pub enum RequestState {
 #[derive(Clone, Default)]
 pub struct RequestGate {
     state: Arc<Mutex<RequestState>>,
+    /// Whether the in-app agent's call this request belongs to is still wanted: an open request
+    /// is cancelled once it says no (Stop, the turn's end), checked wherever the gate is read.
+    wanted: Option<Wanted>,
 }
+
+/// Whether a request's caller still wants it (`craft_agent::Wanted`).
+pub type Wanted = Arc<dyn Fn() -> bool + Send + Sync>;
 
 impl RequestGate {
     /// Create a request gate in its default `Open` state.
@@ -80,9 +86,23 @@ impl RequestGate {
         Self::default()
     }
 
+    /// An open gate that cancels itself once `wanted` says no.
+    pub fn while_wanted(wanted: Option<Wanted>) -> Self {
+        Self { wanted, ..Self::default() }
+    }
+
+    /// The state under its lock, an open request cancelled first when it is no longer wanted.
+    fn lock(&self) -> std::sync::MutexGuard<'_, RequestState> {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *state == RequestState::Open && self.wanted.as_ref().is_some_and(|w| !w()) {
+            *state = RequestState::Cancelled;
+        }
+        state
+    }
+
     /// Return a copy of the gate's current request state.
     pub fn state(&self) -> RequestState {
-        *self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        *self.lock()
     }
 
     /// Whether the gate is `Cancelled`.
@@ -98,7 +118,7 @@ impl RequestGate {
     /// Cancel an open request, as the transport's timeout does. Returns the resulting state so a
     /// timeout that lost the race knows to consume the already-queued reply.
     pub fn cancel_if_open(&self) -> RequestState {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.lock();
         if *state == RequestState::Open {
             *state = RequestState::Cancelled;
         }
@@ -108,7 +128,7 @@ impl RequestGate {
     /// Start a request the UI answers at once, unless the transport already gave up on it: then
     /// it must not run at all. `false` when it was cancelled (or already settled).
     pub fn start(&self) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.lock();
         if *state != RequestState::Open {
             return false;
         }
@@ -120,7 +140,7 @@ impl RequestGate {
     /// then mark it replied before releasing the gate. `None` means the transport cancelled it or
     /// it was already committed; the closure must not have run then.
     pub fn commit<T>(&self, finish: impl FnOnce() -> T) -> Option<T> {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.lock();
         if *state != RequestState::Open {
             return None;
         }
