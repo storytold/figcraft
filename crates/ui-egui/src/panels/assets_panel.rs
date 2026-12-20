@@ -1198,7 +1198,6 @@ fn usage(app: &mut FigApp, ui: &mut Ui, w: f32, link: &str) {
 /// Show usage's answer `v`: what uses the library, the period's insertions and detachments and
 /// the rows of the list chosen (the choice kept with `id`).
 pub(crate) fn usage_answer(ui: &mut Ui, w: f32, id: Id, v: &Value) {
-    let days = v["days"].as_u64().unwrap_or(USAGE_PERIODS[0].0);
     let files = v["files"].as_array().map_or(0, Vec::len);
     let instances = v["instances"].as_u64().unwrap_or(0);
     let known = v["detachesKnown"].as_bool().unwrap_or(false);
@@ -1211,27 +1210,14 @@ pub(crate) fn usage_answer(ui: &mut Ui, w: f32, id: Id, v: &Value) {
         ui.add_space(8.0);
         return;
     };
-    if let Some((i, d)) = period_totals(v, kind) {
-        let label = USAGE_PERIODS.iter().find(|p| p.0 == days).map_or(USAGE_PERIODS[0].2, |p| p.2);
-        // A variable mode is set, never detached: its period counts insertions alone.
-        let counts = if kind == "modes" {
-            inserted_n(i)
-        } else {
-            trf("{insertions} · {detachments}", &[("insertions", &inserted_n(i)), ("detachments", &detached_n(d))])
-        };
-        hint(ui, &trf("{period}: {counts}", &[("period", &tr(label)), ("counts", &counts)]));
-    } else {
-        hint(ui, tr("This server doesn't count insertions"));
-    }
-    if v["assetsKnown"].as_bool() == Some(true) && v[kind].as_array().is_none_or(Vec::is_empty) {
-        hint(ui, tr("Nothing counted yet"));
-    }
     let all_id = id.with(("all", kind));
     let all = ui.data(|d| d.get_temp::<bool>(all_id)).unwrap_or(false);
     let rows = if all { usize::MAX } else { USAGE_ROWS };
     let listed = if kind == "components" {
+        let components = v[kind].as_array().map_or(&[][..], Vec::as_slice);
+        period_summary(ui, v, kind, components.iter());
         component_rows(ui, w, id, v, known, rows);
-        v[kind].as_array().map_or(0, Vec::len)
+        components.len()
     } else {
         asset_rows(ui, w, id, v, kind, rows)
     };
@@ -1311,6 +1297,7 @@ fn asset_rows(ui: &mut Ui, w: f32, id: Id, v: &Value, kind: &str, rows: usize) -
         0
     };
     let listed = usage_listed(all, collection, order);
+    period_summary(ui, v, kind, listed.iter().map(|&(_, row)| row));
     for &(i, a) in listed.iter().take(rows) {
         let (n, f) = (a["layers"].as_u64().unwrap_or(0), a["files"].as_u64().unwrap_or(0));
         let counts = trf("{instances} in {files}", &[("instances", &trn("{n} layers", n as usize, &[])), ("files", &files_n(f))]);
@@ -1400,15 +1387,32 @@ fn component_rows(ui: &mut Ui, w: f32, id: Id, v: &Value, known: bool, rows: usi
     }
 }
 
+fn period_summary<'a>(ui: &mut Ui, v: &Value, kind: &str, rows: impl ExactSizeIterator<Item = &'a Value>) {
+    let empty = rows.len() == 0;
+    let days = v["days"].as_u64().unwrap_or(USAGE_PERIODS[0].0);
+    if let Some((i, d)) = period_totals(v, kind, rows) {
+        let label = USAGE_PERIODS.iter().find(|p| p.0 == days).map_or(USAGE_PERIODS[0].2, |p| p.2);
+        // A variable mode is set, never detached: its period counts insertions alone.
+        let counts = if kind == "modes" {
+            inserted_n(i)
+        } else {
+            trf("{insertions} · {detachments}", &[("insertions", &inserted_n(i)), ("detachments", &detached_n(d))])
+        };
+        hint(ui, &trf("{period}: {counts}", &[("period", &tr(label)), ("counts", &counts)]));
+    } else {
+        hint(ui, tr("This server doesn't count insertions"));
+    }
+    if v["assetsKnown"].as_bool() == Some(true) && empty {
+        hint(ui, tr("Nothing counted yet"));
+    }
+}
+
 /// What the `kind` list of a Show usage answer adds up to in its period: insertions and
 /// detachments, `None` from a server that doesn't count them for that kind.
-pub(crate) fn period_totals(v: &Value, kind: &str) -> Option<(u64, u64)> {
+pub(crate) fn period_totals<'a>(v: &Value, kind: &str, rows: impl Iterator<Item = &'a Value>) -> Option<(u64, u64)> {
     let known = if kind == "components" { "actionsKnown" } else { "assetActionsKnown" };
-    (v[known].as_bool() == Some(true)).then(|| {
-        let rows = v[kind].as_array().map_or(&[][..], Vec::as_slice);
-        let sum = |key: &str| rows.iter().filter_map(|r| r[key].as_u64()).sum();
-        (sum("insertions"), sum("detachments"))
-    })
+    (v[known].as_bool() == Some(true))
+        .then(|| rows.fold((0, 0), |(i, d), row| (i + row["insertions"].as_u64().unwrap_or(0), d + row["detachments"].as_u64().unwrap_or(0))))
 }
 
 /// Which list Show usage shows: `components`, `styles`, `variables` or `modes` (a choice kept with

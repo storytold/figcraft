@@ -2,10 +2,18 @@
 //! with counts, and a server that doesn't count a kind says so for that kind alone. The answer draws
 //! its totals, its period and the rows of the list chosen.
 
-use serde_json::json;
+use egui::{Event, PointerButton, Shape};
+use figcraft_engine::Session;
+use figcraft_engine::figcraft_collab::message::{AssetUsage, ClientMsg, LibraryReply, LibraryReq, WeekActions};
+use figcraft_engine::live::{Event as LiveEvent, HostOptions, LiveLink, Presence, SessionInfo};
+use serde_json::{Value, json};
 
-use crate::live_tests::{flat, has_text};
-use crate::panels::assets_panel::{period_totals, usage_answer, usage_collections, usage_listed};
+use crate::live_tests::{flat, has_text, text_center, texts};
+use crate::panels::assets_panel::{period_totals, usage_answer};
+
+fn totals(v: &Value, kind: &str) -> Option<(u64, u64)> {
+    period_totals(v, kind, v[kind].as_array().into_iter().flatten())
+}
 
 #[test]
 fn the_period_line_sums_the_list_shown() {
@@ -18,17 +26,17 @@ fn the_period_line_sums_the_list_shown() {
         "styles": [{"insertions": 3, "detachments": 1}, {"insertions": 2, "detachments": 0}],
         "variables": [{"insertions": 1, "detachments": 4}],
     });
-    assert_eq!(period_totals(&v, "components"), Some((0, 0)));
-    assert_eq!(period_totals(&v, "styles"), Some((5, 1)));
-    assert_eq!(period_totals(&v, "variables"), Some((1, 4)));
+    assert_eq!(totals(&v, "components"), Some((0, 0)));
+    assert_eq!(totals(&v, "styles"), Some((5, 1)));
+    assert_eq!(totals(&v, "variables"), Some((1, 4)));
 }
 
 #[test]
 fn a_server_that_doesnt_count_a_kind_has_no_totals_for_it() {
     let v = json!({"actionsKnown": true, "components": [{"insertions": 2, "detachments": 1}], "styles": [{"layers": 3}]});
-    assert_eq!(period_totals(&v, "components"), Some((2, 1)));
-    assert_eq!(period_totals(&v, "styles"), None, "a server from before them");
-    assert_eq!(period_totals(&json!({}), "components"), None);
+    assert_eq!(totals(&v, "components"), Some((2, 1)));
+    assert_eq!(totals(&v, "styles"), None, "a server from before them");
+    assert_eq!(totals(&json!({}), "components"), None);
 }
 
 /// The texts Show usage draws for the answer `v` with the Type choice at `kind` (0 components,
@@ -106,60 +114,146 @@ fn variable_modes_are_named_with_their_collection_and_count_insertions_alone() {
     assert!(!has_text(&modes, "Past 30 days: 3 inserted · 0 detached"), "a mode is never detached");
 }
 
-/// What Show usage draws for the variables of `v` filtered to `collection` in the order at `order`
-/// (0 most used, 1 most inserted, 2 fewest inserted).
-fn variables_drawn(v: &serde_json::Value, collection: Option<&str>, order: usize) -> Vec<egui::Shape> {
-    let ctx = egui::Context::default();
-    let id = egui::Id::unique("usage_summary_tests");
-    ctx.data_mut(|d| {
-        d.insert_temp(id.with("kind"), 2usize);
-        d.insert_temp(id.with(("order", "variables")), order);
-        if let Some(c) = collection {
-            d.insert_temp(id.with(("collection", "variables")), c.to_string());
-        }
-    });
-    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| usage_answer(ui, 600.0, id, v));
-    out.textures_delta.clear();
-    flat(&out.shapes)
+/// Keep one consumer's reports in memory. Its Brand binding predates the selected period.
+struct UsageLink {
+    archive: Vec<u8>,
+    brand: String,
+    assets: Vec<AssetUsage>,
+    actions: Vec<WeekActions<String>>,
 }
 
-/// Two collections with a variable named Accent each, used differently: Brand's on the most
-/// layers, Product's the most inserted, and ten more of Product's in between, so Product's list is
-/// longer than the rows shown at first.
-fn two_collections() -> serde_json::Value {
-    let mut variables = vec![json!({"name": "Accent", "collection": "Brand", "layers": 100, "files": 5, "insertions": 0})];
-    variables.extend((0..10).map(|i| json!({"name": format!("P{i}"), "collection": "Product", "layers": 20 - i, "files": 1, "insertions": 20 - i})));
-    variables.push(json!({"name": "Accent", "collection": "Product", "layers": 2, "files": 2, "insertions": 50}));
-    json!({"days": 30, "files": [{}], "instances": 0, "assetActionsKnown": true, "assetsKnown": true, "components": [], "variables": variables})
+impl LiveLink for UsageLink {
+    fn host(&mut self, _: u64, _: HostOptions) -> Result<SessionInfo, String> {
+        Err("usage test link only serves libraries".into())
+    }
+    fn join(&mut self, _: u64, _: &str, _: &str) -> Result<(), String> {
+        Err("usage test link only serves libraries".into())
+    }
+    fn leave(&mut self, _: u64) {}
+    fn presence(&mut self, _: u64, _: &Presence) {}
+    fn send(&mut self, _: u64, _: ClientMsg) {}
+    fn poll(&mut self) -> Vec<(u64, LiveEvent)> {
+        Vec::new()
+    }
+    fn library(&mut self, _: &str, req: LibraryReq) -> Result<LibraryReply, String> {
+        Ok(match req {
+            LibraryReq::Fetch { .. } => LibraryReply::Library { version: 1, archive: self.archive.clone() },
+            LibraryReq::Usage => LibraryReply::Usage(vec![]),
+            LibraryReq::Detached => LibraryReply::Detached(vec![]),
+            LibraryReq::Actions => LibraryReply::Actions(vec![]),
+            LibraryReq::Assets => LibraryReply::Assets(self.assets.clone()),
+            LibraryReq::AssetActions => LibraryReply::AssetActions(self.actions.clone()),
+            other => return Err(format!("unexpected request {other:?}")),
+        })
+    }
+    fn library_background(&mut self, jobs: Vec<(String, LibraryReq)>) -> bool {
+        for (_, req) in jobs {
+            match req {
+                LibraryReq::ReportAssets(report) => self.assets = vec![report],
+                LibraryReq::ReportAssetActions(report) => {
+                    let monday = chrono::Utc::now().date_naive().week(chrono::Weekday::Mon).first_day();
+                    let this_week = monday.and_time(chrono::NaiveTime::MIN).and_utc().timestamp() as u64;
+                    self.actions = report
+                        .inserted
+                        .into_iter()
+                        .map(|(component, insertions)| {
+                            let week = if component == self.brand { 0 } else { this_week };
+                            WeekActions { week, component, insertions, detachments: 0 }
+                        })
+                        .collect();
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+}
+
+fn published_usage() -> Value {
+    let mut owner = Session::new();
+    let mut bindings = Vec::new();
+    for collection in ["Brand", "Product"] {
+        let c = owner.execute("variable.createCollection", &json!({"name": collection})).unwrap();
+        let count = if collection == "Brand" { 1 } else { 10 };
+        for i in 1..=count {
+            let name = if i == count { "Accent".to_string() } else { format!("P{i}") };
+            let v = owner.execute("variable.create", &json!({"collection": c["id"], "type": "color", "name": name, "value": "#123456"})).unwrap();
+            bindings.push((v["id"].as_str().unwrap().to_string(), i));
+        }
+    }
+    owner.execute("library.publish", &json!({})).unwrap();
+    let archive = figcraft_engine::library_server::archive(owner.doc().unwrap().published.as_ref().unwrap()).unwrap();
+    let mut user = Session::new();
+    user.live.install(Box::new(UsageLink { archive, brand: bindings[0].0.clone(), assets: vec![], actions: vec![] }));
+    let lib = user.execute("library.add", &json!({"path": "ws://127.0.0.1:9/?file=f&token=t"})).unwrap();
+    for (key, count) in bindings {
+        let layers: Vec<_> =
+            (0..count).map(|x| user.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone()).collect();
+        user.execute("library.bindVariable", &json!({"library": lib["id"], "variable": key, "ids": layers, "field": "fill"})).unwrap();
+        // Product's Accent was inserted the most but is now used on only one layer.
+        if count == 10 {
+            user.execute("edit.delete", &json!({"ids": layers[1..]})).unwrap();
+        }
+    }
+    user.refresh_server_libraries();
+    user.execute("library.usage", &json!({"library": lib["id"]})).unwrap()
 }
 
 #[test]
 fn variables_filter_to_one_collection_and_sort_by_insertions_before_the_first_rows() {
-    let v = two_collections();
-    let rows = v["variables"].as_array().unwrap();
-    assert_eq!(usage_collections(rows), ["Brand", "Product"]);
-    let listed = |collection, order| -> Vec<(String, u64)> {
-        let row = |r: &serde_json::Value| (r["name"].as_str().unwrap_or_default().to_string(), r["insertions"].as_u64().unwrap_or(0));
-        usage_listed(rows, collection, order).into_iter().map(|(_, r)| row(r)).collect()
+    let v = published_usage();
+    let ctx = egui::Context::default();
+    let id = egui::Id::unique("usage_summary_tests");
+    let frame = |events| {
+        let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| usage_answer(ui, 600.0, id, &v));
+        out.textures_delta.clear();
+        flat(&out.shapes)
     };
-    assert_eq!(listed(Some("Product"), 0).len(), 11, "Brand's Accent is left out");
-    assert_eq!(listed(Some("Brand"), 0), [("Accent".to_string(), 0)]);
-    let (most, fewest) = (listed(Some("Product"), 1), listed(Some("Product"), 2));
-    assert!(most.windows(2).all(|p| p[0].1 >= p[1].1) && fewest.windows(2).all(|p| p[0].1 <= p[1].1));
-    assert_eq!(most[0], ("Accent".to_string(), 50));
+    let click = |label| {
+        let pos = text_center(&frame(vec![]), label);
+        for pressed in [true, false] {
+            frame(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() },
+            ]);
+        }
+    };
+    let names = |shapes: &[Shape]| {
+        texts(shapes)
+            .into_iter()
+            .map(|(s, _, _)| s)
+            .filter(|s| s == "Accent" || s.strip_prefix('P').is_some_and(|n| n.parse::<u32>().is_ok()))
+            .collect::<Vec<_>>()
+    };
+    click("Components");
+    click("Variables");
+    click("All collections");
+    click("Product");
+    click("Most used");
+    click("Most inserted");
+    let most = frame(vec![]);
+    assert_eq!(names(&most), ["Accent", "P9", "P8", "P7", "P6", "P5", "P4", "P3"]);
+    assert!(has_text(&most, "1 layer in 1 file · 10 inserted"));
+    assert!(has_text(&most, "Past 30 days: 55 inserted · 0 detached"));
+    assert!(has_text(&most, "Show all"));
 
-    let brand_accent = "100 layers in 5 files";
-    let product_accent = "2 layers in 2 files · 50 inserted";
-    let drawn = variables_drawn(&v, Some("Product"), 1);
-    assert!(has_text(&drawn, product_accent) && has_text(&drawn, "P6") && !has_text(&drawn, "P7"), "the most inserted first");
-    assert!(!has_text(&drawn, brand_accent), "only Product's rows");
-    let drawn = variables_drawn(&v, Some("Product"), 2);
-    assert!(has_text(&drawn, "P9") && has_text(&drawn, "P2") && !has_text(&drawn, "P1"), "the fewest inserted first");
-    assert!(!has_text(&drawn, product_accent) && !has_text(&drawn, brand_accent));
-    assert!(has_text(&drawn, "Show all"), "Product's eleven rows are more than the first");
-    let drawn = variables_drawn(&v, Some("Brand"), 1);
-    assert!(has_text(&drawn, brand_accent) && !has_text(&drawn, product_accent));
-    assert!(!has_text(&drawn, "Show all"), "Brand's one row needs no Show all");
-    let drawn = variables_drawn(&v, None, 0);
-    assert!(has_text(&drawn, brand_accent) && has_text(&drawn, "All collections"), "everything until a collection is chosen");
+    click("Most inserted");
+    click("Fewest inserted");
+    let fewest = frame(vec![]);
+    assert_eq!(names(&fewest), ["P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8"]);
+    assert!(has_text(&fewest, "Past 30 days: 55 inserted · 0 detached"));
+
+    click("Product");
+    click("Brand");
+    let brand = frame(vec![]);
+    assert_eq!(names(&brand), ["Accent"]);
+    assert!(has_text(&brand, "1 layer in 1 file"));
+    assert!(has_text(&brand, "Past 30 days: 0 inserted · 0 detached"));
+    assert!(!has_text(&brand, "Show all"));
+
+    click("Brand");
+    click("All collections");
+    let all = frame(vec![]);
+    assert_eq!(names(&all), ["Accent", "P1", "P2", "P3", "P4", "P5", "P6", "P7"]);
+    assert!(has_text(&all, "Past 30 days: 55 inserted · 0 detached"));
 }
