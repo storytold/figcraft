@@ -733,3 +733,19 @@ fn a_cleared_slot_stays_empty_until_reset() {
     refused(&mut t, "instance.clearSlot", json!({"id": content}));
     refused(&mut t, "instance.clearSlot", json!({"id": a}));
 }
+
+#[test]
+fn clear_slot_uses_selection_only_when_requested_and_skips_empty_undo_steps() {
+    let mut s = Session::new();
+    let (c, _, content, _) = slot_card(&mut s);
+    let a = idv(&ex(&mut s, "instance.create", json!({"component": c, "x": 400, "y": 0})));
+    let slot = copy_of(&s, a, content);
+    let original = kids(&s, slot);
+    s.set_selection(vec![slot]);
+    refused(&mut s, "instance.clearSlot", json!({"id": "bad"}));
+    assert_eq!(ex(&mut s, "instance.clearSlot", json!({}))["changed"], true);
+    assert!(kids(&s, slot).is_empty());
+    assert_eq!(ex(&mut s, "instance.clearSlot", json!({}))["changed"], false);
+    assert!(s.undo().unwrap());
+    assert_eq!(kids(&s, slot), original);
+}
