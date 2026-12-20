@@ -20,6 +20,8 @@ mod tree;
 
 pub use clipboard::paste;
 pub(crate) use clipboard::paste_event;
+#[cfg(test)]
+pub(crate) use clipboard::paste_when_read;
 use clipboard::text_layers_text;
 pub(crate) use clipboard::{paste_mind_image, paste_mind_list, paste_mind_topics};
 use palette::palette;
@@ -313,7 +315,7 @@ pub fn invoke(app: &mut FigApp, id: &str) {
                 app.ui.text_copy = rich;
             }
         }
-        "edit.paste" => paste(app, None, None),
+        "edit.paste" => clipboard::paste_from_menu(app, None),
         "edit.pasteReplace" => clipboard::paste_replace(app),
         "file.close" if app.session.ds().is_ok_and(|d| d.is_dirty() && d.branch_of.is_none()) => {
             crate::windows::ask_close_tab(app, app.session.active);
@@ -950,7 +952,7 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                     if item(ui, label, sc, available(id), false, &t) {
                         if *id == "edit.paste" {
                             let p = app.to_page(pos);
-                            paste(app, None, Some((p.x, p.y)));
+                            clipboard::paste_from_menu(app, Some((p.x, p.y)));
                         } else {
                             invoke(app, id);
                         }

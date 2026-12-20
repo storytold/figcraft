@@ -1634,7 +1634,7 @@ fn folder_rename_id() -> Id {
 }
 
 /// The Design panel's Local styles (shown with nothing selected): this file's styles by type
-/// and folder, with adjacent styles sharing headings in document order. A click edits a style; right-click offers edit,
+/// and folder, followed by recently pasted styles in paste order. A click edits a style; the row menu offers edit,
 /// copy (to paste into another file), duplicate and delete; a row dragged by its grip moves (into
 /// the folder it lands in, renamed to match); right-click on a folder renames it (and the styles
 /// in it).
@@ -1644,7 +1644,19 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
     let mut run: Option<(&'static str, Value)> = None;
     let mut edit: Option<(StyleSlot, String)> = None;
     let mut copy: Option<&Style> = None;
-    let shown: Vec<_> = library::local_styles(doc).filter(|s| !matches!(s.kind, StyleKind::Animation { .. })).collect();
+    let local: Vec<_> = library::local_styles(doc).filter(|s| !matches!(s.kind, StyleKind::Animation { .. })).collect();
+    let pasted = app.session.ds().ok().and_then(|ds| app.ui.pasted_styles.get(&ds.uid));
+    // Only the trailing run of pastes stays below the grouped list. Moving a row or creating
+    // another style lets the preceding rows return to their usual type and folder.
+    let split = local.iter().rposition(|s| !pasted.is_some_and(|ids| ids.contains(&s.id))).map_or(0, |i| i + 1);
+    let (ordinary, tail) = local.split_at(split);
+    let mut shown = Vec::with_capacity(local.len());
+    for slot in [StyleSlot::Text, StyleSlot::Fill, StyleSlot::Effect, StyleSlot::Grid] {
+        for (_, group) in by_folder(ordinary.iter().copied().filter(|s| slot.holds(&s.kind))) {
+            shown.extend(group);
+        }
+    }
+    shown.extend_from_slice(tail);
     let mut drag = crate::list_drag::ListDrag::in_order(ui, "local_styles");
     let mut index = 0;
     for section in shown.chunk_by(|a, b| a.kind.type_name() == b.kind.type_name()) {
@@ -1716,10 +1728,11 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
                 crate::bidi::paint_name(ui.painter(), pos2(x + 24.0, r.center().y), leaf(&s.name), regular(11.0), t.text, name_w);
                 let tip = if s.description.is_empty() { s.name.clone() } else { format!("{}\n{}", s.name, s.description) };
                 let resp = resp.tip(tip);
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, leaf(&s.name)));
                 if resp.clicked() {
                     edit = Some((slot, s.id.clone()));
                 }
-                crate::right::context_popup(&resp).show(|ui| {
+                let closed = crate::right::row_menu(&resp, r, |ui| {
                     if crate::right::menu_item(ui, tr("Edit style"), "") {
                         edit = Some((slot, s.id.clone()));
                         ui.close();
@@ -1737,6 +1750,9 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
                         ui.close();
                     }
                 });
+                if closed {
+                    resp.request_focus();
+                }
                 drag.row(ui, index, r, r, || leaf(&s.name).to_string());
                 index += 1;
             }

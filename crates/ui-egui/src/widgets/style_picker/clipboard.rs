@@ -72,8 +72,15 @@ pub(crate) fn paste_style(app: &mut FigApp, text: &str) -> bool {
         import_images(session.doc_mut()?, &mut def.kind, images)?;
         session.execute("style.create", &create_params(&def))
     });
-    if let Err(e) = result {
-        app.failed("style.create", &e);
+    match result {
+        Ok(created) => {
+            if let (Ok(ds), Some(id)) = (app.session.ds(), created["id"].as_str()) {
+                app.ui.pasted_styles.retain(|uid, _| app.session.docs.iter().any(|ds| ds.uid == *uid));
+                let ids = app.ui.pasted_styles.entry(ds.uid).or_default();
+                ids.insert(id.to_owned());
+            }
+        }
+        Err(e) => app.failed("style.create", &e),
     }
     true
 }

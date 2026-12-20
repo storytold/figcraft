@@ -10,9 +10,9 @@ use figcraft_doc::{Effect, Style};
 use figcraft_engine::Session;
 use serde_json::json;
 
-use crate::Services;
 use crate::layers_drag_tests::Ui;
 use crate::live_tests::{flat, text_center, texts};
+use crate::{Services, TextFuture};
 
 /// The test machine's system clipboard.
 struct Clip(Rc<RefCell<Option<String>>>);
@@ -24,6 +24,36 @@ impl Services for Clip {
     fn clipboard_get_text(&mut self) -> Option<String> {
         self.0.borrow().clone()
     }
+}
+
+/// The browser's system clipboard: it is read only without waiting.
+struct Browser(Rc<RefCell<Option<String>>>);
+
+impl Services for Browser {
+    fn clipboard_set_text(&mut self, s: &str) {
+        *self.0.borrow_mut() = Some(s.to_string());
+    }
+    fn clipboard_read_text(&mut self) -> TextFuture {
+        Box::pin(std::future::ready(self.0.borrow().clone().map(Some).ok_or(())))
+    }
+}
+
+/// A key press and release with `modifiers`, a frame each.
+fn press(u: &mut Ui, key: egui::Key, modifiers: Modifiers) {
+    for pressed in [true, false] {
+        u.frame_with(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }], modifiers);
+    }
+}
+
+/// F6 until `region` has the keyboard.
+fn to_region(u: &mut Ui, region: crate::a11y::Region) {
+    for _ in 0..4 {
+        if u.app.ui.nav.region == region {
+            return;
+        }
+        press(u, egui::Key::F6, Modifiers::NONE);
+    }
+    assert_eq!(u.app.ui.nav.region, region);
 }
 
 /// A click with `button` at `p` and the frames after it; the shapes of the last.
@@ -188,4 +218,94 @@ fn pasted_image_style_applies_after_reopening_the_destination() {
     assert_eq!(rect.fills, [paint]);
     let figcraft_color::PaintKind::Image(img) = &rect.fills[0].kind else { panic!("expected image fill") };
     assert_eq!(doc.images[&img.image].bytes().unwrap().as_slice(), bytes);
+}
+
+#[test]
+fn a_paste_appends_below_existing_type_and_folder_groups() {
+    let (mut u, clip) = setup();
+    let paint = |c: &str| json!([{"type": "solid", "color": c}]);
+    u.app.run("style.create", json!({"type": "paint", "name": "Brand/Primary", "value": paint("#0D99FF")})).unwrap();
+    u.app.run("style.create", json!({"type": "effect", "name": "Shadow", "value": [Effect::of_type("dropShadow").unwrap()]})).unwrap();
+    u.app.run("style.create", json!({"type": "paint", "name": "Brand/Accent", "value": paint("#FF0000")})).unwrap();
+    u.app.run("style.create", json!({"type": "grid", "name": "Baseline", "value": []})).unwrap();
+    for pasted in [false, true] {
+        if pasted {
+            switch(&mut u, "Source");
+            copy_style(&mut u, "Elevation");
+            switch(&mut u, "Target");
+            paste(&mut u, &clip);
+        }
+        let rows = flat(&u.frame_output(vec![]).shapes);
+        let all = texts(&rows);
+        assert_eq!(all.iter().filter(|(label, _, _)| label == "Brand").count(), 1);
+        let y = |label| text_center(&rows, label).y;
+        assert!(y("Brand") < y("Primary") && y("Primary") < y("Accent"));
+        assert!(y("Accent") < y("Shadow") && y("Shadow") < y("Baseline"));
+        if pasted {
+            assert!(y("Baseline") < y("Elevation"));
+        }
+    }
+}
+
+#[test]
+fn a_style_is_copied_from_its_row_with_the_keyboard() {
+    let (mut u, clip) = setup();
+    switch(&mut u, "Source");
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    // F6 to the Design panel, then Tab along it.
+    to_region(&mut u, crate::a11y::Region::Properties);
+    for _ in 0..100 {
+        if crate::a11y::focused_name(&u.ctx) == "Elevation" {
+            break;
+        }
+        press(&mut u, egui::Key::Tab, Modifiers::NONE);
+    }
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "Elevation", "the style's row takes the keyboard, named as it shows");
+    press(&mut u, egui::Key::F10, Modifiers::SHIFT);
+    u.frame(vec![]);
+    for _ in 0..8 {
+        if crate::a11y::focused_name(&u.ctx) == "Copy style" {
+            break;
+        }
+        press(&mut u, egui::Key::ArrowDown, Modifiers::NONE);
+    }
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "Copy style", "the row's menu has the keyboard");
+    press(&mut u, egui::Key::Enter, Modifiers::NONE);
+    u.frame(vec![]);
+    assert!(clip.borrow().as_deref().is_some_and(|t| t.starts_with(crate::widgets::style_picker::STYLE_CLIP)));
+    to_region(&mut u, crate::a11y::Region::Canvas);
+    press(&mut u, egui::Key::Tab, Modifiers::CTRL | Modifiers::COMMAND);
+    assert_eq!(u.app.session.doc().unwrap().name, "Target");
+    paste(&mut u, &clip);
+    assert_eq!(styles(&u).iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Elevation"]);
+}
+
+#[test]
+fn a_menu_paste_in_the_browser_waits_for_the_clipboard_and_adds_the_style() {
+    let (mut u, _) = setup();
+    let clip = Rc::new(RefCell::new(None));
+    u.app.services = Box::new(Browser(clip.clone()));
+    // An older layer copy, which a paste without the clipboard's text would fall back on.
+    u.app.run("shape.rectangle", json!({})).unwrap();
+    u.app.run("edit.copy", json!({})).unwrap();
+    u.app.run("edit.delete", json!({})).unwrap();
+    let nodes = u.app.session.doc().unwrap().ids().count();
+    switch(&mut u, "Source");
+    copy_style(&mut u, "Elevation");
+    switch(&mut u, "Target");
+    crate::menus::paste_when_read(&mut u.app, Some((10.0, 10.0)));
+    switch(&mut u, "Source");
+    assert_eq!(styles(&u).len(), 3);
+    switch(&mut u, "Target");
+    u.frame(vec![]);
+    let doc = u.app.session.doc().unwrap();
+    assert_eq!(doc.ids().count(), nodes, "no layer");
+    assert_eq!(doc.styles.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Elevation"]);
+    // Denying the next read must not paste the older layer either.
+    *clip.borrow_mut() = None;
+    crate::menus::paste_when_read(&mut u.app, Some((10.0, 10.0)));
+    u.frame(vec![]);
+    assert_eq!(u.app.session.doc().unwrap().ids().count(), nodes);
+    assert!(u.app.ui.toast.as_ref().is_some_and(|(msg, _)| msg.contains("Couldn't read the clipboard")));
 }

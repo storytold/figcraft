@@ -912,6 +912,8 @@ pub struct UiState {
     pub stroke_settings_anchor: Option<f32>,
     /// The style picker shows colour styles as a grid of swatches.
     pub style_grid: bool,
+    /// Pasted style IDs by open document, for placement at the bottom of Local styles.
+    pasted_styles: std::collections::BTreeMap<u64, BTreeSet<String>>,
     /// Style folders closed in the style picker.
     pub style_folds: BTreeSet<String>,
     /// The live text preview the panels show (`text.preview`'s command and params) and the
@@ -1129,6 +1131,7 @@ impl Default for UiState {
             stroke_settings_button: None,
             stroke_settings_anchor: None,
             style_grid: false,
+            pasted_styles: Default::default(),
             style_folds: BTreeSet::new(),
             text_preview: None,
             text_preview_wanted: false,

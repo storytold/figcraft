@@ -14,6 +14,26 @@ pub fn paste(app: &mut FigApp, event_text: Option<&str>, at: Option<(f64, f64)>)
     paste_event(app, event_text, at, true);
 }
 
+/// Paste from a menu item (Edit › Paste, Paste here), which brings no paste event. The browser can
+/// read its clipboard only without waiting ([`paste_when_read`]); elsewhere [`paste`] reads it.
+pub(crate) fn paste_from_menu(app: &mut FigApp, at: Option<(f64, f64)>) {
+    if cfg!(target_arch = "wasm32") {
+        paste_when_read(app, at);
+    } else {
+        paste(app, None, at);
+    }
+}
+
+/// A menu paste in the browser waits for permission and stays with the originating file.
+pub(crate) fn paste_when_read(app: &mut FigApp, at: Option<(f64, f64)>) {
+    if app.control_synthetic {
+        return paste(app, None, at);
+    }
+    read_for_paste(app, crate::i18n::tr("Couldn't read the clipboard, so nothing was pasted."), move |app, text| {
+        paste(app, Some(&text), at);
+    });
+}
+
 pub(crate) fn paste_event(app: &mut FigApp, event_text: Option<&str>, at: Option<(f64, f64)>, allow_css: bool) {
     // A gesture injected through the control channel pastes only our own copied layers: it must not
     // read (and so expose) the user's system clipboard.
@@ -199,32 +219,35 @@ pub fn paste_replace(app: &mut FigApp) {
         app.run("edit.pasteReplace", json!({}));
         return;
     }
-    use crate::services::Picked;
     let ids = app.session.selection().to_vec();
+    read_for_paste(app, crate::i18n::tr("Couldn't read the clipboard, so nothing was replaced."), move |app, text| {
+        let svg = (!our_copy(app, &text) && figcraft_engine::looks_like_svg(&text)).then_some(text);
+        let mut params = json!({"ids": ids});
+        if let Some(svg) = svg {
+            params["svg"] = json!(svg);
+        }
+        app.run("edit.pasteReplace", params);
+    });
+}
+
+fn read_for_paste(app: &mut FigApp, error: &str, done: impl FnOnce(&mut FigApp, String) + 'static) {
+    use crate::services::Picked;
     app.start_pick(
         |services| -> crate::services::PickFuture {
             let read = services.clipboard_read_text();
-            // Always picked: a clipboard with no text still replaces with our copied layers.
+            let error = error.to_owned();
             Box::pin(async move {
-                Some(read.await.map_or_else(
-                    |()| Picked::Unreadable(crate::i18n::tr("Couldn't read the clipboard, so nothing was replaced.").to_string()),
-                    |text| Picked::Contents(String::new(), text.unwrap_or_default().into_bytes()),
-                ))
+                Some(match read.await {
+                    Ok(text) => Picked::Contents(String::new(), text.unwrap_or_default().into_bytes()),
+                    Err(()) => Picked::Unreadable(error),
+                })
             })
         },
         true,
-        move |app, picked| {
-            let text = match picked {
-                Picked::Contents(_, text) => text,
-                Picked::Unreadable(why) => return app.toast(why),
-                Picked::Path(_) | Picked::Paths(_) | Picked::Several(_) => return,
-            };
-            let svg = String::from_utf8(text).ok().filter(|t| !our_copy(app, t) && figcraft_engine::looks_like_svg(t));
-            let mut params = json!({"ids": ids});
-            if let Some(svg) = svg {
-                params["svg"] = json!(svg);
-            }
-            app.run("edit.pasteReplace", params);
+        move |app, picked| match picked {
+            Picked::Contents(_, text) => done(app, String::from_utf8(text).unwrap_or_default()),
+            Picked::Unreadable(why) => app.toast(why),
+            _ => {}
         },
     );
 }
