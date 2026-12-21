@@ -1735,6 +1735,9 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   saved with its preferences; a `--headless` server changes only its own session, and the choice
   is gone when that process exits. Omit `color` to read it. Returns `{color, preset}` (`preset` is null for a
   custom colour).
+- `pref.toolForeground {color?}` reads or sets the Share label and active tool glyph colour.
+  Supply `auto` for automatic contrast (the default), or an RGB hex colour in the same format as
+  `pref.accentColor`. Returns `{color}` with `auto` or the normalized hex value.
 - `pref.shortcut {id, keys?, reset?, replace?}`: a command's own keys (#2036), kept in the
   preferences: `keys` (`["Shift+Cmd+L"]`, the keymap's notation, Cmd being Ctrl on Windows and
   Linux; at most 4; `[]` for none) replace its default keys on every platform, and a command with

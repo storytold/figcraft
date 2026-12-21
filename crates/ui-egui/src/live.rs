@@ -663,7 +663,7 @@ pub fn people_bar(app: &mut FigApp, ui: &mut Ui, area: Rect) {
         Some(i) if !i.name.is_empty() => i.name.clone(),
         _ => app.session.prefs.user_name.clone(),
     };
-    let me_fill = live.info.as_ref().map_or(t.success, |i| color(&i.color));
+    let me_fill = live.info.as_ref().map_or(t.accent, |i| color(&i.color));
     let peers: Vec<(u32, String, Color32)> = live.peers.values().map(|p| (p.client_id, p.name.clone(), color(&p.color))).collect();
     let follow = live.follow;
     let (in_session, spotlighting) = (live.status == Status::Live, live.spotlighting);

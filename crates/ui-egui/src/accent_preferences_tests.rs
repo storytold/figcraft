@@ -30,6 +30,55 @@ fn preferences(h: &mut Harness) -> Vec<Shape> {
     shapes
 }
 
+#[test]
+fn the_accent_picker_updates_the_hex_field() {
+    let (mut h, _) = Harness::new();
+    h.ctx.enable_accesskit();
+    preferences(&mut h);
+    let tree = h.frame_output(vec![]).platform_output.accesskit_update.unwrap();
+    let bounds = tree
+        .nodes
+        .iter()
+        .find_map(|(_, n)| if n.role() == egui::accesskit::Role::ColorWell && n.label() == Some("Accent color") { n.bounds() } else { None })
+        .expect("accent picker");
+    h.click(egui::pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32));
+    let shapes = h.frames(3);
+    let gradient = shapes
+        .iter()
+        .find_map(|s| match s {
+            Shape::Rect(r) if r.brush.is_some() && (r.rect.width() - r.rect.height()).abs() < 1.0 && r.rect.width() > 100.0 => Some(r.rect),
+            _ => None,
+        })
+        .expect("saturation and brightness picker");
+    h.click(gradient.center());
+    let shapes = h.frames(3);
+    assert!(!h.app.session.prefs.accent.is_empty());
+    assert!(crate::live_tests::has_text(&shapes, &h.app.session.prefs.accent));
+}
+
+#[test]
+fn the_profile_circle_and_share_label_follow_the_preferences() {
+    let (mut h, _) = Harness::new();
+    h.app.session.prefs.user_name = "Ada Finch".into();
+    h.app.session.execute("pref.accentColor", &serde_json::json!({"color": "#123456"})).unwrap();
+    h.app.session.execute("pref.toolForeground", &serde_json::json!({"color": "#FEBADA"})).unwrap();
+    let shapes = h.frames(3);
+    let center = text_center(&shapes, "AF");
+    assert!(shapes.iter().any(|s| matches!(s, Shape::Circle(c)
+        if c.center.distance(center) < 2.0 && c.fill == crate::theme::accent_color("#123456"))));
+    let share_ink = |shapes: &[Shape]| {
+        shapes.iter().find_map(|s| match s {
+            Shape::Text(t) if t.galley.text() == "Share" => Some(t.galley.job.sections[0].format.color),
+            _ => None,
+        })
+    };
+    let ink = crate::theme::accent_color("#FEBADA");
+    assert_eq!(share_ink(&shapes), Some(ink));
+    assert!(shapes.iter().any(|s| matches!(s, Shape::Mesh(m) if m.vertices.iter().any(|v| v.color == ink))), "the active Move tool glyph");
+    h.app.session.execute("pref.toolForeground", &serde_json::json!({"color": "auto"})).unwrap();
+    assert_eq!(share_ink(&h.frames(3)), Some(crate::theme::Tokens::get(&h.ctx).accent_on));
+}
+
 /// Type `text` in the hex field (it shows `shown`) and press Enter.
 fn type_hex(h: &mut Harness, shown: &str, text: &str) -> Vec<Shape> {
     let shapes = h.frames(1);
