@@ -146,6 +146,10 @@ pub fn invoke(app: &mut FigApp, id: &str) {
             }
         }
         "file.saveVersion" => crate::versions::start_save(app),
+        // A read-only listing does nothing on screen; from a menu or the palette it opens the panel.
+        "version.list" => {
+            app.run("file.versionHistory", json!({}));
+        }
         "branch.create" => crate::versions::start_branch(app),
         "file.export" | "file.exportSvg" => app.ui.export_preview = true,
         "file.exportFramesPdf" => export_page_file(app, id, "pdf", json!({})),

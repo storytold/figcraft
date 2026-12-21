@@ -159,6 +159,22 @@ fn key(u: &mut Ui, k: Key) {
     ]);
 }
 
+#[test]
+fn choosing_version_history_opens_the_panel() {
+    let _keys = crate::shortcuts_tests::user_keys();
+    for label in ["List versions", "Show version history"] {
+        let mut u = Ui::new(Session::new());
+        u.app.session.execute("file.saveVersion", &json!({"name": "Checkpoint"})).unwrap();
+        crate::shortcuts_tests::press(&mut u, Key::K, Modifiers::COMMAND);
+        u.frame(vec![]);
+        u.frame(vec![Event::Text(label.into())]);
+        assert_eq!(u.app.ui.palette.as_deref(), Some(label));
+        key(&mut u, Key::Enter);
+        assert!(u.app.ui.palette.is_none());
+        assert!(u.app.ui.versions.open, "{label} opens version history");
+    }
+}
+
 /// Up and Down move the highlight (it stops at the ends); Enter runs the highlighted row.
 #[test]
 fn arrows_move_the_highlight_and_enter_runs_it() {
