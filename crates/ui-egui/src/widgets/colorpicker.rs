@@ -1609,10 +1609,12 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
                     inset(ui, |ui| {
                         for &color in source.colors.iter() {
                             let response = widgets::swatch(ui, &Paint::solid(color), 14.0).on_hover_text(color.to_hex());
-                            if response.gained_focus() {
-                                response.scroll_to_me(None);
+                            // Focus or Enter reveals a clipped swatch at once; the keyboard applies it only once seen.
+                            let visible = ui.clip_rect().contains_rect(response.rect);
+                            if !visible && (response.gained_focus() || response.clicked()) {
+                                ui.scroll_to_rect_animation(response.rect, None, egui::style::ScrollAnimation::none());
                             }
-                            if response.clicked() {
+                            if response.clicked_by(egui::PointerButton::Primary) || (response.clicked() && visible) {
                                 set_color(app, &target, &mut paint, color, sel_stop_id, ui);
                             }
                         }
@@ -2518,11 +2520,13 @@ mod tests {
         u.frame(vec![]);
         scroll(&mut u, at, 300.0);
         assert!(swatch(&mut u, updated).is_none());
-        crate::component_swap_search_tests::key(&mut u, egui::Key::Tab);
-        for _ in 0..30 {
-            u.frame(vec![]);
-        }
-        let at = swatch(&mut u, updated).expect("Tab reveals the focused swatch");
+        // Enter pressed with the Tab that focuses the clipped swatch must not apply it unseen.
+        let press = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        u.frame(vec![press(egui::Key::Tab, true), press(egui::Key::Enter, true)]);
+        u.frame(vec![press(egui::Key::Tab, false), press(egui::Key::Enter, false)]);
+        check(&u, first);
+        let at = swatch(&mut u, updated).expect("Tab reveals the focused swatch at once");
+        u.frame(vec![]);
         let focused = u.ctx.read_response(u.ctx.memory(|m| m.focused()).unwrap()).unwrap();
         assert!(focused.rect.contains(at) && focused.interact_rect.contains_rect(focused.rect));
         check(&u, first);
