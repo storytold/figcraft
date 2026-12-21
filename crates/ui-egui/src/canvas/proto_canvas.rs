@@ -33,6 +33,7 @@ fn drag_id() -> Id {
 /// A flow's starting point being dragged by its tag.
 #[derive(Clone, Copy)]
 struct StartDrag {
+    owner: (u64, NodeId),
     start: NodeId,
     press: Pos2,
     grab_offset: egui::Vec2,
@@ -42,6 +43,18 @@ struct StartDrag {
 
 fn start_drag_id() -> Id {
     Id::unique("proto_canvas_start_drag")
+}
+
+fn start_drag(app: &FigApp, ctx: &egui::Context) -> Option<StartDrag> {
+    ctx.data_mut(|data| {
+        let drag = data.get_temp::<StartDrag>(start_drag_id())?;
+        if app.session.ds().is_ok_and(|ds| (ds.uid, ds.page) == drag.owner) {
+            Some(drag)
+        } else {
+            data.remove::<StartDrag>(start_drag_id());
+            None
+        }
+    })
 }
 
 /// One drawn connection.
@@ -222,10 +235,14 @@ pub(crate) fn move_start(app: &mut FigApp, start: NodeId, to: NodeId) {
 
 /// Each flow's tag: the flow's name after a play mark, above its starting frame's name label.
 fn start_tags(app: &FigApp, painter: &egui::Painter, doc: &Document, page: NodeId) -> Vec<(NodeId, Arc<Galley>, Rect)> {
+    let flows = flows_of(doc, page);
+    if flows.is_empty() {
+        return Vec::new();
+    }
     // Only frames that show a name label on the canvas get a tag (the same rule as the labels).
     let shown: std::collections::HashSet<_> = visible_flow_frames(app, doc, page).collect();
     let ink = crate::theme::ink_on(crate::theme::canvas_accent(painter.ctx()));
-    flows_of(doc, page)
+    flows
         .iter()
         .filter(|f| shown.contains(&f.start))
         .filter_map(|f| {
@@ -337,7 +354,7 @@ pub fn draw(app: &FigApp, painter: &egui::Painter) {
     let picked = crate::proto_panel::picked(ctx, ctx.viewport_id(), ds);
     let hover = ctx.input(|i| i.pointer.hover_pos());
     let dragging: Option<Drag> = ctx.data(|d| d.get_temp(drag_id()));
-    let moving: Option<StartDrag> = ctx.data(|d| d.get_temp(start_drag_id()));
+    let moving = start_drag(app, ctx);
     overlay_ghost::draw(app, painter, doc, page);
     for nd in noodles(app, ctx, doc, page) {
         let selected = sel.contains(&nd.source);
@@ -422,7 +439,7 @@ pub fn draw(app: &FigApp, painter: &egui::Painter) {
 pub fn input(app: &mut FigApp, ui: &egui::Ui, resp: &egui::Response) -> bool {
     let ctx = ui.ctx().clone();
     let drag: Option<Drag> = ctx.data(|d| d.get_temp(drag_id()));
-    let moving: Option<StartDrag> = ctx.data(|d| d.get_temp(start_drag_id()));
+    let moving = start_drag(app, &ctx);
     if !active(app) {
         if drag.is_some() {
             ctx.data_mut(|d| d.remove::<Drag>(drag_id()));
@@ -453,7 +470,13 @@ pub fn input(app: &mut FigApp, ui: &egui::Ui, resp: &egui::Response) -> bool {
     let Ok(ds) = app.session.ds() else { return false };
     let (doc, page, sel) = (ds.doc.clone(), ds.page, ds.selection.clone());
     if let Some(mut m) = moving {
-        if let Some(p) = pos.or_else(|| ctx.input(|i| i.pointer.latest_pos())) {
+        let release = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
+                _ => None,
+            })
+        });
+        if let Some(p) = release.or(pos) {
             m.pos = p;
             m.dragged |= p.distance(m.press) >= 4.0;
         }
@@ -464,10 +487,12 @@ pub fn input(app: &mut FigApp, ui: &egui::Ui, resp: &egui::Response) -> bool {
         }
         if released || !down {
             ctx.data_mut(|d| d.remove::<StartDrag>(start_drag_id()));
-            let Some(drop_pos) = pos.filter(|p| released && crate::shapes_panel::on_board(app, &ctx, *p)) else { return true };
+            let Some(drop_pos) = release else { return true };
             if !m.dragged {
                 // A click on the tag selects the flow's frame.
-                app.session.set_selection(vec![m.start]);
+                if crate::shapes_panel::on_board(app, &ctx, drop_pos) {
+                    app.session.set_selection(vec![m.start]);
+                }
             } else if let Some(to) = start_target(app, &ctx, &doc, page, m.start, drop_pos) {
                 move_start(app, m.start, to);
             }
@@ -522,7 +547,8 @@ pub fn input(app: &mut FigApp, ui: &egui::Ui, resp: &egui::Response) -> bool {
         return true;
     }
     if let Some((start, _, tag)) = over_tag {
-        ctx.data_mut(|m| m.insert_temp(start_drag_id(), StartDrag { start, press: pos, grab_offset: pos - tag.min, pos, dragged: false }));
+        let drag = StartDrag { owner: (ds.uid, page), start, press: pos, grab_offset: pos - tag.min, pos, dragged: false };
+        ctx.data_mut(|m| m.insert_temp(start_drag_id(), drag));
         return true;
     }
     let drawn = noodles(app, &ctx, &doc, page);
@@ -635,6 +661,10 @@ mod tests {
         );
     }
 
+    fn release_at(pos: Pos2) -> egui::Event {
+        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }
+    }
+
     /// A flow's tag dragged from its frame onto another moves the start there, keeping the flow's
     /// name and description; one undo puts it back. Dropped on another flow's start, it stays.
     #[test]
@@ -667,9 +697,11 @@ mod tests {
             let to = screen_rect(&u.app, &doc, onto).unwrap().center();
             u.button(r.center(), true);
             u.frame(vec![Event::PointerMoved(to)]);
-            u.button(to, false);
+            u.frame(vec![release_at(to), Event::PointerGone]);
         };
+        let history = u.app.session.undo_depth();
         drag(&mut u, a, b);
+        assert_eq!(u.app.session.undo_depth(), (history.0 + 1, 0));
         let moved = flows(&u);
         assert_eq!(moved[0].0, c);
         assert_eq!(moved[1], (b, "Checkout".to_string(), "Pay".to_string()));
@@ -684,6 +716,52 @@ mod tests {
         assert_eq!(flows(&u), moved, "another flow's start takes no second flow");
         u.app.run("edit.undo", json!({}));
         assert_eq!(flows(&u)[1].0, a);
+    }
+
+    #[test]
+    fn switching_tabs_or_pages_cancels_a_held_flow_tag() {
+        let mut s = figcraft_engine::Session::new();
+        let page = s.page().unwrap();
+        s.execute("page.add", &json!({})).unwrap();
+        s.execute("page.select", &json!({"id": page})).unwrap();
+        let mut frame = |x| crate::present_tests::id(&s.execute("frame.create", &json!({"x": x, "y": 0, "width": 100, "height": 100})).unwrap());
+        let (a, b) = (frame(0), frame(200));
+        s.execute("proto.flow.add", &json!({"start": a})).unwrap();
+        let copy = figcraft_engine::DocState::new(s.doc().unwrap().clone(), None);
+        s.docs.push(copy);
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        u.app.ui.right_tab = RightTab::Prototype;
+        let history = u.app.session.undo_depth();
+        for switch_tab in [false, true] {
+            u.app.run("view.zoomFit", json!({}));
+            u.frame(vec![]);
+            u.frame(vec![]);
+            let doc = u.app.session.doc().unwrap();
+            let tag = start_tags(&u.app, &u.ctx.layer_painter(egui::LayerId::background()), doc, page)[0].2.center();
+            u.button(tag, true);
+            assert!(u.ctx.data(|d| d.get_temp::<StartDrag>(start_drag_id())).is_some());
+            if switch_tab {
+                u.app.run("doc.nextTab", json!({})).unwrap();
+                assert_eq!(u.app.session.active, 1);
+            } else {
+                u.app.run("page.select", json!({"index": 1})).unwrap();
+                u.frame(vec![]);
+                u.app.run("page.select", json!({"id": page})).unwrap();
+            }
+            u.app.run("view.zoomFit", json!({}));
+            u.frame(vec![]);
+            let doc = u.app.session.doc().unwrap();
+            let to = screen_rect(&u.app, doc, b).unwrap().center();
+            assert_eq!(start_target(&u.app, &u.ctx, doc, page, a, to), Some(b));
+            u.frame(vec![egui::Event::PointerMoved(to)]);
+            u.button(to, false);
+            for ds in &u.app.session.docs {
+                assert_eq!(flows_of(&ds.doc, page)[0].start, a);
+            }
+            assert_eq!(u.app.session.undo_depth(), if switch_tab { (0, 0) } else { history });
+        }
+        u.app.run("doc.nextTab", json!({})).unwrap();
+        assert_eq!(u.app.session.undo_depth(), history);
     }
 
     #[test]
@@ -802,7 +880,13 @@ mod tests {
             u.button(tag, true);
             u.frame(vec![egui::Event::PointerMoved(target)]);
             assert!(u.ctx.data(|d| d.get_temp::<StartDrag>(start_drag_id())).is_some_and(|m| m.dragged));
-            u.button(target, false);
+            if pane {
+                let uncovered = u.app.to_screen(5.0, 0.0);
+                assert_eq!(start_target(&u.app, &u.ctx, u.app.session.doc().unwrap(), page, a, uncovered), Some(b));
+                u.frame(vec![release_at(target), egui::Event::PointerMoved(uncovered)]);
+            } else {
+                u.button(target, false);
+            }
             assert_eq!(flows_of(u.app.session.doc().unwrap(), page)[0].start, a);
             assert_eq!(u.app.session.undo_depth(), depth);
         }
