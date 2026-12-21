@@ -99,12 +99,10 @@ fn contrast_stays_reachable_at_minimum_height_and_after_reopening() {
     assert!(!u.app.session.prefs.contrast_open);
 }
 
-#[test]
-fn enter_toggles_contrast_twice_without_moving_focus() {
+fn focus_contrast(u: &mut Ui) -> egui::accesskit::NodeId {
     use egui::accesskit::{Action, ActionRequest, TreeId};
 
-    let mut u = picker_on_grey_text(None, None);
-    nodes(&mut u);
+    nodes(u);
     let update = u.frame_output(vec![]).platform_output.accesskit_update.unwrap();
     let (toggle, _) = update.nodes.into_iter().find(|(_, n)| n.label() == Some("Contrast")).unwrap();
     u.frame(vec![egui::Event::AccessKitActionRequest(ActionRequest {
@@ -113,11 +111,45 @@ fn enter_toggles_contrast_twice_without_moving_focus() {
         target_node: toggle,
         data: None,
     })]);
+    toggle
+}
+
+#[test]
+fn enter_toggles_contrast_twice_without_moving_focus() {
+    let mut u = picker_on_grey_text(None, None);
+    let toggle = focus_contrast(&mut u);
     for open in [true, false] {
         crate::component_swap_search_tests::key(&mut u, egui::Key::Enter);
         assert_eq!(u.app.session.prefs.contrast_open, open);
         assert_eq!(u.frame_output(vec![]).platform_output.accesskit_update.unwrap().focus, toggle);
     }
+}
+
+#[test]
+fn tab_reveals_the_contrast_level_at_minimum_height() {
+    use crate::component_swap_search_tests::key;
+
+    let mut u = picker_on_grey_text(None, None);
+    u.screen.y = 500.0;
+    focus_contrast(&mut u);
+    key(&mut u, egui::Key::Enter);
+    assert!(u.app.session.prefs.contrast_open);
+
+    // Tab through the body from its first colour control.
+    u.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("cp_sv")));
+    for _ in 0..24 {
+        key(&mut u, egui::Key::Tab);
+        let tree = u.frame_output(vec![]).platform_output.accesskit_update.unwrap();
+        if tree.nodes.iter().any(|(id, n)| *id == tree.focus && n.label() == Some("AAA")) {
+            let id = u.ctx.memory(|m| m.focused()).unwrap();
+            let level = u.ctx.read_response(id).unwrap();
+            assert!(level.interact_rect.contains_rect(level.rect), "the whole focused level must be visible");
+            key(&mut u, egui::Key::Enter);
+            assert!(u.app.session.prefs.contrast_aaa);
+            return;
+        }
+    }
+    panic!("Tab did not reach AAA");
 }
 
 #[test]

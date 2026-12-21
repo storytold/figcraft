@@ -1599,7 +1599,24 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
         if contrast_target.is_some() {
             // Keep the disclosure below the scroll area, including when the picker reopens expanded.
             let footer = widgets::FIELD_H.max(ui.spacing().interact_size.y) + 2.0 * ui.spacing().item_spacing.y + BOTTOM_PAD;
-            egui::ScrollArea::vertical().id_salt("cp_color_body").max_height((ui.available_height() - footer).max(0.0)).show(ui, body);
+            egui::ScrollArea::vertical().id_salt("cp_color_body").max_height((ui.available_height() - footer).max(0.0)).show(ui, |ui| {
+                body(ui);
+                let focused = ui.memory(|m| m.focused());
+                let last = ui.scope_id().with("last_focus");
+                let previous = ui.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<Option<Id>>(last), focused));
+                if let Some(id) = focused.filter(|_| focused != previous) {
+                    // Only widgets drawn since the body began on this layer belong to the scroll area.
+                    let rect = ui.ctx().viewport(|v| {
+                        let widgets = &v.this_pass.widgets;
+                        let (layer, order) = widgets.order(id)?;
+                        let (_, start) = widgets.order(ui.unique_id())?;
+                        widgets.get(id).filter(|_| layer == ui.layer_id() && order > start).map(|w| w.rect)
+                    });
+                    if let Some(rect) = rect.filter(|r| !ui.clip_rect().contains_rect(*r)) {
+                        ui.scroll_to_rect_animation(rect, None, egui::style::ScrollAnimation::none());
+                    }
+                }
+            });
             widgets::start_row(ui, 16.0, |ui| {
                 let open = app.session.prefs.contrast_open;
                 let label = tr("Contrast");
