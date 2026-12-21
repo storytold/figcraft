@@ -197,6 +197,11 @@ pub(crate) fn handle_input(
         }
         return;
     }
+    // The open variant preview keeps the editor's keys off the file behind it (its own open state:
+    // egui's modal layer is last frame's, which would drop an Undo right after Insert).
+    if crate::assets_panel::previewing(ctx) {
+        return;
+    }
     let events: Vec<Event> = ctx.input(|i| i.events.clone());
     // Every frame while editing, even one without input: a frame without the IME output turns the
     // platform's IME off, which drops the composition (macOS then types plain letters).
@@ -502,9 +507,10 @@ pub fn run_binding(app: &mut FigApp, id: &str) {
     let dev = app.ui.right_tab == crate::RightTab::Inspect;
     match id {
         "select.none" => {
-            if let Some(ctx) = &app.ui_context
-                && crate::proto_panel::close_editor(ctx)
+            if let Some(ctx) = app.ui_context.clone()
+                && crate::proto_panel::close_editor_in(&ctx, crate::windows::viewport(app.windows.current))
             {
+                crate::proto_panel::finish_lost_scrub(app, &ctx, true);
                 return;
             }
             if let Err(e) = app.session.escape() {
@@ -534,7 +540,18 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
     if crate::stamp_wheel::open(app) {
         return true;
     }
+    // An overlay background's picker sits on the interaction editor: Escape closes the picker
+    // first, as below for other pickers, and the editor with the next press. One of its dropdowns
+    // open takes this Escape itself, and the picker and editor stay.
+    if key == Key::Escape && matches!(app.ui.picker, Some(crate::colorpicker::PickerTarget::OverlayBackground { .. })) {
+        if !egui::Popup::is_any_open(ctx) {
+            crate::colorpicker::close_if_open(app);
+        }
+        return true;
+    }
     if key == Key::Escape && crate::proto_panel::close_editor(ctx) {
+        // A scrub in the editor ends with it, before the next key can edit or undo.
+        crate::proto_panel::finish_lost_scrub(app, ctx, true);
         return true;
     }
     if key == Key::Escape && crate::selection_spacing::cancel(app, ctx) {

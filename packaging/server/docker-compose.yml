@@ -2,6 +2,7 @@
 # directory, with a TLS reverse proxy on this machine in front of port 47900:
 #
 #   echo FIGCRAFT_SERVER_PUBLIC_URL=wss://figcraft.example.com/ > .env
+#   docker login dhi.io
 #   docker compose up -d --build
 #   docker compose exec figcraft-server figcraft-server --config /etc/figcraft-server/server.toml key
 #

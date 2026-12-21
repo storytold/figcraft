@@ -72,7 +72,13 @@ pub enum RequestState {
 #[derive(Clone, Default)]
 pub struct RequestGate {
     state: Arc<Mutex<RequestState>>,
+    /// Whether the in-app agent's call this request belongs to is still wanted: an open request
+    /// is cancelled once it says no (Stop, the turn's end), checked wherever the gate is read.
+    wanted: Option<Wanted>,
 }
+
+/// Whether a request's caller still wants it (`craft_agent::Wanted`).
+pub type Wanted = Arc<dyn Fn() -> bool + Send + Sync>;
 
 impl RequestGate {
     /// Create a request gate in its default `Open` state.
@@ -80,9 +86,23 @@ impl RequestGate {
         Self::default()
     }
 
+    /// An open gate that cancels itself once `wanted` says no.
+    pub fn while_wanted(wanted: Option<Wanted>) -> Self {
+        Self { wanted, ..Self::default() }
+    }
+
+    /// The state under its lock, an open request cancelled first when it is no longer wanted.
+    fn lock(&self) -> std::sync::MutexGuard<'_, RequestState> {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *state == RequestState::Open && self.wanted.as_ref().is_some_and(|w| !w()) {
+            *state = RequestState::Cancelled;
+        }
+        state
+    }
+
     /// Return a copy of the gate's current request state.
     pub fn state(&self) -> RequestState {
-        *self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        *self.lock()
     }
 
     /// Whether the gate is `Cancelled`.
@@ -98,7 +118,7 @@ impl RequestGate {
     /// Cancel an open request, as the transport's timeout does. Returns the resulting state so a
     /// timeout that lost the race knows to consume the already-queued reply.
     pub fn cancel_if_open(&self) -> RequestState {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.lock();
         if *state == RequestState::Open {
             *state = RequestState::Cancelled;
         }
@@ -108,7 +128,7 @@ impl RequestGate {
     /// Start a request the UI answers at once, unless the transport already gave up on it: then
     /// it must not run at all. `false` when it was cancelled (or already settled).
     pub fn start(&self) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.lock();
         if *state != RequestState::Open {
             return false;
         }
@@ -120,7 +140,7 @@ impl RequestGate {
     /// then mark it replied before releasing the gate. `None` means the transport cancelled it or
     /// it was already committed; the closure must not have run then.
     pub fn commit<T>(&self, finish: impl FnOnce() -> T) -> Option<T> {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.lock();
         if *state != RequestState::Open {
             return None;
         }
@@ -547,7 +567,10 @@ pub fn background(app: &mut FigApp, ctx: &Context) {
     {
         crate::control_async::poll(app, ctx);
         let roots = app.automation_roots.clone();
-        let calls = app.chat.take_bridge_calls(roots);
+        // The mode of the window the turn works in, not of the main window.
+        let turn_window = app.chat.turn_window().unwrap_or(app.windows.focused);
+        let developer_mode = crate::windows::as_window(app, turn_window, |app| crate::chat::developer_mode(app)).unwrap_or(false);
+        let calls = app.chat.take_bridge_calls(roots, developer_mode);
         app.control_queue.extend(calls);
     }
     let now = app.clock.now();
@@ -827,6 +850,14 @@ fn route_queued(app: &mut FigApp, ctx: &Context, viewport: egui::ViewportId, now
         // file switch can't send the batch's keys or pointer into another document (#1503).
         ctx.request_repaint();
         app.control_queue.push(r);
+        return;
+    }
+    // An in-app agent call checks this window's mode before any path can start its work (a save
+    // or a video export runs on a worker without reaching `handle`).
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Err(e) = crate::chat::refuse_in_developer_mode(app, &r.method, &r.params) {
+        let _ = r.reply.send(ControlReply { id: r.id, result: Err(e) });
+        ctx.request_repaint();
         return;
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -1482,12 +1513,13 @@ fn ui_set_panels(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), Strin
         app.ui.expanded.clear();
     }
     // The interaction editor popover in the Prototype panel: [layer id, index]; null closes it.
+    let viewport = crate::windows::viewport(app.windows.current);
     match p.get("protoEditor") {
-        Some(Value::Null) => crate::proto_panel::open_editor(ctx, None),
+        Some(Value::Null) => crate::proto_panel::open_editor_in(ctx, viewport, None),
         Some(Value::Array(a)) => {
             let id = a.first().and_then(Value::as_u64).ok_or("protoEditor: [layer id, interaction index]")?;
             let k = a.get(1).and_then(Value::as_u64).unwrap_or(0) as usize;
-            crate::proto_panel::open_editor(ctx, Some((figcraft_doc::NodeId(id), k)));
+            crate::proto_panel::open_editor_in(ctx, viewport, Some((figcraft_doc::NodeId(id), k)));
         }
         _ => {}
     }
@@ -1504,6 +1536,10 @@ fn ui_set_panels(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), Strin
     // The preview pane in an OS window of its own (true) or over the canvas (false).
     if let Some(on) = p.get("previewWindow").and_then(Value::as_bool) {
         app.ui.preview.as_mut().ok_or("no preview is open")?.window = on;
+    }
+    // The open preview pane's following: the editor selects and shows each screen it reaches.
+    if let Some(on) = p.get("previewFollow").and_then(Value::as_bool) {
+        app.ui.preview.as_mut().ok_or("no preview is open")?.set_follow(on);
     }
     // The presentation in a window of its own: false or null closes the window, ending it.
     if matches!(p.get("presentWindow"), Some(Value::Bool(false) | Value::Null)) {
@@ -1680,6 +1716,9 @@ pub fn handle(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Resul
     // panel can tell its steps from the person's (Undo answer takes back only the agent's).
     #[cfg(not(target_arch = "wasm32"))]
     {
+        // An in-app agent call checks this window's mode here, as it runs, not where it was queued.
+        let unmarked = crate::chat::refuse_in_developer_mode(app, method, p)?;
+        let p = unmarked.as_ref().unwrap_or(p);
         let ours = app.chat.running && p.get("agent").and_then(Value::as_str) == Some(figcraft_agent::AGENT_NAME);
         let before = if ours { app.chat.before_agent_call(&app.session) } else { None };
         let r = handle_method(app, ctx, method, p);

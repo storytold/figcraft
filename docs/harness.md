@@ -101,16 +101,18 @@ offers a few example requests, or the connection choices when nothing is connect
 - **Screenshot check.** The agent can take a screenshot whenever it needs to. **Always check with
   a screenshot** in the composer's **+** menu (also Connections › Advanced) makes it take one
   after every answer that changed the canvas and fix what differs from the request.
-- **Skills.** Named instructions for a kind of work (`crates/agent/src/skills.rs`). Five come
+- **Skills.** Named instructions for a kind of work (`crates/agent/src/skills.rs`, on craft-agent's
+  skills from craft-libs). Five come
   with the app (mobile app screen, landing page, design review, design system setup, dark mode); the person's own are Markdown files in `agent-skills/` beside `agents.json`
   (`---` header with `name` and `description`, then the instructions), and one with a built-in
   skill's name replaces it. The book icon in the header opens the Skills screen: the list, a
   read-only view of a built-in skill (*Make a copy to edit*), and an editor (name, when to use
   it, instructions; Save, Delete). Typing `/` at the start of a word lists the skills; the pick
   becomes a chip and its instructions go with the request (the bubble shows `/Name`). The model
-  is told the list (names and descriptions, once per conversation and again when it changed) and
-  loads one with the `load_skill` tool: the API-key loop answers it itself, and the loopback MCP
-  endpoint adds it to FigCraft's tools for Claude Code, Codex and OpenCode.
+  is told the list (names and descriptions; through an API key once per conversation and again
+  when it changed, through Claude Code, Codex and OpenCode with every request) and loads one with
+  the `load_skill` tool: the API-key loop answers it itself, and the loopback MCP endpoint adds it
+  to FigCraft's tools for the command-line agents.
 - **Ask agent.** The canvas's context menu, for a selection, starts with *Ask agent…* (open the tab
   with the selection attached and the composer focused) and *Agent quick actions* (tidy up, make a
   component with variants, three variations, a contrast check), which send at once. ⌘⇧M
@@ -223,7 +225,12 @@ offers a few example requests, or the connection choices when nothing is connect
   under `agent-chats/cli/attachments/`.
 - **Messages.** *Copy* under an answer, *Edit* under the last request (it goes back in the box),
   *Try again* on a failed turn. A request typed while the agent works is queued above the composer
-  (removable) and sent when the turn ends; a failed turn holds the queue.
+  (removable) and sent when the turn ends; a failed turn holds the queue. A request queued in
+  Developer Mode is sent read-only, even if the window is back in Design by then, and so is *Try
+  again* on a request that was sent in Developer Mode. Each error's *Try again* sends the request
+  that failed there, and the conversation keeps which requests were sent in Developer Mode, so a
+  chat opened again later retries them read-only too (the saved history keeps that mark with its
+  request).
 - **History.** The clock in the header lists this file's chats; *New chat* keeps the last one there.
   Each chat is `<slug>[-<time>].ui.json` / `.context.json`, and `<slug>.current` names the one
   shown. *Delete this chat* removes its files.
@@ -278,18 +285,22 @@ can't pass a line break in an argument, so those two then get the request on sta
 Copy button; the install command is the one for the platform (`CliPreset::install_command`; Codex
 on Windows: its PowerShell installer).
 
-A turn runs the program once, non-interactively, and reads its JSON event stream (`cli.rs`): Claude
+The command-line agents run through craft-libs' `craft-agent` crate; FigCraft hands it its tools
+and rules (`crates/agent/src/tools.rs`). A turn runs the program once, non-interactively, and reads
+its JSON event stream (craft-agent's `cli`): Claude
 Code with `-p --output-format stream-json --include-partial-messages`, Codex with `exec --json`,
 OpenCode with `run --format json`. The program keeps the conversation and the next turn resumes it
 by the session id it reported (kept in `<slug>.context.json`). Its built-in tools are left out
 (Claude Code: `--tools "" --strict-mcp-config`; OpenCode: an agent whose only tools are
 `figcraft_*`; Codex: a read-only sandbox) and FigCraft's tools are attached over MCP:
 
-`mcp_http.rs` serves `figcraft_mcp::Server` on `127.0.0.1:<random port>/mcp` for the length of the
-conversation (Streamable HTTP, JSON answers only). It needs the bearer token handed to the child,
-and refuses a request with an `Origin` header or a non-loopback `Host`. Its tool calls go through
-the same Ask/Auto gate and the same bridge as the in-app loop, and their cards reach the panel from
-there, so the conversation looks the same whichever way the model is reached. The model picker
+craft-agent's `mcp_http` serves FigCraft's tools on `127.0.0.1:<random port>/mcp` for the length of
+the conversation (Streamable HTTP, JSON answers only). It needs the bearer token handed to the run of
+the program, a new one for each run, and refuses a request with an `Origin` header or a non-loopback
+`Host`. Its tool calls go through the same Ask/Auto gate and Developer Mode rules as the in-app loop,
+then to a thread of FigCraft's that runs them through the same bridge and control queue
+(`tools::serve`), and their cards reach the panel from there, so the conversation looks the same
+whichever way the model is reached. The model picker
 offers the program's own aliases (Claude Code: sonnet, opus, haiku; OpenCode: `opencode models`),
 with **Default model** leaving the choice to the program.
 
@@ -403,6 +414,59 @@ Auto, a confined app (`--automation-read-root`) confines the agent's writes.
 Every command runs with `agent: "FigCraft Agent"`, so the app shows the agent's avatar and outline
 while it works and signs the comments it makes.
 
+## Developer Mode: reading without editing
+
+While the window is in Developer Mode (the Inspect tab, Shift+D), the agent can be asked about the
+design but changes nothing. A request sent then gets a read-only tool set (`figcraft_agent::readonly`)
+and a note in its instructions saying so:
+
+- the reading tools: `inspect_document`, `get_node`, `design_documents`, `design_context`,
+  `component_mappings`, `screenshot` and the skills;
+- `read_command`, which runs only reading commands: code (`inspect.code`, `inspect.componentCode`),
+  properties, the comparisons (`dev.compare` since a frame was marked ready for dev or since a saved
+  version, `version.compare` for the whole file), `version.list`, `inspect.assets`,
+  `inspect.readyForDev`, comments, variables and styles;
+- `offer_export`, which lists the assets in and under layers (the ids it names, else the selection
+  then; export settings, icons as SVG, images as PNG) as a card in the conversation with an
+  **Export** button. The card keeps those layers, not only the assets found, so a refresh finds an
+  asset added under them later. The card shows the first few
+  files, each by the whole name it will be written under with its format and size (one file: the
+  name its save dialog suggests), and a header that opens to list every one.
+  Nothing is written until the person clicks Export; the click writes the files the card stood
+  for when it was shown (each layer, file name and setting), a save dialog for one file, a folder
+  for several. It works only while the file the list came from is in front, also when the dialog
+  closes (switching to another file while it is open writes nothing); a card read back from
+  an earlier session can't be told from another file of the same name, so the agent is asked again.
+  If the files changed since (one added under a listed frame, one gone, a new suffix or format, or
+  a layer undone and made again under the same id), also while the save dialog or folder picker was
+  open, nothing is written: the card shows the list as it is now, to be confirmed again. When none
+  of its assets are left, the card says there is nothing to export and has no Export button.
+
+Asking for a frame's React code shows `inspect.code`'s text whole, in a code block with Copy,
+however much of it the model is sent (a tool result is clipped for the model). Asking what changed
+since a saved version gets the comparison's list: the result of `dev.compare` or `version.compare`
+is shown whole too, as JSON in a block with Copy, while the model sums it up.
+
+Any other tool is refused with a message saying Developer Mode only inspects. That includes one
+the model remembers from earlier in the conversation, and a call made after the person switched to
+Developer Mode during a turn. A turn works in the window whose panel sends it, whichever window
+has focus, and its mode is taken from that window when it is sent and goes with it: a turn sent in Developer Mode stays read-only to its end, even if the
+person switches back to Design meanwhile. A turn sent in Design that continues after the window
+switches to Developer Mode sends its next requests with the reading tools and the mode note.
+FigCraft checks every call the agent makes, whether the
+Agent tab is showing or not, against the mode of the window the turn works in (not the main
+window's), and runs only reads while either holds. Each call is checked again by the window it
+reaches, with that window's own mode, before anything starts, also a call that waited for a later
+frame or one that runs on a worker (a save, a video export): a separate window in Developer Mode
+refuses an edit or a save queued while it was in Design. A command-line agent gets
+the same tool list and refusals from FigCraft's endpoint. Every resumed Codex request states the
+current mode because Codex gets the system prompt only when the conversation starts. Other
+command-line agents receive a reminder when the mode changes. If that turn stops or fails, the
+next request states its mode even if the person has switched back. The program controls its own
+tools, including its shell and file edits. The panel says it is in Developer Mode above the
+composer, offers reading requests on an empty conversation, and leaves out the editing asks and the
+Versions setting. Switching back to Design gives the next request the full tool set again.
+
 ## Self-review
 
 When a turn changed the canvas and **Look at the canvas after each change** is on (Connections ›
@@ -478,7 +542,7 @@ frame that only holds it, pages and library copies are left out.
   **Undo**. Undo walks back every undo step the answer made at once, and is offered only for the
   last answer, made in this run of the app, on the document in front, while nothing else changed
   since (otherwise its hint points to Edit › Undo). After it, **Redo** brings the changes back on
-  the same terms.
+  the same terms. Neither works in Developer Mode.
 
 ## The seams: every line this module adds to upstream files
 

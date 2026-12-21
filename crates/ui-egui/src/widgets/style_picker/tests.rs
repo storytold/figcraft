@@ -851,14 +851,12 @@ fn row_in_list(u: &mut crate::layers_drag_tests::Ui, name: &str) -> (f32, f32, f
     let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
     let row = nodes.iter().map(|(_, n)| n).find(|n| n.role() == Role::RadioButton && n.label() == Some(name));
     let b = row.unwrap_or_else(|| panic!("no picker row {name:?}")).bounds().expect("row bounds");
-    let x = (b.x0 + b.x1) / 2.0;
-    // The search field is the text field across the list's width.
+    let search_label = if u.app.ui.style_picker.as_ref().unwrap().slot.paints() { "Search color styles and variables" } else { "Search" };
     let search = nodes
         .iter()
         .map(|(_, n)| n)
-        .filter(|n| n.role() == Role::TextInput)
-        .filter_map(|n| n.bounds())
-        .find(|s| s.x0 <= x && x <= s.x1)
+        .find(|n| n.role() == Role::TextInput && n.label() == Some(search_label))
+        .and_then(|n| n.bounds())
         .expect("the search field over the list");
     (b.y0 as f32, b.y1 as f32, search.y1 as f32)
 }

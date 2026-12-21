@@ -19,6 +19,10 @@ const SHORTCUTS_KEY: &str = "figcraft.shortcuts";
 /// The local storage key whether a spotlight takes your view along is kept under
 /// ([`crate::kept`]): `"true"` or `"false"`.
 const FOLLOW_SPOTLIGHT_KEY: &str = "figcraft.followSpotlight";
+const SHOW_NEW_MASKS_KEY: &str = "figcraft.showNewMasks";
+/// The local storage key the board stickers used last are kept under ([`crate::kept`]): a JSON
+/// list, newest first.
+const STICKER_RECENTS_KEY: &str = "figcraft.stickerRecents";
 /// The local storage key the recovery copies are kept under ([`crate::recovery`]): a JSON list of
 /// base64 `.figcraft` files.
 const RECOVERY_KEY: &str = "figcraft.recovery";
@@ -110,10 +114,15 @@ pub fn start() {
                     }
                     crate::kept::restore_name(&mut session, local_storage().and_then(|s| s.get_item(NAME_KEY).ok().flatten()));
                     crate::kept::restore_timer_music(&mut session, local_storage().and_then(|s| s.get_item(MUSIC_KEY).ok().flatten()));
-                    crate::kept::restore_follow_spotlight(
-                        &mut session,
+                    crate::kept::restore_bool(
+                        &mut session.prefs.follow_spotlight,
                         local_storage().and_then(|s| s.get_item(FOLLOW_SPOTLIGHT_KEY).ok().flatten()),
                     );
+                    crate::kept::restore_bool(
+                        &mut session.prefs.show_new_masks,
+                        local_storage().and_then(|s| s.get_item(SHOW_NEW_MASKS_KEY).ok().flatten()),
+                    );
+                    crate::kept::restore_sticker_recents(&mut session, local_storage().and_then(|s| s.get_item(STICKER_RECENTS_KEY).ok().flatten()));
                     // Before the app is made, so the menus and the canvas start with your keys.
                     let shortcuts_left_out =
                         crate::kept::restore_shortcuts(&mut session, local_storage().and_then(|s| s.get_item(SHORTCUTS_KEY).ok().flatten()));
@@ -128,7 +137,9 @@ pub fn start() {
                     session.live.install(Box::new(figcraft_collab_net::NetLink::new(std::sync::Arc::new(move || ctx.request_repaint()))));
                     let shortcuts = crate::kept::KeptShortcuts::new(&session.prefs);
                     let music = crate::kept::KeptTimerMusic::new(&session.prefs);
+                    let sticker_recents = crate::kept::KeptStickerRecents::new(&session.prefs);
                     let follow_spotlight = session.prefs.follow_spotlight;
+                    let show_new_masks = session.prefs.show_new_masks;
                     let mut fig = FigApp::new(
                         session,
                         Box::new(WebServices {
@@ -137,7 +148,9 @@ pub fn start() {
                             host: app_bridge.clone(),
                             shortcuts,
                             music,
+                            sticker_recents,
                             follow_spotlight,
+                            show_new_masks,
                             sound: crate::sound::WebSound::new(),
                         }),
                     );
@@ -406,9 +419,13 @@ struct WebServices {
     shortcuts: crate::kept::KeptShortcuts,
     /// The timer music the storage holds as far as this page knows: only a change here is written.
     music: crate::kept::KeptTimerMusic,
+    /// The stickers used last the storage holds as far as this page knows: only a change here is
+    /// written.
+    sticker_recents: crate::kept::KeptStickerRecents,
     /// Whether a spotlight takes your view along, as the storage holds it as far as this page
     /// knows: only a change here is written.
     follow_spotlight: bool,
+    show_new_masks: bool,
     /// The board timer's music ([`crate::sound`]).
     sound: crate::sound::WebSound,
 }
@@ -452,7 +469,7 @@ impl Services for WebServices {
             return true;
         }
         if let Some(bridge) = &self.host {
-            return bridge.post_save(name, bytes, None);
+            return bridge.post_save(name, bytes, None, false);
         }
         match download(name, bytes) {
             Ok(()) => true,
@@ -465,12 +482,12 @@ impl Services for WebServices {
     /// The document's own file (Save, Save As): as [`download`](Self::download), except that a
     /// host that confirms saves gets it with an `id` and it stays unsaved until the host answers
     /// ([`crate::host`]).
-    fn deliver_document(&mut self, name: &str, bytes: &[u8], file: FileSnapshot) -> Delivery {
+    fn deliver_document(&mut self, name: &str, bytes: &[u8], file: FileSnapshot, save_as: bool) -> Delivery {
         if crate::api::capture(name, bytes) {
             return Delivery::Saved;
         }
         if let Some(bridge) = &self.host {
-            return bridge.post_document(name, bytes, file, now_ms(), &self.ctx);
+            return bridge.post_document(name, bytes, file, save_as, now_ms(), &self.ctx);
         }
         if self.download(name, bytes) { Delivery::Saved } else { Delivery::Refused }
     }
@@ -511,25 +528,35 @@ impl Services for WebServices {
     fn reduce_motion(&self) -> bool {
         self.reduce_motion.as_ref().is_some_and(web_sys::MediaQueryList::matches)
     }
-    /// Only your name, your timer music, your own shortcuts and whether you follow spotlights are
-    /// kept ([`crate::kept`]): the rest starts afresh with each page.
+    /// Only your name, your timer music, the stickers you used last, your own shortcuts and whether
+    /// you follow spotlights are kept ([`crate::kept`]): the rest starts afresh with each page.
     fn save_prefs(&mut self, prefs: &figcraft_engine::Prefs) {
         let Some(storage) = local_storage() else { return };
         if let Err(e) = storage.set_item(NAME_KEY, &prefs.user_name) {
             log::warn!("couldn't keep your name: {e:?}");
         }
-        // The music, the spotlight choice and the shortcuts only when they changed in this page:
-        // another tab may have kept newer ones.
-        if prefs.follow_spotlight != self.follow_spotlight {
-            match storage.set_item(FOLLOW_SPOTLIGHT_KEY, &prefs.follow_spotlight.to_string()) {
-                Ok(()) => self.follow_spotlight = prefs.follow_spotlight,
-                Err(e) => log::warn!("couldn't keep whether you follow spotlights: {e:?}"),
+        // Save only changes made in this page: another tab may have newer settings.
+        for (key, last, value) in [
+            (FOLLOW_SPOTLIGHT_KEY, &mut self.follow_spotlight, prefs.follow_spotlight),
+            (SHOW_NEW_MASKS_KEY, &mut self.show_new_masks, prefs.show_new_masks),
+        ] {
+            if *last != value {
+                match storage.set_item(key, &value.to_string()) {
+                    Ok(()) => *last = value,
+                    Err(e) => log::warn!("couldn't keep {key}: {e:?}"),
+                }
             }
         }
         if let Some(music) = self.music.changed(prefs) {
             match storage.set_item(MUSIC_KEY, &music) {
                 Ok(()) => self.music.written(music),
                 Err(e) => log::warn!("couldn't keep the timer music: {e:?}"),
+            }
+        }
+        if let Some(recents) = self.sticker_recents.changed(prefs) {
+            match storage.set_item(STICKER_RECENTS_KEY, &recents) {
+                Ok(()) => self.sticker_recents.written(recents),
+                Err(e) => log::warn!("couldn't keep the stickers you used last: {e:?}"),
             }
         }
         let Some(now) = self.shortcuts.changed(prefs) else { return };

@@ -70,6 +70,7 @@ pub struct Prefs {
     /// the selected layer instead of the default grey (`pref.shapeColorFromSelection`, off by
     /// default).
     pub shape_color_from_selection: bool,
+    pub show_new_masks: bool,
     pub rename_duplicates: bool,
     pub highlight_on_hover: bool,
     pub number_keys_opacity: bool,
@@ -220,6 +221,10 @@ pub struct Prefs {
     /// The saved pens for board ink (`tool.pens`), at most [`crate::board::MAX_PENS`].
     #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::board::read_pens")]
     pub ink_pens: Vec<crate::board::InkPen>,
+    /// The stickers placed last (the Stamp flyout's Recents), newest first, at most
+    /// [`crate::board::MAX_RECENT_STICKERS`].
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::board::read_sticker_recents")]
+    pub sticker_recents: Vec<crate::board::StickerRef>,
     /// The music this computer plays while a board's timer runs (`board.timerMusic`).
     #[serde(deserialize_with = "crate::timer_music::read")]
     pub timer_music: crate::timer_music::TimerMusic,
@@ -312,6 +317,7 @@ impl Default for Prefs {
             nudge_big: 10.0,
             keep_tool: false,
             shape_color_from_selection: false,
+            show_new_masks: false,
             rename_duplicates: false,
             highlight_on_hover: true,
             number_keys_opacity: true,
@@ -359,6 +365,7 @@ impl Default for Prefs {
             design_review_ignored: BTreeMap::new(),
             board_grid: Default::default(),
             ink_pens: Vec::new(),
+            sticker_recents: Vec::new(),
             timer_music: Default::default(),
             recent_actions: Vec::new(),
             team_libraries: Vec::new(),
@@ -417,6 +424,10 @@ pub struct Clipboard {
     pub source_doc: u64,
     /// Copied component/set roots, excluding cuts and originals discarded by undo (ids are reused).
     pub copied_components: std::collections::BTreeSet<NodeId>,
+    /// Published identities of mains on the clipboard from the current cut.
+    pub moved_components: Vec<figcraft_doc::MovedComponent>,
+    /// While the cut is undone, only redoing that history step can reactivate its origins.
+    pub(crate) undone_cut: Option<Arc<crate::Footprint>>,
     /// Monotonic generation of the copied layers (contents, images, bounds and source). A UI
     /// clipboard mirror records it, so a later programmatic copy that never touched the system
     /// clipboard is not mistaken for the user's own copy just because the text still matches.

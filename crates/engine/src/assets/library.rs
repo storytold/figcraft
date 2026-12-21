@@ -17,8 +17,8 @@ use std::sync::Arc;
 use figcraft_doc::proto::Action;
 use figcraft_doc::{
     Collection, CollectionId, Document, ImportedComponent, ImportedRecord, ImportedStyle, LibraryAsset, LibraryCollection, LibraryLink,
-    LibraryManifest, LibraryStyle, LibraryVariable, Node, NodeGuid, NodeId, NodeKind, PropDef, PublishedLibrary, Style, StyleKind, Variable,
-    VariableId, Variables, node_images, paint_images, used_images,
+    LibraryManifest, LibraryStyle, LibraryVariable, MovedComponent, Node, NodeGuid, NodeId, NodeKind, PropDef, PublishedLibrary, Style, StyleKind,
+    Variable, VariableId, Variables, node_images, paint_images, used_images,
 };
 use serde_json::Value;
 
@@ -519,8 +519,17 @@ pub fn publish(doc: &Document, prev: Option<&PublishedLibrary>, sel: &Selection,
         kept(&doc.libraries.variables, &|l| snap.variables.variables.iter().any(|v| v.id == l)),
         kept(&doc.libraries.collections, &|l| snap.variables.collections.iter().any(|c| c.id == l)),
     );
+    // Which published components are board stickers: the snapshot keeps no pages, so a page's mark
+    // goes on the components published from it.
+    let marks = &doc.libraries.stickers;
+    let stickers = figcraft_doc::StickerMarks {
+        library: marks.library,
+        pages: BTreeSet::new(),
+        components: components.iter().filter(|c| doc.page_of(**c).is_some_and(|p| marks.pages.contains(&p))).copied().collect(),
+    };
     let libs = snap.libraries_mut();
     (libs.styles, libs.variables, libs.collections) = from;
+    libs.stickers = stickers;
     for h in used_images(&snap) {
         if let Some(img) = doc.images.get(&h) {
             snap.images.insert(h, img.clone());
@@ -606,6 +615,7 @@ pub fn publish(doc: &Document, prev: Option<&PublishedLibrary>, sel: &Selection,
     if let Some(p) = prev
         && (LibraryManifest { version: p.manifest.version, time: p.manifest.time, ..manifest.clone() }) == p.manifest
         && texts(&p.doc) == texts(&snap)
+        && p.doc.libraries.stickers == snap.libraries.stickers
     {
         return Err(disabled(cmd, format!("no changes to publish since version {}", p.manifest.version)));
     }
@@ -980,7 +990,8 @@ pub struct VariableMap {
 /// Copy library variables `keys` (with every variable they alias) and collections `collections`
 /// (with those of the variables) into `doc` as linked, read-only copies. Copies the document
 /// already has are kept, or with `update` refreshed in place (same ids, so bindings, aliases and
-/// explicit modes follow) when the library has a newer version.
+/// explicit modes follow; layers set to a mode the library dropped inherit theirs again) when the
+/// library has a newer version.
 pub fn import_variables(
     doc: &mut Document,
     lib: &PublishedLibrary,
@@ -1005,6 +1016,7 @@ pub fn import_variables(
                     && let Some(slot) = doc.variables.collections.iter_mut().find(|x| x.id == r.local)
                 {
                     *slot = Collection { id: r.local.clone(), extends: None, ..c.clone() };
+                    crate::cmd::variables::clear_retired_modes(doc, &r.local);
                     set_record(&mut doc.libraries_mut().collections, ImportedRecord { version, ..r.clone() });
                 }
                 r.local
@@ -1093,7 +1105,13 @@ fn remap_definition_props(props: &mut BTreeMap<String, PropDef>, map: &BTreeMap<
 /// parents, instance mains and prototype destinations; this maps the rest: mirrored layers,
 /// instance swap properties and (with `styles` and `vars`) style links, variable bindings and
 /// explicit modes; references the maps don't know are dropped (bindings with their values kept).
-fn localize(n: &mut Node, src: &Document, map: &BTreeMap<NodeId, NodeId>, styles: Option<&BTreeMap<String, String>>, vars: Option<&VariableMap>) {
+fn localize(
+    n: &mut Node,
+    src: &Document,
+    map: &BTreeMap<NodeId, NodeId>,
+    styles: Option<&BTreeMap<String, String>>,
+    vars: Option<(&VariableMap, &Variables)>,
+) {
     n.source = n.source.and_then(|s| map.get(&s).copied());
     let swaps = match &n.kind {
         NodeKind::Instance { component, .. } if !map.contains_key(component) => {
@@ -1130,11 +1148,18 @@ fn localize(n: &mut Node, src: &Document, map: &BTreeMap<NodeId, NodeId>, styles
         n.map_region_links(|s| styles.get(s).cloned(), |v| Some(v.to_string()));
         n.motion.map_clip_styles(|s| styles.get(s).cloned());
     }
-    if let Some(vars) = vars {
+    if let Some((vars, destination)) = vars {
         n.bound = std::mem::take(&mut n.bound).into_iter().filter_map(|(f, v)| vars.variables.get(&v).map(|l| (f, l.clone()))).collect();
         n.map_region_links(|s| Some(s.to_string()), |v| vars.variables.get(v).cloned());
         n.map_interaction_variables(|v| vars.variables.get(v).cloned());
-        n.var_modes = std::mem::take(&mut n.var_modes).into_iter().filter_map(|(c, m)| vars.collections.get(&c).map(|l| (l.clone(), m))).collect();
+        n.var_modes = std::mem::take(&mut n.var_modes)
+            .into_iter()
+            .filter_map(|(c, m)| {
+                let local = destination.collection_by_id(vars.collections.get(&c)?)?;
+                local.mode_by_id(&m)?;
+                Some((local.id.clone(), m))
+            })
+            .collect();
     }
     n.plugin_data.remove("figcraft.thumbnail");
     for it in &mut n.interactions {
@@ -1218,7 +1243,7 @@ pub fn import(doc: &mut Document, lib: &PublishedLibrary, keys: &[NodeId], updat
         let mut nodes = Vec::with_capacity(sub.len());
         for id in sub {
             let Some(mut n) = src.node(*id).cloned() else { continue };
-            localize(&mut n, src, &map, Some(&styles), Some(&vars));
+            localize(&mut n, src, &map, Some(&styles), Some((&vars, &doc.variables)));
             node_images(&n, &mut hashes);
             nodes.push(n);
         }
@@ -1711,11 +1736,39 @@ pub fn published_main(doc: &mut Document, src: &Document, src_path: Option<&str>
     Ok(from_published(doc, src, src_path, &[root])?.get(&main).copied())
 }
 
+/// The library identity carried by a cut: this file's published asset, else the origin of a main
+/// moved into this file that it has not published yet.
+pub(crate) fn cut_origin(doc: &Document, root: NodeId) -> Option<MovedComponent> {
+    let published = doc.published.as_ref().and_then(|l| {
+        let m = &l.manifest;
+        let asset = m.component(root).filter(|a| a.published)?;
+        Some(MovedComponent { root, library: m.id.clone(), library_name: m.name.clone(), key: root, name: asset.name.clone() })
+    });
+    published.or_else(|| doc.libraries.moved_from(root).cloned())
+}
+
+/// Attach each cut main's origin to its pasted root. Later pastes are copies while that root exists.
+pub(crate) fn record_moved(doc: &mut Document, moved: &[MovedComponent], map: &BTreeMap<NodeId, NodeId>) {
+    for origin in moved {
+        let Some(&root) = map.get(&origin.root) else { continue };
+        if doc.published.as_ref().is_some_and(|own| own.manifest.id == origin.library) {
+            continue;
+        }
+        let same_asset = |x: &MovedComponent| x.library == origin.library && x.key == origin.key;
+        if doc.libraries.moved.iter().any(|x| same_asset(x) && doc.contains(x.root)) {
+            continue;
+        }
+        let libs = doc.libraries_mut();
+        libs.moved.retain(|x| !same_asset(x));
+        libs.moved.push(MovedComponent { root, ..origin.clone() });
+    }
+}
+
 /// Refuse edits of library copies, except by library commands (and imports of other files,
-/// which bring their copies along).
+/// which bring their copies along, and a board's library sticker, which copies its component in).
 pub fn check_read_only(cmd: &str, before: &Document, after: &Document) -> std::result::Result<(), String> {
     // Pastes from other files bring the library copies their instances use.
-    if cmd.starts_with("library.") || cmd == "file.import" || cmd.starts_with("edit.paste") {
+    if cmd.starts_with("library.") || cmd == "file.import" || cmd.starts_with("edit.paste") || cmd == "board.sticker" {
         return Ok(());
     }
     if !variables_unchanged(before, after) {

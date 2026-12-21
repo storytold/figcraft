@@ -794,10 +794,10 @@ fn listing(app: &FigApp, ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut 
     let (hr, _) = ui.allocate_exact_size(vec2(W, 24.0), Sense::hover());
     // Its buttons from the row's end: the right, or the left when mirrored.
     let rtl = widgets::rtl(ui);
-    let mut x = hr.max.x - 24.0;
+    let mut end = hr.max.x;
     let mut slot_rect = || {
-        let r = widgets::flip_rect(rtl, hr, Rect::from_min_size(pos2(x, hr.min.y), vec2(24.0, 24.0)));
-        x -= 26.0;
+        let r = widgets::flip_rect(rtl, hr, Rect::from_min_size(pos2(end - 24.0, hr.min.y), vec2(24.0, 24.0)));
+        end -= 26.0;
         r
     };
     let create_tip = if slot == StyleSlot::Text { tr("Create style from the selected text") } else { tr("Create style") };
@@ -814,8 +814,16 @@ fn listing(app: &FigApp, ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut 
             out.act = Some(Act::ToggleView);
         }
     }
-    ui.add_space(4.0);
-    let r = ui.add(egui::TextEdit::singleline(&mut p.query).hint_text(tr("Search")).font(regular(11.0)).desired_width(W));
+    let search_label = if slot.paints() { tr("Search color styles and variables") } else { tr("Search") };
+    let search = egui::TextEdit::singleline(&mut p.query).hint_text(tr("Search")).font(regular(11.0)).desired_width(W);
+    let r = if slot.paints() {
+        let rect = widgets::flip_rect(rtl, hr, Rect::from_min_max(hr.min, pos2(end - 4.0, hr.max.y)));
+        ui.place(rect, search.desired_width(rect.width()))
+    } else {
+        ui.add_space(4.0);
+        ui.add(search)
+    };
+    crate::a11y::text(&r, search_label, &p.query);
     crate::widgets::select_all_on_focus(ui, &r, &p.query);
     if !r.has_focus() && !crate::a11y::field_focused(ui.ctx()) {
         r.request_focus();
@@ -879,7 +887,7 @@ fn listing(app: &FigApp, ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut 
     }
     area.show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        if sources.iter().all(|(_, l)| l.is_empty()) {
+        if colors.is_empty() && sources.iter().all(|(_, l)| l.is_empty()) {
             let any = library::local_styles(doc).any(|s| slot.holds(&s.kind));
             let hint = match (any, slot) {
                 (true, _) => tr("No matching styles"),
@@ -896,7 +904,7 @@ fn listing(app: &FigApp, ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut 
                 caption(ui, &l.manifest.name);
             } else if list.is_empty() {
                 continue;
-            } else if sources.len() > 1 {
+            } else if !colors.is_empty() || sources.len() > 1 {
                 caption(ui, tr("This file"));
             }
             let lib_id = lib.map(|l| l.manifest.id.clone());

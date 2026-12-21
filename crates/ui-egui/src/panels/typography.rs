@@ -1,9 +1,9 @@
 //! Typography section of the Design panel: font family (searchable, previewed, recent first),
 //! style, size (with common sizes), line height, letter spacing, paragraph spacing, resizing,
 //! alignment, and the Type settings popover (decoration, case, lists, indent, truncation, OpenType
-//! features and variable font axes). While text is being edited with a range selected, character
-//! edits apply to the range (`text.style`, `text.setVariations`); otherwise they apply to whole
-//! layers. Differing values show "Mixed".
+//! features and variable font axes). Character edits apply to the selected characters or, at a
+//! caret in mixed text, to its style run. Other character edits apply to whole layers. Differing
+//! values show "Mixed".
 
 use std::sync::Arc;
 
@@ -122,6 +122,7 @@ pub(crate) fn target_styles(doc: &Document, ids: &[NodeId], range: Option<(NodeI
     for id in ids {
         let Some(t) = doc.node(*id).and_then(|n| n.kind.text()) else { continue };
         match range {
+            Some((rid, a, b)) if rid == *id && a == b => push(t.style_at(a.saturating_sub(1))),
             Some((rid, a, b)) if rid == *id && a < b => {
                 for (s, e, st) in t.spans() {
                     if s < b && e > a {
@@ -139,13 +140,45 @@ pub(crate) fn target_styles(doc: &Document, ids: &[NodeId], range: Option<(NodeI
     out
 }
 
+#[derive(Clone, Copy)]
+struct CaretRange {
+    caret: (u64, usize),
+    pass: u64,
+    drag: Option<Id>,
+    bounds: (NodeId, usize, usize),
+}
+
+/// Resolve a caret once for the inspector pass. During a drag the run can merge with
+/// its neighbour, so keep its original bounds through the release frame.
+pub(crate) fn formatting_range(app: &FigApp, ui: &Ui) -> Option<(NodeId, usize, usize)> {
+    use figcraft_engine::textedit;
+    let selected @ (_, a, b) = textedit::selected_range(&app.session)?;
+    if a != b {
+        return Some(selected);
+    }
+    let ctx = ui.ctx();
+    let key = Id::unique(("caret_formatting_range", ctx.viewport_id()));
+    let caret = (app.session.ds().ok()?.text_edit.as_ref()?.editing_session, a);
+    let pass = ctx.cumulative_pass_nr();
+    let drag = ctx.dragged_id().or_else(|| ctx.drag_stopped_id());
+    if let Some(held) = ctx.data(|d| d.get_temp::<CaretRange>(key))
+        && caret == held.caret
+        && (pass == held.pass || (drag.is_some() && drag == held.drag && ctx.drag_started_id().is_none()))
+    {
+        return Some(held.bounds);
+    }
+    let bounds = textedit::styling_range(&app.session)?;
+    ctx.data_mut(|d| d.insert_temp(key, CaretRange { caret, pass, drag, bounds }));
+    Some(bounds)
+}
+
 pub fn typography(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     let ids: Vec<NodeId> = sel.iter().copied().filter(|i| matches!(doc.node(*i).map(|n| &n.kind), Some(NodeKind::Text(_)))).collect();
     if ids.is_empty() {
         return;
     }
     // While editing a range, character edits apply to it.
-    let range = figcraft_engine::textedit::selected_range(&app.session);
+    let range = formatting_range(app, ui);
     let editing = range.is_some();
     let styles = target_styles(doc, &ids, range);
     let apply_style = |app: &mut FigApp, key: &str, v: Value| commit_text(app, &ids, range, json!({ key: v }));
@@ -161,7 +194,7 @@ pub fn typography(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId])
     crate::variable_ui::bound_row(app, ui, &ids, "characters", VariableType::String, Lead::Icon(Icon::Text, tr("Text")), f32::INFINITY);
     // A text style: its chip stands for the font rows (they show again when the chars differ).
     crate::style_picker::chip(app, ui, doc, &ids, crate::style_picker::StyleSlot::Text);
-    if !matches!(crate::style_picker::text_link(app, doc, &ids), Some(Some(_))) {
+    if editing || styles.len() > 1 || !matches!(crate::style_picker::text_link(app, doc, &ids), Some(Some(_))) {
         font_rows(app, ui, &ids, &styles, editing, &apply_style);
     }
     paragraph_rows(app, ui, doc, &ids, &styles, &apply_style);
@@ -352,6 +385,32 @@ mod variable_tests {
             .find(|(t, _)| t == s)
             .map(|(_, p)| *p)
             .unwrap_or_else(|| panic!("no text {s:?} in {:?}", texts.iter().map(|t| &t.0).collect::<Vec<_>>()))
+    }
+
+    #[test]
+    fn mixed_heading_shows_shared_leading_and_the_carets_named_style_and_size() {
+        let mut p = Panel::new();
+        for (name, size, start, end) in [("Heading large", 64, 0, 2), ("Heading small", 32, 2, 5)] {
+            p.app.session.execute("style.create", &json!({"type":"text","name":name,"value":{"fontSize":size,"lineHeight":"150%"}})).unwrap();
+            p.app.session.execute("style.apply", &json!({"ids":[p.text],"style":name,"start":start,"end":end})).unwrap();
+        }
+        let mixed = p.frame(vec![]);
+        assert!(shows(&mixed, "Mixed") && shows(&mixed, "150%"), "{mixed:?}");
+        figcraft_engine::textedit::begin(&mut p.app.session, p.text, Some(1), false).unwrap();
+        for (caret, name, size) in [(1, "Heading large", "64"), (4, "Heading small", "32")] {
+            figcraft_engine::textedit::set_caret(&mut p.app.session, caret, false).unwrap();
+            let shown = p.frame(vec![]);
+            for value in [name, size, "150%"] {
+                assert!(shows(&shown, value), "{shown:?}");
+            }
+        }
+        let t = p.app.session.doc().unwrap().node(p.text).unwrap().kind.text().unwrap();
+        let laid = figcraft_text::layout(t, None, None);
+        if !laid.glyphs.is_empty() {
+            assert_eq!(laid.lines.len(), 1);
+            assert!(laid.glyphs.iter().any(|g| g.size == 64.0) && laid.glyphs.iter().any(|g| g.size == 32.0));
+            assert!(laid.glyphs.iter().all(|g| (g.y - laid.lines[0].baseline).abs() < 1e-6));
+        }
     }
 
     fn shows(texts: &[(String, Pos2)], s: &str) -> bool {

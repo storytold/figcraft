@@ -964,3 +964,66 @@ fn a_cached_team_library_gives_its_guidelines_when_confined() {
     assert_eq!(entry["documents"], json!([{"name": "Voice", "markdown": "Short sentences."}]), "{l}");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// `library.place` given the content that was looked at (`snapshot`) or its `version` places
+/// nothing once other content was published, even under the same version number (publish, undo,
+/// edit, publish again), nor with a malformed check; it places from the content it was given.
+#[test]
+fn place_refuses_content_it_was_not_given() {
+    let d = dir("place-snapshot");
+    let lib_path = path_str(&d.join("kit.figcraft"));
+    let mut lib = Session::new();
+    let k = kit(&mut lib);
+    let lid = publish_to(&mut lib, &lib_path);
+    ex(&mut lib, "node.set", json!({"id": k.card.0, "props": {"name": "Panel"}}));
+    let v2 = ex(&mut lib, "library.publish", json!({}))["version"].clone();
+    ex(&mut lib, "file.save", json!({}));
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": lib_path}));
+    let seen = crate::cmd::library::snapshot_tag(&s.load_library(&lib_path).unwrap().doc);
+    lib.undo().unwrap();
+    ex(&mut lib, "node.set", json!({"id": k.card.0, "props": {"name": "Tile"}}));
+    assert_eq!(ex(&mut lib, "library.publish", json!({}))["version"], v2, "the same version number again");
+    ex(&mut lib, "file.save", json!({}));
+    let count = |s: &Session| s.doc().unwrap().nodes().count();
+    let before = count(&s);
+    for check in [
+        json!({"snapshot": seen}),
+        json!({"version": 1}),
+        json!({"version": "2"}),
+        json!({"version": -1}),
+        json!({"version": null}),
+        json!({"snapshot": 7}),
+        json!({"snapshot": null}),
+    ] {
+        let mut p = json!({"library": lid, "component": k.button.0});
+        p.as_object_mut().unwrap().extend(check.as_object().unwrap().clone());
+        assert!(s.execute("library.place", &p).is_err(), "{p}");
+        assert_eq!(count(&s), before, "{p} placed nothing");
+    }
+    let now = crate::cmd::library::snapshot_tag(&s.load_library(&lib_path).unwrap().doc);
+    ex(&mut s, "library.place", json!({"library": lid, "component": k.button.0, "snapshot": now, "version": v2}));
+    let placed = count(&s);
+    assert!(placed > before);
+    ex(&mut s, "library.place", json!({"library": lid, "component": k.button.0}));
+    assert!(count(&s) > placed, "without a check it places as before");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A library snapshot's tag covers its images' bytes, which its JSON leaves out: the same document
+/// without an image it references, or with other bytes of the same size under the image's key, is
+/// other content.
+#[test]
+fn a_snapshot_tag_changes_with_an_images_bytes() {
+    let image = |bytes: Vec<u8>| figcraft_doc::ImageData::new(Arc::new(bytes), 1, 1);
+    let mut with = Document::new("Kit");
+    with.images.insert("a1b2".into(), image(vec![1, 2, 3]));
+    let tag = crate::cmd::library::snapshot_tag;
+    assert_eq!(tag(&with), tag(&with.clone()), "the same content, the same tag");
+    let mut without = with.clone();
+    without.images.clear();
+    assert_ne!(tag(&with), tag(&without), "a missing image");
+    let mut swapped = with.clone();
+    swapped.images.insert("a1b2".into(), image(vec![3, 2, 1]));
+    assert_ne!(tag(&with), tag(&swapped), "other bytes under the same key, size and length");
+}

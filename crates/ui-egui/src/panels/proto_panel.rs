@@ -20,39 +20,287 @@ use crate::right::{menu_item, menu_popup, row};
 use crate::theme::{Tokens, regular, semibold};
 use crate::widgets::{self, FIELD_H, FieldEdit, Lead, PAD};
 
-/// The interaction whose editor popover is open: (layer, index).
-fn editor_id() -> Id {
-    Id::unique("proto_editor")
+/// The interaction whose editor popover is open in the current window: (layer, index). Each
+/// window has its own, so one window's Prototype panel doesn't close another's editor.
+fn editor_id(viewport: egui::ViewportId) -> Id {
+    Id::unique("proto_editor").with(viewport)
 }
 
+/// Opening (or closing) the editor also ends a selection of several connections.
 pub fn open_editor(ctx: &egui::Context, target: Option<(NodeId, usize)>) {
+    open_editor_in(ctx, ctx.viewport_id(), target);
+}
+
+/// A control request can address a hidden window from outside its frame.
+pub(crate) fn open_editor_in(ctx: &egui::Context, viewport: egui::ViewportId, target: Option<(NodeId, usize)>) {
+    let id = editor_id(viewport);
+    ctx.data_mut(|d| d.remove::<Picked>(picked_id(viewport)));
     ctx.data_mut(|d| match target {
         Some(t) => {
-            d.insert_temp(editor_id(), t);
+            d.insert_temp(id, t);
         }
         None => {
-            d.remove::<(NodeId, usize)>(editor_id());
+            d.remove::<(NodeId, usize)>(id);
         }
     });
 }
 
 pub fn editor(ctx: &egui::Context) -> Option<(NodeId, usize)> {
-    ctx.data(|d| d.get_temp(editor_id()))
+    editor_in(ctx, ctx.viewport_id())
 }
 
-/// Delete the selected interaction (when one is active in the Prototype tab).
-/// Returns true if an interaction was deleted.
+fn editor_in(ctx: &egui::Context, viewport: egui::ViewportId) -> Option<(NodeId, usize)> {
+    let id = editor_id(viewport);
+    ctx.data(|d| d.get_temp(id))
+}
+
+/// The undo label of an overlay background's opacity scrub.
+const OVBG_SCRUB: &str = "Overlay background";
+
+/// The overlay background opacity scrub in progress.
+#[derive(Clone)]
+struct OvbgScrub {
+    /// The file it edits (its uid).
+    document: u64,
+    slot: Slot,
+    /// The window it is dragged in: only that window's frames can tell its row went away.
+    viewport: egui::ViewportId,
+    /// That window's pass its row was last drawn in.
+    pass: u64,
+    /// Its layers and its file after its last write. None once another action took its slot: the
+    /// drag ended there, and the rest of the gesture is ignored.
+    last: Option<ScrubWrite>,
+}
+
+/// The layers and the file as an opacity scrub's last write left them.
+type ScrubWrite = (crate::colorpicker::OverlayOwner, std::sync::Arc<Document>);
+
+/// The undo label of edits made elsewhere during an opacity scrub, split off it.
+const JOINED: &str = "Edit";
+
+fn ovbg_scrub_id() -> Id {
+    Id::unique("proto_ovbg_scrub")
+}
+
+/// The scrub of `slot` in `document` held in this window.
+fn held_scrub(ctx: &egui::Context, document: u64, slot: &Slot) -> Option<OvbgScrub> {
+    ctx.data(|d| d.get_temp::<OvbgScrub>(ovbg_scrub_id())).filter(|s| s.document == document && s.slot == *slot && s.viewport == ctx.viewport_id())
+}
+
+/// Note the scrub of `slot` in `document` as going on, its row drawn this pass, with what its last
+/// write left (`last`).
+fn note_scrub(ctx: &egui::Context, document: u64, slot: &Slot, last: Option<ScrubWrite>) {
+    let now = OvbgScrub { document, slot: slot.clone(), viewport: ctx.viewport_id(), pass: ctx.cumulative_pass_nr(), last };
+    ctx.data_mut(|d| d.insert_temp(ovbg_scrub_id(), now));
+}
+
+/// What the scrub at `slot` just wrote.
+fn scrub_write(app: &FigApp, slot: &Slot) -> Option<ScrubWrite> {
+    Some((crate::colorpicker::OverlayOwner::for_slot(app, slot)?, app.session.ds().ok()?.doc.clone()))
+}
+
+/// Commit the open opacity scrub as its last write left the file (`after`), then what edits made
+/// elsewhere joined its gesture since (another action moved into its slot) as a step of their own.
+fn split_scrub(app: &mut FigApp, after: std::sync::Arc<Document>) {
+    let Ok(ds) = app.session.ds_mut() else { return };
+    if ds.interaction.as_ref().is_none_or(|it| it.label != OVBG_SCRUB) {
+        return;
+    }
+    let joined = std::mem::replace(&mut ds.doc, after);
+    let _ = app.session.commit_interaction();
+    // Should the second step not open, the file still keeps the joined edits.
+    let _ = app.session.begin_interaction(JOINED);
+    if let Ok(ds) = app.session.ds_mut() {
+        ds.doc = joined;
+    }
+    let _ = app.session.commit_interaction();
+}
+
+/// Finish an overlay background opacity scrub whose row went away before the drag ended: its
+/// interaction editor closed or moved to another interaction, another file came to the front, or
+/// the row wasn't drawn (the layer deselected, the interface hidden). It is committed as its own
+/// undo step in the file it was made in, before any other edit or undo can join or drop it. Called
+/// in the scrub's own window (other windows' frames say nothing of its row): as a frame starts,
+/// where the row was drawn last frame if it still shows; and before the shortcuts and when Escape
+/// closes the editor (`drawn_this_frame`), after the panels drew it this frame if it still shows.
+pub(crate) fn finish_lost_scrub(app: &mut FigApp, ctx: &egui::Context, drawn_this_frame: bool) {
+    let Some(scrub) = ctx.data(|d| d.get_temp::<OvbgScrub>(ovbg_scrub_id())) else { return };
+    if scrub.viewport != crate::windows::viewport(app.windows.current) {
+        return;
+    }
+    let now = ctx.cumulative_pass_nr();
+    // A shortcut addressed to this window from outside its frame can close its editor,
+    // but the other viewport's pass number says nothing about this row.
+    let drawn = ctx.viewport_id() != scrub.viewport || if drawn_this_frame { scrub.pass >= now } else { scrub.pass + 1 >= now };
+    let shown =
+        drawn && app.session.ds().is_ok_and(|d| d.uid == scrub.document) && editor_in(ctx, scrub.viewport) == Some((scrub.slot.node, scrub.slot.k));
+    if shown {
+        return;
+    }
+    let document = scrub.document;
+    ctx.data_mut(|d| d.remove::<OvbgScrub>(ovbg_scrub_id()));
+    let Some(index) = app.session.docs.iter().position(|d| d.uid == document) else { return };
+    if app.session.docs[index].interaction.as_ref().is_none_or(|it| it.label != OVBG_SCRUB) {
+        return;
+    }
+    let active = app.session.active;
+    app.session.active = index;
+    // Edits made elsewhere since its last write (a reorder that took its row away) are a step of
+    // their own.
+    match scrub.last {
+        Some((_, after)) => split_scrub(app, after),
+        None => {
+            let _ = app.session.commit_interaction();
+        }
+    }
+    app.session.active = active;
+}
+
+/// Connections (layer, interaction index) selected on the canvas.
+fn picked_id(viewport: egui::ViewportId) -> Id {
+    Id::unique("proto_picked").with(viewport)
+}
+
+#[derive(Clone)]
+struct Picked {
+    document: u64,
+    wires: Vec<(NodeId, usize)>,
+    // The exact interaction lists at selection and after each shared destination edit. History
+    // owns the older documents while undo can reach them.
+    current: std::sync::Arc<Document>,
+    previous: Vec<std::sync::Weak<Document>>,
+}
+
+pub fn pick(app: &mut FigApp, ctx: &egui::Context, wires: Vec<(NodeId, usize)>) {
+    let mut ids = Vec::new();
+    for (n, _) in &wires {
+        if !ids.contains(n) {
+            ids.push(*n);
+        }
+    }
+    app.session.set_selection(ids);
+    open_editor(ctx, wires.first().copied().filter(|_| wires.len() == 1));
+    if !wires.is_empty()
+        && let Ok(ds) = app.session.ds()
+    {
+        let picked = Picked { document: ds.uid, wires, current: ds.doc.clone(), previous: vec![] };
+        let id = picked_id(ctx.viewport_id());
+        ctx.data_mut(|d| d.insert_temp(id, picked));
+    }
+}
+
+pub fn picked(ctx: &egui::Context, viewport: egui::ViewportId, ds: &figcraft_engine::DocState) -> Vec<(NodeId, usize)> {
+    let id = picked_id(viewport);
+    let Some(p) = ctx.data(|d| d.get_temp::<Picked>(id)) else { return Vec::new() };
+    let same_layers = ds.selection.iter().all(|s| p.wires.iter().any(|(n, _)| n == s)) && p.wires.iter().all(|(n, _)| ds.selection.contains(n));
+    let matches = |doc: &std::sync::Arc<Document>| {
+        std::sync::Arc::ptr_eq(doc, &ds.doc)
+            || ds.selection.iter().all(|n| doc.node(*n).zip(ds.doc.node(*n)).is_some_and(|(a, b)| a.interactions == b.interactions))
+    };
+    if p.document == ds.uid && same_layers && (matches(&p.current) || p.previous.iter().filter_map(|v| v.upgrade()).any(|doc| matches(&doc))) {
+        return p.wires;
+    }
+    ctx.data_mut(|d| d.remove::<Picked>(id));
+    Vec::new()
+}
+
+/// The path (as `proto.action.set` takes it) of the action a connection on the canvas draws: the
+/// first with a destination, in [`proto::walk`]'s order.
+fn dest_path(actions: &[Action], depth: usize) -> Option<Vec<usize>> {
+    for (i, a) in actions.iter().enumerate() {
+        if a.dest().is_some() {
+            return Some(vec![i]);
+        }
+        if let Action::Conditional { blocks } = a
+            && depth < proto::MAX_ACTION_DEPTH
+        {
+            for (b, block) in blocks.iter().enumerate() {
+                if let Some(rest) = dest_path(&block.actions, depth + 1) {
+                    return Some([i, b].into_iter().chain(rest).collect());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The action a connection on the canvas draws, and its path, when it leads to a frame (navigate,
+/// open or swap overlay: any frame can take its place).
+fn frame_action(doc: &Document, (n, k): (NodeId, usize)) -> Option<(Vec<usize>, &Action)> {
+    let actions = &doc.node(n)?.interactions.get(k)?.actions;
+    let path = dest_path(actions, 0)?;
+    let a = figcraft_engine::cmd::proto_actions::action_at(actions, &path)?;
+    matches!(a, Action::Navigate { .. } | Action::OpenOverlay { .. } | Action::SwapOverlay { .. }).then_some((path, a))
+}
+
+/// A connection's action pointed at frame `dest`, with its path.
+fn retargeted(doc: &Document, c: (NodeId, usize), dest: NodeId) -> Option<(Vec<usize>, Action)> {
+    let (path, a) = frame_action(doc, c)?;
+    let mut a = a.clone();
+    match &mut a {
+        Action::Navigate { dest: d, .. } | Action::OpenOverlay { dest: d, .. } | Action::SwapOverlay { dest: d } => *d = dest,
+        _ => return None,
+    }
+    Some((path, a))
+}
+
+/// Point every connection in `picked` at `dest`, in one undo step.
+fn retarget(app: &mut FigApp, ctx: &egui::Context, doc: &std::sync::Arc<Document>, picked: &[(NodeId, usize)], dest: NodeId) {
+    let steps: Vec<Value> = picked
+        .iter()
+        .filter_map(|&(n, k)| {
+            let (path, action) = retargeted(doc, (n, k), dest)?;
+            Some(json!({"command": "proto.action.set", "params": {"ids": [n], "index": k, "path": path, "action": action}}))
+        })
+        .collect();
+    if app.run("command.batch", json!({"label": "Change destination", "commands": steps})).is_some()
+        && let Ok(ds) = app.session.ds()
+    {
+        let id = picked_id(ctx.viewport_id());
+        ctx.data_mut(|d| {
+            if let Some(mut p) = d.get_temp::<Picked>(id) {
+                p.previous.retain(|v| v.strong_count() > 0);
+                p.previous.push(std::sync::Arc::downgrade(doc));
+                p.current = ds.doc.clone();
+                d.insert_temp(id, p);
+            }
+        });
+    }
+}
+
+/// Delete the selected interaction (when one is active in the Prototype tab), or the connections
+/// selected together. Returns true if an interaction was deleted.
 pub fn delete_selected_interaction(app: &mut FigApp, ctx: &egui::Context) -> bool {
     if app.ui.right_tab != crate::RightTab::Prototype {
         return false;
     }
-    let Some((node, index)) = editor(ctx) else { return false };
+    let viewport = crate::windows::viewport(app.windows.current);
     let Ok(ds) = app.session.ds() else { return false };
-    if ds.doc.node(node).and_then(|n| n.interactions.get(index)).is_none() {
-        open_editor(ctx, None);
+    let mut wires = picked(ctx, viewport, ds);
+    let single = editor_in(ctx, viewport);
+    if wires.is_empty() && single.is_none() {
         return false;
     }
-    open_editor(ctx, None);
+    open_editor_in(ctx, viewport, None);
+    // A scrub held in the editor is its own undo step, before the delete; so is a drag in the
+    // picker of an overlay background, which closes with the editor.
+    finish_lost_scrub(app, ctx, true);
+    let uid = app.session.ds().map_or(0, |d| d.uid);
+    if matches!(&app.ui.picker, Some(crate::colorpicker::PickerTarget::OverlayBackground { document, .. }) if *document == uid) {
+        crate::colorpicker::close(app);
+    }
+    if wires.len() > 1 {
+        app.ui.pages_focus = None;
+        wires.sort_by_key(|c| std::cmp::Reverse(c.1));
+        let steps: Vec<Value> =
+            wires.iter().map(|(n, k)| json!({"command": "proto.interaction.remove", "params": {"ids": [n], "index": k}})).collect();
+        app.run("command.batch", json!({"label": "Remove interactions", "commands": steps}));
+        return true;
+    }
+    let Some((node, index)) = single else { return false };
+    if app.session.doc().ok().and_then(|d| d.node(node)).and_then(|n| n.interactions.get(index)).is_none() {
+        return false;
+    }
     // Delete went to the interaction, so a later one doesn't go to the Pages list.
     app.ui.pages_focus = None;
     let ids = targets_for(app, node);
@@ -62,11 +310,15 @@ pub fn delete_selected_interaction(app: &mut FigApp, ctx: &egui::Context) -> boo
 
 /// Close the interaction editor if open. Returns true if it was open.
 pub fn close_editor(ctx: &egui::Context) -> bool {
+    close_editor_in(ctx, ctx.viewport_id())
+}
+
+pub(crate) fn close_editor_in(ctx: &egui::Context, viewport: egui::ViewportId) -> bool {
     if capturing(ctx) || crate::variable_ui::picker_open(ctx) {
         return false;
     }
-    if editor(ctx).is_some() {
-        open_editor(ctx, None);
+    if editor_in(ctx, viewport).is_some() || ctx.data(|d| d.get_temp::<Picked>(picked_id(viewport)).is_some()) {
+        open_editor_in(ctx, viewport, None);
         true
     } else {
         false
@@ -328,6 +580,11 @@ pub fn prototype(app: &mut FigApp, ui: &mut Ui) {
         settings(app, ui, &doc, page);
         return;
     }
+    let picked = picked(ui.ctx(), ui.ctx().viewport_id(), ds);
+    if picked.len() > 1 {
+        picked_connections(app, ui, &doc, page, &picked);
+        return;
+    }
     let first = sel.first().copied().unwrap_or(NodeId(0));
     let Some(node) = doc.node(first).cloned() else { return };
     if let Some((n, _)) = editor(ui.ctx())
@@ -373,6 +630,28 @@ fn mixed_interactions(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeI
             app.run("proto.interaction.clear", json!({"ids": sel}));
         }
     });
+}
+
+/// Several connections selected on the canvas: one destination for them all (one undo step).
+fn picked_connections(app: &mut FigApp, ui: &mut Ui, doc: &std::sync::Arc<Document>, page: NodeId, picked: &[(NodeId, usize)]) {
+    let t = Tokens::get(ui.ctx());
+    widgets::section_header(ui, tr("Interactions"), &[], false);
+    row(ui, 32.0, |ui| {
+        widgets::label(ui, &trf("Selected connections: {n}", &[("n", &picked.len())]), t.text_secondary);
+    });
+    let Some(actions) = picked.iter().map(|c| frame_action(doc, *c).map(|(_, a)| a)).collect::<Option<Vec<_>>>() else {
+        row(ui, 32.0, |ui| {
+            widgets::label(ui, tr("Only connections to frames can share a destination"), t.text_secondary);
+        });
+        return;
+    };
+    let cur = actions.first().and_then(|a| a.dest()).filter(|c| actions.iter().all(|a| a.dest() == Some(*c)));
+    // Sections take a Navigate to only.
+    let options = if actions.iter().all(|a| matches!(a, Action::Navigate { .. })) { nav_targets(doc, page) } else { frames_for(doc, page) };
+    let text = cur.map(|d| name_of(doc, d)).unwrap_or_else(|| tr("Mixed").into());
+    if let Some(d) = dest_menu(ui, doc, &options, cur, &text, tr("Destination")) {
+        retarget(app, ui.ctx(), doc, picked, d);
+    }
 }
 
 fn flows_of(doc: &Document, page: NodeId) -> Vec<proto::Flow> {
@@ -431,8 +710,9 @@ fn flows_overview(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeId) {
     }
     for f in &flows {
         flow_row(app, ui, f);
-        // Its description under it (in full on hover).
-        let d = f.description.trim();
+        // Its description under it (a formatted one on one line, without its marks; in full on hover).
+        let d = crate::present::flow_description_plain(f, " ");
+        let d = d.as_str();
         if !d.is_empty() {
             let w = ui.available_width();
             let (r, resp) = ui.allocate_exact_size(vec2(w, 18.0), Sense::hover());
@@ -593,13 +873,19 @@ fn flow_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeId, fra
     }
     if let Some(f) = mine {
         flow_row(app, ui, &f);
+        // Several lines, for step-by-step instructions. Editing keeps the description's mode: a
+        // plain one (from an older file) stays as written until the author turns formatting on.
+        if let Some(d) = widgets::multiline_field(ui, Id::unique(("flow_desc", frame)), &f.description, tr("Add a description"), 2) {
+            app.run("proto.flow.rename", json!({"start": frame, "description": d}));
+        }
         row(ui, 32.0, |ui| {
-            if let Some(d) = widgets::text_field(ui, Id::unique(("flow_desc", frame)), &f.description, ui.available_width(), tr("Add a description"))
-                && d != f.description
-            {
-                app.run("proto.flow.rename", json!({"start": frame, "description": d}));
+            if widgets::checkbox(ui, f.formatted, tr("Format description")) {
+                app.run("proto.flow.rename", json!({"start": frame, "formatted": !f.formatted}));
             }
         });
+        if f.formatted {
+            widgets::note(ui, tr("Use **bold**, *italics*, 1. numbered lists and [links](https://…)"), Tokens::get(ui.ctx()).text_secondary);
+        }
     }
 }
 
@@ -690,7 +976,7 @@ fn editor_popover(app: &mut FigApp, ctx: &egui::Context, popover: InteractionPop
     let x = crate::popover::beside_panel(panel, width, 8.0, app.ui.mirrored);
     let pos = pos2(x, y.min(screen.max.y - 420.0).max(screen.min.y + 48.0));
     let mut close = false;
-    egui::Area::new(Id::unique("proto_editor_area")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
+    let area = egui::Area::new(Id::unique("proto_editor_area")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
         egui::Frame::new()
             .fill(t.panel)
             .stroke(Stroke::new(1.0, t.border))
@@ -731,6 +1017,8 @@ fn editor_popover(app: &mut FigApp, ctx: &egui::Context, popover: InteractionPop
     });
     if close {
         open_editor(ctx, None);
+    } else {
+        app.ui.proto_editor_rect = Some(area.response.rect);
     }
 }
 
@@ -929,23 +1217,32 @@ where
     Make: Fn(NodeId) -> Action,
 {
     let DestinationPicker { doc, options, current: cur, label, make, slot } = picker;
+    let text = cur.map(|d| name_of(doc, d)).unwrap_or_else(|| tr("None").into());
+    if let Some(d) = dest_menu(ui, doc, options, cur, &text, label) {
+        set_action(app, slot, make(d));
+    }
+}
+
+/// A menu of destinations under `label`, showing `text`: the one picked from `options`.
+fn dest_menu(ui: &mut Ui, doc: &Document, options: &[NodeId], cur: Option<NodeId>, text: &str, label: &str) -> Option<NodeId> {
+    let mut picked = None;
     widgets::sublabels(ui, label, None);
     row(ui, 32.0, |ui| {
-        let text = cur.map(|d| name_of(doc, d)).unwrap_or_else(|| tr("None").into());
-        let resp = widgets::dropdown(ui, &text, ui.available_width(), Some(Icon::Frame));
+        let resp = widgets::dropdown(ui, text, ui.available_width(), Some(Icon::Frame));
         menu_popup(&resp).show(|ui| {
             egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                 for d in options {
                     let n = name_of(doc, *d);
                     let mark = if Some(*d) == cur { format!("✓ {n}") } else { n };
                     if menu_item(ui, &mark, "") {
-                        set_action(app, slot, make(*d));
+                        picked = Some(*d);
                         ui.close();
                     }
                 }
             });
         });
     });
+    picked
 }
 
 /// The settings of the action at `slot` (set variable and conditional actions have their own
@@ -1116,23 +1413,71 @@ pub(crate) fn action_fields(app: &mut FigApp, ui: &mut Ui, doc: &Document, page:
             });
             if let Some(bg) = background {
                 row(ui, 32.0, |ui| {
-                    widgets::swatch(ui, &Paint::solid(bg), 16.0);
+                    let sw = widgets::swatch(ui, &Paint::solid(bg), 16.0);
+                    let document = app.session.ds().map_or(0, |d| d.uid);
+                    if let Some(owner) = crate::colorpicker::OverlayOwner::for_slot(app, slot) {
+                        let target = crate::colorpicker::PickerTarget::OverlayBackground { slot: slot.clone(), document, owner };
+                        app.picker_control(target, &sw);
+                    }
                     if let Some(h) = widgets::text_field(ui, slot.id("proto_ovbg"), &bg.to_hex(), 96.0, "")
                         && let Some(c) = figcraft_color::Color::from_hex_or_name(&h)
                     {
                         set_action(app, slot, Action::OpenOverlay { dest, position, close_on_outside, background: Some(c), offset, anchor });
                     }
                     let alpha = (bg.a * 100.0).round();
-                    if let Some(FieldEdit::Set(v) | FieldEdit::Scrub(v, true)) =
-                        widgets::number_field(ui, slot.id("proto_ovbg_a"), Lead::None, Some(f64::from(alpha)), "%", 64.0, 1.0)
-                        && v.is_finite()
-                    {
+                    // The file's own field: a drag held across a tab switch doesn't reach another
+                    // file's field for the same layer and action.
+                    let field = slot.id("proto_ovbg_a").with(document);
+                    let edit = widgets::number_field(ui, field, Lead::None, Some(f64::from(alpha)), "%", 64.0, 1.0);
+                    let (v, scrub) = match edit {
+                        Some(FieldEdit::Set(v)) => (v, None),
+                        Some(FieldEdit::Scrub(v, done)) => (v, Some(done)),
+                        None => {
+                            // The pointer may rest without an edit while the drag goes on.
+                            if let Some(held) = held_scrub(ui.ctx(), document, slot) {
+                                note_scrub(ui.ctx(), document, slot, held.last);
+                            }
+                            return;
+                        }
+                    };
+                    if let Some(done) = scrub {
+                        // Another action took the slot during the drag (a reorder or a replacement
+                        // made elsewhere): the drag ends there, as its own undo step before that
+                        // edit, and the rest of it leaves the newcomer alone.
+                        if let Some(held) = held_scrub(ui.ctx(), document, slot)
+                            && held
+                                .last
+                                .as_ref()
+                                .is_none_or(|(owner, _)| Some(owner) != crate::colorpicker::OverlayOwner::for_slot(app, slot).as_ref())
+                        {
+                            if let Some((_, after)) = held.last {
+                                split_scrub(app, after);
+                            }
+                            if done {
+                                ui.ctx().data_mut(|d| d.remove::<OvbgScrub>(ovbg_scrub_id()));
+                            } else {
+                                note_scrub(ui.ctx(), document, slot, None);
+                            }
+                            return;
+                        }
+                        // A scrub shows on the overlay's backdrop as it moves and undoes as one step.
+                        let _ = app.session.begin_interaction(OVBG_SCRUB);
+                    }
+                    if v.is_finite() {
                         let a = v.clamp(0.0, 100.0) as f32 / 100.0;
                         set_action(
                             app,
                             slot,
                             Action::OpenOverlay { dest, position, close_on_outside, background: Some(bg.with_alpha(a)), offset, anchor },
                         );
+                    }
+                    match scrub {
+                        Some(false) => note_scrub(ui.ctx(), document, slot, scrub_write(app, slot)),
+                        Some(true) => {
+                            ui.ctx().data_mut(|d| d.remove::<OvbgScrub>(ovbg_scrub_id()));
+                            let _ = app.session.commit_interaction();
+                        }
+                        None => {}
                     }
                 });
             }

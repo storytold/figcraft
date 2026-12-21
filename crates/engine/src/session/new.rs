@@ -26,6 +26,7 @@ impl Session {
             journal: Vec::new(),
             group_depth: 0,
             exec_depth: 0,
+            in_gesture: false,
             stand_in_change: None,
             closed_in_group: Vec::new(),
             closed_tabs: Vec::new(),
