@@ -543,12 +543,24 @@ fn encode_silence(enc: &mut craft_audio::PacketEncoder, packets: &mut Vec<craft_
 /// VP9's own default, and gives H.264 its own default rate factor.
 pub const DEFAULT_QUALITY: u8 = 80;
 
-/// H.264's constant rate factor for `quality` (1 to 100; outside it, the nearest end): its coarsest
-/// (51) at 1, its default (23) at [`DEFAULT_QUALITY`] and its finest (0) at 100, even steps between.
+/// Keep the default CRF of 23 at quality 80. Above it, spread the remaining steps
+/// up to the finest rate the encoder's level permits for this picture size and frame rate.
 #[cfg(any(test, feature = "mp4-encode"))]
-fn crf(quality: u8) -> f32 {
+fn set_mp4_quality(cfg: &mut craft_video::h264::EncoderConfig, quality: u8) {
+    use craft_video::h264::RateControl;
     let (q, default) = (f32::from(quality.clamp(1, 100)), f32::from(DEFAULT_QUALITY));
-    if q >= default { 23.0 * (100.0 - q) / (100.0 - default) } else { 23.0 + 28.0 * (default - q) / (default - 1.0) }
+    let crf = if q > default {
+        let finest = (0..23)
+            .find(|&crf| {
+                cfg.rate = RateControl::Crf(f32::from(crf));
+                cfg.level_idc().is_ok()
+            })
+            .unwrap_or(23u8);
+        23.0 - (23.0 - f32::from(finest)) * (q - default) / (100.0 - default)
+    } else {
+        23.0 + 28.0 * (default - q) / (default - 1.0)
+    };
+    cfg.rate = RateControl::Crf(crf);
 }
 
 /// A WebM being written: VP9 video of frames drawn as RGBA, at a fixed frame rate, with the
@@ -749,7 +761,7 @@ impl Mp4Encoder {
 
     /// [`new`](Self::new) at `quality` (1 to 100, see [`DEFAULT_QUALITY`]), the video carrying `sound` (encoded as AAC) as its second track.
     pub fn with_sound(width: u32, height: u32, fps: u32, sound: Option<Soundtrack>, quality: u8) -> Result<Mp4Encoder, String> {
-        use craft_video::h264::{Encoder, EncoderConfig, PacketFormat, RateControl};
+        use craft_video::h264::{Encoder, EncoderConfig, PacketFormat};
         if !fits(width, height) {
             return Err(format!("a video is {width} × {height} pixels; it can be up to {MAX_SIDE} pixels a side"));
         }
@@ -760,10 +772,10 @@ impl Mp4Encoder {
         let coded = (even(width), even(height));
         let mut cfg = EncoderConfig::new(coded.0 as u32, coded.1 as u32, fps, 1);
         cfg.format = PacketFormat::LengthPrefixed;
-        cfg.rate = RateControl::Crf(crf(quality));
         // No reordering: samples are written in presentation order, so the last one written is the
         // last shown, the one `finish` cuts to the video's length.
         cfg.bframes = 0;
+        set_mp4_quality(&mut cfg, quality);
         let enc = Encoder::new(cfg).map_err(|e| e.to_string())?;
         let conv = Ycbcr8::new(Matrix::Bt709, Range::Limited);
         Ok(Mp4Encoder { enc, packets: Vec::new(), size: (width as usize, height as usize), coded, fps, frames: 0, conv, sound })
