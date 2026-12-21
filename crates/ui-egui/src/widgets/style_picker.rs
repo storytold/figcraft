@@ -1747,13 +1747,49 @@ fn folder_rename_id() -> Id {
     Id::unique("local_style_folder_rename")
 }
 
+/// The selected rows of the Local styles list of the file `uid` (style ids, which repeat across
+/// files) and the row a Shift+click extends from (temp data).
+fn local_selection_id(uid: u64) -> Id {
+    Id::unique(("local_style_selection", uid))
+}
+
+/// A keyboard click on a Local styles row or its menu (Space or Enter, any modifier held) ends
+/// there: no shortcut takes the chord too (Ctrl+Space starts the selection box on Windows).
+fn take_activation_keys(ui: &Ui) {
+    ui.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Space | egui::Key::Enter, pressed: true, .. })));
+}
+
+/// The modifiers held at the activation of the clicked row `resp`, not after it (a modifier let go
+/// in the same frame still counts): those of the primary release for a pointer click, else of the
+/// Space or Enter press that clicked it from the keyboard.
+fn activation_modifiers(ui: &Ui, resp: &Response) -> egui::Modifiers {
+    let pointer = resp.clicked_by(egui::PointerButton::Primary);
+    ui.input(|i| {
+        i.events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                egui::Event::Key { key: egui::Key::Space | egui::Key::Enter, pressed: true, modifiers, .. } if !pointer => Some(*modifiers),
+                egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, modifiers, .. } if pointer => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or(i.modifiers)
+    })
+}
+
 /// The Design panel's Local styles (shown with nothing selected): this file's styles by type
-/// (text, colour, effect, grid), then by folder. A click edits a style; right-click offers edit,
-/// duplicate and delete; a row dragged by its grip moves (into the folder it lands in, renamed to
-/// match); right-click on a folder renames it (and the styles in it).
+/// (text, colour, effect, grid), then by folder. A click (Space or Enter on the focused row)
+/// selects and edits a style; Shift adds the range from the last row picked and Cmd/Ctrl adds or
+/// removes one row; right-click (Shift+F10) offers edit, duplicate and delete (of every selected
+/// style when the row is one of several selected); a row dragged by its grip moves (into the folder
+/// it lands in, renamed to match); right-click on a folder renames it (and the styles in it).
 pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
     let t = Tokens::get(ui.ctx());
     let renaming: Option<String> = ui.data(|d| d.get_temp(folder_rename_id()));
+    let sel_key = local_selection_id(app.session.ds().map_or(0, |d| d.uid));
+    let (mut selected, mut anchor): (Vec<String>, Option<String>) = ui.data(|d| d.get_temp(sel_key)).unwrap_or_default();
+    let mut order: Vec<String> = Vec::new();
+    let mut clicked: Option<(String, egui::Modifiers)> = None;
     let mut run: Option<(&'static str, Value)> = None;
     let mut edit: Option<(StyleSlot, String)> = None;
     for slot in [StyleSlot::Text, StyleSlot::Fill, StyleSlot::Effect, StyleSlot::Grid] {
@@ -1798,7 +1834,11 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
                 shown.push(s);
                 let w = ui.available_width();
                 let (r, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
-                if resp.hovered() {
+                let is_selected = selected.contains(&s.id);
+                order.push(s.id.clone());
+                if is_selected {
+                    ui.painter().rect_filled(r, CornerRadius::ZERO, t.selected_row);
+                } else if resp.hovered() {
                     ui.painter().rect_filled(r, CornerRadius::ZERO, t.hover);
                 }
                 let x = r.min.x + widgets::PAD + indent;
@@ -1824,10 +1864,17 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
                 crate::bidi::paint_name(ui.painter(), pos2(x + 24.0, r.center().y), leaf(&s.name), regular(11.0), t.text, name_w);
                 let tip = if s.description.is_empty() { s.name.clone() } else { format!("{}\n{}", s.name, s.description) };
                 let resp = resp.tip(tip);
+                crate::a11y::list_item(&resp, leaf(&s.name), is_selected);
                 if resp.clicked() {
-                    edit = Some((slot, s.id.clone()));
+                    let mods = activation_modifiers(ui, &resp);
+                    take_activation_keys(ui);
+                    clicked = Some((s.id.clone(), mods));
+                    if !mods.shift && !mods.command {
+                        edit = Some((slot, s.id.clone()));
+                    }
                 }
-                crate::right::context_popup(&resp).show(|ui| {
+                let many = is_selected && selected.len() > 1;
+                let closed = crate::right::row_menu(&resp, r, |ui| {
                     if crate::right::menu_item(ui, tr("Edit style"), "") {
                         edit = Some((slot, s.id.clone()));
                         ui.close();
@@ -1836,11 +1883,21 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
                         run = Some(("style.duplicate", json!({"style": s.id})));
                         ui.close();
                     }
-                    if crate::right::menu_item(ui, tr("Delete"), "") {
+                    if many {
+                        if crate::right::menu_item(ui, &trn("Delete {n} styles", selected.len(), &[]), "") {
+                            run = Some(("style.delete", json!({"styles": selected})));
+                            ui.close();
+                        }
+                    } else if crate::right::menu_item(ui, tr("Delete"), "") {
                         run = Some(("style.delete", json!({"style": s.id})));
                         ui.close();
                     }
                 });
+                // The row a menu opened from the keyboard takes the keyboard back.
+                if closed {
+                    take_activation_keys(ui);
+                    resp.request_focus();
+                }
                 drag.row(ui, index, r, r, || leaf(&s.name).to_string());
             }
         }
@@ -1848,6 +1905,12 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
             run = Some(("style.move", q));
         }
     }
+    // Styles deleted (or no longer local) leave the selection.
+    selected.retain(|x| order.contains(x));
+    if let Some((id, mods)) = clicked {
+        crate::dialogs::variables_panel::select_in(&mut selected, &mut anchor, &order, &id, mods);
+    }
+    ui.data_mut(|d| d.insert_temp(sel_key, (selected, anchor)));
     if let Some((cmd, q)) = run {
         app.run(cmd, q);
     }

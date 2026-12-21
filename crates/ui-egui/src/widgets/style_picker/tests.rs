@@ -1085,3 +1085,257 @@ fn the_applied_colour_style_is_checked_in_the_list_and_the_grid() {
     assert!(list_on > list_off, "the list checks the applied row: {list_on} marks, {list_off} after detaching");
     assert!(grid_on > grid_off + 1, "the badge carries a check: {grid_on} marks, {grid_off} after detaching");
 }
+
+/// The Local styles rows the screen reader sees: (name, selected, centre, node). Only list options
+/// named as a style of the file count (the Pages list's options are list options too).
+fn local_rows(u: &mut crate::layers_drag_tests::Ui) -> Vec<(String, bool, Pos2, egui::accesskit::NodeId)> {
+    use egui::accesskit::Role;
+    let out = u.frame_output(vec![]);
+    let styles: Vec<String> = u.app.session.doc().unwrap().styles.iter().map(|s| leaf(&s.name).to_string()).collect();
+    let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    nodes
+        .iter()
+        .filter(|(_, n)| n.role() == Role::ListBoxOption && n.label().is_some_and(|l| styles.iter().any(|s| s == l)))
+        .filter_map(|(id, n)| {
+            let b = n.bounds()?;
+            let centre = Pos2::new(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+            Some((n.label()?.to_string(), n.is_selected() == Some(true), centre, *id))
+        })
+        .collect()
+}
+
+fn local_row(u: &mut crate::layers_drag_tests::Ui, name: &str) -> (Pos2, egui::accesskit::NodeId) {
+    let rows = local_rows(u);
+    rows.iter().find(|r| r.0 == name).map(|r| (r.2, r.3)).unwrap_or_else(|| panic!("no Local styles row {name:?} in {rows:?}"))
+}
+
+fn local_selected(u: &mut crate::layers_drag_tests::Ui) -> Vec<String> {
+    let mut names: Vec<String> = local_rows(u).into_iter().filter(|r| r.1).map(|r| r.0).collect();
+    names.sort();
+    names
+}
+
+/// A click on `p` with `m` held.
+fn click_with(u: &mut crate::layers_drag_tests::Ui, p: Pos2, m: egui::Modifiers) {
+    u.frame(vec![egui::Event::PointerMoved(p)]);
+    for pressed in [true, false] {
+        let e = egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: m };
+        u.frame_with(vec![egui::Event::PointerMoved(p), e], m);
+    }
+    u.frame(vec![]);
+}
+
+/// `key` pressed and released with `m` held.
+fn press_with(u: &mut crate::layers_drag_tests::Ui, key: egui::Key, m: egui::Modifiers) {
+    let k = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: m };
+    u.frame_with(vec![k(true), k(false)], m);
+    u.frame(vec![]);
+}
+
+/// Paint styles A, B and C (A and C used by a rectangle each) with nothing selected, so the
+/// Design panel lists them under Local styles; and the two rectangles.
+fn three_local_styles() -> (crate::layers_drag_tests::Ui, Vec<figcraft_doc::NodeId>) {
+    let mut s = Session::new();
+    let mut layers = Vec::new();
+    for (i, name) in ["A", "B", "C"].into_iter().enumerate() {
+        s.execute("style.create", &json!({"type": "paint", "name": name, "value": ["#0D99FF"]})).unwrap();
+        if name != "B" {
+            let q = json!({"x": i as f64 * 50.0, "y": 0, "width": 10, "height": 10, "props": {"fill": "#FF0000"}});
+            let id = figcraft_engine::params::id_of(&s.execute("shape.rectangle", &q).unwrap()["id"]).unwrap();
+            s.execute("style.apply", &json!({"ids": [id], "style": name})).unwrap();
+            layers.push(id);
+        }
+    }
+    s.execute("select.set", &json!({"ids": []})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    u.ctx.enable_accesskit();
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    (u, layers)
+}
+
+#[test]
+fn local_styles_select_by_pointer_and_keyboard_and_delete_together() {
+    use egui::Modifiers;
+    let (mut u, layers) = three_local_styles();
+    let fills = |u: &crate::layers_drag_tests::Ui| -> Vec<String> {
+        let doc = u.app.session.doc().unwrap();
+        layers.iter().map(|l| format!("{:?}", doc.node(*l).unwrap().fills)).collect()
+    };
+    let linked = |u: &crate::layers_drag_tests::Ui| {
+        let doc = u.app.session.doc().unwrap();
+        layers.iter().filter(|l| doc.node(**l).unwrap().styles.fill.is_some()).count()
+    };
+    let before = fills(&u);
+    // Cmd/Ctrl+click picks rows that aren't next to each other.
+    let (a, _) = local_row(&mut u, "A");
+    click_with(&mut u, a, Modifiers::COMMAND);
+    let (c, c_node) = local_row(&mut u, "C");
+    click_with(&mut u, c, Modifiers::COMMAND);
+    assert_eq!(local_selected(&mut u), ["A", "C"]);
+    // Shift+click takes the range from the last row picked.
+    let (b, b_node) = local_row(&mut u, "B");
+    click_with(&mut u, b, Modifiers::COMMAND);
+    click_with(&mut u, a, Modifiers::SHIFT);
+    assert_eq!(local_selected(&mut u), ["A", "B"], "the range from B to A");
+    // From the keyboard: Cmd/Ctrl+Space on a focused row adds or removes it.
+    let focus = |u: &mut crate::layers_drag_tests::Ui, node| {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+        u.frame(vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Focus,
+            target_tree: TreeId::ROOT,
+            target_node: node,
+            data: None,
+        })]);
+        u.frame(vec![]);
+    };
+    focus(&mut u, b_node);
+    press_with(&mut u, egui::Key::Space, Modifiers::COMMAND);
+    focus(&mut u, c_node);
+    press_with(&mut u, egui::Key::Space, Modifiers::COMMAND);
+    assert_eq!(local_selected(&mut u), ["A", "C"], "B out, C in");
+    // Shift+F10 on a selected row opens its menu, which deletes both.
+    press_with(&mut u, egui::Key::F10, Modifiers::SHIFT);
+    let texts = drawn_texts(&mut u);
+    click_with(&mut u, text_at(&texts, "Delete 2 styles"), Modifiers::NONE);
+    let left: Vec<String> = u.app.session.doc().unwrap().styles.iter().map(|s| s.name.clone()).collect();
+    assert_eq!(left, ["B"]);
+    assert_eq!(fills(&u), before, "both layers look the same");
+    assert_eq!(linked(&u), 0, "and lost their links");
+    u.app.session.undo().unwrap();
+    assert_eq!(u.app.session.doc().unwrap().styles.len(), 3, "one undo brings both back");
+    assert_eq!(linked(&u), 2);
+}
+
+/// Tab (Shift+Tab with `back`) until the control named `name` has the keyboard.
+fn tab_to(u: &mut crate::layers_drag_tests::Ui, name: &str, back: bool) {
+    for _ in 0..200 {
+        if crate::a11y::focused_name(&u.ctx) == name {
+            return;
+        }
+        press_with(u, egui::Key::Tab, if back { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE });
+    }
+    panic!("Tab never reaches {name:?}");
+}
+
+#[test]
+fn local_styles_select_and_delete_by_keyboard_alone_with_windows_chords() {
+    use egui::{Key, Modifiers};
+    let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+    let (mut u, layers) = three_local_styles();
+    u.ctx.set_os(egui::os::OperatingSystem::Windows);
+    u.frame(vec![]);
+    let linked = |u: &crate::layers_drag_tests::Ui| {
+        let doc = u.app.session.doc().unwrap();
+        layers.iter().filter(|l| doc.node(**l).unwrap().styles.fill.is_some()).count()
+    };
+    let canvas_modes = |u: &crate::layers_drag_tests::Ui| (u.app.ui.key_box.is_some(), u.app.ui.pick.is_some());
+    // F6 to the Design panel, then Tab between the rows.
+    press_with(&mut u, Key::F6, Modifiers::NONE);
+    tab_to(&mut u, "A", false);
+    press_with(&mut u, Key::Space, ctrl);
+    tab_to(&mut u, "C", false);
+    press_with(&mut u, Key::Space, Modifiers::SHIFT);
+    assert_eq!(local_selected(&mut u), ["A", "B", "C"], "Shift+Space takes the range, B between");
+    tab_to(&mut u, "B", true);
+    press_with(&mut u, Key::Space, ctrl);
+    assert_eq!(local_selected(&mut u), ["A", "C"], "Ctrl+Space leaves B out");
+    assert_eq!(canvas_modes(&u), (false, false), "Ctrl+Space on a row starts no canvas selection");
+    // Shift+F10 opens the row's menu; Tab to Delete and Enter deletes the pair.
+    tab_to(&mut u, "C", false);
+    press_with(&mut u, Key::F10, Modifiers::SHIFT);
+    tab_to(&mut u, "Delete 2 styles", false);
+    press_with(&mut u, Key::Enter, Modifiers::NONE);
+    let left: Vec<String> = u.app.session.doc().unwrap().styles.iter().map(|s| s.name.clone()).collect();
+    assert_eq!(left, ["B"]);
+    assert_eq!(linked(&u), 0);
+    assert_eq!(canvas_modes(&u), (false, false), "Enter in the menu starts nothing on the canvas");
+    // Escape gives the keyboard to the canvas; one Ctrl+Z brings back both styles and links.
+    press_with(&mut u, Key::Escape, Modifiers::NONE);
+    press_with(&mut u, Key::Z, ctrl);
+    assert_eq!(u.app.session.doc().unwrap().styles.len(), 3);
+    assert_eq!(linked(&u), 2);
+    assert_eq!(canvas_modes(&u), (false, false));
+}
+
+#[test]
+fn a_modifier_let_go_in_the_activating_frame_still_counts() {
+    use egui::{Event, Key, Modifiers};
+    let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+    let (mut u, _) = three_local_styles();
+    let (a, _) = local_row(&mut u, "A");
+    click_with(&mut u, a, ctrl);
+    // Ctrl+Space on B, Ctrl let go in the same frame.
+    let (_, b_node) = local_row(&mut u, "B");
+    {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+        u.frame(vec![Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Focus,
+            target_tree: TreeId::ROOT,
+            target_node: b_node,
+            data: None,
+        })]);
+        u.frame(vec![]);
+    }
+    let k = |pressed| Event::Key { key: Key::Space, physical_key: None, pressed, repeat: false, modifiers: ctrl };
+    u.frame(vec![Event::ModifiersChanged(ctrl), k(true), k(false), Event::ModifiersChanged(Modifiers::NONE)]);
+    u.frame(vec![]);
+    assert_eq!(local_selected(&mut u), ["A", "B"], "Ctrl+Space adds B");
+    // A Ctrl+click on C whose release comes with Ctrl let go.
+    let (c, _) = local_row(&mut u, "C");
+    u.frame(vec![Event::PointerMoved(c)]);
+    let button = |pressed| Event::PointerButton { pos: c, button: egui::PointerButton::Primary, pressed, modifiers: ctrl };
+    u.frame_with(vec![Event::PointerMoved(c), button(true)], ctrl);
+    u.frame(vec![Event::ModifiersChanged(ctrl), button(false), Event::ModifiersChanged(Modifiers::NONE)]);
+    u.frame(vec![]);
+    assert_eq!(local_selected(&mut u), ["A", "B", "C"], "the Ctrl+click adds C");
+    assert!(u.app.ui.style_picker.is_none(), "no editor opened");
+}
+
+#[test]
+fn a_keyboard_activation_keeps_its_modifiers_beside_a_late_pointer_release() {
+    use egui::accesskit::{Action, ActionRequest, TreeId};
+    use egui::{Event, Key, Modifiers};
+    let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+    let (mut u, _) = three_local_styles();
+    let (a, _) = local_row(&mut u, "A");
+    click_with(&mut u, a, ctrl);
+    // A press below the rows, held past the click time, so its release is no click.
+    let (c, _) = local_row(&mut u, "C");
+    let away = c + vec2(0.0, 200.0);
+    let button = |pressed| Event::PointerButton { pos: away, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    u.frame(vec![Event::PointerMoved(away), button(true)]);
+    u.advance_clock(100.0);
+    let (_, b_node) = local_row(&mut u, "B");
+    u.frame(vec![Event::AccessKitActionRequest(ActionRequest { action: Action::Focus, target_tree: TreeId::ROOT, target_node: b_node, data: None })]);
+    u.frame(vec![]);
+    // Ctrl+Space on B, then that release without modifiers, in one frame.
+    let k = |pressed| Event::Key { key: Key::Space, physical_key: None, pressed, repeat: false, modifiers: ctrl };
+    u.frame(vec![Event::ModifiersChanged(ctrl), k(true), k(false), Event::ModifiersChanged(Modifiers::NONE), button(false)]);
+    u.frame(vec![]);
+    assert_eq!(local_selected(&mut u), ["A", "B"], "Ctrl+Space adds B");
+    assert!(u.app.ui.style_picker.is_none(), "no editor opened");
+}
+
+#[test]
+fn another_files_local_styles_start_unselected() {
+    let (mut u, _) = three_local_styles();
+    for name in ["A", "C"] {
+        let (p, _) = local_row(&mut u, name);
+        click_with(&mut u, p, egui::Modifiers::COMMAND);
+    }
+    assert_eq!(local_selected(&mut u), ["A", "C"]);
+    let first: Vec<String> = u.app.session.doc().unwrap().styles.iter().map(|s| s.id.clone()).collect();
+    u.app.run("file.new", json!({}));
+    for name in ["X", "Y", "Z"] {
+        u.app.run("style.create", json!({"type": "paint", "name": name, "value": ["#0D99FF"]}));
+    }
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    let second: Vec<String> = u.app.session.doc().unwrap().styles.iter().map(|s| s.id.clone()).collect();
+    assert_eq!(second, first, "the files' styles share ids");
+    assert_eq!(local_rows(&mut u).len(), 3);
+    assert!(local_selected(&mut u).is_empty(), "nothing selected in the other file");
+}

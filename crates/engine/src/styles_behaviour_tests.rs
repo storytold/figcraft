@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 
 use crate::Session;
 use crate::params::id_of;
-use figcraft_doc::{ListStyle, Node, NodeId, ParagraphStyle, StyleKind, TextData};
+use figcraft_color::{Color, Paint};
+use figcraft_doc::{ListStyle, Node, NodeId, NodeKind, ParagraphStyle, Region, StyleKind, TextData};
 
 fn id(v: Value) -> NodeId {
     id_of(&v["id"]).unwrap()
@@ -201,6 +202,226 @@ fn deleting_a_used_style_keeps_the_values() {
     // Undo brings the style and the link back.
     s.undo().unwrap();
     assert_eq!(link(&s, rows[4].0, "text").as_deref(), Some(rows[4].1.as_str()));
+}
+
+#[test]
+fn deleting_several_styles_is_one_undo_step() {
+    // Documented: several local styles, adjacent or not, can be deleted together; their layers keep
+    // what they show. Docs silent on undo; pinned: one step brings every style and link back.
+    let mut s = Session::new();
+    let rows = styled(&mut s);
+    // The paint style on the rectangle and the text style on the text: not adjacent in the list.
+    let picked = [&rows[0], &rows[4]];
+    let before: Vec<String> = picked.iter().map(|(l, _, k)| shown(&s, *l, k)).collect();
+    let styles_before = s.doc().unwrap().styles.len();
+    run(&mut s, "style.delete", json!({"styles": [picked[0].1, picked[1].1]}));
+    for ((layer, st, kind), was) in picked.iter().zip(&before) {
+        assert!(s.doc().unwrap().style(st).is_none(), "{kind}: definition gone");
+        assert_eq!(link(&s, *layer, kind), None, "{kind}: unlinked");
+        assert_eq!(&shown(&s, *layer, kind), was, "{kind}: values kept");
+    }
+    assert_eq!(link(&s, rows[1].0, "stroke").as_deref(), Some(rows[1].1.as_str()), "an unpicked style stays linked");
+    // A bad id or a non-string entry deletes nothing.
+    for bad in [json!("nope"), json!(null), json!(7)] {
+        assert!(s.execute("style.delete", &json!({"styles": [rows[2].1, bad]})).is_err(), "{bad}");
+        assert!(s.doc().unwrap().style(&rows[2].1).is_some(), "{bad}: the valid style stays");
+        assert_eq!(link(&s, rows[2].0, "effect").as_deref(), Some(rows[2].1.as_str()), "{bad}: its link stays");
+    }
+    s.undo().unwrap();
+    assert_eq!(s.doc().unwrap().styles.len(), styles_before, "both definitions back");
+    for (layer, st, kind) in picked {
+        assert_eq!(link(&s, *layer, kind).as_deref(), Some(st.as_str()), "{kind}: link back");
+    }
+}
+
+#[test]
+fn deleting_styles_keeps_an_instance_showing_its_own_modes() {
+    // Docs: deleted styles leave layers looking the same. Pinned: an instance in another mode than
+    // its main keeps the colour it showed, and one undo brings back every link.
+    let mut s = Session::new();
+    run(&mut s, "variable.createCollection", json!({"name": "Tokens", "modes": ["Light", "Dark"]}));
+    run(&mut s, "variable.create", json!({"collection": "Tokens", "name": "surface", "type": "color", "value": "#FFFFFF"}));
+    run(&mut s, "variable.set", json!({"variable": "surface", "mode": "Dark", "value": "#000000"}));
+    let surface = sid(run(&mut s, "style.create", json!({"type": "paint", "name": "Surface", "value": ["#FFFFFF"]})));
+    run(&mut s, "style.bind", json!({"style": surface, "field": "fill", "variable": "surface"}));
+    run(&mut s, "variable.create", json!({"collection": "Tokens", "name": "accent", "type": "color", "value": "#FFFFFF"}));
+    run(&mut s, "variable.set", json!({"variable": "accent", "mode": "Dark", "value": "#FF00FF"}));
+    let accent = sid(run(&mut s, "style.create", json!({"type": "paint", "name": "Accent", "value": ["#FFFFFF"]})));
+    run(&mut s, "style.bind", json!({"style": accent, "field": "fill", "variable": "accent"}));
+    let shape = rect(&mut s, 0.0);
+    run(&mut s, "style.apply", json!({"ids": [shape], "style": surface}));
+    let accent_shape = rect(&mut s, 80.0);
+    run(&mut s, "style.apply", json!({"ids": [accent_shape], "style": accent}));
+    let vector = id(run(&mut s, "vector.create", json!({"path": "M0 60h30v30z M40 60h30v30z"})));
+    {
+        let n = s.doc_mut().unwrap().get_mut(vector).unwrap();
+        let NodeKind::Vector { network } = &mut n.kind else { panic!("a vector") };
+        network.regions = network
+            .faces()
+            .into_iter()
+            .zip([&surface, &accent])
+            .map(|(face, style)| Region { fill_style: Some(style.clone()), fills: Some(vec![Paint::solid(Color::WHITE)]), ..face.region() })
+            .collect();
+    }
+    let main = id(run(&mut s, "component.create", json!({"ids": [shape, vector, accent_shape]})));
+    // The instance goes into a frame already in the dark mode: no mode switch edits it.
+    let dark = id(run(&mut s, "node.create", json!({"type": "frame", "x": 300, "y": 0, "width": 200, "height": 200})));
+    run(&mut s, "variable.setMode", json!({"ids": [dark], "collection": "Tokens", "mode": "Dark"}));
+    let inst = id(run(&mut s, "instance.create", json!({"component": main, "parent": dark, "x": 10, "y": 10})));
+    let copy_of = |s: &Session, src: NodeId| {
+        let doc = s.doc().unwrap();
+        doc.node(inst).unwrap().children.iter().copied().find(|c| doc.node(*c).unwrap().source == Some(src)).expect("the instance's copy")
+    };
+    let (inst_shape, inst_vector) = (copy_of(&s, shape), copy_of(&s, vector));
+    let other_layer = rect(&mut s, 600.0);
+    let other = sid(run(&mut s, "style.create", json!({"type": "paint", "name": "Other", "from": other_layer})));
+    let shown = |s: &Session| (hex(s, shape), hex(s, inst_shape), region_hex(s, vector), region_hex(s, inst_vector), hex(s, other_layer));
+    let before = shown(&s);
+    assert_ne!(before.0, before.1, "the instance's rectangle shows the dark mode");
+    assert_ne!(before.2, before.3, "so does its vector's region");
+    for n in [inst_shape, inst_vector] {
+        assert!(!node(&s, n).overrides.contains("fills"), "no fill override before the delete");
+    }
+    // The main vector's own fill is apart from its region's: editing it leaves the dark region be.
+    run(&mut s, "node.set", json!({"id": vector, "props": {"fills": ["#FF0000"]}}));
+    assert_eq!(region_hex(&s, inst_vector), before.3, "a layer-wide fill edit keeps the region's colour");
+    let surviving = regions(&s, inst_vector)[1].clone();
+    assert_eq!(surviving.fill_style.as_ref(), Some(&accent));
+    assert_ne!(surviving.fills, regions(&s, vector)[1].fills);
+    run(&mut s, "style.delete", json!({"styles": [surface, other]}));
+    let inst_accent = copy_of(&s, accent_shape);
+    assert_eq!(hex(&s, inst_accent), ["FF00FF"]);
+    assert_eq!(link(&s, inst_accent, "paint").as_ref(), Some(&accent));
+    assert_eq!(regions(&s, inst_vector)[1], surviving, "the surviving link still shows its Dark paint");
+    assert_eq!(s.doc().unwrap().styles.len(), 1);
+    assert_eq!(shown(&s), before, "every layer and region looks the same");
+    assert!([shape, inst_shape, other_layer].iter().all(|n| link(&s, *n, "paint").is_none()), "the layers lost their links");
+    assert!([vector, inst_vector].iter().all(|n| regions(&s, *n)[0].fill_style.is_none()), "the regions lost theirs");
+    unfill_first_face_keeps_the_other(&mut s, vector, inst_vector, &surviving);
+    s.undo().unwrap();
+    assert_eq!(s.doc().unwrap().styles.len(), 3);
+    assert_eq!(shown(&s), before, "undo restores the links in each layer's mode");
+    for (n, st) in [(shape, &surface), (inst_shape, &surface), (other_layer, &other)] {
+        assert_eq!(link(&s, n, "paint").as_deref(), Some(st.as_str()), "{n:?}: link back");
+    }
+    for n in [vector, inst_vector] {
+        assert_eq!(regions(&s, n)[0].fill_style.as_deref(), Some(surface.as_str()), "{n:?}: region link back");
+    }
+    // An instance vector with a fill of its own still takes the main's region edits.
+    run(&mut s, "node.set", json!({"id": inst_vector, "props": {"fills": ["#00FF00"]}}));
+    assert!(node(&s, inst_vector).overrides.contains("fills"));
+    run(&mut s, "fill.set", json!({"ids": [vector], "regions": [0], "index": 0, "color": "#0000FF"}));
+    assert_eq!(region_hex(&s, inst_vector), "0000FF", "the main's region edit reaches the instance");
+    assert_eq!(hex(&s, inst_vector), ["00FF00"], "the instance keeps its layer fill");
+}
+
+/// Unfilling the main's first face (whose detached paint the instance kept) drops that override
+/// and leaves the instance's other face with its own paint and link.
+fn unfill_first_face_keeps_the_other(s: &mut Session, vector: NodeId, inst_vector: NodeId, surviving: &Region) {
+    run(s, "vector.edit.begin", json!({"id": vector}));
+    let segment = regions(s, vector)[0].loops[0][0];
+    run(s, "vector.edit.addVertex", json!({"segment": segment}));
+    assert_eq!(region_hex(s, inst_vector), "000000", "splitting an edge keeps the detached face's Dark paint");
+    assert!(regions(s, inst_vector)[0].fill_style.is_none());
+    let result = run(s, "vector.edit.paint", json!({"x": 20, "y": 65}));
+    assert_eq!(result["filled"], false);
+    let [remaining] = regions(s, inst_vector) else { panic!("one face should remain") };
+    assert_eq!(remaining.loops, surviving.loops);
+    assert_eq!(remaining.fill_style, surviving.fill_style);
+    assert_eq!(remaining.fills, surviving.fills, "unfilling the detached face keeps the other face's paint");
+    assert!(!node(s, inst_vector).overrides.iter().any(|g| g.starts_with(crate::components::REGION_FILL)));
+    s.undo().unwrap(); // Unfill.
+    s.undo().unwrap(); // Split.
+}
+
+fn regions(s: &Session, id: NodeId) -> &[Region] {
+    &crate::vectoredit::network(s.doc().unwrap(), id).expect("a vector").regions
+}
+
+#[test]
+fn deleting_paint_styles_keeps_text_bounds_and_the_surviving_face_paint() {
+    let mut s = Session::new();
+    run(&mut s, "variable.createCollection", json!({"name": "Tokens", "modes": ["Light", "Dark"]}));
+    run(&mut s, "variable.create", json!({"collection": "Tokens", "name": "size", "type": "number", "values": {"Light": 12, "Dark": 32}}));
+    run(
+        &mut s,
+        "variable.create",
+        json!({"collection": "Tokens", "name": "ink", "type": "color", "values": {"Light": "#FFFFFF", "Dark": "#000000"}}),
+    );
+    let family = "Style Bounds Test";
+    figcraft_text::load_font_bytes(crate::text_behaviour_tests::synthetic_mono_font(family));
+    let make_label =
+        |s: &mut Session| id(run(s, "text.create", json!({"text": "Hello", "props": {"fontFamily": family, "textAutoResize": "widthAndHeight"}})));
+    let label = make_label(&mut s);
+    let body = sid(run(&mut s, "style.create", json!({"type": "text", "name": "Body", "from": label})));
+    run(&mut s, "style.bind", json!({"style": body, "field": "fontSize", "variable": "size"}));
+    let direct = make_label(&mut s);
+    run(&mut s, "variable.bind", json!({"ids": [direct], "field": "fontSize", "variable": "size"}));
+    let vector = id(run(&mut s, "vector.create", json!({"path": "M0 15L30 0v30z M40 0h30v30z"})));
+    let paint = sid(run(&mut s, "style.create", json!({"type": "paint", "name": "Base", "from": vector})));
+    let ink = sid(run(&mut s, "style.create", json!({"type": "paint", "name": "Ink", "value": ["#FFFFFF"]})));
+    run(&mut s, "style.bind", json!({"style": ink, "field": "fill", "variable": "ink"}));
+    let n = s.doc_mut().unwrap().get_mut(vector).unwrap();
+    let NodeKind::Vector { network } = &mut n.kind else { panic!("a vector") };
+    network.regions = network.faces().into_iter().map(|f| f.region()).collect();
+    network.regions[1].fill_style = Some(ink.clone());
+    let main = id(run(&mut s, "component.create", json!({"ids": [label, direct, vector]})));
+    let dark = id(run(&mut s, "node.create", json!({"type": "frame", "x": 300, "width": 200, "height": 200})));
+    run(&mut s, "variable.setMode", json!({"ids": [dark], "collection": "Tokens", "mode": "Dark"}));
+    let inst = id(run(&mut s, "instance.create", json!({"component": main, "parent": dark})));
+    let copy = |src| node(&s, inst).children.into_iter().find(|c| node(&s, *c).source == Some(src)).unwrap();
+    let (inst_label, inst_direct, inst_vector) = (copy(label), copy(direct), copy(vector));
+    let bounds = |s: &Session, id| {
+        let n = node(s, id);
+        (n.width, n.height)
+    };
+    let before = bounds(&s, inst_label);
+    let light = bounds(&s, label);
+    assert_eq!(font_size(&s, inst_label), 32.0);
+    assert!(before.0 > light.0 && before.1 > light.1, "Dark {before:?}, Light {light:?}");
+    assert_eq!(bounds(&s, inst_direct), before);
+    let binding = node(&s, inst_direct).bound["fontSize"].clone();
+    let boundary = regions(&s, inst_vector)[1].loops.clone();
+    let fills = regions(&s, inst_vector)[1].fills.clone();
+    assert_ne!(fills, regions(&s, vector)[1].fills);
+    run(&mut s, "style.delete", json!({"styles": [paint, ink]}));
+    assert_eq!(font_size(&s, inst_label), 32.0);
+    assert_eq!(link(&s, inst_label, "text"), Some(body));
+    assert_eq!(node(&s, inst_direct).bound.get("fontSize"), Some(&binding));
+    assert_eq!(font_size(&s, inst_direct), 32.0);
+    assert_eq!(bounds(&s, inst_direct), before);
+    assert_eq!(bounds(&s, inst_label), before);
+    run(&mut s, "vector.edit.begin", json!({"id": vector}));
+    let segment = regions(&s, vector)[0].loops[0][0];
+    run(&mut s, "vector.edit.delete", json!({"segments": [segment]}));
+    let check_face = |s: &Session| {
+        let remaining = regions(s, inst_vector).last().unwrap();
+        assert_ne!(remaining.loops, boundary, "the surviving boundary's segments were renumbered");
+        assert_eq!(remaining.fills, fills);
+        assert!(remaining.fill_style.is_none());
+    };
+    check_face(&s);
+    s.undo().unwrap();
+    let origin = node(&s, vector).transform;
+    run(&mut s, "vector.edit.delete", json!({"vertices": [0]}));
+    assert_ne!(node(&s, vector).transform, origin, "removing the left tip moves the local origin");
+    check_face(&s);
+}
+
+fn region_hex(s: &Session, id: NodeId) -> String {
+    regions(s, id)[0].fills.iter().flatten().filter_map(|p| p.solid_color()).map(|c| c.to_hex()).collect()
+}
+
+#[test]
+fn deleting_by_id_list_never_matches_a_style_named_like_an_id() {
+    // Docs silent; pinned: the listed ids are exact, so a style renamed to another's id stays.
+    let mut s = Session::new();
+    let ids: Vec<String> =
+        ["A", "B", "C"].iter().map(|n| sid(run(&mut s, "style.create", json!({"type": "paint", "name": n, "value": ["#FF0000"]})))).collect();
+    run(&mut s, "style.update", json!({"style": ids[0], "name": ids[1]}));
+    run(&mut s, "style.delete", json!({"styles": [ids[1], ids[2]]}));
+    let left: Vec<String> = s.doc().unwrap().styles.iter().map(|st| st.id.clone()).collect();
+    assert_eq!(left, [ids[0].clone()]);
 }
 
 #[test]

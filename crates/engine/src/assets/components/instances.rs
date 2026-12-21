@@ -155,7 +155,10 @@ pub(super) enum Carry {
 }
 
 /// Copy the overridden property groups of `from` onto `to`.
-pub(super) fn carry_overrides(from: &Node, to: &mut Node, what: Carry) {
+pub(super) fn carry_overrides(from: &Node, to: &mut Node, what: Carry, before: Option<&Document>) {
+    if what != Carry::Geometry {
+        to.overrides = from.overrides.iter().filter(|g| !g.starts_with(REGION_FILL)).cloned().collect();
+    }
     for g in &from.overrides {
         let geo = matches!(g.as_str(), "size" | "position");
         match what {
@@ -164,11 +167,59 @@ pub(super) fn carry_overrides(from: &Node, to: &mut Node, what: Carry) {
             Carry::Geometry if !geo => continue,
             _ => {}
         }
-        copy_group(from, to, g);
+        if let Some(index) = g.strip_prefix(REGION_FILL) {
+            let old_main = from.source.filter(|s| Some(*s) == to.source).and_then(|s| before?.node(s));
+            if let Some(i) = copy_region_fill(from, to, index, old_main) {
+                to.overrides.insert(format!("{REGION_FILL}{i}"));
+            }
+        } else {
+            copy_group(from, to, g);
+        }
     }
-    if what != Carry::Geometry {
-        to.overrides = from.overrides.clone();
-    }
+}
+
+/// Region indices shift when the main unfills a face. Carry the override to the region
+/// with the same boundary, returning its new index, or drop it if that face is gone.
+fn copy_region_fill(from: &Node, to: &mut Node, index: &str, old_main: Option<&Node>) -> Option<usize> {
+    let (NodeKind::Vector { network: old }, NodeKind::Vector { network: new }) = (&from.kind, &mut to.kind) else { return None };
+    // Compare geometry on the main, independent of the instance layer's position and resizing.
+    let (old_geometry, old_transform) = match old_main {
+        Some(n) if let NodeKind::Vector { network } = &n.kind => (network, n.transform),
+        _ => (old, from.transform),
+    };
+    let index = index.parse::<usize>().ok()?;
+    let source = old.regions.get(index)?;
+    // Splitting an edge keeps its index on one half and inserts the appended segment
+    // beside it in each loop (on either side, depending on traversal direction).
+    let same_face = |r: &figcraft_doc::Region| {
+        // Removing edges compacts segment indices. Compare the edges those indices
+        // now refer to, since the old loop numbers can even identify a different face.
+        if new.segments.len() < old.segments.len() {
+            return r.loops.len() == source.loops.len()
+                && r.loops.iter().zip(&source.loops).all(|(after, before)| {
+                    after.len() == before.len()
+                        && after.iter().zip(before).all(|(&a, &b)| {
+                            if old.vertices.len() == new.vertices.len() {
+                                new.segments.get(a).zip(old.segments.get(b)).is_some_and(|(x, y)| (x.a, x.b) == (y.a, y.b))
+                            } else {
+                                // Refitting after a vertex deletion can move the vector's local origin.
+                                new.cubic(a).zip(old_geometry.cubic(b)).is_some_and(|(x, y)| {
+                                    let x = to.transform * x;
+                                    let y = old_transform * y;
+                                    [x.p0, x.p1, x.p2, x.p3].into_iter().zip([y.p0, y.p1, y.p2, y.p3]).all(|(p, q)| p.distance(q) <= 1e-9)
+                                })
+                            }
+                        })
+                });
+        }
+        r.loops == source.loops
+            || (new.segments.len() > old.segments.len()
+                && r.loops.len() == source.loops.len()
+                && r.loops.iter().zip(&source.loops).all(|(after, before)| after.iter().filter(|&&seg| seg < old.segments.len()).eq(before)))
+    };
+    let target = if new.regions.get(index).is_some_and(same_face) { index } else { new.regions.iter().position(same_face)? };
+    new.regions[target].take_fills_of(source);
+    Some(target)
 }
 
 /// An instance switched from variant `was` to `new`: its resizing (sizing and min / max per axis)
@@ -202,6 +253,10 @@ pub(crate) fn copy_group(from: &Node, to: &mut Node, g: &str) {
         "fills" => {
             to.fills = from.fills.clone();
             to.styles.fill = from.styles.fill.clone();
+        }
+        // One vector region's paints, link and bindings (`regionFill/<index>`).
+        _ if g.starts_with(REGION_FILL) => {
+            copy_region_fill(from, to, &g[REGION_FILL.len()..], None);
         }
         "strokes" => {
             to.strokes = from.strokes.clone();
@@ -345,6 +400,10 @@ pub(crate) fn path_map(doc: &Document, root: NodeId, src_names: bool) -> BTreeMa
 /// string variable.
 pub const PROP_BINDING: &str = "componentProperties/";
 
+/// The override group of one vector region's paints (`regionFill/<index>`): a region that kept
+/// the paints it showed when its style was deleted, apart from the layer's own `fills`.
+pub(crate) const REGION_FILL: &str = "regionFill/";
+
 /// Give `to` the component property bindings of instance `from` (they go with its property
 /// values, which an instance keeps across rebuilds).
 pub(super) fn carry_prop_bindings(from: &Node, to: &mut Node) {
@@ -432,6 +491,21 @@ pub(super) fn sync_instance_from(doc: &mut Document, inst: NodeId, before: Optio
     }
     let kept = slot_content(doc, inst);
     sync_instance_depth(doc, inst, 0, BTreeMap::new(), before);
+    // Rebuilt layers inherited cached values from the main. Resolve text bindings and surviving bound styles
+    // in their new context before comparing the rebuilt layers to the instance snapshot.
+    if !doc.variables.variables.is_empty() || doc.styles.iter().any(|s| !s.bound.is_empty()) {
+        let rebuilt: super::BTreeSet<_> = doc.subtree(inst).into_iter().collect();
+        let labels: Vec<_> = rebuilt.iter().filter_map(|id| doc.node_arc(*id)).filter(|n| n.kind.text().is_some()).cloned().collect();
+        let bound = labels.iter().filter(|n| !n.bound.is_empty()).map(|n| n.id).collect();
+        crate::cmd::styles::apply_bindings_to(doc, Some(&bound));
+        crate::style_vars::refresh(doc, None, Some(&rebuilt));
+        let remeasure = labels
+            .into_iter()
+            .filter(|n| doc.node_arc(n.id).is_some_and(|new| !std::sync::Arc::ptr_eq(new, n) && new.kind != n.kind))
+            .map(|n| n.id)
+            .collect();
+        super::sync::remeasure_text(doc, remeasure);
+    }
     restore_slot_content(doc, kept);
     if rescale {
         if let Err(e) = crate::cmd::arrange::scale_node(doc, inst, factor) {

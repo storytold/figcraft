@@ -56,7 +56,7 @@ pub(super) fn sync_instance_depth(
         let nid = doc.alloc_id();
         map.insert(s, nid);
     }
-    let Copies { nodes: new_nodes, nested, mut remeasure } = copy_layers(doc, inst, component, &src, &map, &old, &edited, eff_props);
+    let Copies { nodes: new_nodes, nested, mut remeasure } = copy_layers(doc, inst, component, &src, &map, &old, &edited, eff_props, before);
     for n in new_nodes {
         let (id, parent) = (n.id, n.parent);
         if insert_linked(doc, n).is_err()
@@ -216,6 +216,7 @@ fn copy_layers(
     old: &BTreeMap<NodeId, std::sync::Arc<Node>>,
     edited: &BTreeSet<NodeId>,
     props: BTreeMap<String, Value>,
+    before: Option<&Document>,
 ) -> Copies {
     let mut enclosing: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::from([(inst, vec![inst])]);
     let mut inst_props: BTreeMap<NodeId, (NodeId, BTreeMap<String, Value>)> = BTreeMap::from([(inst, (component, props))]);
@@ -241,7 +242,7 @@ fn copy_layers(
         n.annotations = prev.map(|o| o.annotations.clone()).unwrap_or_default();
         n.measurements = prev.map(|o| o.measurements.clone()).unwrap_or_default();
         if let Some(o) = prev {
-            carry_overrides(o, &mut n, Carry::Values);
+            carry_overrides(o, &mut n, Carry::Values, before);
             keep_laid_out(doc, orig, o, &mut n);
         }
         if !edited.contains(&nid) {
@@ -306,7 +307,7 @@ fn follow_geometry_overrides(
             }
         }
         if let Some(n) = doc.node_mut(nid) {
-            carry_overrides(o, n, Carry::Geometry);
+            carry_overrides(o, n, Carry::Geometry, None);
         }
     }
 }
@@ -379,7 +380,7 @@ fn apply_enclosing_props(
 }
 
 /// Text whose characters or style differ from the main re-measures.
-fn remeasure_text(doc: &mut Document, remeasure: Vec<NodeId>) {
+pub(super) fn remeasure_text(doc: &mut Document, remeasure: Vec<NodeId>) {
     for nid in remeasure {
         if let Some(n) = doc.node(nid)
             && let Some((w, h)) = figcraft_text::auto_size(n)
@@ -521,7 +522,7 @@ fn fresh_root(
     // A size the enclosing component gave this instance (the glass behind a tab bar is a small
     // variant stretched over the bar) is not the variant's own size. Switching theme keeps it;
     // a size that was only the previous variant's follows the new one.
-    carry_overrides(root, &mut fresh, Carry::Root);
+    carry_overrides(root, &mut fresh, Carry::Root, None);
     keep_placed_size(doc, root, &mut fresh, component, before);
     fresh
 }

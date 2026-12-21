@@ -129,30 +129,35 @@ impl Editor {
 /// A click on row `id`: plain selects only it, Shift extends from the anchor to it through the
 /// rows shown (added to the selection with Cmd/Ctrl), Cmd/Ctrl (or Shift without an anchor) toggles it.
 pub(crate) fn select_clicked(st: &mut Editor, id: &str, m: egui::Modifiers) {
-    let pos = |x: &str| st.order.iter().position(|o| o == x);
-    let anchor = st.anchor.as_deref().filter(|a| st.selected.iter().any(|s| s == a)).and_then(pos);
+    select_in(&mut st.selected, &mut st.anchor, &st.order, id, m);
+}
+
+/// [`select_clicked`] on any list: `selected` and `anchor` change, `order` is the rows shown.
+pub(crate) fn select_in(selected: &mut Vec<String>, anchor: &mut Option<String>, order: &[String], id: &str, m: egui::Modifiers) {
+    let pos = |x: &str| order.iter().position(|o| o == x);
+    let from = anchor.as_deref().filter(|a| selected.iter().any(|s| s == a)).and_then(pos);
     if m.shift
-        && let (Some(ai), Some(bi)) = (anchor, pos(id))
+        && let (Some(ai), Some(bi)) = (from, pos(id))
     {
         let (lo, hi) = (ai.min(bi), ai.max(bi));
-        let mut s: Vec<String> = if m.command { st.selected.clone() } else { vec![] };
-        for x in st.order.get(lo..=hi).unwrap_or_default() {
+        let mut s: Vec<String> = if m.command { selected.clone() } else { vec![] };
+        for x in order.get(lo..=hi).unwrap_or_default() {
             if !s.contains(x) {
                 s.push(x.clone());
             }
         }
-        st.selected = s;
+        *selected = s;
     } else if m.shift || m.command {
-        match st.selected.iter().position(|x| x == id) {
+        match selected.iter().position(|x| x == id) {
             Some(i) => {
-                st.selected.remove(i);
+                selected.remove(i);
             }
-            None => st.selected.push(id.to_string()),
+            None => selected.push(id.to_string()),
         }
-        st.anchor = Some(id.to_string());
+        *anchor = Some(id.to_string());
     } else {
-        st.selected = vec![id.to_string()];
-        st.anchor = Some(id.to_string());
+        *selected = vec![id.to_string()];
+        *anchor = Some(id.to_string());
     }
 }
 
