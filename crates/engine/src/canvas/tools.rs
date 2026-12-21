@@ -500,6 +500,8 @@ pub(crate) enum Gesture {
         start: Point,
         ids: Vec<NodeId>,
         targets: Targets,
+        /// The preview is partway to an alignment that should settle on release.
+        settling: bool,
         duplicate: bool,
         moved: bool,
         /// A Shift-press on this selected layer: it leaves the selection on release, unless the

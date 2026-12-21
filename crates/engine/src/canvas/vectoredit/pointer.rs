@@ -1162,7 +1162,7 @@ impl Session {
                     None => {}
                 }
                 let moved: Vec<Point> = snap.from.iter().map(|p| *p + d).collect();
-                let (c, guides) = point_snap::snap(&snap.targets, &moved, snap.grab.map(|g| g + d), ev.zoom, modes, lock);
+                let (c, guides) = point_snap::snap(&self.visible_targets(&snap.targets), &moved, snap.grab.map(|g| g + d), ev.zoom, modes, lock);
                 d += c;
                 self.tool.overlay.guides = guides;
                 let ld = to_local(d);
@@ -1183,7 +1183,7 @@ impl Session {
             }
             VGesture::Handle { seg, start, independent, from, group, targets } => {
                 let alt = independent || ev.alt;
-                let (c, guides) = point_snap::snap(&targets, &[ev.p()], Some(ev.p()), ev.zoom, modes, None);
+                let (c, guides) = point_snap::snap(&self.visible_targets(&targets), &[ev.p()], Some(ev.p()), ev.zoom, modes, None);
                 self.tool.overlay.guides = guides;
                 let lp = inv * (ev.p() + c);
                 self.preview(|doc, _| {
@@ -1202,7 +1202,7 @@ impl Session {
             }
             VGesture::BoxScale { b, handle, targets, .. } => {
                 // The dragged corner or edge snaps like a resize handle.
-                let (c, guides) = point_snap::snap(&targets, &[ev.p()], None, ev.zoom, (modes.0, false), None);
+                let (c, guides) = point_snap::snap(&self.visible_targets(&targets), &[ev.p()], None, ev.zoom, (modes.0, false), None);
                 self.tool.overlay.guides = guides;
                 let q = b.frame.inverse() * (ev.p() + c);
                 let (x0, y0, x1, y1) = crate::tools::resized_box(handle, q, b.width, b.height, ev.shift, ev.alt);

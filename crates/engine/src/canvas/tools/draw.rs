@@ -40,7 +40,7 @@ impl Session {
             p = Point::new(p.x.round(), p.y.round());
         }
         if self.ds().map(|d| d.view.snap_objects).unwrap_or(true) && !ev.cmd && !ev.ctrl {
-            let (dx, dy, g) = targets.snap_point(p.x, p.y, SNAP_PX / ev.zoom.max(1e-6));
+            let (dx, dy, g) = self.visible_targets(targets).snap_point(p.x, p.y, SNAP_PX / ev.zoom.max(1e-6));
             p.x += dx;
             p.y += dy;
             guides = g;
@@ -176,9 +176,8 @@ impl Session {
     }
 
     pub(super) fn up(&mut self, ev: &PointerEvent) -> Result<()> {
-        // Alt or Space went down or up since the last move: the drop is a copy or a move, into the
-        // frame under the pointer or not, as the release has it.
-        if matches!(&self.tool.gesture, Gesture::Move { moved: true, duplicate, keep_parent, .. } if *duplicate != ev.alt || *keep_parent != ev.space)
+        // Finish a partial snap, and honour Alt and Space at release when they changed after the last move.
+        if matches!(&self.tool.gesture, Gesture::Move { moved: true, duplicate, keep_parent, settling, .. } if *settling || *duplicate != ev.alt || *keep_parent != ev.space)
         {
             self.drag(ev)?;
         } else {

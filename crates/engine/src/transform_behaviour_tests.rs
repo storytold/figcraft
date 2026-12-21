@@ -971,6 +971,15 @@ fn a_layer_edge_snaps_within_4_5_screen_pixels_at_any_zoom() {
         let to = Point::new(350.0 - (200.0 - gap), 350.0);
         for (kind, p) in [(PointerKind::Down, Point::new(350.0, 350.0)), (PointerKind::Move, to), (PointerKind::Up, to)] {
             s.pointer(&PointerEvent::at(kind, p.x, p.y, zoom)).unwrap();
+            if kind == PointerKind::Move {
+                let preview = bounds(&s, b).x0;
+                if snaps {
+                    assert!(preview > 100.0 && preview < 100.0 + gap, "expected partial attraction at {gap_px} px, got {preview}");
+                    assert!(s.tool.overlay.guides.is_empty(), "the edge has not reached its target yet");
+                } else {
+                    assert!(near(preview, 100.0 + gap));
+                }
+            }
         }
         let want = if snaps { 100.0 } else { 100.0 + gap };
         let got = bounds(&s, b).x0;
@@ -1003,6 +1012,30 @@ fn snapping_to_layers_wins_over_the_pixel_grid() {
     ex(&mut s, "edit.undo", json!({}));
     drag(&mut s, Point::new(250.0, 400.0), Point::new(250.0, 450.6), NONE);
     assert_eq!(size(&s, b), (100.0, 151.0));
+}
+
+#[test]
+fn only_layers_in_view_are_snapped_to() {
+    // #3770: a layer scrolled out of sight offers no snapping; panned into view, it does.
+    let mut s = Session::new();
+    rect(&mut s, 0.0, 0.0, 10.0, 10.0, None);
+    let b = rect(&mut s, 200.0, 300.0, 100.0, 100.0, None);
+    ex(&mut s, "select.set", json!({"ids": [b]}));
+    let to = Point::new(6.0, 350.0);
+    ex(&mut s, "view.set", json!({"zoom": 1, "cx": 0, "cy": 500}));
+    s.pointer(&ev(PointerKind::Down, Point::new(250.0, 350.0), NONE)).unwrap();
+    s.pointer(&ev(PointerKind::Move, to, NONE)).unwrap();
+    assert!(near(bounds(&s, b).center().x, 6.0));
+    assert!(s.tool.overlay.guides.is_empty());
+
+    // Pan up 95 px during the same drag, so the top of the viewport cuts through the target; the
+    // still pointer is now over a page point 95 px higher.
+    s.ds_mut().unwrap().view.cy = 405.0;
+    let to = Point::new(6.0, 255.0);
+    s.pointer(&ev(PointerKind::Move, to, NONE)).unwrap();
+    assert!(s.tool.overlay.guides.iter().any(|g| near(g.x0, 5.0) && near(g.x1, 5.0)));
+    s.pointer(&ev(PointerKind::Up, to, NONE)).unwrap();
+    assert!(near(bounds(&s, b).center().x, 5.0));
 }
 
 #[test]

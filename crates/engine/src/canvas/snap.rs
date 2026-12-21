@@ -311,6 +311,27 @@ impl Targets {
         self.points.push(p);
     }
 
+    /// These targets cut down to what shows in `view` (a page rectangle: the visible canvas): the
+    /// lines that cross it, the boxes that overlap it and the points in it. A layer scrolled out of
+    /// sight offers no snapping, so nothing pulls toward what can't be seen (#3770).
+    pub fn in_view(&self, view: Rect) -> Targets {
+        let v = transform_rect_bbox(self.space.inverse(), view);
+        if !v.is_finite() {
+            return self.clone();
+        }
+        let overlaps = |a: Rect, b: Rect| a.x0 <= b.x1 && a.x1 >= b.x0 && a.y0 <= b.y1 && a.y1 >= b.y0;
+        // For a rotated frame, overlap must hold on the page axes as well as the frame axes.
+        let visible = |b| overlaps(b, v) && (self.space == Affine::IDENTITY || overlaps(transform_rect_bbox(self.space, b), view));
+        Targets {
+            xs: self.xs.iter().copied().filter(|&(x, a, b)| visible(Rect::new(x, a, x, b))).collect(),
+            ys: self.ys.iter().copied().filter(|&(y, a, b)| visible(Rect::new(a, y, b, y))).collect(),
+            boxes: self.boxes.iter().copied().filter(|&b| visible(b)).collect(),
+            points: self.points.iter().copied().filter(|&p| visible(Rect::from_points(p, p))).collect(),
+            space: self.space,
+            moving: self.moving,
+        }
+    }
+
     /// Snap a moving box `r` given in snap space: returns the correction (a page vector) and the
     /// guides to draw.
     pub fn snap_rect(&self, r: Rect, threshold: f64) -> (f64, f64, Vec<Guide>) {
@@ -324,7 +345,13 @@ impl Targets {
     /// vector) and the guides to draw. Besides lines, the box snaps to equal spacing with the
     /// layers beside it (whichever is nearer on each axis), and equal gaps show labelled.
     pub fn snap_move(&self, d: Vec2, threshold: f64) -> (Vec2, Vec<Guide>) {
-        let Some(b) = self.moving else { return (Vec2::ZERO, Vec::new()) };
+        let (delta, guides, _) = self.move_alignment(d, threshold, false);
+        (delta, guides)
+    }
+
+    /// A preview eases into range. The flag indicates that releasing here would finish the snap.
+    pub(crate) fn move_alignment(&self, d: Vec2, threshold: f64, preview: bool) -> (Vec2, Vec<Guide>, bool) {
+        let Some(b) = self.moving else { return (Vec2::ZERO, Vec::new(), false) };
         let r = b + self.to_space_vec(d);
         let (xs, ys) = rect_spans(r);
         let (mut dx, mut dy, _) = self.snap_spans(&xs, &ys, threshold);
@@ -336,11 +363,15 @@ impl Targets {
             }
         }
         let c = Vec2::new(dx.unwrap_or(0.0), dy.unwrap_or(0.0));
-        let at = r + c;
+        // Fade attraction from full strength in the inner half of the range to zero at
+        // its boundary. Each axis follows the pointer independently.
+        let strength = |v: f64| if preview && threshold > 0.0 { (2.0 * (1.0 - v.abs() / threshold)).clamp(0.0, 1.0) } else { 1.0 };
+        let eased = Vec2::new(c.x * strength(c.x), c.y * strength(c.y));
+        let at = r + eased;
         let mut guides = self.guides_for(at);
         guides.extend(self.spacing_guides(at, true));
         guides.extend(self.spacing_guides(at, false));
-        (self.to_page_vec(c), self.to_page(guides))
+        (self.to_page_vec(eased), self.to_page(guides), eased != c)
     }
 
     /// The ways `r` can be spaced equally in its row (`horizontal`) or column, worked out as a row
@@ -530,6 +561,14 @@ pub fn snap_guide(doc: &Document, page: NodeId, owner: NodeId, vertical: bool, o
     let axis = if vertical { a.hypot(b) } else { c.hypot(d) };
     let threshold = UNMEASURED_SNAP_PX / (zoom.max(1e-6) * axis.max(1e-6));
     Targets::gather_for_guide(doc, page, owner).snap_axis(vertical, offset, threshold).map(|d| offset + d).filter(|v| v.is_finite())
+}
+
+impl crate::Session {
+    /// `t` limited to the canvas the viewport shows (see [`Targets::in_view`]), checked on every
+    /// pointer move so layers panned into view while dragging become targets.
+    pub(crate) fn visible_targets(&self, t: &Targets) -> Targets {
+        self.ds().map(|ds| t.in_view(ds.view.page_rect())).unwrap_or_else(|_| t.clone())
+    }
 }
 
 /// The parent of the moving layers (the first one's), or the page.

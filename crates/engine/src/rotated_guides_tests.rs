@@ -112,6 +112,22 @@ fn layers_in_a_rotated_frame_snap_to_its_guides_along_its_axes() {
 }
 
 #[test]
+fn a_rotated_snap_space_respects_the_page_viewport() {
+    use figcraft_geom::Rect;
+
+    let mut targets = Targets { space: Affine::rotate(std::f64::consts::FRAC_PI_4), ..Default::default() };
+    // Both points are in the bounding box of the viewport in frame coordinates.
+    // Only the first is also on screen after the frame's rotation.
+    let visible = Point::new(5.0, 0.0);
+    let hidden = Point::new(10.0, 10.0);
+    targets.add_point(visible);
+    targets.add_point(hidden);
+    let targets = targets.in_view(Rect::new(-10.0, -10.0, 10.0, 10.0));
+    assert_eq!(targets.points, [visible]);
+    assert!(targets.snap_points(&[hidden], 1.0).2.is_empty());
+}
+
+#[test]
 fn moving_a_layer_in_a_rotated_frame_snaps_and_keeps_whole_pixels_there() {
     let (mut s, frame, rect) = setup(30.0);
     s.execute("select.set", &json!({"ids": [rect]})).unwrap();
