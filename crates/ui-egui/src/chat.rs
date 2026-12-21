@@ -1960,7 +1960,7 @@ impl Chat {
                                 }
                             }
                             let (label, hint) = if self.auto {
-                                (tr("Auto"), tr("Everything runs without asking; files stay in the agent folders"))
+                                (tr("Auto"), tr("Everything runs without asking; files stay in the folders agents may use"))
                             } else {
                                 (tr("Ask"), tr("Files and network ask first"))
                             };

@@ -171,17 +171,24 @@ pub struct InAppFolders {
 }
 
 impl InAppFolders {
-    /// The roots for `settings`, `default` and `servers`, made again only when they changed. Folders
-    /// that can't be opened leave the agent no files at all, never every file.
+    /// The roots for `settings`, `default` and `servers`, made again only when they changed or the
+    /// last try failed. Folders that can't be opened leave the agent no files at all, never every
+    /// file.
     pub fn roots(&mut self, settings: &AgentSettings, default: Option<&Path>, servers: &[String]) -> Arc<Roots> {
         let key = (settings.clone(), servers.to_vec(), default.map(Path::to_path_buf));
         if self.made_from.as_ref() != Some(&key) || self.roots.is_none() {
-            let roots = folder_roots(settings, default, servers).unwrap_or_else(|e| {
-                log::warn!("the Agent tab's agent can't open or save files: {e}");
-                Roots::none()
-            });
-            self.roots = Some(Arc::new(roots));
-            self.made_from = Some(key);
+            match folder_roots(settings, default, servers) {
+                Ok(roots) => {
+                    self.roots = Some(Arc::new(roots));
+                    self.made_from = Some(key);
+                }
+                // Not kept: the next waiting call tries again, so a folder that appears is used.
+                Err(e) => {
+                    log::warn!("the Agent tab's agent can't open or save files: {e}");
+                    self.roots = None;
+                    self.made_from = None;
+                }
+            }
         }
         self.roots.clone().unwrap_or_else(no_folders)
     }
