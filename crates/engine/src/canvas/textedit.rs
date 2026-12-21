@@ -1276,9 +1276,13 @@ pub fn selected_range(s: &Session) -> Option<(NodeId, usize, usize)> {
 /// The character range shown by formatting controls. At a caret in mixed text, use the run
 /// to its left (the first run at the start), as for the caret's own appearance.
 pub fn styling_range(s: &Session) -> Option<(NodeId, usize, usize)> {
+    styling_range_in(s, s.ds().ok()?.document_itself())
+}
+
+pub(crate) fn styling_range_in(s: &Session, doc: &Document) -> Option<(NodeId, usize, usize)> {
     let selected @ (id, a, b) = selected_range(s)?;
     if a == b
-        && let Some(t) = s.ds().ok()?.document_itself().node(id)?.kind.text()
+        && let Some(t) = doc.node(id)?.kind.text()
         && !t.runs.is_empty()
     {
         let at = a.saturating_sub(1);

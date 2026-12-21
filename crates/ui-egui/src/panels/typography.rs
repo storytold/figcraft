@@ -1,9 +1,9 @@
 //! Typography section of the Design panel: font family (searchable, previewed, recent first),
 //! style, size (with common sizes), line height, letter spacing, paragraph spacing, resizing,
 //! alignment, and the Type settings popover (decoration, case, lists, indent, truncation, OpenType
-//! features and variable font axes). While text is being edited with a range selected, character
-//! edits apply to the range (`text.style`, `text.setVariations`); otherwise they apply to whole
-//! layers. Differing values show "Mixed".
+//! features and variable font axes). Character edits apply to the selected characters or, at a
+//! caret in mixed text, to its style run. Other character edits apply to whole layers. Differing
+//! values show "Mixed".
 
 use std::sync::Arc;
 
