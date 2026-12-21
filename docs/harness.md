@@ -92,7 +92,12 @@ offers a few example requests, or the connection choices when nothing is connect
   file must have `00 · Design System`. Without it the agent proposes a design system in a few
   lines and waits for the person to confirm or change it, then calls `design_system` with the spec
   and lays out the foundations and base components on that page (*Design system setup* skill).
-  With it, the agent reads it first. (2) Design with the system. (3) Before finishing, the *Design
+  With it, the agent reads it first. A file that needs none (brand explorations, icon drawing,
+  one-off comps): when the person declines the proposal or says not to ask in this file, the agent
+  calls `design_system` with `skip: true`. That choice is kept in the file itself (document data
+  `figcraft.agent` / `designSystem`, saved, synced and undone like any edit), so later
+  conversations skip step 1 there without asking; `skip: false` brings the proposal back, and
+  asking for a design system still makes the page. (2) Design with the system. (3) Before finishing, the *Design
   review* skill: `design.audit`, `design.fix`, `design.audit` again, then a screenshot for what no
   rule measures, with the score before and after. Small edits to existing layers skip step 1. The
   idea of starting from a design library with variables and themes comes from pen.dev's public
