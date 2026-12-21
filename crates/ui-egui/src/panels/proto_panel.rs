@@ -98,9 +98,25 @@ fn scrub_write(app: &FigApp, slot: &Slot) -> Option<ScrubWrite> {
     Some((crate::colorpicker::OverlayOwner::for_slot(app, slot)?, app.session.ds().ok()?.doc.clone()))
 }
 
-/// A control queue can drain several edits between frames. Split at the first document change
-/// so subsequent requests run with normal command history until the drag resumes.
-pub(crate) fn split_control_scrub(session: &mut Session, ctx: &egui::Context) {
+/// The selection and page a file showed before a request edited it.
+type Shown = (Vec<NodeId>, NodeId);
+
+/// Run a control request beside the opacity scrub held in this window. A control queue can drain
+/// several edits between frames: the first document change of the scrubbed file splits the scrub
+/// there, so later requests run with normal command history until the drag resumes.
+pub(crate) fn beside_scrub<T>(session: &mut Session, ctx: &egui::Context, run: impl FnOnce(&mut Session) -> Result<T, String>) -> Result<T, String> {
+    let document = ctx.data(|d| d.get_temp::<OvbgScrub>(ovbg_scrub_id())).map(|s| s.document);
+    let shown = document.and_then(|uid| session.docs.iter().find(|ds| ds.uid == uid)).map(|ds| (ds.selection.clone(), ds.page));
+    let result = run(session)?;
+    if let Some(shown) = shown {
+        split_control_scrub(session, ctx, shown);
+    }
+    Ok(result)
+}
+
+/// Split the held scrub at the edit a control request made in its file, which showed `shown`
+/// before the request.
+fn split_control_scrub(session: &mut Session, ctx: &egui::Context, shown: Shown) {
     let Some(mut scrub) = ctx.data(|d| d.get_temp::<OvbgScrub>(ovbg_scrub_id())) else { return };
     let Some((_, after)) = &mut scrub.last else { return };
     let Some(index) = session.docs.iter().position(|ds| ds.uid == scrub.document) else { return };
@@ -120,29 +136,33 @@ pub(crate) fn split_control_scrub(session: &mut Session, ctx: &egui::Context) {
             std::sync::Arc::make_mut(&mut it.doc).comments.clone_from(&ds.doc.comments);
             *after = ds.doc.clone();
             ctx.data_mut(|d| d.insert_temp(ovbg_scrub_id(), scrub));
+            // In a live file the receipts go out now, apart from the scrub's undo step.
+            session.live_sync_gesture_start(session.docs[index].uid);
             return;
         }
     }
     // A batch may have switched tabs after editing the scrubbed file.
     let active = std::mem::replace(&mut session.active, index);
-    split_changed_scrub(session, after.clone());
+    split_changed_scrub(session, after.clone(), Some(shown));
     session.active = active;
 }
 
-fn split_changed_scrub(session: &mut Session, after: std::sync::Arc<Document>) {
+fn split_changed_scrub(session: &mut Session, after: std::sync::Arc<Document>, shown: Option<Shown>) {
     if session.ds().is_ok_and(|d| !std::sync::Arc::ptr_eq(&d.doc, &after) && *d.doc != *after) {
-        split_scrub(session, after);
+        split_scrub(session, after, shown);
     }
 }
 
 /// Commit the open opacity scrub as its last write left the file (`after`), then what edits made
 /// elsewhere joined its gesture since (another action moved into its slot) as a step of their own.
-fn split_scrub(session: &mut Session, after: std::sync::Arc<Document>) {
+/// Both steps go back to `shown` when the file showed it before those edits.
+fn split_scrub(session: &mut Session, after: std::sync::Arc<Document>, shown: Option<Shown>) {
     let Ok(ds) = session.ds_mut() else { return };
     if ds.interaction.as_ref().is_none_or(|it| it.label != OVBG_SCRUB) {
         return;
     }
     let joined = std::mem::replace(&mut ds.doc, after);
+    let now = shown.map(|(selection, page)| (std::mem::replace(&mut ds.selection, selection), std::mem::replace(&mut ds.page, page)));
     let _ = session.commit_interaction();
     // Should the second step not open, the file still keeps the joined edits.
     let _ = session.begin_interaction(JOINED);
@@ -150,6 +170,9 @@ fn split_scrub(session: &mut Session, after: std::sync::Arc<Document>) {
         ds.doc = joined;
     }
     let _ = session.commit_interaction();
+    if let (Some((selection, page)), Ok(ds)) = (now, session.ds_mut()) {
+        (ds.selection, ds.page) = (selection, page);
+    }
 }
 
 /// Finish an overlay background opacity scrub whose row went away before the drag ended: its
@@ -184,7 +207,7 @@ pub(crate) fn finish_lost_scrub(app: &mut FigApp, ctx: &egui::Context, drawn_thi
     // Edits made elsewhere since its last write (a reorder that took its row away) are a step of
     // their own.
     match scrub.last {
-        Some((_, after)) => split_scrub(&mut app.session, after),
+        Some((_, after)) => split_scrub(&mut app.session, after, None),
         None => {
             let _ = app.session.commit_interaction();
         }
@@ -1324,14 +1347,14 @@ pub(crate) fn action_fields(app: &mut FigApp, ui: &mut Ui, doc: &Document, page:
                                 Some((was, after)) if Some(&was) == owner.as_ref() => {
                                     // Edits made elsewhere since its last write (a rename of
                                     // another layer) are a step of their own, and the drag goes on.
-                                    split_changed_scrub(&mut app.session, after);
+                                    split_changed_scrub(&mut app.session, after, None);
                                 }
                                 // Another action took the slot during the drag (a reorder or a
                                 // replacement made elsewhere): the drag ends there, as its own undo
                                 // step before that edit, and the rest of it leaves the newcomer alone.
                                 last => {
                                     if let Some((_, after)) = last {
-                                        split_scrub(&mut app.session, after);
+                                        split_scrub(&mut app.session, after, None);
                                     }
                                     if done {
                                         ui.ctx().data_mut(|d| d.remove::<OvbgScrub>(ovbg_scrub_id()));

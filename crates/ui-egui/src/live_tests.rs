@@ -131,22 +131,7 @@ impl Harness {
 
     /// [`welcome`](Self::welcome) for a link that gives `access`.
     pub(crate) fn welcome_as(&mut self, access: figcraft_engine::live::Access) {
-        let info = SessionInfo {
-            role: Role::Guest,
-            me: 2,
-            name: "Ada Lovelace".into(),
-            color: "#14AE5C".into(),
-            file_name: "Shared".into(),
-            pages: vec![],
-            link: "figcraft://join?host=127.0.0.1:47900&file=f&token=t".into(),
-            url: String::new(),
-            address: "127.0.0.1:47900".into(),
-            network: false,
-            access,
-            view: None,
-            comment: None,
-        };
-        self.send(vec![LiveEvent::Welcome { info, peers: vec![Peer { client_id: 1, name: "Hana".into(), color: "#9747FF".into() }] }]);
+        self.send(vec![welcome(access)]);
     }
 
     /// The host's welcome with the document (a session server seeded with this document): it opens
@@ -158,15 +143,8 @@ impl Harness {
 
     /// [`sync`](Self::sync) for a link that gives `access` (the window may leave at once).
     pub(crate) fn sync_as(&mut self, access: figcraft_engine::live::Access) {
-        use figcraft_engine::figcraft_collab::message::{ClientMsg, ServerMsg};
-        use figcraft_engine::figcraft_collab::{Client, Limits, Outgoing, Server};
-        let mut server = Server::new(self.app.session.doc().unwrap().clone(), "", Limits::default());
-        let ClientMsg::Hello(host) = Client::hello("f", "", "Hana", "") else { panic!("no hello") };
-        server.join(host).unwrap();
-        let ClientMsg::Hello(me) = Client::hello("f", "", "Ada", "") else { panic!("no hello") };
-        let (_, outs) = server.join_as(me, access).unwrap();
-        let w = outs.into_iter().find_map(|o| if let Outgoing::To(_, w @ ServerMsg::Welcome { .. }) = o { Some(w) } else { None }).unwrap();
-        self.send(vec![LiveEvent::Sync(w)]);
+        let w = seeded(self.app.session.doc().unwrap(), access);
+        self.send(vec![w]);
         self.frames(2);
     }
 
@@ -188,6 +166,51 @@ impl Harness {
         }
         false
     }
+}
+
+/// Join, through a scripted link, a live session seeded with `s`'s open file, with edit access:
+/// the next frame opens it as a new tab, which is then the synced document.
+pub(crate) fn join_seeded(s: &mut Session) {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    s.live.install(Box::new(Mock(events.clone(), 0)));
+    s.execute("collab.join", &json!({"link": "figcraft://join?host=127.0.0.1:47900&file=f&token=t"})).unwrap();
+    let access = figcraft_engine::live::Access::Edit;
+    let sync = seeded(s.doc().unwrap(), access);
+    events.lock().unwrap().extend([welcome(access), sync]);
+}
+
+/// The host's welcome for the join started last, with a link that gives `access`: you are Ada,
+/// with Hana (the host) here.
+fn welcome(access: figcraft_engine::live::Access) -> LiveEvent {
+    let info = SessionInfo {
+        role: Role::Guest,
+        me: 2,
+        name: "Ada Lovelace".into(),
+        color: "#14AE5C".into(),
+        file_name: "Shared".into(),
+        pages: vec![],
+        link: "figcraft://join?host=127.0.0.1:47900&file=f&token=t".into(),
+        url: String::new(),
+        address: "127.0.0.1:47900".into(),
+        network: false,
+        access,
+        view: None,
+        comment: None,
+    };
+    LiveEvent::Welcome { info, peers: vec![Peer { client_id: 1, name: "Hana".into(), color: "#9747FF".into() }] }
+}
+
+/// The host's welcome with `doc` (a session server seeded with it) for a guest with `access`.
+fn seeded(doc: &figcraft_doc::Document, access: figcraft_engine::live::Access) -> LiveEvent {
+    use figcraft_engine::figcraft_collab::message::{ClientMsg, ServerMsg};
+    use figcraft_engine::figcraft_collab::{Client, Limits, Outgoing, Server};
+    let mut server = Server::new(doc.clone(), "", Limits::default());
+    let ClientMsg::Hello(host) = Client::hello("f", "", "Hana", "") else { panic!("no hello") };
+    server.join(host).unwrap();
+    let ClientMsg::Hello(me) = Client::hello("f", "", "Ada", "") else { panic!("no hello") };
+    let (_, outs) = server.join_as(me, access).unwrap();
+    let w = outs.into_iter().find_map(|o| if let Outgoing::To(_, w @ ServerMsg::Welcome { .. }) = o { Some(w) } else { None }).unwrap();
+    LiveEvent::Sync(w)
 }
 
 pub(crate) fn texts(shapes: &[Shape]) -> Vec<(String, Pos2, egui::Vec2)> {

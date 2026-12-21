@@ -703,6 +703,46 @@ fn marking_a_comment_read_during_a_held_scrub_survives_undo() {
     assert_eq!(undo_steps(&u), steps);
 }
 
+/// In a live file the receipt goes out apart from the scrub: undo takes back only the opacity.
+#[test]
+fn a_comment_read_during_a_held_scrub_stays_read_through_live_undo() {
+    let mut s = Session::new();
+    let (_, _, btn) = build(&mut s);
+    s.execute("comment.add", &json!({"x": 0, "y": 0, "text": "Check opacity", "author": "Sam"})).unwrap();
+    crate::live_tests::join_seeded(&mut s);
+    let mut u = Ui::new(s);
+    assert!(u.app.session.ds().is_ok_and(|d| u.app.session.live_doc(d.uid)), "the synced file is in front");
+    u.app.ui.right_tab = crate::RightTab::Prototype;
+    u.app.run("select.set", json!({"ids": [btn]})).unwrap();
+    open_editor(&mut u, btn);
+    let unread = |u: &Ui| u.app.session.doc().unwrap().comments[0].is_unread("You");
+    assert!(unread(&u));
+    let (from, _) = start_scrub(&mut u, btn);
+    crate::control::handle(&mut u.app, &u.ctx, "engine.execute", &json!({"command": "comment.markRead", "params": {"author": "You"}})).unwrap();
+    u.frame(vec![pointer(pos2(from.x + 40.0, from.y), false)]);
+    settle(&mut u);
+    assert!(u.app.session.undo().unwrap());
+    assert!(!unread(&u), "the comment stays read");
+    assert_eq!(background(&u, btn).unwrap().a, dim().a, "the opacity is back");
+}
+
+/// Undoing a layer a control request made during a held scrub selects what was selected before it.
+#[test]
+fn undoing_a_layer_made_during_a_held_scrub_selects_what_was_selected() {
+    let (mut u, _, _, btn) = setup();
+    let (from, scrubbed) = start_scrub(&mut u, btn);
+    let request = json!({"command": "shape.rectangle", "params": {"x": 600, "y": 300, "width": 40, "height": 40}});
+    let rect = id(crate::control::handle(&mut u.app, &u.ctx, "engine.execute", &request).unwrap());
+    assert_eq!(u.app.session.ds().unwrap().selection, vec![rect], "the new layer is selected");
+    u.frame(vec![pointer(pos2(from.x + 40.0, from.y), false)]);
+    settle(&mut u);
+    assert!(u.app.session.undo().unwrap());
+    let ds = u.app.session.ds().unwrap();
+    assert!(ds.doc.node(rect).is_none(), "the layer is gone");
+    assert_eq!(ds.selection, vec![btn], "the overlay's trigger is selected again");
+    assert_eq!(background(&u, btn).unwrap().a, scrubbed, "the scrub stays");
+}
+
 /// Delete during a drag of the picker's alpha finishes the drag first: the first undo brings the
 /// interaction back at the dragged opacity, the second restores the opacity it had.
 #[test]
