@@ -39,11 +39,11 @@ fn known_assets(counts: Vec<(String, u32)>) -> Vec<(String, u32)> {
 }
 
 /// A kept list of statistics, or an empty one when it is missing or damaged (it starts over).
-fn read_kept<T: serde::de::DeserializeOwned>(path: &Path) -> Vec<T> {
+fn read_kept<T: serde::de::DeserializeOwned>(path: &Path, max_bytes: u64) -> Vec<T> {
     if !path.exists() {
         return Vec::new();
     }
-    let bytes = match disk::read_capped(path, MAX_USAGE_FILE) {
+    let bytes = match disk::read_capped(path, max_bytes) {
         Ok(b) => b,
         Err(e) => {
             log::warn!("{}: starting its statistics over ({e})", path.display());
@@ -203,9 +203,13 @@ impl Store {
             return Ok(None);
         }
         if !self.usage.contains_key(file) {
-            let path = self.dir(file).join(USAGE);
             let dir = self.dir(file);
-            let (list, weeks, asset_weeks) = (read_kept(&path), read_kept(&dir.join(ACTIONS)), read_kept(&dir.join(ASSET_ACTIONS)));
+            // Keep detail and totals in one atomic snapshot. Allow 160 bytes per variant for
+            // two decimal u64 IDs, a u32 count, and pretty-printed JSON including indentation.
+            const DETAIL_BYTES: u64 = (MAX_USERS * MAX_REPORTED * 160) as u64;
+            let list = read_kept(&dir.join(USAGE), MAX_USAGE_FILE + DETAIL_BYTES);
+            let weeks = read_kept(&dir.join(ACTIONS), MAX_USAGE_FILE);
+            let asset_weeks = read_kept(&dir.join(ASSET_ACTIONS), MAX_USAGE_FILE);
             self.usage.insert(file.to_string(), UsageCache { list, weeks, asset_weeks, dirty: false, written: now() });
         }
         Ok(self.usage.get_mut(file))

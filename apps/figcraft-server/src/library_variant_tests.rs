@@ -5,6 +5,7 @@
 use std::time::{Duration, Instant};
 
 use figcraft_collab::message::{LibraryReply, LibraryReq, Usage};
+use figcraft_collab_net::hub::Backend;
 use figcraft_collab_net::{NetLimits, manage};
 use figcraft_doc::NodeId;
 use figcraft_engine::Session;
@@ -12,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::hardening_tests::archive;
 use crate::store::Store;
-use crate::test_util::{TempDir, config, publish, session, snapshot};
+use crate::test_util::{TempDir, config, join, live, publish, pump, session, snapshot};
 
 fn ex(s: &mut Session, cmd: &str, p: Value) -> Value {
     s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"))
@@ -100,6 +101,15 @@ fn a_sets_usage_breaks_down_by_variant() {
     assert_eq!(set["unknownVariantInstances"], 3);
     assert_eq!(variants(&u).iter().map(|v| v.1).sum::<u64>(), 3);
 
+    // A colleague publishes an unused variant while Ada has version two cached.
+    let mut colleague = join(&p.edit, "Lee");
+    pump(&mut [&mut a, &mut colleague], "the other maintainer", |s| live(s[1]) && s[1].doc().unwrap().node(removed).is_none());
+    let added = id(&ex(&mut colleague, "component.addVariant", json!({"ids": [set_id], "property": "Property 1", "value": "New"})));
+    assert_eq!(ex(&mut colleague, "library.publishToServer", json!({}))["version"], 3);
+    let u = ex(&mut a, "library.usage", json!({}));
+    assert_eq!(u["components"][0]["instances"], 6);
+    assert!(u["components"][0]["variants"].as_array().unwrap().contains(&json!({"id": added, "name": "Property 1=New", "instances": 0})));
+
     server.stop();
 }
 
@@ -128,4 +138,31 @@ fn variant_detail_has_its_own_report_budget() {
     // When an older client next reports the file, its totals replace the detailed snapshot.
     store.report_usage(&file.id, usage).unwrap();
     assert!(store.library_usage_with_variants(&file.id).unwrap()[0].1.is_empty());
+}
+
+#[test]
+fn full_variant_usage_reports_survive_restart() {
+    let dir = TempDir::new("library-variant-restart");
+    let cfg = config(dir.path());
+    let mut store = Store::open(dir.path(), cfg.store()).unwrap();
+    let (file, ..) = store.publish("Library", &snapshot("Library")).unwrap();
+    store.publish_library(&file.id, &archive(0, 0)).unwrap();
+    let set = NodeId(1000);
+    let mut components: Vec<_> = (1..1000).map(|i| (NodeId(i), 1)).collect();
+    components.push((set, 1000));
+    let variants: Vec<_> = (1001..=2000).map(|i| ((set, NodeId(i)), 1)).collect();
+    for i in 0..150 {
+        let usage = Usage { file: format!("File {i}"), components: components.clone() };
+        store.report_usage_with_variants(&file.id, usage, variants.clone()).unwrap();
+    }
+    store.stop(Vec::new());
+    drop(store);
+
+    let mut store = Store::open(dir.path(), cfg.store()).unwrap();
+    let reports = store.library_usage_with_variants(&file.id).unwrap();
+    assert_eq!(reports.len(), 150);
+    for (file, detail) in reports {
+        assert_eq!(file.usage.components, components);
+        assert_eq!(detail, variants);
+    }
 }

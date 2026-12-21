@@ -521,7 +521,18 @@ fn usage_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => s.server_link().ok_or_else(|| bad(cmd, "name an enabled team library, or open this file from its server"))?,
     };
-    let lib = s.load_library(&link)?;
+    let cached = s.libraries.cached(&link).and_then(|lib| lib.ok()).cloned();
+    let have = cached.as_ref().map(|lib| lib.manifest.version);
+    let lib = match s.library_request(&link, LibraryReq::Fetch { have, usage: None })? {
+        LibraryReply::Library { archive, .. } => {
+            let lib = Arc::new(read_archive(&archive).map_err(EngineError::Other)?);
+            s.libraries.insert(&link, Ok(lib.clone()));
+            lib
+        }
+        LibraryReply::Unchanged { version } if have == Some(version) => cached.ok_or_else(|| bad(cmd, "no cached library"))?,
+        LibraryReply::Empty => return Err(bad(cmd, crate::library_server::NO_LIBRARY)),
+        other => return Err(unexpected(&other)),
+    };
     let files = match s.library_request(&link, LibraryReq::UsageWithVariants)? {
         LibraryReply::UsageWithVariants(f) => f,
         LibraryReply::Usage(f) => f.into_iter().map(|row| (row, Vec::new())).collect(),
