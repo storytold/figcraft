@@ -1808,8 +1808,9 @@ pub struct ExportSetting {
     pub pdf_quality: PdfImageQuality,
 }
 
-/// How a PDF export compresses its images: smaller files at lower quality. Vector content and text
-/// are the same at every quality.
+/// How a PDF export compresses its images: smaller files at lower quality. Page size is the same at
+/// every quality, and so are text and vectors, except those a layer effect draws into one image
+/// with a picture, which are compressed with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum PdfImageQuality {

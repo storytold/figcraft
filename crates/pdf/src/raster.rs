@@ -28,7 +28,7 @@ fn contains_image_fill(doc: &Document, n: &Node) -> bool {
     if !n.visible || n.opacity <= 0.0 {
         return false;
     }
-    if n.fills.iter().any(|p| p.visible && p.opacity > 0.0 && matches!(p.kind, PaintKind::Image(_))) {
+    if n.paints().any(|p| p.visible && p.opacity > 0.0 && matches!(p.kind, PaintKind::Image(_))) {
         return true;
     }
     !n.hides_contents()

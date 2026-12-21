@@ -401,7 +401,7 @@ fn tools() -> Vec<Value> {
                     "bleedMarks": boolean("PDF: bleed marks"),
                     "cmyk": boolean("PDF: CMYK colour instead of RGB"),
                     "outputIntent": boolean("PDF: CMYK colour (turns `cmyk` on) with the profile of its conversion as the file's output intent, so viewers and print software know which colours the CMYK stands for"),
-                    "pdfQuality": {"type": "string", "enum": ["low", "medium", "high"], "description": "PDF: how much images are compressed (default medium; high keeps them as they are). Text, vectors and page size stay the same"},
+                    "pdfQuality": {"type": "string", "enum": ["low", "medium", "high"], "description": "PDF: how much images are compressed (default medium; high keeps them as they are). Page size stays the same, and text and vectors too, except those a layer effect draws into one image with a picture, compressed with it"},
                     "contentsOnly": boolean("Only the layers themselves (default true); false also draws every other layer that shows in their area"),
                     "includeBoundingBox": boolean("Export the layers' own boxes, cutting off shadows and outside strokes (default false)"),
                     "svgOutlineText": boolean("SVG: text as outlines (default true); false keeps `<text>` elements"),
