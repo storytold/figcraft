@@ -90,6 +90,12 @@ fn a_variant_shows_its_sets_guidance_and_its_own_note_each_named() {
     // A set and its variant can share a name: the role still tells the notes apart.
     ok(&mut s, "node.set", json!({"id": v[1], "props": {"name": "Button"}}));
     assert_eq!(description(&s, inst), "Set Button: Use one per form\n\nVariant Button: Only on hover");
+    use crate::components::{NoteSource, component_docs_with_labels};
+    let (localized, _) = component_docs_with_labels(s.doc().unwrap(), inst, |source, name, note| match source {
+        NoteSource::Set => format!("{name} (ensemble) — {note}"),
+        NoteSource::Variant => format!("{name} (variante) — {note}"),
+    });
+    assert_eq!(localized, "Button (ensemble) — Use one per form\n\nButton (variante) — Only on hover");
     // A variant without its own note shows the set's guidance once.
     assert_eq!(description(&s, v[0]), "Use one per form");
     ok(&mut s, "node.set", json!({"id": v[1], "props": {"description": "Use one per form"}}));

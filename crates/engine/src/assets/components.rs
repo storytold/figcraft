@@ -290,16 +290,31 @@ pub fn variant_set(doc: &Document, component: NodeId) -> Option<NodeId> {
     doc.node(component).and_then(|c| c.parent).filter(|p| doc.node(*p).is_some_and(|n| matches!(n.kind, NodeKind::ComponentSet { .. })))
 }
 
+/// The source of a note when displaying both descriptions of a variant.
+#[derive(Clone, Copy)]
+pub enum NoteSource {
+    Set,
+    Variant,
+}
+
 /// The description and documentation link shown for `id` (trimmed, empty when none): a component's
 /// or set's own, an instance's main component's. A variant's link comes before its set's. A
 /// variant shows its set's description and its own, each under its role and layer name ("Set
 /// Button: …"), set first; with only one of them (or both the same), that one unlabelled.
 pub fn component_docs(doc: &Document, id: NodeId) -> (String, String) {
+    component_docs_with_labels(doc, id, |source, name, note| match source {
+        NoteSource::Set => format!("Set {name}: {note}"),
+        NoteSource::Variant => format!("Variant {name}: {note}"),
+    })
+}
+
+/// As [`component_docs`], using the caller's label format for distinct set and variant notes.
+pub fn component_docs_with_labels(doc: &Document, id: NodeId, label: impl Fn(NoteSource, &str, &str) -> String) -> (String, String) {
     let main = match doc.node(id).map(|n| &n.kind) {
         Some(NodeKind::Instance { component, .. }) => *component,
         _ => id,
     };
-    let mut notes: Vec<(&str, &str, &str)> = Vec::new();
+    let mut notes = Vec::new();
     let mut url = String::new();
     let set = doc.node(main).filter(|n| matches!(n.kind, NodeKind::Component { .. })).and_then(|_| variant_set(doc, main));
     for c in [Some(main), set].into_iter().flatten() {
@@ -308,7 +323,7 @@ pub fn component_docs(doc: &Document, id: NodeId) -> (String, String) {
         let d = d.trim();
         if !d.is_empty() && notes.iter().all(|(_, _, o)| *o != d) {
             // Names can match, so the role tells the family-wide note from the variant's.
-            let role = if c == main { "Variant" } else { "Set" };
+            let role = if c == main { NoteSource::Variant } else { NoteSource::Set };
             notes.insert(0, (role, n.name.trim(), d));
         }
         if url.is_empty() {
@@ -317,7 +332,7 @@ pub fn component_docs(doc: &Document, id: NodeId) -> (String, String) {
     }
     let description = match notes.as_slice() {
         [(_, _, d)] => d.to_string(),
-        _ => notes.iter().map(|(role, name, d)| format!("{role} {name}: {d}")).collect::<Vec<_>>().join("\n\n"),
+        _ => notes.iter().map(|(role, name, d)| label(*role, name, d)).collect::<Vec<_>>().join("\n\n"),
     };
     (description, url)
 }
