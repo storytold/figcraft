@@ -303,13 +303,36 @@ pub fn unreadable(name: &str) -> String {
     i18n::trf("Couldn't read {name}.", &[("name", &name)])
 }
 
-/// Whether the file at `path`, dropped or pasted from another app, can't be read because FigCraft
-/// runs in its Flatpak (`sandboxed`) and the file isn't in a folder the Flatpak can see. Another app
-/// hands over the file's path on the host; in the sandbox only the host folders granted in
-/// `packaging/linux/flatpak` are there, so the path of a file anywhere else is reported missing.
-/// Any other error (no permission, not a folder) isn't blamed on the sandbox.
+/// Whether the file at `path`, dropped from another app, can't be read because FigCraft runs in
+/// its Flatpak (`sandboxed`) and the file isn't in a folder the Flatpak can see. Another app hands
+/// over the file's path on the host; in the sandbox only the host folders granted in
+/// `packaging/linux/flatpak` are there.
+///
+/// A guess from what the sandbox shows: the file is missing, and so is its folder, or its folder is
+/// one the sandbox has without the host's files in it (the home folder, `/tmp`, `/var/tmp`). A file
+/// missing from a folder the sandbox shows with the host's files (deleted or renamed after the drag
+/// began) keeps the usual message. It guesses wrong for a file whose folder was deleted too (blamed
+/// on the sandbox), and for one directly in another folder the sandbox only makes on the way to a
+/// granted one, such as `~/.local/share` or `/run/user/<uid>` (not blamed). Any other error (no
+/// permission, not a folder) isn't blamed on the sandbox.
 pub(crate) fn hidden_by_sandbox(path: &std::path::Path, sandboxed: bool) -> bool {
-    sandboxed && path.is_absolute() && matches!(path.try_exists(), Ok(false))
+    if !sandboxed {
+        return false;
+    }
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let stub_folders: Vec<&std::path::Path> = home.as_deref().into_iter().chain(["/tmp", "/var/tmp"].map(std::path::Path::new)).collect();
+    hidden_in_sandbox(path, &stub_folders)
+}
+
+/// [`hidden_by_sandbox`] inside the sandbox. `stub_folders` are the folders it has without the
+/// host's files in them; each is compared as the folder it resolves to, so a home folder reached
+/// through a link (`/home` to `/var/home`) still counts.
+pub(crate) fn hidden_in_sandbox(path: &std::path::Path, stub_folders: &[&std::path::Path]) -> bool {
+    let missing = |p: &std::path::Path| matches!(p.try_exists(), Ok(false));
+    let is_stub = |folder: &std::path::Path| {
+        folder.canonicalize().is_ok_and(|folder| stub_folders.iter().any(|stub| stub.canonicalize().is_ok_and(|stub| stub == folder)))
+    };
+    path.is_absolute() && missing(path) && path.parent().is_some_and(|folder| missing(folder) || is_stub(folder))
 }
 
 /// What the user is told about file `name` that [`hidden_by_sandbox`]: why, and the folders the
