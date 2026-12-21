@@ -13,7 +13,7 @@
 //! servers they reach are the ones allowed there (`Prefs::agent_servers`; none by default).
 
 use std::any::Any;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -68,7 +68,7 @@ impl Agents {
             forward,
             forwarding: None,
             folders: Arc::new(Mutex::new(no_folders())),
-            default_folder: craft_control::agents::default_folder(APP_NAME),
+            default_folder: app_default_folder(),
             servers: Vec::new(),
         }
     }
@@ -120,10 +120,8 @@ impl Agents {
             let roots = if link.status().port.is_none() {
                 no_folders()
             } else {
-                let folders = settings.folders_with(self.default_folder.as_deref());
-                let text = |p: &Option<PathBuf>| p.iter().map(|p| p.display().to_string()).collect::<Vec<_>>();
-                match Roots::new(&text(&folders.read), &text(&folders.write)) {
-                    Ok(roots) => Arc::new(roots.with_allowed_servers(self.servers.clone())),
+                match folder_roots(settings, self.default_folder.as_deref(), &self.servers) {
+                    Ok(roots) => Arc::new(roots),
                     Err(e) => {
                         link.note(LinkProblem::App(format!("Agents can't open or save files: {e}")));
                         no_folders()
@@ -141,5 +139,57 @@ impl Agents {
     /// The folders agent requests may open from and save to now.
     pub fn folders(&self) -> Arc<Roots> {
         self.folders.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The folder agents use when the settings name none.
+    pub fn default_folder(&self) -> Option<&Path> {
+        self.default_folder.as_deref()
+    }
+}
+
+/// FigCraft's default agent folder, `Documents/ArtCraft/Agents/FigCraft`.
+pub fn app_default_folder() -> Option<PathBuf> {
+    craft_control::agents::default_folder(APP_NAME)
+}
+
+/// The agent folders as roots: the folders `settings` name, `default` for an empty one, reaching
+/// only the collaboration `servers` allowed.
+fn folder_roots(settings: &AgentSettings, default: Option<&Path>, servers: &[String]) -> Result<Roots, String> {
+    let folders = settings.folders_with(default);
+    let text = |p: &Option<PathBuf>| p.iter().map(|p| p.display().to_string()).collect::<Vec<_>>();
+    Ok(Roots::new(&text(&folders.read), &text(&folders.write))?.with_allowed_servers(servers.to_vec()))
+}
+
+/// The folders the Agent tab's own agent is confined to while the window has no automation roots
+/// of its own (#3866): the same agent folders an outside agent gets, whether or not agents may
+/// connect, in Ask and in Auto mode.
+#[derive(Default)]
+pub struct InAppFolders {
+    /// The settings and servers [`Self::roots`] was made from.
+    made_from: Option<(AgentSettings, Vec<String>, Option<PathBuf>)>,
+    roots: Option<Arc<Roots>>,
+}
+
+impl InAppFolders {
+    /// The roots for `settings`, `default` and `servers`, made again only when they changed or the
+    /// last try failed. Folders that can't be opened leave the agent no files at all, never every
+    /// file.
+    pub fn roots(&mut self, settings: &AgentSettings, default: Option<&Path>, servers: &[String]) -> Arc<Roots> {
+        let key = (settings.clone(), servers.to_vec(), default.map(Path::to_path_buf));
+        if self.made_from.as_ref() != Some(&key) || self.roots.is_none() {
+            match folder_roots(settings, default, servers) {
+                Ok(roots) => {
+                    self.roots = Some(Arc::new(roots));
+                    self.made_from = Some(key);
+                }
+                // Not kept: the next waiting call tries again, so a folder that appears is used.
+                Err(e) => {
+                    log::warn!("the Agent tab's agent can't open or save files: {e}");
+                    self.roots = None;
+                    self.made_from = None;
+                }
+            }
+        }
+        self.roots.clone().unwrap_or_else(no_folders)
     }
 }

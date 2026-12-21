@@ -1,6 +1,7 @@
 //! Team libraries end to end over loopback, with the server in-process on a temporary data
 //! directory: a file publishes its library to the server, another file enables it with a view
-//! link, places a component and overrides it; the library is republished with a change, the other
+//! link, places a component and overrides it; the library is republished with a change made on a
+//! branch (refused from the branch, published from main after the merge), the other
 //! file's app notices in the background and accepts the update (the override stays); usage counts;
 //! view links can't publish; junk library requests are refused and the server keeps serving.
 
@@ -100,8 +101,13 @@ fn publish_enable_update_and_usage() {
     assert_eq!(fill(&b, inst), "0000FF");
     assert_eq!(ex(&mut b, "library.list", json!({}))["libraries"][0]["server"], true);
 
-    // Ada changes the Button and publishes again; nothing more to publish after that.
+    // Ada changes the Button on a branch: no publish from there. Merged, main publishes it; nothing
+    // more to publish after that.
+    let branch = ex(&mut a, "branch.create", json!({"name": "Green"}))["id"].clone();
     ex(&mut a, "node.set", json!({"id": button, "props": {"fill": "#00ff00"}}));
+    let e = a.execute("library.publishToServer", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("merge"), "{e}");
+    ex(&mut a, "branch.merge", json!({"id": branch}));
     assert_eq!(ex(&mut a, "library.publishToServer", json!({}))["version"], 2);
     let e = a.execute("library.publishToServer", &json!({})).unwrap_err().to_string();
     assert!(e.contains("no changes"), "{e}");

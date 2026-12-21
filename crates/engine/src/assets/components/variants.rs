@@ -26,6 +26,33 @@ pub fn variant_conflicts(doc: &Document, set: NodeId) -> Vec<Vec<NodeId>> {
     by.into_values().filter(|v| v.len() > 1).collect()
 }
 
+/// Variants of a set whose name isn't a list of `Property=Value` pairs (a part without `=`, without
+/// a property name, or naming a property again), in layer order: those parts are ignored, so a
+/// value only such a name gives can't be chosen on an instance. A set without variant properties
+/// (deleting its last one names every variant "Default") has none.
+pub fn malformed_variants(doc: &Document, set: NodeId) -> Vec<NodeId> {
+    let kids = doc.node(set).map(|s| s.children.as_slice()).unwrap_or_default();
+    let names: Vec<(NodeId, &str)> =
+        kids.iter().filter_map(|c| doc.node(*c).filter(|n| matches!(n.kind, NodeKind::Component { .. })).map(|n| (*c, n.name.as_str()))).collect();
+    if names.iter().all(|(_, name)| *name == "Default") {
+        return Vec::new();
+    }
+    let malformed = |name: &str| {
+        let mut keys = Vec::new();
+        name.split(',').any(|kv| match kv.split_once('=') {
+            Some((k, _)) => {
+                let k = k.trim();
+                k.is_empty() || keys.contains(&k) || {
+                    keys.push(k);
+                    false
+                }
+            }
+            None => true,
+        })
+    };
+    names.into_iter().filter(|&(_, name)| malformed(name)).map(|(c, _)| c).collect()
+}
+
 /// Parse a variant name "Size=Large, State=Hover" into pairs.
 pub fn variant_props(name: &str) -> BTreeMap<String, String> {
     name.split(',')
@@ -84,6 +111,24 @@ pub fn find_variant(doc: &Document, set: NodeId, wanted: &BTreeMap<String, Strin
         return Some(exact);
     }
     s.children.iter().copied().filter(|c| score(c).is_some()).max_by_key(|c| score(c).unwrap_or(0))
+}
+
+/// The variant in `set` with every `given` value that keeps the most of `wanted` (the first on a
+/// tie), so switching one property in a set that lacks the combination still switches it;
+/// [`find_variant`] of `wanted` when no variant has all of `given`.
+pub fn find_variant_keeping(doc: &Document, set: NodeId, given: &BTreeMap<String, String>, wanted: &BTreeMap<String, String>) -> Option<NodeId> {
+    let mut best: Option<(usize, NodeId)> = None;
+    for c in &doc.node(set)?.children {
+        let Some(p) = doc.node(*c).map(|n| variant_props(&n.name)) else { continue };
+        if !given.iter().all(|(k, v)| p.get(k) == Some(v)) {
+            continue;
+        }
+        let score = wanted.iter().filter(|(k, v)| p.get(*k) == Some(*v)).count();
+        if best.is_none_or(|(b, _)| score > b) {
+            best = Some((score, *c));
+        }
+    }
+    best.map(|(_, c)| c).or_else(|| find_variant(doc, set, wanted))
 }
 
 /// Check that every instance mirrors its main's layer structure (tests and diagnostics): each

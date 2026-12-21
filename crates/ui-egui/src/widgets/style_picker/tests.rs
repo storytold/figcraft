@@ -305,12 +305,12 @@ fn local_style_drops_move_into_the_folder_above() {
     let (a, b, c) = (st("a", "Top"), st("b", "Brand/One"), st("c", "Brand/Two"));
     let shown = [&a, &b, &c];
     // `Top` dropped between One and Two: into Brand, before Two.
-    assert_eq!(drop_move(&shown, 0, 1), Some(json!({"styles": ["a"], "folder": "Brand", "before": "c"})));
+    assert_eq!(drop_move(&shown, &shown, 0, 1), Some(json!({"styles": ["a"], "folder": "Brand", "before": "c"})));
     // Two dropped at the top: the folder of the style below it (none), before Top.
-    assert_eq!(drop_move(&shown, 2, 0), Some(json!({"styles": ["c"], "folder": "", "before": "a"})));
+    assert_eq!(drop_move(&shown, &shown, 2, 0), Some(json!({"styles": ["c"], "folder": "", "before": "a"})));
     // One dropped last: Brand, at the end.
-    assert_eq!(drop_move(&shown, 1, 2), Some(json!({"styles": ["b"], "folder": "Brand"})));
-    assert_eq!(drop_move(&shown, 5, 0), None);
+    assert_eq!(drop_move(&shown, &shown, 1, 2), Some(json!({"styles": ["b"], "folder": "Brand"})));
+    assert_eq!(drop_move(&shown, &shown, 5, 0), None);
 }
 
 #[test]
@@ -326,7 +326,8 @@ fn local_styles_list_draws_by_type_and_folder() {
     let mut t = 0.0;
     // Nothing selected: the Design panel shows the page, with Local styles; a folder rename in
     // progress draws its field.
-    ctx.data_mut(|d| d.insert_temp(folder_rename_id(), "Brand".to_string()));
+    let primary = app.session.doc().unwrap().style("Brand/Primary").unwrap().id.clone();
+    ctx.data_mut(|d| d.insert_temp(folder_rename_id(), primary));
     for _ in 0..3 {
         frame(&ctx, &mut app, &mut t);
     }
@@ -431,8 +432,10 @@ fn local_style_folder_can_be_named_entirely_from_the_keyboard() {
         let row = text_at(&texts, name);
         assert_eq!(texts.iter().any(|(text, p)| text == "✓" && p.x > row.x && (p.y - row.y).abs() < 2.0), selected, "{name}");
     }
-    style_key(&mut u, Key::ArrowDown, Modifiers::NONE);
-    assert_eq!(crate::a11y::focused_name(&u.ctx), "New folder");
+    for item in ["Copy style", "New folder"] {
+        style_key(&mut u, Key::ArrowDown, Modifiers::NONE);
+        assert_eq!(crate::a11y::focused_name(&u.ctx), item);
+    }
     style_key(&mut u, Key::Enter, Modifiers::NONE);
     u.frame(vec![egui::Event::Text("Tones".into())]);
     style_key(&mut u, Key::Enter, Modifiers::NONE);
@@ -495,6 +498,27 @@ fn a_new_folder_gathers_the_picked_local_styles_in_one_undoable_step() {
     // One undo restores both names.
     u.app.run("edit.undo", json!({}));
     assert_eq!(names(&u), [Some("Red".to_string()), Some("Primary/Red".into()), Some("Blue".into())]);
+}
+
+#[test]
+fn renaming_a_folder_in_one_style_type_leaves_the_same_folder_of_another_type() {
+    let mut s = Session::new();
+    s.execute("style.create", &json!({"type": "paint", "name": "Brand/Red", "value": [{"type": "solid", "color": "#F24822"}]})).unwrap();
+    s.execute("style.create", &json!({"type": "text", "name": "Brand/Body", "value": {"fontFamily": "Inter", "fontSize": 14}})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    // Text styles are listed first, so the colour section's caption is the last "Brand".
+    let texts = drawn_texts(&mut u);
+    let paint_folder = texts.iter().rev().find(|(t, _)| t == "Brand").map(|(_, p)| *p).unwrap();
+    style_click(&mut u, paint_folder, egui::PointerButton::Secondary, egui::Modifiers::NONE);
+    let item = text_at(&drawn_texts(&mut u), "Rename folder");
+    click(&mut u, item);
+    u.frame(vec![]);
+    style_key(&mut u, egui::Key::A, egui::Modifiers::COMMAND);
+    u.frame(vec![egui::Event::Text("Palette".into())]);
+    style_key(&mut u, egui::Key::Enter, egui::Modifiers::NONE);
+    let names: Vec<_> = u.app.session.doc().unwrap().styles.iter().map(|s| s.name.clone()).collect();
+    assert_eq!(names, ["Palette/Red", "Brand/Body"]);
 }
 
 #[test]
@@ -922,6 +946,96 @@ fn style_picker_icon_buttons_paint_16pt() {
 }
 
 #[test]
+fn fill_opens_the_linked_style_in_its_library_and_reuses_the_tab() {
+    let path = std::env::temp_dir().join(format!("figcraft-style-source-{}.figcraft", std::process::id()));
+    let mut publisher = Session::new();
+    publisher.execute("style.create", &json!({"type": "paint", "name": "Sand", "value": "#ffcc00"})).unwrap();
+    publisher.execute("style.create", &json!({"type": "paint", "name": "Ocean", "value": "#00ffff"})).unwrap();
+    let sand = publisher.doc().unwrap().style("Sand").unwrap().id.clone();
+    let source = publisher.doc().unwrap().style("Ocean").unwrap().id.clone();
+    publisher.execute("library.publish", &json!({})).unwrap();
+    publisher.execute("file.saveAs", &json!({"path": path})).unwrap();
+
+    let mut s = Session::new();
+    s.execute("style.create", &json!({"type": "paint", "name": "Paper", "value": "#ffffff"})).unwrap();
+    let local = s.execute("style.create", &json!({"type": "paint", "name": "Ocean", "value": "#ff0000"})).unwrap();
+    assert_eq!(local["id"], source.as_str());
+    let rect = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [rect]})).unwrap();
+    s.execute("library.add", &json!({"path": path})).unwrap();
+    let library = s.doc().unwrap().libraries.enabled[0].id.clone();
+    s.execute("library.applyStyle", &json!({"library": library, "style": source, "target": "fill", "ids": [rect]})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    let follow = |u: &mut crate::layers_drag_tests::Ui, grid| {
+        u.app.ui.style_grid = grid;
+        open_for_selection(&mut u.app, StyleSlot::Fill, None);
+        let button = crate::panel_width_tests::control(u, egui::accesskit::Role::Button, "Open style in library").unwrap();
+        click(u, button);
+        assert_eq!(u.app.session.docs.len(), 2);
+        assert_eq!(u.app.session.active, 1);
+        u.app.ui.style_picker.as_ref().and_then(|p| p.edit.clone())
+    };
+    let edit = follow(&mut u, false).unwrap();
+    assert_eq!((&edit.id, edit.name.as_str()), (&source, "Ocean"));
+    u.app.run("style.update", json!({"style": sand, "name": source})).unwrap();
+    let paint = text_at(&drawn_texts(&mut u), "00FFFF  100%");
+    click(&mut u, paint);
+    assert!(matches!(&u.app.ui.picker, Some(PickerTarget::Style { id, .. }) if id == &source));
+    // A description typed in the source's editor stays in the source when the consumer comes back
+    // to the front with the editor still open.
+    u.app.ui.style_picker.as_mut().and_then(|p| p.edit.as_mut()).unwrap().description = "From the library".into();
+    u.app.run("doc.switch", json!({"index": 0})).unwrap();
+    u.frame(vec![]);
+    assert!(u.app.ui.style_picker.is_none(), "the editor closes with its file");
+    assert!(u.app.ui.picker.is_none(), "its paint editor closes too");
+    let description = |u: &crate::layers_drag_tests::Ui, i: usize| by_id(&u.app.session.docs[i].doc, &source).unwrap().description.clone();
+    assert_eq!((description(&u, 0), description(&u, 1)), (String::new(), "From the library".into()));
+
+    // An unsaved rename shows, and an earlier style named as the target's id is not it.
+    u.app.run("doc.switch", json!({"index": 1})).unwrap();
+    assert!(by_id(u.app.session.doc().unwrap(), &sand).unwrap().description.is_empty());
+    u.app.run("style.update", json!({"style": source, "name": "Renamed"})).unwrap();
+    u.app.run("doc.switch", json!({"index": 0})).unwrap();
+    let edit = follow(&mut u, true).unwrap();
+    assert_eq!((&edit.id, edit.name.as_str()), (&source, "Renamed"));
+
+    // The source tab in a window of its own: that window comes to the front with the editor.
+    u.ctx.set_embed_viewports(false);
+    let window = crate::windows::open(&mut u.app, &u.ctx, Some(1), None, None).unwrap();
+    u.app.windows.focused = 0;
+    u.frame(vec![]);
+    // Even from Home: the window leaves it for the editor, as a tab click does.
+    crate::windows::as_window(&mut u.app, window, |app| app.ui.home = true).unwrap();
+    open_for_selection(&mut u.app, StyleSlot::Fill, None);
+    let button = crate::panel_width_tests::control(&mut u, egui::accesskit::Role::Button, "Open style in library").unwrap();
+    click(&mut u, button);
+    assert_eq!(u.app.session.docs.len(), 2, "the tab is reused");
+    assert!(u.app.ui.style_picker.is_none(), "the consumer's window opens no editor");
+    assert_eq!(u.app.windows.focused, window);
+    let draw_source = |u: &mut crate::layers_drag_tests::Ui| {
+        let viewport_id = crate::windows::viewport(window);
+        let mut input = RawInput { viewport_id, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, u.screen)), ..Default::default() };
+        input.viewports.insert(viewport_id, Default::default());
+        let mut output = u.ctx.run_ui(input, |ui| crate::windows::draw(&mut u.app, window, ui));
+        output.textures_delta.clear();
+        crate::windows::as_window(&mut u.app, window, |app| app.ui.style_picker.take().and_then(|p| p.edit)).unwrap()
+    };
+    let edit = draw_source(&mut u).unwrap();
+    assert_eq!((&edit.id, edit.name.as_str()), (&source, "Renamed"));
+    assert_eq!(crate::windows::as_window(&mut u.app, window, |app| app.ui.home), Some(false));
+
+    // A deleted source style is reported, not opened.
+    crate::windows::as_window(&mut u.app, window, |app| app.run("style.delete", json!({"style": source})).unwrap());
+    open_for_selection(&mut u.app, StyleSlot::Fill, None);
+    let button = crate::panel_width_tests::control(&mut u, egui::accesskit::Role::Button, "Open style in library").unwrap();
+    click(&mut u, button);
+    assert!(draw_source(&mut u).is_none());
+    let message = crate::windows::as_window(&mut u.app, window, |app| app.ui.toast.as_ref().map(|(message, _)| message.clone())).flatten();
+    assert_eq!(message.as_deref(), Some("The style is no longer in this library"));
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn a_reopened_files_text_styles_picker_lists_its_librarys_styles_without_the_assets_tab() {
     let dir = std::env::temp_dir().join(format!("figcraft-picker-library-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -1037,14 +1151,12 @@ fn row_in_list(u: &mut crate::layers_drag_tests::Ui, name: &str) -> (f32, f32, f
     let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
     let row = nodes.iter().map(|(_, n)| n).find(|n| n.role() == Role::RadioButton && n.label() == Some(name));
     let b = row.unwrap_or_else(|| panic!("no picker row {name:?}")).bounds().expect("row bounds");
-    let x = (b.x0 + b.x1) / 2.0;
-    // The search field is the text field across the list's width.
+    let search_label = if u.app.ui.style_picker.as_ref().unwrap().slot.paints() { "Search color styles and variables" } else { "Search" };
     let search = nodes
         .iter()
         .map(|(_, n)| n)
-        .filter(|n| n.role() == Role::TextInput)
-        .filter_map(|n| n.bounds())
-        .find(|s| s.x0 <= x && x <= s.x1)
+        .find(|n| n.role() == Role::TextInput && n.label() == Some(search_label))
+        .and_then(|n| n.bounds())
         .expect("the search field over the list");
     (b.y0 as f32, b.y1 as f32, search.y1 as f32)
 }
