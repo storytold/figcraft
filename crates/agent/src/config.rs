@@ -116,8 +116,8 @@ pub enum Permission {
     /// waits for the person's Allow.
     #[default]
     AskFiles,
-    /// Everything runs at once. File access is confined only when the app was started with
-    /// automation roots; a window opened normally has none.
+    /// Everything runs at once. Files open from and save to the agent folders only (Preferences ›
+    /// AI agents), or the automation roots the app was started with (#3866).
     Auto,
 }
 

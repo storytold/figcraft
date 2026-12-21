@@ -67,6 +67,8 @@ impl FigApp {
             automation_roots: None,
             #[cfg(not(target_arch = "wasm32"))]
             agents: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            in_app_folders: Default::default(),
             control_input_doc: None,
             control_synthetic: false,
             input_acks: Vec::new(),

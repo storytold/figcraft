@@ -41,8 +41,9 @@ impl AgentTools for FigTools {
         tools
     }
 
-    /// The roots are not applied here: the window's control queue applies its own automation roots
-    /// to every call, as it does for the API connections (#3866).
+    /// The roots are not applied here: the window confines every request of the call to its
+    /// automation roots, or to the agent folders without them, as it does for the API connections
+    /// (#3866).
     /// Each control request the call makes carries `wanted`: the window drops one that is still
     /// queued once the turn was stopped or is over, and the call makes no more.
     fn call_while(&mut self, name: &str, args: &Value, roots: &Roots, wanted: &Wanted) -> ToolResult {
@@ -89,7 +90,7 @@ impl AgentTools for FigTools {
 /// Answer craft-agent's tool calls with [`FigTools`] over `remote` until the agent side is gone.
 pub fn serve(bridge: craft_agent::bridge::Bridge, remote: Remote) {
     let mut tools = FigTools::new(remote);
-    // Unconfined here: the window applies its automation roots (#3866).
+    // Not confined here: the window confines each request to the agent folders (#3866).
     let roots = Roots::default();
     while bridge.serve_wait(&mut tools, &roots, Duration::from_secs(60)).is_some() {}
 }
