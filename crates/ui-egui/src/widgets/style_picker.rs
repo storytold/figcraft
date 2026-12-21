@@ -1630,19 +1630,24 @@ fn drop_move(shown: &[&Style], from: usize, to: usize) -> Option<Value> {
 
 /// `style.move` for a new folder `name` around the `picked` styles of `shown` (display order):
 /// inside the folder of the first of them, where that one is listed.
-fn new_folder(shown: &[&Style], picked: &[String], name: &str) -> Option<Value> {
-    if name.split('/').all(|part| part.trim().is_empty()) {
-        return None;
+fn new_folder(shown: &[&Style], picked: &[String], first: &Style, name: &str) -> Result<Value, &'static str> {
+    use figcraft_engine::cmd::variables::{NAME_MAX, tidy_name};
+    let name = tidy_name(name);
+    if name.is_empty() {
+        return Err(tr("Enter a folder name"));
     }
-    let members: Vec<&Style> = shown.iter().copied().filter(|s| picked.contains(&s.id)).collect();
-    let first = members.first()?;
-    let parent = folder(&first.name);
-    let path = if parent.is_empty() { name.to_string() } else { format!("{parent}/{name}") };
-    let mut q = json!({"styles": members.iter().map(|s| &s.id).collect::<Vec<_>>(), "folder": path});
+    let path = tidy_name(&format!("{}/{name}", folder(&first.name)));
+    // Compare the folder prefix that style.move will keep, including its name length limit.
+    let prefix = format!("{}/", path.chars().take(NAME_MAX).collect::<String>());
+    if shown.iter().any(|s| s.name.starts_with(&prefix)) {
+        return Err(tr("Folder already exists. Choose a different name."));
+    }
+    let members: Vec<_> = shown.iter().filter(|s| picked.contains(&s.id)).map(|s| &s.id).collect();
+    let mut q = json!({"styles": members, "folder": path});
     if let Some(b) = shown.iter().skip_while(|s| s.id != first.id).find(|s| !picked.contains(&s.id)) {
         q["before"] = json!(b.id);
     }
-    Some(q)
+    Ok(q)
 }
 
 /// The id of the folder caption being renamed in the Local styles list (temp data).
@@ -1740,15 +1745,20 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
                     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
                     let text_r =
                         Rect::from_min_max(pos2(r.min.x + widgets::PAD + indent, r.min.y + 2.0), pos2(r.max.x - widgets::PAD, r.max.y - 2.0));
-                    let start = ui.data_mut(|d| d.remove_temp::<bool>(new_folder_id.with("start"))).unwrap_or(false);
-                    let (out, mut open) = widgets::rename_field(ui, new_folder_id.with("name"), "", text_r, regular(11.0), start);
+                    let start = ui.data_mut(|d| d.remove_temp::<String>(new_folder_id.with("start")));
+                    let (out, mut open) =
+                        widgets::rename_field(ui, new_folder_id.with("name"), start.as_deref().unwrap_or(""), text_r, regular(11.0), start.is_some());
                     if let Some(name) = out {
-                        if let Some(q) = new_folder(&shown, ids, &name) {
-                            run = Some(("style.move", q));
-                            picked = StyleSelection::default();
-                        } else {
-                            ui.data_mut(|d| d.insert_temp(new_folder_id.with("start"), true));
-                            open = true;
+                        match new_folder(&shown, ids, s, &name) {
+                            Ok(q) => {
+                                run = Some(("style.move", q));
+                                picked = StyleSelection::default();
+                            }
+                            Err(message) => {
+                                app.toast(message);
+                                ui.data_mut(|d| d.insert_temp(new_folder_id.with("start"), name));
+                                open = true;
+                            }
                         }
                     }
                     if !open {
@@ -1773,18 +1783,16 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
                     }
                     _ => icons::paint(ui.painter(), icon_r, slot.icon(), t.icon_secondary),
                 }
-                let mut name_w = r.max.x - widgets::PAD - (x + 24.0);
-                if let Some(def) = text_def(s) {
-                    let meta = ui.painter().text(
-                        pos2(r.max.x - widgets::PAD, r.center().y),
-                        Align2::RIGHT_CENTER,
-                        text_meta(def),
-                        regular(10.0),
-                        t.text_secondary,
-                    );
-                    name_w -= meta.width() + 8.0;
+                let mut right = r.max.x - widgets::PAD;
+                if is_picked {
+                    let mark = ui.painter().text(pos2(right, r.center().y), Align2::RIGHT_CENTER, "✓", regular(12.0), t.text);
+                    right -= mark.width() + 8.0;
                 }
-                crate::bidi::paint_name(ui.painter(), pos2(x + 24.0, r.center().y), leaf(&s.name), regular(11.0), t.text, name_w);
+                if let Some(def) = text_def(s) {
+                    let meta = ui.painter().text(pos2(right, r.center().y), Align2::RIGHT_CENTER, text_meta(def), regular(10.0), t.text_secondary);
+                    right -= meta.width() + 8.0;
+                }
+                crate::bidi::paint_name(ui.painter(), pos2(x + 24.0, r.center().y), leaf(&s.name), regular(11.0), t.text, right - (x + 24.0));
                 let tip = if s.description.is_empty() { s.name.clone() } else { format!("{}\n{}", s.name, s.description) };
                 let resp = resp.tip(tip);
                 crate::a11y::list_item(&resp, leaf(&s.name), is_picked);
@@ -1810,7 +1818,7 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
                         }
                         ui.data_mut(|d| {
                             d.insert_temp(new_folder_id, (slot.key().to_string(), picked.ids.clone()));
-                            d.insert_temp(new_folder_id.with("start"), true);
+                            d.insert_temp(new_folder_id.with("start"), String::new());
                         });
                         ui.close();
                     }

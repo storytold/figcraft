@@ -426,6 +426,11 @@ fn local_style_folder_can_be_named_entirely_from_the_keyboard() {
     assert_eq!(picked_rows(&mut u), ["Style 00", "Style 02"]);
     style_key(&mut u, Key::F10, Modifiers::SHIFT);
     assert_eq!(crate::a11y::focused_name(&u.ctx), "Edit style");
+    let texts = drawn_texts(&mut u);
+    for (name, selected) in [("Style 00", true), ("Style 01", false), ("Style 02", true)] {
+        let row = text_at(&texts, name);
+        assert_eq!(texts.iter().any(|(text, p)| text == "✓" && p.x > row.x && (p.y - row.y).abs() < 2.0), selected, "{name}");
+    }
     style_key(&mut u, Key::ArrowDown, Modifiers::NONE);
     assert_eq!(crate::a11y::focused_name(&u.ctx), "New folder");
     style_key(&mut u, Key::Enter, Modifiers::NONE);
@@ -439,7 +444,7 @@ fn local_style_folder_can_be_named_entirely_from_the_keyboard() {
 fn a_new_folder_gathers_the_picked_local_styles_in_one_undoable_step() {
     let mut s = Session::new();
     let mut linked = Vec::new();
-    for (name, c) in [("Red", "#F24822"), ("Green", "#14AE5C"), ("Blue", "#0D99FF")] {
+    for (name, c) in [("Red", "#F24822"), ("Primary/Red", "#14AE5C"), ("Blue", "#0D99FF")] {
         s.execute("style.create", &json!({"type": "paint", "name": name, "value": [{"type": "solid", "color": c}]})).unwrap();
         let r = figcraft_engine::params::id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"])
             .unwrap();
@@ -465,8 +470,14 @@ fn a_new_folder_gathers_the_picked_local_styles_in_one_undoable_step() {
     u.frame(vec![egui::Event::Text("///".into())]);
     style_key(&mut u, egui::Key::Enter, egui::Modifiers::NONE);
     let before: Vec<_> = u.app.session.doc().unwrap().styles.iter().map(|s| s.name.as_str()).collect();
-    assert_eq!(before, ["Red", "Green", "Blue"]);
-    u.frame(vec![egui::Event::Text("Primary".into())]);
+    assert_eq!(before, ["Red", "Primary/Red", "Blue"]);
+    u.frame(vec![egui::Event::Text(" / Primary // ".into())]);
+    style_key(&mut u, egui::Key::Enter, egui::Modifiers::NONE);
+    let after: Vec<_> = u.app.session.doc().unwrap().styles.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(after, ["Red", "Primary/Red", "Blue"]);
+    assert!(u.ctx.text_edit_focused());
+    assert_eq!(u.app.ui.toast.as_ref().map(|t| t.0.as_str()), Some("Folder already exists. Choose a different name."));
+    u.frame(vec![egui::Event::Text("Tones".into())]);
     style_key(&mut u, egui::Key::Enter, egui::Modifiers::NONE);
     let names = |u: &crate::layers_drag_tests::Ui| {
         let doc = u.app.session.doc().unwrap();
@@ -476,14 +487,14 @@ fn a_new_folder_gathers_the_picked_local_styles_in_one_undoable_step() {
             .collect::<Vec<_>>()
     };
     // Both picked styles are in the folder, still linked to their layers, listed together.
-    assert_eq!(names(&u), [Some("Primary/Red".to_string()), Some("Green".into()), Some("Primary/Blue".into())]);
+    assert_eq!(names(&u), [Some("Tones/Red".to_string()), Some("Primary/Red".into()), Some("Tones/Blue".into())]);
     let doc = u.app.session.doc().unwrap();
     let groups = by_folder(library::local_styles(doc));
-    let primary = groups.iter().find(|(f, _)| *f == "Primary").map(|(_, l)| l.iter().map(|s| s.name.as_str()).collect::<Vec<_>>());
-    assert_eq!(primary, Some(vec!["Primary/Red", "Primary/Blue"]));
+    let tones = groups.iter().find(|(f, _)| *f == "Tones").map(|(_, l)| l.iter().map(|s| s.name.as_str()).collect::<Vec<_>>());
+    assert_eq!(tones, Some(vec!["Tones/Red", "Tones/Blue"]));
     // One undo restores both names.
     u.app.run("edit.undo", json!({}));
-    assert_eq!(names(&u), [Some("Red".to_string()), Some("Green".into()), Some("Blue".into())]);
+    assert_eq!(names(&u), [Some("Red".to_string()), Some("Primary/Red".into()), Some("Blue".into())]);
 }
 
 fn edit_local_for_test(app: &mut FigApp, ctx: &egui::Context) {
