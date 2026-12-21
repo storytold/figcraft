@@ -55,7 +55,8 @@ mod variants;
 
 pub(crate) use cycles::RelinkGraph;
 pub use cycles::{
-    break_component_cycles, check_component_cycles, component_cycle, contains_itself_error, cycle_text, new_cycle, would_contain_itself,
+    break_component_cycles, check_component_cycles, component_cycle, contains_itself_error, cycle_text, new_cycle, swap_cycle_filter,
+    would_contain_itself,
 };
 pub(crate) use diff::keep_inherited_overrides;
 pub use diff::{diff_groups, property_owners, set_boolean_default, set_value_default, variable_groups};
@@ -72,7 +73,8 @@ use rebase::RebaseSources;
 pub use rebase::{MainPaths, rebase_instance, rebase_instance_with};
 pub use sync::keep_text_overrides;
 pub use variants::{
-    default_variant, exposed_copies, find_variant, mirror_issues, variant_conflicts, variant_name, variant_options, variant_props, variants_with,
+    default_variant, exposed_copies, find_variant, find_variant_keeping, malformed_variants, mirror_issues, variant_conflicts, variant_name,
+    variant_options, variant_props, variants_with,
 };
 
 /// Nesting limit for instances inside instances.
@@ -330,6 +332,18 @@ pub fn default_props(comp: &Node) -> BTreeMap<String, Value> {
         }
     }
     out
+}
+
+/// The instance after a swap: keep existing values by name and fill missing values from the new main.
+pub(crate) fn swapped_kind(doc: &Document, instance: NodeId, main: NodeId) -> Option<NodeKind> {
+    let NodeKind::Instance { props, .. } = &doc.node(instance)?.kind else { return None };
+    let mut values = doc.node(main).map(default_props).unwrap_or_default();
+    for (name, value) in &mut values {
+        if let Some(old) = props.get(name) {
+            value.clone_from(old);
+        }
+    }
+    Some(NodeKind::Instance { component: main, props: values })
 }
 
 /// Component `c`'s property definitions, in the order they show ([`figcraft_doc::ordered_props`]).

@@ -1853,6 +1853,7 @@ status = "draft — needs native review"
 "{n} removed" = { one = "{n} supprimé", many = "{n} supprimés", other = "{n} supprimés" }
 "{n} replies" = { one = "{n} réponse", many = "{n} de réponses", other = "{n} réponses" }
 "{n} rows" = { one = "{n} ligne", many = "{n} de lignes", other = "{n} lignes" }
+"Delete {n} styles" = { one = "Supprimer {n} style", many = "Supprimer {n} de styles", other = "Supprimer {n} styles" }
 "{n} styles" = { one = "{n} style", many = "{n} de styles", other = "{n} styles" }
 "{n} variables" = { one = "{n} variable", many = "{n} de variables", other = "{n} variables" }
 "{n} votes" = { one = "{n} vote", many = "{n} de votes", other = "{n} votes" }

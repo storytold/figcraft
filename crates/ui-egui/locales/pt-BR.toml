@@ -1740,6 +1740,7 @@ status = "draft — needs native review"
 "{n} removed" = { one = "{n} removida", many = "{n} removidas", other = "{n} removidas" }
 "{n} replies" = { one = "{n} resposta", many = "{n} de respostas", other = "{n} respostas" }
 "{n} rows" = { one = "{n} linha", many = "{n} de linhas", other = "{n} linhas" }
+"Delete {n} styles" = { one = "Excluir {n} estilo", many = "Excluir {n} de estilos", other = "Excluir {n} estilos" }
 "{n} styles" = { one = "{n} estilo", many = "{n} de estilos", other = "{n} estilos" }
 "{n} variables" = { one = "{n} variável", many = "{n} de variáveis", other = "{n} variáveis" }
 "{n} votes" = { one = "{n} voto", many = "{n} de votos", other = "{n} votos" }

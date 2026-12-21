@@ -40,8 +40,8 @@ pub const READ_COMMANDS: &[&str] = &[
 /// `component_mappings`, `design_documents`).
 const HELPER_COMMANDS: &[&str] = &["codeConnect.list", "library.list"];
 
-/// The window methods the reading tools call beside `engine.execute`.
-const READ_METHODS: &[&str] = &["document.inspect", "node.get", "ui.render", "ui.screenshot", "ui.inspect"];
+/// The window methods the reading tools call beside `engine.execute` and `ui.render`.
+const READ_METHODS: &[&str] = &["document.inspect", "node.get", "ui.screenshot", "ui.inspect"];
 
 /// Whether the window may run one call (`method` with `params`) for a Developer Mode turn: what
 /// the reading tools send, and nothing else. The window checks every call with it, so a tool the
@@ -49,6 +49,7 @@ const READ_METHODS: &[&str] = &["document.inspect", "node.get", "ui.render", "ui
 pub fn dispatch_allows(method: &str, params: &Value) -> bool {
     match method {
         "engine.execute" => params.get("command").and_then(Value::as_str).is_some_and(|c| READ_COMMANDS.contains(&c) || HELPER_COMMANDS.contains(&c)),
+        "ui.render" => params.get("path").is_none(),
         m => READ_METHODS.contains(&m),
     }
 }
@@ -100,17 +101,16 @@ pub struct OfferedAsset {
     pub exports: Vec<String>,
 }
 
+/// Developer Mode's tool set, as craft-agent takes it: FigCraft's reading tools, then
+/// [`READ_TOOL`] and [`OFFER_TOOL`], with what the model is told.
+pub fn set() -> craft_agent::ReadOnly {
+    craft_agent::ReadOnly::new(READ_TOOLS.iter().copied(), NOTE, LEFT_NOTE).with_extra(vec![read_definition(), offer_definition()])
+}
+
 /// The tools a model gets in Developer Mode: the reading ones of `all`, the skills, [`READ_TOOL`]
 /// and [`OFFER_TOOL`].
 pub fn tool_definitions(all: &[Value]) -> Vec<Value> {
-    let mut tools: Vec<Value> = all
-        .iter()
-        .filter(|t| t.get("name").and_then(Value::as_str).is_some_and(|n| READ_TOOLS.contains(&n) || n == crate::skills::TOOL_NAME))
-        .cloned()
-        .collect();
-    tools.push(read_definition());
-    tools.push(offer_definition());
-    tools
+    set().filter(all)
 }
 
 fn annotations(title: &str) -> Value {
@@ -181,7 +181,8 @@ pub fn read(b: &mut dyn Backend, args: &Value) -> ToolResult {
 
 /// An offer the panel shows: the assets, and the layers they were found in and under (the ids the
 /// agent passed, or the selection then), which the panel lists them from again before writing.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// It reaches the panel as the call's card of FigCraft's own (`Shown::App`), as JSON.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Offer {
     pub assets: Vec<OfferedAsset>,
     pub roots: Vec<u64>,
@@ -320,7 +321,9 @@ mod tests {
         // The window's own check: reading calls pass, edits and gestures don't.
         assert!(dispatch_allows("engine.execute", &json!({"command": "inspect.code"})));
         assert!(dispatch_allows("node.get", &json!({"id": 1})));
+        assert!(dispatch_allows("ui.render", &json!({"ids": [1], "scale": 2})));
         for (method, params) in [
+            ("ui.render", json!({"ids": [1], "scale": 2, "path": "preview.png"})),
             ("engine.execute", json!({"command": "node.create"})),
             ("engine.execute", json!({"command": "file.exportLayers"})),
             ("engine.execute", json!({})),

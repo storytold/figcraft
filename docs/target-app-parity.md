@@ -791,6 +791,7 @@ Carried over from the ROADMAP's "Shipped so far" (2026-10-10). The test count th
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-18 | minor | #3788: Preferences can enable **Show mask** when a layer becomes a mask, including the bottom layer of a new mask group. Opening a file keeps each mask's saved visibility. |
 | 2026-12-11 | minor | A feature-by-feature review against the reference tool's public help center, its release notes of 1 June to 10 December 2026 and its developer documentation: [Found feature by feature](#found-feature-by-feature-2026-12-11) lists what FigCraft lacks (gaps 35–45, and new items in gaps 19, 20 and 24); the release table gains 1–22 June, the October conference's design-system items, 23 October and 10 December; the 2026-12-09 tables and areas 20 and Hardware follow what landed 2026-12-09 and 2026-12-10. Numbers unchanged until the area table is re-measured. |
 | 2026-12-10 | minor | The 30 September 2026 timeline release (audio tracks, text animated by character, word or line, saved styles, Lottie export) reconciled: audio and text animation are gap 33. The AI releases of October to December listed under gap 19. Numbers unchanged. |
 | 2026-12-10 | minor | [Missing features found in the 2026-12-09 review](#missing-features-found-in-the-2026-12-09-review): the reference tool's public release notes of 23 June to 4 December 2026 reconciled with the code, release by release ([Announced June to December 2026](#announced-june-to-december-2026)); four more features missing (gaps 29–32). Numbers unchanged. |
