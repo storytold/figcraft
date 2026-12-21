@@ -626,6 +626,11 @@ pub fn allow(path: impl AsRef<Path>, access: Access) -> Result<PathBuf> {
     }
 }
 
+/// `path` with its links followed, when it may be read now.
+pub fn resolved(path: impl AsRef<Path>) -> Result<PathBuf> {
+    resolve(&allow(path, Access::Read)?).map_err(EngineError::Other)
+}
+
 /// Whether `path` may be accessed so now.
 pub fn allowed(path: impl AsRef<Path>, access: Access) -> bool {
     allow(path, access).is_ok()

@@ -946,7 +946,7 @@ a later step can use `{"$step": 0, "field": "ids/0"}` to target the first match.
 | `key {key, shift, alt, cmd}` | A shortcut or key as if typed on the canvas (every default shortcut, tool keys, Escape, Delete, arrows, number keys for opacity, arrows that pan the view when nothing is selected; while editing text, the text shortcuts and then text editing keys). Keys are names like `A`, `0`, `Enter`, `ArrowLeft`, `=`, `/`, or egui's (`Plus`, `Questionmark`); `cmd` is Cmd on macOS and Ctrl elsewhere. |
 | `type_text {text, id?}` | Type into the text being edited, or replace the contents of text layer `id`. |
 | `inspect_ui {}` | Tool, view and status (and panels, timings and the app's `windows` when attached). |
-| `wait_for_changes {after?, timeoutMs?, topics?, limit?}` | Wait for new comment events in the attached app; returns pending events at once, else waits up to `timeoutMs` (default 20 s, max 25 s). Pass the returned `cursor` back to keep watching. Headless returns immediately. |
+| `wait_for_changes {after?, timeoutMs?, topics?, limit?}` | Wait for new comment events in the attached app; returns pending events at once, else waits up to `timeoutMs` (default 20 s, max 25 s). Pass the returned `cursor` back to keep watching. Through the window's agent folders only events of saved documents in folders the agent may read are returned (see [Comments](#comments)). Headless returns immediately. |
 | `agent_folders {}` | Where FigCraft opens and saves files for agents: `{read_folder, write_folder, confined, roots}`, the folders this session's file access is confined to (the window's answer while it is open, otherwise the headless session's); `null` for a direction it may not use, `confined: false` (and `roots: null`) for a window attached with `--attach` that has no roots. `roots` is `{read, write, allowedServers}`: every folder that may be read and written, as confinement applies them now. |
 
 ### Design context
@@ -2611,7 +2611,10 @@ While attached, `wait_for_changes` long-polls the app's event log: `comment.adde
 `{command, commentId, reply}`. Read the thread with `comment.list` after an event. A `batch` that
 rolls back reports none of its steps' events. The log keeps the newest 1024 events; `reset: true`
 means the cursor is ahead (the app restarted), and `dropped` counts events older than the retained
-window. Headless returns immediately; the control method behind it is `events.poll` (see
+window. An agent attached through the window's agent folders sees only events of documents saved
+in, or opened from, a folder it may read, as checked against the file the document came from: events
+of unsaved documents, of documents elsewhere, and of a document whose path has since come to lead to
+another file are left out. Headless returns immediately; the control method behind it is `events.poll` (see
 [control-protocol.md](control-protocol.md)).
 
 ### Version history

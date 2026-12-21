@@ -177,9 +177,12 @@ fn a_wrapped_event_poll_runs_only_inside_its_roots_and_keeps_its_parameters() {
     }
     let at = |f: &Path| [f.display().to_string()];
     let events = Arc::new(EventLog::default());
-    events.push("comment.added", "Elsewhere", outside.join("other.figcraft").to_str(), json!({"commentId": 7}));
+    let (other, shared) = (outside.join("other.figcraft"), inside.join("shared.figcraft"));
+    events.push_located("comment.added", "Elsewhere", other.to_str(), Some(other.clone()), json!({"commentId": 7}));
+    // Its path leads inside now (a link moved since), but the document came from outside.
+    events.push_located("comment.added", "Moved", shared.to_str(), Some(other), json!({"commentId": 6}));
     events.push("comment.added", "Unsaved", None, json!({}));
-    events.push("comment.added", "Shared", inside.join("shared.figcraft").to_str(), json!({"commentId": 8}));
+    events.push_located("comment.added", "Shared", shared.to_str(), Some(shared.clone()), json!({"commentId": 8}));
     let agent = Arc::new(Roots::new(&at(&inside), &at(&inside)).unwrap());
     let (requests, from_link) = mpsc::channel();
     let _forwarding =
