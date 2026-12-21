@@ -199,10 +199,8 @@ impl Session {
                 }
                 let mut targets = Targets::gather(&doc, page, &ids);
                 // A copy dragged out with Alt snaps to the layers it came from too (they stay put).
-                if ev.alt
-                    && let Some(b) = targets.moving
-                {
-                    targets.add_box(b);
+                if ev.alt {
+                    targets.add_originals();
                 }
                 if let Err(e) = self.begin_interaction(if ev.alt { "Duplicate" } else { "Move" }) {
                     if deselect.is_some() {
@@ -256,8 +254,10 @@ impl Session {
             && *duplicate != ev.alt
         {
             *duplicate = ev.alt;
-            if let Some(b) = targets.moving {
-                if ev.alt { targets.add_box(b) } else { targets.remove_box(b) }
+            if ev.alt {
+                targets.add_originals()
+            } else {
+                targets.remove_originals()
             }
             if let Some(it) = self.ds_mut().ok().and_then(|ds| ds.interaction.as_mut()) {
                 it.label = if ev.alt { "Duplicate" } else { "Move" }.into();

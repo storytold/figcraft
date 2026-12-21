@@ -141,7 +141,7 @@ fn a_layer_out_of_view_drops_only_its_own_share_of_lines_it_shares() {
     let mut alone = Targets::default();
     for corners in [square, diamond] {
         t.add_box(b);
-        t.outlines.push(Outline { rect: b, corners, xs: true, ys: true, boxed: true });
+        t.outlines.push(Outline { rect: b, corners: vec![corners], xs: true, ys: true, boxed: true });
         if corners == square {
             alone = t.in_view(view);
         }

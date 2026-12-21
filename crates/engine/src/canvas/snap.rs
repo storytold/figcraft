@@ -73,17 +73,21 @@ pub struct Targets {
     pub space: Affine,
     /// The moving layers' box in snap space when gathered.
     pub moving: Option<Rect>,
+    /// The moving layers' corners on the page when gathered, one quad each (see
+    /// [`Targets::add_originals`]).
+    pub moving_corners: Vec<[Point; 4]>,
     /// What each layer added above, with its corners on the page: a turned layer's box reaches past
     /// its corners, so [`Targets::in_view`] tells by these whether the layer shows.
     pub outlines: Vec<Outline>,
 }
 
 /// One layer's share of [`Targets`]: the lines of its box `rect` (snap space) along x and along y,
-/// and the box itself among the spacing boxes, each when set; `corners` are its corners on the page.
-#[derive(Clone, Copy, Debug)]
+/// and the box itself among the spacing boxes, each when set; `corners` are its corners on the page
+/// (one quad per layer when the box holds several: it shows while any of them does).
+#[derive(Clone, Debug, PartialEq)]
 pub struct Outline {
     pub rect: Rect,
-    pub corners: [Point; 4],
+    pub corners: Vec<[Point; 4]>,
     pub xs: bool,
     pub ys: bool,
     pub boxed: bool,
@@ -155,7 +159,7 @@ impl Targets {
                 t.ys.extend(ys);
             }
             let corners = corners(k.local_rect()).map(|p| doc.world_transform(k.id) * p);
-            t.outlines.push(Outline { rect: r, corners, xs: stays_x, ys: stays_y, boxed: false });
+            t.outlines.push(Outline { rect: r, corners: vec![corners], xs: stays_x, ys: stays_y, boxed: false });
         }
         t
     }
@@ -177,7 +181,13 @@ impl Targets {
         let to = space.inverse();
         // A layer's box in snap space.
         let bbox = |id: NodeId| doc.node(id).map(|n| transform_rect_bbox(to * doc.world_transform(id), n.local_rect())).filter(|b| b.is_finite());
-        let mut t = Targets { space, moving: moving.iter().filter_map(|m| bbox(*m)).reduce(|a, b| a.union(b)), ..Default::default() };
+        let page_corners = |id: NodeId| doc.node(id).map(|n| corners(n.local_rect()).map(|p| doc.world_transform(id) * p));
+        let mut t = Targets {
+            space,
+            moving: moving.iter().filter_map(|m| bbox(*m)).reduce(|a, b| a.union(b)),
+            moving_corners: moving.iter().filter_map(|m| page_corners(*m)).collect(),
+            ..Default::default()
+        };
         // The parent frame's own box (and its layout grids).
         if parent != page
             && let Some(b) = bbox(parent)
@@ -217,8 +227,7 @@ impl Targets {
                 }
                 if let Some(b) = bbox(*c) {
                     t.add_box(b);
-                    let m = doc.world_transform(*c);
-                    t.outlines.push(Outline { rect: b, corners: corners(n.local_rect()).map(|p| m * p), xs: true, ys: true, boxed: true });
+                    t.outlines.push(Outline { rect: b, corners: page_corners(*c).into_iter().collect(), xs: true, ys: true, boxed: true });
                 }
             }
         }
@@ -322,6 +331,30 @@ impl Targets {
         }
     }
 
+    /// The moving layers where they were gathered, as a target for a copy dragged out of them (they
+    /// stay put): their box, outlined by their corners so it leaves the view with them.
+    pub fn add_originals(&mut self) {
+        if let Some(b) = self.moving {
+            self.add_box(b);
+            self.outlines.push(self.originals(b));
+        }
+    }
+
+    /// Take back what [`Targets::add_originals`] added.
+    pub fn remove_originals(&mut self) {
+        if let Some(b) = self.moving {
+            self.remove_box(b);
+            let o = self.originals(b);
+            if let Some(i) = self.outlines.iter().rposition(|x| *x == o) {
+                self.outlines.remove(i);
+            }
+        }
+    }
+
+    fn originals(&self, b: Rect) -> Outline {
+        Outline { rect: b, corners: self.moving_corners.clone(), xs: true, ys: true, boxed: true }
+    }
+
     /// A point to snap onto (a vector point, a segment midpoint): lines through it on both axes,
     /// and a marker when a moving point lands on it.
     pub fn add_point(&mut self, p: Point) {
@@ -345,7 +378,7 @@ impl Targets {
         // counted by value (0: x line, 1: y line, 2: box) and dropped once each in the same pass.
         let mut hidden: HashMap<(u8, [u64; 4]), usize> = HashMap::new();
         let mut hide = |k: u8, v: [f64; 4]| *hidden.entry((k, v.map(f64::to_bits))).or_default() += 1;
-        for o in self.outlines.iter().filter(|o| !quad_meets(&o.corners, view)) {
+        for o in self.outlines.iter().filter(|o| !o.corners.iter().any(|q| quad_meets(q, view))) {
             let (xs, ys) = box_lines(o.rect);
             for ((k, on), lines) in [((0, o.xs), xs), ((1, o.ys), ys)] {
                 lines.into_iter().filter(|_| on).for_each(|(p, a, b)| hide(k, [p, a, b, 0.0]));
@@ -368,6 +401,7 @@ impl Targets {
             points: self.points.iter().copied().filter(|&p| visible(Rect::from_points(p, p))).collect(),
             space: self.space,
             moving: self.moving,
+            moving_corners: Vec::new(),
             outlines: Vec::new(),
         }
     }
