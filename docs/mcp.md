@@ -1706,6 +1706,7 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   its value as the arrow keys do (up adds, Shift the big step; a trackpad steps every 24 points);
   off by default, when the wheel only scrolls the panels. A field without the keyboard never takes
   the wheel (#286).
+- `pref.importAssetsAsGroups {on?}` toggles importing SVG artwork as groups. It defaults to off.
 - `pref.shapeColorFromSelection {on?}`: New shapes use the selected layer's color (off by
   default). On, rectangles, ellipses, polygons and stars drawn or clicked with their tools take the
   top visible solid fill of the selected layer, over the default properties; with nothing selected,

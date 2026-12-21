@@ -393,26 +393,31 @@ fn convert(s: &mut Session, p: &Value, cmd: &'static str, to_frame: bool) -> Res
             n.clip = false;
             continue;
         }
-        let n = doc.get_mut(*i)?;
-        n.kind = NodeKind::Group;
-        (n.layout, n.clip, n.overflow) = (None, false, proto::Overflow::None);
-        n.fills.clear();
-        n.strokes.clear();
-        n.grids.clear();
-        n.guides.clear();
-        n.corners = Corners::default();
-        (n.styles.fill, n.styles.stroke, n.styles.grid) = (None, None, None);
-        // Variables bound to what went would bring it back.
-        n.bound.retain(|k, _| matches!(k.as_str(), "opacity" | "visible"));
-        let kids = n.children.clone();
-        for k in kids {
-            // Out of the flow there is nothing to fill or to be absolute against.
-            doc.get_mut(k)?.child_layout.absolute = false;
-        }
-        figcraft_layout::coherent_sizing(doc, *i);
-        doc.fit_to_children(*i)?;
+        frame_to_group(doc, *i)?;
     }
     Ok(json!({"ids": todo}))
+}
+
+pub(crate) fn frame_to_group(doc: &mut Document, id: NodeId) -> Result<()> {
+    let n = doc.get_mut(id)?;
+    n.kind = NodeKind::Group;
+    (n.layout, n.clip, n.overflow) = (None, false, proto::Overflow::None);
+    n.fills.clear();
+    n.strokes.clear();
+    n.grids.clear();
+    n.guides.clear();
+    n.corners = Corners::default();
+    (n.styles.fill, n.styles.stroke, n.styles.grid) = (None, None, None);
+    // Variables bound to what went would bring it back.
+    n.bound.retain(|k, _| matches!(k.as_str(), "opacity" | "visible"));
+    let kids = n.children.clone();
+    for k in kids {
+        // Out of the flow there is nothing to fill or to be absolute against.
+        doc.get_mut(k)?.child_layout.absolute = false;
+    }
+    figcraft_layout::coherent_sizing(doc, id);
+    doc.fit_to_children(id)?;
+    Ok(())
 }
 
 /// Frames on the page or in a section become sections in place (sections only sit there).

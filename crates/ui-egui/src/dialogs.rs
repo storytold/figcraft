@@ -288,6 +288,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                     (tr("Keep tool selected after use"), prefs.keep_tool, "pref.keepTool"),
                     (tr("New shapes use the selected layer's color"), prefs.shape_color_from_selection, "pref.shapeColorFromSelection"),
                     (tr("Highlight layers on hover"), prefs.highlight_on_hover, "pref.highlightHover"),
+                    (tr("Import SVG assets as groups"), prefs.import_assets_as_groups, "pref.importAssetsAsGroups"),
                     (tr("Rename duplicated layers"), prefs.rename_duplicates, "pref.renameDuplicates"),
                     (tr("Show dimensions on objects"), prefs.show_dimensions, "pref.showDimensions"),
                     (tr("Use number keys for opacity"), prefs.number_keys_opacity, "pref.numberKeysOpacity"),
