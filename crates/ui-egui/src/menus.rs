@@ -18,6 +18,8 @@ mod palette;
 mod select_layer;
 mod tree;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use clipboard::decode_pasted_image;
 pub use clipboard::paste;
 pub(crate) use clipboard::paste_event;
 use clipboard::text_layers_text;
@@ -437,7 +439,7 @@ pub(crate) fn poll_gif_export(app: &mut FigApp) {
 }
 
 /// The page's Motion timeline in `format`: JSON at once, a video (`mp4`, `webm`) after a dialog
-/// asks its frame rate ([`crate::dialogs::MenuInput::VideoExport`], the timeline's to start with).
+/// asks its quality and frame rate ([`crate::dialogs::MenuInput::VideoExport`], the timeline's to start with).
 /// A video of `node` (a top-level frame) shows that frame alone, at its own size.
 pub(crate) fn export_motion(app: &mut FigApp, format: &'static str, node: Option<figcraft_doc::NodeId>) {
     #[cfg(not(target_arch = "wasm32"))]
@@ -445,7 +447,8 @@ pub(crate) fn export_motion(app: &mut FigApp, format: &'static str, node: Option
         let Ok(page) = app.session.page() else { return };
         let Ok(ds) = app.session.ds() else { return };
         let fps = ds.doc.timelines.get(&page).copied().unwrap_or_default().sanitized().fps;
-        app.ui.menu_input = Some(crate::dialogs::MenuInput::VideoExport { doc: ds.uid, page, format, fps, node });
+        app.ui.menu_input =
+            Some(crate::dialogs::MenuInput::VideoExport { doc: ds.uid, page, format, fps, quality: figcraft_format::video::DEFAULT_QUALITY, node });
         return;
     }
     // The browser version exports no video, so there is no frame to scope.
@@ -466,6 +469,7 @@ pub(crate) fn export_video_at(
     page: figcraft_doc::NodeId,
     format: &'static str,
     fps: u32,
+    quality: u8,
     node: Option<figcraft_doc::NodeId>,
 ) {
     let Ok(forward) = app.session.bring_forward(&json!(doc)) else {
@@ -475,7 +479,7 @@ pub(crate) fn export_video_at(
     let file = app.session.doc().ok();
     let name = node.and_then(|n| file?.node(n)).map(|n| n.name.clone());
     let name = name.or_else(|| file.map(|d| d.name.clone())).unwrap_or_else(|| "Untitled".into());
-    let mut params = json!({"format": format, "page": page.0, "fps": fps});
+    let mut params = json!({"format": format, "page": page.0, "fps": fps, "quality": quality});
     if let Some(node) = node {
         // The frame's box as designed, held still, not what it and its content cover over the timeline.
         params["node"] = json!(node.0);
@@ -832,9 +836,18 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                 // Instances of one main offer the components related to it to swap to.
                 let related = app
                     .session
-                    .doc()
+                    .ds()
                     .ok()
-                    .and_then(|doc| Some(related_components(doc, shared_main(doc, &ids)?, &crate::component_panel::local_components(app, ui, doc))))
+                    .and_then(|ds| {
+                        let doc = &ds.doc;
+                        let main = shared_main(doc, &ids)?;
+                        Some(crate::selection_cache::cached(ui.ctx(), "canvas_swap_choices", doc, &ids, &[], || {
+                            let mut related = related_components(doc, main, &crate::component_panel::local_components(app, ui, doc));
+                            let mut allowed = figcraft_engine::components::swap_cycle_filter(doc, &ids);
+                            related.retain(|(c, _)| allowed(*c));
+                            std::sync::Arc::new(related)
+                        }))
+                    })
                     .unwrap_or_default();
                 let swap = i18n::command("instance.swap", "Swap instance");
                 let copy_link = i18n::command("edit.copyLink", "Copy link to selection");
@@ -975,7 +988,7 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                     if *id == SWAP_RELATED {
                         let picked = submenu(ui, SWAP_RELATED, label, &t, |ui| {
                             let mut picked = None;
-                            for (c, name) in &related {
+                            for (c, name) in related.iter() {
                                 if item(ui, name, "", true, false, &t) {
                                     picked = Some(*c);
                                 }
@@ -983,7 +996,9 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                             picked
                         });
                         if let Some(c) = picked {
-                            app.run("instance.swap", json!({"ids": ids, "component": c.0}));
+                            if !dev_mode_refuses(app, "instance.swap") {
+                                app.run("instance.swap", json!({"ids": ids, "component": c.0}));
+                            }
                             close = true;
                         }
                         continue;

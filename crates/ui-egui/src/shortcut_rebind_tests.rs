@@ -46,6 +46,22 @@ fn select_island_is_searchable_and_can_be_bound() {
 }
 
 #[test]
+fn select_island_takes_select_all_points_key_in_edit_mode() {
+    let _keys = crate::shortcuts_tests::user_keys();
+    let mut s = Session::new();
+    let r = s.execute("vector.create", &json!({"path": "M 0 0 L 100 0 L 100 100 Z M 200 0 L 300 0 L 300 100 Z", "x": 0, "y": 0})).unwrap();
+    let id = r["id"].clone();
+    s.execute("vector.edit.begin", &json!({"id": id})).unwrap();
+    s.execute("vector.edit.select", &json!({"vertices": [0]})).unwrap();
+    s.execute("pref.shortcut", &json!({"id": "vector.edit.selectIsland", "keys": ["Cmd+A"], "replace": true})).unwrap();
+    let mut u = Ui::new(s);
+    press(&mut u, Key::A, Modifiers::COMMAND);
+    let edit = u.app.session.ds().unwrap().vector_edit.clone().unwrap();
+    assert!(edit.vertices.contains(&0) && edit.vertices.len() == 3, "only the point's island: {:?}", edit.vertices);
+    u.app.run("pref.shortcutsReset", json!({}));
+}
+
+#[test]
 fn the_panel_records_a_new_shortcut_asks_before_taking_one_and_resets() {
     let _keys = crate::shortcuts_tests::user_keys();
     let mut u = Ui::new(Session::new());

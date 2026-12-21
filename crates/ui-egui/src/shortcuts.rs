@@ -197,6 +197,11 @@ pub(crate) fn handle_input(
         }
         return;
     }
+    // The open variant preview keeps the editor's keys off the file behind it (its own open state:
+    // egui's modal layer is last frame's, which would drop an Undo right after Insert).
+    if crate::assets_panel::previewing(ctx) {
+        return;
+    }
     let events: Vec<Event> = ctx.input(|i| i.events.clone());
     // Every frame while editing, even one without input: a frame without the IME output turns the
     // platform's IME off, which drops the composition (macOS then types plain letters).
@@ -597,6 +602,15 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
     }
     // An interaction selected in the Prototype tab: Delete removes that interaction, not the component.
     if matches!(key, Key::Backspace | Key::Delete) && m.is_none() && crate::proto_panel::delete_selected_interaction(app, ctx) {
+        return true;
+    }
+    // A key the user gave Select Island wins over edit mode's own keys (Cmd/Ctrl+A selects all points).
+    if let Some(b) = lookup_live(app, keymap::Context::Canvas, key, physical, m)
+        && b.id == "vector.edit.selectIsland"
+    {
+        if !repeat {
+            run_binding(app, b.id);
+        }
         return true;
     }
     // Vector edit mode and the shape builder have their own keys (tools, nudging points, delete,

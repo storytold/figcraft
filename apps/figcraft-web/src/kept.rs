@@ -1,7 +1,7 @@
 //! What the page keeps across reloads, in the browser's local storage: your name (Preferences ▸
 //! Your name), so a reload or a later visit joins live sessions and comments as you, the keys you
 //! chose in the Keyboard shortcuts panel, your board timer music (which loop, how loud, muted), the
-//! board stickers you used last, and whether a spotlight takes your view along.
+//! board stickers you used last, whether a spotlight takes your view along, and whether new masks stay visible.
 
 use figcraft_engine::timer_music::TimerMusic;
 use figcraft_engine::{Prefs, Session};
@@ -100,11 +100,10 @@ impl KeptStickerRecents {
     }
 }
 
-/// Put back whether a spotlight takes your view along (`pref.followSpotlight`), kept as `"true"`
-/// or `"false"`; anything else leaves the default.
-pub fn restore_follow_spotlight(session: &mut Session, kept: Option<String>) {
+/// Read a boolean preference from local storage. Missing or invalid text keeps its default.
+pub fn restore_bool(value: &mut bool, kept: Option<String>) {
     if let Some(on) = kept.and_then(|k| k.parse::<bool>().ok()) {
-        session.prefs.follow_spotlight = on;
+        *value = on;
     }
 }
 
@@ -167,7 +166,7 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        KeptShortcuts, KeptStickerRecents, KeptTimerMusic, restore_follow_spotlight, restore_name, restore_shortcuts, restore_sticker_recents,
+        KeptShortcuts, KeptStickerRecents, KeptTimerMusic, restore_bool, restore_name, restore_shortcuts, restore_sticker_recents,
         restore_timer_music, shortcuts, timer_music,
     };
 
@@ -254,11 +253,11 @@ mod tests {
         let mut before = Session::new();
         before.execute("pref.followSpotlight", &json!({"on": false})).unwrap();
         let mut after = Session::new();
-        restore_follow_spotlight(&mut after, Some(before.prefs.follow_spotlight.to_string()));
+        restore_bool(&mut after.prefs.follow_spotlight, Some(before.prefs.follow_spotlight.to_string()));
         assert!(!after.prefs.follow_spotlight);
         for junk in [None, Some(""), Some("off"), Some("0")] {
             let mut fresh = Session::new();
-            restore_follow_spotlight(&mut fresh, junk.map(String::from));
+            restore_bool(&mut fresh.prefs.follow_spotlight, junk.map(String::from));
             assert!(fresh.prefs.follow_spotlight, "{junk:?}");
         }
     }

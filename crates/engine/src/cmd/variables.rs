@@ -27,6 +27,20 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         spec!("variable.duplicate", "Duplicate variable", "{variable} → {id}", true, duplicate),
         spec!(
+            "variable.copy",
+            "Copy variables",
+            "{variables [ids or names, in the order to paste them]}  → {text}: the variables (name, type, description and the value each mode shows, aliases and colour calculations resolved) as text that variable.paste reads, in this file or another",
+            false,
+            copy_variables
+        ),
+        spec!(
+            "variable.paste",
+            "Paste variables",
+            "{collection (this file's, not a library's), variables (the text variable.copy returned)}  → {ids}: a new variable per copied one; each mode takes the value of the copied mode of its name, else of the copied default mode; a name the collection has already gets \" copy\" (\" copy 2\"…)",
+            true,
+            paste_variables
+        ),
+        spec!(
             "variable.move",
             "Move variables",
             "{variables [ids or names, one collection], before? (variable of that collection; default: the end)}  the order the Variables window and pickers list them in",
@@ -226,10 +240,7 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     let vars = &doc.variables.variables;
     let pos = vars.iter().position(|x| x.id == v).or_else(|| vars.iter().position(|x| x.name == v)).ok_or_else(|| bad(cmd, "no such variable"))?;
     let mut copy = doc.variables.variables.get(pos).cloned().ok_or_else(|| bad(cmd, "no such variable"))?;
-    let taken = |n: &str| doc.variables.variables.iter().any(|x| x.collection == copy.collection && x.name == n);
-    let name = (1..1000)
-        .map(|k| if k == 1 { format!("{} copy", copy.name) } else { format!("{} copy {k}", copy.name) })
-        .find(|n| !taken(n))
+    let name = copy_name(&copy.name, |n| doc.variables.variables.iter().any(|x| x.collection == copy.collection && x.name == n))
         .ok_or_else(|| bad(cmd, "too many copies"))?;
     copy.id = doc.new_variable_id();
     copy.name = name;
@@ -239,6 +250,107 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     let id = copy.id.clone();
     doc.variables.variables.insert(pos + 1, copy);
     Ok(json!({"id": id}))
+}
+
+/// The first of `<name> copy`, `<name> copy 2`… that `taken` doesn't hold.
+fn copy_name(name: &str, taken: impl Fn(&str) -> bool) -> Option<String> {
+    (1..1000).map(|k| if k == 1 { format!("{name} copy") } else { format!("{name} copy {k}") }).find(|n| !taken(n))
+}
+
+/// The key of the list in the text `variable.copy` writes.
+const COPIED: &str = "figcraftVariables";
+
+/// At most this many variables are read from a paste.
+const MAX_PASTE: usize = 10_000;
+
+/// The copied variables in `v`: the text `variable.copy` returned (or that text read as JSON).
+fn copied(v: &Value) -> Option<Vec<Value>> {
+    let parsed;
+    let v = match v {
+        Value::String(t) => {
+            parsed = serde_json::from_str::<Value>(t).ok()?;
+            &parsed
+        }
+        v => v,
+    };
+    v.get(COPIED)?.as_array().cloned()
+}
+
+/// Whether `text` is variables `variable.copy` wrote, which `variable.paste` reads.
+pub fn is_copied_variables(text: &str) -> bool {
+    text.contains(COPIED) && copied(&Value::String(text.to_string())).is_some()
+}
+
+/// A resolved value as `variable.create` reads it.
+fn plain_value(v: &VariableValue) -> Option<Value> {
+    match v {
+        VariableValue::Color(c) => serde_json::to_value(c).ok(),
+        VariableValue::Number(x) => Some(json!(x)),
+        VariableValue::String(t) => Some(json!(t)),
+        VariableValue::Boolean(b) => Some(json!(b)),
+        VariableValue::Easing(e) => serde_json::to_value(e).ok(),
+        VariableValue::Alias(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => None,
+    }
+}
+
+fn copy_variables(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "variable.copy";
+    let vars = &s.doc()?.variables;
+    let keys = get(p, "variables").and_then(Value::as_array).filter(|a| !a.is_empty()).ok_or_else(|| bad(cmd, "variables: [ids or names]"))?;
+    let mut list = Vec::with_capacity(keys.len());
+    for k in keys {
+        let v = k.as_str().and_then(|k| vars.get(k)).ok_or_else(|| bad(cmd, format!("no variable {k}")))?;
+        let coll = vars.collection_by_id(&v.collection).ok_or_else(|| bad(cmd, "variable has no collection"))?;
+        // The value each mode shows: aliases and calculations read variables the paste's file may lack.
+        let mut values = serde_json::Map::new();
+        let mut default_value = None;
+        for (i, m) in coll.modes.iter().enumerate() {
+            if let Some(value) =
+                vars.resolve(&v.id, &std::collections::BTreeMap::from([(coll.id.clone(), m.id.clone())])).and_then(|v| plain_value(&v))
+            {
+                if i == 0 {
+                    default_value = Some(value.clone());
+                }
+                values.insert(m.name.clone(), value);
+            }
+        }
+        list.push(json!({"name": v.name, "type": v.kind.id(), "description": v.description, "defaultValue": default_value, "values": values}));
+    }
+    Ok(json!({"text": json!({COPIED: list}).to_string()}))
+}
+
+fn paste_variables(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "variable.paste";
+    let c = req_string(cmd, p, "collection")?;
+    let list = get(p, "variables").and_then(copied).ok_or_else(|| bad(cmd, "variables: the text variable.copy returned"))?;
+    if list.len() > MAX_PASTE {
+        return Err(bad(cmd, format!("at most {MAX_PASTE} variables paste at once")));
+    }
+    let doc = s.doc()?;
+    let coll = doc
+        .variables
+        .collection(&c)
+        .filter(|x| !crate::library::is_remote_collection(doc, &x.id))
+        .cloned()
+        .ok_or_else(|| bad(cmd, "no such collection of this file"))?;
+    let mut ids = Vec::with_capacity(list.len());
+    for v in &list {
+        let name = v.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).ok_or_else(|| bad(cmd, "a copied variable has no name"))?;
+        let vars = &s.doc()?.variables.variables;
+        let taken = |n: &str| vars.iter().any(|x| x.collection == coll.id && x.name == n);
+        let name = if taken(name) { copy_name(name, taken).ok_or_else(|| bad(cmd, "too many copies"))? } else { name.to_owned() };
+        let copied = v.get("values").and_then(Value::as_object).cloned().unwrap_or_default();
+        let values: serde_json::Map<String, Value> =
+            copied.iter().filter(|(k, _)| coll.modes.iter().any(|m| &m.name == *k)).map(|(k, x)| (k.clone(), x.clone())).collect();
+        let mut params = json!({"collection": coll.id, "name": name, "type": v["type"], "description": v["description"], "values": values});
+        if let Some(d) =
+            v.get("defaultValue").filter(|d| !d.is_null()).or_else(|| v.get("default").and_then(Value::as_str).and_then(|d| copied.get(d)))
+        {
+            params["value"] = d.clone();
+        }
+        ids.push(super::styles::var_create(s, &params)?["id"].clone());
+    }
+    Ok(json!({"ids": ids}))
 }
 
 /// Rearrange the variables at list positions `slots` (in list order) with `order`; each slot takes
@@ -456,12 +568,19 @@ fn remove_mode(s: &mut Session, p: &Value) -> Result<Value> {
     for v in doc.variables.variables.iter_mut().filter(|v| v.collection == cid) {
         v.values.remove(&mode);
     }
-    // Layers set to the deleted mode go back to the default.
-    let users: Vec<NodeId> = doc.nodes().filter(|n| n.var_modes.get(&cid) == Some(&mode)).map(|n| n.id).collect();
-    for id in users {
-        doc.get_mut(id)?.var_modes.remove(&cid);
-    }
+    clear_retired_modes(doc, &cid);
     ok()
+}
+
+/// Layers set to a mode collection `cid` no longer has go back to the mode they inherit.
+pub(crate) fn clear_retired_modes(doc: &mut Document, cid: &CollectionId) {
+    let Some(modes) = doc.variables.collection_by_id(cid).map(|c| c.modes.iter().map(|m| m.id.clone()).collect::<BTreeSet<_>>()) else { return };
+    let users: Vec<NodeId> = doc.nodes().filter(|n| n.var_modes.get(cid).is_some_and(|m| !modes.contains(m))).map(|n| n.id).collect();
+    for id in users {
+        if let Ok(n) = doc.get_mut(id) {
+            n.var_modes.remove(cid);
+        }
+    }
 }
 
 fn move_mode(s: &mut Session, p: &Value) -> Result<Value> {
@@ -662,6 +781,7 @@ pub fn sync_extensions(doc: &mut Document) {
             && c.modes != parent.modes
         {
             c.modes = parent.modes.clone();
+            clear_retired_modes(doc, &cid);
         }
         for p in missing {
             let id = doc.new_variable_id();

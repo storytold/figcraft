@@ -50,6 +50,9 @@ pub struct CommentUi {
     scroll_to_open: bool,
     /// The thread whose row the pointer is over in the Comments panel (its area shows).
     pub(crate) panel_hover: Option<u64>,
+    /// Where the open thread's popover was dragged to (screen), away from its pin: it then stays
+    /// open while the canvas is edited. Closing the thread brings it back beside its pin.
+    pub(crate) aside: Option<Pos2>,
 }
 
 impl Default for CommentUi {
@@ -67,6 +70,7 @@ impl Default for CommentUi {
             drag: None,
             scroll_to_open: false,
             panel_hover: None,
+            aside: None,
         }
     }
 }
@@ -81,6 +85,7 @@ impl CommentUi {
     pub fn show(&mut self, id: u64) {
         if self.open != Some(id) {
             self.reply.clear();
+            self.aside = None;
         }
         self.open = Some(id);
         self.draft = None;
@@ -91,6 +96,7 @@ impl CommentUi {
     /// Close the open thread and the draft.
     pub fn close(&mut self) {
         self.open = None;
+        self.aside = None;
         self.draft = None;
         self.editing = None;
         self.mention = MentionPick::default();
@@ -540,8 +546,9 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> bool {
             _ => {}
         }
     }
-    // A click elsewhere on the canvas closes an open thread (the Comment tool then starts a draft).
-    if pressed && app.ui.comments.open.is_some() {
+    // A click elsewhere on the canvas closes an open thread (the Comment tool then starts a draft),
+    // unless it was dragged aside to stay open while the design is edited.
+    if pressed && app.ui.comments.open.is_some() && app.ui.comments.aside.is_none() {
         app.ui.comments.close();
         return app.session.tool.tool != ToolId::Comment;
     }
@@ -564,8 +571,14 @@ pub fn start_draft_on(app: &mut FigApp, x: f64, y: f64, area: Option<[f64; 2]>) 
 // ---------------------------------------------------------------------------------------------
 // Composer and thread popover.
 
+/// Where the frame number a comment field last had the keyboard on is kept: per window, as each
+/// counts its own frames.
+fn field_keys_id(ctx: &egui::Context) -> Id {
+    Id::unique("comment_field_keys").with(ctx.viewport_id())
+}
+
 /// The reply field's id for a thread.
-fn reply_id(thread: u64) -> Id {
+pub(crate) fn reply_id(thread: u64) -> Id {
     Id::unique(("comment_reply", thread))
 }
 
@@ -584,7 +597,7 @@ pub fn focus_reply(ctx: &egui::Context, thread: u64, at: usize) {
 /// A text field with a send button: Enter posts (Shift+Enter starts a new line); typing `@` offers
 /// the names in `people` (arrows choose, Enter or Tab or a click inserts, Escape dismisses).
 /// Returns true when the text is posted.
-fn composer(ui: &mut Ui, id: Id, text: &mut String, hint: &str, people: &[String], me: &str, pick: &mut MentionPick) -> bool {
+fn composer(ui: &mut Ui, id: Id, text: &mut String, hint: &str, people: &[String], me: &str, pick: &mut MentionPick, focus_on_appear: bool) -> bool {
     let t = Tokens::get(ui.ctx());
     let ctx = ui.ctx().clone();
     let mut submit = false;
@@ -612,6 +625,8 @@ fn composer(ui: &mut Ui, id: Id, text: &mut String, hint: &str, people: &[String
     }
     let frame = egui::Frame::NONE.fill(t.field).corner_radius(CornerRadius::same(6)).inner_margin(egui::Margin::symmetric(8, 6));
     let mut cursor = None;
+    // A moved thread can reappear after a resize while the canvas still has the keyboard.
+    let claim = (focus_on_appear && ctx.read_response(id).is_none()) || ctx.memory(|m| m.focused().is_none());
     frame.show(ui, |ui| {
         ui.horizontal(|ui| {
             let out = egui::TextEdit::multiline(text)
@@ -620,14 +635,17 @@ fn composer(ui: &mut Ui, id: Id, text: &mut String, hint: &str, people: &[String
                 .font(regular(12.0))
                 .frame(egui::Frame::NONE)
                 .desired_rows(1)
-                .desired_width(ui.available_width() - 30.0)
+                .desired_width((ui.available_width() - 24.0 - ui.spacing().item_spacing.x).max(0.0))
                 .show(ui);
             let resp = out.response.response;
-            if !resp.has_focus() && !crate::a11y::field_focused(ui.ctx()) {
+            if claim && !resp.has_focus() && !crate::a11y::field_focused(ui.ctx()) {
                 resp.request_focus();
             }
             if resp.has_focus() {
                 cursor = out.cursor_range.map(|r| r.primary.index.0);
+                // Read before `data_mut`, which holds the context's lock.
+                let (key, frame) = (field_keys_id(&ctx), ctx.cumulative_frame_nr());
+                ctx.data_mut(|d| d.insert_temp(key, frame));
             }
             let (br, bresp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
             let ready = !text.trim().is_empty();
@@ -643,10 +661,10 @@ fn composer(ui: &mut Ui, id: Id, text: &mut String, hint: &str, people: &[String
         });
     });
     // The @mention picker for what's typed now (kept while nothing has the focus: a click on a
-    // name takes it from the field for a moment).
+    // name takes it from the field for a moment; gone once anything else has it, the canvas too).
     let found = cursor.and_then(|c| mention_query(text, c)).filter(|r| pick.dismissed != Some((id, r.0)));
     let names = found.map(|r| mention_matches(people, text.get(r.0 + 1..r.1).unwrap_or(""), me)).unwrap_or_default();
-    let elsewhere = cursor.is_none() && crate::a11y::field_focused(ui.ctx());
+    let elsewhere = cursor.is_none() && ctx.memory(|m| m.focused().is_some_and(|f| f != id));
     match found {
         Some(r) if !names.is_empty() => {
             if pick.field != Some(id) || pick.range.0 != r.0 {
@@ -860,7 +878,7 @@ fn message(
                 ui.horizontal(|ui| {
                     ui.add_space(indent);
                     ui.vertical(|ui| {
-                        if composer(ui, Id::unique(("comment_edit", id, i)), text, tr("Edit comment"), cx.people, cx.me, pick) {
+                        if composer(ui, Id::unique(("comment_edit", id, i)), text, tr("Edit comment"), cx.people, cx.me, pick, true) {
                             let mut p = message_params(id, i);
                             p["text"] = json!(text.trim());
                             *act = Some(Act::Run("comment.edit", p));
@@ -954,10 +972,19 @@ pub(crate) fn popover_frame(t: &Tokens) -> egui::Frame {
 }
 
 /// Escape: ends an edit, else closes the open thread or the draft (an open @mention picker takes
-/// it first). True when they closed.
-fn escape(app: &mut FigApp, ctx: &egui::Context) -> bool {
+/// it first, and so does a text or vector edit on the canvas while no comment field has the
+/// keyboard; only in the `editor`, whose canvas takes that Escape). True when they closed.
+fn escape(app: &mut FigApp, ctx: &egui::Context, editor: bool) -> bool {
+    // A comment field had the keyboard last frame: egui lets go of it on Escape before this runs.
+    let (key, frame) = (field_keys_id(ctx), ctx.cumulative_frame_nr());
+    let typing = ctx.text_edit_focused() || ctx.data(|d| d.get_temp::<u64>(key)).is_some_and(|f| f + 1 >= frame);
+    let designing = editor && !typing && app.session.ds().is_ok_and(|d| d.text_edit.is_some() || d.vector_edit.is_some());
     let cu = &mut app.ui.comments;
-    if (cu.open.is_none() && cu.draft.is_none()) || cu.mention.active() || !ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+    if (cu.open.is_none() && cu.draft.is_none())
+        || cu.mention.active()
+        || designing
+        || !ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+    {
         return false;
     }
     if cu.editing.take().is_some() {
@@ -983,7 +1010,7 @@ fn draft_composer(app: &mut FigApp, ctx: &egui::Context, at: Pos2, bounds: Rect,
     egui::Area::new(Id::unique("comment_draft")).order(egui::Order::Foreground).fixed_pos(popover_pos(at, bounds)).show(ctx, |ui| {
         popover_frame(&t).show(ui, |ui| {
             ui.set_width(POPOVER_W - 24.0);
-            post = composer(ui, Id::unique("comment_draft_text"), &mut text, tr("Add a comment"), &people, &me, &mut pick);
+            post = composer(ui, Id::unique("comment_draft_text"), &mut text, tr("Add a comment"), &people, &me, &mut pick, true);
         });
     });
     app.ui.comments.mention = pick;
@@ -1012,7 +1039,7 @@ fn draft_composer(app: &mut FigApp, ctx: &egui::Context, at: Pos2, bounds: Rect,
 
 /// The thread popover and the draft composer, floating next to their pins on the canvas.
 pub fn popovers(app: &mut FigApp, ctx: &egui::Context) {
-    if escape(app, ctx) {
+    if escape(app, ctx, true) {
         return;
     }
     let canvas = app.canvas.rect;
@@ -1038,6 +1065,15 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
         app.ui.comments.close();
         return;
     };
+    let aside = app.ui.comments.aside;
+    let frame = popover_frame(&t);
+    let room = bounds.size() - frame.total_margin().sum();
+    // A side panel can leave only a strip of canvas. Keep the thread and its draft until
+    // the header buttons and a usable reply field fit again.
+    if aside.is_some() && (room.x < 120.0 || room.y < 96.0) {
+        app.ui.comments.mention = MentionPick::default();
+        return;
+    }
     let people = ds.doc.comment_people();
     let me = me(app);
     if c.is_unread(&me) && !previewing {
@@ -1048,59 +1084,131 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
     let mut pick = std::mem::take(&mut app.ui.comments.mention);
     let mut act: Option<Act> = None;
     let cx = ThreadCtx { c: &c, me: &me, people: &people };
-    egui::Area::new(Id::unique("comment_thread")).order(egui::Order::Foreground).fixed_pos(popover_pos(anchor, bounds)).show(ctx, |ui| {
-        popover_frame(&t).show(ui, |ui| {
-            ui.set_width(POPOVER_W - 24.0);
-            // Header: resolve, more, close.
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(tr("Comment")).font(semibold(12.0)).color(t.text));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icons::button(ui, Icon::Close, 24.0, false, tr("Close")).clicked() {
-                        act = Some(Act::Close);
-                    }
-                    let more = icons::button(ui, Icon::Dots, 24.0, false, tr("More"));
-                    crate::right::menu_popup(&more).show(|ui| {
-                        if crate::right::menu_item(ui, tr("Mark as unread"), "") {
-                            act = Some(Act::MarkUnread);
-                            ui.close();
+    // A moved window stays whole inside `bounds` as they are now (a panel widened since): at its
+    // last size, while the moved place is kept for when there's room again.
+    let inside = |p: Pos2, size: Vec2| p.clamp(bounds.min, (bounds.max - size).max(bounds.min));
+    let last = ctx.memory(|m| m.area_rect(Id::unique("comment_thread"))).map_or(vec2(POPOVER_W, 32.0), |r| r.size());
+    let at = aside.map_or_else(|| popover_pos(anchor, bounds), |p| inside(p, last));
+    let mut moved_to: Option<Pos2> = None;
+    let mut asked = false;
+    let area = egui::Area::new(Id::unique("comment_thread")).order(egui::Order::Foreground).fixed_pos(at);
+    let area = if aside.is_some() { area.constrain_to(bounds) } else { area };
+    let shown = area
+        .show(ctx, |ui| {
+            // Where it shows: egui moves a window that would leave the screen up or left of `at`.
+            let at = ui.max_rect().min;
+            let default_width = POPOVER_W - 24.0;
+            let width = if aside.is_some() { default_width.min(room.x) } else { default_width };
+            frame.show(ui, |ui| {
+                ui.set_width(width);
+                if aside.is_some() {
+                    ui.set_max_height(room.y);
+                }
+                let grip = ui
+                    .allocate_ui_with_layout(vec2(width, 24.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icons::button(ui, Icon::Close, 24.0, false, tr("Close")).clicked() {
+                            act = Some(Act::Close);
                         }
-                        if crate::right::menu_item(ui, tr("Copy link"), "") {
-                            act = Some(Act::CopyLink);
-                            ui.close();
-                        }
-                        if crate::right::menu_item(ui, tr("Copy for AI"), "") {
-                            act = Some(Act::CopyForAi);
-                            ui.close();
-                        }
-                        if crate::right::menu_item(ui, if c.resolved { tr("Mark as unresolved") } else { tr("Mark as resolved") }, "") {
+                        let more = icons::button(ui, Icon::Dots, 24.0, false, tr("More"));
+                        crate::right::menu_popup(&more).show(|ui| {
+                            // The keyboard's way to do what dragging the header does: to the canvas's
+                            // top right corner.
+                            if aside.is_none() && crate::right::menu_item(ui, tr("Move aside"), "") {
+                                moved_to = Some(pos2(bounds.max.x - POPOVER_W - 8.0, bounds.min.y + 8.0));
+                                asked = true;
+                                ui.close();
+                            }
+                            if crate::right::menu_item(ui, tr("Mark as unread"), "") {
+                                act = Some(Act::MarkUnread);
+                                ui.close();
+                            }
+                            if crate::right::menu_item(ui, tr("Copy link"), "") {
+                                act = Some(Act::CopyLink);
+                                ui.close();
+                            }
+                            if crate::right::menu_item(ui, tr("Copy for AI"), "") {
+                                act = Some(Act::CopyForAi);
+                                ui.close();
+                            }
+                            if crate::right::menu_item(ui, if c.resolved { tr("Mark as unresolved") } else { tr("Mark as resolved") }, "") {
+                                act = Some(Act::Run("comment.resolve", json!({"id": id, "resolved": !c.resolved})));
+                                ui.close();
+                            }
+                            if c.first.author == me && crate::right::menu_item(ui, tr("Delete thread"), "") {
+                                act = Some(Act::Run("comment.delete", json!({"id": id})));
+                                ui.close();
+                            }
+                        });
+                        let tip = if c.resolved { tr("Unresolve") } else { tr("Resolve") };
+                        if icons::button(ui, Icon::Check, 24.0, c.resolved, tip).clicked() {
                             act = Some(Act::Run("comment.resolve", json!({"id": id, "resolved": !c.resolved})));
-                            ui.close();
                         }
-                        if c.first.author == me && crate::right::menu_item(ui, tr("Delete thread"), "") {
-                            act = Some(Act::Run("comment.delete", json!({"id": id})));
-                            ui.close();
-                        }
-                    });
-                    let tip = if c.resolved { tr("Unresolve") } else { tr("Resolve") };
-                    if icons::button(ui, Icon::Check, 24.0, c.resolved, tip).clicked() {
-                        act = Some(Act::Run("comment.resolve", json!({"id": id, "resolved": !c.resolved})));
+                        let handle = ui.available_rect_before_wrap();
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(tr("Comment")).font(semibold(12.0)).color(t.text)).truncate().selectable(false),
+                            );
+                        });
+                        ui.interact(handle, Id::unique(("comment_thread_move", id)), egui::Sense::drag())
+                    })
+                    .inner;
+                if grip.drag_started()
+                    && let Some(o) = ctx.input(|i| i.pointer.press_origin())
+                {
+                    ctx.data_mut(|d| d.insert_temp(grip.id, o - at));
+                }
+                if grip.dragged() || grip.drag_stopped() {
+                    let grab = ctx.data(|d| d.get_temp::<Vec2>(grip.id));
+                    // Where the button let go: a lifted finger's pointer is gone by now.
+                    let release = |i: &egui::InputState| {
+                        i.events.iter().rev().find_map(|e| match e {
+                            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
+                            _ => None,
+                        })
+                    };
+                    let to = ctx.input(|i| if grip.drag_stopped() { release(i).or(i.pointer.latest_pos()) } else { i.pointer.latest_pos() });
+                    moved_to = grab.zip(to).map(|(g, p)| p - g);
+                }
+                if grip.dragged() {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                } else if grip.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                }
+                ui.add_space(8.0);
+                // Leave at least a composer row. A multiline reply or its mention list can
+                // scroll independently in the remaining space.
+                let mut messages = egui::ScrollArea::vertical().hscroll(width < default_width).max_height(320.0);
+                if aside.is_some() {
+                    let remaining = ui.available_height() - ui.spacing().item_spacing.y;
+                    let reply_height = (remaining * 0.35).max(36.0);
+                    messages = messages.min_scrolled_height(0.0).max_height((remaining - reply_height).clamp(0.0, 320.0));
+                }
+                messages.show(ui, |ui| {
+                    for (i, m) in c.messages().enumerate() {
+                        message(ui, &cx, i, m, &mut editing, &mut pick, &mut act);
                     }
                 });
-            });
-            ui.add_space(8.0);
-            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                for (i, m) in c.messages().enumerate() {
-                    message(ui, &cx, i, m, &mut editing, &mut pick, &mut act);
+                let mut compose = |ui: &mut Ui| composer(ui, reply_id(id), &mut reply, tr("Reply"), &people, &me, &mut pick, aside.is_none());
+                let post = if aside.is_some() {
+                    egui::ScrollArea::vertical().id_salt("thread_reply").min_scrolled_height(0.0).show(ui, compose).inner
+                } else {
+                    compose(ui)
+                };
+                if post {
+                    act = Some(Act::Run("comment.reply", json!({"id": id, "text": reply.trim()})));
                 }
             });
-            if composer(ui, reply_id(id), &mut reply, tr("Reply"), &people, &me, &mut pick) {
-                act = Some(Act::Run("comment.reply", json!({"id": id, "text": reply.trim()})));
-            }
-        });
-    });
+        })
+        .response
+        .rect;
     app.ui.comments.reply = reply;
     app.ui.comments.editing = editing;
     app.ui.comments.mention = pick;
+    // Move aside keeps it open even when it already shows in that corner.
+    if let Some(p) = moved_to.filter(|p| asked || *p != shown.min) {
+        // Kept inside `bounds` as it is now, so what shows is where it is.
+        app.ui.comments.aside = Some(inside(p, shown.size()));
+    }
     match act {
         Some(Act::Close) => app.ui.comments.close(),
         Some(Act::Edit(i, text)) => {
@@ -1427,7 +1535,7 @@ fn threads(app: &mut FigApp, ui: &mut Ui, frames: Option<&[NodeId]>) -> Option<u
 /// presenter shows comments, and the open thread's popover (read and reply), kept inside `bounds`
 /// (the player, beside the comments sidebar).
 pub fn presenter(app: &mut FigApp, ctx: &egui::Context, frame: NodeId, place: crate::present::Place, clip: Rect, bounds: Rect) {
-    if escape(app, ctx) {
+    if escape(app, ctx, false) {
         return;
     }
     let bounds = popover_bounds(bounds, ctx.content_rect());
