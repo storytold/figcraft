@@ -739,13 +739,17 @@ fn style_picker_icon_buttons_paint_16pt() {
 fn fill_opens_the_linked_style_in_its_library_and_reuses_the_tab() {
     let path = std::env::temp_dir().join(format!("figcraft-style-source-{}.figcraft", std::process::id()));
     let mut publisher = Session::new();
+    publisher.execute("style.create", &json!({"type": "paint", "name": "Sand", "value": "#ffcc00"})).unwrap();
     publisher.execute("style.create", &json!({"type": "paint", "name": "Ocean", "value": "#00ffff"})).unwrap();
+    let sand = publisher.doc().unwrap().style("Sand").unwrap().id.clone();
     let source = publisher.doc().unwrap().style("Ocean").unwrap().id.clone();
     publisher.execute("library.publish", &json!({})).unwrap();
     publisher.execute("file.saveAs", &json!({"path": path})).unwrap();
 
     let mut s = Session::new();
-    s.execute("style.create", &json!({"type": "paint", "name": "Ocean", "value": "#ff0000"})).unwrap();
+    s.execute("style.create", &json!({"type": "paint", "name": "Paper", "value": "#ffffff"})).unwrap();
+    let local = s.execute("style.create", &json!({"type": "paint", "name": "Ocean", "value": "#ff0000"})).unwrap();
+    assert_eq!(local["id"], source.as_str());
     let rect = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
     s.execute("select.set", &json!({"ids": [rect]})).unwrap();
     s.execute("library.add", &json!({"path": path})).unwrap();
@@ -759,17 +763,62 @@ fn fill_opens_the_linked_style_in_its_library_and_reuses_the_tab() {
         click(u, button);
         assert_eq!(u.app.session.docs.len(), 2);
         assert_eq!(u.app.session.active, 1);
-        u.app.ui.style_picker.take().and_then(|p| p.edit)
+        u.app.ui.style_picker.as_ref().and_then(|p| p.edit.clone())
     };
     let edit = follow(&mut u, false).unwrap();
     assert_eq!((&edit.id, edit.name.as_str()), (&source, "Ocean"));
+    u.app.run("style.update", json!({"style": sand, "name": source})).unwrap();
+    let paint = text_at(&drawn_texts(&mut u), "00FFFF  100%");
+    click(&mut u, paint);
+    assert!(matches!(&u.app.ui.picker, Some(PickerTarget::Style { id, .. }) if id == &source));
+    // A description typed in the source's editor stays in the source when the consumer comes back
+    // to the front with the editor still open.
+    u.app.ui.style_picker.as_mut().and_then(|p| p.edit.as_mut()).unwrap().description = "From the library".into();
+    u.app.run("doc.switch", json!({"index": 0})).unwrap();
+    u.frame(vec![]);
+    assert!(u.app.ui.style_picker.is_none(), "the editor closes with its file");
+    assert!(u.app.ui.picker.is_none(), "its paint editor closes too");
+    let description = |u: &crate::layers_drag_tests::Ui, i: usize| by_id(&u.app.session.docs[i].doc, &source).unwrap().description.clone();
+    assert_eq!((description(&u, 0), description(&u, 1)), (String::new(), "From the library".into()));
+
+    // An unsaved rename shows, and an earlier style named as the target's id is not it.
+    u.app.run("doc.switch", json!({"index": 1})).unwrap();
+    assert!(by_id(u.app.session.doc().unwrap(), &sand).unwrap().description.is_empty());
     u.app.run("style.update", json!({"style": source, "name": "Renamed"})).unwrap();
     u.app.run("doc.switch", json!({"index": 0})).unwrap();
     let edit = follow(&mut u, true).unwrap();
     assert_eq!((&edit.id, edit.name.as_str()), (&source, "Renamed"));
-    u.app.run("style.delete", json!({"style": source})).unwrap();
-    u.app.run("doc.switch", json!({"index": 0})).unwrap();
-    assert!(follow(&mut u, false).is_none());
+
+    // The source tab in a window of its own: that window comes to the front with the editor.
+    u.ctx.set_embed_viewports(false);
+    let window = crate::windows::open(&mut u.app, &u.ctx, Some(1), None, None).unwrap();
+    u.app.windows.focused = 0;
+    u.frame(vec![]);
+    open_for_selection(&mut u.app, StyleSlot::Fill, None);
+    let button = crate::panel_width_tests::control(&mut u, egui::accesskit::Role::Button, "Open style in library").unwrap();
+    click(&mut u, button);
+    assert_eq!(u.app.session.docs.len(), 2, "the tab is reused");
+    assert!(u.app.ui.style_picker.is_none(), "the consumer's window opens no editor");
+    assert_eq!(u.app.windows.focused, window);
+    let draw_source = |u: &mut crate::layers_drag_tests::Ui| {
+        let viewport_id = crate::windows::viewport(window);
+        let mut input = RawInput { viewport_id, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, u.screen)), ..Default::default() };
+        input.viewports.insert(viewport_id, Default::default());
+        let mut output = u.ctx.run_ui(input, |ui| crate::windows::draw(&mut u.app, window, ui));
+        output.textures_delta.clear();
+        crate::windows::as_window(&mut u.app, window, |app| app.ui.style_picker.take().and_then(|p| p.edit)).unwrap()
+    };
+    let edit = draw_source(&mut u).unwrap();
+    assert_eq!((&edit.id, edit.name.as_str()), (&source, "Renamed"));
+
+    // A deleted source style is reported, not opened.
+    crate::windows::as_window(&mut u.app, window, |app| app.run("style.delete", json!({"style": source})).unwrap());
+    open_for_selection(&mut u.app, StyleSlot::Fill, None);
+    let button = crate::panel_width_tests::control(&mut u, egui::accesskit::Role::Button, "Open style in library").unwrap();
+    click(&mut u, button);
+    assert!(draw_source(&mut u).is_none());
+    let message = crate::windows::as_window(&mut u.app, window, |app| app.ui.toast.as_ref().map(|(message, _)| message.clone())).flatten();
+    assert_eq!(message.as_deref(), Some("The style is no longer in this library"));
     let _ = std::fs::remove_file(path);
 }
 

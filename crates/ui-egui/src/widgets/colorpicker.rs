@@ -112,7 +112,7 @@ impl PartialEq for OverlayOwner {
 
 /// The paints of colour style `id`.
 fn style_paints(doc: &figcraft_doc::Document, id: &str) -> Option<Vec<Paint>> {
-    match &doc.style(id)?.kind {
+    match &crate::style_picker::by_id(doc, id)?.kind {
         figcraft_doc::StyleKind::Paint { paints } => Some(paints.clone()),
         _ => None,
     }
@@ -443,6 +443,14 @@ fn sync_picker_target(app: &mut FigApp) -> bool {
         return false;
     };
     let (uid, page) = (ds.uid, ds.page);
+    if matches!(target, PickerTarget::Style { .. })
+        && let Some(owner) = app.ui.style_picker.as_ref().map(|p| p.doc)
+        && owner != uid
+    {
+        finish_document(app, owner);
+        clear_picker_ui(app);
+        return false;
+    }
     if let Some((_, owner_uid, _, true)) = app.ui.picker_context.clone()
         && owner_uid != uid
     {
