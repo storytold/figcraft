@@ -22,8 +22,8 @@ pub enum MenuInput {
         node: Option<figcraft_doc::NodeId>,
         looping: bool,
     },
-    /// The frame rate to export `page`'s timeline in the file `doc` (a document uid) at as a
-    /// `format` (`mp4`, `webm`) video (`motion.export {format, page, fps}`): the timeline's own to
+    /// The quality and frame rate to export `page`'s timeline in the file `doc` (a document uid) at as a
+    /// `format` (`mp4`, `webm`) video (`motion.export {format, page, fps, quality}`): the timeline's own to
     /// start with, which the export leaves as it is; of `node` alone, a top-level frame at its own
     /// size, when there is one. The browser version has no video encoder.
     #[cfg(not(target_arch = "wasm32"))]
@@ -32,6 +32,7 @@ pub enum MenuInput {
         page: figcraft_doc::NodeId,
         format: &'static str,
         fps: u32,
+        quality: u8,
         node: Option<figcraft_doc::NodeId>,
     },
 }
@@ -104,7 +105,7 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
     type GifAt = (u64, figcraft_doc::NodeId, Option<figcraft_doc::NodeId>, Option<u32>, bool);
     let mut gif_at: Option<GifAt> = None;
     #[cfg(not(target_arch = "wasm32"))]
-    type VideoAt = (u64, figcraft_doc::NodeId, &'static str, u32, Option<figcraft_doc::NodeId>);
+    type VideoAt = (u64, figcraft_doc::NodeId, &'static str, u32, u8, Option<figcraft_doc::NodeId>);
     #[cfg(not(target_arch = "wasm32"))]
     let mut video_at: Option<VideoAt> = None;
     window(&title, ctx).open(&mut open).show(ctx, |ui| {
@@ -239,28 +240,28 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
                 });
             }
             #[cfg(not(target_arch = "wasm32"))]
-            MenuInput::VideoExport { doc, page, format, fps, node } => {
-                ui.horizontal(|ui| {
-                    let name = tr("Frames per second");
-                    crate::widgets::label(ui, name, t.text_secondary);
-                    let id = egui::Id::unique("menu_input_video_fps");
-                    if let Some(crate::widgets::FieldEdit::Set(v) | crate::widgets::FieldEdit::Scrub(v, _)) =
-                        crate::widgets::number_field(ui, id, crate::widgets::Lead::Named(name), Some(f64::from(*fps)), "", 56.0, 1.0)
-                        && v.is_finite()
-                    {
-                        // The rates `motion.export` takes: whole frames, up to a timeline's fastest.
-                        *fps = v.round().clamp(1.0, f64::from(figcraft_doc::anim::motion::TimelineSettings::MAX_FPS)) as u32;
-                    }
-                    if crate::widgets::button(ui, tr("Export video"), true, true).clicked() {
-                        video_at = Some((*doc, *page, *format, *fps, *node));
-                    }
-                });
+            MenuInput::VideoExport { doc, page, format, fps, quality, node } => {
+                let mut number = |name, id, value, max| {
+                    ui.horizontal(|ui| {
+                        crate::widgets::label(ui, name, t.text_secondary);
+                        match crate::widgets::number_field(ui, id, crate::widgets::Lead::Named(name), Some(value), "", 56.0, 1.0) {
+                            Some(crate::widgets::FieldEdit::Set(v) | crate::widgets::FieldEdit::Scrub(v, _)) if v.is_finite() => v.round().clamp(1.0, max),
+                            _ => value,
+                        }
+                    }).inner
+                };
+                let max_fps = f64::from(figcraft_doc::anim::motion::TimelineSettings::MAX_FPS);
+                *fps = number(tr("Frames per second"), egui::Id::unique("menu_input_video_fps"), f64::from(*fps), max_fps) as u32;
+                *quality = number(tr("Quality"), egui::Id::unique("menu_input_video_quality"), f64::from(*quality), 100.0) as u8;
+                if crate::widgets::button(ui, tr("Export video"), true, true).clicked() {
+                    video_at = Some((*doc, *page, *format, *fps, *quality, *node));
+                }
             }
         }
     });
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some((doc, page, format, fps, node)) = video_at {
-        crate::menus::export_video_at(app, doc, page, format, fps, node);
+    if let Some((doc, page, format, fps, quality, node)) = video_at {
+        crate::menus::export_video_at(app, doc, page, format, fps, quality, node);
         return;
     }
     if let Some((doc, page, node, rate, looping)) = gif_at {
