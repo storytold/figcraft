@@ -14,7 +14,7 @@ use figcraft_engine::Session;
 use serde_json::{Value, json};
 
 use crate::store::{MAX_USERS, Store};
-use crate::test_util::{Raw, TempDir, config, publish, session};
+use crate::test_util::{Raw, TempDir, config, join, live, publish, pump, session};
 
 fn ex(s: &mut Session, cmd: &str, p: Value) -> Value {
     s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"))
@@ -119,6 +119,30 @@ fn published_assets_nobody_uses_are_listed_with_zero() {
     // The untouched pair is measured: a zero, not unknown.
     assert_eq!((row("components", "Chip")["instances"].clone(), row("components", "Chip")["files"].clone()), (json!(0), json!(0)), "{u}");
     assert_eq!((row("styles", "Muted")["layers"].clone(), row("styles", "Muted")["files"].clone()), (json!(0), json!(0)), "{u}");
+    server.stop();
+}
+
+#[test]
+fn show_usage_sees_another_editors_new_publication() {
+    let dir = TempDir::new("library-assets-refresh");
+    let mut server = crate::start(&config(dir.path())).unwrap();
+    let mut owner = session("Ada");
+    let layer = rect(&mut owner, 0);
+    ex(&mut owner, "style.create", json!({"type": "paint", "name": "Brand", "from": layer}));
+    let p = publish(&mut owner, dir.path(), server.addr());
+    ex(&mut owner, "library.publishToServer", json!({}));
+    let before = ex(&mut owner, "library.usage", json!({}));
+    assert_eq!(before["styles"].as_array().unwrap().len(), 1);
+
+    let mut editor = join(&p.edit, "Bo");
+    pump(&mut [&mut owner, &mut editor], "the second editor to join", |s| live(s[1]));
+    ex(&mut editor, "style.create", json!({"type": "paint", "name": "Muted", "from": layer}));
+    ex(&mut editor, "library.publishToServer", json!({}));
+
+    let after = ex(&mut owner, "library.usage", json!({}));
+    let muted = after["styles"].as_array().unwrap().iter().find(|s| s["name"] == "Muted").unwrap();
+    assert_eq!(muted["layers"], 0);
+    assert_eq!(muted["files"], 0);
     server.stop();
 }
 

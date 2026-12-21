@@ -2,7 +2,7 @@
 //! enable, use and update other libraries (their components, styles and variables), swap one for
 //! another, and see how files use a team library.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use figcraft_doc::{Document, ImportedComponent, ImportedRecord, LibraryLink, LibraryManifest, NodeId, PublishedLibrary, VariableId};
@@ -521,7 +521,6 @@ fn usage_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => s.server_link().ok_or_else(|| bad(cmd, "name an enabled team library, or open this file from its server"))?,
     };
-    let lib = s.load_library(&link)?;
     let files = match s.library_request(&link, LibraryReq::Usage)? {
         LibraryReply::Usage(f) => f,
         other => return Err(unexpected(&other)),
@@ -539,8 +538,17 @@ fn usage_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let asset_weeks = asset_week_rows(s, &link, since)?;
     let asset_actions = asset_period(asset_weeks.as_deref().unwrap_or_default());
     let asset_by_week = weeks_by_row(asset_weeks.iter().flatten().map(|w| (w.component.as_str(), w.week, w.insertions, w.detachments)));
+    // The server's current inventory (others may have published since), asked without a usage
+    // report: checking usage is read-only, including from the publisher's own file.
+    let have = s.libraries.cached(&link).and_then(|r| r.ok()).map(|lib| lib.manifest.version);
+    let reply = s.library_request(&link, LibraryReq::Fetch { have, usage: None })?;
+    let lib = s.take_library(&link, Ok(reply)).map_err(EngineError::Other)?;
     let m = &lib.manifest;
-    let modes = snapshot_modes(&lib);
+    let component_names: HashMap<_, _> = m.components.iter().map(|a| (a.id, &a.name)).collect();
+    let styles: HashMap<_, _> = m.styles.iter().map(|s| (s.id.as_str(), s)).collect();
+    let variables: HashMap<_, _> = m.variables.iter().map(|v| (v.id.as_str(), v)).collect();
+    let collection_names: HashMap<_, _> = m.collections.iter().map(|c| (c.id.as_str(), c.name.as_str())).collect();
+    let modes = snapshot_modes(&lib, &collection_names);
     // The variables' reports, or (`modes`) their variable modes'.
     let reported = |modes: bool| assets.iter().flatten().flat_map(|a| &a.variables).filter(move |(id, _)| is_mode_key(id) == modes);
     // Component → (instances, files using it, instances detached).
@@ -573,7 +581,7 @@ fn usage_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|(c, (n, f, d))| {
             let (ins, det) = actions.per.get(c).copied().unwrap_or_default();
             let w = by_week.get(c).cloned().unwrap_or_default();
-            json!({"id": c, "name": m.component(*c).map(|a| a.name.clone()), "instances": n, "files": f, "detached": d, "insertions": ins, "detachments": det, "weeks": w})
+            json!({"id": c, "name": component_names.get(c), "instances": n, "files": f, "detached": d, "insertions": ins, "detachments": det, "weeks": w})
         })
         .collect();
     Ok(json!({
@@ -596,15 +604,15 @@ fn usage_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             assets.iter().flatten().flat_map(|a| &a.styles),
             m.styles.iter().filter(|x| x.published).map(|x| x.id.as_str()),
             (&asset_actions, &asset_by_week),
-            |id| m.style(id).map(|x| json!({"name": x.name, "type": x.kind})),
+            |id| styles.get(id).map(|x| json!({"name": x.name, "type": x.kind})),
         )),
         "variables": unreported(assets.is_some(), asset_rows(
             reported(false),
             m.variables.iter().filter(|x| x.published).map(|x| x.id.as_str()),
             (&asset_actions, &asset_by_week),
             |id| {
-                let v = m.variable(id)?;
-                Some(json!({"name": v.name, "collection": m.collection(&v.collection).map(|c| c.name.clone())}))
+                let v = variables.get(id)?;
+                Some(json!({"name": v.name, "collection": collection_names.get(v.collection.as_str())}))
             },
         )),
         "modes": mode_rows(asset_rows(reported(true), std::iter::empty(), (&asset_actions, &asset_by_week), |id| modes.get(id).cloned())),
@@ -670,9 +678,9 @@ type AssetActions<'a, 'b> = (&'b std::collections::BTreeMap<&'a str, (u64, u64)>
 
 /// The variable modes of library `lib`'s collections by their reported keys
 /// ([`mode_key`]), each with its name and its collection's.
-fn snapshot_modes(lib: &PublishedLibrary) -> std::collections::HashMap<String, Value> {
-    let collections = lib.doc.variables.collections.iter().filter_map(|c| Some((c, lib.manifest.collection(&c.id)?)));
-    collections.flat_map(|(c, named)| c.modes.iter().map(|x| (mode_key(&c.id, &x.id), json!({"name": x.name, "collection": named.name})))).collect()
+fn snapshot_modes(lib: &PublishedLibrary, names: &HashMap<&str, &str>) -> HashMap<String, Value> {
+    let collections = lib.doc.variables.collections.iter().filter_map(|c| Some((c, names.get(c.id.as_str())?)));
+    collections.flat_map(|(c, named)| c.modes.iter().map(move |x| (mode_key(&c.id, &x.id), json!({"name": x.name, "collection": named})))).collect()
 }
 
 /// Style or variable rows of [`asset_rows`] from a server that keeps no reports of them

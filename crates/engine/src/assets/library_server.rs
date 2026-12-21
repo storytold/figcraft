@@ -416,7 +416,11 @@ impl Session {
 
     /// Take the answer to a fetch of the team library behind `link` into the cache. While the
     /// server can't be reached (or refuses) the last library fetched stays in use.
-    fn take_library(&mut self, link: &str, reply: std::result::Result<LibraryReply, String>) -> std::result::Result<Arc<PublishedLibrary>, String> {
+    pub(crate) fn take_library(
+        &mut self,
+        link: &str,
+        reply: std::result::Result<LibraryReply, String>,
+    ) -> std::result::Result<Arc<PublishedLibrary>, String> {
         let kept = match self.libraries.cached(link) {
             Some(Ok(lib)) => Some(lib.clone()),
             _ => None,
