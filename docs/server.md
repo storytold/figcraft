@@ -390,6 +390,17 @@ which other files use without anyone copying the library file around.
   what a file's totals grow past their highest in the week it hears of it, keeps a year of weeks,
   and counts an undo and a redo once. A server from before these counts refuses the reports
   (nothing comes of it) and Show usage says it doesn't count them.
+- **Comparing two libraries.** With two or more team libraries enabled and checked, the
+  libraries view has **Compare libraries**: choose two of them, for example an old library and
+  the one replacing it, and **Compare** asks both servers for their usage over the same period
+  (`library.usage {library, days}` for each). It shows each library's components inserted in the
+  period, then a row a week, the latest first, with the week's first day and each library's
+  insertions in its own column. Choosing 30 days, 90 days or 1 year asks both again; their weeks
+  and totals include only weeks covered by both answers up to the start of the comparison.
+  If either library moves to another server link, choose **Compare** to fetch its new counts.
+  Numbers distinguish same-named libraries in the selectors and results. A library whose
+  server doesn't count insertions says so. Compare and Show usage share one request: starting
+  one stops the other.
 - **Swapping.** `library.swap` (the swap button by an enabled library) moves a file's instances,
   styles and variables from one library to another's of the same names, keeping overrides.
 

@@ -990,7 +990,8 @@ pub struct VariableMap {
 /// Copy library variables `keys` (with every variable they alias) and collections `collections`
 /// (with those of the variables) into `doc` as linked, read-only copies. Copies the document
 /// already has are kept, or with `update` refreshed in place (same ids, so bindings, aliases and
-/// explicit modes follow) when the library has a newer version.
+/// explicit modes follow; layers set to a mode the library dropped inherit theirs again) when the
+/// library has a newer version.
 pub fn import_variables(
     doc: &mut Document,
     lib: &PublishedLibrary,
@@ -1015,6 +1016,7 @@ pub fn import_variables(
                     && let Some(slot) = doc.variables.collections.iter_mut().find(|x| x.id == r.local)
                 {
                     *slot = Collection { id: r.local.clone(), extends: None, ..c.clone() };
+                    crate::cmd::variables::clear_retired_modes(doc, &r.local);
                     set_record(&mut doc.libraries_mut().collections, ImportedRecord { version, ..r.clone() });
                 }
                 r.local
@@ -1103,7 +1105,13 @@ fn remap_definition_props(props: &mut BTreeMap<String, PropDef>, map: &BTreeMap<
 /// parents, instance mains and prototype destinations; this maps the rest: mirrored layers,
 /// instance swap properties and (with `styles` and `vars`) style links, variable bindings and
 /// explicit modes; references the maps don't know are dropped (bindings with their values kept).
-fn localize(n: &mut Node, src: &Document, map: &BTreeMap<NodeId, NodeId>, styles: Option<&BTreeMap<String, String>>, vars: Option<&VariableMap>) {
+fn localize(
+    n: &mut Node,
+    src: &Document,
+    map: &BTreeMap<NodeId, NodeId>,
+    styles: Option<&BTreeMap<String, String>>,
+    vars: Option<(&VariableMap, &Variables)>,
+) {
     n.source = n.source.and_then(|s| map.get(&s).copied());
     let swaps = match &n.kind {
         NodeKind::Instance { component, .. } if !map.contains_key(component) => {
@@ -1140,11 +1148,18 @@ fn localize(n: &mut Node, src: &Document, map: &BTreeMap<NodeId, NodeId>, styles
         n.map_region_links(|s| styles.get(s).cloned(), |v| Some(v.to_string()));
         n.motion.map_clip_styles(|s| styles.get(s).cloned());
     }
-    if let Some(vars) = vars {
+    if let Some((vars, destination)) = vars {
         n.bound = std::mem::take(&mut n.bound).into_iter().filter_map(|(f, v)| vars.variables.get(&v).map(|l| (f, l.clone()))).collect();
         n.map_region_links(|s| Some(s.to_string()), |v| vars.variables.get(v).cloned());
         n.map_interaction_variables(|v| vars.variables.get(v).cloned());
-        n.var_modes = std::mem::take(&mut n.var_modes).into_iter().filter_map(|(c, m)| vars.collections.get(&c).map(|l| (l.clone(), m))).collect();
+        n.var_modes = std::mem::take(&mut n.var_modes)
+            .into_iter()
+            .filter_map(|(c, m)| {
+                let local = destination.collection_by_id(vars.collections.get(&c)?)?;
+                local.mode_by_id(&m)?;
+                Some((local.id.clone(), m))
+            })
+            .collect();
     }
     n.plugin_data.remove("figcraft.thumbnail");
     for it in &mut n.interactions {
@@ -1228,7 +1243,7 @@ pub fn import(doc: &mut Document, lib: &PublishedLibrary, keys: &[NodeId], updat
         let mut nodes = Vec::with_capacity(sub.len());
         for id in sub {
             let Some(mut n) = src.node(*id).cloned() else { continue };
-            localize(&mut n, src, &map, Some(&styles), Some(&vars));
+            localize(&mut n, src, &map, Some(&styles), Some((&vars, &doc.variables)));
             node_images(&n, &mut hashes);
             nodes.push(n);
         }
