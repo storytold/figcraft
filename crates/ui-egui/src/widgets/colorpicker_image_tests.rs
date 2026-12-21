@@ -228,6 +228,24 @@ fn click_upload(u: &mut Ui) {
     press(u, at);
 }
 
+#[test]
+fn double_click_resets_only_the_selected_image_adjustment() {
+    let (mut u, id) = layer(true);
+    open_picker(&mut u, id, 1);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    let track = |label| text_center(&shapes, label) + egui::vec2(90.0, 0.0);
+    press(&mut u, track("Exposure"));
+    u.advance_clock(2.0);
+    press(&mut u, track("Contrast"));
+    let adjusted = top_image(&u, id, 1).filters;
+    assert_ne!(adjusted.exposure, 0.0);
+    assert_ne!(adjusted.contrast, 0.0);
+    press(&mut u, track("Contrast"));
+    assert_eq!(top_image(&u, id, 1).filters, figcraft_color::ImageFilters { contrast: 0.0, ..adjusted });
+    u.app.session.undo().unwrap();
+    assert_eq!(top_image(&u, id, 1).filters, adjusted);
+}
+
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("figcraft-upload-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

@@ -1152,7 +1152,12 @@ fn image_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &
             ui.painter().text(at, widgets::start_align(rtl), tr(label), regular(11.0), t.text);
             let mut v = val;
             let r = ui.add(egui::Slider::new(&mut v, -1.0..=1.0).show_value(false));
-            if r.changed() {
+            // The slider senses drags, so read the double-click from the pointer over its track.
+            let reset = r.hovered() && ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
+            if reset {
+                v = 0.0;
+            }
+            if v != val {
                 let f = &mut img.filters;
                 match label {
                     "Exposure" => f.exposure = v,
@@ -1164,11 +1169,12 @@ fn image_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &
                     _ => f.shadows = v,
                 }
                 paint.kind = PaintKind::Image(img.clone());
-                write(app, target, paint, !r.drag_stopped());
+                write(app, target, paint, !reset && !r.drag_stopped());
             }
             if r.drag_stopped() {
                 finish(app);
             }
+            r.on_hover_text(tr("Double-click to reset this adjustment"));
         });
     }
 }
