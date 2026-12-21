@@ -402,7 +402,12 @@ impl<S: Socket> Driver<S> {
     }
 
     /// Take in one message from the host (a lean welcome once it is whole).
-    fn deliver(&mut self, m: ServerMsg, now: Instant) {
+    fn deliver(&mut self, mut m: ServerMsg, now: Instant) {
+        if let Err(outcome) =
+            crate::join::unpack_message(&mut m, &self.cfg).and_then(|()| crate::assets_wire::validate_legacy(&m).map_err(Outcome::Failed))
+        {
+            return self.end(outcome, now);
+        }
         let Some(c) = self.conn.as_mut() else { return };
         // Images others add are kept too, so the next welcome needs fewer.
         if let (ServerMsg::Changes(acc), Some(store)) = (&m, self.images.as_mut()) {
@@ -772,7 +777,7 @@ impl<S: Socket> Driver<S> {
 
     /// Send one message; false when it couldn't go.
     fn write(&mut self, msg: &ClientMsg) -> bool {
-        message::encode(msg).is_ok_and(|b| self.sock.send(&b))
+        crate::assets_wire::client(msg, false).is_ok_and(|b| self.sock.send(&b))
     }
 
     /// The connection ended: close it, then stop or plan the reconnect.

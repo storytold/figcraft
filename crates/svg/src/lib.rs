@@ -37,6 +37,8 @@ pub enum SvgError {
     Empty,
     #[error(transparent)]
     Depth(#[from] ExportDepthError),
+    #[error("image resource: {0}")]
+    Asset(String),
     /// The file's repeats would make too many layers to write.
     #[error("{0}")]
     Repeats(String),
@@ -81,6 +83,7 @@ struct NodePaint<'a> {
 }
 
 struct W<'a> {
+    asset_error: Option<String>,
     doc: &'a Document,
     /// The exported layers, in z-order (what backdrops see).
     roots: &'a [NodeId],
@@ -283,13 +286,20 @@ impl W<'_> {
                 let (hash, filters) = self.doc.rendered_image(img);
                 let key = (hash.to_owned(), filters.render_key());
                 let data = self.doc.images.get(hash)?;
+                let encoded = match data.bytes().ok_or_else(|| "the image original is unavailable".to_string()) {
+                    Ok(bytes) => bytes,
+                    Err(reason) => {
+                        self.asset_error = Some(reason);
+                        return None;
+                    }
+                };
                 let pid = self.id("pattern");
                 let iid = match self.images.get(&key) {
                     Some(iid) => iid.clone(),
                     None => {
                         let iid = self.id("image");
                         // Formats SVG viewers don't show (TIFF, BMP) go in as PNG.
-                        let raw = data.bytes()?;
+                        let raw = encoded.clone();
                         let png;
                         let mime = sniff_mime(&raw);
                         let (mime, bytes) = if !filters.is_identity() && figcraft_doc::ImageData::is_still_png_or_jpeg(&raw) {
@@ -537,7 +547,7 @@ impl W<'_> {
         }
         let Some(n) = self.doc.node(id) else { return };
         let clipboard = self.opts.clipboard_name.is_some();
-        if (!n.visible && !clipboard) || (n.visible && n.is_mask && !n.show_mask && self.mask != Some(id)) {
+        if ((!n.visible || n.opacity <= 0.0) && !clipboard) || (n.visible && n.is_mask && !n.show_mask && self.mask != Some(id)) {
             return;
         }
         // Its drop shadows as the renderer draws them: an unclipped frame's without their spread.
@@ -1401,12 +1411,14 @@ pub fn try_export_svg(doc: &Document, ids: &[NodeId], opts: &SvgOptions) -> Resu
     let applied = doc.with_repeats_applied_to(ids, with_hidden).map_err(|e| SvgError::Repeats(e.to_string()))?;
     let doc = &*applied;
     check_export_depth_with_hidden(doc, ids, with_hidden)?;
+    let _originals = figcraft_render::images::require_for_nodes(doc, ids).map_err(SvgError::Asset)?;
     let bounds: Rect = match opts.bounds {
         Some(b) if [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite()) => b,
         _ => ids.iter().filter_map(|i| figcraft_render::export_bounds(doc, *i)).reduce(|a, b| a.union(b)).ok_or(SvgError::Empty)?,
     };
     let origin = Affine::translate((-bounds.x0, -bounds.y0));
     let mut w = W {
+        asset_error: None,
         doc,
         roots: ids,
         page: origin,
@@ -1431,6 +1443,9 @@ pub fn try_export_svg(doc: &Document, ids: &[NodeId], opts: &SvgOptions) -> Resu
     for id in ids {
         let parent_xf = doc.node(*id).and_then(|n| n.parent).map(|p| doc.world_transform(p)).unwrap_or(Affine::IDENTITY);
         w.node(*id, origin * parent_xf, 0);
+    }
+    if let Some(reason) = w.asset_error {
+        return Err(SvgError::Asset(reason));
     }
     let (bw, bh) = (bounds.width().max(0.0), bounds.height().max(0.0));
     let mut out = SvgWriter::fragment();

@@ -100,6 +100,7 @@ pub fn copy_svg(doc: &Document, ids: &[NodeId]) -> Option<String> {
 /// profile; the clipboard wants sRGB).
 pub fn copy_png(doc: &Document, ids: &[NodeId]) -> Option<figcraft_render::Pixmap> {
     let doc = &*doc.for_export();
+    let _originals = figcraft_render::images::require_for_nodes(doc, ids).ok()?;
     let area = export_area(doc, ids, &ExportSetting::default())?;
     figcraft_render::render_area(doc, &crate::cmd::edit::z_sorted(doc, ids), area, 2.0)
 }

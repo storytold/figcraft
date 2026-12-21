@@ -37,10 +37,10 @@ pub use export::{
 use export::{export, export_frames_pdf, export_layers, pdf_bytes};
 use export_html::export_prototype_html;
 use load::font_report;
-pub use load::{MAX_DOCUMENT_FILE, load, load_bytes, load_path};
+pub use load::{MAX_DOCUMENT_FILE, load, load_bytes, load_path, recover_app_owned, recover_app_owned_params};
 #[cfg(test)]
 pub(crate) use load::{installed_family, load_fig, sketch_line};
-pub(crate) use load::{load_fig_pasted, read_capped, recovered, recovered_from, variables_param, write};
+pub(crate) use load::{load_fig_pasted, read_capped, recovered, recovered_from, recovered_mode, variables_param, write};
 pub use open::MAX_RECENT;
 pub use open::RefreshFailure;
 #[cfg(test)]
@@ -479,6 +479,8 @@ fn encode_file(doc: &Document, ids: &[NodeId], setting: &ExportSetting, scale: f
             // Layers exported on their own still read the page beneath them for a background blur
             // or glass (#2213); a "contents only" off export already draws the whole page.
             let page = if setting.contents_only { backdrop_layers(doc, ids) } else { Vec::new() };
+            let _backdrop = figcraft_render::images::require_backdrop(doc, &drawn, &page).map_err(EngineError::Other)?;
+            let _originals = figcraft_render::images::require_for_nodes(doc, &drawn).map_err(EngineError::Other)?;
             let mut pix = figcraft_render::render_area_over(doc, &drawn, &page, area, scale).ok_or_else(|| {
                 let (w, h) = figcraft_render::area_pixels(area, scale);
                 let max = figcraft_render::MAX_AREA_SIDE;

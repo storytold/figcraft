@@ -3211,6 +3211,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "figcraft-assets"
+version = "0.21.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
 name = "figcraft-cli"
 version = "0.21.0"
 dependencies = [
@@ -3238,6 +3248,7 @@ version = "0.21.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "figcraft-assets",
  "figcraft-color",
  "figcraft-doc",
  "figcraft-geom",
@@ -3255,9 +3266,12 @@ name = "figcraft-collab-net"
 version = "0.21.0"
 dependencies = [
  "base64 0.22.1",
+ "figcraft-assets",
  "figcraft-collab",
  "figcraft-doc",
  "figcraft-engine",
+ "figcraft-format",
+ "figcraft-render",
  "getrandom 0.4.3",
  "js-sys",
  "log",
@@ -3266,6 +3280,7 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "rustls-pki-types",
+ "serde",
  "serde_json",
  "tungstenite",
  "ureq",
@@ -3290,6 +3305,7 @@ dependencies = [
 name = "figcraft-doc"
 version = "0.21.0"
 dependencies = [
+ "figcraft-assets",
  "figcraft-color",
  "figcraft-geom",
  "imbl",
@@ -3314,6 +3330,7 @@ dependencies = [
  "craft-heif",
  "craft-raw",
  "deunicode",
+ "figcraft-assets",
  "figcraft-collab",
  "figcraft-color",
  "figcraft-doc",
@@ -3365,6 +3382,7 @@ dependencies = [
  "craft-sketch",
  "craft-video",
  "craft-zip",
+ "figcraft-assets",
  "figcraft-doc",
  "figcraft-layout",
  "figcraft-pathops",
@@ -3427,6 +3445,7 @@ name = "figcraft-pdf"
 version = "0.21.0"
 dependencies = [
  "craft-pdf",
+ "figcraft-assets",
  "figcraft-color",
  "figcraft-doc",
  "figcraft-geom",
@@ -3460,6 +3479,7 @@ dependencies = [
  "craft-gif",
  "craft-image-codecs",
  "crc32fast",
+ "figcraft-assets",
  "figcraft-color",
  "figcraft-doc",
  "figcraft-format",
@@ -3482,6 +3502,7 @@ dependencies = [
  "crc32fast",
  "ctrlc",
  "env_logger",
+ "figcraft-assets",
  "figcraft-collab",
  "figcraft-collab-net",
  "figcraft-doc",
@@ -3507,6 +3528,7 @@ dependencies = [
  "craft-image-codecs",
  "craft-svg",
  "craft-xml",
+ "figcraft-assets",
  "figcraft-color",
  "figcraft-doc",
  "figcraft-geom",

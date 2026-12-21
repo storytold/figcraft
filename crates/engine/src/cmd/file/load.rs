@@ -1,19 +1,48 @@
+use crate::Session;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{DocState, Document, EngineError, LineHeight, NodeId, NodeKind, Result, StyleKind, TextStyle, Value, bad, get, json};
 
-/// The recovery copy at `path` as a document with unsaved changes and no path, and how many of
-/// its images weren't loaded (past what is read from one file).
-pub(crate) fn recovered(path: &str) -> Result<(DocState, usize)> {
-    recovered_from(&read(path)?)
+thread_local! {
+    pub(super) static OWNED_RECOVERY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// A recovery copy's bytes as a document with unsaved changes and no path (the browser keeps its
-/// copies in the page's storage, not in files), and how many of its images weren't loaded.
+/// Recover a copy owned by the desktop host, preserving its existing cache references. This
+/// trusted Rust entry point is not exposed through the command catalog, CLI, MCP or plugins.
+/// The normal command still runs, and the permission is reset on both errors and unwinding.
+pub fn recover_app_owned(s: &mut Session, path: &str) -> Result<Value> {
+    recover_app_owned_params(s, &json!({"path":path}))
+}
+pub fn recover_app_owned_params(s: &mut Session, params: &Value) -> Result<Value> {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OWNED_RECOVERY.set(self.0);
+        }
+    }
+    let _restore = Restore(OWNED_RECOVERY.replace(true));
+    s.execute("file.recover", params)
+}
+
+/// The recovery copy at `path` as a document with unsaved changes and no path.
+pub(crate) fn recovered(path: &str) -> Result<(DocState, usize)> {
+    recovered_mode(path, OWNED_RECOVERY.get())
+}
+
+pub(crate) fn recovered_mode(path: &str, references_allowed: bool) -> Result<(DocState, usize)> {
+    recovered_from_mode(&read(path)?, references_allowed)
+}
+
+/// Decode an ordinary recovery payload without authorizing network cache references.
 pub(crate) fn recovered_from(bytes: &[u8]) -> Result<(DocState, usize)> {
-    let loaded = figcraft_format::load_bytes_with_versions(bytes).map_err(|e| EngineError::Other(e.to_string()))?;
-    let left_out = loaded.images_past_budget;
-    Ok((DocState::new(loaded.doc, None).with_versions(loaded.versions).with_branches(loaded.branches).unsaved(), left_out))
+    recovered_from_mode(bytes, OWNED_RECOVERY.get())
+}
+
+pub(super) fn recovered_from_mode(bytes: &[u8], references_allowed: bool) -> Result<(DocState, usize)> {
+    let loaded =
+        if references_allowed { figcraft_format::load_recovery_bytes_with_versions(bytes) } else { figcraft_format::load_bytes_with_versions(bytes) }
+            .map_err(|e| EngineError::Other(e.to_string()))?;
+    Ok((DocState::new(loaded.doc, None).with_versions(loaded.versions).with_branches(loaded.branches).unsaved(), loaded.images_past_budget))
 }
 
 /// The largest file opened or imported as a document. A `.figcraft` file keeps its images as

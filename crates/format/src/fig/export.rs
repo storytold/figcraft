@@ -471,6 +471,7 @@ struct SlotContent {
 }
 
 struct Exporter<'d> {
+    asset_error: Option<String>,
     doc: &'d Document,
     /// Layer → local id of its GUID (session [`LAYERS`]).
     ids: BTreeMap<NodeId, u32>,
@@ -535,6 +536,7 @@ struct Bound {
 impl<'d> Exporter<'d> {
     fn new(doc: &'d Document) -> Self {
         Self {
+            asset_error: None,
             doc,
             ids: BTreeMap::new(),
             next_layer: 0,

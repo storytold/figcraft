@@ -121,7 +121,12 @@ pub(crate) fn read(
     }
     let text = String::from_utf8(unpacked.read(z, native::DOCUMENT, MAX_MEMBER)?).map_err(corrupt)?;
     let (mut doc, _) = from_json(&text)?;
-    let available: BTreeSet<String> = own.keys().cloned().collect();
+    // The archive itself may not introduce external cache capabilities. App-owned recovery
+    // images merged below are already authorized by the containing document.
+    if doc.images.values().any(|image| image.remote_reference().is_some()) {
+        return Err(crate::external_images());
+    }
+    let available: BTreeSet<String> = own.iter().filter(|(_, image)| image.remote_reference().is_none()).map(|(key, _)| key.clone()).collect();
     let images = native::read_image_resources(z, used_images(&doc), &available, unpacked);
     for (hash, data) in images {
         doc.images.insert(hash, image_data(data));

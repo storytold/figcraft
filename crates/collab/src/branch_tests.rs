@@ -1305,6 +1305,23 @@ fn concurrent_edits_on_a_shared_branch_converge_and_echo_to_sender() {
     assert_eq!(rep.document().node(frame).unwrap().name, "Kept");
 }
 
+#[test]
+fn a_branch_only_original_keeps_a_backing_loader_for_resource_requests() {
+    use figcraft_doc::ImageData;
+    use std::sync::Arc;
+    let (d, _, _, _) = doc();
+    let mut server = Server::new(d, "tok", Limits::default());
+    let author = join_editor(&mut server, "Ada");
+    let bytes = Arc::new(b"synthetic branch-only original".to_vec());
+    let image = ImageData::new(bytes.clone(), 1, 1);
+    let asset = image.reference();
+    let change = Change::Image(crate::change::ImageChange::of("branch-image", &image));
+    let outs = server.receive(author, create_req("only-branch", "One", server.seq(), Vec::new(), vec![change]));
+    assert!(!is_rejected(&outs, author));
+    assert!(!server.document().images.contains_key("branch-image"));
+    assert_eq!(server.asset_image(&asset).unwrap().bytes().unwrap(), bytes);
+}
+
 /// A branch-capable peer built before document plugin data gets shared branches without it: in the
 /// branch list it joins with, and in creations and edits.
 #[test]
