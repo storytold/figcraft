@@ -15,7 +15,7 @@ use figcraft_doc::{HConstraint, Sizing, VConstraint};
 pub(super) fn overlays(app: &FigApp, painter: &egui::Painter, t: &Tokens) -> Vec<(NodeId, [Point; 4])> {
     let mut labels = Vec::new();
     let Ok(ds) = app.session.ds() else { return labels };
-    let doc = ds.doc.clone();
+    let doc = app.canvas.simplify.as_ref().map_or_else(|| ds.doc.clone(), |preview| preview.shown.clone());
     let page = ds.page;
     let sel = ds.selection.clone();
     let zoom = ds.view.zoom;

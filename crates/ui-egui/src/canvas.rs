@@ -144,6 +144,7 @@ pub struct CanvasState {
     /// something on the canvas with a cursor of its own has it (a ruler guide, a gradient handle).
     pub cursor: Option<crate::cursors::Shown>,
     preedit: Option<PreeditView>,
+    simplify: Option<SimplifyPreview>,
     /// An empty widget field being edited, drawn with its placeholder: the document and text it
     /// was built from, and what it shows.
     placeholder: Option<(Arc<Document>, NodeId, Arc<Document>)>,
@@ -256,6 +257,7 @@ impl Default for CanvasState {
             hovering: false,
             last_hover: None,
             preedit: None,
+            simplify: None,
             placeholder: None,
             pressure: None,
             pen_force: None,
@@ -450,6 +452,13 @@ pub struct PreeditView {
     pub cursor: usize,
 }
 
+struct SimplifyPreview {
+    base: Arc<Document>,
+    selection: Vec<NodeId>,
+    amount: f64,
+    shown: Arc<Document>,
+}
+
 impl FigApp {
     fn preedit_key(&self) -> Option<(Arc<Document>, Preedit, usize)> {
         let ds = self.session.ds().ok()?;
@@ -509,11 +518,29 @@ impl FigApp {
         }
     }
 
-    /// Motion's page at the playhead, which the renderer draws instead of
-    /// [`Self::canvas_document`], with the fill picker's video preview shown on it too.
+    /// The canvas display copy for Motion and Simplify. Simplify always works from the current
+    /// source so lowering the amount can restore points removed by a coarser preview.
     pub(crate) fn render_preview(&mut self) -> Option<Arc<Document>> {
-        let motion = self.preview_document()?;
-        Some(crate::widgets::video_fill::over_motion(self, motion))
+        let motion = self.preview_document().map(|doc| crate::widgets::video_fill::over_motion(self, doc));
+        let Some(crate::dialogs::MenuInput::Simplify { preview: amount, .. }) = self.ui.menu_input else {
+            self.canvas.simplify = None;
+            return motion;
+        };
+        let ds = self.session.ds().ok()?;
+        let base = motion.unwrap_or_else(|| ds.doc.clone());
+        if let Some(cache) = &self.canvas.simplify
+            && Arc::ptr_eq(&base, &cache.base)
+            && ds.selection == cache.selection
+            && amount == cache.amount
+        {
+            return Some(cache.shown.clone());
+        }
+        self.canvas.simplify = None;
+        let mut shown = (*base).clone();
+        figcraft_engine::cmd::structure::simplify_vectors(&mut shown, &ds.selection, crate::dialogs::simplify_tolerance(amount)).ok()?;
+        let shown = Arc::new(shown);
+        self.canvas.simplify = Some(SimplifyPreview { base, selection: ds.selection.clone(), amount, shown: shown.clone() });
+        Some(shown)
     }
 }
 

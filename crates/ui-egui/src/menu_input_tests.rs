@@ -39,7 +39,7 @@ fn menu_entries_collect_required_arguments_before_running() {
     for (id, expected) in [
         ("text.link", MenuInput::Link(String::new())),
         ("vector.offset", MenuInput::Offset(0.0)),
-        ("vector.simplify", MenuInput::Simplify(SIMPLIFY_DEFAULT)),
+        ("vector.simplify", MenuInput::Simplify { amount: SIMPLIFY_DEFAULT, preview: SIMPLIFY_DEFAULT }),
         ("object.moveToPage", MenuInput::MoveToPage),
         ("motion.fromStates", MenuInput::MotionFromStates),
     ] {
@@ -84,7 +84,11 @@ fn wavy_vector(s: &mut Session) -> NodeId {
 }
 
 fn points(s: &Session, id: NodeId) -> usize {
-    let figcraft_doc::NodeKind::Vector { network } = &s.doc().unwrap().node(id).unwrap().kind else { panic!("vector") };
+    document_points(s.doc().unwrap(), id)
+}
+
+fn document_points(doc: &figcraft_doc::Document, id: NodeId) -> usize {
+    let figcraft_doc::NodeKind::Vector { network } = &doc.node(id).unwrap().kind else { panic!("vector") };
     network.vertices.len()
 }
 
@@ -102,34 +106,62 @@ fn simplify_amount_changes_how_much_is_simplified() {
     assert!(most >= 2, "the path keeps its ends");
 }
 
-/// The dialog itself: the slider sets the amount, and Simplify runs the command at it and closes.
+/// The toolbar dialog previews each amount on the canvas and accepts it as one undoable edit.
 #[test]
 fn simplify_dialog_applies_the_amount_on_its_slider() {
     let mut s = Session::new();
     let id = wavy_vector(&mut s);
     let before = points(&s, id);
+    let undo_steps = s.ds().unwrap().history.undo.len();
     let mut ui = Ui::new(s);
+    ui.app.ui.left_collapsed = true;
     menus::invoke(&mut ui.app, "vector.simplify");
     ui.ctx.enable_accesskit();
     // The window is laid out on its first frame and drawn from the next.
     ui.frame(vec![]);
     ui.frame(vec![]);
-    let find = |ui: &mut Ui, role: Role| {
+    let bar = crate::toolbar::bar_rect(&ui.app, &ui.ctx);
+    let dialog = ui.ctx.memory(|m| m.area_rect(egui::Id::unique("simplify_dialog"))).unwrap();
+    assert!((dialog.center().x - bar.center().x).abs() < 1.0);
+    assert!(dialog.bottom() < bar.top() && bar.top() - dialog.bottom() < bar.height());
+    let find = |ui: &mut Ui, role: Role, label: &str| {
         let nodes = ui.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
-        let (_, node) = nodes.into_iter().find(|(_, n)| n.role() == role && n.label() == Some("Simplify")).expect("the dialog's control");
+        let (_, node) = nodes.into_iter().find(|(_, n)| n.role() == role && n.label() == Some(label)).expect("the dialog's control");
         node.bounds().expect("where it is drawn")
     };
-    let slider = find(&mut ui, Role::Slider);
-    click(&mut ui, pos2((slider.x1 - 1.0) as f32, f64::midpoint(slider.y0, slider.y1) as f32));
-    let Some(MenuInput::Simplify(amount)) = ui.app.ui.menu_input else { panic!("the dialog stays open") };
+    let slider = find(&mut ui, Role::Slider, "Simplify");
+    let y = f64::midpoint(slider.y0, slider.y1) as f32;
+    click(&mut ui, pos2(slider.x0 as f32 + 1.0, y));
+    let fine = document_points(&ui.app.render_preview().unwrap(), id);
+    ui.advance_clock(1.0); // A separate click, outside the slider's double-click reset interval.
+    click(&mut ui, pos2((slider.x1 - 1.0) as f32, y));
+    let Some(MenuInput::Simplify { amount, .. }) = ui.app.ui.menu_input else { panic!("the dialog stays open") };
     assert!(amount > 95.0, "the slider's end is the most: {amount}");
     assert_eq!(points(&ui.app.session, id), before, "nothing runs before Simplify");
-    let button = find(&mut ui, Role::Button);
+    let coarse = document_points(&ui.app.render_preview().unwrap(), id);
+    assert!(coarse < fine);
+    let field = find(&mut ui, Role::SpinButton, "Simplify");
+    click(&mut ui, pos2(f64::midpoint(field.x0, field.x1) as f32, f64::midpoint(field.y0, field.y1) as f32));
+    ui.frame(vec![Event::Text("0".into())]);
+    let typed = document_points(&ui.app.render_preview().unwrap(), id);
+    assert!(typed > coarse, "typing previews before the field loses focus");
+    assert_eq!(points(&ui.app.session, id), before);
+    assert_eq!(ui.app.session.ds().unwrap().history.undo.len(), undo_steps);
+    let button = find(&mut ui, Role::Button, "Accept");
     click(&mut ui, pos2(f64::midpoint(button.x0, button.x1) as f32, f64::midpoint(button.y0, button.y1) as f32));
     assert!(ui.app.ui.menu_input.is_none(), "the dialog closes");
     assert!(ui.app.ui.last_error.is_none());
     let after = points(&ui.app.session, id);
-    assert!(after < before, "{after} points left of {before}");
+    assert_eq!(after, typed);
+    assert_eq!(ui.app.session.ds().unwrap().history.undo.len(), undo_steps + 1);
+    ui.app.session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(points(&ui.app.session, id), before);
+    menus::invoke(&mut ui.app, "vector.simplify");
+    ui.frame(vec![]);
+    assert!(ui.app.render_preview().is_some());
+    ui.frame(vec![Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+    assert!(ui.app.render_preview().is_none());
+    assert_eq!(points(&ui.app.session, id), before);
 }
 
 fn click(ui: &mut Ui, p: Pos2) {

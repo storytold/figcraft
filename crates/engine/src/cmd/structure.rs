@@ -1225,8 +1225,14 @@ fn rasterize(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn simplify(s: &mut Session, p: &Value) -> Result<Value> {
     let tol = num_or(p, "tolerance", 0.5).max(0.01);
-    for i in req_targets("vector.simplify", s, p)? {
-        let doc = s.doc_mut()?;
+    let ids = req_targets("vector.simplify", s, p)?;
+    simplify_vectors(s.doc_mut()?, &ids, tol)?;
+    ok()
+}
+
+/// Simplify the target networks on the command's document or the dialog's display copy.
+pub fn simplify_vectors(doc: &mut Document, ids: &[NodeId], tol: f64) -> Result<()> {
+    for &i in ids {
         let n = doc.get_mut(i)?;
         let smoothing = n.corners.smoothing;
         if let NodeKind::Vector { network } = &mut n.kind {
@@ -1284,7 +1290,7 @@ fn simplify(s: &mut Session, p: &Value) -> Result<Value> {
             *network = net.into();
         }
     }
-    ok()
+    Ok(())
 }
 
 fn offset_path(s: &mut Session, p: &Value) -> Result<Value> {
