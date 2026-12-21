@@ -116,6 +116,8 @@ mod publish_withdraw_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod rename_layers_tests;
 #[cfg(test)]
+mod sandbox_unreadable_tests;
+#[cfg(test)]
 mod scrollbar_tests;
 #[cfg(test)]
 mod stamp_wheel_tests;

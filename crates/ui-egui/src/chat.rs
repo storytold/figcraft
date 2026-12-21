@@ -4227,6 +4227,9 @@ fn take_dropped_images(app: &mut FigApp, ctx: &egui::Context, panel: egui::Rect)
         let name = f.path().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| tr("Dropped image").to_string());
         match figcraft_engine::file_access::read_capped(f.path(), crate::MAX_CLIPBOARD_PNG_BYTES as u64) {
             Ok(b) => app.chat.attach_png(ctx, name, &b),
+            Err(_) if crate::services::hidden_by_sandbox(f.path(), crate::services::in_flatpak()) => {
+                app.chat.error = Some(crate::services::sandbox_unreadable(&name));
+            }
             Err(e) => app.chat.error = Some(trf("Can't read {name}: {error}", &[("name", &name), ("error", &e)])),
         }
     }
