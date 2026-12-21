@@ -155,24 +155,29 @@ fn split_changed_scrub(session: &mut Session, after: std::sync::Arc<Document>, s
 
 /// Commit the open opacity scrub as its last write left the file (`after`), then what edits made
 /// elsewhere joined its gesture since (another action moved into its slot) as a step of their own.
-/// Both steps go back to `shown` when the file showed it before those edits.
+/// Both steps go back to `shown` when the file showed it before those edits; theirs is then
+/// recorded as made there and landed on the page shown now (which they may have changed).
 fn split_scrub(session: &mut Session, after: std::sync::Arc<Document>, shown: Option<Shown>) {
     let Ok(ds) = session.ds_mut() else { return };
     if ds.interaction.as_ref().is_none_or(|it| it.label != OVBG_SCRUB) {
         return;
     }
     let joined = std::mem::replace(&mut ds.doc, after);
+    let made_on = shown.as_ref().map(|(_, page)| *page);
     let now = shown.map(|(selection, page)| (std::mem::replace(&mut ds.selection, selection), std::mem::replace(&mut ds.page, page)));
     let _ = session.commit_interaction();
     // Should the second step not open, the file still keeps the joined edits.
     let _ = session.begin_interaction(JOINED);
     if let Ok(ds) = session.ds_mut() {
         ds.doc = joined;
+        if let Some((selection, page)) = now {
+            (ds.selection, ds.page) = (selection, page);
+        }
     }
-    let _ = session.commit_interaction();
-    if let (Some((selection, page)), Ok(ds)) = (now, session.ds_mut()) {
-        (ds.selection, ds.page) = (selection, page);
-    }
+    let _ = match made_on {
+        Some(page) => session.commit_interaction_made_on(page),
+        None => session.commit_interaction(),
+    };
 }
 
 /// Finish an overlay background opacity scrub whose row went away before the drag ended: its

@@ -119,7 +119,12 @@ fn slot(btn: NodeId) -> Slot {
 
 /// The background the button's Open overlay action has now.
 fn background(u: &Ui, btn: NodeId) -> Option<Color> {
-    match u.app.session.doc().unwrap().node(btn).unwrap().interactions[0].actions.first() {
+    background_in(u.app.session.doc().unwrap(), btn)
+}
+
+/// The background the button's Open overlay action has in `doc`.
+fn background_in(doc: &figcraft_doc::Document, btn: NodeId) -> Option<Color> {
+    match doc.node(btn).unwrap().interactions[0].actions.first() {
         Some(Action::OpenOverlay { background, .. }) => *background,
         other => panic!("not an Open overlay action: {other:?}"),
     }
@@ -703,27 +708,64 @@ fn marking_a_comment_read_during_a_held_scrub_survives_undo() {
     assert_eq!(undo_steps(&u), steps);
 }
 
-/// In a live file the receipt goes out apart from the scrub: undo takes back only the opacity.
+/// In a live file the receipt goes out apart from the scrub: undo takes back only the opacity, for
+/// the other person in the session too.
 #[test]
 fn a_comment_read_during_a_held_scrub_stays_read_through_live_undo() {
     let mut s = Session::new();
     let (_, _, btn) = build(&mut s);
     s.execute("comment.add", &json!({"x": 0, "y": 0, "text": "Check opacity", "author": "Sam"})).unwrap();
-    crate::live_tests::join_seeded(&mut s);
+    let mut peer = crate::live_tests::share_with_peer(&mut s);
     let mut u = Ui::new(s);
+    settle(&mut u);
     assert!(u.app.session.ds().is_ok_and(|d| u.app.session.live_doc(d.uid)), "the synced file is in front");
     u.app.ui.right_tab = crate::RightTab::Prototype;
     u.app.run("select.set", json!({"ids": [btn]})).unwrap();
     open_editor(&mut u, btn);
-    let unread = |u: &Ui| u.app.session.doc().unwrap().comments[0].is_unread("You");
-    assert!(unread(&u));
-    let (from, _) = start_scrub(&mut u, btn);
+    // Whether the comment is unread and the overlay's opacity, for each person.
+    let seen = |u: &Ui, peer: &mut Session| {
+        peer.live_poll();
+        [u.app.session.doc().unwrap(), peer.doc().unwrap()].map(|doc| (doc.comments[0].is_unread("You"), background_in(doc, btn).unwrap().a))
+    };
+    assert_eq!(seen(&u, &mut peer), [(true, dim().a); 2]);
+    let (from, scrubbed) = start_scrub(&mut u, btn);
     crate::control::handle(&mut u.app, &u.ctx, "engine.execute", &json!({"command": "comment.markRead", "params": {"author": "You"}})).unwrap();
     u.frame(vec![pointer(pos2(from.x + 40.0, from.y), false)]);
     settle(&mut u);
+    assert_eq!(seen(&u, &mut peer), [(false, scrubbed); 2], "both see the receipt and the scrub");
     assert!(u.app.session.undo().unwrap());
-    assert!(!unread(&u), "the comment stays read");
-    assert_eq!(background(&u, btn).unwrap().a, dim().a, "the opacity is back");
+    settle(&mut u);
+    assert_eq!(seen(&u, &mut peer), [(false, dim().a); 2], "the opacity is back and the comment stays read for both");
+}
+
+/// A control request that deletes the page a held scrub is on is undone from the page shown
+/// after it, not from an unrelated page.
+#[test]
+fn a_page_deleted_during_a_held_scrub_is_undone_from_the_page_shown_after() {
+    let mut s = Session::new();
+    let (_, _, btn) = build(&mut s);
+    let scrubbed_on = s.page().unwrap();
+    let others = [(); 2].map(|_| id(s.execute("page.add", &json!({})).unwrap()));
+    s.execute("page.select", &json!({"id": scrubbed_on})).unwrap();
+    s.execute("select.set", &json!({"ids": [btn]})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.right_tab = crate::RightTab::Prototype;
+    open_editor(&mut u, btn);
+    let (from, _) = start_scrub(&mut u, btn);
+    crate::control::handle(&mut u.app, &u.ctx, "engine.execute", &json!({"command": "page.delete", "params": {"id": scrubbed_on}})).unwrap();
+    u.frame(vec![pointer(pos2(from.x + 40.0, from.y), false)]);
+    settle(&mut u);
+    let landed = u.app.session.page().unwrap();
+    assert!(others.contains(&landed), "another page shows");
+    let unrelated = others.into_iter().find(|p| *p != landed).unwrap();
+    let undo_on = |u: &mut Ui, page: NodeId| {
+        u.app.run("page.select", json!({"id": page})).unwrap();
+        u.app.run("edit.undo", json!({})).unwrap()["undone"].as_bool().unwrap()
+    };
+    assert!(!undo_on(&mut u, unrelated), "an unrelated page has nothing to take back");
+    assert!(!u.app.session.doc().unwrap().pages.contains(&scrubbed_on));
+    assert!(undo_on(&mut u, landed), "the page shown after the deletion takes it back");
+    assert!(u.app.session.doc().unwrap().pages.contains(&scrubbed_on));
 }
 
 /// Undoing a layer a control request made during a held scrub selects what was selected before it.

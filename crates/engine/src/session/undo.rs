@@ -178,11 +178,24 @@ impl Session {
         self.commit_interaction_in(uid)
     }
 
+    /// [`commit_interaction`](Self::commit_interaction) for edits made with `page` shown, the page
+    /// shown now being the one they landed on (as a command that deleted the page it ran on).
+    pub fn commit_interaction_made_on(&mut self, page: NodeId) -> Result<()> {
+        let uid = self.ds()?.uid;
+        self.commit_gesture(uid, Some(page))
+    }
+
     /// Finish the gesture of document `uid` (open or not, shown or not) as one undo step.
     pub(crate) fn commit_interaction_in(&mut self, uid: u64) -> Result<()> {
+        self.commit_gesture(uid, None)
+    }
+
+    /// Finish the gesture of document `uid` as one undo step made on page `made_on` (`None`: the
+    /// page shown).
+    fn commit_gesture(&mut self, uid: u64, made_on: Option<NodeId>) -> Result<()> {
         let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return Ok(()) };
         let Some(it) = ds.interaction.take() else { return Ok(()) };
-        let (uid, page) = (ds.uid, ds.page);
+        let (uid, page) = (ds.uid, made_on.unwrap_or(ds.page));
         ds.revision += 1;
         if !Arc::ptr_eq(&it.doc, &ds.doc) && *it.doc != *ds.doc {
             self.record(uid, Some(&it.label), it.doc, it.selection, page);
