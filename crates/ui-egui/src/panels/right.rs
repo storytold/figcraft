@@ -544,7 +544,8 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     let t = Tokens::get(ui.ctx());
     let named = named_component(doc, sel);
     let label = header_label(doc, sel, named);
-    let is_frame = sel.len() == 1 && sel.first().and_then(|i| doc.node(*i)).is_some_and(|n| matches!(n.kind, NodeKind::Frame));
+    // One or several frames: the presets resize them all.
+    let is_frame = !sel.is_empty() && crate::selection_cache::every(doc, sel, |n| matches!(n.kind, NodeKind::Frame));
     // Frames and groups convert into each other from the type menu.
     let is_group = !sel.is_empty() && crate::selection_cache::every(doc, sel, |n| matches!(n.kind, NodeKind::Group));
     let kind_items = |app: &mut FigApp, ui: &mut Ui, frame: bool| {
@@ -567,7 +568,9 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     // The handoff icon also fits beside the frame controls at the panel minimum.
     // A name keeps clear of the three quick actions on the right.
     let max_label_width = if is_frame {
-        (w - 202.0).clamp(40.0, 120.0)
+        // Several frames have no status icon (26 wide) but a wider component button (10 more).
+        let beside = if sel.len() == 1 { 202.0 } else { 186.0 };
+        (w - beside).clamp(40.0, 120.0)
     } else if named.is_some() {
         (w - 132.0).clamp(40.0, 200.0)
     } else {
@@ -623,16 +626,43 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
         if widgets::icon_button_at(ui, ui.scope_id().with("frame_fit_contents"), fit_r, Icon::FitContents, fit_tip) {
             app.run("object.resizeToFit", json!({"ids": sel}));
         }
-        if figcraft_engine::devinspect::has_status(doc, sel[0]) {
+        if sel.len() == 1 && figcraft_engine::devinspect::has_status(doc, sel[0]) {
             crate::section_panel::status_icon(app, ui, doc, sel, flip(fit_ltr.translate(vec2(26.0, 0.0))));
         }
         let ids: Vec<NodeId> = sel.to_vec();
-        menu_popup(&resp).width(260.0).show(|ui| {
+        let search_id = ui.scope_id().with("frame_preset_search");
+        let query_id = search_id.with("query");
+        let focus_id = search_id.with("focus");
+        // Opening the menu starts a new search, typed into straight away.
+        if resp.clicked() {
+            ui.data_mut(|d| {
+                d.remove::<String>(query_id);
+                d.insert_temp(focus_id, true);
+            });
+        }
+        // A click into the search field keeps the menu open; its rows close it themselves.
+        let menu = menu_popup(&resp).width(260.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        menu.show(|ui| {
+            kind_items(app, ui, true);
+            ui.separator();
+            let mut query: String = ui.data(|d| d.get_temp(query_id)).unwrap_or_default();
+            let (field, _) = ui.allocate_exact_size(vec2(ui.available_width(), FIELD_H), Sense::hover());
+            let search = widgets::search_box(ui, field, search_id, &mut query, tr("Search presets"));
+            // Asked for until the field has it: the menu's first, measuring pass can't take it.
+            if ui.data(|d| d.get_temp::<bool>(focus_id)).is_some() {
+                if search.has_focus() {
+                    ui.data_mut(|d| d.remove::<bool>(focus_id));
+                } else {
+                    search.request_focus();
+                }
+            }
+            ui.data_mut(|d| d.insert_temp(query_id, query.clone()));
             egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-                kind_items(app, ui, true);
-                ui.separator();
                 let mut cat = "";
-                for (c, name, pw, ph) in figcraft_engine::cmd::create::FRAME_PRESETS {
+                let found = figcraft_engine::cmd::create::FRAME_PRESETS
+                    .iter()
+                    .filter(|(c, name, pw, ph)| crate::frame_presets::preset_matches(&query, c, name, *pw, *ph));
+                for (c, name, pw, ph) in found {
                     if *c != cat {
                         cat = c;
                         ui.label(egui::RichText::new(tr(c)).font(semibold(11.0)).color(t.text_secondary));
@@ -641,6 +671,9 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
                         app.set_props(&ids, json!({"width": pw, "height": ph}));
                         ui.close();
                     }
+                }
+                if cat.is_empty() {
+                    widgets::label(ui, tr("No matching presets"), t.text_tertiary);
                 }
             });
         });
