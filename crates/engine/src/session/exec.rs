@@ -594,7 +594,7 @@ impl Session {
             // A text style goes on the chars the command styled. Styling chars is no edit of the
             // layer: it stays in its variant, whatever it did to the layer's paragraphs.
             Some("textStyle") => {
-                let targets = crate::cmd::styles::text_targets(id, self, &params).unwrap_or_default();
+                let targets = crate::cmd::styles::text_targets(id, self, &params, bdoc).unwrap_or_default();
                 if targets.iter().any(|(_, range)| range.is_some()) {
                     return Ok(());
                 }

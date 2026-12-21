@@ -30,7 +30,7 @@ supported by both apps (CJK, Arabic and Devanagari shaping, IME); Figma has no v
   and 31 menu wordings by command id: 2,352 entries (counted against `en.toml` and the complete
   Spanish catalog's command and menu tables). Command ids, the CLI, MCP and the control
   channel stay English. Accessibility names come from the same strings.
-- **Language preference:** Preferences ▸ Language (System, then each catalog by its own name:
+- **Language preference:** Preferences ▸ General ▸ Language (System, then each catalog by its own name:
   English, Bosanski, Čeština, Deutsch, Español, Español (Latinoamérica), Français, Bahasa Indonesia, 日本語,
   한국어, Português (Brasil), Русский, Svenska, Türkçe, Tiếng Việt, 简体中文, 繁體中文（台灣）), applied at once without a
   restart; System takes the first of the OS's preferred languages that has a catalog (on Windows

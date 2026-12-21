@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use egui::{Align2, Color32, CornerRadius, Id, Mesh, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_color::{
-    BlendMode, Color, ColorStop, Gradient, GradientKind, Hsb, ImageFilters, ImagePaint, ImageScaleMode, Paint, PaintKind, PatternAlign, PatternPaint,
-    PatternTile,
+    BlendMode, Color, ColorProfile, ColorStop, Gradient, GradientKind, Hsb, ImageFilters, ImagePaint, ImageScaleMode, Paint, PaintKind, PatternAlign,
+    PatternPaint, PatternTile,
 };
 use figcraft_doc::{NodeId, NodeKind};
 use figcraft_engine::contrast::Category;
@@ -264,7 +264,14 @@ fn paint_command(app: &FigApp, target: &PickerTarget, paint: &Paint) -> Option<(
             grids.get_mut(*index)?.color = paint.solid_color().unwrap_or(Color::BLACK);
             ("node.set", json!({"ids": ids, "props": {"grids": grids}}))
         }
-        PickerTarget::TextRange { id, start, end } => ("text.style", json!({"id": id, "start": start, "end": end, "textFills": [paint]})),
+        PickerTarget::TextRange { id, start, end } => {
+            let parts = crate::right::paints::range_parts(app.session.doc().ok()?, *id, *start, *end);
+            let mut fills = vec![paint];
+            if let [(_, _, shared)] = parts.as_slice() {
+                fills.extend(shared.iter().skip(1));
+            }
+            ("text.style", json!({"id": id, "start": start, "end": end, "textFills": fills}))
+        }
         PickerTarget::Variable { id, mode } => {
             let c = paint.solid_color().unwrap_or(Color::BLACK);
             ("variable.set", json!({"variable": id, "mode": mode, "value": c.to_css_hex()}))
@@ -1368,7 +1375,18 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
         PickerTarget::Ink { tool } => *tool != app.session.tool.tool,
         _ => false,
     };
-    let current = if stale { None } else { current_paint(app, &target) };
+    let current = if stale {
+        None
+    } else if let PickerTarget::TextRange { id, start, .. } = &target {
+        // An unfilled range needs a starting colour in the picker only.
+        app.session
+            .doc()
+            .ok()
+            .and_then(|doc| range_fills(doc, *id, *start))
+            .map(|fills| fills.into_iter().next().unwrap_or_else(|| Paint::solid(Color::BLACK)))
+    } else {
+        current_paint(app, &target)
+    };
     let Some(mut paint) = current else {
         if matches!(target, PickerTarget::SelectionColor { .. }) {
             finish(app);
@@ -1459,142 +1477,188 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
         }
         // Until a file is chosen the Image tab shows its placeholder, not the paint it will replace.
         let placeholder = image_pending(ui.ctx(), &target);
-        let mut edit_color: Option<Color> = match &paint.kind {
-            PaintKind::Solid { color } if !placeholder => Some(color.with_alpha(color.a * paint.opacity)),
-            _ => None,
+        let (mut edit_color, contrast_target) = match &paint.kind {
+            PaintKind::Solid { color } if !placeholder => (Some(color.with_alpha(color.a * paint.opacity)), contrast_layer(app, &target)),
+            _ => (None, None),
         };
-        let sel_stop_id = stop_id();
-        if let (PaintKind::Gradient(g), false) = (paint.kind.clone(), placeholder) {
-            edit_color = gradient_controls(app, ui, &target, &mut paint, g, &t, sel_stop_id);
-        }
-        if is_image || placeholder {
-            image_well(app, ui, &target, &paint, &t);
-        }
-        if let PaintKind::Image(img) = paint.kind.clone() {
-            image_controls(app, ui, &target, &mut paint, img, &t);
-        }
-        if let PaintKind::Pattern(pt) = paint.kind.clone() {
-            pattern_controls(app, ui, &target, &mut paint, pt);
-        }
-        if let Some(color) = edit_color {
-            let mut hsb = ui
-                .data(|d| d.get_temp::<(f32, f32, f32, [u8; 4])>(Id::unique("cp_hsb")))
-                .filter(|(_, _, _, rgba)| *rgba == color.to_rgba8())
-                .map(|(h, s, b, _)| Hsb { h, s, b })
-                .unwrap_or_else(|| Hsb::from_color(color));
-            // The colour area, inset from the picker's sides as its other rows are.
-            let (area, _) = ui.allocate_exact_size(vec2(240.0, AREA), Sense::hover());
-            let sq = Rect::from_center_size(area.center(), vec2(AREA, AREA));
-            // With the contrast section open, lines on the area part the colours of this hue (at
-            // this alpha) that reach the level chosen from those that don't.
-            let lines = match (&paint.kind, app.session.prefs.contrast_open) {
-                (PaintKind::Solid { .. }, true) => contrast_probe(app, &target)
-                    .map(|p| p.level_lines(hsb.h, color.a, contrast_needed(app, &p.contrast(color)), 48))
-                    .unwrap_or_default(),
-                _ => Vec::new(),
-            };
-            let (c1, d1) = sv_square(ui, sq, &mut hsb, &lines);
-            // The eyedropper at the start of the hue and alpha rows (their right end when
-            // mirrored); the sliders themselves keep running from left to right, as values do.
-            let rtl = widgets::rtl(ui);
-            let (row, _) = ui.allocate_exact_size(vec2(240.0, 28.0), Sense::hover());
-            let hr =
-                widgets::flip_rect(rtl, row, Rect::from_min_max(pos2(row.min.x + 48.0, row.min.y + 8.0), pos2(row.max.x - 16.0, row.max.y - 8.0)));
-            let dropper = widgets::flip_rect(rtl, row, Rect::from_min_size(pos2(row.min.x + 12.0, row.center().y - 12.0), vec2(24.0, 24.0)));
-            if icons::button(&mut ui.new_child(egui::UiBuilder::new().max_rect(dropper)), Icon::Eyedropper, 24.0, false, tr("Pick color (I)"))
-                .clicked()
-            {
-                app.run("edit.pickColor", json!({"apply": false}));
-                return;
+        let mut body = |ui: &mut Ui| {
+            let sel_stop_id = stop_id();
+            if let (PaintKind::Gradient(g), false) = (paint.kind.clone(), placeholder) {
+                edit_color = gradient_controls(app, ui, &target, &mut paint, g, &t, sel_stop_id);
             }
-            let (c2, d2) = hue_slider(ui, hr, &mut hsb);
-            let (row, _) = ui.allocate_exact_size(vec2(240.0, 20.0), Sense::hover());
-            let ar =
-                widgets::flip_rect(rtl, row, Rect::from_min_max(pos2(row.min.x + 48.0, row.min.y + 2.0), pos2(row.max.x - 16.0, row.max.y - 6.0)));
-            let mut new_alpha = None;
-            if let Some((a, d)) = alpha_slider(ui, ar, color) {
-                new_alpha = Some((a, d));
+            if is_image || placeholder {
+                image_well(app, ui, &target, &paint, &t);
             }
-            let mut nc = hsb.to_color().with_alpha(color.a);
-            let mut done = d1 || d2;
-            let mut changed = c1 || c2;
-            if let Some((a, d)) = new_alpha {
-                nc = nc.with_alpha(a);
-                changed = true;
-                done |= d;
+            if let PaintKind::Image(img) = paint.kind.clone() {
+                image_controls(app, ui, &target, &mut paint, img, &t);
             }
-            // Colour model fields (Hex, RGB, HSL, HSB, LCH, OKLCH or CSS) + alpha.
-            if let Some((c, d)) = model_fields(ui, nc) {
-                nc = c;
-                hsb = Hsb::from_color(nc);
-                changed = true;
-                done |= d;
+            if let PaintKind::Pattern(pt) = paint.kind.clone() {
+                pattern_controls(app, ui, &target, &mut paint, pt);
             }
-            ui.data_mut(|d| d.insert_temp(Id::unique("cp_hsb"), (hsb.h, hsb.s, hsb.b, nc.to_rgba8())));
-            // A Display P3 colour sRGB can't show: the canvas (sRGB) shows the nearest one.
-            if app.session.doc().is_ok_and(|d| d.color_profile.conversion_to(figcraft_color::ColorProfile::Srgb).clips(nc)) {
-                gamut_warning(ui, &t);
-            }
-            if changed {
-                match &mut paint.kind {
-                    PaintKind::Solid { color } => {
-                        *color = nc.with_alpha(1.0);
-                        paint.opacity = nc.a;
-                    }
-                    PaintKind::Gradient(g) => {
-                        let sel: usize = ui.data(|d| d.get_temp(sel_stop_id)).unwrap_or(0);
-                        if let Some(s) = g.stops.get_mut(sel) {
-                            s.color = nc;
+            if let Some(color) = edit_color {
+                let mut hsb = ui
+                    .data(|d| d.get_temp::<(f32, f32, f32, [u8; 4])>(Id::unique("cp_hsb")))
+                    .filter(|(_, _, _, rgba)| *rgba == color.to_rgba8())
+                    .map(|(h, s, b, _)| Hsb { h, s, b })
+                    .unwrap_or_else(|| Hsb::from_color(color));
+                // The colour area, inset from the picker's sides as its other rows are.
+                let (area, _) = ui.allocate_exact_size(vec2(240.0, AREA), Sense::hover());
+                let sq = Rect::from_center_size(area.center(), vec2(AREA, AREA));
+                // With the contrast section open, lines on the area part the colours of this hue (at
+                // this alpha) that reach the level chosen from those that don't.
+                let lines = match (&paint.kind, app.session.prefs.contrast_open) {
+                    (PaintKind::Solid { .. }, true) => contrast_probe(app, &target)
+                        .map(|p| p.level_lines(hsb.h, color.a, contrast_needed(app, &p.contrast(color)), 48))
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                let (c1, d1) = sv_square(ui, sq, &mut hsb, &lines);
+                // The eyedropper at the start of the hue and alpha rows (their right end when
+                // mirrored); the sliders themselves keep running from left to right, as values do.
+                let rtl = widgets::rtl(ui);
+                let (row, _) = ui.allocate_exact_size(vec2(240.0, 28.0), Sense::hover());
+                let hr = widgets::flip_rect(
+                    rtl,
+                    row,
+                    Rect::from_min_max(pos2(row.min.x + 48.0, row.min.y + 8.0), pos2(row.max.x - 16.0, row.max.y - 8.0)),
+                );
+                let dropper = widgets::flip_rect(rtl, row, Rect::from_min_size(pos2(row.min.x + 12.0, row.center().y - 12.0), vec2(24.0, 24.0)));
+                if icons::button(&mut ui.new_child(egui::UiBuilder::new().max_rect(dropper)), Icon::Eyedropper, 24.0, false, tr("Pick color (I)"))
+                    .clicked()
+                {
+                    app.run("edit.pickColor", json!({"apply": false}));
+                    return;
+                }
+                let (c2, d2) = hue_slider(ui, hr, &mut hsb);
+                let (row, _) = ui.allocate_exact_size(vec2(240.0, 20.0), Sense::hover());
+                let ar = widgets::flip_rect(
+                    rtl,
+                    row,
+                    Rect::from_min_max(pos2(row.min.x + 48.0, row.min.y + 2.0), pos2(row.max.x - 16.0, row.max.y - 6.0)),
+                );
+                let mut new_alpha = None;
+                if let Some((a, d)) = alpha_slider(ui, ar, color) {
+                    new_alpha = Some((a, d));
+                }
+                let mut nc = hsb.to_color().with_alpha(color.a);
+                let mut done = d1 || d2;
+                let mut changed = c1 || c2;
+                if let Some((a, d)) = new_alpha {
+                    nc = nc.with_alpha(a);
+                    changed = true;
+                    done |= d;
+                }
+                // Colour model fields (Hex, RGB, HSL, HSB, LCH, OKLCH or CSS) + alpha.
+                if let Some((c, d)) = model_fields(ui, nc) {
+                    nc = c;
+                    hsb = Hsb::from_color(nc);
+                    changed = true;
+                    done |= d;
+                }
+                ui.data_mut(|d| d.insert_temp(Id::unique("cp_hsb"), (hsb.h, hsb.s, hsb.b, nc.to_rgba8())));
+                // A Display P3 colour sRGB can't show: the canvas (sRGB) shows the nearest one.
+                if app.session.doc().is_ok_and(|d| d.color_profile.conversion_to(figcraft_color::ColorProfile::Srgb).clips(nc)) {
+                    gamut_warning(ui, &t);
+                }
+                if changed {
+                    match &mut paint.kind {
+                        PaintKind::Solid { color } => {
+                            *color = nc.with_alpha(1.0);
+                            paint.opacity = nc.a;
                         }
+                        PaintKind::Gradient(g) => {
+                            let sel: usize = ui.data(|d| d.get_temp(sel_stop_id)).unwrap_or(0);
+                            if let Some(s) = g.stops.get_mut(sel) {
+                                s.color = nc;
+                            }
+                        }
+                        PaintKind::Image(_) | PaintKind::Pattern(_) => {}
                     }
-                    PaintKind::Image(_) | PaintKind::Pattern(_) => {}
+                    write(app, &target, &paint, !done);
                 }
-                write(app, &target, &paint, !done);
-            }
-            if done {
-                finish(app);
-            }
-            if matches!(paint.kind, PaintKind::Solid { .. })
-                && let Some((id, at)) = contrast_layer(app, &target)
-                && contrast_row(app, ui, id, at, &t)
-            {
-                // The failing result was clicked: the nearest colour of this hue that passes.
-                let fix = contrast_probe(app, &target).and_then(|p| p.nearest_passing(hsb, nc.a, contrast_needed(app, &p.contrast(nc))));
-                match (fix, &mut paint.kind) {
-                    (Some(c), PaintKind::Solid { color }) => {
-                        // Opaque colour, the alpha it was searched at as the paint's opacity, as
-                        // an edit in the picker writes it.
-                        *color = c;
-                        paint.opacity = nc.a;
-                        let fixed = Hsb::from_color(c);
-                        ui.data_mut(|d| d.insert_temp(Id::unique("cp_hsb"), (hsb.h, fixed.s, fixed.b, c.with_alpha(nc.a).to_rgba8())));
-                        write(app, &target, &paint, false);
-                        finish(app);
+                if done {
+                    finish(app);
+                }
+                if app.session.prefs.contrast_open
+                    && let Some((id, at)) = contrast_target
+                    && contrast_row(app, ui, id, at, &t)
+                {
+                    // The failing result was clicked: the nearest colour of this hue that passes.
+                    let fix = contrast_probe(app, &target).and_then(|p| p.nearest_passing(hsb, nc.a, contrast_needed(app, &p.contrast(nc))));
+                    match (fix, &mut paint.kind) {
+                        (Some(c), PaintKind::Solid { color }) => {
+                            // Opaque colour, the alpha it was searched at as the paint's opacity, as
+                            // an edit in the picker writes it.
+                            *color = c;
+                            paint.opacity = nc.a;
+                            let fixed = Hsb::from_color(c);
+                            ui.data_mut(|d| d.insert_temp(Id::unique("cp_hsb"), (hsb.h, fixed.s, fixed.b, c.with_alpha(nc.a).to_rgba8())));
+                            write(app, &target, &paint, false);
+                            finish(app);
+                        }
+                        _ => app.toast(tr("No color of this hue and opacity reaches the contrast needed").to_string()),
                     }
-                    _ => app.toast(tr("No color of this hue and opacity reaches the contrast needed").to_string()),
                 }
             }
-        }
-        // The colours used on this page, the recent ones or an enabled library's, as the dropdown
-        // over them chooses.
-        let sources = palettes(app, ui);
-        if let Some(source) = swatch_source(ui, &sources) {
-            egui::ScrollArea::vertical()
-                .id_salt(source.key)
-                .min_scrolled_height(20.0)
-                .max_height((ui.available_height() - 12.0).clamp(20.0, 100.0))
-                .show(ui, |ui| {
+            // The colours used on this page, the recent ones or an enabled library's, as the dropdown
+            // over them chooses.
+            let sources = palettes(app, ui);
+            if let Some(source) = swatch_source(ui, &sources) {
+                egui::ScrollArea::vertical().id_salt(source.key).min_scrolled_height(100.0).max_height(100.0).show(ui, |ui| {
                     // Inset on both sides: `add_space` would only indent the first row of a wrap.
                     inset(ui, |ui| {
                         for &color in source.colors.iter() {
-                            if widgets::swatch(ui, &Paint::solid(color), 14.0).on_hover_text(color.to_hex()).clicked() {
+                            let response = widgets::swatch(ui, &Paint::solid(color), 14.0).on_hover_text(color.to_hex());
+                            if response.gained_focus() {
+                                response.scroll_to_me(None);
+                            }
+                            if response.clicked() {
                                 set_color(app, &target, &mut paint, color, sel_stop_id, ui);
                             }
                         }
                     });
                 });
+            }
+        };
+        const BOTTOM_PAD: f32 = 12.0;
+        let footer = if contrast_target.is_some() {
+            // Keep the disclosure below the scroll area, including when the picker reopens expanded.
+            widgets::FIELD_H.max(ui.spacing().interact_size.y) + 2.0 * ui.spacing().item_spacing.y + BOTTOM_PAD
+        } else {
+            BOTTOM_PAD
+        };
+        egui::ScrollArea::vertical().id_salt("cp_color_body").max_height((ui.available_height() - footer).max(0.0)).show(ui, |ui| {
+            body(ui);
+            let focused = ui.memory(|m| m.focused());
+            let last = ui.scope_id().with("last_focus");
+            let previous = ui.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<Option<Id>>(last), focused));
+            if let Some(id) = focused.filter(|_| focused != previous) {
+                // Only widgets drawn since the body began on this layer belong to the scroll area.
+                let rect = ui.ctx().viewport(|v| {
+                    let widgets = &v.this_pass.widgets;
+                    let (layer, order) = widgets.order(id)?;
+                    let (_, start) = widgets.order(ui.unique_id())?;
+                    widgets.get(id).filter(|_| layer == ui.layer_id() && order > start).map(|w| w.rect)
+                });
+                if let Some(rect) = rect.filter(|r| !ui.clip_rect().contains_rect(*r)) {
+                    ui.scroll_to_rect_animation(rect, None, egui::style::ScrollAnimation::none());
+                }
+            }
+        });
+        if contrast_target.is_some() {
+            widgets::start_row(ui, 16.0, |ui| {
+                let open = app.session.prefs.contrast_open;
+                let label = tr("Contrast");
+                let toggle =
+                    widgets::button(ui, label, open, true).on_hover_text(tr("Show the level's choice and where colors pass on the color area"));
+                crate::a11y::disclosure(&toggle, label, open);
+                if toggle.clicked() {
+                    app.session.prefs.contrast_open = !open;
+                    app.save_prefs();
+                }
+            });
         }
-        ui.add_space(12.0);
+        ui.add_space(BOTTOM_PAD);
     });
     if closed {
         set_image_pending(ctx, None);
@@ -1668,18 +1732,18 @@ fn palettes(app: &FigApp, ui: &Ui) -> Vec<Palette> {
         sources.extend(libs.iter().map(|lib| {
             let manifest = &lib.manifest;
             let name = if names[manifest.name.as_str()] > 1 { format!("{} ({})", manifest.name, manifest.id) } else { manifest.name.clone() };
-            Palette { key: Id::unique(("cp_library", &manifest.id)), name, colors: library_colors(ui, lib) }
+            Palette { key: Id::unique(("cp_library", &manifest.id)), name, colors: library_colors(ui, lib, doc.color_profile) }
         }));
     }
     sources.retain(|source| !source.colors.is_empty());
     sources
 }
 
-/// The colours of `lib`'s published paint styles that are one solid paint, alpha included. Reused
-/// until the library cache supplies a different snapshot.
-fn library_colors(ui: &Ui, lib: &Arc<figcraft_doc::PublishedLibrary>) -> Arc<[Color]> {
+/// Published single-solid paints in the receiving document's profile, including alpha.
+/// Each profile reuses its palette until the library cache supplies a different snapshot.
+fn library_colors(ui: &Ui, lib: &Arc<figcraft_doc::PublishedLibrary>, profile: ColorProfile) -> Arc<[Color]> {
     type Cached = (std::sync::Weak<figcraft_doc::PublishedLibrary>, Arc<[Color]>);
-    let id = Id::unique(("cp_library_colors", &lib.manifest.id));
+    let id = Id::unique(("cp_library_colors", &lib.manifest.id, profile));
     let snapshot = Arc::downgrade(lib);
     if let Some((prev, colors)) = ui.data(|d| d.get_temp::<Cached>(id))
         && prev.ptr_eq(&snapshot)
@@ -1687,6 +1751,7 @@ fn library_colors(ui: &Ui, lib: &Arc<figcraft_doc::PublishedLibrary>) -> Arc<[Co
         return colors;
     }
     let published: std::collections::HashSet<_> = lib.manifest.styles.iter().filter(|s| s.published).map(|s| &s.id).collect();
+    let conversion = lib.doc.color_profile.conversion_to(profile);
     let colors: Arc<[Color]> = lib
         .doc
         .styles
@@ -1696,7 +1761,7 @@ fn library_colors(ui: &Ui, lib: &Arc<figcraft_doc::PublishedLibrary>) -> Arc<[Co
             if let figcraft_doc::StyleKind::Paint { paints } = &s.kind
                 && let [paint] = paints.as_slice()
             {
-                paint.solid_color()
+                paint.solid_color().map(|c| conversion.apply(c))
             } else {
                 None
             }
@@ -1807,16 +1872,11 @@ fn category_name(c: Category) -> &'static str {
     }
 }
 
-/// The contrast section: a header that opens and closes it, with the WCAG contrast of the edited
-/// fill against what is behind its layer at its other end and a pass or fail mark (a check or a
-/// cross, not colour alone) for the level chosen; a failing result is a button that asks for the
-/// nearest colour that passes (true when clicked). Open, it shows the category judged by, what
-/// it needs and the AA or AAA choice, and the colour area draws its lines. The choices are kept
-/// in the preferences.
+/// The open section shows the contrast ratio, category and level. Clicking a failing ratio
+/// requests the nearest passing colour.
 fn contrast_row(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Option<usize>, t: &Tokens) -> bool {
     let contrast = app.session.doc().ok().and_then(|d| figcraft_engine::contrast::of_layer(d, id, at));
     let aaa = app.session.prefs.contrast_aaa;
-    let open = app.session.prefs.contrast_open;
     let level = if aaa { "AAA" } else { "AA" };
     let mut fails = false;
     // What the header's end shows, its accessible name and description, the pass or fail mark,
@@ -1843,25 +1903,10 @@ fn contrast_row(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Option<usize>, t:
         }
     };
     let rtl = widgets::rtl(ui);
-    // 1. The header, inset 16 from the picker's sides: the chevron and "Contrast" at its start.
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), widgets::FIELD_H), Sense::hover());
-    let inner = Rect::from_min_max(pos2(row.min.x + 16.0, row.min.y), pos2(row.max.x - 16.0, row.max.y));
-    let label = tr("Contrast");
-    let title = ui.painter().layout_no_wrap(label.to_string(), regular(11.0), t.text_secondary);
-    // The chevron's box starts 6 before the inset, so the chevron itself lines up with the rows'.
-    let toggle_r = widgets::flip_rect(rtl, row, Rect::from_min_size(pos2(inner.min.x - 6.0, row.min.y), vec2(title.size().x + 26.0, row.height())));
-    let toggle = ui.interact(toggle_r, Id::unique("cp_contrast_open"), Sense::click());
-    // A disclosure, not the button a tip would name it as.
-    let toggle = toggle.on_hover_text(tr("Show the level's choice and where colors pass on the color area"));
-    crate::a11y::disclosure(&toggle, label, open);
-    if toggle.hovered() {
-        ui.painter().rect_filled(toggle_r, CornerRadius::same(4), t.hover);
-    }
-    let chevron = Rect::from_center_size(pos2(widgets::flip_x(rtl, toggle_r, toggle_r.min.x + 11.0), row.center().y), vec2(10.0, 10.0));
-    icons::paint(ui.painter(), chevron, widgets::disclosure_icon(open, rtl), t.icon_secondary);
-    let title_x = if rtl { toggle_r.max.x - 22.0 - title.size().x } else { toggle_r.min.x + 22.0 };
-    ui.painter().galley(pos2(title_x, row.center().y - title.size().y / 2.0), title, t.text_secondary);
-    // 2. At its end, the ratio with the mark and the level, or why there is none.
+    let inner = row.shrink2(vec2(16.0, 0.0));
+    let (start, align) = if rtl { (inner.right_center(), Align2::RIGHT_CENTER) } else { (inner.left_center(), Align2::LEFT_CENTER) };
+    ui.painter().text(start, align, tr("Contrast"), regular(11.0), t.text_secondary);
     let color = if mark.is_some() { t.text } else { t.text_secondary };
     let ratio = ui.painter().layout_no_wrap(shown, regular(11.0), color);
     let level_g = mark.map(|_| ui.painter().layout_no_wrap(level.to_string(), regular(11.0), color));
@@ -1895,14 +1940,6 @@ fn contrast_row(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Option<usize>, t:
         let r = place(x, g.size().x);
         ui.painter().galley(pos2(r.min.x, row.center().y - g.size().y / 2.0), g, color);
     }
-    if toggle.clicked() {
-        app.session.prefs.contrast_open = !open;
-        app.save_prefs();
-    }
-    if !open {
-        return fix_clicked;
-    }
-    // 3. Open: the category judged by, the layer's own unless one is picked by hand.
     let picked = app.session.prefs.contrast_category;
     let automatic = match contrast.map(|c| c.category()) {
         Some(c) => trf("{category} (automatic)", &[("category", &category_name(c))]),
@@ -1929,7 +1966,7 @@ fn contrast_row(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Option<usize>, t:
         app.session.prefs.contrast_category = c;
         app.save_prefs();
     }
-    // 4. What the level needs at the start, the level's choice at the end.
+    // What the level needs at the start, the level's choice at the end.
     let mut chosen = None;
     widgets::start_row(ui, 16.0, |ui| {
         if let Some(needs) = &needs {
@@ -2365,9 +2402,12 @@ mod tests {
         ];
         let mut out = egui::Context::default().run_ui(Default::default(), |ui| {
             for (lib, expected) in libs.iter().zip([red, blue]) {
-                let colors = library_colors(ui, lib);
+                let colors = library_colors(ui, lib, ColorProfile::Srgb);
                 assert_eq!(&*colors, &[expected]);
-                assert!(Arc::ptr_eq(&colors, &library_colors(ui, lib)));
+                let wide = library_colors(ui, lib, ColorProfile::DisplayP3);
+                assert_eq!(wide[0].a, expected.a);
+                assert_eq!(ColorProfile::DisplayP3.conversion_to(ColorProfile::Srgb).apply(wide[0]).to_rgba8(), expected.to_rgba8());
+                assert!(Arc::ptr_eq(&colors, &library_colors(ui, lib, ColorProfile::Srgb)));
             }
         });
         out.textures_delta.clear();
@@ -2385,8 +2425,8 @@ mod tests {
         let tint = Color::from_hex("#0d6efd80").unwrap();
         let updated = Color::from_hex("#ed740459").unwrap();
         let second = |last| {
-            let mut paints = vec![vec![Paint::solid(filler)]; 512];
-            paints.extend([vec![Paint::solid(last)], vec![]]);
+            let mut paints = vec![vec![Paint::solid(filler)]; 511];
+            paints.extend([vec![Paint::solid(first)], vec![Paint::solid(last)], vec![]]);
             library("B", paints)
         };
         for lib in [library("A", vec![vec![Paint::solid(first)], vec![]]), second(tint)] {
@@ -2401,6 +2441,7 @@ mod tests {
             s.libraries.insert(&path, Ok(lib));
         }
         let mut u = Ui::new(s);
+        u.screen = vec2(800.0, 500.0);
         let target = PickerTarget::Paint { fills: true, index: 0, ids: vec![id] };
         let gradient = Gradient::default_for(GradientKind::Linear, Color::from_hex("#ff0000").unwrap());
         write(&mut u.app, &target, &Paint::gradient(gradient.clone()), false);
@@ -2429,26 +2470,32 @@ mod tests {
                 _ => None,
             })
         };
+        let scroll = |u: &mut Ui, at, delta| {
+            u.frame(vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    source: egui::MouseWheelSource::Unknown,
+                    delta: vec2(0.0, delta),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            for _ in 0..30 {
+                u.frame(vec![]);
+            }
+        };
         let stop = u.ctx.read_response(Id::unique(("cp_stopk", 1usize))).unwrap().rect.center();
         click(&mut u, stop);
+        scroll(&mut u, stop, -1000.0);
         choose(&mut u, "On this page", "    Ink (A)");
         assert!(swatch(&mut u, first).is_some());
         choose(&mut u, "Ink (A)", "    Ink (B)");
+        let dropdown = text_center(&flat(&u.frame_output(vec![]).shapes), "Ink (B)");
+        scroll(&mut u, dropdown, -1000.0);
         assert!(swatch(&mut u, tint).is_none());
         let at = swatch(&mut u, filler).unwrap();
-        u.frame(vec![
-            egui::Event::PointerMoved(at),
-            egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Point,
-                source: egui::MouseWheelSource::Unknown,
-                delta: vec2(0.0, -10000.0),
-                phase: egui::TouchPhase::Move,
-                modifiers: egui::Modifiers::NONE,
-            },
-        ]);
-        for _ in 0..30 {
-            u.frame(vec![]);
-        }
+        scroll(&mut u, at, -10000.0);
         let at = swatch(&mut u, tint).expect("the last swatch is visible after scrolling");
         click(&mut u, at);
         let check = |u: &Ui, expected: Color| {
@@ -2460,9 +2507,26 @@ mod tests {
         };
         check(&u, tint);
         u.app.session.libraries.insert("figcraft://test/B", Ok(second(updated)));
-        let at = swatch(&mut u, updated).expect("the refreshed palette shows the new style value");
+        assert!(swatch(&mut u, updated).is_some(), "the refreshed palette shows the new style value");
         check(&u, tint);
-        click(&mut u, at);
+        // Focus the penultimate swatch, then scroll away before tabbing to its neighbour.
+        let at = swatch(&mut u, first).unwrap();
+        u.button(at, true);
+        u.button(at, false);
+        let previous = u.ctx.interaction_snapshot(|i| i.clicked).unwrap();
+        u.ctx.memory_mut(|m| m.request_focus(previous));
+        u.frame(vec![]);
+        scroll(&mut u, at, 300.0);
+        assert!(swatch(&mut u, updated).is_none());
+        crate::component_swap_search_tests::key(&mut u, egui::Key::Tab);
+        for _ in 0..30 {
+            u.frame(vec![]);
+        }
+        let at = swatch(&mut u, updated).expect("Tab reveals the focused swatch");
+        let focused = u.ctx.read_response(u.ctx.memory(|m| m.focused()).unwrap()).unwrap();
+        assert!(focused.rect.contains(at) && focused.interact_rect.contains_rect(focused.rect));
+        check(&u, first);
+        crate::component_swap_search_tests::key(&mut u, egui::Key::Enter);
         check(&u, updated);
     }
 }
