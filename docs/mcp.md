@@ -702,7 +702,7 @@ whatever FigCraft's settings say, as above.
   paint's style link even when the colour is unchanged. Only `fill` and `stroke` take variables in
   props; use `variable.bind` for other fields. `style.move {styles, before?, folder?}`
   reorders (and with `folder`, renames into it), `style.duplicate {style}` adds "<name> copy" right
-  below, `style.renameFolder {folder, name}`.
+  below, `style.renameFolder {folder, name, type?}` (with `type`, only styles of that type).
 - **Animation styles** save a Motion clip's kind, duration, delay and easing (springs with their
   mass) under a name: `style.create {type: "animation", name, from, clip?}` makes one from a
   layer's clip (its first without `clip`) and links that clip, or takes a `value` such as
