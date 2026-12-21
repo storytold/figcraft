@@ -497,6 +497,31 @@ fn a_new_folder_gathers_the_picked_local_styles_in_one_undoable_step() {
     assert_eq!(names(&u), [Some("Red".to_string()), Some("Primary/Red".into()), Some("Blue".into())]);
 }
 
+#[test]
+fn a_new_folder_refuses_a_folder_the_list_shows_or_a_path_the_move_would_cut() {
+    let style = |id: &str, name: &str| Style {
+        id: id.into(),
+        name: name.into(),
+        description: String::new(),
+        kind: StyleKind::Text { style: TextStyle::default(), paragraph: Default::default() },
+        bound: Default::default(),
+    };
+    // An imported name keeps the spaces around its slash; the list shows it in "Primary".
+    let styles = [style("a", "Red"), style("b", "Primary / Red"), style("c", "Blue"), style("d", " Brand / Blue /500")];
+    let shown: Vec<&Style> = styles.iter().collect();
+    let picked = ["a".to_string(), "c".to_string()];
+    for taken in ["Primary", " Primary ", "Brand", "Brand/Blue"] {
+        assert!(new_folder(&shown, &picked, &styles[0], taken).is_err(), "{taken}");
+    }
+    assert!(new_folder(&shown, &picked, &styles[0], "Prim").is_ok(), "a folder name that only starts the same is free");
+    // A path past the name limit would be cut inside a folder name.
+    let deep = "x".repeat(figcraft_engine::cmd::variables::NAME_MAX - 1);
+    let inner = [style("e", &format!("{deep}/Red")), style("f", &format!("{deep}/Blue"))];
+    let shown: Vec<&Style> = inner.iter().collect();
+    let picked = ["e".to_string(), "f".to_string()];
+    assert!(new_folder(&shown, &picked, &inner[0], "Tones").is_err());
+}
+
 fn edit_local_for_test(app: &mut FigApp, ctx: &egui::Context) {
     let mut out = ctx.run_ui(RawInput::default(), |ui| edit_local(app, ui, StyleSlot::Fill, "Danger"));
     out.textures_delta.clear();

@@ -1221,6 +1221,7 @@ name = "English"
 "Folder already exists. Choose a different name." = "Folder already exists. Choose a different name."
 "Folder deleted; its {n} files are kept" = { one = "Folder deleted; its {n} file is kept", other = "Folder deleted; its {n} files are kept" }
 "Folder name" = "Folder name"
+"Folder name is too long. Choose a shorter name." = "Folder name is too long. Choose a shorter name."
 "Fold branches" = "Fold branches"
 "Folder: click to collapse" = "Folder: click to collapse"
 "Folder: click to expand" = "Folder: click to expand"

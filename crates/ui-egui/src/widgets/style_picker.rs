@@ -1637,9 +1637,13 @@ fn new_folder(shown: &[&Style], picked: &[String], first: &Style, name: &str) ->
         return Err(tr("Enter a folder name"));
     }
     let path = tidy_name(&format!("{}/{name}", folder(&first.name)));
-    // Compare the folder prefix that style.move will keep, including its name length limit.
-    let prefix = format!("{}/", path.chars().take(NAME_MAX).collect::<String>());
-    if shown.iter().any(|s| s.name.starts_with(&prefix)) {
+    // style.move would cut a longer path, and the cut could split a folder name.
+    if path.chars().count() > NAME_MAX {
+        return Err(tr("Folder name is too long. Choose a shorter name."));
+    }
+    // Compare folders as the list shows them: "Primary / Red" sits in "Primary".
+    let prefix = format!("{path}/");
+    if shown.iter().any(|s| format!("{}/", tidy_name(folder(&s.name))).starts_with(&prefix)) {
         return Err(tr("Folder already exists. Choose a different name."));
     }
     let members: Vec<_> = shown.iter().filter(|s| picked.contains(&s.id)).map(|s| &s.id).collect();
