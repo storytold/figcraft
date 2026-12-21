@@ -305,12 +305,12 @@ fn local_style_drops_move_into_the_folder_above() {
     let (a, b, c) = (st("a", "Top"), st("b", "Brand/One"), st("c", "Brand/Two"));
     let shown = [&a, &b, &c];
     // `Top` dropped between One and Two: into Brand, before Two.
-    assert_eq!(drop_move(&shown, 0, 1), Some(json!({"styles": ["a"], "folder": "Brand", "before": "c"})));
+    assert_eq!(drop_move(&shown, &shown, 0, 1), Some(json!({"styles": ["a"], "folder": "Brand", "before": "c"})));
     // Two dropped at the top: the folder of the style below it (none), before Top.
-    assert_eq!(drop_move(&shown, 2, 0), Some(json!({"styles": ["c"], "folder": "", "before": "a"})));
+    assert_eq!(drop_move(&shown, &shown, 2, 0), Some(json!({"styles": ["c"], "folder": "", "before": "a"})));
     // One dropped last: Brand, at the end.
-    assert_eq!(drop_move(&shown, 1, 2), Some(json!({"styles": ["b"], "folder": "Brand"})));
-    assert_eq!(drop_move(&shown, 5, 0), None);
+    assert_eq!(drop_move(&shown, &shown, 1, 2), Some(json!({"styles": ["b"], "folder": "Brand"})));
+    assert_eq!(drop_move(&shown, &shown, 5, 0), None);
 }
 
 #[test]
@@ -326,7 +326,8 @@ fn local_styles_list_draws_by_type_and_folder() {
     let mut t = 0.0;
     // Nothing selected: the Design panel shows the page, with Local styles; a folder rename in
     // progress draws its field.
-    ctx.data_mut(|d| d.insert_temp(folder_rename_id(), "Brand".to_string()));
+    let primary = app.session.doc().unwrap().style("Brand/Primary").unwrap().id.clone();
+    ctx.data_mut(|d| d.insert_temp(folder_rename_id(), primary));
     for _ in 0..3 {
         frame(&ctx, &mut app, &mut t);
     }

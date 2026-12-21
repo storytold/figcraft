@@ -1730,13 +1730,21 @@ fn edit_local(app: &mut FigApp, ui: &Ui, slot: StyleSlot, id: &str) {
 /// `style.move` for the shown style `from` dropped at shown position `to` (`shown` in display
 /// order): before the style that ends up under it, into the folder of its new neighbour above
 /// (below at the top).
-fn drop_move(shown: &[&Style], from: usize, to: usize) -> Option<Value> {
+fn drop_move(local: &[&Style], shown: &[&Style], from: usize, to: usize) -> Option<Value> {
     let moved = shown.get(from)?;
     let rest: Vec<&Style> = shown.iter().enumerate().filter(|(i, _)| *i != from).map(|(_, s)| *s).collect();
     let below = rest.get(to);
-    let near = to.checked_sub(1).and_then(|i| rest.get(i)).or(below)?;
+    let above = to.checked_sub(1).and_then(|i| rest.get(i));
+    let near = above.into_iter().chain(below).find(|s| s.kind.type_name() == moved.kind.type_name())?;
     let mut q = json!({"styles": [moved.id], "folder": folder(&near.name)});
-    if let Some(b) = below {
+    // Type and folder grouping can put the next displayed row earlier in document order.
+    // At the end of a folder, insert immediately after our neighbour in the document.
+    let before = if below.is_some_and(|s| s.kind.type_name() == near.kind.type_name() && folder(&s.name) == folder(&near.name)) {
+        below
+    } else {
+        local.iter().skip_while(|s| s.id != near.id).skip(1).find(|s| s.id != moved.id)
+    };
+    if let Some(b) = before {
         q["before"] = json!(b.id);
     }
     Some(q)
@@ -1748,33 +1756,54 @@ fn folder_rename_id() -> Id {
 }
 
 /// The Design panel's Local styles (shown with nothing selected): this file's styles by type
-/// (text, colour, effect, grid), then by folder. A click edits a style; right-click offers edit,
-/// duplicate and delete; a row dragged by its grip moves (into the folder it lands in, renamed to
-/// match); right-click on a folder renames it (and the styles in it).
+/// and folder, followed by recently pasted styles in paste order. A click edits a style; the row menu offers edit,
+/// copy (to paste into another file), duplicate and delete; a row dragged by its grip moves (into
+/// the folder it lands in, renamed to match); right-click on a folder renames it (and the styles
+/// in it).
 pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
     let t = Tokens::get(ui.ctx());
     let renaming: Option<String> = ui.data(|d| d.get_temp(folder_rename_id()));
     let mut run: Option<(&'static str, Value)> = None;
     let mut edit: Option<(StyleSlot, String)> = None;
+    let mut copy: Option<&Style> = None;
+    let local: Vec<_> = library::local_styles(doc).filter(|s| !matches!(s.kind, StyleKind::Animation { .. })).collect();
+    let pasted = app.session.ds().ok().and_then(|ds| app.ui.pasted_styles.get(&ds.uid));
+    // Only the trailing run of pastes stays below the grouped list. Moving a row or creating
+    // another style lets the preceding rows return to their usual type and folder.
+    let split = local.iter().rposition(|s| !pasted.is_some_and(|ids| ids.contains(&s.id))).map_or(0, |i| i + 1);
+    let (ordinary, tail) = local.split_at(split);
+    let mut shown = Vec::with_capacity(local.len());
     for slot in [StyleSlot::Text, StyleSlot::Fill, StyleSlot::Effect, StyleSlot::Grid] {
-        let groups = by_folder(library::local_styles(doc).filter(|s| slot.holds(&s.kind)));
-        if groups.is_empty() {
-            continue;
+        for (_, group) in by_folder(ordinary.iter().copied().filter(|s| slot.holds(&s.kind))) {
+            shown.extend(group);
         }
+    }
+    shown.extend_from_slice(tail);
+    let mut drag = crate::list_drag::ListDrag::in_order(ui, "local_styles");
+    let mut index = 0;
+    let mut target_row = None;
+    for section in shown.chunk_by(|a, b| a.kind.type_name() == b.kind.type_name()) {
+        let slot = match section[0].kind {
+            StyleKind::Paint { .. } => StyleSlot::Fill,
+            StyleKind::Text { .. } => StyleSlot::Text,
+            StyleKind::Effect { .. } => StyleSlot::Effect,
+            StyleKind::Grid { .. } => StyleSlot::Grid,
+            StyleKind::Animation { .. } => continue,
+        };
         crate::right::row(ui, 24.0, |ui| widgets::label(ui, slot.title(), t.text_secondary));
-        let mut drag = crate::list_drag::ListDrag::in_order(ui, ("local_styles", slot.key()));
-        let mut shown: Vec<&Style> = Vec::new();
-        for (f, list) in &groups {
+        for list in section.chunk_by(|a, b| folder(&a.name) == folder(&b.name)) {
+            let first = list[0];
+            let f = folder(&first.name);
             let indent = if f.is_empty() { 0.0 } else { 12.0 };
             if !f.is_empty() {
                 let w = ui.available_width();
                 let (r, resp) = ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
                 let text_r = Rect::from_min_max(pos2(r.min.x + widgets::PAD, r.min.y + 2.0), pos2(r.max.x - widgets::PAD, r.max.y - 2.0));
-                if renaming.as_deref() == Some(*f) {
+                if renaming.as_deref() == Some(&first.id) {
                     // Focused as it is first drawn: a focus asked for before its field is drawn
                     // isn't in the screen reader tree (UI Automation aborts the app, #224).
                     let start = ui.data_mut(|d| d.remove_temp::<bool>(folder_rename_id().with("start"))).unwrap_or(false);
-                    let (out, open) = widgets::rename_field(ui, folder_rename_id().with(*f), f, text_r, regular(11.0), start);
+                    let (out, open) = widgets::rename_field(ui, folder_rename_id().with(&first.id), f, text_r, regular(11.0), start);
                     if let Some(name) = out {
                         run = Some(("style.renameFolder", json!({"folder": f, "name": name})));
                     }
@@ -1782,20 +1811,18 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
                         ui.data_mut(|d| d.remove::<String>(folder_rename_id()));
                     }
                 } else {
-                    let resp = resp.tip(*f);
+                    let resp = resp.tip(f);
                     crate::bidi::paint_name(ui.painter(), text_r.left_center(), f, semibold(11.0), t.text, text_r.width());
                     crate::right::context_popup(&resp).show(|ui| {
                         if crate::right::menu_item(ui, tr("Rename folder"), "") {
-                            ui.data_mut(|d| d.insert_temp(folder_rename_id(), f.to_string()));
+                            ui.data_mut(|d| d.insert_temp(folder_rename_id(), first.id.clone()));
                             ui.data_mut(|d| d.insert_temp(folder_rename_id().with("start"), true));
                             ui.close();
                         }
                     });
                 }
             }
-            for s in list {
-                let index = shown.len();
-                shown.push(s);
+            for &s in list {
                 let w = ui.available_width();
                 let (r, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
                 if resp.hovered() {
@@ -1824,12 +1851,30 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
                 crate::bidi::paint_name(ui.painter(), pos2(x + 24.0, r.center().y), leaf(&s.name), regular(11.0), t.text, name_w);
                 let tip = if s.description.is_empty() { s.name.clone() } else { format!("{}\n{}", s.name, s.description) };
                 let resp = resp.tip(tip);
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, leaf(&s.name)));
                 if resp.clicked() {
                     edit = Some((slot, s.id.clone()));
                 }
-                crate::right::context_popup(&resp).show(|ui| {
+                if resp.has_focus()
+                    && ui.input_mut(|i| {
+                        if i.modifiers.alt || i.modifiers.shift {
+                            return false;
+                        }
+                        let key = i.consume_key(egui::Modifiers::COMMAND, egui::Key::C);
+                        let before = i.events.len();
+                        i.events.retain(|e| !matches!(e, egui::Event::Copy));
+                        key || i.events.len() != before
+                    })
+                {
+                    copy = Some(s);
+                }
+                let closed = crate::right::row_menu(&resp, r, |ui| {
                     if crate::right::menu_item(ui, tr("Edit style"), "") {
                         edit = Some((slot, s.id.clone()));
+                        ui.close();
+                    }
+                    if crate::right::menu_item(ui, tr("Copy style"), "") {
+                        copy = Some(s);
                         ui.close();
                     }
                     if crate::right::menu_item(ui, tr("Duplicate"), "") {
@@ -1841,12 +1886,27 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
                         ui.close();
                     }
                 });
+                if closed {
+                    resp.request_focus();
+                }
+                if ui.rect_contains_pointer(r.expand2(vec2(0.0, r.height() / 2.0))) {
+                    target_row = Some(index);
+                }
                 drag.row(ui, index, r, r, || leaf(&s.name).to_string());
+                index += 1;
             }
         }
-        if let Some(q) = drag.finish(ui).and_then(|(from, to)| drop_move(&shown, from, to)) {
-            run = Some(("style.move", q));
-        }
+    }
+    let target_kind = target_row.map(|i| shown[i].kind.type_name());
+    let dropped = drag.finish_if(ui, |from| shown.get(from).is_some_and(|s| Some(s.kind.type_name()) == target_kind));
+    if let Some((from, to)) = dropped
+        && let Some(q) = drop_move(&local, &shown, from, to)
+        && app.run("style.move", q).is_some()
+        && target_row.is_some_and(|index| index < ordinary.len())
+        && let Ok(ds) = app.session.ds()
+        && let Some(ids) = app.ui.pasted_styles.get_mut(&ds.uid)
+    {
+        ids.remove(&shown[from].id);
     }
     if let Some((cmd, q)) = run {
         app.run(cmd, q);
@@ -1854,7 +1914,14 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
     if let Some((slot, id)) = edit {
         edit_local(app, ui, slot, &id);
     }
+    if let Some(s) = copy {
+        copy_style(app, s, doc);
+    }
 }
+
+mod clipboard;
+use clipboard::copy_style;
+pub(crate) use clipboard::{STYLE_CLIP, paste_style};
 
 #[cfg(test)]
 mod tests;
