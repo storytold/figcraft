@@ -974,7 +974,7 @@ fn libraries_view(app: &mut FigApp, ui: &mut Ui) {
         publish_form(app, ui, w, &doc);
         crate::widgets::separator(ui);
         enabled_libraries(app, ui, w, &doc);
-        compare_libraries(app, ui, w, &doc);
+        compare_libraries(app, ui, w, &doc, figcraft_engine::cmd::comment::now_secs());
     });
 }
 
@@ -1382,7 +1382,7 @@ fn usage_row(ui: &mut Ui, w: f32, name: &str, counts: &str) {
 /// over the same period, to follow a move from one library to its replacement. Shown with two or
 /// more team libraries this file may contact; each Compare asks both servers (one request at a
 /// time, as Show usage's: starting one stops the other).
-pub(crate) fn compare_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
+pub(crate) fn compare_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document, now: u64) {
     let team: Vec<_> = doc.libraries.enabled.iter().filter(|l| is_server_link(&l.path) && app.session.library_allowed(&l.path)).collect();
     if team.len() < 2 {
         return;
@@ -1419,8 +1419,8 @@ pub(crate) fn compare_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Doc
             });
         }
     });
-    let libs = picks.map(|i| team[i].id.clone());
-    ui.data_mut(|d| d.insert_temp(id.with("picks"), libs.clone()));
+    let sources = picks.map(|i| (&team[i].id, &team[i].path));
+    ui.data_mut(|d| d.insert_temp(id.with("picks"), sources.map(|(id, _)| id.clone())));
     let two = picks[0] != picks[1];
     let loading = app.session.waiting_for(USAGE);
     let (mut ask, mut stop) = (false, false);
@@ -1440,26 +1440,40 @@ pub(crate) fn compare_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Doc
     if stop {
         app.cancel_background(USAGE);
     }
-    let result_id = id.with(&libs);
-    let shown = ui.data(|d| d.get_temp::<Arc<[Value; 2]>>(result_id));
-    let days = shown.as_ref().and_then(|v| v[0]["days"].as_u64()).unwrap_or(USAGE_PERIODS[0].0);
+    let result_id = id.with(sources);
+    let shown = ui.data(|d| d.get_temp::<Arc<Comparison>>(result_id));
+    let days = shown.as_ref().and_then(|v| v.answers[0]["days"].as_u64()).unwrap_or(USAGE_PERIODS[0].0);
     let period = (!loading && shown.is_some()).then(|| usage_period(ui, w, days)).flatten();
     if two && (ask || period.is_some()) {
-        request_comparison(app, ui.ctx(), document, result_id, libs, period.unwrap_or(days));
+        request_comparison(app, ui.ctx(), document, result_id, sources.map(|(id, path)| (id.clone(), path.clone())), period.unwrap_or(days), now);
     }
     match shown {
-        Some(pair) => compare_answer(ui, w, result_id, &pair, picks.map(|i| labels[i].as_str())),
+        Some(pair) => compare_answer(ui, w, result_id, &pair.answers, pair.end, picks.map(|i| labels[i].as_str())),
         None => ui.add_space(8.0),
     }
 }
 
-fn request_comparison(app: &mut FigApp, ctx: &egui::Context, document: u64, result_id: Id, [first, second]: [String; 2], days: u64) {
+struct Comparison {
+    answers: [Value; 2],
+    end: u64,
+}
+
+fn request_comparison(app: &mut FigApp, ctx: &egui::Context, document: u64, result_id: Id, sources: [(String, String); 2], days: u64, end: u64) {
+    let [first, second] = sources.each_ref().map(|(id, _)| id.clone());
+    let source = move |app: &FigApp| {
+        app.session
+            .docs
+            .iter()
+            .position(|d| d.uid == document && sources.iter().all(|(id, path)| d.doc.libraries.link(id).is_some_and(|l| l.path == *path)))
+    };
     let done: crate::Done = Box::new(move |app, ctx, a| {
-        let Some(index) = app.session.docs.iter().position(|d| d.uid == document) else { return };
+        let Some(index) = source(app) else { return };
         let active = app.session.active;
         app.session.active = index;
-        let both: crate::Done = Box::new(move |_, ctx, b| {
-            ctx.data_mut(|d| d.insert_temp(result_id, Arc::new([a, b])));
+        let both: crate::Done = Box::new(move |app, ctx, b| {
+            if source(app).is_some() {
+                ctx.data_mut(|d| d.insert_temp(result_id, Arc::new(Comparison { answers: [a, b], end })));
+            }
         });
         app.run_background(ctx, USAGE, json!({"library": second, "days": days}), both);
         app.session.active = active;
@@ -1469,7 +1483,7 @@ fn request_comparison(app: &mut FigApp, ctx: &egui::Context, document: u64, resu
 
 /// Compare libraries' answer: each library's insertions in the period, then a row a week, the
 /// latest first, with each library's count in its own column (the choice of all rows kept with `id`).
-pub(crate) fn compare_answer(ui: &mut Ui, w: f32, id: Id, pair: &[Value; 2], names: [&str; 2]) {
+pub(crate) fn compare_answer(ui: &mut Ui, w: f32, id: Id, pair: &[Value; 2], end: u64, names: [&str; 2]) {
     let mut counted = true;
     for (v, name) in pair.iter().zip(names) {
         if v["actionsKnown"].as_bool() != Some(true) {
@@ -1484,12 +1498,14 @@ pub(crate) fn compare_answer(ui: &mut Ui, w: f32, id: Id, pair: &[Value; 2], nam
     let days = pair[0]["days"].as_u64().unwrap_or(USAGE_PERIODS[0].0);
     let label = USAGE_PERIODS.iter().find(|p| p.0 == days).map_or(USAGE_PERIODS[0].2, |p| p.2);
     hint(ui, tr(label));
-    let weeks = compared_weeks(&pair[0], &pair[1]);
+    // A usage command can finish in a later week than its component snapshot.
+    let shared = compared_weeks(&pair[0], &pair[1]);
+    let weeks = &shared[..shared.partition_point(|(week, _, _)| *week <= end)];
     if weeks.is_empty() {
         hint(ui, tr("No shared weeks to compare"));
         return;
     }
-    if pair[0]["periodWeeks"] != pair[1]["periodWeeks"] {
+    if weeks.len() < shared.len() || pair[0]["periodWeeks"] != pair[1]["periodWeeks"] {
         hint(ui, tr("Totals include only weeks covered by both libraries"));
     }
     for (total, name) in [weeks.iter().map(|w| w.1).sum(), weeks.iter().map(|w| w.2).sum()].into_iter().zip(names) {

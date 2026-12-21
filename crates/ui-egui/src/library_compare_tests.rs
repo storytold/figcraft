@@ -57,7 +57,7 @@ fn periods_that_start_on_different_mondays_stay_aligned_by_date() {
 fn drawn(pair: &[Value; 2]) -> Vec<egui::Shape> {
     let ctx = egui::Context::default();
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-        compare_answer(ui, 600.0, egui::Id::unique("library_compare_tests"), pair, pair.each_ref().map(|v| v["name"].as_str().unwrap()))
+        compare_answer(ui, 600.0, egui::Id::unique("library_compare_tests"), pair, u64::MAX, pair.each_ref().map(|v| v["name"].as_str().unwrap()))
     });
     out.textures_delta.clear();
     flat(&out.shapes)
@@ -88,8 +88,7 @@ fn disjoint_reporting_windows_do_not_show_zero_totals() {
     assert!(!has_text(&shapes, "Week of"));
 }
 
-/// Hold the first usage reply until the next poll. Both libraries report on the
-/// same completed week, so the test can run on either side of a Monday.
+/// The first library's component snapshot arrives one poll before its asset counts.
 struct TeamServer {
     pending: Option<LiveEvent>,
     week: u64,
@@ -110,12 +109,13 @@ impl LiveLink for TeamServer {
     }
 
     fn background(&mut self, job: u64, req: NetRequest) -> bool {
-        if matches!(req, NetRequest::Library { link, req: LibraryReq::Usage } if link.ends_with("/a")) {
-            self.pending = Some(LiveEvent::Net { job, reply: Box::new(NetReply::Library(Ok(LibraryReply::Usage(vec![])))) });
-            true
-        } else {
-            false
+        let NetRequest::Library { link, req } = req else { return false };
+        if !link.ends_with("/a") || !matches!(req, LibraryReq::Actions | LibraryReq::AssetActions) {
+            return false;
         }
+        let reply = self.library(&link, req);
+        self.pending = Some(LiveEvent::Net { job, reply: Box::new(NetReply::Library(reply)) });
+        true
     }
 
     fn library(&mut self, link: &str, req: LibraryReq) -> Result<LibraryReply, String> {
@@ -125,9 +125,15 @@ impl LiveLink for TeamServer {
             LibraryReq::Assets => LibraryReply::Assets(vec![]),
             LibraryReq::AssetActions => LibraryReply::AssetActions(vec![]),
             LibraryReq::Actions => LibraryReply::Actions(vec![WeekActions {
-                week: self.week,
+                week: if link.ends_with("/a") { self.week } else { self.week + WEEK },
                 component: figcraft_doc::NodeId(1),
-                insertions: if link.ends_with("/a") { 9 } else { 2 },
+                insertions: if link.ends_with("/a") {
+                    9
+                } else if link.ends_with("/moved") {
+                    7
+                } else {
+                    2
+                },
                 detachments: 0,
             }]),
             _ => return Err("Unexpected library request".into()),
@@ -135,25 +141,33 @@ impl LiveLink for TeamServer {
     }
 }
 
-fn panel(app: &mut FigApp, ctx: &Context, events: Vec<Event>) -> Vec<Shape> {
+fn panel_at(app: &mut FigApp, ctx: &Context, events: Vec<Event>, now: u64) -> Vec<Shape> {
     let doc = app.session.ds().unwrap().doc.clone();
-    let mut out = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| compare_libraries(app, ui, 600., &doc));
+    let mut out = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| compare_libraries(app, ui, 600., &doc, now));
     out.textures_delta.clear();
     flat(&out.shapes)
 }
 
+fn panel(app: &mut FigApp, ctx: &Context, events: Vec<Event>) -> Vec<Shape> {
+    panel_at(app, ctx, events, figcraft_engine::cmd::comment::now_secs())
+}
+
 fn click(app: &mut FigApp, ctx: &Context, at: Pos2) {
+    click_at(app, ctx, at, figcraft_engine::cmd::comment::now_secs());
+}
+
+fn click_at(app: &mut FigApp, ctx: &Context, at: Pos2, now: u64) {
     for pressed in [true, false] {
-        panel(
+        panel_at(
             app,
             ctx,
             vec![Event::PointerMoved(at), Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() }],
+            now,
         );
     }
 }
 
-#[test]
-fn pending_comparison_follows_its_document_and_library_ids() {
+fn setup() -> (FigApp, Context, u64) {
     let mut session = Session::new();
     let now = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now());
     let monday = now.date_naive().week(chrono::Weekday::Mon).first_day();
@@ -165,8 +179,20 @@ fn pending_comparison_follows_its_document_and_library_ids() {
         session.libraries.insert(&path, Ok(Arc::new(PublishedLibrary { manifest, doc: session.ds().unwrap().doc.clone() })));
         session.execute("library.add", &json!({"path":path})).unwrap();
     }
-    let mut app = FigApp::new(session, Box::new(NoServices));
+    let app = FigApp::new(session, Box::new(NoServices));
     let ctx = crate::framework::headless_context();
+    (app, ctx, week + WEEK)
+}
+
+fn finish(app: &mut FigApp, ctx: &Context) {
+    app.background_tick(ctx);
+    app.background_tick(ctx);
+    assert!(!app.session.waiting_for("library.usage"));
+}
+
+#[test]
+fn pending_comparison_follows_its_document_and_library_ids() {
+    let (mut app, ctx, _) = setup();
     let picks = Id::unique(("asset_library_compare", app.session.ds().unwrap().uid)).with("picks");
     let initial = panel(&mut app, &ctx, vec![]);
     assert!(has_text(&initial, "1. Design System"));
@@ -175,7 +201,7 @@ fn pending_comparison_follows_its_document_and_library_ids() {
     assert!(app.session.waiting_for("library.usage"));
     ctx.data_mut(|d| d.insert_temp(picks, ["a".to_string(), "c".to_string()]));
     app.session.execute("file.new", &json!({})).unwrap();
-    app.background_tick(&ctx);
+    finish(&mut app, &ctx);
     assert_eq!(app.session.active, 1);
     assert!(!app.session.waiting_for("library.usage"));
     for id in ["a", "b"] {
@@ -191,8 +217,61 @@ fn pending_comparison_follows_its_document_and_library_ids() {
     assert!(has_text(&compared, "1. Design System: 9 inserted"));
     assert!(has_text(&compared, "2. Design System: 2 inserted"));
     click(&mut app, &ctx, text_center(&compared, "90 days"));
-    app.background_tick(&ctx);
+    finish(&mut app, &ctx);
     assert!(has_text(&panel(&mut app, &ctx, vec![]), "Past 90 days"));
     app.session.execute("library.remove", &json!({"id":"b"})).unwrap();
     assert!(!has_text(&panel(&mut app, &ctx, vec![]), "Week of"));
+}
+
+#[test]
+fn period_change_uses_the_window_at_request_even_when_asset_counts_arrive_later() {
+    let (mut app, ctx, monday) = setup();
+    let initial = panel(&mut app, &ctx, vec![]);
+    click(&mut app, &ctx, text_center(&initial, "Compare"));
+    finish(&mut app, &ctx);
+
+    let compared = panel(&mut app, &ctx, vec![]);
+    click_at(&mut app, &ctx, text_center(&compared, "90 days"), monday - 1);
+    // The first component reply is in. AssetActions still holds up its usage command,
+    // whose periodWeeks at completion includes Monday, as does the second library's.
+    app.background_tick(&ctx);
+    assert!(app.session.waiting_for("library.usage"));
+    app.background_tick(&ctx);
+    let sunday = panel(&mut app, &ctx, vec![]);
+    let day = crate::panels::usage_chart::week_day(monday);
+    assert!(has_text(&sunday, "Past 90 days"));
+    assert!(!has_text(&sunday, &day));
+    assert!(has_text(&sunday, "1. Design System: 9 inserted"));
+    assert!(has_text(&sunday, "2. Design System: 0 inserted"));
+
+    click_at(&mut app, &ctx, text_center(&sunday, "Compare"), monday);
+    finish(&mut app, &ctx);
+    let refreshed = panel(&mut app, &ctx, vec![]);
+    assert!(has_text(&refreshed, &day));
+    assert!(has_text(&refreshed, "2. Design System: 2 inserted"));
+}
+
+#[test]
+fn changing_a_library_link_hides_cached_and_pending_counts() {
+    let (mut app, ctx, _) = setup();
+    let initial = panel(&mut app, &ctx, vec![]);
+    click(&mut app, &ctx, text_center(&initial, "Compare"));
+    finish(&mut app, &ctx);
+    let compared = panel(&mut app, &ctx, vec![]);
+    assert!(has_text(&compared, "2. Design System: 2 inserted"));
+    click(&mut app, &ctx, text_center(&compared, "90 days"));
+
+    let path = "ws://other-server/moved";
+    let manifest = LibraryManifest { id: "b".into(), name: "Design System".into(), version: 1, ..Default::default() };
+    let doc = app.session.ds().unwrap().doc.clone();
+    app.session.libraries.insert(path, Ok(Arc::new(PublishedLibrary { manifest, doc })));
+    app.session.execute("library.add", &json!({"path":path})).unwrap();
+    assert!(!has_text(&panel(&mut app, &ctx, vec![]), "Week of"));
+    finish(&mut app, &ctx);
+    let moved = panel(&mut app, &ctx, vec![]);
+    assert!(!has_text(&moved, "Week of"));
+
+    click(&mut app, &ctx, text_center(&moved, "Compare"));
+    finish(&mut app, &ctx);
+    assert!(has_text(&panel(&mut app, &ctx, vec![]), "2. Design System: 7 inserted"));
 }

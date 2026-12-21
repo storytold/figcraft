@@ -394,7 +394,8 @@ which other files use without anyone copying the library file around.
   (`library.usage {library, days}` for each). It shows each library's components inserted in the
   period, then a row a week, the latest first, with the week's first day and each library's
   insertions in its own column. Choosing 30 days, 90 days or 1 year asks both again; their weeks
-  and totals include only weeks covered by both answers, even across a Monday boundary.
+  and totals include only weeks covered by both answers up to the start of the comparison.
+  If either library moves to another server link, choose **Compare** to fetch its new counts.
   Numbers distinguish same-named libraries in the selectors and results. A library whose
   server doesn't count insertions says so. Compare and Show usage share one request: starting
   one stops the other.
