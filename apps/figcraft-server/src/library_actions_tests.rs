@@ -88,6 +88,23 @@ fn placing_pasting_and_duplicating_count_as_insertions_this_week() {
 /// count nothing.
 #[test]
 fn swapping_and_filling_a_slot_count_as_insertions() {
+    check_slot_insertions(|b, holder, button, _| {
+        ex(b, "instance.slotInsert", json!({"id": holder, "slot": "Content", "component": button}));
+    });
+}
+
+#[test]
+fn swapping_and_placing_into_an_empty_slot_count_as_insertions() {
+    check_slot_insertions(|b, holder, _, lid| {
+        let doc = b.doc().unwrap();
+        let slot = doc.node(holder).unwrap().children[0];
+        let at = doc.world_bounds(slot).unwrap().center();
+        let placed = ex(b, "library.place", json!({"library": lid, "component": "Button", "x": at.x, "y": at.y}));
+        assert_eq!(placed["parent"], json!(slot));
+    });
+}
+
+fn check_slot_insertions(fill_slot: impl FnOnce(&mut Session, NodeId, NodeId, &str)) {
     let dir = TempDir::new("library-swap-actions");
     let cfg = config(dir.path());
     let mut server = crate::start(&cfg).unwrap();
@@ -126,7 +143,7 @@ fn swapping_and_filling_a_slot_count_as_insertions() {
     for _ in 0..2 {
         ex(&mut b, "instance.swap", json!({"ids": [local], "component": button_main}));
     }
-    ex(&mut b, "instance.slotInsert", json!({"id": holder, "slot": "Content", "component": button_main}));
+    fill_slot(&mut b, holder, button_main, &lid);
     let report = figcraft_engine::library_server::inserted(b.doc().unwrap(), &lid).unwrap();
     for _ in 0..2 {
         let reply = manage::library(&p.view, LibraryReq::ReportInserted(report.clone()), &NetLimits::default(), Duration::from_secs(5)).unwrap();

@@ -512,7 +512,12 @@ pub(crate) fn place(s: &mut Session, p: &Value) -> Result<Value> {
     let (w, h) = doc.node(c).map(|n| (n.width, n.height)).unwrap_or((0.0, 0.0));
     let local = doc.world_transform(slot.parent).inverse() * figcraft_geom::Point::new(pt.x - w / 2.0, pt.y - h / 2.0);
     let i = crate::components::create_instance_at(doc, c, slot.parent, local.x, local.y, slot.index)?;
-    crate::library::count_inserted(doc, &[i]);
+    if inside_instance(doc, i) {
+        // A drop inside an instance can only land in a slot. Its first edit is adopted after this command.
+        crate::library::count_component_inserted(doc, c);
+    } else {
+        crate::library::count_inserted(doc, &[i]);
+    }
     s.set_selection(vec![i]);
     Ok(json!({"id": i, "parent": slot.parent}))
 }
