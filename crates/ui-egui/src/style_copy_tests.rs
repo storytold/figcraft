@@ -251,6 +251,52 @@ fn a_paste_appends_below_existing_type_and_folder_groups() {
 }
 
 #[test]
+fn pasted_effect_drags_across_a_grid_section_into_an_effect_folder() {
+    let (mut u, clip) = setup();
+    for (kind, name) in [("grid", "Layout/Baseline"), ("effect", "Depth/Shadow")] {
+        u.app.run("style.create", json!({"type": kind, "name": name, "value": []})).unwrap();
+    }
+    switch(&mut u, "Source");
+    copy_style(&mut u, "Elevation");
+    switch(&mut u, "Target");
+    paste(&mut u, &clip);
+    let rows = flat(&u.frame_output(vec![]).shapes);
+    let before = styles(&u);
+    let from = u.ctx.read_response(crate::list_drag::grip_id("local_styles", 2)).unwrap().rect.center();
+    assert!(from.y > text_center(&rows, "Baseline").y);
+    let grid = text_center(&rows, "Baseline");
+    u.drag_to(from, grid);
+    u.button(grid, false);
+    assert_eq!(styles(&u), before);
+
+    let after_shadow = text_center(&rows, "Shadow") + egui::vec2(0.0, 5.0);
+    u.drag_to(from, after_shadow);
+    u.button(after_shadow, false);
+    let moved = styles(&u);
+    assert_eq!(moved[2].id, before[2].id);
+    assert_eq!(moved[2].name, "Depth/Elevation");
+    let rows = flat(&u.frame_output(vec![]).shapes);
+    assert!(text_center(&rows, "Shadow").y < text_center(&rows, "Elevation").y);
+    assert!(text_center(&rows, "Elevation").y < text_center(&rows, "Baseline").y);
+}
+
+#[test]
+fn paste_to_replace_after_copying_a_style_preserves_the_selected_layer() {
+    let (mut u, _) = setup();
+    u.app.run("shape.rectangle", json!({})).unwrap();
+    u.app.run("edit.copy", json!({})).unwrap();
+    switch(&mut u, "Source");
+    copy_style(&mut u, "Elevation");
+    switch(&mut u, "Target");
+    u.app.run("shape.ellipse", json!({})).unwrap();
+    let chosen = u.app.session.selection()[0];
+    crate::menus::invoke(&mut u.app, "edit.pasteReplace");
+    u.frame(vec![]);
+    assert!(u.app.session.doc().unwrap().node(chosen).is_some());
+    assert_eq!(u.app.session.selection(), [chosen]);
+}
+
+#[test]
 fn a_style_is_copied_from_its_row_with_the_keyboard() {
     let (mut u, clip) = setup();
     switch(&mut u, "Source");
@@ -341,7 +387,7 @@ fn a_colour_row_only_moves_within_its_section() {
     u.app.run("style.create", json!({"type": "effect", "name": "Depth/Shadow", "value": []})).unwrap();
     let before = styles(&u);
     let rows = flat(&u.frame_output(vec![]).shapes);
-    let grip = crate::list_drag::grip_id(("local_styles", &before[0].id), 0);
+    let grip = crate::list_drag::grip_id("local_styles", 0);
     let from = u.ctx.read_response(grip).unwrap().rect.center();
     let shadow = text_center(&rows, "Shadow");
     u.drag_to(from, shadow);

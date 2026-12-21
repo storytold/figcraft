@@ -1616,13 +1616,21 @@ fn edit_local(app: &mut FigApp, ui: &Ui, slot: StyleSlot, id: &str) {
 /// `style.move` for the shown style `from` dropped at shown position `to` (`shown` in display
 /// order): before the style that ends up under it, into the folder of its new neighbour above
 /// (below at the top).
-fn drop_move(shown: &[&Style], from: usize, to: usize) -> Option<Value> {
+fn drop_move(local: &[&Style], shown: &[&Style], from: usize, to: usize) -> Option<Value> {
     let moved = shown.get(from)?;
     let rest: Vec<&Style> = shown.iter().enumerate().filter(|(i, _)| *i != from).map(|(_, s)| *s).collect();
     let below = rest.get(to);
-    let near = to.checked_sub(1).and_then(|i| rest.get(i)).or(below)?;
+    let above = to.checked_sub(1).and_then(|i| rest.get(i));
+    let near = above.into_iter().chain(below).find(|s| s.kind.type_name() == moved.kind.type_name())?;
     let mut q = json!({"styles": [moved.id], "folder": folder(&near.name)});
-    if let Some(b) = below {
+    // Type and folder grouping can put the next displayed row earlier in document order.
+    // At the end of a folder, insert immediately after our neighbour in the document.
+    let before = if below.is_some_and(|s| s.kind.type_name() == near.kind.type_name() && folder(&s.name) == folder(&near.name)) {
+        below
+    } else {
+        local.iter().skip_while(|s| s.id != near.id).skip(1).find(|s| s.id != moved.id)
+    };
+    if let Some(b) = before {
         q["before"] = json!(b.id);
     }
     Some(q)
@@ -1657,9 +1665,10 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
         }
     }
     shown.extend_from_slice(tail);
+    let mut drag = crate::list_drag::ListDrag::in_order(ui, "local_styles");
+    let mut index = 0;
+    let mut target_row = None;
     for section in shown.chunk_by(|a, b| a.kind.type_name() == b.kind.type_name()) {
-        let mut drag = crate::list_drag::ListDrag::in_order(ui, ("local_styles", &section[0].id));
-        let mut index = 0;
         let slot = match section[0].kind {
             StyleKind::Paint { .. } => StyleSlot::Fill,
             StyleKind::Text { .. } => StyleSlot::Text,
@@ -1766,13 +1775,24 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
                 if closed {
                     resp.request_focus();
                 }
+                if ui.rect_contains_pointer(r.expand2(vec2(0.0, r.height() / 2.0))) {
+                    target_row = Some(index);
+                }
                 drag.row(ui, index, r, r, || leaf(&s.name).to_string());
                 index += 1;
             }
         }
-        if let Some(q) = drag.finish(ui).and_then(|(from, to)| drop_move(section, from, to)) {
-            run = Some(("style.move", q));
-        }
+    }
+    let target_kind = target_row.map(|i| shown[i].kind.type_name());
+    let dropped = drag.finish_if(ui, |from| shown.get(from).is_some_and(|s| Some(s.kind.type_name()) == target_kind));
+    if let Some((from, to)) = dropped
+        && let Some(q) = drop_move(&local, &shown, from, to)
+        && app.run("style.move", q).is_some()
+        && target_row.is_some_and(|index| index < ordinary.len())
+        && let Ok(ds) = app.session.ds()
+        && let Some(ids) = app.ui.pasted_styles.get_mut(&ds.uid)
+    {
+        ids.remove(&shown[from].id);
     }
     if let Some((cmd, q)) = run {
         app.run(cmd, q);

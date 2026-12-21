@@ -215,6 +215,9 @@ pub fn paste_replace(app: &mut FigApp) {
     }
     let ids = app.session.selection().to_vec();
     read_for_paste(app, crate::i18n::tr("Couldn't read the clipboard, so nothing was replaced."), move |app, text| {
+        if text.starts_with(crate::widgets::style_picker::STYLE_CLIP) {
+            return;
+        }
         let svg = (!our_copy(app, &text) && figcraft_engine::looks_like_svg(&text)).then_some(text);
         let mut params = json!({"ids": ids});
         if let Some(svg) = svg {
