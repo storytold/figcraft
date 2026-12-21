@@ -93,6 +93,28 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             ok()
         }),
+        spec!(
+            "proto.flow.move",
+            "Move flow starting point",
+            "{start (the frame the flow starts at), to (another top-level frame of the page, where no flow starts)}  the flow keeps its name, description and place in the list",
+            true,
+            |s, p| {
+                let cmd = "proto.flow.move";
+                let (start, to) = (req_id(cmd, p, "start")?, req_id(cmd, p, "to")?);
+                let page = s.page()?;
+                let doc = s.doc_mut()?;
+                if doc.top_level_frame(to) != Some(to) || doc.page_of(to) != Some(page) {
+                    return Err(bad(cmd, "a flow starts at a top-level frame of the page"));
+                }
+                let NodeKind::Page { flows, .. } = &mut doc.get_mut(page)?.kind else { return Err(bad(cmd, "not a page")) };
+                if start != to && flows.iter().any(|f| f.start == to) {
+                    return Err(bad(cmd, "a flow already starts at that frame"));
+                }
+                let f = flows.iter_mut().find(|f| f.start == start).ok_or_else(|| bad(cmd, "no flow starts at that frame"))?;
+                f.start = to;
+                Ok(json!({"name": f.name, "start": to}))
+            }
+        ),
         spec!("proto.flow.remove", "Remove flow", "{start}", true, |s, p| {
             let start = req_id("proto.flow.remove", p, "start")?;
             let page = s.page()?;
@@ -996,6 +1018,36 @@ mod tests {
         // A new flow gets an unused default name.
         let r = s.execute("proto.flow.add", &json!({"start": a})).unwrap();
         assert_eq!(r["name"], "Flow 2");
+    }
+
+    #[test]
+    fn moving_a_flow_start_keeps_the_flow_and_undo_puts_it_back() {
+        let mut s = Session::new();
+        let a = frame(&mut s, 0.0);
+        let b = frame(&mut s, 200.0);
+        let c = frame(&mut s, 400.0);
+        s.execute("proto.flow.add", &json!({"start": a, "name": "Onboarding"})).unwrap();
+        s.execute("proto.flow.rename", &json!({"start": a, "description": "First run"})).unwrap();
+        s.execute("proto.flow.add", &json!({"start": c})).unwrap();
+        let r = s.execute("proto.flow.move", &json!({"start": a, "to": b})).unwrap();
+        assert_eq!(r["start"], json!(b));
+        let flows = page_flows(&s);
+        assert_eq!(flows.len(), 2);
+        assert_eq!((flows[0].start, flows[0].name.as_str(), flows[0].description.as_str()), (b, "Onboarding", "First run"));
+        // With nothing selected the prototype plays the first flow: now from B.
+        s.execute("select.set", &json!({"ids": []})).unwrap();
+        s.ui_requests.clear();
+        s.execute("proto.present", &json!({})).unwrap();
+        assert_eq!(id_of(&s.ui_requests.pop().unwrap().data["start"]), Some(b));
+        assert!(s.undo().unwrap());
+        assert_eq!(page_flows(&s)[0].start, a);
+        // Not onto another flow's start, a layer inside a frame, or from where no flow starts.
+        let r = s.execute("node.create", &json!({"type": "rectangle", "parent": b, "x": 205, "y": 5, "width": 10, "height": 10})).unwrap();
+        let child = id_of(&r["id"]).unwrap();
+        for p in [json!({"start": a, "to": c}), json!({"start": a, "to": child}), json!({"start": b, "to": a})] {
+            assert!(s.execute("proto.flow.move", &p).is_err(), "{p}");
+        }
+        assert_eq!(page_flows(&s).iter().map(|f| f.start).collect::<Vec<_>>(), [a, c]);
     }
 
     #[test]

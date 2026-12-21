@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use crate::FigApp;
 use crate::a11y::Tip;
+use crate::canvas::proto_canvas::{flows_of, move_start, visible_flow_frames};
 use crate::i18n::{tr, tr_noop, trf};
 use crate::icons::{self, Icon};
 use crate::proto_editor::{Cx, Slot, set_action};
@@ -720,41 +721,50 @@ fn picked_connections(app: &mut FigApp, ui: &mut Ui, doc: &std::sync::Arc<Docume
     }
 }
 
-fn flows_of(doc: &Document, page: NodeId) -> Vec<proto::Flow> {
-    match doc.node(page).map(|n| &n.kind) {
-        Some(NodeKind::Page { flows, .. }) => flows.clone(),
-        _ => vec![],
-    }
-}
-
-/// A square icon button painted at `rect`; true when clicked.
-fn icon_button(ui: &mut Ui, id: Id, rect: Rect, icon: Icon, tip: &str) -> bool {
+/// A square icon button painted at `rect`.
+fn icon_button(ui: &mut Ui, id: Id, rect: Rect, icon: Icon, tip: &str) -> egui::Response {
     let t = Tokens::get(ui.ctx());
     let resp = ui.interact(rect, id, Sense::click()).tip(tip);
     if resp.hovered() {
         ui.painter().rect_filled(rect, CornerRadius::same(5), t.hover);
     }
     icons::paint(ui.painter(), crate::widgets::icon_glyph_rect(rect), icon, t.icon);
-    resp.clicked()
+    resp
 }
 
-/// One flow row: play, editable name, preview, remove.
-fn flow_row(app: &mut FigApp, ui: &mut Ui, f: &proto::Flow) {
+/// One flow row: play, editable name, move, preview, remove.
+fn flow_row(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeId, f: &proto::Flow) {
     let w = ui.available_width();
     let (r, _) = ui.allocate_exact_size(vec2(w, 32.0), Sense::hover());
     let button = |dx: f32| Rect::from_center_size(pos2(dx, r.center().y), vec2(24.0, 24.0));
     let play = button(r.min.x + PAD + 8.0);
-    if icon_button(ui, Id::unique(("flow_play", f.start)), play, Icon::Play, tr("Present this flow")) {
+    if icon_button(ui, Id::unique(("flow_play", f.start)), play, Icon::Play, tr("Present this flow")).clicked() {
         app.run("proto.present", json!({"start": f.start}));
     }
-    let name_rect = Rect::from_min_max(pos2(play.max.x + 6.0, r.center().y - 9.0), pos2(r.max.x - 64.0, r.center().y + 9.0));
+    let name_rect = Rect::from_min_max(pos2(play.max.x + 6.0, r.center().y - 9.0), pos2(r.max.x - 88.0, r.center().y + 9.0));
     if let Some(n) = widgets::text_field_inline(ui, Id::unique(("flow_name", f.start)), &f.name, name_rect, regular(11.0)) {
         app.run("proto.flow.rename", json!({"start": f.start, "name": n}));
     }
-    if icon_button(ui, Id::unique(("flow_preview", f.start)), button(r.max.x - 44.0), Icon::Preview, tr("Preview this flow")) {
+    let label = trf("Move {flow} to frame", &[("flow", &f.name)]);
+    let resp = icon_button(ui, Id::unique(("flow_move", f.start)), button(r.max.x - 68.0), Icon::Move, &label);
+    let menu = menu_popup(&resp).show(|ui| {
+        let occupied = flows_of(doc, page);
+        let mut destinations = visible_flow_frames(app, doc, page).filter(|id| !occupied.iter().any(|flow| flow.start == *id)).peekable();
+        if destinations.peek().is_none() {
+            ui.label(tr("No available frames"));
+        }
+        let to = destinations.find(|id| doc.node(*id).is_some_and(|n| menu_item(ui, &n.name, "")));
+        if let Some(to) = to {
+            move_start(app, f.start, to);
+            app.ui.nav.go(crate::a11y::Region::Canvas);
+            ui.close();
+        }
+    });
+    crate::a11y::menu_button(&resp, &label, menu.is_some());
+    if icon_button(ui, Id::unique(("flow_preview", f.start)), button(r.max.x - 44.0), Icon::Preview, tr("Preview this flow")).clicked() {
         app.run("proto.preview", json!({"start": f.start}));
     }
-    if icon_button(ui, Id::unique(("flow_rm", f.start)), button(r.max.x - 20.0), Icon::Minus, tr("Remove starting point")) {
+    if icon_button(ui, Id::unique(("flow_rm", f.start)), button(r.max.x - 20.0), Icon::Minus, tr("Remove starting point")).clicked() {
         app.run("proto.flow.remove", json!({"start": f.start}));
     }
 }
@@ -774,8 +784,8 @@ fn flows_overview(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeId) {
     if flows.is_empty() {
         widgets::note(ui, tr("Select a frame and add a starting point to present it as a flow."), t.text_secondary);
     }
-    for f in &flows {
-        flow_row(app, ui, f);
+    for f in flows {
+        flow_row(app, ui, doc, page, f);
         // Its description under it (a formatted one on one line, without its marks; in full on hover).
         let d = crate::present::flow_description_plain(f, " ");
         let d = d.as_str();
@@ -938,7 +948,7 @@ fn flow_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeId, fra
         None => {}
     }
     if let Some(f) = mine {
-        flow_row(app, ui, &f);
+        flow_row(app, ui, doc, page, &f);
         // Several lines, for step-by-step instructions. Editing keeps the description's mode: a
         // plain one (from an older file) stays as written until the author turns formatting on.
         if let Some(d) = widgets::multiline_field(ui, Id::unique(("flow_desc", frame)), &f.description, tr("Add a description"), 2) {
@@ -1004,7 +1014,7 @@ fn interactions(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeId, nod
             open_editor(ui.ctx(), if active { None } else { Some((id, i)) });
         }
         let rm = Rect::from_center_size(pos2(r.max.x - 20.0, r.center().y), vec2(24.0, 24.0));
-        if icon_button(ui, ui.scope_id().with(("proto_rm", id, i)), rm, Icon::Minus, tr("Remove interaction")) {
+        if icon_button(ui, ui.scope_id().with(("proto_rm", id, i)), rm, Icon::Minus, tr("Remove interaction")).clicked() {
             open_editor(ui.ctx(), None);
             app.run("proto.interaction.remove", json!({"ids": targets_for(app, id), "index": i}));
             return;
