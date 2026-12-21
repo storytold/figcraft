@@ -18,6 +18,10 @@ fn names_text(names: &[String]) -> String {
 }
 
 fn run(input: Input) -> Result<Value> {
+    if input.command == "codegen" {
+        let name = input.params["layer"]["name"].as_str().ok_or("expected a layer name")?;
+        return Ok(json!(format!("const LAYER_NAME: &str = {name:?};")));
+    }
     if input.selection.is_empty() {
         return Err("Select the layers to export first".into());
     }
@@ -45,6 +49,14 @@ entry!(run);
 #[cfg(test)]
 mod tests {
     use super::names_text;
+
+    #[test]
+    fn generator_reads_the_inspected_layer() {
+        for (name, literal) in [("Card", r#""Card""#), ("A\n\"B\"", r#""A\n\"B\"""#)] {
+            let input = super::Input { command: "codegen".into(), params: super::json!({"layer": {"name": name}}), ..Default::default() };
+            assert_eq!(super::run(input), Ok(super::json!(format!("const LAYER_NAME: &str = {literal};"))));
+        }
+    }
 
     #[test]
     fn names_become_lines() {

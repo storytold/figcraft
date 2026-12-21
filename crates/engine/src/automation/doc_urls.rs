@@ -17,6 +17,17 @@
 /// The schemes a URL stored in a document may use.
 const WEB_SCHEMES: [&str; 3] = ["http", "https", "mailto"];
 
+/// `url` trimmed if it may be a component's documentation link: an http or https link
+/// ([`crate::dev_resources::check_url`]) that [`openable`] also opens, so a link that is taken is
+/// one that opens. Both setting and opening one go through this.
+pub fn check_docs_url(url: &str) -> Result<String, String> {
+    let url = crate::dev_resources::check_url(url)?;
+    if !openable(&url) {
+        return Err("a link has characters a browser can't open".into());
+    }
+    Ok(url)
+}
+
 /// Whether `url`, stored in a document, may be opened.
 ///
 /// Requires a scheme from [`WEB_SCHEMES`], compared ignoring ASCII case. A URL with no scheme is

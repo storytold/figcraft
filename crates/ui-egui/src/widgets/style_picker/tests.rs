@@ -366,6 +366,36 @@ fn commit_text_field(def: &TextStyle, field: &str, typed: &str) -> Option<TextSt
 }
 
 #[test]
+fn a_text_styles_list_title_takes_only_its_font_family_and_fits_its_row() {
+    use figcraft_doc::{LetterSpacing, LineHeight, TextCase, TextDecoration};
+    let plain = TextStyle { font_family: "Playfair Display".into(), ..Default::default() };
+    let odd = [
+        TextStyle { font_style: "Bold Italic".into(), ..plain.clone() },
+        TextStyle { font_size: 120.0, line_height: LineHeight::Pixels(100.0), ..plain.clone() },
+        TextStyle { font_size: 2.0, line_height: LineHeight::Percent(1000.0), ..plain.clone() },
+        TextStyle { letter_spacing: LetterSpacing::Pixels(80.0), case: TextCase::Upper, decoration: TextDecoration::Strikethrough, ..plain.clone() },
+        TextStyle { variations: [("wdth".to_string(), 25.0)].into(), ..plain.clone() },
+    ];
+    let expected = list_title_style(&plain);
+    assert_eq!(expected.font_family, "Playfair Display", "drawn in its own font family");
+    // A generous natural ratio: the drawn line still fits inside the row.
+    assert!(expected.line_height.resolve(expected.font_size, 1.5) < f64::from(TEXT_ROW_H));
+    for def in &odd {
+        assert_eq!(list_title_style(def), expected, "nothing but the font carries over: {def:?}");
+    }
+}
+
+#[test]
+fn a_text_styles_sample_tile_ignores_its_line_height() {
+    use figcraft_doc::LineHeight;
+    for line_height in [LineHeight::Pixels(100.0), LineHeight::Percent(1000.0)] {
+        let def = TextStyle { font_size: 120.0, line_height, ..Default::default() };
+        let shown = sample_style(&def, 24.0);
+        assert!(shown.line_height.resolve(shown.font_size, 1.5) < f64::from(TILE.y), "{line_height:?}");
+    }
+}
+
+#[test]
 fn text_style_editor_commits_line_height_and_letter_spacing() {
     use figcraft_doc::{LetterSpacing, LineHeight};
     let def = TextStyle { line_height: LineHeight::Auto, letter_spacing: LetterSpacing::Percent(0.0), ..Default::default() };
@@ -821,14 +851,12 @@ fn row_in_list(u: &mut crate::layers_drag_tests::Ui, name: &str) -> (f32, f32, f
     let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
     let row = nodes.iter().map(|(_, n)| n).find(|n| n.role() == Role::RadioButton && n.label() == Some(name));
     let b = row.unwrap_or_else(|| panic!("no picker row {name:?}")).bounds().expect("row bounds");
-    let x = (b.x0 + b.x1) / 2.0;
-    // The search field is the text field across the list's width.
+    let search_label = if u.app.ui.style_picker.as_ref().unwrap().slot.paints() { "Search color styles and variables" } else { "Search" };
     let search = nodes
         .iter()
         .map(|(_, n)| n)
-        .filter(|n| n.role() == Role::TextInput)
-        .filter_map(|n| n.bounds())
-        .find(|s| s.x0 <= x && x <= s.x1)
+        .find(|n| n.role() == Role::TextInput && n.label() == Some(search_label))
+        .and_then(|n| n.bounds())
         .expect("the search field over the list");
     (b.y0 as f32, b.y1 as f32, search.y1 as f32)
 }

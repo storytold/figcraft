@@ -1,6 +1,6 @@
 # Display-sized network images
 
-The native handshake does not negotiate chunk transport. It optionally echoes `X-FigCraft-Previews: figcraft.previews.v2`, only together
+The native handshake does not negotiate chunk transport. It optionally echoes `X-FigCraft-Previews: figcraft.previews.v3`, only together
 with the binary-assets extension. Existing protocol enum variants keep their wire indexes;
 `FetchPreview`, `FetchPreviews` and `Preview` are appended. Older clients/servers retain the original-image path.
 
@@ -20,7 +20,7 @@ The guest has at most eight preview requests in flight, independent of the two o
 It coalesces them into batches of at most eight over 5 ms and rate-limits preview messages to
 50/s (100-message burst) so a warm gallery does not trigger the host's 100/s message limiter.
 A request the host leaves unanswered for 30 seconds frees its slot and the image falls back to its
-original; a late reply to it is dropped. Replies must match an outstanding request; PNG signature,
+original; a late reply to it is dropped. At 512 outstanding or expired identities, further requests fall back to originals until replies free space. Replies must match an outstanding request; PNG signature,
 encoded size (8 MiB) and dimensions are validated, and the whole image must decode before it is
 cached, so a corrupt preview also falls back to the original. Client cache identities include the locally derived authenticated file scope. A
 64 MiB/2048-entry memory cache on each side holds disposable previews; a restart regenerates them.

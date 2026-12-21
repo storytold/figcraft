@@ -1509,6 +1509,137 @@ fn escape_in_the_scale_field_closes_it_and_changes_nothing() {
     assert_eq!(undo_steps(&u), steps);
 }
 
+/// A rectangle at `x` with a code shader running `source`, selected.
+fn code_shader_rect(s: &mut Session, x: f64, source: &str) -> NodeId {
+    let r = NodeId(s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 100, "height": 80})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [r]})).unwrap();
+    s.execute("effect.add", &json!({"type": "shader"})).unwrap();
+    s.execute("effect.set", &json!({"index": 0, "effect": {"type": "shader", "pattern": "code", "source": source}})).unwrap();
+    r
+}
+
+/// Layer `r`'s first effect, a shader.
+fn shader_of(u: &Ui, r: NodeId) -> figcraft_doc::Shader {
+    match &u.app.session.doc().unwrap().node(r).unwrap().effects[0].kind {
+        figcraft_doc::EffectKind::Shader(sh) => sh.clone(),
+        k => panic!("{k:?}"),
+    }
+}
+
+/// Click into effect 0's code field, type `text` over its code, run `before_tab`, then press Tab.
+fn retype_code(u: &mut Ui, text: &str, before_tab: impl FnOnce(&mut Ui)) {
+    let code = u.ctx.read_response(Id::unique(("fx_code", 0usize)).with("te")).expect("the code field").rect;
+    click(u, code.center());
+    key(u, Key::A, Modifiers::COMMAND);
+    u.frame(vec![Event::Text(text.into())]);
+    before_tab(u);
+    key(u, Key::Tab, Modifiers::NONE);
+}
+
+/// A code shader in the Design panel: broken code keeps its field and says why under it; new code
+/// redraws the layer in one undo step and brings a field for each parameter it reads, each edit of
+/// which redraws it in one step too.
+#[test]
+fn shader_code_and_its_parameters_are_edited_in_the_design_panel() {
+    let mut s = Session::new();
+    let r = code_shader_rect(&mut s, 0.0, "x +");
+    let error_shown = |u: &mut Ui| painted_texts(&u.frame_output(vec![]).shapes).iter().any(|(t, ..)| t.starts_with("Line 1: "));
+    let pixels = |u: &Ui| {
+        let ds = u.app.session.ds().unwrap();
+        let view = figcraft_render::View { origin: (0.0, 0.0), scale: 1.0, width: 100, height: 80 };
+        figcraft_render::render_view(&ds.doc, ds.page, &view, &Default::default()).unwrap().data().to_vec()
+    };
+    let mut u = Ui::new(s);
+    u.ctx.data_mut(|d| d.insert_temp(Id::unique(("fx_open", 0usize)), true));
+    u.frame(vec![]);
+    assert!(error_shown(&mut u), "why the code can't be drawn shows under it");
+    let (broken, steps) = (pixels(&u), undo_steps(&u));
+    retype_code(&mut u, "fract(k * x)", |_| {});
+    let sh = shader_of(&u, r);
+    assert_eq!((sh.source.as_str(), sh.params.len()), ("fract(k * x)", 1), "{sh:?}");
+    assert!(matches!(sh.code(), Some(Ok(_))));
+    assert_eq!(undo_steps(&u), steps + 1);
+    assert!(!error_shown(&mut u));
+    let drawn = pixels(&u);
+    assert_ne!(drawn, broken, "the new code redraws the layer");
+    // The parameter's own field.
+    let k = u.ctx.read_response(Id::unique(("fx_sp", 0usize, 0usize)).with("field")).expect("a field for `k`").rect;
+    click(&mut u, k.center());
+    u.frame(vec![Event::Text("3".into())]);
+    key(&mut u, Key::Enter, Modifiers::NONE);
+    assert_eq!(shader_of(&u, r).params[0].value, 3.0);
+    assert_eq!(undo_steps(&u), steps + 2);
+    assert_ne!(pixels(&u), drawn, "the parameter redraws the layer");
+    u.app.run("edit.undo", json!({}));
+    u.app.run("edit.undo", json!({}));
+    assert_eq!(shader_of(&u, r).source, "x +", "each edit undoes alone");
+}
+
+/// Code typed into one layer's shader and left unfinished when another layer is selected is
+/// dropped, not saved into the other layer's shader at the same place.
+#[test]
+fn unfinished_shader_code_stays_with_its_layer() {
+    let mut s = Session::new();
+    let a = code_shader_rect(&mut s, 0.0, "x");
+    let b = code_shader_rect(&mut s, 200.0, "x");
+    s.execute("select.set", &json!({"ids": [a]})).unwrap();
+    let mut u = Ui::new(s);
+    u.ctx.data_mut(|d| d.insert_temp(Id::unique(("fx_open", 0usize)), true));
+    u.frame(vec![]);
+    retype_code(&mut u, "y", |u| {
+        u.app.run("select.set", json!({"ids": [b]}));
+        u.frame(vec![]);
+    });
+    u.frame(vec![]);
+    assert_eq!((shader_of(&u, a).source, shader_of(&u, b).source), ("x".to_string(), "x".to_string()));
+}
+
+/// Removing or hiding an effect while its code field holds unfinished code: the click that takes
+/// the field's focus acts on the row first, and the code that follows neither lands in the effect
+/// that moves into its place, even one equal to it, nor brings the hidden one back.
+#[test]
+fn a_row_action_during_a_code_edit_keeps_what_it_did() {
+    let shadow = json!({"type": "dropShadow"});
+    let same_code = json!({"type": "shader", "pattern": "code", "source": "x"});
+    for (label, next) in [("Remove", &shadow), ("Remove", &same_code), ("Toggle", &shadow)] {
+        let mut s = Session::new();
+        let r = code_shader_rect(&mut s, 0.0, "x");
+        s.execute("effect.add", &json!({"type": "dropShadow"})).unwrap();
+        s.execute("effect.set", &json!({"index": 1, "effect": next})).unwrap();
+        let shadow = effects_of(s.doc().unwrap(), r)[1].clone();
+        let mut u = Ui::new(s);
+        u.ctx.enable_accesskit();
+        u.ctx.data_mut(|d| d.insert_temp(Id::unique(("fx_open", 0usize)), true));
+        u.frame(vec![]);
+        let code = u.ctx.read_response(Id::unique(("fx_code", 0usize)).with("te")).expect("the code field").rect;
+        // The row's button: the last one so named above the code field (the fill's is higher up).
+        let nodes = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
+        let at = nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Button && n.label() == Some(label))
+            .filter_map(|(_, n)| n.bounds())
+            .filter(|b| (b.y1 as f32) <= code.min.y)
+            .max_by(|a, b| a.y0.total_cmp(&b.y0))
+            .map(|b| pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+            .expect("the effect row's button");
+        retype_code(&mut u, "y", |u| click(u, at));
+        u.frame(vec![]);
+        let effects = effects_of(u.app.session.doc().unwrap(), r);
+        if label == "Remove" {
+            assert_eq!(effects, [shadow], "the effect that moved up is left as it was: {next}");
+        } else {
+            assert!(!effects[0].visible, "the effect stays hidden");
+            assert_eq!(shader_of(&u, r).source, "y", "and gets the code typed into it");
+            assert_eq!(effects[1], shadow);
+        }
+    }
+}
+
+/// Layer `r`'s effects.
+fn effects_of(doc: &figcraft_doc::Document, r: NodeId) -> Vec<figcraft_doc::Effect> {
+    doc.node(r).unwrap().effects.to_vec()
+}
+
 /// The texts painted in the last frame: what they say, whether they end in an ellipsis, and where
 /// they show (within their clip).
 fn painted_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, bool, egui::Rect)> {

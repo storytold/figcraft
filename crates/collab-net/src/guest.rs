@@ -128,7 +128,8 @@ impl Guest {
             // which stopping takes away again.
             let shared = job.share.then(|| {
                 let owner = published.owner.as_deref().unwrap_or_default();
-                let made = manage::share(&job.server, job.key.as_deref(), &published.file, owner, &[], true, &cfg.limits, cfg.connect_timeout);
+                let made =
+                    manage::share(&job.server, job.key.as_deref(), &published.file, owner, &[], true, job.expires, &cfg.limits, cfg.connect_timeout);
                 made.and_then(|s| s.ok_or_else(|| "the server didn't make the links".to_string()))
             });
             if let Some(h) = hosting {
@@ -217,11 +218,15 @@ pub(crate) fn upload_file(
     limits: &NetLimits,
     timeout: Duration,
 ) -> Result<(Invite, Published, Option<HostInfo>), String> {
-    let publish = vec![requests::upload(name, doc)?];
+    // With the key, the upload is built once the server's ready answer is known (token
+    // properties ride along exactly when it proved it reads them); without one (open hosting)
+    // there is no such answer, so the upload strips them.
     let (replies, hosting) = match key {
-        Some(key) => (manage::request(server, key, publish, limits, timeout)?, None),
+        Some(key) => (manage::request_capable(server, key, |reads| Ok(vec![requests::upload(name, doc, reads)?]), limits, timeout)?.0, None),
         None => {
-            let (info, replies) = manage::hosting(server, "", "", publish, limits, timeout)?;
+            // Open hosting: the upload is built once the hosting answer is known (token
+            // properties ride along exactly when the server proved it reads them).
+            let (info, replies, _) = manage::hosting_capable(server, "", "", |cap| Ok(vec![requests::upload(name, doc, cap)?]), limits, timeout)?;
             (replies, Some(info))
         }
     };
@@ -527,7 +532,15 @@ fn send_previews(
     let mut batch = Vec::new();
     for _ in 0..slots {
         let Some(request) = queue.pop_front() else { break };
-        previews.lock().unwrap_or_else(std::sync::PoisonError::into_inner).waiting.insert(request.clone(), Instant::now());
+        // Reserve space for every possible late answer. Never discard an outstanding
+        // identity: a slow host can still reply after many other requests time out.
+        let mut slots = previews.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slots.late.len() + slots.waiting.len() >= 512 || slots.late.contains(&request) {
+            drop(slots);
+            figcraft_assets::preview::failed(&request);
+            continue;
+        }
+        slots.waiting.insert(request.clone(), Instant::now());
         batch.push(request);
     }
     if !batch.is_empty() && !send(writer, &ClientMsg::FetchPreviews(batch), originals) {
@@ -606,9 +619,6 @@ impl PreviewSlots {
         let expired: Vec<_> = self.waiting.iter().filter(|(_, sent)| now >= **sent + PREVIEW_TIMEOUT).map(|(r, _)| r.clone()).collect();
         for request in &expired {
             self.waiting.remove(request);
-            if self.late.len() >= 64 {
-                self.late.pop_first();
-            }
             self.late.insert(request.clone());
         }
         expired
@@ -875,6 +885,21 @@ fn read_loop(mut ws: WebSocket<Duplex>, ctx: &ReaderCtx) {
 #[cfg(test)]
 mod asset_request_tests {
     use super::*;
+
+    #[test]
+    fn very_late_preview_answers_remain_recognizable() {
+        let mut slots = PreviewSlots::default();
+        let now = Instant::now();
+        let request = |i: u32| figcraft_assets::preview::Request { asset: figcraft_assets::AssetRef::of(&i.to_le_bytes()), side: 128 };
+        for i in 0..80 {
+            slots.waiting.insert(request(i), now);
+            slots.expire(now + PREVIEW_TIMEOUT);
+        }
+        for i in 0..80 {
+            assert_eq!(slots.answer(&request(i)), Some(false));
+        }
+        assert_eq!(slots.answer(&request(100)), None);
+    }
 
     #[test]
     fn late_asset_requests_fail_promptly_after_an_epoch_change_and_during_reconnect() {

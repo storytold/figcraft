@@ -26,7 +26,11 @@
 //! - background blur and glass: the renderer draws them from a render of everything under the node
 //!   on the page (its ancestors' fills included), placed under the node's content;
 //! - layer blur, noise and texture: the whole node is rendered by `figcraft_render` and placed as
-//!   one image.
+//!   one image;
+//! - plus darker (a layer's, a paint's or a shadow's blend; PDF has no such mode): the renderer
+//!   draws the layer over what lies under it within its bounds, and an image of what that changes
+//!   goes over the PDF's own drawing there, so it matches the PNG export (patterns whose source
+//!   has it are drawn by the renderer). Other blend modes stay PDF blend modes.
 //!
 //! Pages are sized in points, one point per pixel of the document. For print ([`PdfOptions::print`],
 //! see [`print`]): a bleed around each page, crop and bleed marks, MediaBox / BleedBox / TrimBox,
@@ -34,6 +38,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 mod draw;
+mod plus_darker;
 pub mod print;
 mod raster;
 mod text;
@@ -78,6 +83,9 @@ pub enum PdfError {
     Write(String),
     #[error("image resource: {0}")]
     Asset(String),
+    /// The file's repeats would make too many layers to write.
+    #[error("{0}")]
+    Repeats(String),
 }
 
 impl From<craft_pdf::write::WriteError> for PdfError {
@@ -103,6 +111,9 @@ pub fn export_nodes_pdf(doc: &Document, ids: &[NodeId]) -> Result<Vec<u8>, PdfEr
 /// One page per group of ids. For print, a page of one frame is trimmed to the frame's box (its
 /// shadows and outside strokes go into the bleed).
 pub fn export_groups(doc: &Document, groups: &[Vec<NodeId>], opts: &PdfOptions) -> Result<Vec<u8>, PdfError> {
+    // Repeats are written as the layers Apply repeat makes, so every copy draws as on the canvas.
+    let applied = doc.with_repeats_applied(&groups.concat()).map_err(|e| PdfError::Repeats(e.to_string()))?;
+    let doc = &*applied;
     // All pages are checked before bounds, raster fallbacks or PDF writing start.
     let ids: Vec<_> = groups.iter().flatten().copied().collect();
     for group in groups {
@@ -247,6 +258,10 @@ mod group_effects_tests;
 #[cfg(test)]
 mod pattern_depth_tests;
 #[cfg(test)]
+mod plus_darker_tests;
+#[cfg(test)]
 mod print_tests;
+#[cfg(test)]
+mod repeat_tests;
 #[cfg(test)]
 mod tests;

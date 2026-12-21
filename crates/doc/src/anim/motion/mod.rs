@@ -8,13 +8,15 @@
 //!
 //! Times are milliseconds. Keyframes sit on whole milliseconds; the playhead may be fractional.
 
+mod audio;
 mod clip;
 mod easing;
 pub mod eval;
 mod track;
 mod value;
 
-pub use clip::{Clip, ClipDirection, ClipKind, ClipMode, ClipRepeat};
+pub use audio::{AudioTrack, PageAudio, audio_of, audio_of_mut, next_audio_id, no_audio, read_audio};
+pub use clip::{Clip, ClipDirection, ClipKind, ClipMode, ClipRepeat, ClipStyle};
 pub use easing::{
     DEFAULT_ELASTICITY, ELASTICITY_RANGE, Ease, EaseFamily, SPRING_SETTLE_EPS, SPRING_SETTLE_K, SpringAlgorithm, cubic_bezier,
     spring_angular_frequency, spring_at, spring_damping_ratio, spring_overshoot, spring_settle_secs, spring_step, spring_stiffness_damping,
@@ -241,6 +243,17 @@ mod tests {
         let m: crate::anim::motion::NodeMotion = serde_json::from_str(old).unwrap();
         assert_eq!(m.tracks.iter().map(|t| t.property).collect::<Vec<_>>(), [AnimProperty::FillColor, AnimProperty::Opacity]);
         assert_eq!(m.track(AnimProperty::Opacity).unwrap().keys.len(), 2);
+    }
+
+    #[test]
+    fn a_pages_audio_survives_a_save_and_load() {
+        let (mut d, page, _) = animated();
+        let track = super::AudioTrack { start_ms: 250, volume: 0.5, ..super::AudioTrack::new(0, "Tune.wav", "ab12", 1500) };
+        super::audio_of_mut(d.node_mut(page).unwrap()).unwrap().push(track.clone());
+        let json = serde_json::to_string(&d).unwrap();
+        let back: Document = serde_json::from_str(&json).unwrap();
+        assert_eq!(super::audio_of(back.node(page).unwrap()), [track]);
+        assert!(crate::used_images(&back).contains("ab12"), "the file is kept while the track uses it");
     }
 
     #[test]

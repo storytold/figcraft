@@ -9,6 +9,7 @@
 //!   children and strokes).
 //! - Background blur and glass are drawn by the renderer from a render of what lies under the
 //!   node on the page, and placed under its content.
+//! - Plus darker: the layer and what lies under it, see [`crate::plus_darker`].
 
 use figcraft_color::BlendMode;
 use figcraft_doc::{EffectKind, NodeId};
@@ -36,7 +37,7 @@ pub(crate) struct Shadows {
 }
 
 impl Raster {
-    fn new(p: &Pixmap, rect: Rect, ink: Ink) -> Raster {
+    pub(crate) fn new(p: &Pixmap, rect: Rect, ink: Ink) -> Raster {
         Raster { image: ink.bitmap(figcraft_render::to_rgba8(p), p.width(), p.height()), rect, px: (p.width(), p.height()) }
     }
 }
@@ -44,7 +45,7 @@ impl Raster {
 impl Exporter<'_> {
     /// A view of page area `b` (clipped to the page) at the raster scale, at most
     /// [`MAX_RASTER_SIDE`] pixels a side.
-    fn raster_view(&self, b: Rect) -> Option<View> {
+    pub(crate) fn raster_view(&self, b: Rect) -> Option<View> {
         let b = b.intersect(self.page_rect);
         if !(b.width() > 0.0 && b.height() > 0.0 && crate::rect_finite(b)) {
             return None;
@@ -58,7 +59,7 @@ impl Exporter<'_> {
         Some(View { origin: (b.x0, b.y0), scale: k, width: w as u32, height: h as u32 })
     }
 
-    fn view_rect(v: &View) -> Rect {
+    pub(crate) fn view_rect(v: &View) -> Rect {
         let k = v.scale.max(1e-9);
         Rect::new(v.origin.0, v.origin.1, v.origin.0 + f64::from(v.width) / k, v.origin.1 + f64::from(v.height) / k)
     }

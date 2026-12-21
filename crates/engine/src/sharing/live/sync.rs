@@ -1,9 +1,12 @@
+use figcraft_doc::NodeId;
+
 use super::host::hosting_json;
 use super::types::{NO_SESSION, SessionId, Share, SharedLink, Status};
 use super::{
     Access, Arc, Client, EditingText, EngineError, EngineRecompute, FollowedView, Live, Result, ServerMsg, Session, Value, ViewState, bad, busy,
     close, code, editing_of, json,
 };
+use crate::session::undo::{PagePick, pick_for_page};
 
 impl Session {
     /// Your client id in document `uid`'s live session (`None`: it isn't in one). Refused for
@@ -89,16 +92,76 @@ impl Session {
     }
 
     /// Undo (`back`) or redo the user's own last step on the active document, in its session:
-    /// what it wrote goes back where nobody else wrote since. Returns whether there was a step to
-    /// take back.
-    pub(crate) fn live_travel(&mut self, back: bool) -> bool {
+    /// what it wrote goes back where nobody else wrote since. With `page_only` the step is the
+    /// newest one that belongs to the page shown, taken back on its own when your steps on other
+    /// pages came after it (#3421). Returns whether there was a step to take back.
+    pub(crate) fn live_travel_page(&mut self, back: bool, page_only: bool) -> bool {
+        if !page_only {
+            return self.live_travel_at(back, None);
+        }
+        // A step that no longer changes anything leaves the history: look again.
+        loop {
+            let Some(PagePick::Step(i)) = self.live_pick(back) else { return false };
+            let Some(uid) = self.tab() else { return false };
+            let len = self.live.doc_mut(uid).and_then(|l| l.client.as_ref()).map(|c| c.history_len());
+            if self.live_travel_at(back, Some(i)) {
+                return true;
+            }
+            let now = self.live.doc_mut(uid).and_then(|l| l.client.as_ref()).map(|c| c.history_len());
+            if now == len {
+                return false;
+            }
+        }
+    }
+
+    /// Your last edit of document `uid` in its live session, when it became an undo step, was
+    /// made with `page` shown; the document's page now is the one shown right after it. The
+    /// first of them left is the step's page once the pages it changed are gone (#3421).
+    pub(crate) fn live_note_step_page(&mut self, uid: u64, page: NodeId) {
+        let landed = self.docs.iter().find(|d| d.uid == uid).map_or(page, |d| d.page);
+        if let Some(client) = self.live.doc_mut(uid).and_then(|l| l.client.as_mut()) {
+            client.note_step_pages(page, landed);
+        }
+    }
+
+    /// Which of your undo (`back`) or redo steps in the live session of the file shown undo or
+    /// redo of the page shown takes (`None`: no live session).
+    pub(crate) fn live_pick(&self, back: bool) -> Option<PagePick> {
+        let ds = self.ds().ok()?;
+        let client = self.live().client()?;
+        let pages = client.history_pages(!back, &ds.doc);
+        let fallback = client.history_fallback_pages(!back);
+        let doc = &ds.doc;
+        let open = |p: &NodeId| doc.pages.contains(p) && !doc.is_divider(*p);
+        // As for a file of your own (`Footprint::owners`): the pages it changed layers on, else
+        // (a deleted page) the page it was made on, else the one shown right after it, else
+        // every page.
+        let owners = |i: usize| {
+            let on: Vec<NodeId> = pages[i].iter().copied().filter(open).collect();
+            if !on.is_empty() {
+                return Some(on);
+            }
+            fallback.get(i)?.iter().copied().find(open).map(|p| vec![p])
+        };
+        Some(pick_for_page(pages.len(), ds.page, owners, |i, j| client.history_independent(!back, i, j)))
+    }
+
+    /// Undo (`back`) or redo your step `at` (oldest first; `None`: the last) in the live session
+    /// of the file shown.
+    fn live_travel_at(&mut self, back: bool, at: Option<usize>) -> bool {
         let Some(uid) = self.tab() else { return false };
         // Edits not synced yet go first.
         self.live_edit(uid, None);
         let Some(live) = self.live.doc_mut(uid) else { return false };
         let Some(client) = live.client.as_mut() else { return false };
         let (undo, redo) = client.history_len();
-        let msgs = match if back { client.undo(&EngineRecompute) } else { client.redo(&EngineRecompute) } {
+        let msgs = match (back, at) {
+            (true, None) => client.undo(&EngineRecompute),
+            (false, None) => client.redo(&EngineRecompute),
+            (true, Some(i)) => client.undo_at(i, &EngineRecompute),
+            (false, Some(i)) => client.redo_at(i, &EngineRecompute),
+        };
+        let msgs = match msgs {
             Ok(m) => m,
             Err(e) => {
                 log::warn!("live session: {} failed: {e}", if back { "undo" } else { "redo" });
@@ -255,7 +318,8 @@ impl Session {
     }
 
     /// Show the peer followed in session `id`: their viewport (and their page, in the session's
-    /// document) on the session's tab.
+    /// document) on the session's tab. A view already showing that viewport at the canvas's
+    /// current size stays as it is (panels kept the page in place around it).
     pub(super) fn live_follow_apply(&mut self, id: SessionId) {
         let Some(live) = self.live.sessions.get_mut(&id) else { return };
         let Some(peer) = live.follow else { return };
@@ -263,9 +327,13 @@ impl Session {
             live.unfollow();
             return;
         }
-        let Some((page, x, y, w, h)) = live.presence.get(&peer).and_then(|p| p.viewport) else { return };
+        let Some(viewport @ (page, x, y, w, h)) = live.presence.get(&peer).and_then(|p| p.viewport) else { return };
         let Some(ds) = self.docs.iter_mut().find(|d| Some(d.uid) == live.tab) else { return };
-        if live.syncing() && page != ds.page && ds.doc.pages.contains(&page) {
+        let to_page = live.syncing() && page != ds.page && ds.doc.pages.contains(&page);
+        if !to_page && live.followed.is_some_and(|f| f.from == viewport && close(ds.view.vw, f.vw) && close(ds.view.vh, f.vh)) {
+            return;
+        }
+        if to_page {
             ds.page = page;
             ds.selection.clear();
             ds.text_edit = None;
@@ -282,7 +350,8 @@ impl Session {
         ds.revision += 1;
         // The canvas keeps the followed view when it first gets its size (no page or `&node=` fit).
         ds.fit_when_sized = false;
-        live.followed = Some(FollowedView { page: ds.page, cx: ds.view.cx, cy: ds.view.cy, zoom: ds.view.zoom, vw: ds.view.vw, vh: ds.view.vh });
+        live.followed =
+            Some(FollowedView { from: viewport, page: ds.page, cx: ds.view.cx, cy: ds.view.cy, zoom: ds.view.zoom, vw: ds.view.vw, vh: ds.view.vh });
     }
 
     /// Session `id`'s file is kept by a server that never expires it, and the server confirmed all
@@ -389,6 +458,22 @@ impl Session {
         }
     }
 
+    /// The canvas moved file `uid`'s view centre by (`dx`, `dy`) page units to keep the page in
+    /// place as panels opened or closed around it: not a move of the user's, so a follow of a
+    /// person or an agent in that file goes on (the view it last applied moves along). The canvas's
+    /// new size is no window resize either: the person's view isn't fitted again until it moves.
+    pub fn view_kept_in_place(&mut self, uid: u64, dx: f64, dy: f64) {
+        let size = self.docs.iter().find(|d| d.uid == uid).map(|d| (d.view.vw, d.view.vh));
+        for live in self.live.sessions.values_mut().filter(|l| l.tab == Some(uid)) {
+            if let (Some(f), Some((vw, vh))) = (live.followed.as_mut(), size) {
+                f.cx += dx;
+                f.cy += dy;
+                (f.vw, f.vh) = (vw, vh);
+            }
+        }
+        self.agent_follow_shift(uid, dx, dy);
+    }
+
     /// Stop following in the active document's session (Escape, `collab.follow {}`). False when
     /// you weren't following anyone.
     pub fn live_unfollow(&mut self) -> bool {
@@ -402,6 +487,7 @@ impl Session {
         };
         live.follow = Some(peer);
         live.followed = None;
+        live.follow_kept = false;
         let id = live.id;
         // One view follows one at a time: following a person stops following an AI agent.
         self.agent_unfollow();
@@ -438,7 +524,8 @@ impl Session {
                 let presence = l.presence.get(&p.client_id);
                 let typing = presence.and_then(|pr| pr.editing_text.as_deref()).map(editing);
                 let chat = l.chats.get(&p.client_id);
-                json!({"id": p.client_id, "name": p.name, "color": p.color, "editing": typing, "chat": chat, "presence": presence})
+                let hand = super::high_five::hand_json(&l.hands, p.client_id);
+                json!({"id": p.client_id, "name": p.name, "color": p.color, "editing": typing, "chat": chat, "highFive": hand, "presence": presence})
             })
             .collect();
         let mine = synced.and_then(|d| d.text_edit.as_ref()).map(|t| editing(&editing_of(t)));
@@ -496,12 +583,15 @@ impl Session {
                     "editLink": edit.map(|l| l.link.as_str()),
                     "viewLink": view.map(|l| l.link.as_str()),
                     "commentLink": comment.map(|l| l.link.as_str()),
+                    "expires": sh.links.as_ref().and_then(|s| s.expires),
                 })
             }),
             "hosting": l.hosting.as_ref().map(hosting_json),
             "follow": l.follow,
             "signals": l.signals,
             "chat": l.chat,
+            "highFives": l.high_fives,
+            "highFive": info.map_or(Value::Null, |i| super::high_five::hand_json(&l.hands, i.me)),
             "spotlight": l.spotlight,
             "spotlighting": l.spotlighting,
             "syncing": l.syncing(),

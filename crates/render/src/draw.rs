@@ -5,7 +5,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use figcraft_color::{BlendMode, Paint, PaintKind};
-use figcraft_doc::{Document, EffectKind, Node, NodeId, NodeKind, StrokeAlign, StrokeJoin};
+use figcraft_doc::{Document, Effect, EffectKind, GrainAnchor, Node, NodeId, NodeKind, StrokeAlign, StrokeJoin};
 use figcraft_geom::{Affine, BezPath, Rect, Shape};
 use figcraft_pathops::PathOpsError;
 use tiny_skia::{FillRule, FilterQuality, IntRect, Mask, MaskType, Pixmap, PixmapPaint, Transform};
@@ -39,6 +39,8 @@ pub struct Ctx<'a, 'd> {
     pub under: Option<&'a Under<'a>>,
     /// Seconds into animated GIFs (0: their first frame; only the presenter plays them).
     pub time: f64,
+    /// What code shaders read ([`crate::Live`]).
+    pub live: crate::Live,
     /// Paint bounds already worked out in this render.
     pub bounds: &'a Bounds<'d>,
     /// Drawing only what a pass-through layer casts its shadows from, before it draws again onto
@@ -126,8 +128,10 @@ impl Hasher for IdHash {
     }
 }
 
-/// A layer, and the scale its text is greeked at (none: drawn in full).
-type BoundsKey = (NodeId, Option<u64>);
+/// A layer, the scale its text is greeked at (none: drawn in full), and the linear part of its
+/// page map when that stretches unevenly (then its effects reach differently as it turns, and a
+/// repeat draws it turned under several maps).
+type BoundsKey = (NodeId, Option<u64>, Option<[u64; 4]>);
 
 /// Deepest nesting the paint bounds walk follows.
 const MAX_BOUNDS_DEPTH: usize = 64;
@@ -231,7 +235,7 @@ fn paint_each(
     let stretch = crate::paint::max_stretch(a, b, c, d);
     for p in paints {
         let k = if matches!(p.kind, PaintKind::Image(_)) { stretch } else { scale };
-        let Some(prep) = prepare_at(p, w, h, k, ctx.doc, ctx.time, ctx.preview) else { continue };
+        let Some(prep) = prepare_at(p, w, h, k, ctx.doc, (ctx.time, ctx.live.time), ctx.preview) else { continue };
         let prep = if ctx.magnified_image_pixels && matches!(p.kind, PaintKind::Image(_)) { pixels_when_magnified(prep, scale) } else { prep };
         let prep = if matches!(p.kind, PaintKind::Image(_)) { averaged_when_shrunk(prep, path, xf, (pix.width(), pix.height())) } else { prep };
         let paint = tiny_skia::Paint { shader: prep.shader(), anti_alias: true, blend_mode: ts_blend(p.blend), ..Default::default() };
@@ -283,7 +287,10 @@ fn side_strokes(n: &Node) -> Option<Arc<BezPath>> {
         return None;
     }
     let c = &n.corners;
-    Some(Arc::new(if c.uniform() == Some(0.0) {
+    // A dynamic stroke wobbles each side's band along the shape's own path.
+    Some(Arc::new(if props.dynamic.is_some() {
+        cut_side_strokes(n, &figcraft_doc::geometry::shape_path(n)?, sides)
+    } else if c.uniform() == Some(0.0) {
         figcraft_pathops::rect_side_strokes(n.width, n.height, sides, props.align)
     } else if c.style.is_round() {
         figcraft_pathops::rounded_side_strokes(n.width, n.height, c.radii, c.smoothing, sides, props.align)
@@ -292,10 +299,10 @@ fn side_strokes(n: &Node) -> Option<Arc<BezPath>> {
     }))
 }
 
-/// A plain stroke: no dashes, width profile or brush.
+/// A plain stroke: no dashes, width profile, brush or wobble.
 fn plain_stroke(n: &Node) -> bool {
     let props = &n.stroke;
-    props.dashes.is_empty() && props.profile().is_none() && props.brush.is_none()
+    props.dashes.is_empty() && props.profile().is_none() && props.brush.is_none() && props.dynamic.is_none()
 }
 
 /// Whether a closed node's inside/outside stroke is an even-odd ring of two outlines ([`ring`]).
@@ -355,7 +362,10 @@ pub(crate) fn ring(n: &Node, inset: f64) -> Option<BezPath> {
 fn cut_side_strokes(n: &Node, path: &BezPath, sides: [f64; 4]) -> BezPath {
     let band = |weight| figcraft_pathops::stroke_outline(path, &figcraft_doc::StrokeProps { weight, sides: None, ..n.stroke.clone() }, true);
     if sides.iter().all(|w| *w == sides[0]) {
-        return band(sides[0]);
+        // Side strokes fill even-odd: a centred band (non-zero, where a wobble or brush overlaps
+        // itself) is simplified first, as the cut sides below are by their boolean.
+        let b = band(sides[0]);
+        return if n.stroke.align == StrokeAlign::Center { figcraft_pathops::simplify(&b).unwrap_or(b) } else { b };
     }
     let (w, h) = (n.width, n.height);
     let mid = w.min(h) / 2.0;
@@ -378,6 +388,27 @@ fn cut_side_strokes(n: &Node, path: &BezPath, sides: [f64; 4]) -> BezPath {
         }
     }
     out
+}
+
+/// A text layout's glyph outlines grouped by style, in style order: each style's glyphs, then its
+/// decorations, in the layout's own space (as the canvas and PDF group them).
+pub fn text_style_paths(layout: &figcraft_text::TextLayout) -> std::collections::BTreeMap<usize, BezPath> {
+    let mut by_style: std::collections::BTreeMap<usize, BezPath> = std::collections::BTreeMap::new();
+    for g in &layout.glyphs {
+        by_style.entry(g.style).or_default().extend(g.path().elements().iter().copied());
+    }
+    for d in &layout.decorations {
+        by_style.entry(d.style).or_default().extend(d.path().elements().iter().copied());
+    }
+    by_style
+}
+
+/// The areas text layer `n`'s strokes paint, a style at a time in its layout's own space, with how
+/// far down the layer that space sits. Stroked there and moved after, a wobble or brush seeded
+/// along the glyphs draws as the canvas draws it.
+pub fn text_stroke_areas(n: &Node) -> Option<(Vec<Arc<BezPath>>, f64)> {
+    let (layout, dy) = figcraft_text::layout_node(n)?;
+    Some((text_style_paths(&layout).values().map(|g| stroke_area(n, g, true)).collect(), dy))
 }
 
 /// The stroke area of a node in local coordinates.
@@ -489,7 +520,10 @@ fn cached_stroke_outline(n: &Node, path: &BezPath, closed: bool) -> Arc<BezPath>
         (p.t.to_bits(), p.scale.to_bits(), p.bias.to_bits()).hash(&mut h);
     }
     if let Some(b) = &props.brush {
-        (&b.preset, b.spacing.to_bits(), b.size_jitter.to_bits(), b.rotation_jitter.to_bits(), b.scatter.to_bits(), b.seed).hash(&mut h);
+        (&b.preset, b.spacing.to_bits(), b.size_jitter.to_bits(), b.rotation_jitter.to_bits(), b.scatter.to_bits(), b.seed, b.reversed).hash(&mut h);
+    }
+    if let Some(d) = &props.dynamic {
+        ("dynamic", d.frequency.to_bits(), d.wiggle.to_bits(), d.smoothing.to_bits()).hash(&mut h);
     }
     let key = h.finish();
     if let Some(p) = locked(stroke_cache()).get(key) {
@@ -627,15 +661,21 @@ fn subtree_outline_at(doc: &Document, n: &Node, depth: usize, stroke_only: bool)
                     out.extend(piece((*operand_stroke(n, &p, true)).clone(), FillRule::Winding)?.elements().iter().copied());
                 }
             }
-            for c in n.children.iter().filter_map(|c| doc.node(*c)) {
-                if !c.visible {
-                    continue;
+            let mut done = Ok(());
+            // Each copy of a repeated group's children, as drawn.
+            figcraft_doc::each_repeat(doc, n, |t| {
+                if done.is_err() {
+                    return;
                 }
-                if let Some((mut p, rule)) = subtree_outline_at(doc, c, depth + 1, stroke_only)? {
-                    p.apply_affine(c.transform);
-                    out.extend(piece(p, rule)?.elements().iter().copied());
-                }
-            }
+                done = n.children.iter().filter_map(|c| doc.node(*c)).filter(|c| c.visible).try_for_each(|c| {
+                    if let Some((mut p, rule)) = subtree_outline_at(doc, c, depth + 1, stroke_only)? {
+                        p.apply_affine(t * c.transform);
+                        out.extend(piece(p, rule)?.elements().iter().copied());
+                    }
+                    Ok(())
+                });
+            });
+            done?;
             Some((out, FillRule::Winding))
         }
         _ if stroke_only && !n.fills.iter().any(|p| p.visible) && n.has_visible_stroke() => {
@@ -666,6 +706,15 @@ pub(crate) fn local_paint_bounds(doc: &Document, n: &Node, to_page: Affine, dept
     bounds_within(doc, n, to_page, depth, greek_scale, None).0
 }
 
+/// Whether `m` scales evenly in every direction (turning, mirroring and moving aside), so a reach
+/// on the page is as far in the layer whichever way the layer turns.
+fn keeps_shape(m: Affine) -> bool {
+    let [a, b, c, d, _, _] = m.as_coeffs();
+    let (x, y) = (a * a + b * b, c * c + d * d);
+    let tol = 1e-9 * (x + y);
+    (x - y).abs() <= tol && (a * c + b * d).abs() <= tol
+}
+
 /// How far `reach` page units go in a layer's local units along x and y, under `to_page` (its
 /// local → page map): effects are drawn at their size in page units however the layer is scaled,
 /// so they reach further in a layer scaled down. A page square of half-size `reach` comes back as
@@ -691,7 +740,9 @@ const MAX_LOCAL_REACH: f64 = 1e150;
 /// [`local_paint_bounds`], kept in and read from `memo` when there is one. Also returns how many
 /// levels the walk went down, or `None` when the nesting cap cut it short: such bounds depend on
 /// the depth they were asked at and aren't kept, and kept bounds are read only where their levels
-/// still fit under the cap. They are kept by node: one render meets a node under one `to_page`.
+/// still fit under the cap. They are kept by node, and by the linear part of `to_page` where that
+/// stretches unevenly: a repeat can draw a node turned under several such maps (an even one
+/// reaches as far in the layer whichever way it turns).
 pub(crate) fn bounds_within<'a>(
     doc: &'a Document,
     n: &Node,
@@ -702,7 +753,11 @@ pub(crate) fn bounds_within<'a>(
 ) -> (Rect, Option<usize>) {
     // A layer without children is quicker to work out again than to look up.
     let memo = memo.filter(|_| !n.children.is_empty());
-    let key = (n.id, greek_scale.map(f64::to_bits));
+    let linear = (!keeps_shape(to_page)).then(|| {
+        let [a, b, c, d, _, _] = to_page.as_coeffs();
+        [a, b, c, d].map(f64::to_bits)
+    });
+    let key = (n.id, greek_scale.map(f64::to_bits), linear);
     if let Some((r, levels)) = memo.and_then(|m| m.paint.borrow().get(&key).copied())
         && depth + levels <= MAX_BOUNDS_DEPTH
     {
@@ -722,14 +777,30 @@ pub(crate) fn bounds_within<'a>(
         if depth < MAX_BOUNDS_DEPTH {
             let mut below = Some(0);
             let mut kids: Option<Rect> = None;
+            // Effects reach as far on the page whichever way a copy turns, unless the page map
+            // stretches unevenly: then each turned copy is measured where it is drawn (and not
+            // kept, as it is a map of its own).
+            let turned = doc.shown_repeat(n).is_some_and(|r| r.kind == figcraft_doc::RepeatKind::Radial) && !keeps_shape(to_page);
             for c in n.children.iter().filter_map(|c| memo.map_or_else(|| doc.node(*c), |m| m.node(doc, *c))) {
                 if !c.visible {
                     continue;
                 }
+                if turned {
+                    figcraft_doc::each_repeat(doc, n, |t| {
+                        let (cb, c_levels) = bounds_within(doc, c, to_page * t * c.transform, depth + 1, greek_scale, None);
+                        below = below.zip(c_levels).map(|(b, l)| b.max(l));
+                        let cb = figcraft_geom::transform_rect_bbox(t * c.transform, cb);
+                        kids = Some(kids.map_or(cb, |k| k.union(cb)));
+                    });
+                    continue;
+                }
                 let (cb, c_levels) = bounds_within(doc, c, to_page * c.transform, depth + 1, greek_scale, memo);
                 below = below.zip(c_levels).map(|(b, l)| b.max(l));
-                let cb = figcraft_geom::transform_rect_bbox(c.transform, cb);
-                kids = Some(kids.map_or(cb, |k| k.union(cb)));
+                // Where each copy of a repeated group draws the child.
+                figcraft_doc::each_repeat(doc, n, |t| {
+                    let cb = figcraft_geom::transform_rect_bbox(t * c.transform, cb);
+                    kids = Some(kids.map_or(cb, |k| k.union(cb)));
+                });
             }
             // This layer's effects apply to what its children paint, past its box included.
             if let Some(k) = kids {
@@ -831,7 +902,7 @@ fn shadows_only(n: &Node) -> bool {
         && !n.isolates_children()
         && n.effects
             .iter()
-            .filter(|e| e.visible)
+            .filter(|e| e.shows())
             .all(|e| matches!(&e.kind, EffectKind::DropShadow(s) if s.blend == BlendMode::Normal || s.color.a <= 0.0))
 }
 
@@ -857,7 +928,7 @@ pub(crate) fn outline_cast(doc: &Document, n: &Node, lod: bool) -> Option<Vec<sh
 fn needs_layer(n: &Node) -> bool {
     n.opacity < 0.999
         || !matches!(n.blend, BlendMode::Normal | BlendMode::PassThrough)
-        || n.effects.iter().any(|e| e.visible)
+        || n.effects.iter().any(Effect::shows)
         || n.isolates_children()
 }
 
@@ -1132,7 +1203,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         let layer_fx = n
             .effects
             .iter()
-            .any(|e| e.visible && matches!(e.kind, EffectKind::LayerBlur(_) | EffectKind::Noise(_) | EffectKind::Texture(_) | EffectKind::Shader(_)));
+            .any(|e| e.shows() && matches!(e.kind, EffectKind::LayerBlur(_) | EffectKind::Noise(_) | EffectKind::Texture(_) | EffectKind::Shader(_)));
         let content = (casts && layer_fx).then(|| {
             let mut c = layer.clone();
             layer_effects(ctx, &mut c, n, id, lxf);
@@ -1191,7 +1262,7 @@ fn blends_through(doc: &Document, n: &Node, backdrop: bool) -> bool {
     if n.blend != BlendMode::PassThrough || n.opacity < 0.999 || backdrop {
         return false;
     }
-    if !n.effects.iter().filter(|e| e.visible).all(|e| matches!(e.kind, EffectKind::DropShadow(_) | EffectKind::InnerShadow(_))) {
+    if !n.effects.iter().filter(|e| e.shows()).all(|e| matches!(e.kind, EffectKind::DropShadow(_) | EffectKind::InnerShadow(_))) {
         return false;
     }
     if shadow::inner_from_pixels(doc, n) && n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::InnerShadow(_))) {
@@ -1211,7 +1282,7 @@ fn blends_through(doc: &Document, n: &Node, backdrop: bool) -> bool {
 /// Whether one of `n`'s own paints (fills, strokes, region and text fills) has a blend mode of its own.
 fn paints_blend(n: &Node) -> bool {
     let own = |p: &Paint| p.visible && !matches!(p.blend, BlendMode::Normal | BlendMode::PassThrough);
-    n.fills.iter().any(own) || n.strokes.iter().any(own) || crate::retained::own_paints(n).any(own)
+    n.paints().any(own)
 }
 
 /// Node `n`'s backdrop effects through its backdrop outline `sh`, for its `size` layer at `at` on
@@ -1229,9 +1300,19 @@ fn layer_effects(ctx: &Ctx, layer: &mut Pixmap, n: &Node, id: NodeId, lxf: Affin
     for e in n.effects.iter().filter(|e| e.visible) {
         match &e.kind {
             EffectKind::LayerBlur(b) => blur::apply(layer, b, (n.width, n.height), lxf, ctx.scale),
-            EffectKind::Noise(nz) => grain::noise(layer, nz, lxf, id.0 as u32),
-            EffectKind::Texture(t) => grain::texture(layer, t, lxf, ctx.scale, id.0 as u32),
-            EffectKind::Shader(s) => crate::shader::shader(layer, s, lxf, (n.width, n.height)),
+            EffectKind::Noise(nz) => {
+                let (seed, at) = GrainAnchor::resolve(nz.anchor, id);
+                grain::noise(layer, nz, lxf * at, seed);
+            }
+            EffectKind::Texture(t) => {
+                let (seed, at) = GrainAnchor::resolve(t.anchor, id);
+                grain::texture(layer, t, lxf * at, ctx.scale, seed);
+            }
+            EffectKind::Shader(s) => {
+                // The pointer in the layer's own coordinates.
+                let pointer = ctx.live.pointer.map(|p| ctx.doc.world_transform(id).inverse() * p);
+                crate::shader::shader(layer, s, lxf, (n.width, n.height), ctx.live.time, pointer);
+            }
             _ => {}
         }
     }
@@ -1256,9 +1337,11 @@ fn draw_outline(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize)
         pix.stroke_path(&tp, &paint, &stroke, ts_transform(xf), None);
     }
     if !matches!(n.kind, NodeKind::BooleanOp { .. }) && !n.hides_contents() {
-        for c in n.paint_order() {
-            draw_node(ctx, pix, c, xf, depth + 1);
-        }
+        figcraft_doc::each_repeat(ctx.doc, n, |t| {
+            for c in n.paint_order() {
+                draw_node(ctx, pix, c, xf * t, depth + 1);
+            }
+        });
     }
 }
 
@@ -1302,7 +1385,7 @@ fn fill_vector_regions(ctx: &Ctx, pix: &mut Pixmap, n: &Node, network: &figcraft
 fn snapping_box(n: &Node) -> Option<Rect> {
     let boxed = matches!(n.kind, NodeKind::Rectangle | NodeKind::Frame) && n.corners.uniform() == Some(0.0);
     let filled = n.fills.iter().any(|p| p.visible && p.opacity > 0.0);
-    let bare = !n.has_visible_stroke() && n.children.is_empty() && !n.effects.iter().any(|e| e.visible);
+    let bare = !n.has_visible_stroke() && n.children.is_empty() && !n.effects.iter().any(Effect::shows);
     if !(boxed && filled && bare && n.visible && !n.is_mask && n.opacity > 0.0 && lod::axis_aligned(n.transform)) {
         return None;
     }
@@ -1591,7 +1674,12 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
     }
 }
 
+/// `n`'s children, once for each copy of a repeated group.
 fn draw_children(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize) {
+    figcraft_doc::each_repeat(ctx.doc, n, |t| draw_children_once(ctx, pix, n, xf * t, depth));
+}
+
+fn draw_children_once(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize) {
     let kids = &n.children;
     // Each child looked up once: in a large document a lookup is a good part of a layer's cost.
     let nodes: Vec<Option<&Node>> = kids.iter().map(|c| ctx.bounds.node(ctx.doc, *c)).collect();

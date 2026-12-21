@@ -99,9 +99,11 @@ pub const TOOL_NAMES: &[&str] = &[
     "run_command",
     "batch",
     "create_node",
+    "mermaid_to_board",
     "set_properties",
     "inspect_document",
     "get_node",
+    "design_documents",
     "design_context",
     "export_assets",
     "compare_design",
@@ -127,9 +129,11 @@ const DOCUMENT_TOOLS: &[&str] = &[
     "run_command",
     "batch",
     "create_node",
+    "mermaid_to_board",
     "set_properties",
     "inspect_document",
     "get_node",
+    "design_documents",
     "design_context",
     "export_assets",
     "compare_design",
@@ -228,9 +232,23 @@ fn tools() -> Vec<Value> {
             false,
         ),
         tool(
+            "mermaid_to_board",
+            "Mermaid flowchart to board",
+            "Turn a Mermaid flowchart into editable board objects on the open board: each node becomes a shape with its text (rectangle, rounded, stadium, circle, diamond, hexagon, database, subroutine, parallelograms, trapezoids) and each link a connector joining them, with its label, arrowheads and dotted or thick line, laid out along the diagram's direction (TD, TB, BT, LR, RL). The connectors follow the shapes when they move; it is one undo step and comes back selected, with `nodes` mapping each diagram id to its layer. Other diagram kinds, subgraphs, classes and styles are refused with the reason, and nothing is placed. Boards only (file.newBoard makes one).",
+            obj(
+                json!({
+                    "source": string("The diagram's Mermaid text, starting with `flowchart` or `graph` and its direction"),
+                    "x": num("Its left edge on the page (default centred in the view)"),
+                    "y": num("Its top edge on the page (default centred in the view)")
+                }),
+                &["source"],
+            ),
+            false,
+        ),
+        tool(
             "set_properties",
             "Set properties",
-            "Set properties on one or more layers as one undo step (engine `node.set`). Keys: name, visible, locked, opacity (0-1), blend, x, y (relative to the parent frame; groups don't count), width, height, rotation (degrees), absoluteRotation (degrees on the page), fill (colour) / fills (array of paints: \"#hex\" or {\"type\":\"solid\",\"color\":\"#hex\"} or {\"type\":\"linearGradient\",\"stops\":[\"#hex\",\"#hex\"]} or stops [{\"position\":0..1,\"color\":\"#hex\"}], optional from/to handles in the unit box; radialGradient too), stroke / strokes, strokeWeight, strokeAlign (inside|center|outside), cornerRadius (n or [tl,tr,br,bl]), effects (array, e.g. {\"type\":\"dropShadow\",\"color\":\"#00000040\",\"offset\":[0,4],\"radius\":8}), clip, layout (null|horizontal|vertical|grid), gap, padding (n or [t,r,b,l]), mainAlign (min|center|max|spaceBetween|spaceAround|spaceEvenly), crossAlign, wrap, contentAlign (auto|spaceBetween: wrapped lines), sizingH / sizingV (fixed|hug|fill), constraints {horizontal, vertical}, characters, fontFamily, fontStyle, fontSize, lineHeight, letterSpacing, textAlign, textAutoResize. Auto layout keys (gap, padding, mainAlign, crossAlign, wrap, …) apply to frames, components and instances only: other layers among the ids are skipped and named in `warnings`, and with none that can take them the call is an error. A fontFamily that isn't installed draws in a fallback font, and `warnings` says so and where to get it. A fontStyle draws in the family's nearest face; `warnings` says when that face has another weight or slant than the name asks for. Run list_commands with filter \"node.set\" for the full list. Unknown keys are an error. Returns the updated layers (up to 20); `fields` / `outline` shrink them as they do for get_node.",
+            "Set properties on one or more layers as one undo step (engine `node.set`). Keys: name, visible, locked, opacity (0-1), blend, x, y (relative to the parent frame; groups don't count), width, height, rotation (degrees), absoluteRotation (degrees on the page), fill (colour) / fills (array of paints: \"#hex\" or {\"type\":\"solid\",\"color\":\"#hex\"} or {\"type\":\"linearGradient\",\"stops\":[\"#hex\",\"#hex\"]} or stops [{\"position\":0..1,\"color\":\"#hex\"}], optional from/to handles in the unit box; radialGradient too), stroke / strokes, strokeWeight, strokeAlign (inside|center|outside), cornerRadius (n or [tl,tr,br,bl]), effects (array, e.g. {\"type\":\"dropShadow\",\"color\":\"#00000040\",\"offset\":[0,4],\"radius\":8}), clip, layout (null|horizontal|vertical|grid), gap, padding (n or [t,r,b,l]), mainAlign (min|center|max|spaceBetween|spaceAround|spaceEvenly), crossAlign, wrap, contentAlign (auto|spaceBetween: wrapped lines), sizingH / sizingV (fixed|hug|fill), constraints {horizontal, vertical}, characters, fontFamily, fontStyle, fontSize, lineHeight, letterSpacing, textAlign, textAutoResize. Auto layout keys (gap, padding, mainAlign, crossAlign, wrap, …) apply to frames, components and instances only: other layers among the ids are skipped and named in `warnings`, and with none that can take them the call is an error. A fontFamily that isn't installed draws in a fallback font in the face nearest its fontStyle, and `warnings` says so, where to get it, and which face draws when the fallback lacks that weight or slant. A fontStyle draws in the family's nearest face; `warnings` says when that face has another weight or slant than the name asks for. Run list_commands with filter \"node.set\" for the full list. Unknown keys are an error. Returns the updated layers (up to 20); `fields` / `outline` shrink them as they do for get_node.",
             obj(
                 json!({
                     "ids": ids_schema("Layer ids (default: the selection)"),
@@ -280,6 +298,13 @@ fn tools() -> Vec<Value> {
             true,
         ),
         tool(
+            "design_documents",
+            "Design-language documents",
+            "The file's design-language documents: its Markdown document layers, where the team writes the rules for this design (voice, spacing, which component to use when). Each comes back with its id, name, page and Markdown source whole; the guideline documents of the libraries the file uses follow, each with the name of its `library` instead of an id and page; `unavailable` names a library whose guidelines couldn't be read, and why. Follow them when designing in this file. `id` reads one document of the file.",
+            obj(json!({"id": id_schema("A document layer (default every document in the file)")}), &[]),
+            true,
+        ),
+        tool(
             "design_context",
             "Design context",
             "Everything needed to build a design, in one read: the selection (or `ids`, or `scope`) as a tree where each layer separates `explicit` values the designer set, `derived` ones layout worked out and `unsupported` ones CSS can't say directly, plus the variables, styles, components, fonts and assets it uses and what the design leaves `missing`. Implement connected instances with their `code`, never by rebuilding their layers. Large trees come back with `truncated`: ask again for the parts you need.",
@@ -303,6 +328,8 @@ fn tools() -> Vec<Value> {
                 json!({
                     "ids": ids_schema("Layers (default the selection, else the page)"),
                     "dir": string("Folder to write to, absolute or relative to where this server runs (required unless dryRun)"),
+                    "fallback": {"type": "object", "description": "Also render visible layers named in ids that have no export settings",
+                        "properties": {"format": string("png (default), jpg, svg, pdf, webp or xml"), "scale": num("Pixel scale (default 1, max 64)")}},
                     "dryRun": boolean("List the files without writing them")
                 }),
                 &[],
@@ -361,11 +388,11 @@ fn tools() -> Vec<Value> {
         tool(
             "export",
             "Export",
-            "Export layers (default: the selection, else every top-level layer of the current page) as png, jpg, svg, webp, pdf or xml (an Android Vector Drawable, with `warnings` for what it changed or left out, per `vdCompat`) at `scale`, or the whole file as `fig` (experimental: written from public format knowledge, with `warnings` for what was left out; other apps may not open every file) (PDF: with `bleed`, `cropMarks`, `bleedMarks`, `cmyk` and `outputIntent` for print; options `contentsOnly`, `includeBoundingBox`, and for SVG `svgOutlineText`, `svgIdAttribute`, `svgSimplifyStroke`; for XML `svgIdAttribute` and `vdCompat`; for png, jpg and webp `colorProfile`). With `path` the file is written there (absolute path recommended) and the result says where. Without `path`: png/jpg/webp come back as an image content block, svg as text, xml as text followed by `{format, warnings}`, other formats as base64 `data`.",
+            "Export layers (default: the selection, else every top-level layer of the current page) as png, jpg, svg, webp, pdf or xml (an Android Vector Drawable, with `warnings` for what it changed or left out, per `vdCompat`) at `scale`, or the whole file as `fig` (experimental: written from public format knowledge, with `warnings` for what was left out; other apps may not open every file), or the page's Motion timeline as a `webm` video with its audio tracks mixed in (of the one layer in `ids`, else of the whole current page; desktop only) (PDF: with `bleed`, `cropMarks`, `bleedMarks`, `cmyk` and `outputIntent` for print; options `contentsOnly`, `includeBoundingBox`, and for SVG `svgOutlineText`, `svgIdAttribute`, `svgSimplifyStroke`; for XML `svgIdAttribute` and `vdCompat`; for png, jpg and webp `colorProfile`). With `path` the file is written there (absolute path recommended) and the result says where. Without `path`: png/jpg/webp come back as an image content block, svg as text, xml as text followed by `{format, warnings}`, other formats as base64 `data`.",
             obj(
                 json!({
                     "ids": ids_schema("Layers to export (several are composited into one image)"),
-                    "format": {"type": "string", "enum": ["png", "jpg", "svg", "webp", "pdf", "xml", "fig"], "description": "Format (default png, or from the path's extension)"},
+                    "format": {"type": "string", "enum": ["png", "jpg", "svg", "webp", "pdf", "xml", "fig", "webm"], "description": "Format (default png, or from the path's extension)"},
                     "scale": num("Pixel scale for raster formats (default 1, max 64)"),
                     "size": string("Instead of `scale`: `2x`, or a width or height in pixels like `512w` / `512h`"),
                     "path": string("Output file path"),
@@ -381,7 +408,7 @@ fn tools() -> Vec<Value> {
                     "svgSimplifyStroke": boolean("SVG: strokes as `stroke` attributes where exact (default true); false writes outlines"),
                     "vdCompat": {"type": "string", "enum": ["bestEffort", "exact", "ignore"], "description": "XML: what a Vector Drawable can't draw exactly is approximated with a warning (bestEffort, default), left out with a warning (exact), or written as far as it maps without warnings (ignore: overlapping layer opacity dropped, even-odd fills kept as fillType=evenOdd, diamond gradients left out)"},
                     "colorProfile": {"type": "string", "enum": ["sameAsFile", "srgb", "displayP3"], "description": "PNG, JPG and WebP: the color profile of the file (default sameAsFile: the document's); colors are converted and out-of-gamut ones clip. SVG, XML and RGB PDF output are always sRGB; PDF with cmyk is DeviceCMYK"},
-                    "quality": {"type": "integer", "minimum": 1, "maximum": 100, "description": "JPG: the encoder's quality, 1 (smallest file) to 100; default 90"},
+                    "quality": {"type": "integer", "minimum": 1, "maximum": 100, "description": "JPG and WebM: the encoder's quality, 1 (smallest file) to 100; default 90 for JPG, 80 for WebM"},
                 }),
                 &[],
             ),
@@ -540,11 +567,40 @@ fn design_context(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolRes
     }
 }
 
+/// The file's Markdown document layers with their sources whole, or the one `id` names.
+fn design_documents(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, String> {
+    if let Some(id) = a.get("id").filter(|v| !v.is_null()).map(id_arg).transpose()? {
+        let n = b.call("node.get", json!({"id": id, "depth": 0, "fields": crate::resources::DOCUMENT_FIELDS}))?;
+        let Some(md) = n.get("markdown").and_then(Value::as_str) else { return Err(format!("layer {id} is not a document")) };
+        return Ok(ToolResult::json(&json!({"documents": [{"id": id, "name": n.get("name"), "markdown": md}]})));
+    }
+    let mut docs: Vec<Value> = crate::resources::design_documents(b)?.iter().map(|d| d.to_json()).collect();
+    // The guideline documents of enabled libraries, under the library each came from.
+    let list = exec(b, "library.list", json!({"documents": true}))?;
+    let mut unavailable = Vec::new();
+    for lib in list.get("libraries").and_then(Value::as_array).into_iter().flatten() {
+        let Some(found) = lib.get("documents").and_then(Value::as_array) else {
+            unavailable.push(json!({"library": lib.get("name"), "error": lib.get("error")}));
+            continue;
+        };
+        for d in found {
+            docs.push(json!({"library": lib.get("name"), "name": d.get("name"), "markdown": d.get("markdown")}));
+        }
+    }
+    let mut out = json!({"documents": docs});
+    if !unavailable.is_empty() {
+        out["unavailable"] = json!(unavailable);
+    }
+    Ok(ToolResult::json(&out))
+}
+
 /// `file.exportAssets` into `dir`, made absolute here: an attached app runs in another folder.
 fn export_assets(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, String> {
     let mut params = Map::new();
-    if let Some(ids) = a.get("ids") {
-        params.insert("ids".into(), ids.clone());
+    for key in ["ids", "fallback"] {
+        if let Some(value) = a.get(key) {
+            params.insert(key.into(), value.clone());
+        }
     }
     let dry = a.get("dryRun").and_then(Value::as_bool).unwrap_or(false);
     match (s_arg(a, "dir")?, dry) {
@@ -746,9 +802,11 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
         "run_command" => run_command(b, &a),
         "batch" => batch(b, &a),
         "create_node" => create_node(b, &a),
+        "mermaid_to_board" => exec(b, "board.mermaid", Value::Object(a)).map(|v| ToolResult::json(&v)),
         "set_properties" => set_properties(b, &a),
         "inspect_document" => inspect_document(b, &a),
         "get_node" => get_node(b, &a),
+        "design_documents" => design_documents(b, &a),
         "design_context" => design_context(b, &a),
         "export_assets" => export_assets(b, &a),
         "compare_design" => compare_design(b, &a),
@@ -759,8 +817,9 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
         "screenshot" => screenshot(b, &a),
         "open_file" => open_file(b, &a),
         "save_file" => save_file(b, &a),
-        "undo" => exec(b, "edit.undo", json!({})).map(|v| ToolResult::json(&v)),
-        "redo" => exec(b, "edit.redo", json!({})).map(|v| ToolResult::json(&v)),
+        // An agent's last change, on whichever page it was made: the file's history.
+        "undo" => exec(b, "edit.undo", json!({"scope": "file"})).map(|v| ToolResult::json(&v)),
+        "redo" => exec(b, "edit.redo", json!({"scope": "file"})).map(|v| ToolResult::json(&v)),
         "pointer" => pointer(b, &a),
         "key" => key(b, &a),
         "type_text" => type_text(b, &a),
@@ -1241,20 +1300,27 @@ fn select(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, Str
 
 fn export(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, String> {
     let mut params = Map::new();
-    if let Some(ids) = ids_arg(a, "ids")? {
+    let ids = ids_arg(a, "ids")?;
+    let format = s_arg(a, "format")?.map(str::to_ascii_lowercase);
+    // Without `format`, a path ending in .webm asks for the video, as other formats follow the path.
+    let webm_path = s_arg(a, "path")?.and_then(|p| std::path::Path::new(p).extension()).is_some_and(|e| e.eq_ignore_ascii_case("webm"));
+    let scale = n_arg(a, "scale")?;
+    if scale.is_some_and(|s| s <= 0.0) {
+        return Err("`scale` must be positive".into());
+    }
+    if format.as_deref().map_or(webm_path, |f| f == "webm") {
+        return export_video(b, a, ids, scale);
+    }
+    if let Some(ids) = ids {
         params.insert("ids".into(), json!(ids));
     }
-    let format = s_arg(a, "format")?.map(str::to_ascii_lowercase);
     if let Some(f) = &format {
         if !["png", "jpg", "jpeg", "svg", "webp", "pdf", "xml", "fig"].contains(&f.as_str()) {
-            return Err(format!("unknown format `{f}` (png|jpg|svg|webp|pdf|xml|fig)"));
+            return Err(format!("unknown format `{f}` (png|jpg|svg|webp|pdf|xml|fig|webm)"));
         }
         params.insert("format".into(), json!(f));
     }
-    if let Some(s) = n_arg(a, "scale")? {
-        if s <= 0.0 {
-            return Err("`scale` must be positive".into());
-        }
+    if let Some(s) = scale {
         params.insert("scale".into(), json!(s));
     }
     if let Some(s) = s_arg(a, "size")? {
@@ -1309,6 +1375,26 @@ fn export(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, Str
             Ok(ToolResult::json(&out))
         }
     }
+}
+
+/// `export` as webm: the page's Motion timeline as a video (`motion.export`), of the one layer in
+/// `ids`, else of the whole current page, at `scale` (checked by `export`).
+fn export_video(b: &mut dyn Backend, a: &Map<String, Value>, ids: Option<Vec<u64>>, scale: Option<f64>) -> Result<ToolResult, String> {
+    let mut params = json!({"format": "webm"});
+    match ids.as_deref() {
+        None | Some([]) => {}
+        Some([id]) => params["node"] = json!(id),
+        Some(_) => return Err("webm exports one layer's timeline, or the whole page's without `ids`".into()),
+    }
+    if let Some(s) = scale {
+        params["scale"] = json!(s);
+    }
+    for k in ["size", "path", "contentsOnly", "includeBoundingBox", "quality"] {
+        if let Some(v) = a.get(k).filter(|v| !v.is_null()) {
+            params[k] = v.clone();
+        }
+    }
+    exec(b, "motion.export", params).map(|v| ToolResult::json(&v))
 }
 
 fn screenshot(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, String> {

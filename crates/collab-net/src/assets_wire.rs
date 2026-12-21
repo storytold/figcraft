@@ -10,7 +10,7 @@ use figcraft_collab::message::{BranchEvent, BranchReq, BranchVersionEvent, Branc
 pub(crate) const READ_BUSY: &str = "image reader queue is busy";
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) const PROTOCOL: &str = "figcraft.assets.v2";
+pub(crate) const PROTOCOL: &str = "figcraft.assets.v3";
 
 fn client_changes(msg: &mut ClientMsg, f: &mut impl FnMut(&mut Vec<Change>) -> Result<(), String>) -> Result<(), String> {
     match msg {
@@ -189,7 +189,12 @@ pub(crate) fn client(msg: &ClientMsg, binary: bool) -> Result<Vec<u8>, String> {
     let mut msg = msg.clone();
     if binary && let ClientMsg::Hello(hello) = &mut msg {
         // Main's direct delta snapshot includes image bytes; negotiated resources use manifests.
-        hello.client_version = hello.client_version.split_whitespace().filter(|word| *word != message::DELTA_SNAPSHOT).collect::<Vec<_>>().join(" ");
+        hello.client_version = hello
+            .client_version
+            .split_whitespace()
+            .filter(|word| !matches!(*word, message::DELTA_SNAPSHOT | message::IMAGE_CACHE))
+            .collect::<Vec<_>>()
+            .join(" ");
     }
     if let ClientMsg::FetchAsset(asset) = &mut msg {
         asset.scope.clear();

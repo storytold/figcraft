@@ -33,6 +33,9 @@ pub const NO_DIRECTORY: &str = "plugin directories on a server need the desktop 
 /// an older server, whose entries can't carry the hosts it reads from the web (see
 /// `figcraft_collab::message::PLUGIN_HOSTS`).
 const NO_NETWORK: &str = "it asks for network access, which a plugin directory can't show yet: import it from its manifest instead";
+/// Why a plugin that sends data to the web (`POST`, `PUT`…) isn't published to or installed from a
+/// directory: its entries list hosts but not methods, so the install couldn't show that it sends.
+const NO_SENDING: &str = "it sends data to the web, which a plugin directory can't show yet: import it from its manifest instead";
 /// Why a plugin that enables team libraries isn't published to or installed from a directory on an
 /// older server, whose entries can't carry them (see
 /// `figcraft_collab::message::PLUGIN_TEAM_LIBRARIES`).
@@ -392,6 +395,9 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
     if manifest.permissions.network.is_some() && entry.hosts.is_empty() {
         return Err(fail(NO_NETWORK));
     }
+    if manifest.permissions.network.as_ref().is_some_and(figcraft_plugin::Network::sends) {
+        return Err(fail(NO_SENDING));
+    }
     if !same_hosts(&manifest, &entry) {
         return Err(fail("its manifest asks to read from other hosts than the directory showed"));
     }
@@ -595,6 +601,9 @@ fn publish(s: &mut Session, p: &Value) -> Result<Value> {
     // Checked here too, for a clear message before anything is sent.
     let permissions = bundle.check().map_err(|e| bad(cmd, e))?.permissions;
     let network = permissions.network.is_some();
+    if permissions.network.as_ref().is_some_and(figcraft_plugin::Network::sends) {
+        return Err(bad(cmd, NO_SENDING));
+    }
     let teams = !permissions.team_libraries.is_empty();
     // A link's token would reach everyone who can fetch the bundle: the server refuses it too.
     if let Some(i) = permissions.team_libraries.iter().position(|l| figcraft_collab::address::carries_credential(l)) {

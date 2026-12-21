@@ -1,13 +1,14 @@
 use super::diff::{
     binding_group, bound_differently, diff_groups, follow_boolean_defaults, follow_value_defaults, geometry_derived, rebound_groups, variable_groups,
 };
-use super::guard::{own_slot_content, relink_copy};
+use super::guard::{own_slot_content, put_in, relink_copy};
 use super::instances::{copy_group, drawn_scale, field_group, sync_instance_from};
 use super::sync::insert_linked;
 use super::{
-    BTreeMap, BTreeSet, Document, MAX_DEPTH, Node, NodeId, NodeKind, default_instance_name, holds_content, inside_instance, owning_component,
-    owning_instance, root_instance, scope, slot_edited, slot_scope,
+    BTreeMap, BTreeSet, Document, MAX_DEPTH, Node, NodeGuid, NodeId, NodeKind, Sizing, default_instance_name, holds_content, inside_instance,
+    owning_component, owning_instance, root_instance, scope, slot_def, slot_edited, slot_scope,
 };
+use figcraft_doc::LayoutMode;
 
 type OverrideGroups = (Vec<&'static str>, Vec<&'static str>, Vec<&'static str>);
 
@@ -111,10 +112,34 @@ fn adopt_slot_content(doc: &mut Document, before: &Document, changed: &[NodeId])
         {
             own_slot_content(doc, slot);
         }
+        if slot_scope(doc, id) == Some(id) {
+            fill_slot_items(doc, before, id);
+        }
     }
     for &id in changed {
         if !before.contains(id) {
             relink_copy(doc, id);
+        }
+    }
+}
+
+/// The layers newly put into instance slot `slot` fill it across its auto layout direction, when
+/// its settings say so (a grid has no single such axis: nothing changes there).
+fn fill_slot_items(doc: &mut Document, before: &Document, slot: NodeId) {
+    if !slot_def(doc, slot).is_some_and(|(_, _, s)| s.fill_items) {
+        return;
+    }
+    let Some(n) = doc.node(slot) else { return };
+    let Some(mode) = n.layout.as_ref().map(|l| l.mode) else { return };
+    let was = before.node(slot).map(|b| b.children.clone()).unwrap_or_default();
+    // New layers only: one swapped in place keeps its resizing.
+    let added = put_in(before, doc, slot).unwrap_or_default().into_iter().filter(|c| !was.contains(c));
+    for c in added {
+        let Some(l) = doc.node_mut(c).map(|x| &mut x.child_layout).filter(|l| !l.absolute) else { continue };
+        match mode {
+            LayoutMode::Horizontal => l.sizing_v = Sizing::Fill,
+            LayoutMode::Vertical => l.sizing_h = Sizing::Fill,
+            LayoutMode::Grid => {}
         }
     }
 }
@@ -245,7 +270,13 @@ fn patchable(doc: &Document, b: &Node, n: &Node) -> Option<Vec<&'static str>> {
     if b.children != n.children || b.parent != n.parent || b.kind.type_name() != n.kind.type_name() {
         return None;
     }
-    let groups = diff_groups(b, n);
+    let mut groups = diff_groups(b, n);
+    // A name marked as given by hand (or no longer) travels with the name to the copies. Only for
+    // carrying the edit over: an instance's name override is still judged on the name alone.
+    let key = figcraft_doc::NAMED_BY_HAND_KEY;
+    if b.plugin_data.get(key) != n.plugin_data.get(key) && !groups.contains(&"name") {
+        groups.push("name");
+    }
     if groups.is_empty() || groups.iter().any(|g| !VALUES.contains(g)) {
         return None;
     }
@@ -402,6 +433,8 @@ fn copy_layers(doc: &mut Document, src: NodeId, parent: NodeId) -> Option<NodeId
     for d in &sub {
         let mut n = doc.node(*d)?.clone();
         n.id = *map.get(d)?;
+        // A new copy of a main layer is a new layer: a token of its own (see `NodeGuid`).
+        n.guid = NodeGuid::fresh();
         n.parent = if *d == src { Some(parent) } else { n.parent.and_then(|x| map.get(&x).copied()) };
         n.children = n.children.iter().filter_map(|k| map.get(k).copied()).collect();
         n.source = Some(*d);

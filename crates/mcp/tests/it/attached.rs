@@ -181,6 +181,22 @@ fn reconnect_failure_reports_request_not_sent() {
 }
 
 #[test]
+fn a_deeply_nested_document_is_listed_through_an_attached_app() {
+    let mut s = Server::new(Box::new(Attached::port(fake_app()).unwrap()));
+    let text = |r: &Value| -> Value { serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap() };
+    let mut parent = text(&call(&mut s, "create_node", json!({"type": "frame", "width": 600, "height": 400})))["id"].clone();
+    for _ in 1..100 {
+        parent = text(&call(&mut s, "create_node", json!({"type": "frame", "width": 600, "height": 400, "parent": parent})))["id"].clone();
+    }
+    let args = json!({"command": "node.create", "params": {"type": "document", "markdown": "Deep rules", "parent": parent}});
+    let deep = text(&call(&mut s, "run_command", args))["id"].clone();
+    let all = call(&mut s, "design_documents", json!({}));
+    assert_eq!(all["isError"], false, "{all}");
+    let all = text(&all);
+    assert_eq!((all["documents"][0]["id"].clone(), all["documents"][0]["markdown"].clone()), (deep, json!("Deep rules")), "{all}");
+}
+
+#[test]
 fn a_tool_call_naming_its_document_edits_that_file_and_not_the_one_in_front() {
     let mut s = Server::new(Box::new(Attached::port(fake_app()).unwrap()));
     let text = |r: &Value| -> Value { serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap() };

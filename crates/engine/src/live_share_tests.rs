@@ -88,15 +88,24 @@ impl LiveLink for Link {
         s.published.push(opts);
         Ok(())
     }
-    fn share(&mut self, server: &str, file: &str, owner: &str, revoke: &[String], create: bool) -> Result<Option<Shared>, String> {
+    fn share(
+        &mut self,
+        server: &str,
+        file: &str,
+        owner: &str,
+        revoke: &[String],
+        create: bool,
+        expires: Option<u64>,
+    ) -> Result<Option<Shared>, String> {
         let mut s = self.0.lock().unwrap();
         if s.offline {
             return Err("no answer from the server".into());
         }
         s.asked.push((server.into(), file.into(), owner.into(), revoke.to_vec(), create));
-        // Each time the file is shared the server makes new links, with new codes.
+        // Each time the file is shared the server makes new links, with new codes (and the expiry
+        // they were made with).
         let n = s.asked.iter().filter(|a| a.4).count();
-        Ok(create.then(|| links(n, Some((&format!("NEWED1T0{n}"), &format!("NEWV1EW0{n}"))))))
+        Ok(create.then(|| Shared { expires, ..links(n, Some((&format!("NEWED1T0{n}"), &format!("NEWV1EW0{n}")))) }))
     }
     fn leave(&mut self, session: u64) {
         self.0.lock().unwrap().left.push(session);
@@ -133,7 +142,7 @@ fn links(n: usize, codes: Option<(&str, &str)>) -> Shared {
         link: format!("figcraft://join?server=wss://share.example:443/&file=f1&token=Share{what}Share{what}0{n}"),
         code: code.map(str::to_string),
     };
-    Shared { edit: link("edit", codes.map(|c| c.0)), view: Some(link("view", codes.map(|c| c.1))), comment: None }
+    Shared { edit: link("edit", codes.map(|c| c.0)), view: Some(link("view", codes.map(|c| c.1))), comment: None, expires: None }
 }
 
 /// The file is on the server and joined: its owner's links, and what others join with (codes
@@ -281,7 +290,7 @@ fn sharing_online_publishes_to_the_server_in_preferences_and_shows_its_code() {
     assert_eq!((&r["status"], &r["syncing"].is_boolean(), &r["code"]), (&json!("live"), &true, &Value::Null));
     assert_eq!(
         r["share"],
-        json!({"via": "online", "access": "edit", "shared": false, "editCode": null, "viewCode": null, "commentCode": null, "editLink": null, "viewLink": null, "commentLink": null})
+        json!({"via": "online", "access": "edit", "shared": false, "editCode": null, "viewCode": null, "commentCode": null, "editLink": null, "viewLink": null, "commentLink": null, "expires": null})
     );
     assert!(r["published"]["owner"].is_string(), "still the owner's file on the server");
     assert!(s.message.as_deref().unwrap_or_default().contains("stays on the server"));
@@ -375,6 +384,32 @@ fn a_server_without_join_codes_leaves_the_links() {
     on_the_server_unshared(&mut s, &script);
     assert!(s.message.as_deref().unwrap_or_default().contains("couldn't be shared: a file has at most 100 links"));
     assert_eq!(ex(&mut s, "collab.peers", json!({}))["share"]["shared"], false);
+}
+
+#[test]
+fn links_for_others_can_stop_opening_at_a_given_time() {
+    let (mut s, script) = session();
+    ex(&mut s, "pref.publishServer", json!({"url": "wss://share.example/"}));
+    let later = crate::cmd::comment::now_secs() + 86_400;
+    // A time already past, or a local network share (which ends with its session), is refused
+    // before anything starts.
+    let e = err(&mut s, "collab.share", json!({"expires": 1}));
+    assert!(e.contains("in the past"), "{e}");
+    assert!(err(&mut s, "collab.share", json!({"expires": "soon"})).contains("seconds since 1970"));
+    assert!(err(&mut s, "collab.share", json!({"via": "local", "expires": later})).contains("for sharing online"));
+    assert!(script.lock().unwrap().published.is_empty() && script.lock().unwrap().hosted.is_empty());
+    // Sharing online asks for the links with it.
+    ex(&mut s, "collab.share", json!({"expires": later}));
+    assert_eq!(script.lock().unwrap().published[0].expires, Some(later));
+    // Sharing the file again once it was stopped makes links that stop then, shown with the share.
+    on_the_server_unshared(&mut s, &script);
+    let r = ex(&mut s, "collab.share", json!({"expires": later}));
+    assert_eq!((&r["share"]["shared"], &r["share"]["expires"]), (&json!(true), &json!(later)));
+    // Links already given keep their expiry: changing it needs new links.
+    assert!(err(&mut s, "collab.share", json!({"expires": later + 60})).contains("keep their expiry"));
+    // Without one, links never stop opening, as before.
+    ex(&mut s, "collab.stop", json!({}));
+    assert_eq!(ex(&mut s, "collab.share", json!({}))["share"]["expires"], Value::Null);
 }
 
 #[test]

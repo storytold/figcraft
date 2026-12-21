@@ -215,19 +215,24 @@ fn import_confirm_window(app: &mut FigApp, ctx: &Context) {
         };
         if let Some(net) = &perms.network {
             ui.add_space(10.0);
-            ui.label(RichText::new(tr("It asks permission to read from the web:")).font(semibold(11.0)).color(t.text));
+            let methods = net.methods.join(", ");
+            let (heading, note) = if net.sends() {
+                (
+                    tr("It asks permission to send data to and read from the web:"),
+                    trf("FigCraft makes each request for it ({methods}), without your cookies or sign-ins, and follows no redirects. It can send what is in your document to these hosts, and what it reads can reach your document. Import only plugins you trust.", &[("methods", &methods)]),
+                )
+            } else {
+                (
+                    tr("It asks permission to read from the web:"),
+                    trf("FigCraft makes each request for it ({methods}), without your cookies or sign-ins, and follows no redirects. What it reads can reach your document. Import only plugins you trust.", &[("methods", &methods)]),
+                )
+            };
+            ui.label(RichText::new(heading).font(semibold(11.0)).color(t.text));
             for host in &net.allowed_domains {
                 item(ui, format!("https://{host}"));
             }
             ui.add_space(8.0);
-            widgets::label(
-                ui,
-                &trf(
-                    "FigCraft makes each request for it ({methods}), without your cookies or sign-ins, and follows no redirects. What it reads can reach your document. Import only plugins you trust.",
-                    &[("methods", &net.methods.join(", "))],
-                ),
-                t.text_secondary,
-            );
+            widgets::label(ui, &note, t.text_secondary);
         }
         if !perms.team_libraries.is_empty() {
             ui.add_space(10.0);
@@ -315,9 +320,77 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     if app.ui.plugins_manage.import.is_some() {
         import_confirm_window(app, ctx);
     }
+    if !ctx.input(|i| i.pointer.any_down()) {
+        let pending: Vec<_> = window_panels(app).filter(|p| p.has_pending_event(&app.session)).map(|p| p.manifest.id.clone()).collect();
+        // A callback that switches this window's tab ends this frame's deliveries.
+        let file = app.session.ds().map(|ds| ds.uid).ok();
+        for id in pending {
+            if app.session.ds().map(|ds| ds.uid).ok() != file {
+                break;
+            }
+            // An earlier callback may have closed this panel (deleting its widget) or caught it up.
+            if !app.session.plugins.panel(&id).is_some_and(|p| p.has_pending_event(&app.session)) {
+                continue;
+            }
+            let open_before: Vec<u64> = app.session.docs.iter().map(|d| d.uid).collect();
+            let presented = app.windows.last_presented(app.windows.current);
+            app.run("plugin.event", json!({"id": id, "changes": true}));
+            ctx.request_repaint();
+            // A file another window owns opens there; this window keeps the tab it showed. A tab
+            // the callback created is this window's own once the frame ends (`windows::adopt`).
+            let now = app.session.ds().map(|ds| ds.uid).ok();
+            if let (Some(source), Some(opened)) = (file, now)
+                && opened != source
+                && open_before.contains(&opened)
+                && !app.shows(opened)
+                && let Some(i) = app.session.docs.iter().position(|d| d.uid == source)
+            {
+                app.session.active = i;
+                // `run` recorded the other window's file as this one's presentation.
+                if let Some(before) = presented.filter(|(shown, _)| *shown == source) {
+                    app.windows.restore_presented(app.windows.current, before);
+                } else {
+                    app.observe_presentation();
+                }
+                crate::windows::reveal_doc(app, ctx, opened);
+            }
+        }
+    }
     show_docked_tab(app);
-    if app.session.plugins.panels.iter().any(|p| !is_docked(p)) {
+    if window_panels(app).any(|p| !is_docked(p)) {
         panel_windows(app, ctx);
+    }
+}
+
+fn window_panels(app: &FigApp) -> impl Iterator<Item = &OpenPanel> {
+    // A tab shortcut changes the active file before the destination window takes over the frame.
+    let active = app.session.ds().ok().map(|ds| ds.uid).filter(|&uid| app.shows(uid));
+    // A widget's panel shows only with the widget's own file: a branch can hold a copy of it.
+    app.session.plugins.panels.iter().filter(move |p| p.opening_file.is_none_or(|uid| active.is_some_and(|a| app.shows(uid) && p.shows_in(a))))
+}
+
+/// Each open API 16 panel and the window that owns it.
+pub fn panel_windows_now(app: &FigApp) -> Vec<(String, u64)> {
+    app.session.plugins.panels.iter().filter_map(|p| Some((p.manifest.id.clone(), app.windows.of(p.opening_file?)))).collect()
+}
+
+/// Wake the detached windows whose shown file has changes waiting for one of their panels, or
+/// that had a panel of `before` ([`panel_windows_now`]) that is now closed: a window delivers
+/// and draws its panels only when it draws, and a change from elsewhere (a collaborator's edit)
+/// does not repaint it.
+pub fn wake_detached_panels(app: &FigApp, ctx: &Context, before: &[(String, u64)]) {
+    let s = &app.session;
+    for (id, win) in before {
+        if *win != 0 && s.plugins.panel(id).is_none() {
+            ctx.request_repaint_of(crate::windows::viewport(*win));
+        }
+    }
+    for w in &app.windows.list {
+        let Some(ds) = w.active.and_then(|uid| s.docs.iter().find(|d| d.uid == uid)) else { continue };
+        let pending = s.plugins.panels.iter().any(|p| p.opening_file.is_some_and(|uid| app.windows.of(uid) == w.id) && p.has_pending_event_in(ds));
+        if pending {
+            ctx.request_repaint_of(crate::windows::viewport(w.id));
+        }
     }
 }
 
@@ -327,12 +400,12 @@ fn is_docked(p: &OpenPanel) -> bool {
 
 /// Some plugin's panel is docked in the sidebar: the rail shows the Plugins tab.
 pub fn any_docked(app: &FigApp) -> bool {
-    app.session.plugins.panels.iter().any(is_docked)
+    window_panels(app).any(is_docked)
 }
 
 /// A panel newly docked in the sidebar shows its tab; the tab gives way to File once none is.
 fn show_docked_tab(app: &mut FigApp) {
-    let docked: Vec<String> = app.session.plugins.panels.iter().filter(|p| is_docked(p)).map(|p| p.manifest.id.clone()).collect();
+    let docked: Vec<String> = window_panels(app).filter(|p| is_docked(p)).map(|p| p.manifest.id.clone()).collect();
     if docked.iter().any(|id| !app.ui.docked_plugins.contains(id)) {
         app.ui.left_tab = crate::LeftTab::Plugins;
         app.ui.versions = Default::default();
@@ -351,7 +424,7 @@ fn panel_windows(app: &mut FigApp, ctx: &Context) {
     let right = ctx.content_rect().right() - 252.0;
     // (plugin, what was used, in order; None: closed)
     let mut actions: Vec<(String, Option<Used>)> = Vec::new();
-    for (i, open) in app.session.plugins.panels.iter().filter(|p| !is_docked(p)).enumerate() {
+    for (i, open) in window_panels(app).filter(|p| !is_docked(p)).enumerate() {
         let id = open.manifest.id.as_str();
         let mut keep = true;
         let mut used = Vec::new();
@@ -379,7 +452,7 @@ pub fn docked(app: &mut FigApp, ui: &mut Ui) {
         egui::Frame::NONE.inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
             // The fields take what the captions leave, up to a window's width.
             let field_w = (ui.available_width() * 0.6).clamp(100.0, FIELD_W);
-            for open in app.session.plugins.panels.iter().filter(|p| is_docked(p)) {
+            for open in window_panels(app).filter(|p| is_docked(p)) {
                 let id = open.manifest.id.as_str();
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(open.title()).font(semibold(12.0)).color(t.text));
@@ -994,7 +1067,12 @@ fn summary(p: &InstalledPlugin) -> String {
         parts.push(trf("can enable its libraries: {libraries}", &[("libraries", &m.permissions.libraries.join(", "))]));
     }
     if let Some(net) = &m.permissions.network {
-        parts.push(trf("reads from the web: {hosts}", &[("hosts", &net.allowed_domains.join(", "))]));
+        let hosts = net.allowed_domains.join(", ");
+        parts.push(if net.sends() {
+            trf("sends to and reads from the web ({methods}): {hosts}", &[("methods", &net.methods.join(", ")), ("hosts", &hosts)])
+        } else {
+            trf("reads from the web: {hosts}", &[("hosts", &hosts)])
+        });
     }
     if !m.permissions.team_libraries.is_empty() {
         let shown: Vec<String> = m.permissions.team_libraries.iter().map(|l| figcraft_engine::library_server::shown_path(l)).collect();

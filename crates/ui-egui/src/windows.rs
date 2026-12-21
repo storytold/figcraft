@@ -121,6 +121,17 @@ impl Windows {
         self.presented.insert(id, (document, self.presentation_generation));
         (document, self.presentation_generation)
     }
+
+    /// What window `id` last presented: its file and generation (see [`Self::presentation`]).
+    pub(crate) fn last_presented(&self, id: u64) -> Option<(u64, u64)> {
+        self.presented.get(&id).copied()
+    }
+
+    /// Put back what window `id` presented before a command that only passed through another
+    /// file (a callback whose file opened in another window): it never stopped showing it.
+    pub(crate) fn restore_presented(&mut self, id: u64, before: (u64, u64)) {
+        self.presented.insert(id, before);
+    }
 }
 
 /// Window `id`'s egui viewport.
@@ -320,18 +331,10 @@ fn exchange(app: &mut FigApp, p: &mut Pane) {
 
 /// Open a window (`window.new`) with open file `index` moved into it, the file at `path`, or a new
 /// file, at screen point `at` (else beside this window). Returns its id. With one window (the
-/// browser) or a screen reader running, a file opens as a tab here instead (and the error says so).
+/// browser) a file opens as a tab here instead (and the error says so). Every window publishes its
+/// own screen-reader tree, so a screen reader running changes nothing.
 pub fn open(app: &mut FigApp, ctx: &Context, index: Option<usize>, path: Option<&str>, at: Option<Pos2>) -> Result<u64, String> {
-    // shortcut: eframe 0.37 gives only the main window an AccessKit adapter, so other windows have
-    // no screen-reader tree; while a screen reader runs files stay tabs here. Upgrade when eframe
-    // adapts every viewport.
-    let one = if ctx.embed_viewports() {
-        Some("This build has one window: files open as tabs")
-    } else if crate::a11y::active(ctx) {
-        Some("With a screen reader running, files open as tabs in the main window")
-    } else {
-        None
-    };
+    let one = ctx.embed_viewports().then_some("This build has one window: files open as tabs");
     let uid = match (index, path) {
         (Some(i), _) => match (app.session.docs.get(i), one) {
             (Some(_), Some(why)) => return Err(why.into()),
@@ -350,6 +353,13 @@ pub fn open(app: &mut FigApp, ctx: &Context, index: Option<usize>, path: Option<
     };
     if let Some(why) = one {
         return Err(why.into());
+    }
+    // A tab group is a window's: an open file moved to a new window (by its index, or by the path
+    // of a file already open) leaves its group behind.
+    if app.session.tab_groups.of(uid).is_some()
+        && let Some(i) = app.session.docs.iter().position(|d| d.uid == uid)
+    {
+        app.run("tabGroup.remove", json!({"tabs": [i]}));
     }
     let (outer, inner) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().inner_rect));
     // A new window opens like the one it comes from: the same tabs, panel widths and pages list
@@ -420,6 +430,18 @@ pub fn focus_doc(app: &mut FigApp, ctx: &Context, uid: u64) {
         }
         return;
     }
+    // Leaving that window's tab is your navigation there, as `doc.switch` is in this one.
+    let left = if win == 0 { app.windows.main_active } else { app.windows.list.iter().find(|w| w.id == win).and_then(|w| w.active) };
+    if let Some(left) = left.filter(|left| *left != uid) {
+        app.session.plugins.expire_switches(left);
+    }
+    reveal_doc(app, ctx, uid);
+}
+
+/// Show open document `uid` in the other window that owns it and bring that window to the front
+/// ([`focus_doc`] without its navigation bookkeeping: a plugin's change callback opened it).
+pub(crate) fn reveal_doc(app: &mut FigApp, ctx: &Context, uid: u64) {
+    let win = app.windows.of(uid);
     if win == 0 {
         app.windows.main_active = Some(uid);
     } else if let Some(w) = app.windows.list.iter_mut().find(|w| w.id == win) {
@@ -523,7 +545,8 @@ pub(crate) fn close_decision(app: &mut FigApp, ctx: &Context) -> CloseDecision {
     }
     let hold = !app.unsaved().is_empty() || !app.windows.list.is_empty();
     request_close(app, ctx);
-    if hold { CloseDecision::Hold } else { CloseDecision::Close }
+    // The project library couldn't be kept: asked first ([`FigApp::projects_kept_for_quit`]).
+    if hold || app.ui.home_view.projects.quit_unsaved.is_some() { CloseDecision::Hold } else { CloseDecision::Close }
 }
 
 /// The custom title bar's Close button uses the same unsaved-file check as a system close event.
@@ -542,6 +565,11 @@ pub(crate) fn request_close(app: &mut FigApp, ctx: &Context) {
 }
 
 fn close_current(app: &mut FigApp, ctx: &Context) {
+    // Quitting: the project library's changes are kept first, or the person is asked.
+    if app.windows.current == 0 && app.windows.list.is_empty() && !app.projects_kept_for_quit() {
+        ctx.request_repaint();
+        return;
+    }
     // Once only: a second close of the same window before [`begin`] runs (two quits while the
     // main window is hidden, when only the app's logic runs) would act on the window that took its
     // place, without asking about that window's files.
@@ -549,6 +577,12 @@ fn close_current(app: &mut FigApp, ctx: &Context) {
         app.windows.closing.push(app.windows.current);
     }
     ctx.request_repaint_of(ViewportId::ROOT);
+}
+
+/// Quit without the project library's changes, which couldn't be kept (the person chose to).
+pub(crate) fn quit_now(app: &mut FigApp, ctx: &Context) {
+    app.ui.home_view.projects.quit_anyway = true;
+    close_current(app, ctx);
 }
 
 /// What the unsaved-changes question was answered with.
@@ -970,7 +1004,7 @@ pub(crate) fn as_window<R>(app: &mut FigApp, id: u64, f: impl FnOnce(&mut FigApp
 }
 
 /// One frame of window `id`, with its state swapped in.
-fn draw(app: &mut FigApp, id: u64, ui: &mut egui::Ui) {
+pub(crate) fn draw(app: &mut FigApp, id: u64, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let files_before = app.session.docs.len();
     let prefs = app.session.prefs.clone();
@@ -998,4 +1032,5 @@ fn draw(app: &mut FigApp, id: u64, ui: &mut egui::Ui) {
         repaint_others(app, &ctx);
     }
     leave(app, e, Some(&ctx));
+    app.wake_for_widget_timers(&ctx);
 }

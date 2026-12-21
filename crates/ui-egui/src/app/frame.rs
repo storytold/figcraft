@@ -93,6 +93,7 @@ impl FigApp {
             Some(
                 crate::colorpicker::PickerTarget::Paint { .. }
                     | crate::colorpicker::PickerTarget::Effect { .. }
+                    | crate::colorpicker::PickerTarget::Grid { .. }
                     | crate::colorpicker::PickerTarget::TextRange { .. }
                     | crate::colorpicker::PickerTarget::SelectionColor { .. }
             )
@@ -232,6 +233,44 @@ impl FigApp {
         }
     }
 
+    /// What the toolbar covers this frame, when it shows the frame's `pill`: under the canvas that `room` leaves
+    /// beside the left and right panels, `left` and `right` wide when open (the left one on the
+    /// window's right when mirrored). Worked out before the panels draw, so they keep clear of where
+    /// the toolbar is now, a resize included, not of where it was.
+    pub(super) fn toolbar_footprint(
+        &self,
+        ctx: &egui::Context,
+        room: egui::Rect,
+        left: Option<f32>,
+        right: Option<f32>,
+        pill: Option<crate::toolbar::Kind>,
+    ) -> Option<egui::Rect> {
+        let (left, right) = (left.unwrap_or(0.0), right.unwrap_or(0.0));
+        let (start, end) = if self.ui.mirrored { (right, left) } else { (left, right) };
+        let canvas = egui::Rect::from_x_y_ranges(room.min.x + start..=room.max.x - end, room.y_range());
+        pill.map(|pill| crate::toolbar::covered(pill, self, ctx, canvas))
+    }
+
+    /// The rows of the panel edge at `x`: all of `rows`, or where the toolbar reaches across it, down
+    /// to what the toolbar covers (`bar`), so the edge doesn't take the toolbar's presses.
+    pub(super) fn edge_rows(bar: Option<egui::Rect>, x: f32, rows: egui::Rangef) -> egui::Rangef {
+        match bar {
+            Some(bar) if bar.x_range().expand(8.0).contains(x) => egui::Rangef::new(rows.min, bar.min.y.max(rows.min)),
+            _ => rows,
+        }
+    }
+
+    /// Draws a sidebar's content `add` in `ui`, ended above what the toolbar covers (`bar`) where it
+    /// reaches across the sidebar, so the controls pinned to its bottom and the ends of its lists
+    /// stay clear of it. (A child `Ui` whether it reaches or not, so its widgets keep their ids as it
+    /// comes and goes.)
+    pub(super) fn above_toolbar<R>(&mut self, ui: &mut egui::Ui, bar: Option<egui::Rect>, add: impl FnOnce(&mut Self, &mut egui::Ui) -> R) -> R {
+        let r = ui.max_rect();
+        let clear = crate::toolbar::clearance(bar, r.x_range(), r.max.y);
+        let room = r.with_max_y((r.max.y - clear).max(r.min.y));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(room), |ui| add(self, ui)).inner
+    }
+
     /// The edge between a side panel and the canvas, at `x` down `rows`: dragging it sizes the
     /// panel (`grows`: +1 for the left panel, whose edge is on its right, −1 for the right one), a
     /// double-click puts back the default width. Returns the width asked for, when it changed.
@@ -244,7 +283,14 @@ impl FigApp {
         let resp = ui.interact(rect, id, egui::Sense::CLICK | egui::Sense::DRAG);
         if resp.hovered() || resp.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-            ui.painter().vline(x, rows, egui::Stroke::new(2.0, theme::ACCENT));
+            ui.painter().vline(
+                x,
+                rows,
+                egui::Stroke::new(2.0, {
+                    let t = theme::Tokens::get(ui.ctx());
+                    theme::accent_over(&t, t.panel)
+                }),
+            );
         }
         if resp.double_clicked() {
             return Some(PANEL_DEFAULT);
@@ -317,7 +363,6 @@ impl FigApp {
 
     /// A narrow window's two buttons for the side panels (touch-sized); the open one closes again.
     pub(super) fn mobile_buttons(&mut self, ctx: &egui::Context, at: egui::Pos2) {
-        use a11y::Tip as _;
         let t = theme::Tokens::get(ctx);
         egui::Area::new(egui::Id::unique("mobile_panel_buttons")).order(egui::Order::Foreground).fixed_pos(at).show(ctx, |ui| {
             for (side, icon, name) in
@@ -325,9 +370,16 @@ impl FigApp {
             {
                 let open = self.ui.mobile_panel == Some(side);
                 let (r, resp) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
-                let resp = resp.tip(name);
-                let fill = if open { t.accent } else { t.panel };
-                ui.painter().rect(r, 8.0, fill, egui::Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+                let resp = resp.on_hover_text(name);
+                a11y::toggle(&resp, name, open);
+                // Open: the accent fill and a heavier edge that reads on the panel, so the state shows
+                // even when the accent is the panel's own colour.
+                let (fill, edge) = if open {
+                    (t.accent, egui::Stroke::new(2.0, theme::accent_over(&t, t.panel)))
+                } else {
+                    (t.panel, egui::Stroke::new(1.0, t.border))
+                };
+                ui.painter().rect(r, 8.0, fill, edge, egui::StrokeKind::Inside);
                 icons::paint(ui.painter(), r.shrink(10.0), icon, if open { t.accent_on } else { t.icon });
                 if resp.clicked() {
                     if side == MobilePanel::Left && !open {
@@ -371,6 +423,11 @@ impl FigApp {
 
     /// The way back from a minimized interface by mouse: a small Panels button at the top left of
     /// the canvas, where the navigation bar was (the shortcut works too).
+    /// How far the rulers reach in from the canvas's top and left edges: 0 while they're hidden.
+    pub(super) fn ruler_inset(&self) -> f32 {
+        if self.session.ds().is_ok_and(|d| d.view.rulers_shown()) { crate::canvas::RULER } else { 0.0 }
+    }
+
     pub(super) fn expand_button(&mut self, ctx: &egui::Context, at: egui::Pos2) {
         use a11y::Tip as _;
         let t = theme::Tokens::get(ctx);
@@ -434,8 +491,8 @@ impl FigApp {
                     .show(ui, |ui| {
                         // Wrapped at a readable width (the area alone would wrap at a sliver).
                         let width = (screen.width() - 64.0).clamp(120.0, 480.0);
-                        let galley = ui.painter().layout(msg, theme::regular(12.0), egui::Color32::WHITE, width);
-                        ui.label(galley);
+                        let galley = ui.painter().layout(msg.clone(), theme::regular(12.0), egui::Color32::WHITE, width);
+                        crate::a11y::announce(&ui.label(galley), &msg);
                     });
             });
     }

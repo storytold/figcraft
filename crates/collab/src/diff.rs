@@ -6,7 +6,7 @@ use figcraft_doc::{Document, NodeId};
 
 use crate::change::{Change, Json, Prop};
 use crate::frac::{self, FIRST_KEY, KEY_RESPACE_LEN};
-use crate::replica::{Replica, create_change};
+use crate::replica::{Replica, create_change, create_change_restoring};
 use crate::{Error, docprops};
 
 /// The result of [`diff`]: the changes, and the replica of the edited document (with the position
@@ -25,6 +25,18 @@ pub struct Diff {
 /// so the cost follows the size of the edit, not of the document. Children that were added, moved
 /// or reordered get new position keys; their siblings keep theirs.
 pub fn diff(from: &Replica, to: &Document) -> Result<Diff, Error> {
+    diff_inner(from, to, false)
+}
+
+/// [`diff`] for serializing a replica state (branch and version diffs in saved state and on the
+/// wire) and for branch merges and update-from-main sends: creations carry their tokens
+/// explicitly, zero included, so restoring them reproduces identity exactly — derivation on
+/// replay is only for creations that arrive genuinely tokenless. Live edits go through [`diff`].
+pub fn diff_restoring(from: &Replica, to: &Document) -> Result<Diff, Error> {
+    diff_inner(from, to, true)
+}
+
+fn diff_inner(from: &Replica, to: &Document, explicit_tokens: bool) -> Result<Diff, Error> {
     let a = from.document();
     let ids = to.changed_ids(a, usize::MAX).unwrap_or_default();
     let mut positions = from.positions().clone();
@@ -99,7 +111,8 @@ pub fn diff(from: &Replica, to: &Document) -> Result<Diff, Error> {
     added.sort_by_cached_key(|id| (depth(to, *id, &mut memo), *id));
     for id in &added {
         if let Some(n) = to.node(*id) {
-            changes.push(create_change(n, replica.key(*id))?);
+            let created = if explicit_tokens { create_change_restoring(n, replica.key(*id))? } else { create_change(n, replica.key(*id))? };
+            changes.push(created);
         }
     }
     for (c, k) in &rekeyed {

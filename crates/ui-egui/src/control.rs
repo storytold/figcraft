@@ -16,7 +16,7 @@
 //!   for the frames that follow (all false: released); `gamepad` presses a controller button in the
 //!   prototype playing (presenter or preview pane)
 //! - `ui.menu.invoke {id}` — a menu item exactly like clicking it (may open a dialog)
-//! - `ui.set {rightTab?, leftTab?, theme?, home?, homeSection?, homeSearch?, homeRecentsView?, homeRecentsSort?, homeRecentsOrder?, palette?, focusRegion?, preview?, presentScroll?, …}`
+//! - `ui.set {rightTab?, leftTab?, theme?, home?, homeSection?, homeSearch?, homeFolder?, homeProjectsKind?, homeProjectsFilter?, homeProjectsView?, homeRecentsView?, homeRecentsSort?, homeRecentsOrder?, palette?, focusRegion?, preview?, presentScroll?, …}`
 //! - `ui.screenshot {path?}` — PNG of the window, written to `path` or returned as base64 `data`;
 //!   a hidden window is asked to paint (`RequestPaintWhileHidden`) and the request expires once at
 //!   its deadline (native; the shared web runner does not implement hidden paint yet)
@@ -72,7 +72,13 @@ pub enum RequestState {
 #[derive(Clone, Default)]
 pub struct RequestGate {
     state: Arc<Mutex<RequestState>>,
+    /// Whether the in-app agent's call this request belongs to is still wanted: an open request
+    /// is cancelled once it says no (Stop, the turn's end), checked wherever the gate is read.
+    wanted: Option<Wanted>,
 }
+
+/// Whether a request's caller still wants it (`craft_agent::Wanted`).
+pub type Wanted = Arc<dyn Fn() -> bool + Send + Sync>;
 
 impl RequestGate {
     /// Create a request gate in its default `Open` state.
@@ -80,9 +86,23 @@ impl RequestGate {
         Self::default()
     }
 
+    /// An open gate that cancels itself once `wanted` says no.
+    pub fn while_wanted(wanted: Option<Wanted>) -> Self {
+        Self { wanted, ..Self::default() }
+    }
+
+    /// The state under its lock, an open request cancelled first when it is no longer wanted.
+    fn lock(&self) -> std::sync::MutexGuard<'_, RequestState> {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *state == RequestState::Open && self.wanted.as_ref().is_some_and(|w| !w()) {
+            *state = RequestState::Cancelled;
+        }
+        state
+    }
+
     /// Return a copy of the gate's current request state.
     pub fn state(&self) -> RequestState {
-        *self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        *self.lock()
     }
 
     /// Whether the gate is `Cancelled`.
@@ -98,7 +118,7 @@ impl RequestGate {
     /// Cancel an open request, as the transport's timeout does. Returns the resulting state so a
     /// timeout that lost the race knows to consume the already-queued reply.
     pub fn cancel_if_open(&self) -> RequestState {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.lock();
         if *state == RequestState::Open {
             *state = RequestState::Cancelled;
         }
@@ -108,7 +128,7 @@ impl RequestGate {
     /// Start a request the UI answers at once, unless the transport already gave up on it: then
     /// it must not run at all. `false` when it was cancelled (or already settled).
     pub fn start(&self) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.lock();
         if *state != RequestState::Open {
             return false;
         }
@@ -120,7 +140,7 @@ impl RequestGate {
     /// then mark it replied before releasing the gate. `None` means the transport cancelled it or
     /// it was already committed; the closure must not have run then.
     pub fn commit<T>(&self, finish: impl FnOnce() -> T) -> Option<T> {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.lock();
         if *state != RequestState::Open {
             return None;
         }
@@ -547,7 +567,10 @@ pub fn background(app: &mut FigApp, ctx: &Context) {
     {
         crate::control_async::poll(app, ctx);
         let roots = app.automation_roots.clone();
-        let calls = app.chat.take_bridge_calls(roots);
+        // The mode of the window the turn works in, not of the main window.
+        let turn_window = app.chat.turn_window().unwrap_or(app.windows.focused);
+        let developer_mode = crate::windows::as_window(app, turn_window, |app| crate::chat::developer_mode(app)).unwrap_or(false);
+        let calls = app.chat.take_bridge_calls(roots, developer_mode);
         app.control_queue.extend(calls);
     }
     let now = app.clock.now();
@@ -829,6 +852,14 @@ fn route_queued(app: &mut FigApp, ctx: &Context, viewport: egui::ViewportId, now
         app.control_queue.push(r);
         return;
     }
+    // An in-app agent call checks this window's mode before any path can start its work (a save
+    // or a video export runs on a worker without reaching `handle`).
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Err(e) = crate::chat::refuse_in_developer_mode(app, &r.method, &r.params) {
+        let _ = r.reply.send(ControlReply { id: r.id, result: Err(e) });
+        ctx.request_repaint();
+        return;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if crate::control_async::waits_for_save(app, &r) {
         app.control_queue.push(r);
@@ -1066,10 +1097,11 @@ fn ui_key(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String> {
     let key = p.get("key").and_then(Value::as_str).ok_or("`key` required")?;
     let m = figcraft_engine::keymap::Mods { shift: b(p, "shift"), alt: b(p, "alt"), cmd: b(p, "cmd"), ctrl: b(p, "ctrl") };
     let platform = crate::shortcuts::platform();
-    use figcraft_engine::keymap::{Context, lookup, normalize};
+    use figcraft_engine::keymap::{Context, lookup_where, normalize};
     // Text editing keys go to the editor (after the shortcuts live while editing).
     if app.session.ds().map(|d| d.text_edit.is_some()).unwrap_or(false) {
-        if let Some(bd) = lookup(platform, Context::Text, key, m).filter(|bd| (m.cmd || m.alt || m.ctrl) && crate::shortcuts::applies(app, bd)) {
+        if let Some(bd) = lookup_where(platform, Context::Text, key, m, |bd| crate::shortcuts::applies(app, bd)).filter(|_| m.cmd || m.alt || m.ctrl)
+        {
             crate::menus::invoke(app, bd.id);
             return Ok(json!({"command": bd.id}));
         }
@@ -1093,7 +1125,7 @@ fn ui_key(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String> {
         let r = crate::comments::step(app, ctx, if matches!(key, "ArrowUp" | "Up") { -1 } else { 1 });
         return Ok(json!({"comment": r.and_then(|v| v.get("id").cloned())}));
     }
-    if let Some(bd) = lookup(platform, Context::Canvas, key, m).filter(|bd| crate::shortcuts::applies(app, bd)) {
+    if let Some(bd) = lookup_where(platform, Context::Canvas, key, m, |bd| crate::shortcuts::applies(app, bd)) {
         crate::shortcuts::run_binding(app, bd.id);
         return Ok(json!({"command": bd.id}));
     }
@@ -1278,6 +1310,7 @@ fn ui_set_view(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), String>
             "agent" => crate::LeftTab::Agent,
             #[cfg(not(target_arch = "wasm32"))]
             "icons" => crate::LeftTab::Icons,
+            "shapes" => crate::LeftTab::Shapes,
             _ => crate::LeftTab::File,
         };
     }
@@ -1292,6 +1325,19 @@ fn ui_set_view(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), String>
     }
     if let Some(query) = p.get("homeSearch").and_then(Value::as_str) {
         app.ui.home_view.file_query = query.chars().take(256).collect();
+    }
+    // A folder of the project library: its page shows.
+    if let Some(id) = p.get("homeFolder").and_then(Value::as_str).filter(|id| app.session.projects.folder(id).is_some()) {
+        crate::home_projects::open_folder(app, id);
+    }
+    if let Some(kind) = p.get("homeProjectsKind").and_then(Value::as_str).and_then(crate::home_projects::KindFilter::parse) {
+        app.ui.home_view.projects.kind = kind;
+    }
+    if let Some(filter) = p.get("homeProjectsFilter").and_then(Value::as_str) {
+        app.ui.home_view.projects.filter = filter.chars().take(256).collect();
+    }
+    if let Some(view) = p.get("homeProjectsView").and_then(Value::as_str).and_then(crate::home_recents::View::parse) {
+        view.store_section(&mut app.session.prefs, "projects");
     }
     if let Some(view) = p.get("homeRecentsView").and_then(Value::as_str).and_then(crate::home_recents::View::parse) {
         view.store(&mut app.session.prefs);
@@ -1467,12 +1513,13 @@ fn ui_set_panels(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), Strin
         app.ui.expanded.clear();
     }
     // The interaction editor popover in the Prototype panel: [layer id, index]; null closes it.
+    let viewport = crate::windows::viewport(app.windows.current);
     match p.get("protoEditor") {
-        Some(Value::Null) => crate::proto_panel::open_editor(ctx, None),
+        Some(Value::Null) => crate::proto_panel::open_editor_in(ctx, viewport, None),
         Some(Value::Array(a)) => {
             let id = a.first().and_then(Value::as_u64).ok_or("protoEditor: [layer id, interaction index]")?;
             let k = a.get(1).and_then(Value::as_u64).unwrap_or(0) as usize;
-            crate::proto_panel::open_editor(ctx, Some((figcraft_doc::NodeId(id), k)));
+            crate::proto_panel::open_editor_in(ctx, viewport, Some((figcraft_doc::NodeId(id), k)));
         }
         _ => {}
     }
@@ -1489,6 +1536,10 @@ fn ui_set_panels(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), Strin
     // The preview pane in an OS window of its own (true) or over the canvas (false).
     if let Some(on) = p.get("previewWindow").and_then(Value::as_bool) {
         app.ui.preview.as_mut().ok_or("no preview is open")?.window = on;
+    }
+    // The open preview pane's following: the editor selects and shows each screen it reaches.
+    if let Some(on) = p.get("previewFollow").and_then(Value::as_bool) {
+        app.ui.preview.as_mut().ok_or("no preview is open")?.set_follow(on);
     }
     // The presentation in a window of its own: false or null closes the window, ending it.
     if matches!(p.get("presentWindow"), Some(Value::Bool(false) | Value::Null)) {
@@ -1595,6 +1646,31 @@ fn document_of(p: &Value) -> Option<&Value> {
 
 /// Run `f` with the request's `document` in front and the user's tab back afterwards, else on the
 /// tab in front (the same swap a command run in the background makes).
+/// What `ui.render` asks for: its scale, the file to write, and the layers to draw as
+/// `file.export` picks them (the ids given, else the selection, else the page).
+pub(crate) fn render_request(p: &Value) -> (f64, Option<String>, Value) {
+    let scale = p.get("scale").and_then(Value::as_f64).unwrap_or(1.0).clamp(0.01, figcraft_doc::ExportSize::MAX_SCALE);
+    let path = p.get("path").and_then(Value::as_str).map(str::to_owned);
+    let ids: Vec<figcraft_doc::NodeId> =
+        p.get("ids").and_then(Value::as_array).map(|a| a.iter().filter_map(figcraft_engine::params::id_of).collect()).unwrap_or_default();
+    let targets = if ids.is_empty() { json!({}) } else { json!({"ids": ids}) };
+    (scale, path, targets)
+}
+
+/// `ids` as a PNG drawn as the canvas draws them (a render shows the design: fills hidden from
+/// exports included), written to `path` or answered as base64 `data`.
+pub(crate) fn render_png(doc: &figcraft_doc::Document, ids: &[figcraft_doc::NodeId], scale: f64, path: Option<String>) -> Result<Value, String> {
+    use base64::Engine as _;
+    let bytes = figcraft_engine::cmd::file::design_bytes(doc, ids, figcraft_doc::ExportFormat::Png, scale).map_err(|e| e.to_string())?;
+    match path {
+        Some(path) => {
+            figcraft_engine::file_access::write(&path, &bytes).map_err(|e| e.to_string())?;
+            Ok(json!({"path": path, "bytes": bytes.len(), "format": "png"}))
+        }
+        None => Ok(json!({"format": "png", "data": base64::engine::general_purpose::STANDARD.encode(&bytes)})),
+    }
+}
+
 pub(crate) fn in_document<T>(app: &mut FigApp, p: &Value, f: impl FnOnce(&mut Session) -> Result<T, String>) -> Result<T, String> {
     let Some(target) = document_of(p) else { return f(&mut app.session) };
     let forward = app.session.bring_forward(target).map_err(|e| e.to_string())?;
@@ -1640,6 +1716,9 @@ pub fn handle(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Resul
     // panel can tell its steps from the person's (Undo answer takes back only the agent's).
     #[cfg(not(target_arch = "wasm32"))]
     {
+        // An in-app agent call checks this window's mode here, as it runs, not where it was queued.
+        let unmarked = crate::chat::refuse_in_developer_mode(app, method, p)?;
+        let p = unmarked.as_ref().unwrap_or(p);
         let ours = app.chat.running && p.get("agent").and_then(Value::as_str) == Some(figcraft_agent::AGENT_NAME);
         let before = if ours { app.chat.before_agent_call(&app.session) } else { None };
         let r = handle_method(app, ctx, method, p);
@@ -1751,17 +1830,11 @@ fn handle_method(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Re
             Ok(app.inspect())
         }
         "ui.render" => {
-            let scale = p.get("scale").and_then(Value::as_f64).unwrap_or(1.0);
-            let ids: Vec<figcraft_doc::NodeId> =
-                p.get("ids").and_then(Value::as_array).map(|a| a.iter().filter_map(figcraft_engine::params::id_of).collect()).unwrap_or_default();
-            let mut params = json!({"format": "png", "scale": scale});
-            if let Some(path) = p.get("path").and_then(Value::as_str) {
-                params["path"] = json!(path);
-            }
-            if !ids.is_empty() {
-                params["ids"] = json!(ids);
-            }
-            in_document(app, p, |s| s.execute("file.export", &params).map_err(|e| e.to_string()))
+            let (scale, path, targets) = render_request(p);
+            in_document(app, p, |s| {
+                let ids = figcraft_engine::cmd::file::export_ids(s, &targets).map_err(|e| e.to_string())?;
+                render_png(s.doc().map_err(|e| e.to_string())?, &ids, scale, path)
+            })
         }
         "app.quit" => {
             // With Keep unsaved files when quitting on, unsaved files are kept for the next start

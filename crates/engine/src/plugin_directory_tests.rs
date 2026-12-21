@@ -417,7 +417,30 @@ fn a_bundle_asking_for_more_than_the_directory_showed_is_not_installed() {
     s.execute("plugin.directory.list", &json!({"server": "ws://127.0.0.1:9/"})).unwrap();
     let err = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true})).unwrap_err().to_string();
     assert!(err.contains("other hosts"), "{err}");
+    // Sending data (API 12): an entry can't show its methods, even with its hosts.
+    let text = json!({"id": ID, "name": "Tiny", "version": "1.0.3", "author": "Ada", "main": "tiny.wasm", "api": 12, "permissions": {"access": "write", "network": {"allowedDomains": ["example.org"], "methods": ["POST"]}}}).to_string();
+    let b = Bundle { manifest: text, wasm: wasm(), assets: vec![] }.encode();
+    let mut e = entry(ID, "1.0.3", &b);
+    (e.access, e.hosts) = ("write".into(), vec!["example.org".into()]);
+    d.lock().unwrap().plugins = vec![(e, b)];
+    s.execute("plugin.directory.list", &json!({"server": "ws://127.0.0.1:9/"})).unwrap();
+    let err = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true, "hosts": ["example.org"]})).unwrap_err().to_string();
+    assert!(err.contains("sends data"), "{err}");
     assert!(s.prefs.plugins.is_empty(), "nothing was installed");
+}
+
+/// A plugin that sends data (API 12) isn't published: an entry lists hosts, not methods.
+#[test]
+fn a_plugin_that_sends_data_isnt_published() {
+    let (mut s, d) = session();
+    let dir = folder_with(
+        "send",
+        &json!({"id": ID, "name": "Tiny", "version": "1.0.0", "main": "tiny.wasm", "api": 12,
+                "permissions": {"access": "write", "network": {"allowedDomains": ["api.example.org"], "methods": ["GET", "POST"]}}}),
+    );
+    let e = publish_folder(&mut s, dir).unwrap_err().to_string();
+    assert!(e.contains("sends data"), "{e}");
+    assert!(d.lock().unwrap().requests.is_empty(), "nothing was sent");
 }
 
 /// A plugin folder whose plugin reads from `hosts`.

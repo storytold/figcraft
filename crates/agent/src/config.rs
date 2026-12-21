@@ -37,6 +37,16 @@ impl ApiKind {
         matches!(self, ApiKind::ClaudeCode | ApiKind::Codex | ApiKind::OpenCode)
     }
 
+    /// The command-line agent this connection runs (craft-agent's name for it).
+    pub fn cli_kind(self) -> Option<craft_agent::CliKind> {
+        match self {
+            ApiKind::ClaudeCode => Some(craft_agent::CliKind::ClaudeCode),
+            ApiKind::Codex => Some(craft_agent::CliKind::Codex),
+            ApiKind::OpenCode => Some(craft_agent::CliKind::OpenCode),
+            ApiKind::OpenAiCompletions | ApiKind::AnthropicMessages => None,
+        }
+    }
+
     /// The program a command-line connection runs.
     pub fn program(self) -> Option<&'static str> {
         match self {
@@ -44,6 +54,16 @@ impl ApiKind {
             ApiKind::Codex => Some("codex"),
             ApiKind::OpenCode => Some("opencode"),
             ApiKind::OpenAiCompletions | ApiKind::AnthropicMessages => None,
+        }
+    }
+}
+
+impl From<craft_agent::CliKind> for ApiKind {
+    fn from(kind: craft_agent::CliKind) -> Self {
+        match kind {
+            craft_agent::CliKind::ClaudeCode => ApiKind::ClaudeCode,
+            craft_agent::CliKind::Codex => ApiKind::Codex,
+            craft_agent::CliKind::OpenCode => ApiKind::OpenCode,
         }
     }
 }
@@ -123,6 +143,11 @@ pub struct Provider {
     pub context_window: u32,
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
+    /// The output limit an OpenAI-compatible request asks for (`max_tokens`). Set for a request
+    /// only from the limit the endpoint reports for the model, so an endpoint that reports none
+    /// (and may refuse the field) never gets it; never stored.
+    #[serde(skip)]
+    pub output_limit: Option<u32>,
     /// Whether the model reads images (screenshots of the canvas).
     #[serde(default = "default_true")]
     pub vision: bool,
@@ -159,6 +184,7 @@ impl std::fmt::Debug for Provider {
             .field("models", &self.models)
             .field("context_window", &self.context_window)
             .field("max_tokens", &self.max_tokens)
+            .field("output_limit", &self.output_limit)
             .field("vision", &self.vision)
             .field("reasoning", &self.reasoning)
             .field("price_in", &self.price_in)
@@ -178,6 +204,7 @@ impl Provider {
             models: Vec::new(),
             context_window: default_context(),
             max_tokens: default_max_tokens(),
+            output_limit: None,
             vision: true,
             reasoning: Reasoning::Auto,
             price_in: 0.0,

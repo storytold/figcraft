@@ -8,6 +8,8 @@ pub mod easing;
 #[cfg(test)]
 mod fps_tests;
 pub mod inspector;
+pub mod sound;
+mod style_menu;
 pub mod timeline;
 
 use figcraft_doc::NodeId;
@@ -38,6 +40,24 @@ pub(crate) fn icon_button(
     resp
 }
 
+/// Each frame, before the timeline may draw: it says where it is each frame it draws (for sound
+/// files dropped on it, and for [`end_frame`]).
+pub fn begin_frame(app: &mut FigApp) {
+    app.ui.motion.area = None;
+}
+
+/// Each frame, after everything drew. A timeline that didn't draw this frame (hidden interface,
+/// narrow window, home, presenting) is no longer previewing, so its sound stops at once, and the
+/// decoded files of documents that closed are let go.
+pub fn end_frame(app: &mut FigApp) {
+    if app.ui.motion.area.is_some() {
+        return;
+    }
+    timeline::end_lost_audio_drag(app);
+    app.ui.motion.sound.stop();
+    app.ui.motion.sound.keep_files_of(app.session.docs.iter().map(|d| &*d.doc));
+}
+
 /// Opens or closes Motion mode, widening the right panel to the inspector while it is open.
 ///
 /// Opening also puts the editor in the state Motion edits in: the right panel goes back to Design
@@ -49,8 +69,11 @@ pub fn set_open(app: &mut FigApp, open: bool) {
     if open == app.ui.motion_open {
         return;
     }
-    // A closed timeline never runs, so it cannot forget the last playback's frames itself.
+    // A closed timeline never runs, so it cannot forget the last playback's frames or stop its
+    // sound and decoded files itself.
     app.ui.motion.fps.reset();
+    app.ui.motion.sound.release();
+    app.ui.motion.area = None;
     if open {
         app.ui.motion_right_width = Some(app.ui.right_width);
         app.ui.right_width = inspector::WIDTH;
@@ -97,13 +120,20 @@ pub enum SelItem {
     Segment(NodeId, AnimProperty, u32),
     /// A clip bar.
     Clip(NodeId, u32),
+    /// An audio track of a page (the page, the track's id).
+    Audio(NodeId, u32),
 }
 
 impl SelItem {
     /// The layer this item belongs to.
     pub fn node(self) -> NodeId {
         match self {
-            SelItem::Layer(n) | SelItem::Track(n, _) | SelItem::Key(n, _, _) | SelItem::Segment(n, _, _) | SelItem::Clip(n, _) => n,
+            SelItem::Layer(n)
+            | SelItem::Track(n, _)
+            | SelItem::Key(n, _, _)
+            | SelItem::Segment(n, _, _)
+            | SelItem::Clip(n, _)
+            | SelItem::Audio(n, _) => n,
         }
     }
 }
@@ -141,6 +171,20 @@ pub struct LayerDrag {
     pub lo: u32,
     pub hi: u32,
     pub orig: figcraft_doc::anim::motion::NodeMotion,
+}
+
+/// An audio track drag: the track as it was when the drag began, and the end grabbed (`Move`
+/// slides it, the ends trim it).
+#[derive(Clone, Debug)]
+pub struct AudioDrag {
+    pub page: NodeId,
+    pub edge: ClipEdge,
+    pub origin_x: f32,
+    /// The timeline's length when the drag began, which it is drawn at until the drag ends: a
+    /// track dragged past the end lengthens the timeline, and the scale must not change under the
+    /// pointer.
+    pub duration_ms: u32,
+    pub orig: figcraft_doc::anim::motion::AudioTrack,
 }
 
 /// What an evaluated preview was built from. The canvas preview is rebuilt only when one of these
@@ -199,6 +243,12 @@ pub struct MotionUi {
     pub clip_drag: Option<ClipDrag>,
     /// The layer-summary drag in progress (recomputed from `orig` each frame).
     pub layer_drag: Option<LayerDrag>,
+    /// The audio track drag in progress (recomputed from `orig` each frame).
+    pub audio_drag: Option<AudioDrag>,
+    /// The page's audio tracks as they sound with the preview.
+    pub sound: sound::Sound,
+    /// Where the timeline was drawn last frame: sound files dropped there become audio tracks.
+    pub area: Option<egui::Rect>,
     /// The inspector shows the easing panel for the selected segment.
     pub easing_target: bool,
     /// A drag's interaction could not open (a read-only document, or a preview): its frames skip
@@ -206,6 +256,9 @@ pub struct MotionUi {
     pub edit_blocked: bool,
     /// The page evaluated at the playhead and what it was built from.
     pub preview: Option<(Preview, std::sync::Arc<figcraft_doc::Document>)>,
+    /// Whether the page's code shaders read `time` and `pointer`, and what that was found for
+    /// (its playhead left at 0): see [`crate::FigApp::motion_live`].
+    pub live_reads: Option<(Preview, (bool, bool))>,
     /// The frames playback has drawn, for the timeline's frame-rate readout.
     pub fps: FpsMeter,
 }

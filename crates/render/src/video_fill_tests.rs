@@ -33,9 +33,9 @@ fn shows_its_first_frame_and_plays(bytes: Vec<u8>) {
 
     let still = centre(&crate::render_node(&d, id, 1.0).unwrap());
     assert!(still < 60, "exports and the canvas show the first frame: {still}");
-    let playing = centre(&crate::render_node_at(&d, id, 1.0, 0.15).unwrap());
+    let playing = centre(&crate::render_node_at(&d, id, 1.0, crate::Live { time: 0.15, pointer: None }).unwrap());
     assert!(playing > 180, "the presenter, 150 ms in, shows the second frame: {playing}");
-    let looped = centre(&crate::render_node_at(&d, id, 1.0, 0.32).unwrap());
+    let looped = centre(&crate::render_node_at(&d, id, 1.0, crate::Live { time: 0.32, pointer: None }).unwrap());
     assert!(looped.abs_diff(still) <= 3, "past its end the clip starts again: {looped}");
 
     let (frame, next) = images::animation_clock(&d, page, 0.15).unwrap();

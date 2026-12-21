@@ -42,9 +42,10 @@ fn a_bundle_ships_every_library_it_names() {
     assert!(bundle(&["icon.png"]).check().unwrap_err().contains("Icons.figcraft"));
 }
 
-/// `permissions.teamLibraries` (API 11): links or server addresses, trimmed, with write access.
+/// `permissions.teamLibraries` (API 11): links or server addresses, trimmed; a read-only plugin may
+/// name them too (to check them for updates; enabling them is the engine's to refuse).
 #[test]
-fn team_libraries_need_api_10_and_write_access() {
+fn team_libraries_need_api_11() {
     let team = |api: u32, access: &str, links: Value| {
         Manifest::from_value(&json!({"id": "org.example.kit", "name": "Kit", "main": "kit.wasm", "api": api,
                                      "permissions": {"access": access, "teamLibraries": links}}))
@@ -53,7 +54,7 @@ fn team_libraries_need_api_10_and_write_access() {
     assert_eq!(m.permissions.team_libraries, ["127.0.0.1:7878"]);
     assert!(m.permissions.needs_approval());
     assert!(team(10, "write", json!(["127.0.0.1:7878"])).unwrap_err().contains("API 11"));
-    assert!(team(11, "read", json!(["127.0.0.1:7878"])).unwrap_err().contains("write"));
+    assert!(team(11, "read", json!(["127.0.0.1:7878"])).unwrap().permissions.needs_approval());
     for bad in [json!([""]), json!(["a b"]), json!(["h:1", "h:1"]), json!((0..17).map(|i| format!("h:{}", i + 1)).collect::<Vec<_>>())] {
         assert!(team(11, "write", bad.clone()).is_err(), "{bad}");
     }

@@ -38,8 +38,8 @@ const TEXT_ROW_H: f32 = 32.0;
 const SWATCH: f32 = 24.0;
 /// A text style's tile in the grid view.
 const TILE: egui::Vec2 = egui::vec2(54.0, 44.0);
-/// Largest size a text style's name previews at in the list (the grid's "Ag" goes to 24).
-const LIST_PREVIEW_MAX: f64 = 16.0;
+/// Size a text style's name previews at in the list (the grid's "Ag" goes to 24).
+const LIST_PREVIEW_SIZE: f64 = 16.0;
 
 /// A style slot on a layer: what a style picker lists and what a style chip shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,6 +216,15 @@ pub fn open(app: &mut FigApp, ui: &Ui, ids: &[NodeId], slot: StyleSlot) {
     app.ui.style_picker_popover = None;
     app.ui.style_picker =
         Some(Picker { slot, ids: ids.to_vec(), y, query: String::new(), edit: None, source: Source::All, colors: None, reveal: true, paint: 0 });
+}
+
+/// [`open`] from the row of paint `paint` of a Fill or Stroke `slot`: a colour variable picked
+/// binds to that paint (a style still goes on the whole slot).
+pub fn open_for_row(app: &mut FigApp, ui: &Ui, ids: &[NodeId], slot: StyleSlot, paint: usize) {
+    open(app, ui, ids, slot);
+    if let Some(p) = &mut app.ui.style_picker {
+        p.paint = paint;
+    }
 }
 
 /// Open the picker for a Selection colors row, level with the pointer: the style or colour
@@ -562,13 +571,23 @@ fn text_meta(def: &TextStyle) -> String {
     format!("{}/{}", trim_num(def.font_size), def.line_height.label())
 }
 
-/// A text style's sample (`text` in its own font at most `max` big), painted from `start` (its
-/// left, or its right end when `rtl`); falls back to plain UI text until the preview renders (or
-/// when the font is missing).
-fn text_sample(ui: &Ui, def: &TextStyle, text: &str, max: f64, start: egui::Pos2, rtl: bool, max_w: f32, max_h: f32, budget: &mut usize) {
+/// How a text style's "Ag" sample is drawn: the style at most `max` big, on the font's natural line
+/// height, since the style's own (e.g. 100 px for a 120 px title) would push the glyphs out of the tile.
+fn sample_style(def: &TextStyle, max: f64) -> TextStyle {
+    TextStyle { font_size: def.font_size.clamp(6.0, max), line_height: figcraft_doc::LineHeight::Auto, ..def.clone() }
+}
+
+/// How a text style's name is drawn in the list: only its font family, in the regular face at one
+/// size, so every name reads whatever the style's face, size, line height, spacing, case or decoration.
+fn list_title_style(def: &TextStyle) -> TextStyle {
+    TextStyle { font_family: def.font_family.clone(), font_size: LIST_PREVIEW_SIZE, ..TextStyle::default() }
+}
+
+/// `text` drawn in `shown`, painted from `start` (its left, or its right end when `rtl`); falls
+/// back to plain UI text until the preview renders (or when the font is missing).
+fn text_sample(ui: &Ui, shown: &TextStyle, text: &str, start: egui::Pos2, rtl: bool, max_w: f32, max_h: f32, budget: &mut usize) {
     let t = Tokens::get(ui.ctx());
-    let shown = TextStyle { font_size: def.font_size.clamp(6.0, max), ..def.clone() };
-    match crate::font_preview::texture(ui.ctx(), &shown, text, budget) {
+    match crate::font_preview::texture(ui.ctx(), shown, text, budget) {
         Some(tex) => {
             let left = if rtl {
                 let w = (tex.size_vec2().x / ui.ctx().pixels_per_point().max(0.5)).min(max_w.max(0.0));
@@ -632,7 +651,7 @@ fn style_row(ui: &mut Ui, s: &Style, key: Key, slot: StyleSlot, applied: bool, e
             let end_align = if rtl { Align2::LEFT_CENTER } else { Align2::RIGHT_CENTER };
             ui.painter().text(pos2(x(edit_in - 4.0), r.center().y), end_align, meta, regular(10.0), if hovered { t.menu_text } else { t.menu_dim });
             let max_w = edit_in - 12.0 - meta_w - (r.min.x + 8.0);
-            text_sample(ui, def, leaf(&s.name), LIST_PREVIEW_MAX, pos2(x(r.min.x + 8.0), r.center().y), rtl, max_w, h - 4.0, &mut out.budget);
+            text_sample(ui, &list_title_style(def), leaf(&s.name), pos2(x(r.min.x + 8.0), r.center().y), rtl, max_w, h - 4.0, &mut out.budget);
         }
         None => {
             preview(ui, Rect::from_center_size(pos2(x(r.min.x + 12.0), r.center().y), vec2(14.0, 14.0)), s, slot);
@@ -689,9 +708,8 @@ fn style_grid(ui: &mut Ui, list: &[(&Style, Key)], applied: Option<&Key>, editab
                         let sample_w = ui.painter().layout_no_wrap("Ag".into(), regular(18.0), t.menu_text).size().x;
                         text_sample(
                             ui,
-                            def,
+                            &sample_style(def, 24.0),
                             "Ag",
-                            24.0,
                             pos2(r.center().x - sample_w / 2.0, r.center().y),
                             false,
                             r.width() - 6.0,
@@ -702,11 +720,17 @@ fn style_grid(ui: &mut Ui, list: &[(&Style, Key)], applied: Option<&Key>, editab
                     None => preview(ui, r, s, StyleSlot::Fill),
                 }
                 if applied == Some(key) {
-                    ui.painter().rect_stroke(r.expand(2.0), CornerRadius::same(5), Stroke::new(2.0, crate::theme::ACCENT), egui::StrokeKind::Inside);
+                    ui.painter().rect_stroke(
+                        r.expand(2.0),
+                        CornerRadius::same(5),
+                        // The grid sits on the picker's menu surface, not the panel.
+                        Stroke::new(2.0, crate::theme::accent_over(&t, t.menu)),
+                        egui::StrokeKind::Inside,
+                    );
                     // A check badge in the corner, as the list checks the applied style: readable
                     // over any swatch, and not only a colour.
                     let badge = pos2(r.max.x - 5.0, r.max.y - 5.0);
-                    ui.painter().circle_filled(badge, 6.0, t.accent);
+                    ui.painter().circle(badge, 6.0, t.accent, Stroke::new(1.0, t.accent_edge));
                     icons::paint(ui.painter(), Rect::from_center_size(badge, vec2(8.0, 8.0)), Icon::Check, t.accent_on);
                     crate::variable_ui::reveal_if_asked(ui, r);
                 } else if resp.hovered() && !text {
@@ -770,10 +794,10 @@ fn listing(app: &FigApp, ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut 
     let (hr, _) = ui.allocate_exact_size(vec2(W, 24.0), Sense::hover());
     // Its buttons from the row's end: the right, or the left when mirrored.
     let rtl = widgets::rtl(ui);
-    let mut x = hr.max.x - 24.0;
+    let mut end = hr.max.x;
     let mut slot_rect = || {
-        let r = widgets::flip_rect(rtl, hr, Rect::from_min_size(pos2(x, hr.min.y), vec2(24.0, 24.0)));
-        x -= 26.0;
+        let r = widgets::flip_rect(rtl, hr, Rect::from_min_size(pos2(end - 24.0, hr.min.y), vec2(24.0, 24.0)));
+        end -= 26.0;
         r
     };
     let create_tip = if slot == StyleSlot::Text { tr("Create style from the selected text") } else { tr("Create style") };
@@ -790,8 +814,16 @@ fn listing(app: &FigApp, ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut 
             out.act = Some(Act::ToggleView);
         }
     }
-    ui.add_space(4.0);
-    let r = ui.add(egui::TextEdit::singleline(&mut p.query).hint_text(tr("Search")).font(regular(11.0)).desired_width(W));
+    let search_label = if slot.paints() { tr("Search color styles and variables") } else { tr("Search") };
+    let search = egui::TextEdit::singleline(&mut p.query).hint_text(tr("Search")).font(regular(11.0)).desired_width(W);
+    let r = if slot.paints() {
+        let rect = widgets::flip_rect(rtl, hr, Rect::from_min_max(hr.min, pos2(end - 4.0, hr.max.y)));
+        ui.place(rect, search.desired_width(rect.width()))
+    } else {
+        ui.add_space(4.0);
+        ui.add(search)
+    };
+    crate::a11y::text(&r, search_label, &p.query);
     crate::widgets::select_all_on_focus(ui, &r, &p.query);
     if !r.has_focus() && !crate::a11y::field_focused(ui.ctx()) {
         r.request_focus();
@@ -855,7 +887,7 @@ fn listing(app: &FigApp, ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut 
     }
     area.show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        if sources.iter().all(|(_, l)| l.is_empty()) {
+        if colors.is_empty() && sources.iter().all(|(_, l)| l.is_empty()) {
             let any = library::local_styles(doc).any(|s| slot.holds(&s.kind));
             let hint = match (any, slot) {
                 (true, _) => tr("No matching styles"),
@@ -872,7 +904,7 @@ fn listing(app: &FigApp, ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut 
                 caption(ui, &l.manifest.name);
             } else if list.is_empty() {
                 continue;
-            } else if sources.len() > 1 {
+            } else if !colors.is_empty() || sources.len() > 1 {
                 caption(ui, tr("This file"));
             }
             let lib_id = lib.map(|l| l.manifest.id.clone());
@@ -1062,7 +1094,7 @@ fn text_sample_header(ui: &mut Ui, def: &TextStyle, out: &mut Frame) {
     let t = Tokens::get(ui.ctx());
     let (r, _) = ui.allocate_exact_size(vec2(W, 40.0), Sense::hover());
     ui.painter().rect_filled(r, CornerRadius::same(5), Color32::from_white_alpha(14));
-    text_sample(ui, def, "Ag", 28.0, pos2(r.min.x + 10.0, r.center().y), false, 60.0, r.height() - 4.0, &mut out.budget);
+    text_sample(ui, &sample_style(def, 28.0), "Ag", pos2(r.min.x + 10.0, r.center().y), false, 60.0, r.height() - 4.0, &mut out.budget);
     let summary = format!("{} {}\n{}", def.font_family, def.font_style, text_meta(def));
     let g = ui.painter().layout(summary, regular(10.5), t.menu_dim, W - 80.0);
     ui.painter().galley(pos2(r.min.x + 72.0, r.center().y - g.size().y / 2.0), g, t.menu_dim);
@@ -1230,7 +1262,7 @@ fn text_property_fields(ui: &mut Ui, doc: &Document, style: &Style, def: &TextSt
 
 /// The font menu: Apply variable, then the installed fonts. Picking a font keeps its style when the
 /// family has one, else falls back to Regular or the first style.
-fn font_family_menu(ui: &Ui, id: &str, def: &TextStyle, family_resp: &Response, out: &mut Frame) {
+fn font_family_menu(ui: &Ui, doc: &Document, id: &str, def: &TextStyle, family_resp: &Response, out: &mut Frame) {
     let apply_variable = |ui: &mut Ui| {
         let picked = crate::right::menu_item(ui, tr("Apply variable"), "");
         if picked {
@@ -1241,7 +1273,8 @@ fn font_family_menu(ui: &Ui, id: &str, def: &TextStyle, family_resp: &Response, 
         }
         picked
     };
-    if let Some(f) = crate::typography::font_picker(ui, family_resp, Some(&def.font_family), 260.0, apply_variable).and_then(|p| p.picked) {
+    if let Some(f) = crate::typography::font_picker(ui, family_resp, Some(&def.font_family), 260.0, Some(doc), apply_variable).and_then(|p| p.picked)
+    {
         set_text(def, id, out, |d| {
             d.font_family = f.clone();
             let styles = figcraft_text::family_styles(&f);
@@ -1283,7 +1316,7 @@ fn text_properties(ui: &mut Ui, doc: &Document, style: &Style, def: &TextStyle, 
     // The dropdowns' menus open outside the dark scope (they're regular popups).
     let (family_resp, style_resp) = crate::theme::on_dark(ui, |ui| text_property_fields(ui, doc, style, def, out));
     if let Some(family_resp) = family_resp {
-        font_family_menu(ui, id, def, &family_resp, out);
+        font_family_menu(ui, doc, id, def, &family_resp, out);
     }
     if let Some(sr) = style_resp {
         font_style_menu(id, def, &sr, out);
@@ -1391,6 +1424,13 @@ fn editor(ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut Frame) {
                 }
             }
             StyleKind::Text { style: def, .. } => text_properties(ui, doc, &style, def, out),
+            StyleKind::Animation { animation: a } => {
+                let label = trf(
+                    "{kind} · {duration} ms · delay {delay} ms · {easing}",
+                    &[("kind", &tr(a.kind.name())), ("duration", &a.duration_ms), ("delay", &a.delay_ms), ("easing", &tr(a.easing.name()))],
+                );
+                property_row(ui, &label, None, slot);
+            }
         }
     });
     ui.add_space(8.0);

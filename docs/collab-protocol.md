@@ -8,7 +8,7 @@ embeds, invite links, document sync end to end (several apps edit one file), liv
 selections, avatars and follow. **Step 3 is implemented**: per-user undo and redo, rejection
 handling and offline queueing with reconnect (`crates/collab`, wired into the engine's live
 session and the transport). **Step 4 is implemented**: the browser build joins sessions a desktop
-app hosts and publishes files to a server, and `figcraft://` invite links open the app and join. Styles, variables, collections,
+app hosts and publishes files to a server, and `figcraft://` invite links open the app's Join dialog. Styles, variables, collections,
 modes and comments created in a session take ids from their creator's id space, and others' text
 carets, cursor chat and spotlights show live (see Presence). **Step 5 is implemented**: the
 standalone `figcraft-server` (`apps/figcraft-server`, running it: [`server.md`](server.md)) keeps
@@ -257,6 +257,16 @@ gets a level it can't read. This build reads a level it doesn't know (a later on
 both encodings. An older server can't read `Admin createLink` with the `comment` access: the app
 asks for the comment link on a connection of its own and shares without one when it fails.
 
+**Link expiry** came later within version 2 the same way. `Admin createExpiringLink {file, access,
+label, expires}` makes a link that stops opening at `expires` (seconds since 1970, UTC; later than
+now); a hello or library connection with it after that is `Refused` with the date it expired. A
+managing or hosting client that reads a link's expiry says so with the word `link-expiry` in its
+`client_version`, and gets `Admin linksWithExpiry [link]` and `linkWithExpiry {link, token}`, each
+link with `expires` (null: never), in place of `links` and `link`. Those, `published` and `hosted`
+encode a link as before, without it, so an older app reads them unchanged. The app sends
+`createExpiringLink` only when an expiry is asked for: an older server can't read it, and the app
+says the server can't make links that expire.
+
 **Open hosting and reports** came later within version 2 the same way. A connection that opens
 with `OpenHosting` asks a server about its hosting, publishes without the key when the server is
 open to the public, or manages one file with its owner token; a server older than that can't read
@@ -281,6 +291,40 @@ so everything an older peer reads is unchanged. A server from before it can't re
 refuses the connection ("that message couldn't be read"): the app then shows the files it has
 recorded as they are, without their state on the server. An older app never sends it.
 
+**The image cache** came later within version 2 the same way (#1313). A file that is mostly
+pictures is mostly image bytes, and every welcome used to carry all of them. A client that keeps the
+images it has seen by content hash (the browser build, in IndexedDB) says so with the word
+`image-cache` in its hello's `client_version`; the desktop app doesn't, and gets whole welcomes as
+before. Such a client's welcome is `CatchUp::Lean {base, images}`: `base` is the document (a delta
+snapshot, packed or plain snapshot as the other words say) without the images whose key is a
+content hash, and `images` lists those by key, size and length. The client takes the bytes from its
+cache and asks for the rest with `Images {keys}` (at most 1,024 keys a request; the browser asks for
+at most 8 MiB at a time and has at most 32 MiB on its way, an image bigger than that going alone
+once nothing else is); the server answers with `Images {images, missing, done}` in as many messages
+as its message size limit takes, raw bytes rather than base64, each key once, `missing` naming keys
+the file no longer holds (a batch after the welcome removed them); a key that isn't a content hash
+gets no answer, so the answer fits the limit whatever is asked for. An image too big for one such
+message stays in `base`. A `Lean` inside a `Lean` is refused while it is read. The document and the
+images left out of it share the limits a whole welcome has: the client refuses a lean welcome whose
+`base` and listed images together exceed its message size limit, and one whose delta snapshot and
+listed images (keys and bytes) together exceed the 512 MiB a delta snapshot's reader may build; the
+server sends `base` as a delta snapshot only within that ceiling and as a snapshot otherwise. The
+client holds at most 65,536 messages behind a lean welcome, and no more bytes of them in all than
+its size limit for one message from the server (1 GiB by default). The
+connection holds the welcome and everything after it until every image is there, checks that each
+image is as long as the welcome said and that its bytes hash to its key before keeping or showing
+it (a server that sends anything else ends the join; bytes from the cache that fail the check are
+asked of the server instead, and the browser copies a cached image out of IndexedDB only if it is
+as long as the welcome says, each key once, so a lookup never holds more than the images listed),
+and only then hands the engine the welcome with the images filled in,
+so the engine and the sync client see a whole document as before. Images in later batches are kept
+too. A cache that doesn't answer within 10 s is given up on (every image is asked for). The
+image-less base is small even for a large file, so the server keeps it cached per sequence number
+(up to 16 MiB, like the whole document's). A file opened a second
+time in the same browser moves only what changed. A reconnecting client's catch-up by batches is
+unchanged. The new variants go at the end of their enums, so nothing an older peer reads changes;
+an older server never sends `Lean`, so a new client never asks it for images.
+
 **Encoding (decided):** a binary message is a 1-byte wire version followed by **postcard** (serde),
 which is compact and needs no schema files. Property values inside are compact JSON text: the
 document types use tagged and flattened serde forms that only self-describing formats can read
@@ -301,10 +345,10 @@ Client → server:
 | `Ack {seq}` | Highest sequence applied (lets the server trim per-client buffers). |
 | `Ping` | Keep-alive. |
 | `Manage {protocol, key, client_version}` | Instead of `Hello`: manage a server's files with its key. |
-| `Admin {publish {name, snapshot} \| files \| links {file} \| createLink {file, access, label} \| revoke {file, link} \| remove {file}}` | A request on a managing connection; each gets one `Admin` reply, in order. |
+| `Admin {publish {name, snapshot} \| files \| links {file} \| createLink {file, access, label} \| createExpiringLink {file, access, label, expires} \| revoke {file, link} \| remove {file}}` | A request on a managing connection; each gets one `Admin` reply, in order. |
 | `OpenLibrary {protocol, file, token, client_version}` | Instead of `Hello`: use a file's team library with one of the file's share links. |
 | `Library {fetch {have?, usage?} \| publish {archive} \| usage \| reportDetached {file, components} \| detached \| reportInserted {file, components} \| actions \| reportAssets {file, styles, variables} \| assets \| reportAssetActions {file, inserted, detached} \| assetActions}` | A request on a library connection; each gets one `Library` reply, in order. `usage` is `{file, components: [(id, instances)]}`; `reportDetached` gives the asking file's detached instances per component the same way (answered `noted`), `detached` asks for every file's. The last two are newer: a server from before them can't read them and refuses the request. |
-| `Signal {kind, text}` | Ephemeral presence, only after the server's `ready`: `chat` (the cursor chat message; empty: closed), `spotlight` (`"on"`, or empty: stopped) or `name` (your new name: the server keeps it, cleaned like a hello's, and sends everyone, you too, your `PeerJoined`; never passed on as a signal). |
+| `Signal {kind, text}` | Ephemeral presence, only after the server's `ready`: `chat` (the cursor chat message; empty: closed), `spotlight` (`"on"`, or empty: stopped), `highFive` (the client id, in decimal, of the person a hand is raised to; at most one a second per client; only from a client whose hello announced `high-fives`; the server passes it on to every such client, its sender too, as `"<id>"` or, when it met the hand `<id>` raised to the sender within 4 s on the server's clock, `"<id> clap"`: the server's verdict, never the client's) or `name` (your new name: the server keeps it, cleaned like a hello's, and sends everyone, you too, your `PeerJoined`; never passed on as a signal). |
 | `OpenPlugins {protocol, key, client_version}` | Instead of `Hello`: use the server's plugin directory; `key` empty to browse, the server key to publish too. |
 | `OpenHosting {protocol, client_version, file, owner}` | Instead of `Hello`: ask about the server's hosting; publish without the key (`Admin publish`) when it is open to the public; with a file's id and owner token, manage that file (`Admin links \| createLink \| revoke \| rename \| remove` of it). Answered with `Hosting` or `Refused`. |
 | `Admin {rename {file, name} \| listing \| reports \| block {ip} \| unblock {ip} \| blocked}` | Later managing requests: rename a file on the server, the files with what the operator moderates by, the reports, blocking addresses (an IPv6 address: its /64). Owner tokens may only rename their file. |
@@ -312,6 +356,7 @@ Client → server:
 | `Plugins {list {query} \| fetch {id, version?} \| publish {bundle} \| unpublish {id, version?}}` | A request on a plugin directory connection; each gets one `Plugins` reply, in order. `bundle` is a plugin bundle's bytes (`figcraft_plugin::bundle`). |
 | `Plugins {publishWithHosts {bundle}}` | Newer: publish a bundle whose plugin reads from the web (`permissions.network`). A client sends it only to a server that opened with `readyWithHosts`; against an older one it refuses to publish the plugin itself. |
 | `Resolve {protocol, client_version, code}` | Instead of `Hello`: ask which file a join code opens (the code's nine symbols). Answered with `Resolved`, then the server closes the connection; a code it doesn't know, too many wrong ones from the address, or a session hosted by an app is `Refused` with the reason. |
+| `Images {keys}` | Only to a server that sent a `CatchUp::Lean` welcome: the bytes of these images of the file (content-hash keys, at most 1,024; other keys are ignored). Answered with `Images`. |
 | `Admin {code {file, token}}` | A later managing request (with the server key, or the file's owner token on an open hosting connection): a new join code for the link of `file` whose token this is. A link has one code; asking again replaces it. |
 | `Admin {owned {files: [[file, owner]]}}` | A later request, on any open hosting connection (also one that named no file when it opened): what became of the files these `(file id, owner token)` pairs own, at most 200 a request. Answered with `Admin owned`. |
 
@@ -334,6 +379,7 @@ Server → client:
 | `Plugins {ready {publisher} \| list [entry] \| bundle {entry, bundle} \| published entry \| removed [version] \| failed {reason}}` | A plugin directory connection's answer: opened (with the key or not), the latest version of each plugin with the versions kept, a bundle and its entry (its SHA-256 among them), kept, unpublished, or why not. |
 | `Plugins {readyWithHosts {publisher} \| listWithHosts [entry] \| bundleWithHosts {entry, bundle} \| publishedWithHosts entry}` | Newer, sent only to a client whose `OpenPlugins` `client_version` announces `plugin-hosts`: the same answers, each entry with `hosts`, the hosts its plugin reads from the web (empty when it doesn't). The older answers carry entries without `hosts`, as an older server sends them, so an older client reads them as before (and refuses to install a plugin that reads the web). |
 | `Resolved {file, token}` | The answer to `Resolve`: the file the code opens and its link's token, which the client then joins with in an ordinary `Hello` on a new connection (so reconnects, access and revocation are the link's). |
+| `Images {images: [{key, width, height, bytes}], missing, done}` | The answer to `Images`, in one or more messages within the size limit (the last `done`): the images' raw bytes, and the keys the file no longer holds. |
 | `Admin {code {code}}` | The answer to `Admin code`: the link's new join code, shown this once (the server keeps only what it needs to recognise it). |
 | `Admin {owned [{name, links, expires?} \| null]}` | The answer to `Admin owned`, one entry per pair asked about, in order: the file's name on the server, the ids of its share links (the owner's own and the ones made for others) and its expiry; `null` when that token manages no file of that id (removed, expired, never there, or a wrong token: they read the same). |
 
@@ -497,7 +543,7 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   With another document in front (or before the welcome arrives), cursors show in page
   coordinates on whatever page you look at and nothing is outlined.
 - Colours and names: the host hands out the first free colour of an eight-colour palette and
-  "Guest N" to people without a name (Preferences ▸ Your name, `pref.userName`; also in the Share
+  "Guest N" to people without a name (Preferences ▸ Collaboration ▸ Your name, `pref.userName`; also in the Share
   popover and the Join dialog; a desktop start arrives named unless you have set one, because it
   takes the system account's name into that preference). Clearing it goes back to "Guest N" as
   before, with one exception worth knowing: clearing is not a lasting choice - the next desktop
@@ -526,9 +572,45 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   follows it); the presenter leaving or stopping ends it. While you spotlight a banner says so,
   with Stop. After a reconnect your spotlight goes out again once the host says it reads signals.
   With no accounts, anyone in a session can spotlight.
+- **High-fives.** Waving your pointer itself quickly side to side next to someone's cursor (three
+  changes of direction within a second, each stroke at least 16 pixels and more across than up
+  or down, made all along within 160 pixels of their cursor on your page, and only while View ▸
+  Multiplayer cursors shows it; agents' `collab.highFive` doesn't depend on it) raises a hand at
+  your pointer to them: a
+  `highFive` signal naming their client id, which everyone in the session sees at your cursor.
+  When they raise theirs back within 4 seconds, both hands play a short high-five (0.8 s: they
+  lean toward each other with a burst around them), then fade over half a second; a hand nobody
+  answers fades after its 4 seconds. Whether two hands met in time is the host's to say, on its
+  clock: it passes each hand on to everyone who reads high-fives, the sender included, marked
+  `clap` when it met the other's. Apps play the high-five when that arrives and never match
+  hands on their own clock, so hands held back by the network and delivered together, or late,
+  show the same high-fives on every screen. Your own hand shows at once as feedback, and each
+  hand the host passes back replaces it, in the order the host sent them. When someone leaves,
+  the hands raised to them can no longer meet one, even if they come back under the same id.
+  Reduced motion keeps the hands still, without the burst, and
+  makes them vanish without fading. A hand goes up at most once a second per person: the host
+  drops the ones that come sooner, on its own clock, and each app keeps to it for its own hands
+  (raising again sooner is refused before anything is sent). An app doesn't measure the gap again
+  for others' hands: the ones the host passed on can arrive together after a delay, and each
+  shows as it does for everyone else. Agents use `collab.highFive {peer}`;
+  `collab.peers` shows each hand that is up (`highFive: {to, clapped}`). Only the pointer's own
+  movement on the screen counts: the view panning or zooming under a still pointer never makes a
+  wave, and neither does moving with a button held or during a drag; a held button, a drag or
+  leaving the canvas starts the wave over, and so does a click, even one where the pointer
+  doesn't move.
+  High-fives are negotiated on their own, on top of signals: a client that reads them adds the
+  word `high-fives` to its hello's `client_version` (`"0.3.1 signals … high-fives"`), and a
+  server that takes them answers such a client right after its `ready` with a second `ready`
+  whose text is `highFive`. The server passes a high-five on only from and to clients that
+  announced the word, so an app that reads signals but not high-fives never gets one. An app
+  raises hands only after the host's `ready` for `highFive`: against a host that reads signals
+  but is older than high-fives, `collab.highFive` says so and nothing is sent (`highFives` in
+  `collab.peers` is false). Apps from before high-fives drop a `ready` with a text, so they never
+  take it for the plain one.
 - **Signals are presence**: never in the document, the log or a saved state; the server keeps only
   who spotlights (for newcomers). It cleans each one (unknown kinds, malformed spotlights, a
-  client's `ready` and anything over 1 KiB are dropped; chat text is cut to 100 characters with
+  high-five that doesn't name someone else in the session or comes within a second of the
+  sender's last one, a client's `ready` and anything over 1 KiB are dropped; chat text is cut to 100 characters with
   control characters replaced) and passes it on to the others that read signals; the app checks
   what arrives again before showing it. A client may send 20 signals a second on average (bursts
   of 40); more are dropped without closing the connection.
@@ -971,7 +1053,8 @@ installing: [`plugins.md`](plugins.md#plugin-directories)):
 - **Who the client is.** The hub knows each connection by its client's address: the socket's peer,
   or behind the configured reverse proxy (`trusted_proxy`) the last address of its
   `X-Forwarded-For`; an IPv6 address counts by its /64. The transport caps connections per address
-  (counted once the WebSocket handshake names the client); the server's backend refuses blocked
+  (counted once the WebSocket handshake names the client, and a direct client's connections still
+  in their handshakes, with the same cap); the server's backend refuses blocked
   addresses and limits new connections, messages and publishes per address with token buckets in a
   table of at most 10,000 addresses. A connection opened with the server key is exempt.
 - **Publishing without the key.** `OpenHosting` then `Admin publish`: the server checks the
@@ -1002,21 +1085,24 @@ installing: [`plugins.md`](plugins.md#plugin-directories)):
 *Built* (opening invite links):
 
 - The desktop app takes an invite link on its command line (`figcraft "figcraft://join?…"`): once
-  the window is up it joins (`collab.join`); a link it can't use opens the Join dialog with the
-  link and the reason. Other arguments are files, as paths or `file://` URLs.
+  the window is up the Join dialog opens with the link filled in, and the app joins
+  (`collab.join`) only when the person confirms with Join or Enter, since a page or a message can
+  also open such a link. Other arguments are files, as paths or `file://` URLs.
 - **Windows**: the app registers itself per user as the opener of `figcraft://` under
   `HKEY_CURRENT_USER\Software\Classes\figcraft` (no administrator rights): the scheme, its icon
-  and `"<figcraft.exe>" "%1"`. Preferences ▸ **Open invite links in FigCraft** (and
+  and `"<figcraft.exe>" "%1"`. Preferences ▸ Collaboration ▸ **Open invite links in FigCraft** (and
   `collab.registerLinks {on?}`) turns it on or off; it defaults to on for installed builds, which
   register on first run, and off for builds from source (inside a Cargo build directory, or debug
   builds), which leave any registration alone. Turning it off removes only this copy's
   registration. The registry sits behind a trait, so tests use a fake.
-- **macOS**: the bundle declares the scheme (`CFBundleURLTypes`), so links open FigCraft; the
-  link itself arrives as an Apple Event, which the windowing layer doesn't pass on yet, so the app
-  opens without joining (paste the link) until it does.
+- **macOS**: the bundle declares the scheme (`CFBundleURLTypes`), so links open FigCraft. The
+  link arrives as a GetURL ('GURL') Apple event rather than on the command line, both at launch
+  and to the app already running; `fmv-macos-events` (0.2) hands it over and the link goes where
+  a link on the command line goes (#960).
 - **Linux and FreeBSD**: the desktop entry declares `x-scheme-handler/figcraft` and passes URLs
-  (`%U`); the app joins from its command line.
-- An app that is already running doesn't receive the link: a second window starts and joins.
+  (`%U`); the app takes the link from its command line.
+- On Windows and Linux an app that is already running doesn't receive the link: a second window
+  starts and shows the Join dialog. On macOS the running app receives it and shows the dialog.
 
 ## Offline and reconnect
 
@@ -1043,7 +1129,8 @@ Decisions, as built:
   up to 16 MiB compressed; breaking `FieldDelta` additions bump the version/capability word),
   `CatchUp::Packed` (`message::pack` / `unpack`: deflate at its fastest level on the hub's thread)
   for older clients that announced `packed`, and uncompressed `CatchUp::Snapshot` for the oldest
-  clients.
+  clients; for clients that announced `image-cache`, any of these without the bytes of its
+  content-addressed images, inside `CatchUp::Lean` (see *The image cache*).
 - **What happened to the batches in flight.** The server remembers per client the last batch id it
   processed and the latest refused ids (at most 1 024). Batches up to that id that the catch-up
   doesn't confirm were refused (the user is told); the others are sent again, in order, keeping
@@ -1191,7 +1278,7 @@ chooses to share on the network; the default is the invite link with a random to
    resuming connection), followed by client-scoped ids for document-level objects and remote text
    carets on the canvas.
 4. **Browser client** (WebSocket through `web-sys`). **Done** (the web build joins
-   desktop-hosted sessions and publishes files to a server, #917; `figcraft://` links open the desktop app and join).
+   desktop-hosted sessions and publishes files to a server, #917; `figcraft://` links open the desktop app's Join dialog).
 5. **Standalone `figcraft-server`** with persistence, compaction, share links and permissions.
    **Done** (`apps/figcraft-server` on the shared hub; edit and view links, the server key,
    publishing from the app; see [`server.md`](server.md)), followed by open hosting for a public
@@ -1202,7 +1289,7 @@ chooses to share on the network; the default is the invite link with a random to
 
 ## Binary and deferred images (native extension, 2026-10-20)
 
-An echoed `X-FigCraft-Assets: figcraft.assets.v2` header
+An echoed `X-FigCraft-Assets: figcraft.assets.v3` header
 enables binary image uploads and deferred image downloads on native connections. The browser
 currently keeps the complete legacy document. An older client or server also keeps the legacy
 base64 image entries on the same connection; there is no edit replay during negotiation.
@@ -1317,7 +1404,7 @@ ceiling. Queue, receive, archive and decoding budgets are unchanged.
 
 ## Progressive display previews (native extension)
 
-An echoed `X-FigCraft-Previews: figcraft.previews.v2` header on a resource connection enables
+An echoed `X-FigCraft-Previews: figcraft.previews.v3` header on a resource connection enables
 batched requests for disposable display-sized PNGs. No chunk/transfer header is required.
 The host validates file membership and size buckets, generates previews with bounded workers
 outside the hub (disk-cache reads of sources and originals too), and retains a bounded memory cache. Guests validate outstanding requests,

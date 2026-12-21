@@ -2,9 +2,9 @@
 
 use figcraft_color::{Color, Paint};
 use figcraft_doc::{
-    AutoLayout, Brush, ChildLayout, DecorationStyle, DevStatus, Document, Effect, GridTrack, LayoutMode, LetterSpacing, LineHeight, ListStyle,
-    MAX_LIST_INDENT, MaskType, Node, NodeId, NodeKind, Sizing, StrokeCap, StrokeProps, TextAutoResize, TextCase, TextData, TextDecoration,
-    TextPosition, WidthPoint, WidthPreset, WidthProfile, style_weight, valid_axis_tag, valid_feature_tag,
+    AutoLayout, Brush, ChildLayout, DecorationStyle, DevStatus, Document, DynamicStroke, Effect, GridTrack, LayoutMode, LetterSpacing, LineHeight,
+    ListStyle, MAX_LIST_INDENT, MaskType, Node, NodeId, NodeKind, Repeat, Sizing, StrokeCap, StrokeProps, TextAutoResize, TextCase, TextData,
+    TextDecoration, TextPosition, WidthPoint, WidthPreset, WidthProfile, style_weight, valid_axis_tag, valid_feature_tag,
 };
 use figcraft_geom::{Affine, Point};
 use serde_json::{Map, Value, json};
@@ -18,8 +18,8 @@ pub const STROKE_SIDES: [&str; 4] = ["strokeTopWeight", "strokeRightWeight", "st
 /// Keys `node.set` understands (documented for agents).
 pub const KEYS: &str = "name, visible, locked, opacity (0-1 or \"50%\"), blend, x, y (relative to the parent frame; groups don't count), width, height, rotation (degrees), absoluteRotation (degrees on the page: the layer's angle plus its parents', what the Design panel's field shows; one of the two per call), \
 fills (paints or colours; gradients as {type: linearGradient|radialGradient|angularGradient|diamondGradient, stops: [\"#hex\", ...], from?, to?} too), fill (colour, {$var: variable id or name}, or \"none\"/null: no fill), strokes, stroke (colour, {$var: variable id or name}, or \"none\"/null: no stroke), strokeWeight, strokeAlign (inside|center|outside), strokeSides [t,r,b,l], strokeTopWeight / strokeRightWeight / strokeBottomWeight / strokeLeftWeight (one side; turns on individual strokes), \
-strokeCap / startCap / endCap, strokeJoin, miterAngle (degrees: sharper joins bevel; or miterLimit as a ratio), dashes [..], dashCap (none|round|square; null: dashes take startCap and endCap), widthProfile (preset uniform|wedge|taper|eye|rounded|pinch, [[t, scale], ...] or null), brush (preset id, {preset, spacing, sizeJitter, rotationJitter, scatter, seed} or null), cornerRadius (n or [tl,tr,br,bl]), cornerStyle (round|chamfer|concave|notch), cornerSmoothing (0-1), effects, \
-clip, isMask, maskType (alpha|vector|luminance), showMask (the mask draws as a layer too, under what it masks), layout (null|horizontal|vertical|grid|{...}), gap, crossGap, padding (n or [t,r,b,l]), paddingTop/Right/Bottom/Left, \
+strokeCap / startCap / endCap, strokeJoin, miterAngle (degrees: sharper joins bevel; or miterLimit as a ratio), dashes [..], dashCap (none|round|square; null: dashes take startCap and endCap), widthProfile (preset uniform|wedge|taper|eye|rounded|pinch, [[t, scale], ...] or null), brush (preset id, {preset, spacing, sizeJitter, rotationJitter, scatter, seed, reversed} or null), dynamicStroke (a hand-drawn wobble: {frequency? (turns per 100 px, 0.1-100), wiggle? (px, 0-100), smoothing? (0-1)}: keys left out keep the layer's values; wiggle 0, null or false turns it off; true for the defaults), cornerRadius (n or [tl,tr,br,bl]), cornerStyle (round|chamfer|concave|notch), cornerSmoothing (0-1), effects, \
+clip, isMask, maskType (alpha|vector|luminance), showMask (the mask draws as a layer too, under what it masks), repeat (a group draws its layers again: {kind: radial|horizontal|vertical, count (1-1000, its own place included), offset (radial: from the group centre to the circle centre; row or column: the gap)} or null), layout (null|horizontal|vertical|grid|{...}), gap, crossGap, padding (n or [t,r,b,l]), paddingTop/Right/Bottom/Left, \
 mainAlign (min|center|max, or the auto gaps spaceBetween|spaceAround|spaceEvenly), crossAlign (min|center|max|baseline: first text baselines, horizontal layouts), contentAlign (wrapped lines: auto = packed where crossAlign says | spaceBetween), wrap (rows of a horizontal layout, columns of a vertical one), strokesIncluded (the frame's inside stroke takes up space), reverseZ (canvas stacking: true = first on top), \
 columnGap / rowGap (aliases of gap / crossGap), gridColumns, gridRows, columnTracks / rowTracks ([120 | \"1fr\" | \"auto\" | {sizing, value}]), \
 gridColumn / gridRow (0-based cell anchor, null = auto), gridColumnSpan, gridRowSpan, gridAlignH / gridAlignV (a grid child's alignment in its cell: min|center|max, auto/null = the frame's), sizingH / sizingV (fixed|hug|fill), \
@@ -34,7 +34,7 @@ fontVariations / variationSettings ({axis: number}, e.g. {\"wght\": 550, \"wdth\
 path (a vector's SVG path data: replaces its geometry, keeping the layer, its paints, styles and bindings; width/height in the same call scale it as \
 node.create does; its own box goes at the layer's x/y, or with x/y given, at x + its left edge and y + its top as node.create places it), pointCount, innerRadius, arcStart, arcSweep, \
 arcInner, booleanOperation (a boolean group's operation, or an operand's own; null: the group's), operandOperation (a layer in a boolean \
-group: how it combines with the operands below it; null: the group's), constrainProportions, description, interactions, overflow, pluginData {k: v}";
+group: how it combines with the operands below it; null: the group's), constrainProportions, description, docsUrl (a component's or set's documentation link: https:// or http://; \"\" or null removes it), markdown (a document's Markdown source), interactions, overflow, pluginData {k: v}";
 
 /// CRLF, bare CR, U+2028 and U+2029 become LF, the only line ending text layout understands (editor insertion does the same).
 pub(crate) fn normalize_line_endings(s: &str) -> String {
@@ -231,9 +231,9 @@ pub(crate) const WIDTH_PROFILE_HELP: &str = "widthProfile: a preset (uniform|wed
 /// The stroke caps `strokeCap`, `startCap` and `endCap` take (every [`StrokeCap`]).
 pub(crate) const STROKE_CAP_HELP: &str = "none|round|square|lineArrow|triangleArrow|reversedTriangle|circleFilled|diamondFilled";
 
-pub(crate) const BRUSH_HELP: &str = "brush: a preset (taper|ink|ribbon|bristle: stretched; dots|stars|confetti|leaves: scattered), {preset, spacing? (× weight), sizeJitter? (0-1), rotationJitter? (0-1), scatter? (0-4 × weight), seed?}, or null (a plain stroke)";
+pub(crate) const BRUSH_HELP: &str = "brush: a preset (taper|ink|ribbon|bristle: stretched; dots|stars|confetti|leaves: scattered), {preset, spacing? (× weight), sizeJitter? (0-1), rotationJitter? (0-1), scatter? (0-4 × weight), seed?, reversed? (true: drawn from the path's end to its start)}, or null (a plain stroke)";
 
-/// A brush from a preset id, `{preset, spacing?, sizeJitter?, rotationJitter?, scatter?, seed?}`
+/// A brush from a preset id, `{preset, spacing?, sizeJitter?, rotationJitter?, scatter?, seed?, reversed?}`
 /// or null. `Some(None)` = no brush; `None` = not a brush (or an unknown preset).
 pub fn brush_of(v: &Value) -> Option<Option<Brush>> {
     let b = match v {
@@ -243,6 +243,26 @@ pub fn brush_of(v: &Value) -> Option<Option<Brush>> {
         _ => return None,
     };
     figcraft_pathops::brush::preset(&b.preset).map(|_| Some(b.sanitized()))
+}
+
+pub(crate) const DYNAMIC_HELP: &str = "dynamicStroke: {frequency? (turns per 100 px of path, 0.1-100), wiggle? (how far the line strays, px, 0-100; 0 turns it off), smoothing? (0-1: sharp to round turns)} (keys left out keep the layer's values, else the defaults), true (the defaults), or null/false (follows the path)";
+
+/// A dynamic stroke from `{frequency?, wiggle?, smoothing?}` (keys left out keep `current`'s
+/// values, else the defaults), true (the defaults), or null/false. No wiggle is none.
+/// `Some(None)` = none; `None` = not a dynamic stroke.
+pub fn dynamic_of(v: &Value, current: Option<&DynamicStroke>) -> Option<Option<DynamicStroke>> {
+    let d = match v {
+        Value::Null | Value::Bool(false) => return Some(None),
+        Value::Bool(true) => DynamicStroke::default(),
+        Value::Object(o) => {
+            let Ok(Value::Object(mut merged)) = serde_json::to_value(current.copied().unwrap_or_default()) else { return None };
+            merged.extend(o.iter().map(|(k, v)| (k.clone(), v.clone())));
+            serde_json::from_value::<DynamicStroke>(Value::Object(merged)).ok()?
+        }
+        _ => return None,
+    };
+    let d = d.sanitized();
+    Some((d.wiggle > 0.0).then_some(d))
 }
 
 /// A width profile from a preset name, points (`[[t, scale] | [t, left, right], ...]` or
@@ -628,7 +648,12 @@ fn apply_geometry(
 /// The `look` properties of `apply`; `false` when `k` is not one of them.
 fn apply_look(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) -> Result<bool> {
     match k {
-        "name" => doc.get_mut(id)?.name = string_val(v).ok_or_else(|| bad(cmd, "`name` must be a string"))?,
+        "name" => {
+            let name = string_val(v).ok_or_else(|| bad(cmd, "`name` must be a string"))?;
+            let n = doc.get_mut(id)?;
+            n.name = name;
+            crate::cmd::edit::rename_content::mark_named(n);
+        }
         "visible" => {
             let visible = v.as_bool().ok_or_else(|| bad(cmd, "`visible` must be a boolean"))?;
             doc.get(id)?;
@@ -712,6 +737,10 @@ fn apply_look(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) -> 
         }
         "widthProfile" => doc.get_mut(id)?.stroke.width_profile = width_profile_of(v).ok_or_else(|| bad(cmd, WIDTH_PROFILE_HELP))?,
         "brush" | "strokeBrush" => doc.get_mut(id)?.stroke.brush = brush_of(v).ok_or_else(|| bad(cmd, BRUSH_HELP))?,
+        "dynamicStroke" => {
+            let stroke = &mut doc.get_mut(id)?.stroke;
+            stroke.dynamic = dynamic_of(v, stroke.dynamic.as_deref()).ok_or_else(|| bad(cmd, DYNAMIC_HELP))?.map(Box::new);
+        }
         _ => return Ok(false),
     }
     Ok(true)
@@ -751,6 +780,23 @@ fn apply_corners(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) 
         "clip" | "clipsContent" => doc.get_mut(id)?.clip = v.as_bool().ok_or_else(|| bad(cmd, "`clip` must be a boolean"))?,
         "isMask" => doc.get_mut(id)?.is_mask = v.as_bool().ok_or_else(|| bad(cmd, format!("`{k}` must be a boolean")))?,
         "showMask" => doc.get_mut(id)?.show_mask = v.as_bool().ok_or_else(|| bad(cmd, format!("`{k}` must be a boolean")))?,
+        "repeat" => {
+            let r: Option<Repeat> =
+                serde_json::from_value(v.clone()).map_err(|_| bad(cmd, "repeat: null or {kind: radial|horizontal|vertical, count, offset}"))?;
+            if r.is_some_and(|r| !(1..=Repeat::MAX_COUNT).contains(&r.count) || !r.offset.is_finite()) {
+                return Err(bad(cmd, format!("repeat: count 1-{} and a finite offset", Repeat::MAX_COUNT)));
+            }
+            // An instance's layers are rebuilt from its main component, which keeps no repeat of theirs.
+            if crate::components::inside_instance(doc, id) {
+                let name = &doc.get(id)?.name;
+                return Err(bad(cmd, format!("repeat: \"{name}\" is inside an instance: edit its main component, or detach the instance")));
+            }
+            let n = doc.get_mut(id)?;
+            if r.is_some() && !matches!(n.kind, NodeKind::Group) {
+                return Err(bad(cmd, "repeat: only groups repeat"));
+            }
+            n.repeat = r.map(Box::new);
+        }
         "devStatus" => {
             let st = if v.is_null() {
                 Some(DevStatus::None)
@@ -973,6 +1019,13 @@ fn apply_meta(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) -> 
         "overflow" => doc.get_mut(id)?.overflow = enum_of(v).ok_or_else(|| bad(cmd, "overflow: none|horizontal|vertical|both"))?,
         "scrollPosition" => doc.get_mut(id)?.scroll_position = enum_of(v).ok_or_else(|| bad(cmd, "scrollPosition: scrolls|fixed|sticky"))?,
         "constrainProportions" => doc.get_mut(id)?.constrain_proportions = v.as_bool().ok_or_else(|| bad(cmd, format!("`{k}` must be a boolean")))?,
+        "markdown" => {
+            let source = crate::markdown_doc::source_of(cmd, v)?;
+            match &mut doc.get_mut(id)?.markdown {
+                Some(md) => *md = source.into(),
+                None => return Err(bad(cmd, "markdown applies to documents")),
+            }
+        }
         _ => return Ok(false),
     }
     Ok(true)
@@ -1140,6 +1193,20 @@ fn apply_shape(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) ->
             NodeKind::Component { description, .. } | NodeKind::ComponentSet { description } => *description = string_val(v).unwrap_or_default(),
             _ => return Err(bad(cmd, "description applies to components")),
         },
+        "docsUrl" => {
+            // Empty or null clears it; anything else must be a web link.
+            let url = match v {
+                Value::Null => String::new(),
+                Value::String(s) if s.trim().is_empty() => String::new(),
+                Value::String(s) => crate::doc_urls::check_docs_url(s).map_err(|e| bad(cmd, format!("docsUrl: {e}")))?,
+                _ => return Err(bad(cmd, "docsUrl is an https:// or http:// link")),
+            };
+            let n = doc.get_mut(id)?;
+            if !matches!(n.kind, NodeKind::Component { .. } | NodeKind::ComponentSet { .. }) {
+                return Err(bad(cmd, "docsUrl applies to components"));
+            }
+            n.docs_url = (!url.is_empty()).then(|| figcraft_doc::Shared::new(url));
+        }
         "pluginData" => {
             let n = doc.get_mut(id)?;
             if let Some(o) = v.as_object() {
@@ -1318,7 +1385,7 @@ pub fn override_group(k: &str) -> &'static str {
         "fills" | "fill" => "fills",
         "strokes" | "stroke" | "strokeWeight" | "strokeAlign" | "dashes" | "dashCap" | "strokeCap" | "startCap" | "endCap" | "strokeJoin"
         | "strokeSides" | "strokeTopWeight" | "strokeRightWeight" | "strokeBottomWeight" | "strokeLeftWeight" | "miterLimit" | "miterAngle"
-        | "widthProfile" | "brush" | "strokeBrush" => "strokes",
+        | "widthProfile" | "brush" | "strokeBrush" | "dynamicStroke" => "strokes",
         "effects" => "effects",
         "opacity" | "blend" | "blendMode" => "opacity",
         "visible" => "visible",
@@ -1344,7 +1411,7 @@ pub fn override_group(k: &str) -> &'static str {
     }
 }
 
-fn string_val(v: &Value) -> Option<String> {
+pub(crate) fn string_val(v: &Value) -> Option<String> {
     match v {
         Value::String(s) => Some(s.clone()),
         Value::Number(n) => Some(n.to_string()),

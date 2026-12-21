@@ -100,7 +100,7 @@ fn on_canvas(u: &mut Ui, id: NodeId) -> (Arc<Document>, f64) {
 
 /// The mean brightness of layer `id` as `doc` draws it.
 fn brightness(doc: &Document, id: NodeId) -> f64 {
-    let pix = figcraft_render::render_node_at(doc, id, 1.0, 0.0).unwrap();
+    let pix = figcraft_render::render_node(doc, id, 1.0).unwrap();
     let px = pix.data();
     px.chunks(4).map(|c| f64::from(c[1])).sum::<f64>() / (px.len() / 4) as f64
 }

@@ -18,6 +18,7 @@ mod autopan;
 mod background;
 mod builder;
 mod drag_sprite;
+mod grid_clip;
 pub(crate) mod input;
 pub(crate) use input::release_fields_for_press;
 mod outline;
@@ -33,14 +34,18 @@ pub use input::open_context_menu;
 pub(crate) use outline::{TextOnScreen, node_quad};
 use overlays::{accent, overlays};
 use render::{JobKey, request_render, shows};
+pub(crate) use rulers::RULER;
 pub use rulers::fmt;
 pub(crate) use rulers::{status_badge, status_label};
 pub mod board_bar;
 pub mod board_connect;
 pub mod board_facilitate;
 pub mod board_fit;
+pub mod board_mention;
 pub mod comments;
+pub(crate) mod crop_bar;
 pub mod cursors;
+pub mod frame_add;
 pub mod frame_labels;
 pub mod frame_stats;
 pub mod guides;
@@ -49,15 +54,22 @@ pub(crate) mod ink_bar;
 pub mod live_text;
 pub mod measure_overlay;
 pub mod mind_handles;
+pub mod place_queue;
 pub mod proto_canvas;
 pub mod render_worker;
 pub(crate) mod selection_spacing;
 pub mod stamp_wheel;
+pub(crate) mod sticker_picker;
 pub mod variant_add;
 pub mod widget_bar;
 
 pub struct CanvasState {
     pub rect: Rect,
+    /// The window's content rect at the last pass: a canvas that changes inside the same window
+    /// changed with the panels around it.
+    window: Rect,
+    /// The file ([`figcraft_engine::DocState::uid`]) and page drawn at the last pass.
+    shown: Option<(u64, NodeId)>,
     texture: Option<egui::TextureHandle>,
     tex_pixels: Option<Arc<egui::ColorImage>>,
     tex_view: Option<figcraft_render::View>,
@@ -79,6 +91,8 @@ pub struct CanvasState {
     /// it is sharper (after a zoom out it covers the middle of the view at a finer scale), until
     /// the refined image of the new view comes.
     sharp: Option<(egui::TextureHandle, figcraft_render::View)>,
+    /// While the full image is shown, keep the small preview texture for the next zoom.
+    spare_preview: Option<egui::TextureHandle>,
     /// Refined images of the files and pages shown before, newest first: switching back to one
     /// shows its image at once while it renders again, instead of a blank canvas (and, where
     /// renders are slow, a coarse preview).
@@ -116,6 +130,10 @@ pub struct CanvasState {
     zoom_drag: Option<Pos2>,
     /// The stamp wheel, while it is open (Y held on a board).
     pub wheel: Option<stamp_wheel::Wheel>,
+    /// An emote clicked on the wheel, streaming from the pointer while its button stays down.
+    pub emote_stream: Option<stamp_wheel::Stream>,
+    /// Images picked to place one at a time, while some wait ([`place_queue`]).
+    pub placing: Option<place_queue::Queue>,
     pub last_pointer: Option<Point>,
     /// The real pointer was over the canvas last frame (leaving it clears what it hovered).
     hovering: bool,
@@ -126,6 +144,9 @@ pub struct CanvasState {
     /// something on the canvas with a cursor of its own has it (a ruler guide, a gradient handle).
     pub cursor: Option<crate::cursors::Shown>,
     preedit: Option<PreeditView>,
+    /// An empty widget field being edited, drawn with its placeholder: the document and text it
+    /// was built from, and what it shows.
+    placeholder: Option<(Arc<Document>, NodeId, Arc<Document>)>,
     /// The pen pressure last reported during the current press (pen and stylus touches; the
     /// winit backends and browsers that report it).
     pressure: Option<f32>,
@@ -196,6 +217,8 @@ impl Default for CanvasState {
     fn default() -> Self {
         Self {
             rect: Rect::NOTHING,
+            window: Rect::NOTHING,
+            shown: None,
             texture: None,
             tex_pixels: None,
             tex_view: None,
@@ -206,6 +229,7 @@ impl Default for CanvasState {
             highlighter: None,
             tex_frame: None,
             sharp: None,
+            spare_preview: None,
             kept: Vec::new(),
             surround: None,
             submitted: None,
@@ -225,11 +249,14 @@ impl Default for CanvasState {
             cursor: None,
             zoom_tool: None,
             wheel: None,
+            emote_stream: None,
+            placing: None,
             zoom_drag: None,
             last_pointer: None,
             hovering: false,
             last_hover: None,
             preedit: None,
+            placeholder: None,
             pressure: None,
             pen_force: None,
             wheel_is_mouse: false,
@@ -326,6 +353,7 @@ impl CanvasState {
             }
             self.tex_coarse = false;
             self.sharp = None;
+            self.spare_preview = None;
             // The worker's image is of the other file or page: this texture is none of its.
             self.tex_frame = None;
             self.tex_skipped = false;
@@ -343,15 +371,15 @@ impl CanvasState {
         self.kept.retain(|k| open(k.of.0));
     }
 
-    /// Show a finished render. A coarse preview over a refined image sets that image aside
-    /// ([`Self::sharp`]) on a texture of its own; a refined image drops it.
+    /// Keep each resolution on its own texture so the renderer can update both in place
+    /// through a zoom, without reallocating the full-size image on every refinement.
     fn take_render(&mut self, ctx: &egui::Context, done: render_worker::Done, filter: egui::TextureOptions) {
-        if !done.coarse {
-            self.sharp = None;
-        } else if !self.tex_coarse
-            && let (Some(texture), Some(view)) = (self.texture.take(), self.tex_view.clone())
-        {
-            self.sharp = Some((texture, view));
+        if done.coarse && !self.tex_coarse {
+            self.sharp = self.texture.take().zip(self.tex_view.take());
+            self.texture = self.spare_preview.take();
+        } else if !done.coarse && self.tex_coarse {
+            self.spare_preview = self.texture.take();
+            self.texture = self.sharp.take().map(|(texture, _)| texture);
         }
         self.take_pixels(ctx, done.image, filter);
         self.tex_frame = (done.frame != 0 && !done.coarse).then_some(done.frame);
@@ -447,9 +475,30 @@ impl FigApp {
         (Arc::ptr_eq(&p.key.0, &doc) && p.key.1 == pe && p.key.2 == caret).then_some(p)
     }
 
+    /// Rebuild the view of an empty widget field being edited, with its placeholder drawn, when
+    /// the document or the edited text changed.
+    pub fn sync_placeholder(&mut self) {
+        if self.placeholder_view().is_some() {
+            return;
+        }
+        let key = self.session.ds().ok().and_then(|ds| Some((ds.doc.clone(), ds.text_edit.as_ref()?.id)));
+        self.canvas.placeholder = key.and_then(|(doc, id)| Some((doc, id, Arc::new(figcraft_engine::textedit::placeholder_doc(&self.session)?))));
+    }
+
+    /// The view of the empty widget field being edited, when it matches the current state.
+    fn placeholder_view(&self) -> Option<Arc<Document>> {
+        let (doc, id, shown) = self.canvas.placeholder.as_ref()?;
+        let ds = self.session.ds().ok()?;
+        let te = ds.text_edit.as_ref()?;
+        (Arc::ptr_eq(doc, &ds.doc) && *id == te.id && te.preedit.is_none()).then(|| shown.clone())
+    }
+
     pub(crate) fn canvas_document(&self, ds: &figcraft_engine::DocState) -> (Arc<Document>, Option<u64>) {
         if let Some(preedit) = self.preedit_view() {
             (preedit.doc.clone(), None)
+        } else if let Some(doc) = self.placeholder_view() {
+            // An empty widget field being edited still shows its placeholder.
+            (doc, None)
         } else if let Some((doc, generation)) = self.session.highlighter_preview_doc() {
             (doc, Some(generation))
         } else if let Some(doc) = crate::widgets::video_fill::canvas_doc(self, &ds.doc) {
@@ -491,7 +540,8 @@ fn pointer_event(app: &FigApp, kind: PointerKind, pos: Pos2, m: &egui::Modifiers
         y: p.y,
         sx: f64::from(pos.x),
         sy: f64::from(pos.y),
-        shift: m.shift,
+        // Resizing the layer in crop mode keeps the aspect ratio chosen in its bar.
+        shift: m.shift || (app.canvas.crop_resize && app.ui.crop.is_some() && app.ui.crop_ratio.is_some()),
         alt: m.alt,
         // Crop mode, or a resize of the layer under a Crop image fill open in the colour picker
         // (#3347): resizing the layer crops it, as Cmd/Ctrl-resizing does (not while its points
@@ -513,6 +563,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     let rect = ui.max_rect();
     let old_rect = std::mem::replace(&mut app.canvas.rect, rect);
     let ctx = ui.ctx().clone();
+    let same_window = std::mem::replace(&mut app.canvas.window, ctx.content_rect()) == ctx.content_rect();
     let ppp = ctx.pixels_per_point();
     let resp = ui.interact(rect, ui.scope_id().with("canvas"), Sense::click_and_drag());
     // Tab is the focused canvas's (next layer, pick select) only while FigCraft's regions run; over
@@ -525,37 +576,74 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     }
     let key_box = app.ui.key_box;
     crate::a11y::canvas(&mut app.ui.nav, &resp, || key_box.map_or_else(|| describe(&app.session), describe_box));
+    let shown_before = app.canvas.shown.take();
+    let mut kept_in_place = None;
     if let Ok(ds) = app.session.ds_mut() {
+        // The same file and page as on the last pass: the old canvas showed this view.
+        let same_view = shown_before == Some((ds.uid, ds.page));
+        app.canvas.shown = Some((ds.uid, ds.page));
         let resized = (ds.view.vw - f64::from(rect.width())).abs() > 0.5 || (ds.view.vh - f64::from(rect.height())).abs() > 0.5;
-        // The first sizing after opening re-fits.
-        let first = ds.view.vw == 1200.0 && ds.view.vh == 800.0;
-        // While a button is held that went down on the canvas (a click that selects shows the
+        // This view was sized to the old canvas (not to a `view.set` size).
+        let laid_out =
+            same_view && (ds.view.vw - f64::from(old_rect.width())).abs() <= 0.5 && (ds.view.vh - f64::from(old_rect.height())).abs() <= 0.5;
+        // The first sizing after opening re-fits, once: the file keeps that it was sized, in
+        // whichever window it is drawn next.
+        let first = std::mem::take(&mut ds.fit_when_sized) && ds.view.vw == 1200.0 && ds.view.vh == 800.0;
+        // When a sidebar, the rail or another panel opens or closes in the same window, the page
+        // stays where it is on screen and the canvas only shows more or less of it. So does it
+        // while a button is held that went down on the canvas (a click that selects shows the
         // right panel, minimized, and a click that deselects hides it; the left panel and rail
-        // can appear too) the page point under a still pointer stays where it is: the gesture's
-        // own pointer events would otherwise map to another page point and the move handling
-        // would take that for a drag. `to_page` is `origin + (p - rect.min) / z` with
-        // `origin = c - vw / 2 / z`, so the centre moves by half the size change plus the
-        // rect's own move, over the zoom.
-        let held = resp.is_pointer_button_down_on() && !first && old_rect.is_finite();
+        // can appear too) even as the window changes: the gesture's own pointer events would
+        // otherwise map to another page point and the move handling would take that for a drag.
+        // `to_page` is `origin + (p - rect.min) / z` with `origin = c - vw / 2 / z`, so the
+        // centre moves by half the size change plus the rect's own move, over the zoom. Another
+        // file or page (a tab or page switched to) keeps its own view.
+        let in_place = same_view && ((same_window && laid_out) || resp.is_pointer_button_down_on()) && !first && old_rect.is_finite();
         let z = ds.view.zoom.max(1e-9);
         let (dw, dh) = if resized { (f64::from(rect.width()) - ds.view.vw, f64::from(rect.height()) - ds.view.vh) } else { (0.0, 0.0) };
         if resized {
-            // Otherwise keep the centre.
+            // A resized window keeps the centre.
             ds.view.vw = f64::from(rect.width());
             ds.view.vh = f64::from(rect.height());
             // A join link's layer (`&node=`) was selected before the canvas had a size: fit that.
-            if first && ds.fit_when_sized && !(std::mem::take(&mut ds.fit_selection_when_sized) && ds.zoom_to_selection()) {
+            if first && !(std::mem::take(&mut ds.fit_selection_when_sized) && ds.zoom_to_selection()) {
                 ds.zoom_to_fit();
             }
         }
-        if held {
-            ds.view.cx += (dw / 2.0 + f64::from(rect.min.x - old_rect.min.x)) / z;
-            ds.view.cy += (dh / 2.0 + f64::from(rect.min.y - old_rect.min.y)) / z;
+        if in_place {
+            let (dx, dy) = ((dw / 2.0 + f64::from(rect.min.x - old_rect.min.x)) / z, (dh / 2.0 + f64::from(rect.min.y - old_rect.min.y)) / z);
+            ds.view.cx += dx;
+            ds.view.cy += dy;
+            kept_in_place = Some((ds.uid, dx, dy));
         }
+    }
+    // Not a move of the user's: following a person or an agent goes on.
+    if let Some((uid, dx, dy)) = kept_in_place {
+        app.session.view_kept_in_place(uid, dx, dy);
+    }
+    // A board is never presented: its images are read by their alt text on the canvas itself, and
+    // its objects in reading order, at the view as just sized and corrected.
+    if crate::a11y::active(&ctx)
+        && let Ok(ds) = app.session.ds()
+        && figcraft_engine::board::is_board(&ds.doc)
+    {
+        let at = |x, y| {
+            let (sx, sy) = ds.view.page_to_screen(x, y);
+            pos2(rect.min.x + sx as f32, rect.min.y + sy as f32)
+        };
+        let place = |b: figcraft_geom::Rect| Rect::from_min_max(at(b.x0, b.y0), at(b.x1, b.y1));
+        crate::a11y::image_alts(ui, &ds.doc, ds.page, rect, place);
+        crate::a11y::board_objects(ui, &ds.doc, ds.page, &ds.selection, place);
     }
     // A label rename the press took the keyboard from commits first, not into a move it begins.
     crate::frame_labels::commit_released_rename(app, &ctx);
-    let own_cursor = input(app, ui, &resp);
+    // An embed's canvas ([`crate::view_only`]) is only looked around in.
+    let own_cursor = if app.ui.view_only.is_some() {
+        input::navigate(app, ui, &resp);
+        false
+    } else {
+        input(app, ui, &resp)
+    };
     // A browser names no dragged file until the drop, so documents there still say "import", or
     // in Dev Mode show the Dev Mode note, though they open when dropped.
     let documents = ctx.input(|i| i.raw.hovered_files.iter().all(|f| f.path.as_deref().is_some_and(crate::is_document)));
@@ -566,13 +654,18 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     } else {
         tr("Drop to import")
     };
-    match crate::colorpicker::image_drop_target(app, &ctx).filter(|_| !documents && app.ui.right_tab != crate::RightTab::Inspect) {
-        Some((rect, _)) => crate::drop_overlay(&ctx, rect, tr("Drop to use this image")),
-        None => crate::drop_overlay(&ctx, ctx.content_rect(), label),
+    if let Some(rect) = crate::motion::timeline::audio_drop_target(app, &ctx) {
+        crate::drop_overlay(&ctx, rect, tr("Drop to add audio"));
+    } else {
+        match crate::colorpicker::image_drop_target(app, &ctx).filter(|_| !documents && app.ui.right_tab != crate::RightTab::Inspect) {
+            Some((rect, _)) => crate::drop_overlay(&ctx, rect, tr("Drop to use this image")),
+            None => crate::drop_overlay(&ctx, ctx.content_rect(), label),
+        }
     }
     crate::guides::end_released(app, &ctx);
     crate::live::track_pointer(app, &ctx);
     app.sync_preedit();
+    app.sync_placeholder();
     // Retained rendering snaps the view outward and adds one pixel on each axis.
     let max_texture_side = (ctx.input(|i| i.max_texture_side).min(16_384) as u32).saturating_sub(1).max(1);
     let t = Tokens::get(&ctx);
@@ -593,8 +686,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     reflow::step(app, &ctx, web_time::Instant::now());
     request_render(app, worker, &ctx, ppp, max_texture_side, dots, preview);
     drag_sprite::drop_orphan(&mut app.canvas);
-    // Every finished render is shown, even when a newer one is already on its way: renders finish
-    // in order, and an edit every frame (a drag) would otherwise never show until it stopped.
+    // Keep showing edits while a newer one is on its way (e.g. a drag), subject to render::shows.
     let shown = app.session.ds().map(|ds| (ds.uid, ds.page)).ok();
     let docs = &app.session.docs;
     app.canvas.switch_texture(shown, |uid| docs.iter().any(|d| d.uid == uid));
@@ -669,7 +761,9 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     crate::board_facilitate::badges(app, &painter);
     crate::board_bar::stamp_author(app, &painter, ctx.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p)));
     crate::stamp_wheel::emotes(app, &painter, &ctx);
+    crate::place_queue::draw(app, &painter);
     crate::board_bar::show(app, &ctx);
+    crop_bar::show(app, &ctx);
     crate::board_connect::show(app, &ctx);
     crate::board_fit::show(app, &ctx);
     crate::mind_handles::show(app, &ctx);
@@ -678,6 +772,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     crate::board_facilitate::show(app, &ctx, rect);
     crate::widget_bar::show(app, &ctx);
     crate::variant_add::show(app, &ctx);
+    crate::frame_add::show(app, &ctx);
     crate::selection_spacing::draw(app, &painter);
     crate::comments::draw(app, &painter);
     crate::live_text::draw(app, &painter);
@@ -688,7 +783,9 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     let banners = rect.with_min_y(rect.min.y + crate::live::connection_banner(app, &ctx, rect));
     crate::live::spotlight_banner(app, &ctx, banners);
     crate::comments::popovers(app, &ctx);
+    crate::board_mention::show(app, &ctx);
     crate::versions::preview_banner(app, &ctx, banners);
+    crate::place_queue::banner(app, &ctx, banners);
     crate::branch_ui::banner(app, &ctx, banners);
     crate::dev_mode::focus_bar(app, &ctx, banners);
     // The cursor: the tool's, unless something on the canvas with its own has the pointer.
@@ -800,6 +897,9 @@ fn describe_box([x0, y0, x1, y1]: [f64; 4]) -> String {
 
 #[cfg(test)]
 mod builder_poly_tests;
+
+#[cfg(test)]
+mod grid_overlay_tests;
 
 #[cfg(test)]
 mod outline_tests;
