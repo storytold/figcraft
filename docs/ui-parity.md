@@ -245,7 +245,7 @@ The remaining custom controls are:
 | Control | Implementation | Remaining difference |
 |---|---|---|
 | Effects: drop/inner shadow, noise and shader colours | `panels/right/effects.rs`, `fx_color` | Separate swatch, HEX and rounded opacity; shadow colour also supports variable binding. |
-| Prototype overlay background | `panels/proto_panel.rs`, `action_fields` | Separate swatch, HEX and rounded opacity; the swatch opens the colour picker (`PickerTarget::OverlayBackground`) and opacity scrubs apply live as one undo step. |
+| Prototype overlay background | `panels/proto_panel.rs`, `action_fields` | Separate swatch, HEX and rounded opacity; the swatch opens the colour picker (`PickerTarget::OverlayBackground`) and opacity updates live. An uninterrupted drag undoes in one step. An undoable document edit during the drag gets its own undo step between the opacity changes before and after it. |
 | Prototype device background | `panels/proto_panel.rs`, `settings` | Swatch and HEX only; no opacity field or picker routing. |
 | Prototype Set variable colour value | `panels/proto_editor.rs`, `literal_field` | Swatch and HEX only; no opacity field or picker routing. |
 
