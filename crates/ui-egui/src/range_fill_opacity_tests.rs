@@ -73,6 +73,42 @@ fn caret_shows_the_fill_of_its_run_and_an_edit_stays_in_that_run() {
     assert_eq!(range_opacity(&mut u).1, "100%");
 }
 
+fn open_caret_picker(u: &mut Ui, t: NodeId) {
+    let (p, _) = fill_row_control(u, "Edit colour");
+    u.button(p, true);
+    u.button(p, false);
+    u.frame(vec![]);
+    assert_eq!(u.app.ui.picker, Some(crate::colorpicker::PickerTarget::TextRange { id: t, start: 0, end: 5 }));
+}
+
+#[test]
+fn caret_picker_recolours_only_the_first_fill_of_its_run() {
+    let (mut u, t) = edited_text(2, 2);
+    let fills = [Paint::solid(figcraft_color::Color::BLACK), paint_at(&u, t, 2)];
+    u.app.session.execute("text.style", &json!({"id": t, "start": 0, "end": 11, "textFills": fills})).unwrap();
+    u.app.session.execute("text.style", &json!({"id": t, "start": 0, "end": 5, "fontSize": 64})).unwrap();
+    open_caret_picker(&mut u, t);
+    let picked = figcraft_color::Color::WHITE;
+    u.app.session.tool.picked = Some(picked);
+    u.frame(vec![]);
+    let doc = u.app.session.doc().unwrap();
+    assert_eq!(crate::colorpicker::range_fills(doc, t, 0).unwrap(), [Paint::solid(picked), fills[1].clone()]);
+    assert_eq!(crate::colorpicker::range_fills(doc, t, 5).unwrap(), fills);
+}
+
+#[test]
+fn empty_caret_picker_adds_a_fill_only_when_a_colour_is_chosen() {
+    let (mut u, t) = edited_text(2, 2);
+    u.app.session.execute("text.style", &json!({"id": t, "start": 0, "end": 5, "textFills": []})).unwrap();
+    let other = paint_at(&u, t, 5);
+    open_caret_picker(&mut u, t);
+    assert!(crate::colorpicker::range_fills(u.app.session.doc().unwrap(), t, 0).unwrap().is_empty());
+    u.app.session.tool.picked = Some(figcraft_color::Color::WHITE);
+    u.frame(vec![]);
+    assert_eq!(paint_at(&u, t, 0), Paint::solid(figcraft_color::Color::WHITE));
+    assert_eq!(paint_at(&u, t, 5), other);
+}
+
 fn key(u: &mut Ui, key: Key, modifiers: Modifiers) {
     let event = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
     u.frame_with(vec![event(true), event(false)], modifiers);

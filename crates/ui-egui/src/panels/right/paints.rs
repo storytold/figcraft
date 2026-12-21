@@ -410,7 +410,7 @@ pub(crate) fn commit_range_opacity(app: &mut FigApp, ui: &mut Ui) {
 
 /// The fills each part of text `id`'s range `start..end` paints with (its own, else the layer's):
 /// one entry per stretch of characters that share them, clipped to the range.
-fn range_parts(doc: &Document, id: NodeId, start: usize, end: usize) -> Vec<(usize, usize, Vec<Paint>)> {
+pub(crate) fn range_parts(doc: &Document, id: NodeId, start: usize, end: usize) -> Vec<(usize, usize, Vec<Paint>)> {
     let layer = doc.node(id).map(|n| n.fills.clone()).unwrap_or_default();
     merged(own_parts(doc, id, start, end).into_iter().map(|(s, e, f)| (s, e, f.unwrap_or_else(|| layer.clone()))))
 }
