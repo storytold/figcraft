@@ -619,7 +619,7 @@ pub fn on_dark<R>(ui: &mut egui::Ui, f: impl FnOnce(&mut egui::Ui) -> R) -> R {
     r
 }
 
-/// The weight of the semibold family (headings, titles, layer names) on a variable face: Figtree's
+/// The weight of the semibold family (headings, titles) on a variable face: Figtree's
 /// SemiBold (600) reads heavy at the panels' 11–13 px.
 const HEADING_WEIGHT: f32 = 550.0;
 
