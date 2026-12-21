@@ -365,6 +365,8 @@ impl FigApp {
         self.sync_dev_mode();
         self.end_pen_outside_design();
         tabs::relink_presents(self);
+        // A library style followed from another window opens in this window's editor.
+        style_picker::leave_for_requested(self, &ctx);
         // A window that only presents has no tabs to go to (crate::view_only).
         let view_only = self.ui.view_only.is_some();
         // An embed of a file's canvas: the editor below draws it, its interface hidden.
