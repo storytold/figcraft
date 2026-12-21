@@ -1,6 +1,9 @@
 use super::cycles::expansion_layers;
 use super::diff::diff_groups;
-use super::instances::{Carry, apply_prop, carry_overrides, carry_prop_bindings, copy_group, field_group, follow_variant_resizing, path_map};
+use super::instances::{
+    Carry, REGION_FILL, apply_prop, carry_overrides, carry_prop_bindings, copy_group, field_group, follow_variant_resizing, path_map, region_match,
+    take_region_fill,
+};
 use super::{
     Affine, BTreeMap, BTreeSet, DocError, Document, MAX_DEPTH, Node, NodeGuid, NodeId, NodeKind, SLOT, Sizing, Value, default_instance_name,
     default_props, holds_content, inside_instance, is_slot, owning_component, variant_set,
@@ -587,7 +590,14 @@ fn held_along(doc: &Document, layer: &Node, placing: &BTreeSet<NodeId>) -> BTree
 /// Give `layer` the `held` groups it has no override of its own for.
 fn take(layer: &mut Node, held: &BTreeMap<String, std::sync::Arc<Node>>) {
     for (g, from) in held {
-        if layer.overrides.insert(g.clone()) {
+        // A region's paint goes under the index of the face it matched here, which may differ.
+        if let Some(index) = g.strip_prefix(REGION_FILL) {
+            if let Some((source, target)) = region_match(from, layer, index, None)
+                && layer.overrides.insert(format!("{REGION_FILL}{target}"))
+            {
+                take_region_fill(from, layer, source, target);
+            }
+        } else if layer.overrides.insert(g.clone()) {
             copy_group(from, layer, g);
         }
     }
@@ -764,4 +774,49 @@ pub(super) fn insert_linked(doc: &mut Document, n: Node) -> Result<(), DocError>
         p.children.retain(|c| seen.insert(*c));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod region_handoff_tests {
+    use super::*;
+    use figcraft_color::{Color, Paint};
+
+    fn regions(n: &mut Node) -> &mut Vec<figcraft_doc::Region> {
+        let NodeKind::Vector { network } = &mut n.kind else { panic!("a vector") };
+        &mut network.regions
+    }
+
+    #[test]
+    fn a_held_region_paint_goes_under_the_receiving_face_index() {
+        let mut s = crate::Session::new();
+        let made = s.execute("vector.create", &serde_json::json!({"path": "M0 0h10v10h-10z M20 0h10v10z"})).unwrap();
+        let mut from = s.doc().unwrap().node(crate::params::id_of(&made["id"]).unwrap()).unwrap().clone();
+        let NodeKind::Vector { network } = &from.kind else { panic!("a vector") };
+        let faces: Vec<_> = network.faces().into_iter().map(|f| f.region()).collect();
+        *regions(&mut from) = faces;
+        // The receiver lists the same two faces the other way round.
+        let mut layer = from.clone();
+        regions(&mut layer).reverse();
+        let black = Some(vec![Paint::solid(Color::BLACK)]);
+        regions(&mut from)[0].fills.clone_from(&black);
+        from.overrides.insert(format!("{REGION_FILL}0"));
+        let held = BTreeMap::from([(format!("{REGION_FILL}0"), std::sync::Arc::new(from))]);
+        take(&mut layer, &held);
+        assert_eq!(layer.overrides, BTreeSet::from([format!("{REGION_FILL}1")]));
+        assert_eq!(regions(&mut layer)[1].fills, black);
+        assert_ne!(regions(&mut layer)[0].fills, black);
+        // A later rebuild finds the paint under the index it was stored with.
+        let mut fresh = layer.clone();
+        fresh.overrides.clear();
+        regions(&mut fresh)[1].fills = None;
+        carry_overrides(&layer, &mut fresh, Carry::Values, None);
+        assert_eq!(fresh.overrides, layer.overrides);
+        assert_eq!(regions(&mut fresh)[1].fills, black);
+        // No matching face: the receiver's overrides stay as they were.
+        let mut faceless = layer.clone();
+        faceless.overrides.clear();
+        regions(&mut faceless).clear();
+        take(&mut faceless, &held);
+        assert!(faceless.overrides.is_empty());
+    }
 }

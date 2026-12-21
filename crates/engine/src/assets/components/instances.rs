@@ -181,7 +181,24 @@ pub(super) fn carry_overrides(from: &Node, to: &mut Node, what: Carry, before: O
 /// Region indices shift when the main unfills a face. Carry the override to the region
 /// with the same boundary, returning its new index, or drop it if that face is gone.
 fn copy_region_fill(from: &Node, to: &mut Node, index: &str, old_main: Option<&Node>) -> Option<usize> {
-    let (NodeKind::Vector { network: old }, NodeKind::Vector { network: new }) = (&from.kind, &mut to.kind) else { return None };
+    let (source, target) = region_match(from, to, index, old_main)?;
+    take_region_fill(from, to, source, target);
+    Some(target)
+}
+
+/// Give region `target` of `to` the paints, link and bindings of region `source` of `from`.
+pub(super) fn take_region_fill(from: &Node, to: &mut Node, source: usize, target: usize) {
+    if let (NodeKind::Vector { network: old }, NodeKind::Vector { network: new }) = (&from.kind, &mut to.kind)
+        && let (Some(s), Some(r)) = (old.regions.get(source), new.regions.get_mut(target))
+    {
+        r.take_fills_of(s);
+    }
+}
+
+/// The region of `to` showing the face of `from`'s region `index` (`regionFill/<index>`), as
+/// (`from`'s index, `to`'s index); None when that face is gone.
+pub(super) fn region_match(from: &Node, to: &Node, index: &str, old_main: Option<&Node>) -> Option<(usize, usize)> {
+    let (NodeKind::Vector { network: old }, NodeKind::Vector { network: new }) = (&from.kind, &to.kind) else { return None };
     // Compare geometry on the main, independent of the instance layer's position and resizing.
     let (old_geometry, old_transform) = match old_main {
         Some(n) if let NodeKind::Vector { network } = &n.kind => (network, n.transform),
@@ -191,25 +208,35 @@ fn copy_region_fill(from: &Node, to: &mut Node, index: &str, old_main: Option<&N
     let source = old.regions.get(index)?;
     // Splitting an edge keeps its index on one half and inserts the appended segment
     // beside it in each loop (on either side, depending on traversal direction).
+    // A loop's corners in the parent's coordinates (where a refit after a vertex deletion moves no point).
+    let corners = |net: &figcraft_doc::VectorNetwork, t: figcraft_geom::Affine, lp: &[usize]| -> Vec<figcraft_geom::Point> {
+        lp.iter().filter_map(|&s| net.cubic(s)).flat_map(|c| [t * c.p0, t * c.p3]).collect()
+    };
     let same_face = |r: &figcraft_doc::Region| {
         // Removing edges compacts segment indices. Compare the edges those indices
         // now refer to, since the old loop numbers can even identify a different face.
         if new.segments.len() < old.segments.len() {
             return r.loops.len() == source.loops.len()
                 && r.loops.iter().zip(&source.loops).all(|(after, before)| {
-                    after.len() == before.len()
-                        && after.iter().zip(before).all(|(&a, &b)| {
-                            if old.vertices.len() == new.vertices.len() {
-                                new.segments.get(a).zip(old.segments.get(b)).is_some_and(|(x, y)| (x.a, x.b) == (y.a, y.b))
-                            } else {
-                                // Refitting after a vertex deletion can move the vector's local origin.
-                                new.cubic(a).zip(old_geometry.cubic(b)).is_some_and(|(x, y)| {
-                                    let x = to.transform * x;
-                                    let y = old_transform * y;
-                                    [x.p0, x.p1, x.p2, x.p3].into_iter().zip([y.p0, y.p1, y.p2, y.p3]).all(|(p, q)| p.distance(q) <= 1e-9)
-                                })
-                            }
-                        })
+                    // Delete and Heal joins a loop over a removed corner: it keeps only corners it had.
+                    let healed = || {
+                        let had = corners(old_geometry, old_transform, before);
+                        corners(new, to.transform, after).iter().all(|p| had.iter().any(|q| p.distance(*q) <= 1e-9))
+                    };
+                    (after.len() < before.len() && healed())
+                        || after.len() == before.len()
+                            && after.iter().zip(before).all(|(&a, &b)| {
+                                if old.vertices.len() == new.vertices.len() {
+                                    new.segments.get(a).zip(old.segments.get(b)).is_some_and(|(x, y)| (x.a, x.b) == (y.a, y.b))
+                                } else {
+                                    // Refitting after a vertex deletion can move the vector's local origin.
+                                    new.cubic(a).zip(old_geometry.cubic(b)).is_some_and(|(x, y)| {
+                                        let x = to.transform * x;
+                                        let y = old_transform * y;
+                                        [x.p0, x.p1, x.p2, x.p3].into_iter().zip([y.p0, y.p1, y.p2, y.p3]).all(|(p, q)| p.distance(q) <= 1e-9)
+                                    })
+                                }
+                            })
                 });
         }
         r.loops == source.loops
@@ -218,8 +245,7 @@ fn copy_region_fill(from: &Node, to: &mut Node, index: &str, old_main: Option<&N
                 && r.loops.iter().zip(&source.loops).all(|(after, before)| after.iter().filter(|&&seg| seg < old.segments.len()).eq(before)))
     };
     let target = if new.regions.get(index).is_some_and(same_face) { index } else { new.regions.iter().position(same_face)? };
-    new.regions[target].take_fills_of(source);
-    Some(target)
+    Some((index, target))
 }
 
 /// An instance switched from variant `was` to `new`: its resizing (sizing and min / max per axis)
@@ -307,6 +333,13 @@ pub(crate) fn copy_group(from: &Node, to: &mut Node, g: &str) {
                 b.features = a.features.clone();
                 b.word_break = a.word_break;
                 b.wrap_style = a.wrap_style;
+            }
+            to.styles.text = from.styles.text.clone();
+        }
+        TEXT_VALUES => {
+            if let (NodeKind::Text(a), NodeKind::Text(b)) = (&from.kind, &mut to.kind) {
+                b.style = a.style.clone();
+                b.runs = a.runs.clone();
             }
             to.styles.text = from.styles.text.clone();
         }
@@ -404,6 +437,10 @@ pub const PROP_BINDING: &str = "componentProperties/";
 /// the paints it showed when its style was deleted, apart from the layer's own `fills`.
 pub(crate) const REGION_FILL: &str = "regionFill/";
 
+/// The override group of a text's font values (its style and runs, with their links) that it kept
+/// when its text style was deleted. Unlike `textStyle`, its alignment and paragraphs follow the main.
+pub(crate) const TEXT_VALUES: &str = "textValues";
+
 /// Give `to` the component property bindings of instance `from` (they go with its property
 /// values, which an instance keeps across rebuilds).
 pub(super) fn carry_prop_bindings(from: &Node, to: &mut Node) {
@@ -498,7 +535,21 @@ pub(super) fn sync_instance_from(doc: &mut Document, inst: NodeId, before: Optio
         let labels: Vec<_> = rebuilt.iter().filter_map(|id| doc.node_arc(*id)).filter(|n| n.kind.text().is_some()).cloned().collect();
         let bound = labels.iter().filter(|n| !n.bound.is_empty()).map(|n| n.id).collect();
         crate::cmd::styles::apply_bindings_to(doc, Some(&bound));
+        // Text whose style and runs the instance overrides came back as the instance showed it, a
+        // value equal to the style's stored default included: those chars aren't the main's.
+        let own_text: Vec<_> = labels
+            .iter()
+            .filter(|n| n.overrides.iter().any(|g| matches!(g.as_str(), "textStyle" | TEXT_VALUES)))
+            .filter_map(|n| doc.node(n.id).map(|now| (n.id, now.kind.clone())))
+            .collect();
         crate::style_vars::refresh(doc, None, Some(&rebuilt));
+        for (id, kind) in own_text {
+            if doc.node(id).is_some_and(|n| n.kind != kind)
+                && let Some(n) = doc.node_mut(id)
+            {
+                n.kind = kind;
+            }
+        }
         let remeasure = labels
             .into_iter()
             .filter(|n| doc.node_arc(n.id).is_some_and(|new| !std::sync::Arc::ptr_eq(new, n) && new.kind != n.kind))

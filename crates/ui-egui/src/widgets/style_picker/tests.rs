@@ -1251,3 +1251,40 @@ fn another_files_local_styles_start_unselected() {
     assert_eq!(local_rows(&mut u).len(), 3);
     assert!(local_selected(&mut u).is_empty(), "nothing selected in the other file");
 }
+
+#[test]
+fn ctrl_space_on_a_pointer_opened_menu_item_deletes_without_a_canvas_selection() {
+    use egui::{Event, Key, Modifiers, PointerButton};
+    let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+    let (mut u, _) = three_local_styles();
+    u.ctx.set_os(egui::os::OperatingSystem::Windows);
+    for name in ["A", "C"] {
+        let (p, _) = local_row(&mut u, name);
+        click_with(&mut u, p, ctrl);
+    }
+    // A right-click on a selected row opens its menu.
+    let (c, _) = local_row(&mut u, "C");
+    u.frame(vec![Event::PointerMoved(c)]);
+    for pressed in [true, false] {
+        u.frame(vec![Event::PointerMoved(c), Event::PointerButton { pos: c, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE }]);
+    }
+    let item = {
+        let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+        nodes.iter().find(|(_, n)| n.label() == Some("Delete 2 styles")).map(|(id, _)| *id).expect("the menu's Delete item")
+    };
+    {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+        u.frame(vec![Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Focus,
+            target_tree: TreeId::ROOT,
+            target_node: item,
+            data: None,
+        })]);
+        u.frame(vec![]);
+    }
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "Delete 2 styles");
+    press_with(&mut u, Key::Space, ctrl);
+    let left: Vec<String> = u.app.session.doc().unwrap().styles.iter().map(|s| s.name.clone()).collect();
+    assert_eq!(left, ["B"], "Ctrl+Space ran the focused item");
+    assert!(u.app.ui.key_box.is_none(), "and started no canvas selection box");
+}

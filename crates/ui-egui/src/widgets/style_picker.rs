@@ -1760,6 +1760,7 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
                     }
                 }
                 let many = is_selected && selected.len() > 1;
+                let chosen = run.is_some() || edit.is_some();
                 let closed = crate::right::row_menu(&resp, r, |ui| {
                     if crate::right::menu_item(ui, tr("Edit style"), "") {
                         edit = Some((slot, s.id.clone()));
@@ -1779,9 +1780,12 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
                         ui.close();
                     }
                 });
-                // The row a menu opened from the keyboard takes the keyboard back.
-                if closed {
+                // The Space or Enter that ran an item (whichever way its menu opened) reaches no
+                // shortcut; the row a menu opened from the keyboard takes the keyboard back.
+                if closed || (!chosen && (run.is_some() || edit.is_some())) {
                     take_activation_keys(ui);
+                }
+                if closed {
                     resp.request_focus();
                 }
                 drag.row(ui, index, r, r, || leaf(&s.name).to_string());

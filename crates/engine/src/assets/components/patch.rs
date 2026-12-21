@@ -2,7 +2,7 @@ use super::diff::{
     binding_group, bound_differently, diff_groups, follow_boolean_defaults, follow_value_defaults, geometry_derived, rebound_groups, variable_groups,
 };
 use super::guard::{own_slot_content, put_in, relink_copy};
-use super::instances::{copy_group, drawn_scale, field_group, sync_instance_from};
+use super::instances::{TEXT_VALUES, copy_group, drawn_scale, field_group, sync_instance_from};
 use super::sync::insert_linked;
 use super::{
     BTreeMap, BTreeSet, Document, MAX_DEPTH, Node, NodeGuid, NodeId, NodeKind, Sizing, default_instance_name, holds_content, inside_instance,
@@ -194,7 +194,16 @@ fn override_groups(doc: &Document, before: &Document, id: NodeId, n: &Node, b: &
     // A value equal to the main's isn't an override (setting it back clears the override).
     let mut cleared = Vec::new();
     if let Some(src) = n.source.and_then(|s| doc.node(s)) {
-        let mut differs = diff_groups(src, n);
+        let shown = shown_in(doc, src, id);
+        let mut differs = diff_groups(&shown, n);
+        // Font values a copy keeps under `textValues` are no `textStyle` override.
+        if n.overrides.contains(TEXT_VALUES) && differs.contains(&"textStyle") {
+            let mut probe = shown.into_owned();
+            copy_group(n, &mut probe, TEXT_VALUES);
+            if !diff_groups(&probe, n).contains(&"textStyle") {
+                differs.retain(|g| *g != "textStyle");
+            }
+        }
         if inst == id {
             differs.retain(|g| *g != "name");
             if n.name != default_instance_name(doc, src.id) {
@@ -224,6 +233,23 @@ fn override_groups(doc: &Document, before: &Document, id: NodeId, n: &Node, b: &
         }
     }
     (raw, groups, cleared)
+}
+
+/// Main layer `src` as its copy `id` inherits it: its text styles with bound variables resolved in
+/// `id`'s modes. A Dark copy set to the main's Light size of such a style has set a value of its own.
+fn shown_in<'a>(doc: &Document, src: &'a Node, id: NodeId) -> std::borrow::Cow<'a, Node> {
+    let mut out = std::borrow::Cow::Borrowed(src);
+    let NodeKind::Text(t) = &src.kind else { return out };
+    for st in doc.styles.iter().filter(|st| !st.bound.is_empty() && t.links_text_style(&st.id)) {
+        let (main, copy) = (crate::style_vars::kind_for(doc, st, src.id), crate::style_vars::kind_for(doc, st, id));
+        if let (figcraft_doc::StyleKind::Text { style: old, .. }, figcraft_doc::StyleKind::Text { style: new, .. }) = (main.as_ref(), copy.as_ref())
+            && old != new
+            && let NodeKind::Text(t) = &mut out.to_mut().kind
+        {
+            t.update_text_style(&st.id, Some(old), new);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -510,12 +536,17 @@ fn patch_copies(doc: &mut Document, before: &Document, seeds: &[(NodeId, Vec<&'s
                 NodeKind::Text(t) if gs.iter().any(|g| text(g)) && cn.overrides.iter().any(|g| text(g)) => Some(t.runs.clone()),
                 _ => None,
             };
+            // So does a copy keeping its own font values, under the main's other text changes.
+            let own_values = (gs.iter().any(|g| text(g)) && cn.overrides.contains(TEXT_VALUES)).then(|| cn.clone());
             if let Some(m) = doc.node_mut(c) {
                 for g in &gs {
                     copy_group(&pn, m, g);
                 }
                 if let (Some(r), NodeKind::Text(t)) = (runs, &mut m.kind) {
                     t.runs = r;
+                }
+                if let Some(o) = own_values {
+                    copy_group(&o, m, TEXT_VALUES);
                 }
             }
             if (geometry || gs.iter().any(|g| text(g)))

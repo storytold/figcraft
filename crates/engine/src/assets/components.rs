@@ -62,7 +62,7 @@ pub(crate) use diff::keep_inherited_overrides;
 pub use diff::{diff_groups, property_owners, set_boolean_default, set_value_default, variable_groups};
 pub use guard::{check_override_edit, check_slot_edit, check_structure_edit, refused_override, slot_refusal, unlink_layers};
 pub use instances::{PROP_BINDING, copy_in_file, create_instance, create_instance_at, mains_to_instances, sync_instance};
-pub(crate) use instances::{REGION_FILL, copy_group, path_map};
+pub(crate) use instances::{REGION_FILL, TEXT_VALUES, copy_group, path_map};
 pub use map::{MapEntry, NO_DESCRIPTION, NO_DOCS_URL, dependency_map};
 pub use multi_edit::{VariantEdit, in_variant, mirror_variant_edits, variant_counterparts};
 pub use patch::sync_after_edit;

@@ -833,16 +833,17 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
             };
             let text_linked =
                 n.styles.text.as_deref().is_some_and(links) || n.kind.text().is_some_and(|t| gone.iter().any(|g| t.links_text_style(g)));
+            // Text keeps its font values only: its alignment and paragraphs still follow the main.
             let kept: Vec<&'static str> = [
-                (n.styles.fill.as_deref().is_some_and(links), "fills"),
-                (n.styles.stroke.as_deref().is_some_and(links), "strokes"),
-                (n.styles.effect.as_deref().is_some_and(links), "effects"),
-                (n.styles.grid.as_deref().is_some_and(links), "grids"),
-                (text_linked, "textStyle"),
+                (n.styles.fill.as_deref().is_some_and(links), "fills", "fills"),
+                (n.styles.stroke.as_deref().is_some_and(links), "strokes", "strokes"),
+                (n.styles.effect.as_deref().is_some_and(links), "effects", "effects"),
+                (n.styles.grid.as_deref().is_some_and(links), "grids", "grids"),
+                (text_linked, "textStyle", crate::components::TEXT_VALUES),
             ]
             .into_iter()
-            .filter(|(unlinked, g)| *unlinked && differs.contains(g))
-            .map(|(_, g)| g)
+            .filter(|(unlinked, g, _)| *unlinked && differs.contains(g))
+            .map(|(_, _, kept)| kept)
             .collect();
             let n = doc.get_mut(nid)?;
             n.overrides.extend(kept.into_iter().map(str::to_string).chain(kept_regions));
