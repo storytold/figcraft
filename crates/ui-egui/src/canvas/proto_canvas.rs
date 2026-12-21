@@ -263,7 +263,25 @@ fn paint_tag(painter: &egui::Painter, galley: Arc<Galley>, r: Rect) {
     painter.galley(r.min + vec2(21.0, 3.0), galley, ink);
 }
 
-/// Where a dragged flow start would land: a top-level frame other than its own where no flow
+/// Screen readers find each shown flow tag by its flow's name, said with the frame it starts on
+/// (the Prototype panel's flow rows move it by keyboard).
+fn tag_nodes(app: &FigApp, ui: &egui::Ui) {
+    use egui::accesskit;
+    let Ok(ds) = app.session.ds() else { return };
+    for (start, galley, r) in start_tags(app, ui.painter(), &ds.doc, ds.page) {
+        let frame = ds.doc.node(start).map_or("", |n| n.name.as_str());
+        let id = ui.unique_id().with(("flow_tag", start));
+        ui.ctx().register_accesskit_parent(id, ui.unique_id());
+        ui.ctx().accesskit_node_builder(id, |n| {
+            n.set_role(accesskit::Role::Label);
+            n.set_label(galley.text());
+            n.set_description(crate::i18n::trf("Flow starting point on {frame}", &[("frame", &frame)]));
+            n.set_bounds(accesskit::Rect { x0: r.min.x.into(), y0: r.min.y.into(), x1: r.max.x.into(), y1: r.max.y.into() });
+        });
+    }
+}
+
+/// Where a dragged flow start would land:a top-level frame other than its own where no flow
 /// starts yet.
 fn start_target(app: &FigApp, ctx: &egui::Context, doc: &Document, page: NodeId, start: NodeId, p: Pos2) -> Option<NodeId> {
     if !crate::shapes_panel::on_board(app, ctx, p) {
@@ -442,7 +460,10 @@ fn update_start_drag(app: &mut FigApp, ctx: &egui::Context, doc: &Document, page
     let held = ctx.input(|i| {
         for event in &i.events[from_event..] {
             match *event {
-                Event::Key { key: egui::Key::Escape, pressed: true, .. } => return false,
+                // Escape, losing the window (its release lands elsewhere) or a fresh press cancels.
+                Event::Key { key: egui::Key::Escape, pressed: true, .. }
+                | Event::WindowFocused(false)
+                | Event::PointerButton { button: PointerButton::Primary, pressed: true, .. } => return false,
                 Event::PointerMoved(p) => drag.pos = p,
                 Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, .. } => {
                     release = Some(pos);
@@ -496,6 +517,9 @@ pub fn input(app: &mut FigApp, ui: &egui::Ui, resp: &egui::Response) -> bool {
         overlay_ghost::end(app, &ctx);
         return false;
     }
+    if crate::a11y::active(&ctx) {
+        tag_nodes(app, ui);
+    }
     // A colour picker's eyedropper takes the press: sampling a colour for the picker (an overlay
     // background's, edited in the interaction editor) keeps the editor and its picker open.
     if drag.is_none() && moving.is_none() && app.session.tool.pick_only {
@@ -518,7 +542,8 @@ pub fn input(app: &mut FigApp, ui: &egui::Ui, resp: &egui::Response) -> bool {
     let (doc, page, sel) = (ds.doc.clone(), ds.page, ds.selection.clone());
     if let Some(m) = moving {
         update_start_drag(app, &ctx, &doc, page, m, 0);
-        return true;
+        // A fresh press ended the drag (its release was lost); the press is a gesture of its own.
+        return press.is_none() || input(app, ui, resp);
     }
     if let Some(mut d) = drag {
         if let Some(p) = pos.or_else(|| ctx.input(|i| i.pointer.latest_pos())) {
@@ -793,6 +818,38 @@ mod tests {
         let tag = start_tags(&u.app, &u.ctx.layer_painter(egui::LayerId::background()), doc, page)[0].2.center();
         let to = screen_rect(&u.app, doc, b).unwrap().center();
         (u, a, b, page, tag, to)
+    }
+
+    /// A drag whose release was lost (to another window) never drops on a later click.
+    #[test]
+    fn losing_focus_or_a_fresh_press_cancels_a_held_flow_tag() {
+        for lose_focus in [true, false] {
+            let (mut u, a, _, page, tag, to) = flow_drag_scene();
+            let history = u.app.session.undo_depth();
+            u.button(tag, true);
+            u.frame(vec![egui::Event::PointerMoved(to)]);
+            if lose_focus {
+                u.frame(vec![egui::Event::WindowFocused(false)]);
+                assert!(start_drag(&u.app, &u.ctx).is_none());
+                u.frame(vec![egui::Event::WindowFocused(true)]);
+            }
+            u.button(to, true);
+            u.button(to, false);
+            assert_eq!(flows_of(u.app.session.doc().unwrap(), page)[0].start, a, "lose focus: {lose_focus}");
+            assert_eq!(u.app.session.undo_depth(), history);
+        }
+    }
+
+    #[test]
+    fn a_flow_tag_is_named_for_screen_readers_with_its_starting_frame() {
+        let (mut u, a, ..) = flow_drag_scene();
+        u.app.run("proto.flow.rename", json!({"start": a, "name": "Checkout"}));
+        u.app.run("node.set", json!({"id": a, "props": {"name": "Cart"}}));
+        u.ctx.enable_accesskit();
+        u.frame(vec![]);
+        let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+        let tag = nodes.iter().map(|(_, n)| n).find(|n| n.label() == Some("Checkout")).expect("the flow's tag is in the tree");
+        assert!(tag.description().is_some_and(|d| d.contains("Cart")), "it names the frame the flow starts on");
     }
 
     #[test]
