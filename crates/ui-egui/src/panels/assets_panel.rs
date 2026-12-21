@@ -1,6 +1,6 @@
 //! The Assets tab: components as thumbnail tiles filed in folders (their page, the frames holding
-//! them, then the slashes in their names; local components hidden from publishing share a single
-//! Hidden folder across pages), searched by name or description,
+//! them, then the slashes in their names; a folder folds away with its subfolders; local components
+//! hidden from publishing share a single Hidden folder across pages), searched by name or description,
 //! clicked to place (for sets, preview a variant and confirm) or dragged onto the canvas to drop
 //! an instance into the frame or auto layout slot under the pointer
 //! (with Alt held, onto an instance to swap it), and styles (click to apply to the selection), for
@@ -36,6 +36,8 @@ use crate::widgets::{flip_rect, flip_x, rtl, start_align};
 
 const TILE_LABEL: f32 = 22.0;
 const TILE_GAP: f32 = 8.0;
+/// How far a subfolder's heading sits in from its folder's.
+const FOLDER_INDENT: f32 = 12.0;
 /// Re-check thumbnails at most this often (seconds) while the document changes.
 const THUMB_REFRESH: f64 = 0.4;
 /// Thumbnails kept (those out of view go first beyond this).
@@ -91,38 +93,90 @@ struct Tile {
 }
 
 impl Tile {
-    /// Asset `id` of `doc` with its folder (the folders joined), when search `q` finds it in its
+    /// Asset `id` of `doc` with its folders (outermost first), when search `q` finds it in its
     /// name or its description.
-    fn found(doc: &Document, id: NodeId, name: &str, set: bool, q: &str) -> Option<(String, Self)> {
+    fn found(doc: &Document, id: NodeId, name: &str, set: bool, q: &str) -> Option<(Vec<String>, Self)> {
         let (description, docs_url) = figcraft_engine::components::component_docs(doc, id);
         if !matches(name, q) && !matches(&description, q) {
             return None;
         }
         let (folders, label) = library::asset_folder(doc, id);
         let label = if label.is_empty() { name.to_string() } else { label };
-        Some((folders.join(" / "), Self { id, name: name.to_string(), label, set, hidden: library::hidden_name(name), description, docs_url }))
+        Some((folders, Self { id, name: name.to_string(), label, set, hidden: library::hidden_name(name), description, docs_url }))
     }
 }
 
-/// Tiles under one folder heading (an empty name: no heading).
+/// The tiles filed directly in one folder (an empty path: at the top, under no heading).
 #[derive(Clone)]
 struct Folder {
-    /// Remembers whether the folder is folded away.
-    key: String,
-    name: String,
+    /// The folder and the folders holding it, outermost first.
+    path: Vec<String>,
+    /// Per level of `path`, the key that remembers whether that folder is folded away.
+    keys: Vec<Id>,
     tiles: Vec<Tile>,
 }
 
-/// `tiles` (with their folders) sorted and gathered by folder, for the source keyed `src`.
-fn foldered(src: &str, mut tiles: Vec<(String, Tile)>) -> Vec<Folder> {
+/// `tiles` (with their folders) sorted and gathered by folder, for the source keyed `src`; a
+/// folder's subfolders follow it.
+fn foldered(src: &Source, mut tiles: Vec<(Vec<String>, Tile)>) -> Vec<Folder> {
     tiles.sort_by(|(fa, a), (fb, b)| {
-        fa.to_lowercase().cmp(&fb.to_lowercase()).then(a.label.to_lowercase().cmp(&b.label.to_lowercase())).then(a.id.cmp(&b.id))
+        let folders = fa.iter().zip(fb).find(|(x, y)| x != y);
+        folders
+            .map_or_else(|| fa.len().cmp(&fb.len()), |(x, y)| x.to_lowercase().cmp(&y.to_lowercase()).then_with(|| x.cmp(y)))
+            .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+            .then_with(|| a.id.cmp(&b.id))
     });
     let mut out: Vec<Folder> = Vec::new();
-    for (folder, t) in tiles {
+    for (path, t) in tiles {
         match out.last_mut() {
-            Some(f) if f.name == folder => f.tiles.push(t),
-            _ => out.push(Folder { key: format!("{src}/{folder}"), name: folder, tiles: vec![t] }),
+            Some(f) if f.path == path => f.tiles.push(t),
+            _ => {
+                let mut key = Id::unique(src);
+                let keys = path
+                    .iter()
+                    .map(|name| {
+                        key = key.with(name);
+                        key
+                    })
+                    .collect();
+                out.push(Folder { path, keys, tiles: vec![t] });
+            }
+        }
+    }
+    out
+}
+
+/// A row of the folder tree as drawn.
+enum Row<'a> {
+    /// A folder's heading, `depth` folders deep.
+    Heading {
+        key: Id,
+        name: &'a str,
+        depth: usize,
+        open: bool,
+    },
+    Tiles(&'a [Tile]),
+}
+
+/// The rows `list` shows as a tree, one level at a time: each folder's heading once, and what
+/// is inside a folder only while it and every folder holding it are `open`.
+fn tree_rows(list: &[Folder], open: impl Fn(Id) -> bool) -> Vec<Row<'_>> {
+    let mut out = Vec::new();
+    let mut prev: &[Id] = &[];
+    for f in list {
+        // The levels the previous folder shares already have their headings.
+        let shared = prev.iter().zip(&f.keys).take_while(|(a, b)| a == b).count();
+        prev = &f.keys;
+        let mut shown = true;
+        for (depth, (name, &key)) in f.path.iter().zip(&f.keys).enumerate() {
+            let o = open(key);
+            if shown && depth >= shared {
+                out.push(Row::Heading { key, name, depth, open: o });
+            }
+            shown &= o;
+        }
+        if shown {
+            out.push(Row::Tiles(&f.tiles));
         }
     }
     out
@@ -195,7 +249,7 @@ enum Act {
     Place(Source, NodeId),
     Drag(AssetDrag),
     Style(Source, String),
-    Toggle(String),
+    Toggle(Id),
     /// Hide the local component when publishing, or show it again.
     Hide(NodeId, bool),
     /// Open a component's documentation link.
@@ -321,11 +375,11 @@ fn build_listing(app: &FigApp, doc: &Document, q: &str, only: Option<&Source>, k
                 visible.push((folder, tile));
             }
         }
-        let mut local = foldered("", visible);
+        let mut local = foldered(&Source::Local, visible);
         if !hidden.is_empty() {
             hidden.sort_by_cached_key(|tile| (tile.label.to_lowercase(), tile.id));
             // Translated when drawn: the cached listing outlives a change of interface language.
-            local.push(Folder { key: HIDDEN_FOLDER.into(), name: "Hidden".into(), tiles: hidden });
+            local.push(Folder { path: vec!["Hidden".into()], keys: vec![Id::unique(HIDDEN_FOLDER)], tiles: hidden });
         }
         (local, library::local_styles(doc).filter(|s| matches(&s.name, q)).map(StyleRow::of).collect())
     } else {
@@ -346,7 +400,7 @@ fn build_listing(app: &FigApp, doc: &Document, q: &str, only: Option<&Source>, k
                 let m = &lib.manifest;
                 sec.name = m.name.clone();
                 sec.tiles = foldered(
-                    &l.id,
+                    &Source::Library(l.id.clone()),
                     m.components.iter().filter(|a| a.published).filter_map(|a| Tile::found(&lib.doc, a.id, &a.name, a.set, q)).collect(),
                 );
                 sec.styles =
@@ -569,14 +623,18 @@ fn start_row<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     }
 }
 
-/// A library's (or, with `folder`, a folder's) title row with its open/closed chevron; returns
-/// whether it was clicked.
-fn fold_title(ui: &mut Ui, w: f32, name: &str, open: bool, folder: bool) -> bool {
+/// A library's (or, with the `depth` of a folder, that folder's) title row with its open/closed
+/// chevron; returns whether it was clicked.
+fn fold_title(ui: &mut Ui, w: f32, name: &str, open: bool, depth: Option<usize>) -> bool {
     let t = Tokens::get(ui.ctx());
+    let folder = depth.is_some();
     let (hr, resp) = ui.allocate_exact_size(vec2(w, if folder { 26.0 } else { 32.0 }), Sense::click());
-    // At the row's start: its right end when mirrored, with a closed chevron pointing left.
+    // At the row's start (its right end when mirrored, with a closed chevron pointing left),
+    // a subfolder in from the folder holding it.
     let rtl = rtl(ui);
-    let chevron = Rect::from_center_size(pos2(hr.min.x + PAD + 5.0, hr.center().y), vec2(12.0, 12.0));
+    // Leave at least half the padded row for the disclosure control and the name.
+    let indent = (depth.unwrap_or(0) as f32 * FOLDER_INDENT).min((w - 2.0 * PAD).max(0.0) / 2.0);
+    let chevron = Rect::from_center_size(pos2(hr.min.x + PAD + indent + 5.0, hr.center().y), vec2(12.0, 12.0));
     let name_x = chevron.max.x + 6.0;
     let chevron = flip_rect(rtl, hr, chevron);
     icons::paint(ui.painter(), chevron, crate::widgets::disclosure_icon(open, rtl), t.icon_secondary);
@@ -601,23 +659,22 @@ fn folders(
     src: &Source,
     list: &[Folder],
     searching: bool,
-    collapsed: &HashSet<String>,
+    collapsed: &HashSet<Id>,
     thumbs: &Thumbs,
     wanted: &mut Vec<(Source, NodeId)>,
     act: &mut Option<Act>,
 ) {
-    for f in list {
-        if !f.name.is_empty() {
-            let open = searching || !collapsed.contains(&f.key);
-            let name = if f.key == HIDDEN_FOLDER { tr("Hidden") } else { f.name.as_str() };
-            if fold_title(ui, w, name, open, true) {
-                *act = Some(Act::Toggle(f.key.clone()));
+    let hidden = Id::unique(HIDDEN_FOLDER);
+    for row in tree_rows(list, |k| searching || !collapsed.contains(&k)) {
+        match row {
+            Row::Heading { key, name, depth, open } => {
+                let name = if key == hidden { tr("Hidden") } else { name };
+                if fold_title(ui, w, name, open, Some(depth)) {
+                    *act = Some(Act::Toggle(key));
+                }
             }
-            if !open {
-                continue;
-            }
+            Row::Tiles(list) => tiles(ui, w, src, list, thumbs, wanted, act),
         }
-        tiles(ui, w, src, &f.tiles, thumbs, wanted, act);
     }
 }
 
@@ -1038,7 +1095,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
     invalidate_thumbs(ui, &mut thumbs, &sources);
     let mut wanted = Vec::new();
     let collapsed_id = Id::unique("asset_collapsed_libraries");
-    let collapsed: HashSet<String> = ui.data(|d| d.get_temp(collapsed_id)).unwrap_or_default();
+    let collapsed: HashSet<Id> = ui.data(|d| d.get_temp(collapsed_id)).unwrap_or_default();
     let mut act = None;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         if local {
@@ -1070,9 +1127,11 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
                 builtin_titled = true;
                 title(ui, w, tr("Built-in libraries"));
             }
-            let open = !q.is_empty() || !collapsed.contains(&sec.id);
-            if fold_title(ui, w, &sec.name, open, false) {
-                act = Some(Act::Toggle(sec.id.clone()));
+            let src = Source::Library(sec.id.clone());
+            let key = Id::unique(&src);
+            let open = !q.is_empty() || !collapsed.contains(&key);
+            if fold_title(ui, w, &sec.name, open, None) {
+                act = Some(Act::Toggle(key));
             }
             if !open {
                 continue;
@@ -1088,7 +1147,6 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
             if !q.is_empty() && sec.tiles.is_empty() && sec.styles.is_empty() {
                 hint(ui, tr("No matching assets"));
             }
-            let src = Source::Library(sec.id.clone());
             folders(ui, w, &src, &sec.tiles, !q.is_empty(), &collapsed, &thumbs, &mut wanted, &mut act);
             style_rows(ui, w, &src, &sec.styles, &mut act);
         }
@@ -2212,6 +2270,23 @@ mod tests {
         assert!(tree(&mut u).iter().any(|n| n.role() == Role::Button && n.label() == Some("Button (Controls/Button)")));
     }
 
+    /// A nested folder's heading is a named disclosure whose expanded state follows a click.
+    #[test]
+    fn a_nested_folder_heading_reports_its_fold_state() {
+        let mut s = Session::new();
+        component(&mut s, "Icons/Small/Arrow", "");
+        let mut u = assets(s);
+        // The folder headings: the disclosures that expand or collapse.
+        let heading = |u: &mut Ui, name: &str| tree(u).into_iter().find(|n| n.label() == Some(name) && n.is_expanded().is_some());
+        let expanded = |u: &mut Ui, name: &str| heading(u, name).and_then(|n| n.is_expanded());
+        assert_eq!((expanded(&mut u, "Icons"), expanded(&mut u, "Small")), (Some(true), Some(true)));
+        let icons = heading(&mut u, "Icons").unwrap();
+        click(&mut u, centre(&icons));
+        u.frame(vec![]);
+        assert_eq!(expanded(&mut u, "Icons"), Some(false));
+        assert_eq!(expanded(&mut u, "Small"), None, "a folded folder's subfolders leave the tree");
+    }
+
     /// While the preview is open, F6 can't take the keyboard to the canvas and Delete can't remove
     /// the selected layer behind it: Cancel leaves the file as it was.
     #[test]
@@ -2737,6 +2812,111 @@ mod tests {
 
         ok(&mut u.app.session, "node.set", json!({"id": local, "props": {"description": "Primary action"}}));
         assert_eq!(found(&u, "zorblax"), (vec![], vec!["Kit button".to_string()]), "only the local result goes");
+    }
+
+    /// The headings (indented by depth) and tile labels `list` shows with the folders keyed by
+    /// `closed` folded away.
+    fn shown_rows(list: &[super::Folder], closed: &[&str]) -> Vec<String> {
+        let closed: Vec<_> = closed
+            .iter()
+            .map(|p| {
+                let path: Vec<_> = p.split('/').collect();
+                let folder =
+                    list.iter().find(|f| f.path.iter().map(String::as_str).take(path.len()).eq(path.iter().copied())).expect("folder exists");
+                folder.keys[path.len() - 1]
+            })
+            .collect();
+        super::tree_rows(list, |k| !closed.contains(&k))
+            .into_iter()
+            .flat_map(|r| match r {
+                super::Row::Heading { name, depth, .. } => vec![format!("{}{name}", "  ".repeat(depth))],
+                super::Row::Tiles(t) => t.iter().map(|t| t.label.clone()).collect(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn folders_nest_and_fold_one_level_at_a_time() {
+        let mut kit = Session::new();
+        ok(&mut kit, "page.rename", json!({"name": "Page 1"}));
+        let frame = |s: &mut Session, parent: &Value, name: &str| {
+            ok(s, "frame.create", json!({"parent": parent, "width": 40, "height": 40, "name": name}))["id"].clone()
+        };
+        let page = json!(kit.page().unwrap());
+        let icons = frame(&mut kit, &page, "Icons");
+        let small = frame(&mut kit, &icons, "Small");
+        let large = frame(&mut kit, &icons, "Large");
+        let place = |s: &mut Session, parent: &Value, name: &str| {
+            let id = frame(s, parent, name);
+            ok(s, "component.create", json!({"ids": [id]}));
+        };
+        place(&mut kit, &icons, "Logo");
+        place(&mut kit, &small, "Arrow");
+        place(&mut kit, &small, "Check");
+        place(&mut kit, &large, "Star");
+        let page = ok(&mut kit, "page.add", json!({"name": "Page 2"}))["id"].clone();
+        let controls = frame(&mut kit, &page, "Controls");
+        place(&mut kit, &controls, "Button");
+
+        let path = std::env::temp_dir().join(format!("figcraft-folders-{}.figcraft", std::process::id()));
+        let id = ok(&mut kit, "library.publish", json!({}))["id"].as_str().unwrap().to_string();
+        ok(&mut kit, "file.saveAs", json!({"path": path}));
+        let mut s = Session::new();
+        ok(&mut s, "library.add", json!({"path": path}));
+        s.libraries.load(path.to_str().unwrap()).unwrap();
+        let u = Ui::new(s);
+        let listing = build_listing(&u.app, u.app.session.doc().unwrap(), "", Some(&Source::Library(id)), (0, 0, String::new(), None, 0));
+        std::fs::remove_file(path).unwrap();
+        let list = &listing.libraries[0].tiles;
+        assert_eq!(
+            shown_rows(list, &[]),
+            ["Page 1", "  Icons", "Logo", "    Large", "Star", "    Small", "Arrow", "Check", "Page 2", "  Controls", "Button"],
+            "each folder heads its subfolders once"
+        );
+        assert_eq!(
+            shown_rows(list, &["Page 1/Icons", "Page 1/Icons/Large"]),
+            ["Page 1", "  Icons", "Page 2", "  Controls", "Button"],
+            "folding Icons hides both its branches, and Controls stays"
+        );
+        assert_eq!(
+            shown_rows(list, &["Page 1/Icons/Large"]),
+            ["Page 1", "  Icons", "Logo", "    Large", "    Small", "Arrow", "Check", "Page 2", "  Controls", "Button"],
+            "Small opens while Large stays folded"
+        );
+    }
+
+    #[test]
+    fn similarly_named_folders_fold_independently() {
+        let mut s = Session::new();
+        for name in ["Icons/Large/A", "icons/Middle/B", "Icons/Small/C", "Icons\0Large/D"] {
+            component(&mut s, name, "");
+        }
+        let u = Ui::new(s);
+        let doc = u.app.session.doc().unwrap();
+        let page = &doc.node(doc.pages[0]).unwrap().name;
+        let l = build_listing(&u.app, doc, "", Some(&Source::Local), (0, 0, String::new(), None, 0));
+        assert_eq!(
+            shown_rows(&l.local, &[&format!("{page}/Icons/Large")])[1..],
+            ["  Icons", "    Large", "    Small", "C", "  icons", "    Middle", "B", "  Icons\0Large", "D"]
+        );
+    }
+
+    #[test]
+    fn deep_folder_heading_fits_the_sidebar() {
+        let ctx = egui::Context::default();
+        let mut row = egui::Rect::NOTHING;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            super::fold_title(ui, 240.0, "Leaf", false, Some(24));
+            row = ui.min_rect();
+        });
+        output.textures_delta.clear();
+        let shapes = flat(&output.shapes);
+        let (_, pos, size) = texts(&shapes).into_iter().find(|(name, _, _)| name == "Leaf").unwrap();
+        assert!(pos.x + size.x <= row.left() + 240.0);
+        assert!(shapes.iter().any(|shape| {
+            let r = shape.visual_bounding_rect();
+            !matches!(shape, egui::Shape::Text(_)) && r.is_positive() && r.width() < 16.0 && r.left() >= row.left() && r.right() < pos.x
+        }));
     }
 
     /// The texture the panel shows for the local component `id`.
