@@ -31,6 +31,8 @@ mod nudge_rotated_parent_tests;
 #[cfg(test)]
 mod paste_frames_tests;
 #[cfg(test)]
+mod select_matching_tests;
+#[cfg(test)]
 mod vector_clipboard_tests;
 
 pub(crate) use clipboard::apply_copied_props;

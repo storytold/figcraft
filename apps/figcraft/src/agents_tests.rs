@@ -163,6 +163,16 @@ fn a_second_launch_on_a_taken_port_keeps_the_first_ones_token() {
     let _ = std::fs::remove_dir_all(control_folder().unwrap());
 }
 
+#[cfg(unix)]
+fn symlink_dir(target: &Path, link: &Path) -> bool {
+    std::os::unix::fs::symlink(target, link).is_ok()
+}
+
+#[cfg(windows)]
+fn symlink_dir(target: &Path, link: &Path) -> bool {
+    std::os::windows::fs::symlink_dir(target, link).is_ok()
+}
+
 // `wait_for_changes` (`events.poll`) comes wrapped with the CLI's roots like every other call: it
 // is answered only while the window's agent folders lie inside them (rule 18), as the log names the
 // window's documents, and the forwarder reads its own parameters from inside, so an unknown topic is
@@ -177,12 +187,19 @@ fn a_wrapped_event_poll_runs_only_inside_its_roots_and_keeps_its_parameters() {
     }
     let at = |f: &Path| [f.display().to_string()];
     let events = Arc::new(EventLog::default());
-    let (other, shared) = (outside.join("other.figcraft"), inside.join("shared.figcraft"));
-    events.push_located("comment.added", "Elsewhere", other.to_str(), Some(other.clone()), json!({"commentId": 7}));
+    let located = |p: &Path| Some(figcraft_engine::file_access::resolved(p).unwrap());
+    let (other, shared, later) = (outside.join("other.figcraft"), inside.join("shared.figcraft"), outside.join("later"));
+    events.push_located("comment.added", "Elsewhere", other.to_str(), located(&other), json!({"commentId": 7}));
     // Its path leads inside now (a link moved since), but the document came from outside.
-    events.push_located("comment.added", "Moved", shared.to_str(), Some(other), json!({"commentId": 6}));
+    events.push_located("comment.added", "Moved", shared.to_str(), located(&other), json!({"commentId": 6}));
+    // The file it came from is outside, though a link made there since leads inside.
+    let relinked = later.join("shared.figcraft");
+    events.push_located("comment.added", "Relinked", relinked.to_str(), located(&relinked), json!({"commentId": 5}));
+    if !symlink_dir(&inside, &later) {
+        eprintln!("skipped the relinked case: this system doesn't let tests make symbolic links");
+    }
     events.push("comment.added", "Unsaved", None, json!({}));
-    events.push_located("comment.added", "Shared", shared.to_str(), Some(shared.clone()), json!({"commentId": 8}));
+    events.push_located("comment.added", "Shared", shared.to_str(), located(&shared), json!({"commentId": 8}));
     let agent = Arc::new(Roots::new(&at(&inside), &at(&inside)).unwrap());
     let (requests, from_link) = mpsc::channel();
     let _forwarding =

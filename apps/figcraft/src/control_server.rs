@@ -626,8 +626,8 @@ fn event_poll_scoped(log: &EventLog, params: &Value, roots: Option<&Roots>) -> R
         }
         // Check paths outside the log lock. A page of hidden events must neither consume
         // the caller's limit nor wake a long poll before a readable event arrives. The file the
-        // event's document came from is checked, not its path, which a link may lead elsewhere now.
-        page.events.retain(|e| e.located.as_deref().is_some_and(|p| roots.check(p, Access::Read).is_ok()));
+        // event's document came from, as resolved then, is checked, not where links lead now.
+        page.events.retain(|e| e.located.as_deref().is_some_and(|p| roots.holds(p, Access::Read)));
         if !page.events.is_empty() || (Instant::now() >= deadline && page.cursor >= initial_latest) {
             break page;
         }

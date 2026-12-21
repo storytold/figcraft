@@ -428,10 +428,10 @@ mod video_tests {
 
     /// Answers the frame rate a video export asks with the rate it offers.
     fn export_at_offered_rate(app: &mut FigApp) {
-        let Some(crate::dialogs::MenuInput::VideoExport { doc, page, format, fps, node }) = app.ui.menu_input.take() else {
+        let Some(crate::dialogs::MenuInput::VideoExport { doc, page, format, fps, quality, node }) = app.ui.menu_input.take() else {
             panic!("the export asks for the frame rate")
         };
-        crate::menus::export_video_at(app, doc, page, format, fps, node);
+        crate::menus::export_video_at(app, doc, page, format, fps, quality, node);
     }
 
     /// The desktop video export asks the frame rate, the timeline's to start with: a two-second,
@@ -439,29 +439,44 @@ mod video_tests {
     /// frames a second in both formats; reopened, the dialog offers 30 again and exports at it, the
     /// timeline left as it was.
     #[test]
-    fn the_desktop_video_export_takes_the_frame_rate_chosen() {
+    fn the_desktop_video_export_takes_the_frame_rate_and_quality_chosen() {
         let dir = std::env::temp_dir().join(format!("figcraft-video-rate-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut s = Session::new();
         let r = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone();
+        let fill = json!({"type": "linearGradient", "stops": ["#FF0000", "#00FF88", "#2040FF", "#FFFFFF"]});
+        s.execute("node.set", &json!({"ids": [r], "props": {"fills": [fill]}})).unwrap();
         for (time, x) in [(0, 0), (500, 80)] {
             s.execute("motion.keyframe", &json!({"ids": [r], "property": "Position", "time": time, "value": {"Vec2": {"x": x, "y": 0}}})).unwrap();
         }
         s.execute("motion.timeline", &json!({"duration": 2000, "fps": 30})).unwrap();
         let mut u = crate::layers_drag_tests::Ui::new(s);
         u.ctx.enable_accesskit();
+        u.screen = egui::vec2(1600.0, 2400.0);
         let field = "Frames per second";
         for format in ["mp4", "webm"] {
-            for (typed, rate) in [(Some("15"), 15u32), (None, 30)] {
-                let out = dir.join(format!("{rate}.{format}"));
+            let mut low_size = None;
+            for (typed, rate, quality) in [(Some("15"), 15u32, "10"), (Some("15"), 15, "95"), (None, 30, "80")] {
+                let out = dir.join(format!("{rate}-{quality}.{format}"));
                 u.app.services = Box::new(SaveTo(out.clone()));
-                crate::menus::export_motion(&mut u.app, format, None);
+                if format == "mp4" {
+                    crate::menus::invoke(&mut u.app, "motion.export");
+                } else {
+                    crate::menus::invoke(&mut u.app, "file.export");
+                    let rows = crate::export_preview_tests::labelled(&mut u);
+                    let at = rows.iter().find(|(label, _)| label == "Motion timeline as WebM video").unwrap().1;
+                    crate::export_preview_tests::click(&mut u, at);
+                }
                 // The window is laid out on its first frame and drawn from the next.
                 u.frame(vec![]);
                 assert_eq!(crate::field_tests::field(&mut u, field).1, "30", "{format}: the timeline's rate to start with");
                 if let Some(typed) = typed {
                     crate::field_tests::type_into(&mut u, field, typed, egui::Key::Enter);
                     assert_eq!(crate::field_tests::field(&mut u, field).1, typed, "{format}: the rate typed is kept");
+                }
+                assert_eq!(crate::field_tests::field(&mut u, "Quality").1, "80");
+                if quality != "80" {
+                    crate::field_tests::type_into(&mut u, "Quality", quality, egui::Key::Enter);
                 }
                 crate::missing_fonts_tests::click_button(&mut u, "Export video");
                 for _ in 0..3 {
@@ -470,6 +485,13 @@ mod video_tests {
                 super::finish_video(&mut u.app);
                 assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
                 let bytes = std::fs::read(&out).expect("the video, where the save dialog said");
+                if quality == "10" {
+                    low_size = Some((bytes.len(), figcraft_format::video::size(&bytes).unwrap()));
+                } else if quality == "95" {
+                    let (low, size) = low_size.unwrap();
+                    assert!(low < bytes.len(), "{format}: low {low}, high {}", bytes.len());
+                    assert_eq!(figcraft_format::video::size(&bytes), Some(size));
+                }
                 let (secs, frame) = figcraft_format::video::Clip::open(std::sync::Arc::new(bytes)).expect("a video the reader plays").timing();
                 assert!(
                     (secs - 2.0).abs() < 1e-3 && (frame * f64::from(rate) - 1.0).abs() < 1e-3,
