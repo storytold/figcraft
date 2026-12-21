@@ -371,3 +371,34 @@ fn the_assets_search_offers_the_built_in_kit_only_while_enabled() {
     u.app.session.execute("library.remove", &json!({"id": added["id"]})).unwrap();
     assert!(!kit(&u), "the disabled kit's Button isn't");
 }
+
+#[test]
+fn compact_labels_match_the_nested_layer_font() {
+    fn painted_font(u: &mut Ui, label: &str) -> egui::FontId {
+        u.frame(vec![]);
+        crate::live_tests::flat(&u.frame_output(vec![]).shapes)
+            .iter()
+            .find_map(|shape| match shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some(t.galley.job.sections[0].format.font_id.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing painted label {label:?}"))
+    }
+
+    let mut s = Session::new();
+    // Keep the frame off canvas so its name is painted only in the layer tree.
+    let frame = s.execute("frame.create", &json!({"x": -10000, "y": 0, "width": 100, "height": 40, "props": {"name": "Outer layer"}})).unwrap();
+    let frame = figcraft_doc::NodeId(frame["id"].as_u64().unwrap());
+    crate::layers_wide_names_tests::named(&mut s, "Nested layer", Some(frame));
+    let mut u = Ui::new(s);
+    u.app.ui.expanded.insert(frame);
+    let font = painted_font(&mut u, "Nested layer");
+    assert_eq!(painted_font(&mut u, "Outer layer"), font);
+    u.app.ui.palette = Some("view.zoomIn".into());
+    assert_eq!(painted_font(&mut u, "view.zoomIn"), font);
+    assert_eq!(painted_font(&mut u, "Zoom in"), font);
+    u.app.ui.palette = None;
+    u.app.ui.shortcuts_panel = true;
+    u.app.ui.shortcuts_tab = figcraft_engine::keymap::Group::Selection;
+    assert_eq!(painted_font(&mut u, "Selection"), font);
+}

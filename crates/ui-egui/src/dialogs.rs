@@ -149,13 +149,20 @@ pub const ABOUT_WIDTH: f32 = 660.0;
 
 /// The About window's tab row, drawn like the Design / Prototype tabs of the right panel.
 /// A row of tabs (the About window's, the shortcuts panel's): the current one highlighted.
-pub(crate) fn tab_strip<T: Copy + PartialEq>(ui: &mut egui::Ui, t: &Tokens, tabs: &[T], label: fn(T) -> &'static str, current: &mut T) {
+pub(crate) fn tab_strip<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    tabs: &[T],
+    label: fn(T) -> &'static str,
+    current: &mut T,
+    font: egui::FontId,
+) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
         for &tab in tabs {
             let label = label(tab);
             let active = *current == tab;
-            let galley = ui.painter().layout_no_wrap(label.into(), semibold(11.0), if active { t.text } else { t.text_secondary });
+            let galley = ui.painter().layout_no_wrap(label.into(), font.clone(), if active { t.text } else { t.text_secondary });
             let (r, resp) = ui.allocate_exact_size(vec2(galley.size().x + 16.0, 24.0), Sense::click());
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, label));
             if active || resp.hovered() {
@@ -265,7 +272,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
         let mut open = true;
         window(tr("About FigCraft"), ctx).open(&mut open).show(ctx, |ui| {
             ui.set_width(ABOUT_WIDTH);
-            tab_strip(ui, &t, &AboutTab::ALL, AboutTab::label, &mut app.ui.about_tab);
+            tab_strip(ui, &t, &AboutTab::ALL, AboutTab::label, &mut app.ui.about_tab, semibold(11.0));
             ui.add_space(12.0);
             scrolling_body(ui, |ui| match app.ui.about_tab {
                 AboutTab::About => about_body(ui, &t),

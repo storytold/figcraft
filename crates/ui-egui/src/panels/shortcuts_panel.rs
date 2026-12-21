@@ -12,7 +12,7 @@ use serde_json::json;
 
 use crate::FigApp;
 use crate::i18n::{self, tr, tr_noop, trf};
-use crate::theme::{Tokens, regular};
+use crate::theme::{Tokens, compact_label_font, regular};
 
 /// Most keys a row shows (a command's first bindings; the rest stay in the menus' alternates).
 const MAX_KEYS: usize = 2;
@@ -506,7 +506,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     grip(ui, &t);
                     egui::ScrollArea::horizontal().id_salt("shortcut_tabs").show(ui, |ui| {
-                        crate::dialogs::tab_strip(ui, &t, &Group::ALL, |g| tr(g.label()), &mut app.ui.shortcuts_tab);
+                        crate::dialogs::tab_strip(ui, &t, &Group::ALL, |g| tr(g.label()), &mut app.ui.shortcuts_tab, compact_label_font());
                     });
                 });
             });

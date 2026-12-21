@@ -838,6 +838,11 @@ pub fn paint_app_icon(ui: &egui::Ui, rect: egui::Rect) {
     ui.painter().image(texture.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
 }
 
+/// Regular text for compact layer, action and tab labels.
+pub(crate) fn compact_label_font() -> FontId {
+    regular(11.0)
+}
+
 pub fn regular(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
 }
