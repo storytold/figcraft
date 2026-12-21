@@ -23,11 +23,13 @@ impl Drop for Fixture {
 }
 
 /// A library file at `path` with a component filled `color` for each of `names`; its id.
-fn library(path: &str, color: &str, names: &[&str]) -> String {
+fn library(path: &str, title: &str, color: &str, names: &[&str]) -> String {
     let mut s = Session::new();
+    run(&mut s, "file.rename", json!({"name": title}));
+    run(&mut s, "style.create", json!({"type": "paint", "name": "Brand", "value": [{"type": "solid", "color": color}]}));
     for (i, name) in names.iter().enumerate() {
         let f = id(&run(&mut s, "frame.create", json!({"x": 100 * i, "y": 0, "width": 40, "height": 40, "name": name})));
-        run(&mut s, "node.set", json!({"id": f, "props": {"fill": color}}));
+        run(&mut s, "style.apply", json!({"ids": [f], "style": "Brand"}));
         run(&mut s, "component.create", json!({"ids": [f]}));
     }
     let lib = run(&mut s, "library.publish", json!({}))["id"].as_str().unwrap().to_string();
@@ -53,13 +55,15 @@ fn removed_library_instances_reconnect_to_a_matching_library() {
     let _ = std::fs::remove_dir_all(&dir.0);
     std::fs::create_dir(&dir.0).unwrap();
     let path = |name: &str| dir.0.join(name).to_string_lossy().into_owned();
-    let a = library(&path("a.figcraft"), "#0000ff", &["Button", "Card"]);
-    let b = library(&path("b.figcraft"), "#00ff00", &["Button"]);
+    let a = library(&path("a.figcraft"), "Source", "#0000ff", &["Button", "Card"]);
+    let b = library(&path("b.figcraft"), &a, "#00ff00", &["Button"]);
 
     let mut s = Session::new();
     run(&mut s, "library.add", json!({"path": path("a.figcraft")}));
     let button = id(&run(&mut s, "library.place", json!({"library": a, "component": "Button", "x": 0, "y": 0})));
     let card = id(&run(&mut s, "library.place", json!({"library": a, "component": "Card", "x": 100, "y": 0})));
+    let swatch = id(&run(&mut s, "shape.rectangle", json!({"x": 200, "y": 0, "width": 10, "height": 10})));
+    run(&mut s, "library.applyStyle", json!({"library": a, "style": "Brand", "ids": [swatch]}));
     run(&mut s, "library.remove", json!({"id": a}));
     run(&mut s, "file.saveAs", json!({"path": path("design.figcraft")}));
 
@@ -67,24 +71,38 @@ fn removed_library_instances_reconnect_to_a_matching_library() {
     run(&mut s, "file.open", json!({"path": path("design.figcraft")}));
     // The removed library is listed by id with the copies the reopened file keeps.
     let listed = run(&mut s, "library.list", json!({}));
-    assert_eq!(listed["missing"], json!([{"id": a, "assets": ["component Button", "component Card"]}]), "{listed}");
+    assert_eq!(listed["missing"], json!([{"id": a, "assets": ["component Button", "component Card", "style Brand"]}]), "{listed}");
     run(&mut s, "library.add", json!({"path": path("b.figcraft")}));
+    assert_eq!(s.doc().unwrap().libraries.enabled[0].name, a, "the destination name collides with the missing ID");
     let before = s.doc().unwrap().libraries.clone();
 
     let r = run(&mut s, "library.swap", json!({"from": a, "to": b}));
     assert_eq!(r["components"], 1, "{r}");
     assert_eq!(r["unmatched"], json!(["component Card"]), "the unmatched instance is named");
     assert_eq!(library_of_instance(&s, button).as_deref(), Some(b.as_str()), "reconnected to B");
-    assert_ne!(fill(&s, button), "0000FF", "shows B's Button");
+    assert_eq!(fill(&s, button), "00FF00", "shows B's Button");
+    assert_eq!(fill(&s, swatch), "00FF00", "the independently applied style moves");
+    let NodeKind::Instance { component: card_main, .. } = s.doc().unwrap().node(card).unwrap().kind else { panic!("expected an instance") };
+    for id in [card, card_main] {
+        let doc = s.doc().unwrap();
+        let style = doc.node(id).unwrap().styles.fill.as_ref().unwrap();
+        assert_eq!(doc.libraries.style_import(style).unwrap().library, a);
+    }
     assert_eq!(library_of_instance(&s, card).as_deref(), Some(a.as_str()), "no match: still the removed library's copy");
     assert_eq!(fill(&s, card), "0000FF", "keeps its appearance");
     assert!(s.doc().unwrap().validate().is_empty());
     let listed = run(&mut s, "library.list", json!({}));
-    assert_eq!(listed["missing"], json!([{"id": a, "assets": ["component Card"]}]), "{listed}");
+    assert_eq!(listed["missing"], json!([{"id": a, "assets": ["component Card", "style Brand"]}]), "{listed}");
+
+    run(&mut s, "edit.delete", json!({"ids": [card]}));
+    assert_eq!(run(&mut s, "library.list", json!({}))["missing"], listed["missing"], "unused copies remain listed until cleanup");
+    s.undo().unwrap();
 
     s.undo().unwrap();
     assert_eq!(s.doc().unwrap().libraries, before, "one undo restores the prior links");
     assert_eq!(library_of_instance(&s, button).as_deref(), Some(a.as_str()));
+
+    assert_eq!(fill(&s, swatch), "0000FF");
 
     // An id the file keeps nothing of is no library to swap from.
     assert!(s.execute("library.swap", &json!({"from": "no-such-library", "to": b})).is_err());
