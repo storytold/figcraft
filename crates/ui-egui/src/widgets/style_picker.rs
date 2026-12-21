@@ -295,6 +295,16 @@ fn source_request_id(window: u64) -> Id {
     Id::unique(("style_picker_source_request", window))
 }
 
+/// Leave Home or a presentation, as a tab click does, when this window has a source request for
+/// the file in front: [`show`] opens its editor later in the frame. Call before either draws.
+pub fn leave_for_requested(app: &mut FigApp, ctx: &egui::Context) {
+    let key = source_request_id(app.windows.current);
+    if ctx.data(|d| d.get_temp::<Option<SourceRequest>>(key)).flatten().is_some_and(|r| r.uid == front(app)) {
+        crate::tabs::pause_present(app);
+        app.ui.home = false;
+    }
+}
+
 /// Open the requested source editor when its window next draws.
 fn open_requested(app: &mut FigApp, ctx: &egui::Context) {
     let key = source_request_id(app.windows.current);

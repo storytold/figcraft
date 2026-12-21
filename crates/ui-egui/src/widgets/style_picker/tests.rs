@@ -794,6 +794,8 @@ fn fill_opens_the_linked_style_in_its_library_and_reuses_the_tab() {
     let window = crate::windows::open(&mut u.app, &u.ctx, Some(1), None, None).unwrap();
     u.app.windows.focused = 0;
     u.frame(vec![]);
+    // Even from Home: the window leaves it for the editor, as a tab click does.
+    crate::windows::as_window(&mut u.app, window, |app| app.ui.home = true).unwrap();
     open_for_selection(&mut u.app, StyleSlot::Fill, None);
     let button = crate::panel_width_tests::control(&mut u, egui::accesskit::Role::Button, "Open style in library").unwrap();
     click(&mut u, button);
@@ -810,6 +812,7 @@ fn fill_opens_the_linked_style_in_its_library_and_reuses_the_tab() {
     };
     let edit = draw_source(&mut u).unwrap();
     assert_eq!((&edit.id, edit.name.as_str()), (&source, "Renamed"));
+    assert_eq!(crate::windows::as_window(&mut u.app, window, |app| app.ui.home), Some(false));
 
     // A deleted source style is reported, not opened.
     crate::windows::as_window(&mut u.app, window, |app| app.run("style.delete", json!({"style": source})).unwrap());
