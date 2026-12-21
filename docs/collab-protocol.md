@@ -543,7 +543,7 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   With another document in front (or before the welcome arrives), cursors show in page
   coordinates on whatever page you look at and nothing is outlined.
 - Colours and names: the host hands out the first free colour of an eight-colour palette and
-  "Guest N" to people without a name (Preferences ▸ Your name, `pref.userName`; also in the Share
+  "Guest N" to people without a name (Preferences ▸ Collaboration ▸ Your name, `pref.userName`; also in the Share
   popover and the Join dialog; a desktop start arrives named unless you have set one, because it
   takes the system account's name into that preference). Clearing it goes back to "Guest N" as
   before, with one exception worth knowing: clearing is not a lasting choice - the next desktop
@@ -1090,7 +1090,7 @@ installing: [`plugins.md`](plugins.md#plugin-directories)):
   also open such a link. Other arguments are files, as paths or `file://` URLs.
 - **Windows**: the app registers itself per user as the opener of `figcraft://` under
   `HKEY_CURRENT_USER\Software\Classes\figcraft` (no administrator rights): the scheme, its icon
-  and `"<figcraft.exe>" "%1"`. Preferences ▸ **Open invite links in FigCraft** (and
+  and `"<figcraft.exe>" "%1"`. Preferences ▸ Collaboration ▸ **Open invite links in FigCraft** (and
   `collab.registerLinks {on?}`) turns it on or off; it defaults to on for installed builds, which
   register on first run, and off for builds from source (inside a Cargo build directory, or debug
   builds), which leave any registration alone. Turning it off removes only this copy's
