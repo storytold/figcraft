@@ -3,7 +3,8 @@
 //! clicked to place or dragged onto the canvas to drop an instance into the frame or auto layout slot under the pointer
 //! (with Alt held, onto an instance to swap it), and styles (click to apply to the selection), for
 //! this file, for every enabled library and for the built-in ones (under a heading of their own),
-//! with a "Library updates available" banner. The
+//! or for the one of them chosen under the search field, with a "Library updates available"
+//! banner. The
 //! libraries view publishes this file as a library (to the file, or to its server for the team,
 //! with how other files use it), enables library files and team libraries (by a share link), and
 //! swaps one library for another. The design-system map view ([`super::design_map`]) shows which
@@ -107,24 +108,33 @@ struct Folder {
     /// The folder and the folders holding it, outermost first.
     path: Vec<String>,
     /// Per level of `path`, the key that remembers whether that folder is folded away.
-    keys: Vec<String>,
+    keys: Vec<Id>,
     tiles: Vec<Tile>,
 }
 
 /// `tiles` (with their folders) sorted and gathered by folder, for the source keyed `src`; a
 /// folder's subfolders follow it.
-fn foldered(src: &str, mut tiles: Vec<(Vec<String>, Tile)>) -> Vec<Folder> {
-    let lower = |p: &Vec<String>| p.iter().map(|s| s.to_lowercase()).collect::<Vec<_>>();
+fn foldered(src: &Source, mut tiles: Vec<(Vec<String>, Tile)>) -> Vec<Folder> {
     tiles.sort_by(|(fa, a), (fb, b)| {
-        lower(fa).cmp(&lower(fb)).then(fa.cmp(fb)).then(a.label.to_lowercase().cmp(&b.label.to_lowercase())).then(a.id.cmp(&b.id))
+        let folders = fa.iter().zip(fb).find(|(x, y)| x != y);
+        folders
+            .map_or_else(|| fa.len().cmp(&fb.len()), |(x, y)| x.to_lowercase().cmp(&y.to_lowercase()).then_with(|| x.cmp(y)))
+            .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+            .then_with(|| a.id.cmp(&b.id))
     });
     let mut out: Vec<Folder> = Vec::new();
     for (path, t) in tiles {
         match out.last_mut() {
             Some(f) if f.path == path => f.tiles.push(t),
             _ => {
-                // A NUL never shows in a trimmed layer name, so the joined levels can't collide.
-                let keys = (1..=path.len()).map(|n| format!("{src}/{}", path[..n].join("\0"))).collect();
+                let mut key = Id::unique(src);
+                let keys = path
+                    .iter()
+                    .map(|name| {
+                        key = key.with(name);
+                        key
+                    })
+                    .collect();
                 out.push(Folder { path, keys, tiles: vec![t] });
             }
         }
@@ -136,7 +146,7 @@ fn foldered(src: &str, mut tiles: Vec<(Vec<String>, Tile)>) -> Vec<Folder> {
 enum Row<'a> {
     /// A folder's heading, `depth` folders deep.
     Heading {
-        key: &'a str,
+        key: Id,
         name: &'a str,
         depth: usize,
         open: bool,
@@ -146,7 +156,7 @@ enum Row<'a> {
 
 /// The rows `list` shows as a tree, one level at a time: each folder's heading once, and what
 /// is inside a folder only while it and every folder holding it are `open`.
-fn tree_rows<'a>(list: &'a [Folder], open: impl Fn(&str) -> bool) -> Vec<Row<'a>> {
+fn tree_rows(list: &[Folder], open: impl Fn(Id) -> bool) -> Vec<Row<'_>> {
     let mut out = Vec::new();
     let mut prev: &[String] = &[];
     for f in list {
@@ -154,7 +164,7 @@ fn tree_rows<'a>(list: &'a [Folder], open: impl Fn(&str) -> bool) -> Vec<Row<'a>
         let shared = prev.iter().zip(&f.path).take_while(|(a, b)| a == b).count();
         prev = &f.path;
         let mut shown = true;
-        for (depth, (name, key)) in f.path.iter().zip(&f.keys).enumerate() {
+        for (depth, (name, &key)) in f.path.iter().zip(&f.keys).enumerate() {
             let o = open(key);
             if shown && depth >= shared {
                 out.push(Row::Heading { key, name, depth, open: o });
@@ -193,9 +203,14 @@ struct Section {
     styles: Vec<StyleRow>,
 }
 
-/// What the panel lists; rebuilt only when the document, the search or a library changes.
+/// What a listing was built from: the tab's uid, its revision, the search, the one source shown
+/// (None: all) and the libraries' fingerprint.
+type ListingKey = (u64, u64, String, Option<Source>, u64);
+
+/// What the panel lists; rebuilt only when the file in front, its document, the search, the
+/// source filter or a library changes.
 struct Listing {
-    key: (u64, String, u64),
+    key: ListingKey,
     local: Vec<Folder>,
     local_styles: Vec<StyleRow>,
     libraries: Vec<Section>,
@@ -210,6 +225,8 @@ struct Thumbs {
     map: HashMap<(Source, NodeId), Option<egui::TextureHandle>>,
     docs: HashMap<Source, Arc<Document>>,
     checked_at: f64,
+    /// The uid of the tab the local thumbnails were rendered for.
+    local_uid: u64,
 }
 
 /// A component being dragged out of the panel.
@@ -225,7 +242,7 @@ enum Act {
     Place(Source, NodeId),
     Drag(AssetDrag),
     Style(Source, String),
-    Toggle(String),
+    Toggle(Id),
     /// Hide the local component when publishing, or show it again.
     Hide(NodeId, bool),
     /// Open a component's documentation link.
@@ -333,24 +350,37 @@ fn libraries_key(app: &FigApp, doc: &Document) -> u64 {
     h.finish()
 }
 
-fn build_listing(app: &FigApp, doc: &Document, q: &str, key: (u64, String, u64)) -> Listing {
-    let local = library::local_components(doc)
-        .into_iter()
-        .filter_map(|id| doc.node(id).and_then(|n| Tile::found(doc, id, &n.name, matches!(n.kind, NodeKind::ComponentSet { .. }), q)))
-        .collect();
-    let local_styles = library::local_styles(doc).filter(|s| matches(&s.name, q)).map(StyleRow::of).collect();
+/// What the panel lists for search `q`, from every source or, with `only`, from that one alone
+/// (the update count still covers every library).
+fn build_listing(app: &FigApp, doc: &Document, q: &str, only: Option<&Source>, key: ListingKey) -> Listing {
+    let shows = |s: &Source| only.is_none_or(|o| o == s);
+    let local = shows(&Source::Local);
+    // Another source chosen: this file's assets aren't even walked.
+    let (local_tiles, local_styles) = if local {
+        let tiles = library::local_components(doc)
+            .into_iter()
+            .filter_map(|id| doc.node(id).and_then(|n| Tile::found(doc, id, &n.name, matches!(n.kind, NodeKind::ComponentSet { .. }), q)))
+            .collect();
+        (tiles, library::local_styles(doc).filter(|s| matches(&s.name, q)).map(StyleRow::of).collect())
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let mut updates = 0;
     let mut libraries = Vec::new();
     for l in library::listed_links(doc) {
+        let shown = shows(&Source::Library(l.id.clone()));
         let builtin = is_builtin_link(&l.path);
         let mut sec = Section { id: l.id.clone(), name: l.name.clone(), builtin, doc: None, error: None, tiles: Vec::new(), styles: Vec::new() };
         match app.session.libraries.cached(&l.path) {
             Some(Ok(lib)) if lib.manifest.id == l.id => {
                 updates += library::pending(doc, lib).count();
+                if !shown {
+                    continue;
+                }
                 let m = &lib.manifest;
                 sec.name = m.name.clone();
                 sec.tiles = foldered(
-                    &l.id,
+                    &Source::Library(l.id.clone()),
                     m.components.iter().filter(|a| a.published).filter_map(|a| Tile::found(&lib.doc, a.id, &a.name, a.set, q)).collect(),
                 );
                 sec.styles =
@@ -361,12 +391,12 @@ fn build_listing(app: &FigApp, doc: &Document, q: &str, key: (u64, String, u64))
             Some(Err(e)) => sec.error = Some(e.to_string()),
             None => {}
         }
-        // While searching, libraries without a match stay out of the way.
-        if q.is_empty() || !sec.tiles.is_empty() || !sec.styles.is_empty() {
+        // While searching, libraries without a match stay out of the way, unless it is the one chosen.
+        if shown && (q.is_empty() || only.is_some() || !sec.tiles.is_empty() || !sec.styles.is_empty()) {
             libraries.push(sec);
         }
     }
-    Listing { key, local: foldered("", local), local_styles, libraries, updates }
+    Listing { key, local: foldered(&Source::Local, local_tiles), local_styles, libraries, updates }
 }
 
 /// Re-read enabled library files that changed on disk (throttled), every logic tick whether or not
@@ -437,6 +467,66 @@ fn search_row(app: &mut FigApp, ui: &mut Ui, w: f32) -> String {
     filter.trim().to_lowercase()
 }
 
+/// The last `k` parts of path or link `p`, joined by `/`.
+fn ending(p: &str, k: usize) -> String {
+    let parts: Vec<&str> = p.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+    parts[parts.len().saturating_sub(k)..].join("/")
+}
+
+/// The shortest ending of `p` (its file name, then its folders up to the whole path) that none of
+/// `others` ends with.
+fn distinct_ending(p: &str, others: &[String]) -> String {
+    let n = p.split(['/', '\\']).filter(|s| !s.is_empty()).count();
+    (1..n).find(|&k| others.iter().all(|o| ending(o, k) != ending(p, k))).map_or_else(|| p.to_string(), |k| ending(p, k))
+}
+
+/// The library choice under the search field: every source, this file or one listed library;
+/// returns the one chosen (None: all). A chosen library that is no longer listed falls back to all.
+/// Libraries sharing a name show their file (or team link) too, with as many of its folders as
+/// tell it apart.
+fn source_row(ui: &mut Ui, doc: &Document, w: f32) -> Option<Source> {
+    let id = Id::unique("asset_source_filter");
+    let listed: Vec<_> = library::listed_links(doc).collect();
+    let links: Vec<(Source, String)> = listed
+        .iter()
+        .map(|l| {
+            let twins: Vec<String> = listed.iter().filter(|o| o.name == l.name && o.id != l.id).map(|o| shown_path(&o.path)).collect();
+            let name = if twins.is_empty() {
+                l.name.clone()
+            } else {
+                trf("{name} ({file})", &[("name", &l.name), ("file", &distinct_ending(&shown_path(&l.path), &twins))])
+            };
+            (Source::Library(l.id.clone()), name)
+        })
+        .collect();
+    let mut chosen: Option<Source> = ui.data(|d| d.get_temp(id)).filter(|s: &Source| *s == Source::Local || links.iter().any(|(l, _)| l == s));
+    let all = tr("All libraries");
+    let options: Vec<(Option<Source>, &str)> =
+        [(None, all), (Some(Source::Local), tr("This file"))].into_iter().chain(links.iter().map(|(s, n)| (Some(s.clone()), n.as_str()))).collect();
+    let label = options.iter().find(|(s, _)| *s == chosen).map_or(all, |(_, n)| *n).to_string();
+    start_row(ui, |ui| {
+        let resp = crate::widgets::start_dropdown(ui, &label, (w - PAD * 2.0).max(40.0), Some(Icon::Library));
+        crate::a11y::combo(&resp, tr("Library"), &label, crate::a11y::menu_open(&resp));
+        crate::right::menu_popup(&resp).show(|ui| {
+            for (s, n) in &options {
+                if crate::right::menu_check(ui, *s == chosen, n, "") {
+                    chosen = s.clone();
+                    ui.close();
+                }
+            }
+        });
+    });
+    ui.data_mut(|d| match &chosen {
+        Some(s) => {
+            d.insert_temp(id, s.clone());
+        }
+        None => {
+            d.remove::<Source>(id);
+        }
+    });
+    chosen
+}
+
 /// "Library updates available" with a button that pulls them in.
 fn updates_banner(app: &mut FigApp, ui: &mut Ui, w: f32, count: usize) {
     let t = Tokens::get(ui.ctx());
@@ -496,7 +586,8 @@ fn fold_title(ui: &mut Ui, w: f32, name: &str, open: bool, depth: Option<usize>)
     // At the row's start (its right end when mirrored, with a closed chevron pointing left),
     // a subfolder in from the folder holding it.
     let rtl = rtl(ui);
-    let indent = depth.unwrap_or(0) as f32 * FOLDER_INDENT;
+    // Leave at least half the padded row for the disclosure control and the name.
+    let indent = (depth.unwrap_or(0) as f32 * FOLDER_INDENT).min((w - 2.0 * PAD).max(0.0) / 2.0);
     let chevron = Rect::from_center_size(pos2(hr.min.x + PAD + indent + 5.0, hr.center().y), vec2(12.0, 12.0));
     let name_x = chevron.max.x + 6.0;
     let chevron = flip_rect(rtl, hr, chevron);
@@ -521,16 +612,16 @@ fn folders(
     src: &Source,
     list: &[Folder],
     searching: bool,
-    collapsed: &HashSet<String>,
+    collapsed: &HashSet<Id>,
     thumbs: &Thumbs,
     wanted: &mut Vec<(Source, NodeId)>,
     act: &mut Option<Act>,
 ) {
-    for row in tree_rows(list, |k| searching || !collapsed.contains(k)) {
+    for row in tree_rows(list, |k| searching || !collapsed.contains(&k)) {
         match row {
             Row::Heading { key, name, depth, open } => {
                 if fold_title(ui, w, name, open, Some(depth)) {
-                    *act = Some(Act::Toggle(key.to_string()));
+                    *act = Some(Act::Toggle(key));
                 }
             }
             Row::Tiles(list) => tiles(ui, w, src, list, thumbs, wanted, act),
@@ -733,7 +824,7 @@ fn render_thumbs(ui: &Ui, w: f32, thumbs: &mut Thumbs, wanted: &[(Source, NodeId
 
 /// Draw the Assets panel: repaint every `LIBRARY_REFRESH` while the file has libraries (so a
 /// library changed on disk shows; the app's tick reads it), switch to the libraries view when
-/// asked, otherwise cache a listing keyed by revision, query and library state, render local and
+/// asked, otherwise cache a listing keyed by tab, revision, query and library state, render local and
 /// enabled-library assets with reused thumbnails, and dispatch place, style, hide, toggle
 /// and drag actions.
 pub fn show(app: &mut FigApp, ui: &mut Ui) {
@@ -751,14 +842,17 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
     let w = ui.available_width();
     let Ok(ds) = app.session.ds() else { return };
     let doc = ds.doc.clone();
-    let revision = ds.revision;
+    let (uid, revision) = (ds.uid, ds.revision);
     let q = search_row(app, ui, w);
-    let key = (revision, q.clone(), libraries_key(app, &doc));
+    let only = source_row(ui, &doc, w);
+    let local = only.as_ref().is_none_or(|s| *s == Source::Local);
+    // Two open files can share a revision, a search and libraries: the tab's uid tells them apart.
+    let key = (uid, revision, q.clone(), only.clone(), libraries_key(app, &doc));
     let listing_id = Id::unique("asset_listing");
     let listing = match ui.data(|d| d.get_temp::<Arc<Listing>>(listing_id)) {
         Some(l) if l.key == key => l,
         _ => {
-            let l = Arc::new(build_listing(app, &doc, &q, key));
+            let l = Arc::new(build_listing(app, &doc, &q, only.as_ref(), key));
             ui.data_mut(|d| d.insert_temp(listing_id, l.clone()));
             l
         }
@@ -767,42 +861,54 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
         updates_banner(app, ui, w, listing.updates);
     }
     let mut thumbs: Thumbs = ui.data(|d| d.get_temp(Id::unique("asset_thumbs"))).unwrap_or_default();
+    if thumbs.local_uid != uid {
+        // Another file came to the front: its components may reuse the last one's node ids.
+        thumbs.local_uid = uid;
+        thumbs.map.retain(|(s, _), _| *s != Source::Local);
+        thumbs.docs.remove(&Source::Local);
+    }
     let mut sources: Vec<(Source, Arc<Document>)> = vec![(Source::Local, doc.clone())];
     sources.extend(listing.libraries.iter().filter_map(|l| l.doc.clone().map(|d| (Source::Library(l.id.clone()), d))));
     invalidate_thumbs(ui, &mut thumbs, &sources);
     let mut wanted = Vec::new();
     let collapsed_id = Id::unique("asset_collapsed_libraries");
-    let collapsed: HashSet<String> = ui.data(|d| d.get_temp(collapsed_id)).unwrap_or_default();
+    let collapsed: HashSet<Id> = ui.data(|d| d.get_temp(collapsed_id)).unwrap_or_default();
     let mut act = None;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        title(ui, w, tr("Local components"));
-        if listing.local.is_empty() {
-            if q.is_empty() {
-                let keys = crate::toolbar::pretty_shortcut(crate::shortcuts::shortcut("component.create").unwrap_or(""));
-                hint(ui, &trf("No components yet. Select layers and press {keys}.", &[("keys", &keys)]));
-            } else {
-                hint(ui, tr("No matching components"));
+        if local {
+            title(ui, w, tr("Local components"));
+            if listing.local.is_empty() {
+                if q.is_empty() {
+                    let keys = crate::toolbar::pretty_shortcut(crate::shortcuts::shortcut("component.create").unwrap_or(""));
+                    hint(ui, &trf("No components yet. Select layers and press {keys}.", &[("keys", &keys)]));
+                } else {
+                    hint(ui, tr("No matching components"));
+                }
             }
-        }
-        folders(ui, w, &Source::Local, &listing.local, !q.is_empty(), &collapsed, &thumbs, &mut wanted, &mut act);
-        crate::widgets::separator(ui);
-        ui.add_space(4.0);
-        title(ui, w, tr("Local styles"));
-        if listing.local_styles.is_empty() {
-            hint(ui, if q.is_empty() { tr("No styles yet.") } else { tr("No matching styles") });
-        }
-        style_rows(ui, w, &Source::Local, &listing.local_styles, &mut act);
-        let mut builtin_titled = false;
-        for sec in &listing.libraries {
+            folders(ui, w, &Source::Local, &listing.local, !q.is_empty(), &collapsed, &thumbs, &mut wanted, &mut act);
             crate::widgets::separator(ui);
+            ui.add_space(4.0);
+            title(ui, w, tr("Local styles"));
+            if listing.local_styles.is_empty() {
+                hint(ui, if q.is_empty() { tr("No styles yet.") } else { tr("No matching styles") });
+            }
+            style_rows(ui, w, &Source::Local, &listing.local_styles, &mut act);
+        }
+        let mut builtin_titled = false;
+        for (i, sec) in listing.libraries.iter().enumerate() {
+            if local || i > 0 {
+                crate::widgets::separator(ui);
+            }
             ui.add_space(4.0);
             if sec.builtin && !builtin_titled {
                 builtin_titled = true;
                 title(ui, w, tr("Built-in libraries"));
             }
-            let open = !q.is_empty() || !collapsed.contains(&sec.id);
+            let src = Source::Library(sec.id.clone());
+            let key = Id::unique(&src);
+            let open = !q.is_empty() || !collapsed.contains(&key);
             if fold_title(ui, w, &sec.name, open, None) {
-                act = Some(Act::Toggle(sec.id.clone()));
+                act = Some(Act::Toggle(key));
             }
             if !open {
                 continue;
@@ -815,7 +921,9 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
                 hint(ui, tr("Reading the library…"));
                 continue;
             }
-            let src = Source::Library(sec.id.clone());
+            if !q.is_empty() && sec.tiles.is_empty() && sec.styles.is_empty() {
+                hint(ui, tr("No matching assets"));
+            }
             folders(ui, w, &src, &sec.tiles, !q.is_empty(), &collapsed, &thumbs, &mut wanted, &mut act);
             style_rows(ui, w, &src, &sec.styles, &mut act);
         }
@@ -973,6 +1081,10 @@ fn ghost(ui: &Ui, p: Pos2, set: bool, tex: Option<egui::TextureHandle>) {
 struct PublishForm {
     picked: HashMap<String, bool>,
     description: Option<String>,
+    /// The description being typed, and the frame the form was last drawn in: a form that left
+    /// the screen mid-edit (another file's tab clicked) keeps the typing as its description.
+    typing: Option<String>,
+    seen: u64,
 }
 
 /// A view's header: Back to assets (true when clicked) and the view's `name`, then a separator.
@@ -1013,7 +1125,9 @@ fn libraries_view(app: &mut FigApp, ui: &mut Ui) {
 /// background, reset the form on success, and report when the file is unsaved so other files
 /// cannot yet use it.
 fn publish_form(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
-    let form_id = Id::unique("asset_publish_form");
+    // Each open file keeps its own choices: asset ids repeat across files.
+    let file = app.session.ds().map_or(0, |d| d.uid);
+    let form_id = Id::unique(("asset_publish_form", file));
     let mut form: PublishForm = ui.data(|d| d.get_temp(form_id)).unwrap_or_default();
     title(ui, w, tr("This file"));
     let m = doc.published.as_ref().map(|p| &p.manifest);
@@ -1105,14 +1219,21 @@ fn publish_form(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
         toggle_stickers = crate::widgets::checkbox(ui, sticker_library, tr("Offer every component as a board sticker"));
     });
     ui.add_space(8.0);
+    let now = ui.ctx().cumulative_frame_nr();
+    if form.seen + 1 < now
+        && let Some(t) = form.typing.take()
+    {
+        form.description = Some(t);
+    }
+    form.seen = now;
     let description = form.description.clone().unwrap_or_else(|| m.map(|m| m.description.clone()).unwrap_or_default());
+    let description_id = Id::unique(("asset_publish_description", file));
     start_row(ui, |ui| {
-        if let Some(d) =
-            crate::widgets::text_field(ui, Id::unique("asset_publish_description"), &description, w - PAD * 2.0, tr("Description (optional)"))
-        {
+        if let Some(d) = crate::widgets::text_field(ui, description_id, &description, w - PAD * 2.0, tr("Description (optional)")) {
             form.description = Some(d);
         }
     });
+    form.typing = ui.data(|d| d.get_temp(description_id.with("editing")));
     if toggle_stickers && !crate::menus::dev_mode_refuses(app, "library.setStickers") {
         app.run("library.setStickers", json!({"library": !sticker_library}));
     }
@@ -1547,8 +1668,10 @@ mod tests {
     use figcraft_engine::Session;
     use serde_json::{Value, json};
 
-    use super::build_listing;
+    use super::{Listing, Source, build_listing};
+    use crate::component_swap_default_tests::click;
     use crate::layers_drag_tests::Ui;
+    use crate::live_tests::{flat, texts};
 
     fn ok(s: &mut Session, cmd: &str, p: Value) -> Value {
         s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"))
@@ -1565,9 +1688,108 @@ mod tests {
     /// The names of the local and library components search `q` lists.
     fn found(u: &Ui, q: &str) -> (Vec<String>, Vec<String>) {
         let doc = u.app.session.doc().unwrap();
-        let l = build_listing(&u.app, doc, q, (0, q.to_string(), 0));
+        let l = build_listing(&u.app, doc, q, None, (0, 0, q.to_string(), None, 0));
         let names = |f: &[super::Folder]| f.iter().flat_map(|f| f.tiles.iter().map(|t| t.name.clone())).collect();
         (names(&l.local), l.libraries.iter().flat_map(|s| names(&s.tiles)).collect())
+    }
+
+    /// The listing the panel last cached.
+    fn listing(u: &Ui) -> std::sync::Arc<Listing> {
+        u.ctx.data(|d| d.get_temp::<std::sync::Arc<Listing>>(egui::Id::unique("asset_listing"))).expect("a cached listing")
+    }
+
+    /// The library of each component `l` lists, and how many local components it lists.
+    fn sources(l: &Listing) -> (Vec<String>, usize) {
+        let libs = l.libraries.iter().flat_map(|s| s.tiles.iter().flat_map(|f| f.tiles.iter().map(|_| s.id.clone()))).collect();
+        (libs, l.local.iter().map(|f| f.tiles.len()).sum())
+    }
+
+    /// The texts the next frame draws.
+    fn shown(u: &mut Ui) -> Vec<(String, egui::Pos2, egui::Vec2)> {
+        texts(&flat(&u.frame_output(vec![]).shapes))
+    }
+
+    /// The middle of the leftmost `label` in `t` (menu rows pad their text with spaces).
+    fn centre(t: &[(String, egui::Pos2, egui::Vec2)], label: &str) -> egui::Pos2 {
+        t.iter()
+            .filter(|(s, _, _)| s.trim() == label)
+            .min_by(|a, b| a.1.x.total_cmp(&b.1.x))
+            .map(|(_, p, size)| *p + *size / 2.0)
+            .unwrap_or_else(|| panic!("{label} is not shown: {t:?}"))
+    }
+
+    /// Click the text `label` where the next frame draws it.
+    fn press(u: &mut Ui, label: &str) {
+        let t = shown(u);
+        click(u, centre(&t, label));
+    }
+
+    #[test]
+    fn same_named_files_are_told_apart_by_their_folders() {
+        let others = ["C:\\work\\one\\kit.figcraft".to_string(), "/home/a/b/two/kit.figcraft".to_string()];
+        assert_eq!(super::distinct_ending("/home/a/c/two/kit.figcraft", &others), "c/two/kit.figcraft");
+        assert_eq!(super::distinct_ending("D:\\x\\card.figcraft", &others), "card.figcraft", "the file name alone when it differs");
+    }
+
+    /// Through the panel: two libraries with the same name and file name, in different folders,
+    /// both publish Badge. Choosing the second (told apart by its folder) and searching lists and
+    /// inserts its Badge alone; going back to all libraries with the search kept lists both
+    /// again, and both stay enabled.
+    #[test]
+    fn a_chosen_library_alone_lists_and_inserts_its_search_matches() {
+        let dir = std::env::temp_dir().join(format!("figcraft-asset-library-filter-{}", std::process::id()));
+        let mut s = Session::new();
+        component(&mut s, "Badge", "");
+        let mut ids = Vec::new();
+        for kit in ["one", "two"] {
+            std::fs::create_dir_all(dir.join(kit)).unwrap();
+            let path = dir.join(kit).join("kit.figcraft").to_string_lossy().into_owned();
+            let mut k = Session::new();
+            component(&mut k, "Badge", "");
+            ids.push(ok(&mut k, "library.publish", json!({}))["id"].as_str().unwrap().to_string());
+            ok(&mut k, "file.saveAs", json!({"path": path}));
+            ok(&mut s, "library.add", json!({"path": path}));
+            s.libraries.load(&path).unwrap();
+        }
+        let mut u = Ui::new(s);
+        u.app.ui.left_tab = crate::LeftTab::Assets;
+        assert_ne!(ids[0], ids[1]);
+        let enabled = &u.app.session.doc().unwrap().libraries.enabled;
+        assert_eq!(enabled[0].name, enabled[1].name, "the libraries share a name");
+        let second_label = format!("{} (two/kit.figcraft)", enabled[1].name);
+
+        // Where the dropdown is (its label may later be shortened to fit).
+        let dropdown = centre(&shown(&mut u), "All libraries");
+        click(&mut u, dropdown);
+        press(&mut u, &second_label);
+        press(&mut u, "Search assets");
+        u.frame(vec![egui::Event::Text("Badge".into())]);
+        let t = shown(&mut u);
+        let l = listing(&u);
+        assert_eq!((l.key.2.as_str(), &l.key.3), ("badge", &Some(Source::Library(ids[1].clone()))), "searching the second library");
+        assert_eq!(sources(&l), (vec![ids[1].clone()], 0), "only the second library's Badge");
+        // Result tiles are below the source dropdown; the search field also paints "Badge".
+        let mut tiles = t.iter().filter(|(s, p, _)| s == "Badge" && p.x < 320.0 && p.y > dropdown.y);
+        let (_, pos, size) = tiles.next().expect("a Badge tile below the dropdown");
+        assert!(tiles.next().is_none(), "only one Badge tile shows: {t:?}");
+        let before = u.app.session.ds().unwrap().doc.clone();
+        click(&mut u, *pos + *size / 2.0 - egui::vec2(0.0, 30.0));
+        let ds = u.app.session.ds().unwrap();
+        let placed = ds.selection.first().copied().filter(|i| before.node(*i).is_none()).expect("the click inserts a new layer and selects it");
+        let Some(figcraft_doc::NodeKind::Instance { component, .. }) = ds.doc.node(placed).map(|n| &n.kind) else { panic!("not an instance") };
+        let from = ds.doc.libraries.components.iter().find(|c| c.root == *component).map(|c| c.library.clone());
+        assert_eq!(from, Some(ids[1].clone()), "an instance of the second library's Badge");
+
+        click(&mut u, dropdown);
+        press(&mut u, "All libraries");
+        u.frame(vec![]);
+        let l = listing(&u);
+        assert_eq!((l.key.2.as_str(), &l.key.3), ("badge", &None), "the search is kept");
+        let (libs, local) = sources(&l);
+        assert!(ids.iter().all(|i| libs.contains(i)) && local == 1, "both libraries and this file again: {libs:?} {local}");
+        assert_eq!(u.app.session.doc().unwrap().libraries.enabled.len(), 2, "both stay enabled");
+        // Placing reads the library file again, so it is removed only at the end.
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1598,10 +1820,17 @@ mod tests {
 
     /// The headings (indented by depth) and tile labels `list` shows with the folders keyed by
     /// `closed` folded away.
-    fn shown(list: &[super::Folder], closed: &[&str]) -> Vec<String> {
-        let key = |path: &str| format!("/{}", path.replace('/', "\0"));
-        let closed: Vec<String> = closed.iter().copied().map(key).collect();
-        super::tree_rows(list, |k| !closed.iter().any(|c| c == k))
+    fn shown_rows(list: &[super::Folder], closed: &[&str]) -> Vec<String> {
+        let closed: Vec<_> = closed
+            .iter()
+            .map(|p| {
+                let path: Vec<_> = p.split('/').collect();
+                let folder =
+                    list.iter().find(|f| f.path.iter().map(String::as_str).take(path.len()).eq(path.iter().copied())).expect("folder exists");
+                folder.keys[path.len() - 1]
+            })
+            .collect();
+        super::tree_rows(list, |k| !closed.contains(&k))
             .into_iter()
             .flat_map(|r| match r {
                 super::Row::Heading { name, depth, .. } => vec![format!("{}{name}", "  ".repeat(depth))],
@@ -1612,44 +1841,153 @@ mod tests {
 
     #[test]
     fn folders_nest_and_fold_one_level_at_a_time() {
-        let tile = |n: u64, path: &str, label: &str| {
-            let path: Vec<String> = path.split('/').map(str::to_string).collect();
-            let name = label.to_string();
-            let t = super::Tile {
-                id: figcraft_doc::NodeId(n),
-                label: name.clone(),
-                name,
-                set: false,
-                hidden: false,
-                description: String::new(),
-                docs_url: String::new(),
-            };
-            (path, t)
+        let mut kit = Session::new();
+        ok(&mut kit, "page.rename", json!({"name": "Page 1"}));
+        let frame = |s: &mut Session, parent: &Value, name: &str| {
+            ok(s, "frame.create", json!({"parent": parent, "width": 40, "height": 40, "name": name}))["id"].clone()
         };
-        let list = super::foldered(
-            "",
-            vec![
-                tile(1, "Page 2/Controls", "Button"),
-                tile(2, "Page 1/Icons/Small", "Arrow"),
-                tile(3, "Page 1/Icons/Large", "Star"),
-                tile(4, "Page 1/Icons/Small", "Check"),
-                tile(5, "Page 1/Icons", "Logo"),
-            ],
-        );
+        let page = json!(kit.page().unwrap());
+        let icons = frame(&mut kit, &page, "Icons");
+        let small = frame(&mut kit, &icons, "Small");
+        let large = frame(&mut kit, &icons, "Large");
+        let place = |s: &mut Session, parent: &Value, name: &str| {
+            let id = frame(s, parent, name);
+            ok(s, "component.create", json!({"ids": [id]}));
+        };
+        place(&mut kit, &icons, "Logo");
+        place(&mut kit, &small, "Arrow");
+        place(&mut kit, &small, "Check");
+        place(&mut kit, &large, "Star");
+        let page = ok(&mut kit, "page.add", json!({"name": "Page 2"}))["id"].clone();
+        let controls = frame(&mut kit, &page, "Controls");
+        place(&mut kit, &controls, "Button");
+
+        let path = std::env::temp_dir().join(format!("figcraft-folders-{}.figcraft", std::process::id()));
+        let id = ok(&mut kit, "library.publish", json!({}))["id"].as_str().unwrap().to_string();
+        ok(&mut kit, "file.saveAs", json!({"path": path}));
+        let mut s = Session::new();
+        ok(&mut s, "library.add", json!({"path": path}));
+        s.libraries.load(path.to_str().unwrap()).unwrap();
+        let u = Ui::new(s);
+        let listing = build_listing(&u.app, u.app.session.doc().unwrap(), "", Some(&Source::Library(id)), (0, 0, String::new(), None, 0));
+        std::fs::remove_file(path).unwrap();
+        let list = &listing.libraries[0].tiles;
         assert_eq!(
-            shown(&list, &[]),
+            shown_rows(list, &[]),
             ["Page 1", "  Icons", "Logo", "    Large", "Star", "    Small", "Arrow", "Check", "Page 2", "  Controls", "Button"],
             "each folder heads its subfolders once"
         );
         assert_eq!(
-            shown(&list, &["Page 1/Icons"]),
+            shown_rows(list, &["Page 1/Icons", "Page 1/Icons/Large"]),
             ["Page 1", "  Icons", "Page 2", "  Controls", "Button"],
             "folding Icons hides both its branches, and Controls stays"
         );
         assert_eq!(
-            shown(&list, &["Page 1/Icons/Large"]),
+            shown_rows(list, &["Page 1/Icons/Large"]),
             ["Page 1", "  Icons", "Logo", "    Large", "    Small", "Arrow", "Check", "Page 2", "  Controls", "Button"],
             "Small opens while Large stays folded"
         );
+    }
+
+    #[test]
+    fn similarly_named_folders_fold_independently() {
+        let mut s = Session::new();
+        for name in ["Icons/Large/A", "icons/Middle/B", "Icons/Small/C", "Icons\0Large/D"] {
+            component(&mut s, name, "");
+        }
+        let u = Ui::new(s);
+        let doc = u.app.session.doc().unwrap();
+        let page = &doc.node(doc.pages[0]).unwrap().name;
+        let l = build_listing(&u.app, doc, "", Some(&Source::Local), (0, 0, String::new(), None, 0));
+        assert_eq!(
+            shown_rows(&l.local, &[&format!("{page}/Icons/Large")])[1..],
+            ["  Icons", "    Large", "    Small", "C", "  icons", "    Middle", "B", "  Icons\0Large", "D"]
+        );
+    }
+
+    #[test]
+    fn deep_folder_heading_fits_the_sidebar() {
+        let ctx = egui::Context::default();
+        let mut row = egui::Rect::NOTHING;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            super::fold_title(ui, 240.0, "Leaf", false, Some(24));
+            row = ui.min_rect();
+        });
+        output.textures_delta.clear();
+        let shapes = flat(&output.shapes);
+        let (_, pos, size) = texts(&shapes).into_iter().find(|(name, _, _)| name == "Leaf").unwrap();
+        assert!(pos.x + size.x <= row.left() + 240.0);
+        assert!(shapes.iter().any(|shape| {
+            let r = shape.visual_bounding_rect();
+            !matches!(shape, egui::Shape::Text(_)) && r.is_positive() && r.width() < 16.0 && r.left() >= row.left() && r.right() < pos.x
+        }));
+    }
+
+    /// The texture the panel shows for the local component `id`.
+    fn local_thumb(u: &Ui, id: figcraft_doc::NodeId) -> Option<egui::TextureId> {
+        let thumbs: super::Thumbs = u.ctx.data(|d| d.get_temp(egui::Id::unique("asset_thumbs"))).unwrap_or_default();
+        thumbs.map.get(&(super::Source::Local, id)).cloned().flatten().map(|t| t.id())
+    }
+
+    /// The revision the panel's cached listing was built for.
+    fn listed_revision(u: &Ui) -> u64 {
+        u.ctx.data(|d| d.get_temp::<std::sync::Arc<super::Listing>>(egui::Id::unique("asset_listing"))).expect("a cached listing").key.1
+    }
+
+    /// Two saved files open with equal revisions, search and libraries whose components share a
+    /// node id: each file in front lists, draws and places its own component in the first frame
+    /// after the switch.
+    #[test]
+    fn switching_files_shows_and_places_the_front_files_components() {
+        let dir = std::env::temp_dir().join(format!("figcraft-asset-tab-switch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ids = Vec::new();
+        let mut s = Session::new();
+        for (file, name) in [("first.figcraft", "First button"), ("second.figcraft", "Second button")] {
+            let path = dir.join(file).to_string_lossy().into_owned();
+            let mut f = Session::new();
+            ids.push(component(&mut f, name, ""));
+            ok(&mut f, "file.saveAs", json!({"path": path}));
+            ok(&mut s, "file.open", json!({"path": path}));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(ids[0], ids[1], "the files reuse a node id");
+        let id = figcraft_doc::NodeId(ids[0].as_u64().unwrap());
+        let tab = |s: &Session, file: &str| s.docs.iter().position(|d| d.path.as_deref().is_some_and(|p| p.ends_with(file))).expect(file);
+        let mut u = Ui::new(s);
+        u.app.ui.left_tab = crate::LeftTab::Assets;
+        u.frame(vec![]);
+        let mut last_thumb = local_thumb(&u, id);
+        for (file, shown, other) in [("first.figcraft", "First button", "Second button"), ("second.figcraft", "Second button", "First button")] {
+            let index = tab(&u.app.session, file);
+            // Opening and editing bump revisions differently: give the incoming file the revision
+            // the outgoing listing was built for, so only the file tells the two apart.
+            let revision = listed_revision(&u);
+            ok(&mut u.app.session, "doc.switch", json!({"index": index}));
+            u.app.session.docs[index].revision = revision;
+            let shapes = u.frame_output(vec![]).shapes;
+            assert_eq!(listed_revision(&u), revision, "the switch keeps the revision");
+            let panel: Vec<_> = texts(&flat(&shapes)).into_iter().filter(|(_, p, _)| p.x < 320.0).collect();
+            assert!(!panel.iter().any(|(t, _, _)| t == other), "{other} is not in front: {panel:?}");
+            // The leftmost: the tile's name, not the component's label on the canvas.
+            let tile =
+                panel.iter().filter(|(t, _, _)| t == shown).min_by(|a, b| a.1.x.total_cmp(&b.1.x)).map(|(_, p, size)| *p + *size / 2.0).expect(shown);
+            let thumb = local_thumb(&u, id);
+            assert!(thumb.is_some() && thumb != last_thumb, "{shown} draws its own thumbnail");
+            last_thumb = thumb;
+            // The thumbnail, above the name.
+            let before = u.app.session.ds().unwrap().doc.clone();
+            click(&mut u, tile - egui::vec2(0.0, 30.0));
+            let ds = u.app.session.ds().unwrap();
+            let placed = ds.selection.first().copied().filter(|i| before.node(*i).is_none()).expect("the click inserts a new layer and selects it");
+            let main = match ds.doc.node(placed).map(|n| &n.kind) {
+                Some(figcraft_doc::NodeKind::Instance { component, .. }) => *component,
+                kind => panic!("the click inserts an instance, not {kind:?}"),
+            };
+            assert_eq!(main, id);
+            assert_eq!(ds.doc.node(main).map(|n| n.name.as_str()), Some(shown), "the instance is of the front file's component");
+            // The listing catches up with the placement before the next switch.
+            u.frame(vec![]);
+        }
     }
 }

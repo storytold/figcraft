@@ -236,6 +236,9 @@ pub struct Libraries {
     /// snapshot: which of the published ones are).
     #[serde(default, skip_serializing_if = "StickerMarks::is_empty")]
     pub stickers: StickerMarks,
+    /// In a published snapshot, the source folder path of each offered component.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub component_folders: BTreeMap<NodeId, Vec<String>>,
 }
 
 /// How a library offers its components as board stickers. In a file: the whole library, or the
@@ -341,6 +344,7 @@ impl Libraries {
             && self.inserted.is_empty()
             && self.asset_counts.is_empty()
             && self.stickers.is_empty()
+            && self.component_folders.is_empty()
     }
 
     /// Serde helper: leave the field out of files that use no libraries.
