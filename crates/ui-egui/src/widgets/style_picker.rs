@@ -5,8 +5,9 @@
 //! and while the pointer is over one the canvas shows it on the selected text (or the selected
 //! chars of the text being edited). Click applies a style (a library's is copied in, linked); a
 //! local style's edit button (or a right-click) edits its name, description and values; `+`
-//! creates a style from the selection (for text, the selected chars); the detach button unlinks
-//! it. Colour slots also list colour variables to bind (this file's, then each enabled library's).
+//! creates a style from the selection (for text, the selected chars). The library button opens
+//! an applied paint style in its source file. Detach unlinks the style. Colour slots also list
+//! colour variables to bind (this file's, then each enabled library's).
 //! Opened from a Selection colors row ([`open_for_colors`]) it acts on that row's paints instead.
 
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Response, Sense, Stroke, Ui, pos2, vec2};
@@ -172,6 +173,8 @@ pub struct Picker {
     /// The paint of a Fill or Stroke slot a colour variable binds to: the colour picker's paint
     /// when Libraries opened it, else the first (a style still goes on the whole slot).
     paint: usize,
+    /// The file it was opened in (document uid): its ids and the style edited are that file's.
+    pub(super) doc: u64,
 }
 
 /// The source menu's choice: every source, this file's styles, or one enabled library's (by
@@ -208,14 +211,28 @@ impl Picker {
     }
 }
 
+/// A new picker for `slot` of `ids` in the file in front, its top at `y`, listing every source.
+fn picker(app: &FigApp, slot: StyleSlot, ids: Vec<NodeId>, y: f32) -> Picker {
+    Picker { slot, ids, y, query: String::new(), edit: None, source: Source::All, colors: None, reveal: true, paint: 0, doc: front(app) }
+}
+
+/// The uid of the file in front (0: none).
+fn front(app: &FigApp) -> u64 {
+    app.session.ds().map_or(0, |d| d.uid)
+}
+
+/// This file's style with id `id`, never one only named so (as [`Document::style`] also finds).
+pub(super) fn by_id<'a>(doc: &'a Document, id: &str) -> Option<&'a Style> {
+    doc.styles.iter().find(|s| s.id == id)
+}
+
 /// Open the picker for `slot` of `ids`, level with the pointer.
 pub fn open(app: &mut FigApp, ui: &Ui, ids: &[NodeId], slot: StyleSlot) {
     let y = ui.input(|i| i.pointer.interact_pos()).map_or(140.0, |p| p.y - 12.0);
     // Opening the style picker closes the colour picker (it would linger beside it).
     crate::colorpicker::close(app);
     app.ui.style_picker_popover = None;
-    app.ui.style_picker =
-        Some(Picker { slot, ids: ids.to_vec(), y, query: String::new(), edit: None, source: Source::All, colors: None, reveal: true, paint: 0 });
+    app.ui.style_picker = Some(picker(app, slot, ids.to_vec(), y));
 }
 
 /// [`open`] from the row of paint `paint` of a Fill or Stroke `slot`: a colour variable picked
@@ -248,17 +265,70 @@ pub fn open_for_paint(app: &mut FigApp, target: &PickerTarget, y: f32) -> bool {
     };
     crate::colorpicker::close(app);
     app.ui.style_picker_popover = None;
-    app.ui.style_picker = Some(Picker { slot, ids, y, query: String::new(), edit: None, source: Source::All, colors, reveal: true, paint });
+    app.ui.style_picker = Some(Picker { colors, paint, ..picker(app, slot, ids, y) });
     true
 }
 
 /// Open the picker for `slot` of the selection (the control channel), optionally editing `style`.
 pub fn open_for_selection(app: &mut FigApp, slot: StyleSlot, style: Option<&str>) {
-    let ids = app.session.selection();
     let edit = style.and_then(|s| app.session.doc().ok()?.style(s).map(editing));
+    open_editing(app, slot, edit, 140.0);
+}
+
+/// [`open_for_selection`] editing `edit` (`None`: the list).
+fn open_editing(app: &mut FigApp, slot: StyleSlot, edit: Option<Editing>, y: f32) {
     crate::colorpicker::close(app);
     app.ui.style_picker_popover = None;
-    app.ui.style_picker = Some(Picker { slot, ids, y: 140.0, query: String::new(), edit, source: Source::All, colors: None, reveal: true, paint: 0 });
+    app.ui.style_picker = Some(Picker { edit, ..picker(app, slot, app.session.selection(), y) });
+}
+
+/// A request for the window that owns the library tab, consumed on its next frame.
+#[derive(Clone)]
+struct SourceRequest {
+    uid: u64,
+    slot: StyleSlot,
+    library: String,
+    style: String,
+}
+
+fn source_request_id(window: u64) -> Id {
+    Id::unique(("style_picker_source_request", window))
+}
+
+/// Leave Home or a presentation, as a tab click does, when this window has a source request for
+/// the file in front: [`show`] opens its editor later in the frame. Call before either draws.
+pub fn leave_for_requested(app: &mut FigApp, ctx: &egui::Context) {
+    let key = source_request_id(app.windows.current);
+    if ctx.data(|d| d.get_temp::<Option<SourceRequest>>(key)).flatten().is_some_and(|r| r.uid == front(app)) {
+        crate::tabs::pause_present(app);
+        app.ui.home = false;
+    }
+}
+
+/// Open the requested source editor when its window next draws.
+fn open_requested(app: &mut FigApp, ctx: &egui::Context) {
+    let key = source_request_id(app.windows.current);
+    let Some(SourceRequest { uid, slot, library, style }) = ctx.data_mut(|d| d.remove_temp::<Option<SourceRequest>>(key)).flatten() else { return };
+    if front(app) != uid || !app.shows(uid) {
+        return;
+    }
+    if let Some(previous) = app.ui.style_picker.take()
+        && let Some(e) = previous.edit
+    {
+        commit_edit_in(app, previous.doc, &e);
+    }
+    // The existing tab may have unpublished edits, including a rename or deletion.
+    let edit = app.session.doc().ok().and_then(|doc| {
+        if doc.published.as_ref()?.manifest.id != library || library::is_remote_style(doc, &style) {
+            return None;
+        }
+        by_id(doc, &style).filter(|s| slot.holds(&s.kind)).map(editing)
+    });
+    if edit.is_some() {
+        open_editing(app, slot, edit, 140.0);
+    } else {
+        app.toast(tr("The style is no longer in this library"));
+    }
 }
 
 fn editing(s: &Style) -> Editing {
@@ -474,6 +544,11 @@ enum Act {
     /// Make a colour variable of a Selection colors row's paint and bind it there.
     CreateVariable,
     Detach,
+    OpenSource {
+        library: String,
+        style: String,
+        path: String,
+    },
     Edit(String),
     Back,
     EditPaint(String, usize),
@@ -807,6 +882,15 @@ fn listing(app: &FigApp, ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut 
     }
     if link != Some(None) && menu_icon(ui, slot_rect(), Icon::Detach, tr("Detach style"), false).clicked() {
         out.act = Some(Act::Detach);
+    }
+    if slot.paints()
+        && let Some(Key { library: Some(id), style }) = &applied
+        && let Some(source) = doc.libraries.link(id)
+        && !figcraft_engine::library_builtin::is_builtin_link(&source.path)
+        && !figcraft_engine::library_server::is_server_link(&source.path)
+        && menu_icon(ui, slot_rect(), Icon::Library, tr("Open style in library"), false).clicked()
+    {
+        out.act = Some(Act::OpenSource { library: id.clone(), style: style.clone(), path: source.path.clone() });
     }
     if slot.has_grid() {
         let (icon, tip) = if grid { (Icon::ViewList, tr("Show as list")) } else { (Icon::ViewGrid, tr("Show as grid")) };
@@ -1367,7 +1451,7 @@ fn editor(ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut Frame) {
     let slot = p.slot;
     let has_selection = !p.ids.is_empty();
     let Some(e) = p.edit.as_mut() else { return };
-    let Some(style) = doc.style(&e.id).cloned() else {
+    let Some(style) = by_id(doc, &e.id).cloned() else {
         out.act = Some(Act::Back);
         return;
     };
@@ -1445,9 +1529,10 @@ fn editor(ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut Frame) {
     });
 }
 
-/// Write the typed name and description of the style being edited, when they changed.
-fn commit_edit(app: &mut FigApp, doc: &Document, e: &Editing) {
-    let Some(s) = doc.style(&e.id) else { return };
+/// Write the typed name and description of the style being edited, when they changed, to the
+/// file in front.
+fn commit_edit(app: &mut FigApp, e: &Editing) {
+    let Some(s) = app.session.doc().ok().and_then(|d| by_id(d, &e.id)) else { return };
     let name = e.name.trim();
     let mut q = json!({"style": e.id});
     if !name.is_empty() && name != s.name {
@@ -1461,18 +1546,27 @@ fn commit_edit(app: &mut FigApp, doc: &Document, e: &Editing) {
     }
 }
 
+/// [`commit_edit`] to open file `uid`, in front or not (nothing when it closed).
+fn commit_edit_in(app: &mut FigApp, uid: u64, e: &Editing) {
+    let Ok(forward) = app.session.bring_forward(&json!(uid)) else { return };
+    commit_edit(app, e);
+    app.session.put_back(forward);
+}
+
 /// The picker popover (call once per frame).
 pub fn show(app: &mut FigApp, ctx: &egui::Context) {
+    open_requested(app, ctx);
     let Some(mut p) = app.ui.style_picker.take() else { return };
-    let Ok(doc) = app.session.ds().map(|d| d.text_preview.clone().unwrap_or_else(|| d.doc.clone())) else { return };
-    // A new selection closes the picker (it acts on the layers it was opened for).
-    if app.session.selection() != p.ids {
+    // A new selection or file in front closes the picker (it acts on the layers it was opened
+    // for); the style being edited keeps its typed name in its own file.
+    if app.session.selection() != p.ids || front(app) != p.doc {
         if let Some(e) = &p.edit {
-            commit_edit(app, &doc, e);
+            commit_edit_in(app, p.doc, e);
         }
         app.ui.style_picker_popover = None;
         return;
     }
+    let Ok(doc) = app.session.ds().map(|d| d.text_preview.clone().unwrap_or_else(|| d.doc.clone())) else { return };
     let screen = ctx.content_rect();
     // Beside the Design panel, on its canvas side; further out while the colour picker (which
     // sits there) is open.
@@ -1557,15 +1651,30 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
                 p.reveal = true;
             }
         }
-        Some(Act::Edit(id)) => p.edit = doc.style(&id).map(editing),
+        Some(Act::OpenSource { library, style, path }) => {
+            let tabs_before = app.session.docs.len();
+            // A document-supplied path must pass the library loader's local-file checks.
+            if !app.session.libraries.load(&path).is_ok_and(|lib| lib.manifest.id == library) {
+                app.toast(tr("The source library is unavailable"));
+            } else if app.run("file.open", json!({"path": path})).is_some() {
+                let uid = front(app);
+                // A newly opened tab joins the drawing window at the end of its frame.
+                let owner = if app.session.active >= tabs_before { app.windows.current } else { app.windows.of(uid) };
+                ctx.data_mut(|d| d.insert_temp(source_request_id(owner), Some(SourceRequest { uid, slot, library, style })));
+                ctx.request_repaint_of(crate::windows::viewport(owner));
+                app.ui.style_picker_popover = None;
+                return;
+            }
+        }
+        Some(Act::Edit(id)) => p.edit = by_id(&doc, &id).map(editing),
         Some(Act::Back) => {
             if let Some(e) = p.edit.take() {
-                commit_edit(app, &doc, &e);
+                commit_edit(app, &e);
             }
         }
         Some(Act::EditPaint(id, index)) => {
             if let Some(e) = &p.edit {
-                commit_edit(app, &doc, e);
+                commit_edit(app, e);
             }
             app.open_picker(PickerTarget::Style { id, index }, None);
         }
@@ -1573,7 +1682,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             app.run("style.bind", json!({"style": id, "field": field}));
         }
         Some(Act::SetText(id, def)) => {
-            let picked = match doc.style(&id).map(|s| &s.kind) {
+            let picked = match by_id(&doc, &id).map(|s| &s.kind) {
                 Some(StyleKind::Text { style, .. }) => style.font_family != def.font_family,
                 _ => false,
             };
@@ -1599,7 +1708,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     }
     if close {
         if let Some(e) = &p.edit {
-            commit_edit(app, &doc, e);
+            commit_edit(app, e);
         }
         if matches!(app.ui.picker, Some(PickerTarget::Style { .. })) {
             app.ui.picker = None;
@@ -1615,10 +1724,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
 fn edit_local(app: &mut FigApp, ui: &Ui, slot: StyleSlot, id: &str) {
     let y = ui.input(|i| i.pointer.interact_pos()).map_or(140.0, |p| p.y - 12.0);
     let edit = app.session.doc().ok().and_then(|d| d.style(id).map(editing));
-    crate::colorpicker::close(app);
-    app.ui.style_picker_popover = None;
-    app.ui.style_picker =
-        Some(Picker { slot, ids: app.session.selection(), y, query: String::new(), edit, source: Source::All, colors: None, reveal: true, paint: 0 });
+    open_editing(app, slot, edit, y);
 }
 
 /// `style.move` for the shown style `from` dropped at shown position `to` (`shown` in display

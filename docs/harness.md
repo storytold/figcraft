@@ -246,8 +246,11 @@ offers a few example requests, or the connection choices when nothing is connect
 
 The agent is **not** a second implementation of the tool set. It implements
 [`figcraft_mcp::Backend`] over a channel to the UI thread, so every tool call becomes the same
-control request `figcraft-cli mcp --attach` sends. Window routing, screenshot admission, automation
-roots and command behaviour are therefore identical for both.
+control request `figcraft-cli mcp --attach` sends. Window routing, screenshot admission and command
+behaviour are therefore identical for both. File access is not: the agent's requests are confined
+to the automation roots the app was started with, or to the agent folders (Preferences › AI agents,
+`Documents/ArtCraft/Agents/FigCraft` by default) when it was started without any, as an outside
+agent's are (#3866). An `--attach` request is confined only by the launch roots.
 
 ```
 chat panel (UI thread)
@@ -408,8 +411,10 @@ Two permission modes, toggled in the composer:
 | **Ask** (default) | run at once | ask: a card names the tool and why |
 | **Auto** | run at once | run at once |
 
-A denial is returned to the model as a tool error, so it can continue with what it may do. Even in
-Auto, a confined app (`--automation-read-root`) confines the agent's writes.
+A denial is returned to the model as a tool error, so it can continue with what it may do. In
+both modes the agent opens and saves files only inside the automation roots the app was started
+with (`--automation-read-root`, `--automation-write-root`), or, without them, inside the agent
+folders; it reaches only the collaboration servers allowed for agents. A path outside is refused.
 
 Every command runs with `agent: "FigCraft Agent"`, so the app shows the agent's avatar and outline
 while it works and signs the comments it makes.

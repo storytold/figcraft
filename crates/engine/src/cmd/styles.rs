@@ -668,7 +668,7 @@ fn bind_style(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
     };
     let doc = s.doc_mut()?;
-    let idx = doc.styles.iter().position(|x| x.id == st || x.name == st).ok_or_else(|| bad(cmd, "no such style"))?;
+    let idx = doc.style_index(&st).ok_or_else(|| bad(cmd, "no such style"))?;
     if doc.styles.get(idx).is_some_and(|x| crate::library::is_remote_style(doc, &x.id)) {
         return Err(EngineError::Disabled(cmd.into(), crate::library::READ_ONLY.into()));
     }
@@ -714,7 +714,7 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "style.update";
     let st = req_string(cmd, p, "style")?;
     let doc = s.doc_mut()?;
-    let idx = doc.styles.iter().position(|x| x.id == st || x.name == st).ok_or_else(|| bad(cmd, "no such style"))?;
+    let idx = doc.style_index(&st).ok_or_else(|| bad(cmd, "no such style"))?;
     if doc.styles.get(idx).is_some_and(|x| crate::library::is_remote_style(doc, &x.id)) {
         return Err(EngineError::Disabled(cmd.into(), crate::library::READ_ONLY.into()));
     }
@@ -784,7 +784,7 @@ fn style_name(cmd: &str, name: &str) -> Result<String> {
 
 /// The index of local style `st` (id or name); library styles are read-only.
 fn local_style_index(doc: &Document, cmd: &str, st: &str) -> Result<usize> {
-    let idx = doc.styles.iter().position(|x| x.id == st || x.name == st).ok_or_else(|| bad(cmd, format!("no style `{st}`")))?;
+    let idx = doc.style_index(st).ok_or_else(|| bad(cmd, format!("no style `{st}`")))?;
     match doc.styles.get(idx) {
         Some(x) if crate::library::is_remote_style(doc, &x.id) => Err(EngineError::Disabled(cmd.into(), crate::library::READ_ONLY.into())),
         _ => Ok(idx),
