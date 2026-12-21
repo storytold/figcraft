@@ -73,6 +73,9 @@ pub struct CanvasState {
     texture: Option<egui::TextureHandle>,
     tex_pixels: Option<Arc<egui::ColorImage>>,
     tex_view: Option<figcraft_render::View>,
+    /// Geometry of the layers in the displayed texture.
+    tex_doc: Option<Arc<Document>>,
+    tex_scale: Option<figcraft_engine::tools::ScaleHint>,
     /// The file ([`figcraft_engine::DocState::uid`]) and page the texture shows: it is drawn only
     /// on them.
     tex_of: Option<(u64, NodeId)>,
@@ -222,6 +225,8 @@ impl Default for CanvasState {
             texture: None,
             tex_pixels: None,
             tex_view: None,
+            tex_doc: None,
+            tex_scale: None,
             tex_of: None,
             tex_coarse: false,
             tex_skipped: false,
@@ -346,6 +351,8 @@ impl CanvasState {
         if shown.is_some() && self.tex_of != shown {
             let back = self.kept.iter().position(|k| Some(k.of) == shown).map(|i| self.kept.remove(i));
             self.tex_pixels = None;
+            self.tex_doc = None;
+            self.tex_scale = None;
             let (texture, view, of) = (self.texture.take(), self.tex_view.take(), self.tex_of.take());
             // An image without the dragged layers isn't the page's complete one: not kept.
             if let (Some(texture), Some(view), Some(of), false, false) = (texture, view, of, self.tex_coarse, self.tex_skipped) {
@@ -369,6 +376,10 @@ impl CanvasState {
     /// this too: the canvas isn't shown there, and closing the last file leads to it.
     pub(crate) fn drop_closed(&mut self, open: impl Fn(u64) -> bool) {
         self.kept.retain(|k| open(k.of.0));
+        if self.tex_of.is_some_and(|(uid, _)| !open(uid)) {
+            self.tex_doc = None;
+            self.tex_scale = None;
+        }
     }
 
     /// Keep each resolution on its own texture so the renderer can update both in place
@@ -383,6 +394,8 @@ impl CanvasState {
         }
         self.take_pixels(ctx, done.image, filter);
         self.tex_frame = (done.frame != 0 && !done.coarse).then_some(done.frame);
+        self.tex_doc = Some(done.doc);
+        self.tex_scale = done.scale_hint;
         self.tex_view = Some(done.view);
         self.tex_of = Some((done.uid, done.page));
         self.tex_coarse = done.coarse;
@@ -739,7 +752,10 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     if let Some((texture, image_rect)) = image {
         painter.image(texture, image_rect, uv, Color32::WHITE);
-        if let Some((sharp, v)) = app.canvas.sharper() {
+        if app.session.tool.overlay.scale.is_none()
+            && app.canvas.tex_scale.is_none()
+            && let Some((sharp, v)) = app.canvas.sharper()
+        {
             let zoom = app.session.ds().map(|d| d.view.zoom).unwrap_or(1.0);
             painter.image(sharp.id(), presented_image_rect(app.to_screen(v.origin.0, v.origin.1), v, zoom, ppp, false), uv, Color32::WHITE);
         }

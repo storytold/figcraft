@@ -252,3 +252,58 @@ fn the_align_buttons_are_off_for_a_layer_in_an_auto_layout_flow() {
     assert!(!pv.can_align, "Align is greyed out");
     assert!(pv.align_blocked, "and the tip says the frame places the layer");
 }
+
+#[test]
+fn scale_handles_follow_each_displayed_fill_while_the_next_render_is_pending() {
+    use super::zoom_preview_tests::{job, view_at};
+    use crate::render_worker::render_now;
+
+    let (mut app, ctx, ids) = setup();
+    let id = ids[0];
+    app.set_props(&[id], json!({"fill": "#ff0000"}));
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    app.session.execute("tool.scale", &json!({})).unwrap();
+    let render = |app: &FigApp| {
+        let ds = app.session.ds().unwrap();
+        let mut job = job(&ds.doc, ds.page, ds.uid, view_at((50.0, 50.0), 1.0, 200, 200));
+        job.scale_hint = app.session.tool.overlay.scale;
+        render_now(&job).unwrap()
+    };
+    let assert_handle = |app: &FigApp, corner| {
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            overlays(app, ui.painter(), &Tokens::light());
+        });
+        out.textures_delta.clear();
+        assert!(
+            out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect.center() == corner && r.fill == Color32::WHITE)),
+            "the bottom-right handle stays on the displayed fill"
+        );
+    };
+    let corner = |app: &FigApp| {
+        let b = app.session.doc().unwrap().world_bounds(id).unwrap();
+        app.to_screen(b.x1, b.y1)
+    };
+    let fill_corner = |app: &FigApp, image: &crate::render_worker::Done| {
+        let pixels = image.image.whole().unwrap();
+        let last = pixels.pixels.iter().rposition(|c| *c == Color32::RED).expect("red rectangle");
+        let x = (last % pixels.size[0] + 1) as f64;
+        let y = (last / pixels.size[0] + 1) as f64;
+        app.to_screen(image.view.origin.0 + x / image.view.scale, image.view.origin.1 + y / image.view.scale)
+    };
+    let mut image = render(&app);
+    app.session.pointer(&PointerEvent::at(PointerKind::Down, 50.0, 50.0, 1.0)).unwrap();
+    for (next, release) in [(100.0, false), (75.0, true)] {
+        let shown = fill_corner(&app, &image);
+        app.canvas.take_render(&ctx, image, egui::TextureOptions::LINEAR);
+        app.session.pointer(&PointerEvent::at(PointerKind::Move, next, next, 1.0)).unwrap();
+        assert_ne!(shown, corner(&app));
+        assert_handle(&app, shown);
+        image = render(&app);
+        if release {
+            app.session.pointer(&PointerEvent::at(PointerKind::Up, next, next, 1.0)).unwrap();
+            assert_handle(&app, shown);
+        }
+    }
+    app.canvas.take_render(&ctx, image, egui::TextureOptions::LINEAR);
+    assert_handle(&app, corner(&app));
+}

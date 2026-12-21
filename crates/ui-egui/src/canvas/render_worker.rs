@@ -53,6 +53,8 @@ const MAX_BANDS: u32 = 8;
 
 #[derive(Clone)]
 pub struct Job {
+    /// The scale handle readout for this document, while dragging.
+    pub scale_hint: Option<figcraft_engine::tools::ScaleHint>,
     pub doc: Arc<Document>,
     pub page: NodeId,
     pub view: View,
@@ -105,6 +107,9 @@ impl Pixels {
 }
 
 pub struct Done {
+    /// The snapshot used to draw the pixels, including partial updates.
+    pub doc: Arc<Document>,
+    pub scale_hint: Option<figcraft_engine::tools::ScaleHint>,
     /// The image, ready for a texture (converted off the UI thread).
     pub image: Pixels,
     /// Which image of the worker's this is, numbered as they are drawn (0: a preview, or a
@@ -215,6 +220,8 @@ fn done(job: &Job, view: View, pix: &Pixmap, work: Work, ms: f64, coarse: bool, 
         }
     };
     Done {
+        doc: job.doc.clone(),
+        scale_hint: job.scale_hint,
         image,
         frame: 0,
         view,
