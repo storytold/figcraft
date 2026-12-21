@@ -12,7 +12,7 @@
 //! - Plus darker: the layer and what lies under it, see [`crate::plus_darker`].
 
 use figcraft_color::{BlendMode, PaintKind};
-use figcraft_doc::{EffectKind, NodeId};
+use figcraft_doc::{Document, EffectKind, Node, NodeId, NodeKind, PdfImageQuality};
 use figcraft_geom::{Affine, Rect};
 use figcraft_render::{Alone, Pixmap, View, backdrop, shadow};
 use krilla::geom::Size;
@@ -22,6 +22,19 @@ use crate::print::Ink;
 use krilla::surface::Surface;
 
 use crate::draw::{Exporter, MAX_RASTER_SIDE, affine_ok, blend, norm, quality_image, to_xf};
+
+/// A whole-layer effect bakes visible descendants into the same bitmap as their parent.
+fn contains_image_fill(doc: &Document, n: &Node) -> bool {
+    if !n.visible || n.opacity <= 0.0 {
+        return false;
+    }
+    if n.fills.iter().any(|p| p.visible && p.opacity > 0.0 && matches!(p.kind, PaintKind::Image(_))) {
+        return true;
+    }
+    !n.hides_contents()
+        && !matches!(n.kind, NodeKind::BooleanOp { .. })
+        && n.children.iter().filter_map(|&id| doc.node(id)).any(|child| contains_image_fill(doc, child))
+}
 
 /// An image covering `rect` (document page coordinates).
 pub(crate) struct Raster {
@@ -117,7 +130,7 @@ impl Exporter<'_> {
         let Some(pix) = pix else { return };
         // The renderer applied opacity; the blend mode applies against the PDF backdrop.
         let rect = Self::view_rect(&view);
-        let raster = if n.fills.iter().any(|p| p.visible && matches!(p.kind, PaintKind::Image(_))) {
+        let raster = if self.opts.image_quality != PdfImageQuality::High && contains_image_fill(doc, n) {
             let image = quality_image(&pix, self.ink(), self.opts.image_quality, None);
             Raster { image, rect, px: (pix.width(), pix.height()) }
         } else {

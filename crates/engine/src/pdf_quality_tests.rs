@@ -17,6 +17,8 @@ enum Photo {
     WebP,
     /// The detailed PNG with a subtle layer blur and translucent edges.
     Blurred,
+    /// The same photo with the blur on its enclosing group.
+    BlurredGroup,
     /// Detailed, as an optimized JPEG: quality 25, chroma at half resolution (4:2:0), smaller than
     /// the full-size JPEG low quality tries first.
     Jpeg,
@@ -45,7 +47,7 @@ impl Photo {
         match self {
             Photo::WebP => include_bytes!("pdf_quality_tests/noise.webp").to_vec(),
             Photo::Jpeg => include_bytes!("pdf_quality_tests/noise.jpg").to_vec(),
-            Photo::Png | Photo::Blurred | Photo::Flat => {
+            Photo::Png | Photo::Blurred | Photo::BlurredGroup | Photo::Flat => {
                 let mut out = std::io::Cursor::new(Vec::new());
                 self.pixels().write_to(&mut out, image::ImageFormat::Png).unwrap();
                 out.into_inner()
@@ -90,9 +92,10 @@ fn session_with(photo: Photo) -> (Session, NodeId) {
     let f = id_of(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 400, "height": 300, "name": "Poster"})).unwrap()["id"]).unwrap();
     let data = base64::engine::general_purpose::STANDARD.encode(photo.bytes());
     let image = s.execute("image.place", &json!({"data": data, "x": 0, "y": 0, "width": 400, "height": 300, "parent": f})).unwrap();
-    if matches!(photo, Photo::Blurred) {
+    if matches!(photo, Photo::Blurred | Photo::BlurredGroup) {
         s.execute("node.set", &json!({"id": image["id"], "props": {"opacity": 0.9}})).unwrap();
-        s.execute("effect.add", &json!({"ids": [image["id"]], "effect": {"type": "layerBlur", "radius": 1}})).unwrap();
+        let layer = if matches!(photo, Photo::BlurredGroup) { s.execute("object.group", &json!({"ids": [image["id"]]})).unwrap() } else { image };
+        s.execute("effect.add", &json!({"ids": [layer["id"]], "effect": {"type": "layerBlur", "radius": 1}})).unwrap();
     }
     let families = figcraft_text::load_font_bytes(epaint_default_fonts::HACK_REGULAR.to_vec());
     s.execute("text.create", &json!({"text": "Selectable", "x": 20, "y": 20, "parent": f, "props": {"fontFamily": families.first().unwrap()}}))
@@ -168,6 +171,7 @@ fn lower_quality_makes_smaller_files_with_the_same_pages_and_text() {
     // a full-size JPEG at low quality would be, and CMYK colour, which a JPEG can't carry.
     for (photo, print) in [
         (Photo::Blurred, json!({})),
+        (Photo::BlurredGroup, json!({})),
         (Photo::Png, json!({})),
         (Photo::WebP, json!({})),
         (Photo::Jpeg, json!({})),
@@ -182,7 +186,7 @@ fn lower_quality_makes_smaller_files_with_the_same_pages_and_text() {
             // High embeds decoded WebP pixels. Low can keep every pixel at a smaller embedded size.
             assert!(String::from_utf8_lossy(&low).contains("/Width 160"), "the full-size JPEG fits");
         }
-        if matches!(photo, Photo::Blurred) {
+        if matches!(photo, Photo::Blurred | Photo::BlurredGroup) {
             for file in [&low, &high] {
                 assert!(String::from_utf8_lossy(file).contains("/SMask"), "photo retains its transparency");
             }
