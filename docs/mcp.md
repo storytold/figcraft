@@ -555,7 +555,8 @@ whatever FigCraft's settings say, as above.
   when given (`text.style {id, start, end, …}` does the same). Styled ranges come back as
   `styledRuns`. Variable fonts: `fontVariations` (alias `variationSettings`) sets axis values in
   user units, e.g. `{"wght": 550, "wdth": 85}` (`null` = back to what the style name implies);
-  `text.setVariations {variations, replace?}` merges instead. `text.fonts {family, style?, axes: true}`
+  `text.setVariations {variations, replace?}` merges axis values. During text editing it targets the selected
+  characters or the style run at the caret. `text.fonts {family, style?, axes: true}`
   lists a font's axes and named instances (named instances are also valid `fontStyle` values).
   `text.calculate {ids?}` replaces each text layer whose text is an expression (`12 * 4 + 3`,
   `spacing * 2` with variables read in the layer's modes, `"Total: " + 3 * 5`) with its value, one
@@ -670,8 +671,9 @@ whatever FigCraft's settings say, as above.
   at an item's start step out of the list, and typing `- `, `* ` or `1. ` at a paragraph's start
   starts one.
 - **Text styles** link chars, not just layers: `style.apply {style, ids?, start?, end?}` with a text
-  style links chars `start`..`end` (while text is edited, the selected chars; else whole layers), and
-  `style.detach {which: "text", start?, end?}` unlinks them (values stay). A layer's `styles.text` is
+  style links chars `start`..`end`. Without an explicit range, it uses the selected characters
+  or the style run at the caret in mixed text. Outside text editing it applies to whole layers.
+  `style.detach {which: "text", start?, end?}` unlinks the same characters and keeps their values. A layer's `styles.text` is
   the style all its chars share (none when they differ); `get_node` lists the linked chars as
   `textStyleRanges` (`[start, end, style id]`). Editing linked chars keeps them linked: what they set
   unlike their style is a local change (`textStyleChanges` on `get_node`: field names such as
@@ -684,7 +686,7 @@ whatever FigCraft's settings say, as above.
   Changing what a text style sets (font, size, line height, letter spacing, decoration, case, axis
   values; at the paragraph level the spacing, indent, list and features) on linked chars unlinks
   them; `style.update` moves every linked char. `style.create {type: "text", name}` takes the
-  selected chars while editing; a `value` may use the `node.set` spellings (`{"fontSize": 32,
+  selected characters or the caret's style run while editing. A `value` may use the `node.set` spellings (`{"fontSize": 32,
   "lineHeight": "120%", "letterSpacing": "2%", "paragraphSpacing": 12, "listStyle": "bulleted",
   "features": {"liga": false}}`).
 - **Styles stay true to their layers**: editing a styled fill, stroke, effect or layout grid list

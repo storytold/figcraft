@@ -40,14 +40,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "style.apply",
             "Apply style",
-            "{ids?, style (id or name), target? (fill|stroke; paint styles), start?, end? (text styles: these chars; while editing text, the selected chars), clip? (animation styles: this clip id; default every clip of the layers)}  a clip taking an animation style takes its kind, duration, delay and easing and follows edits to it",
+            "{ids?, style (id or name), target? (fill|stroke; paint styles), start?, end? (text styles: these chars; while editing, the selected chars or the caret's style run in mixed text), clip? (animation styles: this clip id; default every clip of the layers)}  a clip taking an animation style takes its kind, duration, delay and easing and follows edits to it",
             true,
             apply
         ),
         spec!(
             "style.detach",
             "Detach style",
-            "{ids?, which: fill|stroke|effect|grid|text|animation, start?, end? (text: these chars; while editing text, the selected chars), clip? (animation: this clip id; default every clip of the layers)}",
+            "{ids?, which: fill|stroke|effect|grid|text|animation, start?, end? (text: these chars; while editing, the selected chars or the caret's style run in mixed text), clip? (animation: this clip id; default every clip of the layers)}",
             true,
             detach
         ),
@@ -227,9 +227,9 @@ pub fn specs() -> Vec<CommandSpec> {
 pub(crate) type TextTarget = (NodeId, Option<(usize, usize)>);
 
 /// Text layers a text style command acts on, each with the chars it covers (None = the whole
-/// layer): chars `start..end` when given, else the selected chars of the text being edited (when
-/// it is the target), else every targeted layer.
-pub(crate) fn text_targets(cmd: &str, s: &Session, p: &Value) -> Result<Vec<TextTarget>> {
+/// layer): chars `start..end` when given, else the selection or caret's run in the edited text
+/// (when it is the target), else every targeted layer. Resolve runs against the pre-edit document.
+pub(crate) fn text_targets(cmd: &str, s: &Session, p: &Value, doc: &Document) -> Result<Vec<TextTarget>> {
     let at = |k: &str| num(p, k).filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1e12) as usize);
     let (start, end) = (at("start"), at("end"));
     if start.is_some() || end.is_some() {
@@ -237,7 +237,7 @@ pub(crate) fn text_targets(cmd: &str, s: &Session, p: &Value) -> Result<Vec<Text
         return Ok(req_targets(cmd, s, p)?.into_iter().map(|i| (i, Some(range))).collect());
     }
     let given = targets(s, p);
-    if let Some((id, a, b)) = crate::textedit::selected_range(s)
+    if let Some((id, a, b)) = crate::textedit::styling_range_in(s, doc)
         && a < b
         && given == [id]
     {
@@ -362,7 +362,7 @@ fn detach_style(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "style.detach";
     let which = req_string(cmd, p, "which")?;
     if which == "text" {
-        for (i, range) in text_targets(cmd, s, p)? {
+        for (i, range) in text_targets(cmd, s, p, s.doc()?)? {
             let doc = s.doc_mut()?;
             match range {
                 Some((a, b)) => {
@@ -471,7 +471,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let name = style_name(cmd, &req_string(cmd, p, "name")?)?;
     let from = id(p, "from").or_else(|| s.selection().first().copied());
     // A text style made while editing text takes (and links) the selected chars.
-    let range = match (t.as_str(), crate::textedit::selected_range(s)) {
+    let range = match (t.as_str(), crate::textedit::styling_range(s)) {
         ("text", Some((tid, a, b))) if a < b && from.is_none_or(|f| f == tid) && get(p, "value").is_none() => Some((tid, a, b)),
         _ => None,
     };
@@ -594,12 +594,11 @@ fn apply_style(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "style.apply";
     let st = req_string(cmd, p, "style")?;
     let style = s.doc()?.style(&st).cloned().ok_or_else(|| bad(cmd, format!("no style `{st}`")))?;
-    // Text styles go on chars: a range, the selected chars of the edited text, or whole layers.
     if let StyleKind::Text { style: def, paragraph } = &style.kind {
         // A text style is no property of other layers: they're left alone.
         let doc = s.doc()?;
         let targets: Vec<TextTarget> =
-            text_targets(cmd, s, p)?.into_iter().filter(|(i, _)| doc.node(*i).is_some_and(|n| n.kind.text().is_some())).collect();
+            text_targets(cmd, s, p, doc)?.into_iter().filter(|(i, _)| doc.node(*i).is_some_and(|n| n.kind.text().is_some())).collect();
         if targets.is_empty() {
             return Err(bad(cmd, "a text style goes on text layers"));
         }

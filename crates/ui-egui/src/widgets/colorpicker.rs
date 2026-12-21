@@ -264,7 +264,14 @@ fn paint_command(app: &FigApp, target: &PickerTarget, paint: &Paint) -> Option<(
             grids.get_mut(*index)?.color = paint.solid_color().unwrap_or(Color::BLACK);
             ("node.set", json!({"ids": ids, "props": {"grids": grids}}))
         }
-        PickerTarget::TextRange { id, start, end } => ("text.style", json!({"id": id, "start": start, "end": end, "textFills": [paint]})),
+        PickerTarget::TextRange { id, start, end } => {
+            let parts = crate::right::paints::range_parts(app.session.doc().ok()?, *id, *start, *end);
+            let mut fills = vec![paint];
+            if let [(_, _, shared)] = parts.as_slice() {
+                fills.extend(shared.iter().skip(1));
+            }
+            ("text.style", json!({"id": id, "start": start, "end": end, "textFills": fills}))
+        }
         PickerTarget::Variable { id, mode } => {
             let c = paint.solid_color().unwrap_or(Color::BLACK);
             ("variable.set", json!({"variable": id, "mode": mode, "value": c.to_css_hex()}))
@@ -1368,7 +1375,18 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
         PickerTarget::Ink { tool } => *tool != app.session.tool.tool,
         _ => false,
     };
-    let current = if stale { None } else { current_paint(app, &target) };
+    let current = if stale {
+        None
+    } else if let PickerTarget::TextRange { id, start, .. } = &target {
+        // An unfilled range needs a starting colour in the picker only.
+        app.session
+            .doc()
+            .ok()
+            .and_then(|doc| range_fills(doc, *id, *start))
+            .map(|fills| fills.into_iter().next().unwrap_or_else(|| Paint::solid(Color::BLACK)))
+    } else {
+        current_paint(app, &target)
+    };
     let Some(mut paint) = current else {
         if matches!(target, PickerTarget::SelectionColor { .. }) {
             finish(app);

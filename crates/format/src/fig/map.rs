@@ -13,6 +13,7 @@ mod board_items;
 mod empty_stickies;
 mod guides;
 mod mind_maps;
+mod run_styles;
 
 pub(crate) use guides::layer_guides;
 pub(crate) use mind_maps::MIND_NODE_STASH;
@@ -80,20 +81,22 @@ pub(super) fn to_rest(msg: &Kv, name: &str, max_nodes: usize) -> (Value, Vec<Str
 /// Map a FigJam whiteboard's stickies as native board items when `board` is true.
 #[cfg(test)]
 pub(super) fn to_rest_for(msg: &Kv, name: &str, max_nodes: usize, board: bool) -> (Value, Vec<String>, Vec<Option<VectorNetwork>>) {
-    to_rest_with(msg, name, max_nodes, board, [false; 2])
+    to_rest_with(&mut msg.clone(), name, max_nodes, board, [false; 2])
 }
 
 /// [`to_rest_for`] for a file whose schema has the far padding fields `sides` says
 /// ([`far_padding_fields`]): a layer that leaves such a field out has no padding on that side.
 pub(super) fn to_rest_with(
-    msg: &Kv,
+    msg: &mut Kv,
     name: &str,
     max_nodes: usize,
     board: bool,
     sides: [bool; 2],
 ) -> (Value, Vec<String>, Vec<Option<VectorNetwork>>) {
     let options = rest::Options { max_nodes, geometry: &FigGeometry, outlined_stroke: Some(super::export::STASH), board };
+    let run_styles = run_styles::prepare(msg);
     let mut mapped = rest::to_rest(msg, name, &options);
+    run_styles::restore(&mut mapped.json, &run_styles);
     // Before the table cells and label pills below, which set paddings of their own.
     far_padding(msg, &mut mapped.json, sides);
     let unsnapped = snap_table_cells(msg, &mut mapped.json, &mut mapped.warnings);
