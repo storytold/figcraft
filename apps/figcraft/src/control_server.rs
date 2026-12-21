@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use figcraft_engine::events::{self, EventLog};
-use figcraft_engine::file_access::Roots;
+use figcraft_engine::file_access::{Access, Roots};
 use figcraft_ui_egui::{ControlReply, ControlRequest, RequestGate, RequestState};
 use serde_json::{Value, json};
 
@@ -579,7 +579,7 @@ pub fn forward_agents(
                     let roots = roots();
                     match within.map(|within| figcraft_engine::file_access::lies_within(roots.as_deref(), &within)) {
                         Some(Err(error)) => json!({"ok": false, "error": error}),
-                        _ if request.method == "events.poll" => match event_poll(&events, &params) {
+                        _ if request.method == "events.poll" => match event_poll_scoped(&events, &params, roots.as_deref()) {
                             Ok(result) => json!({"ok": true, "result": result}),
                             Err(error) => json!({"ok": false, "error": error}),
                         },
@@ -604,11 +604,34 @@ pub fn forward_agents(
 
 /// `events.poll {after?, timeoutMs?, topics?, limit?}`: read the shared log, waiting up to 25 s.
 fn event_poll(log: &EventLog, params: &Value) -> Result<Value, String> {
-    let after = params.get("after").and_then(Value::as_u64).unwrap_or(0);
+    event_poll_scoped(log, params, None)
+}
+
+fn event_poll_scoped(log: &EventLog, params: &Value, roots: Option<&Roots>) -> Result<Value, String> {
+    let mut after = params.get("after").and_then(Value::as_u64).unwrap_or(0);
     let timeout = params.get("timeoutMs").and_then(Value::as_u64).unwrap_or(20_000).min(25_000);
     let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(100).clamp(1, 1000) as usize;
     let topics = events::topics(params.get("topics"))?;
-    let result = log.poll(after, &topics, limit, Duration::from_millis(timeout));
+    let timeout = Duration::from_millis(timeout);
+    let deadline = Instant::now() + timeout;
+    let initial_latest = roots.map(|_| log.latest()).unwrap_or(0);
+    let mut dropped = 0;
+    let result = loop {
+        let mut page = log.poll(after, &topics, limit, deadline.saturating_duration_since(Instant::now()));
+        let Some(roots) = roots else { break page };
+        dropped += page.dropped;
+        page.dropped = dropped;
+        if page.events.is_empty() {
+            break page;
+        }
+        // Check paths outside the log lock. A page of hidden events must neither consume
+        // the caller's limit nor wake a long poll before a readable event arrives.
+        page.events.retain(|e| e.path.as_deref().is_some_and(|p| roots.check(p.as_ref(), Access::Read).is_ok()));
+        if !page.events.is_empty() || (Instant::now() >= deadline && page.cursor >= initial_latest) {
+            break page;
+        }
+        after = page.cursor;
+    };
     serde_json::to_value(result).map_err(|e| format!("serialize events: {e}"))
 }
 

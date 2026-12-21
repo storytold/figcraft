@@ -178,23 +178,30 @@ fn a_wrapped_event_poll_runs_only_inside_its_roots_and_keeps_its_parameters() {
     let at = |f: &Path| [f.display().to_string()];
     let events = Arc::new(EventLog::default());
     events.push("comment.added", "Elsewhere", outside.join("other.figcraft").to_str(), json!({"commentId": 7}));
+    events.push("comment.added", "Unsaved", None, json!({}));
+    events.push("comment.added", "Shared", inside.join("shared.figcraft").to_str(), json!({"commentId": 8}));
     let agent = Arc::new(Roots::new(&at(&inside), &at(&inside)).unwrap());
     let (requests, from_link) = mpsc::channel();
     let _forwarding =
         control_server::forward_agents(from_link, move || Some(agent.clone()), Arc::default(), Arc::new(Mutex::new(None)), events).unwrap();
-    let poll = |given: &Path, topics: serde_json::Value| {
+    let poll = |given: &Path, topics: serde_json::Value, limit: usize| {
         let roots = Roots::new(&at(given), &at(given)).unwrap();
-        let params = wrap_within(json!({"topics": topics, "timeoutMs": 0}), &roots.to_json());
+        let params = wrap_within(json!({"topics": topics, "timeoutMs": 0, "limit": limit}), &roots.to_json());
         let (request, reply) = control_server::AgentRequest::new("events.poll", params);
         requests.send(request.with_deadline()).unwrap();
         reply.recv_timeout(Duration::from_secs(10)).unwrap()
     };
 
-    let refused = poll(&outside, json!([]));
+    let refused = poll(&outside, json!([]), 10);
     assert_eq!(refused["ok"], false, "{refused}");
     assert!(!refused.to_string().contains("Elsewhere"), "no event reaches it: {refused}");
-    assert_eq!(poll(&dir, json!(["nope"]))["ok"], false, "the topics inside the wrapping were read");
-    let answered = poll(&dir, json!([]));
-    assert_eq!(answered["result"]["events"][0]["document"], "Elsewhere", "{answered}");
+    assert_eq!(poll(&dir, json!(["nope"]), 10)["ok"], false, "the topics inside the wrapping were read");
+    for (given, limit) in [(&inside, 10), (&dir, 1)] {
+        let answered = poll(given, json!([]), limit);
+        let returned = answered["result"]["events"].as_array().unwrap();
+        assert_eq!(returned.len(), 1, "{answered}");
+        assert_eq!(returned[0]["document"], "Shared", "{answered}");
+        assert_eq!(answered["result"]["cursor"], returned[0]["seq"]);
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
