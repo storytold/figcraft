@@ -12,7 +12,7 @@ use figcraft_engine::live::{Event as LiveEvent, HostOptions, LiveLink, NetReply,
 use serde_json::{Value, json};
 
 use crate::live_tests::{flat, has_text, text_center};
-use crate::panels::assets_panel::{compare_answer, compare_libraries, compared_weeks};
+use crate::panels::assets_panel::{column_names, compare_answer, compare_libraries, compared_weeks};
 use crate::{FigApp, NoServices};
 
 const WEEK: u64 = 7 * 86_400;
@@ -55,12 +55,42 @@ fn periods_that_start_on_different_mondays_stay_aligned_by_date() {
 }
 
 fn drawn(pair: &[Value; 2]) -> Vec<egui::Shape> {
+    drawn_at(pair, 600.0)
+}
+
+fn drawn_at(pair: &[Value; 2], w: f32) -> Vec<egui::Shape> {
     let ctx = egui::Context::default();
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-        compare_answer(ui, 600.0, egui::Id::unique("library_compare_tests"), pair, u64::MAX, pair.each_ref().map(|v| v["name"].as_str().unwrap()))
+        compare_answer(ui, w, egui::Id::unique("library_compare_tests"), pair, u64::MAX, pair.each_ref().map(|v| v["name"].as_str().unwrap()))
     });
     out.textures_delta.clear();
     flat(&out.shapes)
+}
+
+#[test]
+fn libraries_that_share_a_long_prefix_keep_distinct_headings_at_the_default_width() {
+    let period = [MONDAY, MONDAY + WEEK];
+    let (old, new) = ("Acme Design System Components v2", "Acme Design System Components v3");
+    let shapes = drawn_at(&[answer(old, 30, &period, &[(MONDAY + WEEK, 9)]), answer(new, 30, &period, &[(MONDAY + WEEK, 2)])], 240.0);
+    assert!(!has_text(&shapes, old) && !has_text(&shapes, new), "the full names don't fit a column");
+    assert!(has_text(&shapes, "…v2") && has_text(&shapes, "…v3"));
+}
+
+#[test]
+fn column_headings_differ_wherever_the_names_do() {
+    // A column ten characters wide.
+    let fit = |s: &str| if s.chars().count() <= 10 { s.to_owned() } else { format!("{}…", s.chars().take(9).collect::<String>()) };
+    let heads = |a: &str, b: &str| column_names([a, b], fit);
+    assert_eq!(heads("Old kit", "New kit"), ["Old kit", "New kit"], "names that fit stay whole");
+    assert_eq!(heads("Brand library 2024", "Brand library 2025"), ["…2024", "…2025"]);
+    assert_eq!(heads("Brand library Alpha set", "Brand library Beta set"), ["…Alpha set", "…Beta set"]);
+    // A long word: cut where the names differ, not where the word starts.
+    assert_eq!(heads("Brand componentslibraryold", "Brand componentslibrarynew"), ["…old", "…new"]);
+    // One name the start of the other: the shorter keeps its name.
+    assert_eq!(heads("Brand components", "Brand components new"), ["Brand components", "… new"]);
+    for [a, b] in [heads("Ünïcödé library ä", "Ünïcödé library ö"), heads("Brand library 2024", "Brand library 2025")] {
+        assert_ne!(fit(&a), fit(&b));
+    }
 }
 
 #[test]
@@ -221,6 +251,42 @@ fn pending_comparison_follows_its_document_and_library_ids() {
     assert!(has_text(&panel(&mut app, &ctx, vec![]), "Past 90 days"));
     app.session.execute("library.remove", &json!({"id":"b"})).unwrap();
     assert!(!has_text(&panel(&mut app, &ctx, vec![]), "Week of"));
+}
+
+/// The polite regions saying a comparison is ready in a frame of the panel.
+fn ready_regions(app: &mut FigApp, ctx: &Context) -> Vec<egui::accesskit::NodeId> {
+    let doc = app.session.ds().unwrap().doc.clone();
+    let mut out = ctx.run_ui(RawInput::default(), |ui| compare_libraries(app, ui, 600., &doc, figcraft_engine::cmd::comment::now_secs()));
+    out.textures_delta.clear();
+    let update = out.platform_output.accesskit_update.expect("an accessibility tree");
+    let ready = |n: &egui::accesskit::Node| {
+        n.role() == egui::accesskit::Role::Status && n.live() == Some(egui::accesskit::Live::Polite) && n.label() == Some("Comparison ready")
+    };
+    update.nodes.iter().filter(|(_, n)| ready(n)).map(|(id, _)| *id).collect()
+}
+
+#[test]
+fn each_finished_comparison_is_announced_once_without_taking_focus() {
+    let (mut app, ctx, _) = setup();
+    ctx.enable_accesskit();
+    let initial = panel(&mut app, &ctx, vec![]);
+    assert!(ready_regions(&mut app, &ctx).is_empty());
+    click(&mut app, &ctx, text_center(&initial, "Compare"));
+    // The first library's reply is still on its way.
+    assert!(app.session.waiting_for("library.usage"));
+    assert!(ready_regions(&mut app, &ctx).is_empty(), "nothing is ready while fetching");
+    let focus = ctx.memory(|m| m.focused());
+    finish(&mut app, &ctx);
+    let ready = ready_regions(&mut app, &ctx);
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready_regions(&mut app, &ctx), ready, "later frames keep the same region, so it isn't spoken again");
+    assert_eq!(ctx.memory(|m| m.focused()), focus);
+    // A new period takes the region away while it is fetched and brings it back when it's in.
+    let compared = panel(&mut app, &ctx, vec![]);
+    click(&mut app, &ctx, text_center(&compared, "90 days"));
+    assert!(ready_regions(&mut app, &ctx).is_empty());
+    finish(&mut app, &ctx);
+    assert_eq!(ready_regions(&mut app, &ctx).len(), 1);
 }
 
 #[test]

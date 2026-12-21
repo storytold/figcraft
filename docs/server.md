@@ -398,7 +398,10 @@ which other files use without anyone copying the library file around.
   insertions in its own column. Choosing 30 days, 90 days or 1 year asks both again; their weeks
   and totals include only weeks covered by both answers up to the start of the comparison.
   If either library moves to another server link, choose **Compare** to fetch its new counts.
-  Numbers distinguish same-named libraries in the selectors and results. A library whose
+  Numbers distinguish same-named libraries in the selectors and results. Two names that would
+  look the same once cut to fit the table's columns are headed from the word where they differ,
+  and hovering the headings shows both full names. A screen reader is told when each comparison
+  is ready. A library whose
   server doesn't count insertions says so. Compare and Show usage share one request: starting
   one stops the other.
 - **Swapping.** `library.swap` (the swap button by an enabled library) moves a file's instances,

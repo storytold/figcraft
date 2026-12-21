@@ -1784,6 +1784,12 @@ pub(crate) fn compare_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Doc
     if two && (ask || period.is_some()) {
         request_comparison(app, ui.ctx(), document, result_id, sources.map(|(id, path)| (id.clone(), path.clone())), period.unwrap_or(days), now);
     }
+    // Gone while a comparison is fetched, back when it's in: a polite region tells a screen
+    // reader each comparison is ready, without moving focus.
+    if !loading && shown.is_some() {
+        let ready = ui.interact(Rect::from_min_size(ui.cursor().min, egui::Vec2::ZERO), id.with("ready"), Sense::hover());
+        crate::a11y::announce(&ready, tr("Comparison ready"));
+    }
     match shown {
         Some(pair) => compare_answer(ui, w, result_id, &pair.answers, pair.end, picks.map(|i| labels[i].as_str())),
         None => ui.add_space(8.0),
@@ -1848,7 +1854,14 @@ pub(crate) fn compare_answer(ui: &mut Ui, w: f32, id: Id, pair: &[Value; 2], end
     for (total, name) in [weeks.iter().map(|w| w.1).sum(), weeks.iter().map(|w| w.2).sum()].into_iter().zip(names) {
         hint(ui, &trf("{name}: {counts}", &[("name", &name), ("counts", &inserted_n(total))]));
     }
-    compare_row(ui, w, [tr("Week of"), names[0], names[1]], true);
+    let fit = |name: &str| crate::widgets::elide_font(ui, name, compare_col(w) - 6.0, semibold(10.0));
+    let heads = column_names(names, fit);
+    let cut = heads.iter().zip(names).any(|(head, name)| fit(head) != name);
+    let mut head = compare_row(ui, w, [tr("Week of"), &heads[0], &heads[1]], true);
+    if cut {
+        head = head.on_hover_text(format!("{}\n{}", names[0], names[1]));
+    }
+    crate::a11y::label(&head, &[tr("Week of"), names[0], names[1]].join(" · "));
     let all_id = id.with("all");
     let all = ui.data(|d| d.get_temp::<bool>(all_id)).unwrap_or(false);
     for (start, a, b) in weeks.iter().rev().take(if all { usize::MAX } else { USAGE_ROWS }) {
@@ -1874,20 +1887,43 @@ pub(crate) fn compared_weeks(a: &Value, b: &Value) -> Vec<(u64, u64, u64)> {
     counts(a).into_iter().filter_map(|(date, left)| Some((date, left, *right.get(&date)?))).collect()
 }
 
+/// The two library columns' headings: their names, unless both would show the same once cut to
+/// fit (`fit`); then each from the word where they start to differ ("…v2", "…v3"), or from the
+/// character when that word is too long to show it, the full names a hover away.
+pub(crate) fn column_names(names: [&str; 2], fit: impl Fn(&str) -> String) -> [String; 2] {
+    let distinct = |heads: &[String; 2]| fit(&heads[0]) != fit(&heads[1]);
+    let whole = names.map(str::to_owned);
+    if distinct(&whole) {
+        return whole;
+    }
+    // The names agree up to here, so it is a character boundary in both.
+    let differ = names[0].char_indices().zip(names[1].chars()).find(|((_, a), b)| a != b).map_or(names[0].len().min(names[1].len()), |((i, _), _)| i);
+    let from = |at: usize| {
+        names.map(|name| match &name[at..] {
+            rest if at > 0 && !rest.is_empty() => format!("…{rest}"),
+            _ => name.to_owned(),
+        })
+    };
+    let by_word = from(names[0][..differ].trim_end_matches(|c: char| !c.is_whitespace()).len());
+    if distinct(&by_word) { by_word } else { from(differ) }
+}
+
+/// The width of a Compare libraries column in a row `w` wide.
+fn compare_col(w: f32) -> f32 {
+    (w - PAD * 2.0) / 3.0
+}
+
 /// A Compare libraries row: three columns, the week and each library's count (`head`: their titles).
 fn compare_row(ui: &mut Ui, w: f32, cells: [&str; 3], head: bool) -> egui::Response {
     let t = Tokens::get(ui.ctx());
     let (r, resp) = ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
     let rtl = rtl(ui);
-    let col = (w - PAD * 2.0) / 3.0;
+    let col = compare_col(w);
     let (font, color) = if head { (semibold(10.0), t.text_secondary) } else { (regular(10.0), t.text) };
     for (i, cell) in cells.iter().enumerate() {
         let x = flip_x(rtl, r, r.min.x + PAD + col * i as f32);
         let shown = crate::widgets::elide_font(ui, cell, col - 6.0, font.clone());
         ui.painter().text(pos2(x, r.center().y), start_align(rtl), shown, font.clone(), color);
-    }
-    if head {
-        crate::a11y::label(&resp, &cells.join(" · "));
     }
     resp
 }
