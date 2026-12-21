@@ -702,7 +702,11 @@ fn tiles(ui: &mut Ui, w: f32, src: &Source, list: &[Tile], thumbs: &Thumbs, want
             }
             // The name heads the tooltip, with the description under it.
             let heading = if item.description.is_empty() { item.name.clone() } else { format!("{}\n{}", item.name, item.description) };
-            crate::a11y::named_button(&resp, &item.name);
+            if item.label == item.name {
+                crate::a11y::named_button(&resp, &item.label);
+            } else {
+                crate::a11y::named_button(&resp, &format!("{} ({})", item.label, item.name));
+            }
             let tip = if item.set {
                 tr_noop("{name}\nDrag onto the canvas, or click to preview variants.\nHold Alt (Option) while dropping onto an instance to swap it.")
             } else {
@@ -826,8 +830,6 @@ struct Preview {
     image: Option<egui::TextureHandle>,
     /// File revision, page and canvas centre used to place the preview instance.
     destination: (u64, u64, NodeId, f64, f64),
-    /// The frame it was last drawn in.
-    frame: u64,
 }
 
 /// The file's own copy of library set `set`: `library.place` keeps placing from it until the
@@ -863,16 +865,21 @@ fn preview_instance(session: &figcraft_engine::Session, src: &Source, variant: N
     Some((scratch.ds().ok()?.doc.clone(), figcraft_engine::params::id_of(&placed["id"])?))
 }
 
-/// Whether the variant preview is open (drawn this frame or the last, so one left behind by a
-/// hidden Assets tab doesn't hold the keyboard): the editor's keys stay off the file behind it.
+/// The preview owns editor shortcuts through the frame that closes it.
 pub(crate) fn previewing(ctx: &egui::Context) -> bool {
     let now = ctx.cumulative_frame_nr();
-    ctx.data(|d| d.get_temp::<Preview>(Id::unique("asset_preview"))).is_some_and(|p| p.frame + 1 >= now)
+    ctx.data(|d| d.get_temp::<u64>(Id::unique("asset_preview_frame")) == Some(now))
 }
 
 /// Show the variant preview; on Insert, `act` places the chosen variant and the snapshot it was
 /// chosen from is returned.
-fn preview(ui: &Ui, session: &figcraft_engine::Session, sources: &[(Source, Arc<Document>)], act: &mut Option<Act>) -> Option<Arc<Document>> {
+fn preview(
+    ui: &Ui,
+    session: &figcraft_engine::Session,
+    sources: &[(Source, Arc<Document>)],
+    listing: &Listing,
+    act: &mut Option<Act>,
+) -> Option<Arc<Document>> {
     let id = Id::unique("asset_preview");
     let opening = matches!(act, Some(Act::Preview(..)));
     let ds = session.ds().ok()?;
@@ -886,10 +893,23 @@ fn preview(ui: &Ui, session: &figcraft_engine::Session, sources: &[(Source, Arc<
         };
         let (_, doc) = sources.iter().find(|(s, _)| *s == src)?;
         let variant = figcraft_engine::components::default_variant(doc, set)?;
-        Preview { tile, src, doc: doc.clone(), set, variant, image: None, destination, frame: 0 }
+        Preview { tile, src, doc: doc.clone(), set, variant, image: None, destination }
     } else {
-        let mut p = ui.data(|d| d.get_temp::<Preview>(id))?;
-        match sources.iter().find(|(s, _)| *s == p.src) {
+        ui.data(|d| d.get_temp::<Preview>(id))?
+    };
+    let frame = ui.ctx().cumulative_frame_nr();
+    ui.data_mut(|d| d.insert_temp(Id::unique("asset_preview_frame"), frame));
+    if !opening {
+        // An imported copy supplies the image, but its library must still offer the opening tile.
+        let offered = match &p.tile.0 {
+            Source::Library(lib) if p.src == Source::Local => listing
+                .libraries
+                .iter()
+                .find(|l| l.id == *lib)
+                .is_some_and(|l| l.tiles.iter().flat_map(|folder| &folder.tiles).any(|t| t.id == p.tile.1 && t.set)),
+            _ => true,
+        };
+        match sources.iter().find(|(s, _)| *s == p.src).filter(|_| ds.uid == p.destination.0 && offered) {
             Some((_, now)) if Arc::ptr_eq(now, &p.doc) => {}
             // A file saved moments ago is read again on a refresh: the same content, kept on.
             Some((_, now)) if **now == *p.doc => p.doc = now.clone(),
@@ -902,8 +922,7 @@ fn preview(ui: &Ui, session: &figcraft_engine::Session, sources: &[(Source, Arc<
                 return None;
             }
         }
-        p
-    };
+    }
     let doc = &p.doc;
     let set = doc.node(p.set)?;
     let response = egui::Modal::new(id).show(ui.ctx(), |ui| {
@@ -964,7 +983,6 @@ fn preview(ui: &Ui, session: &figcraft_engine::Session, sources: &[(Source, Arc<
         }
         ui.memory_mut(|m| m.request_focus(Id::unique(("asset", &p.tile.0, p.tile.1.0))));
     } else {
-        p.frame = ui.ctx().cumulative_frame_nr();
         ui.data_mut(|d| d.insert_temp(id, p));
     }
     None
@@ -1079,7 +1097,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
     let drag = ui.data(|d| d.get_temp::<AssetDrag>(drag_id()));
     let tex = drag.as_ref().and_then(|d| thumbs.map.get(&(d.src.clone(), d.component)).cloned().flatten());
     ui.data_mut(|d| d.insert_temp(Id::unique("asset_thumbs"), thumbs));
-    let shown = preview(ui, &app.session, &sources, &mut act);
+    let shown = preview(ui, &app.session, &sources, &listing, &mut act);
     match act {
         Some(Act::Drag(d)) => ui.data_mut(|m| {
             m.insert_temp(drag_id(), d);
@@ -1972,6 +1990,45 @@ mod tests {
         assert_eq!(u.app.session.doc().unwrap().nodes().count(), before.nodes().count());
     }
 
+    #[test]
+    fn enter_on_preview_buttons_only_acts_on_the_preview() {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+
+        let mut s = Session::new();
+        size_set(&mut s);
+        ok(&mut s, "tool.rectangle", json!({}));
+        let mut u = assets(s);
+        let before = u.app.session.ds().unwrap().doc.clone();
+        let large = before.nodes().find(|n| n.name == "Size=Large").unwrap().id;
+        for action in ["Cancel", "Insert instance"] {
+            press(&mut u, "Size options");
+            press(&mut u, "Size=Large");
+            let nodes = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
+            let (button, _) = nodes.into_iter().find(|(_, n)| n.role() == Role::Button && n.label() == Some(action)).unwrap();
+            u.frame(vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Focus,
+                target_tree: TreeId::ROOT,
+                target_node: button,
+                data: None,
+            })]);
+            u.frame(stroke(egui::Key::Enter, egui::Modifiers::NONE));
+            assert!(u.ctx.data(|d| d.get_temp::<super::Preview>(egui::Id::unique("asset_preview"))).is_none());
+            if action == "Insert instance" {
+                assert_eq!(links(&u), [large]);
+                u.frame(stroke(egui::Key::Z, egui::Modifiers::COMMAND));
+            }
+            assert_eq!(u.app.session.doc().unwrap(), before.as_ref());
+        }
+    }
+
+    #[test]
+    fn foldered_asset_button_starts_with_the_visible_name() {
+        let mut s = Session::new();
+        component(&mut s, "Controls/Button", "");
+        let mut u = assets(s);
+        assert!(tree(&mut u).iter().any(|n| n.role() == Role::Button && n.label() == Some("Button (Controls/Button)")));
+    }
+
     /// While the preview is open, F6 can't take the keyboard to the canvas and Delete can't remove
     /// the selected layer behind it: Cancel leaves the file as it was.
     #[test]
@@ -2049,6 +2106,48 @@ mod tests {
         assert_eq!(label_size(&preview, shown), label_size(doc, instance));
         let rendered = super::thumbnail_pixmap(doc, instance, 128.0).unwrap();
         assert_eq!(super::thumbnail_pixmap(&preview, shown, 128.0).unwrap().data(), rendered.data());
+    }
+
+    #[test]
+    fn switching_files_closes_a_shared_library_preview() {
+        let dir = std::env::temp_dir().join(format!("figcraft-asset-preview-switch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kit.figcraft").to_string_lossy().into_owned();
+        let mut kit = Session::new();
+        size_set(&mut kit);
+        let (mut s, _) = using(&mut kit, &path);
+        ok(&mut s, "file.new", json!({}));
+        ok(&mut s, "library.add", json!({"path": path}));
+        ok(&mut s, "doc.switch", json!({"index": 0}));
+        let mut u = assets(s);
+        press(&mut u, "Size options");
+        press(&mut u, "Size=Large");
+        ok(&mut u.app.session, "doc.switch", json!({"index": 1}));
+        assert!(!tree(&mut u).iter().any(|n| n.label() == Some("Insert instance")));
+        assert!(links(&u).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn withdrawing_an_imported_set_closes_its_library_preview() {
+        let dir = std::env::temp_dir().join(format!("figcraft-asset-preview-withdraw-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kit.figcraft").to_string_lossy().into_owned();
+        let mut kit = Session::new();
+        let set = size_set(&mut kit);
+        component(&mut kit, "Badge", "");
+        let (mut s, lib) = using(&mut kit, &path);
+        ok(&mut s, "library.place", json!({"library": lib, "component": set, "x": 0, "y": 0}));
+        let mut u = assets(s);
+        press(&mut u, "Size options");
+        press(&mut u, "Size=Large");
+        let before = u.app.session.ds().unwrap().doc.clone();
+        ok(&mut kit, "component.hideWhenPublishing", json!({"ids": [set], "on": true}));
+        republish(&mut kit);
+        u.app.session.libraries.load(&path).unwrap();
+        assert!(!tree(&mut u).iter().any(|n| n.label() == Some("Insert instance")));
+        assert!(std::sync::Arc::ptr_eq(&before, &u.app.session.ds().unwrap().doc));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A refresh that reads the same publication again keeps the preview and its choice.
