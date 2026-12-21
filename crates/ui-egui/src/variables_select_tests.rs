@@ -613,3 +613,23 @@ fn variable_details_edit_description_and_scope_only_on_the_parent() {
         assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
     }
 }
+
+#[test]
+fn inherited_variable_scopes_stay_on_screen_under_a_long_description() {
+    let mut u = typed_window(["color"; 3]);
+    let long = vec!["A paragraph about where this colour belongs."; 60].join("\n\n");
+    u.app.session.execute("variable.update", &json!({"variable": "bravo", "description": long})).unwrap();
+    u.app.session.execute("variable.extendCollection", &json!({"collection": "Theme"})).unwrap();
+    u.screen = egui::vec2(1440.0, 700.0);
+    u.app.ui.variables = Some(crate::dialogs::variables_panel::Editor::on(Some("Theme (extended)".into())));
+    for _ in 0..10 {
+        u.frame(vec![]);
+    }
+    let p = row(&mut u, "bravo");
+    click(&mut u, p, PointerButton::Secondary, Modifiers::NONE);
+    let menu = flat(&u.frame_output(vec![]).shapes);
+    click(&mut u, text_center(&menu, "Edit variable"), PointerButton::Primary, Modifiers::NONE);
+    u.frame(vec![]);
+    let details = flat(&u.frame_output(vec![]).shapes);
+    assert!(text_center(&details, "All supported properties").y < u.screen.y, "the inherited scopes stay inside the window");
+}
