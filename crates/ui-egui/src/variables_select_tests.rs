@@ -615,12 +615,13 @@ fn variable_details_edit_description_and_scope_only_on_the_parent() {
 }
 
 #[test]
-fn inherited_variable_scopes_stay_on_screen_under_a_long_description() {
-    let mut u = typed_window(["color"; 3]);
-    let long = vec!["A paragraph about where this colour belongs."; 60].join("\n\n");
-    u.app.session.execute("variable.update", &json!({"variable": "bravo", "description": long})).unwrap();
+fn a_long_inherited_description_and_the_last_scope_are_reachable_in_a_short_window() {
+    let mut u = typed_window(["number"; 3]);
+    let long = vec!["A paragraph about where this number belongs."; 60].join("\n\n");
+    u.app.session.execute("variable.update", &json!({"variable": "bravo", "description": long, "scopes": ["TEXT_CONTENT"]})).unwrap();
     u.app.session.execute("variable.extendCollection", &json!({"collection": "Theme"})).unwrap();
-    u.screen = egui::vec2(1440.0, 700.0);
+    // The desktop app's minimum window height.
+    u.screen = egui::vec2(1440.0, 500.0);
     u.app.ui.variables = Some(crate::dialogs::variables_panel::Editor::on(Some("Theme (extended)".into())));
     for _ in 0..10 {
         u.frame(vec![]);
@@ -630,6 +631,21 @@ fn inherited_variable_scopes_stay_on_screen_under_a_long_description() {
     let menu = flat(&u.frame_output(vec![]).shapes);
     click(&mut u, text_center(&menu, "Edit variable"), PointerButton::Primary, Modifiers::NONE);
     u.frame(vec![]);
-    let details = flat(&u.frame_output(vec![]).shapes);
-    assert!(text_center(&details, "All supported properties").y < u.screen.y, "the inherited scopes stay inside the window");
+    let over = text_center(&flat(&u.frame_output(vec![]).shapes), "Description");
+    let (mut description_end, mut last_scope) = (false, false);
+    for _ in 0..40 {
+        let wheel = Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            source: egui::MouseWheelSource::Unknown,
+            delta: egui::vec2(0.0, -150.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        };
+        let shapes = flat(&u.frame_output(vec![Event::PointerMoved(over), wheel]).shapes);
+        let texts = crate::live_tests::texts(&shapes);
+        description_end |= texts.iter().any(|(t, p, size)| t == &long && (p.y + size.y) < u.screen.y);
+        last_scope |= texts.iter().any(|(t, p, size)| t == "Text content" && (p.y + size.y) < u.screen.y);
+    }
+    assert!(description_end, "the end of the description scrolls into the window");
+    assert!(last_scope, "the last scope scrolls into the window");
 }

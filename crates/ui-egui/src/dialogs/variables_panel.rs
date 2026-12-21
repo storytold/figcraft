@@ -2068,6 +2068,8 @@ fn details(app: &mut FigApp, ctx: &Context, vars: &Variables, st: &mut Editor) {
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
+        // A long description or many scopes can outgrow a short window.
+        .vscroll(true)
         .default_width(280.0)
         .frame(egui::Frame::window(&ctx.global_style()).fill(t.panel).inner_margin(egui::Margin::same(16)))
         .show(ctx, |ui| {
@@ -2080,10 +2082,7 @@ fn details(app: &mut FigApp, ctx: &Context, vars: &Variables, st: &mut Editor) {
             ui.add_space(6.0);
             widgets::label(ui, tr("Description"), t.text_secondary);
             if inherited {
-                // Bounded so a long parent description cannot push the scope controls out of the window.
-                egui::ScrollArea::vertical().id_salt(("var_detail_desc_inherited", &v.id)).max_height(120.0).show(ui, |ui| {
-                    ui.label(if v.description.is_empty() { tr("No description") } else { &v.description });
-                });
+                ui.label(if v.description.is_empty() { tr("No description") } else { &v.description });
                 widgets::label(ui, tr("Edit the description and scope in the parent collection."), t.text_secondary);
             } else if let Some(d) = widgets::text_field(ui, Id::unique(("var_detail_desc", &v.id)), &v.description, 260.0, tr("What it's for")) {
                 app.run("variable.update", json!({"variable": v.id, "description": d}));
