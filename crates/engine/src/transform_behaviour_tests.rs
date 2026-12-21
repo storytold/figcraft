@@ -1003,6 +1003,33 @@ fn a_partial_pull_on_the_pixel_grid_moves_by_whole_pixels_and_not_past_its_targe
 }
 
 #[test]
+fn on_the_pixel_grid_a_layer_eases_into_alignment_a_pixel_at_a_time() {
+    // #3770: at 200% a document pixel is two screen pixels; nearing a target in small steps, the
+    // layer passes through the whole pixels in between instead of jumping onto it.
+    let mut last = None;
+    for step in (0..=60).rev() {
+        let gap_px = f64::from(step) / 10.0;
+        let mut s = Session::new();
+        rect(&mut s, 0.0, 0.0, 100.0, 100.0, None);
+        let b = rect(&mut s, 300.0, 300.0, 100.0, 100.0, None);
+        ex(&mut s, "select.set", json!({"ids": [b]}));
+        let x = 350.0 - (200.0 - gap_px / 2.0);
+        s.pointer(&PointerEvent::at(PointerKind::Down, 350.0, 350.0, 2.0)).unwrap();
+        s.pointer(&PointerEvent::at(PointerKind::Move, x, 350.0, 2.0)).unwrap();
+        let shown = bounds(&s, b).x0;
+        s.pointer(&PointerEvent::at(PointerKind::Up, x, 350.0, 2.0)).unwrap();
+        let at = format!("gap {gap_px} screen px: left edge at {shown}");
+        assert!(shown == shown.round(), "{at}: on a whole pixel");
+        assert!(near(bounds(&s, b).x0, shown), "{at}: the release kept it there, not {}", bounds(&s, b).x0);
+        if let Some(prev) = last {
+            assert!(shown <= prev && prev - shown <= 1.0 + 1e-9, "{at}: from {prev}");
+        }
+        last = Some(shown);
+    }
+    assert_eq!(last, Some(100.0));
+}
+
+#[test]
 fn snapping_to_layers_wins_over_the_pixel_grid() {
     // Both on (the defaults): a layer's centre at x = 5.5 is still a target.
     let mut s = Session::new();
@@ -1086,6 +1113,26 @@ fn a_resized_frame_snaps_to_the_layers_in_it() {
     ex(&mut s, "select.set", json!({"ids": [f]}));
     drag(&mut s, Point::new(100.0, 200.0), Point::new(100.0, 83.0), NONE);
     assert_eq!(bounds(&s, f).y1, bounds(&s, inner).y1, "frame {:?}, inner {:?}", bounds(&s, f), bounds(&s, inner));
+}
+
+#[test]
+fn a_resized_frame_skips_a_turned_layer_in_it_beyond_a_corner_of_the_view() {
+    // #3770: a diamond pinned to the frame's bottom, centred at (111, 111) with its corners 15 px
+    // out: its box's top at y = 96 is inside a view ending at (100, 100), the diamond is not.
+    let side = 15.0 * std::f64::consts::SQRT_2;
+    for (view_end, snaps) in [(100.0, false), (200.0, true)] {
+        let mut s = Session::new();
+        ex(&mut s, "view.set", json!({"zoom": 1, "vw": 1200, "vh": 800, "cx": view_end - 600.0, "cy": view_end - 400.0}));
+        let f = id(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 200})));
+        let d = rect(&mut s, 111.0 - side / 2.0, 111.0 - side / 2.0, side, side, Some(f));
+        set(&mut s, &[d], json!({"rotation": 45, "constraints": {"vertical": "bottom"}}));
+        assert!(near(bounds(&s, d).y0, 96.0), "diamond box {:?}", bounds(&s, d));
+        ex(&mut s, "select.set", json!({"ids": [f]}));
+        // The top edge dragged to 95, 1 px short of the box's top.
+        drag(&mut s, Point::new(100.0, 0.0), Point::new(100.0, 95.0), NONE);
+        let want = if snaps { 96.0 } else { 95.0 };
+        assert!(near(bounds(&s, f).y0, want), "view ending at {view_end}: frame {:?}", bounds(&s, f));
+    }
 }
 
 #[test]

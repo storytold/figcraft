@@ -311,16 +311,15 @@ impl Session {
                     let doc = self.doc()?;
                     ids.iter().all(|i| doc.node(*i).is_some_and(crate::snap::always_on_pixels))
                 };
+                // Keep the box's origin on whole pixels (a rotated parent frame's, inside one);
+                // snapping to layers wins on the axes it aligns, and rounds the rest itself.
                 let whole = boards || self.ds().map(|ds| ds.view.snap_pixel).unwrap_or(true);
-                if whole {
-                    // Keep the box's origin on whole pixels (a rotated parent frame's, inside one);
-                    // snapping to layers comes after, so it wins on the axes it snaps.
-                    d = targets.round_move(d);
-                }
                 if snap_on {
                     let (c, g2) = self.visible_targets(targets).move_alignment(d, SNAP_PX / ev.zoom.max(1e-6), Some(whole));
                     d += c;
                     guides = g2;
+                } else if whole {
+                    d = targets.round_move(d);
                 }
                 if boards {
                     // Frames, sections and components stay on whole pixels even where a layer

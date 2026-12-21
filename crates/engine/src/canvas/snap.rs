@@ -4,6 +4,8 @@
 //! guide lines (with spacing labels) for the canvas to draw in red. Vector points also snap to
 //! other points (see `vectoredit::snap`); landing on one shows a marker (a zero-length guide).
 
+use std::collections::HashMap;
+
 use figcraft_doc::{BoardItem, Document, HConstraint, Node, NodeId, NodeKind, VConstraint};
 use figcraft_geom::{Affine, Point, Rect, Vec2, transform_rect_bbox};
 use serde::Serialize;
@@ -71,9 +73,20 @@ pub struct Targets {
     pub space: Affine,
     /// The moving layers' box in snap space when gathered.
     pub moving: Option<Rect>,
-    /// A layer's box among `boxes` with its corners on the page: a turned layer's box reaches past
+    /// What each layer added above, with its corners on the page: a turned layer's box reaches past
     /// its corners, so [`Targets::in_view`] tells by these whether the layer shows.
-    pub outlines: Vec<(Rect, [Point; 4])>,
+    pub outlines: Vec<Outline>,
+}
+
+/// One layer's share of [`Targets`]: the lines of its box `rect` (snap space) along x and along y,
+/// and the box itself among the spacing boxes, each when set; `corners` are its corners on the page.
+#[derive(Clone, Copy, Debug)]
+pub struct Outline {
+    pub rect: Rect,
+    pub corners: [Point; 4],
+    pub xs: bool,
+    pub ys: bool,
+    pub boxed: bool,
 }
 
 /// Which of a box's sides along one axis stay put while it is resized: its start, its centre and
@@ -134,12 +147,15 @@ impl Targets {
                     VConstraint::Center => held[1].centre,
                     VConstraint::TopBottom | VConstraint::Scale => held[1].start && held[1].end,
                 };
+            let (xs, ys) = box_lines(r);
             if stays_x {
-                t.xs.extend([r.x0, r.center().x, r.x1].map(|x| (x, r.y0, r.y1)));
+                t.xs.extend(xs);
             }
             if stays_y {
-                t.ys.extend([r.y0, r.center().y, r.y1].map(|y| (y, r.x0, r.x1)));
+                t.ys.extend(ys);
             }
+            let corners = corners(k.local_rect()).map(|p| doc.world_transform(k.id) * p);
+            t.outlines.push(Outline { rect: r, corners, xs: stays_x, ys: stays_y, boxed: false });
         }
         t
     }
@@ -202,7 +218,7 @@ impl Targets {
                 if let Some(b) = bbox(*c) {
                     t.add_box(b);
                     let m = doc.world_transform(*c);
-                    t.outlines.push((b, corners(n.local_rect()).map(|p| m * p)));
+                    t.outlines.push(Outline { rect: b, corners: corners(n.local_rect()).map(|p| m * p), xs: true, ys: true, boxed: true });
                 }
             }
         }
@@ -281,12 +297,9 @@ impl Targets {
 
     /// A box to snap to (in snap space): its edges and centre lines, and equal spacing with it.
     pub fn add_box(&mut self, r: Rect) {
-        for x in [r.x0, r.center().x, r.x1] {
-            self.xs.push((x, r.y0, r.y1));
-        }
-        for y in [r.y0, r.center().y, r.y1] {
-            self.ys.push((y, r.x0, r.x1));
-        }
+        let (xs, ys) = box_lines(r);
+        self.xs.extend(xs);
+        self.ys.extend(ys);
         self.boxes.push(r);
     }
 
@@ -297,11 +310,12 @@ impl Targets {
                 v.remove(i);
             }
         };
-        for x in [r.x0, r.center().x, r.x1] {
-            take(&mut self.xs, (x, r.y0, r.y1));
+        let (xs, ys) = box_lines(r);
+        for s in xs {
+            take(&mut self.xs, s);
         }
-        for y in [r.y0, r.center().y, r.y1] {
-            take(&mut self.ys, (y, r.x0, r.x1));
+        for s in ys {
+            take(&mut self.ys, s);
         }
         if let Some(i) = self.boxes.iter().rposition(|b| *b == r) {
             self.boxes.remove(i);
@@ -327,18 +341,31 @@ impl Targets {
         let overlaps = |a: Rect, b: Rect| a.x0 <= b.x1 && a.x1 >= b.x0 && a.y0 <= b.y1 && a.y1 >= b.y0;
         // For a rotated frame, overlap must hold on the page axes as well as the frame axes.
         let visible = |b| overlaps(b, v) && (self.space == Affine::IDENTITY || overlaps(transform_rect_bbox(self.space, b), view));
-        // A layer whose outline misses the view takes its lines with it, whatever its box reaches.
-        let mut t = self.clone();
-        for (b, q) in &self.outlines {
-            if !quad_meets(q, view) {
-                t.remove_box(*b);
+        // A layer whose outline misses the view takes its lines with it, whatever its box reaches:
+        // counted by value (0: x line, 1: y line, 2: box) and dropped once each in the same pass.
+        let mut hidden: HashMap<(u8, [u64; 4]), usize> = HashMap::new();
+        let mut hide = |k: u8, v: [f64; 4]| *hidden.entry((k, v.map(f64::to_bits))).or_default() += 1;
+        for o in self.outlines.iter().filter(|o| !quad_meets(&o.corners, view)) {
+            let (xs, ys) = box_lines(o.rect);
+            for ((k, on), lines) in [((0, o.xs), xs), ((1, o.ys), ys)] {
+                lines.into_iter().filter(|_| on).for_each(|(p, a, b)| hide(k, [p, a, b, 0.0]));
+            }
+            if o.boxed {
+                hide(2, [o.rect.x0, o.rect.y0, o.rect.x1, o.rect.y1]);
             }
         }
+        let mut shown = |k: u8, v: [f64; 4]| match hidden.get_mut(&(k, v.map(f64::to_bits))) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                false
+            }
+            _ => true,
+        };
         Targets {
-            xs: t.xs.into_iter().filter(|&(x, a, b)| visible(Rect::new(x, a, x, b))).collect(),
-            ys: t.ys.into_iter().filter(|&(y, a, b)| visible(Rect::new(a, y, b, y))).collect(),
-            boxes: t.boxes.into_iter().filter(|&b| visible(b)).collect(),
-            points: t.points.into_iter().filter(|&p| visible(Rect::from_points(p, p))).collect(),
+            xs: self.xs.iter().copied().filter(|&(x, a, b)| visible(Rect::new(x, a, x, b)) && shown(0, [x, a, b, 0.0])).collect(),
+            ys: self.ys.iter().copied().filter(|&(y, a, b)| visible(Rect::new(a, y, b, y)) && shown(1, [y, a, b, 0.0])).collect(),
+            boxes: self.boxes.iter().copied().filter(|&b| visible(b) && shown(2, [b.x0, b.y0, b.x1, b.y1])).collect(),
+            points: self.points.iter().copied().filter(|&p| visible(Rect::from_points(p, p))).collect(),
             space: self.space,
             moving: self.moving,
             outlines: Vec::new(),
@@ -364,7 +391,8 @@ impl Targets {
     /// [`Self::snap_move`], eased when `ease` is set (`Some(whole)`: whole pixels on): in the outer
     /// half of the range the box is only pulled part of the way, more the nearer it gets, so it
     /// eases into alignment instead of jumping, and lets go without a jump either (#3770). With
-    /// whole pixels on, a partial pull moves by whole pixels and never past the target.
+    /// whole pixels on, `d` is taken unrounded: an axis not fully pulled keeps the box's origin on
+    /// the whole pixel nearest the eased place, short of the target (one that reaches it lands on it).
     pub(crate) fn move_alignment(&self, d: Vec2, threshold: f64, ease: Option<bool>) -> (Vec2, Vec<Guide>) {
         let Some(b) = self.moving else { return (Vec2::ZERO, Vec::new()) };
         let r = b + self.to_space_vec(d);
@@ -377,22 +405,18 @@ impl Targets {
                 *slot = Some(e);
             }
         }
-        let c = Vec2::new(dx.unwrap_or(0.0), dy.unwrap_or(0.0));
-        // Full strength in the inner half of the range, fading to none at its edge; each axis apart.
-        let ease_axis = |v: f64| match ease {
-            Some(whole) if threshold > 0.0 => {
-                let s = (2.0 * (1.0 - v.abs() / threshold)).clamp(0.0, 1.0);
-                if s >= 1.0 {
-                    v
-                } else if whole {
-                    (v * s).trunc()
-                } else {
-                    v * s
-                }
+        // Full strength in the inner half of the range, fading to none at its edge; each axis apart
+        // (`o`: the box's origin on it before the pull).
+        let ease_axis = |v: Option<f64>, o: f64| match (ease, v) {
+            (None, v) | (Some(false), v @ None) => v.unwrap_or(0.0),
+            (Some(true), None) => o.round() - o,
+            (Some(whole), Some(v)) => {
+                let s = if threshold > 0.0 { (2.0 * (1.0 - v.abs() / threshold)).clamp(0.0, 1.0) } else { 1.0 };
+                let e = if whole && s < 1.0 { (o + v * s).round() - o } else { v * s };
+                if v * (v - e) <= 0.0 { v } else { e }
             }
-            _ => v,
         };
-        let eased = Vec2::new(ease_axis(c.x), ease_axis(c.y));
+        let eased = Vec2::new(ease_axis(dx, r.x0), ease_axis(dy, r.y0));
         let at = r + eased;
         let mut guides = self.guides_for(at);
         guides.extend(self.spacing_guides(at, true));
@@ -607,6 +631,11 @@ fn quad_meets(q: &[Point; 4], r: Rect) -> bool {
         a1 < b0 || b1 < a0
     };
     ![Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0), q[1] - q[0], q[3] - q[0]].into_iter().map(|e| Vec2::new(-e.y, e.x)).any(apart)
+}
+
+/// `r`'s edge and centre lines: x lines across its y-span, y lines across its x-span.
+fn box_lines(r: Rect) -> ([Span; 3], [Span; 3]) {
+    ([r.x0, r.center().x, r.x1].map(|x| (x, r.y0, r.y1)), [r.y0, r.center().y, r.y1].map(|y| (y, r.x0, r.x1)))
 }
 
 /// `r`'s corners, clockwise from its origin.
