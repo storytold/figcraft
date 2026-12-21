@@ -233,6 +233,8 @@ pub struct DocState {
     /// Vector edit mode: the vector being edited, its selected points and the edit tool.
     pub vector_edit: Option<vectoredit::VectorEdit>,
     pub uid: u64,
+    /// Identity of the desktop recovery copy this tab was opened from, for session restore.
+    pub recovered_from: Option<String>,
     /// The file's version history, oldest first (saved in the `.figcraft` file; not undoable).
     pub versions: Vec<figcraft_format::Version>,
     /// The file's branches (saved in the `.figcraft` file; not undoable).
@@ -339,6 +341,7 @@ impl DocState {
             hover: None,
             vector_edit: None,
             uid: NEXT_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            recovered_from: None,
             versions: Vec::new(),
             branches: Vec::new(),
             branch_of: None,

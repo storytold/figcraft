@@ -282,6 +282,11 @@ impl Recovery {
         })
     }
 
+    /// The run folder that identifies this run's copies in the saved session.
+    pub fn run_name(&self) -> Option<&str> {
+        self.dir.file_name()?.to_str()
+    }
+
     /// Keep earlier runs' copies until what they became is safe.
     pub fn adopt(&mut self, waiting: Vec<Waiting>) {
         self.waiting.extend(waiting);
@@ -844,8 +849,13 @@ pub fn recover_all(root: &Path, s: &mut Session) -> Recovered {
         if let Ok(r) = s.execute("file.recover", &params) {
             out.copies += 1;
             // Its tab: a new one, or the file's own when it was open already.
-            if let Some(uid) = r.get("index").and_then(serde_json::Value::as_u64).and_then(|i| s.docs.get(i as usize)).map(|d| d.uid) {
-                out.waiting.push(Waiting { until: Until::Copied(uid), copy: file.to_path_buf(), _lock: lock.cloned() });
+            if let Some(d) = r.get("index").and_then(serde_json::Value::as_u64).and_then(|i| s.docs.get_mut(i as usize)) {
+                d.recovered_from = lock.and_then(|_| {
+                    let run = file.parent()?.file_name()?.to_str()?;
+                    let uid = file.file_stem()?.to_str()?.parse().ok()?;
+                    Some(figcraft_engine::restore::recovery_key(run, uid))
+                });
+                out.waiting.push(Waiting { until: Until::Copied(d.uid), copy: file.to_path_buf(), _lock: lock.cloned() });
             }
         }
     };

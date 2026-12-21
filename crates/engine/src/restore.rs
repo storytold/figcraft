@@ -4,8 +4,8 @@
 //! written whenever it changes: each window's place on screen and panels, its tabs in order and
 //! the one in front. A tab is a saved file (its path) or one of your online files (its server and
 //! id, never a token: it is joined again through the record, `collab.openFile`), or a branch of a
-//! saved file (the file's path and the branch's id). Documents that
-//! were never saved aren't in it: unsaved work is the recovery copies' job.
+//! saved file (the file's path and the branch's id). On quit a tab that was never saved can
+//! name the recovery copy that holds its edits.
 //!
 //! `session.restore` opens the tabs again and asks the interface to put them in their windows.
 //! An online file whose server can't be reached comes back as a tab all the same, in its place:
@@ -27,6 +27,11 @@ pub const UNREACHABLE: &str = "This online file couldn't be reached: Try again t
 /// Most windows and most tabs in a window a saved session holds.
 pub const MAX_WINDOWS: usize = 16;
 pub const MAX_TABS: usize = 100;
+
+/// Identify a kept copy across restarts. A tab uid alone is only unique within its run.
+pub fn recovery_key(run: &str, uid: u64) -> String {
+    format!("{run}_{uid}")
+}
 
 /// A window's sides, in screen points: anything outside isn't a window anyone left.
 const SIDE: std::ops::RangeInclusive<f32> = 100.0..=16_384.0;
@@ -87,9 +92,12 @@ impl SavedGroup {
     }
 }
 
-/// A tab: a saved file, one of your online files, or a branch of a saved file.
+/// A tab: a saved file, one of your online files, a branch of a saved file, or a kept recovery copy.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct SavedTab {
+    /// A kept recovery copy, identified by its run folder and original tab uid.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     /// The branch of the file at `path` the tab shows.
@@ -142,7 +150,8 @@ impl SavedTab {
         let (server, file) = server.zip(id(v.get("file"))).unzip();
         // Branches are of saved files only (a live session's file has none).
         let branch = id(v.get("branch")).filter(|_| path.is_some());
-        if path.is_none() && file.is_none() {
+        let recovery = id(v.get("recovery")).filter(|_| path.is_none() && file.is_none());
+        if path.is_none() && file.is_none() && recovery.is_none() {
             return None;
         }
         let page = v.get("page").and_then(Value::as_u64).map_or(0, |p| p.min(100_000) as usize);
@@ -150,14 +159,14 @@ impl SavedTab {
         let view = numbers::<3>(v.get("view")).map(|[x, y, z]| [far(x), far(y), z.clamp(ViewState::MIN_ZOOM, ViewState::MAX_ZOOM)]);
         // Checked against the window's groups when it is read.
         let group = v.get("group").and_then(Value::as_u64).and_then(|g| usize::try_from(g).ok());
-        Some(Self { path, branch, server, file, page, view, group })
+        Some(Self { path, branch, server, file, recovery, page, view, group })
     }
 
     /// The same file (and branch) as `other`.
     fn is(&self, other: &SavedTab) -> bool {
         match (&self.path, &other.path) {
             (Some(a), Some(b)) => a == b && self.branch == other.branch,
-            (None, None) => self.file == other.file && self.server == other.server,
+            (None, None) => self.file == other.file && self.server == other.server && self.recovery == other.recovery,
             _ => false,
         }
     }
@@ -166,7 +175,7 @@ impl SavedTab {
     fn name(&self) -> String {
         let path =
             self.path.as_deref().map(|p| std::path::Path::new(p).file_name().map_or_else(|| p.to_string(), |f| f.to_string_lossy().into_owned()));
-        path.or_else(|| self.file.clone()).unwrap_or_default()
+        path.or_else(|| self.file.clone()).unwrap_or_else(|| "Unsaved file".into())
     }
 }
 
@@ -414,6 +423,11 @@ impl Session {
     /// Open document `d` as a tab of a saved session (`None`: one that was never saved, or a
     /// branch of one).
     pub fn saved_tab(&self, d: &DocState) -> Option<SavedTab> {
+        self.saved_tab_with_copy(d, None)
+    }
+
+    /// Include a pathless tab when its edits are kept in the named recovery run.
+    pub fn saved_tab_with_copy(&self, d: &DocState, run: Option<&str>) -> Option<SavedTab> {
         // An online file that couldn't be reached stays where it is, to be joined at the next start.
         if let Some(u) = self.restore.unreachable(d.uid) {
             return Some(u.tab.clone());
@@ -427,10 +441,13 @@ impl Session {
         }
         let online = || self.online_of(d.uid).map(|(server, file, _)| (server, file));
         let (server, file) = if d.path.is_some() { (None, None) } else { online().unzip() };
-        if d.path.is_none() && file.is_none() {
-            return None;
-        }
-        Some(SavedTab { path: d.path.clone(), branch: None, server, file, page, view, group: None })
+        let recovery = if d.path.is_none() && file.is_none() {
+            let run = run.filter(|_| crate::branches::needs_copy(self, d))?;
+            Some(recovery_key(run, d.uid))
+        } else {
+            None
+        };
+        Some(SavedTab { path: d.path.clone(), branch: None, server, file, recovery, page, view, group: None })
     }
 
     /// A window's tabs for a saved session ([`State::with_joining`]: its open tabs `open` and the
@@ -651,6 +668,9 @@ enum Opened {
 }
 
 fn open(s: &mut Session, tab: &SavedTab) -> Opened {
+    if let Some(key) = &tab.recovery {
+        return s.docs.iter().find(|d| d.recovered_from.as_ref() == Some(key)).map_or(Opened::Missing, |d| Opened::Doc(d.uid));
+    }
     let uid_at =
         |s: &Session, r: &Value| r.get("index").or(r.get("document")).and_then(Value::as_u64).and_then(|i| s.docs.get(i as usize)).map(|d| d.uid);
     if let Some(path) = &tab.path {

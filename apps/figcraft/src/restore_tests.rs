@@ -271,6 +271,39 @@ fn a_quit_that_keeps_unsaved_files_brings_them_back_at_the_next_start() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn kept_unsaved_tabs_reopen_in_place_with_the_same_tab_in_front() {
+    let dir = root("keep-tab-order");
+    let recovery = dir.join("Recovery");
+    let (mut app, shared) = unsaved_run(&dir, &recovery, true);
+    let s = &mut app.session;
+    s.execute("file.new", &json!({"name": "Saved"})).unwrap();
+    s.execute("file.saveAs", &json!({"path": dir.join("Saved.figcraft")})).unwrap();
+    // Both unsaved tabs have the same name. Only the first contains a rectangle.
+    s.execute("file.new", &json!({"name": "Scratch"})).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    s.execute("doc.switch", &json!({"index": 0})).unwrap();
+    let ctx = egui::Context::default();
+    ctx.run_ui(egui::RawInput::default(), |ui| app.ui(ui)).textures_delta.clear();
+    assert!(app.quit_keeps_unsaved());
+    app.ui.quit = true;
+    let copies = crate::recovery::lock(&shared).take();
+    crate::services::shutdown(&mut app, Some(&dir), copies);
+    wait_for_ended_runs(&recovery);
+    let mut after = next(&dir);
+    assert_eq!(recover(&recovery, &mut after), 2);
+    assert_eq!(start_session(Some(&dir), &mut after, false), Start::Restore);
+    assert_eq!(names(&after), ["Scratch", "Saved", "Scratch"]);
+    assert_eq!(after.active, 0);
+    let layers = |d: &figcraft_engine::DocState| d.doc.nodes().map(|n| n.name.clone()).collect::<Vec<_>>();
+    for (reopened, original) in after.docs.iter().zip(&app.session.docs) {
+        assert_eq!(layers(reopened), layers(original));
+        assert_eq!(reopened.path, original.path);
+        assert_eq!(reopened.is_dirty(), original.is_dirty());
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// With Keep unsaved files when quitting on, a copy that can't be written (here a folder stands
 /// where it goes; a full disk or a lost permission alike) means the quit asks about the unsaved
 /// changes instead of going and losing them; so does one whose newest change can't be copied

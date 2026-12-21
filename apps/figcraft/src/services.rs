@@ -544,6 +544,15 @@ pub fn start_session(dir: Option<&Path>, session: &mut Session, fresh: bool) -> 
 pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::recovery::Recovery>) {
     app.session.remember_open_files();
     app.session.remember_views();
+    // A quit that keeps this run's copies ([`Recovery::quit`](crate::recovery::Recovery::quit))
+    // keeps their tabs too, in their places: the next start reopens them where they were.
+    let discard_copies = app.ui.quit && !app.ui.kept_unsaved;
+    if !discard_copies
+        && let Some(run) = recovery.as_ref().and_then(crate::recovery::Recovery::run_name)
+        && app.session.docs.iter().any(|d| figcraft_engine::branches::needs_copy(&app.session, d))
+    {
+        app.session.prefs.session = figcraft_ui_egui::restore::snapshot(app, Some(run));
+    }
     if let Some(dir) = dir {
         // Quitting: nobody is left to tell, the log has it.
         let _ = write_prefs(dir, &app.session.prefs);
@@ -562,7 +571,7 @@ pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::re
     // A quit that didn't ask about unsaved changes because their copies were written
     // (Preferences ▸ Keep unsaved files when quitting) keeps the copies for the next start.
     if let Some(r) = recovery {
-        r.quit(&app.session, app.ui.quit && !app.ui.kept_unsaved);
+        r.quit(&app.session, discard_copies);
     }
     drop(std::mem::take(&mut app.session.live));
 }
