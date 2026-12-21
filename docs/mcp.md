@@ -1821,7 +1821,8 @@ mirroring, the width points, `layers` (every edited layer, the active first), `o
 layers' selected points and segments) and `handles` (the selected Bezier handles as
 `[segment, start]`)), `vector.edit.tool {tool: move|pen|bend|paint|lasso|cut|eraser|width}`,
 `vector.edit.select {vertices?, segments?, handles?: [[segment, start], ...], id? (an edited layer,
-made active), add?}`, `vector.edit.selectAll` (every edited layer's points), `vector.edit.moveVertices`,
+made active), add?}`, `vector.edit.selectIsland` (every point connected to a selected point or segment),
+`vector.edit.selectAll` (every edited layer's points), `vector.edit.moveVertices`,
 `vector.edit.nudge`, `vector.edit.position {x?, y?}`, `vector.edit.setHandle`, `vector.edit.mirroring
 {mode: none|angle|angleAndLength}`, `vector.edit.smooth {smooth?}`, `vector.edit.bend`,
 `vector.edit.addVertex`, `vector.edit.connect {a, b}`, `vector.edit.pen {x, y, dx?, dy?}` (continues

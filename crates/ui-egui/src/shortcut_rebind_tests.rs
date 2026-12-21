@@ -32,6 +32,20 @@ fn record_history(u: &mut Ui) {
 }
 
 #[test]
+fn select_island_is_searchable_and_can_be_bound() {
+    let _keys = crate::shortcuts_tests::user_keys();
+    let mut u = Ui::new(Session::new());
+    let results = crate::menus::palette_sections(&u.app, "Select Island", crate::menus::PaletteTab::All);
+    assert!(results.into_iter().flat_map(|(_, rows)| rows).any(|r| r.key == "command:vector.edit.selectIsland"));
+    u.app.ui.shortcuts_panel = true;
+    u.app.ui.shortcuts_query = "select island".into();
+    click_button(&mut u, "Select Island, No shortcut");
+    press(&mut u, Key::F9, ALT_SHIFT);
+    assert_eq!(key_of("vector.edit.selectIsland"), Some(KEY));
+    click_button(&mut u, "Reset to default");
+}
+
+#[test]
 fn the_panel_records_a_new_shortcut_asks_before_taking_one_and_resets() {
     let _keys = crate::shortcuts_tests::user_keys();
     let mut u = Ui::new(Session::new());
