@@ -1258,6 +1258,10 @@ pub struct FigApp {
     /// Nightly, which never opens the control channel, and in tests.
     #[cfg(not(target_arch = "wasm32"))]
     pub agents: Option<agents::Agents>,
+    /// The agent folders the Agent tab's own agent is confined to when the app has no automation
+    /// roots (#3866).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) in_app_folders: agents::InAppFolders,
     /// The active-document id when synthetic input was queued: a batch is dropped when the file
     /// changed before a UI pass applied it.
     pub(crate) control_input_doc: Option<u64>,
