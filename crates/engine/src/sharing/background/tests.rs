@@ -286,6 +286,45 @@ fn a_link_without_background_requests_is_waited_on() {
     assert!(bare.start_background("plugin.directory.list", json!({"server": SERVER})).unwrap_err().to_string().contains("desktop app"));
 }
 
+/// A usage query waiting in the background still completes when a newer publication reaches the
+/// cache between its fetch and its later requests, and the cache keeps that newer publication:
+/// whether the replayed fetch said "unchanged" or carried the older archive.
+#[test]
+fn a_usage_query_keeps_a_newer_library_cached_while_it_waited() {
+    let mut p = Session::new();
+    let f = p.execute("frame.create", &json!({"x": 0, "y": 0, "width": 10, "height": 10, "name": "Chip"})).unwrap();
+    p.execute("component.create", &json!({"ids": [f["id"]]})).unwrap();
+    p.execute("library.publish", &json!({})).unwrap();
+    let older = archive(p.doc().unwrap().published.as_ref().unwrap()).unwrap();
+    let f = p.execute("frame.create", &json!({"x": 20, "y": 0, "width": 10, "height": 10, "name": "Tag"})).unwrap();
+    p.execute("component.create", &json!({"ids": [f["id"]]})).unwrap();
+    p.execute("library.publish", &json!({})).unwrap();
+    let newer = Arc::new(read_archive(&archive(p.doc().unwrap().published.as_ref().unwrap()).unwrap()).unwrap());
+    let old_version = read_archive(&older).unwrap().manifest.version;
+    assert!(newer.manifest.version > old_version);
+
+    let replies = [LibraryReply::Unchanged { version: old_version }, LibraryReply::Library { version: old_version, archive: older.clone() }];
+    for reply in replies {
+        let (mut s, wire) = session(true);
+        wire.lock().unwrap().library = Some(older.clone());
+        s.execute("library.add", &json!({"path": LINK})).unwrap();
+        assert_eq!(s.start_background("library.usage", json!({"library": LINK})).unwrap(), None);
+        let (job, req) = wire.lock().unwrap().out.pop().unwrap();
+        assert!(matches!(req, NetRequest::Library { req: LibraryReq::Fetch { .. }, .. }));
+        // Another operation caches the newer publication before the fetch's reply arrives.
+        s.libraries.insert(LINK, Ok(newer.clone()));
+        wire.lock().unwrap().answers.push(Event::Net { job, reply: Box::new(NetReply::Library(Ok(reply.clone()))) });
+        s.live_poll();
+        while s.waiting_for("library.usage") {
+            assert!(answer(&mut s, &wire) > 0);
+        }
+        let (_, r) = s.take_background_done().unwrap();
+        assert!(r.is_ok(), "{reply:?}: {r:?}");
+        let cached = s.libraries.cached(LINK).unwrap().unwrap();
+        assert_eq!(cached.manifest.version, newer.manifest.version, "{reply:?}: the newer publication stays cached");
+    }
+}
+
 /// Confined to automation roots, commands reach no server (#1095): browsing a plugin directory,
 /// hosting, joining and publishing are refused before the link is asked. Unconfined, the same
 /// request reaches the server as before.

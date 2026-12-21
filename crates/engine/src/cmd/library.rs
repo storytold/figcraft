@@ -533,13 +533,21 @@ fn usage_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let cached = s.libraries.cached(&link).and_then(|lib| lib.ok()).cloned();
     let have = cached.as_ref().map(|lib| lib.manifest.version);
+    // A background rerun replays the first fetch's reply, and the cache may have moved on since:
+    // a library at least as new as the reply's is kept rather than replaced.
     let lib = match s.library_request(&link, LibraryReq::Fetch { have, usage: None })? {
         LibraryReply::Library { archive, .. } => {
-            let lib = Arc::new(read_archive(&archive).map_err(EngineError::Other)?);
-            s.libraries.insert(&link, Ok(lib.clone()));
-            lib
+            let lib = read_archive(&archive).map_err(EngineError::Other)?;
+            match cached.filter(|c| c.manifest.version >= lib.manifest.version) {
+                Some(newer) => newer,
+                None => {
+                    let lib = Arc::new(lib);
+                    s.libraries.insert(&link, Ok(lib.clone()));
+                    lib
+                }
+            }
         }
-        LibraryReply::Unchanged { version } if have == Some(version) => cached.ok_or_else(|| bad(cmd, "no cached library"))?,
+        LibraryReply::Unchanged { version } if have.is_some_and(|h| h >= version) => cached.ok_or_else(|| bad(cmd, "no cached library"))?,
         LibraryReply::Empty => return Err(bad(cmd, crate::library_server::NO_LIBRARY)),
         other => return Err(unexpected(&other)),
     };
