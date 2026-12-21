@@ -105,6 +105,14 @@ impl Roots {
         Err(outside(&asked, &roots, what))
     }
 
+    /// Whether `resolved`, a path already resolved (links followed, as [`resolved`] gives it), lies
+    /// in a folder that may be accessed so. Nothing is resolved again: a link made there since
+    /// can't move it into a root.
+    pub fn holds(&self, resolved: &Path, access: Access) -> bool {
+        let write = self.write.iter().any(|r| resolved.starts_with(r));
+        write || (access == Access::Read && self.read.iter().any(|r| resolved.starts_with(r)))
+    }
+
     /// The folders as JSON, resolved: `{read: [every folder that may be read], write: [the write roots]}`.
     pub fn to_json(&self) -> serde_json::Value {
         let list = |v: &[PathBuf]| v.iter().map(|p| shown(p)).collect::<Vec<_>>();
@@ -624,6 +632,11 @@ pub fn allow(path: impl AsRef<Path>, access: Access) -> Result<PathBuf> {
         Some(roots) => roots.check(path, access).map_err(EngineError::Other),
         None => Ok(path.to_path_buf()),
     }
+}
+
+/// `path` with its links followed, when it may be read now.
+pub fn resolved(path: impl AsRef<Path>) -> Result<PathBuf> {
+    resolve(&allow(path, Access::Read)?).map_err(EngineError::Other)
 }
 
 /// Whether `path` may be accessed so now.
