@@ -167,8 +167,10 @@ impl Directory {
                 }
             };
         for e in all {
-            let size = disk::len_of(&d.file(&e.sha256));
-            if !valid_id(&e.id) || parse_version(&e.version).is_none() || !valid_sha(&e.sha256) || size != Some(e.bytes) {
+            // The size is probed only for a well-formed hash: a raw one would go into the path and the log.
+            let intact =
+                valid_id(&e.id) && parse_version(&e.version).is_some() && valid_sha(&e.sha256) && disk::len_of(&d.file(&e.sha256)) == Some(e.bytes);
+            if !intact {
                 problems.push(format!(
                     "plugin directory: skipped {} {}: its bundle is missing or damaged",
                     e.id.escape_debug(),

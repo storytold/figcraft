@@ -17,6 +17,12 @@
 //! screen while maximized stays maximized, and winit then keeps its client area inside the work
 //! area, leaving a black band where the taskbar was; the step un-maximizes it (#2941).
 //!
+//! An undecorated window that isn't maximized and has winit's drop shadow gets its client area
+//! moved a pixel down, which leaves a thin line along the top of the screen in full screen (#3769).
+//! egui-winit only turns the shadow off for a window that opens in full screen, or when its
+//! decorations are set, so [`WindowFrame::sync_shadows`] sets them again (unchanged) whenever a
+//! window goes in or out of full screen.
+//!
 //! The same fix is in DesignCraft (#2139) and PhotoCraft (#2401). The long-term fix is in winit
 //! (storytold/winit#17); this module goes when the pinned winit has it.
 //!
@@ -25,6 +31,8 @@
 //! class: winit creates every window on its event-loop thread, the one that runs the step, so the
 //! main window and every other window opened later are covered alike, a file dialog or message box
 //! is left alone, and the rest of the desktop's windows are never visited (#2778).
+
+use egui::ViewportIdSet;
 
 /// `WS_BORDER`.
 #[cfg(any(windows, test))]
@@ -79,12 +87,14 @@ pub fn maximized_rect(monitor: [i32; 4], work: [i32; 4], border: [i32; 4]) -> [i
 /// (macOS, Linux, the BSDs), where the app uses the system title bar, and in the browser.
 pub struct WindowFrame {
     step: Option<Box<dyn FnMut()>>,
+    /// The windows that were full screen when [`Self::sync_shadows`] last looked.
+    full_screen: ViewportIdSet,
 }
 
 impl WindowFrame {
     /// The step for an app whose windows draw their own title bar when `custom_titlebar`.
     pub fn new(custom_titlebar: bool) -> Self {
-        Self { step: platform::step(custom_titlebar) }
+        Self { step: platform::step(custom_titlebar), full_screen: ViewportIdSet::default() }
     }
 
     /// Run the step; call it once per frame, before the frame is laid out.
@@ -94,9 +104,29 @@ impl WindowFrame {
         }
     }
 
+    /// Refresh the shadow when a custom-title-bar window enters or leaves full screen.
+    pub fn sync_shadows(&mut self, ctx: &egui::Context, raw: &egui::RawInput) {
+        if self.step.is_none() {
+            return;
+        }
+        self.full_screen.retain(|id| raw.viewports.contains_key(id));
+        for (&id, info) in &raw.viewports {
+            let changed = match info.fullscreen {
+                Some(true) => self.full_screen.insert(id),
+                Some(false) => self.full_screen.remove(&id),
+                None => continue,
+            };
+            if changed {
+                // Every window is undecorated here; egui-winit sets the shadow from the
+                // full-screen state as it applies this.
+                ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Decorations(false));
+            }
+        }
+    }
+
     #[cfg(test)]
     fn with_step(step: Box<dyn FnMut()>) -> Self {
-        Self { step: Some(step) }
+        Self { step: Some(step), full_screen: ViewportIdSet::default() }
     }
 }
 
@@ -288,6 +318,27 @@ mod window_frame_tests {
             frame.run();
         }
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn only_going_in_or_out_of_full_screen_resets_the_shadow() {
+        let ctx = egui::Context::default();
+        let mut frame = WindowFrame::with_step(Box::new(|| {}));
+        let mut input = egui::RawInput::default();
+        let mut refreshes_shadow = |fullscreen| {
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().fullscreen = fullscreen;
+            frame.sync_shadows(&ctx, &input);
+            let mut output = ctx.run_ui(input.clone(), |_| {});
+            output.textures_delta.clear();
+            output.viewport_output[&egui::ViewportId::ROOT].commands.contains(&egui::ViewportCommand::Decorations(false))
+        };
+
+        assert!(!refreshes_shadow(Some(false)));
+        assert!(refreshes_shadow(Some(true)), "entering full screen removes the shadow");
+        assert!(!refreshes_shadow(None));
+        assert!(!refreshes_shadow(Some(true)), "staying full screen needs no frame change");
+        assert!(refreshes_shadow(Some(false)), "leaving full screen restores the shadow");
+        assert!(!refreshes_shadow(Some(false)));
     }
 
     #[test]
