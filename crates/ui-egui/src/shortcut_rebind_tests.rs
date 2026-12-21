@@ -74,19 +74,43 @@ fn select_island_takes_select_all_points_key_in_edit_mode() {
 }
 
 #[test]
-fn select_island_takes_the_cut_key_instead_of_cutting_points() {
+fn select_island_takes_clipboard_keys_instead_of_cutting_or_pasting() {
+    use egui::Event;
     let _keys = crate::shortcuts_tests::user_keys();
-    // The desktop shell sends Cmd/Ctrl+X as a cut event only.
-    let mut u = two_islands("Cmd+X");
+    let x = Event::Key { key: Key::X, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND };
+    // The desktop shell sends these chords as clipboard events only; the browser sends the key
+    // too, which selects, and its clipboard event then does nothing.
+    for (key, events, held) in [
+        ("Cmd+X", vec![Event::Cut], Modifiers::COMMAND),
+        ("Cmd+X", vec![x, Event::Cut], Modifiers::COMMAND),
+        ("Shift+Delete", vec![Event::Cut], Modifiers::SHIFT),
+        ("Cmd+V", vec![Event::Paste("text".into())], Modifiers::COMMAND),
+        ("Cmd+V", vec![Event::PasteImage(Default::default())], Modifiers::COMMAND),
+    ] {
+        let mut u = two_islands(key);
+        u.frame_with(events, held);
+        let v = selected_points(&u);
+        assert!(v.contains(&0) && v.len() == 3, "{key} selects only the point's island: {v:?}");
+        u.app.run("pref.shortcutsReset", json!({}));
+    }
+}
+
+#[test]
+fn the_panel_records_a_chord_the_shell_sends_as_a_clipboard_event() {
+    let _keys = crate::shortcuts_tests::user_keys();
+    let mut u = Ui::new(Session::new());
+    u.app.ui.shortcuts_panel = true;
+    u.app.ui.shortcuts_query = "select island".into();
+    // Cmd/Ctrl+V is asked about, not pasted on the canvas.
+    click_button(&mut u, "Select Island, No shortcut");
+    u.frame_with(vec![egui::Event::Paste("pasted".into())], Modifiers::COMMAND);
+    assert!(u.app.ui.shortcut_rebind.as_ref().is_some_and(|r| r.taken.is_some()), "the recorder took the paste chord");
+    assert!(u.app.session.selection().is_empty(), "nothing was pasted");
+    click_button(&mut u, "Cancel");
+    click_button(&mut u, "Select Island, No shortcut");
     u.frame_with(vec![egui::Event::Cut], Modifiers::COMMAND);
-    let v = selected_points(&u);
-    assert!(v.contains(&0) && v.len() == 3, "only the point's island: {v:?}");
-    // The browser sends the key too: it selects, and its cut event cuts nothing.
-    let mut u = two_islands("Cmd+X");
-    let x = egui::Event::Key { key: Key::X, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND };
-    u.frame_with(vec![x, egui::Event::Cut], Modifiers::COMMAND);
-    let v = selected_points(&u);
-    assert!(v.contains(&0) && v.len() == 3, "only the point's island: {v:?}");
+    click_button(&mut u, "Replace");
+    assert_eq!(key_of("vector.edit.selectIsland"), Some("Cmd+X"));
     u.app.run("pref.shortcutsReset", json!({}));
 }
 

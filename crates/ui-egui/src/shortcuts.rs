@@ -226,7 +226,8 @@ pub(crate) fn handle_input(
     // runs none) and its copy event hasn't claimed yet.
     let mut held = paste.held;
     let mut c_ran = None;
-    let mut x_ran = None;
+    // The last key pressed: the browser sends it before its clipboard event.
+    let mut last_key = None;
     for ev in &events {
         match ev {
             Event::ModifiersChanged(m) => held = *m,
@@ -234,14 +235,22 @@ pub(crate) fn handle_input(
             // A key carries the modifiers held at it, with or without a modifier change event.
             Event::Key { key, pressed, repeat, modifiers, .. } => {
                 held = *modifiers;
+                if *pressed {
+                    last_key = Some(*key);
+                }
                 if *key == Key::C && *pressed && !*repeat && modifiers.command {
                     c_ran = cmd_binding(board, Key::C, *modifiers);
                 }
-                if *key == Key::X && *pressed && !*repeat && modifiers.command {
-                    x_ran = cmd_binding(board, Key::X, *modifiers);
-                }
             }
             _ => {}
+        }
+        // A key given to Select Island that the desktop shell sends as a clipboard event: select,
+        // don't cut or paste (in the browser its key press already ran it).
+        if let Some(k) = island_clipboard_key(board, ev, held) {
+            if last_key != Some(k) {
+                run_binding(app, SELECT_ISLAND);
+            }
+            continue;
         }
         match ev {
             // A copy event can come with Alt or Shift held (Copy properties, Copy as PNG/SVG): the
@@ -251,13 +260,6 @@ pub(crate) fn handle_input(
                 let id = cmd_binding(board, Key::C, held).unwrap_or("edit.copy");
                 if c_ran.take() != Some(id) || id == "edit.copy" {
                     crate::menus::invoke(app, id);
-                }
-            }
-            // Cmd/Ctrl+X given to Select Island arrives as a cut event on the desktop: select, don't
-            // cut (the browser also sends the key, which already ran it).
-            Event::Cut if held.command && cmd_binding(board, Key::X, held) == Some(SELECT_ISLAND) => {
-                if x_ran.take() != Some(SELECT_ISLAND) {
-                    run_binding(app, SELECT_ISLAND);
                 }
             }
             Event::Cut => cut(app, ctx.input(|i| i.modifiers)),
@@ -275,8 +277,28 @@ pub(crate) fn handle_input(
     }
 }
 
-/// The command a user's key runs ahead of vector edit mode's own keys and of Cut.
+/// The command a user's key runs ahead of vector edit mode's own keys and of the clipboard.
 const SELECT_ISLAND: &str = "vector.edit.selectIsland";
+
+/// The key clipboard event `ev` stands for with `held`: the desktop shell sends Cmd/Ctrl+C, X and
+/// V, and on Windows Shift+Delete (cut) and Shift+Insert (paste), as clipboard events, not keys.
+pub(crate) fn clipboard_key(ev: &Event, held: Modifiers) -> Option<Key> {
+    let paste = matches!(ev, Event::Paste(_) | Event::PasteImage(_));
+    match ev {
+        Event::Copy if held.command => Some(Key::C),
+        Event::Cut if held.command => Some(Key::X),
+        Event::Cut if held.shift => Some(Key::Delete),
+        _ if paste && held.command => Some(Key::V),
+        _ if paste && held.shift => Some(Key::Insert),
+        _ => None,
+    }
+}
+
+/// The key of clipboard event `ev` with `held`, when the user gave it to Select Island.
+fn island_clipboard_key(board: bool, ev: &Event, held: Modifiers) -> Option<Key> {
+    clipboard_key(ev, held)
+        .filter(|&k| lookup_where(keymap::Context::Canvas, k, Some(k), held, |b| b.scope.fits(board)).is_some_and(|b| b.id == SELECT_ISLAND))
+}
 
 /// Cut: usually the layers. Windows sends Shift+Delete (remove the points and heal the path)
 /// as a cut command and never as a key, so in vector edit mode the selection is points: they are
@@ -494,6 +516,8 @@ pub struct PasteEvents {
 /// presenter still carry.
 pub fn paste_events(app: &mut FigApp, ctx: &Context) -> PasteEvents {
     let board = in_board(app);
+    // A row recording a new shortcut takes the chord, Cmd/Ctrl+V too.
+    let recording = app.ui.shortcut_rebind.as_ref().is_some_and(|r| r.recording);
     let held = &mut app.ui.held;
     let mut out = PasteEvents { held: *held, ..Default::default() };
     ctx.input(|i| {
@@ -504,7 +528,8 @@ pub fn paste_events(app: &mut FigApp, ctx: &Context) -> PasteEvents {
                 Event::Key { modifiers, .. } => *held = *modifiers,
                 // Without Cmd/Ctrl held it's another paste key (Shift+Insert, a Paste key).
                 Event::Paste(_) if held.command => out.drop_text |= cmd_binding(board, Key::V, *held) != Some("edit.paste"),
-                Event::PasteImage(_) => out.image = true,
+                // Not when its key is Select Island's.
+                Event::PasteImage(_) => out.image |= !recording && island_clipboard_key(board, ev, *held).is_none(),
                 // Keys let go in another window never come back as releases.
                 Event::WindowFocused(false) => *held = Modifiers::NONE,
                 _ => {}

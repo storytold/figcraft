@@ -294,10 +294,13 @@ pub fn keys(app: &mut FigApp, ctx: &Context) {
         rebind.recording = false;
         return;
     }
+    // The desktop shell sends some chords (Cmd/Ctrl+X, say) as clipboard events, not keys; the
+    // modifiers held are the frame's.
+    let held = app.ui.held;
     let pressed = ctx.input(|i| {
         i.events.iter().find_map(|e| match e {
             Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
-            _ => None,
+            _ => crate::shortcuts::clipboard_key(e, held).map(|k| (k, held)),
         })
     });
     let Some((key, m)) = pressed else { return };
@@ -307,7 +310,9 @@ pub fn keys(app: &mut FigApp, ctx: &Context) {
     if key == Key::Tab {
         return;
     }
-    ctx.input_mut(|i| i.events.retain(|e| !matches!(e, Event::Key { .. } | Event::Text(_))));
+    ctx.input_mut(|i| {
+        i.events.retain(|e| !matches!(e, Event::Key { .. } | Event::Text(_) | Event::Copy | Event::Cut | Event::Paste(_) | Event::PasteImage(_)))
+    });
     if key == Key::Escape {
         return;
     }
