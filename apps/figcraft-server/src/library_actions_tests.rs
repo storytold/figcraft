@@ -104,6 +104,28 @@ fn swapping_and_placing_into_an_empty_slot_count_as_insertions() {
     });
 }
 
+#[test]
+fn swapping_and_pasting_into_an_empty_slot_count_as_insertions() {
+    check_slot_insertions(|b, holder, button, _| {
+        let doc = b.doc().unwrap();
+        let slot = doc.node(holder).unwrap().children[0];
+        let copied = doc.nodes().find(|n| matches!(n.kind, NodeKind::Instance { component, .. } if component == button)).unwrap().id;
+        ex(b, "edit.copy", json!({"ids": [copied]}));
+        ex(b, "select.set", json!({"ids": [slot]}));
+        let pasted = ex(b, "edit.paste", json!({}));
+        let pasted = pasted["ids"][0].as_u64().map(NodeId);
+        assert_eq!(pasted.and_then(|p| b.doc().unwrap().node(p)?.parent), Some(slot));
+    });
+}
+
+#[test]
+fn swapping_and_creating_in_an_empty_slot_count_as_insertions() {
+    check_slot_insertions(|b, holder, button, _| {
+        let slot = b.doc().unwrap().node(holder).unwrap().children[0];
+        ex(b, "instance.create", json!({"component": button, "parent": slot, "x": 0, "y": 0}));
+    });
+}
+
 fn check_slot_insertions(fill_slot: impl FnOnce(&mut Session, NodeId, NodeId, &str)) {
     let dir = TempDir::new("library-swap-actions");
     let cfg = config(dir.path());

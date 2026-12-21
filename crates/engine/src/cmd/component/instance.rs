@@ -227,8 +227,7 @@ pub(super) fn slot_insert(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let i = create_instance_at(doc, c, slot, 0.0, 0.0, index)?;
-    // The slot takes it as its own content only once the command ends: count the component itself.
-    crate::library::count_component_inserted(doc, c);
+    crate::library::count_inserted(doc, &[i]);
     s.set_selection(vec![i]);
     Ok(json!({"id": i, "slot": slot}))
 }

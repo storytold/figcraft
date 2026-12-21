@@ -22,7 +22,7 @@ use figcraft_doc::{
 };
 use serde_json::Value;
 
-use crate::components::{holds_content, inside_instance, path_map};
+use crate::components::{holds_content, inside_instance, path_map, slot_scope};
 use crate::params::id_of;
 use crate::{EngineError, Result};
 
@@ -123,10 +123,12 @@ fn no_library_assets(doc: &Document) -> bool {
 
 /// The layers under `roots` (themselves included) that belong to no instance, as
 /// [`inside_instance`] decides: an instance is one, the layers in it aren't, except the content
-/// a slot of it holds, which stands alone. A root inside an instance counts nothing of its own.
+/// a slot of it holds, which stands alone. A root inside an instance counts nothing of its own,
+/// unless it lies in a slot: the slot takes it as its own content once the command ends.
 fn own_layers(doc: &Document, roots: &[NodeId]) -> Vec<NodeId> {
+    let in_slot = |r: NodeId| doc.node(r).and_then(|n| n.parent).is_some_and(|p| slot_scope(doc, p).is_some());
     let mut out = Vec::new();
-    let mut stack: Vec<(NodeId, bool)> = roots.iter().map(|r| (*r, inside_instance(doc, *r))).collect();
+    let mut stack: Vec<(NodeId, bool)> = roots.iter().map(|r| (*r, inside_instance(doc, *r) && !in_slot(*r))).collect();
     while let Some((id, in_instance)) = stack.pop() {
         let Some(n) = doc.node(id) else { continue };
         if !in_instance {
@@ -177,8 +179,8 @@ pub(crate) fn counting_links<T>(s: &mut crate::Session, detach: bool, edit: impl
 /// duplicated) and in what they hold as inserted, and the library styles, variables and variable
 /// modes of the rest, for the libraries' analytics. An instance inside another instance is part
 /// of it and isn't counted on its own, and what an instance uses is counted as the instance alone
-/// (with the modes it sets itself); the content a slot holds stands alone and counts, and copies
-/// made inside an instance count nothing, as in [`own_layers`].
+/// (with the modes it sets itself); the content a slot holds or is given stands alone and
+/// counts, and copies made elsewhere inside an instance count nothing, as in [`own_layers`].
 pub(crate) fn count_inserted(doc: &mut Document, roots: &[NodeId]) {
     if doc.libraries.components.is_empty() && no_library_assets(doc) {
         return;
