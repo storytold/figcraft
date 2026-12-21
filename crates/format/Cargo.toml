@@ -17,6 +17,7 @@ test-support = ["craft-video/h264-encode", "craft-video/av1-encode", "craft-vide
 mp4-encode = ["craft-video/h264-encode", "craft-audio/aac-encode"]
 
 [dependencies]
+figcraft-assets.workspace = true
 figcraft-doc = { workspace = true }
 figcraft-pathops = { workspace = true }
 figcraft-layout = { workspace = true }

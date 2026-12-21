@@ -19,6 +19,10 @@ fn striped(w: u32, h: u32) -> (Vec<u8>, ImageData) {
     });
     let mut png = Vec::new();
     img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    // Cache identity now follows content as well as file scope. Keep each test's encoded
+    // original distinct, without changing its pixels or the decode-once assertions.
+    let label = format!("Fixture\0{}", std::thread::current().name().unwrap_or("synthetic"));
+    let png = crate::png_insert_chunk(png, b"tEXt", label.as_bytes());
     let data = ImageData::new(Arc::new(png.clone()), w, h);
     (png, data)
 }

@@ -31,7 +31,7 @@ const SINGLE_ENTRY_NAME: &str = "v.json";
 pub(crate) struct StoredVersion {
     archive: Arc<Vec<u8>>,
     pub(crate) images: BTreeMap<String, ImageData>,
-    compact_cached: Arc<OnceLock<bool>>,
+    features_cached: Arc<OnceLock<(bool, bool)>>,
 }
 
 impl StoredVersion {
@@ -45,7 +45,7 @@ impl StoredVersion {
             writer.raw_copy_file_rename(entry, SINGLE_ENTRY_NAME).ok()?;
             writer.finish().ok()?;
         }
-        Some(Self { archive: Arc::new(cursor.into_inner()), images, compact_cached: Arc::new(OnceLock::new()) })
+        Some(Self { archive: Arc::new(cursor.into_inner()), images, features_cached: Arc::new(OnceLock::new()) })
     }
 
     /// Compress raw JSON bytes once into a single-entry archive (used when the source archive does
@@ -59,14 +59,22 @@ impl StoredVersion {
             writer.write_all(json).map_err(io_err)?;
             writer.finish().map_err(io_err)?;
         }
-        let compact_cached = Arc::new(OnceLock::new());
-        let _ = compact_cached.set(crate::compact::json_uses_compact(json));
-        Ok(Self { archive: Arc::new(cursor.into_inner()), images, compact_cached })
+        let features_cached = Arc::new(OnceLock::new());
+        let _ = features_cached.set(inspect_json(json));
+        Ok(Self { archive: Arc::new(cursor.into_inner()), images, features_cached })
     }
 
     /// Whether the stored snapshot uses compact-only mirror or vector-table entries.
     pub(crate) fn uses_compact(&self) -> bool {
-        *self.compact_cached.get_or_init(|| self.decompress().ok().is_some_and(|raw| crate::compact::json_uses_compact(&raw)))
+        self.features().0
+    }
+
+    fn features(&self) -> (bool, bool) {
+        *self.features_cached.get_or_init(|| self.decompress().map_or((false, true), |raw| inspect_json(&raw)))
+    }
+
+    fn has_remote_metadata(&self) -> bool {
+        self.features().1
     }
 
     /// Bytes this snapshot holds in RAM: its compressed single-entry archive.
@@ -97,6 +105,11 @@ impl StoredVersion {
         let entry = archive.by_index_raw(0).map_err(io_err)?;
         writer.raw_copy_file_rename(entry, name).map_err(io_err)
     }
+}
+
+fn inspect_json(raw: &[u8]) -> (bool, bool) {
+    let remote = std::str::from_utf8(raw).ok().is_none_or(|text| crate::remote_document::legacy(text).map_or(true, |index| !index.0.is_empty()));
+    (crate::compact::json_uses_compact(raw), remote)
 }
 
 pub(crate) fn deflate_options(large_file: bool) -> SimpleFileOptions {
@@ -219,7 +232,15 @@ pub(crate) fn write_versions<W: Write + Seek>(
         match &v.snapshot {
             Snapshot::Doc(d) => write_json_entry(writer, &name, d, allow_compact)?,
             Snapshot::Stored(stored) => {
-                if !allow_compact
+                if stored.has_remote_metadata() {
+                    // A legacy recovery field may use escaped keys: inspect typed JSON, not a byte substring.
+                    let raw = stored.decompress()?;
+                    let text = std::str::from_utf8(&raw).map_err(io_err)?;
+                    let (mut d, _, _) = crate::parse_json_mode(text, true)?;
+                    d.images = stored.images.clone();
+                    crate::restore_image_dimensions(text, &mut d.images)?;
+                    write_json_entry(writer, &name, &d, allow_compact)?;
+                } else if !allow_compact
                     && stored.uses_compact()
                     && let Ok(raw) = stored.decompress()
                     && let Ok(text) = std::str::from_utf8(&raw)
@@ -258,7 +279,39 @@ pub(crate) fn write_archive<W: Write + Seek>(
     thumbnail_png: Option<&[u8]>,
     versions: &[Version],
     branches: &[Branch],
+    beside: Option<&mut BTreeMap<String, ImageData>>,
+) -> Result<(), FormatError> {
+    write_archive_mode(z, doc, thumbnail_png, versions, branches, beside, false)
+}
+
+pub(crate) fn write_recovery_archive<W: Write + Seek>(
+    z: &mut ZipWriter<W>,
+    doc: &Document,
+    versions: &[Version],
+    branches: &[Branch],
+) -> Result<(), FormatError> {
+    write_archive_mode(z, doc, None, versions, branches, None, true)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn write_recovery_archive_beside<W: Write + Seek>(
+    z: &mut ZipWriter<W>,
+    doc: &Document,
+    versions: &[Version],
+    branches: &[Branch],
+    beside: &mut BTreeMap<String, ImageData>,
+) -> Result<(), FormatError> {
+    write_archive_mode(z, doc, None, versions, branches, Some(beside), true)
+}
+
+fn write_archive_mode<W: Write + Seek>(
+    z: &mut ZipWriter<W>,
+    doc: &Document,
+    thumbnail_png: Option<&[u8]>,
+    versions: &[Version],
+    branches: &[Branch],
     mut beside: Option<&mut BTreeMap<String, ImageData>>,
+    recovery: bool,
 ) -> Result<(), FormatError> {
     let compact = crate::compact::CompactDocument::new(doc);
     let allow_compact = compact.is_compact();
@@ -266,8 +319,24 @@ pub(crate) fn write_archive<W: Write + Seek>(
     let mut written = BTreeSet::new();
     let branch_images = branches.iter().flat_map(|b| [&b.base.images, &b.head.images].into_iter().chain(b.versions.iter().map(Version::images)));
     for (hash, img) in std::iter::once(&doc.images).chain(versions.iter().map(Version::images)).chain(branch_images).flatten() {
+        // A deferred root must not suppress a resident historical copy of the same key.
+        if recovery && img.remote_reference().is_some() {
+            continue;
+        }
         if written.insert(hash.clone()) {
             write_image_or_keep(z, format!("images/{hash}"), hash, img, beside.as_deref_mut())?;
+        }
+    }
+    if recovery {
+        let branch_images = branches.iter().flat_map(|b| [&b.base.images, &b.head.images].into_iter().chain(b.versions.iter().map(Version::images)));
+        let images = std::iter::once(&doc.images).chain(versions.iter().map(Version::images)).chain(branch_images).flatten();
+        let catalog = crate::remote_document::Catalog::collect(images)?;
+        let bytes = serde_json::to_vec(&catalog).map_err(io_err)?;
+        if bytes.len() as u64 > crate::remote_document::MAX_BYTES {
+            return Err(FormatError::Io("recovery image index is too large".into()));
+        }
+        if !catalog.0.is_empty() {
+            write_deflated_bytes(z, crate::remote_document::MEMBER, &bytes)?;
         }
     }
     if let Some(t) = thumbnail_png {

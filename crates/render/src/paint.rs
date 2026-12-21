@@ -206,7 +206,7 @@ pub fn prepare_at(paint: &Paint, w: f64, h: f64, scale: f64, doc: &Document, tim
             // A GIF's later frames each show once per loop: not worth caching padded.
             let padded = match moving {
                 Some(_) => Arc::new(crate::images::pad(&pm)?),
-                None => crate::images::padded(hash, filters, doc.color_profile, &pm, preview)?,
+                None => crate::images::padded(&crate::images::cache_key(hash, data), filters, doc.color_profile, &pm, preview)?,
             };
             let transform = Transform::from_translate(-1.0, -1.0).post_concat(transform);
             Some(Prepared::Pattern { pixmap: padded, mode: SpreadMode::Pad, quality: FilterQuality::Bicubic, opacity: op, transform })
@@ -251,12 +251,13 @@ pub(crate) fn fills_box_opaque(doc: &Document, img: &ImagePaint, w: f64, h: f64)
     // for the full image again decoded it again whenever the cache had let it go, and the full
     // image took room in the cache from the copies the canvas draws.
     let (hash, filters) = doc.rendered_image(img);
-    if let Some((opaque, iw, ih)) = crate::images::known_opaque(hash) {
+    let identity = crate::images::cache_key(hash, doc.images.get(hash));
+    if let Some((opaque, iw, ih)) = crate::images::known_opaque(&identity) {
         return opaque && (img.scale_mode == ImageScaleMode::Tile || covers_box(img, f64::from(iw), f64::from(ih), w, h));
     }
     let Some(pm) = crate::images::get(hash, doc.images.get(hash), filters, doc.color_profile) else { return false };
     (img.scale_mode == ImageScaleMode::Tile || covers_box(img, f64::from(pm.width()), f64::from(pm.height()), w, h))
-        && crate::images::opaque(hash, &pm)
+        && crate::images::opaque(&identity, &pm)
 }
 
 /// Whether an image paint covers its whole `w` × `h` box: Fill always, Crop when its frame does.

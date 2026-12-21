@@ -587,6 +587,22 @@ fn a_raster_export_past_the_side_limit_names_the_limit_and_the_size() {
     }
 }
 
+#[test]
+fn a_contents_only_blur_export_refuses_an_unavailable_backdrop_original() {
+    let (mut d, under, pane) = pane_scene(EffectKind::BackgroundBlur(figcraft_doc::Blur::uniform(12.0)));
+    let mut asset = figcraft_assets::AssetRef::of(b"synthetic unavailable backdrop original");
+    asset.scope = figcraft_assets::file_scope("wss://synthetic-backdrop.invalid/", "one");
+    d.images.insert("backdrop".into(), figcraft_doc::ImageData::remote(asset, 2, 2));
+    d.get_mut(under).unwrap().fills = vec![figcraft_color::Paint::image("backdrop", figcraft_color::ImageScaleMode::Fill)];
+    let setting = figcraft_doc::ExportSetting { contents_only: true, ..Default::default() };
+    assert!(
+        crate::cmd::file::export_file(&d, &[pane], &setting, 1.0).is_err(),
+        "success without the backdrop original would export incorrect pixels"
+    );
+    d.get_mut(pane).unwrap().effects.clear();
+    assert!(crate::cmd::file::export_file(&d, &[pane], &setting, 1.0).is_ok());
+}
+
 /// A frame fill with "show in exports" off stays on the canvas, but every exporter leaves it out:
 /// the export is transparent where it was, while the frame's contents still export. The flag is
 /// set through `node.set` and `fill.set` and survives a save and reopen.

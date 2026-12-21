@@ -31,6 +31,8 @@ mod docprops;
 pub mod frac;
 mod heap;
 mod history;
+#[cfg(test)]
+mod image_undo_tests;
 pub mod merge;
 pub mod message;
 pub mod replica;

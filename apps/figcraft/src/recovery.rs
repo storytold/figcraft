@@ -670,7 +670,7 @@ fn write_atomic(
     images: &Images,
     file: Option<&str>,
 ) -> bool {
-    let Ok(copy) = figcraft_format::save_bytes_images_beside(doc, versions, branches) else { return false };
+    let Ok(copy) = figcraft_format::save_recovery_bytes_images_beside(doc, versions, branches) else { return false };
     // Claimed before they are looked for, so they aren't removed meanwhile.
     images.claim(uid, copy.images.keys().cloned());
     // The images first: a copy never lists an image that isn't on disk yet.
@@ -841,7 +841,7 @@ pub fn recover_all(root: &Path, s: &mut Session) -> Recovered {
             return;
         }
         let params = json!({"path": file.to_string_lossy(), "file": of, "stamp": stamp});
-        if let Ok(r) = s.execute("file.recover", &params) {
+        if let Ok(r) = figcraft_engine::cmd::file::recover_app_owned_params(s, &params) {
             out.copies += 1;
             // Its tab: a new one, or the file's own when it was open already.
             if let Some(uid) = r.get("index").and_then(serde_json::Value::as_u64).and_then(|i| s.docs.get(i as usize)).map(|d| d.uid) {

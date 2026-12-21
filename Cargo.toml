@@ -21,6 +21,7 @@ craft-pdf = { version = "0.1.0", git = "https://github.com/storytold/craft-libs"
 figcraft-geom = { path = "crates/geom" }
 figcraft-color = { path = "crates/color" }
 figcraft-doc = { path = "crates/doc" }
+figcraft-assets = { path = "crates/assets" }
 figcraft-layout = { path = "crates/layout" }
 figcraft-text = { path = "crates/text" }
 figcraft-pathops = { path = "crates/pathops" }

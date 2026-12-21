@@ -1938,6 +1938,8 @@ pub enum ClientMsg {
     Images {
         keys: Vec<String>,
     },
+    /// A negotiated, room-authorized original-image request.
+    FetchAsset(figcraft_assets::AssetRef),
 }
 
 /// Server → client.
@@ -2054,6 +2056,12 @@ pub enum ServerMsg {
     /// protocol ([`ServerReads::words`]), from an open-hosting connection whose hello announced
     /// [`REPEAT`] (older clients get `Hosting` or `HostingGuid`, older servers never send it).
     HostingWith(Box<HostInfo>, Vec<String>),
+    /// A reply to a negotiated original-image request.
+    Asset {
+        asset: figcraft_assets::AssetRef,
+        bytes: Option<figcraft_assets::Blob>,
+        error: Option<String>,
+    },
 }
 
 /// (days since 1970-01-01, seconds-of-day, nanos) → (proleptic Gregorian year, the same wall-clock

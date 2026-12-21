@@ -203,3 +203,145 @@ fn image_dimensions_preserve_stored_orientation_and_reject_corrupt() {
     let bad = image_data(b"not an image".to_vec());
     assert_eq!((bad.width, bad.height), (0, 0));
 }
+
+#[test]
+fn recovery_retains_a_resident_history_original_after_a_deferred_root_with_the_same_key() {
+    let bytes = Arc::new(png());
+    let mut asset = figcraft_assets::AssetRef::of_arc(&bytes);
+    asset.scope = image_hash(b"synthetic recovery history scope");
+    let key = asset.sha256.clone();
+    let mut root = Document::new("Synthetic recovery history");
+    root.images.insert(key.clone(), ImageData::remote(asset, 2, 2));
+    let mut historical = root.clone();
+    historical.images.insert(key.clone(), ImageData::new(bytes.clone(), 2, 2));
+    let version = Version::new("synthetic-history", "Before", "", 1, Arc::new(historical));
+    let archive = save_recovery_bytes_with_history(&root, &[version], &[]).unwrap();
+    assert!(load_bytes(&archive).is_err(), "ordinary opens must never authorize recovery references");
+    let loaded = load_recovery_bytes_with_versions(&archive).unwrap();
+    assert_eq!(loaded.versions[0].document().unwrap().images[&key].bytes().unwrap(), bytes);
+    assert!(loaded.issues.is_empty(), "{:?}", loaded.issues);
+}
+
+#[test]
+fn an_ordinary_save_strips_escaped_legacy_reference_keys_from_stored_history() {
+    let doc = Document::new("Synthetic legacy history metadata");
+    let mut value = to_json(&doc).unwrap();
+    let mut asset = figcraft_assets::AssetRef::of(b"synthetic unused old reference");
+    asset.scope = image_hash(b"synthetic old history scope");
+    value["remoteImageIndex"] = serde_json::json!({"unused": {"width": 1, "height": 1, "asset": asset}});
+    let raw = serde_json::to_string(&value).unwrap().replace("remoteImageIndex", r"\u0072emoteImageIndex");
+    let stored = version_store::StoredVersion::from_json_bytes(raw.as_bytes(), BTreeMap::new()).unwrap();
+    let version =
+        Version { id: "legacy".into(), name: "Before".into(), description: String::new(), time: 1, auto: false, snapshot: Snapshot::Stored(stored) };
+    let bytes = save_bytes_with_versions(&doc, None, &[version]).unwrap();
+    let loaded = load_bytes_with_versions(&bytes).unwrap();
+    assert!(loaded.versions[0].document().is_ok(), "ordinary version opens must not encounter recovery capabilities");
+    let Snapshot::Stored(stored) = &loaded.versions[0].snapshot else { panic!("expected stored history") };
+    let value: serde_json::Value = serde_json::from_slice(&stored.decompress().unwrap()).unwrap();
+    assert!(value.get("remoteImageIndex").is_none());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn split_recovery_keeps_cold_network_originals_out_of_the_local_image_write_queue() {
+    let mut doc = Document::new("Synthetic split recovery");
+    let local = Arc::new(png());
+    let local_key = image_hash(&local);
+    doc.images.insert(local_key.clone(), ImageData::new(local, 2, 2));
+    let mut asset = figcraft_assets::AssetRef::of(b"synthetic cold split recovery original");
+    asset.scope = image_hash(b"synthetic split recovery scope");
+    let cold_key = asset.sha256.clone();
+    doc.images.insert(cold_key.clone(), ImageData::remote(asset, 1, 1));
+    let copy = save_recovery_bytes_images_beside(&doc, &[], &[]).unwrap();
+    assert!(copy.images.contains_key(&local_key));
+    assert!(!copy.images.contains_key(&cold_key), "autosave must not queue a download for every cold original");
+    let recovered = load_recovery_bytes_with_versions(&copy.archive).unwrap();
+    assert!(recovered.doc.images[&cold_key].remote_reference().is_some());
+}
+
+#[test]
+fn review_ordinary_save_strips_scopes_from_main_versions_and_branches() {
+    let mut doc = Document::new("Synthetic portable history");
+    let (key, _, _) = add_image(&mut doc, png()).unwrap();
+    let image = doc.images.get_mut(&key).unwrap();
+    let mut asset = image.reference();
+    asset.scope = figcraft_assets::file_scope("wss://history.example/", "file");
+    let original = image.bytes().unwrap();
+    figcraft_assets::cache::store(&asset, &original).unwrap();
+    *image = figcraft_doc::ImageData::remote(asset.clone(), image.width, image.height);
+    let version = Version::new("snapshot", "V", "", 0, Arc::new(doc.clone()));
+    let branch = Branch {
+        id: "branch".into(),
+        name: "B".into(),
+        time: 0,
+        client: 1,
+        state: BranchState::Active,
+        base: Arc::new(doc.clone()),
+        head: Arc::new(doc.clone()),
+        versions: vec![version.clone()],
+    };
+    let recovery = save_recovery_bytes_with_history(&doc, &[version], &[branch]).unwrap();
+    let loaded = load_recovery_bytes_with_versions(&recovery).unwrap();
+    let saved = save_bytes_with_history(&loaded.doc, None, &loaded.versions, &loaded.branches).unwrap();
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&saved)).unwrap();
+    for i in 0..zip.len() {
+        use std::io::Read;
+        let mut member = zip.by_index(i).unwrap();
+        if member.name().expect("ZIP member name").ends_with(".json") {
+            let mut text = String::new();
+            member.read_to_string(&mut text).unwrap();
+            assert!(!text.contains("remoteImageIndex"), "{}", member.name().expect("ZIP member name"));
+            assert!(!text.contains(&asset.scope), "{}", member.name().expect("ZIP member name"));
+        }
+    }
+    let portable = load_bytes_with_versions(&saved).unwrap();
+    assert!(portable.issues.is_empty(), "{:?}", portable.issues);
+    assert_eq!(portable.doc.images[&key].bytes(), doc.images[&key].bytes());
+    assert!(portable.versions[0].document().unwrap().images[&key].remote_reference().is_none());
+    assert!(portable.branches[0].head.images[&key].remote_reference().is_none());
+    assert!(doc.images[&key].remote_reference().is_some(), "saving must not mutate the source");
+}
+
+#[test]
+fn review_followup_recovery_cannot_introduce_path_like_image_keys() {
+    let asset = figcraft_assets::AssetRef::of(b"synthetic recovery image");
+    for key in ["../escape", "a/b", "", &"x".repeat(129)] {
+        let mut value = to_json(&Document::new("Synthetic recovery names")).unwrap();
+        value["remoteImageIndex"] = json!({key: {"width": 1, "height": 1, "asset": asset}});
+        assert!(load_recovery_bytes_with_versions(&serde_json::to_vec(&value).unwrap()).is_err(), "{key:?}");
+    }
+    let mut value = to_json(&Document::new("Valid recovery name")).unwrap();
+    value["remoteImageIndex"] = json!({"valid-name_1": {"width": 1, "height": 1, "asset": asset}});
+    assert!(load_recovery_bytes_with_versions(&serde_json::to_vec(&value).unwrap()).is_ok());
+}
+
+#[test]
+fn review_final_ordinary_archive_cannot_hide_a_remote_scope_behind_a_history_image() {
+    use std::io::Read;
+    let doc = Document::new("Synthetic scope smuggling");
+    let mut history = doc.clone();
+    let (key, _, _) = add_image(&mut history, png()).unwrap();
+    let version = Version::new("v", "Version", "", 0, Arc::new(history));
+    let archive = save_bytes_with_versions(&doc, None, &[version]).unwrap();
+    assert!(load_bytes_with_versions(&archive).is_ok());
+    let mut input = zip::ZipArchive::new(std::io::Cursor::new(&archive)).unwrap();
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for i in 0..input.len() {
+        let mut entry = input.by_index(i).unwrap();
+        let name = entry.name().expect("ZIP member name").into_owned();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        if name == "document.json" {
+            let mut value: Value = serde_json::from_slice(&data).unwrap();
+            let mut foreign = figcraft_assets::AssetRef::of(b"other file's cached original");
+            foreign.scope = figcraft_assets::file_scope("wss://scope.example/", "other");
+            value["remoteImageIndex"] = json!({key.clone(): {"width": 2, "height": 2, "asset": foreign}});
+            value["imageIndex"] = json!([]); // K exists only in the version and archive members.
+            data = serde_json::to_vec(&value).unwrap();
+        }
+        out.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        out.write_all(&data).unwrap();
+    }
+    let hostile = out.finish().unwrap().into_inner();
+    assert!(load_bytes_with_versions(&hostile).unwrap_err().to_string().contains("trusted recovery"));
+}
