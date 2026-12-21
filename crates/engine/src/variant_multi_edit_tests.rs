@@ -295,16 +295,16 @@ fn select_matching_leaves_out_a_layer_of_another_kind_under_the_same_name() {
 }
 
 #[test]
-fn select_matching_stays_page_wide_and_q_wants_a_layer_inside_a_variant() {
+fn select_matching_pairs_the_label_of_each_variant_and_q_wants_a_layer_inside_a_variant() {
     let mut s = Session::new();
     let [small, large, _] = set(&mut s);
     let loose = idv(&ex(&mut s, "text.create", json!({"text": "x", "x": 0, "y": 400, "props": {"name": "Label"}})));
-    let label_l = layer(&s, large, "Label");
-    // Select matching layers, from inside a variant or not: every layer of the name and type on the page.
-    for from in [label_l, loose] {
-        let sel = select_matching(&mut s, &[from]);
-        assert!(sel.contains(&loose) && sel.contains(&label_l) && sel.contains(&layer(&s, small, "Label")), "{sel:?}");
-    }
+    let (label_s, label_l) = (layer(&s, small, "Label"), layer(&s, large, "Label"));
+    // Select matching layers: the Label of each variant, whatever the variant is called; the loose
+    // Label sits elsewhere and matches only top-level Labels.
+    let sel = select_matching(&mut s, &[label_l]);
+    assert!(sel.contains(&label_s) && sel.contains(&label_l) && !sel.contains(&loose), "{sel:?}");
+    assert_eq!(select_matching(&mut s, &[loose]), [loose]);
     // Q: a variant itself, or a layer outside variants, is no layer inside a variant.
     for from in [small, loose] {
         ex(&mut s, "select.set", json!({"ids": [from]}));
@@ -1278,6 +1278,26 @@ fn typing_reaches_a_counterpart_a_command_reached_while_editing() {
     ex(&mut s, "edit.undo", json!({}));
     let t = text(&s, label_l);
     assert_eq!((t.characters.as_str(), t.paragraph_spacing), ("L", spacing), "one undo step takes both back");
+}
+
+#[test]
+fn resetting_the_last_override_at_the_caret_stays_in_its_variant() {
+    let mut s = Session::new();
+    let (label_s, label_l) = big_deal(&mut s);
+    let title = title_style(&mut s);
+    let body = ex(&mut s, "style.create", json!({"type": "text", "name": "Body", "value": {"fontSize": 16}}));
+    ex(&mut s, "style.apply", json!({"id": label_l, "style": body["id"]}));
+    let counterpart = text_styling(&s, label_l);
+    ex(&mut s, "style.apply", json!({"id": label_s, "style": title}));
+    ex(&mut s, "text.style", json!({"id": label_s, "start": 0, "end": 3, "fontSize": 40}));
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    ex(&mut s, "text.edit.begin", json!({"id": label_s, "caret": 2}));
+    assert!(!text(&s, label_s).runs.is_empty());
+
+    ex(&mut s, "style.apply", json!({"style": title}));
+    assert!(text(&s, label_s).runs.is_empty(), "resetting the override restored the base style");
+    ex(&mut s, "text.edit.end", json!({}));
+    assert_eq!(text_styling(&s, label_l), counterpart);
 }
 
 #[test]

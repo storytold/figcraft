@@ -368,3 +368,50 @@ fn another_windows_frames_leave_a_simulated_clicks_frames() {
     let tails: Vec<_> = app.synthetic_tails.iter().map(|(viewport, _)| *viewport).collect();
     assert!(tails.contains(&other) && tails.contains(&ctx.viewport_id()), "both windows' clicks still count: {tails:?}");
 }
+
+/// What the Agent tab's own agent gets for `method`: its call crosses the bridge and runs through
+/// the window's frames, as a command-line agent's or an API connection's does.
+fn in_app_call(ctx: &egui::Context, app: &mut FigApp, method: &'static str, params: Value) -> Result<Value, String> {
+    let (bridge, remote) = figcraft_agent::bridge::pair("Test Agent", Arc::new(|| {}));
+    app.chat.bridge = Some(bridge);
+    let agent = std::thread::spawn(move || remote.request(method, params));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !agent.is_finished() && std::time::Instant::now() < deadline {
+        logic(ctx, app);
+        app.before_input(ctx);
+        let mut out = ctx.run_ui(RawInput::default(), |ui| app.ui(ui));
+        out.textures_delta.clear();
+        app.chat.pump();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    app.chat.bridge = None;
+    agent.join().expect("the agent thread")
+}
+
+// A window opened normally has no automation roots: the Agent tab's agent still saves only inside
+// the agent folders (#3866).
+#[test]
+fn the_in_app_agent_saves_inside_the_agent_folders_and_nowhere_else() {
+    let inside = folder("in-app-inside");
+    let outside = folder("in-app-outside");
+    let ctx = crate::framework::headless_context();
+    let mut app = FigApp::new(Session::new(), Box::new(NoServices));
+    app.session.prefs.agents.read_root = inside.display().to_string();
+    app.session.prefs.agents.write_root = inside.display().to_string();
+    assert!(app.automation_roots.is_none(), "the app itself has no roots");
+
+    let away = outside.join("away.figcraft");
+    let params = json!({"command": "file.saveAs", "params": {"path": away.display().to_string()}});
+    let refused = in_app_call(&ctx, &mut app, "engine.execute", params).unwrap_err();
+    assert!(refused.contains("automation path rejected"), "a path outside the agent folders is refused: {refused}");
+    assert!(!away.exists(), "nothing written outside the agent folders");
+
+    let here = inside.join("here.figcraft");
+    let params = json!({"command": "file.saveAs", "params": {"path": here.display().to_string()}});
+    let saved = in_app_call(&ctx, &mut app, "engine.execute", params);
+    assert!(saved.is_ok(), "{saved:?}");
+    assert!(here.exists(), "saved inside the agent folders");
+
+    let _ = std::fs::remove_dir_all(&inside);
+    let _ = std::fs::remove_dir_all(&outside);
+}

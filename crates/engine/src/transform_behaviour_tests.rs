@@ -937,7 +937,7 @@ fn smart_guides_snap_to_edges_centres_and_equal_spacing() {
     ex(&mut s, "select.set", json!({"ids": [b]}));
     // (drag to, B's box after, derivation): B is grabbed at its centre (250, 350).
     let rows: [((f64, f64), (f64, f64), &str); 4] = [
-        ((153.0, 350.0), (100.0, 300.0), "silent: an edge within 5 screen px of another layer's edge snaps to it (pinned)"),
+        ((152.0, 350.0), (100.0, 300.0), "silent: an edge 2 screen px from another layer's edge snaps to it (pinned)"),
         ((302.0, 52.0), (252.0, 0.0), "edges and centres snap (its top to the others' tops)"),
         ((248.0, 52.0), (200.0, 0.0), "between two layers, it snaps to equal gaps on both sides"),
         ((852.0, 52.0), (800.0, 0.0), "beyond the last of a row, to the gap the row already has"),
@@ -960,31 +960,46 @@ fn smart_guides_snap_to_edges_centres_and_equal_spacing() {
 #[test]
 fn a_layer_edge_snaps_within_4_5_screen_pixels_at_any_zoom() {
     // Measured in Figma (2026-11-08): a dragged edge snaps at a gap of 4.4 screen px and not at 4.6,
-    // at 100% and at 200% zoom.
-    for (zoom, gap_px, snaps) in [(1.0, 4.4, true), (1.0, 4.8, false), (2.0, 4.4, true), (2.0, 4.8, false)] {
-        let mut s = Session::new();
-        ex(&mut s, "view.snapPixel", json!({"on": false}));
-        rect(&mut s, 0.0, 0.0, 100.0, 100.0, None);
-        let b = rect(&mut s, 300.0, 300.0, 100.0, 100.0, None);
-        ex(&mut s, "select.set", json!({"ids": [b]}));
-        let gap = gap_px / zoom;
-        let to = Point::new(350.0 - (200.0 - gap), 350.0);
-        for (kind, p) in [(PointerKind::Down, Point::new(350.0, 350.0)), (PointerKind::Move, to), (PointerKind::Up, to)] {
-            s.pointer(&PointerEvent::at(kind, p.x, p.y, zoom)).unwrap();
-            if kind == PointerKind::Move {
-                let preview = bounds(&s, b).x0;
-                if snaps {
-                    assert!(preview > 100.0 && preview < 100.0 + gap, "expected partial attraction at {gap_px} px, got {preview}");
-                    assert!(s.tool.overlay.guides.is_empty(), "the edge has not reached its target yet");
-                } else {
-                    assert!(near(preview, 100.0 + gap));
-                }
+    // at 100% and at 200% zoom. #3770: in the outer half of that range it is only pulled part of
+    // the way, and a release where the pointer rests keeps the place the drag showed.
+    for zoom in [1.0, 2.0] {
+        for gap_px in [2.0, 4.4, 4.8] {
+            let mut s = Session::new();
+            ex(&mut s, "view.snapPixel", json!({"on": false}));
+            rect(&mut s, 0.0, 0.0, 100.0, 100.0, None);
+            let b = rect(&mut s, 300.0, 300.0, 100.0, 100.0, None);
+            ex(&mut s, "select.set", json!({"ids": [b]}));
+            let gap = gap_px / zoom;
+            let to = Point::new(350.0 - (200.0 - gap), 350.0);
+            s.pointer(&PointerEvent::at(PointerKind::Down, 350.0, 350.0, zoom)).unwrap();
+            s.pointer(&PointerEvent::at(PointerKind::Move, to.x, to.y, zoom)).unwrap();
+            let shown = bounds(&s, b).x0;
+            let at = format!("zoom {zoom}, gap {gap_px} screen px: left edge at {shown}");
+            if gap_px < 2.25 {
+                assert!(near(shown, 100.0) && !s.tool.overlay.guides.is_empty(), "{at}: aligned");
+            } else if gap_px < 4.5 {
+                assert!(shown > 100.0 && shown < 100.0 + gap, "{at}: pulled part of the way");
+                assert!(s.tool.overlay.guides.is_empty(), "{at}: not aligned yet");
+            } else {
+                assert!(near(shown, 100.0 + gap), "{at}: out of range");
             }
+            s.pointer(&PointerEvent::at(PointerKind::Up, to.x, to.y, zoom)).unwrap();
+            assert!(near(bounds(&s, b).x0, shown), "{at}: the release kept it there, not {}", bounds(&s, b).x0);
         }
-        let want = if snaps { 100.0 } else { 100.0 + gap };
-        let got = bounds(&s, b).x0;
-        assert!(near(got, want), "zoom {zoom}, gap {gap_px} screen px: left edge at {got}, wanted {want}");
     }
+}
+
+#[test]
+fn a_partial_pull_on_the_pixel_grid_moves_by_whole_pixels_and_not_past_its_target() {
+    let mut s = Session::new();
+    rect(&mut s, 0.0, 0.0, 100.0, 100.5, None);
+    let b = rect(&mut s, 300.0, 300.0, 100.0, 100.0, None);
+    ex(&mut s, "select.set", json!({"ids": [b]}));
+    // The bottom edge at 100.5 is a target 3.5 px above b's top edge at 104.
+    s.pointer(&ev(PointerKind::Down, Point::new(350.0, 350.0), NONE)).unwrap();
+    s.pointer(&ev(PointerKind::Move, Point::new(350.0, 154.0), NONE)).unwrap();
+    let y = bounds(&s, b).y0;
+    assert!(y == y.round() && y > 100.5 && y < 104.0, "top edge at {y}");
 }
 
 #[test]
@@ -1036,6 +1051,30 @@ fn only_layers_in_view_are_snapped_to() {
     assert!(s.tool.overlay.guides.iter().any(|g| near(g.x0, 5.0) && near(g.x1, 5.0)));
     s.pointer(&ev(PointerKind::Up, to, NONE)).unwrap();
     assert!(near(bounds(&s, b).center().x, 5.0));
+}
+
+#[test]
+fn a_turned_layer_beyond_a_corner_of_the_view_is_not_snapped_to() {
+    // A diamond centred at (111, 111), its corners 15 px out: its box starts at (96, 96), inside a
+    // view ending at (100, 100), while the diamond itself lies wholly outside it.
+    let side = 15.0 * std::f64::consts::SQRT_2;
+    for (view_right, snaps) in [(100.0, false), (200.0, true)] {
+        let mut s = Session::new();
+        ex(&mut s, "view.set", json!({"zoom": 1, "vw": 1200, "vh": 800, "cx": view_right - 600.0, "cy": -300}));
+        let d = rect(&mut s, 111.0 - side / 2.0, 111.0 - side / 2.0, side, side, None);
+        set(&mut s, &[d], json!({"rotation": 45}));
+        let db = bounds(&s, d);
+        assert!(near(db.x0, 96.0) && near(db.y0, 96.0), "diamond box {db:?}");
+        let b = rect(&mut s, 0.0, -100.0, 50.0, 50.0, None);
+        ex(&mut s, "select.set", json!({"ids": [b]}));
+        // b's right edge dragged to 95, 1 px short of the box's left edge.
+        s.pointer(&ev(PointerKind::Down, Point::new(25.0, -75.0), NONE)).unwrap();
+        s.pointer(&ev(PointerKind::Move, Point::new(70.0, -75.0), NONE)).unwrap();
+        assert_eq!(!s.tool.overlay.guides.is_empty(), snaps, "view right edge {view_right}");
+        s.pointer(&ev(PointerKind::Up, Point::new(70.0, -75.0), NONE)).unwrap();
+        let want = if snaps { 46.0 } else { 45.0 };
+        assert!(near(bounds(&s, b).x0, want), "view right edge {view_right}: left edge at {}", bounds(&s, b).x0);
+    }
 }
 
 #[test]

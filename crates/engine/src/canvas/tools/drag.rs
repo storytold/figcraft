@@ -210,17 +210,8 @@ impl Session {
                     }
                     return Err(e);
                 }
-                self.tool.gesture = Gesture::Move {
-                    start: ev.p(),
-                    ids,
-                    targets,
-                    settling: false,
-                    duplicate: ev.alt,
-                    moved: false,
-                    deselect,
-                    keep,
-                    keep_parent: ev.space,
-                };
+                self.tool.gesture =
+                    Gesture::Move { start: ev.p(), ids, targets, duplicate: ev.alt, moved: false, deselect, keep, keep_parent: ev.space };
                 self.tool.overlay.cursor = if ev.alt { Cursor::Copy } else { Cursor::Default };
             }
             None => {
@@ -320,16 +311,14 @@ impl Session {
                     let doc = self.doc()?;
                     ids.iter().all(|i| doc.node(*i).is_some_and(crate::snap::always_on_pixels))
                 };
-                if boards || self.ds().map(|ds| ds.view.snap_pixel).unwrap_or(true) {
+                let whole = boards || self.ds().map(|ds| ds.view.snap_pixel).unwrap_or(true);
+                if whole {
                     // Keep the box's origin on whole pixels (a rotated parent frame's, inside one);
                     // snapping to layers comes after, so it wins on the axes it snaps.
                     d = targets.round_move(d);
                 }
-                let mut settling = false;
                 if snap_on {
-                    let preview = ev.kind != super::PointerKind::Up;
-                    let (c, g2, partial) = self.visible_targets(targets).move_alignment(d, SNAP_PX / ev.zoom.max(1e-6), preview);
-                    settling = partial;
+                    let (c, g2) = self.visible_targets(targets).move_alignment(d, SNAP_PX / ev.zoom.max(1e-6), Some(whole));
                     d += c;
                     guides = g2;
                 }
@@ -506,10 +495,9 @@ impl Session {
                     Cursor::Default
                 };
                 self.tool.gesture = g.clone();
-                if let Gesture::Move { moved, settling: pending, keep_parent, .. } = &mut self.tool.gesture {
+                if let Gesture::Move { moved, keep_parent, .. } = &mut self.tool.gesture {
                     *moved = true;
                     *keep_parent = ev.space;
-                    *pending = settling && !in_flow;
                 }
                 return Ok(());
             }

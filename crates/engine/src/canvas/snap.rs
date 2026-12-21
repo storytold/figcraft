@@ -71,6 +71,9 @@ pub struct Targets {
     pub space: Affine,
     /// The moving layers' box in snap space when gathered.
     pub moving: Option<Rect>,
+    /// A layer's box among `boxes` with its corners on the page: a turned layer's box reaches past
+    /// its corners, so [`Targets::in_view`] tells by these whether the layer shows.
+    pub outlines: Vec<(Rect, [Point; 4])>,
 }
 
 /// Which of a box's sides along one axis stay put while it is resized: its start, its centre and
@@ -198,6 +201,8 @@ impl Targets {
                 }
                 if let Some(b) = bbox(*c) {
                     t.add_box(b);
+                    let m = doc.world_transform(*c);
+                    t.outlines.push((b, corners(n.local_rect()).map(|p| m * p)));
                 }
             }
         }
@@ -322,13 +327,21 @@ impl Targets {
         let overlaps = |a: Rect, b: Rect| a.x0 <= b.x1 && a.x1 >= b.x0 && a.y0 <= b.y1 && a.y1 >= b.y0;
         // For a rotated frame, overlap must hold on the page axes as well as the frame axes.
         let visible = |b| overlaps(b, v) && (self.space == Affine::IDENTITY || overlaps(transform_rect_bbox(self.space, b), view));
+        // A layer whose outline misses the view takes its lines with it, whatever its box reaches.
+        let mut t = self.clone();
+        for (b, q) in &self.outlines {
+            if !quad_meets(q, view) {
+                t.remove_box(*b);
+            }
+        }
         Targets {
-            xs: self.xs.iter().copied().filter(|&(x, a, b)| visible(Rect::new(x, a, x, b))).collect(),
-            ys: self.ys.iter().copied().filter(|&(y, a, b)| visible(Rect::new(a, y, b, y))).collect(),
-            boxes: self.boxes.iter().copied().filter(|&b| visible(b)).collect(),
-            points: self.points.iter().copied().filter(|&p| visible(Rect::from_points(p, p))).collect(),
+            xs: t.xs.into_iter().filter(|&(x, a, b)| visible(Rect::new(x, a, x, b))).collect(),
+            ys: t.ys.into_iter().filter(|&(y, a, b)| visible(Rect::new(a, y, b, y))).collect(),
+            boxes: t.boxes.into_iter().filter(|&b| visible(b)).collect(),
+            points: t.points.into_iter().filter(|&p| visible(Rect::from_points(p, p))).collect(),
             space: self.space,
             moving: self.moving,
+            outlines: Vec::new(),
         }
     }
 
@@ -345,13 +358,15 @@ impl Targets {
     /// vector) and the guides to draw. Besides lines, the box snaps to equal spacing with the
     /// layers beside it (whichever is nearer on each axis), and equal gaps show labelled.
     pub fn snap_move(&self, d: Vec2, threshold: f64) -> (Vec2, Vec<Guide>) {
-        let (delta, guides, _) = self.move_alignment(d, threshold, false);
-        (delta, guides)
+        self.move_alignment(d, threshold, None)
     }
 
-    /// A preview eases into range. The flag indicates that releasing here would finish the snap.
-    pub(crate) fn move_alignment(&self, d: Vec2, threshold: f64, preview: bool) -> (Vec2, Vec<Guide>, bool) {
-        let Some(b) = self.moving else { return (Vec2::ZERO, Vec::new(), false) };
+    /// [`Self::snap_move`], eased when `ease` is set (`Some(whole)`: whole pixels on): in the outer
+    /// half of the range the box is only pulled part of the way, more the nearer it gets, so it
+    /// eases into alignment instead of jumping, and lets go without a jump either (#3770). With
+    /// whole pixels on, a partial pull moves by whole pixels and never past the target.
+    pub(crate) fn move_alignment(&self, d: Vec2, threshold: f64, ease: Option<bool>) -> (Vec2, Vec<Guide>) {
+        let Some(b) = self.moving else { return (Vec2::ZERO, Vec::new()) };
         let r = b + self.to_space_vec(d);
         let (xs, ys) = rect_spans(r);
         let (mut dx, mut dy, _) = self.snap_spans(&xs, &ys, threshold);
@@ -363,15 +378,26 @@ impl Targets {
             }
         }
         let c = Vec2::new(dx.unwrap_or(0.0), dy.unwrap_or(0.0));
-        // Fade attraction from full strength in the inner half of the range to zero at
-        // its boundary. Each axis follows the pointer independently.
-        let strength = |v: f64| if preview && threshold > 0.0 { (2.0 * (1.0 - v.abs() / threshold)).clamp(0.0, 1.0) } else { 1.0 };
-        let eased = Vec2::new(c.x * strength(c.x), c.y * strength(c.y));
+        // Full strength in the inner half of the range, fading to none at its edge; each axis apart.
+        let ease_axis = |v: f64| match ease {
+            Some(whole) if threshold > 0.0 => {
+                let s = (2.0 * (1.0 - v.abs() / threshold)).clamp(0.0, 1.0);
+                if s >= 1.0 {
+                    v
+                } else if whole {
+                    (v * s).trunc()
+                } else {
+                    v * s
+                }
+            }
+            _ => v,
+        };
+        let eased = Vec2::new(ease_axis(c.x), ease_axis(c.y));
         let at = r + eased;
         let mut guides = self.guides_for(at);
         guides.extend(self.spacing_guides(at, true));
         guides.extend(self.spacing_guides(at, false));
-        (self.to_page_vec(eased), self.to_page(guides), eased != c)
+        (self.to_page_vec(eased), self.to_page(guides))
     }
 
     /// The ways `r` can be spaced equally in its row (`horizontal`) or column, worked out as a row
@@ -569,6 +595,23 @@ impl crate::Session {
     pub(crate) fn visible_targets(&self, t: &Targets) -> Targets {
         self.ds().map(|ds| t.in_view(ds.view.page_rect())).unwrap_or_else(|_| t.clone())
     }
+}
+
+/// Whether parallelogram `q` (corners in order) and `r` share any point: neither the box's axes
+/// nor `q`'s two edge directions separate them.
+fn quad_meets(q: &[Point; 4], r: Rect) -> bool {
+    let corners = corners(r);
+    let apart = |n: Vec2| {
+        let span = |ps: &[Point]| ps.iter().map(|p| n.dot(p.to_vec2())).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(v), b.max(v)));
+        let ((a0, a1), (b0, b1)) = (span(q), span(&corners));
+        a1 < b0 || b1 < a0
+    };
+    ![Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0), q[1] - q[0], q[3] - q[0]].into_iter().map(|e| Vec2::new(-e.y, e.x)).any(apart)
+}
+
+/// `r`'s corners, clockwise from its origin.
+fn corners(r: Rect) -> [Point; 4] {
+    [r.origin(), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)]
 }
 
 /// The parent of the moving layers (the first one's), or the page.

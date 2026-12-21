@@ -60,6 +60,55 @@ fn range_opacity(u: &mut Ui) -> (Pos2, String) {
     (p, n.value().unwrap_or_default().to_string())
 }
 
+#[test]
+fn caret_shows_the_fill_of_its_run_and_an_edit_stays_in_that_run() {
+    let (mut u, t) = edited_text(2, 2);
+    assert_eq!(fill_row_control(&mut u, "Edit colour").1.value(), Some("FF0000"));
+    let other = paint_at(&u, t, 5);
+    type_opacity(&mut u, "50");
+    assert_eq!(paint_at(&u, t, 0).opacity, 0.5);
+    assert_eq!(paint_at(&u, t, 4).opacity, 0.5);
+    assert_eq!(paint_at(&u, t, 5), other);
+    figcraft_engine::textedit::set_caret(&mut u.app.session, 6, false).unwrap();
+    assert_eq!(range_opacity(&mut u).1, "100%");
+}
+
+fn open_caret_picker(u: &mut Ui, t: NodeId) {
+    let (p, _) = fill_row_control(u, "Edit colour");
+    u.button(p, true);
+    u.button(p, false);
+    u.frame(vec![]);
+    assert_eq!(u.app.ui.picker, Some(crate::colorpicker::PickerTarget::TextRange { id: t, start: 0, end: 5 }));
+}
+
+#[test]
+fn caret_picker_recolours_only_the_first_fill_of_its_run() {
+    let (mut u, t) = edited_text(2, 2);
+    let fills = [Paint::solid(figcraft_color::Color::BLACK), paint_at(&u, t, 2)];
+    u.app.session.execute("text.style", &json!({"id": t, "start": 0, "end": 11, "textFills": fills})).unwrap();
+    u.app.session.execute("text.style", &json!({"id": t, "start": 0, "end": 5, "fontSize": 64})).unwrap();
+    open_caret_picker(&mut u, t);
+    let picked = figcraft_color::Color::WHITE;
+    u.app.session.tool.picked = Some(picked);
+    u.frame(vec![]);
+    let doc = u.app.session.doc().unwrap();
+    assert_eq!(crate::colorpicker::range_fills(doc, t, 0).unwrap(), [Paint::solid(picked), fills[1].clone()]);
+    assert_eq!(crate::colorpicker::range_fills(doc, t, 5).unwrap(), fills);
+}
+
+#[test]
+fn empty_caret_picker_adds_a_fill_only_when_a_colour_is_chosen() {
+    let (mut u, t) = edited_text(2, 2);
+    u.app.session.execute("text.style", &json!({"id": t, "start": 0, "end": 5, "textFills": []})).unwrap();
+    let other = paint_at(&u, t, 5);
+    open_caret_picker(&mut u, t);
+    assert!(crate::colorpicker::range_fills(u.app.session.doc().unwrap(), t, 0).unwrap().is_empty());
+    u.app.session.tool.picked = Some(figcraft_color::Color::WHITE);
+    u.frame(vec![]);
+    assert_eq!(paint_at(&u, t, 0), Paint::solid(figcraft_color::Color::WHITE));
+    assert_eq!(paint_at(&u, t, 5), other);
+}
+
 fn key(u: &mut Ui, key: Key, modifiers: Modifiers) {
     let event = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
     u.frame_with(vec![event(true), event(false)], modifiers);
@@ -188,6 +237,16 @@ fn edited_mixed_opacity() -> (Ui, NodeId) {
     figcraft_engine::textedit::begin(&mut u.app.session, t, Some(3), false).unwrap();
     u.app.session.ds_mut().unwrap().text_edit.as_mut().unwrap().caret = 8;
     (u, t)
+}
+
+#[test]
+fn caret_run_opacity_drag_continues_past_the_neighbors_opacity() {
+    let (mut u, t) = edited_mixed_opacity();
+    figcraft_engine::textedit::set_caret(&mut u.app.session, 2, false).unwrap();
+    let seen = scrub_opacity(&mut u, t, 3, 100.0);
+    assert!(seen.contains(&0.6), "{seen:?}");
+    assert_eq!(paint_at(&u, t, 4).opacity, 0.75);
+    assert_eq!(paint_at(&u, t, 5).opacity, 0.6);
 }
 
 #[test]
@@ -411,6 +470,7 @@ fn opacity_is_enabled_only_if_some_selected_characters_have_a_fill() {
     let (mut u, t) = edited_text(6, 11);
     u.app.session.execute("text.style", &json!({"id": t, "start": 6, "end": 11, "textFills": []})).unwrap();
     assert!(fill_row_control(&mut u, "Opacity").1.is_disabled());
+    assert_eq!(fill_row_control(&mut u, "Edit colour").1.value(), Some("None"));
 
     // Include one character that inherits the layer's paint.
     u.app.session.ds_mut().unwrap().text_edit.as_mut().unwrap().anchor = 5;
