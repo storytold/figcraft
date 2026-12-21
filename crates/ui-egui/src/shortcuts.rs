@@ -226,6 +226,7 @@ pub(crate) fn handle_input(
     // runs none) and its copy event hasn't claimed yet.
     let mut held = paste.held;
     let mut c_ran = None;
+    let mut x_ran = None;
     for ev in &events {
         match ev {
             Event::ModifiersChanged(m) => held = *m,
@@ -235,6 +236,9 @@ pub(crate) fn handle_input(
                 held = *modifiers;
                 if *key == Key::C && *pressed && !*repeat && modifiers.command {
                     c_ran = cmd_binding(board, Key::C, *modifiers);
+                }
+                if *key == Key::X && *pressed && !*repeat && modifiers.command {
+                    x_ran = cmd_binding(board, Key::X, *modifiers);
                 }
             }
             _ => {}
@@ -247,6 +251,13 @@ pub(crate) fn handle_input(
                 let id = cmd_binding(board, Key::C, held).unwrap_or("edit.copy");
                 if c_ran.take() != Some(id) || id == "edit.copy" {
                     crate::menus::invoke(app, id);
+                }
+            }
+            // Cmd/Ctrl+X given to Select Island arrives as a cut event on the desktop: select, don't
+            // cut (the browser also sends the key, which already ran it).
+            Event::Cut if held.command && cmd_binding(board, Key::X, held) == Some(SELECT_ISLAND) => {
+                if x_ran.take() != Some(SELECT_ISLAND) {
+                    run_binding(app, SELECT_ISLAND);
                 }
             }
             Event::Cut => cut(app, ctx.input(|i| i.modifiers)),
@@ -263,6 +274,9 @@ pub(crate) fn handle_input(
         }
     }
 }
+
+/// The command a user's key runs ahead of vector edit mode's own keys and of Cut.
+const SELECT_ISLAND: &str = "vector.edit.selectIsland";
 
 /// Cut: usually the layers. Windows sends Shift+Delete (remove the points and heal the path)
 /// as a cut command and never as a key, so in vector edit mode the selection is points: they are
@@ -605,8 +619,9 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
         return true;
     }
     // A key the user gave Select Island wins over edit mode's own keys (Cmd/Ctrl+A selects all points).
-    if let Some(b) = lookup_live(app, keymap::Context::Canvas, key, physical, m)
-        && b.id == "vector.edit.selectIsland"
+    let binding = lookup_live(app, keymap::Context::Canvas, key, physical, m);
+    if let Some(b) = binding
+        && b.id == SELECT_ISLAND
     {
         if !repeat {
             run_binding(app, b.id);
@@ -623,7 +638,7 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
             return true;
         }
     }
-    if let Some(b) = lookup_live(app, keymap::Context::Canvas, key, physical, m) {
+    if let Some(b) = binding {
         // Copy/cut/paste arrive as clipboard events on most platforms.
         if matches!(b.id, "edit.copy" | "edit.cut" | "edit.paste") {
             return true;

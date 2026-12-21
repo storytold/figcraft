@@ -45,19 +45,48 @@ fn select_island_is_searchable_and_can_be_bound() {
     click_button(&mut u, "Reset to default");
 }
 
+/// Point 0 of a vector made of two separate triangles selected in edit mode, Select Island on `key`.
+fn two_islands(key: &str) -> Ui {
+    let mut s = Session::new();
+    let r = s.execute("vector.create", &json!({"path": "M 0 0 L 100 0 L 100 100 Z M 200 0 L 300 0 L 300 100 Z", "x": 0, "y": 0})).unwrap();
+    s.execute("vector.edit.begin", &json!({"id": r["id"]})).unwrap();
+    s.execute("vector.edit.select", &json!({"vertices": [0]})).unwrap();
+    s.execute("pref.shortcut", &json!({"id": "vector.edit.selectIsland", "keys": [key], "replace": true})).unwrap();
+    Ui::new(s)
+}
+
+/// The selected points, after checking all 6 are still there.
+fn selected_points(u: &Ui) -> Vec<usize> {
+    let edit = u.app.session.ds().unwrap().vector_edit.clone().unwrap();
+    let net = figcraft_engine::vectoredit::network(u.app.session.doc().unwrap(), edit.id).unwrap();
+    assert_eq!(net.vertices.len(), 6, "nothing was cut");
+    edit.vertices
+}
+
 #[test]
 fn select_island_takes_select_all_points_key_in_edit_mode() {
     let _keys = crate::shortcuts_tests::user_keys();
-    let mut s = Session::new();
-    let r = s.execute("vector.create", &json!({"path": "M 0 0 L 100 0 L 100 100 Z M 200 0 L 300 0 L 300 100 Z", "x": 0, "y": 0})).unwrap();
-    let id = r["id"].clone();
-    s.execute("vector.edit.begin", &json!({"id": id})).unwrap();
-    s.execute("vector.edit.select", &json!({"vertices": [0]})).unwrap();
-    s.execute("pref.shortcut", &json!({"id": "vector.edit.selectIsland", "keys": ["Cmd+A"], "replace": true})).unwrap();
-    let mut u = Ui::new(s);
+    let mut u = two_islands("Cmd+A");
     press(&mut u, Key::A, Modifiers::COMMAND);
-    let edit = u.app.session.ds().unwrap().vector_edit.clone().unwrap();
-    assert!(edit.vertices.contains(&0) && edit.vertices.len() == 3, "only the point's island: {:?}", edit.vertices);
+    let v = selected_points(&u);
+    assert!(v.contains(&0) && v.len() == 3, "only the point's island: {v:?}");
+    u.app.run("pref.shortcutsReset", json!({}));
+}
+
+#[test]
+fn select_island_takes_the_cut_key_instead_of_cutting_points() {
+    let _keys = crate::shortcuts_tests::user_keys();
+    // The desktop shell sends Cmd/Ctrl+X as a cut event only.
+    let mut u = two_islands("Cmd+X");
+    u.frame_with(vec![egui::Event::Cut], Modifiers::COMMAND);
+    let v = selected_points(&u);
+    assert!(v.contains(&0) && v.len() == 3, "only the point's island: {v:?}");
+    // The browser sends the key too: it selects, and its cut event cuts nothing.
+    let mut u = two_islands("Cmd+X");
+    let x = egui::Event::Key { key: Key::X, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND };
+    u.frame_with(vec![x, egui::Event::Cut], Modifiers::COMMAND);
+    let v = selected_points(&u);
+    assert!(v.contains(&0) && v.len() == 3, "only the point's island: {v:?}");
     u.app.run("pref.shortcutsReset", json!({}));
 }
 
