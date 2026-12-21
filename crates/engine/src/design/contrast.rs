@@ -3,6 +3,7 @@
 
 use figcraft_color::{BlendMode, Color, Hsb, Paint, PaintKind};
 use figcraft_doc::{Document, Node, NodeId, NodeKind};
+use serde::{Deserialize, Serialize};
 
 use super::audit::{backdrop, blend};
 
@@ -18,13 +19,14 @@ pub struct Contrast {
 }
 
 impl Contrast {
-    /// The ratio WCAG asks of this layer at AA, or AAA when `aaa`.
-    pub fn needed(&self, aaa: bool) -> f32 {
-        needed(self.large_text, aaa)
-    }
-
-    pub fn passes(&self, aaa: bool) -> bool {
-        self.ratio >= self.needed(aaa)
+    /// What the layer is judged as when no category is picked by hand: its text by size, else
+    /// graphics.
+    pub fn category(&self) -> Category {
+        match self.large_text {
+            Some(true) => Category::LargeText,
+            Some(false) => Category::NormalText,
+            None => Category::Graphics,
+        }
     }
 }
 
@@ -47,6 +49,32 @@ pub fn needed(large_text: Option<bool>, aaa: bool) -> f32 {
         (None, _) | (Some(true), false) => 3.0,
         (Some(true), true) | (Some(false), false) => 4.5,
         (Some(false), true) => 7.0,
+    }
+}
+
+/// What a contrast is judged as, which sets the ratio it needs: large or normal text, or graphics
+/// (icons, borders and other objects that aren't text).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Category {
+    #[serde(rename = "large")]
+    LargeText,
+    #[serde(rename = "normal")]
+    NormalText,
+    #[serde(rename = "graphics")]
+    Graphics,
+}
+
+impl Category {
+    pub const ALL: [Category; 3] = [Category::LargeText, Category::NormalText, Category::Graphics];
+
+    /// The ratio WCAG asks of this category at AA, or AAA when `aaa`.
+    pub fn needed(self, aaa: bool) -> f32 {
+        let large_text = match self {
+            Category::LargeText => Some(true),
+            Category::NormalText => Some(false),
+            Category::Graphics => None,
+        };
+        needed(large_text, aaa)
     }
 }
 
@@ -97,6 +125,8 @@ fn solid(p: &Paint) -> Option<Color> {
 /// for the fill it edits with it, to draw where they start to pass.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FillProbe {
+    /// The edited fill's colour, its paint opacity as alpha.
+    pub fill: Color,
     /// The visible fills under the edited one, composited over the backdrop.
     under: Color,
     /// The visible fills over it, bottom first, each with its paint opacity as alpha.
@@ -122,7 +152,7 @@ pub fn probe(doc: &Document, id: NodeId, at: Option<usize>, index: Option<usize>
     if !edited.visible {
         return None;
     }
-    solid(edited)?;
+    let fill = solid(edited)?;
     let (mut under, mut over) = (behind, Vec::new());
     if let Some(index) = index {
         for (i, p) in fills.iter().enumerate().filter(|(i, p)| *i != index && p.visible) {
@@ -134,7 +164,7 @@ pub fn probe(doc: &Document, id: NodeId, at: Option<usize>, index: Option<usize>
             }
         }
     }
-    Some(FillProbe { under, over, opacity: n.opacity, behind, large_text: large })
+    Some(FillProbe { fill, under, over, opacity: n.opacity, behind, large_text: large })
 }
 
 impl FillProbe {
@@ -143,6 +173,32 @@ impl FillProbe {
         let color = self.over.iter().fold(blend(fill, self.under), |c, o| blend(*o, c));
         let color = blend(color.with_alpha(self.opacity), self.behind);
         Contrast { ratio: color.contrast(self.behind), color, backdrop: self.behind, large_text: self.large_text }
+    }
+
+    /// The opaque colour to paint the edited fill with, at `alpha`, so the layer's contrast reaches
+    /// `needed`, rounded to 8 bits a channel as hex keeps it: `from` itself when it already does
+    /// once rounded, else the step of hue `from.h` nearest `from` on the saturation by brightness
+    /// square (1% steps each way) that does. `None` when no colour of that hue and alpha does.
+    /// Steps are ranked by where their rounded colour sits on the square, as the picker shows it.
+    pub fn nearest_passing(&self, from: Hsb, alpha: f32, needed: f32) -> Option<Color> {
+        const STEPS: u8 = 100;
+        let passes = |c: Color| self.contrast(c.with_alpha(alpha)).ratio >= needed;
+        let rounded = |c: Hsb| {
+            let [r, g, b, _] = c.to_color().to_rgba8();
+            Color::from_rgba8(r, g, b, 255)
+        };
+        if passes(rounded(from)) {
+            return Some(rounded(from));
+        }
+        let step = |i: u8| f32::from(i) / f32::from(STEPS);
+        let far = |c: Color| {
+            let c = Hsb::from_color(c);
+            (c.s - from.s).powi(2) + (c.b - from.b).powi(2)
+        };
+        (0..=STEPS)
+            .flat_map(|i| (0..=STEPS).map(move |k| rounded(Hsb { h: from.h, s: step(i), b: step(k) })))
+            .filter(|c| passes(*c))
+            .min_by(|a, b| far(*a).total_cmp(&far(*b)))
     }
 
     /// The lines on a saturation (x, 0..=1) by brightness (y, 0..=1) square of `hue` where the

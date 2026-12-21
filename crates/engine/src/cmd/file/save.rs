@@ -3,7 +3,20 @@ use super::load::{ext, file_stem, write};
 use super::open::remember;
 use super::*;
 
-/// Thumbnail PNG of the chosen frame, or the first page's content (file browsers / home screen).
+/// Whether `id` can be the file's cover: a frame, or a section on a board.
+pub fn can_be_cover(doc: &Document, id: NodeId) -> bool {
+    doc.node(id).is_some_and(|n| n.kind.is_frame_like() || (doc.kind == FileKind::Board && matches!(n.kind, NodeKind::Section { .. })))
+}
+
+/// Whether this layer carries a custom cover marker belonging to it.
+pub fn is_chosen_cover(doc: &Document, id: NodeId) -> bool {
+    let Some(n) = doc.node(id) else { return false };
+    let Some(marker) = n.plugin_data.get("figcraft.thumbnail") else { return false };
+    // Copies have a different generation token. Older files marked frames with plain "true".
+    can_be_cover(doc, id) && (u128::from_str_radix(marker, 16) == Ok(n.guid.0) || (marker == "true" && n.kind.is_frame_like()))
+}
+
+/// Thumbnail PNG of the chosen cover ([`can_be_cover`]), or the first page's content (file browsers / home screen).
 pub fn thumbnail(doc: &Document) -> Option<Vec<u8>> {
     let render = |page, b: figcraft_geom::Rect, solo| {
         let scale = (400.0 / b.width().max(b.height()).max(1.0)).min(2.0);
@@ -19,8 +32,7 @@ pub fn thumbnail(doc: &Document) -> Option<Vec<u8>> {
     };
     doc.ids()
         .find_map(|id| {
-            let n = doc.node(id)?;
-            if !n.kind.is_frame_like() || n.plugin_data.get("figcraft.thumbnail").map(String::as_str) != Some("true") {
+            if !is_chosen_cover(doc, id) {
                 return None;
             }
             // Hidden library-store pages are not document pages.
@@ -98,8 +110,8 @@ impl FileSnapshot {
     /// relative to its folder, the faces its text is set in recorded) and its thumbnail.
     fn prepared(&self, path: Option<&str>) -> (Document, Option<Vec<u8>>) {
         let mut doc = (*self.doc).clone();
-        let opening = doc.pages.iter().copied().find(|&p| matches!(doc.get(p).map(|n| &n.kind), Ok(NodeKind::Page { opening: true, .. })));
-        doc.current_page = Some(opening.unwrap_or(self.page));
+        // The same choice a join makes, also when two people chose at once.
+        doc.current_page = Some(crate::cmd::page::opening_choice(&doc).unwrap_or(self.page));
         if let Some(path) = path {
             crate::library::relate_links(&mut doc, path);
         }

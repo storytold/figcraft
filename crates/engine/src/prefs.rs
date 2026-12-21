@@ -22,6 +22,43 @@ fn read_ui_scale<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<
     Ok(Value::deserialize(d)?.as_f64().and_then(clamp_ui_scale).unwrap_or(1.0))
 }
 
+/// The interface's built-in accent: FigCraft's green.
+pub const DEFAULT_ACCENT: &str = "#02DA96";
+
+/// The accent colours Preferences offers, by name (`pref.accentColor` takes the names too). Green
+/// is the built-in one.
+pub const ACCENT_PRESETS: [(&str, &str); 4] = [("green", DEFAULT_ACCENT), ("blue", "#0D99FF"), ("purple", "#9747FF"), ("orange", "#FF7A00")];
+
+/// `color` as the accent the preferences keep: a preset's name (any case), or a hex colour as
+/// `#RGB` or `#RRGGBB` (the `#` optional), written `#RRGGBB` in capitals. The built-in green (by
+/// name or value) and "default" are `""`. Anything else: `None`.
+pub fn parse_accent(color: &str) -> Option<String> {
+    let color = color.trim();
+    if color.eq_ignore_ascii_case("default") {
+        return Some(String::new());
+    }
+    let hex = match ACCENT_PRESETS.iter().find(|(name, _)| name.eq_ignore_ascii_case(color)) {
+        Some((_, hex)) => hex.trim_start_matches('#').to_string(),
+        None => color.strip_prefix('#').unwrap_or(color).to_ascii_uppercase(),
+    };
+    if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let hex = match hex.len() {
+        3 => hex.chars().flat_map(|c| [c, c]).collect(),
+        6 => hex,
+        _ => return None,
+    };
+    let hex = format!("#{hex}");
+    Some(if hex == DEFAULT_ACCENT { String::new() } else { hex })
+}
+
+/// Reads the saved accent; anything that isn't a colour reads as the built-in green, so a settings
+/// file edited by hand never costs the other preferences.
+fn read_accent<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    Ok(Value::deserialize(d)?.as_str().and_then(parse_accent).unwrap_or_default())
+}
+
 /// App-wide preferences that commands read (nudge amounts, behaviours).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -29,6 +66,11 @@ pub struct Prefs {
     pub nudge_small: f64,
     pub nudge_big: f64,
     pub keep_tool: bool,
+    /// Rectangles, ellipses, polygons and stars drawn with their tools take the top solid fill of
+    /// the selected layer instead of the default grey (`pref.shapeColorFromSelection`, off by
+    /// default).
+    pub shape_color_from_selection: bool,
+    pub show_new_masks: bool,
     pub rename_duplicates: bool,
     pub highlight_on_hover: bool,
     pub number_keys_opacity: bool,
@@ -48,6 +90,11 @@ pub struct Prefs {
     pub wheel_steps_fields: bool,
     /// "system" by default; an explicit "light" or "dark" choice stays saved.
     pub theme: String,
+    /// The interface's accent colour (selection, focus, active tools, primary buttons) as
+    /// `#RRGGBB` (`pref.accentColor`); empty: the built-in green ([`DEFAULT_ACCENT`]). Anything
+    /// else in a settings file edited by hand reads as empty.
+    #[serde(skip_serializing_if = "String::is_empty", deserialize_with = "read_accent")]
+    pub accent: String,
     /// The widths of the main window's left and right panels (the interface keeps them within its
     /// limits; other windows have their own while they are open).
     pub panel_widths: (f32, f32),
@@ -85,6 +132,10 @@ pub struct Prefs {
     /// kept as recovery copies and open again, still unsaved, at the next start (off: quitting
     /// asks to save them).
     pub keep_unsaved: bool,
+    /// Someone starting a spotlight in a live session takes your view and page along
+    /// (`pref.followSpotlight`, on by default). Off: your view stays and the spotlight's banner
+    /// offers to follow.
+    pub follow_spotlight: bool,
     /// `figcraft://` invite links open this app (`collab.registerLinks`); `None`: on for installed
     /// builds, off for development builds.
     pub invite_links: Option<bool>,
@@ -153,6 +204,10 @@ pub struct Prefs {
     /// The colour picker's contrast section is open: its level choice shows, and lines on the
     /// colour area part the colours that pass from those that fail.
     pub contrast_open: bool,
+    /// What the colour picker's contrast row judges every layer as, picked by hand. Missing:
+    /// each layer's own (its text by size, else graphics).
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "read_contrast_category")]
+    pub contrast_category: Option<crate::contrast::Category>,
     /// The View menu's toggles turned on or off (rulers, pixel grid, snapping…), by command id:
     /// files opened or made later start with them. Missing: the toggle's default.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -166,6 +221,13 @@ pub struct Prefs {
     /// The saved pens for board ink (`tool.pens`), at most [`crate::board::MAX_PENS`].
     #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::board::read_pens")]
     pub ink_pens: Vec<crate::board::InkPen>,
+    /// The stickers placed last (the Stamp flyout's Recents), newest first, at most
+    /// [`crate::board::MAX_RECENT_STICKERS`].
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::board::read_sticker_recents")]
+    pub sticker_recents: Vec<crate::board::StickerRef>,
+    /// The music this computer plays while a board's timer runs (`board.timerMusic`).
+    #[serde(deserialize_with = "crate::timer_music::read")]
+    pub timer_music: crate::timer_music::TimerMusic,
     /// Recently run actions (the Actions palette's Recents), newest first, at most
     /// [`MAX_RECENT_ACTIONS`]. Entries are `command:<id>`, `plugin:<plugin>/<command>` or
     /// `widget:<plugin>`.
@@ -218,6 +280,11 @@ fn read_connect_agents<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::R
     Ok(Value::deserialize(d)?.as_bool())
 }
 
+/// Reads `contrast_category`; anything but a known category reads as each layer's own.
+fn read_contrast_category<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<crate::contrast::Category>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(d)?).ok())
+}
+
 /// The agent settings every Craft app saves (camelCase: `allowAgentControl`, `controlPort`,
 /// `readRoot`, `writeRoot`, `whenAppClosed`).
 pub use craft_control::agents::{AgentSettings, WhenAppClosed};
@@ -249,6 +316,8 @@ impl Default for Prefs {
             nudge_small: 1.0,
             nudge_big: 10.0,
             keep_tool: false,
+            shape_color_from_selection: false,
+            show_new_masks: false,
             rename_duplicates: false,
             highlight_on_hover: true,
             number_keys_opacity: true,
@@ -258,6 +327,7 @@ impl Default for Prefs {
             invert_zoom: false,
             wheel_steps_fields: false,
             theme: "system".into(),
+            accent: String::new(),
             panel_widths: (240.0, 240.0),
             pages_height: None,
             language: "system".into(),
@@ -269,6 +339,7 @@ impl Default for Prefs {
             auto_save: false,
             start_on_home: false,
             keep_unsaved: false,
+            follow_spotlight: true,
             invite_links: None,
             plugins: Vec::new(),
             plugin_settings: BTreeMap::new(),
@@ -289,10 +360,13 @@ impl Default for Prefs {
             home_order: "desc".into(),
             contrast_aaa: false,
             contrast_open: false,
+            contrast_category: None,
             view: BTreeMap::new(),
             design_review_ignored: BTreeMap::new(),
             board_grid: Default::default(),
             ink_pens: Vec::new(),
+            sticker_recents: Vec::new(),
+            timer_music: Default::default(),
             recent_actions: Vec::new(),
             team_libraries: Vec::new(),
             shortcuts: BTreeMap::new(),
@@ -350,6 +424,10 @@ pub struct Clipboard {
     pub source_doc: u64,
     /// Copied component/set roots, excluding cuts and originals discarded by undo (ids are reused).
     pub copied_components: std::collections::BTreeSet<NodeId>,
+    /// Published identities of mains on the clipboard from the current cut.
+    pub moved_components: Vec<figcraft_doc::MovedComponent>,
+    /// While the cut is undone, only redoing that history step can reactivate its origins.
+    pub(crate) undone_cut: Option<Arc<crate::Footprint>>,
     /// Monotonic generation of the copied layers (contents, images, bounds and source). A UI
     /// clipboard mirror records it, so a later programmatic copy that never touched the system
     /// clipboard is not mistaken for the user's own copy just because the text still matches.

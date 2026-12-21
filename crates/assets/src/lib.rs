@@ -144,11 +144,27 @@ impl<'de> Deserialize<'de> for Blob {
 }
 
 thread_local! { static BLOCKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+thread_local! {
+    static PINNED: std::cell::RefCell<std::collections::BTreeMap<AssetRef, Arc<Vec<u8>>>> = const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+pub(crate) fn pinned(asset: &AssetRef) -> Option<Arc<Vec<u8>>> {
+    PINNED.with_borrow(|images| images.get(asset).cloned())
+}
 /// Explicit export/rasterisation scope. Canvas resolution is nonblocking by default.
 pub struct RequiredImages(bool, std::marker::PhantomData<std::rc::Rc<()>>);
 impl Drop for RequiredImages {
     fn drop(&mut self) {
+        if !self.0 {
+            PINNED.with_borrow_mut(|images| images.clear());
+        }
         BLOCKING.set(self.0);
+    }
+}
+impl RequiredImages {
+    pub fn retain(&self, asset: AssetRef) -> Result<(), String> {
+        let bytes = cache::require(&asset)?;
+        PINNED.with_borrow_mut(|images| images.insert(asset, bytes));
+        Ok(())
     }
 }
 pub fn required_images() -> RequiredImages {
@@ -180,6 +196,21 @@ pub fn require(bytes: &Arc<Vec<u8>>, asset: Option<&AssetRef>) -> Result<Arc<Vec
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    #[test]
+    fn export_holds_verified_bytes_until_the_outer_scope_ends() {
+        let bytes = b"synthetic pinned original";
+        let mut asset = AssetRef::of(bytes);
+        asset.scope = file_scope("wss://pin.invalid", "synthetic");
+        cache::store(&asset, bytes).unwrap();
+        let outer = required_images();
+        let inner = required_images();
+        inner.retain(asset.clone()).unwrap();
+        drop(inner);
+        let held = pinned(&asset).unwrap();
+        assert!(Arc::ptr_eq(&held, &cache::require(&asset).unwrap()));
+        drop(outer);
+        assert!(pinned(&asset).is_none());
+    }
     #[test]
     fn resident_hashes_remain_memoized_past_twenty_thousand_live_buffers() {
         let mut memo = ReferenceMemo::default();

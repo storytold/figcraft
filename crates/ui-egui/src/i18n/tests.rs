@@ -141,7 +141,8 @@ fn dynamic_labels() -> Vec<&'static str> {
     let mut v: Vec<&'static str> = figcraft_engine::ToolId::ALL.iter().map(|t| t.label()).collect();
     v.extend(figcraft_engine::vectoredit::VTool::ALL.iter().map(|t| t.label()));
     // Board shapes, stamps and code languages (the board tools' flyouts and the contextual bar).
-    v.extend(figcraft_doc::BoardShape::ALL.iter().map(|b| b.label()));
+    v.extend(figcraft_doc::BoardShape::every().map(|b| b.label()));
+    v.extend(figcraft_doc::ShapeSet::ALL.iter().map(|s| s.label()));
     v.extend(figcraft_doc::Stamp::ALL.iter().map(|b| b.label()));
     v.extend(figcraft_doc::Sticker::ALL.iter().map(|k| k.label()));
     v.extend(figcraft_doc::TapePattern::ALL.iter().chain([&figcraft_doc::TapePattern::Image]).map(|t| t.label()));
@@ -226,6 +227,13 @@ fn importer_notes() -> BTreeSet<String> {
         }
     }
     keys
+}
+
+/// Why shader code can't be drawn: the templates `figcraft_doc::ShaderError` carries, each given to
+/// `fail(` in the shader language's source. The Design panel shows them translated.
+fn shader_errors() -> BTreeSet<String> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../doc/src/shader_code.rs");
+    literals(&std::fs::read_to_string(path).unwrap(), &["fail("]).into_iter().collect()
 }
 
 /// The `src` directory of the craft-fig sources this build uses, as Cargo resolved them.
@@ -319,7 +327,7 @@ fn english() -> &'static Lang {
 
 #[test]
 fn every_key_in_the_code_is_in_the_english_catalog_and_no_other() {
-    let used: BTreeSet<String> = used_keys().into_iter().chain(dynamic_keys()).chain(importer_notes()).collect();
+    let used: BTreeSet<String> = used_keys().into_iter().chain(dynamic_keys()).chain(importer_notes()).chain(shader_errors()).collect();
     let en: BTreeSet<String> = english().ui().iter().map(|(k, _)| k.to_string()).collect();
     let missing: Vec<_> = used.difference(&en).collect();
     let unused: Vec<_> = en.difference(&used).collect();
@@ -423,6 +431,9 @@ fn a_live_failure_the_ui_knows_is_read_back_for_translation() {
     let reason = TOO_LARGE_TO_JOIN.replace("{mb}", "1024");
     assert!(matches!(crate::live::failure_text(&reason), std::borrow::Cow::Owned(t) if t == reason));
     assert!(matches!(crate::live::failure_text("Couldn't reach the server"), std::borrow::Cow::Borrowed(_)));
+    // Someone's spotlight you don't follow is said with the banner's translated text.
+    let spotlight = format!("Hana{}", figcraft_engine::live::SPOTLIGHTING_SUFFIX);
+    assert!(matches!(crate::live::failure_text(&spotlight), std::borrow::Cow::Owned(t) if t == "Hana is spotlighting"));
 }
 
 #[test]

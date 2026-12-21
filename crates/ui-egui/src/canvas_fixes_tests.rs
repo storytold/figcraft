@@ -90,6 +90,7 @@ fn big_job(doc: &Arc<figcraft_doc::Document>, page: figcraft_doc::NodeId, scale:
         dark_sections: false,
         uid: 0,
         highlighter_generation: None,
+        live: Default::default(),
         zoom_preview: false,
         at: web_time::Instant::now(),
     }

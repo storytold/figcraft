@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use figcraft_color::{Color, Paint, PaintKind};
 use figcraft_doc::ParagraphStyle;
+use figcraft_doc::anim::motion::{Clip, ClipStyle};
 use figcraft_doc::{
     Collection, CollectionId, Document, Effect, EffectKind, Mode, ModeId, Node, NodeId, NodeKind, Style, StyleId, StyleKind, TextData, TextStyle,
     Variable, VariableId, VariableType, VariableValue, Variables, trim_num,
@@ -32,25 +33,31 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "style.create",
             "Create style",
-            "{type: paint|text|effect|grid, name, from? (node id; default first selected), description?, value? (paints/effects/grids/text style JSON)}",
+            "{type: paint|text|effect|grid|animation, name, from? (node id; default first selected), clip? (animation: the layer's clip id; default its first clip), description?, value? (paints/effects/grids/text style JSON; animation: {kind: Position|Scale|Rotation|Size|Opacity, duration_ms, delay_ms, easing})}  an animation style made from a clip links the clip",
             true,
             create
         ),
         spec!(
             "style.apply",
             "Apply style",
-            "{ids?, style (id or name), target? (fill|stroke; paint styles), start?, end? (text styles: these chars; while editing text, the selected chars)}",
+            "{ids?, style (id or name), target? (fill|stroke; paint styles), start?, end? (text styles: these chars; while editing, the selected chars or the caret's style run in mixed text), clip? (animation styles: this clip id; default every clip of the layers)}  a clip taking an animation style takes its kind, duration, delay and easing and follows edits to it",
             true,
             apply
         ),
         spec!(
             "style.detach",
             "Detach style",
-            "{ids?, which: fill|stroke|effect|grid|text, start?, end? (text: these chars; while editing text, the selected chars)}",
+            "{ids?, which: fill|stroke|effect|grid|text|animation, start?, end? (text: these chars; while editing, the selected chars or the caret's style run in mixed text), clip? (animation: this clip id; default every clip of the layers)}",
             true,
             detach
         ),
-        spec!("style.update", "Edit style", "{style, name?, description?, value?, from? (node id: redefine from it)}", true, update),
+        spec!(
+            "style.update",
+            "Edit style",
+            "{style, name?, description?, value?, from? (node id: redefine from it), clip? (animation: the clip of `from`; default its first)}",
+            true,
+            update
+        ),
         spec!(
             "style.bind",
             "Bind variable in style",
@@ -88,10 +95,12 @@ pub fn specs() -> Vec<CommandSpec> {
                         .iter()
                         .any(|r| r.as_deref() == Some(sid.as_str()))
                         || n.kind.text().is_some_and(|t| t.links_text_style(&sid))
-                        || n.linked_regions().any(|(_, r)| r.fill_style.as_deref() == Some(sid.as_str())))
+                        || n.linked_regions().any(|(_, r)| r.fill_style.as_deref() == Some(sid.as_str()))
+                        || n.motion.clip_styles().any(|x| *x == sid))
                 {
                     let n = doc.get_mut(nid)?;
                     n.map_region_links(|x| (x != sid).then(|| x.to_string()), |v| Some(v.to_string()));
+                    n.motion.map_clip_styles(|x| (x != sid).then(|| x.to_string()));
                     for r in [&mut n.styles.fill, &mut n.styles.stroke, &mut n.styles.effect, &mut n.styles.grid, &mut n.styles.text] {
                         if r.as_deref() == Some(sid.as_str()) {
                             *r = None;
@@ -104,7 +113,7 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             ok()
         }),
-        spec!("style.list", "List styles", "{type?}", false, |s, p| {
+        spec!("style.list", "List styles", "{type? (paint|text|effect|grid|animation)}", false, |s, p| {
             let t = string(p, "type");
             Ok(Value::Array(
                 s.doc()?
@@ -167,14 +176,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "variable.create",
             "Create variable",
-            "{collection, name, type: color|number|string|boolean, value (default mode) | values {modeName: value}, description?}  a value may also be {alias: variable} (same type); a colour value may also be {alpha: {variable, opacity 0..1}} (that variable's colour with its alpha replaced by the opacity) or {mix: {from, to, t}} (operands {variable: variable} or {literal: colour}; t is 0..1, 0 gives from and 1 to; blended per channel over the stored values, in the document's colour profile, including alpha; converting the profile keeps a mix's ends exact and moves its colours in between slightly), each alone in its object",
+            "{collection, name, type: color|number|string|boolean|easing, value (default mode) | values {modeName: value}, description?}  an easing value is written as an interaction's easing (linear|easeIn|easeOut|easeInOut|easeInBack|easeOutBack|easeInOutBack|gentle|quick|bouncy|slow|{customBezier {x1, y1, x2, y2}}|{customSpring {mass, stiffness, damping}}; proto.interaction.bind binds one to an interaction); a value may also be {alias: variable} (same type); a colour value may also be {alpha: {variable, opacity 0..1}} (that variable's colour with its alpha replaced by the opacity) or {mix: {from, to, t}} (operands {variable: variable} or {literal: colour}; t is 0..1, 0 gives from and 1 to; blended per channel over the stored values, in the document's colour profile, including alpha; converting the profile keeps a mix's ends exact and moves its colours in between slightly), each alone in its object",
             true,
             var_create
         ),
         spec!(
             "variable.set",
             "Set variable value",
-            "{variable, mode? (name or id; default first), value | {alias: variable} (same type, no loops) | {alpha} | {mix} (colour variables; shapes as in variable.create; no loops)}",
+            "{variable, mode? (name or id; default first), value (an easing variable's as in variable.create) | {alias: variable} (same type, no loops) | {alpha} | {mix} (colour variables; shapes as in variable.create; no loops)}",
             true,
             var_set
         ),
@@ -199,7 +208,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "variable.bind",
             "Bind variable",
-            "{ids?, field (fill|stroke (first paint)|fills/<i>/color|strokes/<i>/color|fills/<i>/stops/<j>/color (gradient stops)|effects/<i>/<offsetX|offsetY|radius|startRadius|spread|color|lightAngle|lightIntensity|refraction|depth|dispersion|splay> (glass: `radius` is its frost; intensity, refraction, dispersion and splay in percent)|layoutGrids/<i>/<size|count|gutter|offset>|componentProperties/<name> (instances: boolean/text properties; variant properties take string variables naming a value)|width|height|opacity (percent)|cornerRadius|gap|paddingHorizontal|characters|visible|fontSize…; list indices bottom first), variable (null unbinds)}",
+            "{ids?, field (fill|stroke (first paint)|fills/<i>/color|strokes/<i>/color|fills/<i>/stops/<j>/color (gradient stops)|effects/<i>/<offsetX|offsetY|radius|startRadius|spread|color|lightAngle|lightIntensity|refraction|depth|dispersion|splay> (glass: `radius` is its frost; intensity, refraction, dispersion and splay in percent)|layoutGrids/<i>/<size|count|gutter|offset>|componentProperties/<name> (instances: boolean/text properties; variant properties take string, number or boolean variables naming a value)|width|height|opacity (percent)|cornerRadius|gap|paddingHorizontal|characters|visible|fontSize…; list indices bottom first), variable (null unbinds)}",
             true,
             bind
         ),
@@ -218,9 +227,9 @@ pub fn specs() -> Vec<CommandSpec> {
 pub(crate) type TextTarget = (NodeId, Option<(usize, usize)>);
 
 /// Text layers a text style command acts on, each with the chars it covers (None = the whole
-/// layer): chars `start..end` when given, else the selected chars of the text being edited (when
-/// it is the target), else every targeted layer.
-pub(crate) fn text_targets(cmd: &str, s: &Session, p: &Value) -> Result<Vec<TextTarget>> {
+/// layer): chars `start..end` when given, else the selection or caret's run in the edited text
+/// (when it is the target), else every targeted layer. Resolve runs against the pre-edit document.
+pub(crate) fn text_targets(cmd: &str, s: &Session, p: &Value, doc: &Document) -> Result<Vec<TextTarget>> {
     let at = |k: &str| num(p, k).filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1e12) as usize);
     let (start, end) = (at("start"), at("end"));
     if start.is_some() || end.is_some() {
@@ -228,7 +237,7 @@ pub(crate) fn text_targets(cmd: &str, s: &Session, p: &Value) -> Result<Vec<Text
         return Ok(req_targets(cmd, s, p)?.into_iter().map(|i| (i, Some(range))).collect());
     }
     let given = targets(s, p);
-    if let Some((id, a, b)) = crate::textedit::selected_range(s)
+    if let Some((id, a, b)) = crate::textedit::styling_range_in(s, doc)
         && a < b
         && given == [id]
     {
@@ -353,7 +362,7 @@ fn detach_style(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "style.detach";
     let which = req_string(cmd, p, "which")?;
     if which == "text" {
-        for (i, range) in text_targets(cmd, s, p)? {
+        for (i, range) in text_targets(cmd, s, p, s.doc()?)? {
             let doc = s.doc_mut()?;
             match range {
                 Some((a, b)) => {
@@ -366,6 +375,13 @@ fn detach_style(s: &mut Session, p: &Value) -> Result<Value> {
         }
         return ok();
     }
+    if which == "animation" {
+        let clip = clip_param(cmd, p)?;
+        for i in req_targets(cmd, s, p)? {
+            link_clips(cmd, s.doc_mut()?, i, clip, None)?;
+        }
+        return ok();
+    }
     for i in req_targets(cmd, s, p)? {
         let n = s.doc_mut()?.get_mut(i)?;
         match which.as_str() {
@@ -373,21 +389,80 @@ fn detach_style(s: &mut Session, p: &Value) -> Result<Value> {
             "stroke" => n.styles.stroke = None,
             "effect" => n.styles.effect = None,
             "grid" => n.styles.grid = None,
-            _ => return Err(bad(cmd, "which: fill|stroke|effect|grid|text")),
+            _ => return Err(bad(cmd, "which: fill|stroke|effect|grid|text|animation")),
         }
     }
     ok()
 }
 
-fn kind_from_node(t: &str, n: &Node) -> Option<StyleKind> {
+fn kind_from_node(t: &str, n: &Node, clip: Option<u32>) -> Option<StyleKind> {
     Some(match t {
         "paint" | "color" | "fill" => StyleKind::Paint { paints: n.fills.clone() },
         "stroke" => StyleKind::Paint { paints: n.strokes.clone() },
         "text" => StyleKind::Text { style: text_style_of(n, None)?, paragraph: Box::new(paragraph_style_of(n, None)?) },
         "effect" => StyleKind::Effect { effects: n.effects.clone() },
         "grid" => StyleKind::Grid { grids: n.grids.clone() },
+        "animation" => StyleKind::Animation { animation: clip_of(n, clip)?.style_values() },
         _ => return None,
     })
+}
+
+/// Layer `n`'s clip `clip`, else its first clip.
+fn clip_of(n: &Node, clip: Option<u32>) -> Option<&Clip> {
+    match clip {
+        Some(c) => n.motion.clip(c),
+        None => n.motion.clips.first(),
+    }
+}
+
+/// The `clip` parameter: a clip id.
+pub(crate) fn clip_param(cmd: &str, p: &Value) -> Result<Option<u32>> {
+    match get(p, "clip") {
+        None => Ok(None),
+        Some(v) => v.as_u64().and_then(|c| u32::try_from(c).ok()).map(Some).ok_or_else(|| bad(cmd, "clip: a clip id")),
+    }
+}
+
+/// An animation style's value from JSON, as a clip holds it (`kind`, `duration_ms`, `delay_ms`,
+/// `easing`).
+fn animation_kind(cmd: &str, v: &Value) -> Result<StyleKind> {
+    let animation: ClipStyle = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    Ok(StyleKind::Animation { animation: animation.sanitized() })
+}
+
+/// Animation style `key` (id or name): its id and what it sets.
+pub(crate) fn animation_style(cmd: &str, doc: &Document, key: &str) -> Result<(StyleId, ClipStyle)> {
+    match doc.style(key) {
+        Some(Style { id, kind: StyleKind::Animation { animation }, .. }) => Ok((id.clone(), *animation)),
+        Some(_) => Err(bad(cmd, format!("`{key}` is not an animation style"))),
+        None => Err(bad(cmd, format!("no style `{key}`"))),
+    }
+}
+
+/// Layer `id`'s clips (`clip` only, else every one) take animation style `link`'s values and link
+/// to it; with `None` they keep their values and unlink. Returns how many clips it touched.
+pub(crate) fn link_clips(cmd: &str, doc: &mut Document, id: NodeId, clip: Option<u32>, link: Option<(&StyleId, &ClipStyle)>) -> Result<usize> {
+    let n = doc.node(id).ok_or(EngineError::NoNode(id))?;
+    if let Some(c) = clip
+        && n.motion.clip(c).is_none()
+    {
+        return Err(bad(cmd, format!("layer {} has no clip {c}", id.0)));
+    }
+    let picked = |c: &Clip| clip.is_none_or(|x| x == c.id);
+    let count = n.motion.clips.iter().filter(|c| picked(c)).count();
+    if count == 0 {
+        return Ok(0);
+    }
+    for c in doc.get_mut(id)?.motion.clips.iter_mut().filter(|c| picked(c)) {
+        match link {
+            Some((sid, values)) => {
+                c.take_style(values);
+                c.style = Some(sid.clone());
+            }
+            None => c.style = None,
+        }
+    }
+    Ok(count)
 }
 
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
@@ -396,7 +471,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let name = style_name(cmd, &req_string(cmd, p, "name")?)?;
     let from = id(p, "from").or_else(|| s.selection().first().copied());
     // A text style made while editing text takes (and links) the selected chars.
-    let range = match (t.as_str(), crate::textedit::selected_range(s)) {
+    let range = match (t.as_str(), crate::textedit::styling_range(s)) {
         ("text", Some((tid, a, b))) if a < b && from.is_none_or(|f| f == tid) && get(p, "value").is_none() => Some((tid, a, b)),
         _ => None,
     };
@@ -408,7 +483,8 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
             "text" => text_kind(cmd, v, v)?,
             "effect" => StyleKind::Effect { effects: serde_json::from_value(v.clone()).map_err(|e| bad(cmd, e.to_string()))? },
             "grid" => StyleKind::Grid { grids: serde_json::from_value(v.clone()).map_err(|e| bad(cmd, e.to_string()))? },
-            _ => return Err(bad(cmd, "type: paint|text|effect|grid")),
+            "animation" => animation_kind(cmd, v)?,
+            _ => return Err(bad(cmd, "type: paint|text|effect|grid|animation")),
         }
     } else if let Some((tid, a, b)) = range {
         let n = doc.node(tid).ok_or_else(|| bad(cmd, "not a text layer"))?;
@@ -418,7 +494,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         }
     } else {
         let n = from.and_then(|f| doc.node(f)).ok_or_else(|| bad(cmd, "pass `value` or select a layer to take it from"))?;
-        kind_from_node(&t, n).ok_or_else(|| bad(cmd, "that layer has no such property"))?
+        kind_from_node(&t, n, clip_param(cmd, p)?).ok_or_else(|| bad(cmd, "that layer has no such property"))?
     };
     let sid = doc.new_style_id();
     let field = match t.as_str() {
@@ -434,8 +510,13 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         None => BTreeMap::new(),
     };
     doc.styles.push(Style { id: sid.clone(), name, description: string(p, "description").unwrap_or_default(), kind: kind.clone(), bound });
-    // The source layer (or the selected chars) becomes linked to the new style.
-    if let (Some((tid, a, b)), StyleKind::Text { style, .. }) = (range, &kind) {
+    // The source layer (or the selected chars, or the clip) becomes linked to the new style.
+    if let StyleKind::Animation { animation } = &kind {
+        if let Some(f) = from.filter(|_| get(p, "value").is_none()) {
+            let clip = doc.node(f).and_then(|n| clip_of(n, clip_param(cmd, p).ok().flatten())).map(|c| c.id);
+            link_clips(cmd, doc, f, clip, Some((&sid, animation)))?;
+        }
+    } else if let (Some((tid, a, b)), StyleKind::Text { style, .. }) = (range, &kind) {
         if let NodeKind::Text(td) = &mut doc.get_mut(tid)?.kind {
             td.link_text_style(a, b, style, &sid);
         }
@@ -513,12 +594,11 @@ fn apply_style(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "style.apply";
     let st = req_string(cmd, p, "style")?;
     let style = s.doc()?.style(&st).cloned().ok_or_else(|| bad(cmd, format!("no style `{st}`")))?;
-    // Text styles go on chars: a range, the selected chars of the edited text, or whole layers.
     if let StyleKind::Text { style: def, paragraph } = &style.kind {
         // A text style is no property of other layers: they're left alone.
         let doc = s.doc()?;
         let targets: Vec<TextTarget> =
-            text_targets(cmd, s, p)?.into_iter().filter(|(i, _)| doc.node(*i).is_some_and(|n| n.kind.text().is_some())).collect();
+            text_targets(cmd, s, p, doc)?.into_iter().filter(|(i, _)| doc.node(*i).is_some_and(|n| n.kind.text().is_some())).collect();
         if targets.is_empty() {
             return Err(bad(cmd, "a text style goes on text layers"));
         }
@@ -544,12 +624,24 @@ fn apply_style(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let ids = req_targets(cmd, s, p)?;
     let doc = s.doc_mut()?;
+    if let StyleKind::Animation { animation } = &style.kind {
+        let clip = clip_param(cmd, p)?;
+        let mut linked = 0;
+        for i in ids {
+            linked += link_clips(cmd, doc, i, clip, Some((&style.id, animation)))?;
+        }
+        if linked == 0 {
+            return Err(bad(cmd, "an animation style goes on a layer's Motion clips: these layers have none"));
+        }
+        return ok();
+    }
     let field = match (&style.kind, string(p, "target").as_deref()) {
         (StyleKind::Paint { .. }, Some("stroke")) => "strokeStyle",
         (StyleKind::Paint { .. }, _) => "fillStyle",
         (StyleKind::Text { .. }, _) => "textStyle",
         (StyleKind::Effect { .. }, _) => "effectStyle",
         (StyleKind::Grid { .. }, _) => "gridStyle",
+        (StyleKind::Animation { .. }, _) => return Err(bad(cmd, "an animation style goes on clips")),
     };
     for i in ids {
         // A fill style is a layer-level fill edit: a text's characters' own fills go first, so
@@ -633,11 +725,18 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
             "paint" => StyleKind::Paint { paints: paints_of(v).ok_or_else(|| bad(cmd, "value: paints"))? },
             "text" => text_kind(cmd, v, v)?,
             "effect" => StyleKind::Effect { effects: serde_json::from_value(v.clone()).map_err(|e| bad(cmd, e.to_string()))? },
+            "animation" => animation_kind(cmd, v)?,
             _ => StyleKind::Grid { grids: serde_json::from_value(v.clone()).map_err(|e| bad(cmd, e.to_string()))? },
         })
     } else if let Some(f) = from {
         let t = doc.styles.get(idx).map(|x| x.kind.type_name()).unwrap_or("paint");
-        doc.node(f).and_then(|n| kind_from_node(t, n))
+        let clip = clip_param(cmd, p)?;
+        let kind = doc.node(f).and_then(|n| kind_from_node(t, n, clip));
+        // An animation style named a clip to take: one that isn't there is an error, not a no-op.
+        if kind.is_none() && t == "animation" {
+            return Err(bad(cmd, format!("layer {} has no clip {}", f.0, clip.map_or_else(|| "to take".into(), |c| c.to_string()))));
+        }
+        kind
     } else {
         None
     };
@@ -660,7 +759,7 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Whether a `field` link (fillStyle, …) to a style of `kind` sets the property bound as `key`.
-fn style_sets(field: &str, kind: &StyleKind, key: &str) -> bool {
+pub(crate) fn style_sets(field: &str, kind: &StyleKind, key: &str) -> bool {
     use super::lists::{BoundList, list_binding};
     let list = match (field, kind) {
         ("fillStyle", _) => BoundList::Fills,
@@ -777,6 +876,10 @@ fn rename_folder(s: &mut Session, p: &Value) -> Result<Value> {
 /// Re-apply style `sid` to every node (and text chars) linked to it. `old` is the style as it
 /// was: text chars keep what they set unlike it (their local changes) and take the rest.
 pub fn propagate_style(doc: &mut Document, sid: &str, old: Option<&Style>) {
+    if let Some(StyleKind::Animation { animation }) = doc.style(sid).map(|s| s.kind.clone()) {
+        follow_animation_style(doc, sid, &animation);
+        return;
+    }
     let text_def = match doc.style(sid).map(|s| &s.kind) {
         Some(StyleKind::Text { style, paragraph }) => Some((style.clone(), paragraph.clone())),
         _ => None,
@@ -810,6 +913,18 @@ pub fn propagate_style(doc: &mut Document, sid: &str, old: Option<&Style>) {
         }
         if regions {
             follow_region_styles(doc, i, Some(sid));
+        }
+    }
+}
+
+/// Clips linked to animation style `sid` take its values (only the layers where one differs, so an
+/// unchanged layer stays shared).
+fn follow_animation_style(doc: &mut Document, sid: &str, animation: &ClipStyle) {
+    let off = |c: &Clip| c.style.as_deref() == Some(sid) && c.style_values() != *animation;
+    let ids: Vec<NodeId> = doc.nodes().filter(|n| n.motion.clips.iter().any(off)).map(|n| n.id).collect();
+    for i in ids {
+        if let Ok(n) = doc.get_mut(i) {
+            n.motion.clips.iter_mut().filter(|c| off(c)).for_each(|c| c.take_style(animation));
         }
     }
 }
@@ -915,6 +1030,7 @@ pub fn sync_list_styles(doc: &mut Document, before: &Document, ids: &[NodeId]) {
     for &id in ids {
         let Some(b) = before.node(id) else { continue };
         unlink_edited_regions(doc, b, id);
+        unlink_edited_clips(doc, b, id);
         let Some(n) = doc.node(id) else { continue };
         if n.styles.is_empty() {
             continue;
@@ -936,6 +1052,24 @@ pub fn sync_list_styles(doc: &mut Document, before: &Document, ids: &[NodeId]) {
                 *r = None;
             }
         }
+    }
+}
+
+/// A clip linked to an animation style whose kind, timing or easing an edit changed (`was`: the
+/// layer before it) away from the style's unlinks, as a layer's lists do ([`sync_list_styles`]).
+fn unlink_edited_clips(doc: &mut Document, was: &Node, id: NodeId) {
+    let Some(n) = doc.node(id) else { return };
+    let off = |c: &Clip| {
+        let Some(Style { kind: StyleKind::Animation { animation }, .. }) = c.style.as_deref().and_then(|s| doc.style(s)) else { return false };
+        let edited = was.motion.clip(c.id).is_none_or(|o| o.style_values() != c.style_values());
+        edited && *animation != c.style_values()
+    };
+    let gone: Vec<u32> = n.motion.clips.iter().filter(|c| off(c)).map(|c| c.id).collect();
+    if gone.is_empty() {
+        return;
+    }
+    if let Ok(n) = doc.get_mut(id) {
+        n.motion.clips.iter_mut().filter(|c| gone.contains(&c.id)).for_each(|c| c.style = None);
     }
 }
 
@@ -1147,6 +1281,8 @@ fn var_value(cmd: &str, vars: &Variables, kind: VariableType, for_id: Option<&Va
         VariableType::Number => VariableValue::Number(f64_of(v).ok_or_else(|| bad(cmd, "invalid value"))?),
         VariableType::String => VariableValue::String(v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())),
         VariableType::Boolean => VariableValue::Boolean(v.as_bool().ok_or_else(|| bad(cmd, "invalid value"))?),
+        // As an interaction's `easing` is written: a preset name or a custom curve.
+        VariableType::Easing => VariableValue::Easing(serde_json::from_value(v.clone()).map_err(|_| bad(cmd, "invalid value: an easing"))?),
     })
 }
 
@@ -1154,7 +1290,7 @@ fn var_value(cmd: &str, vars: &Variables, kind: VariableType, for_id: Option<&Va
 /// then `value` for the modes left, then its type's default). Every value is checked before the
 /// variable exists (alias targets, calculation operands, the 32-variable limit), so a refused one
 /// leaves nothing behind.
-fn var_create(s: &mut Session, p: &Value) -> Result<Value> {
+pub(super) fn var_create(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "variable.create";
     let c = req_string(cmd, p, "collection")?;
     let name = req_string(cmd, p, "name")?;
@@ -1163,7 +1299,8 @@ fn var_create(s: &mut Session, p: &Value) -> Result<Value> {
         "number" | "float" => VariableType::Number,
         "string" => VariableType::String,
         "boolean" | "bool" => VariableType::Boolean,
-        _ => return Err(bad(cmd, "type: color|number|string|boolean")),
+        "easing" => VariableType::Easing,
+        _ => return Err(bad(cmd, "type: color|number|string|boolean|easing")),
     };
     let doc = s.doc_mut()?;
     let coll = doc.variables.collection(&c).cloned().ok_or_else(|| bad(cmd, "no such collection"))?;
@@ -1262,6 +1399,29 @@ pub fn apply_bindings(doc: &mut Document) {
 pub fn apply_bindings_to(doc: &mut Document, only: Option<&std::collections::BTreeSet<NodeId>>) {
     apply_bindings_matching(doc, only, |field| field != "background");
     apply_page_backgrounds(doc, only);
+    apply_interaction_bindings(doc, only);
+}
+
+/// Interactions whose duration, delay or easing is bound to a variable take its value in the modes
+/// of the layer that holds them (a prototype's mode change re-times its animations).
+pub(crate) fn apply_interaction_bindings(doc: &mut Document, only: Option<&std::collections::BTreeSet<NodeId>>) {
+    let has = |n: &Node| n.interactions.iter().any(|it| !it.bound.is_empty());
+    let bound: Vec<NodeId> = match only {
+        Some(ids) => ids.iter().copied().filter(|i| doc.node(*i).is_some_and(has)).collect(),
+        None => doc.nodes().filter(|n| has(n)).map(|n| n.id).collect(),
+    };
+    for id in bound {
+        let modes = doc.modes_for(id);
+        let Some(mut its) = doc.node(id).map(|n| n.interactions.clone()) else { continue };
+        let mut changed = false;
+        for it in &mut its {
+            changed |= it.resolve_bound(&doc.variables, &modes);
+        }
+        // Only a change is written: the layer stays shared with the undo snapshots otherwise.
+        if changed && let Ok(n) = doc.get_mut(id) {
+            n.interactions = its;
+        }
+    }
 }
 
 /// Pages whose background is bound to a colour variable (#2343) show its value in the page's own
@@ -1662,8 +1822,8 @@ fn apply_bindings_matching(doc: &mut Document, only: Option<&std::collections::B
                 VariableValue::Number(x) => json!(x),
                 VariableValue::String(x) => json!(x),
                 VariableValue::Boolean(b) => json!(b),
-                // Resolved values are plain, so these never occur here.
-                VariableValue::Alias(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => continue,
+                // Resolved values are plain, so these never occur here; no layer field takes an easing.
+                VariableValue::Easing(_) | VariableValue::Alias(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => continue,
             };
             sets.insert(field, jv);
         }

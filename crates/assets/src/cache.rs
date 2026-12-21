@@ -332,6 +332,9 @@ pub fn enqueue(asset: &AssetRef) -> Result<(), String> {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn require(asset: &AssetRef) -> Result<Arc<Vec<u8>>, String> {
+    if let Some(bytes) = crate::pinned(asset) {
+        return Ok(bytes);
+    }
     if let Ok(bytes) = load(asset) {
         return Ok(bytes);
     }
@@ -356,6 +359,9 @@ pub fn require(asset: &AssetRef) -> Result<Arc<Vec<u8>>, String> {
 
 #[cfg(target_arch = "wasm32")]
 pub fn require(asset: &AssetRef) -> Result<Arc<Vec<u8>>, String> {
+    if let Some(bytes) = crate::pinned(asset) {
+        return Ok(bytes);
+    }
     load(asset).map_err(|_| "deferred image downloads require the native client; the browser uses the legacy complete document".into())
 }
 

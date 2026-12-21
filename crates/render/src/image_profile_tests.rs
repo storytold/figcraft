@@ -387,6 +387,8 @@ fn profile_names_are_cached_and_cleaned() {
             Ok(false)
         }
     }
+    let other = ImageData::new(Arc::new(png(&img, Some(icc(b"RGB ", "Different", ADOBE_D50, &Trc::Gamma(2.2))))), 4, 1);
+    assert_eq!(images::profile_name("icc-name-test", Some(&other)).as_deref(), Some("Different"));
     // The same content identity with no readable backing must use the cached profile.
     let cached = ImageData::lazy(data.reference().sha256, data.byte_len(), 4, 1, Arc::new(Unreadable));
     assert_eq!(images::profile_name("icc-name-test", Some(&cached)).as_deref(), Some("Oddname"), "cached");

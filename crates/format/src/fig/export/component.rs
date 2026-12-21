@@ -51,9 +51,12 @@ impl<'d> Exporter<'d> {
             }
             // A slot has no scalar default: its content lives in a private frame assigned by each
             // instance. `initialValue` and `varValue` stay empty, as readers of SLOT definitions do.
-            PropDef::Slot { preferred } => {
+            PropDef::Slot { preferred, settings } => {
                 if !preferred.is_empty() {
                     self.warn("preferred components of slot properties were left out");
+                }
+                if !settings.is_default() {
+                    self.warn("slot settings (item limits, preferred only, empty slots shown, items filling) were left out");
                 }
                 (o(Vec::new()), o(Vec::new()))
             }

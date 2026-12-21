@@ -195,10 +195,24 @@ fn paint_field_kept(old: &figcraft_color::Paint, new: &figcraft_color::Paint, fi
 /// fills if some characters are colored differently than others", the developer documentation's
 /// `fills`). Any other layer: its fills.
 pub fn character_fills(n: &Node) -> Option<Vec<figcraft_color::Paint>> {
-    let NodeKind::Text(t) = &n.kind else { return Some(n.fills.clone()) };
-    let mut spans = t.spans().into_iter().map(|(_, _, st)| st.fills.as_ref().unwrap_or(&n.fills));
-    let first = spans.next().unwrap_or(&n.fills).clone();
-    spans.all(|f| *f == first).then_some(first)
+    displayed_fills(n).map(<[_]>::to_vec)
+}
+
+/// The fill lists used by the layer, including character overrides on text spans.
+pub(crate) fn effective_fill_lists(n: &Node) -> impl Iterator<Item = &[figcraft_color::Paint]> {
+    let (single, spans) = match &n.kind {
+        NodeKind::Text(t) if !t.runs.is_empty() => (None, t.spans()),
+        NodeKind::Text(t) => (Some(t.style.fills.as_deref().unwrap_or(&n.fills)), Vec::new()),
+        _ => (Some(n.fills.as_slice()), Vec::new()),
+    };
+    single.into_iter().chain(spans.into_iter().map(|(_, _, st)| st.fills.as_deref().unwrap_or(&n.fills)))
+}
+
+/// The shared list when all spans use the same fills.
+pub(crate) fn displayed_fills(n: &Node) -> Option<&[figcraft_color::Paint]> {
+    let mut spans = effective_fill_lists(n);
+    let first = spans.next()?;
+    spans.all(|f| f == first).then_some(first)
 }
 
 /// Whether any character of a text carries fills of its own (on its base style or a run).
@@ -230,6 +244,10 @@ pub(crate) fn take_character_fills(n: &mut Node) {
         t.style.fills = None;
         for r in &mut t.runs {
             r.style.fills = None;
+            // A mention's chars show the layer's fills too once it is plain text again.
+            if let Some(m) = r.style.mention.as_deref_mut() {
+                m.fills = None;
+            }
         }
         t.normalize();
     }

@@ -42,7 +42,11 @@ impl ReviewView {
 
 /// What the dialog shows, built for one version of the main file and the branch.
 struct Cached {
+    /// The base, branch and main file it was built for (when one changes, it is built again).
     docs: [Arc<Document>; 3],
+    /// The branch and the main file the review was worked out from, which the shots show: a
+    /// branch made outside a live session shows what it adds under the ids merging gives it.
+    shown: Option<(Arc<Document>, Arc<Document>)>,
     review: Result<Review, String>,
     /// The frame the shots show, and the main file's and the branch's renderings of it.
     shots: Option<(NodeId, Option<Shot>, Option<Shot>)>,
@@ -125,19 +129,22 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     let Some((base, head, main)) = branches::documents(&app.session, mi, bi) else { return };
     let fresh = |c: &Cached| [&base, &head, &main].iter().zip(&c.docs).all(|(a, b)| Arc::ptr_eq(a, b));
     if !view.cache.as_ref().is_some_and(fresh) {
-        let review = branches::review_at(&app.session, mi, bi).map_err(|e| e.to_string());
+        let (review, shown) = match branches::review_with_documents(&app.session, mi, bi) {
+            Ok((r, h, m)) => (Ok(r), Some((h, m))),
+            Err(e) => (Err(e.to_string()), None),
+        };
         view.picks.retain(|k, _| review.as_ref().is_ok_and(|r| r.conflicts.iter().any(|c| c.key == *k)));
-        view.cache = Some(Cached { docs: [base, head.clone(), main.clone()], review, shots: None });
+        view.cache = Some(Cached { docs: [base, head, main], shown, review, shots: None });
     }
     let Some(cache) = view.cache.as_mut() else { return };
     // The frame to show: the chosen layer's, else the first conflict's or change's.
-    if let Ok(r) = &cache.review {
+    if let (Ok(r), Some((head, main))) = (&cache.review, &cache.shown) {
         let first = r.conflicts.iter().filter_map(|c| c.id).chain(r.branch.layers.iter().chain(&r.main.layers).map(|c| c.id)).next();
         let target = view.selected.or(first);
-        let frame = target.and_then(|id| frame_of(&main, id).or_else(|| frame_of(&head, id)));
+        let frame = target.and_then(|id| frame_of(main, id).or_else(|| frame_of(head, id)));
         if cache.shots.as_ref().map(|s| s.0) != frame {
             let conflicts: Vec<NodeId> = r.conflicts.iter().filter_map(|c| c.id).collect();
-            cache.shots = frame.map(|f| (f, shot(ctx, &main, f, &r.main, &conflicts), shot(ctx, &head, f, &r.branch, &conflicts)));
+            cache.shots = frame.map(|f| (f, shot(ctx, main, f, &r.main, &conflicts), shot(ctx, head, f, &r.branch, &conflicts)));
         }
     }
     let t = Tokens::get(ctx);

@@ -138,7 +138,7 @@ fn an_old_client_still_gets_base64_entries_not_new_image_variants() {
     let hello = message::ClientMsg::Hello(old);
     ws.send(tungstenite::Message::Binary(message::encode(&hello).unwrap().into())).unwrap();
     let tungstenite::Message::Binary(bytes) = ws.read().unwrap() else { panic!("no welcome") };
-    let welcome: ServerMsg = message::decode(&bytes, 1 << 20).unwrap();
+    let welcome: ServerMsg = message::decode_server(&bytes, 1 << 20).unwrap();
     let ServerMsg::Welcome { catch_up: CatchUp::Snapshot(changes), .. } = &welcome else { panic!("no snapshot") };
     assert!(!changes.iter().any(|change| matches!(change, figcraft_collab::Change::Image(_))));
     assert_eq!(Client::join(welcome).unwrap().document().images, source.images);
@@ -311,7 +311,7 @@ fn resource_negotiation_uses_one_complete_message_above_a_mebibyte_without_chunk
     let tungstenite::Message::Binary(bytes) = ws.read().unwrap() else { panic!("no binary welcome") };
     assert!(bytes.len() > 1 << 20);
     assert_eq!(bytes[0], 1);
-    let welcome: ServerMsg = message::decode(&bytes, 4 << 20).unwrap();
+    let welcome: ServerMsg = message::decode_server(&bytes, 4 << 20).unwrap();
     let doc = Client::join(welcome).unwrap().document().clone();
     assert_eq!(doc.name, source.name);
     assert!(doc.images.values().all(|i| i.as_in_memory().is_none() && i.remote_reference().is_some()));

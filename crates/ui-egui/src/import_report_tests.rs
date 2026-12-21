@@ -273,3 +273,24 @@ fn a_partial_import_survives_cancelling_or_failing_the_higher_limits_retry() {
     assert!(u.app.ui.last_error.is_some());
     assert_partial_exists(&u.app);
 }
+
+#[test]
+fn an_export_that_left_something_out_lists_it_in_an_export_report() {
+    let note = "text style links of layers whose font, size, line height or letter spacing differ from their style were left out (the layers keep their values)";
+    let mut u = crate::layers_drag_tests::Ui::new(Session::new());
+    crate::dialogs::fig_exported(&mut u.app, &json!({"format": "fig", "path": "dir/Site.fig", "warnings": []}));
+    assert!(u.app.ui.import_report.is_none(), "an export that left nothing out has nothing to report");
+    crate::dialogs::fig_exported(&mut u.app, &json!({"format": "fig", "path": "dir/Site.fig", "warnings": [note, "plugin data was left out"]}));
+    let report = u.app.ui.import_report.as_ref().expect("the export's notes stay listed after the toast");
+    assert!(report.exported);
+    assert_eq!(report.notes.len(), 2);
+    assert_eq!(u.app.inspect()["importReport"]["exported"], true);
+    let texts = shown_texts({
+        u.frame(vec![]);
+        u.frame_output(vec![]).shapes
+    });
+    assert!(texts.iter().any(|t| t == "Export report"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Site.fig"), "{texts:?}");
+    assert!(texts.iter().any(|t| t.starts_with("Text style links of layers whose font, size")), "{texts:?}");
+    assert!(!texts.iter().any(|t| t == "Import report" || t == "Opened as a new document"), "{texts:?}");
+}

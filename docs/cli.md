@@ -81,6 +81,32 @@ Every subcommand takes `--no-system-fonts` (or set `FIGCRAFT_NO_SYSTEM_FONTS=1`,
 app honours too) to use only the built-in fonts, for renders that come out the same on every
 machine, e.g. in CI.
 
+Text set in a family that isn't installed draws in a stand-in: a close installed family for
+well-known UI and code families (SF Pro in Inter, Menlo in a monospaced font), else the default
+face. `FIGCRAFT_FONT_STAND_INS` names stand-ins of your own, checked before the built-in ones. It
+is read once, when fonts are first indexed, by the CLI, the MCP server and the desktop app alike:
+
+```sh
+FIGCRAFT_FONT_STAND_INS="SF Pro=Pretendard,Inter;Menlo=JetBrains Mono" figcraft-cli render design.fig -o out.png
+```
+
+Each `;`-separated entry is a missing family, `=`, then the installed families to draw it with, best
+first, separated by `,`. Names are matched however they are spelt (case, spaces and hyphens). The
+text draws in the first of them that is installed; when none is, the built-in stand-in and then
+the default face apply. Only what draws changes: the family is still reported as missing (`info`
+prints its `missing font` line, naming the stand-in) and the layers keep its name. Entries that
+aren't `Family=A,B`, name an empty or overlong family, or name the family for itself are ignored;
+`text.standIns` lists why under `notes`, and also notes an entry none of whose families is
+installed (it is kept, so a family installed later draws). In a script, `text.standIn`, `text.standIns` and
+`text.clearStandIn` set, list and clear them for the rest of the run
+([mcp.md](mcp.md) describes them, beside `text.missingFonts`).
+
+A character the text's own face lacks, in an installed family too, draws from the first fallback
+font that has it (Latin, CJK and other script faces, then symbol fonts). The last is SF Pro, or the
+macOS system font it names: Apple's symbols are private-use characters (U+100000 on) that a face
+such as SF Compact may lack. They draw only where such a face is available to the process; with
+`--no-system-fonts`, or on a system without it, they stay missing glyphs.
+
 On Linux and other Unix systems except macOS, user fonts are read from
 `$XDG_DATA_HOME/fonts`, or `$HOME/.local/share/fonts` when `XDG_DATA_HOME` is unset,
 empty or relative. The legacy `$HOME/.fonts` directory is also scanned.
@@ -144,7 +170,7 @@ $ figcraft-cli diff design.fig roundtrip.fig
 show what was dropped or added, not what changed inside a layer: equal counts don't prove the files
 are identical.
 
-### `export <file> -o <out> [--format png|jpg|svg|webp|pdf|xml|fig|jam|penpot] [--scale N] [--page NAME] [--node ID|NAME] [--bleed LENGTH] [--crop-marks] [--bleed-marks] [--cmyk] [--output-intent] [--vd-compat bestEffort|exact|ignore] [--strict] [--layout flat|flutter|ios|android]`
+### `export <file> -o <out> [--format png|jpg|svg|webp|pdf|xml|fig|jam|penpot|mp4|webm] [--scale N] [--page NAME] [--node ID|NAME] [--bleed LENGTH] [--crop-marks] [--bleed-marks] [--cmyk] [--output-intent] [--vd-compat bestEffort|exact|ignore] [--strict] [--layout flat|flutter|ios|android]`
 
 - `<out>` is a directory: one file per top-level frame of the selected page, named
   after the frame (`Home.png`, `Settings.png`…); with no frames, one file per top-level layer.
@@ -170,9 +196,21 @@ are identical.
   and shapes with text (all 30 kinds, their colours, line, text and size) as FigJam's own objects,
   its connectors as FigJam connectors (each end attached to the layer it joins by its side, or a
   free point; straight, elbow or curved, with a path reshaped by hand; caps, dashes, weight, colour,
-  and the label as the connector's text), and every other layer as `--format fig` writes it. Ink
-  strokes, tables, code blocks, stamps, stickers, mind maps, washi tape and link cards are written
-  as their plain layers, with a `note:`
+  and the label as the connector's text), its mind maps as their nodes (each a frame holding its
+  text, every node but the first naming its parent and its place among its siblings, so the map
+  opens again with every node and branch, and the font, emphasis, colour and links on a node's
+  text; a map of one node, the side each branch grows on, an org chart and a fold, with what
+  it hides and what under it was hidden by hand, are kept, and a branch with a label, or one
+  hidden by hand, is written as its connector and opens as the branch, with its label, shown or
+  hidden as it was; the other branches' own look and the nodes' text sizes, line heights, letter
+  spacing and variable font axis values are not kept, with a `note:` line; a map with a node holding a picture, drawing a box, turned, in another frame or
+  section than its first node, or more than a million units from its page's or frame's origin is
+  written as frames joined by connectors, unfolded (a layer hidden by hand stays hidden), with a
+  `note:` line naming the node; a second branch reaching a node, or a branch with an end moved off the map's nodes
+  (onto a shape, or a free point), is written as a connector, and
+  nodes in a loop of branches as frames joined by connectors, each with a `note:` line), and
+  every other layer as `--format fig` writes it. Ink strokes, tables, code blocks, stamps,
+  stickers, washi tape and link cards are written as their plain layers, with a `note:`
   line each naming the object, so `--strict` refuses them. A sticky or shape holding other layers
   of its own (an image or shape put inside it) keeps them as a plain frame, with a `note:` line too. A design file is refused (export it as `.fig`). Checked by
   opening the file again in FigCraft; not yet checked in FigJam.
@@ -189,7 +227,21 @@ are identical.
   Layers opened from a `.penpot` keep their Penpot ids, and unchanged text, layouts, interactions
   and tokens are written back from the original. What Penpot cannot represent is printed as
   `note:` lines.
-- `--strict` (with `fig`, `jam`, `penpot` or `xml`, the formats that report what they can't hold) turns
+- `--format mp4` (or an `<out>` ending in `.mp4`) writes the page's Motion timeline as an H.264
+  video, e.g. `figcraft-cli export promo.figcraft --page Intro -o intro.mp4 --scale 2`: one frame
+  per frame of the timeline at its frame rate, for its duration, drawn as a PNG export draws the
+  page's top-level layers (or `--node`) over an area that holds every frame, on white. `--node`
+  plays its own page's timeline (with `--page`, it must be on that page). A page with
+  nothing animated, more than 3600 frames, more than 2 billion pixels in all or a side past 8192
+  pixels is refused with the reason. It is `motion.export {format: "mp4"}` (see `docs/mcp.md`).
+- `--format webm` (or an `<out>` ending in `.webm`) writes the same frames as a VP9 video in a
+  WebM file, refused for the same reasons. It is `motion.export {format: "webm"}`.
+- Both video formats carry the page's audio tracks, mixed as the timeline preview plays them
+  (each track's trimmed part from its start, at its volume, cut at the end of the timeline): AAC
+  in an MP4, Opus in a WebM. A track whose sound file can't be read is left out (or stops where
+  it can't be read further or the file ends before its trim does, or is silent when its trim starts past the file's end) with a `note:`
+  line naming it; with `--strict`, nothing is written instead.
+- `--strict` (with `fig`, `jam`, `penpot`, `xml`, `mp4` or `webm`, the formats that report what they can't hold) turns
   those notes into a failure: when the export would leave out or change anything, nothing is
   written or replaced, and the command exits 1 with the reasons on one `error:` line. A folder of
   drawables is written only when none of its files leaves anything out. With another format, or
@@ -342,6 +394,14 @@ figcraft-cli run start.json --out dashboard.figcraft
 figcraft-cli export dashboard.figcraft -o dashboard.png
 ```
 
+A step can export too. This writes the first page's Motion timeline as JSON for developers (the
+format is under Motion as JSON in [MCP server](mcp.md)):
+
+```sh
+echo '[{"command": "motion.export", "params": {"format": "json", "path": "motion.json"}}]' > export-motion.json
+figcraft-cli run export-motion.json --in app.figcraft
+```
+
 ### Confining a run: `--automation-read-root DIR` / `--automation-write-root DIR`
 
 `info`, `diff`, `export`, `convert`, `render` and `run` take these two flags, with the same meaning they
@@ -372,7 +432,7 @@ machines.
 ### `mcp [--headless | --attach PORT | --when-closed launch|headless|error] [--automation-read-root DIR]… [--automation-write-root DIR]… [--automation-allow-server URL]…`
 
 Serve MCP on stdio, in one of two setups ([mcp.md › Set up](mcp.md#set-up)). In the open window:
-turn on agents for FigCraft (Preferences › AI agents… › Let AI agents use this window; with the
+turn on agents for FigCraft (Preferences › Integrations › AI agents… › Let AI agents use this window; with the
 Craft suite's `AI-MCP` flag, the ArtCraft Launcher's *Settings › AI agents* switch instead) and
 register `figcraft-cli mcp --automation-read-root DIR --automation-write-root DIR`, with roots that
 hold FigCraft's agent folders (a call reaches the window only while they do), which finds the window
@@ -400,7 +460,7 @@ The one-shot `run` has no network link.
 
 The desktop app's own command line is `figcraft [--control PORT] [--fresh] [files…]
 [figcraft://join?…]`: files and an invite link open in front of the windows and tabs from last
-time, which open again by themselves (unless Preferences ▸ Start on the Home screen); `--fresh`
+time, which open again by themselves (unless Preferences ▸ General ▸ Start on the Home screen); `--fresh`
 starts without them once (`session.restore` still brings them back in that run). Holding Shift
 while the app starts does the same as `--fresh`: the Home screen opens, with Restore last session
 on offer. The key is read on Windows, macOS and X11; on Wayland the app can't tell whether it is

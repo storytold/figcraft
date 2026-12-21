@@ -16,8 +16,9 @@ fn preference_actions_open_preferences_without_changing_values() {
     let mut ui = Ui::new(Session::new());
     ui.app.session.prefs.language = "en".into();
     ui.app.session.prefs.publish_server = "wss://example.test/".into();
+    ui.app.session.prefs.accent = "#0D99FF".into();
     let before = ui.app.session.prefs.clone();
-    for id in ["pref.language", "pref.userName", "pref.publishServer", "pref.nudge"] {
+    for id in ["pref.language", "pref.userName", "pref.publishServer", "pref.nudge", "pref.accentColor"] {
         ui.app.ui.preferences = false;
         menus::invoke(&mut ui.app, id);
         assert!(ui.app.ui.preferences, "{id} did not open Preferences");
@@ -26,6 +27,7 @@ fn preference_actions_open_preferences_without_changing_values() {
         assert_eq!(ui.app.session.prefs.publish_server, before.publish_server);
         assert_eq!(ui.app.session.prefs.nudge_small, before.nudge_small);
         assert_eq!(ui.app.session.prefs.nudge_big, before.nudge_big);
+        assert_eq!(ui.app.session.prefs.accent, before.accent);
     }
     // Programmatic callers still need the actual argument.
     assert!(ui.app.session.execute("pref.language", &json!({})).is_err());
@@ -39,6 +41,7 @@ fn menu_entries_collect_required_arguments_before_running() {
         ("vector.offset", MenuInput::Offset(0.0)),
         ("vector.simplify", MenuInput::Simplify(SIMPLIFY_DEFAULT)),
         ("object.moveToPage", MenuInput::MoveToPage),
+        ("motion.fromStates", MenuInput::MotionFromStates),
     ] {
         ui.app.ui.menu_input = None;
         menus::invoke(&mut ui.app, id);
@@ -136,6 +139,40 @@ fn click(ui: &mut Ui, p: Pos2) {
     ui.frame(vec![]);
 }
 
+/// Keyframes from two states is in the Actions palette though it needs its frames, and its dialog
+/// keys the selected frame's layers towards the frame picked.
+#[test]
+fn keyframes_from_two_states_asks_for_the_target_frame() {
+    let rows = menus::command_sections("two states");
+    assert!(rows.iter().flat_map(|(_, r)| r).any(|r| r.key == "command:motion.fromStates"), "the palette offers it");
+    let mut s = Session::new();
+    let mut make = |cmd: &str, p: serde_json::Value| s.execute(cmd, &p).unwrap()["id"].as_u64().unwrap();
+    let from = make("frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 200, "name": "Start"}));
+    let to = make("frame.create", json!({"x": 300, "y": 0, "width": 200, "height": 200, "name": "End"}));
+    make("shape.rectangle", json!({"parent": from, "x": 10, "y": 10, "width": 20, "height": 20, "props": {"name": "Card"}}));
+    make("shape.rectangle", json!({"parent": to, "x": 400, "y": 10, "width": 20, "height": 20, "props": {"name": "Card"}}));
+    s.execute("select.set", &json!({"ids": [from]})).unwrap();
+    let mut ui = Ui::new(s);
+    menus::invoke(&mut ui.app, "motion.fromStates");
+    ui.ctx.enable_accesskit();
+    ui.frame(vec![]);
+    ui.frame(vec![]);
+    let nodes = ui.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let end =
+        nodes.iter().find(|(_, n)| n.role() == Role::Button && n.label() == Some("End")).and_then(|(_, n)| n.bounds()).expect("the other frame");
+    assert!(!nodes.iter().any(|(_, n)| n.role() == Role::Button && n.label() == Some("Start")), "the selected frame is the start");
+    click(&mut ui, pos2(f64::midpoint(end.x0, end.x1) as f32, f64::midpoint(end.y0, end.y1) as f32));
+    assert!(ui.app.ui.menu_input.is_none(), "the dialog closes");
+    assert!(ui.app.ui.last_error.is_none());
+    assert!(ui.app.ui.motion_open, "the timeline opens");
+    // The keyed card is selected, so the timeline lists it with its new Position row.
+    let page = ui.app.session.page().unwrap();
+    let rows = crate::motion::timeline::row_labels(&ui.app, page);
+    assert_eq!(rows, ["Card", "Position"], "the timeline shows the new keys");
+    let doc = ui.app.session.doc().unwrap();
+    assert!(doc.subtree(NodeId(from)).iter().any(|id| !doc.node(*id).unwrap().motion.is_empty()), "the card is keyed");
+}
+
 #[test]
 fn palette_entries_with_existing_pickers_show_them() {
     let mut ui = Ui::new(Session::new());
@@ -179,4 +216,24 @@ fn rename_file_edits_the_file_name_in_place() {
     ui.frame(vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
     assert_eq!(ui.app.session.doc().unwrap().name, "Brand kit");
     assert!(ui.app.ui.last_error.is_none());
+}
+
+/// Asserts Dev Mode refuses the left panel's file name field the same way as File ▸ Rename: a
+/// click explains why instead of opening an editor, and the file keeps its name.
+#[test]
+fn dev_mode_refuses_the_file_name_field_like_the_menu() {
+    let mut ui = Ui::new(Session::new());
+    ui.app.ui.right_tab = crate::RightTab::Inspect;
+    ui.frame(vec![]);
+    // Inside the header's file name field: below the 40 pt tab bar, left panel after the 56 pt
+    // rail, header inset 14 pt, field y 14..34 within the header.
+    let at = pos2(110.0, 64.0);
+    ui.button(at, true);
+    ui.button(at, false);
+    ui.frame(vec![]);
+    assert!(ui.app.ui.toast.as_ref().is_some_and(|(m, _)| m.contains("Shift+D")), "the click refuses with the Dev Mode message");
+    assert!(!ui.ctx.memory(|m| m.has_focus(egui::Id::unique("filename").with("te"))), "no editor opens");
+    ui.frame(vec![Event::Text("Renamed in Dev Mode".into())]);
+    ui.frame(vec![Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+    assert_eq!(ui.app.session.doc().unwrap().name, "Untitled", "the file name is unchanged");
 }

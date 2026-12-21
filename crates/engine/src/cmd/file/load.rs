@@ -11,6 +11,9 @@ thread_local! {
 /// trusted Rust entry point is not exposed through the command catalog, CLI, MCP or plugins.
 /// The normal command still runs, and the permission is reset on both errors and unwinding.
 pub fn recover_app_owned(s: &mut Session, path: &str) -> Result<Value> {
+    recover_app_owned_params(s, &json!({"path":path}))
+}
+pub fn recover_app_owned_params(s: &mut Session, params: &Value) -> Result<Value> {
     struct Restore(bool);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -18,28 +21,28 @@ pub fn recover_app_owned(s: &mut Session, path: &str) -> Result<Value> {
         }
     }
     let _restore = Restore(OWNED_RECOVERY.replace(true));
-    s.execute("file.recover", &json!({"path": path}))
+    s.execute("file.recover", params)
 }
 
 /// The recovery copy at `path` as a document with unsaved changes and no path.
-pub(crate) fn recovered(path: &str) -> Result<DocState> {
+pub(crate) fn recovered(path: &str) -> Result<(DocState, usize)> {
     recovered_mode(path, OWNED_RECOVERY.get())
 }
 
-pub(crate) fn recovered_mode(path: &str, references_allowed: bool) -> Result<DocState> {
+pub(crate) fn recovered_mode(path: &str, references_allowed: bool) -> Result<(DocState, usize)> {
     recovered_from_mode(&read(path)?, references_allowed)
 }
 
 /// Decode an ordinary recovery payload without authorizing network cache references.
-pub(crate) fn recovered_from(bytes: &[u8]) -> Result<DocState> {
+pub(crate) fn recovered_from(bytes: &[u8]) -> Result<(DocState, usize)> {
     recovered_from_mode(bytes, OWNED_RECOVERY.get())
 }
 
-pub(super) fn recovered_from_mode(bytes: &[u8], references_allowed: bool) -> Result<DocState> {
+pub(super) fn recovered_from_mode(bytes: &[u8], references_allowed: bool) -> Result<(DocState, usize)> {
     let loaded =
         if references_allowed { figcraft_format::load_recovery_bytes_with_versions(bytes) } else { figcraft_format::load_bytes_with_versions(bytes) }
             .map_err(|e| EngineError::Other(e.to_string()))?;
-    Ok(DocState::new(loaded.doc, None).with_versions(loaded.versions).with_branches(loaded.branches).unsaved())
+    Ok((DocState::new(loaded.doc, None).with_versions(loaded.versions).with_branches(loaded.branches).unsaved(), loaded.images_past_budget))
 }
 
 /// The largest file opened or imported as a document. A `.figcraft` file keeps its images as
@@ -511,8 +514,13 @@ pub(crate) fn load_fig(bytes: &[u8], name: &str) -> Option<Result<figcraft_forma
 
 /// A `.fig` read (`None` when `bytes` are not one) for layers pasted from the clipboard, whose mains keep their Figma identity so
 /// instances pasted later can link to them.
-pub(crate) fn load_fig_pasted(bytes: &[u8], name: &str) -> Option<Result<figcraft_format::Loaded>> {
-    let r = figcraft_format::fig::try_import_pasted(bytes, name)?;
+pub(crate) fn load_fig_pasted(
+    bytes: &[u8],
+    name: &str,
+    image: &dyn Fn(&str) -> Option<Vec<u8>>,
+    renditions: &figcraft_format::rest::SourceRenditions,
+) -> Option<Result<figcraft_format::Loaded>> {
+    let r = figcraft_format::fig::try_import_pasted_with_renditions(bytes, name, image, renditions)?;
     Some(r.map_err(|e| EngineError::Other(e.to_string())).map(|(mut doc, warnings)| {
         link_instances(&mut doc, true);
         installed_fonts_first();

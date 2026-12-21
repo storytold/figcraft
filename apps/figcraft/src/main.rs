@@ -42,8 +42,10 @@ mod launch_profile;
 mod nightly_session;
 mod process_identity;
 mod profile_root;
+mod projects_store;
 mod recovery;
 mod services;
+mod sound;
 mod start_shift;
 mod startup;
 mod user_name;
@@ -58,6 +60,8 @@ mod args_tests;
 #[cfg(test)]
 mod graphics_tests;
 #[cfg(test)]
+mod projects_store_tests;
+#[cfg(test)]
 mod recovery_online_tests;
 #[cfg(test)]
 mod recovery_tests;
@@ -67,6 +71,8 @@ mod restore_tests;
 mod services_tests;
 #[cfg(test)]
 mod settings_dir_tests;
+#[cfg(test)]
+mod sound_tests;
 #[cfg(test)]
 mod startup_tests;
 
@@ -202,6 +208,9 @@ impl eframe::App for App {
         // winit gives an undecorated window its caption back when it changes the window's flags
         // (maximize, restore, ...): take it off again before the frame is laid out (#1343).
         self.window_frame.run();
+        // A window that went in or out of full screen drops or regains the drop shadow that
+        // left a line along the top of the screen (#3769).
+        self.window_frame.sync_shadows(ctx, raw_input);
         #[cfg(target_os = "macos")]
         if let Some(menu) = self.native_menu.as_mut() {
             // Key equivalents go back to egui as key presses; clicks wait for `take_clicks` in
@@ -467,11 +476,17 @@ fn main() -> eframe::Result {
     let xwayland = xwayland_pen::opens_through_xwayland();
     #[cfg(not(target_os = "linux"))]
     let xwayland = false;
-    let svc = services::Desktop::load(recovery.clone(), xwayland);
+    let mut svc = services::Desktop::load(recovery.clone(), xwayland);
     svc.follow_system_dark(wake(&ctx_slot));
     if let Some(prefs) = svc.prefs.clone() {
         session.prefs = prefs;
     }
+    // The project library, or on a first run with it the recent design files to start from. It is
+    // in place before the files named on the command line open, so they join it.
+    session.projects = svc.projects.take().unwrap_or_else(|| projects_store::seeded(&session.prefs.recent_files));
+    // Only a run with a settings folder keeps it: the `projects.*` commands refuse elsewhere.
+    session.projects.kept = svc.has_settings();
+    let projects_notice = svc.projects_notice.take();
     // A desktop run that holds no chosen name signs comments, board stickies and live sessions with
     // the system account's name rather than the default "You" ([`user_name`]). Asked here, where
     // what this run is stays known: whether it has a settings folder to keep a name in, and whether
@@ -556,6 +571,7 @@ fn main() -> eframe::Result {
     // listed.
     fig.ui.font_checks = opened;
     fig.note_recovered(recovered.copies);
+    fig.note_projects(projects_notice.as_ref());
     if let Some(message) = failed_open {
         fig.show_error(message);
     }

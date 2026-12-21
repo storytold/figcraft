@@ -12,9 +12,10 @@ use figcraft_collab::message::{AssetUsage, FileDetached, LibraryReply, LibraryRe
 
 use super::CommandSpec;
 use crate::library::{
-    Pending, Selection, absolute_path, accept_updates, asset_root, default_selection, find_link, import, import_styles, import_variables,
-    is_remote_variable, pending, prune, publish, publishable, published_collections, published_variables,
+    Pending, Selection, absolute_path, accept_updates, asset_root, default_selection, find_link, guideline_documents, import, import_styles,
+    import_variables, is_remote_variable, listed_links, pending, prune, publish, publishable, published_collections, published_variables,
 };
+use crate::library_builtin::is_builtin_link;
 use crate::library_relink::{matches, relink, unlinked};
 use crate::library_server::{archive, is_mode_key, is_server_link, mode_key, read_archive, shown_path};
 use crate::live::{NetReply, NetRequest, PublishOptions};
@@ -33,14 +34,21 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.publish",
             "Publish library",
-            "{description?, include? [component/set ids, style ids, variable collection ids or names: exactly these; refused when it leaves out one the last version offered that `exclude` doesn't name], exclude? [same; also what stops being offered]}  publishes this file's components, component sets, styles and variable collections (by default all but names starting with . or _, or what the last publish offered; variables hidden from publishing stay out unless something published uses them) as a new library version; save the file so other files see it",
+            "{description?, include? [component/set ids, style ids, variable collection ids or names: exactly these; refused when it leaves out one the last version offered that `exclude` doesn't name], exclude? [same; also what stops being offered]}  publishes this file's components, component sets, styles and variable collections (by default all but names starting with . or _, or what the last publish offered; variables hidden from publishing stay out unless something published uses them) as a new library version, with the file's Markdown documents as its guidelines (but those whose name starts with . or _); save the file so other files see it",
             true,
             publish_cmd
         ),
         spec!(
+            "library.setStickers",
+            "Offer as board stickers",
+            "{library? (true: every component this file's library publishes is a board sticker), pages? [page ids], stickers? (whether the components on `pages` are board stickers; default true)} → {library, pages}  marks what this file's library offers as stickers in boards' Stamp flyout (board.stickers); publish the library for files using it to see the change. With no params, says what is marked",
+            true,
+            set_stickers
+        ),
+        spec!(
             "library.list",
             "List libraries",
-            "{assets? (also list each library's components, styles, variable collections and variables, and what this file can publish)}  → enabled libraries (version, updates, errors) and this file's published library",
+            "{assets? (also list each library's components, styles, variable collections and variables, and what this file can publish: a component cut from a library file and pasted here names that library and its component there in `movedFrom` {library, libraryName, component, name}),documents? (also each library's guideline documents, the Markdown document layers it was published with: [{name, markdown}]; from the version this file already has when its server can't be asked)}  → enabled libraries (version, updates, errors), then the built-in ones (`builtin`: shipped with FigCraft, usable in every file without adding them; the first use enables one), and this file's published library",
             false,
             list
         ),
@@ -54,7 +62,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.add",
             "Add library",
-            "{path (.figcraft file published as a library, or a share link of a file on a server: a view link is enough; or the file's team-list link, figcraft://join?…&team=1, which keeps no token in the document)}",
+            "{path (.figcraft file published as a library, or a share link of a file on a server: a view link is enough; or the file's team-list link, figcraft://join?…&team=1, which keeps no token in the document; or a built-in library's `builtin:` path from library.list)}",
             true,
             add
         ),
@@ -110,20 +118,20 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.place",
             "Place library component",
-            "{library (id, name or path), component (id or name of a published component, set or variant), x?, y? (page point; default the view's centre)}",
+            "{library (id, name or path), component (id or name of a published component, set or variant), x?, y? (page point; default the view's centre), version? (place only from this library version), snapshot? (place only from the exact library content this tag names, `cmd::library::snapshot_tag`): either refused, placing nothing, when the library was published again}",
             true,
             place
         ),
         spec!(
             "library.swapAt",
             "Swap instance to library component",
-            "{library, component (id or name of a published component, set or variant), x, y (page point)}  copies the component in and swaps the instance there to it (as instance.swapAt)",
+            "{library, component (id or name of a published component, set or variant), x, y (page point), nested?}  copies the component in and swaps the instance there to it (as instance.swapAt)",
             true,
             |s, p| {
                 let (_, lib, key) = component_arg(s, "library.swapAt", p)?;
                 let map = import(s.doc_mut()?, &lib, &[key], false)?;
                 let local = map.get(&key).copied().ok_or_else(|| EngineError::Other("the component didn't import".into()))?;
-                super::component::swap_at(s, &with(p, &["x", "y"], json!({"component": local})))
+                super::component::swap_at(s, &with(p, &["x", "y", "nested"], json!({"component": local})))
             }
         ),
         spec!(
@@ -141,7 +149,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.applyStyle",
             "Apply library style",
-            "{library, style (id or name of a published style), ids?, target? (fill|stroke)}  copies the style in (linked, read-only) and applies it",
+            "{library, style (id or name of a published style), ids?, target? (fill|stroke), clip? (animation styles: this clip id; default every clip of the layers)}  copies the style in (linked, read-only) and applies it",
             true,
             apply_style
         ),
@@ -201,7 +209,7 @@ fn with(p: &Value, keys: &[&str], mut base: Value) -> Value {
     base
 }
 
-/// An enabled library of the active document (`library` param), read from its file.
+/// An enabled (or built-in) library of the active document (`library` param), read from its file.
 pub(crate) fn library(s: &mut Session, cmd: &str, p: &Value) -> Result<(LibraryLink, Arc<PublishedLibrary>)> {
     let key = req_string(cmd, p, "library")?;
     let link = find_link(s.doc()?, &key)
@@ -388,7 +396,60 @@ fn published_json(sel: &Selection, lib: &PublishedLibrary) -> Value {
     })
 }
 
+/// `library.setStickers`: mark the whole library, or pages, as offering board stickers.
+fn set_stickers(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "library.setStickers";
+    let flag = |key: &str| match get(p, key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(bad(cmd, format!("`{key}` is true or false"))),
+    };
+    let (library, on) = (flag("library")?, flag("stickers")?);
+    let doc = s.doc()?;
+    let pages: Vec<NodeId> = match get(p, "pages") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| id_of(v).filter(|id| doc.pages.contains(id)).ok_or_else(|| bad(cmd, format!("{v} is not a page of this file"))))
+            .collect::<Result<_>>()?,
+        Some(_) => return Err(bad(cmd, "`pages` is a list of page ids")),
+    };
+    if on.is_some() && pages.is_empty() {
+        return Err(bad(cmd, "`stickers` says what `pages` become: name the pages"));
+    }
+    let on = on.unwrap_or(true);
+    let marks = &doc.libraries.stickers;
+    let changed = library.is_some_and(|l| l != marks.library) || pages.iter().any(|pg| marks.pages.contains(pg) != on);
+    if changed {
+        let marks = &mut s.doc_mut()?.libraries_mut().stickers;
+        if let Some(l) = library {
+            marks.library = l;
+        }
+        for pg in pages {
+            if on {
+                marks.pages.insert(pg);
+            } else {
+                marks.pages.remove(&pg);
+            }
+        }
+    }
+    let doc = s.doc()?;
+    let marks = &doc.libraries.stickers;
+    // Pages deleted since they were marked are left out.
+    let pages: Vec<NodeId> = doc.pages.iter().filter(|pg| marks.pages.contains(pg)).copied().collect();
+    Ok(json!({"library": marks.library, "pages": pages}))
+}
+
+/// A library publishes from its main file: a branch's edits reach consumers once merged.
+fn main_file_only(s: &Session, cmd: &str) -> Result<()> {
+    if s.ds()?.branch_of.is_some() {
+        return Err(EngineError::Disabled(cmd.into(), "this tab is a branch: merge it into the main file, then publish from there".into()));
+    }
+    Ok(())
+}
+
 fn publish_cmd(s: &mut Session, p: &Value) -> Result<Value> {
+    main_file_only(s, "library.publish")?;
     let doc = s.doc()?;
     let prev = doc.published.clone();
     let (sel, description) = publish_args("library.publish", doc, p, prev.as_ref().map(|l| &l.manifest))?;
@@ -405,6 +466,7 @@ fn unexpected(r: &LibraryReply) -> EngineError {
 
 fn publish_to_server(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "library.publishToServer";
+    main_file_only(s, cmd)?;
     let key = string(p, "key").map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
     let server = string(p, "server").map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
     let (doc, uid) = s.ds().map(|ds| (ds.doc.clone(), ds.uid))?;
@@ -412,7 +474,7 @@ fn publish_to_server(s: &mut Session, p: &Value) -> Result<Value> {
     let link = match server {
         // The server's address with its key: the file is kept there first.
         Some(server) if key.is_some() || (server.contains("key=") && !server.contains("token=")) => {
-            let opts = PublishOptions { server, key, name: doc.name.clone(), me: String::new(), doc: doc.clone(), share: false };
+            let opts = PublishOptions { server, key, name: doc.name.clone(), me: String::new(), doc: doc.clone(), share: false, expires: None };
             let file = match s.net(NetRequest::Upload(opts))?.0 {
                 NetReply::Upload(r) => r.map_err(|e| bad(cmd, e))?,
                 _ => return Err(EngineError::Other("the server answered something else".into())),
@@ -729,10 +791,11 @@ fn assets_json(lib: &PublishedLibrary) -> Value {
 
 fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let with_assets = boolean(p, "assets").unwrap_or(false);
-    let links = s.doc()?.libraries.enabled.clone();
+    let with_documents = boolean(p, "documents").unwrap_or(false);
+    let links: Vec<LibraryLink> = listed_links(s.doc()?).cloned().collect();
     let mut out = Vec::new();
     for l in links {
-        let mut e = json!({"id": l.id, "name": l.name, "path": l.path, "server": is_server_link(&l.path), "seenVersion": l.version});
+        let mut e = json!({"id": l.id, "name": l.name, "path": l.path, "server": is_server_link(&l.path), "builtin": is_builtin_link(&l.path), "seenVersion": l.version});
         match s.fetch_library(&l.path, true) {
             Ok(lib) if lib.manifest.id == l.id => {
                 e["version"] = json!(lib.manifest.version);
@@ -744,6 +807,14 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
             }
             Ok(lib) => e["error"] = json!(format!("the file now holds another library (\"{}\")", lib.manifest.name)),
             Err(err) => e["error"] = json!(err.to_string()),
+        }
+        // From the version this file already has when its server can't be asked for a newer one
+        // (confined to automation roots, offline).
+        if with_documents
+            && let Ok(lib) = s.load_library(&l.path)
+            && lib.manifest.id == l.id
+        {
+            e["documents"] = guideline_documents(&lib.doc).map(|(n, md)| json!({"name": n.name, "markdown": md})).collect();
         }
         out.push(e);
     }
@@ -761,8 +832,15 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let mut res = json!({"libraries": out, "published": published});
     if with_assets {
         let (def, all) = (default_selection(doc, doc.published.as_ref().map(|l| &l.manifest)), publishable(doc));
+        let component = |c: &NodeId, name: &str| {
+            let mut v = json!({"id": c, "name": name, "selected": def.components.contains(c)});
+            if let Some(m) = doc.libraries.moved_from(*c) {
+                v["movedFrom"] = json!({"library": m.library, "libraryName": m.library_name, "component": m.key, "name": m.name});
+            }
+            v
+        };
         res["publishable"] = json!({
-            "components": all.components.iter().filter_map(|c| doc.node(*c).map(|n| json!({"id": c, "name": n.name, "selected": def.components.contains(c)}))).collect::<Vec<_>>(),
+            "components": all.components.iter().filter_map(|c| doc.node(*c).map(|n| component(c, &n.name))).collect::<Vec<_>>(),
             "styles": all.styles.iter().filter_map(|x| doc.style(x).map(|st| json!({"id": st.id, "name": st.name, "selected": def.styles.contains(x)}))).collect::<Vec<_>>(),
             "collections": all.collections.iter().filter_map(|x| doc.variables.collection_by_id(x).map(|c| json!({"id": c.id, "name": c.name, "selected": def.collections.contains(x)}))).collect::<Vec<_>>(),
         });
@@ -773,7 +851,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "library.add";
     let raw = req_string(cmd, p, "path")?;
-    let path = if is_server_link(&raw) { raw.trim().to_string() } else { absolute_path(raw.trim()) };
+    let path = if is_server_link(&raw) || is_builtin_link(raw.trim()) { raw.trim().to_string() } else { absolute_path(raw.trim()) };
     let lib = s.load_library(&path)?;
     if is_server_link(&path) {
         // Added by you: its server may be checked for updates from now on (#1097).
@@ -812,9 +890,14 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// `library.check`: the user lets this file's team libraries (or one) be checked; they are asked now.
 fn check(s: &mut Session, p: &Value) -> Result<Value> {
+    let links = check_targets(s.doc()?, p)?;
+    check_links(s, &links, false)
+}
+
+/// The share links `library.check {library?}` checks in `doc`: that enabled team library, or all of them.
+pub(crate) fn check_targets(doc: &Document, p: &Value) -> Result<Vec<String>> {
     let cmd = "library.check";
-    let doc = s.doc()?;
-    let links: Vec<String> = match string(p, "library") {
+    Ok(match string(p, "library") {
         Some(key) => {
             let l = find_link(doc, &key).ok_or_else(|| bad(cmd, format!("no enabled library `{key}` (library.list shows them)")))?;
             if !is_server_link(&l.path) {
@@ -823,16 +906,22 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
             vec![l.path.clone()]
         }
         None => doc.libraries.enabled.iter().filter(|l| is_server_link(&l.path)).map(|l| l.path.clone()).collect(),
-    };
+    })
+}
+
+/// Lets team libraries `links` be checked from now on and asks their servers now (with `only`,
+/// those alone; else every library checked before too) → `{checking}`.
+pub(crate) fn check_links(s: &mut Session, links: &[String], only: bool) -> Result<Value> {
+    let cmd = "library.check";
     // Confined to automation roots, nothing is checked (#1095): say so, and don't remember the
     // libraries as yours either.
     if let (false, Some(why)) = (links.is_empty(), crate::file_access::network_refused()) {
         return Err(EngineError::Disabled(cmd.to_string(), why));
     }
-    for l in &links {
+    for l in links {
         s.allow_library(l);
     }
-    s.refresh_server_libraries();
+    s.refresh_libraries(only.then_some(links));
     Ok(json!({"checking": links.len()}))
 }
 
@@ -957,12 +1046,41 @@ fn relink_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"linked": linked, "unlinked": unlinked(s.doc()?), "skipped": skipped}))
 }
 
+/// What exactly library snapshot `doc` holds, as `library.place {snapshot}` takes it: a version
+/// number alone can be published twice (publish, undo, edit, publish again).
+pub fn snapshot_tag(doc: &Document) -> String {
+    let mut bytes = serde_json::to_vec(doc).unwrap_or_default();
+    // Images are kept apart from the document's JSON, and a library file's image keys aren't
+    // checked against their bytes when read: the bytes themselves count.
+    for (key, image) in &doc.images {
+        let digest = image.bytes().map_or_else(|| "missing".to_string(), |b| figcraft_format::image_hash(&b));
+        bytes.extend_from_slice(format!("|{key}:{}x{}:{digest}", image.width, image.height).as_bytes());
+    }
+    figcraft_format::image_hash(&bytes)
+}
+
 fn place(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "library.place";
-    let (_, lib, key) = component_arg(s, cmd, p)?;
+    // A check that is present but null or malformed is refused, never skipped.
+    let version = p.get("version").map(|v| v.as_u64().ok_or_else(|| bad(cmd, "`version` must be a whole number of 0 or more"))).transpose()?;
+    let snapshot = p.get("snapshot").map(|v| v.as_str().ok_or_else(|| bad(cmd, "`snapshot` must be a string"))).transpose()?;
+    let (link, lib, key) = component_arg(s, cmd, p)?;
+    // Checked against the snapshot that is placed from, so nothing published since can slip in.
+    if version.is_some_and(|v| v != lib.manifest.version) || snapshot.is_some_and(|t| t != snapshot_tag(&lib.doc)) {
+        return Err(EngineError::Other(format!(
+            "\"{}\" was published again (now version {}): look at it again before placing",
+            link.name, lib.manifest.version
+        )));
+    }
     let (cx, cy) = s.ds().map(|d| (d.view.cx, d.view.cy))?;
     let (x, y) = (num(p, "x").unwrap_or(cx), num(p, "y").unwrap_or(cy));
-    let map = import(s.doc_mut()?, &lib, &[key], false)?;
+    place_from(s, &lib, key, x, y)
+}
+
+/// Import and place from a resolved publication in the caller's edit. A preview uses its cached
+/// publication and normalizes the scratch document against its state before this edit.
+pub fn place_from(s: &mut Session, lib: &PublishedLibrary, key: NodeId, x: f64, y: f64) -> Result<Value> {
+    let map = import(s.doc_mut()?, lib, &[key], false)?;
     let local = map.get(&key).copied().ok_or_else(|| EngineError::Other("the component didn't import".into()))?;
     let mut out = super::component::place(s, &json!({"component": local, "x": x, "y": y}))?;
     out["component"] = json!(local);
@@ -986,7 +1104,7 @@ fn apply_style(s: &mut Session, p: &Value) -> Result<Value> {
         .into_values()
         .next()
         .ok_or_else(|| EngineError::Other("the style didn't import".into()))?;
-    super::styles::apply(s, &with(p, &["ids", "id", "target"], json!({"style": local})))?;
+    super::styles::apply(s, &with(p, &["ids", "id", "target", "clip"], json!({"style": local})))?;
     Ok(json!({"style": local}))
 }
 

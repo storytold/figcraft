@@ -54,6 +54,8 @@ pub mod token;
 
 #[cfg(target_arch = "wasm32")]
 mod web;
+#[cfg(target_arch = "wasm32")]
+mod web_images;
 
 pub use inbox::{Inbox, Waker};
 pub use invite::{Endpoint, Invite, Lookup};
@@ -71,6 +73,8 @@ mod code_tests;
 mod driver_tests;
 #[cfg(test)]
 mod exchange_tests;
+#[cfg(test)]
+mod image_cache_tests;
 #[cfg(test)]
 mod invite_tests;
 #[cfg(test)]

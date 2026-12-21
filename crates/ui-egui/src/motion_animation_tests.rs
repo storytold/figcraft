@@ -267,3 +267,18 @@ fn keying_every_track_skips_a_gradient_the_layer_lost() {
     let added = u.app.session.execute("motion.keyframe", &json!({"ids": [layer], "all": true, "time": 1200, "value": {"Scalar": 0.5}}));
     assert_eq!(added.expect("opacity takes a number")["added"], 1);
 }
+
+/// While Motion is open, a code shader on the page reads the playhead as its `time`; closed, or
+/// for a page whose shaders don't read it, the canvas draws them still.
+#[test]
+fn the_motion_preview_plays_shaders_reading_time_and_the_canvas_holds_them_still() {
+    let (mut u, layer) = setup();
+    let ctx = egui::Context::default();
+    u.app.ui.motion.playhead_ms = 500.0;
+    assert_eq!(u.app.motion_live(&ctx), figcraft_render::Live::default(), "no shader reads time");
+    let shader = json!({"ids": [layer], "effect": {"type": "shader", "pattern": "code", "source": "fract(x + time)"}});
+    u.app.session.execute("effect.add", &shader).unwrap();
+    assert_eq!(u.app.motion_live(&ctx).time, 0.5, "the playhead, in seconds");
+    crate::motion::set_open(&mut u.app, false);
+    assert_eq!(u.app.motion_live(&ctx), figcraft_render::Live::default(), "the editing canvas draws it still");
+}

@@ -243,6 +243,21 @@ fn anchor_transform(doc: &Document, anchor: Option<NodeId>) -> crate::geom::Affi
     }
 }
 
+/// The `@query` being typed just before the cursor (`cursor` in chars): its byte range, from the
+/// `@` to the cursor. None when the cursor isn't in one (a mention starts the text or follows a
+/// non-alphanumeric character, stays on one line and doesn't end in a space).
+pub fn mention_query(text: &str, cursor: usize) -> Option<(usize, usize)> {
+    let end = text.char_indices().nth(cursor).map_or(text.len(), |(b, _)| b);
+    let before = text.get(..end)?;
+    let at = before.rfind('@')?;
+    let q = before.get(at + 1..)?;
+    if q.contains('\n') || q.chars().count() > 40 || q.ends_with(char::is_whitespace) {
+        return None;
+    }
+    let starts = before.get(..at)?.chars().next_back().is_none_or(|c| !c.is_alphanumeric());
+    starts.then_some((at, end))
+}
+
 /// The byte ranges of `@Name` mentions of `people` in `text` (see [`mentions`]).
 pub fn mention_ranges(text: &str, people: &[&str]) -> Vec<Range<usize>> {
     mentions(text, people).into_iter().filter(|(_, who)| who.is_some()).map(|(r, _)| r).collect()

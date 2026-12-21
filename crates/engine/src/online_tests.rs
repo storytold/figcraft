@@ -86,14 +86,23 @@ impl LiveLink for Link {
         };
         Ok((HostInfo::default(), Some(reply)))
     }
-    fn share(&mut self, server: &str, file: &str, owner: &str, revoke: &[String], create: bool) -> Result<Option<Shared>, String> {
+    fn share(
+        &mut self,
+        server: &str,
+        file: &str,
+        owner: &str,
+        revoke: &[String],
+        create: bool,
+        expires: Option<u64>,
+    ) -> Result<Option<Shared>, String> {
         let mut s = self.0.lock().unwrap();
         if s.offline.iter().any(|o| server.contains(o)) {
             return Err("no answer from the server (timed out)".into());
         }
         s.shares.push((server.into(), file.into(), owner.into(), revoke.to_vec(), create));
         let n = s.shares.iter().filter(|a| a.4).count();
-        Ok(create.then(|| links(file, n)))
+        // The server's links carry the expiry they were made with.
+        Ok(create.then(|| Shared { expires, ..links(file, n) }))
     }
     fn leave(&mut self, session: u64) {
         self.0.lock().unwrap().left.push(session);
@@ -114,7 +123,7 @@ fn links(file: &str, n: usize) -> Shared {
         link: format!("figcraft://join?server={SERVER}&file={file}&token=Shared{what}Shared{what}0{n}"),
         code: Some(code),
     };
-    Shared { edit: link("edit", format!("NEWED1T0{n}")), view: Some(link("view", format!("NEWV1EW0{n}"))), comment: None }
+    Shared { edit: link("edit", format!("NEWED1T0{n}")), view: Some(link("view", format!("NEWV1EW0{n}"))), comment: None, expires: None }
 }
 
 pub(crate) fn session() -> (Session, Arc<Mutex<Script>>) {

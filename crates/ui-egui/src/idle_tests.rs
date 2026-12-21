@@ -241,6 +241,7 @@ fn a_finished_background_render_wakes_the_ui() {
         dark_sections: false,
         uid: 0,
         highlighter_generation: None,
+        live: Default::default(),
         zoom_preview: false,
         at: web_time::Instant::now(),
     });
