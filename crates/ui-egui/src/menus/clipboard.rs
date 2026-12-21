@@ -15,13 +15,22 @@ pub fn paste(app: &mut FigApp, event_text: Option<&str>, at: Option<(f64, f64)>)
 }
 
 /// Read a menu paste without holding the window thread. A style belongs to the originating
-/// file. Canvas content also needs the page where the paste was requested.
+/// file. Canvas content also needs the page where the paste was requested. When the clipboard
+/// can't be read (the browser may refuse), our copied layers still paste while they are the last
+/// thing copied here; after a Copy style they don't, as the style is what the user meant.
 pub(crate) fn paste_from_menu(app: &mut FigApp, at: Option<(f64, f64)>) {
     if app.control_synthetic {
         return paste(app, None, at);
     }
     let page = app.session.page().ok();
-    read_for_paste(app, crate::i18n::tr("Couldn't read the clipboard, so nothing was pasted."), move |app, text| {
+    read_for_paste(app, crate::i18n::tr("Couldn't read the clipboard, so nothing was pasted."), move |app, read| {
+        let text = match read {
+            Ok(text) => text,
+            Err(why) => match app.ui.last_copy.clone().filter(|_| app.ui.last_copy_generation == app.session.clipboard.layers_generation) {
+                Some(ours) => ours,
+                None => return app.toast(why),
+            },
+        };
         if app.session.page().ok() == page || text.starts_with(crate::widgets::style_picker::STYLE_CLIP) {
             paste(app, Some(&text), at);
         }
@@ -214,7 +223,11 @@ pub fn paste_replace(app: &mut FigApp) {
         return;
     }
     let ids = app.session.selection().to_vec();
-    read_for_paste(app, crate::i18n::tr("Couldn't read the clipboard, so nothing was replaced."), move |app, text| {
+    read_for_paste(app, crate::i18n::tr("Couldn't read the clipboard, so nothing was replaced."), move |app, read| {
+        let text = match read {
+            Ok(text) => text,
+            Err(why) => return app.toast(why),
+        };
         if text.starts_with(crate::widgets::style_picker::STYLE_CLIP) {
             return;
         }
@@ -227,7 +240,9 @@ pub fn paste_replace(app: &mut FigApp) {
     });
 }
 
-fn read_for_paste(app: &mut FigApp, error: &str, done: impl FnOnce(&mut FigApp, String) + 'static) {
+/// Read the system clipboard's text without holding the window, then `done` with it or, when the
+/// read fails, with `error`.
+fn read_for_paste(app: &mut FigApp, error: &str, done: impl FnOnce(&mut FigApp, Result<String, String>) + 'static) {
     use crate::services::Picked;
     app.start_pick(
         |services| -> crate::services::PickFuture {
@@ -242,8 +257,8 @@ fn read_for_paste(app: &mut FigApp, error: &str, done: impl FnOnce(&mut FigApp, 
         },
         true,
         move |app, picked| match picked {
-            Picked::Contents(_, text) => done(app, String::from_utf8(text).unwrap_or_default()),
-            Picked::Unreadable(why) => app.toast(why),
+            Picked::Contents(_, text) => done(app, Ok(String::from_utf8(text).unwrap_or_default())),
+            Picked::Unreadable(why) => done(app, Err(why)),
             _ => {}
         },
     );

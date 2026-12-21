@@ -38,6 +38,8 @@ pub(super) fn copy_style(app: &mut FigApp, s: &Style, doc: &Document) {
     }
     if let Ok(text) = serde_json::to_string(&StyleClip { def, images }) {
         app.clipboard_set_text(&format!("{STYLE_CLIP}{text}"));
+        // The system clipboard no longer holds our layers: a paste that can't read it pastes none.
+        app.ui.last_copy = None;
     }
 }
 

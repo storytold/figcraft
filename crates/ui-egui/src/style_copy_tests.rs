@@ -365,6 +365,40 @@ fn a_menu_paste_reads_a_style_before_other_formats_and_keeps_its_file() {
     assert!(u.app.ui.toast.as_ref().is_some_and(|(msg, _)| msg.contains("Couldn't read the clipboard")));
 }
 
+/// A browser that refuses every clipboard read.
+struct Denied;
+
+impl Services for Denied {
+    fn clipboard_read_text(&mut self) -> TextFuture {
+        Box::pin(std::future::ready(Err(())))
+    }
+}
+
+#[test]
+fn a_refused_read_still_pastes_copied_layers_until_a_style_is_copied() {
+    let (mut u, _) = setup();
+    u.app.services = Box::new(Denied);
+    u.app.run("shape.rectangle", json!({})).unwrap();
+    crate::menus::invoke(&mut u.app, "edit.copy");
+    let nodes = u.app.session.doc().unwrap().ids().count();
+    crate::menus::paste_from_menu(&mut u.app, Some((300.0, 200.0)));
+    u.frame(vec![]);
+    let doc = u.app.session.doc().unwrap();
+    assert!(doc.ids().count() > nodes, "Paste here pasted the copied rectangle");
+    let pasted = u.app.session.selection()[0];
+    let at = doc.node(pasted).unwrap().transform.translation();
+    assert_eq!((at.x, at.y), (300.0, 200.0), "at the clicked point");
+
+    switch(&mut u, "Source");
+    copy_style(&mut u, "Elevation");
+    switch(&mut u, "Target");
+    let nodes = u.app.session.doc().unwrap().ids().count();
+    crate::menus::paste_from_menu(&mut u.app, Some((300.0, 200.0)));
+    u.frame(vec![]);
+    assert_eq!(u.app.session.doc().unwrap().ids().count(), nodes, "the older layer copy stays put");
+    assert!(u.app.ui.toast.as_ref().is_some_and(|(msg, _)| msg.contains("Couldn't read the clipboard")));
+}
+
 #[test]
 fn delayed_canvas_paste_is_cancelled_when_the_page_changes() {
     let (mut u, clip) = setup();
