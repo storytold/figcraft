@@ -1106,6 +1106,7 @@ fn libraries_view(app: &mut FigApp, ui: &mut Ui) {
         publish_form(app, ui, w, &doc);
         crate::widgets::separator(ui);
         enabled_libraries(app, ui, w, &doc);
+        compare_libraries(app, ui, w, &doc, figcraft_engine::cmd::comment::now_secs());
     });
 }
 
@@ -1376,8 +1377,14 @@ pub(crate) fn usage_answer(ui: &mut Ui, w: f32, id: Id, v: &Value) {
     } else {
         asset_rows(ui, w, id, v, kind, rows);
     }
-    // A longer list shows its first rows until asked for the rest.
-    if v[kind].as_array().map_or(0, Vec::len) > USAGE_ROWS {
+    show_all(ui, all_id, all, v[kind].as_array().map_or(0, Vec::len));
+    ui.add_space(8.0);
+}
+
+/// A list of `len` rows longer than [`USAGE_ROWS`] shows its first rows until asked for the rest:
+/// Show all or Show fewer, `all` the choice kept with `all_id`.
+fn show_all(ui: &mut Ui, all_id: Id, all: bool, len: usize) {
+    if len > USAGE_ROWS {
         let mut clicked = false;
         ui.horizontal(|ui| {
             ui.add_space(PAD);
@@ -1387,7 +1394,6 @@ pub(crate) fn usage_answer(ui: &mut Ui, w: f32, id: Id, v: &Value) {
             ui.data_mut(|d| d.insert_temp(all_id, !all));
         }
     }
-    ui.add_space(8.0);
 }
 
 fn files_n(n: u64) -> String {
@@ -1512,6 +1518,183 @@ fn usage_row(ui: &mut Ui, w: f32, name: &str, counts: &str) {
     crate::bidi::paint_name_from(ui.painter(), pos2(x, r.min.y + 10.0), rtl, name, regular(11.0), t.text, w - PAD * 2.0);
     let counts = crate::widgets::elide_font(ui, counts, w - PAD * 2.0, regular(10.0));
     ui.painter().text(pos2(x, r.min.y + 25.0), start_align(rtl), counts, regular(10.0), t.text_secondary);
+}
+
+/// Compare libraries: the components inserted from two of this file's team libraries week by week
+/// over the same period, to follow a move from one library to its replacement. Shown with two or
+/// more team libraries this file may contact; each Compare asks both servers (one request at a
+/// time, as Show usage's: starting one stops the other).
+pub(crate) fn compare_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document, now: u64) {
+    let team: Vec<_> = doc.libraries.enabled.iter().filter(|l| is_server_link(&l.path) && app.session.library_allowed(&l.path)).collect();
+    if team.len() < 2 {
+        return;
+    }
+    crate::widgets::separator(ui);
+    title(ui, w, tr("Compare libraries"));
+    hint(ui, tr("Components inserted from two team libraries, week by week"));
+    let Ok(document) = app.session.ds().map(|d| d.uid) else { return };
+    let id = Id::unique(("asset_library_compare", document));
+    let mut names = HashSet::new();
+    let number_choices = team.iter().any(|lib| !names.insert(&lib.name));
+    let labels: Vec<_> = team
+        .iter()
+        .enumerate()
+        .map(|(i, lib)| if number_choices { trf("{number}. {name}", &[("number", &(i + 1)), ("name", &lib.name)]) } else { lib.name.clone() })
+        .collect();
+    let kept: [String; 2] = ui.data(|d| d.get_temp(id.with("picks"))).unwrap_or_default();
+    // A library no longer listed falls back to the first or the second.
+    let mut picks = [0, 1].map(|i| team.iter().position(|l| l.id == kept[i]).unwrap_or(i));
+    let half = (w - PAD * 2.0 - 8.0) / 2.0;
+    start_row(ui, |ui| {
+        for (n, at) in picks.iter_mut().enumerate() {
+            if n > 0 {
+                ui.add_space(8.0);
+            }
+            let resp = crate::widgets::dropdown(ui, &labels[*at], half, None);
+            crate::right::menu_popup(&resp).width(half).show(|ui| {
+                for (i, label) in labels.iter().enumerate() {
+                    if crate::right::menu_item(ui, label, "") {
+                        *at = i;
+                        ui.close();
+                    }
+                }
+            });
+        }
+    });
+    let sources = picks.map(|i| (&team[i].id, &team[i].path));
+    ui.data_mut(|d| d.insert_temp(id.with("picks"), sources.map(|(id, _)| id.clone())));
+    let two = picks[0] != picks[1];
+    let loading = app.session.waiting_for(USAGE);
+    let (mut ask, mut stop) = (false, false);
+    start_row(ui, |ui| {
+        if loading {
+            stop = crate::widgets::button(ui, tr("Cancel"), false, true).clicked();
+        } else {
+            ask = crate::widgets::button(ui, tr("Compare"), false, two).clicked();
+        }
+    });
+    if !two {
+        hint(ui, tr("Choose two different libraries"));
+    }
+    if loading {
+        hint(ui, tr("Fetching from the server…"));
+    }
+    if stop {
+        app.cancel_background(USAGE);
+    }
+    let result_id = id.with(sources);
+    let shown = ui.data(|d| d.get_temp::<Arc<Comparison>>(result_id));
+    let days = shown.as_ref().and_then(|v| v.answers[0]["days"].as_u64()).unwrap_or(USAGE_PERIODS[0].0);
+    let period = (!loading && shown.is_some()).then(|| usage_period(ui, w, days)).flatten();
+    if two && (ask || period.is_some()) {
+        request_comparison(app, ui.ctx(), document, result_id, sources.map(|(id, path)| (id.clone(), path.clone())), period.unwrap_or(days), now);
+    }
+    match shown {
+        Some(pair) => compare_answer(ui, w, result_id, &pair.answers, pair.end, picks.map(|i| labels[i].as_str())),
+        None => ui.add_space(8.0),
+    }
+}
+
+struct Comparison {
+    answers: [Value; 2],
+    end: u64,
+}
+
+fn request_comparison(app: &mut FigApp, ctx: &egui::Context, document: u64, result_id: Id, sources: [(String, String); 2], days: u64, end: u64) {
+    let [first, second] = sources.each_ref().map(|(id, _)| id.clone());
+    let source = move |app: &FigApp| {
+        app.session
+            .docs
+            .iter()
+            .position(|d| d.uid == document && sources.iter().all(|(id, path)| d.doc.libraries.link(id).is_some_and(|l| l.path == *path)))
+    };
+    let done: crate::Done = Box::new(move |app, ctx, a| {
+        let Some(index) = source(app) else { return };
+        let active = app.session.active;
+        app.session.active = index;
+        let both: crate::Done = Box::new(move |app, ctx, b| {
+            if source(app).is_some() {
+                ctx.data_mut(|d| d.insert_temp(result_id, Arc::new(Comparison { answers: [a, b], end })));
+            }
+        });
+        app.run_background(ctx, USAGE, json!({"library": second, "days": days}), both);
+        app.session.active = active;
+    });
+    app.run_background(ctx, USAGE, json!({"library": first, "days": days}), done);
+}
+
+/// Compare libraries' answer: each library's insertions in the period, then a row a week, the
+/// latest first, with each library's count in its own column (the choice of all rows kept with `id`).
+pub(crate) fn compare_answer(ui: &mut Ui, w: f32, id: Id, pair: &[Value; 2], end: u64, names: [&str; 2]) {
+    let mut counted = true;
+    for (v, name) in pair.iter().zip(names) {
+        if v["actionsKnown"].as_bool() != Some(true) {
+            hint(ui, &trf("{name}: this server doesn't count insertions", &[("name", &name)]));
+            counted = false;
+        }
+    }
+    if !counted {
+        ui.add_space(8.0);
+        return;
+    }
+    let days = pair[0]["days"].as_u64().unwrap_or(USAGE_PERIODS[0].0);
+    let label = USAGE_PERIODS.iter().find(|p| p.0 == days).map_or(USAGE_PERIODS[0].2, |p| p.2);
+    hint(ui, tr(label));
+    // A usage command can finish in a later week than its component snapshot.
+    let shared = compared_weeks(&pair[0], &pair[1]);
+    let weeks = &shared[..shared.partition_point(|(week, _, _)| *week <= end)];
+    if weeks.is_empty() {
+        hint(ui, tr("No shared weeks to compare"));
+        return;
+    }
+    if weeks.len() < shared.len() || pair[0]["periodWeeks"] != pair[1]["periodWeeks"] {
+        hint(ui, tr("Totals include only weeks covered by both libraries"));
+    }
+    for (total, name) in [weeks.iter().map(|w| w.1).sum(), weeks.iter().map(|w| w.2).sum()].into_iter().zip(names) {
+        hint(ui, &trf("{name}: {counts}", &[("name", &name), ("counts", &inserted_n(total))]));
+    }
+    compare_row(ui, w, [tr("Week of"), names[0], names[1]], true);
+    let all_id = id.with("all");
+    let all = ui.data(|d| d.get_temp::<bool>(all_id)).unwrap_or(false);
+    for (start, a, b) in weeks.iter().rev().take(if all { usize::MAX } else { USAGE_ROWS }) {
+        let day = super::usage_chart::week_day(*start);
+        let resp = compare_row(ui, w, [&day, &a.to_string(), &b.to_string()], false);
+        let said = |name: &str, n: u64| trf("{name}: {counts}", &[("name", &name), ("counts", &inserted_n(n))]);
+        crate::a11y::label(
+            &resp,
+            &trf("Week of {date}: {first}, {second}", &[("date", &day), ("first", &said(names[0], *a)), ("second", &said(names[1], *b))]),
+        );
+    }
+    show_all(ui, all_id, all, weeks.len());
+    ui.add_space(8.0);
+}
+
+/// Only compare weeks covered by both responses. Older responses establish coverage
+/// for the weeks they explicitly report.
+pub(crate) fn compared_weeks(a: &Value, b: &Value) -> Vec<(u64, u64, u64)> {
+    let counts = |v: &Value| {
+        super::usage_chart::series(&v["periodWeeks"], v).into_iter().map(|w| (w.start, w.inserted)).collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let right = counts(b);
+    counts(a).into_iter().filter_map(|(date, left)| Some((date, left, *right.get(&date)?))).collect()
+}
+
+/// A Compare libraries row: three columns, the week and each library's count (`head`: their titles).
+fn compare_row(ui: &mut Ui, w: f32, cells: [&str; 3], head: bool) -> egui::Response {
+    let t = Tokens::get(ui.ctx());
+    let (r, resp) = ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
+    let rtl = rtl(ui);
+    let col = (w - PAD * 2.0) / 3.0;
+    let (font, color) = if head { (semibold(10.0), t.text_secondary) } else { (regular(10.0), t.text) };
+    for (i, cell) in cells.iter().enumerate() {
+        let x = flip_x(rtl, r, r.min.x + PAD + col * i as f32);
+        let shown = crate::widgets::elide_font(ui, cell, col - 6.0, font.clone());
+        ui.painter().text(pos2(x, r.center().y), start_align(rtl), shown, font.clone(), color);
+    }
+    if head {
+        crate::a11y::label(&resp, &cells.join(" · "));
+    }
+    resp
 }
 
 /// Draw the libraries enabled in this file with version/count/status, remove and swap
