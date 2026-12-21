@@ -17,6 +17,10 @@ pub(crate) const STYLE_CLIP: &str = "figcraft://clipboard/style\n";
 
 /// Copy style `s` to the system clipboard as a definition any file can paste ([`paste_style`]).
 pub(super) fn copy_style(app: &mut FigApp, s: &Style, doc: &Document) {
+    // Injected input never replaces what the user copied, layers included.
+    if app.control_synthetic {
+        return;
+    }
     // Its variable bindings name this file's variables: the copy keeps their resolved values.
     let def = Style { bound: Default::default(), ..s.clone() };
     let mut images = BTreeMap::new();

@@ -400,6 +400,23 @@ fn a_refused_read_still_pastes_copied_layers_until_a_style_is_copied() {
 }
 
 #[test]
+fn an_injected_copy_style_keeps_the_users_copied_layers() {
+    let (mut u, _) = setup();
+    u.app.services = Box::new(Denied);
+    u.app.run("shape.rectangle", json!({})).unwrap();
+    crate::menus::invoke(&mut u.app, "edit.copy");
+    switch(&mut u, "Source");
+    u.app.control_synthetic = true;
+    copy_style(&mut u, "Elevation");
+    u.app.control_synthetic = false;
+    switch(&mut u, "Target");
+    let nodes = u.app.session.doc().unwrap().ids().count();
+    crate::menus::paste_from_menu(&mut u.app, Some((300.0, 200.0)));
+    u.frame(vec![]);
+    assert!(u.app.session.doc().unwrap().ids().count() > nodes, "Paste here still pastes the copied rectangle");
+}
+
+#[test]
 fn delayed_canvas_paste_is_cancelled_when_the_page_changes() {
     let (mut u, clip) = setup();
     *clip.borrow_mut() = Some("plain text".into());
