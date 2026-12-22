@@ -350,6 +350,35 @@ fn a_batch_that_deletes_the_text_being_edited_and_edits_another_syncs_both_steps
     assert_eq!(text(&room).as_deref(), Some("Hello"), "then the typing");
 }
 
+/// An agent's rename of the text being typed reaches collaborators after the typing so far, each a
+/// step of its own: undoing the rename leaves the typing, and undoing again takes that back (#3925).
+#[test]
+fn an_agents_rename_of_the_text_being_typed_syncs_after_the_typing() {
+    let mut room = Room::new(base(), 2, 7);
+    let t = crate::params::id_of(&room.s(0).execute("text.create", &json!({"text": "Hello", "x": 0, "y": 0})).unwrap()["id"]).unwrap();
+    room.settle();
+    let steps = room.s(0).status()["undo"].as_u64().unwrap();
+    let s = room.s(0);
+    crate::textedit::begin(s, t, Some(5), false).unwrap();
+    crate::textedit::insert(s, "!").unwrap();
+    s.execute_as(Some("Claude"), "node.set", &json!({"id": t, "props": {"name": "Agent's"}})).unwrap();
+    crate::textedit::end(s).unwrap();
+    room.settle();
+    room.check();
+    assert_eq!(room.s(0).status()["undo"].as_u64(), Some(steps + 2), "the typing and the rename");
+    let state = |room: &Room| room.server.document().node(t).map(|n| (n.name.clone(), n.kind.text().map(|d| d.characters.clone())));
+    assert_eq!(state(&room), Some(("Agent's".into(), Some("Hello!".into()))));
+    room.s(0).execute("edit.undo", &json!({})).unwrap();
+    room.settle();
+    room.check();
+    let (name, text) = state(&room).unwrap();
+    assert!(name != "Agent's" && text.as_deref() == Some("Hello!"), "the rename alone is taken back");
+    room.s(0).execute("edit.undo", &json!({})).unwrap();
+    room.settle();
+    room.check();
+    assert_eq!(state(&room).and_then(|s| s.1).as_deref(), Some("Hello"), "then the typing");
+}
+
 #[test]
 fn an_undo_waits_for_its_edit_and_shows_at_once() {
     let mut room = Room::new(base(), 2, 6);

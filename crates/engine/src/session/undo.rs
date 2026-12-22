@@ -124,11 +124,14 @@ impl Session {
     /// undo step, and a new text left empty goes, giving back a path it took the place of) on `at`,
     /// the file as the typing left it, with `page` shown; it is recorded (and in a live session
     /// synced) so, and what came after is recorded after, as a step of its own. The file shown gets
-    /// what ending changed too. Returns the file as ending left `at`.
+    /// what ending changed too. A text the edits after `at` filled (an agent's batch set it) is
+    /// not taken away for being empty at `at`, nor its path given back. Returns the file as ending
+    /// left `at`.
     fn record_typing(&mut self, uid: u64, mut it: Interaction, at: &Arc<Document>, page: NodeId) -> Arc<Document> {
         let Some(i) = self.docs.iter().position(|d| d.uid == uid) else { return at.clone() };
         let te = it.edits_text.take();
         let ds = &mut self.docs[i];
+        let filled = te.as_ref().and_then(|te| ds.doc.node(te.id)).and_then(|n| n.kind.text()).is_some_and(|t| !t.characters.trim().is_empty());
         let shown = (
             std::mem::replace(&mut ds.doc, at.clone()),
             std::mem::replace(&mut ds.page, page),
@@ -137,7 +140,10 @@ impl Session {
             ds.interaction.replace(it),
         );
         let active = std::mem::replace(&mut self.active, i);
-        if let Err(e) = crate::textedit::end(self) {
+        // Filled, the session closes as it stands; a widget's field (its value goes to its plugin
+        // as editing ends) is not closed so, and ends as usual.
+        let ended = if filled { crate::textedit::checkpoint(self) } else { Ok(false) };
+        if let Err(e) = ended.and_then(|done| if done { Ok(()) } else { crate::textedit::end(self) }) {
             log::warn!("ending a text edit left behind failed: {e}");
         }
         self.active = active;
@@ -160,17 +166,31 @@ impl Session {
     /// text is typed in document `uid`, which was `before` on `page`: a step of its own, as made on
     /// where the typing began, and the typing goes on from there. So cancelling the typing (Escape,
     /// Dev Mode, an emptied new text) keeps the edit, and the typing is a step after it (#3925).
+    /// An edit of what the typing changed too comes after the typing so far, a step before it.
     pub(crate) fn record_beside_typing(&mut self, uid: u64, label: Option<&str>, before: &Arc<Document>, page: NodeId) {
         let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
         if ds.text_edit.is_none() || Arc::ptr_eq(before, &ds.doc) {
             return;
         }
         let Some(mut it) = ds.interaction.take_if(|it| it.edits_text.is_some()) else { return };
-        let start = carried(before, &ds.doc, &it.doc, page);
-        let shown = std::mem::replace(&mut ds.doc, start.clone());
-        let from = std::mem::replace(&mut it.doc, start);
-        if *from != *it.doc {
-            self.record(uid, label, from, it.selection.clone(), page);
+        let shown = ds.doc.clone();
+        if overlaps(before, &shown, &it.doc) {
+            // The edit changed what the typing changed (renamed the text being typed): the typing
+            // so far is a step before it, and goes on from after it.
+            ds.doc = before.clone();
+            let typed = std::mem::replace(&mut it.doc, shown.clone());
+            self.record(uid, Some(&it.label), typed, it.selection.clone(), page);
+            if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) {
+                ds.doc = shown.clone();
+            }
+            self.record(uid, label, before.clone(), it.selection.clone(), page);
+        } else {
+            let start = carried(before, &shown, &it.doc, page);
+            ds.doc = start.clone();
+            let from = std::mem::replace(&mut it.doc, start);
+            if *from != *it.doc {
+                self.record(uid, label, from, it.selection.clone(), page);
+            }
         }
         if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) {
             ds.doc = shown;
@@ -786,11 +806,12 @@ impl Session {
 }
 
 /// `onto` (`base` with other edits) with what turned `base` into `changed`, made on `page`: the
-/// layers that changed as `changed` has them, but a layer `onto` let go of stays gone, and a
-/// parent's list of layers keeps what `onto` took in or let go of beside what `changed` did.
+/// layers that changed as `changed` has them, but a layer `onto` let go of stays gone, and so does
+/// a layer `changed` took in under it, and a parent's list of layers keeps what `onto` took in or
+/// let go of beside what `changed` did.
 fn carried(base: &Document, changed: &Document, onto: &Document, page: NodeId) -> Arc<Document> {
     let mut step = crate::doc_state::Footprint::of(base, changed, page, page);
-    step.nodes.retain(|n| onto.contains(*n) || !base.contains(*n));
+    step.nodes.retain(|n| attached(base, changed, onto, *n));
     let mut doc = onto.clone();
     step.take_from(&mut doc, changed);
     for n in &step.nodes {
@@ -807,6 +828,24 @@ fn carried(base: &Document, changed: &Document, onto: &Document, page: NodeId) -
         }
     }
     Arc::new(doc)
+}
+
+/// Whether layer `n`, which `base` → `changed` changed, has a place in `onto` ([`carried`]): `onto`
+/// has it, or it is new and so is every layer above it up to one `onto` has.
+fn attached(base: &Document, changed: &Document, onto: &Document, n: NodeId) -> bool {
+    std::iter::once(n).chain(changed.ancestors(n)).find(|a| onto.contains(*a) || base.contains(*a)).is_none_or(|a| onto.contains(a))
+}
+
+/// Whether edit `base` → `changed` changed a layer that `onto` (`base` before other edits) also
+/// has, otherwise than `base` beyond its list of layers ([`carried`] merges those). A layer the
+/// other edits made (the text being typed, new) is theirs: an edit of it goes with them.
+fn overlaps(base: &Document, changed: &Document, onto: &Document) -> bool {
+    changed.changed_ids(base, usize::MAX).unwrap_or_default().into_iter().any(|n| {
+        let (Some(b), Some(o)) = (base.node(n), onto.node(n)) else { return false };
+        let mut o = o.clone();
+        o.children.clone_from(&b.children);
+        o != *b
+    })
 }
 
 /// The editing session of a text is still open while that text is no longer edited.

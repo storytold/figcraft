@@ -114,6 +114,10 @@ fn in_code(s: &Session) -> bool {
 /// Start editing text node `id` with the caret at `caret` (None = select all).
 pub fn begin(s: &mut Session, id: NodeId, caret: Option<usize>, created: bool) -> Result<()> {
     text_of(s, id)?;
+    // Another text's editing session ends first, as ending the edit does: never one step of both.
+    if s.ds()?.text_edit.as_ref().is_some_and(|te| te.id != id) {
+        end(s)?;
+    }
     s.begin_interaction("Edit text")?;
     // A widget's empty field showing its placeholder is edited empty, in the field's own colours.
     {

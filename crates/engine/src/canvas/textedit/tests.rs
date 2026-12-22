@@ -862,3 +862,35 @@ fn going_to_another_page_ends_editing_at_once() {
     s.execute("text.edit.insert", &json!({"text": "."})).unwrap();
     assert_eq!(data(&s, id).characters, "Hello!?.");
 }
+
+/// An agent's edit of the text being typed (a rename, a style) comes after the typing so far, a
+/// step of its own: the typing goes on after it, and undo and redo take each back and make it
+/// again apart (#3925).
+#[test]
+fn an_agents_edit_of_the_text_being_typed_is_a_step_apart_from_the_typing() {
+    for props in [json!({"name": "Agent's"}), json!({"fontSize": 30})] {
+        let (mut s, id) = setup("Hello");
+        let steps = s.ds().unwrap().history.undo.len();
+        let agents = |s: &Session| s.doc().unwrap().node(id).unwrap().name == "Agent's" || data(s, id).style.font_size > 24.0;
+        begin(&mut s, id, Some(5), false).unwrap();
+        insert(&mut s, "!").unwrap();
+        s.execute_as(Some("Claude"), "node.set", &json!({"id": id, "props": props})).unwrap();
+        assert!(agents(&s) && s.ds().unwrap().text_edit.is_some(), "{props}: typing goes on");
+        insert(&mut s, "?").unwrap();
+        end(&mut s).unwrap();
+        assert_eq!(s.ds().unwrap().history.undo.len(), steps + 3, "{props}: the typing, the agent's edit and the typing after it");
+        let state = |s: &Session| (data(s, id).characters, agents(s));
+        s.undo().unwrap();
+        assert_eq!(state(&s), ("Hello!".into(), true), "{props}");
+        s.undo().unwrap();
+        assert_eq!(state(&s), ("Hello!".into(), false), "{props}: the agent's edit alone");
+        s.undo().unwrap();
+        assert_eq!(state(&s), ("Hello".into(), false), "{props}: then the typing");
+        s.redo().unwrap();
+        assert_eq!(state(&s), ("Hello!".into(), false), "{props}: the typing again");
+        s.redo().unwrap();
+        assert_eq!(state(&s), ("Hello!".into(), true), "{props}: then the agent's edit");
+        s.redo().unwrap();
+        assert_eq!(state(&s), ("Hello!?".into(), true), "{props}");
+    }
+}
