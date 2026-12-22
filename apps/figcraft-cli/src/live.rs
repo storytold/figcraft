@@ -223,6 +223,11 @@ impl Backend for LiveBackend {
         self.route(|w| w.call(method, params), |h| h.call(method, p))
     }
 
+    fn call_within(&mut self, method: &str, params: Value, wait: std::time::Duration) -> Result<Value, String> {
+        let p = params.clone();
+        self.route(|w| w.call_within(method, params, wait), |h| h.call_within(method, p, wait))
+    }
+
     fn has_ui(&self) -> bool {
         matches!(self.live.current(), Some(Route::Window(_)))
     }

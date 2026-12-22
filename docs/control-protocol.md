@@ -526,17 +526,18 @@ command does the same.
 Closing a window closes its files, asking first when one has unsaved changes; the main window
 closing while others are open takes over one of them, and closing the last window quits.
 
-### `save.status {}`
+### `save.status {ticket}`
 
 The desktop app writes a `file.save` to a `.figcraft` path on a worker thread, in a hidden window
 too, so the window keeps answering while a large file is written. A save can still take longer than
-its request waits for a reply (60 s by default); the file is saved when it finishes. `save.status`
-answers `{saving, started, finished, last}`: whether a save is being written, how many control
-`file.save` requests were started and finished on the worker since the app started, and the answer
-of the last to finish (`{ok: true, result}` or `{ok: false, error}`, `null` before the first). A
-client that read `started` before its save and got no reply in time waits for `finished` to reach
-`started + 1` and reads `last`; `figcraft-cli mcp`'s `save_file` does this, for up to 10 minutes.
-Saves to a `.fig` copy or a file with no path run on the UI thread and aren't counted.
+its request waits for a reply (60 s by default); the file is saved when it finishes. A client that
+sends `engine.execute {command: "file.save", params, ticket}` with a `ticket` of its own (a unique
+string of up to 128 bytes) can ask how that save stands: `save.status {ticket}` answers
+`{state: "saving"}`, `{state: "done", ok: true, result}`, `{state: "done", ok: false, error}`, or
+`{state: "unknown"}` when no save with that ticket started on the worker (it expired in the queue
+before it started, failed before writing, or finished more than 15 minutes ago). Saves to a `.fig`
+copy or a file with no path run on the UI thread and are not tracked. `figcraft-cli mcp`'s
+`save_file` sends a ticket and, when the reply fails, asks about it for up to 10 minutes.
 
 ### `agent.folders {}`
 

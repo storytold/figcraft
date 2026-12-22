@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::time::{Duration, Instant};
 
 use egui::Context;
 use figcraft_engine::cmd::animation::GifJob;
@@ -23,9 +24,12 @@ use crate::control::{ControlReply, ControlRequest, in_document, render_png, rend
 use crate::i18n::{tr, trf};
 
 enum DoneSave {
-    Control { id: Value, reply: Sender<ControlReply>, result: Result<CompletedNativeSave, String> },
+    Control { id: Value, reply: Sender<ControlReply>, ticket: Option<String>, result: Result<CompletedNativeSave, String> },
     Ui(Result<CompletedNativeSave, String>),
 }
+
+/// When a ticketed save finished, and its answer.
+type Finished = (Instant, Result<Value, String>);
 
 /// Completion channel for background saves that need a fast UI-thread commit once their disk write
 /// finishes.
@@ -37,12 +41,10 @@ pub(crate) struct AsyncControl {
     /// that one is committed, whichever tab is in front by then, under the file access roots the
     /// choice was made in (an agent's shortcut keeps its own).
     save_again: Vec<(u64, Option<Arc<Roots>>)>,
-    /// The control channel's `file.save` requests started on a worker and finished, and the
-    /// answer of the last one to finish (`save.status`): a client whose reply came too late for it
-    /// learns how its save ended.
-    saves_started: u64,
-    saves_finished: u64,
-    last_save: Option<Result<Value, String>>,
+    /// The control channel's `file.save` requests that carried a `ticket` and started on a worker:
+    /// `None` while being written, then when it finished and its answer, kept [`TICKET_KEEP`]
+    /// (`save.status`). A client whose reply came too late learns how its own save ended.
+    tickets: Vec<(String, Option<Finished>)>,
     /// The video or GIF File ▸ Export animation as MP4… or as GIF…, File ▸ Export… or the
     /// timeline's Export button is writing, one at a time.
     video: Option<VideoExport>,
@@ -91,7 +93,7 @@ impl MotionJob {
 impl Default for AsyncControl {
     fn default() -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
-        Self { tx, rx, in_flight: 0, save_again: Vec::new(), saves_started: 0, saves_finished: 0, last_save: None, video: None }
+        Self { tx, rx, in_flight: 0, save_again: Vec::new(), tickets: Vec::new(), video: None }
     }
 }
 
@@ -126,10 +128,11 @@ pub(crate) fn finish_saves(app: &mut FigApp) {
 fn finish(app: &mut FigApp, done: DoneSave) {
     app.async_control.in_flight = app.async_control.in_flight.saturating_sub(1);
     match done {
-        DoneSave::Control { id, reply, result } => {
+        DoneSave::Control { id, reply, ticket, result } => {
             let res = result.map(|saved| saved.commit(&mut app.session));
-            app.async_control.saves_finished += 1;
-            app.async_control.last_save = Some(res.clone());
+            if let Some(entry) = app.async_control.tickets.iter_mut().find(|(t, _)| Some(t) == ticket.as_ref()) {
+                entry.1 = Some((Instant::now(), res.clone()));
+            }
             let _ = reply.send(ControlReply { id, result: res });
         }
         DoneSave::Ui(Ok(saved)) => {
@@ -316,15 +319,25 @@ pub(crate) fn try_dispatch_save(app: &mut FigApp, ctx: &Context, r: ControlReque
     if is_save(&r) { dispatch_save(app, ctx, r) } else { Some(r) }
 }
 
-/// `save.status`: whether a save is being written, how many of the control channel's saves were
-/// started and finished on a worker, and the answer of the last to finish (`{ok, result | error}`).
-pub(crate) fn save_status(app: &FigApp) -> Value {
-    let c = &app.async_control;
-    let last = c.last_save.as_ref().map(|r| match r {
-        Ok(result) => json!({"ok": true, "result": result}),
-        Err(error) => json!({"ok": false, "error": error}),
-    });
-    json!({"saving": c.has_in_flight(), "started": c.saves_started, "finished": c.saves_finished, "last": last})
+/// How long a ticketed save's answer is kept after it finished: longer than a client waits for it.
+const TICKET_KEEP: Duration = Duration::from_secs(15 * 60);
+
+/// The `ticket` a `file.save` request carries for `save.status`: its client's own short id.
+fn ticket(r: &ControlRequest) -> Option<String> {
+    r.params.get("ticket").and_then(Value::as_str).filter(|t| !t.is_empty() && t.len() <= 128).map(str::to_string)
+}
+
+/// `save.status {ticket}`: how the save that carried `ticket` stands: `{state: "saving"}`,
+/// `{state: "done", ok: true, result}`, `{state: "done", ok: false, error}`, or `{state: "unknown"}`
+/// when none with it started on a worker (it never started, or finished too long ago).
+pub(crate) fn save_status(app: &FigApp, p: &Value) -> Result<Value, String> {
+    let ticket = p.get("ticket").and_then(Value::as_str).ok_or("`ticket` required")?;
+    Ok(match app.async_control.tickets.iter().find(|(t, _)| t == ticket) {
+        None => json!({"state": "unknown"}),
+        Some((_, None)) => json!({"state": "saving"}),
+        Some((_, Some((_, Ok(result))))) => json!({"state": "done", "ok": true, "result": result}),
+        Some((_, Some((_, Err(error))))) => json!({"state": "done", "ok": false, "error": error}),
+    })
 }
 
 fn is_video_export(r: &ControlRequest) -> bool {
@@ -400,19 +413,25 @@ fn dispatch_save(app: &mut FigApp, ctx: &Context, r: ControlRequest) -> Option<C
     match prepared {
         Ok(Some(prepared)) => {
             let tx = app.async_control.tx.clone();
+            let ticket = ticket(&r);
             let id = r.id;
             let reply = r.reply;
             let id_bg = id.clone();
             let reply_bg = reply.clone();
+            let ticket_bg = ticket.clone();
             let repaint = ctx.clone();
             let spawned = std::thread::Builder::new().name("figcraft-mcp-save".into()).stack_size(figcraft_render::RENDER_STACK).spawn(move || {
-                let _ = tx.send(DoneSave::Control { id: id_bg, reply: reply_bg, result: write(prepared, roots.as_ref()) });
+                let _ = tx.send(DoneSave::Control { id: id_bg, reply: reply_bg, ticket: ticket_bg, result: write(prepared, roots.as_ref()) });
                 repaint.request_repaint();
             });
             match spawned {
                 Ok(_) => {
                     app.async_control.in_flight += 1;
-                    app.async_control.saves_started += 1;
+                    if let Some(ticket) = ticket {
+                        let tickets = &mut app.async_control.tickets;
+                        tickets.retain(|(t, done)| *t != ticket && done.as_ref().is_none_or(|(at, _)| at.elapsed() < TICKET_KEEP));
+                        tickets.push((ticket, None));
+                    }
                     None
                 }
                 Err(err) => {

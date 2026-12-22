@@ -15,6 +15,12 @@ pub trait Backend {
     /// Call one method. `Ok` carries the `result`, `Err` the error message.
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String>;
 
+    /// [`Backend::call`], waiting at most `wait` for the answer. The default waits as `call` does:
+    /// right for a backend that answers at once.
+    fn call_within(&mut self, method: &str, params: Value, _wait: Duration) -> Result<Value, String> {
+        self.call(method, params)
+    }
+
     /// True when a real UI window is attached (`ui.screenshot` captures the window).
     fn has_ui(&self) -> bool;
 
@@ -161,6 +167,11 @@ impl Attached {
         &self.addr
     }
 
+    /// How long a reply is read for: the app answers within its timeout; leave headroom.
+    fn read_timeout(&self) -> Duration {
+        self.timeout.unwrap_or(Duration::from_secs(60)).saturating_add(Duration::from_secs(30))
+    }
+
     fn reconnect(&mut self) -> std::io::Result<()> {
         self.conn = None;
         let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, format!("cannot resolve {}", self.addr));
@@ -168,8 +179,7 @@ impl Attached {
             match TcpStream::connect_timeout(&sa, Duration::from_millis(800)) {
                 Ok(s) => {
                     s.set_nodelay(true).ok();
-                    // The app answers within its timeout; leave headroom.
-                    s.set_read_timeout(Some(self.timeout.unwrap_or(Duration::from_secs(60)).saturating_add(Duration::from_secs(30)))).ok();
+                    s.set_read_timeout(Some(self.read_timeout())).ok();
                     let read = s.try_clone()?;
                     self.conn = Some((BufReader::new(read), s));
                     if let Some(token) = self.challenge.clone() {
@@ -249,6 +259,29 @@ impl Attached {
 
 impl Backend for Attached {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.request(method, params, None)
+    }
+
+    fn call_within(&mut self, method: &str, params: Value, wait: Duration) -> Result<Value, String> {
+        self.request(method, params, Some(wait))
+    }
+
+    fn has_ui(&self) -> bool {
+        true
+    }
+
+    fn describe(&self) -> String {
+        if self.challenge.is_some() {
+            return format!("the open FigCraft window at {}", self.addr);
+        }
+        format!("attached to the FigCraft app at {}", self.addr)
+    }
+}
+
+impl Attached {
+    /// One request, its answer waited for `wait` at most (the app asked to wait as long), else as
+    /// long as the connection does.
+    fn request(&mut self, method: &str, params: Value, wait: Option<Duration>) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id += 1;
         let params = match &self.within {
@@ -257,7 +290,7 @@ impl Backend for Attached {
         };
         let mut line = json!({"id": id, "method": method, "params": params});
         if let Some(fields) = line.as_object_mut() {
-            if let Some(t) = self.timeout {
+            if let Some(t) = wait.or(self.timeout) {
                 fields.insert("timeoutMs".into(), json!(u64::try_from(t.as_millis()).unwrap_or(u64::MAX)));
             }
             if let Some(token) = &self.token {
@@ -278,6 +311,12 @@ impl Backend for Attached {
             let how = if self.challenge.is_some() { "" } else { "; start it with `figcraft --control PORT`" };
             self.reconnect().map_err(|e| format!("FigCraft app at {} is not reachable: {e} (request was not sent{how})", self.addr))?;
         }
+        // Not even an app that ignores `timeoutMs` holds the caller past `wait` (a zero timeout is refused).
+        // Set on the handle that reads: on Windows each handle of a socket keeps its own.
+        let read_for = |r: &BufReader<TcpStream>, t: Duration| r.get_ref().set_read_timeout(Some(t.max(Duration::from_millis(1)))).ok();
+        if let (Some(wait), Some((reader, _))) = (wait, &self.conn) {
+            read_for(reader, wait);
+        }
         // A lost reply does not mean the app failed to apply the request.
         let reply = self.roundtrip(&line).map_err(|e| {
             self.conn = None;
@@ -286,23 +325,15 @@ impl Backend for Attached {
                 self.addr
             )
         })?;
+        if let (Some(_), Some((reader, _))) = (wait, &self.conn) {
+            read_for(reader, self.read_timeout());
+        }
         let v: Value = serde_json::from_str(reply.trim()).map_err(|e| format!("bad reply from the app: {e}"))?;
         if v.get("ok").and_then(Value::as_bool) == Some(true) {
             Ok(v.get("result").cloned().unwrap_or(Value::Null))
         } else {
             Err(v.get("error").and_then(Value::as_str).unwrap_or("unknown error").to_string())
         }
-    }
-
-    fn has_ui(&self) -> bool {
-        true
-    }
-
-    fn describe(&self) -> String {
-        if self.challenge.is_some() {
-            return format!("the open FigCraft window at {}", self.addr);
-        }
-        format!("attached to the FigCraft app at {}", self.addr)
     }
 }
 

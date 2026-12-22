@@ -423,7 +423,11 @@ fn a_hidden_window_answers_at_once() {
         reply: tx.clone(),
         state: Default::default(),
     };
-    h.app.control_queue.push(request(1, "engine.execute", json!({"command": "file.save", "params": {"path": path.to_string_lossy()}})));
+    h.app.control_queue.push(request(
+        1,
+        "engine.execute",
+        json!({"command": "file.save", "params": {"path": path.to_string_lossy()}, "ticket": "mine"}),
+    ));
     h.app.control_queue.push(request(2, "ui.inspect", json!({})));
     h.app.control_queue.push(request(3, "ui.screenshot", json!({"path": dir.join("shot.png").to_string_lossy()})));
     let mut hidden = RawInput::default();
@@ -435,15 +439,15 @@ fn a_hidden_window_answers_at_once() {
     assert_eq!(inspected.id, json!(2));
     assert!(inspected.result.is_ok(), "the interface's state: {:?}", inspected.result);
     assert!(rx.try_recv().is_err(), "the save is still being written, and a capture queues for a forced hidden paint");
-    let status = crate::control::handle(&mut h.app, &ctx, "save.status", &json!({})).unwrap();
-    assert_eq!((status["started"].as_u64(), status["finished"].as_u64()), (Some(1), Some(0)), "{status}");
+    let mut status = |ticket: &str| crate::control::handle(&mut h.app, &ctx, "save.status", &json!({"ticket": ticket})).unwrap();
+    assert_eq!(status("mine")["state"], "saving");
+    assert_eq!(status("theirs")["state"], "unknown", "another client's ticket isn't this save");
     crate::control_async::finish_saves(&mut h.app);
     let saved = rx.try_recv().unwrap();
     assert_eq!(saved.id, json!(1));
     assert!(saved.result.is_ok() && path.exists(), "saved while hidden: {:?}", saved.result);
-    let status = crate::control::handle(&mut h.app, &ctx, "save.status", &json!({})).unwrap();
-    assert_eq!(status["finished"], status["started"], "{status}");
-    assert_eq!((status["saving"].as_bool(), &status["last"]["result"]), (Some(false), &saved.result.unwrap()), "how it ended: {status}");
+    let done = crate::control::handle(&mut h.app, &ctx, "save.status", &json!({"ticket": "mine"})).unwrap();
+    assert_eq!((&done["state"], &done["ok"], &done["result"]), (&json!("done"), &json!(true), &saved.result.unwrap()), "how it ended: {done}");
     assert_eq!(h.app.capture.shots.len(), 1, "one admitted capture");
     assert!(h.app.control_queue.is_empty(), "nothing waits for the window");
     // Its deadline expires it once, with the same error the transport used to get.

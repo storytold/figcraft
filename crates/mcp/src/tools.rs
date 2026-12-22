@@ -528,12 +528,24 @@ struct InDocument<'a> {
     document: Value,
 }
 
-impl Backend for InDocument<'_> {
-    fn call(&mut self, method: &str, mut params: Value) -> Result<Value, String> {
+impl InDocument<'_> {
+    fn named(&self, mut params: Value) -> Value {
         if let Some(o) = params.as_object_mut() {
             o.insert("document".into(), self.document.clone());
         }
+        params
+    }
+}
+
+impl Backend for InDocument<'_> {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let params = self.named(params);
         self.inner.call(method, params)
+    }
+
+    fn call_within(&mut self, method: &str, params: Value, wait: std::time::Duration) -> Result<Value, String> {
+        let params = self.named(params);
+        self.inner.call_within(method, params, wait)
     }
 
     fn has_ui(&self) -> bool {
@@ -1462,14 +1474,13 @@ fn save_file(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, 
         Some(p) => json!({"path": p}),
         None => json!({}),
     };
-    // The app's count of saves begun before this one; `None` from a backend that doesn't keep it.
-    let before = b.call("save.status", json!({})).ok().and_then(|s| s["started"].as_u64());
-    match exec(b, "file.save", params) {
+    // This save's own id, so its outcome can be asked for when the reply comes too late (#3926).
+    let ticket = craft_automation::security::generate_nonce().ok();
+    match b.call("engine.execute", json!({"command": "file.save", "params": params, "ticket": ticket})) {
         Ok(v) => Ok(ToolResult::json(&v)),
-        // A large file can take longer to write than the app's reply may wait (#3926).
-        Err(late) => match before {
-            Some(before) => finished_save(b, before + 1, late, SAVE_POLL, SAVE_WAIT).map(|v| ToolResult::json(&v)),
-            None => Err(late),
+        Err(error) => match ticket {
+            Some(ticket) => finished_save(b, &ticket, error, SAVE_POLL, SAVE_WAIT).map(|v| ToolResult::json(&v)),
+            None => Err(error),
         },
     }
 }
@@ -1479,35 +1490,34 @@ fn save_file(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, 
 const SAVE_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 const SAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 
-/// How save number `ours` ended, waited for up to `wait`; `error` (what the save itself answered)
-/// when it never started or the app can't say.
-fn finished_save(b: &mut dyn Backend, ours: u64, error: String, poll: std::time::Duration, wait: std::time::Duration) -> Result<Value, String> {
+/// How the save that carried `ticket` ended, waited for up to `wait`; `error` (what the save itself
+/// answered) when it never started on the app's worker or the app can't say.
+fn finished_save(b: &mut dyn Backend, ticket: &str, error: String, poll: std::time::Duration, wait: std::time::Duration) -> Result<Value, String> {
     let until = std::time::Instant::now() + wait;
+    let mut saving = false;
     loop {
-        let Ok(status) = b.call("save.status", json!({})) else { return Err(error) };
-        let count = |key: &str| status[key].as_u64().unwrap_or(0);
-        if count("started") < ours {
-            return Err(error);
-        }
-        if count("finished") == ours {
-            let last = &status["last"];
-            return match last["ok"].as_bool() {
-                Some(true) => Ok(last["result"].clone()),
-                _ => Err(last["error"].as_str().unwrap_or(&error).to_string()),
-            };
-        }
-        if count("finished") > ours {
-            return Err(
-                "the save finished, but another save finished after it before its outcome was read: check the file before saving again".into()
-            );
-        }
-        if std::time::Instant::now() >= until {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
             return Err(format!(
-                "the app is still writing the file after {} s more: it will be saved when it finishes. Check the file before saving again",
+                "{error}. After {} s more the app is still writing the file or can't say how the save ended: check the file before saving again",
                 wait.as_secs()
             ));
         }
-        std::thread::sleep(poll);
+        match b.call_within("save.status", json!({"ticket": ticket}), left) {
+            Ok(status) if status["state"] == "saving" => saving = true,
+            Ok(status) if status["state"] == "done" => {
+                return match status["ok"].as_bool() {
+                    Some(true) => Ok(status["result"].clone()),
+                    _ => Err(status["error"].as_str().unwrap_or(&error).to_string()),
+                };
+            }
+            // A save being written that the app can't answer for just now is asked about again.
+            Err(_) if saving => {}
+            // Never started on the worker (it expired in the queue, or failed first), or an app
+            // without `save.status`: the save's own answer stands.
+            _ => return Err(error),
+        }
+        std::thread::sleep(poll.min(until.saturating_duration_since(std::time::Instant::now())));
     }
 }
 
@@ -1578,3 +1588,7 @@ fn type_text(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, 
         None => b.call("ui.type", json!({"text": text})).map(|v| ToolResult::json(&v)),
     }
 }
+
+#[cfg(test)]
+#[path = "tools_tests.rs"]
+mod tests;

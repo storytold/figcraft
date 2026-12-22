@@ -78,14 +78,26 @@ struct AsAgent<'a> {
     agent: &'a str,
 }
 
-impl Backend for AsAgent<'_> {
-    fn call(&mut self, method: &str, mut params: Value) -> Result<Value, String> {
+impl AsAgent<'_> {
+    fn signed(&self, method: &str, mut params: Value) -> Value {
         if method == "engine.execute"
             && let Some(p) = params.as_object_mut()
         {
             p.insert("agent".into(), json!(self.agent));
         }
+        params
+    }
+}
+
+impl Backend for AsAgent<'_> {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let params = self.signed(method, params);
         self.inner.call(method, params)
+    }
+
+    fn call_within(&mut self, method: &str, params: Value, wait: std::time::Duration) -> Result<Value, String> {
+        let params = self.signed(method, params);
+        self.inner.call_within(method, params, wait)
     }
 
     fn has_ui(&self) -> bool {

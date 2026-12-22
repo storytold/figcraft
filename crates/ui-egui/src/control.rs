@@ -1767,7 +1767,7 @@ fn handle_method(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Re
     // The window's saves, whichever tab a `document` names.
     #[cfg(not(target_arch = "wasm32"))]
     if method == "save.status" {
-        return Ok(crate::control_async::save_status(app));
+        return crate::control_async::save_status(app, p);
     }
     if !DOCUMENT_METHODS.contains(&method) {
         front_only(&app.session, app.session.ds().ok().map(|d| d.uid), method, p)?;

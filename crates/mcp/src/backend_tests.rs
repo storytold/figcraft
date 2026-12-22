@@ -70,6 +70,18 @@ fn a_raised_timeout_is_asked_for_on_each_request() {
     assert_eq!(lines[1]["timeoutMs"], 300_000, "{:?}", lines[1]);
 }
 
+/// #3926: a call given a wait asks the app for it and gives up on an app that never answers then.
+#[test]
+fn a_bounded_call_gives_up_on_an_app_that_never_answers() {
+    let (port, done, fake) = fake_app(vec![Vec::new()]);
+    let mut app = Attached::port(port).unwrap();
+    let wait = Duration::from_millis(200);
+    let since = std::time::Instant::now();
+    assert!(app.call_within("save.status", json!({}), wait).is_err());
+    assert!(since.elapsed() < Duration::from_secs(10), "well before the connection's own 90 s: {:?}", since.elapsed());
+    finish(done, fake, 1);
+}
+
 #[test]
 fn an_oversized_reply_is_refused_and_the_next_call_reconnects() {
     let (port, done, fake) = fake_app(vec![vec![b'x'; 200], ok_reply("fine")]);
