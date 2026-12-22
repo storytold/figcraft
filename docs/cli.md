@@ -336,7 +336,7 @@ Runs commands in a headless session (a new document, or `--in`), printing one JS
 
 The script groups document edits into **one undo step**, like running the same commands through
 `command.batch` (the MCP tool `batch`, the control channel, and plugins). A step key
-other than `command`, `params` and `as`, or a parameter the command's doc (`figcraft-cli commands`)
+other than `command`, `params` and `as`, or a parameter the command's doc (`figcraft-cli commands ID`)
 doesn't list, fails the script with an error naming it (`ids` and `id` are always taken). A step named
 with `"as"` can be used by later steps: `{"$ref": "name"}` in a step's params is the `id` in that
 step's result (`{"$step": n}` does the same by zero-based position), and `"field"` takes another key
@@ -427,7 +427,8 @@ the flags leave the output identical when nothing strays outside the roots.
 ### `commands [ID]... [--all] [--json] [--filter TEXT]`
 
 Without arguments, an overview short enough to read whole: every command id, one line per prefix
-(`node: create (Create layer), …`), with its label where that says more than the id.
+(`node: create (Create layer), …`), with its label unless every word of the label is already in the id (`branch: merge` for Merge
+branch, but `select: next (Select next sibling)`).
 `commands node.create node.set` shows those commands with their label, shortcut, undoable flag
 (`*`) and parameter docs; an unknown id exits 1 and names the ids it may have meant.
 `--filter TEXT` finds the commands whose id or label contains the text, or else whose parameter docs

@@ -120,6 +120,10 @@ fn commands_start_short_and_explain_ids() {
     assert_eq!(overview.code, 0);
     assert!(overview.out.len() < 20_000 && all.out.len() > 5 * overview.out.len(), "{} vs {}", overview.out.len(), all.out.len());
     assert!(overview.out.lines().any(|l| l.starts_with("node: ") && l.contains("create")), "{}", overview.out);
+    // A label that says more than its id stays; one that only restates it goes.
+    assert!(overview.out.lines().any(|l| l.starts_with("select: ") && l.contains("next (Select next sibling)")), "{}", overview.out);
+    assert!(overview.out.lines().any(|l| l.starts_with("layout: ") && l.contains("add (Add auto layout)")), "{}", overview.out);
+    assert!(overview.out.lines().any(|l| l.starts_with("branch: ") && l.contains("merge,")), "{}", overview.out);
 
     let filtered = invoke(["commands", "--filter", "variable"]);
     assert_eq!(filtered.code, 0);

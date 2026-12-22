@@ -179,15 +179,16 @@ fn commands(a: &args::CommandsArgs, io: &mut Io) -> CliResult<i32> {
     Ok(0)
 }
 
-/// Every command id, a line per prefix, with its label where that says more than the id
-/// (`node: create (Create layer), …`, but `branch: merge, …` for Merge branch).
+/// Every command id, a line per prefix, with its label unless each of its words is already in the
+/// id (`select: next (Select next sibling), …`, but `branch: merge, …` for Merge branch).
 fn overview(io: &mut Io) {
     let all = figcraft_engine::all_commands();
-    let letters = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
     let mut groups: std::collections::BTreeMap<&str, Vec<String>> = std::collections::BTreeMap::new();
     for c in all {
         let (prefix, rest) = c.id.split_once('.').unwrap_or(("", c.id));
-        let entry = if letters(c.label).contains(&letters(rest)) { rest.to_string() } else { format!("{rest} ({})", c.label) };
+        let id = c.id.to_lowercase();
+        let restates = c.label.split(|ch: char| !ch.is_alphanumeric()).all(|w| id.contains(&w.to_lowercase()));
+        let entry = if restates { rest.to_string() } else { format!("{rest} ({})", c.label) };
         groups.entry(prefix).or_default().push(entry);
     }
     for (prefix, entries) in groups {
