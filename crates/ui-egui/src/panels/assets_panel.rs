@@ -2037,7 +2037,8 @@ fn enabled_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
     }
     for (id, assets) in missing {
         hint(ui, id);
-        hint(ui, &assets.join(", "));
+        let labels: Vec<_> = assets.iter().map(|a| trf("{kind} {name}", &[("kind", &tr(a.kind)), ("name", &a.name)])).collect();
+        hint(ui, &labels.join(", "));
         if !doc.libraries.enabled.is_empty() {
             ui.push_id(id, |ui| {
                 let anchor = start_row(ui, |ui| crate::widgets::button(ui, tr("Swap library"), false, true));
@@ -2845,7 +2846,7 @@ mod tests {
         click(&mut u, button);
         let target = at(&mut u, "Swap to Replacement");
         click(&mut u, target);
-        at(&mut u, "component Card");
+        at(&mut u, "Component Card");
         u.app.session.undo().unwrap();
         assert_eq!(u.app.session.doc().unwrap().libraries, before);
         std::fs::remove_dir_all(dir).unwrap();

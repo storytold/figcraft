@@ -835,7 +835,8 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
         }
         v
     });
-    let missing: Vec<Value> = missing_libraries(doc).map(|(id, assets)| json!({"id": id, "assets": assets})).collect();
+    let missing: Vec<Value> =
+        missing_libraries(doc).map(|(id, assets)| json!({"id": id, "assets": assets.iter().map(ToString::to_string).collect::<Vec<_>>()})).collect();
     let mut res = json!({"libraries": out, "missing": missing, "published": published});
     if with_assets {
         let (def, all) = (default_selection(doc, doc.published.as_ref().map(|l| &l.manifest)), publishable(doc));

@@ -26,6 +26,8 @@ impl Drop for Fixture {
 fn library(path: &str, title: &str, color: &str, names: &[&str]) -> String {
     let mut s = Session::new();
     run(&mut s, "file.rename", json!({"name": title}));
+    run(&mut s, "variable.createCollection", json!({"name": "Palette"}));
+    run(&mut s, "variable.create", json!({"collection": "Palette", "name": "Accent", "type": "color", "value": color}));
     run(&mut s, "style.create", json!({"type": "paint", "name": "Brand", "value": [{"type": "solid", "color": color}]}));
     for (i, name) in names.iter().enumerate() {
         let f = id(&run(&mut s, "frame.create", json!({"x": 100 * i, "y": 0, "width": 40, "height": 40, "name": name})));
@@ -47,6 +49,48 @@ fn library_of_instance(s: &Session, inst: NodeId) -> Option<String> {
 
 fn fill(s: &Session, inst: NodeId) -> String {
     s.doc().unwrap().node(inst).unwrap().fills[0].solid_color().unwrap().to_hex()
+}
+
+#[test]
+fn unmatched_instance_keeps_its_local_alias_chain() {
+    let dir = Fixture(std::env::temp_dir().join(format!("figcraft-recovery-alias-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let path = |name: &str| dir.0.join(name).to_string_lossy().into_owned();
+    let a = library(&path("a.figcraft"), "A", "#0000ff", &["Button", "Card"]);
+    let b = library(&path("b.figcraft"), "B", "#00ff00", &["Button"]);
+    let mut s = Session::new();
+    run(&mut s, "library.add", json!({"path": path("a.figcraft")}));
+    let button = id(&run(&mut s, "library.place", json!({"library": a, "component": "Button"})));
+    let card = id(&run(&mut s, "library.place", json!({"library": a, "component": "Card"})));
+    run(&mut s, "variable.createCollection", json!({"name": "Local"}));
+    for name in ["Brand", "Card fill", "Swatch fill"] {
+        run(&mut s, "variable.create", json!({"collection": "Local", "name": name, "type": "color", "value": "#ffffff"}));
+    }
+    for name in ["Brand", "Swatch fill"] {
+        run(&mut s, "library.aliasVariable", json!({"library": a, "variable": name, "alias": "Accent"}));
+    }
+    run(&mut s, "variable.set", json!({"variable": "Card fill", "value": {"alias": "Brand"}}));
+    run(&mut s, "variable.bind", json!({"id": card, "field": "fill", "variable": "Card fill"}));
+    let swatch = id(&run(&mut s, "shape.rectangle", json!({"x": 200, "y": 0, "width": 10, "height": 10})));
+    run(&mut s, "variable.bind", json!({"id": swatch, "field": "fill", "variable": "Swatch fill"}));
+    run(&mut s, "library.remove", json!({"id": a}));
+    run(&mut s, "file.saveAs", json!({"path": path("design.figcraft")}));
+
+    let mut s = Session::empty();
+    run(&mut s, "file.open", json!({"path": path("design.figcraft")}));
+    run(&mut s, "library.add", json!({"path": path("b.figcraft")}));
+    let variables = s.doc().unwrap().variables.clone();
+    let r = run(&mut s, "library.swap", json!({"from": a, "to": b}));
+    assert_eq!(r["unmatched"], json!(["component Card"]));
+    assert_eq!(library_of_instance(&s, button).as_deref(), Some(b.as_str()));
+    assert_eq!(library_of_instance(&s, card).as_deref(), Some(a.as_str()));
+    assert_eq!(s.doc().unwrap().variables.get("Brand"), variables.get("Brand"), "the local alias still reads A's accent");
+    assert_eq!(fill(&s, card), "0000FF");
+    assert_eq!(fill(&s, swatch), "00FF00");
+    s.undo().unwrap();
+    assert_eq!(library_of_instance(&s, button).as_deref(), Some(a.as_str()));
+    assert_eq!(s.doc().unwrap().variables, variables);
+    assert_eq!(fill(&s, swatch), "0000FF");
 }
 
 #[test]
