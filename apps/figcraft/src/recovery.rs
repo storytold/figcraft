@@ -65,6 +65,8 @@ pub struct Recovery {
     _lock: File,
     /// What was copied of each document, and the write in flight.
     written: HashMap<u64, Copy>,
+    /// Untouched copies already written by the pre-quit check.
+    clean_written: HashMap<u64, Vec<u64>>,
     /// Copies dropped while their write was in flight (by document): a helper thread waits for the
     /// write and removes the copy, so the UI thread never waits on a slow write.
     stale: Vec<(u64, JoinHandle<()>)>,
@@ -247,6 +249,8 @@ enum Until {
     Session(u64),
     /// Opened as document `uid`: this run's own copy of it (or its save or close).
     Copied(u64),
+    /// An untouched tab still available to Restore last session.
+    Clean(String),
 }
 
 /// What [`recover_all`] brought back.
@@ -278,7 +282,16 @@ impl Recovery {
                 }
             };
             let images = Arc::new(Images::new(dir.join(IMAGES)));
-            Some(Self { dir, _lock: lock, written: HashMap::new(), stale: Vec::new(), next: 0.0, waiting: Vec::new(), images })
+            Some(Self {
+                dir,
+                _lock: lock,
+                written: HashMap::new(),
+                clean_written: HashMap::new(),
+                stale: Vec::new(),
+                next: 0.0,
+                waiting: Vec::new(),
+                images,
+            })
         })
     }
 
@@ -302,7 +315,7 @@ impl Recovery {
         // A join on its way settles within its timeouts: look again soon. A copy waiting for this
         // run's own is looked at again with the next copies.
         let joining = self.waiting.iter().any(|w| matches!(w.until, Until::Session(_)));
-        let settling = if joining { Some(0.5) } else { (!self.waiting.is_empty()).then_some(INTERVAL) };
+        let settling = if joining { Some(0.5) } else { self.waiting.iter().any(|w| matches!(w.until, Until::Copied(_))).then_some(INTERVAL) };
         if now < self.next {
             return self.pending(s).then_some(self.next - now).or(settling);
         }
@@ -328,6 +341,7 @@ impl Recovery {
         let all_safe = s.docs.iter().all(|d| self.safe(s, d));
         let (done, waiting): (Vec<Waiting>, Vec<Waiting>) = std::mem::take(&mut self.waiting).into_iter().partition(|w| match w.until {
             Until::Session(_) => joined(w) && all_safe,
+            Until::Clean(ref key) => !s.restore.clean_copies.contains_key(key),
             Until::Copied(uid) => s.docs.iter().find(|d| d.uid == uid).is_none_or(|d| self.safe(s, d)),
         });
         self.waiting = waiting;
@@ -374,6 +388,9 @@ impl Recovery {
                     self.cancel_in_flight(d.uid, w, path, wait);
                 }
                 continue;
+            }
+            if self.clean_written.remove(&d.uid).is_some() {
+                remove_copy(&self.dir.join(format!("{}.clean.figcraft", d.uid)));
             }
             // A dropped copy's cleanup would remove the new copy: it ends first.
             if let Some(k) = self.stale.iter().position(|(uid, _)| *uid == d.uid) {
@@ -467,11 +484,16 @@ impl Recovery {
     /// answers `false`, and the quit asks.
     pub fn keep_all(&mut self, s: &Session) -> bool {
         self.write(s, true);
-        // The copy must be of the document as it is now: an older copy that was written before a
-        // later write failed doesn't count.
-        s.docs
-            .iter()
-            .all(|d| !needs_copy(s, d) || self.written.get(&d.uid).is_some_and(|w| w.flight.is_none() && w.done.as_deref() == Some(&*stamp(s, d))))
+        s.docs.iter().filter(|d| needs_copy(s, d) || s.keep_clean_tab(d)).all(|d| self.kept_copy(s, d))
+    }
+
+    /// Only the latest revision qualifies for a tab in the quit snapshot.
+    fn kept_copy(&mut self, s: &Session, d: &DocState) -> bool {
+        if s.keep_clean_tab(d) {
+            self.write_clean(s, d)
+        } else {
+            self.written.get(&d.uid).is_some_and(|w| w.flight.is_none() && w.done.as_deref() == Some(&*stamp(s, d)))
+        }
     }
 
     /// Test hook: pretend a write of `uid` at `revision` is in flight in `writer`.
@@ -493,9 +515,10 @@ impl Recovery {
     }
 
     /// Keep the documents named by the quit snapshot, or remove the run's copies on a normal quit.
-    pub fn quit(mut self, s: &Session, asked: bool) {
-        if !Self::keeps_tabs(s, asked) {
-            return self.finish();
+    pub fn quit(mut self, s: &Session, discard: bool) -> Option<(Self, HashSet<u64>)> {
+        if discard || !s.docs.iter().any(|d| needs_copy(s, d) || s.keep_clean_tab(d)) {
+            self.finish();
+            return None;
         }
         // Saved or closed documents' cancelled writes end and are removed first: past the exit
         // their copies would stay and reopen at the next start, as if unsaved.
@@ -504,26 +527,29 @@ impl Recovery {
         }
         self.write(s, true);
         self.settle(s);
-        for d in s.docs.iter().filter(|d| Self::keep_clean(s, d)) {
-            let path = self.dir.join(format!("{}.clean.figcraft", d.uid));
-            let (doc, versions, branches) = recovery_copy(s, d);
-            if !write_atomic(&path, d.uid, &doc, &versions, &branches, &self.images, None) {
-                log::warn!("recovery: can't keep clean tab in {}", path.display());
-            }
-        }
+        let kept = s.docs.iter().filter(|d| self.kept_copy(s, d)).map(|d| d.uid).collect();
+        Some((self, kept))
     }
 
-    /// Untouched local tabs have no periodic copy. Keep their full document on a keep-enabled quit.
-    fn keep_clean(s: &Session, d: &DocState) -> bool {
-        s.prefs.keep_unsaved && d.branch_of.is_none() && d.path.is_none() && s.saved_tab(d).is_none() && !needs_copy(s, d)
-    }
-
-    /// Closing a clean window skips the unsaved-changes question, even with the preference on.
-    pub fn keeps_tabs(s: &Session, discard: bool) -> bool {
-        if s.docs.iter().any(|d| needs_copy(s, d)) {
-            return !discard;
+    fn write_clean(&mut self, s: &Session, d: &DocState) -> bool {
+        // An earlier dirty copy's cleanup releases this uid's images.
+        if let Some(k) = self.stale.iter().position(|(uid, _)| *uid == d.uid) {
+            let _ = self.stale.swap_remove(k).1.join();
         }
-        s.docs.iter().any(|d| Self::keep_clean(s, d))
+        let path = self.dir.join(format!("{}.clean.figcraft", d.uid));
+        let stamp = stamp(s, d);
+        if self.clean_written.get(&d.uid) == Some(&stamp) && path.is_file() {
+            return true;
+        }
+        let (doc, versions, branches) = recovery_copy(s, d);
+        let ok = write_atomic(&path, d.uid, &doc, &versions, &branches, &self.images, None);
+        if ok {
+            self.clean_written.insert(d.uid, stamp);
+        } else {
+            self.clean_written.remove(&d.uid);
+            log::warn!("recovery: can't keep clean tab in {}", path.display());
+        }
+        ok
     }
 
     /// A normal quit: the documents were saved or their changes discarded on purpose. (Earlier
@@ -858,6 +884,18 @@ pub fn recover_all(root: &Path, s: &mut Session) -> Recovered {
         if file.extension().is_none_or(|e| e != "figcraft") {
             return;
         }
+        if let Some(stem) = file.file_stem().and_then(|s| s.to_str()).and_then(|s| s.strip_suffix(".clean")) {
+            if let (Some(lock), Some(run), Ok(uid)) = (lock, file.parent().and_then(Path::file_name).and_then(|n| n.to_str()), stem.parse()) {
+                let key = figcraft_engine::restore::recovery_key(run, uid);
+                if s.prefs.session.windows.iter().flat_map(|w| &w.tabs).any(|t| t.recovery.as_ref() == Some(&key)) {
+                    s.restore.clean_copies.insert(key.clone(), file.to_owned());
+                    out.waiting.push(Waiting { until: Until::Clean(key), copy: file.to_owned(), _lock: Some(lock.clone()) });
+                } else {
+                    remove_copy(file);
+                }
+            }
+            return;
+        }
         // One of your online files comes back from its server, its copy kept until then.
         if let Some((session, lock)) = lock.and_then(|l| Some((rejoin_online(file, s)?, l))) {
             out.waiting.push(Waiting { until: Until::Session(session), copy: file.to_path_buf(), _lock: Some(lock.clone()) });
@@ -870,11 +908,7 @@ pub fn recover_all(root: &Path, s: &mut Session) -> Recovered {
             if let Some(d) = r.get("index").and_then(serde_json::Value::as_u64).and_then(|i| s.docs.get_mut(i as usize)) {
                 d.recovered_from = lock.and_then(|_| {
                     let run = file.parent()?.file_name()?.to_str()?;
-                    let stem = file.file_stem()?.to_str()?;
-                    let uid = stem.strip_suffix(".clean").unwrap_or(stem).parse().ok()?;
-                    if stem.ends_with(".clean") && d.path.is_none() {
-                        d.mark_saved();
-                    }
+                    let uid = file.file_stem()?.to_str()?.parse().ok()?;
                     Some(figcraft_engine::restore::recovery_key(run, uid))
                 });
                 out.waiting.push(Waiting { until: Until::Copied(d.uid), copy: file.to_path_buf(), _lock: lock.cloned() });

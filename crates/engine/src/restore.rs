@@ -307,6 +307,8 @@ pub struct State {
     /// The session of the last run, when this run started without restoring it: what
     /// `session.restore` brings back (once).
     pub last: Option<SavedSession>,
+    /// Untouched copies found by desktop recovery, opened only when their tab is restored.
+    pub clean_copies: std::collections::HashMap<String, std::path::PathBuf>,
     /// The windows `session.restore` opened the tabs of, until the interface places them, and
     /// how many files were gone.
     pub placing: Option<(Vec<Placed>, usize)>,
@@ -423,6 +425,11 @@ impl Session {
     /// branch of one).
     pub fn saved_tab(&self, d: &DocState) -> Option<SavedTab> {
         self.saved_tab_with_copy(d, None)
+    }
+
+    /// An untouched local tab that needs a session copy on a keep-enabled quit.
+    pub fn keep_clean_tab(&self, d: &DocState) -> bool {
+        self.prefs.keep_unsaved && d.branch_of.is_none() && d.path.is_none() && self.saved_tab(d).is_none() && !crate::branches::needs_copy(self, d)
     }
 
     /// Include a pathless tab when its document is kept in the named recovery run.
@@ -670,7 +677,18 @@ enum Opened {
 
 fn open(s: &mut Session, tab: &SavedTab) -> Opened {
     if let Some(key) = &tab.recovery {
-        let Some(main) = s.docs.iter().find(|d| d.recovered_from.as_ref() == Some(key)).map(|d| d.uid) else { return Opened::Missing };
+        let main = if let Some(d) = s.docs.iter().find(|d| d.recovered_from.as_ref() == Some(key)) {
+            d.uid
+        } else {
+            let Some(path) = s.restore.clean_copies.get(key) else { return Opened::Missing };
+            let Ok((mut d, _)) = crate::cmd::file::recovered(&path.to_string_lossy()) else { return Opened::Missing };
+            d.mark_saved();
+            d.recovered_from = Some(key.clone());
+            let uid = d.uid;
+            s.docs.push(d);
+            s.restore.clean_copies.remove(key);
+            uid
+        };
         return match &tab.branch {
             Some(branch) => crate::branches::open_tab(s, main, branch).map_or(Opened::Missing, |i| Opened::Doc(s.docs[i].uid)),
             None => Opened::Doc(main),

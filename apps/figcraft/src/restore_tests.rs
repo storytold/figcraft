@@ -347,12 +347,23 @@ fn restore_untouched_tabs_on_a_keep_enabled_quit() {
     let mut app = FigApp::new(s, Box::new(Desktop::load_from(Some(dir.clone()), shared.clone())));
     let ctx = egui::Context::default();
     ctx.run_ui(egui::RawInput::default(), |ui| app.ui(ui)).textures_delta.clear();
-    // Closing the last window with no edits skips the unsaved-changes check.
+    assert!(app.quit_keeps_unsaved());
     app.ui.quit = true;
     crate::services::shutdown(&mut app, Some(&dir), crate::recovery::lock(&shared).take());
     wait_for_ended_runs(&recovery);
     let mut after = next(&dir);
-    recover(&recovery, &mut after);
+    // Leaving the Home screen without taking the offer keeps the copies for the following run.
+    let recovered = crate::recovery::recover_all(&recovery, &mut after);
+    assert_eq!(recovered.copies, 0);
+    assert_eq!(start_session(Some(&dir), &mut after, true), Start::Fresh);
+    assert!(after.docs.is_empty());
+    let mut run = Recovery::start(&recovery).unwrap();
+    run.adopt(recovered.waiting);
+    run.tick(&after, 1.0);
+    run.quit(&after, true);
+    wait_for_ended_runs(&recovery);
+    let mut after = next(&dir);
+    assert_eq!(recover(&recovery, &mut after), 0);
     assert_eq!(start_session(Some(&dir), &mut after, false), Start::Restore);
     assert_eq!(names(&after), ["Empty", "Saved", "Empty"]);
     assert_eq!(after.active, 2);
@@ -361,6 +372,64 @@ fn restore_untouched_tabs_on_a_keep_enabled_quit() {
         assert_eq!(d.path, original.path);
         assert!(!d.is_dirty());
     }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn deferred_restore_opens_only_edited_work_until_the_session_is_requested() {
+    for fresh in [false, true] {
+        let dir = root(if fresh { "fresh-clean" } else { "home-clean" });
+        let recovery = dir.join("Recovery");
+        let (mut app, shared) = unsaved_run(&dir, &recovery, true);
+        app.session.execute("file.new", &json!({"name": "Untouched"})).unwrap();
+        assert!(app.quit_keeps_unsaved());
+        app.ui.quit = true;
+        crate::services::shutdown(&mut app, Some(&dir), crate::recovery::lock(&shared).take());
+        wait_for_ended_runs(&recovery);
+        let mut after = next(&dir);
+        after.prefs.start_on_home = !fresh;
+        assert_eq!(recover(&recovery, &mut after), 1);
+        assert_eq!(start_session(Some(&dir), &mut after, fresh), Start::Fresh);
+        assert_eq!(names(&after), ["Scratch"]);
+        after.execute("session.restore", &json!({})).unwrap();
+        assert_eq!(names(&after), ["Scratch", "Untouched"]);
+        assert!(!after.ds().unwrap().is_dirty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn an_unwritable_clean_copy_refuses_quit_and_is_omitted_from_the_snapshot() {
+    let dir = root("clean-blocked");
+    let recovery = dir.join("Recovery");
+    let shared = Arc::new(Mutex::new(Recovery::start(&recovery)));
+    let mut s = Session::empty();
+    s.prefs.keep_unsaved = true;
+    s.execute("file.new", &json!({"name": "Kept"})).unwrap();
+    s.execute("file.newBoard", &json!({"name": "Blocked"})).unwrap();
+    let blocked = recovery.join(std::process::id().to_string()).join(format!("{}.clean.figcraft", s.ds().unwrap().uid));
+    std::fs::create_dir(&blocked).unwrap();
+    let mut app = FigApp::new(s, Box::new(Desktop::load_from(Some(dir.clone()), shared.clone())));
+    let ctx = figcraft_ui_egui::framework::headless_context();
+    let mut input = egui::RawInput::default();
+    input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+    app.before_input(&ctx);
+    let mut output = ctx.run_ui(input, |ui| {
+        app.close_path(ui.ctx());
+        app.ui(ui);
+    });
+    output.textures_delta.clear();
+    assert!(output.viewport_output[&egui::ViewportId::ROOT].commands.contains(&egui::ViewportCommand::CancelClose));
+    assert!(!app.ui.quit);
+    assert!(figcraft_ui_egui::control::handle(&mut app, &ctx, "app.quit", &json!({})).is_err());
+    assert!(!app.ui.quit);
+    // A forced shutdown still records the tab whose copy succeeded.
+    crate::services::shutdown(&mut app, Some(&dir), crate::recovery::lock(&shared).take());
+    let mut after = next(&dir);
+    assert_eq!(after.prefs.session.tabs(), 1);
+    recover(&recovery, &mut after);
+    assert_eq!(start_session(Some(&dir), &mut after, false), Start::Restore);
+    assert_eq!(names(&after), ["Kept"]);
     let _ = std::fs::remove_dir_all(dir);
 }
 

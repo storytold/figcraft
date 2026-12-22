@@ -547,10 +547,12 @@ pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::re
     // A quit that keeps this run's copies ([`Recovery::quit`](crate::recovery::Recovery::quit))
     // keeps their tabs too, in their places: the next start reopens them where they were.
     let discard_copies = app.ui.quit && !app.ui.kept_unsaved;
-    if crate::recovery::Recovery::keeps_tabs(&app.session, discard_copies)
-        && let Some(run) = recovery.as_ref().and_then(crate::recovery::Recovery::run_name)
+    // Hold the run lock until the preferences that name its copies are on disk.
+    let copies = recovery.and_then(|r| r.quit(&app.session, discard_copies));
+    if let Some((r, kept)) = &copies
+        && let Some(run) = r.run_name()
     {
-        app.session.prefs.session = figcraft_ui_egui::restore::snapshot(app, Some(run));
+        app.session.prefs.session = figcraft_ui_egui::restore::snapshot(app, Some((run, kept)));
     }
     if let Some(dir) = dir {
         // Quitting: nobody is left to tell, the log has it.
@@ -565,12 +567,6 @@ pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::re
             Ok(()) => app.session.projects.unsaved = false,
             Err(e) => log::warn!("projects: not kept when quitting: {e:?}"),
         }
-    }
-    // Before the sessions end: a recovered online file's copy waits for its session's outcome.
-    // A quit that didn't ask about unsaved changes because their copies were written
-    // (Preferences ▸ Keep unsaved files when quitting) keeps the copies for the next start.
-    if let Some(r) = recovery {
-        r.quit(&app.session, discard_copies);
     }
     drop(std::mem::take(&mut app.session.live));
 }

@@ -618,8 +618,22 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
         Target::Interaction { ids, index, field } => ids.first().and_then(|i| doc.node(*i)?.interactions.get(*index)?.bound.get(field).cloned()),
         _ => None,
     };
+    // A component property takes what the engine binds to it (a variant: strings, numbers, booleans).
+    let prop = match &p.target {
+        Target::Bind { ids, field } => field.strip_prefix(figcraft_engine::components::PROP_BINDING).map(|name| (ids, name)),
+        _ => None,
+    };
+    use VariableType::{Boolean, Color, Easing, Number, String as Text};
+    let accepted: Vec<_> = [Boolean, Color, Easing, Number, Text]
+        .into_iter()
+        .filter(|&have| match prop {
+            Some((ids, name)) => ids.iter().all(|i| figcraft_engine::cmd::component::check_prop_binding(&doc, *i, name, have).is_ok()),
+            None if weight_target => matches!(have, Text | Number),
+            None => kind_fits(p.kind, field, have),
+        })
+        .collect();
     let keep = |lib: Option<&PublishedLibrary>, v: &Variable| {
-        kind_fits(p.kind, field, v.kind)
+        accepted.contains(&v.kind)
             && !(local_only && lib.is_some())
             && (q.is_empty() || v.name.to_lowercase().contains(&q))
             && scope.is_none_or(|s| v.in_scope(s))
@@ -632,7 +646,7 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
                 })
             && (lib.is_some() || own.is_none_or(|o| figcraft_engine::cmd::variables::alias_target(&doc.variables, o, &v.id).is_ok()))
     };
-    let groups = groups(&doc, &libs, keep);
+    let rows = groups(&doc, &libs, keep);
     let mut chosen: Option<(Pick, VariableType)> = None;
     let mut close = false;
     let area = egui::Area::new(Id::unique("variable_picker_area")).order(egui::Order::Foreground).fixed_pos(p.at + vec2(0.0, 4.0)).show(ctx, |ui| {
@@ -653,7 +667,7 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
             ui.add_space(4.0);
             unconnected_rows(ui, &missing, 224.0);
             egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
-                for (lib, c, vars) in &groups {
+                for (lib, c, vars) in &rows {
                     group_caption(ui, *lib, c);
                     let all = lib.map_or(&doc.variables, |l| &l.doc.variables);
                     for v in vars {
@@ -664,27 +678,18 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
                 }
             });
             end_reveal(ui);
-            if groups.is_empty() {
+            if rows.is_empty() {
                 // Whole sentences per type: languages place the type differently.
-                let (fit, none) = match p.kind {
-                    Some(VariableType::Color) => {
-                        (tr("No colour variables fit here."), tr("No colour variables yet. Create them in Local variables."))
-                    }
-                    Some(VariableType::Number) => {
-                        (tr("No number variables fit here."), tr("No number variables yet. Create them in Local variables."))
-                    }
-                    Some(VariableType::String) => {
-                        (tr("No string variables fit here."), tr("No string variables yet. Create them in Local variables."))
-                    }
-                    Some(VariableType::Boolean) => {
-                        (tr("No boolean variables fit here."), tr("No boolean variables yet. Create them in Local variables."))
-                    }
-                    Some(VariableType::Easing) => {
-                        (tr("No easing variables fit here."), tr("No easing variables yet. Create them in Local variables."))
-                    }
-                    None => (tr("No variables fit here."), tr("No variables yet. Create them in Local variables.")),
+                let (fit, none) = match accepted.as_slice() {
+                    [Color] => (tr("No colour variables fit here."), tr("No colour variables yet. Create them in Local variables.")),
+                    [Number] => (tr("No number variables fit here."), tr("No number variables yet. Create them in Local variables.")),
+                    [Text] => (tr("No string variables fit here."), tr("No string variables yet. Create them in Local variables.")),
+                    [Boolean] => (tr("No boolean variables fit here."), tr("No boolean variables yet. Create them in Local variables.")),
+                    [Easing] => (tr("No easing variables fit here."), tr("No easing variables yet. Create them in Local variables.")),
+                    _ => (tr("No variables fit here."), tr("No variables yet. Create them in Local variables.")),
                 };
-                let msg = if groups_any_kind(&doc, &libs, p.kind) { fit } else { none };
+                let any = !groups(&doc, &libs, |lib, v| (!local_only || lib.is_none()) && accepted.contains(&v.kind)).is_empty();
+                let msg = if any { fit } else { none };
                 widgets::at_start(ui, |ui| ui.label(egui::RichText::new(msg).font(regular(11.0)).color(t.menu_dim)));
             }
         });
@@ -733,11 +738,6 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
     } else {
         ctx.data_mut(|d| d.insert_temp(query_id, query));
     }
-}
-
-/// Whether this file or a library offers any variable of `kind` (or any variable).
-fn groups_any_kind(doc: &Document, libs: &[Arc<PublishedLibrary>], kind: Option<VariableType>) -> bool {
-    !groups(doc, libs, |_, v| kind.is_none_or(|k| v.kind == k)).is_empty()
 }
 
 #[cfg(test)]
@@ -826,6 +826,51 @@ mod scope_tests {
         for name in hidden {
             assert!(!texts.iter().any(|t| t == name), "{what}: {name:?} not offered, in {texts:?}");
         }
+    }
+
+    #[test]
+    fn a_variant_picker_offers_compatible_variables_and_binds_the_choice() {
+        let (mut u, id) = variant_picker(&[
+            ("toggle", "boolean", json!(true)),
+            ("count", "number", json!(2)),
+            ("label", "string", json!("true")),
+            ("ink", "color", json!("#000000")),
+        ]);
+        check(&drawn(&mut u), &["toggle", "count", "label"], &["ink"], "variant");
+        let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
+        let at = crate::live_tests::text_center(&shapes, "toggle");
+        u.button(at, true);
+        u.button(at, false);
+        assert_eq!(bound_name(u.app.session.doc().unwrap(), &[id], "componentProperties/On").as_deref(), Some("toggle"));
+    }
+
+    fn variant_picker(vars: &[(&str, &str, serde_json::Value)]) -> (TestUi, NodeId) {
+        let mut s = Session::new();
+        let mut components = Vec::new();
+        for name in ["On=false", "On=true"] {
+            let frame = run(&mut s, "frame.create", json!({"name": name, "x": 0, "y": 0, "width": 40, "height": 20}));
+            components.push(run(&mut s, "component.create", json!({"ids": [frame["id"]]}))["id"].clone());
+        }
+        run(&mut s, "component.combineVariants", json!({"ids": components}));
+        let instance = run(&mut s, "instance.create", json!({"component": components[0], "x": 100, "y": 100}));
+        let id = NodeId(instance["id"].as_u64().unwrap());
+        run(&mut s, "variable.createCollection", json!({"name": "Tokens", "modes": ["Base"]}));
+        for (name, kind, value) in vars {
+            run(&mut s, "variable.create", json!({"collection": "Tokens", "name": name, "type": kind, "values": {"Base": value}}));
+        }
+        let mut u = TestUi::new(s);
+        let target = Target::Bind { ids: vec![id], field: "componentProperties/On".into() };
+        u.ctx.data_mut(|d| d.insert_temp(picker_id(), Picker { target, kind: Some(VariableType::String), at: pos2(400.0, 100.0) }));
+        u.frame(vec![]);
+        (u, id)
+    }
+
+    #[test]
+    fn a_variant_picker_search_recognizes_an_existing_boolean_variable() {
+        let (mut u, _) = variant_picker(&[("toggle", "boolean", json!(true))]);
+        check(&drawn(&mut u), &["toggle"], &[], "before search");
+        u.frame(vec![egui::Event::Text("absent".into())]);
+        check(&drawn(&mut u), &["No variables fit here."], &["toggle"], "unmatched search");
     }
 
     #[test]
