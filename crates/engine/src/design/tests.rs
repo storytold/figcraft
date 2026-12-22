@@ -1600,3 +1600,70 @@ fn an_instance_text_override_that_collides_is_found() {
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(s.doc().unwrap().node(NodeId(found[0])).unwrap().parent == Some(inst), "the instance's label, not the main's");
 }
+
+/// A mask shows what its paint covers: a stroke-only alpha mask its band, not its empty middle,
+/// and a luminance mask not where black is painted over its white.
+#[test]
+fn labels_where_a_mask_paints_nothing_do_not_overlap() {
+    figcraft_text::scan_system_fonts();
+    let stroke_only = json!({"isMask": true, "fills": [], "stroke": "#000000", "strokeWeight": 40, "strokeAlign": "inside"});
+    let black_over_white = json!({"isMask": true, "maskType": "luminance", "fill": "#ffffff"});
+    for (kind, props, black_middle) in [("rectangle", stroke_only, false), ("frame", black_over_white, true)] {
+        let mut s = Session::new();
+        let page = id(&ex(&mut s, "node.create", json!({"type": "frame", "width": 300, "height": 300})));
+        let mask = id(&ex(&mut s, "node.create", json!({"type": kind, "parent": page, "width": 300, "height": 300, "props": props})));
+        if black_middle {
+            let p = json!({"type": "rectangle", "parent": mask, "x": 100, "y": 100, "width": 100, "height": 100, "props": {"fill": "#000000"}});
+            ex(&mut s, "node.create", p);
+        }
+        // Stacked in the middle, where the mask paints nothing (or black), then on its painted edge.
+        let under = label_at(&mut s, page, 140.0, 140.0, "ab");
+        let over = label_at(&mut s, page, 142.0, 142.0, "ab");
+        assert!(overlaps(&mut s).is_empty(), "{kind}: the middle shows nothing");
+        for (t, x) in [(under, 10.0), (over, 12.0)] {
+            ex(&mut s, "node.set", json!({"id": t, "props": {"x": x, "y": x}}));
+        }
+        assert_eq!(overlaps(&mut s), vec![over.0], "{kind}: the painted edge shows the labels");
+    }
+}
+
+/// The layers inside an instance count against the node limit: past it the audit says it is
+/// incomplete, and a run without the placement rules does not walk them at all.
+#[test]
+fn an_instance_walk_keeps_to_the_node_limit() {
+    let mut s = Session::new();
+    let card = id(&ex(&mut s, "node.create", json!({"type": "frame", "width": 300, "height": 60})));
+    for _ in 0..1_001 {
+        ex(&mut s, "node.create", json!({"type": "rectangle", "parent": card, "width": 4, "height": 4}));
+    }
+    let main = id(&ex(&mut s, "component.create", json!({"ids": [card]})));
+    let inst = id(&ex(&mut s, "instance.create", json!({"component": main, "x": 0, "y": 200})));
+    let r = ex(&mut s, "design.audit", json!({"ids": [inst], "limit": 1_000, "rules": ["layout.text-overlap"]}));
+    assert_eq!(r["truncated"], true, "{r}");
+    assert!(r["nodes"].as_u64().is_some_and(|n| n <= 1_000), "{r}");
+    let r = ex(&mut s, "design.audit", json!({"ids": [inst], "limit": 1_000, "rules": ["type.too-small"]}));
+    assert_eq!((r["truncated"].clone(), r["nodes"].clone()), (json!(false), json!(1)), "{r}");
+}
+
+/// A text's stroke is part of what it draws: an outside stroke that crosses the frame's edge or
+/// meets the next label's stroke is found, though the letters alone fit.
+#[test]
+fn a_text_stroke_counts_in_its_placement() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let page = id(&ex(&mut s, "node.create", json!({"type": "frame", "width": 300, "height": 100})));
+    let first = label_at(&mut s, page, 20.0, 40.0, "ab");
+    let width = s.doc().unwrap().node(first).unwrap().width;
+    let second = label_at(&mut s, page, 20.0 + width + 6.0, 40.0, "ab");
+    let edge = label_at(&mut s, page, 300.0 - width - 2.0, 40.0, "ab");
+    let only = json!(["layout.text-overlap", "layout.text-outside"]);
+    let r = ex(&mut s, "design.audit", json!({"scope": "page", "rules": &only}));
+    assert!(rules(&r).is_empty(), "{r}");
+    for t in [first, second, edge] {
+        ex(&mut s, "node.set", json!({"id": t, "props": {"stroke": "#000000", "strokeWeight": 10, "strokeAlign": "outside"}}));
+    }
+    let r = ex(&mut s, "design.audit", json!({"scope": "page", "rules": &only}));
+    assert_eq!(rule_nodes(&r, "layout.text-outside"), vec![edge.0], "{r}");
+    assert!(finding(&r, "layout.text-outside")["details"]["sides"]["right"].as_f64().is_some_and(|d| d > 0.0), "{r}");
+    assert_eq!(rule_nodes(&r, "layout.text-overlap"), vec![second.0], "{r}");
+}
