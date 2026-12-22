@@ -655,12 +655,13 @@ fn accent_color(app: &mut FigApp, ui: &mut egui::Ui) {
 }
 
 fn theme_color_picker(ui: &mut egui::Ui, label: &str, color: egui::Color32) -> Option<String> {
-    let mut rgb = [color.r(), color.g(), color.b()];
+    let original = [color.r(), color.g(), color.b()];
+    let mut rgb = original;
     let response = ui.color_edit_button_srgb(&mut rgb);
     let [r, g, b] = rgb;
     let hex = format!("#{r:02X}{g:02X}{b:02X}");
     crate::a11y::color(&response, label, &hex);
-    response.changed().then_some(hex)
+    (rgb != original).then_some(hex)
 }
 
 /// Preferences ▸ Interface size: a size relative to the system's display scale (100 % is the

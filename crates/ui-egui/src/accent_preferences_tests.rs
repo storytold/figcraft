@@ -11,30 +11,64 @@ fn preferences(h: &mut Harness) -> Vec<Shape> {
     h.preferences_showing("Accent color (hex)")
 }
 
-#[test]
-fn the_accent_picker_updates_the_hex_field() {
-    let (mut h, _) = Harness::new();
-    h.ctx.enable_accesskit();
-    preferences(&mut h);
+fn picker_button(h: &mut Harness, label: &str) -> egui::Pos2 {
     let tree = h.frame_output(vec![]).platform_output.accesskit_update.unwrap();
     let bounds = tree
         .nodes
         .iter()
-        .find_map(|(_, n)| if n.role() == egui::accesskit::Role::ColorWell && n.label() == Some("Accent color") { n.bounds() } else { None })
-        .expect("accent picker");
-    h.click(egui::pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32));
+        .find_map(|(_, n)| if n.role() == egui::accesskit::Role::ColorWell && n.label() == Some(label) { n.bounds() } else { None })
+        .expect("color picker button");
+    egui::pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32)
+}
+
+fn picker_gradient(h: &mut Harness) -> egui::Rect {
     let shapes = h.frames(3);
-    let gradient = shapes
+    shapes
         .iter()
         .find_map(|s| match s {
             Shape::Rect(r) if r.brush.is_some() && (r.rect.width() - r.rect.height()).abs() < 1.0 && r.rect.width() > 100.0 => Some(r.rect),
             _ => None,
         })
-        .expect("saturation and brightness picker");
+        .expect("saturation and brightness picker")
+}
+
+#[test]
+fn the_accent_picker_updates_the_hex_field() {
+    let (mut h, _) = Harness::new();
+    h.ctx.enable_accesskit();
+    preferences(&mut h);
+    let button = picker_button(&mut h, "Accent color");
+    h.click(button);
+    let gradient = picker_gradient(&mut h);
     h.click(gradient.center());
     let shapes = h.frames(3);
     assert!(!h.app.session.prefs.accent.is_empty());
     assert!(crate::live_tests::has_text(&shapes, &h.app.session.prefs.accent));
+}
+
+#[test]
+fn foreground_stays_automatic_until_a_color_is_chosen() {
+    let (mut h, _) = Harness::new();
+    h.ctx.enable_accesskit();
+    h.app.session.execute("pref.accentColor", &serde_json::json!({"color": "#00C800"})).unwrap();
+    h.preferences_showing("Automatic");
+    let button = picker_button(&mut h, "Share and tool color");
+    h.click(button);
+    picker_gradient(&mut h);
+    h.click(button);
+    h.frames(3);
+    assert!(h.app.session.prefs.tool_foreground.is_empty(), "opening and dismissing the picker keeps Automatic");
+
+    h.click(button);
+    let gradient = picker_gradient(&mut h);
+    h.click(gradient.center());
+    h.click(button);
+    let shapes = h.frames(3);
+    let saved = &h.app.session.prefs.tool_foreground;
+    assert!(!saved.is_empty() && saved != "#003200", "the chosen color replaces Automatic");
+    h.click(text_center(&shapes, "Automatic"));
+    h.frames(3);
+    assert!(h.app.session.prefs.tool_foreground.is_empty());
 }
 
 fn text_ink(shapes: &[Shape], label: &str) -> egui::Color32 {
