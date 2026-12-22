@@ -232,6 +232,55 @@ fn an_instances_context_menu_swaps_to_a_component_in_its_mains_frame() {
 }
 
 #[test]
+fn an_instances_context_menu_leaves_out_mains_that_would_contain_themselves() {
+    let mut s = Session::new();
+    let icons = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 200, "height": 60, "name": "Icons"})).unwrap());
+    let arrow = component(&mut s, "Arrow", 10, 10, Some(icons));
+    let badge = component(&mut s, "Badge", 50, 10, Some(icons));
+    let check = component(&mut s, "Check", 90, 10, Some(icons));
+    let star = component(&mut s, "Star", 130, 10, Some(icons));
+    // Star's default would also close a loop, but the existing Accent value takes precedence.
+    s.execute("component.addProperty", &json!({"id": arrow, "name": "Accent", "type": "instanceSwap", "default": check})).unwrap();
+    s.execute("component.addProperty", &json!({"id": star, "name": "Accent", "type": "instanceSwap", "default": badge})).unwrap();
+    // Badge shows an Arrow: swapping that Arrow to Badge would put Badge inside itself.
+    let nested = id(&s.execute("instance.create", &json!({"component": arrow, "x": 0, "y": 0, "parent": badge})).unwrap());
+    let mut u = Ui::new(s);
+    assert!(swap_rows(&mut u, nested).iter().any(|r| r.0 == "Check"));
+    u.app.session.execute("component.addProperty", &json!({"id": check, "name": "Icon", "type": "instanceSwap", "default": badge})).unwrap();
+    let rows = swap_rows(&mut u, nested);
+    let row = |name: &str| rows.iter().find(|r| r.0 == name).map(|r| r.1);
+    assert!(row("Badge").is_none(), "the main holding the instance isn't offered");
+    assert!(row("Check").is_none(), "its default swap property would show Badge inside Badge");
+    let steps = u.app.session.ds().unwrap().history.undo.len();
+    crate::component_swap_default_tests::click(&mut u, row("Star").expect("another icon in the frame is offered"));
+    let main = match u.app.session.doc().unwrap().node(nested).unwrap().kind {
+        figcraft_doc::NodeKind::Instance { component, .. } => Some(component),
+        _ => None,
+    };
+    assert_eq!(main, Some(star), "the instance swaps to it");
+    assert_eq!(u.app.session.ds().unwrap().history.undo.len(), steps + 1, "in one undo step");
+}
+
+#[test]
+fn inspect_refuses_a_canvas_menu_swap() {
+    let mut s = Session::new();
+    let arrow = component(&mut s, "Icons/Arrow", 0, 0, None);
+    component(&mut s, "Icons/Check", 50, 0, None);
+    let inst = id(&s.execute("instance.create", &json!({"component": arrow, "x": 0, "y": 200})).unwrap());
+    let mut u = Ui::new(s);
+    u.app.ui.right_tab = crate::RightTab::Inspect;
+    let rows = swap_rows(&mut u, inst);
+    let steps = u.app.session.ds().unwrap().history.undo.len();
+    let (_, at) = rows.iter().find(|r| r.0 == "Icons/Check").unwrap();
+    crate::component_swap_default_tests::click(&mut u, *at);
+    assert!(u.app.ui.context_menu.is_none());
+    assert!(
+        matches!(u.app.session.doc().unwrap().node(inst).unwrap().kind, figcraft_doc::NodeKind::Instance { component, .. } if component == arrow)
+    );
+    assert_eq!(u.app.session.ds().unwrap().history.undo.len(), steps);
+}
+
+#[test]
 fn an_instances_context_menu_relates_components_by_name_path() {
     let mut s = Session::new();
     // Each name segment is trimmed, as the Assets panel files them.

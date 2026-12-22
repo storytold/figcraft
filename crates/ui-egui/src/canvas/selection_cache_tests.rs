@@ -302,12 +302,15 @@ fn scale_handles_follow_each_displayed_fill_while_the_next_render_is_pending() {
         if release {
             app.session.pointer(&PointerEvent::at(PointerKind::Up, next, next, 1.0)).unwrap();
             assert_handle(&app, shown);
-            super::input::send(&mut app, PointerKind::Down, shown, &Default::default());
+            super::input::send(&mut app, &ctx, PointerKind::Down, shown, &Default::default());
             assert_handle(&app, shown);
-            let to = shown + vec2(20.0, 20.0);
-            super::input::send(&mut app, PointerKind::Move, to, &Default::default());
+            app.session.ds_mut().unwrap().view.snap_objects = false;
+            let before = corner(&app);
+            let to = shown - vec2(10.0, 10.0);
+            super::input::send(&mut app, &ctx, PointerKind::Move, to, &Default::default());
             assert!(app.session.tool.overlay.scale.is_some(), "pressing the displayed corner scales again");
-            super::input::send(&mut app, PointerKind::Up, to, &Default::default());
+            super::input::send(&mut app, &ctx, PointerKind::Up, to, &Default::default());
+            assert!(corner(&app).x < before.x, "an inward drag shrinks the committed rectangle");
             image = render(&app);
         }
     }
@@ -346,4 +349,41 @@ fn scale_handles_follow_a_restored_page_and_its_zoom_preview() {
     assert_ne!(scaled, before);
     app.canvas.take_render(&ctx, render_now(&wide).unwrap(), egui::TextureOptions::LINEAR);
     assert_eq!(boxes(&app, &ctx), scaled);
+}
+
+#[test]
+fn scale_discards_old_surround_strips_when_the_main_fill_shrinks() {
+    use super::zoom_preview_tests::{job, view_at};
+    use crate::render_worker::{Surround, render_now};
+
+    let (mut app, ctx, ids) = setup();
+    let id = ids[0];
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    app.session.execute("tool.scale", &json!({})).unwrap();
+    let at = |app: &FigApp| {
+        let ds = app.session.ds().unwrap();
+        job(&ds.doc, ds.page, ds.uid, view_at((15.0, 15.0), 1.0, 40, 40))
+    };
+    app.canvas.rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(40.0, 40.0));
+    let view = &mut app.session.ds_mut().unwrap().view;
+    (view.cx, view.cy, view.vw, view.vh, view.zoom) = (15.0, 15.0, 40.0, 40.0, 1.0);
+    assert!(!app.canvas.rect.contains(app.to_screen(45.0, 45.0)));
+    let mut surround = Surround::default();
+    let old = at(&app);
+    app.canvas.take_render(&ctx, render_now(&old).unwrap(), egui::TextureOptions::LINEAR);
+    app.canvas.take_surround(&ctx, surround.render(&old).unwrap());
+    app.session.ds_mut().unwrap().view.snap_objects = false;
+    for (kind, xy) in [(PointerKind::Down, 50.0), (PointerKind::Move, 25.0), (PointerKind::Up, 25.0)] {
+        app.session.pointer(&PointerEvent::at(kind, xy, xy, 1.0)).unwrap();
+    }
+    app.session.ds_mut().unwrap().view.zoom = 0.5;
+    let strip = app.to_screen(45.0, 45.0);
+    assert!(app.canvas.rect.contains(strip));
+    assert!(app.session.doc().unwrap().world_bounds(id).unwrap().x1 < 45.0);
+    assert!(super::surround_image(&app, 1.0).unwrap().1.contains(strip), "the old surround covers the exposed fill");
+    let scaled = at(&app);
+    app.canvas.take_render(&ctx, render_now(&scaled).unwrap(), egui::TextureOptions::LINEAR);
+    assert!(super::surround_image(&app, 1.0).is_none(), "the scaled fill cannot show the old strip");
+    app.canvas.take_surround(&ctx, surround.render(&scaled).unwrap());
+    assert!(super::surround_image(&app, 1.0).unwrap().1.contains(strip));
 }

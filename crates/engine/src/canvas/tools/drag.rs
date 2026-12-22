@@ -1,6 +1,6 @@
 use super::handles::{
-    SNAP_PX, handle_at, held_sides, in_quad, label_at, locked_in, on_corner_square, paints_below, resized_box, scale_factor, selection_box,
-    selection_frame, shape_hint, shared_rotation_degrees,
+    SNAP_PX, handle_at, handle_point, held_sides, in_quad, label_at, locked_in, on_corner_square, paints_below, resized_box, scale_factor,
+    selection_box, selection_frame, shape_hint, shared_rotation_degrees,
 };
 use super::{
     Affine, ArcHandle, ArcHint, Cursor, Document, Gesture, Guide, Handle, ImageScaleMode, LayoutMode, NodeId, NodeKind, PaintKind, Point,
@@ -311,15 +311,15 @@ impl Session {
                     let doc = self.doc()?;
                     ids.iter().all(|i| doc.node(*i).is_some_and(crate::snap::always_on_pixels))
                 };
-                if boards || self.ds().map(|ds| ds.view.snap_pixel).unwrap_or(true) {
-                    // Keep the box's origin on whole pixels (a rotated parent frame's, inside one);
-                    // snapping to layers comes after, so it wins on the axes it snaps.
-                    d = targets.round_move(d);
-                }
+                // Keep the box's origin on whole pixels (a rotated parent frame's, inside one);
+                // snapping to layers wins on the axes it aligns, and rounds the rest itself.
+                let whole = boards || self.ds().map(|ds| ds.view.snap_pixel).unwrap_or(true);
                 if snap_on {
-                    let (c, g2) = targets.snap_move(d, SNAP_PX / ev.zoom.max(1e-6));
+                    let (c, g2) = self.visible_targets(targets).move_alignment(d, SNAP_PX / ev.zoom.max(1e-6), Some(whole));
                     d += c;
                     guides = g2;
+                } else if whole {
+                    d = targets.round_move(d);
                 }
                 if boards {
                     // Frames, sections and components stay on whole pixels even where a layer
@@ -677,9 +677,10 @@ impl Session {
             (true, true) => Some(Targets::gather(self.doc()?, page, &ids)),
             (true, false) => Some(Targets::gather_for_resize(self.doc()?, page, &ids, held_sides(r.handle, w0, h0, keep, ev.alt))),
         };
-        let mut p = ev.p();
+        // A Scale press can hit a handle from an older render. Apply the drag distance
+        // to the handle on the committed frame before snapping it.
+        let mut p = if scale_tool { frame * handle_point(r.handle, w0, h0) + (ev.p() - start) } else { ev.p() };
         let mut guides = Vec::new();
-        let _ = start;
         // The pixel grid: an upright box's dragged sides land on whole pixels (the Scale tool
         // scales by the factor as dragged). Snapping to layers comes after, so it wins on the axes
         // it snaps.
@@ -693,7 +694,7 @@ impl Session {
             p = Point::new(p.x.round(), p.y.round());
         }
         if let Some(t) = &targets {
-            let (dx, dy, g) = t.snap_point(p.x, p.y, SNAP_PX / ev.zoom.max(1e-6));
+            let (dx, dy, g) = self.visible_targets(t).snap_point(p.x, p.y, SNAP_PX / ev.zoom.max(1e-6));
             p.x += dx;
             p.y += dy;
             guides = g;

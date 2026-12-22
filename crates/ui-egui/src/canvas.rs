@@ -1,6 +1,6 @@
 //! The canvas: the rendered page plus selection, hover, guides, labels and text-editing overlays.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_doc::{Document, NodeId, NodeKind};
@@ -102,7 +102,7 @@ pub struct CanvasState {
     kept: Vec<Kept>,
     /// The coarse image of the area around the view ([`render_worker::Surround`]), shown where
     /// the texture doesn't reach, and the file and page it is of.
-    surround: Option<(egui::TextureHandle, figcraft_render::View, (u64, NodeId))>,
+    surround: Option<SurroundTexture>,
     submitted: Option<JobKey>,
     /// The dragged layers drawn from a texture of their own while the base render stays put
     /// ([`drag_sprite`]), and the gesture (its start document, held weakly) that can't have one.
@@ -283,6 +283,13 @@ struct Kept {
     seq: u64,
 }
 
+struct SurroundTexture {
+    texture: egui::TextureHandle,
+    view: figcraft_render::View,
+    of: (u64, NodeId),
+    doc: Weak<Document>,
+}
+
 struct HighlighterTexture {
     texture: egui::TextureHandle,
     view: figcraft_render::View,
@@ -390,6 +397,19 @@ impl CanvasState {
             self.tex_doc = None;
             self.tex_scale = None;
             self.sharp = None;
+        }
+    }
+
+    fn take_surround(&mut self, ctx: &egui::Context, around: render_worker::Done) {
+        let render_worker::Pixels::Whole(image) = around.image else { return };
+        let of = (around.uid, around.page);
+        let doc = Arc::downgrade(&around.doc);
+        if let Some(s) = &mut self.surround {
+            s.texture.set(image, egui::TextureOptions::LINEAR);
+            (s.view, s.of, s.doc) = (around.view, of, doc);
+        } else {
+            let texture = ctx.load_texture("figcraft-canvas-surround", image, egui::TextureOptions::LINEAR);
+            self.surround = Some(SurroundTexture { texture, view: around.view, of, doc });
         }
     }
 
@@ -564,6 +584,19 @@ fn scale_handle_doc(app: &FigApp) -> Option<&Arc<Document>> {
     (scaling && app.ui.motion.preview.is_none() && app.canvas.tex_of == Some((ds.uid, ds.page))).then_some(app.canvas.tex_doc.as_ref()).flatten()
 }
 
+fn surround_image(app: &FigApp, ppp: f32) -> Option<(egui::TextureId, Rect)> {
+    let ds = app.session.ds().ok()?;
+    let s = app.canvas.surround.as_ref()?;
+    if s.of != (ds.uid, ds.page) || ds.view.pixel_preview_scale().is_some() {
+        return None;
+    }
+    // A zoom can expose strips of the old fill after the main image has caught up.
+    if app.canvas.tex_doc.as_ref().is_some_and(|main| Arc::as_ptr(main) != s.doc.as_ptr()) {
+        return None;
+    }
+    Some((s.texture.id(), presented_image_rect(app.to_screen(s.view.origin.0, s.view.origin.1), &s.view, ds.view.zoom, ppp, false)))
+}
+
 fn pointer_event(app: &FigApp, kind: PointerKind, pos: Pos2, m: &egui::Modifiers) -> PointerEvent {
     let p = app.to_page(pos);
     let zoom = app.session.ds().map(|d| d.view.zoom).unwrap_or(1.0);
@@ -733,19 +766,8 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     if let Some(around) = worker.surround()
         && around.highlighter_generation.is_none()
         && shown == Some((around.uid, around.page))
-        && let render_worker::Pixels::Whole(image) = around.image
     {
-        let of = (around.uid, around.page);
-        match &mut app.canvas.surround {
-            Some((t, view, at)) => {
-                t.set(image, egui::TextureOptions::LINEAR);
-                (*view, *at) = (around.view, of);
-            }
-            None => {
-                let t = ctx.load_texture("figcraft-canvas-surround", image, egui::TextureOptions::LINEAR);
-                app.canvas.surround = Some((t, around.view, of));
-            }
-        }
+        app.canvas.take_surround(&ctx, around);
     }
     let painter = ui.painter_at(rect);
     crate::theme::set_canvas_page(&ctx, bg);
@@ -760,14 +782,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
         None
     };
     // Not in pixel preview: its pixels are the point, and it keeps no image around the view.
-    let pixel_preview = app.session.ds().ok().and_then(|ds| ds.view.pixel_preview_scale()).is_some();
-    let surround = match (&app.canvas.surround, pixel_preview) {
-        (Some((tex, v, of)), false) if shown == Some(*of) => {
-            let zoom = app.session.ds().map(|d| d.view.zoom).unwrap_or(1.0);
-            Some((tex.id(), presented_image_rect(app.to_screen(v.origin.0, v.origin.1), v, zoom, ppp, false)))
-        }
-        _ => None,
-    };
+    let surround = surround_image(app, ppp);
     app.canvas.uncovered = background::paint(&painter, rect, bg, image.map(|(_, r)| r), surround);
     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     if let Some((texture, image_rect)) = image {
