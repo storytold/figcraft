@@ -236,6 +236,7 @@ pub fn info(path: &str, as_json: bool, io: &mut Io) -> CliResult<i32> {
         })
         .collect();
     let missing = figcraft_engine::fonts::missing(&doc);
+    let fallbacks = figcraft_engine::fonts::fallback_chars(&doc);
     let v = json!({
         "file": path,
         "name": doc.name,
@@ -246,6 +247,8 @@ pub fn info(path: &str, as_json: bool, io: &mut Io) -> CliResult<i32> {
         "images": doc.images.len(),
         "notes": notes,
         "missingFonts": missing.iter().map(|m| json!({"family": m.family, "layers": m.layers, "shownIn": m.shown_in})).collect::<Vec<_>>(),
+        "fallbackChars": fallbacks.found.iter().map(figcraft_engine::fonts::Fallback::to_json).collect::<Vec<_>>(),
+        "fallbackCharsComplete": fallbacks.complete,
     });
     if as_json {
         outln!(io, "{}", serde_json::to_string_pretty(&v).unwrap_or_default());
@@ -253,6 +256,9 @@ pub fn info(path: &str, as_json: bool, io: &mut Io) -> CliResult<i32> {
     }
     for n in &notes {
         errln!(io, "note: {}", plain(&n.to_string()));
+    }
+    for line in fallbacks.messages() {
+        errln!(io, "note: {}", plain(&line));
     }
     outln!(
         io,
@@ -633,6 +639,12 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
     for (i, (step, v)) in steps.iter().zip(s.batch_results(scope)).enumerate() {
         outln!(io, "{}", json!({"step": i, "command": step.command, "ok": true, "result": v}));
     }
+    // The script's text as it draws: a character its font lacks shows in another one. A script
+    // that closed the last document left no text to check.
+    let fallbacks = s.doc().map(figcraft_engine::fonts::fallback_chars).map(|f| f.messages()).unwrap_or_default();
+    for line in fallbacks {
+        errln!(io, "warning: {}", plain(&line));
+    }
     if let Some(out) = out {
         let ds = s.ds().map_err(|e| CliError::Failed(e.to_string()))?;
         refuse_dropping_images_from_script(input.map(|input| (input, input_images_left_out)), ds, out)?;
@@ -696,6 +708,64 @@ mod tests {
         std::fs::write(&script, r#"[{"command":"no.such\u001b"}]"#).unwrap();
         assert_eq!(info(svg.to_str().unwrap(), false, io!()).unwrap(), 0);
         assert_eq!(run_script(script.to_str().unwrap(), None, None, false, io!()).unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The characters a script's font lacks are `warning:` lines naming the family and style they
+    /// were set in, each character, its kind, the font it draws in and the layer, the same ones
+    /// `info` prints as `note:` lines for the file it wrote and `file.fontReport` lists; text the
+    /// font has warns of nothing, and a script that closes its last document still succeeds
+    /// (#3957). The fonts are synthetic: one with ASCII only, and one with only ✓ and ⅐ loaded
+    /// as Inter, the first fallback family, in a style no other text is set in, so the fallback
+    /// is known on every machine.
+    #[test]
+    fn run_warns_and_info_notes_the_characters_drawn_in_a_fallback_font() {
+        const STYLE: &str = "FigCraft Fallback Check";
+        let family = "FigCraft Fallback Ascii";
+        let ascii: Vec<char> = (' '..='~').collect();
+        let synthetic_font = figcraft_engine::fonts::synthetic_font;
+        assert_eq!(figcraft_text::load_font_bytes(synthetic_font(family, STYLE, &ascii)), [family]);
+        assert_eq!(figcraft_text::load_font_bytes(synthetic_font("Inter", STYLE, &['✓', '⅐'])), ["Inter"]);
+        let dir = std::env::temp_dir().join(format!("figcraft-cli-fallback-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (script, file) = (dir.join("s.json"), dir.join("out.figcraft"));
+        let text_in = |text: &str| json!({"command": "text.create", "params": {"text": text, "x": 0, "y": 0, "props": {"fontFamily": family, "fontStyle": STYLE, "name": "Title"}}});
+        let text = text_in("ok ✓ ⅐");
+        let lines = |err: &[u8], prefix: &str| -> Vec<String> {
+            String::from_utf8_lossy(err)
+                .lines()
+                .filter_map(|l| l.strip_prefix(prefix))
+                .filter(|l| l.contains(" lacks "))
+                .map(str::to_string)
+                .collect()
+        };
+        let expected = format!("\"{family}\" {STYLE} lacks 2 characters (gaps), drawn in Inter: ✓ ⅐ (in \"Title\")");
+
+        std::fs::write(&script, json!([text, {"command": "file.fontReport"}]).to_string()).unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_script(script.to_str().unwrap(), None, Some(file.to_str().unwrap()), false, &mut Io { out: &mut out, err: &mut err });
+        assert_eq!(code.unwrap(), 0);
+        let report: Value = String::from_utf8_lossy(&out).lines().last().map(|l| serde_json::from_str(l).unwrap()).unwrap();
+        assert_eq!(
+            report["result"]["fallbackChars"],
+            json!([{"family": family, "style": STYLE, "drawsIn": "Inter", "kind": "gaps", "chars": ["✓", "⅐"], "count": 2, "layers": ["Title"], "layerCount": 1}]),
+            "{report}"
+        );
+        assert_eq!(lines(&err, "warning: "), std::slice::from_ref(&expected));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(info(file.to_str().unwrap(), false, &mut Io { out: &mut out, err: &mut err }).unwrap(), 0);
+        assert_eq!(lines(&err, "note: "), [expected]);
+
+        std::fs::write(&script, json!([text_in("ok")]).to_string()).unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(run_script(script.to_str().unwrap(), None, None, false, &mut Io { out: &mut out, err: &mut err }).unwrap(), 0);
+        assert!(lines(&err, "warning: ").is_empty(), "text the font has: {}", String::from_utf8_lossy(&err));
+
+        std::fs::write(&script, json!([text, {"command": "file.close", "params": {"force": true}}]).to_string()).unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_script(script.to_str().unwrap(), None, None, false, &mut Io { out: &mut out, err: &mut err });
+        assert_eq!(code.unwrap(), 0, "{}", String::from_utf8_lossy(&err));
+        assert!(lines(&err, "warning: ").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
