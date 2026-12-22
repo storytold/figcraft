@@ -547,9 +547,8 @@ pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::re
     // A quit that keeps this run's copies ([`Recovery::quit`](crate::recovery::Recovery::quit))
     // keeps their tabs too, in their places: the next start reopens them where they were.
     let discard_copies = app.ui.quit && !app.ui.kept_unsaved;
-    if !discard_copies
+    if crate::recovery::Recovery::keeps_tabs(&app.session, discard_copies)
         && let Some(run) = recovery.as_ref().and_then(crate::recovery::Recovery::run_name)
-        && app.session.docs.iter().any(|d| figcraft_engine::branches::needs_copy(&app.session, d))
     {
         app.session.prefs.session = figcraft_ui_egui::restore::snapshot(app, Some(run));
     }

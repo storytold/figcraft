@@ -304,6 +304,66 @@ fn kept_unsaved_tabs_reopen_in_place_with_the_same_tab_in_front() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn restore_kept_main_and_branch_views() {
+    let dir = root("kept-branch");
+    let recovery = dir.join("Recovery");
+    let (mut app, shared) = unsaved_run(&dir, &recovery, true);
+    let s = &mut app.session;
+    s.execute("page.add", &json!({"name": "Second"})).unwrap();
+    s.execute("page.select", &json!({"index": 1})).unwrap();
+    let d = s.ds_mut().unwrap();
+    (d.view.cx, d.view.cy, d.view.zoom) = (123.0, -45.0, 2.5);
+    let id = s.execute("branch.create", &json!({"name": "Try"})).unwrap()["id"].as_str().unwrap().to_owned();
+    s.execute("page.add", &json!({"name": "Branch edit"})).unwrap();
+    assert!(app.quit_keeps_unsaved());
+    app.ui.quit = true;
+    crate::services::shutdown(&mut app, Some(&dir), crate::recovery::lock(&shared).take());
+    wait_for_ended_runs(&recovery);
+    let mut after = next(&dir);
+    assert_eq!(recover(&recovery, &mut after), 1);
+    assert_eq!(start_session(Some(&dir), &mut after, false), Start::Restore);
+    let main = &after.docs[0];
+    assert_eq!(main.page, main.doc.pages[1]);
+    assert_eq!((main.view.cx, main.view.cy, main.view.zoom), (123.0, -45.0, 2.5));
+    assert_eq!((after.docs.len(), after.active), (2, 1));
+    let branch = after.ds().unwrap();
+    assert_eq!(branch.branch_of, Some((main.uid, id)));
+    assert_eq!(branch.doc.pages.len(), 3);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn restore_untouched_tabs_on_a_keep_enabled_quit() {
+    let dir = root("kept-clean");
+    let recovery = dir.join("Recovery");
+    let shared = Arc::new(Mutex::new(Recovery::start(&recovery)));
+    let mut s = Session::empty();
+    s.prefs.keep_unsaved = true;
+    s.execute("file.new", &json!({"name": "Empty"})).unwrap();
+    s.execute("file.new", &json!({"name": "Saved"})).unwrap();
+    s.execute("file.saveAs", &json!({"path": dir.join("Saved.figcraft")})).unwrap();
+    s.execute("file.newBoard", &json!({"name": "Empty"})).unwrap();
+    let mut app = FigApp::new(s, Box::new(Desktop::load_from(Some(dir.clone()), shared.clone())));
+    let ctx = egui::Context::default();
+    ctx.run_ui(egui::RawInput::default(), |ui| app.ui(ui)).textures_delta.clear();
+    // Closing the last window with no edits skips the unsaved-changes check.
+    app.ui.quit = true;
+    crate::services::shutdown(&mut app, Some(&dir), crate::recovery::lock(&shared).take());
+    wait_for_ended_runs(&recovery);
+    let mut after = next(&dir);
+    recover(&recovery, &mut after);
+    assert_eq!(start_session(Some(&dir), &mut after, false), Start::Restore);
+    assert_eq!(names(&after), ["Empty", "Saved", "Empty"]);
+    assert_eq!(after.active, 2);
+    for (d, original) in after.docs.iter().zip(&app.session.docs) {
+        assert_eq!(d.doc.kind, original.doc.kind);
+        assert_eq!(d.path, original.path);
+        assert!(!d.is_dirty());
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// With Keep unsaved files when quitting on, a copy that can't be written (here a folder stands
 /// where it goes; a full disk or a lost permission alike) means the quit asks about the unsaved
 /// changes instead of going and losing them; so does one whose newest change can't be copied

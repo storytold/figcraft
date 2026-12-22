@@ -492,11 +492,9 @@ impl Recovery {
         self.images.writes()
     }
 
-    /// Quitting: a normal quit ([`finish`](Self::finish)) when the unsaved-changes question was
-    /// `asked` or nothing is unsaved. Otherwise (macOS's Quit menu ends the app without asking) the
-    /// unsaved documents are copied and the copies stay for the next start, as after a crash.
+    /// Keep the documents named by the quit snapshot, or remove the run's copies on a normal quit.
     pub fn quit(mut self, s: &Session, asked: bool) {
-        if asked || !s.docs.iter().any(|d| needs_copy(s, d)) {
+        if !Self::keeps_tabs(s, asked) {
             return self.finish();
         }
         // Saved or closed documents' cancelled writes end and are removed first: past the exit
@@ -506,6 +504,26 @@ impl Recovery {
         }
         self.write(s, true);
         self.settle(s);
+        for d in s.docs.iter().filter(|d| Self::keep_clean(s, d)) {
+            let path = self.dir.join(format!("{}.clean.figcraft", d.uid));
+            let (doc, versions, branches) = recovery_copy(s, d);
+            if !write_atomic(&path, d.uid, &doc, &versions, &branches, &self.images, None) {
+                log::warn!("recovery: can't keep clean tab in {}", path.display());
+            }
+        }
+    }
+
+    /// Untouched local tabs have no periodic copy. Keep their full document on a keep-enabled quit.
+    fn keep_clean(s: &Session, d: &DocState) -> bool {
+        s.prefs.keep_unsaved && d.branch_of.is_none() && d.path.is_none() && s.saved_tab(d).is_none() && !needs_copy(s, d)
+    }
+
+    /// Closing a clean window skips the unsaved-changes question, even with the preference on.
+    pub fn keeps_tabs(s: &Session, discard: bool) -> bool {
+        if s.docs.iter().any(|d| needs_copy(s, d)) {
+            return !discard;
+        }
+        s.docs.iter().any(|d| Self::keep_clean(s, d))
     }
 
     /// A normal quit: the documents were saved or their changes discarded on purpose. (Earlier
@@ -852,7 +870,11 @@ pub fn recover_all(root: &Path, s: &mut Session) -> Recovered {
             if let Some(d) = r.get("index").and_then(serde_json::Value::as_u64).and_then(|i| s.docs.get_mut(i as usize)) {
                 d.recovered_from = lock.and_then(|_| {
                     let run = file.parent()?.file_name()?.to_str()?;
-                    let uid = file.file_stem()?.to_str()?.parse().ok()?;
+                    let stem = file.file_stem()?.to_str()?;
+                    let uid = stem.strip_suffix(".clean").unwrap_or(stem).parse().ok()?;
+                    if stem.ends_with(".clean") && d.path.is_none() {
+                        d.mark_saved();
+                    }
                     Some(figcraft_engine::restore::recovery_key(run, uid))
                 });
                 out.waiting.push(Waiting { until: Until::Copied(d.uid), copy: file.to_path_buf(), _lock: lock.cloned() });

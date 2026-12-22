@@ -555,12 +555,13 @@ The desktop app keeps its windows and tabs with the preferences as they change a
 again at the next start (see [ui-parity.md](ui-parity.md)); `figcraft --fresh`, or holding
 Shift as the app starts (Windows, macOS, X11), starts without them. `ui.inspect` reports it as `session`:
 
-- `saved`: the session kept now, `{windows: [{rect, scale, maximized, fullscreen, monitor, tabs: [{path}
-  | {server, file} | {recovery}, page, view: [cx, cy, zoom], group?], front, leftTab, rightTab, leftCollapsed,
+- `saved`: the session kept now, `{windows: [{rect, scale, maximized, fullscreen, monitor, tabs: [{path, branch?}
+  | {server, file} | {recovery, branch?}, page, view: [cx, cy, zoom], group?], front, leftTab, rightTab, leftCollapsed,
   panelWidths, groups?: [{name, color, folded}]}]}`, the main window first. Tabs are saved files and your online files (their
   server and id, never a token); documents never saved aren't in it, except when a quit keeps
   their recovery copies: each is then a `recovery` tab naming its copy, and opens again from it
-  in its place, beside the saved files. A tab's `group` is its tab
+  in its place, on its saved page and view. A branch tab names the main document's copy and its branch ID.
+  With Keep unsaved files when quitting enabled, untouched tabs reopen clean. A tab's `group` is its tab
   group's place in its window's `groups`.
   `rect` and `monitor` are in the points of the screen the window was on, and `scale` is that
   screen's pixels a point, so a window comes back at the same place and size in pixels on a
