@@ -357,7 +357,7 @@ neither opened nor saved. The browser can clear a site's storage: ask for
 
 **Two tabs.** A save only replaces the revision its tab last loaded or saved. When another tab saved or
 deleted the document in between, the later tab stops saving, keeps its work open and asks:
-download a copy, or load the stored version.
+download a copy, or load the stored version (offered only when there is one).
 
 **Other files.** The document's tab can't be closed. Other files opened in the same window are not
 kept: they show no save state, and closing the page asks while they have unsaved changes.

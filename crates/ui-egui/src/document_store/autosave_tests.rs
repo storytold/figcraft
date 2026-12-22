@@ -7,7 +7,8 @@ use serde_json::{Value, json};
 
 use super::autosave::{SAVE_AFTER_IDLE_SECS, SAVE_AT_LEAST_EVERY_SECS};
 use super::{
-    AutosavePolicy, DocKey, DocumentAutosave, DocumentStore, Ended, Opening, Revisions, SaveState, StoreError, StoreReply, Ticket, Tickets, Trouble,
+    AutosavePolicy, Conflict, DocKey, DocumentAutosave, DocumentStore, Ended, Opening, Revisions, SaveState, StoreError, StoreReply, Ticket, Tickets,
+    Trouble,
 };
 
 const FAILED: Ended = Ended::Failed(Trouble::Other);
@@ -117,10 +118,10 @@ fn after_a_conflict_nothing_is_saved_any_more() {
     let mut p = AutosavePolicy::default();
     p.changed(0.0);
     p.started(0.0);
-    p.finished(0.0, Ended::Conflict);
+    p.finished(0.0, Ended::Conflict(Conflict::Changed));
     p.changed(1.0);
     p.save_now();
-    assert_eq!(p.state(), SaveState::Conflict);
+    assert_eq!(p.state(), SaveState::Conflict(Conflict::Changed));
     assert!(!p.due(1000.0) && !p.waiting());
     assert_eq!(p.wait(1.0), None);
 }
@@ -409,7 +410,7 @@ fn another_tabs_save_is_never_written_over() {
 
     b.run("page.add", json!({"name": "Only here"}));
     b.save();
-    assert_eq!(b.state(), SaveState::Conflict);
+    assert_eq!(b.state(), SaveState::Conflict(Conflict::Changed));
     assert_eq!(store.pages_kept("u/d"), Some(5), "the other tab's pages were written over");
     // Nothing is saved from here on, asked for or not; the work stays open and can be taken along.
     b.add_page();
@@ -432,12 +433,12 @@ fn a_document_another_tab_made_or_removed_is_a_conflict_too() {
     a.save();
     b.add_page();
     b.save();
-    assert_eq!(b.state(), SaveState::Conflict, "both tabs opened it empty");
+    assert_eq!(b.state(), SaveState::Conflict(Conflict::Changed), "both tabs opened it empty");
 
     store.docs.borrow_mut().clear();
     a.add_page();
     a.save();
-    assert_eq!(a.state(), SaveState::Conflict, "a removed document came back");
+    assert_eq!(a.state(), SaveState::Conflict(Conflict::Removed), "a removed document came back");
 }
 
 #[test]
@@ -454,7 +455,7 @@ fn a_page_going_away_is_held_to_the_same_check() {
     assert!(!b.autosave.stored());
     assert_eq!(store.pages_kept("u/d"), Some(4));
     b.frame();
-    assert_eq!(b.state(), SaveState::Conflict);
+    assert_eq!(b.state(), SaveState::Conflict(Conflict::Changed));
 }
 
 #[test]
@@ -462,11 +463,11 @@ fn a_record_without_a_revision_counts_as_the_first() {
     let mut r = Revisions::default();
     let key = DocKey::new("u/d").unwrap();
     assert_eq!(r.next(&key, None), Ok(1));
-    assert_eq!(r.next(&key, Some(0)), Err(StoreError::Conflict));
+    assert_eq!(r.next(&key, Some(0)), Err(StoreError::Conflict(Conflict::Changed)));
     r.note(&key, Some(0));
     assert_eq!(r.next(&key, Some(0)), Ok(1));
-    assert_eq!(r.next(&key, Some(1)), Err(StoreError::Conflict));
-    assert_eq!(r.next(&key, None), Err(StoreError::Conflict));
+    assert_eq!(r.next(&key, Some(1)), Err(StoreError::Conflict(Conflict::Changed)));
+    assert_eq!(r.next(&key, None), Err(StoreError::Conflict(Conflict::Removed)));
 }
 
 #[test]

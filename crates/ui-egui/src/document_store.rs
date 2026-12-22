@@ -65,6 +65,15 @@ pub enum StoreReply {
     Saved,
 }
 
+/// What became of a kept document elsewhere, in another tab for one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Conflict {
+    /// It was saved.
+    Changed,
+    /// It was removed: there is no stored version.
+    Removed,
+}
+
 /// Why a request failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StoreError {
@@ -75,8 +84,8 @@ pub enum StoreError {
     TooLarge,
     /// The storage is laid out in a way only a newer version knows.
     Newer,
-    /// What is kept isn't what this store last read or wrote: another tab saved or removed it.
-    Conflict,
+    /// What is kept isn't what this store last read or wrote.
+    Conflict(Conflict),
     /// What is kept can't be read as a document.
     Corrupt(String),
     Io(String),
@@ -89,7 +98,8 @@ impl std::fmt::Display for StoreError {
             Self::QuotaExceeded => f.write_str("the storage is full"),
             Self::TooLarge => f.write_str("the document is too large"),
             Self::Newer => f.write_str("the storage is a newer version's"),
-            Self::Conflict => f.write_str("the kept document was changed elsewhere"),
+            Self::Conflict(Conflict::Changed) => f.write_str("the kept document was changed elsewhere"),
+            Self::Conflict(Conflict::Removed) => f.write_str("the kept document was removed elsewhere"),
             Self::Corrupt(why) => write!(f, "the kept document is damaged: {why}"),
             Self::Io(why) => f.write_str(why),
         }
@@ -124,7 +134,10 @@ impl Revisions {
 
     /// The revision a save of `key` writes over `kept`, what is there now, or why it must not.
     pub fn next(&self, key: &DocKey, kept: Option<u64>) -> Result<u64, StoreError> {
-        if self.0.get(key).copied() == kept { Ok(kept.unwrap_or(0).saturating_add(1)) } else { Err(StoreError::Conflict) }
+        if self.0.get(key).copied() == kept {
+            return Ok(kept.unwrap_or(0).saturating_add(1));
+        }
+        Err(StoreError::Conflict(if kept.is_some() { Conflict::Changed } else { Conflict::Removed }))
     }
 }
 

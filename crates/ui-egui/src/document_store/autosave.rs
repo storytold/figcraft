@@ -12,7 +12,7 @@ use figcraft_engine::{DocState, Session, branches};
 use figcraft_format::{Branch, Version};
 use serde_json::{Value, json};
 
-use super::{DocKey, DocumentStore, StoreError, StoreReply, Ticket};
+use super::{Conflict, DocKey, DocumentStore, StoreError, StoreReply, Ticket};
 
 /// A save starts this long after the last change (seconds)…
 pub const SAVE_AFTER_IDLE_SECS: f64 = 1.0;
@@ -32,8 +32,8 @@ pub enum SaveState {
     Saving,
     /// The last save failed: the changes are kept and tried again.
     Failing(Trouble),
-    /// The kept document was changed elsewhere. Nothing more is saved, over it or anywhere.
-    Conflict,
+    /// The kept document was changed or removed elsewhere. Nothing more is saved, over it or anywhere.
+    Conflict(Conflict),
 }
 
 /// Why saving fails for now.
@@ -51,14 +51,14 @@ pub enum Trouble {
 pub enum Ended {
     Stored,
     Failed(Trouble),
-    Conflict,
+    Conflict(Conflict),
 }
 
 impl Ended {
     fn of(reply: &Result<StoreReply, StoreError>) -> Self {
         match reply {
             Ok(StoreReply::Saved) => Self::Stored,
-            Err(StoreError::Conflict) => Self::Conflict,
+            Err(StoreError::Conflict(what)) => Self::Conflict(*what),
             Err(StoreError::QuotaExceeded) => Self::Failed(Trouble::StorageFull),
             Err(StoreError::TooLarge) => Self::Failed(Trouble::TooLarge),
             Err(StoreError::Newer) => Self::Failed(Trouble::NewerVersion),
@@ -92,7 +92,7 @@ pub struct AutosavePolicy {
     failures: u32,
     trouble: Trouble,
     retry_at: f64,
-    conflict: bool,
+    conflict: Option<Conflict>,
     /// The next save starts as soon as it can, without the waits above.
     asked: bool,
 }
@@ -111,7 +111,7 @@ impl AutosavePolicy {
     /// Whether a save should start at `now`.
     pub fn due(&self, now: f64) -> bool {
         match (self.unsaved, self.saving) {
-            _ if self.conflict => false,
+            _ if self.conflict.is_some() => false,
             (Some(_), None) if self.asked => true,
             (Some(_), None) if self.failures > 0 => now >= self.retry_at,
             (Some(c), None) => now >= c.last + SAVE_AFTER_IDLE_SECS || now >= c.first + SAVE_AT_LEAST_EVERY_SECS,
@@ -141,20 +141,21 @@ impl AutosavePolicy {
                 self.trouble = trouble;
                 self.retry_at = now + retry_delay(self.failures);
             }
-            _ => self.conflict = true,
+            Ended::Conflict(what) => self.conflict = Some(what),
+            Ended::Stored => {}
         }
     }
 
     /// Changes no save has taken yet, that one may still take.
     pub fn waiting(&self) -> bool {
-        self.unsaved.is_some() && !self.conflict
+        self.unsaved.is_some() && self.conflict.is_none()
     }
 
     /// How long from `now` until a save is due; `None` when nothing waits for the clock (all saved,
     /// or a save is running).
     pub fn wait(&self, now: f64) -> Option<f64> {
         let at = match (self.unsaved, self.saving) {
-            _ if self.conflict => return None,
+            _ if self.conflict.is_some() => return None,
             (Some(_), None) if self.asked => now,
             (Some(_), None) if self.failures > 0 => self.retry_at,
             (Some(c), None) => (c.last + SAVE_AFTER_IDLE_SECS).min(c.first + SAVE_AT_LEAST_EVERY_SECS),
@@ -164,8 +165,8 @@ impl AutosavePolicy {
     }
 
     pub fn state(&self) -> SaveState {
-        if self.conflict {
-            SaveState::Conflict
+        if let Some(what) = self.conflict {
+            SaveState::Conflict(what)
         } else if self.failures > 0 {
             SaveState::Failing(self.trouble)
         } else if self.saving.is_some() || self.unsaved.is_some() {
@@ -371,7 +372,7 @@ impl DocumentAutosave {
         !moving
             && match (self.policy.state(), saving) {
                 (SaveState::Saved, _) => true,
-                (SaveState::Conflict, _) | (_, None) => false,
+                (SaveState::Conflict(_), _) | (_, None) => false,
                 (_, Some((ticket, _))) => {
                     !self.policy.waiting() && self.answers.iter().any(|(t, reply)| t == ticket && Ended::of(reply) == Ended::Stored)
                 }

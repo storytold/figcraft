@@ -4,18 +4,19 @@ use figcraft_engine::Session;
 use serde_json::json;
 
 use super::badge::state_ink;
-use super::{Announcer, ConflictAnswer, SaveState, Trouble, conflict_question, save_state_badge};
+use super::{Announcer, Conflict, ConflictAnswer, SaveState, Trouble, conflict_question, save_state_badge};
 use crate::present_tests::Ui;
 use crate::theme::{Tokens, ratio};
 
-const STATES: [SaveState; 7] = [
+const STATES: [SaveState; 8] = [
     SaveState::Saved,
     SaveState::Saving,
     SaveState::Failing(Trouble::Other),
     SaveState::Failing(Trouble::StorageFull),
     SaveState::Failing(Trouble::TooLarge),
     SaveState::Failing(Trouble::NewerVersion),
-    SaveState::Conflict,
+    SaveState::Conflict(Conflict::Changed),
+    SaveState::Conflict(Conflict::Removed),
 ];
 
 #[test]
@@ -38,7 +39,7 @@ fn a_failure_and_the_recovery_from_it_are_said_once_and_plain_saves_never() {
     }
     let said = a.next(full).expect("a failure is said");
     assert_eq!(a.next(full), None);
-    assert_ne!(a.next(SaveState::Conflict), Some(said));
+    assert_ne!(a.next(SaveState::Conflict(Conflict::Changed)), Some(said));
     assert!(a.next(SaveState::Saved).is_some(), "the recovery is said");
     assert_eq!(a.next(SaveState::Saving), None);
     assert_eq!(a.next(SaveState::Saved), None);
@@ -68,9 +69,20 @@ fn clicked<T>(label: &str, mut show: impl FnMut(&egui::Context) -> T) -> T {
 
 #[test]
 fn a_conflict_asks_what_to_do_and_can_be_asked_again() {
-    assert_eq!(clicked("Download a copy", conflict_question), Some(ConflictAnswer::Download));
-    assert_eq!(clicked("Load the stored version", conflict_question), Some(ConflictAnswer::Reload));
-    assert!(clicked("Not saved: changed in another tab", |ctx| save_state_badge(ctx, SaveState::Conflict, false)));
+    assert_eq!(clicked("Download a copy", |ctx| conflict_question(ctx, Conflict::Changed)), Some(ConflictAnswer::Download));
+    assert_eq!(clicked("Load the stored version", |ctx| conflict_question(ctx, Conflict::Changed)), Some(ConflictAnswer::Reload));
+    assert!(clicked("Not saved: changed in another tab", |ctx| save_state_badge(ctx, SaveState::Conflict(Conflict::Changed), false)));
+}
+
+#[test]
+fn a_removed_document_offers_the_copy_and_no_stored_version() {
+    let removed = |ctx: &egui::Context| conflict_question(ctx, Conflict::Removed);
+    assert_eq!(clicked("Download a copy", removed), Some(ConflictAnswer::Download));
+    let ctx = crate::framework::headless_context();
+    ctx.enable_accesskit();
+    frame(&ctx, vec![], removed);
+    let (_, nodes) = frame(&ctx, vec![], removed);
+    assert!(nodes.iter().all(|n| n.label() != Some("Load the stored version")), "it would open empty");
 }
 
 /// A window with a document its page keeps and another file, which is in front.

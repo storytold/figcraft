@@ -2,7 +2,7 @@
 //! ([`figcraft_ui_egui::document_store`]), which the page opens in place of the home screen and
 //! saves as it changes; `data-document-name` is its name.
 
-use figcraft_ui_egui::document_store::{DocKey, SaveState, document_name};
+use figcraft_ui_egui::document_store::{DocKey, Opening, SaveState, document_name};
 
 /// Which document the canvas's attributes say the page is for.
 #[derive(Debug, PartialEq, Eq)]
@@ -51,6 +51,33 @@ impl Leaving {
     }
 }
 
+/// What the page's loading line stands for, over the app until the document is open.
+#[derive(Debug)]
+pub struct Loading(Option<Opening>);
+
+impl Default for Loading {
+    /// The page starts with the line up, before any frame.
+    fn default() -> Self {
+        Self(Some(Opening::Reading))
+    }
+}
+
+impl Loading {
+    /// What the line must become now that the document is at `opening`: `Some(None)` takes it away,
+    /// `None` leaves it.
+    pub fn next(&mut self, opening: Option<Opening>) -> Option<Option<Opening>> {
+        (std::mem::replace(&mut self.0, opening) != opening).then_some(opening)
+    }
+}
+
+/// Whether the browser asks before the page goes away: `others` files besides the document have
+/// unsaved changes, or the store lacks some of the document. `reloading`: the user chose the stored
+/// version over this tab's. That answers for this once, whether the page goes or not.
+pub fn asks_before_leaving(others: usize, stored: bool, reloading: &mut bool) -> bool {
+    let reloading = std::mem::take(reloading);
+    others > 0 || !(stored || reloading)
+}
+
 #[cfg(target_arch = "wasm32")]
 pub use page::{PageDocument, save_on_panic};
 
@@ -61,14 +88,14 @@ mod page {
 
     use figcraft_engine::Session;
     use figcraft_ui_egui::document_store::{
-        Announcer, ConflictAnswer, DocKey, DocumentAutosave, Opening, SaveState, conflict_question, opening_message, save_state_badge,
+        Announcer, ConflictAnswer, DocKey, DocumentAutosave, SaveState, conflict_question, opening_message, save_state_badge,
     };
     use figcraft_ui_egui::i18n::trf;
     use figcraft_ui_egui::{Delivery, FigApp, browser_stopped};
     use wasm_bindgen::JsCast as _;
     use wasm_bindgen::closure::Closure;
 
-    use super::Leaving;
+    use super::{Leaving, Loading, asks_before_leaving};
     use crate::document_store::IndexedDbStore;
 
     /// Not on screen: the app is drawn on the canvas, which a screen reader sees nothing of.
@@ -83,7 +110,7 @@ mod page {
         store: IndexedDbStore,
         name: String,
         leaving: Leaving,
-        shown: Option<Opening>,
+        loading: Loading,
         /// How many other tabs have unsaved changes, which nothing keeps, as of the last frame.
         others: usize,
         /// The conflict's question is put aside.
@@ -110,7 +137,7 @@ mod page {
                 store,
                 name,
                 leaving: Leaving::default(),
-                shown: None,
+                loading: Loading::default(),
                 others: 0,
                 later: false,
                 reloading: false,
@@ -131,9 +158,7 @@ mod page {
                 ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
             }
             kept.others = kept.autosave.others_unsaved(s);
-            let opening = kept.autosave.opening();
-            if kept.shown != opening {
-                kept.shown = opening;
+            if let Some(opening) = kept.loading.next(kept.autosave.opening()) {
                 crate::web::show_loading(opening.map(opening_message));
             }
             let state = kept.autosave.state();
@@ -161,10 +186,8 @@ mod page {
             {
                 kept.later = false;
             }
-            if kept.autosave.state() != Some(SaveState::Conflict) || kept.later {
-                return;
-            }
-            match conflict_question(ctx) {
+            let Some(SaveState::Conflict(what)) = kept.autosave.state().filter(|_| !kept.later) else { return };
+            match conflict_question(ctx, what) {
                 Some(ConflictAnswer::Download) => {
                     let name = kept.file_name();
                     let sent = match kept.autosave.copy() {
@@ -204,7 +227,7 @@ mod page {
                 ctx.request_repaint();
                 match kept.autosave.state() {
                     Some(SaveState::Saved) => Delivery::Saved,
-                    Some(SaveState::Conflict) => Delivery::Refused,
+                    Some(SaveState::Conflict(_)) => Delivery::Refused,
                     _ => Delivery::Pending,
                 }
             })
@@ -238,7 +261,8 @@ mod page {
                 // The page's last moments can come in the middle of a frame that stopped.
                 let unsaved = document.0.try_borrow_mut().map_or(true, |mut kept| {
                     kept.autosave.save_at_once(now_secs());
-                    kept.others > 0 || !(kept.autosave.stored() || std::mem::take(&mut kept.reloading))
+                    let stored = kept.autosave.stored();
+                    asks_before_leaving(kept.others, stored, &mut kept.reloading)
                 });
                 if unsaved && let Some(e) = e.dyn_ref::<web_sys::BeforeUnloadEvent>() {
                     e.prevent_default();
@@ -316,6 +340,8 @@ mod page {
 
 #[cfg(test)]
 mod tests {
+    use figcraft_ui_egui::document_store::Conflict;
+
     use super::*;
 
     #[test]
@@ -336,6 +362,25 @@ mod tests {
         assert_eq!(named(Some(""), Some("Poster")), Named::Unusable);
         assert_eq!(named(Some("a\nb"), None), Named::Unusable);
     }
+
+    #[test]
+    fn the_loading_line_goes_when_the_document_is_open_before_the_first_frame() {
+        assert_eq!(Loading::default().next(None), Some(None));
+        let mut loading = Loading::default();
+        assert_eq!(loading.next(Some(Opening::Reading)), None);
+        assert_eq!(loading.next(Some(Opening::Retrying)), Some(Some(Opening::Retrying)));
+        assert_eq!(loading.next(None), Some(None));
+        assert_eq!(loading.next(None), None);
+    }
+
+    #[test]
+    fn a_cancelled_reload_does_not_silence_the_next_close() {
+        let mut reloading = true;
+        assert!(asks_before_leaving(1, false, &mut reloading), "another file has unsaved changes");
+        assert!(asks_before_leaving(0, false, &mut reloading), "the user stayed, and closing now loses the document");
+        assert!(!asks_before_leaving(0, false, &mut true), "the user chose the stored version");
+    }
+
     #[test]
     fn leaving_waits_for_the_save_running_and_not_for_one_that_fails() {
         let (go, saving) = (Some("https://example.com".to_string()), Some(SaveState::Saving));
@@ -345,7 +390,7 @@ mod tests {
         assert_eq!(leaving.next(Some(SaveState::Saved)), go);
         assert_eq!(leaving.next(Some(SaveState::Saved)), None, "left twice");
 
-        for failed in [SaveState::Failing(Default::default()), SaveState::Conflict] {
+        for failed in [SaveState::Failing(Default::default()), SaveState::Conflict(Conflict::Changed)] {
             assert_eq!(leaving.ask("https://example.com", saving), None);
             assert_eq!(leaving.next(Some(failed)), None);
             assert_eq!(leaving.next(Some(SaveState::Saved)), None, "left long after the save failed");
