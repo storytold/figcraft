@@ -2,7 +2,7 @@
 //! engine session ([`crate::Headless`]) or by a running FigCraft app ([`Attached`]).
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -162,6 +162,8 @@ impl Write for ControlSocket {
 /// ([`Attached::signed_in`]), where each connection signs in with the challenge handshake first.
 pub struct Attached {
     addr: String,
+    /// `addr` resolved by the first connection; reconnects reuse it, so no lookup outlasts a deadline.
+    resolved: Vec<SocketAddr>,
     conn: Option<BufReader<ControlSocket>>,
     next_id: u64,
     /// [`MAX_REPLY`]; smaller in tests.
@@ -185,7 +187,17 @@ impl Attached {
     }
 
     fn unconnected(addr: &str) -> Self {
-        Self { addr: addr.to_string(), conn: None, next_id: 1, max_reply: MAX_REPLY, timeout: None, token: None, challenge: None, within: None }
+        Self {
+            addr: addr.to_string(),
+            resolved: Vec::new(),
+            conn: None,
+            next_id: 1,
+            max_reply: MAX_REPLY,
+            timeout: None,
+            token: None,
+            challenge: None,
+            within: None,
+        }
     }
 
     /// Connect to the open window's agents channel at `addr` and sign in with `token` (from the
@@ -239,7 +251,10 @@ impl Attached {
     fn reconnect(&mut self, deadline: Option<Instant>) -> std::io::Result<()> {
         self.conn = None;
         let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, format!("cannot resolve {}", self.addr));
-        for sa in self.addr.to_socket_addrs()? {
+        if self.resolved.is_empty() {
+            self.resolved = self.addr.to_socket_addrs()?.collect();
+        }
+        for sa in self.resolved.clone() {
             let connect_for = Duration::from_millis(800);
             match TcpStream::connect_timeout(&sa, deadline.map_or(Ok(connect_for), |d| left(d).map(|l| l.min(connect_for)))?) {
                 Ok(s) => {
@@ -398,8 +413,14 @@ impl Attached {
         let read_timeout = self.read_timeout();
         let response = self.roundtrip(&line).and_then(|reply| {
             let value: Value = serde_json::from_str(reply.trim())?;
-            if value["ok"].as_bool().is_none() {
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad reply from the app: missing boolean ok"));
+            // Without its result or error, a reply does not say how the request ended.
+            let complete = match value["ok"].as_bool() {
+                Some(true) => value.get("result").is_some(),
+                Some(false) => value["error"].is_string(),
+                None => false,
+            };
+            if !complete {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad reply from the app: no boolean ok with its result or error"));
             }
             Ok(value)
         });

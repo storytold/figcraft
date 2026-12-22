@@ -137,7 +137,16 @@ fn lost_mutation_reply_is_not_replayed_and_next_call_reconnects() {
 }
 
 #[test]
-fn an_unreadable_save_reply_is_recovered_by_ticket() {
+fn a_save_reply_without_its_outcome_is_recovered_by_ticket() {
+    // Unreadable, and two that parse but lack the error or result they should carry.
+    for broken in ["{invalid", r#"{"ok": false}"#, r#"{"ok": true}"#] {
+        recovers_by_ticket(broken);
+    }
+}
+
+/// `save_file` against an app that answers the save with `broken`, then the save's ticket with how
+/// it ended: the save is sent once and its own outcome returned.
+fn recovers_by_ticket(broken: &'static str) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let app = std::thread::spawn(move || {
@@ -152,7 +161,7 @@ fn an_unreadable_save_reply_is_recovered_by_ticket() {
                 assert_eq!(request["params"]["command"], "file.save");
                 ticket = request["params"]["ticket"].clone();
                 assert!(ticket.is_string());
-                writeln!(stream.get_mut(), "{{invalid").unwrap();
+                writeln!(stream.get_mut(), "{broken}").unwrap();
             } else {
                 assert_eq!(request["params"]["ticket"], ticket);
                 let status = json!({"state": "done", "ok": true, "result": {"path": "large.figcraft"}});
@@ -162,8 +171,8 @@ fn an_unreadable_save_reply_is_recovered_by_ticket() {
     });
     let mut s = Server::new(Box::new(Attached::port(port).unwrap()));
     let result = call(&mut s, "save_file", json!({}));
-    assert_eq!(result["isError"], false, "{result}");
-    assert!(result["content"][0]["text"].as_str().unwrap().contains("large.figcraft"));
+    assert_eq!(result["isError"], false, "{broken}: {result}");
+    assert!(result["content"][0]["text"].as_str().unwrap().contains("large.figcraft"), "{broken}: {result}");
     app.join().unwrap();
 }
 

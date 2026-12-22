@@ -96,6 +96,27 @@ fn a_bounded_call_gives_up_on_a_stalled_sign_in() {
     finish(done, fake, 1);
 }
 
+/// #3926: recovering from a dropped connection reuses the address the attachment resolved, so a
+/// stalled lookup cannot outlast the recovery deadline.
+#[test]
+fn a_reconnect_reuses_the_address_resolved_at_attachment() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut app = Attached::connect(&format!("localhost:{port}")).unwrap();
+    // The app drops the attachment's connection, and the name no longer resolves.
+    drop(listener.accept().unwrap());
+    app.addr = "figcraft-test.invalid:1".into();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut out = stream.try_clone().unwrap();
+        BufReader::new(stream).read_line(&mut String::new()).unwrap();
+        out.write_all(&ok_reply("fine")).unwrap();
+    });
+    let status = app.call_within("save.status", json!({}), Duration::from_secs(10));
+    server.join().unwrap();
+    assert_eq!(status.unwrap(), "fine");
+}
+
 #[test]
 fn both_sign_in_exchanges_share_the_status_deadline() {
     use craft_automation::security::{AUTH_METHOD, ProofRole, generate_nonce, handshake_proof};
