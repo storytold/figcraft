@@ -1,5 +1,6 @@
 //! The file subcommands: info, export, convert, render and run.
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::Path;
 
@@ -592,8 +593,24 @@ pub fn parse_script(text: &str) -> Result<Vec<BatchStep>, String> {
 /// file is refused before it is read (#1114).
 pub const MAX_SCRIPT: u64 = 1 << 30;
 
-pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: bool, io: &mut Io) -> CliResult<i32> {
-    let bytes = figcraft_engine::file_access::read_capped(script, MAX_SCRIPT).map_err(|e| CliError::Failed(e.to_string()))?;
+/// The script's bytes: the file `script`, or standard input for `-`, at most [`MAX_SCRIPT`] of them.
+fn read_script(script: &str) -> CliResult<Vec<u8>> {
+    use std::io::Read as _;
+    if script != "-" {
+        return figcraft_engine::file_access::read_capped(script, MAX_SCRIPT).map_err(|e| CliError::Failed(e.to_string()));
+    }
+    let mut bytes = Vec::new();
+    std::io::stdin().lock().take(MAX_SCRIPT + 1).read_to_end(&mut bytes).map_err(|e| CliError::Failed(format!("standard input: {e}")))?;
+    if bytes.len() as u64 > MAX_SCRIPT {
+        return Err(CliError::Failed("standard input: a script is at most 1 GB".into()));
+    }
+    Ok(bytes)
+}
+
+/// `run`: `script` is a file, or `-` for standard input. With `check`, see [`check_script`].
+pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: bool, check: bool, io: &mut Io) -> CliResult<i32> {
+    let bytes = read_script(script)?;
+    let script = if script == "-" { "standard input" } else { script };
     let text = String::from_utf8(bytes).map_err(|_| CliError::Failed(format!("{script}: not UTF-8")))?;
     let steps = parse_script(&text).map_err(|e| CliError::Failed(format!("{script}: {e}")))?;
     let (mut s, input_images_left_out) = match input {
@@ -605,6 +622,9 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
         }
         None => (Session::new(), 0),
     };
+    if check {
+        return figcraft_engine::file_access::writes_held(|| check_script(&mut s, script, &steps, io));
+    }
     // One undo step and all-or-nothing, the way the same commands behave through `command.batch`
     // (MCP, the control channel, plugins): `{"$step": n}` and `{"$ref": "name"}` resolve against the
     // steps before it, and a step that fails takes the whole script back instead of leaving the
@@ -645,6 +665,81 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
         errln!(io, "wrote {out}");
     }
     Ok(0)
+}
+
+/// `run --check`, called with writes held: every step runs as in `command.batch` with
+/// `"onError": "continue"` (a failed step alone is taken back), one result line each. Each failure
+/// is listed on stderr, equal ones together; a step that failed because it refers to a step that
+/// failed says so instead. Exit 1 when a step failed.
+fn check_script(s: &mut Session, script: &str, steps: &[BatchStep], io: &mut Io) -> CliResult<i32> {
+    let commands: Vec<Value> = steps.iter().map(|step| json!({"command": step.command, "params": step.params, "as": step.name})).collect();
+    let batch = json!({"label": format!("run {script}"), "onError": "continue", "commands": commands});
+    let Value::Array(outcomes) = s.execute("command.batch", &batch).map_err(|e| CliError::Failed(format!("{script}: {e}")))? else {
+        return Err(CliError::Failed(format!("{script}: the steps reported no outcomes")));
+    };
+    let names: HashMap<&str, usize> = steps.iter().enumerate().filter_map(|(i, step)| Some((step.name.as_deref()?, i))).collect();
+    let mut failed = vec![false; steps.len()];
+    // (command, why) and the steps that failed so, in the order first seen.
+    let mut groups: Vec<((String, String), Vec<usize>)> = Vec::new();
+    let mut group_of: HashMap<(String, String), usize> = HashMap::new();
+    for (i, (step, mut outcome)) in steps.iter().zip(outcomes).enumerate() {
+        if outcome["ok"] == false {
+            failed[i] = true;
+            let mut blocked = Vec::new();
+            if step.command != "command.batch" {
+                referenced(&step.params, &names, &mut blocked);
+            }
+            blocked.retain(|n| failed.get(*n).copied().unwrap_or(false));
+            blocked.sort_unstable();
+            blocked.dedup();
+            let why = if blocked.is_empty() {
+                // The step number goes in the list of steps, so equal errors read equal.
+                outcome["error"].as_str().unwrap_or_default().replacen(&format!("step {i}: "), "", 1)
+            } else {
+                let why = format!("failed only because {} failed", step_list(&blocked));
+                outcome["blockedBy"] = json!(blocked);
+                why
+            };
+            let key = (step.command.clone(), why);
+            let at = *group_of.entry(key.clone()).or_insert_with(|| {
+                groups.push((key, Vec::new()));
+                groups.len() - 1
+            });
+            groups[at].1.push(i);
+        }
+        outln!(io, "{outcome}");
+    }
+    // Plugin-supplied text: escape terminal controls and line breaks.
+    for ((cmd, why), at) in &groups {
+        errln!(io, "error: {} ({}): {}", step_list(at), plain(cmd), plain(why));
+    }
+    let count = failed.iter().filter(|f| **f).count();
+    errln!(io, "check: {count} of {} step(s) failed; no file was written", steps.len());
+    Ok(i32::from(count > 0))
+}
+
+/// The steps `params` refers to with `{"$step": n}` or `{"$ref": name}`, added to `out`.
+fn referenced(params: &Value, names: &HashMap<&str, usize>, out: &mut Vec<usize>) {
+    match params {
+        Value::Object(o) if o.contains_key("$step") || o.contains_key("$ref") => {
+            let step = o.get("$step").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
+            out.extend(step.or_else(|| o.get("$ref").and_then(Value::as_str).and_then(|name| names.get(name).copied())));
+        }
+        Value::Object(o) => o.values().for_each(|v| referenced(v, names, out)),
+        Value::Array(a) => a.iter().for_each(|v| referenced(v, names, out)),
+        _ => {}
+    }
+}
+
+/// "step 4", "steps 4, 9" or "steps 4, 9, 12 and 40 more".
+fn step_list(steps: &[usize]) -> String {
+    const SHOWN: usize = 3;
+    let shown: Vec<String> = steps.iter().take(SHOWN).map(usize::to_string).collect();
+    let word = if steps.len() == 1 { "step" } else { "steps" };
+    match steps.len().saturating_sub(SHOWN) {
+        0 => format!("{word} {}", shown.join(", ")),
+        more => format!("{word} {} and {more} more", shown.join(", ")),
+    }
 }
 
 /// Link the components of `file` (a `.figcraft`) to their code as `mappings` (a
@@ -695,7 +790,7 @@ mod tests {
         std::fs::write(&svg, r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>"#).unwrap();
         std::fs::write(&script, r#"[{"command":"no.such\u001b"}]"#).unwrap();
         assert_eq!(info(svg.to_str().unwrap(), false, io!()).unwrap(), 0);
-        assert_eq!(run_script(script.to_str().unwrap(), None, None, false, io!()).unwrap(), 1);
+        assert_eq!(run_script(script.to_str().unwrap(), None, None, false, false, io!()).unwrap(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -764,6 +859,13 @@ mod tests {
         // `args` for `params` would run the step without them (#1413).
         let e = parse_script(r#"[{"command":"a"},{"command":"b","args":{"x":1}}]"#).unwrap_err().to_string();
         assert!(e.contains("step 1: unknown key `args`"), "{e}");
+    }
+
+    #[test]
+    fn a_long_list_of_steps_is_cut_short() {
+        let steps: Vec<usize> = (0..43).collect();
+        assert!(step_list(&steps).ends_with("and 40 more"), "{}", step_list(&steps));
+        assert!(!step_list(&steps[..3]).contains("more"));
     }
 
     #[test]
@@ -857,7 +959,7 @@ mod tests {
         };
         let steps = [r#"{"command":"shape.rectangle","params":{"x":0,"y":0,"width":20,"height":20},"as":"r"}"#.to_string(), key(0, 0), key(1000, 80)];
         std::fs::write(&script, steps.join("\n")).unwrap();
-        assert_eq!(run_script(script.to_str().unwrap(), None, Some(file.to_str().unwrap()), false, io!()).unwrap(), 0);
+        assert_eq!(run_script(script.to_str().unwrap(), None, Some(file.to_str().unwrap()), false, false, io!()).unwrap(), 0);
         let out = dir.join("new").join("folder").join("clip.mp4");
         let t = Target {
             format: None,
@@ -966,7 +1068,7 @@ mod tests {
             bad.push("/dev/zero".into());
         }
         for path in bad {
-            let Err(CliError::Failed(e)) = run_script(&path, None, None, false, io!()) else { panic!("{path} ran") };
+            let Err(CliError::Failed(e)) = run_script(&path, None, None, false, false, io!()) else { panic!("{path} ran") };
             assert!(e.contains("is a folder, not a file") || e.contains("isn't a regular file"), "{path}: {e}");
         }
         std::fs::remove_dir_all(dir).unwrap();
@@ -1024,7 +1126,7 @@ mod tests {
         )
         .unwrap();
         let out = dir.join("out.figcraft");
-        assert_eq!(run_script(script.to_str().unwrap(), None, Some(out.to_str().unwrap()), false, io!()).unwrap(), 0);
+        assert_eq!(run_script(script.to_str().unwrap(), None, Some(out.to_str().unwrap()), false, false, io!()).unwrap(), 0);
 
         let mut s = Session::empty();
         s.execute("file.open", &json!({"path": out.to_str().unwrap()})).unwrap();
@@ -1054,7 +1156,7 @@ mod tests {
         )
         .unwrap();
         let out = dir.join("out.figcraft");
-        assert_eq!(run_script(script.to_str().unwrap(), None, Some(out.to_str().unwrap()), false, io!()).unwrap(), 0);
+        assert_eq!(run_script(script.to_str().unwrap(), None, Some(out.to_str().unwrap()), false, false, io!()).unwrap(), 0);
 
         let mut s = Session::empty();
         s.execute("file.open", &json!({"path": out.to_str().unwrap()})).unwrap();
@@ -1071,7 +1173,9 @@ mod tests {
         let dir = temp_dir("run-dup-name");
         let script = dir.join("script.json");
         std::fs::write(&script, r#"[{"command": "select.none", "as": "a"}, {"command": "select.none", "as": "a"}]"#).unwrap();
-        let Err(CliError::Failed(e)) = run_script(script.to_str().unwrap(), None, None, false, io!()) else { panic!("a name twice must fail") };
+        let Err(CliError::Failed(e)) = run_script(script.to_str().unwrap(), None, None, false, false, io!()) else {
+            panic!("a name twice must fail")
+        };
         assert!(e.contains("step 1: `as` \"a\" is already step 0's name"), "{e}");
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1091,7 +1195,7 @@ mod tests {
         .unwrap();
         let out = dir.join("out.figcraft");
         // The failure is the script's, not the call's: the CLI reports it and exits non-zero.
-        assert_eq!(run_script(script.to_str().unwrap(), None, Some(out.to_str().unwrap()), false, io!()).unwrap(), 1);
+        assert_eq!(run_script(script.to_str().unwrap(), None, Some(out.to_str().unwrap()), false, false, io!()).unwrap(), 1);
         assert!(!out.exists(), "a script that failed writes nothing");
         std::fs::remove_dir_all(dir).unwrap();
     }

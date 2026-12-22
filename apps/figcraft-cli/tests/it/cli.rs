@@ -207,6 +207,57 @@ fn run_export_info_convert() {
     std::fs::remove_dir_all(&d).ok();
 }
 
+/// `run --check` runs every step past a failure, lists each failure (equal ones together, those
+/// that only refer to a failed step as such) and writes no file: not `--out`, nor what a step saves
+/// or exports into a new folder.
+#[test]
+fn run_check_lists_every_failure_and_writes_nothing() {
+    use serde_json::{Value, json};
+    let d = tmp("run-check");
+    let (saved, png, out) = (d.join("saved.figcraft"), d.join("new").join("card.png"), d.join("out.figcraft"));
+    let card = json!([{"$ref": "card"}]);
+    let steps = json!([
+        {"command": "frame.create", "as": "card", "params": {"x": 0, "y": 0, "width": 100, "height": 50}},
+        {"command": "no.such", "as": "missing"},
+        {"command": "node.set", "params": {"ids": card, "props": {"bogusProp": 1}}},
+        {"command": "node.set", "params": {"ids": card, "props": {"opacity": "lots"}}},
+        {"command": "node.set", "params": {"ids": card, "props": {"opacity": "lots"}}},
+        {"command": "node.set", "params": {"ids": [{"$ref": "missing"}], "props": {"name": "x"}}},
+        {"command": "file.saveAs", "params": {"path": saved}},
+        {"command": "file.export", "params": {"ids": card, "format": "png", "path": png}}
+    ]);
+    let script = d.join("s.json");
+    std::fs::write(&script, steps.to_string()).unwrap();
+    let r = bin().args(["--no-system-fonts", "run"]).arg(&script).arg("--check").arg("--out").arg(&out).output().unwrap();
+    let err = String::from_utf8_lossy(&r.stderr);
+    assert_eq!(r.status.code(), Some(1), "{err}");
+    let lines: Vec<Value> = String::from_utf8_lossy(&r.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines.len(), 8, "a line for every step");
+    let failed: Vec<&Value> = lines.iter().filter(|l| l["ok"] == false).map(|l| &l["step"]).collect();
+    assert_eq!(failed, [1, 2, 3, 4, 5]);
+    assert_eq!(lines[5]["blockedBy"], json!([1]));
+    assert!(err.contains("step 1 (no.such): unknown command"), "{err}");
+    assert!(err.contains("step 2 (node.set)") && err.contains("bogusProp"), "{err}");
+    assert!(err.contains("steps 3, 4 (node.set): invalid parameters for `node.set`: `opacity`"), "equal errors together: {err}");
+    assert!(err.contains("step 5 (node.set): failed only because step 1 failed"), "{err}");
+    assert!(!saved.exists() && !d.join("new").exists() && !out.exists(), "nothing written");
+    std::fs::remove_dir_all(&d).ok();
+}
+
+/// `run -` reads the script, JSON or JSON lines, from standard input.
+#[test]
+fn run_reads_the_script_from_standard_input() {
+    let step = r#"{"command": "frame.create", "params": {"x": 0, "y": 0, "width": 10, "height": 10}}"#;
+    for (script, steps) in [(format!("[{step}, {step}]"), 2), (format!("{step}\n{step}\n{step}\n"), 3)] {
+        let mut child =
+            bin().args(["--no-system-fonts", "run", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+        let r = child.wait_with_output().unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        assert_eq!(String::from_utf8_lossy(&r.stdout).lines().count(), steps, "{script}");
+    }
+}
+
 /// `export` into a folder names the files as the app's export does (#1154): brackets, `+`, `&`,
 /// `%`, `#` and commas stay, what file systems refuse becomes `_`.
 #[test]

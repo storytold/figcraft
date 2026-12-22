@@ -326,9 +326,10 @@ figcraft-cli convert screen.json screen.figcraft --library kit.figcraft --librar
 The whole page with its background, as png, jpg or webp. `--page` defaults to the first non-divider
 page, as for `export`. Large pages are scaled down to fit 16384 px.
 
-### `run <script.json|script.jsonl> [--in <file>] [--out <file>] [--in-place] [--strict]`
+### `run <script.json|script.jsonl|-> [--in <file>] [--out <file>] [--in-place] [--strict] [--check]`
 
-Runs commands in a headless session (a new document, or `--in`), printing one JSON line per step:
+Runs commands in a headless session (a new document, or `--in`), printing one JSON line per step.
+`-` reads the script from standard input (`./-` is a file named `-`):
 
 ```text
 {"command":"frame.create","ok":true,"result":{"id":2},"step":0}
@@ -370,6 +371,21 @@ by earlier steps, such as a `file.saveAs` step with a path, remain on disk.
 ```
 
 `--out` saves the result by extension like `convert`.
+
+`--check` only checks the script, so one call finds every mistake in it. Every step runs, also
+after one fails: a failed step is taken back alone, as in a `command.batch` with
+`"onError": "continue"`, and the result lines report every step. No file is written: not `--out`,
+nor what a step saves or exports, which reports success after its path is checked. Steps that reach
+a server still do. stderr lists each failure with its step and command. Equal errors are listed
+together, and a step that fails because it refers (`$step`, `$ref`) to a failed step says so, its
+result line naming that step in `blockedBy`. The command exits 1 when a step failed:
+
+```text
+error: step 1 (no.such): unknown command `no.such`
+error: steps 3, 4, 7 and 12 more (node.set): invalid parameters for `node.set`: `opacity` must be a number
+error: step 5 (node.set): failed only because step 1 failed
+check: 18 of 40 step(s) failed; no file was written
+```
 
 Script formats: a JSON array of `{"command": id, "params": {...}}`, an object
 `{"commands": [...]}`, or JSON lines (one step per line; blank lines and `//` lines are skipped).

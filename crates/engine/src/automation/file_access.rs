@@ -578,6 +578,20 @@ pub fn current() -> Option<Arc<Roots>> {
 thread_local! {
     static AUTOMATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BY_PERSON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static WRITES_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with every write checked as usual (the roots, the path) but not made: nothing is
+/// written, created, renamed or removed, and the write reports success. For a run that only checks
+/// what a script would do (`figcraft-cli run --check`).
+pub fn writes_held<R>(f: impl FnOnce() -> R) -> R {
+    with_flag(&WRITES_HELD, f)
+}
+
+/// `path` resolved for writing, or `None` inside [`writes_held`], where nothing is written.
+fn allow_write(path: &Path) -> Result<Option<PathBuf>> {
+    let resolved = allow(path, Access::Write)?;
+    Ok((!WRITES_HELD.with(std::cell::Cell::get)).then_some(resolved))
 }
 
 /// Run `f` with the thread-local `flag` set, putting the outer value back, also when `f` panics.
@@ -793,7 +807,11 @@ pub fn save_native_file<Held>(
     before_replace: impl FnOnce() -> Result<Held>,
 ) -> Result<u64> {
     let path = path.as_ref();
-    let dest = allow(path, Access::Write)?;
+    let Some(dest) = allow_write(path)? else {
+        // What would refuse the save still does.
+        before_replace()?;
+        return Ok(0);
+    };
     let mut refused = None;
     let check = || {
         before_replace().map_err(|e| {
@@ -830,7 +848,7 @@ fn missing_folder(path: &Path) -> Option<PathBuf> {
 /// of leaving the caller with a raw OS error (#3559); nothing is created for it.
 pub fn write(path: impl AsRef<Path>, bytes: &[u8]) -> Result<()> {
     let path = path.as_ref();
-    let resolved = allow(path, Access::Write)?;
+    let Some(resolved) = allow_write(path)? else { return Ok(()) };
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(missing) = missing_folder(&resolved) {
         return Err(EngineError::Other(format!("{}: folder does not exist: {} (create it first)", shown(path), shown(&missing))));
@@ -912,19 +930,22 @@ pub fn stamp(path: impl AsRef<Path>) -> Result<Stamp> {
 /// Create folder `path` and the folders above it that are missing.
 pub fn create_dir_all(path: impl AsRef<Path>) -> Result<()> {
     let path = path.as_ref();
-    std::fs::create_dir_all(allow(path, Access::Write)?).map_err(io(path))
+    let Some(resolved) = allow_write(path)? else { return Ok(()) };
+    std::fs::create_dir_all(resolved).map_err(io(path))
 }
 
 /// Remove folder `path` and everything in it.
 pub fn remove_dir_all(path: impl AsRef<Path>) -> Result<()> {
     let path = path.as_ref();
-    std::fs::remove_dir_all(allow(path, Access::Write)?).map_err(io(path))
+    let Some(resolved) = allow_write(path)? else { return Ok(()) };
+    std::fs::remove_dir_all(resolved).map_err(io(path))
 }
 
 /// Rename `from` to `to` (both written).
 pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
     let from = from.as_ref();
-    std::fs::rename(allow(from, Access::Write)?, allow(to, Access::Write)?).map_err(io(from))
+    let (Some(old), Some(new)) = (allow_write(from)?, allow_write(to.as_ref())?) else { return Ok(()) };
+    std::fs::rename(old, new).map_err(io(from))
 }
 
 #[cfg(test)]
