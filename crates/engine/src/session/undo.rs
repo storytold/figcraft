@@ -167,6 +167,8 @@ impl Session {
     /// where the typing began, and the typing goes on from there. So cancelling the typing (Escape,
     /// Dev Mode, an emptied new text) keeps the edit, and the typing is a step after it (#3925).
     /// An edit of what the typing changed too comes after the typing so far, a step before it.
+    /// Undoing either never brings back the empty text box the typing began in, as leaving it
+    /// empty takes it away without a step.
     pub(crate) fn record_beside_typing(&mut self, uid: u64, label: Option<&str>, before: &Arc<Document>, page: NodeId) {
         let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
         if ds.text_edit.is_none() || Arc::ptr_eq(before, &ds.doc) {
@@ -174,12 +176,13 @@ impl Session {
         }
         let Some(mut it) = ds.interaction.take_if(|it| it.edits_text.is_some()) else { return };
         let shown = ds.doc.clone();
+        let origin = without_new_text(&it);
         if overlaps(before, &shown, &it.doc) {
-            // The edit changed what the typing changed (renamed the text being typed): the typing
-            // so far is a step before it, and goes on from after it.
+            // The edit changed what the typing changed (renamed the text being typed, or set the
+            // text it made): the typing so far is a step before it, and goes on from after it.
             ds.doc = before.clone();
-            let typed = std::mem::replace(&mut it.doc, shown.clone());
-            self.record(uid, Some(&it.label), typed, it.selection.clone(), page);
+            it.doc = shown.clone();
+            self.record(uid, Some(&it.label), origin, it.selection.clone(), page);
             if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) {
                 ds.doc = shown.clone();
             }
@@ -187,9 +190,10 @@ impl Session {
         } else {
             let start = carried(before, &shown, &it.doc, page);
             ds.doc = start.clone();
-            let from = std::mem::replace(&mut it.doc, start);
-            if *from != *it.doc {
-                self.record(uid, label, from, it.selection.clone(), page);
+            let made = *start != *it.doc;
+            it.doc = start;
+            if made {
+                self.record(uid, label, origin, it.selection.clone(), page);
             }
         }
         if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) {
@@ -808,18 +812,32 @@ impl Session {
 /// `onto` (`base` with other edits) with what turned `base` into `changed`, made on `page`: the
 /// layers that changed as `changed` has them, but a layer `onto` let go of stays gone, and so does
 /// a layer `changed` took in under it, and a parent's list of layers keeps what `onto` took in or
-/// let go of beside what `changed` did.
+/// let go of beside what `changed` did. A layer `changed` changed only the list of layers of, or
+/// left where it was, keeps the rest of it, or its place, as `onto` has it; one `changed` let go
+/// of leaves the parent `onto` has it under.
 fn carried(base: &Document, changed: &Document, onto: &Document, page: NodeId) -> Arc<Document> {
     let mut step = crate::doc_state::Footprint::of(base, changed, page, page);
     step.nodes.retain(|n| attached(base, changed, onto, *n));
     let mut doc = onto.clone();
+    for n in &step.nodes {
+        if !changed.contains(*n) && base.contains(*n) && onto.node(*n).is_some_and(|o| !o.is_page()) {
+            let _ = doc.remove(*n);
+        }
+    }
     step.take_from(&mut doc, changed);
     for n in &step.nodes {
-        let (Some(b), Some(o)) = (base.node(*n), onto.node(*n)) else { continue };
+        let (Some(b), Some(o), Some(c)) = (base.node(*n), onto.node(*n), changed.node(*n)) else { continue };
+        let Some(node) = doc.node_mut(*n) else { continue };
+        if same_but_children(c, b) {
+            let children = std::mem::take(&mut node.children);
+            *node = o.clone();
+            node.children = children;
+        } else if c.parent == b.parent {
+            node.parent = o.parent;
+        }
         if b.children == o.children {
             continue;
         }
-        let Some(node) = doc.node_mut(*n) else { continue };
         node.children.retain(|k| o.children.contains(k) || !b.children.contains(k));
         for (i, k) in o.children.iter().enumerate() {
             if !b.children.contains(k) && !node.children.contains(k) {
@@ -836,16 +854,35 @@ fn attached(base: &Document, changed: &Document, onto: &Document, n: NodeId) -> 
     std::iter::once(n).chain(changed.ancestors(n)).find(|a| onto.contains(*a) || base.contains(*a)).is_none_or(|a| onto.contains(a))
 }
 
-/// Whether edit `base` → `changed` changed a layer that `onto` (`base` before other edits) also
-/// has, otherwise than `base` beyond its list of layers ([`carried`] merges those). A layer the
-/// other edits made (the text being typed, new) is theirs: an edit of it goes with them.
+/// Whether edit `base` → `changed` changed a layer that the other edits `onto` → `base` made, or
+/// changed beyond its list of layers ([`carried`] merges those).
 fn overlaps(base: &Document, changed: &Document, onto: &Document) -> bool {
-    changed.changed_ids(base, usize::MAX).unwrap_or_default().into_iter().any(|n| {
-        let (Some(b), Some(o)) = (base.node(n), onto.node(n)) else { return false };
-        let mut o = o.clone();
-        o.children.clone_from(&b.children);
-        o != *b
+    changed.changed_ids(base, usize::MAX).unwrap_or_default().into_iter().any(|n| match (base.node(n), onto.node(n)) {
+        (Some(b), Some(o)) => !same_but_children(o, b),
+        (Some(_), None) => true,
+        _ => false,
     })
+}
+
+/// Layers `a` and `b` are the same but for their lists of layers.
+fn same_but_children(a: &figcraft_doc::Node, b: &figcraft_doc::Node) -> bool {
+    let mut a = a.clone();
+    a.children.clone_from(&b.children);
+    a == *b
+}
+
+/// Where gesture `it` began, without the new text it holds still empty there (a Text tool click
+/// adds the box before the typing begins), which leaving it empty takes away without a step.
+fn without_new_text(it: &Interaction) -> Arc<Document> {
+    let empty = it
+        .edits_text
+        .as_ref()
+        .filter(|te| te.created)
+        .filter(|te| it.doc.node(te.id).and_then(|n| n.kind.text()).is_some_and(|t| t.characters.trim().is_empty()));
+    let Some(te) = empty else { return it.doc.clone() };
+    let mut doc = (*it.doc).clone();
+    let _ = doc.remove(te.id);
+    Arc::new(doc)
 }
 
 /// The editing session of a text is still open while that text is no longer edited.

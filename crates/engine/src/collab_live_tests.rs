@@ -379,6 +379,40 @@ fn an_agents_rename_of_the_text_being_typed_syncs_after_the_typing() {
     assert_eq!(state(&room).and_then(|s| s.1).as_deref(), Some("Hello"), "then the typing");
 }
 
+/// An agent sets the text of new text being put on a path, then the typing is dropped (entering
+/// Dev Mode): the agent's text reaches collaborators and stays, and undo takes it back, then the
+/// text on the path (#3925).
+#[test]
+fn an_agents_text_in_new_text_on_a_path_syncs_and_stays_when_the_typing_is_dropped() {
+    let mut room = Room::new(base(), 2, 7);
+    let v = crate::params::id_of(&room.s(0).execute("vector.create", &json!({"path": "M0 0 L200 0", "x": 40, "y": 700})).unwrap()["id"]).unwrap();
+    room.settle();
+    let s = room.s(0);
+    s.set_tool(crate::tools::ToolId::TextOnPath);
+    for kind in [crate::tools::PointerKind::Down, crate::tools::PointerKind::Up] {
+        s.pointer(&crate::tools::PointerEvent::at(kind, 90.0, 703.0, 1.0)).unwrap();
+    }
+    let t = s.ds().unwrap().text_edit.as_ref().map(|te| te.id).expect("typing starts on the path");
+    s.execute_as(Some("Claude"), "text.set", &json!({"id": t, "characters": "Agent's"})).unwrap();
+    s.drop_gesture().unwrap();
+    crate::textedit::end(s).unwrap();
+    room.settle();
+    room.check();
+    let state = |room: &Room| {
+        let doc = room.server.document();
+        (doc.node(v).is_some(), doc.node(t).and_then(|n| n.kind.text().map(|d| d.characters.clone())))
+    };
+    assert_eq!(state(&room), (false, Some("Agent's".into())), "the agent's text stays");
+    room.s(0).execute("edit.undo", &json!({})).unwrap();
+    room.settle();
+    room.check();
+    assert_eq!(state(&room), (false, Some(String::new())), "undo takes the agent's text back");
+    room.s(0).execute("edit.undo", &json!({})).unwrap();
+    room.settle();
+    room.check();
+    assert_eq!(state(&room), (true, None), "then the text on the path");
+}
+
 #[test]
 fn an_undo_waits_for_its_edit_and_shows_at_once() {
     let mut room = Room::new(base(), 2, 6);

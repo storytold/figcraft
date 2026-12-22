@@ -160,6 +160,93 @@ fn a_batch_that_fills_an_empty_text_being_edited_and_leaves_it_keeps_its_text() 
     }
 }
 
+/// An empty new text box in a frame, left by a batch that renames the frame or moves the box to
+/// another frame: the box goes, the batch's rename stays, the file stays sound, and undo and redo
+/// take the batch back and make it again (#3925).
+#[test]
+fn a_batch_that_leaves_an_empty_text_box_keeps_its_own_edits() {
+    for moves in [false, true] {
+        let mut s = Session::new();
+        let f = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 300})).unwrap());
+        let g = id(s.execute("frame.create", &json!({"x": 400, "y": 0, "width": 300, "height": 300})).unwrap());
+        s.set_tool(crate::tools::ToolId::Text);
+        click(&mut s, 100.0, 100.0);
+        let t = editing(&s).expect("typing starts");
+        assert_eq!(s.doc().unwrap().node(t).and_then(|n| n.parent), Some(f));
+        let edit = if moves {
+            json!({"command": "node.reparent", "params": {"ids": [t], "parent": g}})
+        } else {
+            json!({"command": "node.set", "params": {"id": f, "props": {"name": "Renamed"}}})
+        };
+        s.execute("command.batch", &json!({"commands": [edit, {"command": "select.none", "params": {}}]})).unwrap();
+        assert!(editing(&s).is_none() && s.ds().unwrap().interaction.is_none(), "{moves}: editing ended");
+        let check = |s: &Session, done: bool| {
+            let doc = s.doc().unwrap();
+            assert!(doc.node(t).is_none(), "{moves}, {done}: the empty box is gone");
+            assert_eq!(doc.validate(), Vec::<String>::new(), "{moves}, {done}");
+            if !moves {
+                assert_eq!(doc.node(f).unwrap().name == "Renamed", done, "{done}: the rename");
+            }
+        };
+        check(&s, true);
+        s.undo().unwrap();
+        check(&s, false);
+        s.redo().unwrap();
+        check(&s, true);
+    }
+}
+
+/// An agent's edit made while an empty new text box is typed in, then the box left empty: undoing
+/// the edit takes it back without bringing the box back (#3925).
+#[test]
+fn undoing_an_agents_edit_leaves_an_emptied_text_box_gone() {
+    let mut s = Session::new();
+    let r = id(s.execute("shape.rectangle", &json!({"x": 400, "y": 400, "width": 10, "height": 10})).unwrap());
+    s.set_tool(crate::tools::ToolId::Text);
+    click(&mut s, 100.0, 100.0);
+    let t = editing(&s).expect("typing starts");
+    s.execute_as(Some("Claude"), "edit.delete", &json!({"ids": [r]})).unwrap();
+    crate::textedit::end(&mut s).unwrap();
+    let doc = s.doc().unwrap();
+    assert!(doc.node(t).is_none() && doc.node(r).is_none());
+    s.undo().unwrap();
+    let doc = s.doc().unwrap();
+    assert!(doc.node(r).is_some(), "undo takes the deletion back");
+    assert!(doc.node(t).is_none(), "and leaves the empty box gone");
+    assert_eq!(doc.validate(), Vec::<String>::new());
+    s.redo().unwrap();
+    let doc = s.doc().unwrap();
+    assert!(doc.node(r).is_none() && doc.node(t).is_none());
+}
+
+/// An agent sets the text of new text being put on a path while it is edited, then the typing is
+/// dropped (entering Dev Mode): the agent's text stays, and undo and redo take back and make again
+/// the text on the path and the agent's text apart (#3925).
+#[test]
+fn an_agents_text_in_new_text_on_a_path_stays_when_the_typing_is_dropped() {
+    let mut s = Session::new();
+    let v = id(s.execute("vector.create", &json!({"path": "M0 0 L200 0", "x": 40, "y": 100})).unwrap());
+    s.set_tool(crate::tools::ToolId::TextOnPath);
+    click(&mut s, 90.0, 103.0);
+    let t = editing(&s).expect("typing starts on the path");
+    s.execute_as(Some("Claude"), "text.set", &json!({"id": t, "characters": "Agent's"})).unwrap();
+    s.drop_gesture().unwrap();
+    crate::textedit::end(&mut s).unwrap();
+    let state = |s: &Session| {
+        let doc = s.doc().unwrap();
+        assert_eq!(doc.validate(), Vec::<String>::new());
+        (doc.node(v).is_some(), doc.node(t).and_then(|n| n.kind.text().map(|d| d.characters.clone())))
+    };
+    assert_eq!(state(&s), (false, Some("Agent's".into())), "the agent's text stays");
+    s.undo().unwrap();
+    assert_eq!(state(&s), (false, Some(String::new())), "undo takes the agent's text back");
+    s.undo().unwrap();
+    assert_eq!(state(&s), (true, None), "then the text on the path");
+    s.redo().unwrap();
+    s.redo().unwrap();
+    assert_eq!(state(&s), (false, Some("Agent's".into())));
+}
+
 /// Empty text put on a path in a frame, then the frame or its page deleted by a batch: the path is
 /// not given back with nothing above it, the file stays sound, and undo brings the frame back
 /// whole, path in it (#3925).

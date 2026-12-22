@@ -447,6 +447,8 @@ impl Session {
         }
         d.insert(n, parent, index)?;
         d.remove(path)?;
+        // Settled as an edit leaves it, so another's edit meanwhile tells apart an edit of it.
+        crate::normalize(d, &doc);
         ds.selection = vec![id];
         textedit::begin(self, id, Some(0), true)?;
         if !self.prefs.keep_tool {
