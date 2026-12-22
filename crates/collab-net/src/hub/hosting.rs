@@ -1,5 +1,6 @@
 use rustls::ServerConfig;
 
+use super::ask::{Unanswered, ask};
 use super::backend::Backend;
 use super::conn::{Shared, accept};
 use super::limits::PerAddress;
@@ -9,9 +10,9 @@ use super::{
     Readers, Room, Sender, Server, SocketAddr, TcpListener, channel, io,
 };
 
-/// How long the person hosting waits for the hub to keep a new invite (it answers between two
-/// messages).
-const INVITE_WAIT: Duration = Duration::from_secs(2);
+/// How long the person hosting waits for the hub to keep a new invite, or to act on their answer
+/// to someone waiting (it answers between two messages). Past it nothing is done ([`super::ask`]).
+const ANSWER_WAIT: Duration = Duration::from_secs(2);
 
 /// The person hosting an app session: in the file's session without a socket.
 pub(crate) struct Local {
@@ -176,28 +177,36 @@ impl Hosting {
     }
 
     /// The person hosting a private session made invite `id` ([`HubIn::Invite`]): whether the
-    /// lobby kept it (`None` when the session is over, or its hub doesn't answer in time: nothing
-    /// says the lobby is full then).
-    pub(crate) fn invite(&self, id: u32, token: String, access: Access) -> Option<bool> {
-        let (kept, answer) = std::sync::mpsc::sync_channel(1);
-        self.hub.send(HubIn::Invite { id, token, access, kept }).ok()?;
-        answer.recv_timeout(INVITE_WAIT).ok()
+    /// lobby kept it (an error when the session is over, or its hub doesn't answer in time: nothing
+    /// says the lobby is full then, and it won't keep it later).
+    pub(crate) fn invite(&self, id: u32, token: String, access: Access) -> Result<bool, Unanswered> {
+        let (kept, answer) = ask();
+        self.hub.send(HubIn::Invite { id, token, access, kept }).map_err(|_| Unanswered::Over)?;
+        answer.wait(ANSWER_WAIT)
     }
 
     /// They let in, or turn away, who waits as `request` ([`HubIn::Answer`]).
     /// The hub's word on it: an error when they were to be let in and didn't get in, when they
     /// had stopped waiting before either answer, and when the session is over or its hub doesn't
-    /// answer in time.
+    /// answer in time (then it does nothing later either: they still wait, to be answered again).
     pub(crate) fn answer(&self, request: u32, admit: bool) -> Result<(), String> {
-        let (done, answer) = std::sync::mpsc::sync_channel(1);
-        self.hub.send(HubIn::Answer { request, admit, done }).map_err(|_| "this session is over".to_string())?;
-        answer.recv_timeout(INVITE_WAIT).unwrap_or_else(|_| Err("the session didn't answer in time: look at who is in it".into()))
+        let (done, answer) = ask();
+        self.hub.send(HubIn::Answer { request, admit, done }).map_err(|_| Unanswered::Over.to_string())?;
+        answer.wait(ANSWER_WAIT).unwrap_or_else(|why| Err(why.to_string()))
     }
 
     /// Cut every connection as a network failure would (no close frame).
     #[cfg(test)]
     pub(crate) fn cut_connections(&self) {
         let _ = self.hub.send(HubIn::Cut);
+    }
+
+    /// Keep the hub from doing anything until the sender given back is dropped.
+    #[cfg(test)]
+    pub(crate) fn hold(&self) -> Sender<()> {
+        let (go, held) = channel();
+        let _ = self.hub.send(HubIn::Hold(held));
+        go
     }
 
     /// Stop: the backend saves what's open, everyone is told and disconnected, the port is

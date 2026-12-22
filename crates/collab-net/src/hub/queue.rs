@@ -1,3 +1,4 @@
+use super::ask::Question;
 use super::limits::ip_blocks;
 use super::{
     Access, Arc, AtomicUsize, Bytes, ClientMsg, CloseCode, HashMap, IpAddr, Mutex, Ordering, PoisonError, Presence, SyncSender, TcpStream,
@@ -230,17 +231,20 @@ pub(super) enum HubIn {
         token: String,
         access: Access,
         /// Told whether the lobby kept it (it keeps only so many).
-        kept: SyncSender<bool>,
+        kept: Question<bool>,
     },
     /// The person hosting a private session lets in, or turns away, who waits as `request`.
     Answer {
         request: u32,
         admit: bool,
         /// Told what came of it: why they didn't get in, when they were to be let in and didn't.
-        done: SyncSender<Result<(), String>>,
+        done: Question<Result<(), String>>,
     },
     /// Cut every connection without a word (tests: a network failure).
     #[cfg(test)]
     Cut,
+    /// Do nothing until the other end is dropped (tests: a hub that is busy).
+    #[cfg(test)]
+    Hold(std::sync::mpsc::Receiver<()>),
     Stop,
 }

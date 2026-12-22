@@ -46,6 +46,7 @@ use crate::join::{ENDED, RESTARTING};
 use crate::net::{Bucket, Duplex, Meter, NetLimits, Readers, config, shutdown};
 use crate::throttle::{PRESENCE_INTERVAL, Throttle, earliest};
 
+mod ask;
 mod backend;
 mod conn;
 mod hosting;
@@ -277,10 +278,10 @@ impl<B: Backend> Hub<B> {
                 }
             }
             HubIn::Invite { id, token, access, kept } => {
-                let _ = kept.try_send(self.invite(id, token, access));
+                kept.answer(|| self.invite(id, token, access));
             }
             HubIn::Answer { request, admit, done } => {
-                let _ = done.try_send(self.answer_knock(request, admit));
+                done.answer(|| self.answer_knock(request, admit));
             }
             #[cfg(test)]
             HubIn::Cut => {
@@ -288,6 +289,8 @@ impl<B: Backend> Hub<B> {
                     shutdown(&c.sock);
                 }
             }
+            #[cfg(test)]
+            HubIn::Hold(until) => drop(until.recv()),
             HubIn::Stop => {}
         }
     }

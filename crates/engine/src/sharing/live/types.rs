@@ -698,7 +698,8 @@ pub trait LiveLink: Send {
     /// Let in, or turn away, who waits as `request` in private session `session`. An error says
     /// why someone who was to be let in didn't get in (they stopped waiting, their address was
     /// removed, the session is full), or that nothing was done: they had stopped waiting before
-    /// they were turned away (their invite stays), or the session didn't answer in time.
+    /// they were turned away (their invite stays), or the session didn't answer in time (then it
+    /// never acts on it later either).
     fn answer(&mut self, _session: SessionId, _request: u32, _admit: bool) -> std::result::Result<(), String> {
         Err(NO_PRIVATE.into())
     }

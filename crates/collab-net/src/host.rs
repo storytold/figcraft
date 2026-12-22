@@ -251,16 +251,17 @@ impl Host {
         let token = crate::token::secret()?;
         let id = self.invites.fetch_add(1, Ordering::Relaxed).saturating_add(1);
         match self.hosting.invite(id, token.clone(), access) {
-            Some(true) => Ok((id, token)),
-            Some(false) => Err("this session has made all the invites it can: stop sharing and share again for more".into()),
-            None => Err("the session didn't answer in time: try again".into()),
+            Ok(true) => Ok((id, token)),
+            Ok(false) => Err("this session has made all the invites it can: stop sharing and share again for more".into()),
+            Err(why) => Err(why.to_string()),
         }
     }
 
     /// Let in, or turn away, who waits as `request`. An error says why someone who was to be let
     /// in didn't get in (they stopped waiting, their address was removed, the session is full), or
     /// that nothing was done: they had stopped waiting before they were turned away (their invite
-    /// stays), or the session didn't answer in time.
+    /// stays), or the session didn't answer in time. One that isn't answered in time never happens
+    /// later either.
     pub fn answer(&self, request: u32, admit: bool) -> Result<(), String> {
         self.hosting.answer(request, admit)
     }
@@ -325,6 +326,18 @@ impl Host {
     pub fn stop(&mut self) {
         {
             let mut over = self.over.lock().unwrap_or_else(PoisonError::into_inner);
+    /// Keep the hub from doing anything until the sender given back is dropped.
+    #[cfg(test)]
+    pub(crate) fn hold_hub(&self) -> std::sync::mpsc::Sender<()> {
+        self.hosting.hold()
+    }
+
+    /// The port is held open by `f`, as if [`outside`](Self::outside) had asked for it.
+    #[cfg(test)]
+    pub(crate) fn opened_by(&mut self, f: Forward) {
+        (self.outside, self.attempt) = (Some(f), 1);
+    }
+
             *over = true;
             // Nobody reads the session's inbox from here on: a kept port that waits there is told
             // where someone still listens. Under the lock, so a report on its way lands on one

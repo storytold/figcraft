@@ -271,3 +271,29 @@ fn a_private_session_on_the_network_gives_one_address_only_a_share() {
     );
     host.stop();
 }
+
+/// The session is too busy to answer the person hosting in time. They are told that nothing was
+/// done, so nothing is: an answer or an invite they gave up on isn't acted on once the session gets
+/// to it. Whoever waits still does, with an invite that still works.
+#[test]
+fn an_answer_that_came_too_late_never_happens() {
+    let (mut host, mut hp) = private_host(fast_limits());
+    let inv = invite(&host, Access::Edit);
+    let (_a, mut ap) = join(&inv, "Ada");
+    let k = knock(&mut hp, 1);
+    let busy = host.hold_hub();
+    for admit in [true, false] {
+        assert!(host.answer(k.id, admit).unwrap_err().contains("nothing was done"));
+    }
+    assert!(host.invite(Access::View).unwrap_err().contains("nothing was done"));
+    drop(busy);
+    // Answered in its turn, so the session has been past the three it was too late for.
+    invite(&host, Access::View);
+    hp.events.extend(hp.inbox.drain());
+    ap.events.extend(ap.inbox.drain());
+    assert!(hp.joined().is_empty() && welcomes(&ap.events) == 0 && !failed(&ap.events), "{:?}", ap.events);
+    assert_eq!(waiting(&hp.events).iter().map(|k| k.id).collect::<Vec<_>>(), [k.id]);
+    host.answer(k.id, true).unwrap();
+    ap.wait("the welcome", |e| welcomes(e) == 1);
+    host.stop();
+}
