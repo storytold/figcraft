@@ -8,7 +8,7 @@ use crate::props::{
 };
 use crate::proto::{Interaction, Overflow, ScrollPosition};
 use crate::shared::Shared;
-use crate::styles::{CollectionId, ModeId, StyleRefs, VariableId};
+use crate::styles::{CollectionId, ModeId, StyleId, StyleRefs, VariableId};
 use crate::text::TextData;
 use crate::vector::VectorNetwork;
 use figcraft_color::{BlendMode, Color, Paint};
@@ -64,7 +64,37 @@ pub enum PropDef {
     Slot {
         #[serde(default)]
         preferred: Vec<NodeId>,
+        #[serde(default, skip_serializing_if = "SlotSettings::is_default")]
+        settings: SlotSettings,
     },
+}
+
+/// What a slot takes and how it shows in instances ([`PropDef::Slot`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlotSettings {
+    /// The fewest layers an instance's slot content may have.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_items: Option<u32>,
+    /// The most layers an instance's slot content may have.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_items: Option<u32>,
+    /// Only instances of the preferred components (or of variants of preferred sets) may be put in
+    /// (with none picked, nothing may).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preferred_only: bool,
+    /// Instances outline the slot while it is empty, not only when selected.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub show_empty: bool,
+    /// Layers put in fill the slot across its auto layout direction.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fill_items: bool,
+}
+
+impl SlotSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// A component's properties in the order they show: the names in `order` first (as they were
@@ -94,6 +124,9 @@ pub enum NodeKind {
         /// saving writes it as the document's `current_page` instead of the page the saver was viewing.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         opening: bool,
+        /// The sound files the page's Motion timeline plays (see [`AudioTrack`](crate::anim::motion::AudioTrack)).
+        #[serde(default, skip_serializing_if = "crate::anim::motion::no_audio", deserialize_with = "crate::anim::motion::read_audio")]
+        audio: crate::anim::motion::PageAudio,
     },
     Frame,
     Group,
@@ -457,10 +490,150 @@ impl NodeKind {
     }
 }
 
+/// A layer's generation token: assigned when the layer is made and again when it is copied, and
+/// never changed while the layer lives, so undoing a deletion restores the same token with the
+/// same layer. [`NodeId`]s are rewound by undo snapshots and so are reused by the next layer made
+/// after an undo (#3604); a plugin holding an old id can then mistake the new layer for the one it
+/// meant. Comparing ids together with this token tells the two layers apart.
+///
+/// Serialized as a 32-digit hex string in text formats (a JSON number would lose bits past 2^53
+/// in plugin hosts) and as a bare `u128` in binary ones. `ZERO` is "no token": layers from files
+/// saved before tokens existed read as `ZERO`, are left out of the file again, and readers treat
+/// them by id alone until the layer is copied or remade.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NodeGuid(pub u128);
+
+impl NodeGuid {
+    /// No token (a layer from a file saved before tokens existed).
+    pub const ZERO: NodeGuid = NodeGuid(0);
+
+    /// Whether this is [`ZERO`](Self::ZERO): no token, only the id identifies the layer.
+    pub fn is_zero(&self) -> bool {
+        self.0 == 0
+    }
+
+    /// A token no earlier call in this process returned. The counter lives outside the document,
+    /// so restoring an undo snapshot (which rewinds the document's own id counter) cannot rewind
+    /// it. The seed is per-runtime entropy (see `seed_material`), so another process's (or tab's)
+    /// sequence does not line up with this one's either.
+    pub fn fresh() -> NodeGuid {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let seed = *SEED.get_or_init(seed_material);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Both halves are bijections of `n` for a fixed seed, so distinct counters never collide.
+        let lo = mix64(n ^ seed);
+        let hi = mix64(n.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ seed.rotate_left(32));
+        let v = ((u128::from(hi)) << 64) | u128::from(lo);
+        NodeGuid(if v == 0 { 1 } else { v })
+    }
+}
+
+/// This runtime's seed for [`NodeGuid::fresh`]: its random bytes (where it has any) mixed with
+/// its clock. Two runtimes must not share a seed — on the web every tab would otherwise mint the
+/// same tokens in the same order, and saved-and-synced files would carry the duplicates.
+pub(crate) fn seed_material() -> u64 {
+    mix_seed(random_bytes(), clock_bits())
+}
+
+/// Mix a runtime's random bytes (when it has any) with its clock reading into a seed. Pure, so
+/// the mixing is testable on every platform; which inputs a platform supplies is `random_bytes`
+/// and `clock_bits` below.
+pub(crate) fn mix_seed(random: Option<[u8; 8]>, clock: u64) -> u64 {
+    let random = random.map_or(0x9E37_79B9_7F4A_7C15, u64::from_le_bytes);
+    mix64(clock ^ random.rotate_left(32) ^ 0xD1B5_4A32_D192_ED03)
+}
+
+/// Eight bytes from the platform's random source, where it has one: the browser's
+/// `crypto.getRandomValues` on wasm (eight bytes make two tabs' token sequences unrelated, where
+/// a clock alone could still collide within the same millisecond). Native builds have none here
+/// and rely on the clock below (system time and pid), which no other process shares either.
+#[cfg(target_arch = "wasm32")]
+fn random_bytes() -> Option<[u8; 8]> {
+    let window = web_sys::window()?;
+    let crypto = window.crypto().ok()?;
+    let mut bytes = [0u8; 8];
+    crypto.get_random_values_with_u8_array(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn random_bytes() -> Option<[u8; 8]> {
+    None
+}
+
+/// The runtime clock as seed bits: system time (and pid) natively; the browser's `Date.now`
+/// mixed with the standard library's per-process hash keys on wasm — the fallback when `crypto`
+/// is unavailable (a non-secure context), and still per-runtime through the load-time clock.
+#[cfg(not(target_arch = "wasm32"))]
+fn clock_bits() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    now ^ u64::from(std::process::id()).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn clock_bits() -> u64 {
+    use std::hash::BuildHasher as _;
+    let keys = std::collections::hash_map::RandomState::new().hash_one(0u8);
+    js_sys::Date::now().to_bits() ^ keys
+}
+
+/// SplitMix64's finalizer: a bijection on `u64` that avalanches the counter's bits.
+fn mix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+impl std::fmt::Display for NodeGuid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:032x}", self.0)
+    }
+}
+
+impl Serialize for NodeGuid {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() { serializer.serialize_str(&self.to_string()) } else { serializer.serialize_u128(self.0) }
+    }
+}
+
+impl<'de> Deserialize<'de> for NodeGuid {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Hex;
+        impl serde::de::Visitor<'_> for Hex {
+            type Value = NodeGuid;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a guid as 32 hex digits (or an empty string for none)")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<NodeGuid, E> {
+                let hex: String = s.chars().filter(|c| *c != '-').collect();
+                if hex.is_empty() {
+                    return Ok(NodeGuid::ZERO);
+                }
+                u128::from_str_radix(hex.trim(), 16).map(NodeGuid).map_err(serde::de::Error::custom)
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<NodeGuid, E> {
+                Ok(NodeGuid(u128::from(v)))
+            }
+
+            fn visit_u128<E: serde::de::Error>(self, v: u128) -> Result<NodeGuid, E> {
+                Ok(NodeGuid(v))
+            }
+        }
+        if deserializer.is_human_readable() { deserializer.deserialize_any(Hex) } else { deserializer.deserialize_u128(Hex) }
+    }
+}
+
 /// One node of the scene graph.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Node {
     pub id: NodeId,
+    /// Generation token (see [`NodeGuid`]): fresh for every layer made or copied, kept by undo.
+    #[serde(default, skip_serializing_if = "NodeGuid::is_zero")]
+    pub guid: NodeGuid,
     pub name: String,
     #[serde(flatten)]
     pub kind: NodeKind,
@@ -507,6 +680,12 @@ pub struct Node {
     /// How a mask masks: by its alpha, its outline, or its luminance.
     #[serde(default, skip_serializing_if = "MaskType::is_alpha")]
     pub mask_type: MaskType,
+    /// A mask that also draws as a layer, under what it masks, instead of only masking.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub show_mask: bool,
+    /// A group's repeat: its layers drawn again around a circle or along a line ([`crate::Repeat`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<Box<crate::Repeat>>,
     #[serde(default, skip_serializing_if = "is_default")]
     pub grids: Vec<LayoutGrid>,
     /// A page's or frame's ruler guides, in its own coordinates (see [`guides_key`]).
@@ -552,8 +731,8 @@ pub struct Node {
     /// Handoff status of a frame or section (shown as a badge next to its name).
     #[serde(default, skip_serializing_if = "DevStatus::is_none")]
     pub dev_status: DevStatus,
-    /// Ready for dev, but its contents changed since it was marked (shown as "Changed" until the
-    /// change is resolved or the layer is marked again).
+    /// Ready for dev or completed, but its contents changed since it was marked (shown as changed
+    /// until the change is resolved or the layer is marked again).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dev_changed: bool,
     /// Why the last change to a ready-for-dev layer was made (entered when resolving it).
@@ -578,6 +757,10 @@ pub struct Node {
     /// language.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub code_links: Vec<CodeLink>,
+    /// Main components and component sets: a link to their documentation (an http or https URL),
+    /// read through [`Node::docs_url`]. Shared, so the field costs a layer without one a pointer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docs_url: Option<Shared<String>>,
     /// Dev resources: links for developers (docs, code, tickets…), in the order they were added.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dev_resources: Vec<DevResource>,
@@ -587,6 +770,10 @@ pub struct Node {
     /// On a board: what this object is (a sticky note, a connector, a stamp…).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board: Option<crate::BoardItem>,
+    /// A document (a frame): its Markdown source, which its layers are built from
+    /// ([`crate::md_blocks`]). Shared so undo snapshots don't copy a long source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markdown: Option<Shared<String>>,
 }
 
 pub(crate) fn yes() -> bool {
@@ -703,6 +890,10 @@ mod guides_key {
 /// `fig.file`); `fig.main` (an instance's pointer at its main) is not among them.
 pub const FIGMA_IDENTITY_KEYS: [&str; 3] = ["fig.guid", "fig.key", "fig.file"];
 
+/// The plugin-data key marking a layer whose name was given by hand (a rename): FigCraft's own
+/// bookkeeping, so renaming layers from their content keeps that name.
+pub const NAMED_BY_HAND_KEY: &str = "figcraft.named";
+
 /// The plugin-data key a REST import leaves on a frame standing in for an instance of a library
 /// component the file doesn't hold: that component's library key (`fig.key` on the main). An
 /// enabled library publishing a component with that key can turn the frame into its instance.
@@ -713,9 +904,40 @@ pub const FIGMA_MAIN_KEY: &str = "fig.mainKey";
 pub const FIGMA_MAIN_PROPS: &str = "fig.mainProps";
 
 impl Node {
+    /// The paints a vector's regions or a text's style and runs draw with besides the layer's own
+    /// fills.
+    pub fn own_paints(&self) -> impl Iterator<Item = &Paint> {
+        let regions = match &self.kind {
+            NodeKind::Vector { network } => network.regions.as_slice(),
+            _ => &[],
+        };
+        let text = match &self.kind {
+            NodeKind::Text(t) => Some(t),
+            _ => None,
+        };
+        let styles = text.into_iter().flat_map(|t| std::iter::once(&t.style).chain(t.runs.iter().map(|r| &r.style)));
+        regions.iter().filter_map(|r| r.fills.as_deref()).chain(styles.filter_map(|s| s.fills.as_deref())).flatten()
+    }
+
+    /// Every paint the layer draws with: its fills and strokes, its vector regions' own fills and
+    /// its text runs' own fills.
+    pub fn paints(&self) -> impl Iterator<Item = &Paint> {
+        self.fills.iter().chain(&self.strokes).chain(self.own_paints())
+    }
+
+    /// This main component's or set's documentation link (empty when it has none).
+    pub fn docs_url(&self) -> &str {
+        self.docs_url.as_deref().map_or("", String::as_str)
+    }
+
     /// Drop the Figma identity of a pasted main from this layer: a copy FigCraft makes is not that
     /// main, and a second layer holding the identity would take later pastes. Keeps `fig.main`.
     pub fn drop_figma_identity(&mut self) {
+        if self.plugin_data.contains_key("fig.main")
+            && let Some(file) = self.plugin_data.remove("fig.file")
+        {
+            self.plugin_data.entry("fig.mainFile".into()).or_insert(file);
+        }
         for k in FIGMA_IDENTITY_KEYS {
             self.plugin_data.remove(k);
         }
@@ -747,7 +969,9 @@ impl Node {
             NodeKind::ComponentSet { .. } => StrokeProps { dashes: vec![10.0, 5.0], ..Default::default() },
             _ => StrokeProps::default(),
         };
-        let blend = if kind.is_container() { BlendMode::PassThrough } else { BlendMode::Normal };
+        // Every layer starts pass-through, shapes and text too, so a paint's own blend mode reaches
+        // the layers under it; Normal makes a layer blend its paints among themselves first.
+        let blend = BlendMode::PassThrough;
         let clip = matches!(kind, NodeKind::Frame | NodeKind::Component { .. } | NodeKind::ComponentSet { .. } | NodeKind::Instance { .. });
         let corners = match &kind {
             NodeKind::ComponentSet { .. } => Corners { radii: [5.0; 4], ..Corners::default() },
@@ -755,6 +979,7 @@ impl Node {
         };
         Self {
             id,
+            guid: NodeGuid::fresh(),
             name: name.into(),
             kind,
             parent: None,
@@ -777,6 +1002,8 @@ impl Node {
             clip,
             is_mask: false,
             mask_type: MaskType::Alpha,
+            show_mask: false,
+            repeat: None,
             grids: Vec::new(),
             guides: Vec::new(),
             exports: Vec::new(),
@@ -801,9 +1028,11 @@ impl Node {
             plugin_data: BTreeMap::new(),
             annotations: Vec::new(),
             code_links: Vec::new(),
+            docs_url: None,
             dev_resources: Vec::new(),
             measurements: Vec::new(),
             board: None,
+            markdown: None,
         }
     }
 
@@ -825,13 +1054,65 @@ impl Node {
         figcraft_geom::Rect::new(0.0, 0.0, self.width, self.height)
     }
 
+    /// The box the layer takes under `xf`, as its group fits it: tight around a whole ellipse
+    /// (the box of its turned rect would be much wider), the box of its rect for arcs and every
+    /// other kind.
+    pub fn fit_box(&self, xf: Affine) -> figcraft_geom::Rect {
+        match &self.kind {
+            NodeKind::Ellipse { sweep, .. } if figcraft_geom::full_sweep(*sweep) => figcraft_geom::transform_ellipse_bbox(xf, self.local_rect()),
+            _ => figcraft_geom::transform_rect_bbox(xf, self.local_rect()),
+        }
+    }
+
     pub fn is_page(&self) -> bool {
         matches!(self.kind, NodeKind::Page { .. })
     }
 
-    /// A board object selected and moved as a whole (a sticky, a shape with text, a stamp…).
+    /// A layer selected and moved as a whole that takes no other layers in: a board object (a
+    /// sticky, a shape with text, a stamp…) or a document, whose layers its source makes.
     pub fn is_board_atom(&self) -> bool {
-        self.board.as_ref().is_some_and(crate::BoardItem::is_atom)
+        self.board.as_ref().is_some_and(crate::BoardItem::is_atom) || self.markdown.is_some()
+    }
+
+    /// The regions of a vector whose own fills follow a shared style or variables (none for other
+    /// layers), with their index.
+    pub fn linked_regions(&self) -> impl Iterator<Item = (usize, &crate::vector::Region)> {
+        let regions = match &self.kind {
+            NodeKind::Vector { network } => network.regions.as_slice(),
+            _ => &[],
+        };
+        regions.iter().enumerate().filter(|(_, r)| r.is_linked())
+    }
+
+    /// Every variable the layer binds: its own bindings, then those of its vector regions' paints,
+    /// then those of its interactions' timing.
+    pub fn bound_variables(&self) -> impl Iterator<Item = &VariableId> {
+        self.bound
+            .values()
+            .chain(self.linked_regions().flat_map(|(_, r)| r.bound.values()))
+            .chain(self.interactions.iter().flat_map(|it| it.bound.values()))
+    }
+
+    /// Re-point the variables its interactions' timing is bound to through `var` (`None` drops the
+    /// binding; the field keeps the value it shows).
+    pub fn map_interaction_variables(&mut self, mut var: impl FnMut(&str) -> Option<VariableId>) {
+        for it in self.interactions.iter_mut().filter(|it| !it.bound.is_empty()) {
+            it.bound = std::mem::take(&mut it.bound).into_iter().filter_map(|(f, v)| Some((f, var(&v)?))).collect();
+        }
+    }
+
+    /// Re-point what the regions of a vector follow: each style link through `style` and each
+    /// bound variable through `var` (`None` drops the link or binding). Only a vector with such
+    /// regions is touched, so other layers keep sharing their network.
+    pub fn map_region_links(&mut self, mut style: impl FnMut(&str) -> Option<StyleId>, mut var: impl FnMut(&str) -> Option<VariableId>) {
+        if self.linked_regions().next().is_none() {
+            return;
+        }
+        let NodeKind::Vector { network } = &mut self.kind else { return };
+        for r in network.regions.iter_mut().filter(|r| r.is_linked()) {
+            r.fill_style = r.fill_style.take().and_then(|s| style(&s));
+            r.bound = std::mem::take(&mut r.bound).into_iter().filter_map(|(f, v)| Some((f, var(&v)?))).collect();
+        }
     }
 
     /// Whether this layer puts nothing on the canvas: no visible fill (its own, a vector
@@ -848,13 +1129,23 @@ impl Node {
             && !self.fills.iter().any(|f| f.visible)
             && !region_fill
             && !self.has_visible_stroke()
-            && !self.effects.iter().any(|e| e.visible)
+            && !self.effects.iter().any(crate::Effect::shows)
+    }
+
+    /// Why each of the layer's code shaders that can't be drawn draws nothing, naming the layer.
+    pub fn shader_problems(&self) -> impl Iterator<Item = String> + '_ {
+        self.effects.iter().filter_map(|e| e.code_problem().map(|p| format!("{} “{}”: {p}", self.id, self.name)))
     }
 
     /// A section whose contents are hidden: only its name and outline show; its children are
     /// skipped when rendering and hit testing.
     pub fn hides_contents(&self) -> bool {
         matches!(self.kind, NodeKind::Section { contents_hidden: true })
+    }
+
+    /// Marked ready for dev or completed, and its contents changed since it was marked.
+    pub fn has_dev_change(&self) -> bool {
+        !self.dev_status.is_none() && self.dev_changed
     }
 
     /// Whether `self` and `other` differ only in handoff status and whether a section's contents
@@ -902,7 +1193,15 @@ impl Node {
 
     /// Whether painted strokes are present.
     pub fn has_visible_stroke(&self) -> bool {
-        self.strokes.iter().any(|p| p.visible) && self.stroke.weight > 0.0
+        if !self.strokes.iter().any(|p| p.visible) {
+            return false;
+        }
+        if self.stroke.weight > 0.0 {
+            return true;
+        }
+        // Per-side weights (#3572): box-like kinds paint them at any overall weight; the other
+        // kinds draw no per-side strokes, so their weight of 0 stays invisible.
+        self.kind.has_independent_corners() && self.stroke.sides.is_some_and(|sides| sides.iter().any(|&w| w > 0.0))
     }
 
     /// A frame that doesn't clip its content paints its strokes under its children, so a child
@@ -1043,7 +1342,8 @@ impl Node {
     /// How far (local units) strokes and glyphs reach outside the box.
     pub fn outline_reach(&self) -> f64 {
         let stroke = if self.has_visible_stroke() {
-            let w = self.stroke.sides.map(|s| s.iter().copied().fold(0.0, f64::max)).unwrap_or_else(|| self.stroke.max_weight());
+            // Side weights are stroked with the brush, profile and wobble too (all of them, once wobbled).
+            let w = self.stroke.max_weight_at(self.stroke.sides.map_or(self.stroke.weight, |s| s.iter().copied().fold(0.0, f64::max)));
             let base = match self.stroke.align {
                 StrokeAlign::Inside => 0.0,
                 StrokeAlign::Center => w / 2.0,
@@ -1119,11 +1419,11 @@ impl Node {
 
     /// Whether a spread grows this node by exactly the spread: its outline mitres end on its box
     /// (see [`Node::outline_mitres_end_on_its_box`]), and so does its stroke. A dashed stroke is
-    /// cut into dashes with corners wherever they fall round the outline, and a width profile or a
-    /// brush can give the stroke corners of its own, which the spread mitres out.
+    /// cut into dashes with corners wherever they fall round the outline, and a width profile, a
+    /// brush or a dynamic stroke can give the stroke corners of its own, which the spread mitres out.
     fn grows_by_exactly_its_spread(&self) -> bool {
         let s = &self.stroke;
-        let cornered = self.has_visible_stroke() && (!s.dashes.is_empty() || s.profile().is_some() || s.brush.is_some());
+        let cornered = self.has_visible_stroke() && (!s.dashes.is_empty() || s.profile().is_some() || s.brush.is_some() || s.dynamic.is_some());
         !cornered && self.outline_mitres_end_on_its_box()
     }
 

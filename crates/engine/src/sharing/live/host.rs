@@ -56,14 +56,14 @@ fn check_sharable(cmd: &str, doc: &figcraft_doc::Document) -> Result<()> {
 
 /// `collab.host`: host the open file (on this machine unless `p` says where) with an invite link.
 pub(super) fn host(s: &mut Session, p: &Value) -> Result<Value> {
-    start_host(s, "collab.host", p, Bind::Local, false, false)?;
+    start_host(s, "collab.host", p, Bind::Local, false)?;
     Ok(s.live_summary())
 }
 
-/// Start hosting the open file for command `cmd` (on `bind` unless `p` says where; `short`: with
-/// a secret a join code can carry; `view`: with a second secret for looking only): the new
-/// session.
-fn start_host(s: &mut Session, cmd: &str, p: &Value, bind: Bind, short: bool, view: bool) -> Result<SessionId> {
+/// Start hosting the open file for command `cmd` (on `bind` unless `p` says where; `short`: shared
+/// with join codes, so with secrets a code can carry, and besides the edit one a secret for looking
+/// only and one for looking and commenting): the new session.
+fn start_host(s: &mut Session, cmd: &str, p: &Value, bind: Bind, short: bool) -> Result<SessionId> {
     let port = match get(p, "port") {
         None => None,
         Some(v) => Some(v.as_u64().and_then(|n| u16::try_from(n).ok()).ok_or_else(|| bad(cmd, "`port` must be a whole number from 0 to 65535"))?),
@@ -76,7 +76,7 @@ fn start_host(s: &mut Session, cmd: &str, p: &Value, bind: Bind, short: bool, vi
     };
     let (doc, uid) = s.ds().map(|ds| (ds.doc.clone(), ds.uid))?;
     check_sharable(cmd, &doc)?;
-    let opts = HostOptions { port, bind, name: display_name(&s.prefs), doc, short, view };
+    let opts = HostOptions { port, bind, name: display_name(&s.prefs), doc, short, view: short, comment: short };
     let (id, info) =
         s.live.start(cmd, None, |l, id| l.host(id, opts).map_err(|e| EngineError::Other(format!("couldn't start the live session: {e}"))))?;
     s.live.open(Live { id, status: Status::Live, info: Some(info), doc_uid: Some(uid), tab: Some(uid), ..Live::default() });
@@ -86,32 +86,42 @@ fn start_host(s: &mut Session, cmd: &str, p: &Value, bind: Bind, short: bool, vi
 pub(super) fn publish(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "collab.publish";
     let server = req_string(CMD, p, "server")?;
-    start_publish(s, CMD, &server, p, false)?;
+    start_publish(s, CMD, &server, p, false, None)?;
     Ok(s.live_summary())
 }
 
 /// Start publishing the open file to `server` for command `cmd` (`share`: with links and join
-/// codes for others too): the new session.
-fn start_publish(s: &mut Session, cmd: &str, server: &str, p: &Value, share: bool) -> Result<SessionId> {
+/// codes for others too, which stop opening at `expires`): the new session.
+fn start_publish(s: &mut Session, cmd: &str, server: &str, p: &Value, share: bool, expires: Option<u64>) -> Result<SessionId> {
     let key = string(p, "key").map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
     let (doc, uid) = s.ds().map(|ds| (ds.doc.clone(), ds.uid))?;
     check_sharable(cmd, &doc)?;
     let name = string(p, "name").map(|n| n.trim().chars().filter(|c| !c.is_control()).take(256).collect::<String>()).filter(|n| !n.is_empty());
     let me = display_name(&s.prefs);
-    let opts = PublishOptions { server: server.trim().to_string(), key, name: name.unwrap_or_else(|| doc.name.clone()), me, doc, share };
+    let opts = PublishOptions { server: server.trim().to_string(), key, name: name.unwrap_or_else(|| doc.name.clone()), me, doc, share, expires };
     let (id, ()) = s.live.start(cmd, Some(server), |l, id| l.publish(id, opts).map_err(|e| bad(cmd, e)))?;
     // This tab becomes the server file's synced document once it is there.
     s.live.open(Live { id, status: Status::Connecting, doc_uid: Some(uid), tab: Some(uid), server: server.trim().to_string(), ..Live::default() });
     Ok(id)
 }
 
-/// Why a local network share has no comment code.
-const LOCAL_COMMENTS: &str =
-    "a file shared on the local network has an edit code and a view-only code, not a comment code: share it online for a comment code";
-
 /// Why a share has no comment code.
 const NO_COMMENT_LINK: &str =
     "this share has no comment code (its server is older than comment links, or it was shared before them): stop sharing and share again";
+
+/// The `expires` parameter of `cmd`, if given: when new links stop opening (seconds since 1970,
+/// UTC), which must be later than now.
+pub(crate) fn expires_param(cmd: &str, p: &Value) -> Result<Option<u64>> {
+    let Some(v) = get(p, "expires") else { return Ok(None) };
+    let at = v
+        .as_u64()
+        .or_else(|| v.as_str()?.trim().parse().ok())
+        .ok_or_else(|| bad(cmd, "`expires` must be a time in whole seconds since 1970 (UTC)"))?;
+    if at <= crate::cmd::comment::now_secs() {
+        return Err(bad(cmd, "`expires` is in the past: links must stop opening later than now"));
+    }
+    Ok(Some(at))
+}
 
 /// The `access` parameter of `cmd`, if given.
 fn access_param(cmd: &str, p: &Value) -> Result<Option<Access>> {
@@ -128,6 +138,10 @@ pub(super) fn share(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(CMD, "`via` must be \"online\" or \"local\"")),
     };
     let access = access_param(CMD, p)?;
+    let expires = expires_param(CMD, p)?;
+    if expires.is_some() && via == Via::Local {
+        return Err(bad(CMD, "`expires` is for sharing online: a local network share ends when its session does"));
+    }
     // A share of this file is there already: only which code is shown changes, or (the file is
     // on the server, not shared at the moment) it gets new links and codes. Nothing is published
     // twice.
@@ -138,10 +152,11 @@ pub(super) fn share(s: &mut Session, p: &Value) -> Result<Value> {
                 "this file is shared the other way already: stop sharing it first (collab.stop), or leave its session (collab.leave)",
             ));
         }
-        if access == Some(Access::Comment) && shared == Via::Local {
-            return Err(bad(CMD, LOCAL_COMMENTS));
+        let unshared = s.live().share.as_ref().is_some_and(|sh| sh.via == Via::Online && sh.links.is_none());
+        if expires.is_some() && !unshared {
+            return Err(bad(CMD, "this file is shared already and its links keep their expiry: stop sharing, then share again with `expires`"));
         }
-        if let Some(req) = share_request(s, Vec::new(), true).filter(|_| s.live().share.as_ref().is_some_and(|sh| sh.links.is_none())) {
+        if let Some(req) = share_request(s, Vec::new(), true, expires).filter(|_| unshared) {
             let links = share_answer(s, req)?.ok_or_else(|| EngineError::Other("the server made no links".into()))?;
             shared_now(s, Some(clean_shared(links)));
         }
@@ -156,14 +171,13 @@ pub(super) fn share(s: &mut Session, p: &Value) -> Result<Value> {
     let access = access.unwrap_or_default();
     let mut server = String::new();
     let id = match via {
-        Via::Local if access == Access::Comment => return Err(bad(CMD, LOCAL_COMMENTS)),
-        Via::Local => start_host(s, CMD, p, Bind::Lan, true, true)?,
+        Via::Local => start_host(s, CMD, p, Bind::Lan, true)?,
         Via::Online => {
             server = string(p, "server").unwrap_or_else(|| s.prefs.publish_server.clone()).trim().to_string();
             if server.is_empty() {
                 return Err(EngineError::Disabled(CMD.into(), ONLINE_OFF.into()));
             }
-            let id = start_publish(s, CMD, &server, p, true)?;
+            let id = start_publish(s, CMD, &server, p, true, expires)?;
             // A file published with the key has no owner token: stopping and sharing again go as
             // the server's operator, with the key in the address as `collab.share {server}` takes it.
             if let Some(key) = string(p, "key").map(|k| k.trim().to_string()).filter(|k| !k.is_empty()) {
@@ -174,12 +188,14 @@ pub(super) fn share(s: &mut Session, p: &Value) -> Result<Value> {
     };
     if let Some(live) = s.live.sessions.get_mut(&id) {
         // On the local network the session's own links are what others join with (its view link
-        // only lets them look), and each code says what its link says: where the session is and
-        // that link's secret. (Online they arrive with the file.)
+        // only lets them look, its comment link look and comment), and each code says what its
+        // link says: where the session is and that link's secret. (Online they arrive with the
+        // file.)
         let links = live.info.as_ref().filter(|_| via == Via::Local).map(|i| Shared {
             edit: local_link(&i.link),
             view: i.view.as_ref().map(|v| local_link(&v.link)),
-            comment: None,
+            comment: i.comment.as_ref().map(|c| local_link(&c.link)),
+            expires: None,
         });
         live.share = Some(Share { via, server, access, links });
     }
@@ -223,8 +239,9 @@ pub(crate) fn clean_shared(mut links: Shared) -> Shared {
 }
 
 /// The request that changes who else gets into the server file the open file's session is its
-/// owner's session of (`None`: it isn't one, or the file isn't there yet).
-pub(super) fn share_request(s: &Session, revoke: Vec<String>, create: bool) -> Option<NetRequest> {
+/// owner's session of (`None`: it isn't one, or the file isn't there yet); new links stop opening
+/// at `expires`.
+pub(super) fn share_request(s: &Session, revoke: Vec<String>, create: bool, expires: Option<u64>) -> Option<NetRequest> {
     let live = s.live();
     let (share, published) = (live.share.as_ref().filter(|s| s.via == Via::Online)?, live.published.as_ref()?);
     if live.status != Status::Live {
@@ -232,7 +249,7 @@ pub(super) fn share_request(s: &Session, revoke: Vec<String>, create: bool) -> O
     }
     // The token this session got when it published the file, else the recorded one.
     let owner = published.owner.clone().or_else(|| s.online_owner(&share.server, &published.file)).unwrap_or_default();
-    Some(NetRequest::Share { server: share.server.clone(), file: published.file.clone(), owner, revoke, create })
+    Some(NetRequest::Share { server: share.server.clone(), file: published.file.clone(), owner, revoke, create, expires })
 }
 
 /// Send `req` ([`NetRequest::Share`]): the new links, if it made any.
@@ -309,12 +326,12 @@ pub(super) fn manage_file(s: &mut Session, p: &Value) -> Result<Value> {
     let action = req_string(CMD, p, "action")?;
     let mut renamed = None;
     let req = match action.trim() {
-        "share" => return crate::online::set_shared(s, CMD, &server, &file, &owner, true),
-        "unshare" => return crate::online::set_shared(s, CMD, &server, &file, &owner, false),
+        "share" => return crate::online::set_shared(s, CMD, &server, &file, &owner, true, expires_param(CMD, p)?),
+        "unshare" => return crate::online::set_shared(s, CMD, &server, &file, &owner, false, None),
         "links" => Admin::Links { file: file.clone() },
         "createLink" => {
             let access = access_param(CMD, p)?.unwrap_or(Access::View);
-            Admin::CreateLink { file: file.clone(), access, label: string(p, "label").unwrap_or_default() }
+            Admin::create_link(&file, access, string(p, "label").unwrap_or_default(), expires_param(CMD, p)?)
         }
         "revoke" => Admin::Revoke { file: file.clone(), link: req_string(CMD, p, "link")?.trim().to_string() },
         "rename" => {
@@ -336,10 +353,10 @@ pub(super) fn manage_file(s: &mut Session, p: &Value) -> Result<Value> {
     }
     match reply {
         Some(AdminReply::Links(links)) => Ok(json!({"links": links.iter().map(|l| json!({
-            "id": l.id, "access": l.access.id(), "label": l.label, "created": l.created
+            "id": l.id, "access": l.access.id(), "label": l.label, "created": l.created, "expires": l.expires
         })).collect::<Vec<_>>()})),
         // The link layer gives the new link whole in place of its token.
-        Some(AdminReply::Link(l)) => Ok(json!({"id": l.link.id, "access": l.link.access.id(), "link": l.token})),
+        Some(AdminReply::Link(l)) => Ok(json!({"id": l.link.id, "access": l.link.access.id(), "link": l.token, "expires": l.link.expires})),
         Some(AdminReply::Done) => Ok(json!({"done": true})),
         _ => Err(bad(CMD, "the server answered something else")),
     }

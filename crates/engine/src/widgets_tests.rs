@@ -39,6 +39,14 @@ impl W {
         )
     }
 
+    /// Ask for the timer `v` (API 13); when it's refused, output why and fail.
+    pub(crate) fn timer(&mut self, v: &Value) -> String {
+        let (a, l) = self.s(&v.to_string());
+        format!(
+            "(if (call $timer (i32.const {a}) (i32.const {l})) (then (call $set_output (i32.const {REPLY}) (call $reply_read (i32.const {REPLY}) (i32.const 50000))) (return (i32.const 1))))"
+        )
+    }
+
     /// Show the panel `spec` (API 2 panels; from a widget, API 5).
     pub(crate) fn show(&mut self, spec: &Value) -> String {
         let (a, l) = self.s(&spec.to_string());
@@ -70,6 +78,7 @@ impl W {
               (import "figcraft" "widget_render" (func $render (param i32 i32) (result i32)))
               (import "figcraft" "ui_show" (func $ui_show (param i32 i32) (result i32)))
               (import "figcraft" "ui_close" (func $ui_close))
+              (import "figcraft" "widget_timer" (func $timer (param i32 i32) (result i32)))
               (memory (export "memory") 4)
               {}
               (func $has (param $p i32) (param $l i32) (param $n i32) (result i32) (local $i i32) (local $j i32)
