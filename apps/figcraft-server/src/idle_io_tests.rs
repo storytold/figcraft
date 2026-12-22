@@ -160,3 +160,27 @@ fn the_open_time_is_written_hourly_and_when_the_server_stops() {
     let _ = cycle(&mut store, &id, client, None);
     assert_eq!(disk::take_io(), (0, 1));
 }
+
+#[test]
+fn a_file_everyone_left_is_let_go_when_its_minute_is_up() {
+    let dir = TempDir::new("idle-unload");
+    let (mut store, id, client, _) = published(&dir);
+    assert_eq!(store.parked(), 1, "kept loaded after everyone left");
+    let at = store.wake_at().expect("the store names when it lets go of it");
+    let left = at.saturating_duration_since(std::time::Instant::now());
+    assert!(left > std::time::Duration::from_secs(50) && left <= std::time::Duration::from_secs(60), "a minute from now: {left:?}");
+    // Not yet: waking early lets go of nothing.
+    store.wake();
+    assert_eq!(store.parked(), 1);
+    // The minute is up: the hub wakes it (nobody need connect) and the session is dropped.
+    store.age_parked(std::time::Duration::from_secs(61));
+    assert!(store.wake_at().is_some_and(|t| t <= std::time::Instant::now()));
+    store.wake();
+    assert_eq!(store.parked(), 0, "let go");
+    assert_eq!(store.wake_at(), None, "nothing more to wake for");
+    // A join after that reads it again, as it was.
+    disk::take_io();
+    let _ = cycle(&mut store, &id, client, None);
+    assert_eq!(disk::take_io().0, 2, "read again: the snapshot and the log");
+    assert_eq!(store.parked(), 1);
+}

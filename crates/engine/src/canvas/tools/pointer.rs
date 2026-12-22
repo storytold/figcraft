@@ -110,11 +110,12 @@ impl Session {
     pub fn set_tool(&mut self, t: ToolId) {
         // A held stroke's shape (#2641) goes with the stroke it belonged to.
         self.tool.ink_hold = Default::default();
+        // A path refused where it was drawn (an instance's slot) says why.
         if self.tool.tool == ToolId::Pen
             && t != ToolId::Pen
             && let Err(e) = self.pen_finish()
         {
-            log::warn!("finishing the pen path on tool switch: {e}");
+            self.message = Some(e.to_string());
         }
         if !matches!(t, ToolId::Move | ToolId::Scale | ToolId::Hand) && self.ds().is_ok_and(|d| d.vector_edit.is_some()) {
             let _ = crate::vectoredit::end(self);
@@ -175,11 +176,29 @@ impl Session {
         self.tool.gesture = Gesture::None;
         self.tool.highlighter_preview = None;
         self.tool.ink_hold = Default::default();
+        self.tool.overlay.comment_area = None;
         self.cancel_interaction()
     }
 
     /// Feed one pointer event to the current tool.
     pub fn pointer(&mut self, ev: &PointerEvent) -> Result<()> {
+        self.pointer_with_scale_handles(ev, None)
+    }
+
+    /// Dispatch a canvas event with Scale handles hit-tested where the displayed image puts them.
+    pub fn pointer_with_scale_handles(&mut self, ev: &PointerEvent, displayed: Option<&Document>) -> Result<()> {
+        let displayed = displayed.filter(|snapshot| {
+            self.acting_tool() == ToolId::Scale
+                && matches!(ev.kind, PointerKind::Hover | PointerKind::Down)
+                && self.ds().is_ok_and(|ds| {
+                    !std::ptr::eq(*snapshot, ds.doc.as_ref()) && ds.selection.iter().all(|id| ds.doc.node(*id).is_some() && !locked_in(&ds.doc, *id))
+                })
+        });
+        // A click that added a point at a midpoint is kept now, unless this goes on its
+        // double-click.
+        if !self.continues_click(ev) {
+            self.settle_click()?;
+        }
         // A held button sends the same move every frame: running the gesture again would only
         // rebuild the same preview (a new document, and a canvas render, every frame).
         if ev.kind != PointerKind::Move {
@@ -208,7 +227,7 @@ impl Session {
             return self.shape_builder_pointer(ev);
         }
         match ev.kind {
-            PointerKind::Hover => self.hover(ev),
+            PointerKind::Hover => self.hover(ev, displayed),
             PointerKind::Down => match tool {
                 ToolId::Move | ToolId::Scale => {
                     // While a board's vote runs, a click on an object votes.
@@ -220,7 +239,7 @@ impl Session {
                     let now = self.ds()?.selection.clone();
                     let [_, last] = std::mem::take(&mut self.tool.selections_before_last_two_presses);
                     self.tool.selections_before_last_two_presses = [last, Some((ev.p(), now))];
-                    self.move_down(ev)
+                    self.move_down(ev, displayed)
                 }
                 ToolId::Hand => {
                     let v = &self.ds()?.view;
@@ -230,6 +249,7 @@ impl Session {
                 }
                 ToolId::Text => self.text_down(ev),
                 ToolId::TextOnPath => self.text_on_path_down(ev),
+                ToolId::Document => self.document_down(ev),
                 ToolId::Pen => self.pen_down(ev),
                 ToolId::Pencil => {
                     // The preview draws in the colour the stroke will have (#1741).
@@ -239,7 +259,9 @@ impl Session {
                     Ok(())
                 }
                 ToolId::Comment => {
-                    self.request_ui("comment.new", json!({"x": ev.x, "y": ev.y}));
+                    // The release says whether it was a click (a point) or a drag (an area).
+                    self.tool.gesture = Gesture::CommentArea { start: ev.p() };
+                    self.tool.overlay.comment_area = None;
                     Ok(())
                 }
                 ToolId::Annotation => self.annotation_down(ev),
@@ -273,6 +295,16 @@ impl Session {
         Ok(true)
     }
 
+    /// The Comment tool's release: a click asks the UI for a comment on the point pressed, a drag
+    /// for one on the region it marked out (from its top-left corner).
+    pub(super) fn comment_area_up(&mut self, ev: &PointerEvent, start: figcraft_geom::Point) {
+        self.tool.overlay.comment_area = None;
+        match super::comment_area(ev, start) {
+            Some([x0, y0, x1, y1]) => self.request_ui("comment.new", json!({"x": x0, "y": y0, "width": x1 - x0, "height": y1 - y0})),
+            None => self.request_ui("comment.new", json!({"x": start.x, "y": start.y})),
+        }
+    }
+
     /// The Annotation tool's press: the layer under the pointer is selected and the UI is asked
     /// for its note (the engine writes nothing; the note is typed in the Inspect tab). A press on
     /// empty canvas does nothing.
@@ -286,7 +318,7 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn hover(&mut self, ev: &PointerEvent) -> Result<()> {
+    pub(super) fn hover(&mut self, ev: &PointerEvent, displayed: Option<&Document>) -> Result<()> {
         let tool = self.acting_tool();
         let ds = self.ds()?;
         let (doc, sel, page) = (ds.doc.clone(), ds.selection.clone(), ds.page);
@@ -323,11 +355,13 @@ impl Session {
         if matches!(tool, ToolId::Move | ToolId::Scale) && on_edited {
             cursor = Cursor::Text;
         } else if matches!(tool, ToolId::Move | ToolId::Scale) && arc_hover.is_none() && shape_hover.is_none() {
-            if let Some(h) = handle_at(&doc, &sel, ev.p(), ev.zoom).filter(|_| !self.tool.dev_mode) {
+            if let Some(h) = handle_at(displayed.unwrap_or(&doc), &sel, ev.p(), ev.zoom).filter(|_| !self.tool.dev_mode) {
                 cursor = resize_cursor(&doc, &sel, h);
             } else {
                 let leaf = self.hit_pick(&doc, page, ev.p(), ev.tol() * 2.0, ev.cmd);
-                if leaf.and_then(|l| crate::widgets::target_at(&doc, l, ev.p())).is_some() {
+                if leaf.and_then(|l| crate::widgets::target_at(&doc, l, ev.p())).is_some()
+                    || leaf.and_then(|l| crate::markdown_doc::link_at(&doc, l, ev.p())).is_some()
+                {
                     cursor = Cursor::Pointer;
                 }
                 widget_hover = leaf.map(|l| crate::widgets::hovered_at(&doc, l, ev.p())).unwrap_or_default();
@@ -419,6 +453,15 @@ impl Session {
                 (moved && !crate::components::move_allowed(&it.doc, &ds.doc, *m))
                     || crate::components::refused_override(&it.doc, &ds.doc, *m).is_some()
             })
-        })
+        }) || (moved && self.slot_refused(ids).is_some())
+    }
+
+    /// Why moving layers `ids` so far puts into, or takes out of, an instance's slot what its
+    /// settings don't allow ([`crate::components::slot_refusal`] of their new and old parents).
+    pub(super) fn slot_refused(&self, ids: &[NodeId]) -> Option<String> {
+        let ds = self.ds().ok()?;
+        let it = ds.interaction.as_ref()?;
+        let parent = |d: &Document, m: &NodeId| d.node(*m).and_then(|n| n.parent);
+        ids.iter().flat_map(|m| [parent(&ds.doc, m), parent(&it.doc, m)]).flatten().find_map(|p| crate::components::slot_refusal(&it.doc, &ds.doc, p))
     }
 }

@@ -1,0 +1,19 @@
+{
+  "id": "org.figcraft.examples.dial-power",
+  "name": "Dial power",
+  "version": "0.1.0",
+  "description": "Estimates the selected dial frame's power draw from its layers (no PNG export): nonblack share, bright share, linear APL and worst 200x200 density, sampled over the dial circle from solid fills. Read-only: it changes nothing.",
+  "main": "dial_power.wasm",
+  "api": 4,
+  "permissions": {
+    "access": "read",
+    "commands": ["node.get"]
+  },
+  "commands": [
+    {
+      "id": "estimate",
+      "label": "Estimate dial power",
+      "params": []
+    }
+  ]
+}

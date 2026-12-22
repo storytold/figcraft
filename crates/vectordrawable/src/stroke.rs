@@ -29,6 +29,7 @@ pub(crate) fn native(n: &Node, xf: Affine) -> Option<Native> {
         || k.sides.is_some()
         || k.profile().is_some()
         || k.brush.is_some()
+        || k.dynamic.is_some()
         || !k.dashes.is_empty()
         || k.cap_start != k.cap_end
         || k.cap_start.is_arrow()

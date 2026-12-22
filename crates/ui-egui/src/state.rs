@@ -15,6 +15,8 @@ pub enum LeftTab {
     Agent,
     /// The downloaded icon libraries (desktop builds).
     Icons,
+    /// More shapes: the sets of board shapes to search and place (on boards).
+    Shapes,
 }
 
 /// The window's title bar.

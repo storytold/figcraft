@@ -133,14 +133,18 @@ impl Headless {
     }
 
     fn key(&mut self, p: &Value) -> Result<Value, String> {
-        use figcraft_engine::keymap::{Context, Mods, Platform, lookup, normalize};
+        use figcraft_engine::keymap::{Context, Mods, Platform, normalize};
         let key = p.get("key").and_then(Value::as_str).ok_or("`key` required")?;
         let m = Mods { shift: b(p, "shift"), alt: b(p, "alt"), cmd: b(p, "cmd"), ctrl: b(p, "ctrl") };
         let platform = Platform::current();
+        // A board's keys on a board, a design file's elsewhere (Q: the sticky, or Select matching
+        // layers in all variants).
+        let board = self.session.doc().is_ok_and(figcraft_engine::board::is_board);
+        let lookup = |context, key: &str, m| figcraft_engine::keymap::lookup_in(platform, context, board, key, m);
         // Text editing keys go to the editor, after the shortcuts live while editing; other
         // Cmd+letter shortcuts (undo…) still reach the canvas.
         if self.session.ds().map(|d| d.text_edit.is_some()).unwrap_or(false) {
-            if let Some(bd) = lookup(platform, Context::Text, key, m).filter(|_| m.cmd || m.alt || m.ctrl) {
+            if let Some(bd) = lookup(Context::Text, key, m).filter(|_| m.cmd || m.alt || m.ctrl) {
                 self.execute(bd.id, &json!({}))?;
                 return Ok(json!({"command": bd.id}));
             }
@@ -155,7 +159,7 @@ impl Headless {
         if self.session.tool_key(key, m.shift, m.alt, m.cmd).map_err(|e| e.to_string())? {
             return Ok(json!({"ok": true}));
         }
-        if let Some(bd) = lookup(platform, Context::Canvas, key, m) {
+        if let Some(bd) = lookup(Context::Canvas, key, m) {
             match bd.id {
                 "select.none" => self.session.escape().map_err(|e| e.to_string())?,
                 // Enter with a shape or frame tool chosen places one in the middle of the view.
@@ -338,7 +342,7 @@ impl Backend for Headless {
                     return Err(format!("no such node {i}"));
                 }
             }
-            return figcraft_engine::cmd::file::export_bytes(doc, &ids, ExportFormat::Png, scale).map_err(|e| e.to_string());
+            return figcraft_engine::cmd::file::design_bytes(doc, &ids, ExportFormat::Png, scale).map_err(|e| e.to_string());
         }
         let bounds = doc.page_content_bounds(page).ok_or("the current page is empty: nothing to render")?;
         let side = bounds.width().max(bounds.height()).max(1.0);

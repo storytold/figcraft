@@ -15,6 +15,8 @@
 //! Text measurement is injected ([`Measure`]) so this crate doesn't depend on fonts.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+use std::collections::BTreeMap;
+
 use figcraft_doc::{
     AutoLayout, CellAlign, ContentAlign, CrossAlign, Document, GridAlign, GridKind, HConstraint, LayoutGrid, LayoutMode, MainAlign, NodeId, NodeKind,
     Sizing, StrokeAlign, TextAutoResize, VConstraint,
@@ -112,13 +114,33 @@ pub fn axis_factors(xf: Affine, kx: f64, ky: f64) -> (f64, f64) {
 }
 
 /// Place `id` so its (rotated) bounding box's top-left is at `(x, y)` in the parent.
-fn place(doc: &mut Document, id: NodeId, x: f64, y: f64) {
+pub fn place(doc: &mut Document, id: NodeId, x: f64, y: f64) {
     let Some(n) = doc.node(id) else { return };
     let lin = linear(n.transform);
     let b = figcraft_geom::transform_rect_bbox(lin, n.local_rect());
     let t = Affine::translate((x - b.x0, y - b.y0)) * lin;
     if let Some(n) = doc.node_mut(id) {
         n.transform = t;
+    }
+}
+
+/// Where an explicitly sized layer goes once it has its final size, in its parent's space: its
+/// bounds' top-left (a frame's constraints place it) or centre (a group's scaling places it).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Placement {
+    TopLeft(Point),
+    Center(Point),
+}
+
+impl Placement {
+    pub fn apply(self, doc: &mut Document, id: NodeId) {
+        match self {
+            Self::TopLeft(p) => place(doc, id, p.x, p.y),
+            Self::Center(p) => {
+                let (w, h) = outer_size(doc, id);
+                place(doc, id, p.x - w / 2.0, p.y - h / 2.0);
+            }
+        }
     }
 }
 
@@ -259,6 +281,15 @@ pub fn insets(f: &figcraft_doc::Node, al: &AutoLayout) -> (f64, f64, f64, f64) {
     let [pt, pr, pb, pl] = al.padding.map(|p| finite_or_zero(p).max(0.0));
     let [st, sr, sb, sl] = stroke.map(|w| finite_or_zero(w).max(0.0));
     (pt + st, pr + sr, pb + sb, pl + sl)
+}
+
+/// An auto layout frame's size along one axis, its own min/max applied. A hugging axis is never
+/// smaller than the padding (`pads`, an included inside stroke counted) it wraps. A fixed or
+/// filling axis keeps the size it was given whatever its padding, and content that does not fit
+/// overflows: a 37 px band with 30 px padding top and bottom stays 37 px, as a `.fig` saves it.
+fn frame_axis(v: f64, min: Option<f64>, max: Option<f64>, pads: f64, hug: bool) -> f64 {
+    let v = clamp_size(v, min, max);
+    if hug { v.max(pads) } else { v }
 }
 
 /// Where the first child starts and the step between children along the main axis, from the
@@ -669,10 +700,10 @@ pub fn layout_frame(doc: &mut Document, frame: NodeId, m: &dyn Measure) {
     let horizontal = matches!(al.mode, LayoutMode::Horizontal);
     let (hug_w, hug_h) = (f.child_layout.sizing_h == Sizing::Hug, f.child_layout.sizing_v == Sizing::Hug);
     let (ow, oh) = (f.width, f.height);
-    // The frame's own min/max apply whatever its sizing; it is never smaller than its padding.
+    // The frame's own min/max apply whatever its sizing (`frame_axis`).
     let fcl = f.child_layout.clone();
     let (pt, pr, pb, pl) = insets(f, &al);
-    let (fw, fh) = (clamp_size(ow, fcl.min_w, fcl.max_w).max(pl + pr), clamp_size(oh, fcl.min_h, fcl.max_h).max(pt + pb));
+    let (fw, fh) = (frame_axis(ow, fcl.min_w, fcl.max_w, pl + pr, hug_w), frame_axis(oh, fcl.min_h, fcl.max_h, pt + pb, hug_h));
     let kids = flow_children(doc, frame);
 
     // Text children refresh their natural size, then every child honours its min/max.
@@ -764,7 +795,7 @@ pub fn layout_frame(doc: &mut Document, frame: NodeId, m: &dyn Measure) {
             nw = v;
         }
     }
-    let (nw, nh) = (clamp_size(nw, fcl.min_w, fcl.max_w).max(pl + pr), clamp_size(nh, fcl.min_h, fcl.max_h).max(pt + pb));
+    let (nw, nh) = (frame_axis(nw, fcl.min_w, fcl.max_w, pl + pr, hug_w), frame_axis(nh, fcl.min_h, fcl.max_h, pt + pb, hug_h));
     set_size(doc, frame, nw, nh);
     apply_constraints(doc, frame, ow, oh);
     let inner_main = if horizontal { nw - pl - pr } else { nh - pt - pb };
@@ -1106,8 +1137,8 @@ pub fn grid_geometry(doc: &Document, frame: NodeId) -> Option<GridGeometry> {
         columns: track_ranges(pl, &col_w, gx),
         rows: track_ranges(pt, &row_h, gy),
         cells,
-        width: clamp_size(width, cl.min_w, cl.max_w).max(pl + pr),
-        height: clamp_size(height, cl.min_h, cl.max_h).max(pt + pb),
+        width: frame_axis(width, cl.min_w, cl.max_w, pl + pr, hug_w),
+        height: frame_axis(height, cl.min_h, cl.max_h, pt + pb, hug_h),
     })
 }
 
@@ -1116,11 +1147,9 @@ fn layout_grid(doc: &mut Document, frame: NodeId, al: &AutoLayout, m: &dyn Measu
     let (fw, fh) = (f.width, f.height);
     let fcl = f.child_layout.clone();
     let (hug_w, hug_h) = (fcl.sizing_h == Sizing::Hug, fcl.sizing_v == Sizing::Hug);
-    // A fixed axis takes its own min/max (and the padding floor) first, so the tracks see the
-    // final size.
-    let (pt, pr, pb, pl) = insets(f, al);
-    let w = if hug_w { fw } else { clamp_size(fw, fcl.min_w, fcl.max_w).max(pl + pr) };
-    let h = if hug_h { fh } else { clamp_size(fh, fcl.min_h, fcl.max_h).max(pt + pb) };
+    // A fixed axis takes its own min/max first, so the tracks see the final size.
+    let w = if hug_w { fw } else { clamp_size(fw, fcl.min_w, fcl.max_w) };
+    let h = if hug_h { fh } else { clamp_size(fh, fcl.min_h, fcl.max_h) };
     set_size(doc, frame, w, h);
     let Some(g) = grid_geometry(doc, frame) else { return };
     // Fill-width children take their column width before the rows are sized, so text that wraps
@@ -1178,6 +1207,12 @@ fn layout_grid(doc: &mut Document, frame: NodeId, al: &AutoLayout, m: &dyn Measu
 /// (recursively for children frames that resize). In an auto layout frame only the children that
 /// ignore auto layout (absolute position) follow constraints; the layout places the others.
 pub fn apply_constraints(doc: &mut Document, id: NodeId, ow: f64, oh: f64) {
+    apply_constraints_except(doc, id, ow, oh, &mut BTreeMap::new());
+}
+
+/// Place explicitly sized descendants by their constraints, leaving their size and contents
+/// for their own resize. Record their placement so it can be restored with the final bounds.
+pub fn apply_constraints_except(doc: &mut Document, id: NodeId, ow: f64, oh: f64, explicit: &mut BTreeMap<NodeId, Option<Placement>>) {
     let Some(_nested) = Nested::enter() else { return };
     let Some(f) = doc.node(id) else { return };
     let absolute_only = f.layout.is_some();
@@ -1237,6 +1272,12 @@ pub fn apply_constraints(doc: &mut Document, id: NodeId, ow: f64, oh: f64) {
                 y1 *= sy;
             }
         }
+        if let Some(position) = explicit.get_mut(&c) {
+            let p = Placement::TopLeft(Point::new(x0, y0));
+            *position = Some(p);
+            p.apply(doc, c);
+            continue;
+        }
         // New local size from the bbox change, along the child's own axes (axis-aligned children,
         // turned or flipped, exactly; others approximately, never skewed).
         let (kw, kh) = axis_factors(lin, if bw > 1e-9 { (x1 - x0) / bw } else { 1.0 }, if bh > 1e-9 { (y1 - y0) / bh } else { 1.0 });
@@ -1251,9 +1292,9 @@ pub fn apply_constraints(doc: &mut Document, id: NodeId, ow: f64, oh: f64) {
         place(doc, c, x0, y0);
         if resized && doc.node(c).is_some_and(|n| n.kind.is_frame_like() || n.kind.bounds_follow_children()) {
             if doc.node(c).is_some_and(|n| n.kind.bounds_follow_children()) {
-                scale_group_children(doc, c, kw, kh);
+                scale_group_children_except(doc, c, kw, kh, explicit);
             } else {
-                apply_constraints(doc, c, cw, ch);
+                apply_constraints_except(doc, c, cw, ch, explicit);
             }
         }
     }
@@ -1263,6 +1304,10 @@ pub fn apply_constraints(doc: &mut Document, id: NodeId, ow: f64, oh: f64) {
 /// Each child keeps its rotation and flip and scales along its own axes ([`axis_factors`]), its
 /// centre following the group's scale.
 pub fn scale_group_children(doc: &mut Document, id: NodeId, kx: f64, ky: f64) {
+    scale_group_children_except(doc, id, kx, ky, &mut BTreeMap::new());
+}
+
+fn scale_group_children_except(doc: &mut Document, id: NodeId, kx: f64, ky: f64, explicit: &mut BTreeMap<NodeId, Option<Placement>>) {
     let Some(_nested) = Nested::enter() else { return };
     let Some(n) = doc.node(id) else { return };
     for c in n.children.clone() {
@@ -1270,13 +1315,18 @@ pub fn scale_group_children(doc: &mut Document, id: NodeId, kx: f64, ky: f64) {
         let center = figcraft_geom::transform_rect_bbox(cn.transform, cn.local_rect()).center();
         let (w, h) = (cn.width, cn.height);
         let (kw, kh) = axis_factors(cn.transform, kx, ky);
+        let p = Placement::Center(Point::new(center.x * kx, center.y * ky));
+        if let Some(position) = explicit.get_mut(&c) {
+            *position = Some(p);
+            p.apply(doc, c);
+            continue;
+        }
         set_size(doc, c, w * kw, h * kh);
-        let (nw, nh) = outer_size(doc, c);
-        place(doc, c, center.x * kx - nw / 2.0, center.y * ky - nh / 2.0);
+        p.apply(doc, c);
         if doc.node(c).is_some_and(|n| n.kind.bounds_follow_children()) {
-            scale_group_children(doc, c, kw, kh);
+            scale_group_children_except(doc, c, kw, kh, explicit);
         } else if doc.node(c).is_some_and(|n| n.kind.is_frame_like()) {
-            apply_constraints(doc, c, w, h);
+            apply_constraints_except(doc, c, w, h, explicit);
         }
     }
 }
@@ -1339,6 +1389,14 @@ pub fn grid_lines(g: &LayoutGrid, w: f64, h: f64) -> Vec<Rect> {
         }
     }
     out
+}
+
+/// Whether the columns or rows of layout grid `g` draw as outlines rather than filled: those whose
+/// colour is fully opaque, so a grid set to a solid colour leaves the artwork under it visible (a
+/// stretched row and column at 100% would otherwise cover the frame). A square grid always draws
+/// lines.
+pub fn grid_outlined(g: &LayoutGrid) -> bool {
+    g.kind != GridKind::Grid && g.color.a >= 1.0
 }
 
 /// Whether a frame's layout grids apply: they don't show (or snap) on a frame turned off 0°.

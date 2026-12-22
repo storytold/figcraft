@@ -73,7 +73,7 @@ fn columns_follow_the_width() {
 }
 
 fn shown(path: &str, modified: Option<u64>, created: Option<u64>) -> Shown {
-    let stat = Some(Stat { exists: modified.is_some(), modified, created });
+    let stat = Some(Stat { exists: modified.is_some(), modified, created, ..Default::default() });
     Shown { path: path.into(), name: Path::new(path).file_stem().unwrap().to_string_lossy().into(), stat, kind: Default::default() }
 }
 
@@ -339,6 +339,36 @@ fn a_click_selects_a_double_click_opens() {
 }
 
 #[test]
+fn a_dark_accent_on_the_dark_theme_still_shows_the_selected_card() {
+    // The accent is the dark panel's own colour: the border must still stand out from the card.
+    let (mut u, _, _) = home("dark_accent");
+    u.app.session.prefs.theme = "dark".into();
+    u.app.session.execute("pref.accentColor", &serde_json::json!({"color": "#2C2C2C"})).unwrap();
+    let s = settle(&mut u);
+    let at = text_center(&s, "pic");
+    click(&mut u, at);
+    assert_eq!(file(&recents(&u), "pic")["selected"], true);
+    let s = settle(&mut u);
+    let t = crate::theme::Tokens::get(&u.ctx);
+    assert!(t.dark && t.accent == egui::Color32::from_rgb(0x2C, 0x2C, 0x2C));
+    let borders: Vec<egui::Color32> = s
+        .iter()
+        .filter_map(|s| match s {
+            // The selection border, and the focus ring of the card the keyboard is on.
+            Shape::Rect(r) if r.stroke.width == 2.0 => Some(r.stroke.color),
+            _ => None,
+        })
+        .collect();
+    assert!(!borders.is_empty(), "the selected card draws its 2-point border");
+    for b in borders {
+        for ground in [t.panel, t.hover] {
+            let ratio = crate::theme::ratio(b, ground);
+            assert!(ratio >= 3.0, "the selection border {b:?} on the card {ground:?} is {ratio:.2}:1");
+        }
+    }
+}
+
+#[test]
 fn tab_reaches_the_cards_named_for_screen_readers_arrows_move_and_enter_opens() {
     let (mut u, paths, _) = home("keys");
     u.ctx.enable_accesskit();
@@ -536,6 +566,35 @@ fn the_home_screen_draws_no_frames_once_the_pictures_are_in() {
     let (_, delay) = h.frame(vec![]);
     assert!(delay >= Duration::from_secs(1), "a frame in {delay:?}: {:?}", h.ctx.repaint_causes());
     assert_eq!(file(&h.app.inspect()["homeRecents"], "pic")["picture"], "picture");
+}
+
+#[test]
+fn a_resave_within_the_same_second_reads_the_new_picture() {
+    let (_, paths) = files("resave");
+    // Both saves fall in one whole second, so only the full time tells them apart.
+    let hour_ago = (SystemTime::now() - Duration::from_secs(HOUR)).duration_since(SystemTime::UNIX_EPOCH).unwrap();
+    let second = SystemTime::UNIX_EPOCH + Duration::from_secs(hour_ago.as_secs());
+    let save = |thumb: Option<&[u8]>, at: SystemTime| {
+        std::fs::write(&paths[0], figcraft_format::save_bytes(&figcraft_doc::Document::new("File"), thumb).unwrap()).unwrap();
+        std::fs::File::options().write(true).open(&paths[0]).unwrap().set_modified(at).unwrap();
+    };
+    save(Some(&png(64, 32)), second);
+    let (mut h, _) = crate::live_tests::Harness::new();
+    h.app.session.prefs.recent_files = paths.clone();
+    h.app.session.prefs.getting_started_dismissed = true;
+    h.app.ui.home = true;
+    let picture = |h: &mut crate::live_tests::Harness| file(&h.app.inspect()["homeRecents"], "pic")["picture"].clone();
+    let wait = |h: &mut crate::live_tests::Harness, want: &str| {
+        (0..400).any(|_| {
+            h.frame(vec![]);
+            std::thread::sleep(Duration::from_millis(5));
+            picture(h) == want
+        })
+    };
+    assert!(wait(&mut h, "picture"));
+    save(None, second + Duration::from_millis(500));
+    h.skip(2.5);
+    assert!(wait(&mut h, "page"), "the card shows the resaved file without its old picture");
 }
 
 #[test]

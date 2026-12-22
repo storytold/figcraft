@@ -123,6 +123,36 @@ pub(crate) struct PointSnap {
     targets: Targets,
 }
 
+/// A press with the Move tool that added point `v` at `t` on segment `seg` of vector `id` in
+/// document `uid` (a segment's midpoint), pressed at `at`. Released without a drag, the point
+/// stays a preview of the open gesture, neither an undo step nor synced, until the click is known
+/// not to be a double-click's first ([`Session::settle_click`]): a double-click there selects the
+/// island and leaves the network as it was.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SplitClick {
+    at: Point,
+    uid: u64,
+    id: NodeId,
+    seg: usize,
+    t: f64,
+    v: usize,
+    state: SplitState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SplitState {
+    /// The press that added the point is held.
+    Pressed,
+    /// It was released without a drag: the click waits.
+    Released,
+    /// Pressed again on the point (a double-click's second press, or a drag of the new point).
+    PressedAgain,
+}
+
+/// A press or double-click this close to the click that added a point (screen pixels) belongs to
+/// the same double-click.
+const SAME_CLICK_PX: f64 = 8.0;
+
 /// Eraser brush radius in screen pixels.
 const ERASER_PX: f64 = 8.0;
 
@@ -134,6 +164,33 @@ fn segment_point(doc: &Document, id: NodeId, seg: usize, t: f64) -> Option<Point
     use figcraft_geom::kurbo::ParamCurve;
     let c = network(doc, id)?.cubic(seg)?;
     Some(doc.world_transform(id) * c.eval(t.clamp(0.0, 1.0)))
+}
+
+/// Alt-hover in edit mode: the distances from the selected points (of every edited layer, by their
+/// page bounds) to the hovered point of layer `on`, or to the place under the pointer on a hovered
+/// segment. Nothing over a selected point, a handle, or with no point selected.
+pub(crate) fn point_distances(doc: &Document, ve: &VectorEdit, on: NodeId, h: VHit) -> Vec<crate::snap::Guide> {
+    let mut hovered_selected = false;
+    let mut from: Option<Rect> = None;
+    for part in ve.parts() {
+        let Some(net) = network(doc, part.id) else { continue };
+        let w = doc.world_transform(part.id);
+        for v in points_of(net, &part.vertices, &part.segments) {
+            hovered_selected |= part.id == on && h == (VHit::Vertex { index: v });
+            if let Some(p) = net.vertices.get(v).map(|x| w * x.point()) {
+                from = Some(from.map_or(Rect::from_points(p, p), |r| r.union_pt(p)));
+            }
+        }
+    }
+    let to = match h {
+        VHit::Vertex { index } => network(doc, on).and_then(|n| n.vertices.get(index)).map(|v| doc.world_transform(on) * v.point()),
+        VHit::Segment { seg, t } => segment_point(doc, on, seg, t),
+        _ => None,
+    };
+    match (from, to) {
+        (Some(a), Some(b)) if !hovered_selected => crate::distance::between(a, Rect::from_points(b, b)),
+        _ => Vec::new(),
+    }
 }
 
 fn erase_all(net: &mut VectorNetwork, stamps: &[Point], radius: f64) -> bool {
@@ -220,6 +277,9 @@ impl Session {
             PointerKind::Move => self.vector_drag(&ve, ev).map(|()| true),
             PointerKind::Up => self.vector_up(&ve, ev).map(|()| true),
             PointerKind::DoubleClick if ve.tool == VTool::Pen => self.pen_double_click_editing(ve.id, ev).map(|()| true),
+            PointerKind::DoubleClick if ve.tool == VTool::Move && ve.anchor.is_none() && !(ev.alt || ev.cmd) && self.island_double_click(ev)? => {
+                Ok(true)
+            }
             PointerKind::DoubleClick => {
                 let tol = 6.0 / ev.zoom.max(1e-6);
                 let doc = self.doc()?.clone();
@@ -246,6 +306,98 @@ impl Session {
             super::begin(self, id)?;
         }
         super::set_tool(self, VTool::Move)
+    }
+
+    /// Whether a released click is waiting for a possible double-click. The canvas calls
+    /// [`settle_click`](Self::settle_click) when the double-click interval expires.
+    pub fn click_pending(&self) -> bool {
+        self.tool.split_click.is_some_and(|sc| sc.state == SplitState::Released) || self.ds().is_ok_and(|d| d.has_pending_click())
+    }
+
+    /// [`click_pending`](Self::click_pending) in document `uid`.
+    pub(crate) fn click_pending_in(&self, uid: u64) -> bool {
+        self.tool.split_click.is_some_and(|sc| sc.state == SplitState::Released && sc.uid == uid)
+            || self.docs.iter().find(|d| d.uid == uid).is_some_and(|d| d.has_pending_click())
+    }
+
+    /// Keep the edit from a waiting click (see [`click_pending`](Self::click_pending)) as an undo step.
+    pub fn settle_click(&mut self) -> Result<()> {
+        if self.ds().is_ok_and(|d| d.has_pending_click()) {
+            self.commit_interaction()?;
+        }
+        let Some(sc) = self.tool.split_click.take_if(|sc| sc.state == SplitState::Released) else { return Ok(()) };
+        let Some(ds) = self.docs.iter_mut().find(|d| d.uid == sc.uid) else { return Ok(()) };
+        let Some(it) = ds.interaction.take() else { return Ok(()) };
+        let page = ds.page;
+        ds.revision += 1;
+        if !Arc::ptr_eq(&it.doc, &ds.doc) && *it.doc != *ds.doc {
+            self.record(sc.uid, Some(&it.label), it.doc, it.selection, page);
+        } else {
+            ds.doc = it.doc;
+        }
+        Ok(())
+    }
+
+    /// Whether pointer event `ev` belongs to the double-click a waiting click may have begun
+    /// (a press or double-click on its point, or a hover), so it doesn't settle that click.
+    pub(crate) fn continues_click(&self, ev: &PointerEvent) -> bool {
+        let Some(sc) = self.tool.split_click.filter(|sc| sc.state == SplitState::Released) else { return false };
+        let near = (sc.at - ev.p()).hypot() * ev.zoom.max(1e-6) < SAME_CLICK_PX;
+        match ev.kind {
+            PointerKind::Hover => true,
+            PointerKind::Down => near && !(ev.shift || ev.alt || ev.cmd),
+            PointerKind::DoubleClick => near && !(ev.alt || ev.cmd),
+            PointerKind::Move | PointerKind::Up => false,
+        }
+    }
+
+    /// A double-click with the Move tool on a point or segment selects every point of its island
+    /// (the connected part of that layer's network it belongs to); with Shift they are added to
+    /// the selection. False when the double-click wasn't on a point or segment.
+    fn island_double_click(&mut self, ev: &PointerEvent) -> Result<bool> {
+        // The second press began dragging points (and may have added one on a segment) or the
+        // transform box, and the double-click came instead of its release: a double-click isn't a
+        // drag, so that is taken back first.
+        if matches!(
+            self.tool.gesture,
+            Gesture::Vector(VGesture::Points { moved: false, .. } | VGesture::BoxScale { .. } | VGesture::BoxRotate { .. })
+        ) {
+            self.tool.gesture = Gesture::None;
+            self.tool.overlay.guides.clear();
+            self.cancel_interaction()?;
+        }
+        // The first click added a point at a segment's midpoint, still uncommitted (see
+        // `SplitClick`): it goes too, with no undo step and nothing synced.
+        if self.tool.split_click.take().is_some() {
+            self.tool.gesture = Gesture::None;
+            self.cancel_interaction()?;
+            set_state(self, VectorEdit::clear_selection)?;
+        }
+        let ve = editing(self)?;
+        let doc = self.doc()?.clone();
+        let tol = 6.0 / ev.zoom.max(1e-6);
+        let (id, v) = match hit_any(&doc, &ve, ev.p(), tol) {
+            Some((id, VHit::Vertex { index })) => (id, index),
+            Some((id, VHit::Segment { seg, .. })) => match network(&doc, id).and_then(|n| n.segments.get(seg)) {
+                Some(s) => (id, s.a),
+                None => return Ok(false),
+            },
+            _ => return Ok(false),
+        };
+        let Some(island) = network(&doc, id).and_then(|n| ops::parts(n).into_iter().find(|p| p.contains(&v))) else { return Ok(false) };
+        set_state(self, |e| {
+            if !ev.shift {
+                e.clear_selection();
+            }
+            e.activate(id);
+            e.handles.clear();
+            for i in island {
+                if !e.vertices.contains(&i) {
+                    e.vertices.push(i);
+                }
+            }
+        })?;
+        Ok(true)
     }
 
     fn vgesture(&mut self, g: VGesture) {
@@ -317,7 +469,7 @@ impl Session {
 
     /// Each edited layer's selection to add to with Shift (empty selections otherwise).
     fn select_base(ve: &VectorEdit, shift: bool) -> Vec<EditPart> {
-        ve.parts().into_iter().map(|p| EditPart { vertices: if shift { p.vertices } else { vec![] }, segments: vec![], id: p.id }).collect()
+        ve.parts().into_iter().map(|p| EditPart::new(p.id, if shift { p.vertices } else { vec![] }, vec![])).collect()
     }
 
     /// Select `base` plus the points `found` in each layer (marquee and lasso).
@@ -438,8 +590,8 @@ impl Session {
                     self.tool.overlay.cursor = crate::tools::handle_cursor(&b.corners(), handle);
                     self.tool.overlay.vector_hover = None;
                     self.tool.overlay.vector_add = None;
-                } else if shown.is_none_or(|(on, h)| on == ve.id && !matches!(h, VHit::Handle { .. })) {
-                    region = Self::region_under(&doc, ve, h, ev);
+                } else if shown.is_none_or(|(_, h)| !matches!(h, VHit::Handle { .. })) {
+                    region = Self::region_hovered(&doc, ve, h, shown, ev);
                     if region.is_some() {
                         self.tool.overlay.vector_hover = None;
                         self.tool.overlay.vector_hover_on = None;
@@ -488,34 +640,57 @@ impl Session {
             VTool::Width => self.width_hover(ve, ev)?,
             _ => {}
         }
-        let topo = region.and_then(|_| network(&doc, ve.id)).map(VectorNetwork::topology_key);
+        // Alt: the distances from the selected points to the hovered point or segment.
+        if ev.alt
+            && !ev.cmd
+            && ve.tool == VTool::Move
+            && let (Some(on), Some(h)) = (self.tool.overlay.vector_hover_on, self.tool.overlay.vector_hover)
+        {
+            self.tool.overlay.guides = point_distances(&doc, ve, on, h);
+        }
+        let topo = region.and_then(|(on, _)| network(&doc, on)).map_or(0, VectorNetwork::topology_key);
         if let Ok(ds) = self.ds_mut() {
-            if let Some(e) = ds.vector_edit.as_mut()
-                && e.region_hover != region
-            {
-                e.region_hover = region;
-                if let Some(k) = topo {
-                    e.region_topo = k;
-                }
+            if let Some(e) = ds.vector_edit.as_mut() {
+                e.set_region_hover(region, topo);
             }
             ds.revision += 1;
         }
         Ok(())
     }
 
-    /// The region of the active layer a press at `ev` would take (Move tool, `h` the network's part
-    /// there). Inside the transform box around points selected in their own right (in any edited
-    /// layer), the box keeps its drag unless the region is already selected.
-    fn region_under(doc: &Document, ve: &VectorEdit, h: Option<VHit>, ev: &PointerEvent) -> Option<usize> {
-        let r = region_hit(doc, ve, ev.p(), ev.zoom)?;
-        let own = !ve.shown_vertices().is_empty() || !ve.segments.is_empty() || ve.others_selected();
+    /// The region to hatch under the pointer: the one a press there would take. A press on another
+    /// layer's point or segment (`shown`) makes that layer active first (see `vector_down`), so
+    /// its region is judged the same way, with the region clearances rather than the hit radius.
+    fn region_hovered(doc: &Document, ve: &VectorEdit, h: Option<VHit>, shown: Option<(NodeId, VHit)>, ev: &PointerEvent) -> Option<(NodeId, usize)> {
+        match shown {
+            Some((on, sh)) if on != ve.id => {
+                let mut active = ve.clone();
+                active.activate(on);
+                Self::region_under(doc, &active, Some(sh), ev)
+            }
+            _ => Self::region_under(doc, ve, h, ev),
+        }
+    }
+
+    /// The region a press at `ev` would take (Move tool, `h` the active layer's part there): the
+    /// active layer's, else, clear of every edited layer's points and segments, another edited
+    /// layer's (in the order [`hit_any`] tries them). Inside the transform box around points
+    /// selected in their own right (in any edited layer), the box keeps its drag unless the region
+    /// is already selected.
+    fn region_under(doc: &Document, ve: &VectorEdit, h: Option<VHit>, ev: &PointerEvent) -> Option<(NodeId, usize)> {
+        let mut views = std::iter::once(ve.clone()).chain(ve.others.iter().filter(|_| h.is_none()).map(|o| ve.view(o)));
+        let (view, r) = views.find_map(|v| region_hit(doc, &v, ev.p(), ev.zoom).map(|r| (v, r)))?;
+        let own = !ve.shown_vertices().is_empty()
+            || !ve.segments.is_empty()
+            || ve.others.iter().any(|o| o.vertices.iter().any(|v| !o.region_vertices.contains(v)) || !o.segments.is_empty());
         let in_box = !ev.shift && own && transform::box_hit(doc, ve, h, ev.p(), ev.zoom) == Some(BoxHit::Inside);
-        (!in_box || ve.regions.contains(&r)).then_some(r)
+        (!in_box || view.regions.contains(&r)).then_some((view.id, r))
     }
 
     /// A press inside region `r` of the active layer (Move tool): select it with its points (Shift
-    /// adds it, or takes it out when it is selected) and drag them. A press on a selected region
-    /// keeps the whole selection and drags it.
+    /// adds it, or takes it out when it is selected) and drag them, with the points selected in the
+    /// other edited layers (their regions' included) when Shift is held or the region was already
+    /// selected. A press on a selected region keeps the whole selection and drags it.
     fn region_down(&mut self, ve: &VectorEdit, doc: &Document, r: usize, ev: &PointerEvent) -> Result<()> {
         let id = ve.id;
         let Some(net) = network(doc, id) else { return Ok(()) };
@@ -603,6 +778,21 @@ impl Session {
 
     /// Returns false when the click left edit mode (the caller then runs the normal tool).
     fn vector_down(&mut self, ve: &VectorEdit, ev: &PointerEvent) -> Result<bool> {
+        // A press again on the point a click just added (`Session::pointer` committed it for any
+        // other press): it drags that point, the edit still open, so a double-click can take it
+        // back and a release or a drag keeps it.
+        match self.tool.split_click {
+            Some(sc) if sc.state == SplitState::Released => {
+                self.tool.overlay.vector_hover = None;
+                self.tool.overlay.vector_add = None;
+                let g = self.points_gesture(sc.id, ev.p(), vec![sc.v], vec![], Some((sc.seg, sc.t)), false)?;
+                self.tool.split_click = Some(SplitClick { state: SplitState::PressedAgain, ..sc });
+                self.vgesture(g);
+                return Ok(true);
+            }
+            Some(_) => self.tool.split_click = None,
+            None => {}
+        }
         let doc = self.doc()?.clone();
         let tol = 6.0 / ev.zoom.max(1e-6);
         // A press on another edited layer's point, handle or segment (or, with the paint bucket,
@@ -636,16 +826,16 @@ impl Session {
         let region = if tool == VTool::Move && !matches!(h, Some(VHit::Handle { .. })) { Self::region_under(&doc, ve, h, ev) } else { None };
         // Any press without Shift drops the selected regions, except one on a selected region
         // (which keeps the selection to drag it); no hover hatch while the button is down.
-        let keep_regions = ev.shift || region.is_some_and(|r| ve.regions.contains(&r));
+        let keep_regions = ev.shift || region.is_some_and(|(on, r)| ve.regions_of(on).contains(&r));
         set_state(self, |e| {
-            e.region_hover = None;
+            e.set_region_hover(None, 0);
             if !keep_regions {
                 e.drop_regions();
             }
         })?;
         // The rest of the press sees the selection without them.
         let dropped;
-        let ve = if keep_regions || ve.regions.is_empty() {
+        let ve = if keep_regions || !ve.any_regions() {
             ve
         } else {
             dropped = editing(self)?;
@@ -664,8 +854,20 @@ impl Session {
             return Ok(true);
         }
         if tool == VTool::Move
-            && let Some(r) = region
+            && let Some((on, r)) = region
         {
+            // A region of another edited layer makes that layer the active one (keeping every
+            // layer's selection, as a press on its points does).
+            let switched;
+            let ve = if on == ve.id {
+                ve
+            } else {
+                set_state(self, |e| {
+                    e.activate(on);
+                })?;
+                switched = editing(self)?;
+                &switched
+            };
             self.region_down(ve, &doc, r, ev)?;
             return Ok(true);
         }
@@ -748,6 +950,10 @@ impl Session {
                             e.clear_selection();
                             e.vertices = vec![v];
                         })?;
+                        if midpoint {
+                            let uid = self.ds()?.uid;
+                            self.tool.split_click = Some(SplitClick { at: ev.p(), uid, id, seg, t, v, state: SplitState::Pressed });
+                        }
                         let g = self.points_gesture(id, ev.p(), vec![v], vec![], Some((seg, t)), false)?;
                         self.vgesture(g);
                     } else if ev.shift {
@@ -955,7 +1161,7 @@ impl Session {
                     None => {}
                 }
                 let moved: Vec<Point> = snap.from.iter().map(|p| *p + d).collect();
-                let (c, guides) = point_snap::snap(&snap.targets, &moved, snap.grab.map(|g| g + d), ev.zoom, modes, lock);
+                let (c, guides) = point_snap::snap(&self.visible_targets(&snap.targets), &moved, snap.grab.map(|g| g + d), ev.zoom, modes, lock);
                 d += c;
                 self.tool.overlay.guides = guides;
                 let ld = to_local(d);
@@ -976,7 +1182,7 @@ impl Session {
             }
             VGesture::Handle { seg, start, independent, from, group, targets } => {
                 let alt = independent || ev.alt;
-                let (c, guides) = point_snap::snap(&targets, &[ev.p()], Some(ev.p()), ev.zoom, modes, None);
+                let (c, guides) = point_snap::snap(&self.visible_targets(&targets), &[ev.p()], Some(ev.p()), ev.zoom, modes, None);
                 self.tool.overlay.guides = guides;
                 let lp = inv * (ev.p() + c);
                 self.preview(|doc, _| {
@@ -995,7 +1201,7 @@ impl Session {
             }
             VGesture::BoxScale { b, handle, targets, .. } => {
                 // The dragged corner or edge snaps like a resize handle.
-                let (c, guides) = point_snap::snap(&targets, &[ev.p()], None, ev.zoom, (modes.0, false), None);
+                let (c, guides) = point_snap::snap(&self.visible_targets(&targets), &[ev.p()], None, ev.zoom, (modes.0, false), None);
                 self.tool.overlay.guides = guides;
                 let q = b.frame.inverse() * (ev.p() + c);
                 let (x0, y0, x1, y1) = crate::tools::resized_box(handle, q, b.width, b.height, ev.shift, ev.alt);
@@ -1109,7 +1315,13 @@ impl Session {
         self.tool.overlay.lasso.clear();
         self.tool.overlay.guides.clear();
         let Gesture::Vector(g) = g else { return Ok(()) };
+        let sc = self.tool.split_click.take();
         match g {
+            // A click (no drag) that added a point at a midpoint waits, its edit open: it may be a
+            // double-click's first (see `SplitClick`).
+            VGesture::Points { moved: false, split: Some(_), .. } if sc.is_some_and(|sc| sc.state == SplitState::Pressed) => {
+                self.tool.split_click = sc.map(|sc| SplitClick { state: SplitState::Released, ..sc });
+            }
             VGesture::Points { verts, others, moved, split, click_clears, .. } => {
                 if moved || split.is_some() {
                     if let ([v], None) = (verts.as_slice(), split)

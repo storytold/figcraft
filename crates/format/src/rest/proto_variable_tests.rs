@@ -4,7 +4,8 @@
 use super::tests::pointers;
 use super::*;
 use figcraft_doc::proto::{
-    Action, DeviceRotation, Direction, Easing, Overflow, OverlayPosition, PrototypeSettings, ScrollPosition, Transition, Trigger,
+    Action, DeviceRotation, Direction, Easing, MAX_VIDEO_SECS, Overflow, OverlayPosition, PrototypeSettings, ScrollPosition, Transition, Trigger,
+    VideoOp,
 };
 use figcraft_doc::{VariableType, VariableValue};
 use serde_json::json;
@@ -323,7 +324,7 @@ fn assert_interactions(doc: &Document, warnings: &[String]) {
     let id = |n: &str| named(doc, n).id;
     let button = named(doc, "Button");
     let its = &button.interactions;
-    assert_eq!(its.len(), 8, "{its:#?}");
+    assert_eq!(its.len(), 9, "{its:#?}");
 
     assert_eq!(its[0].trigger, Trigger::OnClick);
     assert_eq!(its[0].actions, [Action::Navigate { dest: id("Details"), preserve_scroll: false }]);
@@ -353,13 +354,13 @@ fn assert_interactions(doc: &Document, warnings: &[String]) {
     assert_eq!(its[5].actions, [Action::CloseOverlay], "a lone unconditional block is inlined");
     assert_eq!(its[6].trigger, Trigger::OnDrag);
     assert_eq!(its[6].actions, [Action::SetVariableMode { collection: THEME.into(), mode: "1:0".into() }]);
-    assert_eq!(its[7].trigger, Trigger::MouseUp);
-    assert_eq!(its[7].actions, [Action::ScrollTo { dest: id("Home"), offset: [0.0, 0.0] }], "unresolved destinations are dropped");
+    assert_eq!(its[7].trigger, Trigger::AfterVideoEnds);
+    assert_eq!(its[7].actions, [Action::Back]);
+    assert_eq!(its[8].trigger, Trigger::MouseUp);
+    assert_eq!(its[8].actions, [Action::ScrollTo { dest: id("Home"), offset: [0.0, 0.0] }], "unresolved destinations are dropped");
 
     assert!(!has(warnings, "modifier keys"), "{warnings:?}");
-    for w in ["video triggers", "without a destination"] {
-        assert!(has(warnings, w), "{w}: {warnings:?}");
-    }
+    assert!(has(warnings, "without a destination"), "{warnings:?}");
 }
 
 fn assert_legacy_transition(doc: &Document) {
@@ -373,7 +374,7 @@ fn assert_legacy_transition(doc: &Document) {
 
 fn assert_interactions_without_variables() {
     let (doc, warnings) = import(&file_json(), &no_images).unwrap();
-    assert_eq!(named(&doc, "Button").interactions.len(), 6);
+    assert_eq!(named(&doc, "Button").interactions.len(), 7);
     assert!(has(&warnings, "set-variable actions") && has(&warnings, "set-variable-mode actions"), "{warnings:?}");
 }
 
@@ -502,4 +503,109 @@ fn alias_cycles_and_huge_variable_sets_are_bounded() {
     let (doc, _) = import_with(&file_json(), Some(&v), &no_images).unwrap();
     assert_eq!(doc.variables.variables.len(), 2000);
     assert!(doc.variables.resolve("VariableID:c:0", &Default::default()).is_none());
+}
+
+#[test]
+fn media_triggers_and_actions_import() {
+    let media = |op: &str, extra: Value| -> Value {
+        let mut a = json!({"type": "UPDATE_MEDIA_RUNTIME", "mediaAction": op});
+        if let (Some(o), Some(e)) = (a.as_object_mut(), extra.as_object()) {
+            o.extend(e.clone());
+        }
+        a
+    };
+    let interactions = json!([
+        {"trigger": {"type": "ON_MEDIA_END"}, "actions": [
+            media("PLAY", json!({"destinationId": "1:20"})),
+            media("PAUSE", json!({})),
+            media("TOGGLE_PLAY_PAUSE", json!({"destinationId": null})),
+            media("MUTE", json!({"destinationId": "1:20"})),
+            media("UNMUTE", json!({})),
+            media("TOGGLE_MUTE_UNMUTE", json!({})),
+        ]},
+        {"trigger": {"type": "ON_MEDIA_HIT", "mediaHitTime": 4.5}, "actions": [
+            media("SKIP_FORWARD", json!({"amountToSkip": 10.0, "destinationId": "1:20"})),
+            media("SKIP_BACKWARD", json!({"amountToSkip": 5.0})),
+            media("SKIP_TO", json!({"newTimestamp": 120.0})),
+            {"type": "CONDITIONAL", "conditionalBlocks": [
+                {"condition": {"type": "BOOLEAN", "value": true}, "actions": [media("PAUSE", json!({"destinationId": "1:20"}))]},
+                {"actions": [media("PLAY", json!({}))]},
+            ]},
+        ]},
+        {"trigger": {"type": "ON_MEDIA_HIT", "mediaHitTime": 100_000.0}, "actions": [
+            media("SKIP_TO", json!({"newTimestamp": 100_000.0})),
+        ]},
+        {"trigger": {"type": "ON_MEDIA_HIT", "mediaHitTime": -1.0}, "actions": [media("PLAY", json!({}))]},
+        {"trigger": {"type": "ON_MEDIA_HIT"}, "actions": [media("PLAY", json!({}))]},
+        {"trigger": {"type": "ON_CLICK"}, "actions": [
+            media("PLAY", json!({"destinationId": "gone"})),
+            media("PLAY", json!({"destinationId": 123})),
+            media("UNKNOWN", json!({})),
+            media("SKIP_FORWARD", json!({"amountToSkip": -2.0})),
+            media("SKIP_TO", json!({})),
+        ]},
+    ]);
+    let rect_node = |id: &str, name: &str, extra: Value| -> Value {
+        let mut r = json!({"id": id, "name": name, "type": "RECTANGLE", "relativeTransform": at(0.0, 0.0), "size": {"x": 80, "y": 30}});
+        if let (Some(o), Some(e)) = (r.as_object_mut(), extra.as_object()) {
+            o.extend(e.clone());
+        }
+        r
+    };
+    let doc_json = json!({
+        "name": "Media",
+        "document": {"id": "0:0", "type": "DOCUMENT", "children": [{
+            "id": "0:1", "type": "CANVAS", "name": "Page 1",
+            "children": [
+                rect_node("1:11", "Player", json!({"interactions": interactions})),
+                rect_node("1:20", "OtherVideo", json!({})),
+            ]
+        }]}
+    });
+    let (doc, warnings) = import(&doc_json, &no_images).unwrap();
+    let player = named(&doc, "Player");
+    let other = named(&doc, "OtherVideo").id;
+    assert_eq!(player.interactions.len(), 3, "{:#?}", player.interactions);
+
+    assert_eq!(player.interactions[0].trigger, Trigger::AfterVideoEnds);
+    assert_eq!(
+        player.interactions[0].actions,
+        [
+            Action::Video { dest: other, op: VideoOp::Play, secs: 0.0 },
+            Action::Video { dest: player.id, op: VideoOp::Pause, secs: 0.0 },
+            Action::Video { dest: player.id, op: VideoOp::PlayPause, secs: 0.0 },
+            Action::Video { dest: other, op: VideoOp::Mute, secs: 0.0 },
+            Action::Video { dest: player.id, op: VideoOp::Unmute, secs: 0.0 },
+            Action::Video { dest: player.id, op: VideoOp::MuteUnmute, secs: 0.0 },
+        ]
+    );
+
+    assert_eq!(player.interactions[1].trigger, Trigger::VideoTime { secs: 4.5 });
+    assert_eq!(
+        player.interactions[1].actions,
+        [
+            Action::Video { dest: other, op: VideoOp::SkipForward, secs: 10.0 },
+            Action::Video { dest: player.id, op: VideoOp::SkipBackward, secs: 5.0 },
+            Action::Video { dest: player.id, op: VideoOp::SkipTo, secs: 120.0 },
+            Action::Conditional {
+                blocks: vec![
+                    figcraft_doc::proto::ConditionalBlock {
+                        condition: Some(figcraft_doc::proto::Expr::Value(VariableValue::Boolean(true))),
+                        actions: vec![Action::Video { dest: other, op: VideoOp::Pause, secs: 0.0 }],
+                    },
+                    figcraft_doc::proto::ConditionalBlock {
+                        condition: None,
+                        actions: vec![Action::Video { dest: player.id, op: VideoOp::Play, secs: 0.0 }],
+                    },
+                ],
+            },
+        ]
+    );
+
+    assert_eq!(player.interactions[2].trigger, Trigger::VideoTime { secs: MAX_VIDEO_SECS });
+    assert_eq!(player.interactions[2].actions, [Action::Video { dest: player.id, op: VideoOp::SkipTo, secs: MAX_VIDEO_SECS }]);
+
+    for needle in ["mediaHitTime", "without a destination", "unknown mediaAction", "amountToSkip", "newTimestamp"] {
+        assert!(has(&warnings, needle), "expected warning '{needle}' in {warnings:?}");
+    }
 }

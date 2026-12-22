@@ -2,8 +2,8 @@
 /*
   X-Content-Type-Options: nosniff
 
-/*.wasm
-  Content-Type: application/wasm
+/*.wasm.bin
+  Content-Type: application/octet-stream
   Cache-Control: public, max-age=31536000, immutable
 
 /*.js

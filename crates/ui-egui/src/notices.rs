@@ -12,7 +12,7 @@ use crate::a11y;
 use crate::i18n::{tr, trf};
 use crate::icons::{self, Icon};
 use crate::popover::{Hold, Open, Popover};
-use crate::theme::{ACCENT, Tokens, regular};
+use crate::theme::{Tokens, regular};
 use crate::{FigApp, widgets};
 
 /// The oldest messages go past this many.
@@ -98,7 +98,7 @@ pub fn bell(app: &mut FigApp, ui: &mut Ui, t: &Tokens, center: egui::Pos2, size:
     let glyph = Rect::from_center_size(r.center(), Vec2::splat(icon));
     icons::paint(ui.painter(), glyph, Icon::Bell, t.icon);
     if unread > 0 {
-        ui.painter().circle(glyph.right_top() + vec2(-2.0, 3.0), 3.5, ACCENT, egui::Stroke::new(1.5, t.tab_bar));
+        ui.painter().circle(glyph.right_top() + vec2(-2.0, 3.0), 3.5, crate::theme::accent_over(t, t.tab_bar), egui::Stroke::new(1.5, t.tab_bar));
     }
     if resp.clicked() {
         let open = !app.ui.notices.is_open();
@@ -157,7 +157,7 @@ fn row(ui: &mut Ui, t: &Tokens, i: usize, n: &Notice) -> bool {
         ui.horizontal_top(|ui| {
             let (dot, _) = ui.allocate_exact_size(vec2(8.0, 16.0), Sense::hover());
             if !n.read {
-                ui.painter().circle_filled(dot.center(), 3.0, ACCENT);
+                ui.painter().circle_filled(dot.center(), 3.0, crate::theme::accent_over(t, t.panel));
             }
             ui.vertical(|ui| {
                 ui.set_width(WIDTH - 2.0 * 12.0 - 8.0 - 12.0);
