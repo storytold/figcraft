@@ -128,14 +128,7 @@ fn the_value_an_error_suggests_is_taken() {
             "effects[0].source",
         ),
     ] {
-        let mut params = params;
-        params["ids"] = json!([r]);
-        let e = s.execute(cmd, &params).unwrap_err().to_string();
-        assert!(e.contains(&format!("{at}: got")), "{params}: {e}");
-        let like = &e[e.find("expected a value like ").unwrap_or_else(|| panic!("{params}: {e}")) + 22..];
-        let example: Value = serde_json::Deserializer::from_str(like).into_iter().next().unwrap().unwrap();
-        params.pointer_mut(path).unwrap()[key] = example;
-        s.execute(cmd, &params).unwrap_or_else(|e| panic!("{params}: {e}"));
+        take_suggestion(&mut s, r, cmd, params, path, key, at);
     }
     let node = s.doc().unwrap().node(r).unwrap();
     let EffectKind::Shader(sh) = &node.effects[0].kind else { panic!() };
@@ -145,6 +138,39 @@ fn the_value_an_error_suggests_is_taken() {
     let PaintKind::Image(stroke) = &node.strokes[0].kind else { panic!() };
     let rendition = stroke.rendition.as_ref().expect("the suggested rendition is stored");
     assert!(!rendition.original.is_empty() && !rendition.image.is_empty(), "{rendition:?}");
+}
+
+/// Runs `cmd` on `id`, expects an error naming `at`, puts the value it suggests under `key` of the
+/// object at `path` and runs it again; returns the suggested value.
+fn take_suggestion(s: &mut Session, id: figcraft_doc::NodeId, cmd: &str, mut params: Value, path: &str, key: &str, at: &str) -> Value {
+    params["ids"] = json!([id]);
+    let e = s.execute(cmd, &params).unwrap_err().to_string();
+    assert!(e.contains(&format!("{at}: got")), "{params}: {e}");
+    let like = &e[e.find("expected a value like ").unwrap_or_else(|| panic!("{params}: {e}")) + 22..];
+    let example: Value = serde_json::Deserializer::from_str(like).into_iter().next().unwrap().unwrap();
+    params.pointer_mut(path).unwrap()[key] = example.clone();
+    s.execute(cmd, &params).unwrap_or_else(|e| panic!("{params}: {e}"));
+    example
+}
+
+#[test]
+fn an_image_paints_video_and_filters_errors_suggest_what_it_reads() {
+    let mut s = Session::new();
+    let r = make(&mut s, json!({"type": "rectangle"}));
+    let image = |k: &str, v: Value| json!({"props": {"fills": [{"type": "image", "image": "abc", k: v}]}});
+    let shown = take_suggestion(&mut s, r, "node.set", image("video", json!(7)), "/props/fills/0", "video", "fills[0].video");
+    let PaintKind::Image(fill) = &s.doc().unwrap().node(r).unwrap().fills[0].kind else { panic!() };
+    let stored = json!({"autoplay": fill.video.autoplay, "loop": fill.video.looping, "muted": fill.video.muted});
+    assert_eq!(shown, stored, "the suggested playback options are what is stored");
+    assert_ne!(fill.video, Default::default(), "the suggestion shows options that change playback");
+
+    let filters = json!({"contrast": 0.5, "exposure": 0, "highlights": 0, "shadows": "high"});
+    let e = refused(&mut s, r, image("filters", filters.clone())["props"].clone());
+    assert!(e.contains(r#"fills[0].filters.shadows: got "high" (a string)"#), "{e}");
+    let shown = take_suggestion(&mut s, r, "node.set", image("filters", filters), "/props/fills/0/filters", "shadows", "fills[0].filters.shadows");
+    assert!(shown.is_number(), "{shown}");
+    let PaintKind::Image(fill) = &s.doc().unwrap().node(r).unwrap().fills[0].kind else { panic!() };
+    assert_eq!(fill.filters.contrast, 0.5, "the other adjustments stay as given");
 }
 
 /// The parameter text of `node.set` shows a complete effect of every type, and each one reads.

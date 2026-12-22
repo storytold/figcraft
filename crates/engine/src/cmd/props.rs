@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use figcraft_color::{Color, ColorStop, ImageFilters, ImageRendition, ImageScaleMode, Paint, PaintKind, PatternPaint};
+use figcraft_color::{Color, ColorStop, ImageFilters, ImageRendition, ImageScaleMode, Paint, PaintKind, PatternPaint, VideoPlayback};
 use figcraft_doc::{
     AutoLayout, Brush, ChildLayout, DecorationStyle, DevStatus, Document, DynamicStroke, Effect, GridTrack, LayoutMode, LetterSpacing, LineHeight,
     ListStyle, MAX_LIST_INDENT, MaskType, Node, NodeId, NodeKind, Repeat, Sizing, StrokeCap, StrokeProps, TextAlignV, TextAutoResize, TextCase,
@@ -200,6 +200,12 @@ fn paint_problem(key: &str, v: &Value) -> Option<String> {
             crate::params::paint_of(&serde_json::from_str(GRADIENT_EXAMPLE).ok()?)?
         }
         Some("image") => {
+            // A wrong adjustment by name, so it can be replaced without resetting the others.
+            if let Some(filters) = norm.get("filters")
+                && let Some(why) = bad_key::<ImageFilters>(&format!("{at}.filters"), filters, filters, &json!(ImageFilters::default()), false)
+            {
+                return Some(why);
+            }
             let mut image = Paint::image("hash of a stored image", ImageScaleMode::default());
             if let PaintKind::Image(img) = &mut image.kind {
                 // Left out of the paint unless set: shown with the two images it names.
@@ -208,6 +214,8 @@ fn paint_problem(key: &str, v: &Value) -> Option<String> {
                     filters: ImageFilters::default(),
                     image: "hash of the rendered image".into(),
                 }));
+                // Left out at its default too: shown playing once, to show the keys it takes.
+                img.video = VideoPlayback { looping: false, ..VideoPlayback::default() };
             }
             image
         }
