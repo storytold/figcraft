@@ -424,11 +424,11 @@ fn deleting_an_inherited_text_style_keeps_future_font_edits_inherited() {
     assert_eq!(font_size(&s, copy), 37.0);
 }
 
-fn two_styled_ranges() -> (Session, NodeId, NodeId, NodeId, String, String, String) {
+fn two_styled_ranges(characters: &str) -> (Session, NodeId, NodeId, NodeId, String, String, String) {
     let mut s = Session::new();
     run(&mut s, "variable.createCollection", json!({"name": "Tokens", "modes": ["Light", "Dark"]}));
     run(&mut s, "variable.create", json!({"collection": "Tokens", "name": "size", "type": "number", "values": {"Light": 12, "Dark": 32}}));
-    let label = text(&mut s, 0.0);
+    let label = id(run(&mut s, "text.create", json!({"text": characters})));
     let body = sid(run(&mut s, "style.create", json!({"type": "text", "name": "Body", "value": {"fontSize": 20}})));
     let accent = sid(run(&mut s, "style.create", json!({"type": "text", "name": "Accent", "value": {"fontSize": 12}})));
     let paint = sid(run(&mut s, "style.create", json!({"type": "paint", "name": "Ink", "value": ["#FFFFFF"]})));
@@ -443,8 +443,54 @@ fn two_styled_ranges() -> (Session, NodeId, NodeId, NodeId, String, String, Stri
 }
 
 #[test]
+fn deleting_one_of_two_equal_characters_keeps_the_survivors_size() {
+    for rebuild in [false, true] {
+        let (mut s, label, _, copy, _, accent, paint) = two_styled_ranges("Heello");
+        run(&mut s, "style.delete", json!({"styles": [accent, paint]}));
+        let size = |s: &Session, i| node(s, copy).kind.text().unwrap().style_at(i).font_size;
+        assert_eq!((size(&s, 1), size(&s, 2)), (32.0, 20.0));
+        run(&mut s, "text.edit.begin", json!({"id": label, "caret": 2}));
+        let patches = crate::components::PATCHED.with(std::cell::Cell::get);
+        crate::components::FULL_REBUILD.with(|f| f.set(rebuild));
+        run(&mut s, "text.edit.key", json!({"key": "Backspace"}));
+        crate::components::FULL_REBUILD.with(|f| f.set(false));
+        assert_eq!(crate::components::PATCHED.with(std::cell::Cell::get) > patches, !rebuild);
+        run(&mut s, "text.edit.end", json!({}));
+        assert_eq!(node(&s, copy).kind.text().unwrap().characters, "Hello");
+        assert_eq!((size(&s, 0), size(&s, 1)), (32.0, 20.0));
+    }
+}
+
+#[test]
+fn deleting_styles_keeps_a_detached_range_in_component_property_text() {
+    let mut s = Session::new();
+    let label = text(&mut s, 0.0);
+    let shape = rect(&mut s, 80.0);
+    let paint = sid(run(&mut s, "style.create", json!({"type": "paint", "name": "Ink", "from": shape})));
+    let accent = sid(run(&mut s, "style.create", json!({"type": "text", "name": "Accent", "value": {"fontSize": 32}})));
+    let main = id(run(&mut s, "component.create", json!({"ids": [label, shape]})));
+    run(&mut s, "component.addProperty", json!({"id": main, "name": "Label", "type": "text", "layer": label}));
+    let inst = id(run(&mut s, "instance.create", json!({"component": main})));
+    run(&mut s, "instance.setProperties", json!({"ids": [inst], "properties": {"Label": "Hello world"}}));
+    let copy = node(&s, inst).children.into_iter().find(|c| node(&s, *c).source == Some(label)).unwrap();
+    run(&mut s, "style.apply", json!({"ids": [copy], "style": accent, "start": 6, "end": 11}));
+    run(&mut s, "style.delete", json!({"styles": [accent, paint]}));
+    let layer = node(&s, copy);
+    let t = layer.kind.text().unwrap();
+    assert_eq!(t.characters, "Hello world");
+    assert!((6..11).all(|i| t.style_at(i).font_size == 32.0 && t.style_at(i).style_id.is_none()));
+    assert_eq!(t.style_at(5).font_size, font_size(&s, label));
+    assert_eq!(link(&s, shape, "paint"), None);
+    s.undo().unwrap();
+    assert!(s.doc().unwrap().style(&accent).is_some());
+    assert!(s.doc().unwrap().style(&paint).is_some());
+    assert_eq!(node(&s, copy).kind.text().unwrap().style_at(6).style_id, Some(accent));
+    assert_eq!(link(&s, shape, "paint"), Some(paint));
+}
+
+#[test]
 fn deleting_a_mode_bound_range_keeps_only_its_detached_size() {
-    let (mut s, label, inst, copy, _, accent, paint) = two_styled_ranges();
+    let (mut s, label, inst, copy, _, accent, paint) = two_styled_ranges("Hello");
     run(&mut s, "style.delete", json!({"styles": [accent, paint]}));
     run(&mut s, "text.edit.begin", json!({"id": label, "caret": 0}));
     run(&mut s, "text.edit.insert", json!({"text": "🌿"}));
@@ -474,7 +520,7 @@ fn deleting_a_mode_bound_range_keeps_only_its_detached_size() {
 
 #[test]
 fn deleting_a_static_range_keeps_it_inherited_beside_a_mode_bound_range() {
-    let (mut s, label, _, copy, body, accent, paint) = two_styled_ranges();
+    let (mut s, label, _, copy, body, accent, paint) = two_styled_ranges("Hello");
     let style = |s: &Session, layer, pos| node(s, layer).kind.text().unwrap().style_at(pos).clone();
     assert_eq!(style(&s, copy, 2), style(&s, label, 2));
     assert_eq!(style(&s, label, 0).font_size, 12.0);

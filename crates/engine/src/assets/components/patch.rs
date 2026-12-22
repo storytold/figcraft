@@ -2,7 +2,7 @@ use super::diff::{
     binding_group, bound_differently, diff_groups, follow_boolean_defaults, follow_value_defaults, geometry_derived, rebound_groups, variable_groups,
 };
 use super::guard::{own_slot_content, put_in, relink_copy};
-use super::instances::{copy_group, drawn_scale, field_group, is_text_value, sync_instance_from};
+use super::instances::{SyncChange, TextReplacements, carry_text_values, copy_group, drawn_scale, field_group, is_text_value, sync_instance_from};
 use super::sync::insert_linked;
 use super::{
     BTreeMap, BTreeSet, Document, MAX_DEPTH, Node, NodeGuid, NodeId, NodeKind, Sizing, default_instance_name, holds_content, inside_instance,
@@ -15,6 +15,19 @@ type OverrideGroups = (Vec<&'static str>, Vec<&'static str>, Vec<&'static str>);
 /// After an edit: record overrides inside instances, then rebuild instances whose main changed,
 /// whose properties or main were switched, or whose overrides were reset.
 pub fn sync_after_edit(doc: &mut Document, before: &Document, changed: &[NodeId], touched: &BTreeSet<NodeId>) {
+    sync_after_text_edit(doc, before, changed, touched, None);
+}
+
+pub(crate) fn sync_after_text_edit(
+    doc: &mut Document,
+    before: &Document,
+    changed: &[NodeId],
+    touched: &BTreeSet<NodeId>,
+    edits: Option<&TextReplacements>,
+) {
+    let edited = edits.and_then(|e| doc.node_arc(e.layer)).cloned();
+    let result = edited.as_ref().and_then(|n| n.kind.text()).map(|t| t.characters.as_str());
+    let change = SyncChange { before: Some(before), edits: edits.zip(result) };
     let mut changed = changed.to_vec();
     let mut followed = follow_boolean_defaults(doc, before, &changed);
     followed.extend(follow_value_defaults(doc, before, &changed));
@@ -75,7 +88,7 @@ pub fn sync_after_edit(doc: &mut Document, before: &Document, changed: &[NodeId]
     }
     for r in resync {
         if doc.contains(r) {
-            sync_instance_from(doc, r, Some(before));
+            sync_instance_from(doc, r, change);
             if let Some(c) = owning_component(doc, r) {
                 comps.insert(c);
             }
@@ -85,7 +98,7 @@ pub fn sync_after_edit(doc: &mut Document, before: &Document, changed: &[NodeId]
     let patched = comps.is_empty()
         && !full_rebuild()
         && (restructured.is_empty() || patch_structure(doc, before, &restructured))
-        && (patches.is_empty() || patch_copies(doc, before, &patches));
+        && (patches.is_empty() || patch_copies(doc, before, &patches, change));
     #[cfg(test)]
     if patched && (!restructured.is_empty() || !patches.is_empty()) {
         PATCHED.with(|c| c.set(c.get() + 1));
@@ -95,7 +108,7 @@ pub fn sync_after_edit(doc: &mut Document, before: &Document, changed: &[NodeId]
     }
     // 3. Instances of changed components follow; an instance inside another component makes that
     //    one change too.
-    rebuild_instances(doc, &comps, Some(before));
+    rebuild_instances(doc, &comps, change);
 }
 
 /// Slot content changes: layers added, removed or reordered in a slot become the instance's own.
@@ -482,7 +495,7 @@ fn copy_layers(doc: &mut Document, src: NodeId, parent: NodeId) -> Option<NodeId
 /// copies of copies, except where a copy overrides the group. Returns false (leaving a partial
 /// patch for the caller to rebuild over) when a copy can't follow exactly. `before`: the document
 /// before the edit.
-fn patch_copies(doc: &mut Document, before: &Document, seeds: &[(NodeId, Vec<&'static str>)]) -> bool {
+fn patch_copies(doc: &mut Document, before: &Document, seeds: &[(NodeId, Vec<&'static str>)], change: SyncChange<'_>) -> bool {
     let copies = copies_index(doc);
     let text = |g: &str| matches!(g, "characters" | "textStyle");
     let mut work: Vec<(NodeId, Vec<&'static str>)> = seeds.to_vec();
@@ -549,14 +562,7 @@ fn patch_copies(doc: &mut Document, before: &Document, seeds: &[(NodeId, Vec<&'s
                     t.runs = r;
                 }
                 if let Some(o) = own_values {
-                    let moved = super::instances::remap_text_values(&o, m);
-                    if let Some(remapped) = &moved {
-                        m.overrides.clone_from(&remapped.overrides);
-                    }
-                    let o = moved.as_ref().unwrap_or(&o);
-                    for g in o.overrides.iter().filter(|g| is_text_value(g)) {
-                        copy_group(o, m, g);
-                    }
+                    carry_text_values(&o, m, change);
                 }
             }
             if (geometry || gs.iter().any(|g| text(g)))
@@ -608,7 +614,7 @@ fn sized_own(n: &Node) -> bool {
 
 /// Rebuild every instance of `comps` (and of the components that hold those instances, and so on
 /// outwards), each outermost instance once, inner components first.
-pub(super) fn rebuild_instances(doc: &mut Document, comps: &BTreeSet<NodeId>, before: Option<&Document>) {
+pub(super) fn rebuild_instances(doc: &mut Document, comps: &BTreeSet<NodeId>, change: SyncChange<'_>) {
     if comps.is_empty() {
         return;
     }
@@ -650,7 +656,7 @@ pub(super) fn rebuild_instances(doc: &mut Document, comps: &BTreeSet<NodeId>, be
     order.sort();
     for (_, r) in order {
         if doc.contains(r) {
-            sync_instance_from(doc, r, before);
+            sync_instance_from(doc, r, change);
         }
     }
 }

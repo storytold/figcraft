@@ -27,6 +27,10 @@ fn test_panic() {}
 /// Keep derived state consistent after edits: text boxes resize to their content, groups wrap
 /// their children, instances follow their main components, auto layout re-flows.
 pub fn normalize(doc: &mut Document, before: &Document) {
+    normalize_text_edit(doc, before, None);
+}
+
+pub(crate) fn normalize_text_edit(doc: &mut Document, before: &Document, edits: Option<&components::TextReplacements>) {
     test_panic();
     // Only what was touched since the last normalisation (edited, added or removed).
     let mut touched: BTreeSet<NodeId> = doc.take_dirty();
@@ -94,7 +98,7 @@ pub fn normalize(doc: &mut Document, before: &Document) {
     touched.extend(doc.take_dirty());
     // 2. Instances follow edited main components (and record overrides inside instances).
     let changed = live(doc, &touched);
-    components::sync_after_edit(doc, before, &changed, &touched);
+    components::sync_after_text_edit(doc, before, &changed, &touched, edits);
     // Rebuilt copies took their mains' values: their bindings resolve in their own modes.
     let synced = doc.take_dirty();
     if !synced.is_empty() {

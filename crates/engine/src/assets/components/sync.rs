@@ -1,8 +1,8 @@
 use super::cycles::expansion_layers;
 use super::diff::diff_groups;
 use super::instances::{
-    Carry, REGION_FILL, apply_prop, carry_overrides, carry_prop_bindings, copy_group, field_group, follow_variant_resizing, path_map, region_match,
-    take_region_fill,
+    Carry, REGION_FILL, SyncChange, apply_prop, carry_overrides, carry_prop_bindings, carry_text_values, copy_group, field_group,
+    follow_variant_resizing, path_map, region_match, take_region_fill,
 };
 use super::{
     Affine, BTreeMap, BTreeSet, DocError, Document, MAX_DEPTH, Node, NodeGuid, NodeId, NodeKind, SLOT, Sizing, Value, default_instance_name,
@@ -16,7 +16,7 @@ pub(super) fn sync_instance_depth(
     inst: NodeId,
     depth: usize,
     spare: BTreeMap<NodeId, std::sync::Arc<Node>>,
-    before: Option<&Document>,
+    change: SyncChange<'_>,
 ) {
     if depth > MAX_DEPTH {
         return;
@@ -33,7 +33,7 @@ pub(super) fn sync_instance_depth(
     if (root.plugin_data.contains_key("fig.file")
         || root.plugin_data.contains_key("fig.main")
         || root.plugin_data.contains_key(figcraft_doc::FIGMA_MAIN_KEY))
-        && before.and_then(|d| d.node(inst)).is_some_and(|n| matches!(n.kind, NodeKind::Instance { component: old,.. } if old != component))
+        && change.before.and_then(|d| d.node(inst)).is_some_and(|n| matches!(n.kind, NodeKind::Instance { component: old,.. } if old != component))
     {
         // Swaps and variant changes replace the target identity. fig.file scopes this layer's
         // own guid, including a nested instance authored inside another main, so keep it intact.
@@ -59,7 +59,7 @@ pub(super) fn sync_instance_depth(
         let nid = doc.alloc_id();
         map.insert(s, nid);
     }
-    let Copies { nodes: new_nodes, nested, mut remeasure } = copy_layers(doc, inst, component, &src, &map, &old, &edited, eff_props, before);
+    let Copies { nodes: new_nodes, nested, mut remeasure } = copy_layers(doc, inst, component, &src, &map, &old, &edited, eff_props, change);
     for n in new_nodes {
         let (id, parent) = (n.id, n.parent);
         if insert_linked(doc, n).is_err()
@@ -68,7 +68,7 @@ pub(super) fn sync_instance_depth(
             p.children.retain(|c| *c != id);
         }
     }
-    let fresh = fresh_root(doc, &mut root, &comp, inst, component, &map, before);
+    let fresh = fresh_root(doc, &mut root, &comp, inst, component, &map, change.before);
     if let Some(r) = doc.node_mut(inst) {
         *r = fresh;
     }
@@ -80,7 +80,7 @@ pub(super) fn sync_instance_depth(
     }
     follow_geometry_overrides(doc, &src, &map, &old, &mut remeasure);
     remeasure_text(doc, remeasure);
-    rebuild_nested(doc, nested, &old, &used, depth, before);
+    rebuild_nested(doc, nested, &old, &used, depth, change);
 }
 
 /// Which instance layer each main layer a rebuild copies becomes.
@@ -219,7 +219,7 @@ fn copy_layers(
     old: &BTreeMap<NodeId, std::sync::Arc<Node>>,
     edited: &BTreeSet<NodeId>,
     props: BTreeMap<String, Value>,
-    before: Option<&Document>,
+    change: SyncChange<'_>,
 ) -> Copies {
     let mut enclosing: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::from([(inst, vec![inst])]);
     let mut inst_props: BTreeMap<NodeId, (NodeId, BTreeMap<String, Value>)> = BTreeMap::from([(inst, (component, props))]);
@@ -245,7 +245,7 @@ fn copy_layers(
         n.annotations = prev.map(|o| o.annotations.clone()).unwrap_or_default();
         n.measurements = prev.map(|o| o.measurements.clone()).unwrap_or_default();
         if let Some(o) = prev {
-            carry_overrides(o, &mut n, Carry::Values, before);
+            carry_overrides(o, &mut n, Carry::Values, change.before);
             keep_laid_out(doc, orig, o, &mut n);
         }
         if !edited.contains(&nid) {
@@ -256,6 +256,9 @@ fn copy_layers(
         // content has fewer source hops than enclosing instances.
         let enc = enclosing.get(&parent).cloned().unwrap_or_default();
         apply_enclosing_props(doc, &mut n, orig, &enc, &inst_props);
+        if let Some(o) = prev {
+            carry_text_values(o, &mut n, change);
+        }
         if let NodeKind::Instance { component: c, props } = &n.kind {
             inst_props.insert(nid, (*c, props.clone()));
             let mut e = enc;
@@ -323,7 +326,7 @@ fn rebuild_nested(
     old: &BTreeMap<NodeId, std::sync::Arc<Node>>,
     used: &BTreeSet<NodeId>,
     depth: usize,
-    before: Option<&Document>,
+    change: SyncChange<'_>,
 ) {
     let unused: BTreeMap<NodeId, std::sync::Arc<Node>> =
         old.iter().filter(|(i, _)| !used.contains(*i) && !doc.contains(**i)).map(|(i, x)| (*i, x.clone())).collect();
@@ -344,7 +347,7 @@ fn rebuild_nested(
             .map(|(i, x)| (*i, x.clone()))
             .collect();
         take_placing_overrides(doc, n, old, &mut below);
-        sync_instance_depth(doc, n, depth + 1, below, before);
+        sync_instance_depth(doc, n, depth + 1, below, change);
     }
 }
 

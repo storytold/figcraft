@@ -257,9 +257,9 @@ fn range(te: &TextEdit) -> (usize, usize) {
 /// Apply an unconditional text-model mutation through `edit_if`, whose success clears the
 /// composition, clamps caret and anchor to the character count, marks a `characters` override
 /// when the node is source-backed, normalizes the document and bumps the revision.
-fn edit(s: &mut Session, f: impl FnOnce(&mut TextData, &mut TextEdit)) -> Result<()> {
-    edit_if(s, |t, te| {
-        f(t, te);
+fn edit(s: &mut Session, f: impl FnOnce(&mut TextData, &mut TextEdit, &mut crate::components::TextReplacements)) -> Result<()> {
+    edit_if(s, |t, te, replacements| {
+        f(t, te, replacements);
         true
     })
     .map(|_| ())
@@ -271,7 +271,7 @@ fn edit(s: &mut Session, f: impl FnOnce(&mut TextData, &mut TextEdit)) -> Result
 /// text is handed over directly). A no-op leaves the composition (`preedit`), the revision and the
 /// document untouched, so an IME deletion that finds nothing to delete does not cancel an
 /// in-progress composition.
-fn edit_if(s: &mut Session, f: impl FnOnce(&mut TextData, &mut TextEdit) -> bool) -> Result<bool> {
+fn edit_if(s: &mut Session, f: impl FnOnce(&mut TextData, &mut TextEdit, &mut crate::components::TextReplacements) -> bool) -> Result<bool> {
     let ds = s.ds_mut()?;
     let Some(mut te) = ds.text_edit.clone() else { return Err(EngineError::Other("not editing text".into())) };
     let before = ds.doc.clone();
@@ -279,7 +279,8 @@ fn edit_if(s: &mut Session, f: impl FnOnce(&mut TextData, &mut TextEdit) -> bool
     let n = doc.get_mut(te.id)?;
     let NodeKind::Text(t) = &mut n.kind else { return Err(EngineError::Other("not a text layer".into())) };
     let derived_before = crate::cmd::props::text_layer_name(&t.characters);
-    if !f(t, &mut te) {
+    let mut replacements = crate::components::TextReplacements::new(te.id);
+    if !f(t, &mut te, &mut replacements) {
         return Ok(false);
     }
     // Any edit ends a composition (a commit replaces it with the final text).
@@ -296,7 +297,7 @@ fn edit_if(s: &mut Session, f: impl FnOnce(&mut TextData, &mut TextEdit) -> bool
     if n.source.is_some() {
         n.overrides.insert("characters".into());
     }
-    crate::normalize(doc, &before);
+    crate::derived::normalize_text_edit(doc, &before, Some(&replacements));
     ds.text_edit = Some(te);
     ds.revision += 1;
     Ok(true)
@@ -397,7 +398,7 @@ fn insert_model(s: &mut Session, text: &str, ime_commit: bool) -> Result<ImeInse
     // Code (and a field with settings) is typed as it is: no list from "- " (and no smart
     // punctuation or link to come).
     let code = field || in_code(s);
-    edit(s, |t, te| {
+    edit(s, |t, te, replacements| {
         let (a, b) = range(te);
         // "- ", "* ", "<number>. " or "1) " typed at the start of a plain paragraph starts a list
         // (the creation characters of Create bulleted and numbered lists). As measured in Figma
@@ -423,7 +424,7 @@ fn insert_model(s: &mut Session, text: &str, ime_commit: bool) -> Result<ImeInse
                 },
             };
             if list != ListStyle::None {
-                t.replace_range(start, a, "");
+                replacements.replace(t, start, a, "");
                 t.set_para_lists(start, start, |pl| {
                     pl.list = list;
                     pl.start_offset = first - 1;
@@ -433,7 +434,7 @@ fn insert_model(s: &mut Session, text: &str, ime_commit: bool) -> Result<ImeInse
                 return;
             }
         }
-        t.replace_range(a, b, &text);
+        replacements.replace(t, a, b, &text);
         // As measured in Figma (2026-11-11): an item made by Enter has no start of its own, so
         // unlisting the item before it makes it restart at 1 rather than at the copied start.
         // Every paragraph after the first that the insertion made loses the start it was copied.
@@ -450,7 +451,7 @@ fn insert_model(s: &mut Session, text: &str, ime_commit: bool) -> Result<ImeInse
 /// Type an @mention of `name` in place of the selection, or of the `@query` typed just before the
 /// caret: `@name` as one mention run styled by `look`, then a space (the caret goes after it).
 pub fn insert_mention(s: &mut Session, name: &str, look: impl Fn(&mut figcraft_doc::TextStyle)) -> Result<()> {
-    edit(s, |t, te| {
+    edit(s, |t, te, replacements| {
         let (mut a, b) = range(te);
         if a == b
             && let Some((at, _)) = t.mention_trigger(a)
@@ -459,10 +460,10 @@ pub fn insert_mention(s: &mut Session, name: &str, look: impl Fn(&mut figcraft_d
         }
         let typed = format!("@{name}");
         let end = a + typed.chars().count();
-        t.replace_range(a, b, &typed);
+        replacements.replace(t, a, b, &typed);
         t.mark_mention(a, end, name, &look);
         if t.characters.chars().nth(end) != Some(' ') {
-            t.replace_range(end, end, " ");
+            replacements.replace(t, end, end, " ");
         }
         te.caret = end + 1;
         te.anchor = te.caret;
@@ -503,7 +504,7 @@ fn list_key(s: &mut Session, key: &str, shift: bool) -> Result<bool> {
         "Enter" if item && at_start && chars.get(a).is_none_or(|c| *c == '\n') => ListMove::Out,
         _ => return Ok(false),
     };
-    edit(s, |t, _| {
+    edit(s, |t, _, _| {
         if mv == ListMove::Unlist {
             t.unlist_keeping_levels(a, b);
         } else {
@@ -725,7 +726,7 @@ pub fn key(s: &mut Session, key: &str, shift: bool, word: bool, line: bool) -> R
         "Tab" if !word && !line && tabs_between_texts(s.doc()?, te.id) => return tab_to_next_text(s, te.id, shift),
         "Tab" => return insert(s, "\t"),
         "Backspace" | "Delete" => {
-            return edit(s, |t, te| {
+            return edit(s, |t, te, replacements| {
                 let (a, b) = range(te);
                 let (a, b) = if a != b {
                     (a, b)
@@ -748,7 +749,7 @@ pub fn key(s: &mut Session, key: &str, shift: bool, word: bool, line: bool) -> R
                     };
                     (a, to)
                 };
-                t.replace_range(a, b, "");
+                replacements.replace(t, a, b, "");
                 te.caret = a;
                 te.anchor = a;
             });
@@ -845,7 +846,7 @@ pub fn delete_surrounding_bytes(s: &mut Session, before_bytes: usize, after_byte
     if before == 0 && after == 0 {
         return Ok(false);
     }
-    edit_if(s, |t, te| {
+    edit_if(s, |t, te, replacements| {
         let (a, b) = range(te);
         let (before, after) = surrounding_chars(&t.characters, a, b, before_bytes, after_bytes);
         if before == 0 && after == 0 {
@@ -853,10 +854,10 @@ pub fn delete_surrounding_bytes(s: &mut Session, before_bytes: usize, after_byte
         }
         // Delete after the selection first so the before range's indices stay valid.
         if after > 0 {
-            t.replace_range(b, b + after, "");
+            replacements.replace(t, b, b + after, "");
         }
         if before > 0 {
-            t.replace_range(a - before, a, "");
+            replacements.replace(t, a - before, a, "");
         }
         // Keep the selection: both ends move left by the deleted prefix, reversed or not.
         te.caret = te.caret.saturating_sub(before);
@@ -877,7 +878,7 @@ pub fn delete_surrounding_chars(s: &mut Session, before_chars: usize, after_char
     if before == 0 && after == 0 {
         return Ok(false);
     }
-    edit_if(s, |t, te| {
+    edit_if(s, |t, te, replacements| {
         let (a, b) = range(te);
         let (_, b_byte) = char_byte_offsets(&t.characters, a, b);
         let before = before_chars.min(a);
@@ -886,10 +887,10 @@ pub fn delete_surrounding_chars(s: &mut Session, before_chars: usize, after_char
             return false;
         }
         if after > 0 {
-            t.replace_range(b, b + after, "");
+            replacements.replace(t, b, b + after, "");
         }
         if before > 0 {
-            t.replace_range(a - before, a, "");
+            replacements.replace(t, a - before, a, "");
         }
         te.caret = te.caret.saturating_sub(before);
         te.anchor = te.anchor.saturating_sub(before);
@@ -996,9 +997,9 @@ pub fn preedit(s: &mut Session, text: &str, cursor: Option<usize>) -> Result<()>
         return Ok(()); // IMEs send empty compositions when idle
     }
     if !text.is_empty() && te.preedit.is_none() && te.caret != te.anchor {
-        edit(s, |t, te| {
+        edit(s, |t, te, replacements| {
             let (a, b) = range(te);
-            t.replace_range(a, b, "");
+            replacements.replace(t, a, b, "");
             te.caret = a;
             te.anchor = a;
         })?;
@@ -1209,9 +1210,9 @@ pub fn insert_rich(s: &mut Session, rich: &RichText) -> Result<()> {
         })
         .collect();
     let spans = whole_mentions(&rich.text, spans);
-    edit(s, |t, te| {
+    edit(s, |t, te, replacements| {
         let (a, b) = range(te);
-        t.replace_range(a, b, &rich.text);
+        replacements.replace(t, a, b, &rich.text);
         // Mentions go on as runs of their own, after the rest (which may take the whole text as its
         // base style), each with a key no mention of this text has.
         let first = t.next_mention_key();

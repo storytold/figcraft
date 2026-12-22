@@ -156,12 +156,10 @@ pub(super) enum Carry {
 
 /// Copy the overridden property groups of `from` onto `to`.
 pub(super) fn carry_overrides(from: &Node, to: &mut Node, what: Carry, before: Option<&Document>) {
-    let remapped = (what != Carry::Geometry).then(|| remap_text_values(from, to)).flatten();
-    let from = remapped.as_ref().unwrap_or(from);
     if what != Carry::Geometry {
-        to.overrides = from.overrides.iter().filter(|g| !g.starts_with(REGION_FILL)).cloned().collect();
+        to.overrides = from.overrides.iter().filter(|g| !g.starts_with(REGION_FILL) && !is_text_value(g)).cloned().collect();
     }
-    for g in &from.overrides {
+    for g in from.overrides.iter().filter(|g| !is_text_value(g)) {
         let geo = matches!(g.as_str(), "size" | "position");
         match what {
             Carry::Values if geo => continue,
@@ -458,8 +456,68 @@ pub(super) fn is_text_value(g: &str) -> bool {
     g == TEXT_VALUES || g.starts_with("textValues/")
 }
 
+/// Character replacements in one editor operation, in the order applied.
+pub(crate) struct TextReplacements {
+    pub(super) layer: NodeId,
+    spans: Vec<(usize, usize, String)>,
+}
+
+impl TextReplacements {
+    pub(crate) fn new(layer: NodeId) -> Self {
+        Self { layer, spans: Vec::new() }
+    }
+
+    pub(crate) fn replace(&mut self, t: &mut figcraft_doc::TextData, start: usize, end: usize, text: &str) {
+        self.spans.push((start, end, text.to_owned()));
+        t.replace_range(start, end, text);
+    }
+}
+
+/// The snapshot and, for editor changes, the exact replacements behind a sync.
+#[derive(Clone, Copy, Default)]
+pub(super) struct SyncChange<'a> {
+    pub before: Option<&'a Document>,
+    pub edits: Option<(&'a TextReplacements, &'a str)>,
+}
+
+impl SyncChange<'_> {
+    fn replacements(&self, from: &Node, characters: &str) -> Option<&[(usize, usize, String)]> {
+        let (edits, result) = self.edits?;
+        if characters != result {
+            return None;
+        }
+        let before = self.before?;
+        let old = &from.kind.text()?.characters;
+        let mut source = from.source;
+        for _ in 0..=super::MAX_DEPTH {
+            let n = before.node(source?)?;
+            if &n.kind.text()?.characters != old {
+                break;
+            }
+            if n.id == edits.layer {
+                return Some(&edits.spans);
+            }
+            if n.overrides.contains("characters") {
+                break;
+            }
+            source = n.source;
+        }
+        None
+    }
+}
+
 /// Move detached fields and their values with the inherited characters before replaying them.
-pub(super) fn remap_text_values(from: &Node, to: &Node) -> Option<Node> {
+pub(super) fn carry_text_values(from: &Node, to: &mut Node, change: SyncChange<'_>) {
+    let moved = remap_text_values(from, to, change);
+    let source = moved.as_ref().unwrap_or(from);
+    to.overrides.retain(|g| !is_text_value(g));
+    for g in source.overrides.iter().filter(|g| is_text_value(g)) {
+        copy_group(source, to, g);
+        to.overrides.insert(g.clone());
+    }
+}
+
+fn remap_text_values(from: &Node, to: &Node, change: SyncChange<'_>) -> Option<Node> {
     let old = from.kind.text()?;
     let new = to.kind.text()?;
     if old.characters == new.characters || from.overrides.contains("characters") {
@@ -479,11 +537,21 @@ pub(super) fn remap_text_values(from: &Node, to: &Node) -> Option<Node> {
         return None;
     }
     let mut moved = from.clone();
-    super::multi_edit::splice(moved.kind.text_mut()?, &new.characters, |start, end, inserted| {
+    let t = moved.kind.text_mut()?;
+    let mut shift = |start, end, inserted| {
         for (_, range, _) in &mut ranges {
             figcraft_doc::shift_text_range(range, start, end, inserted, false);
         }
-    });
+    };
+    if let Some(spans) = change.replacements(from, &new.characters) {
+        for (start, end, text) in spans {
+            t.replace_range(*start, *end, text);
+            shift(*start, *end, text.chars().count());
+        }
+    } else {
+        // A property, swap or non-editor command can supply different text.
+        super::multi_edit::splice(t, &new.characters, shift);
+    }
     for (key, _, _) in &ranges {
         moved.overrides.remove(*key);
     }
@@ -585,12 +653,12 @@ pub(super) fn apply_prop(doc: &Document, n: &mut Node, field: &str, val: &Value)
 /// Rebuild instance `inst` from its main component, keeping ids, overrides and the content of its
 /// slots. An instance whose main component was deleted keeps its layers as they are.
 pub fn sync_instance(doc: &mut Document, inst: NodeId) {
-    sync_instance_from(doc, inst, None);
+    sync_instance_from(doc, inst, SyncChange::default());
 }
 
 /// [`sync_instance`], with `before` the document before this edit so a nested instance that still
 /// has its main's previous size follows the main instead of keeping that size.
-pub(super) fn sync_instance_from(doc: &mut Document, inst: NodeId, before: Option<&Document>) {
+pub(super) fn sync_instance_from(doc: &mut Document, inst: NodeId, change: SyncChange<'_>) {
     // Layers the rebuild leaves as they were keep their shared snapshot (and aren't edits).
     let old: Vec<(std::sync::Arc<Node>, bool)> =
         doc.subtree(inst).into_iter().filter_map(|i| doc.node_arc(i).map(|a| (a.clone(), doc.dirty().contains(&i)))).collect();
@@ -604,7 +672,7 @@ pub(super) fn sync_instance_from(doc: &mut Document, inst: NodeId, before: Optio
         Some(NodeKind::Instance { component, .. }) => Some(*component),
         _ => None,
     };
-    let was = before.filter(|b| b.contains(inst));
+    let was = change.before.filter(|b| b.contains(inst));
     let stored = doc.node(inst).map_or(1.0, |n| n.scale_factor);
     let factor = {
         let shown = was.unwrap_or(doc);
@@ -624,7 +692,7 @@ pub(super) fn sync_instance_from(doc: &mut Document, inst: NodeId, before: Optio
         }
     }
     let kept = slot_content(doc, inst);
-    sync_instance_depth(doc, inst, 0, BTreeMap::new(), before);
+    sync_instance_depth(doc, inst, 0, BTreeMap::new(), change);
     // Rebuilt layers inherited cached values from the main. Resolve text bindings and surviving bound styles
     // in their new context before comparing the rebuilt layers to the instance snapshot.
     if !doc.variables.variables.is_empty() || doc.styles.iter().any(|s| !s.bound.is_empty()) {
