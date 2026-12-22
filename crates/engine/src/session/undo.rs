@@ -402,7 +402,13 @@ impl Session {
         let caught_before = self.caught_warnings.len();
         let outcome = self.grouped(label, |s| {
             for step in steps {
-                s.batch_step(&mut scope, &step.command, &step.params)?;
+                let ran = s.batch_step(&mut scope, &step.command, &step.params);
+                // A failed nested batch's are further along; otherwise as the step left them.
+                if ran.is_err() && s.aborted_docs.is_empty() {
+                    let docs = s.docs.iter().chain(s.closed_in_group.iter().rev());
+                    s.aborted_docs = docs.map(|d| (d.path.clone(), d.doc.clone())).collect();
+                }
+                ran?;
             }
             Ok(scope.reported())
         });
@@ -497,6 +503,7 @@ impl Session {
     fn execute_batch_step(&mut self, scope: &BatchScope, cmd: &str, params: &Value) -> Result<Value> {
         // Only this step's batch may fill it, also when its params are refused before it runs.
         self.aborted_warnings.clear();
+        self.aborted_docs.clear();
         let p = if cmd == "command.batch" { params.clone() } else { scope.resolve(params)? };
         // Say which step failed; a nested batch names its own steps.
         self.execute(cmd, &p).map_err(|e| if cmd == "command.batch" { e } else { e.at_step(scope.next_step()) })

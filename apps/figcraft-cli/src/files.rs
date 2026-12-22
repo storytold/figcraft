@@ -631,8 +631,13 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
             Ok(())
         });
         // Before the group ends, while the tabs the script closed can still be read; also when a
-        // step failed, as the warnings reported then are those of the steps before it.
-        missing = missing_fonts_in(s);
+        // step failed, as the warnings reported then are those of the steps before it; a failed batch
+        // has rolled its own back already, so as it left them before that.
+        missing = if ran.is_err() && steps.get(failed_at).is_some_and(|step| step.command == "command.batch") {
+            missing_fonts_in(s.aborted_docs.iter().map(|(path, doc)| (path.as_deref(), &**doc)))
+        } else {
+            missing_fonts_in(s.docs.iter().chain(s.closed_in_group().iter().rev()).map(|d| (d.path.as_deref(), &*d.doc)))
+        };
         ran
     });
     if let Err(e) = outcome {
@@ -707,19 +712,19 @@ fn report_warnings(warnings: &[(&str, usize, usize)], missing: &[figcraft_engine
 /// family once (in any capitalization, as a document counts them): a script may have set text in
 /// one document and gone on in another, or saved and closed it. A file reopened counts once, as
 /// it was last.
-fn missing_fonts_in(s: &Session) -> Vec<figcraft_engine::fonts::Missing> {
+fn missing_fonts_in<'a>(docs: impl Iterator<Item = (Option<&'a str>, &'a figcraft_engine::doc::Document)>) -> Vec<figcraft_engine::fonts::Missing> {
     let mut all: Vec<figcraft_engine::fonts::Missing> = Vec::new();
     let mut files: Vec<&str> = Vec::new();
     // By file, not spelling: a file saved by one path and reopened by another is still one.
-    let docs = s.docs.iter().chain(s.closed_in_group().iter().rev()).filter(|d| {
-        let Some(p) = d.path.as_deref() else { return true };
+    let docs = docs.filter(|(path, _)| {
+        let Some(p) = *path else { return true };
         let first = !files.iter().any(|f| figcraft_engine::file_access::same_file(f, p));
         if first {
             files.push(p);
         }
         first
     });
-    for m in docs.flat_map(|d| figcraft_engine::fonts::missing(&d.doc)) {
+    for m in docs.flat_map(|(_, doc)| figcraft_engine::fonts::missing(doc)) {
         match all.iter_mut().find(|k| k.family.to_lowercase() == m.family.to_lowercase()) {
             Some(k) => {
                 k.layers += m.layers;
@@ -1387,7 +1392,8 @@ mod tests {
     }
 
     /// A script that saves and closes the document it set a missing family in still ends with the
-    /// family's 40 layers and fallback, in either output, also when a later step fails; reopening
+    /// family's 40 layers and fallback, in either output, also when a later step fails, or a batch
+    /// (or a batch in a batch) that did all that fails; reopening
     /// the file, by its path or another spelling of it, doesn't count them twice.
     #[test]
     fn a_missing_font_in_a_closed_document_keeps_its_layers() {
@@ -1399,11 +1405,19 @@ mod tests {
         let close = r#"{"command": "file.close"}"#.to_string();
         lines.push(close.clone());
         let then = |more: &[String]| [lines.as_slice(), more].concat();
+        let fail = r#"{"command": "no.such.command"}"#.to_string();
+        // The batch has rolled itself back before the script does.
+        let batch = |steps: &[String]| format!(r#"{{"command": "command.batch", "params": {{"commands": [{}]}}}}"#, steps.join(", "));
+        let in_batch = batch(&then(std::slice::from_ref(&fail)));
+        let in_nested = batch(&[r#"{"command": "select.none"}"#.to_string(), in_batch.clone()]);
         let mut runs: Vec<_> = run_both("run-missing-font-closed", &lines, None).into_iter().map(|r| (r, 0)).collect();
+        for (name, line) in [("run-missing-font-closed-batch", in_batch), ("run-missing-font-closed-nested", in_nested)] {
+            runs.extend(run_both(name, &[line], None).into_iter().map(|r| (r, 1)));
+        }
         for (name, more, code) in [
             ("run-missing-font-reopened", vec![r#"{"command": "file.reopenClosed"}"#.to_string(), close.clone()], 0),
             ("run-missing-font-respelled", vec![json!({"command": "file.open", "params": {"path": other_spelling}}).to_string()], 0),
-            ("run-missing-font-closed-failed", vec![r#"{"command": "no.such.command"}"#.to_string()], 1),
+            ("run-missing-font-closed-failed", vec![fail.clone()], 1),
         ] {
             runs.extend(run_both(name, &then(&more), None).into_iter().map(|r| (r, code)));
         }

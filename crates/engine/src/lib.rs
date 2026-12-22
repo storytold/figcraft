@@ -233,6 +233,11 @@ pub struct Session {
     /// them after the rollback; the results themselves are not kept. Cleared as each batch step
     /// starts; `onError: "continue"` moves a failed child batch's to [`Session::caught_warnings`].
     pub aborted_warnings: Vec<String>,
+    /// The documents (each with its file) as the last `command.batch` that aborted left them when its
+    /// step failed, before the rollback: the open tabs, then those closed in the group, the last
+    /// closed first; a failed nested batch's, which are further along. A caller can still read what
+    /// a step saved to a file. Cleared as each batch step starts.
+    pub aborted_docs: Vec<(Option<String>, Arc<Document>)>,
     /// The warnings of the steps a batch ran before it failed inside an `onError: "continue"` batch,
     /// which that batch's outcome for it leaves out: one entry per failed batch, in the order they
     /// failed ([`warnings_in`] reads them along with the results). A caller that groups its own
