@@ -1627,8 +1627,9 @@ fn labels_where_a_mask_paints_nothing_do_not_overlap() {
     }
 }
 
-/// The layers inside an instance count against the node limit: past it the audit says it is
-/// incomplete, and a run without the placement rules does not walk them at all.
+/// The text placement walk inside an instance stops at the node limit and leaves the placement
+/// rules unchecked, without stopping the rest of the audit or a repair of other layers; a run
+/// without the placement rules does not walk it at all.
 #[test]
 fn an_instance_walk_keeps_to_the_node_limit() {
     let mut s = Session::new();
@@ -1639,10 +1640,77 @@ fn an_instance_walk_keeps_to_the_node_limit() {
     let main = id(&ex(&mut s, "component.create", json!({"ids": [card]})));
     let inst = id(&ex(&mut s, "instance.create", json!({"component": main, "x": 0, "y": 200})));
     let r = ex(&mut s, "design.audit", json!({"ids": [inst], "limit": 1_000, "rules": ["layout.text-overlap"]}));
-    assert_eq!(r["truncated"], true, "{r}");
-    assert!(r["nodes"].as_u64().is_some_and(|n| n <= 1_000), "{r}");
+    assert_eq!(r["truncated"], false, "{r}");
+    assert!(r["unchecked"].as_array().unwrap().iter().any(|u| u["rule"] == "layout.text-overlap" && u["reason"] == "measure-cap"), "{r}");
     let r = ex(&mut s, "design.audit", json!({"ids": [inst], "limit": 1_000, "rules": ["type.too-small"]}));
     assert_eq!((r["truncated"].clone(), r["nodes"].clone()), (json!(false), json!(1)), "{r}");
+
+    let p = json!({"type": "frame", "x": 400, "width": 100, "height": 100, "props": {"layout": "vertical", "gap": 13}});
+    let row = id(&ex(&mut s, "node.create", p));
+    let r = ex(&mut s, "design.fix", json!({"ids": [inst, row], "limit": 1_000, "rules": ["spacing.off-grid"]}));
+    assert_eq!((r["truncated"].clone(), r["changed"].clone()), (json!(false), json!(1)), "{r}");
+    assert_ne!(s.doc().unwrap().node(row).unwrap().layout.as_ref().unwrap().gap, 13.0, "the frame was repaired");
+}
+
+/// An alpha mask shows where it draws with some alpha: stacked labels under the clear half of a
+/// gradient do not collide, under its painted half they do.
+#[test]
+fn labels_under_the_clear_part_of_a_gradient_mask_do_not_overlap() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let page = id(&ex(&mut s, "node.create", json!({"type": "frame", "width": 300, "height": 300})));
+    let mask = id(&ex(&mut s, "node.create", json!({"type": "rectangle", "parent": page, "width": 300, "height": 300, "props": {"isMask": true}})));
+    let stops = json!([{"position": 0, "color": "#000000"}, {"position": 0.4, "color": "#000000"},
+                       {"position": 0.5, "color": "#00000000"}, {"position": 1, "color": "#00000000"}]);
+    ex(&mut s, "node.set", json!({"id": mask, "fills": [{"type": "gradient", "kind": "linear", "stops": stops, "from": [0, 0.5], "to": [1, 0.5]}]}));
+    let under = label_at(&mut s, page, 200.0, 140.0, "ab");
+    let over = label_at(&mut s, page, 202.0, 142.0, "ab");
+    assert!(overlaps(&mut s).is_empty(), "the clear half shows nothing");
+    for (t, x) in [(under, 10.0), (over, 12.0)] {
+        ex(&mut s, "node.set", json!({"id": t, "props": {"x": x}}));
+    }
+    assert_eq!(overlaps(&mut s), vec![over.0], "the painted half shows the labels");
+}
+
+/// A text mask with only a stroke shows its stroked letters: labels on them collide, beside them
+/// they do not show.
+#[test]
+fn labels_on_a_stroked_text_mask_overlap() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let page = id(&ex(&mut s, "node.create", json!({"type": "frame", "width": 600, "height": 400})));
+    let p = json!({"type": "text", "parent": page, "x": 0, "y": 0, "text": "I", "props": {"fontSize": 200, "isMask": true, "stroke": "#000000", "strokeWeight": 40}});
+    let mask = id(&ex(&mut s, "node.create", p));
+    ex(&mut s, "node.set", json!({"id": mask, "fills": []}));
+    let (w, h) = s.doc().unwrap().node(mask).map(|n| (n.width, n.height)).unwrap();
+    let under = label_at(&mut s, page, w + 100.0, h / 2.0, "ab");
+    let over = label_at(&mut s, page, w + 102.0, h / 2.0 + 2.0, "ab");
+    assert!(overlaps(&mut s).is_empty(), "beside the letters the mask shows nothing");
+    for (t, dx) in [(under, 0.0), (over, 2.0)] {
+        ex(&mut s, "node.set", json!({"id": t, "props": {"x": w / 2.0 - 7.0 + dx}}));
+    }
+    assert_eq!(overlaps(&mut s), vec![over.0], "the stroked letter shows the labels");
+}
+
+/// A brush strokes a style's glyphs as one path, its stamps running on from letter to letter: the
+/// reported overhang is where the renderer's stroke ends.
+#[test]
+fn a_brushed_text_stroke_is_measured_as_drawn() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let page = id(&ex(&mut s, "node.create", json!({"type": "frame", "width": 300, "height": 100})));
+    let t = label_at(&mut s, page, 0.0, 40.0, "Wavy brush");
+    let brush = json!({"preset": "dots", "scatter": 4, "seed": 7});
+    ex(&mut s, "node.set", json!({"id": t, "fills": [], "props": {"stroke": "#000000", "strokeWeight": 6, "strokeAlign": "center", "brush": brush}}));
+    let n = s.doc().unwrap().node(t).unwrap().clone();
+    let x = 300.0 - n.width + 4.0;
+    ex(&mut s, "node.set", json!({"id": t, "props": {"x": x}}));
+    let (areas, _) = figcraft_render::draw::text_stroke_areas(&n).unwrap();
+    let drawn = areas.iter().map(|a| figcraft_geom::Shape::bounding_box(&**a).x1).fold(f64::MIN, f64::max) + x - 300.0;
+    assert!(drawn > 0.5, "the stroke passes the right edge: {drawn}");
+    let r = ex(&mut s, "design.audit", json!({"scope": "page", "rules": ["layout.text-outside"]}));
+    let right = finding(&r, "layout.text-outside")["details"]["sides"]["right"].as_f64().unwrap();
+    assert!((right - drawn).abs() < 0.01, "reported {right}, drawn {drawn}");
 }
 
 /// A text's stroke is part of what it draws: an outside stroke that crosses the frame's edge or
