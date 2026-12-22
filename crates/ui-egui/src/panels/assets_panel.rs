@@ -1778,6 +1778,18 @@ fn usage_row(ui: &mut Ui, w: f32, name: &str, counts: &str) {
     ui.painter().text(pos2(x, r.min.y + 25.0), start_align(rtl), counts, regular(10.0), t.text_secondary);
 }
 
+/// Choose an enabled replacement for a listed or missing source.
+fn swap_menu(anchor: &egui::Response, doc: &Document, from: &str, swap: &mut Option<(String, String)>) {
+    crate::right::menu_popup(anchor).show(|ui| {
+        for other in doc.libraries.enabled.iter().filter(|o| o.id != from) {
+            if crate::right::menu_item(ui, &trf("Swap to {name}", &[("name", &other.name)]), "") {
+                *swap = Some((from.to_owned(), other.id.clone()));
+                ui.close();
+            }
+        }
+    });
+}
+
 /// Compare libraries: the components inserted from two of this file's team libraries week by week
 /// over the same period, to follow a move from one library to its replacement. Shown with two or
 /// more team libraries this file may contact; each Compare asks both servers (one request at a
@@ -2067,13 +2079,21 @@ fn enabled_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
                 ui.painter().rect_filled(sw, CornerRadius::same(5), t.hover);
             }
             icons::paint(ui.painter(), crate::widgets::icon_glyph_rect(sw), Icon::Swap, t.icon);
-            crate::right::menu_popup(&sr).show(|ui| {
-                for other in doc.libraries.enabled.iter().filter(|o| o.id != l.id) {
-                    if crate::right::menu_item(ui, &trf("Swap to {name}", &[("name", &other.name)]), "") {
-                        swap = Some((l.id.clone(), other.id.clone()));
-                        ui.close();
-                    }
-                }
+            swap_menu(&sr, doc, &l.id, &mut swap);
+        }
+    }
+    let mut missing = figcraft_engine::library_swap::missing_libraries(doc).peekable();
+    if missing.peek().is_some() {
+        title(ui, w, tr("Missing libraries"));
+    }
+    for (id, assets) in missing {
+        hint(ui, id);
+        let labels: Vec<_> = assets.iter().map(|a| trf("{kind} {name}", &[("kind", &tr(a.kind)), ("name", &a.name)])).collect();
+        hint(ui, &labels.join(", "));
+        if !doc.libraries.enabled.is_empty() {
+            ui.push_id(id, |ui| {
+                let anchor = start_row(ui, |ui| crate::widgets::button(ui, tr("Swap library"), false, true));
+                swap_menu(&anchor, doc, id, &mut swap);
             });
         }
     }
@@ -2837,6 +2857,50 @@ mod tests {
         assert!(label.galley.rows.len() > 1 && !label.galley.elided);
         let right = u.app.canvas.rect.left();
         assert!(label.pos.x >= right - crate::PANEL_DEFAULT && label.pos.x + label.galley.size().x <= right);
+    }
+
+    #[test]
+    fn missing_library_can_swap_to_the_only_enabled_library() {
+        use crate::export_preview_tests::{click, labelled};
+
+        let dir = std::env::temp_dir().join(format!("figcraft-assets-recovery-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::new();
+        for title in ["Original", "Replacement"] {
+            let path = dir.join(format!("{title}.figcraft"));
+            let mut kit = Session::new();
+            ok(&mut kit, "file.rename", json!({"name": title}));
+            component(&mut kit, "Button", "");
+            if title == "Original" {
+                component(&mut kit, "Card", "");
+            }
+            let id = ok(&mut kit, "library.publish", json!({}))["id"].clone();
+            ok(&mut kit, "file.saveAs", json!({"path": path}));
+            ok(&mut s, "library.add", json!({"path": path}));
+            if title == "Original" {
+                for name in ["Button", "Card"] {
+                    ok(&mut s, "library.place", json!({"library": id, "component": name}));
+                }
+                ok(&mut s, "library.remove", json!({"id": id}));
+                let design = dir.join("design.figcraft");
+                ok(&mut s, "file.saveAs", json!({"path": design}));
+                s = Session::empty();
+                ok(&mut s, "file.open", json!({"path": design}));
+            }
+        }
+        let before = s.doc().unwrap().libraries.clone();
+        let mut u = Ui::new(s);
+        u.app.ui.left_tab = crate::LeftTab::Assets;
+        u.app.ui.libraries = true;
+        let at = |u: &mut Ui, label: &str| labelled(u).into_iter().find(|(text, _)| text == label).unwrap_or_else(|| panic!("missing {label}")).1;
+        let button = at(&mut u, "Swap library");
+        click(&mut u, button);
+        let target = at(&mut u, "Swap to Replacement");
+        click(&mut u, target);
+        at(&mut u, "Component Card");
+        u.app.session.undo().unwrap();
+        assert_eq!(u.app.session.doc().unwrap().libraries, before);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

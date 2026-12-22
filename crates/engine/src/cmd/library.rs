@@ -18,6 +18,7 @@ use crate::library::{
 use crate::library_builtin::is_builtin_link;
 use crate::library_relink::{matches, relink, unlinked};
 use crate::library_server::{archive, is_mode_key, is_server_link, mode_key, read_archive, shown_path};
+use crate::library_swap::{missing_libraries, retained_origins};
 use crate::live::{NetReply, NetRequest, PublishOptions};
 use crate::params::{boolean, get, id_of, num, req_string, string};
 use crate::{EngineError, Result, Session, bad, spec};
@@ -48,7 +49,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.list",
             "List libraries",
-            "{assets? (also list each library's components, styles, variable collections and variables, and what this file can publish: a component cut from a library file and pasted here names that library and its component there in `movedFrom` {library, libraryName, component, name}),documents? (also each library's guideline documents, the Markdown document layers it was published with: [{name, markdown}]; from the version this file already has when its server can't be asked)}  → enabled libraries (version, updates, errors), then the built-in ones (`builtin`: shipped with FigCraft, usable in every file without adding them; the first use enables one), and this file's published library",
+            "{assets? (also list each library's components, styles, variable collections and variables, and what this file can publish: a component cut from a library file and pasted here names that library and its component there in `movedFrom` {library, libraryName, component, name}),documents? (also each library's guideline documents, the Markdown document layers it was published with: [{name, markdown}]; from the version this file already has when its server can't be asked)}  → enabled libraries (version, updates, errors), then the built-in ones (`builtin`: shipped with FigCraft, usable in every file without adding them; the first use enables one), `missing`: [{id, assets: [names of the copies this file keeps]}] for each removed library with retained copies, including unused copies pending cleanup (library.swap `from` takes its id), and this file's published library",
             false,
             list
         ),
@@ -76,7 +77,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.swap",
             "Swap library",
-            "{from (an enabled library: id, name or path), to (another enabled library)}  re-points every component instance, style and variable copied from `from` to the published one of the same name in `to` (instances keep their overrides) → {components, styles, variables, unmatched: [names still from `from`], dropped: [names of `from`'s copies nothing used (a component imported but not placed, a variable imported but not bound): removed, not moved], removed (nothing of `from` is used any more: it was removed)}",
+            "{from (an enabled library: id, name or path; or the id of a removed library with copies retained in this file, from library.list `missing`), to (another enabled library)}  re-points every component instance, style and variable copied from `from` to the published one of the same name in `to` (instances keep their overrides) → {components, styles, variables, unmatched: [names still from `from`], dropped: [names of `from`'s copies nothing used (a component imported but not placed, a variable imported but not bound): removed, not moved], removed (nothing of `from` is used any more: it was removed)}",
             true,
             swap_cmd
         ),
@@ -801,8 +802,13 @@ fn detach_reports(reply: Result<LibraryReply>) -> Result<Option<Vec<FileDetached
 
 fn swap_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "library.swap";
-    let from = req_string(cmd, p, "from")?;
-    let from = find_link(s.doc()?, &from).map(|l| l.id.clone()).ok_or_else(|| bad(cmd, format!("no enabled library `{from}`")))?;
+    let key = req_string(cmd, p, "from")?;
+    let doc = s.doc()?;
+    let from = if retained_origins(doc).any(|id| id == key) {
+        key
+    } else {
+        find_link(doc, &key).ok_or_else(|| bad(cmd, format!("no enabled or retained library `{key}` (library.list `missing`)")))?.id.clone()
+    };
     let to = req_string(cmd, p, "to")?;
     let (link, lib) = library(s, cmd, &json!({"library": to}))?;
     if link.id == from {
@@ -866,7 +872,9 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
         }
         v
     });
-    let mut res = json!({"libraries": out, "published": published});
+    let missing: Vec<Value> =
+        missing_libraries(doc).map(|(id, assets)| json!({"id": id, "assets": assets.iter().map(ToString::to_string).collect::<Vec<_>>()})).collect();
+    let mut res = json!({"libraries": out, "missing": missing, "published": published});
     if with_assets {
         let (def, all) = (default_selection(doc, doc.published.as_ref().map(|l| &l.manifest)), publishable(doc));
         let component = |c: &NodeId, name: &str| {

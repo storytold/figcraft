@@ -2187,7 +2187,11 @@ most when it can't be reached).
   that keeps no style and variable reports (`assetsKnown` false) their `layers` and `files` are
   `null`, unknown rather than zero. `library` is an
   enabled team library; omit it for the active document's own library on its server.
-- `library.swap {from, to}` (any two enabled libraries, files or team) re-points every instance,
+- `library.swap {from, to}` (any two enabled libraries, files or team; `from` may also be the id of
+  a removed library listed under `missing` in `library.list`). The Assets panel's Libraries view
+  groups retained copies by missing library ID and offers enabled replacements. The list includes
+  unused copies awaiting cleanup. When recovering a missing source, unmatched instances and their
+  mains keep their original style and variable links. The command re-points each matching instance,
   style and variable copied from `from` to the published asset of the same name in `to` (variants
   by name in their set, styles by name and type, variables by collection, name and type, modes by
   name), keeping overrides; one undo step → `{components, styles, variables, unmatched: [names
