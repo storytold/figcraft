@@ -78,4 +78,4 @@ are as the FreeBSD ports declare them.
 
 | Path | Author | Source | Licence | Notes |
 |---|---|---|---|---|
-| `crates/collab-net/src/portmap.rs`, `crates/collab-net/src/portmap/text.rs` | @Jeremy8776 | Adapted from `veil-portmap`, the author's own code in the Veil project, which maps UDP ports for calls; changed here to map one TCP port for a private session | MIT OR Apache-2.0, offered here by its author under FigCraft's licence | The author owns the original and contributed this adaptation; no third-party code |
+| `crates/collab-net/src/portmap.rs`, `crates/collab-net/src/portmap/search.rs`, `crates/collab-net/src/portmap/text.rs` | @Jeremy8776 | Adapted from `veil-portmap`, the author's own code in the Veil project, which maps UDP ports for calls; changed here to map one TCP port for a private session | MIT OR Apache-2.0, offered here by its author under FigCraft's licence | The author owns the original and contributed this adaptation; no third-party code |

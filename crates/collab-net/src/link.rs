@@ -56,6 +56,8 @@ pub struct NetLink {
     /// Wakes the UI: also once background library requests are done, so what waited for them
     /// (fetches a library notice asked for) goes at once, though the last request said nothing.
     wake: Waker,
+    /// What ended sessions left to do on a router was waited for ([`LiveLink::finish`]).
+    finished: bool,
 }
 
 /// Most connections one address may hold to a private session hosted for other machines, and how
@@ -81,7 +83,15 @@ impl NetLink {
     /// `wake` is called (from network threads) whenever something arrives for the UI.
     pub fn new(wake: Waker) -> Self {
         let libraries = Inbox::new(wake.clone());
-        Self { limits: NetLimits::default(), sessions: Sessions::new(wake.clone()), guest: |c| c, libraries, fetching: Arc::default(), wake }
+        Self {
+            limits: NetLimits::default(),
+            sessions: Sessions::new(wake.clone()),
+            guest: |c| c,
+            libraries,
+            fetching: Arc::default(),
+            wake,
+            finished: false,
+        }
     }
 
     /// With other transport limits.
@@ -106,6 +116,14 @@ impl NetLink {
     /// The running host of session `session`, if it is hosted here.
     pub fn host_handle(&self, session: SessionId) -> Option<&Host> {
         match self.sessions.get(session) {
+            Some(Active::Host(h)) => Some(h),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn host_handle_mut(&mut self, session: SessionId) -> Option<&mut Host> {
+        match self.sessions.get_mut(session) {
             Some(Active::Host(h)) => Some(h),
             _ => None,
         }
@@ -461,6 +479,16 @@ fn upload(o: PublishOptions, limits: &NetLimits) -> Result<Published, String> {
     let key = requests::server_key(o.key, query)
         .ok_or("the server address needs the server's key (ws://host:port/?key=…; `figcraft-server key` prints it)")?;
     requests::key_over_tls(&server, Some(&key))?;
+
+    fn finish(&mut self) {
+        for id in self.sessions.ids() {
+            self.leave(id);
+        }
+        // Once: a router that didn't answer in time isn't waited for again as this is dropped.
+        if !std::mem::replace(&mut self.finished, true) {
+            crate::portmap::finish();
+        }
+    }
     upload_file(&server, Some(&key), &o.name, &o.doc, limits, CONNECT).map(|(_, published, _)| published)
 }
 
@@ -506,8 +534,8 @@ fn plugins(server: &str, req: PluginReq, limits: &NetLimits) -> Result<PluginRep
 
 impl Drop for NetLink {
     fn drop(&mut self) {
-        for id in self.sessions.ids() {
-            self.leave(id);
-        }
+        self.finish();
     }
 }
+    /// The process may end next, so what is left to do on the router is waited for here too
+    /// (the headless server has no other end).

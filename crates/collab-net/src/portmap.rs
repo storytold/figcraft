@@ -1,6 +1,7 @@
 //! Opening one TCP port on the home router while a private session is shared with people on other
 //! networks: UPnP IGD, found by SSDP and asked with SOAP. [`Forward`] runs it on a thread of its
-//! own, keeps the mapping going, and removes it when it is dropped (Stop sharing).
+//! own, keeps the mapping going, and removes it when it is dropped (Stop sharing). Dropping one
+//! doesn't wait for the router; quitting does, for a limited time ([`finish`]).
 //!
 //! Adapted from `veil-portmap` (Veil, MIT OR Apache-2.0, same author), which maps UDP for calls.
 //!
@@ -9,13 +10,17 @@
 //!   by the person hosting (`collab.outside`), never by sharing alone.
 //! - An answer to the search is trusted only from a local address, and only if the description it
 //!   names is on that very address ([`text::RouterUrl`]): another device can't send us elsewhere.
-//!   One that lies about the outside address gains nothing: the invite pins our certificate, and
-//!   a guest sends no secret before it has seen that certificate.
+//!   Devices that disagree on the outside address are asked for nothing ([`search`]). One that
+//!   lies about it all the same reads nothing: the invite pins our certificate, and a guest sends
+//!   no secret before it has seen that certificate.
 //! - HTTP goes to that address only: no redirects, no proxy, at most [`MAX_BODY`] bytes, and
 //!   [`HTTP_TIMEOUT`] per request.
 //! - A router whose own outside address isn't public sits behind another one (often the
 //!   provider's): its mapping lets nobody in, so it is removed and reported.
 //! - Mappings last [`LIFETIME`] and are renewed, so a crash leaves one that ends by itself.
+//! - Quitting waits for every forward that was dropped, just now or before ([`finish`]): the
+//!   process must not end between the question whose the port is and its removal. The wait is
+//!   longer than the requests a forward can still make, and has an end.
 //! - One [`Forward`] at a time talks to the router about a port: the next one for that port,
 //!   from this session or a later one, starts only once the one before it has finished there
 //!   ([`queue`]), so a late removal never takes the new mapping away. One that is still not done
@@ -35,9 +40,10 @@
 //! listens behind it then. Remove it at the next start if that turns out to matter.
 
 mod queue;
+mod search;
 mod text;
 
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -49,17 +55,15 @@ use text::RouterUrl;
 const LIFETIME: Duration = Duration::from_secs(20 * 60);
 /// How long to wait after a renewal that failed, while the lease still runs.
 const RETRY: Duration = Duration::from_secs(60);
-/// How long Stop sharing waits for the mapping to be removed.
-const CLOSE_LIMIT: Duration = Duration::from_millis(800);
+/// The longest quitting waits for the router. A dropped forward has at most four requests left,
+/// each within [`HTTP_TIMEOUT`]: a renewal's two, whose the port is, and its removal. Only a
+/// router that has stopped answering takes that long.
+const EXIT_LIMIT: Duration = Duration::from_millis(4 * HTTP_TIMEOUT.as_millis() as u64 + 500);
 /// The longest a new [`Forward`] waits for those before it to finish with the router (each of their
 /// requests ends within [`HTTP_TIMEOUT`], so they do end). Past it the new one fails ([`turn`]).
 const SETTLE: Duration = Duration::from_secs(30);
-/// How long to listen for routers after asking.
-const SEARCH_TIME: Duration = Duration::from_millis(1500);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_BODY: u64 = 64 * 1024;
-const SSDP: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(239, 255, 255, 250), 1900);
-const SEARCH_TARGETS: [&str; 2] = ["urn:schemas-upnp-org:device:InternetGatewayDevice:1", "urn:schemas-upnp-org:device:InternetGatewayDevice:2"];
 
 /// UPnP error codes acted on.
 const CONFLICT: u16 = 718;
@@ -99,7 +103,7 @@ pub(crate) enum Report {
     Kept { router: Ipv4Addr, port: u16, why: String },
 }
 
-/// A port held open on the router until this is dropped or retired.
+/// A port held open on the router until this is dropped.
 pub(crate) struct Forward {
     /// Where people outside reach the port, once it is open.
     address: Arc<Mutex<Option<SocketAddrV4>>>,
@@ -119,13 +123,13 @@ impl Forward {
     /// finished there. `report` gets the outside address once it is open (again if it changes), or
     /// why it isn't.
     pub(crate) fn start(local: SocketAddrV4, report: impl Fn(Report) + Send + 'static) -> std::io::Result<Self> {
-        Self::with(local, Leaving::shared(), move || discover(*local.ip()), report)
+        Self::with(local, Leaving::shared(), move |over| search::discover(*local.ip(), over), report)
     }
 
     fn with(
         local: SocketAddrV4,
         leaving: Arc<Leaving>,
-        find: impl FnOnce() -> Result<Router, String> + Send + 'static,
+        find: impl FnOnce(&dyn Fn() -> bool) -> Result<Router, String> + Send + 'static,
         report: impl Fn(Report) + Send + 'static,
     ) -> std::io::Result<Self> {
         let address: Arc<Mutex<Option<SocketAddrV4>>> = Arc::default();
@@ -153,10 +157,13 @@ impl Forward {
     pub(crate) fn address(&self) -> Option<SocketAddrV4> {
         *self.address.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
 
-    /// Stop it without waiting: its thread removes the mapping by itself, and the next forward for
-    /// the same port waits for that ([`start`](Self::start)).
-    pub(crate) fn retire(mut self) {
+impl Drop for Forward {
+    /// Stops it without waiting: its thread removes the mapping by itself. The next forward for the
+    /// same port waits for that ([`start`](Self::start)), and so does quitting ([`finish`]). A
+    /// wait here would hold up the window for as long as a slow router takes.
+    fn drop(&mut self) {
         self.stop = None;
         if let Some(done) = self.done.take() {
             self.leaving.add(self.place, self.port, done);
@@ -164,27 +171,22 @@ impl Forward {
     }
 }
 
-impl Drop for Forward {
-    fn drop(&mut self) {
-        self.stop = None;
-        // Long enough for a router that answers; its thread goes on after that by itself, and the
-        // next forward for the port, in this session or another, waits for it.
-        if let Some(done) = self.done.take()
-            && done.recv_timeout(CLOSE_LIMIT) == Err(RecvTimeoutError::Timeout)
-        {
-            self.leaving.add(self.place, self.port, done);
-        }
+/// The app is quitting, and every forward was dropped: wait until they have finished with the
+/// router, so none leaves its port open because the process ended first. At most [`EXIT_LIMIT`].
+pub(crate) fn finish() {
+    if !Leaving::shared().settle(EXIT_LIMIT) {
+        log::warn!("private session: the router didn't answer before the app quit; a port may stay open until its lease ends");
     }
 }
 
 /// The thread of a [`Forward`]: open, renew until `stopped`, remove.
-fn hold(local: SocketAddrV4, find: impl FnOnce() -> Result<Router, String>, stopped: &Receiver<()>, report: impl Fn(Report)) {
+fn hold(local: SocketAddrV4, find: impl FnOnce(&dyn Fn() -> bool) -> Result<Router, String>, stopped: &Receiver<()>, report: impl Fn(Report)) {
     let over = || !matches!(stopped.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
     // Stopped while it waited its turn: nothing is searched for.
     if over() {
         return;
     }
-    let found = find();
+    let found = find(&over);
     // Stopped while searching: nothing is asked for.
     if over() {
         return;
@@ -396,58 +398,6 @@ fn public_ip(router: &Router) -> Result<Ipv4Addr, String> {
     }
 }
 
-/// Search the network `local` is on for a router that maps ports.
-fn discover(local: Ipv4Addr) -> Result<Router, String> {
-    if !is_local(local) {
-        return Err("this computer isn't behind a home router on that network".into());
-    }
-    let cant = |e: std::io::Error| format!("can't search the network: {e}");
-    let socket = UdpSocket::bind(SocketAddr::new(local.into(), 0)).map_err(cant)?;
-    for target in SEARCH_TARGETS {
-        let search = format!("M-SEARCH * HTTP/1.1\r\nHOST: {SSDP}\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: {target}\r\n\r\n");
-        socket.send_to(search.as_bytes(), SSDP).map_err(cant)?;
-    }
-    let deadline = Instant::now() + SEARCH_TIME;
-    let mut buf = [0u8; 2048];
-    let mut tried: Vec<RouterUrl> = Vec::new();
-    let mut last = "no router on this network opens ports for apps (UPnP may be off in its settings)".to_string();
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(last);
-        }
-        socket.set_read_timeout(Some(left)).map_err(cant)?;
-        let Ok((n, SocketAddr::V4(from))) = socket.recv_from(&mut buf) else { continue };
-        let Some(url) = buf.get(..n).and_then(|d| trusted_location(d, *from.ip())) else { continue };
-        // A device that answers over and over can't keep us here.
-        if tried.contains(&url) || tried.len() >= 4 {
-            continue;
-        }
-        tried.push(url.clone());
-        match describe(&url) {
-            Ok(router) => return Ok(router),
-            Err(e) => last = e,
-        }
-    }
-}
-
-/// The description URL in a search answer from `from`, if it may be trusted.
-fn trusted_location(data: &[u8], from: Ipv4Addr) -> Option<RouterUrl> {
-    let url = RouterUrl::parse(text::ssdp_location(std::str::from_utf8(data).ok()?)?)?;
-    (is_local(from) && url.host == from).then_some(url)
-}
-
-/// Read the device description at `url` and find its WAN connection service.
-fn describe(url: &RouterUrl) -> Result<Router, String> {
-    let mut response = agent().get(url.to_string()).call().map_err(|e| format!("can't read the router's description: {e}"))?;
-    if response.status().as_u16() != 200 {
-        return Err(format!("the router answered {}", response.status().as_u16()));
-    }
-    let (service, control) = text::wan_service(&read(&mut response)?).ok_or("the router offers no port mapping")?;
-    let control = url.join(&control).ok_or("the router's control address isn't on the router")?;
-    Ok(Router { control, service })
-}
-
 fn call(router: &Router, action: &str, args: &[(&str, &str)]) -> Result<String, Failed> {
     let sent = agent()
         .post(router.control.to_string())
@@ -497,5 +447,7 @@ fn spare_port() -> u16 {
     49152 + u16::from_be_bytes(b) % 16384
 }
 
+#[cfg(test)]
+mod link_tests;
 #[cfg(test)]
 mod tests;

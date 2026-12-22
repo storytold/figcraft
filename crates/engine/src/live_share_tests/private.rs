@@ -293,6 +293,29 @@ fn a_port_an_earlier_attempt_left_is_told_unless_the_next_one_took_it_over() {
     assert!(kept_said(&s));
 }
 
+/// The app quits while the router won't close a port, with nobody left to tell: the preferences
+/// keep it, and the next start says so, once.
+#[test]
+fn a_port_the_router_kept_as_the_app_quit_is_told_at_the_next_start() {
+    let (mut s, script) = session();
+    ex(&mut s, "collab.share", json!({"via": "private"}));
+    ex(&mut s, "collab.outside", json!({}));
+    script.lock().unwrap().at_the_end.push(Event::OutsideKept { attempt: 1, kept: kept(47900) });
+    let left = s.live.finish();
+    assert_eq!(left, [kept(47900)]);
+    assert_eq!(script.lock().unwrap().left.len(), 1, "the session was ended first");
+
+    let (mut next, _) = session();
+    let prefs = crate::Prefs { kept_ports: left, ..crate::Prefs::default() };
+    next.prefs = serde_json::from_value(json!(prefs)).unwrap();
+    next.live_kept_ports();
+    next.live_poll();
+    assert!(kept_said(&next, 47900) && next.prefs.kept_ports.is_empty(), "{:?}", next.message);
+    next.message = None;
+    next.live_poll();
+    assert_eq!(next.message, None);
+}
+
 /// Confined to automation roots, nothing that lets people into a private session that is already
 /// hosted works: no invite, no yes or no to whoever waits, and the home router isn't asked for
 /// anything, on or off. Servers the roots allow change nothing: they are leave to reach those

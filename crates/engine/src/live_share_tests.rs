@@ -37,6 +37,8 @@ struct Script {
     answered: Vec<(u64, u32, bool)>,
     /// What the session says of the next answers: why whoever was to be let in didn't get in.
     not_let_in: Option<String>,
+    /// What is told only once the link has finished with sessions that ended.
+    at_the_end: Vec<Event>,
     events: Vec<Event>,
     session: u64,
 }
@@ -148,6 +150,11 @@ impl LiveLink for Link {
         let mut s = self.0.lock().unwrap();
         let session = s.session;
         std::mem::take(&mut s.events).into_iter().map(|e| (session, e)).collect()
+    }
+    fn finish(&mut self) {
+        let mut s = self.0.lock().unwrap();
+        let told = std::mem::take(&mut s.at_the_end);
+        s.events.extend(told);
     }
 }
 

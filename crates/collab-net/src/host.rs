@@ -278,9 +278,7 @@ impl Host {
         // Closes one that is open, or on its way, without waiting for the router: the next one
         // for this port waits for it instead, in this session or a later one, so its late removal
         // can't take the new mapping away.
-        if let Some(before) = self.outside.take() {
-            before.retire();
-        }
+        self.outside = None;
         if !open {
             return Ok(self.attempt);
         }

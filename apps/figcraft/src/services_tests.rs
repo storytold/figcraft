@@ -84,8 +84,9 @@ fn preferences_are_readable_by_their_owner_only() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A live link that only records the sessions it was told to leave.
-struct Leaves(Arc<Mutex<Vec<u64>>>);
+/// A live link that only records the sessions it was told to leave. Asked to finish, it tells of a
+/// port the router kept.
+struct Leaves(Arc<Mutex<Vec<u64>>>, Vec<figcraft_engine::live::Kept>);
 
 impl figcraft_engine::live::LiveLink for Leaves {
     fn host(&mut self, _: u64, _: figcraft_engine::live::HostOptions) -> Result<figcraft_engine::live::SessionInfo, String> {
@@ -100,7 +101,10 @@ impl figcraft_engine::live::LiveLink for Leaves {
     fn presence(&mut self, _: u64, _: &figcraft_engine::live::Presence) {}
     fn send(&mut self, _: u64, _: figcraft_engine::figcraft_collab::message::ClientMsg) {}
     fn poll(&mut self) -> Vec<(u64, figcraft_engine::live::Event)> {
-        Vec::new()
+        self.1.drain(..).map(|kept| (0, figcraft_engine::live::Event::OutsideKept { attempt: 1, kept })).collect()
+    }
+    fn finish(&mut self) {
+        self.1.push(figcraft_engine::live::Kept { router: "192.168.1.1".into(), port: 47900, why: "refused".into() });
     }
 }
 
@@ -109,13 +113,15 @@ fn quitting_keeps_the_preferences_and_ends_the_live_sessions() {
     let dir = root("shutdown");
     let mut fig = start(&dir);
     let left = Arc::new(Mutex::new(Vec::new()));
-    fig.session.live.install(Box::new(Leaves(left.clone())));
+    fig.session.live.install(Box::new(Leaves(left.clone(), Vec::new())));
     let joined = fig.run("collab.join", json!({"link": "ws://127.0.0.1:9/?file=f1&token=EditSecretEditSecret00"})).unwrap();
     fig.session.prefs.user_name = "Ada".into();
     crate::services::shutdown(&mut fig, Some(&dir), None);
     assert_eq!(*left.lock().unwrap(), [joined["session"].as_u64().unwrap()], "the session was left");
     assert!(!fig.session.live.available(), "nothing is left to send on");
-    assert_eq!(start(&dir).session.prefs.user_name, "Ada", "the preferences were kept");
+    let next = start(&dir).session.prefs;
+    assert_eq!(next.user_name, "Ada", "the preferences were kept");
+    assert_eq!(next.kept_ports.iter().map(|k| k.port).collect::<Vec<_>>(), [47900], "for the next start to tell");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

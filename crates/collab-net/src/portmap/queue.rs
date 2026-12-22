@@ -11,6 +11,7 @@
 //! - Each forward has a place in line ([`Leaving::enter`]) and waits only for those ahead of it:
 //!   never for itself (it may be stopped before its thread first runs), and what a later one
 //!   left is not its to take.
+//! - Quitting waits for all of them ([`Leaving::settle`]) without taking them.
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
@@ -59,6 +60,26 @@ impl Leaving {
         let (ahead, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut all.1).into_iter().partition(|l| l.port == port && l.place < place);
         all.1 = rest;
         ahead.into_iter().map(|l| l.done).collect()
+    }
+
+    /// Wait until every stopped forward has finished with the router, at most `limit`; whether they
+    /// all have. They stay in line meanwhile and the line isn't locked while this waits, so a
+    /// forward made now still waits for its own.
+    pub(super) fn settle(&self, limit: Duration) -> bool {
+        let until = Instant::now() + limit;
+        loop {
+            {
+                let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+                all.1.retain(|l| l.done.try_recv() == Err(TryRecvError::Empty));
+                if all.1.is_empty() {
+                    return true;
+                }
+            }
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 

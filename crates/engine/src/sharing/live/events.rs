@@ -175,6 +175,12 @@ impl Session {
         }
     }
 
+    /// The app starts: ports a router kept when it last quit are told at the next
+    /// [`live_poll`](Self::live_poll), once ([`Lives::finish`](super::Lives::finish)).
+    pub fn live_kept_ports(&mut self) {
+        self.live.left.append(&mut self.prefs.kept_ports);
+    }
+
     /// Take in what happened in every session (the UI calls it every frame; the network wakes the
     /// UI when something arrives). Returns whether anything changed.
     pub fn live_poll(&mut self) -> bool {

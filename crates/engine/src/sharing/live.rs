@@ -510,6 +510,22 @@ impl Lives {
         ended
     }
 
+    /// The app is quitting: end every session and wait, for a limited time, until nothing they
+    /// opened on a router is left behind. Gives back the ports a router kept all the same, which
+    /// nobody has been told of: the app keeps them ([`crate::Prefs::kept_ports`]) and the next
+    /// start says so ([`Session::live_kept_ports`]).
+    pub fn finish(&mut self) -> Vec<Kept> {
+        for id in self.sessions.keys().copied().collect::<Vec<_>>() {
+            self.end(id);
+        }
+        let mut kept = std::mem::take(&mut self.left);
+        if let Some(l) = self.link.unchecked() {
+            l.finish();
+            kept.extend(l.poll().into_iter().filter_map(|(_, e)| if let Event::OutsideKept { kept, .. } = e { Some(kept) } else { None }));
+        }
+        kept
+    }
+
     /// Tell the link session `id` is over.
     fn leave(&mut self, id: SessionId) {
         if let Some(l) = self.link.unchecked() {

@@ -65,7 +65,10 @@ pub struct Opened {
 }
 
 /// A port a router may still have open after it was asked to remove it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Kept with the preferences when the app quits before it could say so ([`crate::Prefs::kept_ports`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Kept {
     /// The router's own address on the local network: two routers may each have the same port.
     pub router: String,

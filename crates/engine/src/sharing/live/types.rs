@@ -661,3 +661,7 @@ pub trait LiveLink: Send {
     /// background requests); never blocks.
     fn poll(&mut self) -> Vec<(SessionId, Event)>;
 }
+    /// The app is quitting and every session was left: wait, for a limited time, for what ended
+    /// sessions still have to undo elsewhere (a port on the home router). What came of it is in
+    /// the next [`poll`](Self::poll).
+    fn finish(&mut self) {}

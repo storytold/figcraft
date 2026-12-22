@@ -480,6 +480,7 @@ fn main() -> eframe::Result {
     svc.follow_system_dark(wake(&ctx_slot));
     if let Some(prefs) = svc.prefs.clone() {
         session.prefs = prefs;
+        session.live_kept_ports();
     }
     // The project library, or on a first run with it the recent design files to start from. It is
     // in place before the files named on the command line open, so they join it.

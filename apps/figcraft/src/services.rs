@@ -545,6 +545,8 @@ pub fn start_session(dir: Option<&Path>, session: &mut Session, fresh: bool) -> 
 /// preferences in `dir` with the files open now, which the next start reopens, and where each was
 /// left, this run's recovery copies ([`Recovery::quit`](crate::recovery::Recovery::quit))
 /// and the live sessions' ends (one this app hosts tells everyone and stops; a joined one leaves).
+/// They come last: a router that doesn't answer holds them up for some seconds
+/// ([`Lives::finish`](figcraft_engine::live::Lives::finish)), and all the rest is kept by then.
 pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::recovery::Recovery>) {
     app.session.remember_open_files();
     app.session.remember_views();
@@ -568,7 +570,14 @@ pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::re
     if let Some(r) = recovery {
         r.quit(&app.session, app.ui.quit && !app.ui.kept_unsaved);
     }
-    drop(std::mem::take(&mut app.session.live));
+    let kept_ports = std::mem::take(&mut app.session.live).finish();
+    // Nobody is left to tell that a router kept a port open, so the next start does.
+    // shortcut: another window's copy of the preferences, saved after this, forgets it; merge the
+    // list as the recent files are if that turns out to matter.
+    if let Some(dir) = dir.filter(|_| !kept_ports.is_empty()) {
+        app.session.prefs.kept_ports.extend(kept_ports);
+        let _ = write_prefs(dir, &app.session.prefs);
+    }
 }
 
 /// Write `prefs` to `dir` atomically (a temporary file renamed over the old one: a crash leaves
