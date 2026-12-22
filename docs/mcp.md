@@ -2704,7 +2704,8 @@ gestures are refused until `version.restore` keeps it or `version.exitPreview` g
 closing or saving a version ends the preview first, and `version.list` marks the shown version
 `previewing`. Indexes are validated
 (a negative or out-of-range index is an error). A file keeps at most 100 versions: a full history
-drops its oldest autosave to take a new version, and refuses one only when all 100 are named.
+drops its oldest autosave to take a new version, and refuses one only when all 100 are named
+(a shared branch's history refuses it when full; see Branches).
 `version.autosave` saves an automatic checkpoint (`auto: true`, named "Autosave") when the document
 has unsaved changes since its last version; the app runs it every 30 minutes for each open document,
 and a file keeps the newest 20 autosaves (user versions are never dropped for them). Merging a
@@ -2755,7 +2756,11 @@ branches). Driven with `run_command`:
 Each branch keeps its own version history: on a branch tab, `file.saveVersion`, `version.autosave`
 and the `version.*` commands (list, preview, restore, rename, delete, duplicate) act on the
 branch's versions, which are saved in the file with the branch and stay with it when it is merged
-or archived.
+or archived. On a branch shared in a live session, deleting a version deletes it for everyone,
+including a version someone else named after your copy of the history was last updated. To avoid
+deleting such a version, that history refuses `version.delete {auto: true}`, so delete autosaves
+by `id` or `index`. When the history is full, `file.saveVersion` is refused rather than dropping
+an autosave.
 
 In a live session branches work the same way and stay with the person who made them (others
 don't see them). A branch made in the session makes its ids in your own client space, far above

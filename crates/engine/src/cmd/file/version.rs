@@ -136,27 +136,42 @@ pub(crate) fn unique_id(taken: impl Fn(&str) -> bool) -> String {
     }
 }
 
+/// Whether the active tab is a branch shared in a live session. A version removed from its history
+/// is deleted for everyone by id, even when someone named that autosave in a change not yet received
+/// here, so autosaves are not removed in bulk or to make room in that history.
+fn shared_branch_tab(s: &Session) -> Result<bool> {
+    Ok(s.ds()?.branch_of.as_ref().is_some_and(|(main, id)| s.live_branch_shared(*main, id)))
+}
+
 /// `file.saveVersion`; on a branch tab the version goes into the branch's own history. A full
-/// history makes room by dropping its oldest autosave; only one full of named versions refuses.
+/// history makes room by dropping its oldest autosave (except on a shared branch,
+/// [`shared_branch_tab`]); only one full of named versions refuses.
 pub(super) fn save_version(s: &mut Session, p: &Value) -> Result<Value> {
+    let shared = shared_branch_tab(s)?;
     let ds = s.ds_mut()?;
-    let name =
-        string(p, "name").map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("Version {}", ds.versions.len() + 1));
-    let description = string(p, "description").unwrap_or_default();
-    // The version opens on the page shown when it was saved.
-    add_version(ds, &name, description.trim(), false).ok_or_else(|| {
+    let full = || {
         EngineError::Disabled(
             "file.saveVersion".into(),
             format!("the version history is full ({} versions): delete old versions first", figcraft_format::MAX_VERSIONS),
         )
-    })
+    };
+    if shared && ds.versions.len() >= figcraft_format::MAX_VERSIONS {
+        return Err(full());
+    }
+    let name =
+        string(p, "name").map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("Version {}", ds.versions.len() + 1));
+    let description = string(p, "description").unwrap_or_default();
+    // The version opens on the page shown when it was saved.
+    add_version(ds, &name, description.trim(), false).ok_or_else(full)
 }
 
 /// `version.delete`: the version `id` or `index` names (→ `{ok}`), or with `auto: true` every
 /// autosave, only those saved at least `olderThan` days ago when given (→ `{deleted}`). Every
-/// parameter is checked before anything is deleted.
+/// parameter is checked before anything is deleted. A shared branch refuses `auto: true`
+/// ([`shared_branch_tab`]).
 pub(super) fn delete_version(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "version.delete";
+    let shared = shared_branch_tab(s)?;
     let ds = s.ds_mut()?;
     // Every command takes `ids` (layers); versions are named by `id` or `index` only.
     if get(p, "ids").is_some() {
@@ -186,6 +201,12 @@ pub(super) fn delete_version(s: &mut Session, p: &Value) -> Result<Value> {
         // A JSON number only: lenient parsing would read `false` as 0 and delete every autosave.
         Some(d) => d.as_f64().filter(|d| *d >= 0.0).ok_or_else(|| bad(CMD, "`olderThan` must be a number of days, 0 or more"))?,
     };
+    if shared {
+        return Err(EngineError::Disabled(
+            CMD.into(),
+            "a branch shared in a live session deletes its autosaves one at a time: pass the version's `id` or `index`".into(),
+        ));
+    }
     let now = crate::cmd::comment::now_secs();
     let gone = |v: &Version| v.auto && now.saturating_sub(v.time) as f64 >= days * 86_400.0;
     let deleted = ds.versions.iter().filter(|v| gone(v)).count();
