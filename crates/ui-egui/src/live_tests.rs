@@ -73,8 +73,8 @@ impl Harness {
         (h, rect)
     }
 
-    /// One frame; the shapes it painted and the repaint delay it asked for.
-    pub(crate) fn frame(&mut self, events: Vec<Event>) -> (Vec<Shape>, Duration) {
+    /// One frame; everything it put out.
+    pub(crate) fn frame_output(&mut self, events: Vec<Event>) -> egui::FullOutput {
         self.time += 1.0 / 60.0;
         let input =
             RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))), time: Some(self.time), events, ..Default::default() };
@@ -82,6 +82,12 @@ impl Harness {
         app.before_input(&self.ctx);
         let mut out = self.ctx.run_ui(input, |ui| app.ui(ui));
         out.textures_delta.clear();
+        out
+    }
+
+    /// One frame; the shapes it painted and the repaint delay it asked for.
+    pub(crate) fn frame(&mut self, events: Vec<Event>) -> (Vec<Shape>, Duration) {
+        let out = self.frame_output(events);
         let delay = out.viewport_output.get(&ViewportId::ROOT).map_or(Duration::MAX, |v| v.repaint_delay);
         (flat(&out.shapes), delay)
     }
@@ -108,6 +114,30 @@ impl Harness {
         }
     }
 
+    /// Preferences open, scrolled down a step at a time until `text` shows whole (the dialog
+    /// scrolls once it is taller than the window).
+    pub(crate) fn preferences_showing(&mut self, text: &str) -> Vec<Shape> {
+        self.app.ui.preferences = true;
+        let mut shapes = self.frames(3);
+        let over = text_center(&shapes, "Keep tool selected after use");
+        let bottom = self.ctx.content_rect().max.y - 40.0;
+        for _ in 0..40 {
+            if texts(&shapes).iter().any(|(t, p, size)| t == text && p.y + size.y < bottom) {
+                break;
+            }
+            let wheel = Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                source: egui::MouseWheelSource::Unknown,
+                delta: vec2(0.0, -60.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.frame(vec![Event::PointerMoved(over), wheel]);
+            shapes = self.frames(5);
+        }
+        shapes
+    }
+
     pub(crate) fn send(&mut self, e: Vec<LiveEvent>) {
         self.events.lock().unwrap().extend(e);
     }
@@ -120,37 +150,33 @@ impl Harness {
 
     /// The host's welcome for the join started last: you are Ada, with Hana (the host) here.
     pub(crate) fn welcome(&mut self) {
-        let info = SessionInfo {
-            role: Role::Guest,
-            me: 2,
-            name: "Ada Lovelace".into(),
-            color: "#14AE5C".into(),
-            file_name: "Shared".into(),
-            pages: vec![],
-            link: "figcraft://join?host=127.0.0.1:47900&file=f&token=t".into(),
-            url: String::new(),
-            address: "127.0.0.1:47900".into(),
-            network: false,
-            access: figcraft_engine::live::Access::Edit,
-            view: None,
-        };
-        self.send(vec![LiveEvent::Welcome { info, peers: vec![Peer { client_id: 1, name: "Hana".into(), color: "#9747FF".into() }] }]);
+        self.welcome_as(figcraft_engine::live::Access::Edit);
+    }
+
+    /// [`welcome`](Self::welcome) for a link that gives `access`.
+    pub(crate) fn welcome_as(&mut self, access: figcraft_engine::live::Access) {
+        self.send(vec![welcome(access)]);
     }
 
     /// The host's welcome with the document (a session server seeded with this document): it opens
     /// as a new tab, which is then the synced document.
     pub(crate) fn sync(&mut self) {
+        self.sync_as(figcraft_engine::live::Access::Edit);
+        assert!(self.app.session.live_shared());
+    }
+
+    /// [`sync`](Self::sync) for a link that gives `access` (the window may leave at once).
+    pub(crate) fn sync_as(&mut self, access: figcraft_engine::live::Access) {
         use figcraft_engine::figcraft_collab::message::{ClientMsg, ServerMsg};
         use figcraft_engine::figcraft_collab::{Client, Limits, Outgoing, Server};
         let mut server = Server::new(self.app.session.doc().unwrap().clone(), "", Limits::default());
         let ClientMsg::Hello(host) = Client::hello("f", "", "Hana", "") else { panic!("no hello") };
         server.join(host).unwrap();
         let ClientMsg::Hello(me) = Client::hello("f", "", "Ada", "") else { panic!("no hello") };
-        let (_, outs) = server.join(me).unwrap();
+        let (_, outs) = server.join_as(me, access).unwrap();
         let w = outs.into_iter().find_map(|o| if let Outgoing::To(_, w @ ServerMsg::Welcome { .. }) = o { Some(w) } else { None }).unwrap();
         self.send(vec![LiveEvent::Sync(w)]);
         self.frames(2);
-        assert!(self.app.session.live_shared());
     }
 
     pub(crate) fn page(&self) -> NodeId {
@@ -171,6 +197,122 @@ impl Harness {
         }
         false
     }
+}
+
+/// A session server, minus the sockets, and what it sent each person in it (by client id) that
+/// their session hasn't taken in yet.
+struct Room {
+    server: figcraft_engine::figcraft_collab::Server,
+    inboxes: Vec<(u32, Vec<LiveEvent>)>,
+}
+
+impl Room {
+    /// Hand the edits and refusals the server sent out to whom they are for.
+    fn route(&mut self, out: Vec<figcraft_engine::figcraft_collab::Outgoing>) {
+        use figcraft_engine::figcraft_collab::Outgoing;
+        use figcraft_engine::figcraft_collab::message::ServerMsg;
+        for o in out {
+            let (msg, only, but) = match o {
+                Outgoing::To(id, m) => (m, Some(id), None),
+                Outgoing::All(m) => (m, None, None),
+                Outgoing::Others(id, m) => (m, None, Some(id)),
+            };
+            if !matches!(msg, ServerMsg::Changes(_) | ServerMsg::Reject { .. }) {
+                continue;
+            }
+            for (id, inbox) in &mut self.inboxes {
+                if only.is_none_or(|to| to == *id) && but != Some(*id) {
+                    inbox.push(LiveEvent::Sync(msg.clone()));
+                }
+            }
+        }
+    }
+}
+
+/// A link that carries what its session sends to the room's server at once, and hands out what
+/// the server sent it.
+struct Relay {
+    room: Arc<Mutex<Room>>,
+    me: u32,
+    session: u64,
+}
+
+impl LiveLink for Relay {
+    fn host(&mut self, _: u64, _: HostOptions) -> Result<SessionInfo, String> {
+        Err("not in this test".into())
+    }
+    fn join(&mut self, session: u64, _: &str, _: &str) -> Result<(), String> {
+        self.session = session;
+        Ok(())
+    }
+    fn leave(&mut self, _: u64) {}
+    fn presence(&mut self, _: u64, _: &Presence) {}
+    fn send(&mut self, _: u64, msg: figcraft_engine::figcraft_collab::message::ClientMsg) {
+        let mut room = self.room.lock().unwrap();
+        let out = room.server.receive(self.me, msg);
+        room.route(out);
+    }
+    fn poll(&mut self) -> Vec<(u64, LiveEvent)> {
+        let mut room = self.room.lock().unwrap();
+        let inbox = room.inboxes.iter_mut().find(|(id, _)| *id == self.me).map(|(_, inbox)| std::mem::take(inbox)).unwrap_or_default();
+        inbox.into_iter().map(|e| (self.session, e)).collect()
+    }
+}
+
+/// Put `s` in the room, with edit access, as `name`: its next poll opens the shared file as a new
+/// tab, which is then the synced document.
+fn enter(room: &Arc<Mutex<Room>>, s: &mut Session, name: &str) {
+    use figcraft_engine::figcraft_collab::message::{ClientMsg, ServerMsg};
+    use figcraft_engine::figcraft_collab::{Client, Outgoing};
+    let access = figcraft_engine::live::Access::Edit;
+    let ClientMsg::Hello(hello) = Client::hello("f", "", name, "") else { panic!("no hello") };
+    let mut r = room.lock().unwrap();
+    let (me, out) = r.server.join_as(hello, access).unwrap();
+    let w =
+        out.iter().find_map(|o| if let Outgoing::To(to, w @ ServerMsg::Welcome { .. }) = o { (*to == me).then(|| w.clone()) } else { None }).unwrap();
+    let LiveEvent::Welcome { mut info, .. } = welcome(access) else { panic!("not a welcome") };
+    info.me = me;
+    r.inboxes.push((me, vec![LiveEvent::Welcome { info, peers: vec![] }, LiveEvent::Sync(w)]));
+    r.route(out);
+    drop(r);
+    s.live.install(Box::new(Relay { room: room.clone(), me, session: 0 }));
+    s.execute("collab.join", &json!({"link": "figcraft://join?host=127.0.0.1:47900&file=f&token=t"})).unwrap();
+}
+
+/// Share `s`'s open file in a live session with a second person, both editing, through links
+/// that carry their edits to the session server and its answers back. `s`'s next poll (its next
+/// frame) opens the shared file as a new tab; the second person's session, returned, shows it.
+pub(crate) fn share_with_peer(s: &mut Session) -> Session {
+    use figcraft_engine::figcraft_collab::{Limits, Server};
+    let server = Server::new(s.doc().unwrap().clone(), "", Limits::default());
+    let room = Arc::new(Mutex::new(Room { server, inboxes: Vec::new() }));
+    enter(&room, s, "Ada");
+    let mut peer = Session::new();
+    enter(&room, &mut peer, "Hana");
+    peer.live_poll();
+    assert!(peer.ds().is_ok_and(|d| peer.live_doc(d.uid)), "the peer shows the shared file");
+    peer
+}
+
+/// The host's welcome for the join started last, with a link that gives `access`: you are Ada,
+/// with Hana (the host) here.
+fn welcome(access: figcraft_engine::live::Access) -> LiveEvent {
+    let info = SessionInfo {
+        role: Role::Guest,
+        me: 2,
+        name: "Ada Lovelace".into(),
+        color: "#14AE5C".into(),
+        file_name: "Shared".into(),
+        pages: vec![],
+        link: "figcraft://join?host=127.0.0.1:47900&file=f&token=t".into(),
+        url: String::new(),
+        address: "127.0.0.1:47900".into(),
+        network: false,
+        access,
+        view: None,
+        comment: None,
+    };
+    LiveEvent::Welcome { info, peers: vec![Peer { client_id: 1, name: "Hana".into(), color: "#9747FF".into() }] }
 }
 
 pub(crate) fn texts(shapes: &[Shape]) -> Vec<(String, Pos2, egui::Vec2)> {
@@ -333,6 +475,52 @@ fn clicking_an_avatar_follows_and_escape_stops() {
     }]);
     h.frames(3);
     assert_eq!(h.app.session.live().follow, None);
+}
+
+/// Hiding or showing the interface moves the view's centre to keep the page in place: no move of
+/// the user's, so following a person goes on with the page where it was on screen (not fitted to
+/// their view again until they move); a pan afterwards still ends it.
+#[test]
+fn toggling_the_panels_keeps_following_a_person() {
+    let (mut h, _) = Harness::new();
+    h.frames(3);
+    h.joined();
+    let page = h.page();
+    h.send(vec![LiveEvent::Presence(1, Presence { viewport: Some((page, 1000.0, 1000.0, 600.0, 400.0)), ..Presence::default() })]);
+    h.frames(2);
+    h.app.session.execute("collab.follow", &json!({"client": 1})).unwrap();
+    h.frames(2);
+    // Where the page's (0, 0) shows, to the nearest point, and the zoom.
+    let shown = |h: &Harness| {
+        let v = &h.app.session.ds().unwrap().view;
+        let (ox, oy) = v.origin();
+        let min = h.app.canvas.rect.min;
+        ((f64::from(min.x) - ox * v.zoom).round(), (f64::from(min.y) - oy * v.zoom).round(), v.zoom)
+    };
+    let before = shown(&h);
+    for on in [true, false] {
+        let rect = h.app.canvas.rect;
+        h.app.run("view.toggleUi", json!({"on": on}));
+        h.frames(2);
+        assert_ne!(h.app.canvas.rect, rect, "the canvas changed");
+        assert_eq!(h.app.session.live().follow, Some(1), "hidden: {on}");
+        assert_eq!(shown(&h), before, "the page stays in place at its zoom (hidden: {on})");
+        // Their pointer moving, with their view where it was, leaves it in place too.
+        let still = Presence { viewport: Some((page, 1000.0, 1000.0, 600.0, 400.0)), cursor: Some((page, 1100.0, 1100.0)), ..Presence::default() };
+        h.send(vec![LiveEvent::Presence(1, still)]);
+        h.frames(2);
+        assert_eq!(h.app.session.live().follow, Some(1), "after their pointer moved (hidden: {on})");
+        assert_eq!(shown(&h), before, "their pointer moving doesn't fit their view again (hidden: {on})");
+    }
+    // When they move, their view shows again.
+    h.send(vec![LiveEvent::Presence(1, Presence { viewport: Some((page, 2000.0, 2000.0, 600.0, 400.0)), ..Presence::default() })]);
+    h.frames(2);
+    let v = h.app.session.ds().unwrap().view.clone();
+    assert_eq!((v.cx, v.cy), (2300.0, 2200.0), "their new view");
+    let cx = h.app.session.ds().unwrap().view.cx;
+    h.app.run("view.set", json!({"cx": cx + 200.0}));
+    h.frames(2);
+    assert_eq!(h.app.session.live().follow, None, "a pan ends it");
 }
 
 #[test]

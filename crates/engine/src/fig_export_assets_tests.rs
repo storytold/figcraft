@@ -143,6 +143,45 @@ fn a_text_styles_paragraph_values_come_back_from_a_fig_file() {
     assert_eq!(layer.styles.text.as_deref(), Some(st.id.as_str()));
 }
 
+/// #3491: a text style whose size follows a variable stays linked through a `.fig` file; a layer
+/// in a frame set to another mode opens at that mode's size and follows the frame's mode after.
+#[test]
+fn a_text_style_sized_by_a_variable_follows_the_mode_after_a_round_trip() {
+    let mut s = Session::new();
+    run(&mut s, "variable.createCollection", json!({"name": "Screen", "modes": ["Desktop", "Mobile"]}));
+    run(&mut s, "variable.create", json!({"collection": "Screen", "name": "size", "type": "number", "values": {"Desktop": 24, "Mobile": 18}}));
+    let title = |s: &mut Session, x: i64, name: &str| {
+        let f = id(&run(s, "frame.create", json!({"x": x, "y": 0, "width": 300, "height": 100, "name": name})));
+        id(&run(s, "text.create", json!({"text": "Heading", "x": 10, "y": 10, "parent": f, "props": {"name": format!("{name} title")}})));
+        f
+    };
+    title(&mut s, 0, "Desktop");
+    let mobile = title(&mut s, 400, "Mobile");
+    run(&mut s, "variable.setMode", json!({"ids": [mobile], "collection": "Screen", "mode": "Mobile"}));
+    let texts: Vec<u64> = s.doc().unwrap().nodes().filter(|n| n.kind.text().is_some()).map(|n| n.id.0).collect();
+    let st = run(&mut s, "style.create", json!({"type": "text", "name": "Heading", "from": texts[0]}))["id"].clone();
+    run(&mut s, "style.apply", json!({"ids": texts, "style": st}));
+    run(&mut s, "style.bind", json!({"style": st, "field": "fontSize", "variable": "size"}));
+    let shown = |s: &Session| {
+        let doc = s.doc().unwrap();
+        let heading = doc.styles.iter().find(|x| x.name == "Heading").map(|x| x.id.clone());
+        let n = doc.nodes().find(|n| n.name == "Mobile title").unwrap();
+        (n.kind.text().unwrap().style.font_size, n.styles.text.is_some() && n.styles.text == heading)
+    };
+    let before = shown(&s);
+    let path = std::env::temp_dir().join(format!("figcraft-fig-bound-text-{}.fig", std::process::id()));
+    let r = run(&mut s, "file.export", json!({"format": "fig", "path": path.to_string_lossy()}));
+    run(&mut s, "file.open", json!({"path": path.to_string_lossy()}));
+    let _ = std::fs::remove_file(&path);
+    let (small, linked) = shown(&s);
+    assert_eq!((small, linked), before, "{}", r["warnings"]);
+    assert!(linked);
+    let mobile = s.doc().unwrap().nodes().find(|n| n.name == "Mobile").unwrap().id.0;
+    run(&mut s, "variable.setMode", json!({"ids": [mobile], "collection": "Screen", "mode": "Desktop"}));
+    let (large, linked) = shown(&s);
+    assert!(linked && large > small, "{small} → {large}");
+}
+
 #[test]
 fn every_example_keeps_its_variables_and_styles() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");

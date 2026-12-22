@@ -161,3 +161,70 @@ fn a_shift_double_click_keeps_the_selection_handles() {
     assert_eq!(u.app.inspect()["tool"]["busy"], false, "a finished double-click leaves the tool idle");
     assert_eq!(handles(&u), 4, "the corner radius handles show again");
 }
+
+/// Two triangles in one vector, edited with nothing selected: (0,0) (100,0) (100,100) and
+/// (200,0) (300,0) (300,100), at 100, 100 on the page.
+fn two_islands() -> (Ui, NodeId) {
+    let mut s = Session::new();
+    let r = s.execute("vector.create", &json!({"path": "M 0 0 L 100 0 L 100 100 Z M 200 0 L 300 0 L 300 100 Z", "x": 100, "y": 100})).unwrap();
+    let id: NodeId = figcraft_engine::params::id_of(&r["id"]).unwrap();
+    s.execute("vector.edit.begin", &json!({"id": id})).unwrap();
+    (Ui::new(s), id)
+}
+
+fn vertices(u: &Ui, id: NodeId) -> usize {
+    figcraft_engine::vectoredit::network(u.app.session.doc().unwrap(), id).unwrap().vertices.len()
+}
+
+#[test]
+fn double_clicking_a_segments_midpoint_selects_its_island_and_adds_no_point() {
+    // The second press and release in frames of their own, and both in one frame (the canvas
+    // then sends no second press).
+    for same_frame in [false, true] {
+        let (mut u, id) = two_islands();
+        let history = u.app.session.undo_depth();
+        let dirty = u.app.session.ds().unwrap().is_dirty();
+        let w = u.app.session.doc().unwrap().world_transform(id);
+        let m = w * figcraft_geom::Point::new(250.0, 0.0);
+        let p = u.app.to_screen(m.x, m.y);
+        let button = |pressed| Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        u.frame(vec![Event::PointerMoved(p)]);
+        u.frame(vec![button(true)]);
+        u.frame(vec![button(false)]);
+        assert_eq!(vertices(&u, id), 7, "the click's point shows while it waits");
+        if same_frame {
+            u.frame(vec![button(true), button(false)]);
+        } else {
+            u.frame(vec![button(true)]);
+            u.frame(vec![button(false)]);
+        }
+        for _ in 0..60 {
+            u.frame(vec![]);
+        }
+        assert_eq!(vertices(&u, id), 6, "no point added");
+        assert_eq!(u.app.session.undo_depth(), history, "no undo step");
+        assert_eq!(u.app.session.ds().unwrap().is_dirty(), dirty, "the file is as it was");
+        let ve = u.app.session.ds().unwrap().vector_edit.clone().unwrap();
+        assert_eq!(ve.vertices.len(), 3, "the right triangle's points are selected: {:?}", ve.vertices);
+    }
+}
+
+#[test]
+fn a_single_click_on_a_midpoint_keeps_its_point_once_the_double_click_time_is_over() {
+    let (mut u, id) = two_islands();
+    let depth = u.app.session.undo_depth().0;
+    let w = u.app.session.doc().unwrap().world_transform(id);
+    let m = w * figcraft_geom::Point::new(250.0, 0.0);
+    let p = u.app.to_screen(m.x, m.y);
+    u.frame(vec![Event::PointerMoved(p)]);
+    for pressed in [true, false] {
+        u.frame(vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+    }
+    assert!(u.app.session.click_pending());
+    for _ in 0..60 {
+        u.frame(vec![]);
+    }
+    assert!(!u.app.session.click_pending());
+    assert_eq!(vertices(&u, id), 7);
+    assert_eq!(u.app.session.undo_depth().0, depth + 1);
+}
