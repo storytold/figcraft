@@ -429,6 +429,7 @@ impl Session {
         let (outcomes, reported) = self.grouped(label, |s| {
             let mut outcomes = Vec::with_capacity(steps.len());
             for (i, step) in steps.iter().enumerate() {
+                let caught_before = s.caught_warnings.len();
                 let outcome = match s.checkpointed(None, |s| s.execute_batch_step(&scope, &step.command, &step.params)) {
                     Ok(v) => {
                         let reported = s.plugins.reported.take();
@@ -438,9 +439,15 @@ impl Session {
                     Err(EngineError::Waiting) => return Err(EngineError::Waiting),
                     Err(e) => {
                         scope.push_failed();
-                        // A failed batch's finished steps warned before the rollback; its outcome stays as it is.
+                        // A failed batch's finished steps warned before the rollback; its outcome stays as
+                        // it is, and its warnings (with those of the batches it caught) are one entry.
                         if step.command == "command.batch" {
-                            warnings_in(&std::mem::take(&mut s.aborted_batch), &mut s.caught_warnings);
+                            let inner = s.caught_warnings.split_off(caught_before);
+                            let ran = Value::Array(std::mem::take(&mut s.aborted_batch));
+                            let (mut entries, mut found) = (inner.iter(), Vec::new());
+                            warnings_in(&ran, &mut entries, &mut found);
+                            found.extend(entries.flatten().map(String::as_str));
+                            s.caught_warnings.push(found.into_iter().map(str::to_string).collect());
                         }
                         json!({"step": i, "command": step.command, "ok": false, "error": e.to_string()})
                     }
@@ -712,14 +719,21 @@ pub(crate) fn pick_for_page(
     }
 }
 
-/// The warnings in batch `results` ([`Session::aborted_batch`]), with those of the batches in it
-/// (a nested failed batch's slot is its own results).
-fn warnings_in(results: &[Value], out: &mut Vec<Value>) {
-    for v in results {
-        match v.get("result").unwrap_or(v) {
-            Value::Array(nested) => warnings_in(nested, out),
-            r => out.extend(r["warnings"].as_array().into_iter().flatten().cloned()),
+/// The warnings in batch results `v`, in the order their steps ran: each result's own, those of the
+/// results inside it (a frame's created children, exported files) and those of the batches in it.
+/// `caught` holds the [`Session::caught_warnings`] entries those steps added, one for each failed
+/// `command.batch` outcome in `v`, in the same order.
+pub fn warnings_in<'a>(v: &'a Value, caught: &mut impl Iterator<Item = &'a Vec<String>>, out: &mut Vec<&'a str>) {
+    match v {
+        Value::Array(items) => items.iter().for_each(|item| warnings_in(item, caught, out)),
+        Value::Object(o) if o.get("ok") == Some(&Value::Bool(false)) && o.get("command").and_then(Value::as_str) == Some("command.batch") => {
+            out.extend(caught.next().into_iter().flatten().map(String::as_str));
         }
+        Value::Object(o) => {
+            out.extend(o.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str));
+            o.iter().filter(|(k, _)| *k != "warnings").for_each(|(_, item)| warnings_in(item, caught, out));
+        }
+        _ => {}
     }
 }
 

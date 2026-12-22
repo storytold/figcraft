@@ -642,7 +642,7 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
         if cmd == "command.batch" {
             ran.push(Value::Array(std::mem::take(&mut s.aborted_batch)));
         }
-        report_warnings(&grouped_warnings(&steps, &ran, &caught), &missing_in_open(&s), io);
+        report_warnings(&grouped_warnings(&ran, &caught), &missing_in_open(&s), io);
         return Ok(1);
     }
     // A plugin panel the script's end closed (its widget is gone) reports as closed.
@@ -659,7 +659,7 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
             outln!(io, "{}", json!({"step": i, "command": step.command, "ok": true, "result": v}));
         }
     }
-    let warnings = grouped_warnings(&steps, &results, &caught);
+    let warnings = grouped_warnings(&results, &caught);
     let missing = missing_in_open(&s);
     // A script may close its last document: then there are no pages to report.
     let doc = s.doc().ok();
@@ -725,9 +725,9 @@ fn missing_in_open(s: &Session) -> Vec<figcraft_engine::fonts::Missing> {
 fn batch_data(v: &Value, commands: &Value) -> Vec<Value> {
     let mut kept = Vec::new();
     for (j, child) in v.as_array().into_iter().flatten().enumerate() {
-        // `onError: "continue"` wraps each child in an outcome: a failed one (no result) is kept whole.
-        let outcome = child.get("ok").is_some() && child.get("step").is_some();
-        let Some(result) = (if outcome { child.get("result") } else { Some(child) }) else {
+        let (outcome, result) = child_result(child);
+        // A failed child (no result) is kept whole.
+        let Some(result) = result else {
             kept.push(child.clone());
             continue;
         };
@@ -745,6 +745,33 @@ fn batch_data(v: &Value, commands: &Value) -> Vec<Value> {
     kept
 }
 
+/// A `command.batch` child's result, and whether it came wrapped in an outcome (`onError:
+/// "continue"`); a failed child has none.
+fn child_result(child: &Value) -> (bool, Option<&Value>) {
+    let outcome = child.get("ok").is_some() && child.get("step").is_some();
+    (outcome, if outcome { child.get("result") } else { Some(child) })
+}
+
+/// A step's id (or ids), for the summary's `named`.
+fn id_of(v: &Value) -> Value {
+    v.get("id").or_else(|| v.get("ids")).cloned().unwrap_or(Value::Null)
+}
+
+/// The ids of a `command.batch` result's children named with `as`, keyed `<path>/<name>`: `path`
+/// is the steps down to that batch (`3/0` for the batch that is child 0 of script step 3), so
+/// batches may each use a name. `commands`: the batch's `commands` param.
+fn batch_named(path: &str, v: &Value, commands: &Value, named: &mut serde_json::Map<String, Value>) {
+    for (j, child) in v.as_array().into_iter().flatten().enumerate() {
+        let Some(result) = child_result(child).1 else { continue };
+        let command = &commands[j];
+        if command["command"] == "command.batch" {
+            batch_named(&format!("{path}/{j}"), result, &command["params"]["commands"], named);
+        } else if let Some(name) = command["as"].as_str() {
+            named.insert(format!("{path}/{name}"), id_of(result));
+        }
+    }
+}
+
 /// A step's result that is more than the layers it made or changed and its warnings (which the
 /// summary lists): what `node.find`, `design.audit` and other reading steps return.
 fn has_data(v: &Value) -> bool {
@@ -758,19 +785,17 @@ fn has_data(v: &Value) -> bool {
 /// The steps' warnings, each once in the order they first came: its text, how many times it came
 /// and the first script step that gave it (a `command.batch` step for its children's). `caught`:
 /// each step's [`Session::caught_warnings`].
-fn grouped_warnings<'a>(steps: &[BatchStep], results: &'a [Value], caught: &'a [Vec<Value>]) -> Vec<(&'a str, usize, usize)> {
+fn grouped_warnings<'a>(results: &'a [Value], caught: &'a [Vec<Vec<String>>]) -> Vec<(&'a str, usize, usize)> {
     let mut out: Vec<(&str, usize, usize)> = Vec::new();
     // A missing family's warnings are one, in any capitalization and style (the first one's text
     // names its fallback); any other warning groups by its exact text.
     let mut keys: Vec<(bool, String)> = Vec::new();
-    for (i, (step, v)) in steps.iter().zip(results).enumerate() {
+    for (i, v) in results.iter().enumerate() {
+        let mut entries = caught.get(i).into_iter().flatten();
         let mut found = Vec::new();
-        if step.command == "command.batch" {
-            batch_warnings(v, &mut found);
-        } else {
-            step_warnings(v, &mut found);
-        }
-        found.extend(caught.get(i).into_iter().flatten().filter_map(Value::as_str));
+        figcraft_engine::warnings_in(v, &mut entries, &mut found);
+        // Each entry belongs to a failed batch in the results; one that none took still counts.
+        found.extend(entries.flatten().map(String::as_str));
         for w in found {
             let key = missing_family(w).map_or_else(|| (false, w.to_string()), |f| (true, f));
             match keys.iter().position(|k| *k == key) {
@@ -790,21 +815,6 @@ fn missing_family(w: &str) -> Option<String> {
     w.split_once(" isn't installed: its text draws in a fallback font").map(|(family, _)| family.to_lowercase())
 }
 
-fn step_warnings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
-    out.extend(v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str));
-}
-
-/// A `command.batch` result's warnings: its children's results, wrapped in `result` with
-/// `onError: "continue"`, and those of a batch inside it.
-fn batch_warnings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
-    for child in v.as_array().into_iter().flatten() {
-        match child.get("result").unwrap_or(child) {
-            nested @ Value::Array(_) => batch_warnings(nested, out),
-            result => step_warnings(result, out),
-        }
-    }
-}
-
 /// `run --summary`'s line: steps run, layers per page, the ids of the steps named with `as`, the
 /// fonts the open documents lack and each warning once. No document (the script closed it): no pages.
 fn run_summary(
@@ -818,11 +828,15 @@ fn run_summary(
         .into_iter()
         .flat_map(|doc| doc.pages.iter().filter_map(|p| Some(json!({"name": doc.node(*p)?.name, "layers": doc.subtree(*p).len().saturating_sub(1)}))))
         .collect();
-    let named: serde_json::Map<String, Value> = steps
-        .iter()
-        .zip(results)
-        .filter_map(|(step, v)| Some((step.name.clone()?, v.get("id").or_else(|| v.get("ids")).cloned().unwrap_or(Value::Null))))
-        .collect();
+    let mut named = serde_json::Map::new();
+    for (i, (step, v)) in steps.iter().zip(results).enumerate() {
+        if let Some(name) = &step.name {
+            named.insert(name.clone(), id_of(v));
+        }
+        if step.command == "command.batch" {
+            batch_named(&i.to_string(), v, &step.params["commands"], &mut named);
+        }
+    }
     json!({
         "steps": steps.len(),
         "pages": pages,
@@ -1426,14 +1440,17 @@ mod tests {
 
     /// A batch that aborted inside an `onError: "continue"` batch keeps its warnings on the outer
     /// batch's step, without changing that batch's outcome for it, and a later batch refused for
-    /// its params adds none of them again.
+    /// its params adds none of them again. Its warnings come first, in the order they ran: the
+    /// group shows the text of the first one (the family as the aborted batch spelled it), not that
+    /// of a sibling that ran after it.
     #[test]
     fn a_caught_batchs_warnings_stay_on_its_step() {
         let inner = format!(
             r#"{{"command": "command.batch", "params": {{"commands": [{0}, {0}, {{"command": "no.such.command"}}]}}}}"#,
             text_in(NO_SUCH_FONT)
         );
-        let outer = format!(r#"{{"command": "command.batch", "params": {{"onError": "continue", "commands": [{inner}]}}}}"#);
+        let later = text_in(&NO_SUCH_FONT.to_lowercase());
+        let outer = format!(r#"{{"command": "command.batch", "params": {{"onError": "continue", "commands": [{inner}, {later}]}}}}"#);
         let refused = r#"{"command": "command.batch", "params": {"noSuchParam": 1, "commands": []}}"#.to_string();
         for (lines, code) in [(vec![outer.clone()], 0), (vec![outer, refused], 1)] {
             for (r, out, err) in run_both("run-caught-batch", &lines, None) {
@@ -1449,9 +1466,49 @@ mod tests {
                 }
                 let warned: Vec<&str> = err.lines().filter(|l| l.starts_with("warning:")).collect();
                 assert_eq!(warned.len(), 1, "{err}");
-                assert!(warned[0].contains(NO_SUCH_FONT) && warned[0].contains("2 times, first in step 0"), "{err}");
+                assert!(warned[0].contains(NO_SUCH_FONT) && warned[0].contains("3 times, first in step 0"), "{err}");
             }
         }
+    }
+
+    /// The warnings of results inside a result count too: a frame made with 40 text children in a
+    /// missing family ends with one line for the family, on the frame's step.
+    #[test]
+    fn warnings_of_created_children_are_reported() {
+        let kid = json!({"type": "text", "text": "Hi", "props": {"fontFamily": NO_SUCH_FONT}});
+        let frame = json!({"command": "node.create", "params": {"type": "frame", "children": vec![kid; 40]}});
+        let lines = [r#"{"command": "select.none"}"#.to_string(), frame.to_string()];
+        for (r, out, err) in run_both("run-children-warnings", &lines, None) {
+            assert_eq!(r.unwrap(), 0);
+            let warned: Vec<&str> = err.lines().filter(|l| l.starts_with("warning:")).collect();
+            assert_eq!(warned.len(), 1, "{err}");
+            assert!(
+                warned[0].contains(NO_SUCH_FONT) && warned[0].contains("40 times, first in step 1") && warned[0].contains("40 layers draw in "),
+                "{err}"
+            );
+            if let Some(summary) = out.lines().last().and_then(|l| serde_json::from_str::<Value>(l).ok()).filter(|v| v.get("summary").is_some()) {
+                let w = &summary["summary"]["warnings"];
+                assert_eq!((w.as_array().unwrap().len(), &w[0]["count"], &w[0]["firstStep"]), (1, &json!(40), &json!(1)), "{out}");
+            }
+        }
+    }
+
+    /// `--summary` names the children of batches that have an `as`, under each batch's path, so two
+    /// batches may use the same name.
+    #[test]
+    fn a_summary_names_batch_children_by_their_batch() {
+        let batch = |mode: &str| {
+            let card = r#"{"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 10, "height": 10}, "as": "card"}"#;
+            format!(r#"{{"command": "command.batch", "params": {{"onError": "{mode}", "commands": [{{"command": "select.none"}}, {card}]}}}}"#)
+        };
+        let nested = format!(r#"{{"command": "command.batch", "params": {{"commands": [{}]}}}}"#, batch("abort"));
+        let [_, (r, out, _)] = run_both("run-named-children", &[batch("abort"), batch("continue"), nested], None);
+        assert_eq!(r.unwrap(), 0);
+        let summary: Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+        let named = &summary["summary"]["named"];
+        let ids: Vec<&Value> = ["0/card", "1/card", "2/0/card"].iter().map(|k| &named[*k]).collect();
+        assert!(ids.iter().all(|id| id.is_string() || id.is_number()), "{named}");
+        assert!(ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2], "{named}");
     }
 
     /// A missing family's warnings are one line whatever style each layer asked for; other
@@ -1463,8 +1520,7 @@ mod tests {
             json!({"warnings": [font(""), "Frame Card has no auto layout", font(", in Regular (Bold not available)")]}),
             json!({"warnings": [font("").to_lowercase(), "Frame card has no auto layout"]}),
         ];
-        let steps: Vec<BatchStep> = parse_script(r#"[{"command": "select.none"}, {"command": "select.none"}]"#).unwrap();
-        let grouped = grouped_warnings(&steps, &results, &[]);
+        let grouped = grouped_warnings(&results, &[]);
         let counts: Vec<(usize, usize)> = grouped.iter().map(|(_, count, first)| (*count, *first)).collect();
         assert_eq!(counts, [(3, 0), (1, 0), (1, 1)], "{grouped:?}");
 

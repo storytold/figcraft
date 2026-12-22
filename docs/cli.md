@@ -358,7 +358,8 @@ result that would leave out or change content, as for `export`: the result lines
 file is not written, and the command exits 1.
 
 `--summary` prints one line at the end instead of a line per step: the steps run, the layers on each
-page, the ids of the steps named with `as`, the fonts the open documents use that aren't installed
+page, the ids of the steps named with `as` (a `command.batch` step's children under the batch's
+path: `"3/card"` in the batch at step 3, `"3/0/card"` in the batch that is its child 0), the fonts the open documents use that aren't installed
 (with how many layers use each and what they draw in meanwhile), and each warning once with how many
 times it came and the first step that gave it. Steps whose result is more than an id and warnings
 (such as `node.find` or `design.audit`) still print their line before it; a `command.batch` step's
@@ -369,8 +370,9 @@ same way):
 {"summary":{"missingFonts":[{"family":"Brand Sans","layers":40,"shownIn":["Inter"]}],"named":{"card":2},"pages":[{"layers":900,"name":"Page 1"}],"steps":900,"warnings":[{"count":40,"firstStep":3,"warning":"Brand Sans isn't installed: …"}]}}
 ```
 
-In either form, the steps' warnings (those of the steps inside a `command.batch` step too, counted
-on that step) are also written to stderr once the script is through, each once, even when saving
+In either form, the steps' warnings (those inside a step's result too, such as the children a
+`node.create` step made, and those of the steps inside a `command.batch` step, counted on that step)
+are also written to stderr once the script is through, each once, even when saving
 `--out` then fails (after its `error:` line) or a later step (or a later step inside a batch) fails
 and rolls the script back: `warning: <text> (3 times, first in step 3)`. Warnings group by their
 exact text, except a missing font's: those are one per family, in any capitalization and whatever

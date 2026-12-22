@@ -112,6 +112,7 @@ pub use cmd::{CommandSpec, all_commands, find_command};
 pub use figcraft_collab;
 pub use figcraft_doc as doc;
 pub use figcraft_svg::{looks_like_svg, svg_input_byte_limit};
+pub use session::undo::warnings_in;
 pub use tools::{PointerEvent, PointerKind, ToolId};
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -233,9 +234,10 @@ pub struct Session {
     /// child batch's warnings to [`Session::caught_warnings`].
     pub aborted_batch: Vec<Value>,
     /// The warnings of the steps a batch ran before it failed inside an `onError: "continue"` batch,
-    /// which that batch's outcome for it leaves out. A caller that groups its own steps takes them
-    /// after each step; a batch outside any group clears them.
-    pub caught_warnings: Vec<Value>,
+    /// which that batch's outcome for it leaves out: one entry per failed batch, in the order they
+    /// failed ([`warnings_in`] reads them along with the results). A caller that groups its own
+    /// steps takes them after each step; a batch outside any group clears them.
+    pub caught_warnings: Vec<Vec<String>>,
 }
 
 impl Default for Session {
