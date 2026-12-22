@@ -1787,6 +1787,92 @@ fn labels_in_the_stroke_below_an_overflowing_text_mask_overlap() {
     assert!(overlaps(&mut s).is_empty(), "past the stroke nothing shows");
 }
 
+/// A repeated group used as a mask strokes every copy of its overflowing text: labels in the stroke
+/// below the last copy, past the first copy's stroke, collide, and past that stroke they do not.
+#[test]
+fn labels_in_the_stroke_below_a_repeated_text_mask_overlap() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let page = id(&ex(&mut s, "node.create", json!({"type": "frame", "width": 300, "height": 1200})));
+    let props =
+        json!({"fontSize": 120, "fill": "#000000", "textAutoResize": "none", "stroke": "#000000", "strokeWeight": 120, "strokeAlign": "outside"});
+    let p = json!({"type": "text", "parent": page, "x": 0, "y": 0, "width": 300, "height": 40, "text": "I\nI\nI\nI", "props": props});
+    let text = id(&ex(&mut s, "node.create", p));
+    let group = id(&ex(&mut s, "object.group", json!({"ids": [text]})));
+    ex(&mut s, "node.set", json!({"id": group, "props": {"isMask": true, "repeat": {"kind": "vertical", "count": 2, "offset": 200}}}));
+    let doc = s.doc().unwrap();
+    let node = doc.node(text).unwrap().clone();
+    let (layout, dy) = figcraft_text::layout_node(&node).unwrap();
+    let stem = figcraft_geom::Shape::bounding_box(&layout.glyphs.last().unwrap().path()) + figcraft_geom::Vec2::new(0.0, dy);
+    let mut last = figcraft_geom::Affine::IDENTITY;
+    figcraft_doc::each_repeat(doc, doc.node(group).unwrap(), |t| last = t);
+    let first = stem;
+    let stem = figcraft_geom::transform_rect_bbox(last, stem);
+    // In the stroke under the last copy's last letter, past the stroke of the first copy.
+    let y = stem.y1 + 30.0;
+    assert!(y > first.y1 + 120.0, "the labels sit in the last copy's stroke only: {first:?} {stem:?}");
+    let under = label_at(&mut s, page, stem.center().x - 7.0, y, "ab");
+    let over = label_at(&mut s, page, stem.center().x - 5.0, y + 2.0, "ab");
+    assert_eq!(overlaps(&mut s), vec![over.0], "the last copy's stroke shows the labels");
+    for (t, dy) in [(under, 0.0), (over, 2.0)] {
+        ex(&mut s, "node.set", json!({"id": t, "props": {"y": stem.y1 + 140.0 + dy}}));
+    }
+    assert!(overlaps(&mut s).is_empty(), "past the stroke nothing shows");
+}
+
+/// A boolean group draws its combined shape, not its operands: text that cuts a shape does not
+/// collide with a label over the cut, and released from the group it draws and does.
+#[test]
+fn text_in_a_boolean_group_is_not_placed() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let page = id(&ex(&mut s, "node.create", json!({"type": "frame", "width": 300, "height": 100})));
+    let rect = id(&ex(
+        &mut s,
+        "node.create",
+        json!({"type": "rectangle", "parent": page, "x": 0, "y": 0, "width": 300, "height": 100, "props": {"fill": "#000000"}}),
+    ));
+    let text = label_at(&mut s, page, 20.0, 40.0, "abcdefgh");
+    let cut = id(&ex(&mut s, "bool.subtract", json!({"ids": [rect, text]})));
+    let label = label_at(&mut s, page, 22.0, 42.0, "abcdefgh");
+    assert!(overlaps(&mut s).is_empty(), "the subtracted text draws nothing");
+    ex(&mut s, "object.ungroup", json!({"ids": [cut]}));
+    assert_eq!(overlaps(&mut s), vec![label.0], "released, the text draws under the label");
+}
+
+/// Locked layers are looked at only by the placement rules, on a budget of their own: a thousand
+/// locked shapes neither stop an audit nor a repair of the layers after them at that limit, and a
+/// locked label past its frame is still found.
+#[test]
+fn locked_layers_do_not_use_up_the_node_limit() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let page = s.page().unwrap();
+    {
+        let doc = s.doc_mut().unwrap();
+        for i in 0..999 {
+            let id = doc.create(page, NodeKind::Rectangle, &format!("Reference {i}"), 0.0, 0.0, 1.0, 1.0).unwrap();
+            doc.get_mut(id).unwrap().locked = true;
+        }
+    }
+    let off_grid = id(&ex(
+        &mut s,
+        "node.create",
+        json!({"type": "frame", "name": "Off grid", "x": 0.0, "y": 0.0, "width": 100.0, "height": 40.0,
+               "props": {"layout": "vertical", "gap": 13}}),
+    ));
+    let frame = id(&ex(&mut s, "node.create", json!({"type": "frame", "x": 200, "width": 100, "height": 60})));
+    let label = label_at(&mut s, frame, 70.0, 20.0, "abcdefgh");
+    ex(&mut s, "node.set", json!({"id": label, "props": {"locked": true}}));
+    let r = ex(&mut s, "design.audit", json!({"scope": "page", "limit": 1_000, "rules": ["spacing.off-grid"]}));
+    assert_eq!(r["truncated"], false, "{r}");
+    assert_eq!(rule_nodes(&r, "spacing.off-grid"), vec![off_grid.0], "{r}");
+    let r = ex(&mut s, "design.audit", json!({"scope": "page", "limit": 1_000, "rules": ["layout.text-outside"]}));
+    assert_eq!((&r["truncated"], rule_nodes(&r, "layout.text-outside")), (&json!(false), vec![label.0]), "{r}");
+    let r = ex(&mut s, "design.fix", json!({"scope": "page", "limit": 1_000, "rules": ["spacing.off-grid"]}));
+    assert_eq!(r["changed"], 1, "{r}");
+}
+
 /// A locked layer still draws: locking a label, or its parent, keeps its placement findings,
 /// while hiding it clears them.
 #[test]

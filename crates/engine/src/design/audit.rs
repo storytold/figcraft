@@ -339,9 +339,9 @@ struct Ctx<'a> {
     overlap_unmeasured: usize,
     /// What each mask over placed text shows (see [`mask_region`]).
     masks: BTreeMap<NodeId, Option<figcraft_geom::BezPath>>,
-    /// Layers inside instances looked at for text placement, capped apart from the walk's nodes so
-    /// a measure no repair needs never stops the walk.
-    instance_layers: usize,
+    /// Layers inside instances, and locked layers, looked at for text placement, capped apart from
+    /// the walk's nodes so a measure no repair needs never stops the walk.
+    placement_layers: usize,
 }
 
 /// Walk `roots` and collect every finding. `design.audit` reports them; `design.fix` acts on the
@@ -377,7 +377,7 @@ pub(crate) fn collect(
         texts: Vec::new(),
         overlap_unmeasured: 0,
         masks: BTreeMap::new(),
-        instance_layers: 0,
+        placement_layers: 0,
     };
     for root in roots {
         ctx.walk(*root);
@@ -500,13 +500,26 @@ impl Ctx<'_> {
                 continue;
             }
             let locked = in_locked || n.locked;
-            // Past the limit what follows is unchecked: say so once a further auditable node
-            // exists, not for a hidden or missing node the walk would skip anyway.
-            if self.visited >= self.max_nodes {
-                self.truncated = true;
-                return;
+            if locked {
+                // A locked layer is left alone, but it still draws: only the read-only placement
+                // rules look at it, on their own budget, so it never stops the audit or a repair.
+                if !self.settings.checks("layout.text-outside") && !self.settings.checks("layout.text-overlap") {
+                    continue;
+                }
+                if self.placement_layers >= self.max_nodes {
+                    self.placed_unmeasured += 1;
+                    continue;
+                }
+                self.placement_layers += 1;
+            } else {
+                // Past the limit what follows is unchecked: say so once a further auditable node
+                // exists, not for a hidden or missing node the walk would skip anyway.
+                if self.visited >= self.max_nodes {
+                    self.truncated = true;
+                    return;
+                }
+                self.visited += 1;
             }
-            self.visited += 1;
             let name = label(n);
             let path = if parent.is_empty() { name } else { format!("{parent} / {name}") };
             if !locked && !n.is_page() {
@@ -515,8 +528,6 @@ impl Ctx<'_> {
                 && let NodeKind::Text(t) = &n.kind
                 && !t.characters.trim().is_empty()
             {
-                // A locked layer is left alone, but it still draws: only the read-only placement
-                // rules look at it.
                 self.check_text_placement(n, &path);
             }
             // An instance's children mirror its main component; audit the main where it lives.
@@ -543,12 +554,12 @@ impl Ctx<'_> {
             if !n.visible || n.opacity <= 0.001 {
                 continue;
             }
-            if self.instance_layers >= self.max_nodes {
+            if self.placement_layers >= self.max_nodes {
                 // At least one more layer, which may hold text, was not measured.
                 self.placed_unmeasured += 1;
                 return;
             }
-            self.instance_layers += 1;
+            self.placement_layers += 1;
             let path = format!("{parent} / {}", label(n));
             if let NodeKind::Text(t) = &n.kind
                 && !t.characters.trim().is_empty()
@@ -995,7 +1006,7 @@ impl Ctx<'_> {
         }
         // Each copy the repeated groups round it draw counts as one placed text; one past the limit
         // is enough to say some were not measured.
-        let copies = repeat_copies(self.doc, n, MAX_TEXT_PLACED.saturating_sub(self.placed) + 1);
+        let copies = repeat_copies(self.doc, n, None, MAX_TEXT_PLACED.saturating_sub(self.placed) + 1);
         let mut lines = None;
         let mut out = [("left", 0.0), ("top", 0.0), ("right", 0.0), ("bottom", 0.0)];
         let world = self.doc.world_transform(n.id);
@@ -1394,12 +1405,13 @@ fn overlap_group(doc: &Document, n: &Node) -> NodeId {
 }
 
 /// Whether `n` does not render: it or a layer above it (also above the audited layers) is
-/// invisible, a section that hides its contents, or a mask that does not show itself.
+/// invisible, a section that hides its contents, a mask that does not show itself, or a boolean
+/// group, which draws its combined shape instead of its operands.
 fn not_drawn(doc: &Document, n: &Node) -> bool {
     let mut node = Some(n);
     for _ in 0..256 {
         let Some(p) = node else { return false };
-        if !p.visible || p.opacity <= 0.001 || p.hides_contents() || p.is_mask && !p.show_mask {
+        if !p.visible || p.opacity <= 0.001 || p.hides_contents() || p.is_mask && !p.show_mask || matches!(p.kind, NodeKind::BooleanOp { .. }) {
             return true;
         }
         node = p.parent.and_then(|id| doc.node(id));
@@ -1430,13 +1442,14 @@ fn paint_key(doc: &Document, n: &Node, copy: &[(figcraft_geom::Affine, usize)]) 
 /// Each copy of `n` that the repeated groups round it draw, in drawing order, at most `limit`.
 /// A copy holds, for each layer above `n` (0: its parent), the page map that moves what that
 /// layer draws inside it from where the document places it to the copy, and which of that
-/// layer's copies of its children it is in. Outside repeats: one copy, all identities.
-fn repeat_copies(doc: &Document, n: &Node, limit: usize) -> Vec<Vec<(figcraft_geom::Affine, usize)>> {
+/// layer's copies of its children it is in. Outside repeats: one copy, all identities. With
+/// `top`, only the repeats of the layers up to and including it (none when `n` is `top`).
+fn repeat_copies(doc: &Document, n: &Node, top: Option<NodeId>, limit: usize) -> Vec<Vec<(figcraft_geom::Affine, usize)>> {
     let mut above = Vec::new();
-    let mut parent = n.parent;
+    let mut parent = if top == Some(n.id) { None } else { n.parent };
     while let Some(p) = parent.and_then(|id| doc.node(id)).filter(|_| above.len() < 256) {
         above.push(p);
-        parent = if p.is_page() { None } else { p.parent };
+        parent = if p.is_page() || top == Some(p.id) { None } else { p.parent };
     }
     let mut copies = vec![Vec::with_capacity(above.len())];
     // Outermost first, each layer's maps inside the ones around it, as the renderer nests them.
@@ -1488,6 +1501,7 @@ fn paints(p: &Paint) -> bool {
 
 /// Where the text in `m`'s subtree paints around its glyphs, in page coordinates: the renderer's
 /// paint bounds take in glyphs past a text box, but not the stroke and effects drawn around them.
+/// Each copy the repeated groups in `m` (and `m` itself) draw counts.
 fn text_ink_reach(doc: &Document, m: &Node) -> Option<figcraft_geom::Rect> {
     doc.subtree(m.id)
         .into_iter()
@@ -1497,7 +1511,12 @@ fn text_ink_reach(doc: &Document, m: &Node) -> Option<figcraft_geom::Rect> {
             let (l, dy) = figcraft_text::layout_node(n)?;
             let ink = (l.ink_bounds()? + figcraft_geom::Vec2::new(0.0, dy)).inflate(n.outline_reach(), n.outline_reach());
             let effects = n.effect_paint_reach();
-            Some(figcraft_geom::transform_rect_bbox(doc.world_transform(n.id), ink).inflate(effects, effects))
+            let world = doc.world_transform(n.id);
+            repeat_copies(doc, n, Some(m.id), MAX_TEXT_PLACED)
+                .iter()
+                .map(|c| c.first().map_or(figcraft_geom::Affine::IDENTITY, |c| c.0) * world)
+                .map(|t| figcraft_geom::transform_rect_bbox(t, ink).inflate(effects, effects))
+                .reduce(|a, b| a.union(b))
         })
         .reduce(|a, b| a.union(b))
 }
