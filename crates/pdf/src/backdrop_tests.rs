@@ -90,3 +90,17 @@ fn pdf_places_the_backdrop_image() {
     d.get_mut(pane).unwrap().effects = vec![Effect::layer_blur()];
     assert!(both > images(&d, f), "{both}");
 }
+
+#[test]
+fn backdrop_renders_stop_once_the_export_budget_is_spent() {
+    let (d, f, pane) = scene(EffectKind::BackgroundBlur(figcraft_doc::Blur::uniform(12.0)));
+    let opts = PdfOptions::default();
+    let mut ex = Exporter::new(&d, &opts);
+    let b = figcraft_render::export_bounds(&d, f).unwrap();
+    ex.page_origin = Affine::translate((-b.x0, -b.y0));
+    ex.page_rect = b;
+    ex.page_ids = vec![f];
+    assert!(ex.backdrop_pixels(pane).is_some());
+    ex.backdrop_px.set(crate::draw::MAX_BACKDROP_PIXELS);
+    assert!(ex.backdrop_pixels(pane).is_none(), "no more backdrop renders once the budget is used");
+}

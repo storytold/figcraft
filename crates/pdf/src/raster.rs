@@ -121,7 +121,7 @@ impl Exporter<'_> {
         let Some(view) = figcraft_render::raster_bounds(doc, id).and_then(|b| self.raster_view(b)) else { return };
         let in_mask = self.masking > self.mask_scope;
         // Otherwise its backdrop effects are placed separately (see `backdrop`).
-        let pix = if with_backdrop {
+        let pix = if with_backdrop && self.charge_backdrop(&view) {
             // Nothing is exported past the page's edge (the renderer's export ends there too).
             backdrop::render_with_backdrop(doc, &self.page_ids, id, &view, Some(self.page_rect), in_mask)
         } else {
@@ -147,9 +147,22 @@ impl Exporter<'_> {
         Some(Raster::new(&pix, Self::view_rect(&view), self.ink()))
     }
 
+    /// Count `view`'s pixels against the export's backdrop budget; false when it is spent.
+    pub(crate) fn charge_backdrop(&self, view: &View) -> bool {
+        let used = self.backdrop_px.get().saturating_add(u64::from(view.width) * u64::from(view.height));
+        if used > crate::draw::MAX_BACKDROP_PIXELS {
+            return false;
+        }
+        self.backdrop_px.set(used);
+        true
+    }
+
     /// [`Exporter::backdrop`]'s pixels and the page area they cover.
     pub(crate) fn backdrop_pixels(&self, id: NodeId) -> Option<(Pixmap, View)> {
         let view = self.raster_view(backdrop::shape_bounds(self.doc, id)?)?;
+        if !self.charge_backdrop(&view) {
+            return None;
+        }
         // Nothing is exported past the page's edge (the renderer's export ends there too).
         let fx = backdrop::effects_beneath(self.doc, &self.page_ids, id, &view, Some(self.page_rect))?;
         Some((fx, view))
