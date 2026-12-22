@@ -367,8 +367,11 @@ it came and the first step that gave it. Steps whose result is more than an id a
 {"summary":{"missingFonts":[{"family":"Brand Sans","layers":40,"shownIn":["Inter"]}],"named":{"card":2},"pages":[{"layers":900,"name":"Page 1"}],"steps":900,"warnings":[{"count":40,"firstStep":3,"warning":"Brand Sans isn't installed: …"}]}}
 ```
 
-In either form, the steps' warnings are also written to stderr once the script is through, each once:
-`warning: <text> (40 times, first in step 3)`.
+In either form, the steps' warnings (those of the steps inside a `command.batch` step too, counted
+on that step) are also written to stderr once the script is through, each once, even when saving
+`--out` then fails: `warning: <text> (3 times, first in step 3)`. A missing font's warning adds how
+many layers use the font and what they draw in: `warning: Brand Sans isn't installed: … (step 3; 40
+layers draw in Inter)`.
 
 To keep going past a failed command, make a step a `command.batch` with `"onError": "continue"`
 ([MCP server](mcp.md) has the rules). If a later top-level step fails, FigCraft rolls back that
