@@ -572,6 +572,8 @@ fn fix_darkens_low_contrast_text() {
 
 #[test]
 fn reports_text_that_overflows_its_box() {
+    // Measure with system fonts when the optional craft-fonts checkout is absent.
+    figcraft_text::scan_system_fonts();
     let mut s = Session::new();
     let t = id(&ex(
         &mut s,
@@ -1328,4 +1330,96 @@ fn a_selection_audit_says_it_did_not_check_the_page() {
     assert!(r["note"].as_str().is_some_and(|n| n.contains("page")), "{r}");
     let page = ex(&mut s, "design.audit", json!({"scope": "page"}));
     assert!(page.get("note").is_none(), "{page}");
+}
+
+/// A small text at `x, y` in `parent`, for the overlap checks.
+fn label_at(s: &mut Session, parent: NodeId, x: f64, y: f64, words: &str) -> NodeId {
+    let p = json!({"type": "text", "parent": parent, "x": x, "y": y, "text": words, "props": {"fontSize": 12}});
+    id(&ex(s, "node.create", p))
+}
+
+fn overlaps(s: &mut Session) -> Vec<u64> {
+    rule_nodes(&ex(s, "design.audit", json!({"scope": "page", "rules": ["layout.text-overlap"]})), "layout.text-overlap")
+}
+
+/// Lines are compared one by one: a label in the blank beside a heading's short second line is
+/// clear of it, and moved onto that line it is not.
+#[test]
+fn a_label_beside_a_shorter_line_does_not_overlap() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let page = id(&ex(&mut s, "node.create", json!({"type": "frame", "width": 600, "height": 200})));
+    let p = json!({"type": "text", "parent": page, "x": 0, "y": 0, "text": "A much wider first line of heading\nOk", "props": {"fontSize": 20}});
+    id(&ex(&mut s, "node.create", p));
+    let label = label_at(&mut s, page, 150.0, 32.0, "Note");
+    assert!(overlaps(&mut s).is_empty());
+    ex(&mut s, "node.set", json!({"id": label, "props": {"x": 2}}));
+    assert_eq!(overlaps(&mut s), vec![label.0]);
+}
+
+/// Labels keep their own shape when their frame turns: rows that are apart stay apart.
+#[test]
+fn separated_labels_rotated_together_do_not_overlap() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let frame = id(&ex(&mut s, "node.create", json!({"type": "frame", "width": 300, "height": 300})));
+    label_at(&mut s, frame, 100.0, 100.0, "A longer row label");
+    let second = label_at(&mut s, frame, 100.0, 130.0, "A longer row label");
+    ex(&mut s, "node.set", json!({"id": frame, "props": {"rotation": 45}}));
+    assert!(overlaps(&mut s).is_empty());
+    ex(&mut s, "node.set", json!({"id": second, "props": {"y": 106}}));
+    assert_eq!(overlaps(&mut s), vec![second.0]);
+}
+
+/// A clipping frame cuts text to its outline, rounded corners included: labels in the cut-off
+/// corner of a round frame do not show, so they do not collide; inside it they do.
+#[test]
+fn labels_clipped_away_by_a_round_frame_do_not_overlap() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let p = json!({"type": "frame", "width": 200, "height": 200, "props": {"cornerRadius": 100, "clipsContent": true}});
+    let frame = id(&ex(&mut s, "node.create", p));
+    let under = label_at(&mut s, frame, 0.0, 0.0, "ab");
+    let over = label_at(&mut s, frame, 2.0, 2.0, "ab");
+    assert!(overlaps(&mut s).is_empty());
+    for (t, x) in [(under, 90.0), (over, 92.0)] {
+        ex(&mut s, "node.set", json!({"id": t, "props": {"x": x, "y": x}}));
+    }
+    assert_eq!(overlaps(&mut s), vec![over.0]);
+}
+
+/// Text that does not render is not checked: inside a section that hides its contents, or beneath
+/// a hidden frame even when the audit starts below it.
+#[test]
+fn text_hidden_by_an_ancestor_is_not_placed() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let section = id(&ex(&mut s, "node.create", json!({"type": "section", "width": 300, "height": 300})));
+    label_at(&mut s, section, 10.0, 10.0, "Stacked");
+    label_at(&mut s, section, 12.0, 12.0, "Stacked");
+    assert_eq!(overlaps(&mut s).len(), 1, "the stack is found while the section shows it");
+    ex(&mut s, "node.set", json!({"id": section, "props": {"sectionContentsHidden": true}}));
+    assert!(overlaps(&mut s).is_empty());
+
+    let frame = id(&ex(&mut s, "node.create", json!({"type": "frame", "x": 400, "width": 100, "height": 100})));
+    let a = label_at(&mut s, frame, 10.0, 10.0, "Stacked");
+    let b = label_at(&mut s, frame, 12.0, 90.0, "Runs out");
+    ex(&mut s, "node.set", json!({"id": frame, "props": {"visible": false}}));
+    let r = ex(&mut s, "design.audit", json!({"ids": [a, b], "rules": ["layout.text-overlap", "layout.text-outside"]}));
+    assert!(rules(&r).is_empty(), "{r}");
+}
+
+/// A fix over a scope whose overlap comparison was capped says its tallies are partial.
+#[test]
+fn fix_tallies_name_the_capped_rules() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    for _ in 0..40 {
+        ex(&mut s, "text.create", json!({"text": "Stacked", "x": 0, "y": 0}));
+    }
+    let r = ex(&mut s, "design.fix", json!({"scope": "page", "dryRun": true}));
+    for tally in ["before", "after"] {
+        let unchecked = r[tally]["unchecked"].as_array().unwrap();
+        assert!(unchecked.iter().any(|u| u["rule"] == "layout.text-overlap" && u["reason"] == "measure-cap"), "{r}");
+    }
 }

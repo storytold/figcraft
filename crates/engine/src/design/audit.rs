@@ -8,9 +8,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use figcraft_color::{BlendMode, Color, Gradient, Hsb, Paint, PaintKind};
 use figcraft_doc::{
-    CollectionId, DesignPreset, Document, Effect, EffectKind, LayoutMode, ModeId, Node, NodeId, NodeKind, Shadow, Sizing, StrokeAlign,
+    BoolOp, CollectionId, DesignPreset, Document, Effect, EffectKind, LayoutMode, ModeId, Node, NodeId, NodeKind, Shadow, Sizing, StrokeAlign,
     TextAutoResize, TextData, VariableValue,
 };
+use figcraft_geom::Shape;
 use serde_json::{Map, Value, json};
 
 use crate::cmd::lists::paint_binding_key;
@@ -34,6 +35,8 @@ const MAX_BACKDROP_SCAN: usize = 512;
 const MAX_TEXT_PLACED: usize = 2_000;
 /// Most overlap findings one audit builds; a pile of stacked text would otherwise make millions.
 const MAX_OVERLAP_FINDINGS: usize = 500;
+/// Most pairs of texts whose bounds meet that one audit compares line by line (a path operation each).
+const MAX_OVERLAP_TESTS: usize = 20_000;
 /// How far, in px, text may pass a frame edge or another text before it counts: touching is fine.
 const EDGE_SLACK: f64 = 0.5;
 
@@ -234,6 +237,9 @@ struct PlacedText {
     group: NodeId,
     /// Walk order, which is paint order: the later one is drawn on top.
     order: usize,
+    /// Where its lines show on the page: each line's box, transformed, cut to its clipping frames.
+    region: figcraft_geom::BezPath,
+    /// `region`'s page-aligned bounds, to skip pairs that cannot meet.
     bounds: figcraft_geom::Rect,
 }
 
@@ -412,26 +418,7 @@ pub(crate) fn run(
         *by_rule.entry(f.rule).or_default() += 1;
     }
     let findings: Vec<Value> = shown.into_iter().map(Finding::json).collect();
-    // What the walk could not check, by rule: past the node limit it looked at nothing more, and
-    // past a measure cap it saw layers without measuring them. A gate reads this list, so a new
-    // cap somewhere in the walk fails it without a second place to remember.
-    let mut unchecked: Vec<Value> = Vec::new();
-    if report.truncated {
-        for r in super::rules::RULES.iter().filter(|r| settings.enabled(r.id)) {
-            unchecked.push(json!({"rule": r.id, "reason": "truncated"}));
-        }
-    } else {
-        for (rule, layers) in [
-            ("layout.text-overflow", report.text_unmeasured),
-            ("layout.clipped", report.frames_unmeasured),
-            ("layout.text-outside", report.placed_unmeasured),
-            ("layout.text-overlap", report.placed_unmeasured + report.overlap_unmeasured),
-        ] {
-            if layers > 0 && settings.enabled(rule) {
-                unchecked.push(json!({"rule": rule, "reason": "measure-cap", "layers": layers}));
-            }
-        }
-    }
+    let mut unchecked = unchecked(&report, &settings);
     // A gate that names a rule the file turned off, or that its preset leaves out, asks for a
     // check the run does not do: named here, so the gate can refuse instead of passing on
     // evidence it never gathered. Only explicitly named rules count — a run without a filter is
@@ -473,6 +460,25 @@ pub(crate) fn run(
         }
     }
     out
+}
+
+/// What the walk could not check, by rule: past the node limit it looked at nothing more, and
+/// past a measure cap it saw layers without measuring them. A gate reads this list, so a new
+/// cap somewhere in the walk fails it without a second place to remember.
+pub(crate) fn unchecked(report: &Report, settings: &Settings) -> Vec<Value> {
+    if report.truncated {
+        return super::rules::RULES.iter().filter(|r| settings.enabled(r.id)).map(|r| json!({"rule": r.id, "reason": "truncated"})).collect();
+    }
+    [
+        ("layout.text-overflow", report.text_unmeasured),
+        ("layout.clipped", report.frames_unmeasured),
+        ("layout.text-outside", report.placed_unmeasured),
+        ("layout.text-overlap", report.placed_unmeasured + report.overlap_unmeasured),
+    ]
+    .into_iter()
+    .filter(|(rule, layers)| *layers > 0 && settings.enabled(rule))
+    .map(|(rule, layers)| json!({"rule": rule, "reason": "measure-cap", "layers": layers}))
+    .collect()
 }
 
 impl Ctx<'_> {
@@ -936,7 +942,7 @@ impl Ctx<'_> {
     fn check_text_placement(&mut self, n: &Node, t: &TextData, path: &str) {
         let outside = self.settings.checks("layout.text-outside");
         let overlap = self.settings.checks("layout.text-overlap");
-        if !outside && !overlap {
+        if !outside && !overlap || hidden_by_ancestor(self.doc, n) {
             return;
         }
         if self.placed >= MAX_TEXT_PLACED {
@@ -945,11 +951,13 @@ impl Ctx<'_> {
             return;
         }
         self.placed += 1;
-        let drawn = drawn_text_rect(n, t);
+        let lines = drawn_text_rects(n, t);
         let world = self.doc.world_transform(n.id);
         if outside && let Some(frame) = containing_frame(self.doc, n) {
             // In the frame's own coordinates, so a rotated frame keeps its sides.
-            let b = figcraft_geom::transform_rect_bbox(self.doc.world_transform(frame.id).inverse() * world, drawn);
+            let to_frame = self.doc.world_transform(frame.id).inverse() * world;
+            let b =
+                lines.iter().map(|r| figcraft_geom::transform_rect_bbox(to_frame, *r)).reduce(|a, r| a.union(r)).unwrap_or_else(|| n.local_rect());
             let f = frame.local_rect();
             let out: Vec<(&str, f64)> = [("left", f.x0 - b.x0), ("top", f.y0 - b.y0), ("right", b.x1 - f.x1), ("bottom", b.y1 - f.y1)]
                 .into_iter()
@@ -968,10 +976,22 @@ impl Ctx<'_> {
                 );
             }
         }
-        if overlap && let Some(bounds) = clipped_by_frames(self.doc, n, figcraft_geom::transform_rect_bbox(world, drawn)) {
-            let order = self.texts.len();
-            let group = overlap_group(self.doc, n);
-            self.texts.push(PlacedText { id: n.id, path: path.to_string(), name: label(n), group, order, bounds });
+        if overlap {
+            let mut region = figcraft_geom::BezPath::new();
+            for r in &lines {
+                region.extend(world * r.to_path(0.1));
+            }
+            match clipped_by_frames(self.doc, n, region) {
+                Ok(Some(region)) => {
+                    let order = self.texts.len();
+                    let group = overlap_group(self.doc, n);
+                    let bounds = region.bounding_box();
+                    self.texts.push(PlacedText { id: n.id, path: path.to_string(), name: label(n), group, order, region, bounds });
+                }
+                Ok(None) => {}
+                // Not compared: an assertion on this rule cannot prove a pass.
+                Err(_) => self.overlap_unmeasured += 1,
+            }
         }
     }
 
@@ -981,21 +1001,31 @@ impl Ctx<'_> {
     fn check_overlaps(&mut self) {
         let mut texts = std::mem::take(&mut self.texts);
         texts.sort_by(|a, b| a.group.cmp(&b.group).then(a.bounds.y0.total_cmp(&b.bounds.y0)));
-        let mut found = 0;
+        let (mut found, mut tested) = (0, 0);
         for (i, a) in texts.iter().enumerate() {
             for b in &texts[i + 1..] {
                 if b.group != a.group || b.bounds.y0 >= a.bounds.y1 - EDGE_SLACK {
                     break;
                 }
-                let width = a.bounds.x1.min(b.bounds.x1) - a.bounds.x0.max(b.bounds.x0);
-                let height = a.bounds.y1.min(b.bounds.y1) - b.bounds.y0;
-                if !(width > EDGE_SLACK && height > EDGE_SLACK) {
+                if a.bounds.x1.min(b.bounds.x1) - a.bounds.x0.max(b.bounds.x0) <= EDGE_SLACK {
                     continue;
                 }
-                if found >= MAX_OVERLAP_FINDINGS {
+                if found >= MAX_OVERLAP_FINDINGS || tested >= MAX_OVERLAP_TESTS {
                     // The rest were not compared: an assertion on this rule cannot prove a pass.
                     self.overlap_unmeasured += texts.len() - i;
                     return;
+                }
+                tested += 1;
+                // Line by line where they show: the blank beside a short line, or between rotated
+                // lines, is no overlap.
+                let Ok(shared) = figcraft_pathops::boolean_step(&a.region, &b.region, BoolOp::Intersect) else {
+                    self.overlap_unmeasured += 1;
+                    continue;
+                };
+                let shared = shared.bounding_box();
+                let (width, height) = (shared.width(), shared.height());
+                if !(width > EDGE_SLACK && height > EDGE_SLACK) {
+                    continue;
                 }
                 found += 1;
                 let (upper, lower) = if b.order > a.order { (b, a) } else { (a, b) };
@@ -1285,8 +1315,27 @@ fn overlap_group(doc: &Document, n: &Node) -> NodeId {
     group.unwrap_or(n.id)
 }
 
-/// `rect` (page coordinates) cut to every clipping frame round `n`; `None` when too little shows.
-fn clipped_by_frames(doc: &Document, n: &Node, mut rect: figcraft_geom::Rect) -> Option<figcraft_geom::Rect> {
+/// Whether a layer above `n`, also above the audited layers, hides it: an invisible one, or a
+/// section that hides its contents.
+fn hidden_by_ancestor(doc: &Document, n: &Node) -> bool {
+    let mut parent = n.parent;
+    for _ in 0..256 {
+        let Some(p) = parent.and_then(|id| doc.node(id)) else { return false };
+        if !p.visible || p.opacity <= 0.001 || p.hides_contents() {
+            return true;
+        }
+        parent = p.parent;
+    }
+    false
+}
+
+/// `region` (page coordinates) cut to the outline of every clipping frame round `n`, rounded
+/// corners and rotation included; `None` when too little shows.
+fn clipped_by_frames(
+    doc: &Document,
+    n: &Node,
+    mut region: figcraft_geom::BezPath,
+) -> Result<Option<figcraft_geom::BezPath>, figcraft_pathops::PathOpsError> {
     let mut parent = n.parent;
     for _ in 0..256 {
         let Some(p) = parent.and_then(|id| doc.node(id)) else { break };
@@ -1294,25 +1343,29 @@ fn clipped_by_frames(doc: &Document, n: &Node, mut rect: figcraft_geom::Rect) ->
             break;
         }
         if p.clip {
-            rect = rect.intersect(doc.world_bounds(p.id)?);
+            let outline = figcraft_doc::geometry::shape_path(p).unwrap_or_else(|| p.local_rect().to_path(0.1));
+            region = figcraft_pathops::boolean_step(&region, &(doc.world_transform(p.id) * outline), BoolOp::Intersect)?;
         }
         parent = p.parent;
     }
-    (rect.width() > EDGE_SLACK && rect.height() > EDGE_SLACK).then_some(rect)
+    let b = region.bounding_box();
+    Ok((b.width() > EDGE_SLACK && b.height() > EDGE_SLACK).then_some(region))
 }
 
-/// The area a text layer's lines take in its own coordinates, as laid out and aligned in its box
+/// The boxes a text layer's lines take in its own coordinates, as laid out and aligned in its box
 /// (vertical alignment too); its box when nothing lays out or the text runs along a path.
-fn drawn_text_rect(n: &Node, t: &TextData) -> figcraft_geom::Rect {
+fn drawn_text_rects(n: &Node, t: &TextData) -> Vec<figcraft_geom::Rect> {
     let laid = if t.path.is_none() { figcraft_text::layout_node(n) } else { None };
-    laid.and_then(|(l, dy)| {
-        l.lines
-            .iter()
-            .filter(|line| line.width > 0.0)
-            .map(|line| figcraft_geom::Rect::new(line.x, dy + line.top, line.x + line.width, dy + line.top + line.height))
-            .reduce(|a, b| a.union(b))
-    })
-    .unwrap_or_else(|| n.local_rect())
+    let lines: Vec<figcraft_geom::Rect> = laid
+        .map(|(l, dy)| {
+            l.lines
+                .iter()
+                .filter(|line| line.width > 0.0)
+                .map(|line| figcraft_geom::Rect::new(line.x, dy + line.top, line.x + line.width, dy + line.top + line.height))
+                .collect()
+        })
+        .unwrap_or_default();
+    if lines.is_empty() { vec![n.local_rect()] } else { lines }
 }
 
 /// A colour that reads as an accent: enough chroma to be a hue rather than a neutral, and neither
