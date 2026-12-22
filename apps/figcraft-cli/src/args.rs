@@ -257,13 +257,21 @@ pub struct RunArgs {
     pub roots: RootArgs,
 }
 
-/// List every command with its label, shortcut, undoable flag (*) and parameters
+/// List command ids and labels by prefix, or show commands with their label, shortcut, undoable
+/// flag (*) and parameters
 #[derive(Args)]
 pub struct CommandsArgs {
-    /// Print JSON
+    /// Show these commands with their parameters (exit 1 for an unknown id)
+    #[arg(value_name = "ID", conflicts_with_all = ["filter", "all"])]
+    pub ids: Vec<String>,
+    /// Every command with its parameters
+    #[arg(long)]
+    pub all: bool,
+    /// Print JSON: every command with its parameters, or the IDs given
     #[arg(long)]
     pub json: bool,
-    /// Only the commands whose id, label or parameters contain this text
+    /// Only the commands whose id or label contains this text (else whose parameters do); a few
+    /// matches show their parameters. With --all or --json, the parameters always count
     #[arg(long, value_name = "TEXT")]
     pub filter: Option<String>,
 }

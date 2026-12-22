@@ -248,12 +248,23 @@ pub(super) fn set(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = s.doc_mut()?;
     let before = crate::cmd::styles::bound_before(doc, &ids);
     let mut ids = ids;
-    if props.contains_key("absoluteRotation") {
-        // A page angle depends on the parents': turn a selected parent before the layers in it.
-        ids.sort_by_key(|i| doc.ancestors(*i).len());
+    // When the edit gives every frame its own size, its parent still places it, but only
+    // its own resize should scale its descendants.
+    let size_frames = ids.len() > 1
+        && props.len() == 2
+        && (props.contains_key("width") || props.contains_key("w"))
+        && (props.contains_key("height") || props.contains_key("h"))
+        && ids.iter().all(|i| doc.node(*i).is_some_and(|n| matches!(n.kind, NodeKind::Frame)));
+    let mut explicit = if size_frames { ids.iter().map(|&id| (id, None)).collect() } else { Default::default() };
+    if size_frames || props.contains_key("absoluteRotation") {
+        // Constraint positions and page angles depend on the parents.
+        ids.sort_by_cached_key(|i| doc.ancestors(*i).len());
     }
     for i in ids {
-        crate::cmd::props::apply("node.set", doc, i, skipped.get(&i).unwrap_or(&props))?;
+        crate::cmd::props::apply_except("node.set", doc, i, skipped.get(&i).unwrap_or(&props), &mut explicit)?;
+        if let Some(Some(position)) = explicit.remove(&i) {
+            position.apply(doc, i);
+        }
     }
     crate::cmd::styles::detach_edited(doc, &before);
     if let Some(o) = pivot {
@@ -409,6 +420,7 @@ pub(super) fn reparent(s: &mut Session, p: &Value, cmd: &str, keep_order: bool) 
     let ids = req_targets(cmd, s, p)?;
     let parent = req_id(cmd, p, "parent")?;
     let index = opt_index(cmd, p, "index")?;
+    let before = s.ds()?.doc.clone();
     let doc = s.doc_mut()?;
     if doc.node(parent).is_some_and(|n| n.markdown.is_some()) {
         return Err(bad(cmd, crate::markdown_doc::NO_LAYERS_IN));
@@ -424,6 +436,7 @@ pub(super) fn reparent(s: &mut Session, p: &Value, cmd: &str, keep_order: bool) 
         let at = above.and_then(|a| doc.node(parent)?.children.iter().position(|c| *c == a));
         doc.reparent(*i, parent, at)?;
     }
+    crate::library::count_slot_entries(doc, &before, &ids);
     ok()
 }
 

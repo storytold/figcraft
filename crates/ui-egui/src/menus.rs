@@ -22,6 +22,8 @@ mod tree;
 pub(crate) use clipboard::decode_pasted_image;
 pub use clipboard::paste;
 pub(crate) use clipboard::paste_event;
+#[cfg(test)]
+pub(crate) use clipboard::paste_from_menu;
 use clipboard::text_layers_text;
 pub(crate) use clipboard::{paste_mind_image, paste_mind_list, paste_mind_topics};
 use palette::palette;
@@ -125,6 +127,7 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         }
         // Layers marked on their smart-selection rings duplicate in line, making room in the row.
         "edit.duplicate" if app.ui_context.clone().is_some_and(|ctx| crate::selection_spacing::duplicate_marked(app, &ctx)) => {}
+        "library.acceptUpdates" => crate::assets_panel::open_update_review(app),
         "file.open" => app.open_dialog(),
         // From the keyboard, a menu or the Actions palette, typing goes on in what was made.
         "board.nextSticky" | "board.mindMapAdd" | "board.mindMap" | "board.codeBlock" => {
@@ -231,7 +234,7 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         "edit.findReplace" => app.ui.find = Some(Default::default()),
         // The Actions palette invokes commands without parameters. These values are edited in
         // Preferences; sending an empty object would either fail or silently reset a preference.
-        "pref.language" | "pref.userName" | "pref.publishServer" | "pref.nudge" | "pref.accentColor" => {
+        "pref.language" | "pref.userName" | "pref.publishServer" | "pref.nudge" | "pref.accentColor" | "pref.toolForeground" => {
             app.run("app.preferences", json!({}));
         }
         // The file name in the left panel's header turns into its editor, the name selected.
@@ -242,7 +245,13 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         }
         "text.link" => app.ui.menu_input = Some(crate::dialogs::MenuInput::Link(String::new())),
         "vector.offset" => app.ui.menu_input = Some(crate::dialogs::MenuInput::Offset(0.0)),
-        "vector.simplify" => app.ui.menu_input = Some(crate::dialogs::MenuInput::Simplify(crate::dialogs::SIMPLIFY_DEFAULT)),
+        "vector.simplify" => {
+            if app.simplify_refused() {
+                return;
+            }
+            let amount = crate::dialogs::SIMPLIFY_DEFAULT;
+            app.ui.menu_input = Some(crate::dialogs::MenuInput::Simplify { amount, preview: amount });
+        }
         "object.moveToPage" => app.ui.menu_input = Some(crate::dialogs::MenuInput::MoveToPage),
         "motion.fromStates" => app.ui.menu_input = Some(crate::dialogs::MenuInput::MotionFromStates),
         // The description is typed in the Agent tab's composer.
@@ -315,7 +324,7 @@ pub fn invoke(app: &mut FigApp, id: &str) {
                 app.ui.text_copy = rich;
             }
         }
-        "edit.paste" => paste(app, None, None),
+        "edit.paste" => clipboard::paste_from_menu(app, None),
         "edit.pasteReplace" => clipboard::paste_replace(app),
         "file.close" if app.session.ds().is_ok_and(|d| d.is_dirty() && d.branch_of.is_none()) => {
             crate::windows::ask_close_tab(app, app.session.active);
@@ -439,7 +448,7 @@ pub(crate) fn poll_gif_export(app: &mut FigApp) {
 }
 
 /// The page's Motion timeline in `format`: JSON at once, a video (`mp4`, `webm`) after a dialog
-/// asks its frame rate ([`crate::dialogs::MenuInput::VideoExport`], the timeline's to start with).
+/// asks its quality and frame rate ([`crate::dialogs::MenuInput::VideoExport`], the timeline's to start with).
 /// A video of `node` (a top-level frame) shows that frame alone, at its own size.
 pub(crate) fn export_motion(app: &mut FigApp, format: &'static str, node: Option<figcraft_doc::NodeId>) {
     #[cfg(not(target_arch = "wasm32"))]
@@ -447,7 +456,8 @@ pub(crate) fn export_motion(app: &mut FigApp, format: &'static str, node: Option
         let Ok(page) = app.session.page() else { return };
         let Ok(ds) = app.session.ds() else { return };
         let fps = ds.doc.timelines.get(&page).copied().unwrap_or_default().sanitized().fps;
-        app.ui.menu_input = Some(crate::dialogs::MenuInput::VideoExport { doc: ds.uid, page, format, fps, node });
+        app.ui.menu_input =
+            Some(crate::dialogs::MenuInput::VideoExport { doc: ds.uid, page, format, fps, quality: figcraft_format::video::DEFAULT_QUALITY, node });
         return;
     }
     // The browser version exports no video, so there is no frame to scope.
@@ -468,6 +478,7 @@ pub(crate) fn export_video_at(
     page: figcraft_doc::NodeId,
     format: &'static str,
     fps: u32,
+    quality: u8,
     node: Option<figcraft_doc::NodeId>,
 ) {
     let Ok(forward) = app.session.bring_forward(&json!(doc)) else {
@@ -477,7 +488,7 @@ pub(crate) fn export_video_at(
     let file = app.session.doc().ok();
     let name = node.and_then(|n| file?.node(n)).map(|n| n.name.clone());
     let name = name.or_else(|| file.map(|d| d.name.clone())).unwrap_or_else(|| "Untitled".into());
-    let mut params = json!({"format": format, "page": page.0, "fps": fps});
+    let mut params = json!({"format": format, "page": page.0, "fps": fps, "quality": quality});
     if let Some(node) = node {
         // The frame's box as designed, held still, not what it and its content cover over the timeline.
         params["node"] = json!(node.0);
@@ -1005,7 +1016,7 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                     if item(ui, label, sc, available(id), false, &t) {
                         if *id == "edit.paste" {
                             let p = app.to_page(pos);
-                            paste(app, None, Some((p.x, p.y)));
+                            clipboard::paste_from_menu(app, Some((p.x, p.y)));
                         } else {
                             invoke(app, id);
                         }

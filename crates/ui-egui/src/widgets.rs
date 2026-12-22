@@ -978,6 +978,18 @@ fn typed_number(text: &str, value: Option<f64>, suffix: &str, empty: Empty<'_>) 
     }
 }
 
+/// The value currently typed into a unitless field, for a live preview before the edit settles.
+pub(crate) fn number_draft(ui: &Ui, id: Id, value: f64) -> Option<f64> {
+    let text = multiline_draft(ui, id)?;
+    if ui.data(|d| d.get_temp::<String>(id.with("kept"))).as_ref() == Some(&text) {
+        return None;
+    }
+    match typed_number(&text, Some(value), "", Empty::Text(""))? {
+        Edit::All(FieldEdit::Set(v)) => Some(v),
+        _ => None,
+    }
+}
+
 fn finish_number_edit(ui: &mut Ui, id: Id, text: &str, value: Option<f64>, suffix: &str, empty: Empty<'_>) -> Option<Edit> {
     // An unchanged (possibly rounded) display is never written back. A Cmd/Ctrl-begun edit
     // retyped as it was still applies the value to the other sides of a padding field.

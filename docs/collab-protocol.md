@@ -543,7 +543,7 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   With another document in front (or before the welcome arrives), cursors show in page
   coordinates on whatever page you look at and nothing is outlined.
 - Colours and names: the host hands out the first free colour of an eight-colour palette and
-  "Guest N" to people without a name (Preferences ▸ Your name, `pref.userName`; also in the Share
+  "Guest N" to people without a name (Preferences ▸ Collaboration ▸ Your name, `pref.userName`; also in the Share
   popover and the Join dialog; a desktop start arrives named unless you have set one, because it
   takes the system account's name into that preference). Clearing it goes back to "Guest N" as
   before, with one exception worth knowing: clearing is not a lasting choice - the next desktop
@@ -1062,8 +1062,9 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   After the fetch, a file that has detached instances of the library's components sends
   `reportDetached` with its counts; the server keeps them beside the file's usage report (in the
   same `usage.json` entry, capped the same way) and answers `detached` with them. It sends
-  `reportInserted` the same way with the instances it has inserted (placed, pasted or duplicated;
-  not those nested in another instance). What either total grows past that file's highest counts
+  `reportInserted` the same way with the instances it has inserted (placed, pasted or duplicated,
+  not those nested in another instance; an instance swapped to a component, or one added to an
+  instance's slot, which counts the added component and not the one holding the slot). What either total grows past that file's highest counts
   in the current week, a Monday at 00:00 UTC, over all files (`actions.json`, a year of weeks,
   capped), and `actions` answers with those weeks. A file that holds copies of the library's
   styles or variables sends `reportAssets` with how many of its layers use each (at most 250 of
@@ -1137,7 +1138,7 @@ installing: [`plugins.md`](plugins.md#plugin-directories)):
   also open such a link. Other arguments are files, as paths or `file://` URLs.
 - **Windows**: the app registers itself per user as the opener of `figcraft://` under
   `HKEY_CURRENT_USER\Software\Classes\figcraft` (no administrator rights): the scheme, its icon
-  and `"<figcraft.exe>" "%1"`. Preferences ▸ **Open invite links in FigCraft** (and
+  and `"<figcraft.exe>" "%1"`. Preferences ▸ Collaboration ▸ **Open invite links in FigCraft** (and
   `collab.registerLinks {on?}`) turns it on or off; it defaults to on for installed builds, which
   register on first run, and off for builds from source (inside a Cargo build directory, or debug
   builds), which leave any registration alone. Turning it off removes only this copy's

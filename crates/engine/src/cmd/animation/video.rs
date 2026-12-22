@@ -6,13 +6,13 @@
 
 use super::LaidOutText;
 use super::smil::{export_setting, exported};
-use crate::cmd::file::{backdrop_layers, drawn_layers, export_area};
+use crate::cmd::file::{backdrop_layers, drawn_layers, export_area, quality_param};
 use crate::params::{boolean, num, opt_id, string};
 use crate::{EngineError, Result, Session, bad};
 use figcraft_doc::anim::motion::{self, TimelineSettings};
 use figcraft_doc::{Document, ExportSetting, ExportSize, NodeId};
 use figcraft_format::audio::Voice;
-use figcraft_format::video::{CodecId, MAX_SIDE, Mp4Encoder, Soundtrack, WebmWriter};
+use figcraft_format::video::{CodecId, DEFAULT_QUALITY, MAX_SIDE, Mp4Encoder, Soundtrack, WebmWriter};
 use figcraft_geom::{Affine, Rect};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -52,6 +52,8 @@ pub struct Job {
     page: NodeId,
     ids: Vec<NodeId>,
     webm: bool,
+    /// 1 to 100: a lower one compresses more.
+    quality: u8,
     setting: ExportSetting,
     scale: Option<f64>,
     fps: Option<u32>,
@@ -67,6 +69,7 @@ impl Job {
         crate::board::refuse_on_board(s, CMD)?;
         let (page, ids) = exported(s, p)?;
         let webm = string(p, "format").is_some_and(|f| f.trim().eq_ignore_ascii_case("webm"));
+        let quality = quality_param(CMD, p)?.unwrap_or(DEFAULT_QUALITY);
         // Both read file.export's PNG options (`contentsOnly`, `includeBoundingBox`); in a WebM, as
         // there, `size` (parsed into them) wins over `scale`.
         let setting = export_setting(p, "png")?;
@@ -80,7 +83,7 @@ impl Job {
             (true, Some(n)) if doc.node(n).is_some_and(|n| !n.is_page()) => Some(n),
             (true, _) => return Err(bad(CMD, "`nodeBox` needs a `node` that is a layer, not a page")),
         };
-        Ok(Job { doc, page, ids, webm, setting, scale, fps, fixed, path: string(p, "path").map(PathBuf::from) })
+        Ok(Job { doc, page, ids, webm, quality, setting, scale, fps, fixed, path: string(p, "path").map(PathBuf::from) })
     }
 
     /// The job, writing its video to `path`.
@@ -95,7 +98,7 @@ impl Job {
         let (doc, page, ids) = (&self.doc, self.page, &self.ids);
         // A scale always, but in a WebM given a `size`.
         let frames = Frames::new(doc, page, ids, self.setting, self.scale, self.fps, self.fixed)?;
-        let v = if self.webm { webm(frames, progress)? } else { mp4(frames, progress)? };
+        let v = if self.webm { webm(frames, self.quality, progress)? } else { mp4(frames, self.quality, progress)? };
         let mut r = json!({"format": if self.webm { "webm" } else { "mp4" }, "frames": v.frames, "fps": v.fps, "width": v.width, "height": v.height});
         if self.webm {
             r["warnings"] = json!(v.warnings);
@@ -133,11 +136,11 @@ fn deliver(path: Option<PathBuf>, bytes: &[u8], mut r: Value) -> Result<Value> {
 
 /// `frames` (see [`Frames::new`]) as an H.264 MP4 with the page's sound as AAC. `progress` hears
 /// (frames drawn, frames in all) after each frame.
-pub fn mp4(frames: Frames, progress: &dyn Fn(u32, u32)) -> Result<Video> {
+pub fn mp4(frames: Frames, quality: u8, progress: &dyn Fn(u32, u32)) -> Result<Video> {
     let (doc, page) = (frames.doc, frames.page);
     let timeline = frames.timeline;
     let (sound, warnings) = soundtrack(doc, page, timeline.duration_ms, CodecId::Aac)?;
-    let mut video = Mp4Encoder::with_sound(frames.width, frames.height, timeline.fps, sound).map_err(EngineError::Other)?;
+    let mut video = Mp4Encoder::with_sound(frames.width, frames.height, timeline.fps, sound, quality).map_err(EngineError::Other)?;
     for i in 0..frames.count {
         video.push(&frames.render(i)?).map_err(EngineError::Other)?;
         progress(i + 1, frames.count);
@@ -149,14 +152,14 @@ pub fn mp4(frames: Frames, progress: &dyn Fn(u32, u32)) -> Result<Video> {
 
 /// `frames` (see [`Frames::new`]) as a VP9 WebM with the page's sound as Opus. `progress` hears
 /// (frames drawn, frames in all) after each frame.
-pub fn webm(frames: Frames, progress: &dyn Fn(u32, u32)) -> Result<Video> {
+pub fn webm(frames: Frames, quality: u8, progress: &dyn Fn(u32, u32)) -> Result<Video> {
     let (doc, page) = (frames.doc, frames.page);
     let timeline = frames.timeline;
     let (sound, warnings) = soundtrack(doc, page, timeline.duration_ms, CodecId::Opus)?;
     let encode_err = |e: String| EngineError::Other(format!("WebM export failed: {e}"));
     // The last frame ends with the timeline, sound or not: at a rate it isn't whole frames at, cut short.
-    let mut out =
-        WebmWriter::for_timeline(frames.width, frames.height, timeline.fps, sound, Some(u64::from(timeline.duration_ms))).map_err(encode_err)?;
+    let mut out = WebmWriter::for_timeline(frames.width, frames.height, timeline.fps, sound, Some(u64::from(timeline.duration_ms)), quality)
+        .map_err(encode_err)?;
     for i in 0..frames.count {
         out.push(&frames.render(i)?).map_err(encode_err)?;
         progress(i + 1, frames.count);
@@ -336,7 +339,7 @@ fn fits(area: Rect, scale: f64, frames: u32) -> Result<(u32, u32)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CodecId, soundtrack};
+    use super::{CodecId, DEFAULT_QUALITY, soundtrack};
     use crate::Session;
     use base64::Engine as _;
     use serde_json::json;
@@ -359,7 +362,7 @@ mod tests {
             let (sound, warnings) = soundtrack(s.doc().expect("doc"), page, 500, CodecId::Opus).expect("a soundtrack");
             assert!(warnings.is_empty(), "{starts:?}: both tracks play: {warnings:?}");
             // Heard through a WebM of one white frame.
-            let mut webm = figcraft_format::video::WebmWriter::with_sound(2, 2, 2, sound).expect("a writer");
+            let mut webm = figcraft_format::video::WebmWriter::with_sound(2, 2, 2, sound, DEFAULT_QUALITY).expect("a writer");
             webm.push(&[255; 16]).expect("a frame");
             let bytes = webm.finish().expect("a file");
             let heard = figcraft_format::audio::decode(&bytes, usize::MAX, &std::sync::atomic::AtomicBool::new(false)).expect("its sound");
@@ -387,7 +390,7 @@ mod tests {
         let page = s.ds().expect("doc").page;
         let (sound, warnings) = soundtrack(s.doc().expect("doc"), page, 800, CodecId::Opus).expect("a soundtrack");
         assert!(warnings.is_empty(), "{warnings:?}");
-        let mut webm = figcraft_format::video::WebmWriter::with_sound(2, 2, 2, sound).expect("a writer");
+        let mut webm = figcraft_format::video::WebmWriter::with_sound(2, 2, 2, sound, DEFAULT_QUALITY).expect("a writer");
         webm.push(&[255; 16]).expect("a frame");
         let heard = figcraft_format::audio::decode(&webm.finish().expect("a file"), usize::MAX, &std::sync::atomic::AtomicBool::new(false))
             .expect("its sound");
