@@ -99,3 +99,13 @@ fn the_global_db_takes_local_fonts() {
     assert_eq!(load_local_font(900, Vec::new()), None);
     assert!(!super::has_family("Global Local Sans"));
 }
+
+/// Whether a browser font is variable is known only once it is read: until then the font menu says
+/// that its Variable fonts list may be missing some.
+#[test]
+fn unread_browser_fonts_are_told() {
+    assert!(!FontDb::default().has_unread_browser_fonts());
+    let db = offered();
+    assert!(db.has_unread_browser_fonts());
+    assert!(db.variable_families().is_empty(), "not known to be variable before they are read");
+}

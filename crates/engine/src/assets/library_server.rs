@@ -140,7 +140,7 @@ pub fn asset_usage(doc: &Document, library: &str) -> Option<AssetUsage> {
         for k in used {
             *styles.entry(k.clone()).or_default() += 1;
         }
-        let used = n.bound.values().filter_map(|v| variable_keys.get(v)).collect::<BTreeSet<_>>();
+        let used = n.bound_variables().filter_map(|v| variable_keys.get(v)).collect::<BTreeSet<_>>();
         for k in used {
             *variables.entry(k.clone()).or_default() += 1;
         }
@@ -258,6 +258,9 @@ impl Session {
     /// newer version first (`library.updates`, `library.list`). Fetches report how the active
     /// document uses the library.
     pub fn fetch_library(&mut self, path: &str, fresh: bool) -> Result<Arc<PublishedLibrary>> {
+        if crate::library_builtin::is_builtin_link(path) {
+            return crate::library_builtin::load(path);
+        }
         if !is_server_link(path) {
             // A library link is stored in the document, so opening someone else's file would
             // otherwise reach whatever path it names. Only a path on this computer is followed: a
@@ -315,12 +318,18 @@ impl Session {
     /// Only libraries you added or checked here are asked: opening a file that names another
     /// server contacts nothing until you check it (`library.check`, #1097).
     pub fn refresh_server_libraries(&mut self) {
+        self.refresh_libraries(None);
+    }
+
+    /// [`Self::refresh_server_libraries`], asking only the libraries behind links `only` when given
+    /// (a plugin's check asks no other library).
+    pub(crate) fn refresh_libraries(&mut self, only: Option<&[String]>) {
         let Ok(doc) = self.doc() else { return };
         let jobs: Vec<(String, LibraryReq)> = doc
             .libraries
             .enabled
             .iter()
-            .filter(|l| is_server_link(&l.path) && self.library_allowed(&l.path))
+            .filter(|l| is_server_link(&l.path) && self.library_allowed(&l.path) && only.is_none_or(|o| o.contains(&l.path)))
             .flat_map(|l| {
                 let have = match self.libraries.cached(&l.path) {
                     Some(Ok(lib)) => Some(lib.manifest.version),
@@ -407,7 +416,11 @@ impl Session {
 
     /// Take the answer to a fetch of the team library behind `link` into the cache. While the
     /// server can't be reached (or refuses) the last library fetched stays in use.
-    fn take_library(&mut self, link: &str, reply: std::result::Result<LibraryReply, String>) -> std::result::Result<Arc<PublishedLibrary>, String> {
+    pub(crate) fn take_library(
+        &mut self,
+        link: &str,
+        reply: std::result::Result<LibraryReply, String>,
+    ) -> std::result::Result<Arc<PublishedLibrary>, String> {
         let kept = match self.libraries.cached(link) {
             Some(Ok(lib)) => Some(lib.clone()),
             _ => None,
@@ -420,6 +433,8 @@ impl Session {
             Ok(other) => Err(unexpected(&other).to_string()),
         };
         match (result, kept) {
+            // An independent refresh may have completed while this fetch was in flight.
+            (Ok(reply), Some(lib)) if reply.manifest.id == lib.manifest.id && reply.manifest.version < lib.manifest.version => Ok(lib),
             (Err(e), Some(lib)) => {
                 log::info!("team library {}: {e}; the last version fetched stays in use", shown_path(link));
                 Ok(lib)

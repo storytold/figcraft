@@ -12,7 +12,13 @@ fn add(s: &mut Session, parent: NodeId, kind: NodeKind, name: &str) -> NodeId {
 }
 
 fn found(s: &mut Session, params: Value, ids: &[NodeId]) {
-    assert_eq!(ex(s, "node.find", params), json!({"ids": ids, "total": ids.len()}));
+    found_of(s, params, ids, ids.len());
+}
+
+/// What `node.find` lists and counts; without a root it also names the page searched.
+fn found_of(s: &mut Session, params: Value, ids: &[NodeId], total: usize) {
+    let r = ex(s, "node.find", params);
+    assert_eq!((&r["ids"], &r["total"]), (&json!(ids), &json!(total)), "{r}");
 }
 
 #[test]
@@ -74,7 +80,13 @@ fn node_find_other_page_requires_root_and_does_not_switch_pages() {
     let root = add(&mut s, other_page, NodeKind::Frame, "There");
     let child = add(&mut s, root, NodeKind::Rectangle, "Child");
     found(&mut s, json!({}), &[here]);
+    // Without a root the result says it searched only the page shown, and that another wasn't (#3930).
+    let r = ex(&mut s, "node.find", json!({"name": "there"}));
+    assert_eq!(r["total"], 0);
+    assert_eq!(r["page"]["id"], json!(page), "{r}");
+    assert_eq!(r["page"]["otherPages"], 1, "{r}");
     found(&mut s, json!({"root": other_page}), &[root, child]);
+    assert!(ex(&mut s, "node.find", json!({"root": other_page}))["page"].is_null(), "a root names what was searched");
     found(&mut s, json!({"root": root}), &[child]);
     assert_eq!(s.page().unwrap(), page);
 }
@@ -163,9 +175,9 @@ fn node_find_limit_caps_ids_not_total_and_zero_counts_only() {
     let mut s = Session::new();
     let page = s.page().unwrap();
     let ids: Vec<_> = (0..105).map(|_| add(&mut s, page, NodeKind::Rectangle, "Match")).collect();
-    assert_eq!(ex(&mut s, "node.find", json!({})), json!({"ids": &ids[..100], "total": 105}));
-    assert_eq!(ex(&mut s, "node.find", json!({"limit": 2})), json!({"ids": &ids[..2], "total": 105}));
-    assert_eq!(ex(&mut s, "node.find", json!({"limit": 0})), json!({"ids": [], "total": 105}));
+    found_of(&mut s, json!({}), &ids[..100], 105);
+    found_of(&mut s, json!({"limit": 2}), &ids[..2], 105);
+    found_of(&mut s, json!({"limit": 0}), &[], 105);
     found(&mut s, json!({"limit": 10000}), &ids);
     found(&mut s, json!({"name": "missing", "limit": 0}), &[]);
 }

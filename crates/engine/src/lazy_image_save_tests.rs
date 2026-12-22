@@ -42,7 +42,13 @@ fn in_place_save_pins_undo_only_lazy_images_before_replacing_backing_file() {
     // the live document so the next in-place save writes a file without `hash_b`.
     let before = s.ds().unwrap().doc.clone();
     let page = s.ds().unwrap().page;
-    s.ds_mut().unwrap().history.undo.push(crate::HistoryEntry { label: "remove image".into(), doc: before, selection: Vec::new(), page });
+    s.ds_mut().unwrap().history.undo.push(crate::HistoryEntry {
+        label: "remove image".into(),
+        footprint: Arc::new(crate::Footprint::of(&before, &before, page, page)),
+        doc: before,
+        selection: Vec::new(),
+        page,
+    });
     Arc::make_mut(&mut s.ds_mut().unwrap().doc).images.remove(&hash_b);
 
     // Save in place over `path`: `hash_b` is dropped from disk, so it must be pinned in undo!
@@ -120,7 +126,13 @@ fn in_place_save_aborts_if_undo_only_lazy_image_cannot_be_pinned() {
     let loader = Arc::clone(s.doc().unwrap().images[&hash_b].loader().expect("lazy loader"));
     let before = s.ds().unwrap().doc.clone();
     let page = s.ds().unwrap().page;
-    s.ds_mut().unwrap().history.undo.push(crate::HistoryEntry { label: "remove image".into(), doc: before, selection: Vec::new(), page });
+    s.ds_mut().unwrap().history.undo.push(crate::HistoryEntry {
+        label: "remove image".into(),
+        footprint: Arc::new(crate::Footprint::of(&before, &before, page, page)),
+        doc: before,
+        selection: Vec::new(),
+        page,
+    });
     Arc::make_mut(&mut s.ds_mut().unwrap().doc).images.remove(&hash_b);
 
     // Simulate backing file overwritten with corrupted bytes so `hash_b` can no longer be materialized.
@@ -159,7 +171,13 @@ fn in_place_save_pins_an_undo_image_whose_key_now_holds_other_bytes() {
     // Replace the image under the same key, keeping the lazy original in undo history.
     let before = s.ds().unwrap().doc.clone();
     let page = s.ds().unwrap().page;
-    s.ds_mut().unwrap().history.undo.push(crate::HistoryEntry { label: "replace image".into(), doc: before, selection: Vec::new(), page });
+    s.ds_mut().unwrap().history.undo.push(crate::HistoryEntry {
+        label: "replace image".into(),
+        footprint: Arc::new(crate::Footprint::of(&before, &before, page, page)),
+        doc: before,
+        selection: Vec::new(),
+        page,
+    });
     Arc::make_mut(&mut s.ds_mut().unwrap().doc).images.insert("logo".into(), figcraft_doc::ImageData::new(Arc::new(new.clone()), 4, 3));
     s.execute("file.save", &json!({})).unwrap();
 

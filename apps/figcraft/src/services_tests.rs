@@ -143,6 +143,40 @@ fn a_second_window_quitting_keeps_the_first_ones_recent_files() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Two app windows opened before the first plugin rating rate as the installation's one rater id,
+/// and neither a window's stale copy of the preferences nor an id it made itself replaces or
+/// drops the kept one, so a restart rates as the same rater.
+#[test]
+fn every_window_rates_plugins_as_the_installations_one_rater() {
+    use crate::services::{keep_rater, write_prefs};
+    let dir = root("rater");
+    write_prefs(&dir, &figcraft_engine::Prefs::default()).unwrap();
+    let window = || {
+        let mut s = Session::empty();
+        s.prefs = Desktop::load_from(Some(dir.clone()), Arc::new(Mutex::new(None))).prefs.unwrap_or_default();
+        s
+    };
+    let (mut a, mut b) = (window(), window());
+    let (ida, idb) = ("a".repeat(32), "b".repeat(32));
+    // A rates first and keeps its id; B, rating next, gets A's.
+    assert_eq!(keep_rater(&dir, &ida).as_deref(), Some(ida.as_str()));
+    assert_eq!(keep_rater(&dir, &idb).as_deref(), Some(ida.as_str()), "the second window takes the kept id");
+    a.prefs.plugin_rater = Some(ida.clone());
+    write_prefs(&dir, &a.prefs).unwrap();
+    // B saves its stale copy (no id), then one holding an id it made itself.
+    write_prefs(&dir, &b.prefs).unwrap();
+    assert_eq!(window().prefs.plugin_rater.as_deref(), Some(ida.as_str()), "a stale window doesn't drop it");
+    b.prefs.plugin_rater = Some(idb);
+    write_prefs(&dir, &b.prefs).unwrap();
+    assert_eq!(window().prefs.plugin_rater.as_deref(), Some(ida.as_str()), "nor replace it");
+    // On a first start with no preferences yet, the first rating's id is kept too.
+    let fresh = root("rater-fresh");
+    assert_eq!(keep_rater(&fresh, &"c".repeat(32)), Some("c".repeat(32)));
+    assert_eq!(keep_rater(&fresh, &"d".repeat(32)), Some("c".repeat(32)));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&fresh);
+}
+
 /// Two app windows: one that still holds the person's earlier consent to agents doesn't bring it
 /// back when it saves after the other took it back, also when that earlier consent was its own
 /// change and it saves again and again; a window that changes it again keeps its own.
