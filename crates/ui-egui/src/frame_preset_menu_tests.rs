@@ -77,6 +77,25 @@ fn several_frames_keep_the_preset_menu_and_a_search_picks_one_for_all() {
 }
 
 #[test]
+fn frame_header_resize_actions_require_a_single_frame() {
+    for single in [true, false] {
+        let mut s = Session::new();
+        let parent = id(s.execute("frame.create", &json!({})).unwrap());
+        let child = id(s.execute("frame.create", &json!({"parent": parent})).unwrap());
+        let selection = if single { vec![parent] } else { vec![child, parent] };
+        s.execute("select.set", &json!({"ids": selection})).unwrap();
+        let mut u = Ui::new(s);
+        u.ctx.enable_accesskit();
+        let nodes = tree(&mut u);
+        let header = if single { "Frame" } else { "Frames" };
+        assert!(nodes.iter().any(|n| n.label() == Some(header) && n.has_popup() == Some(HasPopup::Menu)));
+        for action in ["Swap orientation", "Fit to contents"] {
+            assert_eq!(nodes.iter().any(|n| n.role() == Role::Button && n.label() == Some(action)), single, "{action}");
+        }
+    }
+}
+
+#[test]
 fn a_preset_resizes_nested_frames_in_either_selection_order_as_one_edit() {
     for child_first in [true, false] {
         let mut s = Session::new();

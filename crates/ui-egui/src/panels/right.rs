@@ -150,11 +150,13 @@ pub(crate) fn share_width(ui: &Ui) -> f32 {
 /// panel is hidden), with the share popover under it.
 pub(crate) fn share_button(app: &mut FigApp, ui: &mut Ui, at: Rect) {
     let t = Tokens::get(ui.ctx());
-    let label = ui.painter().layout_no_wrap(tr("Share").to_string(), semibold(11.5), t.accent_on);
     let resp = ui.interact(at, ui.scope_id().with("share"), Sense::click()).tip(tr("Share: live session, export"));
-    ui.painter().rect_filled(at, CornerRadius::same(6), if resp.hovered() { t.accent_hover } else { t.accent });
+    let fill = if resp.hovered() { t.accent_hover } else { t.accent };
+    let ink = crate::theme::text_ink(t.tool_foreground, fill);
+    let label = ui.painter().layout_no_wrap(tr("Share").to_string(), semibold(11.5), ink);
+    ui.painter().rect_filled(at, CornerRadius::same(6), fill);
     ui.painter().rect_stroke(at, CornerRadius::same(6), egui::Stroke::new(1.0, t.accent_edge), egui::StrokeKind::Inside);
-    ui.painter().galley(at.center() - label.size() / 2.0, label, t.accent_on);
+    ui.painter().galley(at.center() - label.size() / 2.0, label, ink);
     crate::live::share_popover(app, &resp);
 }
 
@@ -567,14 +569,12 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     // the orientation icon floating in the middle of the header.
     // The handoff icon also fits beside the frame controls at the panel minimum.
     // A name keeps clear of the three quick actions on the right.
-    let max_label_width = if is_frame {
-        // Several frames have no status icon (26 wide) but a wider component button (10 more).
-        let beside = if sel.len() == 1 { 202.0 } else { 186.0 };
-        (w - beside).clamp(40.0, 120.0)
-    } else if named.is_some() {
-        (w - 132.0).clamp(40.0, 200.0)
-    } else {
-        92.0
+    let max_label_width = match (is_frame, sel.len(), named) {
+        (true, 1, _) => (w - 202.0).clamp(40.0, 120.0),
+        // Several frames omit the two resize buttons and status icon, but have a wider component button.
+        (true, _, _) => (w - 134.0).clamp(40.0, 120.0),
+        (_, _, Some(_)) => (w - 132.0).clamp(40.0, 200.0),
+        _ => 92.0,
     };
     let elided = is_frame || is_group || named.is_some();
     let shown = if elided { widgets::elide_font(ui, &label, max_label_width, semibold(13.0)) } else { label.clone() };
@@ -609,7 +609,7 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     if is_group {
         menu_popup(&resp).width(180.0).show(|ui| kind_items(app, ui, false));
     }
-    if is_frame {
+    if is_frame && sel.len() == 1 {
         let sr_ltr = Rect::from_min_size(pos2(lr_ltr.max.x + 2.0, r.center().y - 12.0), vec2(24.0, 24.0));
         let sr = flip(sr_ltr);
         let sresp = ui.interact(sr, ui.scope_id().with("swap_orient"), Sense::click()).tip(tr("Swap orientation"));
@@ -626,9 +626,11 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
         if widgets::icon_button_at(ui, ui.scope_id().with("frame_fit_contents"), fit_r, Icon::FitContents, fit_tip) {
             app.run("object.resizeToFit", json!({"ids": sel}));
         }
-        if sel.len() == 1 && figcraft_engine::devinspect::has_status(doc, sel[0]) {
+        if figcraft_engine::devinspect::has_status(doc, sel[0]) {
             crate::section_panel::status_icon(app, ui, doc, sel, flip(fit_ltr.translate(vec2(26.0, 0.0))));
         }
+    }
+    if is_frame {
         let search_id = ui.scope_id().with("frame_preset_search");
         let query_id = search_id.with("query");
         let focus_id = search_id.with("focus");

@@ -1715,6 +1715,7 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   its value as the arrow keys do (up adds, Shift the big step; a trackpad steps every 24 points);
   off by default, when the wheel only scrolls the panels. A field without the keyboard never takes
   the wheel (#286).
+- `pref.importAssetsAsGroups {on?}` toggles importing SVG artwork as groups. It defaults to off.
 - `pref.showNewMasks {on?}` makes new masks start with **Show mask** enabled. Defaults to off.
 - `pref.shapeColorFromSelection {on?}`: New shapes use the selected layer's color (off by
   default). On, rectangles, ellipses, polygons and stars drawn or clicked with their tools take the
@@ -1745,6 +1746,9 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   saved with its preferences; a `--headless` server changes only its own session, and the choice
   is gone when that process exits. Omit `color` to read it. Returns `{color, preset}` (`preset` is null for a
   custom colour).
+- `pref.toolForeground {color?}` reads or sets the Share label and active tool glyph colour.
+  Supply `auto` for automatic contrast (the default), or an RGB hex colour in the same format as
+  `pref.accentColor`. Returns `{color}` with `auto` or the normalized hex value.
 - `pref.shortcut {id, keys?, reset?, replace?}`: a command's own keys (#2036), kept in the
   preferences: `keys` (`["Shift+Cmd+L"]`, the keymap's notation, Cmd being Ctrl on Windows and
   Linux; at most 4; `[]` for none) replace its default keys on every platform, and a command with
@@ -2424,8 +2428,10 @@ everything; File ▸ Export says so in a toast and lists the limits in the expor
 ### Importing SVG
 
 `open_file {path}` opens an SVG as a new document; `run_command {command: "file.import", params:
-{path | data + name, x?, y?, center?}}` adds it to the current page as a frame (top-left at `x, y`,
-or centred there with `center: true`, as pasting does). It comes in editable: groups named from
+{path | data + name, x?, y?, center?}}` adds it to the current page as a frame by default. The SVG viewport
+has its top-left at `x, y`, or is centred there with `center: true`, as pasting does. With `pref.importAssetsAsGroups`
+on, the returned layer is a group fitted to the imported artwork. An SVG with no imported layers
+keeps its frame. It comes in editable: groups named from
 their `id`, transforms baked into the layers, `<rect>`/`<circle>`/`<ellipse>`/`<line>` (and paths
 tracing those outlines) as rectangles with their corner radius, ellipses and lines, everything else
 as vectors; strokes with their width, dashes, caps, joins and miter limit; linear and radial

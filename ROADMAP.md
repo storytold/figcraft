@@ -377,6 +377,7 @@ Ranked; detail and milestones in [`docs/roadmap.md`](docs/roadmap.md).
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-18 | minor | #3796: Preferences includes an accent colour picker alongside hex entry. The local profile circle follows the accent outside live sessions. Share and active tools can use a custom foreground colour or automatic contrast. |
 | 2026-12-17 | minor | M7: the desktop Icons tab also offers Hugeicons Free (Stroke Rounded, MIT). Search by name or drawing and place editable vectors after downloading the library. Numbers unchanged |
 | 2026-12-12 | patch | #3565: the bottom toolbar keeps its full width when the canvas between the sidebars is narrower than it, reaching over the sidebars instead of shrinking; it scrolls sideways only when the window itself is too narrow for it. A sidebar it reaches over ends its content above it, so the ends of its lists and the Agent composer stay clear of it, and the sidebars' edges and the Help button keep clear of it. Numbers unchanged |
 | 2026-12-11 | patch | M7: interface headings, panel titles and frame names draw in Figtree at weight 550 from craft-fonts' variable Figtree (storytold/craft-fonts#83) instead of the static SemiBold, which reads heavy at the panels' sizes; without the variable face they stay SemiBold. Since #3786, frame names in the Layers panel draw at the regular weight, like the other layer names. Numbers unchanged |

@@ -15,7 +15,7 @@ use figcraft_doc::{HConstraint, Sizing, VConstraint};
 pub(super) fn overlays(app: &FigApp, painter: &egui::Painter, t: &Tokens) -> Vec<(NodeId, [Point; 4])> {
     let mut labels = Vec::new();
     let Ok(ds) = app.session.ds() else { return labels };
-    let doc = ds.doc.clone();
+    let doc = app.canvas.simplify.as_ref().map_or_else(|| ds.doc.clone(), |preview| preview.shown.clone());
     let page = ds.page;
     let sel = ds.selection.clone();
     let zoom = ds.view.zoom;
@@ -103,6 +103,7 @@ pub(super) fn overlays(app: &FigApp, painter: &egui::Painter, t: &Tokens) -> Vec
     // The selection's size label, which measurement labels keep clear of.
     let mut size_label = None;
     if let Some(ve) = ds.vector_edit.clone()
+        && !app.simplify_freezes_points()
         && let Some(o) = figcraft_engine::vectoredit::overlay(&doc, &ve)
     {
         // The Variable width tool shows width points in place of the path's points.
