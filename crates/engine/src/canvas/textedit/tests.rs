@@ -663,3 +663,46 @@ fn copied_text_layers_join_one_per_line_with_their_runs_in_place() {
     assert_eq!(joined.text, "ab\ncdé");
     assert_eq!(joined.spans.iter().map(|(a, b, _)| (*a, *b)).collect::<Vec<_>>(), [(0, 2), (3, 6)]);
 }
+
+/// The text being edited, deleted by another's edit (an agent's batch, say), ends its editing
+/// session there: the typing, the delete and a later edit are a step each, and a gesture begun
+/// afterwards starts from the file as it is, so cancelling it takes none of them back (#3925).
+#[test]
+fn deleting_the_text_being_edited_ends_its_editing_session() {
+    let (mut s, id) = setup("Hello");
+    let other = crate::params::id_of(&s.execute("shape.rectangle", &json!({"x": 100, "y": 0, "width": 10, "height": 10})).unwrap()["id"]).unwrap();
+    let steps = s.ds().unwrap().history.undo.len();
+    begin(&mut s, id, Some(5), false).unwrap();
+    insert(&mut s, "!").unwrap();
+    s.execute("command.batch", &json!({"commands": [{"command": "edit.delete", "params": {"ids": [id]}}]})).unwrap();
+    s.execute("node.set", &json!({"id": other, "props": {"name": "Later"}})).unwrap();
+    assert!(s.ds().unwrap().interaction.is_none(), "no gesture is left to hold the file's edits");
+    assert_eq!(s.ds().unwrap().history.undo.len(), steps + 3, "the typing, the delete and the rename are a step each");
+    s.begin_interaction("Move").unwrap();
+    s.cancel_interaction().unwrap();
+    let name = |s: &Session| s.doc().unwrap().node(other).unwrap().name.clone();
+    assert_eq!(name(&s), "Later");
+    assert!(s.doc().unwrap().node(id).is_none());
+    s.undo().unwrap();
+    assert_ne!(name(&s), "Later");
+    s.undo().unwrap();
+    assert_eq!(data(&s, id).characters, "Hello!", "undoing the delete brings the typed text back");
+    s.undo().unwrap();
+    assert_eq!(data(&s, id).characters, "Hello");
+}
+
+/// Editing left without a command (another tool chosen): the next gesture ends the editing session
+/// as its step instead of starting from where the typing began, so it keeps the typing.
+#[test]
+fn a_gesture_after_editing_was_left_keeps_the_typing() {
+    let (mut s, id) = setup("Hello");
+    let steps = s.ds().unwrap().history.undo.len();
+    begin(&mut s, id, Some(5), false).unwrap();
+    insert(&mut s, "!").unwrap();
+    s.set_tool(crate::tools::ToolId::Rectangle);
+    assert!(s.ds().unwrap().text_edit.is_none());
+    s.begin_interaction("Move").unwrap();
+    s.cancel_interaction().unwrap();
+    assert_eq!(data(&s, id).characters, "Hello!");
+    assert_eq!(s.ds().unwrap().history.undo.len(), steps + 1, "the typing is a step");
+}

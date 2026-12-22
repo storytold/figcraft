@@ -75,10 +75,14 @@ impl Session {
         if let Some(why) = self.active_read_only() {
             return Err(EngineError::Disabled(label.to_string(), why.into()));
         }
-        let ds = self.ds_mut()?;
+        let ds = self.ds()?;
         if ds.preview.is_some() {
             return Err(EngineError::Disabled(label.to_string(), PREVIEW_READ_ONLY.into()));
         }
+        // Never start from where the typing of a text no longer edited began.
+        let (uid, doc, page) = (ds.uid, ds.doc.clone(), ds.page);
+        self.end_left_text_session(uid, &doc, page);
+        let ds = self.ds_mut()?;
         if ds.interaction.is_none() {
             ds.interaction = Some(Interaction {
                 label: label.to_string(),
@@ -90,6 +94,19 @@ impl Session {
             });
         }
         Ok(())
+    }
+
+    /// End the editing session of a text no longer edited in document `uid` (deleted, or left for
+    /// another page or tool) as one undo step on `page`, from where the typing began to `at`, the
+    /// file as it was left. Left open, it would hold every later edit: none a step of its own,
+    /// auto-save waiting for it, and the next gesture or a cancel going back to that start (#3925).
+    pub(crate) fn end_left_text_session(&mut self, uid: u64, at: &Arc<Document>, page: NodeId) {
+        let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid).filter(|d| left_text_session(d)) else { return };
+        let Some(it) = ds.interaction.take() else { return };
+        ds.revision += 1;
+        if !Arc::ptr_eq(&it.doc, at) && *it.doc != **at {
+            self.record(uid, Some(&it.label), it.doc, it.selection, page);
+        }
     }
 
     /// Start or continue a control's tentative click without taking over another gesture.
@@ -512,13 +529,17 @@ impl Session {
             self.restore_group_checkpoint(before, label.is_none());
         } else {
             let mut changed = Vec::new();
+            let mut left = Vec::new();
             let stand_ins = crate::fonts::changed_stand_ins(self);
             for saved in &before.docs {
                 let Some(ds) = self.docs.iter_mut().find(|ds| ds.uid == saved.uid) else { continue };
                 ds.history.limit = saved.limit;
                 if label.is_some() {
                     ds.history.group_step = saved.group_step;
-                    if !Arc::ptr_eq(&saved.doc, &ds.doc) && ds.interaction.is_none() {
+                    // The group left the text being edited (deleted it): the typing before it is a
+                    // step of its own, and the group's follows.
+                    let ends_typing = at_root && left_text_session(ds);
+                    if !Arc::ptr_eq(&saved.doc, &ds.doc) && (ds.interaction.is_none() || ends_typing) {
                         let doc = crate::fonts::fitted(&saved.doc, &stand_ins);
                         // Text refit to a changed stand-in alone is no edit: no step of its own.
                         if stand_ins.is_empty() || *doc != *ds.doc {
@@ -526,7 +547,13 @@ impl Session {
                         }
                     }
                     ds.history.undo.truncate(saved.undo_len);
+                    if ends_typing {
+                        left.push((saved.uid, saved.doc.clone(), saved.page));
+                    }
                 }
+            }
+            for (uid, at, page) in left {
+                self.end_left_text_session(uid, &at, page);
             }
             if let Some(label) = label {
                 for (uid, doc, selection, page) in changed {
@@ -650,6 +677,11 @@ impl Session {
             panel.read_only_files = at.map(|at| saved.swap_remove(at).1).unwrap_or_default();
         }
     }
+}
+
+/// The editing session of a text is still open while that text is no longer edited.
+fn left_text_session(ds: &DocState) -> bool {
+    ds.text_edit.is_none() && ds.interaction.as_ref().is_some_and(|it| it.label == crate::textedit::SESSION)
 }
 
 /// The step undo or redo of one page takes (see [`pick_for_page`]).

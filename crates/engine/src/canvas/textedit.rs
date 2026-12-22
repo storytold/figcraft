@@ -111,10 +111,13 @@ fn in_code(s: &Session) -> bool {
     s.doc().is_ok_and(|d| crate::board::is_code_text(d, te.id))
 }
 
+/// The gesture that holds a text's editing session, and the undo step it becomes.
+pub(crate) const SESSION: &str = "Edit text";
+
 /// Start editing text node `id` with the caret at `caret` (None = select all).
 pub fn begin(s: &mut Session, id: NodeId, caret: Option<usize>, created: bool) -> Result<()> {
     text_of(s, id)?;
-    s.begin_interaction("Edit text")?;
+    s.begin_interaction(SESSION)?;
     // A widget's empty field showing its placeholder is edited empty, in the field's own colours.
     {
         let ds = s.ds_mut()?;
@@ -238,7 +241,7 @@ pub fn checkpoint(s: &mut Session) -> Result<bool> {
 /// [`checkpoint`] and an edit of its own; nothing while another edit is open.
 pub fn resume(s: &mut Session) -> Result<()> {
     if s.ds()?.text_edit.is_some() && s.ds()?.interaction.is_none() {
-        s.begin_interaction("Edit text")?;
+        s.begin_interaction(SESSION)?;
     }
     Ok(())
 }

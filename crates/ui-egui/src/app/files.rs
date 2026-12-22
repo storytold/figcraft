@@ -429,6 +429,8 @@ impl FigApp {
             repaint_in(ctx, 0.1);
         }
         if let Some(e) = failed {
+            // The toast goes; the log keeps each failed attempt.
+            log::warn!("auto-save: {}", e.escape_debug());
             self.toast(i18n::trf("Couldn't save automatically: {error}", &[("error", &e)]));
         }
     }
