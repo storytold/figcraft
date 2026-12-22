@@ -6,7 +6,7 @@
 //! now. Without the network (the browser
 //! build, headless sessions) the preview fails with a reason and the card stays as it was made.
 
-use figcraft_color::{Color, ImageScaleMode, Paint};
+use figcraft_color::{Color, ImageScaleMode, Paint, PaintKind};
 use figcraft_doc::{AutoLayout, BoardItem, LayoutMode, NodeId, NodeKind, Sizing, TextAlignH};
 use serde_json::{Value, json};
 
@@ -29,6 +29,8 @@ const MAX_DESCRIPTION: usize = 300;
 const MAX_SITE: usize = 100;
 /// The name of a card's description layer: the one line between its title and its site.
 const DESCRIPTION: &str = "Description";
+/// The name of a card's picture layer: an image-filled rectangle, wherever it sits in the card.
+const PICTURE: &str = "Picture";
 /// How much of a page is searched for its title and picture (they are in its head).
 const MAX_HEAD: usize = 512 << 10;
 
@@ -108,7 +110,7 @@ pub(crate) fn meta(html: &str) -> Meta {
     let mut at = 0;
     while let Some(i) = lower[at..].find("<meta") {
         let start = at + i + 5;
-        let Some(close) = lower[start..].find('>') else { break };
+        let Some(close) = tag_end(&lower[start..]) else { break };
         let attrs = attributes(&html[start..start + close]);
         let get = |k: &str| attrs.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         if let (Some(key), Some(content)) = (get("property").or_else(|| get("name")), get("content")) {
@@ -129,6 +131,26 @@ pub(crate) fn meta(html: &str) -> Meta {
         site: first(&["og:site_name", "application-name"]).map(|t| t.chars().take(MAX_SITE).collect()),
         image: first(&["og:image", "og:image:url", "og:image:secure_url", "twitter:image", "twitter:image:src"]),
     }
+}
+
+/// Where a tag's attributes end: its first `>` outside a quoted value.
+fn tag_end(tag: &str) -> Option<usize> {
+    let mut quote = None;
+    let mut after_eq = false;
+    for (i, c) in tag.char_indices() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '>' => return Some(i),
+            // As in `attributes`, a quote opens a value only right after `=`.
+            None if after_eq && (c == '"' || c == '\'') => quote = Some(c),
+            None => {}
+        }
+        if !c.is_whitespace() {
+            after_eq = c == '=';
+        }
+    }
+    None
 }
 
 /// A tag's attributes (`name="value"`, `name='value'` or `name=value`), names lowercased.
@@ -342,7 +364,12 @@ pub(super) fn preview_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             None
         }
     });
-    let first = doc.get(id)?.children.first().copied().filter(|c| doc.node(*c).is_some_and(|n| matches!(n.kind, NodeKind::Rectangle)));
+    // The generated picture, found by its role so a rectangle the user added to the card is kept.
+    let first = doc.get(id)?.children.iter().copied().find(|c| {
+        doc.node(*c).is_some_and(|n| {
+            matches!(n.kind, NodeKind::Rectangle) && n.name == PICTURE && n.fills.iter().any(|f| matches!(f.kind, PaintKind::Image(_)))
+        })
+    });
     match (&image, first) {
         // A refreshed page that no longer has a picture (or one that can't be read) loses it.
         (None, Some(old)) => doc.remove(old)?,
@@ -352,7 +379,7 @@ pub(super) fn preview_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(old) = first {
                 doc.get_mut(old)?.fills = fill;
             } else {
-                let pic = add(doc, id, NodeKind::Rectangle, "Picture", (0.0, 0.0), (LINK_W - 2.0 * LINK_PAD, PICTURE_H), |n| {
+                let pic = add(doc, id, NodeKind::Rectangle, PICTURE, (0.0, 0.0), (LINK_W - 2.0 * LINK_PAD, PICTURE_H), |n| {
                     n.fills = fill;
                     n.corners.radii = [4.0; 4];
                     n.child_layout.sizing_h = Sizing::Fill;

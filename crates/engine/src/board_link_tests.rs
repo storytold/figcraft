@@ -206,7 +206,7 @@ fn a_preview_shows_the_pages_description_as_one_line_under_the_title() {
         r#"<head><meta name="description" content="The plain one"><meta property="og:title" content="Post">
         <meta property="og:description" content="{long}"></head>"#
     );
-    let (mut s, _) = online([
+    let (mut s, web) = online([
         page("https://example.com/shared", "text/html", html.as_bytes()),
         page(
             "https://example.com/plain",
@@ -234,6 +234,22 @@ fn a_preview_shows_the_pages_description_as_one_line_under_the_title() {
     let plain = card(&mut s, "https://example.com/plain");
     s.execute("board.linkPreview", &json!({"id": plain})).unwrap();
     assert_eq!(shown(&s, plain).0, ["Plain", "Only the & meta one", "example.com"]);
+
+    // A `>` inside a quoted value doesn't end the tag, whichever attribute comes first.
+    for (n, tag) in [
+        r#"<meta property="og:description" content="From draft > review > publish">"#,
+        r#"<meta content='From draft > review > publish' property=og:description>"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let url = format!("https://example.com/flow/{n}");
+        web.lock().unwrap().pages.extend([page(&url, "text/html", format!("<head><title>Flow</title>{tag}</head>").as_bytes())]);
+        let flow = card(&mut s, &url);
+        let r = s.execute("board.linkPreview", &json!({"id": flow})).unwrap();
+        assert_eq!(r["description"], "From draft > review > publish", "{tag}");
+        assert_eq!(shown(&s, flow).0, ["Flow", "From draft > review > publish", "example.com"], "{tag}");
+    }
 }
 
 #[test]
@@ -270,12 +286,16 @@ fn a_refreshed_page_without_a_picture_loses_the_cards_picture() {
     let c = card(&mut s, url);
     s.execute("board.linkPreview", &json!({"id": c})).unwrap();
     assert!(shown(&s, c).1);
+    // A rectangle of the user's own, moved in front of the picture, is not the picture.
+    let mine = id(&s.execute("node.create", &json!({"type": "rectangle", "parent": c})).unwrap(), "id");
+    s.execute("node.reorder", &json!({"id": mine, "index": 0})).unwrap();
 
     web.lock().unwrap().pages.extend([page(url, "text/html", b"<head><title>Gallery, emptied</title></head>")]);
     let r = s.execute("board.linkPreview", &json!({"id": c})).unwrap();
     assert_eq!(r["picture"], false);
     assert_eq!(shown(&s, c), (vec!["Gallery, emptied".into(), "example.com".into()], false));
-    assert!(!node(&s, c).children.iter().any(|k| matches!(node(&s, *k).kind, NodeKind::Rectangle)), "no picture layer is left");
+    let rects: Vec<NodeId> = node(&s, c).children.iter().copied().filter(|k| matches!(node(&s, *k).kind, NodeKind::Rectangle)).collect();
+    assert_eq!(rects, [mine], "the user's rectangle stays and no picture layer is left");
 }
 
 #[test]
