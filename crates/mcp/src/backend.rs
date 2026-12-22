@@ -3,7 +3,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde_json::{Value, json};
@@ -117,7 +117,7 @@ impl Attached {
     /// Connect to `addr` (e.g. `127.0.0.1:7979`), failing fast when nothing is listening.
     pub fn connect(addr: &str) -> std::io::Result<Self> {
         let mut r = Self::unconnected(addr);
-        r.reconnect()?;
+        r.reconnect(None)?;
         Ok(r)
     }
 
@@ -132,7 +132,7 @@ impl Attached {
     pub fn signed_in(addr: &str, token: impl Into<String>) -> std::io::Result<Self> {
         let mut r = Self::unconnected(addr);
         r.challenge = Some(token.into());
-        r.reconnect()?;
+        r.reconnect(None)?;
         Ok(r)
     }
 
@@ -140,7 +140,7 @@ impl Attached {
     /// app from before this ignores it and answers within its 60 s), and read its answers as long.
     pub fn with_timeout(mut self, timeout: Duration) -> std::io::Result<Self> {
         self.timeout = Some(timeout);
-        self.reconnect()?;
+        self.reconnect(None)?;
         Ok(self)
     }
 
@@ -172,15 +172,21 @@ impl Attached {
         self.timeout.unwrap_or(Duration::from_secs(60)).saturating_add(Duration::from_secs(30))
     }
 
-    fn reconnect(&mut self) -> std::io::Result<()> {
+    /// A new connection, signed in when the channel asks for it; all of it before `deadline`, if any.
+    fn reconnect(&mut self, deadline: Option<Instant>) -> std::io::Result<()> {
         self.conn = None;
         let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, format!("cannot resolve {}", self.addr));
         for sa in self.addr.to_socket_addrs()? {
-            match TcpStream::connect_timeout(&sa, Duration::from_millis(800)) {
+            let connect_for = Duration::from_millis(800);
+            match TcpStream::connect_timeout(&sa, deadline.map_or(Ok(connect_for), |d| left(d).map(|l| l.min(connect_for)))?) {
                 Ok(s) => {
                     s.set_nodelay(true).ok();
                     s.set_read_timeout(Some(self.read_timeout())).ok();
                     let read = s.try_clone()?;
+                    // The sign-in's replies are read within it too.
+                    if let Some(d) = deadline {
+                        read.set_read_timeout(Some(left(d)?)).ok();
+                    }
                     self.conn = Some((BufReader::new(read), s));
                     if let Some(token) = self.challenge.clone() {
                         return self.sign_in(&token).inspect_err(|_| self.conn = None);
@@ -257,6 +263,14 @@ impl Attached {
     }
 }
 
+/// The time left until `deadline`; an error once it passed (a socket refuses a zero timeout).
+fn left(deadline: Instant) -> std::io::Result<Duration> {
+    match deadline.checked_duration_since(Instant::now()) {
+        Some(left) if !left.is_zero() => Ok(left),
+        _ => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "no time left to wait for the app")),
+    }
+}
+
 impl Backend for Attached {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         self.request(method, params, None)
@@ -282,6 +296,8 @@ impl Attached {
     /// One request, its answer waited for `wait` at most (the app asked to wait as long), else as
     /// long as the connection does.
     fn request(&mut self, method: &str, params: Value, wait: Option<Duration>) -> Result<Value, String> {
+        // Connecting, signing in and reading the answer all end by then.
+        let deadline = wait.map(|w| Instant::now() + w);
         let id = self.next_id;
         self.next_id += 1;
         let params = match &self.within {
@@ -309,13 +325,14 @@ impl Attached {
         }
         if self.conn.is_none() || self.stale() {
             let how = if self.challenge.is_some() { "" } else { "; start it with `figcraft --control PORT`" };
-            self.reconnect().map_err(|e| format!("FigCraft app at {} is not reachable: {e} (request was not sent{how})", self.addr))?;
+            self.reconnect(deadline).map_err(|e| format!("FigCraft app at {} is not reachable: {e} (request was not sent{how})", self.addr))?;
         }
-        // Not even an app that ignores `timeoutMs` holds the caller past `wait` (a zero timeout is refused).
-        // Set on the handle that reads: on Windows each handle of a socket keeps its own.
-        let read_for = |r: &BufReader<TcpStream>, t: Duration| r.get_ref().set_read_timeout(Some(t.max(Duration::from_millis(1)))).ok();
-        if let (Some(wait), Some((reader, _))) = (wait, &self.conn) {
-            read_for(reader, wait);
+        // Not even an app that ignores `timeoutMs` holds the caller past `wait`. Set on the handle
+        // that reads: on Windows each handle of a socket keeps its own.
+        let read_for = |r: &BufReader<TcpStream>, t: Duration| r.get_ref().set_read_timeout(Some(t)).ok();
+        if let (Some(d), Some((reader, _))) = (deadline, &self.conn) {
+            let left = left(d).map_err(|e| format!("FigCraft app at {}: {e} (request was not sent)", self.addr))?;
+            read_for(reader, left);
         }
         // A lost reply does not mean the app failed to apply the request.
         let reply = self.roundtrip(&line).map_err(|e| {
@@ -325,7 +342,7 @@ impl Attached {
                 self.addr
             )
         })?;
-        if let (Some(_), Some((reader, _))) = (wait, &self.conn) {
+        if let (Some(_), Some((reader, _))) = (deadline, &self.conn) {
             read_for(reader, self.read_timeout());
         }
         let v: Value = serde_json::from_str(reply.trim()).map_err(|e| format!("bad reply from the app: {e}"))?;

@@ -460,6 +460,60 @@ fn a_hidden_window_answers_at_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #3926: saves sent by two clients each keep their own outcome under their own ticket; a third,
+/// given up on while it waited in the queue behind them, never starts.
+#[test]
+fn each_queued_save_answers_for_its_own_ticket() {
+    let dir = std::env::temp_dir().join(format!("figcraft-ticket-saves-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str| dir.join(format!("{name}.figcraft"));
+    let (mut h, _) = document();
+    h.settle();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let save = |id: u64, name: &str| ControlRequest {
+        roots: None,
+        id: json!(id),
+        method: "engine.execute".into(),
+        params: json!({"command": "file.save", "params": {"path": file(name).to_string_lossy()}, "ticket": name}),
+        reply: tx.clone(),
+        state: Default::default(),
+    };
+    let given_up = save(3, "c");
+    let gate = given_up.state.clone();
+    h.app.control_queue.extend([save(1, "a"), save(2, "b"), given_up]);
+    let mut hidden = RawInput::default();
+    hidden.viewports.insert(ViewportId::ROOT, egui::ViewportInfo { minimized: Some(true), ..Default::default() });
+    let ctx = h.ctx.clone();
+    let _ = ctx.run_logic(&hidden, |ctx| crate::control::background(&mut h.app, ctx));
+    assert_eq!(h.app.control_queue.len(), 2, "the later saves wait for the one being written");
+    // The client stopped waiting for its reply (the transport's timeout).
+    gate.cancel_if_open();
+    // Each save finishes, and the next logic pass starts what waited behind it.
+    for _ in 0..2 {
+        crate::control_async::finish_saves(&mut h.app);
+        let _ = ctx.run_logic(&hidden, |ctx| crate::control::background(&mut h.app, ctx));
+    }
+    crate::control_async::finish_saves(&mut h.app);
+    assert!(h.app.control_queue.is_empty(), "nothing still waits");
+    let replies: Vec<_> = rx.try_iter().collect();
+    assert_eq!(replies.iter().map(|r| r.id.clone()).collect::<Vec<_>>(), [json!(1), json!(2)], "the given-up save is not answered");
+    let mut status = |ticket: &str| crate::control::handle(&mut h.app, &ctx, "save.status", &json!({"ticket": ticket})).unwrap();
+    for (ticket, reply) in ["a", "b"].into_iter().zip(&replies) {
+        let done = status(ticket);
+        assert_eq!((&done["state"], &done["ok"]), (&json!("done"), &json!(true)), "{ticket}: {done}");
+        assert_eq!(Some(&done["result"]), reply.result.as_ref().ok(), "{ticket} keeps its own outcome");
+        assert!(file(ticket).exists());
+    }
+    assert_ne!(status("a")["result"], status("b")["result"], "each its own file");
+    assert_eq!(status("c")["state"], "unknown", "never started");
+    assert!(!file("c").exists(), "a save given up on before it started writes nothing");
+    // Answers are kept a while, then forgotten without another save.
+    crate::control_async::age_tickets(&mut h.app, Duration::from_secs(16 * 60));
+    let aged = crate::control::handle(&mut h.app, &ctx, "save.status", &json!({"ticket": "a"})).unwrap();
+    assert_eq!(aged["state"], "unknown", "too long ago");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #1906: under Wayland a minimised window still reports itself visible (no `minimized`, no
 /// `occluded`) and draws no frames; eframe runs only its logic. A request waiting for that
 /// window's frame is answered from the logic passes once the window has drawn nothing for

@@ -537,7 +537,8 @@ string of up to 128 bytes) can ask how that save stands: `save.status {ticket}` 
 `{state: "unknown"}` when no save with that ticket started on the worker (it expired in the queue
 before it started, failed before writing, or finished more than 15 minutes ago). Saves to a `.fig`
 copy or a file with no path run on the UI thread and are not tracked. `figcraft-cli mcp`'s
-`save_file` sends a ticket and, when the reply fails, asks about it for up to 10 minutes.
+`save_file` sends a ticket and, when the reply is lost or comes too late, asks about it for up to
+10 minutes.
 
 ### `agent.folders {}`
 

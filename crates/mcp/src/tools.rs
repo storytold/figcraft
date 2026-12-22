@@ -1479,10 +1479,17 @@ fn save_file(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, 
     match b.call("engine.execute", json!({"command": "file.save", "params": params, "ticket": ticket})) {
         Ok(v) => Ok(ToolResult::json(&v)),
         Err(error) => match ticket {
-            Some(ticket) => finished_save(b, &ticket, error, SAVE_POLL, SAVE_WAIT).map(|v| ToolResult::json(&v)),
-            None => Err(error),
+            Some(ticket) if outcome_unknown(&error) => finished_save(b, &ticket, error, SAVE_POLL, SAVE_WAIT).map(|v| ToolResult::json(&v)),
+            // A settled failure: refused, failed writing, or never applied.
+            _ => Err(error),
         },
     }
+}
+
+/// Whether a failed request may still have taken effect: its reply was lost (`Attached`), or came
+/// too late while the app went on running it (the app's timeout; "may still" in apps before it).
+fn outcome_unknown(error: &str) -> bool {
+    ["may have completed", "still running", "may still"].iter().any(|s| error.contains(s))
 }
 
 /// How often `save_file` asks whether a save whose reply came too late has finished, and for how
@@ -1494,7 +1501,6 @@ const SAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 /// answered) when it never started on the app's worker or the app can't say.
 fn finished_save(b: &mut dyn Backend, ticket: &str, error: String, poll: std::time::Duration, wait: std::time::Duration) -> Result<Value, String> {
     let until = std::time::Instant::now() + wait;
-    let mut saving = false;
     loop {
         let left = until.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
@@ -1504,18 +1510,19 @@ fn finished_save(b: &mut dyn Backend, ticket: &str, error: String, poll: std::ti
             ));
         }
         match b.call_within("save.status", json!({"ticket": ticket}), left) {
-            Ok(status) if status["state"] == "saving" => saving = true,
+            Ok(status) if status["state"] == "saving" => {}
             Ok(status) if status["state"] == "done" => {
                 return match status["ok"].as_bool() {
                     Some(true) => Ok(status["result"].clone()),
                     _ => Err(status["error"].as_str().unwrap_or(&error).to_string()),
                 };
             }
-            // A save being written that the app can't answer for just now is asked about again.
-            Err(_) if saving => {}
             // Never started on the worker (it expired in the queue, or failed first), or an app
             // without `save.status`: the save's own answer stands.
-            _ => return Err(error),
+            Ok(_) => return Err(error),
+            Err(e) if e.starts_with("unknown method") => return Err(error),
+            // The app can't answer just now (a lost connection, a full queue): asked again.
+            Err(_) => {}
         }
         std::thread::sleep(poll.min(until.saturating_duration_since(std::time::Instant::now())));
     }

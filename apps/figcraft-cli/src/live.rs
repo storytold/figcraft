@@ -210,7 +210,16 @@ impl LiveBackend {
         window: impl FnOnce(&mut Attached) -> Result<R, String>,
         headless: impl FnOnce(&mut Headless) -> Result<R, String>,
     ) -> Result<R, String> {
-        match self.live.resolve()? {
+        Self::on(self.live.resolve()?, window, headless)
+    }
+
+    /// Run `window` or `headless` on `route`.
+    fn on<R>(
+        route: Route<WindowRoute, Session>,
+        window: impl FnOnce(&mut Attached) -> Result<R, String>,
+        headless: impl FnOnce(&mut Headless) -> Result<R, String>,
+    ) -> Result<R, String> {
+        match route {
             Route::Window(w) => window(&mut w.lock().unwrap_or_else(PoisonError::into_inner)),
             Route::Headless(Session(h, roots)) => confined(Some(&roots), || headless(&mut h.lock().unwrap_or_else(PoisonError::into_inner))),
         }
@@ -223,9 +232,12 @@ impl Backend for LiveBackend {
         self.route(|w| w.call(method, params), |h| h.call(method, p))
     }
 
+    /// On the route the last call took, as it is: asking that app about its own work (#3926) neither
+    /// looks for another window nor launches one, which could outlast `wait`.
     fn call_within(&mut self, method: &str, params: Value, wait: std::time::Duration) -> Result<Value, String> {
+        let route = self.live.current().ok_or("no FigCraft window or headless session is in use")?;
         let p = params.clone();
-        self.route(|w| w.call_within(method, params, wait), |h| h.call_within(method, p, wait))
+        Self::on(route, |w| w.call_within(method, params, wait), |h| h.call_within(method, p, wait))
     }
 
     fn has_ui(&self) -> bool {

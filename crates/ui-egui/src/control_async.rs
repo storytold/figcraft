@@ -322,6 +322,19 @@ pub(crate) fn try_dispatch_save(app: &mut FigApp, ctx: &Context, r: ControlReque
 /// How long a ticketed save's answer is kept after it finished: longer than a client waits for it.
 const TICKET_KEEP: Duration = Duration::from_secs(15 * 60);
 
+/// Whether a ticketed save is still answered for: being written, or finished within [`TICKET_KEEP`].
+fn kept(done: Option<&Finished>) -> bool {
+    done.is_none_or(|(at, _)| at.elapsed() < TICKET_KEEP)
+}
+
+/// Test hook: age the finished saves' answers by `by`, as time passing would.
+#[cfg(test)]
+pub(crate) fn age_tickets(app: &mut FigApp, by: Duration) {
+    for (at, _) in app.async_control.tickets.iter_mut().filter_map(|(_, done)| done.as_mut()) {
+        *at = at.checked_sub(by).expect("the clock reaches back that far");
+    }
+}
+
 /// The `ticket` a `file.save` request carries for `save.status`: its client's own short id.
 fn ticket(r: &ControlRequest) -> Option<String> {
     r.params.get("ticket").and_then(Value::as_str).filter(|t| !t.is_empty() && t.len() <= 128).map(str::to_string)
@@ -332,7 +345,7 @@ fn ticket(r: &ControlRequest) -> Option<String> {
 /// when none with it started on a worker (it never started, or finished too long ago).
 pub(crate) fn save_status(app: &FigApp, p: &Value) -> Result<Value, String> {
     let ticket = p.get("ticket").and_then(Value::as_str).ok_or("`ticket` required")?;
-    Ok(match app.async_control.tickets.iter().find(|(t, _)| t == ticket) {
+    Ok(match app.async_control.tickets.iter().find(|(t, done)| t == ticket && kept(done.as_ref())) {
         None => json!({"state": "unknown"}),
         Some((_, None)) => json!({"state": "saving"}),
         Some((_, Some((_, Ok(result))))) => json!({"state": "done", "ok": true, "result": result}),
@@ -429,7 +442,7 @@ fn dispatch_save(app: &mut FigApp, ctx: &Context, r: ControlRequest) -> Option<C
                     app.async_control.in_flight += 1;
                     if let Some(ticket) = ticket {
                         let tickets = &mut app.async_control.tickets;
-                        tickets.retain(|(t, done)| *t != ticket && done.as_ref().is_none_or(|(at, _)| at.elapsed() < TICKET_KEEP));
+                        tickets.retain(|(t, done)| *t != ticket && kept(done.as_ref()));
                         tickets.push((ticket, None));
                     }
                     None

@@ -82,6 +82,20 @@ fn a_bounded_call_gives_up_on_an_app_that_never_answers() {
     finish(done, fake, 1);
 }
 
+/// #3926: a bounded call that must reconnect, to a window whose sign-in stalls, ends at its deadline
+/// too, not after the connection's own read timeout.
+#[test]
+fn a_bounded_call_gives_up_on_a_stalled_sign_in() {
+    let (port, done, fake) = fake_app(vec![Vec::new()]);
+    let mut app = Attached::unconnected(&format!("127.0.0.1:{port}"));
+    app.challenge = Some("token".into());
+    let since = std::time::Instant::now();
+    let error = app.call_within("save.status", json!({}), Duration::from_millis(200)).unwrap_err();
+    assert!(since.elapsed() < Duration::from_secs(10), "well before the connection's own 90 s: {:?}", since.elapsed());
+    assert!(error.contains("not reachable"), "{error}");
+    finish(done, fake, 1);
+}
+
 #[test]
 fn an_oversized_reply_is_refused_and_the_next_call_reconnects() {
     let (port, done, fake) = fake_app(vec![vec![b'x'; 200], ok_reply("fine")]);
