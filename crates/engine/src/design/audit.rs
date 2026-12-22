@@ -1,7 +1,8 @@
 //! Walking the scope and turning what it finds into findings.
 //!
 //! Nothing here edits the document: `design.audit` reads pages and reports. The walk stops at an
-//! instance's children (they mirror the main component, which is audited where it lives), skips
+//! instance's children (they mirror the main component, which is audited where it lives; only
+//! where their text lands is measured, since overrides and sizing move it), skips
 //! hidden layers and caps the number of nodes so a huge file cannot stall the app.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,7 +36,7 @@ const MAX_BACKDROP_SCAN: usize = 512;
 const MAX_TEXT_PLACED: usize = 2_000;
 /// Most overlap findings one audit builds; a pile of stacked text would otherwise make millions.
 const MAX_OVERLAP_FINDINGS: usize = 500;
-/// Most pairs of texts whose bounds meet that one audit compares line by line (a path operation each).
+/// Most pairs of texts whose bounds meet that one audit compares glyph by glyph (a path operation each).
 const MAX_OVERLAP_TESTS: usize = 20_000;
 /// How far, in px, text may pass a frame edge or another text before it counts: touching is fine.
 const EDGE_SLACK: f64 = 0.5;
@@ -503,11 +504,31 @@ impl Ctx<'_> {
             }
             // An instance's children mirror its main component; audit the main where it lives.
             if matches!(&n.kind, NodeKind::Instance { .. }) {
+                self.place_instance_text(n, &path);
                 continue;
             }
             for child in n.children.iter().rev() {
                 stack.push((*child, path.clone()));
             }
+        }
+    }
+
+    /// Text inside an instance draws where the instance puts it, with its overrides: its placement
+    /// is measured there, though the other rules audit the main component where it lives.
+    fn place_instance_text(&mut self, instance: &Node, path: &str) {
+        let mut stack: Vec<(NodeId, String)> = instance.children.iter().rev().map(|c| (*c, path.to_string())).collect();
+        while let Some((id, parent)) = stack.pop() {
+            let Some(n) = self.doc.node(id) else { continue };
+            if !n.visible || n.locked || n.opacity <= 0.001 {
+                continue;
+            }
+            let path = format!("{parent} / {}", label(n));
+            if let NodeKind::Text(t) = &n.kind
+                && !t.characters.trim().is_empty()
+            {
+                self.check_text_placement(n, &path);
+            }
+            stack.extend(n.children.iter().rev().map(|c| (*c, path.clone())));
         }
     }
 
@@ -1019,8 +1040,8 @@ impl Ctx<'_> {
                     return;
                 }
                 tested += 1;
-                // Where their glyphs show, line by line: leading, the blank beside a short line, or
-                // between rotated lines, is no overlap.
+                // Where their glyphs show, glyph by glyph: leading, the gaps between words, the blank
+                // beside a short line, or between rotated lines, is no overlap.
                 let Ok(shared) = figcraft_pathops::boolean_step(&a.region, &b.region, BoolOp::Intersect) else {
                     self.overlap_unmeasured += 1;
                     continue;
@@ -1292,7 +1313,7 @@ fn containing_frame<'a>(doc: &'a Document, n: &Node) -> Option<&'a Node> {
     for _ in 0..256 {
         let p = doc.node(parent?)?;
         match p.kind {
-            NodeKind::Frame | NodeKind::Component { .. } | NodeKind::ComponentSet { .. } => return Some(p),
+            _ if p.kind.is_frame_like() => return Some(p),
             NodeKind::Group | NodeKind::BooleanOp { .. } => parent = p.parent,
             _ => return None,
         }
@@ -1310,7 +1331,7 @@ fn overlap_group(doc: &Document, n: &Node) -> NodeId {
         if p.is_page() {
             return group.unwrap_or(p.id);
         }
-        if matches!(p.kind, NodeKind::Frame | NodeKind::Component { .. } | NodeKind::ComponentSet { .. }) {
+        if p.kind.is_frame_like() {
             group = Some(p.id);
         }
         parent = p.parent;
@@ -1360,16 +1381,57 @@ fn mask_over<'a>(doc: &'a Document, parent: &Node, child: &Node) -> Option<&'a N
     below.iter().rev().filter_map(|c| doc.node(*c)).find(|c| c.is_mask).filter(|m| m.visible)
 }
 
-/// What mask `m` lets show, in page coordinates, as the renderer outlines it; `None`: nothing.
-// shortcut: an alpha or luminance mask counts by its outline wherever its layer shows at all, not
-// by how transparent its paint is; measure its coverage if faint masks turn out to matter.
+/// Whether paint `p` leaves any coverage: some alpha, and with `luminance` some brightness too
+/// (black paints nothing through a luminance mask).
+fn paints(p: &Paint, luminance: bool) -> bool {
+    let ink = |c: Color| c.a > 0.0 && (!luminance || c.luminance() > 0.0);
+    p.visible
+        && p.opacity > 0.0
+        && match &p.kind {
+            PaintKind::Solid { color } => ink(*color),
+            PaintKind::Gradient(g) => g.stops.iter().any(|s| ink(s.color)),
+            PaintKind::Image(_) | PaintKind::Pattern(_) => true,
+        }
+}
+
+/// What mask `m` lets show, in page coordinates; `None`: nothing. A vector mask shows its outline;
+/// an alpha or luminance mask only where its layers paint with some alpha (or brightness).
+// shortcut: a painted layer counts by its whole outline (a stroke by its shape, a partly clear
+// gradient as solid); measure painted pixels if such masks turn out to matter.
 fn mask_region(doc: &Document, m: &Node) -> Result<Option<figcraft_geom::BezPath>, figcraft_pathops::PathOpsError> {
-    if m.mask_type != figcraft_doc::MaskType::Vector && m.opacity <= 0.0 {
-        return Ok(None);
+    let piece = |n: &Node, outline: Option<(figcraft_geom::BezPath, figcraft_render::FillRule)>| {
+        outline
+            .map(|(p, rule)| {
+                figcraft_pathops::simplify_with_rule(&p, rule == figcraft_render::FillRule::EvenOdd).map(|p| doc.world_transform(n.id) * p)
+            })
+            .transpose()
+    };
+    if m.mask_type == figcraft_doc::MaskType::Vector {
+        return piece(m, figcraft_render::subtree_outline(doc, m, 0));
     }
-    let Some((outline, rule)) = figcraft_render::subtree_outline(doc, m, 0) else { return Ok(None) };
-    let outline = figcraft_pathops::simplify_with_rule(&outline, rule == figcraft_render::FillRule::EvenOdd)?;
-    Ok(Some(doc.world_transform(m.id) * outline))
+    let luminance = m.mask_type == figcraft_doc::MaskType::Luminance;
+    let mut region = figcraft_geom::BezPath::new();
+    let mut stack = vec![m];
+    while let Some(n) = stack.pop() {
+        if !n.visible || n.opacity <= 0.0 {
+            continue;
+        }
+        let covers = n.fills.iter().any(|p| paints(p, luminance)) || n.has_visible_stroke() && n.strokes.iter().any(|p| paints(p, luminance));
+        let outline = match n.kind {
+            NodeKind::Group => None,
+            _ if n.kind.is_frame_like() => covers
+                .then(|| figcraft_doc::geometry::shape_path(n).unwrap_or_else(|| n.local_rect().to_path(0.1)))
+                .map(|p| (p, figcraft_render::FillRule::Winding)),
+            _ => covers.then(|| figcraft_render::subtree_outline(doc, n, 0)).flatten(),
+        };
+        if let Some(p) = piece(n, outline)? {
+            region.extend(p);
+        }
+        if matches!(n.kind, NodeKind::Group) || n.kind.is_frame_like() && !n.hides_contents() {
+            stack.extend(n.children.iter().filter_map(|c| doc.node(*c)));
+        }
+    }
+    Ok((!region.is_empty()).then_some(region))
 }
 
 /// `region` (page coordinates) cut to what shows of `n`: inside the masks over it and its
@@ -1402,31 +1464,28 @@ fn shown_part(
 }
 
 /// The boxes a text layer draws in its own coordinates, as laid out and aligned in its box: each
-/// line's glyph outlines (a colour glyph without one: its advance and line), its decorations, and
-/// along a path each glyph on its own. Its box only when it does not lay out at all.
+/// painted glyph's outline bounds on its own, so the gaps between words stay clear (a colour glyph
+/// draws its own ink, by its advance and line when it has no outline), and its painted decorations.
+/// A run paints when its fills (the layer's, when it has none of its own) or the layer's strokes
+/// leave any alpha. Its box only when it does not lay out at all.
 fn drawn_text_rects(n: &Node) -> Vec<figcraft_geom::Rect> {
     let Some((l, dy)) = figcraft_text::layout_node(n) else { return vec![n.local_rect()] };
+    let stroked = n.has_visible_stroke() && n.strokes.iter().any(|p| paints(p, false));
+    let painted = |style: usize| stroked || l.styles.get(style).and_then(|s| s.fills.as_ref()).unwrap_or(&n.fills).iter().any(|p| paints(p, false));
     let mut rects = Vec::new();
     for line in &l.lines {
-        let glyphs = l.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or(&[]);
-        let ink = glyphs.iter().filter_map(|g| {
+        for g in l.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or(&[]) {
             let b = g.path().bounding_box();
-            if b.area() > 0.0 {
-                Some(b)
-            } else if g.face.has_color() {
+            let ink = g.face.has_color() && (b.area() <= 0.0 || g.face.color_layers(g.gid).is_some());
+            if b.area() > 0.0 && (ink || painted(g.style)) {
+                rects.push(b);
+            } else if ink {
                 let advance = figcraft_geom::Rect::new(g.x, line.top, g.x + g.advance, line.top + line.height);
-                Some(figcraft_geom::transform_rect_bbox(g.warp, advance))
-            } else {
-                None
+                rects.push(figcraft_geom::transform_rect_bbox(g.warp, advance));
             }
-        });
-        if l.on_path.is_some() {
-            rects.extend(ink);
-        } else {
-            rects.extend(ink.reduce(|a, b| a.union(b)));
         }
     }
-    rects.extend(l.decorations.iter().map(|d| d.rect));
+    rects.extend(l.decorations.iter().filter(|d| painted(d.style)).map(|d| d.rect));
     rects.into_iter().map(|r| r + figcraft_geom::Vec2::new(0.0, dy)).collect()
 }
 

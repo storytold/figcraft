@@ -1531,3 +1531,72 @@ fn overlap_goes_to_the_layer_painted_on_top() {
     ex(&mut s, "node.set", json!({"id": frame, "props": {"reverseZ": true}}));
     assert_eq!(primary(&mut s, json!([first, second])), (vec![first.0], json!(second.0)));
 }
+
+/// An alpha mask shows only where it paints with some alpha, a luminance mask only where it is
+/// bright: stacked labels under a clear or a black mask do not show, so they do not collide.
+#[test]
+fn labels_under_a_clear_or_black_mask_do_not_overlap() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let page = id(&ex(&mut s, "node.create", json!({"type": "frame", "width": 300, "height": 300})));
+    let p = json!({"type": "rectangle", "parent": page, "width": 300, "height": 300, "props": {"isMask": true, "fill": "#00000000"}});
+    let mask = id(&ex(&mut s, "node.create", p));
+    label_at(&mut s, page, 10.0, 10.0, "Stacked");
+    label_at(&mut s, page, 12.0, 12.0, "Stacked");
+    assert!(overlaps(&mut s).is_empty(), "a clear alpha mask shows nothing");
+    ex(&mut s, "node.set", json!({"id": mask, "props": {"fill": "#000000"}}));
+    assert_eq!(overlaps(&mut s).len(), 1, "an opaque alpha mask shows the labels");
+    ex(&mut s, "node.set", json!({"id": mask, "props": {"maskType": "luminance"}}));
+    assert!(overlaps(&mut s).is_empty(), "a black luminance mask shows nothing");
+    ex(&mut s, "node.set", json!({"id": mask, "props": {"fill": "#ffffff"}}));
+    assert_eq!(overlaps(&mut s).len(), 1, "a white luminance mask shows the labels");
+}
+
+/// Glyphs count one by one: a label in the wide gap between two words is clear of them, and
+/// moved onto a word it is not.
+#[test]
+fn a_label_in_a_word_gap_does_not_overlap() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let page = id(&ex(&mut s, "node.create", json!({"type": "frame", "width": 600, "height": 200})));
+    let p = json!({"type": "text", "parent": page, "x": 0, "y": 0, "text": format!("Left{}Right", " ".repeat(40)), "props": {"fontSize": 20}});
+    id(&ex(&mut s, "node.create", p));
+    let label = label_at(&mut s, page, 90.0, 4.0, "ab");
+    assert!(overlaps(&mut s).is_empty());
+    ex(&mut s, "node.set", json!({"id": label, "props": {"x": 4}}));
+    assert_eq!(overlaps(&mut s), vec![label.0]);
+}
+
+/// Text with no paint draws nothing: with its only fill turned off it collides with nothing.
+#[test]
+fn text_without_visible_paint_does_not_overlap() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let page = id(&ex(&mut s, "node.create", json!({"type": "frame", "width": 300, "height": 300})));
+    label_at(&mut s, page, 10.0, 10.0, "Stacked");
+    let over = label_at(&mut s, page, 12.0, 12.0, "Stacked");
+    assert_eq!(overlaps(&mut s).len(), 1);
+    ex(&mut s, "node.set", json!({"id": over, "fills": [{"type": "solid", "color": "#111111", "visible": false}]}));
+    assert!(overlaps(&mut s).is_empty());
+    ex(&mut s, "node.set", json!({"id": over, "fills": [{"type": "solid", "color": "#111111", "visible": true}]}));
+    assert_eq!(overlaps(&mut s), vec![over.0]);
+}
+
+/// An instance's text is measured where the instance draws it: an override that makes its labels
+/// collide is found there, while the main component stays clean.
+#[test]
+fn an_instance_text_override_that_collides_is_found() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let card = id(&ex(&mut s, "node.create", json!({"type": "frame", "width": 300, "height": 60})));
+    label_at(&mut s, card, 10.0, 10.0, "Ok");
+    label_at(&mut s, card, 80.0, 10.0, "Cancel");
+    let main = id(&ex(&mut s, "component.create", json!({"ids": [card]})));
+    let inst = id(&ex(&mut s, "instance.create", json!({"component": main, "x": 0, "y": 200})));
+    assert!(overlaps(&mut s).is_empty());
+    let first = s.doc().unwrap().node(inst).unwrap().children[0];
+    ex(&mut s, "text.set", json!({"id": first, "characters": "A much longer label than the button"}));
+    let found = overlaps(&mut s);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(s.doc().unwrap().node(NodeId(found[0])).unwrap().parent == Some(inst), "the instance's label, not the main's");
+}
