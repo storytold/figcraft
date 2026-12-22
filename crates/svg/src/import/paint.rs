@@ -265,11 +265,12 @@ fn render_tile(cx: &mut Ctx, pat: &usvg::Pattern, tile: Affine) -> Option<Tile> 
     // Rounded up to a power of two, so shapes of slightly different scales share one tile.
     let raw = (length_scale(tile) * 2.0).max(0.01);
     let limit = MAX_TILE / rw.max(rh);
-    // The pixel sides are whole numbers: a scale that rounds them to different factors on the two
-    // axes can't be repeated at the tile's period, so a scale that works is kept as it is.
+    // The pixel sides are whole numbers: a scale that rounds them so the placed tile is scaled
+    // differently on the two axes can't be repeated, so a scale that works is kept as it is.
+    let [a, _, _, d, ..] = tile.as_coeffs();
     let even = |k: f64| {
-        let (sx, sy) = (rw / (rw * k).ceil().max(1.0), rh / (rh * k).ceil().max(1.0));
-        (sx - sy).abs() <= 1e-6 * sx
+        let (sx, sy) = (a * rw / (rw * k).ceil().max(1.0), d * rh / (rh * k).ceil().max(1.0));
+        (sx - sy).abs() <= 1e-6 * sx.abs()
     };
     let bucket = 2f64.powf(raw.log2().ceil()).min(limit);
     let k = if !even(bucket) && even(raw.min(limit)) { raw.min(limit) } else { bucket };

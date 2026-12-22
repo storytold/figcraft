@@ -151,9 +151,8 @@ fn uses_of_a_default_unit_pattern_holding_a_gradient_share_a_tile() {
     // of the gradient, under an id of its own.
     let stops = |colour: &str| format!(r##"<stop offset="0" stop-color="{colour}"/><stop offset="1" stop-color="#ffffff"/>"##);
     let gradient = |id: &str, colour: &str| format!(r#"<linearGradient id="{id}">{}</linearGradient>"#, stops(colour));
-    let pattern = |id: &str, paint: &str| {
-        format!(r#"<pattern id="{id}" width="0.5" height="0.5"><rect width="4" height="4" fill="url(#{paint})"/></pattern>"#)
-    };
+    let pattern =
+        |id: &str, paint: &str| format!(r#"<pattern id="{id}" width="0.5" height="0.5"><rect width="4" height="4" fill="url(#{paint})"/></pattern>"#);
     let (red, blue) = (gradient("g", "#ff0000"), gradient("h", "#0000ff"));
     let defs = format!("{red}{blue}{}{}", pattern("p", "g"), pattern("q", "h"));
     let uses: String = (0..5).map(|i| format!(r#"<rect x="{}" width="10" height="10" fill="url(#p)"/>"#, i * 12)).collect();
@@ -199,5 +198,17 @@ fn a_tile_of_fractional_size_still_repeats_after_its_scale_is_rounded() {
         (fills(&data).len(), imported.notes)
     };
     assert_eq!(fills, 1);
+    assert!(notes.iter().all(|n| !n.contains("left out")), "{notes:?}");
+}
+
+#[test]
+fn a_tile_stretched_on_one_axis_keeps_the_scale_that_lets_it_repeat() {
+    // At the exact scale the 3 x 4 pixel tile is placed with one factor on both axes; at the
+    // rounded scale the 4 x 6 tile would not be.
+    let open = r#"<pattern id="p" patternUnits="userSpaceOnUse" width="1" height="1.5" patternTransform="scale(1.125 1)">"#;
+    let defs = format!(r#"{open}<rect width="1" height="1.5"/></pattern>"#);
+    let data = svg(&defs, r##"<rect width="10" height="10" fill="url(#p)"/>"##);
+    assert_eq!(fills(&data).len(), 1);
+    let (_, _, notes) = walk(&data, 0);
     assert!(notes.iter().all(|n| !n.contains("left out")), "{notes:?}");
 }
