@@ -469,7 +469,7 @@ impl Session {
             live.unfollow();
         }
         if changed {
-            if let Some(link) = self.live.link.as_mut() {
+            if let Some(link) = self.live.link.unchecked() {
                 link.presence(id, &p);
             }
             live.sent = Some(p);

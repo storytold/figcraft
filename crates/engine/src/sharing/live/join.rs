@@ -94,7 +94,7 @@ fn reconnect(s: &mut Session, _: &Value) -> Result<Value> {
     let (id, reconnecting, rejoinable) = (live.id, matches!(live.status, Status::Reconnecting { .. }), live.rejoinable());
     if reconnecting {
         let link = live.info.as_ref().map(|i| i.link.clone());
-        s.live.reach(CMD, link.as_deref())?.retry(id);
+        s.live.link.reach(CMD, link.as_deref())?.retry(id);
     } else if rejoinable {
         s.live_rejoin(CMD, id)?;
     } else {
@@ -146,7 +146,9 @@ fn remove_person(s: &mut Session, p: &Value) -> Result<Value> {
     let (id, role, server_file) = (live.id, live.role(), live.server_file());
     match (role, server_file) {
         (Some(Role::Host), _) => {
-            let link = s.live.link.as_deref_mut().ok_or_else(|| unavailable(CMD))?;
+            // It takes access away and opens no way in, so automation roots don't stop it (as they
+            // don't stop `collab.stop`).
+            let link = s.live.link.unchecked().ok_or_else(|| unavailable(CMD))?;
             link.remove(id, client).map_err(EngineError::Other)?;
         }
         (Some(Role::Guest), Some((server, file))) => {
@@ -251,14 +253,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "collab.admit",
             "Let in",
-            "{request (someone waiting: an id in `collab.peers`'s `private.waiting`)} → {request, name, admitted: true}: they get the file. It fails, and says why, when they didn't get in (they stopped waiting, someone at their address was removed, the session is full). Their name is whatever they typed: compare `code` with the one their app shows them first (`showsCode` false: an app too old to show it)",
+            "{request (someone waiting: an id in `collab.peers`'s `private.waiting`)} → {request, name, admitted: true}: they get the file. It fails, and says why, when they didn't get in (they stopped waiting, someone at their address was removed, the session is full). Their name is whatever they typed: compare `code` with the one their app shows them first (`showsCode` false: an app too old to show it). Refused while automation roots confine the app",
             false,
             super::private::admit
         ),
         spec!(
             "collab.decline",
             "Turn away",
-            "{request (an id in `collab.peers`'s `private.waiting`)} → {request, name, admitted: false}: they are refused and their invite stops working",
+            "{request (an id in `collab.peers`'s `private.waiting`)} → {request, name, admitted: false}: they are refused and their invite stops working. Refused while automation roots confine the app",
             false,
             super::private::decline
         ),

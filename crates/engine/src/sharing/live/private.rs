@@ -3,12 +3,15 @@
 //! that works once (`collab.invite`); whoever uses it waits, seeing nothing of the file, until the
 //! person hosting lets them in or turns them away (`collab.admit`, `collab.decline`). The
 //! transport holds them (`figcraft-collab-net`'s lobby): the engine keeps what the host decides on.
+//! Automation roots keep a confined agent out of all of it ([`hosted`]): an invite and a yes to
+//! whoever knocks hand the file to another computer.
 //! There is no join code: a code has no room for the pin of the session's certificate, so a code's
 //! join isn't encrypted. Never give a private session one.
 
-use super::host::{access_param, start_host};
-use super::types::{Bind, NO_SESSION, SessionId, Share, Via, WayIn};
-use super::{Access, EngineError, Live, Result, Role, Serialize, Session, Status, Value, bad, get, json, unavailable};
+use super::host::{access_param, no_nulls, start_host};
+use super::options::Bind;
+use super::types::{NO_SESSION, SessionId, Share, Via, WayIn};
+use super::{Access, EngineError, Live, Result, Role, Serialize, Session, Status, Value, bad, get, json};
 
 /// Someone waiting to be let into a private session this app hosts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -146,7 +149,7 @@ pub(super) fn share(s: &mut Session, cmd: &str, p: &Value) -> Result<Value> {
 
 /// Make an invite to private session `id`.
 fn add_invite(s: &mut Session, cmd: &str, id: SessionId, access: Access) -> Result<Invitation> {
-    let link = s.live.link.as_deref_mut().ok_or_else(|| unavailable(cmd))?;
+    let link = s.live.link.reach(cmd, None)?;
     let made = link.invite(id, access).map_err(EngineError::Other)?;
     if let Some(p) = s.live.sessions.get_mut(&id).and_then(|l| l.private.as_mut()) {
         p.invites.push(made.clone());
@@ -154,8 +157,12 @@ fn add_invite(s: &mut Session, cmd: &str, id: SessionId, access: Access) -> Resu
     Ok(made)
 }
 
-/// The private session the open file is hosted in.
-fn hosted<'a>(s: &'a Session, cmd: &str) -> Result<(&'a Live, &'a Private)> {
+/// The private session the open file is hosted in, for command `cmd` to change who gets in. Refused
+/// while automation roots confine the work, whatever servers they allow: those are leave to reach
+/// these servers, not to let people into a file on this computer. Asked before the session is
+/// looked at, so a confined caller doesn't learn from the error whether there is one or who waits.
+fn hosted<'a>(s: &'a mut Session, cmd: &str) -> Result<(&'a Live, &'a Private)> {
+    s.live.link.reach(cmd, None)?;
     let live = s.live();
     let private = live.private.as_ref().filter(|_| live.status == Status::Live && live.role() == Some(Role::Host) && live.id != NO_SESSION);
     private.map(|p| (live, p)).ok_or_else(|| bad(cmd, "the open file isn't in a private session this app hosts (collab.share {via: \"private\"})"))
@@ -177,16 +184,14 @@ pub(super) fn outside(s: &mut Session, p: &Value) -> Result<Value> {
     let on = match get(p, "on") {
         None => true,
         Some(v) => v.as_bool().ok_or_else(|| bad(CMD, "`on` must be true or false"))?,
+    no_nulls(CMD, p)?;
     };
-    // It changes the router, outside the work automation roots confine.
-    if crate::file_access::current().is_some() {
-        return Err(EngineError::Disabled(CMD.into(), crate::file_access::NETWORK_REFUSED.into()));
-    }
     let id = hosted(s, CMD)?.0.id;
-    let link = s.live.link.as_deref_mut().ok_or_else(|| unavailable(CMD))?;
+    let link = s.live.link.reach(CMD, None)?;
     let attempt = link.outside(id, on).map_err(EngineError::Other)?;
     if let Some(p) = s.live.sessions.get_mut(&id).and_then(|l| l.private.as_mut()) {
         p.attempt = attempt;
+    no_nulls(CMD, p)?;
         // Asked again while a router still has a port: the new attempt may take it over, or leave
         // it behind, and then it is told again ([`tell_left`]).
         if on {
@@ -303,7 +308,7 @@ pub(super) fn say_kept(s: &mut Session) {
 fn set_outside(s: &mut Session, id: SessionId, outside: Outside) {
     let Some(p) = s.live.sessions.get_mut(&id).and_then(|l| l.private.as_mut()) else { return };
     p.outside = outside;
-    let Some(link) = s.live.link.as_deref_mut() else { return };
+    let Some(link) = s.live.link.unchecked() else { return };
     for i in &mut p.invites {
         if let Some(way) = link.readdress(id, &i.way.link) {
             i.way = way;
@@ -328,7 +333,7 @@ fn answer(s: &mut Session, cmd: &str, p: &Value, admit: bool) -> Result<Value> {
     let name = private.waiting.iter().find(|k| k.id == request).map(|k| k.name.clone());
     let name = name.ok_or_else(|| bad(cmd, format!("nobody waits as request {request}")))?;
     let id = live.id;
-    let link = s.live.link.as_deref_mut().ok_or_else(|| unavailable(cmd))?;
+    let link = s.live.link.reach(cmd, None)?;
     link.answer(id, request, admit).map_err(EngineError::Other)?;
     // Answered once: they leave the list now, not when the transport says so.
     if let Some(p) = s.live.sessions.get_mut(&id).and_then(|l| l.private.as_mut()) {

@@ -68,21 +68,23 @@ mod events;
 mod high_five;
 mod host;
 mod join;
+mod options;
 mod private;
 mod sync;
+mod transport;
 mod types;
 
 pub use high_five::{HIGH_FIVE_CLAP, HIGH_FIVE_FADE, HIGH_FIVE_WAIT, Hand, Hands, WAVE_NEAR, Wave};
-use host::unavailable;
 pub use host::{MAX_REPORT, hosting_json, with_key};
 pub(crate) use host::{clean_shared, share_answer};
 pub use join::{can_remove_people, specs};
 pub(crate) use join::{join_library_main, start_join};
+pub use options::{Bind, HostOptions, PublishOptions};
 pub use private::{Invitation, Kept, Knock, Opened, Outside, Private};
 pub use types::{
-    Bind, DEFAULT_SERVER, Event, HostOptions, HttpResponse, LiveLink, MAX_NAME, MAX_PEERS, MAX_SELECTION, MAX_WEB_BYTES, NO_HOSTING, NO_HTTP,
-    NO_SESSION, NO_WEB, NetReply, NetRequest, ONLINE_OFF, PEOPLE, PageInfo, PublishOptions, Published, Role, SessionId, SessionInfo, Share, Shared,
-    SharedLink, Status, TOO_LARGE_TO_JOIN, Upload, Via, WayIn, WebPage, join_target, parse_color,
+    DEFAULT_SERVER, Event, HttpResponse, LiveLink, MAX_NAME, MAX_PEERS, MAX_SELECTION, MAX_WEB_BYTES, NO_HOSTING, NO_HTTP, NO_SESSION, NO_WEB,
+    NetReply, NetRequest, ONLINE_OFF, PEOPLE, PageInfo, Published, Role, SessionId, SessionInfo, Share, Shared, SharedLink, Status,
+    TOO_LARGE_TO_JOIN, Upload, Via, WayIn, WebPage, join_target, parse_color,
 };
 
 /// The view a follow last applied, and the canvas size it was fitted to: any other view means the
@@ -378,7 +380,7 @@ impl Live {
 /// the invite-link registration.
 #[derive(Default)]
 pub struct Lives {
-    link: Option<Box<dyn LiveLink>>,
+    link: transport::Transport,
     sessions: BTreeMap<SessionId, Live>,
     /// The last session id handed out.
     last: SessionId,
@@ -415,22 +417,23 @@ pub struct Lives {
 impl Lives {
     /// Install the networking (the app does this once at startup).
     pub fn install(&mut self, link: Box<dyn LiveLink>) {
-        self.link = Some(link);
+        self.link.install(link);
     }
 
-    /// The installed networking, if any.
+    /// The installed networking, if any, for callers that check what automation roots allow
+    /// themselves (`file_access::network_refused`).
     pub(crate) fn link(&mut self) -> Option<&mut (dyn LiveLink + 'static)> {
-        self.link.as_deref_mut()
+        self.link.unchecked()
     }
 
     /// A link is installed: sessions can be joined (and hosted, when [`can_host`](Self::can_host)).
     pub fn available(&self) -> bool {
-        self.link.is_some()
+        self.link.get().is_some()
     }
 
     /// Sessions can be hosted from here (a link is installed and it isn't the browser's).
     pub fn can_host(&self) -> bool {
-        self.link.as_ref().is_some_and(|l| l.can_host())
+        self.link.get().is_some_and(LiveLink::can_host)
     }
 
     /// Session `id`, while it runs or shows why it failed.
@@ -479,28 +482,9 @@ impl Lives {
     /// roots confine the work, only one on a server they allow may be reached.
     fn start<T>(&mut self, cmd: &str, target: Option<&str>, start: impl FnOnce(&mut dyn LiveLink, SessionId) -> Result<T>) -> Result<(SessionId, T)> {
         let id = self.last.saturating_add(1);
-        let link = self.reach(cmd, target)?;
-        let out = start(link, id)?;
+        let out = start(self.link.reach(cmd, target)?, id)?;
         self.last = id;
         Ok((id, out))
-    }
-
-    /// The link, for command `cmd` to reach `target` (the invite link of a join or of a session
-    /// joined again, the server address a file is published to). While automation roots confine
-    /// the work, only one on a server they allow may be reached.
-    fn reach(&mut self, cmd: &str, target: Option<&str>) -> Result<&mut dyn LiveLink> {
-        let link = self.link.as_deref_mut().ok_or_else(|| unavailable(cmd))?;
-        if let Some(roots) = crate::file_access::current() {
-            let allowed = target.is_some_and(|t| match cmd {
-                "collab.join" | "collab.reconnect" => link.automation_join_allowed(t, roots.allowed_servers()),
-                "collab.publish" | "collab.share" => link.automation_server_allowed(t, roots.allowed_servers()),
-                _ => false,
-            });
-            if !allowed {
-                return Err(EngineError::Disabled(cmd.to_string(), crate::file_access::NETWORK_REFUSED.into()));
-            }
-        }
-        Ok(link)
     }
 
     /// Session `live` started on the link: it takes its tab over from what was there (a session
@@ -528,7 +512,7 @@ impl Lives {
 
     /// Tell the link session `id` is over.
     fn leave(&mut self, id: SessionId) {
-        if let Some(l) = self.link.as_mut() {
+        if let Some(l) = self.link.unchecked() {
             l.leave(id);
         }
     }
@@ -547,7 +531,7 @@ impl Lives {
                 })
                 .collect()
         };
-        if let Some(l) = self.link.as_mut() {
+        if let Some(l) = self.link.unchecked() {
             for m in msgs {
                 l.send(id, m);
             }

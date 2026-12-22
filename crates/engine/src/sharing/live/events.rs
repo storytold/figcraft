@@ -179,7 +179,7 @@ impl Session {
     /// UI when something arrives). Returns whether anything changed.
     pub fn live_poll(&mut self) -> bool {
         self.library_notices_due();
-        let Some(link) = self.live.link.as_mut() else { return false };
+        let Some(link) = self.live.link.unchecked() else { return false };
         let events = link.poll();
         // This pass decides afresh whether time runs out with batches left.
         let sliced = std::mem::take(&mut self.live.sliced);
@@ -713,7 +713,7 @@ impl Session {
             return Err(crate::bad(cmd, "this file has no live session to join again"));
         };
         self.live.leave(id);
-        let net = self.live.reach(cmd, Some(&link))?;
+        let net = self.live.link.reach(cmd, Some(&link))?;
         // As the client you were when the server still knows it, so the layers you made are yours to
         // send; the whole document is asked for (no change is "after" this number).
         net.join_resuming(id, &link, &name, Some(Resume { seq: u64::MAX, ..resume })).map_err(|e| crate::bad(cmd, e))?;

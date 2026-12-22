@@ -18,9 +18,122 @@ pub(super) fn opened(address: &str) -> Opened {
     Opened { address: address.into(), router: ROUTER.into() }
 }
 
+/// Ada waits, as request 1.
+fn ada_waits(s: &mut Session, script: &Arc<Mutex<Script>>) {
+    let knock = Knock { id: 1, name: "Ada".into(), address: "10.0.0.7".into(), access: Access::Edit, code: None, shows_code: false };
+    script.lock().unwrap().events.push(Event::Lobby { waiting: vec![knock], closed: vec![] });
+    s.live_poll();
+}
+
 /// The host was told a router kept `port`.
 fn kept_said(s: &Session, port: u16) -> bool {
     s.message.as_deref().is_some_and(|m| m.contains(&format!("kept port {port} open")))
+}
+
+/// A private session has invites, never a join code or a link of its own, and the host answers
+/// each person waiting once.
+#[test]
+fn a_private_session_lets_in_the_people_its_host_answers() {
+    let (mut s, script) = session();
+    let r = ex(&mut s, "collab.share", json!({"via": "private"}));
+    assert!(script.lock().unwrap().hosted.iter().all(|h| h.private && !h.short && !h.view && !h.comment));
+    assert_eq!((&r["code"], &r["share"]["editCode"], &r["share"]["editLink"]), (&Value::Null, &Value::Null, &Value::Null));
+    assert_eq!(r["private"]["invites"][0]["link"], r["link"]);
+    assert!(err(&mut s, "collab.share", json!({"access": "view"})).contains("collab.invite"));
+    assert_eq!(ex(&mut s, "collab.invite", json!({"access": "comment"}))["access"], "comment");
+    let second = ex(&mut s, "collab.invite", json!({"access": "view"}));
+    assert_ne!(second["link"], r["link"]);
+
+    let knock =
+        |id| Knock { id, name: "Ada".into(), address: "10.0.0.7".into(), access: Access::Edit, code: Some("1234 5678".into()), shows_code: true };
+    script.lock().unwrap().events.push(Event::Lobby { waiting: vec![knock(1), knock(2)], closed: vec![] });
+    s.live_poll();
+    assert!(s.message.as_deref().is_some_and(|m| m.contains("Ada asks to join")));
+    ex(&mut s, "collab.admit", json!({"request": 1}));
+    ex(&mut s, "collab.decline", json!({"request": 2}));
+    let answered: Vec<(u32, bool)> = script.lock().unwrap().answered.iter().map(|a| (a.1, a.2)).collect();
+    assert_eq!(answered, [(1, true), (2, false)]);
+    err(&mut s, "collab.admit", json!({"request": 1}));
+    // A used invite isn't handed out again.
+    script.lock().unwrap().events.push(Event::Lobby { waiting: vec![], closed: vec![1] });
+    s.live_poll();
+    let r = ex(&mut s, "collab.peers", json!({}));
+    assert_eq!((r["private"]["invites"].as_array().map(Vec::len), &r["link"]), (Some(2), &second["link"]));
+}
+
+/// Opening to other networks: invites name the outside address only while it is open, late news
+/// after turning it off is dropped, and a failure says why.
+#[test]
+fn a_private_session_opens_to_other_networks_when_asked() {
+    let (mut s, script) = session();
+    let start = ex(&mut s, "collab.share", json!({"via": "private"}));
+    assert!(script.lock().unwrap().outside.is_empty() && start["private"]["outside"]["status"] == "off");
+    let r = ex(&mut s, "collab.outside", json!({}));
+    assert_eq!(r["private"]["outside"]["status"], "asking");
+    let opened = |attempt| Event::Outside { attempt, result: Ok(opened("81.2.69.160:47900")) };
+    script.lock().unwrap().events.push(opened(1));
+    s.live_poll();
+    let r = ex(&mut s, "collab.peers", json!({}));
+    assert_eq!(r["private"]["outside"], json!({"status": "open", "address": "81.2.69.160:47900"}));
+    assert!(r["link"].as_str().is_some_and(|l| l.contains("81.2.69.160")) && r["link"] != start["link"]);
+
+    let r = ex(&mut s, "collab.outside", json!({"on": false}));
+    assert_eq!((&r["private"]["outside"]["status"], &r["link"]), (&json!("off"), &start["link"]));
+    script.lock().unwrap().events.push(opened(1));
+    s.live_poll();
+    assert_eq!(ex(&mut s, "collab.peers", json!({}))["private"]["outside"]["status"], "off");
+
+    // Asked again: what the first attempt still had to say is not about this one.
+    ex(&mut s, "collab.outside", json!({}));
+    script.lock().unwrap().events.push(Event::Outside { attempt: 1, result: Err("the first attempt's router".into()) });
+    s.live_poll();
+    assert_eq!(ex(&mut s, "collab.peers", json!({}))["private"]["outside"]["status"], "asking");
+    script.lock().unwrap().events.push(opened(2));
+    script.lock().unwrap().events.push(Event::Outside { attempt: 1, result: Err("the first attempt's router".into()) });
+    script.lock().unwrap().events.push(Event::OutsideKept { attempt: 1, kept: kept(47900) });
+    s.live_poll();
+    assert_eq!(ex(&mut s, "collab.peers", json!({}))["private"]["outside"]["status"], "open");
+    script.lock().unwrap().events.push(Event::Outside { attempt: 2, result: Err("no router".into()) });
+    s.live_poll();
+    assert_eq!(ex(&mut s, "collab.peers", json!({}))["private"]["outside"], json!({"status": "failed", "reason": "no router"}));
+
+    // Turned off, and the router didn't remove the port: the host is told it may still be open.
+    ex(&mut s, "collab.outside", json!({}));
+    script.lock().unwrap().events.push(opened(3));
+    s.live_poll();
+    ex(&mut s, "collab.outside", json!({"on": false}));
+    script.lock().unwrap().events.push(Event::OutsideKept { attempt: 3, kept: kept(47900) });
+    s.live_poll();
+    assert_eq!(ex(&mut s, "collab.peers", json!({}))["private"]["outside"]["status"], "kept");
+    assert!(s.message.as_deref().is_some_and(|m| m.contains("kept port 47900 open")));
+}
+
+/// An `access` that isn't one of the three is refused, never read as the default (edit).
+#[test]
+fn an_invite_with_an_access_that_cant_be_read_is_refused() {
+    let (mut s, script) = session();
+    for bad in [json!(["view"]), json!({"level": "view"}), json!(1), json!("look")] {
+        assert!(err(&mut s, "collab.share", json!({"via": "private", "access": bad})).contains("`access`"), "{bad}");
+    }
+    assert!(script.lock().unwrap().hosted.is_empty());
+    ex(&mut s, "collab.share", json!({"via": "private"}));
+    assert!(err(&mut s, "collab.invite", json!({"access": ["view"]})).contains("`access`"));
+    assert_eq!(script.lock().unwrap().invited, 1);
+}
+
+/// The lobby's commands need a private session: an ordinary hosted one has no lobby.
+#[test]
+fn a_session_that_isnt_private_has_no_lobby() {
+    let (mut s, _) = session();
+    ex(&mut s, "collab.host", json!({}));
+    for (cmd, p) in [
+        ("collab.invite", json!({})),
+        ("collab.outside", json!({})),
+        ("collab.admit", json!({"request": 1})),
+        ("collab.decline", json!({"request": 1})),
+    ] {
+        assert!(err(&mut s, cmd, p).contains("private session"), "{cmd}");
+    }
 }
 
 /// A `via` that isn't one of the three is refused, never read as the default (online): a mistyped
@@ -40,9 +153,7 @@ fn a_way_of_sharing_that_cant_be_read_shares_nothing() {
 fn letting_in_someone_the_session_refuses_fails() {
     let (mut s, script) = session();
     ex(&mut s, "collab.share", json!({"via": "private"}));
-    let knock = Knock { id: 1, name: "Ada".into(), address: "10.0.0.7".into(), access: Access::Edit, code: None, shows_code: false };
-    script.lock().unwrap().events.push(Event::Lobby { waiting: vec![knock], closed: vec![] });
-    s.live_poll();
+    ada_waits(&mut s, &script);
     script.lock().unwrap().not_let_in = Some("their address was removed".into());
     assert!(err(&mut s, "collab.admit", json!({"request": 1})).contains("their address was removed"));
 }
@@ -182,24 +293,80 @@ fn a_port_an_earlier_attempt_left_is_told_unless_the_next_one_took_it_over() {
     assert!(kept_said(&s));
 }
 
-/// Confined to automation roots, the home router isn't asked for anything, on or off, for a
-/// private session that is already hosted. Servers the roots allow change nothing: they are leave
-/// to reach those servers, never the router.
+/// Confined to automation roots, nothing that lets people into a private session that is already
+/// hosted works: no invite, no yes or no to whoever waits, and the home router isn't asked for
+/// anything, on or off. Servers the roots allow change nothing: they are leave to reach those
+/// servers. The person at the window goes on using all of it.
 #[test]
-fn a_confined_command_doesnt_ask_the_router() {
+fn a_confined_command_lets_nobody_in() {
+    let ways = [
+        ("collab.invite", json!({})),
+        ("collab.invite", json!({"access": "view"})),
+        ("collab.admit", json!({"request": 1})),
+        ("collab.decline", json!({"request": 1})),
+        ("collab.outside", json!({"on": true})),
+        ("collab.outside", json!({"on": false})),
+        // Nobody waits as this one: the refusal doesn't say so.
+        ("collab.admit", json!({"request": 9})),
+    ];
     for allowed in [vec![], vec!["wss://figcraft.example.com/".to_string()]] {
         let (mut s, script) = session();
         ex(&mut s, "collab.share", json!({"via": "private"}));
-        let dir = std::env::temp_dir().join(format!("figcraft-roots-outside-{}-{}", std::process::id(), allowed.len()));
+        ada_waits(&mut s, &script);
+        let dir = std::env::temp_dir().join(format!("figcraft-roots-private-{}-{}", std::process::id(), allowed.len()));
         std::fs::create_dir_all(&dir).unwrap();
         let roots = crate::file_access::Roots::new(&[], &[dir.to_string_lossy().into_owned()]).unwrap().with_allowed_servers(allowed.clone());
         let roots = Arc::new(roots);
-        for on in [true, false] {
-            let e = crate::file_access::confined(Some(&roots), || err(&mut s, "collab.outside", json!({"on": on})));
-            assert!(e.contains(crate::file_access::NETWORK_REFUSED), "{allowed:?} {on}: {e}");
+        for (cmd, p) in &ways {
+            let e = crate::file_access::confined(Some(&roots), || err(&mut s, cmd, p.clone()));
+            assert!(e.contains(crate::file_access::NETWORK_REFUSED), "{allowed:?} {cmd} {p}: {e}");
         }
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(script.lock().unwrap().outside.is_empty(), "{allowed:?}");
-        assert_eq!(ex(&mut s, "collab.peers", json!({}))["private"]["outside"]["status"], "off", "{allowed:?}");
+        {
+            let asked = script.lock().unwrap();
+            assert_eq!((asked.invited, asked.answered.len(), asked.outside.len()), (1, 0, 0), "{allowed:?}");
+        }
+        let now = ex(&mut s, "collab.peers", json!({}));
+        assert_eq!((&now["private"]["outside"]["status"], &now["private"]["waiting"][0]["id"]), (&json!("off"), &json!(1)), "{allowed:?}");
+
+        ex(&mut s, "collab.invite", json!({}));
+        ex(&mut s, "collab.admit", json!({"request": 1}));
+        ex(&mut s, "collab.outside", json!({}));
+        let asked = script.lock().unwrap();
+        assert_eq!((asked.invited, asked.answered.len(), asked.outside.len()), (2, 1, 1), "{allowed:?}");
     }
+}
+
+/// An option given as null isn't one left out: the defaults share more than whoever wrote null may
+/// have meant (online, may edit, open to the internet, for ever). Nothing is shared, invited or
+/// asked of the router.
+#[test]
+fn an_option_given_as_null_shares_nothing() {
+    let (mut s, script) = session();
+    let refused = |s: &mut Session, cmd: &str, p: Value| {
+        let e = err(s, cmd, p.clone());
+        assert!(e.contains("can't be null"), "{cmd} {p}: {e}");
+    };
+    for option in ["via", "access", "server", "key", "name", "expires", "port", "bind"] {
+        refused(&mut s, "collab.share", json!({option: null}));
+        if option != "via" {
+            refused(&mut s, "collab.share", json!({"via": "private", option: null}));
+        }
+    }
+    for option in ["port", "bind"] {
+        refused(&mut s, "collab.host", json!({option: null}));
+    }
+    for option in ["key", "name"] {
+        refused(&mut s, "collab.publish", json!({"server": "wss://share.example/", option: null}));
+    }
+    {
+        let asked = script.lock().unwrap();
+        assert!(asked.hosted.is_empty() && asked.published.is_empty() && asked.asked.is_empty());
+    }
+    ex(&mut s, "collab.share", json!({"via": "private"}));
+    refused(&mut s, "collab.share", json!({"access": null}));
+    refused(&mut s, "collab.invite", json!({"access": null}));
+    refused(&mut s, "collab.outside", json!({"on": null}));
+    let asked = script.lock().unwrap();
+    assert_eq!((asked.invited, asked.outside.len()), (1, 0));
 }
