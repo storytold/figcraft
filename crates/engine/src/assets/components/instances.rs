@@ -216,28 +216,33 @@ pub(super) fn region_match(from: &Node, to: &Node, index: &str, old_main: Option
         // Removing edges compacts segment indices. Compare the edges those indices
         // now refer to, since the old loop numbers can even identify a different face.
         if new.segments.len() < old.segments.len() {
-            return r.loops.len() == source.loops.len()
-                && r.loops.iter().zip(&source.loops).all(|(after, before)| {
-                    // Delete and Heal joins a loop over a removed corner: it keeps only corners it had.
-                    let healed = || {
-                        let had = corners(old_geometry, old_transform, before);
-                        corners(new, to.transform, after).iter().all(|p| had.iter().any(|q| p.distance(*q) <= 1e-9))
-                    };
-                    (after.len() < before.len() && healed())
-                        || after.len() == before.len()
-                            && after.iter().zip(before).all(|(&a, &b)| {
-                                if old.vertices.len() == new.vertices.len() {
-                                    new.segments.get(a).zip(old.segments.get(b)).is_some_and(|(x, y)| (x.a, x.b) == (y.a, y.b))
-                                } else {
-                                    // Refitting after a vertex deletion can move the vector's local origin.
-                                    new.cubic(a).zip(old_geometry.cubic(b)).is_some_and(|(x, y)| {
-                                        let x = to.transform * x;
-                                        let y = old_transform * y;
-                                        [x.p0, x.p1, x.p2, x.p3].into_iter().zip([y.p0, y.p1, y.p2, y.p3]).all(|(p, q)| p.distance(q) <= 1e-9)
-                                    })
-                                }
-                            })
-                });
+            // Segment removal retains surviving loops in order, including an outer loop
+            // whose hole disappeared. Match each surviving loop only once.
+            let same_loop = |after: &[usize], before: &[usize]| {
+                // Delete and Heal joins a loop over a removed corner: it keeps only corners it had.
+                let healed = || {
+                    let had = corners(old_geometry, old_transform, before);
+                    corners(new, to.transform, after).iter().all(|p| had.iter().any(|q| p.distance(*q) <= 1e-9))
+                };
+                (after.len() < before.len() && healed())
+                    || after.len() == before.len()
+                        && after.iter().zip(before).all(|(&a, &b)| {
+                            if old.vertices.len() == new.vertices.len() {
+                                new.segments.get(a).zip(old.segments.get(b)).is_some_and(|(x, y)| (x.a, x.b) == (y.a, y.b))
+                            } else {
+                                // Refitting after a vertex deletion can move the vector's local origin.
+                                new.cubic(a).zip(old_geometry.cubic(b)).is_some_and(|(x, y)| {
+                                    let x = to.transform * x;
+                                    let y = old_transform * y;
+                                    [x.p0, x.p1, x.p2, x.p3].into_iter().zip([y.p0, y.p1, y.p2, y.p3]).all(|(p, q)| p.distance(q) <= 1e-9)
+                                })
+                            }
+                        })
+            };
+            let mut previous = source.loops.iter();
+            let mut surviving = r.loops.iter();
+            return surviving.next().zip(previous.next()).is_some_and(|(a, b)| same_loop(a, b))
+                && surviving.all(|after| previous.any(|before| same_loop(after, before)));
         }
         r.loops == source.loops
             || (new.segments.len() > old.segments.len()
@@ -535,15 +540,26 @@ pub(super) fn sync_instance_from(doc: &mut Document, inst: NodeId, before: Optio
         let labels: Vec<_> = rebuilt.iter().filter_map(|id| doc.node_arc(*id)).filter(|n| n.kind.text().is_some()).cloned().collect();
         let bound = labels.iter().filter(|n| !n.bound.is_empty()).map(|n| n.id).collect();
         crate::cmd::styles::apply_bindings_to(doc, Some(&bound));
-        // Text whose style and runs the instance overrides came back as the instance showed it, a
-        // value equal to the style's stored default included: those chars aren't the main's.
-        let own_text: Vec<_> = labels
+        // Inherited runs came from the main's mode. Overridden runs already show the
+        // instance's values. Neither necessarily started at the style's stored default.
+        let resolved_text: Vec<_> = labels
             .iter()
-            .filter(|n| n.overrides.iter().any(|g| matches!(g.as_str(), "textStyle" | TEXT_VALUES)))
-            .filter_map(|n| doc.node(n.id).map(|now| (n.id, now.kind.clone())))
+            .filter_map(|label| {
+                let n = doc.node(label.id)?;
+                let text = n.kind.text()?;
+                if !doc.styles.iter().any(|s| !s.bound.is_empty() && text.links_text_style(&s.id)) {
+                    return None;
+                }
+                let own = n.overrides.iter().any(|g| matches!(g.as_str(), "textStyle" | TEXT_VALUES));
+                let kind = match n.source.filter(|_| !own) {
+                    Some(source) => super::patch::shown_in(doc, n, source, n.id).kind.clone(),
+                    None => n.kind.clone(),
+                };
+                Some((n.id, kind))
+            })
             .collect();
         crate::style_vars::refresh(doc, None, Some(&rebuilt));
-        for (id, kind) in own_text {
+        for (id, kind) in resolved_text {
             if doc.node(id).is_some_and(|n| n.kind != kind)
                 && let Some(n) = doc.node_mut(id)
             {

@@ -409,6 +409,51 @@ fn deleting_paint_styles_keeps_text_bounds_and_the_surviving_face_paint() {
 }
 
 #[test]
+fn deleting_an_inherited_text_style_keeps_future_font_edits_inherited() {
+    let mut s = Session::new();
+    let label = text(&mut s, 0.0);
+    let body = sid(run(&mut s, "style.create", json!({"type": "text", "name": "Body", "from": label})));
+    let paint = sid(run(&mut s, "style.create", json!({"type": "paint", "name": "Ink", "value": ["#FFFFFF"]})));
+    let main = id(run(&mut s, "component.create", json!({"ids": [label]})));
+    let inst = id(run(&mut s, "instance.create", json!({"component": main})));
+    let copy = node(&s, inst).children[0];
+    assert_eq!(link(&s, copy, "text"), Some(body.clone()));
+    run(&mut s, "style.delete", json!({"styles": [body, paint]}));
+    assert_eq!(link(&s, copy, "text"), None);
+    run(&mut s, "node.set", json!({"id": label, "props": {"fontSize": 37}}));
+    assert_eq!(font_size(&s, copy), 37.0);
+}
+
+#[test]
+fn deleting_paints_keeps_default_mode_text_in_a_copy_of_a_dark_main() {
+    let mut s = Session::new();
+    run(&mut s, "variable.createCollection", json!({"name": "Tokens", "modes": ["Light", "Dark"]}));
+    run(&mut s, "variable.create", json!({"collection": "Tokens", "name": "size", "type": "number", "values": {"Light": 12, "Dark": 32}}));
+    let family = "Inherited Text Mode Test";
+    figcraft_text::load_font_bytes(crate::text_behaviour_tests::synthetic_mono_font(family));
+    let label = id(run(&mut s, "text.create", json!({"text": "Hello", "props": {"fontFamily": family, "textAutoResize": "widthAndHeight"}})));
+    let body = sid(run(&mut s, "style.create", json!({"type": "text", "name": "Body", "from": label})));
+    run(&mut s, "style.bind", json!({"style": body, "field": "fontSize", "variable": "size"}));
+    let a = rect(&mut s, 0.0);
+    let b = rect(&mut s, 80.0);
+    let paint = |s: &mut Session, name, layer: NodeId| sid(run(s, "style.create", json!({"type": "paint", "name": name, "from": layer})));
+    let paints = [paint(&mut s, "First", a), paint(&mut s, "Second", b)];
+    let main = id(run(&mut s, "component.create", json!({"ids": [label, a, b]})));
+    let inst = id(run(&mut s, "instance.create", json!({"component": main})));
+    let copy = node(&s, inst).children.into_iter().find(|c| node(&s, *c).source == Some(label)).unwrap();
+    let bounds = |s: &Session| (node(s, copy).width, node(s, copy).height);
+    let light_bounds = bounds(&s);
+    run(&mut s, "variable.setMode", json!({"ids": [inst], "collection": "Tokens", "mode": "Light"}));
+    run(&mut s, "variable.setMode", json!({"ids": [main], "collection": "Tokens", "mode": "Dark"}));
+    assert_eq!(font_size(&s, label), 32.0);
+    assert_eq!(font_size(&s, copy), 12.0);
+    run(&mut s, "style.delete", json!({"styles": paints}));
+    assert_eq!(font_size(&s, copy), 12.0);
+    assert_eq!(bounds(&s), light_bounds);
+    assert_eq!(link(&s, copy, "text"), Some(body));
+}
+
+#[test]
 fn deleting_styles_keeps_instance_text_values_and_lets_alignment_follow_the_main() {
     let mut s = Session::new();
     run(&mut s, "variable.createCollection", json!({"name": "Tokens", "modes": ["Light", "Dark"]}));
@@ -506,6 +551,38 @@ fn healing_a_corner_keeps_an_instances_detached_face_paint() {
     assert_eq!(regions(&s, inst_vector).len(), 1);
     assert_ne!(regions(&s, inst_vector)[0].fills, dark_paint, "the removed face's paint is gone");
     assert!(!detached(&s), "with its override");
+}
+
+#[test]
+fn deleting_a_hole_keeps_the_surrounding_instances_detached_fill() {
+    let mut s = Session::new();
+    run(&mut s, "variable.createCollection", json!({"name": "Tokens", "modes": ["Light", "Dark"]}));
+    run(
+        &mut s,
+        "variable.create",
+        json!({"collection": "Tokens", "name": "ink", "type": "color", "values": {"Light": "#FFFFFF", "Dark": "#000000"}}),
+    );
+    let ink = sid(run(&mut s, "style.create", json!({"type": "paint", "name": "Ink", "value": ["#FFFFFF"]})));
+    run(&mut s, "style.bind", json!({"style": ink, "field": "fill", "variable": "ink"}));
+    let vector = id(run(&mut s, "vector.create", json!({"path": "M0 0h100v100H0z M25 25v50h50V25z"})));
+    let n = s.doc_mut().unwrap().get_mut(vector).unwrap();
+    let NodeKind::Vector { network } = &mut n.kind else { panic!("a vector") };
+    let mut ring = network.faces().into_iter().find(|f| f.loops.len() == 2).unwrap().region();
+    let hole: Vec<_> = ring.loops[1].iter().map(|&i| network.segments[i].a).collect();
+    ring.fill_style = Some(ink.clone());
+    ring.fills = Some(vec![Paint::solid(Color::WHITE)]);
+    network.regions = vec![ring];
+    let main = id(run(&mut s, "component.create", json!({"ids": [vector]})));
+    let inst = id(run(&mut s, "instance.create", json!({"component": main})));
+    run(&mut s, "variable.setMode", json!({"ids": [inst], "collection": "Tokens", "mode": "Dark"}));
+    let copy = node(&s, inst).children[0];
+    run(&mut s, "style.delete", json!({"styles": [ink]}));
+    assert_eq!(region_hex(&s, copy), "000000");
+    assert_ne!(region_hex(&s, vector), region_hex(&s, copy));
+    run(&mut s, "vector.edit.begin", json!({"id": vector}));
+    run(&mut s, "vector.edit.delete", json!({"vertices": hole}));
+    assert_eq!(regions(&s, copy)[0].loops.len(), 1);
+    assert_eq!(region_hex(&s, copy), "000000");
 }
 
 fn region_hex(s: &Session, id: NodeId) -> String {

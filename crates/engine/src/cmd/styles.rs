@@ -808,7 +808,8 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     doc.styles.retain(|st| !gone.contains(&st.id));
     let links = |x: &str| gone.contains(x);
     // Nodes (and text chars) keep their values but lose the link.
-    for nid in doc.ids().collect::<Vec<_>>() {
+    let mut detach = Vec::new();
+    for nid in doc.ids() {
         if let Some(n) = doc.node(nid)
             && ([&n.styles.fill, &n.styles.stroke, &n.styles.effect, &n.styles.grid, &n.styles.text].iter().any(|r| r.as_deref().is_some_and(links))
                 || n.kind.text().is_some_and(|t| gone.iter().any(|g| t.links_text_style(g)))
@@ -834,29 +835,31 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
             let text_linked =
                 n.styles.text.as_deref().is_some_and(links) || n.kind.text().is_some_and(|t| gone.iter().any(|g| t.links_text_style(g)));
             // Text keeps its font values only: its alignment and paragraphs still follow the main.
-            let kept: Vec<&'static str> = [
-                (n.styles.fill.as_deref().is_some_and(links), "fills", "fills"),
-                (n.styles.stroke.as_deref().is_some_and(links), "strokes", "strokes"),
-                (n.styles.effect.as_deref().is_some_and(links), "effects", "effects"),
-                (n.styles.grid.as_deref().is_some_and(links), "grids", "grids"),
-                (text_linked, "textStyle", crate::components::TEXT_VALUES),
-            ]
-            .into_iter()
-            .filter(|(unlinked, g, _)| *unlinked && differs.contains(g))
-            .map(|(_, _, kept)| kept)
-            .collect();
-            let n = doc.get_mut(nid)?;
-            n.overrides.extend(kept.into_iter().map(str::to_string).chain(kept_regions));
-            n.map_region_links(|x| (!links(x)).then(|| x.to_string()), |v| Some(v.to_string()));
-            n.motion.map_clip_styles(|x| (!links(x)).then(|| x.to_string()));
-            for r in [&mut n.styles.fill, &mut n.styles.stroke, &mut n.styles.effect, &mut n.styles.grid, &mut n.styles.text] {
-                if r.as_deref().is_some_and(links) {
-                    *r = None;
-                }
+            let mut kept: Vec<&'static str> =
+                [(&n.styles.fill, "fills"), (&n.styles.stroke, "strokes"), (&n.styles.effect, "effects"), (&n.styles.grid, "grids")]
+                    .into_iter()
+                    .filter(|(link, g)| link.as_deref().is_some_and(links) && differs.contains(g))
+                    .map(|(_, group)| group)
+                    .collect();
+            if text_linked && src.and_then(|s| s.kind.text()).zip(n.kind.text()).is_some_and(|(a, b)| a.style != b.style || a.runs != b.runs) {
+                kept.push(crate::components::TEXT_VALUES);
             }
-            if let NodeKind::Text(t) = &mut n.kind {
-                t.map_text_styles(|x| (!links(x)).then(|| x.to_string()));
+            detach.push((nid, kept, kept_regions));
+        }
+    }
+    // Compare every copy with its still-linked source before detaching either one.
+    for (nid, kept, kept_regions) in detach {
+        let n = doc.get_mut(nid)?;
+        n.overrides.extend(kept.into_iter().map(str::to_string).chain(kept_regions));
+        n.map_region_links(|x| (!links(x)).then(|| x.to_string()), |v| Some(v.to_string()));
+        n.motion.map_clip_styles(|x| (!links(x)).then(|| x.to_string()));
+        for r in [&mut n.styles.fill, &mut n.styles.stroke, &mut n.styles.effect, &mut n.styles.grid, &mut n.styles.text] {
+            if r.as_deref().is_some_and(links) {
+                *r = None;
             }
+        }
+        if let NodeKind::Text(t) = &mut n.kind {
+            t.map_text_styles(|x| (!links(x)).then(|| x.to_string()));
         }
     }
     ok()

@@ -194,7 +194,7 @@ fn override_groups(doc: &Document, before: &Document, id: NodeId, n: &Node, b: &
     // A value equal to the main's isn't an override (setting it back clears the override).
     let mut cleared = Vec::new();
     if let Some(src) = n.source.and_then(|s| doc.node(s)) {
-        let shown = shown_in(doc, src, id);
+        let shown = shown_in(doc, src, src.id, id);
         let mut differs = diff_groups(&shown, n);
         // Font values a copy keeps under `textValues` are no `textStyle` override.
         if n.overrides.contains(TEXT_VALUES) && differs.contains(&"textStyle") {
@@ -235,13 +235,12 @@ fn override_groups(doc: &Document, before: &Document, id: NodeId, n: &Node, b: &
     (raw, groups, cleared)
 }
 
-/// Main layer `src` as its copy `id` inherits it: its text styles with bound variables resolved in
-/// `id`'s modes. A Dark copy set to the main's Light size of such a style has set a value of its own.
-fn shown_in<'a>(doc: &Document, src: &'a Node, id: NodeId) -> std::borrow::Cow<'a, Node> {
+/// Resolve text copied from `source` in `id`'s modes, keeping edits to the source's effective styles.
+pub(super) fn shown_in<'a>(doc: &Document, src: &'a Node, source: NodeId, id: NodeId) -> std::borrow::Cow<'a, Node> {
     let mut out = std::borrow::Cow::Borrowed(src);
     let NodeKind::Text(t) = &src.kind else { return out };
     for st in doc.styles.iter().filter(|st| !st.bound.is_empty() && t.links_text_style(&st.id)) {
-        let (main, copy) = (crate::style_vars::kind_for(doc, st, src.id), crate::style_vars::kind_for(doc, st, id));
+        let (main, copy) = (crate::style_vars::kind_for(doc, st, source), crate::style_vars::kind_for(doc, st, id));
         if let (figcraft_doc::StyleKind::Text { style: old, .. }, figcraft_doc::StyleKind::Text { style: new, .. }) = (main.as_ref(), copy.as_ref())
             && old != new
             && let NodeKind::Text(t) = &mut out.to_mut().kind
