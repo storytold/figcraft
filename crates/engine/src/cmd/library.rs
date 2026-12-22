@@ -91,7 +91,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.updates",
             "Library updates",
-            "{}  → the components, styles, variable collections and variables with a newer published version, and variables new to a library collection this file extends (listed without an `id`: no copy yet)",
+            "{}  → per library with updates, its name, version, release token and the publisher's description of the release, and the components, styles, variable collections and variables with a newer published version, and variables new to a library collection this file extends (listed without an `id`: no copy yet)",
             false,
             updates
         ),
@@ -105,7 +105,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.acceptUpdates",
             "Accept library updates",
-            "{ids? [library ids; all when omitted]}  pulls updated components, styles, variable collections and variables in (instances keep their overrides; bound layers follow)",
+            "{ids? (library ids, or a map of library id to release token or version; all when omitted)}  a mismatch leaves every update pending; otherwise pulls updated components, styles, variable collections and variables in (instances keep their overrides; bound layers follow)",
             true,
             accept
         ),
@@ -1010,6 +1010,8 @@ fn updates(s: &mut Session, _p: &Value) -> Result<Value> {
             "id": l.id,
             "name": m.name,
             "version": m.version,
+            "release": crate::library::release_token(&lib)?,
+            "description": m.description,
             "components": p.components.iter().map(|r| json!({"id": r.root, "key": r.key, "name": name(r)})).collect::<Vec<_>>(),
             "styles": rows(&p.styles, &|k| m.style(k).map(|x| x.name.clone())),
             "collections": rows(&p.collections, &|k| m.collection(k).map(|x| x.name.clone())),
@@ -1021,20 +1023,36 @@ fn updates(s: &mut Session, _p: &Value) -> Result<Value> {
 
 fn accept(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "library.acceptUpdates";
-    let named: Option<Vec<String>> = match get(p, "ids") {
+    let ids = get(p, "ids");
+    let named: Option<Vec<String>> = match ids {
+        Some(Value::Object(versions)) => Some(versions.keys().cloned().collect()),
         Some(Value::Array(a)) => Some(a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()),
         Some(Value::String(one)) => Some(vec![one.clone()]),
-        Some(_) => return Err(bad(cmd, "`ids` must be an array of library ids")),
+        Some(_) => return Err(bad(cmd, "`ids` must contain library ids or map ids to release tokens or versions")),
         None => None,
     };
     let links: Vec<LibraryLink> = match &named {
         Some(keys) => keys
             .iter()
-            .map(|k| find_link(s.doc()?, k).cloned().ok_or_else(|| bad(cmd, format!("no enabled library `{k}`"))))
+            .map(|k| {
+                find_link(s.doc()?, k)
+                    .filter(|l| !matches!(ids, Some(Value::Object(_))) || l.id == *k)
+                    .cloned()
+                    .ok_or_else(|| bad(cmd, format!("no enabled library `{k}`")))
+            })
             .collect::<Result<_>>()?,
         None => s.doc()?.libraries.enabled.clone(),
     };
     let (mut done, mut skipped) = (Pending::default(), Vec::new());
+    let mut apply = |doc: &mut Document, lib: &PublishedLibrary| -> Result<()> {
+        let p = accept_updates(doc, lib)?;
+        done.components.extend(p.components);
+        done.styles.extend(p.styles);
+        done.collections.extend(p.collections);
+        done.variables.extend(p.variables);
+        Ok(())
+    };
+    let mut snapshots = Vec::new();
     for l in links {
         let lib = match library(s, cmd, &json!({"library": l.id})) {
             Ok((_, lib)) => lib,
@@ -1044,11 +1062,23 @@ fn accept(s: &mut Session, p: &Value) -> Result<Value> {
             }
             Err(e) => return Err(e),
         };
-        let p = accept_updates(s.doc_mut()?, &lib)?;
-        done.components.extend(p.components);
-        done.styles.extend(p.styles);
-        done.collections.extend(p.collections);
-        done.variables.extend(p.variables);
+        if let Some(Value::Object(versions)) = ids {
+            let reviewed = &versions[&l.id];
+            let matches = match reviewed {
+                Value::String(token) => crate::library::release_token(&lib)? == *token,
+                Value::Number(n) => n.as_u64() == Some(lib.manifest.version),
+                _ => return Err(bad(cmd, "expected a library id mapped to a release token or version")),
+            };
+            if !matches {
+                return Err(bad(cmd, format!("{} changed. Review the latest release before updating.", lib.manifest.name)));
+            }
+            snapshots.push(lib);
+        } else {
+            apply(s.doc_mut()?, &lib)?;
+        }
+    }
+    for lib in snapshots {
+        apply(s.doc_mut()?, &lib)?;
     }
     Ok(json!({
         "components": done.components.len(),

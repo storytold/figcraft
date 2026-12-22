@@ -32,6 +32,7 @@ chrono = { workspace = true, features = ["clock"] }
 thiserror = { workspace = true }
 log = { workspace = true }
 base64 = { workspace = true }
+sha2 = { workspace = true }
 # Encodes the Motion timeline's animated GIF (`motion.export`); already built for figcraft-render.
 image = { workspace = true }
 regex = { workspace = true }
@@ -50,7 +51,6 @@ craft-font-catalog = { workspace = true }
 ureq = { workspace = true }
 flate2 = { workspace = true }
 tar = { workspace = true }
-sha2 = { workspace = true }
 
 [dev-dependencies]
 # Short test videos (the video trigger and action tests).

@@ -668,6 +668,28 @@ pub fn publish(doc: &Document, prev: Option<&PublishedLibrary>, sel: &Selection,
     Ok(PublishedLibrary { manifest, doc: Arc::new(snap) })
 }
 
+/// Identity of the snapshot being reviewed. Publishing builds a fresh Library page, whose
+/// generation survives saving and cannot be rewound by undo. Older snapshots lack generation
+/// tokens, so identify those by their manifest, document and image contents.
+pub fn release_token(lib: &PublishedLibrary) -> Result<String> {
+    if let Some(page) = lib.doc.pages.first().and_then(|p| lib.doc.node(*p))
+        && !page.guid.is_zero()
+    {
+        return Ok(format!("{}-{}", lib.manifest.version, page.guid));
+    }
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    serde_json::to_writer(&mut hash, &lib.manifest).map_err(|e| EngineError::Other(e.to_string()))?;
+    figcraft_format::write_json(&lib.doc, &mut hash).map_err(|e| EngineError::Other(e.to_string()))?;
+    for image in lib.doc.images.values() {
+        hash.update(image.byte_len().to_le_bytes());
+        if !image.stream_to(&mut hash).map_err(|e| EngineError::Other(e.to_string()))? {
+            return Err(EngineError::Other("library image unavailable".into()));
+        }
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
 pub(crate) use crate::file_access::Stamp;
 
 #[derive(Clone, Debug)]

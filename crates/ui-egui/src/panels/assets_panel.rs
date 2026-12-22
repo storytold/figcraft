@@ -16,7 +16,7 @@
 //! when their tile first shows (a few per frame), are cached, and re-render only when their
 //! component's layers change (compared by the document's shared layer snapshots).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 
@@ -220,6 +220,8 @@ struct Listing {
     libraries: Vec<Section>,
     /// Library components and styles in this file with a newer published version.
     updates: usize,
+    pending: Vec<(String, Arc<figcraft_doc::PublishedLibrary>)>,
+    releases: std::sync::OnceLock<Result<BTreeMap<String, String>, String>>,
 }
 
 /// Rendered thumbnails keyed by source and component (None: it renders to nothing), and the
@@ -386,6 +388,7 @@ fn build_listing(app: &FigApp, doc: &Document, q: &str, only: Option<&Source>, k
         (Vec::new(), Vec::new())
     };
     let mut updates = 0;
+    let mut pending = Vec::new();
     let mut libraries = Vec::new();
     for l in library::listed_links(doc) {
         let shown = shows(&Source::Library(l.id.clone()));
@@ -393,7 +396,11 @@ fn build_listing(app: &FigApp, doc: &Document, q: &str, only: Option<&Source>, k
         let mut sec = Section { id: l.id.clone(), name: l.name.clone(), builtin, doc: None, error: None, tiles: Vec::new(), styles: Vec::new() };
         match app.session.libraries.cached(&l.path) {
             Some(Ok(lib)) if lib.manifest.id == l.id => {
-                updates += library::pending(doc, lib).count();
+                let count = library::pending(doc, lib).count();
+                if count > 0 {
+                    updates += count;
+                    pending.push((shown_path(&l.path), lib.clone()));
+                }
                 if !shown {
                     continue;
                 }
@@ -416,7 +423,7 @@ fn build_listing(app: &FigApp, doc: &Document, q: &str, only: Option<&Source>, k
             libraries.push(sec);
         }
     }
-    Listing { key, local, local_styles, libraries, updates }
+    Listing { key, local, local_styles, libraries, updates, pending, releases: Default::default() }
 }
 
 /// Re-read enabled library files that changed on disk (throttled), every logic tick whether or not
@@ -526,6 +533,10 @@ fn distinct_ending(p: &str, others: &[String]) -> String {
     (1..n).find(|&k| others.iter().all(|o| ending(o, k) != ending(p, k))).map_or_else(|| p.to_string(), |k| ending(p, k))
 }
 
+fn library_label(name: &str, path: &str, twins: &[String]) -> String {
+    if twins.is_empty() { name.to_string() } else { trf("{name} ({file})", &[("name", &name), ("file", &distinct_ending(path, twins))]) }
+}
+
 /// The library choice under the search field: every source, this file or one listed library;
 /// returns the one chosen (None: all). A chosen library that is no longer listed falls back to all.
 /// Libraries sharing a name show their file (or team link) too, with as many of its folders as
@@ -537,12 +548,7 @@ fn source_row(ui: &mut Ui, doc: &Document, w: f32) -> Option<Source> {
         .iter()
         .map(|l| {
             let twins: Vec<String> = listed.iter().filter(|o| o.name == l.name && o.id != l.id).map(|o| shown_path(&o.path)).collect();
-            let name = if twins.is_empty() {
-                l.name.clone()
-            } else {
-                trf("{name} ({file})", &[("name", &l.name), ("file", &distinct_ending(&shown_path(&l.path), &twins))])
-            };
-            (Source::Library(l.id.clone()), name)
+            (Source::Library(l.id.clone()), library_label(&l.name, &shown_path(&l.path), &twins))
         })
         .collect();
     let mut chosen: Option<Source> = ui.data(|d| d.get_temp(id)).filter(|s: &Source| *s == Source::Local || links.iter().any(|(l, _)| l == s));
@@ -573,8 +579,9 @@ fn source_row(ui: &mut Ui, doc: &Document, w: f32) -> Option<Source> {
     chosen
 }
 
-/// "Library updates available" with a button that pulls them in.
-fn updates_banner(app: &mut FigApp, ui: &mut Ui, w: f32, count: usize) {
+/// Toggle the review for the pending releases shown in this file.
+fn updates_banner(ui: &mut Ui, w: f32, count: usize, id: Id) -> bool {
+    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
     let t = Tokens::get(ui.ctx());
     let (row, _) = ui.allocate_exact_size(vec2(w, 44.0), Sense::hover());
     let r = Rect::from_min_max(pos2(row.min.x + 12.0, row.min.y + 4.0), pos2(row.max.x - 12.0, row.max.y - 4.0));
@@ -583,19 +590,62 @@ fn updates_banner(app: &mut FigApp, ui: &mut Ui, w: f32, count: usize) {
     ui.interact(r, Id::unique("asset_updates"), Sense::hover()).on_hover_text(what);
     let rtl = rtl(ui);
     ui.painter().text(pos2(flip_x(rtl, r, r.min.x + 10.0), r.center().y), start_align(rtl), tr("Library updates available"), semibold(11.0), t.text);
-    // The Update button at the banner's end: its left end when mirrored.
+    // The review button at the banner's end: its left end when mirrored.
     let end = flip_rect(rtl, r, Rect::from_min_max(pos2(r.max.x - 70.0, r.min.y + 6.0), pos2(r.max.x - 6.0, r.max.y)));
     let mut builder = egui::UiBuilder::new().max_rect(end);
     if rtl {
         builder = builder.layout(egui::Layout::right_to_left(egui::Align::Min));
     }
     let mut child = ui.new_child(builder);
-    if crate::widgets::button(&mut child, tr("Update"), true, true).clicked()
+    if crate::widgets::button(&mut child, if open { tr("Close") } else { tr("Review") }, true, true).clicked() {
+        open = !open;
+        ui.data_mut(|d| d.insert_temp(id, open));
+    }
+    open
+}
+
+fn review_id(uid: u64) -> Id {
+    Id::unique("asset_update_review").with(uid)
+}
+
+pub(crate) fn open_update_review(app: &mut FigApp) {
+    if let (Ok(ds), Some(ctx)) = (app.session.ds(), &app.ui_context) {
+        ctx.data_mut(|d| d.insert_temp(review_id(ds.uid), true));
+        app.ui.left_tab = crate::LeftTab::Assets;
+        app.ui.open_left_panel();
+        app.ui.libraries = false;
+        app.ui.design_map = false;
+    }
+}
+
+fn update_review(app: &mut FigApp, ui: &mut Ui, listing: &Listing, id: Id, releases: &BTreeMap<String, String>) {
+    let Ok(doc) = app.session.doc() else { return };
+    for (path, lib) in &listing.pending {
+        let m = &lib.manifest;
+        ui.group(|ui| {
+            let twins: Vec<_> = library::listed_links(doc)
+                .filter(|l| {
+                    let cached = app.session.libraries.cached(&l.path).and_then(Result::ok).filter(|lib| lib.manifest.id == l.id);
+                    let name = cached.map_or(&l.name, |lib| &lib.manifest.name);
+                    l.id != m.id && *name == m.name
+                })
+                .map(|l| shown_path(&l.path))
+                .collect();
+            let name = library_label(&m.name, path, &twins);
+            ui.strong(trf("{name} v{version}", &[("name", &name), ("version", &m.version)]));
+            if !m.description.is_empty() {
+                ui.add(egui::Label::new(m.description.as_str()).wrap());
+            }
+        });
+    }
+    // A refresh between pointer down and release requires a click on the new review.
+    if ui.push_id(releases, |ui| crate::widgets::button(ui, tr("Update"), true, true)).inner.clicked()
         && !crate::menus::dev_mode_refuses(app, "library.acceptUpdates")
-        && let Some(v) = app.run("library.acceptUpdates", json!({}))
+        && let Some(v) = app.run("library.acceptUpdates", json!({"ids": releases}))
     {
         let (c, s) = (v["components"].as_u64().unwrap_or(0), v["styles"].as_u64().unwrap_or(0));
         let (c, s) = (trn("{n} components", c as usize, &[]), trn("{n} styles", s as usize, &[]));
+        ui.data_mut(|d| d.remove::<bool>(id));
         app.toast(trf("Updated {components} and {styles}", &[("components", &c), ("styles", &s)]));
     }
 }
@@ -1080,8 +1130,24 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
             l
         }
     };
-    if listing.updates > 0 {
-        updates_banner(app, ui, w, listing.updates);
+    let review_id = review_id(uid);
+    if listing.updates > 0 && updates_banner(ui, w, listing.updates, review_id) {
+        let releases = listing.releases.get_or_init(|| {
+            listing
+                .pending
+                .iter()
+                .map(|(_, lib)| library::release_token(lib).map(|r| (lib.manifest.id.clone(), r)).map_err(|e| e.to_string()))
+                .collect()
+        });
+        match releases {
+            Ok(releases) => {
+                egui::ScrollArea::vertical().id_salt(review_id.with(releases)).show(ui, |ui| update_review(app, ui, &listing, review_id, releases));
+            }
+            Err(e) => {
+                ui.label(e);
+            }
+        }
+        return;
     }
     let mut thumbs: Thumbs = ui.data(|d| d.get_temp(Id::unique("asset_thumbs"))).unwrap_or_default();
     if thumbs.local_uid != uid {
