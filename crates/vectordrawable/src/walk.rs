@@ -26,7 +26,13 @@ pub(crate) struct Walker<'a> {
     names: std::collections::BTreeSet<String>,
     /// The next suffix to try for each base name (names only get taken, so none before it is free).
     next_suffix: std::collections::BTreeMap<String, usize>,
+    /// Path elements written so far, over every layer and paint: each paint writes its own copy of
+    /// the layer's geometry, so a few complex layers with many paints add up.
+    elements: usize,
 }
+
+/// Most path elements one export writes in all.
+const MAX_ELEMENTS: usize = 8_000_000;
 
 /// Every coordinate of `p` finite and within [`MAX_COORD`].
 fn writable(p: &BezPath) -> bool {
@@ -56,7 +62,7 @@ fn normal(b: BlendMode) -> bool {
 
 impl<'a> Walker<'a> {
     pub fn new(doc: &'a Document, opts: &'a VdOptions) -> Self {
-        Self { doc, opts, warn: Warnings::default(), names: Default::default(), next_suffix: Default::default() }
+        Self { doc, opts, warn: Warnings::default(), names: Default::default(), next_suffix: Default::default(), elements: 0 }
     }
 
     /// Reports that the export drew nothing at all (named after `layer`).
@@ -392,7 +398,8 @@ impl<'a> Walker<'a> {
             self.note(Warn::Blend, n);
         }
         let data = baked(path, xf);
-        if !writable(&data) {
+        self.elements = self.elements.saturating_add(data.elements().len());
+        if !writable(&data) || self.elements > MAX_ELEMENTS {
             self.note(Warn::TooLarge, n);
             return;
         }
