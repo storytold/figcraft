@@ -21,6 +21,15 @@ pub trait Backend {
     /// Short human description ("headless", "attached to 127.0.0.1:7979").
     fn describe(&self) -> String;
 
+    /// Whether the automation roots a [`crate::Server`] is given apply to this backend's file
+    /// access: true when it runs in this process (the roots confine the calling thread), false
+    /// when another process does the work under its own policy (an attached app). A server given
+    /// roots over a backend that can't apply them refuses every request instead of promising a
+    /// confinement it doesn't have.
+    fn applies_roots(&self) -> bool {
+        true
+    }
+
     /// PNG bytes of the document: `ids` (in page coordinates, their union) or, when empty, the
     /// current page's content. The default goes through `ui.render`, the PNG coming back as data.
     fn render_png(&mut self, ids: &[u64], scale: f64) -> Result<Vec<u8>, String> {
@@ -296,6 +305,10 @@ impl Backend for Attached {
 
     fn has_ui(&self) -> bool {
         true
+    }
+
+    fn applies_roots(&self) -> bool {
+        false
     }
 
     fn describe(&self) -> String {
