@@ -228,11 +228,11 @@ pub struct Session {
     pub(crate) return_point: Option<cmd::component::ReturnPoint>,
     /// The view follows that agent (`agent.follow`, [`Session::agent_following`]).
     pub(crate) agent_follow: Option<agent::AgentFollow>,
-    /// The results of the steps the last `command.batch` that aborted ran before its step failed
-    /// (a failed nested batch's slot holds its own), so a caller can still report their warnings
-    /// after the rollback. Cleared as each batch step starts; `onError: "continue"` moves a failed
-    /// child batch's warnings to [`Session::caught_warnings`].
-    pub aborted_batch: Vec<Value>,
+    /// The warnings of the steps the last `command.batch` that aborted ran before its step failed
+    /// (then those of a failed nested batch), in the order they came, so a caller can still report
+    /// them after the rollback; the results themselves are not kept. Cleared as each batch step
+    /// starts; `onError: "continue"` moves a failed child batch's to [`Session::caught_warnings`].
+    pub aborted_warnings: Vec<String>,
     /// The warnings of the steps a batch ran before it failed inside an `onError: "continue"` batch,
     /// which that batch's outcome for it leaves out: one entry per failed batch, in the order they
     /// failed ([`warnings_in`] reads them along with the results). A caller that groups its own

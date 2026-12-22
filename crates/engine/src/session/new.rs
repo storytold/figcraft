@@ -50,7 +50,7 @@ impl Session {
             behind_front: false,
             return_point: None,
             agent_follow: None,
-            aborted_batch: Vec::new(),
+            aborted_warnings: Vec::new(),
             caught_warnings: Vec::new(),
         }
     }

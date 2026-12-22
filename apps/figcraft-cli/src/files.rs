@@ -640,7 +640,7 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
         // The steps before it ran (and warned) before the rollback, and so did a failed batch's first ones.
         let mut ran = scope.into_results();
         if cmd == "command.batch" {
-            ran.push(Value::Array(std::mem::take(&mut s.aborted_batch)));
+            ran.push(json!({"warnings": std::mem::take(&mut s.aborted_warnings)}));
         }
         report_warnings(&grouped_warnings(&ran, &caught), &missing_in_open(&s), io);
         return Ok(1);
@@ -757,26 +757,36 @@ fn id_of(v: &Value) -> Value {
     v.get("id").or_else(|| v.get("ids")).cloned().unwrap_or(Value::Null)
 }
 
-/// The ids of a `command.batch` result's children named with `as`, keyed `<path>/<name>`: `path`
-/// is the steps down to that batch (`3/0` for the batch that is child 0 of script step 3), so
-/// batches may each use a name. `commands`: the batch's `commands` param.
+/// The ids of a `command.batch` result's children named with `as`, by name under the batch's
+/// `path`: the steps down to it (`3/0` for the batch that is child 0 of script step 3). Paths are
+/// only numbers, so no name (`3/card` included) can stand for another batch's. `commands`: the
+/// batch's `commands` param.
 fn batch_named(path: &str, v: &Value, commands: &Value, named: &mut serde_json::Map<String, Value>) {
+    let mut own = serde_json::Map::new();
     for (j, child) in v.as_array().into_iter().flatten().enumerate() {
         let Some(result) = child_result(child).1 else { continue };
         let command = &commands[j];
         if command["command"] == "command.batch" {
             batch_named(&format!("{path}/{j}"), result, &command["params"]["commands"], named);
         } else if let Some(name) = command["as"].as_str() {
-            named.insert(format!("{path}/{name}"), id_of(result));
+            own.insert(name.to_string(), id_of(result));
         }
+    }
+    if !own.is_empty() {
+        named.insert(path.to_string(), Value::Object(own));
     }
 }
 
 /// A step's result that is more than the layers it made or changed and its warnings (which the
-/// summary lists): what `node.find`, `design.audit` and other reading steps return.
+/// summary lists): what `node.find`, `design.audit` and other reading steps return. The layers
+/// `node.create` made under one (`children`) are only data when one of them is.
 fn has_data(v: &Value) -> bool {
     match v {
-        Value::Object(o) => o.keys().any(|k| !matches!(k.as_str(), "id" | "ids" | "ok" | "warnings")),
+        Value::Object(o) => o.iter().any(|(k, v)| match k.as_str() {
+            "id" | "ids" | "ok" | "warnings" => false,
+            "children" => v.as_array().is_none_or(|kids| kids.iter().any(has_data)),
+            _ => true,
+        }),
         Value::Null | Value::Bool(_) => false,
         _ => true,
     }
@@ -828,19 +838,20 @@ fn run_summary(
         .into_iter()
         .flat_map(|doc| doc.pages.iter().filter_map(|p| Some(json!({"name": doc.node(*p)?.name, "layers": doc.subtree(*p).len().saturating_sub(1)}))))
         .collect();
-    let mut named = serde_json::Map::new();
+    let (mut named, mut in_batches) = (serde_json::Map::new(), serde_json::Map::new());
     for (i, (step, v)) in steps.iter().zip(results).enumerate() {
         if let Some(name) = &step.name {
             named.insert(name.clone(), id_of(v));
         }
         if step.command == "command.batch" {
-            batch_named(&i.to_string(), v, &step.params["commands"], &mut named);
+            batch_named(&i.to_string(), v, &step.params["commands"], &mut in_batches);
         }
     }
     json!({
         "steps": steps.len(),
         "pages": pages,
         "named": named,
+        "namedInBatches": in_batches,
         "missingFonts": missing_fonts(missing),
         "warnings": warnings.iter().map(|(w, count, first)| json!({"warning": w, "count": count, "firstStep": first})).collect::<Vec<_>>(),
     })
@@ -1378,6 +1389,23 @@ mod tests {
         }
     }
 
+    /// A batch that aborts keeps its finished steps' warnings, in order, but not their results: an
+    /// export's bytes are let go with the rollback, also when later commands are not batches.
+    #[test]
+    fn an_aborted_batch_keeps_only_its_warnings() {
+        figcraft_text::scan_system_fonts();
+        let mut s = Session::new();
+        let text = json!({"command": "text.create", "params": {"text": "Hi", "props": {"fontFamily": NO_SUCH_FONT}}});
+        let export = json!({"command": "file.export", "params": {"format": "png"}});
+        let failing = json!({"command": "no.such.command"});
+        let inner = json!({"command": "command.batch", "params": {"commands": [text, failing]}});
+        let batch = json!({"commands": [text, export, inner]});
+        assert!(s.execute("command.batch", &batch).is_err());
+        s.execute("select.none", &json!({})).unwrap();
+        assert_eq!(s.aborted_warnings.len(), 2, "{:?}", s.aborted_warnings);
+        assert!(s.aborted_warnings.iter().all(|w| w.contains(NO_SUCH_FONT)), "{:?}", s.aborted_warnings);
+    }
+
     /// `--summary` leaves out the layers a batch made, in either error mode and in a batch in a
     /// batch, but keeps what a child found and a child that failed.
     #[test]
@@ -1472,13 +1500,19 @@ mod tests {
     }
 
     /// The warnings of results inside a result count too: a frame made with 40 text children in a
-    /// missing family ends with one line for the family, on the frame's step.
+    /// missing family ends with one line for the family, on the frame's step. `--summary` leaves
+    /// out what `node.create` made, children (none, too) and their warnings included.
     #[test]
     fn warnings_of_created_children_are_reported() {
         let kid = json!({"type": "text", "text": "Hi", "props": {"fontFamily": NO_SUCH_FONT}});
         let frame = json!({"command": "node.create", "params": {"type": "frame", "children": vec![kid; 40]}});
-        let lines = [r#"{"command": "select.none"}"#.to_string(), frame.to_string()];
-        for (r, out, err) in run_both("run-children-warnings", &lines, None) {
+        let empty = json!({"command": "node.create", "params": {"type": "frame", "children": []}}).to_string();
+        let in_batch = json!({"command": "command.batch", "params": {"commands": [{"command": "node.create", "params": {"type": "frame", "children": [{"type": "frame"}]}}]}});
+        let lines = [r#"{"command": "select.none"}"#.to_string(), frame.to_string(), empty.clone(), empty, in_batch.to_string()];
+        let runs = run_both("run-children-warnings", &lines, None);
+        assert_eq!(runs[0].1.lines().count(), lines.len(), "{}", runs[0].1);
+        assert_eq!(runs[1].1.lines().count(), 1, "only the summary: {}", runs[1].1);
+        for (r, out, err) in runs {
             assert_eq!(r.unwrap(), 0);
             let warned: Vec<&str> = err.lines().filter(|l| l.starts_with("warning:")).collect();
             assert_eq!(warned.len(), 1, "{err}");
@@ -1494,21 +1528,30 @@ mod tests {
     }
 
     /// `--summary` names the children of batches that have an `as`, under each batch's path, so two
-    /// batches may use the same name.
+    /// batches may use the same name, and a name with a slash in it stands for no other layer.
     #[test]
     fn a_summary_names_batch_children_by_their_batch() {
-        let batch = |mode: &str| {
-            let card = r#"{"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 10, "height": 10}, "as": "card"}"#;
-            format!(r#"{{"command": "command.batch", "params": {{"onError": "{mode}", "commands": [{{"command": "select.none"}}, {card}]}}}}"#)
+        let rect =
+            |name: &str| format!(r#"{{"command": "shape.rectangle", "params": {{"x": 0, "y": 0, "width": 10, "height": 10}}, "as": "{name}"}}"#);
+        let batch = |mode: &str, more: &str| {
+            format!(
+                r#"{{"command": "command.batch", "params": {{"onError": "{mode}", "commands": [{{"command": "select.none"}}, {}{more}]}}}}"#,
+                rect("card")
+            )
         };
-        let nested = format!(r#"{{"command": "command.batch", "params": {{"commands": [{}]}}}}"#, batch("abort"));
-        let [_, (r, out, _)] = run_both("run-named-children", &[batch("abort"), batch("continue"), nested], None);
+        // Step 2's batch has a nested batch (child 0) that names a `card` too, and a child named `0/card`.
+        let nested = format!(r#"{{"command": "command.batch", "params": {{"commands": [{}, {}]}}}}"#, batch("abort", ""), rect("0/card"));
+        // Step 3 is named `1/card`, like the child `card` of the batch at step 1.
+        let lines = [batch("abort", ""), batch("continue", ""), nested, rect("1/card")];
+        let [_, (r, out, _)] = run_both("run-named-children", &lines, None);
         assert_eq!(r.unwrap(), 0);
         let summary: Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
-        let named = &summary["summary"]["named"];
-        let ids: Vec<&Value> = ["0/card", "1/card", "2/0/card"].iter().map(|k| &named[*k]).collect();
-        assert!(ids.iter().all(|id| id.is_string() || id.is_number()), "{named}");
-        assert!(ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2], "{named}");
+        let (named, in_batches) = (&summary["summary"]["named"], &summary["summary"]["namedInBatches"]);
+        let ids = [&in_batches["0"]["card"], &in_batches["1"]["card"], &in_batches["2/0"]["card"], &in_batches["2"]["0/card"], &named["1/card"]];
+        assert!(ids.iter().all(|id| id.is_string() || id.is_number()), "{summary}");
+        for (i, a) in ids.iter().enumerate() {
+            assert!(ids[i + 1..].iter().all(|b| a != b), "{summary}");
+        }
     }
 
     /// A missing family's warnings are one line whatever style each layer asked for; other

@@ -6,7 +6,7 @@ use base64::Engine as _;
 use figcraft_engine::params::normalize_paint;
 use serde_json::{Map, Value, json};
 
-use crate::backend::{Backend, decode_data, page_children};
+use crate::backend::{Backend, CallFailure, decode_data, page_children};
 
 /// The result of `tools/call`: MCP content blocks plus the `isError` flag.
 #[derive(Clone, Debug, PartialEq)]
@@ -447,7 +447,7 @@ fn tools() -> Vec<Value> {
         tool(
             "save_file",
             "Save file",
-            "Save the active document as a .figcraft file. `path` is required the first time (an untitled document has no path); later saves reuse it. A `path` ending in .fig writes an experimental .fig export copy instead and leaves the document's own path and unsaved changes alone.",
+            "Save the active document as a .figcraft file. `path` is required the first time (an untitled document has no path); later saves reuse it. A `path` ending in .fig writes an experimental .fig export copy instead and leaves the document's own path and unsaved changes alone. A large file that takes longer to write than the app's reply may wait is waited for (up to 10 minutes more), and its outcome returned.",
             obj(json!({"path": string("Output .figcraft path, or a .fig path for an experimental export copy")}), &[]),
             false,
         ),
@@ -528,12 +528,29 @@ struct InDocument<'a> {
     document: Value,
 }
 
-impl Backend for InDocument<'_> {
-    fn call(&mut self, method: &str, mut params: Value) -> Result<Value, String> {
+impl InDocument<'_> {
+    fn named(&self, mut params: Value) -> Value {
         if let Some(o) = params.as_object_mut() {
             o.insert("document".into(), self.document.clone());
         }
+        params
+    }
+}
+
+impl Backend for InDocument<'_> {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let params = self.named(params);
         self.inner.call(method, params)
+    }
+
+    fn call_with_outcome(&mut self, method: &str, params: Value) -> Result<Value, CallFailure> {
+        let params = self.named(params);
+        self.inner.call_with_outcome(method, params)
+    }
+
+    fn call_within(&mut self, method: &str, params: Value, wait: std::time::Duration) -> Result<Value, String> {
+        let params = self.named(params);
+        self.inner.call_within(method, params, wait)
     }
 
     fn has_ui(&self) -> bool {
@@ -1474,7 +1491,52 @@ fn save_file(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, 
         Some(p) => json!({"path": p}),
         None => json!({}),
     };
-    exec(b, "file.save", params).map(|v| ToolResult::json(&v))
+    // This save's own id, so its outcome can be asked for when the reply comes too late (#3926).
+    let ticket = craft_automation::security::generate_nonce().ok();
+    match b.call_with_outcome("engine.execute", json!({"command": "file.save", "params": params, "ticket": ticket})) {
+        Ok(v) => Ok(ToolResult::json(&v)),
+        Err(CallFailure::OutcomeUnknown(error)) => match ticket {
+            Some(ticket) => finished_save(b, &ticket, error, SAVE_POLL, SAVE_WAIT).map(|v| ToolResult::json(&v)),
+            None => Err(error),
+        },
+        Err(CallFailure::Failed(error)) => Err(error),
+    }
+}
+
+/// How often `save_file` asks whether a save whose reply came too late has finished, and for how
+/// long at most.
+const SAVE_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+const SAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// How the save that carried `ticket` ended, waited for up to `wait`; `error` (what the save itself
+/// answered) when it never started on the app's worker or the app can't say.
+fn finished_save(b: &mut dyn Backend, ticket: &str, error: String, poll: std::time::Duration, wait: std::time::Duration) -> Result<Value, String> {
+    let until = std::time::Instant::now() + wait;
+    loop {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(format!(
+                "{error}. After {} s more the app is still writing the file or can't say how the save ended: check the file before saving again",
+                wait.as_secs()
+            ));
+        }
+        match b.call_within("save.status", json!({"ticket": ticket}), left) {
+            Ok(status) if status["state"] == "saving" => {}
+            Ok(status) if status["state"] == "done" => {
+                return match status["ok"].as_bool() {
+                    Some(true) => Ok(status["result"].clone()),
+                    _ => Err(status["error"].as_str().unwrap_or(&error).to_string()),
+                };
+            }
+            // Never started on the worker (it expired in the queue, or failed first), or an app
+            // without `save.status`: the save's own answer stands.
+            Ok(_) => return Err(error),
+            Err(e) if e.starts_with("unknown method") => return Err(error),
+            // The app can't answer just now (a lost connection, a full queue): asked again.
+            Err(_) => {}
+        }
+        std::thread::sleep(poll.min(until.saturating_duration_since(std::time::Instant::now())));
+    }
 }
 
 fn mods(a: &Map<String, Value>, out: &mut Map<String, Value>, keys: &[&str]) -> Result<(), String> {
@@ -1544,3 +1606,7 @@ fn type_text(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, 
         None => b.call("ui.type", json!({"text": text})).map(|v| ToolResult::json(&v)),
     }
 }
+
+#[cfg(test)]
+#[path = "tools_tests.rs"]
+mod tests;

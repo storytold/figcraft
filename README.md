@@ -227,8 +227,9 @@ figcraft-cli export landing.figcraft -o out/ --format svg
 # Run a script of commands without a window
 figcraft-cli run build-card.json --out card.figcraft
 
-# Every command, with its parameters
-figcraft-cli commands --filter autoLayout
+# Every command id at a glance, then one command with its parameters
+figcraft-cli commands
+figcraft-cli commands layout.add
 
 # Let an agent work in the open window over MCP (once agents are on in Preferences › Integrations › AI agents,
 # or in the ArtCraft Launcher's switch with the suite's AI-MCP flag)

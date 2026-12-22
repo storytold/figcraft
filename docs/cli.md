@@ -336,7 +336,7 @@ Runs commands in a headless session (a new document, or `--in`), printing one JS
 
 The script groups document edits into **one undo step**, like running the same commands through
 `command.batch` (the MCP tool `batch`, the control channel, and plugins). A step key
-other than `command`, `params` and `as`, or a parameter the command's doc (`figcraft-cli commands`)
+other than `command`, `params` and `as`, or a parameter the command's doc (`figcraft-cli commands ID`)
 doesn't list, fails the script with an error naming it (`ids` and `id` are always taken). A step named
 with `"as"` can be used by later steps: `{"$ref": "name"}` in a step's params is the `id` in that
 step's result (`{"$step": n}` does the same by zero-based position), and `"field"` takes another key
@@ -358,16 +358,18 @@ result that would leave out or change content, as for `export`: the result lines
 file is not written, and the command exits 1.
 
 `--summary` prints one line at the end instead of a line per step: the steps run, the layers on each
-page, the ids of the steps named with `as` (a `command.batch` step's children under the batch's
-path: `"3/card"` in the batch at step 3, `"3/0/card"` in the batch that is its child 0), the fonts the open documents use that aren't installed
+page, the ids of the steps named with `as` (`named`; a `command.batch` step's named children are in
+`namedInBatches` under the batch's path: `"3"` for the batch at step 3, `"3/0"` for the batch that is
+its child 0), the fonts the open documents use that aren't installed
 (with how many layers use each and what they draw in meanwhile), and each warning once with how many
 times it came and the first step that gave it. Steps whose result is more than an id and warnings
-(such as `node.find` or `design.audit`) still print their line before it; a `command.batch` step's
+(such as `node.find` or `design.audit`; the layers `node.create` made under one count only as ids)
+still print their line before it; a `command.batch` step's
 line keeps only such children and the ones that failed, each with its `step` (a batch inside it the
 same way):
 
 ```text
-{"summary":{"missingFonts":[{"family":"Brand Sans","layers":40,"shownIn":["Inter"]}],"named":{"card":2},"pages":[{"layers":900,"name":"Page 1"}],"steps":900,"warnings":[{"count":40,"firstStep":3,"warning":"Brand Sans isn't installed: …"}]}}
+{"summary":{"missingFonts":[{"family":"Brand Sans","layers":40,"shownIn":["Inter"]}],"named":{"card":2},"namedInBatches":{"5":{"title":904}},"pages":[{"layers":900,"name":"Page 1"}],"steps":900,"warnings":[{"count":40,"firstStep":3,"warning":"Brand Sans isn't installed: …"}]}}
 ```
 
 In either form, the steps' warnings (those inside a step's result too, such as the children a
@@ -447,10 +449,17 @@ figcraft-cli render in/doc.figcraft -o ./escaped.png \
 This is for driving the CLI from a script or an agent that should not reach the rest of the disk;
 the flags leave the output identical when nothing strays outside the roots.
 
-### `commands [--json] [--filter TEXT]`
+### `commands [ID]... [--all] [--json] [--filter TEXT]`
 
-Every command with its label, shortcut, undoable flag (`*`) and parameter docs; `--json` for
-machines.
+Without arguments, an overview short enough to read whole: every command id, one line per prefix
+(`node: create (Create layer), …`), with its label unless every word of the label is already in the id (`branch: merge` for Merge
+branch, but `select: next (Select next sibling)`).
+`commands node.create node.set` shows those commands with their label, shortcut, undoable flag
+(`*`) and parameter docs; an unknown id exits 1 and names the ids it may have meant.
+`--filter TEXT` finds the commands whose id or label contains the text, or else whose parameter docs
+do: up to 10 matches are shown with their parameters, more as one line each (id and label).
+`--all` shows every command with its parameters, and `--json` the same for machines (both filter by
+id, label and parameter docs).
 
 ### `mcp [--headless | --attach PORT | --when-closed launch|headless|error] [--automation-read-root DIR]… [--automation-write-root DIR]… [--automation-allow-server URL]…`
 

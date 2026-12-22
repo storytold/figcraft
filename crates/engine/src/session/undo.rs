@@ -399,6 +399,7 @@ impl Session {
     pub fn batch(&mut self, label: &str, steps: &[BatchStep]) -> Result<Vec<Value>> {
         let mut scope = BatchScope::new(steps)?;
         self.clear_caught_warnings();
+        let caught_before = self.caught_warnings.len();
         let outcome = self.grouped(label, |s| {
             for step in steps {
                 s.batch_step(&mut scope, &step.command, &step.params)?;
@@ -408,12 +409,16 @@ impl Session {
         let reported = match outcome {
             Ok(reported) => reported,
             Err(e) => {
+                // Only the warnings stay, not the results (an export's bytes): the finished steps' with
+                // those of the batches they caught, then a failed nested batch's own.
                 let failed_batch = steps.get(scope.next_step()).is_some_and(|step| step.command == "command.batch");
-                let inner = if failed_batch { std::mem::take(&mut self.aborted_batch) } else { Vec::new() };
-                self.aborted_batch = scope.into_results();
-                if failed_batch {
-                    self.aborted_batch.push(Value::Array(inner));
-                }
+                let nested = if failed_batch { std::mem::take(&mut self.aborted_warnings) } else { Vec::new() };
+                let inner = self.caught_warnings.split_off(caught_before.min(self.caught_warnings.len()));
+                let ran = Value::Array(scope.into_results());
+                let (mut entries, mut found) = (inner.iter(), Vec::new());
+                warnings_in(&ran, &mut entries, &mut found);
+                found.extend(entries.flatten().map(String::as_str));
+                self.aborted_warnings = found.into_iter().map(str::to_string).chain(nested).collect();
                 return Err(e);
             }
         };
@@ -429,7 +434,6 @@ impl Session {
         let (outcomes, reported) = self.grouped(label, |s| {
             let mut outcomes = Vec::with_capacity(steps.len());
             for (i, step) in steps.iter().enumerate() {
-                let caught_before = s.caught_warnings.len();
                 let outcome = match s.checkpointed(None, |s| s.execute_batch_step(&scope, &step.command, &step.params)) {
                     Ok(v) => {
                         let reported = s.plugins.reported.take();
@@ -442,12 +446,8 @@ impl Session {
                         // A failed batch's finished steps warned before the rollback; its outcome stays as
                         // it is, and its warnings (with those of the batches it caught) are one entry.
                         if step.command == "command.batch" {
-                            let inner = s.caught_warnings.split_off(caught_before);
-                            let ran = Value::Array(std::mem::take(&mut s.aborted_batch));
-                            let (mut entries, mut found) = (inner.iter(), Vec::new());
-                            warnings_in(&ran, &mut entries, &mut found);
-                            found.extend(entries.flatten().map(String::as_str));
-                            s.caught_warnings.push(found.into_iter().map(str::to_string).collect());
+                            let found = std::mem::take(&mut s.aborted_warnings);
+                            s.caught_warnings.push(found);
                         }
                         json!({"step": i, "command": step.command, "ok": false, "error": e.to_string()})
                     }
@@ -496,7 +496,7 @@ impl Session {
 
     fn execute_batch_step(&mut self, scope: &BatchScope, cmd: &str, params: &Value) -> Result<Value> {
         // Only this step's batch may fill it, also when its params are refused before it runs.
-        self.aborted_batch.clear();
+        self.aborted_warnings.clear();
         let p = if cmd == "command.batch" { params.clone() } else { scope.resolve(params)? };
         // Say which step failed; a nested batch names its own steps.
         self.execute(cmd, &p).map_err(|e| if cmd == "command.batch" { e } else { e.at_step(scope.next_step()) })
