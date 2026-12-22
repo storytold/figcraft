@@ -111,7 +111,7 @@ fn dispatch(cli: Cli, io: &mut Io) -> CliResult<i32> {
         }
         Command::Convert(a) => confined(&a.roots, || files::convert(&a.input, &a.output, &a.library, a.strict, io)),
         Command::Render(a) => confined(&a.roots, || files::render(&a.file, &a.out, a.scale.scale, a.page.as_deref(), io)),
-        Command::Run(a) => confined(&a.roots, || files::run_script(&a.script, a.input.as_deref(), a.out.as_deref(), a.strict, io)),
+        Command::Run(a) => confined(&a.roots, || files::run_script(&a.script, a.input.as_deref(), a.out.as_deref(), a.strict, a.summary, io)),
         Command::Commands(a) => {
             commands(a.json, a.filter.as_deref(), io);
             Ok(0)

@@ -326,7 +326,7 @@ figcraft-cli convert screen.json screen.figcraft --library kit.figcraft --librar
 The whole page with its background, as png, jpg or webp. `--page` defaults to the first non-divider
 page, as for `export`. Large pages are scaled down to fit 16384 px.
 
-### `run <script.json|script.jsonl> [--in <file>] [--out <file>] [--in-place] [--strict]`
+### `run <script.json|script.jsonl> [--in <file>] [--out <file>] [--in-place] [--strict] [--summary]`
 
 Runs commands in a headless session (a new document, or `--in`), printing one JSON line per step:
 
@@ -356,6 +356,19 @@ The result lines are printed once the script is through, so none of them reports
 took back. `--strict` (with `--out` ending in `.fig`, `.penpot` or `.figcraft`) refuses to save a
 result that would leave out or change content, as for `export`: the result lines are printed, the
 file is not written, and the command exits 1.
+
+`--summary` prints one line at the end instead of a line per step: the steps run, the layers on each
+page, the ids of the steps named with `as`, the fonts the document uses that aren't installed (with
+how many layers use each and what they draw in meanwhile), and each warning once with how many times
+it came and the first step that gave it. Steps whose result is more than an id and warnings (such as
+`node.find` or `design.audit`) still print their line before it:
+
+```text
+{"summary":{"missingFonts":[{"family":"Brand Sans","layers":40,"shownIn":["Inter"]}],"named":{"card":2},"pages":[{"layers":900,"name":"Page 1"}],"steps":900,"warnings":[{"count":40,"firstStep":3,"warning":"Brand Sans isn't installed: …"}]}}
+```
+
+In either form, the steps' warnings are also written to stderr once the script is through, each once:
+`warning: <text> (40 times, first in step 3)`.
 
 To keep going past a failed command, make a step a `command.batch` with `"onError": "continue"`
 ([MCP server](mcp.md) has the rules). If a later top-level step fails, FigCraft rolls back that

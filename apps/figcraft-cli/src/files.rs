@@ -217,6 +217,11 @@ fn page_pdf(doc: &Document, page: NodeId, print: &PrintSettings) -> CliResult<Ve
     r.map_err(|e| CliError::Failed(e.to_string()))
 }
 
+/// The fonts a document uses that aren't installed, as `info --json` and `run --summary` list them.
+fn missing_fonts(missing: &[figcraft_engine::fonts::Missing]) -> Vec<Value> {
+    missing.iter().map(|m| json!({"family": m.family, "layers": m.layers, "shownIn": m.shown_in})).collect()
+}
+
 pub fn info(path: &str, as_json: bool, io: &mut Io) -> CliResult<i32> {
     let (doc, notes) = load_noted(path)?;
     let pages: Vec<Value> = doc
@@ -245,7 +250,7 @@ pub fn info(path: &str, as_json: bool, io: &mut Io) -> CliResult<i32> {
         "variables": doc.variables.variables.len(),
         "images": doc.images.len(),
         "notes": notes,
-        "missingFonts": missing.iter().map(|m| json!({"family": m.family, "layers": m.layers, "shownIn": m.shown_in})).collect::<Vec<_>>(),
+        "missingFonts": missing_fonts(&missing),
     });
     if as_json {
         outln!(io, "{}", serde_json::to_string_pretty(&v).unwrap_or_default());
@@ -592,7 +597,7 @@ pub fn parse_script(text: &str) -> Result<Vec<BatchStep>, String> {
 /// file is refused before it is read (#1114).
 pub const MAX_SCRIPT: u64 = 1 << 30;
 
-pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: bool, io: &mut Io) -> CliResult<i32> {
+pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: bool, summary: bool, io: &mut Io) -> CliResult<i32> {
     let bytes = figcraft_engine::file_access::read_capped(script, MAX_SCRIPT).map_err(|e| CliError::Failed(e.to_string()))?;
     let text = String::from_utf8(bytes).map_err(|_| CliError::Failed(format!("{script}: not UTF-8")))?;
     let steps = parse_script(&text).map_err(|e| CliError::Failed(format!("{script}: {e}")))?;
@@ -630,8 +635,14 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
         return Ok(1);
     }
     // A plugin panel the script's end closed (its widget is gone) reports as closed.
-    for (i, (step, v)) in steps.iter().zip(s.batch_results(scope)).enumerate() {
+    let results = s.batch_results(scope);
+    for (i, (step, v)) in steps.iter().zip(&results).enumerate().filter(|(_, (_, v))| !summary || has_data(v)) {
         outln!(io, "{}", json!({"step": i, "command": step.command, "ok": true, "result": v}));
+    }
+    let warnings = grouped_warnings(&results);
+    if summary {
+        let doc = s.doc().map_err(|e| CliError::Failed(e.to_string()))?;
+        outln!(io, "{}", json!({"summary": run_summary(&steps, &results, doc, &warnings)}));
     }
     if let Some(out) = out {
         let ds = s.ds().map_err(|e| CliError::Failed(e.to_string()))?;
@@ -644,7 +655,56 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
         }
         errln!(io, "wrote {out}");
     }
+    // Each warning once at the end, so one that a long output scrolled away (or `tail` cut) still shows.
+    for (w, count, first) in &warnings {
+        let times = if *count == 1 { format!("step {first}") } else { format!("{count} times, first in step {first}") };
+        errln!(io, "warning: {} ({times})", plain(w));
+    }
     Ok(0)
+}
+
+/// A step's result that is more than the layers it made or changed and its warnings (which the
+/// summary lists): what `node.find`, `design.audit` and other reading steps return.
+fn has_data(v: &Value) -> bool {
+    match v {
+        Value::Object(o) => o.keys().any(|k| !matches!(k.as_str(), "id" | "ids" | "ok" | "warnings")),
+        Value::Null | Value::Bool(_) => false,
+        _ => true,
+    }
+}
+
+/// The steps' warnings, each once in the order they first came: its text, how many times it came
+/// and the first step that gave it.
+fn grouped_warnings(results: &[Value]) -> Vec<(&str, usize, usize)> {
+    let mut out: Vec<(&str, usize, usize)> = Vec::new();
+    for (i, v) in results.iter().enumerate() {
+        for w in v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            match out.iter_mut().find(|g| g.0 == w) {
+                Some(g) => g.1 += 1,
+                None => out.push((w, 1, i)),
+            }
+        }
+    }
+    out
+}
+
+/// `run --summary`'s line: steps run, layers per page, the ids of the steps named with `as`, the
+/// fonts the document lacks and each warning once.
+fn run_summary(steps: &[BatchStep], results: &[Value], doc: &Document, warnings: &[(&str, usize, usize)]) -> Value {
+    let pages: Vec<Value> =
+        doc.pages.iter().filter_map(|p| Some(json!({"name": doc.node(*p)?.name, "layers": doc.subtree(*p).len().saturating_sub(1)}))).collect();
+    let named: serde_json::Map<String, Value> = steps
+        .iter()
+        .zip(results)
+        .filter_map(|(step, v)| Some((step.name.clone()?, v.get("id").or_else(|| v.get("ids")).cloned().unwrap_or(Value::Null))))
+        .collect();
+    json!({
+        "steps": steps.len(),
+        "pages": pages,
+        "named": named,
+        "missingFonts": missing_fonts(&figcraft_engine::fonts::missing(doc)),
+        "warnings": warnings.iter().map(|(w, count, first)| json!({"warning": w, "count": count, "firstStep": first})).collect::<Vec<_>>(),
+    })
 }
 
 /// Link the components of `file` (a `.figcraft`) to their code as `mappings` (a
@@ -695,7 +755,7 @@ mod tests {
         std::fs::write(&svg, r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>"#).unwrap();
         std::fs::write(&script, r#"[{"command":"no.such\u001b"}]"#).unwrap();
         assert_eq!(info(svg.to_str().unwrap(), false, io!()).unwrap(), 0);
-        assert_eq!(run_script(script.to_str().unwrap(), None, None, false, io!()).unwrap(), 1);
+        assert_eq!(run_script(script.to_str().unwrap(), None, None, false, false, io!()).unwrap(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -857,7 +917,7 @@ mod tests {
         };
         let steps = [r#"{"command":"shape.rectangle","params":{"x":0,"y":0,"width":20,"height":20},"as":"r"}"#.to_string(), key(0, 0), key(1000, 80)];
         std::fs::write(&script, steps.join("\n")).unwrap();
-        assert_eq!(run_script(script.to_str().unwrap(), None, Some(file.to_str().unwrap()), false, io!()).unwrap(), 0);
+        assert_eq!(run_script(script.to_str().unwrap(), None, Some(file.to_str().unwrap()), false, false, io!()).unwrap(), 0);
         let out = dir.join("new").join("folder").join("clip.mp4");
         let t = Target {
             format: None,
@@ -966,7 +1026,7 @@ mod tests {
             bad.push("/dev/zero".into());
         }
         for path in bad {
-            let Err(CliError::Failed(e)) = run_script(&path, None, None, false, io!()) else { panic!("{path} ran") };
+            let Err(CliError::Failed(e)) = run_script(&path, None, None, false, false, io!()) else { panic!("{path} ran") };
             assert!(e.contains("is a folder, not a file") || e.contains("isn't a regular file"), "{path}: {e}");
         }
         std::fs::remove_dir_all(dir).unwrap();
@@ -1024,7 +1084,7 @@ mod tests {
         )
         .unwrap();
         let out = dir.join("out.figcraft");
-        assert_eq!(run_script(script.to_str().unwrap(), None, Some(out.to_str().unwrap()), false, io!()).unwrap(), 0);
+        assert_eq!(run_script(script.to_str().unwrap(), None, Some(out.to_str().unwrap()), false, false, io!()).unwrap(), 0);
 
         let mut s = Session::empty();
         s.execute("file.open", &json!({"path": out.to_str().unwrap()})).unwrap();
@@ -1054,7 +1114,7 @@ mod tests {
         )
         .unwrap();
         let out = dir.join("out.figcraft");
-        assert_eq!(run_script(script.to_str().unwrap(), None, Some(out.to_str().unwrap()), false, io!()).unwrap(), 0);
+        assert_eq!(run_script(script.to_str().unwrap(), None, Some(out.to_str().unwrap()), false, false, io!()).unwrap(), 0);
 
         let mut s = Session::empty();
         s.execute("file.open", &json!({"path": out.to_str().unwrap()})).unwrap();
@@ -1065,13 +1125,56 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// `--summary` keeps a long script's output short: one line with the counts and the named ids,
+    /// plus the lines of the steps that return data, where a line per step runs to tens of thousands.
+    #[test]
+    fn a_summary_replaces_the_line_per_step_but_keeps_data() {
+        let dir = temp_dir("run-summary");
+        let script = dir.join("script.jsonl");
+        let mut lines =
+            vec![r#"{"command": "node.create", "as": "card", "params": {"type": "frame", "x": 0, "y": 0, "width": 200, "height": 100}}"#.to_string()];
+        lines.extend((1..900).map(|i| format!(r#"{{"command": "shape.rectangle", "params": {{"x": {i}, "y": 0, "width": 10, "height": 10}}}}"#)));
+        lines.push(r#"{"command": "node.find", "params": {"type": "frame"}}"#.into());
+        std::fs::write(&script, lines.join("\n")).unwrap();
+        let run = |summary: bool| {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = run_script(script.to_str().unwrap(), None, None, false, summary, &mut Io { out: &mut out, err: &mut err }).unwrap();
+            assert_eq!(code, 0);
+            String::from_utf8(out).unwrap()
+        };
+        let (every, short) = (run(false), run(true));
+        assert_eq!(every.lines().count(), 901, "a line per step stays the default");
+        assert!(short.len() < 2000, "{} characters", short.len());
+
+        let lines: Vec<Value> = short.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines.len(), 2, "{short}");
+        assert_eq!(lines[0]["command"], "node.find", "a step that returns data keeps its line");
+        let summary = &lines[1]["summary"];
+        assert_eq!(summary["steps"], 901);
+        assert!(summary["pages"][0]["layers"].as_u64().unwrap() >= 900, "{summary}");
+        assert_eq!(summary["named"]["card"], lines[0]["result"]["ids"][0], "the named frame is the one found");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The same warning from many steps is one entry: how often it came and where first.
+    #[test]
+    fn warnings_are_grouped_by_text() {
+        let font = "Nope isn't installed: its text draws in a fallback font";
+        let mut results = vec![json!({"id": 2}), json!({"id": 3, "warnings": [font]})];
+        results.extend((0..39).map(|i| json!({"id": 4 + i, "warnings": [font]})));
+        results.push(json!({"ok": true, "warnings": ["other"]}));
+        assert_eq!(grouped_warnings(&results), [(font, 40, 1), ("other", 1, 41)]);
+    }
+
     /// Two steps with one name fail before anything runs.
     #[test]
     fn a_script_with_a_name_twice_runs_nothing() {
         let dir = temp_dir("run-dup-name");
         let script = dir.join("script.json");
         std::fs::write(&script, r#"[{"command": "select.none", "as": "a"}, {"command": "select.none", "as": "a"}]"#).unwrap();
-        let Err(CliError::Failed(e)) = run_script(script.to_str().unwrap(), None, None, false, io!()) else { panic!("a name twice must fail") };
+        let Err(CliError::Failed(e)) = run_script(script.to_str().unwrap(), None, None, false, false, io!()) else {
+            panic!("a name twice must fail")
+        };
         assert!(e.contains("step 1: `as` \"a\" is already step 0's name"), "{e}");
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1091,7 +1194,7 @@ mod tests {
         .unwrap();
         let out = dir.join("out.figcraft");
         // The failure is the script's, not the call's: the CLI reports it and exits non-zero.
-        assert_eq!(run_script(script.to_str().unwrap(), None, Some(out.to_str().unwrap()), false, io!()).unwrap(), 1);
+        assert_eq!(run_script(script.to_str().unwrap(), None, Some(out.to_str().unwrap()), false, false, io!()).unwrap(), 1);
         assert!(!out.exists(), "a script that failed writes nothing");
         std::fs::remove_dir_all(dir).unwrap();
     }

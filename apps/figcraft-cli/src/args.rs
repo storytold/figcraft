@@ -253,6 +253,11 @@ pub struct RunArgs {
     /// For .fig, .jam and .penpot, which report what they can't hold, and .figcraft, which holds everything
     #[arg(long, requires = "out")]
     pub strict: bool,
+    /// Print one summary line instead of a line per step: steps run, layers per page, the ids of the
+    /// steps named with `as`, missing fonts and each warning once. Steps that return data
+    /// (node.find, design.audit) still print their line
+    #[arg(long)]
+    pub summary: bool,
     #[command(flatten)]
     pub roots: RootArgs,
 }
