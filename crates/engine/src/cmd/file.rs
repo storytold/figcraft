@@ -319,7 +319,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "version.delete",
             "Delete version",
-            "{id | index} | {auto: true, olderThan? (days)}  delete one version, or every autosave (only those saved at least `olderThan` days ago, when given; named versions stay) → {deleted}",
+            "{id | index} | {auto: true, olderThan? (days)}  delete one version (→ {ok: true}), or every autosave (→ {deleted}; only those saved at least `olderThan` days ago, when given; named versions stay)",
             false,
             delete_version
         ),

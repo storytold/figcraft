@@ -1,4 +1,4 @@
-use super::{Arc, DocState, Document, EngineError, Result, Session, Value, Version, bad, boolean, get, json, num, ok, req_index, string};
+use super::{Arc, DocState, Document, EngineError, Result, Session, Value, Version, bad, boolean, get, json, ok, req_index, string};
 
 pub(super) fn version_json(index: usize, v: &Version) -> Value {
     let mut j = json!({"id": v.id, "index": index, "name": v.name, "description": v.description, "time": v.time});
@@ -50,15 +50,16 @@ pub(crate) fn add_version(ds: &mut DocState, name: &str, description: &str, auto
     let mut v = snapshot_version(ds, name, description);
     v.auto = auto;
     let out = version_json(ds.versions.len(), &v);
+    let id = v.id.clone();
     ds.versions_mut().push(v);
-    ds.mark_checkpoint();
+    ds.mark_checkpoint(id);
     Some(out)
 }
 
 /// Before the document is replaced (a restore, a merge): keep it in the history as it is, unless
-/// it is what the last version saved or restored holds.
+/// it is what the last version saved or restored holds and that version is still there.
 pub(crate) fn keep_in_history(ds: &mut DocState) {
-    if ds.branch_of.is_none() && ds.changed_since_checkpoint() {
+    if ds.branch_of.is_none() && !ds.in_history() {
         add_version(ds, AUTOSAVE, "", true);
     }
 }
@@ -137,11 +138,19 @@ pub(super) fn save_version(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// `version.delete`: the version `id` or `index` names (→ `{ok}`), or with `auto: true` every
-/// autosave, only those saved at least `olderThan` days ago when given (→ `{deleted}`).
+/// autosave, only those saved at least `olderThan` days ago when given (→ `{deleted}`). Every
+/// parameter is checked before anything is deleted.
 pub(super) fn delete_version(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "version.delete";
     let ds = s.ds_mut()?;
-    if boolean(p, "auto") != Some(true) {
+    let auto = match get(p, "auto") {
+        None => false,
+        Some(_) => boolean(p, "auto").ok_or_else(|| bad(CMD, "`auto` must be true or false"))?,
+    };
+    if !auto {
+        if get(p, "olderThan").is_some() {
+            return Err(bad(CMD, "`olderThan` only goes with `auto: true`"));
+        }
         let i = version_index(CMD, ds, p)?;
         let v = ds.versions_mut().remove(i);
         if ds.preview.as_ref().is_some_and(|pv| pv.id == v.id) {
@@ -154,7 +163,8 @@ pub(super) fn delete_version(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let days = match get(p, "olderThan") {
         None => 0.0,
-        Some(_) => num(p, "olderThan").filter(|d| *d >= 0.0).ok_or_else(|| bad(CMD, "`olderThan` must be a number of days, 0 or more"))?,
+        // A JSON number only: lenient parsing would read `false` as 0 and delete every autosave.
+        Some(d) => d.as_f64().filter(|d| *d >= 0.0).ok_or_else(|| bad(CMD, "`olderThan` must be a number of days, 0 or more"))?,
     };
     let now = crate::cmd::comment::now_secs();
     let gone = |v: &Version| v.auto && now.saturating_sub(v.time) as f64 >= days * 86_400.0;
@@ -250,6 +260,6 @@ pub(super) fn restore_version(s: &mut Session, p: &Value) -> Result<Value> {
     ds.text_edit = None;
     ds.vector_edit = None;
     // The restored design is in the history already: restoring it again keeps nothing new.
-    ds.mark_checkpoint();
+    ds.mark_checkpoint(id);
     Ok(out)
 }

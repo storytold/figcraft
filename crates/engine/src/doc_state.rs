@@ -248,8 +248,8 @@ pub struct DocState {
     /// font instance, a dragged axis slider): `doc` shows the preview until [`textpreview::end`] puts this back.
     pub text_preview: Option<Arc<Document>>,
     /// The document as of the last version saved or restored (none yet): autosaves, restores and
-    /// merges only add a checkpoint for changes since.
-    checkpoint: Option<Arc<Document>>,
+    /// merges only add a checkpoint for changes since. With the id of the version that holds it.
+    checkpoint: Option<(String, Arc<Document>)>,
     /// Dev Mode focus view: the frame or section shown alone on the canvas (see [`Self::focused`]).
     pub focus: Option<NodeId>,
     /// Canvas position before entering focus view, kept across steps.
@@ -433,7 +433,7 @@ impl DocState {
             Ok(())
         };
         pin_doc(&mut self.saved_doc)?;
-        if let Some(c) = self.checkpoint.as_mut() {
+        if let Some((_, c)) = self.checkpoint.as_mut() {
             pin_doc(c)?;
         }
         for e in &mut self.history.undo {
@@ -496,12 +496,17 @@ impl DocState {
     pub fn changed_since_checkpoint(&self) -> bool {
         let doc = self.preview.as_ref().map_or(&self.doc, |p| &p.doc);
         // Normalising after a command can copy a document without changing it: compare contents then.
-        self.checkpoint.as_ref().is_none_or(|c| !Arc::ptr_eq(doc, c) && **doc != **c)
+        self.checkpoint.as_ref().is_none_or(|(_, c)| !Arc::ptr_eq(doc, c) && **doc != **c)
     }
 
-    /// Note that a version of the current document was just saved (or restored).
-    pub(crate) fn mark_checkpoint(&mut self) {
-        self.checkpoint = Some(self.doc.clone());
+    /// The document as it is now is held by a version still in the history (not deleted since).
+    pub(crate) fn in_history(&self) -> bool {
+        !self.changed_since_checkpoint() && self.checkpoint.as_ref().is_some_and(|(id, _)| self.versions.iter().any(|v| v.id == *id))
+    }
+
+    /// Note that version `id` of the current document was just saved (or restored).
+    pub(crate) fn mark_checkpoint(&mut self, id: String) {
+        self.checkpoint = Some((id, self.doc.clone()));
     }
 
     /// Push a snapshot undo step: the document was `before` (shown with `selection` on `page`).

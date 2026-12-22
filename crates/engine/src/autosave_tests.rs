@@ -85,9 +85,21 @@ fn autosaves_are_deleted_together_and_named_versions_stay() {
     s.execute("file.markSaved", &json!({})).unwrap();
     let del = |s: &mut Session, p: Value| s.execute("version.delete", &p).map(|r| r["deleted"].as_u64().unwrap());
 
-    for bad in [json!({"auto": true, "olderThan": -1}), json!({"auto": true, "olderThan": "soon"}), json!({"auto": true, "index": 0})] {
+    // Invalid or mixed filters delete nothing (not even the version an `index` names).
+    s.execute("version.preview", &json!({"index": 3})).unwrap();
+    for bad in [
+        json!({"auto": true, "olderThan": -1}),
+        json!({"auto": true, "olderThan": "soon"}),
+        json!({"auto": true, "olderThan": false}),
+        json!({"auto": true, "index": 0}),
+        json!({"index": 0, "olderThan": 30}),
+        json!({"auto": false, "olderThan": 30}),
+        json!({"auto": "maybe", "index": 0}),
+    ] {
         assert!(del(&mut s, bad.clone()).is_err(), "{bad}");
     }
+    assert!(s.ds().unwrap().preview.is_some(), "the preview stays");
+    s.execute("version.exitPreview", &json!({})).unwrap();
     assert_eq!(list(&mut s).len(), 4);
     assert_eq!(del(&mut s, json!({"auto": true, "olderThan": 30})).unwrap(), 0);
     assert!(!s.ds().unwrap().is_dirty(), "nothing deleted, nothing to save");
@@ -104,6 +116,23 @@ fn autosaves_are_deleted_together_and_named_versions_stay() {
     let l = list(&mut s);
     assert_eq!(l.len(), 1);
     assert_eq!(l[0]["name"], "Keep me");
+}
+
+#[test]
+fn restoring_keeps_a_design_whose_autosave_was_deleted() {
+    let mut s = Session::new();
+    rect(&mut s, 0.0);
+    s.execute("file.saveVersion", &json!({"name": "A"})).unwrap();
+    rect(&mut s, 100.0);
+    assert!(autosave(&mut s));
+    s.execute("version.delete", &json!({"auto": true})).unwrap();
+    s.execute("version.restore", &json!({"index": 0})).unwrap();
+    let width = |s: &Session| s.ds().unwrap().doc.page_content_bounds(s.ds().unwrap().page).unwrap().x1;
+    let restored = width(&s);
+    let l = list(&mut s);
+    assert_eq!(l.len(), 2, "the design before restoring is kept again");
+    s.execute("version.preview", &json!({"id": l[1]["id"]})).unwrap();
+    assert!(width(&s) > restored, "the kept version holds the later design");
 }
 
 #[test]
