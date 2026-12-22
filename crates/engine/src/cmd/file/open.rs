@@ -7,12 +7,59 @@ use super::*;
 /// How many files File ▸ Open recent keeps.
 pub const MAX_RECENT: usize = 20;
 
-/// Put `path` at the top of the recent files.
+/// How many closed tabs File ▸ Reopen closed tab can bring back.
+pub(crate) const MAX_CLOSED_TABS: usize = 25;
+
+/// Note that the tab of `path` was closed, the last on the list.
+pub(super) fn remember_closed(s: &mut Session, path: String) {
+    let closed = &mut s.closed_tabs;
+    closed.retain(|c| *c != path);
+    closed.push(path);
+    let over = closed.len().saturating_sub(MAX_CLOSED_TABS);
+    closed.drain(..over);
+}
+
+/// `file.reopenClosed`: the file of the last closed tab that isn't open again, on the page and at
+/// the view it was left at (`file.open` restores them). Confined to automation roots, files outside
+/// them are neither opened nor named, and stay on the list.
+pub(super) fn reopen_closed(s: &mut Session, _: &Value) -> Result<Value> {
+    use crate::file_access::{Access, allowed, is_gone, same_file};
+    const CMD: &str = "file.reopenClosed";
+    let mut outside = Vec::new();
+    let mut next = None;
+    while let Some(path) = s.closed_tabs.pop() {
+        if !allowed(&path, Access::Read) {
+            outside.push(path);
+        } else if !s.docs.iter().any(|d| d.path.as_deref().is_some_and(|p| same_file(p, &path))) {
+            next = Some(path);
+            break;
+        }
+        // Open again since it was closed: reopening it would only switch tabs, so it is dropped.
+    }
+    s.closed_tabs.extend(outside.into_iter().rev());
+    let path = next.ok_or_else(|| EngineError::Disabled(CMD.into(), "no closed tab to reopen".into()))?;
+    if is_gone(&path) {
+        return Err(bad(CMD, format!("{path} no longer exists")));
+    }
+    // A file that can't be reached or read now (no permission, locked, damaged, too large) stays on
+    // the list, to try again.
+    let opened = open(s, &json!({"path": path}));
+    if opened.is_err() {
+        s.closed_tabs.push(path);
+    }
+    opened
+}
+
+/// Put `path` at the top of the recent files. A design file joins the project library too, where
+/// it stays when it drops off the recent files.
 pub(super) fn remember(s: &mut Session, path: &str) {
     let r = &mut s.prefs.recent_files;
     r.retain(|p| p != path);
     r.insert(0, path.to_string());
     r.truncate(MAX_RECENT);
+    if crate::cmd::projects::is_project_file(std::path::Path::new(path)) {
+        s.projects.touch(path, None, crate::cmd::comment::now_secs());
+    }
 }
 
 /// Take the recent files `drop` picks off the list, noting them as forgotten.
@@ -294,6 +341,10 @@ pub(super) fn revert(s: &mut Session) -> Result<()> {
             .with_images_left_in_file(&path, loaded.images_past_budget);
         slot.on_disk = on_disk;
     }
+    // The file stays in its tab's group.
+    if let Some(new) = s.docs.get(i).map(|d| d.uid) {
+        s.tab_groups.replace(uid, new);
+    }
     // Edits on its branch tabs are reverted too.
     crate::branches::close_tabs(s, uid, None);
     Ok(())
@@ -319,25 +370,89 @@ fn open_data(s: &mut Session, data: &str, p: &Value, variables: Option<&Value>) 
     Ok(out)
 }
 
+/// Whether `file.import` places the file `name` as an image layer (pictures, camera raw files and
+/// videos), not as an SVG frame or a design file's pages.
+fn places_as_image(name: &str) -> bool {
+    !matches!(ext(name).as_str(), "csv" | "svg" | "figcraft" | "json" | "fig" | "jam" | "sketch" | "penpot" | "xd")
+}
+
+/// Space between the files `file.import {files}` places side by side.
+const PLACE_ALL_GAP: f64 = 20.0;
+
+/// `file.import {files}`: each file imported in turn, side by side from `x`, `y` (default the view's
+/// centre), all in the one command (one undo step). Returns the placed layers' `ids`, and the
+/// `warnings` of all of them.
+fn import_all(s: &mut Session, p: &Value, files: &Value) -> Result<Value> {
+    const CMD: &str = "file.import";
+    let files = files.as_array().filter(|f| !f.is_empty()).ok_or_else(|| bad(CMD, "`files` must be a non-empty array"))?;
+    if ["path", "data", "target", "width", "drag"].iter().any(|k| p.get(*k).is_some()) {
+        return Err(bad(CMD, "pass `files`, or `path` or `data` for one file"));
+    }
+    // Every entry is checked before any is imported: a refused list changes nothing.
+    for f in files {
+        let entry = f.as_object().ok_or_else(|| bad(CMD, "each of `files` is {path} or {data, name}"))?;
+        if let Some(k) = entry.keys().find(|k| !matches!(k.as_str(), "path" | "data" | "name")) {
+            return Err(bad(CMD, format!("`files` entries take path, data and name, not `{k}`")));
+        }
+        let name = string(f, "path").or_else(|| string(f, "name")).unwrap_or_else(|| "import.png".into());
+        if !places_as_image(&name) {
+            return Err(bad(CMD, format!("`files` takes images only, not {}", file_stem(&name))));
+        }
+    }
+    let center = s.ds().map(|d| (d.view.cx, d.view.cy)).unwrap_or((0.0, 0.0));
+    let (mut x, y) = (num(p, "x").unwrap_or(center.0), num(p, "y").unwrap_or(center.1));
+    let (mut ids, mut warnings) = (Vec::new(), Vec::new());
+    for f in files {
+        let mut one = f.clone();
+        one["x"] = json!(x);
+        one["y"] = json!(y);
+        let out = import(s, &one)?;
+        warnings.extend(out.get("warnings").and_then(Value::as_array).into_iter().flatten().cloned());
+        if let Some(id) = out.get("id").and_then(crate::params::id_of) {
+            ids.push(id);
+            x = s.doc()?.world_bounds(id).map_or(x, |b| b.x1 + PLACE_ALL_GAP);
+        }
+    }
+    s.set_selection(ids.clone());
+    let mut out = json!({"ids": ids});
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
+    }
+    Ok(out)
+}
+
 pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
+    if let Some(files) = p.get("files") {
+        return import_all(s, p, files);
+    }
     let path = string(p, "path");
     let variables = variables_param("file.import", p, false)?;
     let (bytes, name) = if let Some(path) = &path {
-        (read(path)?, path.clone())
+        let bytes = if ext(path) == "csv" { super::load::read_capped(path, crate::board_table::MAX_CSV_BYTES)? } else { read(path)? };
+        (bytes, path.clone())
     } else if let Some(d) = string(p, "data") {
         let d = d.split_once(',').map(|(_, b)| b.to_string()).unwrap_or(d);
-        (
-            base64::engine::general_purpose::STANDARD.decode(d.trim()).map_err(|e| bad("file.import", e.to_string()))?,
-            string(p, "name").unwrap_or_else(|| "import.png".into()),
-        )
+        let name = string(p, "name").unwrap_or_else(|| "import.png".into());
+        // Every 4 base64 characters decode to 3 bytes, less the final padding: a CSV too large isn't decoded.
+        let t = d.trim();
+        let padding = t.bytes().rev().take(2).filter(|&b| b == b'=').count() as u64;
+        if ext(&name) == "csv" && (t.len() as u64 / 4 * 3).saturating_sub(padding) > crate::board_table::MAX_CSV_BYTES {
+            return Err(crate::board_table::csv_too_large());
+        }
+        (base64::engine::general_purpose::STANDARD.decode(d.trim()).map_err(|e| bad("file.import", e.to_string()))?, name)
     } else {
         return Err(bad("file.import", "pass `path` or `data`"));
     };
     let page = s.page()?;
     let (x, y) = (num(p, "x"), num(p, "y"));
     let center = s.ds().map(|d| (d.view.cx, d.view.cy)).unwrap_or((0.0, 0.0));
+    if !places_as_image(&name) && ["target", "width", "drag"].iter().any(|k| p.get(*k).is_some()) {
+        return Err(bad("file.import", "`target`, `width` and `drag` are for images"));
+    }
     match ext(&name).as_str() {
+        "csv" => crate::board_table::import_csv(s, &bytes, p),
         "svg" => {
+            let as_group = s.prefs.import_assets_as_groups;
             let doc = s.doc_mut()?;
             let (x, y) = (x.unwrap_or(center.0), y.unwrap_or(center.1));
             let imported =
@@ -348,6 +463,9 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
                 && let Some(n) = doc.node_mut(id)
             {
                 n.transform = figcraft_geom::Affine::translate(((x - n.width / 2.0).round(), (y - n.height / 2.0).round()));
+            }
+            if as_group && !doc.get(id)?.children.is_empty() {
+                crate::cmd::structure::frame_to_group(doc, id)?;
             }
             s.set_selection(vec![id]);
             let mut out = json!({"id": id});
@@ -384,10 +502,13 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
         }
         _ => {
             let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            crate::cmd::create::place_image(
-                s,
-                &json!({"data": b64, "x": x.unwrap_or(center.0), "y": y.unwrap_or(center.1), "name": file_stem(&name)}),
-            )
+            let mut place = json!({"data": b64, "x": x.unwrap_or(center.0), "y": y.unwrap_or(center.1), "name": file_stem(&name)});
+            for key in ["target", "width", "drag"] {
+                if let Some(v) = p.get(key) {
+                    place[key] = v.clone();
+                }
+            }
+            crate::cmd::create::place_image(s, &place)
         }
     }
 }

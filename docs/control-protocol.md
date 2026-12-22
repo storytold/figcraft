@@ -28,7 +28,7 @@ app that can't write the file doesn't listen.
 **The agents channel.** While the person lets agents use FigCraft, the window also serves the same
 methods on a loopback port of the suite's agents channel (craft-libs
 `craft_automation::agents::AgentLink`, the same in every Craft app). The consent is the person's
-own: Preferences › AI agents… › Let AI agents use this window (`connectAgents` in the preferences,
+own: Preferences › Integrations › AI agents… › Let AI agents use this window (`connectAgents` in the preferences,
 off by default, as PhotoCraft saves it; a saved Control Port alone is no consent). Allow Agent Control off refuses agents either way. With the Craft suite's `AI-MCP` flag, the
 ArtCraft Launcher's agents switch decides instead. Only the person changes these: `pref.agents`
 refuses a change from any control-channel request (the agents channel, `--control`, the in-app
@@ -180,6 +180,8 @@ as the user (the name from Preferences).
 With `"onError": "continue"` in its params, `command.batch` rolls back only the steps that fail,
 runs the rest and returns one `{step, command, ok, result}` or `{step, command, ok, error}` object
 per step; the request succeeds even when some steps fail (see [MCP server](mcp.md)).
+In a live session's file, `edit.undo` and `edit.redo` are refused inside a batch: they reach
+collaborators at once, so a batch that failed later could not take them back.
 
 `file.refresh {automatic?}` reloads externally changed native files that have no local edits, gestures,
 text/version previews, live session or open branch tabs. It keeps tab identity, view, and any
@@ -248,7 +250,7 @@ layout (including grid `columnTracks` / `rowTracks`), sizing, `minWidth` / `maxW
 `minHeight` / `maxHeight`, `absolute`, constraints (children of plain frames and absolute
 children), `gridCell` (a grid auto layout child's column, row and spans), clip, text properties,
 component/instance links, overrides, `slot` (a slot layer's property name), boundVariables, interactions, exports,
-`devStatus` (handoff status), `devChanged` (changed since it was marked ready for dev),
+`devStatus` (handoff status), `devChanged` (changed since it was marked ready for dev or completed),
 `textAlignVertical`, `textCase`, `paragraphSpacing`, `paragraphIndent`, `features` (OpenType
 toggles), `startCap` and `endCap` (when not none), `variableModes` (a frame's collection → mode),
 `propertyReferences` (which component property controls a field), `exposedInstance`,
@@ -271,8 +273,10 @@ structure. `characters` is cut after 120 characters (Unicode scalars), with ASCI
 only when longer. When `visible` is selected (by either option), every node has an explicit
 boolean; without options the output stays sparse. `outline: true` with `fields` is an error;
 `outline: false` with `fields` is allowed. Document metadata is unchanged. Through
-`engine.execute`, the engine command `node.get` takes the same options but no `depth`; it always
-returns one level of children.
+`engine.execute` (and from a plug-in), the engine command `node.get` takes the same options,
+`depth` included (default 1, at most 64); a negative or fractional `depth` is an error. `depth: 0`
+returns the layer alone, with `childCount` in place of its children, so a reply stays small
+however many children the layer has.
 
 ```json
 {"id":5,"method":"document.inspect","params":{"depth":6,"outline":true}}
@@ -295,12 +299,16 @@ texture (`canvas.previewLatencyMs`, `canvas.refineLatencyMs`, on a monotonic clo
 included in the browser too; the GPU upload and presenting the frame come after; `null` until
 there was one), and the share of the canvas only the page colour covered last frame, no render
 reaching it (`canvas.uncovered`, 0 to 1: past the canvas image the desktop shows a coarse image of the
-area around the view). `importReport` holds the Import report window's content (`{name, pages, layers, images, appended, placed, warnings, warningCount}`,
+area around the view). `importReport` holds the Import report window's content (`{name, pages, layers, images, appended, placed, exported, warnings, warningCount}`,
 `null` while none is open). The window opens only for a file the user opened or imported in the app
 (File ▸ Open or Import, Open recent, a recent file on the home screen, a drop, a paste, the system's open event).
 Emulated user input counts as the user's action: `ui.input` and `ui.key` (for example a Cmd+V paste or a click
 on a menu item) can open it. Commands sent through this channel with `engine.execute`, MCP, `window.new {path}`
 and files named on the command line never open it.
+The same window reports a `.fig` export the user saved from the app (File ▸ Export or Save as, the Export
+dialog, a browser download) when the export left something out or changed it, its `warnings` listing what;
+an export with no warnings opens none. `exported` is `true` for that Export report (the document stays
+unchanged; `pages`, `layers` and `images` are then `null`) and `false` for an Import report.
 `file.open` and `file.import` return the counts as `summary`. While a prototype plays, `presenter`
 (full window) and `preview` (the preview pane) hold the player's state: the `current` frame and its
 `name`, `start`, `history`, open `overlays`, how many delayed mouse triggers are `waiting`, the screen's `scroll` offset and `scrollRange`, the
@@ -338,8 +346,8 @@ popover has Local network chosen and Advanced open (`local`, `advanced`), and wh
 document can't be edited now (`readOnly`: the "View only", "Can comment" or "Publishing" reason, else null); the
 session itself is `engine.execute {command: "collab.peers"}` (sharing with a join code, hosting,
 joining and publishing are `collab.share`, `collab.host`, `collab.join` and `collab.publish`, opening invite links `collab.registerLinks`,
-see [mcp.md](mcp.md#live-sessions)). The app also joins the invite link it
-was started with (`figcraft "figcraft://join?…"`). `online` is the home screen's Online section:
+see [mcp.md](mcp.md#live-sessions)). An invite link the app was
+started with (`figcraft "figcraft://join?…"`) only opens the Join dialog, and the person confirms the join. `online` is the home screen's Online section:
 whether it shows (`open`), your online files as its rows read (`files: [{file, name, detail,
 shared, state, hasOwnerToken}]`; never a token or a link of yours), whether the servers are being
 asked (`checking`), how many couldn't say (`problems`), and the file whose removal is being
@@ -348,12 +356,13 @@ confirmed or renamed (`confirmRemove`, `rename`; Escape closes them); the list i
 them: `[{name, live}]`, `live` being `"shared"` (in a live session others get into), `"private"`
 (a file of yours on a server, open only to you) or null.
 
-### `ui.pointer {kind, x, y | sx, sy, to?, steps?, shift?, alt?, cmd?, ctrl?, pressure?, pressureTo?}`
+### `ui.pointer {kind, x, y | sx, sy, to?, steps?, shift?, alt?, cmd?, ctrl?, space?, pressure?, pressureTo?}`
 
 A mouse gesture with the current tool. `kind`: `down`, `move`, `up`, `click`, `double`, `hover`,
 `drag` (needs `to: [x, y]`; `steps` intermediate moves, default 8). Position in page coordinates
 (`x`, `y`) or screen pixels (`sx`, `sy`). `pressure` (0–1) is pen pressure (the Pencil records
-it); a drag's pressure goes from `pressure` to `pressureTo`. Returns `{selection, tool}`. With the Move and Scale
+it); a drag's pressure goes from `pressure` to `pressureTo`. `space` is Space held: layers moved
+with it keep their parent instead of going into the frame under the pointer. Returns `{selection, tool}`. With the Move and Scale
 tools, a press on a frame's or section's name label (as the canvas last drew it, along a rotated
 frame's top edge) selects and drags that frame; a double-click there renames the frame in place in
 the desktop app (the name field opens over the label).
@@ -385,13 +394,14 @@ popovers and fields (`ui.pointer` and `ui.key` drive the canvas tools and shortc
 `events` is a list of `{move: [x, y]}`, `{down: [x, y], button?: "secondary"}`,
 `{up: [x, y], button?}`, `{touch: [x, y], phase: "start" | "move" | "end", finger?}` (a finger on
 a touch screen, 0 by default; finger 0 also moves, presses and lifts the pointer, which then goes
-away, as a touch screen does), `{key, shift?, alt?, cmd?, ctrl?}` (pressed and released; egui key names
-such as `ArrowLeft`, `Escape`, `A`), `{text}` (typed text), `{scroll: [dx, dy], shift?, alt?, cmd?, ctrl?}`
+away, as a touch screen does), `{key, shift?, alt?, cmd?, ctrl?, pressed?}` (pressed and released; egui key names
+such as `ArrowLeft`, `Escape`, `A`; `pressed: true` only puts the key down and `pressed: false` only
+lets it go, to hold it for a key/gamepad trigger's hold time), `{text}` (typed text), `{scroll: [dx, dy], shift?, alt?, cmd?, ctrl?}`
 (a mouse wheel at the pointer: the content moves by that many points, so a negative `dy` scrolls down)
 `{leave: true}` (the pointer left the window), `{hold: {alt?, shift?, cmd?, ctrl?}}` (keep those modifier
 keys down for the frames that follow, e.g. Alt while dragging a component from the Assets panel onto
-an instance to swap it; all false releases them) and `{gamepad: "A" | "Gamepad A" | 0}` (a
-controller button pressed in the prototype playing, the presenter's or else the preview pane's: a
+an instance to swap it; all false releases them) and `{gamepad: "A" | "Gamepad A" | 0, pressed?}` (a
+controller button pressed and released in the prototype playing (`pressed` as for keys), the presenter's or else the preview pane's: a
 short name, a key/gamepad trigger's name or a standard layout index 0–16; an error when no prototype
 plays); positions are window points. As for `ui.key`, `cmd` is Cmd on macOS and Ctrl elsewhere, and
 on macOS `ctrl` is the separate Control key. Events of one call
@@ -410,11 +420,14 @@ file; a batch whose file changed before a frame took it is not applied, and its 
 
 Invoke a menu item exactly like clicking it (this may open a dialog). Returns `{ok, lastError}`.
 
-### `ui.set {rightTab?, leftTab?, theme?, home?, homeSection?, homeSearch?, homeRecentsView?, homeRecentsSort?, homeRecentsOrder?, palette?, mainMenu?, focusRegion?, colorPicker?, variables?, layerFilter?, collapseLayers?, exportPreview?, preview?, previewWindow?, presentScroll?, colorProfileDialog?, stylePicker?, stylePickerEdit?, stylePickerView?, iconGallery?, protoEditor?, contextMenu?, contextSelectLayer?, commentOpen?, commentDraft?, commentFilter?, commentSort?, commentSearch?, commentReply?, commentEdit?, presentComments?, devCompare?, devCompareMode?, devCompareSplit?, annotationFilter?, resetFrameStats?, pluginsWindow?, pluginsTab?, pluginConfirm?, pluginForm?, devCompareVersion?, notices?}`
+### `ui.set {rightTab?, leftTab?, theme?, home?, homeSection?, homeSearch?, homeFolder?, homeProjectsKind?, homeProjectsFilter?, homeProjectsView?, homeRecentsView?, homeRecentsSort?, homeRecentsOrder?, palette?, mainMenu?, focusRegion?, colorPicker?, variables?, layerFilter?, collapseLayers?, exportPreview?, preview?, previewWindow?, previewFollow?, presentScroll?, colorProfileDialog?, stylePicker?, stylePickerEdit?, stylePickerView?, iconGallery?, protoEditor?, contextMenu?, contextSelectLayer?, commentOpen?, commentDraft?, commentFilter?, commentSort?, commentSearch?, commentReply?, commentEdit?, presentComments?, devCompare?, devCompareMode?, devCompareSplit?, annotationFilter?, resetFrameStats?, pluginsWindow?, pluginsTab?, pluginConfirm?, pluginForm?, devCompareVersion?, versionCompare?, versionCompareMode?, notices?}`
 
-Switch panels and modes: `rightTab` `design|prototype|inspect`, `leftTab` `file|assets|plugins`, `theme`,
-`home` (bool), `homeSection` (`recents`, `online` or `templates`: which section the home screen shows, as `ui.inspect` reports it; opening
-`online` asks each server once what became of your online files), `homeRecentsView` (`grid|list`), `homeRecentsSort` (`modified|name|created`) and `homeRecentsOrder` (`desc|asc`): how the home screen shows its recent files (kept in the preferences; `ui.inspect` reports them under `homeRecents` with each file and whether its picture is in), `palette` (bool: the Actions palette), `mainMenu` (bool, or a top-level menu such
+Switch panels and modes: `rightTab` `design|prototype|inspect`, `leftTab` `file|assets|plugins|shapes` (`shapes`: the More shapes panel of a board), `theme`,
+`home` (bool), `homeSection` (`recents`, `online`, `templates`, or the project library's `projects`, `folders`, `favorites` or `folder`: which section the home screen shows, as `ui.inspect` reports it; opening
+`online` asks each server once what became of your online files), `homeFolder` (a project library folder id: its page shows),
+`homeProjectsKind` (`all|folders|design|board`), `homeProjectsFilter` (text: the library page's own filter) and `homeProjectsView`
+(`grid|list`, kept in the preferences): the library pages, which `ui.inspect` reports under `homeProjects` (the folder shown, its
+folders and files, the sidebar's favourites, the dialog open, whether the library is still to be saved, `changedElsewhere`: another window saved it and which to keep is asked, `quitUnsaved`: why a quit is waiting; confined to automation roots, no file outside them is named), `homeRecentsView` (`grid|list`), `homeRecentsSort` (`modified|name|created`) and `homeRecentsOrder` (`desc|asc`): how the home screen shows its recent files (kept in the preferences; `ui.inspect` reports them under `homeRecents` with each file and whether its picture is in), `palette` (bool: the Actions palette), `mainMenu` (bool, or a top-level menu such
 as `"Plugins"` to open the main menu with it open), `homeSearch` (text, at most 256 characters: filters locally known open, recent and online files plus starter templates in Home; an empty string returns to the selected section),
 `pluginsWindow` (bool: Plugins ▸ Manage
 plugins…), `pluginsTab` (`installed|browse`: that window's tab), `pluginConfirm` (a plugin id of the
@@ -432,8 +445,12 @@ open the layers search with that filter; `null` closes it), `collapseLayers` (tr
 layers tree), `exportPreview` (bool: the Design panel Export section's preview), `preview` (true or a
 frame id: open the prototype preview pane like `proto.preview`; false or `null` closes it),
 `previewWindow` (bool: show the open preview pane in an OS window of its own, or back over the
-canvas; a one-window build and a running screen reader keep it over the canvas; `ui.inspect`
-reports it as `previewWindow`), `presentScroll` (`[x, y]`: scroll the presented screen, the full window's else the pane's, clamped
+canvas; a one-window build keeps it over the canvas; `ui.inspect`
+reports it as `previewWindow`), `previewFollow` (bool: the open preview pane's following, also
+`proto.preview {follow}`: the editor selects and shows each screen the prototype reaches, and
+turned on, the screen on now; `ui.inspect` reports it as `preview.follow`), `presentWindow` (false or `null`: close the presentation in an OS
+window of its own, which `proto.present {window: true}` opens, ending it; `ui.inspect` reports its
+player as `presentWindow`, `null` without one), `presentScroll` (`[x, y]`: scroll the presented screen, the full window's else the pane's, clamped
 to what it can scroll), `colorProfileDialog` (`srgb|displayP3`: open File ▸ Color profile with that
 profile chosen; `null` closes it), `stylePicker` (`fill|stroke|effect|grid|text`: open the style
 picker for the selection, `text` being the text style browser of the Typography section; `null`
@@ -443,7 +460,7 @@ Prototype panel; `null` closes it), `contextMenu` (`[sx, sy]`: right-click the c
 point, selecting what is under it (with `cmd: true`, the nested layer) and opening the context menu;
 `null` closes it), `contextSelectLayer` (bool: open the context menu's Select layer submenu, which
 lists every layer under the click). Comments: `commentOpen` (a thread id opens its popover, `null`
-closes it), `commentDraft` (`{x, y}`: start a new comment there), `commentFilter`
+closes it), `commentDraft` (`{x, y, width?, height?}`: start a new comment there; with `width` and `height`, both positive, on the page rectangle from `x, y`, its top-left corner, as a drag with the Comment tool does; `ui.inspect` reports the open draft's region as `comments.draftArea`, `[width, height]` or null), `commentFilter`
 (`open|resolved|mine|unread|all`: what the Comments panel and the pins show), `commentSort`
 (`date|page`), `commentSearch` (the panel's search text), `commentReply` (the open thread's reply
 text, focused with the cursor at its end: an `@` there shows the mention picker), `commentEdit` (a
@@ -451,9 +468,9 @@ message index of the open thread to edit, 0 for the first; `null` stops), `prese
 the presenter shows the presented frame's comments, also Shift+C there). Developer Mode: `devCompare` (a
 frame or section id opens the Compare changes view, like `dev.compare {id, show:
 true}`; `null` closes it) with `devCompareVersion` (a version id to compare with; `null`: when it
-was marked ready for dev), `devCompareMode` (`sideBySide|overlay`) and `devCompareSplit` (the
+was marked ready for dev or completed), `devCompareMode` (`sideBySide|overlay`) and `devCompareSplit` (the
 overlay slider, 0–1), `annotationFilter` (`all`, `none` for uncategorised, or a category id or name:
-the annotations the canvas shows). `resetFrameStats` (true: start `framesDrawn`,
+the annotations the canvas shows). `versionCompare` (`{from?, to?}`, version ids, left out or `null` for the current file, opens the window comparing two versions, like `version.compare {from, to, show: true}`; `null` closes it) with `versionCompareMode` (`sideBySide|overlay`). `resetFrameStats` (true: start `framesDrawn`,
 `frameTimes` and `repaintCauses` over). `notices` (true opens the tab bar's notifications list,
 refused in a view-only window, which has no tab bar; false closes it and marks every message read,
 `"clear"` empties it). Returns `ui.inspect` (which reports `stylePicker`,
@@ -487,9 +504,9 @@ selection, else the page's top-level layers. Returns the export result: written 
 ### `window.new {path?, index?}`
 
 Open a window: with open file `index` moved into it (from whichever window has it), the file at
-`path`, or a new file. Returns `{window}` (its id); it comes to the front. The browser build and a
-running screen reader keep one window (only the main window has an accessibility tree): the file
-opens as a tab there and the reply is an error saying so. The `window.new` command does the same
+`path`, or a new file. Returns `{window}` (its id); it comes to the front. The browser build keeps
+one window: the file opens as a tab there and the reply is an error saying so. Every window has
+its own accessibility tree, so a running screen reader changes nothing. The `window.new` command does the same
 for menus, the Actions palette and `engine.execute`.
 
 ### `window.list {}`
@@ -508,6 +525,20 @@ command does the same.
 
 Closing a window closes its files, asking first when one has unsaved changes; the main window
 closing while others are open takes over one of them, and closing the last window quits.
+
+### `save.status {ticket}`
+
+The desktop app writes a `file.save` to a `.figcraft` path on a worker thread, in a hidden window
+too, so the window keeps answering while a large file is written. A save can still take longer than
+its request waits for a reply (60 s by default); the file is saved when it finishes. A client that
+sends `engine.execute {command: "file.save", params, ticket}` with a `ticket` of its own (a unique
+string of up to 128 bytes) can ask how that save stands: `save.status {ticket}` answers
+`{state: "saving"}`, `{state: "done", ok: true, result}`, `{state: "done", ok: false, error}`, or
+`{state: "unknown"}` when no save with that ticket started on the worker (it expired in the queue
+before it started, failed before writing, or finished more than 15 minutes ago). Saves to a `.fig`
+copy or a file with no path run on the UI thread and are not tracked. `figcraft-cli mcp`'s
+`save_file` sends a ticket and, when the reply is lost or comes too late, asks about it for up to
+10 minutes.
 
 ### `agent.folders {}`
 
@@ -529,27 +560,65 @@ request, and `figcraft-cli mcp` sends it nothing else: the call fails and says t
 
 ### `app.quit {}`
 
-Close the app (every window, without asking about unsaved changes).
+Close the app (every window, without asking about unsaved changes). Their changes are lost,
+unless Preferences ▸ Files ▸ Keep unsaved files when quitting (`pref.keepUnsaved`) is on and their recovery
+copies could be written: then they open again, unsaved, at the next start. With that preference
+on, a copy that can't be written refuses the quit with an error and leaves the files open.
 
 ### Session restore
 
 The desktop app keeps its windows and tabs with the preferences as they change and opens them
-again at the next start (see [ui-parity.md](ui-parity.md)); `figcraft --fresh` starts without
-them. `ui.inspect` reports it as `session`:
+again at the next start (see [ui-parity.md](ui-parity.md)); `figcraft --fresh`, or holding
+Shift as the app starts (Windows, macOS, X11), starts without them. `ui.inspect` reports it as `session`:
 
-- `saved`: the session kept now, `{windows: [{rect, maximized, fullscreen, monitor, tabs: [{path}
-  | {server, file}, page, view: [cx, cy, zoom]], front, leftTab, rightTab, leftCollapsed,
-  panelWidths}]}`, the main window first. Tabs are saved files and your online files (their
-  server and id, never a token); documents never saved aren't in it.
+- `saved`: the session kept now, `{windows: [{rect, scale, maximized, fullscreen, monitor, tabs: [{path}
+  | {server, file}, page, view: [cx, cy, zoom], group?], front, leftTab, rightTab, leftCollapsed,
+  panelWidths, groups?: [{name, color, folded}]}]}`, the main window first. Tabs are saved files and your online files (their
+  server and id, never a token); documents never saved aren't in it. A tab's `group` is its tab
+  group's place in its window's `groups`.
+  `rect` and `monitor` are in the points of the screen the window was on, and `scale` is that
+  screen's pixels a point, so a window comes back at the same place and size in pixels on a
+  screen of another scale than the main window's. A session kept without `scale` is read in
+  the main window's points.
 - `startOnHome`: the preference that starts on the Home screen instead (`pref.startOnHome {on?}`).
-- `offered`: this run started without the last run's session (that preference, `--fresh`, or the
+- `offered`: this run started without the last run's session (that preference, `--fresh`, Shift held at start, or the
   last run never got through restoring), and `session.restore` brings it back.
 - `joining`: restored online files still on their way from their servers.
-- `monitors`: the screens the app knows, `[[x, y, width, height]]`.
+- `unreachable`: open tabs of restored online files whose server couldn't be reached.
+- `monitors`: the screens the app knows, `[[x, y, width, height]]` in the main window's points,
+  and `monitorScales`: each one's own scale (the system's pixels a point there).
 
 `engine.execute {command: "session.restore", params: {session?}}` restores the session on offer
-(else the one kept), or the saved session given: it returns `{windows, opened, joining, missing}`
-and the windows are placed at the main window's next frame (`window.list` shows them).
+(else the one kept), or the saved session given: it returns `{windows, opened, joining,
+unreachable, missing}` and the windows are placed at the main window's next frame (`window.list`
+shows them). `unreachable` names the online files whose join was refused at once; one whose
+server fails the join later becomes such a tab too.
+
+An online file whose server can't be reached (it is down, or the computer is offline) still comes
+back as a tab in its saved place: an empty document named after the file that can't be edited,
+whose canvas says why, with Try again. `engine.execute {command: "session.retry", params:
+{index?}}` (the tab in front by default) joins it again from its record on this computer, never
+with a token kept anywhere else, and returns `{session, status}`; when the file arrives it takes
+the tab's place, on the page and at the view it was left at. When the server still can't be
+reached, the tab stays and says why. Closing the tab forgets it and calls off a retry on its way.
+Saved files that are gone are different: they are skipped and named in `missing`, as are online
+files no longer recorded on this computer or removed from their server.
+
+### Tab groups
+
+Tabs can be gathered in named, coloured groups that fold away behind their header in the tab bar.
+A group's tabs stay side by side; a tab that closes leaves its group, and a group with no tabs left
+is gone. Groups come back with the session. Tabs are named by their place among the open
+documents (as `doc.list` lists them):
+
+- `tabGroup.create {tabs, name?, color?, folded?}` → the group `{id, name, color, folded, tabs}`;
+  `color` is one of gray, blue, purple, pink, red, orange, yellow and green.
+- `tabGroup.add {group, tabs}`, `tabGroup.remove {tabs}` move tabs into a group and out of theirs.
+- `tabGroup.set {group, name?, color?, folded?, toggleFolded?}` names, colours, folds or unfolds it.
+- `tabGroup.ungroup {group}` ends the group; its tabs stay open.
+- `tabGroup.list {}` → `{groups}`.
+- `file.moveTab {from, to, group?}` moves a tab into a group (its id) or out of one (`null`); without
+  `group` it joins the group of the tabs either side of it.
 
 ## Example session (shell)
 
@@ -589,6 +658,12 @@ app. It is opt-in: the page installs `window.figcraft` only when its URL has a `
 | `figcraft.openFile(name, bytes)` | runs `file.open` with the bytes as `data` and resolves with its result |
 | `figcraft.captureDownloads(on)` | while on, a save or export is kept in the page instead of downloaded |
 | `figcraft.files()` / `figcraft.readFile(name)` | the kept files (`{path, size}`) / one of them as a `Uint8Array` |
+
+A document a host page opened (`?host=parent` or `data-host="page"`, see `packaging/web/README.md`)
+has no path in the browser: `file.save` with no `path` then saves it as the user's Save does, handing
+it to the page as `figcraft:save` under the page's file name. It resolves with the save's `name` and
+`saved` (`pending: true` while a confirmed save waits for the page), or rejects when it wasn't handed
+over.
 
 Errors reject with an `Error` carrying the method's message. Requests run on the UI's next frame, so a
 hidden tab (whose frames the browser pauses) answers when it is shown again.

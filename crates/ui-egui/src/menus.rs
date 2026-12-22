@@ -3,11 +3,12 @@
 
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_engine::catalog::{MENU, SEP};
-use serde_json::json;
+use figcraft_engine::cmd::file::{clipboard_selection_name, copy_svg};
+use serde_json::{Value, json};
 
 use crate::FigApp;
 use crate::a11y;
-use crate::i18n::{self, tr, tr_noop, trn};
+use crate::i18n::{self, tr, tr_noop};
 use crate::icons::{self, Icon};
 use crate::theme::{Tokens, regular};
 use crate::toolbar::pretty_shortcut;
@@ -17,18 +18,24 @@ mod palette;
 mod select_layer;
 mod tree;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use clipboard::decode_pasted_image;
 pub use clipboard::paste;
-use clipboard::{figcraft_svg_export, text_layers_text};
+pub(crate) use clipboard::paste_event;
+#[cfg(test)]
+pub(crate) use clipboard::paste_from_menu;
+use clipboard::text_layers_text;
+pub(crate) use clipboard::{paste_mind_image, paste_mind_list, paste_mind_topics};
 use palette::palette;
 #[cfg(test)]
-pub(crate) use palette::{ActionRow, command_sections, palette_sections, recent_row, run_action};
+pub(crate) use palette::{ActionRow, ShortcutAction, command_sections, palette_sections, recent_row, run_action, shortcut_action};
 pub use palette::{PaletteTab, set_palette, toggle_palette};
 pub use select_layer::open_select_layer;
 use select_layer::{SELECT_LAYER, select_layer_ask_id, select_layer_menu};
 #[cfg(test)]
 pub(crate) use tree::{AIM_REST, HOVER_DELAY, heading_for, in_triangle};
-use tree::{At, SubmenuOptions, menu_frame, plain_row_hover, set_open, submenu_at};
-pub(crate) use tree::{forget_tree, item, separator, submenu};
+use tree::{At, SubmenuOptions, item_row, menu_frame, plain_row_hover, set_open, submenu_at};
+pub(crate) use tree::{forget_tree, item, popup_submenu, separator, submenu};
 
 /// Commands the UI layer implements itself (dialogs and platform actions).
 pub const UI_COMMANDS: &[&str] = &[
@@ -42,11 +49,19 @@ pub const UI_COMMANDS: &[&str] = &[
     "file.exportSvg",
     "edit.copyAsText",
     "edit.copyAsCss",
+    "edit.copyAsSwiftUi",
+    "edit.copyAsCompose",
     "edit.copyAsSvg",
     "edit.copyAsPng",
     "edit.copyLink",
     "file.copyId",
+    // `motion.export {format: "gif"}` through a save dialog (and a frame rate, when asked).
+    "motion.exportGif",
 ];
+
+/// Engine commands that need parameters whose values [`invoke`] asks for in a dialog, so the
+/// Actions palette offers them though no menu lists them.
+pub const ASKED_IN_UI: &[&str] = &["motion.fromStates", "vector.generate", "board.saveTemplate"];
 
 /// Dev Mode (the Inspect tab) refuses command `id` from the menus, shortcuts, clipboard, the
 /// Pages list, the layers panel, files dropped on the canvas and the Assets panel: it edits the
@@ -95,6 +110,8 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         // Edit ▸ Delete (and the Delete binding) with an interaction open in the Prototype tab
         // removes that interaction, not the layer (#767).
         "edit.delete" if app.ui_context.clone().is_some_and(|ctx| crate::proto_panel::delete_selected_interaction(app, &ctx)) => {}
+        // With rings of the smart selection marked, only those layers go and the rest close up.
+        "edit.delete" if app.ui_context.clone().is_some_and(|ctx| crate::selection_spacing::delete_marked(app, &ctx)) => {}
         // After a click in the Pages list, while the list is on screen and its file open, with no
         // layers selected, it deletes the current page (#859).
         "edit.delete" if crate::layers::pages_have_keyboard(app) && app.session.selection().is_empty() => {
@@ -108,6 +125,9 @@ pub fn invoke(app: &mut FigApp, id: &str) {
             app.ui.pages_focus = None;
             app.run(id, json!({}));
         }
+        // Layers marked on their smart-selection rings duplicate in line, making room in the row.
+        "edit.duplicate" if app.ui_context.clone().is_some_and(|ctx| crate::selection_spacing::duplicate_marked(app, &ctx)) => {}
+        "library.acceptUpdates" => crate::assets_panel::open_update_review(app),
         "file.open" => app.open_dialog(),
         // From the keyboard, a menu or the Actions palette, typing goes on in what was made.
         "board.nextSticky" | "board.mindMapAdd" | "board.mindMap" | "board.codeBlock" => {
@@ -123,23 +143,56 @@ pub fn invoke(app: &mut FigApp, id: &str) {
             app.ui.home = true;
             app.ui.home_view.section = crate::home::Section::Recents;
         }
+        // From the home screen too: the reopened file comes to the front.
+        "file.reopenClosed" => {
+            if app.run_user(id, json!({})).is_some() {
+                crate::tabs::pause_present(app);
+                app.ui.home = false;
+            }
+        }
         "file.saveVersion" => crate::versions::start_save(app),
         "branch.create" => crate::versions::start_branch(app),
         "file.export" | "file.exportSvg" => app.ui.export_preview = true,
-        "file.exportFramesPdf" => export_page_file(app, id, "pdf"),
-        "file.exportPrototypeHtml" => export_page_file(app, id, "html"),
-        "edit.copyAsCss" => {
+        "file.exportFramesPdf" => export_page_file(app, id, "pdf", json!({})),
+        "file.exportPrototypeHtml" => export_page_file(app, id, "html", json!({})),
+        #[cfg(not(target_arch = "wasm32"))]
+        "motion.export" => export_motion(app, "mp4", None),
+        // The open page's animation as a GIF, like the timeline's Export button.
+        "motion.exportGif" => {
+            let page = app.session.page().ok();
+            export_motion_gif(app, page);
+        }
+        "file.exportMarkdown" => {
+            let sel = app.session.selection();
+            let doc = app.session.doc().ok();
+            if matches!((doc, &sel[..]), (Some(d), [i]) if figcraft_engine::markdown_doc::document_of(d, *i).is_some()) {
+                export_page_file(app, id, "md", json!({}));
+            } else {
+                app.toast(tr("Select a document to export it as Markdown"));
+            }
+        }
+        // The first selected layer's code, as Developer Mode shows it in that language.
+        "edit.copyAsCss" | "edit.copyAsSwiftUi" | "edit.copyAsCompose" => {
+            use figcraft_engine::codegen::CodeLang;
+            let (lang, done) = match id {
+                "edit.copyAsSwiftUi" => (CodeLang::SwiftUi, tr("Copied as SwiftUI")),
+                "edit.copyAsCompose" => (CodeLang::Compose, tr("Copied as Compose")),
+                _ => (CodeLang::Css, tr("Copied as CSS")),
+            };
             let ids = app.session.selection();
             if let (Some(first), Ok(doc)) = (ids.first(), app.session.doc()) {
-                let css = figcraft_engine::codegen::code_for(doc, *first, figcraft_engine::codegen::CodeLang::Css);
-                app.clipboard_set_text(&css);
-                app.toast(tr("Copied as CSS"));
+                let code = figcraft_engine::codegen::code_for(doc, *first, lang);
+                app.clipboard_set_text(&code);
+                app.toast(done);
             }
         }
         "edit.copyAsSvg" => {
             let ids = app.session.selection();
-            if let Some(svg) = app.session.doc().ok().and_then(|d| figcraft_svg_export(d, &ids)) {
-                app.clipboard_set_text(&svg);
+            if let Ok(doc) = app.session.doc()
+                && let Some(svg) = copy_svg(doc, &ids)
+            {
+                let name = clipboard_selection_name(doc, &ids).to_owned();
+                app.clipboard_set_svg(&svg, &name);
                 app.toast(tr("Copied as SVG"));
             }
         }
@@ -178,10 +231,10 @@ pub fn invoke(app: &mut FigApp, id: &str) {
                 copy_file_id(app, uid);
             }
         }
-        "edit.findReplace" => app.ui.find = Some((String::new(), String::new())),
+        "edit.findReplace" => app.ui.find = Some(Default::default()),
         // The Actions palette invokes commands without parameters. These values are edited in
         // Preferences; sending an empty object would either fail or silently reset a preference.
-        "pref.language" | "pref.userName" | "pref.publishServer" | "pref.nudge" => {
+        "pref.language" | "pref.userName" | "pref.publishServer" | "pref.nudge" | "pref.accentColor" | "pref.toolForeground" => {
             app.run("app.preferences", json!({}));
         }
         // The file name in the left panel's header turns into its editor, the name selected.
@@ -192,8 +245,19 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         }
         "text.link" => app.ui.menu_input = Some(crate::dialogs::MenuInput::Link(String::new())),
         "vector.offset" => app.ui.menu_input = Some(crate::dialogs::MenuInput::Offset(0.0)),
+        "vector.simplify" => {
+            if app.simplify_refused() {
+                return;
+            }
+            let amount = crate::dialogs::SIMPLIFY_DEFAULT;
+            app.ui.menu_input = Some(crate::dialogs::MenuInput::Simplify { amount, preview: amount });
+        }
         "object.moveToPage" => app.ui.menu_input = Some(crate::dialogs::MenuInput::MoveToPage),
         "board.saveTemplate" => app.ui.menu_input = Some(crate::dialogs::MenuInput::SaveTemplate { name: String::new(), confirm: false }),
+        "motion.fromStates" => app.ui.menu_input = Some(crate::dialogs::MenuInput::MotionFromStates),
+        // The description is typed in the Agent tab's composer.
+        #[cfg(not(target_arch = "wasm32"))]
+        "vector.generate" => crate::chat::describe_vector(app),
         "object.batchRename" => {
             let ids = app.session.selection();
             if !ids.is_empty() {
@@ -232,24 +296,36 @@ pub fn invoke(app: &mut FigApp, id: &str) {
                 .and_then(|d| d.vector_edit.as_ref())
                 .is_some_and(|ve| ve.parts().iter().any(|p| !p.vertices.is_empty() || !p.segments.is_empty()));
             let rich = doc.filter(|_| !partial).and_then(|d| figcraft_engine::textedit::layers_rich_text(d, &ids));
-            let mirror = doc.filter(|_| !partial).and_then(|d| text_layers_text(d, &ids).or_else(|| figcraft_svg_export(d, &ids)));
+            let plain = doc.filter(|_| !partial).and_then(|d| text_layers_text(d, &ids));
+            let name = doc.map_or("Selection", |d| clipboard_selection_name(d, &ids)).to_owned();
+            let svg = doc.filter(|_| !partial && plain.is_none()).and_then(|d| copy_svg(d, &ids));
+            let native_cut_only = id == "edit.cut" && !app.control_synthetic && !partial && !ids.is_empty() && plain.is_none() && svg.is_none();
             let ran = app.run(id, json!({}));
+            if native_cut_only && ran.is_some() {
+                app.toast(tr("Cut to FigCraft’s clipboard. This selection could not be exported as SVG."));
+            }
             // A partial copy put temporary layers on the engine clipboard; mirror their SVG.
             let refused = partial && ran.is_none();
-            let mirror = if partial { ran.and_then(|_| figcraft_engine::cmd::edit::clipboard_svg(&app.session)) } else { mirror };
+            let svg = if partial { ran.and_then(|_| figcraft_engine::cmd::edit::clipboard_svg(&app.session)) } else { svg };
             // Mirror to the system clipboard (text or SVG, else a marker) and remember it, so a
             // later paste knows whether the clipboard still holds our layers. Control-channel
             // gestures keep the engine's copy but never replace the user's clipboard; `run` then
             // invalidates the old mirror because it no longer describes the engine clipboard.
             if !app.control_synthetic && !refused {
-                let text = mirror.unwrap_or_else(|| format!("figcraft://clipboard/{}", ids.len()));
-                app.clipboard_set_text(&text);
+                let text = if let Some(svg) = svg {
+                    app.clipboard_set_svg(&svg, &name);
+                    svg
+                } else {
+                    let text = plain.unwrap_or_else(|| format!("figcraft://clipboard/{}", ids.len()));
+                    app.clipboard_set_text(&text);
+                    text
+                };
                 app.ui.last_copy = Some(text);
                 app.ui.last_copy_generation = app.session.clipboard.layers_generation;
                 app.ui.text_copy = rich;
             }
         }
-        "edit.paste" => paste(app, None, None),
+        "edit.paste" => clipboard::paste_from_menu(app, None),
         "edit.pasteReplace" => clipboard::paste_replace(app),
         "file.close" if app.session.ds().is_ok_and(|d| d.is_dirty() && d.branch_of.is_none()) => {
             crate::windows::ask_close_tab(app, app.session.active);
@@ -260,14 +336,197 @@ pub fn invoke(app: &mut FigApp, id: &str) {
     }
 }
 
-/// Every visible top-level frame of the page in one file (`id` writes it, `ext` names it), through
-/// a save dialog or a browser download: a PDF page each, or the prototype as HTML. The toast counts
-/// what was left out.
-fn export_page_file(app: &mut FigApp, id: &str, ext: &str) {
+/// The Motion timeline of `page` (else the open page) of the file in front as an animated GIF.
+/// A dialog asks first ([`crate::dialogs::MenuInput::GifExport`]) whether the GIF repeats, which
+/// frame, when more than one visible frame is animated, and a lower rate, when the timeline is
+/// faster than a GIF plays.
+pub(crate) fn export_motion_gif(app: &mut FigApp, page: Option<figcraft_doc::NodeId>) {
+    let Some(page) = page.or_else(|| app.session.page().ok()) else { return };
+    let Ok(ds) = app.session.ds() else { return };
+    let timeline = ds.doc.timelines.get(&page).copied().unwrap_or_default().sanitized();
+    let (doc, fps, looping) = (ds.uid, timeline.fps, timeline.looping);
+    let frames = figcraft_engine::cmd::animation::gif_frames(&ds.doc, page);
+    if frames.is_empty() {
+        // Nothing to choose: the command says why it can't export.
+        export_motion_gif_at(app, doc, page, None, None, looping);
+        return;
+    }
+    app.ui.menu_input = Some(crate::dialogs::MenuInput::GifExport { doc, page, fps, frames, node: None, looping });
+}
+
+/// `page`'s Motion timeline in the file `doc` (a document uid) as an animated GIF of `node` (else
+/// the page's first animated frame) at `fps` (else the timeline's rate), repeating forever when
+/// `looping` and playing once otherwise: through a save dialog,
+/// drawn and encoded off the UI thread as a video is, or as a browser download made a step a frame
+/// ([`poll_gif_export`]). The file and page are fixed when the export starts, so they are the ones
+/// exported whichever is open when the dialog answers; a file closed meanwhile exports nothing.
+pub(crate) fn export_motion_gif_at(
+    app: &mut FigApp,
+    doc: u64,
+    page: figcraft_doc::NodeId,
+    node: Option<figcraft_doc::NodeId>,
+    fps: Option<u32>,
+    looping: bool,
+) {
+    let mut params = json!({"format": "gif", "page": page.0, "loop": looping});
+    if let Some(node) = node {
+        params["node"] = json!(node.0);
+    }
+    if let Some(fps) = fps {
+        params["fps"] = json!(fps);
+    }
+    // The file the export started in, in front while its dialog opens (the dialog keeps it).
+    let Ok(forward) = app.session.bring_forward(&json!(doc)) else {
+        app.toast(tr("The file to export was closed"));
+        return;
+    };
+    let name = app.session.doc().map(|d| d.name.clone()).unwrap_or_else(|_| "Untitled".into());
+    let file = format!("{name}.gif");
+    #[cfg(not(target_arch = "wasm32"))]
+    if !app.services.downloads() {
+        save_motion_export(app, doc, &file, "gif", params);
+        app.session.put_back(forward);
+        return;
+    }
+    start_gif_download(app, file, &params);
+    app.session.put_back(forward);
+}
+
+/// A GIF export a browser download takes, made a step a frame so the editor keeps answering.
+pub struct GifDownload {
+    run: figcraft_engine::cmd::animation::GifRun,
+    /// The download's file name, and the last progress shown.
+    name: String,
+    shown: u32,
+}
+
+/// Start the GIF `params` asks for as a download ([`poll_gif_export`] makes it).
+fn start_gif_download(app: &mut FigApp, name: String, params: &serde_json::Value) {
+    if app.ui.gif_export.is_some() {
+        app.toast(tr("A GIF is already being exported"));
+        return;
+    }
+    match figcraft_engine::cmd::animation::GifJob::prepare(&app.session, params) {
+        Ok(job) => {
+            app.ui.gif_export = Some(GifDownload { run: job.start(), name, shown: 0 });
+            app.toast(tr("Exporting GIF…"));
+            if let Some(ctx) = &app.ui_context {
+                ctx.request_repaint();
+            }
+        }
+        Err(e) => app.show_error(e.to_string()),
+    }
+}
+
+/// Each frame: one step of the GIF download under way, its progress in the toast, and once it is
+/// done the download and what it left out (or why it failed).
+pub(crate) fn poll_gif_export(app: &mut FigApp) {
+    let Some(mut g) = app.ui.gif_export.take() else { return };
+    match g.run.step() {
+        Some(Ok(mut r)) => {
+            if app.download(&g.name, &r) {
+                r["name"] = json!(g.name);
+                crate::dialogs::fig_exported(app, &r);
+            }
+        }
+        Some(Err(e)) => app.show_error(e.to_string()),
+        None => {
+            let (done, all) = g.run.progress();
+            // Frames drawn so far, of the frames in all: each is measured, then drawn.
+            let (drawn, frames) = (done.saturating_sub(all / 2), all / 2);
+            if drawn != g.shown && drawn > 0 {
+                g.shown = drawn;
+                // Replaces the toast in place: the notifications keep only the start and the end.
+                let msg = crate::i18n::trf("Exporting GIF: frame {drawn} of {all}", &[("drawn", &drawn), ("all", &frames)]);
+                app.ui.toast = Some((msg, crate::clock::ToastClock::Raised));
+            }
+            if let Some(ctx) = &app.ui_context {
+                ctx.request_repaint();
+            }
+            app.ui.gif_export = Some(g);
+        }
+    }
+}
+
+/// The page's Motion timeline in `format`: JSON at once, a video (`mp4`, `webm`) after a dialog
+/// asks its quality and frame rate ([`crate::dialogs::MenuInput::VideoExport`], the timeline's to start with).
+/// A video of `node` (a top-level frame) shows that frame alone, at its own size.
+pub(crate) fn export_motion(app: &mut FigApp, format: &'static str, node: Option<figcraft_doc::NodeId>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if format != "json" {
+        let Ok(page) = app.session.page() else { return };
+        let Ok(ds) = app.session.ds() else { return };
+        let fps = ds.doc.timelines.get(&page).copied().unwrap_or_default().sanitized().fps;
+        app.ui.menu_input =
+            Some(crate::dialogs::MenuInput::VideoExport { doc: ds.uid, page, format, fps, quality: figcraft_format::video::DEFAULT_QUALITY, node });
+        return;
+    }
+    // The browser version exports no video, so there is no frame to scope.
+    #[cfg(target_arch = "wasm32")]
+    let _ = node;
+    export_page_file(app, "motion.export", format, json!({"format": format}));
+}
+
+/// `page`'s Motion timeline in the file `doc` (a document uid) as a `format` video at `fps`
+/// frames a second, leaving the timeline's own rate as it is: through a save dialog, rendered and
+/// encoded off the UI thread, since a long animation would freeze the window. The file and page
+/// are fixed when the export starts, as [`export_motion_gif_at`] fixes them. With `node` (a
+/// top-level frame) the video is that frame alone, in its box as designed, and named after it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn export_video_at(
+    app: &mut FigApp,
+    doc: u64,
+    page: figcraft_doc::NodeId,
+    format: &'static str,
+    fps: u32,
+    quality: u8,
+    node: Option<figcraft_doc::NodeId>,
+) {
+    let Ok(forward) = app.session.bring_forward(&json!(doc)) else {
+        app.toast(tr("The file to export was closed"));
+        return;
+    };
+    let file = app.session.doc().ok();
+    let name = node.and_then(|n| file?.node(n)).map(|n| n.name.clone());
+    let name = name.or_else(|| file.map(|d| d.name.clone())).unwrap_or_else(|| "Untitled".into());
+    let mut params = json!({"format": format, "page": page.0, "fps": fps, "quality": quality});
+    if let Some(node) = node {
+        // The frame's box as designed, held still, not what it and its content cover over the timeline.
+        params["node"] = json!(node.0);
+        params["nodeBox"] = json!(true);
+    }
+    // A layer's name may hold `/` or other characters a file name can't.
+    let name = figcraft_engine::cmd::file::safe_file_name(&name);
+    save_motion_export(app, doc, &format!("{name}.{format}"), format, params);
+    app.session.put_back(forward);
+}
+
+/// `motion.export` with `params` of the file `doc`, saved as `file` (an `ext` file) where a save
+/// dialog says and drawn off the UI thread.
+#[cfg(not(target_arch = "wasm32"))]
+fn save_motion_export(app: &mut FigApp, doc: u64, file: &str, ext: &'static str, params: Value) {
+    app.pick_save(tr("Export"), file, &[ext], move |app, path| {
+        // The dialog brings the file back in front only in a window that shows it: its tab
+        // may have moved to another window meanwhile, so it is found again here.
+        let Ok(forward) = app.session.bring_forward(&json!(doc)) else {
+            app.toast(tr("The file to export was closed"));
+            return;
+        };
+        crate::control_async::spawn_motion_export(app, path, params);
+        app.session.put_back(forward);
+    });
+}
+
+/// Every visible top-level frame of the page in one file (`id` writes it with `params`, `ext` names
+/// it), through a save dialog or a browser download: a PDF page each, or the prototype as HTML; the
+/// selected document's Markdown, or the page's Motion timeline as JSON or a GIF. `params` is fixed
+/// when the export starts: a page given there is the one exported, whichever page is open when the
+/// save dialog answers. The toast counts what was left out.
+pub(crate) fn export_page_file(app: &mut FigApp, id: &str, ext: &str, params: Value) {
     let name = app.session.doc().map(|d| d.name.clone()).unwrap_or_else(|_| "Untitled".into());
     let file = format!("{name}.{ext}");
     if app.services.downloads() {
-        if let Some(mut r) = app.run(id, json!({}))
+        if let Some(mut r) = app.run(id, params)
             && app.download(&file, &r)
         {
             r["name"] = json!(file);
@@ -277,7 +536,9 @@ fn export_page_file(app: &mut FigApp, id: &str, ext: &str) {
     }
     let id = id.to_string();
     app.pick_save(tr("Export"), &file, &[ext], move |app, p| {
-        if let Some(r) = app.run(&id, json!({"path": p.to_string_lossy()})) {
+        let mut params = params;
+        params["path"] = json!(p.to_string_lossy());
+        if let Some(r) = app.run(&id, params) {
             crate::dialogs::fig_exported(app, &r);
         }
     });
@@ -292,9 +553,9 @@ pub fn available(id: &str) -> bool {
 }
 
 /// Commands this platform can't run, left out of its menus: the browser can neither start another
-/// app nor see the file it saves.
+/// app nor see the file it saves, has no video encoder, and has no Agent tab to draw a vector with.
 fn platform_hides(id: &str) -> bool {
-    cfg!(target_arch = "wasm32") && id == "image.editInPhotoCraft"
+    cfg!(target_arch = "wasm32") && matches!(id, "image.editInPhotoCraft" | "motion.export" | "vector.generate")
 }
 
 /// Whether this build runs plugins. The browser version has no plugin runtime (#2720): its main
@@ -306,7 +567,15 @@ fn is_plugin_command(id: &str) -> bool {
     id.starts_with("plugins.") || id.starts_with("plugin.")
 }
 
-/// Draw one level of the main menu: `prefix` is the menu path ("File", "Edit/Copy as").
+/// Command `id`'s row is highlighted: with Shift held on Select matching, the canvas outlines the
+/// layers it would select.
+fn preview_matching(app: &mut FigApp, ctx: &egui::Context, id: &str) {
+    if id == "select.matching" && ctx.input(|i| i.modifiers.shift) {
+        app.ui.match_preview = true;
+    }
+}
+
+/// Draw one level of the main menu:`prefix` is the menu path ("File", "Edit/Copy as").
 fn menu_level(app: &mut FigApp, ui: &mut Ui, prefix: &str) -> bool {
     let t = Tokens::get(ui.ctx());
     // The installed plugins head the Plugins menu.
@@ -338,8 +607,13 @@ fn menu_level(app: &mut FigApp, ui: &mut Ui, prefix: &str) -> bool {
             // One window in the browser.
             let enabled = available(m.id) && !(m.id == "window.new" && ui.ctx().embed_viewports());
             let checked = figcraft_engine::cmd::view::checked(&app.session, m.id).unwrap_or(false);
-            if item(ui, &i18n::menu_item(m.id, m.label), crate::shortcuts::shortcut(m.id).unwrap_or(""), enabled, checked, &t) && enabled {
+            let (hit, highlighted) =
+                item_row(ui, &i18n::menu_item(m.id, m.label), crate::shortcuts::shortcut(m.id).unwrap_or(""), enabled, checked, &t);
+            if hit && enabled {
                 clicked = Some(m.id);
+            }
+            if highlighted {
+                preview_matching(app, ui.ctx(), m.id);
             }
         } else if let Some(rest) = m.menu.strip_prefix(prefix).and_then(|r| r.strip_prefix('/')) {
             let sub = rest.split('/').next().unwrap_or(rest).to_string();
@@ -429,6 +703,9 @@ const TOP_MENUS: &[&str] = &[
 /// colour picker and palette popups.
 pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
     let t = Tokens::get(ctx);
+    // Set again below while Shift is held on Select matching; the canvas drew before the menus,
+    // so a change repaints it.
+    let previewed = std::mem::take(&mut app.ui.match_preview);
     // A closed menu forgets its open submenus (and a context menu opened somewhere else starts
     // afresh), so neither reopens with a stale submenu showing.
     if !app.ui.main_menu {
@@ -452,7 +729,7 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
             .order(egui::Order::Foreground)
             .constrain_to(tree::vertical_bounds(ctx))
             .show(ctx, |ui| {
-                menu_frame(ui, &t, At { root: main_menu_id(), path: String::new() }, |ui| {
+                menu_frame(ui, &t, At { root: main_menu_id(), path: String::new() }, false, |ui| {
                     // Quick actions search row.
                     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
                     plain_row_hover(ui, &resp);
@@ -480,7 +757,15 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                     for top in TOP_MENUS.iter().filter(|top| PLUGINS_RUN || **top != "Plugins") {
                         if submenu_at(
                             ui,
-                            SubmenuOptions { area: Id::unique(("menu", *top)), key: top, label: tr(top), gap: 12.0, constrain: false, tokens: &t },
+                            SubmenuOptions {
+                                area: Id::unique(("menu", *top)),
+                                key: top,
+                                label: tr(top),
+                                gap: 12.0,
+                                constrain: false,
+                                tokens: &t,
+                                themed: false,
+                            },
                             |ui| menu_level(app, ui, top).then_some(()),
                         )
                         .is_some()
@@ -507,14 +792,14 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
         }
         let mut close = false;
         let area = egui::Area::new(ctx_menu_id()).fixed_pos(pos).order(egui::Order::Foreground).constrain(true).show(ctx, |ui| {
-            menu_frame(ui, &t, At { root: ctx_menu_id(), path: String::new() }, |ui| {
+            menu_frame(ui, &t, At { root: ctx_menu_id(), path: String::new() }, false, |ui| {
                 if select_layer_menu(app, ui, pos, &t) {
                     close = true;
                 }
                 let has_sel = !ids.is_empty();
                 // The agent, first for a selection: ask about it, or one of the quick requests.
                 #[cfg(not(target_arch = "wasm32"))]
-                if has_sel && crate::chat::context_menu(app, ui, &t) {
+                if has_sel && crate::chat::context_menu(app, ui, &t, &ids) {
                     close = true;
                 }
                 // Sections in the selection add a contents toggle naming what it will do.
@@ -558,6 +843,23 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                     !sel.is_empty() && sel.iter().all(|id| doc.node(*id).and_then(figcraft_engine::cmd::image::top_image_fill).is_some())
                 });
                 let crop = images && sel.len() == 1;
+                // Instances of one main offer the components related to it to swap to.
+                let related = app
+                    .session
+                    .ds()
+                    .ok()
+                    .and_then(|ds| {
+                        let doc = &ds.doc;
+                        let main = shared_main(doc, &ids)?;
+                        Some(crate::selection_cache::cached(ui.ctx(), "canvas_swap_choices", doc, &ids, &[], || {
+                            let mut related = related_components(doc, main, &crate::component_panel::local_components(app, ui, doc));
+                            let mut allowed = figcraft_engine::components::swap_cycle_filter(doc, &ids);
+                            related.retain(|(c, _)| allowed(*c));
+                            std::sync::Arc::new(related)
+                        }))
+                    })
+                    .unwrap_or_default();
+                let swap = i18n::command("instance.swap", "Swap instance");
                 let copy_link = i18n::command("edit.copyLink", "Copy link to selection");
                 let mut entries: Vec<(&str, &str)> = if has_sel {
                     vec![
@@ -577,6 +879,7 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                         (tr("Ungroup"), "object.ungroup"),
                         (tr("Flatten"), "vector.flatten"),
                         (tr("Outline stroke"), "vector.outlineStroke"),
+                        (tr("Split vector"), "vector.split"),
                         (tr("Use as mask"), "object.mask"),
                         ("-", ""),
                         (tr("Add auto layout"), "layout.add"),
@@ -605,6 +908,13 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                         (tr("Pixel grid"), "view.pixelGrid"),
                     ]
                 };
+                let restore;
+                if let [id] = ids.as_slice()
+                    && app.session.doc().is_ok_and(|doc| figcraft_engine::cmd::file::is_chosen_cover(doc, *id))
+                {
+                    restore = i18n::command("object.restoreThumbnail", "Restore default thumbnail");
+                    entries.insert(0, (&restore, "object.restoreThumbnail"));
+                }
                 if let Some(label) = section_toggle
                     && let Some(at) = entries.iter().position(|e| e.1 == "object.toggleLock")
                 {
@@ -646,6 +956,9 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                     && let Some(at) = entries.iter().position(|e| e.1 == "component.create")
                 {
                     entries[at] = (tr("Go to main component"), "component.goToMain");
+                    if !related.is_empty() {
+                        entries.insert(at + 1, (&*swap, SWAP_RELATED));
+                    }
                 }
                 // A component or component set has nothing to create (#892).
                 if app.session.doc().ok().is_some_and(|doc| !figcraft_engine::cmd::component::can_create(doc, &ids)) {
@@ -663,15 +976,21 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                     if *id == COPY_AS {
                         let copy_items = [
                             (tr("Copy as CSS"), "edit.copyAsCss"),
+                            (tr("Copy as SwiftUI"), "edit.copyAsSwiftUi"),
+                            (tr("Copy as Compose"), "edit.copyAsCompose"),
                             (tr("Copy as SVG"), "edit.copyAsSvg"),
                             (tr("Copy as PNG"), "edit.copyAsPng"),
                             (&*copy_link, "edit.copyLink"),
                         ];
+                        // The selection now, not when the menu opened: a collaborator may have deleted
+                        // it meanwhile. Copy link falls back to the page.
+                        let selected = !app.session.selection().is_empty();
                         let picked = submenu(ui, COPY_AS, label, &t, |ui| {
                             let mut picked = None;
                             for (label, id) in copy_items {
                                 let sc = crate::shortcuts::shortcut(id).unwrap_or("");
-                                if item(ui, label, sc, available(id), false, &t) {
+                                let enabled = available(id) && (selected || id == "edit.copyLink");
+                                if item(ui, label, sc, enabled, false, &t) {
                                     picked = Some(id);
                                 }
                             }
@@ -683,11 +1002,29 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                         }
                         continue;
                     }
+                    if *id == SWAP_RELATED {
+                        let picked = submenu(ui, SWAP_RELATED, label, &t, |ui| {
+                            let mut picked = None;
+                            for (c, name) in related.iter() {
+                                if item(ui, name, "", true, false, &t) {
+                                    picked = Some(*c);
+                                }
+                            }
+                            picked
+                        });
+                        if let Some(c) = picked {
+                            if !dev_mode_refuses(app, "instance.swap") {
+                                app.run("instance.swap", json!({"ids": ids, "component": c.0}));
+                            }
+                            close = true;
+                        }
+                        continue;
+                    }
                     let sc = crate::shortcuts::shortcut(id).unwrap_or("");
                     if item(ui, label, sc, available(id), false, &t) {
                         if *id == "edit.paste" {
                             let p = app.to_page(pos);
-                            paste(app, None, Some((p.x, p.y)));
+                            clipboard::paste_from_menu(app, Some((p.x, p.y)));
                         } else {
                             invoke(app, id);
                         }
@@ -708,10 +1045,55 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
     }
     crate::colorpicker::show(app, ctx);
     palette(app, ctx);
+    if app.ui.match_preview != previewed {
+        ctx.request_repaint();
+    }
 }
 
 /// The context menu's Copy as submenu: its key in the tree, and the marker row in the entries.
 const COPY_AS: &str = "Copy as";
+
+/// The context menu's submenu of components related to an instance's main: its key in the tree,
+/// and the marker row in the entries.
+const SWAP_RELATED: &str = "Swap related";
+
+/// The main component the instances `ids` share (a variant's is its set, as in the swap menus), if
+/// they are all instances of one main that is in the file.
+fn shared_main(doc: &figcraft_doc::Document, ids: &[figcraft_doc::NodeId]) -> Option<figcraft_doc::NodeId> {
+    let main_of = |i: &figcraft_doc::NodeId| match doc.node(*i).map(|n| &n.kind) {
+        Some(figcraft_doc::NodeKind::Instance { component, .. }) => {
+            Some(figcraft_engine::components::variant_set(doc, *component).unwrap_or(*component))
+        }
+        _ => None,
+    };
+    let main = ids.first().and_then(main_of)?;
+    (doc.contains(main) && ids.iter().all(|i| main_of(i) == Some(main))).then_some(main)
+}
+
+/// The components of `comps` related to `main`, not `main` itself: those in the same nearest
+/// enclosing frame (groups and sections between don't count, and a main with no frame around it
+/// has none), or named under the same slash folders ("Icons/…"), each segment trimmed as in the
+/// Assets panel.
+fn related_components(
+    doc: &figcraft_doc::Document,
+    main: figcraft_doc::NodeId,
+    comps: &[(figcraft_doc::NodeId, String)],
+) -> Vec<(figcraft_doc::NodeId, String)> {
+    let frame = |id| doc.ancestors(id).into_iter().find(|a| doc.node(*a).is_some_and(|n| matches!(n.kind, figcraft_doc::NodeKind::Frame)));
+    fn folders(name: &str) -> Vec<&str> {
+        let mut parts: Vec<&str> = name.split('/').map(str::trim).filter(|p| !p.is_empty()).collect();
+        parts.pop();
+        parts
+    }
+    let (main_frame, main_folders) = (frame(main), doc.node(main).map(|m| folders(&m.name)).unwrap_or_default());
+    comps
+        .iter()
+        .filter(|(c, name)| {
+            *c != main && ((main_frame.is_some() && frame(*c) == main_frame) || (!main_folders.is_empty() && folders(name) == main_folders))
+        })
+        .cloned()
+        .collect()
+}
 
 #[cfg(test)]
 mod plugin_gate_tests {

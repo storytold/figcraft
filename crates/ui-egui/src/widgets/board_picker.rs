@@ -93,7 +93,8 @@ const FOOTER_H: f32 = 36.0;
 
 /// The picker: a card for each template and one for a table, then a card for each of your own
 /// templates, and a button that saves the selection as one; its bottom at `bottom`, from the
-/// button `anchor`'s right edge leftwards (inside the canvas).
+/// button `anchor`'s right edge leftwards, or mirrored from its left edge rightwards (inside the
+/// canvas).
 fn picker(app: &mut FigApp, ui: &mut Ui, anchor: Rect, bottom: f32, t: &Tokens) {
     let ctx = ui.ctx().clone();
     let mut pictures: Pictures = ctx.data(|d| d.get_temp(area_id())).unwrap_or_default();
@@ -112,7 +113,9 @@ fn picker(app: &mut FigApp, ui: &mut Ui, anchor: Rect, bottom: f32, t: &Tokens) 
     let own_h = if own.is_empty() { 0.0 } else { TITLE_H + rows_h(own_rows) };
     let size = vec2(COLUMNS as f32 * (CARD.x + GAP) - GAP + 2.0 * PAD, TITLE_H + rows_h(built_in_rows) + own_h + FOOTER_H + 2.0 * PAD - GAP);
     let canvas = app.canvas.rect;
-    let x = (anchor.max.x - size.x).min(canvas.max.x - size.x - 8.0).max(canvas.min.x + 8.0);
+    // Mirrored, from the button's left edge rightwards, over the tools that follow it.
+    let start = if app.ui.mirrored { anchor.min.x } else { anchor.max.x - size.x };
+    let x = start.min(canvas.max.x - size.x - 8.0).max(canvas.min.x + 8.0);
     let has_selection = !app.session.selection().is_empty();
     let mut picked = None;
     // At most the room above the toolbar (at least one row of cards): your templates scroll past it.
@@ -151,8 +154,8 @@ fn picker(app: &mut FigApp, ui: &mut Ui, anchor: Rect, bottom: f32, t: &Tokens) 
             }
             // Save the selection as a template (it asks for a name).
             let mut footer = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(rect.min.x + PAD, y), rect.max - vec2(PAD, PAD))));
-            let save = crate::widgets::button(&mut footer, tr("Save selection as template…"), false, has_selection);
-            if save.clicked() && has_selection {
+            // A menu row: the picker's own text and hover colours, dimmed while nothing is selected.
+            if crate::menus::item(&mut footer, tr("Save selection as template…"), "", has_selection, false, t) {
                 picked = Some(Picked::Save);
             }
         });

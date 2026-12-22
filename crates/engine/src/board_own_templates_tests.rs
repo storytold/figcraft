@@ -120,9 +120,60 @@ fn a_stored_template_that_cant_be_read_is_skipped_with_a_warning() {
     assert!(s.execute("board.template", &json!({"name": "Broken"})).is_err(), "refused, not a panic");
     assert!(s.execute("board.template", &json!({"name": "Fine"})).is_ok(), "the others still work");
     s.execute("board.deleteTemplate", &json!({"name": "Broken"})).unwrap();
+    // The entry without a name is listed under an id that deletes it.
+    let list = s.execute("board.templates", &json!({})).unwrap();
+    let nameless = list.as_array().unwrap().iter().find(|t| t["builtIn"] == false && t["warning"].is_string()).unwrap()["id"].clone();
+    assert!(save_named(&mut s, nameless.as_str().unwrap(), &made).is_err(), "no template takes the id {nameless} as its name");
+    s.execute("board.deleteTemplate", &json!({"name": nameless})).unwrap();
+    assert_eq!(s.prefs.board_templates.len(), 1, "only the readable one is left");
     // A settings file whose templates aren't a list reads as none, keeping the other preferences.
     let prefs: crate::Prefs = serde_json::from_value(json!({"board_templates": "oops", "nudge_small": 3.0})).unwrap();
     assert!(prefs.board_templates.is_empty() && prefs.nudge_small == 3.0);
+}
+
+fn save_named(s: &mut Session, name: &str, ids: &[NodeId]) -> crate::Result<Value> {
+    s.execute("board.saveTemplate", &json!({"name": name, "ids": ids}))
+}
+
+#[test]
+fn names_match_in_any_case_beyond_english() {
+    let mut s = board();
+    let made = objects(&mut s);
+    save_named(&mut s, "Équipe", &made).unwrap();
+    assert!(save_named(&mut s, "équipe", &made).is_err(), "the same name in another case asks for replace");
+    assert!(s.execute("board.template", &json!({"name": "ÉQUIPE"})).is_ok(), "placed by either spelling");
+    s.execute("board.deleteTemplate", &json!({"name": "équipe"})).unwrap();
+    assert!(s.prefs.board_templates.is_empty());
+}
+
+#[test]
+fn templates_together_stay_under_the_total_cap() {
+    let mut s = board();
+    let made = objects(&mut s);
+    // A stored template almost as large as all of them may be.
+    let pad = "x".repeat(crate::board_own_templates::MAX_TOTAL_BYTES - 1000);
+    s.prefs.board_templates.push(json!({"name": "Big", "pad": pad}));
+    assert!(save_named(&mut s, "More", &made).is_err(), "over the total");
+    assert_eq!(s.prefs.board_templates.len(), 1, "nothing saved");
+    // The one replaced doesn't count.
+    s.execute("board.saveTemplate", &json!({"name": "Big", "ids": made, "replace": true})).unwrap();
+    assert!(s.prefs.board_templates[0].get("pad").is_none(), "replaced");
+}
+
+#[test]
+fn a_stale_list_keeps_what_another_window_changed() {
+    let t = |name: &str, v: u32| json!({"name": name, "v": v});
+    // Both windows read [A, D]; the other then added B and deleted D.
+    let theirs = [t("A", 1), t("B", 1)];
+    // This one replaced A (spelt in another case) and saved C.
+    let mine = [t("a", 2), t("D", 1), t("C", 1)];
+    let out = crate::board_own_templates::merged(&theirs, &mine, &[json!("A"), json!("C")]);
+    assert_eq!(out, [t("a", 2), t("B", 1), t("C", 1)], "its replacement and addition, their B, not their deleted D");
+    // This one deleted B, which the other kept.
+    assert_eq!(crate::board_own_templates::merged(&theirs, &[t("A", 1)], &[json!("b")]), [t("A", 1)]);
+    // A nameless entry it deleted goes; one it didn't stays.
+    let theirs = [json!(42), json!(7)];
+    assert_eq!(crate::board_own_templates::merged(&theirs, &[json!(7)], &[json!(42)]), [json!(7)]);
 }
 
 #[test]

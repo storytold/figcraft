@@ -1,6 +1,6 @@
 //! What is typed into a number field: a number, arithmetic (`+ - * /` and brackets, with units
-//! like `px`, `°` or `%` after numbers), or an edit relative to the value there now (`+10`, `*2`,
-//! `/2`, and `50%` where the field isn't a percentage itself).
+//! like `px`, `°` or `%` after numbers), or an edit relative to the value there now (`+10`, `*2`
+//! or `x2`, `/2`, and `50%` where the field isn't a percentage itself).
 
 /// An edit relative to the value a field has: what `+10`, `*2`, `/4` or `50%` mean. On a field
 /// showing mixed values it applies to each layer's own value.
@@ -131,8 +131,12 @@ pub fn parse(text: &str, percent_unit: bool) -> Option<Typed> {
     let percent = (!percent_unit).then(|| text.strip_suffix('%')).flatten();
     let body = percent.unwrap_or(text).trim();
     // What it starts with decides whether it is relative ("-4" stays the number minus four).
+    // A leading `x` or `×` multiplies as `*` does ("x2", "×1.5"); "2x" stays the number 2.
     let (lead, rest) = match body.chars().next() {
-        Some(c @ ('+' | '*' | '/')) => (Some(c), body.get(c.len_utf8()..).unwrap_or("")),
+        Some(c @ ('+' | '*' | '/' | 'x' | 'X' | '×')) => {
+            let lead = if c == '+' || c == '/' { c } else { '*' };
+            (Some(lead), body.get(c.len_utf8()..).unwrap_or(""))
+        }
         _ => (None, body),
     };
     let mut p = Parser { chars: rest.chars().peekable(), percent_unit };

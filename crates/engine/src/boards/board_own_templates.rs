@@ -28,6 +28,10 @@ pub const MAX_NAME: usize = 80;
 /// The most a template may take, saved (images included).
 pub const MAX_BYTES: usize = 2 * 1024 * 1024;
 
+/// The most all your templates may take together, saved: half of what the desktop app reads back
+/// as its preferences file, so the other preferences always fit beside them.
+pub const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+
 /// The most layers (counting everything inside them) a template may hold.
 pub const MAX_LAYERS: usize = 2000;
 
@@ -62,7 +66,13 @@ pub fn specs() -> Vec<CommandSpec> {
             false,
             save_cmd
         ),
-        spec!("board.deleteTemplate", "Delete board template", "{name (one of your own templates)} → {name}", false, delete_cmd),
+        spec!(
+            "board.deleteTemplate",
+            "Delete board template",
+            "{name (one of your own templates, or the #n id board.templates lists one without a name under)} → {name}",
+            false,
+            delete_cmd
+        ),
     ]
 }
 
@@ -77,13 +87,67 @@ pub(crate) fn read<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Resul
 
 /// The names of your own templates, in the order they were saved (entries without one left out).
 pub fn names(s: &Session) -> impl Iterator<Item = &str> {
-    s.prefs.board_templates.iter().filter_map(|t| t.get("name").and_then(Value::as_str))
+    s.prefs.board_templates.iter().filter_map(entry_name)
+}
+
+/// A saved entry's name, when it has one.
+fn entry_name(v: &Value) -> Option<&str> {
+    v.get("name").and_then(Value::as_str)
+}
+
+/// Whether two template names are the same, in any case (in every script, not only English).
+pub fn same_name(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
+}
+
+/// Whether you have a template called `name` (any case).
+pub fn has(s: &Session, name: &str) -> bool {
+    position(s, name).is_some()
 }
 
 /// Where your template called `name` (any case) is kept.
 fn position(s: &Session, name: &str) -> Option<usize> {
-    let name = name.trim();
-    s.prefs.board_templates.iter().position(|t| t.get("name").and_then(Value::as_str).is_some_and(|n| n.eq_ignore_ascii_case(name)))
+    s.prefs.board_templates.iter().position(|t| entry_name(t).is_some_and(|n| same_name(n, name)))
+}
+
+/// The id `board.templates` lists a saved entry without a name under: `#` and its place in the
+/// list, counted from 1. Names of that form are refused, so it names nothing else.
+fn nameless_id(i: usize) -> String {
+    format!("#{}", i + 1)
+}
+
+/// The place `#n` names, when it is one ([`nameless_id`]).
+fn nameless_at(id: &str) -> Option<usize> {
+    id.trim().strip_prefix('#').filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))?.parse::<usize>().ok()?.checked_sub(1)
+}
+
+/// The templates to keep when this run's list `mine` is saved over `theirs`, the list kept now
+/// (another app window may have changed it since this run read it): theirs, except that each one
+/// this run saved, replaced or deleted (`changes`, [`crate::Prefs::template_changes`]) is as this
+/// run has it, or gone; then the ones this run saved that theirs doesn't hold.
+pub fn merged(theirs: &[Value], mine: &[Value], changes: &[Value]) -> Vec<Value> {
+    let changed = |v: &Value| {
+        changes.iter().any(|c| match (c.as_str(), entry_name(v)) {
+            (Some(c), Some(n)) => same_name(c, n),
+            (None, None) => c == v,
+            _ => false,
+        })
+    };
+    let mut taken = vec![false; mine.len()];
+    let mut out = Vec::new();
+    for t in theirs {
+        if !changed(t) {
+            out.push(t.clone());
+            continue;
+        }
+        let ours = entry_name(t).and_then(|n| mine.iter().position(|m| entry_name(m).is_some_and(|m| same_name(m, n))));
+        if let Some(i) = ours.filter(|i| !taken[*i]) {
+            taken[i] = true;
+            out.push(mine[i].clone());
+        }
+    }
+    out.extend(mine.iter().zip(taken).filter(|(m, taken)| !*taken && changed(m)).map(|(m, _)| m.clone()));
+    out
 }
 
 /// A saved template with its images decoded, or why it can't be read.
@@ -118,7 +182,7 @@ pub(crate) fn list(s: &Session) -> Vec<Value> {
         .iter()
         .enumerate()
         .map(|(i, v)| {
-            let name = v.get("name").and_then(Value::as_str).map_or_else(|| format!("#{}", i + 1), str::to_string);
+            let name = entry_name(v).map_or_else(|| nameless_id(i), str::to_string);
             match parse(v) {
                 Ok((t, _)) => {
                     let [x0, y0, x1, y1] = t.bounds;
@@ -130,10 +194,10 @@ pub(crate) fn list(s: &Session) -> Vec<Value> {
         .collect()
 }
 
-/// Whether this session's preferences are saved: the app saves them, a headless session (CLI,
-/// headless MCP) has no interface and doesn't.
+/// Whether this session's preferences are kept from one run to the next ([`Session::prefs_kept`]):
+/// the desktop app keeps them; the browser, the CLI and the headless MCP server don't.
 fn kept(s: &Session) -> &'static str {
-    if s.ui_dark.is_some() { "preferences" } else { "session" }
+    if s.prefs_kept { "preferences" } else { "session" }
 }
 
 /// A preview of your template `name`: a board with it at the page's origin and nothing else.
@@ -265,6 +329,9 @@ fn valid_name(cmd: &str, p: &Value) -> Result<String> {
     if crate::board_templates::find(&name).is_some() {
         return Err(bad(cmd, format!("“{name}” is a built-in template's name: choose another")));
     }
+    if nameless_at(&name).is_some() {
+        return Err(bad(cmd, format!("“{name}” is how a template without a name is listed: choose another")));
+    }
     Ok(name)
 }
 
@@ -316,10 +383,22 @@ fn save_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     if size > MAX_BYTES {
         return Err(too_big(size));
     }
+    let others = s
+        .prefs
+        .board_templates
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| Some(*i) != held)
+        .map(|(_, t)| serde_json::to_vec(t).map_or(usize::MAX, |b| b.len()))
+        .fold(0, usize::saturating_add);
+    if others.saturating_add(size) > MAX_TOTAL_BYTES {
+        return Err(bad(SAVE, format!("your templates take at most {} MB together: delete some to save this one", MAX_TOTAL_BYTES >> 20)));
+    }
     match held {
         Some(i) => s.prefs.board_templates[i] = v,
         None => s.prefs.board_templates.push(v),
     }
+    s.prefs.template_changes.push(json!(name));
     s.prefs_unsaved = true;
     let mut out = json!({"name": name, "layers": count, "kept": kept(s)});
     if !warnings.is_empty() {
@@ -348,8 +427,12 @@ fn too_big(size: usize) -> EngineError {
 
 fn delete_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let name = string(p, "name").unwrap_or_default();
-    let i = position(s, &name).ok_or_else(|| bad(DELETE, format!("you have no template called “{}”", name.trim())))?;
+    // A template without a name goes by the id `board.templates` lists it under.
+    let nameless = || nameless_at(&name).filter(|i| s.prefs.board_templates.get(*i).is_some_and(|t| entry_name(t).is_none()));
+    let i = position(s, &name).or_else(nameless).ok_or_else(|| bad(DELETE, format!("you have no template called “{}”", name.trim())))?;
     let gone = s.prefs.board_templates.remove(i);
+    let id = entry_name(&gone).map_or_else(|| nameless_id(i), str::to_string);
+    s.prefs.template_changes.push(if entry_name(&gone).is_some() { json!(id) } else { gone });
     s.prefs_unsaved = true;
-    Ok(json!({"name": gone.get("name").cloned().unwrap_or(Value::Null)}))
+    Ok(json!({"name": id}))
 }

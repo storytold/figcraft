@@ -367,6 +367,55 @@ fn a_group_drag_ends_when_no_group_is_left() {
 }
 
 #[test]
+fn a_group_drag_ends_when_its_group_is_gone() {
+    let mut u = window(&[]);
+    let (space, color) = (side(&mut u, "space"), side(&mut u, "color"));
+    u.drag_to(space, color);
+    // With the button still down, `space` goes, and later a new variable is made under its name.
+    let ids: Vec<String> =
+        u.app.session.doc().unwrap().variables.variables.iter().filter(|v| v.name.starts_with("space/")).map(|v| v.id.clone()).collect();
+    for id in ids {
+        u.app.run("variable.delete", json!({"variable": id}));
+    }
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    u.app.run("variable.create", json!({"collection": "Theme", "name": "space/new", "type": "number", "value": 1}));
+    u.frame(vec![]);
+    u.button(color, false);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert!(names(&u).iter().any(|n| n == "space/new"), "the new variable stays where it was made: {:?}", names(&u));
+}
+
+#[test]
+fn escape_cancels_a_variable_drag_on_the_home_screen_too() {
+    let mut u = window(&[]);
+    // The window stays open over the Home screen, with Preferences under it.
+    let st = u.app.ui.variables.take();
+    u.app.ui.preferences = true;
+    u.app.ui.home = true;
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    u.app.ui.variables = st;
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    let before = names(&u);
+    let (red, blue) = (row(&mut u, "red"), row(&mut u, "blue"));
+    u.drag_to(red, blue + LOWER);
+    u.frame(vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+    u.button(blue + LOWER, false);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert_eq!(names(&u), before);
+    assert!(u.app.ui.preferences, "the drag takes the Escape");
+}
+
+#[test]
 fn a_drop_on_a_sidebar_group_a_window_opened_over_during_the_drag_does_nothing() {
     // On a narrow screen, where Preferences reaches over the sidebar's right end.
     let mut u = window_on(vec2(800.0, 900.0), &[]);

@@ -76,6 +76,36 @@ fn open_at_first_own_card(u: &mut Ui) -> egui::Pos2 {
 }
 
 #[test]
+fn the_actions_palette_offers_save_as_template() {
+    let rows = crate::menus::command_sections("save as template");
+    assert!(rows.iter().flat_map(|(_, r)| r).any(|r| r.key == "command:board.saveTemplate"), "the palette offers it");
+    let mut u = board();
+    crate::menus::invoke(&mut u.app, "board.saveTemplate");
+    assert!(matches!(u.app.ui.menu_input, Some(crate::dialogs::MenuInput::SaveTemplate { .. })), "it asks for the name");
+}
+
+#[test]
+fn the_save_button_reads_against_the_picker_in_the_light_theme() {
+    let mut u = board();
+    u.app.session.prefs.theme = "light".into();
+    u.app.session.execute("board.sticky", &json!({"x": 0, "y": 0, "text": "One"})).unwrap();
+    u.app.session.execute("select.all", &json!({})).unwrap();
+    let at = templates_button(&u);
+    click(&mut u, at);
+    let t = crate::theme::Tokens::get(&u.ctx);
+    assert_eq!(t.text, crate::theme::Tokens::light().text, "the light theme");
+    let label = "Save selection as template…";
+    let colour = flat(&u.frame_output(vec![]).shapes)
+        .iter()
+        .find_map(|s| match s {
+            egui::Shape::Text(text) if text.galley.text() == label => text.galley.job.sections.first().map(|s| s.format.color),
+            _ => None,
+        })
+        .expect("the Save button's label");
+    assert_eq!(colour, t.menu_text, "the picker's own text colour, never the panels' (as dark as the picker in the light theme)");
+}
+
+#[test]
 fn many_templates_stay_on_screen_and_scroll_to_the_last() {
     let mut u = board();
     u.app.session.execute("board.sticky", &json!({"x": 0, "y": 0, "text": "One"})).unwrap();

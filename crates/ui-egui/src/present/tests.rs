@@ -233,6 +233,113 @@ fn smart_interpolate_tweens_matched_and_fades_the_rest() {
 }
 
 #[test]
+fn smart_animate_renders_heavy_frames_at_a_resolution_that_keeps_up() {
+    use draw::{ANIM_DETAIL_MIN, ANIM_FRAME_MS, next_anim_detail};
+    // A slow frame lowers the next one's resolution, a quick one raises it back to full; it
+    // never goes past full nor below the floor, and junk timings leave it be.
+    assert!(next_anim_detail(1.0, 4.0 * ANIM_FRAME_MS) < 1.0);
+    assert_eq!(next_anim_detail(0.5, ANIM_FRAME_MS / 100.0), 1.0);
+    assert_eq!(next_anim_detail(1.0, 1e9), ANIM_DETAIL_MIN);
+    for ms in [f64::NAN, f64::INFINITY, 0.0, -5.0] {
+        assert_eq!(next_anim_detail(0.7, ms), 0.7, "{ms}");
+    }
+    assert_eq!(next_anim_detail(f64::NAN, ANIM_FRAME_MS), 1.0);
+}
+
+/// What a bouncy Smart Animate showed, read from the images the presenter uploaded: for each of its
+/// frames, how far the red box had travelled (0 where it starts, 1 where it lands) and the image's
+/// size; then the same for the screen it landed on.
+struct Played {
+    frames: Vec<(f64, [usize; 2])>,
+    landed: (f64, [usize; 2]),
+}
+
+/// A red box moves 140 points down (and 50 across) between two 200 × 400 screens with a bouncy
+/// Smart Animate, played frame by frame in the full-window presenter. Each frame starts once the
+/// last is done, after the time `cost` gives for rendering it at a resolution (a fraction of the
+/// device's).
+fn play_heavy_bouncy(cost: fn(f64) -> f64) -> Played {
+    let mut s = figcraft_engine::Session::new();
+    let frame = |s: &mut figcraft_engine::Session, x: f64, name: &str| {
+        id(&s.execute("frame.create", &json!({"x": x, "y": 0, "width": 200, "height": 400, "name": name})).unwrap())
+    };
+    let (a, b) = (frame(&mut s, 0.0, "A"), frame(&mut s, 300.0, "B"));
+    for (parent, x, y) in [(a, 10.0, 10.0), (b, 60.0, 150.0)] {
+        let props = json!({"name": "Box", "fills": [{"type": "solid", "color": "#FF0000"}]});
+        s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": 60, "height": 60, "parent": parent, "props": props})).unwrap();
+    }
+    let mut ui = Ui::new(s);
+    ui.run("proto.present", json!({"start": a}));
+    ui.frames(2, Vec::new);
+    let p = ui.app.ui.present.as_mut().unwrap();
+    p.anim_cost = Some(cost);
+    p.uploaded.clear();
+    // Started as a click does: the frame drawn next is the transition's first.
+    p.go(b, Transition::SmartAnimate, Easing::Bouncy.seconds(300), Easing::Bouncy, ui.time + 1.0 / 60.0, true, false);
+    let mut last = 0.0;
+    for _ in 0..600 {
+        ui.time += last / 1000.0;
+        ui.frame(vec![]);
+        let p = ui.app.ui.present.as_ref().unwrap();
+        if p.anim.is_none() {
+            break;
+        }
+        last = p.render_ms;
+    }
+    let p = ui.app.ui.present.as_ref().unwrap();
+    assert!(p.anim.is_none(), "it lands");
+    // The box's centre row in an image of the 400-point-high screen, as travel.
+    let travel = |img: &egui::ColorImage| {
+        let [w, h] = img.size;
+        let rows: Vec<usize> =
+            (0..w * h).filter(|i| matches!(img.pixels[*i].to_array(), [r, g, b, _] if r > 200 && g < 60 && b < 60)).map(|i| i / w).collect();
+        assert!(!rows.is_empty(), "the box shows");
+        let cy = rows.iter().sum::<usize>() as f64 / rows.len() as f64 + 0.5;
+        (cy / h as f64 * 400.0 - 40.0) / 140.0
+    };
+    let smart = p.uploaded.iter().rposition(|(id, _)| id.is_none()).expect("it played");
+    assert!(p.uploaded[..smart].iter().all(|(id, _)| id.is_none()), "the screen it lands on isn't rendered while it plays");
+    let (_, landed) = p.uploaded[smart + 1..].iter().find(|(id, _)| *id == Some(b)).expect("the screen it lands on is drawn");
+    Played { frames: p.uploaded[..=smart].iter().map(|(_, img)| (travel(img), img.size)).collect(), landed: (travel(landed), landed.size) }
+}
+
+/// A heavy pair of screens (8 frame budgets to render at the full resolution): the spring's quick
+/// travel up to its first overshoot shows in steps instead of a jump, then overshoots and lands
+/// where the box ends; its later frames are rendered smaller, the screen it lands on sharp.
+#[test]
+fn a_heavy_bouncy_smart_animate_shows_its_travel_and_lands_sharp() {
+    use draw::ANIM_FRAME_MS;
+    let played = play_heavy_bouncy(|detail| 8.0 * ANIM_FRAME_MS * detail * detail);
+    let travel: Vec<f64> = played.frames.iter().map(|f| f.0).collect();
+    assert!(travel[0].abs() < 0.03, "the first frame is where it starts, its render time isn't cut from the motion: {travel:?}");
+    let top = travel.iter().copied().fold(f64::MIN, f64::max);
+    assert!(top > 1.1, "it overshoots: {travel:?}");
+    let rising: Vec<f64> = travel.iter().copied().take_while(|t| *t < top).collect();
+    assert!(rising.iter().filter(|t| **t > 0.03).count() >= 3, "the travel shows in steps: {travel:?}");
+    assert!(rising.windows(2).all(|w| w[1] > w[0] && w[1] - w[0] < 0.5), "it moves on each frame and no frame skips most of the way: {travel:?}");
+    assert!((played.landed.0 - 1.0).abs() < 0.03, "it lands where the box ends: {:?}", played.landed);
+    let [full, _] = played.landed.1;
+    assert!(played.frames[0].1[0].abs_diff(full) <= 1, "the first frame is at the full resolution: {:?}", played.frames);
+    assert!((played.frames.last().unwrap().1[0] as f64) < full as f64 * 0.75, "later frames are smaller: {:?}", played.frames);
+}
+
+/// When much of a frame's time goes on work the resolution doesn't change (matching and tweening
+/// the layers, say: here two frame budgets of a frame's eight), the resolution drops to its floor
+/// and the frames, still over budget, come less often; the motion still shows in between and lands.
+#[test]
+fn a_bouncy_smart_animate_with_fixed_overhead_bottoms_out_and_still_shows_its_travel() {
+    use draw::{ANIM_DETAIL_MIN, ANIM_FRAME_MS};
+    let played = play_heavy_bouncy(|detail| 2.0 * ANIM_FRAME_MS + 6.0 * ANIM_FRAME_MS * detail * detail);
+    let travel: Vec<f64> = played.frames.iter().map(|f| f.0).collect();
+    let full = played.landed.1[0] as f64;
+    assert!((played.frames.last().unwrap().1[0] as f64) < full * (ANIM_DETAIL_MIN + 0.05), "at the floor: {:?}", played.frames);
+    let top = travel.iter().copied().fold(f64::MIN, f64::max);
+    let rising: Vec<f64> = travel.iter().copied().take_while(|t| *t < top).collect();
+    assert!(rising.iter().filter(|t| **t > 0.03).count() >= 2, "the travel still shows in between: {travel:?}");
+    assert!((played.landed.0 - 1.0).abs() < 0.03, "it lands where the box ends: {:?}", played.landed);
+}
+
+#[test]
 fn scroll_offsets_fixed_and_sticky() {
     let (mut d, a, _) = doc_with_two_frames();
     d.get_mut(a).unwrap().overflow = Overflow::Vertical;
@@ -730,8 +837,8 @@ fn the_detail_replaces_the_whole_frame_texture_instead_of_drawing_over_it() {
     // The pixel's alpha is the rectangle's 0.5 in the whole-frame render and in the detail render.
     let doc = ui.app.session.doc().unwrap();
     let alpha = |pix: &figcraft_render::Pixmap| pix.data()[3];
-    let whole = figcraft_render::render_node_at(doc, frame, 0.5, 0.0).unwrap();
-    let detail = figcraft_render::render_area_at(doc, &[frame], figcraft_geom::Rect::new(0.0, 0.0, 100.0, 100.0), 2.0, 0.0).unwrap();
+    let whole = figcraft_render::render_node(doc, frame, 0.5).unwrap();
+    let detail = figcraft_render::render_area(doc, &[frame], figcraft_geom::Rect::new(0.0, 0.0, 100.0, 100.0), 2.0).unwrap();
     assert!((i32::from(alpha(&whole)) - 128).abs() <= 1 && (i32::from(alpha(&detail)) - 128).abs() <= 1);
 
     // On screen, no whole-frame texture is drawn under the detail: one texture covers its centre.
@@ -863,11 +970,11 @@ fn pane_bar_buttons_paint_16pt() {
     use crate::icons::Icon;
     let (d, a, ..) = device_doc();
     let mut p = player_on(d, a);
-    let pane = Chrome { pane: true, bar_h: 32.0, pad: 12.0, round: 8, keys: false, view_only: false, pop: None };
+    let pane = Chrome { pane: true, bar_h: 32.0, pad: 12.0, round: 8, keys: false, view_only: false, pop: None, covered_right: 0.0, follow: false };
     let painted = painted_rects(None, |ui| {
         player(&mut p, ui, Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 500.0)), 0.0, pane);
     });
-    for icon in [Icon::Close, Icon::Play, Icon::Reset] {
+    for icon in [Icon::Close, Icon::Play, Icon::Reset, Icon::Frame] {
         assert!(paints_icon_at_button_size(&painted, icon), "{icon:?} is not 16 pt");
     }
 }
@@ -955,4 +1062,529 @@ fn a_frames_texture_is_kept_across_an_unrelated_edit_and_replaced_by_a_related_o
     assert_ne!(p.rev, rev, "the edit is a new revision");
     let replaced = p.texture(&ctx, s.doc().unwrap(), a, 1.0, 0.0).expect("a frame is drawn").tex.id();
     assert_ne!(replaced, first, "the frame's own edit replaces the texture");
+}
+
+/// Frame `A` (100 × 100 at the page's origin) filled by a rectangle whose shader runs `source`,
+/// red to blue.
+fn shaded(source: &str) -> (Document, NodeId) {
+    use figcraft_doc::{Effect, EffectKind, Shader, ShaderPattern};
+    let mut d = Document::new("shaders");
+    let page = d.first_page().unwrap();
+    let a = d.create(page, NodeKind::Frame, "A", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let r = d.create(a, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let n = d.get_mut(r).unwrap();
+    n.fills = vec![Paint::solid(Color::from_hex("808080").unwrap())];
+    let shader = Shader {
+        pattern: ShaderPattern::Code,
+        source: source.into(),
+        color: Color::from_hex("FF0000").unwrap(),
+        secondary: Color::from_hex("0000FF").unwrap(),
+        ..Shader::default()
+    };
+    n.effects = vec![Effect { kind: EffectKind::Shader(shader), visible: true }];
+    (d, a)
+}
+
+#[test]
+fn a_shader_reading_time_moves_on_in_the_presenter_and_a_still_one_keeps_its_texture() {
+    let ctx = egui::Context::default();
+    for (source, moves) in [("fract(x + time)", true), ("fract(x)", false)] {
+        let (d, a) = shaded(source);
+        let mut p = player_on(d.clone(), a);
+        let first = p.texture(&ctx, &d, a, 1.0, 0.0).expect("a frame is drawn").tex.id();
+        let later = p.texture(&ctx, &d, a, 1.0, 0.25).expect("a frame is drawn").tex.id();
+        assert_eq!(later != first, moves, "{source}");
+        if moves {
+            let n = p.uploaded.len();
+            assert!(p.uploaded[n - 1].1.pixels != p.uploaded[n - 2].1.pixels, "a quarter of a second on, the pattern has moved");
+        }
+    }
+}
+
+#[test]
+fn a_shader_reading_the_pointer_follows_it_in_the_presenter() {
+    // Blue within a quarter period (8 units) of the pointer.
+    let (d, a) = shaded("1 - step(0.25, length(x - pointer.x, y - pointer.y))");
+    let mut p = player_on(d.clone(), a);
+    let ctx = egui::Context::default();
+    let blue_at = |p: &Presenter, x: usize, y: usize| {
+        let img = &p.uploaded.last().expect("an image").1;
+        img.pixels[y * img.size[0] + x].b() > 200
+    };
+    p.pointers = vec![(a, Point::new(20.0, 80.0))];
+    let first = p.texture(&ctx, &d, a, 1.0, 0.0).expect("a frame is drawn").tex.id();
+    assert!(blue_at(&p, 20, 80) && !blue_at(&p, 80, 20));
+    assert_eq!(p.texture(&ctx, &d, a, 1.0, 0.0).unwrap().tex.id(), first, "a still pointer keeps the picture");
+    p.pointers = vec![(a, Point::new(80.0, 20.0))];
+    p.texture(&ctx, &d, a, 1.0, 0.0).expect("a frame is drawn");
+    assert!(blue_at(&p, 80, 20) && !blue_at(&p, 20, 80), "the shader follows the pointer");
+}
+
+/// Screens `A` and `B` (200 × 200), each filled by a rectangle named `Bg` whose shader reads
+/// `time`, alike in everything else: a Smart Animate between them changes nothing but the shader.
+fn shaded_pair() -> (figcraft_engine::Session, NodeId, NodeId) {
+    let mut s = figcraft_engine::Session::new();
+    let mut screen = |x: f64, name: &str| {
+        let f = id(&s.execute("frame.create", &json!({"x": x, "y": 0, "width": 200, "height": 200, "name": name})).unwrap());
+        let props = json!({"name": "Bg", "fills": [{"type": "solid", "color": "#808080"}]});
+        let r = id(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 200, "height": 200, "parent": f, "props": props})).unwrap());
+        let shader = json!({"type": "shader", "pattern": "code", "source": "fract(x + time)", "color": "#FF0000", "secondary": "#0000FF"});
+        s.execute("effect.add", &json!({"ids": [r], "effect": shader})).unwrap();
+        f
+    };
+    let (a, b) = (screen(0.0, "A"), screen(300.0, "B"));
+    (s, a, b)
+}
+
+#[test]
+fn a_shader_reading_time_plays_on_through_a_smart_animate() {
+    let (s, a, b) = shaded_pair();
+    let mut ui = Ui::new(s);
+    ui.run("proto.present", json!({"start": a}));
+    ui.frames(2, Vec::new);
+    let p = ui.app.ui.present.as_mut().unwrap();
+    p.anim_cost = Some(|_| 1.0);
+    p.uploaded.clear();
+    p.go(b, Transition::SmartAnimate, 1.0, Easing::Linear, ui.time + 1.0 / 60.0, true, false);
+    for _ in 0..4 {
+        ui.time += 0.1;
+        ui.frame(vec![]);
+    }
+    let p = ui.app.ui.present.as_ref().unwrap();
+    assert!(p.anim.is_some(), "still playing");
+    let frames: Vec<&egui::ColorImage> = p.uploaded.iter().filter(|(id, _)| id.is_none()).map(|(_, img)| img).collect();
+    assert!(frames.len() >= 3, "{} frames", frames.len());
+    assert!(frames.windows(2).all(|w| w[0].pixels != w[1].pixels), "each frame of the transition shows the shader moved on");
+}
+
+#[test]
+fn a_detail_rendering_slower_than_the_display_is_waited_for_while_a_shader_plays() {
+    let (s, a, _) = shaded_pair();
+    let mut doc = s.doc().unwrap().clone();
+    // Tall enough to need a detail at twice the frame's size.
+    doc.get_mut(a).unwrap().height = 9701.0;
+    let ctx = egui::Context::default();
+    let mut p = player_on(doc.clone(), a);
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let go = std::sync::Mutex::new(go_rx);
+    p.detail_worker = Some(super::detail::DetailWorker::with_render(&ctx, move |_| {
+        let _ = go.lock().map(|rx| rx.recv());
+        Some(egui::ColorImage::filled([1, 1], egui::Color32::WHITE))
+    }));
+    let (whole, view) = (figcraft_geom::Rect::new(0.0, 0.0, 200.0, 9701.0), figcraft_geom::Rect::new(0.0, 0.0, 200.0, 860.0));
+    let ask = |p: &mut Presenter, now: f64| {
+        p.detail_texture(&ctx, &doc, a, 2.0, whole, view, false, now);
+        p.detail_asked.map(|asked| asked.seq)
+    };
+    let first = ask(&mut p, 0.0).expect("a detail is asked for");
+    // The shader moves on every display frame while that render is still going.
+    for k in 1..5 {
+        assert_eq!(ask(&mut p, f64::from(k) / 60.0), Some(first), "the render in flight is waited for, not replaced");
+    }
+    go_tx.send(()).unwrap();
+    p.settle_detail(&ctx);
+    assert!(p.detail.is_some(), "it is shown");
+    let next = ask(&mut p, 0.1).expect("a detail is asked for");
+    assert!(next > first, "then the next one is asked for the time now");
+    go_tx.send(()).unwrap();
+}
+
+fn shown_beside_pane(u: &Ui, frame: NodeId) -> bool {
+    let ds = u.app.session.ds().unwrap();
+    let r = ds.doc.world_bounds(frame).unwrap();
+    let at = |x: f64, y: f64| {
+        let (sx, sy) = ds.view.page_to_screen(x, y);
+        u.app.canvas.rect.min + vec2(sx as f32, sy as f32)
+    };
+    let on_screen = Rect::from_min_max(at(r.x0, r.y0), at(r.x1, r.y1));
+    u.app.canvas.rect.contains_rect(on_screen) && !super::chrome::overlaps(on_screen, u.pane())
+}
+
+fn click_pane(u: &mut Ui) {
+    let at = u.pane().center();
+    u.button(at, true);
+    u.button(at, false);
+    u.frames(3, Vec::new);
+}
+
+/// With Follow on, a hotspot in the preview pane that leads to an off-screen frame selects that
+/// frame in the editor and brings it into view beside the pane, keeping the way back; with it off
+/// the canvas stays. Turning it on from the keyboard shows the screen reached already.
+#[test]
+fn preview_pane_follow_selects_and_shows_the_screen_reached() {
+    use egui::accesskit::{Action, ActionRequest, Role, TreeId};
+    let (mut u, a, b, card) = crate::present_tests::setup();
+    u.run("node.set", json!({"id": b, "props": {"x": 9000, "y": 7000}}));
+    u.run("proto.interaction.add", json!({"id": a, "trigger": {"type": "onClick"}, "action": {"type": "navigate", "dest": b}}));
+    u.run("proto.preview", json!({}));
+    u.frames(3, Vec::new);
+    // Off (the default): the prototype moves on, the editor stays where it was.
+    let view = u.app.session.ds().unwrap().view.clone();
+    click_pane(&mut u);
+    assert_eq!(u.preview()["current"], json!(b));
+    assert_eq!(u.app.session.selection(), vec![card]);
+    assert_eq!(u.app.session.ds().unwrap().view, view);
+    assert!(!shown_beside_pane(&u, b), "B starts off-screen");
+    // Turned on from the keyboard (the button keeps the focus): B, reached already, is shown.
+    u.ctx.enable_accesskit();
+    let tree = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update");
+    let (follow, _) =
+        tree.nodes.iter().find(|(_, n)| n.role() == Role::Button && n.label() == Some("Follow on the canvas")).expect("the Follow button");
+    let focus = ActionRequest { action: Action::Focus, target_tree: TreeId::ROOT, target_node: *follow, data: None };
+    u.frame(vec![egui::Event::AccessKitActionRequest(focus)]);
+    let enter = |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+    u.frame(vec![enter(true), enter(false)]);
+    u.frames(2, Vec::new);
+    assert!(u.app.ui.preview.as_ref().unwrap().follow);
+    assert_eq!(u.app.session.selection(), vec![b]);
+    assert!(shown_beside_pane(&u, b));
+    assert_eq!(u.preview()["history"], json!([a]), "playback keeps the way back");
+    // On: the same connection played again selects B and shows it beside the pane, not behind it.
+    let now = u.time;
+    u.app.ui.preview.as_mut().unwrap().player.restart(a, now);
+    u.frames(2, Vec::new);
+    assert_eq!(u.app.session.selection(), vec![a], "the restarted screen is followed too");
+    click_pane(&mut u);
+    assert_eq!(u.preview()["current"], json!(b), "not restarted by the editor's new selection");
+    assert_eq!(u.preview()["history"], json!([a]));
+    assert_eq!(u.app.session.selection(), vec![b]);
+    assert!(shown_beside_pane(&u, b));
+}
+
+/// Where page rectangle `b` lands on screen when followed beside `pane` on `canvas`, with `top` and
+/// `bottom` kept clear.
+fn followed_on_screen(canvas: Rect, pane: Rect, top: f32, bottom: f32, b: figcraft_geom::Rect) -> Option<Rect> {
+    use super::chrome::{beside_pane, fit_in};
+    let free = beside_pane(canvas, pane, top, bottom, b)?;
+    let mut view = figcraft_engine::ViewState { vw: f64::from(canvas.width()), vh: f64::from(canvas.height()), ..Default::default() };
+    (view.zoom, view.cx, view.cy) = fit_in(&view, b, free);
+    let at = |x: f64, y: f64| {
+        let (sx, sy) = view.page_to_screen(x, y);
+        canvas.min + vec2(sx as f32, sy as f32)
+    };
+    Some(Rect::from_min_max(at(b.x0, b.y0), at(b.x1, b.y1)))
+}
+
+/// The screen followed goes in the strip beside the floating pane that shows it largest, clear of
+/// the pane, Focus view's bar and the bottom toolbar, also where that strip is narrow.
+#[test]
+fn the_screen_followed_is_fitted_beside_the_pane() {
+    use super::chrome::{beside_pane, overlaps};
+    let phone = figcraft_geom::Rect::new(9000.0, 7000.0, 9393.0, 7852.0);
+    // A wide canvas: the free side left of the pane, whose edge it shares.
+    let canvas = Rect::from_min_size(pos2(240.0, 40.0), vec2(960.0, 800.0));
+    let pane = Rect::from_min_size(pos2(860.0, 56.0), vec2(320.0, 600.0));
+    let shown = followed_on_screen(canvas, pane, 56.0, 60.0, phone).unwrap();
+    assert!(canvas.contains_rect(shown) && !overlaps(shown, pane), "{shown:?}");
+    assert!(shown.min.y >= canvas.min.y + 56.0 && shown.max.y <= canvas.max.y - 60.0, "clear of the bars: {shown:?}");
+    assert!(shown.max.x <= pane.min.x, "left of the pane: {shown:?}");
+    // A compact canvas with the pane in the middle over its whole height: 90 points each side still
+    // show a narrow screen, uncovered.
+    let compact = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 700.0));
+    let middle = Rect::from_center_size(compact.center(), vec2(320.0, 720.0));
+    let narrow = figcraft_geom::Rect::new(9000.0, 7000.0, 9060.0, 7400.0);
+    let shown = followed_on_screen(compact, middle, 0.0, 0.0, narrow).unwrap();
+    assert!(compact.contains_rect(shown) && !overlaps(shown, middle), "{shown:?}");
+    // A very wide screen beside a pane at the top: the low strip under the pane holds it at the
+    // smallest zoom, the wider-looking strip left of it doesn't.
+    let short = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 640.0));
+    let top = Rect::from_min_size(pos2(176.0, 0.0), vec2(320.0, 600.0));
+    let banner = figcraft_geom::Rect::new(0.0, 0.0, 9000.0, 1950.0);
+    let shown = followed_on_screen(short, top, 0.0, 0.0, banner).unwrap();
+    assert!(short.contains_rect(shown) && !overlaps(shown, top), "{shown:?}");
+    // A pane off the canvas leaves the whole of it; one covering it leaves no strip.
+    assert!(beside_pane(canvas, pane.translate(vec2(2000.0, 0.0)), 0.0, 0.0, phone).is_none());
+    assert!(beside_pane(canvas, canvas.expand(10.0), 0.0, 0.0, phone).is_none());
+}
+
+/// Following a screen while Dev Mode's Focus view shows another frame of the page moves the focus
+/// to the screen reached, so the canvas draws it.
+#[test]
+fn preview_pane_follow_moves_the_focus_view_to_the_screen_reached() {
+    let (mut u, a, b, _) = crate::present_tests::setup();
+    u.run("proto.interaction.add", json!({"id": a, "trigger": {"type": "onClick"}, "action": {"type": "navigate", "dest": b}}));
+    u.run("dev.focus", json!({"id": a}));
+    u.run("proto.preview", json!({"start": a, "follow": true}));
+    u.frames(2, Vec::new);
+    let at = u.pane().center();
+    u.button(at, true);
+    u.button(at, false);
+    u.frames(2, Vec::new);
+    assert_eq!(u.preview()["current"], json!(b));
+    let ds = u.app.session.ds().unwrap();
+    assert_eq!((ds.focused(), ds.selection.clone()), (Some(b), vec![b]));
+}
+
+#[test]
+fn preview_pane_follow_makes_room_when_the_pane_covers_the_canvas() {
+    let (mut u, a, b, _) = crate::present_tests::setup();
+    u.size = vec2(820.0, 540.0);
+    u.run("node.set", json!({"id": b, "props": {"x": 9000, "y": 7000, "width": 1920}}));
+    u.run("proto.interaction.add", json!({"id": a, "trigger": {"type": "onClick"}, "action": {"type": "navigate", "dest": b}}));
+    u.run("proto.preview", json!({"start": a, "follow": true}));
+    u.frames(3, Vec::new);
+
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, u.size);
+    let canvas = u.app.canvas.rect;
+    for left in [screen.left(), canvas.left() + 4.0] {
+        let cover = Rect::from_min_max(pos2(left, screen.top()), screen.max);
+        u.time += 1.0 / 60.0;
+        let _ = u.ctx.run_ui(egui::RawInput { time: Some(u.time), screen_rect: Some(screen), ..Default::default() }, |ui| {
+            egui::Window::new("Preview").id(pane_id()).title_bar(false).fixed_rect(cover).show(ui.ctx(), |ui| {
+                ui.allocate_space(ui.available_size());
+            });
+        });
+        u.frames(3, Vec::new);
+        assert_eq!(u.pane().intersect(canvas), cover.intersect(canvas));
+        click_pane(&mut u);
+        assert_eq!(u.app.session.selection(), vec![b]);
+        assert!(shown_beside_pane(&u, b));
+        assert_eq!(u.preview()["history"], json!([a]));
+        u.app.ui.preview.as_mut().unwrap().player.back(u.time);
+        u.frames(2, Vec::new);
+        assert_eq!(u.app.session.selection(), vec![a]);
+    }
+}
+
+#[test]
+fn preview_pane_follow_reveals_the_saved_screen_while_live_focus_is_suspended() {
+    let (mut u, a, b, _) = crate::present_tests::setup();
+    u.run("node.set", json!({"ids": [a, b], "props": {"devStatus": "readyForDev"}}));
+    u.run("proto.interaction.add", json!({"id": a, "trigger": {"type": "onClick"}, "action": {"type": "navigate", "dest": b}}));
+    u.run("file.saveVersion", json!({"name": "Both screens"}));
+    u.run("dev.focus", json!({"id": a}));
+    u.run("version.preview", json!({"index": 0}));
+    u.run("proto.preview", json!({"start": a, "follow": true}));
+    u.frames(3, Vec::new);
+    click_pane(&mut u);
+    assert_eq!(u.app.session.selection(), vec![b]);
+    assert!(shown_beside_pane(&u, b));
+    u.run("version.exitPreview", json!({}));
+    assert_eq!(u.app.session.ds().unwrap().focused(), Some(a));
+}
+
+/// Automation turns following on and off in the open pane (`ui.set {previewFollow}`) and reads it
+/// (`ui.inspect` → `preview.follow`); turned on, the screen on now is shown in the editor.
+#[test]
+fn preview_pane_follow_is_set_and_read_through_automation() {
+    let (mut u, a, b, _) = crate::present_tests::setup();
+    u.run("proto.interaction.add", json!({"id": a, "trigger": {"type": "onClick"}, "action": {"type": "navigate", "dest": b}}));
+    u.run("proto.preview", json!({"follow": true}));
+    assert_eq!(u.preview()["follow"], json!(true));
+    assert_eq!(u.app.session.selection(), vec![a], "opened following: the screen on now is shown");
+    let ctx = u.ctx.clone();
+    crate::control::handle(&mut u.app, &ctx, "ui.set", &json!({"previewFollow": false})).unwrap();
+    u.frames(2, Vec::new);
+    assert_eq!(u.preview()["follow"], json!(false));
+    let at = u.pane().center();
+    u.button(at, true);
+    u.button(at, false);
+    u.frames(2, Vec::new);
+    assert_eq!(u.preview()["current"], json!(b));
+    assert_eq!(u.app.session.selection(), vec![a], "off: the editor stays");
+    crate::control::handle(&mut u.app, &ctx, "ui.set", &json!({"previewFollow": true})).unwrap();
+    u.frames(2, Vec::new);
+    assert_eq!(u.preview()["follow"], json!(true));
+    assert_eq!(u.app.session.selection(), vec![b], "on: the screen reached is shown");
+    assert_eq!(u.preview()["history"], json!([a]));
+}
+
+/// Following turned on while text is being typed shows the screen on now once the typing ends,
+/// also when it is turned on a second time meanwhile. The text is in A, so the editor's frame is
+/// the one the preview shows throughout: only the waiting reveal shows it.
+#[test]
+fn preview_pane_follow_turned_on_twice_while_typing_still_shows_the_screen() {
+    let (mut u, a, _, _) = crate::present_tests::setup();
+    let note = id(&u.run("text.create", json!({"text": "Note", "x": 20, "y": 300, "parent": a})));
+    u.run("select.set", json!({"ids": [note]}));
+    u.run("proto.preview", json!({"start": a}));
+    u.run("view.set", json!({"cx": 20000, "cy": 20000}));
+    u.run("text.edit.begin", json!({"id": note}));
+    let ctx = u.ctx.clone();
+    for _ in 0..2 {
+        crate::control::handle(&mut u.app, &ctx, "ui.set", &json!({"previewFollow": true})).unwrap();
+        u.frames(2, Vec::new);
+    }
+    assert_eq!(u.app.session.selection(), vec![note], "not while typing");
+    u.run("text.edit.end", json!({}));
+    u.frames(2, Vec::new);
+    let ds = u.app.session.ds().unwrap();
+    assert_eq!(ds.selection, vec![a]);
+    let c = ds.doc.world_bounds(a).unwrap().center();
+    let (x, y) = ds.view.page_to_screen(c.x, c.y);
+    assert!((0.0..ds.view.vw).contains(&x) && (0.0..ds.view.vh).contains(&y), "A is shown: {x}, {y}");
+}
+
+/// The screen followed is fitted again once the Design panel the new selection opens has narrowed
+/// the canvas (the interface minimized, nothing selected before): it stays whole on the canvas and
+/// clear of the pane.
+#[test]
+fn preview_pane_follow_fits_the_screen_after_the_design_panel_opens() {
+    let (mut u, a, b, _) = crate::present_tests::setup();
+    // Very wide: shown largest in the strip under the pane, across the whole canvas.
+    u.run("node.set", json!({"id": b, "props": {"x": 20000, "y": 0, "width": 9000, "height": 300}}));
+    u.run("proto.interaction.add", json!({"id": a, "trigger": {"type": "onClick"}, "action": {"type": "navigate", "dest": b}}));
+    u.run("view.minimize", json!({"on": true}));
+    u.run("proto.preview", json!({"start": a, "follow": true}));
+    u.run("select.set", json!({"ids": []}));
+    u.frames(3, Vec::new);
+    let before = u.app.canvas.rect;
+    let at = u.pane().center();
+    u.button(at, true);
+    u.button(at, false);
+    u.frames(3, Vec::new);
+    assert_eq!(u.preview()["current"], json!(b));
+    assert_eq!(u.preview()["history"], json!([a]), "playback keeps the way back");
+    let canvas = u.app.canvas.rect;
+    assert!(canvas.width() < before.width(), "the Design panel opened: {before:?} → {canvas:?}");
+    let ds = u.app.session.ds().unwrap();
+    let r = ds.doc.world_bounds(b).unwrap();
+    let on = |x: f64, y: f64| {
+        let (sx, sy) = ds.view.page_to_screen(x, y);
+        canvas.min + vec2(sx as f32, sy as f32)
+    };
+    let shown = Rect::from_min_max(on(r.x0, r.y0), on(r.x1, r.y1));
+    assert!(canvas.contains_rect(shown) && !super::chrome::overlaps(shown, u.pane()), "{shown:?} in {canvas:?}");
+}
+
+/// Another page opened right after a screen is followed keeps its own view: the fit for the screen
+/// stops when the editor leaves it, while the preview keeps the screen and the way back.
+#[test]
+fn preview_pane_follow_leaves_a_page_switched_to_where_it_is() {
+    let (mut u, a, b, _) = crate::present_tests::setup();
+    u.run("node.set", json!({"id": b, "props": {"x": 9000, "y": 7000}}));
+    u.run("proto.interaction.add", json!({"id": a, "trigger": {"type": "onClick"}, "action": {"type": "navigate", "dest": b}}));
+    u.run("view.minimize", json!({"on": true}));
+    u.run("proto.preview", json!({"start": a, "follow": true}));
+    u.frames(3, Vec::new);
+    let at = u.pane().center();
+    u.button(at, true);
+    u.button(at, false);
+    for _ in 0..3 {
+        if u.app.session.selection() == vec![b] {
+            break;
+        }
+        u.frame(vec![]);
+    }
+    assert_eq!(u.app.session.selection(), vec![b], "followed");
+    // Before the next layout: the new page has nothing selected, so the canvas widens.
+    u.app.run("page.add", json!({}));
+    u.frames(3, Vec::new);
+    assert_eq!(u.preview()["current"], json!(b));
+    assert_eq!(u.preview()["history"], json!([a]));
+    let ds = u.app.session.ds().unwrap();
+    let away = ds.doc.world_bounds(b).unwrap().center();
+    assert!((ds.view.cx - away.x).abs() > 1000.0, "the new page keeps its own view: {}", ds.view.cx);
+}
+
+/// A timed step the prototype takes on its own, with no input, is followed on the next repaint:
+/// the frame that changes the editor asks for another one at once.
+#[test]
+fn preview_pane_follow_asks_for_a_repaint_after_a_timed_step() {
+    let (mut u, a, b, _) = crate::present_tests::setup();
+    u.run("node.set", json!({"id": b, "props": {"x": 9000, "y": 7000}}));
+    let delay = json!({"id": a, "trigger": {"type": "afterDelay", "ms": 50}, "action": {"type": "navigate", "dest": b}, "transition": {"type": "instant"}, "durationMs": 0});
+    u.run("proto.interaction.add", delay);
+    u.run("proto.preview", json!({"start": a, "follow": true}));
+    for _ in 0..60 {
+        let out = u.frame_output(Vec::new());
+        if u.app.session.selection() == vec![b] {
+            let delay = out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay);
+            assert_eq!(delay, Some(std::time::Duration::ZERO), "the editor draws B at once");
+            return;
+        }
+    }
+    panic!("B was never followed");
+}
+
+/// Following a connection to another page turns pages as the page list does: the page left keeps
+/// the view it had for when it is opened again.
+#[test]
+fn preview_pane_follow_across_pages_keeps_the_page_left_at_its_view() {
+    let (mut u, a, _, _) = crate::present_tests::setup();
+    u.run("page.add", json!({}));
+    let c = id(&u.run("node.create", json!({"type": "frame", "name": "C", "x": 0, "y": 0, "width": 393, "height": 852})));
+    u.run("page.select", json!({"index": 0}));
+    u.run("proto.interaction.add", json!({"id": a, "trigger": {"type": "onClick"}, "action": {"type": "navigate", "dest": c}}));
+    u.run("proto.preview", json!({"start": a, "follow": true}));
+    u.frames(3, Vec::new);
+    u.run("view.set", json!({"cx": 1234, "cy": 567, "zoom": 0.5}));
+    let left = u.app.session.ds().unwrap().view.clone();
+    let at = u.pane().center();
+    u.button(at, true);
+    u.button(at, false);
+    u.frames(3, Vec::new);
+    assert_eq!(u.preview()["current"], json!(c));
+    assert_eq!(u.app.session.selection(), vec![c], "followed onto its page");
+    u.run("page.select", json!({"index": 0}));
+    let back = &u.app.session.ds().unwrap().view;
+    assert_eq!((back.cx, back.cy, back.zoom), (left.cx, left.cy, left.zoom));
+}
+
+/// Drag the card 30 points within A and hold it there until playback reaches off-screen B.
+fn hold_drag_through_navigation(u: &mut Ui, a: NodeId, b: NodeId, card: NodeId) -> egui::Pos2 {
+    u.run("node.set", json!({"id": b, "props": {"x": 9000, "y": 7000}}));
+    let delay = json!({"id": a, "trigger": {"type": "afterDelay", "ms": 100}, "action": {"type": "navigate", "dest": b}, "transition": {"type": "instant"}, "durationMs": 0});
+    u.run("proto.interaction.add", delay);
+    u.run("proto.preview", json!({"start": a}));
+    // Following, with the card (in A, the screen on now) still the selection to drag.
+    u.app.ui.preview.as_mut().unwrap().follow = true;
+    u.run("view.set", json!({"cx": 120, "cy": 150, "zoom": 1}));
+    u.frames(2, Vec::new);
+    let before = u.app.session.doc().unwrap().world_bounds(card).unwrap();
+    let (sx, sy) = u.app.session.ds().unwrap().view.page_to_screen(before.center().x, before.center().y);
+    let from = u.app.canvas.rect.min + vec2(sx as f32, sy as f32);
+    let to = from + vec2(30.0, 0.0);
+    u.button(from, true);
+    u.frame(vec![egui::Event::PointerMoved(from + vec2(15.0, 0.0))]);
+    // Held still on `to` while the prototype steps to B.
+    for _ in 0..20 {
+        u.frame(vec![egui::Event::PointerMoved(to)]);
+    }
+    assert_eq!(u.preview()["current"], json!(b), "the timed step ran");
+    assert_eq!(u.app.session.selection(), vec![card], "not during the drag");
+    to
+}
+
+#[test]
+fn preview_pane_follow_waits_for_a_layer_drag_to_end() {
+    let (mut u, a, b, card) = crate::present_tests::setup();
+    let before = u.app.session.doc().unwrap().world_bounds(card).unwrap();
+    let to = hold_drag_through_navigation(&mut u, a, b, card);
+    u.button(to, false);
+    u.frames(3, Vec::new);
+    let after = u.app.session.doc().unwrap().world_bounds(card).unwrap();
+    assert!((after.x0 - before.x0 - 30.0).abs() < 1.0 && (after.y0 - before.y0).abs() < 1.0, "{before:?} → {after:?}");
+    assert_eq!(u.app.session.selection(), vec![b], "shown once the drag ended");
+    assert_eq!(u.preview()["history"], json!([a]));
+}
+
+#[test]
+fn preview_pane_follow_keeps_navigation_when_a_drag_reparents_the_layer() {
+    let (mut u, a, b, card) = crate::present_tests::setup();
+    let c = id(&u.run("frame.create", json!({"x": -240, "y": 50, "width": 220, "height": 200, "props": {"layout": "vertical"}})));
+    u.run("select.set", json!({"ids": [card]}));
+    hold_drag_through_navigation(&mut u, a, b, card);
+
+    let ds = u.app.session.ds().unwrap();
+    let center = ds.doc.world_bounds(c).unwrap().center();
+    let (x, y) = ds.view.page_to_screen(center.x, center.y);
+    let drop_at = u.app.canvas.rect.min + vec2(x as f32, y as f32);
+    u.frame(vec![egui::Event::PointerMoved(drop_at)]);
+    assert_eq!(u.app.session.doc().unwrap().node(card).unwrap().parent, Some(c));
+    assert_eq!(u.app.session.selection(), vec![card]);
+    assert_eq!(u.preview()["current"], json!(b));
+    u.button(drop_at, false);
+    u.frames(3, Vec::new);
+    let ds = u.app.session.ds().unwrap();
+    assert_eq!(ds.doc.node(card).unwrap().parent, Some(c));
+    assert_eq!(ds.selection, vec![b]);
+    let center = ds.doc.world_bounds(b).unwrap().center();
+    let (x, y) = ds.view.page_to_screen(center.x, center.y);
+    assert!(u.app.canvas.rect.contains(u.app.canvas.rect.min + vec2(x as f32, y as f32)));
+    assert_eq!(u.preview()["history"], json!([a]));
+    u.app.ui.preview.as_mut().unwrap().player.back(u.time);
+    u.frame(vec![]);
+    assert_eq!(u.preview()["current"], json!(a));
+    assert_eq!(u.app.session.selection(), vec![a]);
 }

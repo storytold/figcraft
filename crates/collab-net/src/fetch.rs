@@ -1,6 +1,7 @@
 //! Reading a web page or picture for a board's link card ([`NetRequest::Web`]): `http` and
 //! `https` only, a few seconds at most, a few redirects, and at most [`MAX_WEB_BYTES`] of body
-//! (after decompression). Nothing is sent but the request itself: no cookies, no credentials.
+//! (after decompression). Nothing is sent but the request itself: no cookies, no credentials
+//! (a plugin's headers and body are its own, checked by the engine first).
 //! A plugin's request ([`NetRequest::Http`]) is the same, but `https` only and with no redirects
 //! followed (the plugin gets the redirect and may ask for its target, which is checked again),
 //! no proxy, and only to public addresses: a host that resolves to this machine or the local
@@ -32,9 +33,10 @@ pub(crate) fn web(url: &str) -> Result<WebPage, String> {
     Ok(WebPage { url: final_url, content_type, body })
 }
 
-/// A plugin's `GET` or `HEAD` request to `url` (see the module docs); the engine has checked both
-/// against the plugin's manifest. A body over [`MAX_WEB_BYTES`] fails rather than arriving cut.
-pub(crate) fn http(url: &str, method: &str) -> Result<HttpResponse, String> {
+/// A plugin's `method` request to `url` with its own `headers` and `body` (see the module docs); the
+/// engine has checked them all against the plugin's manifest. A response body over
+/// [`MAX_WEB_BYTES`] fails rather than arriving cut.
+pub(crate) fn http(url: &str, method: &str, headers: &[(String, String)], body: &[u8]) -> Result<HttpResponse, String> {
     let config = config(ureq::Agent::config_builder().https_only(true).max_redirects(0).http_status_as_error(false).proxy(None).user_agent(concat!(
         "FigCraft/",
         env!("CARGO_PKG_VERSION"),
@@ -42,8 +44,13 @@ pub(crate) fn http(url: &str, method: &str) -> Result<HttpResponse, String> {
     )));
     let agent = ureq::Agent::with_parts(config, ureq::unversioned::transport::DefaultConnector::new(), PublicOnly::default());
     let call = match method {
-        "GET" => agent.get(url).call(),
-        "HEAD" => agent.head(url).call(),
+        "GET" => with_headers(agent.get(url), headers).call(),
+        "HEAD" => with_headers(agent.head(url), headers).call(),
+        "DELETE" if body.is_empty() => with_headers(agent.delete(url), headers).call(),
+        "DELETE" => with_headers(agent.delete(url), headers).force_send_body().send(body),
+        "POST" => with_headers(agent.post(url), headers).send(body),
+        "PUT" => with_headers(agent.put(url), headers).send(body),
+        "PATCH" => with_headers(agent.patch(url), headers).send(body),
         _ => return Err(format!("plugins can't send {method} requests")),
     };
     let mut resp = call.map_err(|e| format!("couldn't reach {}: {e}", host(url)))?;
@@ -57,6 +64,11 @@ pub(crate) fn http(url: &str, method: &str) -> Result<HttpResponse, String> {
         return Err(format!("the response from {} is larger than {} MB", host(url), MAX_WEB_BYTES >> 20));
     }
     Ok(HttpResponse { status, content_type, location, body })
+}
+
+/// `request` with a plugin's own `headers` added.
+fn with_headers<B>(request: ureq::RequestBuilder<B>, headers: &[(String, String)]) -> ureq::RequestBuilder<B> {
+    headers.iter().fold(request, |r, (name, value)| r.header(name, value))
 }
 
 /// `config` trusting the platform's certificates and waiting a few seconds at most. The body cap is
@@ -131,7 +143,7 @@ mod tests {
     fn only_web_addresses_are_read_and_messages_name_only_the_host() {
         assert!(super::web("file:///etc/passwd").is_err());
         assert!(super::web("ftp://example.com/").is_err());
-        assert!(super::http("http://example.com/", "GET").is_err(), "plugins get https only");
+        assert!(super::http("http://example.com/", "GET", &[], b"").is_err(), "plugins get https only");
         assert_eq!(super::host("https://user:secret@example.com:8080/a?token=x"), "example.com:8080");
     }
 
@@ -155,5 +167,17 @@ mod tests {
         for public in ["93.184.215.14", "2606:2800:21f:cb07:6820:80da:af6b:8b2c"] {
             assert!(super::public(public.parse().unwrap()), "{public}");
         }
+    }
+
+    /// A request that sends data, with or without a body, still reaches no address on this
+    /// computer, and an unknown method is refused before anything is sent.
+    #[test]
+    fn requests_that_send_data_reach_no_local_address() {
+        let headers = [("Content-Type".to_string(), "application/json".to_string())];
+        for (method, body) in [("POST", &b"{}"[..]), ("PUT", b"{}"), ("PATCH", b"{}"), ("DELETE", b""), ("DELETE", b"{}"), ("GET", b"")] {
+            let e = super::http("https://127.0.0.1/items", method, &headers, body).unwrap_err();
+            assert!(e.contains("local network"), "{method}: {e}");
+        }
+        assert!(super::http("https://127.0.0.1/", "TRACE", &[], b"").unwrap_err().contains("TRACE"));
     }
 }

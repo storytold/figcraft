@@ -215,6 +215,22 @@ fn css_for_common_layers() {
     }
 }
 
+/// Mixed corner radii are written as the canvas draws them (#3144): a side too short for its two
+/// corners shrinks only those, so the browser, which would shrink all four, gets radii that fit.
+#[test]
+fn css_border_radius_is_the_drawn_radii() {
+    let mut s = Session::new();
+    let pill = rect(&mut s, 0.0, 0.0, 253.0, 37.16, None);
+    set(&mut s, &[pill], json!({"topLeftRadius": 32, "topRightRadius": 32, "bottomRightRadius": 32, "bottomLeftRadius": 4}));
+    let c = css(&mut s, pill);
+    assert!(c.contains("border-radius: 32px 18.58px 18.58px 4px;"), "{c}");
+    // Radii that fit are written as stored.
+    let card = rect(&mut s, 0.0, 100.0, 100.0, 40.0, None);
+    set(&mut s, &[card], json!({"topLeftRadius": 30, "topRightRadius": 0, "bottomRightRadius": 0, "bottomLeftRadius": 4}));
+    let c = css(&mut s, card);
+    assert!(c.contains("border-radius: 30px 0px 0px 4px;"), "{c}");
+}
+
 /// Individual stroke sides are borders on those sides only: a header with a divider under it isn't
 /// boxed in, and a side bound to a variable names it.
 #[test]

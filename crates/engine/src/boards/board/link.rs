@@ -279,7 +279,16 @@ pub(super) fn preview_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     // A page's picture that can't be read leaves the card without one.
     let picture = match found.image.as_deref().and_then(|href| resolve(&page.url, href)) {
         Some(_) if is_picture => Some(page.body),
-        Some(src) => read(s, &src).ok().map(|p| p.body),
+        Some(src) => match read(s, &src) {
+            Ok(p) => Some(p.body),
+            // A background preview that is still waiting is not a failure.
+            Err(EngineError::Waiting) => None,
+            Err(_) => {
+                // Only the host: the address and the network's error text may carry a path, a query or credentials.
+                log::warn!("link card picture from {} can't be read", site_of(&src));
+                None
+            }
+        },
         None => None,
     };
     let doc = s.doc_mut()?;
@@ -291,7 +300,13 @@ pub(super) fn preview_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             td.replace_range(0, len, value);
         }
     }
-    let image = picture.and_then(|bytes| crate::cmd::create::add_readable_image(doc, bytes).ok()).map(|(hash, _, _)| hash);
+    let image = picture.and_then(|bytes| match crate::cmd::create::add_readable_image(doc, bytes) {
+        Ok((hash, _, _)) => Some(hash),
+        Err(e) => {
+            log::warn!("link card picture isn't a readable image: {e}");
+            None
+        }
+    });
     if let Some(hash) = &image {
         let first = doc.get(id)?.children.first().copied().filter(|c| doc.node(*c).is_some_and(|n| matches!(n.kind, NodeKind::Rectangle)));
         let fill = vec![Paint::image(hash.clone(), ImageScaleMode::Fill)];

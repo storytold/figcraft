@@ -8,7 +8,7 @@ use std::sync::{Mutex, PoisonError, RwLock};
 
 use serde_json::{Value, json};
 
-use super::{Binding, Context, Group, KEYS, NAMED, Platform, bindings, display, parse, same_mods};
+use super::{Binding, Context, Group, KEYS, NAMED, Platform, Scope, bindings, display, parse, same_mods};
 use crate::cmd::CommandSpec;
 use crate::params::{boolean, get, req_string};
 use crate::{Result, Session, bad, spec};
@@ -121,6 +121,7 @@ fn intern(id: &'static str, keys: &[String]) -> &'static Binding {
         mac: Box::leak(mac.into_boxed_slice()),
         other: &[],
         context: default.map_or(Context::Canvas, |d| d.context),
+        scope: default.map_or(Scope::Any, |d| d.scope),
     }));
     made.push(b);
     b
@@ -166,11 +167,24 @@ fn overlap(a: Context, b: Context) -> bool {
     a == b || a == Context::Both || b == Context::Both
 }
 
-/// The other commands `spec` already runs on `platform` where `id`'s keys work.
+/// Where `id`'s keys work: its context and the files it runs in.
+fn reach(id: &str) -> (Context, Scope) {
+    KEYS.iter().find(|b| b.id == id).map_or((Context::Canvas, Scope::Any), |b| (b.context, b.scope))
+}
+
+/// Whether the keys of `a` and `b` work in a context and a file in common, so one chord cannot
+/// run both.
+fn live_together(a: &str, b: &str) -> bool {
+    let ((ca, sa), (cb, sb)) = (reach(a), reach(b));
+    overlap(ca, cb) && sa.overlaps(sb)
+}
+
+/// The other commands `spec` already runs on `platform` where `id`'s keys work (in the same
+/// context and the same files).
 pub fn holders(id: &str, spec: &str, platform: Platform) -> Vec<&'static str> {
-    let context = KEYS.iter().find(|b| b.id == id).map_or(Context::Canvas, |b| b.context);
+    let (context, scope) = reach(id);
     let mut out = Vec::new();
-    for b in active().filter(|b| b.id != id && overlap(b.context, context)) {
+    for b in active().filter(|b| b.id != id && overlap(b.context, context) && b.scope.overlaps(scope)) {
         if b.keys(platform).iter().any(|k| same_chord(k, spec, platform)) && !out.contains(&b.id) {
             out.push(b.id);
         }
@@ -294,10 +308,16 @@ fn larger_than_a_file(v: &Value) -> bool {
 /// Command id to its keys, as the preferences keep them.
 type Keys = BTreeMap<String, Vec<String>>;
 
+/// `keys` (the preferences' `shortcuts`) as a shortcuts file, the one `pref.shortcutsExport` writes
+/// and `pref.shortcutsImport` reads.
+pub fn file(keys: &Keys) -> Value {
+    json!({"format": FILE_FORMAT, "version": FILE_VERSION, "shortcuts": keys})
+}
+
 /// `pref.shortcutsExport`: the user's own keys as a shortcuts file, written to `path` or returned.
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "pref.shortcutsExport";
-    let file = json!({"format": FILE_FORMAT, "version": FILE_VERSION, "shortcuts": s.prefs.shortcuts});
+    let file = file(&s.prefs.shortcuts);
     let text = serde_json::to_string_pretty(&file).map_err(|e| bad(CMD, e.to_string()))?;
     let count = s.prefs.shortcuts.len();
     Ok(match crate::params::string(p, "path") {
@@ -328,8 +348,20 @@ fn import_param(p: &Value) -> Result<Value> {
     }
 }
 
+/// The keys a shortcuts file in `text` keeps, checked as `pref.shortcutsImport` checks them, with
+/// the entries left out and why. Unlike that command it moves no key between commands: the file
+/// is taken as the preferences' `shortcuts` were when it was written, so a command reset to a
+/// default key another command now has stays reset. `Err`: not a shortcuts file at all.
+pub fn read_kept(text: &str) -> std::result::Result<(Keys, Vec<String>), String> {
+    if text.len() as u64 > MAX_FILE {
+        return Err(too_large().to_string());
+    }
+    let v = serde_json::from_str::<Value>(text).map_err(|e| format!("not a shortcuts file: {e}"))?;
+    read_file(&v)
+}
+
 /// A shortcuts file's entries, checked: each a command this version knows, with keys that parse
-/// and aren't kept by the canvas, at most `MAX_KEYS` of them, and no key two commands share.
+/// and aren't kept by the canvas (unless one of the command's own defaults), at most `MAX_KEYS` of them, and no key two commands share.
 /// What is left out is said in the warnings. `Err`: not a shortcuts file at all.
 fn read_file(v: &Value) -> std::result::Result<(Keys, Vec<String>), String> {
     let Some(file) = v.as_object() else { return Err("not a shortcuts file: expected a JSON object".into()) };
@@ -359,7 +391,9 @@ fn read_file(v: &Value) -> std::result::Result<(Keys, Vec<String>), String> {
             warnings.push(format!("`{id}`: its keys must be a list; left out"));
             continue;
         };
-        let context = KEYS.iter().find(|b| b.id == id).map_or(Context::Canvas, |b| b.context);
+        // A key the canvas keeps is still the command's own when it is one of its defaults (Shift+0
+        // of Zoom to 100% once Cmd+0 went to another command): kept, as the panel keeps it.
+        let own_defaults = defaults(id, platform);
         let mut own: Vec<String> = Vec::new();
         for k in list {
             let text = k.as_str().unwrap_or_default();
@@ -367,14 +401,11 @@ fn read_file(v: &Value) -> std::result::Result<(Keys, Vec<String>), String> {
                 warnings.push(format!("`{id}`: `{text}` is not a key; left out"));
                 continue;
             };
-            if reserved(&key) {
+            if reserved(&key) && !own_defaults.iter().any(|d| same_chord(d, &key, platform)) {
                 warnings.push(format!("`{id}`: `{key}` stays with the canvas and the panels; left out"));
                 continue;
             }
-            let shared = out.iter().find(|(other, keys)| {
-                let theirs = KEYS.iter().find(|b| b.id == other.as_str()).map_or(Context::Canvas, |b| b.context);
-                overlap(theirs, context) && keys.iter().any(|x| same_chord(x, &key, platform))
-            });
+            let shared = out.iter().find(|(other, keys)| live_together(id, other) && keys.iter().any(|x| same_chord(x, &key, platform)));
             if let Some((other, _)) = shared {
                 warnings.push(format!("`{id}`: `{key}` is already `{other}`'s in this file; left out"));
                 continue;

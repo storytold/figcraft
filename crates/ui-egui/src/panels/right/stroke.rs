@@ -3,6 +3,7 @@ use super::{
     Brush, Color32, Document, FigApp, Icon, Id, Lead, NodeId, NodeKind, Pos2, Rect, Stroke, StrokeAlign, StrokeCap, StrokeJoin, StrokeProps, Tokens,
     Ui, Value, WidthPoint, WidthPreset, WidthProfile, a11y, common, icons, json, pos2, tr, widgets,
 };
+use figcraft_doc::DynamicStroke;
 
 /// A width profile drawn as a filled band across `rect` (thickest point = full height); `None`
 /// draws a uniform stroke.
@@ -82,14 +83,13 @@ fn width_profile_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], profile: Opt
 }
 
 /// A brush drawn along a short line across `rect`, as outlines (egui fills only convex shapes).
-pub(crate) fn brush_art(painter: &egui::Painter, rect: Rect, preset: &str, col: Color32) {
+pub(crate) fn brush_art(painter: &egui::Painter, rect: Rect, brush: &Brush, col: Color32) {
     use figcraft_geom::kurbo::{self, PathEl};
     let mut line = figcraft_geom::BezPath::new();
     line.move_to((0.0, 0.0));
     line.line_to((f64::from(rect.width()), 0.0));
-    let brush = Brush::new(preset);
     let props = StrokeProps { weight: f64::from(rect.height()), align: StrokeAlign::Center, brush: Some(brush.clone()), ..Default::default() };
-    let Some(out) = figcraft_pathops::brush::outline(&line, props.weight, &props, &brush) else { return };
+    let Some(out) = figcraft_pathops::brush::outline(&line, props.weight, &props, brush) else { return };
     for sub in figcraft_geom::split_subpaths(&out) {
         let mut pts = Vec::new();
         kurbo::flatten(sub.iter(), 0.25, |el| {
@@ -111,10 +111,14 @@ fn brush_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], brush: Option<Option
         Some(b) => b.as_ref().and_then(|b| preset(&b.preset)).map_or(tr("None"), |p| tr(p.label)),
     };
     widgets::setting_row(ui, tr("Brush"), |ui| {
-        // A brush shows its look across the label area (its name on hover), as the width profile does.
+        // The dropdown and the direction share the control's width, as the width profile and its
+        // flip do. A brush shows its look across the label area (its name on hover).
+        let width = widgets::SETTING_CONTROL - 24.0 - ui.spacing().item_spacing.x;
         let resp = match &brush {
-            Some(Some(b)) => widgets::dropdown_art(ui, label, widgets::SETTING_CONTROL, |pt, r| brush_art(pt, r, &b.preset, t.icon_secondary)),
-            _ => widgets::dropdown(ui, label, widgets::SETTING_CONTROL, None),
+            Some(Some(b)) => widgets::dropdown_art(ui, label, width, |pt, r| {
+                brush_art(pt, r, &Brush { reversed: b.reversed, ..Brush::new(b.preset.as_str()) }, t.icon_secondary);
+            }),
+            _ => widgets::dropdown(ui, label, width, None),
         };
         a11y::combo(&resp, tr("Brush"), label, a11y::menu_open(&resp));
         menu_popup(&resp).show(|ui| {
@@ -127,7 +131,7 @@ fn brush_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], brush: Option<Option
                     brush_art(
                         pt,
                         Rect::from_min_max(pos2(r.max.x - 8.0 - 64.0, r.center().y - 5.0), pos2(r.max.x - 8.0, r.center().y + 5.0)),
-                        p.id,
+                        &Brush::new(p.id),
                         col,
                     );
                 };
@@ -137,6 +141,15 @@ fn brush_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], brush: Option<Option
                 }
             }
         });
+        // Direction: the brush runs from the path's end to its start.
+        let reversed = brush.as_ref().and_then(|b| b.as_ref()).is_some_and(|b| b.reversed);
+        let flip = icons::button(ui, Icon::FlipH, 24.0, reversed, tr("Reverse brush direction"));
+        a11y::toggle(&flip, tr("Reverse brush direction"), reversed);
+        if flip.clicked()
+            && let Some(Some(b)) = &brush
+        {
+            app.set_props(ids, json!({"brush": Brush { reversed: !b.reversed, ..b.sanitized() }}));
+        }
     });
     // A scatter brush's spacing and jitter.
     let Some(Some(b)) =
@@ -144,87 +157,163 @@ fn brush_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], brush: Option<Option
     else {
         return;
     };
-    let with = |f: &dyn Fn(&mut Brush)| {
-        let mut nb = b.clone();
-        f(&mut nb);
-        serde_json::to_value(nb.sanitized()).unwrap_or_default()
-    };
-    let fields = [
-        BrushField {
+    let fields: [SettingField<Brush>; 4] = [
+        SettingField {
             id: "brush_spacing",
             label: tr("Spacing"),
             icon: Icon::Gap,
             name: tr("Brush spacing"),
-            value: b.spacing,
+            value: Some(b.spacing),
             suffix: "×",
             step: 0.1,
             set: |nb, v| nb.spacing = v,
         },
-        BrushField {
+        SettingField {
             id: "brush_scatter",
             label: tr("Scatter"),
             icon: Icon::Dots,
             name: tr("Brush scatter"),
-            value: b.scatter,
+            value: Some(b.scatter),
             suffix: "×",
             step: 0.1,
             set: |nb, v| nb.scatter = v,
         },
-        BrushField {
+        SettingField {
             id: "brush_size_jitter",
             label: tr("Size jitter"),
             icon: Icon::Scale,
             name: tr("Brush size jitter"),
-            value: b.size_jitter * 100.0,
+            value: Some(b.size_jitter * 100.0),
             suffix: "%",
             step: 1.0,
             set: |nb, v| nb.size_jitter = v / 100.0,
         },
-        BrushField {
+        SettingField {
             id: "brush_rotation_jitter",
             label: tr("Rotation jitter"),
             icon: Icon::Rotate,
             name: tr("Brush rotation jitter"),
-            value: b.rotation_jitter * 100.0,
+            value: Some(b.rotation_jitter * 100.0),
             suffix: "%",
             step: 1.0,
             set: |nb, v| nb.rotation_jitter = v / 100.0,
         },
     ];
-    for f in fields {
-        widgets::setting_row(ui, f.label, |ui| {
-            let e =
-                widgets::number_field(ui, Id::unique(f.id), Lead::Icon(f.icon, f.name), Some(f.value), f.suffix, widgets::SETTING_CONTROL, f.step);
-            app.field(ids, "brush", e, |v| with(&|nb| (f.set)(nb, v)));
-        });
-    }
+    setting_rows(app, ui, ids, "brush", &b, fields, |nb| serde_json::to_value(nb.sanitized()).unwrap_or_default());
 }
 
-/// One of a scatter brush's number rows: its field id, row label, icon and accessible name, the
-/// value shown with its suffix and arrow step, and how a typed value sets the brush.
-struct BrushField {
+/// Stroke settings ▸ Dynamic: how often and how far the stroke wobbles from its path, and how
+/// smoothly it turns. A wiggle of 0 is no wobble: the stroke follows its path again.
+fn dynamic_rows(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
+    // Each row compares only its own value (mixed shows none) and sets only it, so the layers keep
+    // their other values. A stroke that doesn't wobble shows a wiggle of 0 and the other defaults;
+    // typing any of them starts from the defaults, so it wobbles at once.
+    let off = DynamicStroke { wiggle: 0.0, ..DynamicStroke::default() };
+    let shown = |f: fn(&DynamicStroke) -> f64| common(doc, sel, |n| f(n.stroke.dynamic.as_deref().unwrap_or(&off)));
+    let fields: [SettingField<Value>; 3] = [
+        SettingField {
+            id: "dynamic_frequency",
+            label: tr("Frequency"),
+            icon: Icon::Gap,
+            name: tr("Dynamic stroke frequency"),
+            value: shown(|d| d.frequency),
+            suffix: "",
+            step: 1.0,
+            set: |d, v| d["frequency"] = json!(v),
+        },
+        SettingField {
+            id: "dynamic_wiggle",
+            label: tr("Wiggle"),
+            icon: Icon::Pencil,
+            name: tr("Dynamic stroke wiggle"),
+            value: shown(|d| d.wiggle),
+            suffix: "",
+            step: 0.5,
+            set: |d, v| d["wiggle"] = json!(v),
+        },
+        SettingField {
+            id: "dynamic_smoothing",
+            label: tr("Smoothing"),
+            icon: Icon::CornerSmoothing,
+            name: tr("Dynamic stroke smoothing"),
+            value: shown(|d| d.smoothing * 100.0),
+            suffix: "%",
+            step: 1.0,
+            set: |d, v| d["smoothing"] = json!(v / 100.0),
+        },
+    ];
+    // `node.set` keeps the values a partial `dynamicStroke` leaves out, and drops a wiggle of 0.
+    setting_rows(app, ui, sel, "dynamicStroke", &json!({}), fields, |v| v);
+}
+
+/// One number row of a stroke setting `T` (a brush, a dynamic stroke): its field id, row label,
+/// icon and accessible name, the value shown (`None`: mixed) with its suffix and arrow step, and
+/// how a typed value sets it.
+struct SettingField<T> {
     id: &'static str,
     label: &'static str,
     icon: Icon,
     name: &'static str,
-    value: f64,
+    value: Option<f64>,
     suffix: &'static str,
     step: f64,
-    set: fn(&mut Brush, f64),
+    set: fn(&mut T, f64),
 }
 
-/// Dash pattern `dashes` with its first dash (`i` 0) or first gap (`i` 1) set to `v`. A lone value
-/// is both (`figcraft_pathops::width::dash_pattern` draws odd lengths repeated), so `[5]` is
-/// written out as `[5, 5]` first and only the edited entry changes.
-fn set_dash(dashes: &[f64], i: usize, v: f64) -> Vec<f64> {
+/// `fields` as rows setting the prop `key` of `ids`: each typed value set on a copy of `base`,
+/// written by `json`.
+fn setting_rows<T: Clone, const N: usize>(
+    app: &mut FigApp,
+    ui: &mut Ui,
+    ids: &[NodeId],
+    key: &str,
+    base: &T,
+    fields: [SettingField<T>; N],
+    json: impl Fn(T) -> Value,
+) {
+    for f in fields {
+        widgets::setting_row(ui, f.label, |ui| {
+            let e = widgets::number_field(ui, Id::unique(f.id), Lead::Icon(f.icon, f.name), f.value, f.suffix, widgets::SETTING_CONTROL, f.step);
+            app.field(ids, key, e, |v| {
+                let mut copy = base.clone();
+                (f.set)(&mut copy, v);
+                json(copy)
+            });
+        });
+    }
+}
+
+/// Dash pattern `dashes` with its first dash (`i` 0) or first gap (`i` 1) set to `v`, or both while
+/// they are `linked`. A lone value is both (`figcraft_pathops::width::dash_pattern` draws odd
+/// lengths repeated), so `[5]` is written out as `[5, 5]` first and only the edited entry changes.
+fn set_dash(dashes: &[f64], i: usize, v: f64, linked: bool) -> Vec<f64> {
     let mut d = if dashes.is_empty() { vec![4.0] } else { dashes.to_vec() };
     if d.len() % 2 == 1 {
         d = d.repeat(2);
     }
-    if let Some(x) = d.get_mut(i) {
-        *x = v.max(0.0);
+    for (j, x) in d.iter_mut().enumerate().take(2) {
+        if linked || j == i {
+            *x = v.max(0.0);
+        }
     }
     d
+}
+
+/// Whether the Dash and Gap fields edit together: as the link was last `chosen` for these layers,
+/// or, until then, while the two are equal (a new dashed stroke's are), so a pattern whose dash and
+/// gap differ keeps its proportions when one of them is typed.
+fn dash_gap_linked(chosen: Option<bool>, pair: [f64; 2]) -> bool {
+    chosen.unwrap_or(pair[0] == pair[1])
+}
+
+/// Where the link chosen for layers `ids` of document `doc` is kept. Node ids are only unique in
+/// their document, so each document and selection has its own entry; the same layers selected in
+/// another order are the same selection.
+fn dash_gap_link_id(doc: Option<u64>, ids: &[NodeId]) -> Id {
+    let mut layers = ids.to_vec();
+    layers.sort_unstable();
+    layers.dedup();
+    Id::unique("stroke_dash_gap_link").with((doc, layers))
 }
 
 /// The first dash and gap of a pattern (a lone value is both).
@@ -233,12 +322,51 @@ fn first_pair(dashes: &[f64]) -> [f64; 2] {
     [dash, dashes.get(1).copied().unwrap_or(dash)]
 }
 
-/// The Dashes field's text as a pattern: numbers of 0 or more separated by commas (`10, 20, 10`).
-/// `None` for anything else, or nothing at all.
-fn parse_dashes(text: &str) -> Option<Vec<f64>> {
-    let number = |s: &str| s.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0);
-    let values = text.split(',').map(str::trim).filter(|s| !s.is_empty()).map(number).collect::<Option<Vec<f64>>>()?;
+/// The Dashes field's text, typed with the UI in language `code`, as a pattern: numbers of 0 or
+/// more separated by commas (`10, 20, 10`), or by semicolons, where a comma is a decimal comma
+/// (`1,5; 2`, as [`dashes_text`] writes them in a language that has one). Without a semicolon, a
+/// language with a decimal comma reads a comma between digits as one (`1,5` is 1.5) and only a
+/// comma followed by a space as a separator (`10, 20`). `None` for anything else, or nothing at all.
+fn parse_dashes(text: &str, code: &str) -> Option<Vec<f64>> {
+    let number = |s: &str| s.trim().replace(',', ".").parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0);
+    let items: Vec<String> = if text.contains(';') {
+        text.split(';').map(str::to_string).collect()
+    } else if crate::i18n::decimal_separator(code) == ',' {
+        let mut items = Vec::new();
+        let mut parts = text.split(',');
+        let mut item = parts.next().unwrap_or_default().to_string();
+        for part in parts {
+            if part.is_empty() || part.starts_with(char::is_whitespace) {
+                items.push(std::mem::replace(&mut item, part.to_string()));
+            } else {
+                item.push(',');
+                item.push_str(part);
+            }
+        }
+        items.push(item);
+        items
+    } else {
+        text.split(',').map(str::to_string).collect()
+    };
+    let values = items.iter().filter(|s| !s.trim().is_empty()).map(|s| number(s)).collect::<Option<Vec<f64>>>()?;
     (!values.is_empty()).then_some(values)
+}
+
+/// What the Dashes field says (untranslated) when it can't read what was typed: the separator
+/// [`dashes_text`] writes in language `code`.
+fn dashes_hint(code: &str) -> &'static str {
+    if crate::i18n::decimal_separator(code) == ',' {
+        crate::i18n::tr_noop("Dashes take numbers separated by semicolons")
+    } else {
+        crate::i18n::tr_noop("Dashes take numbers separated by commas")
+    }
+}
+
+/// Dash pattern `d` as the Dashes field shows it in language `code`: separated by commas, or by
+/// semicolons where the language writes a decimal comma, so [`parse_dashes`] reads it back.
+fn dashes_text(d: &[f64], code: &str) -> String {
+    let list = if crate::i18n::decimal_separator(code) == ',' { "; " } else { ", " };
+    d.iter().map(|v| widgets::fmt_num_in(*v, code)).collect::<Vec<_>>().join(list)
 }
 
 /// The Stroke style menu and the fields of the style it shows: Dash and Gap, or a Custom list of
@@ -281,27 +409,42 @@ fn dash_settings(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], dashes: Option<&
     });
     let Some(d) = pattern else { return };
     if custom {
-        let text = d.iter().map(|v| widgets::fmt_num(*v)).collect::<Vec<_>>().join(", ");
+        let code = crate::i18n::current_code();
+        let text = dashes_text(d, code);
         widgets::setting_row(ui, tr("Dashes"), |ui| {
             let Some(typed) = widgets::text_field(ui, Id::unique("stroke_dashes"), &text, control, "").filter(|t| *t != text) else {
                 return;
             };
-            match parse_dashes(&typed) {
+            match parse_dashes(&typed, code) {
                 Some(list) => {
                     // It stays a list even if what's typed is a single pair.
                     ui.data_mut(|m| m.insert_temp(chosen, ids.to_vec()));
                     app.set_props(ids, json!({"dashes": list}));
                 }
-                None => app.toast(tr("Dashes take numbers separated by commas")),
+                None => app.toast(tr(dashes_hint(code))),
             }
         });
     } else {
-        let [dash, gap] = first_pair(d);
-        for (i, (id, label, v)) in [("stroke_dash", tr("Dash"), dash), ("stroke_gap", tr("Gap"), gap)].into_iter().enumerate() {
+        // The two fields leave room on their right for the link between them, centred on both rows.
+        let pair = first_pair(d);
+        let link_id = dash_gap_link_id(app.session.ds().ok().map(|d| d.uid), ids);
+        let linked = dash_gap_linked(ui.data(|m| m.get_temp::<bool>(link_id)), pair);
+        let field_w = control - 24.0 - 8.0;
+        let mut rows = [Rect::NOTHING; 2];
+        for (i, (id, label, v)) in [("stroke_dash", tr("Dash"), pair[0]), ("stroke_gap", tr("Gap"), pair[1])].into_iter().enumerate() {
             widgets::setting_row(ui, label, |ui| {
-                let e = widgets::number_field(ui, Id::unique(id), Lead::None, Some(v), "", control, 1.0);
-                app.field(ids, "dashes", e, |v| json!(set_dash(d, i, v)));
+                rows[i] = ui.max_rect();
+                let e = widgets::number_field(ui, Id::unique(id), Lead::None, Some(v), "", field_w, 1.0);
+                app.field(ids, "dashes", e, |v| json!(set_dash(d, i, v, linked)));
             });
+        }
+        let at = Rect::from_center_size(pos2(rows[0].max.x - 12.0, (rows[0].center().y + rows[1].center().y) / 2.0), egui::vec2(24.0, 24.0));
+        // A child placed over the rows, so the button takes no room of its own in the popover.
+        let mut cell = ui.new_child(egui::UiBuilder::new().max_rect(at));
+        let link = icons::button(&mut cell, if linked { Icon::LinkOn } else { Icon::LinkOff }, 24.0, linked, tr("Link dash and gap"));
+        a11y::toggle(&link, tr("Link dash and gap"), linked);
+        if link.clicked() {
+            ui.data_mut(|m| m.insert_temp(link_id, !linked));
         }
     }
 }
@@ -333,9 +476,14 @@ pub struct Settings {
     pub pop: crate::popover::Popover,
     doc: u64,
     ids: Vec<NodeId>,
-    /// The Brush tab (else Basic).
-    brush: bool,
+    /// The tab shown: Basic, Dynamic or Brush.
+    tab: usize,
 }
+
+/// The popover's tabs, in order.
+const BASIC: usize = 0;
+const DYNAMIC: usize = 1;
+const BRUSH: usize = 2;
 
 /// The stroke row's dots button: toggles the advanced stroke settings popover.
 pub(super) fn settings_toggle(app: &mut FigApp, ui: &mut Ui) {
@@ -360,7 +508,7 @@ pub(super) fn settings_toggle(app: &mut FigApp, ui: &mut Ui) {
 /// The advanced stroke settings for the selection in front, on their Basic tab.
 pub(crate) fn open_settings(app: &FigApp) -> Option<Settings> {
     let pop = crate::popover::Popover::new("stroke_settings", tr("Stroke")).pad(12.0);
-    app.session.ds().ok().map(|d| Settings { pop, doc: d.uid, ids: app.session.selection(), brush: false })
+    app.session.ds().ok().map(|d| Settings { pop, doc: d.uid, ids: app.session.selection(), tab: BASIC })
 }
 
 /// Escape with the advanced stroke settings open closes them (the selection stays); false when they
@@ -387,30 +535,34 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     let open = crate::colorpicker::beside_design_panel(app, screen, top);
     let holds: Vec<Rect> = app.ui.stroke_settings_button.into_iter().collect();
     let hold = crate::popover::Hold { rects: &holds, escape: false };
-    let mut brush = s.brush;
-    let closed = s.pop.show(ctx, open, hold, |ui| settings_body(app, ui, &doc, &ids, &mut brush));
-    s.brush = brush;
+    let mut tab = s.tab;
+    let closed = s.pop.show(ctx, open, hold, |ui| settings_body(app, ui, &doc, &ids, &mut tab));
+    s.tab = tab;
     if !closed {
         app.ui.stroke_settings = Some(s);
     }
 }
 
-/// The popover's body: a Basic / Brush switch over the two sets of rows. Basic has the style (with
-/// its dash and gap or its dashes, and the dash cap), the width profile, the join with its miter
-/// angle and the end points of open paths; Brush the brush with its own fields, and the width
-/// profile again, so switching tabs never hides it.
-fn settings_body(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], brush: &mut bool) {
+/// The popover's body: a Basic / Dynamic / Brush switch over three sets of rows. Basic has the
+/// style (with its dash and gap or its dashes, and the dash cap), the width profile, the join with
+/// its miter angle and the end points of open paths; Dynamic the wobble's frequency, wiggle and
+/// smoothing; Brush the brush with its own fields, and the width profile again, so switching
+/// between Basic and Brush never hides it.
+fn settings_body(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], tab: &mut usize) {
     let ids = sel.to_vec();
-    if let Some(i) = widgets::segmented_text(ui, &[tr("Basic"), tr("Brush")], usize::from(*brush)) {
-        *brush = i == 1;
+    if let Some(i) = widgets::segmented_text(ui, &[tr("Basic"), tr("Dynamic|stroke"), tr("Brush")], *tab) {
+        *tab = i;
     }
     ui.add_space(8.0);
     // Each row compares only its own setting, so layers that differ elsewhere don't read "Mixed".
     let profile = common(doc, sel, |n| n.stroke.profile().cloned());
-    if *brush {
-        brush_row(app, ui, &ids, common(doc, sel, |n| n.stroke.brush.clone()));
-        width_profile_row(app, ui, &ids, profile);
-        return;
+    match *tab {
+        DYNAMIC => return dynamic_rows(app, ui, doc, sel),
+        BRUSH => {
+            brush_row(app, ui, &ids, common(doc, sel, |n| n.stroke.brush.clone()));
+            return width_profile_row(app, ui, &ids, profile);
+        }
+        _ => {}
     }
     let weight = common(doc, sel, |n| n.stroke.weight).unwrap_or(1.0).max(1.0);
     let dashes = common(doc, sel, |n| n.stroke.dashes.clone());
@@ -505,5 +657,101 @@ pub(crate) fn cap_art(p: &egui::Painter, r: Rect, col: Color32, cap: StrokeCap, 
             line(at(5.0, 0.0), 1.5);
             fill(vec![at(0.0, 0.0), at(5.0, -5.0), at(10.0, 0.0), at(5.0, 5.0)]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NodeId, dash_gap_link_id, dash_gap_linked, dashes_hint, dashes_text, parse_dashes, set_dash};
+
+    #[test]
+    fn linked_dash_and_gap_take_the_same_value() {
+        assert_eq!(set_dash(&[4.0, 4.0], 0, 10.0, true), vec![10.0, 10.0]);
+        assert_eq!(set_dash(&[4.0, 2.0], 1, 7.0, true), vec![7.0, 7.0]);
+        // A lone value is written out as a pair first; a negative value is 0.
+        assert_eq!(set_dash(&[5.0], 1, -3.0, true), vec![0.0, 0.0]);
+        assert_eq!(set_dash(&[], 0, 6.0, true), vec![6.0, 6.0]);
+    }
+
+    #[test]
+    fn unlinked_dash_and_gap_change_one_at_a_time() {
+        assert_eq!(set_dash(&[4.0, 4.0], 0, 10.0, false), vec![10.0, 4.0]);
+        assert_eq!(set_dash(&[4.0, 4.0], 1, 2.0, false), vec![4.0, 2.0]);
+        assert_eq!(set_dash(&[5.0], 1, 1.0, false), vec![5.0, 1.0]);
+    }
+
+    #[test]
+    fn dash_and_gap_link_when_equal_until_the_selection_sets_it() {
+        assert!(dash_gap_linked(None, [4.0, 4.0]), "equal: linked by default");
+        assert!(!dash_gap_linked(None, [10.0, 5.0]), "different: unlinked");
+        assert!(!dash_gap_linked(Some(false), [4.0, 4.0]), "unlinked by the button");
+        assert!(dash_gap_linked(Some(true), [10.0, 5.0]), "linked by the button");
+    }
+
+    #[test]
+    fn each_document_and_selection_keeps_its_own_link() {
+        let ids = [NodeId(1)];
+        assert_eq!(dash_gap_link_id(Some(1), &ids), dash_gap_link_id(Some(1), &[NodeId(1)]));
+        assert_ne!(dash_gap_link_id(Some(1), &ids), dash_gap_link_id(Some(2), &ids), "same ids, another document");
+        assert_ne!(dash_gap_link_id(Some(1), &ids), dash_gap_link_id(Some(1), &[NodeId(2)]), "another selection");
+        let (a, b) = (NodeId(3), NodeId(7));
+        assert_eq!(dash_gap_link_id(Some(1), &[a, b]), dash_gap_link_id(Some(1), &[b, a]), "the same layers in another order");
+        assert_ne!(dash_gap_link_id(Some(1), &[a, b]), dash_gap_link_id(Some(1), &[a]), "fewer layers");
+    }
+
+    #[test]
+    fn fractional_dashes_show_by_language_and_keep_their_pattern() {
+        let pattern = [1234.5, 2.0, 0.25, 10.0];
+        assert_eq!(dashes_text(&pattern, "en"), "1234.5, 2, 0.25, 10");
+        assert_eq!(dashes_text(&pattern, "de"), "1234,5; 2; 0,25; 10");
+        assert_eq!(dashes_text(&pattern, "fr"), "1234,5; 2; 0,25; 10");
+        for code in ["en", "de", "fr", "es-419", "pt-BR"] {
+            let shown = dashes_text(&pattern, code);
+            assert_eq!(parse_dashes(&shown, code).as_deref(), Some(&pattern[..]), "{shown} in {code}");
+        }
+    }
+
+    #[test]
+    fn a_single_dash_keeps_its_value_in_every_language() {
+        for (code, shown) in [("en", "1.5"), ("de", "1,5"), ("fr", "1,5")] {
+            assert_eq!(dashes_text(&[1.5], code), shown);
+            assert_eq!(parse_dashes(shown, code), Some(vec![1.5]), "{shown} in {code}");
+        }
+        for code in ["en", "de", "fr"] {
+            for pattern in [[1234.5], [0.25], [4.0]] {
+                let shown = dashes_text(&pattern, code);
+                assert_eq!(parse_dashes(&shown, code).as_deref(), Some(&pattern[..]), "{shown} in {code}");
+            }
+        }
+    }
+
+    #[test]
+    fn dashes_read_commas_by_the_language() {
+        // A language with a decimal point: a comma separates values.
+        assert_eq!(parse_dashes("10, 20, 10", "en"), Some(vec![10.0, 20.0, 10.0]));
+        assert_eq!(parse_dashes("10,20", "en"), Some(vec![10.0, 20.0]));
+        assert_eq!(parse_dashes("1.5, 2", "en"), Some(vec![1.5, 2.0]));
+        // A language with a decimal comma: a comma between digits is one, a comma and a space
+        // separate values.
+        assert_eq!(parse_dashes("10, 20, 10", "de"), Some(vec![10.0, 20.0, 10.0]));
+        assert_eq!(parse_dashes("1,5, 2", "de"), Some(vec![1.5, 2.0]));
+        assert_eq!(parse_dashes("1.5, 2,", "fr"), Some(vec![1.5, 2.0]));
+        assert_eq!(parse_dashes("1,5,2", "de"), None);
+        // A semicolon separates values in any language, a comma then being a decimal comma.
+        for code in ["en", "de"] {
+            assert_eq!(parse_dashes("1,5; 2", code), Some(vec![1.5, 2.0]));
+            assert_eq!(parse_dashes("1.5; 2;", code), Some(vec![1.5, 2.0]));
+            assert_eq!(parse_dashes("1,5,2; 3", code), None);
+            assert_eq!(parse_dashes("-1; 2", code), None);
+            assert_eq!(parse_dashes(" ; ", code), None);
+            assert_eq!(parse_dashes("", code), None);
+        }
+    }
+
+    #[test]
+    fn the_dashes_hint_names_the_separator_the_field_shows() {
+        assert!(dashes_hint("en").ends_with("commas"));
+        assert!(dashes_hint("de").ends_with("semicolons"));
+        assert!(dashes_hint("fr").ends_with("semicolons"));
     }
 }

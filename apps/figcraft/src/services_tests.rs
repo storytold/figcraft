@@ -143,6 +143,81 @@ fn a_second_window_quitting_keeps_the_first_ones_recent_files() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Two app windows open at once: the one that saves last keeps the template the other saved and
+/// doesn't bring back the one the other deleted; what it changed itself is what it has.
+#[test]
+fn a_stale_window_keeps_the_other_windows_template_changes() {
+    use crate::services::write_prefs;
+    let dir = root("templates");
+    let template = |name: &str| json!({"name": name});
+    let first = figcraft_engine::Prefs { board_templates: vec![template("Old"), template("Mine")], ..Default::default() };
+    write_prefs(&dir, &first).unwrap();
+    let window = || Desktop::load_from(Some(dir.clone()), Arc::new(Mutex::new(None))).prefs.unwrap_or_default();
+    let (mut a, mut b) = (window(), window());
+    // A adds one and deletes Old; B, still holding both, changes only Mine.
+    a.board_templates = vec![template("Mine"), template("New")];
+    a.template_changes = vec![json!("New"), json!("Old")];
+    write_prefs(&dir, &a).unwrap();
+    b.board_templates = vec![template("Old"), json!({"name": "Mine", "v": 2})];
+    b.template_changes = vec![json!("mine")];
+    write_prefs(&dir, &b).unwrap();
+    assert_eq!(window().board_templates, [json!({"name": "Mine", "v": 2}), template("New")]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Preferences too large for the next start to read back aren't written: the last ones stay.
+#[test]
+fn preferences_too_large_to_read_back_leave_the_last_ones() {
+    use crate::services::write_prefs;
+    let dir = root("too-large");
+    write_prefs(&dir, &figcraft_engine::Prefs { recent_files: vec!["C:/a.figcraft".into()], ..Default::default() }).unwrap();
+    let pad = "x".repeat(65 << 20);
+    let huge = figcraft_engine::Prefs {
+        board_templates: vec![json!({"name": "Huge", "pad": pad})],
+        template_changes: vec![json!("Huge")],
+        ..Default::default()
+    };
+    assert!(write_prefs(&dir, &huge).is_err(), "refused, and said");
+    let kept = Desktop::load_from(Some(dir.clone()), Arc::new(Mutex::new(None))).prefs.expect("the last preferences still read");
+    assert_eq!(kept.recent_files, ["C:/a.figcraft"]);
+    assert!(kept.board_templates.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two app windows opened before the first plugin rating rate as the installation's one rater id,
+/// and neither a window's stale copy of the preferences nor an id it made itself replaces or
+/// drops the kept one, so a restart rates as the same rater.
+#[test]
+fn every_window_rates_plugins_as_the_installations_one_rater() {
+    use crate::services::{keep_rater, write_prefs};
+    let dir = root("rater");
+    write_prefs(&dir, &figcraft_engine::Prefs::default()).unwrap();
+    let window = || {
+        let mut s = Session::empty();
+        s.prefs = Desktop::load_from(Some(dir.clone()), Arc::new(Mutex::new(None))).prefs.unwrap_or_default();
+        s
+    };
+    let (mut a, mut b) = (window(), window());
+    let (ida, idb) = ("a".repeat(32), "b".repeat(32));
+    // A rates first and keeps its id; B, rating next, gets A's.
+    assert_eq!(keep_rater(&dir, &ida).as_deref(), Some(ida.as_str()));
+    assert_eq!(keep_rater(&dir, &idb).as_deref(), Some(ida.as_str()), "the second window takes the kept id");
+    a.prefs.plugin_rater = Some(ida.clone());
+    write_prefs(&dir, &a.prefs).unwrap();
+    // B saves its stale copy (no id), then one holding an id it made itself.
+    write_prefs(&dir, &b.prefs).unwrap();
+    assert_eq!(window().prefs.plugin_rater.as_deref(), Some(ida.as_str()), "a stale window doesn't drop it");
+    b.prefs.plugin_rater = Some(idb);
+    write_prefs(&dir, &b.prefs).unwrap();
+    assert_eq!(window().prefs.plugin_rater.as_deref(), Some(ida.as_str()), "nor replace it");
+    // On a first start with no preferences yet, the first rating's id is kept too.
+    let fresh = root("rater-fresh");
+    assert_eq!(keep_rater(&fresh, &"c".repeat(32)), Some("c".repeat(32)));
+    assert_eq!(keep_rater(&fresh, &"d".repeat(32)), Some("c".repeat(32)));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&fresh);
+}
+
 /// Two app windows: one that still holds the person's earlier consent to agents doesn't bring it
 /// back when it saves after the other took it back, also when that earlier consent was its own
 /// change and it saves again and again; a window that changes it again keeps its own.

@@ -76,3 +76,38 @@ fn rotate_90_keeps_a_radial_gradient_on_its_centre() {
     assert!(close(g.from, (0.3, 0.6)), "{g:?}");
     assert!(close(g.to, (0.0, 0.6)) && close(g.width, (0.3, 0.8)), "{g:?}");
 }
+
+/// HSB brightness in whole percent, the way the colour picker shows it.
+fn brightness(c: Color) -> i32 {
+    (crate::Hsb::from_color(c).b * 100.0).round() as i32
+}
+
+#[test]
+fn the_default_gradient_from_a_solid_is_opaque_and_shifts_the_brightness_by_40() {
+    // Above 50% brightness the end stop is 40 points darker; at or below, 40 points lighter.
+    for (hex, start, end) in
+        [("FF0000", 100, 60), ("0D99FF", 100, 60), ("33AA55", 67, 27), ("808080", 50, 10), ("000000", 0, 40), ("1A4D7F", 50, 90), ("4D0000", 30, 70)]
+    {
+        let base = Color::from_hex(hex).unwrap();
+        let g = Gradient::default_for(GradientKind::Linear, base);
+        let (a, b) = (g.stops[0].color, g.stops[1].color);
+        assert_eq!((g.stops[0].position, g.stops[1].position), (0.0, 1.0));
+        assert_eq!(a.to_hex(), hex, "{hex}: the start is the colour itself");
+        assert_eq!((a.a, b.a), (1.0, 1.0), "{hex}: both stops are opaque");
+        assert_eq!((brightness(a), brightness(b)), (start, end), "{hex}: {b:?}");
+        let (ha, hb) = (crate::Hsb::from_color(a), crate::Hsb::from_color(b));
+        assert!((ha.h - hb.h).abs() < 0.5 && (ha.s - hb.s).abs() < 0.01, "{hex}: same hue and saturation, {ha:?} {hb:?}");
+    }
+}
+
+#[test]
+fn the_default_gradient_ignores_the_solids_opacity_and_bad_input() {
+    let g = Gradient::default_for(GradientKind::Radial, Color::new(1.0, 1.0, 1.0, 0.3));
+    assert_eq!((g.stops[0].color.a, g.stops[1].color.a), (1.0, 1.0));
+    assert_eq!(g.stops[1].color.to_hex(), "999999");
+    let g = Gradient::default_for(GradientKind::Linear, Color { r: f32::NAN, g: 2.0, b: -1.0, a: f32::NAN });
+    for s in &g.stops {
+        let c = s.color;
+        assert!([c.r, c.g, c.b, c.a].iter().all(|v| (0.0..=1.0).contains(v)), "{c:?}");
+    }
+}
