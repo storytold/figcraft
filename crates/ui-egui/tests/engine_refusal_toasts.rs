@@ -3,9 +3,9 @@
 //! since the UI language is one setting for the whole process.
 #![allow(clippy::unwrap_used)]
 
-use figcraft_engine::Session;
 use figcraft_engine::board::{NEEDS_BOARD, NOT_ON_BOARDS};
-use figcraft_ui_egui::{FigApp, NoServices, i18n};
+use figcraft_engine::{PREVIEW_READ_ONLY, Session};
+use figcraft_ui_egui::{FigApp, NoServices, i18n, menus};
 use serde_json::json;
 
 fn toast(app: &FigApp) -> String {
@@ -53,4 +53,14 @@ fn refusal_toasts_read_in_a_draft_language_and_the_control_channel_in_english() 
     app.run("view.prototype", json!({}));
     let shown = toast(&app);
     assert!(shown.contains("`view.prototype`") && !shown.contains(NOT_ON_BOARDS), "{shown}");
+
+    // Simplify on an earlier version: the read-only reason alone, translated by its key.
+    app.run("file.new", json!({}));
+    app.run("file.saveVersion", json!({"name": "Before"}));
+    app.run("version.preview", json!({"index": 0}));
+    menus::invoke(&mut app, "vector.simplify");
+    let shown = toast(&app);
+    assert!(!shown.is_empty() && shown != PREVIEW_READ_ONLY, "{shown}");
+    assert_eq!(shown, i18n::engine_reason(PREVIEW_READ_ONLY));
+    assert_eq!(newest_notice(&app), PREVIEW_READ_ONLY, "the notifications the control channel reads stay English");
 }

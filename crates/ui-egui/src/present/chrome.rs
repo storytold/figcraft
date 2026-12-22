@@ -395,7 +395,7 @@ fn settings_for(app: &mut FigApp, owner: Option<u64>, p: &Presenter, mut params:
     match result {
         Ok(_) => true,
         Err(e) => {
-            app.toast(e.to_string());
+            app.toast_engine(&e);
             false
         }
     }

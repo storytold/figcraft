@@ -477,16 +477,32 @@ pub fn engine_error(e: &figcraft_engine::EngineError) -> String {
 fn engine_error_in(lang: usize, e: &figcraft_engine::EngineError) -> String {
     let Some(r) = e.refusal() else { return e.to_string() };
     let tr = |key| try_tr_in(lang, key).unwrap_or(key);
-    let why = match chain(lang).find_map(|l| find(l.engine(), r.key)) {
-        Some(Text::Plain(s) | Text::Plural(Forms { other: s, .. })) => s,
-        None => r.english,
-    };
+    let why = reason_in(lang, r.key).unwrap_or(r.english);
     let [refused, at_step] = ENGINE_FRAMES;
     let why = match r.step {
         Some(step) => fill(tr(at_step), &[("step", &step), ("why", &why)]),
         None => why.to_string(),
     };
     fill(tr(refused), &[("command", &r.command), ("why", &why)])
+}
+
+/// A refusal's reason on its own (the engine's English `english`, a read-only file's reason say)
+/// in the current language: by its stable key in [`figcraft_engine::MESSAGES`], else `english`.
+pub fn engine_reason(english: &str) -> &str {
+    engine_reason_in(CURRENT.load(Ordering::Relaxed), english)
+}
+
+/// [`engine_reason`] in language `lang`.
+fn engine_reason_in(lang: usize, english: &str) -> &str {
+    let key = figcraft_engine::MESSAGES.iter().find(|(_, e)| *e == english).map(|(k, _)| *k);
+    key.and_then(|k| reason_in(lang, k)).unwrap_or(english)
+}
+
+/// The `[engine]` text of refusal key `key` in language `lang` (or the catalog it overlays).
+fn reason_in(lang: usize, key: &str) -> Option<&'static str> {
+    match chain(lang).find_map(|l| find(l.engine(), key))? {
+        Text::Plain(s) | Text::Plural(Forms { other: s, .. }) => Some(s),
+    }
 }
 
 /// The UI keys [`engine_error`] puts a refusal's reason in, worded as the engine's English

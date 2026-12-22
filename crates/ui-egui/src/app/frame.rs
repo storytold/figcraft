@@ -204,8 +204,16 @@ impl FigApp {
     /// Toast engine error `e` in the UI language ([`i18n::engine_error`]); the notifications the
     /// control channel reads keep the engine's English.
     pub fn toast_engine(&mut self, e: &figcraft_engine::EngineError) {
-        let english = e.to_string();
-        let shown = i18n::engine_error(e);
+        self.toast_translated(i18n::engine_error(e), e.to_string());
+    }
+
+    /// Toast an engine refusal's reason `why` (its English, as [`figcraft_engine::MESSAGES`] has
+    /// it) in the UI language ([`i18n::engine_reason`]); the notifications keep the English.
+    pub(crate) fn toast_reason(&mut self, why: &str) {
+        self.toast_translated(i18n::engine_reason(why).to_owned(), why.to_owned());
+    }
+
+    fn toast_translated(&mut self, shown: String, english: String) {
         let english = (shown != english).then_some(english);
         self.toast_as(shown, english);
     }
