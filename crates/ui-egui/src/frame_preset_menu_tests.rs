@@ -96,6 +96,32 @@ fn frame_header_resize_actions_require_a_single_frame() {
 }
 
 #[test]
+fn a_slide_preset_preserves_a_rotated_childs_constrained_left_edge() {
+    for child_first in [true, false] {
+        let mut s = Session::new();
+        let parent = id(s.execute("frame.create", &json!({"width": 1280, "height": 720})).unwrap());
+        let child = id(s.execute("frame.create", &json!({"parent": parent, "x": 100, "width": 640, "height": 440})).unwrap());
+        s.execute("node.set", &json!({"id": child, "props": {"rotation": -90, "constraints": {"horizontal": "leftRight"}}})).unwrap();
+        let left = s.doc().unwrap().world_bounds(child).unwrap().x0;
+        let selection = if child_first { [child, parent] } else { [parent, child] };
+        s.execute("select.set", &json!({"ids": selection})).unwrap();
+        let mut u = Ui::new(s);
+        let header = at(&mut u, "Frames").unwrap();
+        click(&mut u, header);
+        u.frame(vec![egui::Event::Text("1920x1080".into())]);
+        let slide = at(&mut u, "Slide 16:9").unwrap();
+        click(&mut u, slide);
+        let doc = u.app.session.doc().unwrap();
+        for f in selection {
+            let n = doc.node(f).unwrap();
+            assert_eq!((n.width, n.height), (1920.0, 1080.0));
+        }
+        let after = doc.world_bounds(child).unwrap().x0;
+        assert!((after - left).abs() < 1e-9, "left edge moved from {left} to {after}");
+    }
+}
+
+#[test]
 fn a_preset_resizes_nested_frames_in_either_selection_order_as_one_edit() {
     for child_first in [true, false] {
         let mut s = Session::new();

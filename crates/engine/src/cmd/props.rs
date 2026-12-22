@@ -1,6 +1,6 @@
 //! Property editing: `node.set` and the shorthand keys every surface uses.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use figcraft_color::{Color, Paint};
 use figcraft_doc::{
@@ -556,7 +556,7 @@ fn apply_geometry(
     props: &Map<String, Value>,
     (k, v): (&str, &Value),
     path_offset: &mut (f64, f64),
-    explicit: &BTreeSet<NodeId>,
+    explicit: &mut BTreeMap<NodeId, Option<Point>>,
 ) -> Result<bool> {
     match k {
         "path" => {
@@ -1313,11 +1313,17 @@ fn apply_variable(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value)
 
 /// Apply a property map to one node. `x`/`y` are relative to the parent.
 pub fn apply(cmd: &str, doc: &mut Document, id: NodeId, props: &Map<String, Value>) -> Result<()> {
-    apply_except(cmd, doc, id, props, &BTreeSet::new())
+    apply_except(cmd, doc, id, props, &mut BTreeMap::new())
 }
 
 /// Apply properties without resizing descendants whose sizes the same edit sets explicitly.
-pub(super) fn apply_except(cmd: &str, doc: &mut Document, id: NodeId, props: &Map<String, Value>, explicit: &BTreeSet<NodeId>) -> Result<()> {
+pub(super) fn apply_except(
+    cmd: &str,
+    doc: &mut Document,
+    id: NodeId,
+    props: &Map<String, Value>,
+    explicit: &mut BTreeMap<NodeId, Option<Point>>,
+) -> Result<()> {
     layout_keys_beside_none(cmd, props)?;
     let mut unknown = Vec::new();
     let mut keys: Vec<(&String, &Value)> = props.iter().collect();
@@ -1734,10 +1740,10 @@ pub fn restore_worlds(doc: &mut Document, worlds: &[(NodeId, Affine)]) -> Result
 }
 
 pub fn resize_node(doc: &mut Document, id: NodeId, w: f64, h: f64) -> Result<()> {
-    resize_node_except(doc, id, w, h, &BTreeSet::new())
+    resize_node_except(doc, id, w, h, &mut BTreeMap::new())
 }
 
-fn resize_node_except(doc: &mut Document, id: NodeId, w: f64, h: f64, explicit: &BTreeSet<NodeId>) -> Result<()> {
+fn resize_node_except(doc: &mut Document, id: NodeId, w: f64, h: f64, explicit: &mut BTreeMap<NodeId, Option<Point>>) -> Result<()> {
     let n = doc.get(id)?;
     let (ow, oh) = (n.width, n.height);
     let group = n.kind.bounds_follow_children();
