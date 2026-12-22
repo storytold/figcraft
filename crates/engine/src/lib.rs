@@ -676,6 +676,8 @@ mod multi_select_depth_tests;
 #[cfg(test)]
 mod nested_override_tests;
 #[cfg(test)]
+mod nested_prop_errors_tests;
+#[cfg(test)]
 mod node_create_tree_tests;
 #[cfg(test)]
 mod node_find_tests;
