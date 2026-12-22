@@ -706,3 +706,102 @@ fn a_gesture_after_editing_was_left_keeps_the_typing() {
     assert_eq!(data(&s, id).characters, "Hello!");
     assert_eq!(s.ds().unwrap().history.undo.len(), steps + 1, "the typing is a step");
 }
+
+/// Typing ended by a batch that also edits another page is a step of the typing alone: its page's
+/// undo is never another page's (#3925).
+#[test]
+fn typing_ended_by_a_batch_stays_a_step_of_its_own_page() {
+    let (mut s, id) = setup("Hello");
+    let first = s.page().unwrap();
+    s.execute("page.add", &json!({"name": "B"})).unwrap();
+    let rect = crate::params::id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"]).unwrap();
+    let b = s.page().unwrap();
+    s.execute("page.select", &json!({"id": first})).unwrap();
+    begin(&mut s, id, Some(5), false).unwrap();
+    insert(&mut s, "!").unwrap();
+    let batch = json!({"commands": [
+        {"command": "edit.delete", "params": {"ids": [id]}},
+        {"command": "node.set", "params": {"id": rect, "props": {"name": "Renamed"}}},
+    ]});
+    s.execute("command.batch", &batch).unwrap();
+    s.execute("edit.undo", &json!({"scope": "file"})).unwrap();
+    assert_eq!(data(&s, id).characters, "Hello!", "the batch alone is taken back");
+    // The other page's undo takes back its own step, the rectangle, and leaves the typing.
+    s.execute("page.select", &json!({"id": b})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().node(rect).is_none());
+    assert_eq!(data(&s, id).characters, "Hello!");
+}
+
+/// A batch that makes a text, types in it and leaves it is one step, which undo takes back for
+/// good (#3925).
+#[test]
+fn a_batch_that_begins_and_leaves_editing_is_one_step() {
+    let mut s = Session::new();
+    let steps = s.ds().unwrap().history.undo.len();
+    let batch = json!({"commands": [
+        {"command": "text.create", "params": {"text": "Hello", "x": 0, "y": 0}},
+        {"command": "text.edit.begin", "params": {"id": {"$step": 0}, "caret": 5}},
+        {"command": "text.edit.insert", "params": {"text": "!"}},
+        {"command": "select.none", "params": {}},
+    ]});
+    let r = s.execute("command.batch", &batch).unwrap();
+    let id = crate::params::id_of(&r[0]["id"]).unwrap();
+    assert_eq!(data(&s, id).characters, "Hello!");
+    let ds = s.ds().unwrap();
+    assert!(ds.interaction.is_none(), "no gesture is left open");
+    assert_eq!(ds.history.undo.len(), steps + 1, "one step");
+    s.undo().unwrap();
+    assert!(s.doc().unwrap().node(id).is_none());
+    s.undo().unwrap();
+    assert!(s.doc().unwrap().node(id).is_none(), "nothing brings it back");
+}
+
+/// A batch that deletes the text being edited and then fails leaves editing as it was.
+#[test]
+fn a_failed_batch_leaves_the_text_being_edited_as_it_was() {
+    let (mut s, id) = setup("Hello");
+    let steps = s.ds().unwrap().history.undo.len();
+    begin(&mut s, id, Some(5), false).unwrap();
+    insert(&mut s, "!").unwrap();
+    let batch = json!({"commands": [
+        {"command": "edit.delete", "params": {"ids": [id]}},
+        {"command": "node.set", "params": {"id": 999_999, "props": {"name": "Gone"}}},
+    ]});
+    assert!(s.execute("command.batch", &batch).is_err());
+    assert_eq!(s.ds().unwrap().text_edit.as_ref().map(|te| te.id), Some(id), "still editing");
+    insert(&mut s, "?").unwrap();
+    end(&mut s).unwrap();
+    assert_eq!(data(&s, id).characters, "Hello!?");
+    assert_eq!(s.ds().unwrap().history.undo.len(), steps + 1, "the typing is one step");
+}
+
+/// Going to another page ends editing there and then: the typing is a step, and no gesture is left
+/// open to hold auto-save or later edits (#3925).
+#[test]
+fn going_to_another_page_ends_editing_at_once() {
+    let (mut s, id) = setup("Hello");
+    let first = s.page().unwrap();
+    s.execute("page.add", &json!({"name": "B"})).unwrap();
+    s.execute("page.select", &json!({"id": first})).unwrap();
+    let steps = s.ds().unwrap().history.undo.len();
+    begin(&mut s, id, Some(5), false).unwrap();
+    insert(&mut s, "!").unwrap();
+    s.execute("view.nextPage", &json!({})).unwrap();
+    let ds = s.ds().unwrap();
+    assert!(ds.text_edit.is_none() && ds.interaction.is_none(), "editing ends with its page");
+    assert_eq!(ds.history.undo.len(), steps + 1, "the typing is a step");
+    s.execute("view.prevPage", &json!({})).unwrap();
+    begin(&mut s, id, Some(6), false).unwrap();
+    insert(&mut s, "?").unwrap();
+    s.execute("page.add", &json!({"name": "C"})).unwrap();
+    let ds = s.ds().unwrap();
+    assert!(ds.text_edit.is_none() && ds.interaction.is_none(), "and with a page added");
+    assert_eq!(ds.history.undo.len(), steps + 3, "the typing and the page added are a step each");
+    assert_eq!(data(&s, id).characters, "Hello!?");
+    // Editing a text of another page by command shows that page, so editing goes on there.
+    s.execute("text.edit.begin", &json!({"id": id, "caret": 7})).unwrap();
+    assert_eq!(s.page().unwrap(), first);
+    s.execute("text.edit.insert", &json!({"text": "."})).unwrap();
+    assert_eq!(data(&s, id).characters, "Hello!?.");
+}

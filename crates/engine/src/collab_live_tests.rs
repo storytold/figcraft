@@ -299,6 +299,26 @@ fn a_group_of_commands_syncs_as_one_step() {
     assert!(room.server.replica() == &start, "all three are taken back");
 }
 
+/// Typing ended by deleting its text syncs as a step of its own before the delete (#3925).
+#[test]
+fn typing_ended_by_deleting_its_text_is_a_step_of_its_own() {
+    let mut room = Room::new(base(), 2, 7);
+    let t = crate::params::id_of(&room.s(0).execute("text.create", &json!({"text": "Hello", "x": 0, "y": 0})).unwrap()["id"]).unwrap();
+    room.settle();
+    let s = room.s(0);
+    crate::textedit::begin(s, t, Some(5), false).unwrap();
+    crate::textedit::insert(s, "!").unwrap();
+    s.execute("edit.delete", &json!({"ids": [t]})).unwrap();
+    room.settle();
+    room.check();
+    assert_eq!(room.s(0).status()["undo"], 3, "the text, the typing and the delete");
+    room.s(0).execute("edit.undo", &json!({})).unwrap();
+    room.settle();
+    room.check();
+    let text = room.server.document().node(t).and_then(|n| n.kind.text().map(|d| d.characters.clone()));
+    assert_eq!(text.as_deref(), Some("Hello!"), "the delete alone is taken back");
+}
+
 #[test]
 fn an_undo_waits_for_its_edit_and_shows_at_once() {
     let mut room = Room::new(base(), 2, 6);

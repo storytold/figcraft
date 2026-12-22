@@ -104,6 +104,30 @@ fn the_text_on_a_path_tool_types_new_text_onto_the_path_it_clicks() {
     assert!(doc.node(v).is_some() && doc.node(t).is_none(), "one undo step brings the path back");
 }
 
+/// Text typed onto a path and deleted (an agent's batch) ends its editing session there: a later
+/// edit is a step of its own, and a gesture cancelled afterwards takes none of them back (#3925).
+#[test]
+fn deleting_text_typed_onto_a_path_ends_its_editing_session() {
+    let mut s = Session::new();
+    let r = id(s.execute("shape.rectangle", &json!({"x": 300, "y": 0, "width": 10, "height": 10})).unwrap());
+    s.execute("vector.create", &json!({"path": "M0 0 L200 0", "x": 40, "y": 100})).unwrap();
+    s.set_tool(crate::tools::ToolId::TextOnPath);
+    click(&mut s, 90.0, 103.0);
+    let t = editing(&s).expect("typing starts on the path");
+    crate::textedit::insert(&mut s, "Along").unwrap();
+    s.execute("command.batch", &json!({"commands": [{"command": "edit.delete", "params": {"ids": [t]}}]})).unwrap();
+    s.execute("node.set", &json!({"id": r, "props": {"name": "Later"}})).unwrap();
+    assert!(s.ds().unwrap().interaction.is_none(), "no gesture is left to hold the file's edits");
+    s.begin_interaction("Move").unwrap();
+    s.cancel_interaction().unwrap();
+    assert_eq!(s.doc().unwrap().node(r).unwrap().name, "Later");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_ne!(s.doc().unwrap().node(r).unwrap().name, "Later", "the rename is a step of its own");
+    s.execute("edit.undo", &json!({})).unwrap();
+    let text = s.doc().unwrap().node(t).and_then(|n| n.kind.text().map(|d| d.characters.clone()));
+    assert_eq!(text.as_deref(), Some("Along"), "undoing the delete brings the typed text back");
+}
+
 #[test]
 fn a_shape_in_front_whose_path_is_away_from_the_click_does_not_hide_the_path_behind() {
     let mut s = Session::new();

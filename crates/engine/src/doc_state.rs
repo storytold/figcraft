@@ -191,6 +191,9 @@ pub struct Interaction {
     /// its own, and the gesture starts again after it: the gesture's edits so far are dropped for
     /// it to make again ([`Session::begin_settling_interaction`](crate::Session::begin_settling_interaction)).
     pub settles: bool,
+    /// The gesture holds a text's editing session, whatever it was begun as (a text put on a
+    /// path): it ends as soon as that text is no longer edited.
+    pub edits_text: bool,
 }
 
 /// The text being edited on the canvas.
@@ -669,8 +672,9 @@ impl DocState {
         self.selection.retain(|id| doc.contains(*id) && doc.page_of(*id) == Some(page) && *id != page);
         let mut seen = BTreeSet::new();
         self.selection.retain(|id| seen.insert(*id));
+        // Text editing ends once its text is gone or another page shows.
         if let Some(te) = &self.text_edit
-            && !doc.contains(te.id)
+            && doc.page_of(te.id) != Some(page)
         {
             self.text_edit = None;
         }

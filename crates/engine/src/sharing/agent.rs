@@ -224,6 +224,8 @@ impl Session {
         if shown != was {
             ds.revision += 1;
         }
+        // Typing on the page left is a step of its own, never a gesture left open.
+        self.end_left_text_session(f.doc, &doc, was.0);
         // An explicit choice of file this command made counts from here only when it kept this
         // one in front; otherwise the check ends following.
         let chosen = if self.ds().is_ok_and(|d| d.uid == f.doc) { chosen } else { f.chosen };

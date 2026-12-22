@@ -19,6 +19,10 @@ struct GroupDocCheckpoint {
     group_step: Option<usize>,
     /// A rolled-back `image.syncEdits` must leave its saves to be taken in again.
     image_edits: Vec<cmd::image::ImageEdit>,
+    /// The text being edited and the gesture open: a failed group leaves editing as it was, and a
+    /// successful one tells typing from before it from a session it began.
+    text_edit: Option<crate::doc_state::TextEdit>,
+    interaction: Option<Interaction>,
 }
 
 struct GroupCheckpoint {
@@ -90,6 +94,7 @@ impl Session {
                 selection: ds.selection.clone(),
                 moved_by: None,
                 settles: false,
+                edits_text: false,
                 control_click: None,
             });
         }
@@ -104,8 +109,15 @@ impl Session {
         let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid).filter(|d| left_text_session(d)) else { return };
         let Some(it) = ds.interaction.take() else { return };
         ds.revision += 1;
-        if !Arc::ptr_eq(&it.doc, at) && *it.doc != **at {
-            self.record(uid, Some(&it.label), it.doc, it.selection, page);
+        if Arc::ptr_eq(&it.doc, at) || *it.doc == **at {
+            return;
+        }
+        // The step is the typing alone, recorded (and in a live session synced) with the file
+        // shown as the typing left it; what left it is recorded after, as a step of its own.
+        let shown = (std::mem::replace(&mut ds.doc, at.clone()), std::mem::replace(&mut ds.page, page));
+        self.record(uid, Some(&it.label), it.doc, it.selection, page);
+        if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) {
+            (ds.doc, ds.page) = shown;
         }
     }
 
@@ -536,9 +548,14 @@ impl Session {
                 ds.history.limit = saved.limit;
                 if label.is_some() {
                     ds.history.group_step = saved.group_step;
-                    // The group left the text being edited (deleted it): the typing before it is a
-                    // step of its own, and the group's follows.
-                    let ends_typing = at_root && left_text_session(ds);
+                    // The group left the text being edited (deleted it): typing from before it is a
+                    // step of its own, and the group's follows; a session it began is in its step.
+                    let left_session = at_root && left_text_session(ds);
+                    let began_before = |it: &Interaction| saved.interaction.as_ref().is_some_and(|b| b.edits_text && Arc::ptr_eq(&b.doc, &it.doc));
+                    if left_session && !ds.interaction.as_ref().is_some_and(began_before) {
+                        ds.interaction = None;
+                    }
+                    let ends_typing = left_session && ds.interaction.is_some();
                     if !Arc::ptr_eq(&saved.doc, &ds.doc) && (ds.interaction.is_none() || ends_typing) {
                         let doc = crate::fonts::fitted(&saved.doc, &stand_ins);
                         // Text refit to a changed stand-in alone is no edit: no step of its own.
@@ -601,6 +618,8 @@ impl Session {
                 limit: ds.history.limit,
                 group_step: ds.history.group_step,
                 image_edits: ds.image_edits.clone(),
+                text_edit: ds.text_edit.clone(),
+                interaction: ds.interaction.clone(),
             })
             .collect();
         let before = GroupCheckpoint {
@@ -652,6 +671,8 @@ impl Session {
                 ds.history.limit = saved.limit;
                 ds.history.group_step = saved.group_step;
                 ds.image_edits = saved.image_edits;
+                ds.text_edit = saved.text_edit;
+                ds.interaction = saved.interaction;
                 cmd::image::forget_own_writes(ds);
             }
         }
@@ -681,7 +702,7 @@ impl Session {
 
 /// The editing session of a text is still open while that text is no longer edited.
 fn left_text_session(ds: &DocState) -> bool {
-    ds.text_edit.is_none() && ds.interaction.as_ref().is_some_and(|it| it.label == crate::textedit::SESSION)
+    ds.text_edit.is_none() && ds.interaction.as_ref().is_some_and(|it| it.edits_text)
 }
 
 /// The step undo or redo of one page takes (see [`pick_for_page`]).
