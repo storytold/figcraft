@@ -267,10 +267,12 @@ fn render_tile(cx: &mut Ctx, pat: &usvg::Pattern, tile: Affine) -> Option<Tile> 
     let limit = MAX_TILE / rw.max(rh);
     // The pixel sides are whole numbers: a scale that rounds them so the placed tile is scaled
     // differently on the two axes can't be repeated, so a scale that works is kept as it is.
-    let [a, _, _, d, ..] = tile.as_coeffs();
+    // Each axis's scale is the length of its column, so a mirrored or rotated tile is measured too.
+    let [a, b, c, d, ..] = tile.as_coeffs();
+    let (ax, ay) = (a.hypot(b), c.hypot(d));
     let even = |k: f64| {
-        let (sx, sy) = (a * rw / (rw * k).ceil().max(1.0), d * rh / (rh * k).ceil().max(1.0));
-        (sx - sy).abs() <= 1e-6 * sx.abs()
+        let (sx, sy) = (ax * rw / (rw * k).ceil().max(1.0), ay * rh / (rh * k).ceil().max(1.0));
+        (sx - sy).abs() <= 1e-6 * sx
     };
     let bucket = 2f64.powf(raw.log2().ceil()).min(limit);
     let k = if !even(bucket) && even(raw.min(limit)) { raw.min(limit) } else { bucket };
