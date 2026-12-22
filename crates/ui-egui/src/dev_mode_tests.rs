@@ -158,8 +158,13 @@ fn click(u: &mut crate::layers_drag_tests::Ui, at: Pos2) {
 
 /// The playground's dropdown for property `name`, scrolled into view.
 fn playground_combo(u: &mut crate::layers_drag_tests::Ui, name: &str) -> Option<Node> {
+    playground_control(u, Role::ComboBox, name)
+}
+
+/// The playground's control with `role` for property `name`, scrolled into view.
+fn playground_control(u: &mut crate::layers_drag_tests::Ui, role: Role, name: &str) -> Option<Node> {
     for _ in 0..20 {
-        let combo = tree(u).into_iter().find(|n| n.role() == Role::ComboBox && n.label() == Some(name))?;
+        let combo = tree(u).into_iter().find(|n| n.role() == role && n.label() == Some(name))?;
         if centre(&combo).y < 860.0 {
             return Some(combo);
         }
@@ -257,6 +262,66 @@ fn the_playground_slot_menu_searches_and_keeps_what_was_tried_when_a_pick_is_ref
     let at = centre(&playground_combo(&mut u, "Content").unwrap());
     click(&mut u, at);
     assert!(shown(&mut u, &before, "Ring") && !shown(&mut u, &before, "Chip"));
+}
+
+#[test]
+fn the_playground_switches_to_a_variant_that_has_a_tried_text_name_as_a_slot() {
+    use crate::component_swap_search_tests::{key, typed};
+    // A "Tile" set whose Kind=Text has a text property "Content" and Kind=Slot a slot "Content",
+    // a "Chip" component, and an instance of Kind=Text.
+    let (mut s, mut comps) = (Session::new(), Vec::new());
+    let chip = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 40, "height": 20, "name": "Chip"})).unwrap());
+    id(&s.execute("component.create", &json!({"ids": [chip]})).unwrap());
+    for (i, kind) in ["Text", "Slot"].into_iter().enumerate() {
+        let f =
+            id(&s.execute("frame.create", &json!({"x": 400 * i, "y": 100, "width": 300, "height": 200, "name": format!("Kind={kind}")})).unwrap());
+        let inner = if kind == "Text" {
+            json!({"text": "Hello", "x": 10, "y": 110, "parent": f})
+        } else {
+            json!({"x": 10, "y": 110, "width": 200, "height": 100, "parent": f, "name": "Content"})
+        };
+        let inner = id(&s.execute(if kind == "Text" { "text.create" } else { "frame.create" }, &inner).unwrap());
+        let c = id(&s.execute("component.create", &json!({"ids": [f]})).unwrap());
+        if kind == "Text" {
+            s.execute("component.addProperty", &json!({"id": c, "name": "Content", "type": "text", "default": "Hello"})).unwrap();
+            s.execute("component.bindProperty", &json!({"id": inner, "property": "Content", "field": "characters"})).unwrap();
+        } else {
+            s.execute("component.makeSlot", &json!({"id": inner})).unwrap();
+        }
+        comps.push(c);
+    }
+    s.execute("component.combineVariants", &json!({"ids": comps})).unwrap();
+    let inst = id(&s.execute("instance.create", &json!({"component": comps[0], "x": 0, "y": 400})).unwrap());
+    s.execute("select.set", &json!({"ids": [inst]})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    u.app.ui.right_tab = crate::RightTab::Inspect;
+    u.ctx.enable_accesskit();
+    // Try a text on Kind=Text.
+    let field = |u: &mut crate::layers_drag_tests::Ui| playground_control(u, Role::TextInput, "Content");
+    let at = centre(&field(&mut u).expect("the text field"));
+    click(&mut u, at);
+    typed(&mut u, "Hi");
+    key(&mut u, Key::Enter);
+    let tried = field(&mut u).and_then(|n| n.value().map(str::to_string));
+    assert!(tried.as_deref().is_some_and(|v| v.contains("Hi")), "{tried:?}");
+    // Switch to Kind=Slot: the text isn't sent to the slot, so the variant is shown.
+    let before: Vec<Pos2> = tree(&mut u).iter().filter(|n| n.label().is_some()).map(centre).collect();
+    let at = centre(&playground_combo(&mut u, "Kind").expect("the variant dropdown"));
+    click(&mut u, at);
+    let item = tree(&mut u).into_iter().find(|n| n.label() == Some("Slot") && !before.contains(&centre(n))).expect("Slot in the menu");
+    click(&mut u, centre(&item));
+    let refused = |u: &mut crate::layers_drag_tests::Ui| {
+        tree(u).into_iter().any(|n| n.role() == Role::Status && n.label().is_some_and(|l| l.contains("`Content`")))
+    };
+    assert!(!refused(&mut u), "nothing refused");
+    assert_eq!(playground_combo(&mut u, "Kind").unwrap().value(), Some("Slot"));
+    // The slot is filled without a reset.
+    let at = centre(&playground_combo(&mut u, "Content").expect("the slot dropdown"));
+    click(&mut u, at);
+    typed(&mut u, "chip");
+    key(&mut u, Key::Enter);
+    assert_eq!(playground_combo(&mut u, "Content").unwrap().value(), Some("Chip"));
+    assert!(!refused(&mut u));
 }
 
 #[test]
