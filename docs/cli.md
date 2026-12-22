@@ -374,15 +374,17 @@ by earlier steps, such as a `file.saveAs` step with a path, remain on disk.
 
 `--check` only checks the script, so one call finds every mistake in it. Every step runs, also
 after one fails: a failed step is taken back alone, as in a `command.batch` with
-`"onError": "continue"`, and the result lines report every step. A malformed step (no `command`,
-`params` that aren't an object) or an `as` an earlier step has fails alone. No file is written: not
-`--out`, nor what a step saves or exports. Such a step fails where the write would (a missing
-folder, a file in the way) and otherwise reports success; a folder it would create counts as there
-for later steps. `icons.download` and `font.download` check their step but start no download. Steps
-that reach a server still do. stderr lists each failure with its step and command, a nested
-`command.batch` with `"onError": "continue"` its own steps as `11.0`. Equal errors are listed
-together, and a step that fails only because it refers (`$step`, `$ref`) to a failed step says so,
-its result line naming that step in `blockedBy`. The command exits 1 when a step failed:
+`"onError": "continue"`, and the result lines report every step. A malformed step (a JSON line that
+doesn't parse, no `command`, `params` that aren't an object) or an `as` an earlier step has fails
+without running and keeps its place. No file is written: not `--out`, nor what a step saves or
+exports. Such a step fails where the write would (a missing folder, a file in the way) and otherwise
+reports success; a folder or file it would create counts as there for later steps.
+`icons.download` and `font.download` check their step but start no download. Steps that reach a
+server still do. stderr lists each failure with its step and command, and every step of a nested
+`command.batch` as `11.0`, `11.1`; without `"onError": "continue"` the nested batch also fails
+when one of its steps did. Equal errors are listed together, and a step that fails only because it
+refers (`$step`, `$ref`) to a failed step says so, its result line naming that step in
+`blockedBy`. The command exits 1 when a step failed:
 
 ```text
 error: step 1 (no.such): unknown command `no.such`

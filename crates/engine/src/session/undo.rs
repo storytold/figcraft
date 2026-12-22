@@ -412,31 +412,37 @@ impl Session {
     pub(crate) fn batch_continue(&mut self, label: &str, steps: &[BatchStep]) -> Result<Vec<Value>> {
         let mut scope = BatchScope::new(steps)?;
         let (outcomes, reported) = self.grouped(label, |s| {
-            let mut outcomes = Vec::with_capacity(steps.len());
-            for (i, step) in steps.iter().enumerate() {
-                let outcome = match s.checkpointed(None, |s| s.execute_batch_step(&scope, &step.command, &step.params)) {
-                    Ok(v) => {
-                        let reported = s.plugins.reported.take();
-                        scope.push_reporting(v.clone(), reported);
-                        json!({"step": i, "command": step.command, "ok": true, "result": v})
-                    }
-                    Err(EngineError::Waiting) => return Err(EngineError::Waiting),
-                    Err(e) => {
-                        let mut outcome = json!({"step": i, "command": step.command, "ok": false, "error": e.to_string()});
-                        // It failed only because it refers to a step that failed.
-                        if let Some(n) = scope.take_blocked() {
-                            outcome["blockedBy"] = json!(n);
-                        }
-                        scope.push_failed();
-                        outcome
-                    }
-                };
-                outcomes.push(outcome);
-            }
+            let outcomes = steps.iter().map(|step| s.batch_step_outcome(&mut scope, &step.command, &step.params)).collect::<Result<_>>()?;
             Ok((outcomes, scope.reported()))
         })?;
         self.plugins.reported = Some(crate::plugins::Reported::Outcomes(reported));
         Ok(outcomes)
+    }
+
+    /// The next step of a batch run with `"onError": "continue"`, as [`Session::batch_step`] does
+    /// it, but a step that fails is rolled back alone and joins `scope` as failed: its outcome,
+    /// `{step, command, ok, result}` or `{step, command, ok: false, error, blockedBy?}`, where
+    /// `blockedBy` is the failed step it failed only for referring to. Only an error that ends the
+    /// whole batch (waiting for an answer) is an `Err`.
+    pub fn batch_step_outcome(&mut self, scope: &mut BatchScope, cmd: &str, params: &Value) -> Result<Value> {
+        let i = scope.next_step();
+        Ok(match self.checkpointed(None, |s| s.execute_batch_step(scope, cmd, params)) {
+            Ok(v) => {
+                let reported = self.plugins.reported.take();
+                scope.push_reporting(v.clone(), reported);
+                json!({"step": i, "command": cmd, "ok": true, "result": v})
+            }
+            Err(EngineError::Waiting) => return Err(EngineError::Waiting),
+            Err(e) => {
+                let mut outcome = json!({"step": i, "command": cmd, "ok": false, "error": e.to_string()});
+                // It failed only because it refers to a step that failed.
+                if let Some(n) = scope.take_blocked() {
+                    outcome["blockedBy"] = json!(n);
+                }
+                scope.push_failed();
+                outcome
+            }
+        })
     }
 
     /// The next step of a batch: the references in `params` resolve against `scope` (the steps
@@ -466,6 +472,10 @@ impl Session {
     }
 
     fn execute_batch_step(&mut self, scope: &BatchScope, cmd: &str, params: &Value) -> Result<Value> {
+        // Before the references, so an unknown command isn't reported as one referring to a failed step.
+        if crate::find_command(cmd).is_none() {
+            return Err(EngineError::UnknownCommand(cmd.to_string()).at_step(scope.next_step()));
+        }
         let p = if cmd == "command.batch" { params.clone() } else { scope.resolve(params)? };
         // Say which step failed; a nested batch names its own steps.
         self.execute(cmd, &p).map_err(|e| if cmd == "command.batch" { e } else { e.at_step(scope.next_step()) })

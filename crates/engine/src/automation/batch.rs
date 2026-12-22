@@ -94,8 +94,9 @@ pub struct BatchScope {
     failed: HashSet<usize>,
     /// The plugin panels each step's result reports, kept out of the results that references read.
     reported: Vec<Option<crate::plugins::Reported>>,
-    /// The failed step the last [`Self::resolve`] stopped at a reference to, until taken.
-    blocked: std::cell::Cell<Option<usize>>,
+    /// The first failed step the last [`Self::resolve`] met a reference to (and how the reference
+    /// named it), until taken.
+    blocked: std::cell::RefCell<Option<(usize, String)>>,
 }
 
 impl BatchScope {
@@ -125,8 +126,8 @@ impl BatchScope {
         self.results.len()
     }
 
-    #[cfg(test)]
-    pub(crate) fn push(&mut self, result: Value) {
+    /// Record the next step's result, for a caller that ran it itself.
+    pub fn push(&mut self, result: Value) {
         self.push_reporting(result, None);
     }
 
@@ -136,7 +137,8 @@ impl BatchScope {
         self.reported.push(reported);
     }
 
-    pub(crate) fn push_failed(&mut self) {
+    /// Record that the next step failed: a reference to it fails as one to a failed step.
+    pub fn push_failed(&mut self) {
         // Keep positions even after a failure; a successful null result is not a failed step.
         self.failed.insert(self.next_step());
         self.results.push(Value::Null);
@@ -145,7 +147,7 @@ impl BatchScope {
 
     /// The failed step whose reference made the last [`Self::resolve`] fail, if that was why.
     pub(crate) fn take_blocked(&self) -> Option<usize> {
-        self.blocked.take()
+        self.blocked.take().map(|(n, _)| n)
     }
 
     /// The plugin panels the steps' results report, one entry per step.
@@ -153,10 +155,19 @@ impl BatchScope {
         self.reported.clone()
     }
 
-    /// `params` of the next step with every reference in it replaced.
+    /// `params` of the next step with every reference in it replaced. A mistake of the params' own
+    /// is reported before a reference to a failed step, which would hide it.
     pub(crate) fn resolve(&self, params: &Value) -> Result<Value> {
         let mut left = MAX_EXPANDED;
-        self.resolve_in(params, 0, &mut left)
+        self.blocked.take();
+        let resolved = self.resolve_in(params, 0, &mut left);
+        if resolved.is_err() {
+            self.blocked.take();
+        }
+        match &*self.blocked.borrow() {
+            Some((_, who)) => Err(bad("command.batch", format!("step {}: references {who}, which failed", self.next_step()))),
+            None => resolved,
+        }
     }
 
     /// `left`: how much referenced data one step's params may still copy in.
@@ -202,15 +213,16 @@ impl BatchScope {
             }
             (n, format!("step {n} (\"{name}\")"))
         };
-        if self.failed.contains(&n) {
-            self.blocked.set(Some(n));
-            return Err(fail(format!("references {who}, which failed")));
-        }
         let path = match o.get("field") {
             None => "id",
             Some(Value::String(f)) => f.as_str(),
             Some(_) => return Err(fail("`field` must be a string".into())),
         };
+        if self.failed.contains(&n) {
+            // Resolving goes on, for a mistake that fails the step whatever step `n` did.
+            self.blocked.borrow_mut().get_or_insert((n, who));
+            return Ok(Value::Null);
+        }
         let result = self.results.get(n).ok_or_else(|| fail(format!("{who} has no result")))?;
         let value = lookup(result, path).map_err(|why| fail(format!("{who}'s result has no `{path}`{why}")))?;
         // Counted before copying: a few references to one big result can't multiply it.

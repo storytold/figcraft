@@ -556,22 +556,28 @@ pub fn render(file: &str, out: &str, scale: f64, page: Option<&str>, io: &mut Io
     Ok(0)
 }
 
-/// A script's steps as written: a JSON array, `{"commands": [...]}`, or JSON lines.
-fn script_values(text: &str) -> Result<Vec<Value>, String> {
+/// A script's steps as written: a JSON array, `{"commands": [...]}`, or JSON lines, where a line
+/// that isn't JSON is a step that says so.
+fn script_values(text: &str) -> Result<Vec<Result<Value, String>>, String> {
     Ok(match serde_json::from_str::<Value>(text) {
-        Ok(Value::Array(a)) => a,
+        Ok(Value::Array(a)) => a.into_iter().map(Ok).collect(),
         Ok(Value::Object(o)) if o.contains_key("commands") => {
-            o.get("commands").and_then(Value::as_array).cloned().ok_or("`commands` must be an array")?
+            o.get("commands").and_then(Value::as_array).ok_or("`commands` must be an array")?.iter().cloned().map(Ok).collect()
         }
-        Ok(v @ Value::Object(_)) => vec![v],
+        Ok(v @ Value::Object(_)) => vec![Ok(v)],
         Ok(_) => return Err("a script is an array of {\"command\", \"params\"} objects".into()),
         Err(_) => text
             .lines()
             .enumerate()
             .filter(|(_, l)| !l.trim().is_empty() && !l.trim_start().starts_with("//"))
             .map(|(i, l)| serde_json::from_str::<Value>(l).map_err(|e| format!("line {}: {e}", i + 1)))
-            .collect::<Result<_, _>>()?,
+            .collect(),
     })
+}
+
+/// What the steps `values` hold, or what is wrong with each.
+fn script_steps(values: &[Result<Value, String>]) -> Vec<Result<BatchStep, String>> {
+    values.iter().enumerate().map(|(i, v)| v.as_ref().map_err(Clone::clone).and_then(|v| script_step(i, v))).collect()
 }
 
 /// Step `i` of a script, `s` as written.
@@ -611,7 +617,7 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
     let script = if script == "-" { "standard input" } else { script };
     let text = String::from_utf8(bytes).map_err(|_| CliError::Failed(format!("{script}: not UTF-8")))?;
     let values = script_values(&text).map_err(|e| CliError::Failed(format!("{script}: {e}")))?;
-    let steps: Vec<Result<BatchStep, String>> = values.iter().enumerate().map(|(i, v)| script_step(i, v)).collect();
+    let steps = script_steps(&values);
     // A check lists a malformed step with the rest; a run stops at it before anything opens.
     if let (false, Some(Err(e))) = (check, steps.iter().find(|step| step.is_err())) {
         return Err(CliError::Failed(format!("{script}: {e}")));
@@ -626,7 +632,7 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
         None => (Session::new(), 0),
     };
     if check {
-        return figcraft_engine::file_access::writes_held(|| check_script(&mut s, script, &values, &steps, io));
+        return figcraft_engine::file_access::writes_held(|| check_script(&mut s, script, &values, io));
     }
     let steps: Vec<BatchStep> = steps.into_iter().flatten().collect();
     // One undo step and all-or-nothing, the way the same commands behave through `command.batch`
@@ -676,61 +682,15 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
 type Failure = (String, String, String);
 
 /// `run --check`, called with writes held: every step runs as in `command.batch` with
-/// `"onError": "continue"` (a failed step alone is taken back), one result line each. `values` are
-/// the steps as written and `steps` what they hold: a malformed step, or one whose `as` an earlier
-/// step has, fails alone. Each failure, also of a nested batch's steps, is listed on stderr, equal
+/// `"onError": "continue"` (a failed step alone is taken back), one result line each; `values` are
+/// the steps as written. Each failure, also of a nested batch's steps, is listed on stderr, equal
 /// ones together; a step that failed only because it refers to a step that failed says so instead.
 /// Exit 1 when a step failed.
-fn check_script(s: &mut Session, script: &str, values: &[Value], steps: &[Result<BatchStep, String>], io: &mut Io) -> CliResult<i32> {
-    // What is wrong with a step before it runs.
-    let mut early: Vec<Option<String>> = vec![None; steps.len()];
-    let mut named: HashMap<String, usize> = HashMap::new();
-    let mut commands = Vec::with_capacity(steps.len());
-    for (i, (step, raw)) in steps.iter().zip(values).enumerate() {
-        let mut name = match step {
-            Ok(step) => step.name.clone(),
-            Err(e) => {
-                early[i] = Some(e.clone());
-                figcraft_engine::batch::step_name(i, raw).ok().flatten()
-            }
-        };
-        if let Some(n) = name.take() {
-            match named.get(&n) {
-                Some(first) => early[i] = early[i].take().or_else(|| Some(format!("step {i}: `as` \"{n}\" is already step {first}'s name"))),
-                None => {
-                    named.insert(n.clone(), i);
-                    name = Some(n);
-                }
-            }
-        }
-        commands.push(match step {
-            Ok(step) => json!({"command": step.command, "params": step.params, "as": name}),
-            // A malformed step runs as one that fails, so the later steps keep their numbers and a
-            // reference to it is one to a failed step.
-            Err(_) => json!({"command": "", "as": name}),
-        });
-    }
-    let batch = json!({"label": format!("run {script}"), "onError": "continue", "commands": commands});
-    let Value::Array(outcomes) = s.execute("command.batch", &batch).map_err(|e| CliError::Failed(format!("{script}: {e}")))? else {
-        return Err(CliError::Failed(format!("{script}: the steps reported no outcomes")));
-    };
+fn check_script(s: &mut Session, script: &str, values: &[Result<Value, String>], io: &mut Io) -> CliResult<i32> {
     let mut found: Vec<Failure> = Vec::new();
-    for (i, mut outcome) in outcomes.into_iter().enumerate() {
-        if let Some(early) = &early[i] {
-            let command = values[i].get("command").and_then(Value::as_str).unwrap_or_default();
-            found.push((i.to_string(), command.to_string(), without_step(i, command, early)));
-            let mut error = early.clone();
-            if steps[i].is_ok() {
-                // It ran, under no name: what else is wrong with it.
-                failures("", i, &outcome, &mut found);
-                if let Some(own) = outcome["error"].as_str() {
-                    error = format!("{error}; {own}");
-                }
-            }
-            outcome = json!({"step": i, "command": command, "ok": false, "error": error});
-        } else {
-            failures("", i, &outcome, &mut found);
-        }
+    let outcomes =
+        s.grouped(&format!("run {script}"), |s| check_steps(s, "", values, &mut found)).map_err(|e| CliError::Failed(format!("{script}: {e}")))?;
+    for outcome in outcomes {
         outln!(io, "{outcome}");
     }
     // (command, why) and where it failed so, in the order first seen.
@@ -754,24 +714,129 @@ fn check_script(s: &mut Session, script: &str, values: &[Value], steps: &[Result
     Ok(i32::from(!failed.is_empty()))
 }
 
-/// The failures of `outcome`, step `i` of a `command.batch` run with `"onError": "continue"`
-/// (`prefix` says where that batch is: `""`, or `"4."` inside step 4), added to `out`: its own, or
-/// those of the steps of a nested batch run so.
-fn failures(prefix: &str, i: usize, outcome: &Value, out: &mut Vec<Failure>) {
-    let command = outcome["command"].as_str().unwrap_or_default();
-    if outcome["ok"] == false {
-        let why = match outcome["blockedBy"].as_u64() {
-            Some(n) => format!("failed only because step {prefix}{n} failed"),
-            None => without_step(i, command, outcome["error"].as_str().unwrap_or_default()),
+/// Check `values`, the steps of one batch (`prefix` says where it is: `""`, or `"4."` inside step
+/// 4), in a scope of their own: their outcomes, each failure added to `found`. A malformed step, or
+/// one whose `as` an earlier step has, fails without running, so a reference to it is one to a
+/// failed step; a nested batch's steps are checked the same way.
+fn check_steps(s: &mut Session, prefix: &str, values: &[Result<Value, String>], found: &mut Vec<Failure>) -> figcraft_engine::Result<Vec<Value>> {
+    let steps = script_steps(values);
+    // What is wrong with each step before it runs.
+    let mut early: Vec<Option<String>> = steps.iter().map(|step| step.as_ref().err().cloned()).collect();
+    let mut named: HashMap<String, usize> = HashMap::new();
+    let mut stand_ins = Vec::with_capacity(steps.len());
+    for (i, (step, raw)) in steps.iter().zip(values).enumerate() {
+        let name = match step {
+            Ok(step) => step.name.clone(),
+            Err(_) => raw.as_ref().ok().and_then(|v| figcraft_engine::batch::step_name(i, v).ok().flatten()),
         };
-        out.push((format!("{prefix}{i}"), command.to_string(), why));
-    } else if command == "command.batch" {
-        // A nested batch run with `"onError": "continue"` returns outcomes like these.
-        let nested = outcome["result"].as_array().into_iter().flatten().enumerate();
-        for (j, inner) in nested.filter(|(j, inner)| inner["step"] == *j && inner["ok"].is_boolean() && inner["command"].is_string()) {
-            failures(&format!("{prefix}{i}."), j, inner, out);
-        }
+        let name = name.filter(|n| match named.get(n) {
+            Some(first) => {
+                early[i].get_or_insert_with(|| format!("step {i}: `as` \"{n}\" is already step {first}'s name"));
+                false
+            }
+            None => {
+                named.insert(n.clone(), i);
+                true
+            }
+        });
+        stand_ins.push(BatchStep { name, ..BatchStep::new("", json!({})) });
     }
+    let mut scope = BatchScope::new(&stand_ins)?;
+    let mut outcomes = Vec::with_capacity(steps.len());
+    for (i, step) in steps.iter().enumerate() {
+        let outcome = match (&early[i], step) {
+            (None, Ok(step)) if step.command == "command.batch" => check_batch(s, &mut scope, prefix, &step.params, found)?,
+            (None, Ok(step)) => {
+                let outcome = s.batch_step_outcome(&mut scope, &step.command, &step.params)?;
+                failure(prefix, i, &outcome, found);
+                outcome
+            }
+            (early, _) => {
+                let command = values[i].as_ref().ok().and_then(|v| v.get("command")).and_then(Value::as_str).unwrap_or_default();
+                let error = early.clone().or_else(|| step.as_ref().err().cloned()).unwrap_or_default();
+                scope.push_failed();
+                let outcome = json!({"step": i, "command": command, "ok": false, "error": error});
+                failure(prefix, i, &outcome, found);
+                outcome
+            }
+        };
+        outcomes.push(outcome);
+    }
+    Ok(outcomes)
+}
+
+/// The next step of `scope`, a nested `command.batch` with `params`, checked: each of its steps is
+/// checked as a step of the script, and, as when it runs, it fails and is taken back when one of
+/// them failed, unless its `onError` is `"continue"`. Its outcome; the failures are added to `found`.
+fn check_batch(s: &mut Session, scope: &mut BatchScope, prefix: &str, params: &Value, found: &mut Vec<Failure>) -> figcraft_engine::Result<Value> {
+    let i = scope.next_step();
+    let (continues, commands) = match batch_params(params) {
+        Ok(checked) => checked,
+        Err(error) => {
+            scope.push_failed();
+            let outcome = json!({"step": i, "command": "command.batch", "ok": false, "error": error});
+            failure(prefix, i, &outcome, found);
+            return Ok(outcome);
+        }
+    };
+    let values: Vec<Result<Value, String>> = commands.iter().cloned().map(Ok).collect();
+    let label = params.get("label").and_then(Value::as_str).unwrap_or("Batch");
+    let (mut inner, mut failed_inside) = (Vec::new(), false);
+    let checked = s.grouped(label, |s| {
+        inner = check_steps(s, &format!("{prefix}{i}."), &values, found)?;
+        // With "abort", the first failed step fails the batch and takes it back.
+        match inner.iter().find(|o| o["ok"] == false) {
+            Some(first) if !continues => {
+                failed_inside = true;
+                Err(figcraft_engine::EngineError::Other(first["error"].as_str().unwrap_or_default().to_string()))
+            }
+            _ => Ok(()),
+        }
+    });
+    Ok(match checked {
+        Ok(()) => {
+            let result = if continues { Value::Array(inner) } else { inner.into_iter().map(|o| o["result"].clone()).collect() };
+            scope.push(result.clone());
+            json!({"step": i, "command": "command.batch", "ok": true, "result": result})
+        }
+        Err(figcraft_engine::EngineError::Waiting) => return Err(figcraft_engine::EngineError::Waiting),
+        Err(e) => {
+            scope.push_failed();
+            let outcome = json!({"step": i, "command": "command.batch", "ok": false, "error": e.to_string()});
+            // A failed step inside is listed already.
+            if !failed_inside {
+                failure(prefix, i, &outcome, found);
+            }
+            outcome
+        }
+    })
+}
+
+/// A nested `command.batch`'s params as it reads them: whether its `onError` is `"continue"`, and
+/// its steps.
+fn batch_params(params: &Value) -> Result<(bool, &[Value]), String> {
+    figcraft_engine::cmd::refuse_unknown_params("command.batch", params).map_err(|e| e.to_string())?;
+    let continues = match params.get("onError").map(Value::as_str) {
+        None | Some(Some("abort")) => false,
+        Some(Some("continue")) => true,
+        Some(_) => return Err("`onError` must be \"abort\" or \"continue\"".into()),
+    };
+    let commands = params.get("commands").and_then(Value::as_array).ok_or("`commands` must be an array")?;
+    Ok((continues, commands))
+}
+
+/// `outcome`'s failure, if it is one, added to `found`: step `i` of a batch (`prefix` says where it
+/// is) that failed for a reason of its own, or only because it refers to a step that failed.
+fn failure(prefix: &str, i: usize, outcome: &Value, found: &mut Vec<Failure>) {
+    if outcome["ok"] != false {
+        return;
+    }
+    let command = outcome["command"].as_str().unwrap_or_default();
+    let why = match outcome["blockedBy"].as_u64() {
+        Some(n) => format!("failed only because step {prefix}{n} failed"),
+        None => without_step(i, command, outcome["error"].as_str().unwrap_or_default()),
+    };
+    found.push((format!("{prefix}{i}"), command.to_string(), why));
 }
 
 /// `error` without the "step i: " (or "step i (command): ") in it, so equal errors of different
@@ -898,7 +963,7 @@ mod tests {
 
     /// A script's steps, or the first thing wrong with them, as `run` without `--check` reads it.
     fn parse_script(text: &str) -> Result<Vec<BatchStep>, String> {
-        script_values(text)?.iter().enumerate().map(|(i, s)| script_step(i, s)).collect()
+        script_steps(&script_values(text)?).into_iter().collect()
     }
 
     #[test]

@@ -822,6 +822,10 @@ fn held_writes_fail_where_writes_would_and_make_nothing() {
         super::create_dir_all(made.join("deep")).unwrap();
         super::write(&deep, b"x").expect("into a folder it would have made");
         super::write(&file, b"changed").unwrap();
+        // A file it would have written is in the way of a folder there.
+        let e = super::create_dir_all(deep.join("sub")).expect_err("under a held file").to_string();
+        assert!(e.contains("is a file, not a folder"), "{e}");
+        assert!(super::write(deep.join("in.png"), b"x").is_err(), "under a held file");
     });
     assert!(!made.exists(), "no folder was made");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "in", "no file was written");

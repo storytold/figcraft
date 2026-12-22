@@ -430,8 +430,8 @@ fn a_continue_batch_rolls_back_partial_steps_and_keeps_reference_positions() {
     assert_eq!(s.doc().unwrap().node(id(&results[4]["result"])).unwrap().name, "Child");
 }
 
-/// Only a valid reference to a failed step marks a step `blockedBy`: one to itself, or one with a
-/// mistake of its own, fails for that mistake.
+/// Only a valid reference to a failed step marks a step `blockedBy`: one to itself, one with a
+/// mistake of its own, or one in a step with an unknown command, fails for that mistake.
 #[test]
 fn only_a_valid_reference_to_a_failed_step_blocks() {
     let mut s = Session::new();
@@ -443,12 +443,20 @@ fn only_a_valid_reference_to_a_failed_step_blocks() {
                 {"command": "node.set", "as": "me", "params": {"ids": [{"$ref": "me"}], "props": {"name": "x"}}},
                 {"command": "node.set", "params": {"ids": [{"$ref": "bad", "extra": 1}], "props": {"name": "x"}}},
                 {"command": "node.set", "params": {"ids": [{"$ref": "bad"}], "props": {"name": "x"}}},
-                {"command": "page.rename", "params": {"name": {"$step": 2}}}
+                {"command": "page.rename", "params": {"name": {"$step": 2}}},
+                {"command": "node.set", "params": {"ids": [{"$ref": "bad", "field": 17}], "props": {"name": "x"}}},
+                {"command": "no.other", "params": {"ids": [{"$ref": "bad"}]}},
+                {"command": "node.set", "params": {"ids": [{"$ref": "bad"}, {"$step": 99}], "props": {"name": "x"}}}
             ]}),
         )
         .unwrap();
     let blocked: Vec<&serde_json::Value> = results.as_array().unwrap().iter().map(|r| &r["blockedBy"]).collect();
-    assert_eq!(blocked, [&json!(null), &json!(null), &json!(null), &json!(0), &json!(2)], "{results}");
+    let none = &json!(null);
+    assert_eq!(blocked, [none, none, none, &json!(0), &json!(2), none, none, none], "{results}");
+    let error = |i: usize| results[i]["error"].as_str().unwrap().to_string();
+    assert!(error(5).contains("`field` must be a string"), "{}", error(5));
+    assert!(error(6).contains("unknown command"), "{}", error(6));
+    assert!(error(7).contains("`$step` 99"), "a mistake after the reference to a failed step: {}", error(7));
 }
 
 #[test]

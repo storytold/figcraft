@@ -581,21 +581,24 @@ thread_local! {
     static WRITES_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The folders a [`create_dir_all`] inside [`writes_held`] would have made.
     static HELD_FOLDERS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    /// The files a [`write`] or save inside [`writes_held`] would have written.
+    static HELD_FILES: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Run `f` with every write checked as usual (the roots, the path, the folder it goes into) but not
 /// made: nothing is written, created, renamed or removed, and a write that would work reports
-/// success. A folder `f` would create counts as there for its later writes. For a run that only
-/// checks what a script would do (`figcraft-cli run --check`).
+/// success. A folder or file `f` would create counts as there for its later writes. For a run that
+/// only checks what a script would do (`figcraft-cli run --check`).
 pub fn writes_held<R>(f: impl FnOnce() -> R) -> R {
-    struct Restore(Vec<PathBuf>);
+    struct Restore(Vec<PathBuf>, Vec<PathBuf>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            let outer = std::mem::take(&mut self.0);
-            HELD_FOLDERS.with(|d| *d.borrow_mut() = outer);
+            let (folders, files) = (std::mem::take(&mut self.0), std::mem::take(&mut self.1));
+            HELD_FOLDERS.with(|d| *d.borrow_mut() = folders);
+            HELD_FILES.with(|d| *d.borrow_mut() = files);
         }
     }
-    let _restore = Restore(HELD_FOLDERS.with(|d| d.take()));
+    let _restore = Restore(HELD_FOLDERS.with(|d| d.take()), HELD_FILES.with(|d| d.take()));
     with_flag(&WRITES_HELD, f)
 }
 
@@ -624,8 +627,11 @@ fn held_folder(path: &Path, dir: &Path, create: bool) -> Result<()> {
     let mut missing = None;
     let mut at = dir.as_path();
     while !held_is_folder(at) {
+        if HELD_FILES.with(|f| f.borrow().iter().any(|file| file == at)) {
+            return Err(not_a_folder(path, at));
+        }
         match std::fs::metadata(at) {
-            Ok(_) => return Err(EngineError::Other(format!("{}: {} is a file, not a folder", shown(path), shown(at)))),
+            Ok(_) => return Err(not_a_folder(path, at)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing = Some(at.to_path_buf()),
             // As for a write that is made: the OS would say why.
             Err(_) => return Ok(()),
@@ -650,7 +656,13 @@ fn held_file(path: &Path, resolved: &Path) -> Result<()> {
     if held_is_folder(&abs) {
         return Err(EngineError::Other(format!("{}: is a folder, not a file", shown(path))));
     }
-    abs.parent().map_or(Ok(()), |dir| held_folder(path, dir, false))
+    abs.parent().map_or(Ok(()), |dir| held_folder(path, dir, false))?;
+    HELD_FILES.with(|f| f.borrow_mut().push(abs));
+    Ok(())
+}
+
+fn not_a_folder(path: &Path, at: &Path) -> EngineError {
+    EngineError::Other(format!("{}: {} is a file, not a folder", shown(path), shown(at)))
 }
 
 fn no_folder(path: &Path, missing: &Path) -> EngineError {
@@ -873,8 +885,8 @@ pub fn save_native_file<Held>(
     let dest = allow(path, Access::Write)?;
     if writes_are_held() {
         // What would refuse the save still does.
-        held_file(path, &dest)?;
         before_replace()?;
+        held_file(path, &dest)?;
         return Ok(0);
     }
     let mut refused = None;

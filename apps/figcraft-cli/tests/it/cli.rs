@@ -208,14 +208,15 @@ fn run_export_info_convert() {
 }
 
 /// `run --check` runs every step past a failure, lists each failure (equal ones together, those
-/// that only refer to a failed step as such, malformed steps, a name used twice and the steps of a
-/// nested batch) and writes no file: not `--out`, nor what a step saves or exports into a new
-/// folder. A write that would fail, under a file, still fails.
+/// that only refer to a failed step as such, malformed steps, a name used twice and every step of
+/// a nested batch) and writes no file: not `--out`, nor what a step saves or exports into a new
+/// folder. A write that would fail, under a file or under one an earlier step writes, still fails.
 #[test]
 fn run_check_lists_every_failure_and_writes_nothing() {
     use serde_json::{Value, json};
     let d = tmp("run-check");
     let (saved, layers, out) = (d.join("saved.figcraft"), d.join("new").join("layers"), d.join("out.figcraft"));
+    let shot = d.join("shot.png");
     let script = d.join("s.json");
     let card = json!([{"$ref": "card"}]);
     let steps = json!([
@@ -232,8 +233,16 @@ fn run_check_lists_every_failure_and_writes_nothing() {
         {"command": "node.set", "params": {"ids": [{"$ref": "missing", "extra": 1}], "props": {"name": "x"}}},
         {"command": "command.batch", "params": {"onError": "continue", "commands": [{"command": "no.inner"}, {"command": "no.inner"}]}},
         {"command": "node.set", "params": []},
-        {"command": "select.none", "as": "card"},
+        {"command": "frame.create", "as": "card", "params": {"x": 0, "y": 0, "width": 10, "height": 10}},
         {"command": "no.other"},
+        {"command": "frame.create", "params": {"x": 0, "y": 0, "width": 10, "height": 10}},
+        {"command": "node.set", "params": {"ids": [{"$step": 13}], "props": {"name": "renamed"}}},
+        {"command": "no.such", "params": {"ids": [{"$ref": "missing"}]}},
+        {"command": "node.set", "params": {"ids": [{"$ref": "missing", "field": 17}], "props": {"name": "x"}}},
+        {"command": "command.batch", "params": {"commands": [{"command": "no.abort"}, {"command": "no.abort"}]}},
+        {"command": "command.batch", "params": {"onError": "continue", "commands": [{"params": {}}, {"command": "no.later"}]}},
+        {"command": "file.export", "params": {"ids": card, "format": "png", "path": shot}},
+        {"command": "file.exportLayers", "params": {"ids": card, "dir": shot}},
         {"command": "frame.create", "params": {"x": 0, "y": 0, "width": 10, "height": 10}}
     ]);
     std::fs::write(&script, steps.to_string()).unwrap();
@@ -241,12 +250,11 @@ fn run_check_lists_every_failure_and_writes_nothing() {
     let err = String::from_utf8_lossy(&r.stderr);
     assert_eq!(r.status.code(), Some(1), "{err}");
     let lines: Vec<Value> = String::from_utf8_lossy(&r.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-    assert_eq!(lines.len(), 16, "a line for every step");
+    assert_eq!(lines.len(), 24, "a line for every step");
     let failed: Vec<&Value> = lines.iter().filter(|l| l["ok"] == false).map(|l| &l["step"]).collect();
-    assert_eq!(failed, [1, 2, 3, 4, 5, 7, 10, 12, 13, 14], "{err}");
+    assert_eq!(failed, [1, 2, 3, 4, 5, 7, 10, 12, 13, 14, 16, 17, 18, 19, 22], "{err}");
     assert_eq!(lines[5]["blockedBy"], 1);
     assert!(lines[10].get("blockedBy").is_none(), "a reference with a mistake of its own: {}", lines[10]);
-    assert!(err.contains("step 1 (no.such): unknown command"), "{err}");
     assert!(err.contains("step 2 (node.set)") && err.contains("bogusProp"), "{err}");
     assert!(err.contains("steps 3, 4 (node.set): invalid parameters for `node.set`: `opacity`"), "equal errors together: {err}");
     assert!(err.contains("step 5 (node.set): failed only because step 1 failed"), "{err}");
@@ -254,11 +262,22 @@ fn run_check_lists_every_failure_and_writes_nothing() {
     assert!(err.contains("step 10 (node.set)") && err.contains("`extra`"), "{err}");
     assert!(err.contains("steps 11.0, 11.1 (no.inner): unknown command"), "a nested batch's failures: {err}");
     assert!(err.contains("step 12 (node.set): `params` must be an object"), "{err}");
-    assert!(err.contains("step 13 (select.none): `as` \"card\" is already step 0's name"), "{err}");
+    assert!(err.contains("step 13 (frame.create): `as` \"card\" is already step 0's name"), "{err}");
     assert!(err.contains("step 14 (no.other): unknown command"), "{err}");
-    assert!(err.contains("check: 12 step(s) failed"), "{err}");
-    assert_eq!(lines[15]["ok"], true);
-    assert!(!saved.exists() && !d.join("new").exists() && !out.exists(), "nothing written");
+    // A step whose name is taken neither runs nor gives later steps a result.
+    assert_eq!(lines[16]["blockedBy"], 13, "{}", lines[16]);
+    // Its own mistake is reported, not the failed step it refers to.
+    assert!(lines[17].get("blockedBy").is_none() && lines[18].get("blockedBy").is_none(), "{} {}", lines[17], lines[18]);
+    assert!(err.contains("steps 1, 17 (no.such): unknown command"), "{err}");
+    assert!(err.contains("step 18 (node.set)") && err.contains("`field` must be a string"), "{err}");
+    // Every step of a nested batch, also one that stops at its first failure or holds a malformed step.
+    assert!(err.contains("steps 19.0, 19.1 (no.abort): unknown command"), "{err}");
+    assert!(err.contains("step 20.0 (): `command` (a string) is required"), "{err}");
+    assert!(err.contains("step 20.1 (no.later): unknown command"), "{err}");
+    assert!(err.contains("step 22 (file.exportLayers)") && err.contains("is a file, not a folder"), "{err}");
+    assert!(err.contains("check: 20 step(s) failed"), "{err}");
+    assert!([15, 21, 23].iter().all(|i| lines[*i]["ok"] == true), "{lines:?}");
+    assert!(!saved.exists() && !d.join("new").exists() && !out.exists() && !shot.exists(), "nothing written");
     std::fs::remove_dir_all(&d).ok();
 }
 
@@ -274,6 +293,15 @@ fn run_reads_the_script_from_standard_input() {
         assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
         assert_eq!(String::from_utf8_lossy(&r.stdout).lines().count(), steps, "{script}");
     }
+    // A check goes on past a line that isn't JSON, which keeps its place.
+    let mut child =
+        bin().args(["--no-system-fonts", "run", "-", "--check"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(b"{\"command\": \"no.first\"}\n{broken}\n{\"command\": \"no.last\"}\n").unwrap();
+    let r = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&r.stderr);
+    assert_eq!(r.status.code(), Some(1), "{err}");
+    assert_eq!(String::from_utf8_lossy(&r.stdout).lines().count(), 3, "{err}");
+    assert!(err.contains("step 0 (no.first)") && err.contains("step 1 (): line 2:") && err.contains("step 2 (no.last)"), "{err}");
 }
 
 /// `export` into a folder names the files as the app's export does (#1154): brackets, `+`, `&`,

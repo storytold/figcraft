@@ -3839,7 +3839,8 @@ references fail only their step, but a malformed `commands` list, an invalid `on
 with the same `as` still reject the whole batch before any step runs. A step that has to wait for
 background work makes the whole call wait, as without `onError`. A nested batch has its own
 `onError`. A step that failed only because it refers to a step that failed has `blockedBy`, that
-step's number.
+step's number; a step with a mistake of its own (an unknown command, a malformed reference) reports
+that mistake instead.
 
 ### Step references
 
