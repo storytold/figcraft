@@ -1,6 +1,7 @@
 //! A wrong value inside a nested `node.set` property (an effect, a paint, a gradient stop) is
 //! refused with its path, the value given and the form it takes; unambiguous forms are read.
 
+use figcraft_color::PaintKind;
 use figcraft_doc::{Effect, EffectKind, TextAlignV};
 use serde_json::{Value, json};
 
@@ -106,10 +107,17 @@ fn the_value_an_error_suggests_is_taken() {
         ("effect.set", json!({"index": 0, "effect": blur(json!("left"))}), "/effect", "startOffset", "effect.startOffset"),
         (
             "node.set",
-            json!({"props": {"fills": [{"type": "image", "image": "abc", "tile_transform": 7}]}}),
+            json!({"props": {"fills": [{"type": "image", "image": "abc", "scale_mode": "tile", "tile_transform": 7}]}}),
             "/props/fills/0",
             "tile_transform",
             "fills[0].tile_transform",
+        ),
+        (
+            "node.set",
+            json!({"props": {"strokes": [{"type": "image", "image": "abc", "rendition": 7}]}}),
+            "/props/strokes/0",
+            "rendition",
+            "strokes[0].rendition",
         ),
         ("node.set", json!({"props": {"effects": [{"type": "noise", "anchor": 7}]}}), "/props/effects/0", "anchor", "effects[0].anchor"),
         (
@@ -129,8 +137,14 @@ fn the_value_an_error_suggests_is_taken() {
         params.pointer_mut(path).unwrap()[key] = example;
         s.execute(cmd, &params).unwrap_or_else(|e| panic!("{params}: {e}"));
     }
-    let EffectKind::Shader(sh) = &s.doc().unwrap().node(r).unwrap().effects[0].kind else { panic!() };
+    let node = s.doc().unwrap().node(r).unwrap();
+    let EffectKind::Shader(sh) = &node.effects[0].kind else { panic!() };
     assert!(matches!(sh.code(), Some(Ok(_))), "the suggested shader code compiles: {:?}", sh.code().map(|c| c.err()));
+    let PaintKind::Image(fill) = &node.fills[0].kind else { panic!() };
+    assert_eq!(fill.tile_transform, figcraft_color::IDENTITY6, "the suggested tile transform places the tile as it is");
+    let PaintKind::Image(stroke) = &node.strokes[0].kind else { panic!() };
+    let rendition = stroke.rendition.as_ref().expect("the suggested rendition is stored");
+    assert!(!rendition.original.is_empty() && !rendition.image.is_empty(), "{rendition:?}");
 }
 
 /// The parameter text of `node.set` shows a complete effect of every type, and each one reads.

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use figcraft_color::{Color, ColorStop, ImageScaleMode, Paint, PaintKind, PatternPaint};
+use figcraft_color::{Color, ColorStop, ImageFilters, ImageRendition, ImageScaleMode, Paint, PaintKind, PatternPaint};
 use figcraft_doc::{
     AutoLayout, Brush, ChildLayout, DecorationStyle, DevStatus, Document, DynamicStroke, Effect, GridTrack, LayoutMode, LetterSpacing, LineHeight,
     ListStyle, MAX_LIST_INDENT, MaskType, Node, NodeId, NodeKind, Repeat, Sizing, StrokeCap, StrokeProps, TextAlignV, TextAutoResize, TextCase,
@@ -199,7 +199,18 @@ fn paint_problem(key: &str, v: &Value) -> Option<String> {
         Some("gradient") if given.get("kind").is_some() || serde_json::from_value::<figcraft_color::GradientKind>(norm["kind"].clone()).is_ok() => {
             crate::params::paint_of(&serde_json::from_str(GRADIENT_EXAMPLE).ok()?)?
         }
-        Some("image") => Paint::image("hash of a stored image", ImageScaleMode::default()),
+        Some("image") => {
+            let mut image = Paint::image("hash of a stored image", ImageScaleMode::default());
+            if let PaintKind::Image(img) = &mut image.kind {
+                // Left out of the paint unless set: shown with the two images it names.
+                img.rendition = Some(Box::new(ImageRendition {
+                    original: "hash of the original image".into(),
+                    filters: ImageFilters::default(),
+                    image: "hash of the rendered image".into(),
+                }));
+            }
+            image
+        }
         // `source` is the id of the layer drawn as the tile.
         Some("pattern") => Paint { kind: PaintKind::Pattern(PatternPaint::new(1)), ..Paint::solid(Color::BLACK) },
         _ => {
@@ -287,7 +298,7 @@ fn bad_key<T: serde::de::DeserializeOwned + serde::Serialize>(
         // A field `example` leaves out (unset, or at a default it doesn't write) takes the first of these that reads.
         // The six numbers are an image's tile transform (the identity), `{seed, origin}` a grain's anchor.
         let stand_ins = || {
-            let matrix = json!([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+            let matrix = json!(figcraft_color::IDENTITY6);
             [json!(1.0), json!(true), json!([0.0, 0.0]), matrix, json!({"seed": 0, "origin": [0.0, 0.0]}), json!(Color::BLACK), json!("text")]
                 .into_iter()
                 .find(|s| reads(s))
