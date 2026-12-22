@@ -14,6 +14,29 @@ pub fn paste(app: &mut FigApp, event_text: Option<&str>, at: Option<(f64, f64)>)
     paste_event(app, event_text, at, true);
 }
 
+/// Read a menu paste without holding the window thread. A style belongs to the originating
+/// file. Canvas content also needs the page where the paste was requested. When the clipboard
+/// can't be read (the browser may refuse), our copied layers still paste while they are the last
+/// thing copied here; after a Copy style they don't, as the style is what the user meant.
+pub(crate) fn paste_from_menu(app: &mut FigApp, at: Option<(f64, f64)>) {
+    if app.control_synthetic {
+        return paste(app, None, at);
+    }
+    let page = app.session.page().ok();
+    read_for_paste(app, crate::i18n::tr("Couldn't read the clipboard, so nothing was pasted."), move |app, read| {
+        let text = match read {
+            Ok(text) => text,
+            Err(why) => match app.ui.last_copy.clone().filter(|_| app.ui.last_copy_generation == app.session.clipboard.layers_generation) {
+                Some(ours) => ours,
+                None => return app.toast(why),
+            },
+        };
+        if app.session.page().ok() == page || text.starts_with(crate::widgets::style_picker::STYLE_CLIP) {
+            paste(app, Some(&text), at);
+        }
+    });
+}
+
 pub(crate) fn paste_event(app: &mut FigApp, event_text: Option<&str>, at: Option<(f64, f64)>, allow_css: bool) {
     // A gesture injected through the control channel pastes only our own copied layers: it must not
     // read (and so expose) the user's system clipboard.
@@ -23,17 +46,6 @@ pub(crate) fn paste_event(app: &mut FigApp, event_text: Option<&str>, at: Option
         if !(at.is_none() && crate::property_rows::paste(app)) && !dev_mode_refuses(app, "edit.paste") {
             app.run("edit.paste", at.map_or(json!({}), |(x, y)| json!({"x": x, "y": y})));
         }
-        return;
-    }
-    // Only HTML that holds readable design data takes this path; other HTML pastes as before.
-    let html = app.services.clipboard_get_html();
-    if let Some((html, bytes)) = html.as_deref().and_then(|h| figcraft_engine::cmd::edit::design_clipboard_buffer(h).map(|bytes| (h, bytes))) {
-        if dev_mode_refuses(app, "edit.paste") {
-            return;
-        }
-        let source = figcraft_engine::cmd::edit::design_clipboard_metadata(html);
-        let text = event_text.map(str::to_owned).or_else(|| app.services.clipboard_get_text()).unwrap_or_default();
-        crate::design_paste::paste(app, bytes, source, text, at);
         return;
     }
     // The text the platform handed over with the paste event is the system clipboard's text: the
@@ -47,6 +59,21 @@ pub(crate) fn paste_event(app: &mut FigApp, event_text: Option<&str>, at: Option
         Some(t) => (!t.is_empty()).then_some(std::borrow::Cow::Borrowed(t)),
         None => app.services.clipboard_get_text().filter(|t| !t.is_empty()).map(std::borrow::Cow::Owned),
     };
+    // A style copied from a Local styles list (this file's or another's) joins this file's styles.
+    if sys_text.as_deref().is_some_and(|t| crate::widgets::style_picker::paste_style(app, t)) {
+        return;
+    }
+    // Only HTML that holds readable design data takes this path; other HTML pastes as before.
+    let html = app.services.clipboard_get_html();
+    if let Some((html, bytes)) = html.as_deref().and_then(|h| figcraft_engine::cmd::edit::design_clipboard_buffer(h).map(|bytes| (h, bytes))) {
+        if dev_mode_refuses(app, "edit.paste") {
+            return;
+        }
+        let source = figcraft_engine::cmd::edit::design_clipboard_metadata(html);
+        let text = sys_text.map(|t| t.into_owned()).unwrap_or_default();
+        crate::design_paste::paste(app, bytes, source, text, at);
+        return;
+    }
     // The text matching `last_copy` means the system clipboard still holds what we mirrored only
     // while the engine clipboard is the one we mirrored. A control-channel copy changes the engine
     // clipboard without writing the system clipboard, so its generation no longer matches and the
@@ -195,32 +222,44 @@ pub fn paste_replace(app: &mut FigApp) {
         app.run("edit.pasteReplace", json!({}));
         return;
     }
-    use crate::services::Picked;
     let ids = app.session.selection().to_vec();
+    read_for_paste(app, crate::i18n::tr("Couldn't read the clipboard, so nothing was replaced."), move |app, read| {
+        let text = match read {
+            Ok(text) => text,
+            Err(why) => return app.toast(why),
+        };
+        if text.starts_with(crate::widgets::style_picker::STYLE_CLIP) {
+            return;
+        }
+        let svg = (!our_copy(app, &text) && figcraft_engine::looks_like_svg(&text)).then_some(text);
+        let mut params = json!({"ids": ids});
+        if let Some(svg) = svg {
+            params["svg"] = json!(svg);
+        }
+        app.run("edit.pasteReplace", params);
+    });
+}
+
+/// Read the system clipboard's text without holding the window, then `done` with it or, when the
+/// read fails, with `error`.
+fn read_for_paste(app: &mut FigApp, error: &str, done: impl FnOnce(&mut FigApp, Result<String, String>) + 'static) {
+    use crate::services::Picked;
     app.start_pick(
         |services| -> crate::services::PickFuture {
             let read = services.clipboard_read_text();
-            // Always picked: a clipboard with no text still replaces with our copied layers.
+            let error = error.to_owned();
             Box::pin(async move {
-                Some(read.await.map_or_else(
-                    |()| Picked::Unreadable(crate::i18n::tr("Couldn't read the clipboard, so nothing was replaced.").to_string()),
-                    |text| Picked::Contents(String::new(), text.unwrap_or_default().into_bytes()),
-                ))
+                Some(match read.await {
+                    Ok(text) => Picked::Contents(String::new(), text.unwrap_or_default().into_bytes()),
+                    Err(()) => Picked::Unreadable(error),
+                })
             })
         },
         true,
-        move |app, picked| {
-            let text = match picked {
-                Picked::Contents(_, text) => text,
-                Picked::Unreadable(why) => return app.toast(why),
-                Picked::Path(_) | Picked::Paths(_) | Picked::Several(_) => return,
-            };
-            let svg = String::from_utf8(text).ok().filter(|t| !our_copy(app, t) && figcraft_engine::looks_like_svg(t));
-            let mut params = json!({"ids": ids});
-            if let Some(svg) = svg {
-                params["svg"] = json!(svg);
-            }
-            app.run("edit.pasteReplace", params);
+        move |app, picked| match picked {
+            Picked::Contents(_, text) => done(app, Ok(String::from_utf8(text).unwrap_or_default())),
+            Picked::Unreadable(why) => done(app, Err(why)),
+            _ => {}
         },
     );
 }

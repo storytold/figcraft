@@ -581,7 +581,7 @@ fn manage_window(app: &mut FigApp, ctx: &Context) {
     let mut tab = app.ui.plugins_manage.tab;
     window(tr("Plugins"), ctx).id(Id::unique("Plugins")).open(&mut open).show(ctx, |ui| {
         ui.set_width(MANAGE_W);
-        tab_strip(ui, &t, &PluginsTab::ALL, PluginsTab::label, &mut tab);
+        tab_strip(ui, &t, &PluginsTab::ALL, PluginsTab::label, &mut tab, semibold(11.0));
         ui.add_space(12.0);
         asked = match tab {
             PluginsTab::Installed => installed_tab(app, ui, &t),

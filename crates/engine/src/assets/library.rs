@@ -72,9 +72,12 @@ pub fn with_hidden_name(name: &str, hidden: bool) -> String {
 /// `Buttons`). Returns the folders, outermost first, and the name shown on its tile.
 pub fn asset_folder(doc: &Document, id: NodeId) -> (Vec<String>, String) {
     let Some(n) = doc.node(id) else { return (Vec::new(), String::new()) };
-    let mut folders: Vec<String> = doc.ancestors(id).iter().rev().filter_map(|a| doc.node(*a)).map(|a| a.name.trim().to_string()).collect();
     let mut parts: Vec<String> = n.name.split('/').map(str::trim).filter(|p| !p.is_empty()).map(str::to_string).collect();
     let label = parts.pop().unwrap_or_else(|| n.name.clone());
+    if let Some(folders) = doc.libraries.component_folders.get(&id) {
+        return (folders.clone(), label);
+    }
+    let mut folders: Vec<String> = doc.ancestors(id).iter().rev().filter_map(|a| doc.node(*a)).map(|a| a.name.trim().to_string()).collect();
     folders.extend(parts);
     (folders, label)
 }
@@ -530,6 +533,7 @@ pub fn publish(doc: &Document, prev: Option<&PublishedLibrary>, sel: &Selection,
     let libs = snap.libraries_mut();
     (libs.styles, libs.variables, libs.collections) = from;
     libs.stickers = stickers;
+    libs.component_folders = components.iter().map(|id| (*id, asset_folder(doc, *id).0)).collect();
     for h in used_images(&snap) {
         if let Some(img) = doc.images.get(&h) {
             snap.images.insert(h, img.clone());
@@ -616,6 +620,7 @@ pub fn publish(doc: &Document, prev: Option<&PublishedLibrary>, sel: &Selection,
         && (LibraryManifest { version: p.manifest.version, time: p.manifest.time, ..manifest.clone() }) == p.manifest
         && texts(&p.doc) == texts(&snap)
         && p.doc.libraries.stickers == snap.libraries.stickers
+        && p.doc.libraries.component_folders == snap.libraries.component_folders
     {
         return Err(disabled(cmd, format!("no changes to publish since version {}", p.manifest.version)));
     }

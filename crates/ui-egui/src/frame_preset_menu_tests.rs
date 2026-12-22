@@ -1,10 +1,12 @@
 //! The Design panel header's frame preset menu (#3851): it is there for several frames too and
 //! resizes them all, and its search finds presets by name or by their numbers.
 
+use egui::accesskit::{Live, Role};
 use figcraft_doc::NodeId;
 use figcraft_engine::Session;
 use serde_json::json;
 
+use crate::component_swap_default_tests::tree;
 use crate::export_preview_tests::{click, labelled};
 use crate::frame_presets::preset_matches;
 use crate::layers_drag_tests::Ui;
@@ -42,6 +44,7 @@ fn several_frames_keep_the_preset_menu_and_a_search_picks_one_for_all() {
     let b = id(s.execute("frame.create", &json!({"x": 200, "y": 0, "width": 50, "height": 80})).unwrap());
     s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
     let mut u = Ui::new(s);
+    u.ctx.enable_accesskit();
     let header = at(&mut u, "Frames").expect("the header names the frames");
     click(&mut u, header);
     assert!(at(&mut u, "iPhone 17").is_some(), "the menu lists the presets");
@@ -55,4 +58,11 @@ fn several_frames_keep_the_preset_menu_and_a_search_picks_one_for_all() {
         let n = doc.node(f).unwrap();
         assert_eq!((n.width, n.height), (1920.0, 1080.0), "every selected frame takes the preset's size");
     }
+    let header = at(&mut u, "Frames").unwrap();
+    click(&mut u, header);
+    assert!(at(&mut u, "iPhone 17").is_some(), "reopening clears the search");
+    u.frame(vec![egui::Event::Text("absent preset".into())]);
+    let nodes = tree(&mut u);
+    assert!(nodes.iter().any(|n| n.role() == Role::TextInput && n.label() == Some("Search presets") && n.value() == Some("absent preset")));
+    assert!(nodes.iter().any(|n| n.role() == Role::Status && n.live() == Some(Live::Polite) && n.label() == Some("No matching presets")));
 }

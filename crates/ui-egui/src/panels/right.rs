@@ -648,6 +648,7 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
             let mut query: String = ui.data(|d| d.get_temp(query_id)).unwrap_or_default();
             let (field, _) = ui.allocate_exact_size(vec2(ui.available_width(), FIELD_H), Sense::hover());
             let search = widgets::search_box(ui, field, search_id, &mut query, tr("Search presets"));
+            a11y::text(&search, tr("Search presets"), &query);
             // Asked for until the field has it: the menu's first, measuring pass can't take it.
             if ui.data(|d| d.get_temp::<bool>(focus_id)).is_some() {
                 if search.has_focus() {
@@ -673,7 +674,9 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
                     }
                 }
                 if cat.is_empty() {
-                    widgets::label(ui, tr("No matching presets"), t.text_tertiary);
+                    let message = tr("No matching presets");
+                    let row = ui.label(egui::RichText::new(message).font(regular(11.0)).color(t.text_tertiary));
+                    a11y::announce(&row, message);
                 }
             });
         });

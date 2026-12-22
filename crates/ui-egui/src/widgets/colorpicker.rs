@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use egui::{Align2, Color32, CornerRadius, Id, Mesh, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_color::{
-    BlendMode, Color, ColorStop, Gradient, GradientKind, Hsb, ImageFilters, ImagePaint, ImageScaleMode, Paint, PaintKind, PatternAlign, PatternPaint,
-    PatternTile,
+    BlendMode, Color, ColorProfile, ColorStop, Gradient, GradientKind, Hsb, ImageFilters, ImagePaint, ImageScaleMode, Paint, PaintKind, PatternAlign,
+    PatternPaint, PatternTile,
 };
 use figcraft_doc::{NodeId, NodeKind};
 use figcraft_engine::contrast::Category;
@@ -112,7 +112,7 @@ impl PartialEq for OverlayOwner {
 
 /// The paints of colour style `id`.
 fn style_paints(doc: &figcraft_doc::Document, id: &str) -> Option<Vec<Paint>> {
-    match &doc.style(id)?.kind {
+    match &crate::style_picker::by_id(doc, id)?.kind {
         figcraft_doc::StyleKind::Paint { paints } => Some(paints.clone()),
         _ => None,
     }
@@ -264,7 +264,14 @@ fn paint_command(app: &FigApp, target: &PickerTarget, paint: &Paint) -> Option<(
             grids.get_mut(*index)?.color = paint.solid_color().unwrap_or(Color::BLACK);
             ("node.set", json!({"ids": ids, "props": {"grids": grids}}))
         }
-        PickerTarget::TextRange { id, start, end } => ("text.style", json!({"id": id, "start": start, "end": end, "textFills": [paint]})),
+        PickerTarget::TextRange { id, start, end } => {
+            let parts = crate::right::paints::range_parts(app.session.doc().ok()?, *id, *start, *end);
+            let mut fills = vec![paint];
+            if let [(_, _, shared)] = parts.as_slice() {
+                fills.extend(shared.iter().skip(1));
+            }
+            ("text.style", json!({"id": id, "start": start, "end": end, "textFills": fills}))
+        }
         PickerTarget::Variable { id, mode } => {
             let c = paint.solid_color().unwrap_or(Color::BLACK);
             ("variable.set", json!({"variable": id, "mode": mode, "value": c.to_css_hex()}))
@@ -443,6 +450,14 @@ fn sync_picker_target(app: &mut FigApp) -> bool {
         return false;
     };
     let (uid, page) = (ds.uid, ds.page);
+    if matches!(target, PickerTarget::Style { .. })
+        && let Some(owner) = app.ui.style_picker.as_ref().map(|p| p.doc)
+        && owner != uid
+    {
+        finish_document(app, owner);
+        clear_picker_ui(app);
+        return false;
+    }
     if let Some((_, owner_uid, _, true)) = app.ui.picker_context.clone()
         && owner_uid != uid
     {
@@ -1368,7 +1383,18 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
         PickerTarget::Ink { tool } => *tool != app.session.tool.tool,
         _ => false,
     };
-    let current = if stale { None } else { current_paint(app, &target) };
+    let current = if stale {
+        None
+    } else if let PickerTarget::TextRange { id, start, .. } = &target {
+        // An unfilled range needs a starting colour in the picker only.
+        app.session
+            .doc()
+            .ok()
+            .and_then(|doc| range_fills(doc, *id, *start))
+            .map(|fills| fills.into_iter().next().unwrap_or_else(|| Paint::solid(Color::BLACK)))
+    } else {
+        current_paint(app, &target)
+    };
     let Some(mut paint) = current else {
         if matches!(target, PickerTarget::SelectionColor { .. }) {
             finish(app);
@@ -1582,41 +1608,54 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
                     }
                 }
             }
-            // The colours used on this page or the recent ones, as the dropdown over them chooses.
-            let sources = [page_colors(app, ui), app.session.recent_colors.iter().take(14).copied().collect()];
-            if let Some(chosen) = swatch_source(ui, &sources) {
-                // Inset on both sides: `add_space` would only indent the first row of a wrap.
-                inset(ui, |ui| {
-                    for c in sources.get(chosen).into_iter().flatten() {
-                        if widgets::swatch(ui, &Paint::solid(*c), 14.0).on_hover_text(c.to_hex()).clicked() {
-                            set_color(app, &target, &mut paint, *c, sel_stop_id, ui);
+            // The colours used on this page, the recent ones or an enabled library's, as the dropdown
+            // over them chooses.
+            let sources = palettes(app, ui);
+            if let Some(source) = swatch_source(ui, &sources) {
+                egui::ScrollArea::vertical().id_salt(source.key).min_scrolled_height(100.0).max_height(100.0).show(ui, |ui| {
+                    // Inset on both sides: `add_space` would only indent the first row of a wrap.
+                    inset(ui, |ui| {
+                        for &color in source.colors.iter() {
+                            let response = widgets::swatch(ui, &Paint::solid(color), 14.0).on_hover_text(color.to_hex());
+                            // Focus or Enter reveals a clipped swatch at once; the keyboard applies it only once seen.
+                            let visible = ui.clip_rect().contains_rect(response.rect);
+                            if !visible && (response.gained_focus() || response.clicked()) {
+                                ui.scroll_to_rect_animation(response.rect, None, egui::style::ScrollAnimation::none());
+                            }
+                            if response.clicked_by(egui::PointerButton::Primary) || (response.clicked() && visible) {
+                                set_color(app, &target, &mut paint, color, sel_stop_id, ui);
+                            }
                         }
-                    }
+                    });
                 });
             }
         };
         const BOTTOM_PAD: f32 = 12.0;
-        if contrast_target.is_some() {
+        let footer = if contrast_target.is_some() {
             // Keep the disclosure below the scroll area, including when the picker reopens expanded.
-            let footer = widgets::FIELD_H.max(ui.spacing().interact_size.y) + 2.0 * ui.spacing().item_spacing.y + BOTTOM_PAD;
-            egui::ScrollArea::vertical().id_salt("cp_color_body").max_height((ui.available_height() - footer).max(0.0)).show(ui, |ui| {
-                body(ui);
-                let focused = ui.memory(|m| m.focused());
-                let last = ui.scope_id().with("last_focus");
-                let previous = ui.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<Option<Id>>(last), focused));
-                if let Some(id) = focused.filter(|_| focused != previous) {
-                    // Only widgets drawn since the body began on this layer belong to the scroll area.
-                    let rect = ui.ctx().viewport(|v| {
-                        let widgets = &v.this_pass.widgets;
-                        let (layer, order) = widgets.order(id)?;
-                        let (_, start) = widgets.order(ui.unique_id())?;
-                        widgets.get(id).filter(|_| layer == ui.layer_id() && order > start).map(|w| w.rect)
-                    });
-                    if let Some(rect) = rect.filter(|r| !ui.clip_rect().contains_rect(*r)) {
-                        ui.scroll_to_rect_animation(rect, None, egui::style::ScrollAnimation::none());
-                    }
+            widgets::FIELD_H.max(ui.spacing().interact_size.y) + 2.0 * ui.spacing().item_spacing.y + BOTTOM_PAD
+        } else {
+            BOTTOM_PAD
+        };
+        egui::ScrollArea::vertical().id_salt("cp_color_body").max_height((ui.available_height() - footer).max(0.0)).show(ui, |ui| {
+            body(ui);
+            let focused = ui.memory(|m| m.focused());
+            let last = ui.scope_id().with("last_focus");
+            let previous = ui.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<Option<Id>>(last), focused));
+            if let Some(id) = focused.filter(|_| focused != previous) {
+                // Only widgets drawn since the body began on this layer belong to the scroll area.
+                let rect = ui.ctx().viewport(|v| {
+                    let widgets = &v.this_pass.widgets;
+                    let (layer, order) = widgets.order(id)?;
+                    let (_, start) = widgets.order(ui.unique_id())?;
+                    widgets.get(id).filter(|_| layer == ui.layer_id() && order > start).map(|w| w.rect)
+                });
+                if let Some(rect) = rect.filter(|r| !ui.clip_rect().contains_rect(*r)) {
+                    ui.scroll_to_rect_animation(rect, None, egui::style::ScrollAnimation::none());
                 }
-            });
+            }
+        });
+        if contrast_target.is_some() {
             widgets::start_row(ui, 16.0, |ui| {
                 let open = app.session.prefs.contrast_open;
                 let label = tr("Contrast");
@@ -1628,8 +1667,6 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
                     app.save_prefs();
                 }
             });
-        } else {
-            body(ui);
         }
         ui.add_space(BOTTOM_PAD);
     });
@@ -1678,30 +1715,92 @@ pub fn close(app: &mut FigApp) {
     clear_picker_ui(app);
 }
 
-/// The colours the swatches under the dropdown can show, in its order: the page's, the recent ones.
-const SWATCH_SOURCES: [&str; 2] = [tr_noop("On this page"), tr_noop("Recent colors")];
+/// A set of colours the dropdown over the picker's swatches can show: `key` tells the sources
+/// apart (a library by its id), `name` is what the dropdown lists.
+struct Palette {
+    key: Id,
+    name: String,
+    colors: Arc<[Color]>,
+}
 
-/// The dropdown over the picker's swatches: which of `sources` (as [`SWATCH_SOURCES`] names them)
-/// they show, kept while the app runs. A source without colours isn't offered, and the one chosen
-/// gives way to the first that has some; None, drawing nothing, when none has.
-fn swatch_source(ui: &mut Ui, sources: &[Vec<Color>; 2]) -> Option<usize> {
+/// The swatch sources in the dropdown's order: this page's colours, the recent ones, then each
+/// enabled library's published solid paints, a name shared by two sources followed by the library's
+/// id. A source without colours is left out.
+fn palettes(app: &FigApp, ui: &Ui) -> Vec<Palette> {
+    let page = tr("On this page");
+    let recent = tr("Recent colors");
+    let mut sources = vec![
+        Palette { key: Id::unique("cp_page"), name: page.into(), colors: page_colors(app, ui).into() },
+        Palette { key: Id::unique("cp_recent"), name: recent.into(), colors: app.session.recent_colors.iter().take(14).copied().collect() },
+    ];
+    if let Ok(doc) = app.session.doc() {
+        let libs = crate::variable_ui::libraries(app, doc);
+        let mut names = std::collections::HashMap::new();
+        for name in [page, recent].into_iter().chain(libs.iter().map(|l| l.manifest.name.as_str())) {
+            *names.entry(name).or_insert(0) += 1;
+        }
+        sources.extend(libs.iter().map(|lib| {
+            let manifest = &lib.manifest;
+            let name = if names[manifest.name.as_str()] > 1 { format!("{} ({})", manifest.name, manifest.id) } else { manifest.name.clone() };
+            Palette { key: Id::unique(("cp_library", &manifest.id)), name, colors: library_colors(ui, lib, doc.color_profile) }
+        }));
+    }
+    sources.retain(|source| !source.colors.is_empty());
+    sources
+}
+
+/// Published single-solid paints in the receiving document's profile, including alpha.
+/// Each profile reuses its palette until the library cache supplies a different snapshot.
+fn library_colors(ui: &Ui, lib: &Arc<figcraft_doc::PublishedLibrary>, profile: ColorProfile) -> Arc<[Color]> {
+    type Cached = (std::sync::Weak<figcraft_doc::PublishedLibrary>, Arc<[Color]>);
+    let id = Id::unique(("cp_library_colors", &lib.manifest.id, profile));
+    let snapshot = Arc::downgrade(lib);
+    if let Some((prev, colors)) = ui.data(|d| d.get_temp::<Cached>(id))
+        && prev.ptr_eq(&snapshot)
+    {
+        return colors;
+    }
+    let published: std::collections::HashSet<_> = lib.manifest.styles.iter().filter(|s| s.published).map(|s| &s.id).collect();
+    let conversion = lib.doc.color_profile.conversion_to(profile);
+    let colors: Arc<[Color]> = lib
+        .doc
+        .styles
+        .iter()
+        .filter(|s| published.contains(&s.id))
+        .filter_map(|s| {
+            if let figcraft_doc::StyleKind::Paint { paints } = &s.kind
+                && let [paint] = paints.as_slice()
+            {
+                paint.solid_color().map(|c| conversion.apply(c))
+            } else {
+                None
+            }
+        })
+        .collect();
+    ui.data_mut(|d| d.insert_temp(id, (snapshot, colors.clone())));
+    colors
+}
+
+/// The dropdown over the picker's swatches: which of `sources` they show, kept by key while the app
+/// runs. The one chosen gives way to the first source when it has no colours or is gone; None,
+/// drawing nothing, when there are no sources.
+fn swatch_source<'a>(ui: &mut Ui, sources: &'a [Palette]) -> Option<&'a Palette> {
     let id = Id::unique("cp_swatch_source");
-    let offered: Vec<usize> = (0..sources.len()).filter(|i| sources.get(*i).is_some_and(|s| !s.is_empty())).collect();
-    let kept: usize = ui.data(|d| d.get_temp(id)).unwrap_or(0);
-    let chosen = if offered.contains(&kept) { kept } else { *offered.first()? };
+    let saved = ui.data(|d| d.get_temp::<Id>(id));
+    let mut chosen = sources.iter().find(|s| Some(s.key) == saved).or_else(|| sources.first())?;
     widgets::start_row(ui, 16.0, |ui| {
-        let resp = widgets::start_dropdown(ui, tr(SWATCH_SOURCES.get(chosen).copied().unwrap_or_default()), 112.0, None)
-            .on_hover_text(tr("Colors to pick from"));
+        let resp = widgets::start_dropdown(ui, &chosen.name, 112.0, None).on_hover_text(tr("Colors to pick from"));
         crate::right::menu_popup(&resp).show(|ui| {
-            for i in &offered {
-                if crate::right::menu_check(ui, *i == chosen, tr(SWATCH_SOURCES.get(*i).copied().unwrap_or_default()), "") {
-                    ui.data_mut(|d| d.insert_temp(id, *i));
+            for source in sources {
+                if crate::right::menu_check(ui, source.key == chosen.key, &source.name, "") {
+                    chosen = source;
+                    ui.data_mut(|d| d.insert_temp(id, source.key));
                     ui.close();
                 }
             }
         });
     });
-    Some(ui.data(|d| d.get_temp(id)).filter(|i| offered.contains(i)).unwrap_or(chosen))
+    Some(chosen)
 }
 
 /// Swatches wrapped in rows inset 16 points from both sides of the picker, from its start edge
@@ -2279,6 +2378,168 @@ mod tests {
         let c = Color::from_hex("#445566").unwrap();
         write(&mut u.app, &target, &Paint::solid(c), false);
         assert_eq!(u.app.session.recent_colors, vec![c]);
+    }
+
+    /// A library publishing a paint style per entry of `paints` (all but the last),
+    /// the last one kept unpublished.
+    fn library(key: &str, paints: Vec<Vec<Paint>>) -> Arc<figcraft_doc::PublishedLibrary> {
+        let mut doc = figcraft_doc::Document::new("Ink");
+        let mut manifest = figcraft_doc::LibraryManifest { id: key.into(), name: "Ink".into(), ..Default::default() };
+        let last = paints.len().saturating_sub(1);
+        for (i, paints) in paints.into_iter().enumerate() {
+            let id = format!("{key}-{i}");
+            doc.styles.push(figcraft_doc::Style {
+                id: id.clone(),
+                name: id.clone(),
+                description: String::new(),
+                kind: figcraft_doc::StyleKind::Paint { paints },
+                bound: Default::default(),
+            });
+            manifest.styles.push(figcraft_doc::LibraryStyle { id, kind: "paint".into(), published: i != last, ..Default::default() });
+        }
+        Arc::new(figcraft_doc::PublishedLibrary { manifest, doc: Arc::new(doc) })
+    }
+
+    #[test]
+    fn library_sources_offer_published_solid_paints_with_their_alpha() {
+        let red = Color::from_hex("#ff0000").unwrap();
+        let blue = Color::from_hex("#0d6efd80").unwrap();
+        let hidden = Color::from_hex("#00ff00").unwrap();
+        let grad = Paint::gradient(Gradient::default_for(GradientKind::Linear, red));
+        let libs = [
+            library("A", vec![vec![Paint::solid(red)], vec![Paint::solid(hidden)]]),
+            library("B", vec![vec![Paint::solid(blue)], vec![grad], vec![Paint::solid(red), Paint::solid(blue)], vec![Paint::solid(hidden)]]),
+        ];
+        let mut out = egui::Context::default().run_ui(Default::default(), |ui| {
+            for (lib, expected) in libs.iter().zip([red, blue]) {
+                let colors = library_colors(ui, lib, ColorProfile::Srgb);
+                assert_eq!(&*colors, &[expected]);
+                let wide = library_colors(ui, lib, ColorProfile::DisplayP3);
+                assert_eq!(wide[0].a, expected.a);
+                assert_eq!(ColorProfile::DisplayP3.conversion_to(ColorProfile::Srgb).apply(wide[0]).to_rgba8(), expected.to_rgba8());
+                assert!(Arc::ptr_eq(&colors, &library_colors(ui, lib, ColorProfile::Srgb)));
+            }
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn sampling_the_last_swatch_of_a_second_library_keeps_the_gradient_stop_editable() {
+        use crate::live_tests::{flat, text_center};
+
+        let mut s = Session::new();
+        s.execute("shape.rectangle", &json!({"width":10,"height":10,"props":{"fill":"#ad3434"}})).unwrap();
+        let id = NodeId(s.execute("shape.rectangle", &json!({"width":40,"height":40})).unwrap()["id"].as_u64().unwrap());
+        let first = Color::from_hex("#123456").unwrap();
+        let filler = Color::from_hex("#246812").unwrap();
+        let tint = Color::from_hex("#0d6efd80").unwrap();
+        let updated = Color::from_hex("#ed740459").unwrap();
+        let second = |last| {
+            let mut paints = vec![vec![Paint::solid(filler)]; 511];
+            paints.extend([vec![Paint::solid(first)], vec![Paint::solid(last)], vec![]]);
+            library("B", paints)
+        };
+        for lib in [library("A", vec![vec![Paint::solid(first)], vec![]]), second(tint)] {
+            let path = format!("figcraft://test/{}", lib.manifest.id);
+            s.doc_mut().unwrap().libraries_mut().enabled.push(figcraft_doc::LibraryLink {
+                id: lib.manifest.id.clone(),
+                name: lib.manifest.name.clone(),
+                version: 0,
+                relative: String::new(),
+                path: path.clone(),
+            });
+            s.libraries.insert(&path, Ok(lib));
+        }
+        let mut u = Ui::new(s);
+        u.screen = vec2(800.0, 500.0);
+        let target = PickerTarget::Paint { fills: true, index: 0, ids: vec![id] };
+        let gradient = Gradient::default_for(GradientKind::Linear, Color::from_hex("#ff0000").unwrap());
+        write(&mut u.app, &target, &Paint::gradient(gradient.clone()), false);
+        u.app.ui.picker = Some(target);
+        for _ in 0..4 {
+            u.frame(vec![]);
+        }
+        let click = |u: &mut Ui, at| {
+            u.button(at, true);
+            u.button(at, false);
+            u.frame(vec![]);
+        };
+        let choose = |u: &mut Ui, from, to| {
+            let at = text_center(&flat(&u.frame_output(vec![]).shapes), from);
+            click(u, at);
+            let at = text_center(&flat(&u.frame_output(vec![]).shapes), to);
+            click(u, at);
+        };
+        // Locate the visible opaque half of a swatch in the grid.
+        let swatch = |u: &mut Ui, color: Color| {
+            let fill = doc_c32(&u.ctx, color.with_alpha(1.0));
+            u.frame_output(vec![]).shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.fill == fill && r.rect.size() == vec2(7.0, 14.0) && s.clip_rect.contains(r.rect.center()) => {
+                    Some(r.rect.center())
+                }
+                _ => None,
+            })
+        };
+        let scroll = |u: &mut Ui, at, delta| {
+            u.frame(vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    source: egui::MouseWheelSource::Unknown,
+                    delta: vec2(0.0, delta),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            for _ in 0..30 {
+                u.frame(vec![]);
+            }
+        };
+        let stop = u.ctx.read_response(Id::unique(("cp_stopk", 1usize))).unwrap().rect.center();
+        click(&mut u, stop);
+        scroll(&mut u, stop, -1000.0);
+        choose(&mut u, "On this page", "    Ink (A)");
+        assert!(swatch(&mut u, first).is_some());
+        choose(&mut u, "Ink (A)", "    Ink (B)");
+        let dropdown = text_center(&flat(&u.frame_output(vec![]).shapes), "Ink (B)");
+        scroll(&mut u, dropdown, -1000.0);
+        assert!(swatch(&mut u, tint).is_none());
+        let at = swatch(&mut u, filler).unwrap();
+        scroll(&mut u, at, -10000.0);
+        let at = swatch(&mut u, tint).expect("the last swatch is visible after scrolling");
+        click(&mut u, at);
+        let check = |u: &Ui, expected: Color| {
+            let node = u.app.session.doc().unwrap().node(id).unwrap();
+            let PaintKind::Gradient(g) = &node.fills[0].kind else { panic!("still a gradient") };
+            assert_eq!(g.stops[1].color.to_rgba8(), expected.to_rgba8());
+            assert_eq!(g.stops[0].color.to_rgba8(), gradient.stops[0].color.to_rgba8());
+            assert!(node.styles.fill.is_none());
+        };
+        check(&u, tint);
+        u.app.session.libraries.insert("figcraft://test/B", Ok(second(updated)));
+        assert!(swatch(&mut u, updated).is_some(), "the refreshed palette shows the new style value");
+        check(&u, tint);
+        // Focus the penultimate swatch, then scroll away before tabbing to its neighbour.
+        let at = swatch(&mut u, first).unwrap();
+        u.button(at, true);
+        u.button(at, false);
+        let previous = u.ctx.interaction_snapshot(|i| i.clicked).unwrap();
+        u.ctx.memory_mut(|m| m.request_focus(previous));
+        u.frame(vec![]);
+        scroll(&mut u, at, 300.0);
+        assert!(swatch(&mut u, updated).is_none());
+        // Enter pressed with the Tab that focuses the clipped swatch must not apply it unseen.
+        let press = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        u.frame(vec![press(egui::Key::Tab, true), press(egui::Key::Enter, true)]);
+        u.frame(vec![press(egui::Key::Tab, false), press(egui::Key::Enter, false)]);
+        check(&u, first);
+        let at = swatch(&mut u, updated).expect("Tab reveals the focused swatch at once");
+        u.frame(vec![]);
+        let focused = u.ctx.read_response(u.ctx.memory(|m| m.focused()).unwrap()).unwrap();
+        assert!(focused.rect.contains(at) && focused.interact_rect.contains_rect(focused.rect));
+        check(&u, first);
+        crate::component_swap_search_tests::key(&mut u, egui::Key::Enter);
+        check(&u, updated);
     }
 }
 

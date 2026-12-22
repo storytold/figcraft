@@ -83,6 +83,23 @@ impl Session {
         }
     }
 
+    /// Sync the starting snapshot of session document `uid`'s open gesture as a change that is not
+    /// undoable, the gesture staying open: what was carried into that snapshot beside the gesture
+    /// (a read receipt) then stays out of the gesture's undo step.
+    pub fn live_sync_gesture_start(&mut self, uid: u64) {
+        if !self.live_doc(uid) {
+            return;
+        }
+        let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
+        let Some(it) = ds.interaction.take() else { return };
+        let shown = std::mem::replace(&mut ds.doc, it.doc.clone());
+        self.live_edit(uid, None);
+        if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) {
+            ds.doc = shown;
+            ds.interaction = Some(it);
+        }
+    }
+
     /// A group of commands on document `uid` starts (`on`) or ends: in between its edits don't
     /// sync on their own.
     pub(crate) fn live_hold(&mut self, uid: u64, on: bool) {

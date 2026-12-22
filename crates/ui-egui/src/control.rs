@@ -561,15 +561,23 @@ fn request_paint(app: &FigApp, ctx: &Context) {
 /// Work a logic-only callback can do safely: expire deadlines, admit or park screenshot requests,
 /// and answer state-only control requests for hidden windows. Input/geometry are never read here.
 pub fn background(app: &mut FigApp, ctx: &Context) {
-    // The in-app agent's tool calls join the control queue, so routing, screenshots and the
-    // automation roots apply exactly as they do for an attached MCP client.
+    // The in-app agent's tool calls join the control queue, so routing and screenshots apply
+    // exactly as they do for an attached MCP client. They run confined to the app's automation
+    // roots, or to the agent folders when it has none, as an outside agent's do (#3866).
     #[cfg(not(target_arch = "wasm32"))]
     {
         crate::control_async::poll(app, ctx);
-        let roots = app.automation_roots.clone();
         // The mode of the window the turn works in, not of the main window.
         let turn_window = app.chat.turn_window().unwrap_or(app.windows.focused);
         let developer_mode = crate::windows::as_window(app, turn_window, |app| crate::chat::developer_mode(app)).unwrap_or(false);
+        // Made only when a call is waiting, so a window whose agent is idle creates no folder.
+        let roots = || match &app.automation_roots {
+            Some(own) => Some(own.clone()),
+            None => {
+                let default = app.agents.as_ref().map_or_else(crate::agents::app_default_folder, |a| a.default_folder().map(Into::into));
+                Some(app.in_app_folders.roots(&app.session.prefs.agents, default.as_deref(), &app.session.prefs.agent_servers))
+            }
+        };
         let calls = app.chat.take_bridge_calls(roots, developer_mode);
         app.control_queue.extend(calls);
     }
@@ -1745,7 +1753,8 @@ fn handle_method(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Re
             let layers_generation = app.session.clipboard.layers_generation;
             let agent = p.get("agent").and_then(Value::as_str);
             let selection_before = app.session.document_selection_revision();
-            let r = in_document(app, p, |s| s.execute_as(agent, cmd, &params).map_err(|e| e.to_string()));
+            let r =
+                in_document(app, p, |s| crate::proto_panel::beside_scrub(s, ctx, |s| s.execute_as(agent, cmd, &params).map_err(|e| e.to_string())));
             // Like clicking a tab, explicitly selecting a file moves the presenter out of the foreground.
             if r.is_ok() && app.session.document_selection_revision() != selection_before {
                 crate::tabs::pause_present(app);

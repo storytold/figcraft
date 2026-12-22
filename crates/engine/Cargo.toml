@@ -62,3 +62,6 @@ wat = { workspace = true }
 craft-raw = { workspace = true }
 # Parses the Android layout XML the code tests generate (already in the tree through figcraft-vectordrawable).
 roxmltree = "0.21"
+# Read exported glyphs using a font bundled with the workspace.
+craft-pdf = { workspace = true, features = ["interpret"] }
+epaint_default_fonts = "0.37"
