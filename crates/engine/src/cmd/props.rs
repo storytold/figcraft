@@ -1,5 +1,7 @@
 //! Property editing: `node.set` and the shorthand keys every surface uses.
 
+use std::collections::BTreeMap;
+
 use figcraft_color::{Color, Paint};
 use figcraft_doc::{
     AutoLayout, Brush, ChildLayout, DecorationStyle, DevStatus, Document, DynamicStroke, Effect, GridTrack, LayoutMode, LetterSpacing, LineHeight,
@@ -552,9 +554,9 @@ fn apply_geometry(
     doc: &mut Document,
     id: NodeId,
     props: &Map<String, Value>,
-    k: &str,
-    v: &Value,
+    (k, v): (&str, &Value),
     path_offset: &mut (f64, f64),
+    explicit: &mut BTreeMap<NodeId, Option<Point>>,
 ) -> Result<bool> {
     match k {
         "path" => {
@@ -603,7 +605,7 @@ fn apply_geometry(
                     (false, false) => (ow, val),
                 }
             };
-            resize_node(doc, id, nw, nh)?;
+            resize_node_except(doc, id, nw, nh, explicit)?;
             // A height set, even to the one it has, is the one a board shape keeps.
             if !is_w {
                 give_height(doc, id);
@@ -1311,6 +1313,17 @@ fn apply_variable(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value)
 
 /// Apply a property map to one node. `x`/`y` are relative to the parent.
 pub fn apply(cmd: &str, doc: &mut Document, id: NodeId, props: &Map<String, Value>) -> Result<()> {
+    apply_except(cmd, doc, id, props, &mut BTreeMap::new())
+}
+
+/// Apply properties without resizing descendants whose sizes the same edit sets explicitly.
+pub(super) fn apply_except(
+    cmd: &str,
+    doc: &mut Document,
+    id: NodeId,
+    props: &Map<String, Value>,
+    explicit: &mut BTreeMap<NodeId, Option<Point>>,
+) -> Result<()> {
     layout_keys_beside_none(cmd, props)?;
     let mut unknown = Vec::new();
     let mut keys: Vec<(&String, &Value)> = props.iter().collect();
@@ -1320,7 +1333,7 @@ pub fn apply(cmd: &str, doc: &mut Document, id: NodeId, props: &Map<String, Valu
     for (k, v) in keys {
         let k = k.as_str();
         if apply_variable(cmd, doc, id, k, v)?
-            || apply_geometry(cmd, doc, id, props, k, v, &mut path_offset)?
+            || apply_geometry(cmd, doc, id, props, (k, v), &mut path_offset, explicit)?
             || apply_look(cmd, doc, id, k, v)?
             || apply_corners(cmd, doc, id, k, v)?
             || apply_layout(cmd, doc, id, k, v)?
@@ -1727,6 +1740,10 @@ pub fn restore_worlds(doc: &mut Document, worlds: &[(NodeId, Affine)]) -> Result
 }
 
 pub fn resize_node(doc: &mut Document, id: NodeId, w: f64, h: f64) -> Result<()> {
+    resize_node_except(doc, id, w, h, &mut BTreeMap::new())
+}
+
+fn resize_node_except(doc: &mut Document, id: NodeId, w: f64, h: f64, explicit: &mut BTreeMap<NodeId, Option<Point>>) -> Result<()> {
     let n = doc.get(id)?;
     let (ow, oh) = (n.width, n.height);
     let group = n.kind.bounds_follow_children();
@@ -1750,7 +1767,7 @@ pub fn resize_node(doc: &mut Document, id: NodeId, w: f64, h: f64) -> Result<()>
         figcraft_layout::scale_group_children(doc, id, kx, ky);
     } else {
         // In an auto layout frame this moves only the children that ignore auto layout.
-        figcraft_layout::apply_constraints(doc, id, ow, oh);
+        figcraft_layout::apply_constraints_except(doc, id, ow, oh, explicit);
     }
     give_size(doc, id, (ow, oh), (w, h));
     for (c, old) in inner {

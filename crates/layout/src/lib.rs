@@ -15,6 +15,8 @@
 //! Text measurement is injected ([`Measure`]) so this crate doesn't depend on fonts.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+use std::collections::BTreeMap;
+
 use figcraft_doc::{
     AutoLayout, CellAlign, ContentAlign, CrossAlign, Document, GridAlign, GridKind, HConstraint, LayoutGrid, LayoutMode, MainAlign, NodeId, NodeKind,
     Sizing, StrokeAlign, TextAutoResize, VConstraint,
@@ -112,7 +114,7 @@ pub fn axis_factors(xf: Affine, kx: f64, ky: f64) -> (f64, f64) {
 }
 
 /// Place `id` so its (rotated) bounding box's top-left is at `(x, y)` in the parent.
-fn place(doc: &mut Document, id: NodeId, x: f64, y: f64) {
+pub fn place(doc: &mut Document, id: NodeId, x: f64, y: f64) {
     let Some(n) = doc.node(id) else { return };
     let lin = linear(n.transform);
     let b = figcraft_geom::transform_rect_bbox(lin, n.local_rect());
@@ -1185,6 +1187,12 @@ fn layout_grid(doc: &mut Document, frame: NodeId, al: &AutoLayout, m: &dyn Measu
 /// (recursively for children frames that resize). In an auto layout frame only the children that
 /// ignore auto layout (absolute position) follow constraints; the layout places the others.
 pub fn apply_constraints(doc: &mut Document, id: NodeId, ow: f64, oh: f64) {
+    apply_constraints_except(doc, id, ow, oh, &mut BTreeMap::new());
+}
+
+/// Place explicitly sized descendants by their constraints, leaving their size and contents
+/// for their own resize. Record their constrained top-left so it can be restored with the final bounds.
+pub fn apply_constraints_except(doc: &mut Document, id: NodeId, ow: f64, oh: f64, explicit: &mut BTreeMap<NodeId, Option<Point>>) {
     let Some(_nested) = Nested::enter() else { return };
     let Some(f) = doc.node(id) else { return };
     let absolute_only = f.layout.is_some();
@@ -1244,6 +1252,11 @@ pub fn apply_constraints(doc: &mut Document, id: NodeId, ow: f64, oh: f64) {
                 y1 *= sy;
             }
         }
+        if let Some(position) = explicit.get_mut(&c) {
+            *position = Some(Point::new(x0, y0));
+            place(doc, c, x0, y0);
+            continue;
+        }
         // New local size from the bbox change, along the child's own axes (axis-aligned children,
         // turned or flipped, exactly; others approximately, never skewed).
         let (kw, kh) = axis_factors(lin, if bw > 1e-9 { (x1 - x0) / bw } else { 1.0 }, if bh > 1e-9 { (y1 - y0) / bh } else { 1.0 });
@@ -1258,9 +1271,9 @@ pub fn apply_constraints(doc: &mut Document, id: NodeId, ow: f64, oh: f64) {
         place(doc, c, x0, y0);
         if resized && doc.node(c).is_some_and(|n| n.kind.is_frame_like() || n.kind.bounds_follow_children()) {
             if doc.node(c).is_some_and(|n| n.kind.bounds_follow_children()) {
-                scale_group_children(doc, c, kw, kh);
+                scale_group_children_except(doc, c, kw, kh, explicit);
             } else {
-                apply_constraints(doc, c, cw, ch);
+                apply_constraints_except(doc, c, cw, ch, explicit);
             }
         }
     }
@@ -1270,6 +1283,10 @@ pub fn apply_constraints(doc: &mut Document, id: NodeId, ow: f64, oh: f64) {
 /// Each child keeps its rotation and flip and scales along its own axes ([`axis_factors`]), its
 /// centre following the group's scale.
 pub fn scale_group_children(doc: &mut Document, id: NodeId, kx: f64, ky: f64) {
+    scale_group_children_except(doc, id, kx, ky, &mut BTreeMap::new());
+}
+
+fn scale_group_children_except(doc: &mut Document, id: NodeId, kx: f64, ky: f64, explicit: &mut BTreeMap<NodeId, Option<Point>>) {
     let Some(_nested) = Nested::enter() else { return };
     let Some(n) = doc.node(id) else { return };
     for c in n.children.clone() {
@@ -1277,13 +1294,19 @@ pub fn scale_group_children(doc: &mut Document, id: NodeId, kx: f64, ky: f64) {
         let center = figcraft_geom::transform_rect_bbox(cn.transform, cn.local_rect()).center();
         let (w, h) = (cn.width, cn.height);
         let (kw, kh) = axis_factors(cn.transform, kx, ky);
-        set_size(doc, c, w * kw, h * kh);
+        let resize = !explicit.contains_key(&c);
+        if resize {
+            set_size(doc, c, w * kw, h * kh);
+        }
         let (nw, nh) = outer_size(doc, c);
         place(doc, c, center.x * kx - nw / 2.0, center.y * ky - nh / 2.0);
+        if !resize {
+            continue;
+        }
         if doc.node(c).is_some_and(|n| n.kind.bounds_follow_children()) {
-            scale_group_children(doc, c, kw, kh);
+            scale_group_children_except(doc, c, kw, kh, explicit);
         } else if doc.node(c).is_some_and(|n| n.kind.is_frame_like()) {
-            apply_constraints(doc, c, w, h);
+            apply_constraints_except(doc, c, w, h, explicit);
         }
     }
 }

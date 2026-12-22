@@ -546,7 +546,8 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     let t = Tokens::get(ui.ctx());
     let named = named_component(doc, sel);
     let label = header_label(doc, sel, named);
-    let is_frame = sel.len() == 1 && sel.first().and_then(|i| doc.node(*i)).is_some_and(|n| matches!(n.kind, NodeKind::Frame));
+    // One or several frames: the presets resize them all.
+    let is_frame = !sel.is_empty() && crate::selection_cache::every(doc, sel, |n| matches!(n.kind, NodeKind::Frame));
     // Frames and groups convert into each other from the type menu.
     let is_group = !sel.is_empty() && crate::selection_cache::every(doc, sel, |n| matches!(n.kind, NodeKind::Group));
     let kind_items = |app: &mut FigApp, ui: &mut Ui, frame: bool| {
@@ -568,12 +569,12 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     // the orientation icon floating in the middle of the header.
     // The handoff icon also fits beside the frame controls at the panel minimum.
     // A name keeps clear of the three quick actions on the right.
-    let max_label_width = if is_frame {
-        (w - 202.0).clamp(40.0, 120.0)
-    } else if named.is_some() {
-        (w - 132.0).clamp(40.0, 200.0)
-    } else {
-        92.0
+    let max_label_width = match (is_frame, sel.len(), named) {
+        (true, 1, _) => (w - 202.0).clamp(40.0, 120.0),
+        // Several frames omit the two resize buttons and status icon, but have a wider component button.
+        (true, _, _) => (w - 134.0).clamp(40.0, 120.0),
+        (_, _, Some(_)) => (w - 132.0).clamp(40.0, 200.0),
+        _ => 92.0,
     };
     let elided = is_frame || is_group || named.is_some();
     let shown = if elided { widgets::elide_font(ui, &label, max_label_width, semibold(13.0)) } else { label.clone() };
@@ -608,7 +609,7 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     if is_group {
         menu_popup(&resp).width(180.0).show(|ui| kind_items(app, ui, false));
     }
-    if is_frame {
+    if is_frame && sel.len() == 1 {
         let sr_ltr = Rect::from_min_size(pos2(lr_ltr.max.x + 2.0, r.center().y - 12.0), vec2(24.0, 24.0));
         let sr = flip(sr_ltr);
         let sresp = ui.interact(sr, ui.scope_id().with("swap_orient"), Sense::click()).tip(tr("Swap orientation"));
@@ -628,24 +629,59 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
         if figcraft_engine::devinspect::has_status(doc, sel[0]) {
             crate::section_panel::status_icon(app, ui, doc, sel, flip(fit_ltr.translate(vec2(26.0, 0.0))));
         }
-        let ids: Vec<NodeId> = sel.to_vec();
-        menu_popup(&resp).width(260.0).show(|ui| {
+    }
+    if is_frame {
+        let search_id = ui.scope_id().with("frame_preset_search");
+        let query_id = search_id.with("query");
+        let focus_id = search_id.with("focus");
+        // Opening the menu starts a new search, typed into straight away.
+        if resp.clicked() {
+            ui.data_mut(|d| {
+                d.remove::<String>(query_id);
+                d.insert_temp(focus_id, true);
+            });
+        }
+        // A click into the search field keeps the menu open; its rows close it themselves.
+        let menu = menu_popup(&resp).width(260.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        menu.show(|ui| {
+            kind_items(app, ui, true);
+            ui.separator();
+            let mut query: String = ui.data(|d| d.get_temp(query_id)).unwrap_or_default();
+            let (field, _) = ui.allocate_exact_size(vec2(ui.available_width(), FIELD_H), Sense::hover());
+            let search = widgets::search_box(ui, field, search_id, &mut query, tr("Search presets"));
+            a11y::text(&search, tr("Search presets"), &query);
+            // Asked for until the field has it: the menu's first, measuring pass can't take it.
+            if ui.data(|d| d.get_temp::<bool>(focus_id)).is_some() {
+                if search.has_focus() {
+                    ui.data_mut(|d| d.remove::<bool>(focus_id));
+                } else {
+                    search.request_focus();
+                }
+            }
+            ui.data_mut(|d| d.insert_temp(query_id, query.clone()));
             egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-                kind_items(app, ui, true);
-                ui.separator();
                 let mut cat = "";
-                for (c, name, pw, ph) in figcraft_engine::cmd::create::FRAME_PRESETS {
+                let found = figcraft_engine::cmd::create::FRAME_PRESETS
+                    .iter()
+                    .filter(|(c, name, pw, ph)| crate::frame_presets::preset_matches(&query, c, name, *pw, *ph));
+                for (c, name, pw, ph) in found {
                     if *c != cat {
                         cat = c;
                         ui.label(egui::RichText::new(tr(c)).font(semibold(11.0)).color(t.text_secondary));
                     }
                     if menu_item(ui, name, &format!("{}×{}", pw, ph)) {
-                        app.set_props(&ids, json!({"width": pw, "height": ph}));
+                        app.set_props(sel, json!({"width": pw, "height": ph}));
                         ui.close();
                     }
                 }
+                if cat.is_empty() {
+                    let message = tr("No matching presets");
+                    let row = ui.label(egui::RichText::new(message).font(regular(11.0)).color(t.text_tertiary));
+                    a11y::announce(&row, message);
+                }
             });
         });
+        a11y::menu_button(&resp, &label, a11y::menu_open(&resp));
     }
     // Quick actions on the right.
     let mut x = r.max.x - 8.0;
