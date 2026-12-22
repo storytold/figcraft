@@ -18,7 +18,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 mod import;
-pub use import::{ImportError, Imported, import_svg, import_svg_with_notes, looks_like_svg};
+pub use import::{ImportError, Imported, import_svg, import_svg_with_notes, looks_like_svg, svg_input_byte_limit};
 
 use base64::Engine as _;
 use craft_svg::write::{SVG_NS, SvgWriter, Tag};
@@ -29,7 +29,7 @@ use figcraft_color::{Color, GradientKind, Paint, PaintKind};
 use figcraft_doc::{Document, EffectKind, Node, NodeId, NodeKind, SPREAD_MITER_LIMIT, Shadow};
 use figcraft_geom::{Affine, BezPath, Rect};
 use figcraft_render::shadow::Outline;
-use figcraft_render::{Alone, ExportDepthError, MAX_EXPORT_DEPTH, Pixmap, View, backdrop, check_export_depth};
+use figcraft_render::{Alone, ExportDepthError, MAX_EXPORT_DEPTH, Pixmap, View, backdrop, check_export_depth_with_hidden};
 
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum SvgError {
@@ -37,6 +37,9 @@ pub enum SvgError {
     Empty,
     #[error(transparent)]
     Depth(#[from] ExportDepthError),
+    /// The file's repeats would make too many layers to write.
+    #[error("{0}")]
+    Repeats(String),
 }
 
 /// Device pixels per page unit of embedded renders (blurs, glass, texture).
@@ -48,6 +51,8 @@ const MAX_RASTER_SIDE: f64 = 4096.0;
 pub struct SvgOptions {
     /// Layer names as `id` attributes (unique in the file: repeats get `_2`, `_3`…).
     pub include_ids: bool,
+    /// Clipboard selection label. Preserve layer names and hidden layers for the receiving editor.
+    pub clipboard_name: Option<String>,
     /// Text as outlines; off: `<text>` elements (selectable, drawn with the reader's fonts).
     pub outline_text: bool,
     /// Strokes as `stroke` attributes where that's exact (uniform weight; centred, or inside and
@@ -59,7 +64,7 @@ pub struct SvgOptions {
 
 impl Default for SvgOptions {
     fn default() -> Self {
-        Self { include_ids: false, outline_text: true, simplify_stroke: true, bounds: None }
+        Self { include_ids: false, clipboard_name: None, outline_text: true, simplify_stroke: true, bounds: None }
     }
 }
 
@@ -95,8 +100,8 @@ struct W<'a> {
     used_ids: std::collections::BTreeSet<String>,
     /// The next `_k` suffix to try per base id, so repeated names don't rescan from `_2`.
     next_suffix: std::collections::HashMap<String, usize>,
-    /// The `<image>` written to `defs` per image key, so paints of one image share its bytes.
-    images: std::collections::HashMap<String, String>,
+    /// One embedded image per distinct source and adjustments.
+    images: std::collections::HashMap<(String, [u32; 8]), String>,
 }
 
 fn clip_url(clip: &str) -> String {
@@ -110,6 +115,19 @@ fn num(v: f64) -> String {
     let r = (v * 1000.0).round() / 1000.0;
     let s = format!("{r}");
     if s == "-0" { "0".into() } else { s }
+}
+
+/// `tag` (a `<tspan>` of `glyphs`) fitted to the width its glyphs were condensed to, when a
+/// stand-in font set their line wider than its box: a viewer stretches or squeezes the text to
+/// `textLength` instead of letting it run past the box.
+fn condensed<'w>(tag: Tag<'w>, glyphs: &[figcraft_text::Glyph]) -> Tag<'w> {
+    if !glyphs.iter().any(|g| g.warp.as_coeffs()[0] != 1.0) {
+        return tag;
+    }
+    let x0 = glyphs.iter().map(|g| g.x).fold(f64::INFINITY, f64::min);
+    let x1 = glyphs.iter().map(|g| g.x + g.advance).fold(f64::NEG_INFINITY, f64::max);
+    let length = x1 - x0;
+    if length.is_finite() && length > 0.0 { tag.attr("textLength", num(length)).attr("lengthAdjust", "spacingAndGlyphs") } else { tag }
 }
 
 fn path_d(p: &BezPath) -> String {
@@ -262,21 +280,27 @@ impl W<'_> {
                 Some(PaintAttrs { paint: clip_url(&gid), opacity: None, blend })
             }
             PaintKind::Image(img) => {
-                let data = self.doc.images.get(&img.image)?;
+                let (hash, filters) = self.doc.rendered_image(img);
+                let key = (hash.to_owned(), filters.render_key());
+                let data = self.doc.images.get(hash)?;
                 let pid = self.id("pattern");
-                let iid = match self.images.get(&img.image) {
+                let iid = match self.images.get(&key) {
                     Some(iid) => iid.clone(),
                     None => {
                         let iid = self.id("image");
                         // Formats SVG viewers don't show (TIFF, BMP) go in as PNG.
                         let raw = data.bytes()?;
                         let png;
-                        let (mime, bytes) = match sniff_mime(&raw) {
-                            "application/octet-stream" => {
-                                png = figcraft_render::images::decode(&raw).and_then(|p| figcraft_render::encode_png(&p).ok())?;
-                                ("image/png", png.as_slice())
-                            }
-                            m => (m, raw.as_slice()),
+                        let mime = sniff_mime(&raw);
+                        let (mime, bytes) = if !filters.is_identity() && figcraft_doc::ImageData::is_still_png_or_jpeg(&raw) {
+                            let pm = figcraft_render::images::get(hash, Some(data), filters, figcraft_color::ColorProfile::Srgb)?;
+                            png = figcraft_render::encode_png(&pm).ok()?;
+                            ("image/png", png.as_slice())
+                        } else if mime == "application/octet-stream" {
+                            png = figcraft_render::images::decode(&raw).and_then(|p| figcraft_render::encode_png(&p).ok())?;
+                            ("image/png", png.as_slice())
+                        } else {
+                            (mime, raw.as_slice())
                         };
                         let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
                         self.defs
@@ -286,7 +310,7 @@ impl W<'_> {
                             .attr("height", data.height)
                             .attr("href", format_args!("data:{mime};base64,{b64}"))
                             .empty();
-                        self.images.insert(img.image.clone(), iid.clone());
+                        self.images.insert(key, iid.clone());
                         iid
                     }
                 };
@@ -332,8 +356,13 @@ impl W<'_> {
     fn pattern_tiles(&mut self, pt: &figcraft_color::PatternPaint, w: f64, h: f64) -> Option<(String, figcraft_color::PatternCell)> {
         let doc = self.doc;
         let src = doc.node(NodeId(pt.source)).filter(|n| !n.is_page())?;
-        if doc.subtree(src.id).iter().filter_map(|i| doc.node(*i)).any(|n| n.effects.iter().any(|e| e.visible)) {
-            let (pix, cell, _) = figcraft_render::pattern::cell_pixmap(doc, pt, w, h, RASTER_SCALE, 0.0)?;
+        if doc.subtree(src.id).iter().filter_map(|i| doc.node(*i)).any(|n| {
+            n.effects.iter().any(|e| e.shows())
+                || (self.opts.clipboard_name.is_some()
+                    && n.children.is_empty()
+                    && n.fills.iter().any(|p| p.visible && matches!(p.kind, PaintKind::Image(_))))
+        }) {
+            let (pix, cell, _) = figcraft_render::pattern::cell_pixmap(doc, pt, w, h, RASTER_SCALE, 0.0, 0.0)?;
             let b64 = base64::engine::general_purpose::STANDARD.encode(figcraft_render::encode_png(&pix).ok()?);
             let mut img = SvgWriter::fragment();
             img.tag("image")
@@ -347,6 +376,8 @@ impl W<'_> {
         let cell = pt.cell(src.width, src.height, w, h)?;
         let unrotated = src.transform.inverse();
         let page_body = std::mem::take(&mut self.body);
+        // A scene of its own: its shown masks draw even when the pattern fills a mask.
+        let mask = self.mask.take();
         // The source is one level below the layer it fills.
         let depth = figcraft_render::layer_depth() + 1;
         let _ = figcraft_render::pattern::nested(|| {
@@ -355,6 +386,7 @@ impl W<'_> {
             }
             Some(())
         });
+        self.mask = mask;
         Some((std::mem::replace(&mut self.body, page_body).finish(), cell))
     }
 
@@ -504,7 +536,8 @@ impl W<'_> {
             return;
         }
         let Some(n) = self.doc.node(id) else { return };
-        if !n.visible || (n.is_mask && self.mask != Some(id)) {
+        let clipboard = self.opts.clipboard_name.is_some();
+        if (!n.visible && !clipboard) || (n.visible && n.is_mask && !n.show_mask && self.mask != Some(id)) {
             return;
         }
         // Its drop shadows as the renderer draws them: an unclipped frame's without their spread.
@@ -523,16 +556,24 @@ impl W<'_> {
         let inherited = self.clip.clone();
         let spreads = n.effects.iter().any(|e| e.visible && matches!(&e.kind, EffectKind::DropShadow(s) if s.spread != 0.0));
         let sil = if spreads { figcraft_render::shadow::silhouette(self.doc, n) } else { None };
+        // Spread shadows are painted outside the layer's compositing group. Keep them with the
+        // named layer so hiding or moving it in the receiving editor includes those shadows.
+        let group_shadows = clipboard && sil.is_some();
+        if group_shadows {
+            self.body.tag("g").attr("data-name", &n.name).attr_opt("display", (!n.visible).then_some("none")).open();
+        }
         if let Some(sil) = &sil {
             self.drop_shadows(n, sil, xf, inherited.as_deref());
         }
         let fid = self.filter_for(n, sil.is_some(), xf);
         let leaf = matches!(n.kind, NodeKind::BooleanOp { .. }) || n.children.is_empty();
-        let isolated = n.opacity < 0.999 || style.is_some() || fid.is_some() || n.effects.iter().any(|e| e.visible);
+        let isolated = n.opacity < 0.999 || style.is_some() || fid.is_some() || n.effects.iter().any(|e| e.shows());
         let (paint_clip, kid_clip) = if isolated || leaf { (None, None) } else { (inherited.clone(), inherited.clone()) };
         self.body
             .tag("g")
             .attr_opt("id", id_val.as_deref())
+            .attr_opt("data-name", (clipboard && !group_shadows).then_some(&n.name))
+            .attr_opt("display", (!n.visible && !group_shadows).then_some("none"))
             .attr_opt("opacity", (n.opacity < 0.999).then(|| num(f64::from(n.opacity))))
             .attr_opt("style", style.as_deref())
             .attr_opt("filter", fid.as_deref().map(clip_url))
@@ -550,6 +591,9 @@ impl W<'_> {
         };
         self.render_node(NodePaint { node: n, xf, depth, paint_clip, kid_clip, inherited, outline, grains, size: (w, h) });
         self.body.close();
+        if group_shadows {
+            self.body.close();
+        }
     }
 
     fn render_node(&mut self, paint: NodePaint<'_>) {
@@ -659,13 +703,33 @@ impl W<'_> {
             self.defs.close();
             kid_clip = Some(cid);
         }
+        // A path-sized mask around every child becomes a frame-sized selectable object
+        // in SVG editors. Keep one clip around the siblings that share it on the clipboard.
+        let group_clip = self.opts.clipboard_name.is_some()
+            && kid_clip.is_some()
+            && !n.children.iter().filter_map(|id| self.doc.node(*id)).any(|child| {
+                blend_css(child.blend).is_some()
+                    || (!child.isolates_children()
+                        && !child.children.is_empty()
+                        && self.doc.subtree(child.id).iter().filter_map(|id| self.doc.node(*id)).any(|n| blend_css(n.blend).is_some()))
+            });
+        if group_clip {
+            self.open_clip(kid_clip.as_deref());
+            kid_clip = None;
+        }
         self.clip = kid_clip;
         let kids = n.children.clone();
         for run in self.doc.paint_runs(n) {
             let Some(&c) = kids.get(run.start) else { continue };
-            if self.doc.node(c).is_some_and(|cn| cn.is_mask && cn.visible) {
-                let kind = self.doc.node(c).map(|mn| mn.mask_type).unwrap_or_default();
-                self.open_mask(c, kind, xf, depth);
+            if let Some(cn) = self.doc.node(c).filter(|cn| cn.is_mask && cn.visible) {
+                let kind = cn.mask_type;
+                // Inside a mask's own drawing, a shown alpha or luminance mask is written once and
+                // used both ways: written twice, nested ones would double at every level.
+                let once = cn.show_mask && self.mask.is_some() && kind != figcraft_doc::MaskType::Vector;
+                if cn.show_mask && !once {
+                    self.node(c, xf, depth + 1);
+                }
+                self.open_mask(c, kind, xf, depth, once);
                 for k in kids.get(run.start + 1..run.end).unwrap_or(&[]) {
                     self.node(*k, xf, depth + 1);
                 }
@@ -673,6 +737,9 @@ impl W<'_> {
             } else {
                 self.node(c, xf, depth + 1);
             }
+        }
+        if group_clip {
+            self.body.close();
         }
         self.clip = inherited;
     }
@@ -686,8 +753,9 @@ impl W<'_> {
         }
     }
 
-    /// Opens the `<g>` that the mask layer `c` clips or masks the layers after it with.
-    fn open_mask(&mut self, c: NodeId, kind: figcraft_doc::MaskType, xf: Affine, depth: usize) {
+    /// Opens the `<g>` that the mask layer `c` clips or masks the layers after it with. With
+    /// `shown`, an alpha or luminance mask's drawing is also used before that `<g>`.
+    fn open_mask(&mut self, c: NodeId, kind: figcraft_doc::MaskType, xf: Affine, depth: usize, shown: bool) {
         if kind == figcraft_doc::MaskType::Vector {
             // A vector mask is a clip path: its outline.
             let cid = self.id("clip");
@@ -716,13 +784,24 @@ impl W<'_> {
             self.clip = clip;
             self.mask = outer;
             let mask_body = std::mem::replace(&mut self.body, saved).finish();
+            let drawing = shown.then(|| {
+                let did = self.id("shown");
+                self.defs.tag("g").attr("id", &did).open();
+                self.defs.raw(&mask_body);
+                self.defs.close();
+                self.body.tag("use").attr("href", format_args!("#{did}")).attr_opt("clip-path", self.clip.as_deref().map(clip_url)).empty();
+                did
+            });
             self.defs
                 .tag("mask")
                 .attr("id", &mid)
                 .attr("maskUnits", "userSpaceOnUse")
                 .attr_opt("style", (kind == figcraft_doc::MaskType::Alpha).then_some("mask-type:alpha"))
                 .open();
-            self.defs.raw(&mask_body);
+            match &drawing {
+                Some(did) => self.defs.tag("use").attr("href", format_args!("#{did}")).empty(),
+                None => self.defs.raw(&mask_body),
+            }
             self.defs.close();
             self.body.tag("g").attr("mask", clip_url(&mid)).open();
         }
@@ -730,20 +809,16 @@ impl W<'_> {
 
     /// The visible strokes of `n` as filled outline paths.
     fn stroke_paths(&mut self, n: &Node, xf: Affine, outline: Option<&(BezPath, figcraft_render::FillRule)>, closed: bool, paint_clip: Option<&str>) {
-        let geom = match &n.kind {
-            NodeKind::BooleanOp { .. } | NodeKind::Text(_) => outline.map(|(p, _)| p.clone()),
-            _ => figcraft_doc::geometry::stroke_geometry(n),
-        };
-        if let Some(g) = geom {
-            let area = figcraft_render::draw::stroke_area(n, &g, closed);
-            let even = n.stroke.sides.is_some() || (n.stroke.dashes.is_empty() && closed && n.stroke.align != figcraft_doc::StrokeAlign::Center);
-            let fr = even.then_some("evenodd");
-            for p in &n.strokes {
-                if let Some(a) = self.paint_attr(p, n.width, n.height) {
-                    self.open_clip(paint_clip);
-                    a.apply_fill(self.body.tag("path").attr("transform", matrix(xf)).attr("d", path_d(&area))).attr_opt("fill-rule", fr).empty();
-                    self.close_clip(paint_clip);
-                }
+        let (areas, offset) = stroke_areas(n, outline, closed);
+        let xf = xf * offset;
+        let even = n.stroke.sides.is_some() || (n.stroke.dashes.is_empty() && closed && n.stroke.align != figcraft_doc::StrokeAlign::Center);
+        let fr = even.then_some("evenodd");
+        let paints: Vec<PaintAttrs> = n.strokes.iter().filter_map(|p| self.paint_attr(p, n.width, n.height)).collect();
+        for area in &areas {
+            for a in &paints {
+                self.open_clip(paint_clip);
+                a.apply_fill(self.body.tag("path").attr("transform", matrix(xf)).attr("d", path_d(area))).attr_opt("fill-rule", fr).empty();
+                self.close_clip(paint_clip);
             }
         }
     }
@@ -781,6 +856,11 @@ impl W<'_> {
         let mut spans = SvgWriter::fragment();
         let mut gxf = xf;
         if let Some((layout, dy)) = figcraft_text::layout_node(n) {
+            // Lines drawn closer together than their font sets them (a stand-in's, to fit the
+            // file's box) shrink their glyphs too, which a `<tspan>` can't: they stay outlined.
+            if layout.glyphs.iter().any(|g| g.warp.as_coeffs()[3] != 1.0) {
+                return None;
+            }
             gxf = xf * Affine::translate((0.0, dy));
             for line in &layout.lines {
                 let glyphs = layout.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or(&[]);
@@ -807,7 +887,7 @@ impl W<'_> {
                             .get(style)
                             .and_then(|s| s.fills.as_ref())
                             .map(|fills| fills.iter().find_map(|p| self.paint_attr(p, n.width, n.height)));
-                        let tspan = spans.tag("tspan").attr("x", num(glyphs[i].x)).attr("y", num(glyphs[i].y));
+                        let tspan = condensed(spans.tag("tspan").attr("x", num(glyphs[i].x)).attr("y", num(glyphs[i].y)), &glyphs[i..j]);
                         let tspan = match own {
                             Some(Some(a)) => a.apply_fill(tspan),
                             Some(None) => tspan.attr("fill", "none"),
@@ -824,7 +904,7 @@ impl W<'_> {
                 let before = line.char_start.checked_sub(2).and_then(|k| chars.get(k)).copied();
                 let text = st.case.apply_between(text.trim_end_matches(['\n', '\r']), before, prev);
                 let (x, y) = layout.glyphs.get(line.glyph_start).map_or((0.0, line.baseline), |g| (g.x, g.y));
-                spans.tag("tspan").attr("x", num(x)).attr("y", num(y)).text(&text);
+                condensed(spans.tag("tspan").attr("x", num(x)).attr("y", num(y)), glyphs).text(&text);
             }
         }
         if spans.is_empty() {
@@ -866,6 +946,7 @@ impl W<'_> {
         if k.sides.is_some()
             || k.profile().is_some()
             || k.brush.is_some()
+            || k.dynamic.is_some()
             || k.cap_start.is_arrow()
             || k.cap_end.is_arrow()
             || matches!(&n.kind, NodeKind::Vector { network } if network.has_point_styles(k.join))
@@ -891,13 +972,29 @@ impl W<'_> {
                     NodeKind::Rectangle | NodeKind::Frame | NodeKind::Component { .. } | NodeKind::Instance { .. }
                         if n.corners.style.is_round() && n.corners.smoothing == 0.0 =>
                     {
-                        // A rounded corner keeps a radius only while the shifted radius stays positive.
-                        let radii = n.corners.radii.map(|c| if c > 0.0 { c + d } else { 0.0 });
-                        if n.corners.radii.iter().zip(radii).any(|(c, r)| *c > 0.0 && r <= 0.0) {
+                        // The drawn (fitted) radii, shifted; a rounded corner keeps a radius only
+                        // while the shifted radius stays positive.
+                        let fitted = figcraft_geom::fit_radii(n.width, n.height, n.corners.radii);
+                        let radii = fitted.map(|c| if c > 0.0 { c + d } else { 0.0 });
+                        if fitted.iter().zip(radii).any(|(c, r)| *c > 0.0 && r <= 0.0) {
                             return None;
                         }
-                        let [tl, tr, br, bl] = radii;
-                        figcraft_geom::kurbo::Shape::to_path(&figcraft_geom::kurbo::RoundedRect::from_rect(r, (tl, tr, br, bl)), 0.1)
+                        // Shifted radii that no longer fit the shifted box would be refitted round
+                        // other centres, off the corner: the outline draws those.
+                        let refit = figcraft_geom::fit_radii(r.width(), r.height(), radii);
+                        if refit.iter().zip(radii).any(|(a, b)| (a - b).abs() > 1e-9 * b.max(1.0)) {
+                            return None;
+                        }
+                        if radii.iter().all(|c| *c <= r.width().min(r.height()) / 2.0) {
+                            let [tl, tr, br, bl] = radii;
+                            figcraft_geom::kurbo::Shape::to_path(&figcraft_geom::kurbo::RoundedRect::from_rect(r, (tl, tr, br, bl)), 0.1)
+                        } else {
+                            // A radius past half the shorter side, which kurbo's rounded rectangle
+                            // would cut there: the shape's own builder, which fits it as the fill.
+                            let mut p = figcraft_geom::rounded_rect(r.width(), r.height(), radii, 0.0);
+                            p.apply_affine(figcraft_geom::Affine::translate((r.x0, r.y0)));
+                            p
+                        }
                     }
                     _ => return None,
                 }
@@ -964,13 +1061,18 @@ impl W<'_> {
         self.image(&pix, &view, opacity, None)
     }
 
-    /// Layers whose look SVG can't build (texture scatters their pixels, a progressive blur varies
-    /// across them, noise over a blur depends on their order) are drawn by the renderer and
+    /// Layers whose look SVG can't build (texture scatters their pixels, a shader draws a generated
+    /// pattern over them, a progressive blur varies across them, noise over a blur depends on
+    /// their order) are drawn by the renderer and
     /// embedded whole, over their backdrop effects. False when the layer isn't one of them (or
     /// can't be rendered): it is written as vectors.
     fn raster_whole(&mut self, id: NodeId, n: &Node, id_val: Option<&str>) -> bool {
-        let has = |f: &dyn Fn(&EffectKind) -> bool| n.effects.iter().any(|e| e.visible && f(&e.kind));
-        let whole = has(&|k| matches!(k, EffectKind::Texture(_)))
+        let has = |f: &dyn Fn(&EffectKind) -> bool| n.effects.iter().any(|e| e.shows() && f(&e.kind));
+        // The receiving editor may interpret SVG pattern transforms differently. Bake the
+        // sampled pixels of an individual image layer, keeping its siblings and parent editable.
+        let image_leaf =
+            self.opts.clipboard_name.is_some() && n.children.is_empty() && n.fills.iter().any(|p| p.visible && matches!(p.kind, PaintKind::Image(_)));
+        let whole = image_leaf || has(&|k| matches!(k, EffectKind::Texture(_) | EffectKind::Shader(_)))
             || has(&|k| matches!(k, EffectKind::LayerBlur(b) if b.is_progressive()))
             || (has(&|k| matches!(k, EffectKind::Noise(_))) && has(&|k| matches!(k, EffectKind::LayerBlur(_))))
             // A group's inner shadows are cast by its layers' pixels, over them; an image fill's by
@@ -979,15 +1081,34 @@ impl W<'_> {
         if !whole {
             return false;
         }
-        let Some(view) = figcraft_render::raster_bounds(self.doc, id).and_then(|b| raster_view(b, RASTER_SCALE)) else { return false };
+        // A hidden clipboard layer still needs its pixels when the receiver shows it. Enable just
+        // this layer for its isolated render, leaving the backdrop and sibling renders untouched.
+        let doc = self.visible_for_render(id, n);
+        let Some(view) = figcraft_render::raster_bounds(&doc, id).and_then(|b| raster_view(b, RASTER_SCALE)) else { return false };
+        // A shader recolours the backdrop effects in the layer too, as on the canvas: they are
+        // drawn into the layer from what lies beneath, not placed apart under it.
+        let backdrop_in_layer = backdrop::has_effects(n) && has(&|k| matches!(k, EffectKind::Shader(_)));
         // The renderer applies the layer's opacity; its blend mode applies to the SVG beneath.
-        let Some(img) = figcraft_render::render_alone(self.doc, id, &view, Alone::WithEffects).and_then(|p| self.image(&p, &view, None, None)) else {
+        let in_mask = self.mask.is_some();
+        let pix = if backdrop_in_layer {
+            backdrop::render_with_backdrop(&doc, self.roots, id, &view, None, in_mask)
+        } else {
+            figcraft_render::render_alone(&doc, id, &view, Alone::WithEffects, in_mask)
+        };
+        let Some(img) = pix.and_then(|p| self.image(&p, &view, None, None)) else {
             return false;
         };
-        let back = if backdrop::has_effects(n) { self.backdrop_image(id, Some(n.opacity.clamp(0.0, 1.0))) } else { None };
+        let back = if backdrop::has_effects(n) && !backdrop_in_layer { self.backdrop_image(id, Some(n.opacity.clamp(0.0, 1.0))) } else { None };
         let style = blend_css(n.blend).map(|b| format!("mix-blend-mode:{b}"));
         let clip = self.clip.as_deref().map(clip_url);
-        self.body.tag("g").attr_opt("id", id_val).attr_opt("style", style.as_deref()).attr_opt("clip-path", clip.as_deref()).open();
+        self.body
+            .tag("g")
+            .attr_opt("id", id_val)
+            .attr_opt("data-name", self.opts.clipboard_name.as_ref().map(|_| &n.name))
+            .attr_opt("display", (!n.visible).then_some("none"))
+            .attr_opt("style", style.as_deref())
+            .attr_opt("clip-path", clip.as_deref())
+            .open();
         if let Some(b) = &back {
             self.body.raw(b);
         }
@@ -998,6 +1119,16 @@ impl W<'_> {
 
     /// Node `id`'s noise grains as images over the layer (crisp pixels, the noise's blend mode),
     /// drawn by the renderer from the layer's content (empty without noise).
+    fn visible_for_render(&self, id: NodeId, n: &Node) -> std::borrow::Cow<'_, Document> {
+        let mut doc = std::borrow::Cow::Borrowed(self.doc);
+        if !n.visible
+            && let Some(layer) = doc.to_mut().node_mut(id)
+        {
+            layer.visible = true;
+        }
+        doc
+    }
+
     fn grain_images(&self, id: NodeId, n: &Node) -> String {
         let noises: Vec<&figcraft_doc::Noise> = n
             .effects
@@ -1016,16 +1147,18 @@ impl W<'_> {
         let sc = world.determinant().abs().sqrt();
         let cell = noises.iter().map(|nz| nz.grain().0.min(nz.grain().1) * 2.0).fold(f64::INFINITY, f64::min) * sc;
         let k = if cell.is_finite() && cell > 0.0 { (2.0 / cell).clamp(RASTER_SCALE, 4.0) } else { RASTER_SCALE };
-        let Some(view) = self.doc.world_render_bounds(id).and_then(|b| raster_view(b, k)) else { return String::new() };
-        let Some(layer) = figcraft_render::render_alone(self.doc, id, &view, Alone::Plain) else { return String::new() };
+        let doc = self.visible_for_render(id, n);
+        let Some(view) = doc.world_render_bounds(id).and_then(|b| raster_view(b, k)) else { return String::new() };
+        let Some(layer) = figcraft_render::render_alone(&doc, id, &view, Alone::Plain, self.mask.is_some()) else { return String::new() };
         let xf = view.transform() * world;
         let mut out = String::new();
         for nz in noises {
+            let (seed, at) = figcraft_doc::GrainAnchor::resolve(nz.anchor, id);
             let style = match blend_css(nz.blend) {
                 Some(b) => format!("image-rendering:pixelated;mix-blend-mode:{b}"),
                 None => "image-rendering:pixelated".to_string(),
             };
-            if let Some(img) = figcraft_render::grain::grains(&layer, nz, xf, id.0 as u32).and_then(|g| self.image(&g, &view, None, Some(&style))) {
+            if let Some(img) = figcraft_render::grain::grains(&layer, nz, xf * at, seed).and_then(|g| self.image(&g, &view, None, Some(&style))) {
                 out.push_str(&img);
             }
         }
@@ -1262,7 +1395,12 @@ pub fn export_svg(doc: &Document, ids: &[NodeId], opts: &SvgOptions) -> Option<S
 /// Like [`export_svg`], with an actionable error when the visible subtree is too deep. No partial
 /// SVG is returned; the depth limit is relative to each exported root, not the document's page.
 pub fn try_export_svg(doc: &Document, ids: &[NodeId], opts: &SvgOptions) -> Result<String, SvgError> {
-    check_export_depth(doc, ids)?;
+    // Repeats are written as the layers Apply repeat makes, so every copy draws as on the canvas.
+    // A clipboard copy keeps hidden layers to show later, so their repeats are written too.
+    let with_hidden = opts.clipboard_name.is_some();
+    let applied = doc.with_repeats_applied_to(ids, with_hidden).map_err(|e| SvgError::Repeats(e.to_string()))?;
+    let doc = &*applied;
+    check_export_depth_with_hidden(doc, ids, with_hidden)?;
     let bounds: Rect = match opts.bounds {
         Some(b) if [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite()) => b,
         _ => ids.iter().filter_map(|i| figcraft_render::export_bounds(doc, *i)).reduce(|a, b| a.union(b)).ok_or(SvgError::Empty)?,
@@ -1282,6 +1420,14 @@ pub fn try_export_svg(doc: &Document, ids: &[NodeId], opts: &SvgOptions) -> Resu
         next_suffix: Default::default(),
         images: Default::default(),
     };
+    // Editors read the outer frame's name from the SVG id. Spaces commonly occur in layer names,
+    // but XML ids need a valid name. The child group always carries the original label verbatim.
+    let root_id = opts.clipboard_name.as_ref().map(|name| {
+        let id = name.split_whitespace().collect::<Vec<_>>().join("_");
+        let id = if craft_xml::is_name(&id) && !id.contains(':') { id.as_str() } else { "Selection" };
+        w.used_ids.insert(id.to_owned());
+        id.to_owned()
+    });
     for id in ids {
         let parent_xf = doc.node(*id).and_then(|n| n.parent).map(|p| doc.world_transform(p)).unwrap_or(Affine::IDENTITY);
         w.node(*id, origin * parent_xf, 0);
@@ -1294,6 +1440,7 @@ pub fn try_export_svg(doc: &Document, ids: &[NodeId], opts: &SvgOptions) -> Resu
         .attr("viewBox", format_args!("0 0 {} {}", num(bw), num(bh)))
         .attr("fill", "none")
         .attr("xmlns", SVG_NS)
+        .attr_opt("id", root_id.as_deref())
         .open();
     out.raw(&w.body.finish());
     let defs = w.defs.finish();
@@ -1308,6 +1455,20 @@ pub fn try_export_svg(doc: &Document, ids: &[NodeId], opts: &SvgOptions) -> Resu
     Ok(svg)
 }
 
+/// The areas `n`'s strokes paint, with what moves them (and their paints) into layer space. Text
+/// is stroked a style at a time in its layout's own space and moved down, outline and paint
+/// together (see [`figcraft_render::draw::text_stroke_areas`]); a boolean group strokes its
+/// `outline`.
+fn stroke_areas(n: &Node, outline: Option<&(BezPath, figcraft_render::FillRule)>, closed: bool) -> (Vec<std::sync::Arc<BezPath>>, Affine) {
+    use figcraft_render::draw::stroke_area;
+    match &n.kind {
+        NodeKind::Text(_) => figcraft_render::draw::text_stroke_areas(n)
+            .map_or_else(|| (Vec::new(), Affine::IDENTITY), |(areas, dy)| (areas, Affine::translate((0.0, dy)))),
+        NodeKind::BooleanOp { .. } => (outline.map(|(p, _)| stroke_area(n, p, closed)).into_iter().collect(), Affine::IDENTITY),
+        _ => (figcraft_doc::geometry::stroke_geometry(n).map(|g| stroke_area(n, &g, closed)).into_iter().collect(), Affine::IDENTITY),
+    }
+}
+
 /// Text layer `n`'s glyph outlines grouped by style, each with the fills it paints in (its own, else
 /// the layer's), in layer space. `None` unless some character range has fills of its own.
 fn text_run_paths(n: &Node) -> Option<Vec<(BezPath, Vec<Paint>)>> {
@@ -1316,15 +1477,8 @@ fn text_run_paths(n: &Node) -> Option<Vec<(BezPath, Vec<Paint>)>> {
     if !layout.styles.iter().any(|s| s.fills.is_some()) {
         return None;
     }
-    let mut by_style: std::collections::BTreeMap<usize, BezPath> = std::collections::BTreeMap::new();
-    for g in &layout.glyphs {
-        by_style.entry(g.style).or_default().extend(g.path().elements().iter().copied());
-    }
-    for d in &layout.decorations {
-        by_style.entry(d.style).or_default().extend(d.path().elements().iter().copied());
-    }
     Some(
-        by_style
+        figcraft_render::draw::text_style_paths(&layout)
             .into_iter()
             .map(|(k, mut path)| {
                 path.apply_affine(Affine::translate((0.0, dy)));

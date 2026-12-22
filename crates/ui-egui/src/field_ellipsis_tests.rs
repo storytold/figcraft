@@ -39,7 +39,7 @@ fn count(shapes: &[String], text: &str) -> usize {
 }
 
 /// Frames with a still pointer on `at`, long enough for egui's tooltip delay; the last one's texts.
-fn hover(u: &mut Ui, at: Pos2) -> Vec<String> {
+pub(crate) fn hover(u: &mut Ui, at: Pos2) -> Vec<String> {
     let mut shown = Vec::new();
     u.frame(vec![Event::PointerMoved(at)]);
     for _ in 0..90 {

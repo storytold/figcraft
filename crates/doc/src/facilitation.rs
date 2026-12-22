@@ -14,6 +14,8 @@ use crate::{BoardItem, Document, NodeId};
 pub const TIMER_MAX_MS: u64 = 24 * 60 * 60 * 1000;
 /// The most votes one person gets in a vote.
 pub const VOTES_MAX: u32 = 99;
+/// The longest a vote's prompt is kept (characters).
+pub const VOTE_PROMPT_MAX: usize = 200;
 
 /// A board's countdown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +87,9 @@ pub struct Vote {
     /// Who started it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub by: String,
+    /// The question it asks, shown to everyone (empty: none, as in files from before prompts).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prompt: String,
 }
 
 /// Every voter's ballot: the objects they put their votes on (once per vote).
@@ -110,6 +115,14 @@ pub struct VoteRecord {
 }
 
 impl Vote {
+    /// `text` as a vote's prompt: one line (line breaks, tabs and runs of spaces become one space,
+    /// other control characters are dropped), trimmed, at most [`VOTE_PROMPT_MAX`] characters.
+    pub fn clean_prompt(text: &str) -> String {
+        let words = text.split(char::is_whitespace).map(|w| w.chars().filter(|c| !c.is_control()).collect::<String>());
+        let line = words.filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+        line.chars().take(VOTE_PROMPT_MAX).collect::<String>().trim_end().to_string()
+    }
+
     /// The votes of `ballot` that count: on objects that are still there, up to the cap.
     pub fn counted<'a>(&self, doc: &'a Document, ballot: &'a [NodeId]) -> impl Iterator<Item = NodeId> + 'a {
         ballot.iter().copied().filter(|id| doc.node(*id).is_some()).take(self.per_person.min(VOTES_MAX) as usize)

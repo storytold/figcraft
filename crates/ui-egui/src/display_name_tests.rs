@@ -52,8 +52,7 @@ fn the_join_dialog_shows_your_name_and_changes_it() {
 #[test]
 fn preferences_call_it_your_name_and_the_default_shows_empty() {
     let (mut h, kept) = harness();
-    h.app.ui.preferences = true;
-    let shapes = h.frames(3);
+    let shapes = h.preferences_showing("Your name");
     assert!(has_text(&shapes, "Your name") && !has_text(&shapes, "Your name in comments"));
     assert!(!has_text(&shapes, "You"), "the default isn't a name to edit");
     h.app.session.execute("pref.userName", &serde_json::json!({"name": "Ada"})).unwrap();
@@ -62,4 +61,25 @@ fn preferences_call_it_your_name_and_the_default_shows_empty() {
     // Kept once, at once (the window's session is kept with the preferences too).
     let kept = kept.lock().unwrap();
     assert_eq!((kept.iter().filter(|n| *n == "Lin").count(), kept.last().map(String::as_str)), (1, Some("Lin")));
+}
+
+/// Preferences that can't be kept (the settings folder couldn't be locked or written).
+struct NotKept;
+
+impl Services for NotKept {
+    fn prefs_not_saved(&mut self) -> Option<String> {
+        Some("couldn't lock them".into())
+    }
+}
+
+// Rule 15: a change kept at once that the app couldn't save says so, with the reason.
+#[test]
+fn a_change_that_couldnt_be_saved_says_so() {
+    let (mut h, _) = Harness::new();
+    h.app.services = Box::new(NotKept);
+    h.preferences_showing("Your name");
+    h.app.session.execute("pref.userName", &serde_json::json!({"name": "Ada"})).unwrap();
+    retype(&mut h, "Ada", "Lin");
+    let toast = h.app.ui.toast.as_ref().map(|(msg, _)| msg.clone()).unwrap_or_default();
+    assert!(toast.contains("Preferences weren't saved") && toast.contains("couldn't lock them"), "{toast:?}");
 }

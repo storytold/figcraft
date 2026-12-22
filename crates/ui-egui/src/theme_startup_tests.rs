@@ -126,6 +126,26 @@ fn manual_themes_ignore_the_colour_scheme_services() {
     assert_eq!(Tokens::get(&ctx), Tokens::dark());
 }
 
+#[test]
+fn the_accent_preference_recolours_both_themes_on_the_next_frame() {
+    let ctx = crate::framework::headless_context();
+    let mut app = FigApp::new(Session::empty(), Box::new(NoServices));
+    for (theme, os) in [("view.themeLight", Theme::Light), ("view.themeDark", Theme::Dark)] {
+        app.session.execute(theme, &json!({})).unwrap();
+        app.session.execute("pref.accentColor", &json!({"color": "blue"})).unwrap();
+        frame(&ctx, &mut app, Some(os));
+        let blue = Tokens::get(&ctx);
+        let builtin = if blue.dark { Tokens::dark() } else { Tokens::light() };
+        assert_eq!(blue.accent, crate::theme::accent_color("#0D99FF"));
+        assert_ne!(blue.accent_strong, builtin.accent_strong, "outlines and handles follow the accent");
+        assert_ne!(blue.focus, builtin.focus, "the focus ring follows it");
+        assert_ne!(ctx.global_style().visuals.selection.bg_fill, builtin.accent.gamma_multiply(0.3), "so does the text selection");
+        app.session.execute("pref.accentColor", &json!({"color": "default"})).unwrap();
+        frame(&ctx, &mut app, Some(os));
+        assert_eq!(Tokens::get(&ctx), builtin, "back to the built-in green");
+    }
+}
+
 /// Checks that the test graph enables egui's `default_fonts` and `monochrome_emoji_fonts`
 /// features by asserting both a Latin and an emoji glyph are available.
 #[test]

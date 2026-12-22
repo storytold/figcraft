@@ -93,6 +93,7 @@ impl FigApp {
             Some(
                 crate::colorpicker::PickerTarget::Paint { .. }
                     | crate::colorpicker::PickerTarget::Effect { .. }
+                    | crate::colorpicker::PickerTarget::Grid { .. }
                     | crate::colorpicker::PickerTarget::TextRange { .. }
                     | crate::colorpicker::PickerTarget::SelectionColor { .. }
             )
@@ -115,7 +116,16 @@ impl FigApp {
             && ctx
                 .memory(|m| m.focused())
                 .is_some_and(|id| ctx.read_response(id).is_some_and(|r| card.is_some_and(|c| c.rect.contains_rect(r.rect))));
-        dragging || typing || self.session.tool.pick_only || crate::handles::gradient_dragging(ctx) || crate::handles::crop_dragging(ctx)
+        dragging || typing || self.session.tool.pick_only || crate::handles::gradient_dragging(ctx) || crate::handles::crop_dragging(self, ctx)
+    }
+
+    /// This window shows Home or a presentation instead of the editor: when it holds the tab the
+    /// main of "Return to instance" is in, the way back is gone for good. Another window doing so
+    /// leaves it alone.
+    pub(super) fn leave_return_to_instance(&mut self) {
+        if self.session.return_to_instance_tab().is_some_and(|uid| self.windows.of(uid) == self.windows.current) {
+            self.session.forget_return_to_instance();
+        }
     }
 
     /// Leaving Design ends a pen path as Escape does and goes back to Move: Prototype and Inspect
@@ -142,7 +152,21 @@ impl FigApp {
     /// and stop fencing the system clipboard. Only the viewport whose batch this frame took acts.
     pub(crate) fn end_input_frame(&mut self, ctx: &egui::Context) {
         if self.applied_frame != Some(ctx.viewport_id()) {
+            // Only the viewport the click was sent to counts its frames down: another window's
+            // frames don't end it early.
+            if self.applied_frame.is_none() && !ctx.will_discard() {
+                let here = ctx.viewport_id();
+                for (_, left) in self.synthetic_tails.iter_mut().filter(|(viewport, _)| *viewport == here) {
+                    *left = left.saturating_sub(1);
+                }
+                self.synthetic_tails.retain(|(_, left)| *left > 0);
+            }
             return;
+        }
+        if self.applied_input.as_ref().is_some_and(|events| events.iter().any(|e| matches!(e, egui::Event::PointerButton { .. }))) {
+            let here = ctx.viewport_id();
+            self.synthetic_tails.retain(|(viewport, _)| *viewport != here);
+            self.synthetic_tails.push((here, 2));
         }
         self.applied_input = None;
         if ctx.will_discard() {
@@ -164,17 +188,39 @@ impl FigApp {
         self.clock.now()
     }
 
+    /// Keep the preferences now ([`Services::save_prefs`](crate::Services::save_prefs)); when they
+    /// couldn't be kept, say so and why.
+    pub fn save_prefs(&mut self) {
+        self.services.save_prefs(&self.session.prefs);
+        if let Some(why) = self.services.prefs_not_saved() {
+            self.toast(i18n::trf("Preferences weren't saved: {why}", &[("why", &why)]));
+        }
+    }
+
     pub fn toast(&mut self, msg: impl Into<String>) {
         let msg = msg.into();
         self.ui.notices.push(&msg, figcraft_engine::cmd::comment::now_secs());
         self.ui.toast = Some((msg, ToastClock::Raised));
     }
 
-    /// Say that `n` documents left unsaved by a crash were opened again from recovery copies.
-    pub fn note_recovered(&mut self, n: usize) {
-        if n > 0 {
-            self.toast(i18n::trn("Recovered {n} unsaved files after the app quit unexpectedly: save them to keep them", n, &[]));
+    /// Say which of the shortcuts kept from an earlier run this version left out (`warnings`, as
+    /// `pref.shortcutsImport` answers them): each in the notifications, counted at the bottom, as
+    /// Load… in the Keyboard shortcuts panel says it. Nothing left out: nothing said.
+    pub fn note_shortcuts_left_out(&mut self, warnings: &[String]) {
+        if !warnings.is_empty() {
+            crate::panels::shortcuts_panel::report_load(self, &json!({"warnings": warnings}));
         }
+    }
+
+    /// Say that `n` documents left unsaved by a crash, or kept by a quit that doesn't ask
+    /// (Preferences ▸ Keep unsaved files when quitting), were opened again from recovery copies.
+    pub fn note_recovered(&mut self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        // The copies may be a crash's or a quit's that kept them, whatever the preference says now:
+        // the message doesn't say which.
+        self.toast(i18n::trn("Reopened {n} unsaved files from the app's last run: save them to keep them", n, &[]));
     }
 
     /// Set the widths asked for this window's side panels (within their limits); the main
@@ -185,6 +231,44 @@ impl FigApp {
         if self.windows.current == 0 {
             self.session.prefs.panel_widths = (self.ui.left_width, self.ui.right_width);
         }
+    }
+
+    /// What the toolbar covers this frame, when it shows the frame's `pill`: under the canvas that `room` leaves
+    /// beside the left and right panels, `left` and `right` wide when open (the left one on the
+    /// window's right when mirrored). Worked out before the panels draw, so they keep clear of where
+    /// the toolbar is now, a resize included, not of where it was.
+    pub(super) fn toolbar_footprint(
+        &self,
+        ctx: &egui::Context,
+        room: egui::Rect,
+        left: Option<f32>,
+        right: Option<f32>,
+        pill: Option<crate::toolbar::Kind>,
+    ) -> Option<egui::Rect> {
+        let (left, right) = (left.unwrap_or(0.0), right.unwrap_or(0.0));
+        let (start, end) = if self.ui.mirrored { (right, left) } else { (left, right) };
+        let canvas = egui::Rect::from_x_y_ranges(room.min.x + start..=room.max.x - end, room.y_range());
+        pill.map(|pill| crate::toolbar::covered(pill, self, ctx, canvas))
+    }
+
+    /// The rows of the panel edge at `x`: all of `rows`, or where the toolbar reaches across it, down
+    /// to what the toolbar covers (`bar`), so the edge doesn't take the toolbar's presses.
+    pub(super) fn edge_rows(bar: Option<egui::Rect>, x: f32, rows: egui::Rangef) -> egui::Rangef {
+        match bar {
+            Some(bar) if bar.x_range().expand(8.0).contains(x) => egui::Rangef::new(rows.min, bar.min.y.max(rows.min)),
+            _ => rows,
+        }
+    }
+
+    /// Draws a sidebar's content `add` in `ui`, ended above what the toolbar covers (`bar`) where it
+    /// reaches across the sidebar, so the controls pinned to its bottom and the ends of its lists
+    /// stay clear of it. (A child `Ui` whether it reaches or not, so its widgets keep their ids as it
+    /// comes and goes.)
+    pub(super) fn above_toolbar<R>(&mut self, ui: &mut egui::Ui, bar: Option<egui::Rect>, add: impl FnOnce(&mut Self, &mut egui::Ui) -> R) -> R {
+        let r = ui.max_rect();
+        let clear = crate::toolbar::clearance(bar, r.x_range(), r.max.y);
+        let room = r.with_max_y((r.max.y - clear).max(r.min.y));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(room), |ui| add(self, ui)).inner
     }
 
     /// The edge between a side panel and the canvas, at `x` down `rows`: dragging it sizes the
@@ -199,7 +283,14 @@ impl FigApp {
         let resp = ui.interact(rect, id, egui::Sense::CLICK | egui::Sense::DRAG);
         if resp.hovered() || resp.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-            ui.painter().vline(x, rows, egui::Stroke::new(2.0, theme::ACCENT));
+            ui.painter().vline(
+                x,
+                rows,
+                egui::Stroke::new(2.0, {
+                    let t = theme::Tokens::get(ui.ctx());
+                    theme::accent_over(&t, t.panel)
+                }),
+            );
         }
         if resp.double_clicked() {
             return Some(PANEL_DEFAULT);
@@ -272,7 +363,6 @@ impl FigApp {
 
     /// A narrow window's two buttons for the side panels (touch-sized); the open one closes again.
     pub(super) fn mobile_buttons(&mut self, ctx: &egui::Context, at: egui::Pos2) {
-        use a11y::Tip as _;
         let t = theme::Tokens::get(ctx);
         egui::Area::new(egui::Id::unique("mobile_panel_buttons")).order(egui::Order::Foreground).fixed_pos(at).show(ctx, |ui| {
             for (side, icon, name) in
@@ -280,9 +370,16 @@ impl FigApp {
             {
                 let open = self.ui.mobile_panel == Some(side);
                 let (r, resp) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
-                let resp = resp.tip(name);
-                let fill = if open { t.accent } else { t.panel };
-                ui.painter().rect(r, 8.0, fill, egui::Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+                let resp = resp.on_hover_text(name);
+                a11y::toggle(&resp, name, open);
+                // Open: the accent fill and a heavier edge that reads on the panel, so the state shows
+                // even when the accent is the panel's own colour.
+                let (fill, edge) = if open {
+                    (t.accent, egui::Stroke::new(2.0, theme::accent_over(&t, t.panel)))
+                } else {
+                    (t.panel, egui::Stroke::new(1.0, t.border))
+                };
+                ui.painter().rect(r, 8.0, fill, edge, egui::StrokeKind::Inside);
                 icons::paint(ui.painter(), r.shrink(10.0), icon, if open { t.accent_on } else { t.icon });
                 if resp.clicked() {
                     if side == MobilePanel::Left && !open {
@@ -326,6 +423,11 @@ impl FigApp {
 
     /// The way back from a minimized interface by mouse: a small Panels button at the top left of
     /// the canvas, where the navigation bar was (the shortcut works too).
+    /// How far the rulers reach in from the canvas's top and left edges: 0 while they're hidden.
+    pub(super) fn ruler_inset(&self) -> f32 {
+        if self.session.ds().is_ok_and(|d| d.view.rulers_shown()) { crate::canvas::RULER } else { 0.0 }
+    }
+
     pub(super) fn expand_button(&mut self, ctx: &egui::Context, at: egui::Pos2) {
         use a11y::Tip as _;
         let t = theme::Tokens::get(ctx);
@@ -370,6 +472,12 @@ impl FigApp {
         if matches!(clock, ToastClock::Since(_)) {
             repaint_in(ctx, left);
         }
+        Self::draw_toast(ctx, msg);
+    }
+
+    /// Draw a toast saying `msg` at the bottom centre of the window `ctx` draws in (the main
+    /// window, or another OS window from inside its viewport).
+    pub(crate) fn draw_toast(ctx: &egui::Context, msg: String) {
         let screen = ctx.content_rect();
         egui::Area::new(egui::Id::unique("toast"))
             .fixed_pos(egui::pos2(screen.center().x, screen.max.y - 96.0))
@@ -383,8 +491,8 @@ impl FigApp {
                     .show(ui, |ui| {
                         // Wrapped at a readable width (the area alone would wrap at a sliver).
                         let width = (screen.width() - 64.0).clamp(120.0, 480.0);
-                        let galley = ui.painter().layout(msg, theme::regular(12.0), egui::Color32::WHITE, width);
-                        ui.label(galley);
+                        let galley = ui.painter().layout(msg.clone(), theme::regular(12.0), egui::Color32::WHITE, width);
+                        crate::a11y::announce(&ui.label(galley), &msg);
                     });
             });
     }
