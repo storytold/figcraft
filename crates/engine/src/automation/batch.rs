@@ -150,6 +150,18 @@ impl BatchScope {
         self.blocked.take().map(|(n, _)| n)
     }
 
+    /// Whether `v` is a valid reference to the `id` of a step that failed.
+    pub(crate) fn refers_to_failed_id(&self, v: &Value) -> bool {
+        let Value::Object(o) = v else { return false };
+        if !(o.contains_key("$step") || o.contains_key("$ref")) || o.get("field").is_some_and(|f| f != "id") {
+            return false;
+        }
+        let (before, mut left) = (self.blocked.take(), MAX_EXPANDED);
+        let failed = self.reference(o, &mut left).is_ok() && self.blocked.borrow().is_some();
+        *self.blocked.borrow_mut() = before;
+        failed
+    }
+
     /// The plugin panels the steps' results report, one entry per step.
     pub(crate) fn reported(&self) -> Vec<Option<crate::plugins::Reported>> {
         self.reported.clone()

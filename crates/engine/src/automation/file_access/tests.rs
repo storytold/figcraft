@@ -832,6 +832,25 @@ fn held_writes_fail_where_writes_would_and_make_nothing() {
     assert!(super::write(&deep, b"x").is_err(), "the held folders end with the hold");
 }
 
+/// A held write's bytes are what later reads of that file see, under any spelling the file system
+/// takes for it, while the file on disk stays as it was.
+#[test]
+fn held_writes_are_read_back_and_disk_keeps_its_bytes() {
+    let f = Fixture::new("held-read");
+    let (file, new) = (f.p("root/in.txt"), f.0.join("root/new.txt"));
+    let other_case = if cfg!(any(windows, target_os = "macos")) { f.p("root/IN.TXT") } else { file.clone() };
+    super::writes_held(|| {
+        super::write(&file, b"held").unwrap();
+        super::write(&new, b"made").unwrap();
+        assert_eq!(super::read_capped(&other_case, 100).unwrap(), b"held");
+        assert!(super::read_capped(&file, 2).is_err(), "the size cap still holds");
+        assert!(super::exists(&new) && !super::is_dir(&new) && super::read_capped(&new, 100).unwrap() == b"made");
+        assert!(super::create_dir_all(format!("{other_case}/sub")).is_err(), "a held file is in the way");
+    });
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "in", "no file was written");
+    assert!(!new.exists() && super::read_capped(&new, 100).is_err(), "the held files end with the hold");
+}
+
 #[test]
 fn sizes_read_as_a_person_says_them() {
     assert_eq!((super::size(300), super::size((12 << 20) - 5), super::size(13 << 29)), ("300 bytes".into(), "12 MB".into(), "6.5 GB".into()));

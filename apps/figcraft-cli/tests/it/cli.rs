@@ -281,6 +281,50 @@ fn run_check_lists_every_failure_and_writes_nothing() {
     std::fs::remove_dir_all(&d).ok();
 }
 
+/// `run --check` reports a step's own mistake even when it refers to a failed step; later steps
+/// read what earlier ones export, not what is on disk; and on Windows a file named in another case
+/// is the same file, and a name Windows refuses fails. Nothing is written.
+#[test]
+fn run_check_reads_its_held_writes_and_reports_own_mistakes() {
+    use serde_json::{Value, json};
+    let d = tmp("run-check-held");
+    let (stale, fresh, odd) = (d.join("stale.png"), d.join("fresh.png"), d.join("what?.png"));
+    std::fs::write(&stale, "not a picture").unwrap();
+    let card = json!([{"$ref": "card"}]);
+    let missing = json!([{"$ref": "missing"}]);
+    let steps = json!([
+        {"command": "frame.create", "as": "card", "params": {"x": 0, "y": 0, "width": 100, "height": 50}},
+        {"command": "no.such", "as": "missing"},
+        {"command": "node.set", "params": {"ids": missing, "props": {"opacity": "lots"}}},
+        {"command": "node.set", "params": {"ids": missing, "props": {"name": "x"}}},
+        {"command": "file.export", "params": {"ids": card, "format": "png", "path": stale}},
+        {"command": "image.place", "params": {"path": stale}},
+        {"command": "file.export", "params": {"ids": card, "format": "png", "path": fresh}},
+        {"command": "image.place", "params": {"path": {"$step": 6, "field": "path"}}},
+        {"command": "export.add", "params": {"ids": card}},
+        {"command": "file.exportLayers", "params": {"ids": card, "dir": d.join("FRESH.PNG")}},
+        {"command": "file.export", "params": {"ids": card, "format": "png", "path": odd}}
+    ]);
+    let script = d.join("s.json");
+    std::fs::write(&script, steps.to_string()).unwrap();
+    let r = bin().args(["--no-system-fonts", "run"]).arg(&script).arg("--check").output().unwrap();
+    let err = String::from_utf8_lossy(&r.stderr);
+    assert_eq!(r.status.code(), Some(1), "{err}");
+    let lines: Vec<Value> = String::from_utf8_lossy(&r.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let failed: Vec<&Value> = lines.iter().filter(|l| l["ok"] == false).map(|l| &l["step"]).collect();
+    let expected: &[u64] = if cfg!(windows) { &[1, 2, 3, 9, 10] } else { &[1, 2, 3] };
+    assert_eq!(failed, expected, "{err}");
+    assert!(lines[2].get("blockedBy").is_none() && err.contains("step 2 (node.set)") && err.contains("`opacity`"), "{err}");
+    assert_eq!(lines[3]["blockedBy"], 1, "{}", lines[3]);
+    if cfg!(windows) {
+        assert!(err.contains("step 9 (file.exportLayers)") && err.contains("is a file, not a folder"), "{err}");
+        assert!(err.contains("step 10 (file.export)") && err.contains("'?'"), "{err}");
+    }
+    assert_eq!(std::fs::read_to_string(&stale).unwrap(), "not a picture", "the stale file is left as it was");
+    assert!(!fresh.exists() && !odd.exists(), "nothing written");
+    std::fs::remove_dir_all(&d).ok();
+}
+
 /// `run -` reads the script, JSON or JSON lines, from standard input.
 #[test]
 fn run_reads_the_script_from_standard_input() {

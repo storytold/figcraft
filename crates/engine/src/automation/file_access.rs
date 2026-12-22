@@ -579,18 +579,20 @@ thread_local! {
     static AUTOMATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BY_PERSON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static WRITES_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The folders a [`create_dir_all`] inside [`writes_held`] would have made.
+    /// The folders a [`create_dir_all`] inside [`writes_held`] would have made ([`held_key`]s).
     static HELD_FOLDERS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
-    /// The files a [`write`] or save inside [`writes_held`] would have written.
-    static HELD_FILES: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    /// The files a [`write`] or save inside [`writes_held`] would have written ([`held_key`]s), with
+    /// their bytes.
+    static HELD_FILES: RefCell<Vec<(PathBuf, Vec<u8>)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Run `f` with every write checked as usual (the roots, the path, the folder it goes into) but not
 /// made: nothing is written, created, renamed or removed, and a write that would work reports
-/// success. A folder or file `f` would create counts as there for its later writes. For a run that
-/// only checks what a script would do (`figcraft-cli run --check`).
+/// success. A folder or file `f` would create counts as there for its later writes, and
+/// [`read_capped`], [`exists`] and [`is_dir`] see it. For a run that only checks what a script
+/// would do (`figcraft-cli run --check`).
 pub fn writes_held<R>(f: impl FnOnce() -> R) -> R {
-    struct Restore(Vec<PathBuf>, Vec<PathBuf>);
+    struct Restore(Vec<PathBuf>, Vec<(PathBuf, Vec<u8>)>);
     impl Drop for Restore {
         fn drop(&mut self) {
             let (folders, files) = (std::mem::take(&mut self.0), std::mem::take(&mut self.1));
@@ -614,9 +616,39 @@ fn allow_write(path: &Path) -> Result<Option<PathBuf>> {
     Ok((!writes_are_held()).then_some(resolved))
 }
 
+/// `path` made absolute, the way held writes tell files apart: where the file system ignores case
+/// in names (Windows, macOS), in one case, so two spellings of one file are one file.
+fn held_key(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    if cfg!(any(windows, target_os = "macos")) { abs.to_string_lossy().to_lowercase().into() } else { abs }
+}
+
 /// Inside [`writes_held`]: whether `at` is a folder, or one a held [`create_dir_all`] made.
 fn held_is_folder(at: &Path) -> bool {
-    HELD_FOLDERS.with(|d| d.borrow().iter().any(|made| made.starts_with(at))) || std::fs::metadata(at).is_ok_and(|m| m.is_dir())
+    let key = held_key(at);
+    HELD_FOLDERS.with(|d| d.borrow().iter().any(|made| made.starts_with(&key))) || std::fs::metadata(at).is_ok_and(|m| m.is_dir())
+}
+
+/// Inside [`writes_held`]: `f` of the bytes a held write gave file `at`, if one did.
+fn held_file_at<R>(at: &Path, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    let key = held_key(at);
+    HELD_FILES.with(|files| files.borrow().iter().find(|(file, _)| *file == key).map(|(_, bytes)| f(bytes)))
+}
+
+/// Inside [`writes_held`]: a name in `abs` that Windows can't give a file or folder, so writing it
+/// would fail (`path` as the caller named it, for the error).
+fn refuse_unwritable_name(path: &Path, abs: &Path) -> Result<()> {
+    if !cfg!(windows) {
+        return Ok(());
+    }
+    let bad = abs.components().find_map(|c| match c {
+        Component::Normal(name) => name.to_string_lossy().chars().find(|c| r#"<>"|?*"#.contains(*c) || c.is_control()),
+        _ => None,
+    });
+    match bad {
+        Some(c) => Err(EngineError::Other(format!("{}: a file or folder name can't hold {c:?} on Windows", shown(path)))),
+        None => Ok(()),
+    }
 }
 
 /// Inside [`writes_held`]: what would refuse making folder `dir` (`create`), or writing a file into
@@ -624,10 +656,13 @@ fn held_is_folder(at: &Path) -> bool {
 /// would make is remembered.
 fn held_folder(path: &Path, dir: &Path, create: bool) -> Result<()> {
     let Ok(dir) = std::path::absolute(dir) else { return Ok(()) };
+    if create {
+        refuse_unwritable_name(path, &dir)?;
+    }
     let mut missing = None;
     let mut at = dir.as_path();
     while !held_is_folder(at) {
-        if HELD_FILES.with(|f| f.borrow().iter().any(|file| file == at)) {
+        if held_file_at(at, |_| ()).is_some() {
             return Err(not_a_folder(path, at));
         }
         match std::fs::metadata(at) {
@@ -643,21 +678,28 @@ fn held_folder(path: &Path, dir: &Path, create: bool) -> Result<()> {
         Some(missing) if !create => Err(no_folder(path, &missing)),
         _ => {
             if create {
-                HELD_FOLDERS.with(|d| d.borrow_mut().push(dir));
+                HELD_FOLDERS.with(|d| d.borrow_mut().push(held_key(&dir)));
             }
             Ok(())
         }
     }
 }
 
-/// Inside [`writes_held`]: what would refuse writing file `resolved` (`path` as the caller named it).
-fn held_file(path: &Path, resolved: &Path) -> Result<()> {
+/// Inside [`writes_held`]: what would refuse writing `bytes` to file `resolved` (`path` as the
+/// caller named it). The bytes are kept for later reads of it.
+fn held_file(path: &Path, resolved: &Path, bytes: Vec<u8>) -> Result<()> {
     let abs = std::path::absolute(resolved).unwrap_or_else(|_| resolved.to_path_buf());
+    refuse_unwritable_name(path, &abs)?;
     if held_is_folder(&abs) {
         return Err(EngineError::Other(format!("{}: is a folder, not a file", shown(path))));
     }
     abs.parent().map_or(Ok(()), |dir| held_folder(path, dir, false))?;
-    HELD_FILES.with(|f| f.borrow_mut().push(abs));
+    let key = held_key(&abs);
+    HELD_FILES.with(|f| {
+        let mut files = f.borrow_mut();
+        files.retain(|(file, _)| *file != key);
+        files.push((key, bytes));
+    });
     Ok(())
 }
 
@@ -754,6 +796,11 @@ pub fn read_capped(path: impl AsRef<Path>, max: u64) -> Result<Vec<u8>> {
     let path = path.as_ref();
     let p = allow(path, Access::Read)?;
     let refuse = |why: String| EngineError::Other(format!("{}: {why}", path.display()));
+    let too_large = |len: u64| refuse(format!("is {}, more than the {} allowed here", size(len), size(max)));
+    // What an earlier held write gave it ([`writes_held`]), not what is on disk.
+    if let Some(held) = held_file_at(&p, |bytes| if bytes.len() as u64 > max { Err(too_large(bytes.len() as u64)) } else { Ok(bytes.to_vec()) }) {
+        return held;
+    }
     // Looked at before opening: opening a pipe waits for whoever writes it.
     let meta = std::fs::metadata(&p).map_err(io(path))?;
     if meta.is_dir() {
@@ -763,7 +810,7 @@ pub fn read_capped(path: impl AsRef<Path>, max: u64) -> Result<Vec<u8>> {
         return Err(refuse("isn't a regular file (a device or a pipe?), so it isn't read".into()));
     }
     if meta.len() > max {
-        return Err(refuse(format!("is {}, more than the {} allowed here", size(meta.len()), size(max))));
+        return Err(too_large(meta.len()));
     }
     let f = std::fs::File::open(p).map_err(io(path))?;
     // What was opened, not what was looked at: the path could have been swapped in between.
@@ -772,7 +819,7 @@ pub fn read_capped(path: impl AsRef<Path>, max: u64) -> Result<Vec<u8>> {
         return Err(refuse("isn't a regular file (a device or a pipe?), so it isn't read".into()));
     }
     if meta.len() > max {
-        return Err(refuse(format!("is {}, more than the {} allowed here", size(meta.len()), size(max))));
+        return Err(too_large(meta.len()));
     }
     let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
     f.take(max.saturating_add(1)).read_to_end(&mut bytes).map_err(io(path))?;
@@ -803,12 +850,27 @@ pub fn metadata(path: impl AsRef<Path>) -> Result<std::fs::Metadata> {
 
 /// Whether `path` is a folder (false when it may not be read).
 pub fn is_dir(path: impl AsRef<Path>) -> bool {
-    metadata(path).is_ok_and(|m| m.is_dir())
+    let path = path.as_ref();
+    match held_kind(path) {
+        Some(folder) => folder,
+        None => metadata(path).is_ok_and(|m| m.is_dir()),
+    }
 }
 
 /// Whether `path` exists (false when it may not be read).
 pub fn exists(path: impl AsRef<Path>) -> bool {
-    metadata(path).is_ok()
+    let path = path.as_ref();
+    held_kind(path).is_some() || metadata(path).is_ok()
+}
+
+/// Inside [`writes_held`], when a held write made `path` and it may be read: whether it is a folder.
+fn held_kind(path: &Path) -> Option<bool> {
+    let p = allow(path, Access::Read).ok().filter(|_| writes_are_held())?;
+    let key = held_key(&p);
+    match held_file_at(&p, |_| ()) {
+        Some(()) => Some(false),
+        None => HELD_FOLDERS.with(|d| d.borrow().iter().any(|made| made.starts_with(&key))).then_some(true),
+    }
 }
 
 /// Whether the file system says `path` isn't there: not when it may not be read, or when looking
@@ -886,8 +948,13 @@ pub fn save_native_file<Held>(
     if writes_are_held() {
         // What would refuse the save still does.
         before_replace()?;
-        held_file(path, &dest)?;
-        return Ok(0);
+        // shortcut: images only `extra_stores` hold are left out of the held copy a later step
+        // reads; stream them in if a check ever needs their pixels.
+        let bytes =
+            figcraft_format::save_bytes_with_history(doc, thumbnail_png, versions, branches).map_err(|e| EngineError::Other(e.to_string()))?;
+        let len = bytes.len() as u64;
+        held_file(path, &dest, bytes)?;
+        return Ok(len);
     }
     let mut refused = None;
     let check = || {
@@ -927,7 +994,7 @@ pub fn write(path: impl AsRef<Path>, bytes: &[u8]) -> Result<()> {
     let path = path.as_ref();
     let resolved = allow(path, Access::Write)?;
     if writes_are_held() {
-        return held_file(path, &resolved);
+        return held_file(path, &resolved, bytes.to_vec());
     }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(missing) = missing_folder(&resolved) {

@@ -3,6 +3,11 @@ use super::{
     Value, cmd, components, figcraft_collab, json, normalize, textpreview,
 };
 
+/// The kinds of layer that stand in, one at a time, for a layer a failed step would have made
+/// ([`Session::own_error`]).
+const STAND_INS: [&str; 12] =
+    ["rectangle", "ellipse", "polygon", "star", "line", "arrow", "vector", "text", "frame", "section", "component", "slice"];
+
 /// Why undo and redo of a live session's file are refused inside a batch.
 const LIVE_HISTORY_IN_GROUP: &str = "in a live session, undo and redo reach collaborators at once: run them on their own, not in a batch";
 
@@ -435,14 +440,70 @@ impl Session {
             Err(EngineError::Waiting) => return Err(EngineError::Waiting),
             Err(e) => {
                 let mut outcome = json!({"step": i, "command": cmd, "ok": false, "error": e.to_string()});
-                // It failed only because it refers to a step that failed.
+                // It failed only because it refers to a step that failed, unless it fails whatever
+                // that step would have made.
                 if let Some(n) = scope.take_blocked() {
-                    outcome["blockedBy"] = json!(n);
+                    match self.own_error(scope, cmd, params) {
+                        Some(own) => outcome["error"] = json!(own),
+                        None => outcome["blockedBy"] = json!(n),
+                    }
                 }
                 scope.push_failed();
                 outcome
             }
         })
+    }
+
+    /// Inside a check ([`crate::file_access::writes_held`]), for step `cmd` with `params` that
+    /// refers to a failed step: the error it gives whatever layer that step would have made, its
+    /// own mistake (a bad property value, say). Each reference to a failed step's `id` that is the
+    /// step's `id`, or one of its `ids`, is stood in for by a new layer of each kind in turn; only
+    /// when the step fails the same way with every one is that its error. Nothing the stand-ins or
+    /// the step do is kept.
+    fn own_error(&mut self, scope: &BatchScope, cmd: &str, params: &Value) -> Option<String> {
+        if !crate::file_access::writes_are_held() || cmd == "command.batch" {
+            return None;
+        }
+        let stand_in = |id: &Value| {
+            let mut p = params.clone();
+            let mut stood_in = false;
+            let mut swap = |v: &mut Value| {
+                if scope.refers_to_failed_id(v) {
+                    *v = id.clone();
+                    stood_in = true;
+                }
+            };
+            for key in ["id", "ids"] {
+                match p.get_mut(key) {
+                    Some(Value::Array(ids)) if key == "ids" => ids.iter_mut().for_each(&mut swap),
+                    Some(v) => swap(v),
+                    None => {}
+                }
+            }
+            stood_in.then_some(p)
+        };
+        let mut errors = Vec::with_capacity(STAND_INS.len());
+        let stop = || EngineError::Other(String::new());
+        // Always fails, so everything in it is taken back.
+        let _: Result<()> = self.checkpointed(None, |s| {
+            for kind in STAND_INS {
+                let create = match kind {
+                    "text" => json!({"type": kind, "select": false, "text": "Text"}),
+                    "vector" => json!({"type": kind, "select": false, "path": "M0 0 L100 100"}),
+                    _ => json!({"type": kind, "select": false, "width": 100, "height": 100}),
+                };
+                let made = s.execute("node.create", &create)?;
+                let p = stand_in(&made["id"]).ok_or_else(stop)?;
+                match s.checkpointed(None, |s| s.execute_batch_step(scope, cmd, &p)) {
+                    // A reference to a failed step elsewhere in the params still blocks it.
+                    Err(e) if !matches!(e, EngineError::Waiting) && scope.take_blocked().is_none() => errors.push(e.to_string()),
+                    _ => return Err(stop()),
+                }
+            }
+            Err(stop())
+        });
+        let same = errors.len() == STAND_INS.len() && errors.windows(2).all(|w| w[0] == w[1]);
+        same.then(|| errors.swap_remove(0))
     }
 
     /// The next step of a batch: the references in `params` resolve against `scope` (the steps
