@@ -151,6 +151,46 @@ fn lost_mutation_reply_is_not_replayed_and_next_call_reconnects() {
 }
 
 #[test]
+fn a_save_reply_without_its_outcome_is_recovered_by_ticket() {
+    // Unreadable, and two that parse but lack the error or result they should carry.
+    for broken in ["{invalid", r#"{"ok": false}"#, r#"{"ok": true}"#] {
+        recovers_by_ticket(broken);
+    }
+}
+
+/// `save_file` against an app that answers the save with `broken`, then the save's ticket with how
+/// it ended: the save is sent once and its own outcome returned.
+fn recovers_by_ticket(broken: &'static str) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = std::thread::spawn(move || {
+        let mut ticket = Value::Null;
+        for method in ["engine.execute", "save.status"] {
+            let mut stream = BufReader::new(listener.accept().unwrap().0);
+            let mut line = String::new();
+            stream.read_line(&mut line).unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["method"], method);
+            if method == "engine.execute" {
+                assert_eq!(request["params"]["command"], "file.save");
+                ticket = request["params"]["ticket"].clone();
+                assert!(ticket.is_string());
+                writeln!(stream.get_mut(), "{broken}").unwrap();
+            } else {
+                assert_eq!(request["params"]["ticket"], ticket);
+                let status = json!({"state": "done", "ok": true, "result": {"path": "large.figcraft"}});
+                writeln!(stream.get_mut(), "{}", json!({"id": request["id"], "ok": true, "result": status})).unwrap();
+            }
+        }
+    });
+    let mut s = Server::new(Box::new(Attached::port(port).unwrap()));
+    let result = call(&mut s, "save_file", json!({}));
+    assert_eq!(result["isError"], false, "{broken}: {result}");
+    assert!(result["content"][0]["text"].as_str().unwrap().contains("large.figcraft"), "{broken}: {result}");
+    app.join().unwrap();
+}
+
+#[test]
 fn a_connection_the_app_closed_while_idle_is_replaced_before_sending() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();

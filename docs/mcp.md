@@ -106,6 +106,14 @@ wrote for that port (or `FIGCRAFT_CONTROL_TOKEN`; see [control-protocol.md](cont
 to 60 s over each request; `--timeout SECONDS` (1–600) raises that for a client that sends big
 batches: `figcraft-cli mcp --attach 7979 --timeout 300`. Headless has no such limit.
 
+`save_file` in the open window or an attached app can take longer than that. A `.figcraft` save
+is written on the app's worker thread, so when its reply is lost or comes too late while the file
+is still being written, `save_file` keeps asking the app how that save went (`save.status`, see
+[control-protocol.md](control-protocol.md)) for up to 10 more minutes, then returns its real
+outcome. Allow for that wait when you set your own deadline for the call. If the app still can't
+say by then, `save_file` fails and asks you to check the file before saving again. A save that was
+refused, failed while writing, or never started fails at once.
+
 While an attached agent works, the app shows where, as it shows a person in a live session: its
 avatar, in a colour of its own and named as its comments are signed ("Claude (agent)", see
 Comments), joins the people row at the top of the right panel, and the canvas outlines the layers

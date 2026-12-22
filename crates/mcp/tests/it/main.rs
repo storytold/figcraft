@@ -39,6 +39,7 @@ mod mermaid_board;
 mod overlay_anchor;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod protocol;
+mod save_late;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod screenshot_hidden_fill;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

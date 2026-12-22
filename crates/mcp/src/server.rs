@@ -7,7 +7,7 @@ use figcraft_engine::file_access::{Roots, confined};
 
 use serde_json::{Value, json};
 
-use crate::backend::Backend;
+use crate::backend::{Backend, CallFailure};
 use crate::prompts;
 use crate::resources;
 use crate::tools::{call_tool, tool_definitions};
@@ -80,14 +80,31 @@ struct AsAgent<'a> {
     agent: &'a str,
 }
 
-impl Backend for AsAgent<'_> {
-    fn call(&mut self, method: &str, mut params: Value) -> Result<Value, String> {
+impl AsAgent<'_> {
+    fn signed(&self, method: &str, mut params: Value) -> Value {
         if method == "engine.execute"
             && let Some(p) = params.as_object_mut()
         {
             p.insert("agent".into(), json!(self.agent));
         }
+        params
+    }
+}
+
+impl Backend for AsAgent<'_> {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let params = self.signed(method, params);
         self.inner.call(method, params)
+    }
+
+    fn call_with_outcome(&mut self, method: &str, params: Value) -> Result<Value, CallFailure> {
+        let params = self.signed(method, params);
+        self.inner.call_with_outcome(method, params)
+    }
+
+    fn call_within(&mut self, method: &str, params: Value, wait: std::time::Duration) -> Result<Value, String> {
+        let params = self.signed(method, params);
+        self.inner.call_within(method, params, wait)
     }
 
     fn has_ui(&self) -> bool {
