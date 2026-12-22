@@ -37,6 +37,12 @@ pub(crate) struct AsyncControl {
     /// that one is committed, whichever tab is in front by then, under the file access roots the
     /// choice was made in (an agent's shortcut keeps its own).
     save_again: Vec<(u64, Option<Arc<Roots>>)>,
+    /// The control channel's `file.save` requests started on a worker and finished, and the
+    /// answer of the last one to finish (`save.status`): a client whose reply came too late for it
+    /// learns how its save ended.
+    saves_started: u64,
+    saves_finished: u64,
+    last_save: Option<Result<Value, String>>,
     /// The video or GIF File ▸ Export animation as MP4… or as GIF…, File ▸ Export… or the
     /// timeline's Export button is writing, one at a time.
     video: Option<VideoExport>,
@@ -85,7 +91,7 @@ impl MotionJob {
 impl Default for AsyncControl {
     fn default() -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
-        Self { tx, rx, in_flight: 0, save_again: Vec::new(), video: None }
+        Self { tx, rx, in_flight: 0, save_again: Vec::new(), saves_started: 0, saves_finished: 0, last_save: None, video: None }
     }
 }
 
@@ -122,6 +128,8 @@ fn finish(app: &mut FigApp, done: DoneSave) {
     match done {
         DoneSave::Control { id, reply, result } => {
             let res = result.map(|saved| saved.commit(&mut app.session));
+            app.async_control.saves_finished += 1;
+            app.async_control.last_save = Some(res.clone());
             let _ = reply.send(ControlReply { id, result: res });
         }
         DoneSave::Ui(Ok(saved)) => {
@@ -303,6 +311,22 @@ pub(crate) fn try_dispatch(app: &mut FigApp, ctx: &Context, r: ControlRequest) -
     Some(r)
 }
 
+/// [`try_dispatch`] for a `file.save` request alone: any other comes back.
+pub(crate) fn try_dispatch_save(app: &mut FigApp, ctx: &Context, r: ControlRequest) -> Option<ControlRequest> {
+    if is_save(&r) { dispatch_save(app, ctx, r) } else { Some(r) }
+}
+
+/// `save.status`: whether a save is being written, how many of the control channel's saves were
+/// started and finished on a worker, and the answer of the last to finish (`{ok, result | error}`).
+pub(crate) fn save_status(app: &FigApp) -> Value {
+    let c = &app.async_control;
+    let last = c.last_save.as_ref().map(|r| match r {
+        Ok(result) => json!({"ok": true, "result": result}),
+        Err(error) => json!({"ok": false, "error": error}),
+    });
+    json!({"saving": c.has_in_flight(), "started": c.saves_started, "finished": c.saves_finished, "last": last})
+}
+
 fn is_video_export(r: &ControlRequest) -> bool {
     let cmd = r.params.get("command").and_then(Value::as_str).unwrap_or_default();
     // No params at all is a GIF too.
@@ -388,6 +412,7 @@ fn dispatch_save(app: &mut FigApp, ctx: &Context, r: ControlRequest) -> Option<C
             match spawned {
                 Ok(_) => {
                     app.async_control.in_flight += 1;
+                    app.async_control.saves_started += 1;
                     None
                 }
                 Err(err) => {

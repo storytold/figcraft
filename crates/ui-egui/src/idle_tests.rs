@@ -430,13 +430,20 @@ fn a_hidden_window_answers_at_once() {
     hidden.viewports.insert(ViewportId::ROOT, egui::ViewportInfo { minimized: Some(true), ..Default::default() });
     let ctx = h.ctx.clone();
     let _ = ctx.run_logic(&hidden, |ctx| crate::control::background(&mut h.app, ctx));
-    let saved = rx.try_recv().unwrap();
-    assert_eq!(saved.id, json!(1));
-    assert!(saved.result.is_ok() && path.exists(), "saved while hidden: {:?}", saved.result);
+    // #3926: the save is written on a worker, so the pass answers what comes after it meanwhile.
     let inspected = rx.try_recv().unwrap();
     assert_eq!(inspected.id, json!(2));
     assert!(inspected.result.is_ok(), "the interface's state: {:?}", inspected.result);
-    assert!(rx.try_recv().is_err(), "a capture queues for a forced hidden paint");
+    assert!(rx.try_recv().is_err(), "the save is still being written, and a capture queues for a forced hidden paint");
+    let status = crate::control::handle(&mut h.app, &ctx, "save.status", &json!({})).unwrap();
+    assert_eq!((status["started"].as_u64(), status["finished"].as_u64()), (Some(1), Some(0)), "{status}");
+    crate::control_async::finish_saves(&mut h.app);
+    let saved = rx.try_recv().unwrap();
+    assert_eq!(saved.id, json!(1));
+    assert!(saved.result.is_ok() && path.exists(), "saved while hidden: {:?}", saved.result);
+    let status = crate::control::handle(&mut h.app, &ctx, "save.status", &json!({})).unwrap();
+    assert_eq!(status["finished"], status["started"], "{status}");
+    assert_eq!((status["saving"].as_bool(), &status["last"]["result"]), (Some(false), &saved.result.unwrap()), "how it ended: {status}");
     assert_eq!(h.app.capture.shots.len(), 1, "one admitted capture");
     assert!(h.app.control_queue.is_empty(), "nothing waits for the window");
     // Its deadline expires it once, with the same error the transport used to get.

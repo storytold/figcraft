@@ -447,7 +447,7 @@ fn tools() -> Vec<Value> {
         tool(
             "save_file",
             "Save file",
-            "Save the active document as a .figcraft file. `path` is required the first time (an untitled document has no path); later saves reuse it. A `path` ending in .fig writes an experimental .fig export copy instead and leaves the document's own path and unsaved changes alone.",
+            "Save the active document as a .figcraft file. `path` is required the first time (an untitled document has no path); later saves reuse it. A `path` ending in .fig writes an experimental .fig export copy instead and leaves the document's own path and unsaved changes alone. A large file that takes longer to write than the app's reply may wait is waited for (up to 10 minutes more), and its outcome returned.",
             obj(json!({"path": string("Output .figcraft path, or a .fig path for an experimental export copy")}), &[]),
             false,
         ),
@@ -1462,7 +1462,53 @@ fn save_file(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, 
         Some(p) => json!({"path": p}),
         None => json!({}),
     };
-    exec(b, "file.save", params).map(|v| ToolResult::json(&v))
+    // The app's count of saves begun before this one; `None` from a backend that doesn't keep it.
+    let before = b.call("save.status", json!({})).ok().and_then(|s| s["started"].as_u64());
+    match exec(b, "file.save", params) {
+        Ok(v) => Ok(ToolResult::json(&v)),
+        // A large file can take longer to write than the app's reply may wait (#3926).
+        Err(late) => match before {
+            Some(before) => finished_save(b, before + 1, late, SAVE_POLL, SAVE_WAIT).map(|v| ToolResult::json(&v)),
+            None => Err(late),
+        },
+    }
+}
+
+/// How often `save_file` asks whether a save whose reply came too late has finished, and for how
+/// long at most.
+const SAVE_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+const SAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// How save number `ours` ended, waited for up to `wait`; `error` (what the save itself answered)
+/// when it never started or the app can't say.
+fn finished_save(b: &mut dyn Backend, ours: u64, error: String, poll: std::time::Duration, wait: std::time::Duration) -> Result<Value, String> {
+    let until = std::time::Instant::now() + wait;
+    loop {
+        let Ok(status) = b.call("save.status", json!({})) else { return Err(error) };
+        let count = |key: &str| status[key].as_u64().unwrap_or(0);
+        if count("started") < ours {
+            return Err(error);
+        }
+        if count("finished") == ours {
+            let last = &status["last"];
+            return match last["ok"].as_bool() {
+                Some(true) => Ok(last["result"].clone()),
+                _ => Err(last["error"].as_str().unwrap_or(&error).to_string()),
+            };
+        }
+        if count("finished") > ours {
+            return Err(
+                "the save finished, but another save finished after it before its outcome was read: check the file before saving again".into()
+            );
+        }
+        if std::time::Instant::now() >= until {
+            return Err(format!(
+                "the app is still writing the file after {} s more: it will be saved when it finishes. Check the file before saving again",
+                wait.as_secs()
+            ));
+        }
+        std::thread::sleep(poll);
+    }
 }
 
 fn mods(a: &Map<String, Value>, out: &mut Map<String, Value>, keys: &[&str]) -> Result<(), String> {
