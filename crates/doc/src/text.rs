@@ -639,6 +639,27 @@ pub struct StyleRun {
     pub style: TextStyle,
 }
 
+/// Shift a character range with the formatting runs of a text replacement.
+pub fn shift_text_range(run: &mut Range<usize>, start: usize, end: usize, inserted: usize, mention: bool) {
+    let shift = |p: usize| -> usize {
+        if p <= start {
+            p
+        } else if p >= end {
+            // Runs of a file that reach past the text (nothing clamps them on load)
+            // would otherwise overflow here; `normalize` below drops what is left.
+            p.saturating_sub(end - start).saturating_add(inserted)
+        } else {
+            start + inserted
+        }
+    };
+    // A run touching the insertion point at its end grows with the typed text; an @mention
+    // grows at neither end, so what is typed beside it isn't part of it.
+    let new_start = if mention && run.start == start && start == end { start + inserted } else { shift(run.start) };
+    let new_end = if run.end == start && run.start < start && !mention { start + inserted } else { shift(run.end) };
+    run.start = new_start;
+    run.end = new_end;
+}
+
 /// Text node content.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -1148,26 +1169,10 @@ impl TextData {
         s.push_str(self.characters.get(be..).unwrap_or(""));
         self.characters = s;
         let inserted = text.chars().count();
-        let removed = end - start;
         for r in &mut self.runs {
-            let shift = |p: usize| -> usize {
-                if p <= start {
-                    p
-                } else if p >= end {
-                    // Runs of a file that reach past the text (nothing clamps them on load)
-                    // would otherwise overflow here; `normalize` below drops what is left.
-                    p.saturating_sub(removed).saturating_add(inserted)
-                } else {
-                    start + inserted
-                }
-            };
-            // A run touching the insertion point at its end grows with the typed text; an @mention
-            // grows at neither end, so what is typed beside it isn't part of it.
-            let mention = r.style.mention.is_some();
-            let new_start = if mention && r.start == start && start == end { start + inserted } else { shift(r.start) };
-            let new_end = if r.end == start && r.start < start && !mention { start + inserted } else { shift(r.end) };
-            r.start = new_start;
-            r.end = new_end;
+            let mut range = r.start..r.end;
+            shift_text_range(&mut range, start, end, inserted, r.style.mention.is_some());
+            (r.start, r.end) = (range.start, range.end);
         }
         self.normalize();
     }

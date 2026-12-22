@@ -549,8 +549,13 @@ fn patch_copies(doc: &mut Document, before: &Document, seeds: &[(NodeId, Vec<&'s
                     t.runs = r;
                 }
                 if let Some(o) = own_values {
+                    let moved = super::instances::remap_text_values(&o, m);
+                    if let Some(remapped) = &moved {
+                        m.overrides.clone_from(&remapped.overrides);
+                    }
+                    let o = moved.as_ref().unwrap_or(&o);
                     for g in o.overrides.iter().filter(|g| is_text_value(g)) {
-                        copy_group(&o, m, g);
+                        copy_group(o, m, g);
                     }
                 }
             }

@@ -784,7 +784,10 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Record the font fields that would change when a span loses its style, at character offsets.
 fn detached_text_values(main: &TextData, copy: &TextData, layer_link: Option<&str>, deleted: impl Fn(&str) -> bool) -> Vec<String> {
-    let source = main.spans();
+    let mut source = main.spans();
+    // Characters added by an instance inherit the main's typing style beyond its last run.
+    let main_end = source.last().map_or(0, |(_, end, _)| *end);
+    source.push((main_end, usize::MAX, &main.style));
     let mut groups = Vec::new();
     let prefix = crate::components::TEXT_VALUES;
     if copy.style.style_id.as_deref().or(layer_link).is_some_and(&deleted) {

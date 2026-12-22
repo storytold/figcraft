@@ -323,7 +323,7 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
             *doc = snapshot.clone();
             let mut n = apply(&orig, &changes, p.fills);
             if let (Some(chars), NodeKind::Text(t)) = (&p.typed, &mut n.kind) {
-                splice(t, chars);
+                splice(t, chars, |_, _, _| {});
                 if orig.kind.text().is_some_and(|o| o.characters != t.characters) {
                     n.bound.remove("characters");
                 }
@@ -404,7 +404,7 @@ fn rebound(doc: &Document, old: &Node, new: &Node, binds: &[(&str, bool)], links
 
 /// Text `t` given the characters `chars`, keeping its own styling: each span of chars that differs
 /// replaced on its own (the chars both keep stay as they are), the new ones styled as where they go.
-fn splice(t: &mut TextData, chars: &str) {
+pub(super) fn splice(t: &mut TextData, chars: &str, mut edit: impl FnMut(usize, usize, usize)) {
     let (a, b): (Vec<char>, Vec<char>) = (t.characters.chars().collect(), chars.chars().collect());
     let pre = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
     let suf = a[pre..].iter().rev().zip(b[pre..].iter().rev()).take_while(|(x, y)| x == y).count();
@@ -414,6 +414,7 @@ fn splice(t: &mut TextData, chars: &str) {
     let spans = kept(am, bm, 2_000).map_or_else(|| vec![(0, am.len(), 0, bm.len())], |keep| changed_spans(&keep, am.len(), bm.len()));
     // Last first: the earlier spans keep their places.
     for (a0, a1, b0, b1) in spans.into_iter().rev() {
+        edit(pre + a0, pre + a1, b1 - b0);
         t.replace_range(pre + a0, pre + a1, &bm[b0..b1].iter().collect::<String>());
     }
 }

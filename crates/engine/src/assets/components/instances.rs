@@ -156,6 +156,8 @@ pub(super) enum Carry {
 
 /// Copy the overridden property groups of `from` onto `to`.
 pub(super) fn carry_overrides(from: &Node, to: &mut Node, what: Carry, before: Option<&Document>) {
+    let remapped = (what != Carry::Geometry).then(|| remap_text_values(from, to)).flatten();
+    let from = remapped.as_ref().unwrap_or(from);
     if what != Carry::Geometry {
         to.overrides = from.overrides.iter().filter(|g| !g.starts_with(REGION_FILL)).cloned().collect();
     }
@@ -454,6 +456,43 @@ pub(crate) const TEXT_VALUES: &str = "textValues";
 
 pub(super) fn is_text_value(g: &str) -> bool {
     g == TEXT_VALUES || g.starts_with("textValues/")
+}
+
+/// Move detached fields and their values with the inherited characters before replaying them.
+pub(super) fn remap_text_values(from: &Node, to: &Node) -> Option<Node> {
+    let old = from.kind.text()?;
+    let new = to.kind.text()?;
+    if old.characters == new.characters || from.overrides.contains("characters") {
+        return None;
+    }
+    let mut ranges = from
+        .overrides
+        .iter()
+        .filter_map(|key| {
+            let span = key.strip_prefix("textValues/")?;
+            let (a, rest) = span.split_once('/')?;
+            let (b, field) = rest.split_once('/')?;
+            Some((key, a.parse::<usize>().ok()?..b.parse::<usize>().ok()?, field))
+        })
+        .collect::<Vec<_>>();
+    if ranges.is_empty() {
+        return None;
+    }
+    let mut moved = from.clone();
+    super::multi_edit::splice(moved.kind.text_mut()?, &new.characters, |start, end, inserted| {
+        for (_, range, _) in &mut ranges {
+            figcraft_doc::shift_text_range(range, start, end, inserted, false);
+        }
+    });
+    for (key, _, _) in &ranges {
+        moved.overrides.remove(*key);
+    }
+    for (_, range, field) in ranges {
+        if !range.is_empty() {
+            moved.overrides.insert(format!("{TEXT_VALUES}/{}/{}/{field}", range.start, range.end));
+        }
+    }
+    Some(moved)
 }
 
 fn copy_text_range(from: &figcraft_doc::TextData, to: &mut figcraft_doc::TextData, range: &str) {

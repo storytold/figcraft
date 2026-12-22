@@ -446,21 +446,30 @@ fn two_styled_ranges() -> (Session, NodeId, NodeId, NodeId, String, String, Stri
 fn deleting_a_mode_bound_range_keeps_only_its_detached_size() {
     let (mut s, label, inst, copy, _, accent, paint) = two_styled_ranges();
     run(&mut s, "style.delete", json!({"styles": [accent, paint]}));
-    run(&mut s, "text.style", json!({"id": label, "start": 0, "end": 2, "fontStyle": "Italic"}));
-    run(&mut s, "text.style", json!({"id": label, "start": 2, "end": 5, "fontSize": 37}));
-    let check = |s: &Session, copy, inherited_size| {
+    run(&mut s, "text.edit.begin", json!({"id": label, "caret": 0}));
+    run(&mut s, "text.edit.insert", json!({"text": "🌿"}));
+    run(&mut s, "text.edit.end", json!({}));
+    run(&mut s, "text.style", json!({"id": label, "start": 1, "end": 3, "fontStyle": "Italic"}));
+    run(&mut s, "text.style", json!({"id": label, "start": 3, "end": 6, "fontSize": 37}));
+    let check = |s: &Session, copy, prefix: &str, inherited_size| {
         let n = node(s, copy);
         let text = n.kind.text().unwrap();
-        assert_eq!(text.style_at(0).style_id, None);
-        assert_eq!(text.style_at(0).font_size, 32.0);
-        assert_eq!(text.style_at(0).font_style, "Italic");
-        assert_eq!(text.style_at(2).font_size, inherited_size);
+        assert_eq!(text.characters, format!("{prefix}Hello"));
+        let start = prefix.chars().count();
+        for i in start..start + 2 {
+            assert_eq!(text.style_at(i).style_id, None);
+            assert_eq!(text.style_at(i).font_size, 32.0);
+            assert_eq!(text.style_at(i).font_style, "Italic");
+        }
+        assert_eq!(text.style_at(start + 2).font_size, inherited_size);
     };
-    check(&s, copy, 37.0);
+    check(&s, copy, "🌿", 37.0);
     let doc = s.doc_mut().unwrap();
-    doc.get_mut(label).unwrap().kind.text_mut().unwrap().restyle(2, 5, |style| style.font_size = 41.0);
+    let main = doc.get_mut(label).unwrap().kind.text_mut().unwrap();
+    main.replace_range(0, 0, "!");
+    main.restyle(4, 7, |style| style.font_size = 41.0);
     crate::components::sync_instance(doc, inst);
-    check(&s, node(&s, inst).children[0], 41.0);
+    check(&s, node(&s, inst).children[0], "!🌿", 41.0);
 }
 
 #[test]
@@ -539,6 +548,7 @@ fn deleting_styles_keeps_instance_text_values_and_lets_alignment_follow_the_main
     // The instance sets its label to 12, Body's stored (Light) size, on top of the Dark Body.
     run(&mut s, "node.set", json!({"id": inst_own, "props": {"fontSize": 12}}));
     let own_bounds = bounds(&s, inst_own);
+    run(&mut s, "text.set", json!({"id": inst_caption, "characters": "Hello world"}));
     let caption_bounds = bounds(&s, inst_caption);
     assert_eq!(font_size(&s, inst_caption), 32.0);
     run(&mut s, "style.delete", json!({"styles": [caption_style, paint]}));
@@ -548,6 +558,10 @@ fn deleting_styles_keeps_instance_text_values_and_lets_alignment_follow_the_main
     assert_eq!(font_size(&s, inst_caption), 32.0, "the detached caption keeps its Dark size");
     assert_eq!(link(&s, inst_caption, "text"), None);
     assert_eq!(bounds(&s, inst_caption), caption_bounds);
+    let caption_text = node(&s, inst_caption);
+    let caption_text = caption_text.kind.text().unwrap();
+    assert_eq!(caption_text.characters, "Hello world");
+    assert!((0..caption_text.char_count()).all(|i| caption_text.style_at(i).font_size == 32.0));
     // Alignment the instance never set still follows the main.
     run(&mut s, "node.set", json!({"id": caption, "props": {"textAlignHorizontal": "center"}}));
     let align = |s: &Session, id| node(s, id).kind.text().unwrap().align_h;
@@ -555,6 +569,12 @@ fn deleting_styles_keeps_instance_text_values_and_lets_alignment_follow_the_main
     assert_ne!(align(&s, inst_caption), node(&s, own).kind.text().unwrap().align_h, "it changed");
     assert_eq!(font_size(&s, inst_caption), 32.0, "with its detached size");
     assert_eq!(font_size(&s, inst_own), 12.0);
+    s.undo().unwrap(); // Alignment.
+    s.undo().unwrap(); // Both styles.
+    assert!(s.doc().unwrap().style(&caption_style).is_some());
+    assert!(s.doc().unwrap().style(&paint).is_some());
+    assert_eq!(link(&s, inst_caption, "text"), Some(caption_style));
+    assert_eq!(link(&s, copy(&s, shape), "paint"), Some(paint));
 }
 
 #[test]
