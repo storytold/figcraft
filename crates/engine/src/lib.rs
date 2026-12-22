@@ -230,8 +230,12 @@ pub struct Session {
     /// The results of the steps the last `command.batch` that aborted ran before its step failed
     /// (a failed nested batch's slot holds its own), so a caller can still report their warnings
     /// after the rollback. Cleared as each batch step starts; `onError: "continue"` moves a failed
-    /// child batch's warnings into that step's outcome.
+    /// child batch's warnings to [`Session::caught_warnings`].
     pub aborted_batch: Vec<Value>,
+    /// The warnings of the steps a batch ran before it failed inside an `onError: "continue"` batch,
+    /// which that batch's outcome for it leaves out. A caller that groups its own steps takes them
+    /// after each step; a batch outside any group clears them.
+    pub caught_warnings: Vec<Value>,
 }
 
 impl Default for Session {

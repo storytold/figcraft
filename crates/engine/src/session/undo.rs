@@ -398,6 +398,7 @@ impl Session {
     /// except inside a nested `command.batch` step: its references are to its own steps.
     pub fn batch(&mut self, label: &str, steps: &[BatchStep]) -> Result<Vec<Value>> {
         let mut scope = BatchScope::new(steps)?;
+        self.clear_caught_warnings();
         let outcome = self.grouped(label, |s| {
             for step in steps {
                 s.batch_step(&mut scope, &step.command, &step.params)?;
@@ -424,6 +425,7 @@ impl Session {
     /// Run every step, rolling back failed steps and returning each outcome, still as one undo step.
     pub(crate) fn batch_continue(&mut self, label: &str, steps: &[BatchStep]) -> Result<Vec<Value>> {
         let mut scope = BatchScope::new(steps)?;
+        self.clear_caught_warnings();
         let (outcomes, reported) = self.grouped(label, |s| {
             let mut outcomes = Vec::with_capacity(steps.len());
             for (i, step) in steps.iter().enumerate() {
@@ -436,16 +438,11 @@ impl Session {
                     Err(EngineError::Waiting) => return Err(EngineError::Waiting),
                     Err(e) => {
                         scope.push_failed();
-                        let mut outcome = json!({"step": i, "command": step.command, "ok": false, "error": e.to_string()});
-                        // A failed batch's finished steps warned before the rollback: the outcome keeps those warnings.
-                        let mut warnings = Vec::new();
+                        // A failed batch's finished steps warned before the rollback; its outcome stays as it is.
                         if step.command == "command.batch" {
-                            warnings_in(&std::mem::take(&mut s.aborted_batch), &mut warnings);
+                            warnings_in(&std::mem::take(&mut s.aborted_batch), &mut s.caught_warnings);
                         }
-                        if !warnings.is_empty() {
-                            outcome["warnings"] = Value::Array(warnings);
-                        }
-                        outcome
+                        json!({"step": i, "command": step.command, "ok": false, "error": e.to_string()})
                     }
                 };
                 outcomes.push(outcome);
@@ -479,6 +476,14 @@ impl Session {
         match results {
             Value::Array(results) => results,
             _ => Vec::new(),
+        }
+    }
+
+    /// A batch outside any group starts [`Session::caught_warnings`] afresh: only a caller that
+    /// groups its own steps (the CLI's script runner) takes them, so nobody took the last ones.
+    fn clear_caught_warnings(&mut self) {
+        if self.group_depth == 0 {
+            self.caught_warnings.clear();
         }
     }
 
@@ -707,7 +712,8 @@ pub(crate) fn pick_for_page(
     }
 }
 
-/// The warnings in batch `results` ([`Session::aborted_batch`]), with those of the batches in it.
+/// The warnings in batch `results` ([`Session::aborted_batch`]), with those of the batches in it
+/// (a nested failed batch's slot is its own results).
 fn warnings_in(results: &[Value], out: &mut Vec<Value>) {
     for v in results {
         match v.get("result").unwrap_or(v) {

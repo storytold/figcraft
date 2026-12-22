@@ -51,6 +51,7 @@ impl Session {
             return_point: None,
             agent_follow: None,
             aborted_batch: Vec::new(),
+            caught_warnings: Vec::new(),
         }
     }
 

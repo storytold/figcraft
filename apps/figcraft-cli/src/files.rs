@@ -618,10 +618,14 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
     // them reports work that was rolled back.
     let mut scope = BatchScope::new(&steps).map_err(|e| CliError::Failed(format!("{script}: {e}")))?;
     let mut failed_at = 0;
+    // Each step's warnings from batches that failed inside an `onError: "continue"` batch.
+    let mut caught = Vec::with_capacity(steps.len());
     let outcome = s.grouped(&format!("run {script}"), |s| {
         for (i, step) in steps.iter().enumerate() {
             failed_at = i;
-            s.batch_step(&mut scope, &step.command, &step.params)?;
+            let ran = s.batch_step(&mut scope, &step.command, &step.params);
+            caught.push(std::mem::take(&mut s.caught_warnings));
+            ran?;
             s.ui_requests.clear();
         }
         Ok(())
@@ -638,7 +642,7 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
         if cmd == "command.batch" {
             ran.push(Value::Array(std::mem::take(&mut s.aborted_batch)));
         }
-        report_warnings(&grouped_warnings(&steps, &ran), &missing_in_open(&s), io);
+        report_warnings(&grouped_warnings(&steps, &ran, &caught), &missing_in_open(&s), io);
         return Ok(1);
     }
     // A plugin panel the script's end closed (its widget is gone) reports as closed.
@@ -655,7 +659,7 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
             outln!(io, "{}", json!({"step": i, "command": step.command, "ok": true, "result": v}));
         }
     }
-    let warnings = grouped_warnings(&steps, &results);
+    let warnings = grouped_warnings(&steps, &results, &caught);
     let missing = missing_in_open(&s);
     // A script may close its last document: then there are no pages to report.
     let doc = s.doc().ok();
@@ -752,8 +756,9 @@ fn has_data(v: &Value) -> bool {
 }
 
 /// The steps' warnings, each once in the order they first came: its text, how many times it came
-/// and the first script step that gave it (a `command.batch` step for its children's).
-fn grouped_warnings<'a>(steps: &[BatchStep], results: &'a [Value]) -> Vec<(&'a str, usize, usize)> {
+/// and the first script step that gave it (a `command.batch` step for its children's). `caught`:
+/// each step's [`Session::caught_warnings`].
+fn grouped_warnings<'a>(steps: &[BatchStep], results: &'a [Value], caught: &'a [Vec<Value>]) -> Vec<(&'a str, usize, usize)> {
     let mut out: Vec<(&str, usize, usize)> = Vec::new();
     // A missing family's warnings are one, in any capitalization and style (the first one's text
     // names its fallback); any other warning groups by its exact text.
@@ -765,6 +770,7 @@ fn grouped_warnings<'a>(steps: &[BatchStep], results: &'a [Value]) -> Vec<(&'a s
         } else {
             step_warnings(v, &mut found);
         }
+        found.extend(caught.get(i).into_iter().flatten().filter_map(Value::as_str));
         for w in found {
             let key = missing_family(w).map_or_else(|| (false, w.to_string()), |f| (true, f));
             match keys.iter().position(|k| *k == key) {
@@ -1419,7 +1425,8 @@ mod tests {
     }
 
     /// A batch that aborted inside an `onError: "continue"` batch keeps its warnings on the outer
-    /// batch's step, and a later batch refused for its params adds none of them again.
+    /// batch's step, without changing that batch's outcome for it, and a later batch refused for
+    /// its params adds none of them again.
     #[test]
     fn a_caught_batchs_warnings_stay_on_its_step() {
         let inner = format!(
@@ -1429,8 +1436,17 @@ mod tests {
         let outer = format!(r#"{{"command": "command.batch", "params": {{"onError": "continue", "commands": [{inner}]}}}}"#);
         let refused = r#"{"command": "command.batch", "params": {"noSuchParam": 1, "commands": []}}"#.to_string();
         for (lines, code) in [(vec![outer.clone()], 0), (vec![outer, refused], 1)] {
-            for (r, _, err) in run_both("run-caught-batch", &lines, None) {
+            for (r, out, err) in run_both("run-caught-batch", &lines, None) {
                 assert_eq!(r.unwrap(), code, "{err}");
+                if code == 0 {
+                    // The failed child's outcome, as a continue-mode batch gives it (both forms keep it whole).
+                    let first: Value = serde_json::from_str(out.lines().next().unwrap()).unwrap();
+                    let failed = &first["result"][0];
+                    let mut fields: Vec<&str> = failed.as_object().into_iter().flat_map(|o| o.keys().map(String::as_str)).collect();
+                    fields.sort_unstable();
+                    assert_eq!(fields, ["command", "error", "ok", "step"], "{first}");
+                    assert!(failed["error"].as_str().is_some_and(|e| e.contains("no.such.command")), "{first}");
+                }
                 let warned: Vec<&str> = err.lines().filter(|l| l.starts_with("warning:")).collect();
                 assert_eq!(warned.len(), 1, "{err}");
                 assert!(warned[0].contains(NO_SUCH_FONT) && warned[0].contains("2 times, first in step 0"), "{err}");
@@ -1448,7 +1464,7 @@ mod tests {
             json!({"warnings": [font("").to_lowercase(), "Frame card has no auto layout"]}),
         ];
         let steps: Vec<BatchStep> = parse_script(r#"[{"command": "select.none"}, {"command": "select.none"}]"#).unwrap();
-        let grouped = grouped_warnings(&steps, &results);
+        let grouped = grouped_warnings(&steps, &results, &[]);
         let counts: Vec<(usize, usize)> = grouped.iter().map(|(_, count, first)| (*count, *first)).collect();
         assert_eq!(counts, [(3, 0), (1, 0), (1, 1)], "{grouped:?}");
 
