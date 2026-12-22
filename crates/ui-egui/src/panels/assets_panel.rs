@@ -1790,11 +1790,12 @@ pub(crate) fn compare_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Doc
         let frame = ui.ctx().cumulative_frame_nr();
         let first = *pair.first_shown.get_or_init(|| frame);
         let ready_id = result_id.with(("ready", first));
-        if first == frame || ui.ctx().read_response(ready_id).is_some() {
-            let ready = ui.interact(Rect::from_min_size(ui.cursor().min, egui::Vec2::ZERO), ready_id, Sense::hover());
-            crate::a11y::announce(&ready, tr("Comparison ready"));
+        let ready = (first == frame || ui.ctx().read_response(ready_id).is_some())
+            .then(|| ui.interact(Rect::from_min_size(ui.cursor().min, egui::Vec2::ZERO), ready_id, Sense::hover()));
+        let outcome = compare_answer(ui, w, result_id, &pair.answers, pair.end, picks.map(|i| labels[i].as_str()));
+        if let Some(ready) = ready {
+            crate::a11y::announce(&ready, &outcome);
         }
-        compare_answer(ui, w, result_id, &pair.answers, pair.end, picks.map(|i| labels[i].as_str()));
     } else {
         ui.add_space(8.0);
     }
@@ -1831,17 +1832,19 @@ fn request_comparison(app: &mut FigApp, ctx: &egui::Context, document: u64, resu
 
 /// Compare libraries' answer: each library's insertions in the period, then a row a week, the
 /// latest first, with each library's count in its own column (the choice of all rows kept with `id`).
-pub(crate) fn compare_answer(ui: &mut Ui, w: f32, id: Id, pair: &[Value; 2], end: u64, names: [&str; 2]) {
-    let mut counted = true;
+/// Returns the outcome to announce when the replies arrive.
+pub(crate) fn compare_answer(ui: &mut Ui, w: f32, id: Id, pair: &[Value; 2], end: u64, names: [&str; 2]) -> String {
+    let mut unavailable = Vec::new();
     for (v, name) in pair.iter().zip(names) {
         if v["actionsKnown"].as_bool() != Some(true) {
-            hint(ui, &trf("{name}: this server doesn't count insertions", &[("name", &name)]));
-            counted = false;
+            let message = trf("{name}: this server doesn't count insertions", &[("name", &name)]);
+            hint(ui, &message);
+            unavailable.push(message);
         }
     }
-    if !counted {
+    if !unavailable.is_empty() {
         ui.add_space(8.0);
-        return;
+        return unavailable.join("\n");
     }
     let days = pair[0]["days"].as_u64().unwrap_or(USAGE_PERIODS[0].0);
     let label = USAGE_PERIODS.iter().find(|p| p.0 == days).map_or(USAGE_PERIODS[0].2, |p| p.2);
@@ -1850,8 +1853,9 @@ pub(crate) fn compare_answer(ui: &mut Ui, w: f32, id: Id, pair: &[Value; 2], end
     let shared = compared_weeks(&pair[0], &pair[1]);
     let weeks = &shared[..shared.partition_point(|(week, _, _)| *week <= end)];
     if weeks.is_empty() {
-        hint(ui, tr("No shared weeks to compare"));
-        return;
+        let message = tr("No shared weeks to compare");
+        hint(ui, message);
+        return message.to_owned();
     }
     if weeks.len() < shared.len() || pair[0]["periodWeeks"] != pair[1]["periodWeeks"] {
         hint(ui, tr("Totals include only weeks covered by both libraries"));
@@ -1880,6 +1884,7 @@ pub(crate) fn compare_answer(ui: &mut Ui, w: f32, id: Id, pair: &[Value; 2], end
     }
     show_all(ui, all_id, all, weeks.len());
     ui.add_space(8.0);
+    tr("Comparison ready").to_owned()
 }
 
 /// Only compare weeks covered by both responses. Older responses establish coverage

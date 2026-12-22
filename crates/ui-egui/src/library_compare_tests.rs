@@ -61,7 +61,7 @@ fn drawn(pair: &[Value; 2]) -> Vec<egui::Shape> {
 fn drawn_at(pair: &[Value; 2], w: f32) -> Vec<egui::Shape> {
     let ctx = egui::Context::default();
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-        compare_answer(ui, w, egui::Id::unique("library_compare_tests"), pair, u64::MAX, pair.each_ref().map(|v| v["name"].as_str().unwrap()))
+        compare_answer(ui, w, egui::Id::unique("library_compare_tests"), pair, u64::MAX, pair.each_ref().map(|v| v["name"].as_str().unwrap()));
     });
     out.textures_delta.clear();
     flat(&out.shapes)
@@ -256,16 +256,56 @@ fn pending_comparison_follows_its_document_and_library_ids() {
     assert!(!has_text(&panel(&mut app, &ctx, vec![]), "Week of"));
 }
 
-/// The polite regions saying a comparison is ready in a frame of the panel.
-fn ready_regions(app: &mut FigApp, ctx: &Context) -> Vec<egui::accesskit::NodeId> {
+/// The polite status regions in a frame of the comparison panel.
+fn status_regions(app: &mut FigApp, ctx: &Context) -> Vec<(egui::accesskit::NodeId, String)> {
     let doc = app.session.ds().unwrap().doc.clone();
     let mut out = ctx.run_ui(RawInput::default(), |ui| compare_libraries(app, ui, 600., &doc, figcraft_engine::cmd::comment::now_secs()));
     out.textures_delta.clear();
     let update = out.platform_output.accesskit_update.expect("an accessibility tree");
-    let ready = |n: &egui::accesskit::Node| {
-        n.role() == egui::accesskit::Role::Status && n.live() == Some(egui::accesskit::Live::Polite) && n.label() == Some("Comparison ready")
-    };
-    update.nodes.iter().filter(|(_, n)| ready(n)).map(|(id, _)| *id).collect()
+    update
+        .nodes
+        .iter()
+        .filter(|(_, n)| n.role() == egui::accesskit::Role::Status && n.live() == Some(egui::accesskit::Live::Polite))
+        .map(|(id, n)| (*id, n.label().unwrap_or_default().to_owned()))
+        .collect()
+}
+
+fn ready_regions(app: &mut FigApp, ctx: &Context) -> Vec<egui::accesskit::NodeId> {
+    status_regions(app, ctx).into_iter().filter_map(|(id, label)| (label == "Comparison ready").then_some(id)).collect()
+}
+
+#[test]
+fn delayed_comparisons_announce_why_no_table_can_be_shown() {
+    for (counts_known, expected) in [(false, "1. Design System: this server doesn't count insertions"), (true, "No shared weeks to compare")] {
+        let (mut app, ctx, monday) = setup();
+        ctx.enable_accesskit();
+        let initial = panel(&mut app, &ctx, vec![]);
+        click(&mut app, &ctx, text_center(&initial, "Compare"));
+        // Supply a first reply from an older server or a reporting window long before the second.
+        let (command, done) = app.waiting.pop().unwrap();
+        app.waiting.push((
+            command,
+            Box::new(move |app, ctx, _| {
+                let mut reply = answer("Design System", 30, &[monday - 12 * WEEK], &[]);
+                reply["actionsKnown"] = json!(counts_known);
+                done(app, ctx, reply);
+            }),
+        ));
+        let pending = status_regions(&mut app, &ctx);
+        assert!(!pending.iter().any(|(_, label)| label == expected || label == "Comparison ready"));
+        panel(
+            &mut app,
+            &ctx,
+            vec![Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }],
+        );
+        let focus = ctx.memory(|m| m.focused()).expect("a focused panel control");
+        finish(&mut app, &ctx);
+        let new_regions = |app: &mut FigApp| status_regions(app, &ctx).into_iter().filter(|r| !pending.contains(r)).collect::<Vec<_>>();
+        let regions = new_regions(&mut app);
+        assert_eq!(regions.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(), [expected]);
+        assert_eq!(new_regions(&mut app), regions);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(focus));
+    }
 }
 
 #[test]
