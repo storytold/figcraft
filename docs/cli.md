@@ -139,13 +139,17 @@ and code families such as SF Pro or Menlo, see `docs/file-format-parity.md`), wh
 different families (a weight installed as a family of its own), the line names each of them.
 
 Characters an installed family lacks, which draw in a fallback font, are `note:` lines, one per
-family, style, font they draw in and kind: `gaps` (single characters it lacks beside ones it has,
-such as ✓, ⅐ or a rare Latin letter), `script` (letters of a script the family has none of, such
-as Chinese in a Latin font) or `emoji`. For example
+family, style, font they draw in and kind: `emoji` (what Unicode shows as emoji by default, such
+as 😀 or ⌚, or asks for with the emoji selector U+FE0F or a keycap), `script` (letters of a
+script the family has no letters of, such as Chinese in a Latin font) or `gaps` (the rest: single
+characters such as ✓, ⅐ or a rare letter of a script it has). For example
 `note: "Merriweather" Regular lacks 2 characters (gaps), drawn in Segoe UI Symbol: ✓ ⅐ (in "Label")`.
-With `--json` they are `fallbackChars: [{family, style, drawsIn, kind, chars, count, layers,
-layerCount}]` (at most 40 characters and 5 layer names each; `count` and `layerCount` are the
-totals), as `file.fontReport` lists them. Text without such characters reports nothing. The check
+Characters no installed font has draw as missing glyphs: their line says `which no installed font
+has` instead of the font. A character the family has is not listed, even when a colour emoji font
+draws it. With `--json` they are `fallbackChars: [{family, style, drawsIn, kind, chars, count,
+layers, layerCount}]` (`drawsIn` is `null` for missing glyphs; at most 40 characters and 5 layer
+names each; `count` and `layerCount` are the totals), as `file.fontReport` lists them. Text
+without such characters reports nothing. The check
 lays out the first 20,000 text layers and keeps 256 entries at most; when it stops short,
 `fallbackCharsComplete` is `false` and a last `note:` line says there may be more.
 

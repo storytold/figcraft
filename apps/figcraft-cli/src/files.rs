@@ -711,16 +711,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A script's characters drawn in a fallback font are `warning:` lines, the same ones `info`
-    /// prints as `note:` lines for the file it wrote; a script that closes its last document
-    /// still succeeds (#3957).
+    /// The characters a script's font lacks are `warning:` lines naming the font, each character
+    /// and its kind, the same ones `info` prints as `note:` lines for the file it wrote; text the
+    /// font has warns of nothing, and a script that closes its last document still succeeds
+    /// (#3957). Hack, bundled with the workspace, has neither ✓ nor ⅐.
     #[test]
     fn run_warns_and_info_notes_the_characters_drawn_in_a_fallback_font() {
         figcraft_text::scan_system_fonts();
+        assert_eq!(figcraft_text::load_font_bytes(epaint_default_fonts::HACK_REGULAR.to_vec()), ["Hack"]);
         let dir = std::env::temp_dir().join(format!("figcraft-cli-fallback-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (script, file) = (dir.join("s.json"), dir.join("out.figcraft"));
-        let text = json!({"command": "text.create", "params": {"text": "ok ✓ ⅐ 中文 😀", "x": 0, "y": 0}});
+        let text_in = |text: &str| json!({"command": "text.create", "params": {"text": text, "x": 0, "y": 0, "props": {"fontFamily": "Hack", "fontStyle": "Regular"}}});
+        let text = text_in("ok ✓ ⅐");
         let lines = |err: &[u8], prefix: &str| -> Vec<String> {
             String::from_utf8_lossy(err)
                 .lines()
@@ -735,13 +738,20 @@ mod tests {
         let code = run_script(script.to_str().unwrap(), None, Some(file.to_str().unwrap()), false, &mut Io { out: &mut out, err: &mut err });
         assert_eq!(code.unwrap(), 0);
         let warnings = lines(&err, "warning: ");
-        let mut doc = Session::new();
-        doc.execute("file.open", &json!({"path": file.to_str().unwrap()})).unwrap();
-        let expected: Vec<String> = figcraft_engine::fonts::fallback_chars(doc.doc().unwrap()).messages().iter().map(|m| plain(m)).collect();
-        assert_eq!(warnings, expected);
+        for c in ["✓", "⅐"] {
+            let named = |l: &&String| l.starts_with("\"Hack\" Regular lacks ") && l.contains(" (gaps), ") && l.contains(c);
+            let Some(line) = warnings.iter().find(named) else { panic!("{c} not in {warnings:?}") };
+            assert!(line.contains("drawn in ") || line.contains("which no installed font has"), "{line}");
+            assert!(!line.contains("drawn in Hack:"), "{line}");
+        }
         let (mut out, mut err) = (Vec::new(), Vec::new());
         assert_eq!(info(file.to_str().unwrap(), false, &mut Io { out: &mut out, err: &mut err }).unwrap(), 0);
         assert_eq!(lines(&err, "note: "), warnings);
+
+        std::fs::write(&script, json!([text_in("ok")]).to_string()).unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(run_script(script.to_str().unwrap(), None, None, false, &mut Io { out: &mut out, err: &mut err }).unwrap(), 0);
+        assert!(lines(&err, "warning: ").is_empty(), "text the font has: {}", String::from_utf8_lossy(&err));
 
         std::fs::write(&script, json!([text, {"command": "file.close", "params": {"force": true}}]).to_string()).unwrap();
         let (mut out, mut err) = (Vec::new(), Vec::new());

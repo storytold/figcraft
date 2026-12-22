@@ -801,25 +801,26 @@ fn named_text(s: &mut Session, chars: &str, family: &str) {
     }
 }
 
-/// Emoji (by how they show, whatever font draws them), a script the family has none of and a
-/// single character it lacks beside ones it has are told apart (#3957).
+/// Emoji (by their Unicode presentation and selectors, whatever font draws them), a script the
+/// face has no letters of and a single character it lacks are told apart (#3957).
 #[test]
 fn fallback_kinds_tell_emoji_scripts_and_single_gaps_apart() {
-    // A Latin font: ASCII and Latin-1 to Latin Extended-B, all but ŋ.
-    let latin = |c: char| u32::from(c) < 0x250 && c != 'ŋ';
+    let latin = |s: Script| s == Script::Latin;
     let kind = |cl: &str| fallback_kind(&cl.chars().collect::<Vec<_>>(), latin);
-    for gap in ["ŋ", "✓", "⅐", "✓\u{FE0E}"] {
+    // A rare letter of a script the face has, symbols, and emoji asked to show as text.
+    for gap in ["ẞ", "ŋ", "✓", "⅐", "✓\u{FE0E}", "⌚\u{FE0E}"] {
         assert_eq!(kind(gap), "gaps", "{gap:?}");
     }
     for script in ["中", "文", "Ж", "한"] {
         assert_eq!(kind(script), "script", "{script:?}");
     }
-    // A pictograph, a flag, a sign shown as emoji and a keycap, as one cluster each.
-    for emoji in ["😀", "🇩🇪", "✔\u{FE0F}", "1\u{FE0F}\u{20E3}", "👩\u{200D}💻"] {
+    // Emoji by default (a pictograph, ⌚, a flag), a sign with the emoji selector, a keycap, a
+    // joined sequence and a skin tone, as one cluster each.
+    for emoji in ["😀", "⌚", "🇩🇪", "✔\u{FE0F}", "1\u{FE0F}\u{20E3}", "👩\u{200D}💻", "☝\u{1F3FD}"] {
         assert_eq!(kind(emoji), "emoji", "{emoji:?}");
     }
     // A Chinese font lacking one ideograph has a gap, not a script it doesn't cover.
-    assert_eq!(fallback_kind(&['文'], |c| c == '斎'), "gaps");
+    assert_eq!(fallback_kind(&['文'], |s| s == Script::Han), "gaps");
 }
 
 /// A document with more text than the check lays out says it's incomplete, in the report and in
@@ -837,20 +838,15 @@ fn a_fallback_check_cut_short_says_so() {
     assert!(cut.messages().last().is_some_and(|m| m.contains("there may be more")), "{:?}", cut.messages());
 }
 
-/// What an installed family lacks is listed by `file.fontReport` as drawn in another font, by
-/// kind, with the family it was set in and the one it draws in; what it has, and text in a family
-/// that isn't installed (reported as missing instead), isn't (#3957). Any Latin family this
-/// machine has will do, with the fallback fonts it has.
+/// What a face lacks is listed by `file.fontReport`, by kind, with the family and style it was
+/// set in and the font it draws in (none when no installed font has it); what it has, and text in
+/// a family that isn't installed (reported as missing instead), isn't (#3957). The face is a
+/// synthetic one with ASCII only, so the same characters are listed on every machine.
 #[test]
-fn the_font_report_lists_characters_drawn_in_another_font() {
+fn the_font_report_lists_characters_a_face_lacks() {
     figcraft_text::scan_system_fonts();
-    let latin = |f: &figcraft_text::Face| "Hamburgefonstiv".chars().all(|c| f.has_char(c)) && !f.has_char('中');
-    let installed = std::iter::once("Inter".to_string()).chain(figcraft_text::installed_families());
-    let Some(own) = installed.filter_map(|fam| figcraft_text::find_face(&fam, "Regular").filter(|f| f.family == fam && latin(f))).next() else {
-        eprintln!("skipped: no Latin font installed");
-        return;
-    };
-    let family = own.family.as_str();
+    let family = "FigCraft Fallback Ascii";
+    assert_eq!(figcraft_text::load_font_bytes(crate::text_behaviour_tests::synthetic_mono_font(family)), [family]);
     let report = |s: &mut Session| s.execute("file.fontReport", &json!({})).unwrap();
     let mut s = Session::new();
     named_text(&mut s, "Hamburgefonstiv", family);
@@ -860,23 +856,30 @@ fn the_font_report_lists_characters_drawn_in_another_font() {
 
     named_text(&mut s, "ok ✓ ⅐ 中文 😀", family);
     let listed = report(&mut s)["fallbackChars"].as_array().cloned().unwrap_or_default();
-    let others: Vec<_> = {
-        let mut db = figcraft_text::db().write().unwrap();
-        let mut faces = db.fallbacks_for("Regular");
-        faces.extend(db.emoji_fallbacks());
-        faces
-    };
-    for (c, kind) in [('o', ""), ('k', ""), ('✓', "gaps"), ('⅐', "gaps"), ('中', "script"), ('文', "script"), ('😀', "emoji")] {
-        let entry = listed.iter().find(|f| f["chars"].as_array().is_some_and(|cs| cs.contains(&json!(c.to_string()))));
-        let drawn_elsewhere = !own.has_char(c) && others.iter().any(|f| f.has_char(c));
-        assert_eq!(entry.is_some(), drawn_elsewhere, "{c:?} in {listed:?}");
-        let Some(entry) = entry else { continue };
+    for (c, kind) in [("✓", "gaps"), ("⅐", "gaps"), ("中", "script"), ("文", "script"), ("😀", "emoji")] {
+        let entry = listed.iter().find(|f| f["chars"].as_array().is_some_and(|cs| cs.contains(&json!(c))));
+        let Some(entry) = entry else { panic!("{c:?} not in {listed:?}") };
         assert_eq!((&entry["family"], &entry["style"], &entry["kind"]), (&json!(family), &json!("Regular"), &json!(kind)), "{c:?}");
-        assert!(entry["drawsIn"].as_str().is_some_and(|f| !f.is_empty() && f != family), "{entry}");
+        assert!(entry["drawsIn"].is_null() || entry["drawsIn"].as_str().is_some_and(|f| !f.is_empty() && f != family), "{entry}");
         assert_eq!(entry["layers"], json!([format!("{family}: ok ✓ ⅐ 中文 😀")]));
     }
+    let all: Vec<&Value> = listed.iter().flat_map(|f| f["chars"].as_array().into_iter().flatten()).collect();
+    assert_eq!(all.len(), 5, "only what the face lacks: {listed:?}");
     // The line for a person names each character and the font it draws in.
     for f in &fallback_chars(s.doc().unwrap()).found {
-        assert!(f.chars.iter().all(|c| f.message().contains(c.as_str())) && f.message().contains(&f.draws_in), "{}", f.message());
+        let m = f.message();
+        assert!(f.chars.iter().all(|c| m.contains(c.as_str())) && f.draws_in.as_ref().is_none_or(|d| m.contains(d.as_str())), "{m}");
     }
+}
+
+/// An emoji the face has stays unlisted even when layout draws it from a colour emoji font
+/// instead, on a machine with one (#3957).
+#[test]
+fn an_emoji_the_face_has_is_not_reported_when_a_colour_font_draws_it() {
+    figcraft_text::scan_system_fonts();
+    let families = figcraft_text::load_font_bytes(epaint_default_fonts::NOTO_EMOJI_REGULAR.to_vec());
+    let Some(family) = families.first() else { panic!("the monochrome emoji font loads") };
+    let mut s = Session::new();
+    named_text(&mut s, "😀", family);
+    assert!(fallback_chars(s.doc().unwrap()).found.is_empty(), "{:?}", fallback_chars(s.doc().unwrap()));
 }

@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use figcraft_doc::{Collection, Document, NodeId, NodeKind, StyleKind, TextStyle, VariableId, VariableValue, Variables};
 use serde_json::{Value, json};
+use unicode_properties::{EmojiStatus, UnicodeEmoji};
+use unicode_script::{Script, UnicodeScript};
 
 use crate::cmd::CommandSpec;
 use crate::params::{get, req_targets};
@@ -170,8 +172,8 @@ pub struct Fallback {
     /// As the text sets it.
     pub family: String,
     pub style: String,
-    /// The family they draw in.
-    pub draws_in: String,
+    /// The family they draw in; `None` when no installed font has them: they draw as missing glyphs.
+    pub draws_in: Option<String>,
     /// What they are: see [`fallback_kind`].
     pub kind: &'static str,
     /// Each grapheme cluster once, in order, at most [`MAX_FALLBACK_CHARS`].
@@ -214,13 +216,13 @@ impl Fallback {
         let layers = self.layers.iter().map(|l| format!("\"{l}\"")).collect::<Vec<_>>().join(", ");
         let other = self.layer_count.saturating_sub(self.layers.len());
         let other = if other > 0 { format!(" and {}", plural(other, "more layer", "more layers")) } else { String::new() };
+        let drawn = self.draws_in.as_ref().map_or_else(|| "which no installed font has".to_string(), |f| format!("drawn in {f}"));
         format!(
-            "\"{}\" {} lacks {} ({}), drawn in {}: {}{more} (in {layers}{other})",
+            "\"{}\" {} lacks {} ({}), {drawn}: {}{more} (in {layers}{other})",
             self.family,
             self.style,
             plural(self.count, "character", "characters"),
             self.kind,
-            self.draws_in,
             self.chars.join(" ")
         )
     }
@@ -239,28 +241,34 @@ impl Fallbacks {
     }
 }
 
-/// What a fallback cluster `cl` is, from its characters and what the family it is set in has
-/// (`own_has`): `emoji` (shown as emoji: a pictograph, a flag, or a sign with the emoji selector
-/// U+FE0F or a keycap), `script` (letters of a script the family has none of: Chinese in a Latin
-/// font) or `gaps` (single characters it lacks beside ones it has: ✓, ⅐, a rare Latin letter).
-/// The family covers a letter's script when it has another letter of the 128 code points around it.
-pub fn fallback_kind(cl: &[char], own_has: impl Fn(char) -> bool) -> &'static str {
-    let Some(&c) = cl.first() else { return "gaps" };
-    let pictograph = matches!(c, '\u{1F1E6}'..='\u{1F1FF}' | '\u{1F300}'..='\u{1FAFF}');
-    if pictograph || cl.iter().any(|&m| matches!(m, '\u{FE0F}' | '\u{20E3}')) {
+/// What a missing cluster `cl` is, from its characters and the Unicode scripts the face it is set
+/// in has letters of (`own_has_script`): `emoji` (shown as emoji: the emoji selector U+FE0F, a
+/// keycap, or a character Unicode shows as emoji by default, such as 😀, ⌚ or a flag, unless the
+/// text selector U+FE0E asks for text), `script` (letters of a script the face has none of:
+/// Chinese in a Latin font) or `gaps` (anything else: ✓, ⅐, a rare letter of a script it has).
+pub fn fallback_kind(cl: &[char], own_has_script: impl Fn(Script) -> bool) -> &'static str {
+    let presentation = |c: char| {
+        matches!(
+            c.emoji_status(),
+            EmojiStatus::EmojiPresentation
+                | EmojiStatus::EmojiPresentationAndModifierBase
+                | EmojiStatus::EmojiPresentationAndEmojiComponent
+                | EmojiStatus::EmojiPresentationAndModifierAndEmojiComponent
+        )
+    };
+    if !cl.contains(&'\u{FE0E}') && cl.iter().any(|&c| matches!(c, '\u{FE0F}' | '\u{20E3}') || presentation(c)) {
         return "emoji";
     }
-    if !c.is_alphabetic() {
-        return "gaps";
+    match cl.iter().map(|c| c.script()).find(|s| !matches!(s, Script::Common | Script::Inherited | Script::Unknown)) {
+        Some(s) if !own_has_script(s) => "script",
+        _ => "gaps",
     }
-    let block = u32::from(c) & !0x7F;
-    let covered = (block..block + 0x80).filter_map(char::from_u32).any(|o| o != c && o.is_alphabetic() && own_has(o));
-    if covered { "gaps" } else { "script" }
 }
 
-/// The characters of `doc`'s text that draw in another font than the installed family and style
-/// they are set in, as laid out (text cut off by truncation draws nothing). Text in a family that
-/// isn't installed draws all in a stand-in: [`missing`] reports it, so it isn't listed here.
+/// The characters of `doc`'s text that the installed family and style they are set in lacks, with
+/// the font they draw in, as laid out (text cut off by truncation draws nothing). One the face has
+/// stays unlisted even when another font draws it (a colour emoji face's 😀). Text in a family
+/// that isn't installed draws all in a stand-in: [`missing`] reports it, so it isn't listed here.
 pub fn fallback_chars(doc: &Document) -> Fallbacks {
     fallback_chars_within(doc, MAX_FALLBACK_TEXTS, MAX_FALLBACKS)
 }
@@ -268,7 +276,9 @@ pub fn fallback_chars(doc: &Document) -> Fallbacks {
 /// [`fallback_chars`], laying out `max_texts` text layers and keeping `max_entries` entries at most.
 fn fallback_chars_within(doc: &Document, max_texts: usize, max_entries: usize) -> Fallbacks {
     type Found = (Vec<String>, BTreeSet<String>, BTreeSet<NodeId>, Vec<String>);
-    let mut found: BTreeMap<(String, String, String, &'static str), Found> = BTreeMap::new();
+    let mut found: BTreeMap<(String, String, Option<String>, &'static str), Found> = BTreeMap::new();
+    // The scripts each face has letters of, by face id, read once from its characters.
+    let mut scripts: BTreeMap<u32, Vec<Script>> = BTreeMap::new();
     let mut complete = true;
     for (i, n) in doc.nodes().filter(|n| matches!(n.kind, NodeKind::Text(_))).enumerate() {
         if i >= max_texts {
@@ -291,15 +301,20 @@ fn fallback_chars_within(doc: &Document, max_texts: usize, max_entries: usize) -
                 continue;
             }
             let (Some(style), Some(Some(own))) = (layout.styles.get(g.style), own.get(g.style)) else { continue };
-            if g.face.id == own.id {
-                continue;
-            }
             let cl = chars.get(g.char_start..g.char_end).unwrap_or(&[]);
-            if cl.first().is_none_or(|c| c.is_whitespace() || c.is_control()) {
+            if cl.first().is_none_or(|c| c.is_whitespace() || c.is_control()) || own.covers(cl) {
                 continue;
             }
-            let kind = fallback_kind(cl, |c| own.has_char(c));
-            let key = (style.font_family.trim().to_string(), style.font_style.trim().to_string(), g.face.family.clone(), kind);
+            let own_scripts = scripts.entry(own.id).or_insert_with(|| {
+                let mut s: Vec<Script> = own.chars().filter(|c| c.is_alphabetic()).map(|c| c.script()).collect();
+                s.sort_unstable_by_key(|s| s.full_name());
+                s.dedup();
+                s
+            });
+            let kind = fallback_kind(cl, |s| own_scripts.contains(&s));
+            // Laid out in its own face, the cluster found no font with it.
+            let draws_in = (g.face.id != own.id).then(|| g.face.family.clone());
+            let key = (style.font_family.trim().to_string(), style.font_style.trim().to_string(), draws_in, kind);
             if found.len() >= max_entries && !found.contains_key(&key) {
                 complete = false;
                 continue;
