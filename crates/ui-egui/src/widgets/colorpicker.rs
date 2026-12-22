@@ -1151,11 +1151,22 @@ fn image_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &
             let at = if rtl { lr.right_center() } else { lr.left_center() };
             ui.painter().text(at, widgets::start_align(rtl), tr(label), regular(11.0), t.text);
             let mut v = val;
-            let r = ui.add(egui::Slider::new(&mut v, -1.0..=1.0).show_value(false));
-            // The slider senses drags, so read the double-click from the pointer over its track.
-            let reset = r.hovered() && ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
-            if reset {
-                v = 0.0;
+            let r = ui.add(egui::Slider::new(&mut v, -1.0..=1.0).show_value(false)).interact(Sense::click());
+            let primary = egui::PointerButton::Primary;
+            let click = r.clicked_by(primary);
+            // egui counts clicks across buttons. Only a primary click on this slider can
+            // continue its pending interaction, including when the first click hit the thumb.
+            let pending =
+                app.session.ds_mut().ok().and_then(|d| d.interaction.as_mut()).filter(|edit| edit.awaiting_double_click == Some(r.id.value()));
+            let reset = pending.is_some() && r.double_clicked_by(primary);
+            if let Some(edit) = pending {
+                if reset {
+                    edit.awaiting_double_click = None;
+                    v = 0.0;
+                } else if r.is_pointer_button_down_on() && !r.dragged() {
+                    // Wait until this second press becomes a click or an independent drag.
+                    v = val;
+                }
             }
             if v != val {
                 let f = &mut img.filters;
@@ -1169,9 +1180,18 @@ fn image_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &
                     _ => f.shadows = v,
                 }
                 paint.kind = PaintKind::Image(img.clone());
-                write(app, target, paint, !reset && !r.drag_stopped());
+                write(app, target, paint, r.is_pointer_button_down_on() || r.dragged() || click);
             }
-            if r.drag_stopped() {
+            if click && !reset {
+                let _ = app.session.begin_interaction("Color");
+                if let Ok(d) = app.session.ds_mut()
+                    && let Some(edit) = &mut d.interaction
+                {
+                    edit.awaiting_double_click = Some(r.id.value());
+                    app.canvas.click_pending_since = Some(ui.input(|i| i.time));
+                    ui.ctx().request_repaint();
+                }
+            } else if r.interact_pointer_pos().is_some() && ui.input(|i| i.pointer.any_released()) {
                 finish(app);
             }
             r.on_hover_text(tr("Double-click to reset this adjustment"));

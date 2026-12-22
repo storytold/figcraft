@@ -207,10 +207,14 @@ fn fake_picker(u: &mut Ui, bytes: Option<Vec<u8>>, browser: bool, dir: &Path) ->
 }
 
 fn press(u: &mut Ui, at: Pos2) {
+    click_button(u, at, egui::PointerButton::Primary);
+}
+
+fn click_button(u: &mut Ui, at: Pos2, button: egui::PointerButton) {
     u.frame(vec![Event::PointerMoved(at)]);
     u.frame(vec![Event::PointerMoved(at)]);
     for pressed in [true, false] {
-        u.frame(vec![Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
+        u.frame(vec![Event::PointerButton { pos: at, button, pressed, modifiers: egui::Modifiers::NONE }]);
     }
     for _ in 0..4 {
         u.frame(vec![]);
@@ -231,19 +235,74 @@ fn click_upload(u: &mut Ui) {
 #[test]
 fn double_click_resets_only_the_selected_image_adjustment() {
     let (mut u, id) = layer(true);
+    u.app.session.execute("image.adjust", &json!({"ids": [id], "filters": {"exposure": 0.4, "contrast": 0.7}})).unwrap();
+    open_picker(&mut u, id, 1);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    let track = text_center(&shapes, "Contrast") + egui::vec2(90.0, 0.0);
+    let adjusted = top_image(&u, id, 1).filters;
+    let depth = u.app.session.undo_depth().0;
+    press(&mut u, track);
+    assert_ne!(top_image(&u, id, 1).filters.contrast, adjusted.contrast);
+    press(&mut u, track);
+    assert_eq!(top_image(&u, id, 1).filters, figcraft_color::ImageFilters { contrast: 0.0, ..adjusted });
+    assert_eq!(u.app.session.undo_depth().0, depth + 1);
+    u.app.session.undo().unwrap();
+    assert_eq!(top_image(&u, id, 1).filters, adjusted);
+}
+
+#[test]
+fn right_then_left_click_on_an_adjustment_is_a_single_track_edit() {
+    let (mut u, id) = layer(true);
+    open_picker(&mut u, id, 1);
+    let track = text_center(&flat(&u.frame_output(vec![]).shapes), "Exposure") + egui::vec2(90.0, 0.0);
+    let before = top_image(&u, id, 1).filters;
+    click_button(&mut u, track, egui::PointerButton::Secondary);
+    press(&mut u, track);
+    assert_ne!(top_image(&u, id, 1).filters.exposure, 0.0);
+    u.app.session.undo().unwrap();
+    assert_eq!(top_image(&u, id, 1).filters, before);
+}
+
+#[test]
+fn quick_clicks_on_different_adjustments_commit_independently() {
+    let (mut u, id) = layer(true);
     open_picker(&mut u, id, 1);
     let shapes = flat(&u.frame_output(vec![]).shapes);
     let track = |label| text_center(&shapes, label) + egui::vec2(90.0, 0.0);
-    press(&mut u, track("Exposure"));
+    let exposure = track("Exposure");
+    let contrast = track("Contrast");
+    // Put both rows within egui's double-click distance.
+    u.ctx.memory_mut(|m| m.options.input_options.max_click_dist = exposure.distance(contrast) + 1.0);
+    let depth = u.app.session.undo_depth().0;
+    press(&mut u, exposure);
+    let first = top_image(&u, id, 1).filters;
+    press(&mut u, contrast);
+    assert_ne!(top_image(&u, id, 1).filters.contrast, first.contrast);
     u.advance_clock(2.0);
-    press(&mut u, track("Contrast"));
-    let adjusted = top_image(&u, id, 1).filters;
-    assert_ne!(adjusted.exposure, 0.0);
-    assert_ne!(adjusted.contrast, 0.0);
-    press(&mut u, track("Contrast"));
-    assert_eq!(top_image(&u, id, 1).filters, figcraft_color::ImageFilters { contrast: 0.0, ..adjusted });
+    u.frame(vec![]);
+    assert_eq!(u.app.session.undo_depth().0, depth + 2);
     u.app.session.undo().unwrap();
-    assert_eq!(top_image(&u, id, 1).filters, adjusted);
+    assert_eq!(top_image(&u, id, 1).filters, first);
+}
+
+#[test]
+fn dragging_after_a_track_click_keeps_two_undo_steps() {
+    let (mut u, id) = layer(true);
+    open_picker(&mut u, id, 1);
+    let track = text_center(&flat(&u.frame_output(vec![]).shapes), "Exposure") + egui::vec2(90.0, 0.0);
+    let before = top_image(&u, id, 1).filters;
+    press(&mut u, track);
+    let clicked = top_image(&u, id, 1).filters;
+    let end = track + egui::vec2(20.0, 0.0);
+    let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    u.frame(vec![button(track, true)]);
+    u.frame(vec![Event::PointerMoved(end)]);
+    u.frame(vec![button(end, false)]);
+    assert_ne!(top_image(&u, id, 1).filters.exposure, clicked.exposure);
+    u.app.session.undo().unwrap();
+    assert_eq!(top_image(&u, id, 1).filters, clicked);
+    u.app.session.undo().unwrap();
+    assert_eq!(top_image(&u, id, 1).filters, before);
 }
 
 fn temp_dir(name: &str) -> PathBuf {

@@ -170,6 +170,8 @@ pub struct History {
 /// An in-progress gesture: the document before it started, so previews re-apply from scratch.
 #[derive(Clone, Debug)]
 pub struct Interaction {
+    /// The control awaiting the second click of a double-click. Another edit or Undo commits the first.
+    pub awaiting_double_click: Option<u64>,
     pub label: String,
     pub doc: Arc<Document>,
     pub selection: Vec<NodeId>,
@@ -314,6 +316,11 @@ pub(crate) const ENDS_PREVIEW: &[&str] =
 static NEXT_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl DocState {
+    /// Whether a control has a released click waiting for its double-click.
+    pub(crate) fn has_pending_click(&self) -> bool {
+        self.interaction.as_ref().is_some_and(|edit| edit.awaiting_double_click.is_some())
+    }
+
     pub fn new(mut doc: Document, path: Option<String>) -> Self {
         if doc.pages.is_empty() {
             doc.repair();
