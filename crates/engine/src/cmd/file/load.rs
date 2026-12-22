@@ -746,8 +746,9 @@ fn font_report_with_families(doc: &Document, installed: &[String]) -> Value {
         })
         .collect::<Vec<_>>();
     let missing = entries.iter().filter(|v| v.get("available") == Some(&Value::Bool(false))).count();
+    let fallbacks: Vec<Value> = crate::fonts::fallback_chars(doc).iter().map(crate::fonts::Fallback::to_json).collect();
     json!({"total": entries.len(), "missing": missing, "embeddedFontFiles": 0,
-        "fontLicenseNotices": 0, "fonts": entries,
+        "fontLicenseNotices": 0, "fonts": entries, "fallbackChars": fallbacks,
         "externalPenpotFontRefs": external_fonts})
 }
 

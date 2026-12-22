@@ -789,3 +789,49 @@ fn families_leave_out_fonts_the_text_does_not_draw_in() {
         assert!(!used.contains(&unused.to_string()), "{unused} in {used:?}");
     }
 }
+
+/// What an installed family lacks is reported as drawn in another font, grouped by kind; what it
+/// has, and text in a family that isn't installed (reported as missing instead), isn't (#3957).
+#[test]
+fn reports_characters_drawn_in_another_font() {
+    figcraft_text::scan_system_fonts();
+    let Some(own) = figcraft_text::find_face("Inter", "Regular").filter(|f| f.family == "Inter") else {
+        eprintln!("skipped: no Inter");
+        return;
+    };
+    let mut s = Session::new();
+    let layer = |s: &mut Session, chars: &str, family: &str| {
+        let id = id_of(&s.execute("text.create", &json!({"text": chars, "x": 0, "y": 0})).unwrap()["id"]).unwrap();
+        let n = s.doc_mut().unwrap().get_mut(id).unwrap();
+        n.name = format!("{family}: {chars}");
+        if let NodeKind::Text(t) = &mut n.kind {
+            t.style.font_family = family.into();
+            t.style.font_style = "Regular".into();
+        }
+    };
+    layer(&mut s, "Hamburgefonstiv", "Inter");
+    assert!(fallback_chars(s.doc().unwrap()).is_empty(), "text without gaps reports nothing");
+    layer(&mut s, "ok ✓ ⅐ 中文", "FigCraft Missing Gaps");
+    assert!(fallback_chars(s.doc().unwrap()).is_empty(), "a missing family's text is reported as missing");
+
+    layer(&mut s, "ok ✓ ⅐ 中文", "Inter");
+    let report = fallback_chars(s.doc().unwrap());
+    let others: Vec<_> = {
+        let mut db = figcraft_text::db().write().unwrap();
+        let mut faces = db.fallbacks_for("Regular");
+        faces.extend(db.emoji_fallbacks());
+        faces
+    };
+    for c in ['o', 'k', '✓', '⅐', '中', '文'] {
+        let entry = report.iter().find(|f| f.chars.contains(&c.to_string()));
+        let drawn_elsewhere = !own.has_char(c) && others.iter().any(|f| f.has_char(c));
+        assert_eq!(entry.is_some(), drawn_elsewhere, "{c:?} in {report:?}");
+        let Some(entry) = entry else { continue };
+        assert_eq!((entry.family.as_str(), entry.style.as_str()), ("Inter", "Regular"));
+        assert_ne!(entry.draws_in, "Inter");
+        assert_eq!(entry.layers, ["Inter: ok ✓ ⅐ 中文"]);
+        // A script the family lacks is told apart from a single sign.
+        assert_ne!(entry.kind, if c == '中' || c == '文' { "symbols" } else { "letters" }, "{entry:?}");
+        assert!(entry.message().contains(&c.to_string()) && entry.message().contains(&entry.draws_in), "{}", entry.message());
+    }
+}

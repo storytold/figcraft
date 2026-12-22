@@ -164,6 +164,117 @@ pub fn missing_warning(family: &str, styles: &[String]) -> Option<String> {
     Some(format!("{family} isn't installed: its text draws in a fallback font{lost}. {next}"))
 }
 
+/// Characters an installed family + style lacks, which draw in another font (#3957).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fallback {
+    /// As the text sets it.
+    pub family: String,
+    pub style: String,
+    /// The family they draw in.
+    pub draws_in: String,
+    /// `emoji` (a colour emoji font draws them), `letters` (a script the family doesn't cover,
+    /// Chinese in a Latin font) or `symbols` (single signs it lacks: ✓, ⅐).
+    pub kind: &'static str,
+    /// Each grapheme cluster once, in order, at most [`MAX_FALLBACK_CHARS`].
+    pub chars: Vec<String>,
+    /// All the distinct clusters, listed or not.
+    pub count: usize,
+    /// Names of the first [`MAX_FALLBACK_LAYERS`] text layers with them.
+    pub layers: Vec<String>,
+    pub layer_count: usize,
+}
+
+/// Characters and layer names [`Fallback`] lists at most, so a long document stays readable.
+const MAX_FALLBACK_CHARS: usize = 40;
+const MAX_FALLBACK_LAYERS: usize = 5;
+/// [`fallback_chars`] entries at most, and text layers it lays out: the work a file can cause.
+const MAX_FALLBACKS: usize = 256;
+const MAX_FALLBACK_TEXTS: usize = 20_000;
+
+impl Fallback {
+    /// As `file.fontReport` and `info --json` report it.
+    pub fn to_json(&self) -> Value {
+        json!({"family": self.family, "style": self.style, "drawsIn": self.draws_in, "kind": self.kind,
+            "chars": self.chars, "count": self.count, "layers": self.layers, "layerCount": self.layer_count})
+    }
+
+    /// One line for a person:
+    /// `"Merriweather" Regular lacks 1 character (symbols), drawn in Segoe UI Symbol: ✓ (in "Title")`.
+    pub fn message(&self) -> String {
+        let plural = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
+        let more = if self.count > self.chars.len() { format!(" and {} more", self.count - self.chars.len()) } else { String::new() };
+        let layers = self.layers.iter().map(|l| format!("\"{l}\"")).collect::<Vec<_>>().join(", ");
+        let other = self.layer_count.saturating_sub(self.layers.len());
+        let other = if other > 0 { format!(" and {}", plural(other, "more layer", "more layers")) } else { String::new() };
+        format!(
+            "\"{}\" {} lacks {} ({}), drawn in {}: {}{more} (in {layers}{other})",
+            self.family,
+            self.style,
+            plural(self.count, "character", "characters"),
+            self.kind,
+            self.draws_in,
+            self.chars.join(" ")
+        )
+    }
+}
+
+/// The characters of `doc`'s text that draw in another font than the installed family and style
+/// they are set in, as laid out (text cut off by truncation draws nothing). Text in a family that
+/// isn't installed draws all in a stand-in: [`missing`] reports it, so it isn't listed here.
+pub fn fallback_chars(doc: &Document) -> Vec<Fallback> {
+    type Found = (Vec<String>, BTreeSet<String>, BTreeSet<NodeId>, Vec<String>);
+    let mut found: BTreeMap<(String, String, String, &'static str), Found> = BTreeMap::new();
+    for n in doc.nodes().filter(|n| matches!(n.kind, NodeKind::Text(_))).take(MAX_FALLBACK_TEXTS) {
+        let NodeKind::Text(t) = &n.kind else { continue };
+        let Some((layout, _)) = figcraft_text::layout_node(n) else { continue };
+        // Laid out first: layout takes the font database itself.
+        let own: Vec<Option<u32>> = {
+            let mut db = figcraft_text::db().write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            layout.styles.iter().map(|s| db.find(&s.font_family, &s.font_style).map(|f| f.id)).collect()
+        };
+        let chars: Vec<char> = t.characters.chars().collect();
+        for g in &layout.glyphs {
+            let (Some(style), Some(Some(own))) = (layout.styles.get(g.style), own.get(g.style)) else { continue };
+            if g.face.id == *own {
+                continue;
+            }
+            let cluster: String = chars.get(g.char_start..g.char_end).unwrap_or(&[]).iter().collect();
+            let Some(first) = cluster.chars().next().filter(|c| !c.is_whitespace() && !c.is_control()) else { continue };
+            let kind = if g.face.has_color() {
+                "emoji"
+            } else if first.is_alphabetic() {
+                "letters"
+            } else {
+                "symbols"
+            };
+            let key = (style.font_family.trim().to_string(), style.font_style.trim().to_string(), g.face.family.clone(), kind);
+            if found.len() >= MAX_FALLBACKS && !found.contains_key(&key) {
+                continue;
+            }
+            let (listed, all, layers, names) = found.entry(key).or_default();
+            if all.insert(cluster.clone()) && listed.len() < MAX_FALLBACK_CHARS {
+                listed.push(cluster);
+            }
+            if layers.insert(n.id) && names.len() < MAX_FALLBACK_LAYERS {
+                names.push(n.name.chars().filter(|c| !c.is_control()).take(120).collect());
+            }
+        }
+    }
+    found
+        .into_iter()
+        .map(|((family, style, draws_in, kind), (chars, all, layers, names))| Fallback {
+            family,
+            style,
+            draws_in,
+            kind,
+            chars,
+            count: all.len(),
+            layers: names,
+            layer_count: layers.len(),
+        })
+        .collect()
+}
+
 /// A layer's or text style's font bindings, by field.
 type Bindings = Vec<(String, VariableId)>;
 

@@ -236,6 +236,7 @@ pub fn info(path: &str, as_json: bool, io: &mut Io) -> CliResult<i32> {
         })
         .collect();
     let missing = figcraft_engine::fonts::missing(&doc);
+    let fallbacks = figcraft_engine::fonts::fallback_chars(&doc);
     let v = json!({
         "file": path,
         "name": doc.name,
@@ -246,6 +247,7 @@ pub fn info(path: &str, as_json: bool, io: &mut Io) -> CliResult<i32> {
         "images": doc.images.len(),
         "notes": notes,
         "missingFonts": missing.iter().map(|m| json!({"family": m.family, "layers": m.layers, "shownIn": m.shown_in})).collect::<Vec<_>>(),
+        "fallbackChars": fallbacks.iter().map(figcraft_engine::fonts::Fallback::to_json).collect::<Vec<_>>(),
     });
     if as_json {
         outln!(io, "{}", serde_json::to_string_pretty(&v).unwrap_or_default());
@@ -253,6 +255,9 @@ pub fn info(path: &str, as_json: bool, io: &mut Io) -> CliResult<i32> {
     }
     for n in &notes {
         errln!(io, "note: {}", plain(&n.to_string()));
+    }
+    for f in &fallbacks {
+        errln!(io, "note: {}", plain(&f.message()));
     }
     outln!(
         io,
@@ -632,6 +637,10 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
     // A plugin panel the script's end closed (its widget is gone) reports as closed.
     for (i, (step, v)) in steps.iter().zip(s.batch_results(scope)).enumerate() {
         outln!(io, "{}", json!({"step": i, "command": step.command, "ok": true, "result": v}));
+    }
+    // The script's text as it draws: a character its font lacks shows in another one.
+    for f in figcraft_engine::fonts::fallback_chars(s.doc().map_err(|e| CliError::Failed(e.to_string()))?) {
+        errln!(io, "warning: {}", plain(&f.message()));
     }
     if let Some(out) = out {
         let ds = s.ds().map_err(|e| CliError::Failed(e.to_string()))?;

@@ -102,7 +102,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "file.fontReport",
             "Inspect document fonts",
-            "{}  list fonts used by text layers, which families are available, and sample layers; does not substitute or change the original family names",
+            "{}  list fonts used by text layers, which families are available, and sample layers; under fallbackChars, per installed family and style, the characters it lacks that draw in another font → [{family, style, drawsIn, kind: symbols|letters|emoji, chars, count, layers, layerCount}]; does not substitute or change the original family names",
             false,
             |s, _| Ok(font_report(s.doc()?))
         ),
