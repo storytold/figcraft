@@ -403,8 +403,7 @@ pub(super) fn swap(s: &mut Session, p: &Value) -> Result<Value> {
             _ => None,
         };
         swap_instance(doc, i, c).map_err(|m| bad(cmd, m))?;
-        // A swap to another component inserts it, for the libraries' analytics.
-        if was != Some(c) {
+        if was != Some(c) && !inside_instance(doc, i) {
             crate::library::count_component_inserted(doc, c);
         }
     }

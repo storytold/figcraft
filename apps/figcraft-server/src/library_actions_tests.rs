@@ -94,6 +94,23 @@ fn swapping_and_filling_a_slot_count_as_insertions() {
 }
 
 #[test]
+fn swapping_slot_content_counts_only_the_independent_instance() {
+    check_slot_insertions(|b, holder, button, _, _| {
+        let inner = id(&ex(b, "frame.create", json!({"width": 10, "height": 10})));
+        let inner = id(&ex(b, "component.create", json!({"ids": [inner]})));
+        let outer = id(&ex(b, "frame.create", json!({"width": 20, "height": 20})));
+        ex(b, "instance.create", json!({"component": inner, "parent": outer, "x": 0, "y": 0}));
+        let outer = id(&ex(b, "component.create", json!({"ids": [outer]})));
+        let content = id(&ex(b, "instance.slotInsert", json!({"id": holder, "slot": "Content", "component": outer})));
+        let nested = b.doc().unwrap().node(content).unwrap().children[0];
+        let baseline = b.doc().unwrap().libraries.inserted.clone();
+        ex(b, "instance.swap", json!({"ids": [nested], "component": button}));
+        assert_eq!(b.doc().unwrap().libraries.inserted, baseline);
+        ex(b, "instance.swap", json!({"ids": [content], "component": button}));
+    });
+}
+
+#[test]
 fn swapping_and_placing_into_an_empty_slot_count_as_insertions() {
     check_slot_insertions(|b, holder, _, lid, _| {
         let doc = b.doc().unwrap();
