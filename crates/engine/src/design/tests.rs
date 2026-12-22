@@ -937,8 +937,9 @@ fn assert_refuses_a_scope_whose_measured_checks_were_capped() {
     let other = json!(["color.gradient"]);
     assert!(s.execute("design.assert", &json!({"scope": "page", "rules": &other})).is_ok());
     // A file that disabled the capped rule would not have measured it either way: the run is
-    // whole under its own settings, not incomplete.
-    ex(&mut s, "design.configure", json!({"disabled": ["layout.text-overflow"]}));
+    // whole under its own settings, not incomplete. (The boxes are stacked, so the placement
+    // rules are turned off too: they would find the overlaps and hit their own caps.)
+    ex(&mut s, "design.configure", json!({"disabled": ["layout.text-overflow", "layout.text-overlap", "layout.text-outside"]}));
     let audit = ex(&mut s, "design.audit", json!({"scope": "page"}));
     assert!(audit["textUnmeasured"].is_null(), "{audit}");
     assert!(audit["unchecked"].as_array().is_some_and(Vec::is_empty), "{audit}");
@@ -1199,7 +1200,6 @@ fn finding<'a>(report: &'a Value, rule: &str) -> &'a Value {
 fn reports_text_outside_its_frame_and_overlapping_text() {
     let mut s = Session::new();
     let page = id(&ex(&mut s, "node.create", json!({"type": "frame", "name": "Page", "width": 400, "height": 300, "props": {"fill": "#ffffff"}})));
-    // Fixed boxes the size the words take, so the check does not depend on the fonts installed.
     let text = |s: &mut Session, x: f64, y: f64, width: f64, words: &str| {
         let props = json!({"fontSize": 30, "fill": "#111111", "textAutoResize": "none"});
         let p = json!({"type": "text", "parent": page, "x": x, "y": y, "width": width, "height": 36, "text": words, "props": props});
@@ -1243,6 +1243,78 @@ fn touching_hidden_and_separate_texts_are_not_overlaps() {
     }
     let r = ex(&mut s, "design.audit", json!({"scope": "page", "rules": ["layout.text-overlap", "layout.text-outside"]}));
     assert!(rules(&r).is_empty(), "{r}");
+}
+
+/// What counts is where the lines are drawn, not the box: empty box space neither overlaps nor
+/// leaves the frame, and lines that wrap below a fixed box do.
+#[test]
+fn text_placement_measures_the_drawn_lines() {
+    // Measure with system fonts when the optional craft-fonts checkout is absent.
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let page = id(&ex(&mut s, "node.create", json!({"type": "frame", "width": 400, "height": 100})));
+    let text = |s: &mut Session, x: f64, y: f64, width: f64, words: &str| {
+        let p = json!({"type": "text", "parent": page, "x": x, "y": y, "width": width, "height": 20, "text": words,
+                       "props": {"fontSize": 12, "textAutoResize": "none"}});
+        id(&ex(s, "node.create", p))
+    };
+    // Short left-aligned labels in wide boxes that overlap each other and pass the right edge.
+    text(&mut s, 0.0, 10.0, 300.0, "Hi");
+    text(&mut s, 150.0, 10.0, 300.0, "Yo");
+    let only = json!(["layout.text-overlap", "layout.text-outside"]);
+    let r = ex(&mut s, "design.audit", json!({"scope": "page", "rules": &only}));
+    assert!(rules(&r).is_empty(), "{r}");
+    // A narrow box near the bottom whose text wraps onto lines below it.
+    let wraps = text(&mut s, 10.0, 70.0, 60.0, "Several words that wrap onto many lines");
+    let r = ex(&mut s, "design.audit", json!({"scope": "page", "rules": &only}));
+    assert_eq!(rule_nodes(&r, "layout.text-outside"), vec![wraps.0], "{r}");
+    let sides = &finding(&r, "layout.text-outside")["details"]["sides"];
+    assert!(sides["bottom"].as_f64().is_some_and(|d| d > 0.0) && sides.get("right").is_none(), "{r}");
+}
+
+/// A rotated frame keeps its own sides: text past its right edge is reported on the right.
+#[test]
+fn text_outside_a_rotated_frame_names_the_frame_side() {
+    let mut s = Session::new();
+    let frame = id(&ex(&mut s, "node.create", json!({"type": "frame", "width": 200, "height": 100})));
+    let p = json!({"type": "text", "parent": frame, "x": 150, "y": 10, "width": 200, "height": 40, "text": "Wide label",
+                   "props": {"fontSize": 30, "textAutoResize": "none"}});
+    let t = id(&ex(&mut s, "node.create", p));
+    ex(&mut s, "node.set", json!({"id": frame, "props": {"rotation": 90}}));
+    let r = ex(&mut s, "design.audit", json!({"scope": "page", "rules": ["layout.text-outside"]}));
+    assert_eq!(rule_nodes(&r, "layout.text-outside"), vec![t.0], "{r}");
+    let sides = finding(&r, "layout.text-outside")["details"]["sides"].as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(sides, ["right"], "{r}");
+}
+
+/// Loose labels on the canvas are compared with each other.
+#[test]
+fn overlapping_canvas_labels_are_reported() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let below = id(&ex(&mut s, "text.create", json!({"text": "First label", "x": 0, "y": 0})));
+    let above = id(&ex(&mut s, "text.create", json!({"text": "Second label", "x": 4, "y": 4})));
+    let r = ex(&mut s, "design.audit", json!({"scope": "page", "rules": ["layout.text-overlap"]}));
+    assert_eq!(rule_nodes(&r, "layout.text-overlap"), vec![above.0], "{r}");
+    assert_eq!(finding(&r, "layout.text-overlap")["details"]["other"], below.0, "{r}");
+}
+
+/// A pile of stacked text gives a bounded report that says the comparison stopped, and a run
+/// filtered to another rule does not compare at all.
+#[test]
+fn stacked_text_gives_a_bounded_overlap_report() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    for _ in 0..40 {
+        ex(&mut s, "text.create", json!({"text": "Stacked", "x": 0, "y": 0}));
+    }
+    let r = ex(&mut s, "design.audit", json!({"scope": "page", "rules": ["layout.text-overlap"]}));
+    let found = rule_nodes(&r, "layout.text-overlap").len();
+    assert!(found > 0 && found < 40 * 39 / 2, "{found}");
+    let unchecked = r["unchecked"].as_array().unwrap();
+    assert!(unchecked.iter().any(|u| u["rule"] == "layout.text-overlap" && u["reason"] == "measure-cap"), "{r}");
+    let other = ex(&mut s, "design.audit", json!({"scope": "page", "rules": ["type.too-small"]}));
+    assert!(other["unchecked"].as_array().unwrap().is_empty(), "{other}");
 }
 
 /// A script leaves its last layer selected; an audit without a scope then says it checked only that.

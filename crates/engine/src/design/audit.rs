@@ -29,8 +29,11 @@ const MAX_FRAMES_MEASURED: usize = 500;
 /// Most siblings or children one backdrop lookup scans before it stops guessing; a flat frame with
 /// tens of thousands of layers must not turn every text check into a full scan.
 const MAX_BACKDROP_SCAN: usize = 512;
-/// Most text layers one audit compares for overlaps (the comparison grows with their square).
-const MAX_TEXT_COMPARED: usize = 5_000;
+/// Most text layers one audit lays out for the frame-edge and overlap checks (layout is the
+/// expensive part, and the overlap comparison grows with their square).
+const MAX_TEXT_PLACED: usize = 2_000;
+/// Most overlap findings one audit builds; a pile of stacked text would otherwise make millions.
+const MAX_OVERLAP_FINDINGS: usize = 500;
 /// How far, in px, text may pass a frame edge or another text before it counts: touching is fine.
 const EDGE_SLACK: f64 = 0.5;
 
@@ -49,6 +52,8 @@ pub(crate) struct Settings {
     pub(crate) modes: BTreeMap<CollectionId, ModeId>,
     /// The same modes by collection and mode name, for the message and the report.
     pub(crate) mode_labels: BTreeMap<String, String>,
+    /// The rules the call asked for (`rules`), so a costly check nobody reads is skipped; `None`: all.
+    pub(crate) only: Option<BTreeSet<String>>,
 }
 
 impl Settings {
@@ -62,7 +67,14 @@ impl Settings {
             disabled: config.disabled.iter().cloned().collect(),
             modes: BTreeMap::new(),
             mode_labels: BTreeMap::new(),
+            only: None,
         }
+    }
+
+    /// Skip the costly checks for rules outside `rules` (the call's `rules` filter).
+    pub(crate) fn only(mut self, rules: Option<&BTreeSet<String>>) -> Self {
+        self.only = rules.cloned();
+        self
     }
 
     /// Resolve colours in `modes` (collection and mode ids, already checked against the document).
@@ -84,6 +96,11 @@ impl Settings {
     /// Whether a run using these settings reports `id`.
     pub(crate) fn enabled(&self, id: &str) -> bool {
         !self.disabled.contains(id) && super::rules::enabled(id, self.preset)
+    }
+
+    /// Whether this run reports `id` and the call asked for it.
+    fn checks(&self, id: &str) -> bool {
+        self.enabled(id) && self.only.as_ref().is_none_or(|rules| rules.contains(id))
     }
 
     fn on_grid(&self, v: f64) -> bool {
@@ -200,7 +217,10 @@ pub(crate) struct Report {
     pub(crate) text_unmeasured: usize,
     /// How many clip-holding frames the walk saw past the clipping-measure cap, likewise.
     pub(crate) frames_unmeasured: usize,
-    /// How many text layers the walk saw past the overlap-compare cap, likewise.
+    /// How many text layers the walk saw past the text-placement cap, likewise for
+    /// `layout.text-outside` and `layout.text-overlap`.
+    pub(crate) placed_unmeasured: usize,
+    /// How many text layers the overlap comparison left once it reached its finding cap.
     pub(crate) overlap_unmeasured: usize,
 }
 
@@ -209,8 +229,9 @@ struct PlacedText {
     id: NodeId,
     path: String,
     name: String,
-    /// The layer under the page it sits in: texts in different top-level frames never overlap.
-    top: NodeId,
+    /// Its outermost frame, or its page when it is in none: texts in different top-level frames
+    /// never overlap.
+    group: NodeId,
     /// Walk order, which is paint order: the later one is drawn on top.
     order: usize,
     bounds: figcraft_geom::Rect,
@@ -299,9 +320,13 @@ struct Ctx<'a> {
     text_unmeasured: usize,
     /// Clip-holding frames seen past the clipping-measure cap.
     frames_unmeasured: usize,
+    /// Text layers laid out for `layout.text-outside` and `layout.text-overlap`.
+    placed: usize,
+    /// Text layers seen past the text-placement cap.
+    placed_unmeasured: usize,
     /// Text layers for `layout.text-overlap`.
     texts: Vec<PlacedText>,
-    /// Text layers seen past the overlap-compare cap.
+    /// Text layers the overlap comparison left at its finding cap.
     overlap_unmeasured: usize,
 }
 
@@ -333,6 +358,8 @@ pub(crate) fn collect(
         max_nodes,
         text_unmeasured: 0,
         frames_unmeasured: 0,
+        placed: 0,
+        placed_unmeasured: 0,
         texts: Vec::new(),
         overlap_unmeasured: 0,
     };
@@ -348,6 +375,7 @@ pub(crate) fn collect(
         limit: max_nodes,
         text_unmeasured: ctx.text_unmeasured,
         frames_unmeasured: ctx.frames_unmeasured,
+        placed_unmeasured: ctx.placed_unmeasured,
         overlap_unmeasured: ctx.overlap_unmeasured,
     }
 }
@@ -366,7 +394,7 @@ pub(crate) fn run(
     modes: BTreeMap<CollectionId, ModeId>,
     max_nodes: usize,
 ) -> Value {
-    let settings = Settings::new(doc, preset).in_modes(doc, modes);
+    let settings = Settings::new(doc, preset).in_modes(doc, modes).only(filter);
     let report = collect(doc, roots, anchor, anchor_path, scope, &settings, max_nodes);
     let shown: Vec<&Finding> = report
         .findings
@@ -396,7 +424,8 @@ pub(crate) fn run(
         for (rule, layers) in [
             ("layout.text-overflow", report.text_unmeasured),
             ("layout.clipped", report.frames_unmeasured),
-            ("layout.text-overlap", report.overlap_unmeasured),
+            ("layout.text-outside", report.placed_unmeasured),
+            ("layout.text-overlap", report.placed_unmeasured + report.overlap_unmeasured),
         ] {
             if layers > 0 && settings.enabled(rule) {
                 unchecked.push(json!({"rule": rule, "reason": "measure-cap", "layers": layers}));
@@ -871,7 +900,7 @@ impl Ctx<'_> {
             self.push("copy.hype", n.id, path, "Copy uses a hype word (\"AI-powered\", \"supercharge\"…)".into(), None);
         }
         if !chars.is_empty() {
-            self.check_text_placement(n, path);
+            self.check_text_placement(n, t, path);
         }
 
         // A fixed-width text box whose stored height is shorter than the laid-out text clips or
@@ -902,13 +931,26 @@ impl Ctx<'_> {
         }
     }
 
-    /// Text whose box passes an edge of the frame it is in (any frame, with or without auto
-    /// layout), and the box kept for the overlap check.
-    fn check_text_placement(&mut self, n: &Node, path: &str) {
-        let Some(b) = self.doc.world_bounds(n.id) else { return };
-        if let Some(frame) = containing_frame(self.doc, n)
-            && let Some(f) = self.doc.world_bounds(frame.id)
-        {
+    /// Text whose drawn lines pass an edge of the frame it is in (any frame, with or without auto
+    /// layout), and where they are drawn, kept for the overlap check.
+    fn check_text_placement(&mut self, n: &Node, t: &TextData, path: &str) {
+        let outside = self.settings.checks("layout.text-outside");
+        let overlap = self.settings.checks("layout.text-overlap");
+        if !outside && !overlap {
+            return;
+        }
+        if self.placed >= MAX_TEXT_PLACED {
+            // Seen but not laid out: an assertion on these rules cannot prove a pass.
+            self.placed_unmeasured += 1;
+            return;
+        }
+        self.placed += 1;
+        let drawn = drawn_text_rect(n, t);
+        let world = self.doc.world_transform(n.id);
+        if outside && let Some(frame) = containing_frame(self.doc, n) {
+            // In the frame's own coordinates, so a rotated frame keeps its sides.
+            let b = figcraft_geom::transform_rect_bbox(self.doc.world_transform(frame.id).inverse() * world, drawn);
+            let f = frame.local_rect();
             let out: Vec<(&str, f64)> = [("left", f.x0 - b.x0), ("top", f.y0 - b.y0), ("right", b.x1 - f.x1), ("bottom", b.y1 - f.y1)]
                 .into_iter()
                 .filter(|(_, d)| *d > EDGE_SLACK)
@@ -926,26 +968,23 @@ impl Ctx<'_> {
                 );
             }
         }
-        if self.texts.len() >= MAX_TEXT_COMPARED {
-            // Seen but not compared: an assertion on this rule cannot prove a pass.
-            if self.settings.enabled("layout.text-overlap") {
-                self.overlap_unmeasured += 1;
-            }
-            return;
+        if overlap && let Some(bounds) = clipped_by_frames(self.doc, n, figcraft_geom::transform_rect_bbox(world, drawn)) {
+            let order = self.texts.len();
+            let group = overlap_group(self.doc, n);
+            self.texts.push(PlacedText { id: n.id, path: path.to_string(), name: label(n), group, order, bounds });
         }
-        let top = top_level(self.doc, n.id);
-        let order = self.texts.len();
-        self.texts.push(PlacedText { id: n.id, path: path.to_string(), name: label(n), top, order, bounds: b });
     }
 
-    /// Pairs of text layers in the same top-level frame whose boxes overlap, reported on the one
-    /// drawn on top. Sorted by top edge, each text only meets those that start above its bottom.
+    /// Pairs of text layers in the same top-level frame (or loose on the same page) whose drawn
+    /// lines overlap, reported on the one drawn on top. Sorted by top edge, each text only meets
+    /// those that start above its bottom.
     fn check_overlaps(&mut self) {
         let mut texts = std::mem::take(&mut self.texts);
-        texts.sort_by(|a, b| a.top.cmp(&b.top).then(a.bounds.y0.total_cmp(&b.bounds.y0)));
+        texts.sort_by(|a, b| a.group.cmp(&b.group).then(a.bounds.y0.total_cmp(&b.bounds.y0)));
+        let mut found = 0;
         for (i, a) in texts.iter().enumerate() {
             for b in &texts[i + 1..] {
-                if b.top != a.top || b.bounds.y0 >= a.bounds.y1 - EDGE_SLACK {
+                if b.group != a.group || b.bounds.y0 >= a.bounds.y1 - EDGE_SLACK {
                     break;
                 }
                 let width = a.bounds.x1.min(b.bounds.x1) - a.bounds.x0.max(b.bounds.x0);
@@ -953,6 +992,12 @@ impl Ctx<'_> {
                 if !(width > EDGE_SLACK && height > EDGE_SLACK) {
                     continue;
                 }
+                if found >= MAX_OVERLAP_FINDINGS {
+                    // The rest were not compared: an assertion on this rule cannot prove a pass.
+                    self.overlap_unmeasured += texts.len() - i;
+                    return;
+                }
+                found += 1;
                 let (upper, lower) = if b.order > a.order { (b, a) } else { (a, b) };
                 self.push_details(
                     "layout.text-overlap",
@@ -1222,16 +1267,52 @@ fn containing_frame<'a>(doc: &'a Document, n: &Node) -> Option<&'a Node> {
     None
 }
 
-/// The layer under the page that holds `id` (itself when it sits on the page).
-fn top_level(doc: &Document, id: NodeId) -> NodeId {
-    let mut current = id;
+/// The outermost frame holding `n`, or its page when no frame does: loose text on the canvas, in
+/// groups or in sections, is compared with the rest of the page.
+fn overlap_group(doc: &Document, n: &Node) -> NodeId {
+    let mut group = None;
+    let mut parent = n.parent;
     for _ in 0..256 {
-        match doc.node(current).and_then(|n| n.parent).and_then(|p| doc.node(p)) {
-            Some(p) if !p.is_page() => current = p.id,
-            _ => break,
+        let Some(p) = parent.and_then(|id| doc.node(id)) else { break };
+        if p.is_page() {
+            return group.unwrap_or(p.id);
         }
+        if matches!(p.kind, NodeKind::Frame | NodeKind::Component { .. } | NodeKind::ComponentSet { .. }) {
+            group = Some(p.id);
+        }
+        parent = p.parent;
     }
-    current
+    group.unwrap_or(n.id)
+}
+
+/// `rect` (page coordinates) cut to every clipping frame round `n`; `None` when too little shows.
+fn clipped_by_frames(doc: &Document, n: &Node, mut rect: figcraft_geom::Rect) -> Option<figcraft_geom::Rect> {
+    let mut parent = n.parent;
+    for _ in 0..256 {
+        let Some(p) = parent.and_then(|id| doc.node(id)) else { break };
+        if p.is_page() {
+            break;
+        }
+        if p.clip {
+            rect = rect.intersect(doc.world_bounds(p.id)?);
+        }
+        parent = p.parent;
+    }
+    (rect.width() > EDGE_SLACK && rect.height() > EDGE_SLACK).then_some(rect)
+}
+
+/// The area a text layer's lines take in its own coordinates, as laid out and aligned in its box
+/// (vertical alignment too); its box when nothing lays out or the text runs along a path.
+fn drawn_text_rect(n: &Node, t: &TextData) -> figcraft_geom::Rect {
+    let laid = if t.path.is_none() { figcraft_text::layout_node(n) } else { None };
+    laid.and_then(|(l, dy)| {
+        l.lines
+            .iter()
+            .filter(|line| line.width > 0.0)
+            .map(|line| figcraft_geom::Rect::new(line.x, dy + line.top, line.x + line.width, dy + line.top + line.height))
+            .reduce(|a, b| a.union(b))
+    })
+    .unwrap_or_else(|| n.local_rect())
 }
 
 /// A colour that reads as an accent: enough chroma to be a hue rather than a neutral, and neither
