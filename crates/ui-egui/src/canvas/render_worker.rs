@@ -107,7 +107,7 @@ impl Pixels {
 }
 
 pub struct Done {
-    /// The snapshot used to draw the pixels, including partial updates.
+    /// The document these pixels represent, including after a partial update or reuse.
     pub doc: Arc<Document>,
     pub scale_hint: Option<figcraft_engine::tools::ScaleHint>,
     /// The image, ready for a texture (converted off the UI thread).
@@ -592,7 +592,7 @@ impl Renders {
                 None => return Err(Box::new(None)),
             };
             Err(Box::new(match drawn.take() {
-                Some(d) if work == Work::Reused => Some((d, false)),
+                Some(d) if work == Work::Reused => Some((Done { doc: job.doc.clone(), scale_hint: job.scale_hint, ..d }, false)),
                 _ => full.image().map(|pix| {
                     let patched = full.patched().filter(|_| held);
                     (done(job, view, pix, work, t0.elapsed().as_secs_f64() * 1000.0, false, patched), true)
