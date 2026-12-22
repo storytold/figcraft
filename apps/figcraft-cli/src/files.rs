@@ -620,6 +620,7 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
     let mut failed_at = 0;
     // Each step's warnings from batches that failed inside an `onError: "continue"` batch.
     let mut caught = Vec::with_capacity(steps.len());
+    let mut missing = Vec::new();
     let outcome = s.grouped(&format!("run {script}"), |s| {
         for (i, step) in steps.iter().enumerate() {
             failed_at = i;
@@ -628,6 +629,8 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
             ran?;
             s.ui_requests.clear();
         }
+        // Before the group ends, while the tabs the script closed can still be read.
+        missing = missing_fonts_in(s);
         Ok(())
     });
     if let Err(e) = outcome {
@@ -642,7 +645,7 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
         if cmd == "command.batch" {
             ran.push(json!({"warnings": std::mem::take(&mut s.aborted_warnings)}));
         }
-        report_warnings(&grouped_warnings(&ran, &caught), &missing_in_open(&s), io);
+        report_warnings(&grouped_warnings(&ran, &caught), &missing_fonts_in(&s), io);
         return Ok(1);
     }
     // A plugin panel the script's end closed (its widget is gone) reports as closed.
@@ -660,7 +663,6 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
         }
     }
     let warnings = grouped_warnings(&results, &caught);
-    let missing = missing_in_open(&s);
     // A script may close its last document: then there are no pages to report.
     let doc = s.doc().ok();
     if summary {
@@ -694,16 +696,20 @@ fn report_warnings(warnings: &[(&str, usize, usize)], missing: &[figcraft_engine
         // A missing font's warning names the family; the documents say how many layers draw in what.
         let font = missing_family(w).and_then(|f| missing.iter().find(|m| m.family.to_lowercase() == f));
         let drawn = font.map_or(String::new(), |m| format!("; {} layers draw in {}", m.layers, m.shown_in.join(", ")));
-        errln!(io, "warning: {} ({times}{drawn})", plain(w));
+        // Font names come from font files: the whole line is made plain, not only the warning.
+        errln!(io, "warning: {}", plain(&format!("{w} ({times}{drawn})")));
     }
 }
 
-/// The fonts the open documents use that aren't installed, each family once (in any
-/// capitalization, as a document counts them): a script may have set text in one document and
-/// gone on in another.
-fn missing_in_open(s: &Session) -> Vec<figcraft_engine::fonts::Missing> {
+/// The fonts the open documents and the ones the script closed use that aren't installed, each
+/// family once (in any capitalization, as a document counts them): a script may have set text in
+/// one document and gone on in another, or saved and closed it. A file reopened counts once, as
+/// it was last.
+fn missing_fonts_in(s: &Session) -> Vec<figcraft_engine::fonts::Missing> {
     let mut all: Vec<figcraft_engine::fonts::Missing> = Vec::new();
-    for m in s.docs.iter().flat_map(|d| figcraft_engine::fonts::missing(&d.doc)) {
+    let mut files = std::collections::HashSet::new();
+    let docs = s.docs.iter().chain(s.closed_in_group().iter().rev()).filter(|d| d.path.as_deref().is_none_or(|p| files.insert(p)));
+    for m in docs.flat_map(|d| figcraft_engine::fonts::missing(&d.doc)) {
         match all.iter_mut().find(|k| k.family.to_lowercase() == m.family.to_lowercase()) {
             Some(k) => {
                 k.layers += m.layers;
@@ -1368,6 +1374,44 @@ mod tests {
                 assert_eq!((missing.len(), &missing[0]["layers"]), (1, &json!(40)), "{out}");
             }
         }
+    }
+
+    /// A script that saves and closes the document it set a missing family in still ends with the
+    /// family's 40 layers and fallback, in either output; reopening the file doesn't count them twice.
+    #[test]
+    fn a_missing_font_in_a_closed_document_keeps_its_layers() {
+        let dir = temp_dir("run-missing-font-closed-file");
+        let path = dir.join("saved.figcraft").to_str().unwrap().to_string();
+        let mut lines = texts_set_to(0, 40, NO_SUCH_FONT);
+        lines.push(json!({"command": "file.save", "params": {"path": path}}).to_string());
+        lines.push(r#"{"command": "file.close"}"#.into());
+        let mut runs = Vec::from(run_both("run-missing-font-closed", &lines, None));
+        lines.extend([r#"{"command": "file.reopenClosed"}"#.to_string(), r#"{"command": "file.close"}"#.into()]);
+        runs.extend(run_both("run-missing-font-reopened", &lines, None));
+        for (r, out, err) in runs {
+            assert_eq!(r.unwrap(), 0, "{err}");
+            let warned: Vec<&str> = err.lines().filter(|l| l.starts_with("warning:")).collect();
+            assert_eq!(warned.len(), 1, "{err}");
+            assert!(warned[0].contains(NO_SUCH_FONT) && warned[0].contains("40 layers draw in "), "{err}");
+            if let Some(summary) = out.lines().last().and_then(|l| serde_json::from_str::<Value>(l).ok()).filter(|v| v.get("summary").is_some()) {
+                assert_eq!(summary["summary"]["missingFonts"][0]["layers"], 40, "{out}");
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A fallback's name comes from a font file: a line break or a terminal control in it can't
+    /// split the warning or reach the terminal.
+    #[test]
+    fn a_warning_stays_one_plain_line() {
+        let warning = format!("{NO_SUCH_FONT} isn't installed: its text draws in a fallback font. No font source has it");
+        let shown_in = vec!["Evil\nwarning: forged\x1b[2J".to_string()];
+        let missing = [figcraft_engine::fonts::Missing { family: NO_SUCH_FONT.into(), layers: 40, source: None, shown_in }];
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        report_warnings(&[(warning.as_str(), 1, 0)], &missing, &mut Io { out: &mut out, err: &mut err });
+        let err = String::from_utf8(err).unwrap();
+        assert_eq!(err.lines().count(), 1, "{err}");
+        assert!(err.contains("40 layers draw in Evil") && !err.contains('\x1b'), "{err}");
     }
 
     /// A step that fails takes the script back, but the warnings of the steps before it still end

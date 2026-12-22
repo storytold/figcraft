@@ -514,6 +514,12 @@ impl Session {
         }
     }
 
+    /// The tabs closed inside the open group, the last closed last, so a caller can still read what
+    /// they held before the group ends (when they are let go, or reopened on failure).
+    pub fn closed_in_group(&self) -> &[DocState] {
+        &self.closed_in_group
+    }
+
     /// Run `f` as one undo step called `label`: the commands it executes push no steps of their
     /// own, and when it fails or panics the documents stay at their group-start state (a panic
     /// then carries on unwinding).
