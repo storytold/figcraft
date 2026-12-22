@@ -358,10 +358,11 @@ result that would leave out or change content, as for `export`: the result lines
 file is not written, and the command exits 1.
 
 `--summary` prints one line at the end instead of a line per step: the steps run, the layers on each
-page, the ids of the steps named with `as`, the fonts the document uses that aren't installed (with
-how many layers use each and what they draw in meanwhile), and each warning once with how many times
-it came and the first step that gave it. Steps whose result is more than an id and warnings (such as
-`node.find` or `design.audit`) still print their line before it:
+page, the ids of the steps named with `as`, the fonts the open documents use that aren't installed
+(with how many layers use each and what they draw in meanwhile), and each warning once with how many
+times it came and the first step that gave it. Steps whose result is more than an id and warnings
+(such as `node.find` or `design.audit`) still print their line before it; a `command.batch` step's
+line keeps only such children and the ones that failed, each with its `step`:
 
 ```text
 {"summary":{"missingFonts":[{"family":"Brand Sans","layers":40,"shownIn":["Inter"]}],"named":{"card":2},"pages":[{"layers":900,"name":"Page 1"}],"steps":900,"warnings":[{"count":40,"firstStep":3,"warning":"Brand Sans isn't installed: …"}]}}
@@ -369,7 +370,7 @@ it came and the first step that gave it. Steps whose result is more than an id a
 
 In either form, the steps' warnings (those of the steps inside a `command.batch` step too, counted
 on that step) are also written to stderr once the script is through, each once, even when saving
-`--out` then fails: `warning: <text> (3 times, first in step 3)`. A missing font's warning adds how
+`--out` then fails or a later step fails and rolls the script back: `warning: <text> (3 times, first in step 3)`. A missing font's warning adds how
 many layers use the font and what they draw in: `warning: Brand Sans isn't installed: … (step 3; 40
 layers draw in Inter)`.
 

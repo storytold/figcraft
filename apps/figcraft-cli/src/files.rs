@@ -1,5 +1,6 @@
 //! The file subcommands: info, export, convert, render and run.
 
+use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::path::Path;
 
@@ -632,17 +633,28 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
         // Plugin-supplied text: escape terminal controls and line breaks.
         errln!(io, "error: step {i} ({}) failed: {}", plain(cmd), plain(&e.to_string()));
         errln!(io, "the script's document changes were rolled back");
+        // The steps before it ran (and warned) before the rollback.
+        report_warnings(&grouped_warnings(&steps, scope.results()), &missing_in_open(&s), io);
         return Ok(1);
     }
     // A plugin panel the script's end closed (its widget is gone) reports as closed.
     let results = s.batch_results(scope);
-    for (i, (step, v)) in steps.iter().zip(&results).enumerate().filter(|(_, (_, v))| !summary || has_data(v)) {
-        outln!(io, "{}", json!({"step": i, "command": step.command, "ok": true, "result": v}));
+    for (i, (step, v)) in steps.iter().zip(&results).enumerate() {
+        let shown = if !summary {
+            Some(Cow::Borrowed(v))
+        } else if step.command == "command.batch" {
+            Some(batch_data(v)).filter(|kept| !kept.is_empty()).map(|kept| Cow::Owned(Value::Array(kept)))
+        } else {
+            has_data(v).then_some(Cow::Borrowed(v))
+        };
+        if let Some(v) = shown {
+            outln!(io, "{}", json!({"step": i, "command": step.command, "ok": true, "result": v}));
+        }
     }
     let warnings = grouped_warnings(&steps, &results);
-    // A script may close its last document: then there are no pages and no fonts to report.
+    let missing = missing_in_open(&s);
+    // A script may close its last document: then there are no pages to report.
     let doc = s.doc().ok();
-    let missing = doc.map(figcraft_engine::fonts::missing).unwrap_or_default();
     if summary {
         outln!(io, "{}", json!({"summary": run_summary(&steps, &results, doc, &missing, &warnings)}));
     }
@@ -662,15 +674,56 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
         })(),
         None => Ok(()),
     };
-    // Each warning once at the end, so one that a long output scrolled away (or `tail` cut) still shows.
-    for (w, count, first) in &warnings {
+    report_warnings(&warnings, &missing, io);
+    saved.map(|()| 0)
+}
+
+/// Each warning once at the end, so one that a long output scrolled away (or `tail` cut) still shows.
+fn report_warnings(warnings: &[(&str, usize, usize)], missing: &[figcraft_engine::fonts::Missing], io: &mut Io) {
+    for (w, count, first) in warnings {
         let times = if *count == 1 { format!("step {first}") } else { format!("{count} times, first in step {first}") };
-        // A missing font's warning names the family; the document says how many layers draw in what.
+        // A missing font's warning names the family; the documents say how many layers draw in what.
         let font = missing.iter().find(|m| w.strip_prefix(m.family.as_str()).is_some_and(|rest| rest.starts_with(" isn't installed:")));
         let drawn = font.map_or(String::new(), |m| format!("; {} layers draw in {}", m.layers, m.shown_in.join(", ")));
         errln!(io, "warning: {} ({times}{drawn})", plain(w));
     }
-    saved.map(|()| 0)
+}
+
+/// The fonts the open documents use that aren't installed, each family once: a script may have
+/// set text in one document and gone on in another.
+fn missing_in_open(s: &Session) -> Vec<figcraft_engine::fonts::Missing> {
+    let mut all: Vec<figcraft_engine::fonts::Missing> = Vec::new();
+    for m in s.docs.iter().flat_map(|d| figcraft_engine::fonts::missing(&d.doc)) {
+        match all.iter_mut().find(|k| k.family == m.family) {
+            Some(k) => {
+                k.layers += m.layers;
+                for f in m.shown_in {
+                    if !k.shown_in.contains(&f) {
+                        k.shown_in.push(f);
+                    }
+                }
+            }
+            None => all.push(m),
+        }
+    }
+    all
+}
+
+/// What `--summary` prints of a `command.batch` step's result: the children that return data and
+/// the failed ones (`onError: "continue"`), each with its step; layers made or changed are left out.
+fn batch_data(v: &Value) -> Vec<Value> {
+    let mut kept = Vec::new();
+    for (j, child) in v.as_array().into_iter().flatten().enumerate() {
+        // `onError: "continue"` wraps each child in an outcome: a failed one is kept whole.
+        if child.get("ok").is_some() && child.get("step").is_some() {
+            if child.get("result").is_none_or(has_data) {
+                kept.push(child.clone());
+            }
+        } else if has_data(child) {
+            kept.push(json!({"step": j, "result": child}));
+        }
+    }
+    kept
 }
 
 /// A step's result that is more than the layers it made or changed and its warnings (which the
@@ -720,7 +773,7 @@ fn batch_warnings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
 }
 
 /// `run --summary`'s line: steps run, layers per page, the ids of the steps named with `as`, the
-/// fonts the document lacks and each warning once. No document (the script closed it): no pages.
+/// fonts the open documents lack and each warning once. No document (the script closed it): no pages.
 fn run_summary(
     steps: &[BatchStep],
     results: &[Value],
@@ -1220,13 +1273,17 @@ mod tests {
     }
 
     /// One step that sets a missing family on 40 layers ends either output with one warning that
-    /// names the family, the 40 layers and the font they draw in.
+    /// names the family, the 40 layers and the font they draw in, also when the script then goes on
+    /// in another document.
     #[test]
     fn a_missing_font_ends_the_run_with_its_layers_and_fallback() {
-        let mut lines: Vec<String> = (0..40).map(|_| text_in("Inter")).collect();
+        // In the default font, whichever this build has, so only the missing family warns.
+        let mut lines: Vec<String> = (0..40).map(|_| r#"{"command": "text.create", "params": {"text": "Hi", "x": 0, "y": 0}}"#.to_string()).collect();
         let ids: Vec<String> = (0..40).map(|i| format!(r#"{{"$step": {i}}}"#)).collect();
         lines.push(format!(r#"{{"command": "node.set", "params": {{"ids": [{}], "props": {{"fontFamily": "{NO_SUCH_FONT}"}}}}}}"#, ids.join(", ")));
-        let runs = run_both("run-missing-font", &lines, None);
+        let mut runs = Vec::from(run_both("run-missing-font", &lines, None));
+        lines.push(r#"{"command": "file.new"}"#.into());
+        runs.extend(run_both("run-missing-font-new", &lines, None));
         // What this machine draws the family in.
         let mut s = Session::new();
         s.execute("text.create", &json!({"text": "Hi", "props": {"fontFamily": NO_SUCH_FONT}})).unwrap();
@@ -1242,6 +1299,50 @@ mod tests {
                 assert_eq!(summary["summary"]["missingFonts"][0]["layers"], 40, "{out}");
             }
         }
+    }
+
+    /// A step that fails takes the script back, but the warnings of the steps before it still end
+    /// stderr, grouped.
+    #[test]
+    fn a_failed_script_still_reports_earlier_warnings() {
+        let lines = [text_in(NO_SUCH_FONT), text_in(NO_SUCH_FONT), r#"{"command": "no.such.command"}"#.to_string()];
+        for (r, out, err) in run_both("run-fail-warnings", &lines, None) {
+            assert_eq!(r.unwrap(), 1);
+            assert!(out.contains(r#""rolledBack":true"#), "{out}");
+            assert!(err.contains("rolled back"), "{err}");
+            let warned: Vec<&str> = err.lines().filter(|l| l.starts_with("warning:")).collect();
+            assert_eq!(warned.len(), 1, "{err}");
+            assert!(warned[0].contains(NO_SUCH_FONT) && warned[0].contains("2 times, first in step 0"), "{err}");
+        }
+    }
+
+    /// `--summary` leaves out the layers a batch made, in either error mode, but keeps what a
+    /// child found and a child that failed.
+    #[test]
+    fn a_summary_keeps_only_a_batchs_data_and_failures() {
+        let rect = r#"{"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 10, "height": 10}}"#;
+        let batch = |mode: &str, extra: &str| {
+            let mut children = vec![rect; 900];
+            children.push(extra);
+            format!(r#"{{"command": "command.batch", "params": {{"onError": "{mode}", "commands": [{}]}}}}"#, children.join(", "))
+        };
+        let find = r#"{"command": "node.find", "params": {"type": "rectangle", "limit": 1}}"#;
+        let lines = [batch("abort", rect), batch("continue", rect)];
+        let [(_, every, _), (r, short, _)] = run_both("run-batch-summary", &lines, None);
+        assert_eq!(r.unwrap(), 0);
+        assert!(every.len() > short.len());
+        assert!(short.len() < 2000, "{} characters", short.len());
+        assert_eq!(short.lines().count(), 1, "only the summary: {short}");
+
+        let lines = [batch("abort", find), batch("continue", r#"{"command": "no.such.command"}"#)];
+        let [_, (r, short, _)] = run_both("run-batch-summary-data", &lines, None);
+        assert_eq!(r.unwrap(), 0);
+        let lines: Vec<Value> = short.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines.len(), 3, "{short}");
+        assert_eq!(lines[0]["result"], json!([{"step": 900, "result": lines[0]["result"][0]["result"]}]), "{short}");
+        assert!(lines[0]["result"][0]["result"]["ids"].is_array(), "the find's result: {short}");
+        assert_eq!((&lines[1]["result"][0]["step"], &lines[1]["result"][0]["ok"]), (&json!(900), &json!(false)), "the failed child: {short}");
+        assert_eq!(lines[1]["result"].as_array().unwrap().len(), 1, "{short}");
     }
 
     /// Warnings inside a `command.batch`, either error mode, count once each, on the script step
