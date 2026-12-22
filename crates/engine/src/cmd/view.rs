@@ -77,6 +77,7 @@ const PREF_TOGGLES: &[(&str, PrefRead)] = &[
     ("pref.shapeColorFromSelection", |p| p.shape_color_from_selection),
     ("pref.showNewMasks", |p| p.show_new_masks),
     ("pref.highlightHover", |p| p.highlight_on_hover),
+    ("pref.importAssetsAsGroups", |p| p.import_assets_as_groups),
     ("pref.renameDuplicates", |p| p.rename_duplicates),
     ("pref.showDimensions", |p| p.show_dimensions),
     ("pref.numberKeysOpacity", |p| p.number_keys_opacity),
@@ -630,6 +631,9 @@ pub fn specs() -> Vec<CommandSpec> {
             kept_bool_pref(s, p, "pref.showNewMasks", |x| &mut x.show_new_masks)
         }),
         spec!("pref.highlightHover", "Highlight layers on hover", "{on?}", false, |s, p| pref(s, p, |x| &mut x.highlight_on_hover)),
+        spec!("pref.importAssetsAsGroups", "Import SVG assets as groups", "{on?}", false, |s, p| {
+            kept_bool_pref(s, p, "pref.importAssetsAsGroups", |x| &mut x.import_assets_as_groups)
+        }),
         spec!("pref.renameDuplicates", "Rename duplicated layers", "{on?}", false, |s, p| pref(s, p, |x| &mut x.rename_duplicates)),
         spec!("pref.showDimensions", "Show dimensions on objects", "{on?}", false, |s, p| pref(s, p, |x| &mut x.show_dimensions)),
         spec!("pref.numberKeysOpacity", "Use number keys for opacity", "{on?}", false, |s, p| pref(s, p, |x| &mut x.number_keys_opacity)),

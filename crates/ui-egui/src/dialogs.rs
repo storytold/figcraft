@@ -339,6 +339,7 @@ fn preferences(app: &mut FigApp, ui: &mut egui::Ui, t: &Tokens) {
         &[
             (tr("Keep tool selected after use"), prefs.keep_tool, "pref.keepTool"),
             (tr("New shapes use the selected layer's color"), prefs.shape_color_from_selection, "pref.shapeColorFromSelection"),
+            (tr("Import SVG assets as groups"), prefs.import_assets_as_groups, "pref.importAssetsAsGroups"),
             (tr("Show new masks by default"), prefs.show_new_masks, "pref.showNewMasks"),
             (tr("Rename duplicated layers"), prefs.rename_duplicates, "pref.renameDuplicates"),
             (tr("Use number keys for opacity"), prefs.number_keys_opacity, "pref.numberKeysOpacity"),

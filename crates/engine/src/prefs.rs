@@ -78,6 +78,9 @@ pub struct Prefs {
     /// the selected layer instead of the default grey (`pref.shapeColorFromSelection`, off by
     /// default).
     pub shape_color_from_selection: bool,
+    /// Placed and pasted SVG artwork comes in as a group fitted to its layers instead of a frame
+    /// (`pref.importAssetsAsGroups`, off by default).
+    pub import_assets_as_groups: bool,
     pub show_new_masks: bool,
     pub rename_duplicates: bool,
     pub highlight_on_hover: bool,
@@ -328,6 +331,7 @@ impl Default for Prefs {
             nudge_big: 10.0,
             keep_tool: false,
             shape_color_from_selection: false,
+            import_assets_as_groups: false,
             show_new_masks: false,
             rename_duplicates: false,
             highlight_on_hover: true,
