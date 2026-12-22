@@ -968,6 +968,20 @@ fn a_shared_branch_history_reaches_everyone_and_survives_a_server_restart() {
 /// that hasn't heard that someone named one of them must not remove it in bulk or to make room.
 #[test]
 fn an_autosave_someone_named_survives_a_stale_cleanup_of_a_shared_branch() {
+    check_stale_cleanup(false, false);
+}
+
+#[test]
+fn an_autosave_someone_named_survives_offline_cleanup_of_a_shared_branch() {
+    check_stale_cleanup(true, false);
+}
+
+#[test]
+fn an_autosave_someone_named_survives_cleanup_of_a_reopened_archived_branch() {
+    check_stale_cleanup(false, true);
+}
+
+fn check_stale_cleanup(offline: bool, archived: bool) {
     let mut room = Room::new(base(), 2, 73);
     room.settle();
     let (_, r) = frame_and_rect(room.server.document());
@@ -975,7 +989,15 @@ fn an_autosave_someone_named_survives_a_stale_cleanup_of_a_shared_branch() {
     ok(room.s(0), "node.set", json!({"id": r, "props": {"name": "Checkpointed"}}));
     let auto = ok(room.s(0), "version.autosave", json!({}))["version"]["id"].clone();
     room.settle();
+    if archived {
+        ok(room.s(0), "branch.archive", json!({"id": id}));
+        room.settle();
+        ok(room.s(0), "branch.open", json!({"id": id}));
+    }
     ok(room.s(1), "branch.open", json!({"id": id}));
+    if offline {
+        room.disconnect(0);
+    }
     // Bo names the autosave and the server has it before Ada hears of it.
     ok(room.s(1), "version.rename", json!({"id": auto, "name": "Promoted"}));
     room.send_up(1);
@@ -992,6 +1014,9 @@ fn an_autosave_someone_named_survives_a_stale_cleanup_of_a_shared_branch() {
         ada.versions_mut().push(v);
     }
     assert!(disabled(room.s(0).execute("file.saveVersion", &json!({"name": "One more"}))), "a full shared history refuses");
+    if offline {
+        room.reconnect(0);
+    }
     room.settle();
     room.restart();
     room.settle();

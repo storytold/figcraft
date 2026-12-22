@@ -140,7 +140,7 @@ pub(crate) fn unique_id(taken: impl Fn(&str) -> bool) -> String {
 /// is deleted for everyone by id, even when someone named that autosave in a change not yet received
 /// here, so autosaves are not removed in bulk or to make room in that history.
 fn shared_branch_tab(s: &Session) -> Result<bool> {
-    Ok(s.ds()?.branch_of.as_ref().is_some_and(|(main, id)| s.live_branch_shared(*main, id)))
+    Ok(s.ds()?.branch_of.as_ref().is_some_and(|(main, id)| s.live_branch_history_shared(*main, id)))
 }
 
 /// `file.saveVersion`; on a branch tab the version goes into the branch's own history. A full

@@ -2712,7 +2712,8 @@ and a file keeps the newest 20 autosaves (user versions are never dropped for th
 branch keeps the current main design in history, reusing its checkpoint when available, and adds
 `Merged “<branch>”`. If both designs cannot fit, the merge is refused and any active version preview
 stays open. `file.versionHistory` returns the same list and opens the panel in the app.
-Versions stay with the person who saved them: in a live session they aren't shared.
+The main file's version history and private branch histories stay local. On servers that
+synchronize branch histories, everyone in the session can see a shared branch's versions.
 
 ### Branches
 
@@ -2760,10 +2761,11 @@ or archived. On a branch shared in a live session, deleting a version deletes it
 including a version someone else named after your copy of the history was last updated. To avoid
 deleting such a version, that history refuses `version.delete {auto: true}`, so delete autosaves
 by `id` or `index`. When the history is full, `file.saveVersion` is refused rather than dropping
-an autosave.
+an autosave. Both restrictions also apply while reconnecting and when a merged or archived
+shared branch is reopened.
 
-In a live session branches work the same way and stay with the person who made them (others
-don't see them). A branch made in the session makes its ids in your own client space, far above
+In a live session, other participants can open shared branches. Private branches stay with the
+person who made them. A branch made in the session makes its ids in your own client space, far above
 the ids the main file makes, so the session server takes them. Everyone's edits on main while the
 branch is open are main's changes in the review (against the branch's own base), and conflicts
 with them are resolved as offline. `branch.merge` is one edit of the session document: everyone
