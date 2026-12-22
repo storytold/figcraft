@@ -399,6 +399,45 @@ fn deferred_restore_opens_only_edited_work_until_the_session_is_requested() {
 }
 
 #[test]
+fn quitting_after_a_fresh_start_keeps_the_deferred_tabs_in_order() {
+    let dir = root("deferred-quit");
+    let recovery = dir.join("Recovery");
+    let (mut app, shared) = unsaved_run(&dir, &recovery, true);
+    app.session.execute("file.new", &json!({"name": "Saved"})).unwrap();
+    app.session.execute("file.saveAs", &json!({"path": dir.join("Saved.figcraft")})).unwrap();
+    app.session.execute("file.new", &json!({"name": "Untouched"})).unwrap();
+    assert!(app.quit_keeps_unsaved());
+    app.ui.quit = true;
+    crate::services::shutdown(&mut app, Some(&dir), crate::recovery::lock(&shared).take());
+    wait_for_ended_runs(&recovery);
+
+    let mut fresh = next(&dir);
+    let recovered = crate::recovery::recover_all(&recovery, &mut fresh);
+    assert_eq!(recovered.copies, 1);
+    assert_eq!(start_session(Some(&dir), &mut fresh, true), Start::Fresh);
+    assert_eq!(names(&fresh), ["Scratch"]);
+    let mut run = Recovery::start(&recovery).unwrap();
+    run.adopt(recovered.waiting);
+    let shared = Arc::new(Mutex::new(Some(run)));
+    let mut app = FigApp::new(fresh, Box::new(Desktop::load_from(Some(dir.clone()), shared.clone())));
+    let ctx = egui::Context::default();
+    ctx.run_ui(egui::RawInput::default(), |ui| app.ui(ui)).textures_delta.clear();
+    assert!(app.quit_keeps_unsaved());
+    app.ui.quit = true;
+    crate::services::shutdown(&mut app, Some(&dir), crate::recovery::lock(&shared).take());
+    wait_for_ended_runs(&recovery);
+
+    let mut after = next(&dir);
+    assert_eq!(recover(&recovery, &mut after), 1);
+    assert_eq!(start_session(Some(&dir), &mut after, true), Start::Fresh);
+    let restored = after.execute("session.restore", &json!({})).unwrap();
+    assert_eq!(restored["missing"], json!([]));
+    assert_eq!(names(&after), ["Scratch", "Saved", "Untouched"]);
+    assert_eq!(after.active, 2);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn an_unwritable_clean_copy_refuses_quit_and_is_omitted_from_the_snapshot() {
     let dir = root("clean-blocked");
     let recovery = dir.join("Recovery");

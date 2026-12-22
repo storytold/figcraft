@@ -552,7 +552,29 @@ pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::re
     if let Some((r, kept)) = &copies
         && let Some(run) = r.run_name()
     {
-        app.session.prefs.session = figcraft_ui_egui::restore::snapshot(app, Some((run, kept)));
+        let s = &app.session;
+        let deferred = s.restore.last.as_ref().filter(|last| {
+            s.docs.iter().all(|d| {
+                d.recovered_from.as_ref().is_some_and(|key| {
+                    last.windows.iter().flat_map(|w| &w.tabs).any(|tab| match &d.path {
+                        Some(path) => tab.path.as_ref() == Some(path),
+                        None => kept.contains(&d.uid) && tab.recovery.as_ref() == Some(key),
+                    })
+                })
+            })
+        });
+        app.session.prefs.session = if let Some(mut last) = deferred.cloned() {
+            // Only the offer's recovered documents are open. Keep its layout and point every
+            // tab of each copied document (including its branches) at this run's copy.
+            for key in last.windows.iter_mut().flat_map(|w| &mut w.tabs).filter_map(|tab| tab.recovery.as_mut()) {
+                if let Some(d) = s.docs.iter().find(|d| d.recovered_from.as_ref() == Some(key) && kept.contains(&d.uid)) {
+                    *key = figcraft_engine::restore::recovery_key(run, d.uid);
+                }
+            }
+            last
+        } else {
+            figcraft_ui_egui::restore::snapshot(app, Some((run, kept)))
+        };
     }
     if let Some(dir) = dir {
         // Quitting: nobody is left to tell, the log has it.
