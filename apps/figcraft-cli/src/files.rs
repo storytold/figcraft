@@ -631,13 +631,12 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
             Ok(())
         });
         // Before the group ends, while the tabs the script closed can still be read; also when a
-        // step failed, as the warnings reported then are those of the steps before it; a failed batch
-        // has rolled its own back already, so as it left them before that.
-        missing = if ran.is_err() && steps.get(failed_at).is_some_and(|step| step.command == "command.batch") {
-            missing_fonts_in(s.aborted_docs.iter().map(|(path, doc)| (path.as_deref(), &**doc)))
-        } else {
-            missing_fonts_in(s.docs.iter().chain(s.closed_in_group().iter().rev()).map(|d| (d.path.as_deref(), &*d.doc)))
-        };
+        // step failed, as the warnings reported then are those of the steps before it. A batch that
+        // ran and failed has rolled its own back already, so as it left them before that (one
+        // refused before it ran left none).
+        let batch_failed = ran.is_err() && steps.get(failed_at).is_some_and(|step| step.command == "command.batch");
+        let docs = if batch_failed && !s.aborted_docs.is_empty() { std::mem::take(&mut s.aborted_docs) } else { s.reported_docs() };
+        missing = missing_fonts_in(docs.iter().map(|(path, doc)| (path.as_deref(), &**doc)));
         ran
     });
     if let Err(e) = outcome {
@@ -1392,9 +1391,10 @@ mod tests {
     }
 
     /// A script that saves and closes the document it set a missing family in still ends with the
-    /// family's 40 layers and fallback, in either output, also when a later step fails, or a batch
-    /// (or a batch in a batch) that did all that fails; reopening
-    /// the file, by its path or another spelling of it, doesn't count them twice.
+    /// family's 40 layers and fallback, in either output, also when a later step (or a batch refused
+    /// before it runs) fails, or a batch (or a batch in a batch) that did all that fails, even when
+    /// another batch catches that and goes on; reopening the file, by its path or another spelling
+    /// of it, doesn't count them twice.
     #[test]
     fn a_missing_font_in_a_closed_document_keeps_its_layers() {
         let dir = temp_dir("run-missing-font-closed-file");
@@ -1409,15 +1409,30 @@ mod tests {
         // The batch has rolled itself back before the script does.
         let batch = |steps: &[String]| format!(r#"{{"command": "command.batch", "params": {{"commands": [{}]}}}}"#, steps.join(", "));
         let in_batch = batch(&then(std::slice::from_ref(&fail)));
-        let in_nested = batch(&[r#"{"command": "select.none"}"#.to_string(), in_batch.clone()]);
+        let select = r#"{"command": "select.none"}"#.to_string();
+        let in_nested = batch(&[select.clone(), in_batch.clone()]);
+        // A batch that catches the failure goes on, but the file keeps what the failed one wrote.
+        let caught = format!(r#"{{"command": "command.batch", "params": {{"onError": "continue", "commands": [{in_batch}]}}}}"#);
+        let reopen = json!({"command": "file.open", "params": {"path": other_spelling}}).to_string();
         let mut runs: Vec<_> = run_both("run-missing-font-closed", &lines, None).into_iter().map(|r| (r, 0)).collect();
-        for (name, line) in [("run-missing-font-closed-batch", in_batch), ("run-missing-font-closed-nested", in_nested)] {
-            runs.extend(run_both(name, &[line], None).into_iter().map(|r| (r, 1)));
+        for (name, script, code) in [
+            ("run-missing-font-closed-batch", vec![in_batch], 1),
+            ("run-missing-font-closed-nested", vec![in_nested], 1),
+            ("run-missing-font-closed-caught", vec![caught.clone(), select.clone()], 0),
+            ("run-missing-font-caught-reopened", vec![caught, reopen.clone()], 0),
+        ] {
+            runs.extend(run_both(name, &script, None).into_iter().map(|r| (r, code)));
         }
         for (name, more, code) in [
             ("run-missing-font-reopened", vec![r#"{"command": "file.reopenClosed"}"#.to_string(), close.clone()], 0),
-            ("run-missing-font-respelled", vec![json!({"command": "file.open", "params": {"path": other_spelling}}).to_string()], 0),
+            ("run-missing-font-respelled", vec![reopen], 0),
             ("run-missing-font-closed-failed", vec![fail.clone()], 1),
+            // Refused before it runs, so it has rolled nothing back of its own.
+            (
+                "run-missing-font-closed-refused",
+                vec![format!(r#"{{"command": "command.batch", "params": {{"onError": "bogus", "commands": [{select}]}}}}"#)],
+                1,
+            ),
         ] {
             runs.extend(run_both(name, &then(&more), None).into_iter().map(|r| (r, code)));
         }

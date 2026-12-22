@@ -238,6 +238,13 @@ pub struct Session {
     /// closed first; a failed nested batch's, which are further along. A caller can still read what
     /// a step saved to a file. Cleared as each batch step starts.
     pub aborted_docs: Vec<(Option<String>, Arc<Document>)>,
+    /// The files the last `command.batch` that aborted (and the batches it ran) wrote, with what
+    /// they wrote: its rollback doesn't take them back. Cleared as each batch step starts.
+    pub(crate) aborted_saves: Vec<(String, Arc<Document>)>,
+    /// The files written by batches that failed inside an `onError: "continue"` batch, with what
+    /// they wrote, in the order they were caught ([`Session::reported_docs`]); cleared with
+    /// [`Session::caught_warnings`].
+    pub(crate) caught_saves: Vec<(String, Arc<Document>)>,
     /// The warnings of the steps a batch ran before it failed inside an `onError: "continue"` batch,
     /// which that batch's outcome for it leaves out: one entry per failed batch, in the order they
     /// failed ([`warnings_in`] reads them along with the results). A caller that groups its own
@@ -691,6 +698,8 @@ mod moved_by_tests;
 mod multi_select_depth_tests;
 #[cfg(test)]
 mod nested_override_tests;
+#[cfg(test)]
+mod nested_prop_errors_tests;
 #[cfg(test)]
 mod node_create_tree_tests;
 #[cfg(test)]

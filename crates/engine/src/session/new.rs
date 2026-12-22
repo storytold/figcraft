@@ -52,6 +52,8 @@ impl Session {
             agent_follow: None,
             aborted_warnings: Vec::new(),
             aborted_docs: Vec::new(),
+            aborted_saves: Vec::new(),
+            caught_saves: Vec::new(),
             caught_warnings: Vec::new(),
         }
     }

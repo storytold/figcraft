@@ -360,7 +360,8 @@ file is not written, and the command exits 1.
 `--summary` prints one line at the end instead of a line per step: the steps run, the layers on each
 page, the ids of the steps named with `as` (`named`; a `command.batch` step's named children are in
 `namedInBatches` under the batch's path: `"3"` for the batch at step 3, `"3/0"` for the batch that is
-its child 0), the fonts the open documents (and the ones the script closed) use that aren't installed
+its child 0), the fonts the open documents (and the ones the script closed or saved in a batch that
+failed) use that aren't installed
 (with how many layers use each and what they draw in meanwhile), and each warning once with how many
 times it came and the first step that gave it. Steps whose result is more than an id and warnings
 (such as `node.find` or `design.audit`; the layers `node.create` made under one count only as ids)

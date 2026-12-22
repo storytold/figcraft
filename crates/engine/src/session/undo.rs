@@ -400,13 +400,25 @@ impl Session {
         let mut scope = BatchScope::new(steps)?;
         self.clear_caught_warnings();
         let caught_before = self.caught_warnings.len();
+        // What the files held at the start, to tell the saves it makes from earlier ones.
+        let saved_before: Vec<_> = self.docs.iter().chain(&self.closed_in_group).map(|d| d.saved_doc.clone()).collect();
         let outcome = self.grouped(label, |s| {
             for step in steps {
                 let ran = s.batch_step(&mut scope, &step.command, &step.params);
-                // A failed nested batch's are further along; otherwise as the step left them.
-                if ran.is_err() && s.aborted_docs.is_empty() {
-                    let docs = s.docs.iter().chain(s.closed_in_group.iter().rev());
-                    s.aborted_docs = docs.map(|d| (d.path.clone(), d.doc.clone())).collect();
+                if ran.is_err() {
+                    // A failed nested batch's are further along; otherwise as the step left them.
+                    if s.aborted_docs.is_empty() {
+                        s.aborted_docs = s.reported_docs();
+                    }
+                    // The rollback takes back its tabs (and drops those it opened), not the files it wrote;
+                    // a failed nested batch's saves are in already.
+                    let earlier: Vec<_> = saved_before.iter().chain(s.aborted_saves.iter().map(|(_, doc)| doc)).cloned().collect();
+                    let tabs = s.docs.iter().chain(&s.closed_in_group);
+                    let saves: Vec<_> = tabs
+                        .filter(|d| !earlier.iter().any(|b| Arc::ptr_eq(b, &d.saved_doc)))
+                        .filter_map(|d| Some((d.path.clone()?, d.saved_doc.clone())))
+                        .collect();
+                    s.aborted_saves.extend(saves);
                 }
                 ran?;
             }
@@ -454,6 +466,8 @@ impl Session {
                         if step.command == "command.batch" {
                             let found = std::mem::take(&mut s.aborted_warnings);
                             s.caught_warnings.push(found);
+                            let saves = std::mem::take(&mut s.aborted_saves);
+                            s.caught_saves.extend(saves);
                         }
                         json!({"step": i, "command": step.command, "ok": false, "error": e.to_string()})
                     }
@@ -497,6 +511,7 @@ impl Session {
     fn clear_caught_warnings(&mut self) {
         if self.group_depth == 0 {
             self.caught_warnings.clear();
+            self.caught_saves.clear();
         }
     }
 
@@ -504,6 +519,7 @@ impl Session {
         // Only this step's batch may fill it, also when its params are refused before it runs.
         self.aborted_warnings.clear();
         self.aborted_docs.clear();
+        self.aborted_saves.clear();
         let p = if cmd == "command.batch" { params.clone() } else { scope.resolve(params)? };
         // Say which step failed; a nested batch names its own steps.
         self.execute(cmd, &p).map_err(|e| if cmd == "command.batch" { e } else { e.at_step(scope.next_step()) })
@@ -521,10 +537,22 @@ impl Session {
         }
     }
 
-    /// The tabs closed inside the open group, the last closed last, so a caller can still read what
-    /// they held before the group ends (when they are let go, or reopened on failure).
-    pub fn closed_in_group(&self) -> &[DocState] {
-        &self.closed_in_group
+    /// The documents a caller reports on, each with its file: the open tabs, then those closed in
+    /// the open group (the last closed first), then the files a caught batch wrote that no tab
+    /// holds now (the last written first). A tab whose file still holds what a caught batch wrote
+    /// there is that file's content: the rollback took the tab back, not the file.
+    pub fn reported_docs(&self) -> Vec<(Option<String>, Arc<Document>)> {
+        let mut caught: Vec<_> = self.caught_saves.iter().map(Some).collect();
+        let tabs = self.docs.iter().chain(self.closed_in_group.iter().rev());
+        let mut docs: Vec<_> = tabs
+            .map(|d| {
+                let save = caught.iter_mut().find(|c| c.is_some_and(|(_, saved)| Arc::ptr_eq(saved, &d.saved_doc)));
+                let doc = save.and_then(Option::take).map_or(&d.doc, |(_, saved)| saved);
+                (d.path.clone(), doc.clone())
+            })
+            .collect();
+        docs.extend(caught.into_iter().rev().flatten().map(|(path, saved)| (Some(path.clone()), saved.clone())));
+        docs
     }
 
     /// Run `f` as one undo step called `label`: the commands it executes push no steps of their
