@@ -67,6 +67,8 @@ impl FigApp {
             automation_roots: None,
             #[cfg(not(target_arch = "wasm32"))]
             agents: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            in_app_folders: Default::default(),
             control_input_doc: None,
             control_synthetic: false,
             input_acks: Vec::new(),
@@ -165,7 +167,11 @@ impl FigApp {
         // New files take the theme's page colour (existing pages keep theirs).
         self.session.set_ui_dark(dark);
         let tokens = if dark { theme::Tokens::dark() } else { theme::Tokens::light() };
-        theme::apply_with(ctx, tokens.with_accent(theme::accent_color(&self.session.prefs.accent)), self.reduce_motion());
+        let mut tokens = tokens.with_accent(theme::accent_color(&self.session.prefs.accent));
+        if !self.session.prefs.tool_foreground.is_empty() {
+            tokens.tool_foreground = theme::accent_color(&self.session.prefs.tool_foreground);
+        }
+        theme::apply_with(ctx, tokens, self.reduce_motion());
         if self.worker.is_none() {
             self.worker = Some(render_worker::Worker::new(ctx.clone()));
         }
@@ -365,6 +371,8 @@ impl FigApp {
         self.sync_dev_mode();
         self.end_pen_outside_design();
         tabs::relink_presents(self);
+        // A library style followed from another window opens in this window's editor.
+        style_picker::leave_for_requested(self, &ctx);
         // A window that only presents has no tabs to go to (crate::view_only).
         let view_only = self.ui.view_only.is_some();
         // An embed of a file's canvas: the editor below draws it, its interface hidden.

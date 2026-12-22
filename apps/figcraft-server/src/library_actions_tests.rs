@@ -126,25 +126,51 @@ fn swapping_and_creating_in_an_empty_slot_count_as_insertions() {
     });
 }
 
+fn drag(b: &mut Session, id: NodeId, x: f64, y: f64, alt: bool) {
+    let from = b.doc().unwrap().world_bounds(id).unwrap().center();
+    b.set_selection(vec![id]);
+    for (kind, x, y) in [
+        (PointerKind::Down, from.x, from.y),
+        (PointerKind::Move, (from.x + x) / 2.0, (from.y + y) / 2.0),
+        (PointerKind::Move, x, y),
+        (PointerKind::Up, x, y),
+    ] {
+        let mut ev = PointerEvent::at(kind, x, y, 1.0);
+        ev.alt = alt;
+        b.pointer(&ev).unwrap();
+    }
+}
+
+#[test]
+fn layers_reparent_into_a_slot_counts_once() {
+    check_slot_insertions(|b, holder, _, _, button| {
+        let slot = b.doc().unwrap().node(holder).unwrap().children[0];
+        ex(b, "layers.reparent", json!({"ids": [button], "parent": slot}));
+        let sibling = id(&ex(b, "shape.rectangle", json!({"parent": slot, "width": 20, "height": 20})));
+        ex(b, "layers.reparent", json!({"ids": [button], "parent": slot, "index": 1}));
+        assert_eq!(b.doc().unwrap().node(slot).unwrap().children, [sibling, button]);
+    });
+}
+
+#[test]
+fn dragging_a_frame_into_a_slot_counts_its_component() {
+    check_slot_insertions(|b, holder, _, _, button| {
+        let frame = id(&ex(b, "frame.create", json!({"x": 0, "y": 300, "width": 80, "height": 40})));
+        ex(b, "layers.reparent", json!({"ids": [button], "parent": frame}));
+        let slot = b.doc().unwrap().node(holder).unwrap().children[0];
+        let at = b.doc().unwrap().world_bounds(slot).unwrap().center();
+        b.set_tool(ToolId::Move);
+        drag(b, frame, at.x, at.y, false);
+        assert_eq!(b.doc().unwrap().node(slot).unwrap().children, [frame]);
+        assert_eq!(b.doc().unwrap().node(frame).unwrap().children, [button]);
+    });
+}
+
 #[test]
 fn swapping_and_dragging_into_an_empty_slot_count_as_insertions() {
     for duplicate in [false, true] {
         check_slot_insertions(|b, holder, _, _, button| {
             let slot = b.doc().unwrap().node(holder).unwrap().children[0];
-            let drag = |b: &mut Session, id, x, y, alt| {
-                let from = b.doc().unwrap().world_bounds(id).unwrap().center();
-                b.set_selection(vec![id]);
-                for (kind, x, y) in [
-                    (PointerKind::Down, from.x, from.y),
-                    (PointerKind::Move, (from.x + x) / 2.0, (from.y + y) / 2.0),
-                    (PointerKind::Move, x, y),
-                    (PointerKind::Up, x, y),
-                ] {
-                    let mut ev = PointerEvent::at(kind, x, y, 1.0);
-                    ev.alt = alt;
-                    b.pointer(&ev).unwrap();
-                }
-            };
             b.set_tool(ToolId::Move);
             let at = b.doc().unwrap().world_bounds(slot).unwrap().center();
             drag(b, button, at.x, at.y, duplicate);

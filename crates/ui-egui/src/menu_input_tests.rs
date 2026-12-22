@@ -17,8 +17,9 @@ fn preference_actions_open_preferences_without_changing_values() {
     ui.app.session.prefs.language = "en".into();
     ui.app.session.prefs.publish_server = "wss://example.test/".into();
     ui.app.session.prefs.accent = "#0D99FF".into();
+    ui.app.session.prefs.tool_foreground = "#123456".into();
     let before = ui.app.session.prefs.clone();
-    for id in ["pref.language", "pref.userName", "pref.publishServer", "pref.nudge", "pref.accentColor"] {
+    for id in ["pref.language", "pref.userName", "pref.publishServer", "pref.nudge", "pref.accentColor", "pref.toolForeground"] {
         ui.app.ui.preferences = false;
         menus::invoke(&mut ui.app, id);
         assert!(ui.app.ui.preferences, "{id} did not open Preferences");
@@ -28,6 +29,7 @@ fn preference_actions_open_preferences_without_changing_values() {
         assert_eq!(ui.app.session.prefs.nudge_small, before.nudge_small);
         assert_eq!(ui.app.session.prefs.nudge_big, before.nudge_big);
         assert_eq!(ui.app.session.prefs.accent, before.accent);
+        assert_eq!(ui.app.session.prefs.tool_foreground, before.tool_foreground);
     }
     // Programmatic callers still need the actual argument.
     assert!(ui.app.session.execute("pref.language", &json!({})).is_err());
@@ -216,4 +218,24 @@ fn rename_file_edits_the_file_name_in_place() {
     ui.frame(vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
     assert_eq!(ui.app.session.doc().unwrap().name, "Brand kit");
     assert!(ui.app.ui.last_error.is_none());
+}
+
+/// Asserts Dev Mode refuses the left panel's file name field the same way as File ▸ Rename: a
+/// click explains why instead of opening an editor, and the file keeps its name.
+#[test]
+fn dev_mode_refuses_the_file_name_field_like_the_menu() {
+    let mut ui = Ui::new(Session::new());
+    ui.app.ui.right_tab = crate::RightTab::Inspect;
+    ui.frame(vec![]);
+    // Inside the header's file name field: below the 40 pt tab bar, left panel after the 56 pt
+    // rail, header inset 14 pt, field y 14..34 within the header.
+    let at = pos2(110.0, 64.0);
+    ui.button(at, true);
+    ui.button(at, false);
+    ui.frame(vec![]);
+    assert!(ui.app.ui.toast.as_ref().is_some_and(|(m, _)| m.contains("Shift+D")), "the click refuses with the Dev Mode message");
+    assert!(!ui.ctx.memory(|m| m.has_focus(egui::Id::unique("filename").with("te"))), "no editor opens");
+    ui.frame(vec![Event::Text("Renamed in Dev Mode".into())]);
+    ui.frame(vec![Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+    assert_eq!(ui.app.session.doc().unwrap().name, "Untitled", "the file name is unchanged");
 }

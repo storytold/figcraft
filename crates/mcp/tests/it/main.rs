@@ -20,6 +20,8 @@ mod export_assets;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod export_hidden_roots;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod export_pdf_quality;
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod export_profile;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod export_webm;
