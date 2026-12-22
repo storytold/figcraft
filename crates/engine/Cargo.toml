@@ -8,6 +8,10 @@ description = "FigCraft engine: sessions, undo history, the command registry eve
 [lints]
 workspace = true
 
+[features]
+# `fonts::synthetic_font` for other crates' tests.
+test-support = []
+
 [dependencies]
 figcraft-geom = { workspace = true }
 figcraft-color = { workspace = true }

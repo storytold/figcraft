@@ -315,8 +315,9 @@ fn fallback_chars_within(doc: &Document, max_texts: usize, max_entries: usize) -
                 s
             });
             let kind = fallback_kind(cl, |s| own_scripts.contains(&s));
-            // Laid out in its own face, the cluster found no font with it.
-            let draws_in = (g.face.id != own.id).then(|| g.face.family.clone());
+            // Laid out in its own face, or with a glyph still missing (a mark the fallback that
+            // has its letter lacks), the cluster found no font with it.
+            let draws_in = (g.face.id != own.id && glyphs.iter().all(|g| g.gid != 0)).then(|| g.face.family.clone());
             let key = (style.font_family.trim().to_string(), style.font_style.trim().to_string(), draws_in, kind);
             if found.len() >= max_entries && !found.contains_key(&key) {
                 complete = false;
@@ -833,6 +834,101 @@ pub fn specs() -> Vec<CommandSpec> {
     #[cfg(not(target_arch = "wasm32"))]
     list.extend(download::specs());
     list
+}
+
+/// A synthetic TrueType font named `family`, style `style`: outline-less glyphs for `chars`
+/// and nothing else, for tests that need fonts with known characters on every machine.
+#[cfg(any(test, feature = "test-support"))]
+pub fn synthetic_font(family: &str, style: &str, chars: &[char]) -> Vec<u8> {
+    let mut chars = chars.to_vec();
+    chars.sort_unstable(); // cmap groups go in order
+    let be16 = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_be_bytes());
+    let be32 = |v: &mut Vec<u8>, x: u32| v.extend_from_slice(&x.to_be_bytes());
+    let glyphs = 1 + chars.len() as u16;
+    let mut head = Vec::new();
+    for x in [0x0001_0000u32, 0x0001_0000, 0, 0x5F0F_3CF5] {
+        be32(&mut head, x);
+    }
+    be16(&mut head, 0); // flags
+    be16(&mut head, 1000); // unitsPerEm
+    head.extend_from_slice(&[0; 16]); // created, modified
+    for x in [0u16, (-200i16) as u16, 500, 800, 0, 8, 2, 0, 0] {
+        be16(&mut head, x); // bbox, macStyle, lowestRecPPEM, direction hint, short loca, glyph format
+    }
+    let mut hhea = 0x0001_0000u32.to_be_bytes().to_vec();
+    for x in [800u16, (-200i16) as u16, 0, 500, 0, 0, 500, 1, 0, 0, 0, 0, 0, 0, 0, glyphs] {
+        be16(&mut hhea, x);
+    }
+    let mut maxp = 0x0001_0000u32.to_be_bytes().to_vec();
+    be16(&mut maxp, glyphs);
+    for x in [0u16, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0] {
+        be16(&mut maxp, x);
+    }
+    let mut hmtx = Vec::new();
+    for _ in 0..glyphs {
+        be16(&mut hmtx, 500);
+        be16(&mut hmtx, 0);
+    }
+    // cmap: one Windows full-repertoire subtable, format 12, a group per char → glyphs 1...
+    let mut cmap = Vec::new();
+    for x in [0u16, 1, 3, 10] {
+        be16(&mut cmap, x);
+    }
+    be32(&mut cmap, 12);
+    be16(&mut cmap, 12);
+    be16(&mut cmap, 0);
+    for x in [16 + 12 * chars.len() as u32, 0, chars.len() as u32] {
+        be32(&mut cmap, x);
+    }
+    for (i, c) in chars.iter().enumerate() {
+        for x in [*c as u32, *c as u32, 1 + i as u32] {
+            be32(&mut cmap, x);
+        }
+    }
+    let strings = [(1u16, family.to_string()), (2, style.to_string()), (6, format!("{family}-{style}").replace(' ', ""))];
+    let mut name = Vec::new();
+    for x in [0u16, strings.len() as u16, 6 + 12 * strings.len() as u16] {
+        be16(&mut name, x);
+    }
+    let mut storage = Vec::new();
+    for (id, s) in &strings {
+        let utf16: Vec<u8> = s.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        for x in [3u16, 1, 0x409, *id, utf16.len() as u16, storage.len() as u16] {
+            be16(&mut name, x);
+        }
+        storage.extend(utf16);
+    }
+    name.extend(storage);
+    let mut post = 0x0003_0000u32.to_be_bytes().to_vec();
+    post.extend_from_slice(&[0; 28]);
+    let tables: [(&[u8; 4], Vec<u8>); 9] = [
+        (b"cmap", cmap),
+        (b"glyf", vec![0; 4]),
+        (b"head", head),
+        (b"hhea", hhea),
+        (b"hmtx", hmtx),
+        (b"loca", vec![0; 2 * (usize::from(glyphs) + 1)]),
+        (b"maxp", maxp),
+        (b"name", name),
+        (b"post", post),
+    ];
+    let mut font = 0x0001_0000u32.to_be_bytes().to_vec();
+    for x in [tables.len() as u16, 128, 3, 16] {
+        be16(&mut font, x);
+    }
+    let mut offset = 12 + 16 * tables.len();
+    for (tag, data) in &tables {
+        font.extend_from_slice(*tag);
+        be32(&mut font, 0);
+        be32(&mut font, offset as u32);
+        be32(&mut font, data.len() as u32);
+        offset += data.len().next_multiple_of(4);
+    }
+    for (_, data) in &tables {
+        font.extend_from_slice(data);
+        font.resize(font.len().next_multiple_of(4), 0);
+    }
+    font
 }
 
 #[cfg(not(target_arch = "wasm32"))]

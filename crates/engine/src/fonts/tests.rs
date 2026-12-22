@@ -791,14 +791,28 @@ fn families_leave_out_fonts_the_text_does_not_draw_in() {
 }
 
 /// A text layer named after what it shows, in `family` Regular.
-fn named_text(s: &mut Session, chars: &str, family: &str) {
+fn named_text(s: &mut Session, chars: &str, family: &str) -> NodeId {
+    styled_text(s, chars, family, "Regular")
+}
+
+/// [`named_text`] in `style`.
+fn styled_text(s: &mut Session, chars: &str, family: &str, style: &str) -> NodeId {
     let id = id_of(&s.execute("text.create", &json!({"text": chars, "x": 0, "y": 0})).unwrap()["id"]).unwrap();
     let n = s.doc_mut().unwrap().get_mut(id).unwrap();
     n.name = format!("{family}: {chars}");
     if let NodeKind::Text(t) = &mut n.kind {
         t.style.font_family = family.into();
-        t.style.font_style = "Regular".into();
+        t.style.font_style = style.into();
     }
+    id
+}
+
+/// The glyphs layer `id` draws for its `i`th character, and the face it is set in.
+fn glyphs_of(s: &Session, id: NodeId, i: usize) -> (Vec<figcraft_text::Glyph>, std::sync::Arc<figcraft_text::Face>) {
+    let (layout, _) = figcraft_text::layout_node(s.doc().unwrap().get(id).unwrap()).unwrap();
+    let style = &layout.styles[0];
+    let own = figcraft_text::db().write().unwrap().find(&style.font_family, &style.font_style).unwrap();
+    (layout.glyphs.iter().filter(|g| g.char_start == i).cloned().collect(), own)
 }
 
 /// Emoji (by their Unicode presentation and selectors, whatever font draws them), a script the
@@ -901,6 +915,52 @@ fn a_cluster_the_shaper_draws_in_its_own_face_is_not_reported() {
     assert!(drawn_elsewhere_or_missing(&[glyph(&own, 0)], &own), "a missing glyph");
     assert!(drawn_elsewhere_or_missing(&[glyph(&own, 14), glyph(&own, 0)], &own), "a mark of the cluster missing");
     assert!(drawn_elsewhere_or_missing(&[glyph(&other, 14)], &own), "drawn in another face");
+}
+
+/// Laid out, a character the face doesn't map but the shaper draws with its own glyphs leaves
+/// `file.fontReport` quiet: 𑂚 (U+1109A), which the shaper decomposes into the face's 𑂙 and 𑂺.
+/// U+2011 drawn with U+2010's glyph is the same case, but most machines have a fallback font with
+/// U+2011, which layout takes instead; none has Kaithi.
+#[test]
+fn a_character_the_shaper_draws_in_the_face_s_own_glyphs_is_not_reported() {
+    let family = "FigCraft Fallback Decomposed";
+    let mut chars: Vec<char> = (' '..='~').collect();
+    chars.extend(['\u{11099}', '\u{110BA}']);
+    assert_eq!(figcraft_text::load_font_bytes(synthetic_font(family, "Regular", &chars)), [family]);
+    let mut s = Session::new();
+    let id = named_text(&mut s, "a\u{1109A}", family);
+    let (glyphs, own) = glyphs_of(&s, id, 1);
+    assert!(!own.has_char('\u{1109A}'), "the face doesn't map it");
+    assert!(glyphs.len() == 2 && glyphs.iter().all(|g| g.face.id == own.id && g.gid != 0), "drawn with the face's own glyphs: {glyphs:?}");
+    let report = s.execute("file.fontReport", &json!({})).unwrap();
+    assert_eq!(report["fallbackChars"], json!([]), "{report}");
+}
+
+/// A cluster no font has whole, whose letter a fallback has but whose mark it lacks, draws a
+/// missing glyph: it is reported as drawn in no font, not in the fallback (#3957). The fallback is
+/// a synthetic face with only the Kaithi letter 𑂙, loaded as a fallback family in a style no other
+/// text is set in, so no font on the machine has the cluster.
+#[test]
+fn a_cluster_a_fallback_draws_only_part_of_is_reported_missing() {
+    const STYLE: &str = "FigCraft Fallback Part";
+    let family = "FigCraft Fallback Base";
+    let ascii: Vec<char> = (' '..='~').collect();
+    assert_eq!(figcraft_text::load_font_bytes(synthetic_font(family, STYLE, &ascii)), [family]);
+    assert_eq!(figcraft_text::load_font_bytes(synthetic_font("Noto Sans Math", STYLE, &['\u{11099}'])), ["Noto Sans Math"]);
+    let mut s = Session::new();
+    let cluster = "\u{11099}\u{0301}";
+    let id = styled_text(&mut s, &format!("a{cluster}"), family, STYLE);
+    let (glyphs, own) = glyphs_of(&s, id, 1);
+    assert!(glyphs.iter().all(|g| g.face.id != own.id && g.face.family == "Noto Sans Math"), "the letter's fallback: {glyphs:?}");
+    assert!(glyphs.iter().any(|g| g.gid != 0) && glyphs.iter().any(|g| g.gid == 0), "the letter drawn, the mark missing: {glyphs:?}");
+    let report = s.execute("file.fontReport", &json!({})).unwrap();
+    assert_eq!(
+        report["fallbackChars"],
+        json!([{"family": family, "style": STYLE, "drawsIn": null, "kind": "script", "chars": [cluster], "count": 1, "layers": [format!("{family}: a{cluster}")], "layerCount": 1}]),
+        "{report}"
+    );
+    let found = fallback_chars(s.doc().unwrap());
+    assert!(found.messages().iter().any(|m| m.contains("which no installed font has") && m.contains(cluster)), "{:?}", found.messages());
 }
 
 /// An emoji the face has stays unlisted even when layout draws it from a colour emoji font
