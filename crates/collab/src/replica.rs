@@ -112,6 +112,26 @@ impl Replica {
             return Ok(0);
         }
         let given = changes.len();
+        // The usual failure is a few changes that may be left out (an image entry that is refused):
+        // find those against the state before any change, then apply the rest as one batch, so the
+        // document isn't cloned once per change (quadratic over a large snapshot). When that
+        // doesn't apply either, the changes go one by one below.
+        let refused: Vec<bool> =
+            changes.iter().map(|c| may_leave_out(c) && self.clone().apply(std::slice::from_ref(c), Mode::Strict).is_err()).collect();
+        if refused.iter().any(|r| *r) {
+            let rest: Vec<Change> = changes.iter().zip(&refused).filter(|(_, r)| !**r).map(|(c, _)| c.clone()).collect();
+            let mut all = self.clone();
+            // A change that fails alone may only need what comes before it: it is refused for good
+            // only when it fails after the rest too.
+            let truly_refused = |all: &Replica| {
+                changes.iter().zip(&refused).filter(|(_, r)| **r).all(|(c, _)| all.clone().apply(std::slice::from_ref(c), Mode::Strict).is_err())
+            };
+            if all.apply(&rest, Mode::Strict).is_ok() && truly_refused(&all) {
+                *self = all;
+                *changes = rest;
+                return Ok(given - changes.len());
+            }
+        }
         let mut kept = Vec::with_capacity(given);
         for c in changes.drain(..) {
             let mut t = self.clone();

@@ -228,6 +228,10 @@ pub struct Server {
     /// The secret each client id resumes with (sent only in that client's welcome). Not saved:
     /// after a restart, the first to come back for an id that isn't connected sets it.
     secrets: BTreeMap<u32, u64>,
+    /// A digest of the secret each restored client id was given (saved in [`SessionState`], where
+    /// the secret itself is not): the first to come back for such an id must show a secret that
+    /// matches it. Ids saved before digests existed have none, and keep the first-comer rule.
+    verifiers: BTreeMap<u32, String>,
     /// The latest accepted batches, oldest first (a reconnecting client gets what it missed).
     log: VecDeque<Accepted>,
     /// Changes in `log`, and about how many bytes it holds ([`weight`]).
@@ -356,6 +360,16 @@ pub struct SessionState {
     /// `BranchData::head_deleted_repeats`). Saved beside `deleted_repeats` and absent with it.
     #[serde(default)]
     pub branch_deleted_repeats: BTreeMap<String, BTreeMap<NodeId, Box<Repeat>>>,
+    /// Client id → a digest of the secret it resumes with (never the secret). Absent in states
+    /// saved before digests were kept: those ids are taken back by the first to ask, as before.
+    #[serde(default)]
+    pub resume_digests: BTreeMap<u32, String>,
+}
+
+/// A digest of a resume secret, to keep in saved state in its place.
+fn secret_digest(secret: u64) -> String {
+    use sha2::{Digest as _, Sha256};
+    Sha256::digest(secret.to_be_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl Server {
@@ -380,6 +394,7 @@ impl Server {
             removed: BTreeSet::new(),
             issued: BTreeMap::new(),
             secrets: BTreeMap::new(),
+            verifiers: BTreeMap::new(),
             log: VecDeque::new(),
             log_changes: 0,
             log_bytes: 0,
@@ -412,6 +427,11 @@ impl Server {
             deleted_guids: self.deleted_guids.clone(),
             deleted_repeats: self.deleted_repeats.clone(),
             branch_deleted_repeats: self.branches.iter().map(|b| (b.id.clone(), b.head_deleted_repeats.clone())).collect(),
+            resume_digests: self
+                .issued
+                .keys()
+                .filter_map(|id| Some((*id, self.secrets.get(id).map(|s| secret_digest(*s)).or_else(|| self.verifiers.get(id).cloned())?)))
+                .collect(),
             removed: self.removed.clone(),
             log: self.log.iter().cloned().collect(),
             branches: self.wire_branches(),
@@ -441,6 +461,7 @@ impl Server {
         };
         server.next_client = server.next_client.max(saved);
         server.issued = state.issued.into_iter().filter(|(id, _)| *id < server.next_client).collect();
+        server.verifiers = state.resume_digests.into_iter().filter(|(id, _)| server.issued.contains_key(id)).collect();
         server.deleted = state.deleted;
         server.deleted_guids = state.deleted_guids;
         server.deleted_repeats = state.deleted_repeats;
@@ -674,6 +695,7 @@ impl Server {
         {
             self.issued.remove(&old);
             self.secrets.remove(&old);
+            self.verifiers.remove(&old);
         }
     }
 
@@ -863,7 +885,11 @@ impl Server {
         r.secret != 0
             && match self.secrets.get(&r.client_id) {
                 Some(s) => *s == r.secret,
-                None => !self.peers.contains_key(&r.client_id),
+                // After a restart: the saved digest decides when there is one.
+                None => match self.verifiers.get(&r.client_id) {
+                    Some(d) => !self.peers.contains_key(&r.client_id) && crate::same_secret(d, &secret_digest(r.secret)),
+                    None => !self.peers.contains_key(&r.client_id),
+                },
             }
     }
 

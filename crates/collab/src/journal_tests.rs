@@ -136,6 +136,9 @@ fn the_journal_replayed_over_the_last_state_restores_the_server() {
     assert_eq!(live.session, back.session);
     live.snapshot.clear();
     back.snapshot.clear();
+    // The journal doesn't carry resume secrets, so ids it issues have no digest after a replay.
+    live.resume_digests.clear();
+    back.resume_digests.clear();
     assert_eq!(live, back);
     // Replaying again changes nothing (a log that outlived a compaction).
     for j in journal {
