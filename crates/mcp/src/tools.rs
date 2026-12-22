@@ -214,7 +214,7 @@ fn tools() -> Vec<Value> {
                     "y": num("Top, relative to the parent frame (default 0). For a vector with `path` or `points`, their own top is added, as for x"),
                     "width": num("Width (default 100; text hugs its content unless width is set, which makes it wrap; for a vector with path, width/height scale the path, one alone keeping its proportion, and without them the path's own box is used)"),
                     "height": num("Height (default 100; ignored for lines/arrows and auto-height text)"),
-                    "parent": id_schema("Parent frame/group/component id (default: the current page)"),
+                    "parent": id_schema("Parent frame/group/component id, or a page id to put the layer on that page whichever page is shown (default: the current page, which a person or another agent may switch at any time)"),
                     "index": int("Z-index among the parent's children (default: on top)"),
                     "name": string("Layer name"),
                     "text": string("Characters, for type text"),

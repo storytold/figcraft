@@ -31,7 +31,9 @@ const MAX_LINE: usize = 32 * 1024 * 1024;
 pub const INSTRUCTIONS: &str = "FigCraft is an interface design tool: pages hold frames, \
 groups, shapes, text, components and instances, with auto layout, styles, variables and prototyping. \
 Coordinates are page units (1 unit = 1 px at 100% zoom), x right and y DOWN. create_node and set_properties \
-take x/y RELATIVE TO THE PARENT (the page when there is no parent, so page coordinates); inspect_document \
+take x/y RELATIVE TO THE PARENT (the page when there is no parent, so page coordinates). Without a parent a new \
+layer goes on the page shown, which the user or another agent may switch at any time: pass the page id as \
+`parent` to put it on that page whatever is shown. inspect_document \
 reports both x/y relative to the parent frame (groups don't count) and absoluteBounds in page coordinates. Children of an auto-layout frame are \
 positioned by the layout (set layout, gap, padding, mainAlign, crossAlign, sizingH/sizingV instead). \
 Every menu item, panel action and shortcut is a command: find ids and params with list_commands (use a filter) \

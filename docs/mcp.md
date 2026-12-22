@@ -919,8 +919,9 @@ It searches strict descendants of `root`, or the current page without one, in st
 `name`, `text` (text layers only) and `component` (instances by their main component's name) are
 case-insensitive literal substrings; `type` is a canonical layer type, case-insensitive. All
 filters must match. The result is `{"ids": [...], "total": N}`: at most `limit` ids (default 100,
-0 to 10000), with every match counted in `total`; `limit: 0` counts only. A root on another page
-works without switching pages. Unknown roots or types and invalid limits are errors. In a batch,
+0 to 10000), with every match counted in `total`; `limit: 0` counts only. Without a root the
+result also has `page: {id, name, otherPages}`: the page searched and how many pages were not, so a
+layer elsewhere isn't taken for missing. A root on another page works without switching pages. Unknown roots or types and invalid limits are errors. In a batch,
 a later step can use `{"$step": 0, "field": "ids/0"}` to target the first match.
 
 ## Tools
