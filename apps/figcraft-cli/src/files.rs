@@ -816,11 +816,7 @@ fn check_batch(s: &mut Session, scope: &mut BatchScope, prefix: &str, params: &V
 /// its steps.
 fn batch_params(params: &Value) -> Result<(bool, &[Value]), String> {
     figcraft_engine::cmd::refuse_unknown_params("command.batch", params).map_err(|e| e.to_string())?;
-    let continues = match params.get("onError").map(Value::as_str) {
-        None | Some(Some("abort")) => false,
-        Some(Some("continue")) => true,
-        Some(_) => return Err("`onError` must be \"abort\" or \"continue\"".into()),
-    };
+    let continues = figcraft_engine::batch::continues_on_error(params).map_err(|e| e.to_string())?;
     let commands = params.get("commands").and_then(Value::as_array).ok_or("`commands` must be an array")?;
     Ok((continues, commands))
 }

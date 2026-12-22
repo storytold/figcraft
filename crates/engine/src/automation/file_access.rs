@@ -592,16 +592,11 @@ thread_local! {
 /// [`read_capped`], [`exists`] and [`is_dir`] see it. For a run that only checks what a script
 /// would do (`figcraft-cli run --check`).
 pub fn writes_held<R>(f: impl FnOnce() -> R) -> R {
-    struct Restore(Vec<PathBuf>, Vec<(PathBuf, Vec<u8>)>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            let (folders, files) = (std::mem::take(&mut self.0), std::mem::take(&mut self.1));
-            HELD_FOLDERS.with(|d| *d.borrow_mut() = folders);
-            HELD_FILES.with(|d| *d.borrow_mut() = files);
-        }
-    }
-    let _restore = Restore(HELD_FOLDERS.with(|d| d.take()), HELD_FILES.with(|d| d.take()));
-    with_flag(&WRITES_HELD, f)
+    held_writes_discarded(|| {
+        HELD_FOLDERS.with(|d| d.take());
+        HELD_FILES.with(|d| d.take());
+        with_flag(&WRITES_HELD, f)
+    })
 }
 
 /// Whether writes are held now ([`writes_held`]): work that would write later, on a thread of its
@@ -616,11 +611,38 @@ fn allow_write(path: &Path) -> Result<Option<PathBuf>> {
     Ok((!writes_are_held()).then_some(resolved))
 }
 
-/// `path` made absolute, the way held writes tell files apart: where the file system ignores case
-/// in names (Windows, macOS), in one case, so two spellings of one file are one file.
+/// Run `f`, then drop what it held ([`writes_held`]): held files and folders are as before it.
+pub(crate) fn held_writes_discarded<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(Vec<PathBuf>, Vec<(PathBuf, Vec<u8>)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let (folders, files) = (std::mem::take(&mut self.0), std::mem::take(&mut self.1));
+            HELD_FOLDERS.with(|d| *d.borrow_mut() = folders);
+            HELD_FILES.with(|d| *d.borrow_mut() = files);
+        }
+    }
+    let _restore = Restore(HELD_FOLDERS.with(|d| d.borrow().clone()), HELD_FILES.with(|d| d.borrow().clone()));
+    f()
+}
+
+/// `path` made absolute, the way held writes tell files apart: where the folder it goes into
+/// ignores case in names, in one case, so two spellings of one file are one file.
 fn held_key(path: &Path) -> PathBuf {
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    if cfg!(any(windows, target_os = "macos")) { abs.to_string_lossy().to_lowercase().into() } else { abs }
+    if ignores_case(&abs) { abs.to_string_lossy().to_lowercase().into() } else { abs }
+}
+
+/// Whether the file system `abs` is on ignores case in names: the nearest folder above it that
+/// exists is found under its name in another case. Where none can tell, the system's default.
+fn ignores_case(abs: &Path) -> bool {
+    for at in abs.ancestors().filter(|at| std::fs::metadata(at).is_ok()) {
+        let Some(name) = at.file_name().map(OsStr::to_string_lossy) else { continue };
+        let flipped: String = name.chars().map(|c| if c.is_lowercase() { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() }).collect();
+        if flipped != name {
+            return same_file::is_same_file(at, at.with_file_name(flipped)).unwrap_or(false);
+        }
+    }
+    cfg!(any(windows, target_os = "macos"))
 }
 
 /// Inside [`writes_held`]: whether `at` is a folder, or one a held [`create_dir_all`] made.
@@ -631,24 +653,50 @@ fn held_is_folder(at: &Path) -> bool {
 
 /// Inside [`writes_held`]: `f` of the bytes a held write gave file `at`, if one did.
 fn held_file_at<R>(at: &Path, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
-    let key = held_key(at);
-    HELD_FILES.with(|files| files.borrow().iter().find(|(file, _)| *file == key).map(|(_, bytes)| f(bytes)))
+    HELD_FILES.with(|files| {
+        let files = files.borrow();
+        // Looked at before the key, which asks the file system: most reads hold nothing.
+        if files.is_empty() {
+            return None;
+        }
+        let key = held_key(at);
+        files.iter().find(|(file, _)| *file == key).map(|(_, bytes)| f(bytes))
+    })
 }
 
-/// Inside [`writes_held`]: a name in `abs` that Windows can't give a file or folder, so writing it
-/// would fail (`path` as the caller named it, for the error).
+/// Inside [`writes_held`]: a name in `abs` (or in `path`, as the caller named it, for the error)
+/// that Windows can't give a file or folder, so writing it would fail or reach a device.
 fn refuse_unwritable_name(path: &Path, abs: &Path) -> Result<()> {
     if !cfg!(windows) {
         return Ok(());
     }
-    let bad = abs.components().find_map(|c| match c {
-        Component::Normal(name) => name.to_string_lossy().chars().find(|c| r#"<>"|?*"#.contains(*c) || c.is_control()),
-        _ => None,
-    });
-    match bad {
-        Some(c) => Err(EngineError::Other(format!("{}: a file or folder name can't hold {c:?} on Windows", shown(path)))),
-        None => Ok(()),
+    let refuse = |why: String| Err(EngineError::Other(format!("{}: {why} on Windows", shown(path))));
+    for c in path.components().chain(abs.components()) {
+        match c {
+            Component::Prefix(p) if matches!(p.kind(), std::path::Prefix::DeviceNS(_)) => return refuse("names a device, not a file".into()),
+            Component::Normal(name) => {
+                let name = name.to_string_lossy();
+                if let Some(c) = name.chars().find(|c| r#"<>"|?*"#.contains(*c) || c.is_control()) {
+                    return refuse(format!("a file or folder name can't hold {c:?}"));
+                }
+                if is_device_name(&name) {
+                    return refuse(format!("{name} is a name kept for a device"));
+                }
+            }
+            _ => {}
+        }
     }
+    Ok(())
+}
+
+/// Whether Windows keeps file `name` for a device (`NUL`, `com1.txt`…), with or without an extension.
+fn is_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ').to_ascii_uppercase();
+    let numbered = stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT")).is_some_and(|n| {
+        let mut chars = n.chars();
+        chars.next().is_some_and(|c| c.is_ascii_digit() || "¹²³".contains(c)) && chars.next().is_none()
+    });
+    numbered || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
 }
 
 /// Inside [`writes_held`]: what would refuse making folder `dir` (`create`), or writing a file into
@@ -920,6 +968,10 @@ pub fn open_capped(path: impl AsRef<Path>, max: u64) -> Result<(PathBuf, std::fs
 /// caller to fall back to the byte-buffer loader.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_native_file(path: impl AsRef<Path>, max: u64) -> Result<Option<figcraft_format::Loaded>> {
+    // A held save ([`writes_held`]) is read by the byte-buffer loader, through [`read_capped`].
+    if held_file_at(&allow(path.as_ref(), Access::Read)?, |_| ()).is_some() {
+        return Ok(None);
+    }
     let (resolved, mut file, len) = open_capped(path, max)?;
     if !figcraft_format::is_native_archive_file(&mut file).map_err(|e| EngineError::Other(e.to_string()))? {
         return Ok(None);

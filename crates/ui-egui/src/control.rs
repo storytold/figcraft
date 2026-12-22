@@ -622,13 +622,28 @@ pub fn background(app: &mut FigApp, ctx: &Context) {
             let _ = r.reply.send(ControlReply { id: r.id, result: Err(error) });
             continue;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::control_async::waits_for_save(app, &r) {
+            app.control_queue.push(r);
+            continue;
+        }
         if !r.begin() {
             continue;
         }
         // Outside a frame, so outside the frame's guard: within the window's swap, a panic still
         // ends in recovery copies and leaves every window its own state.
         let prefs = app.session.prefs.clone();
+        let (id, reply) = (r.id.clone(), r.reply.clone());
         let res = crate::windows::as_window(app, target, |app| {
+            // A save is written on a worker here too, as in a frame: a large file must not hold up
+            // the logic pass of a window that isn't drawing (#3926). The worker answers it.
+            #[cfg(not(target_arch = "wasm32"))]
+            let r = {
+                if let Err(e) = crate::chat::refuse_in_developer_mode(app, &r.method, &r.params) {
+                    return Some(Err(e));
+                }
+                crate::control_async::try_dispatch_save(app, ctx, r)?
+            };
             let mut res = Err("internal error".to_string());
             // Every control-channel gesture is fenced from the user's system clipboard.
             let before = app.control_synthetic;
@@ -639,7 +654,7 @@ pub fn background(app: &mut FigApp, ctx: &Context) {
                 });
             });
             app.control_synthetic = before;
-            res
+            Some(res)
         });
         // A preference the command changed (the interface size, the theme) applies as each
         // window's next frame begins; no frame's end-of-frame check ran here, so ask every window.
@@ -648,7 +663,16 @@ pub fn background(app: &mut FigApp, ctx: &Context) {
                 ctx.request_repaint_of(crate::windows::viewport(id));
             }
         }
-        let _ = r.reply.send(ControlReply { id: r.id, result: res.unwrap_or_else(|| Err(format!("no window {target}"))) });
+        match res {
+            // On a worker, which answers it.
+            Some(None) => {}
+            Some(Some(result)) => {
+                let _ = reply.send(ControlReply { id, result });
+            }
+            None => {
+                let _ = reply.send(ControlReply { id, result: Err(format!("no window {target}")) });
+            }
+        }
     }
     // A window a request still waits for is checked again soon: if it draws, its frame answers;
     // if it doesn't (minimised under Wayland), the next logic pass does.
@@ -1740,6 +1764,11 @@ pub fn handle(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Resul
 }
 
 fn handle_method(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Result<Value, String> {
+    // The window's saves, whichever tab a `document` names.
+    #[cfg(not(target_arch = "wasm32"))]
+    if method == "save.status" {
+        return crate::control_async::save_status(app, p);
+    }
     if !DOCUMENT_METHODS.contains(&method) {
         front_only(&app.session, app.session.ds().ok().map(|d| d.uid), method, p)?;
     }

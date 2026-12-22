@@ -337,7 +337,7 @@ Runs commands in a headless session (a new document, or `--in`), printing one JS
 
 The script groups document edits into **one undo step**, like running the same commands through
 `command.batch` (the MCP tool `batch`, the control channel, and plugins). A step key
-other than `command`, `params` and `as`, or a parameter the command's doc (`figcraft-cli commands`)
+other than `command`, `params` and `as`, or a parameter the command's doc (`figcraft-cli commands ID`)
 doesn't list, fails the script with an error naming it (`ids` and `id` are always taken). A step named
 with `"as"` can be used by later steps: `{"$ref": "name"}` in a step's params is the `id` in that
 step's result (`{"$step": n}` does the same by zero-based position), and `"field"` takes another key
@@ -378,7 +378,8 @@ after one fails: a failed step is taken back alone, as in a `command.batch` with
 doesn't parse, no `command`, `params` that aren't an object) or an `as` an earlier step has fails
 without running and keeps its place. No file is written: not `--out`, nor what a step saves or
 exports. Such a step fails where the write would (a missing folder, a file in the way, on Windows a
-name with `< > " | ? *`; where file names ignore case, another spelling is the same file) and
+name with `< > " | ? *` or a device name such as `NUL.png`; in a folder that ignores case in
+names, another spelling is the same file) and
 otherwise reports success; a folder or file it would create counts as there for later steps, which
 read what it would have written, not what is on disk.
 `icons.download` and `font.download` check their step but start no download. Steps that reach a
@@ -386,8 +387,9 @@ server still do. stderr lists each failure with its step and command, and every 
 `command.batch` as `11.0`, `11.1`; without `"onError": "continue"` the nested batch also fails
 when one of its steps did. Equal errors are listed together, and a step that fails only because it
 refers (`$step`, `$ref`) to a failed step says so, its result line naming that step in
-`blockedBy`. A step that would fail whatever layer the failed step made, as its `id` or one of its
-`ids` (a property value that is wrong for every kind of layer), reports its own error instead. The
+`blockedBy`. A step that would fail whatever layer the failed step made, as its `id`, one of its
+`ids` or its `parent` (a property value that is wrong for every kind of layer), reports its own
+error instead. The
 command exits 1 when a step failed:
 
 ```text
@@ -450,10 +452,17 @@ figcraft-cli render in/doc.figcraft -o ./escaped.png \
 This is for driving the CLI from a script or an agent that should not reach the rest of the disk;
 the flags leave the output identical when nothing strays outside the roots.
 
-### `commands [--json] [--filter TEXT]`
+### `commands [ID]... [--all] [--json] [--filter TEXT]`
 
-Every command with its label, shortcut, undoable flag (`*`) and parameter docs; `--json` for
-machines.
+Without arguments, an overview short enough to read whole: every command id, one line per prefix
+(`node: create (Create layer), …`), with its label unless every word of the label is already in the id (`branch: merge` for Merge
+branch, but `select: next (Select next sibling)`).
+`commands node.create node.set` shows those commands with their label, shortcut, undoable flag
+(`*`) and parameter docs; an unknown id exits 1 and names the ids it may have meant.
+`--filter TEXT` finds the commands whose id or label contains the text, or else whose parameter docs
+do: up to 10 matches are shown with their parameters, more as one line each (id and label).
+`--all` shows every command with its parameters, and `--json` the same for machines (both filter by
+id, label and parameter docs).
 
 ### `mcp [--headless | --attach PORT | --when-closed launch|headless|error] [--automation-read-root DIR]… [--automation-write-root DIR]… [--automation-allow-server URL]…`
 

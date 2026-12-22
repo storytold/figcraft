@@ -106,6 +106,14 @@ wrote for that port (or `FIGCRAFT_CONTROL_TOKEN`; see [control-protocol.md](cont
 to 60 s over each request; `--timeout SECONDS` (1–600) raises that for a client that sends big
 batches: `figcraft-cli mcp --attach 7979 --timeout 300`. Headless has no such limit.
 
+`save_file` in the open window or an attached app can take longer than that. A `.figcraft` save
+is written on the app's worker thread, so when its reply is lost or comes too late while the file
+is still being written, `save_file` keeps asking the app how that save went (`save.status`, see
+[control-protocol.md](control-protocol.md)) for up to 10 more minutes, then returns its real
+outcome. Allow for that wait when you set your own deadline for the call. If the app still can't
+say by then, `save_file` fails and asks you to check the file before saving again. A save that was
+refused, failed while writing, or never started fails at once.
+
 While an attached agent works, the app shows where, as it shows a person in a live session: its
 avatar, in a colour of its own and named as its comments are signed ("Claude (agent)", see
 Comments), joins the people row at the top of the right panel, and the canvas outlines the layers
@@ -2683,7 +2691,9 @@ versions are named "Version N"), `version.list {layer?}` (oldest first; `time` i
 name and the comments stay, comments on layers the version lacks staying where they were, and the
 design it replaces is first kept as an autosave unless a version of it was just saved or restored),
 `version.rename {id | index, name, description?}` (a titled autosave becomes a named version),
-`version.delete {id | index}` and
+`version.delete {id | index}`, `version.delete {auto: true, olderThan?}` (deletes every autosave
+when the age is omitted, or those at least `olderThan` days old when given a nonnegative number; named versions stay;
+returns `{deleted}`) and
 `version.duplicate {id | index}` (opens the version's design as a new document tab, without its comment threads).
 
 To list a layer's history, pass `{"command":"version.list","params":{"layer":42}}` to
@@ -2703,13 +2713,17 @@ for the current file) and each change is a layer added, removed or changed, page
 gestures are refused until `version.restore` keeps it or `version.exitPreview` goes back. Saving,
 closing or saving a version ends the preview first, and `version.list` marks the shown version
 `previewing`. Indexes are validated
-(a negative or out-of-range index is an error). A file keeps at most 100 versions.
+(a negative or out-of-range index is an error). A file keeps at most 100 versions: a full history
+drops its oldest autosave to take a new version, and refuses one only when all 100 are named
+(a shared branch's history refuses it when full; see Branches).
 `version.autosave` saves an automatic checkpoint (`auto: true`, named "Autosave") when the document
 has unsaved changes since its last version; the app runs it every 30 minutes for each open document,
 and a file keeps the newest 20 autosaves (user versions are never dropped for them). Merging a
-branch adds the main file as it was (an autosave, when it changed since its last version) and then
-`Merged “<branch>”`. `file.versionHistory` returns the same list and opens the panel in the app.
-Versions stay with the person who saved them: in a live session they aren't shared.
+branch keeps the current main design in history, reusing its checkpoint when available, and adds
+`Merged “<branch>”`. If both designs cannot fit, the merge is refused and any active version preview
+stays open. `file.versionHistory` returns the same list and opens the panel in the app.
+The main file's version history and private branch histories stay local. On servers that
+synchronize branch histories, everyone in the session can see a shared branch's versions.
 
 ### Branches
 
@@ -2753,10 +2767,15 @@ branches). Driven with `run_command`:
 Each branch keeps its own version history: on a branch tab, `file.saveVersion`, `version.autosave`
 and the `version.*` commands (list, preview, restore, rename, delete, duplicate) act on the
 branch's versions, which are saved in the file with the branch and stay with it when it is merged
-or archived.
+or archived. On a branch shared in a live session, deleting a version deletes it for everyone,
+including a version someone else named after your copy of the history was last updated. To avoid
+deleting such a version, that history refuses `version.delete {auto: true}`, so delete autosaves
+by `id` or `index`. When the history is full, `file.saveVersion` is refused rather than dropping
+an autosave. Both restrictions also apply while reconnecting and when a merged or archived
+shared branch is reopened.
 
-In a live session branches work the same way and stay with the person who made them (others
-don't see them). A branch made in the session makes its ids in your own client space, far above
+In a live session, other participants can open shared branches. Private branches stay with the
+person who made them. A branch made in the session makes its ids in your own client space, far above
 the ids the main file makes, so the session server takes them. Everyone's edits on main while the
 branch is open are main's changes in the review (against the branch's own base), and conflicts
 with them are resolved as offline. `branch.merge` is one edit of the session document: everyone

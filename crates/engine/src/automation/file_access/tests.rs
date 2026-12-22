@@ -838,7 +838,8 @@ fn held_writes_fail_where_writes_would_and_make_nothing() {
 fn held_writes_are_read_back_and_disk_keeps_its_bytes() {
     let f = Fixture::new("held-read");
     let (file, new) = (f.p("root/in.txt"), f.0.join("root/new.txt"));
-    let other_case = if cfg!(any(windows, target_os = "macos")) { f.p("root/IN.TXT") } else { file.clone() };
+    // Another spelling only where the folder ignores case.
+    let other_case = if f.0.join("ROOT").exists() { f.p("root/IN.TXT") } else { file.clone() };
     super::writes_held(|| {
         super::write(&file, b"held").unwrap();
         super::write(&new, b"made").unwrap();
@@ -849,6 +850,38 @@ fn held_writes_are_read_back_and_disk_keeps_its_bytes() {
     });
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "in", "no file was written");
     assert!(!new.exists() && super::read_capped(&new, 100).is_err(), "the held files end with the hold");
+}
+
+/// What is held inside `held_writes_discarded` is gone after it: a file held before reads its
+/// earlier bytes, and one held only inside is not there.
+#[test]
+fn discarded_held_writes_leave_the_earlier_ones() {
+    let f = Fixture::new("held-discard");
+    let (file, new) = (f.p("root/in.txt"), f.p("root/new.txt"));
+    super::writes_held(|| {
+        super::write(&file, b"kept").unwrap();
+        super::held_writes_discarded(|| {
+            super::write(&file, b"dropped").unwrap();
+            super::write(&new, b"dropped").unwrap();
+        });
+        assert_eq!(super::read_capped(&file, 100).unwrap(), b"kept");
+        assert!(!super::exists(&new) && super::read_capped(&new, 100).is_err(), "{new} is not there");
+    });
+}
+
+/// Names Windows keeps for devices, with or without an extension, are refused there.
+#[test]
+fn device_names_are_told_apart() {
+    for name in ["NUL", "nul.png", "Com1.txt", "LPT9", "con .tar.gz", "COM\u{b9}"] {
+        assert!(super::is_device_name(name), "{name}");
+    }
+    for name in ["null.png", "COM10", "LPT", "console", "aux_.txt", "a.NUL"] {
+        assert!(!super::is_device_name(name), "{name}");
+    }
+    if cfg!(windows) {
+        let f = Fixture::new("held-device");
+        super::writes_held(|| assert!(super::write(f.p("root/NUL.png"), b"x").is_err()));
+    }
 }
 
 #[test]

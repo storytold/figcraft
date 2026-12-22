@@ -73,6 +73,16 @@ pub fn step_name(step: usize, json: &Value) -> Result<Option<String>> {
     }
 }
 
+/// Whether a batch's `onError` (in its `params`) is `"continue"`; omitted or null is `"abort"`.
+pub fn continues_on_error(params: &Value) -> Result<bool> {
+    match crate::params::get(params, "onError") {
+        None => Ok(false),
+        Some(Value::String(mode)) if mode == "abort" => Ok(false),
+        Some(Value::String(mode)) if mode == "continue" => Ok(true),
+        Some(_) => Err(bad("command.batch", "`onError` must be \"abort\" or \"continue\"")),
+    }
+}
+
 /// Refuse a step key other than `command`, `params` and `as` (`step` is its index, for the
 /// error): `args` in place of `params` would run the command without them.
 pub fn refuse_unknown_step_keys(step: usize, json: &Value) -> Result<()> {

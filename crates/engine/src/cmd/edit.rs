@@ -626,12 +626,7 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         spec!("command.batch", "Run several commands", "{label?, onError?, commands: [{command, params, as?}]} (one undo step)", false, |s, p| {
             // `continue` rolls back only the failed steps and returns one outcome per step.
-            let continue_on_error = match get(p, "onError") {
-                None => false,
-                Some(Value::String(mode)) if mode == "abort" => false,
-                Some(Value::String(mode)) if mode == "continue" => true,
-                Some(_) => return Err(bad("command.batch", "`onError` must be \"abort\" or \"continue\"")),
-            };
+            let continue_on_error = crate::batch::continues_on_error(p)?;
             let label = string(p, "label").unwrap_or_else(|| "Batch".into());
             let cmds: Vec<BatchStep> = match get(p, "commands") {
                 Some(Value::Array(a)) => {
