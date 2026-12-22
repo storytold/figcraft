@@ -1,7 +1,7 @@
 //! A text layer changed on both sides merges run by run: edits to different styled runs are all
 //! kept, and only a run both sides edited conflicts.
 
-use figcraft_doc::{Document, NodeId, NodeKind, TextAlignH, TextData};
+use figcraft_doc::{Document, ListStyle, NodeId, NodeKind, TextAlignH, TextData};
 use serde_json::Value;
 
 use crate::change::Prop;
@@ -11,10 +11,15 @@ use crate::sim::Rng;
 /// A file with one text "Hello brave world" whose "brave" is larger (three runs), a branch of it
 /// and main.
 fn files() -> (Document, Document, Document, NodeId) {
-    let mut base = Document::new("File");
-    let page = base.first_page().unwrap();
     let mut t = TextData::new("Hello brave world");
     t.restyle(6, 11, |s| s.font_size *= 2.0);
+    files_with(t)
+}
+
+/// A file with one text `t`, a branch of it and main.
+fn files_with(t: TextData) -> (Document, Document, Document, NodeId) {
+    let mut base = Document::new("File");
+    let page = base.first_page().unwrap();
     let id = base.create(page, NodeKind::Text(t.into()), "T", 0.0, 0.0, 200.0, 40.0).unwrap();
     let mut branch = base.clone();
     branch.set_client_id(base.highest_id_space() + 1);
@@ -106,9 +111,18 @@ fn scramble(t: &mut TextData, rng: &mut Rng) {
         let n = t.char_count();
         let start = rng.below(n + 1);
         let end = start + rng.below(n - start + 1);
-        if rng.chance(0.5) {
-            let typed: String = (0..rng.below(4)).map(|_| char::from(b'a' + rng.below(4) as u8)).collect();
+        if rng.chance(0.4) {
+            // `e` stands for a newline, so paragraphs are typed and joined too.
+            let typed: String = (0..rng.below(4))
+                .map(|_| match char::from(b'a' + rng.below(5) as u8) {
+                    'e' => '\n',
+                    c => c,
+                })
+                .collect();
             t.replace_range(start, end, &typed);
+        } else if rng.chance(0.3) {
+            let list = [ListStyle::None, ListStyle::Bulleted, ListStyle::Numbered][rng.below(3)];
+            t.set_para_lists(start, end, |pl| pl.list = list);
         } else {
             let size = 10.0 + rng.below(3) as f64;
             t.restyle(start, end.max(start + 1), |s| s.font_size = size);
@@ -170,5 +184,92 @@ fn base_style_changed_both_ways_conflicts() {
             assert_eq!(text(&doc, id).style.font_size, size);
             assert_eq!(text(&doc, id).characters, text(&base, id).characters);
         }
+    }
+}
+
+/// The list style of the paragraph `word` starts in.
+fn list_of(t: &TextData, word: &str) -> ListStyle {
+    let at = t.characters.find(word).unwrap();
+    t.para_list(t.para_of(t.characters[..at].chars().count())).list
+}
+
+#[test]
+fn a_paragraphs_list_stays_with_it_when_paragraphs_are_typed_before_it() {
+    // Main numbers one paragraph; the branch types a paragraph (or an empty one) before the
+    // first. The numbering stays on the paragraph main numbered, and the typed one is plain.
+    for (typed, numbered, plain) in [("\n", "B", "A"), ("X\n", "B", "A"), ("\n", "A", "B"), ("X\n", "A", "B")] {
+        let (base, mut branch, mut main, id) = files_with(TextData::new("A\nB"));
+        edit(&mut branch, id, |t| t.replace_range(0, 0, typed));
+        let at = text(&base, id).characters.find(numbered).unwrap();
+        edit(&mut main, id, |t| t.set_para_lists(at, at + 1, |pl| pl.list = ListStyle::Numbered));
+        let p = plan(&base, &branch, &main).unwrap();
+        assert!(p.conflicts.is_empty(), "{:?}", p.conflicts);
+        for (into, from) in [(&main, Side::Branch), (&branch, Side::Main)] {
+            let (doc, _) = p.merge(into, from, &|_| None).unwrap();
+            let t = text(&doc, id);
+            assert_eq!(t.characters, format!("{typed}A\nB"));
+            let lists = (list_of(t, numbered), list_of(t, plain), t.para_list(0).list);
+            assert_eq!(lists, (ListStyle::Numbered, ListStyle::None, ListStyle::None), "{typed:?} typed, {numbered} numbered");
+        }
+    }
+}
+
+#[test]
+fn a_paragraph_listed_differently_on_both_sides_conflicts() {
+    let (base, mut branch, mut main, id) = files_with(TextData::new("A\nB"));
+    edit(&mut branch, id, |t| {
+        t.set_para_lists(2, 3, |pl| pl.list = ListStyle::Bulleted);
+        t.replace_range(0, 1, "Z");
+    });
+    edit(&mut main, id, |t| t.set_para_lists(2, 3, |pl| pl.list = ListStyle::Numbered));
+    let p = plan(&base, &branch, &main).unwrap();
+    let key = Key::Field(id, Prop::Kind, "paragraph_2".into());
+    assert_eq!(p.conflicts.iter().map(|c| &c.key).collect::<Vec<_>>(), [&key]);
+    assert!(p.merge(&main, Side::Branch, &|_| None).is_err(), "unresolved");
+    for (pick, list) in [(Side::Branch, ListStyle::Bulleted), (Side::Main, ListStyle::Numbered)] {
+        let (doc, _) = p.merge(&main, Side::Branch, &|_| Some(pick)).unwrap();
+        let t = text(&doc, id);
+        assert_eq!((t.characters.as_str(), list_of(t, "B"), list_of(t, "Z")), ("Z\nB", list, ListStyle::None));
+    }
+}
+
+#[test]
+fn chars_without_a_style_of_their_own_take_the_merged_base_style() {
+    // Both sides restyle the whole text, which sets its base style, and the branch also retypes a
+    // word: only the base style conflicts, and the side it is resolved for styles every char.
+    let (base, mut branch, mut main, id) = files_with(TextData::new("Hello world"));
+    let n = text(&base, id).char_count();
+    edit(&mut branch, id, |t| {
+        t.restyle(0, n, |s| s.font_size = 20.0);
+        t.replace_range(0, 5, "Howdy");
+    });
+    edit(&mut main, id, |t| t.restyle(0, n, |s| s.font_size = 24.0));
+    let p = plan(&base, &branch, &main).unwrap();
+    let key = Key::Field(id, Prop::Kind, "style".into());
+    assert_eq!(p.conflicts.iter().map(|c| &c.key).collect::<Vec<_>>(), [&key]);
+    for (pick, size) in [(Side::Branch, 20.0), (Side::Main, 24.0)] {
+        let (doc, _) = p.merge(&main, Side::Branch, &|_| Some(pick)).unwrap();
+        let t = text(&doc, id);
+        assert_eq!(t.characters, "Howdy world");
+        assert!((0..t.char_count()).all(|i| t.style_at(i).font_size == size), "{pick:?}: every char at {size}");
+    }
+}
+
+#[test]
+fn an_edit_stays_on_the_run_of_a_repeated_word_it_was_made_in() {
+    // "very very" with the second word larger: the branch deletes the first word and main resizes
+    // the second. The word the branch kept is the larger one, so the edits touch different runs.
+    let mut t = TextData::new("very very");
+    t.restyle(5, 9, |s| s.font_size = 24.0);
+    let (base, mut branch, mut main, id) = files_with(t);
+    edit(&mut branch, id, |t| t.replace_range(0, 5, ""));
+    edit(&mut main, id, |t| t.restyle(5, 9, |s| s.font_size = 30.0));
+    let p = plan(&base, &branch, &main).unwrap();
+    assert!(p.conflicts.is_empty(), "{:?}", p.conflicts);
+    for (into, from) in [(&main, Side::Branch), (&branch, Side::Main)] {
+        let (doc, _) = p.merge(into, from, &|_| None).unwrap();
+        let t = text(&doc, id);
+        assert_eq!(t.characters, "very");
+        assert!((0..4).all(|i| t.style_at(i).font_size == 30.0), "main's size on the word the branch kept");
     }
 }

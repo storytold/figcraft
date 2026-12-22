@@ -1,12 +1,15 @@
 //! A connector's path reshaped by hand: a selected connector's path handles (one for each run of
-//! an elbow, one for a curve), dragged, and `board.reshape`, which a drag ends in.
+//! an elbow, one for a curve, and on a straight line one for each bend and one in the middle of
+//! each run to add a bend), dragged, and `board.reshape`, which a drag ends in; a straight line's
+//! bends go again with `board.removeBend` (a double-click on one).
 
-use figcraft_doc::{attached_sides, path_handles, reshaped};
+use figcraft_doc::{ConnectorPath, Routing, attached_sides, path_handles, reshaped};
 
 use super::connectors::{END_HANDLE_PX, connector_of, selected_connector_ends};
 use super::derived::{place_route, route, route_ends};
 use super::{
-    BoardItem, Connector, Document, End, Gesture, NodeId, Point, PointerEvent, Result, Session, Side, Value, bad, json, req_num, req_targets, require,
+    BoardItem, Connector, Document, End, Gesture, NodeId, Point, PointerEvent, Result, Session, Side, Value, bad, get, json, req_num, req_targets,
+    require,
 };
 
 /// How long a run must be on screen (pixels) to show a handle: shorter, it would sit on what's
@@ -25,7 +28,8 @@ fn pinned(end: End, side: Option<Side>) -> End {
 fn moved(doc: &Document, c: &Connector, portion: usize, p: Point) -> Option<Connector> {
     let (from, to) = route_ends(doc, c)?;
     let path = reshaped(from, to, c.routing, c.path.as_ref(), portion, p)?;
-    let (s0, s1) = attached_sides(from, to);
+    // A straight line's ends turn to face its bends, so they stay free to.
+    let (s0, s1) = if c.routing == Routing::Straight { (None, None) } else { attached_sides(from, to) };
     Some(Connector { from: pinned(c.from, s0), to: pinned(c.to, s1), routing: c.routing, path: Some(path), branch: c.branch })
 }
 
@@ -56,6 +60,41 @@ pub(super) fn reshape(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"id": id}))
 }
 
+/// `board.removeBend {id?, bend?}`.
+pub(super) fn remove_bend(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "board.removeBend";
+    require(s, cmd)?;
+    let id = req_targets(cmd, s, p)?.first().copied().ok_or_else(|| bad(cmd, "select a connector"))?;
+    let (id, mut c) = connector_of(cmd, s.doc()?, id)?;
+    let straight = c.routing == Routing::Straight;
+    let Some(ConnectorPath::Bends { at }) = c.path.as_mut().filter(|_| straight) else {
+        return Err(bad(cmd, "that connector has no bends of its own: only a straight line has them"));
+    };
+    match get(p, "bend").filter(|v| !v.is_null()) {
+        None => at.clear(),
+        Some(_) => {
+            let k = req_num(cmd, p, "bend")?;
+            if !(k >= 0.0 && k.fract() == 0.0 && k < at.len() as f64) {
+                return Err(bad(cmd, format!("that connector has no such bend (it has {})", at.len())));
+            }
+            at.remove(k as usize);
+        }
+    }
+    let left = at.len();
+    if left == 0 {
+        c.path = None;
+    }
+    place(s.doc_mut()?, id, c).ok_or_else(|| bad(cmd, "the ends can't be placed"))?;
+    Ok(json!({"id": id, "bends": left}))
+}
+
+/// The bend of straight connector `id` (or its label's) that path handle `portion` sits on, if it
+/// is one (else it adds a bend, or reshapes another style).
+pub fn bend_of(doc: &Document, id: NodeId, portion: usize) -> Option<usize> {
+    let (_, c) = connector_of("", doc, id).ok()?;
+    (c.routing == Routing::Straight && portion % 2 == 1).then_some(portion / 2)
+}
+
 /// The selected connector's path handles at `zoom`: the portion each moves and where it sits.
 pub fn selected_connector_handles(doc: &Document, sel: &[NodeId], zoom: f64) -> Vec<(usize, Point)> {
     let handles = || {
@@ -63,8 +102,13 @@ pub fn selected_connector_handles(doc: &Document, sel: &[NodeId], zoom: f64) -> 
         let (_, c) = connector_of("", doc, id).ok()?;
         let pts = route(doc, &c)?;
         let long = |i: usize| pts.windows(2).nth(i).is_some_and(|w| (w[1] - w[0]).hypot() * zoom >= MIN_RUN_PX);
-        let curved = c.routing == figcraft_doc::Routing::Curved;
-        Some(path_handles(&pts, c.routing).into_iter().filter(|(i, _)| curved || long(*i)).collect())
+        // A bend always shows; a handle to add one needs room on its run, as an elbow's run does.
+        let shown = |i: usize| match c.routing {
+            Routing::Curved => true,
+            Routing::Straight => i % 2 == 1 || long(i / 2),
+            Routing::Elbow => long(i),
+        };
+        Some(path_handles(&pts, c.routing).into_iter().filter(|(i, _)| shown(*i)).collect())
     };
     handles().unwrap_or_default()
 }

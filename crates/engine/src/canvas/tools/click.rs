@@ -1,4 +1,6 @@
-use super::handles::{PATH_REACH_PX, label_at, locked_in, path_candidates, readable_text_fills};
+use super::handles::{
+    PATH_REACH_PX, colours_along, fills_show_on, label_at, locked_in, path_candidates, readable_text_fills, readable_text_fills_over,
+};
 use super::{
     Affine, Document, Gesture, Node, NodeId, NodeKind, Point, PointerEvent, Rect, Result, Session, Sizing, TextAutoResize, TextData, TextPath,
     ToolId, frame_at, json, select_target, textedit, within_slop,
@@ -13,6 +15,15 @@ impl Session {
     /// a sticky or a shape on a board; editing the field like any text, its plugin told when editing
     /// ends). Whether it was taken.
     fn object_double_click(&mut self, doc: &Document, leaf: NodeId, sel: &[NodeId], p: Point, edits: bool) -> Result<bool> {
+        // A document is edited in its source: the Design panel's field takes the keys.
+        if edits
+            && matches!(self.tool.tool, ToolId::Move | ToolId::Scale)
+            && let Some(d) = crate::markdown_doc::document_of(doc, leaf)
+        {
+            self.set_selection(vec![d]);
+            self.request_ui("document.editSource", serde_json::json!({"id": d}));
+            return Ok(true);
+        }
         if matches!(self.tool.tool, ToolId::Move | ToolId::Scale) && self.board_double_click(doc, leaf, sel)? {
             return Ok(true);
         }
@@ -24,12 +35,30 @@ impl Session {
 
     /// A double-click on an edge handle of the one selected layer auto layout sizes: Hug contents
     /// on that axis for an auto layout frame, Fill container with Alt for a child of one (a
-    /// vertical edge sizes the width, a horizontal one the height). Whether it applied: on any
-    /// other layer, or off the edges, the double-click goes on as before.
+    /// vertical edge sizes the width, a horizontal one the height), and Auto width for a text layer
+    /// without it on its left or right edge. Whether it applied: on any other layer, or off the
+    /// edges, the double-click goes on as before.
     fn edge_double_click(&mut self, doc: &Document, sel: &[NodeId], ev: &PointerEvent) -> Result<bool> {
         let [id] = sel[..] else { return Ok(false) };
         let Some(super::Handle::Edge(edge)) = super::handles::handle_at(doc, sel, ev.p(), ev.zoom) else { return Ok(false) };
         let Some(n) = doc.node(id) else { return Ok(false) };
+        // Edges run top, right, bottom, left: the odd ones are vertical and size the width. While
+        // the text is being edited, a double-click selects a word instead. A text that fills its
+        // auto layout parent's width hugs its text too, or the parent would keep stretching it.
+        let fills = n.child_layout.sizing_h == Sizing::Fill;
+        if !ev.alt
+            && edge % 2 == 1
+            && n.kind.text().is_some_and(|t| t.auto_resize != TextAutoResize::WidthAndHeight || fills)
+            && self.ds()?.text_edit.is_none()
+        {
+            let mut props = serde_json::Map::new();
+            if fills {
+                props.insert("sizingH".to_string(), json!("hug"));
+            }
+            props.insert("textAutoResize".to_string(), json!("widthAndHeight"));
+            self.execute("node.set", &json!({"id": id, "props": props}))?;
+            return Ok(true);
+        }
         let applies = if ev.alt {
             !n.child_layout.absolute && n.parent.and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some())
         } else {
@@ -38,7 +67,6 @@ impl Session {
         if !applies {
             return Ok(false);
         }
-        // Edges run top, right, bottom, left: the odd ones are vertical and size the width.
         let mut props = serde_json::Map::new();
         props.insert(if edge % 2 == 1 { "sizingH" } else { "sizingV" }.to_string(), json!(if ev.alt { "fill" } else { "hug" }));
         self.execute("node.set", &json!({"id": id, "props": props}))?;
@@ -67,6 +95,20 @@ impl Session {
             self.request_ui("canvas.renameLabel", serde_json::json!({"id": id}));
             return Ok(());
         }
+        // A selected straight connector's bend goes, and the line runs straight there again; the
+        // second press began dragging it: undo that.
+        if edits
+            && matches!(self.tool.tool, ToolId::Move | ToolId::Scale)
+            && !(ev.shift || ev.cmd || ev.alt)
+            && crate::board::end_handle_at(&doc, &sel, ev.p(), ev.zoom).is_none()
+            && let Some((id, portion)) = crate::board::path_handle_at(&doc, &sel, ev.p(), ev.zoom)
+            && let Some(bend) = crate::board::bend_of(&doc, id, portion)
+        {
+            self.tool.gesture = Gesture::None;
+            self.cancel_interaction()?;
+            self.execute("board.removeBend", &serde_json::json!({"id": id, "bend": bend}))?;
+            return Ok(());
+        }
         // Quick clicks on a widget's clickable part are clicks, one by one.
         if edits
             && matches!(self.tool.tool, ToolId::Move | ToolId::Scale)
@@ -78,17 +120,21 @@ impl Session {
             self.widget_click(ev.p(), ev.tol() * 2.0)?;
             return Ok(());
         }
-        // The second press began a move, a resize, a shape or a marquee: a double-click isn't one.
-        if matches!(self.tool.gesture, Gesture::Move { .. } | Gesture::Resize { .. } | Gesture::Draw { .. } | Gesture::Marquee { .. }) {
+        // The second press began a move, a resize, a shape, a marquee or a connector's reshape: a
+        // double-click isn't one.
+        if matches!(
+            self.tool.gesture,
+            Gesture::Move { .. } | Gesture::Resize { .. } | Gesture::Draw { .. } | Gesture::Marquee { .. } | Gesture::Reshape { .. }
+        ) {
             self.tool.gesture = Gesture::None;
             self.tool.overlay.marquee = None;
             self.cancel_interaction()?;
         }
-        // An edge of an auto layout object's bounding box: Hug contents on that axis, with Alt
-        // Fill container ("Tip: Double-click the vertical or horizontal edge of an auto layout
-        // object's bounding box to set it to Hug contents." and "Hold ⌥ Option or Alt and
-        // double-click the vertical or horizontal edge of an auto layout object's bounding box to
-        // set it to Fill container.", Guide to auto layout).
+        // A fixed-width text layer's side edge: Auto width. An edge of an auto layout object's
+        // bounding box: Hug contents on that axis, with Alt Fill container ("Tip: Double-click the
+        // vertical or horizontal edge of an auto layout object's bounding box to set it to Hug
+        // contents." and "Hold ⌥ Option or Alt and double-click the vertical or horizontal edge of
+        // an auto layout object's bounding box to set it to Fill container.", Guide to auto layout).
         if edits && matches!(self.tool.tool, ToolId::Move | ToolId::Scale) && !(ev.shift || ev.cmd) && self.edge_double_click(&doc, &sel, ev)? {
             return Ok(());
         }
@@ -222,13 +268,15 @@ impl Session {
 
     pub(super) fn text_down(&mut self, ev: &PointerEvent) -> Result<()> {
         let ds = self.ds()?;
-        let (doc, page) = (ds.doc.clone(), ds.page);
         if let Some(te) = ds.text_edit.clone() {
-            if doc.world_bounds(te.id).is_some_and(|b| b.contains(ev.p())) {
+            if ds.doc.world_bounds(te.id).is_some_and(|b| b.contains(ev.p())) {
                 return self.text_click(te.id, ev, ev.shift);
             }
             textedit::end(self)?;
         }
+        // Read after the edit before ended: it may have taken an empty text box away.
+        let ds = self.ds()?;
+        let (doc, page) = (ds.doc.clone(), ds.page);
         // Clicking existing text edits it.
         if let Some(leaf) = self.hit(&doc, page, ev.p(), ev.tol() * 2.0)
             && doc.node(leaf).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)))
@@ -241,6 +289,12 @@ impl Session {
         // New text at the click (Figma puts the baseline-ish top-left there).
         let parent = frame_at(&doc, page, ev.p(), &[]).unwrap_or(page);
         let defaults = self.default_props.text.clone();
+        // Text put into an instance's slot is part of the step, as the slot takes it as its own
+        // content: an empty one left behind then puts the slot back as it was.
+        let in_slot = crate::components::slot_scope(&doc, parent).is_some_and(|s| crate::components::owning_instance(&doc, s).is_some());
+        if in_slot {
+            self.begin_interaction(ToolId::Text.label())?;
+        }
         let ds = self.ds_mut()?;
         let d = ds.doc_mut();
         let id = d.alloc_id();
@@ -253,9 +307,22 @@ impl Session {
             n.fills = fills;
         }
         d.insert(n, parent, None)?;
+        if in_slot {
+            // Goes in like a drop: the slot adopts it (filling with it, when set to), or its
+            // settings refuse it.
+            crate::normalize(d, &doc);
+            if let Some(why) = crate::components::slot_refusal(&doc, d, parent) {
+                self.cancel_interaction()?;
+                return Err(crate::EngineError::Disabled(ToolId::Text.label().into(), why));
+            }
+        }
+        let ds = self.ds_mut()?;
+        let d = ds.doc_mut();
         // Edit ▸ Set default properties from a text layer: its fills and font (best effort).
-        if let Some(defaults) = &defaults {
-            let _ = crate::cmd::edit::apply_copied_props("edit.setDefaultProperties", d, id, defaults);
+        if let Some(defaults) = &defaults
+            && let Err(e) = crate::cmd::edit::apply_copied_props("edit.setDefaultProperties", d, id, defaults)
+        {
+            log::warn!("default properties not applied to a new text layer: {e}");
         }
         let line = d.node_mut(id).map_or(14.0, |n| {
             if let Some((w, h)) = figcraft_text::auto_size(n) {
@@ -322,9 +389,9 @@ impl Session {
 
     /// A press with the Text on a path tool: on a path, a new empty text layer goes onto it,
     /// starting where it was pressed, and typing starts. The text takes the path layer's place,
-    /// geometry, transform, constraints and effects, and its fills when one of them shows; the path
-    /// layer is removed. Ending the edit with nothing typed puts the path back without an undo step
-    /// ([`textedit::end`]). Elsewhere a press does nothing.
+    /// geometry, transform, constraints and effects, and its fills when text in them shows where
+    /// it goes ([`fills_show_on`]); the path layer is removed. Ending the edit with nothing typed
+    /// puts the path back without an undo step ([`textedit::end`]). Elsewhere a press does nothing.
     pub(super) fn text_on_path_down(&mut self, ev: &PointerEvent) -> Result<()> {
         if let Some(te) = self.ds()?.text_edit.clone() {
             if self.ds()?.doc.world_bounds(te.id).is_some_and(|b| b.contains(ev.p())) {
@@ -352,12 +419,15 @@ impl Session {
             n.effects = pn.effects.clone();
             n.styles.effect = pn.styles.effect.clone();
         }
-        // A path drawn with a stroke only has no fill to give: the text gets the usual one.
-        let filled = pn.fills.iter().any(|f| f.visible);
+        // A path drawn with a stroke only has no fill to give, and text in a fill about the colour
+        // of what is behind it can't be seen (a new shape's grey on a light page): the text gets
+        // the usual one, readable on what is behind the path.
+        let behind = colours_along(&doc, pn, start, false, TextData::default().style.font_size, 0.0, 0.0);
+        let filled = fills_show_on(pn, &behind);
         if filled {
             n.fills = pn.fills.clone();
             n.styles.fill = pn.styles.fill.clone();
-        } else if let Some(fills) = readable_text_fills(d, parent) {
+        } else if let Some(fills) = readable_text_fills_over(&doc, &behind, parent) {
             n.fills = fills;
         }
         // As `text.onPath`: a binding goes with the list it binds into (`fill`, `fills`, `fills/N/…`).
@@ -395,8 +465,13 @@ impl Session {
         n.transform = pw.inverse() * Affine::translate((r.x0.round(), r.y0.round()));
         n.width = r.width().round().max(1.0);
         n.height = r.height().round().max(line);
-        n.child_layout.sizing_h = Sizing::Fixed;
-        n.child_layout.sizing_v = Sizing::Fixed;
+        // A side a slot set to fill (when it took the new layer) keeps filling it.
+        let l = &mut n.child_layout;
+        for s in [&mut l.sizing_h, &mut l.sizing_v] {
+            if *s != Sizing::Fill {
+                *s = Sizing::Fixed;
+            }
+        }
         if let NodeKind::Text(t) = &mut n.kind {
             t.auto_resize = TextAutoResize::None;
         }

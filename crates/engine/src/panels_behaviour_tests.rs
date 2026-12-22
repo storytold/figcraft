@@ -328,9 +328,10 @@ fn showing_hiding_and_locking_by_the_documented_rules() {
     ex(&mut s, "object.toggleLock", json!({"ids": [k.f], "locked": false}));
     click(&mut s, 180.0, 30.0);
     assert_eq!(s.selection(), [k.d], "unlocking the parent frees its layers");
-    // Silent (pinned): locking deselects; the panel can still select a locked layer.
+    // Locking keeps the selection (#3102); the panel can still select a locked layer.
     ex(&mut s, "object.toggleLock", json!({"ids": [k.d]}));
-    assert!(s.selection().is_empty(), "silent: locking a selected layer deselects it (pinned)");
+    assert_eq!(s.selection(), [k.d], "locking a selected layer keeps it selected");
+    ex(&mut s, "select.set", json!({"ids": []}));
     ex(&mut s, "select.set", json!({"ids": [k.d]}));
     assert_eq!(s.selection(), [k.d], "silent: a locked layer can still be selected from the panel (pinned)");
 }

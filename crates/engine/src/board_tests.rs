@@ -41,6 +41,17 @@ pub(crate) fn drawn(s: &Session, id: NodeId) -> Vec<Point> {
     network.vertices.iter().map(|v| w * v.point()).collect()
 }
 
+/// Fix connector `id`'s label at `w` × `h`, the size fonts would draw its text at (tests may have
+/// none, which leaves labels hugging nothing); the label's id.
+pub(crate) fn size_label(s: &mut Session, id: NodeId, (w, h): (f64, f64)) -> NodeId {
+    let label = crate::board::label_of(s.doc().unwrap(), id).unwrap();
+    let n = s.doc_mut().unwrap().node_mut(label).unwrap();
+    (n.width, n.height) = (w, h);
+    n.child_layout.sizing_h = figcraft_doc::Sizing::Fixed;
+    n.child_layout.sizing_v = figcraft_doc::Sizing::Fixed;
+    label
+}
+
 pub(crate) fn near(a: Point, b: Point) -> bool {
     (a - b).hypot() < 1e-6
 }
@@ -235,11 +246,11 @@ fn shapes_carry_text_and_change_outline() {
     let r = s.execute("board.shape", &json!({"shape": "diamond", "x": 0, "y": 0, "text": "Decide", "color": "green"})).unwrap();
     let sh = id(&r, "id");
     let n = node(&s, sh);
-    assert_eq!(n.board, Some(BoardItem::Shape { shape: BoardShape::Diamond }));
+    assert_eq!(outline(&n.board), Some(BoardShape::Diamond));
     assert_eq!(n.children.len(), 2);
     assert!(matches!(node(&s, n.children[0]).kind, NodeKind::Vector { .. }));
     s.execute("board.setStyle", &json!({"ids": [sh], "shape": "speechBubble", "fontSize": 24})).unwrap();
-    assert_eq!(node(&s, sh).board, Some(BoardItem::Shape { shape: BoardShape::SpeechBubble }));
+    assert_eq!(outline(&node(&s, sh).board), Some(BoardShape::SpeechBubble));
     assert_eq!(node(&s, id(&r, "text")).kind.text().unwrap().style.font_size, 24.0);
     s.execute("board.setColor", &json!({"ids": [sh], "color": "#FF0000"})).unwrap();
     assert_eq!(node(&s, n.children[0]).fills[0].solid_color().map(|c| c.to_hex()), Some("FF0000".into()));
@@ -252,18 +263,18 @@ fn every_shape_places_and_changes_with_undo() {
     let mut s = board();
     let err = s.execute("board.shape", &json!({"shape": "blob", "x": 0, "y": 0})).unwrap_err().to_string();
     assert!(err.contains("internalStorage"), "the error lists every shape: {err}");
-    for b in BoardShape::ALL {
+    for b in BoardShape::every() {
         let r = s.execute("board.shape", &json!({"shape": b.id(), "x": 0, "y": 0, "text": "Step"})).unwrap();
         let sh = id(&r, "id");
         let n = node(&s, sh);
-        assert_eq!(n.board, Some(BoardItem::Shape { shape: b }));
+        assert_eq!(outline(&n.board), Some(b));
         let NodeKind::Vector { network } = node(&s, n.children[0]).kind else { panic!("{}: no outline", b.id()) };
         assert!(!network.segments.is_empty(), "{}", b.id());
         let other = if b == BoardShape::Star { BoardShape::Hexagon } else { BoardShape::Star };
         s.execute("board.setStyle", &json!({"ids": [sh], "shape": other.id()})).unwrap();
-        assert_eq!(node(&s, sh).board, Some(BoardItem::Shape { shape: other }));
+        assert_eq!(outline(&node(&s, sh).board), Some(other));
         s.undo().unwrap();
-        assert_eq!(node(&s, sh).board, Some(BoardItem::Shape { shape: b }));
+        assert_eq!(outline(&node(&s, sh).board), Some(b));
     }
 }
 
@@ -404,6 +415,38 @@ fn stamps_stick_to_what_they_land_on() {
     assert_eq!(old, BoardItem::Stamp { stamp: Stamp::Heart, author: "Grace".into(), on: None });
 }
 
+/// A stamp beside its sticky in one section (as a board file's import leaves them) moves once with
+/// the section, still follows its sticky moved alone, and moved by itself within the section stays
+/// on what is under it there rather than the section.
+#[test]
+fn a_stamp_beside_its_object_in_a_section_moves_once() {
+    let mut s = board();
+    let a = id(&s.execute("board.sticky", &json!({"x": 0, "y": 0})).unwrap(), "id");
+    let st = id(&s.execute("board.stamp", &json!({"x": 50, "y": 50, "stamp": "heart"})).unwrap(), "id");
+    let doc = s.doc_mut().unwrap();
+    let page = doc.node(a).unwrap().parent.unwrap();
+    let section = doc.create(page, NodeKind::Section { contents_hidden: false }, "Ideas", -100.0, -100.0, 800.0, 800.0).unwrap();
+    doc.reparent(a, section, None).unwrap();
+    doc.reparent(st, section, None).unwrap();
+    assert!(matches!(node(&s, st).board, Some(BoardItem::Stamp { on: Some(on), .. }) if on == a));
+    let centre = |s: &Session| s.doc().unwrap().world_bounds(st).unwrap().center();
+    let was = centre(&s);
+    s.execute("transform.move", &json!({"ids": [section], "dx": 100, "dy": 0})).unwrap();
+    assert_eq!(centre(&s), Point::new(was.x + 100.0, was.y), "moved once, with the section");
+    s.execute("transform.move", &json!({"ids": [a], "dx": 0, "dy": 50})).unwrap();
+    assert_eq!(centre(&s), Point::new(was.x + 100.0, was.y + 50.0), "it follows its sticky");
+    // Moved by itself within the section, still over its sticky, it stays on the sticky (not the
+    // section around them both) and goes on following it.
+    s.execute("transform.move", &json!({"ids": [st], "dx": 10, "dy": 0})).unwrap();
+    assert_eq!(node(&s, st).parent, Some(section));
+    assert!(matches!(node(&s, st).board, Some(BoardItem::Stamp { on: Some(on), .. }) if on == a), "{:?}", node(&s, st).board);
+    s.execute("transform.move", &json!({"ids": [a], "dx": 0, "dy": 30})).unwrap();
+    assert_eq!(centre(&s), Point::new(was.x + 110.0, was.y + 80.0), "it still follows its sticky");
+    // Moved off the sticky within the section, it sits on nothing beside it.
+    s.execute("transform.move", &json!({"ids": [st], "dx": 400, "dy": 0})).unwrap();
+    assert!(matches!(node(&s, st).board, Some(BoardItem::Stamp { on: None, .. })), "{:?}", node(&s, st).board);
+}
+
 #[test]
 fn the_sticky_and_connector_tools() {
     let mut s = board();
@@ -495,8 +538,8 @@ fn board_commands_survive_junk() {
             let mut s = board();
             let a = s.execute("board.sticky", &json!({"x": 0, "y": 0})).unwrap()["id"].clone();
             let b = s.execute("board.shape", &json!({"x": 300, "y": 0})).unwrap()["id"].clone();
-            let _ = s.execute("board.connector", &json!({"from": a, "to": b, "label": "x"}));
-            let _ = s.execute("board.codeBlock", &json!({"x": 0, "y": 300, "text": "a\nb"}));
+            s.execute("board.connector", &json!({"from": a, "to": b, "label": "x"})).unwrap();
+            s.execute("board.codeBlock", &json!({"x": 0, "y": 300, "text": "a\nb"})).unwrap();
             if let Err(EngineError::Internal { cmd, msg }) = s.execute(cmd, j) {
                 panic!("{cmd} panicked on {j}: {msg}");
             }
@@ -511,8 +554,8 @@ fn board_commands_survive_junk() {
             let mut s = board();
             let a = s.execute("board.sticky", &json!({"x": 0, "y": 0})).unwrap()["id"].clone();
             let b = s.execute("board.stamp", &json!({"x": 300, "y": 0})).unwrap()["id"].clone();
-            let _ = s.execute("board.connector", &json!({"from": a, "to": b}));
-            let _ = s.execute("board.codeBlock", &json!({"x": 0, "y": 300, "text": "a\nb"}));
+            s.execute("board.connector", &json!({"from": a, "to": b})).unwrap();
+            s.execute("board.codeBlock", &json!({"x": 0, "y": 300, "text": "a\nb"})).unwrap();
             if let Err(EngineError::Internal { cmd, msg }) = s.execute(spec.id, j) {
                 panic!("{cmd} panicked on {j}: {msg}");
             }
@@ -566,4 +609,12 @@ fn a_copy_of_joined_objects_joins_the_copies() {
     });
     let k = k.unwrap();
     assert!(pasted.contains(&k.from.node().unwrap()) && pasted.contains(&k.to.node().unwrap()), "{k:?} {pasted:?}");
+}
+
+/// The outline of a board shape item, whatever else it keeps (`fit`).
+fn outline(b: &Option<BoardItem>) -> Option<BoardShape> {
+    match b {
+        Some(BoardItem::Shape { shape, .. }) => Some(*shape),
+        _ => None,
+    }
 }

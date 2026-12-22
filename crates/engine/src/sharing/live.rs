@@ -36,6 +36,8 @@
 //! Cursor chat (`collab.cursorChat`) and spotlights (`collab.spotlight`) travel as signals:
 //! short-lived presence the host passes on to everyone, never stored. A spotlight makes everyone
 //! follow the person who started it; moving your own view stops following, as with any follow.
+//! High-fives (`collab.highFive`, or a wave of the pointer next to someone's cursor) travel the
+//! same way.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -59,31 +61,41 @@ use crate::params::{get, num, req_string, string};
 use crate::tools::ToolId;
 use crate::{DocState, EngineError, Result, Session, TextEdit, ViewState, bad, spec};
 
+mod branch_versions;
 mod branches;
+mod embed;
 mod events;
+mod high_five;
 mod host;
 mod join;
 mod sync;
 mod types;
 
+pub use high_five::{HIGH_FIVE_CLAP, HIGH_FIVE_FADE, HIGH_FIVE_WAIT, Hand, Hands, WAVE_NEAR, Wave};
 use host::unavailable;
 pub use host::{MAX_REPORT, hosting_json, with_key};
 pub(crate) use host::{clean_shared, share_answer};
-pub(crate) use join::start_join;
 pub use join::{can_remove_people, specs};
+pub(crate) use join::{join_library_main, start_join};
 pub use types::{
     Bind, DEFAULT_SERVER, Event, HostOptions, HttpResponse, LiveLink, MAX_NAME, MAX_PEERS, MAX_SELECTION, MAX_WEB_BYTES, NO_HOSTING, NO_HTTP,
     NO_SESSION, NO_WEB, NetReply, NetRequest, ONLINE_OFF, PEOPLE, PageInfo, PublishOptions, Published, Role, SessionId, SessionInfo, Share, Shared,
     SharedLink, Status, TOO_LARGE_TO_JOIN, Upload, Via, WayIn, WebPage, join_target, parse_color,
 };
 
-/// The view a follow last applied: any other view means the user moved.
+/// The view a follow last applied, and the canvas size it was fitted to: any other view means the
+/// user moved; another size (the canvas got its first size, or the window was resized) fits it again.
+/// `from` is the peer's viewport it showed: until that changes, news from the session (a cursor,
+/// a selection) leaves the view as it is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FollowedView {
+    from: (NodeId, f64, f64, f64, f64),
     page: NodeId,
     cx: f64,
     cy: f64,
     zoom: f64,
+    vw: f64,
+    vh: f64,
 }
 
 /// One live session (see the module docs): a document's, or a join on its way to its own tab.
@@ -138,6 +150,23 @@ pub struct Live {
     pub spotlight: Option<u32>,
     /// You spotlight: everyone follows you.
     pub spotlighting: bool,
+    /// You already followed the spotlighter by hand when their spotlight started (with
+    /// `pref.followSpotlight` off): that follow outlasts the spotlight.
+    follow_kept: bool,
+    /// The host passes high-fives on (it said so after its `ready`; a host that reads signals but
+    /// is older than high-fives doesn't).
+    pub high_fives: bool,
+    /// The host reads layer tokens (it said so with `ready_for(nodeGuid)`): this session's sync
+    /// client sends token properties from then on. Kept on the session, not just the client, so
+    /// a client replaced by a welcome inherits it for the same connection (and a signal that
+    /// lands before its welcome isn't lost).
+    pub server_reads_guid: bool,
+    /// The host reads groups' repeats (it said so with `ready_for(repeat)`), kept as
+    /// [`server_reads_guid`](Self::server_reads_guid) is: until then a repeat edit couldn't reach
+    /// it, so the app refuses one.
+    pub server_reads_repeat: bool,
+    /// The hands raised for high-fives, yours among them (under your client id).
+    pub hands: Hands,
     /// The branches of the session's file made or last updated from main in this session: every
     /// layer of their base was in it (see [`crate::branches`]).
     branch_bases: BTreeSet<String>,
@@ -145,6 +174,10 @@ pub struct Live {
     pub shared_branches: bool,
     /// Synced replicas of each shared branch on this client.
     branch_replicas: BTreeMap<String, branches::SyncedBranch>,
+    /// The server syncs shared branches' version histories (it said so after the welcome).
+    pub shared_versions: bool,
+    /// What this client knows of each shared branch's history on the server.
+    branch_histories: BTreeMap<String, branch_versions::KnownHistory>,
     /// Shared-branch merges waiting for their main `ClientMsg::Changes` batch (`batch_id`) to be
     /// accepted by the server before marking the branch `Merged` (`batch_id` -> `branch_id`).
     pending_merges: BTreeMap<u64, String>,
@@ -160,6 +193,18 @@ pub struct Live {
     unconfirmed_since: Option<web_time::Instant>,
     /// A publish stopped before the server had the file: its failure is the upload's.
     publish_failed: bool,
+    /// The layer the join link named (`&node=`): the file opens on it when it first arrives.
+    open_on: Option<NodeId>,
+    /// Go to main component started this join on a team library's main (`open_on`).
+    library_main: Option<LibraryMain>,
+}
+
+/// Where Go to main component on a team library's instance came from: the instance in the tab
+/// with uid `from`, and the library's name, for a main the file no longer has.
+struct LibraryMain {
+    from: u64,
+    instance: NodeId,
+    name: String,
 }
 
 /// What's kept of a session you joined once it can't go on by itself. The tab stays yours to work
@@ -194,6 +239,7 @@ impl Live {
     /// Stop following. False when you weren't following anyone.
     fn unfollow(&mut self) -> bool {
         self.followed = None;
+        self.follow_kept = false;
         self.follow.take().is_some()
     }
 
@@ -345,6 +391,9 @@ pub struct Lives {
     /// Recovery copies of your online files waiting for their file to arrive from its server
     /// (`collab.recoverFile`).
     pub(crate) recovering: Vec<crate::online::Recovering>,
+    /// Team library fetches a server's notice asked for that waited for an earlier check to finish
+    /// (sent from [`Session::live_poll`]).
+    pub(crate) library_notices: Vec<(String, LibraryReq)>,
 }
 
 impl Lives {
@@ -464,8 +513,20 @@ impl Lives {
         }
     }
 
-    /// Messages for session `id`'s server, in order.
+    /// Messages for session `id`'s server, in order. Every message goes through the session
+    /// client's outgoing negotiation first (token properties stripped until the server said it
+    /// reads them), so branch and branch-version sends — which bypass the client's own flush —
+    /// are covered too.
     fn send(&mut self, id: SessionId, msgs: impl IntoIterator<Item = ClientMsg>) {
+        let msgs: Vec<ClientMsg> = {
+            let client = self.sessions.get(&id).and_then(|l| l.client.as_ref());
+            msgs.into_iter()
+                .map(|m| match client {
+                    Some(c) => c.outgoing(m),
+                    None => m,
+                })
+                .collect()
+        };
         if let Some(l) = self.link.as_mut() {
             for m in msgs {
                 l.send(id, m);
@@ -541,6 +602,10 @@ pub fn editing_hint(names: &[&str]) -> Option<String> {
         [first, rest @ ..] => format!("{first} and {} others are {verb}", rest.len()),
     })
 }
+
+/// The end of the message saying someone started a spotlight you don't follow
+/// (`pref.followSpotlight` off): their name comes before it, and the UI says it in its language.
+pub const SPOTLIGHTING_SUFFIX: &str = " is spotlighting";
 
 /// Why team libraries aren't available (no network link, or the browser build).
 pub const NO_TEAM_LIBRARIES: &str = "team libraries on a server need the desktop app or the MCP server";

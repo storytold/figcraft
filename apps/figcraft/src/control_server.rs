@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use figcraft_engine::events::{self, EventLog};
-use figcraft_engine::file_access::Roots;
+use figcraft_engine::file_access::{Access, Roots};
 use figcraft_ui_egui::{ControlReply, ControlRequest, RequestGate, RequestState};
 use serde_json::{Value, json};
 
@@ -250,12 +250,20 @@ fn spawn_connection(
         let Some((i, _)) = longest else { return };
         let _ = workers.swap_remove(i).stream.shutdown(Shutdown::Both);
     }
-    let Ok(handle) = stream.try_clone() else { return };
+    let handle = match stream.try_clone() {
+        Ok(handle) => handle,
+        Err(error) => {
+            log::warn!("control connection: can't keep a handle on the socket: {error}");
+            return;
+        }
+    };
     let idle: Idle = Arc::new(Mutex::new(Some(Instant::now())));
     let (budget, mine, token, roots, waiting) = (budget.clone(), idle.clone(), gates.token.clone(), gates.roots.cloned(), gates.waiting.clone());
     match std::thread::Builder::new().name("figcraft-control-conn".into()).spawn(move || {
         let close = stream.try_clone();
-        let _ = serve_with_events(stream, Some(&token), roots, Some(&waiting), queue, ctx, events, &budget, &mine, timeout);
+        if let Err(error) = serve_with_events(stream, Some(&token), roots, Some(&waiting), queue, ctx, events, &budget, &mine, timeout) {
+            log::debug!("control connection ended: {error}");
+        }
         // The worker keeps a handle on the socket until the next connection reaps it: close it now,
         // so a connection that ended (a silent one at the token wait) ends for its client too.
         if let Ok(close) = close {
@@ -394,7 +402,13 @@ fn serve_with_events(
             writeln!(out, "{}", json!({"id": null, "ok": false, "error": "message too large"}))?;
             break;
         }
-        let Ok(line) = std::str::from_utf8(&line) else { break };
+        let line = match std::str::from_utf8(&line) {
+            Ok(line) => line,
+            Err(error) => {
+                log::debug!("control connection: closing on a line that is not UTF-8: {error}");
+                break;
+            }
+        };
         if line.trim().is_empty() {
             // Blank lines can't hold a connection open past the token wait.
             if !shown {
@@ -554,15 +568,27 @@ pub fn forward_agents(
                     return;
                 }
                 let waits = request.deadline.map_or(TIMEOUT, |at| at.saturating_duration_since(Instant::now())).min(MAX_TIMEOUT);
-                let reply = if request.method == "events.poll" {
-                    match event_poll(&events, &request.params) {
-                        Ok(result) => json!({"ok": true, "result": result}),
-                        Err(error) => json!({"ok": false, "error": error}),
-                    }
+                // Every request `figcraft-cli mcp` sends comes wrapped with its roots, `events.poll` too.
+                let (params, within) = figcraft_engine::file_access::unwrap_within(request.params);
+                let reply = if request.method == figcraft_engine::file_access::WITHIN_PROBE {
+                    json!({"ok": true, "result": {"within": true}})
                 } else {
-                    let ui = Ui { queue: &queue, ctx: &ctx, waiting: Some(&gates) };
-                    match ui.run(Value::Null, request.method, request.params, roots(), waits, &|| {}) {
-                        Ran::Reply(reply) | Ran::Full(reply) | Ran::Stopped(reply) => reply,
+                    // The roots this request runs under, resolved once: a request that names the
+                    // roots its sender was given runs only while these lie inside them (rule 18),
+                    // `events.poll` too, as the log reports on the window's documents.
+                    let roots = roots();
+                    match within.map(|within| figcraft_engine::file_access::lies_within(roots.as_deref(), &within)) {
+                        Some(Err(error)) => json!({"ok": false, "error": error}),
+                        _ if request.method == "events.poll" => match event_poll_scoped(&events, &params, roots.as_deref()) {
+                            Ok(result) => json!({"ok": true, "result": result}),
+                            Err(error) => json!({"ok": false, "error": error}),
+                        },
+                        _ => {
+                            let ui = Ui { queue: &queue, ctx: &ctx, waiting: Some(&gates) };
+                            match ui.run(Value::Null, request.method, params, roots, waits, &|| {}) {
+                                Ran::Reply(reply) | Ran::Full(reply) | Ran::Stopped(reply) => reply,
+                            }
+                        }
                     }
                 };
                 // The client may have gone meanwhile: nobody to tell.
@@ -578,11 +604,35 @@ pub fn forward_agents(
 
 /// `events.poll {after?, timeoutMs?, topics?, limit?}`: read the shared log, waiting up to 25 s.
 fn event_poll(log: &EventLog, params: &Value) -> Result<Value, String> {
-    let after = params.get("after").and_then(Value::as_u64).unwrap_or(0);
+    event_poll_scoped(log, params, None)
+}
+
+fn event_poll_scoped(log: &EventLog, params: &Value, roots: Option<&Roots>) -> Result<Value, String> {
+    let mut after = params.get("after").and_then(Value::as_u64).unwrap_or(0);
     let timeout = params.get("timeoutMs").and_then(Value::as_u64).unwrap_or(20_000).min(25_000);
     let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(100).clamp(1, 1000) as usize;
     let topics = events::topics(params.get("topics"))?;
-    let result = log.poll(after, &topics, limit, Duration::from_millis(timeout));
+    let timeout = Duration::from_millis(timeout);
+    let deadline = Instant::now() + timeout;
+    let initial_latest = roots.map(|_| log.latest()).unwrap_or(0);
+    let mut dropped = 0;
+    let result = loop {
+        let mut page = log.poll(after, &topics, limit, deadline.saturating_duration_since(Instant::now()));
+        let Some(roots) = roots else { break page };
+        dropped += page.dropped;
+        page.dropped = dropped;
+        if page.events.is_empty() {
+            break page;
+        }
+        // Check paths outside the log lock. A page of hidden events must neither consume
+        // the caller's limit nor wake a long poll before a readable event arrives. The file the
+        // event's document came from, as resolved then, is checked, not where links lead now.
+        page.events.retain(|e| e.located.as_deref().is_some_and(|p| roots.holds(p, Access::Read)));
+        if !page.events.is_empty() || (Instant::now() >= deadline && page.cursor >= initial_latest) {
+            break page;
+        }
+        after = page.cursor;
+    };
     serde_json::to_value(result).map_err(|e| format!("serialize events: {e}"))
 }
 

@@ -866,6 +866,52 @@ fn variant_combinations_order_default_and_conflicts() {
     healthy(&s);
 }
 
+#[test]
+fn a_variant_name_without_a_value_is_reported_until_renamed() {
+    let mut s = Session::new();
+    let v: Vec<NodeId> = ["State=Idle", "State=Busy"]
+        .iter()
+        .enumerate()
+        .map(|(k, name)| {
+            let f = idv(&ex(&mut s, "frame.create", json!({"x": k as f64 * 100.0, "y": 0, "width": 80, "height": 40, "name": name})));
+            idv(&ex(&mut s, "component.create", json!({"ids": [f]})))
+        })
+        .collect();
+    let set = idv(&ex(&mut s, "component.combineVariants", json!({"ids": v.clone()})));
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": set, "x": 0, "y": 300})));
+    let props = |s: &mut Session| ex(s, "component.properties", json!({"id": set}));
+    assert_eq!(props(&mut s)["malformed"], json!([]));
+    // "Busy" alone names no property: the set reports it and Busy is no longer offered.
+    ex(&mut s, "node.set", json!({"ids": [v[1]], "props": {"name": "Busy"}}));
+    let p = props(&mut s);
+    assert_eq!(p["malformed"], json!([v[1].0]), "{p}");
+    assert_eq!(p["conflicts"], json!([]), "a lone malformed name is not a conflict");
+    assert_eq!(p["properties"][0]["options"], json!(["Idle"]), "{p}");
+    ex(&mut s, "node.set", json!({"ids": [v[0]], "props": {"name": "Idle"}}));
+    assert_eq!(props(&mut s)["malformed"], json!([v[0].0, v[1].0]));
+    ex(&mut s, "node.set", json!({"ids": [v[0]], "props": {"name": "State=Idle"}}));
+    assert_eq!(props(&mut s)["malformed"], json!([v[1].0]));
+    // Restoring Busy clears the remaining diagnostic and makes it selectable again.
+    ex(&mut s, "node.set", json!({"ids": [v[1]], "props": {"name": "State=Busy"}}));
+    let p = props(&mut s);
+    assert_eq!(p["malformed"], json!([]), "{p}");
+    assert_eq!(p["properties"][0]["options"], json!(["Idle", "Busy"]), "{p}");
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"State": "Busy"}}));
+    assert_eq!(component_of(&s, i), v[1]);
+    // Naming a property twice keeps only the last value, so Busy can't be reached either.
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"State": "Idle"}}));
+    ex(&mut s, "node.set", json!({"ids": [v[1]], "props": {"name": "State=Busy, State=Hover"}}));
+    assert_eq!(props(&mut s)["malformed"], json!([v[1].0]), "a repeated property is reported");
+    ex(&mut s, "node.set", json!({"ids": [v[1]], "props": {"name": "State=Busy"}}));
+    assert_eq!(props(&mut s)["malformed"], json!([]));
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"State": "Busy"}}));
+    assert_eq!(component_of(&s, i), v[1]);
+    // Deleting the last variant property names every variant "Default": nothing to rename.
+    ex(&mut s, "component.deleteProperty", json!({"id": set, "name": "State"}));
+    assert_eq!(props(&mut s)["malformed"], json!([]), "a set without variant properties reports none");
+    healthy(&s);
+}
+
 /// Components "From" and "To" with layers named alike ("Bg" rectangle, "Title" text) and one only
 /// "From" has ("Mark"); an instance of From with overrides on all three. Returns (from, to, inst).
 fn swap_kit(s: &mut Session) -> (NodeId, NodeId, NodeId) {
@@ -1504,6 +1550,42 @@ fn create_set_refuses_every_ineligible_selection_and_leaves_the_document_alone()
         assert_create_set_refused(&mut s, &[ok, bad]);
         assert_create_set_refused(&mut s, &[bad]);
     }
+}
+
+/// Create component on a layer that already is a component or a component set is refused instead
+/// of wrapping it in a second main (#892), and isn't offered; other selections still are.
+#[test]
+fn create_component_refuses_a_component_or_set_already_made() {
+    use crate::cmd::component::can_create;
+    let mut s = Session::new();
+    let frames = named_frames(&mut s, &["A", "B", "C"], false);
+    let comp = id_of(&s.execute("component.create", &json!({"ids": [frames[0]]})).unwrap()["id"]).unwrap();
+    let set_frames = named_frames(&mut s, &["V1", "V2"], false);
+    let set = id_of(&s.execute("component.createSet", &json!({"ids": set_frames})).unwrap()["id"]).unwrap();
+    let variant = s.doc().unwrap().node(set).unwrap().children[0];
+    assert!(can_create(s.doc().unwrap(), &[frames[1]]));
+    assert!(can_create(s.doc().unwrap(), &[comp, frames[1]]), "several layers are still wrapped in one");
+    assert!(!can_create(s.doc().unwrap(), &[]));
+    for (what, ids) in [("component", vec![comp]), ("same component twice", vec![comp, comp]), ("set", vec![set]), ("variant", vec![variant])] {
+        assert!(!can_create(s.doc().unwrap(), &ids), "{what}: not offered");
+        let before = s.doc().unwrap().node_count();
+        let err = s.execute("component.create", &json!({"ids": ids})).unwrap_err();
+        assert!(matches!(err, crate::EngineError::Disabled(..)), "{what}: {err:?}");
+        assert_eq!(s.doc().unwrap().node_count(), before, "{what}: nothing wrapped");
+    }
+    // Create multiple components makes one of each layer: not offered, and refused, once one is a component.
+    use crate::cmd::component::can_create_multiple;
+    assert!(can_create_multiple(s.doc().unwrap(), &[frames[1], frames[2]]));
+    assert!(!can_create_multiple(s.doc().unwrap(), &[]));
+    assert!(!can_create_multiple(s.doc().unwrap(), &[comp, frames[1]]));
+    let before = s.doc().unwrap().node_count();
+    assert!(s.execute("component.createMultiple", &json!({"ids": [frames[1], comp]})).is_err());
+    assert_eq!(s.doc().unwrap().node_count(), before, "nothing made");
+    assert!(matches!(s.doc().unwrap().node(frames[1]).unwrap().kind, NodeKind::Frame), "the layer before it is left as it was");
+    // Made from the selection it leaves, a second Create component changes nothing either.
+    s.set_selection(vec![comp]);
+    assert!(s.execute("component.create", &json!({})).is_err());
+    assert!(s.doc().unwrap().node(comp).unwrap().parent.is_some_and(|p| s.doc().unwrap().node(p).is_some_and(|n| n.is_page())));
 }
 
 /// A command that fails leaves no trace: the checks before the creation loop catch every

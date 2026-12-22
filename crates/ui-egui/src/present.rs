@@ -27,7 +27,7 @@ use egui::{Align2, Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, StrokeK
 use figcraft_color::{Color, Paint, PaintKind};
 use figcraft_doc::proto::{
     Action, Device, DeviceColor, Direction, Easing, KeyMods, Overflow, OverlayAnchor, OverlayPosition, PrototypeSettings, ScrollPosition, Transition,
-    Trigger,
+    Trigger, match_layers,
 };
 use figcraft_doc::{Document, HConstraint, Node, NodeId, NodeKind, VConstraint};
 use figcraft_geom::{Affine, Point};
@@ -37,7 +37,7 @@ use crate::FigApp;
 use crate::a11y::Tip;
 use crate::i18n::{tr, tr_noop};
 use crate::icons::{self, Icon};
-use crate::theme::{ACCENT, Tokens, regular, semibold};
+use crate::theme::{Tokens, regular, semibold};
 use crate::widgets;
 
 mod actions;
@@ -45,23 +45,36 @@ mod chrome;
 mod detail;
 mod device;
 mod draw;
+mod flow_text;
 mod input;
 mod layout;
+mod media;
 mod navigate;
 mod player;
 mod scroll;
 mod transition;
 
 #[cfg(test)]
+mod picture_tests;
+
+#[cfg(test)]
 use chrome::choose_device;
-pub use chrome::{Pane, PresentTab, pane_id, show, show_pane};
+#[cfg(test)]
+pub(crate) use chrome::{COMMENTS_W, side_layout};
+pub use chrome::{Pane, PresentTab, PresentWindow, open_window, pane_id, show, show_pane, show_window};
+#[cfg(test)]
+pub(crate) use chrome::{own_title_bar, pane_captions, pane_title_bar, pane_window};
+#[cfg(test)]
+use figcraft_doc::proto::name_path;
+pub(crate) use flow_text::flow_description_plain;
 pub use layout::Place;
 #[cfg(test)]
 use layout::{FULL, layout};
+pub use navigate::flow_frames;
 #[cfg(test)]
 use navigate::next_delay;
 pub use scroll::{apply_scroll, fit_viewport, fling_axis, page_settings, raise_fixed, rubber_band, scroll_range, scroll_range_in, viewport};
-pub use transition::{FramePlacement, direction_vec, lerp_transform, match_layers, name_path, overlay_rect, smart_interpolate, transition_frames};
+pub use transition::{FramePlacement, direction_vec, lerp_transform, overlay_rect, smart_interpolate, transition_frames};
 
 /// A mouse trigger waiting out its delay: interaction `k` of `node`, hit at `rect` while `root`
 /// (the screen or the top overlay) showed; due at `due` on the player's clock.
@@ -72,6 +85,35 @@ struct Waiting {
     rect: Option<Rect>,
     root: NodeId,
     due: f64,
+}
+
+/// A key or controller button held down in the player: its name (and the keyboard's key, none for
+/// a controller button), the modifiers held as it went down, since when (the player's clock), and
+/// the key/gamepad presses with a hold time it has fired.
+#[derive(Clone, Debug)]
+struct Held {
+    name: String,
+    key: Option<egui::Key>,
+    mods: KeyMods,
+    since: f64,
+    fired: Vec<(NodeId, usize)>,
+    /// The prototype took it as it went down (it has a press or release on it then; a controller
+    /// button always): only then do its hold times and release play, and its repeats are the
+    /// player's too. One that went down as the editor's stays the editor's until let go of.
+    owned: bool,
+}
+
+/// A key or controller button going down or up in the player: its name, the keyboard's key and
+/// modifiers (none for a controller button), and when (the player's clock).
+#[derive(Clone, Debug)]
+struct KeyEvent {
+    name: String,
+    key: Option<(egui::Key, egui::Modifiers)>,
+    down: bool,
+    at: f64,
+    /// The prototype took it from the editor as it arrived (a controller button always is). One
+    /// left to the editor then is never played by the prototype later, so a key can't act twice.
+    claimed: bool,
 }
 
 /// A page in the player's history (what Back returns to, and how).
@@ -109,6 +151,13 @@ struct FrameTex {
     tex: egui::TextureHandle,
     /// Page-space rect the texture covers.
     bounds: figcraft_geom::Rect,
+    /// The document a whole-frame texture was drawn from: a later revision that draws the frame the
+    /// same way keeps the texture ([`same_picture`]). None for a detail.
+    doc: Option<Arc<Document>>,
+    /// The text layout generation the texture was drawn with (see [`layout_generation`]).
+    fonts: u64,
+    /// The presenter's texture counter when the texture was last drawn or kept (see [`Presenter::evict_textures`]).
+    used: u64,
 }
 
 /// A transition in progress from a captured state to the current one.
@@ -123,6 +172,8 @@ struct Anim {
     /// Started by a drag: while the pointer stays down the transition follows it (where the drag
     /// began, the unit vector it moves along and the distance that completes it, screen points).
     follow: Option<(Pos2, Vec2, f32)>,
+    /// A frame of it has been drawn (a Smart Animate's clock starts once its first frame is ready).
+    shown: bool,
 }
 
 /// What a wheel or drag scrolls: a frame with overflow (offsets in page units), or the whole view
@@ -211,7 +262,8 @@ pub struct PresentView {
     pub scale: PresentScale,
     /// Draw the device's body around its screen.
     pub device_frame: bool,
-    /// Show the comments on the presented frame (Shift+C).
+    /// The comment mode (C, Shift+C): pins on the presented frame, a click there places a comment,
+    /// and the comments sidebar lists the threads on the flow's screens.
     pub comments: bool,
     /// A click where nothing reacts flashes the hotspots (the layers with interactions).
     pub hotspot_hints: bool,
@@ -291,8 +343,22 @@ pub struct Presenter {
     scroll_anim: Option<ScrollAnim>,
     anim: Option<Anim>,
     anim_tex: Option<egui::TextureHandle>,
+    /// The fraction of the device resolution smart-animate frames are rendered at, so a heavy
+    /// frame still renders within [`draw::ANIM_FRAME_MS`] and the motion keeps its in-between
+    /// frames (see [`draw::next_anim_detail`]). Kept from one transition to the next.
+    anim_detail: f64,
+    /// Tests: the milliseconds a smart-animate frame takes at a resolution, in place of the
+    /// measured time.
+    #[cfg(test)]
+    anim_cost: Option<fn(f64) -> f64>,
+    /// Tests: every image the player uploads to draw, in order: a smart-animate frame (None) or a
+    /// screen's texture.
+    #[cfg(test)]
+    uploaded: Vec<(Option<NodeId>, egui::ColorImage)>,
     temp: Option<Temp>,
     textures: HashMap<NodeId, FrameTex>,
+    /// Counts the whole-frame textures drawn or kept, for the least recently used to be let go.
+    texture_tick: u64,
     /// The part of the presented frame in view, drawn at device scale over the (capped) whole-frame
     /// texture; `bounds` is the page area it covers.
     detail: Option<(NodeId, FrameTex)>,
@@ -303,10 +369,17 @@ pub struct Presenter {
     /// The page area in view and the pixel scale it was drawn at last frame: a change is motion,
     /// which the detail waits out.
     last_view: Option<(figcraft_geom::Rect, f64)>,
+    /// Where the pointer is this frame on the page of each root shown (the screen and its open
+    /// overlays, each placed on its own): what their code shaders read as `pointer`.
+    pointers: Vec<(NodeId, Point)>,
     /// Small current-screen preview in the full-window bar, cached until its content changes.
     bar_thumb: Option<(NodeId, usize, egui::TextureHandle)>,
     arrived: f64,
     delays_fired: HashSet<(NodeId, usize)>,
+    /// Video layers whose playback an action changed (videos start over when a screen shows).
+    media: HashMap<NodeId, media::Media>,
+    /// How many times each video trigger (layer, interaction) had come round at the last look.
+    media_seen: HashMap<(NodeId, usize), u64>,
     /// When each instance last changed variant (Change to): its After delay timers count from then.
     swapped: HashMap<NodeId, f64>,
     /// Mouse triggers waiting out their delay.
@@ -357,14 +430,81 @@ pub struct Presenter {
     sections: HashMap<NodeId, NodeId>,
     /// The frame shown last, where it was placed and what it could draw into (comment pins go there).
     shown: Option<(NodeId, Place, Rect)>,
-    /// Controller buttons pressed since the last frame (as key trigger names), for the next frame.
-    pub pads: Vec<String>,
+    /// Last frame painted visibly, including an incoming screen partway through a transition.
+    visible_frame: Option<NodeId>,
+    /// Controller buttons pressed (true) and let go of (false) since the last frame, in order (as
+    /// key trigger names), for the next frame.
+    pub pads: Vec<(String, bool)>,
+    /// Keys and controller buttons going down and up, in order, that the player hasn't played yet
+    /// (one interaction fires a frame: the rest wait for the next).
+    key_queue: Vec<KeyEvent>,
+    /// The keys and controller buttons held down, for key/gamepad hold times and releases.
+    held: Vec<Held>,
     /// The prototype has gamepad triggers: the player polls the controllers.
     uses_pads: bool,
     /// The controller buttons held at the last poll (bit i: standard layout index i).
     pads_held: u32,
-    /// Clicks on widgets' clickable parts (widget, target), for [`Presenter::click_widgets`].
-    widget_clicks: Vec<(NodeId, String)>,
+    /// Clicks on widgets' clickable parts and values typed into their fields, in the order they
+    /// happened, for [`Presenter::click_widgets`].
+    widget_events: Vec<WidgetEvent>,
+    /// The widget field being typed in (a click on it starts it).
+    field_edit: Option<FieldEdit>,
+    /// The timers widgets asked for on the player's copy (those that fire while presenting).
+    widget_timers: figcraft_engine::widgets::CopyTimers,
+}
+
+/// What the player hands a widget's plugin after the frame.
+#[derive(Clone, Debug, PartialEq)]
+enum WidgetEvent {
+    /// A click on a clickable part: the widget and its target.
+    Click(NodeId, String),
+    /// A value typed into a field: the field's text layer and the value.
+    Text(NodeId, String),
+    /// Typing starts in a field once what came before it ran: the widget, the field's name and
+    /// which of its layers (see [`figcraft_engine::widgets::field_place`]), found again in the
+    /// widget as those callbacks redrew it.
+    Edit(NodeId, String, usize),
+}
+
+/// A widget's editable field typed in in the prototype: a text box over it, with the field's
+/// placeholder, length and single line. Ending it sends the value to the widget's plugin on the
+/// prototype's own copy, as a click on a widget does.
+pub(crate) struct FieldEdit {
+    /// The field's text layer.
+    layer: NodeId,
+    value: String,
+    /// The value it had: ending with it unchanged calls nothing, as on the canvas.
+    was: String,
+    options: figcraft_engine::widgets::FieldOptions,
+    /// The box takes the keyboard on its first frame.
+    focus: bool,
+    /// The box had the keyboard at the end of the last frame (its Escape is then its own).
+    had_focus: bool,
+}
+
+impl FieldEdit {
+    /// Typing into field `layer` of `doc`, as it is now.
+    fn new(doc: &Document, layer: NodeId) -> Self {
+        let value = figcraft_engine::widgets::field_value(doc, layer).unwrap_or_default();
+        FieldEdit { layer, was: value.clone(), value, options: figcraft_engine::widgets::field_limits(doc, layer), focus: true, had_focus: false }
+    }
+
+    /// What ending it hands to the widget: the field and its new value, when it changed.
+    fn ended(self) -> Option<WidgetEvent> {
+        (self.value != self.was).then_some(WidgetEvent::Text(self.layer, self.value))
+    }
+}
+
+impl Presenter {
+    /// End typing in a widget's field: its value, when it changed, goes to the plugin after
+    /// what happened before it and before what comes after. Typing still waiting to start (see
+    /// [`WidgetEvent::Edit`]) ends unstarted.
+    fn end_field_edit(&mut self) {
+        self.widget_events.retain(|e| !matches!(e, WidgetEvent::Edit(..)));
+        if let Some(ended) = self.field_edit.take().and_then(FieldEdit::ended) {
+            self.widget_events.push(ended);
+        }
+    }
 }
 
 impl Presenter {
@@ -391,15 +531,24 @@ impl Presenter {
             scroll_anim: None,
             anim: None,
             anim_tex: None,
+            anim_detail: 1.0,
+            #[cfg(test)]
+            anim_cost: None,
+            #[cfg(test)]
+            uploaded: Vec::new(),
             temp: None,
             textures: HashMap::new(),
+            texture_tick: 0,
             detail: None,
             detail_asked: None,
             detail_worker: None,
             last_view: None,
+            pointers: Vec::new(),
             bar_thumb: None,
             arrived: -1.0,
             delays_fired: HashSet::new(),
+            media: HashMap::new(),
+            media_seen: HashMap::new(),
             swapped: HashMap::new(),
             waiting: Vec::new(),
             hovered: Vec::new(),
@@ -424,10 +573,15 @@ impl Presenter {
             wheel: None,
             sections: HashMap::new(),
             shown: None,
+            visible_frame: None,
             pads: Vec::new(),
+            key_queue: Vec::new(),
+            held: Vec::new(),
             uses_pads: false,
             pads_held: 0,
-            widget_clicks: Vec::new(),
+            widget_events: Vec::new(),
+            field_edit: None,
+            widget_timers: figcraft_engine::widgets::CopyTimers::default(),
         }
     }
 
@@ -493,6 +647,11 @@ mod tail_tests;
 
 #[cfg(test)]
 mod delay_tests;
+#[cfg(test)]
+mod media_tests;
+
+#[cfg(test)]
+mod key_hold_tests;
 
 #[cfg(test)]
 mod afterdelay_chain_tests;
@@ -502,6 +661,9 @@ mod overlay_anchor_tests;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod flow_picker_tests;
 
 #[cfg(test)]
 mod touch_tests;

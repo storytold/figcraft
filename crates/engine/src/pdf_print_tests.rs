@@ -48,6 +48,8 @@ fn bad_print_options_are_refused() {
         json!({"bleed": true}),
         json!({"cropMarks": "maybe"}),
         json!({"cmyk": [1]}),
+        json!({"outputIntent": [1]}),
+        json!({"cmyk": false, "outputIntent": true}),
     ] {
         let mut p = bad.clone();
         p["ids"] = json!([f]);
@@ -89,4 +91,47 @@ fn the_frames_pdf_takes_print_options() {
     let t = pdf_text(&r);
     assert_eq!(t.matches("/TrimBox[").count(), 2, "{t}");
     assert_eq!(t.matches("/BleedBox[").count(), 2, "{t}");
+}
+
+#[test]
+fn output_intent_rides_on_cmyk() {
+    let (mut s, f) = session();
+    let intent = |t: &str| t.contains("/OutputIntents") && t.contains("/GTS_PDFX") && t.contains("/DestOutputProfile");
+    // On its own it turns CMYK on; CMYK alone stays without one.
+    let t = pdf_text(&s.execute("file.export", &json!({"ids": [f], "format": "pdf", "outputIntent": true})).unwrap());
+    assert!(intent(&t), "{t}");
+    let t = pdf_text(&s.execute("file.export", &json!({"ids": [f], "format": "pdf", "cmyk": true})).unwrap());
+    assert!(!intent(&t), "{t}");
+    // An export setting keeps it, turning CMYK off drops it, and "Export layers" writes it.
+    s.execute("export.add", &json!({"ids": [f], "setting": {"format": "pdf", "outputIntent": true}})).unwrap();
+    let print = |s: &Session| s.doc().unwrap().node(f).unwrap().exports[0].print;
+    assert!(print(&s).cmyk && print(&s).output_intent);
+    assert!(intent(&pdf_text(&s.execute("file.exportLayers", &json!({"ids": [f]})).unwrap()["files"][0])));
+    s.execute("export.update", &json!({"ids": [f], "index": 0, "cmyk": false})).unwrap();
+    assert!(!print(&s).cmyk && !print(&s).output_intent);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(print(&s).output_intent, "undone");
+    // The frames PDF takes it too.
+    let t = pdf_text(&s.execute("file.exportFramesPdf", &json!({"outputIntent": true})).unwrap());
+    assert!(intent(&t), "{t}");
+}
+
+#[test]
+fn node_set_export_settings_keep_the_output_intent() {
+    let (mut s, f) = session();
+    let print = |s: &Session| s.doc().unwrap().node(f).unwrap().exports[0].print;
+    // On its own it turns CMYK on, as `export.add` does, and the file names the profile.
+    s.execute("node.set", &json!({"ids": [f], "props": {"exports": [{"format": "pdf", "print": {"outputIntent": true}}]}})).unwrap();
+    assert!(print(&s).cmyk && print(&s).writes_output_intent());
+    let t = pdf_text(&s.execute("file.exportLayers", &json!({"ids": [f]})).unwrap()["files"][0]);
+    assert!(t.contains("/GTS_PDFX"), "{t}");
+    // With CMYK turned off beside it the setting is refused, and the stored one stays.
+    for print_settings in [json!({"cmyk": false, "outputIntent": true}), json!({"cmyk": false, "output_intent": true})] {
+        let r = s.execute("node.set", &json!({"ids": [f], "props": {"exportSettings": [{"format": "pdf", "print": print_settings}]}}));
+        assert!(r.is_err(), "{print_settings}");
+    }
+    assert!(print(&s).writes_output_intent());
+    // CMYK alone stays without one.
+    s.execute("node.set", &json!({"ids": [f], "props": {"exports": [{"format": "pdf", "print": {"cmyk": true}}]}})).unwrap();
+    assert!(print(&s).cmyk && !print(&s).output_intent);
 }

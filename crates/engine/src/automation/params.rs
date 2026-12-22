@@ -97,7 +97,7 @@ pub fn req_id(cmd: &str, p: &Value, key: &str) -> Result<NodeId> {
 
 /// The offending value for an error message, cut to a few dozen characters so a huge param
 /// doesn't end up in the error whole.
-fn shown(v: &Value) -> String {
+pub(crate) fn shown(v: &Value) -> String {
     const MAX: usize = 40;
     let text = v.to_string();
     match text.char_indices().nth(MAX) {
@@ -157,7 +157,7 @@ pub fn req_targets(cmd: &str, s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     }
     let t = targets(s, p);
     if t.is_empty() {
-        return Err(EngineError::Disabled(cmd.to_string(), "nothing is selected (pass `ids`)".into()));
+        return Err(EngineError::nothing_selected(cmd));
     }
     if let Ok(doc) = s.doc() {
         for i in &t {
