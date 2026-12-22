@@ -251,6 +251,21 @@ fn double_click_resets_only_the_selected_image_adjustment() {
 }
 
 #[test]
+fn double_click_on_neutral_exposure_preserves_the_fill_style_and_history() {
+    let (mut u, id) = layer(true);
+    let style = u.app.session.execute("style.create", &json!({"type": "paint", "name": "Image", "from": id})).unwrap();
+    open_picker(&mut u, id, 1);
+    let track = text_center(&flat(&u.frame_output(vec![]).shapes), "Exposure") + egui::vec2(90.0, 0.0);
+    let depth = u.app.session.undo_depth();
+    press(&mut u, track);
+    assert_ne!(top_image(&u, id, 1).filters.exposure, 0.0);
+    press(&mut u, track);
+    assert_eq!(top_image(&u, id, 1).filters.exposure, 0.0);
+    assert_eq!(u.app.session.doc().unwrap().node(id).unwrap().styles.fill.as_deref(), Some(style["id"].as_str().unwrap()));
+    assert_eq!(u.app.session.undo_depth(), depth);
+}
+
+#[test]
 fn double_click_in_one_input_batch_resets_only_contrast_in_one_undo_step() {
     let (mut u, id) = layer(true);
     u.app.session.execute("image.adjust", &json!({"ids": [id], "filters": {"exposure": 0.4, "contrast": 0.7}})).unwrap();

@@ -1160,20 +1160,23 @@ fn image_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &
             // egui counts clicks across buttons. Only a primary click on this slider can
             // continue its pending interaction, including when the first click hit the thumb.
             let pending =
-                app.session.ds_mut().ok().and_then(|d| d.interaction.as_mut()).filter(|edit| edit.awaiting_double_click == Some(r.id.value()));
+                app.session.ds().ok().and_then(|d| d.interaction.as_ref()).is_some_and(|edit| edit.awaiting_double_click == Some(r.id.value()));
             // A recent click elsewhere can make egui count this slider's second click as a triple.
-            let reset =
-                pending.is_some() && click && ui.input(|i| i.pointer.button_double_clicked(primary) || i.pointer.button_triple_clicked(primary));
-            if let Some(edit) = pending {
-                if reset {
-                    edit.awaiting_double_click = None;
-                    v = 0.0;
-                } else if r.is_pointer_button_down_on() && ui.input(|i| i.pointer.could_any_button_be_click()) {
-                    // Wait until this second press becomes a click or an independent drag.
-                    v = val;
-                }
+            let reset = pending && click && ui.input(|i| i.pointer.button_double_clicked(primary) || i.pointer.button_triple_clicked(primary));
+            if reset {
+                // The first track click may have detached a paint style. Reset from the original paint.
+                let _ = app.session.cancel_interaction();
+                let Some(original) = current_paint(app, target) else { return };
+                *paint = original;
+                let PaintKind::Image(original) = &paint.kind else { return };
+                img = original.clone();
+                v = 0.0;
+            } else if pending && r.is_pointer_button_down_on() && ui.input(|i| i.pointer.could_any_button_be_click()) {
+                // Wait until this second press becomes a click or an independent drag.
+                v = val;
             }
-            if v != val {
+            if reset || v != val {
+                let before = img.filters;
                 let f = &mut img.filters;
                 match label {
                     "Exposure" => f.exposure = v,
@@ -1184,8 +1187,10 @@ fn image_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &
                     "Highlights" => f.highlights = v,
                     _ => f.shadows = v,
                 }
-                paint.kind = PaintKind::Image(img.clone());
-                write(app, target, paint, r.is_pointer_button_down_on() || r.dragged() || r.drag_stopped() || click);
+                if img.filters != before {
+                    paint.kind = PaintKind::Image(img.clone());
+                    write(app, target, paint, r.is_pointer_button_down_on() || r.dragged() || r.drag_stopped() || click);
+                }
             }
             if click && !reset {
                 let _ = app.session.begin_interaction("Color");
