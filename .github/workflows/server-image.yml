@@ -1,0 +1,61 @@
+# Builds packaging/server/Dockerfile and starts the image once, so a change to its base images or
+# its layout is checked: the container must report healthy (the server runs, as uid 65532, with a
+# writable /data).
+name: Server image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - packaging/server/Dockerfile
+      - packaging/server/Dockerfile.dockerignore
+      - .github/workflows/server-image.yml
+  pull_request:
+    paths:
+      - packaging/server/Dockerfile
+      - packaging/server/Dockerfile.dockerignore
+      - .github/workflows/server-image.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: server-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  server-image:
+    # A pull request from a fork gets no secrets, so it cannot pull from dhi.io.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Authenticate to Docker Hardened Images
+        env:
+          DHI_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DHI_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          : "${DHI_USERNAME:?Configure DOCKERHUB_USERNAME for this repository}"
+          : "${DHI_TOKEN:?Configure DOCKERHUB_TOKEN for this repository}"
+          printf '%s' "$DHI_TOKEN" | docker login dhi.io -u "$DHI_USERNAME" --password-stdin
+      - run: docker build -f packaging/server/Dockerfile -t figcraft-server:ci .
+      - name: The container reports healthy
+        run: |
+          docker run -d --name figcraft-server figcraft-server:ci
+          for _ in $(seq 60); do
+            status="$(docker inspect -f '{{.State.Health.Status}}' figcraft-server)"
+            [ "$status" = healthy ] && exit 0
+            [ "$status" = starting ] || break
+            sleep 2
+          done
+          docker logs figcraft-server
+          echo "::error::figcraft-server is $status, not healthy"
+          exit 1

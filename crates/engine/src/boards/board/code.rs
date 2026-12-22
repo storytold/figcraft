@@ -32,7 +32,14 @@ fn block_layout() -> AutoLayout {
 }
 
 /// A code block's frame and its text: `width` wide at `at` in `parent`, holding `text`.
-fn make_code_block(doc: &mut Document, parent: NodeId, at: (f64, f64), width: f64, language: CodeLanguage, text: &str) -> Result<(NodeId, NodeId)> {
+pub(crate) fn make_code_block(
+    doc: &mut Document,
+    parent: NodeId,
+    at: (f64, f64),
+    width: f64,
+    language: CodeLanguage,
+    text: &str,
+) -> Result<(NodeId, NodeId)> {
     let frame = add(doc, parent, NodeKind::Frame, "Code block", at, (width, CODE_MIN_H), |n| {
         n.fills = vec![Paint::solid(CODE_PANEL)];
         n.corners.radii = [CODE_RADIUS; 4];

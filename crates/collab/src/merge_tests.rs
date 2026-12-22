@@ -1,8 +1,9 @@
 //! Three-way merges of documents edited directly (the engine's branch tests run real commands).
 
 use figcraft_color::{Color, Paint};
-use figcraft_doc::{Document, NodeId, NodeKind, Style, StyleKind};
+use figcraft_doc::{Document, NodeGuid, NodeId, NodeKind, Style, StyleKind};
 
+use crate::change::{Change, Json, Prop};
 use crate::merge::{Key, Plan, Side, plan};
 
 struct Files {
@@ -183,4 +184,34 @@ fn styles_merge_per_entry() {
     f.branch.styles.clear();
     f.main.styles[0].name = "Renamed".into();
     assert_eq!(plan_of(&f).conflicts.len(), 1);
+}
+
+/// A layer the branch never held (main had it deleted when the branch was made) and main
+/// restored since arrives in the branch with its source token: the plan's main diff carries
+/// the explicit zero instead of omitting it, so merging it in does not derive a fresh identity
+/// locally — and a minted token rides along exactly either way.
+#[test]
+fn a_layer_main_restores_after_the_branch_was_made_keeps_its_token() {
+    let mut f = files();
+    let (zero_layer, minted_layer) = (f.kids[0], f.kids[1]);
+    f.main.node_mut(zero_layer).unwrap().guid = NodeGuid::ZERO;
+    let minted = f.main.node(minted_layer).unwrap().guid;
+    assert!(!minted.is_zero(), "a known minted token to track");
+    // The branch was made while main had both layers deleted: neither its base nor its head
+    // ever held them, so no branch tombstone could rejoin their tokens later.
+    for doc in [&mut f.base, &mut f.branch] {
+        doc.remove(zero_layer).unwrap();
+        doc.remove(minted_layer).unwrap();
+    }
+    let p = plan_of(&f);
+    assert!(p.conflicts.is_empty(), "{:?}", p.conflicts);
+    assert!(
+        p.main.iter().any(|c| matches!(c, Change::Create { id, props, .. } if *id == zero_layer && props.iter().any(|(p, v)| *p == Prop::Guid && *v == Json::of(&NodeGuid::ZERO).unwrap()))),
+        "the plan carries the explicit zero: {:?}",
+        p.main
+    );
+    let none = |_: &Key| None;
+    let (doc, _) = p.merge(&f.branch, Side::Main, &none).unwrap();
+    assert_eq!(doc.node(zero_layer).unwrap().guid, NodeGuid::ZERO, "restored as zero, not derived");
+    assert_eq!(doc.node(minted_layer).unwrap().guid, minted, "the minted token is preserved exactly");
 }

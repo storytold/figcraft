@@ -156,6 +156,51 @@ fn text_run_fill_survives_outlined_export() {
 }
 
 #[test]
+fn a_dynamic_text_stroke_wobbles_as_the_canvas_strokes_it_a_style_at_a_time() {
+    for frequency in [20.0, 100.0] {
+        let (mut d, id) = two_colour_text();
+        let n = d.get_mut(id).unwrap();
+        n.strokes = vec![Paint::solid(Color::from_hex("FF0000").unwrap())];
+        n.stroke.dynamic = Some(Box::new(figcraft_doc::DynamicStroke { frequency, wiggle: 2.0, smoothing: 0.5 }));
+        // Centred in a taller box, so the layout sits lower in the layer.
+        n.height = 80.0;
+        if let NodeKind::Text(t) = &mut n.kind {
+            t.auto_resize = figcraft_doc::TextAutoResize::None;
+            t.align_v = figcraft_doc::TextAlignV::Middle;
+        }
+        let n = d.node(id).unwrap();
+        let svg = export_svg(&d, &[id], &SvgOptions { outline_text: true, ..SvgOptions::default() }).unwrap();
+        // An element's attribute (the first follows "<path ", split away).
+        let attr = |p: &str, name: &str| format!(" {p}").split(&format!(" {name}=\"")).nth(1).and_then(|s| s.split('"').next()).map(str::to_owned);
+        let strokes: Vec<&str> = svg.split("<path ").filter(|p| p.contains("#FF0000")).collect();
+        let written: Vec<String> = strokes.iter().filter_map(|p| attr(p, "d")).collect();
+        // The canvas strokes each style's glyphs in the layout's space, in style order, then moves
+        // them down.
+        let (layout, dy) = figcraft_text::layout_node(n).unwrap();
+        assert!(dy > 1.0, "the layout sits lower: {dy}");
+        let styles: std::collections::BTreeSet<usize> = layout.glyphs.iter().map(|g| g.style).collect();
+        assert!(styles.len() > 1, "mixed styles");
+        let drawn: Vec<String> = styles
+            .iter()
+            .map(|k| {
+                let mut glyphs = BezPath::new();
+                layout.glyphs.iter().filter(|g| g.style == *k).for_each(|g| glyphs.extend(g.path()));
+                path_d(&figcraft_render::draw::stroke_area(n, &glyphs, true))
+            })
+            .collect();
+        assert_eq!(written, drawn, "frequency {frequency}");
+        // Moved down by the layout's offset in the transform, so its paint moves with it.
+        let matrix =
+            |m: String| -> Vec<f64> { m.trim_start_matches("matrix(").trim_end_matches(')').split(' ').map(|v| v.parse().unwrap()).collect() };
+        let fill = svg.split("<path ").find(|p| p.contains("#000000")).and_then(|p| attr(p, "transform")).map(matrix).unwrap();
+        for s in &strokes {
+            let m = attr(s, "transform").map(matrix).unwrap();
+            assert!((m[5] - fill[5] - dy).abs() < 1e-3 && m[..5] == fill[..5], "{m:?} against {fill:?} and {dy}");
+        }
+    }
+}
+
+#[test]
 fn text_run_fill_survives_live_text_export() {
     let (d, id) = two_colour_text();
     let svg = export_svg(&d, &[id], &SvgOptions { outline_text: false, ..SvgOptions::default() }).unwrap();
@@ -245,12 +290,16 @@ fn side_strokes_on_rounded_corners_export_as_their_area() {
     n.strokes = vec![Paint::solid(Color::from_hex("FF0000").unwrap())];
     n.stroke.align = figcraft_doc::StrokeAlign::Inside;
     n.stroke.sides = Some([0.0, 0.0, 0.0, 4.0]);
-    let svg = export_svg(&d, &[f], &SvgOptions::default()).unwrap();
-    let stroke = svg.split("<path").find(|e| e.contains("#FF0000")).unwrap();
-    assert!(stroke.contains("fill-rule=\"evenodd\""), "{stroke}");
-    let data = stroke.split("d=\"").nth(1).and_then(|s| s.split('"').next()).unwrap();
-    let area = figcraft_geom::BezPath::from_svg(data).unwrap().area().abs();
-    assert!((area - 240.0).abs() < 0.01, "{area}");
+    // The side weight alone paints the bar, whatever the overall weight (#3572).
+    for weight in [1.0, 0.0] {
+        d.get_mut(f).unwrap().stroke.weight = weight;
+        let svg = export_svg(&d, &[f], &SvgOptions::default()).unwrap();
+        let stroke = svg.split("<path").find(|e| e.contains("#FF0000")).unwrap();
+        assert!(stroke.contains("fill-rule=\"evenodd\""), "{stroke}");
+        let data = stroke.split("d=\"").nth(1).and_then(|s| s.split('"').next()).unwrap();
+        let area = figcraft_geom::BezPath::from_svg(data).unwrap().area().abs();
+        assert!((area - 240.0).abs() < 0.01, "{area}");
+    }
 }
 
 #[test]
@@ -276,6 +325,28 @@ fn point_joins_equal_to_the_layer_join_keep_a_plain_stroke() {
     };
     assert!(svg_with(StrokeJoin::Miter).contains("stroke-width=\"2\""), "equal joins stay a stroke");
     assert!(!svg_with(StrokeJoin::Round).contains("stroke-width="), "a differing join is drawn as an outline");
+}
+
+#[test]
+fn a_brush_stroke_exports_its_points_caps_and_joins() {
+    use figcraft_doc::{Brush, StrokeCap, StrokeJoin, VectorNetwork};
+    use figcraft_geom::kurbo::Point;
+    let svg_with = |styled: bool| {
+        let mut network = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(30.0, 40.0), Point::new(130.0, 40.0)], false);
+        if styled {
+            network.vertices[0].cap = Some(StrokeCap::Round);
+            network.vertices[1].join = Some(StrokeJoin::Round);
+        }
+        let mut d = Document::new("t");
+        let p = d.first_page().unwrap();
+        let v = d.create(p, NodeKind::Vector { network: network.into() }, "V", 0.0, 0.0, 130.0, 40.0).unwrap();
+        let n = d.get_mut(v).unwrap();
+        n.strokes = vec![Paint::solid(Color::from_hex("000000").unwrap())];
+        n.stroke.weight = 10.0;
+        n.stroke.brush = Some(Brush::new("ribbon"));
+        export_svg(&d, &[v], &SvgOptions::default()).unwrap()
+    };
+    assert_ne!(svg_with(true), svg_with(false));
 }
 
 #[test]
@@ -450,6 +521,65 @@ fn a_whole_ellipse_drawn_backwards_keeps_its_simple_stroke() {
         assert!(forwards.contains("stroke-width=\"8\""), "{align:?}: {forwards}");
         assert_eq!(backwards, forwards, "{align:?}");
     }
+}
+
+/// A simplified inside or outside stroke on a rectangle whose large corner reaches past half its
+/// shorter side (#3144) follows the corner the fill draws, shifted by half the weight, rather than
+/// one cut to half the side.
+#[test]
+fn a_simple_stroke_follows_a_corner_past_half_the_side() {
+    // 100 × 40 with top-left 30 draws 30, past the half height of 20. The stroke is drawn centred
+    // on the box grown (outside) or shrunk (inside) by 2, so its corner is 32 or 28; cut to half
+    // the side it was 22 or 18.
+    for (align, d, radius) in [(figcraft_doc::StrokeAlign::Outside, 2.0, 32.0), (figcraft_doc::StrokeAlign::Inside, -2.0, 28.0)] {
+        let mut doc = Document::new("corner");
+        let p = doc.first_page().unwrap();
+        let n = doc.create(p, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 40.0).unwrap();
+        let node = doc.get_mut(n).unwrap();
+        node.fills.clear();
+        node.strokes = vec![Paint::solid(Color::from_hex("000000").unwrap())];
+        (node.stroke.weight, node.stroke.align, node.corners.radii) = (4.0, align, [30.0, 0.0, 0.0, 0.0]);
+        let svg = export_svg(&doc, &[n], &SvgOptions { simplify_stroke: true, ..SvgOptions::default() }).unwrap();
+        assert!(svg.contains("stroke-width=\"4\""), "{align:?}: a simple stroke\n{svg}");
+        let path = svg.split("<path").find(|t| t.contains("stroke-width")).unwrap();
+        let data = path.split(" d=\"").nth(1).and_then(|s| s.split('"').next()).unwrap();
+        let bez = BezPath::from_svg(data).unwrap();
+        // The corner's arc passes 45° round, `radius` out from its centre (x0 + radius, y0 + radius).
+        let (x0, y0) = (-d, -d);
+        let (cx, cy) = (x0 + radius, y0 + radius);
+        use figcraft_geom::kurbo::ParamCurveNearest;
+        let mid = figcraft_geom::Point::new(cx - radius * std::f64::consts::FRAC_1_SQRT_2, cy - radius * std::f64::consts::FRAC_1_SQRT_2);
+        let near = bez.segments().map(|s| s.nearest(mid, 1e-6).distance_sq.sqrt()).fold(f64::INFINITY, f64::min);
+        assert!(near < 0.05, "{align:?}: the stroke passes {near} from the {radius} corner's middle\n{data}");
+    }
+}
+
+/// A corner that fills its whole side, beside a sharp one: an inside stroke's middle line, moved
+/// in by half the weight, no longer fits the box moved in, and refitted it would leave the corner.
+/// It exports as the stroke's outline instead, whose band keeps its width round the corner.
+#[test]
+fn an_inside_stroke_on_a_corner_that_fills_its_side_exports_as_an_outline() {
+    let mut doc = Document::new("corner");
+    let p = doc.first_page().unwrap();
+    let n = doc.create(p, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 40.0).unwrap();
+    let node = doc.get_mut(n).unwrap();
+    node.fills.clear();
+    node.strokes = vec![Paint::solid(Color::from_hex("000000").unwrap())];
+    (node.stroke.weight, node.stroke.align, node.corners.radii) = (10.0, figcraft_doc::StrokeAlign::Inside, [40.0, 0.0, 0.0, 0.0]);
+    let svg = export_svg(&doc, &[n], &SvgOptions { simplify_stroke: true, ..SvgOptions::default() }).unwrap();
+    assert!(!svg.contains("stroke-width"), "not a simple stroke\n{svg}");
+    let path = svg.split("<path").nth(1).unwrap();
+    let data = path.split(" d=\"").nth(1).and_then(|s| s.split('"').next()).unwrap();
+    let bez = BezPath::from_svg(data).unwrap();
+    let even_odd = path.contains("evenodd");
+    let inside = |x: f64, y: f64| {
+        let w = figcraft_geom::Shape::winding(&bez, figcraft_geom::Point::new(x, y));
+        if even_odd { w % 2 != 0 } else { w != 0 }
+    };
+    // 31.8 from the corner's centre (40, 40): in the band; 20.6 from it: in the hole.
+    assert!(inside(12.0, 25.0), "in the band round the corner\n{data}");
+    assert!(!inside(35.0, 20.0), "in the hole\n{data}");
+    assert!(inside(70.0, 5.0) && !inside(70.0, 15.0), "the top band is the weight\n{data}");
 }
 
 #[test]

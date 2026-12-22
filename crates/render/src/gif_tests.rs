@@ -106,7 +106,11 @@ fn the_first_frame_draws_unless_time_moves_on() {
         [c.red(), c.green(), c.blue()]
     };
     assert_eq!(centre(crate::render_node(&d, id, 1.0).unwrap()), [255, 0, 0], "exports and the canvas: the first frame");
-    assert_eq!(centre(crate::render_node_at(&d, id, 1.0, 0.15).unwrap()), [0, 255, 0], "the presenter, 150 ms in");
+    assert_eq!(
+        centre(crate::render_node_at(&d, id, 1.0, crate::Live { time: 0.15, pointer: None }).unwrap()),
+        [0, 255, 0],
+        "the presenter, 150 ms in"
+    );
     let (frame, next) = images::animation_clock(&d, page, 0.15).unwrap();
     assert!(frame != images::animation_clock(&d, page, 0.05).unwrap().0 && (next - 0.05).abs() < 1e-9);
     d.get_mut(id).unwrap().visible = false;
@@ -145,7 +149,7 @@ fn animated_gif_preserves_alpha_and_converts_to_display_p3() {
     d.get_mut(id).unwrap().fills = vec![Paint::image("gif-alpha-p3-doc", ImageScaleMode::Fill)];
     let f0 = crate::render_node(&d, id, 1.0).unwrap();
     assert_eq!(f0.pixel(2, 2).unwrap().alpha(), 0);
-    let f1 = crate::render_node_at(&d, id, 1.0, 0.15).unwrap();
+    let f1 = crate::render_node_at(&d, id, 1.0, crate::Live { time: 0.15, pointer: None }).unwrap();
     let px = f1.pixel(2, 2).unwrap();
     assert!(px.red() < 250 && px.green() > 30 && px.alpha() == 255, "converted to P3: {px:?}");
 }
