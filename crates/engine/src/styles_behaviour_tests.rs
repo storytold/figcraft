@@ -462,6 +462,36 @@ fn deleting_one_of_two_equal_characters_keeps_the_survivors_size() {
 }
 
 #[test]
+fn deleting_paint_styles_keeps_component_property_text_with_a_bound_style() {
+    let mut s = Session::new();
+    run(&mut s, "variable.createCollection", json!({"name": "Tokens", "modes": ["Light", "Dark"]}));
+    run(&mut s, "variable.create", json!({"collection": "Tokens", "name": "size", "type": "number", "values": {"Light": 12, "Dark": 32}}));
+    let label = text(&mut s, 0.0);
+    let body = sid(run(&mut s, "style.create", json!({"type": "text", "name": "Body", "from": label})));
+    run(&mut s, "style.bind", json!({"style": body, "field": "fontSize", "variable": "size"}));
+    let a = rect(&mut s, 80.0);
+    let b = rect(&mut s, 160.0);
+    let paints = [a, b].map(|id| sid(run(&mut s, "style.create", json!({"type": "paint", "name": "Ink", "from": id}))));
+    assert_ne!(paints[0], paints[1]);
+    let main = id(run(&mut s, "component.create", json!({"ids": [label, a, b]})));
+    run(&mut s, "component.addProperty", json!({"id": main, "name": "Label", "type": "text", "layer": label}));
+    let inst = id(run(&mut s, "instance.create", json!({"component": main})));
+    run(&mut s, "variable.setMode", json!({"ids": [inst], "collection": "Tokens", "mode": "Dark"}));
+    run(&mut s, "instance.setProperties", json!({"ids": [inst], "properties": {"Label": "Hello world"}}));
+    let copy = node(&s, inst).children.into_iter().find(|c| node(&s, *c).source == Some(label)).unwrap();
+    let before = node(&s, copy);
+    let t = before.kind.text().unwrap();
+    assert_eq!(node(&s, label).kind.text().unwrap().characters, "Hello");
+    assert_eq!(t.characters, "Hello world");
+    assert!((0..t.char_count()).all(|i| t.style_at(i).style_id.as_ref() == Some(&body) && t.style_at(i).font_size == 32.0));
+    crate::components::FULL_REBUILD.with(|f| f.set(true));
+    run(&mut s, "style.delete", json!({"styles": paints}));
+    crate::components::FULL_REBUILD.with(|f| f.set(false));
+    assert_eq!(node(&s, copy).kind, before.kind);
+    assert_eq!(link(&s, copy, "text"), Some(body));
+}
+
+#[test]
 fn deleting_styles_keeps_a_detached_range_in_component_property_text() {
     let mut s = Session::new();
     let label = text(&mut s, 0.0);
