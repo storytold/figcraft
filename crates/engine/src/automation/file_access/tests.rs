@@ -884,7 +884,8 @@ fn device_names_are_told_apart() {
     }
 }
 
-/// A held write into a folder nothing may be created in fails, as the write would, and makes nothing.
+/// A held write into a folder this process may not create in fails, as the write would, and makes
+/// nothing: one no one may write to, and one only its owner (another account) may write to.
 #[cfg(unix)]
 #[test]
 fn held_writes_fail_where_nothing_may_be_created() {
@@ -899,31 +900,41 @@ fn held_writes_fail_where_nothing_may_be_created() {
     super::writes_held(|| {
         assert_eq!(super::write(locked.join("out.png"), b"x").is_err(), refused);
         assert_eq!(super::create_dir_all(locked.join("sub/deeper")).is_err(), refused);
+        // `/` belongs to root, mode 0755: an account without privileges may not create in it.
+        if refused {
+            assert!(super::write("/figcraft-held-check.png", b"x").is_err(), "only root may create in /");
+        }
     });
+    assert!(!std::path::Path::new("/figcraft-held-check.png").exists(), "nothing was made in /");
     assert_eq!(std::fs::read_dir(&locked).unwrap().count(), 0, "nothing was made");
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 /// Held writes tell names apart by the rules of the folder they go into, not those of the folder
 /// above it: in a folder that keeps case apart (on Windows, one marked so), `fresh.png` and
-/// `FRESH.PNG` are two names.
+/// `FRESH.PNG` are two names, also while it is empty; in one that ignores case they are one.
 #[cfg(windows)]
 #[test]
 fn held_writes_follow_their_folders_case_rules() {
     let f = Fixture::new("held-case");
-    let dir = f.0.join("root/sensitive");
-    std::fs::create_dir(&dir).unwrap();
-    let _ = std::process::Command::new("fsutil.exe").args(["file", "setCaseSensitiveInfo"]).arg(&dir).arg("enable").output();
-    std::fs::write(dir.join("probe"), b"x").unwrap();
-    if dir.join("PROBE").exists() {
-        // Marking a folder needs rights this account lacks: nothing to tell apart here.
-        return;
+    for (name, mark) in [("sensitive", true), ("insensitive", false)] {
+        let dir = f.0.join("root").join(name);
+        std::fs::create_dir(&dir).unwrap();
+        if mark {
+            // Marking a folder needs rights this account may lack: then it ignores case as well.
+            let _ = std::process::Command::new("fsutil.exe").args(["file", "setCaseSensitiveInfo"]).arg(&dir).arg("enable").output();
+        }
+        // Checked while the folder is empty, before a probe tells how it treats case.
+        let apart = super::writes_held(|| {
+            super::write(dir.join("fresh.png"), b"x").unwrap();
+            !super::exists(dir.join("FRESH.PNG")) && super::create_dir_all(dir.join("FRESH.PNG")).is_ok()
+        });
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing was made");
+        // The folder's own setting, where its volume keeps one, agrees.
+        assert_ne!(super::folder_ignores_case(&dir), Some(apart), "{name}");
+        std::fs::write(dir.join("probe"), b"x").unwrap();
+        assert_eq!(apart, !dir.join("PROBE").exists(), "{name}: the names are apart only where the folder keeps case apart");
     }
-    super::writes_held(|| {
-        super::write(dir.join("fresh.png"), b"x").unwrap();
-        assert!(!super::exists(dir.join("FRESH.PNG")), "another name in this folder");
-        super::create_dir_all(dir.join("FRESH.PNG")).expect("a folder of another name");
-    });
 }
 
 #[test]

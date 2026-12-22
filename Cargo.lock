@@ -3334,6 +3334,7 @@ dependencies = [
  "log",
  "regex",
  "roxmltree 0.21.2",
+ "rustix 1.1.6",
  "same-file",
  "serde",
  "serde_json",

@@ -482,6 +482,28 @@ fn a_check_reports_own_mistakes_through_id_paths() {
     assert!(r(3).get("blockedBy").is_none() && r(3)["error"].as_str().unwrap().contains("opacity"), "{results}");
 }
 
+/// In a check, a step that takes another value than an id from a failed step (an export's `path`)
+/// still reports a mistake of its own; one without a mistake is `blockedBy`.
+#[test]
+fn a_check_reports_own_mistakes_through_other_values() {
+    let mut s = Session::new();
+    let results = crate::file_access::writes_held(|| {
+        s.execute(
+            "command.batch",
+            &json!({"onError": "continue", "commands": [
+                {"command": "node.create", "as": "box", "params": {"type": "rectangle"}},
+                {"command": "file.export", "as": "out", "params": {"ids": ["no-such"], "path": "out.png"}},
+                {"command": "file.export", "params": {"ids": [{"$ref": "box"}], "path": {"$ref": "out", "field": "path"}, "format": "nonsense"}},
+                {"command": "file.export", "params": {"ids": [{"$ref": "box"}], "path": {"$ref": "out", "field": "path"}, "format": "png"}}
+            ]}),
+        )
+    })
+    .unwrap();
+    assert_eq!(results[1]["ok"], false, "{results}");
+    assert!(results[2].get("blockedBy").is_none() && results[2]["error"].as_str().unwrap().contains("format"), "{results}");
+    assert_eq!(results[3]["blockedBy"], 1, "{results}");
+}
+
 #[test]
 fn invalid_batch_policies_run_nothing() {
     for mode in [json!("skip"), json!(""), json!(true), json!(3), json!(["continue"]), json!({})] {

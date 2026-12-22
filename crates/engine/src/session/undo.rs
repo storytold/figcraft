@@ -457,42 +457,50 @@ impl Session {
     /// Inside a check ([`crate::file_access::writes_held`]), for step `cmd` with `params` that
     /// refers to a failed step: the error it gives whatever layer that step would have made, its
     /// own mistake (a bad property value, say). Each reference to a failed step's `id`, anywhere in
-    /// the params (`id`, `ids`, `parent`…), is stood in for by a new layer of each kind in turn;
-    /// only when the step fails with every one, the same way with each that the error doesn't name
-    /// (a rectangle can't hold layers, say), is that its error. Nothing the stand-ins or the step
-    /// do is kept, in the document or in the held files.
+    /// the params (`id`, `ids`, `parent`…), is stood in for by a new layer of each kind in turn,
+    /// and each to another value of it (a `path`, say) by a value of each JSON type in turn; only
+    /// when the step fails with every one, the same way with each that the error doesn't name (a
+    /// rectangle can't hold layers, `path` must be a string, say), is that its error. Nothing the
+    /// stand-ins or the step do is kept, in the document or in the held files.
     fn own_error(&mut self, scope: &BatchScope, cmd: &str, params: &Value) -> Option<String> {
         if !crate::file_access::writes_are_held() || cmd == "command.batch" {
             return None;
         }
-        fn swap(scope: &BatchScope, v: &mut Value, id: &Value) -> bool {
-            if scope.refers_to_failed_id(v) {
-                *v = id.clone();
+        /// Stands in `id` and `other` for the references in `v` (under `key`), noting the keys of
+        /// those `other` replaced; whether there were any.
+        fn swap(scope: &BatchScope, v: &mut Value, key: &str, id: &Value, other: &Value, keys: &mut Vec<String>) -> bool {
+            if let Some(names_an_id) = scope.failed_reference(v) {
+                if !names_an_id {
+                    keys.push(key.to_string());
+                }
+                *v = if names_an_id { id } else { other }.clone();
                 return true;
             }
             match v {
-                Value::Array(a) => a.iter_mut().fold(false, |any, v| swap(scope, v, id) | any),
-                Value::Object(o) => o.values_mut().fold(false, |any, v| swap(scope, v, id) | any),
+                Value::Array(a) => a.iter_mut().fold(false, |any, v| swap(scope, v, key, id, other, keys) | any),
+                Value::Object(o) => o.iter_mut().fold(false, |any, (k, v)| swap(scope, v, k, id, other, keys) | any),
                 _ => false,
             }
         }
-        let stand_in = |id: &Value| {
-            let mut p = params.clone();
-            swap(scope, &mut p, id).then_some(p)
+        const OTHER: &str = "stand-in";
+        let others = [json!(OTHER), json!(1), Value::Null, json!(true), json!([]), json!({})];
+        let stand_in = |round: usize, id: &Value| {
+            let (mut p, mut keys) = (params.clone(), Vec::new());
+            swap(scope, &mut p, "", id, &others[round % others.len()], &mut keys).then_some((p, keys))
         };
         let (mut errors, mut failed_with_each) = (Vec::with_capacity(STAND_INS.len()), false);
         let stop = || EngineError::Other(String::new());
         // Always fails, so everything in it is taken back.
         let _: Result<()> = crate::file_access::held_writes_discarded(|| {
             self.checkpointed(None, |s| {
-                for kind in STAND_INS {
+                for (round, kind) in STAND_INS.into_iter().enumerate() {
                     let create = match kind {
                         "text" => json!({"type": kind, "select": false, "text": "Text"}),
                         "vector" => json!({"type": kind, "select": false, "path": "M0 0 L100 100"}),
                         _ => json!({"type": kind, "select": false, "width": 100, "height": 100}),
                     };
                     let made = s.execute("node.create", &create)?;
-                    let p = stand_in(&made["id"]).ok_or_else(stop)?;
+                    let (p, keys) = stand_in(round, &made["id"]).ok_or_else(stop)?;
                     // How errors name a layer: `12 (RECTANGLE "Rectangle")`.
                     let named = format!("{} (", made["id"].as_str().map_or_else(|| made["id"].to_string(), str::to_string));
                     match s.checkpointed(None, |s| s.execute_batch_step(scope, cmd, &p)) {
@@ -500,7 +508,7 @@ impl Session {
                         Err(e) if !matches!(e, EngineError::Waiting) && scope.take_blocked().is_none() => {
                             let e = e.to_string();
                             // Not one about the stand-in: one the step makes whatever is there.
-                            if !e.contains(&named) {
+                            if !e.contains(&named) && !e.contains(OTHER) && !keys.iter().any(|k| e.contains(k.as_str())) {
                                 errors.push(e);
                             }
                         }

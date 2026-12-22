@@ -378,9 +378,9 @@ after one fails: a failed step is taken back alone, as in a `command.batch` with
 doesn't parse, no `command`, `params` that aren't an object) or an `as` an earlier step has fails
 without running and keeps its place. No file is written: not `--out`, nor what a step saves or
 exports. Such a step fails where the write would (a missing folder, a file in the way, on Linux, macOS
-and the BSDs a folder no one may write to, on Windows a name with `< > " | ? *` or a device name such
-as `NUL.png`; in a folder that ignores case in names, another spelling is the same file) and
-otherwise reports success; a refusal by file ownership or an access list isn't predicted. A folder
+and the BSDs a folder this account may not create files in, on Windows a name with `< > " | ? *` or a
+device name such as `NUL.png`; in a folder that ignores case in names, another spelling is the same
+file) and otherwise reports success; on Windows, a refusal by an access list isn't predicted. A folder
 or file it would create counts as there for later steps, which read what it would have written, not
 what is on disk; what the steps of a nested batch write after the step that stops it is gone after
 that batch.
@@ -389,10 +389,11 @@ server still do. stderr lists each failure with its step and command, and every 
 `command.batch` as `11.0`, `11.1`; without `"onError": "continue"` the nested batch also fails
 when one of its steps did. Equal errors are listed together, and a step that fails only because it
 refers (`$step`, `$ref`) to a failed step says so, its result line naming that step in
-`blockedBy`. A step that would fail whatever layer the failed step made, as its `id`, one of its
-`ids` or its `parent`, also through a `field` that ends in an id (`children/0/id`, `ids/0`) (a
-property value that is wrong for every kind of layer), reports its own
-error instead. The
+`blockedBy`. A step that would fail whatever the failed step gave it reports its own error instead:
+whatever layer that step made, as its `id`, one of its `ids` or its `parent`, also through a
+`field` that ends in an id (`children/0/id`, `ids/0`) (a property value that is wrong for every
+kind of layer), and whatever value it took from that step's result (an export's `format` that is
+wrong whatever `path` it took). The
 command exits 1 when a step failed:
 
 ```text

@@ -160,22 +160,23 @@ impl BatchScope {
         self.blocked.take().map(|(n, _)| n)
     }
 
-    /// Whether `v` is a valid reference to a layer id in the result of a step that failed: its `id`,
-    /// or a path that ends in one (`children/0/id`, `ids/2`).
-    pub(crate) fn refers_to_failed_id(&self, v: &Value) -> bool {
-        let Value::Object(o) = v else { return false };
+    /// When `v` is a valid reference into the result of a step that failed: whether it names a
+    /// layer id there (its `id`, or a path that ends in one: `children/0/id`, `ids/2`).
+    pub(crate) fn failed_reference(&self, v: &Value) -> Option<bool> {
+        let Value::Object(o) = v else { return None };
+        if !(o.contains_key("$step") || o.contains_key("$ref")) {
+            return None;
+        }
+        let (before, mut left) = (self.blocked.take(), MAX_EXPANDED);
+        let failed = self.reference(o, &mut left).is_ok() && self.blocked.borrow().is_some();
+        *self.blocked.borrow_mut() = before;
         let names_an_id = |field: &str| {
             let mut segs = field.rsplit('/');
             let last = segs.next().unwrap_or_default();
             last == "id" || last.parse::<usize>().is_ok() && segs.next() == Some("ids")
         };
-        if !(o.contains_key("$step") || o.contains_key("$ref")) || o.get("field").is_some_and(|f| !f.as_str().is_some_and(names_an_id)) {
-            return false;
-        }
-        let (before, mut left) = (self.blocked.take(), MAX_EXPANDED);
-        let failed = self.reference(o, &mut left).is_ok() && self.blocked.borrow().is_some();
-        *self.blocked.borrow_mut() = before;
-        failed
+        // `reference` refused a `field` that isn't a string.
+        failed.then(|| o.get("field").and_then(Value::as_str).is_none_or(names_an_id))
     }
 
     /// The plugin panels the steps' results report, one entry per step.

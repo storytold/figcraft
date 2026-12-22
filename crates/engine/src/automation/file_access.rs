@@ -584,6 +584,8 @@ thread_local! {
     /// The files a [`write`] or save inside [`writes_held`] would have written ([`held_key`]s), with
     /// their bytes.
     static HELD_FILES: RefCell<Vec<(PathBuf, Vec<u8>)>> = const { RefCell::new(Vec::new()) };
+    /// What [`folder_ignores_case`] found for each folder asked inside [`writes_held`].
+    static CASE_RULES: RefCell<Vec<(PathBuf, Option<bool>)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Run `f` with every write checked as usual (the roots, the path, the folder it goes into) but not
@@ -595,6 +597,7 @@ pub fn writes_held<R>(f: impl FnOnce() -> R) -> R {
     held_writes_discarded(|| {
         HELD_FOLDERS.with(|d| d.take());
         HELD_FILES.with(|d| d.take());
+        CASE_RULES.with(|d| d.take());
         with_flag(&WRITES_HELD, f)
     })
 }
@@ -633,11 +636,10 @@ fn held_key(path: &Path) -> PathBuf {
 }
 
 /// Whether the folder `abs` goes into ignores case in names (each folder may have rules of its own,
-/// as on Windows): in the nearest folder above `abs` that can be listed, a name in it is found in
-/// another case. Where none can tell, the system's default.
+/// as on Windows, where a new folder takes its parent's): in the nearest folder above `abs` that
+/// can be listed, a name in it is found in another case, or on Windows, that folder's own setting
+/// says so. Where none can tell, the system's default.
 fn ignores_case(abs: &Path) -> bool {
-    // shortcut: a folder with no name that has letters (empty, say) defers to the one above it;
-    // ask the file system for the folder's own setting if that ever misleads a check.
     for dir in abs.ancestors().skip(1) {
         let Ok(entries) = std::fs::read_dir(dir) else { continue };
         let flipped = entries.flatten().find_map(|entry| {
@@ -648,8 +650,37 @@ fn ignores_case(abs: &Path) -> bool {
         if let Some((name, flipped)) = flipped {
             return same_file::is_same_file(name, flipped).unwrap_or(false);
         }
+        let known = CASE_RULES.with(|r| r.borrow().iter().find(|(d, _)| d == dir).map(|(_, rule)| *rule));
+        let rule = known.unwrap_or_else(|| {
+            let rule = folder_ignores_case(dir);
+            CASE_RULES.with(|r| r.borrow_mut().push((dir.to_path_buf(), rule)));
+            rule
+        });
+        if let Some(rule) = rule {
+            return rule;
+        }
     }
     cfg!(any(windows, target_os = "macos"))
+}
+
+/// Whether folder `dir` ignores case in names by its own setting, when the system keeps one per
+/// folder (Windows) and says it: `fsutil` reports it in the system's language, so the report is
+/// compared with the one for the Windows folder, which always ignores case.
+fn folder_ignores_case(dir: &Path) -> Option<bool> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let windows = PathBuf::from(std::env::var_os("SystemRoot")?);
+    // Split at the folder's name: what the report says before it and after it.
+    let report = |dir: &Path| -> Option<(String, String)> {
+        let out = std::process::Command::new(windows.join(r"System32\fsutil.exe")).args(["file", "queryCaseSensitiveInfo"]).arg(dir).output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let (before, after) = text.split_once(&*dir.to_string_lossy())?;
+        out.status.success().then(|| (before.to_string(), after.to_string()))
+    };
+    let (mine, insensitive) = (report(dir)?, report(&windows)?);
+    // Another sentence (an error) is no answer; the same with another ending is the other setting.
+    (mine.0 == insensitive.0).then(|| mine.1 == insensitive.1)
 }
 
 /// Inside [`writes_held`]: whether `at` is a folder, or one a held [`create_dir_all`] made.
@@ -768,11 +799,10 @@ fn held_file(path: &Path, resolved: &Path, bytes: Vec<u8>) -> Result<()> {
 fn refuse_unwritable_folder(path: &Path, at: &Path) -> Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-        // shortcut: only a folder no one may write to is caught (root, found through procfs, may);
-        // ownership, access lists and read-only mounts aren't predicted. Ask the OS if checks need them.
-        let root = std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0);
-        if !root && std::fs::metadata(at).is_ok_and(|m| m.is_dir() && m.permissions().mode() & 0o222 == 0) {
+        use rustix::fs::{Access, access};
+        // The OS answers for this process: owner, groups, access lists, read-only mounts, root.
+        let refused = |e: rustix::io::Errno| matches!(e, rustix::io::Errno::ACCESS | rustix::io::Errno::PERM | rustix::io::Errno::ROFS);
+        if std::fs::metadata(at).is_ok_and(|m| m.is_dir()) && access(at, Access::WRITE_OK | Access::EXEC_OK).is_err_and(refused) {
             return Err(EngineError::Other(format!("{}: nothing may be created in {}", shown(path), shown(at))));
         }
     }
