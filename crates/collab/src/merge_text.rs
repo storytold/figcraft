@@ -12,12 +12,15 @@
 //! A char without a run of its own takes the text's base style, whichever side's base style the
 //! merge keeps: changing the whole text's style changes the base style, not every char.
 //!
-//! Each paragraph's list settings stay with that paragraph: a base paragraph is where its first
-//! kept char (or its opening newline) went, so paragraphs typed before or between others take the
-//! settings of the side that typed them. A base paragraph whose settings both sides changed
-//! differently is a conflict of its own (`<id>/kind.paragraph_<n>`, from 1). The text's other
-//! settings (alignment, resizing, the base style…) merge field by field, each field changed both
-//! ways a conflict.
+//! Each paragraph's list settings (as shown, whether the text keeps them per paragraph or as one
+//! list for all) stay with that paragraph: a base paragraph is where its first kept char (or its
+//! opening newline) went, so paragraphs typed before or between others take the settings of the
+//! side that typed them. A base paragraph whose settings both sides changed differently is a
+//! conflict of its own (`<id>/kind.paragraph_<n>`, from 1); so is one a side changed while the
+//! other's text could have moved it (equal chars that line up another way from the end, as when a
+//! paragraph equal to its neighbour is typed). Paragraphs both sides typed alike, with different
+//! settings, make their group of runs a conflict. The text's other settings (alignment, resizing,
+//! the base style…) merge field by field, each field changed both ways a conflict.
 
 use std::ops::Range;
 
@@ -34,8 +37,8 @@ type Styled = (char, Option<TextStyle>);
 const MAX_CELLS: usize = 1 << 22;
 
 /// The settings of a text that are not merged field by field: the characters and their styles
-/// merge run by run, the paragraphs' list settings paragraph by paragraph.
-const BY_RUN: &[&str] = &["characters", "runs", "paragraphs"];
+/// merge run by run, the paragraphs' list settings (and the text's list) paragraph by paragraph.
+const BY_RUN: &[&str] = &["characters", "runs", "paragraphs", "list"];
 
 /// One side's edit of the base text: chars `start..end` replaced by `with`, which is chars
 /// `at..` of the side's text.
@@ -63,6 +66,8 @@ struct Group {
     end: usize,
     branch: Vec<Hunk>,
     main: Vec<Hunk>,
+    /// Both sides made the same edits but gave the paragraphs they typed different list settings.
+    lists_differ: bool,
 }
 
 impl Group {
@@ -78,9 +83,9 @@ impl Group {
         format!("run_{}", self.first + 1)
     }
 
-    /// Whether both sides edited it, differently.
+    /// Whether both sides edited it differently, or alike but listed what they typed differently.
     fn conflicts(&self) -> bool {
-        !self.branch.is_empty() && !self.main.is_empty() && self.branch != self.main
+        (!self.branch.is_empty() && !self.main.is_empty() && self.branch != self.main) || self.lists_differ
     }
 
     /// The side whose edits it keeps when it isn't in conflict.
@@ -92,8 +97,8 @@ impl Group {
 /// A text's paragraphs, lined up with the base's.
 #[derive(Clone, Debug, PartialEq)]
 struct Paras {
-    /// Each paragraph's own list settings; `None` for one that takes the text's list.
-    own: Vec<Option<ParaList>>,
+    /// Each paragraph's list settings as shown, whether kept per paragraph or as the text's list.
+    lists: Vec<ParaList>,
     /// The text's list.
     list: ListStyle,
     /// The paragraph each char is in.
@@ -102,34 +107,63 @@ struct Paras {
     to_base: Vec<Option<usize>>,
     /// The paragraph holding each base paragraph; `None` where it ran into another.
     of_base: Vec<Option<usize>>,
+    /// The base paragraphs that lining the chars up from the end ([`common_late`]) puts in
+    /// another paragraph: which one they moved to is unsure.
+    unsure: Vec<bool>,
 }
 
 impl Paras {
-    /// `t`'s paragraphs, its chars lined up with `base`'s by `pairs` (base index, `t` index).
-    fn new(t: &TextData, base: &[Styled], pairs: &[(usize, usize)]) -> Paras {
-        let plain = ParaList { list: t.list, ..ParaList::default() };
-        let own = (0..t.paragraph_count()).map(|p| t.paragraphs.get(p).copied().filter(|pl| *pl != plain)).collect();
+    /// `t`'s paragraphs, its chars lined up with `base`'s by `pairs` (base index, `t` index), or
+    /// from the end by `late`.
+    fn new(t: &TextData, base: &[Styled], pairs: &[(usize, usize)], late: &[(usize, usize)]) -> Paras {
+        let count = t.paragraph_count();
         let para_of = paragraph_of(t.characters.chars());
         let mut to_base = vec![None; para_of.len()];
-        let mut at = vec![None; base.len()];
         for &(i, j) in pairs {
-            if let (Some(b), Some(a)) = (to_base.get_mut(j), at.get_mut(i)) {
-                (*b, *a) = (Some(i), Some(j));
+            if let Some(b) = to_base.get_mut(j) {
+                *b = Some(i);
             }
         }
-        let mut of_base = vec![None; base.iter().filter(|(c, _)| *c == '\n').count() + 1];
-        for (p, k) in owners(base, &at, &para_of, t.paragraph_count()).into_iter().enumerate() {
-            if let Some(slot) = k.and_then(|k| of_base.get_mut(k)) {
-                *slot = Some(p);
-            }
-        }
-        Paras { own, list: t.list, para_of, to_base, of_base }
+        let of_base = of_base(base, pairs, &para_of, count);
+        let unsure = of_base.iter().zip(self::of_base(base, late, &para_of, count)).map(|(a, b)| *a != b).collect();
+        Paras { lists: (0..count).map(|p| t.para_list(p)).collect(), list: t.list, para_of, to_base, of_base, unsure }
     }
 
-    /// A paragraph's list settings as shown, from its `own`.
-    fn shown(&self, own: Option<ParaList>) -> ParaList {
-        own.unwrap_or(ParaList { list: self.list, ..ParaList::default() })
+    /// The list settings of the paragraphs `hunks` (this side's edits) typed: those a typed char is
+    /// in, or a typed newline opens, that hold no base paragraph.
+    fn typed(&self, hunks: &[Hunk]) -> Vec<ParaList> {
+        let mut paras = Vec::new();
+        for h in hunks {
+            for (j, (c, _)) in (h.at..).zip(&h.with) {
+                if let Some(&p) = self.para_of.get(j) {
+                    paras.push(p);
+                    if *c == '\n' {
+                        paras.push(p + 1);
+                    }
+                }
+            }
+        }
+        paras.dedup();
+        paras.into_iter().filter(|p| !self.of_base.contains(&Some(*p))).filter_map(|p| self.lists.get(p).copied()).collect()
     }
+}
+
+/// The paragraph of a text holding each base paragraph (`None` where it ran into another), given
+/// the chars `pairs` lines up (base index, text index) and the paragraph each text char is in.
+fn of_base(base: &[Styled], pairs: &[(usize, usize)], para_of: &[usize], count: usize) -> Vec<Option<usize>> {
+    let mut at = vec![None; base.len()];
+    for &(i, j) in pairs {
+        if let Some(a) = at.get_mut(i) {
+            *a = Some(j);
+        }
+    }
+    let mut out = vec![None; base.iter().filter(|(c, _)| *c == '\n').count() + 1];
+    for (p, k) in owners(base, &at, para_of, count).into_iter().enumerate() {
+        if let Some(slot) = k.and_then(|k| out.get_mut(k)) {
+            *slot = Some(p);
+        }
+    }
+    out
 }
 
 /// Where a merged char comes from: the base char it keeps, and the side char it was typed or
@@ -170,10 +204,13 @@ impl TextMerge {
         let (bs, ms) = (styled(b), styled(m));
         let (bp, mp) = (common(&base, &bs), common(&base, &ms));
         let (bh, mh) = (hunks(&base, &bs, &bp), hunks(&base, &ms, &mp));
-        let groups = groups(o, &bh, &mh);
         let same: Vec<(usize, usize)> = (0..base.len()).map(|i| (i, i)).collect();
-        let base_paras = Paras::new(o, &base, &same);
-        let (branch, main) = (Paras::new(b, &base, &bp), Paras::new(m, &base, &mp));
+        let base_paras = Paras::new(o, &base, &same, &same);
+        let (branch, main) = (Paras::new(b, &base, &bp, &common_late(&base, &bs)), Paras::new(m, &base, &mp, &common_late(&base, &ms)));
+        let mut groups = groups(o, &bh, &mh);
+        for g in &mut groups {
+            g.lists_differ = !g.branch.is_empty() && g.branch == g.main && branch.typed(&g.branch) != main.typed(&g.main);
+        }
         Some(TextMerge { base, groups, base_paras, branch, main, fields })
     }
 
@@ -189,14 +226,19 @@ impl TextMerge {
     /// settings both sides changed differently.
     pub(crate) fn conflicts(&self) -> Vec<String> {
         let runs = self.groups.iter().filter(|g| g.conflicts()).map(Group::name);
-        let paras = (0..self.base_paras.own.len()).filter(|k| self.para_conflicts(*k)).map(para_name);
+        let paras = (0..self.base_paras.lists.len()).filter(|k| self.para_conflicts(*k)).map(para_name);
         runs.chain(paras).chain(self.fields.branch.keys().cloned()).collect()
     }
 
     /// The branch's and main's values of conflict `name`: a group's text on each side (`restyled`
-    /// when a side changed only its styles), a paragraph's list settings, or a setting's value.
+    /// when a side changed only its styles, the typed paragraphs' list settings when both typed
+    /// alike), a paragraph's list settings, or a setting's value.
     pub(crate) fn values(&self, name: &str) -> Option<(Value, Value)> {
         if let Some(g) = self.groups.iter().find(|g| g.name() == name) {
+            if g.lists_differ {
+                let lists = |side: Side| serde_json::to_value(self.paras(side).typed(g.hunks(side))).ok();
+                return Some((lists(Side::Branch)?, lists(Side::Main)?));
+            }
             let chars = |t: Vec<(Styled, Origin)>| t.into_iter().map(|((c, _), _)| c).collect::<String>();
             let base = chars(self.apply(g.start..g.end, std::iter::empty()));
             let text = |side: Side| {
@@ -208,7 +250,7 @@ impl TextMerge {
         if let Some(k) = name.strip_prefix("paragraph_").and_then(|n| n.parse::<usize>().ok()).and_then(|n| n.checked_sub(1))
             && self.para_conflicts(k)
         {
-            let shown = |side: Side| serde_json::to_value(self.paras(side).shown(self.para_on(side, k))).ok();
+            let shown = |side: Side| serde_json::to_value(self.para_on(side, k)?).ok();
             return Some((shown(Side::Branch)?, shown(Side::Main)?));
         }
         Some((self.fields.branch.get(name)?.clone(), self.fields.main.get(name)?.clone()))
@@ -229,8 +271,12 @@ impl TextMerge {
         // Chars without a style of their own take the merged base style.
         let styles: Vec<TextStyle> = merged.into_iter().map(|((_, s), _)| s.unwrap_or_else(|| text.style.clone())).collect();
         text.set_char_styles(&styles);
+        // Each paragraph's list settings are spelled out; one list for all folds into the text's.
+        let (o, b) = (self.base_paras.list, self.branch.list);
+        text.list = if b == o { self.main.list } else { b };
         let plain = ParaList { list: text.list, ..ParaList::default() };
-        text.paragraphs = if paras.iter().all(Option::is_none) { Vec::new() } else { paras.into_iter().map(|p| p.unwrap_or(plain)).collect() };
+        text.paragraphs = paras.into_iter().map(|p| p.unwrap_or(plain)).collect();
+        text.fold_paragraph_lists();
         serde_json::to_value(NodeKind::Text(Shared::new(text))).ok()
     }
 
@@ -255,29 +301,32 @@ impl TextMerge {
         out
     }
 
-    /// Base paragraph `k`'s own list settings on `side` (the base's where that side ran it into
+    /// Base paragraph `k`'s list settings on `side` (the base's where that side ran it into
     /// another).
     fn para_on(&self, side: Side, k: usize) -> Option<ParaList> {
         let p = self.paras(side);
         match p.of_base.get(k).copied().flatten() {
-            Some(q) => p.own.get(q).copied().flatten(),
-            None => self.base_paras.own.get(k).copied().flatten(),
+            Some(q) => p.lists.get(q).copied(),
+            None => self.base_paras.lists.get(k).copied(),
         }
     }
 
-    /// Whether both sides changed base paragraph `k`'s list settings, differently.
+    /// Whether the sides give base paragraph `k` different list settings, both changed or one
+    /// changed where the other's text may have moved it.
     fn para_conflicts(&self, k: usize) -> bool {
-        let o = self.base_paras.own.get(k).copied().flatten();
+        let o = self.base_paras.lists.get(k).copied();
         let (b, m) = (self.para_on(Side::Branch, k), self.para_on(Side::Main, k));
-        b != o && m != o && b != m
+        let unsure = |side: Side| self.paras(side).unsure.get(k).copied().unwrap_or(false);
+        b != m && ((m != o && (b != o || unsure(Side::Branch))) || (unsure(Side::Main) && b != o))
     }
 
     /// Base paragraph `k`'s merged list settings: a side's change, or the side `pick` gives its
     /// conflict.
     fn merged_para(&self, k: usize, pick: &dyn Fn(&str) -> Option<Side>) -> Option<ParaList> {
-        let o = self.base_paras.own.get(k).copied().flatten();
+        let o = self.base_paras.lists.get(k).copied();
         let (b, m) = (self.para_on(Side::Branch, k), self.para_on(Side::Main, k));
-        if b == o || (m != o && b != m && pick(&para_name(k)) != Some(Side::Branch)) { m } else { b }
+        let branch = if self.para_conflicts(k) { pick(&para_name(k)) == Some(Side::Branch) } else { b != o };
+        if branch { b } else { m }
     }
 
     /// The list settings of each paragraph of `merged`: a base paragraph's merged ones, and a
@@ -299,7 +348,7 @@ impl TextMerge {
             let first = merged.get(start).and_then(|(_, o)| o.side).map(|s| (s, 0));
             let ((side, j), next) = opening.or(first)?;
             let paras = self.paras(side);
-            paras.own.get(paras.para_of.get(j)? + next).copied().flatten()
+            paras.lists.get(paras.para_of.get(j)? + next).copied()
         };
         let owners = owners(&self.base, &at, &para_of, count);
         owners.into_iter().enumerate().map(|(p, k)| k.map_or_else(|| typed(p), |k| self.merged_para(k, pick))).collect()
@@ -418,6 +467,14 @@ fn common(a: &[Styled], b: &[Styled]) -> Vec<(usize, usize)> {
     out
 }
 
+/// [`common`] lined up from the end: where equal chars could line up more than one way, the later
+/// ones do (the common end is taken off first).
+fn common_late(a: &[Styled], b: &[Styled]) -> Vec<(usize, usize)> {
+    let rev = |s: &[Styled]| s.iter().rev().cloned().collect::<Vec<_>>();
+    let (n, m) = (a.len(), b.len());
+    common(&rev(a), &rev(b)).into_iter().rev().map(|(i, j)| (n - 1 - i, m - 1 - j)).collect()
+}
+
 /// `side`'s edits of `base`, in text order, given the chars `pairs` lines up ([`common`]): the
 /// chars between lined-up chars replaced, and each lined-up char restyled. Restyled and replaced
 /// chars next to each other are one edit; typed text (nothing replaced) stays an edit of its own,
@@ -469,7 +526,7 @@ fn groups(o: &TextData, bh: &[Hunk], mh: &[Hunk]) -> Vec<Group> {
     for (first, last) in ranges {
         match out.last_mut() {
             Some(g) if first <= g.last => g.last = g.last.max(last),
-            _ => out.push(Group { first, last, start: 0, end: 0, branch: Vec::new(), main: Vec::new() }),
+            _ => out.push(Group { first, last, start: 0, end: 0, branch: Vec::new(), main: Vec::new(), lists_differ: false }),
         }
     }
     for g in &mut out {

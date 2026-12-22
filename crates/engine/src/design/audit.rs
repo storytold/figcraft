@@ -1,16 +1,18 @@
 //! Walking the scope and turning what it finds into findings.
 //!
 //! Nothing here edits the document: `design.audit` reads pages and reports. The walk stops at an
-//! instance's children (they mirror the main component, which is audited where it lives), skips
+//! instance's children (they mirror the main component, which is audited where it lives; only
+//! where their text lands is measured, since overrides and sizing move it), skips
 //! hidden layers and caps the number of nodes so a huge file cannot stall the app.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use figcraft_color::{BlendMode, Color, Gradient, Hsb, Paint, PaintKind};
 use figcraft_doc::{
-    CollectionId, DesignPreset, Document, Effect, EffectKind, LayoutMode, ModeId, Node, NodeId, NodeKind, Shadow, Sizing, StrokeAlign,
+    BoolOp, CollectionId, DesignPreset, Document, Effect, EffectKind, LayoutMode, ModeId, Node, NodeId, NodeKind, Shadow, Sizing, StrokeAlign,
     TextAutoResize, TextData, VariableValue,
 };
+use figcraft_geom::Shape;
 use serde_json::{Map, Value, json};
 
 use crate::cmd::lists::paint_binding_key;
@@ -29,6 +31,17 @@ const MAX_FRAMES_MEASURED: usize = 500;
 /// Most siblings or children one backdrop lookup scans before it stops guessing; a flat frame with
 /// tens of thousands of layers must not turn every text check into a full scan.
 const MAX_BACKDROP_SCAN: usize = 512;
+/// Most text layers one audit lays out for the frame-edge and overlap checks (layout is the
+/// expensive part, and the overlap comparison grows with their square).
+const MAX_TEXT_PLACED: usize = 2_000;
+/// Most overlap findings one audit builds; a pile of stacked text would otherwise make millions.
+const MAX_OVERLAP_FINDINGS: usize = 500;
+/// Most pairs of texts whose bounds meet that one audit compares glyph by glyph (a path operation each).
+const MAX_OVERLAP_TESTS: usize = 20_000;
+/// How far, in px, text may pass a frame edge or another text before it counts: touching is fine.
+const EDGE_SLACK: f64 = 0.5;
+/// Longest side, in pixels, an alpha or luminance mask is drawn at to read where it shows.
+const MASK_PIXELS: u32 = 2_048;
 
 /// The design system a run checks against: the file's settings (`design.configure`) with an
 /// optional preset override from the call.
@@ -45,6 +58,8 @@ pub(crate) struct Settings {
     pub(crate) modes: BTreeMap<CollectionId, ModeId>,
     /// The same modes by collection and mode name, for the message and the report.
     pub(crate) mode_labels: BTreeMap<String, String>,
+    /// The rules the call asked for (`rules`), so a costly check nobody reads is skipped; `None`: all.
+    pub(crate) only: Option<BTreeSet<String>>,
 }
 
 impl Settings {
@@ -58,7 +73,14 @@ impl Settings {
             disabled: config.disabled.iter().cloned().collect(),
             modes: BTreeMap::new(),
             mode_labels: BTreeMap::new(),
+            only: None,
         }
+    }
+
+    /// Skip the costly checks for rules outside `rules` (the call's `rules` filter).
+    pub(crate) fn only(mut self, rules: Option<&BTreeSet<String>>) -> Self {
+        self.only = rules.cloned();
+        self
     }
 
     /// Resolve colours in `modes` (collection and mode ids, already checked against the document).
@@ -80,6 +102,11 @@ impl Settings {
     /// Whether a run using these settings reports `id`.
     pub(crate) fn enabled(&self, id: &str) -> bool {
         !self.disabled.contains(id) && super::rules::enabled(id, self.preset)
+    }
+
+    /// Whether this run reports `id` and the call asked for it.
+    fn checks(&self, id: &str) -> bool {
+        self.enabled(id) && self.only.as_ref().is_none_or(|rules| rules.contains(id))
     }
 
     fn on_grid(&self, v: f64) -> bool {
@@ -196,6 +223,27 @@ pub(crate) struct Report {
     pub(crate) text_unmeasured: usize,
     /// How many clip-holding frames the walk saw past the clipping-measure cap, likewise.
     pub(crate) frames_unmeasured: usize,
+    /// How many text layers the walk saw past the text-placement cap, likewise for
+    /// `layout.text-outside` and `layout.text-overlap`.
+    pub(crate) placed_unmeasured: usize,
+    /// How many text layers the overlap comparison left once it reached its finding cap.
+    pub(crate) overlap_unmeasured: usize,
+}
+
+/// A text layer's box, kept for the overlap check after the walk.
+struct PlacedText {
+    id: NodeId,
+    path: String,
+    name: String,
+    /// Its outermost frame, or its page when it is in none: texts in different top-level frames
+    /// never overlap.
+    group: NodeId,
+    /// Where it paints on its page ([`paint_key`]): the greater one is drawn on top.
+    order: Vec<usize>,
+    /// Where its glyphs show on the page: their boxes, transformed, cut to its masks and clipping frames.
+    region: figcraft_geom::BezPath,
+    /// `region`'s page-aligned bounds, to skip pairs that cannot meet.
+    bounds: figcraft_geom::Rect,
 }
 
 /// A colour token's default-mode value, for the hardcoded-value check.
@@ -281,6 +329,19 @@ struct Ctx<'a> {
     text_unmeasured: usize,
     /// Clip-holding frames seen past the clipping-measure cap.
     frames_unmeasured: usize,
+    /// Text layers laid out for `layout.text-outside` and `layout.text-overlap`.
+    placed: usize,
+    /// Text layers seen past the text-placement cap.
+    placed_unmeasured: usize,
+    /// Text layers for `layout.text-overlap`.
+    texts: Vec<PlacedText>,
+    /// Text layers the overlap comparison left at its finding cap.
+    overlap_unmeasured: usize,
+    /// What each mask over placed text shows (see [`mask_region`]).
+    masks: BTreeMap<NodeId, Option<figcraft_geom::BezPath>>,
+    /// Layers inside instances, and locked layers, looked at for text placement, capped apart from
+    /// the walk's nodes so a measure no repair needs never stops the walk.
+    placement_layers: usize,
 }
 
 /// Walk `roots` and collect every finding. `design.audit` reports them; `design.fix` acts on the
@@ -311,10 +372,17 @@ pub(crate) fn collect(
         max_nodes,
         text_unmeasured: 0,
         frames_unmeasured: 0,
+        placed: 0,
+        placed_unmeasured: 0,
+        texts: Vec::new(),
+        overlap_unmeasured: 0,
+        masks: BTreeMap::new(),
+        placement_layers: 0,
     };
     for root in roots {
         ctx.walk(*root);
     }
+    ctx.check_overlaps();
     ctx.scope_rules(anchor, anchor_path, scope);
     Report {
         findings: ctx.findings,
@@ -323,6 +391,8 @@ pub(crate) fn collect(
         limit: max_nodes,
         text_unmeasured: ctx.text_unmeasured,
         frames_unmeasured: ctx.frames_unmeasured,
+        placed_unmeasured: ctx.placed_unmeasured,
+        overlap_unmeasured: ctx.overlap_unmeasured,
     }
 }
 
@@ -340,7 +410,7 @@ pub(crate) fn run(
     modes: BTreeMap<CollectionId, ModeId>,
     max_nodes: usize,
 ) -> Value {
-    let settings = Settings::new(doc, preset).in_modes(doc, modes);
+    let settings = Settings::new(doc, preset).in_modes(doc, modes).only(filter);
     let report = collect(doc, roots, anchor, anchor_path, scope, &settings, max_nodes);
     let shown: Vec<&Finding> = report
         .findings
@@ -358,21 +428,7 @@ pub(crate) fn run(
         *by_rule.entry(f.rule).or_default() += 1;
     }
     let findings: Vec<Value> = shown.into_iter().map(Finding::json).collect();
-    // What the walk could not check, by rule: past the node limit it looked at nothing more, and
-    // past a measure cap it saw layers without measuring them. A gate reads this list, so a new
-    // cap somewhere in the walk fails it without a second place to remember.
-    let mut unchecked: Vec<Value> = Vec::new();
-    if report.truncated {
-        for r in super::rules::RULES.iter().filter(|r| settings.enabled(r.id)) {
-            unchecked.push(json!({"rule": r.id, "reason": "truncated"}));
-        }
-    } else {
-        for (rule, layers) in [("layout.text-overflow", report.text_unmeasured), ("layout.clipped", report.frames_unmeasured)] {
-            if layers > 0 && settings.enabled(rule) {
-                unchecked.push(json!({"rule": rule, "reason": "measure-cap", "layers": layers}));
-            }
-        }
-    }
+    let mut unchecked = unchecked(&report, &settings);
     // A gate that names a rule the file turned off, or that its preset leaves out, asks for a
     // check the run does not do: named here, so the gate can refuse instead of passing on
     // evidence it never gathered. Only explicitly named rules count — a run without a filter is
@@ -401,37 +457,116 @@ pub(crate) fn run(
         if report.frames_unmeasured > 0 {
             o.insert("framesUnmeasured".into(), json!(report.frames_unmeasured));
         }
+        // A script's last created layer is selected, so an audit without `scope` checks only that:
+        // said here so a good score is not read as the whole page's.
+        if scope == "selection" {
+            o.insert(
+                "note".into(),
+                json!(format!(
+                    "Checked only the selected or listed layers and what they contain ({} layers), not the whole page; pass scope \"page\" or \"document\" to check everything",
+                    report.nodes
+                )),
+            );
+        }
     }
     out
 }
 
+/// What the walk could not check, by rule: past the node limit it looked at nothing more, and
+/// past a measure cap it saw layers without measuring them. A gate reads this list, so a new
+/// cap somewhere in the walk fails it without a second place to remember.
+pub(crate) fn unchecked(report: &Report, settings: &Settings) -> Vec<Value> {
+    if report.truncated {
+        return super::rules::RULES.iter().filter(|r| settings.enabled(r.id)).map(|r| json!({"rule": r.id, "reason": "truncated"})).collect();
+    }
+    [
+        ("layout.text-overflow", report.text_unmeasured),
+        ("layout.clipped", report.frames_unmeasured),
+        ("layout.text-outside", report.placed_unmeasured),
+        ("layout.text-overlap", report.placed_unmeasured + report.overlap_unmeasured),
+    ]
+    .into_iter()
+    .filter(|(rule, layers)| *layers > 0 && settings.enabled(rule))
+    .map(|(rule, layers)| json!({"rule": rule, "reason": "measure-cap", "layers": layers}))
+    .collect()
+}
+
 impl Ctx<'_> {
     fn walk(&mut self, root: NodeId) {
-        let mut stack = vec![(root, String::new())];
-        while let Some((id, parent)) = stack.pop() {
+        let mut stack = vec![(root, String::new(), false)];
+        while let Some((id, parent, in_locked)) = stack.pop() {
             let Some(n) = self.doc.node(id) else { continue };
-            if !n.visible || n.locked || n.opacity <= 0.001 {
+            if !n.visible || n.opacity <= 0.001 {
                 continue;
             }
-            // Past the limit what follows is unchecked: say so once a further auditable node
-            // exists, not for a hidden or missing node the walk would skip anyway.
-            if self.visited >= self.max_nodes {
-                self.truncated = true;
-                return;
+            let locked = in_locked || n.locked;
+            if locked {
+                // A locked layer is left alone, but it still draws: only the read-only placement
+                // rules look at it, on their own budget, so it never stops the audit or a repair.
+                if !self.settings.checks("layout.text-outside") && !self.settings.checks("layout.text-overlap") {
+                    continue;
+                }
+                if self.placement_layers >= self.max_nodes {
+                    self.placed_unmeasured += 1;
+                    continue;
+                }
+                self.placement_layers += 1;
+            } else {
+                // Past the limit what follows is unchecked: say so once a further auditable node
+                // exists, not for a hidden or missing node the walk would skip anyway.
+                if self.visited >= self.max_nodes {
+                    self.truncated = true;
+                    return;
+                }
+                self.visited += 1;
             }
-            self.visited += 1;
             let name = label(n);
             let path = if parent.is_empty() { name } else { format!("{parent} / {name}") };
-            if !n.is_page() {
+            if !locked && !n.is_page() {
                 self.check_node(n, &path);
+            } else if locked
+                && let NodeKind::Text(t) = &n.kind
+                && !t.characters.trim().is_empty()
+            {
+                self.check_text_placement(n, &path);
             }
             // An instance's children mirror its main component; audit the main where it lives.
             if matches!(&n.kind, NodeKind::Instance { .. }) {
+                self.place_instance_text(n, &path);
                 continue;
             }
             for child in n.children.iter().rev() {
-                stack.push((*child, path.clone()));
+                stack.push((*child, path.clone(), locked));
             }
+        }
+    }
+
+    /// Text inside an instance draws where the instance puts it, with its overrides: its placement
+    /// is measured there, though the other rules audit the main component where it lives. It looks
+    /// at no more layers than the node limit; past it the placement rules are left unchecked.
+    fn place_instance_text(&mut self, instance: &Node, path: &str) {
+        if !self.settings.checks("layout.text-outside") && !self.settings.checks("layout.text-overlap") {
+            return;
+        }
+        let mut stack: Vec<(NodeId, String)> = instance.children.iter().rev().map(|c| (*c, path.to_string())).collect();
+        while let Some((id, parent)) = stack.pop() {
+            let Some(n) = self.doc.node(id) else { continue };
+            if !n.visible || n.opacity <= 0.001 {
+                continue;
+            }
+            if self.placement_layers >= self.max_nodes {
+                // At least one more layer, which may hold text, was not measured.
+                self.placed_unmeasured += 1;
+                return;
+            }
+            self.placement_layers += 1;
+            let path = format!("{parent} / {}", label(n));
+            if let NodeKind::Text(t) = &n.kind
+                && !t.characters.trim().is_empty()
+            {
+                self.check_text_placement(n, &path);
+            }
+            stack.extend(n.children.iter().rev().map(|c| (*c, path.clone())));
         }
     }
 
@@ -829,6 +964,9 @@ impl Ctx<'_> {
         if has_hype(chars) {
             self.push("copy.hype", n.id, path, "Copy uses a hype word (\"AI-powered\", \"supercharge\"…)".into(), None);
         }
+        if !chars.is_empty() {
+            self.check_text_placement(n, path);
+        }
 
         // A fixed-width text box whose stored height is shorter than the laid-out text clips or
         // overlaps what follows it. Truncating boxes and auto-width boxes are intentional.
@@ -853,6 +991,140 @@ impl Ctx<'_> {
                     format!("Text needs {needed:.0}px of height but its box is {:.0}px; it clips or overlaps", n.height),
                     None,
                     Some(json!({"needed": needed, "height": n.height})),
+                );
+            }
+        }
+    }
+
+    /// Text whose drawn glyphs pass an edge of the frame it is in (any frame, with or without auto
+    /// layout), and where they are drawn, kept for the overlap check.
+    fn check_text_placement(&mut self, n: &Node, path: &str) {
+        let outside = self.settings.checks("layout.text-outside");
+        let overlap = self.settings.checks("layout.text-overlap");
+        if !outside && !overlap || not_drawn(self.doc, n) {
+            return;
+        }
+        // Each copy the repeated groups round it draw counts as one placed text; one past the limit
+        // is enough to say some were not measured.
+        let copies = repeat_copies(self.doc, n, None, MAX_TEXT_PLACED.saturating_sub(self.placed) + 1);
+        let mut lines = None;
+        let mut out = [("left", 0.0), ("top", 0.0), ("right", 0.0), ("bottom", 0.0)];
+        let world = self.doc.world_transform(n.id);
+        let frame = containing_frame(self.doc, n);
+        // How many layers above `n` the frame is (0: its parent).
+        let level = frame.and_then(|f| std::iter::successors(n.parent, |id| self.doc.node(*id)?.parent).position(|id| id == f.id));
+        for copy in &copies {
+            if self.placed >= MAX_TEXT_PLACED {
+                // Seen but not laid out: an assertion on these rules cannot prove a pass.
+                self.placed_unmeasured += 1;
+                break;
+            }
+            self.placed += 1;
+            let lines = lines.get_or_insert_with(|| drawn_text_rects(n));
+            if lines.is_empty() {
+                return;
+            }
+            let at = |k: usize| copy.get(k).map_or(figcraft_geom::Affine::IDENTITY, |c| c.0);
+            let text = at(0) * world;
+            // Copies of the frame itself carry the text with them: the first one stands for all.
+            if outside
+                && let (Some(frame), Some(level)) = (frame, level)
+                && copy.get(level + 1..).unwrap_or(&[]).iter().all(|c| c.1 == 0)
+            {
+                // In the frame's own coordinates, so a rotated frame keeps its sides.
+                let to_frame = (at(level + 1) * self.doc.world_transform(frame.id)).inverse() * text;
+                let b = lines
+                    .iter()
+                    .map(|r| figcraft_geom::transform_rect_bbox(to_frame, *r))
+                    .reduce(|a, r| a.union(r))
+                    .unwrap_or_else(|| n.local_rect());
+                let f = frame.local_rect();
+                for ((_, d), past) in out.iter_mut().zip([f.x0 - b.x0, f.y0 - b.y0, b.x1 - f.x1, b.y1 - f.y1]) {
+                    *d = past.max(*d);
+                }
+            }
+            if overlap {
+                let mut region = figcraft_geom::BezPath::new();
+                for r in lines.iter() {
+                    region.extend(text * r.to_path(0.1));
+                }
+                match shown_part(self.doc, n, region, copy, &mut self.masks) {
+                    Ok(Some(region)) => {
+                        let order = paint_key(self.doc, n, copy);
+                        let group = overlap_group(self.doc, n);
+                        let bounds = region.bounding_box();
+                        self.texts.push(PlacedText { id: n.id, path: path.to_string(), name: label(n), group, order, region, bounds });
+                    }
+                    Ok(None) => {}
+                    // Not compared: an assertion on this rule cannot prove a pass.
+                    Err(_) => self.overlap_unmeasured += 1,
+                }
+            }
+        }
+        if let Some(frame) = frame {
+            let out: Vec<(&str, f64)> = out.into_iter().filter(|(_, d)| *d > EDGE_SLACK).collect();
+            if !out.is_empty() {
+                let shown: Vec<String> = out.iter().map(|(side, d)| format!("{d:.0}px past the {side}")).collect();
+                let sides: Map<String, Value> = out.iter().map(|(side, d)| ((*side).to_string(), json!(d))).collect();
+                self.push_details(
+                    "layout.text-outside",
+                    n.id,
+                    path,
+                    format!("Text runs out of the frame \"{}\": {} edge", label(frame), shown.join(", ")),
+                    None,
+                    Some(json!({"frame": frame.id, "sides": sides})),
+                );
+            }
+        }
+    }
+
+    /// Pairs of text layers in the same top-level frame (or loose on the same page) whose drawn
+    /// lines overlap, reported on the one drawn on top, once a pair however many repeated copies
+    /// of them meet (a text's copies meeting each other aside). Sorted by top edge, each text only
+    /// meets those that start above its bottom.
+    fn check_overlaps(&mut self) {
+        let mut texts = std::mem::take(&mut self.texts);
+        texts.sort_by(|a, b| a.group.cmp(&b.group).then(a.bounds.y0.total_cmp(&b.bounds.y0)));
+        let (mut found, mut tested) = (0, 0);
+        let mut reported = BTreeSet::new();
+        for (i, a) in texts.iter().enumerate() {
+            for b in &texts[i + 1..] {
+                if b.group != a.group || b.bounds.y0 >= a.bounds.y1 - EDGE_SLACK {
+                    break;
+                }
+                if a.id == b.id
+                    || reported.contains(&(a.id.min(b.id), a.id.max(b.id)))
+                    || a.bounds.x1.min(b.bounds.x1) - a.bounds.x0.max(b.bounds.x0) <= EDGE_SLACK
+                {
+                    continue;
+                }
+                if found >= MAX_OVERLAP_FINDINGS || tested >= MAX_OVERLAP_TESTS {
+                    // The rest were not compared: an assertion on this rule cannot prove a pass.
+                    self.overlap_unmeasured += texts.len() - i;
+                    return;
+                }
+                tested += 1;
+                // Where their glyphs show, glyph by glyph: leading, the gaps between words, the blank
+                // beside a short line, or between rotated lines, is no overlap.
+                let Ok(shared) = figcraft_pathops::boolean_step(&a.region, &b.region, BoolOp::Intersect) else {
+                    self.overlap_unmeasured += 1;
+                    continue;
+                };
+                let shared = shared.bounding_box();
+                let (width, height) = (shared.width(), shared.height());
+                if !(width > EDGE_SLACK && height > EDGE_SLACK) {
+                    continue;
+                }
+                found += 1;
+                reported.insert((a.id.min(b.id), a.id.max(b.id)));
+                let (upper, lower) = if b.order > a.order { (b, a) } else { (a, b) };
+                self.push_details(
+                    "layout.text-overlap",
+                    upper.id,
+                    &upper.path,
+                    format!("Overlaps the text \"{}\" by {width:.0}×{height:.0}px", lower.name),
+                    None,
+                    Some(json!({"other": lower.id, "otherPath": lower.path, "width": width, "height": height})),
                 );
             }
         }
@@ -1098,6 +1370,295 @@ fn label(n: &Node) -> String {
     let mut chars = name.chars();
     let short: String = chars.by_ref().take(60).collect();
     if chars.next().is_some() { format!("{short}…") } else { short }
+}
+
+/// The frame a layer sits in, through any groups; `None` on the canvas or in a section.
+fn containing_frame<'a>(doc: &'a Document, n: &Node) -> Option<&'a Node> {
+    let mut parent = n.parent;
+    for _ in 0..256 {
+        let p = doc.node(parent?)?;
+        match p.kind {
+            _ if p.kind.is_frame_like() => return Some(p),
+            NodeKind::Group | NodeKind::BooleanOp { .. } => parent = p.parent,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The outermost frame holding `n`, or its page when no frame does: loose text on the canvas, in
+/// groups or in sections, is compared with the rest of the page.
+fn overlap_group(doc: &Document, n: &Node) -> NodeId {
+    let mut group = None;
+    let mut parent = n.parent;
+    for _ in 0..256 {
+        let Some(p) = parent.and_then(|id| doc.node(id)) else { break };
+        if p.is_page() {
+            return group.unwrap_or(p.id);
+        }
+        if p.kind.is_frame_like() {
+            group = Some(p.id);
+        }
+        parent = p.parent;
+    }
+    group.unwrap_or(n.id)
+}
+
+/// Whether `n` does not render: it or a layer above it (also above the audited layers) is
+/// invisible, a section that hides its contents, a mask that does not show itself, or a boolean
+/// group, which draws its combined shape instead of its operands.
+fn not_drawn(doc: &Document, n: &Node) -> bool {
+    let mut node = Some(n);
+    for _ in 0..256 {
+        let Some(p) = node else { return false };
+        if !p.visible || p.opacity <= 0.001 || p.hides_contents() || p.is_mask && !p.show_mask || matches!(p.kind, NodeKind::BooleanOp { .. }) {
+            return true;
+        }
+        node = p.parent.and_then(|id| doc.node(id));
+    }
+    false
+}
+
+/// Where `n` paints on its page: its place in each parent's paint order (`reverseZ` and mask runs
+/// as the renderer paints them), from the page down, each after which of the parent's repeated
+/// copies of its children holds it (see [`repeat_copies`]). Of two layers, the greater key is on top.
+fn paint_key(doc: &Document, n: &Node, copy: &[(figcraft_geom::Affine, usize)]) -> Vec<usize> {
+    let mut key = Vec::new();
+    let mut child = n;
+    for k in 0..256 {
+        let Some(p) = child.parent.and_then(|id| doc.node(id)) else { break };
+        let index = p.children.iter().position(|c| *c == child.id);
+        key.push(doc.paint_runs(p).into_iter().flatten().position(|i| Some(i) == index).unwrap_or(0));
+        key.push(copy.get(k).map_or(0, |c| c.1));
+        if p.is_page() {
+            break;
+        }
+        child = p;
+    }
+    key.reverse();
+    key
+}
+
+/// Each copy of `n` that the repeated groups round it draw, in drawing order, at most `limit`.
+/// A copy holds, for each layer above `n` (0: its parent), the page map that moves what that
+/// layer draws inside it from where the document places it to the copy, and which of that
+/// layer's copies of its children it is in. Outside repeats: one copy, all identities. With
+/// `top`, only the repeats of the layers up to and including it (none when `n` is `top`).
+fn repeat_copies(doc: &Document, n: &Node, top: Option<NodeId>, limit: usize) -> Vec<Vec<(figcraft_geom::Affine, usize)>> {
+    let above = layers_above(doc, n, top);
+    let mut copies = vec![Vec::with_capacity(above.len())];
+    // Outermost first, each layer's maps inside the ones around it, as the renderer nests them.
+    for p in above.iter().rev() {
+        let maps = repeat_maps(doc, p);
+        copies = copies
+            .into_iter()
+            .flat_map(|c: Vec<_>| {
+                let outer = c.last().map_or(figcraft_geom::Affine::IDENTITY, |l: &(figcraft_geom::Affine, usize)| l.0);
+                maps.iter().enumerate().map(move |(i, m)| {
+                    let mut c = c.clone();
+                    c.push((outer * *m, i));
+                    c
+                })
+            })
+            .take(limit)
+            .collect();
+    }
+    for c in &mut copies {
+        c.reverse();
+    }
+    copies
+}
+
+/// The layers above `n`, its parent first, up to the page or `top` (none when `n` is `top`).
+fn layers_above<'a>(doc: &'a Document, n: &Node, top: Option<NodeId>) -> Vec<&'a Node> {
+    let mut above = Vec::new();
+    let mut parent = if top == Some(n.id) { None } else { n.parent };
+    while let Some(p) = parent.and_then(|id| doc.node(id)).filter(|_| above.len() < 256) {
+        above.push(p);
+        parent = if p.is_page() || top == Some(p.id) { None } else { p.parent };
+    }
+    above
+}
+
+/// The page maps of each copy `p` draws of its children (one identity outside repeats).
+fn repeat_maps(doc: &Document, p: &Node) -> Vec<figcraft_geom::Affine> {
+    let world = doc.world_transform(p.id);
+    let mut maps = Vec::new();
+    // A layer squashed flat draws nothing to move.
+    let flat = !world.determinant().is_normal();
+    figcraft_doc::each_repeat(doc, p, |t| maps.push(if flat { figcraft_geom::Affine::IDENTITY } else { world * t * world.inverse() }));
+    maps
+}
+
+/// The visible mask that masks `child` of `parent`: the nearest mask below it (a hidden one masks
+/// nothing, and a mask is never masked by the one before it).
+fn mask_over<'a>(doc: &'a Document, parent: &Node, child: &Node) -> Option<&'a Node> {
+    if child.is_mask {
+        return None;
+    }
+    let below = parent.children.iter().position(|c| *c == child.id).and_then(|i| parent.children.get(..i))?;
+    below.iter().rev().filter_map(|c| doc.node(*c)).find(|c| c.is_mask).filter(|m| m.visible)
+}
+
+/// Whether paint `p` leaves any alpha.
+fn paints(p: &Paint) -> bool {
+    p.visible
+        && p.opacity > 0.0
+        && match &p.kind {
+            PaintKind::Solid { color } => color.a > 0.0,
+            PaintKind::Gradient(g) => g.stops.iter().any(|s| s.color.a > 0.0),
+            PaintKind::Image(_) | PaintKind::Pattern(_) => true,
+        }
+}
+
+/// Where the text in `m`'s subtree paints around its glyphs, in page coordinates: the renderer's
+/// paint bounds take in glyphs past a text box, but not the stroke and effects drawn around them.
+/// Every copy the repeated groups in `m` (and `m` itself) draw counts: each layer's copies of the
+/// bounds inside it, so the cost is the sum of the repeats, not their product.
+fn text_ink_reach(doc: &Document, m: &Node) -> Option<figcraft_geom::Rect> {
+    doc.subtree(m.id)
+        .into_iter()
+        .filter_map(|id| doc.node(id))
+        .filter(|n| n.visible && matches!(n.kind, NodeKind::Text(_)))
+        .filter_map(|n| {
+            let (l, dy) = figcraft_text::layout_node(n)?;
+            let ink = (l.ink_bounds()? + figcraft_geom::Vec2::new(0.0, dy)).inflate(n.outline_reach(), n.outline_reach());
+            let effects = n.effect_paint_reach();
+            let placed = figcraft_geom::transform_rect_bbox(doc.world_transform(n.id), ink);
+            layers_above(doc, n, Some(m.id))
+                .into_iter()
+                .try_fold(placed, |r, p| repeat_maps(doc, p).into_iter().map(|t| figcraft_geom::transform_rect_bbox(t, r)).reduce(|a, b| a.union(b)))
+                .map(|r| r.inflate(effects, effects))
+        })
+        .reduce(|a, b| a.union(b))
+}
+
+/// What mask `m` lets show, in page coordinates; `None`: nothing. A vector mask shows its outline;
+/// an alpha or luminance mask where the renderer draws it with some alpha (or brightness), read
+/// from its pixels as rectangles of whole pixels.
+fn mask_region(doc: &Document, m: &Node) -> Result<Option<figcraft_geom::BezPath>, figcraft_pathops::PathOpsError> {
+    if m.mask_type == figcraft_doc::MaskType::Vector {
+        let Some((p, rule)) = figcraft_render::subtree_outline(doc, m, 0) else { return Ok(None) };
+        let p = figcraft_pathops::simplify_with_rule(&p, rule == figcraft_render::FillRule::EvenOdd)?;
+        return Ok(Some(doc.world_transform(m.id) * p));
+    }
+    // Drawn without its opacity, so a fully transparent mask is the one case that needs saying.
+    // Over all the renderer paints, glyphs past a text box and the stroke round them included.
+    let Some(b) = figcraft_render::draw::paint_bounds(doc, m.id).filter(|_| m.opacity > 0.0) else { return Ok(None) };
+    let b = text_ink_reach(doc, m).map_or(b, |t| b.union(t)).inflate(1.0, 1.0);
+    let scale = (f64::from(MASK_PIXELS) / b.width().max(b.height())).min(2.0);
+    let (width, height) = ((b.width() * scale).ceil() as u32, (b.height() * scale).ceil() as u32);
+    let view = figcraft_render::View { origin: (b.x0, b.y0), scale, width, height };
+    let Some(pix) = figcraft_render::render_alone(doc, m.id, &view, figcraft_render::Alone::Plain, true) else { return Ok(None) };
+    // Premultiplied RGBA: a luminance mask shows where any channel is lit, an alpha mask where alpha is.
+    let lit = if m.mask_type == figcraft_doc::MaskType::Luminance { 0..3 } else { 3..4 };
+    let mut region = figcraft_geom::BezPath::new();
+    let mut put = |x0: u32, x1: u32, y0: u32, y1: u32| {
+        let at = |x: u32, y: u32| figcraft_geom::Point::new(b.x0 + f64::from(x) / scale, b.y0 + f64::from(y) / scale);
+        region.extend(figcraft_geom::Rect::from_points(at(x0, y0), at(x1, y1)).to_path(0.1));
+    };
+    // Each row's covered runs; a run that continues the one above grows its rectangle down.
+    let mut open: Vec<(u32, u32, u32)> = Vec::new();
+    for (y, row) in (0..).zip(pix.data().chunks(pix.width() as usize * 4)) {
+        let mut runs = Vec::new();
+        let mut start = None;
+        for (x, p) in (0..).zip(row.chunks_exact(4).chain([&[0u8; 4][..]])) {
+            match (p[lit.clone()].iter().any(|c| *c > 0), start) {
+                (true, None) => start = Some(x),
+                (false, Some(x0)) => {
+                    runs.push((x0, x));
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        let mut next = Vec::with_capacity(runs.len());
+        for (x0, x1) in runs {
+            match open.iter().position(|o| (o.0, o.1) == (x0, x1)) {
+                Some(i) => next.push(open.swap_remove(i)),
+                None => next.push((x0, x1, y)),
+            }
+        }
+        for (x0, x1, y0) in std::mem::replace(&mut open, next) {
+            put(x0, x1, y0, y);
+        }
+    }
+    for (x0, x1, y0) in open {
+        put(x0, x1, y0, pix.height());
+    }
+    Ok((!region.is_empty()).then_some(region))
+}
+
+/// `region` (page coordinates) cut to what shows of `n`: inside the masks over it and its
+/// containers, and inside the outline of every frame round it that clips (rounded corners and
+/// rotation included); `None` when too little shows. `copy`: the repeated copy of `n` that
+/// `region` is drawn by (see [`repeat_copies`]), whose masks and frames move with it. `masks`
+/// keeps what each mask shows where the document places it.
+fn shown_part(
+    doc: &Document,
+    n: &Node,
+    mut region: figcraft_geom::BezPath,
+    copy: &[(figcraft_geom::Affine, usize)],
+    masks: &mut BTreeMap<NodeId, Option<figcraft_geom::BezPath>>,
+) -> Result<Option<figcraft_geom::BezPath>, figcraft_pathops::PathOpsError> {
+    let at = |k: usize| copy.get(k).map_or(figcraft_geom::Affine::IDENTITY, |c| c.0);
+    let mut child = n;
+    for k in 0..256 {
+        let Some(p) = child.parent.and_then(|id| doc.node(id)) else { break };
+        if let Some(mask) = mask_over(doc, p, child) {
+            let shows = match masks.entry(mask.id) {
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::btree_map::Entry::Vacant(e) => e.insert(mask_region(doc, mask)?),
+            };
+            let Some(shows) = shows else { return Ok(None) };
+            // The mask is one of `p`'s children, drawn in the same copy as `child`.
+            region = figcraft_pathops::boolean_step(&region, &(at(k) * &*shows), BoolOp::Intersect)?;
+        }
+        if p.is_page() {
+            break;
+        }
+        // Only frame-like layers clip in the renderer, whatever a section's flag says.
+        if p.clip && p.kind.is_frame_like() {
+            let outline = figcraft_doc::geometry::shape_path(p).unwrap_or_else(|| p.local_rect().to_path(0.1));
+            region = figcraft_pathops::boolean_step(&region, &(at(k + 1) * doc.world_transform(p.id) * outline), BoolOp::Intersect)?;
+        }
+        child = p;
+    }
+    let b = region.bounding_box();
+    Ok((b.width() > EDGE_SLACK && b.height() > EDGE_SLACK).then_some(region))
+}
+
+/// The boxes a text layer draws in its own coordinates, as laid out and aligned in its box: each
+/// painted glyph's outline bounds on its own, so the gaps between words stay clear (a colour glyph
+/// draws its own ink, by its advance and line when it has no outline), and its painted decorations.
+/// A run's glyphs paint when its fills (the layer's, when it has none of its own) leave any alpha.
+/// A painted stroke adds each piece of the area the renderer strokes, one style's glyphs and
+/// decorations at a time (a brush's stamps run on across the whole style). Its box only when it
+/// does not lay out at all.
+fn drawn_text_rects(n: &Node) -> Vec<figcraft_geom::Rect> {
+    let Some((l, dy)) = figcraft_text::layout_node(n) else { return vec![n.local_rect()] };
+    let painted = |style: usize| l.styles.get(style).and_then(|s| s.fills.as_ref()).unwrap_or(&n.fills).iter().any(paints);
+    let mut rects = Vec::new();
+    for line in &l.lines {
+        for g in l.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or(&[]) {
+            let b = g.path().bounding_box();
+            let ink = g.face.has_color() && (b.area() <= 0.0 || g.face.color_layers(g.gid).is_some());
+            if b.area() > 0.0 && (ink || painted(g.style)) {
+                rects.push(b);
+            } else if ink {
+                let advance = figcraft_geom::Rect::new(g.x, line.top, g.x + g.advance, line.top + line.height);
+                rects.push(figcraft_geom::transform_rect_bbox(g.warp, advance));
+            }
+        }
+    }
+    rects.extend(l.decorations.iter().filter(|d| painted(d.style)).map(|d| d.rect));
+    if n.has_visible_stroke() && n.strokes.iter().any(paints) {
+        for glyphs in figcraft_render::draw::text_style_paths(&l).values() {
+            let area = figcraft_render::draw::stroke_area(n, glyphs, true);
+            rects.extend(figcraft_geom::split_subpaths(&area).iter().map(|p| p.bounding_box()).filter(|b| b.area() > 0.0));
+        }
+    }
+    rects.into_iter().map(|r| r + figcraft_geom::Vec2::new(0.0, dy)).collect()
 }
 
 /// A colour that reads as an accent: enough chroma to be a hue rather than a neutral, and neither

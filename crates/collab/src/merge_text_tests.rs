@@ -273,3 +273,64 @@ fn an_edit_stays_on_the_run_of_a_repeated_word_it_was_made_in() {
         assert!((0..4).all(|i| t.style_at(i).font_size == 30.0), "main's size on the word the branch kept");
     }
 }
+
+#[test]
+fn a_paragraph_change_where_repeated_text_hides_which_paragraph_moved_conflicts() {
+    // "Item\nItem": the branch types another "Item" paragraph, which may be the first or the last,
+    // and main numbers the second. Which paragraph main numbered is unsure, so review asks.
+    let (base, mut branch, mut main, id) = files_with(TextData::new("Item\nItem"));
+    edit(&mut branch, id, |t| t.replace_range(0, 0, "Item\n"));
+    edit(&mut main, id, |t| t.set_para_lists(5, 9, |pl| pl.list = ListStyle::Numbered));
+    let p = plan(&base, &branch, &main).unwrap();
+    let key = Key::Field(id, Prop::Kind, "paragraph_2".into());
+    assert_eq!(p.conflicts.iter().map(|c| &c.key).collect::<Vec<_>>(), [&key]);
+    assert!(p.merge(&main, Side::Branch, &|_| None).is_err(), "unresolved");
+    for (pick, numbered) in [(Side::Branch, 0), (Side::Main, 1)] {
+        let (doc, _) = p.merge(&main, Side::Branch, &|_| Some(pick)).unwrap();
+        let t = text(&doc, id);
+        assert_eq!(t.characters, "Item\nItem\nItem");
+        assert_eq!((0..3).filter(|p| t.para_list(*p).list == ListStyle::Numbered).count(), numbered, "{pick:?}");
+    }
+}
+
+#[test]
+fn a_list_for_all_paragraphs_still_merges_paragraph_by_paragraph() {
+    // "A" numbered, "B" plain: the branch numbers B, so one list holds every paragraph; main
+    // bullets A. Each side changed a different paragraph, so both changes are kept.
+    let mut t = TextData::new("A\nB");
+    t.set_para_lists(0, 1, |pl| pl.list = ListStyle::Numbered);
+    let (base, mut branch, mut main, id) = files_with(t);
+    edit(&mut branch, id, |t| t.set_para_lists(2, 3, |pl| pl.list = ListStyle::Numbered));
+    assert!(text(&branch, id).paragraphs.is_empty(), "one list for all");
+    edit(&mut main, id, |t| t.set_para_lists(0, 1, |pl| pl.list = ListStyle::Bulleted));
+    let p = plan(&base, &branch, &main).unwrap();
+    assert!(p.conflicts.is_empty(), "{:?}", p.conflicts);
+    for (into, from) in [(&main, Side::Branch), (&branch, Side::Main)] {
+        let (doc, _) = p.merge(into, from, &|_| None).unwrap();
+        let t = text(&doc, id);
+        assert_eq!((list_of(t, "A"), list_of(t, "B")), (ListStyle::Bulleted, ListStyle::Numbered));
+    }
+}
+
+#[test]
+fn a_paragraph_both_sides_typed_alike_but_listed_differently_conflicts() {
+    // Both append a paragraph "C"; the branch bullets it and main numbers it.
+    let (base, mut branch, mut main, id) = files_with(TextData::new("A\nB"));
+    for (doc, list) in [(&mut branch, ListStyle::Bulleted), (&mut main, ListStyle::Numbered)] {
+        edit(doc, id, |t| {
+            t.replace_range(3, 3, "\nC");
+            t.set_para_lists(4, 5, |pl| pl.list = list);
+        });
+    }
+    let p = plan(&base, &branch, &main).unwrap();
+    assert_eq!(p.conflicts.len(), 1, "{:?}", p.conflicts);
+    let (b, m) = p.field_values(&p.conflicts[0].key).unwrap();
+    assert_ne!(b, m);
+    assert!(p.merge(&main, Side::Branch, &|_| None).is_err(), "unresolved");
+    for (pick, list) in [(Side::Branch, ListStyle::Bulleted), (Side::Main, ListStyle::Numbered)] {
+        let (doc, _) = p.merge(&main, Side::Branch, &|_| Some(pick)).unwrap();
+        let t = text(&doc, id);
+        assert_eq!(t.characters, "A\nB\nC");
+        assert_eq!((list_of(t, "A"), list_of(t, "B"), list_of(t, "C")), (ListStyle::None, ListStyle::None, list));
+    }
+}

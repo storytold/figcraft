@@ -1307,7 +1307,7 @@ impl TextData {
     }
 
     /// One style for all paragraphs with no nesting or start folds back into `list`.
-    fn fold_paragraph_lists(&mut self) {
+    pub fn fold_paragraph_lists(&mut self) {
         if let Some(first) = self.paragraphs.first().copied()
             && first == (ParaList { list: first.list, ..ParaList::default() })
             && self.paragraphs.iter().all(|p| *p == first)
