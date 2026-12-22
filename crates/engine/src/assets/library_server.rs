@@ -433,6 +433,8 @@ impl Session {
             Ok(other) => Err(unexpected(&other).to_string()),
         };
         match (result, kept) {
+            // An independent refresh may have completed while this fetch was in flight.
+            (Ok(reply), Some(lib)) if reply.manifest.id == lib.manifest.id && reply.manifest.version < lib.manifest.version => Ok(lib),
             (Err(e), Some(lib)) => {
                 log::info!("team library {}: {e}; the last version fetched stays in use", shown_path(link));
                 Ok(lib)

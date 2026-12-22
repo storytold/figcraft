@@ -123,6 +123,46 @@ fn published_assets_nobody_uses_are_listed_with_zero() {
 }
 
 #[test]
+fn late_usage_reply_keeps_the_newer_inventory_and_style_update() {
+    let dir = TempDir::new("library-assets-late");
+    let mut server = crate::start(&config(dir.path())).unwrap();
+    let mut owner = session("Ada");
+    let layer = rect(&mut owner, 0);
+    let brand = ex(&mut owner, "style.create", json!({"type": "paint", "name": "Brand", "from": layer}));
+    let p = publish(&mut owner, dir.path(), server.addr());
+    ex(&mut owner, "library.publishToServer", json!({}));
+
+    let mut reader = Session::new();
+    let (wake, ready) = std::sync::mpsc::channel();
+    reader.live.install(Box::new(figcraft_collab_net::NetLink::new(std::sync::Arc::new(move || {
+        let _ = wake.send(());
+    }))));
+    let library = ex(&mut reader, "library.add", json!({"path": p.view}))["id"].clone();
+    let target = rect(&mut reader, 0);
+    ex(&mut reader, "library.applyStyle", json!({"library": library, "style": "Brand", "ids": [target]}));
+    ex(&mut owner, "style.create", json!({"type": "paint", "name": "Muted", "from": layer}));
+    ex(&mut owner, "library.publishToServer", json!({}));
+
+    assert!(reader.start_background("library.usage", json!({"library": library})).unwrap().is_none());
+    // Deliver the usage, detach, asset and two activity reports. Hold the next reply (the inventory).
+    for _ in 0..5 {
+        ready.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(reader.live_poll());
+    }
+    ready.recv_timeout(Duration::from_secs(20)).unwrap();
+    ex(&mut owner, "style.update", json!({"style": brand["id"], "name": "Primary"}));
+    ex(&mut owner, "library.publishToServer", json!({}));
+    assert_eq!(reader.fetch_library(&p.view, true).unwrap().manifest.version, 3);
+
+    assert!(reader.live_poll());
+    let (_, usage) = reader.take_background_done().unwrap();
+    let usage = usage.unwrap();
+    assert!(usage["styles"].as_array().unwrap().iter().any(|row| row["name"] == "Primary"), "{usage}");
+    assert_eq!(ex(&mut reader, "library.acceptUpdates", json!({"ids": [library]}))["styles"], 1);
+    server.stop();
+}
+
+#[test]
 fn show_usage_sees_another_editors_new_publication() {
     let dir = TempDir::new("library-assets-refresh");
     let mut server = crate::start(&config(dir.path())).unwrap();
