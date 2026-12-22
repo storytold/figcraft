@@ -17,7 +17,7 @@ use craft_host::{AppInfo, Host};
 use craft_keymap::{Chord, Mods, Overrides};
 use craft_ui::fonts::{I18nScripts, SystemFonts, UiFonts};
 use craft_ui::runtime::commands::{CommandInput, CommandSet as _, NavCommand, QuitCommand};
-use craft_ui::runtime::env::{RootEnv, Scale};
+use craft_ui::runtime::env::{RootEnv, Scale, WheelSpeed};
 use craft_ui::runtime::focus::{EditSet, KeepKeys, KeyUse};
 use craft_ui::runtime::frame::{FrameInput, FrameOutput};
 use craft_ui::runtime::keys::{Intent, with_window_intents};
@@ -155,7 +155,19 @@ impl FigApp {
     /// gathered since the last frame and gives the coming passes the root values (theme mode, interface scale and
     /// direction).
     pub fn before_input(&mut self, ctx: &egui::Context) {
-        embed::before_input(ctx, |output| self.frame_input(output));
+        embed::before_input(ctx, |output| self.frame_input(ctx, output));
+    }
+
+    /// Whether the pointer is over the canvas itself, rather than a panel or an overlay above it.
+    fn pointer_over_canvas(&self, ctx: &egui::Context) -> bool {
+        let Some(at) = ctx.pointer_hover_pos() else { return false };
+        if !self.canvas.rect.contains(at) {
+            return false;
+        }
+        let Some(canvas) = crate::a11y::canvas_id(ctx).and_then(|id| ctx.read_response(id)).map(|r| r.layer_id) else {
+            return false;
+        };
+        ctx.layer_id_at(at) == Some(canvas)
     }
 
     /// The root values of this frame. FigCraft registers no commands with the runtime and lets it toggle no chrome, so
@@ -163,10 +175,18 @@ impl FigApp {
     /// ([`crate::ui_scale::plan`], recorded by its last pass): the runtime is the one writer of egui's zoom factor. A
     /// Ctrl+wheel stays a wheel event: FigCraft's canvas reads it itself (Preferences ▸ Scroll wheel zoom swaps it with
     /// the plain wheel).
-    fn frame_input(&mut self, _output: FrameOutput) -> FrameInput {
+    fn frame_input(&mut self, ctx: &egui::Context, _output: FrameOutput) -> FrameInput {
         let mode = if self.ui.dark { craft_theme::Mode::Dark } else { craft_theme::Mode::Light };
         let direction = if self.ui.mirrored { craft_i18n::Direction::Rtl } else { craft_i18n::Direction::Ltr };
-        let root = base_root().mode(mode).scale(Scale::new(self.ui.ui_scale.zoom)).direction(direction).ctrl_wheel_pinch(false);
+        // Linux delivers touchpad motion as points, unlike the line deltas a mouse wheel gives.
+        // Bring it to the usual canvas speed without changing fields or other scrollable panels.
+        let point = if cfg!(target_os = "linux") && self.pointer_over_canvas(ctx) { 4.0 } else { 1.0 };
+        let root = base_root()
+            .mode(mode)
+            .scale(Scale::new(self.ui.ui_scale.zoom))
+            .direction(direction)
+            .ctrl_wheel_pinch(false)
+            .wheel_speed(WheelSpeed::new(1.0, point));
         FrameInput::new(root).commands(CommandInput::new().overrides(command_overrides())).host(Arc::clone(&self.framework_host))
     }
 

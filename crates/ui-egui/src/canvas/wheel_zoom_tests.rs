@@ -82,6 +82,18 @@ fn off_a_wheel_scrolls_and_cmd_or_ctrl_wheel_zooms() {
     assert!(b.0 > a.0 * 1.05, "zoomed in: {a:?} → {b:?}");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_touchpad_scroll_is_not_slower_than_a_mouse_wheel_notch() {
+    let mut touchpad = Canvas::new(false);
+    let (before, after, _) = touchpad.gesture(wheel(MouseWheelUnit::Point, -30.0, Modifiers::NONE), Modifiers::NONE);
+    let mut mouse = Canvas::new(false);
+    let (wheel_before, wheel_after, _) = mouse.gesture(wheel(MouseWheelUnit::Line, -1.0, Modifiers::NONE), Modifiers::NONE);
+    let touchpad_distance = after.2 - before.2;
+    let wheel_distance = wheel_after.2 - wheel_before.2;
+    assert!(touchpad_distance > wheel_distance, "touchpad {touchpad_distance} should not be slower than one notch {wheel_distance}");
+}
+
 #[test]
 fn on_a_wheel_zooms_about_the_pointer_and_cmd_or_ctrl_wheel_scrolls() {
     let mut c = Canvas::new(true);
