@@ -41,6 +41,9 @@ fn a_wrong_nested_value_names_its_path_the_value_and_the_form() {
     for (props, path, value, form) in [
         (json!({"effects": shadow("offset", json!({"x": "a", "y": 4}))}), "effects[1].offset", r#"{"x":"a","y":4} (an object)"#, "[0.0,4.0]"),
         (json!({"effects": shadow("radius", json!("big"))}), "effects[1].radius", r#""big" (a string)"#, "4.0"),
+        (json!({"effects": shadow("radius", json!({"x": 0, "y": 4}))}), "effects[1].radius", r#"{"x":0,"y":4} (an object)"#, "like 4.0"),
+        (json!({"effects": [{"type": "shader", "pattern": "code", "source": 7}]}), "effects[0].source", "7 (a number)", "like \"text\""),
+        (json!({"fills": [{"type": "image", "image": "abc", "alt": 7}]}), "fills[0].alt", "7 (a number)", "like \"text\""),
         (json!({"effects": shadow("color", json!(5))}), "effects[1].color", "5 (a number)", "\"#00000040\""),
         (json!({"effects": [{"type": "shadow"}]}), "effects[0].type", r#""shadow" (a string)"#, "dropShadow, innerShadow"),
         (json!({"effects": {"type": "dropShadow"}}), "effects", "(an object)", "[{\"type\": \"dropShadow\""),
