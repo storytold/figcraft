@@ -9,7 +9,7 @@ use super::{
 };
 
 impl Session {
-    pub(super) fn move_down(&mut self, ev: &PointerEvent) -> Result<()> {
+    pub(super) fn move_down(&mut self, ev: &PointerEvent, displayed: Option<&Document>) -> Result<()> {
         let ds = self.ds()?;
         let (doc, sel, page) = (ds.doc.clone(), ds.selection.clone(), ds.page);
         // Clicking outside the text being edited ends editing.
@@ -49,7 +49,7 @@ impl Session {
             self.tool.overlay.shape = shape_hint(&doc, id, handle, ev.zoom);
             return Ok(());
         }
-        if let Some(h) = handle_at(&doc, &sel, ev.p(), ev.zoom).filter(|_| edits) {
+        if let Some(h) = handle_at(displayed.unwrap_or(&doc), &sel, ev.p(), ev.zoom).filter(|_| edits) {
             let ids = roots(&doc, &sel);
             if let Handle::Rotate(_) = h {
                 let Some(b) = selection_box(&doc, &ids) else { return Ok(()) };
@@ -273,7 +273,7 @@ impl Session {
             *pending_click = false;
         }
         let res = match &g {
-            Gesture::None => return self.hover(ev),
+            Gesture::None => return self.hover(ev, None),
             Gesture::Marquee { start, additive, base, within, .. } => {
                 let r = Rect::from_points(*start, ev.p());
                 self.tool.overlay.marquee = Some([r.x0, r.y0, r.x1, r.y1]);

@@ -93,7 +93,7 @@ pub struct CanvasState {
     /// The refined image shown before a coarse preview replaced it: drawn over the preview where
     /// it is sharper (after a zoom out it covers the middle of the view at a finer scale), until
     /// the refined image of the new view comes.
-    sharp: Option<(egui::TextureHandle, figcraft_render::View)>,
+    sharp: Option<Kept>,
     /// While the full image is shown, keep the small preview texture for the next zoom.
     spare_preview: Option<egui::TextureHandle>,
     /// Refined images of the files and pages shown before, newest first: switching back to one
@@ -273,8 +273,10 @@ impl Default for CanvasState {
 /// At most this many images of files and pages not shown are kept (each is a canvas-sized texture).
 const KEPT: usize = 4;
 
-/// A refined canvas image of a file and page not shown now ([`CanvasState::kept`]).
+/// A refined canvas image retained across a zoom or page switch.
 struct Kept {
+    doc: Arc<Document>,
+    scale: Option<figcraft_engine::tools::ScaleHint>,
     texture: egui::TextureHandle,
     view: figcraft_render::View,
     of: (u64, NodeId),
@@ -340,6 +342,12 @@ impl CanvasState {
         self.shown_highlighter().map_or(self.tex_coarse, |preview| preview.coarse)
     }
 
+    fn take_texture(&mut self) -> Option<Kept> {
+        let (texture, view, of) = (self.texture.take(), self.tex_view.take(), self.tex_of.take());
+        let (doc, scale) = (self.tex_doc.take(), self.tex_scale.take());
+        Some(Kept { texture: texture?, view: view?, of: of?, doc: doc?, scale, seq: self.tex_seq })
+    }
+
     /// When the file or page shown is no longer the one the texture is of, set the texture aside
     /// (if refined) and bring back the image kept for `shown`, if any. Images of files that are no
     /// longer open (`open` says which are) are dropped every frame, not only on a switch: a
@@ -351,12 +359,12 @@ impl CanvasState {
         if shown.is_some() && self.tex_of != shown {
             let back = self.kept.iter().position(|k| Some(k.of) == shown).map(|i| self.kept.remove(i));
             self.tex_pixels = None;
-            self.tex_doc = None;
-            self.tex_scale = None;
-            let (texture, view, of) = (self.texture.take(), self.tex_view.take(), self.tex_of.take());
             // An image without the dragged layers isn't the page's complete one: not kept.
-            if let (Some(texture), Some(view), Some(of), false, false) = (texture, view, of, self.tex_coarse, self.tex_skipped) {
-                self.kept.insert(0, Kept { texture, view, of, seq: self.tex_seq });
+            if let Some(k) = self.take_texture()
+                && !self.tex_coarse
+                && !self.tex_skipped
+            {
+                self.kept.insert(0, k);
             }
             self.tex_coarse = false;
             self.sharp = None;
@@ -365,6 +373,8 @@ impl CanvasState {
             self.tex_frame = None;
             self.tex_skipped = false;
             if let Some(k) = back {
+                self.tex_doc = Some(k.doc);
+                self.tex_scale = k.scale;
                 (self.texture, self.tex_view, self.tex_of, self.tex_seq) = (Some(k.texture), Some(k.view), Some(k.of), k.seq);
             }
         }
@@ -379,6 +389,7 @@ impl CanvasState {
         if self.tex_of.is_some_and(|(uid, _)| !open(uid)) {
             self.tex_doc = None;
             self.tex_scale = None;
+            self.sharp = None;
         }
     }
 
@@ -386,11 +397,11 @@ impl CanvasState {
     /// through a zoom, without reallocating the full-size image on every refinement.
     fn take_render(&mut self, ctx: &egui::Context, done: render_worker::Done, filter: egui::TextureOptions) {
         if done.coarse && !self.tex_coarse {
-            self.sharp = self.texture.take().zip(self.tex_view.take());
+            self.sharp = self.take_texture();
             self.texture = self.spare_preview.take();
         } else if !done.coarse && self.tex_coarse {
             self.spare_preview = self.texture.take();
-            self.texture = self.sharp.take().map(|(texture, _)| texture);
+            self.texture = self.sharp.take().map(|k| k.texture);
         }
         self.take_pixels(ctx, done.image, filter);
         self.tex_frame = (done.frame != 0 && !done.coarse).then_some(done.frame);
@@ -404,9 +415,10 @@ impl CanvasState {
     }
 
     /// The refined image to draw over the coarse preview shown, when it is sharper than that.
-    fn sharper(&self) -> Option<&(egui::TextureHandle, figcraft_render::View)> {
+    fn sharper(&self) -> Option<(&egui::TextureHandle, &figcraft_render::View)> {
         let preview = self.tex_view.as_ref().filter(|_| self.tex_coarse)?;
-        self.sharp.as_ref().filter(|(_, v)| v.scale > preview.scale)
+        let sharp = self.sharp.as_ref()?;
+        (sharp.view.scale > preview.scale && Arc::ptr_eq(&sharp.doc, self.tex_doc.as_ref()?)).then_some((&sharp.texture, &sharp.view))
     }
 
     /// Put a finished render's pixels on the texture, and on the copy kept of it
@@ -542,6 +554,14 @@ impl FigApp {
         let (x, y) = ds.view.screen_to_page(f64::from(p.x - self.canvas.rect.min.x), f64::from(p.y - self.canvas.rect.min.y));
         Point::new(x, y)
     }
+}
+
+/// Scale handles follow the image on screen, including the gap between pressing a handle and moving it.
+fn scale_handle_doc(app: &FigApp) -> Option<&Arc<Document>> {
+    let ds = app.session.ds().ok()?;
+    let scaling = app.session.tool.overlay.scale.is_some()
+        || (app.session.tool.tool == ToolId::Scale && ds.interaction.as_ref().is_none_or(|i| i.label == "Scale"));
+    (scaling && app.ui.motion.preview.is_none() && app.canvas.tex_of == Some((ds.uid, ds.page))).then_some(app.canvas.tex_doc.as_ref()).flatten()
 }
 
 fn pointer_event(app: &FigApp, kind: PointerKind, pos: Pos2, m: &egui::Modifiers) -> PointerEvent {

@@ -508,9 +508,7 @@ fn selection_overlay(
     // A scale drag can advance several times before its pixels arrive. Draw the frame
     // and handles from the same snapshot as the fill.
     let dragging = app.session.tool.overlay.scale.is_some();
-    let idle = app.session.tool.tool == ToolId::Scale && ds.interaction.is_none();
-    // Motion previews only the pixels. Its handles still edit the document at rest.
-    let doc = if (dragging || idle) && app.ui.motion.preview.is_none() { app.canvas.tex_doc.as_ref().unwrap_or(doc) } else { doc };
+    let doc = super::scale_handle_doc(app).unwrap_or(doc);
     let mut size_label = None;
     let (geo, shift, page_shift) = shown_geometry(app, painter, ds, doc, sel);
     let col = geo.col;

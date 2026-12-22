@@ -302,8 +302,48 @@ fn scale_handles_follow_each_displayed_fill_while_the_next_render_is_pending() {
         if release {
             app.session.pointer(&PointerEvent::at(PointerKind::Up, next, next, 1.0)).unwrap();
             assert_handle(&app, shown);
+            super::input::send(&mut app, PointerKind::Down, shown, &Default::default());
+            assert_handle(&app, shown);
+            let to = shown + vec2(20.0, 20.0);
+            super::input::send(&mut app, PointerKind::Move, to, &Default::default());
+            assert!(app.session.tool.overlay.scale.is_some(), "pressing the displayed corner scales again");
+            super::input::send(&mut app, PointerKind::Up, to, &Default::default());
+            image = render(&app);
         }
     }
     app.canvas.take_render(&ctx, image, egui::TextureOptions::LINEAR);
     assert_handle(&app, corner(&app));
+}
+
+#[test]
+fn scale_handles_follow_a_restored_page_and_its_zoom_preview() {
+    use super::zoom_preview_tests::{job, view_at};
+    use crate::render_worker::{preview_with, render_now};
+
+    let (mut app, ctx, ids) = setup();
+    let id = ids[0];
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    app.session.execute("tool.scale", &json!({})).unwrap();
+    let at = |app: &FigApp, zoom| {
+        let ds = app.session.ds().unwrap();
+        job(&ds.doc, ds.page, ds.uid, view_at((50.0, 50.0), zoom, 200, 200))
+    };
+    let old = at(&app, 2.0);
+    app.canvas.take_render(&ctx, render_now(&old).unwrap(), egui::TextureOptions::LINEAR);
+    let before = boxes(&app, &ctx);
+    for (kind, xy) in [(PointerKind::Down, 50.0), (PointerKind::Move, 100.0), (PointerKind::Up, 100.0)] {
+        app.session.pointer(&PointerEvent::at(kind, xy, xy, 1.0)).unwrap();
+    }
+    app.canvas.switch_to((old.uid, NodeId(old.page.0 + 100)));
+    app.canvas.switch_to((old.uid, old.page));
+    assert_eq!(boxes(&app, &ctx), before, "the cached page still shows the original rectangle");
+
+    let wide = at(&app, 1.0);
+    let coarse = preview_with(&wide, &mut Default::default()).unwrap();
+    app.canvas.take_render(&ctx, coarse, egui::TextureOptions::LINEAR);
+    assert!(app.canvas.sharper().is_none(), "the old sharp rectangle must not cover the scaled preview");
+    let scaled = boxes(&app, &ctx);
+    assert_ne!(scaled, before);
+    app.canvas.take_render(&ctx, render_now(&wide).unwrap(), egui::TextureOptions::LINEAR);
+    assert_eq!(boxes(&app, &ctx), scaled);
 }
