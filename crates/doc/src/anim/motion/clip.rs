@@ -250,10 +250,33 @@ pub struct Clip {
     /// The eye toggle: hidden clips contribute nothing.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub visible: bool,
+    /// The animation style the clip uses: its kind, timing and easing follow the style's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<crate::StyleId>,
 }
 
 fn default_direction() -> ClipDirection {
     ClipDirection::Bottom
+}
+
+/// What an animation style sets on the clips using it: the kind, the timing and the easing (a
+/// spring's mass, stiffness and damping live in its easing).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClipStyle {
+    pub kind: ClipKind,
+    #[serde(default)]
+    pub delay_ms: u32,
+    #[serde(default = "default_duration")]
+    pub duration_ms: u32,
+    #[serde(default)]
+    pub easing: Ease,
+}
+
+impl ClipStyle {
+    /// Clamped to what a clip can hold, as [`Clip::sanitize`] does.
+    pub fn sanitized(self) -> Self {
+        Self { duration_ms: self.duration_ms.max(1), easing: self.easing.sanitized(), ..self }
+    }
 }
 
 impl Clip {
@@ -273,7 +296,23 @@ impl Clip {
             repeat: ClipRepeat::Once,
             yoyo: false,
             visible: true,
+            style: None,
         }
+    }
+
+    /// The values an animation style made from this clip holds.
+    pub fn style_values(&self) -> ClipStyle {
+        ClipStyle { kind: self.kind, delay_ms: self.delay_ms, duration_ms: self.duration_ms, easing: self.easing }
+    }
+
+    /// Takes a style's values. A clip that changes kind starts from the new kind's direction and
+    /// amount: a distance in px means nothing as a scale factor.
+    pub fn take_style(&mut self, s: &ClipStyle) {
+        if self.kind != s.kind {
+            let fresh = Clip::new(s.kind, self.mode);
+            (self.direction, self.amount, self.from, self.to) = (fresh.direction, fresh.amount, fresh.from, fresh.to);
+        }
+        (self.kind, self.delay_ms, self.duration_ms, self.easing) = (s.kind, s.delay_ms, s.duration_ms, s.easing);
     }
 
     pub fn dir(mut self, d: ClipDirection) -> Self {

@@ -1,0 +1,183 @@
+//! Split vector: a vector of separate pieces becomes a layer per piece that draws the same, in one
+//! undo step; a vector of one piece and other layers are refused.
+
+use figcraft_doc::{Document, NodeId, NodeKind};
+use figcraft_engine::{EngineError, Session};
+use figcraft_render::{Options, View, render_view};
+use serde_json::{Value, json};
+
+fn run(s: &mut Session, command: &str, params: Value) -> Value {
+    s.execute(command, &params).unwrap()
+}
+
+fn id(v: &Value) -> NodeId {
+    NodeId(v.as_u64().unwrap())
+}
+
+fn rectangle(s: &mut Session, x: f64) -> NodeId {
+    id(&run(
+        s,
+        "shape.rectangle",
+        json!({"x": x, "y": 40, "width": 40, "height": 60, "props": {"fill": "#FF0000", "stroke": "#0000FF", "strokeWeight": 4}}),
+    )["id"])
+}
+
+fn pixels(doc: &Document) -> Vec<u8> {
+    render_view(doc, doc.first_page().unwrap(), &View { origin: (0.0, 0.0), scale: 1.0, width: 220, height: 160 }, &Options::default())
+        .unwrap()
+        .data()
+        .to_vec()
+}
+
+/// Two rectangles flattened into one vector of two pieces, turned so the pieces' boxes aren't
+/// lined up with the page.
+fn two_piece_vector(s: &mut Session) -> NodeId {
+    let (a, b) = (rectangle(s, 30.0), rectangle(s, 130.0));
+    let v = id(&run(s, "vector.flatten", json!({"ids": [a, b]}))["id"]);
+    run(s, "node.set", json!({"ids": [v], "props": {"rotation": 20}}));
+    v
+}
+
+#[test]
+fn split_draws_the_same_with_a_layer_per_piece_in_one_undo_step() {
+    let mut s = Session::new();
+    let v = two_piece_vector(&mut s);
+    let before = s.doc().unwrap().clone();
+    let original = before.node(v).unwrap().clone();
+    let depth = s.undo_depth();
+
+    let out = run(&mut s, "vector.split", json!({"ids": [v]}));
+    let ids: Vec<NodeId> = out["ids"].as_array().unwrap().iter().map(id).collect();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(s.selection(), ids);
+    let doc = s.doc().unwrap();
+    assert!(doc.node(v).is_none(), "the original is replaced");
+    for piece in &ids {
+        let n = doc.node(*piece).unwrap();
+        assert!(matches!(n.kind, NodeKind::Vector { .. }));
+        assert_eq!(n.parent, original.parent);
+        assert!(n.width < original.width, "each piece's box fits its own part");
+        assert_eq!((&n.fills, &n.strokes, &n.name), (&original.fills, &original.strokes, &original.name));
+    }
+    // Rendering is compared loosely: the pieces' edges may land a hair apart in anti-aliasing.
+    let (after, expected) = (pixels(doc), pixels(&before));
+    let changed = after.iter().zip(&expected).filter(|(a, b)| a.abs_diff(**b) > 8).count();
+    assert!(changed * 1000 < expected.len(), "the pieces draw as the vector did ({changed} channels changed)");
+
+    assert_eq!(s.undo_depth(), (depth.0 + 1, 0));
+    run(&mut s, "edit.undo", json!({}));
+    let doc = s.doc().unwrap();
+    assert!(doc.node(v).is_some() && ids.iter().all(|i| doc.node(*i).is_none()));
+}
+
+/// A PNG that changes colour across its width and height, base64 for `image.place`.
+fn varied_png() -> String {
+    use base64::Engine as _;
+    let img = image::RgbImage::from_fn(32, 16, |x, y| image::Rgb([x as u8 * 8, y as u8 * 16, 90]));
+    let mut out = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+    base64::engine::general_purpose::STANDARD.encode(out)
+}
+
+#[test]
+fn gradient_and_image_fills_stay_where_they_were() {
+    let mut failures = Vec::new();
+    for fill in ["gradient", "image"] {
+        let mut s = Session::new();
+        // Path data gives one region and no paint frame: the fill spans the whole layer's box.
+        let props = if fill == "gradient" {
+            // Corner to corner, so a gradient started over on each piece shows across and down.
+            json!({"fills": [{"type": "linearGradient", "stops": ["#FF0000", "#0000FF"], "from": [0, 0], "to": [1, 1]}]})
+        } else {
+            json!({"fill": "#FFFFFF"})
+        };
+        let v = id(&run(&mut s, "vector.create", json!({"path": "M0 0H60V80H0Z M100 0H160V80H100Z", "x": 30, "y": 40, "props": props}))["id"]);
+        if fill == "image" {
+            run(&mut s, "image.place", json!({"data": varied_png(), "target": v, "mode": "fill"}));
+        }
+        let expected = pixels(s.doc().unwrap());
+        let out = run(&mut s, "vector.split", json!({"ids": [v]}));
+        assert_eq!(out["ids"].as_array().unwrap().len(), 2, "{fill}");
+        let after = pixels(s.doc().unwrap());
+        let changed = after.iter().zip(&expected).filter(|(a, b)| a.abs_diff(**b) > 8).count();
+        if changed * 1000 >= expected.len() {
+            failures.push(format!("{fill}: {changed} channels changed"));
+        }
+    }
+    assert!(failures.is_empty(), "the fill moved when the pieces' boxes were fitted: {failures:?}");
+}
+
+#[test]
+fn pieces_in_an_auto_layout_frame_keep_their_places() {
+    const SIDE_BY_SIDE: &str = "M0 0H30V40H0Z M60 0H90V40H60Z";
+    // Turned, pieces on a diagonal have a smaller box together than the vector had.
+    const DIAGONAL: &str = "M0 0H30V30H0Z M60 60H90V90H60Z";
+    // (case, path, layout direction, the vector's props once in the frame)
+    let cases = [
+        ("fixed", SIDE_BY_SIDE, "horizontal", json!({})),
+        ("rotated", SIDE_BY_SIDE, "horizontal", json!({"rotation": 20})),
+        ("rotated diagonal", DIAGONAL, "horizontal", json!({"rotation": 45})),
+        ("fill", SIDE_BY_SIDE, "horizontal", json!({"layoutSizingHorizontal": "FILL"})),
+        // Locked proportions make a filling layer's height follow its width.
+        ("locked fill", SIDE_BY_SIDE, "horizontal", json!({"layoutSizingHorizontal": "FILL", "constrainProportions": true})),
+        // A hidden layer takes no room, so its neighbours sit where it would be.
+        ("hidden", SIDE_BY_SIDE, "horizontal", json!({"visible": false})),
+        ("grid cell", SIDE_BY_SIDE, "grid", json!({"gridColumn": 2, "gridRow": 1, "gridAlignH": "max"})),
+    ];
+    let mut failures = Vec::new();
+    for (case, path, direction, props) in cases {
+        let fill = case.ends_with("fill");
+        let mut s = Session::new();
+        let v = id(&run(&mut s, "vector.create", json!({"path": path, "x": 20, "y": 20, "props": {"fill": "#FF0000"}}))["id"]);
+        let (a, b) = (rectangle(&mut s, 150.0), rectangle(&mut s, 200.0));
+        run(&mut s, "layout.add", json!({"ids": [v, a, b], "direction": direction}));
+        let frame = s.doc().unwrap().node(v).unwrap().parent.unwrap();
+        if fill {
+            // Room to fill: the frame wider than its layers.
+            run(&mut s, "node.set", json!({"ids": [frame], "props": {"layoutSizingHorizontal": "FIXED", "width": 360}}));
+        }
+        if props.as_object().is_some_and(|p| !p.is_empty()) {
+            run(&mut s, "node.set", json!({"ids": [v], "props": props}));
+        }
+        if fill {
+            assert!(s.doc().unwrap().node(v).unwrap().width > 100.0, "the vector fills the frame's spare room");
+        }
+        // A filling layer shows its sizing when the frame changes size: the frame is narrowed both
+        // before the split (then undone) and after it.
+        let narrow = |s: &mut Session| {
+            if fill {
+                run(s, "node.set", json!({"ids": [frame], "props": {"width": 300}}));
+            }
+        };
+        narrow(&mut s);
+        let expected = pixels(s.doc().unwrap());
+        if fill {
+            run(&mut s, "edit.undo", json!({}));
+        }
+        let out = run(&mut s, "vector.split", json!({"ids": [v]}));
+        assert_eq!(out["ids"].as_array().unwrap().len(), 2, "{case}");
+        narrow(&mut s);
+        let after = pixels(s.doc().unwrap());
+        let changed = after.iter().zip(&expected).filter(|(a, b)| a.abs_diff(**b) > 8).count();
+        if changed * 1000 >= expected.len() {
+            failures.push(format!("{case}: {changed} channels changed"));
+        }
+    }
+    assert!(failures.is_empty(), "the frame moved the pieces or its other layers: {failures:?}");
+}
+
+#[test]
+fn nothing_to_split_is_refused_and_changes_nothing() {
+    let mut s = Session::new();
+    let rect = rectangle(&mut s, 30.0);
+    let other = rectangle(&mut s, 130.0);
+    let single = id(&run(&mut s, "vector.flatten", json!({"ids": [other]}))["id"]);
+    let depth = s.undo_depth();
+    for ids in [vec![rect], vec![single], vec![rect, single]] {
+        let err = s.execute("vector.split", &json!({"ids": ids})).unwrap_err();
+        assert!(matches!(err, EngineError::Disabled(..)), "{err}");
+    }
+    assert!(s.execute("vector.split", &json!({"ids": []})).is_err(), "an empty selection is refused");
+    assert_eq!(s.undo_depth(), depth);
+    assert!(s.doc().unwrap().node(rect).is_some() && s.doc().unwrap().node(single).is_some());
+}

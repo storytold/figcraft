@@ -82,7 +82,7 @@ fn dispatch(cli: Cli, io: &mut Io) -> CliResult<i32> {
     // roots, unless the ArtCraft Launcher's switch lets agents in, which gives them the agent
     // folders); checked before the fonts are scanned, so a usage error comes back at once.
     let mcp_plan = match &cli.command {
-        Command::Mcp(a) => Some(mcp_plan(a, &live::launcher_allows)?),
+        Command::Mcp(a) => Some(mcp_plan(a, &live::allowed)?),
         _ => None,
     };
     if !cli.no_system_fonts {
@@ -109,13 +109,10 @@ fn dispatch(cli: Cli, io: &mut Io) -> CliResult<i32> {
             };
             confined(&a.roots, || files::export(&a.file, &a.out, &target, io))
         }
-        Command::Convert(a) => confined(&a.roots, || files::convert(&a.input, &a.output, a.strict, io)),
+        Command::Convert(a) => confined(&a.roots, || files::convert(&a.input, &a.output, &a.library, a.strict, io)),
         Command::Render(a) => confined(&a.roots, || files::render(&a.file, &a.out, a.scale.scale, a.page.as_deref(), io)),
         Command::Run(a) => confined(&a.roots, || files::run_script(&a.script, a.input.as_deref(), a.out.as_deref(), a.strict, io)),
-        Command::Commands(a) => {
-            commands(a.json, a.filter.as_deref(), io);
-            Ok(0)
-        }
+        Command::Commands(a) => commands(&a, io),
         // `--attach` conflicts with the roots: the app runs the commands, only its own roots can confine them.
         Command::Mcp(_) => mcp(mcp_plan.ok_or_else(|| CliError::Failed("no MCP plan".into()))?, io),
         Command::Plugin { command: PluginCommand::Publish(a) } => publish_plugin(&a.folder, &a.server, a.key.as_deref(), io),
@@ -130,12 +127,82 @@ fn dispatch(cli: Cli, io: &mut Io) -> CliResult<i32> {
     }
 }
 
-fn commands(as_json: bool, filter: Option<&str>, io: &mut Io) {
-    let f = filter.map(str::to_lowercase).unwrap_or_default();
-    let list: Vec<&figcraft_engine::CommandSpec> = figcraft_engine::all_commands()
-        .iter()
-        .filter(|c| f.is_empty() || c.id.to_lowercase().contains(&f) || c.label.to_lowercase().contains(&f) || c.params.to_lowercase().contains(&f))
-        .collect();
+/// How many `commands --filter` matches are shown with their parameters; more are listed one a line.
+const FILTER_SHOWN: usize = 10;
+
+/// `commands`: the ids given, everything (`--all`, `--json`), the matches of `--filter`, or else an
+/// overview of ids and labels grouped by prefix, short enough to read whole.
+fn commands(a: &args::CommandsArgs, io: &mut Io) -> CliResult<i32> {
+    use figcraft_engine::CommandSpec;
+    if !a.ids.is_empty() {
+        let list = a
+            .ids
+            .iter()
+            .map(|id| {
+                figcraft_engine::find_command(id)
+                    .ok_or_else(|| CliError::Failed(figcraft_engine::EngineError::UnknownCommand(id.clone()).to_string()))
+            })
+            .collect::<CliResult<Vec<&CommandSpec>>>()?;
+        print_commands(&list, a.json, io);
+        return Ok(0);
+    }
+    let f = a.filter.as_deref().map(str::to_lowercase).unwrap_or_default();
+    let matching = |params: bool| -> Vec<&CommandSpec> {
+        figcraft_engine::all_commands()
+            .iter()
+            .filter(|c| {
+                f.is_empty()
+                    || c.id.to_lowercase().contains(&f)
+                    || c.label.to_lowercase().contains(&f)
+                    || (params && c.params.to_lowercase().contains(&f))
+            })
+            .collect()
+    };
+    if a.json || a.all {
+        print_commands(&matching(true), a.json, io);
+    } else if f.is_empty() {
+        overview(io);
+    } else {
+        let mut list = matching(false);
+        if list.is_empty() {
+            list = matching(true);
+        }
+        if list.len() <= FILTER_SHOWN {
+            print_commands(&list, false, io);
+        } else {
+            for c in &list {
+                outln!(io, "{}  {}", c.id, c.label);
+            }
+            outln!(io, "\n{} commands match; `figcraft-cli commands ID...` shows their parameters", list.len());
+        }
+    }
+    Ok(0)
+}
+
+/// Every command id, a line per prefix, with its label unless each of its words is already in the
+/// id (`select: next (Select next sibling), …`, but `branch: merge, …` for Merge branch).
+fn overview(io: &mut Io) {
+    let all = figcraft_engine::all_commands();
+    let mut groups: std::collections::BTreeMap<&str, Vec<String>> = std::collections::BTreeMap::new();
+    for c in all {
+        let (prefix, rest) = c.id.split_once('.').unwrap_or(("", c.id));
+        let id = c.id.to_lowercase();
+        let restates = c.label.split(|ch: char| !ch.is_alphanumeric()).all(|w| id.contains(&w.to_lowercase()));
+        let entry = if restates { rest.to_string() } else { format!("{rest} ({})", c.label) };
+        groups.entry(prefix).or_default().push(entry);
+    }
+    for (prefix, entries) in groups {
+        outln!(io, "{prefix}: {}", entries.join(", "));
+    }
+    outln!(
+        io,
+        "\n{} commands. `figcraft-cli commands ID...` shows parameters, `--filter TEXT` searches, `--all` lists every command with its parameters, `--json` for machines.",
+        all.len()
+    );
+}
+
+/// `list` with labels, shortcuts, undoable flags (`*`) and parameters, as text or JSON.
+fn print_commands(list: &[&figcraft_engine::CommandSpec], as_json: bool, io: &mut Io) {
     if as_json {
         let v: Vec<Value> = list
             .iter()
@@ -179,37 +246,41 @@ fn publish_plugin(folder: &str, server: &str, key: Option<&str>, io: &mut Io) ->
 enum McpPlan {
     /// `--attach ADDR`: the app started with `--control`, its token read from the file it wrote.
     Attach { addr: String, timeout: Option<std::time::Duration> },
-    /// No window: `--headless`, or the ArtCraft Launcher's switch doesn't let agents use FigCraft.
+    /// No window: `--headless`, or agents may not use FigCraft (`live::allowed`).
     Headless(figcraft_engine::file_access::Roots),
-    /// The open window while the launcher's switch lets agents in, otherwise headless (#2740).
+    /// The open window while agents may use FigCraft (`live::allowed`), otherwise headless (#2740).
     Live(live::Options),
 }
 
-/// What `a` asks for. `allowed` reads the launcher's switch; it is asked only when it decides
-/// (no `--attach`, no `--headless`).
-fn mcp_plan(a: &McpArgs, allowed: &dyn Fn() -> bool) -> CliResult<McpPlan> {
+/// What `a` asks for. `allowed` says whether agents may use the open window, given the app's
+/// settings folder (the launcher's switch with the suite's `AI-MCP` flag, the person's consent in
+/// the app without it); it is asked only when it decides (no `--attach`, no `--headless`).
+fn mcp_plan(a: &McpArgs, allowed: &dyn Fn(&std::path::Path) -> bool) -> CliResult<McpPlan> {
     let timeout = a.timeout.map(std::time::Duration::from_secs);
     if let Some(addr) = &a.attach {
         return Ok(McpPlan::Attach { addr: addr.clone(), timeout });
     }
+    // Every route needs both roots (rule 18); the window's only while its agent folders lie inside.
+    let roots = mcp_roots(&a.roots, &a.automation_allow_servers)?;
     let config_dir = live::settings_dir();
     match config_dir {
-        Some(config_dir) if !a.headless && allowed() => {
+        Some(config_dir) if !a.headless && allowed(&config_dir) => {
             let servers = allowed_servers(&a.automation_allow_servers)?;
             let path = |d: &String| std::path::PathBuf::from(d);
             let launch = std::env::current_exe().ok().and_then(|cli| craft_control::agents::launcher(&cli, "figcraft"));
             Ok(McpPlan::Live(live::Options {
                 config_dir,
+                roots,
                 read_roots: a.roots.automation_read_root.iter().map(path).collect(),
                 write_roots: a.roots.automation_write_root.iter().map(path).collect(),
                 servers,
                 timeout,
                 launch,
                 when_closed: a.when_closed,
-                consent: Box::new(live::launcher_allows),
+                consent: Box::new(live::allows),
             }))
         }
-        _ => Ok(McpPlan::Headless(mcp_roots(&a.roots, &a.automation_allow_servers)?)),
+        _ => Ok(McpPlan::Headless(roots)),
     }
 }
 
@@ -218,7 +289,7 @@ fn mcp(plan: McpPlan, io: &mut Io) -> CliResult<i32> {
         McpPlan::Attach { addr, timeout } => {
             errln!(
                 io,
-                "figcraft-cli: `mcp --attach` is deprecated and goes in a future release: plain `figcraft-cli mcp` finds the open FigCraft window while the ArtCraft Launcher lets agents use it"
+                "figcraft-cli: `mcp --attach` is deprecated and goes in a future release: `figcraft-cli mcp` with the automation roots finds the open FigCraft window while agents may use it"
             );
             let no_app = |e: std::io::Error| format!("can't reach the FigCraft app at {addr}: {e} (start it with `figcraft --control PORT`)");
             let mut b = figcraft_mcp::Attached::connect(&addr).map_err(no_app)?;
@@ -262,7 +333,7 @@ fn attach_token(addr: &str, app: &craft_control::auth::App) -> Option<String> {
 /// `collab.join`, `collab.publish` and `collab.share` may reach.
 fn mcp_roots(roots: &RootArgs, allowed_servers: &[String]) -> CliResult<figcraft_engine::file_access::Roots> {
     if roots.automation_read_root.is_empty() || roots.automation_write_root.is_empty() {
-        return Err(CliError::Usage("headless mcp requires both --automation-read-root and --automation-write-root".into()));
+        return Err(CliError::Usage("mcp requires both --automation-read-root and --automation-write-root".into()));
     }
     let roots = figcraft_engine::file_access::Roots::new(&roots.automation_read_root, &roots.automation_write_root).map_err(CliError::Failed)?;
     Ok(roots.with_allowed_servers(self::allowed_servers(allowed_servers)?))
@@ -293,21 +364,28 @@ fn check(command: &Command) -> CliResult<()> {
     };
     match command {
         Command::Export(a) if a.strict && !files::export_reports_losses(a.format.as_deref(), &a.out) => {
-            return unchecked(&format!("--out {}", a.out), "fig, penpot and xml exports");
+            return unchecked(&format!("--out {}", a.out), "fig, jam, penpot, xml, mp4 and webm exports");
         }
         Command::Export(a) if a.strict && a.vd_compat == figcraft_doc::VdCompat::Ignore && files::export_writes_xml(a.format.as_deref(), &a.out) => {
             return Err(CliError::Usage("--strict can't check --vd-compat ignore, which drops what it can't draw without saying so".into()));
         }
-        Command::Convert(a) if a.strict && !files::save_reports_losses(&a.output) => {
-            return unchecked(&format!("OUT {}", a.output), ".fig, .penpot and .figcraft output");
+        // With --library, --strict also holds the conversion to linking every frame.
+        Command::Convert(a) if a.strict && a.library.is_empty() && !files::save_reports_losses(&a.output) => {
+            return unchecked(&format!("OUT {}", a.output), ".fig, .jam, .penpot and .figcraft output");
         }
         Command::Run(a) if a.strict && !a.out.as_deref().is_some_and(files::save_reports_losses) => {
-            return unchecked(&format!("--out {}", a.out.as_deref().unwrap_or("")), ".fig, .penpot and .figcraft output");
+            return unchecked(&format!("--out {}", a.out.as_deref().unwrap_or("")), ".fig, .jam, .penpot and .figcraft output");
         }
         _ => {}
     }
     match command {
-        Command::Convert(a) => refuse("OUT", &a.output, &a.input, a.in_place)?,
+        Command::Convert(a) => {
+            refuse("OUT", &a.output, &a.input, a.in_place)?;
+            // A library other files link to is never replaced by the conversion, --in-place or not.
+            if let Some(library) = a.library.iter().find(|library| same_file(&a.output, library)) {
+                return Err(CliError::Usage(format!("OUT {} is the --library {library}, which it would replace: choose another file", a.output)));
+            }
+        }
         Command::Run(a) => {
             if let (Some(out), Some(input)) = (&a.out, &a.input) {
                 refuse("--out", out, input, a.in_place)?;
@@ -388,30 +466,44 @@ mod mcp_roots_tests {
         }
     }
 
-    // #2740: plain `mcp` with the ArtCraft Launcher's switch on needs no roots (the agent folders
-    // stand in); with it off, or with --headless, both roots are still required (rule 18).
+    // #2740: plain `mcp` serves the open window while agents may use FigCraft (the person's consent
+    // in the app, or with the AI-MCP flag the ArtCraft Launcher's switch), and a headless session
+    // otherwise; every route needs both roots (rule 18), whatever the person allows.
     #[test]
-    fn plain_mcp_without_roots_runs_only_while_the_launcher_lets_agents_in() {
-        let on = || true;
-        let off = || false;
-        let never = || -> bool { panic!("the switch decides nothing here") };
-        assert!(matches!(mcp_plan(&args(None, false, &[], &[]), &off), Err(CliError::Usage(_))));
-        assert!(matches!(mcp_plan(&args(None, true, &[], &[]), &never), Err(CliError::Usage(_))), "--headless needs both roots");
+    fn mcp_needs_both_roots_on_every_route() {
+        let on = |_: &std::path::Path| true;
+        let off = |_: &std::path::Path| false;
+        let never = |_: &std::path::Path| -> bool { panic!("the switch decides nothing here") };
+        for (read, write) in [(&[][..], &[][..]), (&["in"][..], &[][..]), (&[][..], &["out"][..])] {
+            assert!(matches!(mcp_plan(&args(None, false, read, write), &on), Err(CliError::Usage(_))), "allowed, {read:?} {write:?}");
+            assert!(matches!(mcp_plan(&args(None, false, read, write), &off), Err(CliError::Usage(_))));
+            assert!(matches!(mcp_plan(&args(None, true, read, write), &never), Err(CliError::Usage(_))), "--headless needs both roots");
+        }
         assert!(matches!(mcp_plan(&args(Some("127.0.0.1:7979"), false, &[], &[]), &never), Ok(McpPlan::Attach { .. })));
+
+        let dir = std::env::temp_dir().join(format!("figcraft-cli-mcp-plan-{}", std::process::id()));
+        for sub in ["in", "out", "more"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let at = |sub: &str| dir.join(sub).to_string_lossy().into_owned();
+        let (read, write) = ([at("in")], [at("out"), at("more")]);
+        let (read, write) = (read.each_ref().map(String::as_str), write.each_ref().map(String::as_str));
+        assert!(matches!(mcp_plan(&args(None, false, &read, &write), &off), Ok(McpPlan::Headless(_))));
         // Needs a settings folder to find the app in; every test machine has a platform folder.
-        let Ok(McpPlan::Live(live)) = mcp_plan(&args(None, false, &["in"], &["out", "more"]), &on) else { panic!("live") };
-        assert_eq!(live.read_roots, [std::path::PathBuf::from("in")]);
-        assert_eq!(live.write_roots, [std::path::PathBuf::from("out"), std::path::PathBuf::from("more")], "every write root is kept");
-        assert!(matches!(mcp_plan(&args(None, false, &[], &[]), &on), Ok(McpPlan::Live(_))));
+        let Ok(McpPlan::Live(live)) = mcp_plan(&args(None, false, &read, &write), &on) else { panic!("live") };
+        assert_eq!(live.read_roots, [dir.join("in")]);
+        assert_eq!(live.write_roots, [dir.join("out"), dir.join("more")], "every write root is kept");
         // `--when-closed` overrides the app's setting for this session.
-        let mut closed = args(None, false, &[], &[]);
+        let mut closed = args(None, false, &read, &write);
         closed.when_closed = Some(figcraft_engine::WhenAppClosed::Error);
         let Ok(McpPlan::Live(live)) = mcp_plan(&closed, &on) else { panic!("live") };
         assert_eq!(live.when_closed, Some(figcraft_engine::WhenAppClosed::Error));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // #2783: every client configuration docs/mcp.md shows starts without the launcher's switch;
-    // a placeholder folder that doesn't exist may fail, a missing flag may not.
+    // #2783: every client configuration docs/mcp.md shows starts without the launcher's switch, and
+    // gives both roots whether or not agents are on in FigCraft (rule 18); a placeholder folder that
+    // doesn't exist may fail, a missing flag may not.
     #[test]
     fn documented_client_configurations_start_without_the_launcher() {
         let docs = include_str!("../../../docs/mcp.md");
@@ -429,7 +521,8 @@ mod mcp_roots_tests {
         for args in configs {
             let argv = std::iter::once("figcraft-cli".to_string()).chain(args.iter().cloned()).map(Into::into).collect();
             let Ok(crate::args::Cli { command: crate::args::Command::Mcp(a), .. }) = crate::args::parse(argv) else { panic!("{args:?}") };
-            assert!(!matches!(mcp_plan(&a, &|| false), Err(CliError::Usage(_))), "{args:?}");
+            assert!(!matches!(mcp_plan(&a, &|_| false), Err(CliError::Usage(_))), "{args:?}");
+            assert!(!matches!(mcp_plan(&a, &|_| true), Err(CliError::Usage(_))), "{args:?} with agents on in FigCraft");
         }
     }
 

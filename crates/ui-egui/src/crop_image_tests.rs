@@ -183,6 +183,99 @@ fn crop_chosen_in_the_colour_picker_sets_mode_and_morphs_on_resize() {
     assert_eq!(after, before, "normal resize without Cmd leaves crop transform unchanged to morph/squish");
 }
 
+/// With Crop chosen in the image fill's colour picker, the corners crop and scale the picture as
+/// they do in crop mode (#2150, #3347): the layer's corner crops it with the picture held still,
+/// then the picture's own corner, now outside the layer, scales it inside the layer. The layer
+/// stays selected and the picker stays open throughout.
+#[test]
+fn crop_chosen_in_the_colour_picker_then_the_corners_crop_and_scale_the_picture() {
+    let (mut u, layer, _) = setup();
+    let target = Some(crate::colorpicker::PickerTarget::Paint { fills: true, index: 0, ids: vec![layer] });
+    u.app.ui.picker = target.clone();
+    for _ in 0..4 {
+        u.frame(vec![]);
+    }
+    choose_mode(&mut u, "Fill", "Crop");
+    let (_, Some(before)) = mode(&u, layer) else { panic!("a crop") };
+    // The bottom right corner, dragged in, crops the picture to the top left 3/4 of the layer.
+    let (from, to) = (u.app.to_screen(200.0, 100.0), u.app.to_screen(150.0, 75.0));
+    u.drag_to(from, to);
+    u.button(to, false);
+    u.frame(vec![]);
+    assert_eq!(u.app.session.selection(), vec![layer], "the layer stays selected");
+    assert_eq!(u.app.ui.picker, target, "the picker stays open");
+    let n = u.app.session.doc().unwrap().node(layer).unwrap().clone();
+    assert!((n.width - 150.0).abs() < 1e-6 && (n.height - 75.0).abs() < 1e-6, "{} x {}", n.width, n.height);
+    let (_, Some(after)) = mode(&u, layer) else { panic!("a crop") };
+    assert!((after[0] - before[0] * 0.75).abs() < 1e-9 && (after[3] - before[3] * 0.75).abs() < 1e-9, "{before:?} -> {after:?}");
+    assert!((after[4] - before[4]).abs() < 1e-9 && (after[5] - before[5]).abs() < 1e-9, "the top left stays: {before:?} -> {after:?}");
+    // The picture's own corner, now outside the layer at (200, 100), scales the picture inside the
+    // layer, which keeps its size.
+    let (from, to) = (u.app.to_screen(200.0, 100.0), u.app.to_screen(240.0, 120.0));
+    u.drag_to(from, to);
+    u.button(to, false);
+    u.frame(vec![]);
+    assert_eq!(u.app.session.selection(), vec![layer], "the layer stays selected");
+    assert_eq!(u.app.ui.picker, target, "the picker stays open");
+    let n = u.app.session.doc().unwrap().node(layer).unwrap().clone();
+    assert!((n.width - 150.0).abs() < 1e-6 && (n.height - 75.0).abs() < 1e-6, "the layer keeps its size: {} x {}", n.width, n.height);
+    let (m, Some(scaled)) = mode(&u, layer) else { panic!("a crop") };
+    assert_eq!(m, ImageScaleMode::Crop);
+    // The picture grew from 200 × 100 to 240 × 120: the layer shows 5/6 of what it showed.
+    assert!((scaled[0] - after[0] * 5.0 / 6.0).abs() < 1e-6 && (scaled[3] - after[3] * 5.0 / 6.0).abs() < 1e-6, "{after:?} -> {scaled:?}");
+}
+
+/// Opens the colour picker on `layer`'s image fill and chooses Crop in its mode dropdown.
+fn crop_in_the_picker(u: &mut Ui, layer: NodeId) {
+    u.app.ui.picker = Some(crate::colorpicker::PickerTarget::Paint { fills: true, index: 0, ids: vec![layer] });
+    for _ in 0..4 {
+        u.frame(vec![]);
+    }
+    choose_mode(u, "Fill", "Crop");
+    assert!(u.app.ui.picker.is_some() && u.app.ui.crop.is_none(), "the crop handles show with the picker");
+}
+
+/// Only a resize of the layer under the picker's crop handles crops with Cmd/Ctrl (#3347): a plain
+/// click on a grouped layer outside the image, with the crop handles showing, selects its group as
+/// any plain click does, not the layer inside as Cmd/Ctrl-click would.
+#[test]
+fn a_click_outside_the_image_cropped_in_the_picker_selects_without_cmd() {
+    let (mut u, layer, rect) = setup();
+    let group = id(&u.app.session.execute("object.group", &json!({"ids": [rect]})).unwrap());
+    u.app.run("select.set", json!({"ids": [layer]}));
+    u.frame(vec![]);
+    crop_in_the_picker(&mut u, layer);
+    let at = u.app.to_screen(340.0, 40.0);
+    u.button(at, true);
+    u.button(at, false);
+    u.frame(vec![]);
+    assert_eq!(u.app.session.selection(), vec![group], "a plain click selects the group");
+    assert!(u.app.ui.picker.is_none(), "the click outside the image closed the picker");
+    let n = u.app.session.doc().unwrap().node(rect).unwrap().clone();
+    assert_eq!((n.width, n.height), (80.0, 80.0));
+}
+
+/// Enter finishes the crop of an image open in the colour picker, as it does crop mode (#3347):
+/// the picker and its crop handles go, the layer stays selected and the crop stays applied.
+#[test]
+fn enter_finishes_the_crop_in_the_colour_picker() {
+    let (mut u, layer, _) = setup();
+    crop_in_the_picker(&mut u, layer);
+    let (from, to) = (u.app.to_screen(200.0, 100.0), u.app.to_screen(150.0, 75.0));
+    u.drag_to(from, to);
+    u.button(to, false);
+    u.frame(vec![]);
+    let cropped = mode(&u, layer);
+    key(&mut u, Key::Enter);
+    u.frame(vec![]);
+    assert!(u.app.ui.picker.is_none(), "Enter closes the picker and its crop handles");
+    assert_eq!(u.app.session.selection(), vec![layer], "the layer stays selected");
+    assert!(u.app.session.ds().unwrap().vector_edit.is_none(), "Enter doesn't go on to edit the points");
+    assert_eq!(mode(&u, layer), cropped, "the crop stays");
+    let n = u.app.session.doc().unwrap().node(layer).unwrap().clone();
+    assert!((n.width - 150.0).abs() < 1e-6 && (n.height - 75.0).abs() < 1e-6, "{} x {}", n.width, n.height);
+}
+
 /// The reporter's sequence (#2307): the colour picker open on an image fill held in Crop mode
 /// (Crop chosen in its mode dropdown, or reopened on a fill that already is), then a press on the
 /// layer and a drag. The drag moves the picture inside the layer (its crop), not the layer, the
@@ -397,6 +490,187 @@ fn in_crop_mode_the_images_corners_scale_freely_and_with_shift_in_proportion() {
         let kept = (w1 / h1 - w0 / h0).abs() < 1e-6;
         assert!(w1 > w0, "the corner scaled the image: {w0}x{h0} -> {w1}x{h1}");
         assert_eq!(kept, shift, "Shift {shift}: {w0}x{h0} -> {w1}x{h1}");
+    }
+}
+
+/// Crop mode's bar: 1:1 from its ratio menu makes the box square and resizing the layer keeps it
+/// so, its slider zooms the image within the box and Resize to fit sizes the layer to the image,
+/// each one undo step, all without leaving crop mode.
+#[test]
+fn crop_modes_bar_sets_a_ratio_zooms_the_image_and_resizes_to_fit() {
+    let (mut u, layer, _) = setup();
+    u.app.run("image.crop", json!({}));
+    u.frame(vec![]);
+    let size = |u: &Ui| {
+        let n = u.app.session.doc().unwrap().node(layer).unwrap();
+        (n.width, n.height)
+    };
+    let image = |u: &Ui| {
+        let (_, Some(c)) = mode(u, layer) else { panic!("a crop") };
+        figcraft_color::ImagePaint::crop_rect(c)
+    };
+    let steps = |u: &Ui| u.app.session.ds().unwrap().history.undo.len();
+    let click = |u: &mut Ui, text: &str| {
+        // A menu just opened lays itself out first.
+        u.frame(vec![]);
+        let at = text_center(&flat(&u.frame_output(vec![]).shapes), text);
+        u.button(at, true);
+        u.button(at, false);
+        at
+    };
+    let before = steps(&u);
+    click(&mut u, "Free");
+    // Menu rows lead with their check mark's room.
+    click(&mut u, "    1:1");
+    let (w, h) = size(&u);
+    assert!((w - h).abs() < 1e-6, "square: {w}×{h}");
+    assert_eq!(steps(&u), before + 1, "one undo step");
+    assert_eq!(u.app.ui.crop, Some((layer, 0)), "still cropping");
+    // Its right edge dragged in: the box stays square.
+    let n = u.app.session.doc().unwrap().node(layer).unwrap().clone();
+    let (x, y) = (n.transform.as_coeffs()[4] + w, n.transform.as_coeffs()[5] + h / 2.0);
+    let (from, to) = (u.app.to_screen(x, y), u.app.to_screen(x - 20.0, y));
+    u.drag_to(from, to);
+    u.button(to, false);
+    let (w2, h2) = size(&u);
+    assert!(w2 < w && (w2 - h2).abs() < 1e-6, "kept square: {w2}×{h2}");
+    // The slider, just left of Resize to fit, dragged right: the image grows within the box.
+    let fit = text_center(&flat(&u.frame_output(vec![]).shapes), "Resize to fit");
+    let (before, zoom) = (steps(&u), image(&u));
+    let slider_end = fit.x - (crate::board_bar::OPEN_W - 8.0) / 2.0 - 16.0;
+    u.drag_to(Pos2::new(slider_end - 100.0, fit.y), Pos2::new(slider_end - 40.0, fit.y));
+    u.button(Pos2::new(slider_end - 40.0, fit.y), false);
+    let zoomed = image(&u);
+    assert!(zoomed.2 - zoomed.0 > zoom.2 - zoom.0, "the image grew: {zoom:?} -> {zoomed:?}");
+    assert_eq!(size(&u), (w2, h2), "the box stays");
+    assert_eq!(steps(&u), before + 1, "a slider drag is one undo step");
+    // Resize to fit: the layer takes the image's proportions.
+    let before = steps(&u);
+    click(&mut u, "Resize to fit");
+    let ((x0, y0, x1, y1), (w3, h3)) = (zoomed, size(&u));
+    assert!(((x1 - x0) * w2 / ((y1 - y0) * h2) - w3 / h3).abs() < 1e-6, "the image's proportions: {w3}×{h3}");
+    assert_eq!(steps(&u), before + 1, "one undo step");
+    assert_eq!(u.app.ui.crop, Some((layer, 0)), "still cropping");
+    assert_eq!(u.app.ui.crop_ratio, None, "back to Free: the box has the image's shape now");
+}
+
+/// Opens crop mode's ratio menu and picks `row` (its text, check mark room included).
+fn pick_ratio(u: &mut Ui, shown: &str, row: &str) {
+    for text in [shown, row] {
+        u.frame(vec![]);
+        let at = text_center(&flat(&u.frame_output(vec![]).shapes), text);
+        u.button(at, true);
+        u.button(at, false);
+    }
+}
+
+/// Undoing a ratio brings back the box's old shape, and the bar goes back to Free with it: a
+/// resize then changes the shape freely rather than keeping the one the undo brought back. Redo
+/// brings the square back, still Free.
+#[test]
+fn undoing_a_crop_ratio_goes_back_to_free() {
+    let (mut u, layer, _) = setup();
+    u.app.run("image.crop", json!({}));
+    let size = |u: &Ui| {
+        let n = u.app.session.doc().unwrap().node(layer).unwrap();
+        (n.width, n.height)
+    };
+    let (w0, h0) = size(&u);
+    pick_ratio(&mut u, "Free", "    1:1");
+    assert!(u.app.ui.crop_ratio.is_some(), "1:1 is chosen");
+    u.app.run("edit.undo", json!({}));
+    u.frame(vec![]);
+    assert_eq!(size(&u), (w0, h0), "the undo brings the old box back");
+    assert_eq!(u.app.ui.crop_ratio, None, "and the bar is Free");
+    assert!(has_text(&flat(&u.frame_output(vec![]).shapes), "Free"), "it reads Free");
+    u.app.run("edit.redo", json!({}));
+    u.frame(vec![]);
+    let (w, h) = size(&u);
+    assert!((w - h).abs() < 1e-6, "redo brings the square back: {w}×{h}");
+    assert_eq!(u.app.ui.crop_ratio, None, "still Free");
+    u.app.run("edit.undo", json!({}));
+    u.frame(vec![]);
+    // The right edge dragged in changes the shape: no ratio is kept.
+    let (from, to) = (u.app.to_screen(w0, h0 / 2.0), u.app.to_screen(w0 - 20.0, h0 / 2.0));
+    u.drag_to(from, to);
+    u.button(to, false);
+    let (w1, h1) = size(&u);
+    assert!((w1 - (w0 - 20.0)).abs() < 1e-6 && (h1 - h0).abs() < 1e-6, "a free resize: {w1}×{h1}");
+}
+
+/// The image fills of `layer` as they stand.
+fn layer_fills(u: &Ui, layer: NodeId) -> Vec<figcraft_color::Paint> {
+    u.app.session.doc().unwrap().node(layer).unwrap().fills.clone()
+}
+
+/// The zoom slider's place on screen (its left end and middle), left of Resize to fit.
+fn zoom_slider(u: &mut Ui) -> Pos2 {
+    let fit = text_center(&flat(&u.frame_output(vec![]).shapes), "Resize to fit");
+    Pos2::new(fit.x - (crate::board_bar::OPEN_W - 8.0) / 2.0 - 116.0, fit.y)
+}
+
+/// A slider drag only shows its zoom until it is let go: an edit made while it is held, with or
+/// without a frame between, is an undo step of its own and the drag holds no gesture open; and
+/// the release is the drag's one step.
+#[test]
+fn an_edit_during_a_zoom_drag_is_a_step_of_its_own() {
+    let (mut u, layer, _) = setup();
+    u.app.run("image.crop", json!({}));
+    u.frame(vec![]);
+    let steps = |u: &Ui| u.app.session.ds().unwrap().history.undo.len();
+    let (before, fills) = (steps(&u), layer_fills(&u, layer));
+    let from = zoom_slider(&mut u);
+    u.drag_to(from, from + vec2(60.0, 0.0));
+    assert_ne!(layer_fills(&u, layer), fills, "the drag shows the zoom");
+    assert!(u.app.session.ds().unwrap().interaction.is_none(), "and holds no gesture open");
+    // No frame between: the edit runs on the document under the zoom shown.
+    u.app.run("node.set", json!({"ids": [layer], "props": {"name": "Renamed"}}));
+    assert_eq!(steps(&u), before + 1, "the edit is a step of its own");
+    assert_eq!(layer_fills(&u, layer), fills, "and holds no zoom");
+    u.frame(vec![egui::Event::PointerMoved(from + vec2(60.0, 0.0))]);
+    u.button(from + vec2(60.0, 0.0), false);
+    assert_ne!(layer_fills(&u, layer), fills, "the release zooms");
+    assert_eq!(steps(&u), before + 2, "as one step");
+    u.app.run("edit.undo", json!({}));
+    assert_eq!(layer_fills(&u, layer), fills, "undo takes the zoom back");
+    assert_eq!(u.app.session.doc().unwrap().node(layer).unwrap().name, "Renamed", "and leaves the rename");
+}
+
+/// A slider drag whose crop mode ends under it, or that moves to another fill of the layer, leaves
+/// nothing behind: the zoom it showed goes, with no undo step and no gesture open, and the rest of
+/// the drag and its release change nothing.
+#[test]
+fn a_zoom_drag_cut_short_leaves_no_zoom_or_step() {
+    for switch_fill in [false, true] {
+        let (mut u, layer, rect) = setup();
+        // Two image fills, both cropped: crop mode on the top one.
+        let f = layer_fills(&u, layer);
+        u.app.run("node.set", json!({"ids": [layer], "props": {"fills": [f[0].clone(), f[0].clone()]}}));
+        u.app.run("image.crop", json!({"ids": [layer], "index": 0}));
+        u.app.run("image.crop", json!({"ids": [layer], "index": 1}));
+        u.frame(vec![]);
+        let steps = |u: &Ui| u.app.session.ds().unwrap().history.undo.len();
+        let (before, fills) = (steps(&u), layer_fills(&u, layer));
+        let from = zoom_slider(&mut u);
+        u.drag_to(from, from + vec2(60.0, 0.0));
+        assert_ne!(layer_fills(&u, layer), fills, "the drag shows the zoom");
+        if switch_fill {
+            u.app.run("image.crop", json!({"ids": [layer], "index": 0}));
+            assert_eq!(u.app.ui.crop, Some((layer, 0)), "crop mode moved to the other fill");
+        } else {
+            u.app.run("select.set", json!({"ids": [rect]}));
+            u.frame(vec![]);
+            assert_eq!(u.app.ui.crop, None, "crop mode ended");
+        }
+        assert_eq!(layer_fills(&u, layer), fills, "switch {switch_fill}: the zoom shown is gone");
+        assert_eq!(steps(&u), before, "switch {switch_fill}: no undo step");
+        assert!(u.app.session.ds().unwrap().interaction.is_none(), "switch {switch_fill}: no gesture open");
+        // The drag held on and let go moves neither fill: it was the other fill's.
+        let to = from + vec2(90.0, 0.0);
+        u.frame(vec![egui::Event::PointerMoved(to)]);
+        u.button(to, false);
+        assert_eq!(layer_fills(&u, layer), fills, "switch {switch_fill}: the drag carried on zooms nothing");
+        assert_eq!(steps(&u), before, "switch {switch_fill}: and its release adds no step");
     }
 }
 

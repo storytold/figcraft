@@ -10,7 +10,7 @@ use serde_json::json;
 
 use crate::board_ui_tests::{board, click, mind_map, select};
 use crate::layers_drag_tests::Ui;
-use crate::mind_handles::{SIBLING, handle_id};
+use crate::mind_handles::{SIBLING, fold_id, handle_id};
 
 /// Where the "+" for a way shows, if it does.
 fn handle(u: &Ui, side: &str) -> Option<Rect> {
@@ -142,4 +142,59 @@ fn a_child_node_also_shows_a_sibling_handle_where_its_next_sibling_goes() {
     assert_eq!(parent(&u, new), Some(root));
     assert!(screen_box(&u, new).min.x > screen_box(&u, kids[0]).max.x, "right of the node");
     assert!(screen_box(&u, new).max.x < screen_box(&u, kids[1]).min.x, "before its next sibling");
+}
+
+/// Where node `n`'s fold toggle shows, if it does.
+fn fold_toggle(u: &Ui, n: NodeId) -> Option<Rect> {
+    let layer = LayerId::new(Order::Middle, fold_id(n));
+    u.ctx.memory(|m| m.areas().visible_last_frame(&layer)).then(|| u.ctx.memory(|m| m.area_rect(layer.id))).flatten()
+}
+
+#[test]
+fn clicking_the_fold_toggle_folds_a_branch_and_its_count_unfolds_it() {
+    let mut u = board();
+    let (_, kids, _) = mind_map(&mut u);
+    let under: Vec<NodeId> = (0..2).map(|_| NodeId(u.app.run("board.mindMapAdd", json!({"id": kids[1]})).unwrap()["id"].as_u64().unwrap())).collect();
+    select(&mut u, &[kids[0]]);
+    assert!(fold_toggle(&u, kids[0]).is_none(), "nothing under it, nothing to fold");
+    select(&mut u, &[kids[1]]);
+    let r = screen_box(&u, kids[1]);
+    let toggle = fold_toggle(&u, kids[1]).expect("a toggle beside a node with children");
+    assert!(toggle.min.x > r.max.x && (toggle.center().y - r.center().y).abs() < 1.0, "{toggle:?} at the right edge of {r:?}");
+    assert!(!toggle.intersects(handle(&u, "right").unwrap()), "clear of the + handle");
+    let visible = |u: &Ui, n: NodeId| u.app.session.doc().unwrap().node(n).unwrap().visible;
+    click(&mut u, toggle.center());
+    assert!(matches!(u.app.session.doc().unwrap().node(kids[1]).unwrap().board, Some(BoardItem::MindNode { folded: true, .. })));
+    assert!(under.iter().all(|n| !visible(&u, *n)), "its children are hidden");
+    // Its count shows with nothing selected, and says what it does.
+    select(&mut u, &[]);
+    let badge = fold_toggle(&u, kids[1]).expect("a folded node shows its count");
+    u.ctx.enable_accesskit();
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
+    assert!(nodes.iter().any(|(_, n)| n.label().is_some_and(|l| l.starts_with("Unfold 2 topics"))), "named with its count");
+    click(&mut u, badge.center());
+    assert!(under.iter().all(|n| visible(&u, *n)), "unfolded");
+    assert!(fold_toggle(&u, kids[1]).is_none(), "an open node's toggle shows only when it is selected");
+    // One undo folds it again.
+    u.app.run("edit.undo", json!({})).unwrap();
+    u.frame(vec![]);
+    assert!(under.iter().all(|n| !visible(&u, *n)));
+}
+
+#[test]
+fn a_folded_away_node_selected_in_the_outline_shows_no_handles() {
+    let mut u = board();
+    let (_, kids, _) = mind_map(&mut u);
+    let add = |u: &mut Ui, to: NodeId| NodeId(u.app.run("board.mindMapAdd", json!({"id": to})).unwrap()["id"].as_u64().unwrap());
+    let under = add(&mut u, kids[1]);
+    add(&mut u, under);
+    u.app.run("board.mindMapFold", json!({"id": kids[1], "folded": true})).unwrap();
+    // The outline selects a row's node, folded away or not.
+    select(&mut u, &[under]);
+    assert!(!u.app.session.doc().unwrap().node(under).unwrap().visible);
+    assert!(fold_toggle(&u, under).is_none(), "no fold toggle where it was");
+    for key in ["right", "left", "down", SIBLING] {
+        assert!(handle(&u, key).is_none(), "no {key} handle where it was");
+    }
+    assert!(fold_toggle(&u, kids[1]).is_some(), "the folded node still shows its count");
 }

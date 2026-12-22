@@ -247,7 +247,7 @@ fn template_and_table_commands_survive_junk() {
         for j in &junk {
             let mut s = board();
             let t = s.execute("board.table", &json!({"x": 0, "y": 0})).unwrap()["id"].clone();
-            let _ = s.execute("board.template", &json!({"name": "brainstorm"}));
+            s.execute("board.template", &json!({"name": "brainstorm"})).unwrap();
             let mut j = j.clone();
             if j.get("action").is_some_and(|a| a == "addColumn") {
                 j["id"] = t;

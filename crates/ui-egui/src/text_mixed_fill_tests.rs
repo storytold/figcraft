@@ -76,6 +76,8 @@ fn differently_coloured_characters_show_as_mixed_content_and_plus_replaces_them(
     let (mut u, t) = ui(1);
     let c = controls(&mut u);
     let (rows, note, plus) = fill_section(&c);
+    let stroke = c.iter().find(|(_, l, _, _)| l == "Add stroke").unwrap().3;
+    assert!(c.iter().any(|(_, l, v, at)| at.y > plus.y && at.y < stroke.y && (l == "Mixed" || v == "Mixed")), "{c:?}");
     assert!(note, "the Fill section shows the note: {c:?}");
     assert!(rows.is_empty(), "no row for the layer's own red: {rows:?}");
     // + replaces the mixed fills with one the layer and every character share (#2973).

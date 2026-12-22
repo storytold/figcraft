@@ -23,7 +23,10 @@ pub(super) fn text_data(cx: &mut Ctx, v: &Value) -> TextData {
         cx.warn("very long text was cut to 1,048,576 characters");
     }
     let style_json = v.get("style").unwrap_or(&Value::Null);
-    let base = type_style(cx, style_json, &TextStyle::default());
+    let mut base = type_style(cx, style_json, &TextStyle::default());
+    if cx.fig_sources.is_some() {
+        base.style_id = v.get("styles").and_then(|s| text(s, "text")).map(super::props::clip_str).map(str::to_owned);
+    }
     let mut td = TextData { characters, style: base, ..TextData::default() };
     paragraph(style_json, &mut td);
     td.runs = runs(cx, v, &td);
@@ -55,16 +58,15 @@ pub(super) fn text_data(cx: &mut Ctx, v: &Value) -> TextData {
     {
         td.save_size(w, h);
     }
-    // The line breaks the .fig file saved, for the box width the layer imports with.
-    let width = size.map(|(w, _)| w);
+    // The line breaks the .fig file saved, for the box the layer imports with.
     if cx.fig_sources.is_some()
         && td.path.is_none()
         && td.auto_resize != TextAutoResize::WidthAndHeight
-        && let (Some(starts), Some(width)) = (v.get("_figLineStarts").and_then(Value::as_array), width)
+        && let (Some(starts), Some((width, height))) = (v.get("_figLineStarts").and_then(Value::as_array), size)
     {
         let n = td.char_count();
         let starts = starts.iter().filter_map(Value::as_u64).filter_map(|s| usize::try_from(s).ok()).filter(|s| *s < n).collect();
-        td.save_breaks(starts, width);
+        td.save_breaks_in(starts, width, height);
     }
     td
 }
@@ -92,8 +94,10 @@ fn paragraph(s: &Value, td: &mut TextData) {
     // A line limit applies only while truncation is on; a leftover `maxLines` is ignored.
     let ending = text(s, "textTruncation") == Some("ENDING");
     td.max_lines = num(s, "maxLines").filter(|n| ending && *n >= 1.0).map_or(0, |n| n.min(10_000.0) as u32);
-    // Auto height with a line limit keeps hugging its lines up to the limit.
-    if ending && !td.truncates() {
+    // A fixed box with truncation on cuts what runs past it. Auto height and auto width keep
+    // hugging their lines (up to the line limit, if any): with no limit there is nothing to cut,
+    // so a font that sets the text a little wider grows the box instead of ending it in an ellipsis.
+    if ending && td.auto_resize == TextAutoResize::None {
         td.auto_resize = TextAutoResize::Truncate;
     }
     td.paragraph_spacing = len(s, "paragraphSpacing").unwrap_or(0.0);
@@ -148,6 +152,15 @@ fn position(s: &Value, base: TextPosition) -> TextPosition {
 /// `base` with the fields `s` sets (override table entries only carry what differs).
 fn type_style(cx: &mut Ctx, s: &Value, base: &TextStyle) -> TextStyle {
     let mut t = base.clone();
+    let links = s.get("_figRunStyles").filter(|_| cx.fig_sources.is_some());
+    if let Some(id) = links.and_then(|r| r.get("text")) {
+        t.style_id = None;
+        if let Some(def) = id.as_str().and_then(|id| cx.defined_style(id))
+            && let figcraft_doc::StyleKind::Text { style, .. } = &def.kind
+        {
+            t.take_text_style(style, &def.id);
+        }
+    }
     if let Some(f) = text(s, "fontFamily").filter(|f| !f.trim().is_empty()) {
         t.font_family = super::props::clip_str(f).to_string();
     }
@@ -209,7 +222,11 @@ fn type_style(cx: &mut Ctx, s: &Value, base: &TextStyle) -> TextStyle {
     }
     decoration_look(s, &mut t);
     t.position = position(s, t.position);
-    if let Some(f) = paints(cx, s, "fills") {
+    if let Some(def) = links.and_then(|r| text(r, "fill")).and_then(|id| cx.defined_style(id))
+        && let figcraft_doc::StyleKind::Paint { paints } = &def.kind
+    {
+        t.fills = Some(paints.clone());
+    } else if let Some(f) = paints(cx, s, "fills") {
         t.fills = Some(f);
     }
     if let Some(h) = s.get("hyperlink") {

@@ -2,7 +2,7 @@
 //! sequence number, catches up with the batches it missed (or a snapshot once they're no longer
 //! logged), settles what the server did with its batches meanwhile, and sends the rest.
 
-use figcraft_doc::{Document, NodeKind};
+use figcraft_doc::{Document, NodeGuid, NodeKind};
 
 use crate::message::{self, ClientMsg, Hello, ServerMsg};
 use crate::sim::Sim;
@@ -422,5 +422,17 @@ fn a_legacy_client_without_delta_snapshot_catches_up_with_a_legacy_snapshot() {
         "legacy client without delta-snapshot must receive CatchUp::Snapshot on rejoin"
     );
     deliver(&mut a, &out);
-    assert_eq!(a.view(), s.replica());
+    // The legacy client's catch-ups carry no tokens, so its layers' tokens are derived, not the
+    // server's: the documents agree as designs (and in positions), tokens aside.
+    let tokenless = |doc: &Document| {
+        let mut doc = doc.clone();
+        for id in doc.ids().collect::<Vec<_>>() {
+            if let Some(n) = doc.node_mut(id) {
+                n.guid = NodeGuid::ZERO;
+            }
+        }
+        doc
+    };
+    assert_eq!(tokenless(a.view().document()), tokenless(s.replica().document()));
+    assert_eq!(a.view().positions(), s.replica().positions());
 }

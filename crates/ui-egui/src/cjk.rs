@@ -145,6 +145,11 @@ fn shows(code: &str, web: bool) -> bool {
         // carries Noto Sans Tamil.
         return figcraft_text::face_with_char('த', &["Noto Sans Tamil"]).is_some();
     }
+    if code.split('-').next() == Some("hi") {
+        // Desktop draws Hindi with an installed Devanagari face (#2014); the web has one only when
+        // Noto Sans Devanagari is embedded (FIGCRAFT_EMBED_SCRIPTS=Deva).
+        return figcraft_text::face_with_char('ह', &["Noto Sans Devanagari"]).is_some();
+    }
     let need = language(code);
     need == 0 || samples(need, 0, traditional(code)).iter().all(|(c, families)| figcraft_text::face_with_char(*c, families).is_some())
 }
@@ -272,6 +277,14 @@ mod tests {
         let face = figcraft_text::face_with_char('த', &["Noto Sans Tamil"]).is_some();
         assert_eq!(shows("ta", true), face);
         assert_eq!(shows("ta-IN", true), face);
+    }
+
+    #[test]
+    fn the_web_offers_hindi_only_with_its_face() {
+        assert!(shows("hi", false), "desktop always lists Hindi");
+        let face = figcraft_text::face_with_char('ह', &["Noto Sans Devanagari"]).is_some();
+        assert_eq!(shows("hi", true), face);
+        assert_eq!(shows("hi-IN", true), face);
     }
 
     /// The UI language's script leads the fallback order; the others follow.
