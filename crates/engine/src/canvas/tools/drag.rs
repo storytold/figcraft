@@ -197,11 +197,7 @@ impl Session {
                     }
                     return Ok(());
                 }
-                let mut targets = Targets::gather(&doc, page, &ids);
-                // A copy dragged out with Alt snaps to the layers it came from too (they stay put).
-                if ev.alt {
-                    targets.add_originals();
-                }
+                let targets = Targets::gather(&doc, page, &ids);
                 if let Err(e) = self.begin_interaction(if ev.alt { "Duplicate" } else { "Move" }) {
                     if deselect.is_some() {
                         self.set_selection(without_target());
@@ -250,15 +246,10 @@ impl Session {
         let mut g = std::mem::take(&mut self.tool.gesture);
         // Alt makes a move a copy whenever it goes down, before the drag or during it, and letting
         // go of it moves the original again; a copy snaps to the layers it came from too.
-        if let Gesture::Move { targets, duplicate, .. } = &mut g
+        if let Gesture::Move { duplicate, .. } = &mut g
             && *duplicate != ev.alt
         {
             *duplicate = ev.alt;
-            if ev.alt {
-                targets.add_originals()
-            } else {
-                targets.remove_originals()
-            }
             if let Some(it) = self.ds_mut().ok().and_then(|ds| ds.interaction.as_mut()) {
                 it.label = if ev.alt { "Duplicate" } else { "Move" }.into();
             }
@@ -315,7 +306,8 @@ impl Session {
                 // snapping to layers wins on the axes it aligns, and rounds the rest itself.
                 let whole = boards || self.ds().map(|ds| ds.view.snap_pixel).unwrap_or(true);
                 if snap_on {
-                    let (c, g2) = self.visible_targets(targets).move_alignment(d, SNAP_PX / ev.zoom.max(1e-6), Some(whole));
+                    let targets = targets.in_view_for_move(self.ds()?.view.page_rect(), *duplicate);
+                    let (c, g2) = targets.move_alignment(d, SNAP_PX / ev.zoom.max(1e-6), Some(whole));
                     d += c;
                     guides = g2;
                 } else if whole {
