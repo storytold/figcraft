@@ -1200,6 +1200,7 @@ fn finding<'a>(report: &'a Value, rule: &str) -> &'a Value {
 /// (#3954), are found by the default preset.
 #[test]
 fn reports_text_outside_its_frame_and_overlapping_text() {
+    figcraft_text::scan_system_fonts();
     let mut s = Session::new();
     let page = id(&ex(&mut s, "node.create", json!({"type": "frame", "name": "Page", "width": 400, "height": 300, "props": {"fill": "#ffffff"}})));
     let text = |s: &mut Session, x: f64, y: f64, width: f64, words: &str| {
@@ -1277,6 +1278,7 @@ fn text_placement_measures_the_drawn_lines() {
 /// A rotated frame keeps its own sides: text past its right edge is reported on the right.
 #[test]
 fn text_outside_a_rotated_frame_names_the_frame_side() {
+    figcraft_text::scan_system_fonts();
     let mut s = Session::new();
     let frame = id(&ex(&mut s, "node.create", json!({"type": "frame", "width": 200, "height": 100})));
     let p = json!({"type": "text", "parent": frame, "x": 150, "y": 10, "width": 200, "height": 40, "text": "Wide label",
@@ -1422,4 +1424,110 @@ fn fix_tallies_name_the_capped_rules() {
         let unchecked = r[tally]["unchecked"].as_array().unwrap();
         assert!(unchecked.iter().any(|u| u["rule"] == "layout.text-overlap" && u["reason"] == "measure-cap"), "{r}");
     }
+}
+
+/// The glyphs count, not the line's leading: small labels with tall line heights are clear of
+/// each other until their letters meet.
+#[test]
+fn tall_line_heights_do_not_make_labels_overlap() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let page = id(&ex(&mut s, "node.create", json!({"type": "frame", "width": 300, "height": 300})));
+    let label = |s: &mut Session, y: f64| {
+        let p = json!({"type": "text", "parent": page, "x": 10, "y": y, "text": "Label", "props": {"fontSize": 12, "lineHeight": 80}});
+        id(&ex(s, "node.create", p))
+    };
+    label(&mut s, 10.0);
+    let lower = label(&mut s, 50.0);
+    assert!(overlaps(&mut s).is_empty());
+    ex(&mut s, "node.set", json!({"id": lower, "props": {"y": 14}}));
+    assert_eq!(overlaps(&mut s), vec![lower.0]);
+}
+
+/// Text along a path is measured where its glyphs sit on the path, not by the path's flat box.
+#[test]
+fn text_on_a_path_is_measured_by_its_glyphs() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let page = id(&ex(&mut s, "node.create", json!({"type": "frame", "width": 300, "height": 100})));
+    let t = label_at(&mut s, page, 0.0, 0.0, "Along the line");
+    let v = id(&ex(&mut s, "vector.create", json!({"path": "M0 0 L200 0", "x": 10, "y": 4, "parent": page})));
+    ex(&mut s, "text.onPath", json!({"ids": [t, v]}));
+    let r = ex(&mut s, "design.audit", json!({"scope": "page", "rules": ["layout.text-outside"]}));
+    assert_eq!(rule_nodes(&r, "layout.text-outside"), vec![t.0], "the letters rise above the frame: {r}");
+    assert!(finding(&r, "layout.text-outside")["details"]["sides"].get("top").is_some(), "{r}");
+    // A label far below the letters is clear; one across them overlaps.
+    let other = label_at(&mut s, page, 10.0, 60.0, "Along the line");
+    assert!(overlaps(&mut s).is_empty());
+    ex(&mut s, "node.set", json!({"id": other, "props": {"y": -6}}));
+    assert_eq!(overlaps(&mut s), vec![other.0]);
+}
+
+/// A text mask that does not show itself is no visible label.
+#[test]
+fn a_hidden_text_mask_is_not_a_label() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let page = id(&ex(&mut s, "node.create", json!({"type": "frame", "width": 300, "height": 300})));
+    let mask = label_at(&mut s, page, 10.0, 10.0, "Stacked");
+    label_at(&mut s, page, 12.0, 12.0, "Stacked");
+    assert_eq!(overlaps(&mut s).len(), 1);
+    ex(&mut s, "node.set", json!({"id": mask, "props": {"isMask": true, "showMask": false}}));
+    assert!(overlaps(&mut s).is_empty());
+    ex(&mut s, "node.set", json!({"id": mask, "props": {"showMask": true}}));
+    assert_eq!(overlaps(&mut s).len(), 1, "a mask that shows itself is drawn");
+}
+
+/// Labels masked away by a mask below them do not show, so they do not collide; inside the mask
+/// they do.
+#[test]
+fn labels_outside_their_mask_do_not_overlap() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let page = id(&ex(&mut s, "node.create", json!({"type": "frame", "width": 300, "height": 300})));
+    let p = json!({"type": "rectangle", "parent": page, "x": 150, "y": 150, "width": 100, "height": 100,
+                   "props": {"isMask": true, "maskType": "vector"}});
+    id(&ex(&mut s, "node.create", p));
+    let under = label_at(&mut s, page, 10.0, 10.0, "Stacked");
+    let over = label_at(&mut s, page, 12.0, 12.0, "Stacked");
+    assert!(overlaps(&mut s).is_empty());
+    for (t, x) in [(under, 160.0), (over, 162.0)] {
+        ex(&mut s, "node.set", json!({"id": t, "props": {"x": x, "y": x}}));
+    }
+    assert_eq!(overlaps(&mut s), vec![over.0]);
+}
+
+/// A section does not clip in the renderer, so its `clipsContent` flag does not hide a collision
+/// past its edge.
+#[test]
+fn a_section_clip_flag_does_not_hide_overlaps() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let section = id(&ex(&mut s, "node.create", json!({"type": "section", "width": 100, "height": 100})));
+    label_at(&mut s, section, 120.0, 10.0, "Stacked");
+    label_at(&mut s, section, 122.0, 12.0, "Stacked");
+    assert_eq!(overlaps(&mut s).len(), 1);
+    ex(&mut s, "node.set", json!({"id": section, "props": {"clipsContent": true}}));
+    assert_eq!(overlaps(&mut s).len(), 1);
+}
+
+/// The finding goes to the layer painted on top: reversed stacking moves it, the order of the
+/// audited ids does not.
+#[test]
+fn overlap_goes_to_the_layer_painted_on_top() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    // Reversed stacking is an auto layout setting: a negative gap makes the row's labels overlap.
+    let p = json!({"type": "frame", "width": 300, "height": 300, "props": {"layout": "horizontal", "gap": -30}});
+    let frame = id(&ex(&mut s, "node.create", p));
+    let first = label_at(&mut s, frame, 0.0, 0.0, "Stacked");
+    let second = label_at(&mut s, frame, 0.0, 0.0, "Stacked");
+    let primary = |s: &mut Session, ids: Value| {
+        let r = ex(s, "design.audit", json!({"ids": ids, "rules": ["layout.text-overlap"]}));
+        (rule_nodes(&r, "layout.text-overlap"), finding(&r, "layout.text-overlap")["details"]["other"].clone())
+    };
+    assert_eq!(primary(&mut s, json!([first, second])), (vec![second.0], json!(first.0)));
+    assert_eq!(primary(&mut s, json!([second, first])), (vec![second.0], json!(first.0)));
+    ex(&mut s, "node.set", json!({"id": frame, "props": {"reverseZ": true}}));
+    assert_eq!(primary(&mut s, json!([first, second])), (vec![first.0], json!(second.0)));
 }

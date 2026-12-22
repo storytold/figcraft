@@ -235,9 +235,9 @@ struct PlacedText {
     /// Its outermost frame, or its page when it is in none: texts in different top-level frames
     /// never overlap.
     group: NodeId,
-    /// Walk order, which is paint order: the later one is drawn on top.
-    order: usize,
-    /// Where its lines show on the page: each line's box, transformed, cut to its clipping frames.
+    /// Where it paints on its page ([`paint_key`]): the greater one is drawn on top.
+    order: Vec<usize>,
+    /// Where its glyphs show on the page: their boxes, transformed, cut to its masks and clipping frames.
     region: figcraft_geom::BezPath,
     /// `region`'s page-aligned bounds, to skip pairs that cannot meet.
     bounds: figcraft_geom::Rect,
@@ -906,7 +906,7 @@ impl Ctx<'_> {
             self.push("copy.hype", n.id, path, "Copy uses a hype word (\"AI-powered\", \"supercharge\"…)".into(), None);
         }
         if !chars.is_empty() {
-            self.check_text_placement(n, t, path);
+            self.check_text_placement(n, path);
         }
 
         // A fixed-width text box whose stored height is shorter than the laid-out text clips or
@@ -937,12 +937,12 @@ impl Ctx<'_> {
         }
     }
 
-    /// Text whose drawn lines pass an edge of the frame it is in (any frame, with or without auto
+    /// Text whose drawn glyphs pass an edge of the frame it is in (any frame, with or without auto
     /// layout), and where they are drawn, kept for the overlap check.
-    fn check_text_placement(&mut self, n: &Node, t: &TextData, path: &str) {
+    fn check_text_placement(&mut self, n: &Node, path: &str) {
         let outside = self.settings.checks("layout.text-outside");
         let overlap = self.settings.checks("layout.text-overlap");
-        if !outside && !overlap || hidden_by_ancestor(self.doc, n) {
+        if !outside && !overlap || not_drawn(self.doc, n) {
             return;
         }
         if self.placed >= MAX_TEXT_PLACED {
@@ -951,7 +951,10 @@ impl Ctx<'_> {
             return;
         }
         self.placed += 1;
-        let lines = drawn_text_rects(n, t);
+        let lines = drawn_text_rects(n);
+        if lines.is_empty() {
+            return;
+        }
         let world = self.doc.world_transform(n.id);
         if outside && let Some(frame) = containing_frame(self.doc, n) {
             // In the frame's own coordinates, so a rotated frame keeps its sides.
@@ -981,9 +984,9 @@ impl Ctx<'_> {
             for r in &lines {
                 region.extend(world * r.to_path(0.1));
             }
-            match clipped_by_frames(self.doc, n, region) {
+            match shown_part(self.doc, n, region) {
                 Ok(Some(region)) => {
-                    let order = self.texts.len();
+                    let order = paint_key(self.doc, n);
                     let group = overlap_group(self.doc, n);
                     let bounds = region.bounding_box();
                     self.texts.push(PlacedText { id: n.id, path: path.to_string(), name: label(n), group, order, region, bounds });
@@ -1016,8 +1019,8 @@ impl Ctx<'_> {
                     return;
                 }
                 tested += 1;
-                // Line by line where they show: the blank beside a short line, or between rotated
-                // lines, is no overlap.
+                // Where their glyphs show, line by line: leading, the blank beside a short line, or
+                // between rotated lines, is no overlap.
                 let Ok(shared) = figcraft_pathops::boolean_step(&a.region, &b.region, BoolOp::Intersect) else {
                     self.overlap_unmeasured += 1;
                     continue;
@@ -1315,57 +1318,116 @@ fn overlap_group(doc: &Document, n: &Node) -> NodeId {
     group.unwrap_or(n.id)
 }
 
-/// Whether a layer above `n`, also above the audited layers, hides it: an invisible one, or a
-/// section that hides its contents.
-fn hidden_by_ancestor(doc: &Document, n: &Node) -> bool {
-    let mut parent = n.parent;
+/// Whether `n` does not render: it or a layer above it (also above the audited layers) is
+/// invisible, a section that hides its contents, or a mask that does not show itself.
+fn not_drawn(doc: &Document, n: &Node) -> bool {
+    let mut node = Some(n);
     for _ in 0..256 {
-        let Some(p) = parent.and_then(|id| doc.node(id)) else { return false };
-        if !p.visible || p.opacity <= 0.001 || p.hides_contents() {
+        let Some(p) = node else { return false };
+        if !p.visible || p.opacity <= 0.001 || p.hides_contents() || p.is_mask && !p.show_mask {
             return true;
         }
-        parent = p.parent;
+        node = p.parent.and_then(|id| doc.node(id));
     }
     false
 }
 
-/// `region` (page coordinates) cut to the outline of every clipping frame round `n`, rounded
-/// corners and rotation included; `None` when too little shows.
-fn clipped_by_frames(
+/// Where `n` paints on its page: its place in each parent's paint order (`reverseZ` and mask runs
+/// as the renderer paints them), from the page down. Of two layers, the greater key is on top.
+fn paint_key(doc: &Document, n: &Node) -> Vec<usize> {
+    let mut key = Vec::new();
+    let mut child = n;
+    for _ in 0..256 {
+        let Some(p) = child.parent.and_then(|id| doc.node(id)) else { break };
+        let index = p.children.iter().position(|c| *c == child.id);
+        key.push(doc.paint_runs(p).into_iter().flatten().position(|i| Some(i) == index).unwrap_or(0));
+        if p.is_page() {
+            break;
+        }
+        child = p;
+    }
+    key.reverse();
+    key
+}
+
+/// The visible mask that masks `child` of `parent`: the nearest mask below it (a hidden one masks
+/// nothing, and a mask is never masked by the one before it).
+fn mask_over<'a>(doc: &'a Document, parent: &Node, child: &Node) -> Option<&'a Node> {
+    if child.is_mask {
+        return None;
+    }
+    let below = parent.children.iter().position(|c| *c == child.id).and_then(|i| parent.children.get(..i))?;
+    below.iter().rev().filter_map(|c| doc.node(*c)).find(|c| c.is_mask).filter(|m| m.visible)
+}
+
+/// What mask `m` lets show, in page coordinates, as the renderer outlines it; `None`: nothing.
+// shortcut: an alpha or luminance mask counts by its outline wherever its layer shows at all, not
+// by how transparent its paint is; measure its coverage if faint masks turn out to matter.
+fn mask_region(doc: &Document, m: &Node) -> Result<Option<figcraft_geom::BezPath>, figcraft_pathops::PathOpsError> {
+    if m.mask_type != figcraft_doc::MaskType::Vector && m.opacity <= 0.0 {
+        return Ok(None);
+    }
+    let Some((outline, rule)) = figcraft_render::subtree_outline(doc, m, 0) else { return Ok(None) };
+    let outline = figcraft_pathops::simplify_with_rule(&outline, rule == figcraft_render::FillRule::EvenOdd)?;
+    Ok(Some(doc.world_transform(m.id) * outline))
+}
+
+/// `region` (page coordinates) cut to what shows of `n`: inside the masks over it and its
+/// containers, and inside the outline of every frame round it that clips (rounded corners and
+/// rotation included); `None` when too little shows.
+fn shown_part(
     doc: &Document,
     n: &Node,
     mut region: figcraft_geom::BezPath,
 ) -> Result<Option<figcraft_geom::BezPath>, figcraft_pathops::PathOpsError> {
-    let mut parent = n.parent;
+    let mut child = n;
     for _ in 0..256 {
-        let Some(p) = parent.and_then(|id| doc.node(id)) else { break };
+        let Some(p) = child.parent.and_then(|id| doc.node(id)) else { break };
+        if let Some(mask) = mask_over(doc, p, child) {
+            let Some(shows) = mask_region(doc, mask)? else { return Ok(None) };
+            region = figcraft_pathops::boolean_step(&region, &shows, BoolOp::Intersect)?;
+        }
         if p.is_page() {
             break;
         }
-        if p.clip {
+        // Only frame-like layers clip in the renderer, whatever a section's flag says.
+        if p.clip && p.kind.is_frame_like() {
             let outline = figcraft_doc::geometry::shape_path(p).unwrap_or_else(|| p.local_rect().to_path(0.1));
             region = figcraft_pathops::boolean_step(&region, &(doc.world_transform(p.id) * outline), BoolOp::Intersect)?;
         }
-        parent = p.parent;
+        child = p;
     }
     let b = region.bounding_box();
     Ok((b.width() > EDGE_SLACK && b.height() > EDGE_SLACK).then_some(region))
 }
 
-/// The boxes a text layer's lines take in its own coordinates, as laid out and aligned in its box
-/// (vertical alignment too); its box when nothing lays out or the text runs along a path.
-fn drawn_text_rects(n: &Node, t: &TextData) -> Vec<figcraft_geom::Rect> {
-    let laid = if t.path.is_none() { figcraft_text::layout_node(n) } else { None };
-    let lines: Vec<figcraft_geom::Rect> = laid
-        .map(|(l, dy)| {
-            l.lines
-                .iter()
-                .filter(|line| line.width > 0.0)
-                .map(|line| figcraft_geom::Rect::new(line.x, dy + line.top, line.x + line.width, dy + line.top + line.height))
-                .collect()
-        })
-        .unwrap_or_default();
-    if lines.is_empty() { vec![n.local_rect()] } else { lines }
+/// The boxes a text layer draws in its own coordinates, as laid out and aligned in its box: each
+/// line's glyph outlines (a colour glyph without one: its advance and line), its decorations, and
+/// along a path each glyph on its own. Its box only when it does not lay out at all.
+fn drawn_text_rects(n: &Node) -> Vec<figcraft_geom::Rect> {
+    let Some((l, dy)) = figcraft_text::layout_node(n) else { return vec![n.local_rect()] };
+    let mut rects = Vec::new();
+    for line in &l.lines {
+        let glyphs = l.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or(&[]);
+        let ink = glyphs.iter().filter_map(|g| {
+            let b = g.path().bounding_box();
+            if b.area() > 0.0 {
+                Some(b)
+            } else if g.face.has_color() {
+                let advance = figcraft_geom::Rect::new(g.x, line.top, g.x + g.advance, line.top + line.height);
+                Some(figcraft_geom::transform_rect_bbox(g.warp, advance))
+            } else {
+                None
+            }
+        });
+        if l.on_path.is_some() {
+            rects.extend(ink);
+        } else {
+            rects.extend(ink.reduce(|a, b| a.union(b)));
+        }
+    }
+    rects.extend(l.decorations.iter().map(|d| d.rect));
+    rects.into_iter().map(|r| r + figcraft_geom::Vec2::new(0.0, dy)).collect()
 }
 
 /// A colour that reads as an accent: enough chroma to be a hue rather than a neutral, and neither
