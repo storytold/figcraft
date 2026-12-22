@@ -496,6 +496,7 @@ whatever FigCraft's settings say, as above.
   tint, highlights, shadows; each -1..1). `image.adjust {ids?, target?: fill|stroke, index?,
   preset?, filters?}` applies a built-in preset (`vivid`, `muted`, `warm`, `cool`, `blackAndWhite`,
   `fade`, `reset`) or one saved in the file, with any `filters` values on top.
+  In the image picker, double-click a slider's track or thumb with the left mouse button to reset that adjustment to zero.
   `image.replace {ids?, target?: fill|stroke, index?, data | path}` puts another image in a paint
   (by default each layer's top image paint), keeping its fill mode, crop, position and adjustments;
   a paint at `index` that isn't an image becomes one, filling the layer. In place of `ids`, pass

@@ -167,9 +167,19 @@ pub struct History {
     pub(crate) group_step: Option<usize>,
 }
 
+/// A control's tentative edit, which a second click can discard.
+#[derive(Clone, Debug)]
+pub struct ControlClick {
+    pub id: u64,
+    pub released: bool,
+    pub(crate) previous_command: Option<(String, serde_json::Value)>,
+}
+
 /// An in-progress gesture: the document before it started, so previews re-apply from scratch.
 #[derive(Clone, Debug)]
 pub struct Interaction {
+    /// The control awaiting the second click of a double-click. Another edit or Undo commits the first.
+    pub control_click: Option<ControlClick>,
     pub label: String,
     pub doc: Arc<Document>,
     pub selection: Vec<NodeId>,
@@ -316,6 +326,11 @@ pub(crate) const ENDS_PREVIEW: &[&str] =
 static NEXT_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl DocState {
+    /// Whether a control has a released click waiting for its double-click.
+    pub(crate) fn has_pending_click(&self) -> bool {
+        self.interaction.as_ref().and_then(|edit| edit.control_click.as_ref()).is_some_and(|click| click.released)
+    }
+
     pub fn new(mut doc: Document, path: Option<String>) -> Self {
         if doc.pages.is_empty() {
             doc.repair();

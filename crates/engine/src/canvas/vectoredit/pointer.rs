@@ -308,25 +308,24 @@ impl Session {
         super::set_tool(self, VTool::Move)
     }
 
-    /// Whether a click that added a point at a segment's midpoint waits to be known as a click,
-    /// not a double-click's first: the point shows but is no undo step and isn't synced yet. The
-    /// canvas calls [`settle_click`](Self::settle_click) once the double-click time is over.
+    /// Whether a released click is waiting for a possible double-click. The canvas calls
+    /// [`settle_click`](Self::settle_click) when the double-click interval expires.
     pub fn click_pending(&self) -> bool {
-        self.tool.split_click.is_some_and(|sc| sc.state == SplitState::Released)
+        self.tool.split_click.is_some_and(|sc| sc.state == SplitState::Released) || self.ds().is_ok_and(|d| d.has_pending_click())
     }
 
     /// [`click_pending`](Self::click_pending) in document `uid`.
     pub(crate) fn click_pending_in(&self, uid: u64) -> bool {
         self.tool.split_click.is_some_and(|sc| sc.state == SplitState::Released && sc.uid == uid)
+            || self.docs.iter().find(|d| d.uid == uid).is_some_and(|d| d.has_pending_click())
     }
 
-    /// Keep the point a waiting click added (see [`click_pending`](Self::click_pending)) as an
-    /// undo step. Anything other than a press or double-click on that point does this first.
+    /// Keep the edit from a waiting click (see [`click_pending`](Self::click_pending)) as an undo step.
     pub fn settle_click(&mut self) -> Result<()> {
-        if !self.click_pending() {
-            return Ok(());
+        if self.ds().is_ok_and(|d| d.has_pending_click()) {
+            self.commit_interaction()?;
         }
-        let Some(sc) = self.tool.split_click.take() else { return Ok(()) };
+        let Some(sc) = self.tool.split_click.take_if(|sc| sc.state == SplitState::Released) else { return Ok(()) };
         let Some(ds) = self.docs.iter_mut().find(|d| d.uid == sc.uid) else { return Ok(()) };
         let Some(it) = ds.interaction.take() else { return Ok(()) };
         let page = ds.page;
