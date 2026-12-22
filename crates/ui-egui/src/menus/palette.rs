@@ -414,9 +414,9 @@ fn command_row(id: &str, label: String) -> ActionRow {
 /// Most rows a search shows (the best matches).
 const MAX_HITS: usize = 60;
 
-/// Commands that only return data, which a palette row would drop, for automation alone; each
-/// has a command that shows the same in the app (`component.map`: `designSystem.open`).
-const DATA_ONLY: &[&str] = &["component.map"];
+/// Commands whose results the palette would discard. Their UI counterparts are
+/// `designSystem.open` for `component.map` and `file.versionHistory` for `version.list`.
+const DATA_ONLY: &[&str] = &["component.map", "version.list"];
 
 /// Commands grouped by top-level menu, filtered by the query. Without one, the menus' items in
 /// catalog order; a search covers every command (the engine's and the UI's own, "Other" for those
@@ -585,7 +585,7 @@ pub(crate) fn recent_row(app: &FigApp, key: &str, q: &str) -> Option<ActionRow> 
         let menu_label = figcraft_engine::catalog::MENU.iter().find(|m| m.id == id);
         let english = menu_label.map(|m| m.label).or_else(|| spec.map(|s| s.label)).unwrap_or(id);
         let label = i18n::command(id, english);
-        if !available(id) || !matches(&ql, &label, &format!("{english} {id}")) {
+        if DATA_ONLY.contains(&id) || !available(id) || !matches(&ql, &label, &format!("{english} {id}")) {
             return None;
         }
         return Some(command_row(id, label.into_owned()));
