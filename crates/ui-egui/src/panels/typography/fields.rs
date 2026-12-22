@@ -19,7 +19,7 @@ pub(super) fn font_rows(
     apply_style: &dyn Fn(&mut FigApp, &str, Value),
 ) {
     let t = Tokens::get(ui.ctx());
-    let range = figcraft_engine::textedit::selected_range(&app.session);
+    let range = crate::typography::formatting_range(app, ui);
 
     // Font family.
     let family = uniform(styles, |s| s.font_family.clone());
@@ -222,7 +222,7 @@ fn apply_variable_item(ui: &mut Ui, ids: &[NodeId], field: &str, anchor: &egui::
 
 /// The font family field and its searchable menu (hovering a family previews it on the canvas).
 fn family_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], family: Option<&str>, editing: bool, apply_style: &dyn Fn(&mut FigApp, &str, Value)) {
-    let range = figcraft_engine::textedit::selected_range(&app.session);
+    let range = crate::typography::formatting_range(app, ui);
     let w = ui.available_width();
     let resp = font_dropdown(app, ui, ids, "fontFamily", family, w, editing);
     let offer = app.services.can_ask_for_local_fonts();
@@ -505,7 +505,7 @@ fn type_settings(
 /// glyphs for them), or neither, for the selected chars while editing, else whole layers (#2338).
 fn position_row(app: &mut FigApp, ui: &mut Ui, doc: &Document, ids: &[NodeId], apply_style: &dyn Fn(&mut FigApp, &str, Value), w: f32) {
     caption(ui, tr("Position"));
-    let range = figcraft_engine::textedit::selected_range(&app.session);
+    let range = crate::typography::formatting_range(app, ui);
     let active = common(doc, ids, |n| {
         let t = n.kind.text()?;
         let sel = range.filter(|r| r.0 == n.id && r.1 < r.2);

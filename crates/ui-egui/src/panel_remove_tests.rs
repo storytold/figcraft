@@ -334,7 +334,7 @@ fn a_text_range_stays_hidden_from_exports_through_a_colour_edit() {
     let b = button(&mut u, "Hide from exports");
     click(&mut u, b);
     assert!(!paint(&u).show_in_export, "the toggle keeps the range out of exports");
-    let field = u.ctx.read_response(Id::unique("range_hex").with("click")).unwrap().rect.center();
+    let field = button(&mut u, "Hex");
     click(&mut u, field);
     u.frame(vec![Event::Text("0000FF".into())]);
     u.frame(vec![Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);

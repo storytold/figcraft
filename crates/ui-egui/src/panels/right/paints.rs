@@ -308,12 +308,13 @@ fn range_fill(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId, start: 
     let opacity_id = range_opacity_id(app, (id, start, end));
     // The paint the row shows can be kept out of exports, as on a fill row.
     let paint = fills.as_ref().and_then(|f| f.first());
+    let no_fill = fills.as_ref().is_some_and(Vec::is_empty);
     row(ui, 32.0, |ui| {
         let w = ui.available_width() - if paint.is_some() { 56.0 } else { 28.0 };
         // A widget's plugin owns its field until editing ends.
         let off = if figcraft_engine::textedit::is_widget_field(&app.session) {
             Some(tr("Not available in a widget's field"))
-        } else if parts.iter().all(|(.., f)| f.is_empty()) {
+        } else if no_fill {
             Some(tr("The selected characters have no fill"))
         } else {
             None
@@ -324,9 +325,14 @@ fn range_fill(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId, start: 
             match paint {
                 Some(p) => match p.solid_color() {
                     Some(c) => {
-                        if let Some(h) =
-                            widgets::text_field_inline(child, Id::unique("range_hex"), &c.to_hex(), text_r.shrink2(vec2(0.0, 4.0)), regular(11.0))
-                            && let Some(nc) = figcraft_color::Color::from_hex_or_name(&h)
+                        if let Some(h) = widgets::text_field_inline_named(
+                            child,
+                            opacity_id.with("hex"),
+                            &c.to_hex(),
+                            text_r.shrink2(vec2(0.0, 4.0)),
+                            regular(11.0),
+                            tr("Hex"),
+                        ) && let Some(nc) = figcraft_color::Color::from_hex_or_name(&h)
                         {
                             // Only the colour changes, as `fill.set {color}` does: the paint keeps its
                             // opacity, blend, visibility and export setting, and the list its others.
@@ -345,13 +351,17 @@ fn range_fill(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId, start: 
                     }
                 },
                 None => {
-                    child.painter().text(pos2(text_r.min.x, y), Align2::LEFT_CENTER, tr("Mixed"), regular(11.0), t.text_secondary);
+                    let label = if no_fill { tr("None") } else { tr("Mixed") };
+                    child.painter().text(pos2(text_r.min.x, y), Align2::LEFT_CENTER, label, regular(11.0), t.text_secondary);
                     // The word opens the picker too, as the swatch does.
                     let response = child.interact(text_r, Id::unique("range_mixed"), Sense::click());
                     app.picker_control(target.clone(), &response);
                 }
             }
         });
+        if no_fill {
+            crate::a11y::color(&swatch, tr("Edit colour"), tr("None"));
+        }
         crate::home::focus_ring(ui, &t, swatch.rect, &swatch, 4);
         app.picker_control(target.clone(), &swatch);
         if let Some(e) = e {
@@ -391,7 +401,7 @@ fn shared_opacity(parts: &[(usize, usize, Vec<Paint>)]) -> Option<f64> {
 /// Commit the range's typed opacity on a press elsewhere, once a frame before any panel draws: a
 /// click on another layer, page, file or tab removes the row before its editor sees focus loss.
 pub(crate) fn commit_range_opacity(app: &mut FigApp, ui: &mut Ui) {
-    let Some(range @ (id, start, end)) = figcraft_engine::textedit::selected_range(&app.session).filter(|(_, a, b)| a < b) else { return };
+    let Some(range @ (id, start, end)) = crate::typography::formatting_range(app, ui).filter(|(_, a, b)| a < b) else { return };
     let value = || shared_opacity(&range_parts(app.session.doc().ok()?, id, start, end));
     if let Some(edit) = widgets::commit_number_draft(ui, range_opacity_id(app, range), value, "%") {
         set_range_opacity(app, ui.ctx(), range, edit);
@@ -400,7 +410,7 @@ pub(crate) fn commit_range_opacity(app: &mut FigApp, ui: &mut Ui) {
 
 /// The fills each part of text `id`'s range `start..end` paints with (its own, else the layer's):
 /// one entry per stretch of characters that share them, clipped to the range.
-fn range_parts(doc: &Document, id: NodeId, start: usize, end: usize) -> Vec<(usize, usize, Vec<Paint>)> {
+pub(crate) fn range_parts(doc: &Document, id: NodeId, start: usize, end: usize) -> Vec<(usize, usize, Vec<Paint>)> {
     let layer = doc.node(id).map(|n| n.fills.clone()).unwrap_or_default();
     merged(own_parts(doc, id, start, end).into_iter().map(|(s, e, f)| (s, e, f.unwrap_or_else(|| layer.clone()))))
 }
@@ -530,7 +540,7 @@ fn finish_range_opacity(app: &mut FigApp, (id, start, end): (NodeId, usize, usiz
 /// then shows its colour at the playhead and carries a keyframe diamond. `None` in the Design panel.
 pub(crate) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], fills: bool, keyframe: Option<NodeId>) {
     if fills
-        && let Some((id, a, b)) = figcraft_engine::textedit::selected_range(&app.session)
+        && let Some((id, a, b)) = crate::typography::formatting_range(app, ui)
         && a < b
         && sel.contains(&id)
     {
@@ -599,7 +609,12 @@ pub(crate) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
         style_picker::chip(app, ui, doc, &ids, slot);
     }
     match &list {
-        None => widgets::note(ui, tr("Click + to replace mixed content"), t.text_secondary),
+        None => {
+            if source == PaintSource::Characters {
+                row(ui, 24.0, |ui| widgets::label(ui, tr("Mixed"), t.text_secondary));
+            }
+            widgets::note(ui, tr("Click + to replace mixed content"), t.text_secondary);
+        }
         Some(l) => {
             // The last paint is on top: shown first. Rows drag to reorder.
             let mut drag = ListDrag::new(ui, if fills { "fills" } else { "strokes" });

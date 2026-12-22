@@ -1,6 +1,8 @@
 #[cfg(target_arch = "wasm32")]
 use super::services::browser_can_read;
 use super::services::{ReadFuture, unreadable};
+#[cfg(not(target_arch = "wasm32"))]
+use super::services::{hidden_by_sandbox, in_flatpak, sandbox_unreadable};
 use super::{OsStr, Path, theme};
 
 /// The file types File ▸ Open and a drop on the home screen open.
@@ -30,7 +32,8 @@ pub(crate) fn is_document(path: &Path) -> bool {
 /// Reads the contents of dropped file `name` that has no file on disk to read by path.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn dropped_bytes(f: &egui::DroppedFileHandle, name: &str) -> ReadFuture {
-    Box::pin(std::future::ready(f.bytes().map_err(|_| unreadable(name))))
+    let why = || if hidden_by_sandbox(f.path(), in_flatpak()) { sandbox_unreadable(name) } else { unreadable(name) };
+    Box::pin(std::future::ready(f.bytes().map_err(|_| why())))
 }
 
 /// Reads the contents of dropped file `name`; the browser hands them over asynchronously.

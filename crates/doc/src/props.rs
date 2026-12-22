@@ -1802,6 +1802,44 @@ pub struct ExportSetting {
     /// JPG: the encoder's quality, 1 (smallest file) to 100 (see [`ExportSetting::quality`]).
     #[serde(skip_serializing_if = "is_default_quality")]
     pub quality: u8,
+    /// PDF: how much the images in the file are compressed.
+    #[serde(skip_serializing_if = "PdfImageQuality::is_default")]
+    #[serde(alias = "pdf_quality")]
+    pub pdf_quality: PdfImageQuality,
+}
+
+/// How a PDF export compresses its images: smaller files at lower quality. Page size is the same at
+/// every quality, and so are text and vectors, except those a layer effect draws into one image
+/// with a picture, which are compressed with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum PdfImageQuality {
+    Low,
+    #[default]
+    Medium,
+    /// The images as they are.
+    High,
+}
+
+impl PdfImageQuality {
+    pub const ALL: [PdfImageQuality; 3] = [PdfImageQuality::Low, PdfImageQuality::Medium, PdfImageQuality::High];
+
+    fn is_default(&self) -> bool {
+        *self == PdfImageQuality::Medium
+    }
+
+    /// The name commands and files use ("low", "medium", "high").
+    pub fn key(self) -> &'static str {
+        match self {
+            PdfImageQuality::Low => "low",
+            PdfImageQuality::Medium => "medium",
+            PdfImageQuality::High => "high",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|q| q.key() == s)
+    }
 }
 
 /// The color profile an export setting writes PNG, JPG and WebP files in.
@@ -1895,6 +1933,7 @@ impl Default for ExportSetting {
             vd_compat: VdCompat::BestEffort,
             color_profile: ExportColorProfile::SameAsFile,
             quality: ExportSetting::DEFAULT_QUALITY,
+            pdf_quality: PdfImageQuality::Medium,
         }
     }
 }

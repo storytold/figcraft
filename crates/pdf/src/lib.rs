@@ -20,6 +20,9 @@
 //! What is rasterised (at [`PdfOptions::raster_scale`], 2× by default):
 //! - image fills are embedded as images (the original PNG/JPEG/GIF/WebP bytes when no image
 //!   adjustments apply, else decoded pixels), placed with `figcraft_render::paint::image_transform`;
+//!   below high [`PdfOptions::image_quality`], an opaque RGB image becomes a JPEG (full size, else
+//!   with fewer pixels) only when that takes fewer bytes in the file than the image at high
+//!   quality, and CMYK or transparent ones keep fewer pixels at the same size;
 //! - angular and diamond gradients: an image of the paint clipped to the shape;
 //! - drop and inner shadows: images of just the shadow (the renderer's, spread offsetting the
 //!   outline), under/over the vector content;
@@ -43,7 +46,7 @@ pub mod print;
 mod raster;
 mod text;
 
-use figcraft_doc::{Document, NodeId, PrintSettings};
+use figcraft_doc::{Document, NodeId, PdfImageQuality, PrintSettings};
 use figcraft_geom::{Affine, Rect};
 
 /// Export settings.
@@ -59,11 +62,20 @@ pub struct PdfOptions {
     pub print: PrintSettings,
     /// A one-page export's page area (page coordinates) instead of its layers' bounds.
     pub area: Option<Rect>,
+    /// How much image fills are compressed.
+    pub image_quality: PdfImageQuality,
 }
 
 impl Default for PdfOptions {
     fn default() -> Self {
-        Self { outline_text: false, raster_scale: 2.0, title: None, print: PrintSettings::default(), area: None }
+        Self {
+            outline_text: false,
+            raster_scale: 2.0,
+            title: None,
+            print: PrintSettings::default(),
+            area: None,
+            image_quality: PdfImageQuality::default(),
+        }
     }
 }
 
