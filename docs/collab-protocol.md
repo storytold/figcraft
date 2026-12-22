@@ -794,7 +794,9 @@ resuming with its offline edits, and leaving the session going back to snapshot 
     the invite). At most 16 people wait at once, two per invite, ten minutes each. Letting one in
     turns away whoever else waits with the same invite. Someone waiting from an address the host
     removed meanwhile is refused instead. A session keeps 256 invites; past that `collab.invite`
-    fails.
+    fails. An invite or an answer the session doesn't get to within two seconds fails and is never
+    acted on later. A name is shown without the characters that can't be seen, or that turn the
+    text around them the other way.
   - **Code to compare.** Both ends of a TLS connection work out the same eight digits from it (the
     exporter, label `EXPORTER-figcraft-session-code`). The host sees the code of who waits; their
     app shows them theirs to read out. Someone who got hold of a leaked link has another connection,
@@ -809,14 +811,19 @@ resuming with its offline edits, and leaving the session going back to snapshot 
     network share; they show no code. Earlier versions can't read a pinned link and can't join.
   - **Other networks** (`collab.outside {on}`, Share ▸ Private ▸ Let people on other networks join):
     off until the person hosting turns it on. The app asks the home router (UPnP IGD) to forward one
-    TCP port to it, and the unused invites name the router's public address while it does. The
+    TCP port to it, and the unused invites name the router's public address while it does; the
+    same invites with the host's own address (`near`) are for people on its network, whom many
+    routers don't lead back in from outside. The
     certificate pin, the invite's secret and the lobby hold as before: the router only lets
     connections arrive. The mapping is a 20-minute lease renewed at half of it, and is removed when
     sharing stops or this is turned off; a router that only allows permanent ones gets one, which a
     crash leaves behind. It fails, and says why, when no router answers, the router refuses, or the
     router itself has no public address (the provider shares one between customers).
     Only a router that answers from a local address and describes itself at that same address is
-    asked. Guests need nothing new. Turned off and on again, or sharing stopped and started again
+    asked. When two answer and name different public addresses, neither is asked, and the host is
+    told which two: any device can claim to be the router. One that is alone in answering can't be
+    told apart; it could keep people out, and not read the session or stand in for the host, whose
+    certificate the invite pins. Guests need nothing new. Turned off and on again, or sharing stopped and started again
     on the same port, the new request waits until the old one has finished with the router (at
     most 30 seconds; whether or not the router removed the mapping), and news of an earlier request
     is ignored (each is numbered). The address is given out only while the router confirms both the
@@ -825,6 +832,8 @@ resuming with its offline edits, and leaving the session going back to snapshot 
     that doesn't remove the mapping when asked, or doesn't say whose it is, is reported
     (`private.outside.status` `kept`, with the router's address and the port): the
     port may still be open there, though an invite and the host are still needed to get in.
+    Stopping doesn't wait for the router; quitting the app does, at most 8.5 seconds, also for a
+    port turned off just before. One it still kept is told at the next start.
   - Not there: hole punching or a relay for hosts whose router can't do that (a VPN or a port
     forwarded by hand still works), and PCP or NAT-PMP. The browser can't join (it can't pin a
     certificate).

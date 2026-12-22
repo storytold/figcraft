@@ -235,7 +235,8 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   path or as a link's target, since Windows trims it where it looks a name up.
 - **The network:** confined calls cannot reach a FigCraft or plugin server, except for
   `collab.join`, `collab.publish` and `collab.share` to a server explicitly allowed with
-  `--automation-allow-server` (below), and `collab.reconnect` of a session on such a server. Hosting a file (`collab.host`, `collab.share {via: "local"}` or `{via: "private"}`), team
+  `--automation-allow-server` (below), and `collab.reconnect` of a session on such a server. Hosting a file (`collab.host`, `collab.share {via: "local"}` or `{via: "private"}`), letting
+  people into a private session the window already hosts (`collab.invite`, `collab.admit`, `collab.decline`, `collab.outside`), team
   libraries on a server (`library.check` refuses, and `library.updates` / `library.list` report the
   refusal for each instead of the last version fetched), plugin directories and plugins' web requests remain refused with
   `automation roots are set: commands don't reach the network …`. The app started with the flags
@@ -3028,15 +3029,19 @@ only: a host stops hosting it, a guest leaves it.
 - `collab.share {via: "private", access?, port?, bind?}` hosts the active document privately: always
   encrypted, no server, no join code, and nobody gets in until you let them. `collab.peers` then has
   `private: {waiting: [{id, name, address, access, code, showsCode}], invites: [{id, access, link,
-  url}]}` (the invites nobody has used), and `link` is the latest of them.
-  `collab.invite {access?: "edit" | "comment" | "view"}` makes another → `{invite, access, link, url}`: each is
-  for one person and works once. `collab.admit {request}` lets in who waits as `request` (an `id` in
+  url, near}]}` (the invites nobody has used), and `link` is the latest of them.
+  `collab.invite {access?: "edit" | "comment" | "view"}` makes another → `{invite, access, link, url, near}`: each is
+  for one person and works once. `near` is null, or while other networks can join (`collab.outside`)
+  `{link, url}`: the same invite with this computer's own address, for someone on its network.
+  `collab.admit {request}` lets in who waits as `request` (an `id` in
   `waiting`), `collab.decline {request}` turns them away and ends their invite; both return
   `{request, name, admitted}`. `collab.admit` fails, and says why, when they didn't get in: they
   stopped waiting, someone at their address was removed, or the session is full. `collab.decline`
   fails when they had already stopped waiting (nothing is turned away then, and their invite stays
-  valid), and either fails when the session doesn't answer in time. A name is whatever
-  was typed: have the person read out the code their app shows and compare it with `code`. Theirs is
+  valid). Either fails when the session doesn't answer within two seconds, and then nothing is done, now or
+  later: whoever waits still does. So does `collab.invite`. An option given as `null` is refused in the commands that share (`collab.share`, `collab.host`,
+  `collab.publish`, `collab.invite`, `collab.outside`), and nothing is shared: leave an option out for its default. A name is whatever
+  was typed, without the characters that can't be seen: have the person read out the code their app shows and compare it with `code`. Theirs is
   `sessionCode` in their `collab.peers` while they join: always read it from `sessions[]`, in the
   entry whose `session` is the id `collab.join` returned. The top-level `sessionCode` is the open
   file's session, which may be another one (a session the file was in already, or a later join).
@@ -3046,8 +3051,10 @@ only: a host stops hosting it, a guest leaves it.
   then is `{status: "off" | "asking" | "open" | "failed" | "kept", address?, reason?, port?, router?}`, and the invites not
   used yet name the open address (`kept`: the router at `router`, its address on your network, didn't
   remove outside port `port`, so remove the FigCraft entry for that port in its settings; asking again
-  keeps `kept` unless the new request opens that same port on that router). Refused while automation
-  roots confine the app.
+  keeps `kept` unless the new request opens that same port on that router). Quitting the app waits for
+  the router to close the port, at most 8.5 seconds; a port it kept is told at the next start. While
+  automation roots confine the app, `collab.invite`, `collab.admit`, `collab.decline` and
+  `collab.outside` are refused, whatever servers are allowed.
 - `collab.removePerson {client}` removes that person from the session: they are told the session
   is over for them (they keep their copy and don't reconnect), and their address can't join the
   file again while the session runs. Only the person hosting, or the owner of a
