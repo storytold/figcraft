@@ -13,7 +13,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use figcraft_doc::text::{ParaList, StyleRun, TextData, TextStyle};
+use figcraft_doc::text::{ListStyle, ParaList, StyleRun, TextData, TextStyle};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -346,6 +346,36 @@ fn paragraph_of(t: &[char]) -> Vec<usize> {
         .collect()
 }
 
+/// Paragraph settings `o` changed to `b` on the branch and `m` on main, merged field by field;
+/// `None` when a field changed both ways, unless the side `wins` changed it. The result keeps
+/// editing's rules: only a numbered paragraph keeps a start, and a plain one keeps a level only
+/// where a side left it plain at that level.
+fn merge_para(o: ParaList, b: ParaList, m: ParaList, wins: Option<Side>) -> Option<ParaList> {
+    fn field<T: PartialEq>(o: T, b: T, m: T, wins: Option<Side>) -> Option<T> {
+        if b == o {
+            Some(m)
+        } else if m == o || b == m || wins == Some(Side::Branch) {
+            Some(b)
+        } else {
+            (wins == Some(Side::Main)).then_some(m)
+        }
+    }
+    let mut p = ParaList {
+        list: field(o.list, b.list, m.list, wins)?,
+        indent: field(o.indent, b.indent, m.indent, wins)?,
+        start_offset: field(o.start_offset, b.start_offset, m.start_offset, wins)?,
+        direction: field(o.direction, b.direction, m.direction, wins)?,
+        wrap: field(o.wrap, b.wrap, m.wrap, wins)?,
+    };
+    if p.list != ListStyle::Numbered {
+        p.start_offset = 0;
+    }
+    if p.list == ListStyle::None && ![o, b, m].iter().any(|x| x.list == ListStyle::None && x.indent == p.indent) {
+        p.indent = 0;
+    }
+    Some(p)
+}
+
 /// The base paragraphs whose settings went into the merged text, each with the side paragraph they
 /// came through: (side, base paragraph, that side's paragraph).
 type Used = HashSet<(Side, usize, usize)>;
@@ -354,27 +384,19 @@ type Used = HashSet<(Side, usize, usize)>;
 ///
 /// A merged paragraph is, on each side, the paragraph its base chars both sides kept are in
 /// (wherever a side moved them by typing line breaks before them): those settings merge three
-/// ways, and must agree when its kept chars come from paragraphs that were apart. A paragraph a
+/// ways, field by field, and must agree when its kept chars come from paragraphs that were apart.
+/// Where one side split a paragraph, the part after the split takes the other side's changes to
+/// that paragraph only in fields the splitting side left as they were. A paragraph a
 /// side added (typed chars ended by a typed line break, other than in a paragraph that was empty
 /// or text typed over base chars that another edit's line break ends) takes the settings its side
 /// gave it (both sides', which must agree, for the same edit); one whose text a side typed over
 /// base chars is the paragraph the first of them was in; any other, empty or filled in, is the
-/// paragraph its line break, or the text's start, starts, whose settings a base line break kept
-/// after it then doesn't give again.
+/// paragraph its line break, or the text's start, starts.
 ///
 /// Also returns which side's paragraph each base paragraph's settings came through.
 fn merged_paragraphs(src: &[Src], chars: [&[char]; 3], sides: [&TextData; 3]) -> Option<(Vec<ParaList>, Used)> {
     let [o, b, m] = sides;
     let [po, pb, pm] = chars.map(paragraph_of);
-    let three = |x: ParaList, y: ParaList, z: ParaList| {
-        if y == x {
-            Some(z)
-        } else if z == x || y == z {
-            Some(y)
-        } else {
-            None
-        }
-    };
     let ch = |s: &Src| match *s {
         Src::Kept { o: i, .. } => chars[0].get(i),
         Src::Typed(Side::Branch, j, _) | Src::Same(j, _) => chars[1].get(j),
@@ -390,7 +412,7 @@ fn merged_paragraphs(src: &[Src], chars: [&[char]; 3], sides: [&TextData; 3]) ->
     let lists = |s: &Src, after: usize| -> Option<Vec<ParaList>> {
         Some(match *s {
             Src::Kept { o: i, b: j, m: k } => {
-                vec![three(o.para_list(po.get(i)? + after), b.para_list(pb.get(j)? + after), m.para_list(pm.get(k)? + after))?]
+                vec![merge_para(o.para_list(po.get(i)? + after), b.para_list(pb.get(j)? + after), m.para_list(pm.get(k)? + after), None)?]
             }
             Src::Typed(Side::Branch, j, _) => vec![b.para_list(pb.get(j)? + after)],
             Src::Typed(Side::Main, k, _) => vec![m.para_list(pm.get(k)? + after)],
@@ -403,11 +425,7 @@ fn merged_paragraphs(src: &[Src], chars: [&[char]; 3], sides: [&TextData; 3]) ->
         _ => None,
     };
     // One merged paragraph: the line break that starts it (`None`: the text's start) and its chars.
-    let mut used = HashSet::new();
-    // The side paragraphs whose settings went to a paragraph through the line break, or the text's
-    // start, that starts it: a base line break kept after it is another side paragraph's, or ends
-    // a paragraph that side added, and doesn't give those settings again.
-    let mut claimed: Used = HashSet::new();
+    let mut used: Used = HashSet::new();
     let mut one = |start: Option<&Src>, body: &[Src]| -> Option<ParaList> {
         let mut seen = HashSet::new();
         let mut found = Vec::new();
@@ -415,8 +433,14 @@ fn merged_paragraphs(src: &[Src], chars: [&[char]; 3], sides: [&TextData; 3]) ->
             if let Src::Kept { o: i, b: j, m: k } = *s {
                 let [tb, tm] = tie((i, j, k), 0)?;
                 if seen.insert([tb, tm]) {
-                    let side = |t: (Side, usize, usize), d: &TextData| if claimed.contains(&t) { o.para_list(t.1) } else { d.para_list(t.2) };
-                    found.push(three(o.para_list(tb.1), side(tb, b), side(tm, m))?);
+                    // A side paragraph whose settings already went to an earlier paragraph: the
+                    // other side split it, and its own changes to this part win.
+                    let wins = match (used.contains(&tb), used.contains(&tm)) {
+                        (false, true) => Some(Side::Branch),
+                        (true, false) => Some(Side::Main),
+                        _ => None,
+                    };
+                    found.push(merge_para(o.para_list(tb.1), b.para_list(tb.2), m.para_list(tm.2), wins)?);
                     used.extend([tb, tm]);
                 }
             }
@@ -442,19 +466,13 @@ fn merged_paragraphs(src: &[Src], chars: [&[char]; 3], sides: [&TextData; 3]) ->
             found = match over.map(|s| (s, 0)).or(start.map(|s| (*s, 1))) {
                 Some((s, after)) => {
                     if let Src::Kept { o: i, b: j, m: k } = s {
-                        let t = tie((i, j, k), after)?;
-                        used.extend(t);
-                        if after == 1 {
-                            claimed.extend(t);
-                        }
+                        used.extend(tie((i, j, k), after)?);
                     }
                     lists(&s, after)?
                 }
                 None => {
-                    let t = [(Side::Branch, 0, 0), (Side::Main, 0, 0)];
-                    used.extend(t);
-                    claimed.extend(t);
-                    vec![three(o.para_list(0), b.para_list(0), m.para_list(0))?]
+                    used.extend([(Side::Branch, 0, 0), (Side::Main, 0, 0)]);
+                    vec![merge_para(o.para_list(0), b.para_list(0), m.para_list(0), None)?]
                 }
             };
         }

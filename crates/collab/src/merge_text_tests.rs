@@ -4,7 +4,7 @@
 //! side).
 
 use figcraft_color::{Color, Paint};
-use figcraft_doc::text::{ListStyle, ParaList, StyleRun, TextAlignH, TextData};
+use figcraft_doc::text::{ListStyle, ParaList, StyleRun, TextAlignH, TextData, TextDirection};
 use figcraft_doc::{Document, NodeId, NodeKind};
 
 use crate::merge::{Key, Side, edits_for_test, plan};
@@ -388,6 +388,50 @@ fn an_empty_paragraph_filled_in_with_a_line_break_keeps_both_sides_settings() {
         assert_eq!(m.characters, "a\nb\n\nc");
         assert_eq!(lists(&m), [ListStyle::None, ListStyle::Bulleted, ListStyle::Numbered, ListStyle::None]);
     }
+}
+
+#[test]
+fn different_settings_of_the_same_paragraph_merge() {
+    // One side bullets the paragraph, the other sets it right to left: it is both, either way
+    // round.
+    for bullet_on_branch in [true, false] {
+        let (base, mut branch, mut main, t) = files(TextData::new("one\ntwo"));
+        let (bullets, turns) = if bullet_on_branch { (&mut branch, &mut main) } else { (&mut main, &mut branch) };
+        edit(bullets, t, |d| d.set_para_lists(0, 3, |p| p.list = ListStyle::Bulleted));
+        edit(turns, t, |d| d.set_para_lists(0, 3, |p| p.direction = TextDirection::Rtl));
+        let m = merged(&base, &branch, &main, t);
+        assert_eq!((m.para_list(0).list, m.para_list(0).direction), (ListStyle::Bulleted, TextDirection::Rtl));
+        assert_eq!(m.para_list(1), ParaList::default());
+    }
+    // The same setting changed both ways still conflicts.
+    let (base, mut branch, mut main, t) = files(TextData::new("one\ntwo"));
+    edit(&mut branch, t, |d| d.set_para_lists(0, 3, |p| p.direction = TextDirection::Rtl));
+    edit(&mut main, t, |d| d.set_para_lists(0, 3, |p| p.direction = TextDirection::Ltr));
+    kind_conflict(&base, &branch, &main, t);
+}
+
+#[test]
+fn a_split_paragraph_keeps_each_sides_settings() {
+    // "alpha beta": one side breaks the line before "beta" and numbers the new paragraph, the
+    // other bullets the paragraph. "alpha" is the bullet and "beta" stays numbered, either way
+    // round.
+    for split_on_branch in [true, false] {
+        let (base, mut branch, mut main, t) = files(TextData::new("alpha beta"));
+        let (splits, lists_it) = if split_on_branch { (&mut branch, &mut main) } else { (&mut main, &mut branch) };
+        edit(splits, t, |d| {
+            d.replace_range(6, 6, "\n");
+            d.set_para_lists(7, 11, |p| p.list = ListStyle::Numbered);
+        });
+        edit(lists_it, t, |d| d.set_para_lists(0, 10, |p| p.list = ListStyle::Bulleted));
+        let m = merged(&base, &branch, &main, t);
+        assert_eq!(m.characters, "alpha \nbeta");
+        assert_eq!(lists(&m), [ListStyle::Bulleted, ListStyle::Numbered]);
+    }
+    // Left as it was after the split, the new paragraph takes the other side's bullet too.
+    let (base, mut branch, mut main, t) = files(TextData::new("alpha beta"));
+    edit(&mut branch, t, |d| d.replace_range(6, 6, "\n"));
+    edit(&mut main, t, |d| d.set_para_lists(0, 10, |p| p.list = ListStyle::Bulleted));
+    assert_eq!(lists(&merged(&base, &branch, &main, t)), [ListStyle::Bulleted, ListStyle::Bulleted]);
 }
 
 #[test]
