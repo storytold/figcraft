@@ -15,7 +15,7 @@ repository = "https://github.com/storytold/figcraft"
 
 [workspace.dependencies]
 figcraft-plugin-sdk = { path = "sdk" }
-serde_json = { version = "1", default-features = false, features = ["alloc"] }
+serde_json = { version = "1", default-features = false, features = ["alloc", "unbounded_depth"] }
 
 [workspace.lints.clippy]
 unwrap_used = "deny"

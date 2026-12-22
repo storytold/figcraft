@@ -19,7 +19,7 @@ def inline_scripts(path):
     return [textwrap.dedent(block) for block in re.findall(
         r"^        run: \|\n((?:          .*\n|\n)+)", path.read_text(), re.MULTILINE)]
 
-NIGHTLY_PLATFORMS = ("windows-x86_64", "linux-x86_64", "macos-aarch64")
+NIGHTLY_PLATFORMS = ("windows-x86_64", "linux-x86_64", "macos-aarch64", "macos-x86_64")
 # The pinned shared registry enables Windows, Linux and macOS for FigCraft.
 SIGNER_SECRETS = {
     "AZURE_CERT_PROFILE", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET", "AZURE_SIGNING_ACCOUNT",
@@ -32,6 +32,7 @@ NIGHTLY_TRUST = {
                        "CN=Learning Machines Inc, O=Learning Machines Inc, L=Atlanta, S=Georgia, C=US"),
     "linux-x86_64": ("fingerprint", "2B76741B414AAD6CD33E631213A005C0B9D7C3ED"),
     "macos-aarch64": ("apple_team_id", "DJ6XS33FX8"),
+    "macos-x86_64": ("apple_team_id", "DJ6XS33FX8"),
 }
 
 # Mirrors the storytold release-managers team (id 19837241) minus echelon-robot.
@@ -137,6 +138,8 @@ def producer_platforms(source):
         raise ValueError("platforms must be distinct known nightly targets")
     if "windows-x86_64" not in platforms:
         raise ValueError("the Windows row stays in the producer")
+    if ("macos-aarch64" in platforms) != ("macos-x86_64" in platforms):
+        raise ValueError("the producer must build both macOS architectures together")
     return platforms
 
 
@@ -173,7 +176,7 @@ class TrustedSourcePreparation(unittest.TestCase):
 
     def test_malformed_or_narrowed_platform_lists_are_rejected(self):
         source = (ROOT / ".github/workflows/nightly.yml").read_text()
-        current = "platforms: '[\"windows-x86_64\",\"linux-x86_64\",\"macos-aarch64\"]'"
+        current = "platforms: '[\"windows-x86_64\",\"linux-x86_64\",\"macos-aarch64\",\"macos-x86_64\"]'"
         self.assertIn(current, source)
         for new in ("platforms: '[\"linux-x86_64\"]'",
                     "platforms: '[\"linux-x86_64\",\"macos-aarch64\"]'",
@@ -425,7 +428,7 @@ class NightlyInstalledPolicy(unittest.TestCase):
         self.assertIs(type(self.policy["max_artifact_bytes"]), int)
         self.assertTrue(0 < self.policy["max_artifact_bytes"] <= 16 * 1024 ** 3)
 
-    def test_candidate_workflows_can_run_on_main(self):
+    def test_candidate_workflows_run_on_every_main_push(self):
         candidate = self.policy["candidate_policy"]
         self.assertEqual(set(candidate), {"schema", "epoch", "repository", "branch", "required_workflows", "sonar"})
         self.assertEqual(candidate["schema"], "craft-nightly-candidate-policy/v3")
@@ -439,11 +442,10 @@ class NightlyInstalledPolicy(unittest.TestCase):
                 self.assertIs(type(row["workflow_id"]), int)
                 self.assertNotEqual(row["workflow_path"], self.policy["producer_workflow_path"])
                 source = (ROOT / row["workflow_path"]).read_text()
-                # The signer admits a push, schedule or manual run on main, and CI starts by hand.
-                self.assertRegex(source, r"(?m)^  workflow_dispatch:", "a required workflow must be startable on main")
                 push = re.search(r"(?m)^  push:\n((?:    .*\n)+)", source)
-                if push:
-                    self.assertNotRegex(push[1], r"paths", "a path filter would leave candidates without a run")
+                self.assertIsNotNone(push, "a required workflow must run on main pushes")
+                self.assertIn("    branches: [main]\n", push[1])
+                self.assertNotRegex(push[1], r"paths", "a path filter would leave candidates without a run")
                 names = [job["name"] for job in row["jobs"]]
                 self.assertEqual(len(names), len(set(names)))
                 for job in row["jobs"]:

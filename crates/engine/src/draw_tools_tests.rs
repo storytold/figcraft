@@ -172,6 +172,277 @@ fn text_on_a_stroke_only_path_gets_the_usual_fill() {
     assert!(s.doc().unwrap().node(t).unwrap().fills.iter().any(|f| f.visible), "the text can be seen");
 }
 
+/// The top visible fill of `id` as a solid colour.
+fn fill_color(s: &Session, id: NodeId) -> Option<figcraft_color::Color> {
+    s.doc().unwrap().node(id)?.fills.iter().rev().find(|f| f.visible)?.solid_color()
+}
+
+#[test]
+fn text_on_a_shape_as_light_as_the_page_can_be_seen() {
+    // #3352: a new rectangle's grey on a light page. The text took that grey and could not be
+    // seen, and the shape it replaced was gone.
+    let mut s = Session::new();
+    let page = s.ds().unwrap().page;
+    let NodeKind::Page { background, .. } = s.doc().unwrap().node(page).unwrap().kind else { panic!("a page") };
+    let r = id(s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 200, "height": 100})).unwrap());
+    let grey = fill_color(&s, r).unwrap();
+    assert!(grey.contrast(background) < 3.0, "the shape's fill hardly shows on the page");
+    s.set_tool(crate::tools::ToolId::TextOnPath);
+    click(&mut s, 150.0, 100.0);
+    let t = editing(&s).expect("typing starts on the path");
+    let ink = fill_color(&s, t).expect("the text has a fill");
+    assert!(ink.contrast(background) >= 3.0, "the text stands out from the page: {ink:?} on {background:?}");
+    crate::textedit::insert(&mut s, "Along").unwrap();
+    crate::textedit::end(&mut s).unwrap();
+    // Where the glyphs lay out (CI has no fonts), they show on the page along the path.
+    let n = s.doc().unwrap().node(t).unwrap().clone();
+    if figcraft_text::layout_node(&n).is_some_and(|(l, _)| !l.glyphs.is_empty()) {
+        let view = figcraft_render::View { origin: (90.0, 70.0), scale: 1.0, width: 220, height: 50 };
+        let pix = figcraft_render::render_view(s.doc().unwrap(), page, &view, &Default::default()).unwrap();
+        let bg = [background.r, background.g, background.b].map(|c| (c * 255.0).round() as i32);
+        let inked = figcraft_render::to_rgba8(&pix).chunks(4).filter(|p| (0..3).any(|i| (i32::from(p[i]) - bg[i]).abs() > 96)).count();
+        assert!(inked > 0, "the typed text is drawn where the rectangle's top edge was");
+    }
+    // The same grey inside a dark frame reads, and goes to the text.
+    let f = id(s.execute("frame.create", &json!({"x": 400, "y": 0, "width": 300, "height": 300, "props": {"fill": "#1E1E1E"}})).unwrap());
+    let r = id(s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 200, "height": 100, "parent": f})).unwrap());
+    let top = s.doc().unwrap().world_bounds(r).unwrap();
+    s.set_tool(crate::tools::ToolId::TextOnPath);
+    click(&mut s, top.center().x, top.y0);
+    let t = editing(&s).expect("typing starts on the path in the frame");
+    assert!(s.doc().unwrap().node(r).is_none(), "the rectangle in the frame took the text");
+    assert_eq!(fill_color(&s, t), Some(grey), "a fill that reads goes to the text");
+    // `text.onPath` (the Design panel's Put text on path): the text keeps its own fill.
+    let text = id(s.execute("text.create", &json!({"text": "Around", "x": 0, "y": 400})).unwrap());
+    let own = fill_color(&s, text);
+    let r = id(s.execute("shape.rectangle", &json!({"x": 100, "y": 400, "width": 200, "height": 100})).unwrap());
+    s.execute("text.onPath", &json!({"ids": [text, r]})).unwrap();
+    assert_eq!(fill_color(&s, text), own, "the text keeps a fill it can be read in");
+}
+
+#[test]
+fn text_on_a_path_judges_the_fills_as_they_draw() {
+    // Text put with the tool on a rectangle at (100, y) filled with `fills`, typed and finished.
+    let on_rect = |s: &mut Session, y: f64, fills: Value| {
+        let r = id(s.execute("shape.rectangle", &json!({"x": 100, "y": y, "width": 200, "height": 50})).unwrap());
+        s.execute("node.set", &json!({"id": r, "fills": fills})).unwrap();
+        let paints = s.doc().unwrap().node(r).unwrap().fills.clone();
+        s.set_tool(crate::tools::ToolId::TextOnPath);
+        click(s, 150.0, y);
+        let t = editing(s).expect("typing starts on the path");
+        crate::textedit::insert(s, "Along").unwrap();
+        crate::textedit::end(s).unwrap();
+        (paints, s.doc().unwrap().node(t).unwrap().fills.clone())
+    };
+    let mut s = Session::new();
+    // A red that a see-through fill above doesn't hide still shows: the stack goes to the text.
+    let (paints, text) = on_rect(&mut s, 100.0, json!(["#FF0000", {"type": "solid", "color": "#FFFFFF", "opacity": 0}]));
+    assert_eq!(text, paints, "a red under a see-through fill goes to the text");
+    // A gradient at no opacity isn't drawn: the text gets the usual fill instead.
+    let (paints, text) = on_rect(&mut s, 300.0, json!([{"type": "linearGradient", "stops": ["#FF0000", "#0000FF"], "opacity": 0}]));
+    assert!(matches!(paints.as_slice(), [p] if p.solid_color().is_none() && p.opacity == 0.0), "a gradient at no opacity: {paints:?}");
+    assert_ne!(text, paints, "a fill that isn't drawn doesn't go to the text");
+    assert!(text.iter().any(|f| f.visible && f.opacity > 0.0), "the text has a fill that is drawn");
+    // A gradient covered by an opaque fill of the page's colour doesn't show either.
+    let (paints, text) = on_rect(&mut s, 500.0, json!([{"type": "linearGradient", "stops": ["#FF0000", "#0000FF"]}, "#F5F5F5"]));
+    assert!(matches!(paints.as_slice(), [g, _] if g.solid_color().is_none()), "a gradient under a solid: {paints:?}");
+    assert_ne!(text, paints, "a covered gradient doesn't make the fills show");
+    // Uncovered, a gradient shows.
+    let gradient = json!([{"type": "linearGradient", "stops": ["#FF0000", "#0000FF"]}]);
+    let (paints, text) = on_rect(&mut s, 700.0, gradient);
+    assert_eq!(text, paints, "a gradient on top goes to the text");
+    // A gradient whose stops are all transparent draws nothing.
+    let clear = json!([{"type": "linearGradient", "stops": ["#FF000000", "#0000FF00"]}]);
+    let (paints, text) = on_rect(&mut s, 900.0, clear);
+    assert!(matches!(paints.as_slice(), [g] if g.solid_color().is_none()), "a clear gradient: {paints:?}");
+    assert_ne!(text, paints, "a gradient with clear stops doesn't go to the text");
+    // A gradient as light as the page, or one drawn at a trace of opacity, can't be seen either.
+    for (y, fills) in [
+        (1300.0, json!([{"type": "linearGradient", "stops": ["#FFFFFF", "#FAFAFA"]}])),
+        (1500.0, json!([{"type": "linearGradient", "stops": ["#FF0000", "#0000FF"], "opacity": 0.02}])),
+    ] {
+        let (paints, text) = on_rect(&mut s, y, fills);
+        assert!(matches!(paints.as_slice(), [g] if g.solid_color().is_none()), "a gradient: {paints:?}");
+        assert_ne!(text, paints, "a gradient that hardly shows on the page doesn't go to the text");
+    }
+    // Black lightening a white page draws white: a blended fill isn't taken on trust.
+    let (paints, text) = on_rect(&mut s, 1100.0, json!([{"type": "solid", "color": "#000000", "blend": "lighten"}]));
+    assert_eq!(paints.first().map(|p| p.blend), Some(figcraft_color::BlendMode::Lighten));
+    assert_ne!(text, paints, "a blended fill doesn't go to the text");
+}
+
+#[test]
+fn text_on_a_path_judges_its_fills_against_the_layers_below_it() {
+    let mut s = Session::new();
+    // A black rectangle under the shape, on the light page.
+    s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 300, "height": 300, "props": {"fill": "#000000"}})).unwrap();
+    let white = id(s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 200, "height": 50, "props": {"fill": "#FFFFFF"}})).unwrap());
+    let paints = s.doc().unwrap().node(white).unwrap().fills.clone();
+    s.set_tool(crate::tools::ToolId::TextOnPath);
+    click(&mut s, 150.0, 100.0);
+    let t = editing(&s).expect("typing starts on the white shape's path");
+    assert_eq!(s.doc().unwrap().node(t).unwrap().fills, paints, "white shows on the black below it: it goes to the text");
+    crate::textedit::insert(&mut s, "Along").unwrap();
+    crate::textedit::end(&mut s).unwrap();
+    // A near-black shape there: its fill doesn't show, and the text is white, not the page's black.
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 250, "width": 200, "height": 50, "props": {"fill": "#050505"}})).unwrap();
+    s.set_tool(crate::tools::ToolId::TextOnPath);
+    click(&mut s, 150.0, 250.0);
+    let t = editing(&s).expect("typing starts on the dark shape's path");
+    assert_eq!(fill_color(&s, t), Some(figcraft_color::Color::WHITE), "readable on the black below the path");
+}
+
+#[test]
+fn text_on_the_top_edge_of_a_dark_layer_judges_the_page_its_glyphs_stand_on() {
+    // A white shape over a black one of the same box: its top edge is the black's, and the glyphs
+    // stand above it, on the light page, where white could not be seen.
+    let mut s = Session::new();
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 200, "height": 100, "props": {"fill": "#000000"}})).unwrap();
+    let white = id(s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 200, "height": 100, "props": {"fill": "#FFFFFF"}})).unwrap());
+    let paints = s.doc().unwrap().node(white).unwrap().fills.clone();
+    s.set_tool(crate::tools::ToolId::TextOnPath);
+    click(&mut s, 150.0, 100.0);
+    let t = editing(&s).expect("typing starts on the white shape's top edge");
+    assert_ne!(s.doc().unwrap().node(t).unwrap().fills, paints, "white on the light page stays behind");
+    assert!(fill_color(&s, t).is_some_and(|c| c.is_dark()), "dark text on the light page above the edge");
+}
+
+#[test]
+fn text_on_a_gradient_judges_the_part_of_it_the_glyphs_take() {
+    // A black-to-white gradient top to bottom on a path along the bottom of its box (a short
+    // stroke marks the top), on a black layer: the glyphs stand just above that line, where the
+    // gradient paints near white, so it reads there though its black end wouldn't.
+    let mut s = Session::new();
+    s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 300, "height": 300, "props": {"fill": "#000000"}})).unwrap();
+    let r = id(s.execute("vector.create", &json!({"path": "M0 100 L200 100 M0 0 L1 0", "x": 100, "y": 100})).unwrap());
+    let gradient = json!([{"type": "linearGradient", "stops": ["#000000", "#FFFFFF"]}]);
+    s.execute("node.set", &json!({"id": r, "fills": gradient})).unwrap();
+    let paints = s.doc().unwrap().node(r).unwrap().fills.clone();
+    assert!(matches!(paints.as_slice(), [g] if g.solid_color().is_none()), "a gradient: {paints:?}");
+    let t = id(s.execute("text.create", &json!({"text": "Along", "x": 0, "y": 400, "props": {"fill": "#000000"}})).unwrap());
+    s.execute("text.onPath", &json!({"text": t, "path": r})).unwrap();
+    assert_eq!(s.doc().unwrap().node(t).unwrap().fills, paints, "the gradient's light end, where the glyphs go, goes to the text");
+}
+
+#[test]
+fn text_already_written_is_judged_where_it_reaches_on_a_closed_gradient() {
+    // A white-to-black gradient top to bottom on a rectangle over a black layer: short text along
+    // its top edge stands on the gradient's white, though round the rest of the outline the black
+    // end would not show.
+    let mut s = Session::new();
+    s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 300, "height": 300, "props": {"fill": "#000000"}})).unwrap();
+    let r = id(s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 200, "height": 100})).unwrap());
+    s.execute("node.set", &json!({"id": r, "fills": [{"type": "linearGradient", "stops": ["#FFFFFF", "#000000"]}]})).unwrap();
+    let doc = s.doc().unwrap();
+    let rect = doc.node(r).unwrap();
+    let shows = |width: f64| crate::tools::fills_show_on(rect, &crate::tools::colours_along(doc, rect, 0.0, false, 12.0, 0.0, width));
+    assert!(!shows(0.0), "with no text yet the whole outline counts, and the black end doesn't show");
+    assert!(shows(40.0), "text 40 long along the top edge stands on the white");
+    // `text.onPath` measures the text it puts there (where a font lays it out: CI has no fonts).
+    let paints = rect.fills.clone();
+    let t = id(s.execute("text.create", &json!({"text": "Hi", "x": 0, "y": 400, "props": {"fill": "#000000"}})).unwrap());
+    let laid_out = figcraft_text::layout_node(s.doc().unwrap().node(t).unwrap()).is_some_and(|(l, _)| !l.glyphs.is_empty());
+    s.execute("text.onPath", &json!({"text": t, "path": r})).unwrap();
+    if laid_out {
+        assert_eq!(s.doc().unwrap().node(t).unwrap().fills, paints, "the gradient, white where the text is, goes to it");
+    }
+}
+
+#[test]
+fn text_on_a_path_judges_what_is_drawn_along_the_path() {
+    let mut s = Session::new();
+    // A near-black square over a black circle of the same box: along the square's outline the
+    // page shows, not the circle, so the text isn't made white.
+    s.execute("shape.ellipse", &json!({"x": 100, "y": 100, "width": 200, "height": 200, "props": {"fill": "#000000"}})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 200, "height": 200, "props": {"fill": "#050505"}})).unwrap();
+    s.set_tool(crate::tools::ToolId::TextOnPath);
+    click(&mut s, 120.0, 100.0);
+    let t = editing(&s).expect("typing starts on the square's path");
+    assert!(fill_color(&s, t).is_some_and(|c| c.is_dark()), "dark text on the light page around the circle");
+}
+
+#[test]
+fn text_on_a_path_partly_over_another_layer_judges_the_whole_path() {
+    // A new shape's grey with most of its outline over a black rectangle: along the rest the grey
+    // is the page's colour, so it doesn't go to the text, and the text reads where typing starts.
+    let typed_at = |x: f64, y: f64| {
+        let mut s = Session::new();
+        s.execute("shape.rectangle", &json!({"x": 400, "y": 380, "width": 390, "height": 140, "props": {"fill": "#000000"}})).unwrap();
+        let r = id(s.execute("shape.rectangle", &json!({"x": 550, "y": 400, "width": 300, "height": 100})).unwrap());
+        let shape_grey = fill_color(&s, r).unwrap();
+        s.set_tool(crate::tools::ToolId::TextOnPath);
+        click(&mut s, x, y);
+        let t = editing(&s).expect("typing starts on the grey shape's path");
+        let ink = fill_color(&s, t).unwrap();
+        assert_ne!(ink, shape_grey, "grey that hardly shows along part of the path stays behind");
+        ink
+    };
+    assert!(!typed_at(560.0, 400.0).is_dark(), "typing starts over the black: light text");
+    assert!(typed_at(850.0, 450.0).is_dark(), "typing starts over the page: dark text");
+    // Just before the black ends: the first glyphs go over the black, the page comes a word later.
+    assert!(!typed_at(755.0, 400.0).is_dark(), "the first glyphs go over the black: light text");
+}
+
+#[test]
+fn text_on_a_scaled_shape_judges_where_its_scaled_glyphs_go() {
+    // The grey shape at half size: the text, scaled with it, has its first glyphs (6 on the page)
+    // over the black, which ends 15 past the click; twice that size would reach the page.
+    let mut s = Session::new();
+    s.execute("shape.rectangle", &json!({"x": 400, "y": 380, "width": 390, "height": 140, "props": {"fill": "#000000"}})).unwrap();
+    let r = id(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 600, "height": 200})).unwrap());
+    s.doc_mut().unwrap().get_mut(r).unwrap().transform = figcraft_geom::Affine::new([0.5, 0.0, 0.0, 0.5, 550.0, 400.0]);
+    s.set_tool(crate::tools::ToolId::TextOnPath);
+    click(&mut s, 775.0, 400.0);
+    let t = editing(&s).expect("typing starts on the scaled shape's path");
+    assert!(!fill_color(&s, t).unwrap().is_dark(), "the first glyphs go over the black: light text");
+}
+
+#[test]
+fn centred_and_right_aligned_text_on_a_path_judges_where_its_glyphs_go() {
+    // A black line ending past a black rectangle; the text starts at its end. Left-aligned it runs
+    // off the end over the page; centred or right-aligned it reaches back over the rectangle.
+    let on_path = |align: &str| {
+        let mut s = Session::new();
+        s.execute("shape.rectangle", &json!({"x": 100, "y": 550, "width": 120, "height": 100, "props": {"fill": "#000000"}})).unwrap();
+        let v = id(s.execute("vector.create", &json!({"path": "M0 0 L200 0", "x": 40, "y": 600, "props": {"fill": "#000000"}})).unwrap());
+        let t = id(s.execute("text.create", &json!({"text": "Along the line here", "x": 0, "y": 0, "props": {"fill": "#0000FF"}})).unwrap());
+        s.execute(align, &json!({"ids": [t]})).unwrap();
+        let mut on = s.doc().unwrap().node(t).unwrap().clone();
+        if let NodeKind::Text(td) = &mut on.kind {
+            td.path = Some(Box::new(figcraft_doc::TextPath::new(&figcraft_geom::BezPath::new())));
+        }
+        let width = figcraft_text::layout_node(&on).map_or(0.0, |(l, _)| l.width);
+        s.execute("text.onPath", &json!({"text": t, "path": v, "start": 1.0})).unwrap();
+        (fill_color(&s, t).unwrap(), width)
+    };
+    let blue = figcraft_color::Color::from_rgba8(0, 0, 255, 255);
+    assert_eq!(on_path("text.alignLeft").0, figcraft_color::Color::BLACK, "off the end, over the page, the line's black goes to the text");
+    // Without a font nothing lays out and the text has no width to reach back with (CI has no fonts).
+    for align in ["text.alignCenter", "text.alignRight"] {
+        let (ink, width) = on_path(align);
+        if width > 60.0 {
+            assert_eq!(ink, blue, "{align}: its glyphs reach over the black, so the line's black stays behind");
+        }
+    }
+}
+
+#[test]
+fn text_on_a_flipped_path_judges_the_part_it_runs_along() {
+    // A black line whose last stretch lies over a black rectangle. From 0.9 the text runs over that
+    // stretch; flipped, it runs from the other end, over the page.
+    let on_path = |flip: bool| {
+        let mut s = Session::new();
+        s.execute("shape.rectangle", &json!({"x": 200, "y": 550, "width": 100, "height": 100, "props": {"fill": "#000000"}})).unwrap();
+        let v = id(s.execute("vector.create", &json!({"path": "M0 0 L200 0", "x": 40, "y": 600, "props": {"fill": "#000000"}})).unwrap());
+        let t = id(s.execute("text.create", &json!({"text": "Hi", "x": 0, "y": 0, "props": {"fill": "#0000FF"}})).unwrap());
+        s.execute("text.onPath", &json!({"text": t, "path": v, "start": 0.9, "flip": flip})).unwrap();
+        fill_color(&s, t).unwrap()
+    };
+    let blue = figcraft_color::Color::from_rgba8(0, 0, 255, 255);
+    assert_eq!(on_path(false), blue, "over the black, the line's black stays behind");
+    assert_eq!(on_path(true), figcraft_color::Color::BLACK, "flipped, over the page, the line's black goes to the text");
+}
+
 #[test]
 fn text_on_a_path_left_empty_puts_the_path_back_without_an_undo_step() {
     let mut s = Session::new();

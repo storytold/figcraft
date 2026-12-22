@@ -44,6 +44,11 @@ impl Inbox {
         Self { state: Arc::default(), wake }
     }
 
+    /// Wake the UI without handing it anything (something it waited for is over).
+    pub fn wake(&self) {
+        (self.wake)();
+    }
+
     fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
         let r = f(&mut self.state.lock().unwrap_or_else(PoisonError::into_inner));
         (self.wake)();

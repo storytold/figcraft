@@ -149,6 +149,10 @@ pub struct SessionInfo {
     /// invite link and WebSocket URL, which carry the view secret (`None`: everyone who joins
     /// edits, or you joined).
     pub view: Option<WayIn>,
+    /// A session this app hosts with a way in for looking and commenting
+    /// ([`HostOptions::comment`]): its invite link and WebSocket URL, which carry the comment
+    /// secret (`None`: there is none, or you joined).
+    pub comment: Option<WayIn>,
 }
 
 impl SessionInfo {
@@ -158,7 +162,7 @@ impl SessionInfo {
         match access {
             Access::Edit => Some((&self.link, &self.url)),
             Access::View => self.view.as_ref().map(|v| (v.link.as_str(), v.url.as_str())),
-            Access::Comment => None,
+            Access::Comment => self.comment.as_ref().map(|c| (c.link.as_str(), c.url.as_str())),
         }
     }
 }
@@ -223,6 +227,9 @@ pub struct Shared {
     pub view: Option<SharedLink>,
     /// `None`: a server older than comment links, or a share made before them.
     pub comment: Option<SharedLink>,
+    /// When the links stop opening (seconds since 1970, UTC); `None`: never.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires: Option<u64>,
 }
 
 impl Shared {
@@ -332,6 +339,13 @@ pub enum Event {
     Hosting(HostInfo),
     /// The server's answer to `collab.report`: kept, or why not.
     Reported(Option<String>),
+    /// The server says the team library the session's document enables as `library` (its id) was
+    /// published at `version`: when it is a library you added or checked and older here, it is
+    /// fetched at once in the background, without waiting for the next check.
+    LibraryPublished {
+        library: String,
+        version: u64,
+    },
     /// The answer to a team library request sent in the background
     /// ([`LiveLink::library_background`]) about the file behind share link `link`.
     Library {
@@ -358,17 +372,18 @@ pub enum NetRequest {
     Upload(PublishOptions),
     /// Change who else gets into `file` on the server at `server` (its address, with `?key=…`, or
     /// the file's `owner` token): revoke the links with these ids, then, to `create`, make a new
-    /// edit link and view link with their join codes ([`LiveLink::share`]).
-    Share { server: String, file: String, owner: String, revoke: Vec<String>, create: bool },
+    /// edit link and view link with their join codes ([`LiveLink::share`]), which stop opening at
+    /// `expires` (seconds since 1970; `None`: never).
+    Share { server: String, file: String, owner: String, revoke: Vec<String>, create: bool, expires: Option<u64> },
     /// Ask the server at `server` about its hosting and, with a file's owner token, manage that
     /// file ([`LiveLink::hosting`]).
     Hosting { server: String, file: String, owner: String, req: Option<Admin> },
     /// A web page or picture at `url` (`http` or `https`), for a link card's preview
     /// ([`LiveLink::web`]).
     Web { url: String },
-    /// A plugin's request to an address its manifest allows (`https`, `GET` or `HEAD`), with no
-    /// redirects followed ([`LiveLink::http`]).
-    Http { url: String, method: String },
+    /// A plugin's request to an address its manifest allows (`https`, one of its methods), with
+    /// the headers and body it checked, and no redirects followed ([`LiveLink::http`]).
+    Http { url: String, method: String, headers: Vec<(String, String)>, body: Vec<u8> },
 }
 
 impl NetRequest {
@@ -411,7 +426,10 @@ impl NetRequest {
                 a == b && f == g && x == y
             }
             (NetRequest::Web { url: a }, NetRequest::Web { url: b }) => a == b,
-            (NetRequest::Http { url: a, method: x }, NetRequest::Http { url: b, method: y }) => a == b && x == y,
+            // What a plugin sends decides the answer: only the very same request stands for it.
+            (NetRequest::Http { url: a, method: x, headers: h, body: d }, NetRequest::Http { url: b, method: y, headers: i, body: e }) => {
+                a == b && x == y && h == i && d == e
+            }
             _ => false,
         }
     }
@@ -487,6 +505,10 @@ pub struct HostOptions {
     /// Also make a second secret whose holders only look: they see every change, and the session
     /// refuses theirs ([`SessionInfo::view`]).
     pub view: bool,
+    /// Also make a secret whose holders look and comment: they see every change, add, reply to,
+    /// react to and resolve comment threads, and the session refuses their other changes
+    /// ([`SessionInfo::comment`]).
+    pub comment: bool,
 }
 
 /// What [`LiveLink::publish`] needs to put the open file on a server.
@@ -506,6 +528,8 @@ pub struct PublishOptions {
     /// Share the file once it is there: links and join codes for others ([`Event::Shared`];
     /// `collab.share`).
     pub share: bool,
+    /// When the links for others stop opening (seconds since 1970, UTC; `None`: never).
+    pub expires: Option<u64>,
 }
 
 /// The networking behind live sessions, installed by the app ([`Lives::install`]). It carries
@@ -558,8 +582,11 @@ pub trait LiveLink: Send {
         Err(NO_TEAM_LIBRARIES.into())
     }
     /// Send library requests `(link, request)` in the background, in order; each answer arrives as
-    /// [`Event::Library`]. Ignored while an earlier call's requests are still out.
-    fn library_background(&mut self, _jobs: Vec<(String, LibraryReq)>) {}
+    /// [`Event::Library`]. Ignored while an earlier call's requests are still out: then false, and
+    /// a caller that must be answered calls again later.
+    fn library_background(&mut self, _jobs: Vec<(String, LibraryReq)>) -> bool {
+        true
+    }
     /// One request to the plugin directory of the server at `server` (`ws://host:port/`, with
     /// `?key=…` to publish); waits for the answer (a few seconds at most when it can't be
     /// reached). Errors never echo the key.
@@ -570,9 +597,9 @@ pub trait LiveLink: Send {
     fn web(&mut self, _url: &str) -> std::result::Result<WebPage, String> {
         Err(NO_WEB.into())
     }
-    /// A plugin's `method` request to `url` ([`NetRequest::Http`]); waits, a few seconds at most.
-    /// The caller has checked both against the plugin's manifest.
-    fn http(&mut self, _url: &str, _method: &str) -> std::result::Result<HttpResponse, String> {
+    /// A plugin's `method` request to `url` with its `headers` and `body` ([`NetRequest::Http`]);
+    /// waits, a few seconds at most. The caller has checked them against the plugin's manifest.
+    fn http(&mut self, _url: &str, _method: &str, _headers: &[(String, String)], _body: &[u8]) -> std::result::Result<HttpResponse, String> {
         Err(NO_HTTP.into())
     }
     /// What the server at `server` says about its hosting, and with a file's owner token
@@ -588,19 +615,29 @@ pub trait LiveLink: Send {
         Err(NO_HOSTING.into())
     }
     /// See [`NetRequest::Share`]; waits for the server. Errors never echo the key or the token.
-    fn share(&mut self, _server: &str, _file: &str, _owner: &str, _revoke: &[String], _create: bool) -> std::result::Result<Option<Shared>, String> {
+    fn share(
+        &mut self,
+        _server: &str,
+        _file: &str,
+        _owner: &str,
+        _revoke: &[String],
+        _create: bool,
+        _expires: Option<u64>,
+    ) -> std::result::Result<Option<Shared>, String> {
         Err(NO_HOSTING.into())
     }
     /// Send `req` and wait for the answer (through the methods above).
     fn request(&mut self, req: NetRequest) -> NetReply {
         match req {
-            NetRequest::Share { server, file, owner, revoke, create } => NetReply::Share(self.share(&server, &file, &owner, &revoke, create)),
+            NetRequest::Share { server, file, owner, revoke, create, expires } => {
+                NetReply::Share(self.share(&server, &file, &owner, &revoke, create, expires))
+            }
             NetRequest::Plugins { server, req } => NetReply::Plugins(self.plugins(&server, req)),
             NetRequest::Library { link, req } => NetReply::Library(self.library(&link, req)),
             NetRequest::Upload(o) => NetReply::Upload(self.upload(o)),
             NetRequest::Hosting { server, file, owner, req } => NetReply::Hosting(self.hosting(&server, &file, &owner, req)),
             NetRequest::Web { url } => NetReply::Web(self.web(&url)),
-            NetRequest::Http { url, method } => NetReply::Http(self.http(&url, &method)),
+            NetRequest::Http { url, method, headers, body } => NetReply::Http(self.http(&url, &method, &headers, &body)),
         }
     }
     /// Send `req` on a thread of its own and return at once: the answer arrives as [`Event::Net`]
