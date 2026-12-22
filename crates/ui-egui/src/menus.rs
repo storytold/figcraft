@@ -22,6 +22,8 @@ mod tree;
 pub(crate) use clipboard::decode_pasted_image;
 pub use clipboard::paste;
 pub(crate) use clipboard::paste_event;
+#[cfg(test)]
+pub(crate) use clipboard::paste_from_menu;
 use clipboard::text_layers_text;
 pub(crate) use clipboard::{paste_mind_image, paste_mind_list, paste_mind_topics};
 use palette::palette;
@@ -232,7 +234,7 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         "edit.findReplace" => app.ui.find = Some(Default::default()),
         // The Actions palette invokes commands without parameters. These values are edited in
         // Preferences; sending an empty object would either fail or silently reset a preference.
-        "pref.language" | "pref.userName" | "pref.publishServer" | "pref.nudge" | "pref.accentColor" => {
+        "pref.language" | "pref.userName" | "pref.publishServer" | "pref.nudge" | "pref.accentColor" | "pref.toolForeground" => {
             app.run("app.preferences", json!({}));
         }
         // The file name in the left panel's header turns into its editor, the name selected.
@@ -243,7 +245,13 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         }
         "text.link" => app.ui.menu_input = Some(crate::dialogs::MenuInput::Link(String::new())),
         "vector.offset" => app.ui.menu_input = Some(crate::dialogs::MenuInput::Offset(0.0)),
-        "vector.simplify" => app.ui.menu_input = Some(crate::dialogs::MenuInput::Simplify(crate::dialogs::SIMPLIFY_DEFAULT)),
+        "vector.simplify" => {
+            if app.simplify_refused() {
+                return;
+            }
+            let amount = crate::dialogs::SIMPLIFY_DEFAULT;
+            app.ui.menu_input = Some(crate::dialogs::MenuInput::Simplify { amount, preview: amount });
+        }
         "object.moveToPage" => app.ui.menu_input = Some(crate::dialogs::MenuInput::MoveToPage),
         "motion.fromStates" => app.ui.menu_input = Some(crate::dialogs::MenuInput::MotionFromStates),
         // The description is typed in the Agent tab's composer.
@@ -316,7 +324,7 @@ pub fn invoke(app: &mut FigApp, id: &str) {
                 app.ui.text_copy = rich;
             }
         }
-        "edit.paste" => paste(app, None, None),
+        "edit.paste" => clipboard::paste_from_menu(app, None),
         "edit.pasteReplace" => clipboard::paste_replace(app),
         "file.close" if app.session.ds().is_ok_and(|d| d.is_dirty() && d.branch_of.is_none()) => {
             crate::windows::ask_close_tab(app, app.session.active);
@@ -1008,7 +1016,7 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                     if item(ui, label, sc, available(id), false, &t) {
                         if *id == "edit.paste" {
                             let p = app.to_page(pos);
-                            paste(app, None, Some((p.x, p.y)));
+                            clipboard::paste_from_menu(app, Some((p.x, p.y)));
                         } else {
                             invoke(app, id);
                         }

@@ -31,6 +31,8 @@ pub struct Tokens {
     pub accent_strong: Color32,
     pub accent_hover: Color32,
     pub accent_on: Color32,
+    /// Foreground for Share and active tool buttons.
+    pub tool_foreground: Color32,
     pub accent_text: Color32,
     /// A 1 px edge around accent-filled buttons, drawn when a custom accent is too close to the
     /// panel to show the button's shape (transparent otherwise).
@@ -318,6 +320,7 @@ impl Tokens {
             accent_strong: ACCENT,
             accent_hover: Color32::from_rgb(0x00, 0xAD, 0x78),
             accent_on: ACCENT_ON,
+            tool_foreground: ACCENT_ON,
             // Darker green keeps links and labels legible on white and selected rows.
             accent_text: Color32::from_rgb(0x00, 0x7A, 0x56),
             accent_edge: Color32::TRANSPARENT,
@@ -380,6 +383,7 @@ impl Tokens {
             accent_strong: ACCENT,
             accent_hover: Color32::from_rgb(0x52, 0xE9, 0xB7),
             accent_on: ACCENT_ON,
+            tool_foreground: ACCENT_ON,
             accent_text: Color32::from_rgb(0x52, 0xE9, 0xB7),
             accent_edge: Color32::TRANSPARENT,
             text_selection: BRAND.gamma_multiply(SELECTION_TINT),
@@ -436,6 +440,7 @@ impl Tokens {
         let deep = mix(base, black, 0.75);
         let ink = |x: Color32| ratio(x, base) >= 4.5;
         t.accent_on = [white, deep].into_iter().find(|x| ink(*x)).unwrap_or(if ratio(white, base) >= ratio(black, base) { white } else { black });
+        t.tool_foreground = t.accent_on;
         // Selected rows: a tint of the accent that keeps the dim and secondary text readable.
         let (ground, away) = if self.dark { (self.canvas, self.canvas) } else { (white, white) };
         let row = |k: f32| {
@@ -619,7 +624,7 @@ pub fn on_dark<R>(ui: &mut egui::Ui, f: impl FnOnce(&mut egui::Ui) -> R) -> R {
     r
 }
 
-/// The weight of the semibold family (headings, titles, layer names) on a variable face: Figtree's
+/// The weight of the semibold family (headings, titles) on a variable face: Figtree's
 /// SemiBold (600) reads heavy at the panels' 11–13 px.
 const HEADING_WEIGHT: f32 = 550.0;
 
@@ -836,6 +841,11 @@ pub fn paint_app_icon(ui: &egui::Ui, rect: egui::Rect) {
         texture
     });
     ui.painter().image(texture.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+}
+
+/// Regular text for compact layer, action and tab labels.
+pub(crate) fn compact_label_font() -> FontId {
+    regular(11.0)
 }
 
 pub fn regular(size: f32) -> FontId {

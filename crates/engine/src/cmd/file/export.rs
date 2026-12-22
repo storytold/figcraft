@@ -237,7 +237,8 @@ pub fn export_scale(doc: &Document, ids: &[NodeId], setting: &ExportSetting) -> 
 }
 
 /// `e` with the `size` ("2x", "512w", "512h" or `{by, value}`), `suffix`, `format` and the
-/// format options (`quality`, `vdCompat`, PDF print options, the SVG flags) that `p` sets.
+/// format options (`quality`, `vdCompat`, `pdfQuality`, PDF print options, the SVG flags) that `p`
+/// sets.
 pub(in crate::cmd) fn export_setting(cmd: &str, mut e: ExportSetting, p: &Value) -> Result<ExportSetting> {
     if let Some(size) = size_param(cmd, p)? {
         e.size = size;
@@ -256,6 +257,9 @@ pub(in crate::cmd) fn export_setting(cmd: &str, mut e: ExportSetting, p: &Value)
     }
     if let Some(q) = quality_param(cmd, p)? {
         e.quality = q;
+    }
+    if let Some(q) = pdf_quality_param(cmd, p)? {
+        e.pdf_quality = q;
     }
     e.print = print_param(cmd, p, e.print)?;
     for (key, slot) in [
@@ -516,12 +520,19 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// A PDF with one page per group of layers (an sRGB document), titled after the file; `area`
 /// sizes a single page to that page area instead of the layers' bounds.
-pub(super) fn pdf_bytes(doc: &Document, groups: &[Vec<NodeId>], print: &PrintSettings, area: Option<figcraft_geom::Rect>) -> Result<Vec<u8>> {
-    let opts = figcraft_pdf::PdfOptions { title: Some(doc.name.clone()), print: *print, area, ..Default::default() };
+pub(super) fn pdf_bytes(
+    doc: &Document,
+    groups: &[Vec<NodeId>],
+    print: &PrintSettings,
+    image_quality: PdfImageQuality,
+    area: Option<figcraft_geom::Rect>,
+) -> Result<Vec<u8>> {
+    let opts = figcraft_pdf::PdfOptions { title: Some(doc.name.clone()), print: *print, area, image_quality, ..Default::default() };
     figcraft_pdf::export_groups(doc, groups, &opts).map_err(|e| EngineError::Other(e.to_string()))
 }
 
-/// Every top-level frame of `page` (reading order) as one PDF page each, and the page count.
+/// Every top-level frame of `page` (reading order) as one PDF page each, its images at high
+/// quality, and the page count.
 pub fn frames_pdf(doc: &Document, page: NodeId, print: &PrintSettings) -> Result<(Vec<u8>, usize)> {
     let mut frames = doc.top_frames(page);
     frames.retain(|f| doc.node(*f).is_some_and(|n| n.visible));
@@ -529,7 +540,7 @@ pub fn frames_pdf(doc: &Document, page: NodeId, print: &PrintSettings) -> Result
         return Err(EngineError::Disabled("file.exportFramesPdf".into(), "the page has no visible frames".into()));
     }
     let groups: Vec<Vec<NodeId>> = frames.iter().map(|f| vec![*f]).collect();
-    Ok((pdf_bytes(&doc.for_export().in_srgb(), &groups, print, None)?, frames.len()))
+    Ok((pdf_bytes(&doc.for_export().in_srgb(), &groups, print, PdfImageQuality::High, None)?, frames.len()))
 }
 
 /// Every top-level frame of a page (reading order), one PDF page each.

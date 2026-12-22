@@ -452,6 +452,7 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
     match ext(&name).as_str() {
         "csv" => crate::board_table::import_csv(s, &bytes, p),
         "svg" => {
+            let as_group = s.prefs.import_assets_as_groups;
             let doc = s.doc_mut()?;
             let (x, y) = (x.unwrap_or(center.0), y.unwrap_or(center.1));
             let imported =
@@ -462,6 +463,9 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
                 && let Some(n) = doc.node_mut(id)
             {
                 n.transform = figcraft_geom::Affine::translate(((x - n.width / 2.0).round(), (y - n.height / 2.0).round()));
+            }
+            if as_group && !doc.get(id)?.children.is_empty() {
+                crate::cmd::structure::frame_to_group(doc, id)?;
             }
             s.set_selection(vec![id]);
             let mut out = json!({"id": id});

@@ -320,6 +320,7 @@ impl DocState {
         if doc.pages.is_empty() {
             doc.repair();
         }
+        cmd::variables::sync_extensions(&mut doc);
         doc.link_layer_text_styles();
         cmd::styles::apply_paint_bindings_on_load(&mut doc);
         components::mark_layer_modes(&mut doc);

@@ -149,13 +149,20 @@ pub const ABOUT_WIDTH: f32 = 660.0;
 
 /// The About window's tab row, drawn like the Design / Prototype tabs of the right panel.
 /// A row of tabs (the About window's, the shortcuts panel's): the current one highlighted.
-pub(crate) fn tab_strip<T: Copy + PartialEq>(ui: &mut egui::Ui, t: &Tokens, tabs: &[T], label: fn(T) -> &'static str, current: &mut T) {
+pub(crate) fn tab_strip<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    tabs: &[T],
+    label: fn(T) -> &'static str,
+    current: &mut T,
+    font: egui::FontId,
+) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
         for &tab in tabs {
             let label = label(tab);
             let active = *current == tab;
-            let galley = ui.painter().layout_no_wrap(label.into(), semibold(11.0), if active { t.text } else { t.text_secondary });
+            let galley = ui.painter().layout_no_wrap(label.into(), font.clone(), if active { t.text } else { t.text_secondary });
             let (r, resp) = ui.allocate_exact_size(vec2(galley.size().x + 16.0, 24.0), Sense::click());
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, label));
             if active || resp.hovered() {
@@ -265,7 +272,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
         let mut open = true;
         window(tr("About FigCraft"), ctx).open(&mut open).show(ctx, |ui| {
             ui.set_width(ABOUT_WIDTH);
-            tab_strip(ui, &t, &AboutTab::ALL, AboutTab::label, &mut app.ui.about_tab);
+            tab_strip(ui, &t, &AboutTab::ALL, AboutTab::label, &mut app.ui.about_tab, semibold(11.0));
             ui.add_space(12.0);
             scrolling_body(ui, |ui| match app.ui.about_tab {
                 AboutTab::About => about_body(ui, &t),
@@ -332,6 +339,7 @@ fn preferences(app: &mut FigApp, ui: &mut egui::Ui, t: &Tokens) {
         &[
             (tr("Keep tool selected after use"), prefs.keep_tool, "pref.keepTool"),
             (tr("New shapes use the selected layer's color"), prefs.shape_color_from_selection, "pref.shapeColorFromSelection"),
+            (tr("Import SVG assets as groups"), prefs.import_assets_as_groups, "pref.importAssetsAsGroups"),
             (tr("Show new masks by default"), prefs.show_new_masks, "pref.showNewMasks"),
             (tr("Rename duplicated layers"), prefs.rename_duplicates, "pref.renameDuplicates"),
             (tr("Use number keys for opacity"), prefs.number_keys_opacity, "pref.numberKeysOpacity"),
@@ -593,8 +601,7 @@ fn agent_settings(app: &mut FigApp, ctx: &Context) {
 }
 
 /// Preferences ▸ Accent color: the interface's colour for selection, focus, active tools and
-/// primary buttons. A preset by name (each with a dot of its colour), or any hex colour typed in
-/// the field; the field shows the colour in force.
+/// primary buttons, and the foreground for Share and active tool buttons.
 fn accent_color(app: &mut FigApp, ui: &mut egui::Ui) {
     let saved = &app.session.prefs.accent;
     let current = if saved.is_empty() { figcraft_engine::DEFAULT_ACCENT.to_string() } else { saved.clone() };
@@ -619,8 +626,10 @@ fn accent_color(app: &mut FigApp, ui: &mut egui::Ui) {
             });
         }
     });
-    // Any colour as hex, on a line of its own.
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
+        if let Some(hex) = theme_color_picker(ui, tr("Accent color"), crate::theme::accent_color(&current)) {
+            pick = Some(hex);
+        }
         let name = tr("Accent color (hex)");
         ui.label(name);
         let typed = crate::widgets::text_field_named(ui, egui::Id::unique("pref_accent_color"), &current, 72.0, name);
@@ -633,6 +642,27 @@ fn accent_color(app: &mut FigApp, ui: &mut egui::Ui) {
         app.run("pref.accentColor", json!({"color": color}));
         ui.ctx().request_repaint();
     }
+    let t = Tokens::get(ui.ctx());
+    let label = tr("Share and tool color");
+    ui.horizontal_wrapped(|ui| {
+        ui.label(label);
+        let picked = theme_color_picker(ui, label, t.tool_foreground);
+        let automatic = ui.selectable_label(app.session.prefs.tool_foreground.is_empty(), tr("Automatic"));
+        if let Some(color) = picked.or_else(|| automatic.clicked().then(|| "auto".to_owned())) {
+            app.run("pref.toolForeground", json!({"color": color}));
+            ui.ctx().request_repaint();
+        }
+    });
+}
+
+fn theme_color_picker(ui: &mut egui::Ui, label: &str, color: egui::Color32) -> Option<String> {
+    let original = [color.r(), color.g(), color.b()];
+    let mut rgb = original;
+    let response = ui.color_edit_button_srgb(&mut rgb);
+    let [r, g, b] = rgb;
+    let hex = format!("#{r:02X}{g:02X}{b:02X}");
+    crate::a11y::color(&response, label, &hex);
+    (rgb != original).then_some(hex)
 }
 
 /// Preferences ▸ Interface size: a size relative to the system's display scale (100 % is the

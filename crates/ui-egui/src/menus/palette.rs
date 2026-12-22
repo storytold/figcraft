@@ -1,10 +1,11 @@
 use figcraft_doc::NodeId;
 
+use crate::theme::compact_label_font;
 use crate::widgets::plugin_tile::{TILE, plugin_tile};
 
 use super::{
     Align2, Color32, CornerRadius, FigApp, Id, MENU, Rect, SEP, Sense, Stroke, StrokeKind, Tokens, Ui, available, i18n, invoke, json, pos2,
-    pretty_shortcut, record_recent, regular, tr, vec2,
+    pretty_shortcut, record_recent, tr, vec2,
 };
 
 /// The Actions palette's tab.
@@ -89,7 +90,7 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
                     egui::TextEdit::singleline(&mut q)
                         .hint_text(tr("Search actions, layers and tools"))
                         .desired_width(inner - 16.0)
-                        .font(regular(14.0))
+                        .font(compact_label_font())
                         .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(8))),
                 );
                 if !menu_open {
@@ -109,8 +110,9 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
                         let active = app.ui.palette_tab == tab;
                         // The frame stays on for every tab (transparent when idle) so the
                         // active pill never moves its neighbours.
+                        let color = if active { t.text } else { t.text_secondary };
                         let resp = ui.add(
-                            egui::Button::new(egui::RichText::new(label).size(12.0).color(if active { t.text } else { t.text_secondary }))
+                            egui::Button::new(egui::RichText::new(label).font(compact_label_font()).color(color))
                                 .frame(true)
                                 .fill(if active { t.hover } else { Color32::TRANSPARENT })
                                 .corner_radius(CornerRadius::same(6)),
@@ -356,7 +358,7 @@ pub(crate) struct ActionRow {
 /// A section header with its rows.
 fn section(ui: &mut Ui, t: &Tokens, name: &str, rows: impl FnOnce(&mut Ui)) {
     ui.add_space(10.0);
-    ui.painter().text(pos2(ui.min_rect().min.x + 10.0, ui.cursor().min.y + 8.0), Align2::LEFT_TOP, name, regular(12.5), t.text_secondary);
+    ui.painter().text(pos2(ui.min_rect().min.x + 10.0, ui.cursor().min.y + 8.0), Align2::LEFT_TOP, name, compact_label_font(), t.text_secondary);
     ui.add_space(22.0);
     rows(ui);
 }
@@ -381,8 +383,8 @@ fn draw_row(ui: &mut Ui, t: &Tokens, s: &figcraft_engine::Session, row: &ActionR
         plugin_tile(ui, t, s, &p.manifest, tile);
         label_x = r.min.x + 38.0;
     }
-    ui.painter().text(pos2(label_x, r.center().y), Align2::LEFT_CENTER, &row.label, regular(13.0), t.text);
-    ui.painter().text(pos2(r.max.x - 10.0, r.center().y), Align2::RIGHT_CENTER, &row.hint, regular(11.0), t.text_secondary);
+    ui.painter().text(pos2(label_x, r.center().y), Align2::LEFT_CENTER, &row.label, compact_label_font(), t.text);
+    ui.painter().text(pos2(r.max.x - 10.0, r.center().y), Align2::RIGHT_CENTER, &row.hint, compact_label_font(), t.text_secondary);
     resp
 }
 
@@ -412,9 +414,9 @@ fn command_row(id: &str, label: String) -> ActionRow {
 /// Most rows a search shows (the best matches).
 const MAX_HITS: usize = 60;
 
-/// Commands that only return data, which a palette row would drop, for automation alone; each
-/// has a command that shows the same in the app (`component.map`: `designSystem.open`).
-const DATA_ONLY: &[&str] = &["component.map"];
+/// Commands whose results the palette would discard. Their UI counterparts are
+/// `designSystem.open` for `component.map` and `file.versionHistory` for `version.list`.
+const DATA_ONLY: &[&str] = &["component.map", "version.list"];
 
 /// Commands grouped by top-level menu, filtered by the query. Without one, the menus' items in
 /// catalog order; a search covers every command (the engine's and the UI's own, "Other" for those
@@ -583,7 +585,7 @@ pub(crate) fn recent_row(app: &FigApp, key: &str, q: &str) -> Option<ActionRow> 
         let menu_label = figcraft_engine::catalog::MENU.iter().find(|m| m.id == id);
         let english = menu_label.map(|m| m.label).or_else(|| spec.map(|s| s.label)).unwrap_or(id);
         let label = i18n::command(id, english);
-        if !available(id) || !matches(&ql, &label, &format!("{english} {id}")) {
+        if DATA_ONLY.contains(&id) || !available(id) || !matches(&ql, &label, &format!("{english} {id}")) {
             return None;
         }
         return Some(command_row(id, label.into_owned()));

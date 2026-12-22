@@ -141,6 +141,9 @@ pub use prefs::{
 pub use session::Forward;
 pub use view_state::ViewState;
 
+/// An event recorded inside a group: kind, document, path, the file it is located at, data.
+type PendingEvent = (String, String, Option<String>, Option<std::path::PathBuf>, Value);
+
 /// The editing session: open documents, the current tool, clipboard and prefs.
 pub struct Session {
     pub docs: Vec<DocState>,
@@ -200,8 +203,8 @@ pub struct Session {
     pub tab_groups: tab_groups::TabGroups,
     /// Live agent events (comment changes), shared with the control channel's `events.poll`.
     pub events: Arc<events::EventLog>,
-    /// Events recorded inside a group: (kind, document, path, data).
-    pending_events: Vec<(String, String, Option<String>, Value)>,
+    /// Events recorded inside a group.
+    pending_events: Vec<PendingEvent>,
     /// Each background save still to replace a tab's file (the tab's uid): reverting or closing
     /// the tab shuts its gate, so the file keeps what the tab went back to (`cmd::file::cancel_saves`).
     pub(crate) save_gates: Vec<(u64, std::sync::Weak<std::sync::Mutex<bool>>)>,
@@ -722,6 +725,8 @@ mod paste_sibling_tests;
 mod path_read_caps_tests;
 #[cfg(test)]
 mod pdf_print_tests;
+#[cfg(test)]
+mod pdf_quality_tests;
 #[cfg(test)]
 mod pen_end_tests;
 #[cfg(test)]

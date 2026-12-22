@@ -227,6 +227,7 @@ pub(super) fn slot_insert(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let i = create_instance_at(doc, c, slot, 0.0, 0.0, index)?;
+    crate::library::count_inserted(doc, &[i]);
     s.set_selection(vec![i]);
     Ok(json!({"id": i, "slot": slot}))
 }
@@ -397,7 +398,14 @@ pub(super) fn swap(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = s.doc_mut()?;
     let c = main_of(doc, c).ok_or_else(|| bad(cmd, "`component` must be a component or component set"))?;
     for i in ids {
+        let was = match doc.node(i).map(|n| &n.kind) {
+            Some(NodeKind::Instance { component, .. }) => Some(*component),
+            _ => None,
+        };
         swap_instance(doc, i, c).map_err(|m| bad(cmd, m))?;
+        if was != Some(c) && !inside_instance(doc, i) {
+            crate::library::count_component_inserted(doc, c);
+        }
     }
     ok()
 }

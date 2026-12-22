@@ -25,7 +25,7 @@ use figcraft_engine::library;
 use serde_json::{Value, json};
 
 use crate::FigApp;
-use crate::i18n::{tr, tr_noop, trn};
+use crate::i18n::{tr, tr_noop, trf, trn};
 use crate::icons::{self, Icon};
 use crate::list_drag::ListDrag;
 use crate::right::{menu_item, menu_popup, row, row_rect};
@@ -133,6 +133,18 @@ pub(crate) fn docs_link(app: &mut FigApp, ui: &mut Ui, url: &str) {
             open_docs(app, url);
         }
     });
+}
+
+/// Read-only documentation for the instance panel and Inspect.
+pub(crate) fn localized_component_docs(doc: &Document, id: NodeId) -> (String, String) {
+    use figcraft_engine::components::{NoteSource, component_docs_with_labels};
+    component_docs_with_labels(doc, id, |source, name, note| {
+        let args: &[(&str, &dyn std::fmt::Display)] = &[("name", &name), ("note", &note)];
+        match source {
+            NoteSource::Set => trf("Set {name}: {note}", args),
+            NoteSource::Variant => trf("Variant {name}: {note}", args),
+        }
+    })
 }
 
 /// A component's description and documentation link (from
@@ -1151,8 +1163,9 @@ fn instance_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, n: &Node) {
             app.run("component.goToMain", json!({"id": id}));
         }
     });
-    // The main component's description and documentation link (the set's when the variant has none).
-    let (description, url) = figcraft_engine::components::component_docs(doc, id);
+    // The main component's description and documentation link: a variant's set's and own
+    // descriptions together, each labelled; its set's link when it has none.
+    let (description, url) = localized_component_docs(doc, id);
     if !(description.is_empty() && url.is_empty()) {
         docs_ui(app, ui, &description, &url);
     }

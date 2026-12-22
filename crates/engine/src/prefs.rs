@@ -37,20 +37,28 @@ pub fn parse_accent(color: &str) -> Option<String> {
     if color.eq_ignore_ascii_case("default") {
         return Some(String::new());
     }
-    let hex = match ACCENT_PRESETS.iter().find(|(name, _)| name.eq_ignore_ascii_case(color)) {
-        Some((_, hex)) => hex.trim_start_matches('#').to_string(),
-        None => color.strip_prefix('#').unwrap_or(color).to_ascii_uppercase(),
+    let color = match ACCENT_PRESETS.iter().find(|(name, _)| name.eq_ignore_ascii_case(color)) {
+        Some((_, hex)) => *hex,
+        None => color,
     };
-    if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+    let hex = parse_rgb(color)?;
+    Some(if hex == DEFAULT_ACCENT { String::new() } else { hex })
+}
+
+fn parse_rgb(color: &str) -> Option<String> {
+    if !matches!(color.strip_prefix('#').unwrap_or(color).len(), 3 | 6) {
         return None;
     }
-    let hex = match hex.len() {
-        3 => hex.chars().flat_map(|c| [c, c]).collect(),
-        6 => hex,
-        _ => return None,
-    };
-    let hex = format!("#{hex}");
-    Some(if hex == DEFAULT_ACCENT { String::new() } else { hex })
+    figcraft_color::Color::from_hex(color).map(|c| c.to_css_hex())
+}
+
+pub(crate) fn parse_tool_foreground(color: &str) -> Option<String> {
+    let color = color.trim();
+    if color.eq_ignore_ascii_case("auto") { Some(String::new()) } else { parse_rgb(color) }
+}
+
+fn read_tool_foreground<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    Ok(Value::deserialize(d)?.as_str().and_then(parse_tool_foreground).unwrap_or_default())
 }
 
 /// Reads the saved accent; anything that isn't a colour reads as the built-in green, so a settings
@@ -70,6 +78,9 @@ pub struct Prefs {
     /// the selected layer instead of the default grey (`pref.shapeColorFromSelection`, off by
     /// default).
     pub shape_color_from_selection: bool,
+    /// Placed and pasted SVG artwork comes in as a group fitted to its layers instead of a frame
+    /// (`pref.importAssetsAsGroups`, off by default).
+    pub import_assets_as_groups: bool,
     pub show_new_masks: bool,
     pub rename_duplicates: bool,
     pub highlight_on_hover: bool,
@@ -95,6 +106,9 @@ pub struct Prefs {
     /// else in a settings file edited by hand reads as empty.
     #[serde(skip_serializing_if = "String::is_empty", deserialize_with = "read_accent")]
     pub accent: String,
+    /// Share label and active tool glyphs, or empty for automatic contrast.
+    #[serde(skip_serializing_if = "String::is_empty", deserialize_with = "read_tool_foreground")]
+    pub tool_foreground: String,
     /// The widths of the main window's left and right panels (the interface keeps them within its
     /// limits; other windows have their own while they are open).
     pub panel_widths: (f32, f32),
@@ -317,6 +331,7 @@ impl Default for Prefs {
             nudge_big: 10.0,
             keep_tool: false,
             shape_color_from_selection: false,
+            import_assets_as_groups: false,
             show_new_masks: false,
             rename_duplicates: false,
             highlight_on_hover: true,
@@ -328,6 +343,7 @@ impl Default for Prefs {
             wheel_steps_fields: false,
             theme: "system".into(),
             accent: String::new(),
+            tool_foreground: String::new(),
             panel_widths: (240.0, 240.0),
             pages_height: None,
             language: "system".into(),
