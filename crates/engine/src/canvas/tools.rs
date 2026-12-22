@@ -27,6 +27,7 @@ mod keys;
 mod pen;
 mod pointer;
 
+pub(crate) use drag::{cropped_image_fills, place_box};
 pub(crate) use handles::DRAG_SLOP_PX;
 #[cfg(test)]
 pub(crate) use handles::scale_factor;
@@ -34,7 +35,7 @@ pub use handles::{
     PENCIL_STROKE, SMALL_BOX_PX, anchor_name, anchor_of, box_sides_px, handle_at, handle_at_corners, label_at, locked_in, scale_anchor_point,
     selection_box, selection_frame, shared_rotation_degrees,
 };
-pub(crate) use handles::{SNAP_PX, UNMEASURED_SNAP_PX, handle_cursor, readable_text_fills, resized_box};
+pub(crate) use handles::{SNAP_PX, UNMEASURED_SNAP_PX, colours_along, fills_show_on, handle_cursor, readable_text_fills, resized_box};
 #[cfg(test)]
 pub(crate) use pen::pressure_profile;
 
@@ -72,10 +73,13 @@ pub enum ToolId {
     MindMap,
     CodeBlock,
     InkLasso,
+    Tape,
+    /// Places a Markdown document (a design file's tool).
+    Document,
 }
 
 impl ToolId {
-    pub const ALL: [ToolId; 30] = [
+    pub const ALL: [ToolId; 32] = [
         ToolId::Move,
         ToolId::Scale,
         ToolId::Hand,
@@ -106,6 +110,8 @@ impl ToolId {
         ToolId::MindMap,
         ToolId::CodeBlock,
         ToolId::InkLasso,
+        ToolId::Tape,
+        ToolId::Document,
     ];
     pub fn id(self) -> &'static str {
         match self {
@@ -139,6 +145,8 @@ impl ToolId {
             ToolId::MindMap => "mindMap",
             ToolId::CodeBlock => "codeBlock",
             ToolId::InkLasso => "inkLasso",
+            ToolId::Tape => "tape",
+            ToolId::Document => "document",
         }
     }
     /// Whether Developer Mode keeps this tool: it only inspects, so the tools that edit leave it.
@@ -181,6 +189,8 @@ impl ToolId {
             ToolId::MindMap => "Mind map",
             ToolId::CodeBlock => "Code block",
             ToolId::InkLasso => "Lasso select",
+            ToolId::Tape => "Washi tape",
+            ToolId::Document => "Document",
         }
     }
 
@@ -198,6 +208,7 @@ impl ToolId {
                 | ToolId::Stamp
                 | ToolId::MindMap
                 | ToolId::CodeBlock
+                | ToolId::Tape
         )
     }
     /// The tool's key (from [`crate::keymap`], the user's own if they chose one; empty when it has
@@ -272,6 +283,13 @@ pub struct PointerEvent {
 /// The pointer is still within [`DRAG_SLOP_PX`] of where it was pressed.
 pub(crate) fn within_slop(ev: &PointerEvent, start: Point) -> bool {
     (ev.p() - start).hypot() * ev.zoom.max(1e-6) < DRAG_SLOP_PX
+}
+
+/// The region a Comment tool drag from `start` marks out (x0, y0, x1, y1), or None while it is
+/// still a click (within the slop, or with no width or height).
+pub(crate) fn comment_area(ev: &PointerEvent, start: Point) -> Option<[f64; 4]> {
+    let r = Rect::from_points(start, ev.p());
+    (!within_slop(ev, start) && r.width() > 0.0 && r.height() > 0.0).then_some([r.x0, r.y0, r.x1, r.y1])
 }
 
 impl PointerEvent {
@@ -370,10 +388,15 @@ pub enum Handle {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Overlay {
     pub marquee: Option<[f64; 4]>,
+    /// Comment tool: the region a drag is marking out for an area comment (x0, y0, x1, y1).
+    pub comment_area: Option<[f64; 4]>,
     pub guides: Vec<Guide>,
     pub cursor: Cursor,
     /// Pen tool: the in-progress path's anchor points and the rubber band to the pointer.
     pub pen: Vec<[f64; 2]>,
+    /// Marker: where each piece of its preview after the first starts in `pen` (a held stroke
+    /// turned arrow draws its head apart from its shaft); empty for one piece.
+    pub pen_breaks: Vec<usize>,
     /// Pencil: the colour of the stroke in progress, for its preview (white over a dark page or
     /// frame); None outside a Pencil stroke.
     pub pen_color: Option<figcraft_color::Color>,
@@ -443,6 +466,9 @@ pub struct VectorAdd {
 /// The Scale tool's live readout while dragging a handle.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct ScaleHint {
+    /// Identifies readouts from the same handle drag across rendered frames.
+    #[serde(skip)]
+    pub gesture: u64,
     pub factor: f64,
     pub pivot: [f64; 2],
 }
@@ -550,6 +576,18 @@ pub(crate) enum Gesture {
     },
     /// Dragging the rotation origin handle (see [`crate::rotation_origin`]).
     Origin,
+    /// The Comment tool, pressed at `start`: a click starts a comment on that point, a drag one on
+    /// the region it marks out.
+    CommentArea {
+        start: Point,
+    },
+    /// The tape tool: laying a strip from `start` in document `doc` (its uid), shown as `preview`
+    /// (the strip's id there) meanwhile.
+    Tape {
+        start: Point,
+        preview: Option<NodeId>,
+        doc: u64,
+    },
     /// The connector tool: dragging from `from` (pressed at `start`).
     Connect {
         from: figcraft_doc::End,
@@ -655,6 +693,7 @@ pub(crate) struct HighlighterPreview {
 pub struct ToolState {
     pub tool: ToolId,
     pub(crate) gesture: Gesture,
+    pub(crate) scale_gesture: u64,
     pub(crate) highlighter_generation: u64,
     pub(crate) highlighter_preview: Option<HighlighterPreview>,
     pub overlay: Overlay,
@@ -676,12 +715,17 @@ pub struct ToolState {
     /// Vector edit mode's pen: where the last press that started something new (no path being
     /// drawn) was, and the undo depth before it, so a double-click there takes that edit back.
     pub(crate) pen_press: Option<(Point, usize)>,
+    /// Vector edit mode's Move tool: a click that added a point at a segment's midpoint, kept
+    /// uncommitted until it is known not to be a double-click's first.
+    pub(crate) split_click: Option<crate::vectoredit::SplitClick>,
     /// The Scale tool's origin: column and row (0 start, 1 middle, 2 end) of the point of the
     /// selection box that stays put when the Scale field sets a factor (`tool.scaleAnchor`; the
     /// centre, `(1, 1)`, until set). Handle drags ignore it and pivot on the opposite handle.
     pub scale_anchor: (u8, u8),
     /// The last drag move handled (a held button repeats it every frame).
     pub(crate) last_move: Option<PointerEvent>,
+    /// The marker or highlighter stroke under way resting to become a clean shape (#2641).
+    pub(crate) ink_hold: crate::board::InkHold,
     /// The name labels of top-level frames and sections as the canvas last drew them (each label's
     /// corners on the page, turned with its frame): the Move and Scale tools treat a press or
     /// hover on one as on its frame.
@@ -760,6 +804,7 @@ impl ToolState {
             Gesture::Move { moved, .. } => *moved,
             Gesture::Marquee { .. } => self.overlay.marquee.is_some_and(|[x0, y0, x1, y1]| ((x1 - x0).hypot(y1 - y0) * zoom) >= DRAG_SLOP_PX),
             Gesture::Draw { id, .. } => id.is_some(),
+            Gesture::CommentArea { .. } => self.overlay.comment_area.is_some(),
             _ => false,
         }
     }

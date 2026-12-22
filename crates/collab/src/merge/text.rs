@@ -31,8 +31,9 @@ const MAX_EDITS: usize = 2_000;
 /// is laid out afresh.
 const SAVED: &[&str] = &["saved_breaks", "saved_size"];
 
-/// Fields merged here character by character rather than field by field.
-const BY_CHAR: &[&str] = &["characters", "style", "runs", "paragraphs"];
+/// Fields merged here character by character rather than field by field (`list`, the paragraphs'
+/// fallback, with the paragraphs).
+const BY_CHAR: &[&str] = &["characters", "style", "runs", "paragraphs", "list"];
 
 /// One side's edit of the base: base chars `start..end` replaced by the side's chars
 /// `at..at + len`.
@@ -45,12 +46,14 @@ struct Hunk {
 }
 
 /// Where a merged character comes from: a base char both sides kept (its index in the base, the
-/// branch and main), one a side typed (its index on that side), or one both sides typed in the
-/// same edit (its index on the branch and on main).
+/// branch and main), one a side typed (its index on that side and, when its edit replaced base
+/// chars and no line break was typed before it in that edit, the first replaced char: its index in
+/// the base and on the other side, which kept it), or one both sides typed in the same edit (its
+/// index on the branch and on main).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Src {
     Kept { o: usize, b: usize, m: usize },
-    Typed(Side, usize),
+    Typed(Side, usize, Option<(usize, usize)>),
     Same(usize, usize),
 }
 
@@ -204,16 +207,24 @@ fn merge_edits(n: usize, (bc, hb): (&[char], &[Hunk]), (mc, hm): (&[char], &[Hun
         match same {
             // Both typed the same chars: each keeps its own index, so both sides' styles are seen.
             Some(y) => out.extend((0..h.len).map(|i| Src::Same(h.at + i, y.at + i))),
-            None => out.extend((h.at..h.at + h.len).map(|j| Src::Typed(side, j))),
-        }
-        if same.is_none() {
-            // The other side kept the base chars this edit removed (its edits would overlap
-            // otherwise), so whatever it changed about them is checked rather than dropped.
-            let other = if side == Side::Branch { Side::Main } else { Side::Branch };
-            removed.extend((h.start..h.end).filter_map(|o| match kept(o, lb, lm) {
-                Src::Kept { b, m, .. } => Some((other, o, if other == Side::Branch { b } else { m })),
-                _ => None,
-            }));
+            None => {
+                // The other side kept the base chars this edit removed (its edits would overlap
+                // otherwise), so whatever it changed about them is checked rather than dropped.
+                let (other, chars) = if side == Side::Branch { (Side::Main, bc) } else { (Side::Branch, mc) };
+                let on_other = |o: usize| {
+                    let l = if other == Side::Branch { lb } else { lm };
+                    (o + l.1).saturating_sub(l.0)
+                };
+                let mut over = (h.end > h.start).then(|| (h.start, on_other(h.start)));
+                out.extend((h.at..h.at + h.len).map(|j| {
+                    let src = Src::Typed(side, j, over);
+                    if chars.get(j) == Some(&'\n') {
+                        over = None;
+                    }
+                    src
+                }));
+                removed.extend((h.start..h.end).map(|o| (other, o, on_other(o))));
+            }
         }
         match side {
             Side::Branch => lb = (h.end, h.at + h.len),
@@ -279,7 +290,7 @@ fn merged_runs(src: &[Src], sides: [&TextData; 3], style: &TextStyle) -> Option<
     let mut open: Option<(usize, Cow<TextStyle>)> = None;
     for (i, s) in src.iter().enumerate() {
         let st: Cow<TextStyle> = match *s {
-            Src::Typed(x, j) => Cow::Borrowed(side(x).style(side(x).span(j)?)?),
+            Src::Typed(x, j, _) => Cow::Borrowed(side(x).style(side(x).span(j)?)?),
             Src::Kept { o: io, b: ib, m: im } => {
                 let key = (o.span(io)?, b.span(ib)?, m.span(im)?);
                 let (so, sb, sm) = (o.style(key.0)?, b.style(key.1)?, m.style(key.2)?);
@@ -332,17 +343,22 @@ fn paragraph_of(t: &[char]) -> Vec<usize> {
         .collect()
 }
 
+/// The base paragraphs whose settings went into the merged text, each with the side paragraph they
+/// came through: (side, base paragraph, that side's paragraph).
+type Used = HashSet<(Side, usize, usize)>;
+
 /// The merged paragraphs' list settings; `None` when a paragraph's settings changed both ways.
 ///
 /// A merged paragraph is, on each side, the paragraph its base chars both sides kept are in
 /// (wherever a side moved them by typing line breaks before them): those settings merge three
 /// ways, and must agree when its kept chars come from paragraphs that were apart. A paragraph a
-/// side added (typed chars ended by a typed line break) takes the settings its side gave it (both
-/// sides', which must agree, for the same edit); any other, empty or with its text replaced to the
-/// end, is the paragraph its line break, or the text's start, starts.
+/// side added (typed chars ended by a typed line break, other than in a paragraph that was empty)
+/// takes the settings its side gave it (both sides', which must agree, for the same edit); one
+/// whose text a side typed over base chars is the paragraph the first of them was in; any other,
+/// empty or filled in, is the paragraph its line break, or the text's start, starts.
 ///
-/// Also returns the base paragraphs whose settings went into a merged paragraph.
-fn merged_paragraphs(src: &[Src], chars: [&[char]; 3], sides: [&TextData; 3]) -> Option<(Vec<ParaList>, HashSet<usize>)> {
+/// Also returns which side's paragraph each base paragraph's settings came through.
+fn merged_paragraphs(src: &[Src], chars: [&[char]; 3], sides: [&TextData; 3]) -> Option<(Vec<ParaList>, Used)> {
     let [o, b, m] = sides;
     let [po, pb, pm] = chars.map(paragraph_of);
     let three = |x: ParaList, y: ParaList, z: ParaList| {
@@ -356,8 +372,14 @@ fn merged_paragraphs(src: &[Src], chars: [&[char]; 3], sides: [&TextData; 3]) ->
     };
     let ch = |s: &Src| match *s {
         Src::Kept { o: i, .. } => chars[0].get(i),
-        Src::Typed(Side::Branch, j) | Src::Same(j, _) => chars[1].get(j),
-        Src::Typed(Side::Main, k) => chars[2].get(k),
+        Src::Typed(Side::Branch, j, _) | Src::Same(j, _) => chars[1].get(j),
+        Src::Typed(Side::Main, k, _) => chars[2].get(k),
+    };
+    // The side paragraphs base paragraph `po[i]` (`after` 1: the one after it) is on each side,
+    // for chars at `i`, `j` and `k`.
+    let tie = |(i, j, k): (usize, usize, usize), after: usize| -> Option<[(Side, usize, usize); 2]> {
+        let p = po.get(i)? + after;
+        Some([(Side::Branch, p, pb.get(j)? + after), (Side::Main, p, pm.get(k)? + after)])
     };
     // The settings `s` gives the paragraph it is in (`after` 1: the one it starts, as a line break).
     let lists = |s: &Src, after: usize| -> Option<Vec<ParaList>> {
@@ -365,8 +387,8 @@ fn merged_paragraphs(src: &[Src], chars: [&[char]; 3], sides: [&TextData; 3]) ->
             Src::Kept { o: i, b: j, m: k } => {
                 vec![three(o.para_list(po.get(i)? + after), b.para_list(pb.get(j)? + after), m.para_list(pm.get(k)? + after))?]
             }
-            Src::Typed(Side::Branch, j) => vec![b.para_list(pb.get(j)? + after)],
-            Src::Typed(Side::Main, k) => vec![m.para_list(pm.get(k)? + after)],
+            Src::Typed(Side::Branch, j, _) => vec![b.para_list(pb.get(j)? + after)],
+            Src::Typed(Side::Main, k, _) => vec![m.para_list(pm.get(k)? + after)],
             Src::Same(j, k) => vec![b.para_list(pb.get(j)? + after), m.para_list(pm.get(k)? + after)],
         })
     };
@@ -376,31 +398,42 @@ fn merged_paragraphs(src: &[Src], chars: [&[char]; 3], sides: [&TextData; 3]) ->
         let mut seen = HashSet::new();
         let mut found = Vec::new();
         for s in body {
-            if let Src::Kept { o: i, b: j, m: k } = *s
-                && seen.insert((po.get(i)?, pb.get(j)?, pm.get(k)?))
-            {
-                found.extend(lists(s, 0)?);
-                used.insert(*po.get(i)?);
+            if let Src::Kept { o: i, b: j, m: k } = *s {
+                let t = tie((i, j, k), 0)?;
+                if seen.insert(t) {
+                    found.extend(lists(s, 0)?);
+                    used.extend(t);
+                }
             }
         }
+        // The base paragraph its line break, or the text's start, starts was empty.
+        let filled = match start {
+            Some(&Src::Kept { o: i, .. }) => chars[0].get(i + 1).is_none_or(|c| *c == '\n'),
+            Some(_) => false,
+            None => chars[0].first().is_none_or(|c| *c == '\n'),
+        };
         // Typed chars only, ended by a typed line break: a paragraph a side added.
-        if found.is_empty() && body.last().is_some_and(|s| ch(s) == Some(&'\n')) {
+        if found.is_empty() && !filled && body.last().is_some_and(|s| ch(s) == Some(&'\n')) {
             for s in body {
                 found.extend(lists(s, 0)?);
             }
         }
-        // Otherwise (empty, or its text replaced to the end) it is the paragraph its kept line
-        // break, or the text's start, starts: its settings merge three ways.
+        // Otherwise it is the paragraph of the first base char a side typed its text over, else
+        // the one its line break, or the text's start, starts: its settings merge three ways.
         if found.is_empty() {
-            found = match start {
-                Some(s) => {
-                    if let Src::Kept { o: i, .. } = *s {
-                        used.insert(po.get(i)? + 1);
+            let over = body.iter().find_map(|s| match *s {
+                Src::Typed(Side::Branch, j, Some((i, k))) | Src::Typed(Side::Main, k, Some((i, j))) => Some((Src::Kept { o: i, b: j, m: k }, 0)),
+                _ => None,
+            });
+            found = match over.or(start.map(|s| (*s, 1))) {
+                Some((s, after)) => {
+                    if let Src::Kept { o: i, b: j, m: k } = s {
+                        used.extend(tie((i, j, k), after)?);
                     }
-                    lists(s, 1)?
+                    lists(&s, after)?
                 }
                 None => {
-                    used.insert(0);
+                    used.extend([(Side::Branch, 0, 0), (Side::Main, 0, 0)]);
                     vec![three(o.para_list(0), b.para_list(0), m.para_list(0))?]
                 }
             };
@@ -422,9 +455,9 @@ fn merged_paragraphs(src: &[Src], chars: [&[char]; 3], sides: [&TextData; 3]) ->
 
 /// Whether the other side left the base chars an edit removed ([`Edits::removed`]) as they were:
 /// their style, and their paragraph's settings unless the merged text took that paragraph's
-/// settings (`used`, from [`merged_paragraphs`]). A change there would be lost with the chars, so
-/// it conflicts instead.
-fn untouched(removed: &[(Side, usize, usize)], chars: [&[char]; 3], sides: [&TextData; 3], used: &HashSet<usize>) -> bool {
+/// settings through that same paragraph of the side (`used`, from [`merged_paragraphs`]). A change
+/// there would be lost with the chars, so it conflicts instead.
+fn untouched(removed: &[(Side, usize, usize)], chars: [&[char]; 3], sides: [&TextData; 3], used: &Used) -> bool {
     fn style<'a>(s: &Styles<'a>, at: usize) -> Option<&'a TextStyle> {
         s.style(s.span(at)?)
     }
@@ -439,7 +472,7 @@ fn untouched(removed: &[(Side, usize, usize)], chars: [&[char]; 3], sides: [&Tex
         // The paragraph the char is in (`after` 0) and, for a line break, the one it starts (1),
         // which may hold no chars at all (an empty last paragraph).
         let same_para = |after: usize| match (po.get(i), p.get(j)) {
-            (Some(x), Some(y)) => used.contains(&(x + after)) || o.para_list(x + after) == t.para_list(y + after),
+            (Some(x), Some(y)) => used.contains(&(side, x + after, y + after)) || o.para_list(x + after) == t.para_list(y + after),
             _ => false,
         };
         let starts = if chars[0].get(i) == Some(&'\n') { 1 } else { 0 };
@@ -489,12 +522,26 @@ pub(super) fn merge_text(o: &TextData, b: &TextData, m: &TextData) -> Option<Tex
         .iter()
         .filter_map(|s| match *s {
             Src::Kept { o: i, .. } => oc.get(i),
-            Src::Typed(Side::Branch, j) | Src::Same(j, _) => bc.get(j),
-            Src::Typed(Side::Main, k) => mc.get(k),
+            Src::Typed(Side::Branch, j, _) | Src::Same(j, _) => bc.get(j),
+            Src::Typed(Side::Main, k, _) => mc.get(k),
         })
         .collect();
-    let plain = ParaList { list: out.list, ..ParaList::default() };
-    out.paragraphs = if paragraphs.iter().all(|p| *p == plain) { Vec::new() } else { paragraphs };
+    // Paragraphs that all share one plain list fold into the layer's `list`, as editing does;
+    // otherwise `list` is only their fallback, merged where it can be and else the base's.
+    let first = paragraphs.first().copied().unwrap_or_default();
+    if first == (ParaList { list: first.list, ..ParaList::default() }) && paragraphs.iter().all(|p| *p == first) {
+        out.list = first.list;
+        out.paragraphs = Vec::new();
+    } else {
+        out.list = if b.list == o.list {
+            m.list
+        } else if m.list == o.list || m.list == b.list {
+            b.list
+        } else {
+            o.list
+        };
+        out.paragraphs = paragraphs;
+    }
     out.normalize();
     Some(out)
 }

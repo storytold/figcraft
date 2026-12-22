@@ -162,10 +162,11 @@ fn defaults_are_left_out_and_come_back() {
         "overrides",
         "prop_refs",
         "plugin_data",
+        "blend",
     ] {
         assert!(!plain.contains_key(field), "`{field}` is at its default and left out");
     }
-    for field in ["id", "name", "type", "parent", "transform", "width", "height", "fills", "blend"] {
+    for field in ["id", "name", "type", "parent", "transform", "width", "height", "fills"] {
         assert!(plain.contains_key(field), "`{field}` is written");
     }
     let text = node(t);

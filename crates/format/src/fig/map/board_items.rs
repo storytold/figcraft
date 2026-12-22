@@ -112,7 +112,7 @@ pub(super) fn native_board_items(
 }
 
 /// How many layers `layer` is, with everything in it.
-fn layer_count(layer: &Value) -> usize {
+pub(super) fn layer_count(layer: &Value) -> usize {
     let (mut count, mut pending) = (0, vec![layer]);
     while let Some(l) = pending.pop() {
         count += 1;
@@ -133,13 +133,13 @@ fn stamp_named(name: &str) -> Option<Stamp> {
 }
 
 /// A layer's size, when it is finite and positive.
-fn size_of(layer: &Value) -> Option<(f64, f64)> {
+pub(super) fn size_of(layer: &Value) -> Option<(f64, f64)> {
     let axis = |a: &str| layer.get("size")?.get(a)?.as_f64().filter(|v| v.is_finite() && *v > 0.0).map(|v| v.min(crate::rest::props::MAX_SIZE));
     Some((axis("x")?, axis("y")?))
 }
 
 /// A solid REST paint of `c`.
-fn solid(c: Color) -> Value {
+pub(super) fn solid(c: Color) -> Value {
     json!({"type": "SOLID", "color": {"r": c.r, "g": c.g, "b": c.b, "a": c.a}})
 }
 

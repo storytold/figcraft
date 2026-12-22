@@ -269,6 +269,92 @@ fn a_paragraph_whose_text_is_replaced_keeps_the_other_sides_settings() {
 }
 
 #[test]
+fn text_typed_over_a_paragraph_is_that_paragraph() {
+    // "\nb": one side deletes the line break, the other rewrites "b" as "x" and lists a paragraph.
+    // A bullet on the deleted empty paragraph would be lost, so they conflict; one on the
+    // paragraph that stays follows "x". Either way round.
+    // (the paragraph listed, its chars, whether that conflicts)
+    for (para, chars, conflicts) in [(0, 0..0, true), (1, 1..2, false)] {
+        for delete_on_branch in [true, false] {
+            let (base, mut branch, mut main, t) = files(TextData::new("\nb"));
+            let (deletes, rewrites) = if delete_on_branch { (&mut branch, &mut main) } else { (&mut main, &mut branch) };
+            replace(deletes, t, "\n", "");
+            edit(rewrites, t, |d| d.set_para_lists(chars.start, chars.end, |p| p.list = ListStyle::Bulleted));
+            replace(rewrites, t, "b", "x");
+            assert_eq!(text(rewrites, t).para_list(para).list, ListStyle::Bulleted);
+            if conflicts {
+                kind_conflict(&base, &branch, &main, t);
+            } else {
+                let m = merged(&base, &branch, &main, t);
+                assert_eq!((m.characters.as_str(), lists(&m)), ("x", vec![ListStyle::Bulleted]));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_listed_paragraph_between_line_breaks_is_not_lost() {
+    // "a\nb": one side deletes the line break, the other types a second one before "b" and lists
+    // the empty paragraph between them. The bullet would be lost, so they conflict, either way
+    // round; left plain, the edits merge.
+    for listed in [true, false] {
+        for delete_on_branch in [true, false] {
+            let (base, mut branch, mut main, t) = files(TextData::new("a\nb"));
+            let (deletes, adds) = if delete_on_branch { (&mut branch, &mut main) } else { (&mut main, &mut branch) };
+            replace(deletes, t, "\n", "");
+            edit(adds, t, |d| {
+                d.replace_range(2, 2, "\n");
+                if listed {
+                    d.set_para_lists(2, 2, |p| p.list = ListStyle::Bulleted);
+                }
+            });
+            if listed {
+                assert_eq!(lists(text(adds, t)), [ListStyle::None, ListStyle::Bulleted, ListStyle::None]);
+                kind_conflict(&base, &branch, &main, t);
+            } else {
+                assert_eq!(merged(&base, &branch, &main, t).characters, "a\nb");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_empty_paragraph_filled_in_keeps_the_other_sides_settings() {
+    // "a\n": one side types "b" and a line break in the empty last paragraph, the other makes it
+    // a bullet. "b" is the bullet, either way round.
+    for type_on_branch in [true, false] {
+        let (base, mut branch, mut main, t) = files(TextData::new("a\n"));
+        let (types, lists_it) = if type_on_branch { (&mut branch, &mut main) } else { (&mut main, &mut branch) };
+        edit(types, t, |d| d.replace_range(2, 2, "b\n"));
+        edit(lists_it, t, |d| d.set_para_lists(2, 2, |p| p.list = ListStyle::Bulleted));
+        let m = merged(&base, &branch, &main, t);
+        assert_eq!(m.characters, "a\nb\n");
+        assert_eq!(lists(&m).get(..2), Some(&[ListStyle::None, ListStyle::Bulleted][..]));
+    }
+}
+
+#[test]
+fn list_changes_to_different_paragraphs_merge() {
+    // "a\nb": one side bullets both and clears "b", the other numbers both and clears "a". The
+    // layers' fallback lists differ, but the paragraphs' own changes don't meet. Either way round.
+    for bullet_on_branch in [true, false] {
+        let (base, mut branch, mut main, t) = files(TextData::new("a\nb"));
+        let (bullets, numbers) = if bullet_on_branch { (&mut branch, &mut main) } else { (&mut main, &mut branch) };
+        edit(bullets, t, |d| {
+            d.set_para_lists(0, 3, |p| p.list = ListStyle::Bulleted);
+            d.set_para_lists(2, 3, |p| p.list = ListStyle::None);
+        });
+        edit(numbers, t, |d| {
+            d.set_para_lists(0, 3, |p| p.list = ListStyle::Numbered);
+            d.set_para_lists(0, 1, |p| p.list = ListStyle::None);
+        });
+        assert_ne!(text(&branch, t).list, text(&main, t).list, "the fallbacks differ");
+        let m = merged(&base, &branch, &main, t);
+        assert_eq!(lists(&m), [ListStyle::Bulleted, ListStyle::Numbered]);
+    }
+}
+
+#[test]
 fn the_same_edit_with_different_formatting_conflicts() {
     // Both sides type " big", one at 20 px and the other at 30 px.
     let (base, mut branch, mut main, t) = files(TextData::new("a dog"));

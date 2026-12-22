@@ -1,9 +1,9 @@
 //! Typography section of the Design panel: font family (searchable, previewed, recent first),
 //! style, size (with common sizes), line height, letter spacing, paragraph spacing, resizing,
 //! alignment, and the Type settings popover (decoration, case, lists, indent, truncation, OpenType
-//! features and variable font axes). While text is being edited with a range selected, character
-//! edits apply to the range (`text.style`, `text.setVariations`); otherwise they apply to whole
-//! layers. Differing values show "Mixed".
+//! features and variable font axes). Character edits apply to the selected characters or, at a
+//! caret in mixed text, to its style run. Other character edits apply to whole layers. Differing
+//! values show "Mixed".
 
 use std::sync::Arc;
 
@@ -28,7 +28,7 @@ mod picker;
 mod spacing;
 
 use fields::{font_rows, paragraph_rows};
-pub(crate) use picker::font_picker;
+pub(crate) use picker::{font_picker, installed_font_picker};
 pub(crate) use spacing::{letter_spacing_of, line_height_of, parse_letter_spacing, parse_line_height};
 
 /// Font sizes offered by the size dropdown.
@@ -49,6 +49,53 @@ const FEATURES: [(&str, &str, bool); 12] = [
     ("ss05", tr_noop("Stylistic set 5"), false),
     ("smcp", tr_noop("Small capitals"), false),
 ];
+
+/// Further features Details lists only where the fonts have them (see [`more_features`]): (tags
+/// one toggle sets together, label, on by default in fonts).
+const MORE_FEATURES: [(&[&str], &str, bool); 9] = [
+    (&["kern"], tr_noop("Kerning"), true),
+    (&["cpsp"], tr_noop("Capital spacing"), false),
+    // Small capitals for the lower case and from the capitals: every letter.
+    (&["smcp", "c2sc"], tr_noop("All small caps"), false),
+    (&["onum"], tr_noop("Old-style figures"), false),
+    (&["lnum"], tr_noop("Lining figures"), false),
+    (&["pnum"], tr_noop("Proportional figures"), false),
+    (&["dlig"], tr_noop("Discretionary ligatures"), false),
+    (&["swsh"], tr_noop("Swashes"), false),
+    (&["ordn"], tr_noop("Ordinals"), false),
+];
+
+/// Every (family, style) any run of the text layers `ids` uses, once each. `text.setFeatures`
+/// changes whole layers, so a feature is offered only when all of these fonts have it, even while
+/// a range is selected.
+fn layer_fonts(doc: &Document, ids: &[NodeId]) -> Vec<(String, String)> {
+    let mut fonts: Vec<_> = ids
+        .iter()
+        .filter_map(|id| doc.node(*id)?.kind.text())
+        .flat_map(|t| t.spans().into_iter().map(|(_, _, s)| (s.font_family.clone(), s.font_style.clone())))
+        .collect();
+    fonts.sort_unstable();
+    fonts.dedup();
+    fonts
+}
+
+/// One Details toggle: the tags it sets together, its label, and whether fonts apply it by default.
+type FeatureRow = (Vec<String>, String, bool);
+
+/// The Details rows after [`FEATURES`] whose tags all pass `offered`: [`MORE_FEATURES`], then
+/// stylistic sets 6–20 and character variants 1–99.
+fn more_features(offered: impl Fn(&str) -> bool) -> Vec<FeatureRow> {
+    let fixed = MORE_FEATURES
+        .iter()
+        .filter(|f| f.0.iter().all(|t| offered(t)))
+        .map(|&(tags, label, on)| (tags.iter().map(|t| (*t).to_owned()).collect(), tr(label).to_owned(), on));
+    let numbered = [("ss", 6..=20u8, tr_noop("Stylistic set {n}")), ("cv", 1..=99, tr_noop("Character variant {n}"))]
+        .into_iter()
+        .flat_map(|(prefix, range, label)| range.map(move |n| (format!("{prefix}{n:02}"), n, label)))
+        .filter(|(tag, ..)| offered(tag))
+        .map(|(tag, n, label)| (vec![tag], trf(label, &[("n", &n)]), false));
+    fixed.chain(numbered).collect()
+}
 
 /// Shown for differing values (translated where shown: `tr(MIXED)`).
 const MIXED: &str = tr_noop("Mixed");
@@ -75,6 +122,7 @@ pub(crate) fn target_styles(doc: &Document, ids: &[NodeId], range: Option<(NodeI
     for id in ids {
         let Some(t) = doc.node(*id).and_then(|n| n.kind.text()) else { continue };
         match range {
+            Some((rid, a, b)) if rid == *id && a == b => push(t.style_at(a.saturating_sub(1))),
             Some((rid, a, b)) if rid == *id && a < b => {
                 for (s, e, st) in t.spans() {
                     if s < b && e > a {
@@ -92,13 +140,45 @@ pub(crate) fn target_styles(doc: &Document, ids: &[NodeId], range: Option<(NodeI
     out
 }
 
+#[derive(Clone, Copy)]
+struct CaretRange {
+    caret: (u64, usize),
+    pass: u64,
+    drag: Option<Id>,
+    bounds: (NodeId, usize, usize),
+}
+
+/// Resolve a caret once for the inspector pass. During a drag the run can merge with
+/// its neighbour, so keep its original bounds through the release frame.
+pub(crate) fn formatting_range(app: &FigApp, ui: &Ui) -> Option<(NodeId, usize, usize)> {
+    use figcraft_engine::textedit;
+    let selected @ (_, a, b) = textedit::selected_range(&app.session)?;
+    if a != b {
+        return Some(selected);
+    }
+    let ctx = ui.ctx();
+    let key = Id::unique(("caret_formatting_range", ctx.viewport_id()));
+    let caret = (app.session.ds().ok()?.text_edit.as_ref()?.editing_session, a);
+    let pass = ctx.cumulative_pass_nr();
+    let drag = ctx.dragged_id().or_else(|| ctx.drag_stopped_id());
+    if let Some(held) = ctx.data(|d| d.get_temp::<CaretRange>(key))
+        && caret == held.caret
+        && (pass == held.pass || (drag.is_some() && drag == held.drag && ctx.drag_started_id().is_none()))
+    {
+        return Some(held.bounds);
+    }
+    let bounds = textedit::styling_range(&app.session)?;
+    ctx.data_mut(|d| d.insert_temp(key, CaretRange { caret, pass, drag, bounds }));
+    Some(bounds)
+}
+
 pub fn typography(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     let ids: Vec<NodeId> = sel.iter().copied().filter(|i| matches!(doc.node(*i).map(|n| &n.kind), Some(NodeKind::Text(_)))).collect();
     if ids.is_empty() {
         return;
     }
     // While editing a range, character edits apply to it.
-    let range = figcraft_engine::textedit::selected_range(&app.session);
+    let range = formatting_range(app, ui);
     let editing = range.is_some();
     let styles = target_styles(doc, &ids, range);
     let apply_style = |app: &mut FigApp, key: &str, v: Value| commit_text(app, &ids, range, json!({ key: v }));
@@ -114,7 +194,7 @@ pub fn typography(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId])
     crate::variable_ui::bound_row(app, ui, &ids, "characters", VariableType::String, Lead::Icon(Icon::Text, tr("Text")), f32::INFINITY);
     // A text style: its chip stands for the font rows (they show again when the chars differ).
     crate::style_picker::chip(app, ui, doc, &ids, crate::style_picker::StyleSlot::Text);
-    if !matches!(crate::style_picker::text_link(app, doc, &ids), Some(Some(_))) {
+    if editing || styles.len() > 1 || !matches!(crate::style_picker::text_link(app, doc, &ids), Some(Some(_))) {
         font_rows(app, ui, &ids, &styles, editing, &apply_style);
     }
     paragraph_rows(app, ui, doc, &ids, &styles, &apply_style);
@@ -307,6 +387,32 @@ mod variable_tests {
             .unwrap_or_else(|| panic!("no text {s:?} in {:?}", texts.iter().map(|t| &t.0).collect::<Vec<_>>()))
     }
 
+    #[test]
+    fn mixed_heading_shows_shared_leading_and_the_carets_named_style_and_size() {
+        let mut p = Panel::new();
+        for (name, size, start, end) in [("Heading large", 64, 0, 2), ("Heading small", 32, 2, 5)] {
+            p.app.session.execute("style.create", &json!({"type":"text","name":name,"value":{"fontSize":size,"lineHeight":"150%"}})).unwrap();
+            p.app.session.execute("style.apply", &json!({"ids":[p.text],"style":name,"start":start,"end":end})).unwrap();
+        }
+        let mixed = p.frame(vec![]);
+        assert!(shows(&mixed, "Mixed") && shows(&mixed, "150%"), "{mixed:?}");
+        figcraft_engine::textedit::begin(&mut p.app.session, p.text, Some(1), false).unwrap();
+        for (caret, name, size) in [(1, "Heading large", "64"), (4, "Heading small", "32")] {
+            figcraft_engine::textedit::set_caret(&mut p.app.session, caret, false).unwrap();
+            let shown = p.frame(vec![]);
+            for value in [name, size, "150%"] {
+                assert!(shows(&shown, value), "{shown:?}");
+            }
+        }
+        let t = p.app.session.doc().unwrap().node(p.text).unwrap().kind.text().unwrap();
+        let laid = figcraft_text::layout(t, None, None);
+        if !laid.glyphs.is_empty() {
+            assert_eq!(laid.lines.len(), 1);
+            assert!(laid.glyphs.iter().any(|g| g.size == 64.0) && laid.glyphs.iter().any(|g| g.size == 32.0));
+            assert!(laid.glyphs.iter().all(|g| (g.y - laid.lines[0].baseline).abs() < 1e-6));
+        }
+    }
+
     fn shows(texts: &[(String, Pos2)], s: &str) -> bool {
         texts.iter().any(|(t, _)| t == s)
     }
@@ -469,5 +575,37 @@ mod variable_tests {
         p.frame(vec![]);
         assert!(on(&p).is_empty(), "chars that differ: {:?}", on(&p));
         assert!(p.app.ui.last_error.is_none(), "{:?}", p.app.ui.last_error);
+    }
+}
+
+#[cfg(test)]
+mod feature_tests {
+    use super::*;
+
+    #[test]
+    fn further_features_list_only_what_the_font_has() {
+        let tags = |has: &[&str]| more_features(|tag| has.contains(&tag)).into_iter().map(|r| r.0.join(" ")).collect::<Vec<_>>();
+        assert_eq!(tags(&["onum", "ss12", "cv07"]), ["onum", "ss12", "cv07"]);
+        // All small caps needs both of its features.
+        assert!(tags(&["c2sc"]).is_empty());
+        assert_eq!(tags(&["smcp", "c2sc"]), ["smcp c2sc"]);
+        let rows = more_features(|tag| tag == "ss12");
+        assert!(rows.iter().all(|r| !r.1.contains('{')), "numbered labels are filled in: {rows:?}");
+    }
+
+    /// Features change whole layers: the fonts that decide what is offered are every run's of every
+    /// selected layer, whatever range is selected, and follow a font change.
+    #[test]
+    fn offered_features_come_from_every_run_of_the_layers() {
+        let mut s = figcraft_engine::Session::new();
+        let id = |v: Value| NodeId(v["id"].as_u64().unwrap());
+        let mixed = id(s.execute("text.create", &json!({"text": "Hello world", "props": {"fontFamily": "Face A"}})).unwrap());
+        s.execute("text.style", &json!({"id": mixed.0, "start": 0, "end": 5, "fontFamily": "Face B"})).unwrap();
+        let other = id(s.execute("text.create", &json!({"text": "Other", "props": {"fontFamily": "Face C"}})).unwrap());
+        let families = |s: &figcraft_engine::Session, ids: &[NodeId]| layer_fonts(s.doc().unwrap(), ids).into_iter().map(|f| f.0).collect::<Vec<_>>();
+        assert_eq!(families(&s, &[mixed]), ["Face A", "Face B"]);
+        assert_eq!(families(&s, &[mixed, other]), ["Face A", "Face B", "Face C"]);
+        s.execute("node.set", &json!({"ids": [other.0], "props": {"fontFamily": "Face D"}})).unwrap();
+        assert_eq!(families(&s, &[other]), ["Face D"], "a font change replaces the font offered from");
     }
 }

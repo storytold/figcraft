@@ -4,7 +4,7 @@ use std::sync::Arc;
 use egui::{CursorIcon, Id, Pos2, Rect, Stroke, Ui, vec2};
 use figcraft_doc::{Document, NodeId};
 use figcraft_engine::selection_reorder::ReorderLayout;
-use figcraft_engine::selection_spacing::{Axis, SelectionSpacing, selection_spacing};
+use figcraft_engine::selection_spacing::{Gap, SelectionSpacing, gaps, selection_spacing};
 use serde_json::json;
 
 use crate::FigApp;
@@ -74,10 +74,88 @@ fn ring(app: &FigApp, b: figcraft_geom::Rect) -> Option<(Pos2, f32)> {
     (side >= 16.0).then(|| (app.to_screen((b.x0 + b.x1) * 0.5, (b.y0 + b.y1) * 0.5), (side / 4.0).min(8.0)))
 }
 
+/// Layers of the smart selection marked with Shift-click on their rings, to be dragged together.
+/// The marks belong to one document, page and selection, and lapse when any of them changes.
+#[derive(Clone)]
+struct Marks {
+    uid: u64,
+    page: NodeId,
+    ids: Vec<NodeId>,
+    marked: Vec<NodeId>,
+}
+
+fn marks_id() -> Id {
+    Id::unique("selection_reorder_marks")
+}
+
+/// The layers marked in the current selection, in no particular order; empty when none are.
+/// Marks of another document, page or selection are dropped here, so coming back to the same
+/// selection later does not bring them back.
+fn marked(app: &FigApp, ctx: &egui::Context) -> Vec<NodeId> {
+    let Some(marks) = ctx.data(|d| d.get_temp::<Marks>(marks_id())) else { return vec![] };
+    let current = app.session.ds().is_ok_and(|ds| marks.uid == ds.uid && marks.page == ds.page && marks.ids == ds.selection);
+    if current {
+        marks.marked
+    } else {
+        ctx.data_mut(|d| d.remove::<Marks>(marks_id()));
+        vec![]
+    }
+}
+
+/// Mark `id`, or unmark it when it is marked already.
+fn toggle_mark(app: &FigApp, ctx: &egui::Context, id: NodeId) {
+    let Ok(ds) = app.session.ds() else { return };
+    let mut marked = marked(app, ctx);
+    if let Some(i) = marked.iter().position(|m| *m == id) {
+        marked.remove(i);
+    } else {
+        marked.push(id);
+    }
+    let marks = Marks { uid: ds.uid, page: ds.page, ids: ds.selection.clone(), marked };
+    ctx.data_mut(|d| d.insert_temp(marks_id(), marks));
+}
+
+/// Delete with layers of the smart selection marked removes only those, and the rest close the
+/// gaps; `false` when no ring is marked (or shown), so Delete goes on as usual. During a spacing
+/// or reorder drag Delete does nothing: the gesture's rollback would bring the layers back.
+pub fn delete_marked(app: &mut FigApp, ctx: &egui::Context) -> bool {
+    if ctx.data(|d| d.get_temp::<Drag>(drag_id())).is_some() {
+        return true;
+    }
+    let marked = marked(app, ctx);
+    let ids = app.session.selection();
+    if marked.is_empty() || !available(app) || reorder_layout(app, ctx, &ids).is_none() {
+        return false;
+    }
+    app.run("edit.delete", json!({"ids": marked, "closeGaps": ids}));
+    true
+}
+
+/// Duplicate with layers marked: their copies go right after them in the row (or column), the
+/// layers after them moved along to keep the gap. `false` with none marked, or where the marks
+/// have no place in line (a grid, or gaps made uneven since), for a plain Duplicate.
+pub fn duplicate_marked(app: &mut FigApp, ctx: &egui::Context) -> bool {
+    let marked = marked(app, ctx);
+    if marked.is_empty() {
+        return false;
+    }
+    let ids = app.session.selection();
+    if !app.session.doc().is_ok_and(|d| ReorderLayout::new(d, &ids).is_some_and(|l| l.fits_in_line(d, &marked))) {
+        return false;
+    }
+    app.run("edit.duplicate", json!({"ids": ids, "marked": marked}));
+    true
+}
+
 #[derive(Clone)]
 enum Action {
-    Spacing { axis: Axis, value: f64, last_value: Option<f64> },
-    Reorder { layout: Arc<ReorderLayout>, source: NodeId, target: NodeId, swap: bool },
+    /// `value` is the spacing at the press. When every visible gap along the axis is the same, a
+    /// drag sets them all; otherwise it sets only the gap `between` the two layers beside the
+    /// handle, moving the rest of their row (or column). `gap` is the pressed handle's gap at the
+    /// press: its two layers keep the handle and its label while the gesture moves them.
+    Spacing { vertical: bool, value: f64, last_value: Option<f64>, between: Option<(NodeId, NodeId)>, gap: Gap },
+    /// `marked` are the layers that move with `source` as one block (empty for one layer).
+    Reorder { layout: Arc<ReorderLayout>, source: NodeId, marked: Vec<NodeId>, target: NodeId, swap: bool },
 }
 
 #[derive(Clone)]
@@ -91,6 +169,11 @@ struct Drag {
     /// The modifiers at the press: a release is a click only if it was a plain press, however the
     /// modifiers stand when the button comes up.
     plain: bool,
+    /// Shift alone was held at the press: a release that is no drag marks or unmarks the ring.
+    mark: bool,
+    /// A step of the gesture was refused and the person was told; the preview stays at the last
+    /// step that worked, and later refusals in the same gesture don't repeat it.
+    told: bool,
 }
 
 fn start_drag(app: &mut FigApp, ctx: &egui::Context, ids: Vec<NodeId>, p: Pos2, action: Action) {
@@ -98,11 +181,15 @@ fn start_drag(app: &mut FigApp, ctx: &egui::Context, ids: Vec<NodeId>, p: Pos2, 
         Action::Spacing { .. } => tr("Spacing"),
         Action::Reorder { .. } => tr("Reorder selection"),
     };
-    let plain = ctx.input(|i| !(i.modifiers.shift || i.modifiers.alt || i.modifiers.command || i.modifiers.ctrl));
+    let (plain, mark) = ctx.input(|i| {
+        let m = i.modifiers;
+        let other = m.alt || m.command || m.ctrl;
+        (!(m.shift || other), m.shift && !other)
+    });
     if app.session.begin_interaction(label).is_ok()
         && let Ok(ds) = app.session.ds()
     {
-        let drag = Drag { ids, action, start: p, uid: ds.uid, page: ds.page, moved: false, plain };
+        let drag = Drag { ids, action, start: p, uid: ds.uid, page: ds.page, moved: false, plain, mark, told: false };
         app.ui.layers_focus = false;
         app.ui.pages_focus = None;
         app.ui.key_box = None;
@@ -133,47 +220,85 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId]) {
 
 #[derive(Clone)]
 struct Handle {
-    value: f64,
+    /// The two layers the handle sits between, and the gap between them its label shows.
+    gap: Gap,
     center: Pos2,
     hit: Rect,
+    /// The handle's size (1 = full), from how far the layers beside it reach along it on screen.
+    scale: f32,
+}
+
+#[derive(Clone)]
+struct GapCache {
+    document: u64,
+    page: NodeId,
+    doc: Arc<Document>,
+    ids: Vec<NodeId>,
+    /// Horizontal, then vertical gaps, in page space.
+    gaps: [Arc<Vec<Gap>>; 2],
+}
+
+/// The page-space gaps of the selection along one axis, worked out once per document snapshot and
+/// selection and shared by hover and drawing; a drag's preview is a new snapshot, so they follow it.
+fn gap_layout(app: &FigApp, ctx: &egui::Context, vertical: bool) -> Arc<Vec<Gap>> {
+    let Ok(ds) = app.session.ds() else { return Arc::default() };
+    let key = Id::unique("selection_spacing_gaps");
+    let axis = usize::from(vertical);
+    if let Some(cache) = ctx.data(|d| d.get_temp::<GapCache>(key))
+        && cache.document == ds.uid
+        && cache.page == ds.page
+        && cache.ids == ds.selection
+        && Arc::ptr_eq(&cache.doc, &ds.doc)
+    {
+        return cache.gaps.get(axis).cloned().unwrap_or_default();
+    }
+    let gaps = [false, true].map(|v| Arc::new(gaps(&ds.doc, &ds.selection, v)));
+    let out = gaps.get(axis).cloned().unwrap_or_default();
+    ctx.data_mut(|d| d.insert_temp(key, GapCache { document: ds.uid, page: ds.page, doc: ds.doc.clone(), ids: ds.selection.clone(), gaps }));
+    out
 }
 
 fn bounds(doc: &Document, ids: &[NodeId]) -> Option<figcraft_geom::Rect> {
     ids.iter().filter_map(|id| doc.world_bounds(*id)).reduce(|a, b| a.union(b))
 }
 
-fn handles(app: &FigApp, axis: &Axis) -> Vec<Handle> {
-    let Ok(doc) = app.session.doc() else { return vec![] };
-    let cross = |b: figcraft_geom::Rect| if axis.vertical { (b.x0, b.x1) } else { (b.y0, b.y1) };
-    let mut out = Vec::new();
-    for pair in axis.tracks.windows(2) {
-        let Some((a, b)) = pair.first().zip(pair.get(1)) else { continue };
-        let (Some(ab), Some(bb)) = (bounds(doc, &a.ids), bounds(doc, &b.ids)) else { continue };
-        let gap = axis.start(bb) - axis.end(ab);
-        let middle = (axis.start(bb) + axis.end(ab)) * 0.5;
-        // Intersect neighbouring tracks' cross-axis spans in a sweep: one handle per row/cell,
-        // without comparing every object in a large column to every object in the next one.
-        let mut aa: Vec<_> = a.ids.iter().filter_map(|id| doc.world_bounds(*id)).map(cross).collect();
-        let mut bs: Vec<_> = b.ids.iter().filter_map(|id| doc.world_bounds(*id)).map(cross).collect();
-        aa.sort_by(|a, b| a.0.total_cmp(&b.0));
-        bs.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let (mut i, mut j) = (0, 0);
-        while let (Some(a), Some(b)) = (aa.get(i), bs.get(j)) {
-            let (lo, hi) = (a.0.max(b.0), a.1.min(b.1));
-            if hi > lo {
-                let c = (lo + hi) * 0.5;
-                let center = if axis.vertical { app.to_screen(c, middle) } else { app.to_screen(middle, c) };
-                let size = if axis.vertical { vec2(24.0, 10.0) } else { vec2(10.0, 24.0) };
-                out.push(Handle { value: gap, center, hit: Rect::from_center_size(center, size) });
-            }
-            if a.1 <= b.1 {
-                i += 1;
-            } else {
-                j += 1;
-            }
-        }
-    }
-    out
+/// The spacing handles along one axis, in screen space: one in each gap between a layer and the
+/// next in its row (or column), so a wide layer in another row never puts one over a layer. A
+/// handle shrinks with the stretch the two layers share across it on screen, and is left out
+/// where that stretch is too short (zoomed out, or small layers): it would cover them and take
+/// presses meant for them. A gap that can't be dragged is left out too: one whose change would
+/// also change a gap in another row (see [`Gap::alone`]), unless the layers are evenly spaced and
+/// a drag keeps them so.
+fn handles(app: &FigApp, ctx: &egui::Context, vertical: bool) -> Vec<Handle> {
+    let even = even(app, ctx, vertical).is_some();
+    gap_layout(app, ctx, vertical).iter().filter(|g| g.alone || even).filter_map(|g| handle(app, vertical, *g)).collect()
+}
+
+/// The handle of `gap` on screen, `None` where the stretch it spans across the axis is too short.
+fn handle(app: &FigApp, vertical: bool, gap: Gap) -> Option<Handle> {
+    let zoom = app.session.ds().map_or(1.0, |d| d.view.zoom);
+    let (lo, hi) = gap.cross;
+    let scale = crate::handles::grip_scale(((hi - lo) * zoom) as f32)?;
+    let middle = (gap.end + gap.start) * 0.5;
+    let c = (lo + hi) * 0.5;
+    let center = if vertical { app.to_screen(c, middle) } else { app.to_screen(middle, c) };
+    let size = if vertical { vec2(24.0, 10.0) } else { vec2(10.0, 24.0) };
+    Some(Handle { gap, center, hit: Rect::from_center_size(center, size * scale), scale })
+}
+
+/// The spacing along one axis when the layers are evenly spaced: the tracks share one gap and every
+/// visible gap between neighbours is that gap, from one track to the next, so a drag can keep them
+/// all equal. A gap inside one track (two small layers beside a wide one aligned with both) or
+/// across several is not one of the gaps a uniform drag sets.
+fn even(app: &FigApp, ctx: &egui::Context, vertical: bool) -> Option<f64> {
+    let ids = app.session.selection();
+    let layout = layout(app, ctx, &ids);
+    let axis = if vertical { layout.vertical.as_ref() } else { layout.horizontal.as_ref() }?;
+    let value = axis.value?;
+    let track: std::collections::HashMap<NodeId, usize> =
+        axis.tracks.iter().enumerate().flat_map(|(i, t)| t.ids.iter().map(move |id| (*id, i))).collect();
+    let adjacent = |g: &Gap| track.get(&g.before).zip(track.get(&g.after)).is_some_and(|(a, b)| *b == a + 1);
+    gap_layout(app, ctx, vertical).iter().all(|g| adjacent(g) && (g.value() - value).abs() <= 0.01).then_some(value)
 }
 
 fn available(app: &FigApp) -> bool {
@@ -195,6 +320,8 @@ pub fn cancel(app: &mut FigApp, ctx: &egui::Context) -> bool {
 
 /// Retire handles when another document, page, tool or editing context takes over.
 pub fn sync(app: &mut FigApp, ctx: &egui::Context) {
+    // Every frame: marks lapse as soon as their document, page or selection is left.
+    marked(app, ctx);
     if let Some(drag) = ctx.data(|d| d.get_temp::<Drag>(drag_id())) {
         let same = app.session.ds().is_ok_and(|d| d.uid == drag.uid && d.page == drag.page && d.selection == drag.ids && d.interaction.is_some());
         if !same || !available(app) {
@@ -215,9 +342,9 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Option<Pos2>, hovered: 
         let down = ctx.input(|i| i.pointer.primary_down());
         if let Some(p) = pos {
             match &mut drag.action {
-                Action::Spacing { axis, value: original, last_value } => {
+                Action::Spacing { vertical, value: original, last_value, between, .. } => {
                     let zoom = app.session.ds().map_or(1.0, |d| d.view.zoom).max(1e-6);
-                    let distance = if axis.vertical { p.y - drag.start.y } else { p.x - drag.start.x };
+                    let distance = if *vertical { p.y - drag.start.y } else { p.x - drag.start.x };
                     drag.moved |= distance.abs() >= 3.0;
                     if drag.moved {
                         let value = ctx
@@ -232,34 +359,48 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Option<Pos2>, hovered: 
                                 ((*original + f64::from(distance) / zoom) / quantum).round() * quantum
                             })
                             .clamp(-1e6, 1e6);
-                        let key = if axis.vertical { "vertical" } else { "horizontal" };
+                        let key = if *vertical { "vertical" } else { "horizontal" };
                         if *last_value != Some(value) {
-                            match app.session.execute("arrange.spacing", &json!({"ids":drag.ids,key:value,"fromGesture":true})) {
+                            let mut args = json!({"ids":drag.ids,key:value,"fromGesture":true});
+                            if let Some((before, after)) = between {
+                                args["between"] = json!([before, after]);
+                            }
+                            match app.session.execute("arrange.spacing", &args) {
                                 Ok(_) => *last_value = Some(value),
-                                Err(e) => app.toast(e.to_string()),
+                                Err(e) if !drag.told => {
+                                    drag.told = true;
+                                    app.toast(e.to_string());
+                                }
+                                Err(_) => {}
                             }
                         }
                     }
                 }
-                Action::Reorder { layout, source, target, swap } if app.canvas.rect.contains(p) => {
+                Action::Reorder { layout, source, marked, target, swap } if app.canvas.rect.contains(p) => {
                     drag.moved |= p.distance(drag.start) >= 3.0;
                     // Hit original slots, never the moving preview: otherwise a stationary
                     // pointer could alternate between two permutations on successive frames.
+                    // The slot under the pointer wins, else the nearest centre, as cells of an
+                    // irregular grid can be far larger than their neighbours.
+                    let under = |b: &figcraft_geom::Rect| Rect::from_two_pos(app.to_screen(b.x0, b.y0), app.to_screen(b.x1, b.y1)).contains(p);
                     let nearest = layout
                         .slots
                         .iter()
-                        .min_by(|a, b| {
-                            let center = |b: figcraft_geom::Rect| app.to_screen((b.x0 + b.x1) * 0.5, (b.y0 + b.y1) * 0.5);
-                            center(a.1).distance_sq(p).total_cmp(&center(b.1).distance_sq(p))
+                        .find(|(_, b)| under(b))
+                        .or_else(|| {
+                            layout.slots.iter().min_by(|a, b| {
+                                let center = |b: figcraft_geom::Rect| app.to_screen((b.x0 + b.x1) * 0.5, (b.y0 + b.y1) * 0.5);
+                                center(a.1).distance_sq(p).total_cmp(&center(b.1).distance_sq(p))
+                            })
                         })
                         .map(|(id, _)| *id)
                         .unwrap_or(*source);
                     let swapping = ctx.input(|i| i.modifiers.command);
                     if drag.moved && (nearest != *target || swapping != *swap) {
-                        match app
-                            .session
-                            .execute("arrange.reorder", &json!({"ids":drag.ids,"source":source,"target":nearest,"swap":swapping,"fromGesture":true}))
-                        {
+                        // Swapping exchanges the dragged layer alone; insertion takes the block.
+                        let with: &[NodeId] = if swapping { &[] } else { marked };
+                        let args = json!({"ids":drag.ids,"source":source,"marked":with,"target":nearest,"swap":swapping,"fromGesture":true});
+                        match app.session.execute("arrange.reorder", &args) {
                             Ok(_) => {
                                 *target = nearest;
                                 *swap = swapping;
@@ -274,7 +415,7 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Option<Pos2>, hovered: 
             }
         }
         ctx.set_cursor_icon(match &drag.action {
-            Action::Spacing { axis, .. } if axis.vertical => CursorIcon::ResizeVertical,
+            Action::Spacing { vertical: true, .. } => CursorIcon::ResizeVertical,
             Action::Spacing { .. } => CursorIcon::ResizeHorizontal,
             Action::Reorder { .. } => CursorIcon::Grabbing,
         });
@@ -283,15 +424,19 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Option<Pos2>, hovered: 
             // the selection narrows to it, as a click on the canvas would. The press's modifiers
             // decide (letting Shift go before the release doesn't make it a plain click), and a
             // release away from where it pressed (outside the canvas, say) ends a drag, not a click.
+            // A Shift-click marks or unmarks the layer instead, keeping the selection.
             let released = pos.is_some_and(|p| app.canvas.rect.contains(p) && p.distance(drag.start) < 3.0);
-            let clicked = match &drag.action {
-                Action::Reorder { source, .. } if drag.plain && !drag.moved && released => Some(*source),
-                _ => None,
+            let (clicked, toggled) = match &drag.action {
+                Action::Reorder { source, .. } if !drag.moved && released => (drag.plain.then_some(*source), drag.mark.then_some(*source)),
+                _ => (None, None),
             };
             let _ = app.session.commit_interaction();
             ctx.data_mut(|d| d.remove::<Drag>(drag_id()));
             if let Some(id) = clicked {
                 app.session.set_selection(vec![id]);
+            }
+            if let Some(id) = toggled {
+                toggle_mark(app, ctx, id);
             }
         } else {
             ctx.data_mut(|d| d.insert_temp(drag_id(), drag));
@@ -309,7 +454,10 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Option<Pos2>, hovered: 
                 ctx.set_cursor_icon(CursorIcon::Grab);
                 if ctx.input(|i| i.pointer.primary_pressed()) {
                     let source = *id;
-                    start_drag(app, ctx, ids, p, Action::Reorder { layout: reorder, source, target: source, swap: false });
+                    // A marked ring drags every marked layer; an unmarked one drags its layer alone.
+                    let marked = marked(app, ctx);
+                    let marked = if marked.contains(&source) { marked } else { vec![] };
+                    start_drag(app, ctx, ids, p, Action::Reorder { layout: reorder, source, marked, target: source, swap: false });
                 }
                 return true;
             }
@@ -318,20 +466,42 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Option<Pos2>, hovered: 
     if ctx.input(|i| i.modifiers.command) {
         return false;
     }
-    let layout = layout(app, ctx, &ids);
-    for axis in [layout.horizontal.as_ref(), layout.vertical.as_ref()].into_iter().flatten() {
-        for h in handles(app, axis) {
-            if !h.hit.contains(p) {
-                continue;
-            }
-            ctx.set_cursor_icon(if axis.vertical { CursorIcon::ResizeVertical } else { CursorIcon::ResizeHorizontal });
-            if ctx.input(|i| i.pointer.primary_pressed()) {
-                start_drag(app, ctx, ids, p, Action::Spacing { axis: axis.clone(), value: h.value, last_value: axis.value });
-            }
-            return true;
+    spacing_hover(app, ctx, ids, p)
+}
+
+/// A spacing handle under the pointer at `p` sets the cursor, and a press on it starts a drag.
+fn spacing_hover(app: &mut FigApp, ctx: &egui::Context, ids: Vec<NodeId>, p: Pos2) -> bool {
+    for vertical in [false, true] {
+        let Some(h) = handles(app, ctx, vertical).into_iter().find(|h| h.hit.contains(p)) else { continue };
+        ctx.set_cursor_icon(if vertical { CursorIcon::ResizeVertical } else { CursorIcon::ResizeHorizontal });
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            // Evenly spaced layers stay evenly spaced; otherwise (mixed gaps, or a cell narrower
+            // than its column) only this gap changes.
+            let gap = h.gap;
+            let action = match even(app, ctx, vertical) {
+                Some(even) => Action::Spacing { vertical, value: even, last_value: Some(even), between: None, gap },
+                None => Action::Spacing { vertical, value: gap.value(), last_value: Some(gap.value()), between: Some((gap.before, gap.after)), gap },
+            };
+            start_drag(app, ctx, ids, p, action);
         }
+        return true;
     }
     false
+}
+
+/// The pressed handle during a spacing drag, where its two layers are now: it stays with them and
+/// shows their gap even when the gesture moves layers past one another.
+fn active_handle(app: &FigApp, vertical: bool, gap: Gap) -> Option<Handle> {
+    let doc = app.session.doc().ok()?;
+    let (a, b) = (doc.world_bounds(gap.before)?, doc.world_bounds(gap.after)?);
+    let live = if vertical { Gap { end: a.y1, start: b.y0, ..gap } } else { Gap { end: a.x1, start: b.x0, ..gap } };
+    // Shown even where it would be left out at rest: it is the one being dragged.
+    handle(app, vertical, live).or_else(|| {
+        let middle = (live.end + live.start) * 0.5;
+        let c = (live.cross.0 + live.cross.1) * 0.5;
+        let center = if vertical { app.to_screen(c, middle) } else { app.to_screen(middle, c) };
+        Some(Handle { gap: live, center, hit: Rect::from_center_size(center, vec2(10.0, 10.0)), scale: 0.5 })
+    })
 }
 
 pub fn draw(app: &FigApp, painter: &egui::Painter) {
@@ -353,11 +523,13 @@ pub fn draw(app: &FigApp, painter: &egui::Painter) {
         None => reorder_layout(app, ctx, &ds.selection),
     };
     if let Some(layout) = reorder {
+        let marked = marked(app, ctx);
         for (id, _) in &layout.slots {
             let Some((center, r)) = ds.doc.world_bounds(*id).and_then(|b| ring(app, b)) else { continue };
             let hot = hover.is_some_and(|p| center.distance(p) <= r);
             let active = matches!(drag.as_ref().map(|d| &d.action), Some(Action::Reorder { source, .. }) if source == id);
-            if active {
+            // Filled, not only coloured: a marked or dragged ring reads by its shape too.
+            if active || marked.contains(id) {
                 painter.circle_filled(center, 4.5, PINK);
             } else {
                 painter.circle_stroke(center, 4.5, Stroke::new(if hot { 2.5 } else { 1.5 }, PINK));
@@ -367,25 +539,28 @@ pub fn draw(app: &FigApp, painter: &egui::Painter) {
     if let Some(Drag { action: Action::Reorder { layout, target, .. }, moved: true, .. }) = &drag {
         if let Some((_, b)) = layout.slots.iter().find(|(id, _)| id == target) {
             let rect = Rect::from_two_pos(app.to_screen(b.x0, b.y0), app.to_screen(b.x1, b.y1)).expand(3.0);
-            painter.rect_stroke(rect, 0, Stroke::new(2.0, crate::theme::ACCENT), egui::StrokeKind::Outside);
+            painter.rect_stroke(
+                rect,
+                0,
+                Stroke::new(2.0, crate::theme::accent_over(&crate::theme::Tokens::get(ctx), crate::theme::canvas_page(ctx))),
+                egui::StrokeKind::Outside,
+            );
         }
         return;
     }
-    let axes = if let Some(Drag { action: Action::Spacing { axis, .. }, .. }) = &drag {
-        vec![axis.clone()]
+    // While dragging, the pressed handle alone, with the layers it was pressed between.
+    let shown: Vec<(bool, Handle)> = if let Some(Drag { action: Action::Spacing { vertical, gap, .. }, .. }) = &drag {
+        active_handle(app, *vertical, *gap).map(|h| (*vertical, h)).into_iter().collect()
     } else {
-        let layout = layout(app, ctx, &ds.selection);
-        [layout.horizontal.clone(), layout.vertical.clone()].into_iter().flatten().collect()
+        [false, true].into_iter().flat_map(|v| handles(app, ctx, v).into_iter().map(move |h| (v, h))).collect()
     };
-    for axis in axes {
-        for h in handles(app, &axis) {
-            let hot = hover.is_some_and(|p| h.hit.contains(p)) || drag.is_some();
-            let by = if axis.vertical { vec2(10.0, 0.0) } else { vec2(0.0, 10.0) };
-            painter.line_segment([h.center - by, h.center + by], Stroke::new(if hot { 3.0 } else { 2.0 }, PINK));
-            if hot {
-                let at = h.center + if axis.vertical { vec2(18.0, 0.0) } else { vec2(0.0, -22.0) };
-                pink_label(painter, widgets::fmt_num(h.value), at);
-            }
+    for (vertical, h) in shown {
+        let hot = hover.is_some_and(|p| h.hit.contains(p)) || drag.is_some();
+        let by = (if vertical { vec2(10.0, 0.0) } else { vec2(0.0, 10.0) }) * h.scale;
+        painter.line_segment([h.center - by, h.center + by], Stroke::new(if hot { 3.0 } else { 2.0 }, PINK));
+        if hot {
+            let at = h.center + if vertical { vec2(18.0, 0.0) } else { vec2(0.0, -22.0) };
+            pink_label(painter, widgets::fmt_num(h.gap.value()), at);
         }
     }
 }
@@ -429,6 +604,33 @@ mod cache_tests {
             assert!(!Arc::ptr_eq(cached.as_ref().unwrap(), &next));
             assert_eq!(next.horizontal.as_ref().unwrap().value, None);
             assert!(Arc::ptr_eq(&next, &layout(&app, &ctx, &ids)));
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn duplicate_copies_the_marked_layer_in_line() {
+        let (mut app, ctx, ids) = setup();
+        let mut output = ctx.run_ui(Default::default(), |_| {
+            assert!(!duplicate_marked(&mut app, &ctx), "nothing marked: a plain Duplicate");
+            toggle_mark(&app, &ctx, ids[1]);
+            assert!(duplicate_marked(&mut app, &ctx));
+            let copy = app.session.selection()[0];
+            let x = |id| app.session.doc().unwrap().world_bounds(id).unwrap().x0;
+            assert_eq!([x(ids[1]), x(copy), x(ids[2])], [80.0, 160.0, 240.0]);
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn marks_without_a_place_in_line_leave_duplicate_as_it_was() {
+        let (mut app, ctx, ids) = setup();
+        let mut output = ctx.run_ui(Default::default(), |_| {
+            toggle_mark(&app, &ctx, ids[1]);
+            // The gaps are uneven now; the mark still stands with the same selection.
+            app.set_props(&[ids[2]], json!({"x":200}));
+            assert!(!duplicate_marked(&mut app, &ctx), "a plain Duplicate goes ahead");
+            assert_eq!(app.session.selection(), ids);
         });
         output.textures_delta.clear();
     }

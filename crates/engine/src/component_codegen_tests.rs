@@ -44,6 +44,39 @@ fn button_set(s: &mut Session) -> (NodeId, NodeId, NodeId) {
 }
 
 #[test]
+fn a_shader_on_another_variant_alone_is_said_to_be_left_out() {
+    // The Hover variant differs only by a shader on its background: no declaration shows it, so
+    // the stylesheet says it is left out, under that variant's selector.
+    let mut s = Session::new();
+    let (set, _, hover) = button_set(&mut s);
+    let bg = s.doc().unwrap().node(hover).unwrap().children[0];
+    ex(&mut s, "node.set", json!({"id": bg, "props": {"fill": "#ff0000"}}));
+    ex(&mut s, "effect.add", json!({"ids": [bg], "type": "shader"}));
+    for lang in ["react", "vue", "leptos"] {
+        let code = code(&mut s, set, lang);
+        let note = code.find("Shader effect left out").unwrap_or_else(|| panic!("{lang}:\n{code}"));
+        let sel = code[..note].rfind("/* .").unwrap_or_else(|| panic!("{lang}:\n{code}"));
+        assert!(code[sel..note].contains("Hover"), "{lang}: under the Hover selector:\n{code}");
+    }
+}
+
+#[test]
+fn a_shader_on_a_layer_only_another_variant_has_is_said_to_be_left_out() {
+    // Hover gains a "Glow" layer of its own, shaded: no default class matches it, and the note
+    // still names the variant and the layer.
+    let mut s = Session::new();
+    let (set, _, hover) = button_set(&mut s);
+    let glow = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20, "parent": hover, "props": {"name": "Glow"}})));
+    ex(&mut s, "effect.add", json!({"ids": [glow], "type": "shader"}));
+    for lang in ["react", "vue", "leptos"] {
+        let code = code(&mut s, set, lang);
+        let note = code.find("Shader effect left out").unwrap_or_else(|| panic!("{lang}:\n{code}"));
+        let sel = code[..note].rfind("/* .").unwrap_or_else(|| panic!("{lang}:\n{code}"));
+        assert!(code[sel..note].contains("Hover") && code[sel..note].contains("Glow"), "{lang}:\n{code}");
+    }
+}
+
+#[test]
 fn strict_mode_reserved_words_are_not_parameter_names() {
     let mut s = Session::new();
     let (c, title, _) = card(&mut s);
@@ -173,6 +206,27 @@ fn instances_are_calls_passing_the_values_they_set() {
     assert_eq!(component_code(&mut s, i, "vue")["usage"], "<Card :showDot=\"false\" title=\"Fish &amp; Chips\" />\n");
     ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"Title": "Fish &amp; Chips"}}));
     assert_eq!(component_code(&mut s, i, "vue")["usage"], "<Card :showDot=\"false\" title=\"Fish &amp;amp; Chips\" />\n");
+}
+
+#[test]
+fn a_shader_override_on_a_nested_instance_is_said_to_be_left_out() {
+    // The call carries no effects: a shader set on the instance, or on a layer in it, is noted.
+    for on_layer in [false, true] {
+        let mut s = Session::new();
+        let (c, _, _) = card(&mut s);
+        let screen = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 500, "width": 400, "height": 300, "name": "Home screen"})));
+        let i = idv(&ex(&mut s, "instance.create", json!({"component": c, "x": 20, "y": 30, "parent": screen})));
+        for lang in ["react", "vue", "leptos"] {
+            assert!(!code(&mut s, screen, lang).contains("left out"), "{lang}");
+        }
+        let target = if on_layer { s.doc().unwrap().node(i).unwrap().children[0] } else { i };
+        ex(&mut s, "effect.add", json!({"ids": [target], "type": "shader"}));
+        let name = s.doc().unwrap().node(target).unwrap().name.clone();
+        for lang in ["react", "vue", "leptos"] {
+            let code = code(&mut s, screen, lang);
+            assert!(code.contains(&format!("/* {name}: */\n/* Shader effect left out")), "{lang} (on a layer: {on_layer}):\n{code}");
+        }
+    }
 }
 
 #[test]
@@ -457,4 +511,39 @@ fn case_colliding_variant_properties_get_distinct_data_attributes() {
         assert!(def.contains(&sel), "{lang}: {sel} in:\n{def}");
         assert!(def.contains("#FF0000"), "{lang}:\n{def}");
     }
+}
+
+/// The lines of a SwiftUI stack in `code` up to its end, without modifiers, colours and sizes.
+fn stack_lines(code: &str) -> Vec<&str> {
+    let mut lines = code.lines().skip_while(|l| !l.contains("HStack("));
+    let end = lines.next().map(|l| format!("{}}}", &l[..l.len() - l.trim_start().len()])).unwrap_or_default();
+    lines.take_while(|l| *l != end).map(str::trim).filter(|l| !l.starts_with('.')).map(|l| l.split('(').next().unwrap_or(l)).collect()
+}
+
+#[test]
+fn a_hidden_layer_takes_its_auto_gap_away_in_swiftui() {
+    let mut s = Session::new();
+    let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 300, "height": 40, "name": "Bar"})));
+    let kids: Vec<NodeId> = (0..3)
+        .map(|_| idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 40, "height": 30, "parent": f, "props": {"cornerRadius": 4}}))))
+        .collect();
+    ex(&mut s, "layout.add", json!({"ids": [f]}));
+    let c = idv(&ex(&mut s, "component.create", json!({"ids": [f]})));
+    let code_with = |s: &mut Session, main: &str| {
+        ex(s, "node.set", json!({"id": c, "props": {"layout": "horizontal", "mainAlign": main}}));
+        code(s, c, "swiftui")
+    };
+    let (a, sp) = ("RoundedRectangle", "Spacer");
+    // The first child: the gap after it has to go with it, or the second one would leave the start.
+    ex(&mut s, "component.addProperty", json!({"id": kids[0], "name": "Show a", "type": "boolean", "default": true}));
+    let swift = code_with(&mut s, "spaceBetween");
+    assert_eq!(stack_lines(&swift), ["if showA {", a, sp, "}", a, sp, a], "{swift}");
+    let swift = code_with(&mut s, "spaceEvenly");
+    assert_eq!(stack_lines(&swift), [sp, "if showA {", a, sp, "}", a, sp, a, sp], "{swift}");
+    // Every child can be hidden: a gap shows between two that do.
+    ex(&mut s, "component.addProperty", json!({"id": kids[1], "name": "Show b", "type": "boolean", "default": true}));
+    ex(&mut s, "component.addProperty", json!({"id": kids[2], "name": "Show c", "type": "boolean", "default": true}));
+    let swift = code_with(&mut s, "spaceBetween");
+    let want = ["if showA {", a, "}", "if showB {", "if showA { Spacer", a, "}", "if showC {", "if showA || showB { Spacer", a, "}"];
+    assert_eq!(stack_lines(&swift), want, "{swift}");
 }

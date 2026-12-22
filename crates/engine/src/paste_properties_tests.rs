@@ -21,6 +21,24 @@ fn copy_onto(s: &mut Session, from: NodeId, to: NodeId) {
 }
 
 #[test]
+fn layer_copy_supplies_both_paste_commands() {
+    let mut s = Session::new();
+    let (target, first, second) = (frame(&mut s, 0.0), frame(&mut s, 200.0), frame(&mut s, 400.0));
+    s.execute("node.set", &json!({"id": second, "props": {"opacity": 0.25}})).unwrap();
+    let page = s.page().unwrap();
+    s.set_selection(vec![second, first]);
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("node.set", &json!({"id": second, "props": {"opacity": 1.0}})).unwrap();
+
+    s.execute("edit.pasteProperties", &json!({"id": target})).unwrap();
+    assert_eq!(s.doc().unwrap().get(target).unwrap().opacity, 0.25);
+    s.execute("edit.paste", &json!({"parent": page})).unwrap();
+    let pasted = s.selection();
+    assert_eq!(pasted.len(), 2);
+    assert!(pasted.iter().any(|id| s.doc().unwrap().get(*id).unwrap().opacity == 0.25));
+}
+
+#[test]
 fn a_frame_pastes_its_styles_variables_and_layout_grids() {
     let mut s = Session::new();
     let (a, b, c) = (frame(&mut s, 0.0), frame(&mut s, 200.0), frame(&mut s, 400.0));
