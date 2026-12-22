@@ -9,7 +9,7 @@ use figcraft_collab::message::{Access, Detached, LibraryReply, LibraryReq, WeekA
 use figcraft_collab_net::hub::Backend;
 use figcraft_collab_net::{NetLimits, manage};
 use figcraft_doc::{NodeId, NodeKind};
-use figcraft_engine::Session;
+use figcraft_engine::{PointerEvent, PointerKind, Session, ToolId};
 use serde_json::{Value, json};
 
 use crate::hardening_tests::archive;
@@ -88,14 +88,14 @@ fn placing_pasting_and_duplicating_count_as_insertions_this_week() {
 /// count nothing.
 #[test]
 fn swapping_and_filling_a_slot_count_as_insertions() {
-    check_slot_insertions(|b, holder, button, _| {
+    check_slot_insertions(|b, holder, button, _, _| {
         ex(b, "instance.slotInsert", json!({"id": holder, "slot": "Content", "component": button}));
     });
 }
 
 #[test]
 fn swapping_and_placing_into_an_empty_slot_count_as_insertions() {
-    check_slot_insertions(|b, holder, _, lid| {
+    check_slot_insertions(|b, holder, _, lid, _| {
         let doc = b.doc().unwrap();
         let slot = doc.node(holder).unwrap().children[0];
         let at = doc.world_bounds(slot).unwrap().center();
@@ -106,7 +106,7 @@ fn swapping_and_placing_into_an_empty_slot_count_as_insertions() {
 
 #[test]
 fn swapping_and_pasting_into_an_empty_slot_count_as_insertions() {
-    check_slot_insertions(|b, holder, button, _| {
+    check_slot_insertions(|b, holder, button, _, _| {
         let doc = b.doc().unwrap();
         let slot = doc.node(holder).unwrap().children[0];
         let copied = doc.nodes().find(|n| matches!(n.kind, NodeKind::Instance { component, .. } if component == button)).unwrap().id;
@@ -120,13 +120,47 @@ fn swapping_and_pasting_into_an_empty_slot_count_as_insertions() {
 
 #[test]
 fn swapping_and_creating_in_an_empty_slot_count_as_insertions() {
-    check_slot_insertions(|b, holder, button, _| {
+    check_slot_insertions(|b, holder, button, _, _| {
         let slot = b.doc().unwrap().node(holder).unwrap().children[0];
         ex(b, "instance.create", json!({"component": button, "parent": slot, "x": 0, "y": 0}));
     });
 }
 
-fn check_slot_insertions(fill_slot: impl FnOnce(&mut Session, NodeId, NodeId, &str)) {
+#[test]
+fn swapping_and_dragging_into_an_empty_slot_count_as_insertions() {
+    for duplicate in [false, true] {
+        check_slot_insertions(|b, holder, _, _, button| {
+            let slot = b.doc().unwrap().node(holder).unwrap().children[0];
+            let drag = |b: &mut Session, id, x, y, alt| {
+                let from = b.doc().unwrap().world_bounds(id).unwrap().center();
+                b.set_selection(vec![id]);
+                for (kind, x, y) in [
+                    (PointerKind::Down, from.x, from.y),
+                    (PointerKind::Move, (from.x + x) / 2.0, (from.y + y) / 2.0),
+                    (PointerKind::Move, x, y),
+                    (PointerKind::Up, x, y),
+                ] {
+                    let mut ev = PointerEvent::at(kind, x, y, 1.0);
+                    ev.alt = alt;
+                    b.pointer(&ev).unwrap();
+                }
+            };
+            b.set_tool(ToolId::Move);
+            let at = b.doc().unwrap().world_bounds(slot).unwrap().center();
+            drag(b, button, at.x, at.y, duplicate);
+            let children = &b.doc().unwrap().node(slot).unwrap().children;
+            assert_eq!(children.len(), 1);
+            let dropped = children[0];
+            assert_eq!(dropped != button, duplicate);
+            let sibling = id(&ex(b, "shape.rectangle", json!({"parent": slot, "width": 20, "height": 20})));
+            let r = b.doc().unwrap().world_bounds(sibling).unwrap();
+            drag(b, dropped, r.x1 - 1.0, r.center().y, false);
+            assert_eq!(b.doc().unwrap().node(slot).unwrap().children, [sibling, dropped]);
+        });
+    }
+}
+
+fn check_slot_insertions(fill_slot: impl FnOnce(&mut Session, NodeId, NodeId, &str, NodeId)) {
     let dir = TempDir::new("library-swap-actions");
     let cfg = config(dir.path());
     let mut server = crate::start(&cfg).unwrap();
@@ -136,6 +170,7 @@ fn check_slot_insertions(fill_slot: impl FnOnce(&mut Session, NodeId, NodeId, &s
     ex(&mut a, "component.create", json!({"ids": [f]}));
     let h = id(&ex(&mut a, "frame.create", json!({"x": 0, "y": 100, "width": 200, "height": 100, "name": "Holder"})));
     let content = id(&ex(&mut a, "frame.create", json!({"x": 10, "y": 10, "width": 100, "height": 50, "parent": h, "name": "Content"})));
+    ex(&mut a, "node.set", json!({"id": content, "props": {"layout": "horizontal", "sizingH": "fixed", "sizingV": "fixed"}}));
     ex(&mut a, "component.create", json!({"ids": [h]}));
     ex(&mut a, "component.makeSlot", json!({"id": content}));
     let p = publish(&mut a, dir.path(), addr);
@@ -165,7 +200,7 @@ fn check_slot_insertions(fill_slot: impl FnOnce(&mut Session, NodeId, NodeId, &s
     for _ in 0..2 {
         ex(&mut b, "instance.swap", json!({"ids": [local], "component": button_main}));
     }
-    fill_slot(&mut b, holder, button_main, &lid);
+    fill_slot(&mut b, holder, button_main, &lid, button);
     let report = figcraft_engine::library_server::inserted(b.doc().unwrap(), &lid).unwrap();
     for _ in 0..2 {
         let reply = manage::library(&p.view, LibraryReq::ReportInserted(report.clone()), &NetLimits::default(), Duration::from_secs(5)).unwrap();
