@@ -86,10 +86,24 @@ impl Session {
                 selection: ds.selection.clone(),
                 moved_by: None,
                 settles: false,
-                awaiting_double_click: None,
+                control_click: None,
             });
         }
         Ok(())
+    }
+
+    /// Start or continue a control's tentative click without taking over another gesture.
+    pub fn begin_control_click(&mut self, label: &str, id: u64) -> Result<bool> {
+        self.settle_click()?;
+        if let Some(edit) = &self.ds()?.interaction {
+            return Ok(edit.control_click.as_ref().is_some_and(|click| click.id == id));
+        }
+        self.begin_interaction(label)?;
+        let previous_command = self.last_command.clone();
+        if let Some(edit) = &mut self.ds_mut()?.interaction {
+            edit.control_click = Some(crate::doc_state::ControlClick { id, released: false, previous_command });
+        }
+        Ok(true)
     }
 
     /// [`begin_interaction`](Self::begin_interaction) for a gesture that steps aside for another
@@ -205,6 +219,9 @@ impl Session {
             ds.doc = it.doc;
             ds.selection = it.selection;
             ds.revision += 1;
+            if let Some(click) = it.control_click {
+                self.last_command = click.previous_command;
+            }
         }
         Ok(())
     }

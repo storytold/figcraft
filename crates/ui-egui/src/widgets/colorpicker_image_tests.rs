@@ -257,12 +257,54 @@ fn double_click_on_neutral_exposure_preserves_the_fill_style_and_history() {
     open_picker(&mut u, id, 1);
     let track = text_center(&flat(&u.frame_output(vec![]).shapes), "Exposure") + egui::vec2(90.0, 0.0);
     let depth = u.app.session.undo_depth();
+    let repeat = u.app.session.last_command.clone();
     press(&mut u, track);
     assert_ne!(top_image(&u, id, 1).filters.exposure, 0.0);
     press(&mut u, track);
     assert_eq!(top_image(&u, id, 1).filters.exposure, 0.0);
     assert_eq!(u.app.session.doc().unwrap().node(id).unwrap().styles.fill.as_deref(), Some(style["id"].as_str().unwrap()));
     assert_eq!(u.app.session.undo_depth(), depth);
+    assert_eq!(u.app.session.last_command, repeat);
+    u.app.session.execute("edit.repeat", &json!({})).unwrap();
+    assert_eq!(top_image(&u, id, 1).filters.exposure, 0.0);
+}
+
+#[test]
+fn resetting_a_text_ranges_image_adjustment_preserves_typing() {
+    use figcraft_engine::textedit;
+    let mut s = Session::new();
+    let paint = fit_image(&mut s);
+    let text = crate::present_tests::id(&s.execute("text.create", &json!({"text": "Hi", "x": 0, "y": 0})).unwrap());
+    s.execute("text.style", &json!({"id": text, "start": 0, "end": 2, "textFills": [paint]})).unwrap();
+    textedit::begin(&mut s, text, Some(2), false).unwrap();
+    textedit::insert(&mut s, "!").unwrap();
+    textedit::set_caret(&mut s, 1, true).unwrap();
+    let target = PickerTarget::TextRange { id: text, start: 1, end: 3 };
+    let mut u = Ui::new(s);
+    open(&mut u, &target);
+    let track = text_center(&flat(&u.frame_output(vec![]).shapes), "Tint") + egui::vec2(90.0, 0.0);
+    let tint = |u: &Ui| image_of(super::current_paint(&u.app, &target)).filters.tint;
+    let before = tint(&u);
+    press(&mut u, track);
+    press(&mut u, track);
+    assert_eq!(textedit::selected_text(&u.app.session).as_deref(), Some("i!"));
+    assert_eq!(tint(&u), 0.0);
+    assert_eq!(u.app.session.ds().unwrap().interaction.as_ref().unwrap().label, "Edit text");
+    u.app.session.undo().unwrap();
+    assert_eq!(tint(&u), before);
+    assert_eq!(u.app.session.doc().unwrap().node(text).unwrap().kind.text().unwrap().characters, "Hi!");
+
+    // Typing after a single click keeps the track edit as a separate undo step.
+    textedit::begin(&mut u.app.session, text, Some(3), false).unwrap();
+    textedit::set_caret(&mut u.app.session, 1, true).unwrap();
+    press(&mut u, track);
+    let clicked = tint(&u);
+    assert_ne!(clicked, before);
+    textedit::insert(&mut u.app.session, "ey").unwrap();
+    textedit::end(&mut u.app.session).unwrap();
+    u.app.session.undo().unwrap();
+    assert_eq!(tint(&u), clicked);
+    assert_eq!(u.app.session.doc().unwrap().node(text).unwrap().kind.text().unwrap().characters, "Hi!");
 }
 
 #[test]
