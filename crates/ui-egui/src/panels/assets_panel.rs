@@ -18,7 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use egui::{Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use figcraft_doc::{Document, NodeId, NodeKind, Style, StyleKind};
@@ -1847,15 +1847,27 @@ pub(crate) fn compare_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Doc
     if two && (ask || period.is_some()) {
         request_comparison(app, ui.ctx(), document, result_id, sources.map(|(id, path)| (id.clone(), path.clone())), period.unwrap_or(days), now);
     }
-    match shown {
-        Some(pair) => compare_answer(ui, w, result_id, &pair.answers, pair.end, picks.map(|i| labels[i].as_str())),
-        None => ui.add_space(8.0),
+    if let Some(pair) = shown {
+        // Keep the same region while this result stays on screen. Returning to a cached
+        // result after its region disappeared must not announce it a second time.
+        let frame = ui.ctx().cumulative_frame_nr();
+        let first = *pair.first_shown.get_or_init(|| frame);
+        let ready_id = result_id.with(("ready", first));
+        let ready = (first == frame || ui.ctx().read_response(ready_id).is_some())
+            .then(|| ui.interact(Rect::from_min_size(ui.cursor().min, egui::Vec2::ZERO), ready_id, Sense::hover()));
+        let outcome = compare_answer(ui, w, result_id, &pair.answers, pair.end, picks.map(|i| labels[i].as_str()));
+        if let Some(ready) = ready {
+            crate::a11y::announce(&ready, &outcome);
+        }
+    } else {
+        ui.add_space(8.0);
     }
 }
 
 struct Comparison {
     answers: [Value; 2],
     end: u64,
+    first_shown: OnceLock<u64>,
 }
 
 fn request_comparison(app: &mut FigApp, ctx: &egui::Context, document: u64, result_id: Id, sources: [(String, String); 2], days: u64, end: u64) {
@@ -1872,7 +1884,7 @@ fn request_comparison(app: &mut FigApp, ctx: &egui::Context, document: u64, resu
         app.session.active = index;
         let both: crate::Done = Box::new(move |app, ctx, b| {
             if source(app).is_some() {
-                ctx.data_mut(|d| d.insert_temp(result_id, Arc::new(Comparison { answers: [a, b], end })));
+                ctx.data_mut(|d| d.insert_temp(result_id, Arc::new(Comparison { answers: [a, b], end, first_shown: OnceLock::new() })));
             }
         });
         app.run_background(ctx, USAGE, json!({"library": second, "days": days}), both);
@@ -1883,17 +1895,19 @@ fn request_comparison(app: &mut FigApp, ctx: &egui::Context, document: u64, resu
 
 /// Compare libraries' answer: each library's insertions in the period, then a row a week, the
 /// latest first, with each library's count in its own column (the choice of all rows kept with `id`).
-pub(crate) fn compare_answer(ui: &mut Ui, w: f32, id: Id, pair: &[Value; 2], end: u64, names: [&str; 2]) {
-    let mut counted = true;
+/// Returns the outcome to announce when the replies arrive.
+pub(crate) fn compare_answer(ui: &mut Ui, w: f32, id: Id, pair: &[Value; 2], end: u64, names: [&str; 2]) -> String {
+    let mut unavailable = Vec::new();
     for (v, name) in pair.iter().zip(names) {
         if v["actionsKnown"].as_bool() != Some(true) {
-            hint(ui, &trf("{name}: this server doesn't count insertions", &[("name", &name)]));
-            counted = false;
+            let message = trf("{name}: this server doesn't count insertions", &[("name", &name)]);
+            hint(ui, &message);
+            unavailable.push(message);
         }
     }
-    if !counted {
+    if !unavailable.is_empty() {
         ui.add_space(8.0);
-        return;
+        return unavailable.join("\n");
     }
     let days = pair[0]["days"].as_u64().unwrap_or(USAGE_PERIODS[0].0);
     let label = USAGE_PERIODS.iter().find(|p| p.0 == days).map_or(USAGE_PERIODS[0].2, |p| p.2);
@@ -1902,8 +1916,9 @@ pub(crate) fn compare_answer(ui: &mut Ui, w: f32, id: Id, pair: &[Value; 2], end
     let shared = compared_weeks(&pair[0], &pair[1]);
     let weeks = &shared[..shared.partition_point(|(week, _, _)| *week <= end)];
     if weeks.is_empty() {
-        hint(ui, tr("No shared weeks to compare"));
-        return;
+        let message = tr("No shared weeks to compare");
+        hint(ui, message);
+        return message.to_owned();
     }
     if weeks.len() < shared.len() || pair[0]["periodWeeks"] != pair[1]["periodWeeks"] {
         hint(ui, tr("Totals include only weeks covered by both libraries"));
@@ -1911,7 +1926,14 @@ pub(crate) fn compare_answer(ui: &mut Ui, w: f32, id: Id, pair: &[Value; 2], end
     for (total, name) in [weeks.iter().map(|w| w.1).sum(), weeks.iter().map(|w| w.2).sum()].into_iter().zip(names) {
         hint(ui, &trf("{name}: {counts}", &[("name", &name), ("counts", &inserted_n(total))]));
     }
-    compare_row(ui, w, [tr("Week of"), names[0], names[1]], true);
+    let fit = |name: &str| crate::widgets::elide_font(ui, name, compare_col(w) - 6.0, semibold(10.0));
+    let heads = column_names(names, fit);
+    let cut = heads.iter().zip(names).any(|(head, name)| fit(head) != name);
+    let mut head = compare_row(ui, w, [tr("Week of"), &heads[0], &heads[1]], true);
+    if cut {
+        head = head.on_hover_text(format!("{}\n{}", names[0], names[1]));
+    }
+    crate::a11y::label(&head, &[tr("Week of"), names[0], names[1]].join(" · "));
     let all_id = id.with("all");
     let all = ui.data(|d| d.get_temp::<bool>(all_id)).unwrap_or(false);
     for (start, a, b) in weeks.iter().rev().take(if all { usize::MAX } else { USAGE_ROWS }) {
@@ -1925,6 +1947,7 @@ pub(crate) fn compare_answer(ui: &mut Ui, w: f32, id: Id, pair: &[Value; 2], end
     }
     show_all(ui, all_id, all, weeks.len());
     ui.add_space(8.0);
+    tr("Comparison ready").to_owned()
 }
 
 /// Only compare weeks covered by both responses. Older responses establish coverage
@@ -1937,20 +1960,43 @@ pub(crate) fn compared_weeks(a: &Value, b: &Value) -> Vec<(u64, u64, u64)> {
     counts(a).into_iter().filter_map(|(date, left)| Some((date, left, *right.get(&date)?))).collect()
 }
 
+/// The two library columns' headings: their names, unless both would show the same once cut to
+/// fit (`fit`); then each from the word where they start to differ ("…v2", "…v3"), or from the
+/// character when that word is too long to show it, the full names a hover away.
+pub(crate) fn column_names(names: [&str; 2], fit: impl Fn(&str) -> String) -> [String; 2] {
+    let distinct = |heads: &[String; 2]| fit(&heads[0]) != fit(&heads[1]);
+    let whole = names.map(str::to_owned);
+    if distinct(&whole) {
+        return whole;
+    }
+    // The names agree up to here, so it is a character boundary in both.
+    let differ = names[0].char_indices().zip(names[1].chars()).find(|((_, a), b)| a != b).map_or(names[0].len().min(names[1].len()), |((i, _), _)| i);
+    let from = |at: usize| {
+        names.map(|name| match &name[at..] {
+            rest if at > 0 && !rest.is_empty() => format!("…{rest}"),
+            _ => name.to_owned(),
+        })
+    };
+    let by_word = from(names[0][..differ].trim_end_matches(|c: char| !c.is_whitespace()).len());
+    if distinct(&by_word) { by_word } else { from(differ) }
+}
+
+/// The width of a Compare libraries column in a row `w` wide.
+fn compare_col(w: f32) -> f32 {
+    (w - PAD * 2.0) / 3.0
+}
+
 /// A Compare libraries row: three columns, the week and each library's count (`head`: their titles).
 fn compare_row(ui: &mut Ui, w: f32, cells: [&str; 3], head: bool) -> egui::Response {
     let t = Tokens::get(ui.ctx());
     let (r, resp) = ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
     let rtl = rtl(ui);
-    let col = (w - PAD * 2.0) / 3.0;
+    let col = compare_col(w);
     let (font, color) = if head { (semibold(10.0), t.text_secondary) } else { (regular(10.0), t.text) };
     for (i, cell) in cells.iter().enumerate() {
         let x = flip_x(rtl, r, r.min.x + PAD + col * i as f32);
         let shown = crate::widgets::elide_font(ui, cell, col - 6.0, font.clone());
         ui.painter().text(pos2(x, r.center().y), start_align(rtl), shown, font.clone(), color);
-    }
-    if head {
-        crate::a11y::label(&resp, &cells.join(" · "));
     }
     resp
 }
