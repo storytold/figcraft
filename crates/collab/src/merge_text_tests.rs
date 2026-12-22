@@ -90,6 +90,24 @@ fn edits_of_the_same_characters_conflict() {
 }
 
 #[test]
+fn typing_just_before_text_the_other_side_replaced_merges() {
+    // One side types "big " before "red", the other replaces "red": the typing goes first, either
+    // way round.
+    for insert_on_branch in [true, false] {
+        let (base, mut branch, mut main, t) = files(TextData::new("red car"));
+        let (inserts, replaces) = if insert_on_branch { (&mut branch, &mut main) } else { (&mut main, &mut branch) };
+        edit(inserts, t, |d| d.replace_range(0, 0, "big "));
+        replace(replaces, t, "red", "tan");
+        assert_eq!(merged(&base, &branch, &main, t).characters, "big tan car");
+    }
+    // Typing different text at the same place still conflicts.
+    let (base, mut branch, mut main, t) = files(TextData::new("red car"));
+    edit(&mut branch, t, |d| d.replace_range(0, 0, "big "));
+    edit(&mut main, t, |d| d.replace_range(0, 0, "old "));
+    kind_conflict(&base, &branch, &main, t);
+}
+
+#[test]
 fn the_same_edit_on_both_sides_is_kept_once() {
     let (base, mut branch, mut main, t) = files(TextData::new("Hello world"));
     replace(&mut branch, t, "world", "earth");
@@ -330,6 +348,45 @@ fn an_empty_paragraph_filled_in_keeps_the_other_sides_settings() {
         let m = merged(&base, &branch, &main, t);
         assert_eq!(m.characters, "a\nb\n");
         assert_eq!(lists(&m).get(..2), Some(&[ListStyle::None, ListStyle::Bulleted][..]));
+    }
+}
+
+#[test]
+fn a_rewritten_paragraph_the_other_side_ends_with_a_line_break_keeps_its_settings() {
+    // "a\nb": one side rewrites "b" as "x", the other types a line break after "b" and makes it a
+    // bullet. "x" is the bullet, either way round.
+    for rewrite_on_branch in [true, false] {
+        let (base, mut branch, mut main, t) = files(TextData::new("a\nb"));
+        let (rewrites, lists_it) = if rewrite_on_branch { (&mut branch, &mut main) } else { (&mut main, &mut branch) };
+        replace(rewrites, t, "b", "x");
+        edit(lists_it, t, |d| {
+            d.replace_range(3, 3, "\n");
+            d.set_para_lists(2, 3, |p| p.list = ListStyle::Bulleted);
+        });
+        assert_eq!(text(lists_it, t).para_list(1).list, ListStyle::Bulleted);
+        let m = merged(&base, &branch, &main, t);
+        assert_eq!(m.characters, "a\nx\n");
+        assert_eq!(lists(&m).get(..2), Some(&[ListStyle::None, ListStyle::Bulleted][..]));
+    }
+}
+
+#[test]
+fn an_empty_paragraph_filled_in_with_a_line_break_keeps_both_sides_settings() {
+    // "a\n\nc": one side types "b" and a line break in the empty middle paragraph and numbers the
+    // empty paragraph that follows; the other makes the empty middle paragraph a bullet. "b" is
+    // the bullet and the paragraph after it stays numbered, either way round.
+    for type_on_branch in [true, false] {
+        let (base, mut branch, mut main, t) = files(TextData::new("a\n\nc"));
+        let (types, lists_it) = if type_on_branch { (&mut branch, &mut main) } else { (&mut main, &mut branch) };
+        edit(types, t, |d| {
+            d.replace_range(2, 2, "b\n");
+            d.set_para_lists(4, 4, |p| p.list = ListStyle::Numbered);
+        });
+        assert_eq!(lists(text(types, t)), [ListStyle::None, ListStyle::None, ListStyle::Numbered, ListStyle::None]);
+        edit(lists_it, t, |d| d.set_para_lists(2, 2, |p| p.list = ListStyle::Bulleted));
+        let m = merged(&base, &branch, &main, t);
+        assert_eq!(m.characters, "a\nb\n\nc");
+        assert_eq!(lists(&m), [ListStyle::None, ListStyle::Bulleted, ListStyle::Numbered, ListStyle::None]);
     }
 }
 
