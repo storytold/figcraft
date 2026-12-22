@@ -1,0 +1,530 @@
+//! Autosave of a document kept in a [`DocumentStore`]: it opens the document kept under its key
+//! (or a new one when none is), and saves the whole document after every change, by
+//! [`AutosavePolicy`]'s timing.
+
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use base64::Engine as _;
+use figcraft_engine::cmd::file::FileSnapshot;
+use figcraft_engine::doc::Document;
+use figcraft_engine::{DocState, Session, branches};
+use figcraft_format::{Branch, Version};
+use serde_json::{Value, json};
+
+use super::{DocKey, DocumentStore, StoreError, StoreReply, Ticket};
+
+/// A save starts this long after the last change (seconds)…
+pub const SAVE_AFTER_IDLE_SECS: f64 = 1.0;
+/// …or this long after the first unsaved change, whichever comes first (seconds).
+pub const SAVE_AT_LEAST_EVERY_SECS: f64 = 10.0;
+/// A failed save is tried again after this long, doubled after each failure in a row…
+const FIRST_RETRY_SECS: f64 = 1.0;
+/// …up to this long (seconds).
+const LONGEST_RETRY_SECS: f64 = 30.0;
+
+/// Where saving stands, as the page shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveState {
+    /// Every change is in the store.
+    Saved,
+    /// Changes are waiting for their save, or being saved.
+    Saving,
+    /// The last save failed: the changes are kept and tried again.
+    Failing(Trouble),
+    /// The kept document was changed elsewhere. Nothing more is saved, over it or anywhere.
+    Conflict,
+}
+
+/// Why saving fails for now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Trouble {
+    #[default]
+    Other,
+    StorageFull,
+    TooLarge,
+    NewerVersion,
+}
+
+/// How a save ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ended {
+    Stored,
+    Failed(Trouble),
+    Conflict,
+}
+
+impl Ended {
+    fn of(reply: &Result<StoreReply, StoreError>) -> Self {
+        match reply {
+            Ok(StoreReply::Saved) => Self::Stored,
+            Err(StoreError::Conflict) => Self::Conflict,
+            Err(StoreError::QuotaExceeded) => Self::Failed(Trouble::StorageFull),
+            Err(StoreError::TooLarge) => Self::Failed(Trouble::TooLarge),
+            Err(StoreError::Newer) => Self::Failed(Trouble::NewerVersion),
+            _ => Self::Failed(Trouble::Other),
+        }
+    }
+}
+
+/// Unsaved changes: when the first came and when the last did (seconds).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Changes {
+    first: f64,
+    last: f64,
+}
+
+impl Changes {
+    fn with(self, other: Option<Changes>) -> Changes {
+        other.map_or(self, |o| Changes { first: self.first.min(o.first), last: self.last.max(o.last) })
+    }
+}
+
+/// When to save, on a clock the caller gives (seconds, monotonic). Pure timing: it never sees the
+/// document or the store. One save comes due at a time; changes made while one runs wait for the next;
+/// a failed save puts its changes back and the next try waits 1 s, 2 s, 4 s … at most 30 s. After a
+/// conflict nothing is due any more.
+#[derive(Debug, Default)]
+pub struct AutosavePolicy {
+    unsaved: Option<Changes>,
+    /// The save running, with the changes it covers.
+    saving: Option<Changes>,
+    failures: u32,
+    trouble: Trouble,
+    retry_at: f64,
+    conflict: bool,
+    /// The next save starts as soon as it can, without the waits above.
+    asked: bool,
+}
+
+impl AutosavePolicy {
+    /// The document changed at `now`.
+    pub fn changed(&mut self, now: f64) {
+        self.unsaved = Some(Changes { first: now, last: now }.with(self.unsaved));
+    }
+
+    /// Save what is unsaved as soon as no other save runs: the user asked, or is leaving.
+    pub fn save_now(&mut self) {
+        self.asked = true;
+    }
+
+    /// Whether a save should start at `now`.
+    pub fn due(&self, now: f64) -> bool {
+        match (self.unsaved, self.saving) {
+            _ if self.conflict => false,
+            (Some(_), None) if self.asked => true,
+            (Some(_), None) if self.failures > 0 => now >= self.retry_at,
+            (Some(c), None) => now >= c.last + SAVE_AFTER_IDLE_SECS || now >= c.first + SAVE_AT_LEAST_EVERY_SECS,
+            _ => false,
+        }
+    }
+
+    /// A save started at `now`: it covers every change so far, those of a save it overtakes too.
+    pub fn started(&mut self, now: f64) {
+        self.saving = Some(self.unsaved.take().unwrap_or(Changes { first: now, last: now }).with(self.saving));
+        self.asked = false;
+    }
+
+    /// The save running ended at `now`. One that didn't store its file keeps its changes unsaved.
+    pub fn finished(&mut self, now: f64, how: Ended) {
+        let Some(covered) = self.saving.take() else { return };
+        if how == Ended::Stored {
+            self.failures = 0;
+            // Nothing is left to hurry: a later change waits as usual.
+            self.asked &= self.unsaved.is_some();
+            return;
+        }
+        self.unsaved = Some(covered.with(self.unsaved));
+        match how {
+            Ended::Failed(trouble) => {
+                self.failures = self.failures.saturating_add(1);
+                self.trouble = trouble;
+                self.retry_at = now + retry_delay(self.failures);
+            }
+            _ => self.conflict = true,
+        }
+    }
+
+    /// Changes no save has taken yet, that one may still take.
+    pub fn waiting(&self) -> bool {
+        self.unsaved.is_some() && !self.conflict
+    }
+
+    /// How long from `now` until a save is due; `None` when nothing waits for the clock (all saved,
+    /// or a save is running).
+    pub fn wait(&self, now: f64) -> Option<f64> {
+        let at = match (self.unsaved, self.saving) {
+            _ if self.conflict => return None,
+            (Some(_), None) if self.asked => now,
+            (Some(_), None) if self.failures > 0 => self.retry_at,
+            (Some(c), None) => (c.last + SAVE_AFTER_IDLE_SECS).min(c.first + SAVE_AT_LEAST_EVERY_SECS),
+            _ => return None,
+        };
+        Some((at - now).max(0.0))
+    }
+
+    pub fn state(&self) -> SaveState {
+        if self.conflict {
+            SaveState::Conflict
+        } else if self.failures > 0 {
+            SaveState::Failing(self.trouble)
+        } else if self.saving.is_some() || self.unsaved.is_some() {
+            SaveState::Saving
+        } else {
+            SaveState::Saved
+        }
+    }
+}
+
+/// How long the next try waits after `failures` failed saves in a row.
+fn retry_delay(failures: u32) -> f64 {
+    let doublings = failures.saturating_sub(1).min(16);
+    (FIRST_RETRY_SECS * f64::from(1u32 << doublings)).min(LONGEST_RETRY_SECS)
+}
+
+/// What a `.figcraft` file holds of a document, as of one frame, compared by identity: the engine
+/// replaces the document (and a branch's) on every change while anything else holds the old one,
+/// and this does.
+struct Contents {
+    doc: Arc<Document>,
+    versions: Vec<VersionMark>,
+    branches: Vec<BranchMark>,
+}
+
+#[derive(PartialEq)]
+struct VersionMark {
+    id: String,
+    name: String,
+    description: String,
+    auto: bool,
+}
+
+struct BranchMark {
+    id: String,
+    name: String,
+    base: Arc<Document>,
+    head: Arc<Document>,
+    versions: Vec<VersionMark>,
+}
+
+impl VersionMark {
+    fn of(v: &Version) -> Self {
+        Self { id: v.id.clone(), name: v.name.clone(), description: v.description.clone(), auto: v.auto }
+    }
+
+    fn is(&self, v: &Version) -> bool {
+        self.id == v.id && self.name == v.name && self.description == v.description && self.auto == v.auto
+    }
+}
+
+fn same_versions(marks: &[VersionMark], versions: &[Version]) -> bool {
+    marks.len() == versions.len() && marks.iter().zip(versions).all(|(m, v)| m.is(v))
+}
+
+impl BranchMark {
+    fn of(b: &Branch) -> Self {
+        Self {
+            id: b.id.clone(),
+            name: b.name.clone(),
+            base: b.base.clone(),
+            head: b.head.clone(),
+            versions: b.versions.iter().map(VersionMark::of).collect(),
+        }
+    }
+
+    fn is(&self, b: &Branch) -> bool {
+        self.id == b.id
+            && self.name == b.name
+            && Arc::ptr_eq(&self.base, &b.base)
+            && Arc::ptr_eq(&self.head, &b.head)
+            && same_versions(&self.versions, &b.versions)
+    }
+}
+
+impl Contents {
+    fn of(ds: &DocState, branches: &[Branch]) -> Self {
+        Self {
+            doc: ds.document_itself().clone(),
+            versions: ds.versions.iter().map(VersionMark::of).collect(),
+            branches: branches.iter().map(BranchMark::of).collect(),
+        }
+    }
+
+    fn matches(&self, ds: &DocState, branches: &[Branch]) -> bool {
+        Arc::ptr_eq(&self.doc, ds.document_itself())
+            && same_versions(&self.versions, &ds.versions)
+            && self.branches.len() == branches.len()
+            && self.branches.iter().zip(branches).all(|(m, b)| m.is(b))
+    }
+}
+
+/// The branches of the document `ds` with what its branch tabs hold now, which the engine puts in
+/// only at its next command: typing in one runs none.
+fn branches_now<'a>(s: &Session, ds: &'a DocState) -> Cow<'a, [Branch]> {
+    if branches::tabs(s, ds.uid).next().is_some() { Cow::Owned(branches::current(s, ds.uid)) } else { Cow::Borrowed(&ds.branches) }
+}
+
+fn snapshot(ds: &DocState, branches: Cow<'_, [Branch]>) -> Box<FileSnapshot> {
+    Box::new(FileSnapshot::of(ds).with_branches(branches.into_owned()))
+}
+
+/// Why a kept document isn't open yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Opening {
+    /// The store was asked for it.
+    Reading,
+    /// The store couldn't answer; it is asked again.
+    Retrying,
+    /// The store has a file this version can't open. It is left as it is.
+    Unreadable,
+    /// The store has a file over what the browser build reads. It is left as it is.
+    TooLarge,
+    /// The store is laid out in a way only a newer version knows. It is left as it is.
+    NewerVersion,
+}
+
+enum Phase {
+    /// Asking the store for the document (`None`: the next try waits until `retry_at`).
+    Loading { ticket: Option<Ticket>, failures: u32, retry_at: f64 },
+    /// The kept file can't be opened, for this reason. Nothing is written over it.
+    Refused(Opening),
+    /// The document is open in the tab `uid`; `seen` is what it held when last looked at, `saving`
+    /// the save running and the snapshot it wrote, `latest` the document as of the last change (as
+    /// it was before a gesture or preview on screen now), `moving`: a gesture on screen now has
+    /// changed it since.
+    Open { uid: u64, seen: Contents, latest: Box<FileSnapshot>, saving: Option<(Ticket, Box<FileSnapshot>)>, moving: bool },
+}
+
+/// One document kept in a store under one key: opened from the store, saved back after each
+/// change. Driven once per frame by [`frame`](Self::frame) with the app's monotonic clock.
+pub struct DocumentAutosave {
+    key: DocKey,
+    /// The host's name for the document: the opened document takes it.
+    name: String,
+    store: Box<dyn DocumentStore>,
+    /// Taken from the store since the last frame ([`stored`](Self::stored)).
+    answers: Vec<(Ticket, Result<StoreReply, StoreError>)>,
+    policy: AutosavePolicy,
+    phase: Phase,
+}
+
+impl DocumentAutosave {
+    /// Ask `store` for the document kept under `key`; it opens in a later [`frame`](Self::frame),
+    /// named `name`.
+    pub fn start(key: DocKey, name: String, mut store: Box<dyn DocumentStore>) -> Self {
+        let ticket = store.load(&key);
+        Self {
+            key,
+            name,
+            store,
+            answers: Vec::new(),
+            policy: AutosavePolicy::default(),
+            phase: Phase::Loading { ticket: Some(ticket), failures: 0, retry_at: 0.0 },
+        }
+    }
+
+    /// Where saving stands; `None` until the document is open.
+    pub fn state(&self) -> Option<SaveState> {
+        let Phase::Open { moving, .. } = self.phase else { return None };
+        let state = self.policy.state();
+        Some(if moving && state == SaveState::Saved { SaveState::Saving } else { state })
+    }
+
+    /// [`state`](Self::state) while the file in front is this document; `None` over another tab,
+    /// which is saved nowhere.
+    pub fn state_in_front(&self, s: &Session) -> Option<SaveState> {
+        let front = s.docs.get(branches::file_tab(s))?.uid;
+        self.state().filter(|_| self.uid() == Some(front))
+    }
+
+    /// How many other files are open with unsaved changes: nothing here keeps those.
+    pub fn others_unsaved(&self, s: &Session) -> usize {
+        s.docs.iter().filter(|d| Some(d.uid) != self.uid() && branches::needs_copy(s, d)).count()
+    }
+
+    /// Why the document isn't open; `None` once it is.
+    pub fn opening(&self) -> Option<Opening> {
+        match &self.phase {
+            Phase::Loading { failures: 0, .. } => Some(Opening::Reading),
+            Phase::Loading { .. } => Some(Opening::Retrying),
+            Phase::Refused(why) => Some(*why),
+            Phase::Open { .. } => None,
+        }
+    }
+
+    /// Save what is unsaved at the next frame, without waiting for the changes to settle.
+    pub fn save_now(&mut self) {
+        self.policy.save_now();
+    }
+
+    /// Hand the store what no save has taken yet, now, for a page about to go away.
+    pub fn save_at_once(&mut self, now: f64) {
+        if self.policy.waiting() {
+            self.save(now);
+        }
+    }
+
+    /// Every change is in the store, by its answers up to this moment (between frames too).
+    pub fn stored(&mut self) -> bool {
+        self.answers.extend(self.store.poll());
+        let Phase::Open { saving, moving, .. } = &self.phase else { return true };
+        !moving
+            && match (self.policy.state(), saving) {
+                (SaveState::Saved, _) => true,
+                (SaveState::Conflict, _) | (_, None) => false,
+                (_, Some((ticket, _))) => {
+                    !self.policy.waiting() && self.answers.iter().any(|(t, reply)| t == ticket && Ended::of(reply) == Ended::Stored)
+                }
+            }
+    }
+
+    /// The document's file as of its last change, to keep somewhere else.
+    pub fn copy(&self) -> Option<figcraft_engine::Result<Vec<u8>>> {
+        match &self.phase {
+            Phase::Open { latest, .. } => Some(latest.encode()),
+            _ => None,
+        }
+    }
+
+    /// The tab the document is open in.
+    pub fn uid(&self) -> Option<u64> {
+        match self.phase {
+            Phase::Open { uid, .. } => Some(uid),
+            _ => None,
+        }
+    }
+
+    /// Every frame: take the store's answers (the document opens once it is read; a save that ended
+    /// marks the document saved as of its snapshot), note a change, and start the save that is due.
+    /// Returns how long until the next frame is needed for it (`None`: only when the store answers,
+    /// which wakes the app itself).
+    pub fn frame(&mut self, s: &mut Session, now: f64) -> Option<f64> {
+        self.answers.extend(self.store.poll());
+        for (ticket, reply) in std::mem::take(&mut self.answers) {
+            self.answer(s, now, ticket, reply);
+        }
+        match &mut self.phase {
+            Phase::Loading { ticket: Some(_), .. } => None,
+            Phase::Loading { ticket, retry_at, .. } if now >= *retry_at => {
+                *ticket = Some(self.store.load(&self.key));
+                None
+            }
+            Phase::Loading { retry_at, .. } => Some(*retry_at - now),
+            Phase::Refused(_) => None,
+            Phase::Open { .. } => self.follow(s, now),
+        }
+    }
+
+    fn answer(&mut self, s: &mut Session, now: f64, ticket: Ticket, reply: Result<StoreReply, StoreError>) {
+        match &mut self.phase {
+            Phase::Loading { ticket: asked, failures, retry_at } if *asked == Some(ticket) => match reply {
+                Ok(StoreReply::Loaded(bytes)) => self.open(s, bytes),
+                Err(StoreError::Corrupt(why)) => {
+                    log::error!("the kept document is damaged ({why}); it is left as it is");
+                    self.phase = Phase::Refused(Opening::Unreadable);
+                }
+                Err(StoreError::TooLarge) => self.phase = Phase::Refused(Opening::TooLarge),
+                Err(StoreError::Newer) => self.phase = Phase::Refused(Opening::NewerVersion),
+                // What is kept may be there: opening empty and saving would replace it.
+                other => {
+                    *failures = failures.saturating_add(1);
+                    let wait = retry_delay(*failures);
+                    log::warn!("couldn't read the kept document ({}); trying again in {wait} s", describe(&other));
+                    *asked = None;
+                    *retry_at = now + wait;
+                }
+            },
+            Phase::Open { saving, .. } if saving.as_ref().is_some_and(|(t, _)| *t == ticket) => {
+                let Some((_, snapshot)) = saving.take() else { return };
+                let how = Ended::of(&reply);
+                if how == Ended::Stored {
+                    snapshot.delivered(s);
+                } else {
+                    log::warn!("couldn't save the document ({}); it stays unsaved", describe(&reply));
+                }
+                self.policy.finished(now, how);
+            }
+            _ => log::debug!("document store reply {ticket:?} isn't one this document waits for; ignored"),
+        }
+    }
+
+    /// Open the kept file `bytes`, or a new document when nothing is kept, under the host's name.
+    /// A kept file that can't be opened (damaged, or written by a newer version) stays in the store
+    /// untouched: a new document here would be saved over it.
+    fn open(&mut self, s: &mut Session, bytes: Option<Vec<u8>>) {
+        let result = match bytes {
+            Some(bytes) => {
+                let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+                s.execute("file.open", &json!({ "name": format!("{}.figcraft", self.name), "data": data }))
+            }
+            None => s.execute("file.new", &json!({ "name": self.name })),
+        };
+        let opened = match result {
+            Ok(out) => out.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok()),
+            Err(e) => {
+                log::error!("the kept document couldn't be opened ({e}); it is left as it is");
+                None
+            }
+        };
+        let Some(ds) = opened.and_then(|i| s.docs.get_mut(i)) else {
+            self.phase = Phase::Refused(Opening::Unreadable);
+            return;
+        };
+        ds.hosted = true;
+        let renamed = ds.doc.name != self.name;
+        if renamed {
+            ds.doc_mut().name = self.name.clone();
+            ds.revision += 1;
+        }
+        let (uid, seen, latest) = (ds.uid, Contents::of(ds, &ds.branches), Box::new(FileSnapshot::of(ds)));
+        self.phase = Phase::Open { uid, seen, latest, saving: None, moving: false };
+        // The host gives its name each time: that alone is no change of the user's to save.
+        if renamed && let Err(e) = s.execute("file.markSaved", &json!({})) {
+            log::warn!("the renamed document shows as unsaved: {e}");
+        }
+    }
+
+    fn follow(&mut self, s: &Session, now: f64) -> Option<f64> {
+        let Phase::Open { uid, seen, latest, moving, .. } = &mut self.phase else { return None };
+        let ds = s.docs.iter().find(|d| d.uid == *uid)?;
+        let branches = branches_now(s, ds);
+        let changed = !seen.matches(ds, &branches);
+        // Mid-gesture or showing a preview, the document on screen isn't the one to keep.
+        let settled = !ds.between_states() && !branches::tabs(s, *uid).any(DocState::between_states);
+        *moving = changed && !settled;
+        if changed && settled {
+            *seen = Contents::of(ds, &branches);
+            *latest = snapshot(ds, branches);
+            self.policy.changed(now);
+        } else if settled && self.policy.due(now) {
+            // A snapshot marks the document saved only if no other save was stored since it was
+            // taken, so one taken before the last save ended is taken again.
+            *latest = snapshot(ds, branches);
+        }
+        if self.policy.due(now) {
+            self.save(now);
+        }
+        self.policy.wait(now)
+    }
+
+    /// Start a save of the document as of its last change.
+    fn save(&mut self, now: f64) {
+        let Phase::Open { latest, saving, .. } = &mut self.phase else { return };
+        self.policy.started(now);
+        match latest.encode() {
+            Ok(bytes) => *saving = Some((self.store.save(&self.key, &self.name, bytes), latest.clone())),
+            Err(e) => {
+                log::warn!("couldn't write the document's file ({e}); it stays unsaved and is tried again");
+                *saving = None;
+                self.policy.finished(now, Ended::Failed(Trouble::Other));
+            }
+        }
+    }
+}
+
+fn describe(reply: &Result<StoreReply, StoreError>) -> String {
+    match reply {
+        Ok(other) => format!("unexpected answer {other:?}"),
+        Err(e) => e.to_string(),
+    }
+}

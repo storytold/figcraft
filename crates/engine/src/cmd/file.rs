@@ -240,6 +240,9 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         spec!("file.rename", "Rename file", "{name}", true, |s, p| {
             let name = req_string("file.rename", p, "name")?;
+            if s.front_is_hosted() {
+                return Err(EngineError::Disabled("file.rename".into(), crate::HOSTED_NAME.into()));
+            }
             s.doc_mut()?.name = name;
             ok()
         }),
@@ -573,6 +576,9 @@ fn recover(s: &mut Session, p: &Value) -> Result<Value> {
 fn close(s: &mut Session, p: &Value) -> Result<Value> {
     let i = if get(p, "index").is_none() { s.active } else { req_index("file.close", p, "index")? };
     let Some(ds) = s.docs.get(i) else { return Err(bad("file.close", "no such document")) };
+    if ds.hosted {
+        return Err(EngineError::Disabled("file.close".into(), crate::HOSTED_CLOSE.into()));
+    }
     // A branch tab's edits are in its main file already (which then has unsaved changes).
     if ds.branch_of.is_none() && ds.is_dirty() && !boolean(p, "force").unwrap_or(false) {
         s.request_ui("dialog.unsaved", json!({"index": i}));

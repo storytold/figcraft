@@ -27,6 +27,10 @@
 //!   instead of downloading them and reports unsaved changes (`host`); with `?save=managed` (or
 //!   `data-save="managed"`) a document save waits for the page's confirmation (`host_saves`); the
 //!   page can ask for the open file to be published to its own server (`host_publish`);
+//! - a page's own document: `data-document-key` on the canvas names a document kept in the browser
+//!   (IndexedDB), which opens in place of the home screen, named by `data-document-name`, and is
+//!   saved as it changes (`page_document`). The key is the page's: one per user and document keeps
+//!   them apart. Such a page is not in host mode.
 //!
 //! URL query flags: `?webgl` forces the WebGL2 backend instead of WebGPU; `?control` installs
 //! `window.figcraft`, the page's control channel (`api.rs`), which is off without it; `?host=parent`
@@ -50,6 +54,8 @@
 
 #[cfg(target_arch = "wasm32")]
 mod api;
+#[cfg(target_arch = "wasm32")]
+mod document_store;
 #[cfg(test)]
 mod embed_entry_tests;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -68,6 +74,8 @@ mod hostmode;
 mod kept;
 #[cfg(target_arch = "wasm32")]
 mod local_fonts;
+#[cfg(any(target_arch = "wasm32", test))]
+mod page_document;
 #[cfg(target_arch = "wasm32")]
 mod pasted;
 #[cfg(any(target_arch = "wasm32", test))]

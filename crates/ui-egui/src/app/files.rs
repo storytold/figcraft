@@ -48,15 +48,22 @@ impl FigApp {
     /// was handed over as, with `saved` and, while the host has yet to confirm it, `pending`. The
     /// error says why nothing was handed over; it was shown as the user's Save shows it.
     pub(crate) fn save_download(&mut self, keep: Option<&str>) -> Result<Value, String> {
-        let mut r = match self.session.execute("file.saveAs", &json!({"data": true})) {
-            Ok(r) => r,
-            Err(e) => {
-                self.failed("file.saveAs", &e);
-                return Err(e.to_string());
+        // Kept by the platform itself: no file to write here only to hand it over.
+        let tab = self.session.docs.get(figcraft_engine::branches::file_tab(&self.session)).map(|d| d.uid);
+        let kept = tab.filter(|_| keep.is_some()).and_then(|uid| self.services.save_kept(uid));
+        let mut r = if kept.is_some() {
+            json!({})
+        } else {
+            match self.session.execute("file.saveAs", &json!({"data": true})) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.failed("file.saveAs", &e);
+                    return Err(e.to_string());
+                }
             }
         };
         let name = keep.unwrap_or_else(|| r["name"].as_str().unwrap_or_default()).to_string();
-        let delivery = self.deliver_document(&name, &r, keep.is_none());
+        let delivery = kept.unwrap_or_else(|| self.deliver_document(&name, &r, keep.is_none()));
         if let Some(out) = r.as_object_mut() {
             out.remove("data");
             out.insert("name".into(), json!(name));

@@ -314,6 +314,60 @@ The messages and both transports are the shared contract of [`craft-web-host`](h
 - **Files from the host are untrusted input.** An opened file goes through the same reading as one picked with File ▸ Open or dropped on the window, with the same format limits; before it is copied into the app's memory, its size is checked against the host open limit (512 MB) and a larger file is refused, and a name is cut to 255 characters.
 - **The event and message names are the interface.** `figcraft:ready`, `figcraft:open`, `figcraft:save`, `figcraft:saved`, `figcraft:dirty`, `figcraft:failed`, `figcraft:publish` and `figcraft:published`, and the fields they carry (the same as the `?host=parent` messages), stay stable; changing one is a breaking change.
 
+## A page's own document (`data-document-key`)
+
+A page can be for one document that the browser keeps: it opens in place of the home screen and is
+saved as it changes, with no server and no host page. The page serves its own copy of `index.html`
+and names the document on the canvas:
+
+```html
+<canvas id="figcraft_canvas" data-document-key="user-17/design-42" data-document-name="Poster"></canvas>
+```
+
+| Attribute | Meaning |
+|---|---|
+| `data-document-key` | The key the document is kept under: 1 to 1024 bytes, no control characters. Opaque to FigCraft. An unusable key opens nothing. Without the attribute the page is the normal app |
+| `data-document-name` | The document's name, trimmed and cut to 255 characters; `Untitled` when missing. The page's name wins on every load, so File ▸ Rename is unavailable for this document |
+
+**Keys.** Everyone who uses the same browser profile on the same site shares its storage. Put the user in the key
+(`<user>/<document>`), or the next person to sign in there gets the last one's document. The key
+keeps documents apart; it doesn't protect them: any script of the site can read the database.
+
+**What is stored.** An IndexedDB database `figcraft-documents` with one object store, `documents`
+(out-of-line keys, no indexes). The value under a key:
+
+| Field | Type | |
+|---|---|---|
+| `name` | string | the document's name at the last save |
+| `updatedMs` | number | when it was last saved (`Date.now()`) |
+| `bytes` | `ArrayBuffer` | the whole document as a `.figcraft` file |
+| `revision` | number | how many times it was saved; missing counts as 0 |
+
+A page of the same site can list the store, delete a record, or put one there. Whatever writes a record must
+count `revision` up by one from the record it replaces, in the same transaction. Open the database
+without a version number: FigCraft raises it when it has to add the object store, and closes its
+connection when another page asks for an upgrade.
+
+**Saving.** A change is saved a second after the last one, and at least every 10 seconds while changes keep coming.
+The tab strip shows Saved, Saving… or why a save failed; a failed one is tried again until it works.
+Closing the page with changes that aren't stored yet hands them to the browser and asks first. The
+browser may still drop them when the user leaves at that question. Documents over 512 MB are
+neither opened nor saved. The browser can clear a site's storage: ask for
+`navigator.storage.persist()` in the page if that matters.
+
+**Two tabs.** A save only replaces the revision its tab last loaded or saved. When another tab saved or
+deleted the document in between, the later tab stops saving, keeps its work open and asks:
+download a copy, or load the stored version.
+
+**Other files.** The document's tab can't be closed. Other files opened in the same window are not
+kept: they show no save state, and closing the page asks while they have unsaved changes.
+
+**Which mode wins.** `embed` pages ignore `data-document-key`. On every other page it comes before
+`data-host`, `?host=parent`, the workspace meta tag, `#present=` and `#join=`, which are then ignored.
+
+A screen reader is told when saving fails and when it works again, through a `role="status"`
+element FigCraft adds to the page.
+
 ## Renderer selection and fallback flags
 
 FigCraft renders with wgpu. It uses **WebGPU** when the browser has it and falls back to

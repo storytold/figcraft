@@ -62,6 +62,7 @@ pub fn file_bytes_at(ds: &DocState, path: &str) -> Result<Vec<u8>> {
 /// A document's file as it is at one moment, so the slow part of saving it (the thumbnail and the
 /// encoding) can run on another thread while editing goes on: [`encode`](Self::encode) there, then
 /// [`save`](Self::save) the bytes back on the session's thread.
+#[derive(Clone)]
 pub struct FileSnapshot {
     uid: u64,
     path: Option<String>,
@@ -86,6 +87,12 @@ impl FileSnapshot {
             versions: ds.versions.clone(),
             branches: ds.branches.clone(),
         }
+    }
+
+    /// The snapshot with `branches` in place of the file's own: a branch tab's latest edits reach
+    /// the file only with the next command ([`crate::branches::current`]).
+    pub fn with_branches(self, branches: Vec<figcraft_format::Branch>) -> Self {
+        Self { branches, ..self }
     }
 
     /// The uid of the tab the snapshot was taken of.
