@@ -688,8 +688,9 @@ type Failure = (String, String, String);
 /// Exit 1 when a step failed.
 fn check_script(s: &mut Session, script: &str, values: &[Result<Value, String>], io: &mut Io) -> CliResult<i32> {
     let mut found: Vec<Failure> = Vec::new();
-    let outcomes =
-        s.grouped(&format!("run {script}"), |s| check_steps(s, "", values, &mut found)).map_err(|e| CliError::Failed(format!("{script}: {e}")))?;
+    let outcomes = s
+        .grouped(&format!("run {script}"), |s| check_steps(s, "", values, false, &mut found))
+        .map_err(|e| CliError::Failed(format!("{script}: {e}")))?;
     for outcome in outcomes {
         outln!(io, "{outcome}");
     }
@@ -717,8 +718,15 @@ fn check_script(s: &mut Session, script: &str, values: &[Result<Value, String>],
 /// Check `values`, the steps of one batch (`prefix` says where it is: `""`, or `"4."` inside step
 /// 4), in a scope of their own: their outcomes, each failure added to `found`. A malformed step, or
 /// one whose `as` an earlier step has, fails without running, so a reference to it is one to a
-/// failed step; a nested batch's steps are checked the same way.
-fn check_steps(s: &mut Session, prefix: &str, values: &[Result<Value, String>], found: &mut Vec<Failure>) -> figcraft_engine::Result<Vec<Value>> {
+/// failed step; a nested batch's steps are checked the same way. `aborts`: the batch stops at its
+/// first failed step when it runs.
+fn check_steps(
+    s: &mut Session,
+    prefix: &str,
+    values: &[Result<Value, String>],
+    aborts: bool,
+    found: &mut Vec<Failure>,
+) -> figcraft_engine::Result<Vec<Value>> {
     let steps = script_steps(values);
     // What is wrong with each step before it runs.
     let mut early: Vec<Option<String>> = steps.iter().map(|step| step.as_ref().err().cloned()).collect();
@@ -742,9 +750,9 @@ fn check_steps(s: &mut Session, prefix: &str, values: &[Result<Value, String>], 
         stand_ins.push(BatchStep { name, ..BatchStep::new("", json!({})) });
     }
     let mut scope = BatchScope::new(&stand_ins)?;
-    let mut outcomes = Vec::with_capacity(steps.len());
-    for (i, step) in steps.iter().enumerate() {
-        let outcome = match (&early[i], step) {
+    let mut check = |i: usize| -> figcraft_engine::Result<Value> {
+        let step = &steps[i];
+        Ok(match (&early[i], step) {
             (None, Ok(step)) if step.command == "command.batch" => check_batch(s, &mut scope, prefix, &step.params, found)?,
             (None, Ok(step)) => {
                 let outcome = s.batch_step_outcome(&mut scope, &step.command, &step.params)?;
@@ -759,8 +767,17 @@ fn check_steps(s: &mut Session, prefix: &str, values: &[Result<Value, String>], 
                 failure(prefix, i, &outcome, found);
                 outcome
             }
-        };
-        outcomes.push(outcome);
+        })
+    };
+    let mut outcomes = Vec::with_capacity(steps.len());
+    for i in 0..steps.len() {
+        outcomes.push(check(i)?);
+        // An aborting batch runs no step after its first failure: what those steps would write is
+        // there for the rest of the batch's checks, but not after it.
+        if aborts && outcomes[i]["ok"] == false {
+            figcraft_engine::file_access::held_writes_discarded(|| (i + 1..steps.len()).try_for_each(|j| check(j).map(|o| outcomes.push(o))))?;
+            break;
+        }
     }
     Ok(outcomes)
 }
@@ -783,7 +800,7 @@ fn check_batch(s: &mut Session, scope: &mut BatchScope, prefix: &str, params: &V
     let label = params.get("label").and_then(Value::as_str).unwrap_or("Batch");
     let (mut inner, mut failed_inside) = (Vec::new(), false);
     let checked = s.grouped(label, |s| {
-        inner = check_steps(s, &format!("{prefix}{i}."), &values, found)?;
+        inner = check_steps(s, &format!("{prefix}{i}."), &values, !continues, found)?;
         // With "abort", the first failed step fails the batch and takes it back.
         match inner.iter().find(|o| o["ok"] == false) {
             Some(first) if !continues => {

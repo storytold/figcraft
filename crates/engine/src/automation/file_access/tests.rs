@@ -884,6 +884,48 @@ fn device_names_are_told_apart() {
     }
 }
 
+/// A held write into a folder nothing may be created in fails, as the write would, and makes nothing.
+#[cfg(unix)]
+#[test]
+fn held_writes_fail_where_nothing_may_be_created() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = Fixture::new("held-locked");
+    let locked = f.0.join("root/locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    // Root may write there all the same.
+    let refused = std::fs::write(locked.join("probe"), b"x").is_err();
+    let _ = std::fs::remove_file(locked.join("probe"));
+    super::writes_held(|| {
+        assert_eq!(super::write(locked.join("out.png"), b"x").is_err(), refused);
+        assert_eq!(super::create_dir_all(locked.join("sub/deeper")).is_err(), refused);
+    });
+    assert_eq!(std::fs::read_dir(&locked).unwrap().count(), 0, "nothing was made");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Held writes tell names apart by the rules of the folder they go into, not those of the folder
+/// above it: in a folder that keeps case apart (on Windows, one marked so), `fresh.png` and
+/// `FRESH.PNG` are two names.
+#[cfg(windows)]
+#[test]
+fn held_writes_follow_their_folders_case_rules() {
+    let f = Fixture::new("held-case");
+    let dir = f.0.join("root/sensitive");
+    std::fs::create_dir(&dir).unwrap();
+    let _ = std::process::Command::new("fsutil.exe").args(["file", "setCaseSensitiveInfo"]).arg(&dir).arg("enable").output();
+    std::fs::write(dir.join("probe"), b"x").unwrap();
+    if dir.join("PROBE").exists() {
+        // Marking a folder needs rights this account lacks: nothing to tell apart here.
+        return;
+    }
+    super::writes_held(|| {
+        super::write(dir.join("fresh.png"), b"x").unwrap();
+        assert!(!super::exists(dir.join("FRESH.PNG")), "another name in this folder");
+        super::create_dir_all(dir.join("FRESH.PNG")).expect("a folder of another name");
+    });
+}
+
 #[test]
 fn sizes_read_as_a_person_says_them() {
     assert_eq!((super::size(300), super::size((12 << 20) - 5), super::size(13 << 29)), ("300 bytes".into(), "12 MB".into(), "6.5 GB".into()));

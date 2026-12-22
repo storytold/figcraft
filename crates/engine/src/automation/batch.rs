@@ -160,10 +160,16 @@ impl BatchScope {
         self.blocked.take().map(|(n, _)| n)
     }
 
-    /// Whether `v` is a valid reference to the `id` of a step that failed.
+    /// Whether `v` is a valid reference to a layer id in the result of a step that failed: its `id`,
+    /// or a path that ends in one (`children/0/id`, `ids/2`).
     pub(crate) fn refers_to_failed_id(&self, v: &Value) -> bool {
         let Value::Object(o) = v else { return false };
-        if !(o.contains_key("$step") || o.contains_key("$ref")) || o.get("field").is_some_and(|f| f != "id") {
+        let names_an_id = |field: &str| {
+            let mut segs = field.rsplit('/');
+            let last = segs.next().unwrap_or_default();
+            last == "id" || last.parse::<usize>().is_ok() && segs.next() == Some("ids")
+        };
+        if !(o.contains_key("$step") || o.contains_key("$ref")) || o.get("field").is_some_and(|f| !f.as_str().is_some_and(names_an_id)) {
             return false;
         }
         let (before, mut left) = (self.blocked.take(), MAX_EXPANDED);

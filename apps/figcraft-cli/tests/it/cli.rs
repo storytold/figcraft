@@ -354,6 +354,72 @@ fn run_check_reads_its_held_writes_and_reports_own_mistakes() {
     std::fs::remove_dir_all(&d).ok();
 }
 
+/// `run --check` checks every step of a nested batch that stops at its first failure, and what a
+/// step after that failure exports is read inside the batch but gone after it, as it never runs.
+#[test]
+fn run_check_drops_what_an_aborted_batch_would_have_written() {
+    use serde_json::{Value, json};
+    let d = tmp("run-check-abort");
+    let png = d.join("late.png");
+    let steps = json!([
+        {"command": "frame.create", "params": {"x": 0, "y": 0, "width": 10, "height": 10}},
+        {"command": "command.batch", "params": {"commands": [
+            {"command": "no.such"},
+            {"command": "frame.create", "params": {"x": 0, "y": 0, "width": 10, "height": 10}},
+            {"command": "file.export", "params": {"ids": [{"$step": 1}], "format": "png", "path": png}},
+            {"command": "image.place", "params": {"path": png}},
+            {"command": "no.later"}
+        ]}},
+        {"command": "image.place", "params": {"path": png}}
+    ]);
+    let script = d.join("s.json");
+    std::fs::write(&script, steps.to_string()).unwrap();
+    let r = bin().args(["--no-system-fonts", "run"]).arg(&script).arg("--check").output().unwrap();
+    let err = String::from_utf8_lossy(&r.stderr);
+    assert_eq!(r.status.code(), Some(1), "{err}");
+    let lines: Vec<Value> = String::from_utf8_lossy(&r.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    // The steps after the failure are checked, and the placement reads the export before it.
+    assert!(err.contains("step 1.0 (no.such)") && err.contains("step 1.4 (no.later)"), "{err}");
+    assert!(!err.contains("step 1.2") && !err.contains("step 1.3"), "{err}");
+    assert!(err.contains("step 2 (image.place)"), "the export never happened: {err}");
+    assert!(lines[0]["ok"] == true && lines[1]["ok"] == false && lines[2]["ok"] == false, "{lines:?}");
+    assert!(!png.exists(), "nothing written");
+    std::fs::remove_dir_all(&d).ok();
+}
+
+/// On Linux and the BSDs, `run --check` of an image handed to PhotoCraft leaves the folder it would
+/// write to as it was: neither made nor given other permissions.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn run_check_leaves_the_image_edit_folder_alone() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let d = tmp("run-check-image-edit");
+    let png = d.join("pic.png");
+    let make = d.join("make.json");
+    let frame = r#"{"command": "frame.create", "params": {"x": 0, "y": 0, "width": 10, "height": 10}}"#;
+    let export = serde_json::json!({"command": "file.export", "params": {"ids": [{"$step": 0}], "format": "png", "path": png}});
+    std::fs::write(&make, format!("[{frame}, {export}]")).unwrap();
+    assert!(bin().args(["--no-system-fonts", "run"]).arg(&make).status().unwrap().success());
+    let script = d.join("s.json");
+    let steps = serde_json::json!([
+        {"command": "image.place", "params": {"path": png}},
+        {"command": "image.editInPhotoCraft", "params": {"ids": [{"$step": 0}]}}
+    ]);
+    std::fs::write(&script, steps.to_string()).unwrap();
+    let (absent, present) = (d.join("absent"), d.join("present"));
+    std::fs::create_dir_all(present.join("FigCraft image edits")).unwrap();
+    let edits = present.join("FigCraft image edits");
+    std::fs::set_permissions(&edits, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for runtime in [&absent, &present] {
+        let r = bin().env("XDG_RUNTIME_DIR", runtime).args(["--no-system-fonts", "run"]).arg(&script).arg("--check").output().unwrap();
+        assert_eq!(r.status.code(), Some(0), "{}", String::from_utf8_lossy(&r.stderr));
+    }
+    assert!(!absent.exists(), "no folder was made");
+    assert_eq!(std::fs::metadata(&edits).unwrap().permissions().mode() & 0o777, 0o755, "its permissions are as they were");
+    assert_eq!(std::fs::read_dir(&edits).unwrap().count(), 0, "nothing written");
+    std::fs::remove_dir_all(&d).ok();
+}
+
 /// `run -` reads the script, JSON or JSON lines, from standard input.
 #[test]
 fn run_reads_the_script_from_standard_input() {

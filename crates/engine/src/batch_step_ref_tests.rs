@@ -459,6 +459,29 @@ fn only_a_valid_reference_to_a_failed_step_blocks() {
     assert!(error(7).contains("`$step` 99"), "a mistake after the reference to a failed step: {}", error(7));
 }
 
+/// In a check, a step that refers to a layer id inside a failed step's result (`children/0/id`,
+/// `ids/0`) still reports a mistake of its own; one without a mistake is `blockedBy`.
+#[test]
+fn a_check_reports_own_mistakes_through_id_paths() {
+    let mut s = Session::new();
+    let results = crate::file_access::writes_held(|| {
+        s.execute(
+            "command.batch",
+            &json!({"onError": "continue", "commands": [
+                {"command": "node.create", "as": "made", "params": {"type": "no-such-kind"}},
+                {"command": "node.set", "params": {"ids": [{"$ref": "made", "field": "children/0/id"}], "props": {"opacity": "lots"}}},
+                {"command": "node.set", "params": {"ids": [{"$ref": "made", "field": "children/0/id"}], "props": {"name": "x"}}},
+                {"command": "node.set", "params": {"ids": [{"$ref": "made", "field": "/ids/0"}], "props": {"opacity": "lots"}}}
+            ]}),
+        )
+    })
+    .unwrap();
+    let r = |i: usize| &results[i];
+    assert!(r(1).get("blockedBy").is_none() && r(1)["error"].as_str().unwrap().contains("opacity"), "{results}");
+    assert_eq!(r(2)["blockedBy"], 0, "{results}");
+    assert!(r(3).get("blockedBy").is_none() && r(3)["error"].as_str().unwrap().contains("opacity"), "{results}");
+}
+
 #[test]
 fn invalid_batch_policies_run_nothing() {
     for mode in [json!("skip"), json!(""), json!(true), json!(3), json!(["continue"]), json!({})] {

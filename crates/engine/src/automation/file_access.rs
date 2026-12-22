@@ -612,7 +612,7 @@ fn allow_write(path: &Path) -> Result<Option<PathBuf>> {
 }
 
 /// Run `f`, then drop what it held ([`writes_held`]): held files and folders are as before it.
-pub(crate) fn held_writes_discarded<R>(f: impl FnOnce() -> R) -> R {
+pub fn held_writes_discarded<R>(f: impl FnOnce() -> R) -> R {
     struct Restore(Vec<PathBuf>, Vec<(PathBuf, Vec<u8>)>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -632,14 +632,21 @@ fn held_key(path: &Path) -> PathBuf {
     if ignores_case(&abs) { abs.to_string_lossy().to_lowercase().into() } else { abs }
 }
 
-/// Whether the file system `abs` is on ignores case in names: the nearest folder above it that
-/// exists is found under its name in another case. Where none can tell, the system's default.
+/// Whether the folder `abs` goes into ignores case in names (each folder may have rules of its own,
+/// as on Windows): in the nearest folder above `abs` that can be listed, a name in it is found in
+/// another case. Where none can tell, the system's default.
 fn ignores_case(abs: &Path) -> bool {
-    for at in abs.ancestors().filter(|at| std::fs::metadata(at).is_ok()) {
-        let Some(name) = at.file_name().map(OsStr::to_string_lossy) else { continue };
-        let flipped: String = name.chars().map(|c| if c.is_lowercase() { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() }).collect();
-        if flipped != name {
-            return same_file::is_same_file(at, at.with_file_name(flipped)).unwrap_or(false);
+    // shortcut: a folder with no name that has letters (empty, say) defers to the one above it;
+    // ask the file system for the folder's own setting if that ever misleads a check.
+    for dir in abs.ancestors().skip(1) {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        let flipped = entries.flatten().find_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let flipped: String = name.chars().map(|c| if c.is_lowercase() { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() }).collect();
+            (flipped != name).then(|| (entry.path(), dir.join(flipped)))
+        });
+        if let Some((name, flipped)) = flipped {
+            return same_file::is_same_file(name, flipped).unwrap_or(false);
         }
     }
     cfg!(any(windows, target_os = "macos"))
@@ -722,6 +729,11 @@ fn held_folder(path: &Path, dir: &Path, create: bool) -> Result<()> {
         let Some(up) = at.parent() else { break };
         at = up;
     }
+    // A folder would be made in `at`, or a file written into it (when no folder is missing, which
+    // is the error then); `at` is on disk or held.
+    if create == missing.is_some() {
+        refuse_unwritable_folder(path, at)?;
+    }
     match missing {
         Some(missing) if !create => Err(no_folder(path, &missing)),
         _ => {
@@ -748,6 +760,24 @@ fn held_file(path: &Path, resolved: &Path, bytes: Vec<u8>) -> Result<()> {
         files.retain(|(file, _)| *file != key);
         files.push((key, bytes));
     });
+    Ok(())
+}
+
+/// Inside [`writes_held`]: refuse when nothing may be created in folder `at` (`path` is what the
+/// caller named, for the error), as making the file or folder would.
+fn refuse_unwritable_folder(path: &Path, at: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        // shortcut: only a folder no one may write to is caught (root, found through procfs, may);
+        // ownership, access lists and read-only mounts aren't predicted. Ask the OS if checks need them.
+        let root = std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0);
+        if !root && std::fs::metadata(at).is_ok_and(|m| m.is_dir() && m.permissions().mode() & 0o222 == 0) {
+            return Err(EngineError::Other(format!("{}: nothing may be created in {}", shown(path), shown(at))));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (path, at);
     Ok(())
 }
 
