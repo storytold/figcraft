@@ -137,6 +137,63 @@ fn opentype_features_change_shaping() {
     let _ = layout(&t, None, None);
 }
 
+/// `text` laid out in the synthetic font `family` with OpenType `features` set.
+fn shaped(family: &str, text: &str, features: &[(&str, bool)]) -> TextLayout {
+    let mut t = TextData::new(text);
+    t.style.font_family = family.into();
+    t.features.extend(features.iter().map(|(tag, on)| ((*tag).to_owned(), *on)));
+    layout(&t, None, None)
+}
+
+fn gids(l: &TextLayout) -> Vec<u32> {
+    l.glyphs.iter().map(|g| g.gid).collect()
+}
+
+/// Whether the synthetic font `family` is the face found for it and has `tag`.
+fn has(family: &str, tag: &[u8; 4]) -> Option<bool> {
+    find_face(family, "Regular").filter(|f| f.family == family).map(|f| f.has_feature(tag))
+}
+
+#[test]
+fn kerning_is_detected_in_gpos_and_switches_off() {
+    use crate::fontdb::fallback_tests::{kern_pair, synthetic_font_with};
+    let (kerned, plain) = ("Features Kerned", "Features Unkerned");
+    load_font_bytes(synthetic_font_with(kerned, 500, &[], &[(b"kern", kern_pair('A', 'V', -200))]));
+    load_font_bytes(synthetic_font_with(plain, 500, &[], &[]));
+    // Type settings lists Kerning only where it is detected.
+    assert_eq!(has(kerned, b"kern"), Some(true));
+    assert_eq!(has(plain, b"kern"), Some(false));
+    let on = shaped(kerned, "AVAV", &[]).width;
+    assert!(shaped(kerned, "AVAV", &[("kern", false)]).width > on, "switching kerning off spreads AV apart");
+    assert_eq!(shaped(plain, "AVAV", &[]).width, shaped(plain, "AVAV", &[("kern", false)]).width);
+}
+
+#[test]
+fn old_style_figures_are_found_and_drawn_only_in_a_font_that_has_them() {
+    use crate::fontdb::fallback_tests::{single_subst, synthetic_font_with};
+    let (with, without) = ("Figures Old Style", "Figures Lining Only");
+    load_font_bytes(synthetic_font_with(with, 500, &[(b"onum", single_subst('0'..='9', 49))], &[]));
+    load_font_bytes(synthetic_font_with(without, 500, &[], &[]));
+    assert_eq!(has(with, b"onum"), Some(true));
+    assert_eq!(has(without, b"onum"), Some(false));
+    let digits = |family: &str, onum: bool| gids(&shaped(family, "2026", &[("onum", onum)]));
+    assert_ne!(digits(with, true), digits(with, false), "old-style figures change the digits");
+    assert_eq!(digits(without, true), digits(without, false), "a font without them draws the same digits");
+}
+
+#[test]
+fn all_small_caps_turns_both_cases_and_switches_back() {
+    use crate::fontdb::fallback_tests::{single_subst, synthetic_font_with};
+    let family = "Features Small Caps";
+    let gsub = [(b"smcp", single_subst('a'..='z', -64)), (b"c2sc", single_subst('A'..='Z', 32))];
+    load_font_bytes(synthetic_font_with(family, 500, &gsub, &[]));
+    let plain = gids(&shaped(family, "Ab", &[]));
+    // The two tags Type settings' All small caps sets together.
+    let all = gids(&shaped(family, "Ab", &[("smcp", true), ("c2sc", true)]));
+    assert!(plain.iter().zip(&all).all(|(p, a)| p != a), "both letters change: {plain:?} {all:?}");
+    assert_eq!(gids(&shaped(family, "Ab", &[("smcp", false), ("c2sc", false)])), plain, "off draws the letters as before");
+}
+
 #[test]
 fn small_caps_native_or_synthesised() {
     let Some(face) = inter() else { return };

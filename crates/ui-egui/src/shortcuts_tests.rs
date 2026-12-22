@@ -17,6 +17,13 @@ fn id(v: serde_json::Value) -> NodeId {
     NodeId(v["id"].as_u64().unwrap())
 }
 
+/// The keys the user chose are the whole process's here, not each test's: a test that changes them, or presses a key
+/// another test changes, holds this while it runs, so a Reset all in one never lands in the middle of another.
+pub(crate) fn user_keys() -> std::sync::MutexGuard<'static, ()> {
+    static USER_KEYS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    USER_KEYS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 pub(crate) fn press(u: &mut Ui, key: Key, modifiers: Modifiers) {
     u.frame(vec![
         Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers },
@@ -110,7 +117,7 @@ fn shift_digits_zoom() {
     let v = &u.app.session.ds().unwrap().view;
     // Centred in the canvas above the bottom toolbar: the page centre sits half the toolbar's strip lower.
     // The strip is the canvas's bottom edge less the pill's top, worked out here, not read back.
-    let strip = f64::from(u.app.canvas.rect.max.y - crate::toolbar::pill_rect(u.app.canvas.rect, 0.0).min.y);
+    let strip = f64::from(u.app.canvas.rect.max.y - crate::toolbar::pill_rect(u.app.canvas.rect, u.app.canvas.rect, 0.0).min.y);
     assert!(strip > 20.0 && strip < 200.0, "the pill is a toolbar's height: {strip}");
     assert!((v.bottom_inset - strip).abs() < 1e-3, "the app gives the engine the pill's strip: {} vs {strip}", v.bottom_inset);
     let expect_cy = 40.0 + strip / 2.0 / v.zoom;
@@ -238,4 +245,49 @@ fn the_toolbar_strip_is_zero_when_the_interface_is_hidden() {
     u.app.session.ds_mut().unwrap().view.ui_hidden = true;
     u.frame(vec![]);
     assert_eq!(u.app.session.ds().unwrap().view.bottom_inset, 0.0, "hidden");
+}
+
+/// Puts these commands' default keys back when the test ends, a failing one too.
+struct DefaultKeys<'a>(&'a mut Ui, &'static [&'static str]);
+
+impl Drop for DefaultKeys<'_> {
+    fn drop(&mut self) {
+        for id in self.1 {
+            self.0.app.run("pref.shortcut", json!({"id": id, "reset": true}));
+        }
+    }
+}
+
+/// A copy event (Cmd/Ctrl+C delivered on its own, without its key) runs what the chord does in the
+/// file in front: a design file's binding in a design file, never on a board.
+#[test]
+fn a_copy_event_runs_the_chords_binding_for_the_file_in_front() {
+    let _keys = user_keys();
+    let mut s = Session::new();
+    let mut variants = Vec::new();
+    let mut bgs = Vec::new();
+    for (k, name) in ["Size=S", "Size=L"].into_iter().enumerate() {
+        let f = id(s.execute("frame.create", &json!({"x": k * 200, "y": 0, "width": 120, "height": 40, "name": name})).unwrap());
+        bgs.push(id(s
+            .execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 120, "height": 40, "parent": f, "props": {"name": "Bg"}}))
+            .unwrap()));
+        variants.push(id(s.execute("component.create", &json!({"ids": [f]})).unwrap()));
+    }
+    s.execute("component.combineVariants", &json!({"ids": variants})).unwrap();
+    s.execute("select.set", &json!({"ids": [bgs[0]]})).unwrap();
+    let mut u = Ui::new(s);
+    let u = DefaultKeys(&mut u, &["select.matchingVariants", "edit.copy"]);
+    u.0.app.run("pref.shortcut", json!({"id": "select.matchingVariants", "keys": ["Cmd+C"], "replace": true})).unwrap();
+
+    u.0.frame_with(vec![Event::Copy], Modifiers::COMMAND);
+    assert_eq!(u.0.app.session.selection(), bgs, "in a design file the chord's design binding ran");
+    assert!(u.0.app.session.clipboard.nodes.is_empty(), "and nothing was copied");
+
+    u.0.app.run("file.newBoard", json!({})).unwrap();
+    let sticky = id(u.0.app.session.execute("board.sticky", &json!({"x": 0, "y": 0})).unwrap());
+    u.0.app.session.execute("select.set", &json!({"ids": [sticky]})).unwrap();
+    u.0.frame(vec![]);
+    u.0.frame_with(vec![Event::Copy], Modifiers::COMMAND);
+    assert_eq!(u.0.app.session.selection(), [sticky], "on a board the design binding stays out");
+    assert!(!u.0.app.session.clipboard.nodes.is_empty(), "and the copy event copies");
 }

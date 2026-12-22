@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use figcraft_color::{BlendMode, Color, Paint, PaintKind};
+use figcraft_color::{BlendMode, Color, Gradient, Hsb, Paint, PaintKind};
 use figcraft_doc::{
     CollectionId, DesignPreset, Document, Effect, EffectKind, LayoutMode, ModeId, Node, NodeId, NodeKind, Shadow, Sizing, StrokeAlign,
     TextAutoResize, TextData, VariableValue,
@@ -673,18 +673,20 @@ impl Ctx<'_> {
             NodeKind::Text(t) => t.style.fills.as_deref().unwrap_or(&n.fills),
             _ => &n.fills,
         };
-        let fills_gradient = fills.iter().any(|p| p.visible && matches!(&p.kind, PaintKind::Gradient(_)));
-        let strokes_gradient = n.strokes.iter().any(|p| p.visible && matches!(&p.kind, PaintKind::Gradient(_)));
+        // Any gradient on text is reported. A shape's gradient is reported when it goes from one
+        // hue to another: a ramp of one colour (metal, a tinted shade) is shading, not a wash.
+        let tell = |p: &Paint| p.visible && matches!(&p.kind, PaintKind::Gradient(g) if is_text || changes_hue(g));
         let run_gradient = match &n.kind {
-            NodeKind::Text(t) => t
-                .runs
-                .iter()
-                .any(|r| r.style.fills.as_ref().is_some_and(|paints| paints.iter().any(|p| p.visible && matches!(&p.kind, PaintKind::Gradient(_))))),
+            NodeKind::Text(t) => t.runs.iter().any(|r| r.style.fills.as_ref().is_some_and(|paints| paints.iter().any(tell))),
             _ => false,
         };
-        if fills_gradient || strokes_gradient || run_gradient {
-            let id = if is_text { "color.gradient-text" } else { "color.gradient" };
-            self.push(id, n.id, path, "Painted with a gradient (a hue-to-hue wash is the usual AI tell)".into(), None);
+        if fills.iter().any(tell) || n.strokes.iter().any(tell) || run_gradient {
+            let (id, message) = if is_text {
+                ("color.gradient-text", "Painted with a gradient (a hue-to-hue wash is the usual AI tell)")
+            } else {
+                ("color.gradient", "Painted with a gradient that changes hue (a hue-to-hue wash is the usual AI tell)")
+            };
+            self.push(id, n.id, path, message.into(), None);
         }
         // A hairline border is for container-like shapes; an icon's stroke is its whole drawing,
         // so full opacity is the intent there, not a stray border.
@@ -1123,10 +1125,13 @@ fn border_is_strong(doc: &Document, n: &Node) -> bool {
     let Some(c) = p.solid_color() else { return p.opacity > 0.12 };
     // An inside stroke sits on the layer's own fill; centre and outside strokes sit on what is
     // behind it. Default strokes are inside, so a border on a dark panel is judged on that panel.
-    let bg = if n.stroke.align == StrokeAlign::Inside { solid_fill(n).or_else(|| backdrop(doc, n)) } else { backdrop(doc, n) };
-    match bg {
-        Some(bg) => blend(c, bg).contrast(bg) > 1.5,
-        None => c.a > 0.12,
+    let own = (n.stroke.align == StrokeAlign::Inside).then(|| opaque_paint(solid_fill(n), n)).flatten();
+    let stands_out = |bg: Color| blend(c, bg).contrast(bg) > 1.5;
+    match own.or_else(|| behind_in(doc, n, None)) {
+        Some(Behind::Known(bg)) => stands_out(bg),
+        // A hairline close to every colour of the gradient under it is as quiet as on a solid.
+        Some(Behind::Ramp(colors)) => colors.into_iter().any(stands_out),
+        Some(Behind::Unknown) | None => c.a > 0.12,
     }
 }
 
@@ -1134,6 +1139,22 @@ fn border_is_strong(doc: &Document, n: &Node) -> bool {
 pub(super) fn blend(fg: Color, bg: Color) -> Color {
     let a = fg.a;
     Color::new(fg.r * a + bg.r * (1.0 - a), fg.g * a + bg.g * (1.0 - a), fg.b * a + bg.b * (1.0 - a), 1.0)
+}
+
+/// How far apart on the colour wheel the stops of a gradient can be, in degrees, and still read
+/// as one colour lit unevenly.
+const ONE_HUE_DEGREES: f32 = 30.0;
+/// Below this chroma a stop is a white, grey or black: it has no hue to wash from.
+const NEUTRAL_CHROMA: f32 = 0.06;
+
+/// Whether the coloured stops of a gradient need more than [`ONE_HUE_DEGREES`] of the wheel.
+fn changes_hue(g: &Gradient) -> bool {
+    let mut hues: Vec<f32> = g.stops.iter().filter(|s| chroma(s.color) >= NEUTRAL_CHROMA).map(|s| Hsb::from_color(s.color).h).collect();
+    hues.sort_by(f32::total_cmp);
+    let (Some(first), Some(last)) = (hues.first(), hues.last()) else { return false };
+    // The smallest arc holding every hue is the circle less the widest empty stretch.
+    let widest_gap = hues.windows(2).map(|w| w[1] - w[0]).fold(first + 360.0 - last, f32::max);
+    360.0 - widest_gap > ONE_HUE_DEGREES
 }
 
 fn chroma(c: Color) -> f32 {
@@ -1235,8 +1256,23 @@ fn text_color_in(doc: &Document, n: &Node, t: &TextData, overrides: &BTreeMap<Co
 /// What lies directly behind a layer, or why it cannot be sampled.
 enum Behind {
     Known(Color),
-    /// A gradient, image, translucency or partial cover: the audit does not guess.
+    /// An opaque gradient, as the colours of its stops.
+    Ramp(Vec<Color>),
+    /// An image, translucency or partial cover: the audit does not guess.
     Unknown,
+}
+
+/// What `n`'s own fill puts under its content: its `solid` colour, else an opaque gradient.
+fn opaque_paint(solid: Option<Color>, n: &Node) -> Option<Behind> {
+    if let Some(c) = solid {
+        return Some(Behind::Known(c));
+    }
+    let p = n.fills.iter().rev().find(|p| p.visible)?;
+    if !matches!(n.blend, BlendMode::Normal | BlendMode::PassThrough) || p.blend != BlendMode::Normal || p.opacity < 0.95 {
+        return None;
+    }
+    let PaintKind::Gradient(g) = &p.kind else { return None };
+    (!g.stops.is_empty() && g.stops.iter().all(|s| s.color.a >= 0.95)).then(|| Behind::Ramp(g.stops.iter().map(|s| s.color).collect()))
 }
 
 /// The first opaque solid behind a layer. At each ancestor level, look at the siblings painted
@@ -1249,6 +1285,14 @@ pub(crate) fn backdrop(doc: &Document, n: &Node) -> Option<Color> {
 
 /// [`backdrop`], resolving bound colours in `overrides` when given.
 fn backdrop_in(doc: &Document, n: &Node, overrides: Option<&BTreeMap<CollectionId, ModeId>>) -> Option<Color> {
+    match behind_in(doc, n, overrides)? {
+        Behind::Known(c) => Some(c),
+        Behind::Ramp(_) | Behind::Unknown => None,
+    }
+}
+
+/// What is painted under a layer, when anything is.
+fn behind_in(doc: &Document, n: &Node, overrides: Option<&BTreeMap<CollectionId, ModeId>>) -> Option<Behind> {
     let target = doc.world_bounds(n.id)?;
     let mut current = n.id;
     for _ in 0..256 {
@@ -1258,19 +1302,18 @@ fn backdrop_in(doc: &Document, n: &Node, overrides: Option<&BTreeMap<CollectionI
         if parent.opacity < 0.99 {
             return None;
         }
-        match sibling_behind(doc, parent, current, target, overrides) {
-            Some(Behind::Known(c)) => return Some(c),
-            Some(Behind::Unknown) => return None,
-            None => {}
+        if let Some(behind) = sibling_behind(doc, parent, current, target, overrides) {
+            return Some(behind);
         }
         if let NodeKind::Page { background, .. } = &parent.kind {
-            return if background.a >= 0.95 { Some(*background) } else { None };
+            return (background.a >= 0.95).then_some(Behind::Known(*background));
         }
         if parent.fills.iter().any(|p| p.visible) {
-            return match overrides {
+            let solid = match overrides {
                 Some(modes) => solid_fill_in(doc, parent, modes),
                 None => solid_fill(parent),
             };
+            return opaque_paint(solid, parent);
         }
         current = parent_id;
     }
@@ -1344,10 +1387,7 @@ fn paint_behind(
         Some(modes) => solid_fill_in(doc, node, modes),
         None => solid_fill(node),
     };
-    Some(match color {
-        Some(c) => Behind::Known(c),
-        None => Behind::Unknown,
-    })
+    Some(opaque_paint(color, node).unwrap_or(Behind::Unknown))
 }
 
 fn overlaps(b: figcraft_geom::Rect, target: figcraft_geom::Rect) -> bool {

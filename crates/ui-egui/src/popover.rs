@@ -30,6 +30,9 @@ const TITLE_LEFT: f32 = 16.0;
 const CLOSE_RIGHT: f32 = 8.0;
 /// The X's button (the icon is inset in it).
 const CLOSE: f32 = 24.0;
+/// A header tab's label is inset this far in its button, which starts this far after the title.
+const TAB_PAD: f32 = 6.0;
+const TAB_GAP: f32 = 6.0;
 /// The slot's default margin inside the panel.
 const SLOT_PAD: f32 = 16.0;
 /// A lifted popover keeps this much screen under it; it stays [`EDGE`] inside the others.
@@ -81,6 +84,11 @@ pub struct Popover {
     id: Id,
     /// The header's line.
     pub title: String,
+    /// A second view's name after the title (the colour picker's "Libraries"): a button in the
+    /// header that [`Popover::show`] reports in `tab_clicked`.
+    pub tab: Option<String>,
+    /// The `tab` was clicked on the last [`Popover::show`].
+    pub tab_clicked: bool,
     width: f32,
     pad: f32,
     surface: Surface,
@@ -110,6 +118,8 @@ impl Popover {
         Self {
             id,
             title: title.into(),
+            tab: None,
+            tab_clicked: false,
             width: WIDTH,
             pad: SLOT_PAD,
             surface: Surface::Panel,
@@ -198,8 +208,24 @@ impl Popover {
             let handle = Rect::from_min_max(header.min, pos2(close_rect.min.x - 6.0, header.max.y));
             let drag = ui.interact(handle, self.id.with("drag"), Sense::drag());
             let font = semibold(11.0);
-            let title = widgets::elide_font(ui, &self.title, (handle.width() - TITLE_LEFT - 8.0).max(0.0), font.clone());
-            ui.painter().text(pos2(header.min.x + TITLE_LEFT, header.center().y), Align2::LEFT_CENTER, title, font, header_text(t, dark));
+            let tab = self.tab.as_ref().map(|tab| ui.painter().layout_no_wrap(tab.clone(), font.clone(), Color32::PLACEHOLDER));
+            let tab_w = tab.as_ref().map_or(0.0, |g| g.size().x + 2.0 * TAB_PAD + TAB_GAP);
+            let title = widgets::elide_font(ui, &self.title, (handle.width() - TITLE_LEFT - 8.0 - tab_w).max(0.0), font.clone());
+            let title = ui.painter().text(pos2(header.min.x + TITLE_LEFT, header.center().y), Align2::LEFT_CENTER, title, font, header_text(t, dark));
+            self.tab_clicked = false;
+            if let (Some(galley), Some(label)) = (tab, self.tab.as_deref()) {
+                // Over the drag handle, so its presses are the tab's.
+                let r =
+                    Rect::from_min_size(pos2(title.max.x + TAB_GAP, header.center().y - CLOSE / 2.0), vec2(galley.size().x + 2.0 * TAB_PAD, CLOSE));
+                let resp = ui.interact(r, self.id.with("tab"), Sense::click());
+                crate::a11y::tab(&resp, label, false);
+                if resp.hovered() {
+                    ui.painter().rect_filled(r, CornerRadius::same(5), if dark { Color32::from_white_alpha(20) } else { t.hover });
+                }
+                let color = if resp.hovered() || dark { header_text(t, dark) } else { t.text_secondary };
+                ui.painter().galley(pos2(r.min.x + TAB_PAD, r.center().y - galley.size().y / 2.0), galley, color);
+                self.tab_clicked = resp.clicked();
+            }
             close = close_button(ui, self.id.with("close"), close_rect, dark, t);
             // 2. The header drags the panel (grabbed where the press landed, so the first frame of
             // a fast drag counts too); the X keeps its own clicks.

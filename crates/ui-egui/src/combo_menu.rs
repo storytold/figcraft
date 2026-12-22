@@ -1,5 +1,5 @@
 //! The searchable drop-down menus under a field FigCraft draws itself (the font family picker, the
-//! component swap menu): a menu that offers its contents the full height on every pass, so a list
+//! component swap, slot and preferred components menus): a menu that offers its contents the full height on every pass, so a list
 //! that shrank while it was open (a search with no matches) grows back (egui#5225), with a header
 //! (the search field) that stays in place above the scrolled list.
 
@@ -62,6 +62,28 @@ impl<'a> Menu<'a> {
     /// vertical scroll area: give it rows, not a scroll area of its own.
     pub(crate) fn show_ui_with_header<H, R>(self, header: impl FnOnce(&mut Ui) -> H, list: impl FnOnce(&mut Ui, H) -> R) -> Option<R> {
         self.show(header, |scroll, ui, h| scroll.show(ui, |ui| list(ui, h)).inner)
+    }
+
+    /// Like [`Self::show_ui_with_header`], with `footer` (rows such as commands) under the list,
+    /// which stays in place too: the list scrolls in what the header and the footer leave. Returns
+    /// what `list` and `footer` returned.
+    pub(crate) fn show_ui_with_header_and_footer<H, R, F>(
+        self,
+        header: impl FnOnce(&mut Ui) -> H,
+        list: impl FnOnce(&mut Ui, H) -> R,
+        footer: impl FnOnce(&mut Ui) -> F,
+    ) -> Option<(R, F)> {
+        let ctx = self.ctx.clone();
+        let key = self.popup.get_id().with("figcraft-menu-footer");
+        self.show(header, move |scroll, ui, h| {
+            // The footer's height on the last pass (its rows don't change while the menu is open).
+            let footer_h = ctx.data(|d| d.get_temp::<f32>(key)).unwrap_or(0.0);
+            let r = scroll.max_height((ui.available_height() - footer_h).max(0.0)).show(ui, |ui| list(ui, h)).inner;
+            let f = ui.scope(footer);
+            let h = f.response.rect.height() + ui.spacing().item_spacing.y;
+            ctx.data_mut(|d| d.insert_temp(key, h));
+            (r, f.inner)
+        })
     }
 
     /// Like [`Self::show_ui_with_header`], with a list of `total_rows(&header's)` rows, each

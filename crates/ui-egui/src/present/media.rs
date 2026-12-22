@@ -8,18 +8,26 @@ use figcraft_doc::proto::{MAX_VIDEO_SECS, VideoOp};
 
 use super::{Document, NodeId, OverlayState, Presenter, Trigger, Value, json};
 
-/// A video layer's playback after an action changed it.
-#[derive(Clone, Copy, Debug)]
+/// A video layer's playback after an action changed it. `playhead` is `None` until an action
+/// moves, plays or pauses the video, and `muted` until one mutes or unmutes it: until then each
+/// video fill keeps its own options for that.
+#[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Media {
-    pub(super) playhead: Playhead,
-    pub(super) muted: bool,
+    pub(super) playhead: Option<Playhead>,
+    pub(super) muted: Option<bool>,
 }
 
 /// Layer `id`'s first video fill, with its length and the seconds a frame shows.
 fn video(doc: &Document, id: NodeId) -> Option<(&ImagePaint, f64, f64)> {
-    doc.node(id)?.fills.iter().find_map(|p| match &p.kind {
+    videos(doc, id).next().map(|(_, img, total, frame)| (img, total, frame))
+}
+
+/// Layer `id`'s video fills, each with its place among the fills, its length and the seconds a
+/// frame shows.
+fn videos(doc: &Document, id: NodeId) -> impl Iterator<Item = (usize, &ImagePaint, f64, f64)> {
+    doc.node(id).into_iter().flat_map(|n| n.fills.iter().enumerate()).filter_map(|(k, p)| match &p.kind {
         PaintKind::Image(img) => {
-            figcraft_render::images::video_timing(&img.image, doc.images.get(&img.image)).map(|(total, frame)| (img, total, frame))
+            figcraft_render::images::video_timing(&img.image, doc.images.get(&img.image)).map(|(total, frame)| (k, img, total, frame))
         }
         _ => None,
     })
@@ -75,9 +83,12 @@ impl Presenter {
         self.media_seen.extend(seen);
     }
 
-    /// Layer `id`'s playback: as an action left it, else as its first video fill starts.
-    fn media_of(&self, img: &ImagePaint, id: NodeId) -> Media {
-        self.media.get(&id).copied().unwrap_or(Media { playhead: Playhead { offset: 0.0, playing: img.video.autoplay }, muted: img.video.muted })
+    /// Video fill `img` of layer `id`: its playhead and whether it is muted, as an action left the
+    /// layer, else as the fill's own options start it.
+    fn media_of(&self, img: &ImagePaint, id: NodeId) -> (Playhead, bool) {
+        let m = self.media.get(&id);
+        let playhead = m.and_then(|m| m.playhead).unwrap_or(Playhead { offset: 0.0, playing: img.video.autoplay });
+        (playhead, m.and_then(|m| m.muted).unwrap_or(img.video.muted))
     }
 
     /// Run video action `op` on layer `dest`'s video (`n`: the seconds a skip takes). False when
@@ -85,11 +96,12 @@ impl Presenter {
     pub(super) fn video_action(&mut self, doc: &Document, dest: NodeId, op: VideoOp, n: f64, now: f64) -> bool {
         let Some((img, total, _)) = video(doc, dest) else { return false };
         let t = self.media_clock(doc, dest, now);
-        let mut m = self.media_of(img, dest);
+        let (playhead, muted) = self.media_of(img, dest);
+        let mut m = self.media.get(&dest).copied().unwrap_or_default();
         // It ran to its end and stopped there (it doesn't loop).
-        let ended = !img.video.looping && m.playhead.time(t) >= total;
+        let ended = !img.video.looping && playhead.time(t) >= total;
         let mut shown = img.clone();
-        shown.video.playhead = Some(m.playhead);
+        shown.video.playhead = Some(playhead);
         let Some((at, playing)) = figcraft_render::images::video_at(&shown, doc.images.get(&img.image), t) else { return false };
         let at = at.rem_euclid(total);
         let n = secs(n);
@@ -103,18 +115,18 @@ impl Presenter {
             VideoOp::SkipBackward => (seek(at - n), playing),
             VideoOp::SkipTo => (seek(n), playing),
             VideoOp::MuteUnmute | VideoOp::Mute | VideoOp::Unmute => {
-                m.muted = match op {
+                m.muted = Some(match op {
                     VideoOp::Mute => true,
                     VideoOp::Unmute => false,
-                    _ => !m.muted,
-                };
+                    _ => !muted,
+                });
                 self.media.insert(dest, m);
                 return true;
             }
         };
         // Played again, a video that stopped at its end starts over; a skip goes where it says.
         let pos = if play && ended && matches!(op, VideoOp::Play | VideoOp::PlayPause) { 0.0 } else { pos };
-        m.playhead = Playhead { offset: if play { pos - t } else { pos }, playing: play };
+        m.playhead = Some(Playhead { offset: if play { pos - t } else { pos }, playing: play });
         self.media.insert(dest, m);
         // Where the action took it counts as seen: a skip past a trigger's time doesn't fire it.
         if let Some(n) = doc.node(dest) {
@@ -139,7 +151,7 @@ impl Presenter {
         };
         let (img, total, _) = video(doc, id)?;
         let mark = mark.unwrap_or(total);
-        let raw = self.media_of(img, id).playhead.time(self.media_clock(doc, id, now)).max(0.0);
+        let raw = self.media_of(img, id).0.time(self.media_clock(doc, id, now)).max(0.0);
         Some(match () {
             _ if raw < mark => 0,
             _ if !img.video.looping => 1,
@@ -168,13 +180,14 @@ impl Presenter {
         did
     }
 
-    /// The playheads the actions set, onto the display copy's video fills.
+    /// The playheads the actions set, onto the display copy's video fills (a layer only muted
+    /// keeps each fill playing by its own options).
     pub(super) fn apply_media(&self, d: &mut Document) {
-        for (id, m) in &self.media {
+        for (id, playhead) in self.media.iter().filter_map(|(id, m)| Some((id, m.playhead?))) {
             let Ok(n) = d.get_mut(*id) else { continue };
             for p in &mut n.fills {
                 if let PaintKind::Image(img) = &mut p.kind {
-                    img.video.playhead = Some(m.playhead);
+                    img.video.playhead = Some(playhead);
                 }
             }
         }
@@ -182,22 +195,25 @@ impl Presenter {
 }
 
 impl Presenter {
-    /// The videos on the screen shown and its open overlays, for `ui.inspect`: where each is,
-    /// whether it plays and whether it is muted (state only: no sound is played).
+    /// The video fills on the screen shown and its open overlays, for `ui.inspect`: the layer and
+    /// the fill's place among its fills, where it is, whether it plays and whether it is muted
+    /// (state only: no sound is played). Each fill plays by its own options until an action on
+    /// its layer sets the layer's playback.
     pub(super) fn media_json(&self) -> Value {
         let Some(doc) = self.doc.as_ref() else { return Value::Null };
         let videos: Vec<Value> = self
             .media_roots()
             .into_iter()
             .flat_map(|root| doc.subtree(root))
-            .filter_map(|id| {
+            .flat_map(|id| {
                 let t = self.media_clock(doc, id, self.clock);
-                let (img, ..) = video(doc, id)?;
-                let m = self.media_of(img, id);
-                let mut shown = img.clone();
-                shown.video.playhead = Some(m.playhead);
-                let (at, playing) = figcraft_render::images::video_at(&shown, doc.images.get(&img.image), t)?;
-                Some(json!({"id": id, "time": at, "playing": playing, "muted": m.muted, "sound": false}))
+                videos(doc, id).filter_map(move |(k, img, ..)| {
+                    let (playhead, muted) = self.media_of(img, id);
+                    let mut shown = img.clone();
+                    shown.video.playhead = Some(playhead);
+                    let (at, playing) = figcraft_render::images::video_at(&shown, doc.images.get(&img.image), t)?;
+                    Some(json!({"id": id, "fill": k, "time": at, "playing": playing, "muted": muted, "sound": false}))
+                })
             })
             .collect();
         json!(videos)

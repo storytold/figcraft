@@ -11,10 +11,13 @@ use serde_json::json;
 
 use crate::a11y::Tip;
 use crate::colorpicker::PickerTarget;
-use crate::i18n::tr;
+use crate::i18n::{tr, trn};
 use crate::icons::{self, Icon};
 use crate::theme::Tokens;
 use crate::{FigApp, widgets};
+
+/// Rows listed before "See all n colors" stands in for the rest of a longer list.
+const FIRST_ROWS: usize = 3;
 
 #[derive(Clone)]
 struct Cache {
@@ -22,6 +25,14 @@ struct Cache {
     doc: Arc<Document>,
     ids: Vec<NodeId>,
     colors: Arc<Vec<SelectionColor>>,
+}
+
+/// The selection whose full list "See all n colors" opened, and the last frame it was shown.
+#[derive(Clone)]
+struct SeeAll {
+    document: u64,
+    ids: Vec<NodeId>,
+    frame: u64,
 }
 
 #[derive(Clone)]
@@ -86,9 +97,26 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Arc<Document>, ids: &[NodeId
         ui.data_mut(|d| d.remove::<OpacityScrub>(scrub_key));
     }
     let scrubbing = ui.data(|d| d.get_temp::<OpacityScrub>(scrub_key));
+    // "See all" holds while this section keeps showing the same selection of the same document: a
+    // frame without the section (nothing selected, another tab) or another selection closes it.
+    let all_key = Id::unique("selection_colors_all");
+    let frame = ui.ctx().cumulative_frame_nr();
+    let opened = ui.data_mut(|d| {
+        let keep = d.get_temp::<SeeAll>(all_key).filter(|s| s.document == uid && s.ids == ids && frame <= s.frame + 1);
+        let opened = keep.is_some();
+        match keep {
+            Some(s) => {
+                d.insert_temp(all_key, SeeAll { frame, ..s });
+            }
+            None => d.remove::<SeeAll>(all_key),
+        };
+        opened
+    });
+    let all = colors.len() <= FIRST_ROWS || opened;
+    let shown = if all { &colors[..] } else { &colors[..FIRST_ROWS] };
     ui.add_enabled_ui(!interacting || scrubbing.is_some(), |ui| {
-        egui::ScrollArea::vertical().id_salt("selection_colors_rows").max_height(240.0).show_rows(ui, 32.0, colors.len(), |ui, range| {
-            for group in &colors[range] {
+        egui::ScrollArea::vertical().id_salt("selection_colors_rows").max_height(240.0).show_rows(ui, 32.0, shown.len(), |ui, range| {
+            for group in &shown[range] {
                 ui.push_id((&group.targets, "selection_color"), |ui| {
                     crate::right::row(ui, 32.0, |ui| {
                         let linked_name = group
@@ -193,6 +221,14 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Arc<Document>, ids: &[NodeId
                 });
             }
         });
+        if !all {
+            crate::right::row(ui, 32.0, |ui| {
+                let label = trn("See all {n} colors", colors.len(), &[]);
+                if ui.add(egui::Button::new(egui::RichText::new(label).font(crate::theme::regular(11.0)).color(t.text)).frame(false)).clicked() {
+                    ui.data_mut(|d| d.insert_temp(all_key, SeeAll { document: uid, ids: ids.to_vec(), frame }));
+                }
+            });
+        }
     });
     ui.add_space(8.0);
     widgets::separator(ui);
@@ -324,6 +360,39 @@ mod tests {
         assert!(p.ctx.data(|d| d.get_temp::<Cache>(key)).is_none());
         p.app.session.cancel_interaction().unwrap();
         assert!(p.frame(vec![]).iter().any(|(s, _)| s == "FF0000"));
+    }
+
+    /// Three colours are all listed; from four, the first three are and "See all n colors" opens the
+    /// rest until the selection changes.
+    #[test]
+    fn more_than_three_colors_wait_behind_see_all_until_the_selection_changes() {
+        let (mut p, a, b) = Panel::new();
+        let hexes = ["FF0000", "0000FF", "00FF00", "FFFF00"];
+        let rows = |texts: &[(String, Pos2)]| texts.iter().filter(|(s, _)| hexes.contains(&s.as_str())).count();
+        let see_all = |texts: &[(String, Pos2)]| texts.iter().find(|(s, _)| s.starts_with("See all")).cloned();
+        let mut ids = vec![a, b];
+        for color in ["#00ff00", "#ffff00"] {
+            let value = p.app.run("shape.rectangle", json!({"width":40,"height":40,"props":{"fill":color}})).unwrap();
+            ids.push(NodeId(value["id"].as_u64().unwrap()));
+            p.app.run("select.set", json!({"ids":ids}));
+            let texts = p.frame(vec![]);
+            assert_eq!(rows(&texts), ids.len().min(3));
+            assert_eq!(see_all(&texts).map(|(s, _)| s), (ids.len() > 3).then(|| "See all 4 colors".to_string()));
+        }
+        let (_, pos) = see_all(&p.frame(vec![])).unwrap();
+        p.click(pos);
+        let texts = p.frame(vec![]);
+        assert_eq!(rows(&texts), 4);
+        assert!(see_all(&texts).is_none());
+        assert_eq!(rows(&p.frame(vec![])), 4, "the full list stays open while the selection does");
+        p.app.run("select.set", json!({"ids":[ids[3], ids[2], a, b]}));
+        assert!(see_all(&p.frame(vec![])).is_some(), "another selection starts short again");
+        let (_, pos) = see_all(&p.frame(vec![])).unwrap();
+        p.click(pos);
+        p.app.run("select.set", json!({"ids":[]}));
+        p.frame(vec![]);
+        p.app.run("select.set", json!({"ids":[ids[3], ids[2], a, b]}));
+        assert!(see_all(&p.frame(vec![])).is_some(), "selecting the same layers again starts short");
     }
 
     #[test]

@@ -13,6 +13,7 @@ pub mod layout;
 pub mod library;
 pub mod lists;
 pub mod page;
+pub mod projects;
 pub mod props;
 pub mod proto;
 pub mod proto_actions;
@@ -85,6 +86,7 @@ fn registry() -> &'static Registry {
         list.extend(section::specs());
         list.extend(layout::specs());
         list.extend(file::specs());
+        list.extend(projects::specs());
         list.extend(page::specs());
         list.extend(view::specs());
         list.extend(crate::keymap::specs());
@@ -96,6 +98,7 @@ fn registry() -> &'static Registry {
         list.extend(image::specs());
         list.extend(variables::specs());
         list.extend(variables_io::specs());
+        list.extend(crate::assets::variable_suggest::specs());
         list.extend(component::specs());
         list.extend(library::specs());
         list.extend(proto::specs());
@@ -109,6 +112,7 @@ fn registry() -> &'static Registry {
         list.extend(crate::devinspect::specs());
         list.extend(crate::design_context::specs());
         list.extend(crate::asset_handoff::specs());
+        list.extend(crate::uno_export::specs());
         list.extend(crate::responsive::specs());
         list.extend(crate::visual_compare::specs());
         list.extend(crate::component_codegen::specs());
@@ -122,21 +126,28 @@ fn registry() -> &'static Registry {
         list.extend(crate::collab::specs());
         list.extend(crate::branches::specs());
         list.extend(crate::plugins::specs());
+        list.extend(crate::plugin_store::specs());
         list.extend(crate::plugin_directory::specs());
         list.extend(crate::widgets::specs());
         list.extend(crate::live::specs());
+        list.extend(crate::agent::specs());
         list.extend(crate::online::specs());
         list.extend(crate::invite_links::specs());
         list.extend(crate::templates::specs());
         list.extend(crate::restore::specs());
+        list.extend(crate::tab_groups::specs());
         list.extend(crate::datafill::specs());
         list.extend(crate::textfit::specs());
+        list.extend(crate::markdown_doc::specs());
         list.extend(crate::board::specs());
         list.extend(crate::board::tape_specs());
+        list.extend(crate::board::sticker_specs());
         list.extend(facilitate::specs());
         list.extend(crate::board_grid::specs());
+        list.extend(crate::timer_music::specs());
         list.extend(crate::board_table::specs());
         list.extend(crate::board_templates::specs());
+        list.extend(crate::board_mermaid::specs());
         let mut index = HashMap::new();
         for (i, s) in list.iter().enumerate() {
             if index.insert(s.id, i).is_some() {
@@ -156,6 +167,75 @@ pub fn all_commands() -> &'static [CommandSpec] {
 pub fn find_command(id: &str) -> Option<&'static CommandSpec> {
     let r = registry();
     r.index.get(id).and_then(|i| r.list.get(*i))
+}
+
+/// Verbs a caller guessing a command id says for the same thing (`page.create` is `page.add`).
+const VERB_SYNONYMS: &[&[&str]] = &[
+    &["create", "add", "new", "make", "insert"],
+    &["delete", "remove", "destroy", "erase"],
+    &["get", "inspect", "info", "read", "describe"],
+    &["set", "update", "modify", "change"],
+    &["find", "search", "query", "lookup"],
+    &["duplicate", "copy", "clone"],
+];
+
+/// Namespaces a caller guessing a command id takes for one another (`node.delete` is `edit.delete`).
+const NAMESPACE_SYNONYMS: &[&[&str]] = &[&["node", "edit", "layer", "layers", "nodes"], &["doc", "document", "file"]];
+
+/// What separates `a` from `b`: 0 when they are one word or synonyms in `groups`, 1 when one starts
+/// with the other, else their edit distance.
+fn word_distance(a: &str, b: &str, groups: &[&[&str]]) -> usize {
+    if a == b || groups.iter().any(|g| g.contains(&a) && g.contains(&b)) {
+        return 0;
+    }
+    if a.len().min(b.len()) >= 3 && (a.starts_with(b) || b.starts_with(a)) {
+        return 1;
+    }
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut diag = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let next = (row[j + 1] + 1).min(row[j] + 1).min(diag + usize::from(ca != *cb));
+            diag = row[j + 1];
+            row[j + 1] = next;
+        }
+    }
+    row.last().copied().unwrap_or_default()
+}
+
+/// Up to three registered command ids close to the unknown `id`: a typo, a synonym of its verb
+/// or its namespace, or the namespace left out (`node.delete` → `edit.delete`).
+fn similar_commands(id: &str) -> Vec<&'static str> {
+    // No command id is this long; the cap bounds the edit-distance work for an oversized guess.
+    if id.len() > 100 {
+        return Vec::new();
+    }
+    let id = id.trim().to_ascii_lowercase();
+    let (ns, verb) = id.rsplit_once('.').unwrap_or(("", &id));
+    let mut close: Vec<(usize, &'static str)> = all_commands()
+        .iter()
+        .filter_map(|c| {
+            let (cns, cverb) = c.id.rsplit_once('.').unwrap_or(("", c.id));
+            let cverb = cverb.to_ascii_lowercase();
+            let ns_cost = if ns.is_empty() { 1 } else { word_distance(ns, &cns.to_ascii_lowercase(), NAMESPACE_SYNONYMS) };
+            let cost = ns_cost + word_distance(verb, &cverb, VERB_SYNONYMS);
+            (cost <= 2).then_some((cost, c.id))
+        })
+        .collect();
+    close.sort_unstable();
+    close.into_iter().take(3).map(|(_, id)| id).collect()
+}
+
+/// What an unknown command's error adds: the ids it may have meant, or nothing.
+pub(crate) fn did_you_mean(id: &str) -> String {
+    let similar = similar_commands(id);
+    if similar.is_empty() {
+        return String::new();
+    }
+    let names: Vec<String> = similar.iter().map(|s| format!("`{s}`")).collect();
+    format!(" (did you mean {}?)", names.join(" or "))
 }
 
 /// The parameter names command `id` takes, from its doc; `None` when the doc isn't a `{…}` list

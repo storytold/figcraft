@@ -41,6 +41,17 @@ pub(crate) fn drawn(s: &Session, id: NodeId) -> Vec<Point> {
     network.vertices.iter().map(|v| w * v.point()).collect()
 }
 
+/// Fix connector `id`'s label at `w` × `h`, the size fonts would draw its text at (tests may have
+/// none, which leaves labels hugging nothing); the label's id.
+pub(crate) fn size_label(s: &mut Session, id: NodeId, (w, h): (f64, f64)) -> NodeId {
+    let label = crate::board::label_of(s.doc().unwrap(), id).unwrap();
+    let n = s.doc_mut().unwrap().node_mut(label).unwrap();
+    (n.width, n.height) = (w, h);
+    n.child_layout.sizing_h = figcraft_doc::Sizing::Fixed;
+    n.child_layout.sizing_v = figcraft_doc::Sizing::Fixed;
+    label
+}
+
 pub(crate) fn near(a: Point, b: Point) -> bool {
     (a - b).hypot() < 1e-6
 }
@@ -235,11 +246,11 @@ fn shapes_carry_text_and_change_outline() {
     let r = s.execute("board.shape", &json!({"shape": "diamond", "x": 0, "y": 0, "text": "Decide", "color": "green"})).unwrap();
     let sh = id(&r, "id");
     let n = node(&s, sh);
-    assert_eq!(n.board, Some(BoardItem::Shape { shape: BoardShape::Diamond }));
+    assert_eq!(outline(&n.board), Some(BoardShape::Diamond));
     assert_eq!(n.children.len(), 2);
     assert!(matches!(node(&s, n.children[0]).kind, NodeKind::Vector { .. }));
     s.execute("board.setStyle", &json!({"ids": [sh], "shape": "speechBubble", "fontSize": 24})).unwrap();
-    assert_eq!(node(&s, sh).board, Some(BoardItem::Shape { shape: BoardShape::SpeechBubble }));
+    assert_eq!(outline(&node(&s, sh).board), Some(BoardShape::SpeechBubble));
     assert_eq!(node(&s, id(&r, "text")).kind.text().unwrap().style.font_size, 24.0);
     s.execute("board.setColor", &json!({"ids": [sh], "color": "#FF0000"})).unwrap();
     assert_eq!(node(&s, n.children[0]).fills[0].solid_color().map(|c| c.to_hex()), Some("FF0000".into()));
@@ -252,18 +263,18 @@ fn every_shape_places_and_changes_with_undo() {
     let mut s = board();
     let err = s.execute("board.shape", &json!({"shape": "blob", "x": 0, "y": 0})).unwrap_err().to_string();
     assert!(err.contains("internalStorage"), "the error lists every shape: {err}");
-    for b in BoardShape::ALL {
+    for b in BoardShape::every() {
         let r = s.execute("board.shape", &json!({"shape": b.id(), "x": 0, "y": 0, "text": "Step"})).unwrap();
         let sh = id(&r, "id");
         let n = node(&s, sh);
-        assert_eq!(n.board, Some(BoardItem::Shape { shape: b }));
+        assert_eq!(outline(&n.board), Some(b));
         let NodeKind::Vector { network } = node(&s, n.children[0]).kind else { panic!("{}: no outline", b.id()) };
         assert!(!network.segments.is_empty(), "{}", b.id());
         let other = if b == BoardShape::Star { BoardShape::Hexagon } else { BoardShape::Star };
         s.execute("board.setStyle", &json!({"ids": [sh], "shape": other.id()})).unwrap();
-        assert_eq!(node(&s, sh).board, Some(BoardItem::Shape { shape: other }));
+        assert_eq!(outline(&node(&s, sh).board), Some(other));
         s.undo().unwrap();
-        assert_eq!(node(&s, sh).board, Some(BoardItem::Shape { shape: b }));
+        assert_eq!(outline(&node(&s, sh).board), Some(b));
     }
 }
 
@@ -598,4 +609,12 @@ fn a_copy_of_joined_objects_joins_the_copies() {
     });
     let k = k.unwrap();
     assert!(pasted.contains(&k.from.node().unwrap()) && pasted.contains(&k.to.node().unwrap()), "{k:?} {pasted:?}");
+}
+
+/// The outline of a board shape item, whatever else it keeps (`fit`).
+fn outline(b: &Option<BoardItem>) -> Option<BoardShape> {
+    match b {
+        Some(BoardItem::Shape { shape, .. }) => Some(*shape),
+        _ => None,
+    }
 }

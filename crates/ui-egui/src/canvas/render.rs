@@ -18,6 +18,7 @@ pub(super) struct JobKey {
     dots: Option<figcraft_render::Dots>,
     dark_sections: bool,
     pub(super) highlighter_generation: Option<u64>,
+    live: figcraft_render::Live,
 }
 
 /// Whether a finished render goes on screen: an image of the file and page shown (`shown`), and
@@ -40,9 +41,19 @@ pub(crate) fn shows(c: &CanvasState, done: &Done, shown: Option<(u64, NodeId)>) 
     if done.coarse && refined && done.seq <= seq {
         return false;
     }
-    let refined_here =
-        refined && view.zip(c.want_view.as_ref()).is_some_and(|(have, want)| have.scale.to_bits() == want.scale.to_bits() && covers(have, want));
-    !(done.coarse && refined_here)
+    if let Some((have, want)) = view.zip(c.want_view.as_ref())
+        && covers(have, want)
+    {
+        // Zooming back out can overtake a close-up. Keep the whole view on screen
+        // until a render arrives that won't leave holes around its edges.
+        if !covers(&done.view, want) {
+            return false;
+        }
+        if done.coarse && refined && have.scale.to_bits() == want.scale.to_bits() {
+            return false;
+        }
+    }
+    true
 }
 
 /// Whether `outer` shows all of the page that `inner` does.
@@ -80,6 +91,7 @@ pub(super) fn request_render(
     } else {
         super::drag_sprite::sync(app, ctx, ppp, max_texture_side)
     };
+    let live = app.motion_live(ctx);
     let Ok(ds) = app.session.ds() else { return };
     let rect = app.canvas.rect;
     let (mut ox, mut oy) = ds.view.origin();
@@ -100,7 +112,16 @@ pub(super) fn request_render(
         // Text being composed with Motion open is evaluated too, or the letters follow the
         // keyboard while the animation stands still until they are committed.
         (None, Some(motion)) => match app.preedit_view() {
-            Some(text) => (Arc::new(figcraft_doc::anim::motion::evaluate(&text.doc, ds.page, app.ui.motion.playhead_ms)), vec![], None),
+            Some(text) => (
+                Arc::new(figcraft_doc::anim::motion::evaluate_measured(
+                    &text.doc,
+                    ds.page,
+                    app.ui.motion.playhead_ms,
+                    &figcraft_engine::cmd::animation::LaidOutText,
+                )),
+                vec![],
+                None,
+            ),
             None => (motion, vec![], None),
         },
         (None, None) => match held {
@@ -143,6 +164,7 @@ pub(super) fn request_render(
         dots,
         dark_sections,
         highlighter_generation,
+        live,
     };
     if let Some(previous) = &app.canvas.submitted {
         let previous_origin = (previous.origin.0 as f64 / 1000.0, previous.origin.1 as f64 / 1000.0);
@@ -156,6 +178,7 @@ pub(super) fn request_render(
         return;
     }
     let job = Job {
+        scale_hint: app.session.tool.overlay.scale,
         doc,
         page: ds.page,
         view: figcraft_render::View { origin: requested, scale, width: size.0, height: size.1 },
@@ -169,6 +192,7 @@ pub(super) fn request_render(
         dark_sections,
         uid: ds.uid,
         highlighter_generation,
+        live,
         zoom_preview: ds.view.pixel_preview_scale().is_none(),
         at: web_time::Instant::now(),
     };

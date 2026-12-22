@@ -51,9 +51,12 @@ impl<'d> Exporter<'d> {
             }
             // A slot has no scalar default: its content lives in a private frame assigned by each
             // instance. `initialValue` and `varValue` stay empty, as readers of SLOT definitions do.
-            PropDef::Slot { preferred } => {
+            PropDef::Slot { preferred, settings } => {
                 if !preferred.is_empty() {
                     self.warn("preferred components of slot properties were left out");
+                }
+                if !settings.is_default() {
+                    self.warn("slot settings (item limits, preferred only, empty slots shown, items filling) were left out");
                 }
                 (o(Vec::new()), o(Vec::new()))
             }
@@ -421,7 +424,9 @@ impl<'d> Exporter<'d> {
                 self.bound(&sample)
             };
             let target = match (&style.kind, field) {
-                (StyleKind::Effect { effects }, "effects") => arr(effects.iter().enumerate().map(|(i, e)| self.effect(e, i, &bound)).collect()),
+                (StyleKind::Effect { effects }, "effects") => {
+                    arr(effects.iter().enumerate().filter_map(|(i, e)| self.effect(e, i, &bound)).collect())
+                }
                 (StyleKind::Grid { grids }, "layoutGrids") => arr(grids.iter().enumerate().map(|(i, g)| layout_grid(g, i, &bound)).collect()),
                 _ => continue,
             };
