@@ -20,6 +20,8 @@ pub const MAX_DEPTH: u32 = figcraft_doc::MAX_PATTERN_DEPTH;
 
 thread_local! {
     static DEPTH: Cell<u32> = const { Cell::new(0) };
+    /// The sources of the patterns being drawn now, outermost first.
+    static ACTIVE: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Run `f` one pattern level deeper; `None` past [`MAX_DEPTH`].
@@ -49,6 +51,11 @@ pub fn cell_pixmap(
 ) -> Option<(Pixmap, PatternCell, (f64, f64))> {
     // Past the nesting limit nothing is drawn, so don't allocate a cell first.
     if DEPTH.with(Cell::get) >= MAX_DEPTH {
+        return None;
+    }
+    // A source that is already being drawn would draw itself again to the depth limit, at every
+    // level: its cycle is cut at the first repeat instead.
+    if ACTIVE.with(|a| a.borrow().contains(&pt.source)) {
         return None;
     }
     let src = doc.node(NodeId(pt.source)).filter(|n| !n.is_page())?;
@@ -84,13 +91,16 @@ pub fn cell_pixmap(
     let unrotated = src.transform.inverse();
     // The source is one level below the layer it fills, not a fresh render (#1082).
     let depth = crate::draw::layer_depth() + 1;
-    nested(|| {
+    ACTIVE.with(|a| a.borrow_mut().push(pt.source));
+    let drawn = nested(|| {
         for (tx, ty) in &cell.tiles {
             let xf = Affine::scale_non_uniform(kx, ky) * Affine::translate((*tx, *ty)) * Affine::scale(cell.scale) * unrotated;
             draw_node(&ctx, &mut pix, src.id, xf, depth);
         }
         Some(())
-    })?;
+    });
+    ACTIVE.with(|a| a.borrow_mut().pop());
+    drawn?;
     Some((pix, cell, (kx, ky)))
 }
 
