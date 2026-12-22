@@ -201,6 +201,8 @@ fn a_page_that_cant_be_reached_leaves_the_card_and_open_link_asks_the_window() {
 
 #[test]
 fn a_preview_shows_the_pages_description_as_one_line_under_the_title() {
+    // Measured and drawn with a system font when there is one (no craft-fonts here).
+    figcraft_text::scan_system_fonts();
     let long = "A description that goes on and on about the page, far longer than one line of a link card can show. ".repeat(3);
     let html = format!(
         r#"<head><meta name="description" content="The plain one"><meta property="og:title" content="Post">
@@ -223,13 +225,33 @@ fn a_preview_shows_the_pages_description_as_one_line_under_the_title() {
     assert!(texts[1].starts_with("A description that goes on"), "the sharing description comes before the meta one: {}", texts[1]);
     assert_eq!(r["description"], texts[1]);
 
-    // Drawn as one clipped line: no taller than the site's line under it, though its text wraps.
+    // Drawn as one clipped line between the title and the site: no taller than the site's line,
+    // though its text wraps, and what it paints (the card drawn with it and without it) stays there.
     let kids = node(&s, c).children.clone();
-    let (line, site) = (node(&s, kids[1]), node(&s, kids[2]));
-    let NodeKind::Text(td) = &line.kind else { panic!("a text") };
+    let NodeKind::Text(td) = &node(&s, kids[1]).kind else { panic!("a text") };
     assert!(td.truncates(), "it ends in an ellipsis when the page says more");
-    assert!(line.height <= site.height + 0.5, "{} > {}", line.height, site.height);
-    assert!(line.width <= node(&s, c).width, "inside the card");
+    let d = s.doc().unwrap();
+    let [title, line, site] = [0, 1, 2].map(|i| d.world_bounds(kids[i]).unwrap());
+    assert!(line.height() <= site.height() + 0.5, "{} > {}", line.height(), site.height());
+    assert!(title.y1 <= line.y0 && line.y1 <= site.y0, "between the title and the site");
+    // Where the glyphs lay out (CI has no fonts), what the line paints (the card drawn with it and
+    // without it) is one line's ink between the title and the site, inside the line's width.
+    if figcraft_text::layout_node(d.node(kids[1]).unwrap()).is_some_and(|(l, _)| !l.glyphs.is_empty()) {
+        let area = d.world_bounds(c).unwrap();
+        let mut hidden = d.clone();
+        hidden.get_mut(kids[1]).unwrap().opacity = 0.0;
+        let [with, without] = [d, &hidden].map(|d| figcraft_render::render_area(d, &[c], area, 2.0).unwrap());
+        let painted: Vec<(f64, f64)> = (0..with.height())
+            .flat_map(|y| (0..with.width()).map(move |x| (x, y)))
+            .filter(|(x, y)| with.pixel(*x, *y) != without.pixel(*x, *y))
+            .map(|(x, y)| (area.x0 + f64::from(x) / 2.0, area.y0 + f64::from(y) / 2.0))
+            .collect();
+        assert!(!painted.is_empty(), "it is drawn");
+        let (top, bottom) = painted.iter().fold((f64::MAX, f64::MIN), |(t, b), (_, y)| (t.min(*y), b.max(*y)));
+        assert!(title.y1 - 1.0 <= top && bottom <= site.y0 + 1.0, "between the title and the site: {top}..{bottom}");
+        assert!(bottom - top <= line.height() + 2.0, "one line: {top}..{bottom}");
+        assert!(painted.iter().all(|(x, _)| (line.x0 - 0.5..=line.x1 + 0.5).contains(x)), "clipped to its width");
+    }
 
     let plain = card(&mut s, "https://example.com/plain");
     s.execute("board.linkPreview", &json!({"id": plain})).unwrap();
@@ -257,6 +279,10 @@ fn a_refreshed_preview_shows_what_the_page_says_now() {
     let url = "https://example.com/news";
     let (mut s, web) = online([page(url, "text/html", br#"<head><title>Old</title><meta name="description" content="Before"></head>"#)]);
     let c = card(&mut s, url);
+    // A card saved before its layers were marked still refreshes its title and site.
+    for k in node(&s, c).children.clone() {
+        s.doc_mut().unwrap().get_mut(k).unwrap().plugin_data.clear();
+    }
     s.execute("board.linkPreview", &json!({"id": c})).unwrap();
     assert_eq!(shown(&s, c).0, ["Old", "Before", "example.com"]);
 
@@ -286,16 +312,25 @@ fn a_refreshed_page_without_a_picture_loses_the_cards_picture() {
     let c = card(&mut s, url);
     s.execute("board.linkPreview", &json!({"id": c})).unwrap();
     assert!(shown(&s, c).1);
-    // A rectangle of the user's own, moved in front of the picture, is not the picture.
+    // The user renames the picture, adds a note under the site and puts a picture of their own,
+    // named Picture too, in front: a refresh is about the card's own layers only.
+    let generated = node(&s, c).children[0];
+    let note = id(&s.execute("node.create", &json!({"type": "text", "text": "My note", "parent": c})).unwrap(), "id");
     let mine = id(&s.execute("node.create", &json!({"type": "rectangle", "parent": c})).unwrap(), "id");
     s.execute("node.reorder", &json!({"id": mine, "index": 0})).unwrap();
+    let doc = s.doc_mut().unwrap();
+    doc.get_mut(generated).unwrap().name = "Cover".into();
+    let fills = doc.get(generated).unwrap().fills.clone();
+    let m = doc.get_mut(mine).unwrap();
+    (m.name, m.fills) = ("Picture".into(), fills);
 
     web.lock().unwrap().pages.extend([page(url, "text/html", b"<head><title>Gallery, emptied</title></head>")]);
     let r = s.execute("board.linkPreview", &json!({"id": c})).unwrap();
     assert_eq!(r["picture"], false);
-    assert_eq!(shown(&s, c), (vec!["Gallery, emptied".into(), "example.com".into()], false));
+    assert_eq!(shown(&s, c).0, ["Gallery, emptied", "example.com", "My note"]);
     let rects: Vec<NodeId> = node(&s, c).children.iter().copied().filter(|k| matches!(node(&s, *k).kind, NodeKind::Rectangle)).collect();
-    assert_eq!(rects, [mine], "the user's rectangle stays and no picture layer is left");
+    assert_eq!(rects, [mine], "the user's picture stays and the card's own is gone");
+    assert_eq!(node(&s, note).kind.text().unwrap().characters, "My note");
 }
 
 #[test]

@@ -7,7 +7,7 @@
 //! build, headless sessions) the preview fails with a reason and the card stays as it was made.
 
 use figcraft_color::{Color, ImageScaleMode, Paint, PaintKind};
-use figcraft_doc::{AutoLayout, BoardItem, LayoutMode, NodeId, NodeKind, Sizing, TextAlignH};
+use figcraft_doc::{AutoLayout, BoardItem, Document, LayoutMode, NodeId, NodeKind, Sizing, TextAlignH};
 use serde_json::{Value, json};
 
 use super::code::coord;
@@ -29,8 +29,12 @@ const MAX_DESCRIPTION: usize = 300;
 const MAX_SITE: usize = 100;
 /// The name of a card's description layer: the one line between its title and its site.
 const DESCRIPTION: &str = "Description";
-/// The name of a card's picture layer: an image-filled rectangle, wherever it sits in the card.
+/// The name of a card's picture layer.
 const PICTURE: &str = "Picture";
+/// The plug-in data key marking a card's generated layers with their part (`title`,
+/// `description`, `site`, `picture`): a refresh rewrites only those, wherever they sit and
+/// whatever they are named, and leaves the layers the user added alone.
+const PART: &str = "figcraft.linkPart";
 /// How much of a page is searched for its title and picture (they are in its head).
 const MAX_HEAD: usize = 512 << 10;
 
@@ -86,7 +90,9 @@ pub(super) fn link_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(NodeKind::Text(td)) = doc.node_mut(title).map(|n| &mut n.kind) {
         td.style.font_style = "Bold".into();
     }
-    add_text(doc, card, &site_of(&url), 12.0, AUTHOR_INK, TextAlignH::Left, inner)?;
+    mark(doc, title, "title")?;
+    let site = add_text(doc, card, &site_of(&url), 12.0, AUTHOR_INK, TextAlignH::Left, inner)?;
+    mark(doc, site, "site")?;
     s.set_selection(vec![card]);
     Ok(json!({"id": card, "url": url}))
 }
@@ -324,17 +330,16 @@ pub(super) fn preview_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
     };
     let doc = s.doc_mut()?;
-    let texts: Vec<NodeId> = doc.get(id)?.children.iter().copied().filter(|c| doc.node(*c).is_some_and(|n| n.kind.text().is_some())).collect();
+    mark_unmarked(doc, id)?;
     let (title, site) = (found.title.unwrap_or_else(|| url.clone()), found.site.unwrap_or_else(|| site_of(&page.url)));
-    let title_text = texts.first().copied();
-    let site_text = texts.last().copied().filter(|_| texts.len() > 1);
+    let title_text = part(doc, id, "title");
     // The description line sits between the title and the site: added when the page has one,
     // taken out when a refresh finds it no longer does.
-    let old = texts.iter().copied().find(|c| Some(*c) != title_text && Some(*c) != site_text && doc.node(*c).is_some_and(|n| n.name == DESCRIPTION));
-    match (&found.description, old) {
+    match (&found.description, part(doc, id, "description")) {
         (Some(description), Some(line)) => set_text(doc, line, description),
         (Some(description), None) => {
             let line = add_text(doc, id, description, 12.0, INK, TextAlignH::Left, LINK_W - 2.0 * LINK_PAD)?;
+            mark(doc, line, "description")?;
             let n = doc.get_mut(line)?;
             n.name = DESCRIPTION.into();
             if let NodeKind::Text(td) = &mut n.kind {
@@ -352,7 +357,7 @@ pub(super) fn preview_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         (None, Some(line)) => doc.remove(line)?,
         (None, None) => {}
     }
-    for (text, value) in [(title_text, &title), (site_text, &site)] {
+    for (text, value) in [(title_text, &title), (part(doc, id, "site"), &site)] {
         if let Some(text) = text {
             set_text(doc, text, value);
         }
@@ -364,13 +369,7 @@ pub(super) fn preview_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             None
         }
     });
-    // The generated picture, found by its role so a rectangle the user added to the card is kept.
-    let first = doc.get(id)?.children.iter().copied().find(|c| {
-        doc.node(*c).is_some_and(|n| {
-            matches!(n.kind, NodeKind::Rectangle) && n.name == PICTURE && n.fills.iter().any(|f| matches!(f.kind, PaintKind::Image(_)))
-        })
-    });
-    match (&image, first) {
+    match (&image, part(doc, id, "picture")) {
         // A refreshed page that no longer has a picture (or one that can't be read) loses it.
         (None, Some(old)) => doc.remove(old)?,
         (None, None) => {}
@@ -384,11 +383,45 @@ pub(super) fn preview_cmd(s: &mut Session, p: &Value) -> Result<Value> {
                     n.corners.radii = [4.0; 4];
                     n.child_layout.sizing_h = Sizing::Fill;
                 })?;
+                mark(doc, pic, "picture")?;
                 doc.reorder(pic, 0)?;
             }
         }
     }
     Ok(json!({"id": id, "title": title, "description": found.description, "site": site, "picture": image.is_some()}))
+}
+
+/// The card's generated layer for `name` (`title`, `description`, `site` or `picture`).
+fn part(doc: &Document, card: NodeId, name: &str) -> Option<NodeId> {
+    doc.node(card)?.children.iter().copied().find(|c| doc.node(*c).is_some_and(|n| n.plugin_data.get(PART).is_some_and(|p| p == name)))
+}
+
+/// Mark layer `id` as the card's generated `name`.
+fn mark(doc: &mut Document, id: NodeId, name: &str) -> Result<()> {
+    doc.get_mut(id)?.plugin_data.insert(PART.into(), name.into());
+    Ok(())
+}
+
+/// A card made before its layers were marked: its first text is its title, its last its site and
+/// an image-filled rectangle named Picture its picture. Marked, they are found from then on.
+fn mark_unmarked(doc: &mut Document, card: NodeId) -> Result<()> {
+    let kids = doc.get(card)?.children.clone();
+    if kids.iter().any(|c| doc.node(*c).is_some_and(|n| n.plugin_data.contains_key(PART))) {
+        return Ok(());
+    }
+    let texts: Vec<NodeId> = kids.iter().copied().filter(|c| doc.node(*c).is_some_and(|n| n.kind.text().is_some())).collect();
+    let picture = kids.iter().copied().find(|c| {
+        doc.node(*c).is_some_and(|n| {
+            matches!(n.kind, NodeKind::Rectangle) && n.name == PICTURE && n.fills.iter().any(|f| matches!(f.kind, PaintKind::Image(_)))
+        })
+    });
+    let site = texts.last().copied().filter(|_| texts.len() > 1);
+    for (layer, name) in [(texts.first().copied(), "title"), (site, "site"), (picture, "picture")] {
+        if let Some(layer) = layer {
+            mark(doc, layer, name)?;
+        }
+    }
+    Ok(())
 }
 
 /// Text layer `id` saying `value` instead.
