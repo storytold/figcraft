@@ -9,6 +9,7 @@ use figcraft_doc::{
     TextDecoration, TextPosition, WidthPoint, WidthPreset, WidthProfile, style_weight, valid_axis_tag, valid_feature_tag,
 };
 use figcraft_geom::{Affine, Point};
+use figcraft_layout::Placement;
 use serde_json::{Map, Value, json};
 
 use crate::params::{bool_of, color_of, f64_of, fraction_of, get, paints_of};
@@ -556,7 +557,7 @@ fn apply_geometry(
     props: &Map<String, Value>,
     (k, v): (&str, &Value),
     path_offset: &mut (f64, f64),
-    explicit: &mut BTreeMap<NodeId, Option<Point>>,
+    explicit: &mut BTreeMap<NodeId, Option<Placement>>,
 ) -> Result<bool> {
     match k {
         "path" => {
@@ -1322,7 +1323,7 @@ pub(super) fn apply_except(
     doc: &mut Document,
     id: NodeId,
     props: &Map<String, Value>,
-    explicit: &mut BTreeMap<NodeId, Option<Point>>,
+    explicit: &mut BTreeMap<NodeId, Option<Placement>>,
 ) -> Result<()> {
     layout_keys_beside_none(cmd, props)?;
     let mut unknown = Vec::new();
@@ -1743,7 +1744,7 @@ pub fn resize_node(doc: &mut Document, id: NodeId, w: f64, h: f64) -> Result<()>
     resize_node_except(doc, id, w, h, &mut BTreeMap::new())
 }
 
-fn resize_node_except(doc: &mut Document, id: NodeId, w: f64, h: f64, explicit: &mut BTreeMap<NodeId, Option<Point>>) -> Result<()> {
+fn resize_node_except(doc: &mut Document, id: NodeId, w: f64, h: f64, explicit: &mut BTreeMap<NodeId, Option<Placement>>) -> Result<()> {
     let n = doc.get(id)?;
     let (ow, oh) = (n.width, n.height);
     let group = n.kind.bounds_follow_children();
