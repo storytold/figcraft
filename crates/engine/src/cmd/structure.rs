@@ -494,12 +494,17 @@ fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn mask(s: &mut Session, p: &Value) -> Result<Value> {
+    let show_new_masks = s.prefs.show_new_masks;
     let ids = req_targets("object.mask", s, p)?;
     if ids.len() == 1 {
         let doc = s.doc_mut()?;
         let id = ids.first().copied().unwrap_or(NodeId(0));
         let n = doc.get_mut(id)?;
-        n.is_mask = !n.is_mask;
+        if n.is_mask {
+            n.is_mask = false;
+        } else {
+            make_mask(n, show_new_masks);
+        }
         return ok();
     }
     // Every layer a mask already: the toggle takes them all off (the button's Release mask, #3234).
@@ -515,9 +520,16 @@ fn mask(s: &mut Session, p: &Value) -> Result<Value> {
     let gid = id_of(&r["id"]).ok_or_else(|| EngineError::Other("group failed".into()))?;
     let doc = s.doc_mut()?;
     if let Some(first) = doc.get(gid)?.children.first().copied() {
-        doc.get_mut(first)?.is_mask = true;
+        make_mask(doc.get_mut(first)?, show_new_masks);
     }
     Ok(r)
+}
+
+fn make_mask(node: &mut Node, show_new_masks: bool) {
+    if !node.is_mask {
+        node.show_mask |= show_new_masks;
+        node.is_mask = true;
+    }
 }
 
 /// Whether the mask button turns into "Release mask" for `ids`: every one of them is a mask

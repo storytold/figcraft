@@ -263,6 +263,314 @@ fn shift_c_hides_the_pins_and_escape_closes_a_thread() {
     assert_eq!(comments(&u)["open"], Value::Null);
 }
 
+/// The open thread's popover on screen.
+fn popover(u: &Ui) -> egui::Rect {
+    u.ctx.memory(|m| m.area_rect(egui::Id::unique("comment_thread"))).expect("the thread is open")
+}
+
+/// The text of a text layer.
+fn characters(u: &Ui, id: figcraft_doc::NodeId) -> String {
+    match &u.app.session.doc().unwrap().node(id).unwrap().kind {
+        figcraft_doc::NodeKind::Text(t) => t.characters.clone(),
+        _ => panic!("not text"),
+    }
+}
+
+/// Double-click at `p`, well after any earlier click.
+fn double_click(u: &mut Ui, p: Pos2) {
+    u.time += 1.0;
+    u.frame(vec![Event::PointerMoved(p)]);
+    for _ in 0..2 {
+        for pressed in [true, false] {
+            u.frame(vec![Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+        }
+    }
+    u.frame(vec![]);
+}
+
+/// The bounds of the first AccessKit node inside `within` whose label starts with `name`.
+fn labelled(u: &mut Ui, name: &str, within: egui::Rect) -> egui::Rect {
+    u.ctx.enable_accesskit();
+    let out = u.frame_output(vec![]);
+    let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    nodes
+        .iter()
+        .filter_map(|(_, n)| Some((n.label()?, n.bounds()?)))
+        .filter(|(l, _)| l.starts_with(name))
+        .map(|(_, b)| egui::Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)))
+        .find(|r| within.contains(r.center()))
+        .unwrap_or_else(|| panic!("nothing labelled {name}"))
+}
+
+#[test]
+fn a_thread_dragged_aside_stays_open_while_the_design_is_edited_and_reopens_at_its_pin() {
+    let mut s = Session::new();
+    let label = id(&s.execute("text.create", &json!({"text": "Buy now", "x": 100, "y": 100})).unwrap());
+    let c = add(&mut s, 110.0, 105.0, "Bigger button?", "Sam");
+    let mut u = Ui::new(s);
+    u.run("view.set", json!({"zoom": 1, "cx": 110, "cy": 105}));
+    click_pin(&mut u, 110.0, 105.0);
+    let beside = popover(&u);
+    // Drag it aside by its header; the last move comes with the release and the pointer then goes,
+    // as when a finger lifts.
+    let (from, to) = (beside.min + vec2(60.0, 20.0), beside.min + vec2(-240.0, 220.0));
+    u.button(from, true);
+    for k in 1..=3 {
+        u.frame(vec![Event::PointerMoved(from + (to - from) * (k as f32 / 4.0))]);
+    }
+    let release = Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
+    u.frame(vec![Event::PointerMoved(to), release, Event::PointerGone]);
+    u.frame(vec![]);
+    let aside = popover(&u);
+    assert!(aside.min.distance(beside.min + vec2(-300.0, 200.0)) < 1.0, "it lands where it was dropped: {beside:?} -> {aside:?}");
+    // The button's label is edited on the canvas while the thread stays open: the keys go to it.
+    // Its middle, clear of the selection's handles whatever the font's size.
+    let b = u.app.session.doc().unwrap().world_bounds(label).unwrap();
+    let p = u.app.to_screen((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0);
+    double_click(&mut u, p);
+    assert!(u.app.session.ds().unwrap().text_edit.is_some(), "editing the label");
+    u.frame(vec![Event::Text("Shop".into())]);
+    assert_ne!(characters(&u, label), "Buy now", "the label changed");
+    assert_eq!(comments(&u)["open"], c);
+    // Escape ends the edit first, and the thread stays.
+    key(&mut u, Key::Escape, Modifiers::NONE);
+    assert!(u.app.session.ds().unwrap().text_edit.is_none(), "the edit ended");
+    assert_eq!(comments(&u)["open"], c, "and the thread is still open");
+    // Editing the label again, a click straight into its Reply field, and it takes a reply.
+    double_click(&mut u, p);
+    assert!(u.app.session.ds().unwrap().text_edit.is_some(), "editing the label again");
+    let field = u.ctx.read_response(crate::comments::reply_id(c)).expect("the reply field shows").rect;
+    assert!(aside.contains(field.center()), "the field is in the moved window");
+    click(&mut u, field.center());
+    u.frame(vec![Event::Text("On it".into())]);
+    key(&mut u, Key::Enter, Modifiers::NONE);
+    assert_eq!(u.app.session.doc().unwrap().comment(c).unwrap().messages().count(), 2);
+    assert!(popover(&u).min.distance(aside.min) < 1.0, "replying keeps it aside");
+    // Escape from the Reply field closes the thread, though the label's edit was left open.
+    key(&mut u, Key::Escape, Modifiers::NONE);
+    assert_eq!(comments(&u)["open"], Value::Null);
+    // Opened again, it is beside its pin on the label.
+    let doc = u.app.session.doc().unwrap();
+    let (x, y) = doc.comment(c).unwrap().position(doc);
+    click_pin(&mut u, x, y);
+    assert_eq!(comments(&u)["open"], c);
+    let pin = pin_at(&u, x, y);
+    assert!(popover(&u).min.distance(pin) < 80.0 && aside.min.distance(pin) > 200.0, "{:?} by the pin at {pin:?}", popover(&u));
+    // Not dragged aside, a click elsewhere closes it as before.
+    let p = u.app.to_screen(-100.0, 300.0);
+    click(&mut u, p);
+    assert_eq!(comments(&u)["open"], Value::Null);
+}
+
+/// Drag from `from` to `to` in a few steps.
+fn drag(u: &mut Ui, from: Pos2, to: Pos2) {
+    u.button(from, true);
+    for k in 1..=4 {
+        u.frame(vec![Event::PointerMoved(from + (to - from) * (k as f32 / 4.0))]);
+    }
+    u.button(to, false);
+    u.frame(vec![]);
+}
+
+#[test]
+fn a_thread_dropped_at_the_canvas_bottom_moves_with_its_header_from_where_it_shows() {
+    let mut s = Session::new();
+    let c = add(&mut s, 100.0, 100.0, "Hello", "Sam");
+    for i in 0..6 {
+        s.execute("comment.reply", &json!({"id": c, "text": format!("A longer conversation, line {i}")})).unwrap();
+    }
+    let mut u = Ui::new(s);
+    u.run("view.set", json!({"zoom": 1, "cx": 100, "cy": 100}));
+    click_pin(&mut u, 100.0, 100.0);
+    let beside = popover(&u);
+    let grip = beside.min + vec2(60.0, 20.0);
+    let bottom = pos2(grip.x, u.size.y - 2.0);
+    drag(&mut u, grip, bottom);
+    let low = popover(&u);
+    assert!(low.min.y > beside.min.y && low.max.y <= u.app.canvas.rect.max.y + 1.0, "it stays whole on the canvas: {low:?}");
+    // A short drag up from its header, as it shows, moves it that far.
+    let grip = low.min + vec2(60.0, 20.0);
+    drag(&mut u, grip, grip - vec2(0.0, 40.0));
+    let up = popover(&u);
+    assert!((low.min.y - up.min.y - 40.0).abs() < 1.0, "{low:?} -> {up:?}");
+}
+
+/// A thread by Sam at page (100, 100), opened and moved aside with More › Move aside.
+fn thread_moved_aside() -> (Ui, u64) {
+    let mut s = Session::new();
+    let c = add(&mut s, 100.0, 100.0, "Hello", "Sam");
+    let mut u = Ui::new(s);
+    u.run("view.set", json!({"zoom": 1, "cx": 100, "cy": 100}));
+    click_pin(&mut u, 100.0, 100.0);
+    let beside = popover(&u);
+    let more = labelled(&mut u, "More", beside);
+    click(&mut u, more.center());
+    let item = labelled(&mut u, "Move aside", egui::Rect::EVERYTHING);
+    click(&mut u, item.center());
+    // The frame after the move lays the window out in its new place.
+    u.frame(vec![]);
+    (u, c)
+}
+
+#[test]
+fn a_click_on_the_canvas_dismisses_the_mention_names_of_a_thread_moved_aside() {
+    let (mut u, c) = thread_moved_aside();
+    let field = u.ctx.read_response(crate::comments::reply_id(c)).expect("the reply field shows").rect;
+    click(&mut u, field.center());
+    u.frame(vec![Event::Text("@S".into())]);
+    u.frame(vec![]);
+    assert!(u.app.ui.comments.mention.active(), "names are offered");
+    let p = u.app.to_screen(-200.0, 200.0);
+    click(&mut u, p);
+    assert!(!u.app.ui.comments.mention.active(), "the canvas took the keyboard: no names");
+    assert_eq!(comments(&u)["open"], c, "and the thread stays");
+    key(&mut u, Key::Escape, Modifiers::NONE);
+    assert_eq!(comments(&u)["open"], Value::Null, "Escape closes it");
+}
+
+#[test]
+fn a_thread_moved_aside_stays_whole_on_a_canvas_that_narrows() {
+    let (mut u, c) = thread_moved_aside();
+    u.size.x = 1000.0;
+    u.frames(3, Vec::new);
+    let wide = popover(&u);
+    u.app.ui.right_width = 450.0;
+    u.frames(3, Vec::new);
+    let canvas = u.app.canvas.rect;
+    let now = popover(&u);
+    assert!(canvas.width() < wide.width(), "the canvas is narrower than the open thread: {canvas:?} vs {wide:?}");
+    let reply = u.ctx.read_response(crate::comments::reply_id(c)).unwrap().rect;
+    assert!(now.contains_rect(reply), "the Reply field fits inside the narrowed thread");
+    assert!(canvas.contains_rect(now.shrink(0.5)), "{now:?} inside {canvas:?}");
+    assert_eq!(comments(&u)["open"], c);
+    // A click on the canvas still leaves it open: it is still aside.
+    let p = canvas.left_bottom() + vec2(30.0, -80.0);
+    click(&mut u, p);
+    assert_eq!(comments(&u)["open"], c);
+}
+
+#[test]
+fn a_moved_thread_scrolls_above_the_timeline_and_accepts_a_reply() {
+    let (mut u, c) = thread_moved_aside();
+    for i in 0..12 {
+        u.app.run("comment.reply", json!({"id": c, "text": format!("Review note {i}")}));
+    }
+    u.size.y = 420.0;
+    crate::motion::set_open(&mut u.app, true);
+    u.app.ui.motion.timeline_h = 300.0;
+    u.frames(3, Vec::new);
+    let canvas = u.app.canvas.rect;
+    let thread = popover(&u);
+    assert!(canvas.height() < 200.0 && canvas.contains_rect(thread.shrink(0.5)), "{thread:?} on {canvas:?}");
+    let first = |u: &Ui| u.ctx.read_response(egui::Id::unique(("comment_msg_react", c, 0_usize))).unwrap().rect;
+    let before = first(&u);
+    u.frame(vec![
+        Event::PointerMoved(pos2(thread.center().x, before.center().y)),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            source: egui::MouseWheelSource::Unknown,
+            delta: vec2(0.0, -80.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    u.frames(5, Vec::new);
+    assert!(first(&u).top() < before.top(), "the messages scroll");
+    let reply = u.ctx.read_response(crate::comments::reply_id(c)).unwrap().rect;
+    assert!(thread.contains_rect(reply));
+    click(&mut u, reply.center());
+    u.frame(vec![Event::Text("Done".into())]);
+    key(&mut u, Key::Enter, Modifiers::NONE);
+    assert_eq!(u.app.session.doc().unwrap().comment(c).unwrap().replies.last().unwrap().text, "Done");
+}
+
+#[test]
+fn a_moved_thread_resumes_with_its_draft_after_narrow_properties_closes() {
+    let (mut u, c) = thread_moved_aside();
+    let field = crate::comments::reply_id(c);
+    let reply = u.ctx.read_response(field).unwrap().rect;
+    click(&mut u, reply.center());
+    u.frame(vec![Event::Text("In progress".into())]);
+    u.size.x = 390.0;
+    u.app.ui.mobile_panel = Some(crate::MobilePanel::Right);
+    u.frames(3, Vec::new);
+    assert!(u.app.canvas.rect.width() < 80.0);
+    assert!(u.ctx.read_response(field).is_none(), "the thread yields the strip to the canvas");
+    assert_eq!(comments(&u)["open"], c);
+    let label = id(&u.run("text.create", json!({"text": "Buy", "x": 100, "y": 100})));
+    figcraft_engine::textedit::begin(&mut u.app.session, label, Some(3), false).unwrap();
+    let canvas = crate::a11y::canvas_id(&u.ctx).unwrap();
+    u.ctx.memory_mut(|m| m.request_focus(canvas));
+    u.app.ui.mobile_panel = None;
+    u.size.x = 1000.0;
+    u.frames(3, Vec::new);
+    assert!(u.app.canvas.rect.contains_rect(popover(&u).shrink(0.5)));
+    assert!(u.ctx.read_response(field).is_some());
+    u.frame(vec![Event::Text(" now".into())]);
+    assert_eq!(characters(&u, label), "Buy now", "typing still edits the label");
+    assert_eq!(u.app.ui.comments.reply, "In progress");
+}
+
+#[test]
+fn escape_in_the_presenter_closes_its_thread_while_the_editor_edits_text() {
+    let mut s = Session::new();
+    let f = id(&s.execute("node.create", &json!({"type": "frame", "x": 0, "y": 0, "width": 400, "height": 300})).unwrap());
+    let label = id(&s.execute("text.create", &json!({"text": "Edit me", "x": 900, "y": 900})).unwrap());
+    let c = add(&mut s, 100.0, 100.0, "On the frame", "Sam");
+    let mut u = Ui::new(s);
+    u.run("proto.present", json!({"start": f}));
+    key(&mut u, Key::C, Modifiers::SHIFT);
+    click(&mut u, presented_min() + vec2(100.0, 100.0) + vec2(14.0, -14.0));
+    assert_eq!(comments(&u)["open"], c);
+    figcraft_engine::textedit::begin(&mut u.app.session, label, Some(0), false).unwrap();
+    u.frame(vec![]);
+    // The edit is in the editor, which can't take the presenter's keys.
+    key(&mut u, Key::Escape, Modifiers::NONE);
+    assert_eq!(comments(&u)["open"], Value::Null, "Escape closed the thread");
+    assert!(u.app.ui.present.is_some(), "and not the presentation");
+}
+
+#[test]
+fn move_aside_in_the_threads_menu_moves_it_without_a_drag() {
+    let mut s = Session::new();
+    let c = add(&mut s, 100.0, 100.0, "Hello", "Sam");
+    let mut u = Ui::new(s);
+    u.run("view.set", json!({"zoom": 1, "cx": 100, "cy": 100}));
+    click_pin(&mut u, 100.0, 100.0);
+    let beside = popover(&u);
+    let more = labelled(&mut u, "More", beside);
+    let press = more.center();
+    let release = press + vec2(2.0, 1.0);
+    u.button(press, true);
+    u.frame(vec![Event::PointerMoved(release)]);
+    u.button(release, false);
+    u.frame(vec![]);
+    assert!(u.app.ui.comments.aside.is_none(), "a slight movement while clicking More leaves the thread anchored");
+    let item = labelled(&mut u, "Move aside", egui::Rect::EVERYTHING);
+    click(&mut u, item.center());
+    let aside = popover(&u);
+    assert!(aside.min.distance(beside.min) > 50.0, "{beside:?} -> {aside:?}");
+    assert!(u.app.canvas.rect.contains_rect(aside.with_max_y(aside.min.y + 32.0)), "its header stays on the canvas: {aside:?}");
+    // Aside, a click elsewhere on the canvas leaves it open.
+    let p = u.app.to_screen(-200.0, 200.0);
+    click(&mut u, p);
+    assert_eq!(comments(&u)["open"], c);
+    // A thread that opens in that corner already: Move aside still keeps it open.
+    key(&mut u, Key::Escape, Modifiers::NONE);
+    let corner = u.app.to_page(aside.min + vec2(-36.0, 28.0));
+    let d = add(&mut u.app.session, corner.x, corner.y, "Up here", "Sam");
+    click_pin(&mut u, corner.x, corner.y);
+    assert_eq!(comments(&u)["open"], d);
+    let there = popover(&u);
+    assert!(there.min.distance(aside.min) < 1.0, "it opens in the corner: {there:?} vs {aside:?}");
+    let more = labelled(&mut u, "More", there);
+    click(&mut u, more.center());
+    let item = labelled(&mut u, "Move aside", egui::Rect::EVERYTHING);
+    click(&mut u, item.center());
+    click(&mut u, p);
+    assert_eq!(comments(&u)["open"], d, "it stays open");
+}
+
 #[test]
 fn arrows_step_through_the_threads_with_the_comment_tool() {
     let mut s = Session::new();

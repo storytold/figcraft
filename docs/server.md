@@ -80,7 +80,7 @@ and the date the server deletes the file unless someone opens it.
 
 **Share ▸ Online ▸ Start sharing** in the app (`collab.share`) is the short way to do all of the
 above on a server open to the public: it publishes the open file to the server in **Preferences ▸
-Server for online sharing** (the FigCraft server unless you put yours there; Reset goes back; empty
+Collaboration ▸ Server for online sharing** (the FigCraft server unless you put yours there; Reset goes back; empty
 turns online sharing off), then shows a **join code** such as `K7M-2QX-9TD` in place of the links.
 Someone else types it under **Share ▸ Join with a code** (or on the home screen, or
 `collab.join {code}`) with the same server in their Preferences, and is in the file. The popover
@@ -194,7 +194,7 @@ someone in, so keep it off on a server open to anyone.
   does the time those links expire (its team link stops opening then too). Files
   only published, or shared with links that have no code, aren't listed. The list names each file,
   when it last changed and how many people are in it, most recently changed first (at most 500).
-- **In the app.** Home ▸ Online asks the server in **Preferences ▸ Server for online sharing** for
+- **In the app.** Home ▸ Online asks the server in **Preferences ▸ Collaboration ▸ Server for online sharing** for
   its list each time it opens (not the public server FigCraft ships with, which keeps none) and
   shows it below your own online files, under **Shared by your team on …**. Clicking a row joins
   the file. Scripts and agents read it from `collab.files {refresh: true}` (`team`).
@@ -390,6 +390,17 @@ which other files use without anyone copying the library file around.
   what a file's totals grow past their highest in the week it hears of it, keeps a year of weeks,
   and counts an undo and a redo once. A server from before these counts refuses the reports
   (nothing comes of it) and Show usage says it doesn't count them.
+- **Comparing two libraries.** With two or more team libraries enabled and checked, the
+  libraries view has **Compare libraries**: choose two of them, for example an old library and
+  the one replacing it, and **Compare** asks both servers for their usage over the same period
+  (`library.usage {library, days}` for each). It shows each library's components inserted in the
+  period, then a row a week, the latest first, with the week's first day and each library's
+  insertions in its own column. Choosing 30 days, 90 days or 1 year asks both again; their weeks
+  and totals include only weeks covered by both answers up to the start of the comparison.
+  If either library moves to another server link, choose **Compare** to fetch its new counts.
+  Numbers distinguish same-named libraries in the selectors and results. A library whose
+  server doesn't count insertions says so. Compare and Show usage share one request: starting
+  one stops the other.
 - **Swapping.** `library.swap` (the swap button by an enabled library) moves a file's instances,
   styles and variables from one library to another's of the same names, keeping overrides.
 

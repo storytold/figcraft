@@ -328,6 +328,8 @@ fn tools() -> Vec<Value> {
                 json!({
                     "ids": ids_schema("Layers (default the selection, else the page)"),
                     "dir": string("Folder to write to, absolute or relative to where this server runs (required unless dryRun)"),
+                    "fallback": {"type": "object", "description": "Also render visible layers named in ids that have no export settings",
+                        "properties": {"format": string("png (default), jpg, svg, pdf, webp or xml"), "scale": num("Pixel scale (default 1, max 64)")}},
                     "dryRun": boolean("List the files without writing them")
                 }),
                 &[],
@@ -386,7 +388,7 @@ fn tools() -> Vec<Value> {
         tool(
             "export",
             "Export",
-            "Export layers (default: the selection, else every top-level layer of the current page) as png, jpg, svg, webp, pdf or xml (an Android Vector Drawable, with `warnings` for what it changed or left out, per `vdCompat`) at `scale`, or the whole file as `fig` (experimental: written from public format knowledge, with `warnings` for what was left out; other apps may not open every file), or the page's Motion timeline as a `webm` video with its audio tracks mixed in (of the one layer in `ids`, else of the whole current page; desktop only) (PDF: with `bleed`, `cropMarks`, `bleedMarks`, `cmyk` and `outputIntent` for print; options `contentsOnly`, `includeBoundingBox`, and for SVG `svgOutlineText`, `svgIdAttribute`, `svgSimplifyStroke`; for XML `svgIdAttribute` and `vdCompat`; for png, jpg and webp `colorProfile`). With `path` the file is written there (absolute path recommended) and the result says where. Without `path`: png/jpg/webp come back as an image content block, svg as text, xml as text followed by `{format, warnings}`, other formats as base64 `data`.",
+            "Export layers (default: the selection, else every top-level layer of the current page) as png, jpg, svg, webp, pdf or xml (an Android Vector Drawable, with `warnings` for what it changed or left out, per `vdCompat`) at `scale`, or the whole file as `fig` (experimental: written from public format knowledge, with `warnings` for what was left out; other apps may not open every file), or the page's Motion timeline as a `webm` video with its audio tracks mixed in (of the one layer in `ids`, else of the whole current page; desktop only) (PDF: with `bleed`, `cropMarks`, `bleedMarks`, `cmyk` and `outputIntent` for print, and `pdfQuality` for its images; options `contentsOnly`, `includeBoundingBox`, and for SVG `svgOutlineText`, `svgIdAttribute`, `svgSimplifyStroke`; for XML `svgIdAttribute` and `vdCompat`; for png, jpg and webp `colorProfile`). With `path` the file is written there (absolute path recommended) and the result says where. Without `path`: png/jpg/webp come back as an image content block, svg as text, xml as text followed by `{format, warnings}`, other formats as base64 `data`.",
             obj(
                 json!({
                     "ids": ids_schema("Layers to export (several are composited into one image)"),
@@ -399,6 +401,7 @@ fn tools() -> Vec<Value> {
                     "bleedMarks": boolean("PDF: bleed marks"),
                     "cmyk": boolean("PDF: CMYK colour instead of RGB"),
                     "outputIntent": boolean("PDF: CMYK colour (turns `cmyk` on) with the profile of its conversion as the file's output intent, so viewers and print software know which colours the CMYK stands for"),
+                    "pdfQuality": {"type": "string", "enum": ["low", "medium", "high"], "description": "PDF: how much images are compressed (default medium; high keeps them as they are). Page size stays the same, and text and vectors too, except those a layer effect draws into one image with a picture, compressed with it"},
                     "contentsOnly": boolean("Only the layers themselves (default true); false also draws every other layer that shows in their area"),
                     "includeBoundingBox": boolean("Export the layers' own boxes, cutting off shadows and outside strokes (default false)"),
                     "svgOutlineText": boolean("SVG: text as outlines (default true); false keeps `<text>` elements"),
@@ -406,7 +409,7 @@ fn tools() -> Vec<Value> {
                     "svgSimplifyStroke": boolean("SVG: strokes as `stroke` attributes where exact (default true); false writes outlines"),
                     "vdCompat": {"type": "string", "enum": ["bestEffort", "exact", "ignore"], "description": "XML: what a Vector Drawable can't draw exactly is approximated with a warning (bestEffort, default), left out with a warning (exact), or written as far as it maps without warnings (ignore: overlapping layer opacity dropped, even-odd fills kept as fillType=evenOdd, diamond gradients left out)"},
                     "colorProfile": {"type": "string", "enum": ["sameAsFile", "srgb", "displayP3"], "description": "PNG, JPG and WebP: the color profile of the file (default sameAsFile: the document's); colors are converted and out-of-gamut ones clip. SVG, XML and RGB PDF output are always sRGB; PDF with cmyk is DeviceCMYK"},
-                    "quality": {"type": "integer", "minimum": 1, "maximum": 100, "description": "JPG: the encoder's quality, 1 (smallest file) to 100; default 90"},
+                    "quality": {"type": "integer", "minimum": 1, "maximum": 100, "description": "JPG and WebM: the encoder's quality, 1 (smallest file) to 100; default 90 for JPG, 80 for WebM"},
                 }),
                 &[],
             ),
@@ -595,8 +598,10 @@ fn design_documents(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolR
 /// `file.exportAssets` into `dir`, made absolute here: an attached app runs in another folder.
 fn export_assets(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, String> {
     let mut params = Map::new();
-    if let Some(ids) = a.get("ids") {
-        params.insert("ids".into(), ids.clone());
+    for key in ["ids", "fallback"] {
+        if let Some(value) = a.get(key) {
+            params.insert(key.into(), value.clone());
+        }
     }
     let dry = a.get("dryRun").and_then(Value::as_bool).unwrap_or(false);
     match (s_arg(a, "dir")?, dry) {
@@ -1329,6 +1334,7 @@ fn export(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, Str
         "bleedMarks",
         "cmyk",
         "outputIntent",
+        "pdfQuality",
         "contentsOnly",
         "includeBoundingBox",
         "svgOutlineText",
@@ -1385,7 +1391,7 @@ fn export_video(b: &mut dyn Backend, a: &Map<String, Value>, ids: Option<Vec<u64
     if let Some(s) = scale {
         params["scale"] = json!(s);
     }
-    for k in ["size", "path", "contentsOnly", "includeBoundingBox"] {
+    for k in ["size", "path", "contentsOnly", "includeBoundingBox", "quality"] {
         if let Some(v) = a.get(k).filter(|v| !v.is_null()) {
             params[k] = v.clone();
         }

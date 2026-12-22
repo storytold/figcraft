@@ -96,7 +96,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "image.data",
             "Image data",
-            "{image (the key a paint's `image` names) | ids? (one layer), target? (fill|stroke, default fill), index? (default its top image paint)} → {image, format (png|jpg|gif|webp|tiff|bmp), width, height, bytes, data (base64 of the file's original bytes)}  reads an image the document holds, never re-encoded",
+            "{image (the key a paint's `image` names) | ids? (one layer), target? (fill|stroke, default fill), index? (default its top image paint)} → {image, format (source file extension), width, height, bytes, data (base64 of the file's original bytes)}  reads an image the document holds, never re-encoded",
             false,
             data
         ),
@@ -310,7 +310,7 @@ impl ReplaceInto {
         if given("style") {
             let key = req_string(cmd, p, "style")?;
             let doc = s.doc()?;
-            let st = doc.styles.iter().find(|x| x.id == key || x.name == key).ok_or_else(|| bad(cmd, "no such style"))?;
+            let st = doc.style(&key).ok_or_else(|| bad(cmd, "no such style"))?;
             if !matches!(st.kind, figcraft_doc::StyleKind::Paint { .. }) {
                 return Err(bad(cmd, "a color style is required"));
             }
@@ -736,7 +736,7 @@ fn data(s: &mut Session, p: &Value) -> Result<Value> {
 /// The index of a layer's top visible image fill among the fills it shows (fills paint bottom to
 /// top): a text's characters' shared list, so none while they are coloured differently.
 pub fn top_image_fill(n: &Node) -> Option<usize> {
-    crate::cmd::lists::character_fills(n)?.iter().rposition(|f| f.visible && matches!(f.kind, PaintKind::Image(_)))
+    crate::cmd::lists::displayed_fills(n)?.iter().rposition(|f| f.visible && matches!(f.kind, PaintKind::Image(_)))
 }
 
 fn crop(s: &mut Session, p: &Value) -> Result<Value> {

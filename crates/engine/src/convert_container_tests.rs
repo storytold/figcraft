@@ -381,7 +381,9 @@ fn imported_svg_group_matches_converting_the_frame() {
     ex(&mut s, "object.convertToGroup", json!({"ids": [frame]}));
 
     ex(&mut s, "pref.importAssetsAsGroups", json!({"on": true}));
+    // Reload saved preferences before importing again.
     s.prefs = serde_json::from_value(serde_json::to_value(&s.prefs).unwrap()).unwrap();
+    assert!(s.prefs.import_assets_as_groups);
     let group = id(ex(&mut s, "file.import", import));
     let root = s.doc().unwrap().get(group).unwrap();
     assert_eq!(root.kind, NodeKind::Group);

@@ -73,6 +73,7 @@ pub struct Prefs {
     /// Placed and pasted SVG artwork comes in as a group fitted to its layers instead of a frame
     /// (`pref.importAssetsAsGroups`, off by default).
     pub import_assets_as_groups: bool,
+    pub show_new_masks: bool,
     pub rename_duplicates: bool,
     pub highlight_on_hover: bool,
     pub number_keys_opacity: bool,
@@ -320,6 +321,7 @@ impl Default for Prefs {
             keep_tool: false,
             shape_color_from_selection: false,
             import_assets_as_groups: false,
+            show_new_masks: false,
             rename_duplicates: false,
             highlight_on_hover: true,
             number_keys_opacity: true,
@@ -426,6 +428,10 @@ pub struct Clipboard {
     pub source_doc: u64,
     /// Copied component/set roots, excluding cuts and originals discarded by undo (ids are reused).
     pub copied_components: std::collections::BTreeSet<NodeId>,
+    /// Published identities of mains on the clipboard from the current cut.
+    pub moved_components: Vec<figcraft_doc::MovedComponent>,
+    /// While the cut is undone, only redoing that history step can reactivate its origins.
+    pub(crate) undone_cut: Option<Arc<crate::Footprint>>,
     /// Monotonic generation of the copied layers (contents, images, bounds and source). A UI
     /// clipboard mirror records it, so a later programmatic copy that never touched the system
     /// clipboard is not mistaken for the user's own copy just because the text still matches.
