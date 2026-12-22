@@ -14,6 +14,8 @@ mod svg_clipboard;
 
 pub struct Desktop {
     clipboard: Option<arboard::Clipboard>,
+    #[cfg(test)]
+    clipboard_files: Option<Vec<PathBuf>>,
     egui_ctx: Option<egui::Context>,
     /// Where the preferences live ([`config_dir`]).
     dir: Option<PathBuf>,
@@ -135,6 +137,8 @@ impl Desktop {
         let dark = Arc::new(AtomicU8::new(DARK_UNKNOWN));
         Self {
             clipboard: arboard::Clipboard::new().ok(),
+            #[cfg(test)]
+            clipboard_files: None,
             egui_ctx: None,
             dir,
             prefs,
@@ -785,6 +789,14 @@ pub(crate) fn start_folder(last: Option<PathBuf>) -> Option<PathBuf> {
 }
 
 impl Desktop {
+    fn clipboard_file_list(&mut self) -> Option<Vec<PathBuf>> {
+        #[cfg(test)]
+        if let Some(files) = &self.clipboard_files {
+            return Some(files.clone());
+        }
+        read_clipboard(self.clipboard.as_mut()?, |c| c.get().file_list().ok())
+    }
+
     /// A dialog that starts in the last folder used. The Linux portal does not remember it between
     /// dialogs as macOS and Windows do.
     fn dialog_in_last_folder(&self, title: &str) -> rfd::AsyncFileDialog {
@@ -930,7 +942,7 @@ impl Services for Desktop {
     /// A file manager's copy (Finder, Explorer, GNOME Files' `text/uri-list`) also offers the path
     /// as text: without this the paste would make a text layer of the path.
     fn clipboard_image_file(&mut self) -> Option<PathBuf> {
-        single_image_file(read_clipboard(self.clipboard.as_mut()?, |c| c.get().file_list().ok())?)
+        single_image_file(self.clipboard_file_list()?)
     }
     #[cfg(target_os = "macos")]
     fn clipboard_get_png(&mut self) -> Option<Vec<u8>> {
@@ -1151,6 +1163,34 @@ mod clipboard_text_tests {
 mod image_file_tests {
     use super::single_image_file;
     use std::path::PathBuf;
+
+    #[test]
+    fn desktop_paste_imports_the_copied_file_with_or_without_path_text() {
+        let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/app-icon/figcraft-48.png");
+        let bytes = std::fs::read(&file).unwrap();
+        // egui-winit delivers Ctrl+V as an empty paste event for a file-list-only clipboard.
+        for text in [file.to_string_lossy().into_owned(), String::new()] {
+            let mut desktop = super::Desktop::load_from(None, Default::default());
+            desktop.clipboard = None;
+            desktop.clipboard_files = Some(vec![file.clone()]);
+            let mut app = figcraft_ui_egui::FigApp::new(figcraft_engine::Session::new(), Box::new(desktop));
+            let ctx = figcraft_ui_egui::framework::headless_context();
+            let before = app.session.doc().unwrap().node_count();
+            for events in [vec![], vec![egui::Event::Paste(text)], vec![]] {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0))),
+                    events,
+                    ..Default::default()
+                };
+                app.before_input(&ctx);
+                ctx.run_ui(input, |ui| app.ui(ui)).textures_delta.clear();
+            }
+            let doc = app.session.doc().unwrap();
+            assert_eq!(doc.node_count(), before + 1);
+            assert_eq!(doc.nodes().filter(|n| n.name == "Pasted image").count(), 1);
+            assert_eq!(doc.images.values().next().unwrap().bytes().as_deref().map(Vec::as_slice), Some(bytes.as_slice()));
+        }
+    }
 
     /// One copied image file pastes as the image; anything else falls back to the clipboard's text.
     #[test]
