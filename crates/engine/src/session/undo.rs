@@ -540,15 +540,20 @@ impl Session {
     /// The documents a caller reports on, each with its file: the open tabs, then those closed in
     /// the open group (the last closed first), then the files a caught batch wrote that no tab
     /// holds now (the last written first). A tab whose file still holds what a caught batch wrote
-    /// there is that file's content: the rollback took the tab back, not the file.
+    /// there is that file's content: the rollback took the tab back, not the file. What the tab holds
+    /// apart from it (edits made since the rollback) follows with no file, without the text layers
+    /// the two share.
     pub fn reported_docs(&self) -> Vec<(Option<String>, Arc<Document>)> {
         let mut caught: Vec<_> = self.caught_saves.iter().map(Some).collect();
         let tabs = self.docs.iter().chain(self.closed_in_group.iter().rev());
         let mut docs: Vec<_> = tabs
-            .map(|d| {
+            .flat_map(|d| {
                 let save = caught.iter_mut().find(|c| c.is_some_and(|(_, saved)| Arc::ptr_eq(saved, &d.saved_doc)));
-                let doc = save.and_then(Option::take).map_or(&d.doc, |(_, saved)| saved);
-                (d.path.clone(), doc.clone())
+                match save.and_then(Option::take) {
+                    Some((_, saved)) if Arc::ptr_eq(saved, &d.doc) => vec![(d.path.clone(), saved.clone())],
+                    Some((_, saved)) => vec![(d.path.clone(), saved.clone()), (None, Arc::new(text_apart(&d.doc, saved)))],
+                    None => vec![(d.path.clone(), d.doc.clone())],
+                }
             })
             .collect();
         docs.extend(caught.into_iter().rev().flatten().map(|(path, saved)| (Some(path.clone()), saved.clone())));
@@ -776,6 +781,18 @@ pub fn warnings_in<'a>(v: &'a Value, caught: &mut impl Iterator<Item = &'a Vec<S
         }
         _ => {}
     }
+}
+
+/// `doc` without the text layers `other` holds just as they are, so the two together count each
+/// text layer once (a layer id alone could be one reused after a rollback).
+fn text_apart(doc: &Document, other: &Document) -> Document {
+    let mut apart = doc.clone();
+    let shared = doc.nodes().filter(|n| matches!(n.kind, figcraft_doc::NodeKind::Text(_)) && other.node(n.id) == Some(n));
+    for id in shared.map(|n| n.id).collect::<Vec<_>>() {
+        // A text layer has no subtree and is never a page, so removing it can't fail.
+        let _ = apart.remove(id);
+    }
+    apart
 }
 
 /// [`pick_for_page`] over a document's own undo or redo steps.
