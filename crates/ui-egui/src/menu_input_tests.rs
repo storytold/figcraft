@@ -178,6 +178,41 @@ fn open_simplify_at(ui: &mut Ui, at: f64) {
     ui.app.ui.menu_input = Some(MenuInput::Simplify { amount: at, preview: at });
 }
 
+#[test]
+fn simplify_closes_its_preview_and_refuses_to_reopen_on_a_view_link() {
+    let (mut h, _) = crate::live_tests::Harness::new();
+    let id = wavy_vector(&mut h.app.session);
+    let before = points(&h.app.session, id);
+    menus::invoke(&mut h.app, "vector.simplify");
+    assert!(document_points(&h.app.render_preview().unwrap(), id) < before);
+
+    crate::live_server_tests::joined(&mut h, figcraft_engine::live::Access::View);
+    h.app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    assert!(h.app.render_preview().is_none());
+    assert!(h.app.ui.menu_input.is_none());
+    assert_eq!(points(&h.app.session, id), before);
+
+    h.app.ui.toast = None;
+    menus::invoke(&mut h.app, "vector.simplify");
+    assert!(h.app.ui.menu_input.is_none());
+    assert_eq!(crate::online_tests::toast(&h), crate::i18n::tr(h.app.session.active_read_only().unwrap()));
+}
+
+#[test]
+fn simplify_explains_why_an_earlier_version_cannot_be_edited() {
+    let mut s = Session::new();
+    let id = wavy_vector(&mut s);
+    s.execute("file.saveVersion", &json!({"name": "Wave"})).unwrap();
+    let mut ui = Ui::new(s);
+    menus::invoke(&mut ui.app, "vector.simplify");
+    assert!(ui.app.render_preview().is_some());
+    ui.app.run("version.preview", json!({"index": 0}));
+    ui.app.run("select.set", json!({"ids": [id]}));
+    assert!(ui.app.render_preview().is_none());
+    assert!(ui.app.ui.menu_input.is_none());
+    assert_eq!(ui.app.ui.toast.as_ref().unwrap().0, crate::i18n::tr(figcraft_engine::PREVIEW_READ_ONLY));
+}
+
 /// Simplifying a vector inside a main component previews its instances as Accept leaves them.
 #[test]
 fn simplify_preview_shows_instances_following_their_main_component() {

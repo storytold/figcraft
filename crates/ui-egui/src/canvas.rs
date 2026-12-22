@@ -524,7 +524,21 @@ impl FigApp {
         self.preview_document().map(|doc| crate::widgets::video_fill::over_motion(self, doc))
     }
 
+    pub(crate) fn simplify_refused(&mut self) -> bool {
+        let reason = self
+            .session
+            .active_read_only()
+            .or_else(|| self.session.ds().is_ok_and(|ds| ds.preview.is_some()).then_some(figcraft_engine::PREVIEW_READ_ONLY));
+        if let Some(why) = reason {
+            self.toast(tr(why));
+        }
+        reason.is_some()
+    }
+
     pub(crate) fn simplify_preview(&mut self) -> Option<Arc<Document>> {
+        if matches!(self.ui.menu_input, Some(crate::dialogs::MenuInput::Simplify { .. })) && self.simplify_refused() {
+            self.ui.menu_input = None;
+        }
         let Some(crate::dialogs::MenuInput::Simplify { preview: amount, .. }) = self.ui.menu_input else {
             if self.canvas.simplify.take().is_some() {
                 self.ui.motion.preview = None;
