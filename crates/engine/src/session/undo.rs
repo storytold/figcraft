@@ -398,12 +398,25 @@ impl Session {
     /// except inside a nested `command.batch` step: its references are to its own steps.
     pub fn batch(&mut self, label: &str, steps: &[BatchStep]) -> Result<Vec<Value>> {
         let mut scope = BatchScope::new(steps)?;
-        let (reported, results) = self.grouped(label, |s| {
+        let outcome = self.grouped(label, |s| {
             for step in steps {
                 s.batch_step(&mut scope, &step.command, &step.params)?;
             }
-            Ok((scope.reported(), scope.into_results()))
-        })?;
+            Ok(scope.reported())
+        });
+        let reported = match outcome {
+            Ok(reported) => reported,
+            Err(e) => {
+                let failed_batch = steps.get(scope.next_step()).is_some_and(|step| step.command == "command.batch");
+                let inner = if failed_batch { std::mem::take(&mut self.aborted_batch) } else { Vec::new() };
+                self.aborted_batch = scope.into_results();
+                if failed_batch {
+                    self.aborted_batch.push(Value::Array(inner));
+                }
+                return Err(e);
+            }
+        };
+        let results = scope.into_results();
         self.plugins.reported = Some(crate::plugins::Reported::Steps(reported));
         Ok(results)
     }

@@ -625,6 +625,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ok()
         }),
         spec!("command.batch", "Run several commands", "{label?, onError?, commands: [{command, params, as?}]} (one undo step)", false, |s, p| {
+            s.aborted_batch.clear();
             // `continue` rolls back only the failed steps and returns one outcome per step.
             let continue_on_error = match get(p, "onError") {
                 None => false,

@@ -227,6 +227,10 @@ pub struct Session {
     pub(crate) return_point: Option<cmd::component::ReturnPoint>,
     /// The view follows that agent (`agent.follow`, [`Session::agent_following`]).
     pub(crate) agent_follow: Option<agent::AgentFollow>,
+    /// The results of the steps the last `command.batch` that aborted ran before its step failed
+    /// (a failed nested batch's slot holds its own), so a caller can still report their warnings
+    /// after the rollback. Cleared when the next `command.batch` starts.
+    pub aborted_batch: Vec<Value>,
 }
 
 impl Default for Session {
