@@ -263,7 +263,7 @@ pub(super) fn set(s: &mut Session, p: &Value) -> Result<Value> {
     for i in ids {
         crate::cmd::props::apply_except("node.set", doc, i, skipped.get(&i).unwrap_or(&props), &mut explicit)?;
         if let Some(Some(position)) = explicit.remove(&i) {
-            figcraft_layout::place(doc, i, position.x, position.y);
+            position.apply(doc, i);
         }
     }
     crate::cmd::styles::detach_edited(doc, &before);

@@ -124,6 +124,26 @@ pub fn place(doc: &mut Document, id: NodeId, x: f64, y: f64) {
     }
 }
 
+/// Where an explicitly sized layer goes once it has its final size, in its parent's space: its
+/// bounds' top-left (a frame's constraints place it) or centre (a group's scaling places it).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Placement {
+    TopLeft(Point),
+    Center(Point),
+}
+
+impl Placement {
+    pub fn apply(self, doc: &mut Document, id: NodeId) {
+        match self {
+            Self::TopLeft(p) => place(doc, id, p.x, p.y),
+            Self::Center(p) => {
+                let (w, h) = outer_size(doc, id);
+                place(doc, id, p.x - w / 2.0, p.y - h / 2.0);
+            }
+        }
+    }
+}
+
 /// Resize a node's own box (vectors scale their network to stay inside it).
 pub fn set_size(doc: &mut Document, id: NodeId, w: f64, h: f64) {
     let Some(n) = doc.node_mut(id) else { return };
@@ -1191,8 +1211,8 @@ pub fn apply_constraints(doc: &mut Document, id: NodeId, ow: f64, oh: f64) {
 }
 
 /// Place explicitly sized descendants by their constraints, leaving their size and contents
-/// for their own resize. Record their constrained top-left so it can be restored with the final bounds.
-pub fn apply_constraints_except(doc: &mut Document, id: NodeId, ow: f64, oh: f64, explicit: &mut BTreeMap<NodeId, Option<Point>>) {
+/// for their own resize. Record their placement so it can be restored with the final bounds.
+pub fn apply_constraints_except(doc: &mut Document, id: NodeId, ow: f64, oh: f64, explicit: &mut BTreeMap<NodeId, Option<Placement>>) {
     let Some(_nested) = Nested::enter() else { return };
     let Some(f) = doc.node(id) else { return };
     let absolute_only = f.layout.is_some();
@@ -1253,8 +1273,9 @@ pub fn apply_constraints_except(doc: &mut Document, id: NodeId, ow: f64, oh: f64
             }
         }
         if let Some(position) = explicit.get_mut(&c) {
-            *position = Some(Point::new(x0, y0));
-            place(doc, c, x0, y0);
+            let p = Placement::TopLeft(Point::new(x0, y0));
+            *position = Some(p);
+            p.apply(doc, c);
             continue;
         }
         // New local size from the bbox change, along the child's own axes (axis-aligned children,
@@ -1286,7 +1307,7 @@ pub fn scale_group_children(doc: &mut Document, id: NodeId, kx: f64, ky: f64) {
     scale_group_children_except(doc, id, kx, ky, &mut BTreeMap::new());
 }
 
-fn scale_group_children_except(doc: &mut Document, id: NodeId, kx: f64, ky: f64, explicit: &mut BTreeMap<NodeId, Option<Point>>) {
+fn scale_group_children_except(doc: &mut Document, id: NodeId, kx: f64, ky: f64, explicit: &mut BTreeMap<NodeId, Option<Placement>>) {
     let Some(_nested) = Nested::enter() else { return };
     let Some(n) = doc.node(id) else { return };
     for c in n.children.clone() {
@@ -1294,15 +1315,14 @@ fn scale_group_children_except(doc: &mut Document, id: NodeId, kx: f64, ky: f64,
         let center = figcraft_geom::transform_rect_bbox(cn.transform, cn.local_rect()).center();
         let (w, h) = (cn.width, cn.height);
         let (kw, kh) = axis_factors(cn.transform, kx, ky);
-        let resize = !explicit.contains_key(&c);
-        if resize {
-            set_size(doc, c, w * kw, h * kh);
-        }
-        let (nw, nh) = outer_size(doc, c);
-        place(doc, c, center.x * kx - nw / 2.0, center.y * ky - nh / 2.0);
-        if !resize {
+        let p = Placement::Center(Point::new(center.x * kx, center.y * ky));
+        if let Some(position) = explicit.get_mut(&c) {
+            *position = Some(p);
+            p.apply(doc, c);
             continue;
         }
+        set_size(doc, c, w * kw, h * kh);
+        p.apply(doc, c);
         if doc.node(c).is_some_and(|n| n.kind.bounds_follow_children()) {
             scale_group_children_except(doc, c, kw, kh, explicit);
         } else if doc.node(c).is_some_and(|n| n.kind.is_frame_like()) {

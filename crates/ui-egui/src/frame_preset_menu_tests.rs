@@ -122,6 +122,33 @@ fn a_slide_preset_preserves_a_rotated_childs_constrained_left_edge() {
 }
 
 #[test]
+fn a_slide_preset_keeps_a_frame_in_a_scaling_group_at_the_groups_scaled_origin() {
+    for inner_first in [true, false] {
+        let mut s = Session::new();
+        let parent = id(s.execute("frame.create", &json!({"width": 960, "height": 540})).unwrap());
+        let inner = id(s.execute("frame.create", &json!({"parent": parent, "width": 960, "height": 540})).unwrap());
+        let group = id(s.execute("object.group", &json!({"ids": [inner]})).unwrap());
+        s.execute("node.set", &json!({"id": group, "props": {"constraints": {"horizontal": "scale", "vertical": "scale"}}})).unwrap();
+        let origin = s.doc().unwrap().world_bounds(inner).unwrap().origin();
+        let selection = if inner_first { [inner, parent] } else { [parent, inner] };
+        s.execute("select.set", &json!({"ids": selection})).unwrap();
+        let mut u = Ui::new(s);
+        let header = at(&mut u, "Frames").unwrap();
+        click(&mut u, header);
+        u.frame(vec![egui::Event::Text("1920x1080".into())]);
+        let slide = at(&mut u, "Slide 16:9").unwrap();
+        click(&mut u, slide);
+        let doc = u.app.session.doc().unwrap();
+        for f in selection {
+            let n = doc.node(f).unwrap();
+            assert_eq!((n.width, n.height), (1920.0, 1080.0));
+        }
+        let after = doc.world_bounds(inner).unwrap().origin();
+        assert!((after - origin).hypot() < 1e-9, "inner frame moved from {origin:?} to {after:?}");
+    }
+}
+
+#[test]
 fn a_preset_resizes_nested_frames_in_either_selection_order_as_one_edit() {
     for child_first in [true, false] {
         let mut s = Session::new();
