@@ -782,19 +782,25 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"id": id}))
 }
 
-/// Whether any span losing its style shows different font values from the same chars on the main.
-fn detached_text_differs(main: &TextData, copy: &TextData, layer_link: Option<&str>, deleted: impl Fn(&str) -> bool) -> bool {
+/// Record the font fields that would change when a span loses its style, at character offsets.
+fn detached_text_values(main: &TextData, copy: &TextData, layer_link: Option<&str>, deleted: impl Fn(&str) -> bool) -> Vec<String> {
     let source = main.spans();
-    copy.spans().into_iter().any(|(start, end, style)| {
+    let mut groups = Vec::new();
+    let prefix = crate::components::TEXT_VALUES;
+    if copy.style.style_id.as_deref().or(layer_link).is_some_and(&deleted) {
+        groups.extend(copy.style.text_style_changes(&main.style).into_iter().map(|field| format!("{prefix}/base/{field}")));
+    }
+    for (start, end, style) in copy.spans() {
         if !style.style_id.as_deref().or(layer_link).is_some_and(&deleted) {
-            return false;
-        }
-        if start == end {
-            return !style.shows_text_style(&main.style);
+            continue;
         }
         let first = source.partition_point(|(_, stop, _)| *stop <= start);
-        source[first..].iter().take_while(|(at, _, _)| *at < end).any(|(_, _, src)| !style.shows_text_style(src))
-    })
+        for &(a, b, src) in source[first..].iter().take_while(|(at, _, _)| *at < end) {
+            let (a, b) = (start.max(a), end.min(b));
+            groups.extend(style.text_style_changes(src).into_iter().map(|field| format!("{prefix}/{a}/{b}/{field}")));
+        }
+    }
+    groups
 }
 
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
@@ -837,7 +843,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
             let src = n.source.and_then(|s| doc.node(s));
             let differs = src.map(|src| crate::components::diff_groups(src, n)).unwrap_or_default();
             // So does each vector region whose link goes, on its own (`regionFill/<index>`).
-            let kept_regions: Vec<String> = match src.map(|src| &src.kind) {
+            let mut kept_ranges: Vec<String> = match src.map(|src| &src.kind) {
                 Some(NodeKind::Vector { network }) => n
                     .linked_regions()
                     .filter(|(i, r)| {
@@ -850,27 +856,22 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
             let text_linked =
                 n.styles.text.as_deref().is_some_and(links) || n.kind.text().is_some_and(|t| gone.iter().any(|g| t.links_text_style(g)));
             // Text keeps its font values only: its alignment and paragraphs still follow the main.
-            let mut kept: Vec<&'static str> =
+            let kept: Vec<&'static str> =
                 [(&n.styles.fill, "fills"), (&n.styles.stroke, "strokes"), (&n.styles.effect, "effects"), (&n.styles.grid, "grids")]
                     .into_iter()
                     .filter(|(link, g)| link.as_deref().is_some_and(links) && differs.contains(g))
                     .map(|(_, group)| group)
                     .collect();
-            if text_linked
-                && src
-                    .and_then(|s| s.kind.text())
-                    .zip(n.kind.text())
-                    .is_some_and(|(main, copy)| detached_text_differs(main, copy, n.styles.text.as_deref(), links))
-            {
-                kept.push(crate::components::TEXT_VALUES);
+            if text_linked && let Some((main, copy)) = src.and_then(|s| s.kind.text()).zip(n.kind.text()) {
+                kept_ranges.extend(detached_text_values(main, copy, n.styles.text.as_deref(), links));
             }
-            detach.push((nid, kept, kept_regions));
+            detach.push((nid, kept, kept_ranges));
         }
     }
     // Compare every copy with its still-linked source before detaching either one.
-    for (nid, kept, kept_regions) in detach {
+    for (nid, kept, kept_ranges) in detach {
         let n = doc.get_mut(nid)?;
-        n.overrides.extend(kept.into_iter().map(str::to_string).chain(kept_regions));
+        n.overrides.extend(kept.into_iter().map(str::to_string).chain(kept_ranges));
         n.map_region_links(|x| (!links(x)).then(|| x.to_string()), |v| Some(v.to_string()));
         n.motion.map_clip_styles(|x| (!links(x)).then(|| x.to_string()));
         for r in [&mut n.styles.fill, &mut n.styles.stroke, &mut n.styles.effect, &mut n.styles.grid, &mut n.styles.text] {

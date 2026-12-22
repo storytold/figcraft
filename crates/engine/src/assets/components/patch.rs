@@ -2,7 +2,7 @@ use super::diff::{
     binding_group, bound_differently, diff_groups, follow_boolean_defaults, follow_value_defaults, geometry_derived, rebound_groups, variable_groups,
 };
 use super::guard::{own_slot_content, put_in, relink_copy};
-use super::instances::{TEXT_VALUES, copy_group, drawn_scale, field_group, sync_instance_from};
+use super::instances::{copy_group, drawn_scale, field_group, is_text_value, sync_instance_from};
 use super::sync::insert_linked;
 use super::{
     BTreeMap, BTreeSet, Document, MAX_DEPTH, Node, NodeGuid, NodeId, NodeKind, Sizing, default_instance_name, holds_content, inside_instance,
@@ -197,9 +197,11 @@ fn override_groups(doc: &Document, before: &Document, id: NodeId, n: &Node, b: &
         let shown = shown_in(doc, src, src.id, id);
         let mut differs = diff_groups(&shown, n);
         // Font values a copy keeps under `textValues` are no `textStyle` override.
-        if n.overrides.contains(TEXT_VALUES) && differs.contains(&"textStyle") {
+        if n.overrides.iter().any(|g| is_text_value(g)) && differs.contains(&"textStyle") {
             let mut probe = shown.into_owned();
-            copy_group(n, &mut probe, TEXT_VALUES);
+            for g in n.overrides.iter().filter(|g| is_text_value(g)) {
+                copy_group(n, &mut probe, g);
+            }
             if !diff_groups(&probe, n).contains(&"textStyle") {
                 differs.retain(|g| *g != "textStyle");
             }
@@ -536,7 +538,7 @@ fn patch_copies(doc: &mut Document, before: &Document, seeds: &[(NodeId, Vec<&'s
                 _ => None,
             };
             // So does a copy keeping its own font values, under the main's other text changes.
-            let own_values = (gs.iter().any(|g| text(g)) && cn.overrides.contains(TEXT_VALUES)).then(|| cn.clone());
+            let own_values = (gs.iter().any(|g| text(g)) && cn.overrides.iter().any(|g| is_text_value(g))).then(|| cn.clone());
             // Resolve inherited text runs in the copy's modes, just as a full rebuild does.
             let source = if gs.iter().any(|g| text(g)) { shown_in(doc, &pn, p, c) } else { std::borrow::Cow::Borrowed(&pn) };
             if let Some(m) = doc.node_mut(c) {
@@ -547,7 +549,9 @@ fn patch_copies(doc: &mut Document, before: &Document, seeds: &[(NodeId, Vec<&'s
                     t.runs = r;
                 }
                 if let Some(o) = own_values {
-                    copy_group(&o, m, TEXT_VALUES);
+                    for g in o.overrides.iter().filter(|g| is_text_value(g)) {
+                        copy_group(&o, m, g);
+                    }
                 }
             }
             if (geometry || gs.iter().any(|g| text(g)))

@@ -424,8 +424,7 @@ fn deleting_an_inherited_text_style_keeps_future_font_edits_inherited() {
     assert_eq!(font_size(&s, copy), 37.0);
 }
 
-#[test]
-fn deleting_a_static_range_keeps_it_inherited_beside_a_mode_bound_range() {
+fn two_styled_ranges() -> (Session, NodeId, NodeId, NodeId, String, String, String) {
     let mut s = Session::new();
     run(&mut s, "variable.createCollection", json!({"name": "Tokens", "modes": ["Light", "Dark"]}));
     run(&mut s, "variable.create", json!({"collection": "Tokens", "name": "size", "type": "number", "values": {"Light": 12, "Dark": 32}}));
@@ -434,24 +433,51 @@ fn deleting_a_static_range_keeps_it_inherited_beside_a_mode_bound_range() {
     let accent = sid(run(&mut s, "style.create", json!({"type": "text", "name": "Accent", "value": {"fontSize": 12}})));
     let paint = sid(run(&mut s, "style.create", json!({"type": "paint", "name": "Ink", "value": ["#FFFFFF"]})));
     run(&mut s, "style.bind", json!({"style": accent, "field": "fontSize", "variable": "size"}));
-    run(&mut s, "style.apply", json!({"ids": [label], "style": body, "start": 0, "end": 2}));
-    run(&mut s, "style.apply", json!({"ids": [label], "style": accent, "start": 2, "end": 5}));
+    run(&mut s, "style.apply", json!({"ids": [label], "style": body, "start": 2, "end": 5}));
+    run(&mut s, "style.apply", json!({"ids": [label], "style": accent, "start": 0, "end": 2}));
     let main = id(run(&mut s, "component.create", json!({"ids": [label]})));
     let inst = id(run(&mut s, "instance.create", json!({"component": main})));
     run(&mut s, "variable.setMode", json!({"ids": [inst], "collection": "Tokens", "mode": "Dark"}));
     let copy = node(&s, inst).children[0];
+    (s, label, inst, copy, body, accent, paint)
+}
+
+#[test]
+fn deleting_a_mode_bound_range_keeps_only_its_detached_size() {
+    let (mut s, label, inst, copy, _, accent, paint) = two_styled_ranges();
+    run(&mut s, "style.delete", json!({"styles": [accent, paint]}));
+    run(&mut s, "text.style", json!({"id": label, "start": 0, "end": 2, "fontStyle": "Italic"}));
+    run(&mut s, "text.style", json!({"id": label, "start": 2, "end": 5, "fontSize": 37}));
+    let check = |s: &Session, copy, inherited_size| {
+        let n = node(s, copy);
+        let text = n.kind.text().unwrap();
+        assert_eq!(text.style_at(0).style_id, None);
+        assert_eq!(text.style_at(0).font_size, 32.0);
+        assert_eq!(text.style_at(0).font_style, "Italic");
+        assert_eq!(text.style_at(2).font_size, inherited_size);
+    };
+    check(&s, copy, 37.0);
+    let doc = s.doc_mut().unwrap();
+    doc.get_mut(label).unwrap().kind.text_mut().unwrap().restyle(2, 5, |style| style.font_size = 41.0);
+    crate::components::sync_instance(doc, inst);
+    check(&s, node(&s, inst).children[0], 41.0);
+}
+
+#[test]
+fn deleting_a_static_range_keeps_it_inherited_beside_a_mode_bound_range() {
+    let (mut s, label, _, copy, body, accent, paint) = two_styled_ranges();
     let style = |s: &Session, layer, pos| node(s, layer).kind.text().unwrap().style_at(pos).clone();
-    assert_eq!(style(&s, copy, 0), style(&s, label, 0));
-    assert_eq!(style(&s, label, 2).font_size, 12.0);
-    assert_eq!(style(&s, copy, 2).font_size, 32.0);
+    assert_eq!(style(&s, copy, 2), style(&s, label, 2));
+    assert_eq!(style(&s, label, 0).font_size, 12.0);
+    assert_eq!(style(&s, copy, 0).font_size, 32.0);
     run(&mut s, "style.delete", json!({"styles": [body, paint]}));
-    let surviving = style(&s, copy, 2);
+    let surviving = style(&s, copy, 0);
     assert_eq!(surviving.style_id, Some(accent));
     assert_eq!(surviving.font_size, 32.0);
-    run(&mut s, "text.style", json!({"id": label, "start": 0, "end": 2, "fontSize": 37}));
-    assert_eq!(style(&s, copy, 0).style_id, None);
-    assert_eq!(style(&s, copy, 0).font_size, 37.0);
-    assert_eq!(style(&s, copy, 2), surviving);
+    run(&mut s, "text.style", json!({"id": label, "start": 2, "end": 5, "fontSize": 37}));
+    assert_eq!(style(&s, copy, 2).style_id, None);
+    assert_eq!(style(&s, copy, 2).font_size, 37.0);
+    assert_eq!(style(&s, copy, 0), surviving);
 }
 
 #[test]

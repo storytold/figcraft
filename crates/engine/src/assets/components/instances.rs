@@ -341,6 +341,12 @@ pub(crate) fn copy_group(from: &Node, to: &mut Node, g: &str) {
             }
             to.styles.text = from.styles.text.clone();
         }
+        _ if let Some(range) = g.strip_prefix("textValues/") => {
+            if let (NodeKind::Text(a), NodeKind::Text(b)) = (&from.kind, &mut to.kind) {
+                copy_text_range(a, b, range);
+            }
+        }
+        // Documents that stored a layer-wide font override.
         TEXT_VALUES => {
             if let (NodeKind::Text(a), NodeKind::Text(b)) = (&from.kind, &mut to.kind) {
                 b.style = a.style.clone();
@@ -442,9 +448,56 @@ pub const PROP_BINDING: &str = "componentProperties/";
 /// the paints it showed when its style was deleted, apart from the layer's own `fills`.
 pub(crate) const REGION_FILL: &str = "regionFill/";
 
-/// The override group of a text's font values (its style and runs, with their links) that it kept
-/// when its text style was deleted. Unlike `textStyle`, its alignment and paragraphs follow the main.
+/// Detached font overrides use `textValues/<start>/<end>/<field>` for characters and
+/// `textValues/base/<field>` for the typing style. The bare key is a legacy whole-layer override.
 pub(crate) const TEXT_VALUES: &str = "textValues";
+
+pub(super) fn is_text_value(g: &str) -> bool {
+    g == TEXT_VALUES || g.starts_with("textValues/")
+}
+
+fn copy_text_range(from: &figcraft_doc::TextData, to: &mut figcraft_doc::TextData, range: &str) {
+    let Some((span, field)) = range.rsplit_once('/') else { return };
+    if span == "base" {
+        let mut base = to.style.clone();
+        copy_text_field(&from.style, &mut base, field);
+        if base != to.style {
+            // Changing the typing style must leave all inherited character values intact.
+            to.runs = to
+                .spans()
+                .into_iter()
+                .filter(|(a, b, s)| a < b && **s != base)
+                .map(|(start, end, style)| figcraft_doc::StyleRun { start, end, style: style.clone() })
+                .collect();
+            to.style = base;
+        }
+        return;
+    }
+    let Some((a, b)) = span.split_once('/') else { return };
+    let (Ok(start), Ok(end)) = (a.parse::<usize>(), b.parse::<usize>()) else { return };
+    for (a, b, value) in from.spans() {
+        let (a, b) = (start.max(a), end.min(b));
+        if a < b {
+            to.restyle_runs(a, b, |s| copy_text_field(value, s, field));
+        }
+    }
+}
+
+fn copy_text_field(value: &figcraft_doc::TextStyle, s: &mut figcraft_doc::TextStyle, field: &str) {
+    match field {
+        "fontFamily" => s.font_family.clone_from(&value.font_family),
+        "fontStyle" => s.font_style.clone_from(&value.font_style),
+        "fontSize" => s.font_size = value.font_size,
+        "lineHeight" => s.line_height = value.line_height,
+        "letterSpacing" => s.letter_spacing = value.letter_spacing,
+        "decoration" => s.decoration = value.decoration,
+        "decorationLook" => s.decoration_look.clone_from(&value.decoration_look),
+        "case" => s.case = value.case,
+        "variations" => s.variations.clone_from(&value.variations),
+        "textPosition" => s.position = value.position,
+        _ => {}
+    }
+}
 
 /// Give `to` the component property bindings of instance `from` (they go with its property
 /// values, which an instance keeps across rebuilds).
