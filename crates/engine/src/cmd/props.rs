@@ -110,8 +110,8 @@ pub fn effects_from(cmd: &str, v: &Value) -> Result<Vec<Effect>> {
     for (i, original) in list.iter().enumerate() {
         let at = format!("effects[{i}]");
         let given = &effect_points(original);
-        let effect =
-            serde_json::from_value(snake(given)).map_err(|e| bad(cmd, effect_problem(&at, original).unwrap_or_else(|| format!("{at}: {e}"))))?;
+        let effect = serde_json::from_value(snake(given))
+            .map_err(|e| bad(cmd, effect_problem(&at, original, true).unwrap_or_else(|| format!("{at}: {e}"))))?;
         refuse_ignored_effect_keys(cmd, &at, given, |v| serde_json::from_value(snake(v)).ok())?;
         effects.push(effect);
     }
@@ -123,7 +123,7 @@ pub fn effect_from(cmd: &str, p: &Value, key: &str) -> Result<Option<Effect>> {
     let Some(original) = get(p, key) else { return Ok(None) };
     let v = &effect_points(original);
     let effect: Effect =
-        serde_json::from_value(v.clone()).map_err(|e| bad(cmd, effect_problem(key, original).unwrap_or_else(|| format!("`{key}`: {e}"))))?;
+        serde_json::from_value(v.clone()).map_err(|e| bad(cmd, effect_problem(key, original, false).unwrap_or_else(|| format!("`{key}`: {e}"))))?;
     refuse_ignored_effect_keys(cmd, &format!("`{key}`"), v, |v| serde_json::from_value(v.clone()).ok())?;
     Ok(Some(effect))
 }
@@ -143,7 +143,8 @@ fn effect_points(v: &Value) -> Value {
 
 /// What is wrong with effect `given` at path `at`, when it doesn't read: its type, or the first key
 /// whose value doesn't fit, with what it takes. Values are quoted as given, before [`effect_points`].
-fn effect_problem(at: &str, given: &Value) -> Option<String> {
+/// `snake_keys` as the caller reads keys: [`effects_from`] after [`snake`], [`effect_from`] as given.
+fn effect_problem(at: &str, given: &Value, snake_keys: bool) -> Option<String> {
     if !given.is_object() {
         return Some(format!("{at}: got {}, expected an effect like {{\"type\": \"dropShadow\", \"offset\": [0, 4]}}", got(given)));
     }
@@ -154,15 +155,15 @@ fn effect_problem(at: &str, given: &Value) -> Option<String> {
     };
     let mut example = serde_json::to_value(example).ok()?;
     if let Some(o) = example.as_object_mut().filter(|_| ty.and_then(Value::as_str) == Some("shader")) {
-        // A code shader's fields, which the default leaves out; together they compile.
+        // A code shader's fields, which the default leaves out; each one works on its own.
         o.insert("source".into(), json!(SHADER_SOURCE_EXAMPLE));
         o.insert("params".into(), json!([{"name": "speed", "value": 2}]));
     }
-    bad_key::<Effect>(at, &effect_points(given), given, &example, true)
+    bad_key::<Effect>(at, &effect_points(given), given, &example, snake_keys)
 }
 
-/// Shader code the errors show as an example; it reads the `speed` parameter they show with it.
-const SHADER_SOURCE_EXAMPLE: &str = "x * speed";
+/// Shader code the errors show as an example: it compiles without the parameters shown beside it.
+const SHADER_SOURCE_EXAMPLE: &str = "x";
 
 /// The paint the errors show as an example, besides a plain colour.
 const GRADIENT_EXAMPLE: &str = r##"{"type": "linearGradient", "stops": ["#FF0000", "#0000FF"]}"##;
@@ -246,26 +247,54 @@ fn got(v: &Value) -> String {
 /// `example` (a `T` that reads), makes that fail, as `{at}.{key}: got …, expected a value like …`.
 /// With `snake_keys` (what `T` reads after [`snake`]) keys are matched in their snake_case form.
 /// The value quoted is the one under the same key in `shown`, the input before it was normalized.
-fn bad_key<T: serde::de::DeserializeOwned>(at: &str, given: &Value, shown: &Value, example: &Value, snake_keys: bool) -> Option<String> {
+fn bad_key<T: serde::de::DeserializeOwned + serde::Serialize>(
+    at: &str,
+    given: &Value,
+    shown: &Value,
+    example: &Value,
+    snake_keys: bool,
+) -> Option<String> {
     let (Some(fields), Some(base)) = (given.as_object(), example.as_object()) else { return None };
     fields.iter().find_map(|(k, v)| {
         let one = Value::Object(Map::from_iter([(k.clone(), v.clone())]));
         let Value::Object(one) = (if snake_keys { snake(&one) } else { one }) else { return None };
         let (key, value) = one.into_iter().next()?;
+        let parses = |probe: Map<String, Value>| serde_json::from_value::<T>(Value::Object(probe)).ok();
+        // An alias (`startOffset`) of a field `example` writes under its own name (`start`): the field
+        // whose value, moved under `key`, reads back the same, and next to `key` collides with it.
+        let field = if base.contains_key(&key) {
+            key.clone()
+        } else {
+            let alias_of = |b: &String, e: &Value| {
+                let mut both = base.clone();
+                both.insert(key.clone(), e.clone());
+                let mut moved = base.clone();
+                moved.remove(b);
+                moved.insert(key.clone(), e.clone());
+                parses(both).is_none() && parses(moved).and_then(|t| serde_json::to_value(t).ok()).as_ref() == Some(example)
+            };
+            base.iter().find(|(b, e)| alias_of(b, e)).map_or_else(|| key.clone(), |(b, _)| b.clone())
+        };
         let reads = |value: &Value| {
             let mut probe = base.clone();
+            probe.remove(&field);
             probe.insert(key.clone(), value.clone());
-            serde_json::from_value::<T>(Value::Object(probe)).is_ok()
+            parses(probe).is_some()
         };
         if reads(&value) {
             return None;
         }
         // A field `example` leaves out (unset, or at a default it doesn't write) takes the first of these that reads.
-        let stand_ins = || [json!(1.0), json!(true), json!([0.0, 0.0]), json!(Color::BLACK), json!("text")].into_iter().find(|s| reads(s));
-        let like = base.get(&key).cloned().or_else(stand_ins).map(|e| match color_of(&e).filter(|_| e.is_object()) {
-            Some(c) => format!(", expected a value like \"{}\"", c.to_css_hex()),
-            None => format!(", expected a value like {e}"),
-        });
+        // The six numbers are an image's tile transform (the identity), `{seed, origin}` a grain's anchor.
+        let stand_ins = || {
+            let matrix = json!([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+            [json!(1.0), json!(true), json!([0.0, 0.0]), matrix, json!({"seed": 0, "origin": [0.0, 0.0]}), json!(Color::BLACK), json!("text")]
+                .into_iter()
+                .find(|s| reads(s))
+        };
+        // A colour object is shown as hex, where the field reads hex.
+        let hex = |e: &Value| color_of(e).filter(|_| e.is_object()).map(|c| json!(c.to_css_hex())).filter(|h| reads(h));
+        let like = base.get(&field).cloned().or_else(stand_ins).map(|e| format!(", expected a value like {}", hex(&e).unwrap_or(e)));
         Some(format!("{at}.{k}: got {}{}", got(shown.get(k).unwrap_or(v)), like.unwrap_or_default()))
     })
 }

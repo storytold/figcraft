@@ -42,7 +42,7 @@ fn a_wrong_nested_value_names_its_path_the_value_and_the_form() {
         (json!({"effects": shadow("offset", json!({"x": "a", "y": 4}))}), "effects[1].offset", r#"{"x":"a","y":4} (an object)"#, "[0.0,4.0]"),
         (json!({"effects": shadow("radius", json!("big"))}), "effects[1].radius", r#""big" (a string)"#, "4.0"),
         (json!({"effects": shadow("radius", json!({"x": 0, "y": 4}))}), "effects[1].radius", r#"{"x":0,"y":4} (an object)"#, "like 4.0"),
-        (json!({"effects": [{"type": "shader", "pattern": "code", "source": 7}]}), "effects[0].source", "7 (a number)", "like \"x * speed\""),
+        (json!({"effects": [{"type": "shader", "pattern": "code", "source": 7}]}), "effects[0].source", "7 (a number)", "like \"x\""),
         (
             json!({"effects": [{"type": "shader", "pattern": "code", "params": 7}]}),
             "effects[0].params",
@@ -88,15 +88,49 @@ fn a_wrong_nested_value_names_its_path_the_value_and_the_form() {
     }
     assert!(s.doc().unwrap().node(r).unwrap().effects.is_empty(), "nothing refused is stored");
 
-    // The shader code and parameters the errors suggest compile together.
-    let shader = json!({"type": "shader", "pattern": "code", "source": "x * speed", "params": [{"name": "speed", "value": 2}]});
-    s.execute("node.set", &json!({"ids": [r], "props": {"effects": [shader]}})).unwrap();
-    let EffectKind::Shader(sh) = &s.doc().unwrap().node(r).unwrap().effects[0].kind else { panic!() };
-    assert!(matches!(sh.code(), Some(Ok(_))), "{:?}", sh.code().map(|c| c.err()));
-
     let t = make(&mut s, json!({"type": "text", "text": "Hi"}));
     let e = refused(&mut s, t, json!({"textAlignVertical": "centre"}));
     assert!(e.contains(r#""centre" (a string)"#) && e.contains("middle"), "{e}");
+}
+
+/// The value an error suggests, put in place of the rejected one alone, is taken.
+#[test]
+fn the_value_an_error_suggests_is_taken() {
+    let mut s = Session::new();
+    let r = make(&mut s, json!({"type": "rectangle"}));
+    let blur = |start: Value| json!({"type": "layerBlur", "blurType": "progressive", "startOffset": start, "endOffset": [0.5, 1]});
+    s.execute("effect.add", &json!({"ids": [r], "effect": blur(json!([0.5, 0]))})).unwrap();
+    // (command, params, the object holding the rejected key, the key, the path the error names);
+    // the code shader last, as the effect checked below.
+    for (cmd, params, path, key, at) in [
+        ("effect.set", json!({"index": 0, "effect": blur(json!("left"))}), "/effect", "startOffset", "effect.startOffset"),
+        (
+            "node.set",
+            json!({"props": {"fills": [{"type": "image", "image": "abc", "tile_transform": 7}]}}),
+            "/props/fills/0",
+            "tile_transform",
+            "fills[0].tile_transform",
+        ),
+        ("node.set", json!({"props": {"effects": [{"type": "noise", "anchor": 7}]}}), "/props/effects/0", "anchor", "effects[0].anchor"),
+        (
+            "node.set",
+            json!({"props": {"effects": [{"type": "shader", "pattern": "code", "source": 7}]}}),
+            "/props/effects/0",
+            "source",
+            "effects[0].source",
+        ),
+    ] {
+        let mut params = params;
+        params["ids"] = json!([r]);
+        let e = s.execute(cmd, &params).unwrap_err().to_string();
+        assert!(e.contains(&format!("{at}: got")), "{params}: {e}");
+        let like = &e[e.find("expected a value like ").unwrap_or_else(|| panic!("{params}: {e}")) + 22..];
+        let example: Value = serde_json::Deserializer::from_str(like).into_iter().next().unwrap().unwrap();
+        params.pointer_mut(path).unwrap()[key] = example;
+        s.execute(cmd, &params).unwrap_or_else(|e| panic!("{params}: {e}"));
+    }
+    let EffectKind::Shader(sh) = &s.doc().unwrap().node(r).unwrap().effects[0].kind else { panic!() };
+    assert!(matches!(sh.code(), Some(Ok(_))), "the suggested shader code compiles: {:?}", sh.code().map(|c| c.err()));
 }
 
 /// The parameter text of `node.set` shows a complete effect of every type, and each one reads.
