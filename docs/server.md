@@ -653,11 +653,12 @@ keeps the key for everything else.
   per file (also as it grows), `max_total_mb` and 32 addresses' worth of publishing an hour. An
   address is an IPv4 address or an IPv6 /64; an IPv6 /56 and /48 also count together, with 2 and 4
   times one address's limits, and a /48 never more than an eighth of any budget everyone shares
-  (connections, queued bytes, bytes being read, publishing, downloads). Each refusal says why ("too many connections from your address…",
-  "this server is full…") and the app shows it. See also [Resource limits](#resource-limits).
-  A direct connection (not through `trusted_proxy`) from an address that already has its share of
-  connections that haven't finished their WebSocket handshake is closed at once, with no reason: it
-  has no WebSocket yet to carry one.
+  (connections, queued bytes, bytes being read, publishing, downloads). A refusal after the
+  WebSocket handshake says why ("too many connections from your address", "the server is busy")
+  and the app shows it. Two limits act before the handshake, so a connection past them is closed at
+  once with no reason, as it has no WebSocket yet to carry one: `max_connections`, for every
+  connection, direct or through `trusted_proxy`, and a direct client's share of connections that
+  haven't finished their handshake. See also [Resource limits](#resource-limits).
   Behind a reverse proxy set `trusted_proxy` to its address: the server then counts the client its
   `X-Forwarded-For` names (the last address in it, the one the proxy added) and believes the header
   from no one else. The tables of addresses keep at most 10,000 addresses (the least recently seen
@@ -740,7 +741,7 @@ are larger.
 | Bytes being read | Messages not yet whole: the largest message and 1 MiB per block, 192 MiB for everyone; past everyone's budget the readers holding the most are cut off until it fits (their bytes count as free at once), and a reader is refused only when it is the biggest |
 | Bytes waiting for the server | 128 MiB of read messages not handled yet: past it a connection is dropped as busy |
 | Connections | `max_connections` (512) in all (*always*); `max_connections_per_ip` (32) per address, ×2 per IPv6 /56 (at most a sixteenth of all), ×4 per /48 (at most an eighth of all), joins included, so no block can take every connection; one-shot requests (asking about hosting, libraries, browsing plugins) can't take the last eighth, which stays for people joining files, and are dropped after 20 idle seconds |
-| Connections in their handshake | A direct client's connections that haven't finished their WebSocket handshake have a budget of their own, as large as the one above per address and block, so an address can hold its share in handshakes beside its share after them; one past it is closed before its handshake, with no reason. Behind `trusted_proxy` a connection is counted only once its handshake names the client |
+| Connections in their handshake | A direct client's connections that haven't finished their WebSocket handshake have a budget of their own, as large as the one above per address and block, so an address can hold its share in handshakes beside its share after them; one past it is closed before its handshake, with no reason. Behind `trusted_proxy` a connection counts against its address only once its handshake names the client, but `max_connections` applies before the handshake on both paths, and a connection past it is closed the same way |
 | Rates | Per address and block: `connects_per_minute`, `publishes_per_hour` (and 32 addresses' worth for everyone), `messages_per_second` (cursors, selections, cursor chat and pings have their own budget beside it, twice that, so an office moving its cursors together doesn't trip it); reports, ten an hour (*always*); requests that change files (join codes, links, renames, removals, blocks, publishing with the key, plugin ratings), sixty a minute, with the server key or an owner token too ("too many changes to this server's files from your address…"; listing and looking aren't counted) (*always*); downloads of libraries and plugins, 1 MiB a second with bursts of 16 MiB per address (*always*; a larger one is served once the address's budget is full, which it then pays back at that rate before its next download), checked before anything is read, within 32 MiB a second (512 MiB at once) for libraries and for plugins, everyone together |
 | Team libraries | Only files published with the key hold one on a public server; an archive is at most `max_file_mb` and everything it unpacks to counts against the same cap (*always*), so a zip bomb is refused before it expands |
 | Usage reports | Kept in memory, written at most once a minute per library and when the server stops; at most 1,000 components per file and 200 files per library (*always*) |
