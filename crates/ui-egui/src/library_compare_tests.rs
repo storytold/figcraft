@@ -71,7 +71,8 @@ fn drawn_at(pair: &[Value; 2], w: f32) -> Vec<egui::Shape> {
 fn libraries_that_share_a_long_prefix_keep_distinct_headings_at_the_default_width() {
     let period = [MONDAY, MONDAY + WEEK];
     let (old, new) = ("Acme Design System Components v2", "Acme Design System Components v3");
-    let shapes = drawn_at(&[answer(old, 30, &period, &[(MONDAY + WEEK, 9)]), answer(new, 30, &period, &[(MONDAY + WEEK, 2)])], 240.0);
+    // The 240-point Assets panel has a one-point border on each side.
+    let shapes = drawn_at(&[answer(old, 30, &period, &[(MONDAY + WEEK, 9)]), answer(new, 30, &period, &[(MONDAY + WEEK, 2)])], 238.0);
     assert!(!has_text(&shapes, old) && !has_text(&shapes, new), "the full names don't fit a column");
     assert!(has_text(&shapes, "…v2") && has_text(&shapes, "…v3"));
 }
@@ -122,6 +123,7 @@ fn disjoint_reporting_windows_do_not_show_zero_totals() {
 struct TeamServer {
     pending: Option<LiveEvent>,
     week: u64,
+    fail_second: bool,
 }
 
 impl LiveLink for TeamServer {
@@ -150,6 +152,7 @@ impl LiveLink for TeamServer {
 
     fn library(&mut self, link: &str, req: LibraryReq) -> Result<LibraryReply, String> {
         Ok(match req {
+            LibraryReq::Usage if self.fail_second && link.ends_with("/b") => return Err("Library unavailable".into()),
             LibraryReq::Usage => LibraryReply::Usage(vec![]),
             LibraryReq::Detached => LibraryReply::Detached(vec![]),
             LibraryReq::Assets => LibraryReply::Assets(vec![]),
@@ -202,7 +205,7 @@ fn setup() -> (FigApp, Context, u64) {
     let now = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now());
     let monday = now.date_naive().week(chrono::Weekday::Mon).first_day();
     let week = monday.and_time(chrono::NaiveTime::MIN).and_utc().timestamp() as u64 - WEEK;
-    session.live.install(Box::new(TeamServer { pending: None, week }));
+    session.live.install(Box::new(TeamServer { pending: None, week, fail_second: false }));
     for id in ["a", "b", "c"] {
         let path = format!("ws://localhost/{id}");
         let manifest = LibraryManifest { id: id.into(), name: "Design System".into(), version: 1, ..Default::default() };
@@ -267,7 +270,7 @@ fn ready_regions(app: &mut FigApp, ctx: &Context) -> Vec<egui::accesskit::NodeId
 
 #[test]
 fn each_finished_comparison_is_announced_once_without_taking_focus() {
-    let (mut app, ctx, _) = setup();
+    let (mut app, ctx, monday) = setup();
     ctx.enable_accesskit();
     let initial = panel(&mut app, &ctx, vec![]);
     assert!(ready_regions(&mut app, &ctx).is_empty());
@@ -281,12 +284,52 @@ fn each_finished_comparison_is_announced_once_without_taking_focus() {
     assert_eq!(ready.len(), 1);
     assert_eq!(ready_regions(&mut app, &ctx), ready, "later frames keep the same region, so it isn't spoken again");
     assert_eq!(ctx.memory(|m| m.focused()), focus);
-    // A new period takes the region away while it is fetched and brings it back when it's in.
     let compared = panel(&mut app, &ctx, vec![]);
     click(&mut app, &ctx, text_center(&compared, "90 days"));
-    assert!(ready_regions(&mut app, &ctx).is_empty());
+    assert_eq!(ready_regions(&mut app, &ctx), ready);
+    let fetching = panel(&mut app, &ctx, vec![]);
+    click(&mut app, &ctx, text_center(&fetching, "Cancel"));
+    assert!(!app.session.waiting_for("library.usage"));
+    assert_eq!(ready_regions(&mut app, &ctx), ready);
+
+    // Single-library Show usage shares the comparison's background command.
+    let usage_done = Id::unique("usage_done");
+    app.run_background(
+        &ctx,
+        "library.usage",
+        json!({"library": "a", "days": 30}),
+        Box::new(move |_, ctx, _| {
+            ctx.data_mut(|d| d.insert_temp(usage_done, true));
+        }),
+    );
+    assert!(app.session.waiting_for("library.usage"));
+    assert_eq!(ready_regions(&mut app, &ctx), ready);
     finish(&mut app, &ctx);
-    assert_eq!(ready_regions(&mut app, &ctx).len(), 1);
+    assert_eq!(ctx.data(|d| d.get_temp::<bool>(usage_done)), Some(true));
+    assert_eq!(ready_regions(&mut app, &ctx), ready);
+
+    let compared = panel(&mut app, &ctx, vec![]);
+    click(&mut app, &ctx, text_center(&compared, "90 days"));
+    finish(&mut app, &ctx);
+    let refreshed = ready_regions(&mut app, &ctx);
+    assert_eq!(refreshed.len(), 1);
+    assert_ne!(refreshed, ready);
+    assert_eq!(ready_regions(&mut app, &ctx), refreshed);
+
+    app.session.live.install(Box::new(TeamServer { pending: None, week: monday - WEEK, fail_second: true }));
+    let compared = panel(&mut app, &ctx, vec![]);
+    click(&mut app, &ctx, text_center(&compared, "30 days"));
+    assert_eq!(ready_regions(&mut app, &ctx), refreshed);
+    finish(&mut app, &ctx);
+    assert!(app.ui.last_error.as_deref().is_some_and(|e| e.contains("Library unavailable")));
+    assert_eq!(ready_regions(&mut app, &ctx), refreshed);
+
+    // Return to the cached result after viewing another pair.
+    let picks = Id::unique(("asset_library_compare", app.session.ds().unwrap().uid)).with("picks");
+    ctx.data_mut(|d| d.insert_temp(picks, ["a".to_string(), "c".to_string()]));
+    assert!(ready_regions(&mut app, &ctx).is_empty());
+    ctx.data_mut(|d| d.insert_temp(picks, ["a".to_string(), "b".to_string()]));
+    assert!(ready_regions(&mut app, &ctx).is_empty());
 }
 
 #[test]

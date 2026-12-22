@@ -18,7 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use egui::{Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use figcraft_doc::{Document, NodeId, NodeKind, Style, StyleKind};
@@ -1784,21 +1784,26 @@ pub(crate) fn compare_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Doc
     if two && (ask || period.is_some()) {
         request_comparison(app, ui.ctx(), document, result_id, sources.map(|(id, path)| (id.clone(), path.clone())), period.unwrap_or(days), now);
     }
-    // Gone while a comparison is fetched, back when it's in: a polite region tells a screen
-    // reader each comparison is ready, without moving focus.
-    if !loading && shown.is_some() {
-        let ready = ui.interact(Rect::from_min_size(ui.cursor().min, egui::Vec2::ZERO), id.with("ready"), Sense::hover());
-        crate::a11y::announce(&ready, tr("Comparison ready"));
-    }
-    match shown {
-        Some(pair) => compare_answer(ui, w, result_id, &pair.answers, pair.end, picks.map(|i| labels[i].as_str())),
-        None => ui.add_space(8.0),
+    if let Some(pair) = shown {
+        // Keep the same region while this result stays on screen. Returning to a cached
+        // result after its region disappeared must not announce it a second time.
+        let frame = ui.ctx().cumulative_frame_nr();
+        let first = *pair.first_shown.get_or_init(|| frame);
+        let ready_id = result_id.with(("ready", first));
+        if first == frame || ui.ctx().read_response(ready_id).is_some() {
+            let ready = ui.interact(Rect::from_min_size(ui.cursor().min, egui::Vec2::ZERO), ready_id, Sense::hover());
+            crate::a11y::announce(&ready, tr("Comparison ready"));
+        }
+        compare_answer(ui, w, result_id, &pair.answers, pair.end, picks.map(|i| labels[i].as_str()));
+    } else {
+        ui.add_space(8.0);
     }
 }
 
 struct Comparison {
     answers: [Value; 2],
     end: u64,
+    first_shown: OnceLock<u64>,
 }
 
 fn request_comparison(app: &mut FigApp, ctx: &egui::Context, document: u64, result_id: Id, sources: [(String, String); 2], days: u64, end: u64) {
@@ -1815,7 +1820,7 @@ fn request_comparison(app: &mut FigApp, ctx: &egui::Context, document: u64, resu
         app.session.active = index;
         let both: crate::Done = Box::new(move |app, ctx, b| {
             if source(app).is_some() {
-                ctx.data_mut(|d| d.insert_temp(result_id, Arc::new(Comparison { answers: [a, b], end })));
+                ctx.data_mut(|d| d.insert_temp(result_id, Arc::new(Comparison { answers: [a, b], end, first_shown: OnceLock::new() })));
             }
         });
         app.run_background(ctx, USAGE, json!({"library": second, "days": days}), both);
