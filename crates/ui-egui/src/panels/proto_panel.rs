@@ -26,6 +26,7 @@ fn editor_id(viewport: egui::ViewportId) -> Id {
     Id::unique("proto_editor").with(viewport)
 }
 
+/// Opening (or closing) the editor also ends a selection of several connections.
 pub fn open_editor(ctx: &egui::Context, target: Option<(NodeId, usize)>) {
     open_editor_in(ctx, ctx.viewport_id(), target);
 }
@@ -33,6 +34,7 @@ pub fn open_editor(ctx: &egui::Context, target: Option<(NodeId, usize)>) {
 /// A control request can address a hidden window from outside its frame.
 pub(crate) fn open_editor_in(ctx: &egui::Context, viewport: egui::ViewportId, target: Option<(NodeId, usize)>) {
     let id = editor_id(viewport);
+    ctx.data_mut(|d| d.remove::<Picked>(picked_id(viewport)));
     ctx.data_mut(|d| match target {
         Some(t) => {
             d.insert_temp(id, t);
@@ -154,15 +156,129 @@ pub(crate) fn finish_lost_scrub(app: &mut FigApp, ctx: &egui::Context, drawn_thi
     app.session.active = active;
 }
 
-/// Delete the selected interaction (when one is active in the Prototype tab).
-/// Returns true if an interaction was deleted.
+/// Connections (layer, interaction index) selected on the canvas.
+fn picked_id(viewport: egui::ViewportId) -> Id {
+    Id::unique("proto_picked").with(viewport)
+}
+
+#[derive(Clone)]
+struct Picked {
+    document: u64,
+    wires: Vec<(NodeId, usize)>,
+    // The exact interaction lists at selection and after each shared destination edit. History
+    // owns the older documents while undo can reach them.
+    current: std::sync::Arc<Document>,
+    previous: Vec<std::sync::Weak<Document>>,
+}
+
+pub fn pick(app: &mut FigApp, ctx: &egui::Context, wires: Vec<(NodeId, usize)>) {
+    let mut ids = Vec::new();
+    for (n, _) in &wires {
+        if !ids.contains(n) {
+            ids.push(*n);
+        }
+    }
+    app.session.set_selection(ids);
+    open_editor(ctx, wires.first().copied().filter(|_| wires.len() == 1));
+    if !wires.is_empty()
+        && let Ok(ds) = app.session.ds()
+    {
+        let picked = Picked { document: ds.uid, wires, current: ds.doc.clone(), previous: vec![] };
+        let id = picked_id(ctx.viewport_id());
+        ctx.data_mut(|d| d.insert_temp(id, picked));
+    }
+}
+
+pub fn picked(ctx: &egui::Context, viewport: egui::ViewportId, ds: &figcraft_engine::DocState) -> Vec<(NodeId, usize)> {
+    let id = picked_id(viewport);
+    let Some(p) = ctx.data(|d| d.get_temp::<Picked>(id)) else { return Vec::new() };
+    let same_layers = ds.selection.iter().all(|s| p.wires.iter().any(|(n, _)| n == s)) && p.wires.iter().all(|(n, _)| ds.selection.contains(n));
+    let matches = |doc: &std::sync::Arc<Document>| {
+        std::sync::Arc::ptr_eq(doc, &ds.doc)
+            || ds.selection.iter().all(|n| doc.node(*n).zip(ds.doc.node(*n)).is_some_and(|(a, b)| a.interactions == b.interactions))
+    };
+    if p.document == ds.uid && same_layers && (matches(&p.current) || p.previous.iter().filter_map(|v| v.upgrade()).any(|doc| matches(&doc))) {
+        return p.wires;
+    }
+    ctx.data_mut(|d| d.remove::<Picked>(id));
+    Vec::new()
+}
+
+/// The path (as `proto.action.set` takes it) of the action a connection on the canvas draws: the
+/// first with a destination, in [`proto::walk`]'s order.
+fn dest_path(actions: &[Action], depth: usize) -> Option<Vec<usize>> {
+    for (i, a) in actions.iter().enumerate() {
+        if a.dest().is_some() {
+            return Some(vec![i]);
+        }
+        if let Action::Conditional { blocks } = a
+            && depth < proto::MAX_ACTION_DEPTH
+        {
+            for (b, block) in blocks.iter().enumerate() {
+                if let Some(rest) = dest_path(&block.actions, depth + 1) {
+                    return Some([i, b].into_iter().chain(rest).collect());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The action a connection on the canvas draws, and its path, when it leads to a frame (navigate,
+/// open or swap overlay: any frame can take its place).
+fn frame_action(doc: &Document, (n, k): (NodeId, usize)) -> Option<(Vec<usize>, &Action)> {
+    let actions = &doc.node(n)?.interactions.get(k)?.actions;
+    let path = dest_path(actions, 0)?;
+    let a = figcraft_engine::cmd::proto_actions::action_at(actions, &path)?;
+    matches!(a, Action::Navigate { .. } | Action::OpenOverlay { .. } | Action::SwapOverlay { .. }).then_some((path, a))
+}
+
+/// A connection's action pointed at frame `dest`, with its path.
+fn retargeted(doc: &Document, c: (NodeId, usize), dest: NodeId) -> Option<(Vec<usize>, Action)> {
+    let (path, a) = frame_action(doc, c)?;
+    let mut a = a.clone();
+    match &mut a {
+        Action::Navigate { dest: d, .. } | Action::OpenOverlay { dest: d, .. } | Action::SwapOverlay { dest: d } => *d = dest,
+        _ => return None,
+    }
+    Some((path, a))
+}
+
+/// Point every connection in `picked` at `dest`, in one undo step.
+fn retarget(app: &mut FigApp, ctx: &egui::Context, doc: &std::sync::Arc<Document>, picked: &[(NodeId, usize)], dest: NodeId) {
+    let steps: Vec<Value> = picked
+        .iter()
+        .filter_map(|&(n, k)| {
+            let (path, action) = retargeted(doc, (n, k), dest)?;
+            Some(json!({"command": "proto.action.set", "params": {"ids": [n], "index": k, "path": path, "action": action}}))
+        })
+        .collect();
+    if app.run("command.batch", json!({"label": "Change destination", "commands": steps})).is_some()
+        && let Ok(ds) = app.session.ds()
+    {
+        let id = picked_id(ctx.viewport_id());
+        ctx.data_mut(|d| {
+            if let Some(mut p) = d.get_temp::<Picked>(id) {
+                p.previous.retain(|v| v.strong_count() > 0);
+                p.previous.push(std::sync::Arc::downgrade(doc));
+                p.current = ds.doc.clone();
+                d.insert_temp(id, p);
+            }
+        });
+    }
+}
+
+/// Delete the selected interaction (when one is active in the Prototype tab), or the connections
+/// selected together. Returns true if an interaction was deleted.
 pub fn delete_selected_interaction(app: &mut FigApp, ctx: &egui::Context) -> bool {
     if app.ui.right_tab != crate::RightTab::Prototype {
         return false;
     }
     let viewport = crate::windows::viewport(app.windows.current);
-    let Some((node, index)) = editor_in(ctx, viewport) else { return false };
-    if app.session.ds().is_err() {
+    let Ok(ds) = app.session.ds() else { return false };
+    let mut wires = picked(ctx, viewport, ds);
+    let single = editor_in(ctx, viewport);
+    if wires.is_empty() && single.is_none() {
         return false;
     }
     open_editor_in(ctx, viewport, None);
@@ -173,6 +289,15 @@ pub fn delete_selected_interaction(app: &mut FigApp, ctx: &egui::Context) -> boo
     if matches!(&app.ui.picker, Some(crate::colorpicker::PickerTarget::OverlayBackground { document, .. }) if *document == uid) {
         crate::colorpicker::close(app);
     }
+    if wires.len() > 1 {
+        app.ui.pages_focus = None;
+        wires.sort_by_key(|c| std::cmp::Reverse(c.1));
+        let steps: Vec<Value> =
+            wires.iter().map(|(n, k)| json!({"command": "proto.interaction.remove", "params": {"ids": [n], "index": k}})).collect();
+        app.run("command.batch", json!({"label": "Remove interactions", "commands": steps}));
+        return true;
+    }
+    let Some((node, index)) = single else { return false };
     if app.session.doc().ok().and_then(|d| d.node(node)).and_then(|n| n.interactions.get(index)).is_none() {
         return false;
     }
@@ -192,7 +317,7 @@ pub(crate) fn close_editor_in(ctx: &egui::Context, viewport: egui::ViewportId) -
     if capturing(ctx) || crate::variable_ui::picker_open(ctx) {
         return false;
     }
-    if editor_in(ctx, viewport).is_some() {
+    if editor_in(ctx, viewport).is_some() || ctx.data(|d| d.get_temp::<Picked>(picked_id(viewport)).is_some()) {
         open_editor_in(ctx, viewport, None);
         true
     } else {
@@ -455,6 +580,11 @@ pub fn prototype(app: &mut FigApp, ui: &mut Ui) {
         settings(app, ui, &doc, page);
         return;
     }
+    let picked = picked(ui.ctx(), ui.ctx().viewport_id(), ds);
+    if picked.len() > 1 {
+        picked_connections(app, ui, &doc, page, &picked);
+        return;
+    }
     let first = sel.first().copied().unwrap_or(NodeId(0));
     let Some(node) = doc.node(first).cloned() else { return };
     if let Some((n, _)) = editor(ui.ctx())
@@ -500,6 +630,28 @@ fn mixed_interactions(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeI
             app.run("proto.interaction.clear", json!({"ids": sel}));
         }
     });
+}
+
+/// Several connections selected on the canvas: one destination for them all (one undo step).
+fn picked_connections(app: &mut FigApp, ui: &mut Ui, doc: &std::sync::Arc<Document>, page: NodeId, picked: &[(NodeId, usize)]) {
+    let t = Tokens::get(ui.ctx());
+    widgets::section_header(ui, tr("Interactions"), &[], false);
+    row(ui, 32.0, |ui| {
+        widgets::label(ui, &trf("Selected connections: {n}", &[("n", &picked.len())]), t.text_secondary);
+    });
+    let Some(actions) = picked.iter().map(|c| frame_action(doc, *c).map(|(_, a)| a)).collect::<Option<Vec<_>>>() else {
+        row(ui, 32.0, |ui| {
+            widgets::label(ui, tr("Only connections to frames can share a destination"), t.text_secondary);
+        });
+        return;
+    };
+    let cur = actions.first().and_then(|a| a.dest()).filter(|c| actions.iter().all(|a| a.dest() == Some(*c)));
+    // Sections take a Navigate to only.
+    let options = if actions.iter().all(|a| matches!(a, Action::Navigate { .. })) { nav_targets(doc, page) } else { frames_for(doc, page) };
+    let text = cur.map(|d| name_of(doc, d)).unwrap_or_else(|| tr("Mixed").into());
+    if let Some(d) = dest_menu(ui, doc, &options, cur, &text, tr("Destination")) {
+        retarget(app, ui.ctx(), doc, picked, d);
+    }
 }
 
 fn flows_of(doc: &Document, page: NodeId) -> Vec<proto::Flow> {
@@ -1065,23 +1217,32 @@ where
     Make: Fn(NodeId) -> Action,
 {
     let DestinationPicker { doc, options, current: cur, label, make, slot } = picker;
+    let text = cur.map(|d| name_of(doc, d)).unwrap_or_else(|| tr("None").into());
+    if let Some(d) = dest_menu(ui, doc, options, cur, &text, label) {
+        set_action(app, slot, make(d));
+    }
+}
+
+/// A menu of destinations under `label`, showing `text`: the one picked from `options`.
+fn dest_menu(ui: &mut Ui, doc: &Document, options: &[NodeId], cur: Option<NodeId>, text: &str, label: &str) -> Option<NodeId> {
+    let mut picked = None;
     widgets::sublabels(ui, label, None);
     row(ui, 32.0, |ui| {
-        let text = cur.map(|d| name_of(doc, d)).unwrap_or_else(|| tr("None").into());
-        let resp = widgets::dropdown(ui, &text, ui.available_width(), Some(Icon::Frame));
+        let resp = widgets::dropdown(ui, text, ui.available_width(), Some(Icon::Frame));
         menu_popup(&resp).show(|ui| {
             egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                 for d in options {
                     let n = name_of(doc, *d);
                     let mark = if Some(*d) == cur { format!("✓ {n}") } else { n };
                     if menu_item(ui, &mark, "") {
-                        set_action(app, slot, make(*d));
+                        picked = Some(*d);
                         ui.close();
                     }
                 }
             });
         });
     });
+    picked
 }
 
 /// The settings of the action at `slot` (set variable and conditional actions have their own

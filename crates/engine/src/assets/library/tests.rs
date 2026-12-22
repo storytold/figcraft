@@ -266,6 +266,16 @@ fn update_review_shows_each_publishers_note() {
     assert_eq!(review(&mut s), first, "reviewing accepts nothing");
     let doc = s.doc().unwrap();
     assert!(libs.iter().all(|(lid, _)| doc.libraries.link(lid).map(|l| l.version) == Some(1)), "both revisions stay pending");
+    libs.sort_by(|a, b| a.0.cmp(&b.0));
+    let (first, second) = (&libs[0].0, &libs[1].0);
+    for invalid in [json!(1), json!("unknown")] {
+        assert!(s.execute("library.acceptUpdates", &json!({"ids": {first: 2, second: invalid}})).is_err());
+        assert!(s.doc().unwrap().libraries.enabled.iter().all(|l| l.version == 1), "check both revisions before applying either");
+    }
+    ex(&mut s, "library.acceptUpdates", json!({"ids": {first: 2}}));
+    let remaining = review(&mut s);
+    assert_eq!(remaining["libraries"].as_array().unwrap().len(), 1);
+    assert_eq!(remaining["libraries"][0]["id"], *second);
 }
 
 /// Detaching an instance of a library component counts it, for the library's analytics: kept with

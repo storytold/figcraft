@@ -540,6 +540,17 @@ fn dev_mode_assets_panel_accepts_no_library_updates() {
     assert_eq!(updates(&mut u), Some(2), "Update in Dev Mode pulls nothing in");
     assert!(u.app.ui.toast.as_ref().is_some_and(|(m, _)| m.contains("Shift+D")));
     u.app.ui.right_tab = crate::RightTab::Design;
+    let mut publisher = Session::new();
+    publisher.execute("file.open", &json!({"path": dir.join("Icons.figcraft").to_string_lossy()})).unwrap();
+    publisher.execute("style.update", &json!({"style": "Icons", "value": "#FF0000"})).unwrap();
+    publisher.execute("library.publish", &json!({"description": "Red strokes"})).unwrap();
+    publisher.execute("file.save", &json!({})).unwrap();
+    press(&mut u, "Update");
+    assert!(u.app.session.doc().unwrap().libraries.enabled.iter().all(|link| link.version == 1), "a stale review accepts neither release");
+    let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
+    let rows = crate::live_tests::texts(&shapes);
+    let i = rows.iter().position(|(t, _, _)| *t == "Icons v3").expect("review refreshes after a stale confirmation");
+    assert_eq!(rows[i + 1].0, "Red strokes");
     press(&mut u, "Update");
     assert_eq!(updates(&mut u), Some(0), "in the design it accepts both");
     let _ = std::fs::remove_dir_all(&dir);

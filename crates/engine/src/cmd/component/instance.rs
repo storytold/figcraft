@@ -243,6 +243,21 @@ pub(super) fn reset_slot(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"id": slot, "changed": changed}))
 }
 
+pub(super) fn clear_slot(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "instance.clearSlot";
+    let id = req_targets(cmd, s, p)?[0];
+    let doc = s.doc()?;
+    let slot = instance_slot(cmd, doc, id, string(p, "slot").as_deref())?;
+    let changed = !doc.get(slot)?.children.is_empty();
+    // Empty on purpose: the instance's own (empty) content, so the main's default stays for Reset.
+    if changed {
+        let doc = s.doc_mut()?;
+        doc.remove_children(slot)?;
+        doc.get_mut(slot)?.overrides.insert(SLOT.into());
+    }
+    Ok(json!({"id": slot, "changed": changed}))
+}
+
 pub(super) fn push_changes(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.pushChanges";
     let i = targets(s, p).first().copied().ok_or_else(|| bad(cmd, "select an instance"))?;
@@ -393,16 +408,9 @@ pub(crate) fn swap_instance(doc: &mut Document, i: NodeId, c: NodeId) -> std::re
     if crate::components::would_contain_itself(doc, c, i) {
         return Err(crate::components::contains_itself_error(doc, c));
     }
-    let defaults = doc.node(c).map(default_props).unwrap_or_default();
-    match doc.get_mut(i).map(|n| &mut n.kind) {
-        Ok(NodeKind::Instance { component, props }) => {
-            *component = c;
-            let old = std::mem::take(props);
-            *props = defaults.iter().map(|(k, d)| (k.clone(), old.get(k).cloned().unwrap_or_else(|| d.clone()))).collect();
-            Ok(())
-        }
-        _ => Err(format!("{i} is not an instance")),
-    }
+    let kind = crate::components::swapped_kind(doc, i, c).ok_or_else(|| format!("{i} is not an instance"))?;
+    doc.get_mut(i).map_err(|e| e.to_string())?.kind = kind;
+    Ok(())
 }
 
 /// Swap the instance under a page point to a component (`instance.swapAt`).
@@ -413,7 +421,9 @@ pub(crate) fn swap_at(s: &mut Session, p: &Value) -> Result<Value> {
     let page = s.page()?;
     let doc = s.doc()?;
     let c = main_of(doc, c).ok_or_else(|| bad(cmd, "`component` must be a component or component set"))?;
-    let family = crate::drop::swap_family(doc, c);
+    // `nested`: the innermost instance, even when an enclosing one shows the same component set.
+    let nested = boolean(p, "nested").unwrap_or(false);
+    let family = crate::drop::swap_family(doc, c).filter(|_| !nested);
     let target = crate::drop::swap_target(doc, page, pt, family.as_deref(), Some(c))
         .ok_or_else(|| EngineError::Disabled(cmd.into(), "there is no instance at that point to swap".into()))?;
     keep_text_overrides(s.doc_mut()?, target);

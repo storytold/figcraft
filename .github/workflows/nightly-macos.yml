@@ -1,6 +1,6 @@
 name: Nightly macOS build
 
-# Builds the unsigned Apple-silicon FigCraft Nightly (packaging/macos/nightly.sh) on a hosted macOS
+# Builds the unsigned native FigCraft Nightly (packaging/macos/nightly.sh) on a hosted macOS
 # runner and checks the archive as the Launcher unpacks it, ending with the bundle's version query
 # (packaging/macos/nightly-verify.sh --expect unsigned). No secrets and no environment: the real Nightly
 # is signed and notarized by the shared release-ref signer (craft-common-actions), which calls
@@ -23,14 +23,23 @@ concurrency:
 
 jobs:
   build:
-    name: Nightly .app (aarch64, unsigned)
+    name: Nightly .app (${{ matrix.arch }}, unsigned)
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (contains(github.event.pull_request.labels.*.name, 'full-ci') &&
        (github.event.action != 'labeled' || github.event.label.name == 'full-ci'))
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            runner: macos-15
+          - arch: x86_64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:
+      NIGHTLY_ARCH: ${{ matrix.arch }}
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
       RUST_BACKTRACE: 1
@@ -52,7 +61,7 @@ jobs:
       - id: rust
         uses: storytold/craft-common-actions/actions/rust-channel@main
         with:
-          targets: aarch64-apple-darwin
+          targets: ${{ matrix.arch }}-apple-darwin
       - uses: step-security/dtolnay-rust-toolchain@v1.0.0
         with:
           toolchain: ${{ steps.rust.outputs.toolchain }}
@@ -78,15 +87,15 @@ jobs:
           DIST: ${{ runner.temp }}/nightly-dist
           CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
           CRAFT_FONTS_REQUIRED: "1"
-        run: bash packaging/macos/nightly.sh --arch aarch64
+        run: bash packaging/macos/nightly.sh --arch "$NIGHTLY_ARCH"
       - name: Check the archive and the bundle's version
-        run: bash packaging/macos/nightly-verify.sh --expect unsigned --input "$RUNNER_TEMP/nightly-dist/figcraft-$FIGCRAFT_VERSION-macos-aarch64-nightly.zip"
+        run: bash packaging/macos/nightly-verify.sh --expect unsigned --input "$RUNNER_TEMP/nightly-dist/figcraft-$FIGCRAFT_VERSION-macos-${NIGHTLY_ARCH}-nightly.zip"
       # Keeps the verified unsigned zip briefly for keyless signer tests and hand testing. Unsigned only.
       - name: Keep the unsigned archive
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: figcraft-nightly-macos-aarch64-unsigned
-          path: ${{ runner.temp }}/nightly-dist/figcraft-${{ env.FIGCRAFT_VERSION }}-macos-aarch64-nightly.zip
+          name: figcraft-nightly-macos-${{ matrix.arch }}-unsigned
+          path: ${{ runner.temp }}/nightly-dist/figcraft-${{ env.FIGCRAFT_VERSION }}-macos-${{ matrix.arch }}-nightly.zip
           if-no-files-found: error
           retention-days: 7
           compression-level: 0

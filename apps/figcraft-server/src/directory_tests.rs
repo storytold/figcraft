@@ -771,3 +771,18 @@ fn people_rate_installed_plugins_over_the_network() {
     assert!(e.contains("1 to 5"), "{e}");
     server.stop();
 }
+
+#[test]
+fn index_entry_with_a_bad_hash_is_skipped_without_probing_its_path() {
+    let dir = TempDir::new("plugins-bad-sha");
+    let mut store = Store::open(dir.path(), cfg(dir.path(), |_| {})).unwrap();
+    store.directory().publish(&bundle(ID, "1.0.0")).unwrap();
+    drop(store);
+    let index = dir.path().join(PLUGINS).join(INDEX);
+    let mut all: serde_json::Value = serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
+    all[0]["sha256"] = json!("bad\u{0}/hash");
+    std::fs::write(&index, serde_json::to_vec(&all).unwrap()).unwrap();
+    let (store, warnings) = crate::test_log::capture(|| Store::open(dir.path(), cfg(dir.path(), |_| {})).unwrap());
+    assert!(store.problems().iter().any(|p| p.contains(ID) && p.contains("damaged")), "{:?}", store.problems());
+    assert!(warnings.iter().all(|w| !w.contains("can't read the size")), "{warnings:?}");
+}
