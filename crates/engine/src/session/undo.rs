@@ -812,17 +812,24 @@ impl Session {
 /// `onto` (`base` with other edits) with what turned `base` into `changed`, made on `page`: the
 /// layers that changed as `changed` has them, but a layer `onto` let go of stays gone, and so does
 /// a layer `changed` took in under it, and a parent's list of layers keeps what `onto` took in or
-/// let go of beside what `changed` did. A layer `changed` changed only the list of layers of, or
-/// left where it was, keeps the rest of it, or its place, as `onto` has it; one `changed` let go
-/// of leaves the parent `onto` has it under.
+/// let go of beside what `changed` did, in the order of the one that reordered it. A layer
+/// `changed` changed only the list of layers of, or left where it was, keeps the rest of it, or its
+/// place, as `onto` has it; one `changed` let go of leaves the parent `onto` has it under, and the
+/// layers `changed` moved out of it stay.
 fn carried(base: &Document, changed: &Document, onto: &Document, page: NodeId) -> Arc<Document> {
     let mut step = crate::doc_state::Footprint::of(base, changed, page, page);
     step.nodes.retain(|n| attached(base, changed, onto, *n));
     let mut doc = onto.clone();
-    for n in &step.nodes {
-        if !changed.contains(*n) && base.contains(*n) && onto.node(*n).is_some_and(|o| !o.is_page()) {
-            let _ = doc.remove(*n);
+    let gone: Vec<NodeId> =
+        step.nodes.iter().copied().filter(|n| !changed.contains(*n) && base.contains(*n) && onto.node(*n).is_some_and(|o| !o.is_page())).collect();
+    // A layer `changed` moved out of one it took away (an ungroup) stays, its own layers too.
+    for n in &gone {
+        if let Some(node) = doc.node_mut(*n) {
+            node.children.retain(|k| step.nodes.binary_search(k).is_err() || !changed.contains(*k));
         }
+    }
+    for n in gone {
+        let _ = doc.remove(n);
     }
     step.take_from(&mut doc, changed);
     for n in &step.nodes {
@@ -838,14 +845,23 @@ fn carried(base: &Document, changed: &Document, onto: &Document, page: NodeId) -
         if b.children == o.children {
             continue;
         }
-        node.children.retain(|k| o.children.contains(k) || !b.children.contains(k));
-        for (i, k) in o.children.iter().enumerate() {
-            if !b.children.contains(k) && !node.children.contains(k) {
-                node.children.insert(i.min(node.children.len()), *k);
+        // The side that reordered the layers keeps its order, with what the other took in or let go of.
+        let (mut list, other) =
+            if same_order(&b.children, &c.children) { (o.children.clone(), &c.children) } else { (std::mem::take(&mut node.children), &o.children) };
+        list.retain(|k| other.contains(k) || !b.children.contains(k));
+        for (i, k) in other.iter().enumerate() {
+            if !b.children.contains(k) && !list.contains(k) {
+                list.insert(i.min(list.len()), *k);
             }
         }
+        node.children = list;
     }
     Arc::new(doc)
+}
+
+/// Lists `a` and `b` have the layers both hold in the same order.
+fn same_order(a: &[NodeId], b: &[NodeId]) -> bool {
+    a.iter().filter(|k| b.contains(k)).eq(b.iter().filter(|k| a.contains(k)))
 }
 
 /// Whether layer `n`, which `base` → `changed` changed, has a place in `onto` ([`carried`]): `onto`

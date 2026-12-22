@@ -219,6 +219,90 @@ fn undoing_an_agents_edit_leaves_an_emptied_text_box_gone() {
     assert!(doc.node(r).is_none() && doc.node(t).is_none());
 }
 
+/// An empty new text box beside layers A and B, left by a batch that sends B to the back: the box
+/// goes and B stays behind A, and undo and redo take the reorder back and make it again (#3925).
+#[test]
+fn a_batch_that_leaves_an_empty_text_box_keeps_its_reorder() {
+    let mut s = Session::new();
+    let a = id(s.execute("shape.rectangle", &json!({"x": 400, "y": 400, "width": 10, "height": 10})).unwrap());
+    let b = id(s.execute("shape.rectangle", &json!({"x": 500, "y": 400, "width": 10, "height": 10})).unwrap());
+    s.set_tool(crate::tools::ToolId::Text);
+    click(&mut s, 100.0, 100.0);
+    let t = editing(&s).expect("typing starts");
+    let back = json!({"command": "arrange.back", "params": {"ids": [b]}});
+    s.execute("command.batch", &json!({"commands": [back, {"command": "select.none", "params": {}}]})).unwrap();
+    let b_behind = |s: &Session| {
+        let doc = s.doc().unwrap();
+        assert!(doc.node(t).is_none(), "the empty box is gone");
+        assert_eq!(doc.validate(), Vec::<String>::new());
+        doc.index_in_parent(b) < doc.index_in_parent(a)
+    };
+    assert!(b_behind(&s), "the batch's reorder stays");
+    s.undo().unwrap();
+    assert!(!b_behind(&s), "undo takes it back");
+    s.redo().unwrap();
+    assert!(b_behind(&s), "redo makes it again");
+}
+
+/// An agent ungroups a frame holding a frame with a layer in it while another text is typed: the
+/// inner frame keeps its layer whether the typing is dropped or kept, and undo and redo take the
+/// ungroup back and make it again (#3925).
+#[test]
+fn an_agents_ungroup_while_typing_keeps_the_layers_it_moved_out() {
+    for drop in [false, true] {
+        let mut s = Session::new();
+        let f = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 300})).unwrap());
+        let g = id(s.execute("frame.create", &json!({"parent": f, "x": 10, "y": 10, "width": 200, "height": 200})).unwrap());
+        let r = id(s.execute("shape.rectangle", &json!({"parent": g, "x": 20, "y": 20, "width": 10, "height": 10})).unwrap());
+        let t = id(s.execute("text.create", &json!({"text": "Hi", "x": 500, "y": 500})).unwrap());
+        s.execute("text.edit.begin", &json!({"id": t})).unwrap();
+        s.execute_as(Some("Claude"), "object.ungroup", &json!({"ids": [f]})).unwrap();
+        if drop {
+            s.drop_gesture().unwrap();
+        }
+        crate::textedit::end(&mut s).unwrap();
+        let check = |s: &Session, done: bool| {
+            let doc = s.doc().unwrap();
+            assert_eq!(doc.validate(), Vec::<String>::new(), "{drop}, {done}");
+            assert_eq!(doc.node(r).and_then(|n| n.parent), Some(g), "{drop}, {done}: the layer stays in the inner frame");
+            assert_eq!(doc.node(f).is_none(), done, "{drop}, {done}: the ungroup");
+        };
+        check(&s, true);
+        s.undo().unwrap();
+        check(&s, false);
+        s.redo().unwrap();
+        check(&s, true);
+    }
+}
+
+/// An agent renames new text being put on a path, then the text is left empty: the path comes
+/// back, and undo and redo go through sound files (#3925).
+#[test]
+fn an_agents_rename_of_empty_text_on_a_path_still_gives_the_path_back() {
+    let mut s = Session::new();
+    let v = id(s.execute("vector.create", &json!({"path": "M0 0 L200 0", "x": 40, "y": 100})).unwrap());
+    s.set_tool(crate::tools::ToolId::TextOnPath);
+    click(&mut s, 90.0, 103.0);
+    let t = editing(&s).expect("typing starts on the path");
+    s.execute_as(Some("Claude"), "node.set", &json!({"id": t, "props": {"name": "Agent's"}})).unwrap();
+    crate::textedit::end(&mut s).unwrap();
+    let state = |s: &Session| {
+        let doc = s.doc().unwrap();
+        assert_eq!(doc.validate(), Vec::<String>::new());
+        (doc.node(v).is_some(), doc.node(t).is_some())
+    };
+    assert_eq!(state(&s), (true, false), "the path comes back");
+    // Back through the rename and the text put on the path, to the path.
+    for want in [(false, true), (false, true), (true, false)] {
+        s.undo().unwrap();
+        assert_eq!(state(&s), want);
+    }
+    for want in [(false, true), (false, true), (true, false)] {
+        s.redo().unwrap();
+        assert_eq!(state(&s), want);
+    }
+}
+
 /// An agent sets the text of new text being put on a path while it is edited, then the typing is
 /// dropped (entering Dev Mode): the agent's text stays, and undo and redo take back and make again
 /// the text on the path and the agent's text apart (#3925).

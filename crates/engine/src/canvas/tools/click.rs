@@ -408,7 +408,7 @@ impl Session {
         self.begin_interaction("Text on a path")?;
         let ds = self.ds_mut()?;
         if let Some(it) = &mut ds.interaction {
-            it.replaced = Some(path);
+            it.replaced = Some((path, doc.clone()));
         }
         let d = ds.doc_mut();
         let id = d.alloc_id();

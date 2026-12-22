@@ -413,6 +413,37 @@ fn an_agents_text_in_new_text_on_a_path_syncs_and_stays_when_the_typing_is_dropp
     assert_eq!(state(&room), (true, None), "then the text on the path");
 }
 
+/// An agent renames new text being put on a path, then the text is left empty: the path comes
+/// back for collaborators too, and undo and redo keep every copy sound (#3925).
+#[test]
+fn an_agents_rename_of_empty_text_on_a_path_gives_the_path_back_to_collaborators() {
+    let mut room = Room::new(base(), 2, 7);
+    let v = crate::params::id_of(&room.s(0).execute("vector.create", &json!({"path": "M0 0 L200 0", "x": 40, "y": 700})).unwrap()["id"]).unwrap();
+    room.settle();
+    let s = room.s(0);
+    s.set_tool(crate::tools::ToolId::TextOnPath);
+    for kind in [crate::tools::PointerKind::Down, crate::tools::PointerKind::Up] {
+        s.pointer(&crate::tools::PointerEvent::at(kind, 90.0, 703.0, 1.0)).unwrap();
+    }
+    let t = s.ds().unwrap().text_edit.as_ref().map(|te| te.id).expect("typing starts on the path");
+    s.execute_as(Some("Claude"), "node.set", &json!({"id": t, "props": {"name": "Agent's"}})).unwrap();
+    crate::textedit::end(s).unwrap();
+    room.settle();
+    room.check();
+    let state = |room: &Room| {
+        let doc = room.server.document();
+        assert_eq!(doc.validate(), Vec::<String>::new());
+        (doc.node(v).is_some(), doc.node(t).is_some())
+    };
+    assert_eq!(state(&room), (true, false), "the path comes back");
+    for (cmd, want) in [("edit.undo", (false, true)), ("edit.undo", (false, true)), ("edit.undo", (true, false)), ("edit.redo", (false, true))] {
+        room.s(0).execute(cmd, &json!({})).unwrap();
+        room.settle();
+        room.check();
+        assert_eq!(state(&room), want, "{cmd}");
+    }
+}
+
 #[test]
 fn an_undo_waits_for_its_edit_and_shows_at_once() {
     let mut room = Room::new(base(), 2, 6);

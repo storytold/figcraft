@@ -196,8 +196,9 @@ pub struct Interaction {
     /// edited.
     pub edits_text: Option<TextEdit>,
     /// The path layer a new text took the place of (Text on a path): left empty, the text gives it
-    /// back, and the gesture keeps what other edits made meanwhile.
-    pub replaced: Option<NodeId>,
+    /// back, and the gesture keeps what other edits made meanwhile. With the file that holds it,
+    /// as an agent's edit of the new text re-bases `doc` past it.
+    pub replaced: Option<(NodeId, Arc<Document>)>,
 }
 
 /// The text being edited on the canvas.

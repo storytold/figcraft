@@ -192,20 +192,17 @@ pub fn end(s: &mut Session) -> Result<()> {
         // after the layer was added, so it still holds it: re-base it on the document without the
         // layer, and committing then records no step (and leaves the redo stack alone).
         // The Text on a path tool took a path layer away for it: the path goes back where the text
-        // was, so committing records only what other edits made meanwhile (none: no step). Failing
-        // that, the gesture's snapshot is put back whole.
+        // was, so committing records only what other edits made meanwhile (none: no step), or, once
+        // an agent's edit of the new text made it a step, the path given back. Failing that, the
+        // gesture's snapshot is put back whole.
         let ds = s.ds_mut()?;
         let doc = ds.doc.clone();
+        let replaced = ds.interaction.as_ref().and_then(|it| it.replaced.clone());
+        let back = replaced.zip(place).is_some_and(|((path, from), (parent, index))| put_back(ds.doc_mut(), &from, path, parent, index).is_ok());
         match ds.interaction.as_mut() {
-            Some(it) if it.doc.node(te.id).is_none() => {
-                let from = it.doc.clone();
-                let back = it.replaced.zip(place).is_some_and(|(path, (parent, index))| put_back(ds.doc_mut(), &from, path, parent, index).is_ok());
-                if !back {
-                    s.cancel_interaction()?;
-                }
-            }
-            Some(it) => it.doc = doc,
-            None => {}
+            Some(it) if it.doc.node(te.id).is_none() && !back => s.cancel_interaction()?,
+            Some(it) if !back => it.doc = doc,
+            _ => {}
         }
     }
     mirror_to_variants(s, te.id)?;
