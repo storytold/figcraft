@@ -58,6 +58,16 @@ fn the_timeline_steps_on_its_fps_and_loops_or_holds_its_end() {
 }
 
 #[test]
+fn a_timeline_off_the_fps_grid_shows_its_end_at_its_duration() {
+    // 1050 ms is ten and a half frames at 10 fps: the end shows at 1050 ms, not at 1100 ms.
+    let s = TimelineSettings { duration_ms: 1050, fps: 10, looping: false };
+    let (_, t, next) = timeline_frame(&s, 1000.0);
+    assert!(close(t, 1000.0) && close(next.unwrap(), 0.05), "the end is due at 1050 ms: {t}, {next:?}");
+    let (_, t, next) = timeline_frame(&s, 1050.0);
+    assert!(close(t, 1050.0) && next.is_none(), "the end at its duration: {t}, {next:?}");
+}
+
+#[test]
 fn every_round_of_a_loop_shows_the_same_frames_from_its_first() {
     // 1050 ms is ten and a half frames at 10 fps: each round still starts on its first frame.
     let s = TimelineSettings { duration_ms: 1050, fps: 10, looping: true };
@@ -151,6 +161,73 @@ fn a_looping_timeline_repeats_and_navigating_away_stops_it() {
     p.go(a, Transition::Instant, 0.0, Easing::Linear, 4.0, true, false);
     assert_eq!(card_at(&mut p, card, 4.0).0, 0.0, "back on A it starts over");
     assert!(close(card_at(&mut p, card, 4.5).0, 50.0));
+}
+
+#[test]
+fn a_screen_a_temporary_navigation_puts_back_plays_from_its_start() {
+    let (d, a, b, card) = animated(TimelineSettings { duration_ms: 1000, fps: 10, looping: false });
+    let mut p = Presenter::new(a);
+    p.sync(&Arc::new(d), 0.0);
+    let held = |p: &Presenter| Temp {
+        rect: egui::Rect::NOTHING,
+        press: true,
+        snap: p.snapshot().unwrap(),
+        transition: Transition::Instant,
+        dur: 0.0,
+        easing: Easing::Linear,
+    };
+    // A change within the screen, put back: its timeline plays on.
+    p.temp = Some(held(&p));
+    p.revert(0.5);
+    assert!(close(card_at(&mut p, card, 0.6).0, 60.0));
+    // Held on B past A's end, then back on A: A starts over.
+    let temp = held(&p);
+    p.go(b, Transition::Instant, 0.0, Easing::Linear, 0.6, false, false);
+    p.temp = Some(temp);
+    p.revert(3.0);
+    assert_eq!(card_at(&mut p, card, 3.0).0, 0.0, "put back, A plays from its start");
+    assert!(close(card_at(&mut p, card, 3.5).0, 50.0));
+}
+
+#[test]
+fn an_animated_frame_keeps_its_size_within_the_devices_screen() {
+    // A 180 → 260 wide screen on a 393-wide phone: all of it fits, so it shows at its animated width.
+    let mut d = Document::new("motion");
+    let page = d.first_page().unwrap();
+    if let NodeKind::Page { prototype, .. } = &mut d.get_mut(page).unwrap().kind {
+        prototype.device = "iPhone 16".into();
+    }
+    let a = d.create(page, NodeKind::Frame, "A", 0.0, 0.0, 180.0, 300.0).unwrap();
+    let w = d.node_mut(a).unwrap().motion.ensure_track(AnimProperty::Width);
+    w.set_key(0, AnimValue::Scalar(180.0), None);
+    w.set_key(1000, AnimValue::Scalar(260.0), None);
+    d.timelines.insert(page, TimelineSettings { duration_ms: 1000, fps: 10, looping: false });
+    let mut p = Presenter::new(a);
+    p.sync(&Arc::new(d), 0.0);
+    p.clock = 0.5;
+    let shown = p.display().unwrap();
+    assert!(close(shown.node(a).unwrap().width, 220.0), "half-way: {}", shown.node(a).unwrap().width);
+}
+
+#[test]
+fn animated_text_is_laid_out_as_on_the_canvas() {
+    let mut s = figcraft_engine::Session::new();
+    let page = s.page().unwrap();
+    let a = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400, "name": "A"})).unwrap());
+    let text = id(&s.execute("text.create", &json!({"text": "Hello", "x": 10, "y": 10, "parent": a, "props": {"fontSize": 12}})).unwrap());
+    s.execute("motion.keyframe", &json!({"ids": [text], "property": "Font size", "time": 0})).unwrap();
+    s.execute("motion.keyframe", &json!({"ids": [text], "property": "Font size", "time": 1000, "value": {"Scalar": 36.0}})).unwrap();
+    s.execute("motion.timeline", &json!({"duration": 1000, "fps": 10})).unwrap();
+    let doc = Arc::new(s.doc().unwrap().clone());
+    let mut p = Presenter::new(a);
+    p.sync(&doc, 0.0);
+    let size = |d: &Document| d.node(text).map(|n| (n.width, n.height)).unwrap();
+    let start = size(&p.display().unwrap());
+    p.clock = 0.5;
+    let half = size(&p.display().unwrap());
+    let canvas = figcraft_doc::anim::motion::evaluate_measured(&doc, page, 500.0, &figcraft_engine::cmd::animation::LaidOutText);
+    assert_eq!(half, size(&canvas), "the box the canvas shows at 500 ms");
+    assert!(half.1 > start.1, "the auto-size box grows with the font: {start:?} → {half:?}");
 }
 
 #[test]

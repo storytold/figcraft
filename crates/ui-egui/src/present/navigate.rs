@@ -52,6 +52,7 @@ impl Presenter {
         self.relayout();
         if first {
             self.arrived = now;
+            self.timeline_since = now;
             return;
         }
         if !doc.contains(self.current) {
@@ -127,10 +128,12 @@ impl Presenter {
             return Some(d.clone());
         }
         let doc = self.doc.as_ref()?;
-        // The timeline first: scrolling then moves the animated layers with their frame.
+        // The timeline first: scrolling then moves the animated layers with their frame, and the
+        // screen clips the frame at its animated size.
         let animated = self.animate(doc);
-        let mut d = apply_scroll(animated.as_ref().unwrap_or(doc), &self.scroll);
-        if let Some(vp) = self.screen(doc) {
+        let shown = animated.as_ref().unwrap_or(doc);
+        let mut d = apply_scroll(shown, &self.scroll);
+        if let Some(vp) = self.screen(shown) {
             fit_viewport(&mut d, self.current, vp);
         }
         self.apply_media(&mut d);
@@ -206,6 +209,7 @@ impl Presenter {
             figcraft_engine::proto_run::remember_sections(doc, self.current, &mut self.sections);
         }
         self.arrived = now;
+        self.timeline_since = now;
         self.delays_fired.clear();
         self.media.clear();
         self.media_seen.clear();
@@ -279,6 +283,10 @@ impl Presenter {
         // A layer the temporary change added is gone again (and its id may be issued anew).
         fired.retain(|(id, _)| restored.contains(*id));
         self.begin(t.transition.reversed(), t.dur, t.easing, now);
+        // A screen put back shows its Motion timeline from the start; a change within it leaves it.
+        if t.snap.current != self.current {
+            self.timeline_since = now;
+        }
         self.current = t.snap.current;
         self.design = Some(t.snap.doc);
         self.relayout();

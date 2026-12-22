@@ -379,6 +379,9 @@ pub struct Presenter {
     bar_thumb: Option<(NodeId, usize, egui::TextureHandle)>,
     arrived: f64,
     delays_fired: HashSet<(NodeId, usize)>,
+    /// When the screen's Motion timeline started: when it showed, also when a temporary change put
+    /// it back.
+    timeline_since: f64,
     /// The frame each Motion timeline shown is at (root, frame index): a new one is a new revision.
     timeline_frames: Vec<(NodeId, u64)>,
     /// The revision the timelines last moved to a new frame in: a detail drawn before it shows an
@@ -555,6 +558,7 @@ impl Presenter {
             bar_thumb: None,
             arrived: -1.0,
             delays_fired: HashSet::new(),
+            timeline_since: -1.0,
             timeline_frames: Vec::new(),
             timeline_rev: 0,
             media: HashMap::new(),

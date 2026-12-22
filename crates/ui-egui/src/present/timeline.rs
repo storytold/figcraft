@@ -6,6 +6,7 @@
 //! file never changes: only the copy that is drawn is animated.
 
 use figcraft_doc::anim::motion::{TimelineSettings, animated_nodes, evaluate_node};
+use figcraft_engine::cmd::animation::LaidOutText;
 use serde_json::{Value, json};
 
 use super::{Document, NodeId, Presenter};
@@ -20,7 +21,7 @@ struct Playing {
 }
 
 /// Where a timeline is `elapsed_ms` after it started: the frame it shows (on its fps grid; a
-/// timeline that doesn't loop stops counting at its end), the timeline time of that frame, and the
+/// timeline that doesn't loop shows its end at its duration and stops counting there), the timeline time of that frame, and the
 /// seconds until the next frame (None once a timeline that doesn't loop has ended). A looping
 /// timeline's frames count from the start of each time round, so every round shows the same
 /// frames from its first, even when the duration isn't a whole number of frames.
@@ -38,22 +39,22 @@ pub(super) fn timeline_frame(settings: &TimelineSettings, elapsed_ms: f64) -> (u
         let next_at = ((index + 1) as f64 * frame_ms).min(duration);
         return (round as u64 * per_round + index, index as f64 * frame_ms, Some((next_at - within).max(0.0) / 1000.0));
     }
-    // A clock landing on a frame boundary within rounding shows that frame.
-    let mut index = (elapsed / frame_ms + 1e-6).floor().min(u64::MAX as f64 / 2.0) as u64;
-    let last = (duration / frame_ms).ceil() as u64;
-    if index >= last {
-        index = last;
-        return (index, duration, None);
+    // A clock landing on a frame boundary (or the end) within rounding shows that frame.
+    let at = elapsed / frame_ms + 1e-6;
+    let end = duration / frame_ms;
+    if at >= end {
+        // The end is a frame of its own, shown at the duration even off the fps grid.
+        return (end.ceil() as u64, duration, None);
     }
-    let t = (index as f64 * frame_ms).min(duration);
-    let next = ((index + 1) as f64 * frame_ms - elapsed).max(0.0) / 1000.0;
-    (index, t, Some(next))
+    let index = at.floor() as u64;
+    let next_at = ((index + 1) as f64 * frame_ms).min(duration);
+    (index, index as f64 * frame_ms, Some((next_at - elapsed).max(0.0) / 1000.0))
 }
 
 impl Presenter {
     /// The roots shown (the screen, its open overlays and those closing) with animated layers.
     fn playing(&self, doc: &Document) -> Vec<Playing> {
-        let roots = std::iter::once((self.current, self.arrived))
+        let roots = std::iter::once((self.current, self.timeline_since))
             .chain(self.overlays.iter().map(|o| (o.id, o.opened)))
             .chain(self.closing.iter().map(|(_, o)| (o.id, o.opened)));
         roots
@@ -100,7 +101,7 @@ impl Presenter {
             let (_, t, _) = timeline_frame(&pl.settings, pl.elapsed_ms);
             for id in &pl.layers {
                 if let (Some(base), Some(o)) = (doc.node(*id), out.node_mut(*id)) {
-                    evaluate_node(base, t).apply_to(base, o);
+                    evaluate_node(base, t).apply_to_measured(base, o, &LaidOutText);
                 }
             }
         }
