@@ -409,6 +409,7 @@ pub(super) fn reparent(s: &mut Session, p: &Value, cmd: &str, keep_order: bool) 
     let ids = req_targets(cmd, s, p)?;
     let parent = req_id(cmd, p, "parent")?;
     let index = opt_index(cmd, p, "index")?;
+    let before = s.ds()?.doc.clone();
     let doc = s.doc_mut()?;
     if doc.node(parent).is_some_and(|n| n.markdown.is_some()) {
         return Err(bad(cmd, crate::markdown_doc::NO_LAYERS_IN));
@@ -424,6 +425,7 @@ pub(super) fn reparent(s: &mut Session, p: &Value, cmd: &str, keep_order: bool) 
         let at = above.and_then(|a| doc.node(parent)?.children.iter().position(|c| *c == a));
         doc.reparent(*i, parent, at)?;
     }
+    crate::library::count_slot_entries(doc, &before, &ids);
     ok()
 }
 

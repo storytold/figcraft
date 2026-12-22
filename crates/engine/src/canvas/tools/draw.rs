@@ -175,6 +175,19 @@ impl Session {
         Ok(self.refused(moving, true).then(|| self.slot_refused(moving)))
     }
 
+    /// Count a moved instance entering a different slot. Auto layout may have reparented it
+    /// during the preview, and an Alt-drag already counted its copy.
+    fn count_slot_drop(&mut self, moving: &[NodeId], duplicate: bool) -> Result<()> {
+        let ds = self.ds_mut()?;
+        if !duplicate
+            && !ds.doc.libraries.components.is_empty()
+            && let Some(before) = ds.interaction.as_ref().map(|it| it.doc.clone())
+        {
+            crate::library::count_slot_entries(ds.doc_mut(), &before, moving);
+        }
+        Ok(())
+    }
+
     pub(super) fn up(&mut self, ev: &PointerEvent) -> Result<()> {
         // Alt or Space went down or up since the last move: the drop is a copy or a move, into the
         // frame under the pointer or not, as the release has it.
@@ -237,6 +250,7 @@ impl Session {
                         refusal = why;
                         self.cancel_interaction()?;
                     } else {
+                        self.count_slot_drop(&moving, duplicate)?;
                         self.select_dropped_stacks();
                         self.commit_interaction()?;
                         // Duplicate repeats a free Alt-drag's step (an auto layout places its own).

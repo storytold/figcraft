@@ -372,9 +372,11 @@ which other files use without anyone copying the library file around.
   checks it by itself from then on (#1097). Placing one of its components or applying one of its
   styles asks the server too, since you did that yourself.
 - **Usage.** When a file checks its enabled team libraries in the background, it reports which
-  components it uses and how often, how many instances of each the file has detached and inserted
-  (counted in the file when you detach one, or place, paste or duplicate one), and how many of its
-  layers use each of the library's styles and variables and set each of its variable modes.
+  components it uses and how often, along with each component's insertions and detaches.
+  Placing, pasting or duplicating an instance counts as an insertion. A swap credits the
+  replacement component, and adding content to an instance slot credits the components added.
+  The file also reports how many layers use each library style and variable and set each
+  variable mode.
   **Show usage** in the library file (`library.usage`) reads the published inventory without
   submitting a usage report. It lists every published component, style and variable, including
   those with zero reported use. If the server doesn't support style and variable usage reports,
