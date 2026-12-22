@@ -251,6 +251,26 @@ fn double_click_resets_only_the_selected_image_adjustment() {
 }
 
 #[test]
+fn double_click_in_one_input_batch_resets_only_contrast_in_one_undo_step() {
+    let (mut u, id) = layer(true);
+    u.app.session.execute("image.adjust", &json!({"ids": [id], "filters": {"exposure": 0.4, "contrast": 0.7}})).unwrap();
+    open_picker(&mut u, id, 1);
+    let track = text_center(&flat(&u.frame_output(vec![]).shapes), "Contrast") + egui::vec2(90.0, 0.0);
+    u.frame(vec![Event::PointerMoved(track)]);
+    let before = top_image(&u, id, 1).filters;
+    let depth = u.app.session.undo_depth().0;
+    let button = |pressed| Event::PointerButton { pos: track, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    u.frame(vec![button(true), button(false), button(true), button(false)]);
+    // The runtime holds events after each press for the next repaint.
+    u.frame(vec![]);
+    u.frame(vec![]);
+    assert_eq!(top_image(&u, id, 1).filters, figcraft_color::ImageFilters { contrast: 0.0, ..before });
+    assert_eq!(u.app.session.undo_depth().0, depth + 1);
+    u.app.session.undo().unwrap();
+    assert_eq!(top_image(&u, id, 1).filters, before);
+}
+
+#[test]
 fn double_click_on_contrast_after_an_exposure_click_resets_contrast_in_one_step() {
     let (mut u, id) = layer(true);
     u.app.session.execute("image.adjust", &json!({"ids": [id], "filters": {"contrast": 0.7}})).unwrap();
