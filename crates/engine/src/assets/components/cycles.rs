@@ -244,14 +244,30 @@ fn detach_all(doc: &mut Document, top: NodeId) {
     crate::cmd::styles::bake_stale_scales(doc, top);
 }
 
+/// The most layer reads [`break_component_cycles`] spends over all its passes.
+const REPAIR_WORK: usize = 400_000_000;
+
+/// The passes [`break_component_cycles`] may make in a document of `layers` layers.
+fn repair_passes(layers: usize) -> usize {
+    layers.min(REPAIR_WORK / layers.max(1))
+}
+
 /// Break every loop of components containing each other's instances (a file from elsewhere, or
 /// written before they were refused): an instance closing each loop is detached, and the instances
 /// of its main rebuild without it. Returns a note for each.
 pub fn break_component_cycles(doc: &mut Document) -> Vec<String> {
     let mut notes = Vec::new();
-    // Each pass detaches an instance: never more passes than there are layers.
-    for _ in 0..doc.nodes().count() {
+    // Each pass detaches an instance: never more passes than there are layers. Each pass also
+    // reads every layer, so the passes together stay within `REPAIR_WORK` layer reads: a file
+    // made of thousands of separate loops can't hold the opening of it for minutes.
+    let layers = doc.nodes().count();
+    let passes = repair_passes(layers);
+    for pass in 0..=passes {
         let Some(cycle) = component_cycle(doc) else { break };
+        if pass == passes {
+            notes.push(format!("component loops remain: only the first {passes} were broken, as the file has too many to repair at once"));
+            break;
+        }
         let (Some(from), Some(to)) = (cycle.iter().rev().nth(1).copied(), cycle.last().copied()) else { break };
         let Some(cut) = cut_point(doc, from, to) else { break };
         let name = doc.node(cut).map(|n| n.name.clone()).unwrap_or_default();
@@ -284,4 +300,19 @@ pub(super) fn expansion_layers(doc: &Document, inst: NodeId, component: NodeId) 
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod repair_budget_tests {
+    use super::*;
+
+    #[test]
+    fn the_repair_passes_over_a_huge_file_are_bounded_by_the_work_they_read() {
+        for layers in [1usize, 1_000, 100_000, 5_000_000, usize::MAX / 2] {
+            let passes = repair_passes(layers);
+            assert!(passes <= layers);
+            assert!(passes.saturating_mul(layers) <= REPAIR_WORK, "{layers} layers");
+        }
+        assert_eq!(repair_passes(10_000), 10_000, "an ordinary file may break a loop through every layer");
+    }
 }
