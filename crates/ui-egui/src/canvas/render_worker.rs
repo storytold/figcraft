@@ -273,6 +273,8 @@ pub struct Surround {
     /// The file, page and view of the image handed over last, and whether it was soft-proofed
     /// (marked after the render, so the kept image can't tell).
     of: Option<(u64, NodeId, View, bool)>,
+    /// Snapshot the canvas received with those pixels.
+    doc: std::sync::Weak<Document>,
 }
 
 impl Surround {
@@ -300,10 +302,12 @@ impl Surround {
         let t0 = Instant::now();
         let d = guarded(&mut self.retained, |r| {
             let (snapped, pix, work) = r.render(&job.doc, job.page, &view, &options(job))?;
-            (!(same && work == Work::Reused)).then(|| done(job, snapped, pix, work, t0.elapsed().as_secs_f64() * 1000.0, true, None))
+            (!(same && work == Work::Reused && self.doc.as_ptr() == Arc::as_ptr(&job.doc)))
+                .then(|| done(job, snapped, pix, work, t0.elapsed().as_secs_f64() * 1000.0, true, None))
         });
         if d.is_some() {
             self.of = Some((job.uid, job.page, view, job.proof));
+            self.doc = Arc::downgrade(&job.doc);
         }
         d
     }

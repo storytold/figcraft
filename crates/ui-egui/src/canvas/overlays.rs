@@ -507,7 +507,7 @@ fn selection_overlay(
 ) -> Option<Rect> {
     // A scale drag can advance several times before its pixels arrive. Draw the frame
     // and handles from the same snapshot as the fill.
-    let dragging = app.session.tool.overlay.scale.is_some();
+    let active_scale = app.session.tool.overlay.scale;
     let doc = super::scale_handle_doc(app).unwrap_or(doc);
     let mut size_label = None;
     let (geo, shift, page_shift) = shown_geometry(app, painter, ds, doc, sel);
@@ -537,7 +537,11 @@ fn selection_overlay(
         // A selected connector's handles are its two ends (drag one onto another object).
         let connector = figcraft_engine::board::selected_connector_ends(doc, sel).map(|(_, ends)| ends);
         let mut label = if is_line { fmt(w) } else { dimensions_label(doc, sel, w, h) };
-        let scale = if Arc::ptr_eq(doc, &ds.doc) { app.session.tool.overlay.scale } else { app.canvas.tex_scale.filter(|_| dragging) };
+        let scale = if Arc::ptr_eq(doc, &ds.doc) {
+            active_scale
+        } else {
+            app.canvas.tex_scale.filter(|hint| active_scale.is_some_and(|active| active.gesture == hint.gesture))
+        };
         if let Some(hint) = scale {
             label = format!("{label} · {}x", fmt(hint.factor.abs()));
         }
@@ -595,7 +599,7 @@ fn selection_overlay(
         if app.session.tool.tool == ToolId::Scale {
             // The point that stays put: the dragged pivot, else the anchor.
             let pivot = scale
-                .or(app.session.tool.overlay.scale)
+                .or(active_scale)
                 .map(|h| Point::new(h.pivot[0], h.pivot[1]))
                 .or_else(|| figcraft_engine::tools::scale_anchor_point(doc, sel, app.session.tool.scale_anchor));
             if let Some(p) = pivot {

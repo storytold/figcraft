@@ -278,6 +278,7 @@ fn scale_handles_follow_each_displayed_fill_while_the_next_render_is_pending() {
             out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect.center() == corner && r.fill == Color32::WHITE)),
             "the bottom-right handle stays on the displayed fill"
         );
+        out.shapes
     };
     let corner = |app: &FigApp| {
         let b = app.session.doc().unwrap().world_bounds(id).unwrap();
@@ -302,14 +303,22 @@ fn scale_handles_follow_each_displayed_fill_while_the_next_render_is_pending() {
         if release {
             app.session.pointer(&PointerEvent::at(PointerKind::Up, next, next, 1.0)).unwrap();
             assert_handle(&app, shown);
-            super::input::send(&mut app, &ctx, PointerKind::Down, shown, &Default::default());
+            let alt = egui::Modifiers::ALT;
+            super::input::send(&mut app, &ctx, PointerKind::Down, shown, &alt);
             assert_handle(&app, shown);
             app.session.ds_mut().unwrap().view.snap_objects = false;
             let before = corner(&app);
             let to = shown - vec2(10.0, 10.0);
-            super::input::send(&mut app, &ctx, PointerKind::Move, to, &Default::default());
-            assert!(app.session.tool.overlay.scale.is_some(), "pressing the displayed corner scales again");
-            super::input::send(&mut app, &ctx, PointerKind::Up, to, &Default::default());
+            super::input::send(&mut app, &ctx, PointerKind::Move, to, &alt);
+            let active = app.session.tool.overlay.scale.expect("pressing the displayed corner scales again");
+            let retained = app.canvas.tex_scale.unwrap();
+            assert_eq!(retained.factor, 2.0);
+            assert_ne!(active.pivot, retained.pivot);
+            let shapes = assert_handle(&app, shown);
+            assert!(!shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().ends_with(" · 2x"))));
+            let pivot = app.to_screen(active.pivot[0], active.pivot[1]);
+            assert!(shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.center == pivot && c.fill == Color32::WHITE)));
+            super::input::send(&mut app, &ctx, PointerKind::Up, to, &alt);
             assert!(corner(&app).x < before.x, "an inward drag shrinks the committed rectangle");
             image = render(&app);
         }
@@ -386,4 +395,40 @@ fn scale_discards_old_surround_strips_when_the_main_fill_shrinks() {
     assert!(super::surround_image(&app, 1.0).is_none(), "the scaled fill cannot show the old strip");
     app.canvas.take_surround(&ctx, surround.render(&scaled).unwrap());
     assert!(super::surround_image(&app, 1.0).unwrap().1.contains(strip));
+}
+
+#[test]
+fn a_distant_edit_keeps_surround_pixels_visible_after_a_pan() {
+    use super::zoom_preview_tests::{job, view_at};
+    use crate::render_worker::Worker;
+    use std::time::{Duration, Instant};
+
+    figcraft_text::scan_system_fonts();
+    let (mut app, ctx, ids) = setup();
+    app.canvas.rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(40.0, 40.0));
+    let view = &mut app.session.ds_mut().unwrap().view;
+    (view.cx, view.cy, view.vw, view.vh, view.zoom) = (15.0, 15.0, 40.0, 40.0, 1.0);
+    let mut worker = Worker::new(ctx.clone());
+    let mut render = |app: &mut FigApp| {
+        let ds = app.session.ds().unwrap();
+        worker.submit(job(&ds.doc, ds.page, ds.uid, view_at((15.0, 15.0), 1.0, 40, 40)));
+        let start = Instant::now();
+        while worker.in_flight() {
+            assert!(start.elapsed() < Duration::from_secs(60), "render timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let main = worker.poll().unwrap();
+        assert!(Arc::ptr_eq(&main.doc, &ds.doc));
+        app.canvas.take_render(&ctx, main, egui::TextureOptions::LINEAR);
+        if let Some(around) = worker.surround() {
+            app.canvas.take_surround(&ctx, around);
+        }
+    };
+    render(&mut app);
+    app.set_props(&[ids[3]], json!({"x": 250}));
+    render(&mut app);
+    app.session.ds_mut().unwrap().view.cx += 15.0;
+    let strip = app.to_screen(45.0, 15.0);
+    assert!(app.canvas.rect.contains(strip));
+    assert!(super::surround_image(&app, 1.0).is_some_and(|(_, rect)| rect.contains(strip)));
 }

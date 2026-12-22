@@ -67,6 +67,9 @@ impl Session {
             let Some(frame) = selection_frame(&doc, &ids) else { return Ok(()) };
             let single = ids.len() == 1;
             self.begin_interaction(if self.tool.tool == ToolId::Scale { "Scale" } else { "Resize" })?;
+            if self.tool.tool == ToolId::Scale {
+                self.tool.scale_gesture = self.tool.scale_gesture.wrapping_add(1);
+            }
             self.tool.gesture = Gesture::Resize {
                 start: ev.p(),
                 r: Box::new(ResizeStart { nodes, frame, single, handle: h }),
@@ -909,7 +912,7 @@ impl Session {
         }
         shown?;
         let p = frame * pivot;
-        self.tool.overlay.scale = Some(ScaleHint { factor: k, pivot: [p.x, p.y] });
+        self.tool.overlay.scale = Some(ScaleHint { gesture: self.tool.scale_gesture, factor: k, pivot: [p.x, p.y] });
         self.tool.overlay.guides = guides;
         Ok(())
     }
