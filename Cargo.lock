@@ -3220,7 +3220,6 @@ dependencies = [
  "craft-automation",
  "craft-control",
  "craft-settings",
- "epaint_default_fonts",
  "figcraft-collab-net",
  "figcraft-doc",
  "figcraft-engine",

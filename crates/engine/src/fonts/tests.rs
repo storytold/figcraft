@@ -872,6 +872,37 @@ fn the_font_report_lists_characters_a_face_lacks() {
     }
 }
 
+/// A character the face doesn't map but the shaper still draws with one of its glyphs (U+2011
+/// with U+2010's) isn't reported; one shaped as a missing glyph, or drawn in another face, is.
+#[test]
+fn a_cluster_the_shaper_draws_in_its_own_face_is_not_reported() {
+    let face = |family: &str| {
+        let bytes = crate::text_behaviour_tests::synthetic_mono_font(family);
+        std::sync::Arc::new(
+            figcraft_text::Face::from_bytes(figcraft_text::fontdb::FontBytes::Shared(std::sync::Arc::new(bytes)), 0, None, None).unwrap(),
+        )
+    };
+    let (own, other) = (face("FigCraft Shaped Own"), face("FigCraft Shaped Other"));
+    let glyph = |face: &std::sync::Arc<figcraft_text::Face>, gid| figcraft_text::Glyph {
+        face: face.clone(),
+        coords: figcraft_text::no_coords(),
+        gid,
+        x: 0.0,
+        y: 0.0,
+        size: 12.0,
+        advance: 6.0,
+        char_start: 0,
+        char_end: 1,
+        style: 0,
+        rtl: false,
+        warp: figcraft_geom::Affine::IDENTITY,
+    };
+    assert!(!drawn_elsewhere_or_missing(&[glyph(&own, 14)], &own), "shaped with the face's own hyphen");
+    assert!(drawn_elsewhere_or_missing(&[glyph(&own, 0)], &own), "a missing glyph");
+    assert!(drawn_elsewhere_or_missing(&[glyph(&own, 14), glyph(&own, 0)], &own), "a mark of the cluster missing");
+    assert!(drawn_elsewhere_or_missing(&[glyph(&other, 14)], &own), "drawn in another face");
+}
+
 /// An emoji the face has stays unlisted even when layout draws it from a colour emoji font
 /// instead, on a machine with one (#3957).
 #[test]

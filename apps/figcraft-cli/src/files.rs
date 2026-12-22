@@ -711,18 +711,118 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The characters a script's font lacks are `warning:` lines naming the font, each character
-    /// and its kind, the same ones `info` prints as `note:` lines for the file it wrote; text the
+    /// A synthetic TrueType font named `family`, style `style`: outline-less glyphs for `chars`
+    /// and nothing else.
+    fn synthetic_font(family: &str, style: &str, chars: &[char]) -> Vec<u8> {
+        let mut chars = chars.to_vec();
+        chars.sort_unstable(); // cmap groups go in order
+        let be16 = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_be_bytes());
+        let be32 = |v: &mut Vec<u8>, x: u32| v.extend_from_slice(&x.to_be_bytes());
+        let glyphs = 1 + chars.len() as u16;
+        let mut head = Vec::new();
+        for x in [0x0001_0000u32, 0x0001_0000, 0, 0x5F0F_3CF5] {
+            be32(&mut head, x);
+        }
+        be16(&mut head, 0); // flags
+        be16(&mut head, 1000); // unitsPerEm
+        head.extend_from_slice(&[0; 16]); // created, modified
+        for x in [0u16, (-200i16) as u16, 500, 800, 0, 8, 2, 0, 0] {
+            be16(&mut head, x); // bbox, macStyle, lowestRecPPEM, direction hint, short loca, glyph format
+        }
+        let mut hhea = 0x0001_0000u32.to_be_bytes().to_vec();
+        for x in [800u16, (-200i16) as u16, 0, 500, 0, 0, 500, 1, 0, 0, 0, 0, 0, 0, 0, glyphs] {
+            be16(&mut hhea, x);
+        }
+        let mut maxp = 0x0001_0000u32.to_be_bytes().to_vec();
+        be16(&mut maxp, glyphs);
+        for x in [0u16, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0] {
+            be16(&mut maxp, x);
+        }
+        let mut hmtx = Vec::new();
+        for _ in 0..glyphs {
+            be16(&mut hmtx, 500);
+            be16(&mut hmtx, 0);
+        }
+        // cmap: one Windows full-repertoire subtable, format 12, a group per char → glyphs 1...
+        let mut cmap = Vec::new();
+        for x in [0u16, 1, 3, 10] {
+            be16(&mut cmap, x);
+        }
+        be32(&mut cmap, 12);
+        be16(&mut cmap, 12);
+        be16(&mut cmap, 0);
+        for x in [16 + 12 * chars.len() as u32, 0, chars.len() as u32] {
+            be32(&mut cmap, x);
+        }
+        for (i, c) in chars.iter().enumerate() {
+            for x in [*c as u32, *c as u32, 1 + i as u32] {
+                be32(&mut cmap, x);
+            }
+        }
+        let strings = [(1u16, family.to_string()), (2, style.to_string()), (6, format!("{family}-{style}").replace(' ', ""))];
+        let mut name = Vec::new();
+        for x in [0u16, strings.len() as u16, 6 + 12 * strings.len() as u16] {
+            be16(&mut name, x);
+        }
+        let mut storage = Vec::new();
+        for (id, s) in &strings {
+            let utf16: Vec<u8> = s.encode_utf16().flat_map(u16::to_be_bytes).collect();
+            for x in [3u16, 1, 0x409, *id, utf16.len() as u16, storage.len() as u16] {
+                be16(&mut name, x);
+            }
+            storage.extend(utf16);
+        }
+        name.extend(storage);
+        let mut post = 0x0003_0000u32.to_be_bytes().to_vec();
+        post.extend_from_slice(&[0; 28]);
+        let tables: [(&[u8; 4], Vec<u8>); 9] = [
+            (b"cmap", cmap),
+            (b"glyf", vec![0; 4]),
+            (b"head", head),
+            (b"hhea", hhea),
+            (b"hmtx", hmtx),
+            (b"loca", vec![0; 2 * (usize::from(glyphs) + 1)]),
+            (b"maxp", maxp),
+            (b"name", name),
+            (b"post", post),
+        ];
+        let mut font = 0x0001_0000u32.to_be_bytes().to_vec();
+        for x in [tables.len() as u16, 128, 3, 16] {
+            be16(&mut font, x);
+        }
+        let mut offset = 12 + 16 * tables.len();
+        for (tag, data) in &tables {
+            font.extend_from_slice(*tag);
+            be32(&mut font, 0);
+            be32(&mut font, offset as u32);
+            be32(&mut font, data.len() as u32);
+            offset += data.len().next_multiple_of(4);
+        }
+        for (_, data) in &tables {
+            font.extend_from_slice(data);
+            font.resize(font.len().next_multiple_of(4), 0);
+        }
+        font
+    }
+
+    /// The characters a script's font lacks are `warning:` lines naming the family and style they
+    /// were set in, each character, its kind, the font it draws in and the layer, the same ones
+    /// `info` prints as `note:` lines for the file it wrote and `file.fontReport` lists; text the
     /// font has warns of nothing, and a script that closes its last document still succeeds
-    /// (#3957). Hack, bundled with the workspace, has neither ✓ nor ⅐.
+    /// (#3957). The fonts are synthetic: one with ASCII only, and one with only ✓ and ⅐ loaded
+    /// as Inter, the first fallback family, in a style no other text is set in, so the fallback
+    /// is known on every machine.
     #[test]
     fn run_warns_and_info_notes_the_characters_drawn_in_a_fallback_font() {
-        figcraft_text::scan_system_fonts();
-        assert_eq!(figcraft_text::load_font_bytes(epaint_default_fonts::HACK_REGULAR.to_vec()), ["Hack"]);
+        const STYLE: &str = "FigCraft Fallback Check";
+        let family = "FigCraft Fallback Ascii";
+        let ascii: Vec<char> = (' '..='~').collect();
+        assert_eq!(figcraft_text::load_font_bytes(synthetic_font(family, STYLE, &ascii)), [family]);
+        assert_eq!(figcraft_text::load_font_bytes(synthetic_font("Inter", STYLE, &['✓', '⅐'])), ["Inter"]);
         let dir = std::env::temp_dir().join(format!("figcraft-cli-fallback-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (script, file) = (dir.join("s.json"), dir.join("out.figcraft"));
-        let text_in = |text: &str| json!({"command": "text.create", "params": {"text": text, "x": 0, "y": 0, "props": {"fontFamily": "Hack", "fontStyle": "Regular"}}});
+        let text_in = |text: &str| json!({"command": "text.create", "params": {"text": text, "x": 0, "y": 0, "props": {"fontFamily": family, "fontStyle": STYLE, "name": "Title"}}});
         let text = text_in("ok ✓ ⅐");
         let lines = |err: &[u8], prefix: &str| -> Vec<String> {
             String::from_utf8_lossy(err)
@@ -732,21 +832,22 @@ mod tests {
                 .map(str::to_string)
                 .collect()
         };
+        let expected = format!("\"{family}\" {STYLE} lacks 2 characters (gaps), drawn in Inter: ✓ ⅐ (in \"Title\")");
 
-        std::fs::write(&script, json!([text]).to_string()).unwrap();
+        std::fs::write(&script, json!([text, {"command": "file.fontReport"}]).to_string()).unwrap();
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = run_script(script.to_str().unwrap(), None, Some(file.to_str().unwrap()), false, &mut Io { out: &mut out, err: &mut err });
         assert_eq!(code.unwrap(), 0);
-        let warnings = lines(&err, "warning: ");
-        for c in ["✓", "⅐"] {
-            let named = |l: &&String| l.starts_with("\"Hack\" Regular lacks ") && l.contains(" (gaps), ") && l.contains(c);
-            let Some(line) = warnings.iter().find(named) else { panic!("{c} not in {warnings:?}") };
-            assert!(line.contains("drawn in ") || line.contains("which no installed font has"), "{line}");
-            assert!(!line.contains("drawn in Hack:"), "{line}");
-        }
+        let report: Value = String::from_utf8_lossy(&out).lines().last().map(|l| serde_json::from_str(l).unwrap()).unwrap();
+        assert_eq!(
+            report["result"]["fallbackChars"],
+            json!([{"family": family, "style": STYLE, "drawsIn": "Inter", "kind": "gaps", "chars": ["✓", "⅐"], "count": 2, "layers": ["Title"], "layerCount": 1}]),
+            "{report}"
+        );
+        assert_eq!(lines(&err, "warning: "), std::slice::from_ref(&expected));
         let (mut out, mut err) = (Vec::new(), Vec::new());
         assert_eq!(info(file.to_str().unwrap(), false, &mut Io { out: &mut out, err: &mut err }).unwrap(), 0);
-        assert_eq!(lines(&err, "note: "), warnings);
+        assert_eq!(lines(&err, "note: "), [expected]);
 
         std::fs::write(&script, json!([text_in("ok")]).to_string()).unwrap();
         let (mut out, mut err) = (Vec::new(), Vec::new());

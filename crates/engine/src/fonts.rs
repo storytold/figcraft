@@ -265,6 +265,13 @@ pub fn fallback_kind(cl: &[char], own_has_script: impl Fn(Script) -> bool) -> &'
     }
 }
 
+/// Whether a cluster's shaped `glyphs` don't all come from `own`, or leave one missing (glyph 0).
+/// The shaper can draw a character `own` doesn't map with one it does (U+2011 with U+2010's
+/// glyph), which needs no report.
+fn drawn_elsewhere_or_missing(glyphs: &[figcraft_text::Glyph], own: &figcraft_text::Face) -> bool {
+    glyphs.iter().any(|g| g.face.id != own.id || g.gid == 0)
+}
+
 /// The characters of `doc`'s text that the installed family and style they are set in lacks, with
 /// the font they draw in, as laid out (text cut off by truncation draws nothing). One the face has
 /// stays unlisted even when another font draws it (a colour emoji face's 😀). Text in a family
@@ -293,16 +300,12 @@ fn fallback_chars_within(doc: &Document, max_texts: usize, max_entries: usize) -
             layout.styles.iter().map(|s| db.find(&s.font_family, &s.font_style)).collect()
         };
         let chars: Vec<char> = t.characters.chars().collect();
-        let mut last = None;
-        for g in &layout.glyphs {
-            // The glyphs of one cluster (a letter and its marks) follow each other with its range.
-            let range = (g.char_start, g.char_end, g.style);
-            if last.replace(range) == Some(range) {
-                continue;
-            }
+        // The glyphs of one cluster (a letter and its marks) follow each other with its range.
+        for glyphs in layout.glyphs.chunk_by(|a, b| (a.char_start, a.char_end, a.style) == (b.char_start, b.char_end, b.style)) {
+            let Some(g) = glyphs.first() else { continue };
             let (Some(style), Some(Some(own))) = (layout.styles.get(g.style), own.get(g.style)) else { continue };
             let cl = chars.get(g.char_start..g.char_end).unwrap_or(&[]);
-            if cl.first().is_none_or(|c| c.is_whitespace() || c.is_control()) || own.covers(cl) {
+            if cl.first().is_none_or(|c| c.is_whitespace() || c.is_control()) || own.covers(cl) || !drawn_elsewhere_or_missing(glyphs, own) {
                 continue;
             }
             let own_scripts = scripts.entry(own.id).or_insert_with(|| {
