@@ -258,6 +258,7 @@ pub(crate) type Tile = (String, f64, f64, Affine);
 /// a side), once per pattern and scale in an import: other uses get the same tile.
 fn render_tile(cx: &mut Ctx, pat: &usvg::Pattern, tile: Affine) -> Option<Tile> {
     if cx.pattern_depth >= 2 {
+        cx.note("a pattern nested too deeply was left out");
         return None;
     }
     let r = pat.rect();
@@ -442,6 +443,11 @@ fn draw_tile(cx: &mut Ctx, pat: &usvg::Pattern, k: f64) -> Option<Tile> {
     cx.tile_pixels = tile_pixels;
     cx.hash_work = hash_work;
     cx.notes.extend(notes);
+    // The image's sides are whole pixels, the tile's at scale `k` need not be: stretch the content
+    // over every pixel, or the see-through rest repeats as seams.
+    if let Some(f) = sub.node_mut(frame) {
+        f.transform = Affine::scale_non_uniform(pw / (rw * k), ph / (rh * k));
+    }
     let view = figcraft_render::View { origin: (0.0, 0.0), scale: k, width: pw as u32, height: ph as u32 };
     let mut pix = figcraft_render::Pixmap::new(pw as u32, ph as u32)?;
     figcraft_render::render_nodes_into(&sub, &[frame], &view, &mut pix);

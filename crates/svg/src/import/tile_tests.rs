@@ -101,7 +101,7 @@ fn shapes_of_slightly_different_scales_share_tiles() {
     let rect = |i: u32| format!(r#"<rect transform="scale({})" width="10" height="10" fill="url(#p)"/>"#, 1.0 + f64::from(i) / 100.0);
     let uses: String = (0..200).map(rect).collect();
     let (tiles, _, _) = walk(&svg(DOTS, &uses), 0);
-    assert!(tiles <= 3, "{tiles}");
+    assert!((1..=3).contains(&tiles), "{tiles}");
 }
 
 #[test]
@@ -181,8 +181,10 @@ fn hashing_nested_patterns_stops_at_its_budget() {
     let mut work = MAX_HASH_WORK;
     assert_ne!(contents(pat, &mut work), address);
     assert!(MAX_HASH_WORK - work > 4096, "each use of a nested pattern is counted: {work}");
-    // It still imports.
-    assert!(walk(&data, 0).0 >= 1);
+    // It still imports, and says what it left out.
+    let (tiles, _, notes) = walk(&data, 0);
+    assert!(tiles >= 1);
+    assert!(notes.iter().any(|n| n.contains("nested too deeply")), "{notes:?}");
 }
 
 #[test]
@@ -211,4 +213,20 @@ fn a_tile_stretched_on_one_axis_keeps_the_scale_that_lets_it_repeat() {
     assert_eq!(fills(&data).len(), 1);
     let (_, _, notes) = walk(&data, 0);
     assert!(notes.iter().all(|n| !n.contains("left out")), "{notes:?}");
+}
+
+#[test]
+fn a_filled_tile_of_fractional_size_repeats_without_seams() {
+    // At the rounded-up scale of 4 the tile is 2.5 pixels a side, in an image of 3.
+    let defs = r##"<pattern id="p" patternUnits="userSpaceOnUse" width="0.625" height="0.625"><rect width="0.625" height="0.625"/></pattern>"##;
+    let data = svg(defs, r##"<rect transform="scale(1.59)" width="40" height="40" fill="url(#p)"/>"##);
+    let mut d = Document::new("seams");
+    let page = d.first_page().unwrap();
+    let frame = import_svg_with_notes(&mut d, data.as_bytes(), page, 0.0, 0.0, "x").unwrap().frame;
+    let view = figcraft_render::View { origin: (0.0, 0.0), scale: 4.0, width: 200, height: 200 };
+    let mut pix = figcraft_render::Pixmap::new(200, 200).unwrap();
+    figcraft_render::render_nodes_into(&d, &[frame], &view, &mut pix);
+    // Well inside the filled shape, across some fifty repeats each way.
+    let clear = (8..192).flat_map(|y| (8..192).map(move |x| (x, y))).find(|&(x, y)| pix.pixel(x, y).is_none_or(|p| p.alpha() < 250));
+    assert_eq!(clear, None, "a see-through pixel between tiles");
 }
