@@ -747,6 +747,12 @@ fn read_clipboard<T>(c: &mut arboard::Clipboard, read: fn(&mut arboard::Clipboar
     read(c)
 }
 
+/// The one copied file, when it is an image this build can read.
+fn single_image_file(files: Vec<PathBuf>) -> Option<PathBuf> {
+    let [path] = <[PathBuf; 1]>::try_from(files).ok()?;
+    image::ImageFormat::from_path(&path).ok()?.reading_enabled().then_some(path)
+}
+
 /// The clipboard's text as Paste to replace takes it: `Ok(None)` when it holds no text, `Err` when
 /// it couldn't be read, so that our older copy doesn't stand in for what the user copied.
 fn clipboard_text(read: Result<String, arboard::Error>) -> Result<Option<String>, ()> {
@@ -921,11 +927,10 @@ impl Services for Desktop {
         }
         Some((w, h, img.bytes.into_owned()))
     }
-    #[cfg(target_os = "macos")]
+    /// A file manager's copy (Finder, Explorer, GNOME Files' `text/uri-list`) also offers the path
+    /// as text: without this the paste would make a text layer of the path.
     fn clipboard_image_file(&mut self) -> Option<PathBuf> {
-        let files = self.clipboard.as_mut()?.get().file_list().ok()?;
-        let [path] = files.as_slice() else { return None };
-        image::ImageFormat::from_path(path).ok()?.reading_enabled().then(|| path.clone())
+        single_image_file(read_clipboard(self.clipboard.as_mut()?, |c| c.get().file_list().ok())?)
     }
     #[cfg(target_os = "macos")]
     fn clipboard_get_png(&mut self) -> Option<Vec<u8>> {
@@ -1139,6 +1144,22 @@ mod clipboard_text_tests {
         for failed in [arboard::Error::ClipboardOccupied, arboard::Error::ClipboardNotSupported] {
             assert_eq!(clipboard_text(Err(failed)), Err(()));
         }
+    }
+}
+
+#[cfg(test)]
+mod image_file_tests {
+    use super::single_image_file;
+    use std::path::PathBuf;
+
+    /// One copied image file pastes as the image; anything else falls back to the clipboard's text.
+    #[test]
+    fn only_one_copied_image_file_pastes_as_an_image() {
+        let photo = PathBuf::from("/home/me/Pictures/photo.JPG");
+        assert_eq!(single_image_file(vec![photo.clone()]), Some(photo.clone()));
+        assert_eq!(single_image_file(vec![]), None);
+        assert_eq!(single_image_file(vec![photo.clone(), PathBuf::from("/home/me/b.png")]), None);
+        assert_eq!(single_image_file(vec![PathBuf::from("/home/me/notes.txt")]), None);
     }
 }
 
