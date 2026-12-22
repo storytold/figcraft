@@ -416,7 +416,11 @@ impl Session {
 
     /// Take the answer to a fetch of the team library behind `link` into the cache. While the
     /// server can't be reached (or refuses) the last library fetched stays in use.
-    fn take_library(&mut self, link: &str, reply: std::result::Result<LibraryReply, String>) -> std::result::Result<Arc<PublishedLibrary>, String> {
+    pub(crate) fn take_library(
+        &mut self,
+        link: &str,
+        reply: std::result::Result<LibraryReply, String>,
+    ) -> std::result::Result<Arc<PublishedLibrary>, String> {
         let kept = match self.libraries.cached(link) {
             Some(Ok(lib)) => Some(lib.clone()),
             _ => None,
@@ -429,6 +433,8 @@ impl Session {
             Ok(other) => Err(unexpected(&other).to_string()),
         };
         match (result, kept) {
+            // An independent refresh may have completed while this fetch was in flight.
+            (Ok(reply), Some(lib)) if reply.manifest.id == lib.manifest.id && reply.manifest.version < lib.manifest.version => Ok(lib),
             (Err(e), Some(lib)) => {
                 log::info!("team library {}: {e}; the last version fetched stays in use", shown_path(link));
                 Ok(lib)

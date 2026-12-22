@@ -371,15 +371,18 @@ which other files use without anyone copying the library file around.
   says it isn't checked yet, and **Check for updates** (`library.check`) asks its server and
   checks it by itself from then on (#1097). Placing one of its components or applying one of its
   styles asks the server too, since you did that yourself.
-- **Usage.** Each time a file's app asks for the library it reports which of its components the
-  file uses and how often, and then how many instances of each the file has detached and inserted
+- **Usage.** When a file checks its enabled team libraries in the background, it reports which
+  components it uses and how often, how many instances of each the file has detached and inserted
   (counted in the file when you detach one, or place, paste or duplicate one), and how many of its
   layers use each of the library's styles and variables and set each of its variable modes.
-  **Show usage** in the library file
-  (`library.usage`) lists the files and the instances and detaches of each component, the
-  insertions and detachments of the past 30 days, 90 days or year, and, by its Type choice, the
-  layers and files using each style and variable with their insertions and detachments, and
-  those setting each variable mode with its insertions. Applying a style or variable, or setting
+  **Show usage** in the library file (`library.usage`) reads the published inventory without
+  submitting a usage report. It lists every published component, style and variable, including
+  those with zero reported use. If the server doesn't support style and variable usage reports,
+  those rows show **Usage unavailable**. The panel lists reporting files, instances and detaches
+  per component, and insertions and detachments over the past 30 days, 90 days or year. Use
+  **Type** to see how many layers and files use each style or variable, or set each variable
+  mode. Styles and variables show insertions and detachments, and modes show insertions.
+  Applying a style or variable, or setting
   a mode, or copying or duplicating content that uses it, inserts it, and the Detach button
   detaches it. Under each component, style and variable (not variable modes) a small chart shows
   the period week by week: insertions rise above its middle line and detachments hang below it. Point

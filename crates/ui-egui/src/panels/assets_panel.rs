@@ -1681,8 +1681,10 @@ fn with_inserted(used: String, n: u64) -> String {
 fn asset_rows(ui: &mut Ui, w: f32, id: Id, v: &Value, kind: &str, rows: usize) {
     let actions = v["assetActionsKnown"].as_bool().unwrap_or(false);
     for (i, a) in v[kind].as_array().into_iter().flatten().take(rows).enumerate() {
-        let (n, f) = (a["layers"].as_u64().unwrap_or(0), a["files"].as_u64().unwrap_or(0));
-        let counts = trf("{instances} in {files}", &[("instances", &trn("{n} layers", n as usize, &[])), ("files", &files_n(f))]);
+        let counts = match (a["layers"].as_u64(), a["files"].as_u64()) {
+            (Some(n), Some(f)) => trf("{instances} in {files}", &[("instances", &trn("{n} layers", n as usize, &[])), ("files", &files_n(f))]),
+            _ => tr("Usage unavailable").to_owned(),
+        };
         let counts = with_detached(true, with_inserted(counts, a["insertions"].as_u64().unwrap_or(0)), a["detachments"].as_u64().unwrap_or(0));
         let name = match (a["name"].as_str(), a["collection"].as_str()) {
             (Some(mode), Some(collection)) if kind == "modes" => trf("{collection} · {mode}", &[("collection", &collection), ("mode", &mode)]),
@@ -1736,21 +1738,24 @@ pub(crate) fn period_totals(v: &Value, kind: &str) -> Option<(u64, u64)> {
 }
 
 /// Which list Show usage shows: `components`, `styles`, `variables` or `modes` (a choice kept with
-/// the answer's `id`), `None` for nothing to list. A server from before style and variable reports
-/// shows just components, and says so.
+/// the answer's `id`). Without asset reporting, offer the kinds with an inventory.
 fn usage_kind(ui: &mut Ui, w: f32, id: Id, v: &Value) -> Option<&'static str> {
     const KINDS: [(&str, &str); 4] = [("components", "Components"), ("styles", "Styles"), ("variables", "Variables"), ("modes", "Variable modes")];
-    if v["assetsKnown"].as_bool() != Some(true) {
+    let known = v["assetsKnown"].as_bool() == Some(true);
+    let available = |kind: &str| known || kind == "components" || (kind != "modes" && v[kind].as_array().is_some_and(|rows| !rows.is_empty()));
+    if !known {
         hint(ui, tr("This server doesn't count styles and variables"));
-        return Some(KINDS[0].0);
+        if !KINDS[1..].iter().any(|k| available(k.0)) {
+            return Some(KINDS[0].0);
+        }
     }
     let id = id.with("kind");
-    let mut at = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0);
+    let mut at = ui.data(|d| d.get_temp::<usize>(id)).filter(|&i| KINDS.get(i).is_some_and(|k| available(k.0))).unwrap_or(0);
     start_row(ui, |ui| {
         let chosen = KINDS.get(at).map_or("", |k| tr(k.1));
         let resp = crate::widgets::dropdown(ui, chosen, w - PAD * 2.0, None);
         crate::right::menu_popup(&resp).width(w - PAD * 2.0).show(|ui| {
-            for (i, k) in KINDS.iter().enumerate() {
+            for (i, k) in KINDS.iter().enumerate().filter(|(_, k)| available(k.0)) {
                 if crate::right::menu_item(ui, tr(k.1), "") {
                     at = i;
                     ui.close();
