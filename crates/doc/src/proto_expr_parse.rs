@@ -36,18 +36,17 @@ type Parsed = Result<Expr, ExprError>;
 impl Expr {
     /// Read an expression typed as text, variables by name (or id) from `vars`.
     pub fn parse(text: &str, vars: &Variables) -> Parsed {
+        Self::parse_with(text, vars, &Catalog::of(vars))
+    }
+
+    /// [`Expr::parse`] with the names of `vars` listed once in `catalog`, for a caller that reads
+    /// many texts against one set of variables.
+    pub(crate) fn parse_with(text: &str, vars: &Variables, catalog: &Catalog) -> Parsed {
         let s: Vec<char> = text.chars().collect();
         if s.len() > MAX_EXPR_TEXT {
             return Err(ExprError { message: format!("Keep expressions under {MAX_EXPR_TEXT} characters"), at: 0 });
         }
-        // Longest names first, so "count total" wins over "count".
-        let mut names: Vec<(Vec<char>, String)> = vars
-            .variables
-            .iter()
-            .flat_map(|v| [(v.name.chars().collect::<Vec<char>>(), v.id.clone()), (v.id.chars().collect(), v.id.clone())])
-            .filter(|(n, _)| !n.is_empty())
-            .collect();
-        names.sort_by_key(|(n, _)| std::cmp::Reverse(n.len()));
+        let names = &catalog.names;
         let mut p = Parser { s, i: 0, names, vars };
         p.ws();
         if p.peek(0).is_none() {
@@ -169,8 +168,28 @@ struct Parser<'a> {
     s: Vec<char>,
     i: usize,
     /// Variable names and ids (as characters) with the id they stand for, longest first.
-    names: Vec<(Vec<char>, String)>,
+    names: &'a [(Vec<char>, String)],
     vars: &'a Variables,
+}
+
+/// The names and ids of a set of variables as characters with the id they stand for, longest
+/// first: what the parser matches against, built once.
+pub(crate) struct Catalog {
+    names: Vec<(Vec<char>, String)>,
+}
+
+impl Catalog {
+    pub(crate) fn of(vars: &Variables) -> Catalog {
+        // Longest names first, so "count total" wins over "count".
+        let mut names: Vec<(Vec<char>, String)> = vars
+            .variables
+            .iter()
+            .flat_map(|v| [(v.name.chars().collect::<Vec<char>>(), v.id.clone()), (v.id.chars().collect(), v.id.clone())])
+            .filter(|(n, _)| !n.is_empty())
+            .collect();
+        names.sort_by_key(|(n, _)| std::cmp::Reverse(n.len()));
+        Catalog { names }
+    }
 }
 
 fn ident(c: char) -> bool {

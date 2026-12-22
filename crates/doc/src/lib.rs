@@ -1039,16 +1039,24 @@ impl Document {
         let child_worlds: Vec<(NodeId, Affine)> = children.iter().map(|c| (*c, self.world_transform(*c))).collect();
         let shift = Affine::translate((local.x0, local.y0));
         let nw = world * shift;
+        let ninv = nw.inverse();
+        // Worked out before anything changes: extreme (but finite) coordinates can overflow here,
+        // and a box or transform that isn't a number would be saved as null and fail to reopen.
+        let moved: Vec<(NodeId, Affine)> = child_worlds.iter().map(|(c, w)| (*c, ninv * *w)).collect();
+        let finite = |a: &Affine| a.as_coeffs().iter().all(|v| v.is_finite());
+        let own = self.get(id)?.transform * shift;
+        if !(local.width().is_finite() && local.height().is_finite() && finite(&own) && moved.iter().all(|(_, t)| finite(t))) {
+            return Err(DocError::Invalid("the layers are too far apart to fit a group around".into()));
+        }
         {
             let g = self.get_mut(id)?;
-            g.transform *= shift;
+            g.transform = own;
             g.width = local.width();
             g.height = local.height();
         }
-        let ninv = nw.inverse();
-        for (c, w) in child_worlds {
+        for (c, t) in moved {
             if let Some(cn) = self.node_mut(c) {
-                cn.transform = ninv * w;
+                cn.transform = t;
             }
         }
         Ok(())
