@@ -128,6 +128,9 @@ fn commands_start_short_and_explain_ids() {
     let filtered = invoke(["commands", "--filter", "variable"]);
     assert_eq!(filtered.code, 0);
     assert!(filtered.out.len() < 5_000 && filtered.out.contains("figcraft-cli commands ID"), "{}", filtered.out);
+    // Ids and labels come first: a label match is listed, a match only in the parameters is not.
+    let listed = |id: &str| filtered.out.lines().any(|l| l.split_whitespace().next() == Some(id));
+    assert!(listed("text.setVariations") && !listed("node.set"), "{}", filtered.out);
     // A few matches show their parameters; a text only the parameters hold still finds them.
     let few = invoke(["commands", "--filter", "shape.rectangle"]);
     assert!(few.out.starts_with("shape.rectangle") && few.out.contains("\n    {"), "{}", few.out);
