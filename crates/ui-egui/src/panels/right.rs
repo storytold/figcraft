@@ -670,10 +670,7 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
                         ui.label(egui::RichText::new(tr(c)).font(semibold(11.0)).color(t.text_secondary));
                     }
                     if menu_item(ui, name, &format!("{}×{}", pw, ph)) {
-                        // Resizing a parent applies its children's constraints before their own preset size.
-                        let mut ids = sel.to_vec();
-                        ids.sort_by_cached_key(|id| doc.ancestors(*id).len());
-                        app.set_props(&ids, json!({"width": pw, "height": ph}));
+                        app.set_props(sel, json!({"width": pw, "height": ph}));
                         ui.close();
                     }
                 }

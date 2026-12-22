@@ -99,26 +99,33 @@ fn frame_header_resize_actions_require_a_single_frame() {
 fn a_preset_resizes_nested_frames_in_either_selection_order_as_one_edit() {
     for child_first in [true, false] {
         let mut s = Session::new();
-        let parent = id(s.execute("frame.create", &json!({"width": 100, "height": 100})).unwrap());
-        let child = id(s.execute("frame.create", &json!({"parent": parent, "width": 50, "height": 80})).unwrap());
-        s.execute("node.set", &json!({"id": child, "props": {"constraints": {"horizontal": "leftRight"}}})).unwrap();
+        let parent = id(s.execute("frame.create", &json!({"width": 1920, "height": 1080})).unwrap());
+        let child = id(s.execute("frame.create", &json!({"parent": parent, "y": 400, "width": 640, "height": 720})).unwrap());
+        s.execute("node.set", &json!({"id": child, "props": {"constraints": {"horizontal": "leftRight", "vertical": "bottom"}}})).unwrap();
+        let v = id(s.execute("vector.create", &json!({"parent": child, "points": [[0, 0], [60, 0], [20, 30]], "closed": true})).unwrap());
+        s.execute("node.set", &json!({"id": v, "props": {"constraints": {"horizontal": "scale"}}})).unwrap();
         let selection = if child_first { [child, parent] } else { [parent, child] };
         s.execute("select.set", &json!({"ids": selection})).unwrap();
         let mut u = Ui::new(s);
         let header = at(&mut u, "Frames").unwrap();
         click(&mut u, header);
         assert!(at(&mut u, "iPhone 17").is_some());
-        u.frame(vec![egui::Event::Text("1920x1080".into())]);
-        let slide = at(&mut u, "Slide 16:9").unwrap();
-        click(&mut u, slide);
+        u.frame(vec![egui::Event::Text("1280x720".into())]);
+        let tv = at(&mut u, "TV").unwrap();
+        click(&mut u, tv);
         let sizes = |u: &Ui| {
             [parent, child].map(|id| {
                 let n = u.app.session.doc().unwrap().node(id).unwrap();
                 (n.width, n.height)
             })
         };
-        assert_eq!(sizes(&u), [(1920.0, 1080.0); 2]);
+        assert_eq!(sizes(&u), [(1280.0, 720.0); 2]);
+        let doc = u.app.session.doc().unwrap();
+        assert_eq!(doc.node(child).unwrap().transform.as_coeffs()[5], 40.0);
+        let network = figcraft_engine::vectoredit::network(doc, v).unwrap();
+        let points: Vec<_> = network.vertices.iter().map(|v| (v.point().x, v.point().y)).collect();
+        assert_eq!(points, [(0.0, 0.0), (120.0, 0.0), (40.0, 30.0)]);
         u.app.session.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!(sizes(&u), [(100.0, 100.0), (50.0, 80.0)]);
+        assert_eq!(sizes(&u), [(1920.0, 1080.0), (640.0, 720.0)]);
     }
 }
