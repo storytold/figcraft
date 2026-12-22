@@ -100,6 +100,10 @@ pub struct Decoration {
     pub thickness: f64,
 }
 
+/// Most OpenType feature settings one text passes to the shaper (each segment copies them: a font has a
+/// few hundred feature tags at most).
+const MAX_FEATURES: usize = 256;
+
 /// Most dots or wave samples drawn for one decoration.
 const MAX_DECO_STEPS: usize = 2_500;
 
@@ -572,6 +576,7 @@ fn shape_text(text: &TextData) -> ShapedText {
         .iter()
         .filter(|(k, _)| valid_feature_tag(k))
         .filter_map(|(k, on)| <[u8; 4]>::try_from(k.as_bytes()).ok().map(|t| Feature::new(Tag::new(&t), u32::from(*on), ..)))
+        .take(MAX_FEATURES)
         .collect();
 
     // Shape each span, split by paragraph, bidi run and fallback face. A paragraph's direction is

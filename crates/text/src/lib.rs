@@ -35,7 +35,23 @@ struct Cached {
     w: Option<u64>,
     h: Option<u64>,
     layout: std::sync::Arc<TextLayout>,
+    /// About what this entry holds (the text, its runs and the layout).
+    bytes: usize,
 }
+
+/// About the bytes a cached text and its layout hold.
+fn cost(t: &figcraft_doc::TextData, l: &TextLayout) -> usize {
+    t.characters.len()
+        + t.runs.len() * std::mem::size_of::<figcraft_doc::StyleRun>()
+        + l.glyphs.len() * std::mem::size_of::<Glyph>()
+        + l.lines.len() * std::mem::size_of::<Line>()
+        + l.decorations.len() * std::mem::size_of::<Decoration>()
+}
+
+/// Bytes the cached layouts may hold together, and the most one may take (a layout past it isn't
+/// kept): many sizes of a large text, changed one after another, can't pile up.
+const LAYOUT_CACHE_BYTES: usize = 256 << 20;
+const LAYOUT_CACHED_MAX_BYTES: usize = 32 << 20;
 
 impl Cached {
     fn is_for(&self, t: &figcraft_doc::TextData, w: Option<u64>, h: Option<u64>) -> bool {
@@ -48,6 +64,7 @@ impl Cached {
 struct LayoutCache {
     buckets: std::collections::HashMap<u64, Vec<Cached>>,
     len: usize,
+    bytes: usize,
 }
 
 /// Layouts kept before the cache starts over (a page of distinct texts stays cached while it
@@ -117,7 +134,11 @@ fn store_layout(
     if layout_generation() != started {
         return l;
     }
-    if c.len >= LAYOUT_CACHE_MAX {
+    let bytes = cost(t, &l);
+    if bytes > LAYOUT_CACHED_MAX_BYTES {
+        return l;
+    }
+    if c.len >= LAYOUT_CACHE_MAX || c.bytes + bytes > LAYOUT_CACHE_BYTES {
         *c = LayoutCache::default();
     }
     let bucket = c.buckets.entry(key).or_default();
@@ -125,14 +146,10 @@ fn store_layout(
         // Another thread laid it out meanwhile.
         return l;
     }
-    let dropped = if bucket.len() >= BUCKET_MAX {
-        bucket.remove(0);
-        1
-    } else {
-        0
-    };
-    bucket.push(Cached { text: t.clone(), w: wb, h: hb, layout: l.clone() });
+    let (dropped, freed) = if bucket.len() >= BUCKET_MAX { (1, bucket.remove(0).bytes) } else { (0, 0) };
+    bucket.push(Cached { text: t.clone(), w: wb, h: hb, layout: l.clone(), bytes });
     c.len = c.len + 1 - dropped;
+    c.bytes = c.bytes + bytes - freed;
     l
 }
 
