@@ -457,6 +457,12 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
     {
         return Err(disabled(cmd, why));
     }
+    // The history keeps the design before the merge, then the merge: refused rather than dropping
+    // the first to make room for the second.
+    if from == Side::Branch && s.docs.get(mi).is_some_and(|m| !crate::cmd::file::keeps_room_for(m, 1)) {
+        let full = format!("the version history is full ({} versions): delete old versions first", figcraft_format::MAX_VERSIONS);
+        return Err(disabled(cmd, full));
+    }
     let live = s.live_client_id(cmd, main_uid)?;
     let picks = resolutions(cmd, p)?;
     // Flush any local edits on a shared branch before merging into main so the server already

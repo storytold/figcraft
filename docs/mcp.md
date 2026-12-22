@@ -2709,7 +2709,8 @@ drops its oldest autosave to take a new version, and refuses one only when all 1
 has unsaved changes since its last version; the app runs it every 30 minutes for each open document,
 and a file keeps the newest 20 autosaves (user versions are never dropped for them). Merging a
 branch adds the main file as it was (an autosave, when it changed since its last version) and then
-`Merged “<branch>”`. `file.versionHistory` returns the same list and opens the panel in the app.
+`Merged “<branch>”`; it is refused while the history has no room for both without dropping the
+first. `file.versionHistory` returns the same list and opens the panel in the app.
 Versions stay with the person who saved them: in a live session they aren't shared.
 
 ### Branches

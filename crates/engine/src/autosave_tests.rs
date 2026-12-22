@@ -95,6 +95,10 @@ fn autosaves_are_deleted_together_and_named_versions_stay() {
         json!({"index": 0, "olderThan": 30}),
         json!({"auto": false, "olderThan": 30}),
         json!({"auto": "maybe", "index": 0}),
+        json!({"auto": -1}),
+        json!({"auto": "true"}),
+        json!({"auto": true, "ids": ["x"]}),
+        json!({"ids": [0], "index": 0}),
     ] {
         assert!(del(&mut s, bad.clone()).is_err(), "{bad}");
     }

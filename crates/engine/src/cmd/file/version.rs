@@ -64,6 +64,14 @@ pub(crate) fn keep_in_history(ds: &mut DocState) {
     }
 }
 
+/// Whether the history takes `named` more versions after [`keep_in_history`] without dropping
+/// what it keeps to make room for them (only older autosaves and free slots make room).
+pub(crate) fn keeps_room_for(ds: &DocState, named: usize) -> bool {
+    let keeps = usize::from(ds.branch_of.is_none() && !ds.in_history());
+    let autos = ds.versions.iter().filter(|v| v.auto).count();
+    keeps == 0 || figcraft_format::MAX_VERSIONS.saturating_sub(ds.versions.len()) + autos >= keeps + named
+}
+
 /// A version of `ds`'s document as it is now, opening on the page shown.
 fn snapshot_version(ds: &DocState, name: &str, description: &str) -> Version {
     let mut snap = ds.doc.clone();
@@ -143,9 +151,14 @@ pub(super) fn save_version(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn delete_version(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "version.delete";
     let ds = s.ds_mut()?;
+    // Every command takes `ids` (layers); versions are named by `id` or `index` only.
+    if get(p, "ids").is_some() {
+        return Err(bad(CMD, "pass the version's `id` or `index`, or `auto: true`, not `ids`"));
+    }
+    // A JSON boolean only: lenient parsing would read `-1` as true and delete every autosave.
     let auto = match get(p, "auto") {
         None => false,
-        Some(_) => boolean(p, "auto").ok_or_else(|| bad(CMD, "`auto` must be true or false"))?,
+        Some(a) => a.as_bool().ok_or_else(|| bad(CMD, "`auto` must be true or false"))?,
     };
     if !auto {
         if get(p, "olderThan").is_some() {

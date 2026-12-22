@@ -88,6 +88,37 @@ fn branch_versions_save_with_the_file_and_survive_merging() {
 }
 
 #[test]
+fn a_merge_never_drops_the_design_before_it_to_make_room() {
+    let (mut s, id, r) = branched();
+    ok(&mut s, "node.set", json!({"id": r, "props": {"name": "On the branch"}}));
+    ok(&mut s, "doc.switch", json!({"index": 0}));
+    for i in 1..figcraft_format::MAX_VERSIONS - 1 {
+        ok(&mut s, "file.saveVersion", json!({"name": format!("v{i}")}));
+    }
+    // An edit on main whose only autosave is deleted: 99 named versions, the edit in none.
+    ok(&mut s, "shape.rectangle", json!({"x": 500, "y": 0, "width": 10, "height": 10}));
+    let edited = s.doc().unwrap().nodes().count();
+    assert_eq!(ok(&mut s, "version.autosave", json!({}))["saved"], true);
+    ok(&mut s, "version.delete", json!({"auto": true}));
+    assert!(s.execute("branch.merge", &json!({"id": id})).is_err(), "no room for both the edit and the merge");
+    assert_eq!(names(&mut s).len(), figcraft_format::MAX_VERSIONS - 1);
+    assert_eq!(s.doc().unwrap().nodes().count(), edited);
+    assert_ne!(layer_name(&s, r), "On the branch");
+
+    // With one slot more both fit: the design before the merge, then the merge.
+    ok(&mut s, "version.delete", json!({"index": 0}));
+    ok(&mut s, "branch.merge", json!({"id": id}));
+    let n = names(&mut s);
+    assert_eq!(n.len(), figcraft_format::MAX_VERSIONS);
+    assert_eq!(n[n.len() - 2..], ["Autosave", "Merged “Explore”"]);
+    assert_eq!(layer_name(&s, r), "On the branch");
+    let kept = ok(&mut s, "version.list", json!({}))[figcraft_format::MAX_VERSIONS - 2]["id"].clone();
+    ok(&mut s, "version.preview", json!({"id": kept}));
+    assert_eq!(s.doc().unwrap().nodes().count(), edited, "the kept version holds the edit");
+    assert_ne!(layer_name(&s, r), "On the branch");
+}
+
+#[test]
 fn archiving_keeps_the_branch_history() {
     let (mut s, id, _) = branched();
     ok(&mut s, "file.saveVersion", json!({"name": "Branch v1"}));
