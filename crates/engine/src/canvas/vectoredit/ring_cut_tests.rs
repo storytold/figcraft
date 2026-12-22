@@ -177,3 +177,97 @@ fn many_broken_loops_bridged_in_a_chain_are_looked_at_without_joining() {
     ops::remove_segments(&mut net, &right);
     assert_eq!(net.regions[0].loops.len(), n, "each broken loop stays its own");
 }
+
+/// The ring with its two right sides deleted and the cut's edges drawn, from the outline's top right
+/// to the hole's (1 to 5) and bottom right to bottom right (2 to 6).
+fn cut(winding: WindingRule) -> VectorNetwork {
+    let mut n = ring(winding);
+    ops::remove_segments(&mut n, &[1, 5]);
+    ops::connect(&mut n, 1, 5, (0.0, 0.0), (0.0, 0.0));
+    ops::connect(&mut n, 2, 6, (0.0, 0.0), (0.0, 0.0));
+    n
+}
+
+fn seg_between(n: &VectorNetwork, a: usize, b: usize) -> usize {
+    n.segments.iter().position(|s| (s.a == a && s.b == b) || (s.a == b && s.b == a)).unwrap()
+}
+
+#[test]
+fn a_dangling_segment_at_a_cut_end_doesnt_stop_the_join() {
+    for winding in [WindingRule::EvenOdd, WindingRule::NonZero] {
+        let mut n = ring(winding);
+        ops::remove_segments(&mut n, &[1, 5]);
+        n.vertices.push(Vertex::new(260.0, 260.0));
+        let tail = n.vertices.len() - 1;
+        ops::connect(&mut n, 2, tail, (0.0, 0.0), (0.0, 0.0));
+        ops::connect(&mut n, 1, 5, (0.0, 0.0), (0.0, 0.0));
+        ops::connect(&mut n, 2, 6, (0.0, 0.0), (0.0, 0.0));
+        assert_follows_the_cut(&n);
+    }
+}
+
+#[test]
+fn two_pieces_ending_at_the_same_points_leave_the_join_unclear() {
+    // A broken loop (0 to 1 to 2) bridged at both ends to two points that two other pieces both
+    // run between: which of them the fill follows is unclear, whatever order they are listed in.
+    for order in [[0, 1, 2], [0, 2, 1], [1, 2, 0], [2, 1, 0], [1, 0, 2]] {
+        let mut n = VectorNetwork::default();
+        for (x, y) in [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 40.0), (40.0, 50.0), (0.0, 60.0), (-40.0, 50.0)] {
+            n.vertices.push(Vertex::new(x, y));
+        }
+        for (a, b) in [(0, 1), (1, 2), (2, 0), (3, 4), (4, 5), (3, 6), (6, 5), (0, 3), (2, 5)] {
+            n.segments.push(Segment::line(a, b));
+        }
+        let pieces = [vec![0, 1, 2], vec![3, 4], vec![5, 6]];
+        n.regions = vec![Region { loops: order.iter().map(|&k| pieces[k].clone()).collect(), winding: WindingRule::EvenOdd, ..Default::default() }];
+        ops::remove_segments(&mut n, &[2]);
+        assert_eq!(n.regions[0].loops.len(), 3, "order {order:?}: nothing joined: {:?}", n.regions[0].loops);
+    }
+}
+
+#[test]
+fn cut_edges_deleted_and_drawn_again_take_the_fill() {
+    for winding in [WindingRule::EvenOdd, WindingRule::NonZero] {
+        let mut n = cut(winding);
+        assert_follows_the_cut(&n);
+        let edges = [seg_between(&n, 1, 5), seg_between(&n, 2, 6)];
+        ops::remove_segments(&mut n, &edges);
+        // Drawn again, one of them curved: the fill goes through both, not straight across.
+        ops::connect(&mut n, 1, 5, (0.0, 0.0), (0.0, 0.0));
+        ops::connect(&mut n, 2, 6, (-15.0, -5.0), (15.0, 5.0));
+        let redrawn = [seg_between(&n, 1, 5), seg_between(&n, 2, 6)];
+        assert!(redrawn.iter().all(|s| n.regions[0].loops[0].contains(s)), "the loop goes through the redrawn edges: {:?}", n.regions[0].loops);
+        assert_follows_the_cut(&n);
+    }
+}
+
+#[test]
+fn regions_sharing_the_ring_each_follow_the_cut() {
+    let mut n = ring(WindingRule::EvenOdd);
+    let shared = n.regions[0].clone();
+    n.regions.push(shared);
+    ops::remove_segments(&mut n, &[1, 5]);
+    ops::connect(&mut n, 1, 5, (0.0, 0.0), (0.0, 0.0));
+    ops::connect(&mut n, 2, 6, (0.0, 0.0), (0.0, 0.0));
+    for (r, region) in n.regions.iter().enumerate() {
+        assert_eq!(region.loops.len(), 1, "region {r}: one loop through the cut's edges: {:?}", region.loops);
+    }
+    assert!(!filled(&n, CUT_OUT), "the cut-out section is empty");
+}
+
+#[test]
+fn two_sections_cut_out_leave_two_bands_each_following_its_cuts() {
+    // Both right and left sides cut out, each section's edges drawn: two loops (the top band and
+    // the bottom band), both cut-outs and the hole empty.
+    for winding in [WindingRule::EvenOdd, WindingRule::NonZero] {
+        let mut n = ring(winding);
+        ops::remove_segments(&mut n, &[1, 3, 5, 7]);
+        for (a, b) in [(1, 5), (2, 6), (0, 4), (3, 7)] {
+            ops::connect(&mut n, a, b, (0.0, 0.0), (0.0, 0.0));
+        }
+        assert_eq!(n.regions[0].loops.len(), 2, "{winding:?}: a top and a bottom band: {:?}", n.regions[0].loops);
+        assert!(!filled(&n, CUT_OUT) && !filled(&n, (15.0, 100.0)), "{winding:?}: both cut-outs are empty");
+        assert!(filled(&n, (100.0, 20.0)) && filled(&n, (100.0, 180.0)), "{winding:?}: both bands are filled");
+        assert!(!filled(&n, HOLE), "{winding:?}: the hole stays empty");
+    }
+}

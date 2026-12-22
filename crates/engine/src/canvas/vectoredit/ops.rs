@@ -565,38 +565,128 @@ fn close_bridged_loops(net: &mut VectorNetwork) {
 /// instead of closing each part with a straight line across the gap (#3703). As
 /// [`close_bridged_loops`] does for the two ends of one loop (#1951), only an unambiguous ring is
 /// joined: at each end exactly one such segment leading to an end of another broken loop of the
-/// region or, last, back to the start (segments in no loop that lead anywhere else don't count).
+/// region or, last, back to the start (segments in no loop that lead anywhere else don't count),
+/// and no other broken loop ending there.
 fn join_bridged_loops(net: &mut VectorNetwork) {
-    let mut in_loop = vec![false; net.segments.len()];
+    // Which segments are in a loop of any region before anything is joined: regions that share the
+    // ring's loops (a shared border) each join through the same cut edges, as they shared the border.
+    let mut base = vec![false; net.segments.len()];
     for &x in net.regions.iter().flat_map(|r| r.loops.iter().flatten()) {
-        if let Some(f) = in_loop.get_mut(x) {
+        if let Some(f) = base.get_mut(x) {
             *f = true;
         }
     }
     // Every segment in a loop: nothing can join them.
-    if in_loop.iter().all(|f| *f) {
+    if base.iter().all(|f| *f) {
         return;
     }
     for ri in 0..net.regions.len() {
+        let mut in_loop = base.clone();
         while let Some(loops) = net.regions.get(ri).map(|r| r.loops.clone()) {
-            let ends: Vec<Option<(usize, usize)>> = loops.iter().map(|l| chain_ends(net, l)).collect();
+            // Each loop's chains: a loop broken at several places (a joined cut whose edges were
+            // then deleted) is one chain per piece, and each piece can be joined again.
+            let pieces: Vec<(usize, Vec<usize>)> =
+                loops.iter().enumerate().flat_map(|(li, lp)| chains(net, lp).into_iter().map(move |c| (li, c))).collect();
+            let runs: Vec<Vec<usize>> = pieces.iter().map(|(_, c)| c.clone()).collect();
+            let ends: Vec<Option<(usize, usize)>> = runs.iter().map(|c| chain_ends(net, c)).collect();
+            // No broken loop here: nothing to join.
+            if ends.iter().all(Option::is_none) {
+                break;
+            }
             let ways = FreeWays::new(net, &in_loop, &ends);
-            // A ring leaves and comes back to its first loop through segments in no loop.
-            let bridged = |i: &usize| ends.get(*i).copied().flatten().is_some_and(|(a, b)| !ways.at(a).is_empty() && !ways.at(b).is_empty());
-            let Some((merged, used)) = (0..loops.len()).filter(bridged).find_map(|i| join_from(&loops, &ends, &ways, i)) else { break };
+            // A ring leaves and comes back to its first piece through segments in no loop.
+            let bridged = |i: usize| ends.get(i).copied().flatten().is_some_and(|(a, b)| !ways.at(a).is_empty() && !ways.at(b).is_empty());
+            // Pieces a walk went through without joining are on no ring that could join: a ring's
+            // every end has the one way on, so a walk that reaches one of its pieces goes all the way
+            // round. No walk starts from them again or goes on through them.
+            let mut dead = vec![false; runs.len()];
+            let mut found = None;
+            for i in 0..runs.len() {
+                if dead.get(i).copied().unwrap_or(true) || !bridged(i) {
+                    continue;
+                }
+                match join_from(&runs, &ends, &ways, &dead, i) {
+                    Walk::Joined(merged, used) => {
+                        found = Some((merged, used));
+                        break;
+                    }
+                    Walk::NotJoined(used) => {
+                        for j in used {
+                            if let Some(d) = dead.get_mut(j) {
+                                *d = true;
+                            }
+                        }
+                    }
+                }
+            }
+            let Some((merged, used)) = found else { break };
             for &x in &merged {
                 if let Some(f) = in_loop.get_mut(x) {
                     *f = true;
                 }
             }
-            let at = used.iter().copied().min().unwrap_or(0);
-            let mut out: Vec<Vec<usize>> = loops.iter().enumerate().filter(|(i, _)| !used.contains(i)).map(|(_, l)| l.clone()).collect();
-            out.insert(at.min(out.len()), merged);
+            // The joined loop takes the place of the first loop it takes a piece of; a loop with
+            // pieces left keeps them, in its own order.
+            let owners: Vec<usize> = used.iter().filter_map(|p| pieces.get(*p).map(|(li, _)| *li)).collect();
+            let at = owners.iter().copied().min().unwrap_or(0);
+            let mut out: Vec<Vec<usize>> = Vec::new();
+            for (li, lp) in loops.iter().enumerate() {
+                if li == at {
+                    out.push(merged.clone());
+                }
+                if !owners.contains(&li) {
+                    out.push(lp.clone());
+                    continue;
+                }
+                let left: Vec<usize> = pieces
+                    .iter()
+                    .enumerate()
+                    .filter(|(p, (owner, _))| *owner == li && !used.contains(p))
+                    .flat_map(|(_, (_, c))| c.iter().copied())
+                    .collect();
+                if !left.is_empty() {
+                    out.push(left);
+                }
+            }
             if let Some(r) = net.regions.get_mut(ri) {
                 r.loops = out;
             }
         }
     }
+}
+
+/// The chains loop `lp` makes in its own order, split where a segment shares no point with the one
+/// before (the last chain goes first when it runs on into the first): one for a loop that is whole
+/// or broken once, one per piece for a loop broken in more places.
+fn chains(net: &VectorNetwork, lp: &[usize]) -> Vec<Vec<usize>> {
+    let shares =
+        |x: usize, y: usize| net.segments.get(x).zip(net.segments.get(y)).is_some_and(|(p, q)| p.a == q.a || p.a == q.b || p.b == q.a || p.b == q.b);
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    for &s in lp {
+        match out.last_mut() {
+            Some(c) if c.last().is_some_and(|&l| shares(l, s)) => c.push(s),
+            _ => out.push(vec![s]),
+        }
+    }
+    if out.len() > 1
+        && let (Some(&first), Some(&last)) = (out.first().and_then(|c| c.first()), out.last().and_then(|c| c.last()))
+        && shares(last, first)
+        && let Some(mut tail) = out.pop()
+        && let Some(head) = out.first_mut()
+    {
+        tail.append(head);
+        *head = tail;
+    }
+    out
+}
+
+/// How a [`join_from`] walk ended.
+enum Walk {
+    /// A ring: its segments in walking order and the pieces it takes in.
+    Joined(Vec<usize>, Vec<usize>),
+    /// A dead end, more than one way on, a piece already found on no ring, or a ring whose ends
+    /// aren't all unambiguous: nothing joins, and none of these pieces is on a ring that could.
+    NotJoined(Vec<usize>),
 }
 
 /// For [`join_from`], worked out once per region so a walk doesn't scan the whole network at each
@@ -640,41 +730,44 @@ impl FreeWays {
     }
 }
 
-/// The ring [`join_bridged_loops`] makes from broken loop `first` of `loops` (their `ends`): the
-/// segments in walking order and the loops it takes in. `None` when there is none, or more than one
-/// way on from an end.
-fn join_from(loops: &[Vec<usize>], ends: &[Option<(usize, usize)>], ways: &FreeWays, first: usize) -> Option<(Vec<usize>, Vec<usize>)> {
-    let (start, mut cur) = (*ends.get(first)?)?;
-    let mut merged = loops.get(first)?.clone();
+/// The ring [`join_bridged_loops`] makes from broken piece `first` of `loops` (their `ends`), if
+/// there is one and it is unambiguous: at each end it joins, one segment in no loop to an end of
+/// another piece, and no other piece ending there.
+fn join_from(loops: &[Vec<usize>], ends: &[Option<(usize, usize)>], ways: &FreeWays, dead: &[bool], first: usize) -> Walk {
+    let (Some((start, mut cur)), Some(mut merged)) = (ends.get(first).copied().flatten(), loops.get(first).cloned()) else {
+        return Walk::NotJoined(vec![first]);
+    };
     let mut used = vec![first];
-    let mut taken = vec![false; loops.len()];
-    *taken.get_mut(first)? = true;
+    let mut taken: std::collections::HashSet<usize> = std::collections::HashSet::from([first]);
     let mut bridges: std::collections::HashSet<usize> = std::collections::HashSet::new();
     loop {
-        // The segments in no loop from `cur`: to an end of another broken loop, or back to the start.
+        // The segments in no loop from `cur`: to an end of another broken piece, or back to the start.
         let mut on_ways = ways.at(cur).iter().filter(|(i, _)| !bridges.contains(i)).filter_map(|&(i, v)| {
             if v == start && used.len() > 1 {
                 return Some((i, None));
             }
-            let mut to = ways.loops_ending_at(v).iter().copied().filter(|j| !taken.get(*j).copied().unwrap_or(true));
+            let mut to = ways.loops_ending_at(v).iter().copied().filter(|j| !taken.contains(j));
             let j = to.next()?;
             to.next().is_none().then_some((i, Some((j, v))))
         });
-        let (bridge, on) = on_ways.next()?;
+        let Some((bridge, on)) = on_ways.next() else { return Walk::NotJoined(used) };
         if on_ways.next().is_some() {
-            return None;
+            return Walk::NotJoined(used);
         }
         merged.push(bridge);
         bridges.insert(bridge);
         let Some((j, v)) = on else {
-            // Every end it joins has that one way, the start included: one that could go two ways
-            // leaves which ring the fill follows unclear.
+            // Every end it joins has that one way and no other piece ending there, the start
+            // included: one that could go two ways leaves which ring the fill follows unclear.
             let ways_at = |v: usize| ways.at(v).iter().filter(|(_, w)| !ways.loops_ending_at(*w).is_empty()).count();
-            let all_one = used.iter().filter_map(|j| *ends.get(*j)?).all(|(a, b)| ways_at(a) == 1 && ways_at(b) == 1);
-            return all_one.then_some((merged, used));
+            let one = |v: usize| ways_at(v) == 1 && ways.loops_ending_at(v).len() == 1;
+            let all_one = used.iter().filter_map(|j| *ends.get(*j)?).all(|(a, b)| one(a) && one(b));
+            return if all_one { Walk::Joined(merged, used) } else { Walk::NotJoined(used) };
         };
-        let (a, b) = (*ends.get(j)?)?;
-        let lp = loops.get(j)?;
+        if dead.get(j).copied().unwrap_or(true) {
+            return Walk::NotJoined(used);
+        }
+        let (Some((a, b)), Some(lp)) = (ends.get(j).copied().flatten(), loops.get(j)) else { return Walk::NotJoined(used) };
         if a == v {
             merged.extend(lp.iter().copied());
             cur = b;
@@ -683,7 +776,7 @@ fn join_from(loops: &[Vec<usize>], ends: &[Option<(usize, usize)>], ways: &FreeW
             cur = a;
         }
         used.push(j);
-        *taken.get_mut(j)? = true;
+        taken.insert(j);
     }
 }
 
@@ -923,7 +1016,24 @@ pub fn connect(net: &mut VectorNetwork, a: usize, b: usize, ta: (f64, f64), tb: 
             net.regions.push(Region { loops: vec![lp], winding: WindingRule::NonZero, fills: None, ..Default::default() });
         }
     }
-    if ends {
+    // A segment between two broken loops' ends can complete a ring, whatever else meets those
+    // points (a dangling segment, say); any other segment can't, so a click of the pen elsewhere
+    // doesn't look for one. Each end, in one pass over the loops: is it a broken loop's end (one
+    // segment of that loop there)?
+    let (mut end_a, mut end_b) = (false, false);
+    for lp in net.regions.iter().flat_map(|r| r.loops.iter()) {
+        let (mut at_a, mut at_b) = (0, 0);
+        for g in lp.iter().filter_map(|&x| net.segments.get(x)) {
+            at_a += usize::from(g.a == a || g.b == a);
+            at_b += usize::from(g.a == b || g.b == b);
+        }
+        end_a |= at_a == 1;
+        end_b |= at_b == 1;
+        if end_a && end_b {
+            break;
+        }
+    }
+    if end_a && end_b {
         join_bridged_loops(net);
     }
     Some(si)
