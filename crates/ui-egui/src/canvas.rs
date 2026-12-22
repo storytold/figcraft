@@ -521,13 +521,18 @@ impl FigApp {
     /// The canvas display copy for Motion and Simplify. Simplify always works from the current
     /// source so lowering the amount can restore points removed by a coarser preview.
     pub(crate) fn render_preview(&mut self) -> Option<Arc<Document>> {
-        let motion = self.preview_document().map(|doc| crate::widgets::video_fill::over_motion(self, doc));
+        self.preview_document().map(|doc| crate::widgets::video_fill::over_motion(self, doc))
+    }
+
+    pub(crate) fn simplify_preview(&mut self) -> Option<Arc<Document>> {
         let Some(crate::dialogs::MenuInput::Simplify { preview: amount, .. }) = self.ui.menu_input else {
-            self.canvas.simplify = None;
-            return motion;
+            if self.canvas.simplify.take().is_some() {
+                self.ui.motion.preview = None;
+            }
+            return None;
         };
         let ds = self.session.ds().ok()?;
-        let base = motion.unwrap_or_else(|| ds.doc.clone());
+        let base = ds.doc.clone();
         if let Some(cache) = &self.canvas.simplify
             && Arc::ptr_eq(&base, &cache.base)
             && ds.selection == cache.selection
@@ -535,6 +540,8 @@ impl FigApp {
         {
             return Some(cache.shown.clone());
         }
+        // Motion's revision and playhead can stay the same while its source geometry changes.
+        self.ui.motion.preview = None;
         self.canvas.simplify = None;
         let mut shown = (*base).clone();
         figcraft_engine::cmd::structure::simplify_vectors(&mut shown, &ds.selection, crate::dialogs::simplify_tolerance(amount)).ok()?;

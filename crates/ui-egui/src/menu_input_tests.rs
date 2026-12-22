@@ -204,6 +204,37 @@ fn simplify_preview_shows_instances_following_their_main_component() {
     }
 }
 
+#[test]
+fn simplify_preview_keeps_animated_opacity_at_the_playhead() {
+    use figcraft_doc::anim::motion::{AnimProperty, AnimValue};
+
+    let mut s = Session::new();
+    let id = wavy_vector(&mut s);
+    s.execute("variable.createCollection", &json!({"name": "Theme"})).unwrap();
+    s.execute("variable.create", &json!({"collection": "Theme", "name": "fade", "type": "number", "value": 25})).unwrap();
+    s.execute("variable.bind", &json!({"ids": [id], "field": "opacity", "variable": "fade"})).unwrap();
+    let mut ui = Ui::new(s);
+    crate::motion::set_open(&mut ui.app, true);
+    ui.app.ui.motion.playhead_ms = 500.0;
+    crate::motion::inspector::commit_anim_value(&mut ui.app, id, AnimProperty::Opacity, AnimValue::Scalar(0.75));
+    let animated = ui.app.render_preview().unwrap();
+    assert_ne!(animated.node(id).unwrap().opacity, ui.app.session.doc().unwrap().node(id).unwrap().opacity);
+
+    open_simplify_at(&mut ui, 100.0);
+    ui.ctx.enable_accesskit();
+    ui.frame(vec![]);
+    ui.frame(vec![]);
+    let button = control_bounds(&mut ui, Role::Button, "Accept");
+    let preview = ui.app.render_preview().unwrap();
+    assert!(document_points(&preview, id) < document_points(&animated, id));
+    click(&mut ui, pos2(f64::midpoint(button.x0, button.x1) as f32, f64::midpoint(button.y0, button.y1) as f32));
+    assert!(ui.app.ui.menu_input.is_none());
+    let accepted = ui.app.render_preview().unwrap();
+    assert_eq!(preview.node(id).unwrap().opacity, accepted.node(id).unwrap().opacity);
+    assert_eq!(accepted.node(id).unwrap().opacity, animated.node(id).unwrap().opacity);
+    assert_eq!(document_points(&preview, id), document_points(&accepted, id));
+}
+
 /// In vector edit mode the previewed points are not handles: a drag on one changes nothing until
 /// the dialog closes.
 #[test]
@@ -226,15 +257,30 @@ fn simplify_preview_in_vector_edit_mode_keeps_points_still() {
         ui.frame(vec![Event::PointerMoved(to)]);
         ui.frame(vec![button(to, false)]);
     };
+    ui.app.session.execute("vector.edit.select", &json!({"vertices": [1]})).unwrap();
+    let key = |ui: &mut Ui, key| {
+        for pressed in [true, false] {
+            ui.frame(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }]);
+        }
+    };
     let before = network(&ui);
+    let undo_steps = ui.app.session.ds().unwrap().history.undo.len();
     open_simplify_at(&mut ui, 100.0);
     ui.frame(vec![]);
     assert!(document_points(&ui.app.render_preview().unwrap(), id) < before.vertices.len());
     drag(&mut ui);
     assert!(network(&ui) == before, "the preview's points don't move the vector's");
-    assert!(ui.app.session.ds().unwrap().vector_edit.as_ref().unwrap().vertices.is_empty(), "nor select its points");
-    ui.app.ui.menu_input = None;
-    ui.frame(vec![]);
+    assert_eq!(ui.app.session.ds().unwrap().vector_edit.as_ref().unwrap().vertices, vec![1]);
+    for shortcut in [egui::Key::ArrowRight, egui::Key::Delete] {
+        key(&mut ui, shortcut);
+        assert!(network(&ui) == before, "{shortcut:?} leaves the selected anchor alone");
+        assert_eq!(ui.app.session.ds().unwrap().history.undo.len(), undo_steps);
+    }
+    key(&mut ui, egui::Key::Escape);
+    assert!(ui.app.ui.menu_input.is_none());
+    key(&mut ui, egui::Key::ArrowRight);
+    assert!(network(&ui) != before, "the selected point can be nudged again");
+    let before = network(&ui);
     drag(&mut ui);
     assert!(network(&ui) != before, "with the dialog closed the same drag moves the point");
 }
