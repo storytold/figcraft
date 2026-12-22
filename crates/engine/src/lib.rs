@@ -229,7 +229,8 @@ pub struct Session {
     pub(crate) agent_follow: Option<agent::AgentFollow>,
     /// The results of the steps the last `command.batch` that aborted ran before its step failed
     /// (a failed nested batch's slot holds its own), so a caller can still report their warnings
-    /// after the rollback. Cleared when the next `command.batch` starts.
+    /// after the rollback. Cleared as each batch step starts; `onError: "continue"` moves a failed
+    /// child batch's warnings into that step's outcome.
     pub aborted_batch: Vec<Value>,
 }
 

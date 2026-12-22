@@ -662,7 +662,7 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
     if summary {
         outln!(io, "{}", json!({"summary": run_summary(&steps, &results, doc, &missing, &warnings)}));
     }
-    // Held until the warnings are reported: a save that fails still leaves them on stderr.
+    // A save that fails says so before the warnings, so they still end stderr.
     let saved = match out {
         Some(out) => (|| {
             let ds = s.ds().map_err(|e| CliError::Failed(e.to_string()))?;
@@ -678,8 +678,9 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
         })(),
         None => Ok(()),
     };
+    let code = saved.map_or_else(|e| crate::report_error(&e, io), |()| 0);
     report_warnings(&warnings, &missing, io);
-    saved.map(|()| 0)
+    Ok(code)
 }
 
 /// Each warning once at the end, so one that a long output scrolled away (or `tail` cut) still shows.
@@ -687,8 +688,7 @@ fn report_warnings(warnings: &[(&str, usize, usize)], missing: &[figcraft_engine
     for (w, count, first) in warnings {
         let times = if *count == 1 { format!("step {first}") } else { format!("{count} times, first in step {first}") };
         // A missing font's warning names the family; the documents say how many layers draw in what.
-        let lower = w.to_lowercase();
-        let font = missing.iter().find(|m| lower.starts_with(&format!("{} isn't installed:", m.family.to_lowercase())));
+        let font = missing_family(w).and_then(|f| missing.iter().find(|m| m.family.to_lowercase() == f));
         let drawn = font.map_or(String::new(), |m| format!("; {} layers draw in {}", m.layers, m.shown_in.join(", ")));
         errln!(io, "warning: {} ({times}{drawn})", plain(w));
     }
@@ -755,8 +755,9 @@ fn has_data(v: &Value) -> bool {
 /// and the first script step that gave it (a `command.batch` step for its children's).
 fn grouped_warnings<'a>(steps: &[BatchStep], results: &'a [Value]) -> Vec<(&'a str, usize, usize)> {
     let mut out: Vec<(&str, usize, usize)> = Vec::new();
-    // Font families match in any capitalization, so their warnings group that way too.
-    let mut keys: Vec<String> = Vec::new();
+    // A missing family's warnings are one, in any capitalization and style (the first one's text
+    // names its fallback); any other warning groups by its exact text.
+    let mut keys: Vec<(bool, String)> = Vec::new();
     for (i, (step, v)) in steps.iter().zip(results).enumerate() {
         let mut found = Vec::new();
         if step.command == "command.batch" {
@@ -765,7 +766,7 @@ fn grouped_warnings<'a>(steps: &[BatchStep], results: &'a [Value]) -> Vec<(&'a s
             step_warnings(v, &mut found);
         }
         for w in found {
-            let key = w.to_lowercase();
+            let key = missing_family(w).map_or_else(|| (false, w.to_string()), |f| (true, f));
             match keys.iter().position(|k| *k == key) {
                 Some(g) => out[g].1 += 1,
                 None => {
@@ -776,6 +777,11 @@ fn grouped_warnings<'a>(steps: &[BatchStep], results: &'a [Value]) -> Vec<(&'a s
         }
     }
     out
+}
+
+/// The family, in lowercase, that a missing-font warning (`fonts::missing_warning`) names.
+fn missing_family(w: &str) -> Option<String> {
+    w.split_once(" isn't installed: its text draws in a fallback font").map(|(family, _)| family.to_lowercase())
 }
 
 fn step_warnings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
@@ -1412,13 +1418,79 @@ mod tests {
         }
     }
 
-    /// A script that ran but whose file can't be saved still reports its warnings, and fails.
+    /// A batch that aborted inside an `onError: "continue"` batch keeps its warnings on the outer
+    /// batch's step, and a later batch refused for its params adds none of them again.
+    #[test]
+    fn a_caught_batchs_warnings_stay_on_its_step() {
+        let inner = format!(
+            r#"{{"command": "command.batch", "params": {{"commands": [{0}, {0}, {{"command": "no.such.command"}}]}}}}"#,
+            text_in(NO_SUCH_FONT)
+        );
+        let outer = format!(r#"{{"command": "command.batch", "params": {{"onError": "continue", "commands": [{inner}]}}}}"#);
+        let refused = r#"{"command": "command.batch", "params": {"noSuchParam": 1, "commands": []}}"#.to_string();
+        for (lines, code) in [(vec![outer.clone()], 0), (vec![outer, refused], 1)] {
+            for (r, _, err) in run_both("run-caught-batch", &lines, None) {
+                assert_eq!(r.unwrap(), code, "{err}");
+                let warned: Vec<&str> = err.lines().filter(|l| l.starts_with("warning:")).collect();
+                assert_eq!(warned.len(), 1, "{err}");
+                assert!(warned[0].contains(NO_SUCH_FONT) && warned[0].contains("2 times, first in step 0"), "{err}");
+            }
+        }
+    }
+
+    /// A missing family's warnings are one line whatever style each layer asked for; other
+    /// warnings group only when their text is the same.
+    #[test]
+    fn warnings_group_by_missing_family_or_exact_text() {
+        let font = |style: &str| format!("{NO_SUCH_FONT} isn't installed: its text draws in a fallback font{style}. No font source has it");
+        let results = [
+            json!({"warnings": [font(""), "Frame Card has no auto layout", font(", in Regular (Bold not available)")]}),
+            json!({"warnings": [font("").to_lowercase(), "Frame card has no auto layout"]}),
+        ];
+        let steps: Vec<BatchStep> = parse_script(r#"[{"command": "select.none"}, {"command": "select.none"}]"#).unwrap();
+        let grouped = grouped_warnings(&steps, &results);
+        let counts: Vec<(usize, usize)> = grouped.iter().map(|(_, count, first)| (*count, *first)).collect();
+        assert_eq!(counts, [(3, 0), (1, 0), (1, 1)], "{grouped:?}");
+
+        // Through a run: 40 layers in one missing family, half of them asking for another style.
+        let mut lines: Vec<String> = (0..40).map(|_| r#"{"command": "text.create", "params": {"text": "Hi", "x": 0, "y": 0}}"#.to_string()).collect();
+        for (half, style) in [(0..20, "Regular"), (20..40, "Black Italic")] {
+            let ids: Vec<String> = half.map(|i| format!(r#"{{"$step": {i}}}"#)).collect();
+            lines.push(format!(
+                r#"{{"command": "node.set", "params": {{"ids": [{}], "props": {{"fontFamily": "{NO_SUCH_FONT}", "fontStyle": "{style}"}}}}}}"#,
+                ids.join(", ")
+            ));
+        }
+        for (r, _, err) in run_both("run-font-styles", &lines, None) {
+            assert_eq!(r.unwrap(), 0);
+            let warned: Vec<&str> = err.lines().filter(|l| l.starts_with("warning:")).collect();
+            assert_eq!(warned.len(), 1, "{err}");
+            assert!(warned[0].contains("2 times, first in step 40") && warned[0].contains("40 layers draw in "), "{err}");
+        }
+    }
+
+    /// A script that ran but whose file can't be saved fails, and its stderr says so and then ends
+    /// with the warnings.
     #[test]
     fn warnings_show_when_saving_fails() {
-        for (r, _, err) in run_both("run-save-fails", &[text_in(NO_SUCH_FONT)], Some("out.nosuchformat")) {
-            assert!(r.is_err(), "the save failed");
-            assert!(err.lines().any(|l| l.starts_with("warning:") && l.contains(NO_SUCH_FONT)), "{err}");
+        let dir = temp_dir("run-save-fails");
+        let script = dir.join("script.jsonl");
+        std::fs::write(&script, text_in(NO_SUCH_FONT)).unwrap();
+        // A folder where the file would go.
+        let out = dir.join("out.figcraft");
+        std::fs::create_dir(&out).unwrap();
+        let (script, out) = (script.to_str().unwrap(), out.to_str().unwrap());
+        for summary in [None, Some("--summary")] {
+            let args = ["run", script, "--out", out].into_iter().chain(summary);
+            let (mut o, mut e) = (Vec::new(), Vec::new());
+            assert_eq!(crate::run(args, &mut o, &mut e), 1);
+            let err = String::from_utf8(e).unwrap();
+            let lines: Vec<&str> = err.lines().collect();
+            let failed = lines.iter().position(|l| l.starts_with("error:")).unwrap_or_else(|| panic!("no error: {err}"));
+            assert!(lines[failed + 1..].iter().any(|l| l.starts_with("warning:")), "{err}");
+            assert!(lines.last().is_some_and(|l| l.starts_with("warning:") && l.contains(NO_SUCH_FONT)), "{err}");
         }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A script that closes its document runs with a summary too: no pages left to count.

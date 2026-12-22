@@ -371,8 +371,10 @@ same way):
 
 In either form, the steps' warnings (those of the steps inside a `command.batch` step too, counted
 on that step) are also written to stderr once the script is through, each once, even when saving
-`--out` then fails or a later step (or a later step inside a batch) fails and rolls the script back:
-`warning: <text> (3 times, first in step 3)`. A font family counts as one in any capitalization. A missing font's warning adds how
+`--out` then fails (after its `error:` line) or a later step (or a later step inside a batch) fails
+and rolls the script back: `warning: <text> (3 times, first in step 3)`. Warnings group by their
+exact text, except a missing font's: those are one per family, in any capitalization and whatever
+style the layers asked for (the first one's text is shown). A missing font's warning adds how
 many layers use the font and what they draw in: `warning: Brand Sans isn't installed: … (step 3; 40
 layers draw in Inter)`.
 

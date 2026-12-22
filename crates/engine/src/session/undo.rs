@@ -436,7 +436,16 @@ impl Session {
                     Err(EngineError::Waiting) => return Err(EngineError::Waiting),
                     Err(e) => {
                         scope.push_failed();
-                        json!({"step": i, "command": step.command, "ok": false, "error": e.to_string()})
+                        let mut outcome = json!({"step": i, "command": step.command, "ok": false, "error": e.to_string()});
+                        // A failed batch's finished steps warned before the rollback: the outcome keeps those warnings.
+                        let mut warnings = Vec::new();
+                        if step.command == "command.batch" {
+                            warnings_in(&std::mem::take(&mut s.aborted_batch), &mut warnings);
+                        }
+                        if !warnings.is_empty() {
+                            outcome["warnings"] = Value::Array(warnings);
+                        }
+                        outcome
                     }
                 };
                 outcomes.push(outcome);
@@ -474,6 +483,8 @@ impl Session {
     }
 
     fn execute_batch_step(&mut self, scope: &BatchScope, cmd: &str, params: &Value) -> Result<Value> {
+        // Only this step's batch may fill it, also when its params are refused before it runs.
+        self.aborted_batch.clear();
         let p = if cmd == "command.batch" { params.clone() } else { scope.resolve(params)? };
         // Say which step failed; a nested batch names its own steps.
         self.execute(cmd, &p).map_err(|e| if cmd == "command.batch" { e } else { e.at_step(scope.next_step()) })
@@ -693,6 +704,16 @@ pub(crate) fn pick_for_page(
     match (i + 1..n).rev().find(|&j| !independent(i, j)) {
         Some(j) => first(j).map_or(PagePick::Nothing, PagePick::After),
         None => PagePick::Step(i),
+    }
+}
+
+/// The warnings in batch `results` ([`Session::aborted_batch`]), with those of the batches in it.
+fn warnings_in(results: &[Value], out: &mut Vec<Value>) {
+    for v in results {
+        match v.get("result").unwrap_or(v) {
+            Value::Array(nested) => warnings_in(nested, out),
+            r => out.extend(r["warnings"].as_array().into_iter().flatten().cloned()),
+        }
     }
 }
 
