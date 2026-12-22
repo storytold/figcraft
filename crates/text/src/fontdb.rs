@@ -1752,7 +1752,11 @@ fn index_bytes(path: &std::path::Path, len: usize) -> Option<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(path).ok()?;
     let mut buf = vec![0u8; len];
+    // What the reads may total: a file's directory can name one range, or one face, many times
+    // over, so each is read once and the sum stays within about the file's own size.
+    let mut budget = len.saturating_add(1 << 16);
     let mut fill = |buf: &mut Vec<u8>, at: usize, n: usize| -> Option<()> {
+        budget = budget.checked_sub(n)?;
         let dst = buf.get_mut(at..at.checked_add(n)?)?;
         file.seek(SeekFrom::Start(u64::try_from(at).ok()?)).ok()?;
         file.read_exact(dst).ok()
@@ -1766,7 +1770,12 @@ fn index_bytes(path: &std::path::Path, len: usize) -> Option<Vec<u8>> {
     } else {
         vec![0]
     };
+    let mut done_faces = std::collections::BTreeSet::new();
+    let mut done_names = std::collections::BTreeSet::new();
     'faces: for at in fonts {
+        if !done_faces.insert(at) {
+            continue;
+        }
         let Some(tables) = fill(&mut buf, at, 12).and_then(|()| be(&buf, at.checked_add(4)?, 2)) else { continue };
         let Some(dir) = at.checked_add(12) else { continue };
         if fill(&mut buf, dir, 16 * tables).is_none() {
@@ -1777,6 +1786,7 @@ fn index_bytes(path: &std::path::Path, len: usize) -> Option<Vec<u8>> {
             let (Some(tag_end), Some(off_at), Some(len_at)) = (rec.checked_add(4), rec.checked_add(8), rec.checked_add(12)) else { continue 'faces };
             if buf.get(rec..tag_end) == Some(b"name")
                 && let (Some(off), Some(n)) = (be(&buf, off_at, 4), be(&buf, len_at, 4))
+                && done_names.insert((off, n))
             {
                 let _ = fill(&mut buf, off, n);
             }

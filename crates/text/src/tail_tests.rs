@@ -424,3 +424,17 @@ fn decoration_shapes() {
     let b = wave.path().bounding_box();
     assert!((b.x0, b.x1) == (0.0, 100.0) && b.y0 >= 7.0 - EPS && b.y1 <= 15.0 + EPS, "wavy: across, within the band {b:?}");
 }
+
+#[test]
+fn decorations_past_the_layout_budget_draw_solid() {
+    let long = |kind| Decoration { rect: Rect::new(0.0, 10.0, 1.0e6, 12.0), style: 0, kind, thickness: 2.0 };
+    let mut used = 0;
+    let mut dotted = 0;
+    for _ in 0..1000 {
+        if long(DecorationStyle::Dotted).within_budget(&mut used).kind == DecorationStyle::Dotted {
+            dotted += 1;
+        }
+    }
+    assert!(dotted > 0 && dotted < 1000, "the first ones keep their look, the rest go solid: {dotted}");
+    assert_eq!(long(DecorationStyle::Wavy).within_budget(&mut used).kind, DecorationStyle::Solid);
+}

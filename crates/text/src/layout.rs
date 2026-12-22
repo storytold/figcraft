@@ -103,7 +103,32 @@ pub struct Decoration {
 /// Most dots or wave samples drawn for one decoration.
 const MAX_DECO_STEPS: usize = 2_500;
 
+/// Most dots and wave samples all the decorations of one layout may draw together; a decoration
+/// past it is drawn as a solid line, so many long dotted or wavy lines can't add up to unbounded
+/// geometry (a page of ordinary dotted underlines stays far below it).
+const MAX_LAYOUT_DECO_STEPS: usize = 400_000;
+
 impl Decoration {
+    /// This decoration, drawn solid when it would take the layout past [`MAX_LAYOUT_DECO_STEPS`];
+    /// `used` is what the layout's earlier ones took.
+    pub(crate) fn within_budget(mut self, used: &mut usize) -> Decoration {
+        *used = used.saturating_add(self.steps());
+        if *used > MAX_LAYOUT_DECO_STEPS {
+            self.kind = DecorationStyle::Solid;
+        }
+        self
+    }
+
+    /// About how many dots or wave samples [`path`](Self::path) makes (none for a solid line).
+    fn steps(&self) -> usize {
+        let th = self.thickness.max(0.01);
+        match self.kind {
+            DecorationStyle::Solid => 0,
+            DecorationStyle::Dotted => (((self.rect.width() - th) / (th * 2.0)).max(0.0).ceil() as usize + 1).min(MAX_DECO_STEPS),
+            DecorationStyle::Wavy => (((self.rect.width() / wave(th).1) * 8.0).ceil() as usize).clamp(2, MAX_DECO_STEPS),
+        }
+    }
+
     /// The line's outline: a bar, a row of dots or a wave, `thickness` thick.
     pub fn path(&self) -> BezPath {
         use figcraft_geom::kurbo::Shape;
@@ -1405,6 +1430,7 @@ fn finish_layout(out: &mut TextLayout, finish: LayoutFinish<'_>) {
     // Decorations per contiguous glyph run of the same style on a line; a decoration colour
     // paints with a style of its own, added after the glyphs' styles.
     let mut decos = Vec::new();
+    let mut deco_steps = 0usize;
     let mut deco_styles: Vec<TextStyle> = Vec::new();
     for line in &out.lines {
         let gl = out.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or(&[]);
@@ -1466,7 +1492,7 @@ fn finish_layout(out: &mut TextLayout, finish: LayoutFinish<'_>) {
                 for (c0, c1) in cuts.into_iter().chain([(x1, x1)]) {
                     if c0.min(x1) > from + 0.5 {
                         let rect = Rect::new(from, top - swing, c0.min(x1), top + th + swing);
-                        decos.push(Decoration { rect, style, kind: look.style, thickness: th });
+                        decos.push(Decoration { rect, style, kind: look.style, thickness: th }.within_budget(&mut deco_steps));
                     }
                     from = from.max(c1);
                 }
@@ -2225,9 +2251,28 @@ impl TextLayout {
         }
         // The caret can't sit after a line's break on its own line.
         let end = if line.break_after && li + 1 < self.lines.len() { line.char_end.saturating_sub(1) } else { line.char_end };
-        let next = (line.char_start..=end.max(line.char_start))
+        // Each position's caret x, from one pass over the line's glyphs (what `caret` finds for it:
+        // the first glyph holding it); a position that is the end of a line that goes on belongs
+        // to the next line, so `caret` answers for it.
+        let from = line.char_start;
+        let last_line = li + 1 == self.lines.len();
+        let mut at: Vec<Option<f64>> = vec![None; end.max(from) - from + 1];
+        for g in gl.iter().filter(|g| g.char_end > g.char_start) {
+            for i in g.char_start.max(from)..g.char_end.min(line.char_end).min(from + at.len()) {
+                if let Some(slot @ None) = at.get_mut(i - from) {
+                    let frac = (i - g.char_start) as f64 / (g.char_end - g.char_start) as f64;
+                    let frac = if g.rtl { 1.0 - frac } else { frac };
+                    *slot = Some(g.x + g.advance * frac);
+                }
+            }
+        }
+        let line_end = self.line_end_x(line);
+        let next = (from..=end.max(from))
             .filter(|i| *i != index)
-            .map(|i| (i, self.caret(i).0))
+            .map(|i| {
+                let cx = if i >= line.char_end && !last_line { self.caret(i).0 } else { at.get(i - from).copied().flatten().unwrap_or(line_end) };
+                (i, cx)
+            })
             .filter(|(_, cx)| if right { *cx > x + 0.01 } else { *cx < x - 0.01 })
             .min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs()).then(a.0.cmp(&b.0)))
             .map(|(i, _)| i);
