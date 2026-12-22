@@ -392,9 +392,16 @@ impl FigApp {
                 && d.is_dirty()
                 && !saving.iter().any(|(uid, _)| *uid == d.uid)
         };
-        let changes = if on { self.session.docs.iter().filter(due).map(|d| d.revision).reduce(u64::wrapping_add) } else { None };
-        // An edit in progress (one left open, even) holds a due save back: past a while, say so,
-        // once, and again when saving goes on.
+        // The documents themselves, not their revisions: a command that only reads (an agent
+        // polling) is no change to wait a pause after.
+        let changes = if on {
+            self.session.docs.iter().filter(due).map(|d| Arc::as_ptr(d.document_itself()) as usize as u64).reduce(u64::wrapping_add)
+        } else {
+            None
+        };
+        let busy = self.session.docs.iter().any(|d| d.interaction.is_some() || d.text_preview.is_some());
+        // An edit in progress (one left open, even) holds unsaved changes back: past a while, say
+        // so, once, and again when saving goes on.
         let mut notice = None;
         match changes {
             None => (self.ui.auto_save_at, self.ui.auto_save_blocked) = (None, None),
@@ -404,16 +411,18 @@ impl FigApp {
                     _ => now + if failed.is_some() { AUTO_SAVE_RETRY_SECS } else { AUTO_SAVE_SECS },
                 };
                 self.ui.auto_save_at = Some((at, changes));
-                if now < at {
-                    repaint_in(ctx, at - now);
-                } else if self.session.docs.iter().any(|d| d.interaction.is_some() || d.text_preview.is_some()) {
-                    // Due but busy: look again in a second.
-                    repaint_in(ctx, 1.0);
+                if busy {
                     let (since, said) = self.ui.auto_save_blocked.get_or_insert((now, false));
                     if !*said && now - *since >= AUTO_SAVE_BLOCKED_SECS {
                         *said = true;
                         notice = Some(i18n::tr("Auto-save is waiting for an edit in progress to finish"));
                     }
+                }
+                if now < at {
+                    repaint_in(ctx, at - now);
+                } else if busy {
+                    // Due but busy: look again in a second.
+                    repaint_in(ctx, 1.0);
                 } else {
                     if self.ui.auto_save_blocked.take().is_some_and(|(_, said)| said) {
                         notice = Some(i18n::tr("Saving automatically again"));

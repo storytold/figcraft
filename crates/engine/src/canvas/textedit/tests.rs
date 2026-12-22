@@ -757,6 +757,42 @@ fn a_batch_that_begins_and_leaves_editing_is_one_step() {
     assert!(s.doc().unwrap().node(id).is_none(), "nothing brings it back");
 }
 
+/// Typing, then a batch that deletes its text and begins editing another: the typing and the batch
+/// are a step each, whether the batch leaves the other text or goes on editing it, and typing after
+/// the batch is a step of its own (#3925).
+#[test]
+fn a_batch_that_deletes_the_text_being_edited_and_edits_another_keeps_the_typing_a_step() {
+    for leaves in [true, false] {
+        let (mut s, a) = setup("Hello");
+        let b = crate::params::id_of(&s.execute("text.create", &json!({"text": "Other", "x": 0, "y": 100})).unwrap()["id"]).unwrap();
+        let steps = s.ds().unwrap().history.undo.len();
+        let undo_len = |s: &Session| s.ds().unwrap().history.undo.len();
+        begin(&mut s, a, Some(5), false).unwrap();
+        insert(&mut s, "!").unwrap();
+        let mut commands =
+            vec![json!({"command": "edit.delete", "params": {"ids": [a]}}), json!({"command": "text.edit.begin", "params": {"id": b, "caret": 5}})];
+        if leaves {
+            commands.push(json!({"command": "select.none", "params": {}}));
+        }
+        s.execute("command.batch", &json!({"commands": commands})).unwrap();
+        assert_eq!(s.ds().unwrap().text_edit.is_some(), !leaves, "{leaves}");
+        if leaves {
+            assert_eq!(undo_len(&s), steps + 2, "the typing and the batch");
+        } else {
+            insert(&mut s, "?").unwrap();
+            end(&mut s).unwrap();
+            assert_eq!(undo_len(&s), steps + 3, "the typing, the batch and the typing after it");
+            s.undo().unwrap();
+            assert_eq!(data(&s, b).characters, "Other", "the typing after the batch alone is taken back");
+        }
+        assert!(s.doc().unwrap().node(a).is_none());
+        s.undo().unwrap();
+        assert_eq!(data(&s, a).characters, "Hello!", "{leaves}: the batch alone is taken back");
+        s.undo().unwrap();
+        assert_eq!(data(&s, a).characters, "Hello", "{leaves}: then the typing");
+    }
+}
+
 /// A batch that deletes the text being edited and then fails leaves editing as it was.
 #[test]
 fn a_failed_batch_leaves_the_text_being_edited_as_it_was() {

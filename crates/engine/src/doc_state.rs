@@ -194,6 +194,9 @@ pub struct Interaction {
     /// The gesture holds a text's editing session, whatever it was begun as (a text put on a
     /// path): it ends as soon as that text is no longer edited.
     pub edits_text: bool,
+    /// The path layer a new text took the place of (Text on a path): left empty, the text gives it
+    /// back, and the gesture keeps what other edits made meanwhile.
+    pub replaced: Option<NodeId>,
 }
 
 /// The text being edited on the canvas.

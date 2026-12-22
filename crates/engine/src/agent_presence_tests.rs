@@ -206,8 +206,18 @@ fn following_an_agent_away_ends_the_text_being_edited() {
     let ds = s.ds().unwrap();
     assert_eq!(ds.page, other, "followed there");
     assert!(ds.text_edit.is_none() && ds.interaction.is_none(), "editing ended with its page");
-    let text = ds.doc.node(t).and_then(|n| n.kind.text().map(|d| d.characters.clone()));
-    assert_eq!(text.as_deref(), Some("Hello!"));
+    let text = |s: &Session| s.doc().unwrap().node(t).and_then(|n| n.kind.text().map(|d| d.characters.clone()));
+    let name = |s: &Session| s.doc().unwrap().node(r).unwrap().name.clone();
+    assert_eq!(text(&s).as_deref(), Some("Hello!"));
+    // The agent's edit and the typing are steps of their own, each on its page.
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_ne!(name(&s), "Agent's", "the agent's edit is taken back");
+    assert_eq!(text(&s).as_deref(), Some("Hello!"), "the typing stays");
+    s.execute("edit.redo", &json!({})).unwrap();
+    s.execute("view.prevPage", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(text(&s).as_deref(), Some("Hello"), "the typing is taken back");
+    assert_eq!(name(&s), "Agent's", "the agent's edit stays");
 }
 
 #[test]

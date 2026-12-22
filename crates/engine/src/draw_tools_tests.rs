@@ -496,6 +496,21 @@ fn text_on_a_path_left_empty_puts_the_path_back_without_an_undo_step() {
         assert_eq!(*s.doc().unwrap(), before.0, "{tool:?}: the file is back as it was");
         assert_eq!(s.undo_labels(100).len(), before.1, "{tool:?}: no undo step");
     }
+    // An agent deletes another layer meanwhile: the path still comes back, and the deletion stays,
+    // as an undo step of its own (#3925).
+    let other = id(s.execute("shape.rectangle", &json!({"x": 700, "y": 100, "width": 50, "height": 50})).unwrap());
+    let steps = s.undo_labels(100).len();
+    s.set_tool(ToolId::TextOnPath);
+    click(&mut s, 100.0, 150.0);
+    assert!(editing(&s).is_some());
+    s.execute_as(Some("Claude"), "command.batch", &json!({"commands": [{"command": "edit.delete", "params": {"ids": [other]}}]})).unwrap();
+    crate::textedit::end(&mut s).unwrap();
+    let doc = s.doc().unwrap();
+    assert!(doc.node(r).is_some() && doc.node(other).is_none(), "the square is back and the deletion stays");
+    assert_eq!(s.undo_labels(100).len(), steps + 1, "one step, the deletion's");
+    s.execute("edit.undo", &json!({})).unwrap();
+    let doc = s.doc().unwrap();
+    assert!(doc.node(other).is_some() && doc.node(r).is_some(), "undo takes the deletion back alone");
 }
 
 #[test]

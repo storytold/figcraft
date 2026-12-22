@@ -164,11 +164,13 @@ pub fn end(s: &mut Session) -> Result<()> {
     // A board object's text (a sticky's note) stays when emptied; the object is selected again.
     let owner = s.doc().ok().and_then(|d| crate::board::owner_of_text(d, te.id));
     let mut empty = owner.is_none() && text_of(s, te.id).map(|t| t.characters.trim().is_empty()).unwrap_or(false);
+    let mut place = None;
     if empty {
         let ds = s.ds_mut()?;
         let kept = ds.doc.clone();
         let base = ds.interaction.as_ref().map_or_else(|| kept.clone(), |it| it.doc.clone());
         let parent = kept.node(te.id).and_then(|n| n.parent);
+        place = parent.map(|p| (p, kept.index_in_parent(te.id)));
         let _ = ds.doc_mut().remove(te.id);
         // An instance's slot keeps the layers its minimum asks for: the emptied text stays.
         match parent.and_then(|p| crate::components::slot_refusal(&base, &ds.doc, p)) {
@@ -184,14 +186,21 @@ pub fn end(s: &mut Session) -> Result<()> {
         // Nothing to undo for a text box that was never filled. The gesture snapshot was taken
         // after the layer was added, so it still holds it: re-base it on the document without the
         // layer, and committing then records no step (and leaves the redo stack alone).
-        // A snapshot taken before the layer was added (the Text on a path tool, which also took
-        // the path layer away) is put back whole instead.
+        // The Text on a path tool took a path layer away for it: the path goes back where the text
+        // was, so committing records only what other edits made meanwhile (none: no step). Failing
+        // that, the gesture's snapshot is put back whole.
         let ds = s.ds_mut()?;
         let doc = ds.doc.clone();
-        if ds.interaction.as_ref().is_some_and(|it| it.doc.node(te.id).is_none()) {
-            s.cancel_interaction()?;
-        } else if let Some(it) = ds.interaction.as_mut() {
-            it.doc = doc;
+        match ds.interaction.as_mut() {
+            Some(it) if it.doc.node(te.id).is_none() => {
+                let from = it.doc.clone();
+                let back = it.replaced.zip(place).is_some_and(|(path, (parent, index))| put_back(ds.doc_mut(), &from, path, parent, index).is_ok());
+                if !back {
+                    s.cancel_interaction()?;
+                }
+            }
+            Some(it) => it.doc = doc,
+            None => {}
         }
     }
     mirror_to_variants(s, te.id)?;
@@ -201,6 +210,24 @@ pub fn end(s: &mut Session) -> Result<()> {
         ds.selection = vec![o];
     }
     ds.revision += 1;
+    Ok(())
+}
+
+/// Insert layer `id` of `from`, its children too, into `doc` under `parent` at `index`.
+fn put_back(
+    doc: &mut figcraft_doc::Document,
+    from: &figcraft_doc::Document,
+    id: NodeId,
+    parent: NodeId,
+    index: Option<usize>,
+) -> figcraft_doc::DocResult<()> {
+    for n in from.subtree(id) {
+        let Some(node) = from.node(n) else { continue };
+        let mut node = node.clone();
+        let (under, at) = if n == id { (parent, index) } else { (node.parent.unwrap_or(parent), None) };
+        node.children.clear();
+        doc.insert(node, under, at)?;
+    }
     Ok(())
 }
 

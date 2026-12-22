@@ -111,17 +111,18 @@ impl Session {
     /// (else on what it worked on before in the same file). A command that ended on another page
     /// (a batch that edits and then goes elsewhere) works where it went: only the layers it
     /// touched on that page count, and nothing from the page it left.
-    pub(crate) fn note_agent(&mut self, before: Option<Before>) {
+    /// `label`: the command's undo step's.
+    pub(crate) fn note_agent(&mut self, before: Option<Before>, label: Option<&str>) {
         let (Some(name), Ok(ds)) = (self.agent.clone(), self.ds()) else { return };
         let (uid, page) = (ds.uid, ds.page);
         let before = before.filter(|b| b.0 == uid);
         let moved = before.as_ref().is_some_and(|b| b.3 != page);
-        let now = before.and_then(|(_, doc, sel, _)| touched(&doc, &ds.doc, &sel, &ds.selection));
+        let now = before.as_ref().and_then(|(_, doc, sel, _)| touched(doc, &ds.doc, sel, &ds.selection));
         let now = if moved { Some(now.unwrap_or_default().into_iter().filter(|n| ds.doc.page_of(*n) == Some(page)).collect()) } else { now };
         let kept = self.agent_presence.take().filter(|p| p.doc == uid && p.name == name && !moved).map(|p| p.layers);
         let layers = now.or(kept).unwrap_or_default();
         self.agent_presence = Some(AgentPresence { name, doc: uid, layers, page, at: Instant::now() });
-        self.agent_follow_apply();
+        self.agent_follow_apply(before.as_ref(), label);
     }
 
     /// The agent at work at `now`, if one ran a command less than [`LINGER`] before.
@@ -183,8 +184,9 @@ impl Session {
     }
 
     /// While following: show what the agent works on, on its page, fitting it unless all of it is
-    /// in view already. An agent that only looked keeps the view where it is.
-    pub(crate) fn agent_follow_apply(&mut self) {
+    /// in view already. An agent that only looked keeps the view where it is. `before`: where the
+    /// agent's command started, and `label` its undo step's.
+    pub(crate) fn agent_follow_apply(&mut self, before: Option<&Before>, label: Option<&str>) {
         let Some(f) = self.agent_follow.take() else { return };
         // Another agent at work, or in another file: the one followed is gone, so following ends.
         let Some((layers, last)) = self.agent_presence.as_ref().filter(|p| p.doc == f.doc && p.name == f.name).map(|p| (p.layers.clone(), p.page))
@@ -224,8 +226,12 @@ impl Session {
         if shown != was {
             ds.revision += 1;
         }
-        // Typing on the page left is a step of its own, never a gesture left open.
-        self.end_left_text_session(f.doc, &doc, was.0);
+        // Typing on the page left is a step of its own, never a gesture left open; the command,
+        // made while that was open (and so in it), is a step of its own after it.
+        let (from, selection) = before.filter(|b| b.0 == f.doc).map_or_else(|| (doc.clone(), Vec::new()), |b| (b.1.clone(), b.2.clone()));
+        if self.end_left_text_session(f.doc, &from, was.0) && !Arc::ptr_eq(&from, &doc) {
+            self.record(f.doc, label, from, selection, was.0);
+        }
         // An explicit choice of file this command made counts from here only when it kept this
         // one in front; otherwise the check ends following.
         let chosen = if self.ds().is_ok_and(|d| d.uid == f.doc) { chosen } else { f.chosen };
@@ -251,7 +257,7 @@ fn follow(s: &mut Session, p: &Value) -> Result<Value> {
     let ds = s.ds()?;
     let shown = (ds.page, ds.view.cx, ds.view.cy, ds.view.zoom);
     s.agent_follow = Some(AgentFollow { name: name.clone(), doc, shown, chosen: s.document_selection_revision });
-    s.agent_follow_apply();
+    s.agent_follow_apply(None, None);
     Ok(json!({"following": true, "agent": name}))
 }
 

@@ -228,7 +228,7 @@ impl Session {
         let before = agent.and_then(|_| self.agent_before());
         let r = self.execute(id, params);
         if agent.is_some() {
-            self.note_agent(before);
+            self.note_agent(before, find_command(id).filter(|c| c.history).map(|c| c.label));
         }
         self.agent = was;
         r

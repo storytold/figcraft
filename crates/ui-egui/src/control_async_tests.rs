@@ -140,6 +140,48 @@ fn an_auto_save_held_back_by_an_edit_in_progress_says_so() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A client reading the file more often than the auto-save pause (an agent polling) neither keeps
+/// the save waiting nor hides that an edit in progress holds it back (#3925).
+#[test]
+fn reads_polled_faster_than_the_auto_save_pause_hold_neither_the_save_nor_its_warning() {
+    let dir = std::env::temp_dir().join(format!("figcraft-auto-save-polled-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("doc.figcraft");
+    let mut s = Session::new();
+    s.execute("file.saveAs", &json!({"path": file.to_string_lossy()})).unwrap();
+    s.execute("pref.autoSave", &json!({"on": true})).unwrap();
+    let mut app = FigApp::new(s, Box::new(NoServices));
+    let ctx = egui::Context::default();
+    let r = app.session.execute("shape.rectangle", &json!({"width": 10, "height": 10})).unwrap()["id"].clone();
+    let step = crate::AUTO_SAVE_SECS / 3.0;
+    let mut now = 0.0;
+    let poll = |app: &mut FigApp, now: &mut f64, until: f64| {
+        let mut said = Vec::new();
+        while *now < until && app.session.ds().unwrap().is_dirty() {
+            app.session.execute("node.get", &json!({"id": r})).unwrap();
+            app.auto_save_tick(&ctx, *now);
+            while !app.ui.auto_saving.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                app.auto_save_tick(&ctx, *now);
+            }
+            said.extend(app.ui.toast.take().map(|(t, _)| t));
+            *now += step;
+        }
+        said
+    };
+    app.session.begin_interaction("Move").unwrap();
+    let said = poll(&mut app, &mut now, crate::clock::AUTO_SAVE_BLOCKED_SECS + 1.0);
+    assert!(said.iter().any(|t| t.contains("waiting")), "the held-back save is said: {said:?}");
+    assert!(app.session.ds().unwrap().is_dirty());
+    app.session.cancel_interaction().unwrap();
+    let start = now;
+    let said = poll(&mut app, &mut now, start + crate::clock::AUTO_SAVE_BLOCKED_SECS);
+    assert!(!app.session.ds().unwrap().is_dirty(), "saved while the reads went on");
+    assert!(now - start <= crate::AUTO_SAVE_SECS + 2.0 * step, "after the pause");
+    assert!(said.iter().any(|t| t.contains("again")), "{said:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn an_auto_save_waits_for_an_agents_save_instead_of_racing_it() {
     let dir = std::env::temp_dir().join(format!("figcraft-auto-save-race-{}", std::process::id()));

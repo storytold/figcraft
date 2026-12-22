@@ -83,10 +83,16 @@ impl Session {
         if ds.preview.is_some() {
             return Err(EngineError::Disabled(label.to_string(), PREVIEW_READ_ONLY.into()));
         }
-        // Never start from where the typing of a text no longer edited began.
+        // Never start from where the typing of a text no longer edited began. Inside a group, the
+        // group's end makes the typing from before it a step of its own ([`Session::checkpointed`]).
         let (uid, doc, page) = (ds.uid, ds.doc.clone(), ds.page);
-        self.end_left_text_session(uid, &doc, page);
+        if self.group_depth == 0 {
+            self.end_left_text_session(uid, &doc, page);
+        }
         let ds = self.ds_mut()?;
+        if left_text_session(ds) {
+            ds.interaction = None;
+        }
         if ds.interaction.is_none() {
             ds.interaction = Some(Interaction {
                 label: label.to_string(),
@@ -95,6 +101,7 @@ impl Session {
                 moved_by: None,
                 settles: false,
                 edits_text: false,
+                replaced: None,
                 control_click: None,
             });
         }
@@ -105,15 +112,23 @@ impl Session {
     /// another page or tool) as one undo step on `page`, from where the typing began to `at`, the
     /// file as it was left. Left open, it would hold every later edit: none a step of its own,
     /// auto-save waiting for it, and the next gesture or a cancel going back to that start (#3925).
-    pub(crate) fn end_left_text_session(&mut self, uid: u64, at: &Arc<Document>, page: NodeId) {
-        let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid).filter(|d| left_text_session(d)) else { return };
-        let Some(it) = ds.interaction.take() else { return };
+    /// True when it ended one.
+    pub(crate) fn end_left_text_session(&mut self, uid: u64, at: &Arc<Document>, page: NodeId) -> bool {
+        let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid).filter(|d| left_text_session(d)) else { return false };
+        let Some(it) = ds.interaction.take() else { return false };
         ds.revision += 1;
+        self.record_typing(uid, it, at, page);
+        true
+    }
+
+    /// Record the typing of editing session `it` of document `uid`, up to `at` on `page`, as one undo
+    /// step, recorded (and in a live session synced) with the file shown as the typing left it: what
+    /// came after is recorded after, as a step of its own.
+    fn record_typing(&mut self, uid: u64, it: Interaction, at: &Arc<Document>, page: NodeId) {
+        let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
         if Arc::ptr_eq(&it.doc, at) || *it.doc == **at {
             return;
         }
-        // The step is the typing alone, recorded (and in a live session synced) with the file
-        // shown as the typing left it; what left it is recorded after, as a step of its own.
         let shown = (std::mem::replace(&mut ds.doc, at.clone()), std::mem::replace(&mut ds.page, page));
         self.record(uid, Some(&it.label), it.doc, it.selection, page);
         if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) {
@@ -541,36 +556,42 @@ impl Session {
             self.restore_group_checkpoint(before, label.is_none());
         } else {
             let mut changed = Vec::new();
-            let mut left = Vec::new();
+            let mut typed = Vec::new();
             let stand_ins = crate::fonts::changed_stand_ins(self);
             for saved in &before.docs {
                 let Some(ds) = self.docs.iter_mut().find(|ds| ds.uid == saved.uid) else { continue };
                 ds.history.limit = saved.limit;
                 if label.is_some() {
                     ds.history.group_step = saved.group_step;
-                    // The group left the text being edited (deleted it): typing from before it is a
-                    // step of its own, and the group's follows; a session it began is in its step.
-                    let left_session = at_root && left_text_session(ds);
-                    let began_before = |it: &Interaction| saved.interaction.as_ref().is_some_and(|b| b.edits_text && Arc::ptr_eq(&b.doc, &it.doc));
-                    if left_session && !ds.interaction.as_ref().is_some_and(began_before) {
+                    // Typing from before the group is a step of its own once the group left that
+                    // session (deleted its text, began another), and the group's follows. A session
+                    // the group began is in its step: left, it ends there; still open, it goes on
+                    // from where the group left the file.
+                    let typing = saved.interaction.as_ref().filter(|b| at_root && b.edits_text);
+                    let goes_on = ds.interaction.as_ref().is_some_and(|it| typing.is_some_and(|b| Arc::ptr_eq(&b.doc, &it.doc)));
+                    let left = at_root && left_text_session(ds);
+                    if left {
                         ds.interaction = None;
                     }
-                    let ends_typing = left_session && ds.interaction.is_some();
-                    if !Arc::ptr_eq(&saved.doc, &ds.doc) && (ds.interaction.is_none() || ends_typing) {
+                    let begun = at_root && !goes_on && ds.interaction.as_ref().is_some_and(|it| it.edits_text);
+                    if let Some(b) = typing.filter(|_| left || !goes_on) {
+                        typed.push((saved.uid, b.clone(), saved.doc.clone(), saved.page));
+                    }
+                    if !Arc::ptr_eq(&saved.doc, &ds.doc) && (ds.interaction.is_none() || begun) {
                         let doc = crate::fonts::fitted(&saved.doc, &stand_ins);
                         // Text refit to a changed stand-in alone is no edit: no step of its own.
                         if stand_ins.is_empty() || *doc != *ds.doc {
                             changed.push((saved.uid, doc, saved.selection.clone(), saved.page));
                         }
                     }
-                    ds.history.undo.truncate(saved.undo_len);
-                    if ends_typing {
-                        left.push((saved.uid, saved.doc.clone(), saved.page));
+                    if begun && let Some(it) = &mut ds.interaction {
+                        (it.doc, it.selection) = (ds.doc.clone(), ds.selection.clone());
                     }
+                    ds.history.undo.truncate(saved.undo_len);
                 }
             }
-            for (uid, at, page) in left {
-                self.end_left_text_session(uid, &at, page);
+            for (uid, it, at, page) in typed {
+                self.record_typing(uid, it, &at, page);
             }
             if let Some(label) = label {
                 for (uid, doc, selection, page) in changed {
