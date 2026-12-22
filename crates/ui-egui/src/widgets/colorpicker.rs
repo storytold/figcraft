@@ -1151,20 +1151,24 @@ fn image_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &
             let at = if rtl { lr.right_center() } else { lr.left_center() };
             ui.painter().text(at, widgets::start_align(rtl), tr(label), regular(11.0), t.text);
             let mut v = val;
-            let r = ui.add(egui::Slider::new(&mut v, -1.0..=1.0).show_value(false)).interact(Sense::click());
+            let r = ui.add(egui::Slider::new(&mut v, -1.0..=1.0).show_value(false));
             let primary = egui::PointerButton::Primary;
-            let click = r.clicked_by(primary);
+            // Keep the slider's drag capture from the press, even when the first move and release share a frame.
+            // A release and another press in one frame can also leave the same drag active.
+            let click =
+                ui.input(|i| i.pointer.button_clicked(primary)) && (r.drag_stopped() || (!r.drag_started() && ui.ctx().dragged_id() == Some(r.id)));
             // egui counts clicks across buttons. Only a primary click on this slider can
             // continue its pending interaction, including when the first click hit the thumb.
             let pending =
                 app.session.ds_mut().ok().and_then(|d| d.interaction.as_mut()).filter(|edit| edit.awaiting_double_click == Some(r.id.value()));
             // A recent click elsewhere can make egui count this slider's second click as a triple.
-            let reset = pending.is_some() && (r.double_clicked_by(primary) || r.triple_clicked_by(primary));
+            let reset =
+                pending.is_some() && click && ui.input(|i| i.pointer.button_double_clicked(primary) || i.pointer.button_triple_clicked(primary));
             if let Some(edit) = pending {
                 if reset {
                     edit.awaiting_double_click = None;
                     v = 0.0;
-                } else if r.is_pointer_button_down_on() && !r.dragged() {
+                } else if r.is_pointer_button_down_on() && ui.input(|i| i.pointer.could_any_button_be_click()) {
                     // Wait until this second press becomes a click or an independent drag.
                     v = val;
                 }
@@ -1181,7 +1185,7 @@ fn image_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &
                     _ => f.shadows = v,
                 }
                 paint.kind = PaintKind::Image(img.clone());
-                write(app, target, paint, r.is_pointer_button_down_on() || r.dragged() || click);
+                write(app, target, paint, r.is_pointer_button_down_on() || r.dragged() || r.drag_stopped() || click);
             }
             if click && !reset {
                 let _ = app.session.begin_interaction("Color");
@@ -1192,7 +1196,7 @@ fn image_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &
                     app.canvas.click_pending_since = Some(ui.input(|i| i.time));
                     ui.ctx().request_repaint();
                 }
-            } else if r.interact_pointer_pos().is_some() && ui.input(|i| i.pointer.any_released()) {
+            } else if r.drag_stopped() || reset {
                 finish(app);
             }
             r.on_hover_text(tr("Double-click to reset this adjustment"));

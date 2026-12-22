@@ -323,6 +323,23 @@ fn quick_clicks_on_different_adjustments_commit_independently() {
 }
 
 #[test]
+fn fast_slider_drag_commits_the_release_position_in_one_undo_step() {
+    let (mut u, id) = layer(true);
+    open_picker(&mut u, id, 1);
+    let track = text_center(&flat(&u.frame_output(vec![]).shapes), "Exposure") + egui::vec2(90.0, 0.0);
+    let end = egui::pos2(u.ctx.memory(|m| m.area_rect(window_id())).unwrap().right(), track.y);
+    let before = top_image(&u, id, 1).filters;
+    let depth = u.app.session.undo_depth().0;
+    let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    u.frame(vec![Event::PointerMoved(track), button(track, true)]);
+    u.frame(vec![Event::PointerMoved(end), button(end, false)]);
+    assert_eq!(top_image(&u, id, 1).filters.exposure, 1.0);
+    assert_eq!(u.app.session.undo_depth().0, depth + 1);
+    u.app.session.undo().unwrap();
+    assert_eq!(top_image(&u, id, 1).filters, before);
+}
+
+#[test]
 fn dragging_after_a_track_click_keeps_two_undo_steps() {
     let (mut u, id) = layer(true);
     open_picker(&mut u, id, 1);
