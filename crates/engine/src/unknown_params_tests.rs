@@ -122,4 +122,7 @@ fn a_guessed_command_names_the_one_meant() {
     // Nothing close: no guess.
     let e = err(&mut s, "zzz.qqqqqq", json!({}));
     assert!(e.contains("unknown command") && !e.contains("did you mean"), "{e}");
+    // An oversized id is refused without comparing it to every command (that would take minutes).
+    let e = err(&mut s, &"edit.".repeat(1 << 18), json!({}));
+    assert!(e.contains("unknown command") && !e.contains("did you mean"));
 }

@@ -448,7 +448,7 @@ fn selection_scope(doc: &Document, selection: &[NodeId]) -> (Vec<NodeId>, &'stat
 
 fn scope_arg(cmd: &str, p: &Value) -> Result<Option<String>> {
     let Some(v) = params::get(p, "scope") else { return Ok(None) };
-    let Value::String(s) = v else { return Err(bad(cmd, "`scope` must be a string")) };
+    let Value::String(s) = v else { return Err(bad_scope(cmd, &v.to_string())) };
     let s = s.trim().to_ascii_lowercase();
     if s.is_empty() {
         return Ok(None);

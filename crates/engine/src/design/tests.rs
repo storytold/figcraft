@@ -150,14 +150,15 @@ fn selection_scope_ignores_other_layers() {
 #[test]
 fn a_layer_id_as_scope_points_at_ids() {
     let mut s = Session::new();
-    let f = id(&ex(
-        &mut s,
-        "node.create",
-        json!({"type": "frame", "x": 0, "y": 0, "width": 200, "height": 100, "props": {"layout": "vertical", "gap": 13}}),
-    ));
-    let err = s.execute("design.audit", &json!({"scope": f.to_string()})).unwrap_err().to_string();
-    assert!(err.contains("`ids`"), "{err}");
-    let r = ex(&mut s, "design.audit", json!({"ids": [f]}));
+    let created =
+        ex(&mut s, "node.create", json!({"type": "frame", "x": 0, "y": 0, "width": 200, "height": 100, "props": {"layout": "vertical", "gap": 13}}));
+    let f = id(&created);
+    // The id as a result returns it (a number), and as a string.
+    for scope in [created["id"].clone(), json!(f.to_string())] {
+        let err = s.execute("design.audit", &json!({"scope": scope})).unwrap_err().to_string();
+        assert!(err.contains("`ids`"), "{scope}: {err}");
+    }
+    let r = ex(&mut s, "design.audit", json!({"ids": [created["id"]]}));
     assert!(has(&r, "spacing.off-grid"), "{r}");
 }
 

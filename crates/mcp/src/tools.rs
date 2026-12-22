@@ -890,7 +890,19 @@ fn run_command(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult
     };
     let mut params = params;
     friendly_params(&mut params);
-    exec(b, cmd, params).map(|v| ToolResult::json(&v))
+    exec(b, cmd, params).map(|v| ToolResult::json(&v)).map_err(|e| if e.starts_with("unknown command") { e + &tool_hint(cmd) } else { e })
+}
+
+/// What an unknown command's error adds when `cmd` names one of these tools in other words
+/// (`doc.inspect` is `inspect_document`): every word of the tool's name starts with one of its words.
+fn tool_hint(cmd: &str) -> String {
+    let words: Vec<String> = cmd.to_ascii_lowercase().split(['.', '_']).filter(|w| w.len() >= 3).map(str::to_owned).collect();
+    let tools = tools();
+    let found = tools.iter().filter_map(|t| t["name"].as_str()).find(|name| {
+        let parts: Vec<&str> = name.split('_').collect();
+        parts.len() == words.len() && parts.iter().all(|p| words.iter().any(|w| p.starts_with(w.as_str())))
+    });
+    found.map(|name| format!("; for this, call the `{name}` tool instead of run_command")).unwrap_or_default()
 }
 
 fn batch(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, String> {

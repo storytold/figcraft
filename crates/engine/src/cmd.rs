@@ -208,6 +208,10 @@ fn word_distance(a: &str, b: &str, groups: &[&[&str]]) -> usize {
 /// Up to three registered command ids close to the unknown `id`: a typo, a synonym of its verb
 /// or its namespace, or the namespace left out (`node.delete` → `edit.delete`).
 fn similar_commands(id: &str) -> Vec<&'static str> {
+    // No command id is this long; the cap bounds the edit-distance work for an oversized guess.
+    if id.len() > 100 {
+        return Vec::new();
+    }
     let id = id.trim().to_ascii_lowercase();
     let (ns, verb) = id.rsplit_once('.').unwrap_or(("", &id));
     let mut close: Vec<(usize, &'static str)> = all_commands()
