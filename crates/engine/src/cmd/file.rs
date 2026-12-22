@@ -53,7 +53,7 @@ pub use save::{CompletedNativeSave, PreparedNativeSave};
 pub use save::{FileSnapshot, can_be_cover, file_bytes, file_bytes_at, is_chosen_cover, thumbnail};
 use save::{cancel_saves, color_profile, mark_saved, save, save_as};
 pub use version::MAX_AUTOSAVES;
-pub(crate) use version::{add_version, keep_in_history, keeps_room_for, read_version, unique_id};
+pub(crate) use version::{add_version, keep_in_history, merge_evictions, read_version, unique_id};
 use version::{autosave, compare_versions, delete_version, restore_version, save_version, version_index, version_json, version_list};
 
 /// A new file of `kind` in a tab of its own.

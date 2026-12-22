@@ -91,6 +91,7 @@ fn autosaves_are_deleted_together_and_named_versions_stay() {
         json!({"auto": true, "olderThan": -1}),
         json!({"auto": true, "olderThan": "soon"}),
         json!({"auto": true, "olderThan": false}),
+        json!({"auto": true, "olderThan": null}),
         json!({"auto": true, "index": 0}),
         json!({"index": 0, "olderThan": 30}),
         json!({"auto": false, "olderThan": 30}),
@@ -100,7 +101,7 @@ fn autosaves_are_deleted_together_and_named_versions_stay() {
         json!({"auto": true, "ids": ["x"]}),
         json!({"ids": [0], "index": 0}),
     ] {
-        assert!(del(&mut s, bad.clone()).is_err(), "{bad}");
+        assert!(matches!(del(&mut s, bad.clone()), Err(crate::EngineError::BadParams { .. })), "{bad}");
     }
     assert!(s.ds().unwrap().preview.is_some(), "the preview stays");
     s.execute("version.exitPreview", &json!({})).unwrap();

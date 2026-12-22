@@ -59,17 +59,24 @@ pub(crate) fn add_version(ds: &mut DocState, name: &str, description: &str, auto
 /// Before the document is replaced (a restore, a merge): keep it in the history as it is, unless
 /// it is what the last version saved or restored holds and that version is still there.
 pub(crate) fn keep_in_history(ds: &mut DocState) {
-    if ds.branch_of.is_none() && !ds.in_history() {
+    if ds.branch_of.is_none() && ds.current_version().is_none() {
         add_version(ds, AUTOSAVE, "", true);
     }
 }
 
-/// Whether the history takes `named` more versions after [`keep_in_history`] without dropping
-/// what it keeps to make room for them (only older autosaves and free slots make room).
-pub(crate) fn keeps_room_for(ds: &DocState, named: usize) -> bool {
-    let keeps = usize::from(ds.branch_of.is_none() && !ds.in_history());
-    let autos = ds.versions.iter().filter(|v| v.auto).count();
-    keeps == 0 || figcraft_format::MAX_VERSIONS.saturating_sub(ds.versions.len()) + autos >= keeps + named
+/// The oldest autosaves a merge can drop to fit both designs, excluding main's checkpoint.
+pub(crate) fn merge_evictions(ds: &DocState) -> Result<Vec<usize>> {
+    let checkpoint = ds.current_version();
+    let needed = (ds.versions.len() + 1 + usize::from(checkpoint.is_none())).saturating_sub(figcraft_format::MAX_VERSIONS);
+    let evict: Vec<_> =
+        ds.versions.iter().enumerate().filter(|(_, v)| v.auto && checkpoint.is_none_or(|c| c.id != v.id)).take(needed).map(|(i, _)| i).collect();
+    if evict.len() < needed {
+        return Err(EngineError::Disabled(
+            "branch.merge".into(),
+            format!("the version history is full ({} versions): delete old versions first", figcraft_format::MAX_VERSIONS),
+        ));
+    }
+    Ok(evict)
 }
 
 /// A version of `ds`'s document as it is now, opening on the page shown.
@@ -161,7 +168,7 @@ pub(super) fn delete_version(s: &mut Session, p: &Value) -> Result<Value> {
         Some(a) => a.as_bool().ok_or_else(|| bad(CMD, "`auto` must be true or false"))?,
     };
     if !auto {
-        if get(p, "olderThan").is_some() {
+        if p.get("olderThan").is_some() {
             return Err(bad(CMD, "`olderThan` only goes with `auto: true`"));
         }
         let i = version_index(CMD, ds, p)?;
@@ -174,7 +181,7 @@ pub(super) fn delete_version(s: &mut Session, p: &Value) -> Result<Value> {
     if get(p, "id").is_some() || get(p, "index").is_some() {
         return Err(bad(CMD, "pass the version's `id` or `index`, or `auto: true`, not both"));
     }
-    let days = match get(p, "olderThan") {
+    let days = match p.get("olderThan") {
         None => 0.0,
         // A JSON number only: lenient parsing would read `false` as 0 and delete every autosave.
         Some(d) => d.as_f64().filter(|d| *d >= 0.0).ok_or_else(|| bad(CMD, "`olderThan` must be a number of days, 0 or more"))?,

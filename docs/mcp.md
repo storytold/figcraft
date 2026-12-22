@@ -2682,7 +2682,7 @@ name and the comments stay, comments on layers the version lacks staying where t
 design it replaces is first kept as an autosave unless a version of it was just saved or restored),
 `version.rename {id | index, name, description?}` (a titled autosave becomes a named version),
 `version.delete {id | index}`, `version.delete {auto: true, olderThan?}` (deletes every autosave
-at once, or with `olderThan` only those saved at least that many days ago; named versions stay;
+when the age is omitted, or those at least `olderThan` days old when given a nonnegative number; named versions stay;
 returns `{deleted}`) and
 `version.duplicate {id | index}` (opens the version's design as a new document tab, without its comment threads).
 
@@ -2708,9 +2708,9 @@ drops its oldest autosave to take a new version, and refuses one only when all 1
 `version.autosave` saves an automatic checkpoint (`auto: true`, named "Autosave") when the document
 has unsaved changes since its last version; the app runs it every 30 minutes for each open document,
 and a file keeps the newest 20 autosaves (user versions are never dropped for them). Merging a
-branch adds the main file as it was (an autosave, when it changed since its last version) and then
-`Merged “<branch>”`; it is refused while the history has no room for both without dropping the
-first. `file.versionHistory` returns the same list and opens the panel in the app.
+branch keeps the current main design in history, reusing its checkpoint when available, and adds
+`Merged “<branch>”`. If both designs cannot fit, the merge is refused and any active version preview
+stays open. `file.versionHistory` returns the same list and opens the panel in the app.
 Versions stay with the person who saved them: in a live session they aren't shared.
 
 ### Branches

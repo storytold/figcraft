@@ -500,8 +500,12 @@ impl DocState {
     }
 
     /// The document as it is now is held by a version still in the history (not deleted since).
-    pub(crate) fn in_history(&self) -> bool {
-        !self.changed_since_checkpoint() && self.checkpoint.as_ref().is_some_and(|(id, _)| self.versions.iter().any(|v| v.id == *id))
+    pub(crate) fn current_version(&self) -> Option<&figcraft_format::Version> {
+        let (id, _) = self.checkpoint.as_ref()?;
+        if self.changed_since_checkpoint() {
+            return None;
+        }
+        self.versions.iter().find(|v| v.id == *id)
     }
 
     /// Note that version `id` of the current document was just saved (or restored).

@@ -100,7 +100,11 @@ fn a_merge_never_drops_the_design_before_it_to_make_room() {
     let edited = s.doc().unwrap().nodes().count();
     assert_eq!(ok(&mut s, "version.autosave", json!({}))["saved"], true);
     ok(&mut s, "version.delete", json!({"auto": true}));
-    assert!(s.execute("branch.merge", &json!({"id": id})).is_err(), "no room for both the edit and the merge");
+    ok(&mut s, "version.preview", json!({"index": 0}));
+    let before = ok(&mut s, "version.list", json!({}));
+    assert!(s.execute("branch.merge", &json!({"id": id})).unwrap_err().to_string().contains("version history is full"));
+    assert_eq!(ok(&mut s, "version.list", json!({})), before, "the preview and history stay intact");
+    ok(&mut s, "version.exitPreview", json!({}));
     assert_eq!(names(&mut s).len(), figcraft_format::MAX_VERSIONS - 1);
     assert_eq!(s.doc().unwrap().nodes().count(), edited);
     assert_ne!(layer_name(&s, r), "On the branch");
@@ -116,6 +120,63 @@ fn a_merge_never_drops_the_design_before_it_to_make_room() {
     ok(&mut s, "version.preview", json!({"id": kept}));
     assert_eq!(s.doc().unwrap().nodes().count(), edited, "the kept version holds the edit");
     assert_ne!(layer_name(&s, r), "On the branch");
+}
+
+#[test]
+fn merging_requires_room_beyond_the_existing_checkpoint() {
+    for auto in [true, false] {
+        let (mut s, id, r) = branched();
+        ok(&mut s, "node.set", json!({"id": r, "props": {"name": "On the branch"}}));
+        ok(&mut s, "doc.switch", json!({"index": 0}));
+        for _ in 1..figcraft_format::MAX_VERSIONS - 1 {
+            ok(&mut s, "file.saveVersion", json!({}));
+        }
+        ok(&mut s, "shape.rectangle", json!({"x": 500, "y": 0, "width": 10, "height": 10}));
+        if auto {
+            assert_eq!(ok(&mut s, "version.autosave", json!({}))["saved"], true);
+        } else {
+            ok(&mut s, "file.saveVersion", json!({}));
+        }
+        let before = ok(&mut s, "version.list", json!({}));
+        let main = s.ds().unwrap().doc.clone();
+        assert!(s.execute("branch.merge", &json!({"id": id})).unwrap_err().to_string().contains("version history is full"));
+        assert_eq!(s.ds().unwrap().doc, main);
+        assert_eq!(ok(&mut s, "version.list", json!({})), before);
+    }
+}
+
+#[test]
+fn a_merge_keeps_a_restored_autosave_when_another_can_make_room() {
+    let (mut s, id, r) = branched();
+    ok(&mut s, "node.set", json!({"id": r, "props": {"name": "On the branch"}}));
+    ok(&mut s, "doc.switch", json!({"index": 0}));
+    for _ in 1..figcraft_format::MAX_VERSIONS - 2 {
+        ok(&mut s, "file.saveVersion", json!({}));
+    }
+    ok(&mut s, "shape.rectangle", json!({"x": 500, "y": 0, "width": 10, "height": 10}));
+    let edited = s.doc().unwrap().nodes().count();
+    let kept = ok(&mut s, "version.autosave", json!({}))["version"]["id"].clone();
+    ok(&mut s, "shape.rectangle", json!({"x": 520, "y": 0, "width": 10, "height": 10}));
+    assert_eq!(ok(&mut s, "version.autosave", json!({}))["saved"], true);
+    ok(&mut s, "version.restore", json!({"id": kept}));
+    ok(&mut s, "branch.merge", json!({"id": id}));
+
+    let path = std::env::temp_dir().join(format!("figcraft-merge-checkpoint-{}.figcraft", std::process::id()));
+    ok(&mut s, "file.saveAs", json!({"path": path}));
+    let mut reopened = Session::empty();
+    ok(&mut reopened, "file.open", json!({"path": path}));
+    std::fs::remove_file(path).unwrap();
+    let history = ok(&mut reopened, "version.list", json!({}));
+    let history = history.as_array().unwrap();
+    let autosaves: Vec<_> = history.iter().filter(|v| v["auto"] == true).map(|v| &v["id"]).collect();
+    assert_eq!(autosaves, [&kept]);
+    let merged = history.last().unwrap();
+    assert_eq!(merged["name"], "Merged “Explore”");
+    ok(&mut reopened, "version.preview", json!({"id": merged["id"]}));
+    assert_eq!(layer_name(&reopened, r), "On the branch");
+    ok(&mut reopened, "version.preview", json!({"id": kept}));
+    assert_ne!(layer_name(&reopened, r), "On the branch");
+    assert_eq!(reopened.doc().unwrap().nodes().count(), edited);
 }
 
 #[test]
