@@ -139,12 +139,15 @@ and code families such as SF Pro or Menlo, see `docs/file-format-parity.md`), wh
 different families (a weight installed as a family of its own), the line names each of them.
 
 Characters an installed family lacks, which draw in a fallback font, are `note:` lines, one per
-family, style, font they draw in and kind: `symbols` (single signs such as ✓ or ⅐), `letters` (a
-script the family doesn't cover, such as Chinese in a Latin font) or `emoji`. For example
-`note: "Merriweather" Regular lacks 2 characters (symbols), drawn in Segoe UI Symbol: ✓ ⅐ (in "Label")`.
+family, style, font they draw in and kind: `gaps` (single characters it lacks beside ones it has,
+such as ✓, ⅐ or a rare Latin letter), `script` (letters of a script the family has none of, such
+as Chinese in a Latin font) or `emoji`. For example
+`note: "Merriweather" Regular lacks 2 characters (gaps), drawn in Segoe UI Symbol: ✓ ⅐ (in "Label")`.
 With `--json` they are `fallbackChars: [{family, style, drawsIn, kind, chars, count, layers,
 layerCount}]` (at most 40 characters and 5 layer names each; `count` and `layerCount` are the
-totals), as `file.fontReport` lists them. Text without such characters reports nothing.
+totals), as `file.fontReport` lists them. Text without such characters reports nothing. The check
+lays out the first 20,000 text layers and keeps 256 entries at most; when it stops short,
+`fallbackCharsComplete` is `false` and a last `note:` line says there may be more.
 
 Every subcommand that reads a file also takes the public REST API file JSON (the response of
 `GET /v1/files/:key` or of its nodes endpoint, written to a `.json` file): it is imported on the fly.
@@ -362,7 +365,8 @@ created ([Step references](mcp.md#step-references) has the rules):
 
 The result lines are printed once the script is through, so none of them reports work a later step
 took back. Then each character the document's text draws in another font than its installed family
-and style is a `warning:` line on stderr, as `info` describes it. `--strict` (with `--out` ending in `.fig`, `.penpot` or `.figcraft`) refuses to save a
+and style is a `warning:` line on stderr, as `info` describes it (none when the script closed the
+last document). `--strict` (with `--out` ending in `.fig`, `.penpot` or `.figcraft`) refuses to save a
 result that would leave out or change content, as for `export`: the result lines are printed, the
 file is not written, and the command exits 1.
 

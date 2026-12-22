@@ -790,48 +790,93 @@ fn families_leave_out_fonts_the_text_does_not_draw_in() {
     }
 }
 
-/// What an installed family lacks is reported as drawn in another font, grouped by kind; what it
-/// has, and text in a family that isn't installed (reported as missing instead), isn't (#3957).
+/// A text layer named after what it shows, in `family` Regular.
+fn named_text(s: &mut Session, chars: &str, family: &str) {
+    let id = id_of(&s.execute("text.create", &json!({"text": chars, "x": 0, "y": 0})).unwrap()["id"]).unwrap();
+    let n = s.doc_mut().unwrap().get_mut(id).unwrap();
+    n.name = format!("{family}: {chars}");
+    if let NodeKind::Text(t) = &mut n.kind {
+        t.style.font_family = family.into();
+        t.style.font_style = "Regular".into();
+    }
+}
+
+/// Emoji (by how they show, whatever font draws them), a script the family has none of and a
+/// single character it lacks beside ones it has are told apart (#3957).
 #[test]
-fn reports_characters_drawn_in_another_font() {
+fn fallback_kinds_tell_emoji_scripts_and_single_gaps_apart() {
+    // A Latin font: ASCII and Latin-1 to Latin Extended-B, all but ŋ.
+    let latin = |c: char| u32::from(c) < 0x250 && c != 'ŋ';
+    let kind = |cl: &str| fallback_kind(&cl.chars().collect::<Vec<_>>(), latin);
+    for gap in ["ŋ", "✓", "⅐", "✓\u{FE0E}"] {
+        assert_eq!(kind(gap), "gaps", "{gap:?}");
+    }
+    for script in ["中", "文", "Ж", "한"] {
+        assert_eq!(kind(script), "script", "{script:?}");
+    }
+    // A pictograph, a flag, a sign shown as emoji and a keycap, as one cluster each.
+    for emoji in ["😀", "🇩🇪", "✔\u{FE0F}", "1\u{FE0F}\u{20E3}", "👩\u{200D}💻"] {
+        assert_eq!(kind(emoji), "emoji", "{emoji:?}");
+    }
+    // A Chinese font lacking one ideograph has a gap, not a script it doesn't cover.
+    assert_eq!(fallback_kind(&['文'], |c| c == '斎'), "gaps");
+}
+
+/// A document with more text than the check lays out says it's incomplete, in the report and in
+/// its lines for a person, rather than reporting nothing (#3957).
+#[test]
+fn a_fallback_check_cut_short_says_so() {
+    let mut s = Session::new();
+    named_text(&mut s, "ok", "FigCraft Missing First");
+    named_text(&mut s, "ok ✓", "FigCraft Missing Second");
+    let doc = s.doc().unwrap();
+    let all = fallback_chars_within(doc, 2, MAX_FALLBACKS);
+    assert!(all.complete && all.messages().is_empty(), "{all:?}");
+    let cut = fallback_chars_within(doc, 1, MAX_FALLBACKS);
+    assert!(!cut.complete);
+    assert!(cut.messages().last().is_some_and(|m| m.contains("there may be more")), "{:?}", cut.messages());
+}
+
+/// What an installed family lacks is listed by `file.fontReport` as drawn in another font, by
+/// kind, with the family it was set in and the one it draws in; what it has, and text in a family
+/// that isn't installed (reported as missing instead), isn't (#3957). Any Latin family this
+/// machine has will do, with the fallback fonts it has.
+#[test]
+fn the_font_report_lists_characters_drawn_in_another_font() {
     figcraft_text::scan_system_fonts();
-    let Some(own) = figcraft_text::find_face("Inter", "Regular").filter(|f| f.family == "Inter") else {
-        eprintln!("skipped: no Inter");
+    let latin = |f: &figcraft_text::Face| "Hamburgefonstiv".chars().all(|c| f.has_char(c)) && !f.has_char('中');
+    let installed = std::iter::once("Inter".to_string()).chain(figcraft_text::installed_families());
+    let Some(own) = installed.filter_map(|fam| figcraft_text::find_face(&fam, "Regular").filter(|f| f.family == fam && latin(f))).next() else {
+        eprintln!("skipped: no Latin font installed");
         return;
     };
+    let family = own.family.as_str();
+    let report = |s: &mut Session| s.execute("file.fontReport", &json!({})).unwrap();
     let mut s = Session::new();
-    let layer = |s: &mut Session, chars: &str, family: &str| {
-        let id = id_of(&s.execute("text.create", &json!({"text": chars, "x": 0, "y": 0})).unwrap()["id"]).unwrap();
-        let n = s.doc_mut().unwrap().get_mut(id).unwrap();
-        n.name = format!("{family}: {chars}");
-        if let NodeKind::Text(t) = &mut n.kind {
-            t.style.font_family = family.into();
-            t.style.font_style = "Regular".into();
-        }
-    };
-    layer(&mut s, "Hamburgefonstiv", "Inter");
-    assert!(fallback_chars(s.doc().unwrap()).is_empty(), "text without gaps reports nothing");
-    layer(&mut s, "ok ✓ ⅐ 中文", "FigCraft Missing Gaps");
-    assert!(fallback_chars(s.doc().unwrap()).is_empty(), "a missing family's text is reported as missing");
+    named_text(&mut s, "Hamburgefonstiv", family);
+    named_text(&mut s, "ok ✓ ⅐ 中文 😀", "FigCraft Missing Gaps");
+    let quiet = report(&mut s);
+    assert_eq!((&quiet["fallbackChars"], &quiet["fallbackCharsComplete"]), (&json!([]), &json!(true)), "text without gaps reports nothing");
 
-    layer(&mut s, "ok ✓ ⅐ 中文", "Inter");
-    let report = fallback_chars(s.doc().unwrap());
+    named_text(&mut s, "ok ✓ ⅐ 中文 😀", family);
+    let listed = report(&mut s)["fallbackChars"].as_array().cloned().unwrap_or_default();
     let others: Vec<_> = {
         let mut db = figcraft_text::db().write().unwrap();
         let mut faces = db.fallbacks_for("Regular");
         faces.extend(db.emoji_fallbacks());
         faces
     };
-    for c in ['o', 'k', '✓', '⅐', '中', '文'] {
-        let entry = report.iter().find(|f| f.chars.contains(&c.to_string()));
+    for (c, kind) in [('o', ""), ('k', ""), ('✓', "gaps"), ('⅐', "gaps"), ('中', "script"), ('文', "script"), ('😀', "emoji")] {
+        let entry = listed.iter().find(|f| f["chars"].as_array().is_some_and(|cs| cs.contains(&json!(c.to_string()))));
         let drawn_elsewhere = !own.has_char(c) && others.iter().any(|f| f.has_char(c));
-        assert_eq!(entry.is_some(), drawn_elsewhere, "{c:?} in {report:?}");
+        assert_eq!(entry.is_some(), drawn_elsewhere, "{c:?} in {listed:?}");
         let Some(entry) = entry else { continue };
-        assert_eq!((entry.family.as_str(), entry.style.as_str()), ("Inter", "Regular"));
-        assert_ne!(entry.draws_in, "Inter");
-        assert_eq!(entry.layers, ["Inter: ok ✓ ⅐ 中文"]);
-        // A script the family lacks is told apart from a single sign.
-        assert_ne!(entry.kind, if c == '中' || c == '文' { "symbols" } else { "letters" }, "{entry:?}");
-        assert!(entry.message().contains(&c.to_string()) && entry.message().contains(&entry.draws_in), "{}", entry.message());
+        assert_eq!((&entry["family"], &entry["style"], &entry["kind"]), (&json!(family), &json!("Regular"), &json!(kind)), "{c:?}");
+        assert!(entry["drawsIn"].as_str().is_some_and(|f| !f.is_empty() && f != family), "{entry}");
+        assert_eq!(entry["layers"], json!([format!("{family}: ok ✓ ⅐ 中文 😀")]));
+    }
+    // The line for a person names each character and the font it draws in.
+    for f in &fallback_chars(s.doc().unwrap()).found {
+        assert!(f.chars.iter().all(|c| f.message().contains(c.as_str())) && f.message().contains(&f.draws_in), "{}", f.message());
     }
 }
