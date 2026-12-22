@@ -424,10 +424,16 @@ figcraft-cli render in/doc.figcraft -o ./escaped.png \
 This is for driving the CLI from a script or an agent that should not reach the rest of the disk;
 the flags leave the output identical when nothing strays outside the roots.
 
-### `commands [--json] [--filter TEXT]`
+### `commands [ID]... [--all] [--json] [--filter TEXT]`
 
-Every command with its label, shortcut, undoable flag (`*`) and parameter docs; `--json` for
-machines.
+Without arguments, an overview short enough to read whole: every command id, one line per prefix
+(`node: create (Create layer), …`), with its label where that says more than the id.
+`commands node.create node.set` shows those commands with their label, shortcut, undoable flag
+(`*`) and parameter docs; an unknown id exits 1 and names the ids it may have meant.
+`--filter TEXT` finds the commands whose id or label contains the text, or else whose parameter docs
+do: up to 10 matches are shown with their parameters, more as one line each (id and label).
+`--all` shows every command with its parameters, and `--json` the same for machines (both filter by
+id, label and parameter docs).
 
 ### `mcp [--headless | --attach PORT | --when-closed launch|headless|error] [--automation-read-root DIR]… [--automation-write-root DIR]… [--automation-allow-server URL]…`
 
