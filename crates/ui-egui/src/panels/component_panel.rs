@@ -1391,7 +1391,7 @@ pub(crate) fn swap_dropdown(
 }
 
 /// A component menu's groups: a heading (or none) and its components (id, name).
-type CompGroups<'a, T> = Vec<(Option<&'a str>, Vec<(T, &'a str)>)>;
+pub(crate) type CompGroups<'a, T> = Vec<(Option<&'a str>, Vec<(T, &'a str)>)>;
 
 /// A component a swap or slot menu offers: a local one, or one of an enabled library (its id
 /// and the component's id there).
@@ -1477,7 +1477,7 @@ fn component_menu<'a, T: Copy>(
 /// [`component_menu`], with `footer` (rows such as commands) under the list, in place while the
 /// list scrolls. With `keep_open` picking a component (by click or Enter) leaves the menu open, so
 /// that several can be ticked in a row.
-fn component_menu_with<'a, T: Copy>(
+pub(crate) fn component_menu_with<'a, T: Copy>(
     ui: &Ui,
     field: &egui::Response,
     width: f32,

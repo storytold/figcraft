@@ -118,12 +118,15 @@ pub struct DevUi {
 }
 
 /// The component playground of the Inspect tab: the layer it is for, the property values tried
-/// there, and what they gave (for the document, layer, values and language it was made from).
+/// there, and what they gave (for the document, layer, values and language it was made from); the
+/// values last shown, which a refused value goes back to, and why it was refused.
 #[derive(Default)]
 struct Playground {
     target: Option<NodeId>,
     values: serde_json::Map<String, serde_json::Value>,
     shown: Option<(PlayKey, Played)>,
+    good: serde_json::Map<String, serde_json::Value>,
+    refused: Option<String>,
 }
 
 type PlayKey = (u64, u64, NodeId, String, CodeLang);
@@ -443,11 +446,27 @@ pub fn playground_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: Nod
     }
     let key: PlayKey = (uid, revision, id, serde_json::Value::Object(play.values.clone()).to_string(), lang);
     if play.shown.as_ref().is_none_or(|(k, _)| *k != key) {
+        let built = match figcraft_engine::playground::build(doc, id, &play.values) {
+            Ok(b) => {
+                play.refused = None;
+                Ok(b)
+            }
+            // A value just tried is refused: say why, and keep what was shown before.
+            Err(e) if play.values != play.good => {
+                play.refused = Some(e.to_string());
+                play.values = play.good.clone();
+                figcraft_engine::playground::build(doc, id, &play.values)
+            }
+            Err(e) => Err(e),
+        }
         // Values the component no longer takes (a property renamed or removed) are dropped.
-        let built = figcraft_engine::playground::build(doc, id, &play.values).or_else(|_| {
+        .or_else(|_| {
             play.values.clear();
             figcraft_engine::playground::build(doc, id, &play.values)
         });
+        if built.is_ok() {
+            play.good = play.values.clone();
+        }
         let played = built.ok().map(|(copy, inst)| Played {
             preview: crate::assets_panel::thumbnail(ui.ctx(), &copy, inst, 416.0),
             properties: figcraft_engine::playground::properties(&copy, inst)["properties"].as_array().cloned().unwrap_or_default(),
@@ -530,6 +549,12 @@ pub fn playground_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: Nod
             _ => {}
         }
     }
+    if let Some(why) = &play.refused {
+        egui::Frame::NONE.inner_margin(egui::Margin::symmetric(PAD as i8, 6)).show(ui, |ui| {
+            let r = ui.add(egui::Label::new(egui::RichText::new(why).font(regular(11.0)).color(t.danger)).wrap());
+            crate::a11y::announce(&r, why);
+        });
+    }
     widgets::note(ui, tr("What you try here changes this preview and the code below, not the file"), t.text_secondary);
     let code = tried.then(|| shown.code.clone());
     let play = &mut app.ui.dev.playground;
@@ -555,9 +580,10 @@ fn try_slot(values: &mut serde_json::Map<String, serde_json::Value>, k: String, 
 }
 
 /// The playground's dropdown for slot property `p`, tried with `tried` (a component's id, `null`
-/// for empty, or nothing for the main's default content): its menu lists the slot's preferred
-/// components, then every component in the file (as the Design panel's slot menu does), then Empty
-/// and Default content. The pick: `Some(value)` to try, `None` to go back to the default content.
+/// for empty, or nothing for the main's default content): its searchable menu lists the slot's
+/// preferred components, then (unless it takes only those) every component in the file, as the
+/// Design panel's slot menu does, with Empty and Default content below them. The pick:
+/// `Some(value)` to try, `None` to go back to the default content.
 fn slot_dropdown(
     ui: &mut Ui,
     doc: &Document,
@@ -567,7 +593,6 @@ fn slot_dropdown(
     w: f32,
     name: &str,
 ) -> Option<Option<serde_json::Value>> {
-    let t = Tokens::get(ui.ctx());
     let tried_comp = tried.and_then(figcraft_engine::params::id_of).filter(|c| doc.contains(*c));
     let label = match (tried, tried_comp) {
         (_, Some(c)) => doc.node(c).map(|n| n.name.clone()).unwrap_or_default(),
@@ -577,49 +602,34 @@ fn slot_dropdown(
     };
     let resp = widgets::dropdown(ui, &label, w, Some(Icon::Slot));
     crate::a11y::combo(&resp, name, &label, crate::a11y::menu_open(&resp));
-    let preferred: Vec<(NodeId, &str)> = p["preferred"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(figcraft_engine::params::id_of)
-        .filter_map(|c| doc.node(c).map(|n| (c, n.name.as_str())))
-        .collect();
-    let all: Vec<(NodeId, &str)> = comps.iter().map(|(c, n)| (*c, n.as_str())).collect();
-    let mut pick = None;
-    menu_popup(&resp).width(w.max(200.0)).show(|ui| {
-        let heading = |ui: &mut Ui, text: &str| ui.label(egui::RichText::new(text).font(semibold(11.0)).color(t.text_secondary));
-        let mut comp = None;
-        if !preferred.is_empty() {
-            heading(ui, tr("Preferred"));
-            comp = check_rows(ui, &preferred, tried_comp);
+    let groups = || {
+        let preferred = p["preferred"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(figcraft_engine::params::id_of)
+            .filter_map(|c| doc.node(c).map(|n| (c, n.name.as_str())))
+            .collect();
+        let mut groups: crate::component_panel::CompGroups<NodeId> = vec![(Some(tr("Preferred")), preferred)];
+        if p["preferredOnly"].as_bool() != Some(true) {
+            groups.push((Some(tr("All components")), comps.iter().map(|(c, n)| (*c, n.as_str())).collect()));
         }
-        heading(ui, tr("All components"));
-        comp = egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| check_rows(ui, &all, tried_comp)).inner.or(comp);
-        pick = comp.map(|c| Some(json!(c.0)));
-        ui.separator();
+        groups
+    };
+    let mut pick = None;
+    let footer = |ui: &mut Ui| {
         if menu_check(ui, tried.is_some() && tried_comp.is_none(), tr("Empty"), "") {
             pick = Some(Some(serde_json::Value::Null));
+            ui.close();
         }
         if menu_check(ui, tried.is_none(), tr("Default content"), "") {
             pick = Some(None);
-        }
-        if pick.is_some() {
             ui.close();
         }
-    });
+    };
+    let comp = crate::component_panel::component_menu_with(ui, &resp, w.max(200.0), groups, |c| tried_comp == Some(c), false, Some(footer));
     // Picking what is tried already picks nothing.
-    pick.filter(|v: &Option<serde_json::Value>| v.as_ref() != tried)
-}
-
-/// A menu row for each of `comps` (id, name), `tried` ticked; the one clicked.
-fn check_rows(ui: &mut Ui, comps: &[(NodeId, &str)], tried: Option<NodeId>) -> Option<NodeId> {
-    let mut clicked = None;
-    for &(c, name) in comps {
-        if menu_check(ui, tried == Some(c), name, "") {
-            clicked = Some(c);
-        }
-    }
-    clicked
+    comp.map(|c| Some(json!(c.0))).or(pick).filter(|v| v.as_ref() != tried)
 }
 
 /// Connect to code for the selected component, set or instance (its main), in the Code section's

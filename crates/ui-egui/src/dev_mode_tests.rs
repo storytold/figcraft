@@ -1,6 +1,7 @@
 //! Dev Mode in the UI, driven headless (the harness is `present_tests`'): the compare view opens
 //! from `dev.compare {show}`, switches to the overlay and closes with Escape before the focus view
-//! does; the focus view's Escape; the annotation filter; the playground's instance-swap menu.
+//! does; the focus view's Escape; the annotation filter; the playground's instance-swap and slot
+//! menus.
 
 use egui::accesskit::{Node, Role};
 use egui::{Event, Key, MouseWheelUnit, Pos2, TouchPhase, pos2, vec2};
@@ -195,6 +196,67 @@ fn the_playground_swaps_an_instance_in_the_preview_only() {
     assert_eq!(u.app.session.undo_depth(), undo);
     let props = u.app.session.execute("component.properties", &json!({"id": inst})).unwrap();
     assert_eq!(props["properties"][0]["value"], json!(heart.0), "{star:?}");
+}
+
+/// A "Card" component whose "Content" frame is a slot holding a rectangle, "Chip", "Badge" and
+/// "Ring" components, and an instance of the card selected in the Inspect tab. Returns (ui, card,
+/// badge, ring).
+fn slot_setup() -> (crate::layers_drag_tests::Ui, NodeId, NodeId, NodeId) {
+    let mut s = Session::new();
+    let comp = |s: &mut Session, name: &str, x: i32| {
+        let f = id(&s.execute("frame.create", &json!({"x": x, "y": 0, "width": 40, "height": 20, "name": name})).unwrap());
+        id(&s.execute("component.create", &json!({"ids": [f]})).unwrap())
+    };
+    let (_, badge, ring) = (comp(&mut s, "Chip", 0), comp(&mut s, "Badge", 60), comp(&mut s, "Ring", 120));
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 100, "width": 300, "height": 200, "name": "Card"})).unwrap());
+    let content = id(&s.execute("frame.create", &json!({"x": 10, "y": 150, "width": 280, "height": 140, "parent": f, "name": "Content"})).unwrap());
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 150, "width": 100, "height": 40, "parent": content})).unwrap();
+    let card = id(&s.execute("component.create", &json!({"ids": [f]})).unwrap());
+    s.execute("component.makeSlot", &json!({"id": content})).unwrap();
+    let inst = id(&s.execute("instance.create", &json!({"component": card, "x": 0, "y": 400})).unwrap());
+    s.execute("select.set", &json!({"ids": [inst]})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    u.app.ui.right_tab = crate::RightTab::Inspect;
+    u.ctx.enable_accesskit();
+    (u, card, badge, ring)
+}
+
+#[test]
+fn the_playground_slot_menu_searches_and_keeps_what_was_tried_when_a_pick_is_refused() {
+    use crate::component_swap_search_tests::{key, shown, typed};
+    let (mut u, card, badge, ring) = slot_setup();
+    let doc = u.app.session.ds().unwrap().doc.clone();
+    let combo = playground_combo(&mut u, "Content").expect("the playground has a dropdown for the slot");
+    assert_eq!(combo.value(), Some("Default content"));
+    let before: Vec<Pos2> = tree(&mut u).iter().filter(|n| n.label().is_some()).map(centre).collect();
+    // Search by keyboard: the search field has it once the menu opens.
+    click(&mut u, centre(&combo));
+    assert!(shown(&mut u, &before, "Chip") && shown(&mut u, &before, "Badge") && shown(&mut u, &before, "Empty"));
+    typed(&mut u, "chi");
+    assert!(!shown(&mut u, &before, "Badge"), "filtered out");
+    key(&mut u, Key::Enter);
+    assert_eq!(playground_combo(&mut u, "Content").unwrap().value(), Some("Chip"));
+    assert!(std::sync::Arc::ptr_eq(&doc, &u.app.session.ds().unwrap().doc), "the file isn't touched");
+    // A pick that can't be tried (the badge is deleted before its preview is made) says why and
+    // keeps what was tried before.
+    let refusal = |u: &mut crate::layers_drag_tests::Ui| {
+        tree(u).into_iter().find(|n| n.role() == Role::Status && n.label().is_some_and(|l| l.contains("`Content`")))
+    };
+    assert!(refusal(&mut u).is_none());
+    let at = centre(&playground_combo(&mut u, "Content").unwrap());
+    click(&mut u, at);
+    let item = tree(&mut u).into_iter().find(|n| n.label() == Some("Badge") && !before.contains(&centre(n))).expect("Badge in the menu");
+    click(&mut u, centre(&item));
+    let selection = u.app.session.selection().to_vec();
+    u.app.session.execute("edit.delete", &json!({"ids": [badge]})).unwrap();
+    u.app.session.execute("select.set", &json!({"ids": selection})).unwrap();
+    assert!(refusal(&mut u).is_some(), "the reason is shown");
+    assert_eq!(playground_combo(&mut u, "Content").unwrap().value(), Some("Chip"), "the chip stays");
+    // A slot that takes only its preferred components lists only those.
+    u.app.session.execute("component.editProperty", &json!({"id": card, "name": "Content", "preferred": [ring], "preferredOnly": true})).unwrap();
+    let at = centre(&playground_combo(&mut u, "Content").unwrap());
+    click(&mut u, at);
+    assert!(shown(&mut u, &before, "Ring") && !shown(&mut u, &before, "Chip"));
 }
 
 #[test]

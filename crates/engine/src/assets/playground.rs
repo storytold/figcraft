@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 
 use crate::cmd::CommandSpec;
 use crate::codegen::CodeLang;
-use crate::components::{SLOT, slots_of, variant_set};
+use crate::components::{SLOT, prop_list, slots_of, takes_value, variant_options, variant_set};
 use crate::params::{get, id_of, num, string, targets};
 use crate::{EngineError, Result, Session, bad, spec};
 
@@ -43,20 +43,42 @@ pub fn build(doc: &Document, target: NodeId, values: &Map<String, Value>) -> Res
         _ => Map::new(),
     };
     all.extend(values.clone());
-    // Slots hold content rather than a value: they are filled once the variant is in place.
-    let slot_names: BTreeSet<String> = slots_of(doc, variant_set(doc, comp).unwrap_or(comp)).into_iter().map(|(_, n)| n).collect();
-    let slots = slot_names
-        .into_iter()
-        .filter_map(|name| all.remove(&name).map(|v| (name, v)))
-        .map(|(name, v)| slot_content(doc, &name, &v).map(|c| (name, c)))
-        .collect::<Result<Vec<_>>>()?;
-    if !all.is_empty() {
-        s.execute("instance.setProperties", &json!({"ids": [inst], "properties": all})).map_err(|e| bad(cmd, e.to_string()))?;
+    // The variant first: which names are its slots depends on it (variants combined from separate
+    // components can use one name for a slot in one and for another property in the other).
+    let set = variant_set(doc, comp).unwrap_or(comp);
+    let variant_names: BTreeSet<String> = variant_options(doc, set).into_iter().map(|(k, _)| k).collect();
+    let (variants, mut rest): (Map<String, Value>, Map<String, Value>) = all.into_iter().partition(|(k, _)| variant_names.contains(k));
+    set_properties(&mut s, inst, variants)?;
+    let variant = match s.doc()?.node(inst).map(|n| &n.kind) {
+        Some(NodeKind::Instance { component, .. }) => *component,
+        _ => comp,
+    };
+    let props: BTreeSet<String> = prop_list(doc, variant).into_iter().filter(|(_, d)| takes_value(d)).map(|(k, _)| k).collect();
+    let own: BTreeSet<String> = slots_of(s.doc()?, inst).into_iter().map(|(_, n)| n).collect();
+    // Slots hold content rather than a value: they are filled once the other properties are set.
+    // Only with what is tried: what an instance holds under a slot's name is another variant's value.
+    let mut slots = Vec::new();
+    for name in slots_of(doc, set).into_iter().map(|(_, n)| n).filter(|n| !props.contains(n)).collect::<BTreeSet<_>>() {
+        if let Some(v) = rest.remove(&name).filter(|_| values.contains_key(&name)) {
+            let content = slot_content(doc, &name, &v)?;
+            if own.contains(&name) {
+                slots.push((name, content));
+            }
+        }
     }
+    set_properties(&mut s, inst, rest)?;
     for (name, content) in slots {
         fill_slot(&mut s, inst, &name, content)?;
     }
     Ok((s.doc()?.clone(), inst))
+}
+
+/// Set the playground's instance `inst` to `values` (none: nothing to do).
+fn set_properties(s: &mut Session, inst: NodeId, values: Map<String, Value>) -> Result<()> {
+    if !values.is_empty() {
+        s.execute("instance.setProperties", &json!({"ids": [inst], "properties": values})).map_err(|e| bad("component.playground", e.to_string()))?;
+    }
+    Ok(())
 }
 
 /// Fill slot `name` of the playground's instance `inst` with one instance of component `content`,

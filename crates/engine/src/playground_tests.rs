@@ -263,6 +263,47 @@ fn a_slot_value_waits_for_a_variant_that_has_the_slot() {
 }
 
 #[test]
+fn a_name_is_a_slot_only_in_the_variants_that_have_it_as_one() {
+    let mut s = Session::new();
+    let (_, chip, _) = card(&mut s);
+    // A "Tile" set combined from two components that both have a "Content": Kind=Text a text
+    // property, Kind=Slot a slot.
+    let mut comps = Vec::new();
+    for (i, kind) in ["Text", "Slot"].into_iter().enumerate() {
+        let f = id(run(&mut s, "frame.create", json!({"x": 1000 + 400 * i, "y": 0, "width": 300, "height": 200, "name": format!("Kind={kind}")})));
+        let c = if kind == "Text" {
+            let label = id(run(&mut s, "text.create", json!({"text": "Hello", "x": 10, "y": 10, "parent": f, "name": "Label"})));
+            let c = id(run(&mut s, "component.create", json!({"ids": [f]})));
+            run(&mut s, "component.addProperty", json!({"id": c, "name": "Content", "type": "text", "default": "Hello"}));
+            run(&mut s, "component.bindProperty", json!({"id": label, "property": "Content", "field": "characters"}));
+            c
+        } else {
+            let body = id(run(&mut s, "frame.create", json!({"x": 10, "y": 10, "width": 200, "height": 100, "parent": f, "name": "Content"})));
+            let c = id(run(&mut s, "component.create", json!({"ids": [f]})));
+            run(&mut s, "component.makeSlot", json!({"id": body}));
+            c
+        };
+        comps.push(c);
+    }
+    let set = id(run(&mut s, "component.combineVariants", json!({"ids": comps})));
+    let before = s.ds().unwrap().doc.clone();
+    let text = run(&mut s, "component.playground", json!({"id": set, "properties": {"Kind": "Text", "Content": "Hi"}}));
+    assert_eq!(value(&text, "Content"), &json!("Hi"), "a text property on the variant that has one");
+    let filled = run(&mut s, "component.playground", json!({"id": set, "properties": {"Kind": "Slot", "Content": chip}}));
+    assert_eq!((value(&filled, "Content")["edited"].clone(), value(&filled, "Content")["layers"].clone()), (json!(true), json!(1)));
+    let refused = s.execute("component.playground", &json!({"id": set, "properties": {"Kind": "Slot", "Content": "Hi"}}));
+    assert!(refused.is_err_and(|e| e.to_string().contains("`Content`")), "text is no component for the slot");
+    assert!(Arc::ptr_eq(&before, &s.ds().unwrap().doc));
+    // An instance of Kind=Text holding its own text tries Kind=Slot with the slot's default content.
+    let inst = id(run(&mut s, "instance.create", json!({"component": comps[0], "x": 1000, "y": 600})));
+    run(&mut s, "instance.setProperties", json!({"ids": [inst], "properties": {"Content": "Bye"}}));
+    let before = s.ds().unwrap().doc.clone();
+    let switched = run(&mut s, "component.playground", json!({"id": inst, "properties": {"Kind": "Slot"}}));
+    assert_eq!(value(&switched, "Content")["edited"], json!(false), "the text is no slot content");
+    assert!(Arc::ptr_eq(&before, &s.ds().unwrap().doc));
+}
+
+#[test]
 fn a_slot_refuses_what_is_no_component() {
     let mut s = Session::new();
     let (_, chip, inst) = card(&mut s);
