@@ -94,17 +94,29 @@ fn template_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let names = || TEMPLATES.iter().map(|t| t.id).collect::<Vec<_>>().join(", ");
     let name = string(p, "name").ok_or_else(|| bad(cmd, format!("`name` is one of {}", names())))?;
     let t = find(&name).ok_or_else(|| bad(cmd, format!("no template `{name}`: one of {}", names())))?;
+    let at = top_left(cmd, s, p, t.size)?;
+    let made = build(s, at, t.make)?;
+    Ok(json!({"name": t.id, "ids": made}))
+}
+
+/// Where something `size` big goes: its top-left at `x`, `y` in the params, else centred in the view.
+pub(crate) fn top_left(cmd: &str, s: &Session, p: &Value, size: (f64, f64)) -> Result<(f64, f64)> {
     let view = &s.ds()?.view;
-    let at = (num(p, "x").unwrap_or(view.cx - t.size.0 / 2.0), num(p, "y").unwrap_or(view.cy - t.size.1 / 2.0));
+    let at = (num(p, "x").unwrap_or(view.cx - size.0 / 2.0), num(p, "y").unwrap_or(view.cy - size.1 / 2.0));
     if !(at.0.is_finite() && at.1.is_finite()) {
         return Err(bad(cmd, "`x` and `y` are finite numbers"));
     }
+    Ok(at)
+}
+
+/// Runs `make` with a [`Builder`] placing from `at` on the page; what it placed, selected.
+pub(crate) fn build(s: &mut Session, at: (f64, f64), make: impl FnOnce(&mut Builder) -> Result<()>) -> Result<Vec<NodeId>> {
     let page = s.page()?;
     let mut b = Builder { s, page, at, made: Vec::new() };
-    (t.make)(&mut b)?;
+    make(&mut b)?;
     let made = b.made;
     s.set_selection(made.clone());
-    Ok(json!({"name": t.id, "ids": made}))
+    Ok(made)
 }
 
 /// A board with template `id` at the page's origin and nothing else (the picker's previews).
@@ -118,8 +130,8 @@ pub fn preview(id: &str) -> Result<Document> {
 
 /// Places a template's objects: positions are from its top-left (`at` on the page), or inside the
 /// section they go in.
-struct Builder<'a> {
-    s: &'a mut Session,
+pub(crate) struct Builder<'a> {
+    pub(crate) s: &'a mut Session,
     page: NodeId,
     at: (f64, f64),
     /// What it placed on the page.
@@ -135,7 +147,7 @@ impl Builder<'_> {
     }
 
     /// A layer on the page at (`x`, `y`) from the template's corner.
-    fn top(&mut self, cmd: &str, x: f64, y: f64, p: Value) -> Result<NodeId> {
+    pub(crate) fn top(&mut self, cmd: &str, x: f64, y: f64, p: Value) -> Result<NodeId> {
         let id = self.run(cmd, placed(p, self.page, (self.at.0 + x, self.at.1 + y)))?;
         self.made.push(id);
         Ok(id)
@@ -162,7 +174,7 @@ impl Builder<'_> {
         self.top("board.shape", x, y, json!({"shape": shape, "width": w, "height": h, "text": text, "color": color}))
     }
 
-    fn connector(&mut self, from: NodeId, to: NodeId, extra: Value) -> Result<NodeId> {
+    pub(crate) fn connector(&mut self, from: NodeId, to: NodeId, extra: Value) -> Result<NodeId> {
         let id = self.run("board.connector", with(extra, [("from", json!(from)), ("to", json!(to))]))?;
         self.made.push(id);
         Ok(id)

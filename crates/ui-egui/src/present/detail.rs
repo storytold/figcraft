@@ -5,14 +5,14 @@
 
 use figcraft_doc::{Document, NodeId};
 
-/// What to render: `rect` (page units) of the frame `id` at `scale` pixels a unit, `time` seconds
-/// into its animated GIFs.
+/// What to render: `rect` (page units) of the frame `id` at `scale` pixels a unit, `live.time`
+/// seconds into its animated GIFs, with its code shaders reading `live`.
 pub(super) struct Ask {
     pub doc: Document,
     pub id: NodeId,
     pub rect: figcraft_geom::Rect,
     pub scale: f64,
-    pub time: f64,
+    pub live: figcraft_render::Live,
 }
 
 /// A detail asked for: its request number, frame, key (see `FrameTex`) and the page area it covers.
@@ -34,7 +34,7 @@ pub(super) struct Answer {
 
 fn render(ask: &Ask) -> Option<egui::ColorImage> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let pix = figcraft_render::render_area_at(&ask.doc, &[ask.id], ask.rect, ask.scale, ask.time)?;
+        let pix = figcraft_render::render_area_at(&ask.doc, &[ask.id], ask.rect, ask.scale, ask.live)?;
         Some(crate::render_worker::screen_image(&pix, ask.doc.color_profile))
     }))
     .ok()
@@ -77,7 +77,7 @@ impl DetailWorker {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn with_render(ctx: &egui::Context, render: impl Fn(&Ask) -> Option<egui::ColorImage> + Send + 'static) -> Self {
+    pub(super) fn with_render(ctx: &egui::Context, render: impl Fn(&Ask) -> Option<egui::ColorImage> + Send + 'static) -> Self {
         let slot = Slot::default();
         let (done, rx) = std::sync::mpsc::channel();
         let (ctx, viewport, asks) = (ctx.clone(), ctx.viewport_id(), slot.clone());
@@ -126,6 +126,11 @@ impl DetailWorker {
             self.done = Some(Answer { seq: self.submitted, image: render(&ask) });
         }
         self.submitted
+    }
+
+    /// Whether request `seq`'s answer is still to come (as of the last poll).
+    pub fn waiting(&self, seq: u64) -> bool {
+        self.answered < seq
     }
 
     /// The newest answer finished since the last poll.
@@ -181,18 +186,24 @@ mod tests {
         let (started_tx, started) = mpsc::channel();
         let (go, go_rx) = mpsc::channel::<()>();
         let mut worker = DetailWorker::with_render(&egui::Context::default(), move |ask: &Ask| {
-            let _ = started_tx.send(ask.time);
+            let _ = started_tx.send(ask.live.time);
             let _ = go_rx.recv();
             None
         });
         let doc = Document::new("detail");
-        let ask = |time| Ask { doc: doc.clone(), id: doc.pages[0], rect: figcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0), scale: 1.0, time };
+        let ask = |time| Ask {
+            doc: doc.clone(),
+            id: doc.pages[0],
+            rect: figcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0),
+            scale: 1.0,
+            live: figcraft_render::Live { time, pointer: None },
+        };
         worker.submit(ask(1.0));
         assert_eq!(started.recv_timeout(Duration::from_secs(60)), Ok(1.0), "the first render is busy");
         for t in [2.0, 3.0, 4.0] {
             worker.submit(ask(t));
         }
-        assert!(lock(&worker.slot).next.as_ref().is_some_and(|(seq, a)| *seq == 4 && a.time == 4.0), "only the newest waits");
+        assert!(lock(&worker.slot).next.as_ref().is_some_and(|(seq, a)| *seq == 4 && a.live.time == 4.0), "only the newest waits");
         go.send(()).unwrap();
         go.send(()).unwrap();
         assert_eq!(started.recv_timeout(Duration::from_secs(60)), Ok(4.0), "the newest is rendered next");

@@ -414,3 +414,37 @@ fn a_gradient_over_condensed_lines_is_laid_out_over_the_whole_layer() {
     let matrices: Vec<&str> = raw.split("/Matrix[").skip(1).filter_map(|s| s.split(']').next()).collect();
     assert!(!matrices.is_empty() && matrices.iter().all(|m| *m == matrices[0]), "{matrices:?}");
 }
+
+#[test]
+fn a_dynamic_stroke_is_written_point_for_point_as_the_canvas_draws_it() {
+    let mut d = Document::new("t");
+    let p = d.first_page().unwrap();
+    let r = d.create(p, NodeKind::Line, "L", 10.0, 20.0, 30.0, 0.0).unwrap();
+    let n = d.get_mut(r).unwrap();
+    n.strokes = vec![Paint::solid(Color::BLACK)];
+    n.stroke.weight = 2.0;
+    n.stroke.dynamic = Some(Box::new(figcraft_doc::DynamicStroke { frequency: 10.0, wiggle: 2.0, smoothing: 0.5 }));
+    let content = inflated(&export_nodes_pdf(&d, &[r]).unwrap());
+    // The numbers of the path the stroke fills: from its first move to its close.
+    let path = content.split(" rg ").nth(1).and_then(|s| s.split("\nh").next()).unwrap();
+    let written: Vec<f64> = path.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+    let (area, _) = figcraft_render::stroke_fill(&d, d.node(r).unwrap()).unwrap();
+    use figcraft_geom::kurbo::PathEl;
+    let drawn: Vec<f64> = area
+        .elements()
+        .iter()
+        .flat_map(|e| match *e {
+            PathEl::MoveTo(p) | PathEl::LineTo(p) => vec![p],
+            PathEl::QuadTo(a, b) => vec![a, b],
+            PathEl::CurveTo(a, b, c) => vec![a, b, c],
+            PathEl::ClosePath => vec![],
+        })
+        .flat_map(|p| [p.x, p.y])
+        .collect();
+    assert_eq!(written.len(), drawn.len(), "{path}");
+    // The same points, moved by the page's placement only.
+    let (dx, dy) = (written[0] - drawn[0], written[1] - drawn[1]);
+    for (w, c) in written.chunks(2).zip(drawn.chunks(2)) {
+        assert!((w[0] - c[0] - dx).abs() < 1e-3 && (w[1] - c[1] - dy).abs() < 1e-3, "{w:?} against {c:?}");
+    }
+}

@@ -3,9 +3,10 @@
 use std::collections::HashMap;
 
 use figcraft_color::{BlendMode, Gradient, GradientKind, ImagePaint, ImageScaleMode, Paint, PaintKind, PatternPaint};
-use figcraft_doc::{Document, EffectKind, MaskType as DocMaskType, Node, NodeId, NodeKind, StrokeAlign};
+use figcraft_doc::{Document, EffectKind, MaskType as DocMaskType, Node, NodeId, NodeKind, PdfImageQuality, StrokeAlign};
 use figcraft_geom::{Affine, BezPath, Rect, Shape};
 
+use crate::plus_darker::{Scope, own_layer, uses_plus_darker};
 use crate::raster::Raster;
 use krilla::geom::{Path, PathBuilder, Size, Transform};
 use krilla::image::Image;
@@ -47,10 +48,15 @@ pub(crate) struct Exporter<'a> {
     pub links: Vec<(Rect, String)>,
     /// Above zero while drawing into a soft mask (nothing there is visible or clickable).
     pub(crate) masking: usize,
+    /// [`Self::masking`] where the scene being drawn began (a pattern source is a scene of its
+    /// own): above it, a shown mask draws once and masks through that drawing.
+    pub(crate) mask_scope: usize,
     /// Above zero while drawing a pattern tile (links and backdrops belong to the page).
     pub(crate) tiling: usize,
     /// The page's frame and the bleed its fills and clip reach out to.
     pub bleed_root: Option<(NodeId, f64)>,
+    /// The scopes being drawn, innermost last: what a plus-darker layer blends with.
+    pub(crate) scopes: Vec<Scope>,
     pub(crate) fonts: HashMap<u32, Option<krilla::text::Font>>,
     images: HashMap<String, Option<(Image, u32, u32)>>,
 }
@@ -101,7 +107,8 @@ pub(crate) fn blend(b: BlendMode) -> Option<krilla::blend::BlendMode> {
         BlendMode::PassThrough | BlendMode::Normal => return None,
         BlendMode::Darken => K::Darken,
         BlendMode::Multiply => K::Multiply,
-        // PDF has no plus-darker/plus-lighter: the nearest separable modes.
+        // PDF has no plus-darker/plus-lighter: the nearest separable modes (plus darker is drawn
+        // as an image where it can be, see `crate::plus_darker`).
         BlendMode::PlusDarker => K::Multiply,
         BlendMode::ColorBurn => K::ColorBurn,
         BlendMode::Lighten => K::Lighten,
@@ -219,6 +226,63 @@ fn sniff(b: &[u8]) -> Sniffed {
     }
 }
 
+/// What an image becomes below high quality (none at high): the JPEG quality an opaque RGB image is
+/// written at, and the share of its width and height kept by one a JPEG can't hold (CMYK colour,
+/// transparency).
+fn reduction(quality: PdfImageQuality) -> Option<(u8, f32)> {
+    match quality {
+        PdfImageQuality::Low => Some((40, 0.5)),
+        PdfImageQuality::Medium => Some((75, 0.75)),
+        PdfImageQuality::High => None,
+    }
+}
+
+/// `pm` with `k` of its width and height (at least a pixel each).
+fn downsampled(pm: &tiny_skia::Pixmap, k: f32) -> Option<tiny_skia::Pixmap> {
+    let side = |v: u32| ((v as f32 * k).round() as u32).max(1);
+    let (w, h) = (side(pm.width()), side(pm.height()));
+    let mut out = tiny_skia::Pixmap::new(w, h)?;
+    let paint = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() };
+    let scale = tiny_skia::Transform::from_scale(w as f32 / pm.width() as f32, h as f32 / pm.height() as f32);
+    out.draw_pixmap(0, 0, pm.as_ref(), &paint, scale, None);
+    Some(out)
+}
+
+/// Encode source or rendered pixels for an image, keeping an original encoding when it fits best.
+pub(crate) fn quality_image(pm: &tiny_skia::Pixmap, ink: Ink, quality: PdfImageQuality, original: Option<Image>) -> Image {
+    let full = || ink.bitmap(figcraft_render::to_rgba8(pm), pm.width(), pm.height());
+    match reduction(quality) {
+        None => original.unwrap_or_else(full),
+        // An opaque RGB image as a JPEG, then as a smaller one, when that makes the file
+        // smaller than what high quality writes; else that.
+        Some((q, k)) if ink == Ink::Rgb && pm.pixels().iter().all(|p| p.alpha() == u8::MAX) => {
+            let kept = original.unwrap_or_else(full);
+            let limit = embedded_size(&kept);
+            let smaller = |i: &Image| limit.is_none_or(|l| embedded_size(i).is_some_and(|n| n < l));
+            let jpeg = |p: &tiny_skia::Pixmap| {
+                let bytes = figcraft_render::encode_jpeg(p, figcraft_color::Color::WHITE, q).ok()?;
+                Image::from_jpeg(krilla::Data::from(bytes), true).ok()
+            };
+            jpeg(pm).filter(|i| smaller(i)).or_else(|| downsampled(pm, k).and_then(|p| jpeg(&p)).filter(|i| smaller(i))).unwrap_or(kept)
+        }
+        // What a JPEG can't hold keeps fewer pixels instead, drawn at the same size.
+        Some((_, k)) => downsampled(pm, k).map_or_else(full, |p| ink.bitmap(figcraft_render::to_rgba8(&p), p.width(), p.height())),
+    }
+}
+
+/// The bytes `image` adds to a PDF, measured as a one-page file holding only it (the same for
+/// every image, so sizes compare).
+fn embedded_size(image: &Image) -> Option<usize> {
+    let size = Size::from_wh(1.0, 1.0)?;
+    let mut pdf = krilla::Document::new();
+    let mut page = pdf.start_page_with(krilla::page::PageSettings::new(size));
+    let mut s = page.surface();
+    s.draw_image(image.clone(), size);
+    s.finish();
+    page.finish();
+    pdf.finish().ok().map(|b| b.len())
+}
+
 impl<'a> Exporter<'a> {
     pub(crate) fn new(doc: &'a Document, opts: &'a PdfOptions) -> Self {
         Self {
@@ -229,8 +293,10 @@ impl<'a> Exporter<'a> {
             page_ids: Vec::new(),
             links: Vec::new(),
             masking: 0,
+            mask_scope: 0,
             tiling: 0,
             bleed_root: None,
+            scopes: Vec::new(),
             fonts: HashMap::new(),
             images: HashMap::new(),
         }
@@ -256,27 +322,38 @@ impl<'a> Exporter<'a> {
         }
         let doc = self.doc;
         let Some(n) = doc.node(id) else { return };
-        if !n.visible || !above(n.opacity, 0.0) || (n.is_mask && !as_mask) {
+        if !n.visible || !above(n.opacity, 0.0) || (n.is_mask && !n.show_mask && !as_mask) {
             return;
         }
         let xf = parent_xf * n.transform;
         if !affine_ok(xf) {
             return;
         }
-        let fx: Vec<&EffectKind> = n.effects.iter().filter(|e| e.visible).map(|e| &e.kind).collect();
+        // Plus darker: an image of what the layer does to what lies under it (a pattern whose
+        // source has plus darker is drawn by the renderer, see `pattern_fill`).
+        if self.tiling == 0 && uses_plus_darker(n) && self.place_plus_darker(s, id) {
+            self.plus_darker_links(id, xf, depth);
+            return;
+        }
+        let fx: Vec<&EffectKind> = n.effects.iter().filter(|e| e.shows()).map(|e| &e.kind).collect();
         let op = n.opacity.clamp(0.0, 1.0);
         // Background blur and glass: an image drawn from what lies under the node, under its
         // content (nothing in a soft mask is seen).
-        let back =
-            if !as_mask && self.masking == 0 && self.tiling == 0 && figcraft_render::backdrop::has_effects(n) { self.backdrop(id) } else { None };
-        if fx.iter().any(|k| matches!(k, EffectKind::LayerBlur { .. } | EffectKind::Noise(_) | EffectKind::Texture(_))) {
-            // Effects that change every pixel: the renderer draws the whole node.
-            if let Some(b) = &back {
-                self.place_raster(s, b, op, n.blend);
+        let shows_backdrop = !as_mask && self.masking == 0 && self.tiling == 0 && figcraft_render::backdrop::has_effects(n);
+        if fx.iter().any(|k| matches!(k, EffectKind::LayerBlur { .. } | EffectKind::Noise(_) | EffectKind::Texture(_) | EffectKind::Shader(_))) {
+            // Effects that change every pixel: the renderer draws the whole node. A shader
+            // recolours its backdrop effects too, as on the canvas: they go into the node's image.
+            let backdrop_in_node = shows_backdrop && fx.iter().any(|k| matches!(k, EffectKind::Shader(_)));
+            if shows_backdrop
+                && !backdrop_in_node
+                && let Some(b) = self.backdrop(id)
+            {
+                self.place_raster(s, &b, op, n.blend);
             }
-            self.raster_node(s, id);
+            self.raster_node(s, id, backdrop_in_node);
             return;
         }
+        let back = if shows_backdrop { self.backdrop(id) } else { None };
         let shadows = if fx.iter().any(|k| matches!(k, EffectKind::DropShadow(_) | EffectKind::InnerShadow(_))) { self.shadows(id) } else { None };
         // Drop shadows go under the node, with its opacity.
         if let Some(sh) = &shadows {
@@ -299,7 +376,14 @@ impl<'a> Exporter<'a> {
         if let Some(b) = &back {
             self.place_raster(s, b, 1.0, BlendMode::Normal);
         }
+        let scoped = own_layer(doc, n);
+        if scoped {
+            self.scopes.push(Scope::Layer(id));
+        }
         self.content(s, n, xf, depth, shadows.as_ref().map_or(&[], |sh| sh.inner.as_slice()));
+        if scoped {
+            self.scopes.pop();
+        }
         if op < 1.0 {
             s.pop();
         }
@@ -411,9 +495,15 @@ impl<'a> Exporter<'a> {
         let kids = &n.children;
         for run in doc.paint_runs(n) {
             let Some(&c) = kids.get(run.start) else { continue };
-            if doc.node(c).is_some_and(|cn| cn.is_mask && cn.visible) {
+            if let Some(cn) = doc.node(c).filter(|cn| cn.is_mask && cn.visible) {
+                // Inside a mask's own drawing, a shown alpha or luminance mask draws once and masks
+                // through that same drawing: drawn twice, nested ones would double at every level.
+                let once = cn.show_mask && self.masking > self.mask_scope && cn.mask_type != DocMaskType::Vector;
+                if cn.show_mask && !once {
+                    self.node(s, c, xf, depth + 1, false);
+                }
                 // Everything above the mask (until the next mask) shows through its alpha.
-                self.masked(s, c, kids.get(run.start + 1..run.end).unwrap_or(&[]), xf, depth);
+                self.masked(s, c, kids.get(run.start + 1..run.end).unwrap_or(&[]), xf, depth, once);
             } else {
                 self.node(s, c, xf, depth + 1, false);
             }
@@ -422,8 +512,9 @@ impl<'a> Exporter<'a> {
 
     /// `content` drawn through mask layer `mask_id`: its alpha or luminance (a soft mask drawn from
     /// the mask layer, so vector, gradient and image masks all work), or its outline (a clip path).
-    fn masked(&mut self, s: &mut Surface, mask_id: NodeId, content: &[NodeId], xf: Affine, depth: usize) {
-        let Some(m) = self.doc.node(mask_id).filter(|_| !content.is_empty()) else { return };
+    /// With `shown`, the mask's drawing is also drawn under `content`.
+    fn masked(&mut self, s: &mut Surface, mask_id: NodeId, content: &[NodeId], xf: Affine, depth: usize, shown: bool) {
+        let Some(m) = self.doc.node(mask_id).filter(|_| shown || !content.is_empty()) else { return };
         let kind = match m.mask_type {
             DocMaskType::Vector => {
                 // The outline, fully opaque; nothing shows through a mask without one.
@@ -435,7 +526,7 @@ impl<'a> Exporter<'a> {
                 });
                 if let Some((cp, r)) = clip {
                     s.push_clip_path(&cp, &r);
-                    self.draw_all(s, content, xf, depth);
+                    self.draw_all(s, mask_id, content, xf, depth);
                     s.pop();
                 }
                 return;
@@ -447,20 +538,29 @@ impl<'a> Exporter<'a> {
             let mut sb = s.stream_builder();
             let mut ms = sb.surface();
             self.masking += 1;
+            // The mask is drawn by itself: a blend in it reaches only the mask.
+            self.scopes.push(Scope::Run { mask: None, layers: vec![mask_id] });
             self.node(&mut ms, mask_id, xf, depth + 1, true);
+            self.scopes.pop();
             self.masking -= 1;
             ms.finish();
             sb.finish()
         };
+        if shown {
+            s.draw_graphic(krilla::graphic::Graphic::new(stream.clone(), false));
+        }
         s.push_mask(Mask::new(stream, kind));
-        self.draw_all(s, content, xf, depth);
+        self.draw_all(s, mask_id, content, xf, depth);
         s.pop();
     }
 
-    fn draw_all(&mut self, s: &mut Surface, ids: &[NodeId], xf: Affine, depth: usize) {
+    /// The layers mask `mask` applies to: the renderer draws them by themselves first.
+    fn draw_all(&mut self, s: &mut Surface, mask: NodeId, ids: &[NodeId], xf: Affine, depth: usize) {
+        self.scopes.push(Scope::Run { mask: Some(mask), layers: ids.to_vec() });
         for c in ids {
             self.node(s, *c, xf, depth + 1, false);
         }
+        self.scopes.pop();
     }
 
     /// Fill `path` (local space, mapped to the page by `xf`) with one paint on a w×h box.
@@ -499,28 +599,32 @@ impl<'a> Exporter<'a> {
     /// The PDF image for an image paint and its pixel size (cached per image + adjustments).
     fn image(&mut self, img: &ImagePaint) -> Option<(Image, u32, u32)> {
         let ink = self.ink();
-        let key = format!("{}|{:?}|{ink:?}", img.image, img.filters);
+        let (hash, filters) = self.doc.rendered_image(img);
+        let key = format!("{hash}|{filters:?}|{ink:?}");
         if let Some(i) = self.images.get(&key) {
             return i.clone();
         }
-        let data = self.doc.images.get(&img.image);
+        let data = self.doc.images.get(hash);
         // Decoding through the renderer checks the image is readable and applies adjustments.
-        let made = figcraft_render::images::get(&img.image, data, &img.filters, self.doc.color_profile).map(|pm| {
+        let made = figcraft_render::images::get(hash, data, filters, self.doc.color_profile).map(|pm| {
             let (pw, ph) = (pm.width(), pm.height());
-            // Unadjusted RGB images embed their original bytes (JPEG stays JPEG).
-            let original = data.filter(|_| img.filters.is_identity() && ink == Ink::Rgb).and_then(|d| {
-                let raw = d.bytes()?;
-                let kind = sniff(&raw);
-                let bytes = krilla::Data::from(raw);
-                match kind {
-                    Sniffed::Png => Image::from_png(bytes, true).ok(),
-                    Sniffed::Jpeg => Image::from_jpeg(bytes, true).ok(),
-                    Sniffed::Gif => Image::from_gif(bytes, true).ok(),
-                    Sniffed::Webp => Image::from_webp(bytes, true).ok(),
-                    Sniffed::Other => None,
-                }
-            });
-            let image = original.filter(|i| i.size() == (pw, ph)).unwrap_or_else(|| ink.bitmap(figcraft_render::to_rgba8(&pm), pw, ph));
+            // At high quality, unadjusted RGB images embed their original bytes (JPEG stays JPEG).
+            let original = data
+                .filter(|_| filters.is_identity() && ink == Ink::Rgb)
+                .and_then(|d| {
+                    let raw = d.bytes()?;
+                    let kind = sniff(&raw);
+                    let bytes = krilla::Data::from(raw);
+                    match kind {
+                        Sniffed::Png => Image::from_png(bytes, true).ok(),
+                        Sniffed::Jpeg => Image::from_jpeg(bytes, true).ok(),
+                        Sniffed::Gif => Image::from_gif(bytes, true).ok(),
+                        Sniffed::Webp => Image::from_webp(bytes, true).ok(),
+                        Sniffed::Other => None,
+                    }
+                })
+                .filter(|i| i.size() == (pw, ph));
+            let image = quality_image(&pm, ink, self.opts.image_quality, original);
             (image, pw, ph)
         });
         self.images.insert(key, made.clone());
@@ -564,12 +668,13 @@ impl<'a> Exporter<'a> {
     }
 
     /// A pattern fill as a PDF tiling pattern of the source's vectors; false (draw it as an image
-    /// instead) when the source has effects, which the PDF draws as page-placed images.
+    /// instead) when the source has effects or plus darker, which the PDF draws as page-placed
+    /// images.
     fn pattern_fill(&mut self, s: &mut Surface, kp: &Path, r: FillRule, pt: &PatternPaint, op: f32, size: PaintSize) -> bool {
         let PaintSize { width: w, height: h } = size;
         let doc = self.doc;
         let Some(src) = doc.node(NodeId(pt.source)).filter(|n| !n.is_page()) else { return true };
-        if doc.subtree(src.id).iter().filter_map(|i| doc.node(*i)).any(|n| n.effects.iter().any(|e| e.visible)) {
+        if doc.subtree(src.id).iter().filter_map(|i| doc.node(*i)).any(|n| n.effects.iter().any(|e| e.shows()) || uses_plus_darker(n)) {
             return false;
         }
         let Some(cell) = pt.cell(src.width, src.height, w, h) else { return true };
@@ -579,6 +684,7 @@ impl<'a> Exporter<'a> {
             let mut ps = sb.surface();
             // Links and backdrops belong to the page, not to a tile.
             self.tiling += 1;
+            let scope = std::mem::replace(&mut self.mask_scope, self.masking);
             // The source is one level below the layer it fills.
             let depth = figcraft_render::layer_depth() + 1;
             let _ = figcraft_render::pattern::nested(|| {
@@ -587,6 +693,7 @@ impl<'a> Exporter<'a> {
                 }
                 Some(())
             });
+            self.mask_scope = scope;
             self.tiling -= 1;
             ps.finish();
             sb.finish()

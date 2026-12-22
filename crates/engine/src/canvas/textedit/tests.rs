@@ -372,6 +372,25 @@ fn variable_font_axes_as_commands_and_props() {
     assert!(r.is_null() || r["axes"].is_array());
 }
 
+#[test]
+fn caret_run_axis_preview_edit_and_reset_preserve_the_other_run() {
+    let (mut s, id) = setup("Hello world");
+    s.execute("text.setVariations", &json!({"id": id, "variations": {"wght": 500}})).unwrap();
+    s.execute("text.style", &json!({"id": id, "start": 0, "end": 5, "fontVariations": {"wght": 600}})).unwrap();
+    begin(&mut s, id, Some(5), false).unwrap();
+    let change = json!({"variations": {"wght": 700}});
+    for (cmd, params, expected) in [
+        ("text.preview", json!({"command":"text.setVariations", "params":change}), Some(700.0)),
+        ("text.setVariations", change, Some(700.0)),
+        ("text.setVariations", json!({"variations":{}, "replace":true}), None),
+    ] {
+        s.execute(cmd, &params).unwrap();
+        let t = data(&s, id);
+        assert_eq!(t.style_at(0).variations.get("wght").copied(), expected);
+        assert_eq!(t.style_at(5).variations.get("wght"), Some(&500.0));
+    }
+}
+
 /// No text command panics on junk parameters while a text is being edited.
 #[test]
 fn text_commands_survive_junk_while_editing() {

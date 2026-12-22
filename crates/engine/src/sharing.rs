@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod background;
+pub(crate) mod branch_ids;
 pub mod branches;
 pub mod collab;
 pub mod invite_links;

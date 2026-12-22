@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use super::CommandSpec;
 use crate::devinspect::{dev_items, has_status};
 use crate::params::{boolean, get, req_targets, string, targets};
-use crate::{Result, Session, bad, spec};
+use crate::{PageView, Result, Session, bad, spec};
 
 /// Longest change reason kept.
 const MAX_NOTE: usize = 500;
@@ -27,14 +27,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "dev.resolveChange",
             "Resolve change",
-            "{ids?, reason?} (ready-for-dev frames and sections that changed since they were marked go back to Ready for dev; the reason is kept)",
+            "{ids?, reason?} (ready-for-dev or completed frames and sections that changed since they were marked lose the change flag and keep their status; the reason is kept)",
             true,
             resolve_change
         ),
         spec!(
             "dev.compare",
             "Compare changes",
-            "{id? (default the first selected layer), version? (a version id from version.list: compare with that saved version instead; any top-level frame or section), show? (open the compare view in the app)} → {id, name, changed, snapshot, added, removed, modified, truncated, version: {id, name, time} | null, changes: [{id, name, type, change: added|removed|changed, depth, layers, properties?: [{section, property, before, after, text}]}]}  what changed in a ready-for-dev frame or section since it was marked, or since the version (`snapshot` is false when that isn't known: a file from before snapshots were kept)",
+            "{id? (default the first selected layer), version? (a version id from version.list: compare with that saved version instead; any top-level frame or section), show? (open the compare view in the app)} → {id, name, changed, snapshot, added, removed, modified, truncated, version: {id, name, time} | null, changes: [{id, name, type, change: added|removed|changed, depth, layers, properties?: [{section, property, before, after, text}]}]}  what changed in a ready-for-dev or completed frame or section since it was marked (against the snapshot kept at its first change), or since the version (`snapshot` is false when that isn't known: a file from before snapshots were kept)",
             false,
             compare
         ),
@@ -45,8 +45,8 @@ pub fn specs() -> Vec<CommandSpec> {
             false,
             focus
         ),
-        spec!("dev.unfocus", "Exit focus view", "{} → {focused: false}", false, |s, _| {
-            s.ds_mut()?.focus = None;
+        spec!("dev.unfocus", "Exit focus view", "{} → {focused: false}  return to the page, centre and zoom where focus began", false, |s, _| {
+            unfocus(s)?;
             Ok(json!({"focused": false}))
         }),
     ]
@@ -89,14 +89,14 @@ fn resolve_change(s: &mut Session, p: &Value) -> Result<Value> {
     let mut out = Vec::new();
     for i in ids {
         let n = doc.get_mut(i)?;
-        if n.dev_status == DevStatus::ReadyForDev && n.dev_changed {
+        if n.has_dev_change() {
             n.dev_changed = false;
             n.dev_note = reason.clone();
             out.push(i);
         }
     }
     if out.is_empty() {
-        return Err(bad(cmd, "nothing selected has changed since it was marked ready for dev"));
+        return Err(bad(cmd, "nothing selected has changed since its handoff status was set"));
     }
     Ok(json!({"ids": out}))
 }
@@ -121,7 +121,7 @@ fn compare(s: &mut Session, p: &Value) -> Result<Value> {
             let before = crate::cmd::file::read_version(ver)?;
             (crate::devcompare::compare_with(&before, doc, id), json!({"id": ver.id, "name": ver.name, "time": ver.time}))
         }
-        None if n.dev_status != DevStatus::ReadyForDev => return Err(bad(cmd, "compare a frame or section marked ready for dev, or pass `version`")),
+        None if n.dev_status.is_none() => return Err(bad(cmd, "compare a frame or section with a handoff status, or pass `version`")),
         None => (crate::devcompare::compare(doc, id), Value::Null),
     };
     let mut v = serde_json::to_value(cmp).unwrap_or(Value::Null);
@@ -134,8 +134,12 @@ fn compare(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn focus(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "dev.focus";
+    // A saved version on show keeps the live focus session as it is.
+    if s.ds()?.preview.is_some() {
+        return Err(crate::EngineError::Disabled(cmd.into(), crate::PREVIEW_READ_ONLY.into()));
+    }
     let doc = s.doc()?.clone();
-    let ready: Vec<NodeId> = dev_items(&doc, Some(DevStatus::ReadyForDev), None).into_iter().map(|i| i.id).collect();
+    let ready: Vec<NodeId> = dev_items(&doc, Some(DevStatus::ReadyForDev), false, None).into_iter().map(|i| i.id).collect();
     let id = match string(p, "direction") {
         Some(d) => {
             let step: isize = match d.to_ascii_lowercase().as_str() {
@@ -160,8 +164,15 @@ fn focus(s: &mut Session, p: &Value) -> Result<Value> {
     if !has_status(&doc, id) {
         return Err(bad(cmd, "focus on a frame at the top of a page or section, or a section"));
     }
+    // Capture before selection switches pages (which forgets it); a step keeps the first one.
+    let ds = s.ds()?;
+    let entry = match ds.focused() {
+        Some(_) => ds.focus_entry,
+        None => Some(PageView { page: ds.page, cx: ds.view.cx, cy: ds.view.cy, zoom: ds.view.zoom }),
+    };
     crate::cmd::edit::select_and_page(s, vec![id])?;
     let ds = s.ds_mut()?;
+    ds.focus_entry = entry;
     ds.focus = Some(id);
     if let Some(b) = ds.doc.world_bounds(id) {
         // Fitted below the focus view's bar.
@@ -175,4 +186,26 @@ fn focus(s: &mut Session, p: &Value) -> Result<Value> {
     let name = doc.node(id).map(|n| n.name.clone()).unwrap_or_default();
     let index = ready.iter().position(|r| *r == id);
     Ok(json!({"id": id, "name": name, "page": doc.page_of(id), "index": index, "count": ready.len()}))
+}
+
+pub(crate) fn unfocus(s: &mut Session) -> Result<()> {
+    let ds = s.ds_mut()?;
+    // A version preview suspends focus view; the live session waits for the preview to end.
+    if ds.preview.is_some() {
+        return Ok(());
+    }
+    let active = ds.focused().is_some();
+    ds.focus = None;
+    if let Some(PageView { page, cx, cy, zoom }) = ds.focus_entry.take()
+        && active
+        && ds.doc.pages.contains(&page)
+        && !ds.doc.is_divider(page)
+    {
+        (ds.view.cx, ds.view.cy, ds.view.zoom) = (cx, cy, zoom);
+        if ds.page != page {
+            ds.page = page;
+            s.set_selection(vec![]);
+        }
+    }
+    Ok(())
 }

@@ -78,46 +78,225 @@ pub fn spreadsheet_cells(text: &str) -> Option<(Vec<Vec<String>>, bool)> {
     if !text.contains('\t') {
         return None;
     }
-    // A spreadsheet ends its copy with a line break: no empty row after the last.
+    // A spreadsheet ends its copy with a line break: no empty row after the last, nor a line break
+    // in a last cell whose quote is never closed.
     let text = text.strip_suffix("\r\n").or_else(|| text.strip_suffix(['\n', '\r'])).unwrap_or(text);
-    let (mut rows, mut row, mut cell) = (Vec::new(), Vec::new(), String::new());
-    let (mut quoted, mut cell_start) = (false, true);
+    let (cells, more, multiple_columns) = delimited_cells(text, '\t').ok()?;
+    multiple_columns.then_some((cells, more))
+}
+
+/// Keep only cells that fit in a board table, even while reading a wide row.
+/// The last flag detects spreadsheet clipboard data even beyond the retained rows.
+fn delimited_cells(text: &str, separator: char) -> Result<(Vec<Vec<String>>, bool, bool)> {
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut cell = String::new();
+    let (mut quoted, mut closed_quote, mut cell_start, mut row_ended) = (false, false, true, false);
+    let (mut more, mut multiple_columns) = (false, false);
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
+        let keep = rows.len() < MAX_ROWS && row.len() < MAX_COLUMNS;
+        more |= !keep;
+        row_ended = false;
         if quoted {
-            match c {
-                '"' if chars.peek() == Some(&'"') => {
-                    chars.next();
-                    cell.push('"');
-                }
-                '"' => quoted = false,
-                c => cell.push(c),
+            if c == '"' && chars.next_if_eq(&'"').is_none() {
+                quoted = false;
+                closed_quote = true;
+                continue;
             }
+            if keep {
+                cell.push(c);
+            }
+        } else if c == separator || matches!(c, '\r' | '\n') {
+            if keep {
+                row.push(std::mem::take(&mut cell));
+            }
+            if c == separator {
+                multiple_columns = true;
+            } else {
+                if c == '\r' {
+                    chars.next_if_eq(&'\n');
+                }
+                if rows.len() < MAX_ROWS {
+                    rows.push(std::mem::take(&mut row));
+                }
+                row_ended = true;
+            }
+            cell_start = true;
+            closed_quote = false;
+        } else {
+            if c == '"' && cell_start {
+                quoted = true;
+            } else if separator == ',' && (closed_quote || c == '"') {
+                return Err(bad("file.import", "unexpected text or quote in CSV field"));
+            } else if keep {
+                cell.push(c);
+            }
+            cell_start = false;
+        }
+    }
+    if quoted && separator == ',' {
+        return Err(bad("file.import", "unterminated quoted CSV field"));
+    }
+    // Pasted text has its final line break stripped already: a line break left there is an empty row.
+    if !row_ended || separator == '\t' {
+        if rows.len() < MAX_ROWS && row.len() < MAX_COLUMNS {
+            row.push(cell);
+            rows.push(row);
+        } else {
+            more = true;
+            if rows.len() < MAX_ROWS {
+                rows.push(row);
+            }
+        }
+    }
+    Ok((rows, more, multiple_columns))
+}
+
+/// The largest CSV file `file.import` reads (checked before it is read or decoded).
+pub const MAX_CSV_BYTES: u64 = 4 << 20;
+/// The most characters one imported CSV cell may hold.
+pub const MAX_CSV_CELL_CHARS: usize = 10_000;
+
+/// The note a CSV import gives when it kept only the first [`MAX_ROWS`] × [`MAX_COLUMNS`] cells.
+pub fn csv_truncated_note() -> String {
+    format!("Only the first {MAX_ROWS} rows and {MAX_COLUMNS} columns were imported.")
+}
+
+pub(crate) fn import_csv(s: &mut Session, bytes: &[u8], p: &Value) -> Result<Value> {
+    require(s, "file.import")?;
+    if bytes.len() as u64 > MAX_CSV_BYTES {
+        return Err(csv_too_large());
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| bad("file.import", "CSV must be UTF-8 text"))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if text.is_empty() {
+        return Err(bad("file.import", "the CSV file is empty"));
+    }
+    let (cells, more, _) = delimited_cells(text, ',')?;
+    if cells.iter().flatten().any(|c| c.chars().nth(MAX_CSV_CELL_CHARS).is_some()) {
+        return Err(bad("file.import", format!("a CSV cell is longer than {MAX_CSV_CELL_CHARS} characters")));
+    }
+    let mut out = build_table(s, &json!({"x": p["x"], "y": p["y"]}), &cells, "file.import")?;
+    if more {
+        out["warnings"] = json!([csv_truncated_note()]);
+    }
+    Ok(out)
+}
+
+/// The header of a CSV of stickies: a row per sticky under it.
+pub const STICKY_CSV_HEADER: [&str; 4] = ["Text", "Color", "Author", "Stamps"];
+
+/// What `ids` export as CSV: the cells of the one table they are or are in, or a row per sticky
+/// among them (and inside the sections, stacks, groups and frames among them) under
+/// [`STICKY_CSV_HEADER`], in layer order. `Err` says what to select instead.
+pub fn csv_rows(doc: &Document, ids: &[NodeId]) -> std::result::Result<Vec<Vec<String>>, &'static str> {
+    let mut tables: Vec<NodeId> = ids.iter().filter_map(|i| table_of(doc, *i)).collect();
+    tables.sort_unstable();
+    tables.dedup();
+    let mut stickies = Vec::new();
+    let mut stack: Vec<NodeId> = crate::cmd::edit::z_sorted(doc, ids).into_iter().rev().collect();
+    // A layer named twice, or named with a group it is in, gives one row.
+    let mut seen = BTreeSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
             continue;
         }
-        match c {
-            '"' if cell_start => quoted = true,
-            '\t' => row.push(std::mem::take(&mut cell)),
-            '\r' if chars.peek() == Some(&'\n') => continue,
-            '\n' | '\r' => {
-                row.push(std::mem::take(&mut cell));
-                rows.push(std::mem::take(&mut row));
-            }
-            c => cell.push(c),
+        let Some(n) = doc.node(id) else { continue };
+        match &n.board {
+            Some(BoardItem::Sticky { .. }) => stickies.push(id),
+            // A table's cells are never stickies.
+            Some(BoardItem::Table) => {}
+            _ => stack.extend(n.children.iter().rev().copied()),
         }
-        cell_start = matches!(c, '\t' | '\n' | '\r');
     }
-    row.push(cell);
-    rows.push(row);
-    if !rows.iter().any(|r| r.len() > 1) {
-        return None;
+    let text = |id: NodeId| {
+        let t = doc
+            .node(id)
+            .and_then(|n| n.children.iter().find_map(|c| doc.node(*c).and_then(|k| if let NodeKind::Text(t) = &k.kind { Some(t) } else { None })));
+        t.map(|t| t.characters.clone()).unwrap_or_default()
+    };
+    match (tables.as_slice(), stickies.is_empty()) {
+        ([table], true) => Ok(parts(doc, *table).0.iter().map(|r| cells(doc, *r).into_iter().map(text).collect()).collect()),
+        ([], false) => {
+            let mut stamps = std::collections::HashMap::<NodeId, usize>::new();
+            for n in doc.nodes() {
+                if let Some(BoardItem::Stamp { on: Some(on), .. }) = &n.board {
+                    *stamps.entry(*on).or_default() += 1;
+                }
+            }
+            let mut rows = vec![STICKY_CSV_HEADER.iter().map(|h| h.to_string()).collect::<Vec<_>>()];
+            for id in stickies {
+                let Some(n) = doc.node(id) else { continue };
+                let note = crate::board::text_of(doc, id)
+                    .and_then(|t| doc.node(t))
+                    .and_then(|t| if let NodeKind::Text(t) = &t.kind { Some(t.characters.clone()) } else { None });
+                let color = n.fills.iter().rev().find_map(|f| f.solid_color()).map(|c| {
+                    let hex = c.with_alpha(1.0).to_hex();
+                    figcraft_doc::BOARD_COLORS
+                        .iter()
+                        .find(|(_, b)| b.to_hex() == hex)
+                        .map_or_else(|| format!("#{hex}"), |(name, _)| (*name).to_string())
+                });
+                let author = n.board.as_ref().map_or("", BoardItem::author);
+                rows.push(vec![
+                    note.unwrap_or_default(),
+                    color.unwrap_or_default(),
+                    author.to_string(),
+                    stamps.get(&id).copied().unwrap_or(0).to_string(),
+                ]);
+            }
+            Ok(rows)
+        }
+        _ => Err("select one table, or stickies"),
     }
-    let more = rows.len() > MAX_ROWS || rows.iter().any(|r| r.len() > MAX_COLUMNS);
-    rows.truncate(MAX_ROWS);
-    for r in &mut rows {
-        r.truncate(MAX_COLUMNS);
+}
+
+/// `rows` as CSV text (RFC 4180): fields separated by commas, a CRLF after each row, and a field
+/// holding a comma, a quote or a line break in quotes, a quote in it doubled. A row of one empty
+/// field is written as an empty line, which [`import_csv`] reads back as that row. A field that
+/// starts with U+FEFF is quoted too, so the first one isn't read back as a byte order mark.
+pub fn csv_text(rows: &[Vec<String>]) -> String {
+    let mut out = String::new();
+    for row in rows {
+        for (i, field) in row.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            if field.contains([',', '"', '\r', '\n']) || field.starts_with('\u{feff}') {
+                out.push('"');
+                out.push_str(&field.replace('"', "\"\""));
+                out.push('"');
+            } else {
+                out.push_str(field);
+            }
+        }
+        out.push_str("\r\n");
     }
-    Some((rows, more))
+    out
+}
+
+/// What an exported CSV of `rows`, `bytes` long, holds that [`import_csv`] can't read back in
+/// full: one note per limit it passes (the file itself keeps everything).
+pub fn csv_import_limits(rows: &[Vec<String>], bytes: usize) -> Vec<String> {
+    let mut notes = Vec::new();
+    if bytes as u64 > MAX_CSV_BYTES {
+        notes.push(format!("The file is larger than {} MiB: the CSV import refuses it.", MAX_CSV_BYTES >> 20));
+    }
+    // The import measures only the cells it keeps: a long cell past them is cut, not refused.
+    let kept = rows.iter().take(MAX_ROWS).flat_map(|r| r.iter().take(MAX_COLUMNS));
+    if kept.into_iter().any(|c| c.chars().nth(MAX_CSV_CELL_CHARS).is_some()) {
+        notes.push(format!("A cell is longer than {MAX_CSV_CELL_CHARS} characters: the CSV import refuses the file."));
+    }
+    if rows.len() > MAX_ROWS || rows.iter().any(|r| r.len() > MAX_COLUMNS) {
+        notes.push(format!("The file has {} rows: the CSV import keeps only the first {MAX_ROWS} rows and {MAX_COLUMNS} columns.", rows.len()));
+    }
+    notes
+}
+
+/// The error for a CSV file larger than [`MAX_CSV_BYTES`].
+pub(crate) fn csv_too_large() -> EngineError {
+    bad("file.import", format!("the CSV file is larger than {} MiB", MAX_CSV_BYTES >> 20))
 }
 
 /// A count from 1 to `max` (`default` when missing).
@@ -329,6 +508,10 @@ fn table_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             .collect::<Result<_>>()?,
         Some(_) => return Err(bad(cmd, "`cells` is a list of rows, each a list of texts")),
     };
+    build_table(s, p, &given, cmd)
+}
+
+fn build_table(s: &mut Session, p: &Value, given: &[Vec<String>], cmd: &str) -> Result<Value> {
     let widest = given.iter().map(Vec::len).max().unwrap_or(0);
     let rows = count(cmd, p, "rows", if given.is_empty() { 3 } else { given.len() }, MAX_ROWS)?;
     let columns = count(cmd, p, "columns", if widest == 0 { 3 } else { widest }, MAX_COLUMNS)?;
