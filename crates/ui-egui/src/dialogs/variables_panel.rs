@@ -2572,7 +2572,7 @@ fn calc_editor(app: &mut FigApp, ctx: &Context, st: &mut Editor) {
             match val {
                 VariableValue::ColorAlpha { variable, opacity } => {
                     calc_row(ui, tr("Variable"), |ui| {
-                        if let Some(Some(id)) = source_menu(ui, &name(variable), 200.0, false, &sources) {
+                        if let Some(Some(id)) = source_menu(ui, tr("Variable"), &name(variable), 200.0, false, &sources) {
                             change = Some((json!({"alpha": {"variable": id, "opacity": opacity}}), None));
                         }
                     });
@@ -2586,12 +2586,12 @@ fn calc_editor(app: &mut FigApp, ctx: &Context, st: &mut Editor) {
                     let mix = |from: Value, to: Value, t: f64| json!({"mix": {"from": from, "to": to, "t": t}});
                     let (from_j, to_j) = (operand_json(from), operand_json(to));
                     calc_row(ui, tr("From"), |ui| {
-                        if let Some(op) = operand_editor(ui, key.with("from"), from, &sources, &name, &colour_of) {
+                        if let Some(op) = operand_editor(ui, key.with("from"), [tr("From"), tr("From colour")], from, &sources, &name, &colour_of) {
                             change = Some((mix(op, to_j.clone(), f64::from(*amount)), None));
                         }
                     });
                     calc_row(ui, tr("To"), |ui| {
-                        if let Some(op) = operand_editor(ui, key.with("to"), to, &sources, &name, &colour_of) {
+                        if let Some(op) = operand_editor(ui, key.with("to"), [tr("To"), tr("To colour")], to, &sources, &name, &colour_of) {
                             change = Some((mix(from_j.clone(), op, f64::from(*amount)), None));
                         }
                     });
@@ -2678,11 +2678,12 @@ fn operand_name(vars: &Variables, named: &HashMap<&str, usize>, id: &str) -> Str
     }
 }
 
-/// A dropdown `width` wide showing `label`, whose menu lists Colour (when `colour`) and the
-/// variables `sources` (id, name as [`operand_name`] gives it). What was picked: None for Colour,
-/// else the variable's id.
-fn source_menu(ui: &mut Ui, label: &str, width: f32, colour: bool, sources: &[(String, String)]) -> Option<Option<String>> {
+/// A dropdown named `row` (its row's label) `width` wide showing `label`, whose menu lists Colour
+/// (when `colour`) and the variables `sources` (id, name as [`operand_name`] gives it). What was
+/// picked: None for Colour, else the variable's id.
+fn source_menu(ui: &mut Ui, row: &str, label: &str, width: f32, colour: bool, sources: &[(String, String)]) -> Option<Option<String>> {
     let resp = widgets::dropdown(ui, label, width, None);
+    crate::a11y::combo(&resp, row, label, crate::a11y::menu_open(&resp));
     let mut out = None;
     crate::right::menu_popup(&resp).show(|ui| {
         if colour && menu_item(ui, tr("Colour"), "") {
@@ -2700,28 +2701,30 @@ fn source_menu(ui: &mut Ui, label: &str, width: f32, colour: bool, sources: &[(S
 }
 
 /// A mix operand's editor: which variable it reads, or Colour with the colour's swatch and hex.
-/// The operand it becomes, as `variable.set` takes it, when it was changed.
+/// `[row, hex_name]` name its dropdown and its hex field for screen readers. The operand it
+/// becomes, as `variable.set` takes it, when it was changed.
 fn operand_editor(
     ui: &mut Ui,
     id: Id,
+    [row, hex_name]: [&str; 2],
     op: &ColorOperand,
     sources: &[(String, String)],
     name: &dyn Fn(&str) -> String,
     colour_of: &dyn Fn(&str) -> figcraft_color::Color,
 ) -> Option<Value> {
     match op {
-        ColorOperand::Variable { variable } => match source_menu(ui, &name(variable), 200.0, true, sources)? {
+        ColorOperand::Variable { variable } => match source_menu(ui, row, &name(variable), 200.0, true, sources)? {
             Some(other) => Some(json!({"variable": other})),
             None => Some(json!({"literal": colour_of(variable)})),
         },
         ColorOperand::Literal { literal } => {
-            let mut out = source_menu(ui, tr("Colour"), 96.0, true, sources).flatten().map(|other| json!({"variable": other}));
+            let mut out = source_menu(ui, row, tr("Colour"), 96.0, true, sources).flatten().map(|other| json!({"variable": other}));
             let (sw, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
             widgets::paint_swatch(ui.painter(), sw, &figcraft_color::Paint::solid(*literal));
             // The field commits on Enter or focus loss even when nothing was typed: the hex it
             // showed is the colour rounded to 8 bits, which must not replace the exact colour.
             let hex = literal.to_hex();
-            if let Some(h) = widgets::text_field_named(ui, id.with("hex"), &hex, 76.0, tr("Colour"))
+            if let Some(h) = widgets::text_field_named(ui, id.with("hex"), &hex, 76.0, hex_name)
                 && !h.trim().trim_start_matches('#').eq_ignore_ascii_case(&hex)
                 && let Some(nc) = typed_colour(&h, literal)
             {

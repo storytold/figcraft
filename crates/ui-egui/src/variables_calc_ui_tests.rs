@@ -401,6 +401,25 @@ fn a_scrub_cut_short_by_closing_the_variables_window_is_one_undo_step() {
 }
 
 #[test]
+fn each_operand_is_named_by_its_row() {
+    let mut u = window();
+    create_calculation(&mut u);
+    // A mix of two colours: both dropdowns show Colour, and each is named by its row.
+    for row in ["From", "To"] {
+        let combos = nodes(&mut u, |n| n.role() == Role::ComboBox && n.label() == Some(row) && n.value() == Some("Colour"));
+        assert_eq!(combos.len(), 1, "one {row} dropdown");
+    }
+    for name in ["From colour", "To colour"] {
+        let fields = nodes(&mut u, |n| n.role() == Role::TextInput && n.label() == Some(name) && n.value() == Some("FF0000"));
+        assert_eq!(fields.len(), 1, "one {name} field");
+    }
+    let p = node(&mut u, "the Alpha choice", |n| n.label() == Some("Alpha") && n.toggled() == Some(Toggled::False));
+    click(&mut u, p);
+    let combos = nodes(&mut u, |n| n.role() == Role::ComboBox && n.label() == Some("Variable") && n.value() == Some("ink"));
+    assert_eq!(combos.len(), 1, "the Alpha source is named Variable");
+}
+
+#[test]
 fn the_calculation_button_works_from_the_keyboard() {
     let mut u = window();
     // Without the pointer over the cell the button is still there for the keyboard to reach.
