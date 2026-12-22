@@ -1188,3 +1188,72 @@ fn a_bad_parent_error_names_the_node() {
     assert!(err.contains("TEXT \"Label\""), "{err}");
     assert!(err.contains("can't contain"), "{err}");
 }
+
+fn finding<'a>(report: &'a Value, rule: &str) -> &'a Value {
+    report["findings"].as_array().unwrap().iter().find(|f| f["rule"] == rule).unwrap_or_else(|| panic!("{rule} missing from {report}"))
+}
+
+/// Text past the page edge and two texts on top of each other, in a frame without auto layout
+/// (#3954), are found by the default preset.
+#[test]
+fn reports_text_outside_its_frame_and_overlapping_text() {
+    let mut s = Session::new();
+    let page = id(&ex(&mut s, "node.create", json!({"type": "frame", "name": "Page", "width": 400, "height": 300, "props": {"fill": "#ffffff"}})));
+    // Fixed boxes the size the words take, so the check does not depend on the fonts installed.
+    let text = |s: &mut Session, x: f64, y: f64, width: f64, words: &str| {
+        let props = json!({"fontSize": 30, "fill": "#111111", "textAutoResize": "none"});
+        let p = json!({"type": "text", "parent": page, "x": x, "y": y, "width": width, "height": 36, "text": words, "props": props});
+        id(&ex(s, "node.create", p))
+    };
+    let long = text(&mut s, 300.0, 200.0, 450.0, "Runs out of the page on the right");
+    let top = text(&mut s, 290.0, 210.0, 85.0, "on top");
+    let r = ex(&mut s, "design.audit", json!({"scope": "page"}));
+    assert_eq!(r["preset"], "recommended", "{r}");
+    let outside = finding(&r, "layout.text-outside");
+    assert_eq!(rule_nodes(&r, "layout.text-outside"), vec![long.0], "{r}");
+    assert_eq!(outside["details"]["frame"], page.0, "{r}");
+    assert!(outside["details"]["sides"]["right"].as_f64().is_some_and(|d| d > 0.0), "{r}");
+    assert!(outside["details"]["sides"].get("left").is_none(), "{r}");
+    let overlap = finding(&r, "layout.text-overlap");
+    assert_eq!(rule_nodes(&r, "layout.text-overlap"), vec![top.0], "{r}");
+    assert_eq!(overlap["details"]["other"], long.0, "{r}");
+    assert!(overlap["details"]["width"].as_f64().is_some_and(|w| w > 0.0), "{r}");
+    assert!(overlap["details"]["height"].as_f64().is_some_and(|h| h > 0.0), "{r}");
+}
+
+#[test]
+fn touching_hidden_and_separate_texts_are_not_overlaps() {
+    let mut s = Session::new();
+    let page = id(&ex(&mut s, "node.create", json!({"type": "frame", "width": 400, "height": 300})));
+    let text = |s: &mut Session, parent: NodeId, x: f64, y: f64| {
+        let p = json!({"type": "text", "parent": parent, "x": x, "y": y, "width": 100, "height": 20, "text": "Label",
+                       "props": {"textAutoResize": "none"}});
+        id(&ex(s, "node.create", p))
+    };
+    text(&mut s, page, 10.0, 10.0);
+    // Directly below, edge to edge; and flush with the frame's right edge.
+    text(&mut s, page, 10.0, 30.0);
+    text(&mut s, page, 300.0, 10.0);
+    let hidden = text(&mut s, page, 12.0, 12.0);
+    ex(&mut s, "node.set", json!({"id": hidden, "props": {"visible": false}}));
+    // Two top-level frames that overlap on the canvas, each with a text where the other's is.
+    for x in [500.0, 520.0] {
+        let f = id(&ex(&mut s, "node.create", json!({"type": "frame", "x": x, "y": 0, "width": 200, "height": 100})));
+        text(&mut s, f, 30.0 - (x - 500.0), 10.0);
+    }
+    let r = ex(&mut s, "design.audit", json!({"scope": "page", "rules": ["layout.text-overlap", "layout.text-outside"]}));
+    assert!(rules(&r).is_empty(), "{r}");
+}
+
+/// A script leaves its last layer selected; an audit without a scope then says it checked only that.
+#[test]
+fn a_selection_audit_says_it_did_not_check_the_page() {
+    let mut s = Session::new();
+    let t = id(&ex(&mut s, "text.create", json!({"text": "Label", "x": 0, "y": 0})));
+    s.set_selection(vec![t]);
+    let r = ex(&mut s, "design.audit", json!({}));
+    assert_eq!(r["scope"], "selection", "{r}");
+    assert!(r["note"].as_str().is_some_and(|n| n.contains("page")), "{r}");
+    let page = ex(&mut s, "design.audit", json!({"scope": "page"}));
+    assert!(page.get("note").is_none(), "{page}");
+}

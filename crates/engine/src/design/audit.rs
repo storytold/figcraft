@@ -29,6 +29,10 @@ const MAX_FRAMES_MEASURED: usize = 500;
 /// Most siblings or children one backdrop lookup scans before it stops guessing; a flat frame with
 /// tens of thousands of layers must not turn every text check into a full scan.
 const MAX_BACKDROP_SCAN: usize = 512;
+/// Most text layers one audit compares for overlaps (the comparison grows with their square).
+const MAX_TEXT_COMPARED: usize = 5_000;
+/// How far, in px, text may pass a frame edge or another text before it counts: touching is fine.
+const EDGE_SLACK: f64 = 0.5;
 
 /// The design system a run checks against: the file's settings (`design.configure`) with an
 /// optional preset override from the call.
@@ -196,6 +200,20 @@ pub(crate) struct Report {
     pub(crate) text_unmeasured: usize,
     /// How many clip-holding frames the walk saw past the clipping-measure cap, likewise.
     pub(crate) frames_unmeasured: usize,
+    /// How many text layers the walk saw past the overlap-compare cap, likewise.
+    pub(crate) overlap_unmeasured: usize,
+}
+
+/// A text layer's box, kept for the overlap check after the walk.
+struct PlacedText {
+    id: NodeId,
+    path: String,
+    name: String,
+    /// The layer under the page it sits in: texts in different top-level frames never overlap.
+    top: NodeId,
+    /// Walk order, which is paint order: the later one is drawn on top.
+    order: usize,
+    bounds: figcraft_geom::Rect,
 }
 
 /// A colour token's default-mode value, for the hardcoded-value check.
@@ -281,6 +299,10 @@ struct Ctx<'a> {
     text_unmeasured: usize,
     /// Clip-holding frames seen past the clipping-measure cap.
     frames_unmeasured: usize,
+    /// Text layers for `layout.text-overlap`.
+    texts: Vec<PlacedText>,
+    /// Text layers seen past the overlap-compare cap.
+    overlap_unmeasured: usize,
 }
 
 /// Walk `roots` and collect every finding. `design.audit` reports them; `design.fix` acts on the
@@ -311,10 +333,13 @@ pub(crate) fn collect(
         max_nodes,
         text_unmeasured: 0,
         frames_unmeasured: 0,
+        texts: Vec::new(),
+        overlap_unmeasured: 0,
     };
     for root in roots {
         ctx.walk(*root);
     }
+    ctx.check_overlaps();
     ctx.scope_rules(anchor, anchor_path, scope);
     Report {
         findings: ctx.findings,
@@ -323,6 +348,7 @@ pub(crate) fn collect(
         limit: max_nodes,
         text_unmeasured: ctx.text_unmeasured,
         frames_unmeasured: ctx.frames_unmeasured,
+        overlap_unmeasured: ctx.overlap_unmeasured,
     }
 }
 
@@ -367,7 +393,11 @@ pub(crate) fn run(
             unchecked.push(json!({"rule": r.id, "reason": "truncated"}));
         }
     } else {
-        for (rule, layers) in [("layout.text-overflow", report.text_unmeasured), ("layout.clipped", report.frames_unmeasured)] {
+        for (rule, layers) in [
+            ("layout.text-overflow", report.text_unmeasured),
+            ("layout.clipped", report.frames_unmeasured),
+            ("layout.text-overlap", report.overlap_unmeasured),
+        ] {
             if layers > 0 && settings.enabled(rule) {
                 unchecked.push(json!({"rule": rule, "reason": "measure-cap", "layers": layers}));
             }
@@ -400,6 +430,17 @@ pub(crate) fn run(
         }
         if report.frames_unmeasured > 0 {
             o.insert("framesUnmeasured".into(), json!(report.frames_unmeasured));
+        }
+        // A script's last created layer is selected, so an audit without `scope` checks only that:
+        // said here so a good score is not read as the whole page's.
+        if scope == "selection" {
+            o.insert(
+                "note".into(),
+                json!(format!(
+                    "Checked only the selected or listed layers and what they contain ({} layers), not the whole page; pass scope \"page\" or \"document\" to check everything",
+                    report.nodes
+                )),
+            );
         }
     }
     out
@@ -829,6 +870,9 @@ impl Ctx<'_> {
         if has_hype(chars) {
             self.push("copy.hype", n.id, path, "Copy uses a hype word (\"AI-powered\", \"supercharge\"…)".into(), None);
         }
+        if !chars.is_empty() {
+            self.check_text_placement(n, path);
+        }
 
         // A fixed-width text box whose stored height is shorter than the laid-out text clips or
         // overlaps what follows it. Truncating boxes and auto-width boxes are intentional.
@@ -853,6 +897,70 @@ impl Ctx<'_> {
                     format!("Text needs {needed:.0}px of height but its box is {:.0}px; it clips or overlaps", n.height),
                     None,
                     Some(json!({"needed": needed, "height": n.height})),
+                );
+            }
+        }
+    }
+
+    /// Text whose box passes an edge of the frame it is in (any frame, with or without auto
+    /// layout), and the box kept for the overlap check.
+    fn check_text_placement(&mut self, n: &Node, path: &str) {
+        let Some(b) = self.doc.world_bounds(n.id) else { return };
+        if let Some(frame) = containing_frame(self.doc, n)
+            && let Some(f) = self.doc.world_bounds(frame.id)
+        {
+            let out: Vec<(&str, f64)> = [("left", f.x0 - b.x0), ("top", f.y0 - b.y0), ("right", b.x1 - f.x1), ("bottom", b.y1 - f.y1)]
+                .into_iter()
+                .filter(|(_, d)| *d > EDGE_SLACK)
+                .collect();
+            if !out.is_empty() {
+                let shown: Vec<String> = out.iter().map(|(side, d)| format!("{d:.0}px past the {side}")).collect();
+                let sides: Map<String, Value> = out.iter().map(|(side, d)| ((*side).to_string(), json!(d))).collect();
+                self.push_details(
+                    "layout.text-outside",
+                    n.id,
+                    path,
+                    format!("Text runs out of the frame \"{}\": {} edge", label(frame), shown.join(", ")),
+                    None,
+                    Some(json!({"frame": frame.id, "sides": sides})),
+                );
+            }
+        }
+        if self.texts.len() >= MAX_TEXT_COMPARED {
+            // Seen but not compared: an assertion on this rule cannot prove a pass.
+            if self.settings.enabled("layout.text-overlap") {
+                self.overlap_unmeasured += 1;
+            }
+            return;
+        }
+        let top = top_level(self.doc, n.id);
+        let order = self.texts.len();
+        self.texts.push(PlacedText { id: n.id, path: path.to_string(), name: label(n), top, order, bounds: b });
+    }
+
+    /// Pairs of text layers in the same top-level frame whose boxes overlap, reported on the one
+    /// drawn on top. Sorted by top edge, each text only meets those that start above its bottom.
+    fn check_overlaps(&mut self) {
+        let mut texts = std::mem::take(&mut self.texts);
+        texts.sort_by(|a, b| a.top.cmp(&b.top).then(a.bounds.y0.total_cmp(&b.bounds.y0)));
+        for (i, a) in texts.iter().enumerate() {
+            for b in &texts[i + 1..] {
+                if b.top != a.top || b.bounds.y0 >= a.bounds.y1 - EDGE_SLACK {
+                    break;
+                }
+                let width = a.bounds.x1.min(b.bounds.x1) - a.bounds.x0.max(b.bounds.x0);
+                let height = a.bounds.y1.min(b.bounds.y1) - b.bounds.y0;
+                if !(width > EDGE_SLACK && height > EDGE_SLACK) {
+                    continue;
+                }
+                let (upper, lower) = if b.order > a.order { (b, a) } else { (a, b) };
+                self.push_details(
+                    "layout.text-overlap",
+                    upper.id,
+                    &upper.path,
+                    format!("Overlaps the text \"{}\" by {width:.0}×{height:.0}px", lower.name),
+                    None,
+                    Some(json!({"other": lower.id, "otherPath": lower.path, "width": width, "height": height})),
                 );
             }
         }
@@ -1098,6 +1206,32 @@ fn label(n: &Node) -> String {
     let mut chars = name.chars();
     let short: String = chars.by_ref().take(60).collect();
     if chars.next().is_some() { format!("{short}…") } else { short }
+}
+
+/// The frame a layer sits in, through any groups; `None` on the canvas or in a section.
+fn containing_frame<'a>(doc: &'a Document, n: &Node) -> Option<&'a Node> {
+    let mut parent = n.parent;
+    for _ in 0..256 {
+        let p = doc.node(parent?)?;
+        match p.kind {
+            NodeKind::Frame | NodeKind::Component { .. } | NodeKind::ComponentSet { .. } => return Some(p),
+            NodeKind::Group | NodeKind::BooleanOp { .. } => parent = p.parent,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The layer under the page that holds `id` (itself when it sits on the page).
+fn top_level(doc: &Document, id: NodeId) -> NodeId {
+    let mut current = id;
+    for _ in 0..256 {
+        match doc.node(current).and_then(|n| n.parent).and_then(|p| doc.node(p)) {
+            Some(p) if !p.is_page() => current = p.id,
+            _ => break,
+        }
+    }
+    current
 }
 
 /// A colour that reads as an accent: enough chroma to be a hue rather than a neutral, and neither
