@@ -80,7 +80,11 @@ impl Session {
             return self.pen_double_click(ev);
         }
         // A quick Shift or Cmd/Ctrl click on a cell of the selected table still picks cells: it is a
-        // release, as its press was a plain one.
+        // press (sent here when it came along with the double-click) and a release, as its press
+        // was a plain one.
+        if self.table_press_missed(ev) {
+            self.pointer(&PointerEvent { kind: super::PointerKind::Down, ..ev.clone() })?;
+        }
         if self.table_picks_on_release(ev) {
             return self.up(&PointerEvent { shift: false, cmd: false, ctrl: false, ..ev.clone() });
         }

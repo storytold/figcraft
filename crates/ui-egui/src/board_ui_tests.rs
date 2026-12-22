@@ -831,25 +831,33 @@ fn shift_and_cmd_clicks_pick_several_cells_for_the_bars_colours() {
     let filled = |u: &Ui, n: NodeId| !u.app.session.doc().unwrap().node(n).unwrap().fills.is_empty();
     let picked = |u: &Ui| figcraft_engine::board_table::active_cells(&u.app.session);
     // In the middle of the cell, however tall the fonts make its row.
-    let click_with = |u: &mut Ui, (r, c): (usize, usize), mods: Modifiers| {
+    // The press and the release in one frame (a quick click on a slow frame) or one frame each.
+    let click_in = |u: &mut Ui, (r, c): (usize, usize), mods: Modifiers, together: bool| {
         let n = cell(u, r, c);
         let mid = u.app.session.doc().unwrap().world_bounds(n).unwrap().center();
         let p = u.app.to_screen(mid.x, mid.y);
         u.frame_with(vec![Event::PointerMoved(p)], mods);
-        for pressed in [true, false] {
-            u.frame_with(vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: mods }], mods);
+        let button = |pressed| Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: mods };
+        if together {
+            u.frame_with(vec![button(true), button(false)], mods);
+        } else {
+            for pressed in [true, false] {
+                u.frame_with(vec![button(pressed)], mods);
+            }
         }
         u.frame_with(vec![], Modifiers::NONE);
     };
+    let click_with = |u: &mut Ui, at: (usize, usize), mods: Modifiers| click_in(u, at, mods, false);
     click_with(&mut u, (0, 0), Modifiers::NONE);
     click_with(&mut u, (1, 1), Modifiers::SHIFT);
     let range = vec![cell(&u, 0, 0), cell(&u, 0, 1), cell(&u, 1, 0), cell(&u, 1, 1)];
     assert_eq!((u.app.session.selection(), picked(&u)), (vec![t], range.clone()));
     click_with(&mut u, (2, 2), Modifiers::COMMAND);
     assert_eq!((u.app.session.selection(), picked(&u).len()), (vec![t], 5));
-    // Quick Cmd/Ctrl clicks on the same cell come as double and triple clicks: each still toggles it.
-    for left in [4, 5] {
-        click_with(&mut u, (2, 2), Modifiers::COMMAND);
+    // Quick Cmd/Ctrl clicks on the same cell come as double and triple clicks, the double with its
+    // press and release in one frame: each still toggles it.
+    for (left, together) in [(4, true), (5, false)] {
+        click_in(&mut u, (2, 2), Modifiers::COMMAND, together);
         assert_eq!((u.app.session.selection(), picked(&u).len()), (vec![t], left));
         assert!(u.app.session.ds().unwrap().text_edit.is_none(), "no typing in the cell");
     }

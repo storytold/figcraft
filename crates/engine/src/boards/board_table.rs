@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 use crate::board::{INK, add_text, require};
 use crate::cmd::CommandSpec;
 use crate::params::{get, id, num, num_or, opt_index, req_string};
-use crate::tools::{Gesture, PointerEvent, within_slop};
+use crate::tools::{Gesture, PointerEvent, ToolId, within_slop};
 use crate::{EngineError, Result, Session, bad, spec, textedit};
 
 /// The most rows and columns a table has.
@@ -803,12 +803,22 @@ impl Session {
         } else {
             Pick::One
         };
-        self.tool.table_press = table.map(|_| (ev.p(), how));
-        let Some(table) = table else {
+        // A modified press on anything but a cell (a layer above the table, a line) selects as usual.
+        let picks = how != Pick::One && self.on_selected_tables_cell(ev);
+        self.tool.table_press = table.filter(|_| how == Pick::One || picks).map(|_| (ev.p(), how));
+        if table.is_none() {
             self.tool.table_pick = TablePick::default();
-            return false;
-        };
-        how != Pick::One && self.doc().is_ok_and(|d| cell_at(d, table, ev.p()).is_some())
+        }
+        picks
+    }
+
+    /// Whether `ev` is on a cell of the selected table, with no other layer above it there.
+    fn on_selected_tables_cell(&self, ev: &PointerEvent) -> bool {
+        let Ok(ds) = self.ds() else { return false };
+        let (doc, [t]) = (&ds.doc, ds.selection.as_slice()) else { return false };
+        table_of(doc, *t) == Some(*t)
+            && cell_at(doc, *t, ev.p()).is_some()
+            && self.hit_pick(doc, ds.page, ev.p(), ev.tol() * 2.0, true).is_none_or(|h| h == *t || doc.is_ancestor(*t, h))
     }
 
     /// The release of [`Self::table_press`]: the cell under it is picked, or the range from the
@@ -844,8 +854,17 @@ impl Session {
     /// Whether the release at `ev` ends a Shift or Cmd/Ctrl press on a cell of the selected table,
     /// which picks cells (however soon it follows another click).
     pub(crate) fn table_picks_on_release(&self, ev: &PointerEvent) -> bool {
-        self.tool.table_press.is_some_and(|(s, how)| how != Pick::One && within_slop(ev, s))
-            && self.doc().is_ok_and(|d| self.selection().first().is_some_and(|t| table_of(d, *t) == Some(*t) && cell_at(d, *t, ev.p()).is_some()))
+        self.tool.table_press.is_some_and(|(s, how)| how != Pick::One && within_slop(ev, s)) && self.on_selected_tables_cell(ev)
+    }
+
+    /// Whether a Shift or Cmd/Ctrl double-click at `ev` on a cell of the selected table came
+    /// without its press (a quick click whose press and release arrived together).
+    pub(crate) fn table_press_missed(&self, ev: &PointerEvent) -> bool {
+        self.tool.table_press.is_none()
+            && matches!(self.tool.tool, ToolId::Move | ToolId::Scale)
+            && !self.tool.dev_mode
+            && (ev.shift || ev.cmd)
+            && self.on_selected_tables_cell(ev)
     }
 
     /// Escape with cells picked in the selected table: they are let go and the table stays

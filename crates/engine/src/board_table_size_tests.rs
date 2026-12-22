@@ -254,6 +254,34 @@ fn a_quick_cmd_click_after_a_click_toggles_the_cell() {
     assert!(s.ds().unwrap().text_edit.is_none());
 }
 
+/// A quick Cmd/Ctrl click whose press came along with its double-click (no press of its own)
+/// still takes the cell out of the pick.
+#[test]
+fn a_cmd_double_click_without_its_press_toggles_the_cell() {
+    let (mut s, t, _) = table();
+    pick(&mut s, t, (0, 0), false, false);
+    let p = at(&s, t, 0, 0);
+    s.pointer(&PointerEvent { cmd: true, ctrl: true, ..PointerEvent::at(PointerKind::DoubleClick, p.x, p.y, 1.0) }).unwrap();
+    assert_eq!((s.selection().to_vec(), active_cells(&s)), (vec![t], vec![]));
+    assert!(s.ds().unwrap().text_edit.is_none());
+}
+
+/// A layer over a cell of the selected table takes Shift-clicks there as usual; the cells it
+/// leaves showing still take them.
+#[test]
+fn shift_click_on_a_layer_over_the_table_selects_it() {
+    let (mut s, t, _) = table();
+    let sticky = NodeId(s.execute("board.sticky", &json!({"x": 400, "y": 0})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [t]})).unwrap();
+    pick(&mut s, t, (0, 0), false, false);
+    pick(&mut s, t, (1, 1), true, false);
+    assert_eq!(active_cells(&s).len(), 4);
+    let over = Point::new(440.0, at(&s, t, 0, 2).y);
+    assert!(s.doc().unwrap().world_bounds(sticky).unwrap().contains(over), "the sticky covers the cell there");
+    click_with(&mut s, over, true, false);
+    assert_eq!(s.selection(), [t, sticky]);
+}
+
 /// Escape after a press on a cell: the release in place picks nothing, and the range stays.
 #[test]
 fn escape_drops_a_pending_cell_pick() {

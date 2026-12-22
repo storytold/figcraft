@@ -299,7 +299,7 @@ impl PointerEvent {
     pub(crate) fn p(&self) -> Point {
         Point::new(self.x, self.y)
     }
-    fn tol(&self) -> f64 {
+    pub(crate) fn tol(&self) -> f64 {
         1.0 / self.zoom.max(1e-6)
     }
 }
