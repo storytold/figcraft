@@ -622,16 +622,18 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
     let mut caught = Vec::with_capacity(steps.len());
     let mut missing = Vec::new();
     let outcome = s.grouped(&format!("run {script}"), |s| {
-        for (i, step) in steps.iter().enumerate() {
+        let ran = steps.iter().enumerate().try_for_each(|(i, step)| {
             failed_at = i;
             let ran = s.batch_step(&mut scope, &step.command, &step.params);
             caught.push(std::mem::take(&mut s.caught_warnings));
             ran?;
             s.ui_requests.clear();
-        }
-        // Before the group ends, while the tabs the script closed can still be read.
+            Ok(())
+        });
+        // Before the group ends, while the tabs the script closed can still be read; also when a
+        // step failed, as the warnings reported then are those of the steps before it.
         missing = missing_fonts_in(s);
-        Ok(())
+        ran
     });
     if let Err(e) = outcome {
         let cmd = steps.get(failed_at).map_or("", |step| step.command.as_str());
@@ -645,7 +647,7 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
         if cmd == "command.batch" {
             ran.push(json!({"warnings": std::mem::take(&mut s.aborted_warnings)}));
         }
-        report_warnings(&grouped_warnings(&ran, &caught), &missing_fonts_in(&s), io);
+        report_warnings(&grouped_warnings(&ran, &caught), &missing, io);
         return Ok(1);
     }
     // A plugin panel the script's end closed (its widget is gone) reports as closed.
@@ -707,8 +709,16 @@ fn report_warnings(warnings: &[(&str, usize, usize)], missing: &[figcraft_engine
 /// it was last.
 fn missing_fonts_in(s: &Session) -> Vec<figcraft_engine::fonts::Missing> {
     let mut all: Vec<figcraft_engine::fonts::Missing> = Vec::new();
-    let mut files = std::collections::HashSet::new();
-    let docs = s.docs.iter().chain(s.closed_in_group().iter().rev()).filter(|d| d.path.as_deref().is_none_or(|p| files.insert(p)));
+    let mut files: Vec<&str> = Vec::new();
+    // By file, not spelling: a file saved by one path and reopened by another is still one.
+    let docs = s.docs.iter().chain(s.closed_in_group().iter().rev()).filter(|d| {
+        let Some(p) = d.path.as_deref() else { return true };
+        let first = !files.iter().any(|f| figcraft_engine::file_access::same_file(f, p));
+        if first {
+            files.push(p);
+        }
+        first
+    });
     for m in docs.flat_map(|d| figcraft_engine::fonts::missing(&d.doc)) {
         match all.iter_mut().find(|k| k.family.to_lowercase() == m.family.to_lowercase()) {
             Some(k) => {
@@ -1377,19 +1387,28 @@ mod tests {
     }
 
     /// A script that saves and closes the document it set a missing family in still ends with the
-    /// family's 40 layers and fallback, in either output; reopening the file doesn't count them twice.
+    /// family's 40 layers and fallback, in either output, also when a later step fails; reopening
+    /// the file, by its path or another spelling of it, doesn't count them twice.
     #[test]
     fn a_missing_font_in_a_closed_document_keeps_its_layers() {
         let dir = temp_dir("run-missing-font-closed-file");
         let path = dir.join("saved.figcraft").to_str().unwrap().to_string();
+        let other_spelling = dir.join(".").join("saved.figcraft").to_str().unwrap().to_string();
         let mut lines = texts_set_to(0, 40, NO_SUCH_FONT);
         lines.push(json!({"command": "file.save", "params": {"path": path}}).to_string());
-        lines.push(r#"{"command": "file.close"}"#.into());
-        let mut runs = Vec::from(run_both("run-missing-font-closed", &lines, None));
-        lines.extend([r#"{"command": "file.reopenClosed"}"#.to_string(), r#"{"command": "file.close"}"#.into()]);
-        runs.extend(run_both("run-missing-font-reopened", &lines, None));
-        for (r, out, err) in runs {
-            assert_eq!(r.unwrap(), 0, "{err}");
+        let close = r#"{"command": "file.close"}"#.to_string();
+        lines.push(close.clone());
+        let then = |more: &[String]| [lines.as_slice(), more].concat();
+        let mut runs: Vec<_> = run_both("run-missing-font-closed", &lines, None).into_iter().map(|r| (r, 0)).collect();
+        for (name, more, code) in [
+            ("run-missing-font-reopened", vec![r#"{"command": "file.reopenClosed"}"#.to_string(), close.clone()], 0),
+            ("run-missing-font-respelled", vec![json!({"command": "file.open", "params": {"path": other_spelling}}).to_string()], 0),
+            ("run-missing-font-closed-failed", vec![r#"{"command": "no.such.command"}"#.to_string()], 1),
+        ] {
+            runs.extend(run_both(name, &then(&more), None).into_iter().map(|r| (r, code)));
+        }
+        for ((r, out, err), code) in runs {
+            assert_eq!(r.unwrap(), code, "{err}");
             let warned: Vec<&str> = err.lines().filter(|l| l.starts_with("warning:")).collect();
             assert_eq!(warned.len(), 1, "{err}");
             assert!(warned[0].contains(NO_SUCH_FONT) && warned[0].contains("40 layers draw in "), "{err}");
