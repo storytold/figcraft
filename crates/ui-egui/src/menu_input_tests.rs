@@ -70,6 +70,11 @@ fn simplify_amount_maps_to_a_tolerance() {
 
 /// A wave 60 high in 40 smooth cubics, each with its own point, made the session's selection.
 fn wavy_vector(s: &mut Session) -> NodeId {
+    wavy_vector_in(s, json!({}))
+}
+
+/// [`wavy_vector`] with more `vector.create` parameters (`parent`).
+fn wavy_vector_in(s: &mut Session, mut params: serde_json::Value) -> NodeId {
     let wave = |x: f64| ((x / 60.0).sin() * 30.0, (x / 60.0).cos() * 0.5);
     let mut d = String::from("M0 0");
     for i in 0..40 {
@@ -78,7 +83,8 @@ fn wavy_vector(s: &mut Session) -> NodeId {
         let h = 20.0 / 3.0;
         d += &format!(" C{} {} {} {} {x1} {y1}", x0 + h, y0 + d0 * h, x1 - h, y1 - d1 * h);
     }
-    let id = s.execute("vector.create", &json!({"path": d})).unwrap()["id"].clone();
+    params["path"] = d.into();
+    let id = s.execute("vector.create", &params).unwrap()["id"].clone();
     s.execute("select.set", &json!({"ids": [id.clone()]})).unwrap();
     serde_json::from_value(id).unwrap()
 }
@@ -124,12 +130,7 @@ fn simplify_dialog_applies_the_amount_on_its_slider() {
     let dialog = ui.ctx.memory(|m| m.area_rect(egui::Id::unique("simplify_dialog"))).unwrap();
     assert!((dialog.center().x - bar.center().x).abs() < 1.0);
     assert!(dialog.bottom() < bar.top() && bar.top() - dialog.bottom() < bar.height());
-    let find = |ui: &mut Ui, role: Role, label: &str| {
-        let nodes = ui.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
-        let (_, node) = nodes.into_iter().find(|(_, n)| n.role() == role && n.label() == Some(label)).expect("the dialog's control");
-        node.bounds().expect("where it is drawn")
-    };
-    let slider = find(&mut ui, Role::Slider, "Simplify");
+    let slider = control_bounds(&mut ui, Role::Slider, "Simplify");
     let y = f64::midpoint(slider.y0, slider.y1) as f32;
     click(&mut ui, pos2(slider.x0 as f32 + 1.0, y));
     let fine = document_points(&ui.app.render_preview().unwrap(), id);
@@ -140,14 +141,14 @@ fn simplify_dialog_applies_the_amount_on_its_slider() {
     assert_eq!(points(&ui.app.session, id), before, "nothing runs before Simplify");
     let coarse = document_points(&ui.app.render_preview().unwrap(), id);
     assert!(coarse < fine);
-    let field = find(&mut ui, Role::SpinButton, "Simplify");
+    let field = control_bounds(&mut ui, Role::SpinButton, "Simplify");
     click(&mut ui, pos2(f64::midpoint(field.x0, field.x1) as f32, f64::midpoint(field.y0, field.y1) as f32));
     ui.frame(vec![Event::Text("0".into())]);
     let typed = document_points(&ui.app.render_preview().unwrap(), id);
     assert!(typed > coarse, "typing previews before the field loses focus");
     assert_eq!(points(&ui.app.session, id), before);
     assert_eq!(ui.app.session.ds().unwrap().history.undo.len(), undo_steps);
-    let button = find(&mut ui, Role::Button, "Accept");
+    let button = control_bounds(&mut ui, Role::Button, "Accept");
     click(&mut ui, pos2(f64::midpoint(button.x0, button.x1) as f32, f64::midpoint(button.y0, button.y1) as f32));
     assert!(ui.app.ui.menu_input.is_none(), "the dialog closes");
     assert!(ui.app.ui.last_error.is_none());
@@ -162,6 +163,80 @@ fn simplify_dialog_applies_the_amount_on_its_slider() {
     ui.frame(vec![Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
     assert!(ui.app.render_preview().is_none());
     assert_eq!(points(&ui.app.session, id), before);
+}
+
+fn control_bounds(ui: &mut Ui, role: Role, label: &str) -> egui::accesskit::Rect {
+    let nodes = ui.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let (_, node) = nodes.into_iter().find(|(_, n)| n.role() == role && n.label() == Some(label)).expect("the dialog's control");
+    node.bounds().expect("where it is drawn")
+}
+
+fn open_simplify_at(ui: &mut Ui, at: f64) {
+    menus::invoke(&mut ui.app, "vector.simplify");
+    ui.app.ui.menu_input = Some(MenuInput::Simplify { amount: at, preview: at });
+}
+
+/// Simplifying a vector inside a main component previews its instances as Accept leaves them.
+#[test]
+fn simplify_preview_shows_instances_following_their_main_component() {
+    let mut s = Session::new();
+    let frame = s.execute("node.create", &json!({"type": "frame", "x": 0, "y": 0, "width": 900, "height": 100})).unwrap()["id"].clone();
+    let id = wavy_vector_in(&mut s, json!({"parent": frame}));
+    let main = s.execute("component.create", &json!({"ids": [frame]})).unwrap()["id"].clone();
+    let inst = s.execute("instance.create", &json!({"component": main, "x": 0, "y": 300})).unwrap()["id"].clone();
+    let inst: NodeId = serde_json::from_value(inst).unwrap();
+    let copy = s.doc().unwrap().node(inst).unwrap().children[0];
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let before = points(&s, copy);
+    let mut ui = Ui::new(s);
+    open_simplify_at(&mut ui, 100.0);
+    ui.ctx.enable_accesskit();
+    ui.frame(vec![]);
+    ui.frame(vec![]);
+    let preview = ui.app.render_preview().unwrap();
+    assert!(document_points(&preview, copy) < before);
+    assert_eq!(points(&ui.app.session, copy), before);
+    let button = control_bounds(&mut ui, Role::Button, "Accept");
+    click(&mut ui, pos2(f64::midpoint(button.x0, button.x1) as f32, f64::midpoint(button.y0, button.y1) as f32));
+    for node in [id, copy] {
+        let network = figcraft_engine::vectoredit::network;
+        assert_eq!(network(ui.app.session.doc().unwrap(), node).unwrap(), network(&preview, node).unwrap());
+    }
+}
+
+/// In vector edit mode the previewed points are not handles: a drag on one changes nothing until
+/// the dialog closes.
+#[test]
+fn simplify_preview_in_vector_edit_mode_keeps_points_still() {
+    let mut s = Session::new();
+    let id = wavy_vector(&mut s);
+    s.execute("vector.edit.begin", &json!({"id": id})).unwrap();
+    let mut ui = Ui::new(s);
+    ui.frame(vec![]);
+    let network = |ui: &Ui| figcraft_engine::vectoredit::network(ui.app.session.doc().unwrap(), id).unwrap().clone();
+    let drag = |ui: &mut Ui| {
+        let v = network(ui).vertices[0];
+        let w = ui.app.session.doc().unwrap().world_transform(id) * figcraft_geom::Point::new(v.x, v.y);
+        let from = ui.app.to_screen(w.x, w.y);
+        let to = from + egui::vec2(40.0, 40.0);
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        ui.frame(vec![Event::PointerMoved(from)]);
+        ui.frame(vec![button(from, true)]);
+        ui.frame(vec![Event::PointerMoved(from + egui::vec2(20.0, 20.0))]);
+        ui.frame(vec![Event::PointerMoved(to)]);
+        ui.frame(vec![button(to, false)]);
+    };
+    let before = network(&ui);
+    open_simplify_at(&mut ui, 100.0);
+    ui.frame(vec![]);
+    assert!(document_points(&ui.app.render_preview().unwrap(), id) < before.vertices.len());
+    drag(&mut ui);
+    assert!(network(&ui) == before, "the preview's points don't move the vector's");
+    assert!(ui.app.session.ds().unwrap().vector_edit.as_ref().unwrap().vertices.is_empty(), "nor select its points");
+    ui.app.ui.menu_input = None;
+    ui.frame(vec![]);
+    drag(&mut ui);
+    assert!(network(&ui) != before, "with the dialog closed the same drag moves the point");
 }
 
 fn click(ui: &mut Ui, p: Pos2) {

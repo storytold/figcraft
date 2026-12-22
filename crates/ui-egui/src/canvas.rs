@@ -538,9 +538,17 @@ impl FigApp {
         self.canvas.simplify = None;
         let mut shown = (*base).clone();
         figcraft_engine::cmd::structure::simplify_vectors(&mut shown, &ds.selection, crate::dialogs::simplify_tolerance(amount)).ok()?;
+        // As after Accept: instances follow their main components, groups and auto layout re-fit.
+        figcraft_engine::normalize(&mut shown, &base);
         let shown = Arc::new(shown);
         self.canvas.simplify = Some(SimplifyPreview { base, selection: ds.selection.clone(), amount, shown: shown.clone() });
         Some(shown)
+    }
+
+    /// Simplify previews a vector being point-edited: the points shown are the preview's, not the
+    /// network vector-edit gestures act on, so until the dialog closes the canvas only pans and zooms.
+    pub(crate) fn simplify_freezes_points(&self) -> bool {
+        matches!(self.ui.menu_input, Some(crate::dialogs::MenuInput::Simplify { .. })) && self.session.ds().is_ok_and(|ds| ds.vector_edit.is_some())
     }
 }
 
@@ -665,7 +673,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     // A label rename the press took the keyboard from commits first, not into a move it begins.
     crate::frame_labels::commit_released_rename(app, &ctx);
     // An embed's canvas ([`crate::view_only`]) is only looked around in.
-    let own_cursor = if app.ui.view_only.is_some() {
+    let own_cursor = if app.ui.view_only.is_some() || app.simplify_freezes_points() {
         input::navigate(app, ui, &resp);
         false
     } else {
