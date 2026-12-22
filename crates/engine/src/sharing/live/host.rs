@@ -55,13 +55,16 @@ fn check_sharable(cmd: &str, doc: &figcraft_doc::Document) -> Result<()> {
     ))
 }
 
-/// Refuse `p` when it gives an option of command `cmd` as null. [`get`] and [`string`] read null as
-/// left out, and what is left out of a command that shares takes a default that gives more away
-/// than whoever wrote null may have meant: `via` goes to a server, `access` lets people edit, `on`
-/// opens a port, `expires` never comes. Every command that opens a way into a file starts with
-/// this, so it holds for options added later too.
-pub(super) fn no_nulls(cmd: &str, p: &Value) -> Result<()> {
-    match p.as_object().and_then(|o| o.iter().find(|(_, v)| v.is_null())) {
+/// Refuse `p` when it isn't an object of options, or gives an option of command `cmd` as null.
+/// [`get`] and [`string`] read null as left out, and what is left out of a command that shares
+/// takes a default that gives more away than whoever wrote null may have meant: `via` goes to a
+/// server, `access` lets people edit, `on` opens a port, `expires` never comes. Anything but an
+/// object (a list, `false`, null) reads as one with every option left out, so it is refused for the
+/// same reason. Every command that opens a way into a file starts with this, so it holds for
+/// options added later too.
+pub(super) fn check_options(cmd: &str, p: &Value) -> Result<()> {
+    let options = p.as_object().ok_or_else(|| bad(cmd, "the parameters must be an object of options ({} for the defaults)"))?;
+    match options.iter().find(|(_, v)| v.is_null()) {
         Some((option, _)) => Err(bad(cmd, format!("`{option}` can't be null: give it a value, or leave it out for its default"))),
         None => Ok(()),
     }
@@ -69,7 +72,7 @@ pub(super) fn no_nulls(cmd: &str, p: &Value) -> Result<()> {
 
 /// `collab.host`: host the open file (on this machine unless `p` says where) with an invite link.
 pub(super) fn host(s: &mut Session, p: &Value) -> Result<Value> {
-    no_nulls("collab.host", p)?;
+    check_options("collab.host", p)?;
     start_host(s, "collab.host", p, Bind::Local, Hosted::Link)?;
     Ok(s.live_summary())
 }
@@ -119,7 +122,7 @@ pub(super) fn start_host(s: &mut Session, cmd: &str, p: &Value, bind: Bind, how:
 
 pub(super) fn publish(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "collab.publish";
-    no_nulls(CMD, p)?;
+    check_options(CMD, p)?;
     let server = req_string(CMD, p, "server")?;
     start_publish(s, CMD, &server, p, false, None)?;
     Ok(s.live_summary())
@@ -172,7 +175,7 @@ pub(super) fn access_param(cmd: &str, p: &Value) -> Result<Option<Access>> {
 /// already) switch which code shows.
 pub(super) fn share(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "collab.share";
-    no_nulls(CMD, p)?;
+    check_options(CMD, p)?;
     // Anything given that isn't one of the three is refused, a list or an object too: read as left
     // out, a mistyped "private" would send the file to a server.
     let via = match get(p, "via").map(|v| v.as_str().map(str::trim)) {

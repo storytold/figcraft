@@ -833,7 +833,8 @@ resuming with its offline edits, and leaving the session going back to snapshot 
     (`private.outside.status` `kept`, with the router's address and the port): the
     port may still be open there, though an invite and the host are still needed to get in.
     Stopping doesn't wait for the router; quitting the app does, at most 8.5 seconds, also for a
-    port turned off just before. One it still kept is told at the next start.
+    port turned off just before. One it still kept, or gave no word on by then, is told at the
+    next start.
   - Not there: hole punching or a relay for hosts whose router can't do that (a VPN or a port
     forwarded by hand still works), and PCP or NAT-PMP. The browser can't join (it can't pin a
     certificate).

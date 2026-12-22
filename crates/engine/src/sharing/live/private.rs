@@ -8,7 +8,7 @@
 //! There is no join code: a code has no room for the pin of the session's certificate, so a code's
 //! join isn't encrypted. Never give a private session one.
 
-use super::host::{access_param, no_nulls, start_host};
+use super::host::{access_param, check_options, start_host};
 use super::options::Bind;
 use super::types::{NO_SESSION, SessionId, Share, Via, WayIn};
 use super::{Access, EngineError, Live, Result, Role, Serialize, Session, Status, Value, bad, get, json};
@@ -184,7 +184,7 @@ fn hosted<'a>(s: &'a mut Session, cmd: &str) -> Result<(&'a Live, &'a Private)> 
 /// `collab.invite`: one more invite to the open file's private session.
 pub(super) fn invite(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "collab.invite";
-    no_nulls(CMD, p)?;
+    check_options(CMD, p)?;
     let access = access_param(CMD, p)?.unwrap_or_default();
     let id = hosted(s, CMD)?.0.id;
     let made = add_invite(s, CMD, id, access)?;
@@ -195,7 +195,7 @@ pub(super) fn invite(s: &mut Session, p: &Value) -> Result<Value> {
 /// the home router, or no longer.
 pub(super) fn outside(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "collab.outside";
-    no_nulls(CMD, p)?;
+    check_options(CMD, p)?;
     let on = match get(p, "on") {
         None => true,
         Some(v) => v.as_bool().ok_or_else(|| bad(CMD, "`on` must be true or false"))?,

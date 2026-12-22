@@ -2,7 +2,7 @@ use figcraft_doc::NodeId;
 
 use super::host::hosting_json;
 use super::private::Private;
-use super::types::{NO_SESSION, SessionId, Share, SharedLink, Status, Via};
+use super::types::{NO_SESSION, SessionId, Share, SharedLink, Status};
 use super::{
     Access, Arc, Client, EditingText, EngineError, EngineRecompute, FollowedView, Live, Result, ServerMsg, Session, Value, ViewState, bad, busy,
     close, code, editing_of, json,
@@ -594,8 +594,8 @@ impl Session {
                 let code = |l: Option<&SharedLink>| l.and_then(|l| l.code.as_deref()).map(code::grouped);
                 json!({
                     "via": sh.via,
-                    "access": sh.access.id(),
-                    "shared": sh.links.is_some() || sh.via == Via::Private,
+                    "access": l.shared_access().map(Access::id),
+                    "shared": sh.is_shared(),
                     "editCode": code(edit),
                     "viewCode": code(view),
                     "commentCode": code(comment),

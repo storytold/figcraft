@@ -149,6 +149,31 @@ fn a_second_window_quitting_keeps_the_first_ones_recent_files() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The first window quits and its router keeps a port. The second, open since before, knows nothing
+/// of it and saves later: the record stays until a start tells it, and only that one goes.
+#[test]
+fn a_second_window_saving_keeps_the_first_ones_kept_port() {
+    use crate::{kept_ports::forget, services::write_prefs};
+    use figcraft_engine::{Prefs, live::Kept};
+    let dir = root("kept-ports");
+    let kept = |port| Kept { router: "192.168.1.1".into(), port, why: "refused".into() };
+    let on_disk = || Desktop::load_from(Some(dir.clone()), Arc::new(Mutex::new(None))).prefs.unwrap_or_default().kept_ports;
+    let second = Prefs::default();
+    write_prefs(&dir, &Prefs { kept_ports: vec![kept(47900)], ..Prefs::default() }).unwrap();
+    write_prefs(&dir, &second).unwrap();
+    write_prefs(&dir, &second).unwrap();
+    assert_eq!(on_disk(), [kept(47900)]);
+
+    // The next start tells it while another window quits with a port of its own.
+    let told = on_disk();
+    write_prefs(&dir, &Prefs { kept_ports: vec![kept(47901)], ..Prefs::default() }).unwrap();
+    forget(&dir, &told);
+    assert_eq!(on_disk(), [kept(47901)]);
+    write_prefs(&dir, &second).unwrap();
+    assert_eq!(on_disk(), [kept(47901)], "a told one doesn't come back");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Two app windows opened before the first plugin rating rate as the installation's one rater id,
 /// and neither a window's stale copy of the preferences nor an id it made itself replaces or
 /// drops the kept one, so a restart rates as the same rater.

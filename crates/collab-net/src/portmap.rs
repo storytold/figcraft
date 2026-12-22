@@ -20,7 +20,8 @@
 //! - Mappings last [`LIFETIME`] and are renewed, so a crash leaves one that ends by itself.
 //! - Quitting waits for every forward that was dropped, just now or before ([`finish`]): the
 //!   process must not end between the question whose the port is and its removal. The wait is
-//!   longer than the requests a forward can still make, and has an end.
+//!   longer than the requests a forward can still make, and has an end. A port that may still be
+//!   open when it ends is given back, for the next start to tell.
 //! - One [`Forward`] at a time talks to the router about a port: the next one for that port,
 //!   from this session or a later one, starts only once the one before it has finished there
 //!   ([`queue`]), so a late removal never takes the new mapping away. One that is still not done
@@ -48,6 +49,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use figcraft_engine::live::Kept;
 use queue::{Leaving, turn};
 use text::RouterUrl;
 
@@ -135,20 +137,23 @@ impl Forward {
         let address: Arc<Mutex<Option<SocketAddrV4>>> = Arc::default();
         let (stop, stopped) = channel();
         let (finished, done) = channel();
-        let (at, stopped_before) = (address.clone(), leaving.clone());
+        let (at, line) = (address.clone(), leaving.clone());
         let place = leaving.enter();
         std::thread::Builder::new().name("port-forward".into()).spawn(move || {
             // Taken on this thread: when it can't be started, nothing is taken and the next one
             // still waits for them. Only those ahead of it: stopped before it first runs, its own
             // end is in that list too.
-            let before = stopped_before.take(place, local.port());
+            let before = line.take(place, local.port());
             let busy = || report(Report::Failed("the router is still busy with the last request: try again in a moment".into()));
             if turn(&before, SETTLE, busy) {
-                hold(local, find, &stopped, |r| {
+                hold(local, find, &stopped, &|router, port| line.may_have(place, router, port), |r| {
                     *at.lock().unwrap_or_else(PoisonError::into_inner) = if let Report::Open { at, .. } = &r { Some(*at) } else { None };
                     report(r);
                 });
             }
+            // After its last report, so a quit that stops waiting now has one word of the port or
+            // the other.
+            line.has_none(place);
             let _ = finished.send(());
         })?;
         Ok(Self { address, stop: Some(stop), done: Some(done), port: local.port(), place, leaving })
@@ -173,14 +178,31 @@ impl Drop for Forward {
 
 /// The app is quitting, and every forward was dropped: wait until they have finished with the
 /// router, so none leaves its port open because the process ended first. At most [`EXIT_LIMIT`].
-pub(crate) fn finish() {
-    if !Leaving::shared().settle(EXIT_LIMIT) {
-        log::warn!("private session: the router didn't answer before the app quit; a port may stay open until its lease ends");
-    }
+/// Gives back the ports that may still be open then: nothing hears of them any more once the
+/// process has ended.
+pub(crate) fn finish() -> Vec<Kept> {
+    unfinished(&Leaving::shared(), EXIT_LIMIT)
 }
 
-/// The thread of a [`Forward`]: open, renew until `stopped`, remove.
-fn hold(local: SocketAddrV4, find: impl FnOnce(&dyn Fn() -> bool) -> Result<Router, String>, stopped: &Receiver<()>, report: impl Fn(Report)) {
+/// Wait for the forwards in `leaving`, at most `limit`: the ports of those that haven't finished.
+fn unfinished(leaving: &Leaving, limit: Duration) -> Vec<Kept> {
+    if leaving.settle(limit) {
+        return Vec::new();
+    }
+    let why = "it didn't answer before FigCraft quit";
+    log::warn!("private session: the router didn't answer before the app quit; a port may still be open");
+    leaving.may_be_open().into_iter().map(|(router, port)| Kept { router: router.to_string(), port, why: why.into() }).collect()
+}
+
+/// The thread of a [`Forward`]: open, renew until `stopped`, remove. `asking` hears of each port
+/// before the router is asked to open it.
+fn hold(
+    local: SocketAddrV4,
+    find: impl FnOnce(&dyn Fn() -> bool) -> Result<Router, String>,
+    stopped: &Receiver<()>,
+    asking: &dyn Fn(Ipv4Addr, u16),
+    report: impl Fn(Report),
+) {
     let over = || !matches!(stopped.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
     // Stopped while it waited its turn: nothing is searched for.
     if over() {
@@ -201,7 +223,7 @@ fn hold(local: SocketAddrV4, find: impl FnOnce(&dyn Fn() -> bool) -> Result<Rout
     if over() {
         return;
     }
-    let mut lease = match ip.map_err(Unopened::from).and_then(|ip| Lease::open(router, ip, local, &over)) {
+    let mut lease = match ip.map_err(Unopened::from).and_then(|ip| Lease::open(router, ip, local, &over, &|port| asking(home, port))) {
         Ok(l) => l,
         Err(e) => {
             // Stopped meanwhile: nobody waits to hear why. A port it may have left is still told.
@@ -267,8 +289,8 @@ struct Lease {
 impl Lease {
     /// Map a port on `router`, whose outside address is `ip`, to `local`. Once `over` says the
     /// forward was stopped, the router is asked for nothing more: no other port, and no mapping
-    /// without an end.
-    fn open(router: Router, ip: Ipv4Addr, local: SocketAddrV4, over: &dyn Fn() -> bool) -> Result<Self, Unopened> {
+    /// without an end. `asking` hears of each port before it is asked for.
+    fn open(router: Router, ip: Ipv4Addr, local: SocketAddrV4, over: &dyn Fn() -> bool, asking: &dyn Fn(u16)) -> Result<Self, Unopened> {
         let stopped = || Unopened::from("sharing with other networks was turned off".to_string());
         let mut last = String::new();
         // The same port outside, or a spare one when another device has it.
@@ -276,6 +298,7 @@ impl Lease {
             if over() {
                 return Err(stopped());
             }
+            asking(port);
             let mut made = add(&router, port, local, LIFETIME);
             let permanent = made.as_ref().is_err_and(|e| e.code == Some(ONLY_PERMANENT));
             if permanent {

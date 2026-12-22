@@ -444,7 +444,7 @@ const MAX_STATE: u64 = 64 << 20;
 
 /// What `dir`'s preferences file holds, or an empty object. A file this large isn't one the app
 /// wrote: nothing waits on it.
-fn read_state(dir: &Path) -> Value {
+pub(crate) fn read_state(dir: &Path) -> Value {
     let path = dir.join(STATE);
     let len = match std::fs::metadata(&path) {
         Ok(m) => m.len(),
@@ -572,8 +572,6 @@ pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::re
     }
     let kept_ports = std::mem::take(&mut app.session.live).finish();
     // Nobody is left to tell that a router kept a port open, so the next start does.
-    // shortcut: another window's copy of the preferences, saved after this, forgets it; merge the
-    // list as the recent files are if that turns out to matter.
     if let Some(dir) = dir.filter(|_| !kept_ports.is_empty()) {
         app.session.prefs.kept_ports.extend(kept_ports);
         let _ = write_prefs(dir, &app.session.prefs);
@@ -582,7 +580,8 @@ pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::re
 
 /// Write `prefs` to `dir` atomically (a temporary file renamed over the old one: a crash leaves
 /// either version whole). They hold online owner tokens, so on Unix only the owner can read them.
-/// The recent files are merged with the ones on disk ([`merged_recents`]), and the agent consent
+/// The recent files are merged with the ones on disk ([`merged_recents`]), so are the ports a
+/// router kept ([`crate::kept_ports`]), and the agent consent
 /// saved there stays unless `prefs` holds a newer change of it ([`Prefs::connect_agents_at`]):
 /// another app window's older copy never brings back consent the person took back, however often
 /// that window saves. Reading, merging and writing hold a lock on `state.json.lock`, so saves from
@@ -594,10 +593,10 @@ pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) -> Result<(), String> {
         log::warn!("preferences: {why}");
         why
     })?;
-    let tmp = dir.join("state.json.tmp");
     let on_disk = read_state(dir);
     let mut kept = json!(prefs);
     kept["recent_files"] = json!(merged_recents(prefs, &on_disk));
+    kept["kept_ports"] = json!(crate::kept_ports::merged(prefs, &on_disk));
     // The installation's plugin rater id, once kept, stays: a window that read the preferences
     // before it was made (or made its own meanwhile) never replaces or drops it ([`keep_rater`]).
     if let Some(id) = kept_rater(&on_disk) {
@@ -614,9 +613,7 @@ pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) -> Result<(), String> {
             };
         }
     }
-    let written = std::fs::create_dir_all(dir)
-        .and_then(|()| write_private(&tmp, json!({"prefs": kept}).to_string().as_bytes()))
-        .and_then(|()| std::fs::rename(&tmp, dir.join(STATE)));
+    let written = write_state(dir, &json!({"prefs": kept}));
     drop(lock);
     written.map_err(|e| {
         let why = format!("couldn't write them in {}: {e}", dir.display());
@@ -644,8 +641,7 @@ pub(crate) fn keep_rater(dir: &Path, mine: &str) -> Option<String> {
         state = json!({"prefs": {}});
     }
     state["prefs"]["plugin_rater"] = json!(mine);
-    let tmp = dir.join("state.json.tmp");
-    let written = write_private(&tmp, state.to_string().as_bytes()).and_then(|()| std::fs::rename(&tmp, dir.join(STATE)));
+    let written = write_state(dir, &state);
     drop(lock);
     match written {
         Ok(()) => Some(mine.to_string()),
@@ -656,9 +652,16 @@ pub(crate) fn keep_rater(dir: &Path, mine: &str) -> Option<String> {
     }
 }
 
+/// Write `state` as the preferences file in `dir`, whole or not at all. Only while [`lock_state`]
+/// is held.
+pub(crate) fn write_state(dir: &Path, state: &Value) -> std::io::Result<()> {
+    let tmp = dir.join("state.json.tmp");
+    write_private(&tmp, state.to_string().as_bytes()).and_then(|()| std::fs::rename(&tmp, dir.join(STATE)))
+}
+
 /// The lock every preferences save holds while it reads, merges and writes `state.json`
 /// ([`write_prefs`]), across app processes; released when the file is dropped.
-fn lock_state(dir: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn lock_state(dir: &Path) -> std::io::Result<std::fs::File> {
     std::fs::create_dir_all(dir)?;
     let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(dir.join("state.json.lock"))?;
     file.lock()?;

@@ -22,6 +22,11 @@ fn a_private_session_shows_who_waits_until_they_are_answered() {
     let shapes = click(&mut h, &shapes, "Private");
     let shapes = click(&mut h, &shapes, "Start sharing");
     assert!(script.lock().unwrap().hosted.iter().all(|o| o.private));
+    let shared = |h: &Harness| crate::live::inspect(&h.app)["share"].clone();
+    assert_eq!(shared(&h), json!({"via": "private", "access": "edit", "shared": true}));
+    h.app.session.execute("collab.invite", &json!({"access": "view"})).unwrap();
+    assert_eq!(shared(&h)["access"], "view", "the invite shown");
+    h.app.session.execute("collab.invite", &json!({"access": "edit"})).unwrap();
     assert!(has_text(&shapes, "Invite link (Can edit)") && has_text(&shapes, "Invite to view") && !has_text(&shapes, "Copy code"));
     // Other networks: only when asked, and a router that refuses says why.
     assert!(script.lock().unwrap().outside.is_empty());

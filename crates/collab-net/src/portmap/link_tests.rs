@@ -77,6 +77,26 @@ fn quitting_doesnt_wait_for_ever() {
     assert_eq!(leaving.take(leaving.enter(), LOCAL.port()).len(), 1);
 }
 
+/// The router still thinks when the wait ends: the port may stay open after the process, so it is
+/// given back for the next start, also when a later forward is the one waiting for it. Nothing is
+/// given back once the port is closed.
+#[test]
+fn a_port_the_router_says_nothing_about_as_the_app_quits_is_told() {
+    let (r, home) = router(Home { ip: PUBLIC.into(), slow_lookup: Duration::from_millis(1500), ..Home::default() });
+    let at = r.control.host.to_string();
+    let leaving = Arc::<Leaving>::default();
+    let (tx, rx) = mpsc::channel();
+    let first = Forward::with(LOCAL, leaving.clone(), move |_| Ok(r), move |r| drop(tx.send(r))).unwrap();
+    let Ok(Report::Open { at: outside, .. }) = rx.recv_timeout(Duration::from_secs(10)) else { panic!("the port opens") };
+    drop(first);
+    let second = Forward::with(LOCAL, leaving.clone(), |_| Err("not asked".into()), |_| ()).unwrap();
+    drop(second);
+
+    let told: Vec<_> = unfinished(&leaving, Duration::from_millis(50)).into_iter().map(|k| (k.router, k.port)).collect();
+    assert_eq!(told, [(at, outside.port())]);
+    assert!(unfinished(&leaving, Duration::from_secs(10)).is_empty() && home.lock().unwrap().open.is_empty());
+}
+
 /// While the port is open an invite names the address outside, and beside it this computer's own,
 /// for someone on the same network: many home routers don't lead them back in from outside.
 #[test]

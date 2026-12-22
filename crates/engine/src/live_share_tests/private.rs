@@ -305,7 +305,9 @@ fn a_port_the_router_kept_as_the_app_quit_is_told_at_the_next_start() {
     let (mut s, script) = session();
     ex(&mut s, "collab.share", json!({"via": "private"}));
     ex(&mut s, "collab.outside", json!({}));
-    script.lock().unwrap().at_the_end.push(Event::OutsideKept { attempt: 1, kept: kept(47900) });
+    // Told twice: by the forward, and as one that hadn't finished when the wait ended.
+    let twice = [1, 0].map(|attempt| Event::OutsideKept { attempt, kept: kept(47900) });
+    script.lock().unwrap().at_the_end.extend(twice);
     let left = s.live.finish();
     assert_eq!(left, [kept(47900)]);
     assert_eq!(script.lock().unwrap().left.len(), 1, "the session was ended first");
@@ -363,6 +365,56 @@ fn a_confined_command_lets_nobody_in() {
         let asked = script.lock().unwrap();
         assert_eq!((asked.invited, asked.answered.len(), asked.outside.len()), (2, 1, 1), "{allowed:?}");
     }
+}
+
+/// Parameters that aren't an object read as one with everything left out: online, may edit, open to
+/// the internet. The control channel passes them on as they came, so the commands refuse them.
+#[test]
+fn parameters_that_arent_an_object_share_nothing() {
+    let (mut s, script) = session();
+    let shapes = || [json!([{"via": "private"}]), json!(false), json!("private"), json!(1), Value::Null];
+    let refused = |s: &mut Session, cmd: &str| {
+        for p in shapes() {
+            let e = err(s, cmd, p.clone());
+            assert!(e.contains("must be an object"), "{cmd} {p}: {e}");
+        }
+    };
+    for cmd in ["collab.share", "collab.host", "collab.publish"] {
+        refused(&mut s, cmd);
+    }
+    {
+        let asked = script.lock().unwrap();
+        assert!(asked.hosted.is_empty() && asked.published.is_empty() && asked.asked.is_empty());
+    }
+    ex(&mut s, "collab.share", json!({"via": "private"}));
+    for cmd in ["collab.share", "collab.invite", "collab.outside"] {
+        refused(&mut s, cmd);
+    }
+    let asked = script.lock().unwrap();
+    assert_eq!((asked.invited, asked.outside.len()), (1, 0));
+}
+
+/// The access beside the link is that link's own: the latest unused invite's, whatever the session
+/// started with, and none once every invite is used.
+#[test]
+fn the_access_given_is_the_shown_invites() {
+    let (mut s, script) = session();
+    let share = |s: &mut Session| {
+        let r = ex(s, "collab.peers", json!({}));
+        (r["share"]["access"].clone(), r["share"]["shared"].clone(), r["link"].is_null())
+    };
+    ex(&mut s, "collab.share", json!({"via": "private", "access": "view"}));
+    assert_eq!(share(&mut s), (json!("view"), json!(true), false));
+    ex(&mut s, "collab.invite", json!({"access": "edit"}));
+    assert_eq!(share(&mut s), (json!("edit"), json!(true), false));
+    let used = |s: &mut Session, id: u32| {
+        script.lock().unwrap().events.push(Event::Lobby { waiting: vec![], closed: vec![id] });
+        s.live_poll();
+    };
+    used(&mut s, 2);
+    assert_eq!(share(&mut s), (json!("view"), json!(true), false));
+    used(&mut s, 1);
+    assert_eq!(share(&mut s), (Value::Null, json!(true), true));
 }
 
 /// An option given as null isn't one left out: the defaults share more than whoever wrote null may

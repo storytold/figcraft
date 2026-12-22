@@ -486,7 +486,9 @@ impl LiveLink for NetLink {
         }
         // Once: a router that didn't answer in time isn't waited for again as this is dropped.
         if !std::mem::replace(&mut self.finished, true) {
-            crate::portmap::finish();
+            for kept in crate::portmap::finish() {
+                self.libraries.push(Event::OutsideKept { attempt: 0, kept });
+            }
         }
     }
 }

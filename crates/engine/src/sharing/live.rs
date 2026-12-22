@@ -248,6 +248,16 @@ impl Live {
         }
     }
 
+    /// What the way in that [`invite`](Self::invite) gives lets people do. Privately that is the
+    /// latest unused invite's own access, and `None` once every invite is used.
+    pub fn shared_access(&self) -> Option<Access> {
+        let share = self.share.as_ref()?;
+        match &self.private {
+            Some(p) if share.via == Via::Private => p.invites.last().map(|i| i.access),
+            _ => Some(share.access),
+        }
+    }
+
     /// Stop following. False when you weren't following anyone.
     fn unfollow(&mut self) -> bool {
         self.followed = None;
@@ -523,6 +533,14 @@ impl Lives {
             l.finish();
             kept.extend(l.poll().into_iter().filter_map(|(_, e)| if let Event::OutsideKept { kept, .. } = e { Some(kept) } else { None }));
         }
+        // A router that answered just as the wait ended is told of twice: by its forward, and as one
+        // that hadn't finished.
+        let mut seen = Vec::new();
+        kept.retain(|k| {
+            let new = !seen.contains(&(k.router.clone(), k.port));
+            seen.push((k.router.clone(), k.port));
+            new
+        });
         kept
     }
 

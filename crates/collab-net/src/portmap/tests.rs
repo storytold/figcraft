@@ -294,7 +294,7 @@ fn stopping_during_the_first_request_asks_for_nothing_more() {
         let ip = public_ip(&r).unwrap();
         // Stopped by the time the router has answered once.
         let asked = home.clone();
-        assert!(Lease::open(r, ip, LOCAL, &|| asked.lock().unwrap().asked > 0).is_err());
+        assert!(Lease::open(r, ip, LOCAL, &|| asked.lock().unwrap().asked > 0, &|_| ()).is_err());
         let home = home.lock().unwrap();
         assert_eq!((home.asked, home.open.len()), (1, 0));
     }
@@ -305,7 +305,7 @@ fn stopping_during_the_first_request_asks_for_nothing_more() {
 #[test]
 fn a_renewal_without_a_public_address_confirms_nothing() {
     let (r, home) = router(Home { ip: PUBLIC.into(), ..Home::default() });
-    let mut lease = Lease::open(r.clone(), public_ip(&r).unwrap(), LOCAL, &|| false).unwrap();
+    let mut lease = Lease::open(r.clone(), public_ip(&r).unwrap(), LOCAL, &|| false, &|_| ()).unwrap();
     let confirmed = lease.good;
     home.lock().unwrap().ip = "100.64.0.9".into();
     assert!(lease.renew().is_err());
@@ -384,7 +384,7 @@ fn a_mapping_whose_owner_cant_be_read_is_reported() {
 fn a_port_that_went_to_another_device_isnt_removed() {
     let opened = || {
         let (r, home) = router(Home { ip: PUBLIC.into(), ..Home::default() });
-        (Lease::open(r.clone(), public_ip(&r).unwrap(), LOCAL, &|| false).unwrap(), home)
+        (Lease::open(r.clone(), public_ip(&r).unwrap(), LOCAL, &|| false, &|_| ()).unwrap(), home)
     };
     let (lease, home) = opened();
     home.lock().unwrap().leads_to = Some(("192.168.1.77".into(), "47900".into()));

@@ -3029,7 +3029,8 @@ only: a host stops hosting it, a guest leaves it.
 - `collab.share {via: "private", access?, port?, bind?}` hosts the active document privately: always
   encrypted, no server, no join code, and nobody gets in until you let them. `collab.peers` then has
   `private: {waiting: [{id, name, address, access, code, showsCode}], invites: [{id, access, link,
-  url, near}]}` (the invites nobody has used), and `link` is the latest of them.
+  url, near}]}` (the invites nobody has used), and `link` is the latest of them, with
+  its access in `share.access` (both null once every invite is used).
   `collab.invite {access?: "edit" | "comment" | "view"}` makes another → `{invite, access, link, url, near}`: each is
   for one person and works once. `near` is null, or while other networks can join (`collab.outside`)
   `{link, url}`: the same invite with this computer's own address, for someone on its network.
@@ -3040,7 +3041,7 @@ only: a host stops hosting it, a guest leaves it.
   fails when they had already stopped waiting (nothing is turned away then, and their invite stays
   valid). Either fails when the session doesn't answer within two seconds, and then nothing is done, now or
   later: whoever waits still does. So does `collab.invite`. An option given as `null` is refused in the commands that share (`collab.share`, `collab.host`,
-  `collab.publish`, `collab.invite`, `collab.outside`), and nothing is shared: leave an option out for its default. A name is whatever
+  `collab.publish`, `collab.invite`, `collab.outside`), and nothing is shared: leave an option out for its default. So are parameters that aren't an object. A name is whatever
   was typed, without the characters that can't be seen: have the person read out the code their app shows and compare it with `code`. Theirs is
   `sessionCode` in their `collab.peers` while they join: always read it from `sessions[]`, in the
   entry whose `session` is the id `collab.join` returned. The top-level `sessionCode` is the open
@@ -3052,7 +3053,7 @@ only: a host stops hosting it, a guest leaves it.
   used yet name the open address (`kept`: the router at `router`, its address on your network, didn't
   remove outside port `port`, so remove the FigCraft entry for that port in its settings; asking again
   keeps `kept` unless the new request opens that same port on that router). Quitting the app waits for
-  the router to close the port, at most 8.5 seconds; a port it kept is told at the next start. While
+  the router to close the port, at most 8.5 seconds; a port it kept, or gave no word on by then, is told at the next start. While
   automation roots confine the app, `collab.invite`, `collab.admit`, `collab.decline` and
   `collab.outside` are refused, whatever servers are allowed.
 - `collab.removePerson {client}` removes that person from the session: they are told the session
