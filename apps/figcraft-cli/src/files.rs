@@ -668,7 +668,7 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
         } else if step.command == "command.batch" {
             Some(batch_data(v, &step.params["commands"])).filter(|kept| !kept.is_empty()).map(|kept| Cow::Owned(Value::Array(kept)))
         } else {
-            has_data(v).then_some(Cow::Borrowed(v))
+            has_data(v, reads(&step.command)).then_some(Cow::Borrowed(v))
         };
         if let Some(v) = shown {
             outln!(io, "{}", json!({"step": i, "command": step.command, "ok": true, "result": v}));
@@ -677,12 +677,12 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
     let warnings = grouped_warnings(&results, &caught);
     // A script may close its last document: then there are no pages to report.
     let doc = s.doc().ok();
-    if summary {
-        outln!(io, "{}", json!({"summary": run_summary(&steps, &results, doc, &missing, &warnings)}));
-    }
     // The script's text as it draws: a character its font lacks shows in another one. A script
     // that closed the last document left no text to check.
     let fallbacks = doc.map(figcraft_engine::fonts::fallback_chars).map(|f| f.messages()).unwrap_or_default();
+    if summary {
+        outln!(io, "{}", json!({"summary": run_summary(&steps, &results, doc, &missing, &warnings, &fallbacks)}));
+    }
     // A save that fails says so before the warnings, so they still end stderr.
     let saved = match out {
         Some(out) => (|| {
@@ -701,8 +701,8 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
     };
     let code = saved.map_or_else(|e| crate::report_error(&e, io), |()| 0);
     report_warnings(&warnings, &missing, io);
-    for line in fallbacks {
-        errln!(io, "warning: {}", plain(&line));
+    for line in &fallbacks {
+        errln!(io, "warning: {}", plain(line));
     }
     Ok(code)
 }
@@ -766,7 +766,7 @@ fn batch_data(v: &Value, commands: &Value) -> Vec<Value> {
         let shown = if commands[j]["command"] == "command.batch" {
             Some(batch_data(result, &commands[j]["params"]["commands"])).filter(|k| !k.is_empty()).map(Value::Array)
         } else {
-            has_data(result).then(|| result.clone())
+            has_data(result, commands[j]["command"].as_str().is_none_or(reads)).then(|| result.clone())
         };
         if let Some(shown) = shown {
             let mut out = if outcome { child.clone() } else { json!({"step": j}) };
@@ -809,14 +809,21 @@ fn batch_named(path: &str, v: &Value, commands: &Value, named: &mut serde_json::
     }
 }
 
+/// Whether `command` only reads (it makes no undo step), or is none the engine knows (a plug-in's).
+fn reads(command: &str) -> bool {
+    figcraft_engine::find_command(command).is_none_or(|c| !c.history)
+}
+
 /// A step's result that is more than the layers it made or changed and its warnings (which the
 /// summary lists): what `node.find`, `design.audit` and other reading steps return. The layers
-/// `node.create` made under one (`children`) are only data when one of them is.
-fn has_data(v: &Value) -> bool {
+/// `node.create` made under one (`children`) are only data when one of them is. `reads`: the step
+/// only reads, so the ids it returns are its data (`node.get` with `fields: []`).
+fn has_data(v: &Value, reads: bool) -> bool {
     match v {
         Value::Object(o) => o.iter().any(|(k, v)| match k.as_str() {
-            "id" | "ids" | "ok" | "warnings" => false,
-            "children" => v.as_array().is_none_or(|kids| kids.iter().any(has_data)),
+            "id" | "ids" => reads,
+            "ok" | "warnings" => false,
+            "children" => v.as_array().is_none_or(|kids| kids.iter().any(|kid| has_data(kid, reads))),
             _ => true,
         }),
         Value::Null | Value::Bool(_) => false,
@@ -858,13 +865,15 @@ fn missing_family(w: &str) -> Option<String> {
 }
 
 /// `run --summary`'s line: steps run, layers per page, the ids of the steps named with `as`, the
-/// fonts the open documents lack and each warning once. No document (the script closed it): no pages.
+/// fonts the open documents lack and each warning once, then the characters the final document's
+/// fonts lack (`fallbacks`), which no step gave. No document (the script closed it): no pages.
 fn run_summary(
     steps: &[BatchStep],
     results: &[Value],
     doc: Option<&Document>,
     missing: &[figcraft_engine::fonts::Missing],
     warnings: &[(&str, usize, usize)],
+    fallbacks: &[String],
 ) -> Value {
     let pages: Vec<Value> = doc
         .into_iter()
@@ -885,7 +894,11 @@ fn run_summary(
         "named": named,
         "namedInBatches": in_batches,
         "missingFonts": missing_fonts(missing),
-        "warnings": warnings.iter().map(|(w, count, first)| json!({"warning": w, "count": count, "firstStep": first})).collect::<Vec<_>>(),
+        "warnings": warnings
+            .iter()
+            .map(|(w, count, first)| json!({"warning": w, "count": count, "firstStep": first}))
+            .chain(fallbacks.iter().map(|w| json!({"warning": w, "count": 1, "firstStep": null})))
+            .collect::<Vec<_>>(),
     })
 }
 
@@ -984,7 +997,14 @@ mod tests {
         assert_eq!(lines(&err, "warning: "), std::slice::from_ref(&expected));
         let (mut out, mut err) = (Vec::new(), Vec::new());
         assert_eq!(info(file.to_str().unwrap(), false, &mut Io { out: &mut out, err: &mut err }).unwrap(), 0);
-        assert_eq!(lines(&err, "note: "), [expected]);
+        assert_eq!(lines(&err, "note: "), std::slice::from_ref(&expected));
+        // The summary lists it with the steps' warnings, and stderr still ends with it once.
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(run_script(script.to_str().unwrap(), None, None, false, true, &mut Io { out: &mut out, err: &mut err }).unwrap(), 0);
+        let summary: Value = String::from_utf8_lossy(&out).lines().last().map(|l| serde_json::from_str(l).unwrap()).unwrap();
+        let listed: Vec<&Value> = summary["summary"]["warnings"].as_array().unwrap().iter().filter(|w| w["warning"] == expected.as_str()).collect();
+        assert_eq!(listed.len(), 1, "{summary}");
+        assert_eq!(lines(&err, "warning: "), [expected]);
 
         std::fs::write(&script, json!([text_in("ok")]).to_string()).unwrap();
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -1396,6 +1416,27 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A reading step's result stays in the summary even when it is only an id (`node.get` with
+    /// `fields: []`), in the script and in a batch; the editing step before it prints nothing.
+    #[test]
+    fn a_summary_keeps_a_reading_step_that_returns_only_an_id() {
+        let dir = temp_dir("run-summary-id");
+        let script = dir.join("script.json");
+        let rect = json!({"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 10, "height": 10}});
+        let get = json!({"command": "node.get", "params": {"id": {"$step": 0}, "fields": []}});
+        std::fs::write(&script, json!([rect, get, {"command": "command.batch", "params": {"commands": [rect, get]}}]).to_string()).unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(run_script(script.to_str().unwrap(), None, None, false, true, &mut Io { out: &mut out, err: &mut err }).unwrap(), 0);
+        let lines: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[0]["step"], 1, "{lines:?}");
+        assert!(lines[0]["result"]["id"].is_u64(), "{lines:?}");
+        let kept = lines[1]["result"].as_array().unwrap();
+        assert_eq!((kept.len(), &kept[0]["step"]), (1, &json!(1)), "{lines:?}");
+        assert!(kept[0]["result"]["id"].is_u64(), "{lines:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     const NO_SUCH_FONT: &str = "Nonexistent Sans 3956";
 
     /// `run` on `lines` (a script, one step a line) in both output forms: the call's result, stdout
@@ -1464,8 +1505,9 @@ mod tests {
     /// family's 40 layers and fallback, in either output, also when a later step (or a batch refused
     /// before it runs) fails, or a batch (or a batch in a batch) that did all that fails, even when
     /// another batch catches that and goes on; reopening the file, by its path or another spelling
-    /// of it, doesn't count them twice, and layers set in another missing family in the tab the
-    /// caught batch's rollback restored count as well.
+    /// of it, or the caught batch moving a layer the restored tab holds too, doesn't count them
+    /// twice, and layers set in another missing family in the tab the caught batch's rollback
+    /// restored count as well.
     #[test]
     fn a_missing_font_in_a_closed_document_keeps_its_layers() {
         let dir = temp_dir("run-missing-font-closed-file");
@@ -1507,6 +1549,14 @@ mod tests {
         ] {
             runs.extend(run_both(name, &then(&more), None).into_iter().map(|r| (r, code)));
         }
+        // Made before the caught batch, which moves and renames one before it saves: still 40.
+        let find = r#"{"command": "node.find", "as": "found", "params": {"type": "text"}}"#.to_string();
+        let moved = r#"{"command": "node.set", "params": {"ids": [{"$ref": "found", "field": "ids/0"}], "props": {"x": 50, "name": "Moved"}}}"#;
+        let save = json!({"command": "file.save", "params": {"path": path}}).to_string();
+        let moved = batch(&[find, moved.to_string(), save, close.clone(), fail.clone()]);
+        let caught_moved = format!(r#"{{"command": "command.batch", "params": {{"onError": "continue", "commands": [{moved}]}}}}"#);
+        let script = [texts_set_to(0, 40, NO_SUCH_FONT), vec![caught_moved, select.clone()]].concat();
+        runs.extend(run_both("run-missing-font-caught-moved", &script, None).into_iter().map(|r| (r, 0)));
         for ((r, out, err), code) in runs {
             assert_eq!(r.unwrap(), code, "{err}");
             let warned: Vec<&str> = err.lines().filter(|l| l.starts_with("warning:")).collect();

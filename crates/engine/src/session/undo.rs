@@ -783,11 +783,20 @@ pub fn warnings_in<'a>(v: &'a Value, caught: &mut impl Iterator<Item = &'a Vec<S
     }
 }
 
-/// `doc` without the text layers `other` holds just as they are, so the two together count each
-/// text layer once (a layer id alone could be one reused after a rollback).
+/// `doc` without the text layers `other` holds too in the same families, moved or renamed or not,
+/// so the two together count each text layer once per family. A layer is the same one by its id
+/// and generation token (an id alone could be one reused after a rollback); without a token, only
+/// when it is identical.
 fn text_apart(doc: &Document, other: &Document) -> Document {
+    let families = |n: &figcraft_doc::Node| -> Option<std::collections::BTreeSet<String>> {
+        let figcraft_doc::NodeKind::Text(t) = &n.kind else { return None };
+        Some(t.spans().into_iter().map(|(_, _, style)| style.font_family.trim().to_lowercase()).collect())
+    };
+    let same = |n: &figcraft_doc::Node, o: &figcraft_doc::Node| {
+        o == n || (!n.guid.is_zero() && o.guid == n.guid && families(n).zip(families(o)).is_some_and(|(f, g)| f.is_subset(&g)))
+    };
     let mut apart = doc.clone();
-    let shared = doc.nodes().filter(|n| matches!(n.kind, figcraft_doc::NodeKind::Text(_)) && other.node(n.id) == Some(n));
+    let shared = doc.nodes().filter(|n| matches!(n.kind, figcraft_doc::NodeKind::Text(_)) && other.node(n.id).is_some_and(|o| same(n, o)));
     for id in shared.map(|n| n.id).collect::<Vec<_>>() {
         // A text layer has no subtree and is never a page, so removing it can't fail.
         let _ = apart.remove(id);

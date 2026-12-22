@@ -380,8 +380,10 @@ page, the ids of the steps named with `as` (`named`; a `command.batch` step's na
 its child 0), the fonts the open documents (and the ones the script closed or saved in a batch that
 failed) use that aren't installed
 (with how many layers use each and what they draw in meanwhile), and each warning once with how many
-times it came and the first step that gave it. Steps whose result is more than an id and warnings
-(such as `node.find` or `design.audit`; the layers `node.create` made under one count only as ids)
+times it came and the first step that gave it, then each character warning above (`firstStep` null).
+Steps whose result is more than an id and warnings
+(such as `node.find` or `design.audit`; the layers `node.create` made under one count only as ids),
+and steps that only read and return an id (`node.get` with `fields: []`),
 still print their line before it; a `command.batch` step's
 line keeps only such children and the ones that failed, each with its `step` (a batch inside it the
 same way):
