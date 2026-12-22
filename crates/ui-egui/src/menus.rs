@@ -245,6 +245,9 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         "text.link" => app.ui.menu_input = Some(crate::dialogs::MenuInput::Link(String::new())),
         "vector.offset" => app.ui.menu_input = Some(crate::dialogs::MenuInput::Offset(0.0)),
         "vector.simplify" => {
+            if app.simplify_refused() {
+                return;
+            }
             let amount = crate::dialogs::SIMPLIFY_DEFAULT;
             app.ui.menu_input = Some(crate::dialogs::MenuInput::Simplify { amount, preview: amount });
         }
