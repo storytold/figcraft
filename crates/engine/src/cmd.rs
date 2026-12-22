@@ -169,6 +169,75 @@ pub fn find_command(id: &str) -> Option<&'static CommandSpec> {
     r.index.get(id).and_then(|i| r.list.get(*i))
 }
 
+/// Verbs a caller guessing a command id says for the same thing (`page.create` is `page.add`).
+const VERB_SYNONYMS: &[&[&str]] = &[
+    &["create", "add", "new", "make", "insert"],
+    &["delete", "remove", "destroy", "erase"],
+    &["get", "inspect", "info", "read", "describe"],
+    &["set", "update", "modify", "change"],
+    &["find", "search", "query", "lookup"],
+    &["duplicate", "copy", "clone"],
+];
+
+/// Namespaces a caller guessing a command id takes for one another (`node.delete` is `edit.delete`).
+const NAMESPACE_SYNONYMS: &[&[&str]] = &[&["node", "edit", "layer", "layers", "nodes"], &["doc", "document", "file"]];
+
+/// What separates `a` from `b`: 0 when they are one word or synonyms in `groups`, 1 when one starts
+/// with the other, else their edit distance.
+fn word_distance(a: &str, b: &str, groups: &[&[&str]]) -> usize {
+    if a == b || groups.iter().any(|g| g.contains(&a) && g.contains(&b)) {
+        return 0;
+    }
+    if a.len().min(b.len()) >= 3 && (a.starts_with(b) || b.starts_with(a)) {
+        return 1;
+    }
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut diag = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let next = (row[j + 1] + 1).min(row[j] + 1).min(diag + usize::from(ca != *cb));
+            diag = row[j + 1];
+            row[j + 1] = next;
+        }
+    }
+    row.last().copied().unwrap_or_default()
+}
+
+/// Up to three registered command ids close to the unknown `id`: a typo, a synonym of its verb
+/// or its namespace, or the namespace left out (`node.delete` → `edit.delete`).
+fn similar_commands(id: &str) -> Vec<&'static str> {
+    // No command id is this long; the cap bounds the edit-distance work for an oversized guess.
+    if id.len() > 100 {
+        return Vec::new();
+    }
+    let id = id.trim().to_ascii_lowercase();
+    let (ns, verb) = id.rsplit_once('.').unwrap_or(("", &id));
+    let mut close: Vec<(usize, &'static str)> = all_commands()
+        .iter()
+        .filter_map(|c| {
+            let (cns, cverb) = c.id.rsplit_once('.').unwrap_or(("", c.id));
+            let cverb = cverb.to_ascii_lowercase();
+            let ns_cost = if ns.is_empty() { 1 } else { word_distance(ns, &cns.to_ascii_lowercase(), NAMESPACE_SYNONYMS) };
+            let cost = ns_cost + word_distance(verb, &cverb, VERB_SYNONYMS);
+            (cost <= 2).then_some((cost, c.id))
+        })
+        .collect();
+    close.sort_unstable();
+    close.into_iter().take(3).map(|(_, id)| id).collect()
+}
+
+/// What an unknown command's error adds: the ids it may have meant, or nothing.
+pub(crate) fn did_you_mean(id: &str) -> String {
+    let similar = similar_commands(id);
+    if similar.is_empty() {
+        return String::new();
+    }
+    let names: Vec<String> = similar.iter().map(|s| format!("`{s}`")).collect();
+    format!(" (did you mean {}?)", names.join(" or "))
+}
+
 /// The parameter names command `id` takes, from its doc; `None` when the doc isn't a `{…}` list
 /// (`node.set` documents its props, and refuses the ones it doesn't know itself).
 pub fn param_names(id: &str) -> Option<&'static [&'static str]> {

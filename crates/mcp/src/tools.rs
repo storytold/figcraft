@@ -214,7 +214,7 @@ fn tools() -> Vec<Value> {
                     "y": num("Top, relative to the parent frame (default 0). For a vector with `path` or `points`, their own top is added, as for x"),
                     "width": num("Width (default 100; text hugs its content unless width is set, which makes it wrap; for a vector with path, width/height scale the path, one alone keeping its proportion, and without them the path's own box is used)"),
                     "height": num("Height (default 100; ignored for lines/arrows and auto-height text)"),
-                    "parent": id_schema("Parent frame/group/component id (default: the current page)"),
+                    "parent": id_schema("Parent frame/group/component id, or a page id to put the layer on that page whichever page is shown (default: the current page, which a person or another agent may switch at any time)"),
                     "index": int("Z-index among the parent's children (default: on top)"),
                     "name": string("Layer name"),
                     "text": string("Characters, for type text"),
@@ -890,7 +890,19 @@ fn run_command(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult
     };
     let mut params = params;
     friendly_params(&mut params);
-    exec(b, cmd, params).map(|v| ToolResult::json(&v))
+    exec(b, cmd, params).map(|v| ToolResult::json(&v)).map_err(|e| if e.starts_with("unknown command") { e + &tool_hint(cmd) } else { e })
+}
+
+/// What an unknown command's error adds when `cmd` names one of these tools in other words
+/// (`doc.inspect` is `inspect_document`): every word of the tool's name starts with one of its words.
+fn tool_hint(cmd: &str) -> String {
+    let words: Vec<String> = cmd.to_ascii_lowercase().split(['.', '_']).filter(|w| w.len() >= 3).map(str::to_owned).collect();
+    let tools = tools();
+    let found = tools.iter().filter_map(|t| t["name"].as_str()).find(|name| {
+        let parts: Vec<&str> = name.split('_').collect();
+        parts.len() == words.len() && parts.iter().all(|p| words.iter().any(|w| p.starts_with(w.as_str())))
+    });
+    found.map(|name| format!("; for this, call the `{name}` tool instead of run_command")).unwrap_or_default()
 }
 
 fn batch(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, String> {

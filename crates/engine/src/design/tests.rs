@@ -146,6 +146,22 @@ fn selection_scope_ignores_other_layers() {
     assert!(has(&r, "spacing.off-grid"), "{r}");
 }
 
+/// An agent naming a frame as the scope is pointed at `ids`, which audits it (#3930).
+#[test]
+fn a_layer_id_as_scope_points_at_ids() {
+    let mut s = Session::new();
+    let created =
+        ex(&mut s, "node.create", json!({"type": "frame", "x": 0, "y": 0, "width": 200, "height": 100, "props": {"layout": "vertical", "gap": 13}}));
+    let f = id(&created);
+    // The id as a result returns it (a number), and as a string.
+    for scope in [created["id"].clone(), json!(f.to_string())] {
+        let err = s.execute("design.audit", &json!({"scope": scope})).unwrap_err().to_string();
+        assert!(err.contains("`ids`"), "{scope}: {err}");
+    }
+    let r = ex(&mut s, "design.audit", json!({"ids": [created["id"]]}));
+    assert!(has(&r, "spacing.off-grid"), "{r}");
+}
+
 #[test]
 fn a_nested_selection_is_audited_once() {
     let mut s = Session::new();

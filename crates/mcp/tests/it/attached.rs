@@ -64,6 +64,20 @@ fn attached_backend_forwards_everything() {
     assert_eq!(err["isError"], true);
 }
 
+/// A command guessed for what a tool does names that tool, which does it (#3930).
+#[test]
+fn a_guessed_command_names_the_tool_meant() {
+    let mut s = Server::new(Box::new(Attached::port(fake_app()).unwrap()));
+    let err = call(&mut s, "run_command", json!({"command": "doc.inspect"}));
+    assert_eq!(err["isError"], true, "{err}");
+    assert!(err["content"][0]["text"].as_str().unwrap().contains("`inspect_document`"), "{err}");
+    let doc = call(&mut s, "inspect_document", json!({}));
+    assert_eq!(doc["isError"], false, "{doc}");
+    // A command unlike any tool gets no tool named.
+    let err = call(&mut s, "run_command", json!({"command": "zzz.qqqqqq"}));
+    assert!(!err["content"][0]["text"].as_str().unwrap().contains("tool"), "{err}");
+}
+
 #[test]
 fn attached_inspection_forwards_compact_options_to_the_app() {
     let mut s = Server::new(Box::new(Attached::port(fake_app()).unwrap()));
