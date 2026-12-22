@@ -985,27 +985,65 @@ impl Ctx<'_> {
         if !outside && !overlap || not_drawn(self.doc, n) {
             return;
         }
-        if self.placed >= MAX_TEXT_PLACED {
-            // Seen but not laid out: an assertion on these rules cannot prove a pass.
-            self.placed_unmeasured += 1;
-            return;
-        }
-        self.placed += 1;
-        let lines = drawn_text_rects(n);
-        if lines.is_empty() {
-            return;
-        }
+        // Each copy the repeated groups round it draw counts as one placed text; one past the limit
+        // is enough to say some were not measured.
+        let copies = repeat_copies(self.doc, n, MAX_TEXT_PLACED.saturating_sub(self.placed) + 1);
+        let mut lines = None;
+        let mut out = [("left", 0.0), ("top", 0.0), ("right", 0.0), ("bottom", 0.0)];
         let world = self.doc.world_transform(n.id);
-        if outside && let Some(frame) = containing_frame(self.doc, n) {
-            // In the frame's own coordinates, so a rotated frame keeps its sides.
-            let to_frame = self.doc.world_transform(frame.id).inverse() * world;
-            let b =
-                lines.iter().map(|r| figcraft_geom::transform_rect_bbox(to_frame, *r)).reduce(|a, r| a.union(r)).unwrap_or_else(|| n.local_rect());
-            let f = frame.local_rect();
-            let out: Vec<(&str, f64)> = [("left", f.x0 - b.x0), ("top", f.y0 - b.y0), ("right", b.x1 - f.x1), ("bottom", b.y1 - f.y1)]
-                .into_iter()
-                .filter(|(_, d)| *d > EDGE_SLACK)
-                .collect();
+        let frame = containing_frame(self.doc, n);
+        // How many layers above `n` the frame is (0: its parent).
+        let level = frame.and_then(|f| std::iter::successors(n.parent, |id| self.doc.node(*id)?.parent).position(|id| id == f.id));
+        for copy in &copies {
+            if self.placed >= MAX_TEXT_PLACED {
+                // Seen but not laid out: an assertion on these rules cannot prove a pass.
+                self.placed_unmeasured += 1;
+                break;
+            }
+            self.placed += 1;
+            let lines = lines.get_or_insert_with(|| drawn_text_rects(n));
+            if lines.is_empty() {
+                return;
+            }
+            let at = |k: usize| copy.get(k).map_or(figcraft_geom::Affine::IDENTITY, |c| c.0);
+            let text = at(0) * world;
+            // Copies of the frame itself carry the text with them: the first one stands for all.
+            if outside
+                && let (Some(frame), Some(level)) = (frame, level)
+                && copy.get(level + 1..).unwrap_or(&[]).iter().all(|c| c.1 == 0)
+            {
+                // In the frame's own coordinates, so a rotated frame keeps its sides.
+                let to_frame = (at(level + 1) * self.doc.world_transform(frame.id)).inverse() * text;
+                let b = lines
+                    .iter()
+                    .map(|r| figcraft_geom::transform_rect_bbox(to_frame, *r))
+                    .reduce(|a, r| a.union(r))
+                    .unwrap_or_else(|| n.local_rect());
+                let f = frame.local_rect();
+                for ((_, d), past) in out.iter_mut().zip([f.x0 - b.x0, f.y0 - b.y0, b.x1 - f.x1, b.y1 - f.y1]) {
+                    *d = past.max(*d);
+                }
+            }
+            if overlap {
+                let mut region = figcraft_geom::BezPath::new();
+                for r in lines.iter() {
+                    region.extend(text * r.to_path(0.1));
+                }
+                match shown_part(self.doc, n, region, copy, &mut self.masks) {
+                    Ok(Some(region)) => {
+                        let order = paint_key(self.doc, n, copy);
+                        let group = overlap_group(self.doc, n);
+                        let bounds = region.bounding_box();
+                        self.texts.push(PlacedText { id: n.id, path: path.to_string(), name: label(n), group, order, region, bounds });
+                    }
+                    Ok(None) => {}
+                    // Not compared: an assertion on this rule cannot prove a pass.
+                    Err(_) => self.overlap_unmeasured += 1,
+                }
+            }
+        }
+        if let Some(frame) = frame {
+            let out: Vec<(&str, f64)> = out.into_iter().filter(|(_, d)| *d > EDGE_SLACK).collect();
             if !out.is_empty() {
                 let shown: Vec<String> = out.iter().map(|(side, d)| format!("{d:.0}px past the {side}")).collect();
                 let sides: Map<String, Value> = out.iter().map(|(side, d)| ((*side).to_string(), json!(d))).collect();
@@ -1019,38 +1057,26 @@ impl Ctx<'_> {
                 );
             }
         }
-        if overlap {
-            let mut region = figcraft_geom::BezPath::new();
-            for r in &lines {
-                region.extend(world * r.to_path(0.1));
-            }
-            match shown_part(self.doc, n, region, &mut self.masks) {
-                Ok(Some(region)) => {
-                    let order = paint_key(self.doc, n);
-                    let group = overlap_group(self.doc, n);
-                    let bounds = region.bounding_box();
-                    self.texts.push(PlacedText { id: n.id, path: path.to_string(), name: label(n), group, order, region, bounds });
-                }
-                Ok(None) => {}
-                // Not compared: an assertion on this rule cannot prove a pass.
-                Err(_) => self.overlap_unmeasured += 1,
-            }
-        }
     }
 
     /// Pairs of text layers in the same top-level frame (or loose on the same page) whose drawn
-    /// lines overlap, reported on the one drawn on top. Sorted by top edge, each text only meets
-    /// those that start above its bottom.
+    /// lines overlap, reported on the one drawn on top, once a pair however many repeated copies
+    /// of them meet (a text's copies meeting each other aside). Sorted by top edge, each text only
+    /// meets those that start above its bottom.
     fn check_overlaps(&mut self) {
         let mut texts = std::mem::take(&mut self.texts);
         texts.sort_by(|a, b| a.group.cmp(&b.group).then(a.bounds.y0.total_cmp(&b.bounds.y0)));
         let (mut found, mut tested) = (0, 0);
+        let mut reported = BTreeSet::new();
         for (i, a) in texts.iter().enumerate() {
             for b in &texts[i + 1..] {
                 if b.group != a.group || b.bounds.y0 >= a.bounds.y1 - EDGE_SLACK {
                     break;
                 }
-                if a.bounds.x1.min(b.bounds.x1) - a.bounds.x0.max(b.bounds.x0) <= EDGE_SLACK {
+                if a.id == b.id
+                    || reported.contains(&(a.id.min(b.id), a.id.max(b.id)))
+                    || a.bounds.x1.min(b.bounds.x1) - a.bounds.x0.max(b.bounds.x0) <= EDGE_SLACK
+                {
                     continue;
                 }
                 if found >= MAX_OVERLAP_FINDINGS || tested >= MAX_OVERLAP_TESTS {
@@ -1071,6 +1097,7 @@ impl Ctx<'_> {
                     continue;
                 }
                 found += 1;
+                reported.insert((a.id.min(b.id), a.id.max(b.id)));
                 let (upper, lower) = if b.order > a.order { (b, a) } else { (a, b) };
                 self.push_details(
                     "layout.text-overlap",
@@ -1373,14 +1400,16 @@ fn not_drawn(doc: &Document, n: &Node) -> bool {
 }
 
 /// Where `n` paints on its page: its place in each parent's paint order (`reverseZ` and mask runs
-/// as the renderer paints them), from the page down. Of two layers, the greater key is on top.
-fn paint_key(doc: &Document, n: &Node) -> Vec<usize> {
+/// as the renderer paints them), from the page down, each after which of the parent's repeated
+/// copies of its children holds it (see [`repeat_copies`]). Of two layers, the greater key is on top.
+fn paint_key(doc: &Document, n: &Node, copy: &[(figcraft_geom::Affine, usize)]) -> Vec<usize> {
     let mut key = Vec::new();
     let mut child = n;
-    for _ in 0..256 {
+    for k in 0..256 {
         let Some(p) = child.parent.and_then(|id| doc.node(id)) else { break };
         let index = p.children.iter().position(|c| *c == child.id);
         key.push(doc.paint_runs(p).into_iter().flatten().position(|i| Some(i) == index).unwrap_or(0));
+        key.push(copy.get(k).map_or(0, |c| c.1));
         if p.is_page() {
             break;
         }
@@ -1388,6 +1417,44 @@ fn paint_key(doc: &Document, n: &Node) -> Vec<usize> {
     }
     key.reverse();
     key
+}
+
+/// Each copy of `n` that the repeated groups round it draw, in drawing order, at most `limit`.
+/// A copy holds, for each layer above `n` (0: its parent), the page map that moves what that
+/// layer draws inside it from where the document places it to the copy, and which of that
+/// layer's copies of its children it is in. Outside repeats: one copy, all identities.
+fn repeat_copies(doc: &Document, n: &Node, limit: usize) -> Vec<Vec<(figcraft_geom::Affine, usize)>> {
+    let mut above = Vec::new();
+    let mut parent = n.parent;
+    while let Some(p) = parent.and_then(|id| doc.node(id)).filter(|_| above.len() < 256) {
+        above.push(p);
+        parent = if p.is_page() { None } else { p.parent };
+    }
+    let mut copies = vec![Vec::with_capacity(above.len())];
+    // Outermost first, each layer's maps inside the ones around it, as the renderer nests them.
+    for p in above.iter().rev() {
+        let world = doc.world_transform(p.id);
+        let mut maps = Vec::new();
+        // A layer squashed flat draws nothing to move.
+        let flat = !world.determinant().is_normal();
+        figcraft_doc::each_repeat(doc, p, |t| maps.push(if flat { figcraft_geom::Affine::IDENTITY } else { world * t * world.inverse() }));
+        copies = copies
+            .into_iter()
+            .flat_map(|c: Vec<_>| {
+                let outer = c.last().map_or(figcraft_geom::Affine::IDENTITY, |l: &(figcraft_geom::Affine, usize)| l.0);
+                maps.iter().enumerate().map(move |(i, m)| {
+                    let mut c = c.clone();
+                    c.push((outer * *m, i));
+                    c
+                })
+            })
+            .take(limit)
+            .collect();
+    }
+    for c in &mut copies {
+        c.reverse();
+    }
+    copies
 }
 
 /// The visible mask that masks `child` of `parent`: the nearest mask below it (a hidden one masks
@@ -1421,7 +1488,10 @@ fn mask_region(doc: &Document, m: &Node) -> Result<Option<figcraft_geom::BezPath
         return Ok(Some(doc.world_transform(m.id) * p));
     }
     // Drawn without its opacity, so a fully transparent mask is the one case that needs saying.
-    let Some(b) = doc.world_render_bounds(m.id).filter(|_| m.opacity > 0.0).map(|b| b.inflate(1.0, 1.0)) else { return Ok(None) };
+    // Over all the renderer paints, glyphs past a text box included.
+    let Some(b) = figcraft_render::draw::paint_bounds(doc, m.id).filter(|_| m.opacity > 0.0).map(|b| b.inflate(1.0, 1.0)) else {
+        return Ok(None);
+    };
     let scale = (f64::from(MASK_PIXELS) / b.width().max(b.height())).min(2.0);
     let (width, height) = ((b.width() * scale).ceil() as u32, (b.height() * scale).ceil() as u32);
     let view = figcraft_render::View { origin: (b.x0, b.y0), scale, width, height };
@@ -1467,15 +1537,19 @@ fn mask_region(doc: &Document, m: &Node) -> Result<Option<figcraft_geom::BezPath
 
 /// `region` (page coordinates) cut to what shows of `n`: inside the masks over it and its
 /// containers, and inside the outline of every frame round it that clips (rounded corners and
-/// rotation included); `None` when too little shows. `masks` keeps what each mask shows.
+/// rotation included); `None` when too little shows. `copy`: the repeated copy of `n` that
+/// `region` is drawn by (see [`repeat_copies`]), whose masks and frames move with it. `masks`
+/// keeps what each mask shows where the document places it.
 fn shown_part(
     doc: &Document,
     n: &Node,
     mut region: figcraft_geom::BezPath,
+    copy: &[(figcraft_geom::Affine, usize)],
     masks: &mut BTreeMap<NodeId, Option<figcraft_geom::BezPath>>,
 ) -> Result<Option<figcraft_geom::BezPath>, figcraft_pathops::PathOpsError> {
+    let at = |k: usize| copy.get(k).map_or(figcraft_geom::Affine::IDENTITY, |c| c.0);
     let mut child = n;
-    for _ in 0..256 {
+    for k in 0..256 {
         let Some(p) = child.parent.and_then(|id| doc.node(id)) else { break };
         if let Some(mask) = mask_over(doc, p, child) {
             let shows = match masks.entry(mask.id) {
@@ -1483,7 +1557,8 @@ fn shown_part(
                 std::collections::btree_map::Entry::Vacant(e) => e.insert(mask_region(doc, mask)?),
             };
             let Some(shows) = shows else { return Ok(None) };
-            region = figcraft_pathops::boolean_step(&region, shows, BoolOp::Intersect)?;
+            // The mask is one of `p`'s children, drawn in the same copy as `child`.
+            region = figcraft_pathops::boolean_step(&region, &(at(k) * &*shows), BoolOp::Intersect)?;
         }
         if p.is_page() {
             break;
@@ -1491,7 +1566,7 @@ fn shown_part(
         // Only frame-like layers clip in the renderer, whatever a section's flag says.
         if p.clip && p.kind.is_frame_like() {
             let outline = figcraft_doc::geometry::shape_path(p).unwrap_or_else(|| p.local_rect().to_path(0.1));
-            region = figcraft_pathops::boolean_step(&region, &(doc.world_transform(p.id) * outline), BoolOp::Intersect)?;
+            region = figcraft_pathops::boolean_step(&region, &(at(k + 1) * doc.world_transform(p.id) * outline), BoolOp::Intersect)?;
         }
         child = p;
     }

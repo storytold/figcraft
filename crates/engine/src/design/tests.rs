@@ -1735,3 +1735,54 @@ fn a_text_stroke_counts_in_its_placement() {
     assert!(finding(&r, "layout.text-outside")["details"]["sides"]["right"].as_f64().is_some_and(|d| d > 0.0), "{r}");
     assert_eq!(rule_nodes(&r, "layout.text-overlap"), vec![second.0], "{r}");
 }
+
+/// An alpha mask's text runs past its fixed-height box and the renderer draws those lines too:
+/// stacked labels over its last line collide, below all of it they show nothing.
+#[test]
+fn labels_over_the_overflowing_lines_of_a_text_mask_overlap() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let page = id(&ex(&mut s, "node.create", json!({"type": "frame", "width": 300, "height": 400})));
+    let props = json!({"fontSize": 120, "fill": "#000000", "textAutoResize": "none", "isMask": true});
+    let p = json!({"type": "text", "parent": page, "x": 0, "y": 0, "width": 300, "height": 40, "text": "I\nI", "props": props});
+    let mask = id(&ex(&mut s, "node.create", p));
+    let node = s.doc().unwrap().node(mask).unwrap().clone();
+    let (layout, dy) = figcraft_text::layout_node(&node).unwrap();
+    let stem = figcraft_geom::Shape::bounding_box(&layout.glyphs.last().unwrap().path()) + figcraft_geom::Vec2::new(0.0, dy);
+    assert!(stem.y0 > node.height, "the second line is drawn below the box: {stem:?}");
+    // Stacked on the middle of the second line's letter.
+    let under = label_at(&mut s, page, stem.center().x - 7.0, stem.center().y, "ab");
+    let over = label_at(&mut s, page, stem.center().x - 5.0, stem.center().y + 2.0, "ab");
+    assert_eq!(overlaps(&mut s), vec![over.0], "the last line shows the labels");
+    for (t, dy) in [(under, 0.0), (over, 2.0)] {
+        ex(&mut s, "node.set", json!({"id": t, "props": {"y": stem.y1 + 30.0 + dy}}));
+    }
+    assert!(overlaps(&mut s).is_empty(), "below the mask nothing shows");
+}
+
+/// A repeated group draws its text once per copy: a copy that lands on another label collides with
+/// it and one that passes the frame's edge runs out of it, though the original fits.
+#[test]
+fn text_copies_of_a_repeated_group_are_placed_where_drawn() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let page = id(&ex(&mut s, "node.create", json!({"type": "frame", "width": 300, "height": 100})));
+    let label = label_at(&mut s, page, 10.0, 40.0, "abcdefgh");
+    let group = id(&ex(&mut s, "object.group", json!({"ids": [label]})));
+    ex(&mut s, "node.set", json!({"ids": [group], "props": {"repeat": {"kind": "horizontal", "count": 2, "offset": 4}}}));
+    let width = s.doc().unwrap().node(group).unwrap().width;
+    let copy_x = 10.0 + width + 4.0;
+    // On the copy's first letters; the frame ends halfway along the copy.
+    let other = label_at(&mut s, page, copy_x + 2.0, 42.0, "ab");
+    ex(&mut s, "node.set", json!({"id": page, "props": {"width": copy_x + width / 2.0}}));
+    let only = json!(["layout.text-overlap", "layout.text-outside"]);
+    let r = ex(&mut s, "design.audit", json!({"scope": "page", "rules": &only}));
+    assert_eq!(rule_nodes(&r, "layout.text-outside"), vec![label.0], "{r}");
+    assert!(finding(&r, "layout.text-outside")["details"]["sides"]["right"].as_f64().is_some_and(|d| d > 0.0), "{r}");
+    assert_eq!(rule_nodes(&r, "layout.text-overlap"), vec![other.0], "{r}");
+    assert_eq!(finding(&r, "layout.text-overlap")["details"]["other"], label.0, "{r}");
+    ex(&mut s, "node.set", json!({"id": page, "props": {"width": 300}}));
+    ex(&mut s, "node.set", json!({"id": other, "props": {"x": 10, "y": 70}}));
+    let r = ex(&mut s, "design.audit", json!({"scope": "page", "rules": &only}));
+    assert!(rules(&r).is_empty(), "{r}");
+}
