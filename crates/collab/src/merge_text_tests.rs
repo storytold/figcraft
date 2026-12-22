@@ -1,7 +1,7 @@
 //! A text layer changed on both sides merges run by run: edits to different styled runs are all
 //! kept, and only a run both sides edited conflicts.
 
-use figcraft_doc::{Document, ListStyle, NodeId, NodeKind, TextAlignH, TextData};
+use figcraft_doc::{Document, ListStyle, NodeId, NodeKind, TextAlignH, TextData, WrapStyle};
 use serde_json::Value;
 
 use crate::change::Prop;
@@ -290,6 +290,58 @@ fn a_paragraph_change_where_repeated_text_hides_which_paragraph_moved_conflicts(
         let t = text(&doc, id);
         assert_eq!(t.characters, "Item\nItem\nItem");
         assert_eq!((0..3).filter(|p| t.para_list(*p).list == ListStyle::Numbered).count(), numbered, "{pick:?}");
+    }
+}
+
+#[test]
+fn a_paragraph_retyped_where_another_was_typed_before_it_conflicts() {
+    // The branch types "X" before "B" and retypes "B" as "Z"; main numbers "B". No char of "B" is
+    // kept, so whether "X" or "Z" took its place is unsure, and review asks.
+    let (base, mut branch, mut main, id) = files_with(TextData::new("A\nB"));
+    edit(&mut branch, id, |t| t.replace_range(2, 3, "X\nZ"));
+    edit(&mut main, id, |t| t.set_para_lists(2, 3, |pl| pl.list = ListStyle::Numbered));
+    let p = plan(&base, &branch, &main).unwrap();
+    let key = Key::Field(id, Prop::Kind, "paragraph_2".into());
+    assert_eq!(p.conflicts.iter().map(|c| &c.key).collect::<Vec<_>>(), [&key]);
+    assert!(p.merge(&main, Side::Branch, &|_| None).is_err(), "unresolved");
+    let (doc, _) = p.merge(&main, Side::Branch, &|_| Some(Side::Branch)).unwrap();
+    let t = text(&doc, id);
+    assert_eq!(t.characters, "A\nX\nZ");
+    assert!((0..3).all(|p| t.para_list(p).list == ListStyle::None), "the branch's lists");
+}
+
+#[test]
+fn a_paragraphs_wrap_style_merges_with_the_texts() {
+    // "B" balances its lines on its own. The branch makes "B" pretty; main sets the whole text to
+    // balance, which clears B's own style but leaves B balanced: only the branch changed B.
+    let mut t = TextData::new("A\nB");
+    t.set_para_wrap_styles(2, 3, WrapStyle::Balance);
+    let (base, mut branch, mut main, id) = files_with(t);
+    edit(&mut branch, id, |t| t.set_para_wrap_styles(2, 3, WrapStyle::Pretty));
+    edit(&mut main, id, |t| t.set_wrap_style(WrapStyle::Balance));
+    let p = plan(&base, &branch, &main).unwrap();
+    assert!(p.conflicts.is_empty(), "{:?}", p.conflicts);
+    for (into, from) in [(&main, Side::Branch), (&branch, Side::Main)] {
+        let (doc, _) = p.merge(into, from, &|_| None).unwrap();
+        let t = text(&doc, id);
+        assert_eq!((t.para_wrap_style(0), t.para_wrap_style(1)), (WrapStyle::Balance, WrapStyle::Pretty));
+    }
+}
+
+#[test]
+fn the_texts_wrap_style_set_both_ways_conflicts_once() {
+    // Both sides set the whole text's wrap style: only the text's `wrap_style` conflicts, and
+    // every paragraph shows the side it is resolved for.
+    let (base, mut branch, mut main, id) = files_with(TextData::new("A\nB"));
+    edit(&mut branch, id, |t| t.set_wrap_style(WrapStyle::Pretty));
+    edit(&mut main, id, |t| t.set_wrap_style(WrapStyle::Balance));
+    let p = plan(&base, &branch, &main).unwrap();
+    let key = Key::Field(id, Prop::Kind, "wrap_style".into());
+    assert_eq!(p.conflicts.iter().map(|c| &c.key).collect::<Vec<_>>(), [&key]);
+    for (pick, wrap) in [(Side::Branch, WrapStyle::Pretty), (Side::Main, WrapStyle::Balance)] {
+        let (doc, _) = p.merge(&main, Side::Branch, &|_| Some(pick)).unwrap();
+        let t = text(&doc, id);
+        assert!((0..2).all(|p| t.para_wrap_style(p) == wrap), "{pick:?}");
     }
 }
 
