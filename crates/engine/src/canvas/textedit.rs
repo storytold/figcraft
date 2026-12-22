@@ -1,7 +1,7 @@
 //! On-canvas text editing: caret, selection, typing. A whole editing session is one undo step.
 
 use std::collections::BTreeMap;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use figcraft_doc::{Document, ImageData, ListStyle, NodeId, NodeKind, TextData};
 
@@ -133,12 +133,14 @@ pub fn begin(s: &mut Session, id: NodeId, caret: Option<usize>, created: bool) -
     let n = text_of(s, id)?.char_count();
     let ds = s.ds_mut()?;
     // Editing the same layer again (a double-click into a text just made) keeps it new.
-    let created = created || ds.text_edit.as_ref().is_some_and(|te| te.id == id && te.created);
+    let again = ds.text_edit.as_ref().filter(|te| te.id == id);
+    let created = created || again.is_some_and(|te| te.created);
+    let replaced = again.and_then(|te| te.replaced.clone());
     let (caret, anchor) = match caret {
         Some(c) => (c.min(n), c.min(n)),
         None => (n, 0),
     };
-    ds.text_edit = Some(TextEdit { id, caret, anchor, created, editing_session: next_editing_session(), preedit: None });
+    ds.text_edit = Some(TextEdit { id, caret, anchor, created, replaced, editing_session: next_editing_session(), preedit: None });
     hold_session(ds);
     ds.selection = vec![id];
     ds.revision += 1;
@@ -168,41 +170,48 @@ pub fn end(s: &mut Session) -> Result<()> {
     }
     // A board object's text (a sticky's note) stays when emptied; the object is selected again.
     let owner = s.doc().ok().and_then(|d| crate::board::owner_of_text(d, te.id));
-    let mut empty = owner.is_none() && text_of(s, te.id).map(|t| t.characters.trim().is_empty()).unwrap_or(false);
-    let mut place = None;
+    let empty = owner.is_none() && text_of(s, te.id).map(|t| t.characters.trim().is_empty()).unwrap_or(false);
+    // The file with the text, once it is taken away.
+    let mut was = None;
     if empty {
+        // The gesture was dropped (entering Dev Mode): taking the text away is a step of its own
+        // when one is due.
+        if s.ds()?.interaction.is_none() {
+            let _ = s.begin_interaction("Edit text");
+        }
         let ds = s.ds_mut()?;
         let kept = ds.doc.clone();
         let base = ds.interaction.as_ref().map_or_else(|| kept.clone(), |it| it.doc.clone());
         let parent = kept.node(te.id).and_then(|n| n.parent);
-        place = parent.map(|p| (p, kept.index_in_parent(te.id)));
         let _ = ds.doc_mut().remove(te.id);
         // An instance's slot keeps the layers its minimum asks for: the emptied text stays.
         match parent.and_then(|p| crate::components::slot_refusal(&base, &ds.doc, p)) {
             Some(why) => {
                 ds.doc = kept;
                 s.message = Some(why);
-                empty = false;
             }
-            None => ds.selection.clear(),
+            None => {
+                ds.selection.clear();
+                was = Some(kept);
+            }
         }
     }
-    if empty && te.created {
-        // Nothing to undo for a text box that was never filled. The gesture snapshot was taken
-        // after the layer was added, so it still holds it: re-base it on the document without the
-        // layer, and committing then records no step (and leaves the redo stack alone).
-        // The Text on a path tool took a path layer away for it: the path goes back where the text
-        // was, so committing records only what other edits made meanwhile (none: no step), or, once
-        // an agent's edit of the new text made it a step, the path given back. Failing that, the
-        // gesture's snapshot is put back whole.
+    if let Some(was) = was {
+        // The Text on a path tool took a path layer away for the text: the path goes back where
+        // the text was. Nothing to undo for a new text box no undo step holds (the gesture began
+        // with it unfilled): the gesture snapshot holds the layer, so it is re-based on the
+        // document without it, and committing then records no step (and leaves the redo stack
+        // alone). With the path given back, committing records only what other edits made
+        // meanwhile (none: no step), or the path given back once a step holds the text. Failing
+        // that, a snapshot taken before the text was made is put back whole.
         let ds = s.ds_mut()?;
         let doc = ds.doc.clone();
-        let replaced = ds.interaction.as_ref().and_then(|it| it.replaced.clone());
-        let back = replaced.zip(place).is_some_and(|((path, from), (parent, index))| put_back(ds.doc_mut(), &from, path, parent, index).is_ok());
+        let back = te.replaced.as_ref().is_some_and(|(path, from)| put_back(ds.doc_mut(), from, *path, &was, te.id).is_ok());
         match ds.interaction.as_mut() {
-            Some(it) if it.doc.node(te.id).is_none() && !back => s.cancel_interaction()?,
-            Some(it) if !back => it.doc = doc,
-            _ => {}
+            Some(it) if !te.created || back || has_characters(&it.doc, te.id) => {}
+            Some(it) if it.doc.node(te.id).is_none() => s.cancel_interaction()?,
+            Some(it) => it.doc = doc,
+            None => {}
         }
     }
     mirror_to_variants(s, te.id)?;
@@ -215,22 +224,42 @@ pub fn end(s: &mut Session) -> Result<()> {
     Ok(())
 }
 
-/// Insert layer `id` of `from`, its children too, into `doc` under `parent` at `index`.
-fn put_back(
-    doc: &mut figcraft_doc::Document,
-    from: &figcraft_doc::Document,
-    id: NodeId,
-    parent: NodeId,
-    index: Option<usize>,
-) -> figcraft_doc::DocResult<()> {
+/// Insert layer `id` of `from`, its children too, into `doc` where `shown` has layer `text` (the
+/// text that took its place, which `doc` no longer holds): under its parent, at its place in the
+/// list and where it is on the canvas.
+pub(crate) fn put_back(doc: &mut Document, from: &Document, id: NodeId, shown: &Document, text: NodeId) -> figcraft_doc::DocResult<()> {
+    let t = shown.get(text)?;
+    let Some(parent) = t.parent else { return Err(figcraft_doc::DocError::NoNode(text)) };
+    let index = shown.index_in_parent(text);
     for n in from.subtree(id) {
         let Some(node) = from.node(n) else { continue };
         let mut node = node.clone();
-        let (under, at) = if n == id { (parent, index) } else { (node.parent.unwrap_or(parent), None) };
+        let (under, at) = if n == id {
+            node.transform = t.transform;
+            (parent, index)
+        } else {
+            (node.parent.unwrap_or(parent), None)
+        };
         node.children.clear();
         doc.insert(node, under, at)?;
     }
     Ok(())
+}
+
+/// The new text being edited took the place of layer `path` of `from` (Text on a path): left
+/// empty, it gives the path back ([`end`]).
+pub(crate) fn took_place_of(s: &mut Session, path: NodeId, from: Arc<Document>) -> Result<()> {
+    let ds = s.ds_mut()?;
+    if let Some(te) = &mut ds.text_edit {
+        te.replaced = Some((path, from));
+    }
+    hold_session(ds);
+    Ok(())
+}
+
+/// Whether layer `id` of `doc` is a text with characters to show.
+pub(crate) fn has_characters(doc: &Document, id: NodeId) -> bool {
+    doc.node(id).and_then(|n| n.kind.text()).is_some_and(|t| !t.characters.trim().is_empty())
 }
 
 /// Editing variants together: the text of `id` goes to the matching layers of the other variants,

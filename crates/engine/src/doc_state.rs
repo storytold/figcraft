@@ -195,10 +195,6 @@ pub struct Interaction {
     /// (a text put on a path): it ends, as ending the edit does, as soon as that text is no longer
     /// edited.
     pub edits_text: Option<TextEdit>,
-    /// The path layer a new text took the place of (Text on a path): left empty, the text gives it
-    /// back, and the gesture keeps what other edits made meanwhile. With the file that holds it,
-    /// as an agent's edit of the new text re-bases `doc` past it.
-    pub replaced: Option<(NodeId, Arc<Document>)>,
 }
 
 /// The text being edited on the canvas.
@@ -208,8 +204,14 @@ pub struct TextEdit {
     /// Caret position and selection anchor (char indices).
     pub caret: usize,
     pub anchor: usize,
-    /// The node was created by this edit (deleted if left empty).
+    /// The node was created by this edit (deleted if left empty), and no undo step holds it yet:
+    /// left empty, it goes without one.
     pub created: bool,
+    /// The path layer this new text took the place of (Text on a path), with the file that holds
+    /// it: left empty, the text gives it back where the text is. Kept with the editing session, as
+    /// the gesture may be dropped (entering Dev Mode) or begun again (an agent's edit of the text).
+    #[serde(skip)]
+    pub replaced: Option<(NodeId, Arc<Document>)>,
     /// Identity of this editing session (`textedit::begin` assigns a fresh one).
     ///
     /// The IME owner is `(document uid, node)`, which stays the same through ordinary edits

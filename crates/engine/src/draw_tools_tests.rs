@@ -275,32 +275,137 @@ fn an_agents_ungroup_while_typing_keeps_the_layers_it_moved_out() {
     }
 }
 
-/// An agent renames new text being put on a path, then the text is left empty: the path comes
-/// back, and undo and redo go through sound files (#3925).
+/// An agent renames new text being put on a path, then the text is left empty, also with the
+/// typing dropped first (entering Dev Mode): the path comes back, and undo and redo go through
+/// sound files (#3925).
 #[test]
 fn an_agents_rename_of_empty_text_on_a_path_still_gives_the_path_back() {
+    for drop in [false, true] {
+        let mut s = Session::new();
+        let v = id(s.execute("vector.create", &json!({"path": "M0 0 L200 0", "x": 40, "y": 100})).unwrap());
+        s.set_tool(crate::tools::ToolId::TextOnPath);
+        click(&mut s, 90.0, 103.0);
+        let t = editing(&s).expect("typing starts on the path");
+        s.execute_as(Some("Claude"), "node.set", &json!({"id": t, "props": {"name": "Agent's"}})).unwrap();
+        if drop {
+            s.drop_gesture().unwrap();
+        }
+        s.execute("text.edit.end", &json!({})).unwrap();
+        let state = |s: &Session| {
+            let doc = s.doc().unwrap();
+            assert_eq!(doc.validate(), Vec::<String>::new(), "{drop}");
+            (doc.node(v).is_some(), doc.node(t).is_some())
+        };
+        assert_eq!(state(&s), (true, false), "{drop}: the path comes back");
+        // Back through the rename and the text put on the path, to the path.
+        for want in [(false, true), (false, true), (true, false)] {
+            s.undo().unwrap();
+            assert_eq!(state(&s), want, "{drop}");
+        }
+        for want in [(false, true), (false, true), (true, false)] {
+            s.redo().unwrap();
+            assert_eq!(state(&s), want, "{drop}");
+        }
+    }
+}
+
+/// An agent renames new text being put on a path, then renames another layer, and the text is
+/// left empty: every undo step keeps the text or the path, never neither (#3925).
+#[test]
+fn an_agents_later_edit_keeps_empty_text_on_a_path_it_renamed() {
     let mut s = Session::new();
+    let r = id(s.execute("shape.rectangle", &json!({"x": 400, "y": 400, "width": 10, "height": 10})).unwrap());
     let v = id(s.execute("vector.create", &json!({"path": "M0 0 L200 0", "x": 40, "y": 100})).unwrap());
     s.set_tool(crate::tools::ToolId::TextOnPath);
     click(&mut s, 90.0, 103.0);
     let t = editing(&s).expect("typing starts on the path");
     s.execute_as(Some("Claude"), "node.set", &json!({"id": t, "props": {"name": "Agent's"}})).unwrap();
-    crate::textedit::end(&mut s).unwrap();
+    s.execute_as(Some("Claude"), "node.set", &json!({"id": r, "props": {"name": "Renamed"}})).unwrap();
+    s.execute("text.edit.end", &json!({})).unwrap();
     let state = |s: &Session| {
         let doc = s.doc().unwrap();
         assert_eq!(doc.validate(), Vec::<String>::new());
-        (doc.node(v).is_some(), doc.node(t).is_some())
+        let named = |n: NodeId, name: &str| doc.node(n).is_some_and(|n| n.name == name);
+        (doc.node(v).is_some(), doc.node(t).is_some(), named(t, "Agent's"), named(r, "Renamed"))
     };
-    assert_eq!(state(&s), (true, false), "the path comes back");
-    // Back through the rename and the text put on the path, to the path.
-    for want in [(false, true), (false, true), (true, false)] {
+    // The path given back, the rectangle's rename, the text's rename, the text put on the path.
+    let steps =
+        [(true, false, false, true), (false, true, true, true), (false, true, true, false), (false, true, false, false), (true, false, false, false)];
+    assert_eq!(state(&s), steps[0]);
+    for want in &steps[1..] {
         s.undo().unwrap();
-        assert_eq!(state(&s), want);
+        assert_eq!(state(&s), *want, "undo");
     }
-    for want in [(false, true), (false, true), (true, false)] {
+    for want in steps[..4].iter().rev() {
         s.redo().unwrap();
-        assert_eq!(state(&s), want);
+        assert_eq!(state(&s), *want, "redo");
     }
+}
+
+/// Empty text on a path, left by a batch that ungroups the frame it is in or reorders it behind
+/// another layer: the path comes back where the batch left the text, and undo and redo take the
+/// batch back and make it again (#3925).
+#[test]
+fn a_batch_that_moves_empty_text_on_a_path_gives_the_path_back_where_it_left_the_text() {
+    for ungroup in [false, true] {
+        let mut s = Session::new();
+        let f = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 300})).unwrap());
+        let v = id(s.execute("vector.create", &json!({"path": "M0 0 L200 0", "x": 40, "y": 100, "parent": f})).unwrap());
+        let b = id(s.execute("shape.rectangle", &json!({"parent": f, "x": 10, "y": 200, "width": 10, "height": 10})).unwrap());
+        let world = s.doc().unwrap().world_transform(v);
+        s.set_tool(crate::tools::ToolId::TextOnPath);
+        click(&mut s, 90.0, 103.0);
+        let t = editing(&s).expect("typing starts on the path");
+        let edit = if ungroup {
+            json!({"command": "object.ungroup", "params": {"ids": [f]}})
+        } else {
+            json!({"command": "arrange.back", "params": {"ids": [b]}})
+        };
+        s.execute("command.batch", &json!({"commands": [edit, {"command": "select.none", "params": {}}]})).unwrap();
+        assert!(editing(&s).is_none() && s.ds().unwrap().interaction.is_none(), "{ungroup}: editing ended");
+        let check = |s: &Session, done: bool| {
+            let doc = s.doc().unwrap();
+            assert_eq!(doc.validate(), Vec::<String>::new(), "{ungroup}, {done}");
+            assert!(doc.node(t).is_none(), "{ungroup}, {done}: the empty text is gone");
+            let path = doc.node(v).expect("the path is back");
+            let moved = doc.world_transform(v).as_coeffs().iter().zip(world.as_coeffs()).any(|(a, b)| (a - b).abs() > 1e-6);
+            assert!(!moved, "{ungroup}, {done}: where it was on the canvas");
+            assert_eq!(path.parent == Some(f), !(ungroup && done), "{ungroup}, {done}: the ungroup");
+            assert_eq!(path.parent, doc.node(b).unwrap().parent, "{ungroup}, {done}");
+            assert_eq!(doc.index_in_parent(b) < doc.index_in_parent(v), !ungroup && done, "{ungroup}, {done}: the reorder");
+        };
+        check(&s, true);
+        s.undo().unwrap();
+        check(&s, false);
+        s.redo().unwrap();
+        check(&s, true);
+    }
+}
+
+/// A new text box an agent filled while it is edited, then cleared and left: taking it away is a
+/// step of its own, so undo brings the agent's text back, the next undo the box's making, and redo
+/// makes both again (#3925).
+#[test]
+fn clearing_new_text_an_agent_filled_is_an_undo_step() {
+    let mut s = Session::new();
+    s.set_tool(crate::tools::ToolId::Text);
+    click(&mut s, 100.0, 100.0);
+    let t = editing(&s).expect("typing starts");
+    s.execute_as(Some("Claude"), "text.set", &json!({"id": t, "characters": "Agent's"})).unwrap();
+    crate::textedit::set_caret(&mut s, 0, false).unwrap();
+    crate::textedit::set_caret(&mut s, 7, true).unwrap();
+    crate::textedit::key(&mut s, "Backspace", false, false, false).unwrap();
+    crate::textedit::end(&mut s).unwrap();
+    let text = |s: &Session| s.doc().unwrap().node(t).and_then(|n| n.kind.text().map(|d| d.characters.clone()));
+    assert_eq!(text(&s), None, "the cleared box is gone");
+    s.undo().unwrap();
+    assert_eq!(text(&s).as_deref(), Some("Agent's"), "undo brings the agent's text back");
+    s.undo().unwrap();
+    assert_eq!(text(&s), None, "then takes the box away");
+    s.redo().unwrap();
+    assert_eq!(text(&s).as_deref(), Some("Agent's"));
+    s.redo().unwrap();
+    assert_eq!(text(&s), None);
 }
 
 /// An agent sets the text of new text being put on a path while it is edited, then the typing is

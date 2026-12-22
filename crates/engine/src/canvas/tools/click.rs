@@ -407,9 +407,6 @@ impl Session {
         let index = doc.index_in_parent(path);
         self.begin_interaction("Text on a path")?;
         let ds = self.ds_mut()?;
-        if let Some(it) = &mut ds.interaction {
-            it.replaced = Some((path, doc.clone()));
-        }
         let d = ds.doc_mut();
         let id = d.alloc_id();
         let mut n = Node::new(id, NodeKind::Text(TextData::default().into()), "Text", pn.width, pn.height);
@@ -451,6 +448,7 @@ impl Session {
         crate::normalize(d, &doc);
         ds.selection = vec![id];
         textedit::begin(self, id, Some(0), true)?;
+        textedit::took_place_of(self, path, doc)?;
         if !self.prefs.keep_tool {
             self.tool.tool = ToolId::Move;
         }

@@ -101,7 +101,6 @@ impl Session {
                 moved_by: None,
                 settles: false,
                 edits_text: None,
-                replaced: None,
                 control_click: None,
             });
         }
@@ -131,7 +130,8 @@ impl Session {
         let Some(i) = self.docs.iter().position(|d| d.uid == uid) else { return at.clone() };
         let te = it.edits_text.take();
         let ds = &mut self.docs[i];
-        let filled = te.as_ref().and_then(|te| ds.doc.node(te.id)).and_then(|n| n.kind.text()).is_some_and(|t| !t.characters.trim().is_empty());
+        let filled = te.as_ref().is_some_and(|te| crate::textedit::has_characters(&ds.doc, te.id));
+        let swap = te.as_ref().and_then(|te| Some((te.id, te.replaced.clone()?)));
         let shown = (
             std::mem::replace(&mut ds.doc, at.clone()),
             std::mem::replace(&mut ds.page, page),
@@ -155,7 +155,18 @@ impl Session {
         } else if Arc::ptr_eq(&ended, at) {
             doc
         } else {
-            carried(at, &ended, &doc, page)
+            let merged = carried(at, &ended, &doc, page);
+            // The path the emptied text gave back goes where the edits after `at` left the text
+            // (moved out of a frame they took away, or reordered), not where it was at `at`.
+            match swap.filter(|(t, (path, _))| doc.contains(*t) && !ended.contains(*t) && ended.contains(*path) && !at.contains(*path)) {
+                Some((t, (path, from))) => {
+                    let mut d = (*merged).clone();
+                    let _ = d.remove(path);
+                    let _ = d.remove(t);
+                    if crate::textedit::put_back(&mut d, &from, path, &doc, t).is_ok() { Arc::new(d) } else { merged }
+                }
+                None => merged,
+            }
         };
         (ds.page, ds.selection, ds.text_edit, ds.interaction) = (page, selection, text_edit, interaction);
         ds.clean_selection();
@@ -168,7 +179,8 @@ impl Session {
     /// Dev Mode, an emptied new text) keeps the edit, and the typing is a step after it (#3925).
     /// An edit of what the typing changed too comes after the typing so far, a step before it.
     /// Undoing either never brings back the empty text box the typing began in, as leaving it
-    /// empty takes it away without a step.
+    /// empty takes it away without a step; once the typing so far is a step, the new text is one
+    /// the later steps keep, and leaving it empty takes it away as a step of its own.
     pub(crate) fn record_beside_typing(&mut self, uid: u64, label: Option<&str>, before: &Arc<Document>, page: NodeId) {
         let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
         if ds.text_edit.is_none() || Arc::ptr_eq(before, &ds.doc) {
@@ -177,7 +189,8 @@ impl Session {
         let Some(mut it) = ds.interaction.take_if(|it| it.edits_text.is_some()) else { return };
         let shown = ds.doc.clone();
         let origin = without_new_text(&it);
-        if overlaps(before, &shown, &it.doc) {
+        let recorded = overlaps(before, &shown, &it.doc);
+        if recorded {
             // The edit changed what the typing changed (renamed the text being typed, or set the
             // text it made): the typing so far is a step before it, and goes on from after it.
             ds.doc = before.clone();
@@ -198,6 +211,11 @@ impl Session {
         }
         if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) {
             ds.doc = shown;
+            if recorded {
+                for te in [ds.text_edit.as_mut(), it.edits_text.as_mut()].into_iter().flatten() {
+                    te.created = false;
+                }
+            }
             ds.interaction = Some(it);
         }
     }
@@ -887,14 +905,11 @@ fn same_but_children(a: &figcraft_doc::Node, b: &figcraft_doc::Node) -> bool {
     a == *b
 }
 
-/// Where gesture `it` began, without the new text it holds still empty there (a Text tool click
-/// adds the box before the typing begins), which leaving it empty takes away without a step.
+/// Where gesture `it` began, without the new text it holds still empty there and in no step yet (a
+/// Text tool click adds the box before the typing begins), which leaving it empty takes away
+/// without a step.
 fn without_new_text(it: &Interaction) -> Arc<Document> {
-    let empty = it
-        .edits_text
-        .as_ref()
-        .filter(|te| te.created)
-        .filter(|te| it.doc.node(te.id).and_then(|n| n.kind.text()).is_some_and(|t| t.characters.trim().is_empty()));
+    let empty = it.edits_text.as_ref().filter(|te| te.created && it.doc.contains(te.id) && !crate::textedit::has_characters(&it.doc, te.id));
     let Some(te) = empty else { return it.doc.clone() };
     let mut doc = (*it.doc).clone();
     let _ = doc.remove(te.id);
