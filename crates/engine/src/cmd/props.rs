@@ -152,8 +152,17 @@ fn effect_problem(at: &str, given: &Value) -> Option<String> {
         let types: Vec<&str> = Effect::TYPES.iter().map(|(_, n)| *n).collect();
         return Some(format!("{at}.type: got {}, expected one of {}", ty.map_or_else(|| "nothing".into(), got), types.join(", ")));
     };
-    bad_key::<Effect>(at, &effect_points(given), given, &serde_json::to_value(example).ok()?, true)
+    let mut example = serde_json::to_value(example).ok()?;
+    if let Some(o) = example.as_object_mut().filter(|_| ty.and_then(Value::as_str) == Some("shader")) {
+        // A code shader's fields, which the default leaves out; together they compile.
+        o.insert("source".into(), json!(SHADER_SOURCE_EXAMPLE));
+        o.insert("params".into(), json!([{"name": "speed", "value": 2}]));
+    }
+    bad_key::<Effect>(at, &effect_points(given), given, &example, true)
 }
+
+/// Shader code the errors show as an example; it reads the `speed` parameter they show with it.
+const SHADER_SOURCE_EXAMPLE: &str = "x * speed";
 
 /// The paint the errors show as an example, besides a plain colour.
 const GRADIENT_EXAMPLE: &str = r##"{"type": "linearGradient", "stops": ["#FF0000", "#0000FF"]}"##;
@@ -175,6 +184,11 @@ fn paint_problem(key: &str, v: &Value) -> Option<String> {
     };
     if !given.is_object() {
         return Some(format!("{at}: got {}, expected a colour like \"#FF0000\" or a paint like {GRADIENT_EXAMPLE}", got(given)));
+    }
+    // A colour as `{r, g, b, a?}` takes no `type`: its wrong channel is what to name.
+    if given.get("type").is_none() && ["r", "g", "b"].iter().any(|k| given.get(k).is_some()) {
+        return bad_key::<Color>(&at, given, given, &json!(Color::BLACK), false)
+            .or_else(|| Some(format!("{at}: got {}, expected a colour like {{\"r\": 1, \"g\": 0, \"b\": 0}} or \"#FF0000\"", got(given))));
     }
     let mut norm = given.clone();
     crate::params::normalize_paint(&mut norm);

@@ -42,7 +42,14 @@ fn a_wrong_nested_value_names_its_path_the_value_and_the_form() {
         (json!({"effects": shadow("offset", json!({"x": "a", "y": 4}))}), "effects[1].offset", r#"{"x":"a","y":4} (an object)"#, "[0.0,4.0]"),
         (json!({"effects": shadow("radius", json!("big"))}), "effects[1].radius", r#""big" (a string)"#, "4.0"),
         (json!({"effects": shadow("radius", json!({"x": 0, "y": 4}))}), "effects[1].radius", r#"{"x":0,"y":4} (an object)"#, "like 4.0"),
-        (json!({"effects": [{"type": "shader", "pattern": "code", "source": 7}]}), "effects[0].source", "7 (a number)", "like \"text\""),
+        (json!({"effects": [{"type": "shader", "pattern": "code", "source": 7}]}), "effects[0].source", "7 (a number)", "like \"x * speed\""),
+        (
+            json!({"effects": [{"type": "shader", "pattern": "code", "params": 7}]}),
+            "effects[0].params",
+            "7 (a number)",
+            r#"like [{"name":"speed","value":2}]"#,
+        ),
+        (json!({"fills": [{"r": 0, "g": "red", "b": 0}]}), "fills[0].g", r#""red" (a string)"#, "like 0.0"),
         (json!({"fills": [{"type": "image", "image": "abc", "alt": 7}]}), "fills[0].alt", "7 (a number)", "like \"text\""),
         (json!({"effects": shadow("color", json!(5))}), "effects[1].color", "5 (a number)", "\"#00000040\""),
         (json!({"effects": [{"type": "shadow"}]}), "effects[0].type", r#""shadow" (a string)"#, "dropShadow, innerShadow"),
@@ -80,6 +87,12 @@ fn a_wrong_nested_value_names_its_path_the_value_and_the_form() {
         assert!(e.contains(&format!("{path}: got")) && e.contains(value) && e.contains(form), "{props}: {e}");
     }
     assert!(s.doc().unwrap().node(r).unwrap().effects.is_empty(), "nothing refused is stored");
+
+    // The shader code and parameters the errors suggest compile together.
+    let shader = json!({"type": "shader", "pattern": "code", "source": "x * speed", "params": [{"name": "speed", "value": 2}]});
+    s.execute("node.set", &json!({"ids": [r], "props": {"effects": [shader]}})).unwrap();
+    let EffectKind::Shader(sh) = &s.doc().unwrap().node(r).unwrap().effects[0].kind else { panic!() };
+    assert!(matches!(sh.code(), Some(Ok(_))), "{:?}", sh.code().map(|c| c.err()));
 
     let t = make(&mut s, json!({"type": "text", "text": "Hi"}));
     let e = refused(&mut s, t, json!({"textAlignVertical": "centre"}));
