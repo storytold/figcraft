@@ -27,8 +27,14 @@ use figcraft_geom::{Affine, Point, Rect};
 /// follow a resize, so a deeply nested document can't run the stack out (#210).
 pub const MAX_NESTING: usize = 256;
 
+/// Most frames one layout operation lays out, counting each time a frame is laid out again (a
+/// wrapping or grid parent sizes its fill children, which lays them out twice, and so on down).
+/// Nesting such parents multiplies that, so without a limit a few hundred levels never finish.
+const MAX_FRAME_LAYOUTS: usize = 4_000_000;
+
 thread_local! {
     static NESTING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LAID_OUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// One level of nested layout calls, released when dropped.
@@ -37,6 +43,16 @@ struct Nested;
 impl Nested {
     /// Enter one more level; `None` when [`MAX_NESTING`] are in progress.
     fn enter() -> Option<Self> {
+        // The outermost call starts a new operation, with its own allowance.
+        if NESTING.with(std::cell::Cell::get) == 0 {
+            LAID_OUT.with(|c| c.set(0));
+        }
+        if LAID_OUT.with(|c| {
+            c.set(c.get().saturating_add(1));
+            c.get() > MAX_FRAME_LAYOUTS
+        }) {
+            return None;
+        }
         NESTING.with(|n| (n.get() < MAX_NESTING).then(|| n.set(n.get() + 1)).map(|()| Self))
     }
 }
