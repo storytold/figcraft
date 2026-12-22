@@ -629,7 +629,6 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
         if sel.len() == 1 && figcraft_engine::devinspect::has_status(doc, sel[0]) {
             crate::section_panel::status_icon(app, ui, doc, sel, flip(fit_ltr.translate(vec2(26.0, 0.0))));
         }
-        let ids: Vec<NodeId> = sel.to_vec();
         let search_id = ui.scope_id().with("frame_preset_search");
         let query_id = search_id.with("query");
         let focus_id = search_id.with("focus");
@@ -669,6 +668,9 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
                         ui.label(egui::RichText::new(tr(c)).font(semibold(11.0)).color(t.text_secondary));
                     }
                     if menu_item(ui, name, &format!("{}×{}", pw, ph)) {
+                        // Resizing a parent applies its children's constraints before their own preset size.
+                        let mut ids = sel.to_vec();
+                        ids.sort_by_cached_key(|id| doc.ancestors(*id).len());
                         app.set_props(&ids, json!({"width": pw, "height": ph}));
                         ui.close();
                     }
@@ -680,6 +682,7 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
                 }
             });
         });
+        a11y::menu_button(&resp, &label, a11y::menu_open(&resp));
     }
     // Quick actions on the right.
     let mut x = r.max.x - 8.0;

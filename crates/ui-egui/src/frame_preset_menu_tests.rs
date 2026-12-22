@@ -1,7 +1,7 @@
 //! The Design panel header's frame preset menu (#3851): it is there for several frames too and
 //! resizes them all, and its search finds presets by name or by their numbers.
 
-use egui::accesskit::{Live, Role};
+use egui::accesskit::{Action, ActionRequest, HasPopup, Live, Role, TreeId};
 use figcraft_doc::NodeId;
 use figcraft_engine::Session;
 use serde_json::json;
@@ -45,9 +45,18 @@ fn several_frames_keep_the_preset_menu_and_a_search_picks_one_for_all() {
     s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
     let mut u = Ui::new(s);
     u.ctx.enable_accesskit();
-    let header = at(&mut u, "Frames").expect("the header names the frames");
-    click(&mut u, header);
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
+    let (header, button) = nodes.iter().find(|(_, n)| n.role() == Role::Button && n.label() == Some("Frames")).expect("frame preset button");
+    assert_eq!(button.has_popup(), Some(HasPopup::Menu));
+    assert_eq!(button.is_expanded(), Some(false));
+    u.frame(vec![egui::Event::AccessKitActionRequest(ActionRequest {
+        action: Action::Click,
+        target_tree: TreeId::ROOT,
+        target_node: *header,
+        data: None,
+    })]);
     assert!(at(&mut u, "iPhone 17").is_some(), "the menu lists the presets");
+    assert!(tree(&mut u).iter().any(|n| n.label() == Some("Frames") && n.is_expanded() == Some(true)));
     // The search field has the keyboard as the menu opens.
     u.frame(vec![egui::Event::Text("1920x1080".into())]);
     assert!(at(&mut u, "iPhone 17").is_none(), "the search hides other presets");
@@ -65,4 +74,32 @@ fn several_frames_keep_the_preset_menu_and_a_search_picks_one_for_all() {
     let nodes = tree(&mut u);
     assert!(nodes.iter().any(|n| n.role() == Role::TextInput && n.label() == Some("Search presets") && n.value() == Some("absent preset")));
     assert!(nodes.iter().any(|n| n.role() == Role::Status && n.live() == Some(Live::Polite) && n.label() == Some("No matching presets")));
+}
+
+#[test]
+fn a_preset_resizes_nested_frames_in_either_selection_order_as_one_edit() {
+    for child_first in [true, false] {
+        let mut s = Session::new();
+        let parent = id(s.execute("frame.create", &json!({"width": 100, "height": 100})).unwrap());
+        let child = id(s.execute("frame.create", &json!({"parent": parent, "width": 50, "height": 80})).unwrap());
+        s.execute("node.set", &json!({"id": child, "props": {"constraints": {"horizontal": "leftRight"}}})).unwrap();
+        let selection = if child_first { [child, parent] } else { [parent, child] };
+        s.execute("select.set", &json!({"ids": selection})).unwrap();
+        let mut u = Ui::new(s);
+        let header = at(&mut u, "Frames").unwrap();
+        click(&mut u, header);
+        assert!(at(&mut u, "iPhone 17").is_some());
+        u.frame(vec![egui::Event::Text("1920x1080".into())]);
+        let slide = at(&mut u, "Slide 16:9").unwrap();
+        click(&mut u, slide);
+        let sizes = |u: &Ui| {
+            [parent, child].map(|id| {
+                let n = u.app.session.doc().unwrap().node(id).unwrap();
+                (n.width, n.height)
+            })
+        };
+        assert_eq!(sizes(&u), [(1920.0, 1080.0); 2]);
+        u.app.session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(sizes(&u), [(100.0, 100.0), (50.0, 80.0)]);
+    }
 }
