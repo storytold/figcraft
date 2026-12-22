@@ -251,6 +251,23 @@ fn double_click_resets_only_the_selected_image_adjustment() {
 }
 
 #[test]
+fn double_click_on_contrast_after_an_exposure_click_resets_contrast_in_one_step() {
+    let (mut u, id) = layer(true);
+    u.app.session.execute("image.adjust", &json!({"ids": [id], "filters": {"contrast": 0.7}})).unwrap();
+    open_picker(&mut u, id, 1);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    let track = |label| text_center(&shapes, label) + egui::vec2(90.0, 0.0);
+    press(&mut u, track("Exposure"));
+    let before = top_image(&u, id, 1).filters;
+    press(&mut u, track("Contrast"));
+    assert_ne!(top_image(&u, id, 1).filters.contrast, before.contrast);
+    press(&mut u, track("Contrast"));
+    assert_eq!(top_image(&u, id, 1).filters, figcraft_color::ImageFilters { contrast: 0.0, ..before });
+    u.app.session.undo().unwrap();
+    assert_eq!(top_image(&u, id, 1).filters, before);
+}
+
+#[test]
 fn right_then_left_click_on_an_adjustment_is_a_single_track_edit() {
     let (mut u, id) = layer(true);
     open_picker(&mut u, id, 1);

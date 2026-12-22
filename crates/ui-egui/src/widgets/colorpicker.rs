@@ -1158,7 +1158,8 @@ fn image_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &
             // continue its pending interaction, including when the first click hit the thumb.
             let pending =
                 app.session.ds_mut().ok().and_then(|d| d.interaction.as_mut()).filter(|edit| edit.awaiting_double_click == Some(r.id.value()));
-            let reset = pending.is_some() && r.double_clicked_by(primary);
+            // A recent click elsewhere can make egui count this slider's second click as a triple.
+            let reset = pending.is_some() && (r.double_clicked_by(primary) || r.triple_clicked_by(primary));
             if let Some(edit) = pending {
                 if reset {
                     edit.awaiting_double_click = None;
