@@ -102,7 +102,17 @@ struct W<'a> {
     next_suffix: std::collections::HashMap<String, usize>,
     /// One embedded image per distinct source and adjustments.
     images: std::collections::HashMap<(String, [u32; 8]), String>,
+    /// Pixels of backdrop renders so far: each redraws everything beneath its layer.
+    backdrop_px: std::cell::Cell<u64>,
+    /// Layers pattern fills have written so far (every tile and nested pattern counts).
+    pattern_layers: u64,
 }
+
+/// Most pixels the backdrop renders of one export may total (a few hundred full-size glass or blur
+/// layers); a layer's backdrop effect past it is left out.
+const MAX_BACKDROP_PIXELS: u64 = 1 << 32;
+/// Most layers pattern fills may write in one export; a pattern past it is embedded as an image.
+const MAX_PATTERN_LAYERS: u64 = 4_000_000;
 
 fn clip_url(clip: &str) -> String {
     format!("url(#{clip})")
@@ -356,12 +366,16 @@ impl W<'_> {
     fn pattern_tiles(&mut self, pt: &figcraft_color::PatternPaint, w: f64, h: f64) -> Option<(String, figcraft_color::PatternCell)> {
         let doc = self.doc;
         let src = doc.node(NodeId(pt.source)).filter(|n| !n.is_page())?;
-        if doc.subtree(src.id).iter().filter_map(|i| doc.node(*i)).any(|n| {
-            n.effects.iter().any(|e| e.shows())
-                || (self.opts.clipboard_name.is_some()
-                    && n.children.is_empty()
-                    && n.fills.iter().any(|p| p.visible && matches!(p.kind, PaintKind::Image(_))))
-        }) {
+        let tiles = pt.cell(src.width, src.height, w, h).map_or(0, |c| c.tiles.len() as u64);
+        self.pattern_layers = self.pattern_layers.saturating_add((doc.subtree(src.id).len() as u64).saturating_mul(tiles));
+        if self.pattern_layers > MAX_PATTERN_LAYERS
+            || doc.subtree(src.id).iter().filter_map(|i| doc.node(*i)).any(|n| {
+                n.effects.iter().any(|e| e.shows())
+                    || (self.opts.clipboard_name.is_some()
+                        && n.children.is_empty()
+                        && n.fills.iter().any(|p| p.visible && matches!(p.kind, PaintKind::Image(_))))
+            })
+        {
             let (pix, cell, _) = figcraft_render::pattern::cell_pixmap(doc, pt, w, h, RASTER_SCALE, 0.0, 0.0)?;
             let b64 = base64::engine::general_purpose::STANDARD.encode(figcraft_render::encode_png(&pix).ok()?);
             let mut img = SvgWriter::fragment();
@@ -1052,11 +1066,24 @@ impl W<'_> {
         Some(out.finish())
     }
 
+    /// Count `view`'s pixels against the export's backdrop budget; false when it is spent.
+    fn charge_backdrop(&self, view: &View) -> bool {
+        let used = self.backdrop_px.get().saturating_add(u64::from(view.width) * u64::from(view.height));
+        if used > MAX_BACKDROP_PIXELS {
+            return false;
+        }
+        self.backdrop_px.set(used);
+        true
+    }
+
     /// Node `id`'s background blurs and glass as an image over its shape, drawn by the renderer
     /// from what lies under it among the exported layers (`opacity`: the layer's, when the image
     /// isn't inside its group).
     fn backdrop_image(&self, id: NodeId, opacity: Option<f32>) -> Option<String> {
         let view = raster_view(backdrop::shape_bounds(self.doc, id)?, RASTER_SCALE)?;
+        if !self.charge_backdrop(&view) {
+            return None;
+        }
         let pix = backdrop::effects_beneath(self.doc, self.roots, id, &view, None)?;
         self.image(&pix, &view, opacity, None)
     }
@@ -1090,7 +1117,7 @@ impl W<'_> {
         let backdrop_in_layer = backdrop::has_effects(n) && has(&|k| matches!(k, EffectKind::Shader(_)));
         // The renderer applies the layer's opacity; its blend mode applies to the SVG beneath.
         let in_mask = self.mask.is_some();
-        let pix = if backdrop_in_layer {
+        let pix = if backdrop_in_layer && self.charge_backdrop(&view) {
             backdrop::render_with_backdrop(&doc, self.roots, id, &view, None, in_mask)
         } else {
             figcraft_render::render_alone(&doc, id, &view, Alone::WithEffects, in_mask)
@@ -1419,6 +1446,8 @@ pub fn try_export_svg(doc: &Document, ids: &[NodeId], opts: &SvgOptions) -> Resu
         used_ids: Default::default(),
         next_suffix: Default::default(),
         images: Default::default(),
+        backdrop_px: Default::default(),
+        pattern_layers: 0,
     };
     // Editors read the outer frame's name from the SVG id. Spaces commonly occur in layer names,
     // but XML ids need a valid name. The child group always carries the original label verbatim.

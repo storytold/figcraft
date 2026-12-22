@@ -366,6 +366,8 @@ fn unique_id_is_linear_for_repeated_names() {
         used_ids: Default::default(),
         next_suffix: Default::default(),
         images: Default::default(),
+        backdrop_px: Default::default(),
+        pattern_layers: 0,
     };
     assert_eq!(w.unique_id("a"), "a");
     assert_eq!(w.unique_id("a_3"), "a_3");
@@ -719,4 +721,33 @@ fn live_text_drawn_closer_together_is_outlined() {
     let Some((d, id, _)) = stand_in_text(true) else { return };
     let svg = export_svg(&d, &[id], &SvgOptions { outline_text: false, ..SvgOptions::default() }).unwrap();
     assert!(!svg.contains("<tspan") && svg.contains("<path "), "{svg}");
+}
+
+#[test]
+fn backdrop_renders_stop_once_the_export_budget_is_spent() {
+    let d = Document::new("t");
+    let opts = SvgOptions::default();
+    let w = W {
+        doc: &d,
+        roots: &[],
+        page: Affine::IDENTITY,
+        defs: SvgWriter::fragment(),
+        body: SvgWriter::fragment(),
+        next: 0,
+        opts: &opts,
+        mask: None,
+        clip: None,
+        used_ids: Default::default(),
+        next_suffix: Default::default(),
+        images: Default::default(),
+        backdrop_px: Default::default(),
+        pattern_layers: 0,
+    };
+    let view = figcraft_render::View { origin: (0.0, 0.0), scale: 1.0, width: 16_384, height: 16_384 };
+    let mut taken = 0;
+    while w.charge_backdrop(&view) {
+        taken += 1;
+        assert!(taken < 1000, "the budget never runs out");
+    }
+    assert!(taken >= 1, "one large view fits");
 }
