@@ -1106,29 +1106,29 @@ fn a_turned_layer_beyond_a_corner_of_the_view_is_not_snapped_to() {
 
 #[test]
 fn an_alt_copy_skips_its_turned_original_beyond_a_corner_of_the_view() {
-    // The diamond of the test above, copied out with Alt (pressed with the button, or during the
-    // drag): its box reaches into a view ending at (100, 100), the diamond doesn't, so the copy
-    // doesn't snap to it until it is panned into view. (With Alt held the overlay shows distances,
-    // not snapping guides, so where the copy lands tells.)
+    // Only the diamond's bounding box reaches into the viewport ending at (100, 100).
+    // Exercise both ways of starting a copy: Alt at pointer down or during the drag.
     let side = 15.0 * std::f64::consts::SQRT_2;
     let copy_right = |s: &Session| bounds(s, s.selection()[0]).x1;
     for down in [ALT, NONE] {
         let mut s = Session::new();
         ex(&mut s, "view.set", json!({"zoom": 1, "vw": 1200, "vh": 800, "cx": -500, "cy": -300}));
+        ex(&mut s, "view.snapPixel", json!({"on": false}));
         let d = rect(&mut s, 111.0 - side / 2.0, 111.0 - side / 2.0, side, side, None);
         set(&mut s, &[d], json!({"rotation": 45}));
         ex(&mut s, "select.set", json!({"ids": [d]}));
-        // The copy's right edge dragged to 95, 1 px short of the original's box.
-        let to = Point::new(80.0, 111.0);
+        // The right edge is half a pixel short and faces the original across an overlapping y-span.
+        let to = Point::new(80.5, 88.0);
         s.pointer(&ev(PointerKind::Down, Point::new(111.0, 111.0), down)).unwrap();
         s.pointer(&ev(PointerKind::Move, to, ALT)).unwrap();
         assert_ne!(s.selection(), [d], "a copy moves");
-        assert!(near(copy_right(&s), 95.0), "alt at down {}: copy ends at {}", down.alt, copy_right(&s));
-        // Panned so the view ends at (200, 200) and the pointer half a pixel on: the original shows
-        // and is snapped to.
+        assert!(near(copy_right(&s), 95.5), "alt at down {}: copy ends at {}", down.alt, copy_right(&s));
+        assert!(s.tool.overlay.guides.is_empty(), "offscreen original supplied a distance guide");
+        // Pan the original into view, measure a gap, then return to the same fractional position.
         s.ds_mut().unwrap().view.cx = -400.0;
         s.ds_mut().unwrap().view.cy = -200.0;
-        let to = Point::new(80.5, 111.0);
+        s.pointer(&ev(PointerKind::Move, Point::new(71.0, 88.0), ALT)).unwrap();
+        assert!(s.tool.overlay.guides.iter().any(|g| near(g.x0, 86.0) && near(g.x1, 96.0)), "visible original supplies a distance guide");
         s.pointer(&ev(PointerKind::Move, to, ALT)).unwrap();
         s.pointer(&ev(PointerKind::Up, to, ALT)).unwrap();
         assert!(near(copy_right(&s), 96.0), "alt at down {}: copy ends at {}", down.alt, copy_right(&s));

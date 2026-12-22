@@ -75,7 +75,7 @@ pub struct Targets {
     pub moving: Option<Rect>,
     /// The moving layers' corners on the page when gathered, one quad each (see
     /// [`Targets::add_originals`]).
-    pub moving_corners: Vec<[Point; 4]>,
+    pub moving_corners: Vec<(NodeId, [Point; 4])>,
     /// What each layer added above, with its corners on the page: a turned layer's box reaches past
     /// its corners, so [`Targets::in_view`] tells by these whether the layer shows.
     pub outlines: Vec<Outline>,
@@ -84,13 +84,20 @@ pub struct Targets {
 /// One layer's share of [`Targets`]: the lines of its box `rect` (snap space) along x and along y,
 /// and the box itself among the spacing boxes, each when set; `corners` are its corners on the page
 /// (one quad per layer when the box holds several: it shows while any of them does).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Outline {
     pub rect: Rect,
-    pub corners: Vec<[Point; 4]>,
+    pub corners: OutlineCorners,
     pub xs: bool,
     pub ys: bool,
     pub boxed: bool,
+}
+
+/// A single layer's page corners, or the gathered originals sharing one snap box.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OutlineCorners {
+    Layer([Point; 4]),
+    Originals,
 }
 
 /// Which of a box's sides along one axis stay put while it is resized: its start, its centre and
@@ -159,7 +166,7 @@ impl Targets {
                 t.ys.extend(ys);
             }
             let corners = corners(k.local_rect()).map(|p| doc.world_transform(k.id) * p);
-            t.outlines.push(Outline { rect: r, corners: vec![corners], xs: stays_x, ys: stays_y, boxed: false });
+            t.outlines.push(Outline { rect: r, corners: OutlineCorners::Layer(corners), xs: stays_x, ys: stays_y, boxed: false });
         }
         t
     }
@@ -181,11 +188,14 @@ impl Targets {
         let to = space.inverse();
         // A layer's box in snap space.
         let bbox = |id: NodeId| doc.node(id).map(|n| transform_rect_bbox(to * doc.world_transform(id), n.local_rect())).filter(|b| b.is_finite());
-        let page_corners = |id: NodeId| doc.node(id).map(|n| corners(n.local_rect()).map(|p| doc.world_transform(id) * p));
+        let page_corners = |id, rect| {
+            let m = doc.world_transform(id);
+            corners(rect).map(|p| m * p)
+        };
         let mut t = Targets {
             space,
             moving: moving.iter().filter_map(|m| bbox(*m)).reduce(|a, b| a.union(b)),
-            moving_corners: moving.iter().filter_map(|m| page_corners(*m)).collect(),
+            moving_corners: moving.iter().filter_map(|&id| doc.node(id).map(|n| (id, page_corners(id, n.local_rect())))).collect(),
             ..Default::default()
         };
         // The parent frame's own box (and its layout grids).
@@ -227,7 +237,13 @@ impl Targets {
                 }
                 if let Some(b) = bbox(*c) {
                     t.add_box(b);
-                    t.outlines.push(Outline { rect: b, corners: page_corners(*c).into_iter().collect(), xs: true, ys: true, boxed: true });
+                    t.outlines.push(Outline {
+                        rect: b,
+                        corners: OutlineCorners::Layer(page_corners(*c, n.local_rect())),
+                        xs: true,
+                        ys: true,
+                        boxed: true,
+                    });
                 }
             }
         }
@@ -336,7 +352,7 @@ impl Targets {
     pub fn add_originals(&mut self) {
         if let Some(b) = self.moving {
             self.add_box(b);
-            self.outlines.push(self.originals(b));
+            self.outlines.push(Self::originals(b));
         }
     }
 
@@ -344,15 +360,19 @@ impl Targets {
     pub fn remove_originals(&mut self) {
         if let Some(b) = self.moving {
             self.remove_box(b);
-            let o = self.originals(b);
+            let o = Self::originals(b);
             if let Some(i) = self.outlines.iter().rposition(|x| *x == o) {
                 self.outlines.remove(i);
             }
         }
     }
 
-    fn originals(&self, b: Rect) -> Outline {
-        Outline { rect: b, corners: self.moving_corners.clone(), xs: true, ys: true, boxed: true }
+    fn originals(b: Rect) -> Outline {
+        Outline { rect: b, corners: OutlineCorners::Originals, xs: true, ys: true, boxed: true }
+    }
+
+    pub fn offscreen_originals(&self, view: Rect) -> impl Iterator<Item = NodeId> + '_ {
+        self.moving_corners.iter().filter(move |(_, q)| !quad_meets(q, view)).map(|(id, _)| *id)
     }
 
     /// A point to snap onto (a vector point, a segment midpoint): lines through it on both axes,
@@ -378,7 +398,10 @@ impl Targets {
         // counted by value (0: x line, 1: y line, 2: box) and dropped once each in the same pass.
         let mut hidden: HashMap<(u8, [u64; 4]), usize> = HashMap::new();
         let mut hide = |k: u8, v: [f64; 4]| *hidden.entry((k, v.map(f64::to_bits))).or_default() += 1;
-        for o in self.outlines.iter().filter(|o| !o.corners.iter().any(|q| quad_meets(q, view))) {
+        for o in self.outlines.iter().filter(|o| match &o.corners {
+            OutlineCorners::Layer(q) => !quad_meets(q, view),
+            OutlineCorners::Originals => self.moving_corners.iter().all(|(_, q)| !quad_meets(q, view)),
+        }) {
             let (xs, ys) = box_lines(o.rect);
             for ((k, on), lines) in [((0, o.xs), xs), ((1, o.ys), ys)] {
                 lines.into_iter().filter(|_| on).for_each(|(p, a, b)| hide(k, [p, a, b, 0.0]));

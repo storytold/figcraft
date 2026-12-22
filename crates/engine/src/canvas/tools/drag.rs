@@ -472,8 +472,15 @@ impl Session {
                 self.tool.overlay.guides = if in_flow {
                     Vec::new()
                 } else if ev.alt {
+                    let view = self.ds()?.view.page_rect();
                     let doc = self.doc()?;
-                    doc.bounds_of(&placed).map(|b| crate::distance::neighbours(doc, page, &placed, b)).unwrap_or_default()
+                    doc.bounds_of(&placed)
+                        .map(|b| {
+                            let mut excluded = placed.clone();
+                            excluded.extend(targets.offscreen_originals(view));
+                            crate::distance::neighbours(doc, page, &excluded, b)
+                        })
+                        .unwrap_or_default()
                 } else {
                     guides
                 };
