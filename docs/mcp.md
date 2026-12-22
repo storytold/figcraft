@@ -2681,7 +2681,9 @@ versions are named "Version N"), `version.list {layer?}` (oldest first; `time` i
 name and the comments stay, comments on layers the version lacks staying where they were, and the
 design it replaces is first kept as an autosave unless a version of it was just saved or restored),
 `version.rename {id | index, name, description?}` (a titled autosave becomes a named version),
-`version.delete {id | index}` and
+`version.delete {id | index}`, `version.delete {auto: true, olderThan?}` (deletes every autosave
+at once, or with `olderThan` only those saved at least that many days ago; named versions stay;
+returns `{deleted}`) and
 `version.duplicate {id | index}` (opens the version's design as a new document tab, without its comment threads).
 
 To list a layer's history, pass `{"command":"version.list","params":{"layer":42}}` to
@@ -2701,7 +2703,8 @@ for the current file) and each change is a layer added, removed or changed, page
 gestures are refused until `version.restore` keeps it or `version.exitPreview` goes back. Saving,
 closing or saving a version ends the preview first, and `version.list` marks the shown version
 `previewing`. Indexes are validated
-(a negative or out-of-range index is an error). A file keeps at most 100 versions.
+(a negative or out-of-range index is an error). A file keeps at most 100 versions: a full history
+drops its oldest autosave to take a new version, and refuses one only when all 100 are named.
 `version.autosave` saves an automatic checkpoint (`auto: true`, named "Autosave") when the document
 has unsaved changes since its last version; the app runs it every 30 minutes for each open document,
 and a file keeps the newest 20 autosaves (user versions are never dropped for them). Merging a

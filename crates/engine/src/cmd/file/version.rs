@@ -1,4 +1,4 @@
-use super::{Arc, DocState, Document, EngineError, Result, Session, Value, Version, bad, boolean, get, json, req_index, string};
+use super::{Arc, DocState, Document, EngineError, Result, Session, Value, Version, bad, boolean, get, json, num, ok, req_index, string};
 
 pub(super) fn version_json(index: usize, v: &Version) -> Value {
     let mut j = json!({"id": v.id, "index": index, "name": v.name, "description": v.description, "time": v.time});
@@ -120,15 +120,10 @@ pub(crate) fn unique_id(taken: impl Fn(&str) -> bool) -> String {
     }
 }
 
-/// `file.saveVersion`; on a branch tab the version goes into the branch's own history.
+/// `file.saveVersion`; on a branch tab the version goes into the branch's own history. A full
+/// history makes room by dropping its oldest autosave; only one full of named versions refuses.
 pub(super) fn save_version(s: &mut Session, p: &Value) -> Result<Value> {
     let ds = s.ds_mut()?;
-    if ds.versions.len() >= figcraft_format::MAX_VERSIONS {
-        return Err(EngineError::Disabled(
-            "file.saveVersion".into(),
-            format!("the version history is full ({} versions): delete old versions first", figcraft_format::MAX_VERSIONS),
-        ));
-    }
     let name =
         string(p, "name").map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("Version {}", ds.versions.len() + 1));
     let description = string(p, "description").unwrap_or_default();
@@ -139,6 +134,38 @@ pub(super) fn save_version(s: &mut Session, p: &Value) -> Result<Value> {
             format!("the version history is full ({} versions): delete old versions first", figcraft_format::MAX_VERSIONS),
         )
     })
+}
+
+/// `version.delete`: the version `id` or `index` names (→ `{ok}`), or with `auto: true` every
+/// autosave, only those saved at least `olderThan` days ago when given (→ `{deleted}`).
+pub(super) fn delete_version(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "version.delete";
+    let ds = s.ds_mut()?;
+    if boolean(p, "auto") != Some(true) {
+        let i = version_index(CMD, ds, p)?;
+        let v = ds.versions_mut().remove(i);
+        if ds.preview.as_ref().is_some_and(|pv| pv.id == v.id) {
+            ds.end_preview();
+        }
+        return ok();
+    }
+    if get(p, "id").is_some() || get(p, "index").is_some() {
+        return Err(bad(CMD, "pass the version's `id` or `index`, or `auto: true`, not both"));
+    }
+    let days = match get(p, "olderThan") {
+        None => 0.0,
+        Some(_) => num(p, "olderThan").filter(|d| *d >= 0.0).ok_or_else(|| bad(CMD, "`olderThan` must be a number of days, 0 or more"))?,
+    };
+    let now = crate::cmd::comment::now_secs();
+    let gone = |v: &Version| v.auto && now.saturating_sub(v.time) as f64 >= days * 86_400.0;
+    let deleted = ds.versions.iter().filter(|v| gone(v)).count();
+    if deleted > 0 {
+        if ds.preview.as_ref().is_some_and(|pv| ds.versions.iter().any(|v| v.id == pv.id && gone(v))) {
+            ds.end_preview();
+        }
+        ds.versions_mut().retain(|v| !gone(v));
+    }
+    Ok(json!({"deleted": deleted}))
 }
 
 /// One side of `version.compare`: the version `p[key]` names (an id or an index), or the current

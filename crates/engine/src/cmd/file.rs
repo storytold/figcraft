@@ -54,7 +54,7 @@ pub use save::{FileSnapshot, can_be_cover, file_bytes, file_bytes_at, is_chosen_
 use save::{cancel_saves, color_profile, mark_saved, save, save_as};
 pub use version::MAX_AUTOSAVES;
 pub(crate) use version::{add_version, keep_in_history, read_version, unique_id};
-use version::{autosave, compare_versions, restore_version, save_version, version_index, version_json, version_list};
+use version::{autosave, compare_versions, delete_version, restore_version, save_version, version_index, version_json, version_list};
 
 /// A new file of `kind` in a tab of its own.
 fn new_file(s: &mut Session, p: &Value, kind: FileKind) -> Result<Value> {
@@ -316,15 +316,13 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(version_json(i, v))
         }),
-        spec!("version.delete", "Delete version", "{id | index}", false, |s, p| {
-            let ds = s.ds_mut()?;
-            let i = version_index("version.delete", ds, p)?;
-            let v = ds.versions_mut().remove(i);
-            if ds.preview.as_ref().is_some_and(|pv| pv.id == v.id) {
-                ds.end_preview();
-            }
-            ok()
-        }),
+        spec!(
+            "version.delete",
+            "Delete version",
+            "{id | index} | {auto: true, olderThan? (days)}  delete one version, or every autosave (only those saved at least `olderThan` days ago, when given; named versions stay) → {deleted}",
+            false,
+            delete_version
+        ),
         spec!(
             "version.preview",
             "View version",
