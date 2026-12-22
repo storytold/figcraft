@@ -128,6 +128,47 @@ fn deleting_text_typed_onto_a_path_ends_its_editing_session() {
     assert_eq!(text.as_deref(), Some("Along"), "undoing the delete brings the typed text back");
 }
 
+/// Text put on a path and left empty by going to another page, or by following an agent there,
+/// gives the path back without an undo step, as ending the edit does (#3925).
+#[test]
+fn text_on_a_path_left_empty_by_leaving_its_page_puts_the_path_back() {
+    let mut s = Session::new();
+    let first = s.page().unwrap();
+    let other = id(s.execute("page.add", &json!({"name": "Other"})).unwrap());
+    let far = id(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap());
+    s.execute("page.select", &json!({"id": first})).unwrap();
+    let v = id(s.execute("vector.create", &json!({"path": "M0 0 L200 0", "x": 40, "y": 100})).unwrap());
+    for follow in [false, true] {
+        if follow {
+            // The agent at work on this page, followed.
+            s.execute_as(Some("Claude"), "node.set", &json!({"id": v, "props": {"name": "Line"}})).unwrap();
+            s.execute("agent.follow", &json!({"on": true})).unwrap();
+        }
+        let (before, steps) = (s.doc().unwrap().clone(), s.undo_labels(100).len());
+        s.set_tool(crate::tools::ToolId::TextOnPath);
+        click(&mut s, 90.0, 103.0);
+        assert!(editing(&s).is_some() && s.doc().unwrap().node(v).is_none(), "{follow}: the text took the path's place");
+        if follow {
+            s.execute_as(Some("Claude"), "node.set", &json!({"id": far, "props": {"name": "Agent's"}})).unwrap();
+        } else {
+            s.execute("page.select", &json!({"id": other})).unwrap();
+        }
+        let ds = s.ds().unwrap();
+        assert_eq!(ds.page, other, "{follow}");
+        assert!(ds.text_edit.is_none() && ds.interaction.is_none(), "{follow}: editing ended");
+        let doc = s.doc().unwrap();
+        assert!(doc.node(v).is_some_and(|n| doc.page_of(n.id) == Some(first)), "{follow}: the path is back");
+        assert_eq!(doc.node_count(), before.node_count(), "{follow}: and the empty text gone");
+        // Only the agent's edit is a step.
+        assert_eq!(s.undo_labels(100).len(), steps + usize::from(follow), "{follow}");
+        if follow {
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(*s.doc().unwrap(), before, "undo takes back the agent's edit alone");
+        }
+        s.execute("page.select", &json!({"id": first})).unwrap();
+    }
+}
+
 #[test]
 fn a_shape_in_front_whose_path_is_away_from_the_click_does_not_hide_the_path_behind() {
     let mut s = Session::new();

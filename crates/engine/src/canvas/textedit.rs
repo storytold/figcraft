@@ -114,7 +114,7 @@ fn in_code(s: &Session) -> bool {
 /// Start editing text node `id` with the caret at `caret` (None = select all).
 pub fn begin(s: &mut Session, id: NodeId, caret: Option<usize>, created: bool) -> Result<()> {
     text_of(s, id)?;
-    hold_session(s)?;
+    s.begin_interaction("Edit text")?;
     // A widget's empty field showing its placeholder is edited empty, in the field's own colours.
     {
         let ds = s.ds_mut()?;
@@ -135,6 +135,7 @@ pub fn begin(s: &mut Session, id: NodeId, caret: Option<usize>, created: bool) -
         None => (n, 0),
     };
     ds.text_edit = Some(TextEdit { id, caret, anchor, created, editing_session: next_editing_session(), preedit: None });
+    hold_session(ds);
     ds.selection = vec![id];
     ds.revision += 1;
     s.live_text_notice(id);
@@ -265,18 +266,19 @@ pub fn checkpoint(s: &mut Session) -> Result<bool> {
 /// [`checkpoint`] and an edit of its own; nothing while another edit is open.
 pub fn resume(s: &mut Session) -> Result<()> {
     if s.ds()?.text_edit.is_some() && s.ds()?.interaction.is_none() {
-        hold_session(s)?;
+        s.begin_interaction("Edit text")?;
+        hold_session(s.ds_mut()?);
     }
     Ok(())
 }
 
-/// Begin the gesture of an editing session, or make the one open (a text put on a path) hold it.
-fn hold_session(s: &mut Session) -> Result<()> {
-    s.begin_interaction("Edit text")?;
-    if let Some(it) = &mut s.ds_mut()?.interaction {
-        it.edits_text = true;
+/// The gesture open (an edit's, or one a text put on a path began) holds the editing session of
+/// the text being edited.
+fn hold_session(ds: &mut crate::doc_state::DocState) {
+    let te = ds.text_edit.clone();
+    if let Some(it) = &mut ds.interaction {
+        it.edits_text = te;
     }
-    Ok(())
 }
 
 /// Whether the text being edited is a widget's editable field, whose value its plugin sets when

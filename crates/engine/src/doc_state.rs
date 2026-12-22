@@ -191,9 +191,10 @@ pub struct Interaction {
     /// its own, and the gesture starts again after it: the gesture's edits so far are dropped for
     /// it to make again ([`Session::begin_settling_interaction`](crate::Session::begin_settling_interaction)).
     pub settles: bool,
-    /// The gesture holds a text's editing session, whatever it was begun as (a text put on a
-    /// path): it ends as soon as that text is no longer edited.
-    pub edits_text: bool,
+    /// The text editing session the gesture holds, as it began, whatever the gesture was begun as
+    /// (a text put on a path): it ends, as ending the edit does, as soon as that text is no longer
+    /// edited.
+    pub edits_text: Option<TextEdit>,
     /// The path layer a new text took the place of (Text on a path): left empty, the text gives it
     /// back, and the gesture keeps what other edits made meanwhile.
     pub replaced: Option<NodeId>,

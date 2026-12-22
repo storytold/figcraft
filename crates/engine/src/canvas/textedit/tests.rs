@@ -793,6 +793,27 @@ fn a_batch_that_deletes_the_text_being_edited_and_edits_another_keeps_the_typing
     }
 }
 
+/// An agent's edit made while a text is typed is a step of its own that the typing goes on from:
+/// dropping the typing (entering Dev Mode) keeps the edit, and undo takes it back alone (#3925).
+#[test]
+fn an_agents_edit_while_typing_stays_when_the_typing_is_dropped() {
+    let (mut s, id) = setup("Hello");
+    let other = crate::params::id_of(&s.execute("shape.rectangle", &json!({"x": 100, "y": 0, "width": 10, "height": 10})).unwrap()["id"]).unwrap();
+    let steps = s.ds().unwrap().history.undo.len();
+    begin(&mut s, id, Some(5), false).unwrap();
+    insert(&mut s, "!").unwrap();
+    s.execute_as(Some("Claude"), "command.batch", &json!({"commands": [{"command": "edit.delete", "params": {"ids": [other]}}]})).unwrap();
+    assert_eq!(data(&s, id).characters, "Hello!", "typing goes on");
+    s.drop_gesture().unwrap();
+    end(&mut s).unwrap();
+    assert!(s.doc().unwrap().node(other).is_none(), "the deletion stays");
+    assert_eq!(data(&s, id).characters, "Hello", "the typing is dropped");
+    assert_eq!(s.ds().unwrap().history.undo.len(), steps + 1, "the deletion is a step");
+    s.undo().unwrap();
+    assert!(s.doc().unwrap().node(other).is_some(), "undo takes the deletion back");
+    assert_eq!(data(&s, id).characters, "Hello");
+}
+
 /// A batch that deletes the text being edited and then fails leaves editing as it was.
 #[test]
 fn a_failed_batch_leaves_the_text_being_edited_as_it_was() {

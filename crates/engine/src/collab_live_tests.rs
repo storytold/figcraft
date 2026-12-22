@@ -319,6 +319,37 @@ fn typing_ended_by_deleting_its_text_is_a_step_of_its_own() {
     assert_eq!(text.as_deref(), Some("Hello!"), "the delete alone is taken back");
 }
 
+/// Typing, then a batch that deletes its text and goes on editing another: the typing and the batch
+/// reach collaborators at once, each a step of its own, before any typing in the other (#3925).
+#[test]
+fn a_batch_that_deletes_the_text_being_edited_and_edits_another_syncs_both_steps() {
+    let mut room = Room::new(base(), 2, 7);
+    let a = crate::params::id_of(&room.s(0).execute("text.create", &json!({"text": "Hello", "x": 0, "y": 0})).unwrap()["id"]).unwrap();
+    let b = crate::params::id_of(&room.s(0).execute("text.create", &json!({"text": "Other", "x": 0, "y": 100})).unwrap()["id"]).unwrap();
+    room.settle();
+    let steps = room.s(0).status()["undo"].as_u64().unwrap();
+    let s = room.s(0);
+    crate::textedit::begin(s, a, Some(5), false).unwrap();
+    crate::textedit::insert(s, "!").unwrap();
+    let batch =
+        json!({"commands": [{"command": "edit.delete", "params": {"ids": [a]}}, {"command": "text.edit.begin", "params": {"id": b, "caret": 5}}]});
+    s.execute("command.batch", &batch).unwrap();
+    assert_eq!(s.ds().unwrap().text_edit.as_ref().map(|te| te.id), Some(b), "editing goes on in the other text");
+    room.settle();
+    // What comes back waits for the editing in the other text; the server has both already.
+    assert!(room.server.document().node(a).is_none(), "the batch went out");
+    assert_eq!(room.s(0).status()["undo"].as_u64(), Some(steps + 2), "the typing and the batch");
+    let text = |room: &Room| room.server.document().node(a).and_then(|n| n.kind.text().map(|d| d.characters.clone()));
+    room.s(0).execute("edit.undo", &json!({})).unwrap();
+    room.settle();
+    room.check();
+    assert_eq!(text(&room).as_deref(), Some("Hello!"), "the batch alone is taken back");
+    room.s(0).execute("edit.undo", &json!({})).unwrap();
+    room.settle();
+    room.check();
+    assert_eq!(text(&room).as_deref(), Some("Hello"), "then the typing");
+}
+
 #[test]
 fn an_undo_waits_for_its_edit_and_shows_at_once() {
     let mut room = Room::new(base(), 2, 6);

@@ -100,7 +100,7 @@ impl Session {
                 selection: ds.selection.clone(),
                 moved_by: None,
                 settles: false,
-                edits_text: false,
+                edits_text: None,
                 replaced: None,
                 control_click: None,
             });
@@ -112,27 +112,69 @@ impl Session {
     /// another page or tool) as one undo step on `page`, from where the typing began to `at`, the
     /// file as it was left. Left open, it would hold every later edit: none a step of its own,
     /// auto-save waiting for it, and the next gesture or a cancel going back to that start (#3925).
-    /// True when it ended one.
-    pub(crate) fn end_left_text_session(&mut self, uid: u64, at: &Arc<Document>, page: NodeId) -> bool {
-        let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid).filter(|d| left_text_session(d)) else { return false };
-        let Some(it) = ds.interaction.take() else { return false };
+    /// The file as ending the typing left it, when it ended one (see [`Session::record_typing`]).
+    pub(crate) fn end_left_text_session(&mut self, uid: u64, at: &Arc<Document>, page: NodeId) -> Option<Arc<Document>> {
+        let ds = self.docs.iter_mut().find(|d| d.uid == uid).filter(|d| left_text_session(d))?;
+        let it = ds.interaction.take()?;
         ds.revision += 1;
-        self.record_typing(uid, it, at, page);
-        true
+        Some(self.record_typing(uid, it, at, page))
     }
 
-    /// Record the typing of editing session `it` of document `uid`, up to `at` on `page`, as one undo
-    /// step, recorded (and in a live session synced) with the file shown as the typing left it: what
-    /// came after is recorded after, as a step of its own.
-    fn record_typing(&mut self, uid: u64, it: Interaction, at: &Arc<Document>, page: NodeId) {
+    /// End editing session `it` of document `uid` as ending the edit does ([`crate::textedit::end`]: one
+    /// undo step, and a new text left empty goes, giving back a path it took the place of) on `at`,
+    /// the file as the typing left it, with `page` shown; it is recorded (and in a live session
+    /// synced) so, and what came after is recorded after, as a step of its own. The file shown gets
+    /// what ending changed too. Returns the file as ending left `at`.
+    fn record_typing(&mut self, uid: u64, mut it: Interaction, at: &Arc<Document>, page: NodeId) -> Arc<Document> {
+        let Some(i) = self.docs.iter().position(|d| d.uid == uid) else { return at.clone() };
+        let te = it.edits_text.take();
+        let ds = &mut self.docs[i];
+        let shown = (
+            std::mem::replace(&mut ds.doc, at.clone()),
+            std::mem::replace(&mut ds.page, page),
+            ds.selection.clone(),
+            std::mem::replace(&mut ds.text_edit, te),
+            ds.interaction.replace(it),
+        );
+        let active = std::mem::replace(&mut self.active, i);
+        if let Err(e) = crate::textedit::end(self) {
+            log::warn!("ending a text edit left behind failed: {e}");
+        }
+        self.active = active;
+        let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return at.clone() };
+        let ended = ds.doc.clone();
+        let (doc, page, selection, text_edit, interaction) = shown;
+        ds.doc = if Arc::ptr_eq(&doc, at) {
+            ended.clone()
+        } else if Arc::ptr_eq(&ended, at) {
+            doc
+        } else {
+            carried(at, &ended, &doc, page)
+        };
+        (ds.page, ds.selection, ds.text_edit, ds.interaction) = (page, selection, text_edit, interaction);
+        ds.clean_selection();
+        ended
+    }
+
+    /// An edit of an agent's (one undo step called `label`; `None`: not undoable) made while a
+    /// text is typed in document `uid`, which was `before` on `page`: a step of its own, as made on
+    /// where the typing began, and the typing goes on from there. So cancelling the typing (Escape,
+    /// Dev Mode, an emptied new text) keeps the edit, and the typing is a step after it (#3925).
+    pub(crate) fn record_beside_typing(&mut self, uid: u64, label: Option<&str>, before: &Arc<Document>, page: NodeId) {
         let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
-        if Arc::ptr_eq(&it.doc, at) || *it.doc == **at {
+        if ds.text_edit.is_none() || Arc::ptr_eq(before, &ds.doc) {
             return;
         }
-        let shown = (std::mem::replace(&mut ds.doc, at.clone()), std::mem::replace(&mut ds.page, page));
-        self.record(uid, Some(&it.label), it.doc, it.selection, page);
+        let Some(mut it) = ds.interaction.take_if(|it| it.edits_text.is_some()) else { return };
+        let start = carried(before, &ds.doc, &it.doc, page);
+        let shown = std::mem::replace(&mut ds.doc, start.clone());
+        let from = std::mem::replace(&mut it.doc, start);
+        if *from != *it.doc {
+            self.record(uid, label, from, it.selection.clone(), page);
+        }
         if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) {
-            (ds.doc, ds.page) = shown;
+            ds.doc = shown;
+            ds.interaction = Some(it);
         }
     }
 
@@ -557,6 +599,9 @@ impl Session {
         } else {
             let mut changed = Vec::new();
             let mut typed = Vec::new();
+            let mut beside = Vec::new();
+            let mut begun_sessions = Vec::new();
+            let agent = self.agent.is_some();
             let stand_ins = crate::fonts::changed_stand_ins(self);
             for saved in &before.docs {
                 let Some(ds) = self.docs.iter_mut().find(|ds| ds.uid == saved.uid) else { continue };
@@ -566,14 +611,15 @@ impl Session {
                     // Typing from before the group is a step of its own once the group left that
                     // session (deleted its text, began another), and the group's follows. A session
                     // the group began is in its step: left, it ends there; still open, it goes on
-                    // from where the group left the file.
-                    let typing = saved.interaction.as_ref().filter(|b| at_root && b.edits_text);
+                    // from where the group left the file. An agent's group while the typing goes
+                    // on is a step of its own beside it ([`Session::record_beside_typing`]).
+                    let typing = saved.interaction.as_ref().filter(|b| at_root && b.edits_text.is_some());
                     let goes_on = ds.interaction.as_ref().is_some_and(|it| typing.is_some_and(|b| Arc::ptr_eq(&b.doc, &it.doc)));
                     let left = at_root && left_text_session(ds);
                     if left {
                         ds.interaction = None;
                     }
-                    let begun = at_root && !goes_on && ds.interaction.as_ref().is_some_and(|it| it.edits_text);
+                    let begun = at_root && !goes_on && ds.interaction.as_ref().is_some_and(|it| it.edits_text.is_some());
                     if let Some(b) = typing.filter(|_| left || !goes_on) {
                         typed.push((saved.uid, b.clone(), saved.doc.clone(), saved.page));
                     }
@@ -583,19 +629,37 @@ impl Session {
                         if stand_ins.is_empty() || *doc != *ds.doc {
                             changed.push((saved.uid, doc, saved.selection.clone(), saved.page));
                         }
+                    } else if goes_on && agent {
+                        beside.push((saved.uid, saved.doc.clone(), saved.page));
                     }
-                    if begun && let Some(it) = &mut ds.interaction {
-                        (it.doc, it.selection) = (ds.doc.clone(), ds.selection.clone());
+                    // A session the group began waits while the steps before it are recorded (and
+                    // synced): a gesture open holds every sync.
+                    if begun {
+                        begun_sessions.push((saved.uid, ds.interaction.take()));
                     }
                     ds.history.undo.truncate(saved.undo_len);
                 }
             }
             for (uid, it, at, page) in typed {
-                self.record_typing(uid, it, &at, page);
+                let ended = self.record_typing(uid, it, &at, page);
+                // What the group did is recorded from where ending the typing left the file.
+                if !Arc::ptr_eq(&ended, &at)
+                    && let Some(c) = changed.iter_mut().find(|c| c.0 == uid)
+                {
+                    c.1 = crate::fonts::fitted(&ended, &stand_ins);
+                }
             }
             if let Some(label) = label {
                 for (uid, doc, selection, page) in changed {
                     self.record(uid, Some(label), doc, selection, page);
+                }
+                for (uid, doc, page) in beside {
+                    self.record_beside_typing(uid, Some(label), &doc, page);
+                }
+            }
+            for (uid, it) in begun_sessions {
+                if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) {
+                    ds.interaction = it.map(|it| Interaction { doc: ds.doc.clone(), selection: ds.selection.clone(), ..it });
                 }
             }
         }
@@ -721,9 +785,33 @@ impl Session {
     }
 }
 
+/// `onto` (`base` with other edits) with what turned `base` into `changed`, made on `page`: the
+/// layers that changed as `changed` has them, but a layer `onto` let go of stays gone, and a
+/// parent's list of layers keeps what `onto` took in or let go of beside what `changed` did.
+fn carried(base: &Document, changed: &Document, onto: &Document, page: NodeId) -> Arc<Document> {
+    let mut step = crate::doc_state::Footprint::of(base, changed, page, page);
+    step.nodes.retain(|n| onto.contains(*n) || !base.contains(*n));
+    let mut doc = onto.clone();
+    step.take_from(&mut doc, changed);
+    for n in &step.nodes {
+        let (Some(b), Some(o)) = (base.node(*n), onto.node(*n)) else { continue };
+        if b.children == o.children {
+            continue;
+        }
+        let Some(node) = doc.node_mut(*n) else { continue };
+        node.children.retain(|k| o.children.contains(k) || !b.children.contains(k));
+        for (i, k) in o.children.iter().enumerate() {
+            if !b.children.contains(k) && !node.children.contains(k) {
+                node.children.insert(i.min(node.children.len()), *k);
+            }
+        }
+    }
+    Arc::new(doc)
+}
+
 /// The editing session of a text is still open while that text is no longer edited.
 fn left_text_session(ds: &DocState) -> bool {
-    ds.text_edit.is_none() && ds.interaction.as_ref().is_some_and(|it| it.edits_text)
+    ds.text_edit.is_none() && ds.interaction.as_ref().is_some_and(|it| it.edits_text.is_some())
 }
 
 /// The step undo or redo of one page takes (see [`pick_for_page`]).
