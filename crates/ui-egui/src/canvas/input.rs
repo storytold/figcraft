@@ -66,6 +66,11 @@ fn zoom_tool(app: &mut FigApp, ui: &Ui, resp: &egui::Response, pos: Pos2, mods: 
     true
 }
 
+/// What touchpad motion reported in points is multiplied by on Linux (#3218): winit passes the
+/// raw finger distance through 1:1, where a mouse wheel's lines already scroll about a notch.
+/// The canvas alone scales it, so panels and number fields keep the device's own deltas.
+const LINUX_TOUCHPAD_GAIN: f32 = 4.0;
+
 /// The wheel's scroll and the zoom for this frame. With Preferences ▸ Scroll wheel zoom on, a
 /// mouse wheel zooms and Cmd/Ctrl+wheel scrolls ([`swap_wheel`]); Shift+wheel still scrolls
 /// sideways, and trackpads, pinches and touch screens are left as they are.
@@ -83,6 +88,9 @@ fn wheel_zoom(app: &mut FigApp, ctx: &egui::Context, zoom: f32, shift: bool) -> 
     if let Some(mouse) = latest {
         app.canvas.wheel_is_mouse = mouse;
     }
+    // Only the canvas scales point deltas, and only where it consumes them: a pointer crossing
+    // onto or off the canvas within a frame cannot accelerate a panel's or a field's scroll.
+    let wheel = if cfg!(target_os = "linux") && !app.canvas.wheel_is_mouse { wheel * LINUX_TOUCHPAD_GAIN } else { wheel };
     let invert = app.session.prefs.invert_zoom && !pinch;
     if !app.session.prefs.scroll_wheel_zoom || !app.canvas.wheel_is_mouse || pinch {
         return (wheel, if invert { invert_zoom_factor(zoom) } else { zoom });
