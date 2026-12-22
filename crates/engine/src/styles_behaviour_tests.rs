@@ -425,6 +425,36 @@ fn deleting_an_inherited_text_style_keeps_future_font_edits_inherited() {
 }
 
 #[test]
+fn deleting_a_static_range_keeps_it_inherited_beside_a_mode_bound_range() {
+    let mut s = Session::new();
+    run(&mut s, "variable.createCollection", json!({"name": "Tokens", "modes": ["Light", "Dark"]}));
+    run(&mut s, "variable.create", json!({"collection": "Tokens", "name": "size", "type": "number", "values": {"Light": 12, "Dark": 32}}));
+    let label = text(&mut s, 0.0);
+    let body = sid(run(&mut s, "style.create", json!({"type": "text", "name": "Body", "value": {"fontSize": 20}})));
+    let accent = sid(run(&mut s, "style.create", json!({"type": "text", "name": "Accent", "value": {"fontSize": 12}})));
+    let paint = sid(run(&mut s, "style.create", json!({"type": "paint", "name": "Ink", "value": ["#FFFFFF"]})));
+    run(&mut s, "style.bind", json!({"style": accent, "field": "fontSize", "variable": "size"}));
+    run(&mut s, "style.apply", json!({"ids": [label], "style": body, "start": 0, "end": 2}));
+    run(&mut s, "style.apply", json!({"ids": [label], "style": accent, "start": 2, "end": 5}));
+    let main = id(run(&mut s, "component.create", json!({"ids": [label]})));
+    let inst = id(run(&mut s, "instance.create", json!({"component": main})));
+    run(&mut s, "variable.setMode", json!({"ids": [inst], "collection": "Tokens", "mode": "Dark"}));
+    let copy = node(&s, inst).children[0];
+    let style = |s: &Session, layer, pos| node(s, layer).kind.text().unwrap().style_at(pos).clone();
+    assert_eq!(style(&s, copy, 0), style(&s, label, 0));
+    assert_eq!(style(&s, label, 2).font_size, 12.0);
+    assert_eq!(style(&s, copy, 2).font_size, 32.0);
+    run(&mut s, "style.delete", json!({"styles": [body, paint]}));
+    let surviving = style(&s, copy, 2);
+    assert_eq!(surviving.style_id, Some(accent));
+    assert_eq!(surviving.font_size, 32.0);
+    run(&mut s, "text.style", json!({"id": label, "start": 0, "end": 2, "fontSize": 37}));
+    assert_eq!(style(&s, copy, 0).style_id, None);
+    assert_eq!(style(&s, copy, 0).font_size, 37.0);
+    assert_eq!(style(&s, copy, 2), surviving);
+}
+
+#[test]
 fn deleting_paints_keeps_default_mode_text_in_a_copy_of_a_dark_main() {
     let mut s = Session::new();
     run(&mut s, "variable.createCollection", json!({"name": "Tokens", "modes": ["Light", "Dark"]}));

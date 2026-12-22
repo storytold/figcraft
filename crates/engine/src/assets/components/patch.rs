@@ -537,9 +537,11 @@ fn patch_copies(doc: &mut Document, before: &Document, seeds: &[(NodeId, Vec<&'s
             };
             // So does a copy keeping its own font values, under the main's other text changes.
             let own_values = (gs.iter().any(|g| text(g)) && cn.overrides.contains(TEXT_VALUES)).then(|| cn.clone());
+            // Resolve inherited text runs in the copy's modes, just as a full rebuild does.
+            let source = if gs.iter().any(|g| text(g)) { shown_in(doc, &pn, p, c) } else { std::borrow::Cow::Borrowed(&pn) };
             if let Some(m) = doc.node_mut(c) {
                 for g in &gs {
-                    copy_group(&pn, m, g);
+                    copy_group(&source, m, g);
                 }
                 if let (Some(r), NodeKind::Text(t)) = (runs, &mut m.kind) {
                     t.runs = r;

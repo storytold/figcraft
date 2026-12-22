@@ -782,6 +782,21 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"id": id}))
 }
 
+/// Whether any span losing its style shows different font values from the same chars on the main.
+fn detached_text_differs(main: &TextData, copy: &TextData, layer_link: Option<&str>, deleted: impl Fn(&str) -> bool) -> bool {
+    let source = main.spans();
+    copy.spans().into_iter().any(|(start, end, style)| {
+        if !style.style_id.as_deref().or(layer_link).is_some_and(&deleted) {
+            return false;
+        }
+        if start == end {
+            return !style.shows_text_style(&main.style);
+        }
+        let first = source.partition_point(|(_, stop, _)| *stop <= start);
+        source[first..].iter().take_while(|(at, _, _)| *at < end).any(|(_, _, src)| !style.shows_text_style(src))
+    })
+}
+
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "style.delete";
     let not_list = || bad(cmd, "`styles` must be a list of style ids");
@@ -841,7 +856,12 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
                     .filter(|(link, g)| link.as_deref().is_some_and(links) && differs.contains(g))
                     .map(|(_, group)| group)
                     .collect();
-            if text_linked && src.and_then(|s| s.kind.text()).zip(n.kind.text()).is_some_and(|(a, b)| a.style != b.style || a.runs != b.runs) {
+            if text_linked
+                && src
+                    .and_then(|s| s.kind.text())
+                    .zip(n.kind.text())
+                    .is_some_and(|(main, copy)| detached_text_differs(main, copy, n.styles.text.as_deref(), links))
+            {
                 kept.push(crate::components::TEXT_VALUES);
             }
             detach.push((nid, kept, kept_regions));
