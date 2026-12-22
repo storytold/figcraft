@@ -82,7 +82,8 @@ pub fn headless_context() -> egui::Context {
 pub(crate) fn host() -> Arc<Host> {
     let builder = Host::builder(AppInfo { id: "figcraft", name: "FigCraft", version: env!("CARGO_PKG_VERSION") });
     #[cfg(not(target_arch = "wasm32"))]
-    let builder = builder.icon_png(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.figcraft.png"));
+    let builder =
+        builder.app_icon(craft_host::AppIconSource::new(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.figcraft.png")));
     Arc::new(builder.build())
 }
 
@@ -187,11 +188,12 @@ pub(crate) fn host_canvas(ctx: &egui::Context, id: egui::Id, keeps_tab: bool) {
 }
 
 /// Declares the Keyboard shortcuts panel's row `id`, recording in this pass, as a shortcut recorder: every Alt+digit is
-/// a key to record, not the start of an Alt+numpad code.
+/// a key to record, not the start of an Alt+numpad code, and the clipboard events the desktop shell sends for some
+/// chords (Cmd/Ctrl+X) reach it.
 pub(crate) fn host_recorder(ctx: &egui::Context, id: egui::Id) {
     static ALT_DIGITS: OnceLock<Vec<Chord>> = OnceLock::new();
     let claims = ALT_DIGITS.get_or_init(|| (0..10).filter_map(|digit| Chord::parse(&format!("Alt+{digit}")).ok()).collect());
-    craft_ui::runtime::focus::host_canvas(ctx, id, KeyUse::RECORDER.with_claims(claims));
+    craft_ui::runtime::focus::host_canvas(ctx, id, KeyUse::RECORDER.with_edits(EditSet::ALL).with_claims(claims));
 }
 
 /// Puts the window's Escape (an Escape while none of FigCraft's widgets and no framework component has the keyboard,

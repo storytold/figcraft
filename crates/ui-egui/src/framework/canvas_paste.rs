@@ -1,6 +1,7 @@
 //! The text-input limit in craft-ui protects editors. The canvas imports SVG and CSS documents as layers
 //! and needs their complete source. Keep it only for the viewport and pass of its event.
 
+use crate::widgets::style_picker::STYLE_CLIP;
 use craft_ui::runtime::egui::input::INPUT_TEXT_LIMIT;
 use egui::{Context, Event, RawInput, Ui, ViewportIdMap};
 
@@ -26,7 +27,8 @@ impl egui::Plugin for CanvasPaste {
                 self.documents.entry(input.viewport_id).or_default().push((text.clone(), None));
                 continue;
             };
-            let capture = figcraft_engine::looks_like_svg(text) || figcraft_engine::cmd::edit::has_design_css_prefix(text);
+            let capture =
+                text.starts_with(STYLE_CLIP) || figcraft_engine::looks_like_svg(text) || figcraft_engine::cmd::edit::has_design_css_prefix(text);
             let prefix = text[..end].to_owned();
             let original = capture.then(|| std::mem::replace(text, prefix.clone()));
             self.documents.entry(input.viewport_id).or_default().push((prefix, original));
@@ -51,7 +53,8 @@ pub(crate) fn full_canvas_event(app: &crate::FigApp, ctx: &Context, text: &str) 
         documents.remove(at).1
     };
     let Some(original) = recover() else { return (None, true) };
-    if figcraft_engine::looks_like_svg(&original)
+    if original.starts_with(STYLE_CLIP)
+        || figcraft_engine::looks_like_svg(&original)
         || (!app.session.doc().is_ok_and(figcraft_engine::board::is_board) && figcraft_engine::cmd::edit::looks_like_design_css(&original))
     {
         (Some(original), true)

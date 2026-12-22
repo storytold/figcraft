@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use figcraft_doc::{
-    BOARD_PAGE, Document, ExportColorProfile, ExportFormat, ExportSetting, ExportSize, FileKind, LineHeight, Node, NodeId, NodeKind, PrintSettings,
-    StyleKind, TextStyle, VdCompat,
+    BOARD_PAGE, Document, ExportColorProfile, ExportFormat, ExportSetting, ExportSize, FileKind, LineHeight, Node, NodeId, NodeKind, PdfImageQuality,
+    PrintSettings, StyleKind, TextStyle, VdCompat,
 };
 use figcraft_format::Version;
 use serde_json::{Value, json};
@@ -27,6 +27,8 @@ pub(crate) use export::FORBIDDEN_FILE_NAME_CHARS;
 #[cfg(test)]
 use export::add_member;
 pub(super) use export::export_setting;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) use export::quality_param;
 pub use export::{
     ExportJob, backdrop_layers, clipboard_selection_name, copy_png, copy_svg, design_bytes, drawn_layers, export_area, export_bytes,
     export_bytes_with, export_ids, export_jobs, export_scale, exportable_layers, fig_bytes, frames_pdf, jam_bytes, jobs_for, penpot_bytes,
@@ -48,7 +50,7 @@ use open::{import, open_recent, refresh, remember_closed, reopen_closed, revert}
 pub(crate) use save::save_ends_preview;
 #[cfg(not(target_arch = "wasm32"))]
 pub use save::{CompletedNativeSave, PreparedNativeSave};
-pub use save::{FileSnapshot, file_bytes, file_bytes_at, thumbnail};
+pub use save::{FileSnapshot, can_be_cover, file_bytes, file_bytes_at, is_chosen_cover, thumbnail};
 use save::{cancel_saves, color_profile, mark_saved, save, save_as};
 pub use version::MAX_AUTOSAVES;
 pub(crate) use version::{add_version, keep_in_history, read_version, unique_id};
@@ -128,7 +130,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "file.export",
             "Export",
-            "{ids? (default selection, else the page), format? (png|jpg|svg|pdf|webp|xml (an Android Vector Drawable, with `warnings` for what it changed or left out), or fig: the whole file as .fig, experimental, with `warnings` for what was left out; other apps may not open every file; or jam: a board as a FigJam .jam, experimental, its stickies and shapes with text as FigJam's own, other board objects as plain layers, with `warnings` for what was left out or written plainly (a design file is refused); or penpot: the whole file as a Penpot 2.x archive, with warnings for unsupported content; or csv: on a board, the selected table's cells, or a row per selected sticky (Text, Color, Author, Stamps under a header row), quoted per RFC 4180, with `rows`), scale? (default 1) | size? (2x|512w|512h or {by: scale|width|height, value}: a scale, or a width or height in pixels), path? (else returns base64 `data`), bleed? (PDF: points, or with a unit: \"3mm\", \"0.125in\", \"9pt\"), cropMarks?, bleedMarks?, cmyk?, outputIntent? (PDF print options; outputIntent: CMYK colour with the profile of its conversion as the output intent), contentsOnly? (default true; false also draws the layers that show in their area), includeBoundingBox? (true: only the layers' own boxes, cutting off shadows and outside strokes), svgOutlineText? (default true), svgSimplifyStroke? (default true), svgIdAttribute? (SVG ids, XML android:name), vdCompat? (XML: bestEffort (default: approximate with a warning)|exact (leave out what can't be exact, with a warning)|ignore (no warnings)), colorProfile? (PNG, JPG and WebP: sameAsFile (default: the document's profile)|srgb|displayP3; colors convert, out-of-gamut ones clip; SVG, XML and RGB PDF output are always sRGB; PDF with cmyk is DeviceCMYK, with outputIntent tagged by its CMYK profile), quality? (JPG: 1-100, default 90)}",
+            "{ids? (default selection, else the page), format? (png|jpg|svg|pdf|webp|xml (an Android Vector Drawable, with `warnings` for what it changed or left out), or fig: the whole file as .fig, experimental, with `warnings` for what was left out; other apps may not open every file; or jam: a board as a FigJam .jam, experimental, its stickies and shapes with text as FigJam's own, other board objects as plain layers, with `warnings` for what was left out or written plainly (a design file is refused); or penpot: the whole file as a Penpot 2.x archive, with warnings for unsupported content; or csv: on a board, the selected table's cells, or a row per selected sticky (Text, Color, Author, Stamps under a header row), quoted per RFC 4180, with `rows`), scale? (default 1) | size? (2x|512w|512h or {by: scale|width|height, value}: a scale, or a width or height in pixels), path? (else returns base64 `data`), bleed? (PDF: points, or with a unit: \"3mm\", \"0.125in\", \"9pt\"), cropMarks?, bleedMarks?, cmyk?, outputIntent? (PDF print options; outputIntent: CMYK colour with the profile of its conversion as the output intent), contentsOnly? (default true; false also draws the layers that show in their area), includeBoundingBox? (true: only the layers' own boxes, cutting off shadows and outside strokes), svgOutlineText? (default true), svgSimplifyStroke? (default true), svgIdAttribute? (SVG ids, XML android:name), pdfQuality? (PDF: low|medium (default)|high: how much images are compressed; page size stays the same, and text and vectors too, except those a layer effect draws into one image with a picture, compressed with it), vdCompat? (XML: bestEffort (default: approximate with a warning)|exact (leave out what can't be exact, with a warning)|ignore (no warnings)), colorProfile? (PNG, JPG and WebP: sameAsFile (default: the document's profile)|srgb|displayP3; colors convert, out-of-gamut ones clip; SVG, XML and RGB PDF output are always sRGB; PDF with cmyk is DeviceCMYK, with outputIntent tagged by its CMYK profile), quality? (JPG: 1-100, default 90)}",
             false,
             export
         ),
@@ -268,16 +270,26 @@ pub fn specs() -> Vec<CommandSpec> {
             save_version
         ),
         spec!("file.versionHistory", "Show version history", "{}  opens the panel; returns the versions like `version.list`", false, |s, _| {
-            let list = version_list(s.ds()?);
+            let ds = s.ds()?;
+            let list = version_list(ds, 0..ds.versions.len());
             s.request_ui("panel.versionHistory", json!({}));
             Ok(list)
         }),
         spec!(
             "version.list",
             "List versions",
-            "{}  the version history, oldest first: [{id, index, name, description, time (Unix seconds), auto?, previewing?}]",
+            "{layer?}  the version history, optionally filtered to a layer, oldest first: [{id, index, name, description, time (Unix seconds), auto?, previewing?}]",
             false,
-            |s, _| Ok(version_list(s.ds()?))
+            |s, p| {
+                let ds = s.ds()?;
+                if get(p, "layer").is_some() {
+                    let layer = crate::params::req_id("version.list", p, "layer")?;
+                    ds.doc.get(layer)?;
+                    Ok(version_list(ds, crate::devcompare::focused_versions(&ds.versions, layer)))
+                } else {
+                    Ok(version_list(ds, 0..ds.versions.len()))
+                }
+            }
         ),
         spec!(
             "version.restore",
@@ -461,7 +473,7 @@ fn encode_file(doc: &Document, ids: &[NodeId], setting: &ExportSetting, scale: f
             // Frames export one page each; anything else shares one page.
             let all_frames = own_area && ids.iter().all(|i| doc.node(*i).is_some_and(|n| n.kind.is_frame_like()));
             let groups: Vec<Vec<NodeId>> = if all_frames { ids.iter().map(|i| vec![*i]).collect() } else { vec![drawn] };
-            Ok((pdf_bytes(doc, &groups, &setting.print, (!own_area).then_some(area))?, Vec::new()))
+            Ok((pdf_bytes(doc, &groups, &setting.print, setting.pdf_quality, (!own_area).then_some(area))?, Vec::new()))
         }
         _ => {
             // Layers exported on their own still read the page beneath them for a background blur
@@ -508,6 +520,14 @@ fn vd_compat_param(cmd: &str, p: &Value) -> Result<Option<VdCompat>> {
     match get(p, "vdCompat") {
         None | Some(Value::Null) => Ok(None),
         Some(v) => v.as_str().and_then(VdCompat::from_key).map(Some).ok_or_else(|| bad(cmd, "vdCompat: bestEffort|exact|ignore")),
+    }
+}
+
+/// The `pdfQuality` `p` passes: low, medium or high (anything else is an error).
+fn pdf_quality_param(cmd: &str, p: &Value) -> Result<Option<PdfImageQuality>> {
+    match get(p, "pdfQuality") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_str().and_then(PdfImageQuality::from_key).map(Some).ok_or_else(|| bad(cmd, "pdfQuality: low|medium|high")),
     }
 }
 

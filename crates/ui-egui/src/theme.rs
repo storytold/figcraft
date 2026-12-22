@@ -619,7 +619,7 @@ pub fn on_dark<R>(ui: &mut egui::Ui, f: impl FnOnce(&mut egui::Ui) -> R) -> R {
     r
 }
 
-/// The weight of the semibold family (headings, titles, layer names) on a variable face: Figtree's
+/// The weight of the semibold family (headings, titles) on a variable face: Figtree's
 /// SemiBold (600) reads heavy at the panels' 11–13 px.
 const HEADING_WEIGHT: f32 = 550.0;
 
@@ -836,6 +836,11 @@ pub fn paint_app_icon(ui: &egui::Ui, rect: egui::Rect) {
         texture
     });
     ui.painter().image(texture.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+}
+
+/// Regular text for compact layer, action and tab labels.
+pub(crate) fn compact_label_font() -> FontId {
+    regular(11.0)
 }
 
 pub fn regular(size: f32) -> FontId {

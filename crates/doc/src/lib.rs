@@ -1315,8 +1315,13 @@ impl Document {
         format!("{base} {next}")
     }
 
+    /// Resolve a style reference, preferring the stable ID over a matching display name.
+    pub fn style_index(&self, key: &str) -> Option<usize> {
+        self.styles.iter().position(|s| s.id == key).or_else(|| self.styles.iter().position(|s| s.name == key))
+    }
+
     pub fn style(&self, id: &str) -> Option<&Style> {
-        self.styles.iter().find(|s| s.id == id || s.name == id)
+        self.styles.get(self.style_index(id)?)
     }
 
     /// The effective variable modes for a node: the ones it sets over [`Self::inherited_modes`].
