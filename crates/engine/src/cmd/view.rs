@@ -600,6 +600,24 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(json!({"color": color, "preset": preset}))
             }
         ),
+        spec!(
+            "pref.toolForeground",
+            "Share and tool color",
+            "{color? (auto or hex #RRGGBB or #RGB)} → {color}: foreground for Share and active tools; omit to read",
+            false,
+            |s, p| {
+                const CMD: &str = "pref.toolForeground";
+                if get(p, "color").is_some() {
+                    let color = req_string(CMD, p, "color")?;
+                    let ink = crate::prefs::parse_tool_foreground(&color).ok_or_else(|| bad(CMD, "give auto or a hex colour such as #123456"))?;
+                    if ink != s.prefs.tool_foreground {
+                        s.prefs.tool_foreground = ink;
+                        s.prefs_unsaved = true;
+                    }
+                }
+                Ok(json!({"color": if s.prefs.tool_foreground.is_empty() { "auto" } else { &s.prefs.tool_foreground }}))
+            }
+        ),
         spec!("pref.keepTool", "Keep tool selected after use", "{on?}", false, |s, p| pref(s, p, |x| &mut x.keep_tool)),
         spec!(
             "pref.shapeColorFromSelection",
@@ -1052,6 +1070,26 @@ mod start_on_home_tests {
         assert_eq!(s.execute("pref.startOnHome", &json!({"on": false})).unwrap()["on"], false);
         let old: crate::Prefs = serde_json::from_value(json!({"theme": "dark"})).unwrap();
         assert!(!old.start_on_home);
+    }
+
+    #[test]
+    fn tool_foreground_defaults_to_automatic_and_persists_valid_hex() {
+        let mut s = Session::new();
+        let cmd = "pref.toolForeground";
+        assert_eq!(s.execute(cmd, &json!({})).unwrap()["color"], "auto");
+        assert_eq!(s.execute(cmd, &json!({"color": "abc"})).unwrap()["color"], "#AABBCC");
+        assert!(s.prefs_unsaved);
+        s.prefs_unsaved = false;
+        for invalid in [json!("invalid"), json!("#12345678"), json!(false)] {
+            assert!(s.execute(cmd, &json!({"color": invalid})).is_err());
+        }
+        assert!(!s.prefs_unsaved);
+        let saved = serde_json::to_value(&s.prefs).unwrap();
+        assert_eq!(serde_json::from_value::<crate::Prefs>(saved).unwrap().tool_foreground, "#AABBCC");
+        assert_eq!(s.execute(cmd, &json!({"color": "auto"})).unwrap()["color"], "auto");
+        let old: crate::Prefs = serde_json::from_value(json!({"theme": "dark", "tool_foreground": 42})).unwrap();
+        assert!(old.tool_foreground.is_empty());
+        assert_eq!(old.theme, "dark");
     }
 
     #[test]
