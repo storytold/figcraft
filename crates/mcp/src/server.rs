@@ -7,7 +7,7 @@ use figcraft_engine::file_access::{Roots, confined};
 
 use serde_json::{Value, json};
 
-use crate::backend::Backend;
+use crate::backend::{Backend, CallFailure};
 use crate::prompts;
 use crate::resources;
 use crate::tools::{call_tool, tool_definitions};
@@ -93,6 +93,11 @@ impl Backend for AsAgent<'_> {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         let params = self.signed(method, params);
         self.inner.call(method, params)
+    }
+
+    fn call_with_outcome(&mut self, method: &str, params: Value) -> Result<Value, CallFailure> {
+        let params = self.signed(method, params);
+        self.inner.call_with_outcome(method, params)
     }
 
     fn call_within(&mut self, method: &str, params: Value, wait: std::time::Duration) -> Result<Value, String> {

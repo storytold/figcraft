@@ -6,7 +6,7 @@ use base64::Engine as _;
 use figcraft_engine::params::normalize_paint;
 use serde_json::{Map, Value, json};
 
-use crate::backend::{Backend, decode_data, page_children};
+use crate::backend::{Backend, CallFailure, decode_data, page_children};
 
 /// The result of `tools/call`: MCP content blocks plus the `isError` flag.
 #[derive(Clone, Debug, PartialEq)]
@@ -541,6 +541,11 @@ impl Backend for InDocument<'_> {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         let params = self.named(params);
         self.inner.call(method, params)
+    }
+
+    fn call_with_outcome(&mut self, method: &str, params: Value) -> Result<Value, CallFailure> {
+        let params = self.named(params);
+        self.inner.call_with_outcome(method, params)
     }
 
     fn call_within(&mut self, method: &str, params: Value, wait: std::time::Duration) -> Result<Value, String> {
@@ -1476,20 +1481,14 @@ fn save_file(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, 
     };
     // This save's own id, so its outcome can be asked for when the reply comes too late (#3926).
     let ticket = craft_automation::security::generate_nonce().ok();
-    match b.call("engine.execute", json!({"command": "file.save", "params": params, "ticket": ticket})) {
+    match b.call_with_outcome("engine.execute", json!({"command": "file.save", "params": params, "ticket": ticket})) {
         Ok(v) => Ok(ToolResult::json(&v)),
-        Err(error) => match ticket {
-            Some(ticket) if outcome_unknown(&error) => finished_save(b, &ticket, error, SAVE_POLL, SAVE_WAIT).map(|v| ToolResult::json(&v)),
-            // A settled failure: refused, failed writing, or never applied.
-            _ => Err(error),
+        Err(CallFailure::OutcomeUnknown(error)) => match ticket {
+            Some(ticket) => finished_save(b, &ticket, error, SAVE_POLL, SAVE_WAIT).map(|v| ToolResult::json(&v)),
+            None => Err(error),
         },
+        Err(CallFailure::Failed(error)) => Err(error),
     }
-}
-
-/// Whether a failed request may still have taken effect: its reply was lost (`Attached`), or came
-/// too late while the app went on running it (the app's timeout; "may still" in apps before it).
-fn outcome_unknown(error: &str) -> bool {
-    ["may have completed", "still running", "may still"].iter().any(|s| error.contains(s))
 }
 
 /// How often `save_file` asks whether a save whose reply came too late has finished, and for how

@@ -97,6 +97,37 @@ fn a_bounded_call_gives_up_on_a_stalled_sign_in() {
 }
 
 #[test]
+fn both_sign_in_exchanges_share_the_status_deadline() {
+    use craft_automation::security::{AUTH_METHOD, ProofRole, generate_nonce, handshake_proof};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut app = Attached::unconnected(&listener.local_addr().unwrap().to_string());
+    app.challenge = Some("token".into());
+    let (done, wait) = mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let mut stream = BufReader::new(listener.accept().unwrap().0);
+        let mut line = String::new();
+        stream.read_line(&mut line).unwrap();
+        let challenge: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let nonce = generate_nonce().unwrap();
+        let proof = handshake_proof("token", ProofRole::Server, challenge["params"]["clientNonce"].as_str().unwrap(), &nonce).unwrap();
+        std::thread::sleep(Duration::from_millis(700));
+        writeln!(stream.get_mut(), "{}", json!({"ok": true, "result": {"serverNonce": nonce, "serverProof": proof}})).unwrap();
+        line.clear();
+        stream.read_line(&mut line).unwrap();
+        let auth: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(auth["method"], AUTH_METHOD);
+        wait.recv_timeout(Duration::from_secs(4)).ok();
+    });
+    let since = std::time::Instant::now();
+    let error = app.call_within("save.status", json!({}), Duration::from_secs(1)).unwrap_err();
+    let elapsed = since.elapsed();
+    drop(done);
+    server.join().unwrap();
+    assert!(error.contains("not reachable"), "{error}");
+    assert!(elapsed < Duration::from_millis(1400), "the delayed challenge left only part of the budget for authentication: {elapsed:?}");
+}
+
+#[test]
 fn an_oversized_reply_is_refused_and_the_next_call_reconnects() {
     let (port, done, fake) = fake_app(vec![vec![b'x'; 200], ok_reply("fine")]);
     let mut app = Attached::port(port).unwrap();

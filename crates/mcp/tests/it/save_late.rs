@@ -92,12 +92,12 @@ fn a_status_the_app_could_not_give_at_first_is_asked_again() {
 
 #[test]
 fn a_settled_failure_is_returned_without_asking() {
-    // The status would say the save is being written, for good: asking would wait out the deadline.
     for settled in [
         "timed out after 60 s before the app started this request (it was busy, or its window isn't drawing): it was not applied",
         "path is outside the automation roots",
+        "another tab already has the file 'still running' open",
     ] {
-        let (failed, text, asked) = save_failing(settled, vec![json!({"state": "saving"})]);
+        let (failed, text, asked) = save_failing(settled, vec![json!({"state": "unknown"})]);
         assert!(failed && text.contains(settled), "{text}");
         assert_eq!(asked, 0, "{settled}");
     }

@@ -8,12 +8,47 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use serde_json::{Value, json};
 
+/// Whether a failed call could have applied its request.
+#[derive(Debug)]
+pub enum CallFailure {
+    Failed(String),
+    OutcomeUnknown(String),
+}
+
+impl CallFailure {
+    fn app_error(message: String) -> Self {
+        // These control protocol replies describe a dispatched request that lost its result.
+        let running = message.strip_prefix("the app is still running this request after ").and_then(|rest| {
+            rest.strip_suffix(" s: it will take effect when it finishes, but its reply is lost. Check the document before retrying")
+        });
+        let legacy = message
+            .strip_prefix("timeout: no reply in ")
+            .and_then(|rest| rest.split_once("s — the command may still be running and may still apply,").map(|(seconds, _)| seconds));
+        if running.or(legacy).is_some_and(|seconds| seconds.parse::<u64>().is_ok()) || message == "the FigCraft window closed before answering" {
+            Self::OutcomeUnknown(message)
+        } else {
+            Self::Failed(message)
+        }
+    }
+
+    fn message(self) -> String {
+        match self {
+            Self::Failed(message) | Self::OutcomeUnknown(message) => message,
+        }
+    }
+}
+
 /// Something that answers the FigCraft control-channel methods (`engine.execute`,
 /// `engine.commands`, `document.inspect`, `node.get`, `ui.pointer`, `ui.key`, `ui.type`,
 /// `ui.render`, `ui.screenshot`, `ui.inspect`). See `docs/control-protocol.md`.
 pub trait Backend {
     /// Call one method. `Ok` carries the `result`, `Err` the error message.
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String>;
+
+    /// Call once, preserving whether the request might have taken effect.
+    fn call_with_outcome(&mut self, method: &str, params: Value) -> Result<Value, CallFailure> {
+        self.call(method, params).map_err(CallFailure::app_error)
+    }
 
     /// [`Backend::call`], waiting at most `wait` for the answer. The default waits as `call` does:
     /// right for a backend that answers at once.
@@ -93,13 +128,41 @@ pub fn decode_data(v: &Value) -> Result<Vec<u8>, String> {
 /// 256 MiB as base64 (192 MiB PNGs); anything longer is refused without reading the rest.
 const MAX_REPLY: usize = 512 * 1024 * 1024;
 
+/// Recalculate the time left before every socket operation, including partial reads and writes.
+struct ControlSocket {
+    stream: TcpStream,
+    deadline: Option<Instant>,
+}
+
+impl Read for ControlSocket {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(deadline) = self.deadline {
+            self.stream.set_read_timeout(Some(left(deadline)?))?;
+        }
+        self.stream.read(buf)
+    }
+}
+
+impl Write for ControlSocket {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some(deadline) = self.deadline {
+            self.stream.set_write_timeout(Some(left(deadline)?))?;
+        }
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
 /// A running FigCraft app, reached through a loopback control port: the one `figcraft --control
 /// PORT` opened, where each request carries the app's control token ([`Attached::with_token`],
 /// checked on a connection's first request), or the agents channel of the open window
 /// ([`Attached::signed_in`]), where each connection signs in with the challenge handshake first.
 pub struct Attached {
     addr: String,
-    conn: Option<(BufReader<TcpStream>, TcpStream)>,
+    conn: Option<BufReader<ControlSocket>>,
     next_id: u64,
     /// [`MAX_REPLY`]; smaller in tests.
     max_reply: usize,
@@ -181,13 +244,8 @@ impl Attached {
             match TcpStream::connect_timeout(&sa, deadline.map_or(Ok(connect_for), |d| left(d).map(|l| l.min(connect_for)))?) {
                 Ok(s) => {
                     s.set_nodelay(true).ok();
-                    s.set_read_timeout(Some(self.read_timeout())).ok();
-                    let read = s.try_clone()?;
-                    // The sign-in's replies are read within it too.
-                    if let Some(d) = deadline {
-                        read.set_read_timeout(Some(left(d)?)).ok();
-                    }
-                    self.conn = Some((BufReader::new(read), s));
+                    s.set_read_timeout(Some(self.read_timeout()))?;
+                    self.conn = Some(BufReader::new(ControlSocket { stream: s, deadline }));
                     if let Some(token) = self.challenge.clone() {
                         return self.sign_in(&token).inspect_err(|_| self.conn = None);
                     }
@@ -231,7 +289,8 @@ impl Attached {
     /// left bytes on it nobody asked for. Checked before a request is written, when replacing the
     /// connection can't repeat anything.
     fn stale(&mut self) -> bool {
-        let Some((reader, writer)) = self.conn.as_mut() else { return false };
+        let Some(reader) = self.conn.as_mut() else { return false };
+        let writer = &reader.get_ref().stream;
         if !reader.buffer().is_empty() || writer.set_nonblocking(true).is_err() {
             return true;
         }
@@ -242,9 +301,10 @@ impl Attached {
 
     fn roundtrip(&mut self, line: &str) -> std::io::Result<String> {
         let max_reply = self.max_reply;
-        let Some((reader, writer)) = self.conn.as_mut() else {
+        let Some(reader) = self.conn.as_mut() else {
             return Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "not connected to the app"));
         };
+        let writer = reader.get_mut();
         writer.write_all(line.as_bytes())?;
         writer.write_all(b"\n")?;
         writer.flush()?;
@@ -273,11 +333,15 @@ fn left(deadline: Instant) -> std::io::Result<Duration> {
 
 impl Backend for Attached {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.call_with_outcome(method, params).map_err(CallFailure::message)
+    }
+
+    fn call_with_outcome(&mut self, method: &str, params: Value) -> Result<Value, CallFailure> {
         self.request(method, params, None)
     }
 
     fn call_within(&mut self, method: &str, params: Value, wait: Duration) -> Result<Value, String> {
-        self.request(method, params, Some(wait))
+        self.request(method, params, Some(wait)).map_err(CallFailure::message)
     }
 
     fn has_ui(&self) -> bool {
@@ -295,7 +359,7 @@ impl Backend for Attached {
 impl Attached {
     /// One request, its answer waited for `wait` at most (the app asked to wait as long), else as
     /// long as the connection does.
-    fn request(&mut self, method: &str, params: Value, wait: Option<Duration>) -> Result<Value, String> {
+    fn request(&mut self, method: &str, params: Value, wait: Option<Duration>) -> Result<Value, CallFailure> {
         // Connecting, signing in and reading the answer all end by then.
         let deadline = wait.map(|w| Instant::now() + w);
         let id = self.next_id;
@@ -317,39 +381,48 @@ impl Attached {
         // The agents channel takes requests up to its limit; a longer one would only be refused.
         let limit = craft_automation::security::MAX_REQUEST_BYTES;
         if self.challenge.is_some() && line.len() >= limit {
-            return Err(format!(
+            return Err(CallFailure::Failed(format!(
                 "the request is {} bytes, more than the {} the open FigCraft window takes from agents (request was not sent): send less at a time, or put large images in a file in the agent folder and open it",
                 line.len(),
                 limit
-            ));
+            )));
         }
         if self.conn.is_none() || self.stale() {
             let how = if self.challenge.is_some() { "" } else { "; start it with `figcraft --control PORT`" };
-            self.reconnect(deadline).map_err(|e| format!("FigCraft app at {} is not reachable: {e} (request was not sent{how})", self.addr))?;
+            self.reconnect(deadline)
+                .map_err(|e| CallFailure::Failed(format!("FigCraft app at {} is not reachable: {e} (request was not sent{how})", self.addr)))?;
         }
-        // Not even an app that ignores `timeoutMs` holds the caller past `wait`. Set on the handle
-        // that reads: on Windows each handle of a socket keeps its own.
-        let read_for = |r: &BufReader<TcpStream>, t: Duration| r.get_ref().set_read_timeout(Some(t)).ok();
-        if let (Some(d), Some((reader, _))) = (deadline, &self.conn) {
-            let left = left(d).map_err(|e| format!("FigCraft app at {}: {e} (request was not sent)", self.addr))?;
-            read_for(reader, left);
+        if let Some(reader) = self.conn.as_mut() {
+            reader.get_mut().deadline = deadline;
         }
-        // A lost reply does not mean the app failed to apply the request.
-        let reply = self.roundtrip(&line).map_err(|e| {
+        let read_timeout = self.read_timeout();
+        let response = self.roundtrip(&line).and_then(|reply| {
+            let value: Value = serde_json::from_str(reply.trim())?;
+            if value["ok"].as_bool().is_none() {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad reply from the app: missing boolean ok"));
+            }
+            Ok(value)
+        });
+        let value = response.map_err(|e| {
             self.conn = None;
-            format!(
+            CallFailure::OutcomeUnknown(format!(
                 "FigCraft control call `{method}` at {} failed: {e}; the operation may have completed. Inspect the document before retrying.",
                 self.addr
-            )
+            ))
         })?;
-        if let (Some(_), Some((reader, _))) = (deadline, &self.conn) {
-            read_for(reader, self.read_timeout());
+        if deadline.is_some()
+            && let Some(reader) = self.conn.as_mut()
+        {
+            let socket = reader.get_mut();
+            socket.deadline = None;
+            if socket.stream.set_read_timeout(Some(read_timeout)).is_err() || socket.stream.set_write_timeout(None).is_err() {
+                self.conn = None;
+            }
         }
-        let v: Value = serde_json::from_str(reply.trim()).map_err(|e| format!("bad reply from the app: {e}"))?;
-        if v.get("ok").and_then(Value::as_bool) == Some(true) {
-            Ok(v.get("result").cloned().unwrap_or(Value::Null))
+        if value["ok"] == true {
+            Ok(value["result"].clone())
         } else {
-            Err(v.get("error").and_then(Value::as_str).unwrap_or("unknown error").to_string())
+            Err(CallFailure::app_error(value["error"].as_str().unwrap_or("unknown error").to_string()))
         }
     }
 }
