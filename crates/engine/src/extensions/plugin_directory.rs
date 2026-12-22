@@ -566,9 +566,17 @@ fn bundle_from_disk(cmd: &str, path: &str) -> Result<Bundle> {
         if names.len() > MAX_ASSETS {
             return Err(bad(cmd, format!("a plugin's assets folder holds at most {MAX_ASSETS} files")));
         }
+        // One allowance for the whole bundle: what the manifest, module, names and headers hold
+        // comes off it before the first file is read, and each file's size after it, so many
+        // names for one large file can't each be read at the full allowance and kept together.
+        let mut left = MAX_BUNDLE.saturating_sub(text.len() + wasm.len() + 64);
         for (name, path) in names {
             check_asset_name(&name).map_err(|e| bad(cmd, e))?;
-            assets.push(Asset { name, data: read_file(&path, MAX_BUNDLE)? });
+            let allowed = left.saturating_sub(8 + name.len());
+            let data = read_file(&path, allowed)
+                .map_err(|e| bad(cmd, format!("{ASSETS}/{name}: {e} (a plugin is at most {} MiB in all)", MAX_BUNDLE >> 20)))?;
+            left = allowed.saturating_sub(data.len());
+            assets.push(Asset { name, data });
         }
     }
     Ok(Bundle { manifest: text, wasm, assets })
