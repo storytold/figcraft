@@ -328,6 +328,37 @@ fn scale_handles_follow_each_displayed_fill_while_the_next_render_is_pending() {
 }
 
 #[test]
+fn scale_snap_guides_wait_for_the_snapped_frame() {
+    use super::zoom_preview_tests::{job, view_at};
+    use crate::render_worker::render_now;
+
+    let (mut app, ctx, ids) = setup();
+    app.session.execute("select.set", &json!({"ids": [ids[0]]})).unwrap();
+    app.session.execute("tool.scale", &json!({})).unwrap();
+    app.session.ds_mut().unwrap().view.snap_objects = true;
+    let show_frame = |app: &mut FigApp| {
+        let ds = app.session.ds().unwrap();
+        let job = job(&ds.doc, ds.page, ds.uid, view_at((50.0, 50.0), 1.0, 200, 200));
+        app.canvas.take_render(&ctx, render_now(&job).unwrap(), egui::TextureOptions::LINEAR);
+    };
+    let has_guide = |app: &FigApp| {
+        let t = Tokens::light();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            overlays(app, ui.painter(), &t);
+        });
+        out.textures_delta.clear();
+        out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::LineSegment { stroke, .. } if stroke.color == t.guide))
+    };
+    show_frame(&mut app);
+    app.session.pointer(&PointerEvent::at(PointerKind::Down, 50.0, 50.0, 1.0)).unwrap();
+    app.session.pointer(&PointerEvent::at(PointerKind::Move, 80.0, 80.0, 1.0)).unwrap();
+    assert!(!app.session.tool.overlay.guides.is_empty(), "the corner snapped to the next rectangle");
+    assert!(!has_guide(&app), "the displayed corner has not reached the target");
+    show_frame(&mut app);
+    assert!(has_guide(&app), "the guide appears with the snapped corner");
+}
+
+#[test]
 fn scale_handles_follow_a_restored_page_and_its_zoom_preview() {
     use super::zoom_preview_tests::{job, view_at};
     use crate::render_worker::{preview_with, render_now};
