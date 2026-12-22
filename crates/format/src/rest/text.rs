@@ -14,6 +14,8 @@ use super::props::{flag, len, num, paints, text};
 
 /// Most characters read from one text node.
 const MAX_CHARS: usize = 1 << 20;
+/// The most bytes the styles of one text's runs hold together (each run owns its style).
+const MAX_RUN_STYLE_BYTES: usize = 64 << 20;
 
 /// The text content of a TEXT node.
 pub(super) fn text_data(cx: &mut Ctx, v: &Value) -> TextData {
@@ -282,8 +284,12 @@ fn runs(cx: &mut Ctx, v: &Value, td: &TextData) -> Vec<StyleRun> {
         per_char.push(ids.get(unit).copied().unwrap_or(0));
         unit += ch.len_utf16();
     }
-    let mut styles: BTreeMap<u64, TextStyle> = BTreeMap::new();
+    let mut styles: BTreeMap<u64, (TextStyle, usize)> = BTreeMap::new();
     let mut out: Vec<StyleRun> = Vec::new();
+    // Every run owns a copy of its style (a long link included): the copies together stay within
+    // `MAX_RUN_STYLE_BYTES`, so a few large styles can't be multiplied by a million alternating
+    // runs.
+    let mut kept = 0usize;
     let mut i = 0;
     while i < per_char.len() {
         let Some(&id) = per_char.get(i) else { break };
@@ -293,12 +299,13 @@ fn runs(cx: &mut Ctx, v: &Value, td: &TextData) -> Vec<StyleRun> {
         }
         if id != 0 {
             let style = match styles.get(&id) {
-                Some(s) => Some(s.clone()),
+                Some((s, weight)) => Some((s.clone(), *weight)),
                 None => match table.get(&id.to_string()) {
                     Some(o) => {
                         let s = type_style(cx, o, &td.style);
-                        styles.insert(id, s.clone());
-                        Some(s)
+                        let weight = std::mem::size_of::<TextStyle>() + serde_json::to_vec(&s).map_or(0, |v| v.len());
+                        styles.insert(id, (s.clone(), weight));
+                        Some((s, weight))
                     }
                     None => {
                         cx.warn("text style overrides refer to missing table entries");
@@ -306,7 +313,12 @@ fn runs(cx: &mut Ctx, v: &Value, td: &TextData) -> Vec<StyleRun> {
                     }
                 },
             };
-            if let Some(style) = style.filter(|s| *s != td.style) {
+            if let Some((style, weight)) = style.filter(|(s, _)| *s != td.style) {
+                kept = kept.saturating_add(weight);
+                if kept > MAX_RUN_STYLE_BYTES {
+                    cx.warn("text style overrides past what one text may keep were left out");
+                    break;
+                }
                 out.push(StyleRun { start: i, end: j, style });
             }
         }

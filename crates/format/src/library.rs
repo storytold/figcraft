@@ -144,7 +144,8 @@ pub(crate) fn read(
 /// Read the published library of a `.figcraft` file (only its library entries are read): `None`
 /// when the file was never published, an error when it isn't a FigCraft archive or is damaged.
 pub fn read_library<R: Read + Seek>(r: R) -> Result<Option<PublishedLibrary>, FormatError> {
-    read_library_within(r, u64::MAX)
+    // The same total a document may unpack on opening: a library file is no more trusted.
+    read_library_within(r, crate::MAX_UNPACKED)
 }
 
 /// [`read_library`] unpacking at most `max_bytes` in all (manifest, snapshot and images: an

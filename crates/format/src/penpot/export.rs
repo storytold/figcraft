@@ -147,9 +147,31 @@ struct Exporter<'a> {
 
 /// Write an offline Penpot 2.x archive and warnings for unsupported native features.
 pub fn export(doc: &Document) -> Result<(Vec<u8>, Vec<String>), FormatError> {
+    refuse_deep_nesting(doc)?;
     let mut exporter = Exporter::new(doc);
     exporter.assign_ids();
     exporter.write()
+}
+
+/// Deepest layer nesting written. The export recurses once per level, so a file that nests layers
+/// without end would otherwise end the program by exhausting its stack: it is refused instead.
+pub(super) const MAX_EXPORT_DEPTH: usize = 256;
+
+/// Fail when the layers under any page nest more than [`MAX_EXPORT_DEPTH`] levels, walking the
+/// hierarchy without recursion.
+fn refuse_deep_nesting(doc: &Document) -> Result<(), FormatError> {
+    let mut stack: Vec<(NodeId, usize)> = doc.pages.iter().map(|p| (*p, 0)).collect();
+    let mut seen = 0usize;
+    while let Some((id, depth)) = stack.pop() {
+        seen += 1;
+        if depth > MAX_EXPORT_DEPTH || seen > doc.node_count().saturating_add(doc.pages.len()) {
+            return Err(FormatError::Corrupt(format!("layers nested deeper than {MAX_EXPORT_DEPTH} levels can't be exported to Penpot")));
+        }
+        if let Some(n) = doc.node(id) {
+            stack.extend(n.children.iter().map(|c| (*c, depth + 1)));
+        }
+    }
+    Ok(())
 }
 
 /// Derive a stable UUID-shaped identifier from a document-local seed.

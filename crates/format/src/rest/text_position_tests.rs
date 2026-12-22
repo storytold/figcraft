@@ -53,3 +53,22 @@ fn an_override_can_put_characters_of_a_raised_layer_back_on_the_line() {
     assert_eq!(positions(&td), [sup, none, sub, sup]);
     assert!(!td.features.contains_key("sups") && !td.features.contains_key("subs"), "the position lives on the characters: {:?}", td.features);
 }
+
+#[test]
+fn a_long_link_is_not_copied_into_every_one_of_many_runs_without_bound() {
+    // A 1 MiB destination held once, used by every other character of a 200-character text: 100
+    // copies would pass the allowance (64 MiB).
+    let link = format!("https://example.com/{}", "a".repeat(1 << 20));
+    let overrides: Vec<u8> = (0..200).map(|i| if i % 2 == 0 { 1 } else { 0 }).collect();
+    let file = json!({"name": "Fixture", "schemaVersion": 0, "document": {"id": "0:0", "name": "Document", "type": "DOCUMENT", "children": [
+        {"id": "0:1", "name": "Page", "type": "CANVAS", "children": [
+            {"id": "1", "name": "T", "type": "TEXT", "relativeTransform": [[1, 0, 0], [0, 1, 0]], "size": {"x": 200, "y": 20},
+             "characters": "x".repeat(200), "style": {}, "characterStyleOverrides": overrides,
+             "styleOverrideTable": {"1": {"hyperlink": {"type": "URL", "url": link}}}}
+        ]}
+    ]}});
+    let (doc, warnings) = import(&file, &no_images).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("left out")), "{warnings:?}");
+    let Some(NodeKind::Text(td)) = doc.nodes().find(|n| n.name == "T").map(|n| &n.kind) else { panic!() };
+    assert!(!td.runs.is_empty() && td.runs.len() < 100, "{} runs", td.runs.len());
+}

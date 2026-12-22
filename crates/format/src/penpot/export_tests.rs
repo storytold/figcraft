@@ -1117,3 +1117,14 @@ fn shared_writer_keeps_manifest_first_and_deflated_members() {
     assert_eq!(archive.manifest["generatedBy"], format!("figcraft/{}", env!("CARGO_PKG_VERSION")));
     assert!(import(&bytes).is_ok());
 }
+
+#[test]
+fn layers_nested_past_the_limit_are_refused_instead_of_recursed_into() {
+    let mut doc = Document::new("deep");
+    let mut parent = doc.first_page().unwrap();
+    for i in 0..super::export::MAX_EXPORT_DEPTH + 8 {
+        parent = doc.create(parent, NodeKind::Group, &format!("g{i}"), 0.0, 0.0, 10.0, 10.0).unwrap();
+    }
+    let e = export(&doc).unwrap_err().to_string();
+    assert!(e.contains("nested deeper"), "{e}");
+}
