@@ -237,6 +237,23 @@ fn library_updates_flow(s: &mut Session, lib: &mut Session, k: &Kit, lid: &str, 
     card_inst
 }
 
+#[test]
+fn update_review_distinguishes_older_snapshots_with_identical_manifests() {
+    let mut s = Session::new();
+    let k = kit(&mut s);
+    ex(&mut s, "library.publish", json!({}));
+    let mut lib = s.doc().unwrap().published.as_deref().unwrap().clone();
+    let doc = Arc::make_mut(&mut lib.doc);
+    let page = doc.pages[0];
+    doc.node_mut(page).unwrap().guid = NodeGuid::ZERO;
+    let before = release_token(&lib).unwrap();
+    let bytes = crate::library_server::archive(&lib).unwrap();
+    let reread = crate::library_server::read_archive(&bytes).unwrap();
+    assert_eq!(release_token(&reread).unwrap(), before);
+    Arc::make_mut(&mut lib.doc).node_mut(k.label).unwrap().name = "Caption".into();
+    assert_ne!(release_token(&lib).unwrap(), before);
+}
+
 /// Reviewing updates shows each library's release note beside its name and version, and leaves
 /// every update pending.
 #[test]
@@ -266,13 +283,16 @@ fn update_review_shows_each_publishers_note() {
     assert_eq!(review(&mut s), first, "reviewing accepts nothing");
     let doc = s.doc().unwrap();
     assert!(libs.iter().all(|(lid, _)| doc.libraries.link(lid).map(|l| l.version) == Some(1)), "both revisions stay pending");
+    let rows = first["libraries"].as_array().unwrap();
     libs.sort_by(|a, b| a.0.cmp(&b.0));
     let (first, second) = (&libs[0].0, &libs[1].0);
     for invalid in [json!(1), json!("unknown")] {
         assert!(s.execute("library.acceptUpdates", &json!({"ids": {first: 2, second: invalid}})).is_err());
         assert!(s.doc().unwrap().libraries.enabled.iter().all(|l| l.version == 1), "check both revisions before applying either");
     }
-    ex(&mut s, "library.acceptUpdates", json!({"ids": {first: 2}}));
+    let token = &rows.iter().find(|row| row["id"] == *first).unwrap()["release"];
+    assert!(token.is_string());
+    ex(&mut s, "library.acceptUpdates", json!({"ids": {first: token}}));
     let remaining = review(&mut s);
     assert_eq!(remaining["libraries"].as_array().unwrap().len(), 1);
     assert_eq!(remaining["libraries"][0]["id"], *second);

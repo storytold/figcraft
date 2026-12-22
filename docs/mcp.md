@@ -2135,8 +2135,9 @@ name and sets them this way);
   row (this file's or a library's) and marks overridden values, with a reset button.
 - **Update**: `library.updates` lists pending components, styles, variable collections and variables
   under each library's name, version and release `description`. Reading it leaves the updates pending.
-  Pass the reviewed versions to `library.acceptUpdates`, for example `{"ids":{"library-id":2}}`.
-  If any version differs, the command leaves all updates pending. An array of ids accepts the latest
+  Pass each row’s opaque `release` token to `library.acceptUpdates` as `{"ids":{"library-id":"<release>"}}`.
+  A stale token leaves all updates pending, even after a same-version republish.
+  A numeric value checks only the version. An array of ids accepts the latest
   revisions of those libraries. Omitting `ids` accepts updates from all enabled libraries.
   Instance overrides are kept, and bound layers, aliases and explicit modes follow the updated values.
 - **Paste between files**: instances copied from another open file (`edit.copy` there, `edit.paste`

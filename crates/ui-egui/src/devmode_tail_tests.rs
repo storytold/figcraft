@@ -501,6 +501,7 @@ fn dev_mode_assets_panel_accepts_no_library_updates() {
     let accents = "New accent colors. ".repeat(14);
     let strokes = "Brighter icon strokes. ".repeat(14);
     let releases = [("Brand", accents.as_str()), ("Icons", strokes.as_str())];
+    let mut brand = None;
     for (name, note) in releases {
         let folder = dir.join(name);
         std::fs::create_dir_all(&folder).unwrap();
@@ -517,6 +518,9 @@ fn dev_mode_assets_panel_accepts_no_library_updates() {
         lib.execute("style.update", &json!({"style": name, "value": "#00FF00"})).unwrap();
         lib.execute("library.publish", &json!({"description": note})).unwrap();
         lib.execute("file.save", &json!({})).unwrap();
+        if name == "Brand" {
+            brand = Some(lib);
+        }
     }
     let mut u = crate::layers_drag_tests::Ui::new(s);
     u.app.ui.left_tab = crate::LeftTab::Assets;
@@ -573,8 +577,8 @@ fn dev_mode_assets_panel_accepts_no_library_updates() {
     scroll_to_update(&mut u);
     let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
     assert!(!crate::live_tests::has_text(&shapes, "Kit (Brand/Kit.figcraft) v2"));
-    let mut publisher = Session::new();
-    publisher.execute("file.open", &json!({"path": dir.join("Brand/Kit.figcraft").to_string_lossy()})).unwrap();
+    let mut publisher = brand.unwrap();
+    publisher.undo().unwrap();
     publisher.execute("style.update", &json!({"style": "Brand", "value": "#FF0000"})).unwrap();
     let new_note = "Red accent colors. ".repeat(14);
     publisher.execute("library.publish", &json!({"description": new_note})).unwrap();
@@ -583,13 +587,21 @@ fn dev_mode_assets_panel_accepts_no_library_updates() {
     assert!(u.app.session.doc().unwrap().libraries.enabled.iter().all(|link| link.version == 1), "a stale review accepts neither release");
     let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
     let rows = crate::live_tests::texts(&shapes);
-    let i = rows.iter().position(|(t, _, _)| *t == "Kit (Brand/Kit.figcraft) v3").expect("review refreshes after a stale confirmation");
+    let i = rows.iter().position(|(t, _, _)| *t == "Kit (Brand/Kit.figcraft) v2").expect("review refreshes after a stale confirmation");
     assert_eq!(rows[i + 1].0, new_note.trim_end());
     assert!(rows[i + 1].1.y >= first.y && rows[i + 1].1.y < u.screen.y);
     assert!(rows.iter().all(|(label, pos, _)| label != "Update" || pos.y > u.screen.y));
     scroll_to_update(&mut u);
     press(&mut u, "Update");
     assert_eq!(updates(&mut u), Some(0), "in the design it accepts both");
+    publisher.execute("style.update", &json!({"style": "Brand", "value": "#000000"})).unwrap();
+    publisher.execute("library.publish", &json!({"description": "Black accents"})).unwrap();
+    publisher.execute("file.save", &json!({})).unwrap();
+    assert_eq!(updates(&mut u), Some(1));
+    press(&mut u, "Review");
+    let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
+    assert!(crate::live_tests::has_text(&shapes, "Kit (Brand/Kit.figcraft) v3"));
+    assert!(!crate::live_tests::has_text(&shapes, "Kit (Icons/Kit.figcraft) v2"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

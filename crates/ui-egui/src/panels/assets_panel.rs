@@ -166,6 +166,7 @@ struct Listing {
     /// Library components and styles in this file with a newer published version.
     updates: usize,
     pending: Vec<(String, Arc<figcraft_doc::PublishedLibrary>)>,
+    releases: std::sync::OnceLock<Result<BTreeMap<String, String>, String>>,
 }
 
 /// Rendered thumbnails keyed by source and component (None: it renders to nothing), and the
@@ -364,7 +365,7 @@ fn build_listing(app: &FigApp, doc: &Document, q: &str, only: Option<&Source>, k
             libraries.push(sec);
         }
     }
-    Listing { key, local, local_styles, libraries, updates, pending }
+    Listing { key, local, local_styles, libraries, updates, pending, releases: Default::default() }
 }
 
 /// Re-read enabled library files that changed on disk (throttled), every logic tick whether or not
@@ -559,15 +560,18 @@ pub(crate) fn open_update_review(app: &mut FigApp) {
     }
 }
 
-fn update_review(app: &mut FigApp, ui: &mut Ui, listing: &Listing, id: Id, versions: &BTreeMap<&String, u64>) {
+fn update_review(app: &mut FigApp, ui: &mut Ui, listing: &Listing, id: Id, releases: &BTreeMap<String, String>) {
+    let Ok(doc) = app.session.doc() else { return };
     for (path, lib) in &listing.pending {
         let m = &lib.manifest;
         ui.group(|ui| {
-            let twins: Vec<_> = listing
-                .pending
-                .iter()
-                .filter(|(_, other)| other.manifest.name == m.name && other.manifest.id != m.id)
-                .map(|(p, _)| p.clone())
+            let twins: Vec<_> = library::listed_links(doc)
+                .filter(|l| {
+                    let cached = app.session.libraries.cached(&l.path).and_then(Result::ok).filter(|lib| lib.manifest.id == l.id);
+                    let name = cached.map_or(&l.name, |lib| &lib.manifest.name);
+                    l.id != m.id && *name == m.name
+                })
+                .map(|l| shown_path(&l.path))
                 .collect();
             let name = library_label(&m.name, path, &twins);
             ui.strong(trf("{name} v{version}", &[("name", &name), ("version", &m.version)]));
@@ -577,9 +581,9 @@ fn update_review(app: &mut FigApp, ui: &mut Ui, listing: &Listing, id: Id, versi
         });
     }
     // A refresh between pointer down and release requires a click on the new review.
-    if ui.push_id(versions, |ui| crate::widgets::button(ui, tr("Update"), true, true)).inner.clicked()
+    if ui.push_id(releases, |ui| crate::widgets::button(ui, tr("Update"), true, true)).inner.clicked()
         && !crate::menus::dev_mode_refuses(app, "library.acceptUpdates")
-        && let Some(v) = app.run("library.acceptUpdates", json!({"ids": versions}))
+        && let Some(v) = app.run("library.acceptUpdates", json!({"ids": releases}))
     {
         let (c, s) = (v["components"].as_u64().unwrap_or(0), v["styles"].as_u64().unwrap_or(0));
         let (c, s) = (trn("{n} components", c as usize, &[]), trn("{n} styles", s as usize, &[]));
@@ -887,8 +891,21 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
     };
     let review_id = review_id(uid);
     if listing.updates > 0 && updates_banner(ui, w, listing.updates, review_id) {
-        let versions: BTreeMap<_, _> = listing.pending.iter().map(|(_, lib)| (&lib.manifest.id, lib.manifest.version)).collect();
-        egui::ScrollArea::vertical().id_salt(review_id.with(&versions)).show(ui, |ui| update_review(app, ui, &listing, review_id, &versions));
+        let releases = listing.releases.get_or_init(|| {
+            listing
+                .pending
+                .iter()
+                .map(|(_, lib)| library::release_token(lib).map(|r| (lib.manifest.id.clone(), r)).map_err(|e| e.to_string()))
+                .collect()
+        });
+        match releases {
+            Ok(releases) => {
+                egui::ScrollArea::vertical().id_salt(review_id.with(releases)).show(ui, |ui| update_review(app, ui, &listing, review_id, releases));
+            }
+            Err(e) => {
+                ui.label(e);
+            }
+        }
         return;
     }
     let mut thumbs: Thumbs = ui.data(|d| d.get_temp(Id::unique("asset_thumbs"))).unwrap_or_default();
