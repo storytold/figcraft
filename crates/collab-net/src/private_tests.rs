@@ -297,3 +297,16 @@ fn an_answer_that_came_too_late_never_happens() {
     ap.wait("the welcome", |e| welcomes(e) == 1);
     host.stop();
 }
+
+/// The host decides on what they read, so the name of who waits holds nothing that can't be seen:
+/// no mark that turns the text around it the other way, and no name that only looks empty.
+#[test]
+fn a_name_shows_the_host_only_what_can_be_seen() {
+    let (mut host, mut hp) = private_host(fast_limits());
+    let (first, second) = (invite(&host, Access::Edit), invite(&host, Access::Edit));
+    let (_a, _ap) = join(&first, "\u{202E}A\u{200B}da\u{2066}");
+    assert_eq!(knock(&mut hp, 1).name, "Ada");
+    let (_b, _bp) = join(&second, "\u{200B}\u{2060}");
+    assert_eq!(knock(&mut hp, 2).name, "Guest");
+    host.stop();
+}

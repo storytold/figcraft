@@ -618,9 +618,8 @@ impl Signal {
             Signal::EMOTE => self.emote_of().map(|(kind, page, x, y)| Signal::emote(kind, page, x, y)),
             Signal::HIGH_FIVE => self.high_five_of().map(|(peer, clap)| if clap { Signal::high_five_clap(peer) } else { Signal::high_five(peer) }),
             Signal::NAME => {
-                let name: String = self.text.trim().chars().filter(|c| !c.is_control()).take(Signal::MAX_NAME).collect();
-                let name = name.trim_end();
-                (!name.is_empty()).then(|| Signal::name(name))
+                let name = crate::clean_name(&self.text, Signal::MAX_NAME);
+                (!name.is_empty()).then(|| Signal::name(&name))
             }
             _ => None,
         }

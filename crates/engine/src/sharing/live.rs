@@ -582,7 +582,7 @@ pub fn sanitize(mut p: Presence) -> Presence {
 /// host replaces.
 pub fn display_name(prefs: &crate::Prefs) -> String {
     let n = prefs.user_name.trim();
-    if n == crate::cmd::comment::DEFAULT_AUTHOR { String::new() } else { n.chars().filter(|c| !c.is_control()).take(MAX_NAME).collect() }
+    if n == crate::cmd::comment::DEFAULT_AUTHOR { String::new() } else { figcraft_collab::clean_name(n, MAX_NAME) }
 }
 
 /// Initials for an avatar ("Ada Lovelace" → "AL"; "Claude (agent)" → "C": words that start with a

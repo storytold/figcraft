@@ -29,9 +29,9 @@ pub(super) fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> io::Result
     std::thread::Builder::new().name(name.to_string()).spawn(f)
 }
 
-/// A name others may see: trimmed, no control characters, at most [`MAX_NAME`] characters.
+/// A name others may see ([`figcraft_collab::clean_name`]), at most [`MAX_NAME`] characters.
 pub(crate) fn clean_name(s: &str) -> String {
-    s.trim().chars().filter(|c| !c.is_control()).take(MAX_NAME).collect()
+    figcraft_collab::clean_name(s, MAX_NAME)
 }
 
 /// A running hub: its listener, connections and hub thread. Dropping it stops it.
