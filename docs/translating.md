@@ -2,7 +2,7 @@
 
 FigCraft's interface strings live in one TOML catalog per language in
 [`crates/ui-egui/locales/`](../crates/ui-egui/locales). The build bakes every catalog into the
-binary (desktop and web); nothing is read at run time. Preferences ▸ Language picks the language
+binary (desktop and web); nothing is read at run time. Preferences ▸ General ▸ Language picks the language
 and the interface switches at once. System takes the first of the OS's preferred languages that has
 a catalog (the browser's language on the web; on Windows only the first preferred language counts,
 since that list also holds the languages added for a keyboard, and a first language without a
@@ -177,7 +177,7 @@ checks of long labels in the right panel.
 1. Copy `crates/ui-egui/locales/es.toml` to `<code>.toml` (a BCP 47 code: `fr`, `pt-BR`, `ja`) and
    set `[meta] name` and `status = "draft — needs native review"`.
 2. Translate every value; keep the keys. Keep `{placeholders}` exactly, "…" where English has it,
-   brand names and keyboard glyphs. English labels of commands: `figcraft-cli commands`.
+   brand names and keyboard glyphs. English labels of commands: `figcraft-cli commands --all`.
 3. Plurals: give `one` only if the language has a singular form (Japanese, Korean, Chinese and
    Vietnamese give only `other`). `other` is required; `one`, `few` and `many` are optional. `trn` picks `one` for
    1 (also 0 in French, Brazilian Portuguese and Hindi). Russian uses `one` for 1, 21, 31… except 11;

@@ -92,7 +92,12 @@ offers a few example requests, or the connection choices when nothing is connect
   file must have `00 · Design System`. Without it the agent proposes a design system in a few
   lines and waits for the person to confirm or change it, then calls `design_system` with the spec
   and lays out the foundations and base components on that page (*Design system setup* skill).
-  With it, the agent reads it first. (2) Design with the system. (3) Before finishing, the *Design
+  With it, the agent reads it first. A file that needs none (brand explorations, icon drawing,
+  one-off comps): when the person declines the proposal or says not to ask in this file, the agent
+  calls `design_system` with `skip: true`. That choice is kept in the file itself (document data
+  `figcraft.agent` / `designSystem`, saved, synced and undone like any edit), so later
+  conversations skip step 1 there without asking; `skip: false` brings the proposal back, and
+  asking for a design system still makes the page. (2) Design with the system. (3) Before finishing, the *Design
   review* skill: `design.audit`, `design.fix`, `design.audit` again, then a screenshot for what no
   rule measures, with the score before and after. Small edits to existing layers skip step 1. The
   idea of starting from a design library with variables and themes comes from pen.dev's public
@@ -101,16 +106,18 @@ offers a few example requests, or the connection choices when nothing is connect
 - **Screenshot check.** The agent can take a screenshot whenever it needs to. **Always check with
   a screenshot** in the composer's **+** menu (also Connections › Advanced) makes it take one
   after every answer that changed the canvas and fix what differs from the request.
-- **Skills.** Named instructions for a kind of work (`crates/agent/src/skills.rs`). Five come
+- **Skills.** Named instructions for a kind of work (`crates/agent/src/skills.rs`, on craft-agent's
+  skills from craft-libs). Five come
   with the app (mobile app screen, landing page, design review, design system setup, dark mode); the person's own are Markdown files in `agent-skills/` beside `agents.json`
   (`---` header with `name` and `description`, then the instructions), and one with a built-in
   skill's name replaces it. The book icon in the header opens the Skills screen: the list, a
   read-only view of a built-in skill (*Make a copy to edit*), and an editor (name, when to use
   it, instructions; Save, Delete). Typing `/` at the start of a word lists the skills; the pick
   becomes a chip and its instructions go with the request (the bubble shows `/Name`). The model
-  is told the list (names and descriptions, once per conversation and again when it changed) and
-  loads one with the `load_skill` tool: the API-key loop answers it itself, and the loopback MCP
-  endpoint adds it to FigCraft's tools for Claude Code, Codex and OpenCode.
+  is told the list (names and descriptions; through an API key once per conversation and again
+  when it changed, through Claude Code, Codex and OpenCode with every request) and loads one with
+  the `load_skill` tool: the API-key loop answers it itself, and the loopback MCP endpoint adds it
+  to FigCraft's tools for the command-line agents.
 - **Ask agent.** The canvas's context menu, for a selection, starts with *Ask agent…* (open the tab
   with the selection attached and the composer focused) and *Agent quick actions* (tidy up, make a
   component with variants, three variations, a contrast check), which send at once. ⌘⇧M
@@ -244,8 +251,11 @@ offers a few example requests, or the connection choices when nothing is connect
 
 The agent is **not** a second implementation of the tool set. It implements
 [`figcraft_mcp::Backend`] over a channel to the UI thread, so every tool call becomes the same
-control request `figcraft-cli mcp --attach` sends. Window routing, screenshot admission, automation
-roots and command behaviour are therefore identical for both.
+control request `figcraft-cli mcp --attach` sends. Window routing, screenshot admission and command
+behaviour are therefore identical for both. File access is not: the agent's requests are confined
+to the automation roots the app was started with, or to the agent folders (Preferences › AI agents,
+`Documents/ArtCraft/Agents/FigCraft` by default) when it was started without any, as an outside
+agent's are (#3866). An `--attach` request is confined only by the launch roots.
 
 ```
 chat panel (UI thread)
@@ -283,18 +293,22 @@ can't pass a line break in an argument, so those two then get the request on sta
 Copy button; the install command is the one for the platform (`CliPreset::install_command`; Codex
 on Windows: its PowerShell installer).
 
-A turn runs the program once, non-interactively, and reads its JSON event stream (`cli.rs`): Claude
+The command-line agents run through craft-libs' `craft-agent` crate; FigCraft hands it its tools
+and rules (`crates/agent/src/tools.rs`). A turn runs the program once, non-interactively, and reads
+its JSON event stream (craft-agent's `cli`): Claude
 Code with `-p --output-format stream-json --include-partial-messages`, Codex with `exec --json`,
 OpenCode with `run --format json`. The program keeps the conversation and the next turn resumes it
 by the session id it reported (kept in `<slug>.context.json`). Its built-in tools are left out
 (Claude Code: `--tools "" --strict-mcp-config`; OpenCode: an agent whose only tools are
 `figcraft_*`; Codex: a read-only sandbox) and FigCraft's tools are attached over MCP:
 
-`mcp_http.rs` serves `figcraft_mcp::Server` on `127.0.0.1:<random port>/mcp` for the length of the
-conversation (Streamable HTTP, JSON answers only). It needs the bearer token handed to the child,
-and refuses a request with an `Origin` header or a non-loopback `Host`. Its tool calls go through
-the same Ask/Auto gate and the same bridge as the in-app loop, and their cards reach the panel from
-there, so the conversation looks the same whichever way the model is reached. The model picker
+craft-agent's `mcp_http` serves FigCraft's tools on `127.0.0.1:<random port>/mcp` for the length of
+the conversation (Streamable HTTP, JSON answers only). It needs the bearer token handed to the run of
+the program, a new one for each run, and refuses a request with an `Origin` header or a non-loopback
+`Host`. Its tool calls go through the same Ask/Auto gate and Developer Mode rules as the in-app loop,
+then to a thread of FigCraft's that runs them through the same bridge and control queue
+(`tools::serve`), and their cards reach the panel from there, so the conversation looks the same
+whichever way the model is reached. The model picker
 offers the program's own aliases (Claude Code: sonnet, opus, haiku; OpenCode: `opencode models`),
 with **Default model** leaving the choice to the program.
 
@@ -402,8 +416,10 @@ Two permission modes, toggled in the composer:
 | **Ask** (default) | run at once | ask: a card names the tool and why |
 | **Auto** | run at once | run at once |
 
-A denial is returned to the model as a tool error, so it can continue with what it may do. Even in
-Auto, a confined app (`--automation-read-root`) confines the agent's writes.
+A denial is returned to the model as a tool error, so it can continue with what it may do. In
+both modes the agent opens and saves files only inside the automation roots the app was started
+with (`--automation-read-root`, `--automation-write-root`), or, without them, inside the agent
+folders; it reaches only the collaboration servers allowed for agents. A path outside is refused.
 
 Every command runs with `agent: "FigCraft Agent"`, so the app shows the agent's avatar and outline
 while it works and signs the comments it makes.

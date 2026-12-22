@@ -434,7 +434,7 @@ pub(crate) fn scope_of(s: &Session, cmd: &str, p: &Value) -> Result<(String, Vec
             let path = anchor.map(|id| node_label(doc, id)).unwrap_or_default();
             (roots, "document", anchor, path)
         }
-        Some(other) => return Err(bad(cmd, format!("`scope` must be selection, page or document, not `{other}`"))),
+        Some(other) => return Err(bad_scope(cmd, other)),
     };
     Ok((label.to_string(), roots, anchor, path))
 }
@@ -448,7 +448,7 @@ fn selection_scope(doc: &Document, selection: &[NodeId]) -> (Vec<NodeId>, &'stat
 
 fn scope_arg(cmd: &str, p: &Value) -> Result<Option<String>> {
     let Some(v) = params::get(p, "scope") else { return Ok(None) };
-    let Value::String(s) = v else { return Err(bad(cmd, "`scope` must be a string")) };
+    let Value::String(s) = v else { return Err(bad_scope(cmd, &v.to_string())) };
     let s = s.trim().to_ascii_lowercase();
     if s.is_empty() {
         return Ok(None);
@@ -457,11 +457,12 @@ fn scope_arg(cmd: &str, p: &Value) -> Result<Option<String>> {
     if s == "file" {
         return Ok(Some("document".into()));
     }
-    if matches!(s.as_str(), "selection" | "page" | "document") {
-        Ok(Some(s))
-    } else {
-        Err(bad(cmd, format!("`scope` must be selection, page or document, not `{s}`")))
-    }
+    if matches!(s.as_str(), "selection" | "page" | "document") { Ok(Some(s)) } else { Err(bad_scope(cmd, &s)) }
+}
+
+/// A `scope` that names none of the three; a layer or page id is what `ids` takes.
+fn bad_scope(cmd: &str, s: &str) -> crate::EngineError {
+    bad(cmd, format!("`scope` must be selection, page or document, not `{s}`; to check particular layers or a page by id, pass them as `ids`"))
 }
 
 fn severity_arg(cmd: &str, p: &Value) -> Result<Severity> {

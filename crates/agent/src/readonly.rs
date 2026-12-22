@@ -101,17 +101,16 @@ pub struct OfferedAsset {
     pub exports: Vec<String>,
 }
 
+/// Developer Mode's tool set, as craft-agent takes it: FigCraft's reading tools, then
+/// [`READ_TOOL`] and [`OFFER_TOOL`], with what the model is told.
+pub fn set() -> craft_agent::ReadOnly {
+    craft_agent::ReadOnly::new(READ_TOOLS.iter().copied(), NOTE, LEFT_NOTE).with_extra(vec![read_definition(), offer_definition()])
+}
+
 /// The tools a model gets in Developer Mode: the reading ones of `all`, the skills, [`READ_TOOL`]
 /// and [`OFFER_TOOL`].
 pub fn tool_definitions(all: &[Value]) -> Vec<Value> {
-    let mut tools: Vec<Value> = all
-        .iter()
-        .filter(|t| t.get("name").and_then(Value::as_str).is_some_and(|n| READ_TOOLS.contains(&n) || n == crate::skills::TOOL_NAME))
-        .cloned()
-        .collect();
-    tools.push(read_definition());
-    tools.push(offer_definition());
-    tools
+    set().filter(all)
 }
 
 fn annotations(title: &str) -> Value {
@@ -182,7 +181,8 @@ pub fn read(b: &mut dyn Backend, args: &Value) -> ToolResult {
 
 /// An offer the panel shows: the assets, and the layers they were found in and under (the ids the
 /// agent passed, or the selection then), which the panel lists them from again before writing.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// It reaches the panel as the call's card of FigCraft's own (`Shown::App`), as JSON.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Offer {
     pub assets: Vec<OfferedAsset>,
     pub roots: Vec<u64>,

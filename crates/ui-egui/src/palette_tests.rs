@@ -159,6 +159,31 @@ fn key(u: &mut Ui, k: Key) {
     ]);
 }
 
+#[test]
+fn choosing_version_history_opens_the_panel() {
+    let _keys = crate::shortcuts_tests::user_keys();
+    let mut u = Ui::new(Session::new());
+    u.app.session.execute("file.saveVersion", &json!({"name": "Checkpoint"})).unwrap();
+    crate::menus::invoke(&mut u.app, "version.list");
+    assert!(!u.app.ui.versions.open, "listing versions is read-only");
+    crate::menus::record_recent(&mut u.app, "command:version.list");
+    for query in ["version", "list versions"] {
+        let groups = crate::menus::palette_sections(&u.app, query, crate::menus::PaletteTab::All);
+        assert!(rows(&groups).iter().all(|row| row.key != "command:version.list"), "{query} includes the data-only query");
+    }
+    crate::shortcuts_tests::press(&mut u, Key::K, Modifiers::COMMAND);
+    u.frame(vec![]);
+    u.frame(vec![Event::Text("version history".into())]);
+    let query = u.app.ui.palette.as_deref().unwrap();
+    assert_eq!(query, "version history");
+    let groups = crate::menus::palette_sections(&u.app, query, crate::menus::PaletteTab::All);
+    assert_eq!(rows(&groups).first().unwrap().key, "command:file.versionHistory");
+    assert_eq!(u.app.ui.palette_hi, 0);
+    key(&mut u, Key::Enter);
+    assert!(u.app.ui.palette.is_none());
+    assert!(u.app.ui.versions.open);
+}
+
 /// Up and Down move the highlight (it stops at the ends); Enter runs the highlighted row.
 #[test]
 fn arrows_move_the_highlight_and_enter_runs_it() {
@@ -370,4 +395,35 @@ fn the_assets_search_offers_the_built_in_kit_only_while_enabled() {
     assert!(kit(&u), "the enabled kit's Button is offered");
     u.app.session.execute("library.remove", &json!({"id": added["id"]})).unwrap();
     assert!(!kit(&u), "the disabled kit's Button isn't");
+}
+
+#[test]
+fn compact_labels_match_the_nested_layer_font() {
+    fn painted_font(u: &mut Ui, label: &str) -> egui::FontId {
+        u.frame(vec![]);
+        crate::live_tests::flat(&u.frame_output(vec![]).shapes)
+            .iter()
+            .find_map(|shape| match shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some(t.galley.job.sections[0].format.font_id.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing painted label {label:?}"))
+    }
+
+    let mut s = Session::new();
+    // Keep the frame off canvas so its name is painted only in the layer tree.
+    let frame = s.execute("frame.create", &json!({"x": -10000, "y": 0, "width": 100, "height": 40, "props": {"name": "Outer layer"}})).unwrap();
+    let frame = figcraft_doc::NodeId(frame["id"].as_u64().unwrap());
+    crate::layers_wide_names_tests::named(&mut s, "Nested layer", Some(frame));
+    let mut u = Ui::new(s);
+    u.app.ui.expanded.insert(frame);
+    let font = painted_font(&mut u, "Nested layer");
+    assert_eq!(painted_font(&mut u, "Outer layer"), font);
+    u.app.ui.palette = Some("view.zoomIn".into());
+    assert_eq!(painted_font(&mut u, "view.zoomIn"), font);
+    assert_eq!(painted_font(&mut u, "Zoom in"), font);
+    u.app.ui.palette = None;
+    u.app.ui.shortcuts_panel = true;
+    u.app.ui.shortcuts_tab = figcraft_engine::keymap::Group::Selection;
+    assert_eq!(painted_font(&mut u, "Selection"), font);
 }

@@ -278,6 +278,18 @@ impl Face {
         self.charmap.get(&(c as u32)).is_some_and(|g| *g != 0)
     }
 
+    /// Whether the face has grapheme cluster `cl`: each of its characters but the joiners and
+    /// variation selectors shaping hides.
+    pub fn covers(&self, cl: &[char]) -> bool {
+        cl.iter()
+            .all(|&c| self.has_char(c) || matches!(c, '\u{034F}' | '\u{200C}' | '\u{200D}' | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}'))
+    }
+
+    /// The characters the face has a glyph for, in no particular order.
+    pub fn chars(&self) -> impl Iterator<Item = char> + '_ {
+        self.charmap.iter().filter(|(_, g)| **g != 0).filter_map(|(c, _)| char::from_u32(*c))
+    }
+
     pub fn glyph_for(&self, c: char) -> u32 {
         self.charmap.get(&(c as u32)).copied().unwrap_or(0)
     }

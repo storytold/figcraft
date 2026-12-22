@@ -135,7 +135,7 @@ fn a_variant_holds_a_sibling_but_no_loop_back_through_it() {
 }
 
 /// `doc` saved and opened again: the session and what opening it reported.
-fn reopened(doc: &Document) -> (Session, Value) {
+pub(crate) fn reopened(doc: &Document) -> (Session, Value) {
     let data = base64::engine::general_purpose::STANDARD.encode(figcraft_format::save_bytes(doc, None).unwrap());
     let mut s = Session::new();
     let r = ex(&mut s, "file.open", json!({"data": data, "name": "variants.figcraft"}));

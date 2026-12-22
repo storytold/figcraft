@@ -310,7 +310,7 @@ pub(super) fn inspect(app: &mut FigApp, ui: &mut Ui) {
     crate::dev_mode::annotations_section(app, ui, &doc, first);
     crate::dev_mode::responsive_section(app, ui, &doc, first);
     // A component's (or an instance's main component's) description and documentation link.
-    let (description, url) = figcraft_engine::components::component_docs(&doc, first);
+    let (description, url) = crate::component_panel::localized_component_docs(&doc, first);
     if !(description.is_empty() && url.is_empty()) {
         widgets::separator(ui);
         widgets::section_header(ui, tr("Component documentation"), &[], false);

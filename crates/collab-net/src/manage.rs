@@ -438,7 +438,7 @@ mod tests {
         let (_, replies) = large_publish(|mut ws| {
             let bytes = message::encode(&ServerMsg::Admin(Box::new(AdminReply::Done))).unwrap();
             ws.send(Message::Binary(Bytes::from(bytes))).unwrap();
-            let _ = ws.read();
+            let _close = ws.read();
         })
         .unwrap();
         assert_eq!(replies, vec![AdminReply::Done]);
