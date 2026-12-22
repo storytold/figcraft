@@ -47,6 +47,7 @@ fn open_menu(u: &mut Ui) -> Vec<String> {
 
 #[test]
 fn a_command_rows_menu_assigns_removes_and_resets_its_shortcut() {
+    let _keys = crate::shortcuts_tests::user_keys();
     let mut u = Ui::new(Session::new());
     assert!(key_of(ID).is_none() && !is_custom(ID), "{ID} has no key by default");
 

@@ -18,14 +18,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "variable.export",
             "Export variables",
-            "{collections? [ids or names; default every collection of this file, not library copies], format? (json (default): the local variables JSON that variable.import reads, colour calculations as the colour they show in each mode with other collections in their default modes | css: custom properties, the default mode on :root and each other mode on [data-<collection>=\"<mode>\"], colour calculations as the colour they show in that mode with other collections in their default modes; numbers in px unless layers or scopes use them as opacity or font weight | tailwind: a Tailwind CSS v4 stylesheet, the default mode as an @theme block named the way inspect.code's tailwind utilities read them: --color-*, --radius-*, --text-*, --spacing-*, --font-*, unique per file; each other mode as in css; colour calculations as the colour they show in that mode, other collections in their default modes) | dart: a Dart file for Flutter, a class of constants per collection and mode (Color, double, String, bool), aliases and colour calculations resolved | uno: a C# file for Uno Platform, a ResourceDictionary class whose Light and Dark theme dictionaries hold the collections of two or more modes (each theme the mode of its name, else the first mode the other theme doesn't take; other modes left out with a warning) and which holds collections of one mode itself (a variable of one that reads a themed variable goes in both themes); colours as SolidColorBrush and corner radii as CornerRadius (other numbers double, strings string, booleans bool); keys are PascalCase variable names unique per file; aliases and colour calculations resolved in each theme; warnings name what was left out or cut | dtcg: design tokens in the DTCG format (2025.10), a group per collection and a token per variable (color, dimension in px or number where layers use it unitless, aliases as {group.token}, colour calculations as the colour they show), strings, booleans and every mode's value under $extensions, which variable.import reads back), mode? (dtcg: the mode whose values are the tokens' $value, by name; collections without it, and every collection by default, in their default mode), path? (write it there)}  → {text, warnings? (dtcg, uno: what was left out)}, or {path, warnings?} when written; the json format adds a top-level `textStyles` array (this file's text styles as style.list returns them, `bound` holding the ids `meta.variables` is keyed by), a FigCraft extension beside the REST-compatible `meta`",
+            "{collections? [ids or names; default every collection of this file, not library copies], format? (json (default): the local variables JSON that variable.import reads, colour calculations as the colour they show in each mode with other collections in their default modes | css: custom properties, the default mode on :root and each other mode on [data-<collection>=\"<mode>\"], colour calculations as the colour they show in that mode with other collections in their default modes; numbers in px unless layers or scopes use them as opacity or font weight | tailwind: a Tailwind CSS v4 stylesheet, the default mode as an @theme block named the way inspect.code's tailwind utilities read them: --color-*, --radius-*, --text-*, --spacing-*, --font-*, unique per file; each other mode as in css; colour calculations as the colour they show in that mode, other collections in their default modes) | dart: a Dart file for Flutter, a class of constants per collection and mode (Color, double, String, bool), aliases and colour calculations resolved | uno: a C# file for Uno Platform, a ResourceDictionary class whose Light and Dark theme dictionaries hold the collections of two or more modes (each theme the mode of its name, else the first mode the other theme doesn't take; other modes left out with a warning) and which holds collections of one mode itself (a variable of one that reads a themed variable goes in both themes); colours as SolidColorBrush and corner radii as CornerRadius (other numbers double, strings string, booleans bool); keys are PascalCase variable names unique per file; aliases and colour calculations resolved in each theme; warnings name what was left out or cut | dtcg: design tokens in the DTCG format (2025.10), a group per collection and a token per variable (color, dimension in px or number where layers use it unitless, aliases as {group.token}, colour calculations as the colour they show), strings, booleans and every mode's value under $extensions, which variable.import reads back), mode? (dtcg: the mode whose values are the tokens' $value, by name; collections without it, and every collection by default, in their default mode), path? (write it there)}  → {text, warnings? (what was left out: easing variables, which only FigCraft files hold, and in dtcg and uno what else the warnings name)}, or {path, warnings?} when written; the json format adds a top-level `textStyles` array (this file's text styles as style.list returns them, `bound` holding the ids `meta.variables` is keyed by), a FigCraft extension beside the REST-compatible `meta`",
             false,
             export
         ),
         spec!(
             "variable.import",
             "Import variables",
-            "{variables (the local variables JSON, as variable.export writes it: an object, JSON text or a path to a regular file of at most 256 MiB; `variableCollections` and `variables` under `meta` or at the top level; a top-level `textStyles` array, a FigCraft extension, adds this file's text styles by name with their variable bindings re-pointed; or design tokens in the DTCG format, read when it holds a `$value`: each top-level group a collection, top-level tokens one named Tokens, each token a variable named by its path; color, dimension (px, rem at 16 px), number, fontWeight, duration (ms), fontFamily, strings, booleans and aliases, the modes variable.export lists under $extensions, else this file's collection's default mode; composite tokens are skipped with a warning)}  collections join this file's collection of the same name (values by mode name; new modes and variables are added, a variable of another type is skipped), others are added  → {collections (added), variables (added), updated, styles {added, updated}, warnings (also when it holds no variables, or fewer than its collections list)}",
+            "{variables (the local variables JSON, as variable.export writes it: an object, JSON text or a path to a regular file of at most 256 MiB; `variableCollections` and `variables` under `meta` or at the top level; a top-level `textStyles` array, a FigCraft extension, adds this file's text styles by name with their variable bindings re-pointed; or design tokens in the DTCG format, read when it holds a `$value`: each top-level group a collection, top-level tokens one named Tokens, each token a variable named by its path; color, dimension (px, rem at 16 px), number, fontWeight, duration (ms), fontFamily, strings, booleans and aliases, the modes variable.export lists under $extensions, else this file's collection's default mode; composite tokens are skipped with a warning), collection? (a collection of this file, id or name; with mode), mode? (its mode, id or name: every value goes into that one mode, from each of the file's collections' mode of that name, else its first mode; variables join that collection's by name, new ones are added, text styles aren't read; in an extended collection a value other than the inherited one becomes that mode's override and the inherited value clears it)}  without collection, collections join this file's collection of the same name (values by mode name; new modes and variables are added, a variable of another type is skipped), others are added  → {collections (added), variables (added), updated, styles {added, updated}, warnings (also when it holds no variables, or fewer than its collections list)}",
             true,
             import
         ),
@@ -45,7 +45,8 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let pretty = |v: &Value| serde_json::to_string_pretty(v).map_err(|e| EngineError::Other(e.to_string()));
     let mut warnings = Vec::new();
-    let text = match string(p, "format").as_deref().unwrap_or("json") {
+    let format = string(p, "format").unwrap_or_else(|| "json".into());
+    let text = match format.as_str() {
         "json" => {
             let mut out = figcraft_format::rest::export_variables(&doc.variables, &colls);
             if let Value::Object(m) = &mut out {
@@ -67,6 +68,17 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         }
         _ => return Err(bad(cmd, "format: json|css|tailwind|dart|uno|dtcg")),
     };
+    // Design tokens name their own; the other formats have no easing type at all.
+    if format != "dtcg" {
+        let ids: BTreeSet<&str> = colls.iter().map(|c| c.id.as_str()).collect();
+        warnings.extend(
+            doc.variables
+                .variables
+                .iter()
+                .filter(|v| v.kind == figcraft_doc::VariableType::Easing && ids.contains(v.collection.as_str()))
+                .map(|v| format!("`{}` was left out: easing variables have no {format} form", v.name)),
+        );
+    }
     let mut out = match string(p, "path") {
         Some(path) => {
             super::file::write(&path, text.as_bytes())?;
@@ -231,7 +243,7 @@ fn css(doc: &Document, colls: &[&Collection], tailwind: bool) -> String {
                         Some(t) => format!("var({})", name(t)),
                         None => continue,
                     },
-                    Some(VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. }) | None => continue,
+                    Some(VariableValue::Easing(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. }) | None => continue,
                 };
                 out.push_str(&format!("  {}: {value};\n", name(v)));
             }
@@ -442,7 +454,8 @@ fn uno(doc: &Document, colls: &[&Collection], warnings: &mut Vec<String>) -> Str
         |out: &mut String, c: &Collection, m: &Mode| out.push_str(&format!("        // {} · {}\n", comment_name(&c.name), comment_name(&m.name)));
     let (mut plain, mut themed) = (String::new(), [String::new(), String::new()]);
     for c in colls {
-        let in_c = || vars.variables.iter().filter(|v| v.collection == c.id);
+        // Easing variables are named once by the export, not per theme.
+        let in_c = || vars.variables.iter().filter(|v| v.collection == c.id && v.kind != figcraft_doc::VariableType::Easing);
         if let Some(pair) = uno_themes(c) {
             for (t, m) in pair.iter().enumerate() {
                 header(&mut themed[t], c, m);
@@ -502,15 +515,36 @@ fn uno(doc: &Document, colls: &[&Collection], warnings: &mut Vec<String>) -> Str
     out
 }
 
+/// The destination collection, mode and mode name when importing into one column.
+fn import_target(doc: &Document, p: &Value) -> Result<Option<(CollectionId, ModeId, String)>> {
+    let cmd = "variable.import";
+    match p.get("collection") {
+        Some(c) => {
+            let c = c.as_str().ok_or_else(|| bad(cmd, "`collection`: a collection id or name"))?;
+            let coll = doc.variables.collection(c).filter(|x| !is_remote_collection(doc, &x.id)).ok_or_else(|| bad(cmd, "no such collection"))?;
+            let m =
+                p.get("mode").and_then(Value::as_str).and_then(|m| coll.find_mode(m)).ok_or_else(|| bad(cmd, "`mode`: a mode of the collection"))?;
+            Ok(Some((coll.id.clone(), m.id.clone(), m.name.clone())))
+        }
+        None if p.get("mode").is_some() => Err(bad(cmd, "`mode` needs a `collection`")),
+        None => Ok(None),
+    }
+}
+
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "variable.import";
     let v = super::file::variables_param(cmd, p, true)?
         .ok_or_else(|| bad(cmd, "`variables` (the variables JSON: an object, JSON text or a path) required"))?;
     let doc = s.doc_mut()?;
+    let target = import_target(doc, p)?;
     let tokens = figcraft_format::dtcg::is_tokens(&v);
     let read = if tokens {
-        // A collection that lists no modes fills the default mode of this file's collection of its name.
-        let default_mode = |name: &str| doc.variables.collections.iter().find(|c| c.name == name)?.modes.first().map(|m| m.name.clone());
+        // A collection that lists no modes fills the target mode, else the default mode of this
+        // file's collection of its name.
+        let default_mode = |name: &str| match &target {
+            Some((_, _, mode)) => Some(mode.clone()),
+            None => doc.variables.collections.iter().find(|c| c.name == name)?.modes.first().map(|m| m.name.clone()),
+        };
         figcraft_format::dtcg::import(&v, doc.color_profile, &default_mode)
     } else {
         figcraft_format::rest::read_variables(&v)
@@ -520,6 +554,13 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let mut colls: BTreeMap<CollectionId, (CollectionId, BTreeMap<ModeId, ModeId>)> = BTreeMap::new();
     let mut added_colls = 0usize;
     for c in &src.collections {
+        if let Some((cid, mid, name)) = &target {
+            // Every collection's mode of the target's name, else its first, fills the target mode.
+            if let Some(m) = c.modes.iter().find(|m| m.name == *name).or(c.modes.first()) {
+                colls.insert(c.id.clone(), (cid.clone(), BTreeMap::from([(m.id.clone(), mid.clone())])));
+            }
+            continue;
+        }
         // Never a library copy (read-only) or an extended collection (its modes are inherited).
         let same = doc.variables.collections.iter().find(|x| x.name == c.name && x.extends.is_none() && !is_remote_collection(doc, &x.id));
         let cid = match same.map(|x| x.id.clone()) {
@@ -555,6 +596,12 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             modes.insert(m.id.clone(), mid);
         }
         colls.insert(c.id.clone(), (cid, modes));
+    }
+    if target.is_some() {
+        let mut names = BTreeSet::new();
+        if let Some(v) = src.variables.iter().find(|v| colls.contains_key(&v.collection) && !names.insert(&v.name)) {
+            return Err(bad(cmd, format!("ambiguous import: multiple source variables named `{}` target the same mode", v.name)));
+        }
     }
     // Every variable's id here first (aliases point at any of them), then the values.
     let mut ids: BTreeMap<VariableId, VariableId> = BTreeMap::new();
@@ -604,7 +651,19 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 other => other.clone(),
             };
+            // An inherited variable's value: the parent's resets the override, any other overrides it.
+            let vars = &doc.variables;
+            let inherited = vars
+                .get_by_id(local)
+                .and_then(|x| x.extends.as_ref())
+                .and_then(|e| vars.get_by_id(e))
+                .map(|parent| parent.values.get(lm) == Some(&val));
             if let Some(slot) = doc.variables.variables.iter_mut().find(|x| x.id == *local) {
+                if inherited == Some(true) {
+                    slot.overrides.remove(lm);
+                } else if inherited == Some(false) {
+                    slot.overrides.insert(lm.clone());
+                }
                 slot.values.insert(lm.clone(), val);
             }
         }
@@ -619,7 +678,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    let (styles_added, styles_updated) = match v.get("textStyles").filter(|_| !tokens) {
+    let (styles_added, styles_updated) = match v.get("textStyles").filter(|_| !tokens && target.is_none()) {
         Some(entries) => import_text_styles(doc, entries, &ids, &mut warnings),
         None => (0, 0),
     };

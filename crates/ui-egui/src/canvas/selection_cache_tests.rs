@@ -252,3 +252,214 @@ fn the_align_buttons_are_off_for_a_layer_in_an_auto_layout_flow() {
     assert!(!pv.can_align, "Align is greyed out");
     assert!(pv.align_blocked, "and the tip says the frame places the layer");
 }
+
+#[test]
+fn scale_handles_follow_each_displayed_fill_while_the_next_render_is_pending() {
+    use super::zoom_preview_tests::{job, view_at};
+    use crate::render_worker::render_now;
+
+    let (mut app, ctx, ids) = setup();
+    let id = ids[0];
+    app.set_props(&[id], json!({"fill": "#ff0000"}));
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    app.session.execute("tool.scale", &json!({})).unwrap();
+    let render = |app: &FigApp| {
+        let ds = app.session.ds().unwrap();
+        let mut job = job(&ds.doc, ds.page, ds.uid, view_at((50.0, 50.0), 1.0, 200, 200));
+        job.scale_hint = app.session.tool.overlay.scale;
+        render_now(&job).unwrap()
+    };
+    let assert_handle = |app: &FigApp, corner| {
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            overlays(app, ui.painter(), &Tokens::light());
+        });
+        out.textures_delta.clear();
+        assert!(
+            out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect.center() == corner && r.fill == Color32::WHITE)),
+            "the bottom-right handle stays on the displayed fill"
+        );
+        out.shapes
+    };
+    let corner = |app: &FigApp| {
+        let b = app.session.doc().unwrap().world_bounds(id).unwrap();
+        app.to_screen(b.x1, b.y1)
+    };
+    let fill_corner = |app: &FigApp, image: &crate::render_worker::Done| {
+        let pixels = image.image.whole().unwrap();
+        let last = pixels.pixels.iter().rposition(|c| *c == Color32::RED).expect("red rectangle");
+        let x = (last % pixels.size[0] + 1) as f64;
+        let y = (last / pixels.size[0] + 1) as f64;
+        app.to_screen(image.view.origin.0 + x / image.view.scale, image.view.origin.1 + y / image.view.scale)
+    };
+    let mut image = render(&app);
+    app.session.pointer(&PointerEvent::at(PointerKind::Down, 50.0, 50.0, 1.0)).unwrap();
+    for (next, release) in [(100.0, false), (75.0, true)] {
+        let shown = fill_corner(&app, &image);
+        app.canvas.take_render(&ctx, image, egui::TextureOptions::LINEAR);
+        app.session.pointer(&PointerEvent::at(PointerKind::Move, next, next, 1.0)).unwrap();
+        assert_ne!(shown, corner(&app));
+        assert_handle(&app, shown);
+        image = render(&app);
+        if release {
+            app.session.pointer(&PointerEvent::at(PointerKind::Up, next, next, 1.0)).unwrap();
+            assert_handle(&app, shown);
+            let alt = egui::Modifiers::ALT;
+            super::input::send(&mut app, &ctx, PointerKind::Down, shown, &alt);
+            assert_handle(&app, shown);
+            app.session.ds_mut().unwrap().view.snap_objects = false;
+            let before = corner(&app);
+            let to = shown - vec2(10.0, 10.0);
+            super::input::send(&mut app, &ctx, PointerKind::Move, to, &alt);
+            let active = app.session.tool.overlay.scale.expect("pressing the displayed corner scales again");
+            let retained = app.canvas.tex_scale.unwrap();
+            assert_eq!(retained.factor, 2.0);
+            assert_ne!(active.pivot, retained.pivot);
+            let shapes = assert_handle(&app, shown);
+            assert!(!shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().ends_with(" · 2x"))));
+            let pivot = app.to_screen(active.pivot[0], active.pivot[1]);
+            assert!(shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.center == pivot && c.fill == Color32::WHITE)));
+            super::input::send(&mut app, &ctx, PointerKind::Up, to, &alt);
+            assert!(corner(&app).x < before.x, "an inward drag shrinks the committed rectangle");
+            image = render(&app);
+        }
+    }
+    app.canvas.take_render(&ctx, image, egui::TextureOptions::LINEAR);
+    assert_handle(&app, corner(&app));
+}
+
+#[test]
+fn scale_snap_guides_wait_for_the_snapped_frame() {
+    use super::zoom_preview_tests::{job, view_at};
+    use crate::render_worker::render_now;
+
+    let (mut app, ctx, ids) = setup();
+    app.session.execute("select.set", &json!({"ids": [ids[0]]})).unwrap();
+    app.session.execute("tool.scale", &json!({})).unwrap();
+    app.session.ds_mut().unwrap().view.snap_objects = true;
+    let show_frame = |app: &mut FigApp| {
+        let ds = app.session.ds().unwrap();
+        let job = job(&ds.doc, ds.page, ds.uid, view_at((50.0, 50.0), 1.0, 200, 200));
+        app.canvas.take_render(&ctx, render_now(&job).unwrap(), egui::TextureOptions::LINEAR);
+    };
+    let has_guide = |app: &FigApp| {
+        let t = Tokens::light();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            overlays(app, ui.painter(), &t);
+        });
+        out.textures_delta.clear();
+        out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::LineSegment { stroke, .. } if stroke.color == t.guide))
+    };
+    show_frame(&mut app);
+    app.session.pointer(&PointerEvent::at(PointerKind::Down, 50.0, 50.0, 1.0)).unwrap();
+    app.session.pointer(&PointerEvent::at(PointerKind::Move, 80.0, 80.0, 1.0)).unwrap();
+    assert!(!app.session.tool.overlay.guides.is_empty(), "the corner snapped to the next rectangle");
+    assert!(!has_guide(&app), "the displayed corner has not reached the target");
+    show_frame(&mut app);
+    assert!(has_guide(&app), "the guide appears with the snapped corner");
+}
+
+#[test]
+fn scale_handles_follow_a_restored_page_and_its_zoom_preview() {
+    use super::zoom_preview_tests::{job, view_at};
+    use crate::render_worker::{preview_with, render_now};
+
+    let (mut app, ctx, ids) = setup();
+    let id = ids[0];
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    app.session.execute("tool.scale", &json!({})).unwrap();
+    let at = |app: &FigApp, zoom| {
+        let ds = app.session.ds().unwrap();
+        job(&ds.doc, ds.page, ds.uid, view_at((50.0, 50.0), zoom, 200, 200))
+    };
+    let old = at(&app, 2.0);
+    app.canvas.take_render(&ctx, render_now(&old).unwrap(), egui::TextureOptions::LINEAR);
+    let before = boxes(&app, &ctx);
+    for (kind, xy) in [(PointerKind::Down, 50.0), (PointerKind::Move, 100.0), (PointerKind::Up, 100.0)] {
+        app.session.pointer(&PointerEvent::at(kind, xy, xy, 1.0)).unwrap();
+    }
+    app.canvas.switch_to((old.uid, NodeId(old.page.0 + 100)));
+    app.canvas.switch_to((old.uid, old.page));
+    assert_eq!(boxes(&app, &ctx), before, "the cached page still shows the original rectangle");
+
+    let wide = at(&app, 1.0);
+    let coarse = preview_with(&wide, &mut Default::default()).unwrap();
+    app.canvas.take_render(&ctx, coarse, egui::TextureOptions::LINEAR);
+    assert!(app.canvas.sharper().is_none(), "the old sharp rectangle must not cover the scaled preview");
+    let scaled = boxes(&app, &ctx);
+    assert_ne!(scaled, before);
+    app.canvas.take_render(&ctx, render_now(&wide).unwrap(), egui::TextureOptions::LINEAR);
+    assert_eq!(boxes(&app, &ctx), scaled);
+}
+
+#[test]
+fn scale_discards_old_surround_strips_when_the_main_fill_shrinks() {
+    use super::zoom_preview_tests::{job, view_at};
+    use crate::render_worker::{Surround, render_now};
+
+    let (mut app, ctx, ids) = setup();
+    let id = ids[0];
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    app.session.execute("tool.scale", &json!({})).unwrap();
+    let at = |app: &FigApp| {
+        let ds = app.session.ds().unwrap();
+        job(&ds.doc, ds.page, ds.uid, view_at((15.0, 15.0), 1.0, 40, 40))
+    };
+    app.canvas.rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(40.0, 40.0));
+    let view = &mut app.session.ds_mut().unwrap().view;
+    (view.cx, view.cy, view.vw, view.vh, view.zoom) = (15.0, 15.0, 40.0, 40.0, 1.0);
+    assert!(!app.canvas.rect.contains(app.to_screen(45.0, 45.0)));
+    let mut surround = Surround::default();
+    let old = at(&app);
+    app.canvas.take_render(&ctx, render_now(&old).unwrap(), egui::TextureOptions::LINEAR);
+    app.canvas.take_surround(&ctx, surround.render(&old).unwrap());
+    app.session.ds_mut().unwrap().view.snap_objects = false;
+    for (kind, xy) in [(PointerKind::Down, 50.0), (PointerKind::Move, 25.0), (PointerKind::Up, 25.0)] {
+        app.session.pointer(&PointerEvent::at(kind, xy, xy, 1.0)).unwrap();
+    }
+    app.session.ds_mut().unwrap().view.zoom = 0.5;
+    let strip = app.to_screen(45.0, 45.0);
+    assert!(app.canvas.rect.contains(strip));
+    assert!(app.session.doc().unwrap().world_bounds(id).unwrap().x1 < 45.0);
+    assert!(super::surround_image(&app, 1.0).unwrap().1.contains(strip), "the old surround covers the exposed fill");
+    let scaled = at(&app);
+    app.canvas.take_render(&ctx, render_now(&scaled).unwrap(), egui::TextureOptions::LINEAR);
+    assert!(super::surround_image(&app, 1.0).is_none(), "the scaled fill cannot show the old strip");
+    app.canvas.take_surround(&ctx, surround.render(&scaled).unwrap());
+    assert!(super::surround_image(&app, 1.0).unwrap().1.contains(strip));
+}
+
+#[test]
+fn a_distant_edit_keeps_surround_pixels_visible_after_a_pan() {
+    use super::zoom_preview_tests::{job, view_at};
+    use crate::render_worker::Worker;
+    use std::time::{Duration, Instant};
+
+    figcraft_text::scan_system_fonts();
+    let (mut app, ctx, ids) = setup();
+    app.canvas.rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(40.0, 40.0));
+    let view = &mut app.session.ds_mut().unwrap().view;
+    (view.cx, view.cy, view.vw, view.vh, view.zoom) = (15.0, 15.0, 40.0, 40.0, 1.0);
+    let mut worker = Worker::new(ctx.clone());
+    let mut render = |app: &mut FigApp| {
+        let ds = app.session.ds().unwrap();
+        worker.submit(job(&ds.doc, ds.page, ds.uid, view_at((15.0, 15.0), 1.0, 40, 40)));
+        let start = Instant::now();
+        while worker.in_flight() {
+            assert!(start.elapsed() < Duration::from_secs(60), "render timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let main = worker.poll().unwrap();
+        assert!(Arc::ptr_eq(&main.doc, &ds.doc));
+        app.canvas.take_render(&ctx, main, egui::TextureOptions::LINEAR);
+        if let Some(around) = worker.surround() {
+            app.canvas.take_surround(&ctx, around);
+        }
+    };
+    render(&mut app);
+    app.set_props(&[ids[3]], json!({"x": 250}));
+    render(&mut app);
+    app.session.ds_mut().unwrap().view.cx += 15.0;
+    let strip = app.to_screen(45.0, 15.0);
+    assert!(app.canvas.rect.contains(strip));
+    assert!(super::surround_image(&app, 1.0).is_some_and(|(_, rect)| rect.contains(strip)));
+}

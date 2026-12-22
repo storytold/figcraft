@@ -209,8 +209,14 @@ fn after_a_crash_unsaved_documents_come_back_beside_the_restored_tabs_and_a_quit
     let mut killed = next(&dir);
     assert_eq!(recover(&recovery, &mut killed), 2);
     assert_eq!(start_session(Some(&dir), &mut killed, false), Start::Restore);
-    assert_eq!(killed.docs.iter().filter(|d| d.is_dirty() && d.path.is_none()).count(), 2, "the recovered copies, unsaved");
-    assert_eq!(killed.docs.iter().filter(|d| d.path.as_deref() == Some(paths[0].as_str()) && !d.is_dirty()).count(), 1, "the tab, as saved");
+    // A's copy is A's tab, unsaved and saving to A (#3470); the document never saved has no path.
+    assert_eq!(killed.docs.len(), 2, "no second tab of A beside its copy");
+    assert_eq!(killed.docs.iter().filter(|d| d.is_dirty() && d.path.is_none()).count(), 1, "Scratch, unsaved");
+    let a = killed.docs.iter().position(|d| d.path.as_deref() == Some(paths[0].as_str())).expect("A's tab");
+    assert!(killed.docs[a].is_dirty(), "with the change it had");
+    killed.active = a;
+    killed.execute("file.save", &json!({})).expect("saves to A without asking where");
+    assert!(!killed.ds().unwrap().is_dirty());
     mark_restoring(&dir, false);
     // A normal quit instead (Don't save was the answer, or there was nothing to ask): the
     // copies go, and the saved file is all that comes back. (This run takes back the folder the

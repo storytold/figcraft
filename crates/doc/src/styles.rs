@@ -1,5 +1,6 @@
 //! Shared styles and variables.
 
+use crate::anim::motion::ClipStyle;
 use crate::props::{Effect, LayoutGrid};
 use crate::text::{ParagraphStyle, TextStyle};
 use figcraft_color::{Color, Paint};
@@ -30,6 +31,10 @@ pub enum StyleKind {
     Grid {
         grids: Vec<LayoutGrid>,
     },
+    /// A Motion clip's kind, timing and easing; clips link to it by their own `style`.
+    Animation {
+        animation: ClipStyle,
+    },
 }
 
 impl StyleKind {
@@ -39,6 +44,7 @@ impl StyleKind {
             StyleKind::Text { .. } => "text",
             StyleKind::Effect { .. } => "effect",
             StyleKind::Grid { .. } => "grid",
+            StyleKind::Animation { .. } => "animation",
         }
     }
 }
@@ -84,6 +90,8 @@ pub enum VariableType {
     Number,
     String,
     Boolean,
+    /// An animation curve, for an interaction's easing (FigCraft's own: other formats have none).
+    Easing,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -93,6 +101,7 @@ pub enum VariableValue {
     Number(f64),
     String(String),
     Boolean(bool),
+    Easing(crate::proto::Easing),
     Alias(VariableId),
     /// The referenced colour with its alpha channel replaced (a "50% variant"). Replace rather
     /// than scale: applying it twice is the same value (stable under editing the opacity or the
@@ -149,6 +158,7 @@ impl VariableValue {
             VariableType::Number => VariableValue::Number(0.0),
             VariableType::String => VariableValue::String(String::new()),
             VariableType::Boolean => VariableValue::Boolean(true),
+            VariableType::Easing => VariableValue::Easing(crate::proto::Easing::default()),
         }
     }
 
@@ -161,6 +171,7 @@ impl VariableValue {
             VariableValue::Number(_) => Some(VariableType::Number),
             VariableValue::String(_) => Some(VariableType::String),
             VariableValue::Boolean(_) => Some(VariableType::Boolean),
+            VariableValue::Easing(_) => Some(VariableType::Easing),
             VariableValue::Alias(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => None,
         }
     }
@@ -185,6 +196,7 @@ impl VariableValue {
             VariableValue::Number(n) => crate::text::trim_num(*n),
             VariableValue::String(s) => s.clone(),
             VariableValue::Boolean(b) => b.to_string(),
+            VariableValue::Easing(e) => e.label().to_string(),
             VariableValue::Alias(a) => format!("→ {}", name(a)),
             VariableValue::ColorAlpha { variable, opacity } => format!("α {}% · {}", percent(*opacity), name(variable)),
             VariableValue::ColorMix { from, to, t } => format!("{} + {} @ {}%", operand(from), operand(to), percent(*t)),
@@ -329,7 +341,7 @@ pub fn scopes_for(kind: VariableType) -> &'static [(&'static str, &'static str)]
             ("EFFECT_COLOR", "Effects"),
         ],
         VariableType::String => &[("TEXT_CONTENT", "Text content"), ("FONT_FAMILY", "Font family"), ("FONT_STYLE", "Font style")],
-        VariableType::Boolean => &[],
+        VariableType::Boolean | VariableType::Easing => &[],
     }
 }
 
@@ -360,6 +372,7 @@ impl VariableType {
             VariableType::Number => "number",
             VariableType::String => "string",
             VariableType::Boolean => "boolean",
+            VariableType::Easing => "easing",
         }
     }
 }

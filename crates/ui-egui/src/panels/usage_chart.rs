@@ -55,14 +55,18 @@ pub(crate) fn series(period: &Value, row: &Value) -> Vec<Week> {
         .collect()
 }
 
+/// The first day of the week starting at `start` (seconds since 1970 UTC), as YYYY-MM-DD.
+pub(crate) fn week_day(start: u64) -> String {
+    i64::try_from(start).ok().and_then(|t| chrono::DateTime::from_timestamp(t, 0)).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default()
+}
+
 /// The label of the week `w`: its first day and its counts.
 pub(crate) fn week_label(w: &Week) -> String {
-    let day = i64::try_from(w.start).ok().and_then(|t| chrono::DateTime::from_timestamp(t, 0)).map(|d| d.format("%Y-%m-%d").to_string());
     let counts = trf(
         "{insertions} · {detachments}",
         &[("insertions", &trn("{n} inserted", w.inserted as usize, &[])), ("detachments", &trn("{n} detached", w.detached as usize, &[]))],
     );
-    trf("Week of {date}: {counts}", &[("date", &day.unwrap_or_default()), ("counts", &counts)])
+    trf("Week of {date}: {counts}", &[("date", &week_day(w.start)), ("counts", &counts)])
 }
 
 /// Draw the chart of `weeks` for the row `name`, `w` wide; `id` keeps the week the keyboard is on.

@@ -4,7 +4,14 @@ fn pending(styles: &[&str]) -> FontDb {
     let mut db = FontDb::default();
     let entries = styles
         .iter()
-        .map(|s| Pending { path: format!("no-such-dir/{s}.ttf").into(), index: 0, style: (*s).into(), postscript: None, local: None })
+        .map(|s| Pending {
+            path: format!("no-such-dir/{s}.ttf").into(),
+            index: 0,
+            style: (*s).into(),
+            postscript: None,
+            local: None,
+            variable: false,
+        })
         .collect();
     db.pending.insert("cjk ui".into(), ("CJK UI".into(), entries));
     db
@@ -306,7 +313,8 @@ fn the_suite_font_store_is_scanned() {
 /// A rescan offers new families and the styles installed since, and never a file twice.
 #[test]
 fn a_rescan_offers_fonts_installed_since() {
-    let entry = |s: &str| Pending { path: format!("no-such-dir/{s}.ttf").into(), index: 0, style: s.into(), postscript: None, local: None };
+    let entry =
+        |s: &str| Pending { path: format!("no-such-dir/{s}.ttf").into(), index: 0, style: s.into(), postscript: None, local: None, variable: false };
     let mut db = pending(&["Regular"]);
     let found = |fams: &[(&str, &[&str])]| -> BTreeMap<String, (String, Vec<Pending>)> {
         fams.iter().map(|(f, styles)| (f.to_lowercase(), ((*f).to_string(), styles.iter().map(|s| entry(s)).collect()))).collect()
@@ -353,7 +361,8 @@ fn the_scan_offers_an_embedded_familys_installed_styles() {
     face.instances.clear();
     let mut db = FontDb::default();
     db.add(face);
-    let entry = |s: &str| Pending { path: format!("no-such-dir/{s}.ttf").into(), index: 0, style: s.into(), postscript: None, local: None };
+    let entry =
+        |s: &str| Pending { path: format!("no-such-dir/{s}.ttf").into(), index: 0, style: s.into(), postscript: None, local: None, variable: false };
     let found =
         |family: &str, styles: &[&str]| BTreeMap::from([(family.to_lowercase(), (family.to_string(), styles.iter().map(|s| entry(s)).collect()))]);
     db.merge_scan(found("Brand Sans", &["Regular", "SemiBold", "Medium"]));
@@ -439,7 +448,7 @@ fn apple_system_font_names_find_the_system_font() {
         "system font".into(),
         (
             "System Font".into(),
-            vec![Pending { path: "no-such-dir/SFNS.ttf".into(), index: 0, style: "Regular".into(), postscript: None, local: None }],
+            vec![Pending { path: "no-such-dir/SFNS.ttf".into(), index: 0, style: "Regular".into(), postscript: None, local: None, variable: false }],
         ),
     );
     for name in ["SF Pro", "SF Pro Text", "SF Pro Display", "SF UI Text", "SF UI Display", ".SF NS Text", "San Francisco"] {
@@ -583,6 +592,7 @@ fn faces_by_postscript_name() {
                 style: "Bold".into(),
                 postscript: Some("BrandSans-Bold".into()),
                 local: None,
+                variable: false,
             }],
         ),
     );
@@ -621,8 +631,17 @@ fn every_embeddable_script_face_is_a_document_fallback() {
     for face in [
         "Noto Sans Arabic",
         "Noto Sans Thai",
+        "Noto Sans Lao",
         "Noto Sans Hebrew",
         "Noto Sans Devanagari",
+        "Noto Sans Bengali",
+        "Noto Sans Gurmukhi",
+        "Noto Sans Gujarati",
+        "Noto Sans Oriya",
+        "Noto Sans Tamil",
+        "Noto Sans Telugu",
+        "Noto Sans Kannada",
+        "Noto Sans Malayalam",
         "Noto Sans Georgian",
         "Noto Sans JP",
         "Noto Sans Symbols",
@@ -704,4 +723,31 @@ fn a_collection_header_naming_billions_of_faces_loads_a_bounded_few() {
     let faces = FontDb::default().add_bytes(bytes);
     assert!(faces.len() <= 64, "{}", faces.len());
     assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
+}
+
+/// The font picker's filters: a family with a variable face is variable while only scanned too, a
+/// scanned family is installed, and a family only the app embeds isn't.
+#[test]
+fn families_are_told_variable_and_installed() {
+    let mut db = pending(&["Regular"]);
+    let face = |variable| Pending { path: "no-such-dir/v.ttf".into(), index: 0, style: "Regular".into(), postscript: None, local: None, variable };
+    db.pending.insert("brand sans".into(), ("Brand Sans".into(), vec![face(false), face(true)]));
+    assert_eq!(db.variable_families(), ["Brand Sans"]);
+    assert_eq!(db.installed_families(), ["Brand Sans", "CJK UI"]);
+    let Some(embedded) = CRAFT_FONTS.iter().find_map(|f| Face::from_bytes(FontBytes::Static(f.bytes), 0, Some(f.family), Some(f.style))) else {
+        return;
+    };
+    let family = embedded.family.clone();
+    db.add(embedded);
+    assert!(db.families().contains(&family) && !db.installed_families().contains(&family));
+}
+
+/// The scan tells a variable face from its table directory as reading the face does.
+#[test]
+fn the_scan_tells_variable_faces_as_reading_them_does() {
+    for f in CRAFT_FONTS.iter() {
+        let Some(read) = Face::from_bytes(FontBytes::Static(f.bytes), 0, None, None) else { continue };
+        let scanned = faces_in(f.bytes).first().map(|s| s.4);
+        assert_eq!(scanned, Some(read.is_variable()), "{} {}", f.family, f.style);
+    }
 }

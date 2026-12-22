@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use super::limits::Admission;
 use super::{Access, Admin, AdminReply, ClientMsg, HostInfo, IpAddr, LibraryReply, LibraryReq, PluginReply, PluginReq, Server};
 
@@ -67,6 +69,15 @@ pub trait Backend: Send + 'static {
     fn idle(&mut self, _file: &str, _server: &mut Server) -> bool {
         false
     }
+
+    /// When the backend next has something to do on its own (let go of a file it kept loaded):
+    /// the hub calls [`wake`](Self::wake) then, whether or not anyone connects.
+    fn wake_at(&self) -> Option<Instant> {
+        None
+    }
+
+    /// The time [`wake_at`](Self::wake_at) named came.
+    fn wake(&mut self) {}
 
     /// The hub is stopping: save the open files.
     fn stop(&mut self, _open: Vec<(&str, &mut Server)>) {}

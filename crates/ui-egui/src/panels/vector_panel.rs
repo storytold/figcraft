@@ -99,7 +99,9 @@ pub fn points(app: &mut FigApp, ui: &mut Ui, doc: &Document, ve: &VectorEdit) {
     }
     let Some(net) = vectoredit::network(doc, ve.id) else { return };
     let pts = vectoredit::selected_points(net, ve);
-    widgets::section_header(ui, if pts.len() > 1 { tr("Points") } else { tr("Point") }, &[], false);
+    // The selected points of every edited layer, each in its own layer's parent's coordinates.
+    let parent_pts = vectoredit::selected_parent_points(doc, ve);
+    widgets::section_header(ui, if parent_pts.len() > 1 { tr("Points") } else { tr("Point") }, &[], false);
     let col = widgets::col_width(ui.available_width());
     // Figma puts alignment first; one point is a no-op there too. The count is the engine's, so
     // selected segments' ends in any edited layer count as the commands do: the row shows even
@@ -108,18 +110,18 @@ pub fn points(app: &mut FigApp, ui: &mut Ui, doc: &Document, ve: &VectorEdit) {
     if count > 0 {
         crate::right::align_row(app, ui, crate::right::AlignTarget::Points(count), true, false, col);
     }
-    if pts.is_empty() {
+    if parent_pts.is_empty() {
         let t = crate::theme::Tokens::get(ui.ctx());
         widgets::note(ui, tr("Select points to edit their position, radius and mirroring"), t.text_secondary);
         return;
     }
     let round = |v: f64| (v * 100.0).round() / 100.0;
-    let parent_pts = vectoredit::selected_parent_points(doc, ve);
     // The value the selected points share (within 1e-6), or none: Mixed.
     let shared = |axis: fn(&figcraft_geom::Point) -> f64| {
         let first = parent_pts.first().map(axis)?;
         parent_pts.iter().all(|p| (axis(p) - first).abs() < 1e-6).then(|| round(first))
     };
+    // X and Y cover the points of every edited layer, as `vector.edit.position` does.
     widgets::sublabels(ui, tr("Position"), None);
     row(ui, 32.0, |ui| {
         let e = widgets::number_field_mixed(ui, Id::unique("vpt_x"), Lead::Text("X"), shared(|p| p.x), "", col, 1.0);
@@ -127,6 +129,11 @@ pub fn points(app: &mut FigApp, ui: &mut Ui, doc: &Document, ve: &VectorEdit) {
         let e = widgets::number_field_mixed(ui, Id::unique("vpt_y"), Lead::Text("Y"), shared(|p| p.y), "", col, 1.0);
         point_edit(app, "y", e);
     });
+    // The rest edits the active layer's points.
+    if pts.is_empty() {
+        ui.add_space(8.0);
+        return;
+    }
     if let Some(b) = vectoredit::transform::point_box(doc, ve).filter(|b| b.points.len() > 1) {
         widgets::sublabels(ui, tr("Dimensions"), None);
         row(ui, 32.0, |ui| {

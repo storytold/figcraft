@@ -92,6 +92,7 @@ fn info() -> SessionInfo {
         network: true,
         access: Access::Edit,
         view: None,
+        comment: None,
     }
 }
 

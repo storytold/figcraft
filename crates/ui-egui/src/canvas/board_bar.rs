@@ -3,7 +3,9 @@
 //! board tools' flyouts share.
 
 use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
-use figcraft_doc::{BOARD_COLORS, BoardItem, BoardShape, CodeLanguage, NodeId, NodeKind, Routing, Stamp, StrokeCap, TapePattern};
+use figcraft_doc::{
+    BOARD_COLORS, BoardItem, BoardShape, CodeLanguage, NodeId, NodeKind, Routing, StackLayout, Stamp, Sticker, StrokeCap, TapePattern,
+};
 use figcraft_engine::ToolId;
 use figcraft_engine::board::{BoardTool, MindSides, STICKY_SIZES, TEXT_SIZES};
 use figcraft_engine::board_grid::GridStyle;
@@ -21,6 +23,7 @@ pub(crate) enum Mark {
     Color(figcraft_color::Color),
     Shape(BoardShape),
     Stamp(Stamp),
+    Sticker(Sticker),
     Tape(TapePattern, figcraft_color::Color),
     Icon(Icon),
 }
@@ -33,6 +36,8 @@ pub(crate) struct Choice {
     pub mark: Mark,
     /// The tool the choice picks when it isn't the group's own.
     pub tool: Option<ToolId>,
+    /// The command it runs instead of picking a tool (More shapes opens its panel).
+    pub run: Option<&'static str>,
 }
 
 /// The choices a board tool's flyout offers.
@@ -40,7 +45,14 @@ pub(crate) fn choices(options: Options, board: &BoardTool, current: ToolId) -> V
     match options {
         Options::Colors => BOARD_COLORS
             .iter()
-            .map(|(n, c)| Choice { label: color_label(n), params: json!({"color": n}), on: board.sticky == *c, mark: Mark::Color(*c), tool: None })
+            .map(|(n, c)| Choice {
+                label: color_label(n),
+                params: json!({"color": n}),
+                on: board.sticky == *c,
+                mark: Mark::Color(*c),
+                tool: None,
+                run: None,
+            })
             .collect(),
         Options::Shapes => BoardShape::ALL
             .iter()
@@ -50,6 +62,7 @@ pub(crate) fn choices(options: Options, board: &BoardTool, current: ToolId) -> V
                 on: current != ToolId::MindMap && board.shape == *b,
                 mark: Mark::Shape(*b),
                 tool: None,
+                run: None,
             })
             .chain([Choice {
                 label: ToolId::MindMap.label(),
@@ -57,11 +70,37 @@ pub(crate) fn choices(options: Options, board: &BoardTool, current: ToolId) -> V
                 on: current == ToolId::MindMap,
                 mark: Mark::Icon(Icon::MindMap),
                 tool: Some(ToolId::MindMap),
+                run: None,
+            }])
+            // The further sets, in a panel beside the board.
+            .chain([Choice {
+                label: tr_noop("More shapes"),
+                params: json!({}),
+                on: false,
+                mark: Mark::Icon(Icon::Dots),
+                tool: None,
+                run: Some("board.moreShapes"),
             }])
             .collect(),
+        // The stamps, then the stickers the same tool places.
         Options::Stamps => Stamp::ALL
             .iter()
-            .map(|b| Choice { label: b.label(), params: json!({"stamp": b.id()}), on: board.stamp == *b, mark: Mark::Stamp(*b), tool: None })
+            .map(|b| Choice {
+                label: b.label(),
+                params: json!({"stamp": b.id()}),
+                on: board.sticker.is_none() && board.stamp == *b,
+                mark: Mark::Stamp(*b),
+                tool: None,
+                run: None,
+            })
+            .chain(Sticker::ALL.iter().map(|k| Choice {
+                label: k.label(),
+                params: json!({"sticker": k.id()}),
+                on: board.sticker == Some((*k).into()),
+                mark: Mark::Sticker(*k),
+                tool: None,
+                run: None,
+            }))
             .collect(),
         Options::Tapes => TapePattern::ALL
             .iter()
@@ -71,6 +110,7 @@ pub(crate) fn choices(options: Options, board: &BoardTool, current: ToolId) -> V
                 on: board.tape == *t,
                 mark: Mark::Tape(*t, board.tape_color),
                 tool: None,
+                run: None,
             })
             .collect(),
         Options::None => Vec::new(),
@@ -92,7 +132,7 @@ pub(crate) fn color_label(name: &str) -> &'static str {
     }
 }
 
-/// Paint `mark` in `r`: a colour chip, a shape's outline in `ink`, or a stamp badge.
+/// Paint `mark` in `r`: a colour chip, a shape's outline in `ink`, a stamp badge or a sticker.
 pub(crate) fn paint_choice(p: &egui::Painter, r: Rect, mark: &Mark, ink: Color32) {
     match mark {
         Mark::Color(c) => {
@@ -120,6 +160,14 @@ pub(crate) fn paint_choice(p: &egui::Painter, r: Rect, mark: &Mark, ink: Color32
                 s.mark().iter().filter_map(|m| figcraft_geom::BezPath::from_svg(m.d).ok().map(|b| (b, m.filled))).collect();
             let refs: Vec<(&figcraft_geom::BezPath, bool)> = parts.iter().map(|(b, f)| (b, *f)).collect();
             icons::paint_outlines(p, r, figcraft_doc::STAMP_SIZE, &refs, Color32::WHITE, 3.0);
+        }
+        Mark::Sticker(k) => {
+            // Its parts in their own colours, bottom first, as the canvas draws them.
+            for part in k.parts() {
+                if let Ok(path) = figcraft_geom::BezPath::from_svg(part.d) {
+                    icons::paint_outlines(p, r, figcraft_doc::STICKER_SIZE, &[(&path, true)], c32(part.color), 1.0);
+                }
+            }
         }
     }
 }
@@ -152,6 +200,8 @@ struct Has {
     mind: Option<MindSides>,
     /// The first selected strip of tape's pattern, and the selected strips: the pattern menu.
     tape: Option<(TapePattern, Vec<NodeId>)>,
+    /// One sticky stack selected, and how it lies: the bar ends in the stack menu.
+    stack: Option<StackLayout>,
 }
 
 /// The selected connectors' line as the bar shows it (the first one's), and their ids.
@@ -187,7 +237,7 @@ fn has(app: &FigApp) -> Option<Has> {
                 h.sticky.get_or_insert(size);
             }
             Some(BoardItem::Ink) => h.color = true,
-            Some(BoardItem::Shape { shape }) => {
+            Some(BoardItem::Shape { shape, .. }) => {
                 h.color = true;
                 h.text = true;
                 h.shape = Some(*shape);
@@ -208,7 +258,7 @@ fn has(app: &FigApp) -> Option<Has> {
                 line.branch &= c.branch;
                 line.ids.push(n.id);
             }
-            Some(BoardItem::MindNode) => {
+            Some(BoardItem::MindNode { .. }) => {
                 // A node's text takes the board colours as its colour.
                 h.color = true;
                 h.text = true;
@@ -227,8 +277,15 @@ fn has(app: &FigApp) -> Option<Has> {
                 h.color = true;
                 h.tape.get_or_insert_with(|| (*pattern, Vec::new())).1.push(n.id);
             }
+            Some(BoardItem::Stack { layout }) => {
+                // A stack's colour is its stickies'.
+                h.color = true;
+                if ds.selection.len() == 1 {
+                    h.stack = Some(*layout);
+                }
+            }
             None if ds.selection.len() == 1 && n.kind.is_shape() && figcraft_engine::cmd::image::top_image_fill(n).is_some() => h.crop = Some(n.id),
-            Some(BoardItem::Stamp { .. } | BoardItem::Link { .. }) | None => {}
+            Some(BoardItem::Stamp { .. } | BoardItem::Sticker { .. } | BoardItem::Link { .. } | BoardItem::StackCount) | None => {}
         }
     }
     h.only_lines = h.connector.is_some() && !others;
@@ -240,7 +297,8 @@ fn has(app: &FigApp) -> Option<Has> {
         || h.link.is_some()
         || h.crop.is_some()
         || h.mind.is_some()
-        || h.tape.is_some())
+        || h.tape.is_some()
+        || h.stack.is_some())
     .then_some(h)
 }
 
@@ -248,7 +306,7 @@ const CELL: f32 = 28.0;
 pub(crate) const SWATCH: f32 = 20.0;
 pub(crate) const GAP: f32 = 4.0;
 /// The room each part takes after its controls (the divider and the gap around it).
-const PART_END: f32 = 8.0;
+pub(crate) const PART_END: f32 = 8.0;
 /// The width of the colours part, without the wheel.
 pub(crate) const COLOR_PART_W: f32 = BOARD_COLORS.len() as f32 * (SWATCH + GAP) + PART_END;
 /// The sticky size menu's width: its name ("Extra large") and the chevron.
@@ -256,13 +314,15 @@ const STICKY_W: f32 = 96.0;
 /// The language menu's width: its name ("JavaScript") and the chevron.
 const LANGUAGE_W: f32 = 104.0;
 /// The Open link button's width.
-const OPEN_W: f32 = 88.0;
+pub(crate) const OPEN_W: f32 = 88.0;
 /// The Refresh preview button's width.
 const REFRESH_W: f32 = 116.0;
 /// The mind map layout menu's width: its name ("Both sides") and the chevron.
 const MIND_W: f32 = 92.0;
 /// The tape pattern menu's width: its name ("Striped tape") and the chevron.
 const TAPE_W: f32 = 104.0;
+/// The stack menu's width: its name ("Fan out") and the chevron.
+const STACK_W: f32 = 84.0;
 
 impl Has {
     /// The bar's width for these parts.
@@ -303,6 +363,9 @@ impl Has {
         }
         if self.tape.is_some() {
             w += TAPE_W + PART_END;
+        }
+        if self.stack.is_some() {
+            w += STACK_W + PART_END;
         }
         w
     }
@@ -366,6 +429,9 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         }
         if let Some((pattern, ids)) = &h.tape {
             x = tape_part(app, ui, *pattern, ids, pos2(x, cy), &t);
+        }
+        if let Some(layout) = h.stack {
+            x = stack_part(app, ui, layout, pos2(x, cy), &t);
         }
         if let Some(line) = &h.connector {
             line_part(app, ui, line, pos2(x, cy), &t);
@@ -540,11 +606,16 @@ fn language_part(app: &mut FigApp, ui: &mut Ui, language: CodeLanguage, at: Pos2
 }
 
 /// A text button of the bar at `at` (its left edge and middle), named `label`: runs `cmd` with
-/// `params` (Open link on a card, Crop image on an image).
-fn button_part(app: &mut FigApp, ui: &mut Ui, (key, label): (&str, &str), (cmd, params): (&str, serde_json::Value), at: Pos2, t: &Tokens) {
-    if text_button(ui, (at, OPEN_W), key, label, t) {
-        app.run(cmd, params);
-    }
+/// `params` (Open link on a card, Crop image on an image); whether it ran.
+pub(crate) fn button_part(
+    app: &mut FigApp,
+    ui: &mut Ui,
+    (key, label): (&str, &str),
+    (cmd, params): (&str, serde_json::Value),
+    at: Pos2,
+    t: &Tokens,
+) -> bool {
+    text_button(ui, (at, OPEN_W), key, label, t) && app.run(cmd, params).is_some()
 }
 
 /// The Refresh preview button at `at` (its left edge and middle) for link card `id`:
@@ -618,13 +689,68 @@ fn mind_part(app: &mut FigApp, ui: &mut Ui, sides: MindSides, at: Pos2, t: &Toke
             app.run("view.design", json!({}));
             ui.close();
         }
+        mind_image_items(app, ui);
     });
     divider(at.x + MIND_W)
 }
 
+/// The name the stack menu shows for `layout`.
+fn stack_label(layout: StackLayout) -> &'static str {
+    match layout {
+        StackLayout::Pile => tr_noop("Piled"),
+        StackLayout::Fan => tr_noop("Fan out"),
+    }
+}
+
+/// The sticky stack menu at `at` (its left edge and middle), showing how the selected stack lies:
+/// pile it up or fan it out (`board.stackLayout`), or spread it into a grid of loose stickies
+/// (`board.spreadStack`); where the next part starts.
+fn stack_part(app: &mut FigApp, ui: &mut Ui, layout: StackLayout, at: Pos2, t: &Tokens) -> f32 {
+    let (tip, name) = (tr("Stack"), tr(stack_label(layout)));
+    let resp = menu_button(ui, (at, STACK_W), "bb_stack", (tip, &format!("{tip} {name}")), name, t);
+    crate::right::menu_popup(&resp).show(|ui| {
+        for l in [StackLayout::Pile, StackLayout::Fan] {
+            if crate::right::menu_check(ui, l == layout, tr(stack_label(l)), "") {
+                app.run("board.stackLayout", json!({"layout": l.id()}));
+                ui.close();
+            }
+        }
+        ui.separator();
+        if crate::right::menu_check(ui, false, tr("Spread into a grid"), "") {
+            app.run("board.spreadStack", json!({}));
+            ui.close();
+        }
+    });
+    divider(at.x + STACK_W)
+}
+
+/// The layout menu's picture entries for the selected mind map node: a picture from a file above
+/// its text (`board.mindMapImage`, in place of the one it has), and Remove image when it has one.
+fn mind_image_items(app: &mut FigApp, ui: &mut Ui) {
+    let Some(node) = figcraft_engine::board::mind_node_target(&app.session) else { return };
+    let has = app.session.doc().is_ok_and(|d| figcraft_engine::board::mind_has_image(d, node));
+    ui.separator();
+    if crate::right::menu_check(ui, false, tr("Image…"), "") {
+        app.pick_file(tr("Choose image"), &crate::colorpicker::IMAGE_FILES, true, move |app, file| {
+            let mut params = json!({"id": node});
+            for key in ["path", "data"] {
+                if let Some(v) = file.get(key) {
+                    params[key] = v.clone();
+                }
+            }
+            app.run("board.mindMapImage", params);
+        });
+        ui.close();
+    }
+    if has && crate::right::menu_check(ui, false, tr("Remove image"), "") {
+        app.run("board.mindMapRemoveImage", json!({"id": node}));
+        ui.close();
+    }
+}
+
 /// A menu button of the bar at `at` (its left edge and middle) and that wide, named `tip` on hover
 /// and `spoken` to a screen reader (which starts with `tip`), showing `name` and a chevron.
-fn menu_button(ui: &mut Ui, (at, w): (Pos2, f32), key: &str, (tip, spoken): (&str, &str), name: &str, t: &Tokens) -> egui::Response {
+pub(crate) fn menu_button(ui: &mut Ui, (at, w): (Pos2, f32), key: &str, (tip, spoken): (&str, &str), name: &str, t: &Tokens) -> egui::Response {
     let r = Rect::from_min_size(pos2(at.x, at.y - CELL / 2.0), vec2(w, CELL));
     let resp = ui.interact(r, ui.scope_id().with(key), Sense::click()).on_hover_text(tip);
     a11y::menu_button(&resp, spoken, a11y::menu_open(&resp));
@@ -649,20 +775,24 @@ const WEIGHTS: [f64; 4] = [1.0, 2.0, 4.0, 6.0];
 /// A dashed connector's dashes and gaps.
 const DASHES: [f64; 2] = [8.0, 6.0];
 
+/// The connector types, as the bar and the "+" picker offer them: icon, translated name, routing.
+pub(crate) fn routings() -> [(Icon, &'static str, Routing); 3] {
+    [
+        (Icon::Line, tr("Straight"), Routing::Straight),
+        (Icon::Connector, tr("Elbow"), Routing::Elbow),
+        (Icon::CurvedConnector, tr("Curved"), Routing::Curved),
+    ]
+}
+
 /// A connector's routing (straight, elbow, curved), its start and end points and its line style at
 /// `at`, as they are now (`line`): `board.setStyle`, and the stroke's dashes and weight.
 fn line_part(app: &mut FigApp, ui: &mut Ui, line: &Line, at: Pos2, t: &Tokens) {
-    let cells = [
-        (Icon::Line, tr("Straight"), Routing::Straight, "straight"),
-        (Icon::Connector, tr("Elbow"), Routing::Elbow, "elbow"),
-        (Icon::CurvedConnector, tr("Curved"), Routing::Curved, "curved"),
-    ];
     let mut x = at.x;
     if !line.branch {
-        for (i, (icon, tip, routing, id)) in cells.into_iter().enumerate() {
+        for (i, (icon, tip, routing)) in routings().into_iter().enumerate() {
             let r = Rect::from_center_size(pos2(x + CELL / 2.0, at.y), vec2(CELL, CELL));
             if crate::toolbar::tool_cell(ui, t, r, ("bb_line", i), icon, line.routing == routing, tip).clicked() {
-                app.run("board.setStyle", json!({"style": id}));
+                app.run("board.setStyle", json!({"style": routing.id()}));
             }
             x += CELL + 2.0;
         }
@@ -884,12 +1014,13 @@ pub(crate) fn grid_settings(app: &mut FigApp, ui: &mut Ui) {
     }
 }
 
-/// The name of the person who placed the stamp under the pointer, beside it.
+/// The name of the person who placed the stamp or sticker under the pointer, beside it.
 pub fn stamp_author(app: &FigApp, painter: &egui::Painter, pointer: Option<Pos2>) {
     let (Some(at), Ok(ds)) = (pointer, app.session.ds()) else { return };
     let Some(n) = ds.hover.and_then(|h| ds.doc.node(h)) else { return };
-    let Some(BoardItem::Stamp { author, .. }) = &n.board else { return };
-    if author.is_empty() || !matches!(n.kind, NodeKind::Frame) {
+    let Some(BoardItem::Stamp { author, .. } | BoardItem::Sticker { author, .. }) = &n.board else { return };
+    // A library sticker is an instance of its component.
+    if author.is_empty() || !matches!(n.kind, NodeKind::Frame | NodeKind::Instance { .. }) {
         return;
     }
     let t = Tokens::get(painter.ctx());

@@ -1,0 +1,19 @@
+{
+  "id": "org.figcraft.examples.aod-twin",
+  "name": "AOD twin",
+  "version": "0.1.0",
+  "description": "Makes the AOD twin of the selected active dial frame: duplicates the frame next to it, deletes the copies of every layer not named time_* or date_*, and renames the copy S*_ACTIVE -> S*_AOD (or appends _AOD), as one undo step. Kept layers are copied unchanged — dimming them grey is the designer's next step.",
+  "main": "aod_twin.wasm",
+  "api": 4,
+  "permissions": {
+    "access": "write",
+    "commands": ["node.get", "node.set", "edit.duplicate", "edit.delete", "object.rename"]
+  },
+  "commands": [
+    {
+      "id": "make-twin",
+      "label": "Make AOD twin",
+      "params": []
+    }
+  ]
+}
