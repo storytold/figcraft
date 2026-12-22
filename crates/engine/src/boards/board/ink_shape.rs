@@ -215,10 +215,11 @@ fn shoelace(points: &[Point]) -> f64 {
 }
 
 /// The points to preview `path` with (page points), its curves flattened, and where each piece
-/// after the first starts among them (an arrow's head is a piece apart from its shaft).
-pub(crate) fn preview_points(path: &BezPath) -> (Vec<[f64; 2]>, Vec<usize>) {
+/// after the first starts among them (an arrow's head is a piece apart from its shaft). The points
+/// keep within `tolerance` of the curves.
+pub(crate) fn preview_points(path: &BezPath, tolerance: f64) -> (Vec<[f64; 2]>, Vec<usize>) {
     let (mut out, mut breaks) = (Vec::new(), Vec::new());
-    figcraft_geom::kurbo::flatten(path.iter(), 0.25, |el| match el {
+    figcraft_geom::kurbo::flatten(path.iter(), tolerance, |el| match el {
         PathEl::MoveTo(p) => {
             if !out.is_empty() {
                 breaks.push(out.len());
@@ -364,7 +365,7 @@ mod tests {
         let path = clean_shape(&arrow, 10.0).expect("an arrow");
         assert_eq!(lines(&path), 3, "a shaft and two wings: {path:?}");
         // The preview draws the head apart from the shaft, as the stroke will be.
-        let (points, breaks) = preview_points(&path);
+        let (points, breaks) = preview_points(&path, 0.25);
         assert_eq!(breaks.len(), 1, "{points:?} {breaks:?}");
         assert!(points[breaks[0]][0] < points[breaks[0] - 1][0], "the head's piece starts behind the tip: {points:?}");
     }

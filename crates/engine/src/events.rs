@@ -6,6 +6,7 @@
 //! document format or the undo history.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -28,6 +29,10 @@ pub struct Event {
     pub document: String,
     pub path: Option<String>,
     pub data: Value,
+    /// The file the document was read from or saved to, links resolved, when `path` still led
+    /// there as the event was recorded: what an agent's read roots are checked against. Not sent.
+    #[serde(skip)]
+    pub located: Option<PathBuf>,
 }
 
 /// What `events.poll` returns.
@@ -55,6 +60,11 @@ pub struct EventLog {
 impl EventLog {
     /// Append one event and wake every waiter.
     pub fn push(&self, kind: &str, document: &str, path: Option<&str>, data: Value) {
+        self.push_located(kind, document, path, None, data);
+    }
+
+    /// [`Self::push`] with the event's [`Event::located`] file.
+    pub fn push_located(&self, kind: &str, document: &str, path: Option<&str>, located: Option<PathBuf>, data: Value) {
         let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
         let seq = log.next.saturating_add(1);
         log.next = seq;
@@ -65,6 +75,7 @@ impl EventLog {
             document: document.to_string(),
             path: path.map(str::to_string),
             data,
+            located,
         });
         while log.events.len() > MAX_EVENTS {
             log.events.pop_front();

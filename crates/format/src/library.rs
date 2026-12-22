@@ -124,6 +124,11 @@ pub(crate) fn read(
     let available: BTreeSet<String> = own.keys().cloned().collect();
     let images = native::read_image_resources(z, used_images(&doc), &available, unpacked);
     for (hash, data) in images {
+        // A key that claims to be a content hash holds only the bytes that hash to it (as a file's
+        // own images are checked): a library can't pass other bytes off under a known key.
+        if ImageData::claims_content_hash(&hash) && crate::image_hash(&data) != hash {
+            continue;
+        }
         doc.images.insert(hash, image_data(data));
     }
     crate::restore_image_dimensions(&text, &mut doc.images)?;

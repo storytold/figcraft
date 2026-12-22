@@ -144,14 +144,15 @@ pub(super) fn resolved_alike(key: &str, v: &Kv<'static>, theirs: &Fields) -> boo
     matches!(key, "fillPaints" | "strokePaints") && theirs.iter().any(|(k, t)| *k == key && unresolved(t) == unresolved(v))
 }
 
-/// The format's name of a variable type.
-pub(super) fn resolved_type(kind: VariableType) -> &'static str {
-    match kind {
+/// The format's name of a variable type (`None`: it has no easing variables).
+pub(super) fn resolved_type(kind: VariableType) -> Option<&'static str> {
+    Some(match kind {
         VariableType::Color => "COLOR",
         VariableType::Number => "FLOAT",
         VariableType::String => "STRING",
         VariableType::Boolean => "BOOLEAN",
-    }
+        VariableType::Easing => return None,
+    })
 }
 
 /// The format's name of a variable scope (`None`: it has none).
