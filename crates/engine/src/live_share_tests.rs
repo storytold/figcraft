@@ -122,7 +122,7 @@ impl LiveLink for Link {
         let mut s = self.0.lock().unwrap();
         s.invited += 1;
         let link = format!("figcraft://join?server=wss://192.168.1.20:47900/&cert=c&file=f&token=invite{}", s.invited);
-        Ok(Invitation { id: s.invited, access, way: WayIn { url: mock_url(&link), link } })
+        Ok(Invitation { id: s.invited, access, way: WayIn { url: mock_url(&link), link }, near: None })
     }
     fn outside(&mut self, _: u64, open: bool) -> Result<u32, String> {
         let mut s = self.0.lock().unwrap();
@@ -130,11 +130,11 @@ impl LiveLink for Link {
         // As the transport numbers them: each time it is asked to open.
         Ok(s.outside.iter().filter(|on| **on).count() as u32)
     }
-    fn readdress(&mut self, _: u64, link: &str) -> Option<WayIn> {
+    fn readdress(&mut self, _: u64, link: &str) -> Option<(WayIn, Option<WayIn>)> {
         let open = self.0.lock().unwrap().outside.last() == Some(&true);
         let (from, to) = if open { ("192.168.1.20", "81.2.69.160") } else { ("81.2.69.160", "192.168.1.20") };
-        let link = link.replace(from, to);
-        Some(WayIn { url: mock_url(&link), link })
+        let way = |link: String| WayIn { url: mock_url(&link), link };
+        Some((way(link.replace(from, to)), open.then(|| way(link.replace(to, from)))))
     }
     fn answer(&mut self, session: u64, request: u32, admit: bool) -> Result<(), String> {
         let mut s = self.0.lock().unwrap();

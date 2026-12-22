@@ -191,10 +191,18 @@ pub(crate) fn reachable(addr: SocketAddr) -> SocketAddr {
     SocketAddr::new(ip, addr.port())
 }
 
-/// Where the invites of private session `h` send people: its address outside while the router lets
-/// people in, else its own.
-fn invite_server(h: &Host) -> Endpoint {
-    h.endpoint(h.outside_address().unwrap_or_else(|| reachable(h.addr())).to_string())
+/// Where `invite` to private session `h` sends people: its address outside while the router lets
+/// people in, and then its own address too, for someone on the same network (many routers don't
+/// lead people inside back in through the address outside); else its own address only.
+fn ways_in(h: &Host, invite: &Invite) -> (WayIn, Option<WayIn>) {
+    let at = |at: SocketAddr| {
+        let i = Invite { server: h.endpoint(at.to_string()), ..invite.clone() };
+        WayIn { link: i.link(), url: i.url() }
+    };
+    match h.outside_address() {
+        Some(outside) => (at(outside), Some(at(h.near_address()))),
+        None => (at(h.near_address()), None),
+    }
 }
 
 /// `server` is within one of the automation allowlist's servers (each without a query or key).
@@ -418,8 +426,9 @@ impl LiveLink for NetLink {
     fn invite(&mut self, session: SessionId, access: Access) -> Result<Invitation, String> {
         let Some(Active::Host(h)) = self.sessions.get(session) else { return Err("this app doesn't host this session".into()) };
         let (id, token) = h.invite(access)?;
-        let invite = Invite { server: invite_server(h), file: h.file().to_string(), token };
-        Ok(Invitation { id, access, way: WayIn { link: invite.link(), url: invite.url() } })
+        let invite = Invite { server: h.endpoint(h.near_address().to_string()), file: h.file().to_string(), token };
+        let (way, near) = ways_in(h, &invite);
+        Ok(Invitation { id, access, way, near })
     }
 
     fn outside(&mut self, session: SessionId, open: bool) -> Result<u32, String> {
@@ -427,10 +436,9 @@ impl LiveLink for NetLink {
         h.outside(open)
     }
 
-    fn readdress(&mut self, session: SessionId, link: &str) -> Option<WayIn> {
+    fn readdress(&mut self, session: SessionId, link: &str) -> Option<(WayIn, Option<WayIn>)> {
         let Some(Active::Host(h)) = self.sessions.get(session) else { return None };
-        let invite = Invite { server: invite_server(h), ..Invite::parse(link).ok()? };
-        Some(WayIn { link: invite.link(), url: invite.url() })
+        Some(ways_in(h, &Invite::parse(link).ok()?))
     }
 
     fn answer(&mut self, session: SessionId, request: u32, admit: bool) -> Result<(), String> {
@@ -471,14 +479,6 @@ impl LiveLink for NetLink {
         out.extend(self.sessions.poll());
         out
     }
-}
-
-/// Keep `o.doc` on a server as a new file (see [`LiveLink::upload`]).
-fn upload(o: PublishOptions, limits: &NetLimits) -> Result<Published, String> {
-    let (server, query) = Endpoint::parse(&o.server)?;
-    let key = requests::server_key(o.key, query)
-        .ok_or("the server address needs the server's key (ws://host:port/?key=…; `figcraft-server key` prints it)")?;
-    requests::key_over_tls(&server, Some(&key))?;
 
     fn finish(&mut self) {
         for id in self.sessions.ids() {
@@ -489,6 +489,14 @@ fn upload(o: PublishOptions, limits: &NetLimits) -> Result<Published, String> {
             crate::portmap::finish();
         }
     }
+}
+
+/// Keep `o.doc` on a server as a new file (see [`LiveLink::upload`]).
+fn upload(o: PublishOptions, limits: &NetLimits) -> Result<Published, String> {
+    let (server, query) = Endpoint::parse(&o.server)?;
+    let key = requests::server_key(o.key, query)
+        .ok_or("the server address needs the server's key (ws://host:port/?key=…; `figcraft-server key` prints it)")?;
+    requests::key_over_tls(&server, Some(&key))?;
     upload_file(&server, Some(&key), &o.name, &o.doc, limits, CONNECT).map(|(_, published, _)| published)
 }
 
@@ -533,9 +541,9 @@ fn plugins(server: &str, req: PluginReq, limits: &NetLimits) -> Result<PluginRep
 }
 
 impl Drop for NetLink {
+    /// The process may end next, so what is left to do on the router is waited for here too
+    /// (the headless server has no other end).
     fn drop(&mut self) {
         self.finish();
     }
 }
-    /// The process may end next, so what is left to do on the router is waited for here too
-    /// (the headless server has no other end).

@@ -1,15 +1,15 @@
 //! A port held open on a fake router for a session that [`NetLink`](crate::NetLink) hosts: what
-//! quitting leaves on the router. The sessions
+//! quitting leaves on the router, and the addresses invites name while it is open. The sessions
 //! listen on this computer only, and no real router is asked for anything.
 
 use std::sync::mpsc;
 
 use figcraft_doc::Document;
-use figcraft_engine::live::{Bind, Event, HostOptions, LiveLink, NO_SESSION};
+use figcraft_engine::live::{Access, Bind, Event, HostOptions, LiveLink, NO_SESSION, WayIn};
 
 use super::tests::{Home, LOCAL, PUBLIC, router};
 use super::*;
-use crate::NetLink;
+use crate::{Invite, NetLink};
 
 const SESSION: u64 = 7;
 
@@ -75,4 +75,21 @@ fn quitting_doesnt_wait_for_ever() {
     leaving.add(leaving.enter(), LOCAL.port(), done);
     assert!(!leaving.settle(Duration::from_millis(20)));
     assert_eq!(leaving.take(leaving.enter(), LOCAL.port()).len(), 1);
+}
+
+/// While the port is open an invite names the address outside, and beside it this computer's own,
+/// for someone on the same network: many home routers don't lead them back in from outside.
+#[test]
+fn an_invite_keeps_a_way_in_for_people_on_the_same_network() {
+    let (r, _home) = router(Home { ip: PUBLIC.into(), ..Home::default() });
+    let mut link = open_through(r);
+    let own = link.host_handle(SESSION).unwrap().addr().to_string();
+    let made = link.invite(SESSION, Access::View).unwrap();
+    let near = made.near.clone().unwrap();
+    assert!(made.way.url.contains(PUBLIC) && near.url.contains(&own) && !near.url.contains(PUBLIC));
+    let read = |w: &WayIn| Invite::parse(&w.link).unwrap();
+    assert_eq!((read(&made.way).token, read(&made.way).server.cert), (read(&near).token, read(&near).server.cert), "one invite, two ways");
+
+    link.outside(SESSION, false).unwrap();
+    assert!(link.readdress(SESSION, &made.way.link) == Some((near, None)), "closed: only its own address is left");
 }

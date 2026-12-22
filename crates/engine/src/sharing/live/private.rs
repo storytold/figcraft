@@ -37,6 +37,16 @@ pub struct Invitation {
     pub access: Access,
     /// It carries the invite's secret.
     pub way: WayIn,
+    /// While `way` names an address on the internet: the same invite with this computer's own
+    /// address, for someone on the same network. Many home routers don't let people inside reach
+    /// their outside address, so `way` would fail for them.
+    pub near: Option<WayIn>,
+}
+
+impl Invitation {
+    fn json(&self) -> Value {
+        json!({"id": self.id, "access": self.access.id(), "link": self.way.link, "url": self.way.url, "near": self.near})
+    }
 }
 
 /// Whether people on other networks can reach a private session this app hosts.
@@ -129,8 +139,8 @@ impl Private {
 
     /// As `collab.peers` gives it.
     pub(super) fn json(&self) -> Value {
-        let invites = self.invites.iter().map(|i| json!({"id": i.id, "access": i.access.id(), "link": i.way.link, "url": i.way.url}));
-        json!({"waiting": self.waiting, "invites": invites.collect::<Vec<_>>(), "outside": self.outside.json()})
+        let invites: Vec<Value> = self.invites.iter().map(Invitation::json).collect();
+        json!({"waiting": self.waiting, "invites": invites, "outside": self.outside.json()})
     }
 }
 
@@ -174,27 +184,27 @@ fn hosted<'a>(s: &'a mut Session, cmd: &str) -> Result<(&'a Live, &'a Private)> 
 /// `collab.invite`: one more invite to the open file's private session.
 pub(super) fn invite(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "collab.invite";
+    no_nulls(CMD, p)?;
     let access = access_param(CMD, p)?.unwrap_or_default();
     let id = hosted(s, CMD)?.0.id;
     let made = add_invite(s, CMD, id, access)?;
-    Ok(json!({"invite": made.id, "access": made.access.id(), "link": made.way.link, "url": made.way.url}))
+    Ok(json!({"invite": made.id, "access": made.access.id(), "link": made.way.link, "url": made.way.url, "near": made.near}))
 }
 
 /// `collab.outside`: let people on other networks reach the open file's private session, through
 /// the home router, or no longer.
 pub(super) fn outside(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "collab.outside";
+    no_nulls(CMD, p)?;
     let on = match get(p, "on") {
         None => true,
         Some(v) => v.as_bool().ok_or_else(|| bad(CMD, "`on` must be true or false"))?,
-    no_nulls(CMD, p)?;
     };
     let id = hosted(s, CMD)?.0.id;
     let link = s.live.link.reach(CMD, None)?;
     let attempt = link.outside(id, on).map_err(EngineError::Other)?;
     if let Some(p) = s.live.sessions.get_mut(&id).and_then(|l| l.private.as_mut()) {
         p.attempt = attempt;
-    no_nulls(CMD, p)?;
         // Asked again while a router still has a port: the new attempt may take it over, or leave
         // it behind, and then it is told again ([`tell_left`]).
         if on {
@@ -313,8 +323,8 @@ fn set_outside(s: &mut Session, id: SessionId, outside: Outside) {
     p.outside = outside;
     let Some(link) = s.live.link.unchecked() else { return };
     for i in &mut p.invites {
-        if let Some(way) = link.readdress(id, &i.way.link) {
-            i.way = way;
+        if let Some((way, near)) = link.readdress(id, &i.way.link) {
+            (i.way, i.near) = (way, near);
         }
     }
 }

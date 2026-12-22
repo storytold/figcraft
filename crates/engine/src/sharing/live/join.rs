@@ -239,7 +239,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "collab.invite",
             "Invite to private session",
-            "{access?: \"edit\" (default) | \"comment\" | \"view\"} → {invite, access, link, url}: one more invite to the open file's private session (`collab.share {via: \"private\"}` makes the session and its first invite). Each is for one person and works once: it carries a secret, so send it to them alone. They join with it as with any invite link (FigCraft 0.19.0 or later, `collab.join`), and wait until you let them in: `collab.peers` lists who waits under `private.waiting`",
+            "{access?: \"edit\" (default) | \"comment\" | \"view\"} → {invite, access, link, url, near? ({link, url}: the same invite for someone on your own network, while other networks can join too)}: one more invite to the open file's private session (`collab.share {via: \"private\"}` makes the session and its first invite). Each is for one person and works once: it carries a secret, so send it to them alone. They join with it as with any invite link (FigCraft 0.19.0 or later, `collab.join`), and wait until you let them in: `collab.peers` lists who waits under `private.waiting`. Refused while automation roots confine the app",
             false,
             super::private::invite
         ),

@@ -77,8 +77,13 @@ fn a_private_session_opens_to_other_networks_when_asked() {
     assert_eq!(r["private"]["outside"], json!({"status": "open", "address": "81.2.69.160:47900"}));
     assert!(r["link"].as_str().is_some_and(|l| l.contains("81.2.69.160")) && r["link"] != start["link"]);
 
+    // The same invite for someone on the host's own network: their address there.
+    let invites = &r["private"]["invites"];
+    assert_eq!((&invites[0]["link"], &invites[0]["near"]["link"]), (&r["link"], &start["link"]));
+
     let r = ex(&mut s, "collab.outside", json!({"on": false}));
     assert_eq!((&r["private"]["outside"]["status"], &r["link"]), (&json!("off"), &start["link"]));
+    assert_eq!(r["private"]["invites"][0]["near"], Value::Null);
     script.lock().unwrap().events.push(opened(1));
     s.live_poll();
     assert_eq!(ex(&mut s, "collab.peers", json!({}))["private"]["outside"]["status"], "off");

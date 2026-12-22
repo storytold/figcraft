@@ -636,8 +636,9 @@ pub trait LiveLink: Send {
     fn outside(&mut self, _session: SessionId, _open: bool) -> std::result::Result<u32, String> {
         Err(NO_PRIVATE.into())
     }
-    /// Invite `link` of private session `session` with the address people reach it at now.
-    fn readdress(&mut self, _session: SessionId, _link: &str) -> Option<WayIn> {
+    /// Invite `link` of private session `session` with the address people reach it at now, and as
+    /// [`Invitation::near`].
+    fn readdress(&mut self, _session: SessionId, _link: &str) -> Option<(WayIn, Option<WayIn>)> {
         None
     }
     /// Let in, or turn away, who waits as `request` in private session `session`. An error says
@@ -660,8 +661,8 @@ pub trait LiveLink: Send {
     /// Events since the last call, each with its session ([`NO_SESSION`] for answers to
     /// background requests); never blocks.
     fn poll(&mut self) -> Vec<(SessionId, Event)>;
-}
     /// The app is quitting and every session was left: wait, for a limited time, for what ended
     /// sessions still have to undo elsewhere (a port on the home router). What came of it is in
     /// the next [`poll`](Self::poll).
     fn finish(&mut self) {}
+}

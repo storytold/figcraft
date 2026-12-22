@@ -309,6 +309,12 @@ impl Host {
         self.outside.as_ref().and_then(Forward::address).map(SocketAddr::V4)
     }
 
+    /// Its address on the network it listens on, where people there reach it, also while
+    /// [`outside_address`](Self::outside_address) is somewhere else.
+    pub(crate) fn near_address(&self) -> SocketAddr {
+        crate::link::reachable(self.addr())
+    }
+
     /// The session's file id (in its invites).
     pub fn file(&self) -> &str {
         &self.file
@@ -320,10 +326,6 @@ impl Host {
         self.hosting.cut_connections();
     }
 
-    /// End the session: everyone is told and disconnected, the port is released.
-    pub fn stop(&mut self) {
-        {
-            let mut over = self.over.lock().unwrap_or_else(PoisonError::into_inner);
     /// Keep the hub from doing anything until the sender given back is dropped.
     #[cfg(test)]
     pub(crate) fn hold_hub(&self) -> std::sync::mpsc::Sender<()> {
@@ -336,6 +338,10 @@ impl Host {
         (self.outside, self.attempt) = (Some(f), 1);
     }
 
+    /// End the session: everyone is told and disconnected, the port is released.
+    pub fn stop(&mut self) {
+        {
+            let mut over = self.over.lock().unwrap_or_else(PoisonError::into_inner);
             *over = true;
             // Nobody reads the session's inbox from here on: a kept port that waits there is told
             // where someone still listens. Under the lock, so a report on its way lands on one

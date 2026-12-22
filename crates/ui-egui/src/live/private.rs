@@ -66,6 +66,9 @@ pub fn share_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
         Some(i) => {
             let what = trf("Invite link ({access})", &[("access", &access_label(i.access))]);
             link_rows(app, ui, &[(&what, &i.way.link, tr("Invite link copied"))]);
+            if let Some(near) = &i.near {
+                link_rows(app, ui, &[(tr("The same invite, for your own network"), &near.link, tr("Invite link copied"))]);
+            }
             widgets::label(ui, tr(INVITE_NOTE), t.text_secondary);
         }
         None => widgets::label(ui, tr("The invite was used. Make one for the next person."), t.text_secondary),
