@@ -172,7 +172,7 @@ pub struct Fallback {
     /// As the text sets it.
     pub family: String,
     pub style: String,
-    /// The family they draw in; `None` when no installed font has them: they draw as missing glyphs.
+    /// The family they draw in; `None` when they draw as missing glyphs: no fallback font has them.
     pub draws_in: Option<String>,
     /// What they are: see [`fallback_kind`].
     pub kind: &'static str,
@@ -216,7 +216,7 @@ impl Fallback {
         let layers = self.layers.iter().map(|l| format!("\"{l}\"")).collect::<Vec<_>>().join(", ");
         let other = self.layer_count.saturating_sub(self.layers.len());
         let other = if other > 0 { format!(" and {}", plural(other, "more layer", "more layers")) } else { String::new() };
-        let drawn = self.draws_in.as_ref().map_or_else(|| "which no installed font has".to_string(), |f| format!("drawn in {f}"));
+        let drawn = self.draws_in.as_ref().map_or_else(|| "drawn as missing glyphs".to_string(), |f| format!("drawn in {f}"));
         format!(
             "\"{}\" {} lacks {} ({}), {drawn}: {}{more} (in {layers}{other})",
             self.family,
@@ -316,7 +316,7 @@ fn fallback_chars_within(doc: &Document, max_texts: usize, max_entries: usize) -
             });
             let kind = fallback_kind(cl, |s| own_scripts.contains(&s));
             // Laid out in its own face, or with a glyph still missing (a mark the fallback that
-            // has its letter lacks), the cluster found no font with it.
+            // has its letter lacks), the cluster found no fallback font with it.
             let draws_in = (g.face.id != own.id && glyphs.iter().all(|g| g.gid != 0)).then(|| g.face.family.clone());
             let key = (style.font_family.trim().to_string(), style.font_style.trim().to_string(), draws_in, kind);
             if found.len() >= max_entries && !found.contains_key(&key) {

@@ -853,7 +853,7 @@ fn a_fallback_check_cut_short_says_so() {
 }
 
 /// What a face lacks is listed by `file.fontReport`, by kind, with the family and style it was
-/// set in and the font it draws in (none when no installed font has it); what it has, and text in
+/// set in and the font it draws in (none when it draws as a missing glyph); what it has, and text in
 /// a family that isn't installed (reported as missing instead), isn't (#3957). The face is a
 /// synthetic one with ASCII only, so the same characters are listed on every machine.
 #[test]
@@ -917,10 +917,39 @@ fn a_cluster_the_shaper_draws_in_its_own_face_is_not_reported() {
     assert!(drawn_elsewhere_or_missing(&[glyph(&other, 14)], &own), "drawn in another face");
 }
 
+/// Laid out, a non-breaking hyphen (U+2011) the face doesn't map, which the shaper draws with the
+/// face's own hyphen (U+2010), leaves `file.fontReport` quiet. The text is set in a style of its
+/// own, in which every fallback family with U+2011 has a synthetic face without it, so layout
+/// finds no other font for it, as on a machine with none.
+#[test]
+fn a_non_breaking_hyphen_drawn_with_the_face_s_own_hyphen_is_not_reported() {
+    const STYLE: &str = "FigCraft Hyphen Only";
+    figcraft_text::scan_system_fonts();
+    let family = "FigCraft Fallback Hyphen";
+    let mut chars: Vec<char> = (' '..='~').collect();
+    let ascii = chars.clone();
+    chars.push('\u{2010}');
+    assert_eq!(figcraft_text::load_font_bytes(synthetic_font(family, STYLE, &chars)), [family]);
+    for _ in 0..64 {
+        let with = figcraft_text::db().write().unwrap().fallbacks_for(STYLE).into_iter().find(|f| f.has_char('\u{2011}'));
+        let Some(with) = with else { break };
+        figcraft_text::load_font_bytes(synthetic_font(&with.family, STYLE, &ascii));
+    }
+    assert!(!figcraft_text::db().write().unwrap().fallbacks_for(STYLE).iter().any(|f| f.has_char('\u{2011}')), "no fallback has U+2011");
+    let mut s = Session::new();
+    let id = styled_text(&mut s, "a\u{2011}b", family, STYLE);
+    let (glyphs, own) = glyphs_of(&s, id, 1);
+    assert!(!own.has_char('\u{2011}'), "the face doesn't map it");
+    assert!(
+        glyphs.len() == 1 && glyphs.iter().all(|g| g.face.id == own.id && g.gid == own.glyph_for('\u{2010}')),
+        "drawn with the face's own hyphen: {glyphs:?}"
+    );
+    let report = s.execute("file.fontReport", &json!({})).unwrap();
+    assert_eq!(report["fallbackChars"], json!([]), "{report}");
+}
+
 /// Laid out, a character the face doesn't map but the shaper draws with its own glyphs leaves
 /// `file.fontReport` quiet: 𑂚 (U+1109A), which the shaper decomposes into the face's 𑂙 and 𑂺.
-/// U+2011 drawn with U+2010's glyph is the same case, but most machines have a fallback font with
-/// U+2011, which layout takes instead; none has Kaithi.
 #[test]
 fn a_character_the_shaper_draws_in_the_face_s_own_glyphs_is_not_reported() {
     let family = "FigCraft Fallback Decomposed";
@@ -939,7 +968,8 @@ fn a_character_the_shaper_draws_in_the_face_s_own_glyphs_is_not_reported() {
 /// A cluster no font has whole, whose letter a fallback has but whose mark it lacks, draws a
 /// missing glyph: it is reported as drawn in no font, not in the fallback (#3957). The fallback is
 /// a synthetic face with only the Kaithi letter 𑂙, loaded as a fallback family in a style no other
-/// text is set in, so no font on the machine has the cluster.
+/// text is set in, so no fallback font has the cluster. A loaded font outside the fallback list
+/// has it whole, so the line says the text draws missing glyphs, not that no font has them.
 #[test]
 fn a_cluster_a_fallback_draws_only_part_of_is_reported_missing() {
     const STYLE: &str = "FigCraft Fallback Part";
@@ -947,6 +977,8 @@ fn a_cluster_a_fallback_draws_only_part_of_is_reported_missing() {
     let ascii: Vec<char> = (' '..='~').collect();
     assert_eq!(figcraft_text::load_font_bytes(synthetic_font(family, STYLE, &ascii)), [family]);
     assert_eq!(figcraft_text::load_font_bytes(synthetic_font("Noto Sans Math", STYLE, &['\u{11099}'])), ["Noto Sans Math"]);
+    let whole = "FigCraft Fallback Whole";
+    assert_eq!(figcraft_text::load_font_bytes(synthetic_font(whole, STYLE, &['\u{0301}', '\u{11099}'])), [whole]);
     let mut s = Session::new();
     let cluster = "\u{11099}\u{0301}";
     let id = styled_text(&mut s, &format!("a{cluster}"), family, STYLE);
@@ -960,7 +992,8 @@ fn a_cluster_a_fallback_draws_only_part_of_is_reported_missing() {
         "{report}"
     );
     let found = fallback_chars(s.doc().unwrap());
-    assert!(found.messages().iter().any(|m| m.contains("which no installed font has") && m.contains(cluster)), "{:?}", found.messages());
+    let line = found.messages().into_iter().find(|m| m.contains(cluster));
+    assert!(line.as_ref().is_some_and(|m| m.contains("drawn as missing glyphs") && !m.contains("no installed font")), "{line:?}");
 }
 
 /// An emoji the face has stays unlisted even when layout draws it from a colour emoji font

@@ -144,8 +144,8 @@ as 😀 or ⌚, or asks for with the emoji selector U+FE0F or a keycap), `script
 script the family has no letters of, such as Chinese in a Latin font) or `gaps` (the rest: single
 characters such as ✓, ⅐ or a rare letter of a script it has). For example
 `note: "Merriweather" Regular lacks 2 characters (gaps), drawn in Segoe UI Symbol: ✓ ⅐ (in "Label")`.
-Characters no installed font has draw as missing glyphs, as does a letter's mark that the font
-drawing the letter lacks: their line says `which no installed font has` instead of the font. A character the family has is not listed, even when a colour emoji font
+Characters no fallback font has draw as missing glyphs, as does a letter's mark that the font
+drawing the letter lacks: their line says `drawn as missing glyphs` instead of the font. A character the family has is not listed, even when a colour emoji font
 draws it. With `--json` they are `fallbackChars: [{family, style, drawsIn, kind, chars, count,
 layers, layerCount}]` (`drawsIn` is `null` for missing glyphs; at most 40 characters and 5 layer
 names each; `count` and `layerCount` are the totals), as `file.fontReport` lists them. Text
