@@ -669,7 +669,7 @@ pub(crate) fn right_tab_label(tab: RightTab) -> &'static str {
 }
 
 impl FigApp {
-    /// The page evaluated at the playhead while Motion is open, so the renderer previews the
+    /// The Simplify preview or current page, evaluated at the playhead while Motion is open to preview the
     /// animation. The result is cached per document revision, page and playhead: the renderer
     /// recognises what it draws by the document's pointer, so an unchanged preview must hand back
     /// the same one.
@@ -678,10 +678,10 @@ impl FigApp {
     /// undo all see the real document, so a gesture that starts while the preview is on cannot
     /// record evaluated values. Only the pixels are previewed.
     pub(crate) fn preview_document(&mut self) -> Option<Arc<figcraft_doc::Document>> {
-        // The preview is a picture, not an edit: nothing it draws can reach the document.
+        let simplified = self.simplify_preview();
         if !self.ui.motion_open {
             self.ui.motion.preview = None;
-            return None;
+            return simplified;
         }
         let (uid, revision, page) = {
             let ds = self.session.ds().ok()?;
@@ -693,10 +693,10 @@ impl FigApp {
         {
             return Some(doc.clone());
         }
-        let doc = self.session.doc().ok()?;
+        let doc = simplified.as_deref().unwrap_or(self.session.doc().ok()?);
         if figcraft_doc::anim::motion::animated_nodes(doc, page).is_empty() {
             self.ui.motion.preview = None;
-            return None;
+            return simplified;
         }
         let measure = figcraft_engine::cmd::animation::LaidOutText;
         let evaluated = Arc::new(figcraft_doc::anim::motion::evaluate_measured(doc, page, self.ui.motion.playhead_ms, &measure));

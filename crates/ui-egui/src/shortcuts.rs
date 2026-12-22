@@ -213,6 +213,19 @@ pub(crate) fn handle_input(
     if events.is_empty() {
         return;
     }
+    if app.simplify_freezes_points() {
+        // The dialog owns editing keys, even after a canvas pan. Keep canvas navigation available.
+        for event in &events {
+            if let Event::Key { key, physical_key, pressed: true, modifiers, repeat } = event
+                && let Some(binding) = lookup_live(app, keymap::Context::Canvas, *key, *physical_key, *modifiers)
+                && binding.group == keymap::Group::Zoom
+                && (!repeat || matches!(binding.id, "view.zoomIn" | "view.zoomOut"))
+            {
+                run_binding(app, binding.id);
+            }
+        }
+        return;
+    }
     // An image-only clipboard brings no paste event with text: the desktop shell sends an image
     // paste event instead, and in the browser it's the key press that pastes.
     let paste_event = events.iter().any(|e| matches!(e, Event::Paste(_)));
