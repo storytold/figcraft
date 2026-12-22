@@ -1445,20 +1445,11 @@ fn paint_key(doc: &Document, n: &Node, copy: &[(figcraft_geom::Affine, usize)]) 
 /// layer's copies of its children it is in. Outside repeats: one copy, all identities. With
 /// `top`, only the repeats of the layers up to and including it (none when `n` is `top`).
 fn repeat_copies(doc: &Document, n: &Node, top: Option<NodeId>, limit: usize) -> Vec<Vec<(figcraft_geom::Affine, usize)>> {
-    let mut above = Vec::new();
-    let mut parent = if top == Some(n.id) { None } else { n.parent };
-    while let Some(p) = parent.and_then(|id| doc.node(id)).filter(|_| above.len() < 256) {
-        above.push(p);
-        parent = if p.is_page() || top == Some(p.id) { None } else { p.parent };
-    }
+    let above = layers_above(doc, n, top);
     let mut copies = vec![Vec::with_capacity(above.len())];
     // Outermost first, each layer's maps inside the ones around it, as the renderer nests them.
     for p in above.iter().rev() {
-        let world = doc.world_transform(p.id);
-        let mut maps = Vec::new();
-        // A layer squashed flat draws nothing to move.
-        let flat = !world.determinant().is_normal();
-        figcraft_doc::each_repeat(doc, p, |t| maps.push(if flat { figcraft_geom::Affine::IDENTITY } else { world * t * world.inverse() }));
+        let maps = repeat_maps(doc, p);
         copies = copies
             .into_iter()
             .flat_map(|c: Vec<_>| {
@@ -1476,6 +1467,27 @@ fn repeat_copies(doc: &Document, n: &Node, top: Option<NodeId>, limit: usize) ->
         c.reverse();
     }
     copies
+}
+
+/// The layers above `n`, its parent first, up to the page or `top` (none when `n` is `top`).
+fn layers_above<'a>(doc: &'a Document, n: &Node, top: Option<NodeId>) -> Vec<&'a Node> {
+    let mut above = Vec::new();
+    let mut parent = if top == Some(n.id) { None } else { n.parent };
+    while let Some(p) = parent.and_then(|id| doc.node(id)).filter(|_| above.len() < 256) {
+        above.push(p);
+        parent = if p.is_page() || top == Some(p.id) { None } else { p.parent };
+    }
+    above
+}
+
+/// The page maps of each copy `p` draws of its children (one identity outside repeats).
+fn repeat_maps(doc: &Document, p: &Node) -> Vec<figcraft_geom::Affine> {
+    let world = doc.world_transform(p.id);
+    let mut maps = Vec::new();
+    // A layer squashed flat draws nothing to move.
+    let flat = !world.determinant().is_normal();
+    figcraft_doc::each_repeat(doc, p, |t| maps.push(if flat { figcraft_geom::Affine::IDENTITY } else { world * t * world.inverse() }));
+    maps
 }
 
 /// The visible mask that masks `child` of `parent`: the nearest mask below it (a hidden one masks
@@ -1501,7 +1513,8 @@ fn paints(p: &Paint) -> bool {
 
 /// Where the text in `m`'s subtree paints around its glyphs, in page coordinates: the renderer's
 /// paint bounds take in glyphs past a text box, but not the stroke and effects drawn around them.
-/// Each copy the repeated groups in `m` (and `m` itself) draw counts.
+/// Every copy the repeated groups in `m` (and `m` itself) draw counts: each layer's copies of the
+/// bounds inside it, so the cost is the sum of the repeats, not their product.
 fn text_ink_reach(doc: &Document, m: &Node) -> Option<figcraft_geom::Rect> {
     doc.subtree(m.id)
         .into_iter()
@@ -1511,12 +1524,11 @@ fn text_ink_reach(doc: &Document, m: &Node) -> Option<figcraft_geom::Rect> {
             let (l, dy) = figcraft_text::layout_node(n)?;
             let ink = (l.ink_bounds()? + figcraft_geom::Vec2::new(0.0, dy)).inflate(n.outline_reach(), n.outline_reach());
             let effects = n.effect_paint_reach();
-            let world = doc.world_transform(n.id);
-            repeat_copies(doc, n, Some(m.id), MAX_TEXT_PLACED)
-                .iter()
-                .map(|c| c.first().map_or(figcraft_geom::Affine::IDENTITY, |c| c.0) * world)
-                .map(|t| figcraft_geom::transform_rect_bbox(t, ink).inflate(effects, effects))
-                .reduce(|a, b| a.union(b))
+            let placed = figcraft_geom::transform_rect_bbox(doc.world_transform(n.id), ink);
+            layers_above(doc, n, Some(m.id))
+                .into_iter()
+                .try_fold(placed, |r, p| repeat_maps(doc, p).into_iter().map(|t| figcraft_geom::transform_rect_bbox(t, r)).reduce(|a, b| a.union(b)))
+                .map(|r| r.inflate(effects, effects))
         })
         .reduce(|a, b| a.union(b))
 }

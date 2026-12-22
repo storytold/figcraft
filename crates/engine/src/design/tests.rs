@@ -1787,30 +1787,43 @@ fn labels_in_the_stroke_below_an_overflowing_text_mask_overlap() {
     assert!(overlaps(&mut s).is_empty(), "past the stroke nothing shows");
 }
 
-/// A repeated group used as a mask strokes every copy of its overflowing text: labels in the stroke
-/// below the last copy, past the first copy's stroke, collide, and past that stroke they do not.
+/// A repeated group used as a mask strokes every copy of its overflowing text, nested repeats
+/// past the copies an audit places included: labels in the stroke below the last copy, past the
+/// earlier copies' stroke, collide, and past that stroke they do not.
 #[test]
 fn labels_in_the_stroke_below_a_repeated_text_mask_overlap() {
     figcraft_text::scan_system_fonts();
     let mut s = Session::new();
-    let page = id(&ex(&mut s, "node.create", json!({"type": "frame", "width": 300, "height": 1200})));
+    let page = id(&ex(&mut s, "node.create", json!({"type": "frame", "width": 300, "height": 4000})));
     let props =
         json!({"fontSize": 120, "fill": "#000000", "textAutoResize": "none", "stroke": "#000000", "strokeWeight": 120, "strokeAlign": "outside"});
     let p = json!({"type": "text", "parent": page, "x": 0, "y": 0, "width": 300, "height": 40, "text": "I\nI\nI\nI", "props": props});
     let text = id(&ex(&mut s, "node.create", p));
-    let group = id(&ex(&mut s, "object.group", json!({"ids": [text]})));
-    ex(&mut s, "node.set", json!({"id": group, "props": {"isMask": true, "repeat": {"kind": "vertical", "count": 2, "offset": 200}}}));
+    let inner = id(&ex(&mut s, "object.group", json!({"ids": [text]})));
+    // A thousand copies stacked in place, three times over: more than the audit places, each
+    // outer copy past where the earlier ones' stroke can reach.
+    let gap = -s.doc().unwrap().node(inner).unwrap().height;
+    let reach = s.doc().unwrap().node(text).unwrap().outline_reach();
+    ex(&mut s, "node.set", json!({"id": inner, "props": {"repeat": {"kind": "vertical", "count": 1000, "offset": gap}}}));
+    let group = id(&ex(&mut s, "object.group", json!({"ids": [inner]})));
+    ex(&mut s, "node.set", json!({"id": group, "props": {"isMask": true, "repeat": {"kind": "vertical", "count": 3, "offset": reach + 200.0}}}));
     let doc = s.doc().unwrap();
     let node = doc.node(text).unwrap().clone();
     let (layout, dy) = figcraft_text::layout_node(&node).unwrap();
     let stem = figcraft_geom::Shape::bounding_box(&layout.glyphs.last().unwrap().path()) + figcraft_geom::Vec2::new(0.0, dy);
-    let mut last = figcraft_geom::Affine::IDENTITY;
-    figcraft_doc::each_repeat(doc, doc.node(group).unwrap(), |t| last = t);
-    let first = stem;
+    let mut inner_last = figcraft_geom::Affine::IDENTITY;
+    figcraft_doc::each_repeat(doc, doc.node(inner).unwrap(), |t| inner_last = t);
+    let mut copies = Vec::new();
+    figcraft_doc::each_repeat(doc, doc.node(group).unwrap(), |t| copies.push(t * inner_last));
+    assert_eq!(copies.len(), 3, "the renderer draws every outer copy");
+    let last = copies[2];
+    // The copy before the last one, still among those the audit places.
+    let first = figcraft_geom::transform_rect_bbox(copies[1], stem);
     let stem = figcraft_geom::transform_rect_bbox(last, stem);
-    // In the stroke under the last copy's last letter, past the stroke of the first copy.
+    // In the stroke under the last copy's last letter, past the stroke of the earlier copies (a
+    // group draws no further than its paint bounds, which take in the last copy).
     let y = stem.y1 + 30.0;
-    assert!(y > first.y1 + 120.0, "the labels sit in the last copy's stroke only: {first:?} {stem:?}");
+    assert!(y > first.y1 + reach, "the labels sit in the last copy's stroke only: {first:?} {stem:?}");
     let under = label_at(&mut s, page, stem.center().x - 7.0, y, "ab");
     let over = label_at(&mut s, page, stem.center().x - 5.0, y + 2.0, "ab");
     assert_eq!(overlaps(&mut s), vec![over.0], "the last copy's stroke shows the labels");
