@@ -430,7 +430,7 @@ fn action_card(ui: &mut Ui, t: &Tokens, icon: Icon, title: &str, sub: &str) -> b
     let ir = widgets::flip_rect(rtl, r, Rect::from_min_size(pos2(r.min.x + 16.0, r.center().y - 16.0), vec2(32.0, 32.0)));
     ui.painter().rect_filled(ir, CornerRadius::same(6), t.accent);
     icons::paint(ui.painter(), ir.shrink(8.0), icon, t.accent_on);
-    let (x, start) = (widgets::flip_x(rtl, r, r.min.x + 60.0), widgets::align_start(rtl));
+    let (x, start) = (widgets::flip_x(rtl, r, r.min.x + 60.0), widgets::start_align(rtl));
     ui.painter().text(pos2(x, r.center().y - 8.0), start, title_shown, semibold(12.0), t.text);
     ui.painter().text(pos2(x, r.center().y + 9.0), start, sub_shown, regular(11.0), t.text_secondary);
     resp.clicked()
@@ -554,7 +554,7 @@ fn getting_started(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
     // Laid out left to right, mirrored inside the card in a right-to-left window: the tips run
     // from the right, each with its number at its right and its text after it.
     let rtl = widgets::rtl(ui);
-    let (fx, flip, start) = (|x: f32| widgets::flip_x(rtl, rect, x), |r: Rect| widgets::flip_rect(rtl, rect, r), widgets::align_start(rtl));
+    let (fx, flip, start) = (|x: f32| widgets::flip_x(rtl, rect, x), |r: Rect| widgets::flip_rect(rtl, rect, r), widgets::start_align(rtl));
     ui.painter().text(pos2(fx(rect.min.x + 16.0), rect.min.y + 24.0), start, tr("Getting started"), semibold(13.0), t.text);
     let close = flip(Rect::from_min_size(pos2(rect.max.x - 36.0, rect.min.y + 12.0), vec2(24.0, 24.0)));
     if widgets::icon_button_at(
@@ -713,7 +713,7 @@ fn template_card(ui: &mut Ui, t: &Tokens, template: &Template, thumb: Option<&Th
     // The text from the card's start edge: its right in a right-to-left window.
     let rtl = widgets::rtl(ui);
     let (x, w) = (widgets::flip_x(rtl, r, r.min.x + 14.0), CARD_W - 28.0);
-    let start = widgets::align_start(rtl);
+    let start = widgets::start_align(rtl);
     let y = picture.max.y + 20.0;
     ui.painter().text(pos2(x, y), start, widgets::elide_font(ui, name, w, semibold(12.0)), semibold(12.0), t.text);
     let galley = lines(ui, description, regular(11.0), t.text_secondary, w, 2, rtl);

@@ -725,7 +725,7 @@ pub(crate) fn apply(app: &mut FigApp, action: Action, section: &str) {
 }
 
 /// `title`, and at the right the sort menu and the grid and list buttons. What was asked, and the
-/// row with its left part still free (up to the sort menu).
+/// row's part still free from its start up to the sort menu (its right part when mirrored).
 pub(crate) fn toolbar(ui: &mut Ui, t: &Tokens, title: &str, view: View, sort: Sort, with_created: bool) -> (Option<Action>, Rect) {
     let mut action = None;
     ui.add_space(28.0);
@@ -735,7 +735,7 @@ pub(crate) fn toolbar(ui: &mut Ui, t: &Tokens, title: &str, view: View, sort: So
     let rtl = widgets::rtl(ui);
     let flip = |r: Rect| widgets::flip_rect(rtl, row, r);
     let title_x = widgets::flip_x(rtl, row, row.min.x);
-    ui.painter().text(pos2(title_x, row.center().y), widgets::align_start(rtl), title, semibold(12.0), t.text_secondary);
+    ui.painter().text(pos2(title_x, row.center().y), widgets::start_align(rtl), title, semibold(12.0), t.text_secondary);
     let toggle_ltr = Rect::from_min_size(pos2(row.max.x - 56.0, row.min.y), vec2(56.0, widgets::FIELD_H));
     let toggle = flip(toggle_ltr);
     ui.scope_builder(egui::UiBuilder::new().max_rect(toggle), |ui| {
@@ -748,7 +748,8 @@ pub(crate) fn toolbar(ui: &mut Ui, t: &Tokens, title: &str, view: View, sort: So
     });
     let label = tr(sort.key.label());
     let w = (ui.painter().layout_no_wrap(label.to_string(), regular(11.0), t.text).size().x + 40.0).max(110.0);
-    let menu = flip(Rect::from_min_size(pos2(toggle_ltr.min.x - 8.0 - w, row.min.y), vec2(w, widgets::FIELD_H)));
+    let menu_ltr = Rect::from_min_size(pos2(toggle_ltr.min.x - 8.0 - w, row.min.y), vec2(w, widgets::FIELD_H));
+    let menu = flip(menu_ltr);
     ui.scope_builder(egui::UiBuilder::new().max_rect(menu), |ui| {
         let resp = widgets::dropdown(ui, label, w, None);
         crate::right::menu_popup(&resp).show(|ui| {
@@ -770,14 +771,14 @@ pub(crate) fn toolbar(ui: &mut Ui, t: &Tokens, title: &str, view: View, sort: So
             }
         });
     });
-    (action, Rect::from_min_max(row.min, pos2(menu.min.x - 8.0, row.max.y)))
+    (action, flip(Rect::from_min_max(row.min, pos2(menu_ltr.min.x - 8.0, row.max.y))))
 }
 
 /// A group's heading in a menu.
 fn heading(ui: &mut Ui, t: &Tokens, text: &str) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
     let rtl = widgets::rtl(ui);
-    ui.painter().text(pos2(widgets::flip_x(rtl, r, r.min.x + 8.0), r.center().y), widgets::align_start(rtl), text, regular(10.5), t.text_secondary);
+    ui.painter().text(pos2(widgets::flip_x(rtl, r, r.min.x + 8.0), r.center().y), widgets::start_align(rtl), text, regular(10.5), t.text_secondary);
 }
 
 /// A card or row is clicked, and dragged onto a library folder where there is a library.
@@ -1015,7 +1016,7 @@ fn card(paint: CardPaint<'_>) {
     let y = area.max.y + 1.0 + FOOTER_H / 2.0;
     // The mark and the text from the card's start edge: its right in a right-to-left window.
     let rtl = widgets::rtl(ui);
-    let (fx, start) = (|x: f32| widgets::flip_x(rtl, rect, x), widgets::align_start(rtl));
+    let (fx, start) = (|x: f32| widgets::flip_x(rtl, rect, x), widgets::start_align(rtl));
     file_icon(ui, t, pos2(fx(rect.min.x + 24.0), y), file);
     let (x, w) = (fx(rect.min.x + 44.0), rect.width() - 56.0);
     let name = widgets::elide_font(ui, &file.name, w, semibold(12.5));
@@ -1082,7 +1083,7 @@ pub(crate) fn list(
     // Laid out left to right, mirrored inside the table in a right-to-left window: the names on
     // the right, the dates to their left.
     let rtl = widgets::rtl(ui);
-    let start = widgets::align_start(rtl);
+    let start = widgets::start_align(rtl);
     let (header, _) = ui.allocate_exact_size(vec2(width, HEADER_H), Sense::hover());
     for (i, (key, label)) in columns.iter().enumerate() {
         let x0 = if i == 0 { header.min.x } else { header.min.x + date_x(i) };

@@ -10,7 +10,7 @@ use serde_json::json;
 use crate::layers_drag_tests::Ui;
 use crate::{PANEL_DEFAULT, layers};
 
-const WINDOW_W: f32 = 1440.0;
+pub(crate) const WINDOW_W: f32 = 1440.0;
 
 fn ui(mirrored: bool) -> Ui {
     let mut s = Session::new();
@@ -351,7 +351,7 @@ fn a_mirrored_header_paints_the_component_icon_right_of_its_name() {
 }
 
 /// Where each `text` painted is (a galley laid out from its right end lies left of its position).
-fn text_rects(shapes: &[egui::Shape], text: &str) -> Vec<egui::Rect> {
+pub(crate) fn text_rects(shapes: &[egui::Shape], text: &str) -> Vec<egui::Rect> {
     shapes
         .iter()
         .filter_map(|s| match s {

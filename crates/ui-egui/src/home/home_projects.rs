@@ -455,9 +455,13 @@ pub(crate) fn sidebar(app: &mut FigApp, ui: &mut Ui, t: &Tokens, area: Rect) {
         ui.painter().rect_filled(head, CornerRadius::same(5), t.hover);
     }
     focus_ring(ui, t, head, &resp, 5);
-    let chevron = if closed { Icon::ChevronRight } else { Icon::Chevron };
-    icons::paint(ui.painter(), Rect::from_center_size(pos2(head.min.x + 14.0, head.center().y), vec2(10.0, 10.0)), chevron, t.icon_secondary);
-    ui.painter().text(pos2(head.min.x + 26.0, head.center().y), Align2::LEFT_CENTER, tr("Favorites"), semibold(11.0), t.text_secondary);
+    // Mirrored in a right-to-left window: chevrons, icons and names start from the right.
+    let rtl = widgets::rtl(ui);
+    let start = widgets::start_align(rtl);
+    let chevron = widgets::disclosure_icon(!closed, rtl);
+    let chevron_at = pos2(widgets::flip_x(rtl, head, head.min.x + 14.0), head.center().y);
+    icons::paint(ui.painter(), Rect::from_center_size(chevron_at, vec2(10.0, 10.0)), chevron, t.icon_secondary);
+    ui.painter().text(pos2(widgets::flip_x(rtl, head, head.min.x + 26.0), head.center().y), start, tr("Favorites"), semibold(11.0), t.text_secondary);
     if resp.clicked() {
         app.ui.home_view.projects.favorites_closed = !closed;
     }
@@ -471,7 +475,8 @@ pub(crate) fn sidebar(app: &mut FigApp, ui: &mut Ui, t: &Tokens, area: Rect) {
     if lib.favorites.is_empty() {
         let galley =
             ui.painter().layout(tr("Add folders and files here from their menus").to_string(), regular(11.0), t.text_tertiary, list.width() - 28.0);
-        ui.painter().galley(pos2(list.min.x + 14.0, list.min.y + 6.0), galley, t.text_tertiary);
+        let x = if rtl { list.max.x - 14.0 - galley.size().x } else { list.min.x + 14.0 };
+        ui.painter().galley(pos2(x, list.min.y + 6.0), galley, t.text_tertiary);
         return;
     }
     let rows: Vec<Row> = lib
@@ -505,9 +510,10 @@ pub(crate) fn sidebar(app: &mut FigApp, ui: &mut Ui, t: &Tokens, area: Rect) {
                     Row::Folder(_) => Icon::Folder,
                     Row::File(_) => Icon::Page,
                 };
-                icons::paint(ui.painter(), Rect::from_center_size(pos2(x + 20.0, r.center().y), vec2(16.0, 16.0)), icon, t.icon);
+                let fx = |x: f32| widgets::flip_x(rtl, r, x);
+                icons::paint(ui.painter(), Rect::from_center_size(pos2(fx(x + 20.0), r.center().y), vec2(16.0, 16.0)), icon, t.icon);
                 let text = widgets::elide_font(ui, &name, r.max.x - x - 40.0, regular(12.0));
-                ui.painter().text(pos2(x + 34.0, r.center().y), Align2::LEFT_CENTER, text, regular(12.0), t.text);
+                ui.painter().text(pos2(fx(x + 34.0), r.center().y), start, text, regular(12.0), t.text);
                 match row {
                     Row::Folder(folder) => {
                         if let Some(path) = dropped_on(ui, t, &resp, r, &[t.panel, t.hover, t.selected_row], 5) {
@@ -815,8 +821,11 @@ fn add_file_dialog(app: &mut FigApp, folder: Option<String>) {
 fn filters(state: &mut ProjectsUi, ui: &mut Ui, t: &Tokens, free: Rect) {
     let label = tr(state.kind.label());
     let w = (ui.painter().layout_no_wrap(label.to_string(), regular(11.0), t.text).size().x + 40.0).max(100.0);
+    // Placed against the sort menu, at `free`'s end edge: its left one when mirrored.
+    let rtl = widgets::rtl(ui);
+    let flip = |r: Rect| widgets::flip_rect(rtl, free, r);
     let menu = Rect::from_min_size(pos2(free.max.x - w, free.min.y), vec2(w, widgets::FIELD_H));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(menu), |ui| {
+    ui.scope_builder(egui::UiBuilder::new().max_rect(flip(menu)), |ui| {
         let resp = widgets::dropdown(ui, label, w, None);
         crate::right::menu_popup(&resp).show(|ui| {
             for k in KindFilter::ALL {
@@ -830,7 +839,7 @@ fn filters(state: &mut ProjectsUi, ui: &mut Ui, t: &Tokens, free: Rect) {
     let field_w = 180.0_f32.min(menu.min.x - free.min.x - 140.0);
     if field_w >= 80.0 {
         let field = Rect::from_min_size(pos2(menu.min.x - 8.0 - field_w, free.min.y), vec2(field_w, widgets::FIELD_H));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(field), |ui| {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(flip(field)), |ui| {
             let resp = widgets::text_input(ui, Id::unique("home_projects_filter"), &mut state.filter, field_w, tr("Filter this page"));
             a11y::text(&resp, tr("Filter this page"), &state.filter);
             if (resp.has_focus() || resp.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {

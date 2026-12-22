@@ -577,7 +577,7 @@ pub fn connect_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId
     crate::a11y::status(&resp, tr("Connected"), &trf("Connected to code: {from}", &[("from", &from)]));
     let from_x = pill_ltr.max.x + 8.0;
     let from = widgets::elide(ui, &from, r.max.x - PAD - from_x);
-    ui.painter().text(pos2(widgets::flip_x(rtl, r, from_x), r.center().y), widgets::align_start(rtl), from, regular(11.0), t.text_secondary);
+    ui.painter().text(pos2(widgets::flip_x(rtl, r, from_x), r.center().y), widgets::start_align(rtl), from, regular(11.0), t.text_secondary);
     let mut edit: Option<(&str, String)> = None;
     // A raw template has no import line: its name takes the whole row.
     let raw = lang == CodeLang::Raw;
@@ -777,7 +777,7 @@ pub fn plugins_section(app: &mut FigApp, ui: &mut Ui) {
         let fx = |x: f32| widgets::flip_x(rtl, r, x);
         icons::paint(ui.painter(), Rect::from_center_size(pos2(fx(r.min.x + PAD + 6.0), r.center().y), vec2(12.0, 12.0)), Icon::Actions, t.icon);
         let name = widgets::elide(ui, label, r.width() - PAD * 2.0 - 20.0);
-        ui.painter().text(pos2(fx(r.min.x + PAD + 20.0), r.center().y), widgets::align_start(rtl), name, regular(11.0), t.text);
+        ui.painter().text(pos2(fx(r.min.x + PAD + 20.0), r.center().y), widgets::start_align(rtl), name, regular(11.0), t.text);
         if resp.clicked() {
             run = Some((id.clone(), command.clone()));
         }
@@ -848,7 +848,7 @@ pub fn annotations_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: No
         let rtl = widgets::rtl(ui);
         ui.painter().text(
             pos2(widgets::flip_x(rtl, r, r.min.x + PAD), r.center().y),
-            widgets::align_start(rtl),
+            widgets::start_align(rtl),
             trf("Note {n}", &[("n", &(k + 1))]),
             semibold(10.0),
             t.text_secondary,
@@ -952,7 +952,7 @@ pub fn dev_resources_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: 
         // Laid out left to right, mirrored inside the row in a right-to-left window.
         let rtl = widgets::rtl(ui);
         let fx = |x: f32| widgets::flip_x(rtl, r, x);
-        let start = widgets::align_start(rtl);
+        let start = widgets::start_align(rtl);
         icons::paint(
             ui.painter(),
             Rect::from_center_size(pos2(fx(r.min.x + PAD + 7.0), r.center().y), vec2(14.0, 14.0)),
@@ -1097,7 +1097,7 @@ fn measurement_row(ui: &mut Ui, t: &Tokens, doc: &Document, m: &Placed) -> Optio
     let x = r.min.x + PAD + 22.0;
     let text_w = del.min.x - 6.0 - x;
     let del = widgets::flip_rect(rtl, r, del);
-    let start = widgets::align_start(rtl);
+    let start = widgets::start_align(rtl);
     ui.painter().text(pos2(fx(x), r.center().y - 7.0), start, widgets::elide(ui, &what, text_w), regular(11.0), t.text);
     ui.painter().text(pos2(fx(x), r.center().y + 7.0), start, widgets::elide(ui, &value, text_w), regular(10.0), t.text_secondary);
     crate::a11y::button(&resp, &format!("{what}: {value}"));
@@ -1310,7 +1310,7 @@ pub fn ready_list(app: &mut FigApp, ui: &mut Ui) {
         let badge_w = badge.map_or(0.0, |(label, _)| ui.painter().layout_no_wrap(label.to_string(), semibold(10.0), t.text).size().x + 16.0);
         let name = widgets::elide(ui, &item.name, name_r.width() - badge_w);
         let name_at = if rtl { name_r.right_center() } else { name_r.left_center() };
-        let name_rect = ui.painter().text(name_at, widgets::align_start(rtl), name, regular(11.0), t.text);
+        let name_rect = ui.painter().text(name_at, widgets::start_align(rtl), name, regular(11.0), t.text);
         if let Some(n) = n.filter(|_| item.changed) {
             let clip = ui.painter().with_clip_rect(name_r);
             // The badge paints rightwards from its left end: mirrored, its whole width left of the name.

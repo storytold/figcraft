@@ -48,7 +48,7 @@ pub(crate) fn prop_row(app: &mut FigApp, ui: &mut Ui, p: &figcraft_engine::devin
     // Elided before the value column (some languages' labels run longer).
     painter.text(
         pos2(fx(r.min.x + PAD), r.center().y),
-        widgets::align_start(rtl),
+        widgets::start_align(rtl),
         widgets::elide(ui, label, 96.0 - PAD - 6.0),
         regular(11.0),
         t.text_secondary,
@@ -79,7 +79,7 @@ pub(crate) fn prop_row(app: &mut FigApp, ui: &mut Ui, p: &figcraft_engine::devin
     // and a click copies the value as the engine gives it.
     let shown =
         if matches!(p.label.as_str(), "Font" | "Style" | "Font style" | "Content") { p.value.clone() } else { crate::i18n::local_numbers(&p.value) };
-    painter.with_clip_rect(value_r).text(pos2(fx(x), r.center().y), widgets::align_start(rtl), shown, regular(11.0), t.text);
+    painter.with_clip_rect(value_r).text(pos2(fx(x), r.center().y), widgets::start_align(rtl), shown, regular(11.0), t.text);
     if resp.clicked() {
         app.clipboard_set_text(&p.value);
         app.toast(trf("Copied {value}", &[("value", &label.to_lowercase())]));
@@ -160,7 +160,7 @@ fn inspect_assets(app: &mut FigApp, ui: &mut Ui, doc: &Document, assets: &[figcr
         let name_r = flip(Rect::from_min_max(pos2(x, r.min.y + 5.0), pos2(r.max.x - widgets::PAD_RIGHT, r.min.y + 27.0)));
         let name = widgets::elide(ui, &a.name, name_r.width());
         let name_at = pos2(if rtl { name_r.max.x } else { name_r.min.x }, name_r.center().y);
-        ui.painter().with_clip_rect(name_r).text(name_at, widgets::align_start(rtl), &name, regular(11.0), t.text);
+        ui.painter().with_clip_rect(name_r).text(name_at, widgets::start_align(rtl), &name, regular(11.0), t.text);
         // A layer showing an image also offers the file the image was imported from.
         let image_fill = doc.node(a.id).and_then(figcraft_engine::cmd::image::top_image_fill);
         let idx = state
@@ -185,7 +185,7 @@ fn inspect_assets(app: &mut FigApp, ui: &mut Ui, doc: &Document, assets: &[figcr
         let text_w = btn.width() - 26.0;
         ui.painter().text(
             pos2(bx(btn.min.x + 8.0), btn.center().y),
-            widgets::align_start(rtl),
+            widgets::start_align(rtl),
             widgets::elide(ui, fmt_label, text_w),
             regular(11.0),
             t.text,
