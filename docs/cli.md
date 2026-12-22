@@ -374,17 +374,21 @@ by earlier steps, such as a `file.saveAs` step with a path, remain on disk.
 
 `--check` only checks the script, so one call finds every mistake in it. Every step runs, also
 after one fails: a failed step is taken back alone, as in a `command.batch` with
-`"onError": "continue"`, and the result lines report every step. No file is written: not `--out`,
-nor what a step saves or exports, which reports success after its path is checked. Steps that reach
-a server still do. stderr lists each failure with its step and command. Equal errors are listed
-together, and a step that fails because it refers (`$step`, `$ref`) to a failed step says so, its
-result line naming that step in `blockedBy`. The command exits 1 when a step failed:
+`"onError": "continue"`, and the result lines report every step. A malformed step (no `command`,
+`params` that aren't an object) or an `as` an earlier step has fails alone. No file is written: not
+`--out`, nor what a step saves or exports. Such a step fails where the write would (a missing
+folder, a file in the way) and otherwise reports success; a folder it would create counts as there
+for later steps. `icons.download` and `font.download` check their step but start no download. Steps
+that reach a server still do. stderr lists each failure with its step and command, a nested
+`command.batch` with `"onError": "continue"` its own steps as `11.0`. Equal errors are listed
+together, and a step that fails only because it refers (`$step`, `$ref`) to a failed step says so,
+its result line naming that step in `blockedBy`. The command exits 1 when a step failed:
 
 ```text
 error: step 1 (no.such): unknown command `no.such`
 error: steps 3, 4, 7 and 12 more (node.set): invalid parameters for `node.set`: `opacity` must be a number
 error: step 5 (node.set): failed only because step 1 failed
-check: 18 of 40 step(s) failed; no file was written
+check: 18 step(s) failed; no file was written
 ```
 
 Script formats: a JSON array of `{"command": id, "params": {...}}`, an object

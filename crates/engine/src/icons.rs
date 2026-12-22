@@ -337,6 +337,10 @@ fn download(_: &mut Session, p: &Value) -> Result<Value> {
         ));
     }
     let dir = dir().ok_or_else(|| EngineError::Other("this system has no folder for app data".into()))?;
+    // Nothing may be written now (a check of a script): it would download, but doesn't.
+    if fa::writes_are_held() {
+        return Ok(state_json(lib));
+    }
     set(lib.id, Download::Running { done: 0, total: lib.size });
     let spawned = std::thread::Builder::new().name("figcraft-icon-download".into()).spawn(move || {
         let done = fetch(lib).and_then(|tgz| unpack(lib, &tgz, &dir));

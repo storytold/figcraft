@@ -129,6 +129,10 @@ fn download(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let total: u64 = found.files.iter().map(|f| f.size).sum();
     let source = index.source_of(found).map(|src| src.name.clone());
+    // Nothing may be written now (a check of a script): it would download, but doesn't.
+    if crate::file_access::writes_are_held() {
+        return Ok(json!({"family": found.family, "source": source, "total": total, "files": found.files.len()}));
+    }
     jobs().insert(key, (found.family.clone(), Download::Running { done: 0, total }));
     let name = found.family.clone();
     let spawned = std::thread::Builder::new().name("figcraft-font-download".into()).spawn(move || {

@@ -802,6 +802,32 @@ fn writing_into_a_missing_folder_names_it_without_creating_it() {
     assert!(!cwd.join(rel).exists(), "nothing was created for the missing folder");
 }
 
+/// Held writes make nothing, but still fail where the write would: in a missing folder, under a
+/// file or onto a folder. A folder a held `create_dir_all` would make takes later writes.
+#[test]
+fn held_writes_fail_where_writes_would_and_make_nothing() {
+    let f = Fixture::new("held");
+    let file = f.p("root/in.txt");
+    let (made, deep) = (f.0.join("root/new"), f.0.join("root/new/deep/out.png"));
+    super::writes_held(|| {
+        for (bad, why) in [
+            (f.p("root/missing/out.png"), "folder does not exist"),
+            (format!("{file}/out.png"), "is a file, not a folder"),
+            (f.p("root"), "is a folder"),
+        ] {
+            let e = super::write(&bad, b"x").expect_err(&bad).to_string();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+        assert!(super::create_dir_all(format!("{file}/sub")).is_err(), "a file is in the way");
+        super::create_dir_all(made.join("deep")).unwrap();
+        super::write(&deep, b"x").expect("into a folder it would have made");
+        super::write(&file, b"changed").unwrap();
+    });
+    assert!(!made.exists(), "no folder was made");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "in", "no file was written");
+    assert!(super::write(&deep, b"x").is_err(), "the held folders end with the hold");
+}
+
 #[test]
 fn sizes_read_as_a_person_says_them() {
     assert_eq!((super::size(300), super::size((12 << 20) - 5), super::size(13 << 29)), ("300 bytes".into(), "12 MB".into(), "6.5 GB".into()));

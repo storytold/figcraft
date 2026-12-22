@@ -579,19 +579,82 @@ thread_local! {
     static AUTOMATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BY_PERSON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static WRITES_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The folders a [`create_dir_all`] inside [`writes_held`] would have made.
+    static HELD_FOLDERS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Run `f` with every write checked as usual (the roots, the path) but not made: nothing is
-/// written, created, renamed or removed, and the write reports success. For a run that only checks
-/// what a script would do (`figcraft-cli run --check`).
+/// Run `f` with every write checked as usual (the roots, the path, the folder it goes into) but not
+/// made: nothing is written, created, renamed or removed, and a write that would work reports
+/// success. A folder `f` would create counts as there for its later writes. For a run that only
+/// checks what a script would do (`figcraft-cli run --check`).
 pub fn writes_held<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(Vec<PathBuf>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let outer = std::mem::take(&mut self.0);
+            HELD_FOLDERS.with(|d| *d.borrow_mut() = outer);
+        }
+    }
+    let _restore = Restore(HELD_FOLDERS.with(|d| d.take()));
     with_flag(&WRITES_HELD, f)
+}
+
+/// Whether writes are held now ([`writes_held`]): work that would write later, on a thread of its
+/// own (a download), isn't started.
+pub fn writes_are_held() -> bool {
+    WRITES_HELD.with(std::cell::Cell::get)
 }
 
 /// `path` resolved for writing, or `None` inside [`writes_held`], where nothing is written.
 fn allow_write(path: &Path) -> Result<Option<PathBuf>> {
     let resolved = allow(path, Access::Write)?;
-    Ok((!WRITES_HELD.with(std::cell::Cell::get)).then_some(resolved))
+    Ok((!writes_are_held()).then_some(resolved))
+}
+
+/// Inside [`writes_held`]: whether `at` is a folder, or one a held [`create_dir_all`] made.
+fn held_is_folder(at: &Path) -> bool {
+    HELD_FOLDERS.with(|d| d.borrow().iter().any(|made| made.starts_with(at))) || std::fs::metadata(at).is_ok_and(|m| m.is_dir())
+}
+
+/// Inside [`writes_held`]: what would refuse making folder `dir` (`create`), or writing a file into
+/// it, without making anything (`path` is what the caller named, for the error). A folder it
+/// would make is remembered.
+fn held_folder(path: &Path, dir: &Path, create: bool) -> Result<()> {
+    let Ok(dir) = std::path::absolute(dir) else { return Ok(()) };
+    let mut missing = None;
+    let mut at = dir.as_path();
+    while !held_is_folder(at) {
+        match std::fs::metadata(at) {
+            Ok(_) => return Err(EngineError::Other(format!("{}: {} is a file, not a folder", shown(path), shown(at)))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing = Some(at.to_path_buf()),
+            // As for a write that is made: the OS would say why.
+            Err(_) => return Ok(()),
+        }
+        let Some(up) = at.parent() else { break };
+        at = up;
+    }
+    match missing {
+        Some(missing) if !create => Err(no_folder(path, &missing)),
+        _ => {
+            if create {
+                HELD_FOLDERS.with(|d| d.borrow_mut().push(dir));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Inside [`writes_held`]: what would refuse writing file `resolved` (`path` as the caller named it).
+fn held_file(path: &Path, resolved: &Path) -> Result<()> {
+    let abs = std::path::absolute(resolved).unwrap_or_else(|_| resolved.to_path_buf());
+    if held_is_folder(&abs) {
+        return Err(EngineError::Other(format!("{}: is a folder, not a file", shown(path))));
+    }
+    abs.parent().map_or(Ok(()), |dir| held_folder(path, dir, false))
+}
+
+fn no_folder(path: &Path, missing: &Path) -> EngineError {
+    EngineError::Other(format!("{}: folder does not exist: {} (create it first)", shown(path), shown(missing)))
 }
 
 /// Run `f` with the thread-local `flag` set, putting the outer value back, also when `f` panics.
@@ -807,11 +870,13 @@ pub fn save_native_file<Held>(
     before_replace: impl FnOnce() -> Result<Held>,
 ) -> Result<u64> {
     let path = path.as_ref();
-    let Some(dest) = allow_write(path)? else {
+    let dest = allow(path, Access::Write)?;
+    if writes_are_held() {
         // What would refuse the save still does.
+        held_file(path, &dest)?;
         before_replace()?;
         return Ok(0);
-    };
+    }
     let mut refused = None;
     let check = || {
         before_replace().map_err(|e| {
@@ -848,10 +913,13 @@ fn missing_folder(path: &Path) -> Option<PathBuf> {
 /// of leaving the caller with a raw OS error (#3559); nothing is created for it.
 pub fn write(path: impl AsRef<Path>, bytes: &[u8]) -> Result<()> {
     let path = path.as_ref();
-    let Some(resolved) = allow_write(path)? else { return Ok(()) };
+    let resolved = allow(path, Access::Write)?;
+    if writes_are_held() {
+        return held_file(path, &resolved);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(missing) = missing_folder(&resolved) {
-        return Err(EngineError::Other(format!("{}: folder does not exist: {} (create it first)", shown(path), shown(&missing))));
+        return Err(no_folder(path, &missing));
     }
     write_atomic(&resolved, bytes).map_err(io(path))
 }
@@ -930,7 +998,10 @@ pub fn stamp(path: impl AsRef<Path>) -> Result<Stamp> {
 /// Create folder `path` and the folders above it that are missing.
 pub fn create_dir_all(path: impl AsRef<Path>) -> Result<()> {
     let path = path.as_ref();
-    let Some(resolved) = allow_write(path)? else { return Ok(()) };
+    let resolved = allow(path, Access::Write)?;
+    if writes_are_held() {
+        return held_folder(path, &resolved, true);
+    }
     std::fs::create_dir_all(resolved).map_err(io(path))
 }
 

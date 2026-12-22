@@ -422,8 +422,13 @@ impl Session {
                     }
                     Err(EngineError::Waiting) => return Err(EngineError::Waiting),
                     Err(e) => {
+                        let mut outcome = json!({"step": i, "command": step.command, "ok": false, "error": e.to_string()});
+                        // It failed only because it refers to a step that failed.
+                        if let Some(n) = scope.take_blocked() {
+                            outcome["blockedBy"] = json!(n);
+                        }
                         scope.push_failed();
-                        json!({"step": i, "command": step.command, "ok": false, "error": e.to_string()})
+                        outcome
                     }
                 };
                 outcomes.push(outcome);

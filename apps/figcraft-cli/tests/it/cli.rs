@@ -208,13 +208,15 @@ fn run_export_info_convert() {
 }
 
 /// `run --check` runs every step past a failure, lists each failure (equal ones together, those
-/// that only refer to a failed step as such) and writes no file: not `--out`, nor what a step saves
-/// or exports into a new folder.
+/// that only refer to a failed step as such, malformed steps, a name used twice and the steps of a
+/// nested batch) and writes no file: not `--out`, nor what a step saves or exports into a new
+/// folder. A write that would fail, under a file, still fails.
 #[test]
 fn run_check_lists_every_failure_and_writes_nothing() {
     use serde_json::{Value, json};
     let d = tmp("run-check");
-    let (saved, png, out) = (d.join("saved.figcraft"), d.join("new").join("card.png"), d.join("out.figcraft"));
+    let (saved, layers, out) = (d.join("saved.figcraft"), d.join("new").join("layers"), d.join("out.figcraft"));
+    let script = d.join("s.json");
     let card = json!([{"$ref": "card"}]);
     let steps = json!([
         {"command": "frame.create", "as": "card", "params": {"x": 0, "y": 0, "width": 100, "height": 50}},
@@ -224,22 +226,38 @@ fn run_check_lists_every_failure_and_writes_nothing() {
         {"command": "node.set", "params": {"ids": card, "props": {"opacity": "lots"}}},
         {"command": "node.set", "params": {"ids": [{"$ref": "missing"}], "props": {"name": "x"}}},
         {"command": "file.saveAs", "params": {"path": saved}},
-        {"command": "file.export", "params": {"ids": card, "format": "png", "path": png}}
+        {"command": "file.export", "params": {"ids": card, "format": "png", "path": script.join("card.png")}},
+        {"command": "export.add", "params": {"ids": card}},
+        {"command": "file.exportLayers", "params": {"ids": card, "dir": layers}},
+        {"command": "node.set", "params": {"ids": [{"$ref": "missing", "extra": 1}], "props": {"name": "x"}}},
+        {"command": "command.batch", "params": {"onError": "continue", "commands": [{"command": "no.inner"}, {"command": "no.inner"}]}},
+        {"command": "node.set", "params": []},
+        {"command": "select.none", "as": "card"},
+        {"command": "no.other"},
+        {"command": "frame.create", "params": {"x": 0, "y": 0, "width": 10, "height": 10}}
     ]);
-    let script = d.join("s.json");
     std::fs::write(&script, steps.to_string()).unwrap();
     let r = bin().args(["--no-system-fonts", "run"]).arg(&script).arg("--check").arg("--out").arg(&out).output().unwrap();
     let err = String::from_utf8_lossy(&r.stderr);
     assert_eq!(r.status.code(), Some(1), "{err}");
     let lines: Vec<Value> = String::from_utf8_lossy(&r.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-    assert_eq!(lines.len(), 8, "a line for every step");
+    assert_eq!(lines.len(), 16, "a line for every step");
     let failed: Vec<&Value> = lines.iter().filter(|l| l["ok"] == false).map(|l| &l["step"]).collect();
-    assert_eq!(failed, [1, 2, 3, 4, 5]);
-    assert_eq!(lines[5]["blockedBy"], json!([1]));
+    assert_eq!(failed, [1, 2, 3, 4, 5, 7, 10, 12, 13, 14], "{err}");
+    assert_eq!(lines[5]["blockedBy"], 1);
+    assert!(lines[10].get("blockedBy").is_none(), "a reference with a mistake of its own: {}", lines[10]);
     assert!(err.contains("step 1 (no.such): unknown command"), "{err}");
     assert!(err.contains("step 2 (node.set)") && err.contains("bogusProp"), "{err}");
     assert!(err.contains("steps 3, 4 (node.set): invalid parameters for `node.set`: `opacity`"), "equal errors together: {err}");
     assert!(err.contains("step 5 (node.set): failed only because step 1 failed"), "{err}");
+    assert!(err.contains("step 7 (file.export)") && err.contains("is a file, not a folder"), "{err}");
+    assert!(err.contains("step 10 (node.set)") && err.contains("`extra`"), "{err}");
+    assert!(err.contains("steps 11.0, 11.1 (no.inner): unknown command"), "a nested batch's failures: {err}");
+    assert!(err.contains("step 12 (node.set): `params` must be an object"), "{err}");
+    assert!(err.contains("step 13 (select.none): `as` \"card\" is already step 0's name"), "{err}");
+    assert!(err.contains("step 14 (no.other): unknown command"), "{err}");
+    assert!(err.contains("check: 12 step(s) failed"), "{err}");
+    assert_eq!(lines[15]["ok"], true);
     assert!(!saved.exists() && !d.join("new").exists() && !out.exists(), "nothing written");
     std::fs::remove_dir_all(&d).ok();
 }

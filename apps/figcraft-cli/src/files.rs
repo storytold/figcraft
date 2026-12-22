@@ -556,9 +556,9 @@ pub fn render(file: &str, out: &str, scale: f64, page: Option<&str>, io: &mut Io
     Ok(0)
 }
 
-/// Parse a script: a JSON array of steps, `{"commands": [...]}`, or JSON lines.
-pub fn parse_script(text: &str) -> Result<Vec<BatchStep>, String> {
-    let steps: Vec<Value> = match serde_json::from_str::<Value>(text) {
+/// A script's steps as written: a JSON array, `{"commands": [...]}`, or JSON lines.
+fn script_values(text: &str) -> Result<Vec<Value>, String> {
+    Ok(match serde_json::from_str::<Value>(text) {
         Ok(Value::Array(a)) => a,
         Ok(Value::Object(o)) if o.contains_key("commands") => {
             o.get("commands").and_then(Value::as_array).cloned().ok_or("`commands` must be an array")?
@@ -571,22 +571,20 @@ pub fn parse_script(text: &str) -> Result<Vec<BatchStep>, String> {
             .filter(|(_, l)| !l.trim().is_empty() && !l.trim_start().starts_with("//"))
             .map(|(i, l)| serde_json::from_str::<Value>(l).map_err(|e| format!("line {}: {e}", i + 1)))
             .collect::<Result<_, _>>()?,
+    })
+}
+
+/// Step `i` of a script, `s` as written.
+fn script_step(i: usize, s: &Value) -> Result<BatchStep, String> {
+    let cmd = s.get("command").and_then(Value::as_str).ok_or_else(|| format!("step {i}: `command` (a string) is required"))?;
+    figcraft_engine::batch::refuse_unknown_step_keys(i, s).map_err(|e| e.to_string())?;
+    let params = match s.get("params") {
+        None | Some(Value::Null) => json!({}),
+        Some(p @ Value::Object(_)) => p.clone(),
+        Some(_) => return Err(format!("step {i} ({cmd}): `params` must be an object")),
     };
-    steps
-        .into_iter()
-        .enumerate()
-        .map(|(i, s)| {
-            let cmd = s.get("command").and_then(Value::as_str).ok_or_else(|| format!("step {i}: `command` (a string) is required"))?;
-            figcraft_engine::batch::refuse_unknown_step_keys(i, &s).map_err(|e| e.to_string())?;
-            let params = match s.get("params") {
-                None | Some(Value::Null) => json!({}),
-                Some(p @ Value::Object(_)) => p.clone(),
-                Some(_) => return Err(format!("step {i} ({cmd}): `params` must be an object")),
-            };
-            let name = figcraft_engine::batch::step_name(i, &s).map_err(|e| e.to_string())?;
-            Ok(BatchStep { name, ..BatchStep::new(cmd, params) })
-        })
-        .collect()
+    let name = figcraft_engine::batch::step_name(i, s).map_err(|e| e.to_string())?;
+    Ok(BatchStep { name, ..BatchStep::new(cmd, params) })
 }
 
 /// The largest script `run` reads (one may carry images as base64): a device, a pipe or a larger
@@ -612,7 +610,12 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
     let bytes = read_script(script)?;
     let script = if script == "-" { "standard input" } else { script };
     let text = String::from_utf8(bytes).map_err(|_| CliError::Failed(format!("{script}: not UTF-8")))?;
-    let steps = parse_script(&text).map_err(|e| CliError::Failed(format!("{script}: {e}")))?;
+    let values = script_values(&text).map_err(|e| CliError::Failed(format!("{script}: {e}")))?;
+    let steps: Vec<Result<BatchStep, String>> = values.iter().enumerate().map(|(i, v)| script_step(i, v)).collect();
+    // A check lists a malformed step with the rest; a run stops at it before anything opens.
+    if let (false, Some(Err(e))) = (check, steps.iter().find(|step| step.is_err())) {
+        return Err(CliError::Failed(format!("{script}: {e}")));
+    }
     let (mut s, input_images_left_out) = match input {
         Some(path) => {
             let mut s = Session::empty();
@@ -623,8 +626,9 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
         None => (Session::new(), 0),
     };
     if check {
-        return figcraft_engine::file_access::writes_held(|| check_script(&mut s, script, &steps, io));
+        return figcraft_engine::file_access::writes_held(|| check_script(&mut s, script, &values, &steps, io));
     }
+    let steps: Vec<BatchStep> = steps.into_iter().flatten().collect();
     // One undo step and all-or-nothing, the way the same commands behave through `command.batch`
     // (MCP, the control channel, plugins): `{"$step": n}` and `{"$ref": "name"}` resolve against the
     // steps before it, and a step that fails takes the whole script back instead of leaving the
@@ -667,74 +671,119 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
     Ok(0)
 }
 
+/// A failure `run --check` lists: where (`4`, or `4.1` for step 1 of the batch that is step 4), the
+/// command and why.
+type Failure = (String, String, String);
+
 /// `run --check`, called with writes held: every step runs as in `command.batch` with
-/// `"onError": "continue"` (a failed step alone is taken back), one result line each. Each failure
-/// is listed on stderr, equal ones together; a step that failed because it refers to a step that
-/// failed says so instead. Exit 1 when a step failed.
-fn check_script(s: &mut Session, script: &str, steps: &[BatchStep], io: &mut Io) -> CliResult<i32> {
-    let commands: Vec<Value> = steps.iter().map(|step| json!({"command": step.command, "params": step.params, "as": step.name})).collect();
+/// `"onError": "continue"` (a failed step alone is taken back), one result line each. `values` are
+/// the steps as written and `steps` what they hold: a malformed step, or one whose `as` an earlier
+/// step has, fails alone. Each failure, also of a nested batch's steps, is listed on stderr, equal
+/// ones together; a step that failed only because it refers to a step that failed says so instead.
+/// Exit 1 when a step failed.
+fn check_script(s: &mut Session, script: &str, values: &[Value], steps: &[Result<BatchStep, String>], io: &mut Io) -> CliResult<i32> {
+    // What is wrong with a step before it runs.
+    let mut early: Vec<Option<String>> = vec![None; steps.len()];
+    let mut named: HashMap<String, usize> = HashMap::new();
+    let mut commands = Vec::with_capacity(steps.len());
+    for (i, (step, raw)) in steps.iter().zip(values).enumerate() {
+        let mut name = match step {
+            Ok(step) => step.name.clone(),
+            Err(e) => {
+                early[i] = Some(e.clone());
+                figcraft_engine::batch::step_name(i, raw).ok().flatten()
+            }
+        };
+        if let Some(n) = name.take() {
+            match named.get(&n) {
+                Some(first) => early[i] = early[i].take().or_else(|| Some(format!("step {i}: `as` \"{n}\" is already step {first}'s name"))),
+                None => {
+                    named.insert(n.clone(), i);
+                    name = Some(n);
+                }
+            }
+        }
+        commands.push(match step {
+            Ok(step) => json!({"command": step.command, "params": step.params, "as": name}),
+            // A malformed step runs as one that fails, so the later steps keep their numbers and a
+            // reference to it is one to a failed step.
+            Err(_) => json!({"command": "", "as": name}),
+        });
+    }
     let batch = json!({"label": format!("run {script}"), "onError": "continue", "commands": commands});
     let Value::Array(outcomes) = s.execute("command.batch", &batch).map_err(|e| CliError::Failed(format!("{script}: {e}")))? else {
         return Err(CliError::Failed(format!("{script}: the steps reported no outcomes")));
     };
-    let names: HashMap<&str, usize> = steps.iter().enumerate().filter_map(|(i, step)| Some((step.name.as_deref()?, i))).collect();
-    let mut failed = vec![false; steps.len()];
-    // (command, why) and the steps that failed so, in the order first seen.
-    let mut groups: Vec<((String, String), Vec<usize>)> = Vec::new();
-    let mut group_of: HashMap<(String, String), usize> = HashMap::new();
-    for (i, (step, mut outcome)) in steps.iter().zip(outcomes).enumerate() {
-        if outcome["ok"] == false {
-            failed[i] = true;
-            let mut blocked = Vec::new();
-            if step.command != "command.batch" {
-                referenced(&step.params, &names, &mut blocked);
+    let mut found: Vec<Failure> = Vec::new();
+    for (i, mut outcome) in outcomes.into_iter().enumerate() {
+        if let Some(early) = &early[i] {
+            let command = values[i].get("command").and_then(Value::as_str).unwrap_or_default();
+            found.push((i.to_string(), command.to_string(), without_step(i, command, early)));
+            let mut error = early.clone();
+            if steps[i].is_ok() {
+                // It ran, under no name: what else is wrong with it.
+                failures("", i, &outcome, &mut found);
+                if let Some(own) = outcome["error"].as_str() {
+                    error = format!("{error}; {own}");
+                }
             }
-            blocked.retain(|n| failed.get(*n).copied().unwrap_or(false));
-            blocked.sort_unstable();
-            blocked.dedup();
-            let why = if blocked.is_empty() {
-                // The step number goes in the list of steps, so equal errors read equal.
-                outcome["error"].as_str().unwrap_or_default().replacen(&format!("step {i}: "), "", 1)
-            } else {
-                let why = format!("failed only because {} failed", step_list(&blocked));
-                outcome["blockedBy"] = json!(blocked);
-                why
-            };
-            let key = (step.command.clone(), why);
-            let at = *group_of.entry(key.clone()).or_insert_with(|| {
-                groups.push((key, Vec::new()));
-                groups.len() - 1
-            });
-            groups[at].1.push(i);
+            outcome = json!({"step": i, "command": command, "ok": false, "error": error});
+        } else {
+            failures("", i, &outcome, &mut found);
         }
         outln!(io, "{outcome}");
+    }
+    // (command, why) and where it failed so, in the order first seen.
+    let mut groups: Vec<((String, String), Vec<String>)> = Vec::new();
+    let mut group_of: HashMap<(String, String), usize> = HashMap::new();
+    for (at, cmd, why) in &found {
+        let key = (cmd.clone(), why.clone());
+        let g = *group_of.entry(key.clone()).or_insert_with(|| {
+            groups.push((key, Vec::new()));
+            groups.len() - 1
+        });
+        groups[g].1.push(at.clone());
     }
     // Plugin-supplied text: escape terminal controls and line breaks.
     for ((cmd, why), at) in &groups {
         errln!(io, "error: {} ({}): {}", step_list(at), plain(cmd), plain(why));
     }
-    let count = failed.iter().filter(|f| **f).count();
-    errln!(io, "check: {count} of {} step(s) failed; no file was written", steps.len());
-    Ok(i32::from(count > 0))
+    let mut failed: Vec<&str> = found.iter().map(|(at, ..)| at.as_str()).collect();
+    failed.dedup();
+    errln!(io, "check: {} step(s) failed; no file was written", failed.len());
+    Ok(i32::from(!failed.is_empty()))
 }
 
-/// The steps `params` refers to with `{"$step": n}` or `{"$ref": name}`, added to `out`.
-fn referenced(params: &Value, names: &HashMap<&str, usize>, out: &mut Vec<usize>) {
-    match params {
-        Value::Object(o) if o.contains_key("$step") || o.contains_key("$ref") => {
-            let step = o.get("$step").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
-            out.extend(step.or_else(|| o.get("$ref").and_then(Value::as_str).and_then(|name| names.get(name).copied())));
+/// The failures of `outcome`, step `i` of a `command.batch` run with `"onError": "continue"`
+/// (`prefix` says where that batch is: `""`, or `"4."` inside step 4), added to `out`: its own, or
+/// those of the steps of a nested batch run so.
+fn failures(prefix: &str, i: usize, outcome: &Value, out: &mut Vec<Failure>) {
+    let command = outcome["command"].as_str().unwrap_or_default();
+    if outcome["ok"] == false {
+        let why = match outcome["blockedBy"].as_u64() {
+            Some(n) => format!("failed only because step {prefix}{n} failed"),
+            None => without_step(i, command, outcome["error"].as_str().unwrap_or_default()),
+        };
+        out.push((format!("{prefix}{i}"), command.to_string(), why));
+    } else if command == "command.batch" {
+        // A nested batch run with `"onError": "continue"` returns outcomes like these.
+        let nested = outcome["result"].as_array().into_iter().flatten().enumerate();
+        for (j, inner) in nested.filter(|(j, inner)| inner["step"] == *j && inner["ok"].is_boolean() && inner["command"].is_string()) {
+            failures(&format!("{prefix}{i}."), j, inner, out);
         }
-        Value::Object(o) => o.values().for_each(|v| referenced(v, names, out)),
-        Value::Array(a) => a.iter().for_each(|v| referenced(v, names, out)),
-        _ => {}
     }
 }
 
+/// `error` without the "step i: " (or "step i (command): ") in it, so equal errors of different
+/// steps read equal: the step is listed beside it.
+fn without_step(i: usize, command: &str, error: &str) -> String {
+    error.replacen(&format!("step {i}: "), "", 1).replacen(&format!("step {i} ({command}): "), "", 1)
+}
+
 /// "step 4", "steps 4, 9" or "steps 4, 9, 12 and 40 more".
-fn step_list(steps: &[usize]) -> String {
+fn step_list(steps: &[String]) -> String {
     const SHOWN: usize = 3;
-    let shown: Vec<String> = steps.iter().take(SHOWN).map(usize::to_string).collect();
+    let shown: Vec<&str> = steps.iter().take(SHOWN).map(String::as_str).collect();
     let word = if steps.len() == 1 { "step" } else { "steps" };
     match steps.len().saturating_sub(SHOWN) {
         0 => format!("{word} {}", shown.join(", ")),
@@ -847,6 +896,11 @@ mod tests {
         assert_eq!(plain(r"Bob's C:\files"), r"Bob's C:\files");
     }
 
+    /// A script's steps, or the first thing wrong with them, as `run` without `--check` reads it.
+    fn parse_script(text: &str) -> Result<Vec<BatchStep>, String> {
+        script_values(text)?.iter().enumerate().map(|(i, s)| script_step(i, s)).collect()
+    }
+
     #[test]
     fn script_formats() {
         assert_eq!(parse_script(r#"[{"command":"a"},{"command":"b","params":{"x":1}}]"#).unwrap().len(), 2);
@@ -863,9 +917,51 @@ mod tests {
 
     #[test]
     fn a_long_list_of_steps_is_cut_short() {
-        let steps: Vec<usize> = (0..43).collect();
+        let steps: Vec<String> = (0..43).map(|i| i.to_string()).collect();
         assert!(step_list(&steps).ends_with("and 40 more"), "{}", step_list(&steps));
         assert!(!step_list(&steps[..3]).contains("more"));
+    }
+
+    /// `run --check` starts no download, which would write on a thread of its own: with downloading
+    /// turned on, nothing lands in the icon or font folders, and the steps after them are checked.
+    #[test]
+    fn a_check_starts_no_download() {
+        fn listing(dir: &Path) -> Vec<std::path::PathBuf> {
+            let mut all = Vec::new();
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                all.extend(listing(&entry.path()));
+                all.push(entry.path());
+            }
+            all.sort();
+            all
+        }
+        let dir = temp_dir("check-downloads");
+        let (icons, fonts) = (dir.join("icons"), dir.join("fonts"));
+        figcraft_engine::icons::use_dir(icons.clone());
+        figcraft_engine::fonts::download::use_store_dir(fonts.clone());
+        figcraft_engine::icons::allow_downloads().unwrap();
+        figcraft_engine::fonts::download::allow_downloads().unwrap();
+        let before = (listing(&icons), listing(&fonts));
+        let family = ["Bungee Shade", "Merriweather", "Lato"].into_iter().find(|f| !figcraft_text::has_family(f)).unwrap_or("Lato");
+        let script = dir.join("s.jsonl");
+        let steps = [
+            json!({"command": "icons.download", "params": {"library": "phosphor"}}),
+            json!({"command": "font.download", "params": {"family": family}}),
+            json!({"command": "no.such"}),
+        ];
+        std::fs::write(&script, steps.map(|s| s.to_string()).join("\n")).unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_script(script.to_str().unwrap(), None, None, false, true, &mut Io { out: &mut out, err: &mut err }).unwrap();
+        let (out, err) = (String::from_utf8_lossy(&out), String::from_utf8_lossy(&err));
+        assert_eq!(code, 1, "{err}");
+        assert!(out.lines().take(2).all(|l| l.contains(r#""ok":true"#)), "{out}");
+        assert!(err.contains("step 2 (no.such)") && err.contains("check: 1 step(s) failed"), "{err}");
+        let mut s = Session::new();
+        let libraries = s.execute("icons.libraries", &json!({})).unwrap();
+        assert!(libraries["libraries"].as_array().unwrap().iter().all(|l| l.get("state").is_none()), "no download started: {libraries}");
+        assert_eq!(s.execute("font.downloads", &json!({})).unwrap()["downloads"], json!([]), "no download started");
+        assert_eq!((listing(&icons), listing(&fonts)), before, "nothing was written");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

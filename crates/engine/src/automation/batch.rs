@@ -94,6 +94,8 @@ pub struct BatchScope {
     failed: HashSet<usize>,
     /// The plugin panels each step's result reports, kept out of the results that references read.
     reported: Vec<Option<crate::plugins::Reported>>,
+    /// The failed step the last [`Self::resolve`] stopped at a reference to, until taken.
+    blocked: std::cell::Cell<Option<usize>>,
 }
 
 impl BatchScope {
@@ -106,7 +108,7 @@ impl BatchScope {
                 return Err(bad("command.batch", format!("step {i}: `as` \"{name}\" is already step {first}'s name")));
             }
         }
-        Ok(Self { names, results: Vec::with_capacity(steps.len()), failed: HashSet::new(), reported: Vec::new() })
+        Ok(Self { names, results: Vec::with_capacity(steps.len()), failed: HashSet::new(), reported: Vec::new(), blocked: Default::default() })
     }
 
     /// The results of the steps run so far, in order (failed slots hold null).
@@ -139,6 +141,11 @@ impl BatchScope {
         self.failed.insert(self.next_step());
         self.results.push(Value::Null);
         self.reported.push(None);
+    }
+
+    /// The failed step whose reference made the last [`Self::resolve`] fail, if that was why.
+    pub(crate) fn take_blocked(&self) -> Option<usize> {
+        self.blocked.take()
     }
 
     /// The plugin panels the steps' results report, one entry per step.
@@ -196,6 +203,7 @@ impl BatchScope {
             (n, format!("step {n} (\"{name}\")"))
         };
         if self.failed.contains(&n) {
+            self.blocked.set(Some(n));
             return Err(fail(format!("references {who}, which failed")));
         }
         let path = match o.get("field") {

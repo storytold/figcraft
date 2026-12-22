@@ -417,6 +417,8 @@ fn a_continue_batch_rolls_back_partial_steps_and_keeps_reference_positions() {
     }
     assert!(results[2]["error"].as_str().unwrap().contains("step 2: references step 0, which failed"));
     assert!(results[3]["error"].as_str().unwrap().contains("step 3: references step 0 (\"bad\"), which failed"));
+    assert_eq!((&results[2]["blockedBy"], &results[3]["blockedBy"]), (&json!(0), &json!(0)), "{results}");
+    assert!(results[0].get("blockedBy").is_none(), "a failure of its own: {results}");
     assert!(
         matches!(&s.doc().unwrap().node(text).unwrap().kind, figcraft_doc::NodeKind::Text(t) if t.characters == "orig"),
         "the failed step's partial edit was rolled back"
@@ -426,6 +428,27 @@ fn a_continue_batch_rolls_back_partial_steps_and_keeps_reference_positions() {
         assert_eq!(s.doc().unwrap().node(id(&results[i]["result"])).unwrap().parent, Some(card), "references use raw results, not outcomes");
     }
     assert_eq!(s.doc().unwrap().node(id(&results[4]["result"])).unwrap().name, "Child");
+}
+
+/// Only a valid reference to a failed step marks a step `blockedBy`: one to itself, or one with a
+/// mistake of its own, fails for that mistake.
+#[test]
+fn only_a_valid_reference_to_a_failed_step_blocks() {
+    let mut s = Session::new();
+    let results = s
+        .execute(
+            "command.batch",
+            &json!({"onError": "continue", "commands": [
+                {"command": "no.such", "as": "bad"},
+                {"command": "node.set", "as": "me", "params": {"ids": [{"$ref": "me"}], "props": {"name": "x"}}},
+                {"command": "node.set", "params": {"ids": [{"$ref": "bad", "extra": 1}], "props": {"name": "x"}}},
+                {"command": "node.set", "params": {"ids": [{"$ref": "bad"}], "props": {"name": "x"}}},
+                {"command": "page.rename", "params": {"name": {"$step": 2}}}
+            ]}),
+        )
+        .unwrap();
+    let blocked: Vec<&serde_json::Value> = results.as_array().unwrap().iter().map(|r| &r["blockedBy"]).collect();
+    assert_eq!(blocked, [&json!(null), &json!(null), &json!(null), &json!(0), &json!(2)], "{results}");
 }
 
 #[test]
