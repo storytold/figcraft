@@ -638,3 +638,42 @@ fn the_library_toolbar_mirrors() {
         assert!((en.min.x - (WINDOW_W - rtl.max.x)).abs() <= 1.0, "{name:?}: {en:?} in English, {rtl:?} mirrored");
     }
 }
+
+/// Favorites (a page of folders and files), as a grid and as a list, then the folder's own page:
+/// the titles, the buttons, the way back, a folder and a file each sit where English has them
+/// mirrored across the window, and the mirrored folder still opens.
+#[test]
+fn the_library_heading_folders_and_files_mirror() {
+    use crate::mirror_tests::{WINDOW_W, text_rects};
+    let names = ["Favorites", "NORTHWIND BUILDERS", "post", "Add file…", "All folders", "NORTHWIND BUILDERS", "Actions for NORTHWIND BUILDERS"];
+    for view in ["grid", "list"] {
+        let mut placed = Vec::new();
+        for mirrored in [false, true] {
+            let mut l = lib(&format!("page-mirror-{view}-{mirrored}"));
+            l.u.app.session.projects.set_favorite(&Favorite::File(l.post.clone()), true, 6).unwrap();
+            l.u.app.ui.mirrored = mirrored;
+            l.u.app.ui.home_view.section = crate::home::Section::Favorites;
+            l.u.app.session.prefs.home_views.insert("projects".into(), view.into());
+            // On the page, not in the sidebar (the window's start 240 points).
+            let on_page = |s: &[Shape], text: &str| {
+                text_rects(s, text)
+                    .into_iter()
+                    .find(|r| if mirrored { r.max.x < WINDOW_W - 240.0 } else { r.min.x > 240.0 })
+                    .unwrap_or_else(|| panic!("{view}, mirrored: {mirrored}: no {text:?} on the page"))
+            };
+            let s = settle(&mut l.u);
+            let mut rects: Vec<egui::Rect> = names[..3].iter().map(|n| on_page(&s, n)).collect();
+            rects.push(control_rect(&mut l.u, names[3]));
+            click(&mut l.u, rects[1].center());
+            let s = settle(&mut l.u);
+            assert_eq!(projects(&l.u)["folder"], l.northwind.as_str(), "{view}, mirrored: {mirrored}: the folder opens");
+            rects.extend(names[4..6].iter().map(|n| on_page(&s, n)));
+            rects.push(control_rect(&mut l.u, names[6]));
+            placed.push(rects);
+        }
+        for ((name, en), rtl) in names.iter().zip(&placed[0]).zip(&placed[1]) {
+            assert!((en.min.x - (WINDOW_W - rtl.max.x)).abs() <= 1.0, "{view}, {name:?}: {en:?} in English, {rtl:?} mirrored");
+            assert_eq!(en.min.y, rtl.min.y, "{view}, {name:?}: on the same line");
+        }
+    }
+}
