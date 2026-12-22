@@ -493,12 +493,13 @@ pub(crate) fn unchecked(report: &Report, settings: &Settings) -> Vec<Value> {
 
 impl Ctx<'_> {
     fn walk(&mut self, root: NodeId) {
-        let mut stack = vec![(root, String::new())];
-        while let Some((id, parent)) = stack.pop() {
+        let mut stack = vec![(root, String::new(), false)];
+        while let Some((id, parent, in_locked)) = stack.pop() {
             let Some(n) = self.doc.node(id) else { continue };
-            if !n.visible || n.locked || n.opacity <= 0.001 {
+            if !n.visible || n.opacity <= 0.001 {
                 continue;
             }
+            let locked = in_locked || n.locked;
             // Past the limit what follows is unchecked: say so once a further auditable node
             // exists, not for a hidden or missing node the walk would skip anyway.
             if self.visited >= self.max_nodes {
@@ -508,8 +509,15 @@ impl Ctx<'_> {
             self.visited += 1;
             let name = label(n);
             let path = if parent.is_empty() { name } else { format!("{parent} / {name}") };
-            if !n.is_page() {
+            if !locked && !n.is_page() {
                 self.check_node(n, &path);
+            } else if locked
+                && let NodeKind::Text(t) = &n.kind
+                && !t.characters.trim().is_empty()
+            {
+                // A locked layer is left alone, but it still draws: only the read-only placement
+                // rules look at it.
+                self.check_text_placement(n, &path);
             }
             // An instance's children mirror its main component; audit the main where it lives.
             if matches!(&n.kind, NodeKind::Instance { .. }) {
@@ -517,7 +525,7 @@ impl Ctx<'_> {
                 continue;
             }
             for child in n.children.iter().rev() {
-                stack.push((*child, path.clone()));
+                stack.push((*child, path.clone(), locked));
             }
         }
     }
@@ -532,7 +540,7 @@ impl Ctx<'_> {
         let mut stack: Vec<(NodeId, String)> = instance.children.iter().rev().map(|c| (*c, path.to_string())).collect();
         while let Some((id, parent)) = stack.pop() {
             let Some(n) = self.doc.node(id) else { continue };
-            if !n.visible || n.locked || n.opacity <= 0.001 {
+            if !n.visible || n.opacity <= 0.001 {
                 continue;
             }
             if self.instance_layers >= self.max_nodes {
@@ -1478,6 +1486,22 @@ fn paints(p: &Paint) -> bool {
         }
 }
 
+/// Where the text in `m`'s subtree paints around its glyphs, in page coordinates: the renderer's
+/// paint bounds take in glyphs past a text box, but not the stroke and effects drawn around them.
+fn text_ink_reach(doc: &Document, m: &Node) -> Option<figcraft_geom::Rect> {
+    doc.subtree(m.id)
+        .into_iter()
+        .filter_map(|id| doc.node(id))
+        .filter(|n| n.visible && matches!(n.kind, NodeKind::Text(_)))
+        .filter_map(|n| {
+            let (l, dy) = figcraft_text::layout_node(n)?;
+            let ink = (l.ink_bounds()? + figcraft_geom::Vec2::new(0.0, dy)).inflate(n.outline_reach(), n.outline_reach());
+            let effects = n.effect_paint_reach();
+            Some(figcraft_geom::transform_rect_bbox(doc.world_transform(n.id), ink).inflate(effects, effects))
+        })
+        .reduce(|a, b| a.union(b))
+}
+
 /// What mask `m` lets show, in page coordinates; `None`: nothing. A vector mask shows its outline;
 /// an alpha or luminance mask where the renderer draws it with some alpha (or brightness), read
 /// from its pixels as rectangles of whole pixels.
@@ -1488,10 +1512,9 @@ fn mask_region(doc: &Document, m: &Node) -> Result<Option<figcraft_geom::BezPath
         return Ok(Some(doc.world_transform(m.id) * p));
     }
     // Drawn without its opacity, so a fully transparent mask is the one case that needs saying.
-    // Over all the renderer paints, glyphs past a text box included.
-    let Some(b) = figcraft_render::draw::paint_bounds(doc, m.id).filter(|_| m.opacity > 0.0).map(|b| b.inflate(1.0, 1.0)) else {
-        return Ok(None);
-    };
+    // Over all the renderer paints, glyphs past a text box and the stroke round them included.
+    let Some(b) = figcraft_render::draw::paint_bounds(doc, m.id).filter(|_| m.opacity > 0.0) else { return Ok(None) };
+    let b = text_ink_reach(doc, m).map_or(b, |t| b.union(t)).inflate(1.0, 1.0);
     let scale = (f64::from(MASK_PIXELS) / b.width().max(b.height())).min(2.0);
     let (width, height) = ((b.width() * scale).ceil() as u32, (b.height() * scale).ceil() as u32);
     let view = figcraft_render::View { origin: (b.x0, b.y0), scale, width, height };

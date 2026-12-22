@@ -1760,6 +1760,58 @@ fn labels_over_the_overflowing_lines_of_a_text_mask_overlap() {
     assert!(overlaps(&mut s).is_empty(), "below the mask nothing shows");
 }
 
+/// The stroke round a text mask's overflowing lines shows what it masks too: labels in the stroke
+/// below the last line collide, and past the stroke they do not.
+#[test]
+fn labels_in_the_stroke_below_an_overflowing_text_mask_overlap() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let page = id(&ex(&mut s, "node.create", json!({"type": "frame", "width": 300, "height": 800})));
+    let props = json!({"fontSize": 120, "fill": "#000000", "textAutoResize": "none", "isMask": true,
+                       "stroke": "#000000", "strokeWeight": 120, "strokeAlign": "outside"});
+    let p = json!({"type": "text", "parent": page, "x": 0, "y": 0, "width": 300, "height": 40, "text": "I\nI\nI\nI", "props": props});
+    let mask = id(&ex(&mut s, "node.create", p));
+    let node = s.doc().unwrap().node(mask).unwrap().clone();
+    let (layout, dy) = figcraft_text::layout_node(&node).unwrap();
+    let stem = figcraft_geom::Shape::bounding_box(&layout.glyphs.last().unwrap().path()) + figcraft_geom::Vec2::new(0.0, dy);
+    let paint = figcraft_render::draw::paint_bounds(s.doc().unwrap(), mask).unwrap();
+    // In the stroke under the second line's letter, below what the paint bounds take in.
+    let y = paint.y1.max(stem.y1) + 8.0;
+    assert!(y + 16.0 < stem.y1 + 120.0, "the labels sit in the stroke: {stem:?} {paint:?}");
+    let under = label_at(&mut s, page, stem.center().x - 7.0, y, "ab");
+    let over = label_at(&mut s, page, stem.center().x - 5.0, y + 2.0, "ab");
+    assert_eq!(overlaps(&mut s), vec![over.0], "the stroke shows the labels");
+    for (t, dy) in [(under, 0.0), (over, 2.0)] {
+        ex(&mut s, "node.set", json!({"id": t, "props": {"y": stem.y1 + 140.0 + dy}}));
+    }
+    assert!(overlaps(&mut s).is_empty(), "past the stroke nothing shows");
+}
+
+/// A locked layer still draws: locking a label, or its parent, keeps its placement findings,
+/// while hiding it clears them.
+#[test]
+fn locked_text_is_still_placed() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let page = id(&ex(&mut s, "node.create", json!({"type": "frame", "width": 100, "height": 60})));
+    label_at(&mut s, page, 70.0, 20.0, "abcdefgh");
+    let b = label_at(&mut s, page, 72.0, 22.0, "abcdefgh");
+    let only = json!(["layout.text-overlap", "layout.text-outside"]);
+    let audit = |s: &mut Session| {
+        let r = ex(s, "design.audit", json!({"scope": "page", "rules": &only}));
+        (rule_nodes(&r, "layout.text-overlap").len(), rule_nodes(&r, "layout.text-outside").len())
+    };
+    let open = audit(&mut s);
+    assert!(open.0 == 1 && open.1 == 2, "{open:?}");
+    ex(&mut s, "node.set", json!({"id": b, "props": {"locked": true}}));
+    assert_eq!(audit(&mut s), open, "a locked label");
+    ex(&mut s, "node.set", json!({"id": b, "props": {"locked": false}}));
+    ex(&mut s, "node.set", json!({"id": page, "props": {"locked": true}}));
+    assert_eq!(audit(&mut s), open, "a locked parent");
+    ex(&mut s, "node.set", json!({"id": b, "props": {"visible": false}}));
+    assert_eq!(audit(&mut s), (0, 1), "a hidden label");
+}
+
 /// A repeated group draws its text once per copy: a copy that lands on another label collides with
 /// it and one that passes the frame's edge runs out of it, though the original fits.
 #[test]
