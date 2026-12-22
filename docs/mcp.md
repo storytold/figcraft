@@ -2422,8 +2422,10 @@ everything; File ▸ Export says so in a toast and lists the limits in the expor
 ### Importing SVG
 
 `open_file {path}` opens an SVG as a new document; `run_command {command: "file.import", params:
-{path | data + name, x?, y?, center?}}` adds it to the current page as a frame (top-left at `x, y`,
-or centred there with `center: true`, as pasting does). It comes in editable: groups named from
+{path | data + name, x?, y?, center?}}` adds it to the current page as a frame by default. The SVG viewport
+has its top-left at `x, y`, or is centred there with `center: true`, as pasting does. With `pref.importAssetsAsGroups`
+on, the returned layer is a group fitted to the imported artwork. An SVG with no imported layers
+keeps its frame. It comes in editable: groups named from
 their `id`, transforms baked into the layers, `<rect>`/`<circle>`/`<ellipse>`/`<line>` (and paths
 tracing those outlines) as rectangles with their corner radius, ellipses and lines, everything else
 as vectors; strokes with their width, dashes, caps, joins and miter limit; linear and radial

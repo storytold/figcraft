@@ -613,7 +613,9 @@ pub fn specs() -> Vec<CommandSpec> {
             kept_bool_pref(s, p, "pref.showNewMasks", |x| &mut x.show_new_masks)
         }),
         spec!("pref.highlightHover", "Highlight layers on hover", "{on?}", false, |s, p| pref(s, p, |x| &mut x.highlight_on_hover)),
-        spec!("pref.importAssetsAsGroups", "Import SVG assets as groups", "{on?}", false, |s, p| pref(s, p, |x| &mut x.import_assets_as_groups)),
+        spec!("pref.importAssetsAsGroups", "Import SVG assets as groups", "{on?}", false, |s, p| {
+            kept_bool_pref(s, p, "pref.importAssetsAsGroups", |x| &mut x.import_assets_as_groups)
+        }),
         spec!("pref.renameDuplicates", "Rename duplicated layers", "{on?}", false, |s, p| pref(s, p, |x| &mut x.rename_duplicates)),
         spec!("pref.showDimensions", "Show dimensions on objects", "{on?}", false, |s, p| pref(s, p, |x| &mut x.show_dimensions)),
         spec!("pref.numberKeysOpacity", "Use number keys for opacity", "{on?}", false, |s, p| pref(s, p, |x| &mut x.number_keys_opacity)),
