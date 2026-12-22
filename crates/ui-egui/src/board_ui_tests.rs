@@ -847,6 +847,12 @@ fn shift_and_cmd_clicks_pick_several_cells_for_the_bars_colours() {
     assert_eq!((u.app.session.selection(), picked(&u)), (vec![t], range.clone()));
     click_with(&mut u, (2, 2), Modifiers::COMMAND);
     assert_eq!((u.app.session.selection(), picked(&u).len()), (vec![t], 5));
+    // Quick Cmd/Ctrl clicks on the same cell come as double and triple clicks: each still toggles it.
+    for left in [4, 5] {
+        click_with(&mut u, (2, 2), Modifiers::COMMAND);
+        assert_eq!((u.app.session.selection(), picked(&u).len()), (vec![t], left));
+        assert!(u.app.session.ds().unwrap().text_edit.is_none(), "no typing in the cell");
+    }
     let tree = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
     let b = tree.iter().map(|(_, n)| n).find(|n| n.label() == Some("Blue")).and_then(|n| n.bounds()).unwrap();
     click(&mut u, pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32));

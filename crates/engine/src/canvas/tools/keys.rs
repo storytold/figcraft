@@ -138,6 +138,8 @@ impl Session {
                 return self.tape_abandon();
             }
             self.tool.gesture = Gesture::None;
+            // The release that follows picks no table cell either.
+            self.tool.table_press = None;
             self.tool.highlighter_preview = None;
             self.tool.ink_hold = Default::default();
             self.tool.overlay = Overlay::default();

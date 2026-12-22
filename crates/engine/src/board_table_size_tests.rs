@@ -240,6 +240,34 @@ fn escape_cancels_a_drag_before_it_lets_the_picked_cells_go() {
     assert_eq!((s.selection().to_vec(), active_cells(&s)), (vec![t], vec![]));
 }
 
+/// A Cmd/Ctrl click right after a click on the same cell comes as a double-click: it still takes
+/// the cell out of the pick, and types in nothing.
+#[test]
+fn a_quick_cmd_click_after_a_click_toggles_the_cell() {
+    let (mut s, t, _) = table();
+    pick(&mut s, t, (0, 0), false, false);
+    let p = at(&s, t, 0, 0);
+    for kind in [PointerKind::Down, PointerKind::DoubleClick] {
+        s.pointer(&PointerEvent { cmd: true, ctrl: true, ..PointerEvent::at(kind, p.x, p.y, 1.0) }).unwrap();
+    }
+    assert_eq!((s.selection().to_vec(), active_cells(&s)), (vec![t], vec![]));
+    assert!(s.ds().unwrap().text_edit.is_none());
+}
+
+/// Escape after a press on a cell: the release in place picks nothing, and the range stays.
+#[test]
+fn escape_drops_a_pending_cell_pick() {
+    let (mut s, t, _) = table();
+    pick(&mut s, t, (0, 0), false, false);
+    pick(&mut s, t, (1, 1), true, false);
+    let picked = active_cells(&s);
+    let p = at(&s, t, 1, 2);
+    s.pointer(&PointerEvent::at(PointerKind::Down, p.x, p.y, 1.0)).unwrap();
+    s.escape().unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Up, p.x, p.y, 1.0)).unwrap();
+    assert_eq!((s.selection().to_vec(), active_cells(&s)), (vec![t], picked));
+}
+
 /// Shift or Cmd/Ctrl off the selected table's cells still changes the selection as usual.
 #[test]
 fn modified_clicks_off_the_table_still_select() {

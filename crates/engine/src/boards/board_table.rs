@@ -841,6 +841,13 @@ impl Session {
         }
     }
 
+    /// Whether the release at `ev` ends a Shift or Cmd/Ctrl press on a cell of the selected table,
+    /// which picks cells (however soon it follows another click).
+    pub(crate) fn table_picks_on_release(&self, ev: &PointerEvent) -> bool {
+        self.tool.table_press.is_some_and(|(s, how)| how != Pick::One && within_slop(ev, s))
+            && self.doc().is_ok_and(|d| self.selection().first().is_some_and(|t| table_of(d, *t) == Some(*t) && cell_at(d, *t, ev.p()).is_some()))
+    }
+
     /// Escape with cells picked in the selected table: they are let go and the table stays
     /// selected. False when none were picked.
     pub(crate) fn table_escape(&mut self) -> bool {
