@@ -55,6 +55,22 @@ fn a_wrong_nested_value_names_its_path_the_value_and_the_form() {
             "[0.5,0.0]",
         ),
         (json!({"strokes": [{"type": "plaid"}]}), "strokes[0].type", r#""plaid" (a string)"#, "linearGradient"),
+        (json!({"effects": [{"type": "noise", "sizeY": "wide"}]}), "effects[0].sizeY", r#""wide" (a string)"#, "like 1.0"),
+        (json!({"fills": [{"type": "image", "image": 3}]}), "fills[0].image", "3 (a number)", "like \"hash of a stored image\""),
+        (json!({"strokes": [{"type": "pattern", "source": "tile"}]}), "strokes[0].source", r#""tile" (a string)"#, "like 1"),
+        (json!({"fills": [{"type": "solid", "color": "#FF0000", "showInExport": "no"}]}), "fills[0].showInExport", r#""no" (a string)"#, "like true"),
+        (
+            json!({"fills": [{"type": "linearGradient", "stops": [{"position": "half", "color": "#FF0000"}]}]}),
+            "fills[0].stops[0].position",
+            r#""half" (a string)"#,
+            "like 0.5",
+        ),
+        (
+            json!({"fills": [{"type": "linearGradient", "stops": [{"position": 0, "color": 9}]}]}),
+            "fills[0].stops[0].color",
+            "9 (a number)",
+            "like \"#FF0000\"",
+        ),
         (json!({"fills": [{"type": "fooGradient", "stops": ["#FF0000"]}]}), "fills[0].type", r#""fooGradient" (a string)"#, "radialGradient"),
     ] {
         let e = refused(&mut s, r, props.clone());

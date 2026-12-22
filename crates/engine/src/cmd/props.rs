@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use figcraft_color::{Color, Paint};
+use figcraft_color::{Color, ColorStop, ImageScaleMode, Paint, PaintKind, PatternPaint};
 use figcraft_doc::{
     AutoLayout, Brush, ChildLayout, DecorationStyle, DevStatus, Document, DynamicStroke, Effect, GridTrack, LayoutMode, LetterSpacing, LineHeight,
     ListStyle, MAX_LIST_INDENT, MaskType, Node, NodeId, NodeKind, Repeat, Sizing, StrokeCap, StrokeProps, TextAlignV, TextAutoResize, TextCase,
@@ -152,7 +152,7 @@ fn effect_problem(at: &str, given: &Value) -> Option<String> {
         let types: Vec<&str> = Effect::TYPES.iter().map(|(_, n)| *n).collect();
         return Some(format!("{at}.type: got {}, expected one of {}", ty.map_or_else(|| "nothing".into(), got), types.join(", ")));
     };
-    bad_key::<Effect>(at, given, &serde_json::to_value(example).ok()?)
+    bad_key::<Effect>(at, given, &serde_json::to_value(example).ok()?, true)
 }
 
 /// The paint the errors show as an example, besides a plain colour.
@@ -184,11 +184,14 @@ fn paint_problem(key: &str, v: &Value) -> Option<String> {
         Some("gradient") if given.get("kind").is_some() || serde_json::from_value::<figcraft_color::GradientKind>(norm["kind"].clone()).is_ok() => {
             crate::params::paint_of(&serde_json::from_str(GRADIENT_EXAMPLE).ok()?)?
         }
-        // An image's hash names a stored image: no example fits; serde's own words stand.
-        Some("image") => return None,
+        Some("image") => Paint::image("hash of a stored image", ImageScaleMode::default()),
+        // `source` is the id of the layer drawn as the tile.
+        Some("pattern") => Paint { kind: PaintKind::Pattern(PatternPaint::new(1)), ..Paint::solid(Color::BLACK) },
         _ => {
             let ty = given.get("type").map_or_else(|| "nothing".into(), got);
-            return Some(format!("{at}.type: got {ty}, expected solid, linearGradient, radialGradient, angularGradient, diamondGradient or image"));
+            return Some(format!(
+                "{at}.type: got {ty}, expected solid, linearGradient, radialGradient, angularGradient, diamondGradient, image or pattern"
+            ));
         }
     };
     match norm.get("stops") {
@@ -199,15 +202,17 @@ fn paint_problem(key: &str, v: &Value) -> Option<String> {
             if let Some((j, stop)) =
                 stops.iter().enumerate().find(|(_, s)| serde_json::from_value::<figcraft_color::ColorStop>((*s).clone()).is_err())
             {
-                return Some(format!(
-                    "{at}.stops[{j}]: got {}, expected a colour like \"#FF0000\" or {{\"position\": 0.5, \"color\": \"#FF0000\"}}",
-                    got(stop)
-                ));
+                let at = format!("{at}.stops[{j}]");
+                let like = ColorStop { position: 0.5, color: Color::new(1.0, 0.0, 0.0, 1.0) };
+                // A stop object's wrong field by name; anything else (a missing field, not an object) as a whole.
+                return bad_key::<ColorStop>(&at, stop, &serde_json::to_value(like).ok()?, false).or_else(|| {
+                    Some(format!("{at}: got {}, expected a colour like \"#FF0000\" or {{\"position\": 0.5, \"color\": \"#FF0000\"}}", got(stop)))
+                });
             }
         }
         _ => {}
     }
-    bad_key::<Paint>(&at, &norm, &serde_json::to_value(example).ok()?)
+    bad_key::<Paint>(&at, &norm, &serde_json::to_value(example).ok()?, false)
 }
 
 /// A value an error quotes, with what kind of value it is: `"4" (a string)`.
@@ -225,18 +230,28 @@ fn got(v: &Value) -> String {
 
 /// Where object `given` stops reading as a `T`: the first of its keys whose value, put into
 /// `example` (a `T` that reads), makes that fail, as `{at}.{key}: got …, expected a value like …`.
-/// Keys are matched in their snake_case form, the one `example` serializes to.
-fn bad_key<T: serde::de::DeserializeOwned>(at: &str, given: &Value, example: &Value) -> Option<String> {
+/// With `snake_keys` (what `T` reads after [`snake`]) keys are matched in their snake_case form.
+fn bad_key<T: serde::de::DeserializeOwned>(at: &str, given: &Value, example: &Value, snake_keys: bool) -> Option<String> {
     let (Some(fields), Some(base)) = (given.as_object(), example.as_object()) else { return None };
     fields.iter().find_map(|(k, v)| {
-        let Value::Object(one) = snake(&Value::Object(Map::from_iter([(k.clone(), v.clone())]))) else { return None };
-        let like = one.keys().next().and_then(|key| base.get(key)).map(|e| match color_of(e).filter(|_| e.is_object()) {
+        let one = Value::Object(Map::from_iter([(k.clone(), v.clone())]));
+        let Value::Object(one) = (if snake_keys { snake(&one) } else { one }) else { return None };
+        let (key, value) = one.into_iter().next()?;
+        let reads = |value: &Value| {
+            let mut probe = base.clone();
+            probe.insert(key.clone(), value.clone());
+            serde_json::from_value::<T>(Value::Object(probe)).is_ok()
+        };
+        if reads(&value) {
+            return None;
+        }
+        // A field `example` leaves out (unset, or at a default it doesn't write) takes the first of these that reads.
+        let stand_ins = || [json!(1.0), json!(true), json!([0.0, 0.0]), json!(Color::BLACK)].into_iter().find(|s| reads(s));
+        let like = base.get(&key).cloned().or_else(stand_ins).map(|e| match color_of(&e).filter(|_| e.is_object()) {
             Some(c) => format!(", expected a value like \"{}\"", c.to_css_hex()),
             None => format!(", expected a value like {e}"),
         });
-        let mut probe = base.clone();
-        probe.extend(one);
-        serde_json::from_value::<T>(Value::Object(probe)).is_err().then(|| format!("{at}.{k}: got {}{}", got(v), like.unwrap_or_default()))
+        Some(format!("{at}.{k}: got {}{}", got(v), like.unwrap_or_default()))
     })
 }
 
