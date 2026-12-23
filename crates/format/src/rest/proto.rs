@@ -2,6 +2,7 @@
 //! `transitionNodeID`, scrolling (`overflowDirection`, `scrollBehavior`), and the pages'
 //! `prototypeDevice`, `prototypeBackgrounds` and `prototypeStartNodeID`.
 
+use figcraft_doc::color::PaintKind;
 use figcraft_doc::proto::{
     Action, ConditionalBlock, DeviceRotation, Direction, Easing, Expr, ExprOp, Interaction, KeyMods, MAX_ACTION_DEPTH, MAX_EXPR_DEPTH,
     MAX_VIDEO_SECS, Overflow, OverlayAnchor, OverlayPosition, PrototypeSettings, ScrollPosition, Transition, Trigger, VideoOp, gamepad_button,
@@ -138,12 +139,13 @@ impl Ctx<'_> {
             duration_ms: if ms > 0 { ms } else { DEFAULT_MS },
             easing: easing_type(text(j, "transitionEasing"), None),
             delay_ms: 0,
+            bound: Default::default(),
         })
     }
 
     fn interaction(&mut self, current: NodeId, it: &Value) -> Option<Interaction> {
         let t = it.get("trigger").filter(|t| t.is_object())?;
-        let trigger = self.trigger(t)?;
+        let trigger = self.trigger(current, t)?;
         // Mouse enter, leave, down and up wait before they act (`.fig` files name it `timeout`).
         let delay_ms = num(t, "delay").or_else(|| num(t, "timeout")).filter(|d| d.is_finite()).map_or(0, |d| d.clamp(0.0, MAX_MS) as u32);
         let mut actions = Vec::new();
@@ -159,14 +161,14 @@ impl Ctx<'_> {
             Some(t) => self.transition(t),
             None => (Transition::Instant, DEFAULT_MS, Easing::default()),
         };
-        let mut it = Interaction { trigger, actions, transition, duration_ms, easing, delay_ms };
+        let mut it = Interaction { trigger, actions, transition, duration_ms, easing, delay_ms, bound: Default::default() };
         if it.delay_secs() == 0.0 {
             it.delay_ms = 0;
         }
         Some(it)
     }
 
-    fn trigger(&mut self, t: &Value) -> Option<Trigger> {
+    fn trigger(&mut self, current: NodeId, t: &Value) -> Option<Trigger> {
         match text(t, "type") {
             Some("ON_CLICK") => Some(Trigger::OnClick),
             Some("ON_HOVER") => Some(Trigger::OnHover),
@@ -212,12 +214,17 @@ impl Ctx<'_> {
                 }
                 Some(Trigger::KeyPress { key })
             }
-            Some("ON_MEDIA_END") => Some(Trigger::AfterVideoEnds),
+            Some("ON_MEDIA_END") => {
+                // The layer's own video ends.
+                self.note_video_layer(current);
+                Some(Trigger::AfterVideoEnds)
+            }
             Some("ON_MEDIA_HIT") => {
                 let Some(secs) = num(t, "mediaHitTime").filter(|s| s.is_finite() && *s >= 0.0) else {
                     self.warn("media hit triggers without a valid mediaHitTime were skipped");
                     return None;
                 };
+                self.note_video_layer(current);
                 Some(Trigger::VideoTime { secs: secs.min(MAX_VIDEO_SECS) })
             }
             _ => {
@@ -316,6 +323,7 @@ impl Ctx<'_> {
             }
             _ => 0.0,
         };
+        self.note_video_layer(dest);
         Some(Action::Video { dest, op, secs })
     }
 
@@ -386,6 +394,25 @@ impl Ctx<'_> {
         })
     }
 
+    /// Note when a video trigger or action is on layer `id` without a video fill: it is kept (the
+    /// layer may get one), but nothing plays there until then.
+    fn note_video_layer(&mut self, id: NodeId) {
+        if !self.has_video(id) {
+            self.warn("video triggers and actions on layers without a video fill were imported, but play nothing until the layer has one");
+        }
+    }
+
+    /// Whether imported layer `id` has a video fill (an image fill whose image is a video).
+    fn has_video(&self, id: NodeId) -> bool {
+        let images = &self.doc.images;
+        self.doc.node(id).is_some_and(|n| {
+            n.fills.iter().any(|p| match &p.kind {
+                PaintKind::Image(img) => images.get(&img.image).and_then(|d| d.bytes()).is_some_and(|b| crate::video::size(&b).is_some()),
+                _ => false,
+            })
+        })
+    }
+
     fn set_variable(&mut self, a: &Value) -> Option<Action> {
         let Some((id, kind)) = text(a, "variableId").and_then(|v| self.var_kinds.get_key_value(v)) else {
             self.warn("set-variable actions on variables that aren't in the variables JSON were skipped");
@@ -410,7 +437,7 @@ impl Ctx<'_> {
             Some(VariableValue::Number(n)) => json!(n),
             Some(VariableValue::String(s)) => json!(s),
             Some(VariableValue::Boolean(b)) => json!(b),
-            Some(VariableValue::Alias(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. }) | None => {
+            Some(VariableValue::Easing(_) | VariableValue::Alias(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. }) | None => {
                 self.warn("set-variable actions with values that don't fit the variable were skipped");
                 return None;
             }

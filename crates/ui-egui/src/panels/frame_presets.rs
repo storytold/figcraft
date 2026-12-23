@@ -22,6 +22,17 @@ fn can_frame(doc: &Document, selection: &[NodeId]) -> bool {
             .all(|id| doc.node(*id).and_then(|n| n.parent).is_some_and(|parent| !figcraft_engine::components::structure_locked(doc, parent)))
 }
 
+/// Whether a frame preset search `query` finds the preset `name` (`width`×`height`) in category
+/// `cat`: by name or category, or by its numbers, typed as "1920", "1920x1080" or "1920 1080".
+pub(crate) fn preset_matches(query: &str, cat: &str, name: &str, width: f64, height: f64) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() || name.to_lowercase().contains(&q) || tr(cat).to_lowercase().contains(&q) {
+        return true;
+    }
+    let numbers: Vec<&str> = q.split(|c: char| matches!(c, 'x' | '×' | '*') || c.is_whitespace()).filter(|s| !s.is_empty()).collect();
+    q.contains(|c: char| c.is_ascii_digit()) && format!("{width}×{height}").contains(&numbers.join("×"))
+}
+
 /// Draw New from selection and the expandable frame-preset categories. New from selection wraps
 /// the selected layers in a frame (`object.frameSelection`, #1683); choosing a preset runs
 /// `frame.create` and zooms to the new selection. Both switch to the Move tool.

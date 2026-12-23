@@ -499,6 +499,29 @@ fn the_align_buttons_are_off_for_a_layer_alone_on_the_page() {
     assert!(!align_left(&tree(&mut u)), "one in a frame aligns to it");
 }
 
+#[test]
+fn shift_with_an_align_button_aligns_each_layer_to_its_own_frame() {
+    let (mut u, ..) = setup();
+    let mut make = |cmd: &str, p: serde_json::Value| id(u.app.session.execute(cmd, &p).unwrap());
+    let (fa, fb) = (
+        make("frame.create", json!({"x": 300, "y": 0, "width": 100, "height": 100})),
+        make("frame.create", json!({"x": 500, "y": 50, "width": 100, "height": 100})),
+    );
+    let a = make("shape.rectangle", json!({"x": 40, "y": 10, "width": 10, "height": 10, "parent": fa}));
+    let b = make("shape.rectangle", json!({"x": 70, "y": 10, "width": 10, "height": 10, "parent": fb}));
+    u.app.run("select.set", json!({"ids": [a, b]}));
+    let nodes = tree(&mut u);
+    let r = nodes.iter().find(|n| n.label().is_some_and(|l| l.starts_with("Align left"))).and_then(Node::bounds).expect("the Align left button");
+    let at = pos2(((r.x0 + r.x1) / 2.0) as f32, ((r.y0 + r.y1) / 2.0) as f32);
+    for pressed in [true, false] {
+        let press = Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::SHIFT };
+        u.frame_with(vec![Event::PointerMoved(at), press], Modifiers::SHIFT);
+    }
+    u.frame(vec![]);
+    let x0 = |u: &Ui, n| u.app.session.doc().unwrap().world_bounds(n).unwrap().x0;
+    assert_eq!((x0(&u, a), x0(&u, b)), (x0(&u, fa), x0(&u, fb)), "each at its own frame's left edge");
+}
+
 /// Asserts side-panel and Pages edges are not focusable, and Tab never stops on the
 /// side-panel edges.
 #[test]

@@ -635,13 +635,7 @@ fn sync_text_field_owner(ui: &mut Ui, id: Id, current_val: &str) -> (Option<Stri
 
 /// Discard an editor's active draft and surrender focus.
 fn clear_field_editor(ui: &mut Ui, id: Id) {
-    ui.data_mut(|d| {
-        d.remove::<String>(id.with("editing"));
-        d.remove::<SelectionSnapshot>(id.with("owner_sel"));
-        d.remove::<Option<f64>>(id.with("owner_val"));
-        d.remove::<Option<f64>>(id.with("adopt"));
-        d.remove::<String>(id.with("owner_text"));
-    });
+    forget_field_draft(ui.ctx(), id);
     ui.memory_mut(|m| m.surrender_focus(id.with("te")));
 }
 
@@ -716,7 +710,7 @@ fn number_field_impl(
     let hovered = field_resp.hovered() || lead_resp.hovered() || editing.is_some();
     ui.painter().rect_filled(rect, CornerRadius::same(5), t.field);
     if editing.is_some() {
-        ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, crate::theme::ACCENT), StrokeKind::Inside);
+        ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, t.focus), StrokeKind::Inside);
     } else if hovered {
         ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, t.field_hover_border), StrokeKind::Inside);
     }
@@ -748,22 +742,6 @@ fn number_field_impl(
     };
     // A relative edit of no single value goes to each layer's own.
     let set = |v: f64| Edit::All(FieldEdit::Set(v));
-    let typed = |text: &str| {
-        // A field where 0 is its automatic value takes the word for Auto as input too: the
-        // placeholder's own text (so it is what the field shows, in the UI's language) or the
-        // English word.
-        if let Empty::Auto = empty {
-            let t = text.trim();
-            if t == empty.text() || t.eq_ignore_ascii_case("auto") {
-                return Some(set(0.0));
-            }
-        }
-        match (parse(text, suffix == "%")?, value) {
-            (Typed::Value(v), _) => Some(set(v)),
-            (Typed::Rel(r), Some(cur)) => r.apply(cur).map(set),
-            (Typed::Rel(r), None) => Some(Edit::Each(r)),
-        }
-    };
     // With the keyboard on the field (Tab) and nothing typed yet, the arrows step it as it is.
     if editing.is_none()
         && on_field
@@ -840,7 +818,7 @@ fn number_field_impl(
                 && let Some(by) = arrow_step(ui)
             {
                 // From what is typed (arithmetic too); no single value: each layer's own steps.
-                match typed(&text) {
+                match typed_number(&text, value, suffix, empty) {
                     Some(Edit::All(FieldEdit::Set(v))) => {
                         let nv = stepped(v, 1.0, by);
                         text = fmt_num_local(nv);
@@ -863,19 +841,9 @@ fn number_field_impl(
                 a11y::spend_escape(ui);
                 clear_field_editor(ui, id);
             } else if r.lost_focus() || enter {
-                // Enter, Tab or a click elsewhere commits what was typed (a field left as it was
-                // commits nothing: no undo step, and a rounded display isn't written back).
-                let kept: String = ui.data(|d| d.get_temp(kept_id)).unwrap_or_default();
-                // An edit begun with Cmd/Ctrl commits the value even retyped as it was: the other
-                // sides are to take it ([`edit_began_with_command`]).
-                let for_all = ui.data(|d| d.get_temp::<bool>(id.with("cmdstart"))).unwrap_or(false);
-                let edited = ui.data(|d| d.get_temp::<bool>(id.with("edited"))).unwrap_or(false);
-                if (text != kept || (for_all && edited))
-                    && let Some(e) = typed(&text)
-                {
+                if let Some(e) = finish_number_edit(ui, id, &text, value, suffix, empty) {
                     out = Some(e);
                 }
-                clear_field_editor(ui, id);
             } else if !r.ctx.memory(|m| m.has_focus(r.id)) && !started {
                 clear_field_editor(ui, id);
             } else {
@@ -985,12 +953,174 @@ pub fn secret_field_named(ui: &mut Ui, id: Id, value: &str, width: f32, name: &s
 /// A multi-line text field across the panel (descriptions, notes) that commits when it loses
 /// focus: returns the new text then, when it changed. The draft lives only while it has focus.
 pub fn multiline_field(ui: &mut Ui, id: Id, value: &str, hint: &str, rows: usize) -> Option<String> {
+    multiline_in(ui, id, value, hint, rows, regular(11.0))
+}
+
+/// [`multiline_field`] for code, in a monospace font.
+pub fn code_field(ui: &mut Ui, id: Id, value: &str, hint: &str, rows: usize) -> Option<String> {
+    multiline_in(ui, id, value, hint, rows, egui::FontId::monospace(11.0))
+}
+
+/// What multiline field `id` holds while it has focus (its text not yet committed).
+pub fn multiline_draft(ui: &Ui, id: Id) -> Option<String> {
+    ui.memory(|m| m.has_focus(id.with("te"))).then(|| ui.data(|d| d.get_temp(id.with("editing")))).flatten()
+}
+
+fn typed_number(text: &str, value: Option<f64>, suffix: &str, empty: Empty<'_>) -> Option<Edit> {
+    let set = |v: f64| Edit::All(FieldEdit::Set(v));
+    if matches!(empty, Empty::Auto) && (text.trim() == empty.text() || text.trim().eq_ignore_ascii_case("auto")) {
+        return Some(set(0.0));
+    }
+    match (parse(text, suffix == "%")?, value) {
+        (Typed::Value(v), _) => Some(set(v)),
+        (Typed::Rel(r), Some(cur)) => r.apply(cur).map(set),
+        (Typed::Rel(r), None) => Some(Edit::Each(r)),
+    }
+}
+
+/// The value currently typed into a unitless field, for a live preview before the edit settles.
+pub(crate) fn number_draft(ui: &Ui, id: Id, value: f64) -> Option<f64> {
+    let text = multiline_draft(ui, id)?;
+    if ui.data(|d| d.get_temp::<String>(id.with("kept"))).as_ref() == Some(&text) {
+        return None;
+    }
+    match typed_number(&text, Some(value), "", Empty::Text(""))? {
+        Edit::All(FieldEdit::Set(v)) => Some(v),
+        _ => None,
+    }
+}
+
+fn finish_number_edit(ui: &mut Ui, id: Id, text: &str, value: Option<f64>, suffix: &str, empty: Empty<'_>) -> Option<Edit> {
+    // An unchanged (possibly rounded) display is never written back. A Cmd/Ctrl-begun edit
+    // retyped as it was still applies the value to the other sides of a padding field.
+    let changed = ui.data(|d| {
+        text != d.get_temp::<String>(id.with("kept")).unwrap_or_default()
+            || (d.get_temp::<bool>(id.with("cmdstart")) == Some(true) && d.get_temp::<bool>(id.with("edited")) == Some(true))
+    });
+    clear_field_editor(ui, id);
+    changed.then(|| typed_number(text, value, suffix, empty)).flatten()
+}
+
+/// Commit the focused number field when a press lands outside it, before the click's handler can
+/// remove it from this frame's layout (another layer, page, file or tab).
+pub(crate) fn commit_number_draft(ui: &mut Ui, id: Id, value: impl FnOnce() -> Option<f64>, suffix: &str) -> Option<Edit> {
+    let editor = ui.ctx().read_response(id.with("te"))?;
+    // From the events: a press released in the same frame leaves no press origin. What is typed
+    // before it in this frame is the field's too, though the field won't draw to take it.
+    let (press, before) = ui.input(|i| {
+        let at = i.events.iter().position(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. }))?;
+        let egui::Event::PointerButton { pos, .. } = i.events[at] else { return None };
+        Some((pos, i.events[..at].to_vec()))
+    })?;
+    if (!editor.has_focus() && !editor.lost_focus()) || editor.rect.contains(press) {
+        return None;
+    }
+    let value = value();
+    let text = sync_field_owner(ui, id, value).0?;
+    let cursor = egui::TextEdit::load_state(ui.ctx(), id.with("te")).and_then(|s| s.cursor.char_range());
+    let ctx = ui.ctx().clone();
+    let replayed = replay_typing(text, cursor.map(|r| (r.secondary.index.into(), r.primary.index.into())), &before, |t| ctx.copy_text(t));
+    let Some(text) = replayed else {
+        // Escape before the press drops the edit, as in the field.
+        clear_field_editor(ui, id);
+        return None;
+    };
+    finish_number_edit(ui, id, &text, value, suffix, Empty::Text(tr("Mixed")))
+}
+
+/// Apply the typing in `events` to a one-line field's `text` with its selection `(anchor, caret)`
+/// (in characters; None: the caret at the end): text, paste, cut and copy (their text goes to
+/// `copy`), Backspace, Delete, Left, Right, Home, End and Select all, by character. None: Escape
+/// cancelled the edit.
+// shortcut: word-wise moves and deletes go by character, and Up/Down steps are not replayed; replay those if a field's click-away needs them.
+pub(crate) fn replay_typing(text: String, cursor: Option<(usize, usize)>, events: &[egui::Event], mut copy: impl FnMut(String)) -> Option<String> {
+    let mut chars: Vec<char> = text.chars().collect();
+    let (mut anchor, mut caret) = cursor.unwrap_or((chars.len(), chars.len()));
+    (anchor, caret) = (anchor.min(chars.len()), caret.min(chars.len()));
+    for e in events {
+        let (lo, hi) = (anchor.min(caret), anchor.max(caret));
+        // Typing replaces the selection; the caret follows what it put in.
+        let put = |chars: &mut Vec<char>, by: &str| {
+            chars.splice(lo..hi, by.chars());
+            lo + by.chars().count()
+        };
+        match e {
+            egui::Event::Text(t) | egui::Event::Paste(t) => caret = put(&mut chars, t),
+            egui::Event::Cut | egui::Event::Copy => {
+                if lo < hi {
+                    copy(chars[lo..hi].iter().collect());
+                }
+                if matches!(e, egui::Event::Copy) {
+                    continue;
+                }
+                caret = put(&mut chars, "");
+            }
+            egui::Event::Key { key, pressed: true, modifiers, .. } => {
+                let len = chars.len();
+                let to = match key {
+                    egui::Key::Escape => return None,
+                    egui::Key::Backspace if lo == hi && lo > 0 => {
+                        chars.remove(lo - 1);
+                        lo - 1
+                    }
+                    egui::Key::Delete if lo == hi && lo < len => {
+                        chars.remove(lo);
+                        lo
+                    }
+                    egui::Key::Backspace | egui::Key::Delete => put(&mut chars, ""),
+                    egui::Key::A if modifiers.command => {
+                        (anchor, caret) = (0, len);
+                        continue;
+                    }
+                    egui::Key::ArrowLeft if lo != hi && !modifiers.shift => lo,
+                    egui::Key::ArrowRight if lo != hi && !modifiers.shift => hi,
+                    egui::Key::ArrowLeft => caret.saturating_sub(1),
+                    egui::Key::ArrowRight => (caret + 1).min(len),
+                    egui::Key::Home => 0,
+                    egui::Key::End => len,
+                    _ => continue,
+                };
+                let moving = matches!(key, egui::Key::ArrowLeft | egui::Key::ArrowRight | egui::Key::Home | egui::Key::End);
+                caret = to;
+                if !(moving && modifiers.shift) {
+                    anchor = to;
+                }
+                continue;
+            }
+            _ => continue,
+        }
+        anchor = caret;
+    }
+    Some(chars.into_iter().collect())
+}
+
+/// Drop what text, number or multiline field `id` holds unsaved: a focus lost after this commits
+/// nothing, and with focus kept it starts again from its value.
+pub fn forget_field_draft(ctx: &egui::Context, id: Id) {
+    ctx.data_mut(|d| {
+        d.remove::<String>(id.with("editing"));
+        d.remove::<SelectionSnapshot>(id.with("owner_sel"));
+        d.remove::<Option<f64>>(id.with("owner_val"));
+        d.remove::<Option<f64>>(id.with("adopt"));
+        d.remove::<String>(id.with("owner_text"));
+    });
+}
+
+fn multiline_in(ui: &mut Ui, id: Id, value: &str, hint: &str, rows: usize, font: egui::FontId) -> Option<String> {
     cancel_retargeted_field_save(ui, id);
     let t = Tokens::get(ui.ctx());
     let te = id.with("te");
     let focused = ui.memory(|m| m.has_focus(te));
-    let mut text: String = if focused { ui.data(|d| d.get_temp(id)).unwrap_or_else(|| value.to_string()) } else { value.to_string() };
-    let mut done = false;
+    // A draft is dropped when the selection or the value it was typed over changes (another
+    // layer's field). It is kept only while the field has focus: one the field held last frame
+    // lost the focus before the field was drawn (Tab, a click on the canvas), and still commits;
+    // one from a field that was hidden meanwhile was never seen leaving, and is dropped.
+    let (draft, snap) = sync_text_field_owner(ui, id, value);
+    let frame = ui.ctx().cumulative_frame_nr();
+    let held = ui.data(|d| d.get_temp::<u64>(id.with("held"))).is_some_and(|f| f + 1 == frame);
+    let left = !focused && held && draft.is_some();
+    let mut text = if focused || left { draft.clone().unwrap_or_else(|| value.to_string()) } else { value.to_string() };
+    let mut done = left;
     ui.horizontal(|ui| {
         ui.add_space(PAD);
         let w = ui.available_width() - PAD;
@@ -999,21 +1129,32 @@ pub fn multiline_field(ui: &mut Ui, id: Id, value: &str, hint: &str, rows: usize
                 egui::TextEdit::multiline(&mut text)
                     .id(te)
                     .frame(egui::Frame::NONE)
-                    .font(regular(11.0))
+                    .font(font)
                     .hint_text(hint)
                     .desired_rows(rows)
                     .desired_width(w - 12.0),
             )
         });
         crate::shortcuts::release_field_for_save(&r.inner);
-        done = r.inner.lost_focus();
+        done |= r.inner.lost_focus();
     });
     if done {
-        ui.data_mut(|d| d.remove::<String>(id));
+        clear_field_editor(ui, id);
         return (text != value).then_some(text);
     }
     if ui.memory(|m| m.has_focus(te)) {
-        ui.data_mut(|d| d.insert_temp(id, text));
+        ui.data_mut(|d| {
+            if draft.is_none() {
+                if let Some(s) = snap {
+                    d.insert_temp(id.with("owner_sel"), s);
+                }
+                d.insert_temp(id.with("owner_text"), value.to_string());
+            }
+            d.insert_temp(id.with("editing"), text);
+            d.insert_temp(id.with("held"), frame);
+        });
+    } else {
+        clear_field_editor(ui, id);
     }
     None
 }
@@ -1055,7 +1196,7 @@ fn text_field_in(ui: &mut Ui, id: Id, value: &str, rect: Rect, placeholder: &str
     a11y::text(&resp, name, &shown);
     ui.painter().rect_filled(rect, CornerRadius::same(5), t.field);
     if editing.is_some() {
-        ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, crate::theme::ACCENT), StrokeKind::Inside);
+        ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, t.focus), StrokeKind::Inside);
     } else if resp.hovered() {
         ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, t.field_hover_border), StrokeKind::Inside);
     }
@@ -1149,7 +1290,7 @@ pub(crate) fn search_box(ui: &mut Ui, field: Rect, id: Id, text: &mut String, hi
     let align = if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
     let r = field_editor_aligned(ui, editor, id, text, hint, false, align);
     if r.has_focus() {
-        ui.painter().rect_stroke(field, CornerRadius::same(5), Stroke::new(1.0, crate::theme::ACCENT), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(field, CornerRadius::same(5), Stroke::new(1.0, t.focus), egui::StrokeKind::Inside);
     }
     r
 }
@@ -1163,7 +1304,7 @@ pub fn text_input(ui: &mut Ui, id: Id, text: &mut String, width: f32, hint: &str
     ui.painter().rect_filled(rect, CornerRadius::same(5), t.field);
     let r = field_editor(ui, rect, id, text, hint, false);
     if r.has_focus() {
-        ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, crate::theme::ACCENT), StrokeKind::Inside);
+        ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, t.focus), StrokeKind::Inside);
     } else if ui.rect_contains_pointer(rect) {
         ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, t.field_hover_border), StrokeKind::Inside);
     }
@@ -1378,7 +1519,8 @@ fn elide_with(ui: &Ui, s: &str, max_w: f32, font: egui::FontId, shortened: impl 
     if fit == 0 { "…".into() } else { shortened(&chars, fit) }
 }
 
-/// A row of icon buttons; returns the index clicked.
+/// A row of icon buttons; returns the index clicked. The order stays as given in a mirrored
+/// window (alignment and direction buttons point where they act).
 pub fn segmented(ui: &mut Ui, items: &[(Icon, &str)], active: Option<usize>, cell: f32) -> Option<usize> {
     segmented_in(ui, items, active, cell, false)
 }
@@ -1656,7 +1798,8 @@ pub fn canvas_banner<R>(ctx: &egui::Context, id: Id, canvas: Rect, add: impl FnO
 
 /// Where a dragged row will land: an accent line across `x0..x1` at `y`.
 pub fn insertion_line(painter: &egui::Painter, x0: f32, x1: f32, y: f32) {
-    painter.line_segment([pos2(x0, y), pos2(x1, y)], Stroke::new(2.0, crate::theme::ACCENT));
+    let t = Tokens::get(painter.ctx());
+    painter.line_segment([pos2(x0, y), pos2(x1, y)], Stroke::new(2.0, crate::theme::accent_over(&t, t.panel)));
 }
 
 /// What a drag carries, following the pointer at `at`: `galley` in a small outlined box above
@@ -1667,7 +1810,7 @@ pub fn drag_ghost(ctx: &egui::Context, at: egui::Pos2, galley: std::sync::Arc<eg
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::unique("drag_ghost")));
     let r = Rect::from_min_size(at + vec2(14.0, 10.0), galley.size() + vec2(16.0, 8.0));
     painter.rect_filled(r, CornerRadius::same(5), t.panel);
-    painter.rect_stroke(r, CornerRadius::same(5), Stroke::new(1.0, crate::theme::ACCENT), StrokeKind::Inside);
+    painter.rect_stroke(r, CornerRadius::same(5), Stroke::new(1.0, crate::theme::accent_over(&t, t.panel)), StrokeKind::Inside);
     painter.galley(r.min + vec2(8.0, 4.0), galley, t.text);
 }
 
@@ -1705,13 +1848,40 @@ pub fn paint_field(
     width: f32,
     content: impl FnOnce(&mut Ui, Rect),
 ) -> (Response, Option<FieldEdit>) {
+    let (swatch, opacity) = paint_field_of(ui, id, opacity_id, Some(paint), (Some(f64::from(paint.opacity) * 100.0), None), width, content);
+    (swatch, opacity.and_then(Edit::settled))
+}
+
+/// A [`paint_field`] over paints that may differ: `paint` None (no single paint) leaves the swatch
+/// empty. `opacity` is the opacity field's value in % (None shows "Mixed", whose relative edits,
+/// an arrow key's step, a scrub or `+10`, come back for each paint to make from its own value
+/// ([`number_field_mixed`]); a typed value is one for all of them) and, when it can't be edited
+/// there, why: the field is then disabled and says so on hover.
+pub fn paint_field_of(
+    ui: &mut Ui,
+    id: Id,
+    opacity_id: Id,
+    paint: Option<&figcraft_color::Paint>,
+    opacity: (Option<f64>, Option<&str>),
+    width: f32,
+    content: impl FnOnce(&mut Ui, Rect),
+) -> (Response, Option<Edit>) {
     let t = Tokens::get(ui.ctx());
     let (r, _) = ui.allocate_exact_size(vec2(width, FIELD_H), Sense::hover());
     ui.painter().rect_filled(r, CornerRadius::same(5), t.field);
     let sw = Rect::from_min_size(pos2(r.min.x + 4.0, r.center().y - 8.0), vec2(16.0, 16.0));
-    paint_swatch(ui.painter(), sw, paint);
+    match paint {
+        Some(p) => paint_swatch(ui.painter(), sw, p),
+        None => {
+            ui.painter().rect_stroke(sw, CornerRadius::same(2), Stroke::new(1.0, t.border_strong), egui::StrokeKind::Inside);
+        }
+    }
     let swatch = ui.interact(sw.expand(2.0), id, Sense::click()).tip(tr("Edit colour"));
-    let value = if a11y::active(&swatch.ctx) { paint_name(paint) } else { String::new() };
+    let value = match paint {
+        _ if !a11y::active(&swatch.ctx) => String::new(),
+        Some(p) => paint_name(p),
+        None => tr("Mixed").into(),
+    };
     a11y::color(&swatch, tr("Edit colour"), &value);
     let text_r = Rect::from_min_max(pos2(sw.max.x + 8.0, r.min.y), pos2(r.max.x - 52.0, r.max.y));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(text_r));
@@ -1719,8 +1889,12 @@ pub fn paint_field(
     let op_r = Rect::from_min_max(pos2(r.max.x - 48.0, r.min.y), r.max);
     ui.painter().line_segment([pos2(op_r.min.x, r.min.y + 4.0), pos2(op_r.min.x, r.max.y - 4.0)], Stroke::new(1.0, t.panel));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(op_r));
-    let opacity = number_field(&mut child, opacity_id, Lead::Named(tr("Opacity")), Some(f64::from(paint.opacity) * 100.0), "%", 48.0, 1.0);
-    (swatch, opacity)
+    let (value, off) = opacity;
+    let field = child.add_enabled_ui(off.is_none(), |ui| number_field_mixed(ui, opacity_id, Lead::Named(tr("Opacity")), value, "%", 48.0, 1.0));
+    if let Some(why) = off {
+        field.response.on_disabled_hover_text(why);
+    }
+    (swatch, field.inner.filter(|_| off.is_none()))
 }
 
 /// A paint swatch (with checkerboard under transparent colours).
@@ -1758,11 +1932,17 @@ pub fn slider(
         let x = x_of(v);
         p.rect_filled(Rect::from_min_max(track.min, pos2(x, track.max.y)), CornerRadius::same(2), t.accent);
         p.circle_filled(pos2(x, track.center().y), 6.0, Color32::WHITE);
-        let ring = if resp.hovered() || resp.dragged() { crate::theme::ACCENT } else { t.border_strong };
+        let ring = if resp.hovered() || resp.dragged() { crate::theme::accent_over(&t, t.panel) } else { t.border_strong };
         p.circle_stroke(pos2(x, track.center().y), 6.0, Stroke::new(1.0, ring));
+    }
+    if resp.has_focus() {
+        p.rect_stroke(rect, CornerRadius::same(5), Stroke::new(2.0, t.focus), StrokeKind::Inside);
     }
     if resp.double_clicked() {
         return Some((None, true));
+    }
+    if let Some(v) = slider_keys(ui, &resp, value, min, max) {
+        return Some((Some(v), true));
     }
     if (resp.dragged() || resp.clicked() || resp.drag_started())
         && let Some(pos) = resp.interact_pointer_pos()
@@ -1774,6 +1954,50 @@ pub fn slider(
         return value.map(|v| (Some(v), true));
     }
     None
+}
+
+/// What the keys do to a [`slider`] that has the keyboard: the left and down arrows take a
+/// twentieth of the range off, the right and up arrows add one (a hundredth with Shift), Home and
+/// End go to either end. A mixed value moves from the start. The arrows stay with the slider
+/// instead of moving the keyboard elsewhere, the first one after the slider took the keyboard
+/// included.
+fn slider_keys(ui: &Ui, resp: &Response, value: Option<f64>, min: f64, max: f64) -> Option<f64> {
+    if !resp.has_focus() {
+        return None;
+    }
+    ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() }));
+    let now = value.unwrap_or(min);
+    let mut arrows = 0;
+    let to = ui.input_mut(|i| {
+        let step = (max - min) / if i.modifiers.shift { 100.0 } else { 20.0 };
+        use egui::Key;
+        let mods = i.modifiers;
+        let steps = [(Key::ArrowLeft, -1.0), (Key::ArrowDown, -1.0), (Key::ArrowRight, 1.0), (Key::ArrowUp, 1.0)]
+            .into_iter()
+            .map(|(key, dir)| {
+                let n = i.count_and_consume_key(mods, key);
+                arrows += n;
+                n as f64 * dir
+            })
+            .sum::<f64>();
+        let to = if i.consume_key(mods, Key::Home) {
+            min
+        } else if i.consume_key(mods, Key::End) {
+            max
+        } else if steps != 0.0 {
+            now + steps * step
+        } else {
+            return None;
+        };
+        Some(to.clamp(min, max))
+    });
+    // The lock only holds from the frame after the slider took the keyboard (by Tab, say): an
+    // arrow pressed before that is the slider's too, so the move to the next control it would
+    // also make is called off.
+    if arrows > 0 {
+        ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+    }
+    to
 }
 
 /// [`swatch`] with the screen reader's name for the field it belongs to, so a panel's swatches
@@ -1850,7 +2074,7 @@ pub fn checkbox_tri(ui: &mut Ui, state: Option<bool>, label: &str) -> bool {
     let rtl = rtl(ui);
     let b = flip_rect(rtl, rect, Rect::from_min_size(pos2(rect.min.x, rect.center().y - 7.0), vec2(14.0, 14.0)));
     if state != Some(false) {
-        ui.painter().rect_filled(b, CornerRadius::same(3), t.accent);
+        crate::theme::accent_box(ui.painter(), &t, b, CornerRadius::same(3), t.accent);
         icons::paint(ui.painter(), b.shrink(1.5), if state.is_some() { Icon::Check } else { Icon::Minus }, t.accent_on);
     } else {
         ui.painter().rect_stroke(b, CornerRadius::same(3), Stroke::new(1.0, t.border_strong), StrokeKind::Inside);
@@ -1868,10 +2092,10 @@ pub fn radio(ui: &mut Ui, on: bool, label: &str) -> bool {
     let rtl = rtl(ui);
     let c = pos2(flip_x(rtl, rect, rect.min.x + 7.0), rect.center().y);
     if on {
-        ui.painter().circle_filled(c, 7.0, t.accent);
+        ui.painter().circle(c, 7.0, t.accent, Stroke::new(1.0, t.accent_edge));
         ui.painter().circle_filled(c, 2.5, t.accent_on);
     } else {
-        ui.painter().circle_stroke(c, 6.5, Stroke::new(1.0, if resp.hovered() { crate::theme::ACCENT } else { t.border_strong }));
+        ui.painter().circle_stroke(c, 6.5, Stroke::new(1.0, if resp.hovered() { crate::theme::accent_over(&t, t.panel) } else { t.border_strong }));
     }
     let align = if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
     ui.painter().text(pos2(flip_x(rtl, rect, rect.min.x + 22.0), rect.center().y), align, label, regular(11.0), t.text);
@@ -1897,6 +2121,9 @@ pub fn button(ui: &mut Ui, label: &str, primary: bool, enabled: bool) -> Respons
     ui.painter().rect_filled(rect, CornerRadius::same(5), fill);
     if !primary {
         ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, t.border_strong), StrokeKind::Inside);
+    } else if enabled {
+        // An accent as light (or dark) as the panel keeps the button's shape with an edge.
+        ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, t.accent_edge), StrokeKind::Inside);
     }
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, regular(11.0), text);
     resp
@@ -1910,29 +2137,70 @@ pub fn label(ui: &mut Ui, text: &str, color: Color32) {
 /// Text shown in `rect` that turns into an editor on click (or when its editor has focus, e.g.
 /// after a double-click rename). Returns the new text on Enter / focus loss.
 pub fn text_field_inline(ui: &mut Ui, id: Id, value: &str, rect: Rect, font: egui::FontId) -> Option<String> {
+    text_field_inline_in(ui, id, value, rect, font, tr("Name"), false)
+}
+
+/// [`text_field_inline`] for a value of the selected layers (a hex field), named `name` for
+/// screen readers while shown and while edited. An edit begun for one selection is dropped,
+/// uncommitted, once the selection or the value changes: the field may be drawn for other layers,
+/// or another item, by then.
+pub fn text_field_inline_named(ui: &mut Ui, id: Id, value: &str, rect: Rect, font: egui::FontId, name: &str) -> Option<String> {
+    text_field_inline_in(ui, id, value, rect, font, name, true)
+}
+
+/// [`text_field_inline`] named `name`; `owned`: its edit belongs to the selection it began on.
+fn text_field_inline_in(ui: &mut Ui, id: Id, value: &str, rect: Rect, font: egui::FontId, name: &str, owned: bool) -> Option<String> {
     cancel_retargeted_field_save(ui, id);
     let t = Tokens::get(ui.ctx());
     let te_id = id.with("te");
     let buf_id = id.with("buf");
-    let focused = ui.memory(|m| m.has_focus(te_id));
+    let owner_id = id.with("owner_sel");
+    let selection: Option<SelectionSnapshot> = ui.data(|d| d.get_temp(egui::Id::unique("app_current_selection")));
+    let mut focused = ui.memory(|m| m.has_focus(te_id));
     let mut buf: Option<String> = ui.data(|d| d.get_temp(buf_id));
+    let owner_text_id = id.with("owner_text");
+    if owned && (buf.is_some() || focused) {
+        let owner: Option<SelectionSnapshot> = ui.data(|d| d.get_temp(owner_id));
+        let owner_text: Option<String> = ui.data(|d| d.get_temp(owner_text_id));
+        // Another selection, or the value changed under the edit (another grid moved into its
+        // place, an edit from elsewhere): the draft was for something else.
+        if owner.is_some_and(|o| Some(o) != selection) || owner_text.is_some_and(|t| t != value) {
+            ui.data_mut(|d| {
+                d.remove::<String>(buf_id);
+                d.remove::<SelectionSnapshot>(owner_id);
+                d.remove::<String>(owner_text_id);
+            });
+            ui.memory_mut(|m| m.surrender_focus(te_id));
+            (buf, focused) = (None, false);
+        }
+    }
     let resp = ui.interact(rect, id.with("click"), field_sense(buf.is_some() || focused));
-    a11y::text(&resp, tr("Name"), value);
+    a11y::text(&resp, name, value);
     let started = buf.is_none() && (focused || resp.clicked());
     if started {
         buf = Some(value.to_string());
         ui.memory_mut(|m| m.request_focus(te_id));
         select_all_next(ui, te_id, value);
+        if owned {
+            ui.data_mut(|d| {
+                if let Some(s) = selection {
+                    d.insert_temp(owner_id, s);
+                }
+                d.insert_temp(owner_text_id, value.to_string());
+            });
+        }
     }
     match buf {
         Some(mut text) => {
             ui.painter().rect_filled(rect.expand(2.0), CornerRadius::same(4), t.panel);
-            ui.painter().rect_stroke(rect.expand(2.0), CornerRadius::same(4), Stroke::new(1.0, crate::theme::ACCENT), StrokeKind::Inside);
+            ui.painter().rect_stroke(rect.expand(2.0), CornerRadius::same(4), Stroke::new(1.0, t.focus), StrokeKind::Inside);
             // The editor is at least the theme's field height; centred on a shorter row it
             // keeps its text on the row's middle line instead of hanging below it (#2318).
             let edit = Rect::from_center_size(rect.center(), vec2(rect.width(), rect.height().max(FIELD_H)));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(edit));
             let r = crate::bidi::single_line(&mut child, te_id, &mut text, font, rect.width());
+            // The editor that takes the keyboard goes by the field's name too.
+            a11y::text(&r, name, &text);
             a11y::own_focus(&r);
             keep_focus(&r, started);
             crate::shortcuts::release_field_for_save(&r);

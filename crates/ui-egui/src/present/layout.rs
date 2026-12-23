@@ -208,6 +208,12 @@ pub(super) struct Chrome {
     /// The pane's pop-out button, or the full presenter's "Open in new window": `None` where the
     /// player can't have a window of its own, else whether it is in one now.
     pub(super) pop: Option<bool>,
+    /// The width at the right a floating side panel covers below the bar: the prototype is fitted
+    /// beside it.
+    pub(super) covered_right: f32,
+    /// The pane's Follow button is on: the editor selects and shows each screen the prototype reaches.
+    pub(super) follow: bool,
 }
 
-pub(super) const FULL: Chrome = Chrome { pane: false, bar_h: 40.0, pad: 32.0, round: 0, keys: true, view_only: false, pop: None };
+pub(super) const FULL: Chrome =
+    Chrome { pane: false, bar_h: 40.0, pad: 32.0, round: 0, keys: true, view_only: false, pop: None, covered_right: 0.0, follow: false };

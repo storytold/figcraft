@@ -71,7 +71,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     let r = Rect::from_two_pos(app.to_screen(b.x0, b.y0), app.to_screen(b.x1, b.y1));
     let t = Tokens::get(ctx);
     let accent = crate::theme::canvas_accent(ctx);
-    let toolbar = crate::toolbar::pill_rect(app.canvas.rect, crate::toolbar::bar_width(app)).expand(RADIUS);
+    let toolbar = crate::toolbar::bar_rect(app, ctx).expand(RADIUS);
     let mut picked = None;
     for (key, side) in handles {
         let c = handle_at(r, side);
@@ -160,7 +160,7 @@ pub fn show_folds(app: &mut FigApp, ctx: &egui::Context) {
     }
     let t = Tokens::get(ctx);
     let accent = crate::theme::canvas_accent(ctx);
-    let toolbar = crate::toolbar::pill_rect(app.canvas.rect, crate::toolbar::bar_width(app)).expand(FOLD_RADIUS);
+    let toolbar = crate::toolbar::bar_rect(app, ctx).expand(FOLD_RADIUS);
     let mut picked = None;
     for (node, fold) in targets {
         let Some(b) = app.session.doc().ok().and_then(|d| d.world_bounds(node)) else { continue };
@@ -192,7 +192,14 @@ pub fn show_folds(app: &mut FigApp, ctx: &egui::Context) {
                 };
                 p.rect_filled(rect, FOLD_RADIUS, fill);
                 p.rect_stroke(rect, FOLD_RADIUS, egui::Stroke::new(1.0, edge), egui::StrokeKind::Inside);
-                let ink = if hot || fold.folded { egui::Color32::WHITE } else { t.text_secondary };
+                // On the accent, ink that reads on it (black on a white or near-white accent).
+                let ink = if hot {
+                    crate::theme::ink_on(accent)
+                } else if fold.folded {
+                    egui::Color32::WHITE
+                } else {
+                    t.text_secondary
+                };
                 if fold.folded {
                     p.text(rect.center(), egui::Align2::CENTER_CENTER, &label, font, ink);
                 } else {

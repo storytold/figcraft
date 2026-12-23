@@ -599,3 +599,24 @@ fn grainy_layers_patch_as_they_render() {
         assert!(worst <= 2, "{why}: {work:?} is {worst} levels off a full render");
     }
 }
+
+#[test]
+fn an_edit_in_a_repeated_group_redraws_every_copy() {
+    let mut d = Document::new("repeat");
+    let page = d.first_page().unwrap();
+    let group = d.create(page, NodeKind::Group, "G", 20.0, 40.0, 40.0, 40.0).unwrap();
+    let tile = d.create(group, NodeKind::Rectangle, "Tile", 0.0, 0.0, 40.0, 40.0).unwrap();
+    solid(d.get_mut(tile).unwrap(), "E03030");
+    d.get_mut(group).unwrap().repeat = Some(Box::new(figcraft_doc::Repeat { kind: figcraft_doc::RepeatKind::Horizontal, count: 4, offset: 20.0 }));
+    let doc = Arc::new(d);
+    let (mut r, v) = (Retained::default(), view(0.0, 0.0, 1.0));
+    check(&mut r, &doc, page, &v);
+    let recolored = edit(&doc, |d| solid(d.get_mut(tile).unwrap(), "3070E0"));
+    assert!(partial(check(&mut r, &recolored, page, &v)));
+    // Outlines show every copy too: the last one's edge, three steps of 60 along.
+    let outlined = render_view(&doc, page, &v, &Options { outline_mode: true, ..Default::default() }).unwrap();
+    let at = |x: u32, y: u32| outlined.pixel(x, y).unwrap();
+    // Between two copies: the page.
+    let page_colour = at(70, 60);
+    assert!((198..203).any(|x| at(x, 60) != page_colour), "the last copy's left edge is outlined");
+}

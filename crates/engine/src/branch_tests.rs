@@ -431,3 +431,25 @@ fn random_edits_on_both_sides_merge() {
     }
     assert!(disjoint >= 10 && conflicted >= 5 && lists >= 3, "{disjoint} disjoint, {conflicted} with conflicts, {lists} lists merged item by item");
 }
+
+#[test]
+fn library_edits_on_a_branch_publish_from_main_after_the_merge() {
+    let mut s = Session::with_document(base());
+    let f = ok(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 10, "height": 10, "name": "Chip"}))["id"].clone();
+    let chip = NodeId(ok(&mut s, "component.create", json!({"ids": [f]}))["id"].as_u64().unwrap());
+    let first = ok(&mut s, "library.publish", json!({}))["version"].as_u64();
+    let id = ok(&mut s, "branch.create", json!({"name": "Rename"}))["id"].as_str().unwrap().to_string();
+    ok(&mut s, "object.rename", json!({"ids": [chip], "name": "Pill"}));
+    let published = s.doc().unwrap().published.clone();
+    // Both entry points refuse before making a version or reaching a server.
+    for (cmd, p) in [("library.publish", json!({})), ("library.publishToServer", json!({"server": "https://example.invalid/?key=k"}))] {
+        let err = s.execute(cmd, &p).unwrap_err();
+        assert!(matches!(err, crate::EngineError::Disabled(_, _)) && err.to_string().contains("merge"), "{cmd}: {err}");
+        assert_eq!(s.doc().unwrap().published, published, "{cmd} made no version");
+    }
+    ok(&mut s, "branch.merge", json!({"id": id}));
+    let out = ok(&mut s, "library.publish", json!({}));
+    assert!(out["version"].as_u64() > first, "{out}");
+    let lib = s.doc().unwrap().published.clone().unwrap();
+    assert!(lib.manifest.components.iter().any(|c| c.id == chip && c.name == "Pill"), "{:?}", lib.manifest.components);
+}

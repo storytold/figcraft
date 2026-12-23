@@ -12,7 +12,7 @@ use crate::a11y;
 use crate::i18n::{tr, trf};
 use crate::icons::{self, Icon};
 use crate::popover::{Hold, Open, Popover};
-use crate::theme::{ACCENT, Tokens, regular};
+use crate::theme::{Tokens, regular};
 use crate::{FigApp, widgets};
 
 /// The oldest messages go past this many.
@@ -34,6 +34,9 @@ fn list_id() -> egui::Id {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Notice {
     pub text: String,
+    /// The engine's English when `text` is its translation (an engine refusal): what the control
+    /// channel reports, the same on every machine.
+    pub english: Option<String>,
     pub at: u64,
     pub read: bool,
 }
@@ -49,12 +52,20 @@ impl Notices {
     /// Keep `text`, shown at `at`. The same message again (a retry, a repeated click) moves its
     /// entry to the top instead of filling the list with copies.
     pub fn push(&mut self, text: &str, at: u64) {
-        if let Some(i) = self.list.iter().position(|n| n.text == text) {
+        self.push_translated(text, None, at);
+    }
+
+    /// [`push`](Self::push) for an engine message shown translated, `english` its engine text.
+    /// The same message is matched by its engine English, so one shown again in another language
+    /// still moves its entry.
+    pub fn push_translated(&mut self, text: &str, english: Option<&str>, at: u64) {
+        let same = english.unwrap_or(text);
+        if let Some(i) = self.list.iter().position(|n| n.english.as_deref().unwrap_or(&n.text) == same) {
             self.list.remove(i);
         } else if self.list.len() == KEEP {
             self.list.pop_front();
         }
-        self.list.push_back(Notice { text: text.to_owned(), at, read: false });
+        self.list.push_back(Notice { text: text.to_owned(), english: english.map(str::to_owned), at, read: false });
     }
 
     pub fn unread(&self) -> usize {
@@ -79,9 +90,11 @@ impl Notices {
         self.list.clear();
     }
 
-    /// The control channel's view (`ui.inspect` → `notices`), newest first.
+    /// The control channel's view (`ui.inspect` → `notices`), newest first: engine messages in the
+    /// engine's English, whatever the UI language.
     pub fn inspect(&self) -> Value {
-        let items: Vec<_> = self.list.iter().rev().map(|n| json!({"text": n.text, "at": n.at, "read": n.read})).collect();
+        let text = |n: &Notice| n.english.clone().unwrap_or_else(|| n.text.clone());
+        let items: Vec<_> = self.list.iter().rev().map(|n| json!({"text": text(n), "at": n.at, "read": n.read})).collect();
         json!({"open": self.is_open(), "unread": self.unread(), "items": items})
     }
 }
@@ -98,7 +111,7 @@ pub fn bell(app: &mut FigApp, ui: &mut Ui, t: &Tokens, center: egui::Pos2, size:
     let glyph = Rect::from_center_size(r.center(), Vec2::splat(icon));
     icons::paint(ui.painter(), glyph, Icon::Bell, t.icon);
     if unread > 0 {
-        ui.painter().circle(glyph.right_top() + vec2(-2.0, 3.0), 3.5, ACCENT, egui::Stroke::new(1.5, t.tab_bar));
+        ui.painter().circle(glyph.right_top() + vec2(-2.0, 3.0), 3.5, crate::theme::accent_over(t, t.tab_bar), egui::Stroke::new(1.5, t.tab_bar));
     }
     if resp.clicked() {
         let open = !app.ui.notices.is_open();
@@ -157,7 +170,7 @@ fn row(ui: &mut Ui, t: &Tokens, i: usize, n: &Notice) -> bool {
         ui.horizontal_top(|ui| {
             let (dot, _) = ui.allocate_exact_size(vec2(8.0, 16.0), Sense::hover());
             if !n.read {
-                ui.painter().circle_filled(dot.center(), 3.0, ACCENT);
+                ui.painter().circle_filled(dot.center(), 3.0, crate::theme::accent_over(t, t.panel));
             }
             ui.vertical(|ui| {
                 ui.set_width(WIDTH - 2.0 * 12.0 - 8.0 - 12.0);

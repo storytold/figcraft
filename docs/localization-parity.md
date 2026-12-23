@@ -1,6 +1,6 @@
 # Localization parity
 
-> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-12-07 · **Change:** minor (Hindi draft catalog, 0 and 1 take the singular; a right-to-left UI language mirrors the rows of the Design panel (controls from the right, section buttons, sub-labels, checkboxes, radios and disclosures, the selection header) and the layers and pages lists (indent, disclosure, icon and name from the right, eye and padlock on the left, names and rename fields aligned to their start); a right-to-left UI language (Arabic) mirrors the window: the icon rail and layers panel on the right, the Design panel on the left, popovers beside it over the canvas, egui's scroll bars, submenus and checkboxes mirrored; web builds with craft-fonts embed Noto Sans Arabic Regular by default, and required web builds reject catalogs without it, so Persian and Arabic documents draw without extra build flags (#1902); other scripts remain opt-in with `FIGCRAFT_EMBED_SCRIPTS`; documents: a paragraph's base direction can be forced with Text ▸ Text direction, as Add right-to-left text says (#1830); Bosnian draft catalog, one/few/other plurals; German terminology corrections (M10): gradient stops, OpenType stylistic sets and the Home-screen preference; partial review, catalog remains a draft; Arabic draft catalog, count-neutral plurals and web font gate; Thai draft catalog and Thai UI fonts; a missing translation fails no check: `cargo xtask i18n-report` lists them; Vietnamese draft catalog; string counts re-measured: 2,352 entries; Russian and Turkish catalogs reviewed by native speakers, Russian one/few/many plurals; Czech and Indonesian drafts; the Japanese draft completed; counts re-measured; Windows UI language from the first preferred language; draft catalogs catch up: every draft translates every string again; Simplified Chinese draft catalog; macOS finds its downloadable CJK system fonts (#406); string counts re-measured: 2,272 entries, the drafts at 95–99%; Swedish command labels and menu wordings; Russian, Swedish, Turkish, Czech and Indonesian listed; a duplicated paragraph removed) · **Target:** Figma Design (desktop app 126.10.7)
+> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-12-09 · **Change:** minor (decimal plural rules: `trn_decimal` picks CLDR's category for counts with a fraction; Hindi draft catalog, 0 and 1 take the singular; a right-to-left UI language mirrors the rows of the Design panel (controls from the right, section buttons, sub-labels, checkboxes, radios and disclosures, the selection header) and the layers and pages lists (indent, disclosure, icon and name from the right, eye and padlock on the left, names and rename fields aligned to their start); a right-to-left UI language (Arabic) mirrors the window: the icon rail and layers panel on the right, the Design panel on the left, popovers beside it over the canvas, egui's scroll bars, submenus and checkboxes mirrored; web builds with craft-fonts embed Noto Sans Arabic Regular by default, and required web builds reject catalogs without it, so Persian and Arabic documents draw without extra build flags (#1902); other scripts remain opt-in with `FIGCRAFT_EMBED_SCRIPTS`; documents: a paragraph's base direction can be forced with Text ▸ Text direction, as Add right-to-left text says (#1830); Bosnian draft catalog, one/few/other plurals; German terminology corrections (M10): gradient stops, OpenType stylistic sets and the Home-screen preference; partial review, catalog remains a draft; Arabic draft catalog, count-neutral plurals and web font gate; Thai draft catalog and Thai UI fonts; a missing translation fails no check: `cargo xtask i18n-report` lists them; Vietnamese draft catalog; string counts re-measured: 2,352 entries; Russian and Turkish catalogs reviewed by native speakers, Russian one/few/many plurals; Czech and Indonesian drafts; the Japanese draft completed; counts re-measured; Windows UI language from the first preferred language; draft catalogs catch up: every draft translates every string again; Simplified Chinese draft catalog; macOS finds its downloadable CJK system fonts (#406); string counts re-measured: 2,272 entries, the drafts at 95–99%; Swedish command labels and menu wordings; Russian, Swedish, Turkish, Czech and Indonesian listed; a duplicated paragraph removed) · **Target:** Figma Design (desktop app 126.10.7)
 
 FigCraft's interface has a localization layer with an English catalog, a Russian catalog reviewed
 by a native speaker, and Spanish (with a Latin American overlay), French, German, Brazilian
@@ -22,7 +22,7 @@ supported by both apps (CJK, Arabic and Devanagari shaping, IME); Figma has no v
 
 - **Layer:** one TOML catalog per language in `crates/ui-egui/locales/`, baked into the binary by
   the UI crate's build script (desktop and web; nothing read at run time). Keys are the English text
-  (`tr("Fill")`, `trf` for `{named}` placeholders, `trn` for counts with one/few/many/other plural forms), so
+  (`tr("Fill")`, `trf` for `{named}` placeholders, `trn` for counts with one/few/many/other plural forms, `trn_decimal` for decimal counts), so
   a missing translation shows English, never a raw key. One English text that needs two
   translations takes a context (`"Fill|sizing"`).
 - **Strings:** 1,747 UI keys in `en.toml` (42 with plural forms; ~110 are labels from engine and
@@ -30,7 +30,7 @@ supported by both apps (CJK, Arabic and Devanagari shaping, IME); Figma has no v
   and 31 menu wordings by command id: 2,352 entries (counted against `en.toml` and the complete
   Spanish catalog's command and menu tables). Command ids, the CLI, MCP and the control
   channel stay English. Accessibility names come from the same strings.
-- **Language preference:** Preferences ▸ Language (System, then each catalog by its own name:
+- **Language preference:** Preferences ▸ General ▸ Language (System, then each catalog by its own name:
   English, Bosanski, Čeština, Deutsch, Español, Español (Latinoamérica), Français, Bahasa Indonesia, 日本語,
   한국어, Português (Brasil), Русский, Svenska, Türkçe, Tiếng Việt, 简体中文, 繁體中文（台灣）), applied at once without a
   restart; System takes the first of the OS's preferred languages that has a catalog (on Windows
@@ -52,10 +52,16 @@ supported by both apps (CJK, Arabic and Devanagari shaping, IME); Figma has no v
   `cargo xtask ci`) lists what each language lacks. Every draft translated every string on
   2026-10-12; by 2026-10-17 the strings added since left them at 95–99% (table below).
 - **Not yet localized:** messages the engine writes (errors, a few toasts, Developer Mode property values
-  such as "inside"), number formatting (decimal points stay `.`), and decimal plural rules
-  (`trn` takes integers: Czech and Bosnian use one/few/other and Russian one/few/many; French and Brazilian
-  Portuguese take the singular for 0 as well; Japanese, Korean, Chinese and Vietnamese have one form;
-  CLDR's "many" for millions in French, Spanish and Portuguese reads as the plural).
+  such as "inside"), number formatting (decimal points stay `.`), and CLDR's "many" for millions
+  in French, Spanish and Portuguese (it reads as the plural).
+- **Decimal plurals:** `trn_decimal(key, n, decimals, args)` writes a decimal count with at most
+  `decimals` fraction digits (trailing zeros dropped, the UI language's decimal separator) and picks
+  CLDR's category for the number as written: Czech takes `many` (a missing `many` reads `other`);
+  Bosnian picks by the fraction digits (1.1 one, 1.2 few, 1.5 other); French and Brazilian
+  Portuguese take `one` for 0–1.x; Hindi, Bengali and Hebrew take `one` for 0.x; Russian, Polish,
+  English and every other catalog language take `other` (Japanese, Korean, Thai, Chinese and
+  Vietnamese have one form). A count written without a fraction takes `trn`'s integer rule. The
+  browser build's save timeout ("didn't confirm it within {n} seconds") uses it.
 - **Script support in documents:** Unicode bidi with Arabic shaping and mirrored brackets in text
   layers; a paragraph's base direction forced with Text ▸ Text direction (#1830); right-to-left
   list markers and indents; right-to-left names in the layers panel, tabs
@@ -80,8 +86,12 @@ supported by both apps (CJK, Arabic and Devanagari shaping, IME); Figma has no v
   the disclosure, icon and name there and the eye and padlock on the left; names and rename
   fields align to their start. Inside a control nothing turns round: number fields, swatches and
   their values, and buttons for physical directions (align left, align right) stay as they are.
-  Still left to right: the Assets panel, version history, Dev Mode's own layouts, the colour
-  picker, the toolbar, the tab bar and the home screen. Cyrillic, Turkish and Czech letters draw from the UI fonts
+  Dev Mode mirrors as well: the Inspect panel's property rows, its code and measurement lists and
+  its dev resource rows run from the right. So does the home screen: its sidebar (sections and
+  Favorites), the file cards and lists with their toolbar (sort, type, filter, grid and list), the
+  templates and the Online list.
+  Still left to right: the Assets panel, version history, the colour picker, the toolbar and the
+  tab bar. Cyrillic, Turkish and Czech letters draw from the UI fonts
   (no font added; Russian checked in screenshots). CJK translations are shorter than English; the same ellipsis
   and tooltip cover the few that don't fit (the sizing dropdowns).
 - **CJK UI fonts:** egui's fonts and Inter have no CJK glyphs. Once the UI language, the open
@@ -122,7 +132,7 @@ supported by both apps (CJK, Arabic and Devanagari shaping, IME); Figma has no v
 | Traditional Chinese (Taiwan) | zh-Hant | 2,647 / 2,647 (100%: 1,975 UI strings, 641 command labels, 31 menu wordings; draft, counted 2026-11-03) | yes | CJK text and IME in documents; UI text in an installed Noto Sans CJK TC, then Microsoft JhengHei, PingFang TC or Heiti TC (web: only with a built-in TC face); zh-TW, zh-HK, zh-MO and zh-Hant read it, an explicit Hans stays Simplified | no | draft | 1–2 (after native review) |
 | Spanish | es, es-419 | 2,352 / 2,352 (100%, draft); es-419 overlays 104 Latin American wordings (draft) | yes | Latin | no | draft | 0–1 (after native review) |
 | Hindi | hi | 3,232 / 3,232 (100%: 2,467 UI strings, 731 command labels, 34 menu wordings; draft, counted 2026-12-07) | yes | Devanagari shaping works in documents; the desktop UI draws names, values and the Hindi UI in an installed Devanagari face (Nirmala UI, Kohinoor Devanagari, Noto Sans Devanagari, Lohit; #2014); the web picker offers Hindi only when the build embeds Noto Sans Devanagari (`FIGCRAFT_EMBED_SCRIPTS=Deva`) | no | draft | 1–2 (after native review) |
-| Arabic | ar | 1,857 / 1,857 UI strings, 620 command labels, 31 menu wordings (draft, counted 2026-10-28) | catalog complete; native review pending | Existing bidi/shaping and Arabic system fallback; web builds with craft-fonts embed Noto Sans Arabic by default for documents and the Arabic UI (#1902); the window and the Design panel's and layers' rows mirror; the Assets panel, Dev Mode, the toolbar and tab bar do not | no | draft | review + the rest of the mirroring (not re-estimated) |
+| Arabic | ar | 1,857 / 1,857 UI strings, 620 command labels, 31 menu wordings (draft, counted 2026-10-28) | catalog complete; native review pending | Existing bidi/shaping and Arabic system fallback; web builds with craft-fonts embed Noto Sans Arabic by default for documents and the Arabic UI (#1902); the window, the Design panel's and layers' rows, Dev Mode's Inspect panel and the home screen mirror; the Assets panel, the toolbar and tab bar do not | no | draft | review + the rest of the mirroring (not re-estimated) |
 | French | fr | 2,328 / 2,352 (99.0%, draft) | yes | Latin | no | draft | 1–2 (after native review) |
 | Portuguese | pt-BR | 2,331 / 2,352 (99.1%, draft) | yes | Latin | no | draft | 1–2 (after native review) |
 | Indonesian | id | 2,292 / 2,352 (97.4%, draft) | yes | Latin | no | draft | 1–2 (after native review) |
@@ -134,7 +144,7 @@ supported by both apps (CJK, Arabic and Devanagari shaping, IME); Figma has no v
 
 Other languages (measured 2026-10-22): Russian (`ru`) 2,352 / 2,352 (100%), reviewed and approved
 by VanTan, one/few/many integer plurals; Swedish (`sv`) 2,314 / 2,352 (98.4%), its command labels and menu
-wordings added 2026-10-17 (#599), native review welcome; Turkish (`tr`) 2,291 / 2,352 (97.4%), whose header
+wordings added 2026-10-17 (#599), native review welcome; Turkish (`tr`) complete (all missing keys filled 2026-12-11, #3561), whose header
 says it was machine-drafted and reviewed by a native speaker; Czech (`cs`) 2,292 / 2,352 (97.4%), a draft
 with one/few/other plurals; Bosnian (`bs`, Bosanski, added 2026-10-30) 2,566 / 2,566 (100%: 1,906 UI
 strings, 629 command labels, 31 menu wordings), a machine draft awaiting native review, with
@@ -144,8 +154,7 @@ The layer is done. Per-language hours above are agent hours for a catalog of ~1,
 (a machine draft, then a pass over the panels for overflow), plus each language's plural rule where
 it isn't one/other; every language also needs a native speaker's review (human). Left before full
 parity besides the languages: localizing engine messages and number formatting (4–6 h);
-the rest of the right-to-left mirroring (Assets, Dev Mode, the toolbar, the tab bar, the home
-screen) is in Arabic's hours (the window mirrors since 2026-10-31, the Design panel's rows and
+the rest of the right-to-left mirroring (Assets, the toolbar, the tab bar) is in Arabic's hours (the window mirrors since 2026-10-31, the Design panel's rows and
 the layers since 2026-11-18). Total: **29–51 h** (kept on
 2026-10-17: Indonesian's draft takes 2–3 h off, about what bringing the drafts back from 95% to
 every string adds).
@@ -158,6 +167,7 @@ Hindi and Arabic.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-09 | minor | Decimal plural rules: `trn_decimal` takes a decimal count, writes it with at most the given fraction digits in the UI language's separator and picks CLDR's category for numbers with a fraction in every catalog language (Czech many, Bosnian by the fraction digits, French and Brazilian Portuguese one for 0–1.x, Hindi, Bengali and Hebrew one for 0.x, other elsewhere); integer counts unchanged. The browser build's save-timeout message uses it, and Czech gives that message a `many` form. Tests: `every_catalog_language_has_its_decimal_plural_rule`, `decimal_counts_without_a_fraction_keep_the_integer_rule`, `decimal_counts_are_written_with_their_cldr_operands`, `decimal_counts_pick_the_catalog_form`. Grade unchanged |
 | 2026-12-07 | minor | Hindi (`hi`, हिन्दी) draft catalog: every UI string (2,467), command label (731) and menu wording (34), machine-drafted in standard Hindi (Devanagari, polite -एँ/-ें imperatives, design terms as Indian designers say them) and marked as a draft awaiting native review. Preferences ▸ Language lists हिन्दी, `pref.language hi` selects it, and System maps hi, hi-IN and hi-Deva-IN to it. Hindi plurals: 0 and 1 take one. The desktop UI draws it in the installed Devanagari face #2014 picks; the web picker offers it only with an embedded Noto Sans Devanagari. Eight import-note and board strings the code already used were added to `en.toml`. Tests: `hindi_is_picked_for_hindi_locales`, `the_web_offers_hindi_only_with_its_face`. Grade unchanged (native review pending) |
 | 2026-11-18 | minor | Mirrored panel rows: in a right-to-left UI the shared panel row (`right::block`) lays its controls out from the right, and the section header, `tight_end`, sub-labels, checkbox, radio and disclosure helpers, the selection header and the Dev Mode and export section titles mirror; the layers and pages lists and the left panel's header mirror (indent, disclosure, icon and name from the right, eye and padlock on the left, `bidi::paint_name_from`), and name fields align to their start; the layers list, as wide as its widest name (#1904), starts scrolled to its right end. Evidence: `crates/ui-egui/src/mirror_tests.rs`. The Assets panel, version history, Dev Mode's layouts, the colour picker, the toolbar, the tab bar and the home screen stay left to right. No grade change |
 | 2026-11-13 | patch | Rows that recent merges had duplicated or garbled are merged back into one row each (no behaviour change): Hindi, Arabic. |

@@ -346,7 +346,7 @@ pub fn outline_caster(doc: &Document, n: &Node) -> Option<Vec<Outline>> {
     }
     let shape =
         n.kind.is_frame_like() || matches!(n.kind, NodeKind::Rectangle | NodeKind::Ellipse { .. } | NodeKind::Polygon { .. } | NodeKind::Star { .. });
-    let plain = n.effects.iter().filter(|e| e.visible).all(|e| matches!(e.kind, EffectKind::DropShadow(_) | EffectKind::InnerShadow(_)));
+    let plain = n.effects.iter().filter(|e| e.shows()).all(|e| matches!(e.kind, EffectKind::DropShadow(_) | EffectKind::InnerShadow(_)));
     // Colours first: an image is only looked at (in full, once) when nothing else fills the box
     // and a drop shadow is there to cast.
     let fills = || n.fills.iter().any(opaque) || (drop_shadows(n).next().is_some() && n.fills.iter().any(|f| fills_opaque(doc, n, f)));

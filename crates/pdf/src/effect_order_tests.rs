@@ -79,6 +79,31 @@ fn a_shader_layer_is_the_renderers_image_with_its_transparency() {
     // The colour image and its soft mask (an image of its own).
     assert_eq!(count_images(&shaded), count_images(&plain) + 2);
     assert!(String::from_utf8_lossy(&shaded).contains("/SMask"), "the image keeps the layer's transparency");
+    // The same pattern written as code is the same PDF; code that can't be drawn leaves it vector.
+    let code = |source: &str| {
+        let s = figcraft_doc::Shader { pattern: figcraft_doc::ShaderPattern::Code, source: source.into(), ..figcraft_doc::Shader::default() };
+        vec![Effect { kind: EffectKind::Shader(s), visible: true }]
+    };
+    d.get_mut(r).unwrap().effects = code("0.5 + 0.5 * sin(tau * x)");
+    assert!(export_pdf(&d, &[r], &PdfOptions::default()).unwrap() == shaded);
+    d.get_mut(r).unwrap().effects = code("0.5 + ");
+    assert!(export_pdf(&d, &[r], &PdfOptions::default()).unwrap() == plain);
+}
+
+#[test]
+fn a_pattern_source_with_code_that_cant_be_drawn_stays_vector() {
+    use figcraft_color::{PaintKind, PatternPaint};
+    let mut d = Document::new("pdf pattern");
+    let page = d.first_page().unwrap();
+    let sources = d.add_page("Sources");
+    let src = d.create(sources, NodeKind::Rectangle, "Cell", 0.0, 0.0, 20.0, 20.0).unwrap();
+    d.get_mut(src).unwrap().fills = vec![Paint::solid(Color::from_hex("3366CC").unwrap())];
+    let r = d.create(page, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 100.0).unwrap();
+    d.get_mut(r).unwrap().fills = vec![Paint { kind: PaintKind::Pattern(PatternPaint::new(src.0)), ..Paint::solid(Color::WHITE) }];
+    let plain = export_pdf(&d, &[r], &PdfOptions::default()).unwrap();
+    let broken = figcraft_doc::Shader { pattern: figcraft_doc::ShaderPattern::Code, source: "0.5 + ".into(), ..figcraft_doc::Shader::default() };
+    d.get_mut(src).unwrap().effects = vec![Effect { kind: EffectKind::Shader(broken), visible: true }];
+    assert_eq!(count_images(&export_pdf(&d, &[r], &PdfOptions::default()).unwrap()), count_images(&plain));
 }
 
 #[test]

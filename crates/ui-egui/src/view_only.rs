@@ -4,8 +4,14 @@
 //! presenter starts at the frame the address names (else where Present starts). The presenter has
 //! no Close, and Escape and Cmd/Ctrl+W do nothing; nothing it offers changes the file (no device or
 //! responsive choice, no comments). Until there is something to present the window says why.
+//!
+//! An embed ([`embed`]: the browser build at `<web>embed#join=<view link>`, framed by another
+//! page) joins the file behind a view link instead, and refuses any other link. It shows the
+//! file's canvas with no tabs, toolbar or panels (on the layer the link names, unselected), or
+//! with `#play` its prototype, as above. Either follows every edit made in the file.
 
 use egui::Ui;
+use figcraft_engine::live::{Access, SessionId, Status};
 use serde_json::json;
 
 use crate::i18n::{tr, trf};
@@ -20,10 +26,22 @@ pub struct ViewOnly {
     name: String,
     /// The frame the address names to start at, as given.
     start: Option<String>,
-    /// The presenter was started.
+    /// The presenter was started (an embed's canvas: shown).
     presented: bool,
     /// Why there is nothing to present.
     note: Option<String>,
+    /// An embed: the file comes from a join, not a download.
+    embed: Option<Embed>,
+}
+
+/// An embed's join, and what it shows.
+#[derive(Debug)]
+struct Embed {
+    session: SessionId,
+    /// The file's canvas (else its prototype).
+    canvas: bool,
+    /// The layer the link selected to zoom to was let go, once the canvas was fitted to it.
+    settled: bool,
 }
 
 impl ViewOnly {
@@ -49,15 +67,93 @@ pub fn open(app: &mut FigApp, name: &str, read: ReadFuture, start: Option<String
     app.ui.view_only = Some(ViewOnly { name: name.to_string(), start: start.filter(|s| !s.trim().is_empty()), ..ViewOnly::default() });
 }
 
+/// Make the window an embed of the file behind the view link `link`: its canvas, or with `play`
+/// its prototype from frame `start` (a layer id; `None`: where Present starts). The link is joined
+/// at once, without the Join dialog: the page that framed this one chose it, and only a view link
+/// is kept (see [`begin`]). Without a link the window only says so: an embed never becomes the
+/// editor.
+pub fn embed(app: &mut FigApp, link: Option<&str>, play: bool, start: Option<String>) {
+    app.ui.home = false;
+    app.ui.present_view = crate::present::PresentView::default();
+    let link = link.map(str::trim).filter(|l| !l.is_empty());
+    let session = link.and_then(|link| app.run("collab.join", json!({ "link": link }))).and_then(|j| j["session"].as_u64());
+    let note = match (link, session) {
+        (None, _) => Some(tr("This address names no file to show.").to_string()),
+        // `collab.join` said why it can't (shown as an error too).
+        (Some(_), None) => Some(tr("Couldn't open the embedded file.").to_string()),
+        _ => None,
+    };
+    app.ui.view_only = Some(ViewOnly {
+        start: start.filter(|s| !s.trim().is_empty()),
+        note,
+        embed: session.map(|session| Embed { session, canvas: !play, settled: false }),
+        ..ViewOnly::default()
+    });
+}
+
+/// An embed showing its file's canvas: once the file is in front, the editor draws it with its
+/// interface hidden (it can't be shown again), no tabs, and only looking around on the canvas
+/// ([`crate::canvas`]). Lets go of the layer the link selected once the canvas, sized, was fitted
+/// to it.
+pub fn canvas(app: &mut FigApp) -> bool {
+    begin(app);
+    let Some(ViewOnly { presented: true, note: None, embed: Some(e), .. }) = app.ui.view_only.as_ref() else { return false };
+    let (session, settled) = (e.session, e.settled);
+    let in_front = e.canvas && app.session.ds().is_ok_and(|d| app.session.live.get(session).is_some_and(|l| l.doc_uid == Some(d.uid)));
+    if !in_front {
+        return false;
+    }
+    // Nothing but the canvas: no presenter started from the keyboard either.
+    app.ui.present = None;
+    if let Ok(ds) = app.session.ds_mut() {
+        ds.view.ui_hidden = true;
+        // The canvas's first sizing zooms to the selection the link made (and clears this flag).
+        if settled || ds.fit_selection_when_sized {
+            return true;
+        }
+        ds.selection.clear();
+    }
+    if let Some(e) = app.ui.view_only.as_mut().and_then(|v| v.embed.as_mut()) {
+        e.settled = true;
+    }
+    true
+}
+
+/// Where an embed's join is: `Ok(true)` once its file is here with a view link, `Ok(false)` on
+/// its way, else why it shows nothing. A link that could change the file is left at once: a page
+/// that frames this one must not get a way to edit.
+fn joined(app: &mut FigApp, session: SessionId) -> Result<bool, String> {
+    let Some(live) = app.session.live.get(session) else { return Err(tr("The embedded file isn't open any more.").to_string()) };
+    if let Status::Failed { reason } = &live.status {
+        return Err(crate::live::failure_text(reason).into_owned());
+    }
+    if !live.syncing() {
+        return Ok(false);
+    }
+    if live.info.as_ref().map(|i| i.access) != Some(Access::View) {
+        app.run("collab.leave", json!({ "session": session }));
+        return Err(tr("Only a view link can be embedded: this link could change the file.").to_string());
+    }
+    Ok(true)
+}
+
 /// The view-only window's frame: the presenter once the file is open, else why there is none.
 pub fn show(app: &mut FigApp, ui: &mut Ui) {
     begin(app);
+    // Why there is nothing to show comes first: a session that ended stops what it played.
+    if app.ui.view_only.as_ref().is_some_and(|v| v.note.is_some()) {
+        app.ui.present = None;
+    }
     if app.ui.present.is_some() {
         crate::present::show(app, ui);
         return;
     }
     let t = Tokens::get(ui.ctx());
-    let note = app.ui.view_only.as_ref().and_then(|v| v.note.clone());
+    let note = app
+        .ui
+        .view_only
+        .as_ref()
+        .and_then(|v| v.note.clone().or_else(|| v.embed.as_ref().filter(|_| !v.presented).map(|_| tr("Opening the file…").to_string())));
     egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.canvas)).show(ui, |ui| {
         if let Some(note) = note {
             ui.centered_and_justified(|ui| ui.label(egui::RichText::new(note).font(regular(14.0)).color(t.text_secondary)));
@@ -65,10 +161,28 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
     });
 }
 
-/// Once the file is open: start the presenter (once), or note why it can't be.
+/// Once the file is open: start the presenter (once; an embed's canvas: show it), or note why it
+/// can't be. An embed notes too when its session ends.
 fn begin(app: &mut FigApp) {
     let Some(v) = app.ui.view_only.as_ref() else { return };
-    if v.note.is_some() || !app.ui.pending_opens.is_empty() || (v.presented && app.ui.present.is_some()) {
+    if v.note.is_some() || !app.ui.pending_opens.is_empty() {
+        return;
+    }
+    let canvas = v.embed.as_ref().is_some_and(|e| e.canvas);
+    if let Some(session) = v.embed.as_ref().map(|e| e.session) {
+        match joined(app, session) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(note) => {
+                if let Some(v) = app.ui.view_only.as_mut() {
+                    v.note = Some(note);
+                }
+                return;
+            }
+        }
+    }
+    let Some(v) = app.ui.view_only.as_ref() else { return };
+    if v.presented && (canvas || app.ui.present.is_some()) {
         return;
     }
     let note = if v.presented {
@@ -76,6 +190,8 @@ fn begin(app: &mut FigApp) {
         Some(tr("Nothing to present.").to_string())
     } else if app.session.ds().is_err() {
         Some(trf("Couldn't open {name}.", &[("name", &v.name)]))
+    } else if canvas {
+        None
     } else {
         let start = v.start.clone();
         present(app, start.as_deref()).err()

@@ -10,8 +10,8 @@ use std::collections::BTreeSet;
 
 use figcraft_color::{BlendMode, Color, ImageScaleMode, PaintKind};
 use figcraft_doc::{
-    AutoLayout, CellAlign, CrossAlign, Document, EffectKind, HConstraint, LayoutMode, LetterSpacing, LineHeight, MainAlign, Node, NodeId, NodeKind,
-    Sizing, StrokeAlign, TextAlignH, TextAlignV, TextAutoResize, TextCase, TextData, TextDecoration, TextStyle, VConstraint,
+    AutoLayout, CellAlign, ContentAlign, CrossAlign, Document, EffectKind, HConstraint, LayoutMode, LetterSpacing, LineHeight, MainAlign, Node,
+    NodeId, NodeKind, Sizing, StrokeAlign, TextAlignH, TextAlignV, TextAutoResize, TextCase, TextData, TextDecoration, TextStyle, VConstraint,
 };
 
 use super::swift::one_line;
@@ -312,11 +312,32 @@ struct Element {
     /// A slot's parameter and the local its loop names: the content passed in takes the place of
     /// the children, which are the default.
     slot: Option<(String, String)>,
+    /// The `Canvas` over a wrapping slot's panel: content passed in that is placed on a canvas
+    /// (`Canvas.Left` set) goes there instead of in the panel's lines.
+    slot_overlay: Option<String>,
+    /// The local this element is added to, when not its parent's (a sibling of the parent).
+    into: Option<String>,
+    /// Declared ahead of its siblings (another sibling adds to it), still added in its order.
+    early: bool,
+    /// Statements after its children (lines relative to its indent; not with a slot).
+    post: Vec<String>,
 }
 
 impl Element {
     fn new(ctor: &str) -> Self {
-        Element { lead: Vec::new(), var: String::new(), ctor: ctor.to_string(), calls: Vec::new(), adds: "Children", kids: Vec::new(), slot: None }
+        Element {
+            lead: Vec::new(),
+            var: String::new(),
+            ctor: ctor.to_string(),
+            calls: Vec::new(),
+            adds: "Children",
+            kids: Vec::new(),
+            slot: None,
+            slot_overlay: None,
+            into: None,
+            early: false,
+            post: Vec::new(),
+        }
     }
 
     fn call(&mut self, c: impl Into<String>) {
@@ -361,11 +382,23 @@ impl Element {
         out.push('\n');
         let Some((param, item)) = &self.slot else {
             self.write_kids(depth, out);
+            for l in &self.post {
+                out.push_str(&format!("{pad}{l}\n"));
+            }
             return;
         };
         let deeper = uno_indent(depth + 2);
         out.push_str(&format!("{pad}if ({param} is not null)\n{pad}{{\n{inner}foreach (var {item} in {param}())\n{inner}{{\n"));
-        out.push_str(&format!("{deeper}{}.Children.Add({item});\n{inner}}}\n{pad}}}\n", self.var));
+        match &self.slot_overlay {
+            None => out.push_str(&format!("{deeper}{}.Children.Add({item});\n", self.var)),
+            Some(over) => {
+                let deepest = uno_indent(depth + 3);
+                out.push_str(&format!("{deeper}if ({item}.ReadLocalValue(Canvas.LeftProperty) != DependencyProperty.UnsetValue)\n{deeper}{{\n"));
+                out.push_str(&format!("{deepest}{over}.Children.Add({item});\n{deeper}}}\n{deeper}else\n{deeper}{{\n"));
+                out.push_str(&format!("{deepest}{}.Children.Add({item});\n{deeper}}}\n", self.var));
+            }
+        }
+        out.push_str(&format!("{inner}}}\n{pad}}}\n"));
         if !self.kids.is_empty() {
             out.push_str(&format!("{pad}else\n{pad}{{\n"));
             self.write_kids(depth + 1, out);
@@ -376,9 +409,16 @@ impl Element {
     /// Each child's statements at `depth`, followed by the line that adds it.
     fn write_kids(&self, depth: usize, out: &mut String) {
         let pad = uno_indent(depth);
-        for k in &self.kids {
+        for k in self.kids.iter().filter(|k| k.early) {
             k.write(depth, out);
-            if self.adds == "Child" {
+        }
+        for k in &self.kids {
+            if !k.early {
+                k.write(depth, out);
+            }
+            if let Some(into) = &k.into {
+                out.push_str(&format!("{pad}{into}.Children.Add({});\n", k.var));
+            } else if self.adds == "Child" {
                 out.push_str(&format!("{pad}{}.Child = {};\n", self.var, k.var));
             } else {
                 out.push_str(&format!("{pad}{}.Children.Add({});\n", self.var, k.var));
@@ -397,9 +437,11 @@ enum Place {
     /// its content keeps hugging (its size then follows the content, as FigCraft's layout does).
     Root,
     At(f64, f64),
+    /// `flex`: the parent wraps, so it is a `FlexPanel` and the child takes its attached call.
     Line {
         vertical: bool,
         z: Option<usize>,
+        flex: bool,
     },
     Independent {
         x: f64,
@@ -474,17 +516,23 @@ pub(crate) fn uno_class(ctx: &Ctx, comment: &str, decls: &str, class: &str, ctor
     top.write(2, &mut body);
     body.push_str(&format!("{}Content = {};\n", uno_indent(2), top.var));
     let mut out = String::new();
-    let usings: Vec<&str> = [
+    let mut usings: Vec<&str> = [
         ("using Microsoft.UI.Text;", "FontWeights."),
         ("using Windows.Foundation;", "new Rect("),
+        ("using Windows.Foundation;", "new Point("),
         ("using Windows.UI;", "Color.FromArgb("),
         ("using Windows.UI.Text;", "FontStyle."),
         ("using Uno.Toolkit.UI;", "new AutoLayout("),
+        ("using Uno.Toolkit.UI;", "new FlexPanel("),
+        // A child of a wrapping layout passed in as slot content, without the panel itself.
+        ("using Uno.Toolkit.UI;", ".FlexPanel("),
     ]
     .into_iter()
     .filter(|(_, marker)| body.contains(marker))
     .map(|(u, _)| u)
     .collect();
+    // One `using` line for several of its markers (they are listed next to each other).
+    usings.dedup();
     for u in &usings {
         out.push_str(u);
         out.push('\n');
@@ -506,13 +554,25 @@ pub(crate) fn uno_slot(doc: &Document, slot: NodeId, depth: usize) -> String {
     let ctx = Ctx { doc, root: slot, comp: None, base: 0 };
     let mut g = Gen::new(&ctx);
     let (mut body, mut vars) = (String::new(), Vec::new());
-    for k in ctx.kids(n) {
+    let kids = ctx.kids(n);
+    // A wrapping slot takes its content as its frame does its children: the ones that ignore the
+    // layout go with a child in the lines, or (with none) are placed on a canvas, which the slot
+    // puts in the canvas over its `FlexPanel`.
+    if let Some(l) = n.layout.as_ref().filter(|l| l.wrap && l.mode != LayoutMode::Grid) {
+        let (items, loose) = g.flex_items(l, &kids, (n.width, n.height), 0);
+        for e in items.into_iter().chain(loose) {
+            e.write(depth + 1, &mut body);
+            vars.push(e.var);
+        }
+        return format!("() =>\n{pad}{{\n{body}{inner}return [{}];\n{pad}}}", vars.join(", "));
+    }
+    for k in kids {
         let Some(c) = doc.node(k) else { continue };
         let [_, _, _, _, x, y] = c.transform.as_coeffs();
         let place = match n.layout.as_ref() {
             Some(_) if c.child_layout.absolute => Place::Independent { x, y, z: None },
             Some(l) if l.mode == LayoutMode::Grid => Place::Flow,
-            Some(l) => Place::Line { vertical: l.mode == LayoutMode::Vertical, z: None },
+            Some(l) => Place::Line { vertical: l.mode == LayoutMode::Vertical, z: None, flex: l.wrap },
             None => Place::At(x, y),
         };
         if let Some(e) = g.layer(c, 1, place) {
@@ -609,7 +669,7 @@ impl<'a> Gen<'a> {
     }
 
     /// A frame-like layer, group or rectangle. Auto layout is an `AutoLayout` (horizontal,
-    /// vertical) or a `Grid` (grid mode); anything else is a `Border` holding a `Canvas` with the
+    /// vertical), a `FlexPanel` (wrapping) or a `Grid` (grid mode); anything else is a `Border` holding a `Canvas` with the
     /// children at their offsets.
     fn boxed(&mut self, n: &Node, depth: usize, at: Place) -> Element {
         match n.layout.as_ref() {
@@ -632,9 +692,18 @@ impl<'a> Gen<'a> {
         };
         let weights = if l.strokes_included { [0.0; 4] } else { weights };
         let pad = [pt - weights[0], pr - weights[1], pb - weights[2], pl - weights[3]];
-        let behind = pad.iter().any(|p| *p < 0.0);
         let grid = l.mode == LayoutMode::Grid;
-        let mut line = Element::new(if grid { "new Grid()" } else { "new AutoLayout()" });
+        let flex = l.wrap && !grid;
+        // A `FlexPanel` has no border or corner radius: a `Border` behind it draws the box.
+        let boxed = flex && (stroke_color(n).is_some() || n.corners.radii.iter().any(|r| *r > 0.0));
+        let behind = boxed || pad.iter().any(|p| *p < 0.0);
+        let mut line = Element::new(if grid {
+            "new Grid()"
+        } else if flex {
+            "new FlexPanel()"
+        } else {
+            "new AutoLayout()"
+        });
         line.slot = self.slot(n);
         let kids = self.ctx.kids(n);
         let vertical = l.mode == LayoutMode::Vertical;
@@ -655,7 +724,9 @@ impl<'a> Gen<'a> {
                 _ => CellAlign::Min,
             },
         );
-        for (i, k) in kids.iter().enumerate().take(MAX_CHILDREN) {
+        let shown = &kids[..kids.len().min(MAX_CHILDREN)];
+        let overlay = if flex { self.flex_children(n, l, shown, depth, &mut line) } else { None };
+        for (i, k) in shown.iter().enumerate().filter(|_| !flex) {
             let Some(c) = self.ctx.doc.node(*k) else { continue };
             // "First on top": the paint order descends, the order of the children stays.
             let z = (l.reverse_z && !grid).then_some(kids.len() - i);
@@ -688,7 +759,7 @@ impl<'a> Gen<'a> {
                     None => Place::Flow,
                 }
             } else {
-                Place::Line { vertical, z }
+                Place::Line { vertical, z, flex }
             };
             line.kids.extend(self.layer(c, depth + 1, place));
         }
@@ -702,21 +773,34 @@ impl<'a> Gen<'a> {
             }
         };
         let mut outer;
-        if behind {
-            // The layout inside keeps the whole padding; the border is drawn behind it.
-            let mut border = Element::new("new Border()");
-            self.paint_box(&mut border, n, false, at);
-            if grid {
-                grid_calls(&mut line, l, &tracks, [pt, pr, pb, pl]);
+        if behind || overlay.is_some() {
+            // In a `Grid`: the border behind the layout (which then keeps the whole padding), the
+            // layout, and the canvas over a wrapping layout.
+            let mut layers = Vec::new();
+            if behind {
+                let mut border = Element::new("new Border()");
+                self.paint_box(&mut border, n, false, at);
+                border.var = self.fresh(&format!("{} border", n.name), "border");
+                layers.push(border);
             } else {
-                layout_calls(&mut line, l, [pt, pr, pb, pl]);
+                self.paint_box(&mut line, n, false, at);
+            }
+            // With the border beside it, the layout insets its content as FigCraft's does: the
+            // padding, plus an inside stroke when strokes are included.
+            let (it, ir, ib, il) = figcraft_layout::insets(n, l);
+            let inner = if behind { [it, ir, ib, il] } else { pad };
+            if grid {
+                grid_calls(&mut line, l, &tracks, inner);
+            } else {
+                layout_calls(&mut line, l, inner);
             }
             outer = Element::new("new Grid()");
             place(&mut outer, n, at);
             size(&mut outer);
-            border.var = self.fresh(&format!("{} border", n.name), "border");
             line.var = self.fresh(&format!("{} layout", n.name), "layout");
-            outer.kids = vec![border, line];
+            layers.push(line);
+            layers.extend(overlay);
+            outer.kids = layers;
             common(&mut outer, n);
         } else {
             outer = line;
@@ -734,6 +818,177 @@ impl<'a> Gen<'a> {
             clip(&mut outer, n, at);
         }
         outer
+    }
+
+    /// `e`, written for layer `c` at its offset on a canvas as large as its frame (`frame` long in
+    /// the design): unless it is pinned to the top left, it keeps to its constraints whenever
+    /// layout runs, against the canvas it is in. Read from its parent, that works for slot content
+    /// too, which is put in the slot's canvas.
+    fn pinned(&mut self, mut e: Element, c: &Node, frame: (f64, f64)) -> Element {
+        if c.constraints.horizontal == HConstraint::Left && c.constraints.vertical == VConstraint::Top {
+            return e;
+        }
+        let Some(follow) = following(&e, c, (0.0, 0.0)) else { return e };
+        let canvas = self.fresh(&format!("{} canvas", e.var), "canvas");
+        let (var, i1) = (e.var.clone(), uno_indent(1));
+        e.post.push(format!("{var}.LayoutUpdated += (_, _) =>"));
+        e.post.push("{".into());
+        e.post.push(format!("{i1}if ({var}.Parent is FrameworkElement {canvas})"));
+        e.post.push(format!("{i1}{{"));
+        let lines = follow_lines(&[follow], frame, &canvas, None);
+        e.post.extend(lines.into_iter().map(|l| format!("{}{l}", uno_indent(2))));
+        e.post.push(format!("{i1}}}"));
+        e.post.push("};".into());
+        e
+    }
+
+    /// The children of wrapping frame `n` in its `FlexPanel` `line`, and the `Canvas` over the
+    /// panel for those that ignore the layout with no child in the lines to go with (see
+    /// [`Gen::flex_items`]). A slot's panel always has that canvas: its default content is added to
+    /// it from inside the panel's code, where content passed in is routed to it too.
+    fn flex_children(&mut self, n: &Node, l: &AutoLayout, kids: &[NodeId], depth: usize, line: &mut Element) -> Option<Element> {
+        let mut overlay = Element::new("new Canvas()");
+        let routed = line.slot.is_some();
+        if routed {
+            overlay.var = self.fresh(&format!("{} overlay", n.name), "canvas");
+            overlay.early = true;
+            line.slot_overlay = Some(overlay.var.clone());
+        }
+        let (items, loose) = self.flex_items(l, kids, (n.width, n.height), depth);
+        line.kids.extend(items);
+        for mut e in loose {
+            if routed {
+                e.into = Some(overlay.var.clone());
+                line.kids.push(e);
+            } else {
+                overlay.kids.push(e);
+            }
+        }
+        if overlay.kids.is_empty() && !routed {
+            return None;
+        }
+        if overlay.var.is_empty() {
+            overlay.var = self.fresh(&format!("{} overlay", n.name), "canvas");
+        }
+        Some(overlay)
+    }
+
+    /// The children of a wrapping layout (`kids`, in order) as the items of its `FlexPanel`, and
+    /// those that ignore the layout with no child in the lines (at their offsets on a canvas).
+    /// A panel has no children out of its lines, so a child that ignores the layout goes with the
+    /// child in the lines that paints just under it: a `Grid` takes that child's place in the
+    /// line, holding it and a `Canvas` over it with the other at its offset from it. It then takes
+    /// no place in the lines and paints over and under the same children as in the design (below
+    /// them all, it goes on a canvas under the lowest).
+    /// `frame` is the frame's size in the design, against which their constraints apply.
+    /// The loose ones keep to their constraints on the canvas they go in (see [`Gen::pinned`]).
+    fn flex_items(&mut self, l: &AutoLayout, kids: &[NodeId], frame: (f64, f64), depth: usize) -> (Vec<Element>, Vec<Element>) {
+        let doc = self.ctx.doc;
+        let nodes: Vec<Option<&Node>> = kids.iter().map(|k| doc.node(*k)).collect();
+        let anchors = flex_anchors(&nodes, l.reverse_z);
+        let vertical = l.mode == LayoutMode::Vertical;
+        let mut built: Vec<Option<Element>> = Vec::new();
+        let mut loose = Vec::new();
+        for (i, c) in nodes.iter().enumerate() {
+            // "First on top": the paint order descends, the order of the children stays.
+            let z = l.reverse_z.then_some(kids.len() - i);
+            let made = match (c, anchors[i]) {
+                (None, _) => None,
+                (Some(c), _) if !c.child_layout.absolute => self.layer(c, depth + 1, Place::Line { vertical, z, flex: true }),
+                (Some(c), Some((j, _))) => {
+                    let [_, _, _, _, x, y] = c.transform.as_coeffs();
+                    let [_, _, _, _, ax, ay] = nodes[j].map_or([0.0; 6], |a| a.transform.as_coeffs());
+                    self.layer(c, depth + 2, Place::At(x - ax, y - ay))
+                }
+                (Some(c), None) => {
+                    let [_, _, _, _, x, y] = c.transform.as_coeffs();
+                    loose.extend(self.layer(c, depth + 1, Place::At(x, y)).map(|e| self.pinned(with_z(e, z), c, frame)));
+                    None
+                }
+            };
+            built.push(made);
+        }
+        let rank = |i: usize| if l.reverse_z { kids.len() - i } else { i };
+        let mut items = Vec::new();
+        for (j, c) in nodes.iter().enumerate() {
+            let Some(c) = c.filter(|c| !c.child_layout.absolute) else { continue };
+            let Some(item) = built[j].take() else { continue };
+            // The ones going with it, bottom first.
+            let mut with: Vec<usize> = (0..kids.len()).filter(|i| anchors[*i].is_some_and(|a| a.0 == j)).collect();
+            with.sort_by_key(|i| rank(*i));
+            // Their locals, layers and offsets from the frame: the ones written (from `c`, which
+            // carry a text's half-leading) plus where `c` is in the design.
+            let [_, _, _, _, ax, ay] = c.transform.as_coeffs();
+            let mut follow = Vec::new();
+            let mut take = |over: bool| -> Vec<Element> {
+                with.iter()
+                    .filter(|i| anchors[**i].is_some_and(|a| a.1 == over))
+                    .filter_map(|i| {
+                        let e = built[*i].take()?;
+                        follow.extend(nodes[*i].and_then(|n| following(&e, n, (ax, ay))));
+                        Some(e)
+                    })
+                    .collect()
+            };
+            let (under, over) = (take(false), take(true));
+            if under.is_empty() && over.is_empty() {
+                items.push(item);
+                continue;
+            }
+            let z = l.reverse_z.then_some(kids.len() - j);
+            items.push(self.anchored(c, item, (under, over), (&follow, frame), Place::Line { vertical, z, flex: true }));
+        }
+        (items, loose)
+    }
+
+    /// Child `a` of a wrapping layout (built as `item`) with the children that ignore the layout
+    /// and go with it, on canvases under and over it: a `Grid` in its place in the line (`at`),
+    /// which takes its attached calls and its name comment.
+    /// The others are written at their offsets from `a` as laid out in the design; `follow` (their
+    /// locals, layers and offsets from the frame, and the frame's size in the design) keeps them
+    /// there when the lines reflow: whenever layout runs, each is placed where its constraints put
+    /// it in the panel as sized now, less where the `Grid` sits in the panel.
+    fn anchored(
+        &mut self,
+        a: &Node,
+        mut item: Element,
+        (under, over): (Vec<Element>, Vec<Element>),
+        (follow, frame): (&[Follow], (f64, f64)),
+        at: Place,
+    ) -> Element {
+        let mut wrap = Element::new("new Grid()");
+        place(&mut wrap, a, at);
+        if item.calls.starts_with(&wrap.calls) {
+            item.calls.drain(..wrap.calls.len());
+        }
+        wrap.lead = std::mem::take(&mut item.lead);
+        // Named after the child's local, which tells apart layers of the same name.
+        wrap.var = self.fresh(&format!("{} stack", item.var), "stack");
+        let base = item.var.clone();
+        let mut canvas = |kids: Vec<Element>, what: &str| {
+            (!kids.is_empty()).then(|| {
+                let mut c = Element::new("new Canvas()");
+                c.var = self.fresh(&format!("{base} {what}"), "canvas");
+                c.kids = kids;
+                c
+            })
+        };
+        let (under, over) = (canvas(under, "under"), canvas(over, "over"));
+        wrap.kids.extend(under);
+        wrap.kids.push(item);
+        wrap.kids.extend(over);
+        let (panel, origin) = (self.fresh(&format!("{} panel", wrap.var), "panel"), self.fresh(&format!("{} at", wrap.var), "at"));
+        let (w, i1, i2) = (&wrap.var, uno_indent(1), uno_indent(2));
+        wrap.post.push(format!("{w}.LayoutUpdated += (_, _) =>"));
+        wrap.post.push("{".into());
+        wrap.post.push(format!("{i1}if ({w}.Parent is FrameworkElement {panel})"));
+        wrap.post.push(format!("{i1}{{"));
+        wrap.post.push(format!("{i2}var {origin} = {w}.TransformToVisual({panel}).TransformPoint(new Point(0, 0));"));
+        let lines = follow_lines(follow, frame, &panel, Some(&origin));
+        wrap.post.extend(lines.into_iter().map(|l| format!("{i2}{l}")));
+        wrap.post.push(format!("{i1}}}"));
+        wrap.post.push("};".into());
+        wrap
     }
 
     /// A frame-like layer, group or rectangle without a layout of its own to map: a `Border`
@@ -967,18 +1222,19 @@ fn place(e: &mut Element, n: &Node, at: Place) {
         Place::Flow | Place::Root => {}
         // The offsets read as the element's address.
         Place::At(x, y) => lead.push(format!(".Canvas(left: {}, top: {})", num(x), num(y))),
-        Place::Line { vertical, z: order } => {
+        Place::Line { vertical, z: order, flex } => {
             let cl = &n.child_layout;
             let (primary, counter) = if vertical { (cl.sizing_v, cl.sizing_h) } else { (cl.sizing_h, cl.sizing_v) };
             let mut args: Vec<&str> = Vec::new();
+            // In a `FlexPanel` a filling child grows along its line and stretches across it.
             if primary == Sizing::Fill {
-                args.push("primaryAlignment: AutoLayoutPrimaryAlignment.Stretch");
+                args.push(if flex { "grow: 1" } else { "primaryAlignment: AutoLayoutPrimaryAlignment.Stretch" });
             }
             if counter == Sizing::Fill {
-                args.push("counterAlignment: AutoLayoutAlignment.Stretch");
+                args.push(if flex { "alignSelf: FlexAlign.Stretch" } else { "counterAlignment: AutoLayoutAlignment.Stretch" });
             }
             if !args.is_empty() {
-                lead.push(format!(".AutoLayout({})", args.join(", ")));
+                lead.push(format!(".{}({})", if flex { "FlexPanel" } else { "AutoLayout" }, args.join(", ")));
             }
             z(order, &mut lead);
             for (name, v) in [("MinWidth", cl.min_w), ("MaxWidth", cl.max_w), ("MinHeight", cl.min_h), ("MaxHeight", cl.max_h)] {
@@ -1267,17 +1523,18 @@ pub(crate) fn path_data(path: &figcraft_geom::BezPath, rule: figcraft_render::Fi
 }
 
 /// The calls an `AutoLayout` takes for its orientation, gap, padding (`pad` is top, right,
-/// bottom, left as written) and alignment.
+/// bottom, left as written) and alignment; a wrapping layout's are [`flex_calls`].
 fn layout_calls(e: &mut Element, l: &AutoLayout, pad: [f64; 4]) {
+    if l.wrap {
+        flex_calls(e, l, pad);
+        return;
+    }
     e.call(format!(".Orientation(Orientation.{})", if l.mode == LayoutMode::Vertical { "Vertical" } else { "Horizontal" }));
     // The space distributions make the gaps themselves.
     if l.gap != 0.0 && !l.main_align.is_auto_gap() {
         e.call(format!(".Spacing({})", num(l.gap)));
     }
     padding_call(e, pad);
-    if l.wrap {
-        e.note("wrap (FlexPanel needs Uno.Toolkit 10; one line written)");
-    }
     match l.main_align {
         MainAlign::Min => {}
         MainAlign::Center => e.call(".PrimaryAxisAlignment(AutoLayoutAlignment.Center)"),
@@ -1293,6 +1550,184 @@ fn layout_calls(e: &mut Element, l: &AutoLayout, pad: [f64; 4]) {
         CrossAlign::Center => e.call(".CounterAxisAlignment(AutoLayoutAlignment.Center)"),
         CrossAlign::Max => e.call(".CounterAxisAlignment(AutoLayoutAlignment.End)"),
         CrossAlign::Baseline => e.note("baseline alignment (children are aligned to the start)"),
+    }
+}
+
+/// For each child of a wrapping layout that ignores it, the child in the lines it goes with and
+/// whether it paints over it: the one that paints just under it, else (under them all) the lowest,
+/// under which it then paints. `None` for the children in the lines, and for all when none is.
+fn flex_anchors(nodes: &[Option<&Node>], reverse_z: bool) -> Vec<Option<(usize, bool)>> {
+    // The paint order: higher is on top.
+    let rank = |j: usize| if reverse_z { nodes.len() - j } else { j };
+    let flow: Vec<usize> = (0..nodes.len()).filter(|j| nodes[*j].is_some_and(|c| !c.child_layout.absolute)).collect();
+    (0..nodes.len())
+        .map(|i| {
+            if !nodes[i].is_some_and(|c| c.child_layout.absolute) {
+                return None;
+            }
+            let below = flow.iter().copied().filter(|j| rank(*j) < rank(i)).max_by_key(|j| rank(*j));
+            below.map(|j| (j, true)).or_else(|| flow.iter().copied().min_by_key(|j| rank(*j)).map(|j| (j, false)))
+        })
+        .collect()
+}
+
+/// A child that ignores a wrapping layout, kept in place as the lines reflow: its local, its layer
+/// and how far it was written from its place in the design (a text's half-leading).
+type Follow<'a> = (String, &'a Node, f64, f64);
+
+/// `e`, written for layer `c` on a canvas whose origin is `origin` in the frame, as a [`Follow`].
+fn following<'a>(e: &Element, c: &'a Node, origin: (f64, f64)) -> Option<Follow<'a>> {
+    let (x, y) = canvas_offset(e)?;
+    let [_, _, _, _, cx, cy] = c.transform.as_coeffs();
+    Some((e.var.clone(), c, x + origin.0 - cx, y + origin.1 - cy))
+}
+
+/// The statements that place each of `follow` where its constraints put it in a frame `frame`
+/// long in the design and as long as `now` (a local) is: its offset, less `origin` (the point of
+/// `now` its canvas starts at) when it doesn't start at `now`'s corner, and its size when that
+/// changes. Without an `origin`, one pinned to the top left needs nothing.
+fn follow_lines(follow: &[Follow], frame: (f64, f64), now: &str, origin: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    for (var, c, dx, dy) in follow {
+        let (h, v): (Pin, Pin) = (c.constraints.horizontal.into(), c.constraints.vertical.into());
+        if origin.is_none() && matches!((h, v), (Pin::Start, Pin::Start)) {
+            continue;
+        }
+        let [_, _, _, _, x, y] = c.transform.as_coeffs();
+        let h = constrained(h, (x, c.width), (&format!("{now}.ActualWidth"), frame.0));
+        let v = constrained(v, (y, c.height), (&format!("{now}.ActualHeight"), frame.1));
+        // The shift is added after the constraint, which moves or scales the layer, not it.
+        let at = |e: &str, shift: f64, axis: &str| {
+            let mut s = e.to_string();
+            if shift != 0.0 {
+                s.push_str(&if shift < 0.0 { format!(" - {}", num(-shift)) } else { format!(" + {}", num(shift)) });
+            }
+            if let Some(o) = origin {
+                s.push_str(&format!(" - {o}.{axis}"));
+            }
+            s
+        };
+        out.push(format!("Canvas.SetLeft({var}, {});", at(&h.0, *dx, "X")));
+        out.push(format!("Canvas.SetTop({var}, {});", at(&v.0, *dy, "Y")));
+        if let Some(size) = h.1 {
+            out.push(format!("{var}.Width = {size};"));
+        }
+        if let Some(size) = v.1 {
+            out.push(format!("{var}.Height = {size};"));
+        }
+    }
+    out
+}
+
+/// What a layer's constraint keeps on one axis as its frame resizes: its offset from the start or
+/// the end, both (it stretches), its offset from the centre, or its offset and size in proportion.
+#[derive(Clone, Copy)]
+enum Pin {
+    Start,
+    End,
+    Both,
+    Center,
+    Scale,
+}
+
+impl From<HConstraint> for Pin {
+    fn from(c: HConstraint) -> Self {
+        match c {
+            HConstraint::Left => Pin::Start,
+            HConstraint::Right => Pin::End,
+            HConstraint::LeftRight => Pin::Both,
+            HConstraint::Center => Pin::Center,
+            HConstraint::Scale => Pin::Scale,
+        }
+    }
+}
+
+impl From<VConstraint> for Pin {
+    fn from(c: VConstraint) -> Self {
+        match c {
+            VConstraint::Top => Pin::Start,
+            VConstraint::Bottom => Pin::End,
+            VConstraint::TopBottom => Pin::Both,
+            VConstraint::Center => Pin::Center,
+            VConstraint::Scale => Pin::Scale,
+        }
+    }
+}
+
+/// On one axis, the C# expressions for a layer's offset in its frame, and its size when that
+/// changes, as the frame is now `now` long (an expression) where the design has it `design`
+/// long; `(at, size)` is the layer's offset and size in the design.
+fn constrained(pin: Pin, (at, size): (f64, f64), (now, design): (&str, f64)) -> (String, Option<String>) {
+    let (at, size, design) = (num(at), num(size), num(design));
+    let grow = format!("({now} - {design})");
+    match pin {
+        Pin::Start => (at, None),
+        Pin::End => (format!("{at} + {grow}"), None),
+        Pin::Center => (format!("{at} + {grow} / 2"), None),
+        Pin::Both => (at, Some(format!("System.Math.Max(0, {size} + {grow})"))),
+        // A frame with no length in the design has nothing to scale by.
+        Pin::Scale if design == "0" => (at, None),
+        Pin::Scale => (format!("{at} * {now} / {design}"), Some(format!("{size} * {now} / {design}"))),
+    }
+}
+
+/// The offset an element was written at on a canvas (`.Canvas(left:, top:)`), which carries any
+/// adjustment its kind made (a text's half-leading).
+fn canvas_offset(e: &Element) -> Option<(f64, f64)> {
+    let call = e.calls.iter().find_map(|c| c.strip_prefix(".Canvas(left: "))?.strip_suffix(')')?;
+    let (left, top) = call.split_once(", top: ")?;
+    Some((left.parse().ok()?, top.parse().ok()?))
+}
+
+/// `e`, placed on a canvas, with its paint order `z` (when the first child is on top).
+fn with_z(mut e: Element, z: Option<usize>) -> Element {
+    if let Some(z) = z {
+        let at = e.calls.iter().position(|c| c.starts_with(".Canvas(left:")).map_or(0, |p| p + 1);
+        e.calls.insert(at, format!(".Canvas(zIndex: {z})"));
+    }
+    e
+}
+
+/// The calls a wrapping layout's `FlexPanel` (Uno Toolkit 10) takes: direction and wrap, the gaps
+/// (`gap` along a line, `cross_gap` between lines: column and row gaps in a row, the other way
+/// round in a column), padding, and the alignment of the children in a line and of the lines in
+/// the frame. FigCraft packs the lines at the cross alignment (`Auto`) or spreads them
+/// (`SpaceBetween`). The panel has no border or corner radius: [`Gen::auto_layout`] puts a
+/// `Border` behind it for those.
+fn flex_calls(e: &mut Element, l: &AutoLayout, pad: [f64; 4]) {
+    let vertical = l.mode == LayoutMode::Vertical;
+    e.call(format!(".Direction(FlexDirection.{})", if vertical { "Column" } else { "Row" }));
+    e.call(".Wrap(FlexWrap.Wrap)");
+    let (main, cross) = if vertical { ("RowGap", "ColumnGap") } else { ("ColumnGap", "RowGap") };
+    // The space distributions make the gaps along a line themselves.
+    if l.gap != 0.0 && !l.main_align.is_auto_gap() {
+        e.call(format!(".{main}({})", num(l.gap)));
+    }
+    // Spread lines take the free space between them as their gap (none when there is none).
+    if l.cross_gap != 0.0 && l.content_align != ContentAlign::SpaceBetween {
+        e.call(format!(".{cross}({})", num(l.cross_gap)));
+    }
+    padding_call(e, pad);
+    match l.main_align {
+        MainAlign::Min => {}
+        MainAlign::Center => e.call(".JustifyContent(FlexJustify.Center)"),
+        MainAlign::Max => e.call(".JustifyContent(FlexJustify.FlexEnd)"),
+        MainAlign::SpaceBetween => e.call(".JustifyContent(FlexJustify.SpaceBetween)"),
+        MainAlign::SpaceAround => e.call(".JustifyContent(FlexJustify.SpaceAround)"),
+        MainAlign::SpaceEvenly => e.call(".JustifyContent(FlexJustify.SpaceEvenly)"),
+    }
+    // The children of a line are stretched by default: their alignment is always written.
+    let (items, packed) = match l.cross_align {
+        CrossAlign::Min => ("FlexStart", "FlexStart"),
+        CrossAlign::Center => ("Center", "Center"),
+        CrossAlign::Max => ("FlexEnd", "FlexEnd"),
+        CrossAlign::Baseline => ("Baseline", "FlexStart"),
+    };
+    e.call(format!(".AlignItems(FlexAlign.{items})"));
+    // The lines are packed at the start by default.
+    let lines = if l.content_align == ContentAlign::SpaceBetween { "SpaceBetween" } else { packed };
+    if lines != "FlexStart" {
+        e.call(format!(".AlignContent(FlexAlign.{lines})"));
     }
 }
 

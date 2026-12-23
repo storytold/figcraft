@@ -20,6 +20,7 @@ use craft_svg::tree::{self, usvg};
 
 mod css_color;
 mod fx;
+mod images;
 mod paint;
 mod shape;
 mod text;
@@ -32,6 +33,8 @@ mod css_color_tests;
 mod fx_tests;
 #[cfg(test)]
 mod hostile_tests;
+#[cfg(test)]
+mod images_tests;
 #[cfg(test)]
 mod paint_tests;
 #[cfg(test)]
@@ -95,6 +98,10 @@ pub(crate) fn finite(a: Affine) -> bool {
 
 const MAX_NODES: usize = 100_000;
 const MAX_DEPTH: usize = 128;
+/// Pixels all of an import's pattern tiles may add up to (sixteen of the largest tile).
+const MAX_TILE_PIXELS: f64 = 64.0 * 1024.0 * 1024.0;
+/// Layers, path points and gradient stops an import hashes to tell which patterns draw the same.
+const MAX_HASH_WORK: usize = 1 << 22;
 
 pub(crate) struct Ctx<'a> {
     pub doc: &'a mut Document,
@@ -105,8 +112,15 @@ pub(crate) struct Ctx<'a> {
     fonts: Option<text::Fonts>,
     /// Patterns being drawn into tile images (inside one another).
     pattern_depth: usize,
-    /// Tiles drawn so far, by pattern and scale (see [`paint`]'s `render_tile`).
-    tiles: HashMap<(*const usvg::Pattern, u64), Option<paint::Tile>>,
+    /// Tiles drawn so far, by what the pattern draws, its size and the scale (see [`paint`]'s `render_tile`).
+    tiles: HashMap<(u64, u64, u64, u64), Option<paint::Tile>>,
+    /// What each pattern draws, as a hash: patterns in the default `objectBoundingBox` units are one
+    /// object per use, and the uses of equal bounds draw the same.
+    tile_contents: HashMap<*const usvg::Pattern, u64>,
+    /// Pixels of the tiles drawn so far, against [`MAX_TILE_PIXELS`].
+    tile_pixels: f64,
+    /// What is left of [`MAX_HASH_WORK`]; patterns met after that are told apart by their address.
+    hash_work: usize,
     /// The document image key of each embedded image's bytes already added, so an image a
     /// pattern paints on many shapes is hashed once, not once per shape.
     image_keys: HashMap<*const Vec<u8>, String>,
@@ -122,6 +136,9 @@ impl<'a> Ctx<'a> {
             fonts: None,
             pattern_depth: 0,
             tiles: HashMap::new(),
+            tile_contents: HashMap::new(),
+            tile_pixels: 0.0,
+            hash_work: MAX_HASH_WORK,
             image_keys: HashMap::new(),
         }
     }
@@ -705,10 +722,10 @@ fn simple_hash(b: &[u8]) -> String {
     format!("{h1:016x}{h2:016x}")
 }
 
-fn options(data: &[u8], limits: tree::Limits) -> usvg::Options<'static> {
+fn options(data: &[u8], images: &images::Embedded) -> usvg::Options<'static> {
     // Only data URIs, within budgets: an opened or pasted SVG never pulls other files off the disk
     // and never expands without limit.
-    let mut o = usvg::Options { image_href_resolver: tree::image_resolver(limits), ..Default::default() };
+    let mut o = usvg::Options { image_href_resolver: images.resolver(), ..Default::default() };
     if data.windows(4).any(|w| w == b"text") {
         text::prepare(&mut o);
     }
@@ -779,6 +796,11 @@ pub fn looks_like_svg(text: &str) -> bool {
     false
 }
 
+/// The input byte budget shared by SVG file imports and clipboard documents.
+pub fn svg_input_byte_limit() -> usize {
+    tree::Limits::default().bytes
+}
+
 /// Import SVG bytes as a new frame under `parent` at `(x, y)`. Returns the frame id.
 pub fn import_svg(doc: &mut Document, data: &[u8], parent: NodeId, x: f64, y: f64, name: &str) -> Result<NodeId, ImportError> {
     import_svg_with_notes(doc, data, parent, x, y, name).map(|i| i.frame)
@@ -786,7 +808,10 @@ pub fn import_svg(doc: &mut Document, data: &[u8], parent: NodeId, x: f64, y: f6
 
 /// [`import_svg`], with notes on what couldn't be represented.
 pub fn import_svg_with_notes(doc: &mut Document, data: &[u8], parent: NodeId, x: f64, y: f64, name: &str) -> Result<Imported, ImportError> {
-    import_within(doc, data, parent, x, y, name, tree::Limits::default())
+    // A design can reference many different sprite sheets. Their decodes are sequential and
+    // the document retains the encoded originals. Each individual decode still has its own cap.
+    let limits = tree::Limits { embedded_raster_pixels: 64_000_000, ..tree::Limits::default() };
+    import_within(doc, data, parent, x, y, name, limits)
 }
 
 fn import_within(doc: &mut Document, data: &[u8], parent: NodeId, x: f64, y: f64, name: &str, limits: tree::Limits) -> Result<Imported, ImportError> {
@@ -797,7 +822,8 @@ fn import_within(doc: &mut Document, data: &[u8], parent: NodeId, x: f64, y: f64
         Some((resolved, notes)) => (resolved, notes),
         None => (text.into_owned().into_bytes(), Vec::new()),
     };
-    let tree = tree::parse(&data, &limits, &options(&data, limits)).map_err(|e| ImportError(e.to_string()))?;
+    let images = images::Embedded::new(limits);
+    let tree = tree::parse(&data, &limits, &options(&data, &images)).map_err(|e| ImportError(e.to_string()))?;
     let size = tree.size();
     let frame =
         doc.create(parent, NodeKind::Frame, name, x, y, f64::from(size.width()), f64::from(size.height())).map_err(|e| ImportError(e.to_string()))?;
@@ -806,6 +832,7 @@ fn import_within(doc: &mut Document, data: &[u8], parent: NodeId, x: f64, y: f64
     }
     let mut cx = Ctx::new(doc);
     color_notes.into_iter().for_each(|n| cx.note(n));
+    images.report(&mut cx);
     children(&mut cx, tree.root(), frame, Affine::IDENTITY, 0);
     // The drawing stretches with its frame, as the SVG does with its viewport.
     let scale = Constraints { horizontal: HConstraint::Scale, vertical: VConstraint::Scale };

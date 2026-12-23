@@ -155,6 +155,32 @@ fn generated_markup_says_a_shader_is_left_out() {
 }
 
 #[test]
+fn shader_code_that_cant_be_drawn_is_kept_and_reported() {
+    let mut s = Session::new();
+    let r = rect(&mut s);
+    let good = s.execute("effect.add", &json!({"ids": [r], "effect": {"type": "shader", "pattern": "code", "source": "fract(x)"}})).unwrap();
+    assert!(good.get("warnings").is_none(), "{good}");
+    let long = vec!["x"; 300].join(" + ");
+    for (cmd, source, says) in [("effect.set", "sin(x", "character 5"), ("effect.add", long.as_str(), "steps for every pixel")] {
+        let mut p = json!({"ids": [r], "effect": {"type": "shader", "pattern": "code", "source": source}});
+        if cmd == "effect.set" {
+            p["index"] = json!(0);
+        }
+        let reply = s.execute(cmd, &p).unwrap();
+        let warning = reply["warnings"][0].as_str().unwrap_or_default();
+        assert!(warning.contains(says), "{cmd}: {reply}");
+    }
+    assert_eq!(s.doc().unwrap().node(r).unwrap().effects.len(), 2);
+    // A whole effect list set at once says the same, per shader.
+    let shader = |source: &str| json!({"type": "shader", "pattern": "code", "source": source});
+    let reply = s.execute("node.set", &json!({"ids": [r], "props": {"effects": [shader("fract(x)"), shader("sin(x"), shader(&long)]}})).unwrap();
+    let warnings: Vec<&str> = reply["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str()).collect();
+    assert_eq!(warnings.len(), 2, "{reply}");
+    assert!(warnings[0].contains("character 5") && warnings[1].contains("steps for every pixel"), "{reply}");
+    assert!(s.execute("node.set", &json!({"ids": [r], "props": {"effects": [shader("fract(x)")]}})).unwrap().get("warnings").is_none());
+}
+
+#[test]
 fn scaling_a_shader_starts_from_the_period_it_draws() {
     // A period below the range draws at its smallest: doubled, it draws twice that.
     let mut s = Session::new();

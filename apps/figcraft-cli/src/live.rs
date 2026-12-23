@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use craft_control::agents::{self, AgentSettings, Consent, HeadlessFolders, Live, LiveConfig, Route, WhenAppClosed, Window};
 use craft_control::auth;
 use figcraft_engine::file_access::{Roots, confined};
-use figcraft_mcp::{Attached, Backend, Headless};
+use figcraft_mcp::{Attached, Backend, CallFailure, Headless};
 use serde_json::Value;
 
 /// FigCraft's id in the ArtCraft Launcher's app list.
@@ -210,7 +210,16 @@ impl LiveBackend {
         window: impl FnOnce(&mut Attached) -> Result<R, String>,
         headless: impl FnOnce(&mut Headless) -> Result<R, String>,
     ) -> Result<R, String> {
-        match self.live.resolve()? {
+        Self::on(self.live.resolve()?, window, headless)
+    }
+
+    /// Run `window` or `headless` on `route`.
+    fn on<R, E>(
+        route: Route<WindowRoute, Session>,
+        window: impl FnOnce(&mut Attached) -> Result<R, E>,
+        headless: impl FnOnce(&mut Headless) -> Result<R, E>,
+    ) -> Result<R, E> {
+        match route {
             Route::Window(w) => window(&mut w.lock().unwrap_or_else(PoisonError::into_inner)),
             Route::Headless(Session(h, roots)) => confined(Some(&roots), || headless(&mut h.lock().unwrap_or_else(PoisonError::into_inner))),
         }
@@ -221,6 +230,20 @@ impl Backend for LiveBackend {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         let p = params.clone();
         self.route(|w| w.call(method, params), |h| h.call(method, p))
+    }
+
+    fn call_with_outcome(&mut self, method: &str, params: Value) -> Result<Value, CallFailure> {
+        let route = self.live.resolve().map_err(CallFailure::Failed)?;
+        let p = params.clone();
+        Self::on(route, |w| w.call_with_outcome(method, params), |h| h.call_with_outcome(method, p))
+    }
+
+    /// On the route the last call took, as it is: asking that app about its own work (#3926) neither
+    /// looks for another window nor launches one, which could outlast `wait`.
+    fn call_within(&mut self, method: &str, params: Value, wait: std::time::Duration) -> Result<Value, String> {
+        let route = self.live.current().ok_or("no FigCraft window or headless session is in use")?;
+        let p = params.clone();
+        Self::on(route, |w| w.call_within(method, params, wait), |h| h.call_within(method, p, wait))
     }
 
     fn has_ui(&self) -> bool {
