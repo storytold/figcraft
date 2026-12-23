@@ -18,17 +18,20 @@ fn xd(layers: Value) -> Vec<u8> {
         {"path": "artboard-a", "name": "Board", "uxdesign#bounds": {"x": 100, "y": 50, "width": 400, "height": 300}}
     ]}]});
     let board = json!({"children": [{"type": "artboard", "artboard": {"children": layers}}]});
+    xd_zip(&[("manifest", manifest), ("artwork/artboard-a/graphics/graphicContent.agc", board)])
+}
+
+/// An `.xd` zip of the JSON `members`.
+fn xd_zip(members: &[(&str, Value)]) -> Vec<u8> {
     let mut out = Vec::new();
     {
         let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut out));
         let o = zip::write::SimpleFileOptions::default();
-        for (name, body) in [
-            ("mimetype", "application/vnd.adobe.sparkler.project+dcxucf".to_string()),
-            ("manifest", manifest.to_string()),
-            ("artwork/artboard-a/graphics/graphicContent.agc", board.to_string()),
-        ] {
-            z.start_file(name, o).unwrap();
-            z.write_all(body.as_bytes()).unwrap();
+        z.start_file("mimetype", o).unwrap();
+        z.write_all(b"application/vnd.adobe.sparkler.project+dcxucf").unwrap();
+        for (name, body) in members {
+            z.start_file(*name, o).unwrap();
+            z.write_all(body.to_string().as_bytes()).unwrap();
         }
         z.finish().unwrap();
     }
@@ -80,6 +83,43 @@ fn xd_import_appends_its_page_and_damaged_files_fail_cleanly() {
     broken.truncate(broken.len() / 2);
     let data = base64::engine::general_purpose::STANDARD.encode(broken);
     assert!(s.execute("file.open", &json!({"data": data, "name": "broken.xd"})).is_err());
+}
+
+#[test]
+fn xd_links_play_from_the_home_artboard() {
+    use figcraft_doc::proto::{Action, Direction, Transition, Trigger};
+    // "Detail" comes first; the file names "Home", the second, as home, and its "Go" button taps through to Detail.
+    let manifest = json!({"children": [{"path": "artwork", "children": [
+        {"path": "artboard-d", "id": "d", "name": "Detail", "uxdesign#bounds": {"x": 0, "y": 0, "width": 400, "height": 300}},
+        {"path": "artboard-h", "id": "h", "name": "Home", "uxdesign#bounds": {"x": 500, "y": 0, "width": 400, "height": 300}}
+    ]}]});
+    let board = |id: &str, kids: Value| json!({"children": [{"type": "artboard", "id": id, "artboard": {"children": kids}}]});
+    let button = json!({"type": "shape", "id": "go", "name": "Go", "transform": {"a": 1, "b": 0, "c": 0, "d": 1, "tx": 510, "ty": 10},
+        "style": {"fill": {"type": "solid", "color": {"mode": "RGB", "value": {"r": 0, "g": 0, "b": 255}}}},
+        "shape": {"type": "rect", "x": 0, "y": 0, "width": 80, "height": 30}});
+    let links = json!({"homeArtboard": "h", "interactions": {"go": [{"data": {"interaction": {"triggerEvent": "tap",
+        "action": "artboard-transition", "properties": {"destination": "d", "transition": "push-right", "duration": 0.3}}}}]}});
+    let mut s = Session::new();
+    let r = open(
+        &mut s,
+        &xd_zip(&[
+            ("manifest", manifest),
+            ("artwork/artboard-d/graphics/graphicContent.agc", board("d", json!([]))),
+            ("artwork/artboard-h/graphics/graphicContent.agc", board("h", json!([button]))),
+            ("interactions/interactions.json", links),
+        ]),
+    );
+    assert!(r["warnings"].as_array().is_none_or(Vec::is_empty), "{r}");
+    let doc = s.doc().unwrap();
+    let id = |name: &str| doc.nodes().find(|n| n.name == name).unwrap().id;
+    let NodeKind::Page { flows, .. } = &doc.node(doc.pages[0]).unwrap().kind else { panic!("not a page") };
+    assert_eq!(flows.iter().map(|f| f.start).collect::<Vec<_>>(), [id("Home")], "the flow starts at the named home");
+    // Presenting that flow: the button is a hotspot on its first screen, and a click on it goes to Detail.
+    let hot = crate::proto_run::hotspots(doc, flows[0].start);
+    assert!(hot.iter().any(|(h, _)| *h == id("Go")), "{hot:?}");
+    let click = doc.node(id("Go")).unwrap().interactions.iter().find(|i| i.trigger == Trigger::OnClick).expect("a click link");
+    assert!(matches!(click.actions[..], [Action::Navigate { dest, .. }] if dest == id("Detail")), "{click:?}");
+    assert_eq!((click.transition, click.duration_ms), (Transition::Push { direction: Direction::Right }, 300));
 }
 
 /// Opens every `.xd` file in `FIGCRAFT_XD_SAMPLES` (a local folder; skipped when unset).

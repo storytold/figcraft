@@ -16,7 +16,7 @@
 //!
 //! Prototype links are in `interactions/interactions.json`: under `interactions`, each layer's
 //! (or artboard's) `id` lists its links, each a trigger (`triggerEvent`: `tap`, `drag`, `time`,
-//! ...), an action (`action`: `artboard-transition`, `auto-animate`, `goBack`, `overlay`, ...) and
+//! ...), an action (`action`: `artboard-transition`, `auto-animate`, `previous-artboard`, `overlay`, ...) and
 //! its `properties` (the `destination` artboard's id, the `transition` with its `duration` and a
 //! time link's `delay` in seconds, and `easing`). The fields may sit directly on a link or under
 //! `data` (or `data.interaction`), and the trigger, action and transition may be objects with a
@@ -747,7 +747,7 @@ impl Cx<'_> {
                 let preserve = props.get("preserveScrollPosition").and_then(Value::as_bool).unwrap_or(false);
                 json!({"type": "NODE", "destinationId": dest, "navigation": "NAVIGATE", "transition": transition, "preserveScrollPosition": preserve})
             }
-            Some("goBack" | "goback" | "previousArtboard" | "back") => json!({"type": "BACK"}),
+            Some("goBack" | "goback" | "previousArtboard" | "previous-artboard" | "back") => json!({"type": "BACK"}),
             Some(other) => {
                 self.warn(format!("prototype links with {} actions were skipped", clip(other)));
                 return None;
@@ -766,7 +766,8 @@ impl Cx<'_> {
     fn transition(&mut self, props: &Value, auto_animate: bool) -> Value {
         let t = props.get("transition");
         let field = |k: &str| t.filter(|t| t.is_object()).and_then(|t| t.get(k)).or_else(|| props.get(k));
-        let name = t.and_then(|t| t.as_str().or_else(|| str_of(t, "type"))).unwrap_or("").to_ascii_lowercase();
+        // Names in either spelling: `autoAnimate`, `auto-animate`, `slide-left`.
+        let name = t.and_then(|t| t.as_str().or_else(|| str_of(t, "type"))).unwrap_or("").to_ascii_lowercase().replace('-', "");
         let side = field("fromSide").and_then(Value::as_str);
         let direction = match (side, name.as_str()) {
             (Some("L"), _) => "RIGHT",

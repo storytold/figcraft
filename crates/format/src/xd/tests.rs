@@ -236,7 +236,9 @@ fn tap_links_navigate_to_their_artboard_and_home_starts_the_flow() {
     let interactions = json!({"version": "1.0.0", "homeArtboard": "b2", "interactions": {
         "go": [{"id": "i1", "enabled": true, "valid": true, "data": {"interaction": {"triggerEvent": "tap", "action": "artboard-transition",
             "properties": {"destination": "b2", "transition": "slideLeft", "duration": 0.4, "easing": "ease-in-out", "preserveScrollPosition": true}}}}],
-        "back": [{"data": {"triggerEvent": "tap", "action": "goBack", "properties": {}}}],
+        "back": [{"data": {"triggerEvent": "tap", "action": "previous-artboard", "properties": {}}},
+            {"data": {"triggerEvent": "tap", "action": "artboard-transition",
+                "properties": {"destination": "a1", "transition": "auto-animate", "duration": 0.6, "easing": "snap"}}}],
         "b2": [{"data": {"interaction": {"triggerEvent": "time", "action": "auto-animate", "properties": {"destination": "a1", "delay": 1.5}}}}]
     }});
     let (doc, warnings) = import(&linked(interactions), "Proto").unwrap();
@@ -248,7 +250,10 @@ fn tap_links_navigate_to_their_artboard_and_home_starts_the_flow() {
     assert!(matches!(go[0].actions[..], [Action::Navigate { dest, preserve_scroll: true }] if dest == detail), "{go:?}");
     assert_eq!(go[0].transition, Transition::SlideIn { direction: Direction::Left });
     assert_eq!((go[0].duration_ms, go[0].easing), (400, Easing::EaseInOut));
-    assert!(matches!(named(&doc, "Back").interactions[0].actions[..], [Action::Back]));
+    let back = &named(&doc, "Back").interactions;
+    assert!(matches!(back[0].actions[..], [Action::Back]), "{back:?}");
+    // A transition spelled `auto-animate` keeps its duration and easing.
+    assert_eq!((back[1].transition, back[1].duration_ms, back[1].easing), (Transition::SmartAnimate, 600, Easing::Quick), "{back:?}");
     // The archive keeps a time link's delay in seconds.
     let timed = &named(&doc, "Detail").interactions;
     assert_eq!(timed[0].trigger, Trigger::AfterDelay { ms: 1500 }, "{timed:?}");
