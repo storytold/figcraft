@@ -831,7 +831,8 @@ fn shift_and_cmd_clicks_pick_several_cells_for_the_bars_colours() {
     let filled = |u: &Ui, n: NodeId| !u.app.session.doc().unwrap().node(n).unwrap().fills.is_empty();
     let picked = |u: &Ui| figcraft_engine::board_table::active_cells(&u.app.session);
     // In the middle of the cell, however tall the fonts make its row.
-    // The press and the release in one frame (a quick click on a slow frame) or one frame each.
+    // The press and the release in one frame (a quick click on a slow frame, the keys let go by
+    // the frame's end) or one frame each.
     let click_in = |u: &mut Ui, (r, c): (usize, usize), mods: Modifiers, together: bool| {
         let n = cell(u, r, c);
         let mid = u.app.session.doc().unwrap().world_bounds(n).unwrap().center();
@@ -839,7 +840,7 @@ fn shift_and_cmd_clicks_pick_several_cells_for_the_bars_colours() {
         u.frame_with(vec![Event::PointerMoved(p)], mods);
         let button = |pressed| Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: mods };
         if together {
-            u.frame_with(vec![button(true), button(false)], mods);
+            u.frame_with(vec![button(true), button(false)], Modifiers::NONE);
         } else {
             for pressed in [true, false] {
                 u.frame_with(vec![button(pressed)], mods);
@@ -855,7 +856,7 @@ fn shift_and_cmd_clicks_pick_several_cells_for_the_bars_colours() {
     click_with(&mut u, (2, 2), Modifiers::COMMAND);
     assert_eq!((u.app.session.selection(), picked(&u).len()), (vec![t], 5));
     // Quick Cmd/Ctrl clicks on the same cell come as double and triple clicks, the double with its
-    // press and release in one frame: each still toggles it.
+    // press and release in one frame and Cmd/Ctrl let go by the frame's end: each still toggles it.
     for (left, together) in [(4, true), (5, false)] {
         click_in(&mut u, (2, 2), Modifiers::COMMAND, together);
         assert_eq!((u.app.session.selection(), picked(&u).len()), (vec![t], left));

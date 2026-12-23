@@ -84,6 +84,10 @@ impl Session {
         // was a plain one.
         if self.table_press_missed(ev) {
             self.pointer(&PointerEvent { kind: super::PointerKind::Down, ..ev.clone() })?;
+            // The press began something else (a border's resize): its release ends it.
+            if !self.table_picks_on_release(ev) {
+                return self.up(ev);
+            }
         }
         if self.table_picks_on_release(ev) {
             return self.up(&PointerEvent { shift: false, cmd: false, ctrl: false, ..ev.clone() });

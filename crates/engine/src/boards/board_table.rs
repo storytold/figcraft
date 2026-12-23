@@ -812,13 +812,14 @@ impl Session {
         picks
     }
 
-    /// Whether `ev` is on a cell of the selected table, with no other layer above it there.
+    /// Whether `ev` is on a cell of the selected table, with no other layer above it there (hit as
+    /// the press selects: Cmd/Ctrl deep, so Shift on an unfilled frame over the table still hits it).
     fn on_selected_tables_cell(&self, ev: &PointerEvent) -> bool {
         let Ok(ds) = self.ds() else { return false };
         let (doc, [t]) = (&ds.doc, ds.selection.as_slice()) else { return false };
         table_of(doc, *t) == Some(*t)
             && cell_at(doc, *t, ev.p()).is_some()
-            && self.hit_pick(doc, ds.page, ev.p(), ev.tol() * 2.0, true).is_none_or(|h| h == *t || doc.is_ancestor(*t, h))
+            && self.hit_pick(doc, ds.page, ev.p(), ev.tol() * 2.0, ev.cmd).is_none_or(|h| h == *t || doc.is_ancestor(*t, h))
     }
 
     /// The release of [`Self::table_press`]: the cell under it is picked, or the range from the

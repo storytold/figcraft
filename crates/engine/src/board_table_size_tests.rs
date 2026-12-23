@@ -282,6 +282,45 @@ fn shift_click_on_a_layer_over_the_table_selects_it() {
     assert_eq!(s.selection(), [t, sticky]);
 }
 
+/// An empty, unfilled frame over the table in the same parent frame takes Shift-clicks there as
+/// usual (a Shift-click hits its bounds); the cells it leaves showing still take them.
+#[test]
+fn shift_click_on_an_unfilled_frame_over_the_table_selects_it() {
+    let (mut s, t, _) = table();
+    let id = |v: Value| NodeId(v["id"].as_u64().unwrap());
+    let parent = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 1000, "height": 600})).unwrap());
+    s.execute("node.reparent", &json!({"ids": [t], "parent": parent})).unwrap();
+    let over = at(&s, t, 0, 2);
+    let frame = id(s
+        .execute("frame.create", &json!({"parent": parent, "x": over.x - 40.0, "y": 0, "width": 80, "height": 20, "props": {"fills": []}}))
+        .unwrap());
+    assert!(s.doc().unwrap().node(frame).unwrap().fills.is_empty(), "the frame is unfilled");
+    s.execute("select.set", &json!({"ids": [t]})).unwrap();
+    pick(&mut s, t, (0, 0), false, false);
+    pick(&mut s, t, (1, 1), true, false);
+    assert_eq!(active_cells(&s).len(), 4);
+    pick(&mut s, t, (1, 2), true, false);
+    assert_eq!((s.selection().to_vec(), active_cells(&s).len()), (vec![t], 6), "an exposed cell extends the pick");
+    click_with(&mut s, Point::new(over.x, 10.0), true, false);
+    assert_eq!(s.selection(), [t, frame]);
+}
+
+/// A quick Cmd/Ctrl click on a row's border whose press came along with its double-click leaves no
+/// resize going once the button is up.
+#[test]
+fn a_cmd_double_click_on_a_border_leaves_no_resize_going() {
+    let (mut s, t, _) = table();
+    pick(&mut s, t, (0, 0), false, false);
+    let row = row_height(&s, t, 0);
+    let p = Point::new(50.0, row + 1.0);
+    assert!(crate::board_table::border_at(s.doc().unwrap(), &[t], p, 1.0).is_some(), "on the border");
+    s.pointer(&PointerEvent { cmd: true, ctrl: true, ..PointerEvent::at(PointerKind::DoubleClick, p.x, p.y, 1.0) }).unwrap();
+    assert!(matches!(s.tool.gesture, crate::tools::Gesture::None), "no gesture going");
+    assert!(s.ds().unwrap().interaction.is_none(), "no interaction open");
+    assert_eq!((row_height(&s, t, 0), s.selection().to_vec()), (row, vec![t]));
+    assert!(s.ds().unwrap().text_edit.is_none());
+}
+
 /// Escape after a press on a cell: the release in place picks nothing, and the range stays.
 #[test]
 fn escape_drops_a_pending_cell_pick() {
