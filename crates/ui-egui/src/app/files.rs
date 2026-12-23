@@ -417,6 +417,9 @@ impl FigApp {
                         *said = true;
                         notice = Some(i18n::tr("Auto-save is waiting for an edit in progress to finish"));
                     }
+                } else if self.ui.auto_save_blocked.is_some_and(|(_, said)| !said) {
+                    // Idle between gestures: the next one held back is timed afresh.
+                    self.ui.auto_save_blocked = None;
                 }
                 if now < at {
                     repaint_in(ctx, at - now);

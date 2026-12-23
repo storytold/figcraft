@@ -1,6 +1,6 @@
 //! On-canvas text editing: caret, selection, typing. A whole editing session is one undo step.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use figcraft_doc::{Document, ImageData, ListStyle, NodeId, NodeKind, TextData};
@@ -226,17 +226,46 @@ pub fn end(s: &mut Session) -> Result<()> {
 
 /// Insert layer `id` of `from`, its children too, into `doc` where `shown` has layer `text` (the
 /// text that took its place, which `doc` no longer holds): under its parent, at its place in the
-/// list and where it is on the canvas.
+/// list and where it is on the canvas. Instances' copies of the text go, and their copies of the
+/// layer in `from`, overrides and all, come back in their place.
 pub(crate) fn put_back(doc: &mut Document, from: &Document, id: NodeId, shown: &Document, text: NodeId) -> figcraft_doc::DocResult<()> {
     let t = shown.get(text)?;
     let Some(parent) = t.parent else { return Err(figcraft_doc::DocError::NoNode(text)) };
-    let index = shown.index_in_parent(text);
+    insert_subtree(doc, from, id, parent, shown.index_in_parent(text), Some(t.transform))?;
+    let text_copies = copies_of(doc, text);
+    for c in copies_of(from, id) {
+        let Some(under) = from.node(c).and_then(|n| n.parent).filter(|p| doc.contains(*p) && !doc.contains(c)) else { continue };
+        let instead = text_copies.iter().copied().find(|k| doc.node(*k).is_some_and(|k| k.parent == Some(under)));
+        let at = instead.map_or_else(|| from.index_in_parent(c), |k| doc.index_in_parent(k));
+        if let Some(k) = instead {
+            doc.remove(k)?;
+        }
+        insert_subtree(doc, from, c, under, at, None)?;
+    }
+    for k in text_copies {
+        if doc.contains(k) {
+            doc.remove(k)?;
+        }
+    }
+    Ok(())
+}
+
+/// Insert layer `id` of `from`, its children too, into `doc` under `parent` at `at`, at
+/// `transform` when one is given.
+fn insert_subtree(
+    doc: &mut Document,
+    from: &Document,
+    id: NodeId,
+    parent: NodeId,
+    at: Option<usize>,
+    transform: Option<figcraft_geom::Affine>,
+) -> figcraft_doc::DocResult<()> {
     for n in from.subtree(id) {
         let Some(node) = from.node(n) else { continue };
         let mut node = node.clone();
         let (under, at) = if n == id {
-            node.transform = t.transform;
-            (parent, index)
+            node.transform = transform.unwrap_or(node.transform);
+            (parent, at)
         } else {
             (node.parent.unwrap_or(parent), None)
         };
@@ -244,6 +273,20 @@ pub(crate) fn put_back(doc: &mut Document, from: &Document, id: NodeId, shown: &
         doc.insert(node, under, at)?;
     }
     Ok(())
+}
+
+/// The layers of `doc` that copy layer `id` in instances, or copy such a copy (nested instances).
+fn copies_of(doc: &Document, id: NodeId) -> Vec<NodeId> {
+    let mut of = BTreeSet::from([id]);
+    let mut found = Vec::new();
+    loop {
+        let more: Vec<NodeId> = doc.nodes().filter(|n| n.source.is_some_and(|s| of.contains(&s)) && !of.contains(&n.id)).map(|n| n.id).collect();
+        if more.is_empty() {
+            return found;
+        }
+        of.extend(&more);
+        found.extend(more);
+    }
 }
 
 /// The new text being edited took the place of layer `path` of `from` (Text on a path): left

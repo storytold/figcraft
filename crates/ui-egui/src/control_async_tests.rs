@@ -137,6 +137,19 @@ fn an_auto_save_held_back_by_an_edit_in_progress_says_so() {
     save(&mut app, 1000.0);
     assert!(toast(&mut app).is_some_and(|t| t.contains("again")), "said again");
     assert!(!app.session.ds().unwrap().is_dirty(), "saved");
+    // Short gestures between edits made less than the pause apart, for longer than the warning
+    // waits: none holds the save back for long, and nothing is said.
+    let r = app.session.execute("shape.rectangle", &json!({"x": 100, "width": 10, "height": 10})).unwrap()["id"].clone();
+    let mut now = 2000.0;
+    while now < 2000.0 + 1.5 * crate::clock::AUTO_SAVE_BLOCKED_SECS {
+        app.session.begin_interaction("Move").unwrap();
+        app.auto_save_tick(&ctx, now);
+        app.session.cancel_interaction().unwrap();
+        app.session.execute("node.set", &json!({"id": r, "props": {"name": format!("{now}")}})).unwrap();
+        app.auto_save_tick(&ctx, now + 0.5);
+        assert_eq!(toast(&mut app), None, "at {now}");
+        now += 1.0;
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

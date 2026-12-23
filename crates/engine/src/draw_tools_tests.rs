@@ -383,6 +383,34 @@ fn a_batch_that_moves_empty_text_on_a_path_gives_the_path_back_where_it_left_the
     }
 }
 
+/// Empty text on a path, left by a batch that ends the edit and then deletes the path it gave back:
+/// the deletion stays, and undo brings the path back and redo deletes it again (#3925).
+#[test]
+fn a_batch_that_deletes_the_path_empty_text_gave_back_keeps_it_deleted() {
+    let mut s = Session::new();
+    let v = id(s.execute("vector.create", &json!({"path": "M0 0 L200 0", "x": 40, "y": 100})).unwrap());
+    s.set_tool(crate::tools::ToolId::TextOnPath);
+    click(&mut s, 90.0, 103.0);
+    let t = editing(&s).expect("typing starts on the path");
+    let batch = json!({"commands": [
+        {"command": "text.edit.end", "params": {}},
+        {"command": "edit.delete", "params": {"ids": [v]}},
+    ]});
+    s.execute("command.batch", &batch).unwrap();
+    assert!(editing(&s).is_none() && s.ds().unwrap().interaction.is_none(), "editing ended");
+    let path = |s: &Session| {
+        let doc = s.doc().unwrap();
+        assert_eq!(doc.validate(), Vec::<String>::new());
+        assert!(doc.node(t).is_none(), "the empty text is gone");
+        doc.node(v).is_some()
+    };
+    assert!(!path(&s), "the deletion stays");
+    s.undo().unwrap();
+    assert!(path(&s), "undo brings the path back");
+    s.redo().unwrap();
+    assert!(!path(&s), "redo deletes it again");
+}
+
 /// An agent sends a layer behind empty text being put on a path, then the text is left, also with
 /// the typing dropped first (entering Dev Mode): the path comes back in the text's new place, and
 /// undo and redo take the reorder back and make it again (#3925).
@@ -494,6 +522,42 @@ fn deleting_the_frame_or_page_of_empty_text_on_a_path_keeps_the_file_sound() {
         assert!(doc.node(v).is_some_and(|n| n.parent == Some(f)), "{page}: the frame is back, path in it");
         assert!(doc.node(t).is_none(), "{page}: the empty text stays gone");
         assert_eq!(doc.validate(), Vec::<String>::new(), "{page}");
+    }
+}
+
+/// Text put on a path in a main component and left empty, by a click on the canvas or the end
+/// command: the instance's copy of the path comes back as it was, its own fill too, without an
+/// undo step (#3925).
+#[test]
+fn empty_text_on_a_main_components_path_keeps_the_instances_override() {
+    for command in [false, true] {
+        let mut s = Session::new();
+        let f = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 300})).unwrap());
+        let v = id(s.execute("vector.create", &json!({"path": "M0 0 L200 0", "x": 40, "y": 100, "parent": f})).unwrap());
+        let comp = id(s.execute("component.create", &json!({"ids": [f]})).unwrap());
+        let inst = id(s.execute("instance.create", &json!({"component": comp, "x": 400, "y": 0})).unwrap());
+        let copy = |s: &Session| s.doc().unwrap().subtree(inst).into_iter().find(|n| s.doc().unwrap().node(*n).is_some_and(|n| n.source == Some(v)));
+        let c = copy(&s).expect("the instance copies the path");
+        s.execute("node.set", &json!({"id": c, "props": {"fill": "#00FF00"}})).unwrap();
+        let (was, steps) = (s.doc().unwrap().node(c).unwrap().clone(), s.undo_labels(100).len());
+        assert!(was.overrides.contains("fills"));
+        s.set_tool(crate::tools::ToolId::TextOnPath);
+        click(&mut s, 90.0, 103.0);
+        assert!(editing(&s).is_some() && s.doc().unwrap().node(v).is_none(), "{command}: the text took the path's place");
+        if command {
+            s.execute("text.edit.end", &json!({})).unwrap();
+        } else {
+            click(&mut s, 900.0, 900.0);
+        }
+        assert!(editing(&s).is_none(), "{command}: editing ended");
+        assert_eq!(s.undo_labels(100).len(), steps, "{command}: no undo step");
+        // A later edit of the main rebuilds its instance.
+        s.execute("node.set", &json!({"id": v, "props": {"name": "Line"}})).unwrap();
+        let doc = s.doc().unwrap();
+        assert_eq!(doc.validate(), Vec::<String>::new(), "{command}");
+        assert_eq!(copy(&s), Some(c), "{command}: the instance's own copy is back");
+        let n = s.doc().unwrap().node(c).unwrap();
+        assert!(n.fills == was.fills && n.overrides.contains("fills"), "{command}: with its own fill");
     }
 }
 

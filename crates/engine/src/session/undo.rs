@@ -116,7 +116,7 @@ impl Session {
         let ds = self.docs.iter_mut().find(|d| d.uid == uid).filter(|d| left_text_session(d))?;
         let it = ds.interaction.take()?;
         ds.revision += 1;
-        Some(self.record_typing(uid, it, at, page))
+        Some(self.record_typing(uid, it, at, page, false))
     }
 
     /// End editing session `it` of document `uid` as ending the edit does ([`crate::textedit::end`]: one
@@ -124,9 +124,10 @@ impl Session {
     /// the file as the typing left it, with `page` shown; it is recorded (and in a live session
     /// synced) so, and what came after is recorded after, as a step of its own. The file shown gets
     /// what ending changed too. A text the edits after `at` filled (an agent's batch set it) is
-    /// not taken away for being empty at `at`, nor its path given back. Returns the file as ending
-    /// left `at`.
-    fn record_typing(&mut self, uid: u64, mut it: Interaction, at: &Arc<Document>, page: NodeId) -> Arc<Document> {
+    /// not taken away for being empty at `at`, nor its path given back; with `ended_after` (the
+    /// edits after `at` ended the edit themselves), the path stays as they left it, deleted too.
+    /// Returns the file as ending left `at`.
+    fn record_typing(&mut self, uid: u64, mut it: Interaction, at: &Arc<Document>, page: NodeId, ended_after: bool) -> Arc<Document> {
         let Some(i) = self.docs.iter().position(|d| d.uid == uid) else { return at.clone() };
         let te = it.edits_text.take();
         let ds = &mut self.docs[i];
@@ -160,8 +161,9 @@ impl Session {
             // (moved out of a frame they took away, or reordered), not where it was at `at`.
             match swap.filter(|(t, (path, _))| !ended.contains(*t) && ended.contains(*path) && !at.contains(*path)) {
                 Some((t, (path, from))) if doc.contains(t) => path_back(&merged, t, path, &from, &doc).unwrap_or(merged),
-                // The edits after `at` ended the edit themselves and gave the path back: as they left it.
-                Some((_, (path, _))) if doc.contains(path) => doc,
+                // The edits after `at` ended the edit themselves and gave the path back: as they left
+                // it, or deleted it.
+                Some(_) if ended_after => doc,
                 _ => merged,
             }
         };
@@ -669,7 +671,8 @@ impl Session {
                     }
                     let begun = at_root && !goes_on && ds.interaction.as_ref().is_some_and(|it| it.edits_text.is_some());
                     if let Some(b) = typing.filter(|_| left || !goes_on) {
-                        typed.push((saved.uid, b.clone(), saved.doc.clone(), saved.page));
+                        // Not left open: the group ended the session itself.
+                        typed.push((saved.uid, b.clone(), saved.doc.clone(), saved.page, !left));
                     }
                     if !Arc::ptr_eq(&saved.doc, &ds.doc) && (ds.interaction.is_none() || begun) {
                         let doc = crate::fonts::fitted(&saved.doc, &stand_ins);
@@ -688,8 +691,8 @@ impl Session {
                     ds.history.undo.truncate(saved.undo_len);
                 }
             }
-            for (uid, it, at, page) in typed {
-                let ended = self.record_typing(uid, it, &at, page);
+            for (uid, it, at, page, ended_after) in typed {
+                let ended = self.record_typing(uid, it, &at, page, ended_after);
                 // What the group did is recorded from where ending the typing left the file.
                 if !Arc::ptr_eq(&ended, &at)
                     && let Some(c) = changed.iter_mut().find(|c| c.0 == uid)

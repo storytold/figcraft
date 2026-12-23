@@ -863,16 +863,28 @@ fn going_to_another_page_ends_editing_at_once() {
     assert_eq!(data(&s, id).characters, "Hello!?.");
 }
 
-/// Editing a library copy's text by command never shows the hidden library store as a page.
+/// Editing a library copy's text by command, blank or not, is refused before anything changes:
+/// the hidden library store never shows as a page, and the text being typed goes on (#3925).
 #[test]
-fn editing_a_library_text_keeps_the_page_shown() {
-    let (mut s, id) = setup("Hello");
-    let page = s.page().unwrap();
-    let doc = std::sync::Arc::make_mut(&mut s.ds_mut().unwrap().doc);
-    let store = doc.ensure_library_store();
-    doc.reparent(id, store, None).unwrap();
-    let _ = s.execute("text.edit.begin", &json!({"id": id}));
-    assert_eq!(s.page().unwrap(), page);
+fn editing_a_library_text_is_refused_and_changes_nothing() {
+    for text in ["Hello", " "] {
+        let (mut s, typed) = setup("Typed");
+        let id = crate::params::id_of(&s.execute("text.create", &json!({"text": text, "x": 0, "y": 100})).unwrap()["id"]).unwrap();
+        let doc = std::sync::Arc::make_mut(&mut s.ds_mut().unwrap().doc);
+        let store = doc.ensure_library_store();
+        doc.reparent(id, store, None).unwrap();
+        begin(&mut s, typed, Some(5), false).unwrap();
+        insert(&mut s, "!").unwrap();
+        let state = |s: &Session| {
+            let ds = s.ds().unwrap();
+            (ds.doc.clone(), ds.page, ds.text_edit.clone(), ds.interaction.is_some(), ds.history.undo.len())
+        };
+        let was = state(&s);
+        assert!(s.execute("text.edit.begin", &json!({"id": id})).is_err(), "{text:?}: refused");
+        let now = state(&s);
+        assert!(*now.0 == *was.0 && now.0.contains(id), "{text:?}: the file is as it was");
+        assert_eq!((now.1, now.2, now.3, now.4), (was.1, was.2, was.3, was.4), "{text:?}: and the typing goes on");
+    }
 }
 
 /// An agent's edit of the text being typed (a rename, a style) comes after the typing so far, a
