@@ -86,9 +86,9 @@ pub(crate) struct WheelInput {
 impl WheelInput {
     fn update(&mut self, ctx: &egui::Context) -> (egui::Vec2, egui::Vec2) {
         let pass = ctx.cumulative_pass_nr();
-        // Later passes have their events already taken, and a first pass can be laid out more than
-        // once. Advance the two states once, from the batch that still has its events.
-        if ctx.current_pass_index() == 0 && self.updated_pass != Some(pass) {
+        // A first pass can be laid out more than once; advance once per egui pass. Later passes
+        // have no events left, but still advance the smoothing residual just as egui does.
+        if self.updated_pass != Some(pass) {
             let (raw, pixels_per_point) = ctx.input(|i| (i.raw.clone(), i.pixels_per_point));
             let options = ctx.options(|o| o.input_options);
             let immediate = ctx.requested_repaint_last_pass();
@@ -116,6 +116,11 @@ impl WheelInput {
                 options,
             );
             self.updated_pass = Some(pass);
+        }
+        // egui's repaint decision sees only the aggregate residual, which opposing devices can
+        // cancel. Keep the canvas awake while either separate smoothing state is still active.
+        if self.mouse.is_scrolling() || self.touchpad.is_scrolling() {
+            ctx.request_repaint();
         }
         (self.mouse.smooth_scroll_delta, self.touchpad.smooth_scroll_delta)
     }
@@ -708,4 +713,71 @@ pub fn open_context_menu(app: &mut FigApp, pos: Pos2, deep: bool) {
     }
     app.ui.context_menu = Some((pos, app.session.selection()));
     app.ui.context_menu_shown = false;
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod wheel_input_tests {
+    use super::WheelInput;
+    use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, Pos2, RawInput, Rect, TouchPhase, Vec2, vec2};
+
+    fn wheel(source: MouseWheelSource, unit: MouseWheelUnit, dy: f32) -> Event {
+        Event::MouseWheel { unit, source, delta: vec2(0.0, dy), phase: TouchPhase::Move, modifiers: Modifiers::NONE }
+    }
+
+    fn input(time: f64, events: Vec<Event>) -> RawInput {
+        RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))), time: Some(time), events, ..Default::default() }
+    }
+
+    fn frame(ctx: &egui::Context, wheels: &mut WheelInput, time: f64, events: Vec<Event>) -> (egui::FullOutput, Vec2, Vec2, Vec2) {
+        let mut observed = (Vec2::ZERO, Vec2::ZERO, Vec2::ZERO);
+        let mut out = ctx.run_ui(input(time, events), |ui| {
+            let ctx = ui.ctx();
+            let (mouse, touchpad) = wheels.update(ctx);
+            observed = (mouse, touchpad, ctx.input(|i| i.smooth_scroll_delta));
+        });
+        out.textures_delta.clear();
+        (out, observed.0, observed.1, observed.2)
+    }
+
+    fn repaint_delay(out: &egui::FullOutput) -> std::time::Duration {
+        out.viewport_output.get(&egui::ViewportId::ROOT).map_or(std::time::Duration::MAX, |v| v.repaint_delay)
+    }
+
+    #[test]
+    fn separate_mouse_smoothing_matches_egui_on_every_layout_pass() {
+        let ctx = egui::Context::default();
+        let mut wheels = WheelInput::default();
+        let mut deltas = Vec::new();
+        let mut out = ctx.run_ui(input(1.0, vec![wheel(MouseWheelSource::Unknown, MouseWheelUnit::Line, -1.0)]), |ui| {
+            let ctx = ui.ctx();
+            let (mouse, touchpad) = wheels.update(ctx);
+            deltas.push((mouse, touchpad, ctx.input(|i| i.smooth_scroll_delta)));
+            if ctx.current_pass_index() == 0 {
+                ctx.request_discard("test wheel layout pass");
+            }
+        });
+        out.textures_delta.clear();
+
+        assert_eq!(deltas.len(), 2, "the test must exercise a discarded pass");
+        for (mouse, touchpad, aggregate) in deltas {
+            assert_eq!(touchpad, Vec2::ZERO);
+            assert!((mouse - aggregate).length() < 1e-5, "separate mouse smoothing must follow egui on every pass: {mouse} vs {aggregate}");
+        }
+    }
+
+    #[test]
+    fn opposing_device_residuals_keep_requesting_repaints() {
+        let ctx = egui::Context::default();
+        let mut wheels = WheelInput::default();
+        let events =
+            vec![wheel(MouseWheelSource::Unknown, MouseWheelUnit::Line, -1.0), wheel(MouseWheelSource::Unknown, MouseWheelUnit::Point, 40.0)];
+        let (_, mouse, _, aggregate) = frame(&ctx, &mut wheels, 1.0, events);
+        assert!(aggregate.abs().max_elem() < 1e-5, "the aggregate residual must cancel for this test: {aggregate}");
+        assert!(mouse != Vec2::ZERO, "the mouse residual must remain: {mouse}");
+
+        frame(&ctx, &mut wheels, 1.0 + 1.0 / 60.0, vec![]);
+        let (out, mouse, _, _) = frame(&ctx, &mut wheels, 1.0 + 2.0 / 60.0, vec![]);
+        assert!(mouse != Vec2::ZERO, "the separate mouse state still has motion: {mouse}");
+        assert_eq!(repaint_delay(&out), std::time::Duration::ZERO, "a pending device residual must request another frame");
+    }
 }
