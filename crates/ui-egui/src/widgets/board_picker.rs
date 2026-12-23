@@ -79,7 +79,8 @@ struct Pictures {
 enum Card<'a> {
     BuiltIn(&'static figcraft_engine::board_templates::BoardTemplate),
     Table,
-    Own(&'a str),
+    /// Your template listed as `id`, and whether it can't be read (then it can only be deleted).
+    Own(&'a str, bool),
 }
 
 /// What the picker was asked to do this frame.
@@ -98,12 +99,16 @@ const FOOTER_H: f32 = 36.0;
 fn picker(app: &mut FigApp, ui: &mut Ui, anchor: Rect, bottom: f32, t: &Tokens) {
     let ctx = ui.ctx().clone();
     let mut pictures: Pictures = ctx.data(|d| d.get_temp(area_id())).unwrap_or_default();
-    let own: Vec<String> = figcraft_engine::board_own_templates::names(&app.session).map(str::to_string).collect();
+    // Each as `board.templates` lists it: one without a name under its `#n` id, so it can be deleted.
+    let own: Vec<(String, bool)> = figcraft_engine::board_own_templates::list(&app.session)
+        .iter()
+        .map(|t| (t["id"].as_str().unwrap_or_default().to_string(), t.get("warning").is_some()))
+        .collect();
     for tpl in TEMPLATES {
         pictures.built_in.entry(tpl.id).or_insert_with(|| picture(&ctx, &app.session, tpl.id, false));
     }
-    for name in &own {
-        if !pictures.own.contains_key(name) {
+    for (name, unreadable) in &own {
+        if !unreadable && !pictures.own.contains_key(name) {
             pictures.own.insert(name.clone(), picture(&ctx, &app.session, name, true));
         }
     }
@@ -145,8 +150,8 @@ fn picker(app: &mut FigApp, ui: &mut Ui, anchor: Rect, bottom: f32, t: &Tokens) 
             if !own.is_empty() {
                 heading(ui, y, tr("Your templates"));
                 y += TITLE_H;
-                for (i, name) in own.iter().enumerate() {
-                    if let Some(pick) = card_ui(ui, t, &pictures, grid_at(y, i), TEMPLATES.len() + 1 + i, &Card::Own(name)) {
+                for (i, (name, unreadable)) in own.iter().enumerate() {
+                    if let Some(pick) = card_ui(ui, t, &pictures, grid_at(y, i), TEMPLATES.len() + 1 + i, &Card::Own(name, *unreadable)) {
                         picked = Some(pick);
                     }
                 }
@@ -189,10 +194,11 @@ fn card_ui(ui: &mut Ui, t: &Tokens, pictures: &Pictures, r: Rect, i: usize, card
     let (label, tex) = match card {
         Card::BuiltIn(tpl) => (tr(tpl.name).to_string(), pictures.built_in.get(tpl.id).and_then(Option::as_ref)),
         Card::Table => (tr("Table").to_string(), None),
-        Card::Own(name) => (name.to_string(), pictures.own.get(*name).and_then(Option::as_ref)),
+        Card::Own(name, _) => (name.to_string(), pictures.own.get(*name).and_then(Option::as_ref)),
     };
+    let unreadable = matches!(card, Card::Own(_, true)).then(|| tr("This template can't be read: delete it"));
     let resp = ui.interact(r, ui.scope_id().with(("board_template", i)), Sense::click());
-    a11y::menu_item(&resp, &label, "", None);
+    a11y::menu_item(&resp, &label, unreadable.unwrap_or_default(), None);
     a11y::own_focus(&resp);
     let p = ui.painter();
     if resp.hovered() || resp.has_focus() {
@@ -201,14 +207,19 @@ fn card_ui(ui: &mut Ui, t: &Tokens, pictures: &Pictures, r: Rect, i: usize, card
     let pic = Rect::from_min_size(r.min + vec2(4.0, 4.0), vec2(CARD.x - 8.0, PICTURE_H));
     p.rect_filled(pic, CornerRadius::same(6), crate::theme::c32(figcraft_doc::BOARD_PAGE));
     p.rect_stroke(pic, CornerRadius::same(6), Stroke::new(1.0, t.border), StrokeKind::Inside);
-    match tex {
-        Some(tex) => {
+    match (unreadable, tex) {
+        // Said in its picture's place.
+        (Some(why), _) => {
+            let why = p.layout(why.to_string(), regular(11.0), egui::Color32::from_gray(90), pic.width() - 16.0);
+            p.galley(pic.center() - why.size() / 2.0, why, egui::Color32::from_gray(90));
+        }
+        (None, Some(tex)) => {
             let s = tex.size_vec2() / ctx.pixels_per_point();
             let k = ((pic.width() - 12.0) / s.x).min((pic.height() - 12.0) / s.y).min(1.0);
             p.image(tex.id(), Rect::from_center_size(pic.center(), s * k), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), egui::Color32::WHITE);
         }
         // The table (and a template whose picture couldn't be drawn): its mark.
-        None => icons::paint(
+        (None, None) => icons::paint(
             p,
             Rect::from_center_size(pic.center(), vec2(32.0, 32.0)),
             if matches!(card, Card::Table) { Icon::Table } else { Icon::Templates },
@@ -217,7 +228,7 @@ fn card_ui(ui: &mut Ui, t: &Tokens, pictures: &Pictures, r: Rect, i: usize, card
     }
     let name = crate::widgets::elide(ui, &label, CARD.x - 12.0);
     ui.painter().text(pos2(r.min.x + 6.0, pic.max.y + 13.0), Align2::LEFT_CENTER, name, regular(12.0), t.menu_text);
-    if let Card::Own(own) = card {
+    if let Card::Own(own, _) = card {
         let tip = crate::i18n::trf("Delete {name}", &[("name", own)]);
         let x = Rect::from_min_size(pos2(pic.max.x - 24.0, pic.min.y + 4.0), vec2(20.0, 20.0));
         let del = ui.interact(x, ui.scope_id().with(("board_template_delete", i)), Sense::click()).on_hover_text(&tip);
@@ -231,10 +242,10 @@ fn card_ui(ui: &mut Ui, t: &Tokens, pictures: &Pictures, r: Rect, i: usize, card
             return Some(Picked::Delete(own.to_string()));
         }
     }
-    resp.clicked().then(|| match card {
+    (resp.clicked() && unreadable.is_none()).then(|| match card {
         Card::BuiltIn(tpl) => Picked::Place("board.template", json!({"name": tpl.id})),
         Card::Table => Picked::Place("board.table", json!({})),
-        Card::Own(name) => Picked::Place("board.template", json!({"name": name})),
+        Card::Own(name, _) => Picked::Place("board.template", json!({"name": name})),
     })
 }
 

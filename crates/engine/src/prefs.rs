@@ -246,12 +246,6 @@ pub struct Prefs {
     /// one that no longer reads is skipped with a warning and the others still work.
     #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::board_own_templates::read")]
     pub board_templates: Vec<Value>,
-    /// The templates this run saved, replaced or deleted, not kept: their names, and each nameless
-    /// entry it deleted as it was. The desktop app's save takes only these from this run's list and
-    /// the rest from the file ([`crate::board_own_templates::merged`]), so another app window's older
-    /// copy never drops a template added since or brings back one deleted.
-    #[serde(skip)]
-    pub template_changes: Vec<Value>,
     /// Recently run actions (the Actions palette's Recents), newest first, at most
     /// [`MAX_RECENT_ACTIONS`]. Entries are `command:<id>`, `plugin:<plugin>/<command>` or
     /// `widget:<plugin>`.
@@ -394,7 +388,6 @@ impl Default for Prefs {
             sticker_recents: Vec::new(),
             timer_music: Default::default(),
             board_templates: Vec::new(),
-            template_changes: Vec::new(),
             recent_actions: Vec::new(),
             team_libraries: Vec::new(),
             shortcuts: BTreeMap::new(),

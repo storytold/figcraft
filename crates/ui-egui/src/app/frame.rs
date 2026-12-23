@@ -192,10 +192,8 @@ impl FigApp {
     /// couldn't be kept, say so and why.
     pub fn save_prefs(&mut self) {
         self.services.save_prefs(&self.session.prefs);
-        match self.services.prefs_not_saved() {
-            Some(why) => self.toast(i18n::trf("Preferences weren't saved: {why}", &[("why", &why)])),
-            // Kept: a later save takes this run's template changes no more over another window's.
-            None => self.session.prefs.template_changes.clear(),
+        if let Some(why) = self.services.prefs_not_saved() {
+            self.toast(i18n::trf("Preferences weren't saved: {why}", &[("why", &why)]));
         }
     }
 

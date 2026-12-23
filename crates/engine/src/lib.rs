@@ -158,10 +158,10 @@ pub struct Session {
     /// A command changed a preference that is kept at once (not only when the app quits): the app
     /// saves the preferences and clears this.
     pub prefs_unsaved: bool,
-    /// The host keeps the preferences from one run to the next: the desktop app with a settings
-    /// folder. The browser, the CLI and the headless MCP server don't, so what only the preferences
-    /// hold (your own board templates) lasts while they run.
-    pub prefs_kept: bool,
+    /// Where the host keeps your own board templates from one run to the next: the desktop app with
+    /// a settings folder. The browser, the CLI and the headless MCP server keep none, so the
+    /// templates saved there last while they run.
+    pub template_store: Option<board_own_templates::Store>,
     pub tool: tools::ToolState,
     pub ui_requests: Vec<UiRequest>,
     /// The interface's theme once the UI knows it ([`Session::set_ui_dark`]): new files get the

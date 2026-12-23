@@ -144,6 +144,60 @@ fn names_match_in_any_case_beyond_english() {
     assert!(s.execute("board.template", &json!({"name": "ÉQUIPE"})).is_ok(), "placed by either spelling");
     s.execute("board.deleteTemplate", &json!({"name": "équipe"})).unwrap();
     assert!(s.prefs.board_templates.is_empty());
+    // Greek has two small forms of one capital.
+    save_named(&mut s, "Σχέδιο σ", &made).unwrap();
+    assert!(save_named(&mut s, "Σχέδιο ς", &made).is_err(), "the other small sigma asks for replace");
+    assert!(s.execute("board.template", &json!({"name": "ΣΧΈΔΙΟ Σ"})).is_ok(), "placed by either spelling");
+    s.execute("board.deleteTemplate", &json!({"name": "σχέδιο ς"})).unwrap();
+    assert!(s.prefs.board_templates.is_empty());
+}
+
+/// Two app windows' sessions on one kept list: what each saves or deletes is checked against and
+/// applied to the list as kept now.
+fn windows(kept: Vec<Value>) -> (Session, Session, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+    let list = std::sync::Arc::new(std::sync::Mutex::new(kept));
+    let window = || {
+        let mut s = board();
+        s.prefs.board_templates = list.lock().unwrap().clone();
+        let list = list.clone();
+        s.template_store = Some(std::sync::Arc::new(move |change: &mut dyn FnMut(Vec<Value>) -> crate::Result<Vec<Value>>| {
+            let mut kept = list.lock().unwrap();
+            *kept = change(kept.clone())?;
+            Ok(kept.clone())
+        }));
+        s
+    };
+    (window(), window(), list)
+}
+
+#[test]
+fn a_save_is_checked_against_the_templates_kept_now() {
+    let (mut a, mut b, kept) = windows(Vec::new());
+    let made = objects(&mut a);
+    let mine = objects(&mut b);
+    assert_eq!(save_named(&mut a, "Standup", &made).unwrap()["kept"], "preferences");
+    // B read the templates before A saved: its save of the same name still asks for replace.
+    assert!(save_named(&mut b, "standup", &mine[..1]).is_err(), "not saved over without asking");
+    assert_eq!(*kept.lock().unwrap(), a.prefs.board_templates, "A's stays kept");
+    b.execute("board.saveTemplate", &json!({"name": "standup", "ids": &mine[..1], "replace": true})).unwrap();
+    assert_eq!(kept.lock().unwrap().len(), 1, "replaced when asked");
+
+    // A template almost as large as all of them may be, saved by A, counts for B's save too.
+    let pad = "x".repeat(crate::board_own_templates::MAX_TOTAL_BYTES - 1000);
+    kept.lock().unwrap().push(json!({"name": "Big", "pad": pad}));
+    let before = kept.lock().unwrap().clone();
+    assert!(save_named(&mut b, "More", &mine).is_err(), "over the total");
+    assert_eq!(*kept.lock().unwrap(), before, "nothing kept changed");
+}
+
+#[test]
+fn a_template_without_a_name_is_deleted_from_the_kept_list() {
+    let (mut a, _, kept) = windows(vec![json!("not a template"), json!({"name": "Fine"})]);
+    let list = a.execute("board.templates", &json!({})).unwrap();
+    let nameless = list.as_array().unwrap().iter().find(|t| t["builtIn"] == false && t["name"] != "Fine").unwrap()["id"].clone();
+    a.execute("board.deleteTemplate", &json!({"name": nameless})).unwrap();
+    assert_eq!(*kept.lock().unwrap(), [json!({"name": "Fine"})], "gone from what is kept");
+    assert_eq!(a.prefs.board_templates, [json!({"name": "Fine"})]);
 }
 
 #[test]
@@ -158,22 +212,6 @@ fn templates_together_stay_under_the_total_cap() {
     // The one replaced doesn't count.
     s.execute("board.saveTemplate", &json!({"name": "Big", "ids": made, "replace": true})).unwrap();
     assert!(s.prefs.board_templates[0].get("pad").is_none(), "replaced");
-}
-
-#[test]
-fn a_stale_list_keeps_what_another_window_changed() {
-    let t = |name: &str, v: u32| json!({"name": name, "v": v});
-    // Both windows read [A, D]; the other then added B and deleted D.
-    let theirs = [t("A", 1), t("B", 1)];
-    // This one replaced A (spelt in another case) and saved C.
-    let mine = [t("a", 2), t("D", 1), t("C", 1)];
-    let out = crate::board_own_templates::merged(&theirs, &mine, &[json!("A"), json!("C")]);
-    assert_eq!(out, [t("a", 2), t("B", 1), t("C", 1)], "its replacement and addition, their B, not their deleted D");
-    // This one deleted B, which the other kept.
-    assert_eq!(crate::board_own_templates::merged(&theirs, &[t("A", 1)], &[json!("b")]), [t("A", 1)]);
-    // A nameless entry it deleted goes; one it didn't stays.
-    let theirs = [json!(42), json!(7)];
-    assert_eq!(crate::board_own_templates::merged(&theirs, &[json!(7)], &[json!(42)]), [json!(7)]);
 }
 
 #[test]

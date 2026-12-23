@@ -66,6 +66,21 @@ fn the_picker_saves_lists_places_and_deletes_your_templates() {
     assert!(figcraft_engine::board_own_templates::names(&u.app.session).next().is_none(), "deleted");
 }
 
+#[test]
+fn a_template_that_cant_be_read_is_listed_and_deleted_from_the_picker() {
+    let mut u = board();
+    u.app.session.prefs.board_templates = vec![json!("not a template")];
+    let card = open_at_first_own_card(&mut u);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    assert!(has_text(&shapes, "Your templates") && has_text(&shapes, "#1"), "listed under the id it is deleted by");
+    let before = u.app.session.doc().unwrap().nodes().count();
+    click(&mut u, card + egui::vec2(40.0, 40.0));
+    assert_eq!(u.app.session.doc().unwrap().nodes().count(), before, "nothing to place");
+    assert!(u.app.ui.tool_flyout.is_some(), "the picker stays open");
+    click(&mut u, card + egui::vec2(118.0, 18.0));
+    assert!(u.app.session.prefs.board_templates.is_empty(), "deleted");
+}
+
 /// Open the picker; the top-left of the first of your cards, under the built-in ones' two rows
 /// and the group's title.
 fn open_at_first_own_card(u: &mut Ui) -> egui::Pos2 {

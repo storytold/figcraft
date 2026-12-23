@@ -1414,7 +1414,8 @@ one undo step and returns the ids it made:
   with that name (in any case), at most 2,000 layers and 2 MB saved (images included), and at most
   32 MB for all your templates together. A headless session and the browser don't keep the
   preferences: their templates last while they run, and the result says `kept: "session"` (the
-  desktop app's says `"preferences"`). An image that can't be read, or that the file doesn't have,
+  desktop app's says `"preferences"`, and checks the name and size against the templates kept
+  now, another window's included). An image that can't be read, or that the file doesn't have,
   is left out and named in `warnings`. `board.deleteTemplate {name}` → `{name}` removes one of
   yours, by its name or its `#n` id.
 - `board.mermaid {source, x?, y?}` → `{direction, ids, nodes: {diagram id: layer id}, connectors}`

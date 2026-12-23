@@ -163,6 +163,13 @@ impl Desktop {
         self.dir.is_some()
     }
 
+    /// Where your board templates are kept: the settings folder's preferences, if there is one
+    /// ([`change_templates`]).
+    pub fn template_store(&self) -> Option<figcraft_engine::board_own_templates::Store> {
+        let dir = self.dir.clone()?;
+        Some(std::sync::Arc::new(move |change: &mut dyn FnMut(Vec<Value>) -> figcraft_engine::Result<Vec<Value>>| change_templates(&dir, change)))
+    }
+
     /// winit reports no system theme on Linux and the BSDs: there the freedesktop colour scheme
     /// answers instead, read once and then watched in the background, calling `wake` when it
     /// changes (an idle window draws no frames). Elsewhere this does nothing.
@@ -576,8 +583,8 @@ pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::re
 /// The recent files are merged with the ones on disk ([`merged_recents`]), and the agent consent
 /// saved there stays unless `prefs` holds a newer change of it ([`Prefs::connect_agents_at`]):
 /// another app window's older copy never brings back consent the person took back, however often
-/// that window saves. Your board templates are merged the same way
-/// ([`figcraft_engine::board_own_templates::merged`]). Reading, merging and writing hold a lock on
+/// that window saves. Your board templates stay as the file holds them ([`change_templates`] keeps
+/// them). Reading, merging and writing hold a lock on
 /// `state.json.lock`, so saves from several app processes at once take turns and none writes over a
 /// change it didn't read. A save that can't take the lock, or that would be too large to read back,
 /// writes nothing. Each failure is logged and returned.
@@ -607,10 +614,10 @@ pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) -> Result<(), String> {
             };
         }
     }
-    // Your board templates: the ones this run changed as it has them, the others as kept now.
+    // Your board templates as kept now: each save and delete wrote its own change ([`change_templates`]),
+    // and this window's list may be older.
     if let Some(saved) = on_disk.get("prefs").filter(|p| p.is_object()) {
-        let theirs = saved.get("board_templates").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
-        kept["board_templates"] = json!(figcraft_engine::board_own_templates::merged(theirs, &prefs.board_templates, &prefs.template_changes));
+        kept["board_templates"] = saved.get("board_templates").cloned().unwrap_or_else(|| json!([]));
     }
     let text = json!({"prefs": kept}).to_string();
     // A file the next start couldn't read would lose every preference: the last one stays instead.
@@ -628,6 +635,38 @@ pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) -> Result<(), String> {
         log::warn!("preferences: {why}");
         why
     })
+}
+
+/// Your board templates' [`figcraft_engine::board_own_templates::Store`] in `dir`: `change` runs on
+/// the templates the preferences file holds now and what it returns is written there, holding the
+/// lock [`write_prefs`] holds, so a save from another app window since this one read them is seen.
+/// A change refused, a lock not taken or a file too large to read back writes nothing.
+pub(crate) fn change_templates(
+    dir: &Path,
+    change: &mut dyn FnMut(Vec<Value>) -> figcraft_engine::Result<Vec<Value>>,
+) -> figcraft_engine::Result<Vec<Value>> {
+    let fail = |why: String| {
+        log::warn!("preferences: {why}");
+        figcraft_engine::EngineError::Other(format!("your templates weren't saved: {why}"))
+    };
+    let lock = lock_state(dir).map_err(|e| fail(format!("couldn't lock the preferences in {}: {e}", dir.display())))?;
+    let mut state = read_state(dir);
+    if !state.get("prefs").is_some_and(Value::is_object) {
+        state = json!({"prefs": {}});
+    }
+    let theirs = state["prefs"].get("board_templates").and_then(Value::as_array).cloned().unwrap_or_default();
+    let list = change(theirs)?;
+    state["prefs"]["board_templates"] = json!(list);
+    let text = state.to_string();
+    if text.len() as u64 > MAX_STATE {
+        return Err(fail(format!("the preferences would take {} MB, more than the {} MB that can be read back", text.len() >> 20, MAX_STATE >> 20)));
+    }
+    let tmp = dir.join("state.json.tmp");
+    write_private(&tmp, text.as_bytes())
+        .and_then(|()| std::fs::rename(&tmp, dir.join(STATE)))
+        .map_err(|e| fail(format!("couldn't write them in {}: {e}", dir.display())))?;
+    drop(lock);
+    Ok(list)
 }
 
 /// The plugin rater id kept in the preferences file `on_disk`, if a valid one is.
