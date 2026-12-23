@@ -3,9 +3,9 @@
 //! characters they belong to.
 //!
 //! Each side's edits are found with a shortest edit script against the base (Myers' diff over
-//! chars, so multi-byte text is never cut inside a character). Edits of different parts of the
-//! text merge; edits of the same characters, or insertions at the same place, conflict unless
-//! both sides made the same edit. A character both sides kept takes the style both sides gave it,
+//! chars and their styles, then over chars inside each edit, so multi-byte text is never cut
+//! inside a character). Edits of different parts of the text merge; edits of the same characters,
+//! or insertions at the same place, conflict unless both sides made the same edit. A character both sides kept takes the style both sides gave it,
 //! field by field (a font on one side and a colour on the other both apply); the same field
 //! changed both ways conflicts. Characters one side typed keep that side's style. The layer's
 //! other text settings (alignment, resizing, list style…) merge field by field the same way.
@@ -168,6 +168,61 @@ fn hunks<T: PartialEq>(o: &[T], x: &[T]) -> Vec<Hunk> {
         (i0, j0) = (i + 1, j + 1);
     }
     out
+}
+
+/// The edits that turn base `o` (chars `oc`) into a side's text `x` (chars `xc`), in order. Chars
+/// line up by char and style first, so of equal chars the one whose style the side kept is the one
+/// it kept (deleting the first of two `a`s, one red, keeps the plain one); inside an edit found so,
+/// they line up by char alone, so a char the side only restyled is still kept. A deletion that
+/// could as well be made a few equal chars earlier or later deletes whole paragraphs where it can
+/// ([`whole_paragraphs`]).
+fn side_hunks(oc: &[char], xc: &[char], o: &TextData, x: &TextData) -> Vec<Hunk> {
+    fn keyed<'a>(c: &[char], t: &'a TextData) -> Vec<(char, Option<&'a TextStyle>)> {
+        let s = Styles::new(t);
+        c.iter().enumerate().map(|(i, ch)| (*ch, s.span(i).and_then(|p| s.style(p)))).collect()
+    }
+    let ko = keyed(oc, o);
+    let mut out: Vec<Hunk> = hunks(&ko, &keyed(xc, x))
+        .into_iter()
+        .flat_map(|h| {
+            let (a, b) = (oc.get(h.start..h.end).unwrap_or_default(), xc.get(h.at..h.at + h.len).unwrap_or_default());
+            hunks(a, b).into_iter().map(move |s| Hunk { start: h.start + s.start, end: h.start + s.end, at: h.at + s.at, ..s })
+        })
+        .collect();
+    for i in 0..out.len() {
+        // At least one kept char stays between it and the edits next to it.
+        let lo = i.checked_sub(1).and_then(|p| out.get(p)).map_or(0, |p| p.end + 1);
+        let hi = out.get(i + 1).map_or(ko.len(), |n| n.start.saturating_sub(1));
+        if let Some(h) = out.get_mut(i) {
+            *h = whole_paragraphs(&ko, *h, lo, hi);
+        }
+    }
+    out
+}
+
+/// Deletion `h` of base chars `ko` (each with its style), moved within base chars `lo..hi` along a
+/// run of equal chars to where it deletes whole paragraphs: ending with a line break and, where it
+/// can, from a paragraph's start. Deleting "two\n" from "one\ntwo\nthree" is found as deleting
+/// "wo\nt", which would keep "two"'s first char and with it that paragraph. Any other edit, or one
+/// no place serves better, is left as it is.
+fn whole_paragraphs<T: PartialEq>(ko: &[(char, T)], h: Hunk, lo: usize, hi: usize) -> Hunk {
+    if h.whole || h.len > 0 || h.start == h.end {
+        return h;
+    }
+    let ch = |i: usize| ko.get(i).map(|k| k.0);
+    let (mut first, mut last) = (h.start, h.start);
+    while first > lo && ko.get(first - 1) == ko.get(first - 1 + h.end - h.start) {
+        first -= 1;
+    }
+    while last + h.end - h.start < hi && ko.get(last) == ko.get(last + h.end - h.start) {
+        last += 1;
+    }
+    let score = |s: usize| {
+        let whole_end = ch(s + h.end - h.start - 1) == Some('\n');
+        (whole_end, whole_end && (s == 0 || ch(s - 1) == Some('\n')), s == h.start)
+    };
+    let s = (first..=last).max_by_key(|s| score(*s)).unwrap_or(h.start);
+    Hunk { start: s, end: s + h.end - h.start, at: h.at + s - h.start, ..h }
 }
 
 /// Edit `h` of base `oc` into `c` as one edit per char: per char it changed when it replaces as
@@ -418,7 +473,9 @@ type Used = HashSet<(Side, usize, usize)>;
 ///
 /// A merged paragraph is, on each side, the paragraph its base chars both sides kept are in
 /// (wherever a side moved them by typing line breaks before them): those settings merge three
-/// ways, field by field, and must agree when its kept chars come from paragraphs that were apart.
+/// ways, field by field. When its kept chars come from paragraphs that were apart (a side deleted
+/// the line break between them), it is the first of them, as editing joins paragraphs, and a later
+/// one's settings changed by a side that kept them apart conflict.
 /// Where one side split a paragraph, the part after the split takes the other side's changes to
 /// that paragraph only in fields the splitting side left as they were. A paragraph a
 /// side added (typed chars ended by a typed line break, other than in a paragraph that was empty
@@ -473,11 +530,28 @@ fn merged_paragraphs(src: &[Src], chars: [&[char]; 3], sides: [&TextData; 3]) ->
     let mut one = |start: Option<&Src>, body: &[Src]| -> Option<ParaList> {
         let mut seen = HashSet::new();
         let mut found = Vec::new();
+        let mut head: Option<[(Side, usize, usize); 2]> = None;
         for s in body {
             if let Src::Kept { o: i, b: j, m: k } = *s {
                 let t = tie((i, j, k), 0)?;
-                if seen.insert(t) {
+                if !seen.insert(t) {
+                    continue;
+                }
+                let Some(f) = head else {
+                    head = Some(t);
                     found.push(tied(&mut used, t)?);
+                    continue;
+                };
+                // A later paragraph joined to the first, as editing joins them: it takes the first
+                // one's settings. A side that joined them gave its settings to the first; one that
+                // kept them apart must have left this one's as they were, or they'd be lost.
+                for (e, fe) in t.into_iter().zip(f) {
+                    let side = if e.0 == Side::Branch { b } else { m };
+                    if e.2 == fe.2 {
+                        used.insert(e);
+                    } else if o.para_list(e.1) != side.para_list(e.2) {
+                        return None;
+                    }
                 }
             }
         }
@@ -576,7 +650,7 @@ fn merged_settings(o: &TextData, b: &TextData, m: &TextData) -> Option<TextData>
 /// both kept changed both ways).
 pub(super) fn merge_text(o: &TextData, b: &TextData, m: &TextData) -> Option<TextData> {
     let [oc, bc, mc]: [Vec<char>; 3] = [o, b, m].map(|t| t.characters.chars().collect());
-    let Edits { src, removed } = merge_edits(&oc, (bc.as_slice(), hunks(&oc, &bc)), (mc.as_slice(), hunks(&oc, &mc)))?;
+    let Edits { src, removed } = merge_edits(&oc, (bc.as_slice(), side_hunks(&oc, &bc, o, b)), (mc.as_slice(), side_hunks(&oc, &mc, o, m)))?;
     let chars = [oc.as_slice(), bc.as_slice(), mc.as_slice()];
     let mut out = merged_settings(o, b, m)?;
     out.style = merge_value(&o.style, &b.style, &m.style)?;

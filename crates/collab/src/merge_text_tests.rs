@@ -197,6 +197,54 @@ fn deleting_characters_the_other_side_restyled_conflicts() {
 }
 
 #[test]
+fn of_equal_characters_the_one_whose_style_a_side_kept_is_the_one_kept() {
+    // "aa" with the first "a" red. One side deletes the red "a", the other makes it 20 px: the
+    // plain "a" left is not the one restyled, so either way round they conflict.
+    let base_text = || {
+        let mut d = TextData::new("aa");
+        d.restyle(0, 1, |s| s.fills = red());
+        d
+    };
+    for delete_on_branch in [true, false] {
+        let (base, mut branch, mut main, t) = files(base_text());
+        let (deletes, restyles) = if delete_on_branch { (&mut branch, &mut main) } else { (&mut main, &mut branch) };
+        edit(deletes, t, |d| d.replace_range(0, 1, ""));
+        edit(restyles, t, |d| d.restyle(0, 1, |s| s.font_size = 20.0));
+        kind_conflict(&base, &branch, &main, t);
+    }
+    // Restyling the plain "a" that is left merges onto it.
+    let (base, mut branch, mut main, t) = files(base_text());
+    edit(&mut branch, t, |d| d.replace_range(0, 1, ""));
+    edit(&mut main, t, |d| d.restyle(1, 2, |s| s.font_size = 20.0));
+    let m = merged(&base, &branch, &main, t);
+    assert_eq!(m.characters, "a");
+    assert!(m.style_at(0).fills != red() && m.style_at(0).font_size > m.style.font_size, "{:?}", m.style_at(0));
+}
+
+#[test]
+fn joined_paragraphs_keep_the_first_ones_settings() {
+    // "a\nb": one side deletes the line break, the other bullets "a". Joined, as editing joins
+    // them, the paragraph keeps the first one's settings: one bullet, either way round.
+    for join_on_branch in [true, false] {
+        let (base, mut branch, mut main, t) = files(TextData::new("a\nb"));
+        let (joins, lists_it) = if join_on_branch { (&mut branch, &mut main) } else { (&mut main, &mut branch) };
+        replace(joins, t, "\n", "");
+        edit(lists_it, t, |d| d.set_para_lists(0, 1, |p| p.list = ListStyle::Bulleted));
+        let m = merged(&base, &branch, &main, t);
+        assert_eq!((m.characters.as_str(), lists(&m)), ("ab", vec![ListStyle::Bulleted]));
+    }
+    // Bulleting only "b", whose settings the join drops, conflicts.
+    for join_on_branch in [true, false] {
+        let (base, mut branch, mut main, t) = files(TextData::new("a\nb"));
+        let (joins, lists_it) = if join_on_branch { (&mut branch, &mut main) } else { (&mut main, &mut branch) };
+        replace(joins, t, "\n", "");
+        edit(lists_it, t, |d| d.set_para_lists(2, 3, |p| p.list = ListStyle::Bulleted));
+        assert_eq!(text(lists_it, t).para_list(1).list, ListStyle::Bulleted);
+        kind_conflict(&base, &branch, &main, t);
+    }
+}
+
+#[test]
 fn text_settings_merge_with_the_characters() {
     let (base, mut branch, mut main, t) = files(TextData::new("Hello world"));
     edit(&mut branch, t, |d| d.align_h = TextAlignH::Center);
