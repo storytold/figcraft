@@ -153,9 +153,17 @@ fn names_match_in_any_case_beyond_english() {
     // German's capital sharp s, its small form and `ss` are one name.
     save_named(&mut s, "Straße", &made).unwrap();
     assert!(save_named(&mut s, "STRAẞE", &made).is_err(), "the capital sharp s asks for replace");
+    assert!(save_named(&mut s, "strasse", &made).is_err(), "so does ss");
     assert!(s.execute("board.template", &json!({"name": "STRAẞE"})).is_ok(), "placed by either spelling");
     s.execute("board.deleteTemplate", &json!({"name": "STRAẞE"})).unwrap();
     assert!(s.prefs.board_templates.is_empty());
+    // Turkish dotless ı is a letter of its own: two names, each placed and deleted by its own.
+    save_named(&mut s, "kır", &made[..1]).unwrap();
+    save_named(&mut s, "kir", &made).unwrap();
+    let placed = |s: &mut Session, name: &str| ids(&s.execute("board.template", &json!({"name": name})).unwrap()).len();
+    assert_eq!((placed(&mut s, "kır"), placed(&mut s, "KIR")), (1, made.len()), "each placed by its own name");
+    s.execute("board.deleteTemplate", &json!({"name": "kır"})).unwrap();
+    assert_eq!(names(&mut s).iter().filter(|(_, b)| !b).map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["kir"]);
 }
 
 #[test]
@@ -171,7 +179,18 @@ fn a_template_whose_layers_dont_fit_together_is_listed_with_a_warning_and_not_pl
         t
     };
     let first_layer = |t: &mut Value| t["layers"][0][1][0].clone();
+    // A group of two shapes, saved, then its root made a shape that keeps the group's layers.
+    let shape = |s: &mut Session, x: i64| {
+        id(&s.execute("board.shape", &json!({"shape": "rectangle", "x": x, "y": 800, "width": 50, "height": 50})).unwrap(), "id")
+    };
+    let pair = [shape(&mut s, 0), shape(&mut s, 100)];
+    let group = id(&s.execute("object.group", &json!({"ids": pair})).unwrap(), "id");
+    save_named(&mut s, "Leaf", &[group]).unwrap();
+    let mut leaf = s.prefs.board_templates.pop().unwrap();
+    assert!(leaf["layers"][0][1][0]["children"].as_array().is_some_and(|c| c.len() == 2), "the group holds both shapes");
+    leaf["layers"][0][1][0]["type"] = json!("rectangle");
     s.prefs.board_templates.extend([
+        leaf,
         // A root that isn't among its layers.
         broken("No root", &|t| t["layers"][0][0] = json!(u64::MAX)),
         // A layer saved twice.
@@ -187,7 +206,7 @@ fn a_template_whose_layers_dont_fit_together_is_listed_with_a_warning_and_not_pl
         }),
     ]);
     let list = s.execute("board.templates", &json!({})).unwrap();
-    for name in ["No root", "Twice", "Loop"] {
+    for name in ["Leaf", "No root", "Twice", "Loop"] {
         let t = list.as_array().unwrap().iter().find(|t| t["name"] == name).unwrap();
         assert!(t["warning"].is_string(), "{t}");
         let before = s.doc().unwrap().nodes().count();

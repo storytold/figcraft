@@ -197,6 +197,32 @@ fn preferences_too_large_to_read_back_leave_the_last_ones() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A template is saved where there are no preferences yet, but preferences that can't be read
+/// (not JSON, or too large) are left byte for byte, and the save is refused.
+#[test]
+fn a_template_never_replaces_preferences_that_cant_be_read() {
+    let add = |list: Vec<serde_json::Value>| [list, vec![json!({"name": "Standup"})]].concat();
+    let fresh = root("templates-fresh");
+    let saved = crate::services::change_templates(&fresh, &mut |list| Ok(add(list))).expect("saved without preferences");
+    assert_eq!(saved.len(), 1);
+    let kept = Desktop::load_from(Some(fresh.clone()), Arc::new(Mutex::new(None))).prefs.expect("they read back");
+    assert_eq!(kept.board_templates.len(), 1);
+
+    let broken = root("templates-unreadable");
+    let state = broken.join("state.json");
+    std::fs::write(&state, b"{\"prefs\": {\"recent_files\": [").unwrap();
+    for case in ["not JSON", "too large"] {
+        if case == "too large" {
+            std::fs::OpenOptions::new().write(true).open(&state).unwrap().set_len((64 << 20) + 1).unwrap();
+        }
+        let before = std::fs::read(&state).unwrap();
+        assert!(crate::services::change_templates(&broken, &mut |list| Ok(add(list))).is_err(), "{case}: refused, and said");
+        assert!(std::fs::read(&state).unwrap() == before, "{case}: the file is left as it was");
+    }
+    let _ = std::fs::remove_dir_all(&fresh);
+    let _ = std::fs::remove_dir_all(&broken);
+}
+
 /// Two app windows opened before the first plugin rating rate as the installation's one rater id,
 /// and neither a window's stale copy of the preferences nor an id it made itself replaces or
 /// drops the kept one, so a restart rates as the same rater.

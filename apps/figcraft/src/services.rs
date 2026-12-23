@@ -452,32 +452,29 @@ const MAX_STATE: u64 = 64 << 20;
 /// What `dir`'s preferences file holds, or an empty object. A file this large isn't one the app
 /// wrote: nothing waits on it.
 fn read_state(dir: &Path) -> Value {
+    try_read_state(dir).unwrap_or_else(|why| {
+        log::warn!("preferences: {why}");
+        json!({})
+    })
+}
+
+/// What `dir`'s preferences file holds, an empty object when there is none, or why it can't be read.
+fn try_read_state(dir: &Path) -> Result<Value, String> {
     let path = dir.join(STATE);
     let len = match std::fs::metadata(&path) {
         Ok(m) => m.len(),
-        Err(e) => {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                log::warn!("preferences: can't stat the file: {:?}", e.kind());
-            }
-            return json!({});
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({})),
+        Err(e) => return Err(format!("can't stat the file: {:?}", e.kind())),
     };
     if len > MAX_STATE {
-        return json!({});
+        return Err(format!("the file takes {} MB, more than the {} MB that can be read", len >> 20, MAX_STATE >> 20));
     }
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(e) => {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                log::warn!("preferences: can't read the file: {:?}", e.kind());
-            }
-            return json!({});
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({})),
+        Err(e) => return Err(format!("can't read the file: {:?}", e.kind())),
     };
-    serde_json::from_str(&text).unwrap_or_else(|e| {
-        log::warn!("preferences: the file isn't valid JSON: {e}");
-        json!({})
-    })
+    serde_json::from_str(&text).map_err(|e| format!("the file isn't valid JSON: {e}"))
 }
 
 /// This run's recent files, then the ones another app window kept in `on_disk` since this run read
@@ -650,7 +647,8 @@ pub(crate) fn change_templates(
         figcraft_engine::EngineError::Other(format!("your templates weren't saved: {why}"))
     };
     let lock = lock_state(dir).map_err(|e| fail(format!("couldn't lock the preferences in {}: {e}", dir.display())))?;
-    let mut state = read_state(dir);
+    // Preferences that can't be read stay as they are: a list of templates never replaces them.
+    let mut state = try_read_state(dir).map_err(fail)?;
     if !state.get("prefs").is_some_and(Value::is_object) {
         state = json!({"prefs": {}});
     }

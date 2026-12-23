@@ -102,13 +102,19 @@ fn entry_name(v: &Value) -> Option<&str> {
     v.get("name").and_then(Value::as_str)
 }
 
-/// Whether two template names are the same, in any case (in every script, not only English):
-/// compared small, then as capitals written small, so spellings that share their capitals (`σ` and
-/// `ς`, `ß`, `ẞ` and `ss`) match.
+/// Whether two template names are the same, in any case (in every script, not only English), as
+/// Unicode's default case folding matches them: `σ` and `ς` match, and `ß`, `ẞ` and `ss`, while
+/// the dotless `ı` stays its own letter, so `kır` and `kir` are two names.
 pub fn same_name(a: &str, b: &str) -> bool {
-    // Lowered first: `ẞ` has no other capital, but its small `ß` capitalises as `SS`.
-    let fold = |s: &str| s.trim().to_lowercase().to_uppercase().to_lowercase();
     fold(a) == fold(b)
+}
+
+/// `s` trimmed and case-folded: each letter written small, its capitals, then those written small
+/// (so `ẞ` becomes `ß`, then `ss`), which matches as Unicode's default case folding does, except
+/// for `ı`, the one letter whose capital `I` folds elsewhere.
+fn fold(s: &str) -> String {
+    let small = |c: char| c.to_lowercase().flat_map(char::to_uppercase).flat_map(char::to_lowercase).collect();
+    s.trim().chars().map(|c| if c == 'ı' { c.to_string() } else { small(c) }).collect()
 }
 
 /// Whether you have a template called `name` (any case).
@@ -164,7 +170,7 @@ fn parse(v: &Value) -> std::result::Result<(Stored, BTreeMap<String, ImageData>)
 
 /// Whether `layers` are whole layers as Copy keeps them, as a paste needs them: each led by its
 /// root, no layer twice in the template, and every one inside its root reached once, down the
-/// children each lists, from the layer it names as its parent.
+/// children each lists, from the layer it names as its parent, which is one that may hold layers.
 fn whole(layers: &[(NodeId, Vec<Node>)]) -> bool {
     let mut seen = BTreeSet::new();
     layers.iter().all(|(root, nodes)| {
@@ -175,6 +181,9 @@ fn whole(layers: &[(NodeId, Vec<Node>)]) -> bool {
         let mut reached = BTreeSet::from([*root]);
         let mut stack: Vec<&Node> = nodes.first().into_iter().collect();
         while let Some(n) = stack.pop() {
+            if !n.children.is_empty() && !n.kind.is_container() {
+                return false;
+            }
             for c in &n.children {
                 match by_id.get(c) {
                     Some(child) if child.parent == Some(n.id) && reached.insert(*c) => stack.push(child),
