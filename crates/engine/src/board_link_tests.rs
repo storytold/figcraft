@@ -333,6 +333,76 @@ fn a_refreshed_page_without_a_picture_loses_the_cards_picture() {
     assert_eq!(node(&s, note).kind.text().unwrap().characters, "My note");
 }
 
+/// The card's rectangles, in order.
+fn rects(s: &Session, card: NodeId) -> Vec<NodeId> {
+    node(s, card).children.iter().copied().filter(|k| matches!(node(s, *k).kind, NodeKind::Rectangle)).collect()
+}
+
+#[test]
+fn a_card_saved_before_its_layers_were_marked_keeps_the_users_layers_on_refresh() {
+    let url = "https://example.com/old";
+    let (mut s, web) = online([
+        page(url, "text/html", br#"<head><title>Old</title><meta property="og:image" content="/cover.png"></head>"#),
+        page("https://example.com/cover.png", "image/png", &png()),
+    ]);
+    let c = card(&mut s, url);
+    s.execute("board.linkPreview", &json!({"id": c})).unwrap();
+    let generated = node(&s, c).children[0];
+    // Saved before the marks, then given a note under the site, its picture renamed and a picture
+    // of the user's own, named Picture, put in front of it.
+    let note = id(&s.execute("node.create", &json!({"type": "text", "text": "My note", "parent": c})).unwrap(), "id");
+    let mine = id(&s.execute("node.create", &json!({"type": "rectangle", "parent": c})).unwrap(), "id");
+    s.execute("node.reorder", &json!({"id": mine, "index": 0})).unwrap();
+    let doc = s.doc_mut().unwrap();
+    for k in doc.get(c).unwrap().children.clone() {
+        doc.get_mut(k).unwrap().plugin_data.clear();
+    }
+    doc.get_mut(generated).unwrap().name = "Cover".into();
+    let fills = doc.get(generated).unwrap().fills.clone();
+    let m = doc.get_mut(mine).unwrap();
+    (m.name, m.fills) = ("Picture".into(), fills);
+
+    web.lock().unwrap().pages.extend([page(
+        url,
+        "text/html",
+        br#"<head><title>New</title><meta property="og:site_name" content="The Site"></head>"#,
+    )]);
+    s.execute("board.linkPreview", &json!({"id": c})).unwrap();
+    assert_eq!(shown(&s, c).0, ["New", "The Site", "My note"], "the title and site change, the note stays");
+    assert_eq!(rects(&s, c), [mine, generated], "which picture is the card's can't be told: both stay");
+    assert_eq!(node(&s, note).kind.text().unwrap().characters, "My note");
+}
+
+#[test]
+fn copies_of_a_cards_layers_are_the_users_and_a_copied_card_refreshes_its_own() {
+    let url = "https://example.com/copied";
+    let (mut s, web) = online([
+        page(url, "text/html", br#"<head><title>One</title><meta property="og:image" content="/cover.png"></head>"#),
+        page("https://example.com/cover.png", "image/png", &png()),
+    ]);
+    let c = card(&mut s, url);
+    s.execute("board.linkPreview", &json!({"id": c})).unwrap();
+    // A whole copy of the card, and a copy of its picture put in front of the original.
+    let duplicate = |s: &mut Session, of: NodeId| NodeId(s.execute("edit.duplicate", &json!({"ids": [of]})).unwrap()["ids"][0].as_u64().unwrap());
+    let whole = duplicate(&mut s, c);
+    let generated = node(&s, c).children[0];
+    let copy = duplicate(&mut s, generated);
+    s.execute("node.reorder", &json!({"id": copy, "index": 0})).unwrap();
+    assert_eq!(rects(&s, c), [copy, generated]);
+
+    web.lock().unwrap().pages.extend([page(url, "text/html", b"<head><title>Two</title></head>")]);
+    s.execute("board.linkPreview", &json!({"id": c})).unwrap();
+    assert_eq!(shown(&s, c).0, ["Two", "example.com"]);
+    assert_eq!(rects(&s, c), [copy], "the copy stays and the card's own picture is gone");
+
+    // The copied card is its own: its refresh changes it, and the original no more.
+    web.lock().unwrap().pages.extend([page(url, "text/html", b"<head><title>Three</title></head>")]);
+    s.execute("board.linkPreview", &json!({"id": whole})).unwrap();
+    assert_eq!(shown(&s, whole), (vec!["Three".into(), "example.com".into()], false));
+    assert_eq!(shown(&s, c).0, ["Two", "example.com"]);
+    assert_eq!(rects(&s, c), [copy]);
+}
+
 #[test]
 fn a_background_refresh_changes_the_card_once_its_picture_is_read() {
     let url = "https://example.com/story";

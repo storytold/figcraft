@@ -32,8 +32,9 @@ const DESCRIPTION: &str = "Description";
 /// The name of a card's picture layer.
 const PICTURE: &str = "Picture";
 /// The plug-in data key marking a card's generated layers with their part (`title`,
-/// `description`, `site`, `picture`): a refresh rewrites only those, wherever they sit and
-/// whatever they are named, and leaves the layers the user added alone.
+/// `description`, `site`, `picture`) and their own id (`title:42`): a refresh rewrites only
+/// those, wherever they sit and whatever they are named, and leaves the layers the user added,
+/// copies of generated ones among them, alone.
 const PART: &str = "figcraft.linkPart";
 /// How much of a page is searched for its title and picture (they are in its head).
 const MAX_HEAD: usize = 512 << 10;
@@ -330,7 +331,7 @@ pub(super) fn preview_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
     };
     let doc = s.doc_mut()?;
-    mark_unmarked(doc, id)?;
+    bind(doc, id)?;
     let (title, site) = (found.title.unwrap_or_else(|| url.clone()), found.site.unwrap_or_else(|| site_of(&page.url)));
     let title_text = part(doc, id, "title");
     // The description line sits between the title and the site: added when the page has one,
@@ -391,35 +392,62 @@ pub(super) fn preview_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"id": id, "title": title, "description": found.description, "site": site, "picture": image.is_some()}))
 }
 
-/// The card's generated layer for `name` (`title`, `description`, `site` or `picture`).
+/// A layer's mark: the part it is and the id of the layer it was made on (`title:42`), or `None`.
+fn mark_of(doc: &Document, id: NodeId) -> Option<(&str, u64)> {
+    let (name, on) = doc.node(id)?.plugin_data.get(PART)?.split_once(':')?;
+    Some((name, on.parse().ok()?))
+}
+
+/// The card's generated layer for `name` (`title`, `description`, `site` or `picture`): the child
+/// marked so on itself. A copy of that layer carries the mark made on the original, so it isn't one.
 fn part(doc: &Document, card: NodeId, name: &str) -> Option<NodeId> {
-    doc.node(card)?.children.iter().copied().find(|c| doc.node(*c).is_some_and(|n| n.plugin_data.get(PART).is_some_and(|p| p == name)))
+    doc.node(card)?.children.iter().copied().find(|c| mark_of(doc, *c) == Some((name, c.0)))
 }
 
 /// Mark layer `id` as the card's generated `name`.
 fn mark(doc: &mut Document, id: NodeId, name: &str) -> Result<()> {
-    doc.get_mut(id)?.plugin_data.insert(PART.into(), name.into());
+    doc.get_mut(id)?.plugin_data.insert(PART.into(), format!("{name}:{}", id.0));
     Ok(())
 }
 
-/// A card made before its layers were marked: its first text is its title, its last its site and
-/// an image-filled rectangle named Picture its picture. Marked, they are found from then on.
-fn mark_unmarked(doc: &mut Document, card: NodeId) -> Result<()> {
+/// Bind a card whose children carry no mark of their own to its generated layers, so a refresh
+/// finds them. A copy of a whole card has its layers' marks made on the original's: each part's
+/// first copy becomes the copy's own. A card made before the marks has its parts read from the
+/// layout it was made with, and only where that tells them from the user's layers: its first two
+/// texts are its title and site, and an image-filled rectangle at the top its picture when it is
+/// the card's only one.
+// shortcut: a layer duplicated inside a copied card before the copy's first refresh may be taken
+// for the part; tie the parts to the card in the document format if that shows up.
+fn bind(doc: &mut Document, card: NodeId) -> Result<()> {
     let kids = doc.get(card)?.children.clone();
-    if kids.iter().any(|c| doc.node(*c).is_some_and(|n| n.plugin_data.contains_key(PART))) {
+    if kids.iter().any(|c| mark_of(doc, *c).is_some_and(|(_, on)| on == c.0)) {
         return Ok(());
     }
-    let texts: Vec<NodeId> = kids.iter().copied().filter(|c| doc.node(*c).is_some_and(|n| n.kind.text().is_some())).collect();
-    let picture = kids.iter().copied().find(|c| {
-        doc.node(*c).is_some_and(|n| {
-            matches!(n.kind, NodeKind::Rectangle) && n.name == PICTURE && n.fills.iter().any(|f| matches!(f.kind, PaintKind::Image(_)))
-        })
-    });
-    let site = texts.last().copied().filter(|_| texts.len() > 1);
-    for (layer, name) in [(texts.first().copied(), "title"), (site, "site"), (picture, "picture")] {
-        if let Some(layer) = layer {
-            mark(doc, layer, name)?;
+    let mut parts: Vec<(NodeId, &str)> = Vec::new();
+    if kids.iter().any(|c| mark_of(doc, *c).is_some()) {
+        for name in ["title", "description", "site", "picture"] {
+            if let Some(c) = kids.iter().copied().find(|c| mark_of(doc, *c).is_some_and(|(n, _)| n == name)) {
+                parts.push((c, name));
+            }
         }
+    } else {
+        let texts = kids.iter().copied().filter(|c| doc.node(*c).is_some_and(|n| n.kind.text().is_some()));
+        parts.extend(texts.zip(["title", "site"]));
+        let pictures: Vec<NodeId> = kids
+            .iter()
+            .copied()
+            .filter(|c| {
+                doc.node(*c).is_some_and(|n| matches!(n.kind, NodeKind::Rectangle) && n.fills.iter().any(|f| matches!(f.kind, PaintKind::Image(_))))
+            })
+            .collect();
+        if let [only] = pictures[..]
+            && kids.first() == Some(&only)
+        {
+            parts.push((only, "picture"));
+        }
+    }
+    for (layer, name) in parts {
+        mark(doc, layer, name)?;
     }
     Ok(())
 }
