@@ -247,6 +247,33 @@ fn a_frame_growing_past_the_devices_screen_scrolls_to_its_animated_content() {
 }
 
 #[test]
+fn a_frame_shrinking_to_fit_the_screen_scrolls_back() {
+    // 1,000 → 700 tall on an iPhone 16 (852 tall): scrolled to its end, then it comes to fit.
+    let mut s = figcraft_engine::Session::new();
+    let ex = |s: &mut figcraft_engine::Session, cmd: &str, p: Value| s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"));
+    ex(&mut s, "proto.settings", json!({"device": "iPhone 16"}));
+    let a = id(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 393, "height": 1000, "name": "A"})));
+    ex(&mut s, "node.set", json!({"id": a, "props": {"overflow": "vertical"}}));
+    let card = id(&ex(&mut s, "shape.rectangle", json!({"x": 100, "y": 20, "width": 100, "height": 50, "parent": a})));
+    for (time, h) in [(0, 1000.0), (1000, 700.0)] {
+        ex(&mut s, "motion.keyframe", json!({"ids": [a], "property": "Height", "time": time, "value": {"Scalar": h}}));
+    }
+    ex(&mut s, "motion.timeline", json!({"duration": 1000, "fps": 10}));
+    let mut p = Presenter::new(a);
+    p.sync(&Arc::new(s.doc().unwrap().clone()), 0.0);
+    let top = |p: &mut Presenter| {
+        let d = p.display().unwrap();
+        d.world_bounds(card).unwrap().y0 - d.world_bounds(a).unwrap().y0
+    };
+    let unscrolled = top(&mut p);
+    p.scroll_to(0.0, f64::MAX / 2.0);
+    assert!(top(&mut p) < unscrolled, "scrolled to its end");
+    p.clock = 2.0;
+    assert!(close(top(&mut p), unscrolled), "fitting the screen, it shows from its top");
+    assert_eq!(p.inspect()["scroll"], json!([0.0, 0.0]));
+}
+
+#[test]
 fn fit_keeps_a_growing_frame_in_the_window() {
     let (u, ..) = growing(None);
     let shown = u.app.inspect()["presenter"].clone();

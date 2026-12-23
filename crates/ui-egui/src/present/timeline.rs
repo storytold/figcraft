@@ -9,7 +9,8 @@ use figcraft_doc::anim::motion::{TimelineSettings, animated_nodes, evaluate_node
 use figcraft_engine::cmd::animation::LaidOutText;
 use serde_json::{Value, json};
 
-use super::{Document, NodeId, Presenter};
+use super::scroll::clamp_scroll;
+use super::{Document, NodeId, Presenter, Scroller};
 
 /// A root shown with animated layers: the root, its animated layers, its page's timeline and the
 /// milliseconds since it showed.
@@ -79,9 +80,22 @@ impl Presenter {
         if frames != self.timeline_frames {
             self.timeline_frames = frames;
             self.animated = self.doc.as_ref().and_then(|d| self.animate(d));
+            self.clamp_settled_scroll();
             self.rev += 1;
             self.timeline_rev = self.rev;
         }
+    }
+
+    /// Keeps scroll offsets inside the ranges of the frame as it animates (a frame that shrinks
+    /// scrolls back), except one a drag or fling moves, which may stretch past its ends.
+    fn clamp_settled_scroll(&mut self) {
+        let Some(base) = self.base() else { return };
+        let live = |f: NodeId| {
+            self.drag_scroll.is_some_and(|(t, _)| t == Scroller::Frame(f)) || self.fling.is_some_and(|fl| fl.target == Scroller::Frame(f))
+        };
+        let clamped: Vec<(NodeId, (f64, f64))> =
+            self.scroll.iter().filter(|(f, _)| !live(**f)).map(|(f, s)| (*f, clamp_scroll(*s, self.range(base, *f)))).collect();
+        self.scroll.extend(clamped);
     }
 
     /// The player's document as it shows now, before scrolling and the screen's clip: with the
