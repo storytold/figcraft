@@ -103,10 +103,11 @@ fn entry_name(v: &Value) -> Option<&str> {
 }
 
 /// Whether two template names are the same, in any case (in every script, not only English):
-/// compared as their capitals written small, so spellings that share their capitals (`σ` and `ς`,
-/// `ß` and `ss`) match.
+/// compared small, then as capitals written small, so spellings that share their capitals (`σ` and
+/// `ς`, `ß`, `ẞ` and `ss`) match.
 pub fn same_name(a: &str, b: &str) -> bool {
-    let fold = |s: &str| s.trim().to_uppercase().to_lowercase();
+    // Lowered first: `ẞ` has no other capital, but its small `ß` capitalises as `SS`.
+    let fold = |s: &str| s.trim().to_lowercase().to_uppercase().to_lowercase();
     fold(a) == fold(b)
 }
 
@@ -141,6 +142,9 @@ fn parse(v: &Value) -> std::result::Result<(Stored, BTreeMap<String, ImageData>)
     if t.layers.is_empty() || t.layers.iter().any(|(_, n)| n.is_empty()) {
         return Err("it holds no layers".into());
     }
+    if !whole(&t.layers) {
+        return Err("its layers don't fit together".into());
+    }
     if count > MAX_LAYERS {
         return Err(format!("it holds more than {MAX_LAYERS} layers"));
     }
@@ -156,6 +160,30 @@ fn parse(v: &Value) -> std::result::Result<(Stored, BTreeMap<String, ImageData>)
         })
         .collect::<std::result::Result<_, String>>()?;
     Ok((t, images))
+}
+
+/// Whether `layers` are whole layers as Copy keeps them, as a paste needs them: each led by its
+/// root, no layer twice in the template, and every one inside its root reached once, down the
+/// children each lists, from the layer it names as its parent.
+fn whole(layers: &[(NodeId, Vec<Node>)]) -> bool {
+    let mut seen = BTreeSet::new();
+    layers.iter().all(|(root, nodes)| {
+        let by_id: BTreeMap<NodeId, &Node> = nodes.iter().map(|n| (n.id, n)).collect();
+        if by_id.len() != nodes.len() || nodes.first().map(|n| n.id) != Some(*root) || !by_id.keys().all(|i| seen.insert(*i)) {
+            return false;
+        }
+        let mut reached = BTreeSet::from([*root]);
+        let mut stack: Vec<&Node> = nodes.first().into_iter().collect();
+        while let Some(n) = stack.pop() {
+            for c in &n.children {
+                match by_id.get(c) {
+                    Some(child) if child.parent == Some(n.id) && reached.insert(*c) => stack.push(child),
+                    _ => return false,
+                }
+            }
+        }
+        reached.len() == nodes.len()
+    })
 }
 
 /// `board.templates`' entries for your own templates: name, size, and a warning for one that
@@ -376,9 +404,11 @@ fn save_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(too_big(size));
     }
     // Checked against the templates kept now: another app window may have saved one since.
-    change(s, |mut list| {
+    let mut kept_now = None;
+    let saved = change(s, |mut list| {
         let held = index(&list, &name);
         if held.is_some() && !replace {
+            kept_now = Some(list);
             return Err(bad(SAVE, format!("you have a template called “{name}”: pass `replace: true` to save over it")));
         }
         let others = list
@@ -395,7 +425,12 @@ fn save_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             None => list.push(v.clone()),
         }
         Ok(list)
-    })?;
+    });
+    // Refused for a name saved elsewhere since: this session now has it, so it can ask to replace it.
+    if let Some(list) = kept_now {
+        s.prefs.board_templates = list;
+    }
+    saved?;
     let mut out = json!({"name": name, "layers": count, "kept": kept(s)});
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings);

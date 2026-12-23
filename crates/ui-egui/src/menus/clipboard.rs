@@ -236,7 +236,7 @@ pub fn paste_replace(app: &mut FigApp) {
         if let Some(svg) = svg {
             params["svg"] = json!(svg);
         }
-        app.run("edit.pasteReplace", params);
+        app.run_user("edit.pasteReplace", params);
     });
 }
 

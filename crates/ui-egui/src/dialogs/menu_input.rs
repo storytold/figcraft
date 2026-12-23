@@ -355,8 +355,9 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
                 .join(". ");
             app.toast(msg);
         } else if saved.is_none() && matches!(input, MenuInput::SaveTemplate { .. }) {
-            if let MenuInput::SaveTemplate { confirm, .. } = &mut input {
-                *confirm = false;
+            if let MenuInput::SaveTemplate { name, confirm } = &mut input {
+                // A name another window saved since this one read its templates is asked about too.
+                *confirm = !*confirm && figcraft_engine::board_own_templates::has(&app.session, name);
             }
             app.ui.menu_input = Some(input);
         }

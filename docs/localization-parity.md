@@ -86,8 +86,12 @@ supported by both apps (CJK, Arabic and Devanagari shaping, IME); Figma has no v
   the disclosure, icon and name there and the eye and padlock on the left; names and rename
   fields align to their start. Inside a control nothing turns round: number fields, swatches and
   their values, and buttons for physical directions (align left, align right) stay as they are.
-  Still left to right: the Assets panel, version history, Dev Mode's own layouts, the colour
-  picker, the toolbar, the tab bar and the home screen. Cyrillic, Turkish and Czech letters draw from the UI fonts
+  Dev Mode mirrors as well: the Inspect panel's property rows, its code and measurement lists and
+  its dev resource rows run from the right. So does the home screen: its sidebar (sections and
+  Favorites), the file cards and lists with their toolbar (sort, type, filter, grid and list), the
+  templates and the Online list.
+  Still left to right: the Assets panel, version history, the colour picker, the toolbar and the
+  tab bar. Cyrillic, Turkish and Czech letters draw from the UI fonts
   (no font added; Russian checked in screenshots). CJK translations are shorter than English; the same ellipsis
   and tooltip cover the few that don't fit (the sizing dropdowns).
 - **CJK UI fonts:** egui's fonts and Inter have no CJK glyphs. Once the UI language, the open
@@ -128,7 +132,7 @@ supported by both apps (CJK, Arabic and Devanagari shaping, IME); Figma has no v
 | Traditional Chinese (Taiwan) | zh-Hant | 2,647 / 2,647 (100%: 1,975 UI strings, 641 command labels, 31 menu wordings; draft, counted 2026-11-03) | yes | CJK text and IME in documents; UI text in an installed Noto Sans CJK TC, then Microsoft JhengHei, PingFang TC or Heiti TC (web: only with a built-in TC face); zh-TW, zh-HK, zh-MO and zh-Hant read it, an explicit Hans stays Simplified | no | draft | 1–2 (after native review) |
 | Spanish | es, es-419 | 2,352 / 2,352 (100%, draft); es-419 overlays 104 Latin American wordings (draft) | yes | Latin | no | draft | 0–1 (after native review) |
 | Hindi | hi | 3,232 / 3,232 (100%: 2,467 UI strings, 731 command labels, 34 menu wordings; draft, counted 2026-12-07) | yes | Devanagari shaping works in documents; the desktop UI draws names, values and the Hindi UI in an installed Devanagari face (Nirmala UI, Kohinoor Devanagari, Noto Sans Devanagari, Lohit; #2014); the web picker offers Hindi only when the build embeds Noto Sans Devanagari (`FIGCRAFT_EMBED_SCRIPTS=Deva`) | no | draft | 1–2 (after native review) |
-| Arabic | ar | 1,857 / 1,857 UI strings, 620 command labels, 31 menu wordings (draft, counted 2026-10-28) | catalog complete; native review pending | Existing bidi/shaping and Arabic system fallback; web builds with craft-fonts embed Noto Sans Arabic by default for documents and the Arabic UI (#1902); the window and the Design panel's and layers' rows mirror; the Assets panel, Dev Mode, the toolbar and tab bar do not | no | draft | review + the rest of the mirroring (not re-estimated) |
+| Arabic | ar | 1,857 / 1,857 UI strings, 620 command labels, 31 menu wordings (draft, counted 2026-10-28) | catalog complete; native review pending | Existing bidi/shaping and Arabic system fallback; web builds with craft-fonts embed Noto Sans Arabic by default for documents and the Arabic UI (#1902); the window, the Design panel's and layers' rows, Dev Mode's Inspect panel and the home screen mirror; the Assets panel, the toolbar and tab bar do not | no | draft | review + the rest of the mirroring (not re-estimated) |
 | French | fr | 2,328 / 2,352 (99.0%, draft) | yes | Latin | no | draft | 1–2 (after native review) |
 | Portuguese | pt-BR | 2,331 / 2,352 (99.1%, draft) | yes | Latin | no | draft | 1–2 (after native review) |
 | Indonesian | id | 2,292 / 2,352 (97.4%, draft) | yes | Latin | no | draft | 1–2 (after native review) |
@@ -150,8 +154,7 @@ The layer is done. Per-language hours above are agent hours for a catalog of ~1,
 (a machine draft, then a pass over the panels for overflow), plus each language's plural rule where
 it isn't one/other; every language also needs a native speaker's review (human). Left before full
 parity besides the languages: localizing engine messages and number formatting (4–6 h);
-the rest of the right-to-left mirroring (Assets, Dev Mode, the toolbar, the tab bar, the home
-screen) is in Arabic's hours (the window mirrors since 2026-10-31, the Design panel's rows and
+the rest of the right-to-left mirroring (Assets, the toolbar, the tab bar) is in Arabic's hours (the window mirrors since 2026-10-31, the Design panel's rows and
 the layers since 2026-11-18). Total: **29–51 h** (kept on
 2026-10-17: Indonesian's draft takes 2–3 h off, about what bringing the drafts back from 95% to
 every string adds).

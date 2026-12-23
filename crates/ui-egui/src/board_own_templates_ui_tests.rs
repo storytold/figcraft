@@ -67,6 +67,33 @@ fn the_picker_saves_lists_places_and_deletes_your_templates() {
 }
 
 #[test]
+fn a_name_another_window_saved_since_asks_before_replacing_it() {
+    let mut u = board();
+    u.app.session.execute("board.sticky", &json!({"x": 0, "y": 0, "text": "One"})).unwrap();
+    u.app.session.execute("select.all", &json!({})).unwrap();
+    // The kept list holds "Standup", saved by another window after this one read its templates.
+    let other = json!({"name": "Standup", "layers": []});
+    let kept = std::sync::Arc::new(std::sync::Mutex::new(vec![other.clone()]));
+    let store = kept.clone();
+    u.app.session.template_store =
+        Some(std::sync::Arc::new(move |change: &mut dyn FnMut(Vec<serde_json::Value>) -> figcraft_engine::Result<Vec<serde_json::Value>>| {
+            let mut list = store.lock().unwrap();
+            *list = change(list.clone())?;
+            Ok(list.clone())
+        }));
+    u.frame(vec![]);
+
+    save(&mut u, "Standup");
+    assert_eq!(*kept.lock().unwrap(), [other], "not saved over without asking");
+    assert!(u.app.ui.menu_input.is_some(), "it asks first");
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    click(&mut u, text_center(&shapes, "Replace"));
+    assert!(u.app.ui.menu_input.is_none(), "saved, the dialog closes");
+    let list = kept.lock().unwrap();
+    assert!(list.len() == 1 && list[0]["layers"].as_array().is_some_and(|l| !l.is_empty()), "replaced, not added");
+}
+
+#[test]
 fn a_template_that_cant_be_read_is_listed_and_deleted_from_the_picker() {
     let mut u = board();
     u.app.session.prefs.board_templates = vec![json!("not a template")];

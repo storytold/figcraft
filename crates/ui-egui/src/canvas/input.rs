@@ -449,7 +449,7 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     if resp.double_clicked() || (resp.triple_clicked() && (!editing || empty_canvas())) {
         let ev = pointer_event(app, PointerKind::DoubleClick, pos, &mods);
         if let Err(e) = app.session.pointer(&ev) {
-            app.toast(e.to_string());
+            app.toast_engine(&e);
         }
         app.canvas.dragging = false;
         return true;
@@ -604,7 +604,7 @@ pub(super) fn send(app: &mut FigApp, ctx: &egui::Context, kind: PointerKind, pos
     if let Err(e) = app.session.pointer_with_scale_handles(&ev, displayed.as_deref())
         && !matches!(e, figcraft_engine::EngineError::NoGesture)
     {
-        app.toast(e.to_string());
+        app.toast_engine(&e);
     }
     if let Some(rect) = marquee {
         crate::proto_canvas::marquee(app, ctx, rect);

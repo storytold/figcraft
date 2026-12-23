@@ -150,6 +150,52 @@ fn names_match_in_any_case_beyond_english() {
     assert!(s.execute("board.template", &json!({"name": "ΣΧΈΔΙΟ Σ"})).is_ok(), "placed by either spelling");
     s.execute("board.deleteTemplate", &json!({"name": "σχέδιο ς"})).unwrap();
     assert!(s.prefs.board_templates.is_empty());
+    // German's capital sharp s, its small form and `ss` are one name.
+    save_named(&mut s, "Straße", &made).unwrap();
+    assert!(save_named(&mut s, "STRAẞE", &made).is_err(), "the capital sharp s asks for replace");
+    assert!(s.execute("board.template", &json!({"name": "STRAẞE"})).is_ok(), "placed by either spelling");
+    s.execute("board.deleteTemplate", &json!({"name": "STRAẞE"})).unwrap();
+    assert!(s.prefs.board_templates.is_empty());
+}
+
+#[test]
+fn a_template_whose_layers_dont_fit_together_is_listed_with_a_warning_and_not_placed() {
+    let mut s = board();
+    let made = objects(&mut s);
+    save_named(&mut s, "Fine", &made).unwrap();
+    let good = s.prefs.board_templates[0].clone();
+    let broken = |name: &str, f: &dyn Fn(&mut Value)| {
+        let mut t = good.clone();
+        t["name"] = json!(name);
+        f(&mut t);
+        t
+    };
+    let first_layer = |t: &mut Value| t["layers"][0][1][0].clone();
+    s.prefs.board_templates.extend([
+        // A root that isn't among its layers.
+        broken("No root", &|t| t["layers"][0][0] = json!(u64::MAX)),
+        // A layer saved twice.
+        broken("Twice", &|t| {
+            let first = first_layer(t);
+            t["layers"][0][1].as_array_mut().unwrap().push(first);
+        }),
+        // A root that is its own child.
+        broken("Loop", &|t| {
+            let root = t["layers"][0][0].clone();
+            t["layers"][0][1][0]["children"] = json!([root.clone()]);
+            t["layers"][0][1][0]["parent"] = root;
+        }),
+    ]);
+    let list = s.execute("board.templates", &json!({})).unwrap();
+    for name in ["No root", "Twice", "Loop"] {
+        let t = list.as_array().unwrap().iter().find(|t| t["name"] == name).unwrap();
+        assert!(t["warning"].is_string(), "{t}");
+        let before = s.doc().unwrap().nodes().count();
+        assert!(s.execute("board.template", &json!({"name": name})).is_err(), "{name} is refused");
+        assert_eq!(s.doc().unwrap().nodes().count(), before, "{name} leaves the board as it was");
+        s.execute("board.deleteTemplate", &json!({"name": name})).unwrap();
+    }
+    assert_eq!(s.prefs.board_templates, [good], "each deleted, the readable one left");
 }
 
 /// Two app windows' sessions on one kept list: what each saves or deletes is checked against and
