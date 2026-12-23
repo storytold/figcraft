@@ -116,6 +116,8 @@ mod publish_withdraw_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod rename_layers_tests;
 #[cfg(test)]
+mod sandbox_unreadable_tests;
+#[cfg(test)]
 mod scrollbar_tests;
 #[cfg(test)]
 mod stamp_wheel_tests;
@@ -476,6 +478,8 @@ mod shortcuts_tests;
 mod stroke_row_tests;
 #[cfg(test)]
 mod stroke_settings_tests;
+#[cfg(test)]
+mod style_copy_tests;
 #[cfg(test)]
 mod style_folder_rename_tests;
 #[cfg(test)]
@@ -916,6 +920,8 @@ pub struct UiState {
     pub stroke_settings_anchor: Option<f32>,
     /// The style picker shows colour styles as a grid of swatches.
     pub style_grid: bool,
+    /// Pasted style IDs by open document, for placement at the bottom of Local styles.
+    pasted_styles: std::collections::BTreeMap<u64, BTreeSet<String>>,
     /// Style folders closed in the style picker.
     pub style_folds: BTreeSet<String>,
     /// The live text preview the panels show (`text.preview`'s command and params) and the
@@ -1133,6 +1139,7 @@ impl Default for UiState {
             stroke_settings_button: None,
             stroke_settings_anchor: None,
             style_grid: false,
+            pasted_styles: Default::default(),
             style_folds: BTreeSet::new(),
             text_preview: None,
             text_preview_wanted: false,
@@ -1258,6 +1265,10 @@ pub struct FigApp {
     /// Nightly, which never opens the control channel, and in tests.
     #[cfg(not(target_arch = "wasm32"))]
     pub agents: Option<agents::Agents>,
+    /// The agent folders the Agent tab's own agent is confined to when the app has no automation
+    /// roots (#3866).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) in_app_folders: agents::InAppFolders,
     /// The active-document id when synthetic input was queued: a batch is dropped when the file
     /// changed before a UI pass applied it.
     pub(crate) control_input_doc: Option<u64>,

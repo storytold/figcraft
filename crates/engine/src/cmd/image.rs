@@ -310,7 +310,7 @@ impl ReplaceInto {
         if given("style") {
             let key = req_string(cmd, p, "style")?;
             let doc = s.doc()?;
-            let st = doc.styles.iter().find(|x| x.id == key || x.name == key).ok_or_else(|| bad(cmd, "no such style"))?;
+            let st = doc.style(&key).ok_or_else(|| bad(cmd, "no such style"))?;
             if !matches!(st.kind, figcraft_doc::StyleKind::Paint { .. }) {
                 return Err(bad(cmd, "a color style is required"));
             }

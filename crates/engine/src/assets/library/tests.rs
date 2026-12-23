@@ -174,6 +174,19 @@ fn publish_manifest_roundtrip() {
     republish_bumps_touched(&mut s, &k);
 }
 
+/// Renaming only a component's page is a change to publish: readers file it under the new name.
+#[test]
+fn renaming_a_source_folder_republishes() {
+    let mut s = Session::new();
+    let k = kit(&mut s);
+    ex(&mut s, "library.publish", json!({}));
+    ex(&mut s, "page.rename", json!({"name": "Renamed"}));
+    let r = ex(&mut s, "library.publish", json!({}));
+    assert_eq!(r["version"], 2);
+    let snap = s.doc().unwrap().published.clone().unwrap().doc.clone();
+    assert_eq!(asset_folder(&snap, k.button).0.first().map(String::as_str), Some("Renamed"));
+}
+
 /// `add_place_and_update_keep_overrides`: library copies refuse every edit and roll back.
 fn assert_remote_read_only(s: &mut Session, b: NodeId, remote_button: NodeId) {
     let unchanged = s.doc().unwrap().clone();

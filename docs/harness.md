@@ -92,7 +92,12 @@ offers a few example requests, or the connection choices when nothing is connect
   file must have `00 · Design System`. Without it the agent proposes a design system in a few
   lines and waits for the person to confirm or change it, then calls `design_system` with the spec
   and lays out the foundations and base components on that page (*Design system setup* skill).
-  With it, the agent reads it first. (2) Design with the system. (3) Before finishing, the *Design
+  With it, the agent reads it first. A file that needs none (brand explorations, icon drawing,
+  one-off comps): when the person declines the proposal or says not to ask in this file, the agent
+  calls `design_system` with `skip: true`. That choice is kept in the file itself (document data
+  `figcraft.agent` / `designSystem`, saved, synced and undone like any edit), so later
+  conversations skip step 1 there without asking; `skip: false` brings the proposal back, and
+  asking for a design system still makes the page. (2) Design with the system. (3) Before finishing, the *Design
   review* skill: `design.audit`, `design.fix`, `design.audit` again, then a screenshot for what no
   rule measures, with the score before and after. Small edits to existing layers skip step 1. The
   idea of starting from a design library with variables and themes comes from pen.dev's public
@@ -246,8 +251,11 @@ offers a few example requests, or the connection choices when nothing is connect
 
 The agent is **not** a second implementation of the tool set. It implements
 [`figcraft_mcp::Backend`] over a channel to the UI thread, so every tool call becomes the same
-control request `figcraft-cli mcp --attach` sends. Window routing, screenshot admission, automation
-roots and command behaviour are therefore identical for both.
+control request `figcraft-cli mcp --attach` sends. Window routing, screenshot admission and command
+behaviour are therefore identical for both. File access is not: the agent's requests are confined
+to the automation roots the app was started with, or to the agent folders (Preferences › AI agents,
+`Documents/ArtCraft/Agents/FigCraft` by default) when it was started without any, as an outside
+agent's are (#3866). An `--attach` request is confined only by the launch roots.
 
 ```
 chat panel (UI thread)
@@ -408,8 +416,10 @@ Two permission modes, toggled in the composer:
 | **Ask** (default) | run at once | ask: a card names the tool and why |
 | **Auto** | run at once | run at once |
 
-A denial is returned to the model as a tool error, so it can continue with what it may do. Even in
-Auto, a confined app (`--automation-read-root`) confines the agent's writes.
+A denial is returned to the model as a tool error, so it can continue with what it may do. In
+both modes the agent opens and saves files only inside the automation roots the app was started
+with (`--automation-read-root`, `--automation-write-root`), or, without them, inside the agent
+folders; it reaches only the collaboration servers allowed for agents. A path outside is refused.
 
 Every command runs with `agent: "FigCraft Agent"`, so the app shows the agent's avatar and outline
 while it works and signs the comments it makes.

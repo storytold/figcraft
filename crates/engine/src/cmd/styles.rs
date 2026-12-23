@@ -76,7 +76,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "style.renameFolder",
             "Rename style folder",
-            "{folder (\"Brand/Blog\"), name (\"Brand/News\")} (renames the styles in it)",
+            "{folder (\"Brand/Blog\"), name (\"Brand/News\"), type? (paint|text|effect|grid|animation: only styles of that type)} (renames the styles in it)",
             true,
             rename_folder
         ),
@@ -668,7 +668,7 @@ fn bind_style(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
     };
     let doc = s.doc_mut()?;
-    let idx = doc.styles.iter().position(|x| x.id == st || x.name == st).ok_or_else(|| bad(cmd, "no such style"))?;
+    let idx = doc.style_index(&st).ok_or_else(|| bad(cmd, "no such style"))?;
     if doc.styles.get(idx).is_some_and(|x| crate::library::is_remote_style(doc, &x.id)) {
         return Err(EngineError::Disabled(cmd.into(), crate::library::READ_ONLY.into()));
     }
@@ -714,7 +714,7 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "style.update";
     let st = req_string(cmd, p, "style")?;
     let doc = s.doc_mut()?;
-    let idx = doc.styles.iter().position(|x| x.id == st || x.name == st).ok_or_else(|| bad(cmd, "no such style"))?;
+    let idx = doc.style_index(&st).ok_or_else(|| bad(cmd, "no such style"))?;
     if doc.styles.get(idx).is_some_and(|x| crate::library::is_remote_style(doc, &x.id)) {
         return Err(EngineError::Disabled(cmd.into(), crate::library::READ_ONLY.into()));
     }
@@ -784,7 +784,7 @@ fn style_name(cmd: &str, name: &str) -> Result<String> {
 
 /// The index of local style `st` (id or name); library styles are read-only.
 fn local_style_index(doc: &Document, cmd: &str, st: &str) -> Result<usize> {
-    let idx = doc.styles.iter().position(|x| x.id == st || x.name == st).ok_or_else(|| bad(cmd, format!("no style `{st}`")))?;
+    let idx = doc.style_index(st).ok_or_else(|| bad(cmd, format!("no style `{st}`")))?;
     match doc.styles.get(idx) {
         Some(x) if crate::library::is_remote_style(doc, &x.id) => Err(EngineError::Disabled(cmd.into(), crate::library::READ_ONLY.into())),
         _ => Ok(idx),
@@ -855,10 +855,20 @@ fn rename_folder(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "style.renameFolder";
     let from = style_name(cmd, &req_string(cmd, p, "folder")?)?;
     let to = style_name(cmd, &req_string(cmd, p, "name")?)?;
+    let kind = string(p, "type");
+    if let Some(k) = &kind
+        && !["paint", "text", "effect", "grid", "animation"].contains(&k.as_str())
+    {
+        return Err(bad(cmd, format!("unknown style type `{k}`")));
+    }
     let doc = s.doc_mut()?;
     let prefix = format!("{from}/");
     let inside: Vec<usize> = (0..doc.styles.len())
-        .filter(|i| doc.styles.get(*i).is_some_and(|x| x.name.starts_with(&prefix) && !crate::library::is_remote_style(doc, &x.id)))
+        .filter(|i| {
+            doc.styles.get(*i).is_some_and(|x| {
+                x.name.starts_with(&prefix) && kind.as_deref().is_none_or(|k| x.kind.type_name() == k) && !crate::library::is_remote_style(doc, &x.id)
+            })
+        })
         .collect();
     if inside.is_empty() {
         return Err(bad(cmd, format!("no styles in folder `{from}`")));

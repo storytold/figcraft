@@ -120,7 +120,8 @@ impl LiveLink for TeamServer {
 
     fn library(&mut self, link: &str, req: LibraryReq) -> Result<LibraryReply, String> {
         Ok(match req {
-            LibraryReq::Usage => LibraryReply::Usage(vec![]),
+            LibraryReq::Fetch { have: Some(version), .. } => LibraryReply::Unchanged { version },
+            LibraryReq::UsageWithVariants => LibraryReply::UsageWithVariants(vec![]),
             LibraryReq::Detached => LibraryReply::Detached(vec![]),
             LibraryReq::Assets => LibraryReply::Assets(vec![]),
             LibraryReq::AssetActions => LibraryReply::AssetActions(vec![]),
