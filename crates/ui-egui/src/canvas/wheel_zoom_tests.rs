@@ -22,7 +22,11 @@ struct Canvas {
 
 /// A notch of a mouse wheel (lines, as Windows and Linux report one) or a trackpad scroll (points).
 fn wheel(unit: MouseWheelUnit, dy: f32, modifiers: Modifiers) -> Event {
-    Event::MouseWheel { unit, source: MouseWheelSource::Unknown, delta: vec2(0.0, dy), phase: TouchPhase::Move, modifiers }
+    wheel_from(MouseWheelSource::Unknown, unit, dy, modifiers)
+}
+
+fn wheel_from(source: MouseWheelSource, unit: MouseWheelUnit, dy: f32, modifiers: Modifiers) -> Event {
+    Event::MouseWheel { unit, source, delta: vec2(0.0, dy), phase: TouchPhase::Move, modifiers }
 }
 
 impl Canvas {
@@ -47,6 +51,25 @@ impl Canvas {
         if r.is_positive() { r.center() } else { Pos2::new(720.0, 450.0) }
     }
 
+    fn park_outside(&mut self) {
+        let r = self.app.canvas.rect;
+        let panel = [
+            Pos2::new(5.0, 5.0),
+            Pos2::new(1435.0, 895.0),
+            Pos2::new(r.min.x - 5.0, r.center().y),
+            Pos2::new(r.max.x + 5.0, r.center().y),
+            Pos2::new(r.center().x, r.min.y - 5.0),
+            Pos2::new(r.center().x, r.max.y + 5.0),
+        ]
+        .into_iter()
+        .find(|p| !r.contains(*p))
+        .unwrap_or(Pos2::new(5.0, 5.0));
+        self.pointer = Some(panel);
+        for _ in 0..3 {
+            self.frame(vec![], Modifiers::NONE);
+        }
+    }
+
     fn frame(&mut self, mut events: Vec<Event>, modifiers: Modifiers) {
         self.time += 1.0 / 60.0;
         let at = self.pointer.unwrap_or_else(|| self.centre());
@@ -57,6 +80,16 @@ impl Canvas {
         app.before_input(&self.ctx);
         let mut out = self.ctx.run_ui(input, |ui| app.ui(ui));
         out.textures_delta.clear();
+    }
+
+    fn view(&self) -> View {
+        self.app.session.ds().map(|d| (d.view.zoom, d.view.cx, d.view.cy)).unwrap()
+    }
+
+    fn settle(&mut self) {
+        for _ in 0..80 {
+            self.frame(vec![], Modifiers::NONE);
+        }
     }
 
     /// `event` over the middle of the canvas, then frames until egui's smoothing settles; the
@@ -98,47 +131,75 @@ fn linux_touchpad_scroll_is_not_slower_than_a_mouse_wheel_notch() {
     assert!(touchpad_distance > wheel_distance, "touchpad {touchpad_distance} should not be slower than one notch {wheel_distance}");
 }
 
+/// #3218 review: switching devices must not change either device's contribution to the pan.
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_switching_devices_preserves_mouse_and_touchpad_pans() {
+    let line = wheel(MouseWheelUnit::Line, -1.0, Modifiers::NONE);
+    let point = wheel(MouseWheelUnit::Point, -30.0, Modifiers::NONE);
+
+    let mut mouse = Canvas::new(false);
+    let (mouse_before, _, _) = mouse.gesture(line.clone(), Modifiers::NONE);
+    mouse.settle();
+    let mouse_distance = mouse.view().2 - mouse_before.2;
+    let mut touchpad = Canvas::new(false);
+    let (point_before, _, _) = touchpad.gesture(point.clone(), Modifiers::NONE);
+    touchpad.settle();
+    let point_distance = touchpad.view().2 - point_before.2;
+    let expected = mouse_distance + point_distance;
+
+    let mut cases = Vec::new();
+    for (first, second) in [(line.clone(), point.clone()), (point, line)] {
+        for same_frame in [false, true] {
+            let description = format!("{first:?} then {second:?}; same frame: {same_frame}");
+            let mut mixed = Canvas::new(false);
+            let before = mixed.view();
+            if same_frame {
+                mixed.frame(vec![first.clone(), second.clone()], Modifiers::NONE);
+            } else {
+                mixed.frame(vec![first.clone()], Modifiers::NONE);
+                mixed.frame(vec![second.clone()], Modifiers::NONE);
+            }
+            mixed.settle();
+            let actual = mixed.view().2 - before.2;
+            cases.push((description, actual));
+        }
+    }
+    assert!(cases.iter().all(|(_, actual)| (actual - expected).abs() < 0.5), "mixed pans should equal separate pans {expected}: {cases:?}");
+}
+
 /// #3218 review: a touchpad scroll arriving in the same frame as the pointer crosses from a panel
 /// onto the canvas is accelerated from its first event, not only from the next one.
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_touchpad_scroll_to_the_canvas_is_fast_from_the_first_event() {
-    let mut c = Canvas::new(false);
-    // Park the pointer on a surface beside the canvas and let the frames settle there.
-    let r = c.app.canvas.rect;
-    let panel = [
-        Pos2::new(5.0, 5.0),
-        Pos2::new(1435.0, 895.0),
-        Pos2::new(r.min.x - 5.0, r.center().y),
-        Pos2::new(r.max.x + 5.0, r.center().y),
-        Pos2::new(r.center().x, r.min.y - 5.0),
-        Pos2::new(r.center().x, r.max.y + 5.0),
-    ]
-    .into_iter()
-    .find(|p| !r.contains(*p))
-    .unwrap_or(Pos2::new(5.0, 5.0));
-    c.pointer = Some(panel);
-    for _ in 0..3 {
-        c.frame(vec![], Modifiers::NONE);
-    }
-    // One notch of a mouse wheel over the canvas, measured the usual way.
-    let mut mouse = Canvas::new(false);
-    let (wheel_before, wheel_after, _) = mouse.gesture(wheel(MouseWheelUnit::Line, -1.0, Modifiers::NONE), Modifiers::NONE);
-    let wheel_distance = wheel_after.2 - wheel_before.2;
-    // The pointer crosses onto the canvas in the same frame as 30 points of touchpad scroll.
-    let centre = c.centre();
-    c.pointer = Some(centre);
-    let view = |c: &Canvas| c.app.session.ds().map(|d| (d.view.zoom, d.view.cx, d.view.cy)).unwrap();
-    let before = view(&c);
-    c.frame(vec![wheel(MouseWheelUnit::Point, -30.0, Modifiers::NONE)], Modifiers::NONE);
-    for _ in 0..40 {
-        c.frame(vec![], Modifiers::NONE);
-    }
-    let after = view(&c);
-    let distance = after.2 - before.2;
+    let mut touchpad = Canvas::new(false);
+    let mut reference = Canvas::new(false);
+    touchpad.park_outside();
+    reference.park_outside();
+    // The pointer crosses onto both canvases in the same frame as a six-point scroll. At this
+    // size egui smooths both sources identically; a Wheel-sourced point event is the gain-1
+    // reference, while the Unknown-sourced touchpad event receives the canvas gain.
+    touchpad.pointer = Some(touchpad.centre());
+    reference.pointer = Some(reference.centre());
+    let touchpad_before = touchpad.view();
+    let reference_before = reference.view();
+    touchpad.frame(vec![wheel(MouseWheelUnit::Point, -6.0, Modifiers::NONE)], Modifiers::NONE);
+    reference.frame(vec![wheel_from(MouseWheelSource::Wheel, MouseWheelUnit::Point, -6.0, Modifiers::NONE)], Modifiers::NONE);
+    let first_distance = touchpad.view().2 - touchpad_before.2;
+    let reference_first = reference.view().2 - reference_before.2;
+    touchpad.settle();
+    reference.settle();
+    let distance = touchpad.view().2 - touchpad_before.2;
+    let reference_distance = reference.view().2 - reference_before.2;
+    assert!(reference_first > 0.0, "the gain-1 reference must move: {reference_first}");
     assert!(
-        distance > wheel_distance,
-        "the first canvas scroll after crossing onto the canvas should be accelerated: {distance} vs one notch {wheel_distance}"
+        (first_distance - 4.0 * reference_first).abs() < 0.5,
+        "the first canvas frame should have the 4x gain: {first_distance} vs gain-1 reference {reference_first}"
+    );
+    assert!(
+        (distance - 4.0 * reference_distance).abs() < 0.5,
+        "the settled canvas scroll should have the 4x gain: {distance} vs gain-1 reference {reference_distance}"
     );
 }
 

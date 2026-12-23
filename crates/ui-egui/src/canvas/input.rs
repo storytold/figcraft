@@ -69,7 +69,57 @@ fn zoom_tool(app: &mut FigApp, ui: &Ui, resp: &egui::Response, pos: Pos2, mods: 
 /// What touchpad motion reported in points is multiplied by on Linux (#3218): winit passes the
 /// raw finger distance through 1:1, where a mouse wheel's lines already scroll about a notch.
 /// The canvas alone scales it, so panels and number fields keep the device's own deltas.
+#[cfg(target_os = "linux")]
 const LINUX_TOUCHPAD_GAIN: f32 = 4.0;
+
+/// egui's own wheel smoothing, kept separate for the two device classes on Linux. The aggregate
+/// `smooth_scroll_delta` cannot be split after egui has combined their residual motion.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+pub(crate) struct WheelInput {
+    mouse: egui::InputState,
+    touchpad: egui::InputState,
+    updated_pass: Option<u64>,
+}
+
+#[cfg(target_os = "linux")]
+impl WheelInput {
+    fn update(&mut self, ctx: &egui::Context) -> (egui::Vec2, egui::Vec2) {
+        let pass = ctx.cumulative_pass_nr();
+        // Later passes have their events already taken, and a first pass can be laid out more than
+        // once. Advance the two states once, from the batch that still has its events.
+        if ctx.current_pass_index() == 0 && self.updated_pass != Some(pass) {
+            let (raw, pixels_per_point) = ctx.input(|i| (i.raw.clone(), i.pixels_per_point));
+            let options = ctx.options(|o| o.input_options);
+            let immediate = ctx.requested_repaint_last_pass();
+            let mut mouse_events = Vec::new();
+            let mut touchpad_events = Vec::new();
+            for event in &raw.events {
+                if let egui::Event::MouseWheel { source, unit, .. } = event {
+                    if is_mouse_wheel(*source, *unit) {
+                        mouse_events.push(event.clone());
+                    } else {
+                        touchpad_events.push(event.clone());
+                    }
+                }
+            }
+            self.mouse = std::mem::take(&mut self.mouse).begin_pass(
+                egui::RawInput { events: mouse_events, ..raw.clone() },
+                immediate,
+                pixels_per_point,
+                options,
+            );
+            self.touchpad = std::mem::take(&mut self.touchpad).begin_pass(
+                egui::RawInput { events: touchpad_events, ..raw },
+                immediate,
+                pixels_per_point,
+                options,
+            );
+            self.updated_pass = Some(pass);
+        }
+        (self.mouse.smooth_scroll_delta, self.touchpad.smooth_scroll_delta)
+    }
+}
 
 /// The wheel's scroll and the zoom for this frame. With Preferences ▸ Scroll wheel zoom on, a
 /// mouse wheel zooms and Cmd/Ctrl+wheel scrolls ([`swap_wheel`]); Shift+wheel still scrolls
@@ -90,7 +140,18 @@ fn wheel_zoom(app: &mut FigApp, ctx: &egui::Context, zoom: f32, shift: bool) -> 
     }
     // Only the canvas scales point deltas, and only where it consumes them: a pointer crossing
     // onto or off the canvas within a frame cannot accelerate a panel's or a field's scroll.
-    let wheel = if cfg!(target_os = "linux") && !app.canvas.wheel_is_mouse { wheel * LINUX_TOUCHPAD_GAIN } else { wheel };
+    #[cfg(target_os = "linux")]
+    let wheel = {
+        let (mouse, touchpad) = app.canvas.wheel_input.update(ctx);
+        let plain_pan = !pinch && (zoom - 1.0).abs() <= 1e-6 && (!app.session.prefs.scroll_wheel_zoom || !app.canvas.wheel_is_mouse);
+        if plain_pan {
+            mouse + touchpad * LINUX_TOUCHPAD_GAIN
+        } else {
+            // Keep egui's aggregate for zoom, pinch and mouse-wheel zoom. In particular, a
+            // touchpad residual must not change the zoom or the mouse wheel's swapped rate.
+            wheel
+        }
+    };
     let invert = app.session.prefs.invert_zoom && !pinch;
     if !app.session.prefs.scroll_wheel_zoom || !app.canvas.wheel_is_mouse || pinch {
         return (wheel, if invert { invert_zoom_factor(zoom) } else { zoom });
