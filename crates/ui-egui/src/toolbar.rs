@@ -1187,6 +1187,19 @@ mod tests {
                 Shape::LineSegment { stroke, .. } => Some(stroke.width),
                 Shape::Path(p) => Some(p.stroke.width),
                 Shape::Rect(r) => Some(r.stroke.width),
+                Shape::Mesh(mesh) => {
+                    // Rounded strokes have four vertices across the strip. At the first
+                    // full section the two antialias fringes span one pixel each.
+                    let (inner, outer) = mesh
+                        .vertices
+                        .chunks_exact(4)
+                        .map(|v| (v[1].pos.distance(v[2].pos), v[0].pos.distance(v[3].pos)))
+                        .find(|(inner, outer)| (outer - inner - 2.0 / ppp).abs() < 0.0001)
+                        .expect("full stroke cross section");
+                    // Discard floating-point noise from measuring the painted vertices.
+                    let width = (inner + outer) * 0.5;
+                    Some((width * 10_000.0).round() / 10_000.0)
+                }
                 _ => None,
             })
             .filter(|w| *w > 0.0)

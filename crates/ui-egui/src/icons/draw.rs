@@ -136,34 +136,22 @@ impl P<'_> {
 
     fn stroke_pts(&self, mut v: Vec<Pos2>, closed: bool) {
         self.clean(&mut v, closed);
-        let n = v.len();
-        if n < 2 {
+        if v.len() < 2 {
             return;
         }
         if closed {
             self.painter.add(Shape::closed_line(v, self.stroke));
-            return;
+        } else if self.stroke.width <= 1.5 * self.px {
+            // At small sizes epaint's one-pixel feather already covers the cap.
+            self.painter.add(Shape::line(v, self.stroke));
+        } else {
+            self.rounded_stroke(&v);
         }
-        // epaint feathers an open end by one pixel. At small sizes that already
-        // covers the cap. As the stroke grows, make room for a fully round end.
-        let amount = (self.stroke.width / self.px - 1.5).clamp(0.0, 1.0);
-        if amount > 0.0 {
-            if self.color.a() < 255 || self.painter.opacity() < 1.0 {
-                self.translucent_stroke(&v);
-                return;
-            }
-            for (end, next) in [(0, 1), (n - 1, n - 2)] {
-                let inward = v[next] - v[end];
-                self.painter.circle_filled(v[end], self.stroke.width * 0.5, self.color.gamma_multiply(amount));
-                v[end] += inward.normalized() * (0.5 * self.px * amount).min(0.4 * inward.length());
-            }
-        }
-        self.painter.add(Shape::line(v, self.stroke));
     }
 
-    /// During a fade, overpainting the ends with discs would apply the tint twice.
-    /// Sweep one strip from cap to cap, with a one-pixel fringe on either side.
-    fn translucent_stroke(&self, points: &[Pos2]) {
+    /// Sweep one strip from cap to cap so the ends keep the same coverage
+    /// throughout a fade, including at full opacity.
+    fn rounded_stroke(&self, points: &[Pos2]) {
         let inner = (self.stroke.width - self.px) * 0.5;
         let outer = inner + self.px;
         let mut mesh = Mesh::default();
@@ -1762,33 +1750,45 @@ impl P<'_> {
     }
 }
 
-// Sample just inside both ends of a fading arc, away from triangle edges.
-// A separate disc over the stroke would put two layers of ink here.
+// Sample the body and fringe at both ends, away from triangle edges.
+// The last step of a fade should change only the tint.
 #[test]
 fn fading_arc_ends_receive_one_layer_of_ink() {
     let ctx = egui::Context::default();
     ctx.tessellation_options_mut(|opts| opts.prerasterized_discs = false);
-    ctx.set_pixels_per_point(2.0);
-    let color = Color32::from_white_alpha(128);
-    let mut out = ctx.run_ui(Default::default(), |ui| {
-        let p = P { painter: ui.painter(), o: Pos2::ZERO, s: 1.0, px: 0.5, stroke: Stroke::new(ICON_STROKE, color), color };
-        p.arc(8.0, 8.0, 5.0, 0.0, FRAC_PI_2);
-    });
-    out.textures_delta.clear();
-    let primitives = ctx.tessellate(out.shapes, 2.0);
-    for sample in [pos2(12.97, 8.3), pos2(8.3, 12.97)] {
-        let mut layers = 0;
-        for primitive in &primitives {
-            let egui::epaint::Primitive::Mesh(mesh) = &primitive.primitive else { continue };
-            for triangle in mesh.triangles() {
-                let [a, b, c] = triangle.map(|i| mesh.vertices[i as usize].pos);
-                let side = |u: Pos2, v: Pos2| (v - u).rot90().dot(sample - u);
-                let d = side(a, b);
-                if d * side(b, c) > 0.0 && d * side(c, a) > 0.0 {
-                    layers += 1;
+    for scale in [1.5, 2.0] {
+        ctx.set_pixels_per_point(scale);
+        let coverage = |alpha| {
+            let color = Color32::from_white_alpha(alpha);
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let p = P { painter: ui.painter(), o: Pos2::ZERO, s: 1.0, px: 1.0 / scale, stroke: Stroke::new(ICON_STROKE, color), color };
+                p.arc(8.0, 8.0, 5.0, 0.0, FRAC_PI_2);
+            });
+            out.textures_delta.clear();
+            let primitives = ctx.tessellate(out.shapes, scale);
+            [pos2(12.97, 8.3), pos2(8.3, 12.97), pos2(13.03, 7.4), pos2(7.4, 13.03)].map(|sample| {
+                let mut ink = None;
+                for primitive in &primitives {
+                    let egui::epaint::Primitive::Mesh(mesh) = &primitive.primitive else { continue };
+                    for triangle in mesh.triangles() {
+                        let [a, b, c] = triangle.map(|i| mesh.vertices[i as usize]);
+                        let side = |u: Pos2, v: Pos2| (v - u).rot90().dot(sample - u);
+                        let (x, y, z) = (side(b.pos, c.pos), side(c.pos, a.pos), side(a.pos, b.pos));
+                        if x * y > 0.0 && x * z > 0.0 {
+                            assert!(ink.is_none(), "overlapping layers at {sample:?}, alpha {alpha}");
+                            let sum = x * a.color.a() as f32 + y * b.color.a() as f32 + z * c.color.a() as f32;
+                            ink = Some(sum / (x + y + z) / alpha as f32);
+                        }
+                    }
                 }
+                ink.expect("arc should cover the sample")
+            })
+        };
+        let opaque = coverage(255);
+        for alpha in [128, 254] {
+            for (faded, full) in coverage(alpha).into_iter().zip(opaque) {
+                assert!((faded - full).abs() < 0.001, "cap coverage changed at {scale}×, alpha {alpha}");
             }
         }
-        assert_eq!(layers, 1, "ink layers at {sample:?}");
     }
 }
