@@ -414,13 +414,33 @@ fn different_settings_of_the_same_paragraph_merge() {
 fn a_start_lost_to_the_other_sides_list_change_conflicts() {
     // A numbered paragraph: one side bullets it, the other starts it at 5. Either way round it
     // conflicts, and resolving it for the numbered side keeps the start.
-    for bullet_on_branch in [true, false] {
-        let mut numbered = TextData::new("one");
-        numbered.set_para_lists(0, 3, |p| p.list = ListStyle::Numbered);
-        let (base, mut branch, mut main, t) = files(numbered);
-        let (bullets, starts) = if bullet_on_branch { (&mut branch, &mut main) } else { (&mut main, &mut branch) };
-        edit(bullets, t, |d| d.set_para_lists(0, 3, |p| p.list = ListStyle::Bulleted));
-        edit(starts, t, |d| d.set_para_lists(0, 3, |p| p.start_offset = 4));
+    // So does setting a start back to 1.
+    for (from, to) in [(0, 4), (4, 0)] {
+        for bullet_on_branch in [true, false] {
+            let mut numbered = TextData::new("one");
+            numbered.set_para_lists(0, 3, |p| {
+                p.list = ListStyle::Numbered;
+                p.start_offset = from;
+            });
+            let (base, mut branch, mut main, t) = files(numbered);
+            let (bullets, starts) = if bullet_on_branch { (&mut branch, &mut main) } else { (&mut main, &mut branch) };
+            edit(bullets, t, |d| d.set_para_lists(0, 3, |p| p.list = ListStyle::Bulleted));
+            edit(starts, t, |d| d.set_para_lists(0, 3, |p| p.start_offset = to));
+            kind_conflict(&base, &branch, &main, t);
+        }
+    }
+}
+
+#[test]
+fn a_level_lost_to_the_other_side_removing_the_list_conflicts() {
+    // A bullet: one side removes the bullet, the other indents it a level. Either way round.
+    for plain_on_branch in [true, false] {
+        let mut bulleted = TextData::new("one");
+        bulleted.set_para_lists(0, 3, |p| p.list = ListStyle::Bulleted);
+        let (base, mut branch, mut main, t) = files(bulleted);
+        let (plains, indents) = if plain_on_branch { (&mut branch, &mut main) } else { (&mut main, &mut branch) };
+        edit(plains, t, |d| d.set_para_lists(0, 3, |p| p.list = ListStyle::None));
+        edit(indents, t, |d| d.set_para_lists(0, 3, |p| p.indent = 1));
         kind_conflict(&base, &branch, &main, t);
     }
 }
@@ -435,11 +455,36 @@ fn a_shared_change_next_to_one_sides_change_merges() {
         replace(one, t, "b", "B");
         assert_eq!(merged(&base, &branch, &main, t).characters, "aBC");
     }
+    // Both delete "b", one also deletes "c".
+    for both_on_branch in [true, false] {
+        let (base, mut branch, mut main, t) = files(TextData::new("abc"));
+        let (both, one) = if both_on_branch { (&mut branch, &mut main) } else { (&mut main, &mut branch) };
+        replace(both, t, "bc", "");
+        replace(one, t, "b", "");
+        assert_eq!(merged(&base, &branch, &main, t).characters, "a");
+    }
     // Different changes of "b" still conflict.
     let (base, mut branch, mut main, t) = files(TextData::new("abc"));
     replace(&mut branch, t, "bc", "BC");
     replace(&mut main, t, "b", "X");
     kind_conflict(&base, &branch, &main, t);
+}
+
+#[test]
+fn a_change_past_the_budget_is_not_matched_char_by_char() {
+    // One side changes so much of "head a…z" that its change is one edit: the other's change of an
+    // "m" both kept in the middle conflicts, and its change outside the edit merges.
+    let base_text = format!("head a{}z", "m".repeat(2000));
+    let big = format!("head A{}{}{}Z", "x".repeat(700), "m".repeat(600), "x".repeat(700));
+    let middle = "head a".len() + 1000;
+    let (base, mut branch, mut main, t) = files(TextData::new(&base_text));
+    edit(&mut branch, t, |d| d.replace_range(0, d.char_count(), &big));
+    edit(&mut main, t, |d| d.replace_range(middle, middle + 1, "q"));
+    kind_conflict(&base, &branch, &main, t);
+    let (base, mut branch, mut main, t) = files(TextData::new(&base_text));
+    edit(&mut branch, t, |d| d.replace_range(0, d.char_count(), &big));
+    replace(&mut main, t, "head", "HEAD");
+    assert_eq!(merged(&base, &branch, &main, t).characters, big.replace("head", "HEAD"));
 }
 
 #[test]

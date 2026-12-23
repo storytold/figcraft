@@ -36,13 +36,15 @@ const SAVED: &[&str] = &["saved_breaks", "saved_size"];
 const BY_CHAR: &[&str] = &["characters", "style", "runs", "paragraphs", "list"];
 
 /// One side's edit of the base: base chars `start..end` replaced by the side's chars
-/// `at..at + len`.
+/// `at..at + len`; `whole` when it is the changed middle taken past the edit-script budget, whose
+/// chars don't line up with the base.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Hunk {
     start: usize,
     end: usize,
     at: usize,
     len: usize,
+    whole: bool,
 }
 
 /// Where a merged character comes from: a base char both sides kept (its index in the base, the
@@ -155,33 +157,36 @@ fn hunks<T: PartialEq>(o: &[T], x: &[T]) -> Vec<Hunk> {
     if a.is_empty() && b.is_empty() {
         return Vec::new();
     }
-    let whole = || vec![Hunk { start: pre, end: pre + a.len(), at: pre, len: b.len() }];
+    let whole = || vec![Hunk { start: pre, end: pre + a.len(), at: pre, len: b.len(), whole: true }];
     let Some(pairs) = kept_pairs(a, b) else { return whole() };
     let mut out = Vec::new();
     let (mut i0, mut j0) = (0, 0);
     for (i, j) in pairs.into_iter().chain([(a.len(), b.len())]) {
         if i > i0 || j > j0 {
-            out.push(Hunk { start: pre + i0, end: pre + i, at: pre + j0, len: j - j0 });
+            out.push(Hunk { start: pre + i0, end: pre + i, at: pre + j0, len: j - j0, whole: false });
         }
         (i0, j0) = (i + 1, j + 1);
     }
     out
 }
 
-/// Edit `h` of base `oc` into `c` as one edit per char it changed, when it replaces as many chars
-/// as it types; `None` for any other edit.
+/// Edit `h` of base `oc` into `c` as one edit per char: per char it changed when it replaces as
+/// many chars as it types, per char it deleted when it types none; `None` for any other edit and
+/// for one taken past the budget.
 fn per_char(oc: &[char], c: &[char], h: Hunk) -> Option<Vec<Hunk>> {
-    (h.end - h.start == h.len).then(|| {
-        (0..h.len)
-            .filter(|i| oc.get(h.start + i) != c.get(h.at + i))
-            .map(|i| Hunk { start: h.start + i, end: h.start + i + 1, at: h.at + i, len: 1 })
-            .collect()
-    })
+    let one = |i: usize, len: usize| Hunk { start: h.start + i, end: h.start + i + 1, at: h.at + i * len, len, whole: false };
+    match h {
+        Hunk { whole: true, .. } => None,
+        Hunk { len: 0, .. } => Some((0..h.end - h.start).map(|i| one(i, 0)).collect()),
+        _ if h.end - h.start == h.len => Some((0..h.len).filter(|i| oc.get(h.start + i) != c.get(h.at + i)).map(|i| one(i, 1)).collect()),
+        _ => None,
+    }
 }
 
 /// Both sides' edits of base `oc` merged, or `None` when edits overlap or insert at the same place
-/// (and aren't the same edit). Overlapping edits that each replace as many chars as they type are
-/// compared char by char, so a char both changed the same way is one edit.
+/// (and aren't the same edit). Overlapping edits that each replace as many chars as they type, or
+/// only delete, are compared char by char, so a char both changed or deleted the same way is one
+/// edit.
 fn merge_edits(oc: &[char], (bc, mut hb): (&[char], Vec<Hunk>), (mc, mut hm): (&[char], Vec<Hunk>)) -> Option<Edits> {
     let n = oc.len();
     let typed = |c: &[char], h: &Hunk| c.get(h.at..h.at + h.len).map(<[char]>::to_vec);
@@ -366,8 +371,8 @@ fn paragraph_of(t: &[char]) -> Vec<usize> {
 }
 
 /// Paragraph settings `o` changed to `b` on the branch and `m` on main, merged field by field;
-/// `None` when a field changed both ways, unless the side `wins` changed it, or when a start a side
-/// set would be dropped because the other side's list isn't numbered. The result keeps
+/// `None` when a field changed both ways, unless the side `wins` changed it, or when a start or level
+/// a side changed on its list would be dropped by the other side's list change. The result keeps
 /// editing's rules: only a numbered paragraph keeps a start, and a plain one keeps a level only
 /// where a side left it plain at that level.
 fn merge_para(o: ParaList, b: ParaList, m: ParaList, wins: Option<Side>) -> Option<ParaList> {
@@ -387,16 +392,19 @@ fn merge_para(o: ParaList, b: ParaList, m: ParaList, wins: Option<Side>) -> Opti
         direction: field(o.direction, b.direction, m.direction, wins)?,
         wrap: field(o.wrap, b.wrap, m.wrap, wins)?,
     };
+    // A setting a side changed on the list it kept, dropped by the other side's list change,
+    // conflicts (unless the other side wins).
+    let sides = [(b, Side::Main), (m, Side::Branch)];
     if p.list != ListStyle::Numbered {
-        // A start a side set, lost to the other side's list change, conflicts (unless the other
-        // side wins).
-        let lost = |x: ParaList, other: Side| x.start_offset != o.start_offset && x.start_offset != 0 && wins != Some(other);
-        if lost(b, Side::Main) || lost(m, Side::Branch) {
+        if sides.iter().any(|&(x, other)| x.list == ListStyle::Numbered && x.start_offset != o.start_offset && wins != Some(other)) {
             return None;
         }
         p.start_offset = 0;
     }
     if p.list == ListStyle::None && ![o, b, m].iter().any(|x| x.list == ListStyle::None && x.indent == p.indent) {
+        if p.indent != 0 && sides.iter().any(|&(x, other)| x.list != ListStyle::None && x.indent != o.indent && wins != Some(other)) {
+            return None;
+        }
         p.indent = 0;
     }
     Some(p)
