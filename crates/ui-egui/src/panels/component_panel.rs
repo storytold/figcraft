@@ -531,16 +531,26 @@ fn properties_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId) {
     {
         app.run("component.editProperty", json!({"id": owner, "name": k, "index": to}));
     }
-    // Shared properties, dragged by their left margin as the variant ones are, among themselves.
+    // Shared properties, dragged by their left margin as the variant ones are, among themselves;
+    // Alt+Up / Alt+Down on a focused name move it one place. `shared` keeps a variant property of
+    // the same name from moving instead.
     let shared: Vec<&(String, PropDef)> = defs.iter().filter(|(_, d)| !matches!(d, PropDef::Variant { .. })).collect();
     let mut drag = ListDrag::in_order(ui, ("shared_props", owner));
+    let mut moved = None;
     for (i, (k, d)) in shared.iter().copied().enumerate() {
         let header = row_rect(ui, 32.0, |ui| {
             let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
             icons::paint(ui.painter(), ir, type_icon(d), COMPONENT);
             let name_w = name_width(ui, SHARED_W + BUTTON + widgets::GUTTER, 96.0);
-            if let Some(nn) = widgets::text_field(ui, Id::unique(("prop_name", owner, k.as_str())), k, name_w, tr("Name")) {
+            let name_id = Id::unique(("prop_name", owner, k.as_str()));
+            if let Some(nn) = widgets::text_field(ui, name_id, k, name_w, tr("Name")) {
                 rename_property(app, owner, k, &nn);
+            }
+            if ui.memory(|m| m.has_focus(name_id.with("click")))
+                && let Some(down) = crate::variables_panel::take_step(ui)
+                && let Some(to) = if down { Some(i + 1).filter(|t| *t < shared.len()) } else { i.checked_sub(1) }
+            {
+                moved = Some((i, to));
             }
             match d {
                 PropDef::Boolean { default } => {
@@ -576,10 +586,10 @@ fn properties_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId) {
         });
         drag.row(ui, i, header, header, || k.clone());
     }
-    if let Some((from, to)) = drag.finish(ui)
+    if let Some((from, to)) = drag.finish(ui).or(moved)
         && let Some((k, _)) = shared.get(from)
     {
-        app.run("component.editProperty", json!({"id": owner, "name": k, "index": to}));
+        app.run("component.editProperty", json!({"id": owner, "name": k, "index": to, "shared": true}));
     }
     // A lone main component too: Add variant makes it a set of itself and the new variant.
     if can_add_variant(doc, owner) {

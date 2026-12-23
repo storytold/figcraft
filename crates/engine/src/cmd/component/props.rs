@@ -488,8 +488,9 @@ pub(super) fn edit_prop(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("a property named `{nn}` already exists")));
         }
     }
-    // Variant property of a set.
+    // Variant property of a set (unless `shared` names the other property a variant one shares its name with).
     if let Owner::Set(set) = owner
+        && !get(p, "shared").and_then(Value::as_bool).unwrap_or(false)
         && let Some((_, values)) = variant_options(doc, set).into_iter().find(|(k, _)| *k == name)
     {
         let order: Vec<String> = variant_options(doc, set).into_iter().map(|(k, _)| k).collect();

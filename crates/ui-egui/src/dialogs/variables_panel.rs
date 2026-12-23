@@ -789,7 +789,7 @@ fn scroll_to_row(ui: &Ui, r: Rect) {
 }
 
 /// Alt+Down (`Some(true)`) or Alt+Up (`Some(false)`) pressed this frame, taken from the input.
-fn take_step(ui: &Ui) -> Option<bool> {
+pub(crate) fn take_step(ui: &Ui) -> Option<bool> {
     let pressed = |key| ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT, key));
     if pressed(egui::Key::ArrowDown) { Some(true) } else { pressed(egui::Key::ArrowUp).then_some(false) }
 }

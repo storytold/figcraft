@@ -248,3 +248,24 @@ fn moving_a_property_in_a_set_of_differing_variants_only_reorders() {
         assert_eq!(listed, order.iter().filter(|n| listed.contains(n)).cloned().collect::<Vec<_>>());
     }
 }
+
+/// Combined variants can keep a shared property named as a variant one: `shared: true` moves the
+/// shared one, while without it the name means the variant property, as before.
+#[test]
+fn shared_moves_the_property_a_variant_one_shares_its_name_with() {
+    let mut s = Session::new();
+    let mut variants = Vec::new();
+    for (k, name) in ["Size=Small, State=Off", "Size=Large, State=On"].into_iter().enumerate() {
+        let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": k * 100, "width": 80, "height": 40, "name": name})));
+        let c = idv(&ex(&mut s, "component.create", json!({"ids": [f]})));
+        ex(&mut s, "component.addProperty", json!({"id": c, "name": "Label", "type": "text", "default": "Go"}));
+        ex(&mut s, "component.addProperty", json!({"id": c, "name": "State", "type": "boolean", "default": true}));
+        variants.push(c);
+    }
+    let set = idv(&ex(&mut s, "component.combineVariants", json!({"ids": variants})));
+    assert_eq!(names(&mut s, set), ["Size", "State", "Label", "State"]);
+    ex(&mut s, "component.editProperty", json!({"id": set, "name": "State", "index": 0, "shared": true}));
+    assert_eq!(names(&mut s, set), ["Size", "State", "State", "Label"], "only the shared State moves");
+    ex(&mut s, "component.editProperty", json!({"id": set, "name": "State", "index": 0}));
+    assert_eq!(names(&mut s, set), ["State", "Size", "State", "Label"], "without it, the variant State moves");
+}

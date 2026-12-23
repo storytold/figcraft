@@ -160,6 +160,57 @@ fn dragging_a_shared_property_reorders_it_in_one_step() {
     assert_eq!(names(&mut u, c), ["Show icon", "Label"]);
 }
 
+/// A set whose variants are named Size and State and share the properties Label then State (a
+/// boolean named as the variant property). Returns (ui, set).
+fn same_named_set() -> (Ui, NodeId) {
+    let mut s = Session::new();
+    let mut variants = Vec::new();
+    for (k, name) in ["Size=Small, State=Off", "Size=Large, State=On"].into_iter().enumerate() {
+        let f = id(s.execute("frame.create", &json!({"x": 0, "y": k * 100, "width": 80, "height": 40, "name": name})).unwrap());
+        let c = id(s.execute("component.create", &json!({"ids": [f]})).unwrap());
+        s.execute("component.addProperty", &json!({"id": c, "name": "Label", "type": "text", "default": "Go"})).unwrap();
+        s.execute("component.addProperty", &json!({"id": c, "name": "State", "type": "boolean", "default": true})).unwrap();
+        variants.push(c);
+    }
+    let set = id(s.execute("component.combineVariants", &json!({"ids": variants})).unwrap());
+    s.execute("select.set", &json!({"ids": [set]})).unwrap();
+    (Ui::new(s), set)
+}
+
+/// The shared row moves, not the variant property it shares its name with.
+#[test]
+fn dragging_a_shared_property_named_as_a_variant_one_moves_the_shared_one() {
+    let (mut u, set) = same_named_set();
+    assert_eq!(names(&mut u, set), ["Size", "State", "Label", "State"]);
+    let shared = |u: &Ui, i: usize| u.ctx.read_response(grip_id(("shared_props", set), i)).map(|r| r.rect.center());
+    let (label, state) = (shared(&u, 0).unwrap(), shared(&u, 1).unwrap());
+    let to = label - vec2(0.0, 12.0);
+    drag(&mut u, state, to);
+    u.button(to, false);
+    assert_eq!(names(&mut u, set), ["Size", "State", "State", "Label"]);
+}
+
+/// Alt+Up and Alt+Down on a shared property's focused name move it one place, in one undo step,
+/// and it keeps the focus.
+#[test]
+fn alt_arrows_move_a_focused_shared_property() {
+    let (mut u, set) = same_named_set();
+    let alt = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::ALT };
+    let field = |k: &str| egui::Id::unique(("prop_name", set, k)).with("click");
+    u.ctx.memory_mut(|m| m.request_focus(field("Label")));
+    u.frame(vec![]);
+    let undo = undo_len(&u);
+    u.frame(vec![alt(egui::Key::ArrowDown)]);
+    assert_eq!(names(&mut u, set), ["Size", "State", "State", "Label"]);
+    assert_eq!(undo_len(&u), undo + 1);
+    u.frame(vec![]);
+    assert!(u.ctx.memory(|m| m.has_focus(field("Label"))), "the moved property keeps the focus");
+    u.frame(vec![alt(egui::Key::ArrowDown)]);
+    assert_eq!(names(&mut u, set), ["Size", "State", "State", "Label"], "the last one goes no further");
+    u.frame(vec![alt(egui::Key::ArrowUp)]);
+    assert_eq!(names(&mut u, set), ["Size", "State", "Label", "State"]);
+}
+
 /// A long property name is cut to one line inside its label box instead of wrapping over the rows
 /// above and below (#2022); the name itself stays whole.
 #[test]
