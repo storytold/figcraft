@@ -305,10 +305,18 @@ impl<'a> Cx<'a> {
             self.warn("the file has more layers than the import handles; the rest were skipped");
             return None;
         }
-        self.nodes += 1;
+        // Copies of one large definition could outgrow memory long before the layer budget runs
+        // out: each copied layer is charged before it is mapped, and copying stops at the budget.
         if self.copying {
-            self.copied = self.copied.saturating_add(components::copy_cost(j));
+            let cost = if self.copied < self.max_copied { self.copy_cost(j) } else { usize::MAX };
+            if self.copied.saturating_add(cost) > self.max_copied {
+                self.copied = self.max_copied;
+                self.warn("layers copied for component uses and states past the most the import copies were left out");
+                return None;
+            }
+            self.copied += cost;
         }
+        self.nodes += 1;
         let m = parent * transform(j.get("transform"));
         let mut out = match str_of(j, "type")? {
             _ if components::use_of(j).is_some() => self.component_use(j, components::use_of(j)?, m)?,
@@ -398,7 +406,11 @@ impl<'a> Cx<'a> {
     }
 
     fn group(&mut self, j: &Value, m: Affine) -> Option<Map<String, Value>> {
-        let kids = j.get("group").map_or(&[][..], |g| list(g, "children"));
+        self.group_of(j, j.get("group").map_or(&[][..], |g| list(g, "children")), m)
+    }
+
+    /// A group of `kids`, clipped by `j`'s clip path.
+    fn group_of(&mut self, j: &Value, kids: &[Value], m: Affine) -> Option<Map<String, Value>> {
         let mut children = self.clip_masks(j, m);
         children.extend(kids.iter().filter_map(|c| self.node(c, m)));
         if children.is_empty() {
@@ -429,7 +441,8 @@ impl<'a> Cx<'a> {
                 s
             })
             .collect();
-        if masks.is_empty() {
+        // (A copy past the budget leaves out its clip shapes with the rest of it.)
+        if masks.is_empty() && !(self.copying && self.copied >= self.max_copied) {
             self.warn("clipped groups whose clip shape is missing show unclipped");
         }
         masks

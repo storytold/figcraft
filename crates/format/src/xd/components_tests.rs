@@ -390,4 +390,93 @@ fn variant_names_stay_unique() {
     let set = doc.nodes().find(|n| matches!(n.kind, NodeKind::ComponentSet { .. })).expect("a component set");
     let names: std::collections::BTreeSet<&str> = set.children.iter().filter_map(|c| doc.node(*c)).map(|c| c.name.as_str()).collect();
     assert_eq!(names.len(), 3, "{names:?}");
+    // Names that differ only past what a layer name keeps.
+    let long = |end: &str| format!("{}{end}", "a".repeat(300));
+    let states = json!([{"id": "a", "name": long("1")}, {"id": "b", "name": long("2")}, {"id": "c", "name": format!("{}b", "a".repeat(193))}]);
+    let (doc, _) = import(&file(json!([]), json!([button(states)])), "Kit").unwrap();
+    let set = doc.nodes().find(|n| matches!(n.kind, NodeKind::ComponentSet { .. })).expect("a component set");
+    let names: std::collections::BTreeSet<&str> = set.children.iter().filter_map(|c| doc.node(*c)).map(|c| c.name.as_str()).collect();
+    assert_eq!(names.len(), 3, "{names:?}");
+}
+
+#[test]
+fn layers_of_another_kind_than_the_mains_keep_a_use_a_group() {
+    // The main's "Label" is a rectangle; the use's is a text the editor couldn't carry onto it.
+    let layers = json!([
+        use_of(
+            "Button",
+            "B1",
+            0.0,
+            0.0,
+            None,
+            true,
+            json!([rect("Bg", 0.0, 0.0, 80.0, 40.0, (0, 0, 255)), rect("Label", 10.0, 10.0, 60.0, 20.0, (1, 1, 1))])
+        ),
+        use_of("Texted", "B1", 200.0, 0.0, None, false, button_layers("Buy now", (0, 0, 255))),
+    ]);
+    let (doc, warnings) = import(&file(layers, json!([])), "Kit").unwrap();
+    let texted = all(&doc, "Texted")[0];
+    assert!(matches!(texted.kind, NodeKind::Group), "{:?}", texted.kind);
+    assert_eq!(chars(inside(&doc, texted, "Label")), "Buy now");
+    assert!(warnings.iter().any(|w| w.contains("don't match")), "{warnings:?}");
+}
+
+#[test]
+fn a_use_without_layers_keeps_its_own_clip_path() {
+    let square = || json!([rect("Square", 0.0, 0.0, 100.0, 100.0, (9, 9, 9))]);
+    let clipped = |name: &str, sid: &str, x: f64, master: bool, clip: Option<&str>, layers: Value| {
+        let mut u = use_of(name, sid, x, 0.0, None, master, layers);
+        if let Some(c) = clip {
+            u["style"] = json!({"clipPath": {"ref": c}});
+        }
+        u
+    };
+    let mask = |w: f64| json!({"children": [{"type": "shape", "shape": {"type": "rect", "x": 0, "y": 0, "width": w, "height": w}}]});
+    let layers = json!([
+        clipped("Main", "M1", 0.0, true, Some("big"), square()),
+        clipped("Use", "M1", 200.0, false, Some("small"), json!([])),
+        // Its main has no clip path the use's mask could link to.
+        clipped("Plain", "P1", 0.0, true, None, square()),
+        clipped("Loose", "P1", 200.0, false, Some("small"), json!([])),
+    ]);
+    let (doc, warnings) = import(&file_with(layers, json!({"clipPaths": {"big": mask(80.0), "small": mask(50.0)}})), "Kit").unwrap();
+    let (inst, main) = instance(&doc, "Use");
+    let (mi, mm) = (doc.node(inst.children[0]).unwrap(), doc.node(main.children[0]).unwrap());
+    assert!(mi.is_mask && mm.is_mask && mi.width < mm.width, "the use's own clip, smaller than its main's");
+    assert!(inside(&doc, inst, "Square").width > mi.width, "it clips the main's square");
+    let loose = all(&doc, "Loose")[0];
+    assert!(matches!(loose.kind, NodeKind::Group), "{:?}", loose.kind);
+    let mask = doc.node(loose.children[0]).unwrap();
+    assert!(mask.is_mask && inside(&doc, loose, "Square").width > mask.width, "the main's square, clipped");
+    assert!(warnings.iter().any(|w| w.contains("don't match")), "{warnings:?}");
+}
+
+#[test]
+fn copied_artwork_stops_at_the_budget() {
+    let count = |doc: &Document, kind: fn(&NodeKind) -> bool| doc.nodes().filter(|n| kind(&n.kind)).count();
+    let long = "x".repeat(4096);
+    // States without layers of their own copy their definition's.
+    let states: Vec<Value> = (0..40).map(|i| json!({"id": format!("s{i}"), "name": format!("S{i}")})).collect();
+    let def = json!({"type": "syncRef", "name": "Big", "meta": {"ux": {"symbolId": "B1", "states": states}}, "group": {"children": [label(&long)]}});
+    let bytes = file(json!([]), json!([def]));
+    let variants = |doc: &Document| count(doc, |k| matches!(k, NodeKind::Component { .. }));
+    let (doc, warnings) = import_copying(&bytes, "Kit", 10 * long.len()).unwrap();
+    assert!(variants(&doc) > 0 && variants(&doc) < 40, "{} variants", variants(&doc));
+    assert!(warnings.iter().any(|w| w.contains("copies")), "{warnings:?}");
+    assert_eq!(variants(&import(&bytes, "Kit").unwrap().0), 40);
+
+    // A label whose styled ranges make a large style table costs more to copy than the same label
+    // without, however short its text.
+    let text = "y";
+    let mut ranged = label(text);
+    ranged["meta"] = json!({"ux": {"rangedStyles": vec![json!({"length": 0, "fontSize": 9}); 2000]}});
+    let instances = |l: Value| {
+        let def = json!({"type": "syncRef", "name": "L", "meta": {"ux": {"symbolId": "L1"}}, "group": {"children": [l]}});
+        let uses: Vec<Value> = (0..40).map(|i| use_of(&format!("U{i}"), "L1", 0.0, 0.0, None, false, json!([]))).collect();
+        let (doc, warnings) = import_copying(&file(Value::Array(uses), json!([def])), "Kit", 200_000).unwrap();
+        (count(&doc, |k| matches!(k, NodeKind::Instance { .. })), warnings)
+    };
+    let ((plain, _), (styled, warnings)) = (instances(label(text)), instances(ranged));
+    assert!(styled > 0 && styled < plain, "{styled} styled copies, {plain} plain");
+    assert!(warnings.iter().any(|w| w.contains("copies")), "{warnings:?}");
 }

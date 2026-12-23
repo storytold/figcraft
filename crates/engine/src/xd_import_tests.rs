@@ -163,30 +163,41 @@ fn xd_component_uses_open_linked_to_their_main_with_their_overrides() {
 }
 
 #[test]
-fn a_resized_layer_of_an_xd_component_use_keeps_its_size_when_the_main_changes() {
+fn a_resized_or_moved_layer_of_an_xd_component_use_keeps_its_geometry_when_the_main_changes() {
     let rect = |name: &str, x: f64, w: f64| {
         json!({"type": "shape", "name": name, "transform": {"a": 1, "b": 0, "c": 0, "d": 1, "tx": x, "ty": 0},
             "style": {"fill": {"type": "solid", "color": {"mode": "RGB", "value": {"r": 0, "g": 0, "b": 0}}}},
             "shape": {"type": "rect", "x": 0, "y": 0, "width": w, "height": 10}})
     };
     let at = |x: f64| json!({"a": 1, "b": 0, "c": 0, "d": 1, "tx": x, "ty": 100});
-    let layers = |dot: f64| json!([rect("Bg", 0.0, 80.0), rect("Dot", 5.0, dot)]);
+    // The use's dot is wider and its mark sits further right than the main's.
+    let layers = |dot: f64, mark: f64| json!([rect("Bg", 0.0, 80.0), rect("Dot", 5.0, dot), rect("Mark", mark, 4.0)]);
     let main = json!({"type": "syncRef", "name": "Chip", "syncSourceGuid": "C1", "transform": at(120.0),
-        "meta": {"ux": {"symbolId": "C1", "isMaster": true}}, "group": {"children": layers(10.0)}});
+        "meta": {"ux": {"symbolId": "C1", "isMaster": true}}, "group": {"children": layers(10.0, 30.0)}});
     let wide = json!({"type": "syncRef", "name": "Wide", "syncSourceGuid": "C1", "transform": at(300.0),
-        "meta": {"ux": {"symbolId": "C1"}}, "group": {"children": layers(20.0)}});
+        "meta": {"ux": {"symbolId": "C1"}}, "group": {"children": layers(20.0, 50.0)}});
     let mut s = Session::new();
     open(&mut s, &xd(json!([main, wide])));
-    let dot = |s: &Session, root: &str| {
+    let layer = |s: &Session, root: &str, name: &str| {
         let doc = s.doc().unwrap();
         let root = doc.nodes().find(|n| n.name == root).unwrap();
-        let d = doc.subtree(root.id).into_iter().filter_map(|i| doc.node(i)).find(|n| n.name == "Dot").unwrap();
-        (d.id, d.width)
+        let d = doc.subtree(root.id).into_iter().filter_map(|i| doc.node(i)).find(|n| n.name == name).unwrap();
+        (d.id, d.width, d.transform.translation().x)
     };
-    let (main_dot, before) = dot(&s, "Chip");
-    let (_, wide_dot) = dot(&s, "Wide");
-    assert!(wide_dot > before, "the use's dot is the wider one");
+    let (main_dot, before, _) = layer(&s, "Chip", "Dot");
+    let (main_mark, _, main_x) = layer(&s, "Chip", "Mark");
+    let ((_, wide_dot, _), (_, _, wide_x)) = (layer(&s, "Wide", "Dot"), layer(&s, "Wide", "Mark"));
+    assert!(wide_dot > before && wide_x > main_x, "the use's dot is the wider one, its mark further right");
     s.execute("node.set", &json!({"ids": [main_dot], "props": {"width": 30}})).unwrap();
-    assert!(dot(&s, "Chip").1 > wide_dot, "the main's dot grew");
-    assert!((dot(&s, "Wide").1 - wide_dot).abs() < 1e-6, "the use keeps its own dot's size");
+    s.execute("node.set", &json!({"ids": [main_mark], "props": {"x": main_x - 20.0}})).unwrap();
+    assert!(layer(&s, "Chip", "Dot").1 > wide_dot && layer(&s, "Chip", "Mark").2 < main_x, "the main's dot grew and its mark moved");
+    let kept = |s: &Session, when: &str| {
+        assert!((layer(s, "Wide", "Dot").1 - wide_dot).abs() < 1e-6, "{when}: the use keeps its own dot's size");
+        assert!((layer(s, "Wide", "Mark").2 - wide_x).abs() < 1e-6, "{when}: the use keeps its own mark's place");
+    };
+    kept(&s, "after the main's edits");
+    // A structure edit of the main rebuilds its instances.
+    let chip = s.doc().unwrap().nodes().find(|n| n.name == "Chip").unwrap().id;
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 4, "height": 4, "parent": chip})).unwrap();
+    kept(&s, "after a rebuild");
 }
