@@ -53,6 +53,14 @@ icons! {
     Text,
     TextOnPath,
     Comment,
+    /// The agent workspace in the navigation rail.
+    Agent,
+    /// The icon browser, distinct from a star shape.
+    IconLibrary,
+    /// Drawing mode, distinct from the pencil tool.
+    Draw,
+    /// Design mode, distinct from the frame tool.
+    Design,
     Actions,
     Chevron,
     ChevronRight,
@@ -487,6 +495,19 @@ mod tests {
             ctx.run_ui(egui::RawInput::default(), |ui| paint(ui.painter(), Rect::from_min_size(Pos2::ZERO, Vec2::splat(32.0)), icon, Color32::WHITE));
         out.textures_delta.clear();
         out.shapes.into_iter().map(|c| c.shape).collect()
+    }
+
+    /// Each navigation control needs a recognisable mark of its own next to the tool or
+    /// command whose icon it used to share.
+    #[test]
+    fn navigation_icons_differ_from_their_former_tools() {
+        for (control, tool) in
+            [(Icon::Agent, Icon::Comment), (Icon::IconLibrary, Icon::Star), (Icon::Draw, Icon::Pencil), (Icon::Design, Icon::Frame)]
+        {
+            let mark = shapes_at_32(control);
+            assert!(!mark.is_empty(), "{control:?} should draw a mark");
+            assert_ne!(mark, shapes_at_32(tool), "{control:?} and {tool:?} should be distinguishable");
+        }
     }
 
     /// Frame and Text stay a grid unit inside the box, so their long hinted strokes don't

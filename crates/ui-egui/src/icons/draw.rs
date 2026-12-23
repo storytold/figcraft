@@ -350,6 +350,18 @@ fn hand(p: &P) {
     p.path(&rim, false);
 }
 
+/// A tapered handle meeting a tuft of bristles, for the Draw mode only.
+fn brush(p: &P) {
+    let mut handle = vec![(5.5, 8.0)];
+    handle.extend(arc_pts(12.5, 3.5, 1.25, -3.0 * FRAC_PI_4, FRAC_PI_4));
+    handle.push((8.0, 10.5));
+    p.path(&handle, false);
+    let mut tip: Vec<_> = arc_pts(5.5, 10.5, 2.5, -FRAC_PI_2, FRAC_PI_2).collect();
+    tip.extend([(2.0, 13.0), (2.65, 12.0), (3.0, 10.5)]);
+    tip.extend(arc_pts(5.5, 10.5, 2.5, PI, 3.0 * FRAC_PI_2).skip(1));
+    p.path(&tip, false);
+}
+
 /// A curve with a smooth point and its handle line.
 fn bend(p: &P) {
     let pts: Vec<(f32, f32)> = (0..=16)
@@ -691,6 +703,45 @@ fn list_view(p: &P) {
 fn draw(p: &P, icon: Icon) {
     use Icon::*;
     match icon {
+        Agent => {
+            // The sides open sooner so the stroke does not pool at the four tips.
+            let angle = 2.0f32.atan2(8.0);
+            let radius = 8.0f32.hypot(2.0) - 0.2;
+            let mut spark = Vec::new();
+            for i in 0..4 {
+                let (s, c) = (i as f32 * FRAC_PI_2).sin_cos();
+                let tip = arc_pts(0.0, -6.0, 0.2, PI + angle, TAU - angle);
+                let side = arc_pts(8.0, -8.0, radius, PI - angle, FRAC_PI_2 + angle);
+                spark.extend(tip.skip(1).chain(side.skip(1)).map(|(x, y)| (8.0 + x * c - y * s, 8.0 + x * s + y * c)));
+            }
+            p.path(&spark, true);
+        }
+        IconLibrary => {
+            // A stack of icon tiles with a heart on the front one.
+            let mut back = vec![(4.75, 1.8)];
+            back.extend(arc_pts(12.4, 3.6, 1.8, -FRAC_PI_2, 0.0));
+            back.push((14.2, 11.25));
+            p.path(&back, false);
+            p.rect(1.8, 4.6, 11.4, 14.2, 1.85);
+            let mut heart = vec![(6.6, 11.95)];
+            heart.extend(arc_pts(5.4, 8.55, 1.48, 3.0 * FRAC_PI_4, TAU - 0.625));
+            heart.extend(arc_pts(7.8, 8.55, 1.48, PI + 0.625, TAU + FRAC_PI_4).skip(1));
+            p.fill(&heart);
+        }
+        Design => {
+            // The pointer interrupts the lower edge of a graduated ruler.
+            let mut ruler = vec![(5.0, 9.25)];
+            ruler.extend(arc_pts(3.15, 7.9, 1.35, FRAC_PI_2, PI));
+            ruler.extend(arc_pts(3.15, 3.85, 1.35, PI, 3.0 * FRAC_PI_2));
+            ruler.extend(arc_pts(12.85, 3.85, 1.35, -FRAC_PI_2, 0.0));
+            ruler.push((14.2, 7.05));
+            p.path(&ruler, false);
+            for (x, end) in [(4.95, 4.8), (8.0, 4.1), (11.05, 4.8)] {
+                p.line(x, 2.5, x, end);
+            }
+            p.rounded(&[(6.6, 6.85), (14.55, 9.9), (10.95, 11.0), (9.75, 14.55)], 0.85);
+        }
+        Draw => brush(p),
         Move => p.pointer(&[(1.9, 1.9), (14.6, 6.9), (8.65, 8.65), (6.9, 14.6)], 1.55),
         SelectColor => {
             corner_marks(p, 2.5, 13.5, 3.0, 1.05);

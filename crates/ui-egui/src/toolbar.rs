@@ -476,8 +476,8 @@ fn actions_button(app: &mut FigApp, ui: &mut Ui, x: f32, cy: f32, row: Row, t: &
 /// The mode switcher from `x` in `row`: Draw · Design · Prototype · Animation · Inspect (code).
 fn mode_switcher(app: &mut FigApp, ui: &mut Ui, x: f32, cy: f32, row: Row, t: &Tokens) {
     let modes = [
-        (Icon::Pencil, tr("Draw")),
-        (Icon::Frame, tr("Design")),
+        (Icon::Draw, tr("Draw")),
+        (Icon::Design, tr("Design")),
         (Icon::Prototype, tr("Prototype")),
         (Icon::Timer, tr("Animation")),
         (Icon::Code, tr("Inspect")),
@@ -1141,15 +1141,19 @@ mod tests {
         w
     }
 
-    /// The flyout carets and the marks beside them draw with one stroke width (#737), and the
-    /// mode switcher's marks are the tool marks' size (#738).
+    /// The tool marks, their flyout carets and the smaller mode marks share one stroke
+    /// width at the sizes the toolbar actually uses (#737, #738).
     #[test]
     fn toolbar_marks_share_one_stroke_width() {
-        for ppp in [1.0, 1.5, 2.0] {
+        // At 1.75×, rounding to whole pixels gave the caret one pixel and the tool two.
+        for ppp in [1.0, 1.5, 1.75, 2.0] {
             let mark = widths(ppp, Icon::Rectangle, GLYPH);
             assert_eq!(mark.len(), 1, "one width at {ppp}×: {mark:?}");
             assert_eq!(widths(ppp, Icon::Chevron, CARET), mark, "caret at {ppp}×");
             assert_eq!(widths(ppp, Icon::Code, GLYPH), mark, "mode mark at {ppp}×");
+            for icon in [Icon::Draw, Icon::Design, Icon::Prototype, Icon::Timer, Icon::Code] {
+                assert_eq!(widths(ppp, icon, MODE_GLYPH), mark, "{icon:?} at {ppp}×");
+            }
             for icon in [Icon::Frame, Icon::Text, Icon::Annotate] {
                 assert_eq!(widths(ppp, icon, GLYPH), mark, "{icon:?} at {ppp}×");
             }
