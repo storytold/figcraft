@@ -1318,6 +1318,8 @@ pub struct FigApp {
     pub framework_dialogs: craft_ui::dialog::DialogHost,
     /// Who FigCraft is to the framework's dialogs ([`framework::host`]).
     pub(crate) framework_host: std::sync::Arc<craft_host::Host>,
+    /// The file service of [`Self::framework_host`]: its folder picks wait here to be opened.
+    pub(crate) host_files: std::sync::Arc<framework::HostFiles>,
     /// Test-only count of the one IME observation each viewport pass makes.
     #[cfg(test)]
     pub(crate) ime_observations: u32,
