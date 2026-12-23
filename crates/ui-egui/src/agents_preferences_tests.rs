@@ -4,7 +4,13 @@
 //! adds the rest.
 #![cfg(not(target_arch = "wasm32"))]
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::rc::Rc;
+
 use craft_automation::agents::AgentSwitch;
+use craft_host::Files as _;
 use egui::{Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, Shape, TouchPhase, vec2};
 
 use crate::agents::Agents;
@@ -79,11 +85,11 @@ fn a_folder_typed_on_the_agent_settings_is_kept() {
 }
 
 /// Folder dialogs that answer in turn; `None` is a cancelled one.
-struct FolderDialogs(std::collections::VecDeque<Option<std::path::PathBuf>>);
+struct FolderDialogs(Rc<RefCell<VecDeque<Option<PathBuf>>>>);
 
 impl Services for FolderDialogs {
     fn pick_folder(&mut self, _title: &str) -> DialogFuture {
-        Box::pin(std::future::ready(self.0.pop_front().flatten()))
+        Box::pin(std::future::ready(self.0.borrow_mut().pop_front().flatten()))
     }
 }
 
@@ -93,7 +99,8 @@ impl Services for FolderDialogs {
 fn a_folder_picked_with_browse_on_the_agent_settings_is_kept() {
     let (mut h, _) = Harness::new();
     with_agents(&mut h, true);
-    h.app.services = Box::new(FolderDialogs([Some("/work/in".into()), Some("/work/out".into()), None].into()));
+    let answers = Rc::new(RefCell::new(VecDeque::from([Some("/work/in".into()), Some("/work/out".into()), None])));
+    h.app.services = Box::new(FolderDialogs(Rc::clone(&answers)));
     let mut shapes = agents_window(&mut h);
     // Open from comes first, save to second.
     for row in [0, 1, 0] {
@@ -101,8 +108,10 @@ fn a_folder_picked_with_browse_on_the_agent_settings_is_kept() {
         h.click(p + size / 2.0);
         shapes = h.frames(3);
     }
+    assert!(answers.borrow().is_empty(), "each click opened a dialog, the cancelled one too");
     assert_eq!(h.app.session.prefs.agents.read_root, "/work/in");
     assert_eq!(h.app.session.prefs.agents.write_root, "/work/out");
+    assert_eq!(h.app.host_files.last_folder("agents"), Some("/work/out".into()), "the last folder picked, not the cancelled pick");
 }
 
 // A server typed on the page is allowed to agents (`pref.agents` `allowedServers`); a key is refused.

@@ -1,6 +1,7 @@
 //! The file service of FigCraft's [`craft_host::Host`]. The framework's Browse… buttons (Preferences › AI agents…)
 //! ask it for a folder, and FigCraft opens its own dialog for them ([`crate::Services::pick_folder`]).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -23,6 +24,8 @@ struct Folders {
     /// Not answered yet.
     waiting: Vec<(PickId, PickRequest)>,
     answered: Vec<(PickId, Picked)>,
+    /// The folder last picked for each purpose; a cancelled pick leaves it.
+    last: HashMap<String, PathBuf>,
 }
 
 impl HostFiles {
@@ -41,7 +44,12 @@ impl HostFiles {
     fn answer(&self, id: PickId, picked: Picked) {
         let mut folders = self.folders();
         let Some(at) = folders.waiting.iter().position(|(waiting, _)| *waiting == id) else { return };
-        folders.waiting.remove(at);
+        let (_, request) = folders.waiting.remove(at);
+        if let Picked::Paths(paths) = &picked
+            && let Some(folder) = paths.first()
+        {
+            folders.last.insert(request.purpose, folder.clone());
+        }
         folders.answered.push((id, picked));
     }
 }
@@ -92,7 +100,7 @@ impl Files for HostFiles {
     }
 
     fn last_folder(&self, purpose: &str) -> Option<PathBuf> {
-        self.rest.last_folder(purpose)
+        self.folders().last.get(purpose).cloned()
     }
 
     fn save(&self, request: PickRequest, bytes: Vec<u8>) -> PickId {
