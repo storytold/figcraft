@@ -148,6 +148,10 @@ impl P<'_> {
         // covers the cap. As the stroke grows, make room for a fully round end.
         let amount = (self.stroke.width / self.px - 1.5).clamp(0.0, 1.0);
         if amount > 0.0 {
+            if self.color.a() < 255 || self.painter.opacity() < 1.0 {
+                self.translucent_stroke(&v);
+                return;
+            }
             for (end, next) in [(0, 1), (n - 1, n - 2)] {
                 let inward = v[next] - v[end];
                 self.painter.circle_filled(v[end], self.stroke.width * 0.5, self.color.gamma_multiply(amount));
@@ -155,6 +159,48 @@ impl P<'_> {
             }
         }
         self.painter.add(Shape::line(v, self.stroke));
+    }
+
+    /// During a fade, overpainting the ends with discs would apply the tint twice.
+    /// Sweep one strip from cap to cap, with a one-pixel fringe on either side.
+    fn translucent_stroke(&self, points: &[Pos2]) {
+        let inner = (self.stroke.width - self.px) * 0.5;
+        let outer = inner + self.px;
+        let mut mesh = Mesh::default();
+        let mut section = |p: Pos2, forward: Vec2, side: Vec2| {
+            let start = mesh.vertices.len() as u32;
+            let (left, right) = (forward + side, forward - side);
+            mesh.colored_vertex(p + left * outer, Color32::TRANSPARENT);
+            mesh.colored_vertex(p + left * inner, self.color);
+            mesh.colored_vertex(p + right * inner, self.color);
+            mesh.colored_vertex(p + right * outer, Color32::TRANSPARENT);
+            if start > 0 {
+                for i in start..start + 3 {
+                    mesh.add_triangle(i - 4, i - 3, i);
+                    mesh.add_triangle(i, i - 3, i + 1);
+                }
+            }
+        };
+
+        // Each cap fans out from its tip to the full width of the line.
+        let mut direction = (points[1] - points[0]).normalized();
+        let steps = (outer / self.px).ceil().clamp(4.0, 24.0) as usize;
+        let angle = |i: usize| (FRAC_PI_2 * i as f32 / steps as f32).sin_cos();
+        for i in 0..=steps {
+            let (s, c) = angle(i);
+            section(points[0], -direction * c, direction.rot90() * s);
+        }
+        for joint in points.windows(3) {
+            let next = (joint[2] - joint[1]).normalized();
+            let normal = (direction + next).rot90() * 0.5;
+            section(joint[1], Vec2::ZERO, normal / normal.length_sq().max(0.5));
+            direction = next;
+        }
+        for i in 0..=steps {
+            let (s, c) = angle(i);
+            section(points[points.len() - 1], direction * s, direction.rot90() * c);
+        }
+        self.painter.add(Shape::mesh(mesh));
     }
 
     /// A filled polygon, convex or not. Give concave silhouettes the same one-pixel
@@ -1713,5 +1759,36 @@ impl P<'_> {
         }
         // A hairline around the mesh gives it the same soft edge as the convex fills.
         self.painter.add(Shape::closed_line(v, Stroke::new(self.px, self.color)));
+    }
+}
+
+// Sample just inside both ends of a fading arc, away from triangle edges.
+// A separate disc over the stroke would put two layers of ink here.
+#[test]
+fn fading_arc_ends_receive_one_layer_of_ink() {
+    let ctx = egui::Context::default();
+    ctx.tessellation_options_mut(|opts| opts.prerasterized_discs = false);
+    ctx.set_pixels_per_point(2.0);
+    let color = Color32::from_white_alpha(128);
+    let mut out = ctx.run_ui(Default::default(), |ui| {
+        let p = P { painter: ui.painter(), o: Pos2::ZERO, s: 1.0, px: 0.5, stroke: Stroke::new(ICON_STROKE, color), color };
+        p.arc(8.0, 8.0, 5.0, 0.0, FRAC_PI_2);
+    });
+    out.textures_delta.clear();
+    let primitives = ctx.tessellate(out.shapes, 2.0);
+    for sample in [pos2(12.97, 8.3), pos2(8.3, 12.97)] {
+        let mut layers = 0;
+        for primitive in &primitives {
+            let egui::epaint::Primitive::Mesh(mesh) = &primitive.primitive else { continue };
+            for triangle in mesh.triangles() {
+                let [a, b, c] = triangle.map(|i| mesh.vertices[i as usize].pos);
+                let side = |u: Pos2, v: Pos2| (v - u).rot90().dot(sample - u);
+                let d = side(a, b);
+                if d * side(b, c) > 0.0 && d * side(c, a) > 0.0 {
+                    layers += 1;
+                }
+            }
+        }
+        assert_eq!(layers, 1, "ink layers at {sample:?}");
     }
 }
