@@ -16,9 +16,6 @@ const MUSIC_KEY: &str = "figcraft.timerMusic";
 /// The local storage key your own keyboard shortcuts are kept under ([`crate::kept`]): a shortcuts
 /// file, as Save… in the Keyboard shortcuts panel writes it.
 const SHORTCUTS_KEY: &str = "figcraft.shortcuts";
-/// The local storage key whether a spotlight takes your view along is kept under
-/// ([`crate::kept`]): `"true"` or `"false"`.
-const FOLLOW_SPOTLIGHT_KEY: &str = "figcraft.followSpotlight";
 /// The local storage key the board stickers used last are kept under ([`crate::kept`]): a JSON
 /// list, newest first.
 const STICKER_RECENTS_KEY: &str = "figcraft.stickerRecents";
@@ -113,10 +110,8 @@ pub fn start() {
                     }
                     crate::kept::restore_name(&mut session, local_storage().and_then(|s| s.get_item(NAME_KEY).ok().flatten()));
                     crate::kept::restore_timer_music(&mut session, local_storage().and_then(|s| s.get_item(MUSIC_KEY).ok().flatten()));
-                    crate::kept::restore_follow_spotlight(
-                        &mut session,
-                        local_storage().and_then(|s| s.get_item(FOLLOW_SPOTLIGHT_KEY).ok().flatten()),
-                    );
+                    let bools =
+                        crate::kept::KeptBools::restore(&mut session.prefs, |key| local_storage().and_then(|s| s.get_item(key).ok().flatten()));
                     crate::kept::restore_sticker_recents(&mut session, local_storage().and_then(|s| s.get_item(STICKER_RECENTS_KEY).ok().flatten()));
                     // Before the app is made, so the menus and the canvas start with your keys.
                     let shortcuts_left_out =
@@ -133,7 +128,6 @@ pub fn start() {
                     let shortcuts = crate::kept::KeptShortcuts::new(&session.prefs);
                     let music = crate::kept::KeptTimerMusic::new(&session.prefs);
                     let sticker_recents = crate::kept::KeptStickerRecents::new(&session.prefs);
-                    let follow_spotlight = session.prefs.follow_spotlight;
                     let mut fig = FigApp::new(
                         session,
                         Box::new(WebServices {
@@ -143,7 +137,7 @@ pub fn start() {
                             shortcuts,
                             music,
                             sticker_recents,
-                            follow_spotlight,
+                            bools,
                             sound: crate::sound::WebSound::new(),
                         }),
                     );
@@ -415,9 +409,7 @@ struct WebServices {
     /// The stickers used last the storage holds as far as this page knows: only a change here is
     /// written.
     sticker_recents: crate::kept::KeptStickerRecents,
-    /// Whether a spotlight takes your view along, as the storage holds it as far as this page
-    /// knows: only a change here is written.
-    follow_spotlight: bool,
+    bools: crate::kept::KeptBools,
     /// The board timer's music ([`crate::sound`]).
     sound: crate::sound::WebSound,
 }
@@ -461,7 +453,7 @@ impl Services for WebServices {
             return true;
         }
         if let Some(bridge) = &self.host {
-            return bridge.post_save(name, bytes, None);
+            return bridge.post_save(name, bytes, None, false);
         }
         match download(name, bytes) {
             Ok(()) => true,
@@ -474,12 +466,12 @@ impl Services for WebServices {
     /// The document's own file (Save, Save As): as [`download`](Self::download), except that a
     /// host that confirms saves gets it with an `id` and it stays unsaved until the host answers
     /// ([`crate::host`]).
-    fn deliver_document(&mut self, name: &str, bytes: &[u8], file: FileSnapshot) -> Delivery {
+    fn deliver_document(&mut self, name: &str, bytes: &[u8], file: FileSnapshot, save_as: bool) -> Delivery {
         if crate::api::capture(name, bytes) {
             return Delivery::Saved;
         }
         if let Some(bridge) = &self.host {
-            return bridge.post_document(name, bytes, file, now_ms(), &self.ctx);
+            return bridge.post_document(name, bytes, file, save_as, now_ms(), &self.ctx);
         }
         if self.download(name, bytes) { Delivery::Saved } else { Delivery::Refused }
     }
@@ -520,21 +512,13 @@ impl Services for WebServices {
     fn reduce_motion(&self) -> bool {
         self.reduce_motion.as_ref().is_some_and(web_sys::MediaQueryList::matches)
     }
-    /// Only your name, your timer music, the stickers you used last, your own shortcuts and whether
-    /// you follow spotlights are kept ([`crate::kept`]): the rest starts afresh with each page.
+    /// Keep the preferences supported in browser storage (see [`crate::kept`]).
     fn save_prefs(&mut self, prefs: &figcraft_engine::Prefs) {
         let Some(storage) = local_storage() else { return };
         if let Err(e) = storage.set_item(NAME_KEY, &prefs.user_name) {
             log::warn!("couldn't keep your name: {e:?}");
         }
-        // The music, the stickers, the spotlight choice and the shortcuts only when they changed in
-        // this page: another tab may have kept newer ones.
-        if prefs.follow_spotlight != self.follow_spotlight {
-            match storage.set_item(FOLLOW_SPOTLIGHT_KEY, &prefs.follow_spotlight.to_string()) {
-                Ok(()) => self.follow_spotlight = prefs.follow_spotlight,
-                Err(e) => log::warn!("couldn't keep whether you follow spotlights: {e:?}"),
-            }
-        }
+        self.bools.save(prefs, |key, value| storage.set_item(key, value));
         if let Some(music) = self.music.changed(prefs) {
             match storage.set_item(MUSIC_KEY, &music) {
                 Ok(()) => self.music.written(music),

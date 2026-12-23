@@ -188,7 +188,8 @@ exposes to agents, and exported at 2x by FigCraft's own renderer. The source fil
     </td>
     <td width="50%" valign="top">
       <h3>Components that scale</h3>
-      Main components, instances with overrides that survive edits, component sets with variants, properties, swap instance, detach, reset overrides and go to main component, and an Assets panel with live thumbnails, search and drag-to-canvas into frames and auto layout. Local styles and variables (colour, number, string, boolean) with modes, aliases and scopes, edited in a Variables table and bound to fills, strokes, effects, layout grids and instance properties. Fills, strokes, effects and layout grids reorder by dragging their rows.
+      Main components, instances with overrides that survive edits, component sets with variants, properties, swap instance, detach, reset overrides and go to main component, and an Assets panel with live thumbnails, search and drag-to-canvas into frames and auto layout. Local styles and variables (colour, number, string, boolean) with modes, aliases and scopes, edited in a Variables table and bound to fills, strokes, effects, layout grids and instance properties. Fills, strokes, effects and layout grids reorder by dragging their rows. To copy a style between files, clear the selection in the source file and choose <strong>Copy style</strong> from the style row's menu in <strong>Local styles</strong>. In the destination file, right-click the canvas and choose <strong>Paste here</strong>. With nothing selected, click the new row at the bottom of <strong>Local styles</strong> to edit the independent copy.
+      A colour variable can also be calculated from other colours in each mode. In the Variables table, point at a colour value (or Tab to it) and click its <strong>Create calculation</strong> button. An editor opens on a mix of the colour with itself. Choose <strong>Alpha</strong> to give another colour variable a new opacity, or <strong>Mix</strong> to blend <strong>From</strong> into <strong>To</strong> by an <strong>Amount</strong>. Each end of a mix is a colour variable or <strong>Colour</strong>, a colour you type as hex. Opacity and Amount are percentages you type, or scrub with Alt-drag. Each change is one undo step, and the swatch follows it. A calculation that would read itself is refused. Click a calculation's formula to edit it again, or choose <strong>Use an alias instead</strong> there.
     </td>
   </tr>
   <tr>
@@ -198,7 +199,7 @@ exposes to agents, and exported at 2x by FigCraft's own renderer. The source fil
     </td>
     <td width="50%" valign="top">
       <h3>Paints and effects</h3>
-      Solid, linear, radial, angular and diamond gradients with on-canvas handles, image fills (fill, fit, crop, tile) with adjustments and presets, video fills (MP4 and MOV with H.264, and WebM with VP9, VP8 or AV1, in the desktop app) that you play, pause and scrub from the fill picker to preview them on the canvas without changing the file, multiple fills and strokes, every blend mode, drop and inner shadows (spread offsets the outline exactly), layer and background blur (uniform or progressive), noise (mono, duo, multi), texture, shader (generated waves, rings, swirl or plasma between two colours) and glass (refraction, dispersion, frost, light), masks. Files are sRGB or Display P3, with exports tagged with the file's colour profile.
+      Solid, linear, radial, angular and diamond gradients with on-canvas handles, image fills (fill, fit, crop, tile) with adjustments and presets, video fills (MP4 and MOV with H.264, and WebM with VP9, VP8 or AV1, in the desktop app) that you play, pause and scrub from the fill picker to preview them on the canvas without changing the file, multiple fills and strokes, every blend mode, drop and inner shadows (spread offsets the outline exactly), layer and background blur (uniform or progressive), noise (mono, duo, multi), texture, shader (generated waves, rings, swirl or plasma between two colours) and glass (refraction, dispersion, frost, light), masks. Turn on **Preferences ▸ General ▸ Show new masks by default** to keep the mask layer visible under the layers it masks. You can change **Show mask** for an individual mask in Appearance. Files are sRGB or Display P3, with exports tagged with the file's colour profile.
     </td>
   </tr>
   <tr>
@@ -227,10 +228,11 @@ figcraft-cli export landing.figcraft -o out/ --format svg
 # Run a script of commands without a window
 figcraft-cli run build-card.json --out card.figcraft
 
-# Every command, with its parameters
-figcraft-cli commands --filter autoLayout
+# Every command id at a glance, then one command with its parameters
+figcraft-cli commands
+figcraft-cli commands layout.add
 
-# Let an agent work in the open window over MCP (once agents are on in Preferences › AI agents,
+# Let an agent work in the open window over MCP (once agents are on in Preferences › Integrations › AI agents,
 # or in the ArtCraft Launcher's switch with the suite's AI-MCP flag)
 figcraft-cli mcp --automation-read-root AGENT_FOLDER --automation-write-root AGENT_FOLDER
 # Or headless: the files its calls name stay inside these folders (docs/mcp.md lists the exceptions)
@@ -245,7 +247,8 @@ The desktop app also offers a loopback-only control channel (`figcraft --control
 - **Persistent data:** the document lives in an immutable ordered map, so undo snapshots are cheap and layout, component sync and text measurement only revisit what changed.
 - **Its own renderer:** tiny-skia on every core for the canvas and exports, with layer blending, effects and masks; booleans from linesweeper, geometry from kurbo, text from skrifa and HarfRust.
 - **Runs in the browser:** the whole engine and UI compile to WebAssembly.
-- **Accessible:** screen readers get names, roles, values and states for the tools, layer rows, fields, dropdowns, tabs and menus (AccessKit on desktop), a board's stickies, shapes, text, code blocks and connectors are read by their text in reading order (top to bottom, then left to right, with each section a region that holds its own objects), F6 moves the keyboard between the toolbar, layers, canvas and properties (Tab within them, Escape back to the canvas), the system's reduce-motion setting is honoured, and panel text meets WCAG AA contrast in both themes. The interface accent (selection, focus, active tools, primary buttons) is a preference: green, blue, purple, orange or any hex colour, with each theme deriving readable shades from it.
+- **Accessible:** screen readers get names, roles, values and states for the tools, layer rows, fields, dropdowns, tabs and menus (AccessKit on desktop), a board's stickies, shapes, text, code blocks and connectors are read by their text in reading order (top to bottom, then left to right, with each section a region that holds its own objects), F6 moves the keyboard between the toolbar, layers, canvas and properties (Tab within them, Escape back to the canvas), the system's reduce-motion setting is honoured, and panel text meets WCAG AA contrast in both themes. The interface accent (selection, focus, active tools, primary buttons) is a preference: choose a preset, use the colour picker or enter a hex value. Your profile circle uses the accent outside live sessions. Share and active tool buttons use an automatic foreground colour by default, or you can choose one in Preferences.
+- **Preferences** groups settings under General, Appearance, Canvas and Collaboration. On desktop, Files contains the save and recovery options. Integrations appears when clipboard image settings or AI agent settings are available. Screen readers can navigate by section heading.
 - **Languages:** English, Russian and Turkish (reviewed by native speakers), and Spanish, French, German, Brazilian Portuguese, Japanese, Korean, Simplified Chinese, Czech, Indonesian, Georgian, Vietnamese and Bosnian drafts, picked in Preferences or taken from the system or browser and switched live; adding a language is one catalog file ([`docs/translating.md`](docs/translating.md)).
 - **Plugins:** sandboxed WebAssembly plugins (a metered, pure-Rust interpreter with a memory cap and no file or network access, in the browser too) that act through the same commands, each run one undo step, within the permissions their manifest asks for. A Rust SDK and nine example plugins are in [`plugins/`](plugins) — including Watchface layer names (`theme-names`), which checks layer names against our team's naming convention for a Theme Studio handoff, and Tick ring (`tick-ring`), which draws a dial's minute ticks and hour batons; see [`docs/plugins.md`](docs/plugins.md).
 - **Live sessions (preview):** share the open file from the app (Share ▸ Start sharing: online through a server, or on your local network), give the others the short join code it shows (or the invite link), and edit it together: everyone's changes sync live, with cursors, selections, avatars and follow, and undo takes back only your own changes. Others join from the desktop app (invite links open it) or from the browser build. See [`docs/collab-protocol.md`](docs/collab-protocol.md).
@@ -274,14 +277,14 @@ If you clone it after a first build, run `cargo clean -p figcraft-text` once so 
 
 **Start from a template.** The home screen's Templates tab has nine starter files (a mobile app, a landing page, a dashboard, a design system starter, a wireframe kit, social post sizes, presentation slides, an icon set starter with 54 line icons and a watch face starter), also under File ▸ New from template…. They are built in code from original, synthetic content, so scripts and agents can open them too: `file.newFromTemplate {template}` ([`docs/mcp.md`](docs/mcp.md#starter-templates)).
 
-**Choose a file's cover.** Select a frame, or on a board a section, and choose Object ▸ Set as thumbnail. The next save shows only that layer in the file's thumbnail and on its Home card. Delete the layer and save again to go back to the overview of the first page (`object.setThumbnail {id}`).
+**Choose a file's cover.** Select a frame, or on a board a section, and choose Object ▸ Set as thumbnail (`object.setThumbnail {id}`). The next save shows only that layer in the file's thumbnail and on its Home card. To use the first-page overview again, right-click the chosen frame or section on the canvas, choose Restore default thumbnail, and save. The layer stays in the file.
 
 For the web build, install [trunk](https://trunkrs.dev/) and run `cargo xtask wasm`.
 
 New contributors and AI agents: start with [`AGENTS.md`](AGENTS.md), then [`docs/`](docs/).
 
 The [latest GitHub release](https://github.com/storytold/figcraft/releases/latest) includes macOS
-(universal, signed and notarized), Windows (x64 and ARM64), Linux (AppImage, Debian, RPM, Flatpak, Arch
+(Apple silicon and Intel, signed and notarized), Windows (x64 and ARM64), Linux (AppImage, Debian, RPM, Flatpak, Arch
 Linux, and tarball), FreeBSD (x86_64 and ARM64), and web builds. For 32-bit Windows,
 [FigCraft v0.16.0](https://github.com/storytold/figcraft/releases/tag/v0.16.0) was the last release
 with both an x86 MSI and portable ZIP. Maintainers can find build, signing, and publication instructions

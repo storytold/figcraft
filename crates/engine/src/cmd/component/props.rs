@@ -4,20 +4,24 @@ use super::instance::preferred_arg;
 use super::variants::{fit_set, wrap_in_set};
 use super::{
     BTreeMap, Document, NodeId, NodeKind, PROP_BINDING, PropDef, Result, SLOT, Session, Value, VariableType, VariableValue, bad, boolean,
-    default_variant, find_variant, get, id, id_of, inside_instance, instances_of, json, main_of, ok, owning_component, prop_default_value,
-    req_string, req_targets, set_boolean_default, set_value_default, slot_edited, slots_of, string, takes_value, targets, variant_conflicts,
-    variant_name, variant_options, variant_props, variant_set,
+    default_variant, find_variant_keeping, get, id, id_of, inside_instance, instances_of, json, main_of, malformed_variants, ok, owning_component,
+    prop_default_value, req_string, req_targets, set_boolean_default, set_value_default, slot_edited, slots_of, string, takes_value, targets,
+    variant_conflicts, variant_name, variant_options, variant_props, variant_set,
 };
 use crate::components::{instance_prop_list, prop_list};
 
 /// Whether instance `id` has a component property `name` that a `kind` variable can drive (a
-/// boolean property takes a boolean variable, a text or variant property a string one).
-pub(crate) fn check_prop_binding(doc: &Document, id: NodeId, name: &str, kind: VariableType) -> std::result::Result<(), String> {
+/// boolean property takes a boolean variable, a text property a string one, and a variant property
+/// a string, number or boolean one, whose value names the variant).
+pub fn check_prop_binding(doc: &Document, id: NodeId, name: &str, kind: VariableType) -> std::result::Result<(), String> {
     let Some(NodeKind::Instance { component, .. }) = doc.node(id).map(|n| &n.kind) else {
         return Err(format!("{id} is not an instance (component properties are bound on instances)"));
     };
     if variant_set(doc, *component).is_some_and(|set| variant_options(doc, set).iter().any(|(o, _)| o == name)) {
-        return if kind == VariableType::String { Ok(()) } else { Err(format!("`{name}` is a variant property: bind a string variable")) };
+        return match kind {
+            VariableType::String | VariableType::Number | VariableType::Boolean => Ok(()),
+            _ => Err(format!("`{name}` is a variant property: bind a string, number or boolean variable")),
+        };
     }
     match (prop_defs(doc, *component).get(name), kind) {
         (Some(PropDef::Boolean { .. }), VariableType::Boolean) | (Some(PropDef::Text { .. }), VariableType::String) => Ok(()),
@@ -30,23 +34,36 @@ pub(crate) fn check_prop_binding(doc: &Document, id: NodeId, name: &str, kind: V
 
 /// Write bound variable values into instance `id`'s boolean and text property values, and switch
 /// it to the variant its bound variant properties name (only what changed; the instance then
-/// follows like after `instance.setProperties`). A value that names no variant changes nothing.
+/// follows like after `instance.setProperties`). A number or boolean names a variant as it reads
+/// (`2`, `true`). A value that names no variant changes nothing.
 pub(crate) fn apply_prop_bindings(doc: &mut Document, id: NodeId, sets: &[(String, VariableValue)]) {
     let Some(NodeKind::Instance { component, .. }) = doc.node(id).map(|n| &n.kind) else { return };
     let component = *component;
     if let Some(set) = variant_set(doc, component) {
         let options = variant_options(doc, set);
         let current = doc.node(component).map(|c| variant_props(&c.name)).unwrap_or_default();
-        let mut wanted = current.clone();
+        let mut given = BTreeMap::new();
         for (name, val) in sets {
-            if let VariableValue::String(t) = val
-                && options.iter().any(|(o, vals)| o == name && vals.contains(t))
+            let t = match val {
+                VariableValue::String(t) => t.clone(),
+                // Unrounded, so `1.234` never picks `1.23`; whole numbers read `1`, `2`.
+                VariableValue::Number(x) => x.to_string(),
+                VariableValue::Boolean(b) => b.to_string(),
+                _ => continue,
+            };
+            let Some((_, values)) = options.iter().find(|(axis, _)| axis == name) else { continue };
+            if values.contains(&t) {
+                given.insert(name.clone(), t);
+            } else if matches!(val, VariableValue::Boolean(_))
+                && let Some(value) = values.iter().find(|value| value.eq_ignore_ascii_case(&t))
             {
-                wanted.insert(name.clone(), t.clone());
+                given.insert(name.clone(), value.clone());
             }
         }
+        let mut wanted = current.clone();
+        wanted.extend(given.clone());
         if wanted != current
-            && let Some(target) = find_variant(doc, set, &wanted)
+            && let Some(target) = find_variant_keeping(doc, set, &given, &wanted)
             && let Ok(n) = doc.get_mut(id)
             && let NodeKind::Instance { component: c, .. } = &mut n.kind
         {
@@ -110,6 +127,7 @@ pub(super) fn set_props(s: &mut Session, p: &Value) -> Result<Value> {
         let set = variant_set(doc, component);
         let options = set.map(|s| variant_options(doc, s)).unwrap_or_default();
         let mut wanted = doc.node(component).map(|c| variant_props(&c.name)).unwrap_or_default();
+        let mut given = BTreeMap::new();
         let mut target = component;
         let mut rest = Vec::new();
         for (k, v) in &props {
@@ -118,6 +136,7 @@ pub(super) fn set_props(s: &mut Session, p: &Value) -> Result<Value> {
                 if !vals.contains(&val) {
                     return Err(bad(cmd, format!("`{k}` must be one of {vals:?}")));
                 }
+                given.insert(k.clone(), val.clone());
                 wanted.insert(k.clone(), val);
             } else {
                 rest.push((k.clone(), v.clone()));
@@ -126,7 +145,7 @@ pub(super) fn set_props(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(set) = set
             && wanted != doc.node(component).map(|c| variant_props(&c.name)).unwrap_or_default()
         {
-            target = find_variant(doc, set, &wanted).unwrap_or(component);
+            target = find_variant_keeping(doc, set, &given, &wanted).unwrap_or(component);
         }
         let defs = match doc.node(target).map(|n| &n.kind) {
             Some(NodeKind::Component { props, .. }) => props.clone(),
@@ -445,10 +464,19 @@ fn rename_prop_refs(doc: &mut Document, comp: NodeId, old: &str, new: Option<&st
     Ok(())
 }
 
+/// The `index` parameter: a property's new place (0 = first), when one is given.
+fn index_arg(cmd: &str, p: &Value) -> Result<Option<usize>> {
+    get(p, "index")
+        .filter(|v| !v.is_null())
+        .map(|v| v.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(cmd, "`index`: a property place (0 = first)")))
+        .transpose()
+}
+
 pub(super) fn edit_prop(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.editProperty";
     let target = targets(s, p).first().copied().ok_or_else(|| bad(cmd, "select a component"))?;
     let name = req_string(cmd, p, "name")?;
+    let index = index_arg(cmd, p)?;
     let new_name = string(p, "newName").map(|n| valid_prop_name(cmd, &n)).transpose()?.filter(|n| *n != name);
     let doc = s.doc_mut()?;
     let owner = Owner::resolve(doc, target).ok_or_else(|| bad(cmd, "select a component or component set"))?;
@@ -460,8 +488,9 @@ pub(super) fn edit_prop(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("a property named `{nn}` already exists")));
         }
     }
-    // Variant property of a set.
+    // Variant property of a set (unless `shared` names the other property a variant one shares its name with).
     if let Owner::Set(set) = owner
+        && !get(p, "shared").and_then(Value::as_bool).unwrap_or(false)
         && let Some((_, values)) = variant_options(doc, set).into_iter().find(|(k, _)| *k == name)
     {
         let order: Vec<String> = variant_options(doc, set).into_iter().map(|(k, _)| k).collect();
@@ -480,8 +509,7 @@ pub(super) fn edit_prop(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let mut order: Vec<String> = order.into_iter().map(|k| if k == name { new_name.clone().unwrap_or(k) } else { k }).collect();
         // Reordered: every variant's name lists the properties in the new order.
-        if let Some(to) = get(p, "index").filter(|v| !v.is_null()) {
-            let to = to.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(cmd, "`index`: a property place (0 = first)"))?;
+        if let Some(to) = index {
             let key = new_name.clone().unwrap_or(name.clone());
             order.retain(|k| *k != key);
             order.insert(to.min(order.len()), key);
@@ -524,7 +552,19 @@ pub(super) fn edit_prop(s: &mut Session, p: &Value) -> Result<Value> {
         }
         return ok();
     }
-    let def = comps.iter().find_map(|c| prop_defs(doc, *c).get(&name).cloned()).ok_or_else(|| bad(cmd, format!("no property named `{name}`")))?;
+    edit_shared_prop(doc, p, &comps, &name, new_name.as_deref(), index)
+}
+
+/// `component.editProperty` on a boolean, text, instance swap or slot property of components
+/// `comps`. Only a rename, a default or preferred components edit the definition; an `index`
+/// alone only moves it, each variant keeping its own definition and layers.
+fn edit_shared_prop(doc: &mut Document, p: &Value, comps: &[NodeId], name: &str, new_name: Option<&str>, index: Option<usize>) -> Result<Value> {
+    let cmd = "component.editProperty";
+    let def = comps.iter().find_map(|c| prop_defs(doc, *c).get(name).cloned()).ok_or_else(|| bad(cmd, format!("no property named `{name}`")))?;
+    if new_name.is_none() && get(p, "default").is_none() && get(p, "preferred").is_none() && !SLOT_SETTINGS.iter().any(|k| p.get(k).is_some()) {
+        move_shared_prop(doc, comps, name, index)?;
+        return ok();
+    }
     let preferred = if get(p, "preferred").is_some() {
         if !matches!(def, PropDef::Slot { .. } | PropDef::InstanceSwap { .. }) {
             return Err(bad(cmd, "`preferred` is for instance swap and slot properties"));
@@ -534,7 +574,7 @@ pub(super) fn edit_prop(s: &mut Session, p: &Value) -> Result<Value> {
         None
     };
     let mut new_def = match get(p, "default") {
-        Some(v) => match coerce(cmd, doc, &name, &def, v)? {
+        Some(v) => match coerce(cmd, doc, name, &def, v)? {
             Value::Bool(b) => PropDef::Boolean { default: b },
             Value::String(t) if matches!(def, PropDef::Text { .. }) => PropDef::Text { default: t },
             other => match (&def, id_of(&other)) {
@@ -556,28 +596,56 @@ pub(super) fn edit_prop(s: &mut Session, p: &Value) -> Result<Value> {
     // The main's bound layers show a new text or instance swap default (before a rename, under the
     // name they're bound to now).
     if get(p, "default").is_some() && matches!(new_def, PropDef::Text { .. } | PropDef::InstanceSwap { .. }) {
-        set_value_default(doc, &comps, &name, &prop_default_value(&new_def)).map_err(|m| bad(cmd, m))?;
+        set_value_default(doc, comps, name, &prop_default_value(&new_def)).map_err(|m| bad(cmd, m))?;
     }
-    for c in &comps {
-        let had = prop_defs(doc, *c).contains_key(&name);
+    for c in comps {
+        let had = prop_defs(doc, *c).contains_key(name);
         if !had {
             continue;
         }
-        let key = new_name.clone().unwrap_or(name.clone());
+        let key = new_name.unwrap_or(name).to_string();
         let nd = new_def.clone();
-        set_prop_defs(doc, *c, Some((&name, &key)), |m| {
-            m.remove(&name);
+        set_prop_defs(doc, *c, Some((name, &key)), |m| {
+            m.remove(name);
             m.insert(key.clone(), nd);
         })?;
-        if let Some(nn) = &new_name {
-            rename_prop_refs(doc, *c, &name, Some(nn))?;
+        if let Some(nn) = new_name {
+            rename_prop_refs(doc, *c, name, Some(nn))?;
         }
     }
     // The main's bound layers show the new default.
     if let PropDef::Boolean { default } = new_def {
-        set_boolean_default(doc, &comps, new_name.as_deref().unwrap_or(&name), default);
+        set_boolean_default(doc, comps, new_name.unwrap_or(name), default);
     }
+    move_shared_prop(doc, comps, new_name.unwrap_or(name), index)?;
     ok()
+}
+
+/// Move shared (non-variant) property `name` to place `to`, when given, among the shared
+/// properties of components `comps` (every variant of a set). The new order is worked out once,
+/// from the order the first variant shows (the one the Properties section lists), and every
+/// variant takes it, so the main, all its instances and exports list the same order. Only the
+/// order changes: each variant keeps its own definitions.
+fn move_shared_prop(doc: &mut Document, comps: &[NodeId], name: &str, to: Option<usize>) -> Result<()> {
+    let Some(to) = to else { return Ok(()) };
+    let mut shared: Vec<String> = Vec::new();
+    for c in comps {
+        for (k, d) in prop_list(doc, *c) {
+            if !matches!(d, PropDef::Variant { .. }) && !shared.contains(&k) {
+                shared.push(k);
+            }
+        }
+    }
+    shared.retain(|k| k != name);
+    shared.insert(to.min(shared.len()), name.to_string());
+    for c in comps {
+        if let NodeKind::Component { props, prop_order, .. } = &mut doc.get_mut(*c)?.kind {
+            let variant = ordered_props(props, prop_order).into_iter().filter(|(_, d)| matches!(d, PropDef::Variant { .. })).map(|(k, _)| k.clone());
+            let own = shared.iter().filter(|k| props.contains_key(*k)).cloned();
+            *prop_order = variant.chain(own).collect();
+        }
+    }
+    Ok(())
 }
 
 /// The `component.editProperty` parameters that change a slot's settings.
@@ -713,5 +781,6 @@ pub(crate) fn describe_props(doc: &Document, id: NodeId) -> Value {
     }
     let set = variant_set(doc, comp);
     let conflicts = set.map(|s| variant_conflicts(doc, s)).unwrap_or_default();
-    json!({"component": comp, "set": set, "properties": list, "conflicts": conflicts})
+    let malformed = set.map(|s| malformed_variants(doc, s)).unwrap_or_default();
+    json!({"component": comp, "set": set, "properties": list, "conflicts": conflicts, "malformed": malformed})
 }

@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_doc::color::ColorProfile;
-use figcraft_doc::{Document, ExportColorProfile, ExportFormat, ExportSetting, ExportSize, NodeId, NodeKind, PrintSettings, VdCompat};
+use figcraft_doc::{
+    Document, ExportColorProfile, ExportFormat, ExportSetting, ExportSize, NodeId, NodeKind, PdfImageQuality, PrintSettings, VdCompat,
+};
 use figcraft_engine::cmd::file::export_jobs;
 use serde_json::{Value, json};
 
@@ -207,11 +209,15 @@ pub(crate) fn format_tip(f: ExportFormat) -> Option<&'static str> {
 const VD_COMPAT: [(VdCompat, &str); 3] =
     [(VdCompat::BestEffort, tr_noop("Best effort")), (VdCompat::Exact, tr_noop("Exact only")), (VdCompat::Ignore, tr_noop("Ignore unsupported"))];
 
+/// The PDF image qualities, as the advanced options list them.
+const PDF_QUALITY: [(PdfImageQuality, &str); 3] =
+    [(PdfImageQuality::Low, tr_noop("Low")), (PdfImageQuality::Medium, tr_noop("Medium")), (PdfImageQuality::High, tr_noop("High"))];
+
 /// A setting's advanced options: ignore overlapping layers (`contentsOnly`), include bounding box
 /// for text layers (and for any setting that has it on, so it can be turned off); for SVG outline
 /// text, the id attribute and simplified strokes; for XML (Android Vector Drawable) the id attribute
-/// (as `android:name`) and the compatibility mode; for PNG, JPG and WebP the color profile (`file`
-/// is the document's). Returns the changed option as command params.
+/// (as `android:name`) and the compatibility mode; for PDF the image quality; for PNG, JPG and WebP
+/// the color profile (`file` is the document's). Returns the changed option as command params.
 fn advanced_options(ui: &mut Ui, e: &ExportSetting, text: bool, file: ColorProfile) -> Option<Value> {
     let mut out = None;
     let mut option = |ui: &mut Ui, key: &str, on: bool, label: &str| {
@@ -236,6 +242,16 @@ fn advanced_options(ui: &mut Ui, e: &ExportSetting, text: bool, file: ColorProfi
             let on = e.vd_compat == mode;
             if widgets::radio(ui, on, tr(label)) && !on {
                 out = Some(json!({"vdCompat": mode.key()}));
+            }
+        }
+    }
+    if e.format == ExportFormat::Pdf {
+        ui.add_space(4.0);
+        widgets::label(ui, tr("Image quality"), Tokens::get(ui.ctx()).text_secondary);
+        for (q, label) in PDF_QUALITY {
+            let on = e.pdf_quality == q;
+            if widgets::radio(ui, on, tr(label)) && !on {
+                out = Some(json!({"pdfQuality": q.key()}));
             }
         }
     }

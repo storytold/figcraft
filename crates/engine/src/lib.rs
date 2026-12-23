@@ -132,7 +132,7 @@ mod view_state;
 
 pub use derived::{changed_nodes, normalize};
 pub use doc_state::{DocState, Footprint, History, HistoryEntry, Interaction, PREVIEW_READ_ONLY, Preedit, TextEdit, VersionPreview};
-pub use error::{EngineError, Result, bad};
+pub use error::{EngineError, MESSAGES, Refusal, Result, bad};
 pub use file_views::{FileView, MAX_FILE_VIEWS, PageView};
 pub use prefs::{
     ACCENT_PRESETS, AgentSettings, Clipboard, DEFAULT_ACCENT, DefaultProps, MAX_RECENT_ACTIONS, Prefs, UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_SIZES,
@@ -140,6 +140,9 @@ pub use prefs::{
 };
 pub use session::Forward;
 pub use view_state::ViewState;
+
+/// An event recorded inside a group: kind, document, path, the file it is located at, data.
+type PendingEvent = (String, String, Option<String>, Option<std::path::PathBuf>, Value);
 
 /// The editing session: open documents, the current tool, clipboard and prefs.
 pub struct Session {
@@ -200,8 +203,8 @@ pub struct Session {
     pub tab_groups: tab_groups::TabGroups,
     /// Live agent events (comment changes), shared with the control channel's `events.poll`.
     pub events: Arc<events::EventLog>,
-    /// Events recorded inside a group: (kind, document, path, data).
-    pending_events: Vec<(String, String, Option<String>, Value)>,
+    /// Events recorded inside a group.
+    pending_events: Vec<PendingEvent>,
     /// Each background save still to replace a tab's file (the tab's uid): reverting or closing
     /// the tab shuts its gate, so the file keeps what the tab went back to (`cmd::file::cancel_saves`).
     pub(crate) save_gates: Vec<(u64, std::sync::Weak<std::sync::Mutex<bool>>)>,
@@ -603,6 +606,8 @@ mod library_builtin_tests;
 #[cfg(test)]
 mod library_mode_counts_tests;
 #[cfg(test)]
+mod library_moved_tests;
+#[cfg(test)]
 mod library_path_tests;
 #[cfg(test)]
 mod library_range_styles_tests;
@@ -671,6 +676,8 @@ mod multi_select_depth_tests;
 #[cfg(test)]
 mod nested_override_tests;
 #[cfg(test)]
+mod nested_prop_errors_tests;
+#[cfg(test)]
 mod node_create_tree_tests;
 #[cfg(test)]
 mod node_find_tests;
@@ -720,6 +727,8 @@ mod paste_sibling_tests;
 mod path_read_caps_tests;
 #[cfg(test)]
 mod pdf_print_tests;
+#[cfg(test)]
+mod pdf_quality_tests;
 #[cfg(test)]
 mod pen_end_tests;
 #[cfg(test)]
@@ -796,6 +805,8 @@ mod proto_run_tests;
 mod proto_tail_tests;
 #[cfg(test)]
 mod raw_tests;
+#[cfg(test)]
+mod refusal_keys_tests;
 #[cfg(test)]
 mod rename_content_tests;
 #[cfg(test)]

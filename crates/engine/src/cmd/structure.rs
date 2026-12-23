@@ -147,17 +147,25 @@ pub fn specs() -> Vec<CommandSpec> {
             let id = id
                 .filter(|&id| super::file::can_be_cover(doc, id))
                 .ok_or_else(|| bad("object.setThumbnail", "select a frame, or a section on a board"))?;
-            for n in doc.ids().collect::<Vec<_>>() {
-                if let Some(node) = doc.node(n)
-                    && node.plugin_data.contains_key("figcraft.thumbnail")
-                {
-                    doc.get_mut(n)?.plugin_data.remove("figcraft.thumbnail");
-                }
-            }
+            clear_thumbnail(doc)?;
             let n = doc.get_mut(id)?;
             n.plugin_data.insert("figcraft.thumbnail".into(), format!("{:032x}", n.guid.0));
             ok()
         }),
+        spec!(
+            "object.restoreThumbnail",
+            "Restore default thumbnail",
+            "{}  the file's cover goes back to the first page; the chosen frame stays",
+            true,
+            |s, _| {
+                let doc = s.doc_mut()?;
+                if !doc.ids().any(|id| super::file::is_chosen_cover(doc, id)) {
+                    return Err(EngineError::Disabled("object.restoreThumbnail".into(), "the file has no custom thumbnail".into()));
+                }
+                clear_thumbnail(doc)?;
+                ok()
+            }
+        ),
         spec!("object.rasterize", "Rasterize selection", "{ids?, scale? (default 2)}", true, rasterize),
         spec!("vector.reverse", "Reverse path direction", "{ids?}", true, |s, p| {
             for i in req_targets("vector.reverse", s, p)? {
@@ -385,26 +393,31 @@ fn convert(s: &mut Session, p: &Value, cmd: &'static str, to_frame: bool) -> Res
             n.clip = false;
             continue;
         }
-        let n = doc.get_mut(*i)?;
-        n.kind = NodeKind::Group;
-        (n.layout, n.clip, n.overflow) = (None, false, proto::Overflow::None);
-        n.fills.clear();
-        n.strokes.clear();
-        n.grids.clear();
-        n.guides.clear();
-        n.corners = Corners::default();
-        (n.styles.fill, n.styles.stroke, n.styles.grid) = (None, None, None);
-        // Variables bound to what went would bring it back.
-        n.bound.retain(|k, _| matches!(k.as_str(), "opacity" | "visible"));
-        let kids = n.children.clone();
-        for k in kids {
-            // Out of the flow there is nothing to fill or to be absolute against.
-            doc.get_mut(k)?.child_layout.absolute = false;
-        }
-        figcraft_layout::coherent_sizing(doc, *i);
-        doc.fit_to_children(*i)?;
+        frame_to_group(doc, *i)?;
     }
     Ok(json!({"ids": todo}))
+}
+
+pub(crate) fn frame_to_group(doc: &mut Document, id: NodeId) -> Result<()> {
+    let n = doc.get_mut(id)?;
+    n.kind = NodeKind::Group;
+    (n.layout, n.clip, n.overflow) = (None, false, proto::Overflow::None);
+    n.fills.clear();
+    n.strokes.clear();
+    n.grids.clear();
+    n.guides.clear();
+    n.corners = Corners::default();
+    (n.styles.fill, n.styles.stroke, n.styles.grid) = (None, None, None);
+    // Variables bound to what went would bring it back.
+    n.bound.retain(|k, _| matches!(k.as_str(), "opacity" | "visible"));
+    let kids = n.children.clone();
+    for k in kids {
+        // Out of the flow there is nothing to fill or to be absolute against.
+        doc.get_mut(k)?.child_layout.absolute = false;
+    }
+    figcraft_layout::coherent_sizing(doc, id);
+    doc.fit_to_children(id)?;
+    Ok(())
 }
 
 /// Frames on the page or in a section become sections in place (sections only sit there).
@@ -481,12 +494,17 @@ fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn mask(s: &mut Session, p: &Value) -> Result<Value> {
+    let show_new_masks = s.prefs.show_new_masks;
     let ids = req_targets("object.mask", s, p)?;
     if ids.len() == 1 {
         let doc = s.doc_mut()?;
         let id = ids.first().copied().unwrap_or(NodeId(0));
         let n = doc.get_mut(id)?;
-        n.is_mask = !n.is_mask;
+        if n.is_mask {
+            n.is_mask = false;
+        } else {
+            make_mask(n, show_new_masks);
+        }
         return ok();
     }
     // Every layer a mask already: the toggle takes them all off (the button's Release mask, #3234).
@@ -502,9 +520,16 @@ fn mask(s: &mut Session, p: &Value) -> Result<Value> {
     let gid = id_of(&r["id"]).ok_or_else(|| EngineError::Other("group failed".into()))?;
     let doc = s.doc_mut()?;
     if let Some(first) = doc.get(gid)?.children.first().copied() {
-        doc.get_mut(first)?.is_mask = true;
+        make_mask(doc.get_mut(first)?, show_new_masks);
     }
     Ok(r)
+}
+
+fn make_mask(node: &mut Node, show_new_masks: bool) {
+    if !node.is_mask {
+        node.show_mask |= show_new_masks;
+        node.is_mask = true;
+    }
 }
 
 /// Whether the mask button turns into "Release mask" for `ids`: every one of them is a mask
@@ -1162,6 +1187,15 @@ fn layout_add(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"ids": targets}))
 }
 
+/// Takes the custom thumbnail flag off every layer, including copies of a former cover.
+fn clear_thumbnail(doc: &mut Document) -> Result<()> {
+    let flagged: Vec<NodeId> = doc.ids().filter(|n| doc.node(*n).is_some_and(|node| node.plugin_data.contains_key("figcraft.thumbnail"))).collect();
+    for n in flagged {
+        doc.get_mut(n)?.plugin_data.remove("figcraft.thumbnail");
+    }
+    Ok(())
+}
+
 fn move_to_page(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = req_targets("object.moveToPage", s, p)?;
     let page = req_id("object.moveToPage", p, "page")?;
@@ -1208,8 +1242,14 @@ fn rasterize(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn simplify(s: &mut Session, p: &Value) -> Result<Value> {
     let tol = num_or(p, "tolerance", 0.5).max(0.01);
-    for i in req_targets("vector.simplify", s, p)? {
-        let doc = s.doc_mut()?;
+    let ids = req_targets("vector.simplify", s, p)?;
+    simplify_vectors(s.doc_mut()?, &ids, tol)?;
+    ok()
+}
+
+/// Simplify the target networks on the command's document or the dialog's display copy.
+pub fn simplify_vectors(doc: &mut Document, ids: &[NodeId], tol: f64) -> Result<()> {
+    for &i in ids {
         let n = doc.get_mut(i)?;
         let smoothing = n.corners.smoothing;
         if let NodeKind::Vector { network } = &mut n.kind {
@@ -1267,7 +1307,7 @@ fn simplify(s: &mut Session, p: &Value) -> Result<Value> {
             *network = net.into();
         }
     }
-    ok()
+    Ok(())
 }
 
 fn offset_path(s: &mut Session, p: &Value) -> Result<Value> {

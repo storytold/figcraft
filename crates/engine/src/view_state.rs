@@ -93,6 +93,12 @@ impl ViewState {
         let z = self.zoom.max(1e-9);
         (self.cx - self.vw / 2.0 / z, self.cy - self.vh / 2.0 / z)
     }
+    /// The part of the page the viewport shows.
+    pub fn page_rect(&self) -> figcraft_geom::Rect {
+        let z = self.zoom.max(1e-9);
+        let (x, y) = self.origin();
+        figcraft_geom::Rect::new(x, y, x + self.vw / z, y + self.vh / z)
+    }
     pub fn set_zoom_at(&mut self, zoom: f64, anchor: (f64, f64)) {
         let z = if zoom.is_finite() { zoom.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM) } else { self.zoom };
         let old = self.zoom.max(1e-9);
