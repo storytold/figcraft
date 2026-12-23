@@ -15,7 +15,7 @@ use figcraft_doc::{HConstraint, Sizing, VConstraint};
 pub(super) fn overlays(app: &FigApp, painter: &egui::Painter, t: &Tokens) -> Vec<(NodeId, [Point; 4])> {
     let mut labels = Vec::new();
     let Ok(ds) = app.session.ds() else { return labels };
-    let doc = ds.doc.clone();
+    let doc = app.canvas.simplify.as_ref().map_or_else(|| ds.doc.clone(), |preview| preview.shown.clone());
     let page = ds.page;
     let sel = ds.selection.clone();
     let zoom = ds.view.zoom;
@@ -103,6 +103,7 @@ pub(super) fn overlays(app: &FigApp, painter: &egui::Painter, t: &Tokens) -> Vec
     // The selection's size label, which measurement labels keep clear of.
     let mut size_label = None;
     if let Some(ve) = ds.vector_edit.clone()
+        && !app.simplify_freezes_points()
         && let Some(o) = figcraft_engine::vectoredit::overlay(&doc, &ve)
     {
         // The Variable width tool shows width points in place of the path's points.
@@ -505,6 +506,10 @@ fn selection_overlay(
     sel: &[NodeId],
     zoom: f64,
 ) -> Option<Rect> {
+    // A scale drag can advance several times before its pixels arrive. Draw the frame
+    // and handles from the same snapshot as the fill.
+    let active_scale = app.session.tool.overlay.scale;
+    let doc = super::scale_handle_doc(app).unwrap_or(doc);
     let mut size_label = None;
     let (geo, shift, page_shift) = shown_geometry(app, painter, ds, doc, sel);
     let col = geo.col;
@@ -533,7 +538,11 @@ fn selection_overlay(
         // A selected connector's handles are its two ends (drag one onto another object).
         let connector = figcraft_engine::board::selected_connector_ends(doc, sel).map(|(_, ends)| ends);
         let mut label = if is_line { fmt(w) } else { dimensions_label(doc, sel, w, h) };
-        let scale = app.session.tool.overlay.scale;
+        let scale = if Arc::ptr_eq(doc, &ds.doc) {
+            active_scale
+        } else {
+            app.canvas.tex_scale.filter(|hint| active_scale.is_some_and(|active| active.gesture == hint.gesture))
+        };
         if let Some(hint) = scale {
             label = format!("{label} · {}x", fmt(hint.factor.abs()));
         }
@@ -591,6 +600,7 @@ fn selection_overlay(
         if app.session.tool.tool == ToolId::Scale {
             // The point that stays put: the dragged pivot, else the anchor.
             let pivot = scale
+                .or(active_scale)
                 .map(|h| Point::new(h.pivot[0], h.pivot[1]))
                 .or_else(|| figcraft_engine::tools::scale_anchor_point(doc, sel, app.session.tool.scale_anchor));
             if let Some(p) = pivot {
@@ -673,7 +683,7 @@ fn pen_overlay(app: &FigApp, painter: &egui::Painter, zoom: f64) {
             }
         } else {
             for [x0, y0, x1, y1] in &ov.pen_handles {
-                bezier_handle(painter, app.to_screen(*x0, *y0), app.to_screen(*x1, *y1), 3.5, Color32::WHITE);
+                bezier_handle(painter, app.to_screen(*x0, *y0), app.to_screen(*x1, *y1), 3.5, false);
             }
             for p in &pts {
                 painter.circle_filled(*p, 3.5, Color32::WHITE);
@@ -841,7 +851,7 @@ fn constraint_lines(app: &FigApp, painter: &egui::Painter, ds: &figcraft_engine:
 fn pill(painter: &egui::Painter, at: Pos2, align: Align2, text: String, col: Color32) -> Rect {
     let galley = painter.layout_no_wrap(text, semibold(11.0), Color32::WHITE);
     let r = align.anchor_size(at, galley.size() + vec2(8.0, 4.0));
-    painter.rect_filled(r, CornerRadius::same(3), crate::theme::under_white(col));
+    painter.rect_filled(r, CornerRadius::same(3), crate::theme::under_white(&crate::theme::Tokens::get(painter.ctx()), col));
     painter.galley(r.min + vec2(4.0, 2.0), galley, Color32::WHITE);
     r
 }
@@ -912,11 +922,11 @@ fn width_overlay(app: &FigApp, painter: &egui::Painter, doc: &Document, ve: &fig
             painter.circle_filled(e, r, Color32::WHITE);
             painter.circle_stroke(e, r, stroke(col, 1.0));
         }
-        let on = !ghost && ve.width_point == Some(h.index);
         let hovered = !ghost && hover == Some(WHit::Point { index: h.index });
         let r = if hovered { 5.0 } else { 4.0 };
-        painter.circle_filled(c, r, if on { accent(painter) } else { Color32::WHITE });
-        painter.circle_stroke(c, r, stroke(col, 1.0));
+        let (fill, edge) = point_look(painter, !ghost && ve.width_point == Some(h.index));
+        painter.circle_filled(c, r, fill);
+        painter.circle_stroke(c, r, stroke(col, edge));
     };
     for h in width_handles(doc, ve, zoom) {
         draw(&h, false);
@@ -928,12 +938,20 @@ fn width_overlay(app: &FigApp, painter: &egui::Painter, doc: &Document, ve: &fig
     }
 }
 
+/// The fill and the outline's width of a vector point or handle, `on` when selected: a selected one
+/// is filled ([`crate::theme::selected_point`]) and takes a heavier outline, so it shows apart from
+/// the white ones by more than colour (a near-white accent fills it close to white).
+fn point_look(painter: &egui::Painter, on: bool) -> (Color32, f32) {
+    if on { (crate::theme::selected_point(accent(painter)), 2.0) } else { (Color32::WHITE, 1.0) }
+}
+
 /// A bezier handle from its anchor `v` to its end `e` (screen points): the line, and a dot of
-/// radius `r` filled with `fill` (vector edit mode and the Pen draw them alike).
-fn bezier_handle(painter: &egui::Painter, v: Pos2, e: Pos2, r: f32, fill: Color32) {
+/// radius `r`, `on` when selected (vector edit mode and the Pen draw them alike).
+fn bezier_handle(painter: &egui::Painter, v: Pos2, e: Pos2, r: f32, on: bool) {
+    let (fill, edge) = point_look(painter, on);
     painter.line_segment([v, e], stroke(accent(painter), 1.0));
     painter.circle_filled(e, r, fill);
-    painter.circle_stroke(e, r, stroke(accent(painter), 1.0));
+    painter.circle_stroke(e, r, stroke(accent(painter), edge));
 }
 
 /// Vector edit mode: a layer's segments, handles and points (`points`) with its `hover`ed part, the
@@ -984,16 +1002,16 @@ fn vector_overlay(
     for h in &o.handles {
         let hovered = hover == Some(VHit::Handle { seg: h.seg, start: h.start });
         let on = o.selected_handles.contains(&(h.seg, h.start));
-        bezier_handle(painter, sp(&h.vertex), sp(&h.handle), if hovered { 4.5 } else { 3.5 }, if on { accent(painter) } else { Color32::WHITE });
+        bezier_handle(painter, sp(&h.vertex), sp(&h.handle), if hovered { 4.5 } else { 3.5 }, on);
     }
     for (i, v) in o.vertices.iter().enumerate() {
         let p = sp(v);
         let hovered = matches!(hover, Some(VHit::Vertex { index }) if index == i);
         let size = if hovered { 9.0 } else { 7.0 };
         let r = Rect::from_center_size(p, vec2(size, size));
-        let on = o.selected_vertices.contains(&i);
-        painter.rect_filled(r, CornerRadius::same(5), if on { accent(painter) } else { Color32::WHITE });
-        painter.rect_stroke(r, CornerRadius::same(5), stroke(accent(painter), 1.0), StrokeKind::Inside);
+        let (fill, edge) = point_look(painter, o.selected_vertices.contains(&i));
+        painter.rect_filled(r, CornerRadius::same(5), fill);
+        painter.rect_stroke(r, CornerRadius::same(5), stroke(accent(painter), edge), StrokeKind::Inside);
         if o.anchor == Some(i) {
             painter.circle_stroke(p, 7.5, stroke(accent(painter), 1.0));
         }

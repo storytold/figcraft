@@ -604,6 +604,29 @@ fn a_raised_footnote_marker_stays_raised_through_a_fig_round_trip() {
     assert_eq!(positions_of(&td), [none, none, none, sup, sub, sub, sub, sup]);
 }
 
+#[test]
+fn letter_case_survives_beside_raised_runs_through_a_fig_round_trip() {
+    // The positions are read through the case field (#3933): each text and run keeps its own case.
+    let mut doc = sample();
+    let text = doc.ids().find(|id| doc.node(*id).is_some_and(|n| n.kind.text().is_some())).unwrap();
+    if let Some(NodeKind::Text(td)) = doc.node_mut(text).map(|n| &mut n.kind) {
+        *td = TextData::new("abcdefgh").into();
+        td.style.case = TextCase::Upper;
+        let run = |start, end, style: TextStyle| StyleRun { start, end, style };
+        td.runs = vec![
+            run(0, 3, TextStyle { position: TextPosition::Superscript, ..td.style.clone() }),
+            run(4, 7, TextStyle { case: TextCase::Lower, ..td.style.clone() }),
+        ];
+    }
+    let (bytes, _) = export(&doc, None).unwrap();
+    let td = imported_text(&import(&bytes, "x").unwrap().0);
+    let (none, sup) = (TextPosition::None, TextPosition::Superscript);
+    assert_eq!(positions_of(&td), [sup, sup, sup, none, none, none, none, none]);
+    let (upper, lower) = (TextCase::Upper, TextCase::Lower);
+    let cases: Vec<_> = (0..td.char_count()).map(|i| td.style_at(i).case).collect();
+    assert_eq!(cases, [upper, upper, upper, upper, lower, lower, lower, upper]);
+}
+
 /// A text layer of a file written in code: `base` its own position, `rows` its style-override
 /// table (`styleID`, position) and `ids` the style of each character.
 fn positioned(chars: &str, base: Option<&'static str>, rows: &[(u64, Option<&'static str>)], ids: &[u64]) -> TextData {

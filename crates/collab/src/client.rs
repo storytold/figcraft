@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use figcraft_doc::{Document, ImageData, NodeId};
 
-use crate::change::{Change, Prop, strip_guid_changes};
+use crate::change::{Change, Prop, Reads};
 use crate::history::{BACK, BatchKind, FWD, Notice, Step, Touches};
 use crate::message::{
     Accepted, Access, BranchReq, BranchVersionReq, CatchUp, ClientMsg, Hello, ImageRef, PROTOCOL, Peer, Presence, Processed, Resume, ServerMsg,
@@ -72,6 +72,10 @@ pub struct Client {
     /// (an older server never does, a restart resets it), outgoing batches leave the token
     /// properties out, as the server leaves them out for peers that don't announce `node-guid`.
     server_reads_guid: bool,
+    /// Whether the server said it reads groups' repeats ([`Signal::REPEAT`]): until it does,
+    /// outgoing messages leave the repeat properties out (an older server couldn't decode them),
+    /// and the app refuses repeat edits ([`server_reads_repeat`](Self::server_reads_repeat)).
+    server_reads_repeat: bool,
 }
 
 /// The document a catch-up with the whole document carries (a snapshot, a delta snapshot, or a lean
@@ -154,7 +158,7 @@ impl Client {
 
     /// Start from the server's `Welcome` (which must carry a snapshot).
     pub fn join(welcome: ServerMsg) -> Result<Client, Error> {
-        let ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret, guid_capable } = welcome else {
+        let ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret, guid_capable, repeat_capable } = welcome else {
             return Err(Error::Protocol("expected a welcome with the document".into()));
         };
         let Some(mut confirmed) = whole(catch_up)? else {
@@ -186,6 +190,9 @@ impl Client {
             // The welcome itself carries the capability: applied atomically at join, before
             // any flush on this connection can race a separate signal.
             server_reads_guid: guid_capable,
+            // Likewise for repeats (an older server's welcome doesn't say it; a server of this
+            // build also says it with a signal after the welcome, [`Signal::REPEAT`]).
+            server_reads_repeat: repeat_capable,
         })
     }
 
@@ -458,15 +465,29 @@ impl Client {
         self.server_reads_guid = true;
     }
 
+    /// The server said it reads groups' repeats ([`Signal::REPEAT`]), as
+    /// [`note_server_reads_guid`](Self::note_server_reads_guid) says it for tokens.
+    pub fn note_server_reads_repeat(&mut self) {
+        self.server_reads_repeat = true;
+    }
+
+    /// Whether the server said it reads groups' repeats: until then a repeat edit couldn't reach
+    /// it (and the others), so the app refuses one.
+    pub fn server_reads_repeat(&self) -> bool {
+        self.server_reads_repeat
+    }
+
     /// `msg` as this client may send it to its server: until the server said it reads layer
-    /// tokens, token properties are stripped from every change-carrying message — document
-    /// batches ([`flush`](Self::flush) included), branch create/edit/update diffs and
-    /// branch-version saves alike — as the server strips them for peers that don't announce
-    /// `node-guid`. Everything else goes whole.
+    /// tokens (or groups' repeats), those properties are stripped from every change-carrying
+    /// message — document batches ([`flush`](Self::flush) included), branch create/edit/update
+    /// diffs and branch-version saves alike — as the server strips them for peers that don't
+    /// announce `node-guid` (or `repeat`). Everything else goes whole.
     pub fn outgoing(&self, msg: ClientMsg) -> ClientMsg {
-        if self.server_reads_guid {
+        let reads = Reads { node_guid: self.server_reads_guid, repeat: self.server_reads_repeat, ..Reads::ALL };
+        if reads == Reads::ALL {
             return msg;
         }
+        let strip_guid_changes = |changes: Vec<Change>| reads.keep(changes);
         match msg {
             ClientMsg::Changes { base_seq, batch_id, changes } => ClientMsg::Changes { base_seq, batch_id, changes: strip_guid_changes(changes) },
             ClientMsg::Branch(mut req) => {
@@ -595,6 +616,7 @@ impl Client {
     pub fn disconnect(&mut self) {
         self.online = false;
         self.server_reads_guid = false;
+        self.server_reads_repeat = false;
     }
 
     /// The first message of a new connection after [`disconnect`](Self::disconnect): `hello`
@@ -649,6 +671,11 @@ impl Client {
                 self.server_reads_guid = true;
                 Ok(Vec::new())
             }
+            // Likewise groups' repeats.
+            ServerMsg::Signal { signal, .. } if signal.kind == Signal::READY && signal.text == Signal::REPEAT => {
+                self.server_reads_repeat = true;
+                Ok(Vec::new())
+            }
             // Cursor chat, spotlights, what a server says about its hosting and library notices
             // are the app's (the transport hands them over).
             // Images are the transport's: it fills them into a lean welcome.
@@ -657,6 +684,7 @@ impl Client {
             | ServerMsg::Signal { .. }
             | ServerMsg::Hosting(_)
             | ServerMsg::HostingGuid(_)
+            | ServerMsg::HostingWith(..)
             | ServerMsg::Reported { .. }
             | ServerMsg::Resolved { .. }
             | ServerMsg::Branches(_)
@@ -664,12 +692,25 @@ impl Client {
             | ServerMsg::LibraryPublished { .. }
             | ServerMsg::BranchVersion(_) => Ok(Vec::new()),
             ServerMsg::Welcome { .. } if self.online => Err(Error::Protocol("already joined".into())),
-            ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret, guid_capable } => {
+            ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret, guid_capable, repeat_capable } => {
                 if session != self.session || client_id != self.id {
-                    return self.restart(ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret, guid_capable });
+                    return self.restart(ServerMsg::Welcome {
+                        session,
+                        client_id,
+                        seq,
+                        catch_up,
+                        processed,
+                        peers,
+                        access,
+                        secret,
+                        guid_capable,
+                        repeat_capable,
+                    });
                 }
-                // The welcome's own capability applies before the rejoin flushes queued batches.
+                // The welcome's own capabilities apply before the rejoin flushes queued batches:
+                // a repeat edit queued while the connection was down goes out whole.
                 self.server_reads_guid = guid_capable;
+                self.server_reads_repeat = repeat_capable;
                 self.secret = secret;
                 self.access = access;
                 self.rejoin(seq, catch_up, &processed, peers, recompute)
@@ -851,8 +892,11 @@ impl Client {
         let limit = self.history_limit;
         // No flag preservation here: the welcome itself carries this connection's capability
         // (applied by `join` before anything flushes), and a disconnect already cleared the
-        // old connection's, so a rolled-back server's welcome read as incapable stands.
+        // old connection's, so a rolled-back server's welcome read as incapable stands. A
+        // repeat capability that came by a signal on this same connection is kept too.
+        let repeat = self.server_reads_repeat;
         *self = Client::join(welcome)?;
+        self.server_reads_repeat |= repeat;
         self.notices = notices;
         self.history_limit = limit;
         if lost > 0 {

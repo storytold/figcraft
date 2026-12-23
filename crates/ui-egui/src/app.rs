@@ -62,10 +62,13 @@ impl FigApp {
             monitors_ppp: None,
             restore: crate::restore::Restore::default(),
             pending_dialog: None,
+            dialog_front: None,
             ui_context: None,
             automation_roots: None,
             #[cfg(not(target_arch = "wasm32"))]
             agents: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            in_app_folders: Default::default(),
             control_input_doc: None,
             control_synthetic: false,
             input_acks: Vec::new(),
@@ -163,7 +166,12 @@ impl FigApp {
         self.ui.dark = dark;
         // New files take the theme's page colour (existing pages keep theirs).
         self.session.set_ui_dark(dark);
-        theme::apply_with(ctx, if dark { theme::Tokens::dark() } else { theme::Tokens::light() }, self.reduce_motion());
+        let tokens = if dark { theme::Tokens::dark() } else { theme::Tokens::light() };
+        let mut tokens = tokens.with_accent(theme::accent_color(&self.session.prefs.accent));
+        if !self.session.prefs.tool_foreground.is_empty() {
+            tokens.tool_foreground = theme::accent_color(&self.session.prefs.tool_foreground);
+        }
+        theme::apply_with(ctx, tokens, self.reduce_motion());
         if self.worker.is_none() {
             self.worker = Some(render_worker::Worker::new(ctx.clone()));
         }
@@ -257,6 +265,7 @@ impl FigApp {
         // The Comments panel says again which row the pointer is over, if it shows at all.
         self.ui.comments.panel_hover = None;
         self.frame(ui);
+        crate::board_mention::forget_closed(self);
         windows::quit_key(&ctx);
         windows::settle(self, &ctx, files);
         if self.session.prefs != prefs {
@@ -319,6 +328,8 @@ impl FigApp {
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
+        crate::chat::publish_model(self);
+        #[cfg(not(target_arch = "wasm32"))]
         crate::chat::shortcut(self, &ctx);
         // A field that had the keyboard when the frame began keeps its keys from the shortcuts
         // even if it lets go during the frame (Enter commits it), or as it began (egui drops the
@@ -330,12 +341,19 @@ impl FigApp {
         let paste = shortcuts::paste_events(self, &ctx);
         // A dialog that closed acts first, in the window it was opened from.
         self.poll_dialog(&ctx);
+        // A GIF made for a download takes a step a frame.
+        crate::menus::poll_gif_export(self);
         #[cfg(not(target_arch = "wasm32"))]
         crate::design_paste::poll(self);
+        // An overlay background scrub whose row went away last frame is its own undo step before
+        // this frame's requests and keys edit or undo.
+        crate::proto_panel::finish_lost_scrub(self, &ctx, false);
         // Control requests run first so their results reflect this frame.
         crate::control::drain(self, &ctx);
         windows::requests(self, &ctx);
         selection_spacing::sync(self, &ctx);
+        // Before any click handler can change the file, page, selection or tab under it.
+        crate::right::paints::commit_range_opacity(self, ui);
         let doc_uid = self.session.ds().ok().map(|d| d.uid);
         let cur_sel = self.session.selection().to_vec();
         widgets::update_selection_snapshot(&ctx, doc_uid, cur_sel);
@@ -353,6 +371,8 @@ impl FigApp {
         self.sync_dev_mode();
         self.end_pen_outside_design();
         tabs::relink_presents(self);
+        // A library style followed from another window opens in this window's editor.
+        style_picker::leave_for_requested(self, &ctx);
         // A window that only presents has no tabs to go to (crate::view_only).
         let view_only = self.ui.view_only.is_some();
         // An embed of a file's canvas: the editor below draws it, its interface hidden.
@@ -501,12 +521,14 @@ impl FigApp {
                         LeftTab::Plugins => i18n::tr("Plugins"),
                         LeftTab::Agent => i18n::tr("Agent"),
                         LeftTab::Icons => i18n::tr("Icons"),
+                        LeftTab::Shapes => i18n::tr("More shapes"),
                     };
                     a11y::region(&mut self.ui.nav, ui, a11y::Region::Layers, egui::accesskit::Role::Pane, label);
                     self.above_toolbar(ui, bar, layers::left_panel)
                 });
         }
         self.ui.right_panel_rect = None;
+        self.ui.proto_editor_rect = None;
         self.ui.variant_preview.clear();
         // Set again only by a Design panel that draws the button, so another tab's press dismisses.
         self.ui.layout_settings_button = None;
@@ -592,6 +614,9 @@ impl FigApp {
             live::dialog_keys(self, &ctx);
             super::shortcuts_panel::keys(self, &ctx);
             dialogs::keys(self, &ctx);
+            // The editor may have closed under a scrub this frame (a press on the canvas), or the
+            // interface been hidden: the panels drew its row this frame if it still shows.
+            crate::proto_panel::finish_lost_scrub(self, &ctx, true);
             shortcuts::handle_input(self, &ctx, typing, paste, ime_input, field_save);
             menus::popups(self, &ctx);
             variable_ui::picker(self, &ctx);
@@ -644,7 +669,7 @@ pub(crate) fn right_tab_label(tab: RightTab) -> &'static str {
 }
 
 impl FigApp {
-    /// The page evaluated at the playhead while Motion is open, so the renderer previews the
+    /// The Simplify preview or current page, evaluated at the playhead while Motion is open to preview the
     /// animation. The result is cached per document revision, page and playhead: the renderer
     /// recognises what it draws by the document's pointer, so an unchanged preview must hand back
     /// the same one.
@@ -653,10 +678,10 @@ impl FigApp {
     /// undo all see the real document, so a gesture that starts while the preview is on cannot
     /// record evaluated values. Only the pixels are previewed.
     pub(crate) fn preview_document(&mut self) -> Option<Arc<figcraft_doc::Document>> {
-        // The preview is a picture, not an edit: nothing it draws can reach the document.
+        let simplified = self.simplify_preview();
         if !self.ui.motion_open {
             self.ui.motion.preview = None;
-            return None;
+            return simplified;
         }
         let (uid, revision, page) = {
             let ds = self.session.ds().ok()?;
@@ -668,10 +693,10 @@ impl FigApp {
         {
             return Some(doc.clone());
         }
-        let doc = self.session.doc().ok()?;
+        let doc = simplified.as_deref().unwrap_or(self.session.doc().ok()?);
         if figcraft_doc::anim::motion::animated_nodes(doc, page).is_empty() {
             self.ui.motion.preview = None;
-            return None;
+            return simplified;
         }
         let measure = figcraft_engine::cmd::animation::LaidOutText;
         let evaluated = Arc::new(figcraft_doc::anim::motion::evaluate_measured(doc, page, self.ui.motion.playhead_ms, &measure));

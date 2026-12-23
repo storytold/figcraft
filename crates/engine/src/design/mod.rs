@@ -33,14 +33,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "design.audit",
             "Check design",
-            "{scope?: selection|page|document (default: selection when something is selected, else page), ids?: [layer ids] (instead of scope), rules?: [rule ids], minSeverity?: low|medium|high (default low), preset?: recommended|strict|accessibility (default: the file's), modes?: {collection: mode} (resolve bound colours in these variable modes; the contrast check uses them), limit?: 1000-1000000 (nodes before the report says truncated; default 50000)} → {preset, grid, modes?, scope, score, counts: {high, medium, low}, byRule: {rule: count}, nodes, limit, findings: [{rule, severity, node, path, message, fixable, suggestion?}], truncated, unchecked: [{rule, reason, layers?}]}  reads the design and reports the AI-slop tells; changes nothing (unchecked names the rules the run could not check: truncated, or a measure cap)",
+            "{scope?: selection|page|document (default: selection when something is selected, else page), ids?: [layer ids] (instead of scope), rules?: [rule ids], minSeverity?: low|medium|high (default low), preset?: recommended|strict|accessibility (default: the file's), modes?: {collection: mode} (resolve bound colours in these variable modes; the contrast check uses them), limit?: 1000-1000000 (nodes before the report says truncated; default 50000)} → {preset, grid, modes?, scope, score, counts: {high, medium, low}, byRule: {rule: count}, nodes, limit, findings: [{rule, severity, node, path, message, fixable, suggestion?}], truncated, unchecked: [{rule, reason, layers?}], note?}  reads the design and reports the AI-slop tells; changes nothing (unchecked names the rules the run could not check: truncated, or a measure cap; note says when only the selection or `ids` were checked)",
             false,
             audit_cmd
         ),
         spec!(
             "design.fix",
             "Fix design",
-            "{scope?: selection|page|document (default: selection when something is selected, else page), ids?: [layer ids] (instead of scope), rules?: [rule ids], preset?: recommended|strict|accessibility (default: the file's), exact?: bool (with ids: repair only findings on those layers, not their descendants), limit?: 1000-1000000 (nodes the walk looks at; default 50000), dryRun?: bool (default false)} → {scope, dryRun, changed, skipped, byRule, before: {score, counts, nodes, findings}, after: {score, counts, nodes, findings}}  repairs the findings marked fixable in one undo step; content, naming and gradients are left alone",
+            "{scope?: selection|page|document (default: selection when something is selected, else page), ids?: [layer ids] (instead of scope), rules?: [rule ids], preset?: recommended|strict|accessibility (default: the file's), exact?: bool (with ids: repair only findings on those layers, not their descendants), limit?: 1000-1000000 (nodes the walk looks at; default 50000), dryRun?: bool (default false)} → {scope, dryRun, changed, skipped, byRule, before: {score, counts, nodes, findings, unchecked}, after: {score, counts, nodes, findings, unchecked}}  repairs the findings marked fixable in one undo step; content, naming and gradients are left alone (unchecked names the rules a measure cap or the node limit left partly unchecked, as in design.audit)",
             true,
             fix_cmd
         ),
@@ -434,7 +434,7 @@ pub(crate) fn scope_of(s: &Session, cmd: &str, p: &Value) -> Result<(String, Vec
             let path = anchor.map(|id| node_label(doc, id)).unwrap_or_default();
             (roots, "document", anchor, path)
         }
-        Some(other) => return Err(bad(cmd, format!("`scope` must be selection, page or document, not `{other}`"))),
+        Some(other) => return Err(bad_scope(cmd, other)),
     };
     Ok((label.to_string(), roots, anchor, path))
 }
@@ -448,7 +448,7 @@ fn selection_scope(doc: &Document, selection: &[NodeId]) -> (Vec<NodeId>, &'stat
 
 fn scope_arg(cmd: &str, p: &Value) -> Result<Option<String>> {
     let Some(v) = params::get(p, "scope") else { return Ok(None) };
-    let Value::String(s) = v else { return Err(bad(cmd, "`scope` must be a string")) };
+    let Value::String(s) = v else { return Err(bad_scope(cmd, &v.to_string())) };
     let s = s.trim().to_ascii_lowercase();
     if s.is_empty() {
         return Ok(None);
@@ -457,11 +457,12 @@ fn scope_arg(cmd: &str, p: &Value) -> Result<Option<String>> {
     if s == "file" {
         return Ok(Some("document".into()));
     }
-    if matches!(s.as_str(), "selection" | "page" | "document") {
-        Ok(Some(s))
-    } else {
-        Err(bad(cmd, format!("`scope` must be selection, page or document, not `{s}`")))
-    }
+    if matches!(s.as_str(), "selection" | "page" | "document") { Ok(Some(s)) } else { Err(bad_scope(cmd, &s)) }
+}
+
+/// A `scope` that names none of the three; a layer or page id is what `ids` takes.
+fn bad_scope(cmd: &str, s: &str) -> crate::EngineError {
+    bad(cmd, format!("`scope` must be selection, page or document, not `{s}`; to check particular layers or a page by id, pass them as `ids`"))
 }
 
 fn severity_arg(cmd: &str, p: &Value) -> Result<Severity> {

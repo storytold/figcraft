@@ -55,7 +55,8 @@ mod variants;
 
 pub(crate) use cycles::RelinkGraph;
 pub use cycles::{
-    break_component_cycles, check_component_cycles, component_cycle, contains_itself_error, cycle_text, new_cycle, would_contain_itself,
+    break_component_cycles, check_component_cycles, component_cycle, contains_itself_error, cycle_text, new_cycle, swap_cycle_filter,
+    would_contain_itself,
 };
 pub(crate) use diff::keep_inherited_overrides;
 pub use diff::{diff_groups, property_owners, set_boolean_default, set_value_default, variable_groups};
@@ -63,7 +64,7 @@ pub use guard::{check_override_edit, check_slot_edit, check_structure_edit, refu
 pub use instances::{PROP_BINDING, copy_in_file, create_instance, create_instance_at, mains_to_instances, sync_instance};
 pub(crate) use instances::{copy_group, path_map};
 pub use map::{MapEntry, NO_DESCRIPTION, NO_DOCS_URL, dependency_map};
-pub use multi_edit::{VariantEdit, mirror_variant_edits};
+pub use multi_edit::{VariantEdit, in_variant, mirror_variant_edits, variant_counterparts};
 pub use patch::sync_after_edit;
 #[cfg(test)]
 pub(crate) use patch::{FULL_REBUILD, PATCHED};
@@ -72,7 +73,8 @@ use rebase::RebaseSources;
 pub use rebase::{MainPaths, rebase_instance, rebase_instance_with};
 pub use sync::keep_text_overrides;
 pub use variants::{
-    default_variant, exposed_copies, find_variant, mirror_issues, variant_conflicts, variant_name, variant_options, variant_props, variants_with,
+    default_variant, exposed_copies, find_variant, find_variant_keeping, malformed_variants, mirror_issues, variant_conflicts, variant_name,
+    variant_options, variant_props, variants_with,
 };
 
 /// Nesting limit for instances inside instances.
@@ -290,26 +292,50 @@ pub fn variant_set(doc: &Document, component: NodeId) -> Option<NodeId> {
     doc.node(component).and_then(|c| c.parent).filter(|p| doc.node(*p).is_some_and(|n| matches!(n.kind, NodeKind::ComponentSet { .. })))
 }
 
+/// The source of a note when displaying both descriptions of a variant.
+#[derive(Clone, Copy)]
+pub enum NoteSource {
+    Set,
+    Variant,
+}
+
 /// The description and documentation link shown for `id` (trimmed, empty when none): a component's
-/// or set's own, an instance's main component's. A variant without one takes its set's, each on
-/// its own.
+/// or set's own, an instance's main component's. A variant's link comes before its set's. A
+/// variant shows its set's description and its own, each under its role and layer name ("Set
+/// Button: …"), set first; with only one of them (or both the same), that one unlabelled.
 pub fn component_docs(doc: &Document, id: NodeId) -> (String, String) {
+    component_docs_with_labels(doc, id, |source, name, note| match source {
+        NoteSource::Set => format!("Set {name}: {note}"),
+        NoteSource::Variant => format!("Variant {name}: {note}"),
+    })
+}
+
+/// As [`component_docs`], using the caller's label format for distinct set and variant notes.
+pub fn component_docs_with_labels(doc: &Document, id: NodeId, label: impl Fn(NoteSource, &str, &str) -> String) -> (String, String) {
     let main = match doc.node(id).map(|n| &n.kind) {
         Some(NodeKind::Instance { component, .. }) => *component,
         _ => id,
     };
-    let (mut description, mut url) = (String::new(), String::new());
+    let mut notes = Vec::new();
+    let mut url = String::new();
     let set = doc.node(main).filter(|n| matches!(n.kind, NodeKind::Component { .. })).and_then(|_| variant_set(doc, main));
     for c in [Some(main), set].into_iter().flatten() {
         let Some(n) = doc.node(c) else { continue };
         let (NodeKind::Component { description: d, .. } | NodeKind::ComponentSet { description: d }) = &n.kind else { continue };
-        if description.is_empty() {
-            description = d.trim().to_string();
+        let d = d.trim();
+        if !d.is_empty() && notes.iter().all(|(_, _, o)| *o != d) {
+            // Names can match, so the role tells the family-wide note from the variant's.
+            let role = if c == main { NoteSource::Variant } else { NoteSource::Set };
+            notes.insert(0, (role, n.name.trim(), d));
         }
         if url.is_empty() {
             url = n.docs_url().trim().to_string();
         }
     }
+    let description = match notes.as_slice() {
+        [(_, _, d)] => d.to_string(),
+        _ => notes.iter().map(|(role, name, d)| label(*role, name, d)).collect::<Vec<_>>().join("\n\n"),
+    };
     (description, url)
 }
 
@@ -330,6 +356,18 @@ pub fn default_props(comp: &Node) -> BTreeMap<String, Value> {
         }
     }
     out
+}
+
+/// The instance after a swap: keep existing values by name and fill missing values from the new main.
+pub(crate) fn swapped_kind(doc: &Document, instance: NodeId, main: NodeId) -> Option<NodeKind> {
+    let NodeKind::Instance { props, .. } = &doc.node(instance)?.kind else { return None };
+    let mut values = doc.node(main).map(default_props).unwrap_or_default();
+    for (name, value) in &mut values {
+        if let Some(old) = props.get(name) {
+            value.clone_from(old);
+        }
+    }
+    Some(NodeKind::Instance { component: main, props: values })
 }
 
 /// Component `c`'s property definitions, in the order they show ([`figcraft_doc::ordered_props`]).

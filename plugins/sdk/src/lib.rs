@@ -93,10 +93,12 @@ pub struct Widget {
     pub timer: Option<String>,
 }
 
-/// A button pressed, a value changed or (API 10) a named image clicked in the plugin's panel.
+/// A panel control interaction or (API 16) a batch of editor changes.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Event {
-    /// The control's name.
+    /// Editor changes coalesced into this callback (API 16): selection, page or document.
+    pub changes: Vec<String>,
+    /// The control's name (empty for editor changes).
     pub control: String,
     /// A field's new value (null for a button or an image).
     pub value: Value,
@@ -113,6 +115,14 @@ impl Input {
             params: v.get("params").cloned().unwrap_or(Value::Null),
             selection: ids(v.get("selection")),
             event: v.get("event").map(|e| Event {
+                changes: e
+                    .get("changes")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect(),
                 control: e.get("control").and_then(Value::as_str).unwrap_or_default().to_string(),
                 value: e.get("value").cloned().unwrap_or(Value::Null),
                 values: v.get("values").cloned().unwrap_or(Value::Null),
@@ -161,7 +171,53 @@ pub fn call(command: &str, params: &Value) -> Result<Value> {
     if status != 0 {
         return Err(reply);
     }
-    serde_json::from_str(&reply).map_err(|e| format!("`{command}` returned {e}"))
+    decode_reply(command, &reply)
+}
+
+/// A depth-64 node tree uses two JSON containers per level (the node and its children).
+/// Keep a finite budget even when opting out of serde_json's default recursion limit.
+const NODE_REPLY_NESTING: usize = 160;
+
+fn decode_reply(command: &str, reply: &str) -> Result<Value> {
+    if command != "node.get" {
+        return serde_json::from_str(reply).map_err(|e| format!("`{command}` returned {e}"));
+    }
+
+    // Count containers outside JSON strings before the recursive decoder sees the input.
+    // Syntax and matching delimiters are still checked by serde_json.
+    let (mut depth, mut quoted, mut escaped) = (0_usize, false, false);
+    for byte in reply.bytes() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                quoted = false;
+            }
+        } else {
+            match byte {
+                b'"' => quoted = true,
+                b'{' | b'[' => {
+                    depth += 1;
+                    if depth > NODE_REPLY_NESTING {
+                        return Err(format!("`{command}` returned JSON nested more than {NODE_REPLY_NESTING} levels"));
+                    }
+                }
+                b'}' | b']' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+
+    let mut decoder = serde_json::Deserializer::from_str(reply);
+    decoder.disable_recursion_limit();
+    let mut values = decoder.into_iter::<Value>();
+    let value = values.next().ok_or_else(|| format!("`{command}` returned empty JSON"))?.map_err(|e| format!("`{command}` returned {e}"))?;
+    if !reply[values.byte_offset()..].trim_matches([' ', '\n', '\r', '\t']).is_empty() {
+        return Err(format!("`{command}` returned trailing JSON data"));
+    }
+    Ok(value)
 }
 
 /// The selected layer ids now (the input has them as they were when the run started).
@@ -480,6 +536,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn node_get_decodes_the_full_supported_depth() {
+        let mut reply = String::from(r#"{"id":65,"name":"[{\"}]"}"#);
+        for id in (1..=64).rev() {
+            reply = format!(r#"{{"id":{id},"children":[{reply}]}}"#);
+        }
+        assert!(serde_json::from_str::<Value>(&reply).is_err());
+        let decoded = decode_reply("node.get", &reply);
+        assert!(decoded.is_ok());
+        let value = decoded.unwrap_or_default();
+        let mut node = &value;
+        for id in 1..=64 {
+            assert_eq!(node["id"], json!(id));
+            node = &node["children"][0];
+        }
+        assert_eq!(node["id"], json!(65));
+        assert!(decode_reply("node.list", &reply).is_err());
+        let excessive = format!("{}0{}", "[".repeat(NODE_REPLY_NESTING + 1), "]".repeat(NODE_REPLY_NESTING + 1));
+        assert!(decode_reply("node.get", &excessive).is_err());
+        assert!(decode_reply("node.get", "{} {}").is_err());
+        assert!(decode_reply("node.get", "{]").is_err());
+    }
+
+    #[test]
     fn input_parses_and_host_calls_fail_off_wasm() {
         let i = Input::parse(r#"{"api":1,"command":"grid","params":{"n":3,"s":"x","b":true},"selection":[4,"x",7]}"#).unwrap_or_default();
         assert_eq!(i.command, "grid");
@@ -494,6 +573,8 @@ mod tests {
             .event
             .unwrap_or_default();
         assert_eq!((e.control.as_str(), &e.value, &e.values), ("go", &Value::Null, &json!({"n": 2})));
+        let changed = Input::parse(r#"{"event":{"changes":["selection","document"]},"selection":[7]}"#).unwrap_or_default();
+        assert_eq!(changed.event.unwrap_or_default().changes, ["selection", "document"]);
         let clicked = Input::parse(r#"{"api":10,"command":"panel","event":{"control":"logo","value":null},"values":{}}"#)
             .unwrap_or_default()
             .event

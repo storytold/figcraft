@@ -64,6 +64,20 @@ fn attached_backend_forwards_everything() {
     assert_eq!(err["isError"], true);
 }
 
+/// A command guessed for what a tool does names that tool, which does it (#3930).
+#[test]
+fn a_guessed_command_names_the_tool_meant() {
+    let mut s = Server::new(Box::new(Attached::port(fake_app()).unwrap()));
+    let err = call(&mut s, "run_command", json!({"command": "doc.inspect"}));
+    assert_eq!(err["isError"], true, "{err}");
+    assert!(err["content"][0]["text"].as_str().unwrap().contains("`inspect_document`"), "{err}");
+    let doc = call(&mut s, "inspect_document", json!({}));
+    assert_eq!(doc["isError"], false, "{doc}");
+    // A command unlike any tool gets no tool named.
+    let err = call(&mut s, "run_command", json!({"command": "zzz.qqqqqq"}));
+    assert!(!err["content"][0]["text"].as_str().unwrap().contains("tool"), "{err}");
+}
+
 #[test]
 fn attached_inspection_forwards_compact_options_to_the_app() {
     let mut s = Server::new(Box::new(Attached::port(fake_app()).unwrap()));
@@ -134,6 +148,46 @@ fn lost_mutation_reply_is_not_replayed_and_next_call_reconnects() {
     let doc = backend.call("document.inspect", json!({"depth": 1})).unwrap();
     assert_eq!(doc["pages"][0]["children"].as_array().unwrap().len(), 1, "{doc}");
     assert_eq!(app.join().unwrap(), ["engine.execute", "document.inspect"]);
+}
+
+#[test]
+fn a_save_reply_without_its_outcome_is_recovered_by_ticket() {
+    // Unreadable, and two that parse but lack the error or result they should carry.
+    for broken in ["{invalid", r#"{"ok": false}"#, r#"{"ok": true}"#] {
+        recovers_by_ticket(broken);
+    }
+}
+
+/// `save_file` against an app that answers the save with `broken`, then the save's ticket with how
+/// it ended: the save is sent once and its own outcome returned.
+fn recovers_by_ticket(broken: &'static str) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = std::thread::spawn(move || {
+        let mut ticket = Value::Null;
+        for method in ["engine.execute", "save.status"] {
+            let mut stream = BufReader::new(listener.accept().unwrap().0);
+            let mut line = String::new();
+            stream.read_line(&mut line).unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["method"], method);
+            if method == "engine.execute" {
+                assert_eq!(request["params"]["command"], "file.save");
+                ticket = request["params"]["ticket"].clone();
+                assert!(ticket.is_string());
+                writeln!(stream.get_mut(), "{broken}").unwrap();
+            } else {
+                assert_eq!(request["params"]["ticket"], ticket);
+                let status = json!({"state": "done", "ok": true, "result": {"path": "large.figcraft"}});
+                writeln!(stream.get_mut(), "{}", json!({"id": request["id"], "ok": true, "result": status})).unwrap();
+            }
+        }
+    });
+    let mut s = Server::new(Box::new(Attached::port(port).unwrap()));
+    let result = call(&mut s, "save_file", json!({}));
+    assert_eq!(result["isError"], false, "{broken}: {result}");
+    assert!(result["content"][0]["text"].as_str().unwrap().contains("large.figcraft"), "{broken}: {result}");
+    app.join().unwrap();
 }
 
 #[test]

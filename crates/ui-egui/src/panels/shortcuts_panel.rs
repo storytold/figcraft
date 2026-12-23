@@ -12,7 +12,7 @@ use serde_json::json;
 
 use crate::FigApp;
 use crate::i18n::{self, tr, tr_noop, trf};
-use crate::theme::{Tokens, regular};
+use crate::theme::{Tokens, compact_label_font, regular};
 
 /// Most keys a row shows (a command's first bindings; the rest stay in the menus' alternates).
 const MAX_KEYS: usize = 2;
@@ -169,20 +169,21 @@ fn row(ui: &mut Ui, t: &Tokens, row: &Row, width: f32, rebind: Option<&Rebind>) 
     };
     let selected = row.id.is_some() && rebind.is_some_and(|x| Some(x.id) == row.id);
     let recording = selected && rebind.is_some_and(|x| x.recording);
-    if resp.hovered() || selected {
-        ui.painter().rect_filled(r, CornerRadius::same(4), t.hover);
+    let ground = if resp.hovered() || selected { t.hover } else { t.panel };
+    if ground != t.panel {
+        ui.painter().rect_filled(r, CornerRadius::same(4), ground);
     }
     crate::a11y::ring_around(ui, r, &resp);
     let cy = r.center().y;
     let mut right = r.max.x - 6.0;
     if recording {
-        right = keycap(ui, t, tr("Press keys…"), right, cy, t.accent);
+        right = keycap(ui, t, tr("Press keys…"), right, cy, crate::theme::accent_over(t, t.field));
     } else if row.keys.is_empty() && row.id.is_some() && (resp.hovered() || resp.has_focus()) {
         let none = ui.painter().layout_no_wrap(tr("No shortcut").into(), regular(11.0), t.text_secondary);
         right -= none.size().x;
         ui.painter().galley(pos2(right, cy - none.size().y / 2.0), none, t.text_secondary);
     }
-    let edge = if row.custom { t.accent } else { t.border };
+    let edge = if row.custom { crate::theme::accent_over(t, t.field) } else { t.border };
     for (i, k) in row.keys.iter().enumerate().rev().filter(|_| !recording) {
         right = keycap(ui, t, k, right, cy, edge);
         if i > 0 {
@@ -195,7 +196,7 @@ fn row(ui: &mut Ui, t: &Tokens, row: &Row, width: f32, rebind: Option<&Rebind>) 
     // Not by colour alone: a dot before the keys the user chose.
     if row.custom && !recording {
         right -= 8.0;
-        ui.painter().circle_filled(pos2(right, cy), 2.5, t.accent);
+        ui.painter().circle_filled(pos2(right, cy), 2.5, crate::theme::accent_over(t, ground));
         right -= 2.0;
     }
     let label_w = (right - r.min.x - 14.0).max(20.0);
@@ -293,10 +294,13 @@ pub fn keys(app: &mut FigApp, ctx: &Context) {
         rebind.recording = false;
         return;
     }
+    // The desktop shell sends some chords (Cmd/Ctrl+X, say) as clipboard events, not keys; the
+    // modifiers held are the frame's.
+    let held = app.ui.held;
     let pressed = ctx.input(|i| {
         i.events.iter().find_map(|e| match e {
             Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
-            _ => None,
+            _ => crate::shortcuts::clipboard_key(e, held).map(|k| (k, held)),
         })
     });
     let Some((key, m)) = pressed else { return };
@@ -306,7 +310,9 @@ pub fn keys(app: &mut FigApp, ctx: &Context) {
     if key == Key::Tab {
         return;
     }
-    ctx.input_mut(|i| i.events.retain(|e| !matches!(e, Event::Key { .. } | Event::Text(_))));
+    ctx.input_mut(|i| {
+        i.events.retain(|e| !matches!(e, Event::Key { .. } | Event::Text(_) | Event::Copy | Event::Cut | Event::Paste(_) | Event::PasteImage(_)))
+    });
     if key == Key::Escape {
         return;
     }
@@ -505,7 +511,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     grip(ui, &t);
                     egui::ScrollArea::horizontal().id_salt("shortcut_tabs").show(ui, |ui| {
-                        crate::dialogs::tab_strip(ui, &t, &Group::ALL, |g| tr(g.label()), &mut app.ui.shortcuts_tab);
+                        crate::dialogs::tab_strip(ui, &t, &Group::ALL, |g| tr(g.label()), &mut app.ui.shortcuts_tab, compact_label_font());
                     });
                 });
             });

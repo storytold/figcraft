@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use figcraft_color::{Color, Paint};
 use figcraft_doc::{
-    BoardTimer, Comment, DesignReview, DevSnapshot, Document, ImageData, ImagePreset, Libraries, NodeGuid, NodeId, NodeKind, Segment, TextData,
-    VectorNetwork, Vertex, Vote, VoteRecord,
+    BoardTimer, Comment, DesignReview, DevSnapshot, Document, ImageData, ImagePreset, Libraries, NodeGuid, NodeId, NodeKind, Repeat, RepeatKind,
+    Segment, TextData, VectorNetwork, Vertex, Vote, VoteRecord,
 };
 use figcraft_geom::Affine;
 
@@ -162,6 +162,7 @@ fn mirror_delta_preserves_paint_color_alpha_and_signed_zero() {
     if let Some(n) = doc.node_mut(src) {
         n.fills = vec![src_paint.clone()];
         n.strokes = vec![src_paint];
+        n.repeat = Some(Box::new(Repeat { kind: RepeatKind::Horizontal, count: 3, offset: 0.0 }));
     }
 
     let mut mirror = doc.node(src).unwrap().clone();
@@ -172,13 +173,18 @@ fn mirror_delta_preserves_paint_color_alpha_and_signed_zero() {
     mirror.strokes[0].color_alpha = 0.25;
     mirror.width = -0.0;
     mirror.transform = Affine::translate((-0.0, 0.0));
+    mirror.repeat = Some(Box::new(Repeat { kind: RepeatKind::Horizontal, count: 3, offset: -0.0 }));
     assert_eq!(doc.node(src).unwrap().fills, mirror.fills, "Paint PartialEq ignores color_alpha");
+    let mirror_id = mirror.id;
     doc.insert(mirror, page, None).unwrap();
     doc.take_dirty();
 
     let replica = Replica::new(doc);
     let decoded = decode_delta_snapshot(&encode_delta_snapshot(&replica).unwrap(), 16 << 20, Limits::default().max_nodes).unwrap();
     let legacy = Replica::from_snapshot(replica.snapshot().unwrap()).unwrap();
+    // JSON values compare -0.0 and 0.0 as equal, so the repeat's sign is checked on its own.
+    let offset = decoded.document().node(mirror_id).and_then(|n| n.repeat.as_ref()).map(|r| r.offset);
+    assert!(offset.is_some_and(f64::is_sign_negative), "the mirror's repeat keeps its -0.0 offset: {offset:?}");
     assert_docs_json_eq(replica.document(), decoded.document(), "exact structural equality");
     assert_docs_json_eq(legacy.document(), decoded.document(), "legacy parity");
 }
@@ -287,6 +293,7 @@ fn forged_declared_length_cannot_bypass_unpack_limit() {
         access: message::Access::Edit,
         secret: 1,
         guid_capable: false,
+        repeat_capable: false,
     };
     message::unpack(&mut welcome, 1 << 20).unwrap();
     let err = Client::join(welcome).unwrap_err();
