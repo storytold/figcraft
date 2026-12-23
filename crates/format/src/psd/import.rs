@@ -10,6 +10,9 @@ use image::ImageEncoder as _;
 use super::editable::{basic_shape, editable_text};
 use super::{Error, MAX_DEPTH, MAX_FILE_BYTES, MAX_LAYERS, MAX_TOTAL_PIXELS, Progress, Stage, Warning, dimensions, effects, import_blend};
 
+/// A leaf and the optional anchor of point text in document coordinates.
+type ImportedLeaf = (Node, Option<(f64, f64)>);
+
 pub struct ImportedLayer {
     pub node: Node,
     pub children: Vec<ImportedLayer>,
@@ -206,7 +209,7 @@ impl Conversion<'_> {
         Ok(children)
     }
 
-    fn leaf(&mut self, layer: Layer<'_>, name: &str) -> Result<Option<(Node, Option<(f64, f64)>)>, Error> {
+    fn leaf(&mut self, layer: Layer<'_>, name: &str) -> Result<Option<ImportedLeaf>, Error> {
         let record = layer.record;
         let is_smart = [b"SoLd", b"SoLE", b"PlLd", b"plLd"].iter().any(|k| record.block(k).is_some());
         let has_vector = record.block(b"vmsk").is_some() || record.block(b"vsms").is_some();
