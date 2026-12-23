@@ -814,6 +814,8 @@ fn held_writes_fail_where_writes_would_and_make_nothing() {
             (f.p("root/missing/out.png"), "folder does not exist"),
             (format!("{file}/out.png"), "is a file, not a folder"),
             (f.p("root"), "is a folder"),
+            // A folder further down from a file: Unix says so before it says the folder is missing.
+            (format!("{file}/sub/out.png"), "in.txt"),
         ] {
             let e = super::write(&bad, b"x").expect_err(&bad).to_string();
             assert!(e.contains(why), "{bad}: {e}");

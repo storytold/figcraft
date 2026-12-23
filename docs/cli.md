@@ -392,8 +392,8 @@ refers (`$step`, `$ref`) to a failed step says so, its result line naming that s
 `blockedBy`. A step that would fail whatever the failed step gave it reports its own error instead:
 whatever layer that step made, as its `id`, one of its `ids` or its `parent`, also through a
 `field` that ends in an id (`children/0/id`, `ids/0`) (a property value that is wrong for every
-kind of layer), and whatever value it took from that step's result (an export's `format` that is
-wrong whatever `path` it took). The
+kind of layer), and whatever value it took from that step's result, its whole `ids` list included
+(an export's `format` that is wrong whatever `path` it took). The
 command exits 1 when a step failed:
 
 ```text

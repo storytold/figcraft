@@ -354,6 +354,27 @@ fn run_check_reads_its_held_writes_and_reports_own_mistakes() {
     std::fs::remove_dir_all(&d).ok();
 }
 
+/// `run --check` fails an export to a folder below a file, as the export would, and leaves the file.
+#[test]
+fn run_check_fails_an_export_below_a_file() {
+    use serde_json::json;
+    let d = tmp("run-check-below-file");
+    let file = d.join("existing");
+    std::fs::write(&file, "kept").unwrap();
+    let steps = json!([
+        {"command": "frame.create", "as": "card", "params": {"x": 0, "y": 0, "width": 10, "height": 10}},
+        {"command": "file.export", "params": {"ids": [{"$ref": "card"}], "format": "png", "path": file.join("sub").join("out.png")}}
+    ]);
+    let script = d.join("s.json");
+    std::fs::write(&script, steps.to_string()).unwrap();
+    let r = bin().args(["--no-system-fonts", "run"]).arg(&script).arg("--check").output().unwrap();
+    let err = String::from_utf8_lossy(&r.stderr);
+    assert_eq!(r.status.code(), Some(1), "{err}");
+    assert!(err.contains("step 1 (file.export)") && err.contains("existing"), "{err}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "kept", "the file is left as it was");
+    std::fs::remove_dir_all(&d).ok();
+}
+
 /// `run --check` checks every step of a nested batch that stops at its first failure, and what a
 /// step after that failure exports is read inside the batch but gone after it, as it never runs.
 #[test]

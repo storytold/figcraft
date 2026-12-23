@@ -754,8 +754,8 @@ fn held_folder(path: &Path, dir: &Path, create: bool) -> Result<()> {
         match std::fs::metadata(at) {
             Ok(_) => return Err(not_a_folder(path, at)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing = Some(at.to_path_buf()),
-            // As for a write that is made: the OS would say why.
-            Err(_) => return Ok(()),
+            // As for a write that is made: the OS says why (a file further up, say, on Unix).
+            Err(e) => return Err(EngineError::Other(format!("{}: {}: {e}", shown(path), shown(at)))),
         }
         let Some(up) = at.parent() else { break };
         at = up;

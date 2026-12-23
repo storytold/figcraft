@@ -483,8 +483,9 @@ impl Session {
             }
         }
         const OTHER: &str = "stand-in";
-        let others = [json!(OTHER), json!(1), Value::Null, json!(true), json!([]), json!({})];
         let stand_in = |round: usize, id: &Value| {
+            // The array holds the new layer, so a whole `ids` list taken from a failed step has a target.
+            let others = [json!(OTHER), json!(1), Value::Null, json!(true), json!([id]), json!({})];
             let (mut p, mut keys) = (params.clone(), Vec::new());
             swap(scope, &mut p, "", id, &others[round % others.len()], &mut keys).then_some((p, keys))
         };

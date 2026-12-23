@@ -504,6 +504,28 @@ fn a_check_reports_own_mistakes_through_other_values() {
     assert_eq!(results[3]["blockedBy"], 1, "{results}");
 }
 
+/// In a check with nothing selected, a step that takes its whole `ids` list from a failed step
+/// still reports a mistake of its own; one without a mistake is `blockedBy`.
+#[test]
+fn a_check_reports_own_mistakes_through_a_whole_id_list() {
+    let mut s = Session::new();
+    assert!(s.selection().is_empty());
+    let results = crate::file_access::writes_held(|| {
+        s.execute(
+            "command.batch",
+            &json!({"onError": "continue", "commands": [
+                {"command": "edit.duplicate", "as": "dup", "params": {"ids": ["no-such"]}},
+                {"command": "node.set", "params": {"ids": {"$ref": "dup", "field": "ids"}, "props": {"opacity": "lots"}}},
+                {"command": "node.set", "params": {"ids": {"$ref": "dup", "field": "ids"}, "props": {"opacity": 0.5}}}
+            ]}),
+        )
+    })
+    .unwrap();
+    assert_eq!(results[0]["ok"], false, "{results}");
+    assert!(results[1].get("blockedBy").is_none() && results[1]["error"].as_str().unwrap().contains("opacity"), "{results}");
+    assert_eq!(results[2]["blockedBy"], 0, "{results}");
+}
+
 #[test]
 fn invalid_batch_policies_run_nothing() {
     for mode in [json!("skip"), json!(""), json!(true), json!(3), json!(["continue"]), json!({})] {
