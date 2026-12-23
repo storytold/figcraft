@@ -1159,8 +1159,14 @@ fn return_focus_to(ui: &Ui, style: &str, field: &str) {
     ui.data_mut(|d| d.insert_temp(binding_return_id(), (style.to_string(), field.to_string())));
 }
 
+/// Where the editor keeps whether the variable picker was open when it last drew: it draws first, so an Escape
+/// that has just closed it was the picker's, however it was opened.
+fn variables_open_id() -> Id {
+    Id::unique("style_editor_variables_open")
+}
+
 /// Whether the keyboard waits to come back to a [`binding_cell`] from the variable picker, which
-/// just closed: this frame's Escape was the picker's.
+/// is closed.
 fn returning_from_variables(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<(String, String)>(binding_return_id())).is_some() && !crate::variable_ui::picker_open(ctx)
 }
@@ -1619,8 +1625,16 @@ fn editor(ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut Frame) {
                 for (i, g) in grids.iter().enumerate() {
                     let name = grid_label(g);
                     property_row(ui, &name, None, slot);
-                    binding_cell(ui, doc, &style, &name, &format!("layoutGrids/{i}/size"), figcraft_doc::VariableType::Number, out);
-                    for (label, field, value) in grid_number_fields(&style, g, i) {
+                    let size = format!("layoutGrids/{i}/size");
+                    binding_cell(ui, doc, &style, &name, &size, figcraft_doc::VariableType::Number, out);
+                    let fields = grid_number_fields(&style, g, i);
+                    // A field the grid doesn't use leaves with its chip: the keyboard goes to the size.
+                    let back = ui.data(|d| d.get_temp::<(String, String)>(binding_return_id()));
+                    let prefix = format!("layoutGrids/{i}/");
+                    if back.is_some_and(|(s, f)| s == style.id && f.starts_with(&prefix) && f != size && !fields.iter().any(|(_, x, _)| *x == f)) {
+                        return_focus_to(ui, &style.id, &size);
+                    }
+                    for (label, field, value) in fields {
                         field_row(ui, label, &value);
                         binding_cell(ui, doc, &style, &format!("{name}, {label}"), &field, figcraft_doc::VariableType::Number, out);
                     }
@@ -1717,8 +1731,8 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         app.ui.picker.as_ref().filter(|t| matches!(t, PickerTarget::Style { .. })).and(ctx.memory(|m| m.area_rect(crate::colorpicker::window_id())));
     let variables = crate::variable_ui::picker_rect(ctx);
     let holds: Vec<Rect> = picker_rect.into_iter().chain(variables).collect();
-    // Escape that just closed the variable picker a field opened from the keyboard was the picker's.
-    let escape = variables.is_some() || picker_rect.is_some() || returning_from_variables(ctx);
+    let was_open = ctx.data(|d| d.get_temp::<bool>(variables_open_id())).unwrap_or(false);
+    let escape = variables.is_some() || picker_rect.is_some() || was_open;
     let closed = pop.show(ctx, Open::At(pos2(x, y)), Hold { rects: &holds, escape }, |ui| {
         if p.edit.is_some() {
             editor(ui, &doc, &mut p, &mut out);
@@ -1726,6 +1740,8 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             listing(app, ui, &doc, &mut p, &mut out);
         }
     });
+    let open = crate::variable_ui::picker_open(ctx);
+    ctx.data_mut(|d| d.insert_temp(variables_open_id(), open));
     let mut close = closed;
     let ids = p.ids.clone();
     let slot = p.slot;
@@ -1834,7 +1850,10 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         if matches!(app.ui.picker, Some(PickerTarget::Style { .. })) {
             app.ui.picker = None;
         }
-        ctx.data_mut(|d| d.remove::<(String, String)>(binding_return_id()));
+        ctx.data_mut(|d| {
+            d.remove::<(String, String)>(binding_return_id());
+            d.remove::<bool>(variables_open_id());
+        });
         app.ui.style_picker_popover = None;
     } else {
         app.ui.style_picker = Some(p);

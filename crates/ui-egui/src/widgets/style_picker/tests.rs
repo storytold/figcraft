@@ -1088,6 +1088,55 @@ fn a_grid_styles_fields_bind_and_detach_from_the_keyboard() {
     assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
 }
 
+/// The editor of a centered column grid style "Mid" whose offset is bound to "Gap".
+fn centered_grid_editor() -> crate::layers_drag_tests::Ui {
+    let mut s = Session::new();
+    s.execute("style.create", &json!({"type": "grid", "name": "Mid", "value": [{"kind": "columns", "count": 4, "size": 60, "align": "center"}]}))
+        .unwrap();
+    s.execute("variable.createCollection", &json!({"name": "Space", "modes": ["Base"]})).unwrap();
+    s.execute("variable.create", &json!({"collection": "Space", "name": "Gap", "type": "number", "values": {"Base": 4}})).unwrap();
+    s.execute("style.bind", &json!({"style": "Mid", "field": "layoutGrids/0/offset", "variable": "Gap"})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    u.ctx.enable_accesskit();
+    open_for_selection(&mut u.app, StyleSlot::Grid, Some("Mid"));
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert!(u.app.ui.style_picker.as_ref().is_some_and(|p| p.edit.is_some()), "the Mid editor is open");
+    u
+}
+
+#[test]
+fn detaching_a_field_that_leaves_with_its_row_keeps_the_keyboard_and_escape() {
+    let mut u = centered_grid_editor();
+    focus_editor(&mut u, "Mid");
+    tab_to(&mut u, "Gap", "Offset");
+    style_key(&mut u, egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(bound_on(&u, "Mid", "layoutGrids/0/offset"), None, "the offset is detached");
+    // A centered grid ignores its offset, so its row is gone: the grid's size takes the keyboard.
+    let (label, about) = focused_node(&mut u);
+    assert!(
+        label == "Apply variable" && about.contains("Columns") && !about.contains("Offset"),
+        "the grid's size has the keyboard ({label}: {about})"
+    );
+    style_key(&mut u, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(u.app.ui.style_picker.as_ref().is_none_or(|p| p.edit.is_none()), "Escape still closes the editor");
+}
+
+#[test]
+fn escape_closes_only_a_variable_picker_opened_by_pointer() {
+    let mut u = centered_grid_editor();
+    let left = editor_left(&mut u);
+    let y = text_at(&drawn_texts(&mut u).into_iter().filter(|(_, p)| p.x > left && p.x < left + W).collect::<Vec<_>>(), "Gutter").y;
+    click(&mut u, Pos2::new(left + W - 13.0, y));
+    assert!(crate::variable_ui::picker_open(&u.ctx), "the variable picker opens for the gutter");
+    style_key(&mut u, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(!crate::variable_ui::picker_open(&u.ctx), "Escape closes the variable picker");
+    assert!(u.app.ui.style_picker.as_ref().is_some_and(|p| p.edit.is_some()), "the editor stays open");
+    style_key(&mut u, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(u.app.ui.style_picker.as_ref().is_none_or(|p| p.edit.is_none()), "the next Escape closes the editor");
+}
+
 #[test]
 fn tabbing_to_a_hidden_field_scrolls_its_row_into_view() {
     let mut s = Session::new();
