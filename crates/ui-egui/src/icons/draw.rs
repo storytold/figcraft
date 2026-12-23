@@ -141,20 +141,21 @@ impl P<'_> {
         }
         if closed {
             self.painter.add(Shape::closed_line(v, self.stroke));
-        } else if self.stroke.width <= 1.5 * self.px {
-            // At small sizes epaint's one-pixel feather already covers the cap.
-            self.painter.add(Shape::line(v, self.stroke));
         } else {
             self.rounded_stroke(&v);
         }
     }
 
-    /// Sweep one strip from cap to cap so the ends keep the same coverage
-    /// throughout a fade, including at full opacity.
+    /// Sweep one strip from cap to cap at every scale and opacity. At the
+    /// one-pixel minimum the two fringes meet on the centreline.
     fn rounded_stroke(&self, points: &[Pos2]) {
         let inner = (self.stroke.width - self.px) * 0.5;
         let outer = inner + self.px;
+        let steps = (outer / self.px).ceil().clamp(4.0, 24.0) as usize;
+        let sections = points.len() + 2 * steps;
         let mut mesh = Mesh::default();
+        mesh.reserve_vertices(4 * sections);
+        mesh.reserve_triangles(6 * (sections - 1));
         let mut section = |p: Pos2, forward: Vec2, side: Vec2| {
             let start = mesh.vertices.len() as u32;
             let (left, right) = (forward + side, forward - side);
@@ -172,7 +173,6 @@ impl P<'_> {
 
         // Each cap fans out from its tip to the full width of the line.
         let mut direction = (points[1] - points[0]).normalized();
-        let steps = (outer / self.px).ceil().clamp(4.0, 24.0) as usize;
         let angle = |i: usize| (FRAC_PI_2 * i as f32 / steps as f32).sin_cos();
         for i in 0..=steps {
             let (s, c) = angle(i);
@@ -956,9 +956,14 @@ fn draw(p: &P, icon: Icon) {
             p.path(&rim, true);
         }
         Actions => p.rounded(&[(9.8, 1.45), (2.65, 9.15), (7.15, 9.15), (6.2, 14.55), (13.35, 6.85), (8.85, 6.85)], 1.0),
-        // Allow for the stroke at both ends of a compact disclosure mark.
-        Chevron if p.s <= 0.75 => p.poly(&[(4.75, 6.5), (8.0, 9.75), (11.25, 6.5)], false),
-        Chevron => p.poly(&[(4.0, 6.15), (8.0, 10.15), (12.0, 6.15)], false),
+        Chevron => {
+            // Fit both caps and their fringe in the six-point span of a 12 pt
+            // Assets disclosure. Grow smoothly to the full toolbar mark at 14 pt.
+            let cap = (p.stroke.width + p.px) * 0.5 / p.s;
+            let inset = egui::remap_clamp(p.s * 16.0, 12.0..=14.0, cap.min(2.0)..=0.0);
+            let top = 6.15 + 0.5 * inset;
+            p.poly(&[(4.0 + inset, top), (8.0, 10.15 - 0.5 * inset), (12.0 - inset, top)], false);
+        }
         ChevronUp => p.poly(&[(4.0, 9.85), (8.0, 5.85), (12.0, 9.85)], false),
         ChevronRight => p.poly(&[(6.15, 4.0), (10.15, 8.0), (6.15, 12.0)], false),
         ChevronLeft => p.poly(&[(9.85, 4.0), (5.85, 8.0), (9.85, 12.0)], false),
@@ -1750,13 +1755,38 @@ impl P<'_> {
     }
 }
 
+// The cap should extend as far along a stroke as the edge extends across it,
+// including at fractional display scales.
+#[test]
+fn open_stroke_ends_follow_the_stroke_radius() {
+    let ctx = egui::Context::default();
+    let color = Color32::WHITE;
+    for width in [1.0, 1.25, 1.49, 1.5, 1.51, 2.0, 2.5] {
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let p = P { painter: ui.painter(), o: Pos2::ZERO, s: 1.0, px: 1.0, stroke: Stroke::new(width, color), color };
+            p.path(&[(4.0, 8.0), (12.0, 8.0)], false);
+        });
+        out.textures_delta.clear();
+        let mut bounds = Rect::NOTHING;
+        for primitive in ctx.tessellate(out.shapes, 1.0) {
+            if let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive {
+                bounds = bounds.union(mesh.calc_bounds());
+            }
+        }
+        let radius = bounds.height() * 0.5;
+        for extent in [4.0 - bounds.left(), bounds.right() - 12.0] {
+            assert!((extent - radius).abs() < 0.001, "width {width}, end {extent}, radius {radius}");
+        }
+    }
+}
+
 // Sample the body and fringe at both ends, away from triangle edges.
 // The last step of a fade should change only the tint.
 #[test]
 fn fading_arc_ends_receive_one_layer_of_ink() {
     let ctx = egui::Context::default();
     ctx.tessellation_options_mut(|opts| opts.prerasterized_discs = false);
-    for scale in [1.5, 2.0] {
+    for scale in [1.0, 1.2, 1.5, 2.0] {
         ctx.set_pixels_per_point(scale);
         let coverage = |alpha| {
             let color = Color32::from_white_alpha(alpha);

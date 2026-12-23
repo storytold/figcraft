@@ -458,6 +458,7 @@ mod tests {
                 Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
                 Shape::LineSegment { points, .. } => out.extend(points),
                 Shape::Path(p) => out.extend(&p.points),
+                Shape::Mesh(m) => out.extend(m.vertices.iter().filter(|v| v.color.a() > 0).map(|v| v.pos)),
                 Shape::Circle(c) => out.push(c.center),
                 _ => {}
             }
