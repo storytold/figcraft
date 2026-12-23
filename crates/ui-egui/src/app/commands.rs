@@ -255,7 +255,8 @@ impl FigApp {
                 // A document's variable link (`document.followLink`): the engine found the variable.
                 "variable.open" => {
                     if let (Some(c), Some(id)) = (r.data["collection"].as_str(), r.data["id"].as_str()) {
-                        self.ui.variables = Some(crate::variables_panel::Editor::at_variable(c.into(), id.into()));
+                        let next = crate::variables_panel::Editor::at_variable(c.into(), id.into());
+                        crate::variables_panel::replace(self, Some(next));
                     }
                 }
                 "panel.prototype" => self.ui.right_tab = RightTab::Prototype,
