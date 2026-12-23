@@ -941,7 +941,7 @@ fn assert_refuses_a_scope_whose_measured_checks_were_capped() {
     // A file that disabled the capped rule would not have measured it either way: the run is
     // whole under its own settings, not incomplete. (The boxes are stacked, so the placement
     // rules are turned off too: they would find the overlaps and hit their own caps.)
-    ex(&mut s, "design.configure", json!({"disabled": ["layout.text-overflow", "layout.text-overlap", "layout.text-outside"]}));
+    ex(&mut s, "design.configure", json!({"disabled": ["layout.text-overflow", "layout.text-overlap", "layout.text-outside", "layout.broken-word"]}));
     let audit = ex(&mut s, "design.audit", json!({"scope": "page"}));
     assert!(audit["textUnmeasured"].is_null(), "{audit}");
     assert!(audit["unchecked"].as_array().is_some_and(Vec::is_empty), "{audit}");
