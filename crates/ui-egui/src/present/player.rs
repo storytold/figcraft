@@ -16,6 +16,8 @@ use super::{
 pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrome: Chrome) -> Option<BarAction> {
     let ctx = ui.ctx().clone();
     p.clock = now;
+    // Fit, panning and scrolling measure the timelines' frame of this clock.
+    p.step_timelines();
     // Hide UI (the full-window presenter only): no bar, the prototype takes the whole window.
     let hidden = p.view.hide_ui && !chrome.pane;
     let bar = Rect::from_min_size(rect.min, vec2(rect.width(), if hidden { 0.0 } else { chrome.bar_h }));

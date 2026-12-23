@@ -209,6 +209,52 @@ fn an_animated_frame_keeps_its_size_within_the_devices_screen() {
     assert!(close(shown.node(a).unwrap().width, 220.0), "half-way: {}", shown.node(a).unwrap().width);
 }
 
+/// Presents a scrolling frame "A" growing from 700 to 1,000 tall over a second, holding a card
+/// that moves from y 600 to 900, on `device` (None: no device), held at its end.
+fn growing(device: Option<&str>) -> (Harness, NodeId, NodeId) {
+    let mut s = figcraft_engine::Session::new();
+    let ex = |s: &mut figcraft_engine::Session, cmd: &str, p: Value| s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"));
+    if let Some(device) = device {
+        ex(&mut s, "proto.settings", json!({"device": device}));
+    }
+    let a = id(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 393, "height": 700, "name": "A"})));
+    ex(&mut s, "node.set", json!({"id": a, "props": {"overflow": "vertical"}}));
+    let card = id(&ex(&mut s, "shape.rectangle", json!({"x": 100, "y": 600, "width": 100, "height": 50, "parent": a})));
+    for (time, h, y) in [(0, 700.0, 600.0), (1000, 1000.0, 900.0)] {
+        ex(&mut s, "motion.keyframe", json!({"ids": [a], "property": "Height", "time": time, "value": {"Scalar": h}}));
+        ex(&mut s, "motion.keyframe", json!({"ids": [card], "property": "Position", "time": time, "value": {"Vec2": [100.0, y]}}));
+    }
+    ex(&mut s, "motion.timeline", json!({"duration": 1000, "fps": 10}));
+    let mut u = Harness::new(s);
+    u.run("proto.present", json!({"start": a}));
+    u.frames(80, Vec::new);
+    assert_eq!(u.app.ui.present.as_ref().unwrap().next_timeline_frame(), None, "held at its end");
+    (u, a, card)
+}
+
+#[test]
+fn a_frame_growing_past_the_devices_screen_scrolls_to_its_animated_content() {
+    let (mut u, a, card) = growing(Some("iPhone 16"));
+    let shown = u.app.inspect()["presenter"].clone();
+    let screen_h = shown["viewport"][1].as_f64().unwrap();
+    assert!(shown["frameSize"][1].as_f64().unwrap() > screen_h, "the frame grew past the screen: {shown}");
+    assert!(shown["scrollRange"][1].as_f64().unwrap() > 0.0, "so it scrolls: {shown}");
+    let p = u.app.ui.present.as_mut().unwrap();
+    p.scroll_to(0.0, f64::MAX / 2.0);
+    let d = p.display().unwrap();
+    let (frame, card) = (d.world_bounds(a).unwrap(), d.world_bounds(card).unwrap());
+    assert!(card.y1 <= frame.y0 + screen_h + 1e-6, "scrolled to its end, the card shows on the screen: {card:?} in {frame:?}");
+}
+
+#[test]
+fn fit_keeps_a_growing_frame_in_the_window() {
+    let (u, ..) = growing(None);
+    let shown = u.app.inspect()["presenter"].clone();
+    assert_eq!(shown["panRange"], json!([0.0, 0.0]), "nothing pans: {shown}");
+    let p = u.app.ui.present.as_ref().unwrap();
+    assert!(p.zoom * 1000.0 < f64::from(u.size.y), "the 1,000 tall frame fits the window at {}", p.zoom);
+}
+
 #[test]
 fn animated_text_is_laid_out_as_on_the_canvas() {
     let mut s = figcraft_engine::Session::new();

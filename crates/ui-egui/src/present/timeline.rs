@@ -70,7 +70,7 @@ impl Presenter {
     }
 
     /// Moves the timelines on to the player's clock: a new frame of any of them is a new revision,
-    /// so the display copy and the textures drawn from it follow.
+    /// so the animated document, the display copy and the textures drawn from it follow.
     pub(super) fn step_timelines(&mut self) {
         let frames: Vec<(NodeId, u64)> = match self.doc.as_ref() {
             Some(doc) => self.playing(doc).iter().map(|pl| (pl.root, timeline_frame(&pl.settings, pl.elapsed_ms).0)).collect(),
@@ -78,9 +78,16 @@ impl Presenter {
         };
         if frames != self.timeline_frames {
             self.timeline_frames = frames;
+            self.animated = self.doc.as_ref().and_then(|d| self.animate(d));
             self.rev += 1;
             self.timeline_rev = self.rev;
         }
+    }
+
+    /// The player's document as it shows now, before scrolling and the screen's clip: with the
+    /// Motion timelines at their current frame. Fit, panning and scroll ranges measure this.
+    pub(super) fn base(&self) -> Option<&Document> {
+        self.animated.as_ref().or(self.doc.as_ref())
     }
 
     /// Seconds until a timeline shown moves to its next frame (None: none plays on).
@@ -91,7 +98,7 @@ impl Presenter {
 
     /// `doc` with the timelines shown evaluated at the player's clock (None when nothing shown is
     /// animated).
-    pub(super) fn animate(&self, doc: &Document) -> Option<Document> {
+    fn animate(&self, doc: &Document) -> Option<Document> {
         let playing = self.playing(doc);
         if playing.is_empty() {
             return None;

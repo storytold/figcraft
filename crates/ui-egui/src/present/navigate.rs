@@ -74,7 +74,7 @@ impl Presenter {
         // The edit's playback options replace what video actions set.
         self.reset_media(now);
         self.scroll.retain(|f, _| doc.contains(*f));
-        if let Some(laid) = self.doc.as_ref() {
+        if let Some(laid) = self.base() {
             let clamped: Vec<(NodeId, (f64, f64))> = self.scroll.iter().map(|(f, s)| (*f, clamp_scroll(*s, self.range(laid, *f)))).collect();
             self.scroll.extend(clamped);
         }
@@ -96,6 +96,10 @@ impl Presenter {
         self.uses_pads = d.as_ref().is_some_and(figcraft_doc::proto::uses_gamepad);
         self.doc = d;
         self.rev += 1;
+        // The timelines play on the new layout.
+        self.timeline_frames.clear();
+        self.animated = None;
+        self.step_timelines();
     }
 
     /// After an action changed layers of `design` (since `before`): text resizes to what it shows,
@@ -127,11 +131,9 @@ impl Presenter {
         {
             return Some(d.clone());
         }
-        let doc = self.doc.as_ref()?;
         // The timeline first: scrolling then moves the animated layers with their frame, and the
         // screen clips the frame at its animated size.
-        let animated = self.animate(doc);
-        let shown = animated.as_ref().unwrap_or(doc);
+        let shown = self.base()?;
         let mut d = apply_scroll(shown, &self.scroll);
         if let Some(vp) = self.screen(shown) {
             fit_viewport(&mut d, self.current, vp);
@@ -143,7 +145,7 @@ impl Presenter {
 
     /// The player's state for `ui.inspect`.
     pub fn inspect(&self) -> Value {
-        let doc = self.doc.as_ref();
+        let doc = self.base();
         let pan = self.offset(Scroller::View);
         json!({
             "current": self.current,

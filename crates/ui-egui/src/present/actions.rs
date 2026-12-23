@@ -186,7 +186,7 @@ impl Presenter {
                 }
             }
             Action::ScrollTo { dest, offset } => {
-                let frames = self.scroll_to_layer(&doc, *dest, *offset);
+                let frames = self.base().map(|b| self.scroll_to_layer(b, *dest, *offset)).unwrap_or_default();
                 if frames.is_empty() {
                     return false;
                 }

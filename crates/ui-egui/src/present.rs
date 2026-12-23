@@ -387,6 +387,8 @@ pub struct Presenter {
     /// The revision the timelines last moved to a new frame in: a detail drawn before it shows an
     /// earlier frame of the animation.
     timeline_rev: u64,
+    /// `doc` with the Motion timelines shown at their current frame (None: nothing shown animates).
+    animated: Option<Document>,
     /// Video layers whose playback an action changed (videos start over when a screen shows).
     media: HashMap<NodeId, media::Media>,
     /// How many times each video trigger (layer, interaction) had come round at the last look.
@@ -561,6 +563,7 @@ impl Presenter {
             timeline_since: -1.0,
             timeline_frames: Vec::new(),
             timeline_rev: 0,
+            animated: None,
             media: HashMap::new(),
             media_seen: HashMap::new(),
             swapped: HashMap::new(),
