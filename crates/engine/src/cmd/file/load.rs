@@ -152,6 +152,7 @@ fn load_any(
             xd_point_text(&mut doc);
             // Instance layers mirror their main's, and what differs is an override.
             link_instances(&mut doc, false);
+            xd_size_overrides(&mut doc);
             Ok((figcraft_format::Loaded { issues: notes, ..doc.into() }, true, false))
         }
         e if matches!(e, "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "heif" | "avif")
@@ -830,6 +831,36 @@ fn link_instances(doc: &mut Document, fig: bool) {
         keep_unbound_edits(doc, insts.iter().map(|(_, i)| *i));
     }
     crate::cmd::styles::apply_prop_bindings_on_load(doc);
+}
+
+/// An `.xd` component use holds its layers as they show, so a layer sized unlike the main's layer
+/// it mirrors (or a use sized unlike its main) was resized there. Linking compares values but not
+/// geometry; this marks that size an override, so a later change to the main keeps it. Text that
+/// sizes itself to its characters isn't marked on the axes it sizes.
+fn xd_size_overrides(doc: &mut Document) {
+    let layers: BTreeSet<NodeId> = doc.nodes().filter(|n| matches!(n.kind, NodeKind::Instance { .. })).flat_map(|n| doc.subtree(n.id)).collect();
+    let resized: Vec<NodeId> = layers
+        .into_iter()
+        .filter(|id| {
+            let Some(n) = doc.node(*id) else { return false };
+            let own = match n.kind {
+                NodeKind::Instance { component, .. } => Some(component),
+                _ => None,
+            };
+            let Some(m) = n.source.or(own).and_then(|s| doc.node(s)) else { return false };
+            let (w, h) = ((n.width - m.width).abs() > 1e-6, (n.height - m.height).abs() > 1e-6);
+            match &n.kind {
+                NodeKind::Text(t) if t.auto_resize == figcraft_doc::TextAutoResize::WidthAndHeight => false,
+                NodeKind::Text(t) if t.auto_resize == figcraft_doc::TextAutoResize::Height => w,
+                _ => w || h,
+            }
+        })
+        .collect();
+    for id in resized {
+        if let Some(n) = doc.node_mut(id) {
+            n.overrides.insert("size".into());
+        }
+    }
 }
 
 /// A `.fig` instance's layer the file doesn't bind to the property its main layer's text or

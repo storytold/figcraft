@@ -66,6 +66,11 @@ pub const POINT_ASCENT: f64 = 0.8;
 
 /// Read the `.xd` file `bytes` into a document named `name`, with notes on what was left out.
 pub fn import(bytes: &[u8], name: &str) -> Result<(Document, Vec<String>), FormatError> {
+    import_copying(bytes, name, components::MAX_COPIED)
+}
+
+/// [`import`], with uses without layers of their own copying at most `max_copied` bytes.
+fn import_copying(bytes: &[u8], name: &str, max_copied: usize) -> Result<(Document, Vec<String>), FormatError> {
     let limits = craft_zip::Limits { max_entries: MAX_ENTRIES, max_total_bytes: MAX_TOTAL };
     let mut zip = craft_zip::Archive::open(bytes, limits).map_err(|e| corrupt(format!("not an XD file ({e})")))?;
     if !zip.read("mimetype", 256).ok().flatten().is_some_and(|m| m.starts_with(MIME)) {
@@ -98,6 +103,9 @@ pub fn import(bytes: &[u8], name: &str) -> Result<(Document, Vec<String>), Forma
         ids: 0,
         nodes: 0,
         max_nodes,
+        copying: false,
+        copied: 0,
+        max_copied,
         text_styles: BTreeMap::new(),
     };
     let definitions = cx.assets();
@@ -135,6 +143,11 @@ struct Cx<'a> {
     ids: u64,
     nodes: usize,
     max_nodes: usize,
+    /// Whether the layers mapped now are copied from a main (for a use without layers of its
+    /// own), and what such copies have added so far against the most they may.
+    copying: bool,
+    copied: usize,
+    max_copied: usize,
     /// The character styles' ids by their typography; `None` where several styles share it, as
     /// which of them a text uses can't be told.
     text_styles: BTreeMap<Typography, Option<String>>,
@@ -293,6 +306,9 @@ impl<'a> Cx<'a> {
             return None;
         }
         self.nodes += 1;
+        if self.copying {
+            self.copied = self.copied.saturating_add(components::copy_cost(j));
+        }
         let m = parent * transform(j.get("transform"));
         let mut out = match str_of(j, "type")? {
             _ if components::use_of(j).is_some() => self.component_use(j, components::use_of(j)?, m)?,
@@ -383,39 +399,47 @@ impl<'a> Cx<'a> {
 
     fn group(&mut self, j: &Value, m: Affine) -> Option<Map<String, Value>> {
         let kids = j.get("group").map_or(&[][..], |g| list(g, "children"));
-        let mut children: Vec<Value> = kids.iter().filter_map(|c| self.node(c, m)).collect();
-        // A clip path masks the group: the mask goes first, under the layers it shows.
-        let clip_ref = j.get("style").and_then(|s| s.get("clipPath")).and_then(|c| str_of(c, "ref"));
-        if let Some(r) = clip_ref {
-            let resources = self.resources;
-            let shapes = resources.get("resources").and_then(|r| r.get("clipPaths")).and_then(|c| c.get(r)).map_or(&[][..], |c| list(c, "children"));
-            // Only plain shapes clip, so a clip path naming itself (or another one) can't recurse.
-            if shapes.iter().any(|s| str_of(s, "type") != Some("shape")) {
-                self.warn("clip paths made of anything but shapes were skipped");
-            }
-            let masks: Vec<Value> = shapes
-                .iter()
-                .filter(|s| str_of(s, "type") == Some("shape"))
-                .filter_map(|s| self.node(s, m))
-                .map(|mut s| {
-                    // Only the outline clips: opaque, whatever the clip shape's own fill.
-                    s["isMask"] = true.into();
-                    s["name"] = "Clip".into();
-                    s["fills"] = json!([{"type": "SOLID", "color": {"r": 0, "g": 0, "b": 0, "a": 1}}]);
-                    s
-                })
-                .collect();
-            if masks.is_empty() {
-                self.warn("clipped groups whose clip shape is missing show unclipped");
-            }
-            children.splice(0..0, masks);
-        }
+        let mut children = self.clip_masks(j, m);
+        children.extend(kids.iter().filter_map(|c| self.node(c, m)));
         if children.is_empty() {
             return None;
         }
         let mut o = placed("GROUP", m, 0.0, 0.0);
         o.insert("children".into(), children.into());
         Some(o)
+    }
+
+    /// The masks of a group's clip path (at `m`, as its layers): they go first, under the layers
+    /// they show.
+    fn clip_masks(&mut self, j: &Value, m: Affine) -> Vec<Value> {
+        let Some(shapes) = self.clip_shapes(j) else { return Vec::new() };
+        // Only plain shapes clip, so a clip path naming itself (or another one) can't recurse.
+        if shapes.iter().any(|s| str_of(s, "type") != Some("shape")) {
+            self.warn("clip paths made of anything but shapes were skipped");
+        }
+        let masks: Vec<Value> = shapes
+            .iter()
+            .filter(|s| str_of(s, "type") == Some("shape"))
+            .filter_map(|s| self.node(s, m))
+            .map(|mut s| {
+                // Only the outline clips: opaque, whatever the clip shape's own fill.
+                s["isMask"] = true.into();
+                s["name"] = "Clip".into();
+                s["fills"] = json!([{"type": "SOLID", "color": {"r": 0, "g": 0, "b": 0, "a": 1}}]);
+                s
+            })
+            .collect();
+        if masks.is_empty() {
+            self.warn("clipped groups whose clip shape is missing show unclipped");
+        }
+        masks
+    }
+
+    /// The layers of the clip path group `j` names, if it names one.
+    fn clip_shapes(&self, j: &Value) -> Option<&'a [Value]> {
+        let r = j.get("style").and_then(|s| s.get("clipPath")).and_then(|c| str_of(c, "ref"))?;
+        let resources = self.resources;
+        Some(resources.get("resources").and_then(|r| r.get("clipPaths")).and_then(|c| c.get(r)).map_or(&[][..], |c| list(c, "children")))
     }
 
     fn text(&mut self, j: &Value, m: Affine) -> Option<Map<String, Value>> {

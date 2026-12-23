@@ -4,8 +4,8 @@ use figcraft_doc::geom::Point;
 use figcraft_doc::{Document, Node, NodeKind};
 use serde_json::{Value, json};
 
-use super::import;
 use super::tests::archive;
+use super::{import, import_copying};
 
 fn at(tx: f64, ty: f64) -> Value {
     json!({"a": 1, "b": 0, "c": 0, "d": 1, "tx": tx, "ty": ty})
@@ -47,6 +47,11 @@ fn button(states: Value) -> Value {
 
 /// One artboard "Home" at (0, 0), 600 × 400, holding `layers`, with `symbols` defined.
 fn file(layers: Value, symbols: Value) -> Vec<u8> {
+    file_with(layers, json!({"meta": {"ux": {"symbols": symbols}}}))
+}
+
+/// [`file`] with the shared `resources` given whole.
+fn file_with(layers: Value, resources: Value) -> Vec<u8> {
     let manifest = json!({"children": [{"path": "artwork", "children": [
         {"path": "artboard-a1", "name": "Home", "uxdesign#bounds": {"x": 0, "y": 0, "width": 600, "height": 400}}
     ]}]});
@@ -54,7 +59,7 @@ fn file(layers: Value, symbols: Value) -> Vec<u8> {
     archive(&[
         ("manifest", manifest),
         ("artwork/artboard-a1/graphics/graphicContent.agc", board),
-        ("resources/graphics/graphicContent.agc", json!({"resources": {"meta": {"ux": {"symbols": symbols}}}})),
+        ("resources/graphics/graphicContent.agc", json!({"resources": resources})),
     ])
 }
 
@@ -306,4 +311,83 @@ fn junk_and_self_containing_components_do_not_panic() {
         deep = use_of("Deep", "L", 0.0, 0.0, None, false, json!([deep]));
     }
     import(&file(json!([deep]), junk_defs), "x").unwrap();
+}
+
+#[test]
+fn uses_whose_layers_have_no_namesake_in_the_main_are_groups() {
+    // The label was renamed in this use: the editor couldn't link it, and a change to the main
+    // would bring the main's label back in its place.
+    let mut caption = label("Buy now");
+    caption["name"] = json!("Caption");
+    let layers = json!([
+        use_of("Button", "B1", 0.0, 0.0, None, true, button_layers("Go", (0, 0, 255))),
+        use_of("Renamed", "B1", 200.0, 0.0, None, false, json!([rect("Bg", 0.0, 0.0, 80.0, 40.0, (0, 0, 255)), caption])),
+        // Fewer layers than the main's is fine: each still has its namesake there.
+        use_of("Partial", "B1", 200.0, 100.0, None, false, json!([rect("Bg", 0.0, 0.0, 80.0, 40.0, (0, 0, 255))])),
+    ]);
+    let (doc, warnings) = import(&file(layers, json!([])), "Kit").unwrap();
+    let renamed = all(&doc, "Renamed")[0];
+    assert!(matches!(renamed.kind, NodeKind::Group), "{:?}", renamed.kind);
+    assert_eq!(chars(inside(&doc, renamed, "Caption")), "Buy now");
+    assert!(warnings.iter().any(|w| w.contains("don't match")), "{warnings:?}");
+    instance(&doc, "Partial");
+}
+
+#[test]
+fn clip_paths_clip_mains_and_uses() {
+    // Old-style group components, clipped to the top left 50 × 50 of a 100 × 100 square.
+    let clipped = |name: &str, x: f64, master: bool| {
+        let mut ux = json!({"symbolId": "G1"});
+        if master {
+            ux["isMaster"] = json!(true);
+        }
+        json!({"type": "group", "name": name, "transform": at(x, 0.0), "style": {"clipPath": {"ref": "c1"}}, "meta": {"ux": ux},
+            "group": {"children": [rect("Square", 0.0, 0.0, 100.0, 100.0, (9, 9, 9))]}})
+    };
+    let resources =
+        json!({"clipPaths": {"c1": {"children": [{"type": "shape", "shape": {"type": "rect", "x": 0, "y": 0, "width": 50, "height": 50}}]}}});
+    let (doc, warnings) = import(&file_with(json!([clipped("Main", 0.0, true), clipped("Use", 200.0, false)]), resources), "Kit").unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let (inst, main) = instance(&doc, "Use");
+    for root in [inst, main] {
+        let mask = doc.node(root.children[0]).unwrap();
+        assert!(mask.is_mask && mask.width < inside(&doc, root, "Square").width, "{}: the clip masks the square", root.name);
+    }
+}
+
+#[test]
+fn bare_uses_stop_copying_past_the_budget() {
+    let long = "x".repeat(4096);
+    let layers: Vec<Value> = (0..40).map(|i| use_of(&format!("Copy {i}"), "B1", 0.0, 0.0, None, false, json!([]))).collect();
+    let def = json!({"type": "syncRef", "name": "Button", "meta": {"ux": {"symbolId": "B1"}}, "group": {"children": [label(&long)]}});
+    let bytes = file(Value::Array(layers), json!([def]));
+    let count = |doc: &Document| doc.nodes().filter(|n| matches!(n.kind, NodeKind::Instance { .. })).count();
+    let (doc, warnings) = import_copying(&bytes, "Kit", 10 * long.len()).unwrap();
+    assert!(count(&doc) > 0 && count(&doc) < 40, "{} copies", count(&doc));
+    assert!(warnings.iter().any(|w| w.contains("copies")), "{warnings:?}");
+    let (doc, warnings) = import(&bytes, "Kit").unwrap();
+    assert_eq!(count(&doc), 40, "{warnings:?}");
+}
+
+#[test]
+fn definitions_with_all_their_artwork_in_states_are_components() {
+    let states = json!([
+        {"id": "s-a", "name": "On", "group": {"children": button_layers("On", (0, 255, 0))}},
+        {"id": "s-b", "name": "Off", "group": {"children": button_layers("Off", (255, 0, 0))}},
+    ]);
+    let def = json!({"type": "syncRef", "name": "Toggle", "meta": {"ux": {"symbolId": "T1", "states": states}}, "group": {"children": []}});
+    let layers = json!([use_of("Off use", "T1", 0.0, 0.0, Some("s-b"), false, json!([]))]);
+    let (doc, warnings) = import(&file(layers, json!([def])), "Kit").unwrap();
+    let (inst, main) = instance(&doc, "Off use");
+    assert_eq!(main.name, "State=Off", "{warnings:?}");
+    assert_eq!(chars(inside(&doc, inst, "Label")), "Off");
+}
+
+#[test]
+fn variant_names_stay_unique() {
+    let states = json!([{"id": "a", "name": "Hover"}, {"id": "b", "name": "Hover 3"}, {"id": "c", "name": "Hover"}]);
+    let (doc, _) = import(&file(json!([]), json!([button(states)])), "Kit").unwrap();
+    let set = doc.nodes().find(|n| matches!(n.kind, NodeKind::ComponentSet { .. })).expect("a component set");
+    let names: std::collections::BTreeSet<&str> = set.children.iter().filter_map(|c| doc.node(*c)).map(|c| c.name.as_str()).collect();
+    assert_eq!(names.len(), 3, "{names:?}");
 }

@@ -161,3 +161,32 @@ fn xd_component_uses_open_linked_to_their_main_with_their_overrides() {
     let NodeKind::Text(t) = &layer("Bare", "Label").kind else { panic!("not text") };
     assert_eq!(t.characters, "Go!", "the main's label, not the stored definition's");
 }
+
+#[test]
+fn a_resized_layer_of_an_xd_component_use_keeps_its_size_when_the_main_changes() {
+    let rect = |name: &str, x: f64, w: f64| {
+        json!({"type": "shape", "name": name, "transform": {"a": 1, "b": 0, "c": 0, "d": 1, "tx": x, "ty": 0},
+            "style": {"fill": {"type": "solid", "color": {"mode": "RGB", "value": {"r": 0, "g": 0, "b": 0}}}},
+            "shape": {"type": "rect", "x": 0, "y": 0, "width": w, "height": 10}})
+    };
+    let at = |x: f64| json!({"a": 1, "b": 0, "c": 0, "d": 1, "tx": x, "ty": 100});
+    let layers = |dot: f64| json!([rect("Bg", 0.0, 80.0), rect("Dot", 5.0, dot)]);
+    let main = json!({"type": "syncRef", "name": "Chip", "syncSourceGuid": "C1", "transform": at(120.0),
+        "meta": {"ux": {"symbolId": "C1", "isMaster": true}}, "group": {"children": layers(10.0)}});
+    let wide = json!({"type": "syncRef", "name": "Wide", "syncSourceGuid": "C1", "transform": at(300.0),
+        "meta": {"ux": {"symbolId": "C1"}}, "group": {"children": layers(20.0)}});
+    let mut s = Session::new();
+    open(&mut s, &xd(json!([main, wide])));
+    let dot = |s: &Session, root: &str| {
+        let doc = s.doc().unwrap();
+        let root = doc.nodes().find(|n| n.name == root).unwrap();
+        let d = doc.subtree(root.id).into_iter().filter_map(|i| doc.node(i)).find(|n| n.name == "Dot").unwrap();
+        (d.id, d.width)
+    };
+    let (main_dot, before) = dot(&s, "Chip");
+    let (_, wide_dot) = dot(&s, "Wide");
+    assert!(wide_dot > before, "the use's dot is the wider one");
+    s.execute("node.set", &json!({"ids": [main_dot], "props": {"width": 30}})).unwrap();
+    assert!(dot(&s, "Chip").1 > wide_dot, "the main's dot grew");
+    assert!((dot(&s, "Wide").1 - wide_dot).abs() < 1e-6, "the use keeps its own dot's size");
+}
