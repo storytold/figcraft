@@ -519,6 +519,8 @@ mod usage_summary_tests;
 #[cfg(test)]
 mod variable_picker_tests;
 #[cfg(test)]
+mod variables_calc_ui_tests;
+#[cfg(test)]
 mod variables_clipboard_tests;
 #[cfg(test)]
 mod variables_drag_tests;

@@ -141,6 +141,10 @@ skrifa = "0.47"
 harfrust = "0.13"
 unicode-bidi = "0.3"
 unicode-segmentation = "1.13"
+# The Unicode script and emoji presentation of a character a font lacks (`fonts::fallback_kind`):
+# both already in the lock through the shaper's dependencies, MIT or Apache-2.0.
+unicode-script = "0.5"
+unicode-properties = { version = "0.1", default-features = false, features = ["emoji"] }
 # Line breaks between the words of Thai, Lao, Khmer and Burmese, which are written without spaces
 # (#1219): ICU4X's line segmenter with its compiled data (pure Rust, Unicode-3.0 like the icu_*
 # crates already in the lock, whose version it matches). figcraft-text picks the dictionaries, or
