@@ -47,7 +47,9 @@ pub fn build(doc: &Document, target: NodeId, values: &Map<String, Value>) -> Res
     // The variant first: which names are its slots depends on it (variants combined from separate
     // components can use one name for a slot in one and for another property in the other).
     let set = variant_set(doc, comp).unwrap_or(comp);
-    let variant_names: BTreeSet<String> = variant_options(doc, set).into_iter().map(|(k, _)| k).collect();
+    // Only a set has variants: a standalone component's child names aren't variant definitions.
+    let is_set = matches!(doc.node(set).map(|n| &n.kind), Some(NodeKind::ComponentSet { .. }));
+    let variant_names: BTreeSet<String> = if is_set { variant_options(doc, set).into_iter().map(|(k, _)| k).collect() } else { BTreeSet::new() };
     let (variants, mut rest): (Map<String, Value>, Map<String, Value>) = all.into_iter().partition(|(k, _)| variant_names.contains(k));
     set_properties(&mut s, inst, variants)?;
     let variant = match s.doc()?.node(inst).map(|n| &n.kind) {

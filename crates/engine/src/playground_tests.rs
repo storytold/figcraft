@@ -197,6 +197,19 @@ fn a_slot_is_tried_filled_with_a_component_or_empty() {
     assert_eq!(s.selection(), selection);
 }
 
+#[test]
+fn a_standalone_components_layer_names_are_no_variants() {
+    let mut s = Session::new();
+    let (card, chip, inst) = card(&mut s);
+    // A layer named like a variant ("Content=Default") in a component that is in no set.
+    run(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 4, "height": 4, "parent": card, "name": "Content=Default"}));
+    let doc = s.doc().unwrap().clone();
+    for target in [inst, card] {
+        assert_eq!(slot_preview(&doc, target, json!({"Content": chip}), 20, 60), ([255, 0, 0], vec![chip]), "{target}: filled with the chip");
+        assert_eq!(slot_preview(&doc, target, json!({"Content": null}), 20, 60), ([0, 255, 0], vec![]), "{target}: left empty");
+    }
+}
+
 /// The x, width and height of the layer named `name` in `root`'s subtree.
 fn geometry(doc: &Document, root: NodeId, name: &str) -> (f64, f64, f64) {
     let n = doc.subtree(root).into_iter().filter_map(|d| doc.node(d)).find(|n| n.name == name).unwrap();
