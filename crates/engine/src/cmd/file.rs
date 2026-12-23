@@ -20,6 +20,8 @@ mod export_html;
 pub(crate) mod import_ids;
 mod load;
 mod open;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod psd;
 mod save;
 mod version;
 
@@ -77,6 +79,22 @@ fn new_file(s: &mut Session, p: &Value, kind: FileKind) -> Result<Value> {
 /// File commands shared by the UI, CLI and automation, including conflict-safe saves and refresh.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
+        #[cfg(not(target_arch = "wasm32"))]
+        spec!(
+            "file.importPsd",
+            "Import PSD",
+            "{path}  imports an RGB 8-bit layered PSD onto the current page as one undo step",
+            true,
+            psd::import_command
+        ),
+        #[cfg(not(target_arch = "wasm32"))]
+        spec!(
+            "file.exportPsd",
+            "Export PSD",
+            "{path, scale?}  saves a layered RGB 8-bit PSD of the single selected layer at the selected scale (default 2×)",
+            false,
+            psd::export_command
+        ),
         spec!("file.new", "New design file", "{name?}", false, |s, p| new_file(s, p, FileKind::Design)),
         spec!(
             "file.newBoard",

@@ -33,6 +33,8 @@ pub mod library;
 mod movie;
 #[cfg_attr(target_arch = "wasm32", path = "penpot_web.rs")]
 pub mod penpot;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod psd;
 pub mod raw;
 pub mod rest;
 #[cfg_attr(target_arch = "wasm32", path = "sketch_web.rs")]
@@ -969,6 +971,16 @@ pub fn save_file(doc: &Document, path: &std::path::Path, thumbnail_png: Option<&
 /// (No `sync_all` yet: nothing around here promises durability across a power cut.)
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_file_atomic_checked(path, bytes, || Ok(()))
+}
+
+/// Hold the result of the final check until the atomic replacement finishes.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_file_atomic_checked<Held>(
+    path: &std::path::Path,
+    bytes: &[u8],
+    before_replace: impl FnOnce() -> std::io::Result<Held>,
+) -> std::io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
     static STAGING: AtomicU64 = AtomicU64::new(0);
@@ -989,7 +1001,7 @@ pub fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Resul
                     let _ = std::fs::remove_file(&tmp);
                     return Err(e);
                 }
-                return match std::fs::rename(&tmp, path) {
+                return match before_replace().and_then(|_held| std::fs::rename(&tmp, path)) {
                     Ok(()) => Ok(()),
                     // Leave nothing behind when the file can't take its place.
                     Err(e) => {
