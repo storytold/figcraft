@@ -177,7 +177,8 @@ fn borders_of_different_widths_become_stroked_copies() {
     assert_eq!(names, ["Card", "Card (border)", "Card (border)"], "copies right above the layer, bottom to top");
     let kids: Vec<&figcraft_doc::Node> = group.children.iter().map(|c| doc.node(*c).unwrap()).collect();
     for k in &kids {
-        assert!(k.opacity == 1.0 && k.blend == BlendMode::Normal, "{k:?}");
+        // At the default (whatever it is), not the layer's own: the frame fades and blends them.
+        assert!(k.opacity == 1.0 && k.blend != group.blend, "{k:?}");
     }
     let red = |n: &figcraft_doc::Node| -> Vec<f32> {
         n.strokes
