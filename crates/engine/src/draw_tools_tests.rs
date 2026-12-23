@@ -343,11 +343,11 @@ fn an_agents_later_edit_keeps_empty_text_on_a_path_it_renamed() {
 }
 
 /// Empty text on a path, left by a batch that ungroups the frame it is in or reorders it behind
-/// another layer: the path comes back where the batch left the text, and undo and redo take the
-/// batch back and make it again (#3925).
+/// another layer, and ends the edit or not: the path comes back where the batch left the text,
+/// and undo and redo take the batch back and make it again (#3925).
 #[test]
 fn a_batch_that_moves_empty_text_on_a_path_gives_the_path_back_where_it_left_the_text() {
-    for ungroup in [false, true] {
+    for (ungroup, end) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut s = Session::new();
         let f = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 300})).unwrap());
         let v = id(s.execute("vector.create", &json!({"path": "M0 0 L200 0", "x": 40, "y": 100, "parent": f})).unwrap());
@@ -361,24 +361,56 @@ fn a_batch_that_moves_empty_text_on_a_path_gives_the_path_back_where_it_left_the
         } else {
             json!({"command": "arrange.back", "params": {"ids": [b]}})
         };
-        s.execute("command.batch", &json!({"commands": [edit, {"command": "select.none", "params": {}}]})).unwrap();
-        assert!(editing(&s).is_none() && s.ds().unwrap().interaction.is_none(), "{ungroup}: editing ended");
+        let leave = if end { "text.edit.end" } else { "select.none" };
+        s.execute("command.batch", &json!({"commands": [edit, {"command": leave, "params": {}}]})).unwrap();
+        assert!(editing(&s).is_none() && s.ds().unwrap().interaction.is_none(), "{ungroup}, {leave}: editing ended");
         let check = |s: &Session, done: bool| {
             let doc = s.doc().unwrap();
-            assert_eq!(doc.validate(), Vec::<String>::new(), "{ungroup}, {done}");
-            assert!(doc.node(t).is_none(), "{ungroup}, {done}: the empty text is gone");
+            assert_eq!(doc.validate(), Vec::<String>::new(), "{ungroup}, {leave}, {done}");
+            assert!(doc.node(t).is_none(), "{ungroup}, {leave}, {done}: the empty text is gone");
             let path = doc.node(v).expect("the path is back");
             let moved = doc.world_transform(v).as_coeffs().iter().zip(world.as_coeffs()).any(|(a, b)| (a - b).abs() > 1e-6);
-            assert!(!moved, "{ungroup}, {done}: where it was on the canvas");
-            assert_eq!(path.parent == Some(f), !(ungroup && done), "{ungroup}, {done}: the ungroup");
-            assert_eq!(path.parent, doc.node(b).unwrap().parent, "{ungroup}, {done}");
-            assert_eq!(doc.index_in_parent(b) < doc.index_in_parent(v), !ungroup && done, "{ungroup}, {done}: the reorder");
+            assert!(!moved, "{ungroup}, {leave}, {done}: where it was on the canvas");
+            assert_eq!(path.parent == Some(f), !(ungroup && done), "{ungroup}, {leave}, {done}: the ungroup");
+            assert_eq!(path.parent, doc.node(b).unwrap().parent, "{ungroup}, {leave}, {done}");
+            assert_eq!(doc.index_in_parent(b) < doc.index_in_parent(v), !ungroup && done, "{ungroup}, {leave}, {done}: the reorder");
         };
         check(&s, true);
         s.undo().unwrap();
         check(&s, false);
         s.redo().unwrap();
         check(&s, true);
+    }
+}
+
+/// An agent sends a layer behind empty text being put on a path, then the text is left, also with
+/// the typing dropped first (entering Dev Mode): the path comes back in the text's new place, and
+/// undo and redo take the reorder back and make it again (#3925).
+#[test]
+fn an_agents_reorder_beside_empty_text_on_a_path_stays_when_it_is_left() {
+    for drop in [false, true] {
+        let mut s = Session::new();
+        let v = id(s.execute("vector.create", &json!({"path": "M0 0 L200 0", "x": 40, "y": 100})).unwrap());
+        let b = id(s.execute("shape.rectangle", &json!({"x": 400, "y": 400, "width": 10, "height": 10})).unwrap());
+        s.set_tool(crate::tools::ToolId::TextOnPath);
+        click(&mut s, 90.0, 103.0);
+        let t = editing(&s).expect("typing starts on the path");
+        s.execute_as(Some("Claude"), "arrange.back", &json!({"ids": [b]})).unwrap();
+        if drop {
+            s.drop_gesture().unwrap();
+        }
+        s.execute("text.edit.end", &json!({})).unwrap();
+        let b_behind = |s: &Session| {
+            let doc = s.doc().unwrap();
+            assert_eq!(doc.validate(), Vec::<String>::new(), "{drop}");
+            assert!(doc.node(t).is_none() && doc.node(v).is_some(), "{drop}: the path is back");
+            doc.index_in_parent(b) < doc.index_in_parent(v)
+        };
+        assert!(b_behind(&s), "{drop}: the reorder stays");
+        s.undo().unwrap();
+        assert!(!b_behind(&s), "{drop}: undo takes it back");
+        s.redo().unwrap();
+        assert!(b_behind(&s), "{drop}: redo makes it again");
     }
 }
 

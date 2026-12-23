@@ -158,14 +158,11 @@ impl Session {
             let merged = carried(at, &ended, &doc, page);
             // The path the emptied text gave back goes where the edits after `at` left the text
             // (moved out of a frame they took away, or reordered), not where it was at `at`.
-            match swap.filter(|(t, (path, _))| doc.contains(*t) && !ended.contains(*t) && ended.contains(*path) && !at.contains(*path)) {
-                Some((t, (path, from))) => {
-                    let mut d = (*merged).clone();
-                    let _ = d.remove(path);
-                    let _ = d.remove(t);
-                    if crate::textedit::put_back(&mut d, &from, path, &doc, t).is_ok() { Arc::new(d) } else { merged }
-                }
-                None => merged,
+            match swap.filter(|(t, (path, _))| !ended.contains(*t) && ended.contains(*path) && !at.contains(*path)) {
+                Some((t, (path, from))) if doc.contains(t) => path_back(&merged, t, path, &from, &doc).unwrap_or(merged),
+                // The edits after `at` ended the edit themselves and gave the path back: as they left it.
+                Some((_, (path, _))) if doc.contains(path) => doc,
+                _ => merged,
             }
         };
         (ds.page, ds.selection, ds.text_edit, ds.interaction) = (page, selection, text_edit, interaction);
@@ -201,7 +198,16 @@ impl Session {
             }
             self.record(uid, label, before.clone(), it.selection.clone(), page);
         } else {
-            let start = carried(before, &shown, &it.doc, page);
+            // A gesture begun before new text took the place of a path (Text on a path) holds the
+            // path: the edit is carried onto it as made with the path where the text is.
+            let swap = it.edits_text.as_ref().and_then(|te| Some((te.id, te.replaced.clone()?)));
+            let start = match swap.filter(|(t, (path, _))| !it.doc.contains(*t) && it.doc.contains(*path)) {
+                Some((t, (path, from))) => {
+                    let as_path = |d: &Arc<Document>| path_back(d, t, path, &from, d).unwrap_or_else(|| d.clone());
+                    carried(&as_path(before), &as_path(&shown), &it.doc, page)
+                }
+                None => carried(before, &shown, &it.doc, page),
+            };
             ds.doc = start.clone();
             let made = *start != *it.doc;
             it.doc = start;
@@ -875,6 +881,15 @@ fn carried(base: &Document, changed: &Document, onto: &Document, page: NodeId) -
         node.children = list;
     }
     Arc::new(doc)
+}
+
+/// `doc` with layer `text` taken away and layer `path` of `from` put back where `shown` has the
+/// text ([`crate::textedit::put_back`]), or `None` when it can't go there.
+fn path_back(doc: &Document, text: NodeId, path: NodeId, from: &Document, shown: &Document) -> Option<Arc<Document>> {
+    let mut d = doc.clone();
+    let _ = d.remove(path);
+    let _ = d.remove(text);
+    crate::textedit::put_back(&mut d, from, path, shown, text).ok().map(|()| Arc::new(d))
 }
 
 /// Lists `a` and `b` have the layers both hold in the same order.

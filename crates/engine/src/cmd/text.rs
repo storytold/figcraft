@@ -735,8 +735,10 @@ pub fn specs() -> Vec<CommandSpec> {
             let id = req_id("text.edit.begin", p, "id")?;
             let caret = num(p, "caret").map(|c| c.max(0.0) as usize);
             textedit::begin(s, id, caret, false)?;
-            // A text is edited where it shows: editing ends when another page does.
-            if let Some(page) = s.doc()?.page_of(id) {
+            // A text is edited where it shows: editing ends when another page does. The library
+            // store's root is no page to show.
+            let doc = s.doc()?;
+            if let Some(page) = doc.page_of(id).filter(|p| doc.pages.contains(p)) {
                 s.ds_mut()?.open_page(page);
             }
             ok()

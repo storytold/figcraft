@@ -863,6 +863,18 @@ fn going_to_another_page_ends_editing_at_once() {
     assert_eq!(data(&s, id).characters, "Hello!?.");
 }
 
+/// Editing a library copy's text by command never shows the hidden library store as a page.
+#[test]
+fn editing_a_library_text_keeps_the_page_shown() {
+    let (mut s, id) = setup("Hello");
+    let page = s.page().unwrap();
+    let doc = std::sync::Arc::make_mut(&mut s.ds_mut().unwrap().doc);
+    let store = doc.ensure_library_store();
+    doc.reparent(id, store, None).unwrap();
+    let _ = s.execute("text.edit.begin", &json!({"id": id}));
+    assert_eq!(s.page().unwrap(), page);
+}
+
 /// An agent's edit of the text being typed (a rename, a style) comes after the typing so far, a
 /// step of its own: the typing goes on after it, and undo and redo take each back and make it
 /// again apart (#3925).
