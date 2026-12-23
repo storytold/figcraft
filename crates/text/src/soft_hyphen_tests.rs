@@ -139,7 +139,7 @@ fn a_hyphen_that_never_fits_is_not_drawn() {
     }
     for s in ["i\u{AD}wide", "i\u{AD}\u{AD}wide", "i\u{301}\u{AD}wide"] {
         let t = wrapping(s);
-        let w = width("i") + 0.5;
+        let w = width(s.split('\u{AD}').next().unwrap()) + 0.5;
         let l = layout(&t, Some(w), None);
         assert!(l.lines[0].width <= w && l.lines[0].splits_word, "{s:?}: {:?}", l.lines[0]);
         assert!(drawn(&t, &l).iter().all(|line| !line.is_empty() && !line.contains('-')), "{s:?}: {:?}", drawn(&t, &l));
@@ -162,6 +162,10 @@ fn a_leading_soft_hyphen_makes_no_blank_line() {
             assert_eq!(la.height, lb.height, "{soft:?} {w}");
         }
     }
+    // At an ordinary width too, the space before one ends its line.
+    let t = wrapping("wide \u{AD}word");
+    let l = layout(&t, Some(width("word") + 0.5), None);
+    assert_eq!((l.lines.len(), l.lines[0].char_end), (2, 5), "{:?}", drawn(&t, &l));
 }
 
 #[test]
@@ -175,6 +179,77 @@ fn an_ellipsis_replaces_the_hyphen() {
     let l = layout(&t, Some(width("Donau-") + 1.0), Some(500.0));
     assert!(l.truncated && l.lines.len() == 1 && !l.lines[0].splits_word);
     assert!(!drawn(&t, &l)[0].contains('-'), "{:?}", drawn(&t, &l));
+}
+
+/// Text run on from the line cut after the last one shown leaves that line's own hyphen out.
+#[test]
+fn an_ellipsis_follows_no_hyphen_of_the_line_it_cuts() {
+    if !have_fonts() {
+        return;
+    }
+    let mut t = wrapping("Donau\u{AD}da\u{AD}dampfschiff");
+    t.auto_resize = TextAutoResize::Truncate;
+    t.max_lines = 1;
+    let w = width("Donaudampfschiff") + 50.0;
+    t.save_breaks(vec![6, 9], w);
+    let l = layout(&t, Some(w), Some(500.0));
+    assert!(l.truncated && l.lines.len() == 1);
+    assert!(l.glyphs.iter().any(|g| g.char_start == 7), "the next line's letters fill the line");
+    assert!(!l.glyphs.iter().any(|g| g.char_start == 8 && g.char_end > 8), "without its hyphen");
+}
+
+/// Saved line breaks are given up where the hyphen a line would end with has no room.
+#[test]
+fn a_saved_break_draws_no_hyphen_past_the_box() {
+    if !have_fonts() {
+        return;
+    }
+    let mut t = wrapping("i\u{AD}W");
+    let w = width("i") + 0.5;
+    t.save_breaks(vec![2], w);
+    // (A font standing in for one that isn't installed keeps them, its lines condensed to the box.)
+    let l = layout(&t, Some(w), None);
+    assert!(l.lines[0].width <= w + 0.01, "{:?} in {w}: {:?}", l.lines[0], drawn(&t, &l));
+    // Where it has room they hold.
+    let mut t = wrapping("Donau\u{AD}dampf");
+    let w = width("Donaudampf") + 50.0;
+    t.save_breaks(vec![6], w);
+    assert_eq!(drawn(&t, &layout(&t, Some(w), None)), ["Donau-", "dampf"]);
+}
+
+/// An opening mark after a soft hyphen that draws nothing, or a closing one before it, still hangs.
+#[test]
+fn hidden_soft_hyphens_let_punctuation_hang() {
+    if !have_fonts() {
+        return;
+    }
+    for align in [TextAlignH::Left, TextAlignH::Right, TextAlignH::Center] {
+        let at = |s: &str| {
+            let mut t = wrapping(s);
+            (t.align_h, t.hanging_punctuation) = (align, true);
+            let l = layout(&t, Some(width("hello") + 0.5), None);
+            (l.lines.len(), l.glyphs.iter().map(|g| (g.gid, g.x)).collect::<Vec<_>>())
+        };
+        assert_eq!(at("(hello)"), at("\u{AD}(hello)\u{AD}"), "{align:?}");
+    }
+}
+
+/// However many soft hyphens stand before a style run, title case knows the word goes on.
+#[test]
+fn title_case_goes_on_after_many_soft_hyphens() {
+    if !have_fonts() {
+        return;
+    }
+    let gids = |soft: usize| {
+        let mut t = wrapping(&format!("donau{}dampf", "\u{AD}".repeat(soft)));
+        t.style.case = TextCase::Title;
+        let mut style = t.style.clone();
+        style.font_size = 20.0;
+        t.runs.push(StyleRun { start: 5 + soft, end: 10 + soft, style });
+        t.normalize();
+        layout(&t, None, None).glyphs.iter().map(|g| g.gid).collect::<Vec<_>>()
+    };
+    assert_eq!(gids(0), gids(200));
 }
 
 /// Right to left, the hyphen is at the line's left end: the ellipsis replaces it there too, and the

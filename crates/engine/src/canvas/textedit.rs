@@ -785,7 +785,7 @@ pub fn key(s: &mut Session, key: &str, shift: bool, word: bool, line: bool) -> R
         // Plain arrows move on screen through right-to-left runs, by char elsewhere.
         "Left" | "Right" => match layout.as_ref().and_then(|l| l.visual_step(cur, key == "Right")) {
             Some(i) => i.min(n),
-            None => figcraft_text::caret_step(&t.characters, cur, key == "Right", layout.as_ref()).min(n),
+            None => figcraft_text::caret_step(&t.characters, cur, key == "Right", layout.as_deref()).min(n),
         },
         "Home" if line => 0,
         "End" if line => n,

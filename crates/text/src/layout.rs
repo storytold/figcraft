@@ -787,18 +787,19 @@ fn safe_break_index(items: &[Item], chars: &[char], cluster_start: &[bool], line
         let Some(&before) = at.checked_sub(1).and_then(|c| chars.get(c)) else { return true };
         // A break can only fall between two glyphs that are not the same cluster.
         a.char_end <= at
-            && !b.is_hidden()
             && cluster_start.get(at).copied().unwrap_or(true)
             && crate::breaks::safe_emergency_break(before, chars.get(at).copied().unwrap_or(before))
     };
     if safe(brk) {
         return brk;
     }
+    // Moved, a break leaves a soft hyphen with the letter before it.
+    let moved = |k: usize| safe(k) && !items.get(k).is_some_and(Item::is_hidden);
     // Capped: a malformed run of thousands of marks must not make layout quadratic.
     let carry = (brk + 1..items.len().min(brk + 257))
         .take_while(|&k| items.get(k).is_some_and(|it| it.ch != '\n' && it.ch != LINE_SEPARATOR))
-        .find(|&k| safe(k));
-    (line_start + 1..brk).rev().find(|&k| safe(k)).or(carry).unwrap_or(brk)
+        .find(|&k| moved(k));
+    (line_start + 1..brk).rev().find(|&k| moved(k)).or(carry).unwrap_or(brk)
 }
 
 /// Where a line overflowing at item `i` with no place to break breaks inside a word: before `i`, or,
@@ -962,10 +963,11 @@ fn break_lines(
         let w = it.adv;
         // Hanging punctuation takes no room inside the box.
         let rtl = rtl_para_at(it.char_start);
-        let hung_start = items.get(line_start).filter(|f| hang.opens(f, rtl)).map_or(0.0, |f| f.adv);
+        let first = first_shown.filter(|f| *f >= line_start);
+        let hung_start = items.get(first.unwrap_or(i)).filter(|f| hang.opens(f, rtl)).map_or(0.0, |f| f.adv);
         let hung = hung_start + if hang.closes(it, rtl) { w } else { 0.0 };
         if let Some(maxw) = wrap_of(para, line_in_para)
-            && let Some(first) = first_shown.filter(|f| *f >= line_start)
+            && let Some(first) = first
             && !it.is_space()
             && !it.is_hidden()
         {
@@ -973,7 +975,15 @@ fn break_lines(
             let line_char = items.get(line_start).map_or(0, |f| f.char_start);
             let any_width = saved.as_ref().is_some_and(|s| s.any_width);
             let brk = match saved.as_mut().map(|s| s.due(line_char, it.char_start)) {
-                Some(true) => Some(i),
+                // As wide as the saved lines may be, the hyphen a line ends with needs room too.
+                Some(true) => {
+                    let room = (maxw - line_indent + hung_start) * SAVED_LINE_SLACK + 1.0;
+                    let end = i.checked_sub(1).and_then(|k| items.get(k));
+                    if !any_width && end.is_some_and(|end| !hyphen_fits(end, x, room, hang, rtl)) {
+                        return None;
+                    }
+                    Some(i)
+                }
                 Some(false) if !any_width && width > room * SAVED_LINE_SLACK + 1.0 => return None,
                 Some(false) => None,
                 None => (width > room + 1e-6).then(|| {
@@ -1062,10 +1072,13 @@ fn emergency_breaks(items: &[Item], policy: BreakPolicy, lines: &[LineRange]) ->
 /// measures it.
 fn hung_width(items: &[Item], (s, e, para_end, _): LineRange, hang: Hang, rtl_para_at: &dyn Fn(usize) -> bool) -> f64 {
     let rtl = items.get(s).is_some_and(|it| rtl_para_at(it.char_start));
-    let first = items.get(s).filter(|it| hang.opens(it, rtl)).map_or(0.0, |it| it.adv);
-    let last = e
-        .checked_sub(1)
-        .filter(|k| *k > s)
+    // Soft hyphens that draw nothing at either end aside.
+    let shown = |k: &usize| items.get(*k).is_some_and(|it| !it.is_hidden());
+    let start = (s..e).find(shown).unwrap_or(s);
+    let first = items.get(start).filter(|it| hang.opens(it, rtl)).map_or(0.0, |it| it.adv);
+    let end = if para_end { (s..e).rev().find(shown) } else { e.checked_sub(1) };
+    let last = end
+        .filter(|k| *k > start)
         .and_then(|k| items.get(k))
         .filter(|it| hang.closes(it, rtl))
         .map_or(0.0, |it| if para_end { it.adv } else { it.end_adv() });
@@ -1105,8 +1118,10 @@ impl Hang {
     }
 
     /// How far a line's punctuation hangs past its visual left and right edges: its visible text
-    /// is items `s..vis_end`, its first an opening mark, its last a closing one.
+    /// is items `s..vis_end` (past soft hyphens that draw nothing), its first an opening mark, its
+    /// last a closing one.
     fn sides(self, items: &[Item], s: usize, vis_end: usize, rtl: bool) -> (f64, f64) {
+        let s = (s..vis_end).find(|k| items.get(*k).is_some_and(|it| !it.is_hidden())).unwrap_or(s);
         let start = items.get(s).filter(|it| vis_end > s && self.opens(it, rtl)).map_or(0.0, |it| it.adv);
         let end = items.get(vis_end.wrapping_sub(1)).filter(|it| vis_end > s + 1 && self.closes(it, rtl)).map_or(0.0, |it| it.adv);
         if rtl { (end, start) } else { (start, end) }
@@ -1445,7 +1460,8 @@ fn truncate_layout(out: &mut TextLayout, finish: &LayoutFinish<'_>, squeeze: f64
                 if pen > maxw {
                     break;
                 }
-                if !is_line_break(it.ch) {
+                // (Not the hyphen that line ends with: the ellipsis stands for it too.)
+                if !is_line_break(it.ch) && it.ch != SOFT_HYPHEN {
                     out.glyphs.extend(glyph_at(styles, it, pen, baseline));
                     pen += it.adv;
                 }
@@ -2149,9 +2165,7 @@ fn shape_segment(chars: &[char], seg: &Segment, face: &Arc<Face>, features: &[Fe
     // Map each source char through the case (title case looks at the char before the segment, so
     // a word split across styled runs is capitalised once) and remember synthesised small caps.
     let mut mapped: Vec<(char, usize, bool)> = Vec::with_capacity(end.saturating_sub(start));
-    // (Past soft hyphens, which are inside their word; capped, so a run of them stays cheap.)
-    let mut earlier = chars.get(start.saturating_sub(64)..start).unwrap_or(&[]).iter().rev().copied().filter(|c| *c != SOFT_HYPHEN);
-    let (mut prev, mut before) = (earlier.next(), earlier.next());
+    let (mut prev, mut before) = crate::breaks::chars_before(chars, start);
     for (i, c) in chars.get(start..end).unwrap_or(&[]).iter().enumerate() {
         let src = start + i;
         if *c == SOFT_HYPHEN {

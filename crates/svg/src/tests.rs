@@ -721,12 +721,41 @@ fn live_text_drawn_closer_together_is_outlined() {
     assert!(!svg.contains("<tspan") && svg.contains("<path "), "{svg}");
 }
 
+/// Whether text can be laid out at all: craft-fonts is optional, and a machine may have no font.
+fn has_a_font() -> bool {
+    figcraft_text::scan_system_fonts();
+    !figcraft_text::layout(&figcraft_doc::TextData::new("a"), None, None).glyphs.is_empty()
+}
+
+/// Title case goes on over a style run that starts after soft hyphens, as the layout draws it.
+#[test]
+fn live_text_title_case_passes_over_soft_hyphens() {
+    use figcraft_doc::{StyleRun, TextCase, TextData};
+    if !has_a_font() {
+        return;
+    }
+    let mut d = Document::new("t");
+    let page = d.first_page().unwrap();
+    let mut text = TextData::new("donau\u{AD}\u{AD}dampf");
+    text.style.case = TextCase::Title;
+    let mut style = text.style.clone();
+    style.fills = Some(vec![Paint::solid(Color::from_hex("00FF00").unwrap())]);
+    text.runs.push(StyleRun { start: 7, end: 12, style });
+    text.normalize();
+    let id = d.create(page, NodeKind::Text(text.into()), "Text", 0.0, 0.0, 500.0, 80.0).unwrap();
+    d.get_mut(id).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+    let svg = export_svg(&d, &[id], &SvgOptions { outline_text: false, ..SvgOptions::default() }).unwrap();
+    assert!(svg.contains(">Donau</tspan>") && svg.contains(">dampf</tspan>"), "{svg}");
+}
+
 /// Live text shows the hyphen of a soft hyphen a line breaks at, which no viewer adds to a `<tspan>`,
 /// and leaves the others out (#3973), for plain and per-run spans.
 #[test]
 fn live_text_draws_the_hyphen_of_a_broken_soft_hyphen() {
     use figcraft_doc::{StyleRun, TextAutoResize, TextData};
-    figcraft_text::scan_system_fonts();
+    if !has_a_font() {
+        return;
+    }
     for styled in [false, true] {
         let mut d = Document::new("t");
         let page = d.first_page().unwrap();

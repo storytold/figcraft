@@ -110,6 +110,13 @@ pub(crate) fn soft_hyphens(chars: &[char]) -> Vec<bool> {
         .collect()
 }
 
+/// The char before char `at` and the one before that, past soft hyphens, which are inside their word:
+/// what [`figcraft_doc::TextCase::apply_between`] needs to know whether a word goes on at `at`.
+pub fn chars_before(chars: &[char], at: usize) -> (Option<char>, Option<char>) {
+    let mut before = chars.get(..at).unwrap_or(chars).iter().rev().copied().filter(|c| *c != SOFT_HYPHEN);
+    (before.next(), before.next())
+}
+
 /// Whether the char at `at` is part of a word: a letter, a digit, a mark, a soft hyphen, or an
 /// apostrophe between letters ("don't").
 fn in_word(chars: &[char], at: usize) -> bool {
