@@ -1,9 +1,8 @@
 //! FigCraft's icon set, drawn in code from simple primitives on a 16×16 grid. Original artwork
 //! (MIT OR Apache-2.0): no third-party icons are used anywhere.
 //!
-//! The grid is pixel-exact at 16 px: 1-unit strokes sit on half coordinates (pixel centres) and
-//! fills on whole ones. Larger boxes scale by whole steps and smaller ones are hinted: straight
-//! strokes snap to the pixel grid so they stay one sharp pixel wide at any size.
+//! Tool, mode and sidebar marks share a stroke weight from 14 to 20 points. Strokes taper
+//! in smaller boxes and grow in larger previews. The FigCraft logo keeps its own grid fit.
 
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
@@ -22,6 +21,9 @@ macro_rules! icons {
         }
     };
 }
+
+/// Stroke width in points for standard icons and their custom toolbar and canvas variants.
+pub(crate) const ICON_STROKE: f32 = 1.25;
 
 mod draw;
 
