@@ -215,6 +215,8 @@ pub(crate) struct TextMerge {
     base: Vec<Styled>,
     /// The groups of runs edited on either side, in text order.
     groups: Vec<Group>,
+    /// Each base paragraph's chars and its opening newline ([`base_paragraphs`]), in order.
+    spans: Vec<Range<usize>>,
     base_paras: Paras,
     branch: Paras,
     main: Paras,
@@ -249,7 +251,8 @@ impl TextMerge {
                 tb.len() != tm.len() || tb.iter().zip(&tm).any(|((b, at), (m, _))| merge_typed(base_paras.source(*at), *b, *m, Side::Main).1);
             g.lists_differ = !g.branch.is_empty() && g.branch == g.main && differ;
         }
-        Some(TextMerge { base, groups, base_paras, branch, main, fields })
+        let spans = base_paragraphs(&base).into_iter().map(|(opening, chars)| opening.unwrap_or(chars.start)..chars.end).collect();
+        Some(TextMerge { base, groups, spans, base_paras, branch, main, fields })
     }
 
     fn paras(&self, side: Side) -> &Paras {
@@ -307,7 +310,7 @@ impl TextMerge {
         for g in &self.groups {
             let side = if g.conflicts() { pick(&g.name()).unwrap_or(Side::Main) } else { g.edited_by() };
             for h in g.hunks(side) {
-                let dropped = if g.conflicts() { Vec::new() } else { self.dropped_by(side, h) };
+                let dropped: Vec<usize> = self.dropped_by(side, h).collect();
                 match (dropped.first(), dropped.last()) {
                     // Keeping the paragraphs the other side changed keeps their base chars.
                     (Some(&first), Some(&last)) if pick(&para_name(first)).unwrap_or(Side::Main) != side => {
@@ -366,29 +369,40 @@ impl TextMerge {
 
     /// Base paragraph `k`'s chars and its opening newline, which runs it into the one before.
     fn span(&self, k: usize) -> Range<usize> {
-        base_paragraphs(&self.base).get(k).map_or(0..0, |(opening, chars)| opening.unwrap_or(chars.start)..chars.end)
+        self.spans.get(k).cloned().unwrap_or(0..0)
     }
 
     /// The base paragraphs, in order, that edit `h` of `side` deletes (or runs into another) while
     /// the other side changed their settings: what happens to them follows the first one's conflict.
-    fn dropped_by(&self, side: Side, h: &Hunk) -> Vec<usize> {
-        (0..self.base_paras.lists.len())
-            .filter(|&k| {
-                let span = self.span(k);
-                h.start < h.end
-                    && h.start < span.end
-                    && span.start < h.end
-                    && self.paras(side).of_base.get(k) == Some(&None)
-                    && self.para_conflicts(k)
-            })
-            .collect()
+    fn dropped_by(&self, side: Side, h: &Hunk) -> impl Iterator<Item = usize> + '_ {
+        // Spans are in base order, so only those from the first ending after the edit's start on
+        // can overlap it.
+        let first = self.spans.partition_point(|s| s.end <= h.start);
+        let (start, end) = (h.start, h.end);
+        (self.spans.iter().enumerate().skip(first))
+            .take_while(move |(_, span)| start < end && span.start < end)
+            .map(|(k, _)| k)
+            .filter(move |&k| self.drops(side, k))
+    }
+
+    /// Whether `side` deleted base paragraph `k` (or ran it into another) while the other side
+    /// changed its settings.
+    fn drops(&self, side: Side, k: usize) -> bool {
+        self.paras(side).of_base.get(k) == Some(&None) && self.para_conflicts(k)
     }
 
     /// The paragraph whose conflict decides base paragraph `k`'s: the first that the edit deleting
     /// `k` deletes with it, else `k`.
     fn lead(&self, k: usize) -> usize {
-        let edits = self.groups.iter().filter(|g| !g.conflicts()).flat_map(|g| g.hunks(g.edited_by()).iter().map(|h| (g.edited_by(), h)));
-        edits.map(|(side, h)| self.dropped_by(side, h)).find(|d| d.contains(&k)).and_then(|d| d.first().copied()).unwrap_or(k)
+        let span = self.span(k);
+        let edits = self
+            .groups
+            .iter()
+            .flat_map(|g| [Side::Branch, Side::Main].into_iter().flat_map(move |side| g.hunks(side).iter().map(move |h| (side, h))));
+        edits
+            .filter(|(side, h)| h.start < h.end && h.start < span.end && span.start < h.end && self.drops(*side, k))
+            .find_map(|(side, h)| self.dropped_by(side, h).next())
+            .unwrap_or(k)
     }
 
     /// Base paragraph `k`'s list settings in the base, on the branch and on main, each with the

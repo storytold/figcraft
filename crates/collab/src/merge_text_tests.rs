@@ -524,3 +524,43 @@ fn a_paragraph_both_sides_typed_alike_merges_against_the_one_it_was_typed_in() {
         assert_eq!((list_of(t, "B"), list_of(t, "C"), t.para_wrap_style(2)), (ListStyle::Numbered, ListStyle::None, WrapStyle::Pretty));
     }
 }
+
+#[test]
+fn a_deleted_paragraphs_choice_holds_where_its_run_conflicts_too() {
+    // The branch retypes "A" as "X" and deletes "B"; main retypes A as "Y" and numbers B. The run
+    // and B are two choices, and B's holds whichever side the run takes.
+    let (base, mut branch, mut main, id) = files_with(TextData::new("A\nB\nC"));
+    edit(&mut branch, id, |t| {
+        t.replace_range(2, 4, "");
+        t.replace_range(0, 1, "X");
+    });
+    edit(&mut main, id, |t| {
+        t.replace_range(0, 1, "Y");
+        t.set_para_lists(2, 3, |pl| pl.list = ListStyle::Numbered);
+    });
+    let p = plan(&base, &branch, &main).unwrap();
+    let (run, para) = (Key::Field(id, Prop::Kind, "run_1".into()), Key::Field(id, Prop::Kind, "paragraph_2".into()));
+    assert_eq!(p.conflicts.iter().map(|c| &c.key).collect::<Vec<_>>(), [&run, &para]);
+    let picks = |r: Side, b: Side| {
+        let para = &para;
+        move |k: &Key| Some(if k == para { b } else { r })
+    };
+    let (doc, _) = p.merge(&main, Side::Branch, &picks(Side::Branch, Side::Main)).unwrap();
+    let t = text(&doc, id);
+    assert_eq!((t.characters.as_str(), list_of(t, "B"), list_of(t, "X")), ("X\nB\nC", ListStyle::Numbered, ListStyle::None));
+    let (doc, _) = p.merge(&main, Side::Branch, &picks(Side::Branch, Side::Branch)).unwrap();
+    assert_eq!(text(&doc, id).characters, "X\nC");
+}
+
+#[test]
+fn a_one_char_edit_in_a_text_of_many_paragraphs_merges() {
+    // Each paragraph used to rescan the whole text for every edit: billions of steps here.
+    let (base, mut branch, mut main, id) = files_with(TextData::new(vec!["ab"; 50_000].join("\n")));
+    edit(&mut branch, id, |t| t.replace_range(0, 1, "x"));
+    edit(&mut main, id, |t| t.align_h = TextAlignH::Center);
+    let p = plan(&base, &branch, &main).unwrap();
+    assert!(p.conflicts.is_empty(), "{:?}", p.conflicts);
+    let (doc, _) = p.merge(&main, Side::Branch, &|_| None).unwrap();
+    let t = text(&doc, id);
+    assert!(t.characters.starts_with("xb\nab") && t.align_h == TextAlignH::Center);
+}
