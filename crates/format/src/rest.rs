@@ -54,7 +54,7 @@ mod variables;
 #[cfg(test)]
 mod video_tests;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use figcraft_doc::color::{ImageFilterModel, Paint, PaintKind};
@@ -1550,15 +1550,16 @@ impl<'a> Ctx<'a> {
         let owner = |doc: &Document, id: NodeId| {
             doc.ancestors(id).into_iter().find(|a| doc.node(*a).is_some_and(|n| matches!(n.kind, NodeKind::Component { .. })))
         };
-        let mut uses: BTreeMap<NodeId, BTreeSet<NodeId>> = BTreeMap::new();
+        let mut uses: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
         for (inst, c, _) in &links {
             if let Some(o) = owner(&self.doc, *inst) {
-                uses.entry(o).or_default().insert(*c);
+                uses.entry(o).or_default().push(*c);
             }
         }
+        let groups = cycle_groups(&uses);
         let mut linked = Vec::new();
         for (inst, c, j) in links {
-            if owner(&self.doc, inst).is_some_and(|o| reaches(&uses, c, o)) {
+            if owner(&self.doc, inst).is_some_and(|o| groups.get(&o).is_some_and(|g| groups.get(&c) == Some(g))) {
                 self.warn("instances that would nest a component inside itself were imported as frames");
                 continue;
             }
@@ -1736,19 +1737,79 @@ pub fn short_prop_name(raw: &str) -> &str {
     }
 }
 
-/// Whether component `to` is reachable from component `from` through the instances inside them.
-fn reaches(uses: &BTreeMap<NodeId, BTreeSet<NodeId>>, from: NodeId, to: NodeId) -> bool {
-    let mut seen = BTreeSet::new();
-    let mut stack = vec![from];
-    while let Some(c) = stack.pop() {
-        if c == to {
-            return true;
+/// The strongly connected component of every component that takes part in `uses`, found once in
+/// linear time with hash lookups, so each link check is a constant-time lookup. A link from `o` to `c`
+/// lies on a cycle exactly when both share a component.
+fn cycle_groups(uses: &HashMap<NodeId, Vec<NodeId>>) -> HashMap<NodeId, usize> {
+    struct Walk<'g> {
+        uses: &'g HashMap<NodeId, Vec<NodeId>>,
+        index: HashMap<NodeId, usize>,
+        low: HashMap<NodeId, usize>,
+        on_stack: HashSet<NodeId>,
+        stack: Vec<NodeId>,
+        work: Vec<(NodeId, std::vec::IntoIter<NodeId>)>,
+        group: HashMap<NodeId, usize>,
+        groups: usize,
+    }
+    impl Walk<'_> {
+        fn enter(&mut self, n: NodeId) {
+            let at = self.index.len();
+            self.index.insert(n, at);
+            self.low.insert(n, at);
+            self.stack.push(n);
+            self.on_stack.insert(n);
+            let children: Vec<NodeId> = self.uses.get(&n).into_iter().flatten().copied().collect();
+            self.work.push((n, children.into_iter()));
         }
-        if seen.insert(c) {
-            stack.extend(uses.get(&c).into_iter().flatten().copied());
+        fn run(&mut self, start: NodeId) {
+            self.enter(start);
+            while let Some((n, children)) = self.work.last_mut() {
+                let n = *n;
+                if let Some(m) = children.next() {
+                    if !self.index.contains_key(&m) {
+                        self.enter(m);
+                    } else if self.on_stack.contains(&m) {
+                        let m_index = self.index.get(&m).copied().unwrap_or(0);
+                        let low = self.low.get(&n).copied().unwrap_or(0);
+                        self.low.insert(n, low.min(m_index));
+                    }
+                    continue;
+                }
+                self.work.pop();
+                let low = self.low.get(&n).copied().unwrap_or(0);
+                if self.index.get(&n).copied() == Some(low) {
+                    while let Some(top) = self.stack.pop() {
+                        self.on_stack.remove(&top);
+                        self.group.insert(top, self.groups);
+                        if top == n {
+                            break;
+                        }
+                    }
+                    self.groups += 1;
+                }
+                if let Some((parent, _)) = self.work.last() {
+                    let parent_low = self.low.get(parent).copied().unwrap_or(0);
+                    self.low.insert(*parent, parent_low.min(low));
+                }
+            }
         }
     }
-    false
+    let mut walk = Walk {
+        uses,
+        index: HashMap::new(),
+        low: HashMap::new(),
+        on_stack: HashSet::new(),
+        stack: Vec::new(),
+        work: Vec::new(),
+        group: HashMap::new(),
+        groups: 0,
+    };
+    for n in uses.keys().chain(uses.values().flatten()).copied() {
+        if !walk.index.contains_key(&n) {
+            walk.run(n);
+        }
+    }
+    walk.group
 }
 
 /// The override group of an overridden field name.

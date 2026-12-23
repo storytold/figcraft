@@ -110,6 +110,48 @@ fn copy_as_swiftui_and_compose_copy_the_frames_code_and_wait_for_a_selection() {
 }
 
 #[test]
+fn restoring_the_thumbnail_from_the_cover_frames_canvas_menu() {
+    use figcraft_engine::cmd::file::{file_bytes, load_bytes, thumbnail};
+
+    let mut s = Session::new();
+    s.execute("frame.create", &json!({"width": 200, "height": 50})).unwrap();
+    let first_page = thumbnail(s.doc().unwrap()).unwrap();
+    s.execute("page.add", &json!({})).unwrap();
+    s.execute("frame.create", &json!({"x": -120, "y": 0, "width": 60, "height": 60})).unwrap();
+    let cover = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 60, "height": 60, "name": "Cover"})).unwrap());
+    s.execute("object.setThumbnail", &json!({"id": cover})).unwrap();
+    let chosen = thumbnail(s.doc().unwrap()).unwrap();
+    assert_ne!(chosen, first_page);
+    let mut u = Ui::new(s);
+    let label = "Restore default thumbnail";
+    let open_menu = |u: &mut Ui, x| {
+        let at = u.app.to_screen(x, 30.0);
+        crate::canvas::open_context_menu(&mut u.app, at, false);
+        u.frame(vec![]);
+        flat(&u.frame_output(vec![]).shapes)
+    };
+    assert!(!has_text(&open_menu(&mut u, -90.0), label), "another frame cannot restore the cover");
+    let restore = |u: &mut Ui| {
+        let at = text_center(&open_menu(u, 30.0), label);
+        u.button(at, true);
+        u.button(at, false);
+        assert!(u.app.ui.context_menu.is_none());
+        assert_eq!(thumbnail(u.app.session.doc().unwrap()).unwrap(), first_page);
+    };
+    restore(&mut u);
+    assert!(!has_text(&open_menu(&mut u, 30.0), label));
+    u.app.ui.context_menu = None;
+    u.frame(vec![]);
+    u.app.session.undo().unwrap();
+    assert_eq!(thumbnail(u.app.session.doc().unwrap()).unwrap(), chosen);
+    restore(&mut u);
+    let bytes = file_bytes(u.app.session.ds().unwrap()).unwrap();
+    assert_eq!(figcraft_format::thumbnail::thumbnail_png(std::io::Cursor::new(&bytes)).unwrap(), first_page);
+    let (reopened, _) = load_bytes(&bytes, "cover.figcraft").unwrap();
+    assert_eq!(reopened.get(cover).unwrap().name, "Cover");
+}
+
+#[test]
 fn the_context_menu_offers_go_to_main_for_an_instance() {
     // Right-clicking an instance reaches its main component: the menu offers "Go to main
     // component" instead of "Create component" (which is for plain layers).
@@ -187,6 +229,55 @@ fn an_instances_context_menu_swaps_to_a_component_in_its_mains_frame() {
     assert_eq!(u.app.session.ds().unwrap().history.undo.len(), steps + 1, "in one undo step");
     u.app.session.undo().unwrap();
     assert_eq!(main(&u), Some(arrow), "undo swaps it back");
+}
+
+#[test]
+fn an_instances_context_menu_leaves_out_mains_that_would_contain_themselves() {
+    let mut s = Session::new();
+    let icons = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 200, "height": 60, "name": "Icons"})).unwrap());
+    let arrow = component(&mut s, "Arrow", 10, 10, Some(icons));
+    let badge = component(&mut s, "Badge", 50, 10, Some(icons));
+    let check = component(&mut s, "Check", 90, 10, Some(icons));
+    let star = component(&mut s, "Star", 130, 10, Some(icons));
+    // Star's default would also close a loop, but the existing Accent value takes precedence.
+    s.execute("component.addProperty", &json!({"id": arrow, "name": "Accent", "type": "instanceSwap", "default": check})).unwrap();
+    s.execute("component.addProperty", &json!({"id": star, "name": "Accent", "type": "instanceSwap", "default": badge})).unwrap();
+    // Badge shows an Arrow: swapping that Arrow to Badge would put Badge inside itself.
+    let nested = id(&s.execute("instance.create", &json!({"component": arrow, "x": 0, "y": 0, "parent": badge})).unwrap());
+    let mut u = Ui::new(s);
+    assert!(swap_rows(&mut u, nested).iter().any(|r| r.0 == "Check"));
+    u.app.session.execute("component.addProperty", &json!({"id": check, "name": "Icon", "type": "instanceSwap", "default": badge})).unwrap();
+    let rows = swap_rows(&mut u, nested);
+    let row = |name: &str| rows.iter().find(|r| r.0 == name).map(|r| r.1);
+    assert!(row("Badge").is_none(), "the main holding the instance isn't offered");
+    assert!(row("Check").is_none(), "its default swap property would show Badge inside Badge");
+    let steps = u.app.session.ds().unwrap().history.undo.len();
+    crate::component_swap_default_tests::click(&mut u, row("Star").expect("another icon in the frame is offered"));
+    let main = match u.app.session.doc().unwrap().node(nested).unwrap().kind {
+        figcraft_doc::NodeKind::Instance { component, .. } => Some(component),
+        _ => None,
+    };
+    assert_eq!(main, Some(star), "the instance swaps to it");
+    assert_eq!(u.app.session.ds().unwrap().history.undo.len(), steps + 1, "in one undo step");
+}
+
+#[test]
+fn inspect_refuses_a_canvas_menu_swap() {
+    let mut s = Session::new();
+    let arrow = component(&mut s, "Icons/Arrow", 0, 0, None);
+    component(&mut s, "Icons/Check", 50, 0, None);
+    let inst = id(&s.execute("instance.create", &json!({"component": arrow, "x": 0, "y": 200})).unwrap());
+    let mut u = Ui::new(s);
+    u.app.ui.right_tab = crate::RightTab::Inspect;
+    let rows = swap_rows(&mut u, inst);
+    let steps = u.app.session.ds().unwrap().history.undo.len();
+    let (_, at) = rows.iter().find(|r| r.0 == "Icons/Check").unwrap();
+    crate::component_swap_default_tests::click(&mut u, *at);
+    assert!(u.app.ui.context_menu.is_none());
+    assert!(
+        matches!(u.app.session.doc().unwrap().node(inst).unwrap().kind, figcraft_doc::NodeKind::Instance { component, .. } if component == arrow)
+    );
+    assert_eq!(u.app.session.ds().unwrap().history.undo.len(), steps);
 }
 
 #[test]

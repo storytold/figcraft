@@ -794,11 +794,35 @@ pub fn save_native_file<Held>(
     refused.map_or_else(|| written.map_err(|e| EngineError::Other(e.to_string())), Err)
 }
 
+/// The first folder on the way to `path` that does not exist yet (`None` when its parent folder
+/// exists, or when it can't be looked at, so the OS error speaks for itself). A file where a
+/// folder should be is not a missing folder.
+#[cfg(not(target_arch = "wasm32"))]
+fn missing_folder(path: &Path) -> Option<PathBuf> {
+    let abs = std::path::absolute(path).ok()?;
+    let mut at = abs.parent()?;
+    let mut first = None;
+    loop {
+        match std::fs::metadata(at) {
+            Ok(meta) => return if meta.is_dir() { first } else { None },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => first = Some(at.to_path_buf()),
+            Err(_) => return None,
+        }
+        at = at.parent()?;
+    }
+}
+
 /// Write `bytes` to `path` through a uniquely named staging file and one atomic rename (see
-/// [`figcraft_format::write_file_atomic`]).
+/// [`figcraft_format::write_file_atomic`]). A missing parent folder is named in the error instead
+/// of leaving the caller with a raw OS error (#3559); nothing is created for it.
 pub fn write(path: impl AsRef<Path>, bytes: &[u8]) -> Result<()> {
     let path = path.as_ref();
-    write_atomic(&allow(path, Access::Write)?, bytes).map_err(io(path))
+    let resolved = allow(path, Access::Write)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(missing) = missing_folder(&resolved) {
+        return Err(EngineError::Other(format!("{}: folder does not exist: {} (create it first)", shown(path), shown(&missing))));
+    }
+    write_atomic(&resolved, bytes).map_err(io(path))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
