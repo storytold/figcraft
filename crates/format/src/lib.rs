@@ -191,6 +191,16 @@ impl From<Document> for Loaded {
     }
 }
 
+/// File extension for an encoded image, using the same signature detection as import.
+pub fn image_extension(bytes: &[u8]) -> Option<&'static str> {
+    let format = craft_image_codecs::detect(bytes)?;
+    // Keep the extension used by existing handoff files.
+    if format == craft_image_codecs::Format::Tiff {
+        return Some("tiff");
+    }
+    format.extensions().first().copied()
+}
+
 /// Content hash used as an image's key.
 pub fn image_hash(bytes: &[u8]) -> String {
     let d = sha2::Sha256::digest(bytes);

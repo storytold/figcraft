@@ -247,6 +247,13 @@ fn enter_on_reset_slot_resets_the_slot_instead_of_inserting_a_match() {
     assert!(slot_content(&u, inst).is_empty(), "back to the main's (empty) content, nothing inserted");
 }
 
+#[test]
+fn enter_on_clear_slot_empties_the_slot_instead_of_inserting_a_match() {
+    let (u, inst, slot) = enter_on_slot_command("Clear slot");
+    assert!(slot_content(&u, inst).is_empty(), "cleared, nothing inserted");
+    assert!(figcraft_engine::components::slot_edited(u.app.session.doc().unwrap(), slot), "empty on purpose");
+}
+
 fn preferred(u: &Ui, card: NodeId) -> Vec<NodeId> {
     match u.app.session.doc().unwrap().node(card).map(|n| &n.kind) {
         Some(NodeKind::Component { props, .. }) => match props.get("Content") {

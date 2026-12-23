@@ -18,8 +18,8 @@ use egui::{Id, Sense, Ui, vec2};
 use figcraft_doc::{Document, Node, NodeId, NodeKind, PropDef, SlotSettings, VariableType};
 use figcraft_engine::cmd::component::{can_add_variant, can_combine_variants};
 use figcraft_engine::components::{
-    PROP_BINDING, default_variant, inside_instance, instance_prop_list, owning_component, owning_instance, prop_list, slot_def, slot_edited,
-    slots_of, variant_conflicts, variant_name, variant_options, variant_props, variant_set, variants_with,
+    PROP_BINDING, default_variant, inside_instance, instance_prop_list, malformed_variants, owning_component, owning_instance, prop_list, slot_def,
+    slot_edited, slots_of, variant_conflicts, variant_name, variant_options, variant_props, variant_set, variants_with,
 };
 use figcraft_engine::library;
 use serde_json::{Value, json};
@@ -228,7 +228,7 @@ fn slot_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, slot: NodeId, nam
 /// The fill menu of slot `slot` inside an instance: its preferred components first, then (unless
 /// it takes `only_preferred` ones) every local component of `comps` and the published components
 /// of enabled libraries, under a search field as in the swap menus; then, in place while those
-/// scroll, select the slot and reset it to the main's default content.
+/// scroll, select the slot, clear it and reset it to the main's default content.
 fn slot_fill(
     app: &mut FigApp,
     ui: &mut Ui,
@@ -240,8 +240,9 @@ fn slot_fill(
     w: f32,
 ) {
     let edited = slot_edited(doc, slot);
-    let label = match (edited, doc.node(slot).map_or(0, |n| n.children.len())) {
-        (false, 0) => tr("Empty").to_string(),
+    let count = doc.node(slot).map_or(0, |n| n.children.len());
+    let label = match (edited, count) {
+        (_, 0) => tr("Empty").to_string(),
         (false, _) => tr("Default content").to_string(),
         (true, k) => trn("{n} layers", k, &[]),
     };
@@ -262,6 +263,10 @@ fn slot_fill(
     let footer = |ui: &mut Ui| {
         if menu_item(ui, tr("Select slot"), "") {
             cmd = Some(("select.set", json!({"ids": [slot.0]})));
+            ui.close();
+        }
+        if count > 0 && menu_item(ui, tr("Clear slot"), "") {
+            cmd = Some(("instance.clearSlot", json!({"id": slot.0})));
             ui.close();
         }
         if edited && menu_item(ui, tr("Reset slot"), "") {
@@ -350,9 +355,7 @@ fn current_variant_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, variant: &N
             });
         });
     }
-    if variant_conflicts(doc, set).iter().any(|g| g.contains(&variant.id)) {
-        conflicts_warning(app, ui, doc, set);
-    }
+    variant_warnings(app, ui, doc, set, Some(variant.id));
     // The set's other properties apply to this variant too, at their defaults: listed so they
     // don't look missing (#3020), edited on the set like the variant properties. A slot has no
     // default to show.
@@ -377,14 +380,33 @@ fn current_variant_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, variant: &N
     }
 }
 
-/// The warning that variants of `set` share a combination of property values, with a button that
-/// selects every variant in the conflicting groups.
-fn conflicts_warning(app: &mut FigApp, ui: &mut Ui, doc: &Document, set: NodeId) {
+/// The set's variant diagnostics that concern `variant` (any variant when `None`): variants sharing
+/// a combination of property values, and names that aren't `Property=Value` pairs. Each warning
+/// has a button that selects the variants it is about.
+fn variant_warnings(app: &mut FigApp, ui: &mut Ui, doc: &Document, set: NodeId, variant: Option<NodeId>) {
+    let concerns = |ids: &[NodeId]| !ids.is_empty() && variant.is_none_or(|v| ids.contains(&v));
+    let conflicts: Vec<NodeId> = variant_conflicts(doc, set).into_iter().flatten().collect();
+    if concerns(&conflicts) {
+        variant_warning(
+            app,
+            ui,
+            tr("Some variants have the same property values: give each one a unique combination"),
+            tr("Select conflicting variants"),
+            conflicts,
+        );
+    }
+    let malformed = malformed_variants(doc, set);
+    if concerns(&malformed) {
+        let note = tr("Some variant names aren't Property=Value pairs, so their values can't be chosen: rename them");
+        variant_warning(app, ui, note, tr("Select invalid variants"), malformed);
+    }
+}
+
+fn variant_warning(app: &mut FigApp, ui: &mut Ui, note: &str, button: &str, ids: Vec<NodeId>) {
     let t = Tokens::get(ui.ctx());
-    widgets::note(ui, tr("Some variants have the same property values: give each one a unique combination"), t.warning);
+    widgets::note(ui, note, t.warning);
     row(ui, 32.0, |ui| {
-        if widgets::button(ui, tr("Select conflicting variants"), false, true).clicked() {
-            let ids: Vec<NodeId> = variant_conflicts(doc, set).into_iter().flatten().collect();
+        if widgets::button(ui, button, false, true).clicked() {
             app.run("select.set", json!({"ids": ids}));
         }
     });
@@ -450,8 +472,8 @@ fn properties_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId) {
     if defs.is_empty() && variants.is_empty() {
         widgets::note(ui, tr("Add properties to make instances configurable"), t.text_tertiary);
     }
-    if is_set && !variant_conflicts(doc, owner).is_empty() {
-        conflicts_warning(app, ui, doc, owner);
+    if is_set {
+        variant_warnings(app, ui, doc, owner, None);
     }
     // Variant properties, one row each: the name (renamed in place), the values, a button that
     // opens Edit property (the default and the values) and delete. Dragged by their left margin to
