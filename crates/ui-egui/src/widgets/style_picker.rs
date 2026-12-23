@@ -1090,16 +1090,25 @@ fn property_row(ui: &mut Ui, label: &str, paint: Option<&Paint>, slot: StyleSlot
     paint.is_some() && resp.clicked()
 }
 
-/// The variable on `field` of the style a [`property_row`] just drew: its name at the row's end
-/// (a click unbinds it), or, with the pointer over the row, the button that opens the variable
-/// picker for it. True when the pointer is on it (the row's own click isn't meant then).
-fn binding_cell(ui: &mut Ui, doc: &Document, style: &Style, field: &str, kind: figcraft_doc::VariableType, out: &mut Frame) -> bool {
+/// The variable on `field` of the style a [`property_row`] named `label` just drew: its name at the
+/// row's end (a click unbinds it), or the button that opens the variable picker for it, shown while
+/// the pointer is over the row or the button has the keyboard. Both tell screen readers the row's
+/// `label`. True when the pointer is on it (the row's own click isn't meant then).
+fn binding_cell(ui: &mut Ui, doc: &Document, style: &Style, label: &str, field: &str, kind: figcraft_doc::VariableType, out: &mut Frame) -> bool {
     let t = Tokens::get(ui.ctx());
     let row = ui.min_rect();
     let row = Rect::from_min_max(pos2(row.min.x, row.max.y - ROW_H), row.max);
     let Some(name) = style.bound.get(field).map(|v| doc.variables.get_by_id(v).map_or(v.as_str(), |x| x.name.as_str())) else {
         let b = Rect::from_center_size(pos2(row.max.x - 13.0, row.center().y), vec2(20.0, 20.0));
-        if ui.rect_contains_pointer(row) && menu_icon(ui, b, Icon::Variable, tr("Apply variable"), false).clicked() {
+        let resp = ui.interact(b, Id::unique(("style_binding_apply", &style.id, field)), Sense::click()).tip(tr("Apply variable"));
+        crate::a11y::describe(&resp, label);
+        if ui.rect_contains_pointer(row) || resp.has_focus() {
+            if resp.hovered() {
+                ui.painter().rect_filled(b, CornerRadius::same(5), t.menu_hover);
+            }
+            icons::paint(ui.painter(), b.shrink(5.0), Icon::Variable, t.menu_text);
+        }
+        if resp.clicked() {
             crate::variable_ui::open_style(ui, &style.id, field, kind, row.left_bottom());
         }
         return ui.rect_contains_pointer(b);
@@ -1108,9 +1117,13 @@ fn binding_cell(ui: &mut Ui, doc: &Document, style: &Style, field: &str, kind: f
     let shown = widgets::elide_font(ui, leaf(name), 90.0, regular(10.0));
     let w = ui.painter().layout_no_wrap(shown.clone(), regular(10.0), t.menu_dim).size().x + 22.0;
     let chip = Rect::from_min_max(pos2(row.max.x - w - 4.0, row.min.y + 4.0), pos2(row.max.x - 4.0, row.max.y - 4.0));
-    let resp =
-        ui.interact(chip, id, Sense::click()).on_hover_text(crate::i18n::trf("Bound to {name}. Click to detach the variable.", &[("name", &name)]));
-    ui.painter().rect_filled(chip, CornerRadius::same(4), if resp.hovered() { t.menu_hover } else { t.menu });
+    let detach = trf("Bound to {name}. Click to detach the variable.", &[("name", &name)]);
+    let resp = ui.interact(chip, id, Sense::click());
+    crate::a11y::named_button(&resp, name);
+    crate::a11y::describe(&resp, label);
+    crate::a11y::describe(&resp, &detach);
+    let resp = resp.on_hover_text(detach);
+    ui.painter().rect_filled(chip, CornerRadius::same(4), if resp.hovered() || resp.has_focus() { t.menu_hover } else { t.menu });
     ui.painter().rect_stroke(chip, CornerRadius::same(4), Stroke::new(1.0, t.menu_dim.gamma_multiply(0.4)), egui::StrokeKind::Inside);
     icons::paint(ui.painter(), Rect::from_center_size(pos2(chip.min.x + 9.0, chip.center().y), vec2(11.0, 11.0)), Icon::Variable, t.menu_dim);
     ui.painter().text(pos2(chip.min.x + 18.0, chip.center().y), Align2::LEFT_CENTER, shown, regular(10.0), t.menu_text);
@@ -1147,15 +1160,20 @@ fn effect_number_fields(fx: &figcraft_doc::Effect, i: usize) -> Vec<(&'static st
 }
 
 /// The number fields of layout grid `g` (item `i`) besides its size that take a variable on rows of
-/// their own under the grid's row: a column or row grid's count, gutter and offset. A square grid
-/// has none, unless one is bound already (its chip detaches it).
+/// their own under the grid's row: a column or row grid's count, gutter and offset (a centered one
+/// has no offset). A square grid has none. A field the grid doesn't use shows only while bound, so
+/// its chip can detach it.
 fn grid_number_fields(style: &Style, g: &figcraft_doc::LayoutGrid, i: usize) -> Vec<(&'static str, String, f64)> {
+    let lines = g.kind != GridKind::Grid;
     let all = [
-        (tr("Count"), format!("layoutGrids/{i}/count"), f64::from(g.count)),
-        (tr("Gutter"), format!("layoutGrids/{i}/gutter"), g.gutter),
-        (tr("Offset"), format!("layoutGrids/{i}/offset"), g.offset),
+        (tr("Count"), format!("layoutGrids/{i}/count"), f64::from(g.count), lines),
+        (tr("Gutter"), format!("layoutGrids/{i}/gutter"), g.gutter, lines),
+        (tr("Offset"), format!("layoutGrids/{i}/offset"), g.offset, lines && g.align != figcraft_doc::GridAlign::Center),
     ];
-    all.into_iter().filter(|(_, field, _)| g.kind != GridKind::Grid || style.bound.contains_key(field)).collect()
+    all.into_iter()
+        .filter(|(_, field, _, used)| *used || style.bound.contains_key(field))
+        .map(|(label, field, value, _)| (label, field, value))
+        .collect()
 }
 
 /// A field row under a property row of the editor: the field's name and its value, indented.
@@ -1528,7 +1546,7 @@ fn editor(ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut Frame) {
                     let clicked = property_row(ui, &label, Some(paint), slot);
                     // A solid paint's colour takes a variable.
                     let on_binding = matches!(paint.kind, PaintKind::Solid { .. })
-                        && binding_cell(ui, doc, &style, &format!("fills/{i}/color"), figcraft_doc::VariableType::Color, out);
+                        && binding_cell(ui, doc, &style, &label, &format!("fills/{i}/color"), figcraft_doc::VariableType::Color, out);
                     if clicked && !on_binding {
                         out.act = Some(Act::EditPaint(style.id.clone(), i));
                     }
@@ -1536,23 +1554,25 @@ fn editor(ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut Frame) {
             }
             StyleKind::Effect { effects } => {
                 for (i, fx) in effects.iter().enumerate().rev() {
-                    property_row(ui, tr(fx.label()), None, slot);
+                    let name = tr(fx.label());
+                    property_row(ui, name, None, slot);
                     if let Some((field, kind)) = effect_binding(fx, i) {
-                        binding_cell(ui, doc, &style, &field, kind, out);
+                        binding_cell(ui, doc, &style, name, &field, kind, out);
                     }
                     for (label, field, value) in effect_number_fields(fx, i) {
                         field_row(ui, label, value);
-                        binding_cell(ui, doc, &style, &field, figcraft_doc::VariableType::Number, out);
+                        binding_cell(ui, doc, &style, &format!("{name}, {label}"), &field, figcraft_doc::VariableType::Number, out);
                     }
                 }
             }
             StyleKind::Grid { grids } => {
                 for (i, g) in grids.iter().enumerate() {
-                    property_row(ui, &grid_label(g), None, slot);
-                    binding_cell(ui, doc, &style, &format!("layoutGrids/{i}/size"), figcraft_doc::VariableType::Number, out);
+                    let name = grid_label(g);
+                    property_row(ui, &name, None, slot);
+                    binding_cell(ui, doc, &style, &name, &format!("layoutGrids/{i}/size"), figcraft_doc::VariableType::Number, out);
                     for (label, field, value) in grid_number_fields(&style, g, i) {
                         field_row(ui, label, value);
-                        binding_cell(ui, doc, &style, &field, figcraft_doc::VariableType::Number, out);
+                        binding_cell(ui, doc, &style, &format!("{name}, {label}"), &field, figcraft_doc::VariableType::Number, out);
                     }
                 }
             }

@@ -975,6 +975,72 @@ fn a_square_grid_shows_its_count_gutter_and_offset_only_when_bound() {
     assert_eq!(shown, ["layoutGrids/0/gutter"], "a bound field shows so its chip can detach it");
 }
 
+#[test]
+fn a_centered_grid_shows_its_offset_only_when_bound() {
+    let mut s = Session::new();
+    s.execute("style.create", &json!({"type": "grid", "name": "Mid", "value": [{"kind": "columns", "count": 4, "size": 60, "align": "center"}]}))
+        .unwrap();
+    let fields = |s: &Session| -> Vec<String> {
+        let g = s.doc().unwrap().style("Mid").unwrap().clone();
+        let StyleKind::Grid { grids } = &g.kind else { panic!("a grid style") };
+        grid_number_fields(&g, &grids[0], 0).into_iter().map(|(_, f, _)| f).collect()
+    };
+    assert_eq!(fields(&s), ["layoutGrids/0/count", "layoutGrids/0/gutter"], "a centered grid ignores its offset");
+    s.execute("variable.createCollection", &json!({"name": "Space", "modes": ["Base"]})).unwrap();
+    s.execute("variable.create", &json!({"collection": "Space", "name": "Gap", "type": "number", "values": {"Base": 4}})).unwrap();
+    s.execute("style.bind", &json!({"style": "Mid", "field": "layoutGrids/0/offset", "variable": "Gap"})).unwrap();
+    assert!(fields(&s).contains(&"layoutGrids/0/offset".to_string()), "a bound offset shows so its chip can detach it");
+}
+
+/// The label and description of the control that has the keyboard.
+fn focused_node(u: &mut crate::layers_drag_tests::Ui) -> (String, String) {
+    let update = u.frame_output(vec![]).platform_output.accesskit_update.unwrap();
+    let node = update.nodes.iter().find(|(id, _)| *id == update.focus).map(|(_, n)| n);
+    node.map(|n| (n.label().unwrap_or_default().to_string(), n.description().unwrap_or_default().to_string())).unwrap_or_default()
+}
+
+/// Tab until the focused control is named `label` and its description holds `about`.
+fn tab_to(u: &mut crate::layers_drag_tests::Ui, label: &str, about: &str) {
+    for _ in 0..80 {
+        let (l, d) = focused_node(u);
+        if l == label && d.contains(about) {
+            return;
+        }
+        style_key(u, egui::Key::Tab, egui::Modifiers::NONE);
+    }
+    panic!("Tab never reached {label:?} ({about})");
+}
+
+/// Put the keyboard in the open editor's name field (style `name`), then park the pointer away
+/// from the editor.
+fn focus_editor(u: &mut crate::layers_drag_tests::Ui, name: &str) {
+    let left = editor_left(u);
+    let field = drawn_texts(u).into_iter().find(|(t, p)| t == name && p.x > left && p.x < left + W).expect("the name field").1;
+    click(u, field);
+    u.frame(vec![egui::Event::PointerMoved(Pos2::new(2.0, 2.0))]);
+}
+
+#[test]
+fn a_grid_styles_fields_bind_and_detach_from_the_keyboard() {
+    let mut u = effect_grid_session(StyleSlot::Grid, "Columns");
+    u.ctx.enable_accesskit();
+    // With the pointer away from the editor, its variable buttons still take the keyboard.
+    focus_editor(&mut u, "Columns");
+    tab_to(&mut u, "Apply variable", "Gutter");
+    style_key(&mut u, egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(crate::variable_ui::picker_open(&u.ctx), "the variable picker opens for the gutter");
+    let texts = drawn_texts(&mut u);
+    click(&mut u, text_at(&texts, "Track"));
+    assert_eq!(bound_on(&u, "Columns", "layoutGrids/0/gutter").as_deref(), Some("Track"));
+    // The chip is named by its variable and says its row and that it detaches.
+    focus_editor(&mut u, "Columns");
+    tab_to(&mut u, "Track", "Gutter");
+    assert!(focused_node(&mut u).1.contains("detach"), "the chip says it detaches");
+    style_key(&mut u, egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(bound_on(&u, "Columns", "layoutGrids/0/gutter"), None, "the gutter is detached");
+    assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+}
+
 /// A library "Type" (modes Base and Large) publishing `Lib size` (a font size: 20, 32), `Lib font`
 /// (a family) and `Lib color`, saved to `dir`; a file with the text style "Body" on a text layer
 /// inside a frame, the library enabled, saved there too. Returns (the library's session, its path,
