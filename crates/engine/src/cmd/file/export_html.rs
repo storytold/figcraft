@@ -636,19 +636,53 @@ enum Holder {
     Above(usize),
 }
 
+/// The children of `frame` in the order they paint, bottom first (First on top in auto layout
+/// reverses it), each with the shown mask that clips it, if any.
+fn paint_order(doc: &Document, frame: NodeId) -> Result<Vec<(NodeId, Option<NodeId>)>> {
+    let n = doc.get(frame)?;
+    let nodes: Vec<Option<&Node>> = n.children.iter().map(|c| doc.node(*c)).collect();
+    let reverse = n.layout.as_ref().is_some_and(|l| l.reverse_z);
+    let mut order = Vec::with_capacity(nodes.len());
+    for run in Document::paint_runs_of(&nodes, reverse) {
+        let mask = nodes.get(run.start).copied().flatten().filter(|m| m.is_mask && m.visible).map(|m| m.id);
+        order.extend(n.children.get(run).unwrap_or(&[]).iter().map(|&c| (c, mask.filter(|m| *m != c))));
+    }
+    Ok(order)
+}
+
+/// Shows only the children of `frame` (`order`, see [`paint_order`]) that were visible (`shown`:
+/// visible, and whether a mask shows itself) and that `keep` picks, with the masks that clip them:
+/// a mask kept only for that clips without showing itself, so its own pixels don't show twice.
+fn show_only(doc: &mut Document, order: &[(NodeId, Option<NodeId>)], shown: &[(NodeId, bool, bool)], keep: impl Fn(NodeId) -> bool) -> Result<()> {
+    for &(c, vis, show_mask) in shown {
+        let n = doc.get_mut(c)?;
+        (n.visible, n.show_mask) = (vis && keep(c), show_mask);
+    }
+    for &(c, mask) in order {
+        if let Some(m) = mask.filter(|m| !keep(*m))
+            && doc.node(c).is_some_and(|n| n.visible)
+        {
+            let n = doc.get_mut(m)?;
+            (n.visible, n.show_mask) = (true, false);
+        }
+    }
+    Ok(())
+}
+
 /// The fixed and sticky layers of scrolling `frame` (its direct children, as in the player), each
 /// drawn alone at `scale`, and the images of the scrolling layers above each sticky one (the whole
-/// frame's size, without its own fills, strokes and effects). Leaves them all hidden in `doc`, so
-/// the frame's image is the content under every sticky layer and nothing shows twice.
+/// frame's size, without its own fills, strokes and effects), in the order the frame paints them.
+/// Leaves them all hidden in `doc`, so the frame's image is the content under every sticky layer
+/// and nothing shows twice. Each image keeps the masks that clip its layers.
 fn pin_layers(doc: &mut Document, frame: NodeId, scale: f64) -> Result<Vec<Pinned>> {
-    let children = doc.get(frame)?.children.clone();
+    let order = paint_order(doc, frame)?;
     // Without the bounding box, an image covers what the layer paints: its shadow too.
     let painted = ExportSetting { format: ExportFormat::Png, ..Default::default() };
     let png_img = |alt: &str, png: Vec<u8>, class: &str| {
         format!("<img{class} alt=\"{}\" src=\"data:image/png;base64,{}\">", attr_escape(alt), base64::engine::general_purpose::STANDARD.encode(png))
     };
     let mut layers: Vec<Pinned> = Vec::new();
-    for &c in &children {
+    for &(c, _) in &order {
         let Some(n) = doc.node(c).filter(|n| n.visible) else { continue };
         if n.scroll_position == ScrollPosition::Scrolls {
             if let Some(p) = layers.iter_mut().rev().find(|p| p.at == ScrollPosition::Sticky) {
@@ -657,36 +691,31 @@ fn pin_layers(doc: &mut Document, frame: NodeId, scale: f64) -> Result<Vec<Pinne
             continue;
         }
         let (at, constraints, name) = (n.scroll_position, n.constraints, n.name.clone());
-        let Some(bounds) = doc.world_bounds(c).filter(|b| b.width() > 0.0 && b.height() > 0.0) else { continue };
+        // A line has no height but paints its stroke: what the layer paints decides whether it
+        // has an image; its geometry is where it sticks.
+        let Some(bounds) = doc.world_bounds(c) else { continue };
         let Some(paint) = super::export::export_area(doc, &[c], &painted).filter(|b| b.width() > 0.0 && b.height() > 0.0) else { continue };
         let img = png_img(&name, encode_file(doc, &[c], &painted, scale)?.0, "");
         let (links, above, above_img, above_links) = (String::new(), Vec::new(), String::new(), String::new());
         layers.push(Pinned { layer: c, at, bounds, paint, img, constraints, links, above, above_img, above_links });
     }
-    for p in &layers {
-        doc.get_mut(p.layer)?.visible = false;
-    }
     // The scrolling layers above each sticky one: the frame with only them showing, without its own
     // paint (under the content's image).
     let whole = ExportSetting { format: ExportFormat::Png, include_bounding_box: true, ..Default::default() };
-    let shown: Vec<(NodeId, bool)> = children.iter().map(|c| (*c, doc.node(*c).is_some_and(|n| n.visible))).collect();
+    let shown: Vec<(NodeId, bool, bool)> = order.iter().filter_map(|&(c, _)| doc.node(c).map(|n| (c, n.visible, n.show_mask))).collect();
     let n = doc.get(frame)?;
     let own_paint = (n.fills.clone(), n.strokes.clone(), n.effects.clone());
     for k in 0..layers.len() {
         if layers[k].above.is_empty() {
             continue;
         }
-        for &(c, vis) in &shown {
-            doc.get_mut(c)?.visible = vis && layers[k].above.contains(&c);
-        }
+        show_only(doc, &order, &shown, |c| layers[k].above.contains(&c))?;
         let n = doc.get_mut(frame)?;
         (n.fills, n.strokes, n.effects) = (Vec::new(), Vec::new(), Vec::new());
         layers[k].above_img = png_img("", encode_file(doc, &[frame], &whole, scale)?.0, " class=\"o\"");
     }
     // The content under every sticky layer.
-    for &(c, vis) in &shown {
-        doc.get_mut(c)?.visible = vis && !layers.iter().any(|p| p.above.contains(&c));
-    }
+    show_only(doc, &order, &shown, |c| !layers.iter().any(|p| p.layer == c || p.above.contains(&c)))?;
     let n = doc.get_mut(frame)?;
     (n.fills, n.strokes, n.effects) = own_paint;
     Ok(layers)
@@ -842,7 +871,7 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
          html,body{{margin:0;height:100%}}body{{display:flex;align-items:center;justify-content:center;overflow:hidden;background:{}}}\
          .s{{display:none;position:relative;flex:none}}.s:target,.start{{display:block}}.s:target~.start{{display:none}}\
          .s img{{display:block;width:100%;height:100%;-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}}body.h .s{{display:none!important}}body.h .s.hov{{display:block!important}}.s a{{position:absolute}}.s a:not([href]){{pointer-events:none}}\
-         .v{{width:100%;height:100%;container-type:size}}.c{{position:relative}}\
+         .v{{width:100%;height:100%;container-type:size}}.c{{position:relative;overflow:clip}}\
          .k{{position:absolute;pointer-events:none}}.k>div{{position:sticky}}.f{{position:sticky;left:0;bottom:0;height:0;pointer-events:none}}.f>div{{position:absolute}}.k a,.f a{{pointer-events:auto}}.c>.o{{position:absolute;left:0;top:0;pointer-events:none}}.s a:focus-visible{{outline:2px solid #0d99ff;outline-offset:2px}}.v:focus-visible{{outline:2px solid #0d99ff;outline-offset:-2px}}\
          .s a.late{{left:50%;bottom:12px;transform:translateX(-50%);max-width:90%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;\
          padding:8px 12px;border-radius:6px;background:#fff;color:#000;box-shadow:0 1px 4px #0006;font:13px system-ui,sans-serif}}\
@@ -863,25 +892,27 @@ fn pct(v: f64, of: f64) -> f64 {
 /// The sticky `layers` of a screen whose content fills `area` and scrolls in a box of `view`
 /// (page units), written into the content. A sticky layer scrolls with the content until it
 /// reaches the box's edge on an axis that scrolls, then stays there to the end, as in the player.
-/// Its own box (CSS `position: sticky`) sits in one reaching from its place to the content's end,
-/// the room it can stick in; a layer that starts before the content's edge just scrolls on that
-/// axis. Its image covers what it paints (a shadow too), and it stops where its own edge, not its
-/// shadow's, meets the box's. It keeps its place among the scrolling layers, as in the player: the
-/// ones above it in the frame follow it as one image over the content, with their links.
+/// Its own box (CSS `position: sticky`) sits in one reaching from its place to past the content's
+/// end by its own size, the room it can stick in, so one bigger than the box still stops at its
+/// edge to the end of the scroll (the content clips that room, so it doesn't scroll further); a
+/// layer that starts before the content's edge just scrolls on that axis. Its image covers what it
+/// paints (a shadow too), and it stops where its own edge, not its shadow's, meets the box's. It
+/// keeps its place among the scrolling layers, as in the player: the ones above it in the frame
+/// follow it as one image over the content, with their links.
 fn sticky_html(s: &mut String, layers: &[Pinned], area: Rect, (vw, vh): (f64, f64)) {
     let (w, h) = (area.width(), area.height());
     let (sx, sy) = (w > vw, h > vh);
     for p in layers.iter().filter(|p| p.at == ScrollPosition::Sticky) {
         let (b, pt) = (p.bounds, p.paint);
         let (x, y) = (pt.x0 - area.x0, pt.y0 - area.y0);
-        let room_w = if sx { (w - x).max(pt.width()) } else { pt.width() };
+        let room_w = if sx { (w - x + pt.width()).max(pt.width()) } else { pt.width() };
         let _ = write!(
             s,
             "<div class=\"k\" style=\"left:{}%;top:{}%;{};{}\"><div style=\"{}{}width:{}%;aspect-ratio:{:.2}/{:.2}\">{}{}</div></div>",
             num(pct(x, w)),
             num(pct(y, h)),
-            if sx { "right:0".to_string() } else { format!("width:{}%", num(pct(pt.width(), w))) },
-            if sy { "bottom:0".to_string() } else { format!("height:{}%", num(pct(pt.height(), h))) },
+            if sx { format!("right:{}%", num(-pct(pt.width(), w))) } else { format!("width:{}%", num(pct(pt.width(), w))) },
+            if sy { format!("bottom:{}%", num(-pct(pt.height(), h))) } else { format!("height:{}%", num(pct(pt.height(), h))) },
             if sy && b.y0 >= area.y0 { format!("top:{}%;", num(pct(pt.y0 - b.y0, vh))) } else { String::new() },
             if sx && b.x0 >= area.x0 { format!("left:{}%;", num(pct(pt.x0 - b.x0, vw))) } else { String::new() },
             num(pct(pt.width(), room_w)),

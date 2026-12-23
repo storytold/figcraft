@@ -622,12 +622,14 @@ fn fixed_and_sticky_layers_are_images_of_their_own_over_the_scrolling_box() {
     let html = html_of(&r);
     let feed = screen(&html, 0);
 
-    // The sticky row sits in the content, in a box reaching from its place to the content's end,
-    // and sticks to the top of the scrolling box; its link goes with it.
+    // The sticky row sits in the content, in a box reaching from its place to past the content's
+    // end by its height, and sticks to the top of the scrolling box; its link goes with it.
     let content = &feed[feed.find("<div class=\"c\"").unwrap()..feed.find("</div><div class=\"f\"").unwrap()];
     let sticky = &content[content.find("<div class=\"k\"").expect(feed)..];
     assert!(
-        sticky.starts_with("<div class=\"k\" style=\"left:0%;top:13.333%;width:100%;bottom:0\"><div style=\"top:0%;width:100%;aspect-ratio:100.00/20.00\"><img alt=\"Row\""),
+        sticky.starts_with(
+            "<div class=\"k\" style=\"left:0%;top:13.333%;width:100%;bottom:-6.667%\"><div style=\"top:0%;width:100%;aspect-ratio:100.00/20.00\"><img alt=\"Row\""
+        ),
         "{sticky}"
     );
     assert!(
@@ -735,6 +737,98 @@ fn layers_above_a_sticky_one_still_draw_and_take_the_pointer_over_it() {
     assert_eq!(pixel(&html, n + 1, 50, 10), [0, 255, 0, 255], "the row's image");
     assert_eq!(pixel(&html, n + 2, 50, 130), [0, 0, 255, 255], "the card over it");
     assert_eq!(pixel(&html, n + 2, 50, 20)[3], 0, "the overlay has nothing else");
+}
+
+#[test]
+fn a_fixed_line_with_no_height_is_an_image_of_its_own() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
+    ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 300, "parent": a, "props": {"fill": "#ffffff"}}));
+    let divider = idv(&ex(&mut s, "shape.line", json!({"x": 0, "y": 10, "width": 100, "parent": a})));
+    ex(
+        &mut s,
+        "node.set",
+        json!({"ids": [divider], "props": {"name": "Divider", "stroke": "#ff0000", "strokeWeight": 2, "scrollPosition": "fixed"}}),
+    );
+    ex(&mut s, "node.set", json!({"ids": [a], "props": {"overflow": "vertical"}}));
+    let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    assert!(!r["warnings"].to_string().contains("fixed and sticky"), "{}", r["warnings"]);
+    let html = html_of(&r);
+    let feed = screen(&html, 0);
+    let fixed = &feed[feed.find("<div class=\"f\"").expect(feed)..];
+    assert!(fixed.contains("<img alt=\"Divider\""), "{fixed}");
+    // At 2x: the line is out of the content, red in its own image.
+    assert_eq!(pixel(&html, 0, 50, 20), [255, 255, 255, 255], "no line in the content");
+    assert_eq!(pixel(&html, 1, 50, 1)[..3], [255, 0, 0], "the line's image");
+}
+
+#[test]
+fn layers_split_around_a_sticky_one_in_the_order_the_frame_paints_them() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
+    // First on top: the row, first, paints over the card that overlaps it.
+    ex(
+        &mut s,
+        "node.set",
+        json!({"ids": [a], "props": {"layout": "vertical", "padding": 0, "gap": -10, "sizingH": "fixed", "sizingV": "fixed", "reverseZ": true, "overflow": "vertical"}}),
+    );
+    let row = idv(&ex(
+        &mut s,
+        "shape.rectangle",
+        json!({"x": 0, "y": 0, "width": 100, "height": 20, "parent": a, "props": {"name": "Row", "fill": "#00ff00"}}),
+    ));
+    ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 30, "parent": a, "props": {"name": "Card", "fill": "#0000ff"}}));
+    ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 300, "parent": a, "props": {"fill": "#ffffff"}}));
+    ex(&mut s, "node.set", json!({"ids": [row], "props": {"scrollPosition": "sticky"}}));
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    let feed = screen(&html, 0);
+    // The card paints under the row: it is in the content, and nothing draws over the row.
+    assert!(feed.contains("<div class=\"k\"") && !feed.contains("<img class=\"o\""), "{feed}");
+    // At 2x: where they overlap (y 10 to 20), the content has the card and the row's image is over it.
+    assert_eq!(pixel(&html, 0, 50, 30), [0, 0, 255, 255], "the card in the content");
+    assert_eq!(pixel(&html, 1, 50, 30), [0, 255, 0, 255], "the row's image");
+}
+
+#[test]
+fn layers_above_a_sticky_one_keep_the_mask_under_it() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
+    ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 300, "parent": a, "props": {"fill": "#ffffff"}}));
+    // The left half: it clips the row and the card above it.
+    let mask = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 300, "parent": a, "props": {"fill": "#000000"}})));
+    let row = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 40, "width": 100, "height": 20, "parent": a, "props": {"fill": "#00ff00"}})));
+    ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 50, "width": 100, "height": 30, "parent": a, "props": {"fill": "#0000ff"}}));
+    ex(&mut s, "node.set", json!({"ids": [mask], "props": {"isMask": true}}));
+    ex(&mut s, "node.set", json!({"ids": [row], "props": {"scrollPosition": "sticky"}}));
+    ex(&mut s, "node.set", json!({"ids": [a], "props": {"overflow": "vertical"}}));
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    // At 2x, the overlay of the card is clipped to the mask's half, and the mask doesn't show.
+    assert_eq!(pixel(&html, 2, 50, 130), [0, 0, 255, 255], "the card inside the mask");
+    assert_eq!(pixel(&html, 2, 150, 130)[3], 0, "none of it outside");
+    assert_eq!(pixel(&html, 2, 50, 300)[3], 0, "no mask of its own");
+}
+
+#[test]
+fn a_sticky_layer_taller_than_the_box_stays_at_its_edge_to_the_end() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
+    ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 300, "parent": a}));
+    let panel = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 140, "width": 100, "height": 160, "parent": a})));
+    ex(&mut s, "node.set", json!({"ids": [panel], "props": {"scrollPosition": "sticky"}}));
+    ex(&mut s, "node.set", json!({"ids": [a], "props": {"overflow": "vertical"}}));
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    let feed = screen(&html, 0);
+    let k = &feed[feed.find("<div class=\"k\" style=\"").expect(feed) + 22..];
+    let pc = |key: &str| -> f64 {
+        let i = k.find(key).unwrap() + key.len();
+        k[i..i + k[i..].find('%').unwrap()].parse().unwrap()
+    };
+    // The room it sticks in, from its top: at the end of the scroll (200 down) the panel's top is
+    // 60 below its place, and the panel still has to fit there.
+    let room = 300.0 * (100.0 - pc("top:") - pc("bottom:")) / 100.0;
+    assert!(room >= 60.0 + 160.0, "{k}");
+    // The content clips that room, so it doesn't scroll any further.
+    assert!(style(&html).contains(".c{position:relative;overflow:clip}"), "{}", style(&html));
 }
 
 #[test]
