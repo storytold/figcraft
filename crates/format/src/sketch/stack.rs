@@ -100,13 +100,57 @@ fn item(src: &Value, m: &mut JsonMap<String, Value>, row: bool, stretch: bool) {
             h = "FILL";
         }
     }
-    m.insert("layoutSizingHorizontal".into(), json!(h));
-    m.insert("layoutSizingVertical".into(), json!(v));
+    let wrapped_text = src.get("_class").and_then(Value::as_str) == Some("text") && wraps_text(m);
+    if wrapped_text {
+        hug_text(m, h, v);
+    }
+    // A text's frame hugs it where the text isn't stretched.
+    let hug = |s: &'static str| if wrapped_text && s != "FILL" { "HUG" } else { s };
+    m.insert("layoutSizingHorizontal".into(), json!(hug(h)));
+    m.insert("layoutSizingVertical".into(), json!(hug(v)));
     let (main, cross) = if row { (h, v) } else { (v, h) };
     if main == "FILL" {
         m.insert("layoutGrow".into(), json!(1));
     }
     if cross == "FILL" {
         m.insert("layoutAlign".into(), json!("STRETCH"));
+    }
+}
+
+/// Whether `m` is the frame `tree::bordered` put a text and its border copies in: a frame whose
+/// first layer is the text.
+fn wraps_text(m: &JsonMap<String, Value>) -> bool {
+    m.get("type").and_then(Value::as_str) == Some("FRAME")
+        && m.get("children").and_then(Value::as_array).and_then(|k| k.first()).and_then(|t| t.get("type")).and_then(Value::as_str) == Some("TEXT")
+}
+
+/// Make the frame `m` holding a stacked text and its border copies (see [`wraps_text`]) an auto
+/// layout of the text alone, hugging it where the item (sized `h` by `v`) doesn't fill the stack
+/// and stretching it where it does: the stack places the frame by the text's measured size, and
+/// the copies, out of that layout and of fixed size, stretch to the frame as it changes.
+fn hug_text(m: &mut JsonMap<String, Value>, h: &str, v: &str) {
+    let mode = |s: &str| if s == "FILL" { "FIXED" } else { "AUTO" };
+    m.insert("layoutMode".into(), json!("HORIZONTAL"));
+    m.insert("itemSpacing".into(), json!(0.0));
+    m.insert("primaryAxisSizingMode".into(), json!(mode(h)));
+    m.insert("counterAxisSizingMode".into(), json!(mode(v)));
+    let Some(kids) = m.get_mut("children").and_then(Value::as_array_mut) else { return };
+    for (i, k) in kids.iter_mut().enumerate() {
+        let Some(k) = k.as_object_mut() else { continue };
+        if i > 0 {
+            k.insert("layoutPositioning".into(), json!("ABSOLUTE"));
+            if let Some(style) = k.get_mut("style").and_then(Value::as_object_mut) {
+                style.insert("textAutoResize".into(), json!("NONE"));
+            }
+            continue;
+        }
+        if h == "FILL" {
+            k.insert("layoutSizingHorizontal".into(), json!("FILL"));
+            k.insert("layoutGrow".into(), json!(1));
+        }
+        if v == "FILL" {
+            k.insert("layoutSizingVertical".into(), json!("FILL"));
+            k.insert("layoutAlign".into(), json!("STRETCH"));
+        }
     }
 }

@@ -159,9 +159,7 @@ fn borders_of_different_widths_become_stroked_copies() {
         "borders",
         json!([border(1, 1.0, 0.1), border(1, 1.0, 0.2), off, border(2, 4.0, 0.3), border(2, 4.0, 0.4), border(0, 2.0, 0.5)]),
     );
-    let mut spread = shadow.clone();
-    spread["spread"] = json!(3);
-    card = styled(card, "shadows", json!([shadow, spread]));
+    card = styled(card, "shadows", json!([shadow]));
     card = styled(card, "contextSettings", json!({"_class": "graphicsContextSettings", "blendMode": 2, "opacity": 0.5}));
     card = styled(card, "blur", json!({"_class": "blur", "isEnabled": true, "radius": 2, "type": 0}));
     let after = r("After");
@@ -194,13 +192,12 @@ fn borders_of_different_widths_become_stroked_copies() {
             })
             .collect()
     };
-    // The layer: the first run (and the disabled border), its fill and its spread shadow (a frame
-    // that doesn't clip would drop the spread).
+    // The layer: the first run (and the disabled border) and its fill.
     assert_eq!(red(kids[0]), [1.0, 2.0]);
     assert_eq!(kids[0].strokes.len(), 3);
     assert_eq!((kids[0].stroke.align, kids[0].stroke.weight), (StrokeAlign::Inside, 1.0));
     assert!(!kids[0].fills.is_empty());
-    assert!(kids[0].effects.len() == 1 && matches!(&kids[0].effects[0].kind, EffectKind::DropShadow(s) if s.spread == 3.0), "{:?}", kids[0].effects);
+    assert!(kids[0].effects.is_empty(), "{:?}", kids[0].effects);
     // The copies: one per later run, with nothing but their borders, in the layer's place.
     assert_eq!(red(kids[1]), [3.0, 4.0]);
     assert_eq!((kids[1].stroke.align, kids[1].stroke.weight), (StrokeAlign::Outside, 4.0));

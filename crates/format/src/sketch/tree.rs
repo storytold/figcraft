@@ -452,8 +452,8 @@ const NOT_COPIED: [&str; 35] = [
 /// links and overrides find it), place, visibility, opacity, blend mode and export settings (an
 /// export draws the borders too), the layer a new id.
 /// Its layer blurs and drop shadows go on the frame too, blurring the layer and its borders as one
-/// and casting from both (a shadow with a spread stays on the layer: a frame that doesn't clip
-/// casts without it).
+/// and casting from both; with a spread shadow among them they go on a group of the layer and its
+/// copies inside the frame instead (a frame that doesn't clip casts without the spread).
 /// An alpha mask's frame is the mask (its pixels are the layer's and borders'), in its place.
 /// A component or instance keeps its place and identity (instances link to their component by
 /// it): all its borders, its own strokes the bottom run, become copies over its layers, outside
@@ -484,21 +484,18 @@ pub(crate) fn bordered(mut node: JsonMap<String, Value>) -> JsonMap<String, Valu
         bordered_in_place(&mut node, abs);
         return node;
     }
-    // Layer blurs and drop shadows: of the whole, on the frame.
+    // Layer blurs and drop shadows: of the whole.
     let mut whole = Vec::new();
     if let Some(Value::Array(effects)) = node.get_mut("effects") {
         let (of_whole, rest): (Vec<Value>, Vec<Value>) =
-            std::mem::take(effects).into_iter().partition(|e| match e.get("type").and_then(Value::as_str) {
-                Some("LAYER_BLUR") => true,
-                Some("DROP_SHADOW") => e.get("spread").and_then(Value::as_f64).unwrap_or(0.0) == 0.0,
-                _ => false,
-            });
+            std::mem::take(effects).into_iter().partition(|e| matches!(e.get("type").and_then(Value::as_str), Some("LAYER_BLUR" | "DROP_SHADOW")));
         *effects = rest;
         whole = of_whole;
     }
+    let spreads = whole.iter().any(|e| e.get("spread").and_then(Value::as_f64).is_some_and(|s| s != 0.0));
     let mut group = JsonMap::new();
-    if !whole.is_empty() {
-        group.insert("effects".into(), Value::Array(whole));
+    if !whole.is_empty() && !spreads {
+        group.insert("effects".into(), Value::Array(std::mem::take(&mut whole)));
     }
     group.insert("type".into(), json!("FRAME"));
     for k in ["id", "name", "relativeTransform", "constraints", "visible", "locked", "opacity", "blendMode", "exportSettings", "isMask", "maskType"] {
@@ -519,8 +516,29 @@ pub(crate) fn bordered(mut node: JsonMap<String, Value>) -> JsonMap<String, Valu
     node.insert("visible".into(), json!(true));
     // The layer and its copies fill the frame, whatever resizes it.
     node.insert("constraints".into(), json!({"horizontal": "LEFT_RIGHT", "vertical": "TOP_BOTTOM"}));
+    let id = group.get("id").and_then(Value::as_str).map(|id| format!("{id}-shadowed"));
+    let name = node.get("name").cloned();
     let copies = border_copies(&mut node);
-    group.insert("children".into(), Value::Array(std::iter::once(Value::Object(node)).chain(copies).collect()));
+    let mut kids: Vec<Value> = std::iter::once(Value::Object(node)).chain(copies).collect();
+    if spreads {
+        // A frame that doesn't clip casts its shadows without their spread; a group spreads what
+        // it draws, so the effects go on a group of the layer and its copies, stretched to them.
+        let mut inner = JsonMap::new();
+        inner.insert("type".into(), json!("GROUP"));
+        if let Some(id) = id {
+            inner.insert("id".into(), json!(id));
+        }
+        inner.insert("name".into(), name.unwrap_or_else(|| json!("Layer")));
+        inner.insert("visible".into(), json!(true));
+        inner.insert("size".into(), group.get("size").cloned().unwrap_or_else(|| json!({"x": 0.0, "y": 0.0})));
+        inner.insert("relativeTransform".into(), json!([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]));
+        inner.insert("absoluteBoundingBox".into(), group.get("absoluteBoundingBox").cloned().unwrap_or(Value::Null));
+        inner.insert("constraints".into(), json!({"horizontal": "LEFT_RIGHT", "vertical": "TOP_BOTTOM"}));
+        inner.insert("effects".into(), Value::Array(whole));
+        inner.insert("children".into(), Value::Array(kids));
+        kids = vec![Value::Object(inner)];
+    }
+    group.insert("children".into(), Value::Array(kids));
     group
 }
 
@@ -537,6 +555,7 @@ fn bordered_in_place(node: &mut JsonMap<String, Value>, abs: Value) {
             own.insert(k.into(), v);
         }
     }
+    inset_by_inside_stroke(node, &own);
     if let Some(Value::Array(runs)) = node.get_mut(super::style::MORE_BORDERS) {
         runs.insert(0, Value::Object(own));
     }
@@ -572,6 +591,30 @@ fn bordered_in_place(node: &mut JsonMap<String, Value>, abs: Value) {
             kids.extend(old);
         } else {
             kids.extend(copies);
+        }
+    }
+}
+
+/// A stack `node` that counts its own strokes in its layout (`strokesIncludedInLayout`) and gave
+/// them up for copies (`own`): their inset, a visible inside stroke's weight per side, added to
+/// its padding, so its layers keep their room and it still hugs them as it did.
+fn inset_by_inside_stroke(node: &mut JsonMap<String, Value>, own: &JsonMap<String, Value>) {
+    let shows =
+        own.get("strokes").and_then(Value::as_array).is_some_and(|s| s.iter().any(|p| p.get("visible").and_then(Value::as_bool) != Some(false)));
+    if node.get("strokesIncludedInLayout").and_then(Value::as_bool) != Some(true)
+        || !node.contains_key("layoutMode")
+        || !shows
+        || own.get("strokeAlign").and_then(Value::as_str) != Some("INSIDE")
+    {
+        return;
+    }
+    let weight = own.get("strokeWeight").and_then(Value::as_f64).unwrap_or(1.0);
+    let sides = own.get("individualStrokeWeights");
+    for (side, key) in [("top", "paddingTop"), ("right", "paddingRight"), ("bottom", "paddingBottom"), ("left", "paddingLeft")] {
+        let w = sides.and_then(|s| s.get(side)).and_then(Value::as_f64).unwrap_or(weight);
+        let p = node.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+        if w.is_finite() && w > 0.0 {
+            node.insert(key.into(), json!(p + w));
         }
     }
 }
@@ -884,8 +927,9 @@ pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), 
         .flat_map(|(breaks, n)| {
             // Sketch also draws a mask with its own style, under what it clips; a FigCraft mask
             // only clips, so a plain copy of it goes underneath, with its border copies (see
-            // `bordered`), and the mask only clips (by its outline; an alpha mask was wrapped
-            // with its border copies in `layer`).
+            // `bordered`), and the mask only clips by its outline. An alpha mask masks by all it
+            // draws: `bordered` wraps it with its border copies (a shape group's here, a layer's
+            // already in `layer`).
             // The copy ends an earlier mask's chain as the mask itself would.
             let copy = match drawn_mask(&n) {
                 Some(Value::Object(m)) => Some(Value::Object(bordered(m))),
@@ -893,7 +937,7 @@ pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), 
             };
             let n = match n {
                 Value::Object(mut m) => {
-                    if m.get("isMask").and_then(Value::as_bool) == Some(true) {
+                    if m.get("isMask").and_then(Value::as_bool) == Some(true) && m.get("maskType").and_then(Value::as_str) != Some("ALPHA") {
                         m.remove(super::style::MORE_BORDERS);
                     }
                     Value::Object(bordered(m))
