@@ -21,8 +21,12 @@
 //! paragraph equal to its neighbour is typed, or a paragraph retyped whole where more than one
 //! paragraph now stands). A paragraph's wrap style compares as the one it shows, so setting the
 //! text's wrap style over a paragraph's own changes only the paragraphs it shows on, and merges
-//! apart from the paragraph's other list settings. Paragraphs
-//! both sides typed alike, with different settings, make their group of runs a conflict. The
+//! apart from the paragraph's other list settings. A paragraph one side deleted (or ran into
+//! another) while the other changed its settings is a conflict too: resolved for the side that
+//! deleted it, its edit's chars go; for the other, the base's chars there stay, and so does the
+//! paragraph with its changed settings. Paragraphs both sides typed alike merge their wrap style
+//! and other list settings apart too; one of those set differently on both sides makes their
+//! group of runs a conflict. The
 //! text's other settings (alignment, resizing, the base style…) merge field by field, each field
 //! changed both ways a conflict.
 
@@ -230,7 +234,9 @@ impl TextMerge {
         let (branch, main) = (Paras::new(b, &base, &bp, &common_late(&base, &bs)), Paras::new(m, &base, &mp, &common_late(&base, &ms)));
         let mut groups = groups(o, &bh, &mh);
         for g in &mut groups {
-            g.lists_differ = !g.branch.is_empty() && g.branch == g.main && branch.typed(&g.branch) != main.typed(&g.main);
+            let (tb, tm) = (branch.typed(&g.branch), main.typed(&g.main));
+            let differ = tb.len() != tm.len() || tb.iter().zip(&tm).any(|(b, m)| merge_typed(o.list, *b, *m, Side::Main).1);
+            g.lists_differ = !g.branch.is_empty() && g.branch == g.main && differ;
         }
         Some(TextMerge { base, groups, base_paras, branch, main, fields })
     }
@@ -271,7 +277,10 @@ impl TextMerge {
         if let Some(k) = name.strip_prefix("paragraph_").and_then(|n| n.parse::<usize>().ok()).and_then(|n| n.checked_sub(1))
             && self.para_conflicts(k)
         {
-            let [_, b, m] = self.para_views(k).map(|v| v.and_then(|pl| serde_json::to_value(pl).ok()));
+            let [_, b, m] = self.para_views(k).map(|v| match v {
+                Some(pl) => serde_json::to_value(pl).ok(),
+                None => Some(Value::from("deleted")),
+            });
             return Some((b?, m?));
         }
         Some((self.fields.branch.get(name)?.clone(), self.fields.main.get(name)?.clone()))
@@ -281,7 +290,14 @@ impl TextMerge {
     /// (main for a conflict it has no side for).
     pub(crate) fn resolve(&self, pick: &dyn Fn(&str) -> Option<Side>) -> Option<Value> {
         let edits = self.groups.iter().flat_map(|g| {
-            let side = if g.conflicts() { pick(&g.name()).unwrap_or(Side::Main) } else { g.edited_by() };
+            let side = if g.conflicts() {
+                pick(&g.name()).unwrap_or(Side::Main)
+            } else if let Some(k) = self.dropped_in(g) {
+                // Keeping the paragraph the other side changed keeps the base's chars here.
+                pick(&para_name(k)).unwrap_or(Side::Main)
+            } else {
+                g.edited_by()
+            };
             g.hunks(side).iter().map(move |h| (side, h))
         });
         let merged = self.apply(0..self.base.len(), edits);
@@ -324,24 +340,40 @@ impl TextMerge {
         out
     }
 
-    /// Base paragraph `k`'s list settings on `side` (the base's where that side ran it into
-    /// another), with the paragraphs they come from.
+    /// Base paragraph `k`'s list settings on `side`, with the paragraphs they come from; `None`
+    /// where that side deleted it or ran it into another.
     fn para_on(&self, side: Side, k: usize) -> Option<(ParaList, &Paras)> {
         let p = self.paras(side);
-        match p.of_base.get(k).copied().flatten() {
-            Some(q) => Some((*p.lists.get(q)?, p)),
-            None => Some((*self.base_paras.lists.get(k)?, &self.base_paras)),
+        Some((*p.lists.get(p.of_base.get(k).copied().flatten()?)?, p))
+    }
+
+    /// The base paragraph whose settings one side changed while the other side's edits in group
+    /// `g` (edited by that side only) deleted it or ran it into another: the group's chars follow
+    /// the side that paragraph's conflict is resolved for.
+    fn dropped_in(&self, g: &Group) -> Option<usize> {
+        if g.conflicts() {
+            return None;
         }
+        let side = g.edited_by();
+        let paras = base_paragraphs(&self.base);
+        (0..self.base_paras.lists.len()).find(|&k| {
+            // The paragraph's chars and its opening newline, which runs it into the one before.
+            let Some((opening, chars)) = paras.get(k) else { return false };
+            let span = opening.unwrap_or(chars.start)..chars.end;
+            self.paras(side).of_base.get(k) == Some(&None)
+                && self.para_conflicts(k)
+                && g.hunks(side).iter().any(|h| h.start < h.end && h.start < span.end && span.start < h.end)
+        })
     }
 
     /// Base paragraph `k`'s list settings in the base, on the branch and on main, each with the
     /// wrap style it shows, so a text's wrap style set over a paragraph's own changes nothing it
     /// shows. One that has no wrap style of its own on either side takes the merged text's: the
-    /// text's `wrap_style` merges it.
+    /// text's `wrap_style` merges it. A side that deleted it has none.
     fn para_views(&self, k: usize) -> [Option<ParaList>; 3] {
         let o = self.base_paras.lists.get(k).map(|pl| (*pl, &self.base_paras));
         let all = [o, self.para_on(Side::Branch, k), self.para_on(Side::Main, k)];
-        let follows = all[1..].iter().all(|v| v.is_some_and(|(pl, _)| pl.wrap.is_none()));
+        let follows = all[1..].iter().flatten().all(|(pl, _)| pl.wrap.is_none());
         all.map(|v| v.map(|(pl, paras)| if follows { ParaList { wrap: None, ..pl } } else { paras.shown(pl) }))
     }
 
@@ -354,9 +386,15 @@ impl TextMerge {
 
     /// Whether the sides give base paragraph `k` different values `[base, branch, main]` of one
     /// part of its settings, both changed or one changed where the other's text may have moved it.
+    /// A side that deleted the paragraph conflicts with the other only where that one changed it.
     fn part_conflicts<T: PartialEq>(&self, k: usize, [o, b, m]: &[Option<T>; 3]) -> bool {
         let unsure = |side: Side| self.paras(side).unsure.get(k).copied().unwrap_or(false);
-        b != m && ((m != o && (b != o || unsure(Side::Branch))) || (unsure(Side::Main) && b != o))
+        b != m
+            && match (b, m) {
+                (None, _) => m != o,
+                (_, None) => b != o,
+                _ => (m != o && (b != o || unsure(Side::Branch))) || (unsure(Side::Main) && b != o),
+            }
     }
 
     /// Whether base paragraph `k`'s list settings or its wrap style conflict.
@@ -366,11 +404,12 @@ impl TextMerge {
     }
 
     /// Base paragraph `k`'s merged value of one part of its settings: a side's change, or the side
-    /// `pick` gives the paragraph's conflict.
+    /// `pick` gives the paragraph's conflict; the other side's where that side deleted it but the
+    /// merged text keeps it.
     fn merged_part<T: PartialEq>(&self, k: usize, part: [Option<T>; 3], pick: &dyn Fn(&str) -> Option<Side>) -> Option<T> {
         let branch = if self.part_conflicts(k, &part) { pick(&para_name(k)) == Some(Side::Branch) } else { part[1] != part[0] };
         let [_, b, m] = part;
-        if branch { b } else { m }
+        if branch { b.or(m) } else { m.or(b) }
     }
 
     /// Base paragraph `k`'s merged list settings, its list settings and wrap style merged apart.
@@ -397,12 +436,45 @@ impl TextMerge {
             let opening = start.checked_sub(1).and_then(|i| merged.get(i)).and_then(|(_, o)| o.side).map(|s| (s, 1));
             let first = merged.get(start).and_then(|(_, o)| o.side).map(|s| (s, 0));
             let ((side, j), next) = opening.or(first)?;
-            let paras = self.paras(side);
-            paras.lists.get(paras.para_of.get(j)? + next).copied()
+            let list = |side: Side, j: usize| {
+                let paras = self.paras(side);
+                paras.lists.get(paras.para_of.get(j)? + next).copied()
+            };
+            let own = list(side, j)?;
+            // A paragraph both sides typed alike merges its list settings and wrap style apart.
+            let Some(twin) = self.twin(side, j).and_then(|t| list(side.other(), t)) else { return Some(own) };
+            let (b, m) = if side == Side::Branch { (own, twin) } else { (twin, own) };
+            Some(merge_typed(self.base_paras.list, b, m, side).0)
         };
         let owners = owners(&self.base, &at, &para_of, count);
         owners.into_iter().enumerate().map(|(p, k)| k.map_or_else(|| typed(p), |k| self.merged_para(k, pick))).collect()
     }
+
+    /// The other side's char typed as `side`'s char `j`, where both sides made the same edits.
+    fn twin(&self, side: Side, j: usize) -> Option<usize> {
+        self.groups.iter().filter(|g| g.branch == g.main).find_map(|g| {
+            let mine = g.hunks(side).iter().position(|h| (h.at..h.at + h.with.len()).contains(&j))?;
+            let (h, other) = (g.hunks(side).get(mine)?, g.hunks(side.other()).get(mine)?);
+            Some(other.at + (j - h.at))
+        })
+    }
+}
+
+/// A paragraph both sides typed alike, with list settings `b` on the branch and `m` on main,
+/// merged against those a paragraph typed into a text with list `list` starts with: its wrap
+/// style and its other list settings apart, each a side's change, or `side`'s where both changed
+/// it differently. Also whether they did.
+fn merge_typed(list: ListStyle, b: ParaList, m: ParaList, side: Side) -> (ParaList, bool) {
+    fn part<T: PartialEq>(o: T, b: T, m: T, side: Side) -> (T, bool) {
+        let both = b != m && b != o && m != o;
+        let branch = if both { side == Side::Branch } else { b != o };
+        (if branch { b } else { m }, both)
+    }
+    let o = ParaList { list, ..ParaList::default() };
+    let rest = |pl: ParaList| ParaList { wrap: None, ..pl };
+    let (wrap, a) = part(o.wrap, b.wrap, m.wrap, side);
+    let (pl, c) = part(rest(o), rest(b), rest(m), side);
+    (ParaList { wrap, ..pl }, a || c)
 }
 
 /// The name of base paragraph `k`'s conflict: `paragraph_<n>`, `n` counting from 1.

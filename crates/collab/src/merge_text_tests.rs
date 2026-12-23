@@ -421,3 +421,45 @@ fn a_paragraph_both_sides_typed_alike_but_listed_differently_conflicts() {
         assert_eq!((list_of(t, "A"), list_of(t, "B"), list_of(t, "C")), (ListStyle::None, ListStyle::None, list));
     }
 }
+
+#[test]
+fn a_paragraph_both_sides_typed_alike_merges_its_list_and_wrap_style_apart() {
+    // Both append a paragraph "C"; the branch numbers it and main makes it pretty.
+    let (base, mut branch, mut main, id) = files_with(TextData::new("A\nB"));
+    edit(&mut branch, id, |t| {
+        t.replace_range(3, 3, "\nC");
+        t.set_para_lists(4, 5, |pl| pl.list = ListStyle::Numbered);
+    });
+    edit(&mut main, id, |t| {
+        t.replace_range(3, 3, "\nC");
+        t.set_para_wrap_styles(4, 5, WrapStyle::Pretty);
+    });
+    let p = plan(&base, &branch, &main).unwrap();
+    assert!(p.conflicts.is_empty(), "{:?}", p.conflicts);
+    for (into, from) in [(&main, Side::Branch), (&branch, Side::Main)] {
+        let (doc, _) = p.merge(into, from, &|_| None).unwrap();
+        let t = text(&doc, id);
+        assert_eq!(t.characters, "A\nB\nC");
+        assert_eq!((list_of(t, "C"), t.para_wrap_style(2)), (ListStyle::Numbered, WrapStyle::Pretty));
+        assert_ne!(t.para_wrap_style(1), WrapStyle::Pretty, "only C is pretty");
+    }
+}
+
+#[test]
+fn a_paragraph_one_side_deleted_and_the_other_listed_conflicts() {
+    // The branch deletes "B"; main numbers it. Review asks whether B goes or stays numbered.
+    let (base, mut branch, mut main, id) = files_with(TextData::new("A\nB\nC"));
+    edit(&mut branch, id, |t| t.replace_range(2, 4, ""));
+    edit(&mut main, id, |t| t.set_para_lists(2, 3, |pl| pl.list = ListStyle::Numbered));
+    let p = plan(&base, &branch, &main).unwrap();
+    let key = Key::Field(id, Prop::Kind, "paragraph_2".into());
+    assert_eq!(p.conflicts.iter().map(|c| &c.key).collect::<Vec<_>>(), [&key]);
+    assert_eq!(p.field_values(&key).unwrap().0, Value::from("deleted"));
+    assert!(p.merge(&main, Side::Branch, &|_| None).is_err(), "unresolved");
+    let (doc, _) = p.merge(&main, Side::Branch, &|_| Some(Side::Branch)).unwrap();
+    assert_eq!(text(&doc, id).characters, "A\nC");
+    let (doc, _) = p.merge(&main, Side::Branch, &|_| Some(Side::Main)).unwrap();
+    let t = text(&doc, id);
+    assert_eq!(t.characters, "A\nB\nC");
+    assert_eq!((list_of(t, "A"), list_of(t, "B"), list_of(t, "C")), (ListStyle::None, ListStyle::Numbered, ListStyle::None));
+}
