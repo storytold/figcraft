@@ -3040,7 +3040,7 @@ only: a host stops hosting it, a guest leaves it.
   stopped waiting, someone at their address was removed, or the session is full. `collab.decline`
   fails when they had already stopped waiting (nothing is turned away then, and their invite stays
   valid). Either fails when the session doesn't answer within two seconds, and then nothing is done, now or
-  later: whoever waits still does. So does `collab.invite`. An option given as `null` is refused in the commands that share (`collab.share`, `collab.host`,
+  later: whoever waits still does. So does `collab.invite`. An option given as `null`, a list or an object is refused in the commands that share (`collab.share`, `collab.host`,
   `collab.publish`, `collab.invite`, `collab.outside`), and nothing is shared: leave an option out for its default. So are parameters that aren't an object. A name is whatever
   was typed, without the characters that can't be seen: have the person read out the code their app shows and compare it with `code`. Theirs is
   `sessionCode` in their `collab.peers` while they join: always read it from `sessions[]`, in the

@@ -450,3 +450,27 @@ fn an_option_given_as_null_shares_nothing() {
     let asked = script.lock().unwrap();
     assert_eq!((asked.invited, asked.outside.len()), (1, 0));
 }
+
+/// An option given as a list or an object isn't one left out either: a mistyped `bind` would open
+/// the file to the local network, and a mistyped `server` would send the file, and the key meant
+/// for that server, to the one in Preferences.
+#[test]
+fn an_option_given_as_a_list_or_an_object_shares_nothing() {
+    let (mut s, script) = session();
+    assert!(!s.prefs.publish_server.is_empty(), "there is a server to fall back to");
+    for (cmd, p) in [
+        ("collab.share", json!({"via": "private", "bind": ["local"]})),
+        ("collab.share", json!({"via": "local", "bind": {"ip": "127.0.0.1"}})),
+        ("collab.share", json!({"via": "online", "server": ["wss://team.example/"], "key": "secret"})),
+        ("collab.share", json!({"via": "online", "server": {"url": "wss://team.example/"}, "key": "secret"})),
+        ("collab.share", json!({"server": "wss://team.example/", "key": ["secret"]})),
+        ("collab.host", json!({"bind": ["127.0.0.1"]})),
+        ("collab.publish", json!({"server": "wss://team.example/", "key": ["secret"]})),
+    ] {
+        let e = err(&mut s, cmd, p.clone());
+        assert!(e.contains("can't be a list") || e.contains("can't be an object"), "{cmd} {p}: {e}");
+        assert!(!e.contains("secret"), "the key isn't repeated: {e}");
+    }
+    let asked = script.lock().unwrap();
+    assert!(asked.hosted.is_empty() && asked.published.is_empty() && asked.asked.is_empty());
+}

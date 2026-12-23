@@ -55,19 +55,26 @@ fn check_sharable(cmd: &str, doc: &figcraft_doc::Document) -> Result<()> {
     ))
 }
 
-/// Refuse `p` when it isn't an object of options, or gives an option of command `cmd` as null.
-/// [`get`] and [`string`] read null as left out, and what is left out of a command that shares
-/// takes a default that gives more away than whoever wrote null may have meant: `via` goes to a
-/// server, `access` lets people edit, `on` opens a port, `expires` never comes. Anything but an
-/// object (a list, `false`, null) reads as one with every option left out, so it is refused for the
-/// same reason. Every command that opens a way into a file starts with this, so it holds for
+/// Refuse `p` when it isn't an object of options, or gives an option of command `cmd` as null, a
+/// list or an object. [`get`] and [`string`] read those as left out, and what is left out of a
+/// command that shares takes a default that gives more away than whoever wrote it may have meant:
+/// `via` goes to a server, `server` is the one in Preferences (and gets the `key` meant for
+/// another), `bind` is the local network, `access` lets people edit, `on` opens a port, `expires`
+/// never comes. No option of these commands is a list or an object. Anything but an object (a list,
+/// `false`, null) reads as one with every option left out, so it is refused for the same reason. Every command that opens a way into a file starts with this, so it holds for
 /// options added later too.
 pub(super) fn check_options(cmd: &str, p: &Value) -> Result<()> {
     let options = p.as_object().ok_or_else(|| bad(cmd, "the parameters must be an object of options ({} for the defaults)"))?;
-    match options.iter().find(|(_, v)| v.is_null()) {
-        Some((option, _)) => Err(bad(cmd, format!("`{option}` can't be null: give it a value, or leave it out for its default"))),
-        None => Ok(()),
+    for (option, v) in options {
+        let what = match v {
+            Value::Null => "null",
+            Value::Array(_) => "a list",
+            Value::Object(_) => "an object",
+            _ => continue,
+        };
+        return Err(bad(cmd, format!("`{option}` can't be {what}: give it a single value, or leave it out for its default")));
     }
+    Ok(())
 }
 
 /// `collab.host`: host the open file (on this machine unless `p` says where) with an invite link.
