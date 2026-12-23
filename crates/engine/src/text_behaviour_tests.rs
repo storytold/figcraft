@@ -1122,3 +1122,22 @@ fn left_aligned_auto_width_text_still_grows_to_the_right() {
     s.execute("node.set", &json!({"id": t, "props": {"characters": "abcdefghijklmnop"}})).unwrap();
     assert_eq!(s.doc().unwrap().world_transform(t), left);
 }
+
+/// A soft hyphen draws nothing, so the caret passes it with the letter beside it and it belongs to
+/// its word; the text, and so what is copied, keeps it (#3973).
+#[test]
+fn soft_hyphens_belong_to_their_word() {
+    let mut s = Session::new();
+    let src = "die Donau\u{AD}dampf fahrt";
+    let t = text(&mut s, src, json!({"fontSize": 24}));
+    begin(&mut s, t, Some(8), false).unwrap();
+    for (k, want) in [("Right", 10), ("Right", 11), ("Left", 10), ("Left", 8)] {
+        key(&mut s, k, false, false, false).unwrap();
+        assert_eq!(caret(&s), (want, want), "{k}");
+    }
+    select_word(&mut s, 6).unwrap();
+    assert_eq!(caret(&s), (4, 15), "the whole word");
+    key(&mut s, "Right", false, true, false).unwrap();
+    assert_eq!(caret(&s).1, 21, "on by whole words");
+    assert_eq!(chars(&s, t), src);
+}

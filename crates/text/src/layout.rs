@@ -11,6 +11,7 @@ use figcraft_doc::{
 use figcraft_geom::{Affine, BezPath, Rect};
 use harfrust::{Direction, Feature, ShapeOptions, ShaperInstance, Tag, UnicodeBuffer, Variation};
 
+use crate::breaks::SOFT_HYPHEN;
 use crate::color::{ColorInk, MAX_PX_PER_EM};
 use crate::fontdb::{Coords, Face, db, no_coords};
 
@@ -88,6 +89,9 @@ pub struct Line {
     pub break_after: bool,
     /// The paragraph runs right to left (its first strong character is right-to-left).
     pub rtl: bool,
+    /// The line ends in the middle of a word, where neither a space nor a hyphen (nor the word
+    /// boundaries of text written without spaces) lets a line break: the word is wider than its box.
+    pub splits_word: bool,
 }
 
 /// A decoration line (underline/strikethrough) to paint with the style's fills.
@@ -293,9 +297,19 @@ struct Item {
     ch: char,
     /// Bidi embedding level (odd = right to left).
     level: u8,
+    /// A soft hyphen a line may end at: the glyph and advance of the hyphen it then shows.
+    hyphen: Option<(u32, f64)>,
 }
 
 impl Item {
+    /// A soft hyphen that draws nothing (one no line ends at).
+    fn is_hidden(&self) -> bool {
+        self.ch == SOFT_HYPHEN && self.gid == 0
+    }
+    /// Its advance as the last item of a line that breaks after it: a soft hyphen shows its hyphen.
+    fn end_adv(&self) -> f64 {
+        self.hyphen.map_or(self.adv, |(_, adv)| adv)
+    }
     fn is_space(&self) -> bool {
         crate::breaks::is_space(self.ch)
     }
@@ -561,7 +575,8 @@ fn shape_text(text: &TextData) -> ShapedText {
     }
     // Colour emoji are their own, large faces (Apple Color Emoji is ~180 MB): they are read only
     // for a text with emoji, or with characters nothing above covers.
-    let covered = |c: char| is_line_break(c) || faces.iter().flatten().any(|f| f.has_char(c)) || fallbacks.iter().any(|f| f.has_char(c));
+    let covered =
+        |c: char| is_line_break(c) || c == SOFT_HYPHEN || faces.iter().flatten().any(|f| f.has_char(c)) || fallbacks.iter().any(|f| f.has_char(c));
     let emoji = if chars.iter().any(|c| is_emoji(*c) || !covered(*c)) { dbw.emoji_fallbacks() } else { Vec::new() };
     fallbacks.extend(emoji.iter().cloned());
     drop(dbw);
@@ -591,6 +606,7 @@ fn shape_text(text: &TextData) -> ShapedText {
     let level_at = |i: usize| bidi.as_ref().and_then(|b| b.levels.get(i)).copied().unwrap_or(0);
     // A grapheme cluster (emoji sequence, letter with marks) is shaped with one face.
     let cluster_start = crate::breaks::grapheme_starts(&text.characters);
+    let soft_hyphens = crate::breaks::soft_hyphens(&chars);
     let mut items: Vec<Item> = Vec::with_capacity(chars.len());
     for (si, (start, end, _)) in spans.iter().enumerate() {
         let st_idx = span_style.get(si).copied().unwrap_or(0);
@@ -627,7 +643,9 @@ fn shape_text(text: &TextData) -> ShapedText {
                 && chars.get(seg_end).is_some_and(|c| {
                     !is_line_break(*c)
                         && !is_line_break(first)
-                        && (!cluster_start.get(seg_end).copied().unwrap_or(true) || face_at(seg_end).id == face.id)
+                        && (!cluster_start.get(seg_end).copied().unwrap_or(true)
+                            || (*c == SOFT_HYPHEN && hyphen_gid(&face).is_some())
+                            || face_at(seg_end).id == face.id)
                 })
                 && level_at(seg_end) == level
             {
@@ -648,10 +666,11 @@ fn shape_text(text: &TextData) -> ShapedText {
                     style: st_idx,
                     ch: first,
                     level,
+                    hyphen: None,
                 });
             } else {
                 let seg = Segment { start: seg_start, end: seg_end, style, size, spacing, st_idx, level };
-                shape_segment(&chars, &seg, &face, &features, &mut items);
+                shape_segment(&chars, &seg, &face, &features, &soft_hyphens, &mut items);
             }
             seg_start = seg_end;
         }
@@ -661,11 +680,17 @@ fn shape_text(text: &TextData) -> ShapedText {
     ShapedText { chars, styles, faces, fallbacks, items, bidi, cluster_start, word_breaks, stand_in }
 }
 
-/// The face a grapheme cluster `cl` is shaped with. A letter and its marks come from one face that
+/// The glyph a soft hyphen shows at the end of a line in `face`.
+fn hyphen_gid(face: &Face) -> Option<u32> {
+    ['-', '\u{2010}'].into_iter().map(|c| face.glyph_for(c)).find(|g| *g != 0)
+}
+
+/// The face a grapheme cluster `cl` is shaped with (a soft hyphen: one with a hyphen). A letter and its marks come from one face that
 /// has them all: a mark the letter's face lacks would draw as a missing glyph beside it, and a mark
 /// from another face would sit apart from it (#1478).
 fn cluster_face(cl: &[char], primary: &Arc<Face>, emoji: &[Arc<Face>], fallbacks: &[Arc<Face>]) -> Arc<Face> {
-    pick_cluster_face(cl, primary, emoji, fallbacks, |f, c| f.has_char(c), |f| f.has_color()).clone()
+    let has = |f: &Arc<Face>, c: char| if c == SOFT_HYPHEN { hyphen_gid(f).is_some() } else { f.has_char(c) };
+    pick_cluster_face(cl, primary, emoji, fallbacks, has, |f| f.has_color()).clone()
 }
 
 /// [`cluster_face`]'s rule over any kind of face (`has`: whether a face has a char's glyph,
@@ -762,6 +787,7 @@ fn safe_break_index(items: &[Item], chars: &[char], cluster_start: &[bool], line
         let Some(&before) = at.checked_sub(1).and_then(|c| chars.get(c)) else { return true };
         // A break can only fall between two glyphs that are not the same cluster.
         a.char_end <= at
+            && !b.is_hidden()
             && cluster_start.get(at).copied().unwrap_or(true)
             && crate::breaks::safe_emergency_break(before, chars.get(at).copied().unwrap_or(before))
     };
@@ -773,6 +799,32 @@ fn safe_break_index(items: &[Item], chars: &[char], cluster_start: &[bool], line
         .take_while(|&k| items.get(k).is_some_and(|it| it.ch != '\n' && it.ch != LINE_SEPARATOR))
         .find(|&k| safe(k));
     (line_start + 1..brk).rev().find(|&k| safe(k)).or(carry).unwrap_or(brk)
+}
+
+/// Where a line overflowing at item `i` with no place to break breaks inside a word: before `i`, or,
+/// when that is after a soft hyphen whose hyphen has no room, before the letter that leaves it
+/// some.
+fn emergency_break(items: &[Item], line_start: usize, i: usize) -> usize {
+    let mut brk = i;
+    while brk.checked_sub(1).and_then(|k| items.get(k)).is_some_and(|it| it.hyphen.is_some()) {
+        let Some(letter) = (line_start + 1..brk).rev().find(|&k| items.get(k).is_some_and(|it| !it.is_hidden())) else { break };
+        brk = letter;
+    }
+    brk
+}
+
+/// `items` with the hyphen drawn at each soft hyphen one of `lines` breaks at.
+fn show_hyphens(mut items: Vec<Item>, lines: &[LineRange]) -> Vec<Item> {
+    for &(s, e, para_end, _) in lines {
+        if !para_end
+            && s < e
+            && let Some(it) = items.get_mut(e - 1)
+            && let Some((gid, adv)) = it.hyphen
+        {
+            (it.gid, it.adv) = (gid, adv);
+        }
+    }
+    items
 }
 
 /// How much wider than its box a saved line may come out in the text's own fonts before the saved
@@ -826,8 +878,14 @@ impl BreakPolicy<'_> {
     /// Whether a line may break between `a` and the `b` after it. A word starts at `b` only if
     /// `b` starts a new cluster (marks are glyphs of their letter's cluster).
     fn allows(self, a: &Item, b: &Item) -> bool {
-        !self.holds(b)
+        // A soft hyphen only breaks a line that can show its hyphen.
+        !(self.holds(b) || a.ch == SOFT_HYPHEN && a.hyphen.is_none())
             && (crate::breaks::break_between(a.ch, b.ch) || (a.char_end <= b.char_start && self.words.get(b.char_start).copied().unwrap_or(false)))
+    }
+
+    /// Whether a line breaking between `a` and the `b` after it splits a word ([`Line::splits_word`]).
+    fn splits(self, chars: &[char], a: &Item, b: &Item) -> bool {
+        !(a.is_space() || is_line_break(a.ch) || self.allows(a, b)) && (self.holds(b) || crate::breaks::inside_word(chars, b.char_start))
     }
 }
 
@@ -883,10 +941,12 @@ fn break_lines(
         let w = it.adv;
         // Hanging punctuation takes no room inside the box.
         let rtl = rtl_para_at(it.char_start);
-        let hung = items.get(line_start).filter(|f| hang.opens(f, rtl)).map_or(0.0, |f| f.adv) + if hang.closes(it, rtl) { w } else { 0.0 };
+        let hung_start = items.get(line_start).filter(|f| hang.opens(f, rtl)).map_or(0.0, |f| f.adv);
+        let hung = hung_start + if hang.closes(it, rtl) { w } else { 0.0 };
         if let Some(maxw) = wrap_of(para, line_in_para)
             && i > line_start
             && !it.is_space()
+            && !it.is_hidden()
         {
             let (width, room) = (x + w - it.spacing, maxw - line_indent + hung);
             let line_char = items.get(line_start).map_or(0, |f| f.char_start);
@@ -896,7 +956,8 @@ fn break_lines(
                 Some(false) if !any_width && width > room * SAVED_LINE_SLACK + 1.0 => return None,
                 Some(false) => None,
                 None => (width > room + 1e-6).then(|| {
-                    safe_break_index(items, chars, cluster_start, line_start, last_break.filter(|b| *b >= line_start).map(|b| b + 1).unwrap_or(i))
+                    let brk = last_break.filter(|b| *b >= line_start).map_or_else(|| emergency_break(items, line_start, i), |b| b + 1);
+                    safe_break_index(items, chars, cluster_start, line_start, brk)
                 }),
             };
             if let Some(brk) = brk {
@@ -911,7 +972,12 @@ fn break_lines(
             }
         }
         x += w;
-        if items.get(i + 1).is_some_and(|next| policy.allows(it, next)) {
+        // A soft hyphen breaks the line only where its hyphen still fits.
+        let fits = it.hyphen.is_none_or(|(_, adv)| {
+            let hung = hung_start + if hang.closes(it, rtl) { adv } else { 0.0 };
+            wrap_of(para, line_in_para).is_none_or(|maxw| x + adv <= maxw - line_indent + hung + 1e-6)
+        });
+        if fits && items.get(i + 1).is_some_and(|next| policy.allows(it, next)) {
             last_break = Some(i);
         }
         i += 1;
@@ -940,15 +1006,15 @@ struct ParaWidth {
     line: Option<(usize, f64)>,
 }
 
-/// Whether the line's text is one word: no break opportunity between its items, its trailing
-/// spaces and the paragraph's line break aside.
+/// Whether the line's text is one word: no break opportunity between its items, its soft hyphens,
+/// trailing spaces and the paragraph's line break aside.
 fn single_word(items: &[Item], policy: BreakPolicy, (start, end, _, _): LineRange) -> bool {
     let Some(last) = (start..end).rev().find(|&k| items.get(k).is_some_and(|it| !it.is_space() && !is_line_break(it.ch))) else {
         return false;
     };
     !(start..last).any(|k| {
         let (Some(a), Some(b)) = (items.get(k), items.get(k + 1)) else { return false };
-        policy.allows(a, b)
+        !a.is_hidden() && policy.allows(a, b)
     })
 }
 
@@ -970,10 +1036,15 @@ fn emergency_breaks(items: &[Item], policy: BreakPolicy, lines: &[LineRange]) ->
 /// What a line's hanging punctuation adds to the room [`break_lines`] gives it (its opening mark
 /// at the start, its closing one at the end), so Pretty narrows a line by its text as the breaker
 /// measures it.
-fn hung_width(items: &[Item], (s, e, _, _): LineRange, hang: Hang, rtl_para_at: &dyn Fn(usize) -> bool) -> f64 {
+fn hung_width(items: &[Item], (s, e, para_end, _): LineRange, hang: Hang, rtl_para_at: &dyn Fn(usize) -> bool) -> f64 {
     let rtl = items.get(s).is_some_and(|it| rtl_para_at(it.char_start));
     let first = items.get(s).filter(|it| hang.opens(it, rtl)).map_or(0.0, |it| it.adv);
-    let last = e.checked_sub(1).filter(|k| *k > s).and_then(|k| items.get(k)).filter(|it| hang.closes(it, rtl)).map_or(0.0, |it| it.adv);
+    let last = e
+        .checked_sub(1)
+        .filter(|k| *k > s)
+        .and_then(|k| items.get(k))
+        .filter(|it| hang.closes(it, rtl))
+        .map_or(0.0, |it| if para_end { it.adv } else { it.end_adv() });
     first + last
 }
 
@@ -1004,9 +1075,9 @@ impl Hang {
     }
 
     /// Whether `it`, a line's last visible item, hangs at the line's end edge: a closing mark at
-    /// the paragraph's own bidi level.
+    /// the paragraph's own bidi level, or the hyphen a soft hyphen shows there.
     fn closes(self, it: &Item, rtl: bool) -> bool {
-        self.edges(rtl).1 && closes(it.ch) && it.level == u8::from(rtl)
+        self.edges(rtl).1 && (closes(it.ch) || it.hyphen.is_some()) && it.level == u8::from(rtl)
     }
 
     /// How far a line's punctuation hangs past its visual left and right edges: its visible text
@@ -1019,8 +1090,8 @@ impl Hang {
 }
 
 /// The width of the line's text, its trailing spaces and line break aside, as the breaker
-/// measures it.
-fn line_width(items: &[Item], (start, end, _, _): LineRange) -> f64 {
+/// measures it (with the hyphen of a soft hyphen the line ends at).
+fn line_width(items: &[Item], (start, end, para_end, _): LineRange) -> f64 {
     let mut x = 0.0;
     let mut width = 0.0;
     for it in items.get(start..end).unwrap_or(&[]) {
@@ -1028,11 +1099,14 @@ fn line_width(items: &[Item], (start, end, _, _): LineRange) -> f64 {
             break;
         }
         x += it.adv;
-        if !it.is_space() {
+        if !it.is_space() && !it.is_hidden() {
             width = x - it.spacing;
         }
     }
-    width
+    match end.checked_sub(1).and_then(|k| items.get(k)).and_then(|it| it.hyphen) {
+        Some((_, adv)) if !para_end => x + adv,
+        _ => width,
+    }
 }
 
 /// Balance and Pretty: the greedy `lines` of a box `w` wide, re-broken paragraph by paragraph.
@@ -1196,7 +1270,7 @@ struct LayoutFinish<'a> {
 
 fn glyph_at(styles: &[TextStyle], item: &Item, pen: f64, baseline: f64) -> Option<Glyph> {
     let size = styles.get(item.style).map(|st| sanitize_size(st.font_size)).unwrap_or(12.0) * item.scale;
-    (item.gid != 0 || !item.is_space()).then(|| Glyph {
+    (item.gid != 0 || !(item.is_space() || item.is_hidden())).then(|| Glyph {
         face: item.face.clone(),
         coords: item.coords.clone(),
         gid: item.gid,
@@ -1287,6 +1361,22 @@ fn condense_ellipsis(out: &mut TextLayout, width: f64) {
     }
 }
 
+/// Take the hyphen off the last line shown when text was cut after it: the ellipsis says that the
+/// word goes on.
+fn drop_end_hyphen(out: &mut TextLayout, lines: &[LineRange], items: &[Item]) {
+    let end = out.lines.len().checked_sub(1).and_then(|li| lines.get(li)).and_then(|l| items.get(l.1.checked_sub(1)?));
+    let Some(line) = out.lines.last_mut() else { return };
+    line.splits_word = false;
+    if let Some(it) = end.filter(|it| it.hyphen.is_some() && it.gid != 0)
+        && !line.rtl
+        && line.glyph_end == out.glyphs.len()
+        && out.glyphs.last().is_some_and(|g| g.char_start == it.char_start && g.char_end > g.char_start)
+    {
+        out.glyphs.pop();
+        line.glyph_end = out.glyphs.len();
+    }
+}
+
 fn truncate_layout(out: &mut TextLayout, finish: &LayoutFinish<'_>, squeeze: f64) {
     let LayoutFinish { text, box_height, wrap, lines, items, styles, saved_box, .. } = *finish;
     let trim = text.leading_trim == LeadingTrim::CapHeight && text.path.is_none();
@@ -1307,6 +1397,7 @@ fn truncate_layout(out: &mut TextLayout, finish: &LayoutFinish<'_>, squeeze: f64
         }
     }
     if out.truncated {
+        drop_end_hyphen(out, lines, items);
         // The last line shown runs on into the line cut after it, so the ellipsis fills the line
         // ("Lorem consec…") instead of following the last whole word ("Lorem…").
         let last = out.lines.len().checked_sub(1);
@@ -1563,6 +1654,7 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
     });
     let hung_of = |l: LineRange| hung_width(&items, l, hang, &rtl_para_at);
     let (lines, followed) = wrapped_lines(text, wrap, &items, policy, &line_indent_of, &hung_of, &breaks);
+    let items = show_hyphens(items, &lines);
     // The box width a stand-in following the saved lines condenses a wider line to.
     let condense_to = wrap.filter(|_| followed && stand_in).or_else(|| saved_auto_width(text, box_width, stand_in));
     // Line metrics and positions.
@@ -1619,9 +1711,9 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
         };
         prev_fixed = shared_px.map(|px| (px, lean));
         let baseline = y + lh / 2.0 + lean;
-        // Trailing spaces don't count for width/alignment.
+        // Trailing spaces (and soft hyphens that draw nothing) don't count for width/alignment.
         let mut vis_end = *e;
-        while vis_end > *s && items.get(vis_end - 1).is_some_and(|it| it.is_space() || is_line_break(it.ch)) {
+        while vis_end > *s && items.get(vis_end - 1).is_some_and(|it| it.is_space() || it.is_hidden() || is_line_break(it.ch)) {
             vis_end -= 1;
         }
         // Letter spacing separates glyphs: none after the line's last visible one.
@@ -1778,6 +1870,8 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
             para_end: *para_end,
             break_after: line_break_after(&items, *e),
             rtl: rtl_line,
+            splits_word: !para_end
+                && e.checked_sub(1).and_then(|k| items.get(k)).zip(items.get(*e)).is_some_and(|(a, b)| policy.splits(&chars, a, b)),
         });
         y += lh;
         para_start_line = *para_end;
@@ -2016,7 +2110,10 @@ struct Segment<'a> {
 /// Synthesised small caps: lower-case letters drawn as capitals at this fraction of the size.
 const SMALL_CAP_SCALE: f64 = 0.72;
 
-fn shape_segment(chars: &[char], seg: &Segment, face: &Arc<Face>, features: &[Feature], items: &mut Vec<Item>) {
+/// Shape `seg` into `items`. Its soft hyphens are kept from the shaper, so the letters round one
+/// kern and join as without it, and become items of their own that draw nothing; `soft_hyphens`
+/// tells which of them a line may end at ([`crate::breaks::soft_hyphens`]).
+fn shape_segment(chars: &[char], seg: &Segment, face: &Arc<Face>, features: &[Feature], soft_hyphens: &[bool], items: &mut Vec<Item>) {
     let (start, end, style) = (seg.start, seg.end, seg.style);
     let k = seg.size / face.upem;
     let small_caps = style.case == TextCase::SmallCaps;
@@ -2024,10 +2121,14 @@ fn shape_segment(chars: &[char], seg: &Segment, face: &Arc<Face>, features: &[Fe
     // Map each source char through the case (title case looks at the char before the segment, so
     // a word split across styled runs is capitalised once) and remember synthesised small caps.
     let mut mapped: Vec<(char, usize, bool)> = Vec::with_capacity(end.saturating_sub(start));
-    let mut prev = start.checked_sub(1).and_then(|i| chars.get(i)).copied();
-    let mut before = start.checked_sub(2).and_then(|i| chars.get(i)).copied();
+    // (Past soft hyphens, which are inside their word; capped, so a run of them stays cheap.)
+    let mut earlier = chars.get(start.saturating_sub(64)..start).unwrap_or(&[]).iter().rev().copied().filter(|c| *c != SOFT_HYPHEN);
+    let (mut prev, mut before) = (earlier.next(), earlier.next());
     for (i, c) in chars.get(start..end).unwrap_or(&[]).iter().enumerate() {
         let src = start + i;
+        if *c == SOFT_HYPHEN {
+            continue;
+        }
         if small_caps && !native_smcp && c.is_lowercase() {
             for u in c.to_uppercase() {
                 mapped.push((u, src, true));
@@ -2103,7 +2204,44 @@ fn shape_segment(chars: &[char], seg: &Segment, face: &Arc<Face>, features: &[Fe
         }
         raw
     };
-    let mut raw = shape(&feats);
+    // Cluster end: the next larger cluster value, else the segment end, without the soft hyphens
+    // before it. A glyph in the same cluster as the next one shares its end, so many glyphs of one
+    // cluster aren't rescanned.
+    let cluster_ends = |raw: &[(u32, u32, i32, i32, i32)]| -> Vec<usize> {
+        let mut cends = vec![0usize; raw.len()];
+        for gi in (0..raw.len()).rev() {
+            let Some(&(_, cl, ..)) = raw.get(gi) else { continue };
+            let cl = cl as usize;
+            let shared = raw.get(gi + 1).filter(|r| r.1 as usize == cl).and_then(|_| cends.get(gi + 1).copied());
+            let cend = shared.unwrap_or_else(|| {
+                let next = raw.iter().skip(gi + 1).map(|r| r.1 as usize).find(|c| *c > cl).unwrap_or(end).max(cl + 1);
+                (cl + 1..next).rev().find(|&k| chars.get(k).is_some_and(|c| *c != SOFT_HYPHEN)).map_or(cl + 1, |k| k + 1)
+            });
+            if let Some(slot) = cends.get_mut(gi) {
+                *slot = cend;
+            }
+        }
+        cends
+    };
+    let mut raw = if mapped.is_empty() { Vec::new() } else { shape(&feats) };
+    // A ligature over a soft hyphen ("fl" in "Auf|lage") could not break there: its letters are
+    // shaped apart.
+    if chars.get(start..end).unwrap_or(&[]).contains(&SOFT_HYPHEN) {
+        let over = |r: &(usize, usize)| chars.get(r.0..r.1).unwrap_or(&[]).contains(&SOFT_HYPHEN);
+        let mut joined: Vec<(usize, usize)> = raw.iter().map(|r| r.1 as usize).zip(cluster_ends(&raw)).collect();
+        joined.dedup();
+        joined.retain(over);
+        // Each range costs a pass over the text: many of them share one.
+        if let (true, Some(&(first, _)), Some(&(_, last))) = (joined.len() > 64, joined.first(), joined.last()) {
+            joined = vec![(first, last)];
+        }
+        if !joined.is_empty() {
+            for (from, to) in joined {
+                feats.extend([b"liga", b"clig", b"dlig", b"hlig"].map(|tag| Feature::new(Tag::new(tag), 0, from..to)));
+            }
+            raw = shape(&feats);
+        }
+    }
     // Superscript or subscript (`sups` / `subs` on the node): the face's own glyphs where it has
     // the feature and every letter or digit here got one; otherwise synthesised from the standard
     // glyphs, shrunk and shifted ("Figma draws a synthesized version by using the font's standard
@@ -2127,18 +2265,30 @@ fn shape_segment(chars: &[char], seg: &Segment, face: &Arc<Face>, features: &[Fe
     }
     let (script_scale, script_shift) = synth.map_or((1.0, 0.0), |(_, up)| if up { face.superscript } else { face.subscript });
     let n = raw.len();
-    // Cluster end: the next larger cluster value, else the segment end. A glyph in the same
-    // cluster as the next one shares its end, so many glyphs of one cluster aren't rescanned.
-    let mut cends = vec![0usize; n];
-    for gi in (0..n).rev() {
-        let Some(&(_, cl, ..)) = raw.get(gi) else { continue };
-        let cl = cl as usize;
-        let shared = raw.get(gi + 1).filter(|r| r.1 as usize == cl).and_then(|_| cends.get(gi + 1).copied());
-        let cend = shared.unwrap_or_else(|| raw.iter().skip(gi + 1).map(|r| r.1 as usize).find(|c| *c > cl).unwrap_or(end).max(cl + 1));
-        if let Some(slot) = cends.get_mut(gi) {
-            *slot = cend;
+    let cends = cluster_ends(&raw);
+    // The soft hyphens from char `at` on, up to the next other char.
+    let hyphen = hyphen_gid(face).map(|gid| (gid, on_grid(face.advance_at(gid, &coords), face.upem) * seg.size * script_scale));
+    let push_soft_hyphens = |items: &mut Vec<Item>, at: usize| {
+        for c in (at..end).take_while(|&c| chars.get(c) == Some(&SOFT_HYPHEN)) {
+            items.push(Item {
+                face: face.clone(),
+                coords: coords.clone(),
+                scale: script_scale,
+                gid: 0,
+                adv: 0.0,
+                spacing: 0.0,
+                dx: 0.0,
+                dy: script_shift * k,
+                char_start: c,
+                char_end: c + 1,
+                style: seg.st_idx,
+                ch: SOFT_HYPHEN,
+                level: seg.level,
+                hyphen: hyphen.filter(|_| soft_hyphens.get(c).copied().unwrap_or(false)),
+            });
         }
-    }
+    };
+    push_soft_hyphens(items, start);
     for gi in 0..n {
         let Some(&(gid, cl, xa, xo, yo)) = raw.get(gi) else { continue };
         let cl = cl as usize;
@@ -2146,7 +2296,8 @@ fn shape_segment(chars: &[char], seg: &Segment, face: &Arc<Face>, features: &[Fe
         let last_in_cluster = raw.get(gi + 1).is_none_or(|r| r.1 as usize != cl);
         let ch = chars.get(cl).copied().unwrap_or(' ');
         let scale = if small_at(cl) { SMALL_CAP_SCALE } else { 1.0 } * script_scale;
-        let spacing = if last_in_cluster { seg.spacing * (cend - cl) as f64 } else { 0.0 };
+        let letters = || chars.get(cl..cend).unwrap_or(&[]).iter().filter(|c| **c != SOFT_HYPHEN).count();
+        let spacing = if last_in_cluster { seg.spacing * letters() as f64 } else { 0.0 };
         // The glyph's own advance and what shaping added to it (kerning) each land on the grid.
         let own = face.advance_at(gid, &coords);
         let adv = (on_grid(own, face.upem) + on_grid(f64::from(xa) - own, face.upem)) * seg.size * scale + spacing;
@@ -2164,7 +2315,11 @@ fn shape_segment(chars: &[char], seg: &Segment, face: &Arc<Face>, features: &[Fe
             style: seg.st_idx,
             ch,
             level: seg.level,
+            hyphen: None,
         });
+        if last_in_cluster {
+            push_soft_hyphens(items, cend);
+        }
     }
 }
 
@@ -2207,7 +2362,9 @@ impl TextLayout {
                     return (g.x + g.advance * frac, li);
                 }
             }
-            return (self.line_end_x(line), li);
+            // A soft hyphen draws nothing: the caret before it is the one before the next char.
+            let next = gl.iter().filter(|g| g.char_end > g.char_start && g.char_start > index).min_by_key(|g| g.char_start);
+            return (next.map_or_else(|| self.line_end_x(line), |g| if g.rtl { g.x + g.advance } else { g.x }), li);
         }
         let li = self.lines.len().saturating_sub(1);
         (self.lines.last().map(|l| self.line_end_x(l)).unwrap_or(0.0), li)
@@ -2249,6 +2406,28 @@ impl TextLayout {
         } else {
             glyphs.map(|g| g.x + g.advance).fold(line.x, f64::max)
         }
+    }
+
+    /// The chars of `range` on `line` as drawn: a soft hyphen is left out, or a hyphen where the line
+    /// breaks at it (`chars`: the laid-out text).
+    pub fn drawn_text(&self, line: &Line, chars: &[char], range: std::ops::Range<usize>) -> String {
+        let shown = |k: usize| self.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or(&[]).iter().any(|g| g.char_start == k && g.char_end > k);
+        let last = line.char_end.wrapping_sub(1);
+        let drawn = |(k, &c): (usize, &char)| if c != SOFT_HYPHEN { Some(c) } else { (k == last && shown(k)).then_some('-') };
+        (range.start..).zip(chars.get(range).unwrap_or(&[])).filter_map(drawn).collect()
+    }
+
+    /// The words of the laid-out text `chars` that a line breaks in the middle, where neither a space
+    /// nor a hyphen allows it ([`Line::splits_word`]), in reading order.
+    pub fn split_words(&self, chars: &[char]) -> Vec<std::ops::Range<usize>> {
+        let mut words: Vec<std::ops::Range<usize>> = Vec::new();
+        for at in self.lines.iter().filter(|l| l.splits_word).map(|l| l.char_end) {
+            // A word broken over many lines is one word (and is looked up once).
+            if words.last().is_none_or(|w| at >= w.end) {
+                words.push(crate::breaks::word_around(chars, at));
+            }
+        }
+        words
     }
 
     /// Layout point `(x, y)` where it shows: moved onto the path for text on a path.

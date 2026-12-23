@@ -6,6 +6,10 @@ use icu_segmenter::options::LineBreakOptions;
 use icu_segmenter::{LineSegmenter, LineSegmenterBorrowed};
 use unicode_segmentation::UnicodeSegmentation;
 
+/// The soft hyphen: marks where a word may break. It draws nothing, but a line that breaks at one
+/// ends with a hyphen.
+pub(crate) const SOFT_HYPHEN: char = '\u{AD}';
+
 /// The break class of a char.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Class {
@@ -24,6 +28,8 @@ enum Class {
     Other,
     /// The figure space: glues what's on either side, ideographs included.
     Glue,
+    /// The soft hyphen: lines may break after it, but it stays with the text before it.
+    Soft,
 }
 
 /// Opening brackets and quotes (line-end prohibited, JIS X 4051's 行末禁則).
@@ -47,6 +53,7 @@ fn class(c: char) -> Class {
     match c {
         ' ' | '\t' | '\u{3000}' | '\u{2002}'..='\u{2006}' | '\u{2008}'..='\u{200B}' => Class::Space,
         '\u{2007}' => Class::Glue,
+        SOFT_HYPHEN => Class::Soft,
         '-' | '/' | '\u{2010}' | '\u{2013}' | '\u{2014}' => Class::Hyphen,
         '\u{2E80}'..='\u{2FFF}'
         | '\u{3003}'..='\u{33FF}'
@@ -75,9 +82,64 @@ pub(crate) fn break_between(a: char, b: char) -> bool {
         // Spaces hang at the end of the line before them; kinsoku: no closing mark starts a line,
         // no opening mark ends one; glue holds on both sides.
         (_, Space | Close | Glue) | (Open | Glue, _) => false,
-        (Space | Hyphen | Ideo, _) | (_, Ideo) => true,
+        // A soft hyphen stays with its word; after a space or a hyphen the line breaks before it.
+        (Space | Hyphen, Soft) => true,
+        (_, Soft) => false,
+        (Space | Hyphen | Ideo | Soft, _) | (_, Ideo) => true,
         _ => false,
     }
+}
+
+/// For each char of `chars`, whether it is a soft hyphen a line can end at with a hyphen: one
+/// inside or after a word, not one at the start of a line or after a space, an opening mark or
+/// another hyphen. Empty when the text has none.
+pub(crate) fn soft_hyphens(chars: &[char]) -> Vec<bool> {
+    if !chars.contains(&SOFT_HYPHEN) {
+        return Vec::new();
+    }
+    let mut before = None;
+    chars
+        .iter()
+        .map(|&c| {
+            if c == SOFT_HYPHEN {
+                return before.is_some_and(|b| !matches!(b, '\n' | '\u{2028}') && !matches!(class(b), Class::Space | Class::Hyphen | Class::Open));
+            }
+            before = Some(c);
+            false
+        })
+        .collect()
+}
+
+/// Whether the char at `at` is part of a word: a letter, a digit, a mark, a soft hyphen, or an
+/// apostrophe between letters ("don't").
+fn in_word(chars: &[char], at: usize) -> bool {
+    let letter = |k: Option<usize>| k.and_then(|k| chars.get(k)).is_some_and(|c| c.is_alphanumeric());
+    chars.get(at).is_some_and(|&c| match c {
+        '\'' | '\u{2019}' => letter(at.checked_sub(1)) && letter(Some(at + 1)),
+        _ => c == SOFT_HYPHEN || c.is_alphanumeric() || is_trailing_mark(c),
+    })
+}
+
+/// Whether `c` is written without spaces between words: CJK text, whose lines break between any
+/// two characters.
+fn unspaced(c: char) -> bool {
+    class(c) == Class::Ideo || hangul(c) || kana(c)
+}
+
+/// Whether a line breaking before char `at` splits a word written with spaces round it. A break
+/// beside punctuation (in a URL, say) leaves the words whole, and CJK text has no words to split.
+pub(crate) fn inside_word(chars: &[char], at: usize) -> bool {
+    let part = |k: usize| in_word(chars, k) && chars.get(k).is_some_and(|&c| c != SOFT_HYPHEN && !unspaced(c));
+    at.checked_sub(1).is_some_and(part) && part(at)
+}
+
+/// The char range of the word char `at` is in.
+pub(crate) fn word_around(chars: &[char], at: usize) -> std::ops::Range<usize> {
+    let cjk = chars.get(at).copied().is_some_and(unspaced);
+    let same = |k: usize| in_word(chars, k) && chars.get(k).is_some_and(|&c| c == SOFT_HYPHEN || unspaced(c) == cjk);
+    let start = (0..at).rev().take_while(|&k| same(k)).last().unwrap_or(at);
+    let end = (at..chars.len()).take_while(|&k| same(k)).last().map_or(at, |k| k + 1);
+    start..end
 }
 
 /// Whether char `c` is a breakable space (it hangs at a line's end and doesn't count for its width).
@@ -221,6 +283,21 @@ pub fn grapheme_step(text: &str, index: usize, forward: bool) -> usize {
         at = next;
     }
     at.min(index)
+}
+
+/// Where an arrow key moves the caret from char `index`: over one grapheme cluster and the soft
+/// hyphens beside it, which draw nothing, so every press moves the caret on screen.
+pub fn caret_step(text: &str, index: usize, forward: bool) -> usize {
+    let soft = |i: usize| text.chars().skip(i).take_while(|c| *c == SOFT_HYPHEN).count();
+    if !text.contains(SOFT_HYPHEN) {
+        return grapheme_step(text, index, forward);
+    }
+    if forward {
+        let next = grapheme_step(text, index + soft(index), true);
+        return next + soft(next);
+    }
+    let before: Vec<char> = text.chars().take(index).collect();
+    grapheme_step(text, before.len() - before.iter().rev().take_while(|c| **c == SOFT_HYPHEN).count(), false)
 }
 
 /// The start of the text deleted by Backspace at char `index`.

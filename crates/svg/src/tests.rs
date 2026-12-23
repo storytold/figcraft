@@ -720,3 +720,30 @@ fn live_text_drawn_closer_together_is_outlined() {
     let svg = export_svg(&d, &[id], &SvgOptions { outline_text: false, ..SvgOptions::default() }).unwrap();
     assert!(!svg.contains("<tspan") && svg.contains("<path "), "{svg}");
 }
+
+/// Live text shows the hyphen of a soft hyphen a line breaks at, which no viewer adds to a `<tspan>`,
+/// and leaves the others out (#3973), for plain and per-run spans.
+#[test]
+fn live_text_draws_the_hyphen_of_a_broken_soft_hyphen() {
+    use figcraft_doc::{StyleRun, TextAutoResize, TextData};
+    figcraft_text::scan_system_fonts();
+    for styled in [false, true] {
+        let mut d = Document::new("t");
+        let page = d.first_page().unwrap();
+        let mut text = TextData::new("Do\u{AD}nau\u{AD}dampfschiff");
+        text.style.font_size = 24.0;
+        text.auto_resize = TextAutoResize::Height;
+        if styled {
+            let mut style = text.style.clone();
+            style.fills = Some(vec![Paint::solid(Color::from_hex("00FF00").unwrap())]);
+            text.runs.push(StyleRun { start: 0, end: 3, style });
+            text.normalize();
+        }
+        let id = d.create(page, NodeKind::Text(text.into()), "Text", 0.0, 0.0, 135.0, 80.0).unwrap();
+        d.get_mut(id).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+        let svg = export_svg(&d, &[id], &SvgOptions { outline_text: false, ..SvgOptions::default() }).unwrap();
+        assert!(!svg.contains('\u{AD}'), "{svg}");
+        assert!(svg.contains(if styled { ">nau-</tspan>" } else { ">Donau-</tspan>" }), "{svg}");
+        assert!(svg.contains(">dampfschiff</tspan>"), "{svg}");
+    }
+}
