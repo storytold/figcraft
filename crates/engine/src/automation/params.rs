@@ -105,20 +105,69 @@ fn is_guessed_ref(v: &Value) -> bool {
 
 const REF_HINT: &str = ". To use an earlier step's result, name that step with \"as\": \"name\" and pass";
 
-/// Params that hold a layer id in every command that reads them as one.
-const ID_KEYS: [&str; 10] = ["id", "parent", "layer", "frame", "page", "start", "within", "dest", "mobile", "tablet"];
+/// Params that hold a layer id, except where [`names_something_else`].
+const ID_KEYS: [&str; 8] = ["id", "parent", "layer", "frame", "page", "within", "mobile", "tablet"];
 /// The same for lists of layer ids.
 const ID_LIST_KEYS: [&str; 4] = ["ids", "targets", "marked", "closeGaps"];
+
+/// Commands whose `key` is not a layer id: a comment's, a library's, a category's name (which may
+/// well start with `$`), or `selection.*`'s paint slots.
+fn names_something_else(cmd: &str, key: &str) -> bool {
+    let is = |prefixes: &[&str]| prefixes.iter().any(|p| cmd.starts_with(p));
+    match key {
+        "id" => is(&[
+            "annotation.editCategory",
+            "annotation.removeCategory",
+            "branch.",
+            "collab.",
+            "comment.",
+            "library.",
+            "motion.audio",
+            "motion.clip",
+            "plugin.",
+            "pref.",
+            "template.",
+            "version.",
+            "window.",
+        ]),
+        "ids" => {
+            is(&["comment.", "design.configure", "library.acceptUpdates", "library.publish", "variable.copy", "variable.export", "variable.move"])
+        }
+        "targets" => is(&["selection."]),
+        _ => false,
+    }
+}
+
+/// Params of some commands that hold a layer id (or a list of them) under another name.
+fn other_id_keys(cmd: &str) -> (&'static [&'static str], &'static [&'static str]) {
+    match cmd {
+        "style.create" | "style.update" => (&["from"], &[]),
+        "text.onPath" => (&["text", "path"], &[]),
+        "measure.distances" => (&["to"], &[]),
+        "arrange.spacing" => (&[], &["between"]),
+        _ if cmd.starts_with("proto.") => (&["start", "dest"], &[]),
+        _ if cmd.starts_with("component.") => (&[], &["preferred"]),
+        _ if cmd.starts_with("library.") => (&[], &["pages"]),
+        _ => (&[], &[]),
+    }
+}
+
+/// Refuse a guessed reference in `v`, where one layer id belongs.
+pub(crate) fn refuse_guessed_ref(cmd: &str, key: &str, v: &Value) -> Result<()> {
+    if is_guessed_ref(v) { Err(not_an_id(cmd, format!("`{key}` must be a node id"), v)) } else { Ok(()) }
+}
 
 /// Refuse a guessed reference in an id param before the command runs: many commands take an id
 /// they can't read as left out, and would act on the selection or the page instead.
 pub(crate) fn refuse_guessed_refs(cmd: &str, p: &Value) -> Result<()> {
-    for key in ID_KEYS {
-        if let Some(v) = get(p, key).filter(|v| is_guessed_ref(v)) {
-            return Err(not_an_id(cmd, format!("`{key}` must be a node id"), v));
+    let (more, more_lists) = other_id_keys(cmd);
+    let ours = |key: &&str| !names_something_else(cmd, key);
+    for key in ID_KEYS.iter().copied().filter(ours).chain(more.iter().copied()) {
+        if let Some(v) = get(p, key) {
+            refuse_guessed_ref(cmd, key, v)?;
         }
     }
-    for key in ID_LIST_KEYS {
+    for key in ID_LIST_KEYS.iter().copied().filter(ours).chain(more_lists.iter().copied()) {
         match get(p, key) {
             Some(Value::Array(a)) => {
                 if let Some(v) = a.iter().find(|v| is_guessed_ref(v)) {

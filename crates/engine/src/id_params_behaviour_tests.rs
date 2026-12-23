@@ -90,6 +90,36 @@ fn a_guessed_step_reference_is_told_to_use_as_and_ref() {
     assert!(s.doc().unwrap().node(card).unwrap().children.is_empty());
 }
 
+/// Layer ids under other names, where a command would fall back to the selection.
+#[test]
+fn a_guessed_reference_under_another_name_changes_nothing() {
+    let mut s = Session::new();
+    let card = card(&mut s);
+    s.execute("select.set", &json!({"ids": [card]})).unwrap();
+    let styles = s.execute("style.list", &json!({})).unwrap();
+    for (command, params) in [
+        ("style.create", json!({"type": "paint", "name": "Brand", "from": "$prev"})),
+        ("text.onPath", json!({"text": "$0"})),
+        ("text.onPath", json!({"path": "$0"})),
+        ("library.setStickers", json!({"pages": ["$0"], "stickers": true})),
+    ] {
+        let msg = failed(s.execute(command, &params)).unwrap_or_else(|| panic!("{command} must be refused"));
+        assert!(msg.contains(r#"{"$ref": "name"}"#), "{command} {params}: {msg}");
+    }
+    assert_eq!(s.execute("style.list", &json!({})).unwrap(), styles);
+    assert_eq!(s.selection(), [card]);
+}
+
+/// Only layer ids get the hint: a name may start with `$`, and paint targets are not bare ids.
+#[test]
+fn a_dollar_string_that_is_no_layer_id_is_left_to_its_command() {
+    let mut s = Session::new();
+    s.execute("annotation.addCategory", &json!({"name": "$Revenue"})).unwrap();
+    s.execute("annotation.editCategory", &json!({"id": "$Revenue", "name": "Revenue"})).unwrap();
+    let msg = failed(s.execute("selection.setPaint", &json!({"targets": "$0", "paint": "#ff0000"}))).unwrap_or_else(|| panic!("must be refused"));
+    assert!(msg.contains("paint slots") && !msg.contains("$ref"), "{msg}");
+}
+
 #[test]
 fn leaving_the_parent_out_or_null_still_means_the_page() {
     let mut s = Session::new();

@@ -104,7 +104,7 @@ fn coerce(cmd: &str, doc: &Document, name: &str, def: &PropDef, v: &Value) -> Re
         },
         PropDef::InstanceSwap { .. } => match id_of(v).and_then(|c| main_of(doc, c)) {
             Some(c) => Ok(json!(c.0)),
-            None => Err(bad(cmd, format!("`{name}` takes a component id"))),
+            None => Err(crate::params::not_an_id(cmd, format!("`{name}` takes a component id"), v)),
         },
         PropDef::Variant { options, .. } => {
             let t = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
@@ -324,6 +324,10 @@ pub(super) fn add_prop_for(cmd: &str, s: &mut Session, p: &Value) -> Result<Valu
                 .unwrap_or_else(|| name.clone()),
         },
         "instanceswap" | "instance_swap" | "instance" => {
+            // Here `default` is a component; a text property's may well start with `$`.
+            if let Some(v) = get(p, "default") {
+                crate::params::refuse_guessed_ref(cmd, "default", v)?;
+            }
             let d = id(p, "default")
                 .or_else(|| match layer_node.as_ref().map(|n| &n.kind) {
                     Some(NodeKind::Instance { component, .. }) => Some(*component),
