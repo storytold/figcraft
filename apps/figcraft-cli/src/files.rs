@@ -707,16 +707,44 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
     Ok(code)
 }
 
-/// Each warning once at the end, so one that a long output scrolled away (or `tail` cut) still shows.
+/// Each warning once at the end, so one that a long output scrolled away (or `tail` cut) still shows,
+/// then each missing family a layer uses that no step warned about ([`unwarned_fonts`]).
 fn report_warnings(warnings: &[(&str, usize, usize)], missing: &[figcraft_engine::fonts::Missing], io: &mut Io) {
     for (w, count, first) in warnings {
         let times = if *count == 1 { format!("step {first}") } else { format!("{count} times, first in step {first}") };
         // A missing font's warning names the family; the documents say how many layers draw in what.
         let font = missing_family(w).and_then(|f| missing.iter().find(|m| m.family.to_lowercase() == f));
-        let drawn = font.map_or(String::new(), |m| format!("; {} layers draw in {}", m.layers, m.shown_in.join(", ")));
+        let drawn = font.map_or(String::new(), |m| format!("; {}", drawn_in(m)));
         // Font names come from font files: the whole line is made plain, not only the warning.
         errln!(io, "warning: {}", plain(&format!("{w} ({times}{drawn})")));
     }
+    for (w, m) in unwarned_fonts(warnings, missing) {
+        errln!(io, "warning: {}", plain(&format!("{w} ({})", drawn_in(m))));
+    }
+}
+
+/// How many of a missing family's layers draw in which font.
+fn drawn_in(m: &figcraft_engine::fonts::Missing) -> String {
+    let shown_in = if m.shown_in.is_empty() { "a fallback font".to_string() } else { m.shown_in.join(", ") };
+    format!("{} layers draw in {shown_in}", m.layers)
+}
+
+/// The missing families text layers use that no step's warning names (a command such as
+/// `text.style` sets one without warning), each with the warning a step setting it gives.
+fn unwarned_fonts<'a>(
+    warnings: &[(&str, usize, usize)],
+    missing: &'a [figcraft_engine::fonts::Missing],
+) -> Vec<(String, &'a figcraft_engine::fonts::Missing)> {
+    let warned: Vec<String> = warnings.iter().filter_map(|(w, ..)| missing_family(w)).collect();
+    missing
+        .iter()
+        .filter(|m| m.layers > 0 && !warned.contains(&m.family.to_lowercase()))
+        .map(|m| {
+            let w = figcraft_engine::fonts::missing_warning(&m.family, &[])
+                .unwrap_or_else(|| format!("{} isn't installed: its text draws in a fallback font", m.family));
+            (w, m)
+        })
+        .collect()
 }
 
 /// The fonts the open documents and the ones the script closed use that aren't installed, each
@@ -897,6 +925,7 @@ fn run_summary(
         "warnings": warnings
             .iter()
             .map(|(w, count, first)| json!({"warning": w, "count": count, "firstStep": first}))
+            .chain(unwarned_fonts(warnings, missing).iter().map(|(w, m)| json!({"warning": format!("{w} ({})", drawn_in(m)), "count": 1, "firstStep": null})))
             .chain(fallbacks.iter().map(|w| json!({"warning": w, "count": 1, "firstStep": null})))
             .collect::<Vec<_>>(),
     })
@@ -1582,7 +1611,56 @@ mod tests {
                 assert!(missing.len() == 2 && missing.iter().all(|m| m["layers"] == 40), "{out}");
             }
         }
+        // Each layer also sets its first letter in another family; the caught batch sets one
+        // layer's letter in a third before it saves. The layer's two copies share only the first
+        // family: it still counts 40 layers, the second all 40 and the third the one.
+        const THIRD_FONT: &str = "Nonexistent Mono 3956";
+        let ids: Vec<String> = (0..40).map(|i| format!(r#"{{"$step": {i}}}"#)).collect();
+        let letter = |ids: &str, font: &str| {
+            format!(r#"{{"command": "text.style", "params": {{"ids": [{ids}], "start": 0, "end": 1, "fontFamily": "{font}"}}}}"#)
+        };
+        let find = r#"{"command": "node.find", "as": "found", "params": {"type": "text"}}"#.to_string();
+        let restyled = batch(&[
+            find,
+            letter(r#"{"$ref": "found", "field": "ids/0"}"#, THIRD_FONT),
+            json!({"command": "file.save", "params": {"path": path}}).to_string(),
+            close,
+            fail,
+        ]);
+        let caught_restyled = format!(r#"{{"command": "command.batch", "params": {{"onError": "continue", "commands": [{restyled}]}}}}"#);
+        let script = [texts_set_to(0, 40, NO_SUCH_FONT), vec![letter(&ids.join(", "), OTHER_FONT), caught_restyled, select]].concat();
+        for (r, out, err) in run_both("run-missing-font-caught-restyled", &script, None) {
+            assert_eq!(r.unwrap(), 0, "{err}");
+            let warned: Vec<&str> = err.lines().filter(|l| l.starts_with("warning:")).collect();
+            assert_eq!(warned.len(), 3, "{err}");
+            for (font, layers) in [(NO_SUCH_FONT, 40), (OTHER_FONT, 40), (THIRD_FONT, 1)] {
+                assert!(warned.iter().any(|w| w.contains(font) && w.contains(&format!("{layers} layers draw in "))), "{font}: {err}");
+                if let Some(summary) = out.lines().last().and_then(|l| serde_json::from_str::<Value>(l).ok()).filter(|v| v.get("summary").is_some()) {
+                    let missing = summary["summary"]["missingFonts"].as_array().unwrap();
+                    assert!(missing.iter().any(|m| m["family"] == font && m["layers"] == layers), "{font}: {out}");
+                }
+            }
+        }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A command that sets a missing family without warning (`text.style`) still ends either
+    /// output with one warning naming the family, its 40 layers and what they draw in.
+    #[test]
+    fn a_missing_font_no_step_warned_about_still_warns() {
+        let mut lines: Vec<String> = (0..40).map(|_| r#"{"command": "text.create", "params": {"text": "Hi", "x": 0, "y": 0}}"#.to_string()).collect();
+        let ids: Vec<String> = (0..40).map(|i| format!(r#"{{"$step": {i}}}"#)).collect();
+        lines.push(format!(r#"{{"command": "text.style", "params": {{"ids": [{}], "fontFamily": "{NO_SUCH_FONT}"}}}}"#, ids.join(", ")));
+        for (r, out, err) in run_both("run-missing-font-unwarned", &lines, None) {
+            assert_eq!(r.unwrap(), 0, "{err}");
+            let warned: Vec<&str> = err.lines().filter(|l| l.starts_with("warning:")).collect();
+            assert_eq!(warned.len(), 1, "{err}");
+            assert!(warned[0].contains(NO_SUCH_FONT) && warned[0].contains("(40 layers draw in "), "{err}");
+            if let Some(summary) = out.lines().last().and_then(|l| serde_json::from_str::<Value>(l).ok()).filter(|v| v.get("summary").is_some()) {
+                let listed = summary["summary"]["warnings"].as_array().unwrap();
+                assert!(listed.len() == 1 && listed[0]["warning"].as_str().unwrap().contains("40 layers draw in "), "{out}");
+            }
+        }
     }
 
     /// A fallback's name comes from a font file: a line break or a terminal control in it can't

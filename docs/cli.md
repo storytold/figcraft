@@ -380,7 +380,8 @@ page, the ids of the steps named with `as` (`named`; a `command.batch` step's na
 its child 0), the fonts the open documents (and the ones the script closed or saved in a batch that
 failed) use that aren't installed
 (with how many layers use each and what they draw in meanwhile), and each warning once with how many
-times it came and the first step that gave it, then each character warning above (`firstStep` null).
+times it came and the first step that gave it, then a warning for each missing font text layers use
+that no step warned about (`firstStep` null), then each character warning above (`firstStep` null).
 Steps whose result is more than an id and warnings
 (such as `node.find` or `design.audit`; the layers `node.create` made under one count only as ids),
 and steps that only read and return an id (`node.get` with `fields: []`),
@@ -400,7 +401,9 @@ and rolls the script back: `warning: <text> (3 times, first in step 3)`. Warning
 exact text, except a missing font's: those are one per family, in any capitalization and whatever
 style the layers asked for (the first one's text is shown). A missing font's warning adds how
 many layers use the font and what they draw in: `warning: Brand Sans isn't installed: … (step 3; 40
-layers draw in Inter)`.
+layers draw in Inter)`. A missing font that text layers use but no step warned about (`text.style`
+sets one without a warning) follows them: `warning: Brand Sans isn't installed: … (40 layers draw in
+Inter)`.
 
 To keep going past a failed command, make a step a `command.batch` with `"onError": "continue"`
 ([MCP server](mcp.md) has the rules). If a later top-level step fails, FigCraft rolls back that
