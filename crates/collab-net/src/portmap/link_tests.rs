@@ -113,3 +113,45 @@ fn an_invite_keeps_a_way_in_for_people_on_the_same_network() {
     link.outside(SESSION, false).unwrap();
     assert!(link.readdress(SESSION, &made.way.link) == Some((near, None)), "closed: only its own address is left");
 }
+
+/// A private session is over, and its router was asked for a port, which may stay open for a while
+/// or for good. A share for the local network that comes after it takes another port, or says why
+/// it can't have that one: behind it, it would be open to the internet unasked. The fake router
+/// leads to [`LOCAL`]'s port, the one such a share tries first.
+#[test]
+fn a_local_network_share_never_takes_a_port_the_router_was_asked_for() {
+    let (r, _home) = router(Home { ip: PUBLIC.into(), keeps: true, ..Home::default() });
+    let mut link = open_through(r);
+    link.leave(SESSION);
+    let mut doc = Document::new("Another file");
+    doc.repair();
+    let doc = Arc::new(doc);
+    let mut port_of = |session, port, bind| {
+        let o = HostOptions { port, bind, name: "Hana".into(), doc: doc.clone(), short: true, view: false, comment: false, private: false };
+        let made = link.host(session, o).map(|_| link.host_handle(session).unwrap().addr().port());
+        link.leave(session);
+        made
+    };
+    let network = Bind::Addr(Ipv4Addr::UNSPECIFIED.into());
+    assert_ne!(port_of(8, None, network).unwrap(), LOCAL.port());
+    assert!(port_of(9, Some(LOCAL.port()), network).unwrap_err().contains("internet"));
+    // The router leads nobody to this computer's own address.
+    assert!(!port_of(10, Some(LOCAL.port()), Bind::Local).is_err_and(|e| e.contains("internet")));
+}
+
+/// What a crash or a restart leaves on the router isn't known to the next start: so a private
+/// session and a share for the local network don't try the same port first.
+#[test]
+fn a_private_session_and_a_local_network_share_try_different_ports() {
+    let first = |private| {
+        let mut link = NetLink::new(Arc::new(|| {}));
+        let mut doc = Document::new("Shared file");
+        doc.repair();
+        let doc = Arc::new(doc);
+        // When something else holds the usual port, this gets any free one.
+        let o = HostOptions { port: None, bind: Bind::Local, name: "Hana".into(), doc, short: false, view: false, comment: false, private };
+        link.host(SESSION, o).unwrap();
+        link.host_handle(SESSION).unwrap().addr().port()
+    };
+    assert_ne!(first(true), first(false));
+}

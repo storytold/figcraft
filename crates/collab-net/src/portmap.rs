@@ -139,6 +139,8 @@ impl Forward {
         let (finished, done) = channel();
         let (at, line) = (address.clone(), leaving.clone());
         let place = leaving.enter();
+        // Before the thread runs: whoever hosts next already sees it.
+        leaving.lead_to(local.port());
         std::thread::Builder::new().name("port-forward".into()).spawn(move || {
             // Taken on this thread: when it can't be started, nothing is taken and the next one
             // still waits for them. Only those ahead of it: stopped before it first runs, its own
@@ -174,6 +176,13 @@ impl Drop for Forward {
             self.leaving.add(self.place, self.port, done);
         }
     }
+}
+
+/// A router may lead people outside to this machine's `port`: a private session asked for that since
+/// the app started. Another kind of session there would be open to the internet without anyone
+/// having chosen it.
+pub(crate) fn leads_to(port: u16) -> bool {
+    Leaving::shared().leads_to(port)
 }
 
 /// The app is quitting, and every forward was dropped: wait until they have finished with the

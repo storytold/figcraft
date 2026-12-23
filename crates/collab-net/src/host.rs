@@ -20,7 +20,10 @@ use crate::inbox::Inbox;
 use crate::invite::Endpoint;
 pub use crate::join::ENDED;
 use crate::net::NetLimits;
-use crate::portmap::{Forward, Report};
+use crate::portmap::{self, Forward, Report};
+
+/// How often the system is asked for a free port before hosting fails.
+const ANY_PORT_TRIES: usize = 16;
 
 /// What a hosted session needs.
 pub struct HostConfig {
@@ -148,11 +151,7 @@ impl Host {
             }
             false => (None, None),
         };
-        let listener = match TcpListener::bind(cfg.addr) {
-            Ok(l) => l,
-            Err(e) if e.kind() == io::ErrorKind::AddrInUse && cfg.any_port_if_taken => TcpListener::bind(SocketAddr::new(cfg.addr.ip(), 0))?,
-            Err(e) => return Err(e),
-        };
+        let listener = listen(&cfg)?;
         // The hub checks the token; the session itself keeps none.
         let mut server = Server::new(cfg.doc, "", cfg.core);
         let name = match clean_name(&cfg.name) {
@@ -355,6 +354,38 @@ impl Host {
         self.outside = None;
         self.hosting.stop();
     }
+}
+
+/// Listen where `cfg` says. A session others reach that isn't private never takes a port a router
+/// may still lead people outside to ([`portmap::leads_to`]): it has no lobby, and with a join code
+/// no encryption either, and whoever hosts it chose the local network only. Such a port counts as
+/// taken. This computer's own address is no way in from the router, and a private session holds
+/// whoever comes in its lobby.
+fn listen(cfg: &HostConfig) -> io::Result<TcpListener> {
+    let exposed = |port| !cfg.private && !cfg.addr.ip().is_loopback() && portmap::leads_to(port);
+    let refused = |port| {
+        let why = format!("the router may still let people on the internet reach port {port}, which a private session used: choose another port");
+        io::Error::new(io::ErrorKind::AddrInUse, why)
+    };
+    let bind = |port: u16| {
+        // Before it is opened at all, when it is known.
+        if exposed(port) {
+            return Err(refused(port));
+        }
+        let l = TcpListener::bind(SocketAddr::new(cfg.addr.ip(), port))?;
+        let got = l.local_addr()?.port();
+        if exposed(got) { Err(refused(got)) } else { Ok(l) }
+    };
+    let taken = |r: &io::Result<TcpListener>| r.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::AddrInUse);
+    let mut listener = bind(cfg.addr.port());
+    // The system picks a free port, and could pick one of those too: asked again then.
+    for _ in 0..ANY_PORT_TRIES {
+        if !(cfg.any_port_if_taken && taken(&listener)) {
+            break;
+        }
+        listener = bind(0);
+    }
+    listener
 }
 
 /// Where attempt `attempt`'s router news goes: the session's `inbox` while it runs. Once it is

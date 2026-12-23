@@ -25,6 +25,12 @@ use crate::token;
 /// The port a hosted session tries first.
 pub const DEFAULT_PORT: u16 = 47900;
 
+/// The port a private session tries first. Not [`DEFAULT_PORT`]: a router can be asked to lead
+/// people outside here, and may go on doing so after the session, a crash or a restart. A later
+/// session for the local network must not find itself behind that ([`crate::host`]'s `listen` sees
+/// to it while the app runs; this also covers another window and the next start).
+const PRIVATE_PORT: u16 = 47901;
+
 /// How long a request to a server (outside a session) waits for its connection.
 const CONNECT: Duration = Duration::from_secs(5);
 
@@ -242,7 +248,7 @@ impl LiveLink for NetLink {
         let pages = doc.pages.iter().map(|p| PageInfo { id: p.0, name: doc.node(*p).map(|n| n.name.clone()).unwrap_or_default() }).collect();
         let file_name = doc.name.clone();
         let cfg = HostConfig {
-            addr: SocketAddr::new(ip, o.port.unwrap_or(DEFAULT_PORT)),
+            addr: SocketAddr::new(ip, o.port.unwrap_or(if o.private { PRIVATE_PORT } else { DEFAULT_PORT })),
             any_port_if_taken: o.port.is_none(),
             file: file.clone(),
             token: token.clone(),
