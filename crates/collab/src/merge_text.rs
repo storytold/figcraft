@@ -20,7 +20,8 @@
 //! other's text could have moved it (equal chars that line up another way from the end, as when a
 //! paragraph equal to its neighbour is typed, or a paragraph retyped whole where more than one
 //! paragraph now stands). A paragraph's wrap style compares as the one it shows, so setting the
-//! text's wrap style over a paragraph's own changes only the paragraphs it shows on. Paragraphs
+//! text's wrap style over a paragraph's own changes only the paragraphs it shows on, and merges
+//! apart from the paragraph's other list settings. Paragraphs
 //! both sides typed alike, with different settings, make their group of runs a conflict. The
 //! text's other settings (alignment, resizing, the base style…) merge field by field, each field
 //! changed both ways a conflict.
@@ -114,8 +115,8 @@ struct Paras {
     /// The paragraph holding each base paragraph; `None` where it ran into another.
     of_base: Vec<Option<usize>>,
     /// The base paragraphs that lining the chars up from the end ([`common_late`]) puts in
-    /// another paragraph, or none of whose chars are kept where more than one paragraph took their
-    /// place ([`retyped_apart`]): which one they moved to is unsure.
+    /// another paragraph, or none of whose chars but the closing newline are kept where more than
+    /// one paragraph took their place ([`retyped_apart`]): which one they moved to is unsure.
     unsure: Vec<bool>,
 }
 
@@ -344,20 +345,38 @@ impl TextMerge {
         all.map(|v| v.map(|(pl, paras)| if follows { ParaList { wrap: None, ..pl } } else { paras.shown(pl) }))
     }
 
-    /// Whether the sides give base paragraph `k` different list settings, both changed or one
-    /// changed where the other's text may have moved it.
-    fn para_conflicts(&self, k: usize) -> bool {
-        let [o, b, m] = self.para_views(k);
+    /// [`para_views`](Self::para_views) split into the list settings (wrap style aside) and the
+    /// wrap style, which merge apart.
+    fn para_parts(&self, k: usize) -> ([Option<ParaList>; 3], [Option<Option<WrapStyle>>; 3]) {
+        let views = self.para_views(k);
+        (views.map(|v| v.map(|pl| ParaList { wrap: None, ..pl })), views.map(|v| v.map(|pl| pl.wrap)))
+    }
+
+    /// Whether the sides give base paragraph `k` different values `[base, branch, main]` of one
+    /// part of its settings, both changed or one changed where the other's text may have moved it.
+    fn part_conflicts<T: PartialEq>(&self, k: usize, [o, b, m]: &[Option<T>; 3]) -> bool {
         let unsure = |side: Side| self.paras(side).unsure.get(k).copied().unwrap_or(false);
         b != m && ((m != o && (b != o || unsure(Side::Branch))) || (unsure(Side::Main) && b != o))
     }
 
-    /// Base paragraph `k`'s merged list settings: a side's change, or the side `pick` gives its
-    /// conflict.
-    fn merged_para(&self, k: usize, pick: &dyn Fn(&str) -> Option<Side>) -> Option<ParaList> {
-        let [o, b, m] = self.para_views(k);
-        let branch = if self.para_conflicts(k) { pick(&para_name(k)) == Some(Side::Branch) } else { b != o };
+    /// Whether base paragraph `k`'s list settings or its wrap style conflict.
+    fn para_conflicts(&self, k: usize) -> bool {
+        let (lists, wraps) = self.para_parts(k);
+        self.part_conflicts(k, &lists) || self.part_conflicts(k, &wraps)
+    }
+
+    /// Base paragraph `k`'s merged value of one part of its settings: a side's change, or the side
+    /// `pick` gives the paragraph's conflict.
+    fn merged_part<T: PartialEq>(&self, k: usize, part: [Option<T>; 3], pick: &dyn Fn(&str) -> Option<Side>) -> Option<T> {
+        let branch = if self.part_conflicts(k, &part) { pick(&para_name(k)) == Some(Side::Branch) } else { part[1] != part[0] };
+        let [_, b, m] = part;
         if branch { b } else { m }
+    }
+
+    /// Base paragraph `k`'s merged list settings, its list settings and wrap style merged apart.
+    fn merged_para(&self, k: usize, pick: &dyn Fn(&str) -> Option<Side>) -> Option<ParaList> {
+        let (lists, wraps) = self.para_parts(k);
+        Some(ParaList { wrap: self.merged_part(k, wraps, pick)?, ..self.merged_part(k, lists, pick)? })
     }
 
     /// The list settings of each paragraph of `merged`: a base paragraph's merged ones, and a
@@ -438,17 +457,19 @@ fn base_paragraphs(base: &[Styled]) -> Vec<(Option<usize>, Range<usize>)> {
         .collect()
 }
 
-/// The base paragraphs none of whose chars `pairs` lines up (base index, text index) whose place
-/// in the text, from their opening newline to the next char kept after them, is more than one
-/// paragraph: which of those took their place ([`owners`] picks the first) is unsure.
+/// The base paragraphs none of whose chars but the closing newline `pairs` lines up (base index,
+/// text index) whose place in the text, from their opening newline to their closing one (else the
+/// next char kept after them), is more than one paragraph: which of those took their place is
+/// unsure.
 fn retyped_apart(base: &[Styled], pairs: &[(usize, usize)], para_of: &[usize], count: usize) -> Vec<bool> {
     let para = |j: usize| para_of.get(j).copied();
     base_paragraphs(base)
         .into_iter()
         .map(|(opening, chars)| {
-            // `pairs` is in base order: the first kept char from the paragraph's start on.
+            // `pairs` is in base order: the first kept char from the paragraph's start on. A kept
+            // closing newline only marks where the paragraph's place ends.
             let next = pairs.get(pairs.partition_point(|(i, _)| *i < chars.start));
-            if next.is_some_and(|(i, _)| chars.contains(i)) {
+            if next.is_some_and(|(i, _)| chars.contains(i) && base.get(*i).is_some_and(|(c, _)| *c != '\n')) {
                 return false;
             }
             let first = match opening {

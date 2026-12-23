@@ -311,6 +311,41 @@ fn a_paragraph_retyped_where_another_was_typed_before_it_conflicts() {
 }
 
 #[test]
+fn a_paragraph_retyped_where_another_was_typed_after_it_conflicts() {
+    // The branch retypes "B" as "Z" and types "X" after it; main numbers "B". Only B's closing
+    // newline is kept, so whether "Z" or "X" took its place is unsure, and review asks.
+    let (base, mut branch, mut main, id) = files_with(TextData::new("A\nB\nC"));
+    edit(&mut branch, id, |t| t.replace_range(2, 3, "Z\nX"));
+    edit(&mut main, id, |t| t.set_para_lists(2, 3, |pl| pl.list = ListStyle::Numbered));
+    let p = plan(&base, &branch, &main).unwrap();
+    let key = Key::Field(id, Prop::Kind, "paragraph_2".into());
+    assert_eq!(p.conflicts.iter().map(|c| &c.key).collect::<Vec<_>>(), [&key]);
+    assert!(p.merge(&main, Side::Branch, &|_| None).is_err(), "unresolved");
+    let (doc, _) = p.merge(&main, Side::Branch, &|_| Some(Side::Branch)).unwrap();
+    let t = text(&doc, id);
+    assert_eq!(t.characters, "A\nZ\nX\nC");
+    assert!((0..4).all(|p| t.para_list(p).list == ListStyle::None), "the branch's lists");
+}
+
+#[test]
+fn a_paragraphs_wrap_style_and_list_merge_apart() {
+    // "B" is pretty on its own. The branch numbers "B"; main balances the whole text, which leaves
+    // B's list alone: B ends numbered and balanced.
+    let mut t = TextData::new("A\nB");
+    t.set_para_wrap_styles(2, 3, WrapStyle::Pretty);
+    let (base, mut branch, mut main, id) = files_with(t);
+    edit(&mut branch, id, |t| t.set_para_lists(2, 3, |pl| pl.list = ListStyle::Numbered));
+    edit(&mut main, id, |t| t.set_wrap_style(WrapStyle::Balance));
+    let p = plan(&base, &branch, &main).unwrap();
+    assert!(p.conflicts.is_empty(), "{:?}", p.conflicts);
+    for (into, from) in [(&main, Side::Branch), (&branch, Side::Main)] {
+        let (doc, _) = p.merge(into, from, &|_| None).unwrap();
+        let t = text(&doc, id);
+        assert_eq!((list_of(t, "B"), t.para_wrap_style(0), t.para_wrap_style(1)), (ListStyle::Numbered, WrapStyle::Balance, WrapStyle::Balance));
+    }
+}
+
+#[test]
 fn a_paragraphs_wrap_style_merges_with_the_texts() {
     // "B" balances its lines on its own. The branch makes "B" pretty; main sets the whole text to
     // balance, which clears B's own style but leaves B balanced: only the branch changed B.
