@@ -316,7 +316,7 @@ frames, one page each), `.fig` (the whole file, experimental, as `export --forma
 (a board, experimental, as `export --format jam`), `.penpot`
 (the whole file as a Penpot 2.x archive, as `export --format penpot`).
 
-When converting from a `.penpot` file, import warnings are printed to stderr as `note:` lines.
+When `convert`, `export` or `render` reads a `.penpot` or `.xd` file, import warnings are printed to stderr as `note:` lines.
 `--strict` refuses to write a `.fig`, `.jam` or `.penpot` `<out>` that would leave out or change content,
 as for `export` (a `.figcraft` `<out>` keeps everything); with other outputs it is a usage error,
 unless `--library` is given.

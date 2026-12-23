@@ -53,9 +53,9 @@ fn penpot_import_notes_reach_convert_export_and_render() {
     let _ = std::fs::remove_dir_all(d);
 }
 
-/// Converting an XD file reports what the import left out, as Penpot's notes are.
+/// Converting, exporting and rendering an XD file report what the import left out, as for Penpot.
 #[test]
-fn xd_import_notes_reach_convert() {
+fn xd_import_notes_reach_convert_export_and_render() {
     let d = tmp("xd-notes");
     let pad = |n: usize| format!(r#""pad": [{}0]"#, "0,".repeat(n));
     let bounds = r#""uxdesign#bounds": {"x": 0, "y": 0, "width": 400, "height": 300}"#;
@@ -75,10 +75,17 @@ fn xd_import_notes_reach_convert() {
     }
     let input = d.join("source.xd");
     std::fs::write(&input, z.finish().unwrap().into_inner()).unwrap();
-    let out = bin().arg("convert").arg(&input).arg(d.join("out.figcraft")).output().unwrap();
-    let notes = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "{notes}");
-    assert!(notes.contains("note: artboards whose layers are missing or damaged were skipped"), "{notes}");
+    for (command, name) in [("convert", "out.figcraft"), ("export", "out.svg"), ("render", "out.png")] {
+        let mut cmd = bin();
+        cmd.arg(command).arg(&input);
+        if command != "convert" {
+            cmd.arg("-o");
+        }
+        let out = cmd.arg(d.join(name)).output().unwrap();
+        let notes = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{command}: {notes}");
+        assert!(notes.contains("note: artboards whose layers are missing or damaged were skipped"), "{command}: {notes}");
+    }
     let _ = std::fs::remove_dir_all(d);
 }
 

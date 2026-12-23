@@ -345,6 +345,13 @@ fn a_damaged_links_file_is_a_note() {
     named(&doc, "Home");
 }
 
+#[test]
+fn a_links_file_over_the_budget_is_a_note() {
+    let (doc, warnings) = import(&linked(json!({"pad": vec![0; super::MAX_JSON_VALUES]})), "Proto").unwrap();
+    assert!(warnings.iter().any(|w| w.contains("prototype links") && w.contains("value budget")), "{warnings:?}");
+    named(&doc, "Go");
+}
+
 /// An asset panel (`documentLibrary`) holding `elements`, as the resources' `meta`.
 fn library(elements: Value) -> Value {
     json!({"meta": {"ux": {"colorSwatches": [], "documentLibrary": {"version": 1, "elements": elements}}}})

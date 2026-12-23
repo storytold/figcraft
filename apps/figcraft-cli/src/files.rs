@@ -17,9 +17,9 @@ pub(crate) fn plain(text: &str) -> String {
 
 pub fn load(path: &str, io: &mut Io) -> CliResult<Document> {
     let (doc, notes) = load_noted(path)?;
-    if ext(path) == "penpot" {
+    if matches!(ext(path).as_str(), "penpot" | "xd") {
         for note in notes {
-            errln!(io, "note: {note}");
+            errln!(io, "note: {}", plain(&note));
         }
     }
     Ok(doc)
@@ -504,7 +504,7 @@ pub fn convert(input: &str, out: &str, libraries: &[String], strict: bool, io: &
     refuse_dropping_images(input, out, loaded.images_past_budget)?;
     if matches!(ext(input).as_str(), "penpot" | "xd") {
         for note in &loaded.issues {
-            errln!(io, "note: {note}");
+            errln!(io, "note: {}", plain(note));
         }
     }
     let doc = if libraries.is_empty() { loaded.doc } else { link_to_libraries(loaded.doc, libraries, out, strict, io)? };

@@ -96,6 +96,7 @@ pub fn import(bytes: &[u8], name: &str) -> Result<(Document, Vec<String>), Forma
         }
     };
     let interactions = read_json(&mut zip, "interactions/interactions.json", &mut json_values);
+    let unread_links = interactions.as_ref().err().map(ToString::to_string);
     // A links file that isn't JSON, isn't an object (even `null`), or whose `interactions` isn't one, is damaged.
     let mut damaged_links = !matches!(interactions, Ok(None | Some(Value::Object(_))));
     let interactions = interactions.ok().flatten().unwrap_or(Value::Null);
@@ -115,7 +116,9 @@ pub fn import(bytes: &[u8], name: &str) -> Result<(Document, Vec<String>), Forma
         board_order: Vec::new(),
         text_styles: BTreeMap::new(),
     };
-    if damaged_links {
+    if let Some(e) = unread_links {
+        cx.warn(format!("prototype links were not imported: their file could not be read ({e})"));
+    } else if damaged_links {
         cx.warn("prototype links were not imported: their file is damaged");
     }
     let definitions = cx.assets();
