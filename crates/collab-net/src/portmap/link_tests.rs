@@ -114,44 +114,61 @@ fn an_invite_keeps_a_way_in_for_people_on_the_same_network() {
     assert!(link.readdress(SESSION, &made.way.link) == Some((near, None)), "closed: only its own address is left");
 }
 
-/// A private session is over, and its router was asked for a port, which may stay open for a while
-/// or for good. A share for the local network that comes after it takes another port, or says why
-/// it can't have that one: behind it, it would be open to the internet unasked. The fake router
-/// leads to [`LOCAL`]'s port, the one such a share tries first.
-#[test]
-fn a_local_network_share_never_takes_a_port_the_router_was_asked_for() {
-    let (r, _home) = router(Home { ip: PUBLIC.into(), keeps: true, ..Home::default() });
-    let mut link = open_through(r);
-    link.leave(SESSION);
+/// A session on `bind` that isn't private: the port it got, or why it got none.
+fn network_share(port: Option<u16>, bind: Bind) -> Result<u16, String> {
+    let mut link = NetLink::new(Arc::new(|| {}));
     let mut doc = Document::new("Another file");
     doc.repair();
     let doc = Arc::new(doc);
-    let mut port_of = |session, port, bind| {
-        let o = HostOptions { port, bind, name: "Hana".into(), doc: doc.clone(), short: true, view: false, comment: false, private: false };
-        let made = link.host(session, o).map(|_| link.host_handle(session).unwrap().addr().port());
-        link.leave(session);
-        made
-    };
-    let network = Bind::Addr(Ipv4Addr::UNSPECIFIED.into());
-    assert_ne!(port_of(8, None, network).unwrap(), LOCAL.port());
-    assert!(port_of(9, Some(LOCAL.port()), network).unwrap_err().contains("internet"));
-    // The router leads nobody to this computer's own address.
-    assert!(!port_of(10, Some(LOCAL.port()), Bind::Local).is_err_and(|e| e.contains("internet")));
+    let o = HostOptions { port, bind, name: "Hana".into(), doc, short: true, view: false, comment: false, private: false };
+    link.host(SESSION, o)?;
+    Ok(link.host_handle(SESSION).unwrap().addr().port())
 }
 
-/// What a crash or a restart leaves on the router isn't known to the next start: so a private
-/// session and a share for the local network don't try the same port first.
+/// Another window, or this app before a crash or a restart, had a router open a private session's
+/// port, and the router keeps it. A share for the local network made with no word of that never
+/// ends up behind it, whichever port a private session had: it would be open to the internet
+/// unasked.
 #[test]
-fn a_private_session_and_a_local_network_share_try_different_ports() {
-    let first = |private| {
+fn a_local_network_share_is_never_behind_a_port_left_open() {
+    let network = Bind::Addr(Ipv4Addr::UNSPECIFIED.into());
+    let (r, home) = router(Home { ip: PUBLIC.into(), keeps: true, ..Home::default() });
+    // Its own line at the router, as another process has: nothing here hears of it.
+    let elsewhere: Arc<Leaving> = Arc::default();
+    let (tx, rx) = mpsc::channel();
+    let private = SocketAddrV4::new(*LOCAL.ip(), *PORTS.start());
+    let left = Forward::with(private, elsewhere.clone(), move |_| Ok(r), move |r| drop(tx.send(r))).unwrap();
+    assert!(matches!(rx.recv_timeout(Duration::from_secs(10)), Ok(Report::Open { .. })));
+    drop(left);
+    assert!(elsewhere.settle(Duration::from_secs(10)) && !home.lock().unwrap().open.is_empty(), "the router keeps it");
+
+    assert!(network_share(Some(private.port()), network).unwrap_err().contains("private sessions"));
+    assert!(PORTS.into_iter().all(|p| network_share(Some(p), network).is_err()));
+    assert!(!PORTS.contains(&network_share(None, network).unwrap()));
+    // The router leads nobody to this computer's own address.
+    assert!(!network_share(Some(private.port()), Bind::Local).is_err_and(|e| e.contains("private sessions")));
+}
+
+/// The other half: the router is asked only for ports such a share never takes. A private session
+/// gets one of them unless its host chose another, and then it can't be opened to other networks.
+#[test]
+fn a_router_is_asked_only_for_ports_kept_for_private_sessions() {
+    let private = |port| {
         let mut link = NetLink::new(Arc::new(|| {}));
         let mut doc = Document::new("Shared file");
         doc.repair();
         let doc = Arc::new(doc);
-        // When something else holds the usual port, this gets any free one.
-        let o = HostOptions { port: None, bind: Bind::Local, name: "Hana".into(), doc, short: false, view: false, comment: false, private };
+        let o = HostOptions { port, bind: Bind::Local, name: "Hana".into(), doc, short: false, view: false, comment: false, private: true };
         link.host(SESSION, o).unwrap();
-        link.host_handle(SESSION).unwrap().addr().port()
+        link
     };
-    assert_ne!(first(true), first(false));
+    let port = |link: &NetLink| link.host_handle(SESSION).unwrap().addr().port();
+    // Two at once: the second takes another of them, not just any free port.
+    let (one, two) = (private(None), private(None));
+    assert!(port(&one) != port(&two) && PORTS.contains(&port(&one)) && PORTS.contains(&port(&two)));
+
+    let mut chosen = private(Some(0));
+    if !PORTS.contains(&port(&chosen)) {
+        assert!(chosen.outside(SESSION, true).unwrap_err().contains("can be opened to other networks"));
+    }
 }

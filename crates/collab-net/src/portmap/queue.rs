@@ -14,11 +14,8 @@
 //! - Quitting waits for all of them ([`Leaving::settle`]) without taking them.
 //! - The port a forward may have on a router is kept by its place, not with the stopped ones: one
 //!   that a later forward took to wait for has its port to remove all the same.
-//! - A local port a router was once asked to lead to counts as led to for as long as the app runs
-//!   ([`Leaving::leads_to`]). A stopped forward's mapping may stay for a while, or for good, and
-//!   nothing says for certain when it is gone.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
@@ -34,10 +31,9 @@ struct Left {
     done: Receiver<()>,
 }
 
-/// Forwards that were stopped and may still be with the router, and the next place in line; the
-/// outside port each may have; and the local ports any of them was for.
+/// Forwards that were stopped and may still be with the router, and the next place in line.
 #[derive(Default)]
-pub(super) struct Leaving(Mutex<(u64, Vec<Left>)>, Mutex<BTreeMap<u64, (Ipv4Addr, u16)>>, Mutex<BTreeSet<u16>>);
+pub(super) struct Leaving(Mutex<(u64, Vec<Left>)>, Mutex<BTreeMap<u64, (Ipv4Addr, u16)>>);
 
 impl Leaving {
     /// The one every session this app hosts shares.
@@ -51,16 +47,6 @@ impl Leaving {
         let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         all.0 += 1;
         all.0
-    }
-
-    /// A router is about to be asked to lead people outside to local `port`.
-    pub(super) fn lead_to(&self, port: u16) {
-        self.2.lock().unwrap_or_else(PoisonError::into_inner).insert(port);
-    }
-
-    /// A router may lead people outside to local `port`.
-    pub(super) fn leads_to(&self, port: u16) -> bool {
-        self.2.lock().unwrap_or_else(PoisonError::into_inner).contains(&port)
     }
 
     /// The forward at `place`, for `port`, was stopped: `done` hears when it has finished with the

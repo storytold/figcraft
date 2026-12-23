@@ -45,6 +45,7 @@ mod search;
 mod text;
 
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::ops::RangeInclusive;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -105,6 +106,16 @@ pub(crate) enum Report {
     Kept { router: Ipv4Addr, port: u16, why: String },
 }
 
+/// The local ports a router is ever asked to lead people outside to, kept for private sessions: a
+/// session others on the network reach that isn't private never listens on one
+/// ([`crate::host::Host::start`]), and a private one elsewhere can't be opened to other networks.
+///
+/// A mapping can outlive its session, the app and a crash, and another window may have made it.
+/// Nothing can tell for certain that it is gone, so the ports are told apart for good instead of
+/// remembered. Changing the range, or asking for a port outside it, breaks that for the mappings
+/// earlier versions left.
+pub(crate) const PORTS: RangeInclusive<u16> = 47901..=47916;
+
 /// A port held open on the router until this is dropped.
 pub(crate) struct Forward {
     /// Where people outside reach the port, once it is open.
@@ -139,8 +150,6 @@ impl Forward {
         let (finished, done) = channel();
         let (at, line) = (address.clone(), leaving.clone());
         let place = leaving.enter();
-        // Before the thread runs: whoever hosts next already sees it.
-        leaving.lead_to(local.port());
         std::thread::Builder::new().name("port-forward".into()).spawn(move || {
             // Taken on this thread: when it can't be started, nothing is taken and the next one
             // still waits for them. Only those ahead of it: stopped before it first runs, its own
@@ -176,13 +185,6 @@ impl Drop for Forward {
             self.leaving.add(self.place, self.port, done);
         }
     }
-}
-
-/// A router may lead people outside to this machine's `port`: a private session asked for that since
-/// the app started. Another kind of session there would be open to the internet without anyone
-/// having chosen it.
-pub(crate) fn leads_to(port: u16) -> bool {
-    Leaving::shared().leads_to(port)
 }
 
 /// The app is quitting, and every forward was dropped: wait until they have finished with the

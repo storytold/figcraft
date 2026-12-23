@@ -661,7 +661,7 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   engine gave it, and every event it hands back names its session, so nothing crosses over
   (`crates/collab-net/src/sessions.rs`: one mailbox per session, in the desktop link and the
   browser's). Each hosted file listens on its own port.
-- The host listens on port 47900, a private session on 47901 (any free port when it's taken, or `port`), on 127.0.0.1 unless
+- The host listens on port 47900, a private session on the first free of 47901 to 47916 (any free port when it's taken, or `port`), on 127.0.0.1 unless
   the user chooses the local network (`lan`: the address of the interface the default route uses)
   or names an interface (`bind: "<ip>"`, e.g. a VPN's). It runs the core's `Server` as the
   authority and takes part itself without a socket.
@@ -834,11 +834,11 @@ resuming with its offline edits, and leaving the session going back to snapshot 
     port may still be open there, though an invite and the host are still needed to get in.
     Stopping doesn't wait for the router; quitting the app does, at most 8.5 seconds, also for a
     port turned off just before. One it still kept, or gave no word on by then, is told at the
-    next start. A port a router was asked for is not used again by a session on the local network
-    that isn't private, for as long as the app runs: it takes another, or refuses when `port` names
-    that one. Private sessions also try a port of their own first, so what a crash or another window
-    leaves on the router doesn't lead to a local network share either, unless `port` says so or the
-    system happens to pick that port.
+    next start. A router is asked only for ports 47901 to 47916, and a session on the network
+    that isn't private never listens on one of those: it is refused when `port` names one. So a port
+    left open by a crash, an earlier run or another window never leads to a local network share. A
+    private session on another port (`port`, or all of these taken) can't be opened to other
+    networks, and says so.
   - Not there: hole punching or a relay for hosts whose router can't do that (a VPN or a port
     forwarded by hand still works), and PCP or NAT-PMP. The browser can't join (it can't pin a
     certificate).

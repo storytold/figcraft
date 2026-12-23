@@ -20,7 +20,7 @@ use crate::inbox::Inbox;
 use crate::invite::Endpoint;
 pub use crate::join::ENDED;
 use crate::net::NetLimits;
-use crate::portmap::{self, Forward, Report};
+use crate::portmap::{Forward, PORTS, Report};
 
 /// How often the system is asked for a free port before hosting fails.
 const ANY_PORT_TRIES: usize = 16;
@@ -274,6 +274,12 @@ impl Host {
         if !self.private {
             return Err("only a private session can be opened to other networks".into());
         }
+        if open && !PORTS.contains(&self.addr().port()) {
+            let (first, last) = (PORTS.start(), PORTS.end());
+            return Err(format!(
+                "only ports {first} to {last} can be opened to other networks: stop sharing, then share again without choosing a port, or with one of these"
+            ));
+        }
         // Closes one that is open, or on its way, without waiting for the router: the next one
         // for this port waits for it instead, in this session or a later one, so its late removal
         // can't take the new mapping away.
@@ -356,34 +362,39 @@ impl Host {
     }
 }
 
-/// Listen where `cfg` says. A session others reach that isn't private never takes a port a router
-/// may still lead people outside to ([`portmap::leads_to`]): it has no lobby, and with a join code
-/// no encryption either, and whoever hosts it chose the local network only. Such a port counts as
-/// taken. This computer's own address is no way in from the router, and a private session holds
-/// whoever comes in its lobby.
+/// Listen where `cfg` says. A session others reach that isn't private never takes one of [`PORTS`],
+/// chosen or by chance: a router may lead people outside there, whoever asked it and whenever. It
+/// has no lobby, and with a join code no encryption either, and whoever hosts it chose the local
+/// network only. This computer's own address is no way in from the router, and a private session
+/// holds whoever comes in its lobby: it takes any of [`PORTS`] that is free before another port,
+/// which can't be opened to other networks ([`Host::outside`]).
 fn listen(cfg: &HostConfig) -> io::Result<TcpListener> {
-    let exposed = |port| !cfg.private && !cfg.addr.ip().is_loopback() && portmap::leads_to(port);
+    let kept = |port| !cfg.private && !cfg.addr.ip().is_loopback() && PORTS.contains(&port);
     let refused = |port| {
-        let why = format!("the router may still let people on the internet reach port {port}, which a private session used: choose another port");
+        let (first, last) = (PORTS.start(), PORTS.end());
+        let why = format!("port {port} is kept for private sessions, which a router may open to the internet: choose one outside {first} to {last}");
         io::Error::new(io::ErrorKind::AddrInUse, why)
     };
     let bind = |port: u16| {
         // Before it is opened at all, when it is known.
-        if exposed(port) {
+        if kept(port) {
             return Err(refused(port));
         }
         let l = TcpListener::bind(SocketAddr::new(cfg.addr.ip(), port))?;
         let got = l.local_addr()?.port();
-        if exposed(got) { Err(refused(got)) } else { Ok(l) }
+        if kept(got) { Err(refused(got)) } else { Ok(l) }
     };
-    let taken = |r: &io::Result<TcpListener>| r.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::AddrInUse);
     let mut listener = bind(cfg.addr.port());
-    // The system picks a free port, and could pick one of those too: asked again then.
-    for _ in 0..ANY_PORT_TRIES {
-        if !(cfg.any_port_if_taken && taken(&listener)) {
+    if !cfg.any_port_if_taken {
+        return listener;
+    }
+    // Port 0 is any free one: the system could pick one that is kept, and is asked again then.
+    let others = PORTS.filter(|_| cfg.private).chain(std::iter::repeat_n(0, ANY_PORT_TRIES));
+    for port in others {
+        if !listener.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::AddrInUse) {
             break;
         }
-        listener = bind(0);
+        listener = bind(port);
     }
     listener
 }

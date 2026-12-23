@@ -3057,7 +3057,9 @@ only: a host stops hosting it, a guest leaves it.
   used yet name the open address (`kept`: the router at `router`, its address on your network, didn't
   remove outside port `port`, so remove the FigCraft entry for that port in its settings; asking again
   keeps `kept` unless the new request opens that same port on that router). Quitting the app waits for
-  the router to close the port, at most 8.5 seconds; a port it kept, or gave no word on by then, is told at the next start. While
+  the router to close the port, at most 8.5 seconds; a port it kept, or gave no word on by then, is told at the next start. Only a session on
+  ports 47901 to 47916 can be opened (a private one takes one of them unless `port` names another); other sessions on the network are
+  refused those ports. While
   automation roots confine the app, `collab.invite`, `collab.admit`, `collab.decline` and
   `collab.outside` are refused, whatever servers are allowed.
 - `collab.removePerson {client}` removes that person from the session: they are told the session
