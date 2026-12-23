@@ -395,6 +395,10 @@ fn space_at_release(i: &egui::InputState) -> Option<bool> {
 /// then doesn't show.
 pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> bool {
     settle_click(app, ui.ctx());
+    #[cfg(target_os = "linux")]
+    // Prototype gestures can return before wheel_zoom; keep their residuals advancing while the
+    // canvas is captured. The pass guard makes the later wheel_zoom call reuse this update.
+    let _ = app.canvas.wheel_input.update(ui.ctx());
     if crate::proto_canvas::input(app, ui, resp) {
         // A prototype gesture is a press on the canvas too: the Pages list gives up the keyboard.
         app.ui.pages_focus = None;
@@ -779,5 +783,37 @@ mod wheel_input_tests {
         let (out, mouse, _, _) = frame(&ctx, &mut wheels, 1.0 + 2.0 / 60.0, vec![]);
         assert!(mouse != Vec2::ZERO, "the separate mouse state still has motion: {mouse}");
         assert_eq!(repaint_delay(&out), std::time::Duration::ZERO, "a pending device residual must request another frame");
+    }
+
+    #[test]
+    fn prototype_drag_advances_the_mouse_smoothing_state() {
+        let mut session = figcraft_engine::Session::new();
+        let frame =
+            crate::present_tests::id(&session.execute("frame.create", &serde_json::json!({"x": 0, "y": 0, "width": 200, "height": 150})).unwrap());
+        session.execute("select.set", &serde_json::json!({"ids": [frame]})).unwrap();
+        let mut ui = crate::layers_drag_tests::Ui::new(session);
+        ui.app.ui.right_tab = crate::RightTab::Prototype;
+        ui.app.run("view.zoomSelection", serde_json::json!({})).unwrap();
+        for _ in 0..2 {
+            ui.frame(vec![]);
+        }
+        let wheel_at = ui.app.canvas.rect.center();
+        ui.frame(vec![egui::Event::PointerMoved(wheel_at), wheel(MouseWheelSource::Unknown, MouseWheelUnit::Line, -3.0)]);
+        let before = ui.app.canvas.wheel_input.mouse.smooth_scroll_delta;
+        assert!(before.length() > 0.0, "the wheel must leave a smoothing residual: {before}");
+
+        // The wheel pans the frame, so find its handle again before starting the drag.
+        let doc = ui.app.session.doc().unwrap().clone();
+        let (_, at) = *crate::canvas::proto_canvas::handles(&ui.app, &doc, &[frame]).first().unwrap();
+        ui.button(at, true);
+        assert!(crate::canvas::proto_canvas::drag_active(&ui.ctx), "the press must capture the prototype drag");
+        let during = ui.app.canvas.wheel_input.mouse.smooth_scroll_delta;
+        assert!(during.length() < before.length(), "the prototype drag must not freeze the residual: {before} → {during}");
+        for _ in 0..10 {
+            ui.frame(vec![]);
+        }
+        let later = ui.app.canvas.wheel_input.mouse.smooth_scroll_delta;
+        assert!(later.length() < during.length(), "the residual must keep advancing during the drag: {during} → {later}");
+        ui.button(at, false);
     }
 }
