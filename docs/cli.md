@@ -401,7 +401,9 @@ and rolls the script back: `warning: <text> (3 times, first in step 3)`. Warning
 exact text, except a missing font's: those are one per family, in any capitalization and whatever
 style the layers asked for (the first one's text is shown). A missing font's warning adds how
 many layers use the font and what they draw in: `warning: Brand Sans isn't installed: … (step 3; 40
-layers draw in Inter)`. A missing font that text layers use but no step warned about (`text.style`
+layers draw in Inter)`. A Penpot file's import warning, which lists the families it lacks, adds the
+same for each of them (`; Brand Sans: 40 layers draw in Inter` when it lists more than one). A
+missing font that text layers use but no step warned about (`text.style`
 sets one without a warning) follows them: `warning: Brand Sans isn't installed: … (40 layers draw in
 Inter)`.
 

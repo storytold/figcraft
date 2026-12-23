@@ -783,36 +783,41 @@ pub fn warnings_in<'a>(v: &'a Value, caught: &mut impl Iterator<Item = &'a Vec<S
     }
 }
 
-/// `doc` without the fonts of its text layers that `other` holds too in the same families, moved or
-/// renamed or not, so the two together count each text layer once per family: a shared layer keeps
-/// only the families `other`'s copy doesn't use (the others are blanked, so no font scan names
-/// them), and goes when none is left. A layer is the same one by its id and generation token (an id
-/// alone could be one reused after a rollback); without a token, only when it is identical.
+/// `doc` with the fonts of its text layers that `other` holds too in the same families, moved or
+/// renamed or not, taken off those layers, so the two together count each text layer once per
+/// family: a shared layer keeps only the families `other`'s copy doesn't use (the others are
+/// blanked, so no font scan counts the layer for them). The styles they were set in stay as text
+/// styles, which a font scan names with no layer, so each style's fallback is still listed. A layer
+/// is the same one by its id and generation token (an id alone could be one reused after a
+/// rollback); without a token, only when it is identical.
 fn text_apart(doc: &Document, other: &Document) -> Document {
-    use figcraft_doc::{NodeKind, TextData};
+    use figcraft_doc::{NodeKind, Style, StyleKind, TextData};
     let family = |s: &figcraft_doc::TextStyle| s.font_family.trim().to_lowercase();
-    // As a font scan names them: the layer's own style and its ranges' styles.
-    let families = |t: &TextData| -> std::collections::BTreeSet<String> {
-        std::iter::once(&t.style).chain(t.spans().into_iter().map(|(_, _, style)| style)).map(family).collect()
-    };
     let mut apart = doc.clone();
+    let mut kept = Vec::new();
     for n in doc.nodes() {
-        let NodeKind::Text(t) = &n.kind else { continue };
         let Some(o) = other.node(n.id).filter(|o| *o == n || (!n.guid.is_zero() && o.guid == n.guid)) else { continue };
         let NodeKind::Text(ot) = &o.kind else { continue };
-        let shared = families(ot);
-        if families(t).is_subset(&shared) {
-            // A text layer has no subtree and is never a page, so removing it can't fail.
-            let _ = apart.remove(n.id);
-        } else if let Some(NodeKind::Text(t)) = apart.node_mut(n.id).map(|n| &mut n.kind) {
-            let TextData { style, runs, .. } = &mut **t;
-            for style in std::iter::once(style).chain(runs.iter_mut().map(|r| &mut r.style)) {
-                if shared.contains(&family(style)) {
-                    style.font_family.clear();
-                }
+        // As a font scan names them: the layer's own style and its ranges' styles.
+        let shared: std::collections::BTreeSet<String> =
+            std::iter::once(&ot.style).chain(ot.spans().into_iter().map(|(_, _, style)| style)).map(family).collect();
+        let Some(NodeKind::Text(t)) = apart.node_mut(n.id).map(|n| &mut n.kind) else { continue };
+        let TextData { style, runs, .. } = &mut **t;
+        for style in std::iter::once(style).chain(runs.iter_mut().map(|r| &mut r.style)) {
+            if shared.contains(&family(style)) {
+                kept.push(style.clone());
+                style.font_family.clear();
             }
         }
     }
+    let as_style = |style| Style {
+        id: String::new(),
+        name: String::new(),
+        description: String::new(),
+        kind: StyleKind::Text { style, paragraph: Default::default() },
+        bound: Default::default(),
+    };
+    apart.styles.extend(kept.into_iter().map(as_style));
     apart
 }
 
