@@ -16,11 +16,12 @@
 //!
 //! Prototype links are in `interactions/interactions.json`: under `interactions`, each layer's
 //! (or artboard's) `id` lists its links, each a trigger (`triggerEvent`: `tap`, `drag`, `time`,
-//! ...), an action (`action`: `transition`, `autoAnimate`, `goBack`, `overlay`, ...) and its
-//! `properties` (the `destination` artboard's id, the `transition` with its `duration` in seconds
-//! and `easing`). The fields may sit directly on a link or under `data` (or `data.interaction`),
-//! and the trigger, action and transition may be objects with a `type`, as the plug-in API's
-//! `interactions` module shows them; all of those are read. `homeArtboard` names where the
+//! ...), an action (`action`: `artboard-transition`, `auto-animate`, `goBack`, `overlay`, ...) and
+//! its `properties` (the `destination` artboard's id, the `transition` with its `duration` and a
+//! time link's `delay` in seconds, and `easing`). The fields may sit directly on a link or under
+//! `data` (or `data.interaction`), and the trigger, action and transition may be objects with a
+//! `type`, as the plug-in API's `interactions` module shows them (its trigger's `delay` is in ms);
+//! all of those are read. `homeArtboard` names where the
 //! prototype starts; without one, as in XD, the first artboard is home. Tap, drag and time links
 //! that go to an artboard become On click, On drag and After delay → Navigate to, Previous
 //! artboard becomes Back; anything else is reported and skipped.
@@ -85,11 +86,10 @@ pub fn import(bytes: &[u8], name: &str) -> Result<(Document, Vec<String>), Forma
     let manifest = read_json(&mut zip, "manifest")?.ok_or_else(|| corrupt("the file has no `manifest`"))?;
     let resources = read_json(&mut zip, "resources/graphics/graphicContent.agc").ok().flatten().unwrap_or(Value::Null);
     let interactions = read_json(&mut zip, "interactions/interactions.json");
-    let mut damaged_links = interactions.is_err();
+    // A links file that isn't JSON, isn't an object (even `null`), or whose `interactions` isn't one, is damaged.
+    let mut damaged_links = !matches!(interactions, Ok(None | Some(Value::Object(_))));
     let interactions = interactions.ok().flatten().unwrap_or(Value::Null);
-    // A links file that isn't an object, or whose `interactions` isn't one, is damaged too.
-    damaged_links |= !interactions.is_null() && !interactions.get("interactions").is_none_or(Value::is_object);
-    damaged_links |= !interactions.is_null() && !interactions.is_object();
+    damaged_links |= !interactions.get("interactions").is_none_or(Value::is_object);
     let no_links = Map::new();
     let max_nodes = crate::fig::layer_budget(bytes.len());
     let mut cx = Cx {
@@ -722,8 +722,9 @@ impl Cx<'_> {
             Some("tap" | "click") => json!({"type": "ON_CLICK"}),
             Some("drag") => json!({"type": "ON_DRAG"}),
             Some("time") => {
-                let delay = num(props, "delay").or_else(|| rec.get("trigger").and_then(|t| num(t, "delay"))).unwrap_or(0.0);
-                json!({"type": "AFTER_TIMEOUT", "timeout": (delay * 1000.0).clamp(0.0, MAX_MS).round()})
+                // The archive keeps the delay in seconds on the link, the plug-in API in ms on its trigger.
+                let ms = num(props, "delay").map(|s| s * 1000.0).or_else(|| rec.get("trigger").and_then(|t| num(t, "delay"))).unwrap_or(0.0);
+                json!({"type": "AFTER_TIMEOUT", "timeout": ms.clamp(0.0, MAX_MS).round()})
             }
             Some(other) => {
                 self.warn(format!("prototype links with {} triggers were skipped", clip(other)));
@@ -735,14 +736,14 @@ impl Cx<'_> {
             }
         };
         let action = match kind("action") {
-            Some(a @ ("transition" | "goToArtboard" | "autoAnimate")) => {
+            Some(a @ ("artboard-transition" | "auto-animate" | "transition" | "goToArtboard" | "autoAnimate")) => {
                 let dest = props.get("destination").and_then(|d| d.as_str().or_else(|| str_of(d, "id")));
                 let Some((dest, _)) = dest.and_then(|d| self.boards.get(d)) else {
                     self.warn("prototype links to artboards that aren't in the file were skipped");
                     return None;
                 };
                 let dest = dest.clone();
-                let transition = self.transition(props, a == "autoAnimate");
+                let transition = self.transition(props, matches!(a, "autoAnimate" | "auto-animate"));
                 let preserve = props.get("preserveScrollPosition").and_then(Value::as_bool).unwrap_or(false);
                 json!({"type": "NODE", "destinationId": dest, "navigation": "NAVIGATE", "transition": transition, "preserveScrollPosition": preserve})
             }

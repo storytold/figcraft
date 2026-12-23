@@ -234,9 +234,10 @@ fn flows(doc: &Document) -> Vec<figcraft_doc::proto::Flow> {
 fn tap_links_navigate_to_their_artboard_and_home_starts_the_flow() {
     use figcraft_doc::proto::{Action, Direction, Easing, Transition, Trigger};
     let interactions = json!({"version": "1.0.0", "homeArtboard": "b2", "interactions": {
-        "go": [{"id": "i1", "enabled": true, "valid": true, "data": {"interaction": {"triggerEvent": "tap", "action": "transition",
+        "go": [{"id": "i1", "enabled": true, "valid": true, "data": {"interaction": {"triggerEvent": "tap", "action": "artboard-transition",
             "properties": {"destination": "b2", "transition": "slideLeft", "duration": 0.4, "easing": "ease-in-out", "preserveScrollPosition": true}}}}],
-        "back": [{"data": {"triggerEvent": "tap", "action": "goBack", "properties": {}}}]
+        "back": [{"data": {"triggerEvent": "tap", "action": "goBack", "properties": {}}}],
+        "b2": [{"data": {"interaction": {"triggerEvent": "time", "action": "auto-animate", "properties": {"destination": "a1", "delay": 1.5}}}}]
     }});
     let (doc, warnings) = import(&linked(interactions), "Proto").unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
@@ -248,6 +249,10 @@ fn tap_links_navigate_to_their_artboard_and_home_starts_the_flow() {
     assert_eq!(go[0].transition, Transition::SlideIn { direction: Direction::Left });
     assert_eq!((go[0].duration_ms, go[0].easing), (400, Easing::EaseInOut));
     assert!(matches!(named(&doc, "Back").interactions[0].actions[..], [Action::Back]));
+    // The archive keeps a time link's delay in seconds.
+    let timed = &named(&doc, "Detail").interactions;
+    assert_eq!(timed[0].trigger, Trigger::AfterDelay { ms: 1500 }, "{timed:?}");
+    assert_eq!(timed[0].transition, Transition::SmartAnimate);
     let flows = flows(&doc);
     assert_eq!(flows.len(), 1);
     assert_eq!(flows[0].start, detail, "the home artboard starts the flow");
@@ -259,7 +264,7 @@ fn plugin_style_links_and_the_first_artboard_as_default_home() {
     let interactions = json!({"interactions": {
         "go": [{"trigger": {"type": "tap"},
             "action": {"type": "goToArtboard", "destination": "b2", "transition": {"type": "push", "fromSide": "B", "duration": 0.2, "easing": "linear"}}}],
-        "b2": [{"trigger": {"type": "time"}, "action": {"type": "autoAnimate", "destination": "a1", "delay": 2}}]
+        "b2": [{"trigger": {"type": "time", "delay": 2000}, "action": {"type": "autoAnimate", "destination": "a1"}}]
     }});
     let (doc, warnings) = import(&linked(interactions), "Proto").unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
@@ -305,7 +310,7 @@ fn links_on_layers_that_were_not_imported_are_reported() {
 
 #[test]
 fn a_links_file_of_the_wrong_shape_is_a_note() {
-    for bad in [json!({"interactions": [1, 2]}), json!([1]), json!("links")] {
+    for bad in [json!({"interactions": [1, 2]}), json!([1]), json!("links"), json!(null)] {
         let (doc, warnings) = import(&linked(bad.clone()), "Proto").unwrap();
         assert!(warnings.iter().any(|w| w.contains("file is damaged")), "{bad}: {warnings:?}");
         named(&doc, "Go");
