@@ -329,9 +329,10 @@ and names the document on the canvas:
 | `data-document-key` | The key the document is kept under: 1 to 1024 bytes, no control characters. Opaque to FigCraft. An unusable key opens nothing. Without the attribute the page is the normal app |
 | `data-document-name` | The document's name, trimmed and cut to 255 characters; `Untitled` when missing. The page's name wins on every load, so File ▸ Rename is unavailable for this document |
 
-**Keys.** Everyone who uses the same browser profile on the same site shares its storage. Put the user in the key
-(`<user>/<document>`), or the next person to sign in there gets the last one's document. The key
-keeps documents apart; it doesn't protect them: any script of the site can read the database.
+**Keys.** Everyone who uses the same browser profile on the same origin (the same scheme, host and port)
+shares its storage. Put the user in the key (`<user>/<document>`), or the next person to sign in there
+gets the last one's document. The key keeps documents apart; it doesn't protect them: any script of
+the origin can read the database.
 
 **What is stored.** An IndexedDB database `figcraft-documents` with one object store, `documents`
 (out-of-line keys, no indexes). The value under a key:
@@ -341,10 +342,15 @@ keeps documents apart; it doesn't protect them: any script of the site can read 
 | `name` | string | the document's name at the last save |
 | `updatedMs` | number | when it was last saved (`Date.now()`) |
 | `bytes` | `ArrayBuffer` | the whole document as a `.figcraft` file |
+| `id` | string | the document's own id, random, made with its first record; missing in older records |
 | `revision` | number | how many times it was saved; missing counts as 0 |
 
-A page of the same site can list the store, delete a record, or put one there. Whatever writes a record must
-count `revision` up by one from the record it replaces, in the same transaction. Open the database
+A page of the same origin can list the store, delete a record, or put one there; a page of another
+scheme, host or port (a subdomain, for one) has a database of its own. Whatever writes a record over
+another must keep its `id` and count `revision` up by one from it, in the same transaction. A record
+put where there is none needs a new random `id` (`crypto.randomUUID()`), never one used before: a tab
+still open on a deleted document takes a record with the same `id` and `revision` for its own and
+saves over it. Open the database
 without a version number: FigCraft raises it when it has to add the object store, and closes its
 connection when another page asks for an upgrade.
 
@@ -352,15 +358,18 @@ connection when another page asks for an upgrade.
 The tab strip shows Saved, Saving… or why a save failed; a failed one is tried again until it works.
 Closing the page with changes that aren't stored yet hands them to the browser and asks first. The
 browser may still drop them when the user leaves at that question. Documents over 512 MB are
-neither opened nor saved. The browser can clear a site's storage: ask for
+neither opened nor saved. The browser can clear an origin's storage: ask for
 `navigator.storage.persist()` in the page if that matters.
 
-**Two tabs.** A save only replaces the revision its tab last loaded or saved. When another tab saved or
+**Two tabs.** A save only replaces the `id` and `revision` its tab last loaded or saved. When another tab saved or
 deleted the document in between, the later tab stops saving, keeps its work open and asks:
-download a copy, or load the stored version (offered only when there is one).
+download a copy, or load the stored version (offered only when there is one). The stored version opens
+in place of the tab's own, which goes only once the other is open.
 
 **Other files.** The document's tab can't be closed. Other files opened in the same window are not
-kept: they show no save state, and closing the page asks while they have unsaved changes.
+kept: they show no save state, and closing the page asks while they have unsaved changes. When FigCraft
+stops on an internal error, those the browser has room for go to local storage
+(`figcraft.recovery:<key>`), and the next page of the same document opens them again, unsaved.
 
 **Which mode wins.** `embed` pages ignore `data-document-key`. On every other page it comes before
 `data-host`, `?host=parent`, the workspace meta tag, `#present=` and `#join=`, which are then ignored.

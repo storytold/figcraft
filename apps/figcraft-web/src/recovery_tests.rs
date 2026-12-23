@@ -60,6 +60,21 @@ fn the_latest_edit_is_kept_and_a_saved_file_is_not() {
 }
 
 #[test]
+fn a_file_kept_another_way_is_left_out_and_the_others_come_back() {
+    let mut s = edited("The page's own");
+    let own = s.ds().unwrap().uid;
+    s.execute("file.new", &json!({"name": "Another"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    let mut u = Unsaved::default();
+    u.follow(&s);
+    assert_eq!(u.count(), 2);
+    u.leave_out(own);
+    let mut next = Session::empty();
+    assert_eq!(restore(&mut next, stored(&u)), 1);
+    assert_eq!(next.ds().unwrap().doc.name, "Another");
+}
+
+#[test]
 fn what_the_storage_has_no_room_for_is_left_out() {
     let files = vec!["a".repeat(10), "b".repeat(100), "c".repeat(10)];
     let mut kept = String::new();

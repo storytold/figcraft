@@ -17,7 +17,7 @@ mod badge;
 mod badge_tests;
 
 pub use autosave::{AutosavePolicy, DocumentAutosave, Ended, Opening, SaveState, Trouble};
-pub use badge::{Announcer, ConflictAnswer, conflict_question, opening_message, save_state_badge};
+pub use badge::{Announcer, ConflictAnswer, conflict_question, not_replaced_message, opening_message, save_state_badge};
 
 /// The longest key taken (bytes).
 const MAX_KEY_BYTES: usize = 1024;
@@ -118,24 +118,35 @@ pub trait DocumentStore {
     fn poll(&mut self) -> Vec<(Ticket, Result<StoreReply, StoreError>)>;
 }
 
-/// The revision of each document a store last loaded or saved: each save counts one up from what
-/// is kept, so a different number there is another tab's save.
+/// Which file is kept under a key: a different one there is another tab's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stamp {
+    /// The document's own, made up when it is first kept and never used again: one kept under the
+    /// key of a removed document is another document. `None` in a record from before there were ids.
+    pub id: Option<String>,
+    /// Each save counts one up from what is kept.
+    pub revision: u64,
+}
+
+/// The [`Stamp`] of each document a store last loaded or saved.
 #[derive(Debug, Default)]
-pub struct Revisions(HashMap<DocKey, u64>);
+pub struct Revisions(HashMap<DocKey, Stamp>);
 
 impl Revisions {
     /// `key` was loaded or saved at `kept` (`None`: nothing is kept under it).
-    pub fn note(&mut self, key: &DocKey, kept: Option<u64>) {
+    pub fn note(&mut self, key: &DocKey, kept: Option<Stamp>) {
         match kept {
-            Some(revision) => self.0.insert(key.clone(), revision),
+            Some(stamp) => self.0.insert(key.clone(), stamp),
             None => self.0.remove(key),
         };
     }
 
-    /// The revision a save of `key` writes over `kept`, what is there now, or why it must not.
-    pub fn next(&self, key: &DocKey, kept: Option<u64>) -> Result<u64, StoreError> {
-        if self.0.get(key).copied() == kept {
-            return Ok(kept.unwrap_or(0).saturating_add(1));
+    /// The stamp a save of `key` writes over `kept`, what is there now, or why it must not. A
+    /// document without an id gets `new_id`.
+    pub fn next(&self, key: &DocKey, kept: Option<&Stamp>, new_id: impl FnOnce() -> String) -> Result<Stamp, StoreError> {
+        if self.0.get(key) == kept {
+            let (id, revision) = kept.map_or((None, 0), |k| (k.id.clone(), k.revision));
+            return Ok(Stamp { id: Some(id.unwrap_or_else(new_id)), revision: revision.saturating_add(1) });
         }
         Err(StoreError::Conflict(if kept.is_some() { Conflict::Changed } else { Conflict::Removed }))
     }

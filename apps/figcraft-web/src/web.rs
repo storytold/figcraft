@@ -20,8 +20,9 @@ const SHORTCUTS_KEY: &str = "figcraft.shortcuts";
 /// list, newest first.
 const STICKER_RECENTS_KEY: &str = "figcraft.stickerRecents";
 /// The local storage key the recovery copies are kept under ([`crate::recovery`]): a JSON list of
-/// base64 `.figcraft` files.
-const RECOVERY_KEY: &str = "figcraft.recovery";
+/// base64 `.figcraft` files. A page for one document has a list of its own
+/// ([`crate::page_document::PageDocument::recovery_key`]).
+pub(crate) const RECOVERY_KEY: &str = "figcraft.recovery";
 
 thread_local! {
     /// The files with unsaved changes as of the last frame, for the panic hook ([`crate::recovery`]).
@@ -142,7 +143,7 @@ pub fn start() {
                     // does a host's page: the host keeps its files, and the copies are the origin's. An
                     // embed above all: the page framing it must never get this site's files.
                     let editor = app_bridge.is_none() && named.is_none() && present.is_none() && embed.is_none();
-                    let recovered = crate::recovery::reopen(&mut session, editor, take_unsaved);
+                    let recovered = crate::recovery::reopen(&mut session, editor, || take_unsaved(RECOVERY_KEY));
                     // Live sessions: the browser joins sessions and publishes files to servers;
                     // whatever arrives on the socket wakes the page for a frame.
                     let ctx = cc.egui_ctx.clone();
@@ -243,25 +244,41 @@ fn keep_unsaved_on_panic() {
         // Callbacks that run after the page stopped can panic again: the files are kept once.
         ONCE.call_once(|| {
             // A page's own document tells what becomes of its changes itself.
-            if crate::page_document::save_on_panic(show_stopped) {
+            if crate::page_document::save_on_panic(keep_unsaved, show_stopped) {
                 return;
             }
-            let (unsaved, files) = UNSAVED.with(|u| u.try_borrow().map(|u| (u.count(), u.files())).unwrap_or_default());
             // A host page keeps the files itself (it hears `dirty`); copies here would open in whichever document starts next.
-            let kept = (!HOST_MODE.with(|h| h.get()))
-                .then(|| local_storage().map_or(0, |s| crate::recovery::store(files, |v| s.set_item(RECOVERY_KEY, v).is_ok())));
+            let (unsaved, kept) = if HOST_MODE.with(|h| h.get()) {
+                (UNSAVED.with(|u| u.try_borrow().map(|u| u.count()).unwrap_or_default()), None)
+            } else {
+                let (unsaved, kept) = keep_unsaved(RECOVERY_KEY, None);
+                (unsaved, Some(kept))
+            };
             show_stopped(&figcraft_ui_egui::browser_stopped(unsaved, kept));
         });
     }));
 }
 
-/// The files the last page kept when it stopped, removed from the storage.
-fn take_unsaved() -> Option<String> {
+/// Keep the files with unsaved changes, but the tab `besides`, in the page's storage under `key`:
+/// how many there are, and how many it had room for.
+fn keep_unsaved(key: &str, besides: Option<u64>) -> (usize, usize) {
+    let (unsaved, files) = UNSAVED.with(|u| {
+        let Ok(mut u) = u.try_borrow_mut() else { return Default::default() };
+        if let Some(uid) = besides {
+            u.leave_out(uid);
+        }
+        (u.count(), u.files())
+    });
+    (unsaved, local_storage().map_or(0, |s| crate::recovery::store(files, |v| s.set_item(key, v).is_ok())))
+}
+
+/// The files the last page kept under `key` when it stopped, removed from the storage.
+fn take_unsaved(key: &str) -> Option<String> {
     let storage = local_storage()?;
-    let kept = storage.get_item(RECOVERY_KEY).ok().flatten();
+    let kept = storage.get_item(key).ok().flatten();
     // Gone before they open: a copy that stops the page again must not come back on every reload
     // (once a frame ran, the files it opened are followed as any unsaved file).
-    let _ = storage.remove_item(RECOVERY_KEY);
+    let _ = storage.remove_item(key);
     kept
 }
 
@@ -382,7 +399,14 @@ impl eframe::App for WebShell {
             bridge.frame(&mut self.fig, ctx, now_ms());
         }
         if let Some(document) = &self.document {
-            document.frame(&mut self.fig.session, ctx);
+            let s = &mut self.fig.session;
+            // The other files of a page that stopped come back behind the document.
+            if document.frame(s, ctx) {
+                let front = s.active;
+                let recovered = crate::recovery::restore(s, take_unsaved(document.recovery_key()));
+                s.active = front;
+                self.fig.note_recovered(recovered);
+            }
         }
         figcraft_ui_egui::windows::guard(&mut self.fig, ctx, |fig| fig.background_tick(ctx));
         if let Some(workspace) = &mut self.workspace {
@@ -538,8 +562,8 @@ impl Services for WebServices {
         }
         if self.download(name, bytes) { Delivery::Saved } else { Delivery::Refused }
     }
-    fn save_kept(&mut self, doc: u64) -> Option<Delivery> {
-        self.document.as_ref()?.save_now(doc, &self.ctx)
+    fn save_kept(&mut self, s: &Session, doc: u64) -> Option<Delivery> {
+        self.document.as_ref()?.save_now(s, doc, &self.ctx)
     }
     fn host_file(&self, doc: u64) -> Option<String> {
         if let Some(document) = &self.document {

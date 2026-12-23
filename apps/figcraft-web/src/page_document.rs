@@ -71,11 +71,29 @@ impl Loading {
 }
 
 /// Whether the browser asks before the page goes away: `others` files besides the document have
-/// unsaved changes, or the store lacks some of the document. `reloading`: the user chose the stored
-/// version over this tab's. That answers for this once, whether the page goes or not.
-pub fn asks_before_leaving(others: usize, stored: bool, reloading: &mut bool) -> bool {
-    let reloading = std::mem::take(reloading);
-    others > 0 || !(stored || reloading)
+/// unsaved changes, or the store lacks some of the document.
+pub fn asks_before_leaving(others: usize, stored: bool) -> bool {
+    others > 0 || !stored
+}
+
+/// What the page's files came to as it stopped.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stopped {
+    /// The document had changes the store lacked.
+    pub at_risk: bool,
+    /// How many other files had unsaved changes, and how many of those were kept for the next page.
+    pub others: (usize, usize),
+}
+
+impl Stopped {
+    /// How many files had unsaved changes and how many of them come back (`None`: not one), as
+    /// [`browser_stopped`](figcraft_ui_egui::browser_stopped) takes them; `stored`: the store has all
+    /// of the document by now.
+    pub fn count(self, stored: bool) -> (usize, Option<usize>) {
+        let (others, kept) = self.others;
+        let kept = kept + usize::from(self.at_risk && stored);
+        (others + usize::from(self.at_risk), (kept > 0).then_some(kept))
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -88,14 +106,14 @@ mod page {
 
     use figcraft_engine::Session;
     use figcraft_ui_egui::document_store::{
-        Announcer, ConflictAnswer, DocKey, DocumentAutosave, SaveState, conflict_question, opening_message, save_state_badge,
+        Announcer, ConflictAnswer, DocKey, DocumentAutosave, SaveState, conflict_question, not_replaced_message, opening_message, save_state_badge,
     };
     use figcraft_ui_egui::i18n::trf;
     use figcraft_ui_egui::{Delivery, FigApp, browser_stopped};
     use wasm_bindgen::JsCast as _;
     use wasm_bindgen::closure::Closure;
 
-    use super::{Leaving, Loading, asks_before_leaving};
+    use super::{Leaving, Loading, Stopped, asks_before_leaving};
     use crate::document_store::IndexedDbStore;
 
     /// Not on screen: the app is drawn on the canvas, which a screen reader sees nothing of.
@@ -103,7 +121,7 @@ mod page {
 
     /// The page's document, kept in the browser. Clones are the same document.
     #[derive(Clone)]
-    pub struct PageDocument(Rc<RefCell<Kept>>);
+    pub struct PageDocument(Rc<RefCell<Kept>>, Rc<str>);
 
     struct Kept {
         autosave: DocumentAutosave,
@@ -115,10 +133,7 @@ mod page {
         others: usize,
         /// The conflict's question is put aside.
         later: bool,
-        /// The user chose the stored document: the page's own changes go without another question.
-        reloading: bool,
-        /// The page stopped with changes of the document unsaved.
-        at_risk: bool,
+        stopped: Stopped,
         announcer: Announcer,
         /// Says the save state out loud.
         status: Option<web_sys::Element>,
@@ -132,7 +147,8 @@ mod page {
     impl PageDocument {
         pub fn open(key: DocKey, name: String, ctx: &egui::Context) -> Self {
             let store = IndexedDbStore::new(ctx.clone());
-            let document = Self(Rc::new(RefCell::new(Kept {
+            let recovery_key = format!("{}:{}", crate::web::RECOVERY_KEY, key.as_str());
+            let kept = Kept {
                 autosave: DocumentAutosave::start(key, name.clone(), Box::new(store.clone())),
                 store,
                 name,
@@ -140,25 +156,27 @@ mod page {
                 loading: Loading::default(),
                 others: 0,
                 later: false,
-                reloading: false,
-                at_risk: false,
+                stopped: Stopped::default(),
                 announcer: Announcer::default(),
                 status: status_line(),
-            })));
+            };
+            let document = Self(Rc::new(RefCell::new(kept)), recovery_key.into());
             document.save_before_leaving();
             DOCUMENT.with(|d| d.replace(Some(document.clone())));
             document
         }
 
-        /// Every frame, hidden or not: open or save the document as it comes due.
-        pub fn frame(&self, s: &mut Session, ctx: &egui::Context) {
+        /// Every frame, hidden or not: open or save the document as it comes due. True in the frame it
+        /// opened.
+        pub fn frame(&self, s: &mut Session, ctx: &egui::Context) -> bool {
             let mut held = self.0.borrow_mut();
             let kept = &mut *held;
             if let Some(wait) = kept.autosave.frame(s, now_secs()) {
                 ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
             }
             kept.others = kept.autosave.others_unsaved(s);
-            if let Some(opening) = kept.loading.next(kept.autosave.opening()) {
+            let loading = kept.loading.next(kept.autosave.opening());
+            if let Some(opening) = loading {
                 crate::web::show_loading(opening.map(opening_message));
             }
             let state = kept.autosave.state();
@@ -171,6 +189,13 @@ mod page {
             if let Some(url) = leave {
                 go(&url);
             }
+            loading == Some(None)
+        }
+
+        /// Where the panic hook keeps the other files: only a page of this document opens them again,
+        /// for the key may tell one user's documents from another's.
+        pub fn recovery_key(&self) -> &str {
+            &self.1
         }
 
         /// The document is on screen (not while it is read, or can't be).
@@ -186,7 +211,11 @@ mod page {
             {
                 kept.later = false;
             }
-            let Some(SaveState::Conflict(what)) = kept.autosave.state().filter(|_| !kept.later) else { return };
+            if kept.autosave.not_replaced() {
+                fig.toast(not_replaced_message());
+            }
+            let asks = !kept.later && !kept.autosave.replacing();
+            let Some(SaveState::Conflict(what)) = kept.autosave.state().filter(|_| asks) else { return };
             match conflict_question(ctx, what) {
                 Some(ConflictAnswer::Download) => {
                     let name = kept.file_name();
@@ -200,13 +229,7 @@ mod page {
                         fig.toast(trf("Couldn't download {name}", &[("name", &name)]));
                     }
                 }
-                Some(ConflictAnswer::Reload) => {
-                    kept.reloading = true;
-                    drop(held);
-                    if let Some(Err(e)) = web_sys::window().map(|w| w.location().reload()) {
-                        log::error!("couldn't load the page again: {e:?}");
-                    }
-                }
+                Some(ConflictAnswer::Reload) => kept.autosave.load_stored(),
                 Some(ConflictAnswer::Later) => kept.later = true,
                 None => {}
             }
@@ -218,11 +241,11 @@ mod page {
             (kept.autosave.uid() == Some(uid)).then(|| kept.file_name())
         }
 
-        /// Save at the next frame what the tab `uid`, if it is the page's document, has unsaved.
-        pub fn save_now(&self, uid: u64, ctx: &egui::Context) -> Option<Delivery> {
+        /// Save what the tab `uid`, if it is the page's document, has unsaved in `s` now.
+        pub fn save_now(&self, s: &Session, uid: u64, ctx: &egui::Context) -> Option<Delivery> {
             let mut kept = self.0.borrow_mut();
             (kept.autosave.uid() == Some(uid)).then(|| {
-                kept.autosave.save_now();
+                kept.autosave.save_as_it_is(s, now_secs());
                 kept.later = false;
                 ctx.request_repaint();
                 match kept.autosave.state() {
@@ -261,8 +284,7 @@ mod page {
                 // The page's last moments can come in the middle of a frame that stopped.
                 let unsaved = document.0.try_borrow_mut().map_or(true, |mut kept| {
                     kept.autosave.save_at_once(now_secs());
-                    let stored = kept.autosave.stored();
-                    asks_before_leaving(kept.others, stored, &mut kept.reloading)
+                    asks_before_leaving(kept.others, kept.autosave.stored())
                 });
                 if unsaved && let Some(e) = e.dyn_ref::<web_sys::BeforeUnloadEvent>() {
                     e.prevent_default();
@@ -281,18 +303,14 @@ mod page {
                 listen(&page, "visibilitychange");
             }
         }
-
-        /// What the page says now that it stopped: its document counts as kept only once the store
-        /// has all of it, other tabs' changes never.
-        fn stopped(&self) -> String {
-            self.0.try_borrow_mut().map_or_else(|_| browser_stopped(1, None), |mut kept| kept.stopped())
-        }
     }
 
     impl Kept {
+        /// What the page says now that it stopped: its document counts as kept only once the store
+        /// has all of it.
         fn stopped(&mut self) -> String {
-            let kept = (self.at_risk && self.autosave.stored()).then_some(1);
-            browser_stopped(self.others + usize::from(self.at_risk), kept)
+            let (unsaved, kept) = self.stopped.count(self.autosave.stored());
+            browser_stopped(unsaved, kept)
         }
 
         fn file_name(&self) -> String {
@@ -301,18 +319,28 @@ mod page {
     }
 
     /// The page stopped on an internal error: hand the browser what isn't saved, and `say` what
-    /// becomes of it, again once the browser has it. False: the page has no document of its own.
-    pub fn save_on_panic(say: impl Fn(&str) + 'static) -> bool {
+    /// becomes of it, again once the browser has it. `keep` keeps the unsaved files but the tab it is
+    /// given, for the next page to find under a key: how many there were, and how many it kept.
+    /// False: the page has no document of its own.
+    pub fn save_on_panic(keep: impl FnOnce(&str, Option<u64>) -> (usize, usize), say: impl Fn(&str) + 'static) -> bool {
         let Some(document) = DOCUMENT.with(|d| d.try_borrow().ok().and_then(|d| d.clone())) else { return false };
-        if let Ok(mut kept) = document.0.try_borrow_mut() {
-            kept.at_risk = !kept.autosave.stored();
-            kept.autosave.save_at_once(now_secs());
-            say(&kept.stopped());
-            let document = document.clone();
-            kept.store.tell(Rc::new(move || say(&document.stopped())));
-        } else {
-            say(&document.stopped());
-        }
+        // It stopped in the middle of looking after the document, which is then a file like the others.
+        let Ok(mut held) = document.0.try_borrow_mut() else {
+            let (unsaved, kept) = keep(document.recovery_key(), None);
+            say(&browser_stopped(unsaved.max(1), (kept > 0).then_some(kept)));
+            return true;
+        };
+        let kept = &mut *held;
+        kept.stopped.at_risk = !kept.autosave.stored();
+        kept.autosave.save_at_once(now_secs());
+        kept.stopped.others = keep(document.recovery_key(), kept.autosave.uid());
+        say(&kept.stopped());
+        let document = document.clone();
+        kept.store.tell(Rc::new(move || {
+            if let Ok(mut kept) = document.0.try_borrow_mut() {
+                say(&kept.stopped());
+            }
+        }));
         true
     }
 
@@ -374,11 +402,21 @@ mod tests {
     }
 
     #[test]
-    fn a_cancelled_reload_does_not_silence_the_next_close() {
-        let mut reloading = true;
-        assert!(asks_before_leaving(1, false, &mut reloading), "another file has unsaved changes");
-        assert!(asks_before_leaving(0, false, &mut reloading), "the user stayed, and closing now loses the document");
-        assert!(!asks_before_leaving(0, false, &mut true), "the user chose the stored version");
+    fn closing_asks_while_the_document_or_another_file_would_be_lost() {
+        assert!(asks_before_leaving(1, true), "another file has unsaved changes");
+        assert!(asks_before_leaving(0, false), "closing now loses the document");
+        assert!(!asks_before_leaving(0, true));
+    }
+
+    #[test]
+    fn a_stopped_page_counts_as_kept_only_what_comes_back() {
+        let stopped = |at_risk, others| Stopped { at_risk, others };
+        assert_eq!(stopped(true, (0, 0)).count(false), (1, None));
+        assert_eq!(stopped(true, (0, 0)).count(true), (1, Some(1)));
+        assert_eq!(stopped(true, (2, 0)).count(true), (3, Some(1)), "the others were lost");
+        assert_eq!(stopped(true, (2, 2)).count(false), (3, Some(2)), "the document was lost");
+        assert_eq!(stopped(false, (2, 2)).count(true), (2, Some(2)));
+        assert_eq!(stopped(false, (0, 0)).count(true), (0, None));
     }
 
     #[test]

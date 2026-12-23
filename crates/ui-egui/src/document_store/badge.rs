@@ -77,7 +77,7 @@ impl Announcer {
 pub enum ConflictAnswer {
     /// Download this tab's document as a file.
     Download,
-    /// Load the page again with the stored document: this tab's changes go.
+    /// Open the stored document in place of this tab's, whose changes go.
     Reload,
     /// Put the question aside.
     Later,
@@ -122,6 +122,11 @@ pub fn conflict_question(ctx: &egui::Context, what: Conflict) -> Option<Conflict
         });
     });
     answer.or((!open).then_some(ConflictAnswer::Later))
+}
+
+/// What to tell the user when the stored version asked for ([`ConflictAnswer::Reload`]) couldn't open.
+pub fn not_replaced_message() -> &'static str {
+    tr("Couldn't load the stored version. This tab's version stays open.")
 }
 
 /// What to tell the user while the document isn't open.

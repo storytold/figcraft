@@ -50,7 +50,7 @@ impl FigApp {
     pub(crate) fn save_download(&mut self, keep: Option<&str>) -> Result<Value, String> {
         // Kept by the platform itself: no file to write here only to hand it over.
         let tab = self.session.docs.get(figcraft_engine::branches::file_tab(&self.session)).map(|d| d.uid);
-        let kept = tab.filter(|_| keep.is_some()).and_then(|uid| self.services.save_kept(uid));
+        let kept = tab.filter(|_| keep.is_some()).and_then(|uid| self.services.save_kept(&self.session, uid));
         let mut r = if kept.is_some() {
             json!({})
         } else {

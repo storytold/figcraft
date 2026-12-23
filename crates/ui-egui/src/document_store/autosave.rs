@@ -307,6 +307,10 @@ pub struct DocumentAutosave {
     answers: Vec<(Ticket, Result<StoreReply, StoreError>)>,
     policy: AutosavePolicy,
     phase: Phase,
+    /// The stored version, asked for to take the open document's place ([`load_stored`](Self::load_stored)).
+    replacing: Option<Ticket>,
+    /// The last one asked for couldn't take it.
+    not_replaced: bool,
 }
 
 impl DocumentAutosave {
@@ -321,6 +325,8 @@ impl DocumentAutosave {
             answers: Vec::new(),
             policy: AutosavePolicy::default(),
             phase: Phase::Loading { ticket: Some(ticket), failures: 0, retry_at: 0.0 },
+            replacing: None,
+            not_replaced: false,
         }
     }
 
@@ -356,6 +362,33 @@ impl DocumentAutosave {
     /// Save what is unsaved at the next frame, without waiting for the changes to settle.
     pub fn save_now(&mut self) {
         self.policy.save_now();
+    }
+
+    /// Save what `s` holds unsaved now, changes made since the last frame too: [`state`](Self::state)
+    /// is then about the document as it is.
+    pub fn save_as_it_is(&mut self, s: &Session, now: f64) {
+        self.save_now();
+        self.follow(s, now);
+    }
+
+    /// After a conflict: ask for the stored version, to open in a later [`frame`](Self::frame) in
+    /// place of the document. The document stays open until then, and for good when there is no
+    /// stored version any more (the conflict becomes [`Conflict::Removed`]) or it can't be opened
+    /// ([`not_replaced`](Self::not_replaced)).
+    pub fn load_stored(&mut self) {
+        if matches!(self.policy.state(), SaveState::Conflict(_)) && self.replacing.is_none() {
+            self.replacing = Some(self.store.load(&self.key));
+        }
+    }
+
+    /// The stored version asked for isn't here yet.
+    pub fn replacing(&self) -> bool {
+        self.replacing.is_some()
+    }
+
+    /// Whether the stored version last asked for couldn't be opened. Told once.
+    pub fn not_replaced(&mut self) -> bool {
+        std::mem::take(&mut self.not_replaced)
     }
 
     /// Hand the store what no save has taken yet, now, for a page about to go away.
@@ -417,6 +450,11 @@ impl DocumentAutosave {
     }
 
     fn answer(&mut self, s: &mut Session, now: f64, ticket: Ticket, reply: Result<StoreReply, StoreError>) {
+        if self.replacing == Some(ticket) {
+            self.replacing = None;
+            self.replace(s, reply);
+            return;
+        }
         match &mut self.phase {
             Phase::Loading { ticket: asked, failures, retry_at } if *asked == Some(ticket) => match reply {
                 Ok(StoreReply::Loaded(bytes)) => self.open(s, bytes),
@@ -435,11 +473,11 @@ impl DocumentAutosave {
                     *retry_at = now + wait;
                 }
             },
-            Phase::Open { saving, .. } if saving.as_ref().is_some_and(|(t, _)| *t == ticket) => {
+            Phase::Open { saving, latest, .. } if saving.as_ref().is_some_and(|(t, _)| *t == ticket) => {
                 let Some((_, snapshot)) = saving.take() else { return };
                 let how = Ended::of(&reply);
                 if how == Ended::Stored {
-                    snapshot.delivered(s);
+                    snapshot.delivered_before(s, latest);
                 } else {
                     log::warn!("couldn't save the document ({}); it stays unsaved", describe(&reply));
                 }
@@ -453,6 +491,40 @@ impl DocumentAutosave {
     /// A kept file that can't be opened (damaged, or written by a newer version) stays in the store
     /// untouched: a new document here would be saved over it.
     fn open(&mut self, s: &mut Session, bytes: Option<Vec<u8>>) {
+        self.phase = self.opened(s, bytes).unwrap_or(Phase::Refused(Opening::Unreadable));
+    }
+
+    /// Put the stored version in the place of the open document, which goes only once that is open.
+    fn replace(&mut self, s: &mut Session, reply: Result<StoreReply, StoreError>) {
+        let bytes = match reply {
+            Ok(StoreReply::Loaded(Some(bytes))) => bytes,
+            Ok(StoreReply::Loaded(None)) => {
+                self.policy.conflict = Some(Conflict::Removed);
+                return;
+            }
+            other => {
+                log::warn!("couldn't read the stored version ({}); this one stays open", describe(&other));
+                self.not_replaced = true;
+                return;
+            }
+        };
+        let before = self.uid();
+        let Some(phase) = self.opened(s, Some(bytes)) else {
+            self.not_replaced = true;
+            return;
+        };
+        self.phase = phase;
+        self.policy = AutosavePolicy::default();
+        if let Some(index) = s.docs.iter().position(|d| Some(d.uid) == before) {
+            s.docs[index].hosted = false;
+            if let Err(e) = s.execute("file.close", &json!({ "index": index, "force": true })) {
+                log::error!("couldn't close the version the stored one replaced: {e}");
+            }
+        }
+    }
+
+    /// `bytes` open as the document (`None`: a new one), or `None` when they can't be.
+    fn opened(&self, s: &mut Session, bytes: Option<Vec<u8>>) -> Option<Phase> {
         let result = match bytes {
             Some(bytes) => {
                 let data = base64::engine::general_purpose::STANDARD.encode(bytes);
@@ -467,10 +539,7 @@ impl DocumentAutosave {
                 None
             }
         };
-        let Some(ds) = opened.and_then(|i| s.docs.get_mut(i)) else {
-            self.phase = Phase::Refused(Opening::Unreadable);
-            return;
-        };
+        let ds = opened.and_then(|i| s.docs.get_mut(i))?;
         ds.hosted = true;
         let renamed = ds.doc.name != self.name;
         if renamed {
@@ -478,11 +547,11 @@ impl DocumentAutosave {
             ds.revision += 1;
         }
         let (uid, seen, latest) = (ds.uid, Contents::of(ds, &ds.branches), Box::new(FileSnapshot::of(ds)));
-        self.phase = Phase::Open { uid, seen, latest, saving: None, moving: false };
         // The host gives its name each time: that alone is no change of the user's to save.
         if renamed && let Err(e) = s.execute("file.markSaved", &json!({})) {
             log::warn!("the renamed document shows as unsaved: {e}");
         }
+        Some(Phase::Open { uid, seen, latest, saving: None, moving: false })
     }
 
     fn follow(&mut self, s: &Session, now: f64) -> Option<f64> {

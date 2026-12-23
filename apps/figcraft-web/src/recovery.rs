@@ -49,6 +49,11 @@ impl Unsaved {
         }
     }
 
+    /// Leave out the tab `uid`, which is kept another way.
+    pub fn leave_out(&mut self, uid: u64) {
+        self.0.retain(|c| c.uid != uid);
+    }
+
     /// How many files have unsaved changes.
     pub fn count(&self) -> usize {
         self.0.len()

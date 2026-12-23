@@ -156,6 +156,20 @@ impl FileSnapshot {
         self.saved_as_of(s)
     }
 
+    /// [`delivered`](Self::delivered), with `newer`, a later snapshot of the same tab, still to be
+    /// stored: `newer` counts from this save on, so storing it marks the file saved too.
+    pub fn delivered_before(self, s: &mut Session, newer: &mut Self) -> bool {
+        let saved = self.doc.clone();
+        let newest = self.tab(s).is_some_and(|d| d.uid == newer.uid && d.revision == newer.revision);
+        if !self.saved_as_of(s) {
+            return false;
+        }
+        newer.saved = saved;
+        // Saving counted the tab's revision up: nothing in it changed since `newer`.
+        newer.revision += u64::from(newest);
+        true
+    }
+
     /// The tab this snapshot was taken of, unless it was closed, saved, reverted or given another
     /// path since.
     fn tab<'a>(&self, s: &'a mut Session) -> Option<&'a mut DocState> {

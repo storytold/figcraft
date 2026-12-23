@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 
 use super::autosave::{SAVE_AFTER_IDLE_SECS, SAVE_AT_LEAST_EVERY_SECS};
 use super::{
-    AutosavePolicy, Conflict, DocKey, DocumentAutosave, DocumentStore, Ended, Opening, Revisions, SaveState, StoreError, StoreReply, Ticket, Tickets,
-    Trouble,
+    AutosavePolicy, Conflict, DocKey, DocumentAutosave, DocumentStore, Ended, Opening, Revisions, SaveState, Stamp, StoreError, StoreReply, Ticket,
+    Tickets, Trouble,
 };
 
 const FAILED: Ended = Ended::Failed(Trouble::Other);
@@ -126,8 +126,15 @@ fn after_a_conflict_nothing_is_saved_any_more() {
     assert_eq!(p.wait(1.0), None);
 }
 
-/// What is kept in memory: name, file and revision by key.
-type Docs = Rc<RefCell<HashMap<String, (String, Vec<u8>, u64)>>>;
+/// What is kept in memory: name, file and stamp by key.
+type Docs = Rc<RefCell<HashMap<String, (String, Vec<u8>, Stamp)>>>;
+
+/// The stamp of a record from before there were any.
+const UNSTAMPED: Stamp = Stamp { id: None, revision: 0 };
+
+fn new_id() -> String {
+    figcraft_engine::doc::NodeGuid::fresh().to_string()
+}
 
 /// A document's name and file.
 type NamedFile = (String, Vec<u8>);
@@ -161,19 +168,19 @@ impl MemoryStore {
         let (mut docs, mut tab) = (self.docs.borrow_mut(), self.tab.borrow_mut());
         for (ticket, key, save) in std::mem::take(&mut tab.waiting) {
             let kept = docs.get(key.as_str());
-            let revision = kept.map(|d| d.2);
+            let stamp = kept.map(|d| d.2.clone());
             let reply = match save {
                 None => match tab.fail_loads.clone() {
                     Some(e) => Err(e),
                     None => {
                         let file = kept.map(|d| d.1.clone());
-                        tab.revisions.note(&key, revision);
+                        tab.revisions.note(&key, stamp);
                         Ok(StoreReply::Loaded(file))
                     }
                 },
                 Some(_) if tab.fail_saves.is_some() => Err(tab.fail_saves.clone().unwrap()),
-                Some((name, bytes)) => tab.revisions.next(&key, revision).map(|next| {
-                    docs.insert(key.as_str().to_string(), (name, bytes, next));
+                Some((name, bytes)) => tab.revisions.next(&key, stamp.as_ref(), new_id).map(|next| {
+                    docs.insert(key.as_str().to_string(), (name, bytes, next.clone()));
                     tab.revisions.note(&key, Some(next));
                     StoreReply::Saved
                 }),
@@ -222,7 +229,7 @@ fn store_with_three_pages(key: &str) -> MemoryStore {
     s.execute("file.rename", &json!({"name": "Old name"})).unwrap();
     let bytes = figcraft_engine::cmd::file::file_bytes(s.ds().unwrap()).unwrap();
     let store = MemoryStore::default();
-    store.docs.borrow_mut().insert(key.to_string(), ("Old name".to_string(), bytes, 0));
+    store.docs.borrow_mut().insert(key.to_string(), ("Old name".to_string(), bytes, UNSTAMPED));
     store
 }
 
@@ -462,12 +469,127 @@ fn a_page_going_away_is_held_to_the_same_check() {
 fn a_record_without_a_revision_counts_as_the_first() {
     let mut r = Revisions::default();
     let key = DocKey::new("u/d").unwrap();
-    assert_eq!(r.next(&key, None), Ok(1));
-    assert_eq!(r.next(&key, Some(0)), Err(StoreError::Conflict(Conflict::Changed)));
-    r.note(&key, Some(0));
-    assert_eq!(r.next(&key, Some(0)), Ok(1));
-    assert_eq!(r.next(&key, Some(1)), Err(StoreError::Conflict(Conflict::Changed)));
-    assert_eq!(r.next(&key, None), Err(StoreError::Conflict(Conflict::Removed)));
+    let next = |r: &Revisions, kept: Option<&Stamp>| r.next(&key, kept, || "new".into());
+    let first = Stamp { id: Some("new".into()), revision: 1 };
+    assert_eq!(next(&r, None), Ok(first.clone()));
+    assert_eq!(next(&r, Some(&UNSTAMPED)), Err(StoreError::Conflict(Conflict::Changed)));
+    r.note(&key, Some(UNSTAMPED));
+    assert_eq!(next(&r, Some(&UNSTAMPED)), Ok(first.clone()), "it gets an id with its next save");
+    assert_eq!(next(&r, Some(&Stamp { revision: 1, ..UNSTAMPED })), Err(StoreError::Conflict(Conflict::Changed)));
+    assert_eq!(next(&r, None), Err(StoreError::Conflict(Conflict::Removed)));
+    r.note(&key, Some(first.clone()));
+    assert_eq!(r.next(&key, Some(&first), || "another".into()), Ok(Stamp { revision: 2, ..first }), "a document keeps its id");
+}
+
+#[test]
+fn a_new_document_under_a_removed_ones_key_is_never_written_over() {
+    let store = MemoryStore::default();
+    let mut old = Page::open(&store);
+    old.add_page();
+    old.save();
+    store.docs.borrow_mut().clear();
+    let mut new = Page::open(&store.another_tab());
+    new.add_page();
+    new.add_page();
+    new.save();
+    assert_eq!(store.docs.borrow()["u/d"].2.revision, 1, "saved as often as the removed one was");
+
+    old.add_page();
+    old.save();
+    assert_eq!(old.state(), SaveState::Conflict(Conflict::Changed));
+    assert_eq!(store.pages_kept("u/d"), Some(3));
+}
+
+/// Two tabs of a three-page document: the second has a page "Only here" that lost to the first's.
+fn tab_in_conflict() -> (MemoryStore, Page) {
+    let store = store_with_three_pages("u/d");
+    let (mut a, mut b) = (Page::open(&store), Page::open(&store.another_tab()));
+    a.add_page();
+    a.save();
+    b.run("page.add", json!({"name": "Only here"}));
+    b.run("page.add", json!({}));
+    b.save();
+    assert_eq!(b.state(), SaveState::Conflict(Conflict::Changed));
+    (store, b)
+}
+
+#[test]
+fn the_stored_version_takes_the_documents_place_once_it_is_open() {
+    let (store, mut page) = tab_in_conflict();
+    page.run("file.new", json!({"name": "Another"}));
+    page.autosave.load_stored();
+    page.frame();
+    assert!(page.autosave.replacing());
+    assert_eq!(page.s.docs[0].doc.pages.len(), 5, "gone before the stored one was read");
+    page.answer();
+    assert!(!page.autosave.replacing() && !page.autosave.not_replaced());
+    assert_eq!(page.s.docs.iter().map(|d| d.doc.name.as_str()).collect::<Vec<_>>(), ["Another", "Poster"]);
+    assert_eq!(page.s.ds().unwrap().doc.pages.len(), 4);
+    assert_eq!(page.state(), SaveState::Saved);
+    // It is kept like the one before it.
+    assert!(page.s.execute("file.close", &json!({"force": true})).is_err());
+    page.add_page();
+    page.save();
+    assert_eq!(page.state(), SaveState::Saved);
+    assert_eq!(store.pages_kept("u/d"), Some(5));
+}
+
+#[test]
+fn a_stored_version_that_is_gone_or_cannot_be_opened_leaves_the_document_open() {
+    let (store, mut page) = tab_in_conflict();
+    let keeps_its_work = |page: &Page| assert!(has_text(&page.s.docs[0].doc, "Only here"));
+    let load = |page: &mut Page| {
+        page.autosave.load_stored();
+        page.answer();
+    };
+    page.store.tab.borrow_mut().fail_loads = Some(StoreError::Unavailable("storage is off".into()));
+    load(&mut page);
+    assert!(page.autosave.not_replaced() && !page.autosave.not_replaced(), "told once");
+    keeps_its_work(&page);
+
+    page.store.tab.borrow_mut().fail_loads = None;
+    store.docs.borrow_mut().get_mut("u/d").unwrap().1 = b"not a document".to_vec();
+    load(&mut page);
+    assert!(page.autosave.not_replaced());
+    assert_eq!(page.state(), SaveState::Conflict(Conflict::Changed));
+    keeps_its_work(&page);
+
+    store.docs.borrow_mut().clear();
+    load(&mut page);
+    assert_eq!(page.state(), SaveState::Conflict(Conflict::Removed));
+    assert!(!page.autosave.stored(), "closing the page must still ask");
+    keeps_its_work(&page);
+}
+
+#[test]
+fn a_save_asked_for_covers_a_change_no_frame_has_seen() {
+    let store = MemoryStore::default();
+    let mut page = Page::open(&store);
+    page.add_page();
+    assert_eq!(page.state(), SaveState::Saved, "as of the last frame");
+    page.autosave.save_as_it_is(&page.s, page.now);
+    assert_eq!(page.state(), SaveState::Saving);
+    page.answer();
+    assert_eq!(page.state(), SaveState::Saved);
+    assert_eq!(store.pages_kept("u/d"), Some(2));
+    page.autosave.save_as_it_is(&page.s, page.now);
+    assert_eq!(page.state(), SaveState::Saved, "nothing new to save");
+}
+
+#[test]
+fn a_change_from_before_the_last_save_ended_counts_as_saved_once_handed_over() {
+    let store = MemoryStore::default();
+    let mut page = Page::open(&store);
+    page.add_page();
+    page.until_due();
+    page.add_page();
+    page.run("file.saveVersion", json!({"name": "v1"}));
+    page.frame();
+    page.answer();
+    page.autosave.save_at_once(page.now);
+    page.answer();
+    assert_eq!(store.pages_kept("u/d"), Some(3));
+    assert!(!page.s.docs[0].is_dirty(), "stored, and shown as unsaved");
 }
 
 #[test]
@@ -498,7 +620,7 @@ fn a_kept_file_that_cannot_be_opened_is_never_written_over() {
         }
     };
     let store = MemoryStore::default();
-    store.docs.borrow_mut().insert("u/d".into(), ("Poster".into(), b"not a document".to_vec(), 0));
+    store.docs.borrow_mut().insert("u/d".into(), ("Poster".into(), b"not a document".to_vec(), UNSTAMPED));
     never_opens(&store, Opening::Unreadable);
     assert_eq!(store.docs.borrow()["u/d"].1, b"not a document");
 
