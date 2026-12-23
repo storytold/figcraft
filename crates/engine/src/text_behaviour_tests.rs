@@ -1141,3 +1141,18 @@ fn soft_hyphens_belong_to_their_word() {
     assert_eq!(caret(&s).1, 21, "on by whole words");
     assert_eq!(chars(&s, t), src);
 }
+
+/// Where a line breaks at a soft hyphen, the arrows stop before its hyphen, and Shift selects it.
+#[test]
+fn arrows_reach_the_hyphen_a_line_ends_with() {
+    let mut s = Session::new();
+    let props = json!({"fontSize": 24, "textAutoResize": "height"});
+    let t = id(s.execute("text.create", &json!({"text": "Donau\u{AD}dampf", "x": 0, "y": 0, "width": 120, "props": props})).unwrap());
+    begin(&mut s, t, Some(4), false).unwrap();
+    for (k, want) in [("Right", 5), ("Right", 6), ("Left", 5), ("Left", 4), ("Right", 5)] {
+        key(&mut s, k, false, false, false).unwrap();
+        assert_eq!(caret(&s), (want, want), "{k}");
+    }
+    key(&mut s, "Right", true, false, false).unwrap();
+    assert_eq!(caret(&s), (5, 6), "the hyphen alone");
+}

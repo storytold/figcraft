@@ -803,14 +803,32 @@ fn safe_break_index(items: &[Item], chars: &[char], cluster_start: &[bool], line
 
 /// Where a line overflowing at item `i` with no place to break breaks inside a word: before `i`, or,
 /// when that is after a soft hyphen whose hyphen has no room, before the letter that leaves it
-/// some.
-fn emergency_break(items: &[Item], line_start: usize, i: usize) -> usize {
+/// some. `first`: the first item the line shows, which stays on it.
+fn emergency_break(items: &[Item], first: usize, i: usize) -> usize {
     let mut brk = i;
     while brk.checked_sub(1).and_then(|k| items.get(k)).is_some_and(|it| it.hyphen.is_some()) {
-        let Some(letter) = (line_start + 1..brk).rev().find(|&k| items.get(k).is_some_and(|it| !it.is_hidden())) else { break };
+        let Some(letter) = (first + 1..brk).rev().find(|&k| items.get(k).is_some_and(|it| !it.is_hidden())) else { break };
         brk = letter;
     }
     brk
+}
+
+/// `brk`, or, when the line would end there at a soft hyphen whose hyphen doesn't fit (`fits`: the
+/// item and the width before it), the place before that soft hyphen: it opens the next line, unseen.
+fn break_without_hyphen(items: &[Item], line_start: usize, brk: usize, fits: impl Fn(&Item, f64) -> bool) -> usize {
+    let Some(end) = brk.checked_sub(1) else { return brk };
+    let Some(it) = items.get(end).filter(|it| it.hyphen.is_some()) else { return brk };
+    let line = items.get(line_start..end).unwrap_or(&[]);
+    if fits(it, line.iter().map(|it| it.adv).sum()) {
+        return brk;
+    }
+    line.iter().rposition(|it| !it.is_hidden()).map_or(brk, |k| line_start + k + 1)
+}
+
+/// Whether the hyphen of `it` (true for any item but a soft hyphen) fits a line `room` wide, `x` of
+/// it taken.
+fn hyphen_fits(it: &Item, x: f64, room: f64, hang: Hang, rtl: bool) -> bool {
+    it.hyphen.is_none_or(|(_, adv)| x + adv <= room + if hang.closes(it, rtl) { adv } else { 0.0 } + 1e-6)
 }
 
 /// `items` with the hyphen drawn at each soft hyphen one of `lines` breaks at.
@@ -909,6 +927,9 @@ fn break_lines(
     let mut i = 0;
     let mut x = 0.0;
     let mut last_break: Option<usize> = None;
+    // The first item the line shows (one before `line_start` is an earlier line's): soft hyphens
+    // that draw nothing make no line of their own.
+    let mut first_shown: Option<usize> = None;
     let mut para_first_line = true;
     let mut para = 0;
     let mut line_in_para = 0;
@@ -944,7 +965,7 @@ fn break_lines(
         let hung_start = items.get(line_start).filter(|f| hang.opens(f, rtl)).map_or(0.0, |f| f.adv);
         let hung = hung_start + if hang.closes(it, rtl) { w } else { 0.0 };
         if let Some(maxw) = wrap_of(para, line_in_para)
-            && i > line_start
+            && let Some(first) = first_shown.filter(|f| *f >= line_start)
             && !it.is_space()
             && !it.is_hidden()
         {
@@ -956,8 +977,9 @@ fn break_lines(
                 Some(false) if !any_width && width > room * SAVED_LINE_SLACK + 1.0 => return None,
                 Some(false) => None,
                 None => (width > room + 1e-6).then(|| {
-                    let brk = last_break.filter(|b| *b >= line_start).map_or_else(|| emergency_break(items, line_start, i), |b| b + 1);
-                    safe_break_index(items, chars, cluster_start, line_start, brk)
+                    let brk = last_break.filter(|b| *b >= line_start).map_or_else(|| emergency_break(items, first, i), |b| b + 1);
+                    let brk = safe_break_index(items, chars, cluster_start, first, brk);
+                    break_without_hyphen(items, line_start, brk, |it, x| hyphen_fits(it, x, maxw - line_indent + hung_start, hang, rtl))
                 }),
             };
             if let Some(brk) = brk {
@@ -972,12 +994,14 @@ fn break_lines(
             }
         }
         x += w;
-        // A soft hyphen breaks the line only where its hyphen still fits.
-        let fits = it.hyphen.is_none_or(|(_, adv)| {
-            let hung = hung_start + if hang.closes(it, rtl) { adv } else { 0.0 };
-            wrap_of(para, line_in_para).is_none_or(|maxw| x + adv <= maxw - line_indent + hung + 1e-6)
-        });
-        if fits && items.get(i + 1).is_some_and(|next| policy.allows(it, next)) {
+        if !it.is_hidden() && first_shown.is_none_or(|f| f < line_start) {
+            first_shown = Some(i);
+        }
+        // A soft hyphen breaks the line only after text and where its hyphen still fits.
+        let ends = it.hyphen.is_none()
+            || (first_shown.is_some_and(|f| f >= line_start)
+                && wrap_of(para, line_in_para).is_none_or(|maxw| hyphen_fits(it, x, maxw - line_indent + hung_start, hang, rtl)));
+        if ends && items.get(i + 1).is_some_and(|next| policy.allows(it, next)) {
             last_break = Some(i);
         }
         i += 1;
@@ -1362,18 +1386,26 @@ fn condense_ellipsis(out: &mut TextLayout, width: f64) {
 }
 
 /// Take the hyphen off the last line shown when text was cut after it: the ellipsis says that the
-/// word goes on.
+/// word goes on. What stands to its right (right to left, the whole line) closes up.
 fn drop_end_hyphen(out: &mut TextLayout, lines: &[LineRange], items: &[Item]) {
     let end = out.lines.len().checked_sub(1).and_then(|li| lines.get(li)).and_then(|l| items.get(l.1.checked_sub(1)?));
     let Some(line) = out.lines.last_mut() else { return };
     line.splits_word = false;
-    if let Some(it) = end.filter(|it| it.hyphen.is_some() && it.gid != 0)
-        && !line.rtl
-        && line.glyph_end == out.glyphs.len()
-        && out.glyphs.last().is_some_and(|g| g.char_start == it.char_start && g.char_end > g.char_start)
-    {
-        out.glyphs.pop();
-        line.glyph_end = out.glyphs.len();
+    let Some(it) = end.filter(|it| it.hyphen.is_some() && it.gid != 0) else { return };
+    let glyphs = out.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or(&[]);
+    let Some(at) = glyphs.iter().position(|g| g.char_start == it.char_start && g.char_end > g.char_start) else { return };
+    let hyphen = out.glyphs.remove(line.glyph_start + at);
+    line.glyph_end -= 1;
+    for g in out.glyphs.get_mut(line.glyph_start..line.glyph_end).unwrap_or(&mut []).iter_mut().filter(|g| g.x > hyphen.x) {
+        shift_glyph(g, -hyphen.advance);
+    }
+}
+
+/// Move `g` by `dx` along its line; a condensed glyph's warp moves with it.
+fn shift_glyph(g: &mut Glyph, dx: f64) {
+    g.x += dx;
+    if g.warp != Affine::IDENTITY {
+        g.warp = Affine::translate((dx, 0.0)) * g.warp * Affine::translate((-dx, 0.0));
     }
 }
 
@@ -1481,11 +1513,7 @@ fn finish_layout(out: &mut TextLayout, finish: LayoutFinish<'_>) {
         if dx != 0.0 {
             let (gs, ge) = (line.glyph_start, line.glyph_end);
             for g in out.glyphs.get_mut(gs..ge).unwrap_or(&mut []) {
-                g.x += dx;
-                // A condensed glyph's warp moves with it.
-                if g.warp != Affine::IDENTITY {
-                    g.warp = Affine::translate((dx, 0.0)) * g.warp * Affine::translate((-dx, 0.0));
-                }
+                shift_glyph(g, dx);
             }
             if let Some(l) = out.lines.get_mut(li) {
                 l.x = dx;
@@ -2408,12 +2436,21 @@ impl TextLayout {
         }
     }
 
+    /// Whether char `k` is the last of `line` and has a glyph there: a soft hyphen that shows its hyphen.
+    fn ends_drawn(&self, line: &Line, k: usize) -> bool {
+        k + 1 == line.char_end && self.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or(&[]).iter().any(|g| g.char_start == k && g.char_end > k)
+    }
+
+    /// Whether the soft hyphen at char `k` shows a hyphen (a line breaks at it).
+    pub(crate) fn shows_hyphen(&self, k: usize) -> bool {
+        let line = self.lines.partition_point(|l| l.char_end <= k);
+        self.lines.get(line).is_some_and(|l| self.ends_drawn(l, k))
+    }
+
     /// The chars of `range` on `line` as drawn: a soft hyphen is left out, or a hyphen where the line
     /// breaks at it (`chars`: the laid-out text).
     pub fn drawn_text(&self, line: &Line, chars: &[char], range: std::ops::Range<usize>) -> String {
-        let shown = |k: usize| self.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or(&[]).iter().any(|g| g.char_start == k && g.char_end > k);
-        let last = line.char_end.wrapping_sub(1);
-        let drawn = |(k, &c): (usize, &char)| if c != SOFT_HYPHEN { Some(c) } else { (k == last && shown(k)).then_some('-') };
+        let drawn = |(k, &c): (usize, &char)| if c != SOFT_HYPHEN { Some(c) } else { self.ends_drawn(line, k).then_some('-') };
         (range.start..).zip(chars.get(range).unwrap_or(&[])).filter_map(drawn).collect()
     }
 

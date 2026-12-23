@@ -128,9 +128,11 @@ fn unspaced(c: char) -> bool {
 
 /// Whether a line breaking before char `at` splits a word written with spaces round it. A break
 /// beside punctuation (in a URL, say) leaves the words whole, and CJK text has no words to split.
+/// Soft hyphens at the break draw nothing (a line that shows its hyphen splits no word).
 pub(crate) fn inside_word(chars: &[char], at: usize) -> bool {
-    let part = |k: usize| in_word(chars, k) && chars.get(k).is_some_and(|&c| c != SOFT_HYPHEN && !unspaced(c));
-    at.checked_sub(1).is_some_and(part) && part(at)
+    let part = |k: usize| in_word(chars, k) && chars.get(k).is_some_and(|&c| !unspaced(c));
+    let seen = |k: &usize| chars.get(*k).is_some_and(|&c| c != SOFT_HYPHEN);
+    (0..at).rev().find(seen).is_some_and(part) && (at..chars.len()).find(seen).is_some_and(part)
 }
 
 /// The char range of the word char `at` is in.
@@ -286,18 +288,19 @@ pub fn grapheme_step(text: &str, index: usize, forward: bool) -> usize {
 }
 
 /// Where an arrow key moves the caret from char `index`: over one grapheme cluster and the soft
-/// hyphens beside it, which draw nothing, so every press moves the caret on screen.
-pub fn caret_step(text: &str, index: usize, forward: bool) -> usize {
-    let soft = |i: usize| text.chars().skip(i).take_while(|c| *c == SOFT_HYPHEN).count();
+/// hyphens beside it that draw nothing, so every press moves the caret on screen. One that shows a
+/// hyphen in `layout` (a line breaks at it) is a step of its own.
+pub fn caret_step(text: &str, index: usize, forward: bool, layout: Option<&crate::TextLayout>) -> usize {
     if !text.contains(SOFT_HYPHEN) {
         return grapheme_step(text, index, forward);
     }
+    let hidden = |k: usize, c: char| c == SOFT_HYPHEN && layout.is_none_or(|l| !l.shows_hyphen(k));
     if forward {
-        let next = grapheme_step(text, index + soft(index), true);
-        return next + soft(next);
+        let past = |i: usize| i + text.chars().enumerate().skip(i).take_while(|&(k, c)| hidden(k, c)).count();
+        return past(grapheme_step(text, past(index), true));
     }
-    let before: Vec<char> = text.chars().take(index).collect();
-    grapheme_step(text, before.len() - before.iter().rev().take_while(|c| **c == SOFT_HYPHEN).count(), false)
+    let before: Vec<(usize, char)> = text.chars().enumerate().take(index).collect();
+    grapheme_step(text, before.len() - before.iter().rev().take_while(|&&(k, c)| hidden(k, c)).count(), false)
 }
 
 /// The start of the text deleted by Backspace at char `index`.

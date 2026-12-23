@@ -117,8 +117,8 @@ fn carets_and_selections_pass_over_soft_hyphens() {
     let end = one.caret(t.characters.chars().count()).0;
     assert!(one.selection_rects(4, 7).iter().all(|r| r.x1 < end), "a selection over one stays by its letters");
     // Arrows go over it in one press, both ways.
-    assert_eq!([caret_step(SOFT, 4, true), caret_step(SOFT, 5, true), caret_step(SOFT, 6, true)], [6, 7, 7]);
-    assert_eq!([caret_step(SOFT, 7, false), caret_step(SOFT, 6, false), caret_step(SOFT, 5, false)], [6, 4, 4]);
+    assert_eq!([caret_step(SOFT, 4, true, None), caret_step(SOFT, 5, true, None), caret_step(SOFT, 6, true, None)], [6, 7, 7]);
+    assert_eq!([caret_step(SOFT, 7, false, None), caret_step(SOFT, 6, false, None), caret_step(SOFT, 5, false, None)], [6, 4, 4]);
     // Backspace and Delete still take it alone.
     assert_eq!((backspace_step(SOFT, 6), grapheme_step(SOFT, 5, true)), (5, 6));
     // Where the line breaks, the caret before the soft hyphen is before the drawn hyphen.
@@ -126,6 +126,42 @@ fn carets_and_selections_pass_over_soft_hyphens() {
     let hyphen = &l.glyphs[l.lines[0].glyph_end - 1];
     assert_eq!(l.caret(5), (hyphen.x, 0));
     assert_eq!(l.caret(6).1, 1);
+    // A drawn hyphen is a step of its own.
+    let step = |i: usize, forward: bool| caret_step(SOFT, i, forward, Some(&l));
+    assert_eq!([step(4, true), step(5, true), step(6, false), step(5, false)], [5, 6, 5, 4]);
+}
+
+/// Where not even one letter and its hyphen fit, the line ends without the hyphen and says so.
+#[test]
+fn a_hyphen_that_never_fits_is_not_drawn() {
+    if !have_fonts() {
+        return;
+    }
+    for s in ["i\u{AD}wide", "i\u{AD}\u{AD}wide", "i\u{301}\u{AD}wide"] {
+        let t = wrapping(s);
+        let w = width("i") + 0.5;
+        let l = layout(&t, Some(w), None);
+        assert!(l.lines[0].width <= w && l.lines[0].splits_word, "{s:?}: {:?}", l.lines[0]);
+        assert!(drawn(&t, &l).iter().all(|line| !line.is_empty() && !line.contains('-')), "{s:?}: {:?}", drawn(&t, &l));
+        let chars: Vec<char> = s.chars().collect();
+        assert_eq!(l.split_words(&chars), vec![0..chars.len()], "{s:?}");
+    }
+}
+
+/// A soft hyphen that draws nothing makes no line of its own, however narrow the box.
+#[test]
+fn a_leading_soft_hyphen_makes_no_blank_line() {
+    if !have_fonts() {
+        return;
+    }
+    for (plain, soft) in [("W", "\u{AD}W"), ("WW", "\u{AD}\u{AD}WW"), ("a W", "a \u{AD}W")] {
+        for w in [1.0, width("W") * 0.5] {
+            let (a, b) = (wrapping(plain), wrapping(soft));
+            let (la, lb) = (layout(&a, Some(w), None), layout(&b, Some(w), None));
+            assert_eq!(drawn(&a, &la), drawn(&b, &lb), "{soft:?} {w}");
+            assert_eq!(la.height, lb.height, "{soft:?} {w}");
+        }
+    }
 }
 
 #[test]
@@ -139,6 +175,28 @@ fn an_ellipsis_replaces_the_hyphen() {
     let l = layout(&t, Some(width("Donau-") + 1.0), Some(500.0));
     assert!(l.truncated && l.lines.len() == 1 && !l.lines[0].splits_word);
     assert!(!drawn(&t, &l)[0].contains('-'), "{:?}", drawn(&t, &l));
+}
+
+/// Right to left, the hyphen is at the line's left end: the ellipsis replaces it there too, and the
+/// letters close up.
+#[test]
+fn an_ellipsis_replaces_the_hyphen_right_to_left() {
+    if !have_fonts() {
+        return;
+    }
+    let mut t = wrapping("שלום\u{AD}עולםעולם");
+    // Room for the hyphen and an ellipsis of any font.
+    let w = width("שלום-") + 24.0;
+    let whole = layout(&t, Some(w), None);
+    assert!(whole.lines[0].rtl && drawn(&t, &whole)[0].ends_with('-'), "{:?}", drawn(&t, &whole));
+    t.auto_resize = TextAutoResize::Truncate;
+    t.max_lines = 1;
+    let l = layout(&t, Some(w), Some(500.0));
+    assert!(l.truncated && l.lines.len() == 1);
+    assert!(l.glyphs.iter().all(|g| g.char_start != 4 || g.char_end == g.char_start), "no hyphen beside the ellipsis");
+    assert_eq!(l.glyphs.len(), 5, "four letters and the ellipsis");
+    let left = l.glyphs.iter().map(|g| g.x).fold(f64::INFINITY, f64::min);
+    assert!(left.abs() < 0.01, "the letters close up: {left}");
 }
 
 #[test]
