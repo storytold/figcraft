@@ -574,7 +574,7 @@ impl FigApp {
             .active_read_only()
             .or_else(|| self.session.ds().is_ok_and(|ds| ds.preview.is_some()).then_some(figcraft_engine::PREVIEW_READ_ONLY));
         if let Some(why) = reason {
-            self.toast(tr(why));
+            self.toast_reason(why);
         }
         reason.is_some()
     }

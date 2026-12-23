@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use super::{
     Access, Action, AdminReply, BLOCKED, Change, Entry, FILES, FileInfo, FileRow, HostInfo, Instant, IpAddr, KEY_ONLY, LINKS, LOG, LOG_HEADER,
     MAX_BLOCKED, MAX_OWNED, MAX_PARKED, MAX_PARKED_BYTES, MAX_REPORTS, META, Meta, NewLink, OpenFile, OwnedFile, PARK_FOR, Parked, REPORTS, Replica,
@@ -8,6 +10,10 @@ use super::{
 impl Store {
     /// Keep a document (its snapshot) as a new file with an edit link and a view link.
     pub fn publish(&mut self, name: &str, snapshot: &[Change]) -> Result<(FileInfo, NewLink, NewLink), String> {
+        self.publish_snapshot(name, Cow::Borrowed(snapshot))
+    }
+
+    pub(super) fn publish_snapshot(&mut self, name: &str, snapshot: Cow<'_, [Change]>) -> Result<(FileInfo, NewLink, NewLink), String> {
         self.keep(name, snapshot, None, false, &|_| Ok(())).map(|(info, edit, view, _)| (info, edit, view))
     }
 
@@ -18,7 +24,7 @@ impl Store {
         if !self.cfg.hosting.team_publish {
             return Err(KEY_ONLY.into());
         }
-        let (info, edit, view, owner) = self.keep(name, snapshot, None, true, &|_| Ok(()))?;
+        let (info, edit, view, owner) = self.keep(name, Cow::Borrowed(snapshot), None, true, &|_| Ok(()))?;
         Ok((info, edit, view, owner.unwrap_or_default()))
     }
 
@@ -82,7 +88,7 @@ impl Store {
             }
             Ok(())
         };
-        let (info, edit, view, owner) = self.keep(name, snapshot, Some(ip), false, &fits)?;
+        let (info, edit, view, owner) = self.keep(name, Cow::Borrowed(snapshot), Some(ip), false, &fits)?;
         Ok((info, edit, view, owner.unwrap_or_default()))
     }
 
@@ -92,7 +98,7 @@ impl Store {
     fn keep(
         &mut self,
         name: &str,
-        snapshot: &[Change],
+        snapshot: Cow<'_, [Change]>,
         ip: Option<IpAddr>,
         team: bool,
         fits: &dyn Fn(u64) -> Result<(), String>,
@@ -103,11 +109,11 @@ impl Store {
         if let Some(why) = self.low_disk() {
             return Err(why);
         }
-        let replica = Replica::from_snapshot(snapshot.to_vec()).map_err(|e| format!("the file couldn't be read: {e}"))?;
+        let replica = Replica::from_snapshot(snapshot.into_owned()).map_err(|e| format!("the file couldn't be read: {e}"))?;
         if replica.document().node_count() > self.cfg.core.max_nodes {
             return Err(format!("the file has more than {} layers", self.cfg.core.max_nodes));
         }
-        let mut doc = replica.document().clone();
+        let mut doc = replica.into_document();
         // The name the file keeps, whichever one it comes from, is cleaned.
         let name = match clean_name(name) {
             n if n.is_empty() => clean_name(&doc.name),
@@ -116,7 +122,9 @@ impl Store {
         doc.name = name.clone();
         let server = Server::new(doc, "", self.cfg.core);
         let state = server.state().map_err(|e| e.to_string())?;
+        drop(server);
         let bytes = disk::encode_snapshot(1, &state)?;
+        drop(state);
         if bytes.len() as u64 > self.cfg.max_file_bytes {
             return Err(format!("the file is {} MiB; this server keeps files up to {} MiB", bytes.len() >> 20, self.cfg.max_file_bytes >> 20));
         }

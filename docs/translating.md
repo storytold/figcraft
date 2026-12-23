@@ -38,6 +38,15 @@ maintainer changes its status.
   `[menu]`, the few menu items the main menu words differently from the command (the Select matching
   submenu's "Fill" for "Select same fill"). Command ids, the CLI, MCP and control-channel output stay
   English.
+- **`[engine]`** translates the engine's refusals that the app shows as toasts (a board command on
+  a design file, prototyping or Developer Mode on a board, an edit of a library copy, a view-only or
+  comment-only live file, a file being published, an earlier version on the canvas) by stable key:
+  `"live.viewOnly" = "…"`. The keys and their English text are `MESSAGES` in
+  `crates/engine/src/error.rs`; `en.toml` has no `[engine]` table, since English comes from the
+  engine. The toast wraps the reason in the `[ui]` strings
+  ``"command `{command}` is not available right now: {why}"`` and, for a step of a batch,
+  `"step {step}: {why}"`. A key a catalog lacks reads the engine's English; the CLI, MCP and the
+  control channel (`lastError` and the notifications in `ui.inspect` too) always read English.
 - `[meta] name` is the language's own name (the picker shows it untranslated); `[meta] status` marks
   a draft (the Preferences window says so).
 - A **regional overlay** (`es-419.toml`: a code with a region whose language has a catalog) lists

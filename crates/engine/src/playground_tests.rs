@@ -133,3 +133,33 @@ fn what_is_no_component_or_no_value_is_refused() {
     }
     assert!(Arc::ptr_eq(&before, &s.ds().unwrap().doc));
 }
+
+#[test]
+fn a_connected_component_shows_its_snippet_with_the_tried_values() {
+    let mut s = Session::new();
+    let (set, inst) = button(&mut s);
+    let template = "<Button state={State} icon={Icon}>{Label}</Button>";
+    run(&mut s, "codeConnect.set", json!({"id": set, "importPath": "@acme/ui", "name": "Button", "template": template}));
+    let swift = "Button(state: {State}, icon: {Icon ? \".on\" : \".off\"}, label: {Label})";
+    run(&mut s, "codeConnect.set", json!({"id": set, "language": "swiftui", "importPath": "AcmeUI", "template": swift}));
+    let (before, undo) = (s.ds().unwrap().doc.clone(), s.undo_depth());
+    let code = |s: &mut Session, target: NodeId, props: Value, lang: &str| {
+        let out = run(s, "component.playground", json!({"id": target, "properties": props, "language": lang}));
+        assert_eq!(out["connected"], lang != "compose", "{lang}");
+        out["code"].as_str().unwrap().to_string()
+    };
+    let react = |body: &str| format!("import {{ Button }} from \"@acme/ui\";\n\n{body}\n");
+    // The instance as it is, then each tried value changing the snippet: never generated code.
+    assert_eq!(code(&mut s, inst, json!({}), "react"), react("<Button state=\"Rest\" icon={true}>{\"Buy\"}</Button>"));
+    assert_eq!(code(&mut s, inst, json!({"State": "Hover"}), "react"), react("<Button state=\"Hover\" icon={true}>{\"Buy\"}</Button>"));
+    let tried = code(&mut s, inst, json!({"State": "Hover", "Icon": false, "Label": "Pay now"}), "react");
+    assert_eq!(tried, react("<Button state=\"Hover\" icon={false}>{\"Pay now\"}</Button>"));
+    // From the set too. Values are escaped for the language, never run.
+    let odd = code(&mut s, set, json!({"Label": "{x} \"q\" </Button>"}), "react");
+    assert!(odd.contains("{\"{x} \\\"q\\\" </Button>\"}</Button>"), "{odd}");
+    let sw = code(&mut s, set, json!({"Icon": false, "Label": "Say \"hi\""}), "swiftui");
+    assert_eq!(sw, "import AcmeUI\n\nButton(state: .rest, icon: .off, label: \"Say \\\"hi\\\"\")\n");
+    // A language it isn't connected in stays generated.
+    assert!(code(&mut s, inst, json!({"Label": "Pay now"}), "compose").contains("@Composable"));
+    assert!(Arc::ptr_eq(&before, &s.ds().unwrap().doc) && undo == s.undo_depth());
+}

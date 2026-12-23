@@ -3579,6 +3579,7 @@ dependencies = [
  "toml",
  "wat",
  "web-time",
+ "zip",
 ]
 
 [[package]]
