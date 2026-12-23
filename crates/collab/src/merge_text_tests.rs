@@ -463,3 +463,64 @@ fn a_paragraph_one_side_deleted_and_the_other_listed_conflicts() {
     assert_eq!(t.characters, "A\nB\nC");
     assert_eq!((list_of(t, "A"), list_of(t, "B"), list_of(t, "C")), (ListStyle::None, ListStyle::Numbered, ListStyle::None));
 }
+
+#[test]
+fn keeping_a_paragraph_one_side_deleted_keeps_that_sides_other_edits() {
+    // The branch retypes "A" as "X" and deletes "B"; main numbers B. Keeping B keeps X too.
+    let (base, mut branch, mut main, id) = files_with(TextData::new("A\nB\nC"));
+    edit(&mut branch, id, |t| {
+        t.replace_range(2, 4, "");
+        t.replace_range(0, 1, "X");
+    });
+    edit(&mut main, id, |t| t.set_para_lists(2, 3, |pl| pl.list = ListStyle::Numbered));
+    let p = plan(&base, &branch, &main).unwrap();
+    let key = Key::Field(id, Prop::Kind, "paragraph_2".into());
+    assert_eq!(p.conflicts.iter().map(|c| &c.key).collect::<Vec<_>>(), [&key]);
+    let (doc, _) = p.merge(&main, Side::Branch, &|_| Some(Side::Branch)).unwrap();
+    assert_eq!(text(&doc, id).characters, "X\nC");
+    let (doc, _) = p.merge(&main, Side::Branch, &|_| Some(Side::Main)).unwrap();
+    let t = text(&doc, id);
+    assert_eq!((t.characters.as_str(), list_of(t, "B"), list_of(t, "X")), ("X\nB\nC", ListStyle::Numbered, ListStyle::None));
+}
+
+#[test]
+fn paragraphs_one_edit_deleted_together_are_one_choice() {
+    // The branch deletes "B" and "C" in one edit; main numbers both. One choice decides both.
+    let (base, mut branch, mut main, id) = files_with(TextData::new("A\nB\nC\nD"));
+    edit(&mut branch, id, |t| t.replace_range(2, 6, ""));
+    edit(&mut main, id, |t| t.set_para_lists(2, 5, |pl| pl.list = ListStyle::Numbered));
+    let p = plan(&base, &branch, &main).unwrap();
+    assert_eq!(p.conflicts.len(), 1, "{:?}", p.conflicts);
+    let (doc, _) = p.merge(&main, Side::Branch, &|_| Some(Side::Branch)).unwrap();
+    assert_eq!(text(&doc, id).characters, "A\nD");
+    let (doc, _) = p.merge(&main, Side::Branch, &|_| Some(Side::Main)).unwrap();
+    let t = text(&doc, id);
+    assert_eq!(t.characters, "A\nB\nC\nD");
+    let lists = [list_of(t, "A"), list_of(t, "B"), list_of(t, "C"), list_of(t, "D")];
+    assert_eq!(lists, [ListStyle::None, ListStyle::Numbered, ListStyle::Numbered, ListStyle::None]);
+}
+
+#[test]
+fn a_paragraph_both_sides_typed_alike_merges_against_the_one_it_was_typed_in() {
+    // "B" is numbered, so a paragraph typed after it starts numbered. Both append "C"; the branch
+    // takes C out of the list and main makes it pretty: C ends plain and pretty.
+    let mut t = TextData::new("A\nB");
+    t.set_para_lists(2, 3, |pl| pl.list = ListStyle::Numbered);
+    let (base, mut branch, mut main, id) = files_with(t);
+    edit(&mut branch, id, |t| {
+        t.replace_range(3, 3, "\nC");
+        t.set_para_lists(4, 5, |pl| pl.list = ListStyle::None);
+    });
+    edit(&mut main, id, |t| {
+        t.replace_range(3, 3, "\nC");
+        t.set_para_wrap_styles(4, 5, WrapStyle::Pretty);
+    });
+    assert_eq!(list_of(text(&main, id), "C"), ListStyle::Numbered, "typed C copies B's list");
+    let p = plan(&base, &branch, &main).unwrap();
+    assert!(p.conflicts.is_empty(), "{:?}", p.conflicts);
+    for (into, from) in [(&main, Side::Branch), (&branch, Side::Main)] {
+        let (doc, _) = p.merge(into, from, &|_| None).unwrap();
+        let t = text(&doc, id);
+        assert_eq!((list_of(t, "B"), list_of(t, "C"), t.para_wrap_style(2)), (ListStyle::Numbered, ListStyle::None, WrapStyle::Pretty));
+    }
+}
