@@ -304,6 +304,7 @@ impl Session {
             }
         }
         cmd::facilitate::keep(&before, &mut ds.doc);
+        let step = e.footprint.clone();
         let other = HistoryEntry { label: e.label, doc: before, selection: ds.selection.clone(), page: ds.page, footprint: e.footprint };
         if back {
             ds.history.redo.push(other);
@@ -320,6 +321,12 @@ impl Session {
                 doc.node(*id)
                     .is_some_and(|n| matches!(n.kind, figcraft_doc::NodeKind::Component { .. } | figcraft_doc::NodeKind::ComponentSet { .. }))
             });
+            // A cut undone left its mains in their library: pasting them is no longer a move.
+            if self.clipboard.undone_cut.is_none() && self.clipboard.moved_components.iter().any(|m| doc.contains(m.root)) {
+                self.clipboard.undone_cut = Some(step);
+            }
+        } else if !back && self.clipboard.source_doc == uid && self.clipboard.undone_cut.as_ref().is_some_and(|cut| Arc::ptr_eq(cut, &step)) {
+            self.clipboard.undone_cut = None;
         }
         Ok(true)
     }

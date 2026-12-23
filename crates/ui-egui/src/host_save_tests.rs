@@ -75,7 +75,7 @@ fn without_a_host_file_or_for_a_copy_format_save_is_a_save_as() {
 /// the files it was handed wait here; exports still arrive as plain downloads.
 #[derive(Default)]
 struct Confirming {
-    documents: std::rc::Rc<std::cell::RefCell<Vec<(String, figcraft_engine::cmd::file::FileSnapshot)>>>,
+    documents: Documents,
     downloads: Saved,
     owner: Owner,
 }
@@ -88,8 +88,8 @@ impl Services for Confirming {
         self.downloads.lock().unwrap().push(name.to_string());
         true
     }
-    fn deliver_document(&mut self, name: &str, _bytes: &[u8], file: figcraft_engine::cmd::file::FileSnapshot) -> crate::Delivery {
-        self.documents.borrow_mut().push((name.to_string(), file));
+    fn deliver_document(&mut self, name: &str, _bytes: &[u8], file: figcraft_engine::cmd::file::FileSnapshot, save_as: bool) -> crate::Delivery {
+        self.documents.borrow_mut().push((name.to_string(), file, save_as));
         crate::Delivery::Pending
     }
     fn host_file(&self, doc: u64) -> Option<String> {
@@ -97,7 +97,7 @@ impl Services for Confirming {
     }
 }
 
-type Documents = std::rc::Rc<std::cell::RefCell<Vec<(String, figcraft_engine::cmd::file::FileSnapshot)>>>;
+type Documents = std::rc::Rc<std::cell::RefCell<Vec<(String, figcraft_engine::cmd::file::FileSnapshot, bool)>>>;
 
 fn confirming() -> (FigApp, Documents, Saved) {
     let host = Confirming::default();
@@ -114,6 +114,19 @@ fn toast(app: &FigApp) -> String {
 }
 
 #[test]
+fn save_as_command_requests_a_new_file_even_when_the_name_matches() {
+    let (mut app, documents, _) = confirming();
+    app.session.doc_mut().unwrap().name = "client".into();
+    for (command, save_as) in [("file.saveAs", true), ("file.save", false)] {
+        crate::menus::invoke(&mut app, command);
+        let (name, file, requested) = documents.borrow_mut().pop().unwrap();
+        assert_eq!(name, "client.figcraft");
+        assert_eq!(requested, save_as);
+        app.document_stored(&name, file);
+    }
+}
+
+#[test]
 fn a_save_the_host_has_not_confirmed_keeps_the_unsaved_changes() {
     let (mut app, documents, downloads) = confirming();
     app.save_as_dialog();
@@ -121,7 +134,7 @@ fn a_save_the_host_has_not_confirmed_keeps_the_unsaved_changes() {
     assert!(downloads.lock().unwrap().is_empty(), "not as a plain download");
     assert!(app.session.ds().unwrap().is_dirty(), "nothing is saved until the host says so");
     assert!(!toast(&app).starts_with("Saved"), "the user isn't told it is saved yet: {}", toast(&app));
-    let (name, file) = documents.borrow_mut().remove(0);
+    let (name, file, _) = documents.borrow_mut().remove(0);
     app.document_stored(&name, file);
     assert!(!app.session.ds().unwrap().is_dirty());
     assert_eq!(toast(&app), "Saved Original.figcraft");
@@ -132,7 +145,7 @@ fn edits_made_before_the_host_confirms_stay_unsaved() {
     let (mut app, documents, _) = confirming();
     app.save_as_dialog();
     app.session.execute("shape.rectangle", &json!({"x": 20, "y": 0, "width": 10, "height": 10})).unwrap();
-    let (name, file) = documents.borrow_mut().remove(0);
+    let (name, file, _) = documents.borrow_mut().remove(0);
     app.document_stored(&name, file);
     assert!(app.session.ds().unwrap().is_dirty(), "the second rectangle never reached the host");
 }
@@ -141,7 +154,7 @@ fn edits_made_before_the_host_confirms_stay_unsaved() {
 fn a_save_the_host_did_not_store_stays_unsaved_and_says_why() {
     let (mut app, documents, _) = confirming();
     app.save_as_dialog();
-    let (name, _file) = documents.borrow_mut().remove(0);
+    let (name, _file, _) = documents.borrow_mut().remove(0);
     app.document_not_stored(&name, "you can only view this file");
     assert!(app.session.ds().unwrap().is_dirty());
     let error = app.ui.last_error.clone().unwrap_or_default();
@@ -174,7 +187,7 @@ fn a_host_confirmed_save_says_when_its_font_record_may_be_incomplete() {
         s.doc_mut().unwrap().get_mut(text).unwrap().bound.insert(key.into(), id);
     }
     app.save_as_dialog();
-    let (name, file) = documents.borrow_mut().remove(0);
+    let (name, file, _) = documents.borrow_mut().remove(0);
     app.document_stored(&name, file);
     assert!(toast(&app).starts_with("Saved Original.figcraft. Some fonts may be missing"), "{}", toast(&app));
 }
@@ -207,7 +220,7 @@ fn a_programmatic_save_the_host_must_confirm_is_pending() {
     assert_eq!(documents.borrow()[0].0, "client.figcraft");
     assert!(downloads.lock().unwrap().is_empty());
     assert!(app.session.ds().unwrap().is_dirty(), "nothing is saved until the host says so");
-    let (name, file) = documents.borrow_mut().remove(0);
+    let (name, file, _) = documents.borrow_mut().remove(0);
     app.document_stored(&name, file);
     assert!(!app.session.ds().unwrap().is_dirty());
 }

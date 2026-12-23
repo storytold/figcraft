@@ -335,3 +335,83 @@ fn deleting_local_variables_reaches_library_copies_using_them() {
     let e = s.execute("node.set", &json!({"ids": [f], "props": {"opacity": 0.5}})).unwrap_err();
     assert!(e.to_string().contains("can't be edited"), "{e}");
 }
+
+/// The names and values (default mode) of `collection`'s variables in the active file.
+fn values_of(s: &Session, collection: &str) -> Vec<(String, Option<figcraft_doc::VariableValue>)> {
+    let vars = &s.doc().unwrap().variables;
+    let c = vars.collection(collection).unwrap();
+    vars.variables.iter().filter(|v| v.collection == c.id).map(|v| (v.name.clone(), v.values.get(&c.modes[0].id).cloned())).collect()
+}
+
+#[test]
+fn copied_variables_paste_into_another_files_collection_as_one_undo_step() {
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "Source", "modes": ["Value"]}));
+    ex(&mut s, "variable.create", json!({"collection": "Source", "name": "space / small", "type": "number", "value": 8}));
+    ex(&mut s, "variable.create", json!({"collection": "Source", "name": "skipped", "type": "boolean", "value": true}));
+    ex(&mut s, "variable.create", json!({"collection": "Source", "name": "brand", "type": "color", "value": "#0D99FF"}));
+    let source = values_of(&s, "Source");
+    // Two nonadjacent variables, the one between them left out.
+    let text = ex(&mut s, "variable.copy", json!({"variables": ["space / small", "brand"]}))["text"].clone();
+    ex(&mut s, "file.new", json!({"name": "Other"}));
+    ex(&mut s, "variable.createCollection", json!({"name": "Target", "modes": ["Value"]}));
+    ex(&mut s, "variable.create", json!({"collection": "Target", "name": "kept", "type": "string", "value": "hi"}));
+    let before = values_of(&s, "Target");
+    let ids = ex(&mut s, "variable.paste", json!({"collection": "Target", "variables": text}))["ids"].clone();
+    assert_eq!(ids.as_array().map(Vec::len), Some(2));
+    let pasted = values_of(&s, "Target");
+    assert_eq!(pasted[1..], [source[0].clone(), source[2].clone()], "exactly the copied pair, with their names and values");
+    assert_eq!(s.doc().unwrap().variables.get("brand").unwrap().kind, figcraft_doc::VariableType::Color);
+    ex(&mut s, "edit.undo", json!({}));
+    assert_eq!(values_of(&s, "Target"), before, "one undo takes the whole paste away");
+    s.active = 0;
+    assert_eq!(values_of(&s, "Source"), source, "the originals stay");
+}
+
+#[test]
+fn paste_uses_the_first_modes_value_when_mode_names_repeat() {
+    let mut s = Session::new();
+    tokens(&mut s);
+    ex(&mut s, "variable.set", json!({"variable": "space/sm", "mode": "Dark", "value": 20}));
+    ex(&mut s, "variable.renameMode", json!({"collection": "Tokens", "mode": "Dark", "name": "Light"}));
+    let text = ex(&mut s, "variable.copy", json!({"variables": ["space/sm"]}))["text"].clone();
+    ex(&mut s, "variable.createCollection", json!({"name": "Target", "modes": ["Contrast"]}));
+    ex(&mut s, "variable.paste", json!({"collection": "Target", "variables": text}));
+    assert_eq!(values_of(&s, "Target"), values_of(&s, "Tokens")[..1]);
+}
+
+#[test]
+fn a_paste_maps_modes_by_name_resolves_aliases_and_renames_a_taken_name() {
+    let mut s = Session::new();
+    tokens(&mut s);
+    ex(&mut s, "variable.set", json!({"variable": "space/md", "mode": "Dark", "value": 20}));
+    ex(&mut s, "variable.create", json!({"collection": "Tokens", "name": "gap", "type": "number", "value": {"alias": "space/md"}}));
+    let text = ex(&mut s, "variable.copy", json!({"variables": ["gap", "space/sm"]}))["text"].clone();
+    ex(&mut s, "variable.createCollection", json!({"name": "Theme", "modes": ["Dark", "Contrast"]}));
+    ex(&mut s, "variable.create", json!({"collection": "Theme", "name": "space/sm", "type": "number", "value": 1}));
+    ex(&mut s, "variable.paste", json!({"collection": "Theme", "variables": text}));
+    let vars = &s.doc().unwrap().variables;
+    let theme = vars.collection("Theme").unwrap();
+    let value = |name: &str, mode: usize| {
+        vars.variables.iter().find(|v| v.collection == theme.id && v.name == name).and_then(|v| v.values.get(&theme.modes[mode].id)).cloned()
+    };
+    use figcraft_doc::VariableValue::Number;
+    // Dark takes the copied Dark value; Contrast, which the copy lacks, the copied default mode's.
+    assert_eq!((value("gap", 0), value("gap", 1)), (Some(Number(20.0)), Some(Number(16.0))), "the alias pastes as the values it showed");
+    assert_eq!(value("space/sm", 0), Some(Number(1.0)), "the variable already there is untouched");
+    assert_eq!(value("space/sm copy", 0), Some(Number(8.0)));
+}
+
+#[test]
+fn a_paste_refuses_text_that_isnt_copied_variables_and_leaves_nothing_of_a_bad_one() {
+    let mut s = Session::new();
+    tokens(&mut s);
+    assert!(s.execute("variable.paste", &json!({"collection": "Tokens", "variables": "{\"name\": \"x\"}"})).is_err());
+    let bad = json!({"figcraftVariables": [
+        {"name": "ok", "type": "number", "default": "Light", "values": {"Light": 1}},
+        {"name": "wrong", "type": "number", "default": "Light", "values": {"Light": "red"}},
+    ]});
+    let count = s.doc().unwrap().variables.variables.len();
+    assert!(s.execute("variable.paste", &json!({"collection": "Tokens", "variables": bad.to_string()})).is_err());
+    assert_eq!(s.doc().unwrap().variables.variables.len(), count);
+}
