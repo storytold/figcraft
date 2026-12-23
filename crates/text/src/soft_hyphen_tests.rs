@@ -122,7 +122,7 @@ fn carets_and_selections_pass_over_soft_hyphens() {
     // Backspace and Delete still take it alone.
     assert_eq!((backspace_step(SOFT, 6), grapheme_step(SOFT, 5, true)), (5, 6));
     // Where the line breaks, the caret before the soft hyphen is before the drawn hyphen.
-    let l = layout(&t, Some(width("schiff-") + 1.0), None);
+    let l = layout(&t, Some(width("Donau-") + 1.0), None);
     let hyphen = &l.glyphs[l.lines[0].glyph_end - 1];
     assert_eq!(l.caret(5), (hyphen.x, 0));
     assert_eq!(l.caret(6).1, 1);
@@ -136,7 +136,7 @@ fn an_ellipsis_replaces_the_hyphen() {
     let mut t = wrapping(SOFT);
     t.auto_resize = TextAutoResize::Truncate;
     t.max_lines = 1;
-    let l = layout(&t, Some(width("schiff-") + 1.0), Some(500.0));
+    let l = layout(&t, Some(width("Donau-") + 1.0), Some(500.0));
     assert!(l.truncated && l.lines.len() == 1 && !l.lines[0].splits_word);
     assert!(!drawn(&t, &l)[0].contains('-'), "{:?}", drawn(&t, &l));
 }
@@ -158,7 +158,10 @@ fn aligned_and_styled_lines_hold_their_hyphen() {
             let l = layout(&t, Some(w), None);
             let hyphens = drawn(&t, &l).iter().filter(|s| s.ends_with('-')).count();
             assert!(hyphens >= 2, "{wrap_style:?} {align:?} {hanging}: {:?}", drawn(&t, &l));
-            let right = l.glyphs.iter().map(|g| g.x + if hanging && g.char_end == g.char_start + 1 { 0.0 } else { g.advance }).fold(0.0, f64::max);
+            // Trailing spaces hang past the edge, as in any text.
+            let chars: Vec<char> = t.characters.chars().collect();
+            let end = |g: &Glyph| g.x + if hanging && chars[g.char_start] == '\u{AD}' { 0.0 } else { g.advance };
+            let right = l.glyphs.iter().filter(|g| chars[g.char_start] != ' ').map(end).fold(0.0, f64::max);
             assert!(right <= w + 0.01, "{wrap_style:?} {align:?} {hanging}: {right} past {w}");
         }
     }
@@ -178,7 +181,7 @@ fn allowed_breaks_split_no_word() {
         ("한국어 문장은 음절 사이에서 줄이 바뀝니다", 60.0),
         (url, width("example/images/") + 1.0),
         ("Nord-Ostsee-Kanal", width("Ostsee-") + 1.0),
-        ("two short words", width("short") + 1.0),
+        ("two short words", width("words") + 1.0),
     ] {
         let l = layout(&wrapping(s), Some(w), None);
         assert!(l.lines.len() > 1, "{s} wraps");
