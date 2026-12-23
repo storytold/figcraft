@@ -579,8 +579,9 @@ pub fn playground_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: Nod
 }
 
 /// Drop the tried values the variant now tried has as another kind of property (variants combined
-/// from separate components can use one name for a text property in one and a slot in another),
-/// so a value meant for the variant before doesn't refuse the new one.
+/// from separate components can use one name for a text property in one and a slot in another) or
+/// refuses (a slot that takes only other components, a text property not listed), so a value meant
+/// for the variant before doesn't refuse the new one.
 fn keep_fitting(
     doc: &Document,
     id: NodeId,
@@ -588,14 +589,20 @@ fn keep_fitting(
     kinds: &std::collections::HashMap<String, String>,
 ) {
     let kind_of = |k: &str| kinds.get(k).map(String::as_str);
-    let variants = values.iter().filter(|(k, _)| kind_of(k) == Some("variant")).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let variants: serde_json::Map<_, _> = values.iter().filter(|(k, _)| kind_of(k) == Some("variant")).map(|(k, v)| (k.clone(), v.clone())).collect();
     let Ok((copy, inst)) = figcraft_engine::playground::build(doc, id, &variants) else { return };
     let props = figcraft_engine::playground::properties(&copy, inst);
     let props = props["properties"].as_array().cloned().unwrap_or_default();
-    values.retain(|k, _| {
+    values.retain(|k, v| {
+        if kind_of(k) == Some("variant") {
+            return true;
+        }
         let mut there = props.iter().filter(|p| p["name"].as_str() == Some(k)).filter_map(|p| p["type"].as_str()).peekable();
         // A name the variant doesn't have keeps its value for the variants that have it.
-        there.peek().is_none() || kind_of(k).is_none_or(|kind| there.any(|t| t == kind))
+        let same_kind = there.peek().is_none() || kind_of(k).is_none_or(|kind| there.any(|t| t == kind));
+        let mut one = variants.clone();
+        one.insert(k.clone(), v.clone());
+        same_kind && figcraft_engine::playground::build(doc, id, &one).is_ok()
     });
 }
 

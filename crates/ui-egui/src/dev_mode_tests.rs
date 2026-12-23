@@ -264,38 +264,65 @@ fn the_playground_slot_menu_searches_and_keeps_what_was_tried_when_a_pick_is_ref
     assert!(shown(&mut u, &before, "Ring") && !shown(&mut u, &before, "Chip"));
 }
 
-#[test]
-fn the_playground_switches_to_a_variant_that_has_a_tried_text_name_as_a_slot() {
-    use crate::component_swap_search_tests::{key, typed};
-    // A "Tile" set whose Kind=Text has a text property "Content" and Kind=Slot a slot "Content",
-    // a "Chip" component, and an instance of Kind=Text.
-    let (mut s, mut comps) = (Session::new(), Vec::new());
-    let chip = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 40, "height": 20, "name": "Chip"})).unwrap());
-    id(&s.execute("component.create", &json!({"ids": [chip]})).unwrap());
-    for (i, kind) in ["Text", "Slot"].into_iter().enumerate() {
-        let f =
-            id(&s.execute("frame.create", &json!({"x": 400 * i, "y": 100, "width": 300, "height": 200, "name": format!("Kind={kind}")})).unwrap());
-        let inner = if kind == "Text" {
-            json!({"text": "Hello", "x": 10, "y": 110, "parent": f})
-        } else {
-            json!({"x": 10, "y": 110, "width": 200, "height": 100, "parent": f, "name": "Content"})
-        };
-        let inner = id(&s.execute(if kind == "Text" { "text.create" } else { "frame.create" }, &inner).unwrap());
-        let c = id(&s.execute("component.create", &json!({"ids": [f]})).unwrap());
-        if kind == "Text" {
-            s.execute("component.addProperty", &json!({"id": c, "name": "Content", "type": "text", "default": "Hello"})).unwrap();
-            s.execute("component.bindProperty", &json!({"id": inner, "property": "Content", "field": "characters"})).unwrap();
-        } else {
-            s.execute("component.makeSlot", &json!({"id": inner})).unwrap();
-        }
-        comps.push(c);
-    }
+/// A component made of a frame "Kind=`kind`" (the `i`th, side by side) holding a text layer, or a
+/// "Content" frame with a rectangle in it when `slot`. Returns (component, inner layer).
+fn tile(s: &mut Session, i: usize, kind: &str, slot: bool) -> (NodeId, NodeId) {
+    let (x, y) = (400 * i, 100);
+    let f = id(&s.execute("frame.create", &json!({"x": x, "y": y, "width": 300, "height": 200, "name": format!("Kind={kind}")})).unwrap());
+    let inner = if slot {
+        let c = id(&s.execute("frame.create", &json!({"x": x + 10, "y": 110, "width": 200, "height": 100, "parent": f, "name": "Content"})).unwrap());
+        s.execute("shape.rectangle", &json!({"x": x + 10, "y": 110, "width": 100, "height": 40, "parent": c})).unwrap();
+        c
+    } else {
+        id(&s.execute("text.create", &json!({"text": "Hello", "x": x + 10, "y": 110, "parent": f})).unwrap())
+    };
+    (id(&s.execute("component.create", &json!({"ids": [f]})).unwrap()), inner)
+}
+
+/// A component "`name`" off to the side.
+fn small_component(s: &mut Session, name: &str, x: i32) -> NodeId {
+    let f = id(&s.execute("frame.create", &json!({"x": x, "y": 0, "width": 40, "height": 20, "name": name})).unwrap());
+    id(&s.execute("component.create", &json!({"ids": [f]})).unwrap())
+}
+
+/// `comps` combined into a "Kind" set, and an instance of the first selected in the Inspect tab.
+fn inspect_variants(mut s: Session, comps: &[NodeId]) -> crate::layers_drag_tests::Ui {
     s.execute("component.combineVariants", &json!({"ids": comps})).unwrap();
     let inst = id(&s.execute("instance.create", &json!({"component": comps[0], "x": 0, "y": 400})).unwrap());
     s.execute("select.set", &json!({"ids": [inst]})).unwrap();
     let mut u = crate::layers_drag_tests::Ui::new(s);
     u.app.ui.right_tab = crate::RightTab::Inspect;
     u.ctx.enable_accesskit();
+    u
+}
+
+/// Pick `option` in the playground's "Kind" variant dropdown.
+fn pick_kind(u: &mut crate::layers_drag_tests::Ui, option: &str) {
+    let before: Vec<Pos2> = tree(u).iter().filter(|n| n.label().is_some()).map(centre).collect();
+    let at = centre(&playground_combo(u, "Kind").expect("the variant dropdown"));
+    click(u, at);
+    let item = tree(u).into_iter().find(|n| n.label() == Some(option) && !before.contains(&centre(n))).expect("the option in the menu");
+    click(u, centre(&item));
+}
+
+/// Whether the playground says a `Content` value was refused.
+fn content_refused(u: &mut crate::layers_drag_tests::Ui) -> bool {
+    tree(u).into_iter().any(|n| n.role() == Role::Status && n.label().is_some_and(|l| l.contains("`Content`")))
+}
+
+#[test]
+fn the_playground_switches_to_a_variant_that_has_a_tried_text_name_as_a_slot() {
+    use crate::component_swap_search_tests::{key, typed};
+    // A "Kind" set whose Kind=Text has a text property "Content" and Kind=Slot a slot "Content",
+    // a "Chip" component, and an instance of Kind=Text.
+    let mut s = Session::new();
+    small_component(&mut s, "Chip", 0);
+    let (text, inner) = tile(&mut s, 0, "Text", false);
+    s.execute("component.addProperty", &json!({"id": text, "name": "Content", "type": "text", "default": "Hello"})).unwrap();
+    s.execute("component.bindProperty", &json!({"id": inner, "property": "Content", "field": "characters"})).unwrap();
+    let (slot, inner) = tile(&mut s, 1, "Slot", true);
+    s.execute("component.makeSlot", &json!({"id": inner})).unwrap();
+    let mut u = inspect_variants(s, &[text, slot]);
     // Try a text on Kind=Text.
     let field = |u: &mut crate::layers_drag_tests::Ui| playground_control(u, Role::TextInput, "Content");
     let at = centre(&field(&mut u).expect("the text field"));
@@ -305,15 +332,8 @@ fn the_playground_switches_to_a_variant_that_has_a_tried_text_name_as_a_slot() {
     let tried = field(&mut u).and_then(|n| n.value().map(str::to_string));
     assert!(tried.as_deref().is_some_and(|v| v.contains("Hi")), "{tried:?}");
     // Switch to Kind=Slot: the text isn't sent to the slot, so the variant is shown.
-    let before: Vec<Pos2> = tree(&mut u).iter().filter(|n| n.label().is_some()).map(centre).collect();
-    let at = centre(&playground_combo(&mut u, "Kind").expect("the variant dropdown"));
-    click(&mut u, at);
-    let item = tree(&mut u).into_iter().find(|n| n.label() == Some("Slot") && !before.contains(&centre(n))).expect("Slot in the menu");
-    click(&mut u, centre(&item));
-    let refused = |u: &mut crate::layers_drag_tests::Ui| {
-        tree(u).into_iter().any(|n| n.role() == Role::Status && n.label().is_some_and(|l| l.contains("`Content`")))
-    };
-    assert!(!refused(&mut u), "nothing refused");
+    pick_kind(&mut u, "Slot");
+    assert!(!content_refused(&mut u), "nothing refused");
     assert_eq!(playground_combo(&mut u, "Kind").unwrap().value(), Some("Slot"));
     // The slot is filled without a reset.
     let at = centre(&playground_combo(&mut u, "Content").expect("the slot dropdown"));
@@ -321,7 +341,62 @@ fn the_playground_switches_to_a_variant_that_has_a_tried_text_name_as_a_slot() {
     typed(&mut u, "chip");
     key(&mut u, Key::Enter);
     assert_eq!(playground_combo(&mut u, "Content").unwrap().value(), Some("Chip"));
-    assert!(!refused(&mut u));
+    assert!(!content_refused(&mut u));
+}
+
+#[test]
+fn the_playground_switches_to_a_variant_whose_slot_refuses_the_tried_component() {
+    use crate::component_swap_search_tests::{key, typed};
+    // Kind=A and Kind=C have a slot "Content" that takes only Chip, Kind=B one that takes only Ring.
+    let mut s = Session::new();
+    let (chip, ring) = (small_component(&mut s, "Chip", 0), small_component(&mut s, "Ring", 60));
+    let comps: Vec<NodeId> = [("A", chip), ("B", ring), ("C", chip)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (kind, only))| {
+            let (c, inner) = tile(&mut s, i, kind, true);
+            s.execute("component.makeSlot", &json!({"id": inner})).unwrap();
+            s.execute("component.editProperty", &json!({"id": c, "name": "Content", "preferred": [only], "preferredOnly": true})).unwrap();
+            c
+        })
+        .collect();
+    let mut u = inspect_variants(s, &comps);
+    let at = centre(&playground_combo(&mut u, "Content").expect("the slot dropdown"));
+    click(&mut u, at);
+    typed(&mut u, "chip");
+    key(&mut u, Key::Enter);
+    assert_eq!(playground_combo(&mut u, "Content").unwrap().value(), Some("Chip"));
+    // Kind=C takes the chip too: it stays.
+    pick_kind(&mut u, "C");
+    assert_eq!(playground_combo(&mut u, "Kind").unwrap().value(), Some("C"));
+    assert_eq!(playground_combo(&mut u, "Content").unwrap().value(), Some("Chip"), "a fitting pick is kept");
+    // Kind=B doesn't: it shows with its default content, nothing refused.
+    pick_kind(&mut u, "B");
+    assert!(!content_refused(&mut u), "nothing refused");
+    assert_eq!(playground_combo(&mut u, "Kind").unwrap().value(), Some("B"));
+    assert_eq!(playground_combo(&mut u, "Content").unwrap().value(), Some("Default content"));
+}
+
+#[test]
+fn the_playground_switches_from_an_empty_slot_to_a_variant_with_an_unlisted_text_of_its_name() {
+    // Kind=Slot has a slot "Content", Kind=Text a text property "Content" bound to no layer.
+    let mut s = Session::new();
+    let (slot, inner) = tile(&mut s, 0, "Slot", true);
+    s.execute("component.makeSlot", &json!({"id": inner})).unwrap();
+    let (text, _) = tile(&mut s, 1, "Text", false);
+    s.execute("component.addProperty", &json!({"id": text, "name": "Content", "type": "text", "default": "Hello"})).unwrap();
+    let mut u = inspect_variants(s, &[slot, text]);
+    // Try the slot empty.
+    let before: Vec<Pos2> = tree(&mut u).iter().filter(|n| n.label().is_some()).map(centre).collect();
+    let at = centre(&playground_combo(&mut u, "Content").expect("the slot dropdown"));
+    click(&mut u, at);
+    let item = tree(&mut u).into_iter().find(|n| n.label() == Some("Empty") && !before.contains(&centre(n))).expect("Empty in the menu");
+    click(&mut u, centre(&item));
+    assert_eq!(playground_combo(&mut u, "Content").unwrap().value(), Some("Empty"));
+    // Kind=Text is shown: the empty slot isn't sent to its text property.
+    pick_kind(&mut u, "Text");
+    assert!(!content_refused(&mut u), "nothing refused");
+    assert_eq!(playground_combo(&mut u, "Kind").unwrap().value(), Some("Text"));
 }
 
 #[test]
