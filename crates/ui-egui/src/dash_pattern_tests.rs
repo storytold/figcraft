@@ -153,8 +153,18 @@ fn a_chosen_list_belongs_to_its_selection() {
 #[test]
 fn a_single_value_pattern_is_the_dash_and_the_gap() {
     let (mut u, r) = scene(json!([5]));
+    // Its dash and gap are equal, so they start linked (#3202): typing one sets both.
+    type_into(&mut u, "stroke_gap", "3");
+    assert_eq!(dashes(&u, r), [3.0, 3.0], "written out as a pair");
+    // The link sits right of the two fields, between their rows.
+    let field = |u: &Ui, id: &str| u.ctx.read_response(Id::unique(id).with("field")).expect("the field shows").rect;
+    let (dash, gap) = (field(&u, "stroke_dash"), field(&u, "stroke_gap"));
+    let link = egui::pos2(dash.max.x + 8.0 + 12.0, (dash.center().y + gap.center().y) / 2.0);
+    u.button(link, true);
+    u.button(link, false);
+    u.frame(vec![]);
     type_into(&mut u, "stroke_gap", "2");
-    assert_eq!(dashes(&u, r), [5.0, 2.0]);
+    assert_eq!(dashes(&u, r), [3.0, 2.0]);
     type_into(&mut u, "stroke_dash", "7");
     assert_eq!(dashes(&u, r), [7.0, 2.0]);
 }

@@ -120,7 +120,18 @@ pub(super) fn css(doc: &Document, id: NodeId) -> String {
     let Some(n) = doc.node(id) else { return String::new() };
     let mut t = Tokens::default();
     let decls = css_decls(doc, n, &mut t, (false, false));
-    format!("/* {} */\n{decls}", n.name.replace("*/", "* /"))
+    format!("/* {} */\n{decls}{}", n.name.replace("*/", "* /"), left_out(n))
+}
+
+/// A comment for each visible effect CSS can't draw and the declarations leave out, so the code
+/// doesn't pass for the whole look (empty when there is none).
+pub(super) fn left_out(n: &Node) -> String {
+    let shaders = n.effects.iter().filter(|e| e.visible && matches!(e.kind, EffectKind::Shader(_))).count();
+    match shaders {
+        0 => String::new(),
+        1 => "/* Shader effect left out: CSS has no generated pattern effect */\n".into(),
+        k => format!("/* {k} shader effects left out: CSS has no generated pattern effect */\n"),
+    }
 }
 
 /// The CSS declarations for `n`'s own look and size, one per line; `hug` leaves out the width

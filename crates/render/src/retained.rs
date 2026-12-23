@@ -51,6 +51,7 @@ struct Frame {
     background: Option<figcraft_color::Color>,
     dots: Option<crate::Dots>,
     dark_sections: bool,
+    live: crate::Live,
     scale: u64,
     /// The view's top-left in device pixels (page origin × scale).
     px: (i64, i64),
@@ -69,20 +70,6 @@ struct Sensitive {
     pattern_sources: Vec<NodeId>,
 }
 
-/// The paints a vector's regions or a text's style and runs draw with besides the layer's own fills.
-pub(crate) fn own_paints(n: &Node) -> impl Iterator<Item = &figcraft_color::Paint> {
-    let regions = match &n.kind {
-        NodeKind::Vector { network } => network.regions.as_slice(),
-        _ => &[],
-    };
-    let text = match &n.kind {
-        NodeKind::Text(t) => Some(t),
-        _ => None,
-    };
-    let styles = text.into_iter().flat_map(|t| std::iter::once(&t.style).chain(t.runs.iter().map(|r| &r.style)));
-    regions.iter().filter_map(|r| r.fills.as_deref()).chain(styles.filter_map(|s| s.fills.as_deref())).flatten()
-}
-
 /// The pattern source `p` draws, when it is a pattern.
 fn pattern_source(p: &figcraft_color::Paint) -> Option<NodeId> {
     match &p.kind {
@@ -94,8 +81,7 @@ fn pattern_source(p: &figcraft_color::Paint) -> Option<NodeId> {
 /// The pattern sources of every paint `n` draws with: its fills and strokes, its vector regions'
 /// own fills and its text runs' own fills.
 pub fn pattern_sources_of(n: &Node) -> impl Iterator<Item = NodeId> + '_ {
-    let more = matches!(n.kind, NodeKind::Vector { .. } | NodeKind::Text(_)).then(|| own_paints(n));
-    n.fills.iter().chain(&n.strokes).filter_map(pattern_source).chain(more.into_iter().flatten().filter_map(pattern_source))
+    n.paints().filter_map(pattern_source)
 }
 
 /// What `n` lends a sibling's edge when the sibling snaps to it, so a frame drawn beside it depends
@@ -405,6 +391,8 @@ impl Retained {
             && last.background == opts.background
             && last.dots == opts.dots
             && last.dark_sections == opts.dark_sections
+            // shortcut: a moving shader redraws the whole view; patch only its layers' areas if playback profiles slow.
+            && last.live == opts.live
             && last.scale == snapped.scale.to_bits()
             && last.pix.width() == snapped.width
             && last.pix.height() == snapped.height
@@ -446,6 +434,7 @@ impl Retained {
             background: opts.background,
             dots: opts.dots,
             dark_sections: opts.dark_sections,
+            live: opts.live,
             scale: view.scale.to_bits(),
             px,
             fonts,
@@ -494,7 +483,8 @@ fn changed_areas(doc: &Document, page: NodeId, id: NodeId, lod: bool, out: &mut 
 
 /// The areas of the ancestors of `id` that a change to it affects, beyond its own.
 fn ancestor_areas(doc: &Document, id: NodeId, lod: bool, out: &mut Vec<Rect>) -> Option<()> {
-    // Ancestors that paint from their children's pixels (booleans, effects, masks): all of them.
+    // Ancestors that paint from their children's pixels (booleans, effects, masks), or draw them
+    // again (repeats): all of them.
     for a in doc.ancestors(id) {
         let Some(an) = doc.node(a) else { break };
         if an.is_page() {
@@ -503,7 +493,7 @@ fn ancestor_areas(doc: &Document, id: NodeId, lod: bool, out: &mut Vec<Rect>) ->
         // Not one whose effects are shadows cast from its outline in this render: what its
         // children paint inside it changes neither the outline nor the shadows.
         let from_pixels = an.effects.iter().any(|e| e.visible) && draw::outline_cast(doc, an, lod).is_none();
-        if matches!(an.kind, NodeKind::BooleanOp { .. }) || an.is_mask || from_pixels {
+        if matches!(an.kind, NodeKind::BooleanOp { .. }) || an.is_mask || from_pixels || doc.shown_repeat(an).is_some() {
             out.push(draw::paint_bounds(doc, a)?);
         }
     }
@@ -552,6 +542,7 @@ fn moved_points_area(before: &Document, after: &Document, page: NodeId, id: Node
             && n.stroke.dashes.is_empty()
             && n.stroke.width_profile.is_none()
             && n.stroke.brush.is_none()
+            && n.stroke.dynamic.is_none()
             && plain(&n.fills)
             && plain(&n.strokes)
             && net.regions.iter().all(|r| r.fills.as_deref().is_none_or(plain))

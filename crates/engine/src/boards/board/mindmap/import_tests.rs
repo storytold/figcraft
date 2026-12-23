@@ -99,7 +99,7 @@ fn three_level_jam() -> Vec<u8> {
 fn topic_node(doc: &Document, text: &str) -> NodeId {
     doc.nodes()
         .find(|n| {
-            n.board == Some(BoardItem::MindNode)
+            matches!(n.board, Some(BoardItem::MindNode { .. }))
                 && n.children.first().and_then(|c| doc.node(*c)).and_then(|c| c.kind.text()).is_some_and(|t| t.characters == text)
         })
         .map(|n| n.id)
@@ -117,7 +117,7 @@ fn an_opened_jam_mind_map_takes_new_nodes() {
     opened.unwrap();
     let doc = s.doc().unwrap();
     assert!(crate::board::is_board(doc));
-    assert_eq!(doc.nodes().filter(|n| n.board == Some(BoardItem::MindNode)).count(), 4);
+    assert_eq!(doc.nodes().filter(|n| matches!(n.board, Some(BoardItem::MindNode { .. }))).count(), 4);
     let branches = doc.nodes().filter(|n| matches!(&n.board, Some(BoardItem::Connector(c)) if c.branch)).count();
     assert_eq!(branches, 3);
     let (plan, design, build) = (topic_node(doc, "Plan"), topic_node(doc, "Design"), topic_node(doc, "Build"));

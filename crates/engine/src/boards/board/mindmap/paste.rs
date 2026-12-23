@@ -80,7 +80,7 @@ pub(in super::super) fn mind_map_paste(s: &mut Session, p: &Value) -> Result<Val
     let text = string(p, "text").ok_or_else(|| bad(cmd, "`text` is the list to paste, one topic a line"))?;
     let doc = s.doc()?;
     let from = id(p, "id").or_else(|| target(s)).ok_or_else(|| EngineError::Disabled(cmd.into(), "select a mind map node first".into()))?;
-    if doc.get(from)?.board != Some(BoardItem::MindNode) {
+    if !matches!(doc.get(from)?.board, Some(BoardItem::MindNode { .. })) {
         return Err(bad(cmd, "that isn't a mind map node"));
     }
     let bs = branches(doc);

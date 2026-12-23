@@ -19,10 +19,17 @@ use super::{INK, Result, Session, bad, boolean, get, id, is_board, num_or, paren
 use crate::EngineError;
 
 mod drag;
+mod fold;
+mod image;
 #[cfg(test)]
 mod import_tests;
 mod outline;
 mod paste;
+pub(super) use fold::mind_map_fold;
+pub use fold::{MindFold, mind_fold, mind_folded_nodes};
+pub(crate) use fold::{hidden_by_fold, set_visible};
+pub use image::{MIND_IMAGE_MAX, mind_has_image, mind_image_of};
+pub(super) use image::{mind_map_image, mind_map_remove_image};
 pub use outline::{OutlineRow, OutlineStep, mind_outline, outline_drop, outline_step};
 pub(super) use outline::{mind_map_move, mind_map_outline};
 pub(super) use paste::mind_map_paste;
@@ -65,7 +72,7 @@ fn make_node(doc: &mut Document, parent: NodeId, at: (f64, f64), text: &str, roo
         n.child_layout.sizing_v = Sizing::Hug;
         n.child_layout.min_w = Some(MIND_MIN_W);
         n.child_layout.min_h = Some(line);
-        n.board = Some(BoardItem::MindNode);
+        n.board = Some(BoardItem::MindNode { folded: false, kept_hidden: BTreeSet::new() });
     })?;
     let label = add_text(doc, frame, text, size, INK, TextAlignH::Left, 1.0)?;
     if let Some(n) = doc.node_mut(label) {
@@ -224,7 +231,7 @@ fn child_side(bs: &[Branch], node: NodeId) -> Grow {
 /// or down, `board.mindMapAdd {side}`): its own branch's way, or for a first node its map's sides
 /// (both ways on both sides). `None` for anything but a mind map node on a board.
 pub fn mind_child_sides(doc: &Document, node: NodeId) -> Option<Vec<&'static str>> {
-    if !is_board(doc) || doc.node(node)?.board != Some(BoardItem::MindNode) {
+    if !is_board(doc) || !matches!(doc.node(node)?.board, Some(BoardItem::MindNode { .. })) {
         return None;
     }
     let bs = branches(doc);
@@ -306,7 +313,7 @@ fn map_root(bs: &[Branch], node: NodeId) -> NodeId {
 
 /// The sides the map of mind map node `node` grows on (one without children: the right).
 pub fn mind_sides(doc: &Document, node: NodeId) -> Option<MindSides> {
-    if !is_board(doc) || doc.node(node)?.board != Some(BoardItem::MindNode) {
+    if !is_board(doc) || !matches!(doc.node(node)?.board, Some(BoardItem::MindNode { .. })) {
         return None;
     }
     let bs = branches(doc);
@@ -338,7 +345,7 @@ pub(super) fn mind_map_layout(s: &mut Session, p: &Value) -> Result<Value> {
     let asked = MindSides::parse(&layout).ok_or_else(|| bad(cmd, format!("`layout` is right, left, both or down, not `{layout}`")))?;
     let doc = s.doc()?;
     let from = id(p, "id").or_else(|| target(s)).ok_or_else(|| EngineError::Disabled(cmd.into(), "select a mind map node first".into()))?;
-    if doc.get(from)?.board != Some(BoardItem::MindNode) {
+    if !matches!(doc.get(from)?.board, Some(BoardItem::MindNode { .. })) {
         return Err(bad(cmd, "that isn't a mind map node"));
     }
     let bs = branches(doc);
@@ -407,20 +414,25 @@ fn set_routing(c: &mut Connector, to: Routing) {
 
 /// The map under `root` laid out now with every node at its `rank` among its siblings: the
 /// normalize pass orders siblings by where they are, which a turn between columns and rows
-/// scrambles. Only the sizes are read from the nodes but the first.
+/// scrambles. Only the sizes are read from the nodes but the first. With a fold in the map, the
+/// whole map is laid out first, so the nodes it hides keep their order for when they show again,
+/// and then the part in sight without them.
 fn lay_out_ranked(doc: &mut Document, root: NodeId, rank: &BTreeMap<NodeId, usize>) {
     let bs = branches(doc);
     let (_, kids) = children_of(&bs);
-    let Some((mut boxes, _)) = map_boxes(doc, root, &kids) else { return };
-    if !layable(doc, &boxes) {
-        return;
-    }
     let down = child_side(&bs, root) == Grow::Down;
-    for b in boxes.iter_mut().skip(1) {
-        let (i, size) = (rank.get(&b.id).copied().unwrap_or(0) as f64, b.rect.size());
-        b.rect = if down { Rect::from_origin_size((i, 0.0), size) } else { Rect::from_center_size((0.0, i), size) };
+    let passes: &[bool] = if fold::folded_away(doc, &bs).is_empty() { &[false] } else { &[true, false] };
+    for &all in passes {
+        let Some((mut boxes, _)) = map_boxes(doc, root, &kids, all) else { return };
+        if !layable(doc, &boxes) {
+            return;
+        }
+        for b in boxes.iter_mut().skip(1) {
+            let (i, size) = (rank.get(&b.id).copied().unwrap_or(0) as f64, b.rect.size());
+            b.rect = if down { Rect::from_origin_size((i, 0.0), size) } else { Rect::from_center_size((0.0, i), size) };
+        }
+        place(doc, &boxes, down);
     }
-    place(doc, &boxes, down);
 }
 
 /// `end`'s side, when it is on a layer.
@@ -496,7 +508,7 @@ fn target(s: &Session) -> Option<NodeId> {
 /// The mind map node `board.mindMapAdd` would add to with no `id` (the UI asks before it binds a key).
 pub fn mind_node_target(s: &Session) -> Option<NodeId> {
     let doc = s.doc().ok()?;
-    target(s).filter(|n| doc.node(*n).is_some_and(|n| n.board == Some(BoardItem::MindNode)))
+    target(s).filter(|n| doc.node(*n).is_some_and(|n| matches!(n.board, Some(BoardItem::MindNode { .. }))))
 }
 
 /// The sibling `dir` places after `node` (1: below, -1: above) among the children of its branch's
@@ -520,7 +532,7 @@ pub(super) fn mind_map_add(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = s.doc()?;
     let from = id(p, "id").or_else(|| target(s)).ok_or_else(|| EngineError::Disabled(cmd.into(), "select a mind map node first".into()))?;
     let n = doc.get(from)?;
-    if n.board != Some(BoardItem::MindNode) {
+    if !matches!(n.board, Some(BoardItem::MindNode { .. })) {
         return Err(bad(cmd, "that isn't a mind map node"));
     }
     let sibling = match string(p, "relation").as_deref() {
@@ -572,6 +584,8 @@ pub(super) fn mind_map_add(s: &mut Session, p: &Value) -> Result<Value> {
         textedit::end(s)?;
     }
     let doc = s.doc_mut()?;
+    // A child of a folded node opens it, so the new node is in sight.
+    fold::unfold_to(doc, &bs, parent);
     let (node, label) = make_node(doc, container, (local.x, local.y), &text, false)?;
     let line = branch(doc, page, parent, node, grow)?;
     s.set_selection(vec![node]);
@@ -647,7 +661,8 @@ fn hangs_under(bs: &[Branch], node: NodeId, top: NodeId) -> bool {
 /// it is ([`laid_out`]). The layers whose places follow are stirred.
 fn regraft(doc: &mut Document, before: &Document, touched: &BTreeSet<NodeId>) -> BTreeSet<NodeId> {
     let mut stirred = BTreeSet::new();
-    let is_node = |doc: &Document, id: NodeId| doc.node(id).is_some_and(|n| n.board == Some(BoardItem::MindNode));
+    // A node a fold hides is neither dropped nor dropped on.
+    let is_node = |doc: &Document, id: NodeId| doc.node(id).is_some_and(|n| n.visible && matches!(n.board, Some(BoardItem::MindNode { .. })));
     for &id in touched {
         let moved = is_node(doc, id) && before.node(id).zip(doc.node(id)).is_some_and(|(b, n)| b.transform != n.transform);
         let Some(mid) = doc.world_bounds(id).map(|r| r.center()).filter(|_| moved) else { continue };
@@ -674,6 +689,8 @@ fn regraft(doc: &mut Document, before: &Document, touched: &BTreeSet<NodeId>) ->
                 set_routing(c, grow.routing());
             }
             stirred.extend([a.parent, onto, id]);
+            // Dropped on a folded node: it opens, so the dropped node stays in sight.
+            fold::unfold_to(doc, &bs, onto);
         }
     }
     stirred
@@ -684,23 +701,25 @@ fn regraft(doc: &mut Document, before: &Document, touched: &BTreeSet<NodeId>) ->
 fn laid_out(doc: &Document, bs: &[Branch], id: NodeId) -> bool {
     let (_, kids) = children_of(bs);
     let root = map_root(bs, id);
-    let Some((boxes, _)) = map_boxes(doc, root, &kids) else { return false };
+    let Some((boxes, _)) = map_boxes(doc, root, &kids, false) else { return false };
     let to = if child_side(bs, root) == Grow::Down { mind_layout_down(&boxes) } else { mind_layout(&boxes) };
     let at = to.into_iter().find(|(n, _)| *n == id).map(|(_, p)| p);
     at.zip(doc.world_bounds(id)).is_some_and(|(p, r)| (p - r.origin()).hypot() <= 1e-6)
 }
 
 /// The boxes of the map under `root`, breadth first (so a parent always comes before its
-/// children), and the connectors that hold it together. `None`: a box is missing, or the map has
-/// more than [`MIND_MAX_NODES`] nodes (it is left as it is).
-fn map_boxes(doc: &Document, root: NodeId, kids: &Children) -> Option<(Vec<MindBox>, Vec<NodeId>)> {
+/// children), and the connectors that hold it together: those in sight, or with `all` those a fold
+/// hides too. `None`: a box is missing, or the map has more than [`MIND_MAX_NODES`] nodes (it is
+/// left as it is).
+fn map_boxes(doc: &Document, root: NodeId, kids: &Children, all: bool) -> Option<(Vec<MindBox>, Vec<NodeId>)> {
     let first = doc.world_bounds(root)?;
     let mut boxes = vec![MindBox { id: root, rect: first, parent: None, left: false }];
     let (mut lines, mut seen) = (Vec::new(), BTreeSet::from([root]));
     let (mut at, mut depths) = (0, vec![0_usize]);
     while let Some(b) = boxes.get(at).copied() {
         let depth = depths.get(at).copied().unwrap_or(MIND_MAX_DEPTH);
-        for k in kids.get(&b.id).filter(|_| depth < MIND_MAX_DEPTH).into_iter().flatten() {
+        let open = all || !fold::is_folded(doc, b.id);
+        for k in kids.get(&b.id).filter(|_| depth < MIND_MAX_DEPTH && open).into_iter().flatten() {
             if !seen.insert(k.child) {
                 continue;
             }
@@ -740,13 +759,16 @@ pub(crate) fn settle_mind_maps(doc: &mut Document, before: &Document, touched: &
     if !is_board(doc) || touched.is_empty() {
         return;
     }
-    // One look at every layer: a board without a branch (nearly all) goes no further.
-    if !doc.nodes().any(|n| matches!(&n.board, Some(BoardItem::Connector(c)) if c.branch)) {
+    // One look at every layer: a board without a branch, before or after the edit (nearly all),
+    // goes no further. One whose last branch just went still shows what a fold hid.
+    let has_branch = |d: &Document| d.nodes().any(|n| matches!(&n.board, Some(BoardItem::Connector(c)) if c.branch));
+    if !has_branch(doc) && !has_branch(before) {
         return;
     }
     let mut stirred = prune_branches(doc, before, touched);
     stirred.extend(regraft(doc, before, touched));
     let bs = branches(doc);
+    stirred.extend(fold::sync_folds(doc, before, &bs));
     if bs.is_empty() {
         return;
     }
@@ -754,7 +776,7 @@ pub(crate) fn settle_mind_maps(doc: &mut Document, before: &Document, touched: &
     let (arrived, kids) = children_of(&bs);
     let roots: Vec<NodeId> = kids.keys().copied().filter(|p| !arrived.contains(p)).collect();
     for root in roots {
-        let Some((boxes, lines)) = map_boxes(doc, root, &kids) else { continue };
+        let Some((boxes, lines)) = map_boxes(doc, root, &kids, false) else { continue };
         let stale = boxes.iter().any(|b| stirred.contains(&b.id) || hit(doc, b.id)) || lines.iter().any(|l| hit(doc, *l));
         if stale && layable(doc, &boxes) {
             place(doc, &boxes, child_side(&bs, root) == Grow::Down);

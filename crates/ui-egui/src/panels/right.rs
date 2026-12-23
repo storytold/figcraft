@@ -39,7 +39,7 @@ pub use menu::{
     blend_menu, context_popup, context_popup_or_keys, menu_check, menu_icon_item, menu_item, menu_item_beside_checks, menu_item_with, menu_popup,
     menu_row,
 };
-pub(crate) use menu::{block, menu_row_lit, menu_style, row, row_rect};
+pub(crate) use menu::{block, menu_row_lit, menu_style, row, row_menu, row_rect, submenu};
 use paints::{appearance, page_variable_modes, paints, variable_modes};
 #[cfg(test)]
 pub(crate) use stroke::open_settings as open_stroke_settings;
@@ -140,6 +140,26 @@ impl FigApp {
     }
 }
 
+/// The Share button's width: as wide as its label needs (longer in some languages).
+pub(crate) fn share_width(ui: &Ui) -> f32 {
+    let label = ui.painter().layout_no_wrap(tr("Share").to_string(), semibold(11.5), Color32::WHITE);
+    (label.size().x + 24.0).max(56.0)
+}
+
+/// The Share button in `at` (the right panel's top bar, or a board's top-right pill while its
+/// panel is hidden), with the share popover under it.
+pub(crate) fn share_button(app: &mut FigApp, ui: &mut Ui, at: Rect) {
+    let t = Tokens::get(ui.ctx());
+    let resp = ui.interact(at, ui.scope_id().with("share"), Sense::click()).tip(tr("Share: live session, export"));
+    let fill = if resp.hovered() { t.accent_hover } else { t.accent };
+    let ink = crate::theme::text_ink(t.tool_foreground, fill);
+    let label = ui.painter().layout_no_wrap(tr("Share").to_string(), semibold(11.5), ink);
+    ui.painter().rect_filled(at, CornerRadius::same(6), fill);
+    ui.painter().rect_stroke(at, CornerRadius::same(6), egui::Stroke::new(1.0, t.accent_edge), egui::StrokeKind::Inside);
+    ui.painter().galley(at.center() - label.size() / 2.0, label, ink);
+    crate::live::share_popover(app, &resp);
+}
+
 /// Draw the right panel: people, present and share controls, Design/Prototype tabs and zoom
 /// menu, then route the scroll area to comments, frame presets, design, prototype or inspect.
 pub fn right_panel(app: &mut FigApp, ui: &mut Ui) {
@@ -160,13 +180,9 @@ pub fn right_panel(app: &mut FigApp, ui: &mut Ui) {
     // Top bar: people (you and the others in a live session), present, share.
     let (top, _) = ui.allocate_exact_size(vec2(w, 48.0), Sense::hover());
     // As wide as its label needs (longer in some languages).
-    let label = ui.painter().layout_no_wrap(tr("Share").to_string(), semibold(11.5), t.accent_on);
-    let sw = (label.size().x + 24.0).max(56.0);
+    let sw = share_width(ui);
     let share = Rect::from_min_size(pos2(top.max.x - 14.0 - sw, top.center().y - 16.0), vec2(sw, 32.0));
-    let sresp = ui.interact(share, ui.scope_id().with("share"), Sense::click()).tip(tr("Share: live session, export"));
-    ui.painter().rect_filled(share, CornerRadius::same(6), if sresp.hovered() { t.accent_hover } else { t.accent });
-    ui.painter().galley(share.center() - label.size() / 2.0, label, t.accent_on);
-    crate::live::share_popover(app, &sresp);
+    share_button(app, ui, share);
     // Play presents; its chevron opens the play menu (present, or preview in a pane).
     let play = Rect::from_min_size(pos2(share.min.x - 50.0, top.center().y - 14.0), vec2(42.0, 28.0));
     let (tri_r, chev_r) =
@@ -332,6 +348,9 @@ fn design(app: &mut FigApp, ui: &mut Ui) {
     if crate::mind_outline::section(app, ui, &shown, &sel) {
         widgets::separator(ui);
     }
+    if crate::markdown_panel::section(app, ui, &shown, &sel) {
+        widgets::separator(ui);
+    }
     // Editing a vector with points selected, the points' fields stand in for the layer's position
     // and dimensions.
     let points_selected = vector_edit.as_ref().is_some_and(|ve| !ve.vertices.is_empty() || !ve.segments.is_empty());
@@ -474,6 +493,13 @@ fn page_section(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
     widgets::section_header(ui, tr("Local styles"), &[], figcraft_engine::library::local_styles(doc).next().is_none());
     crate::style_picker::local_styles(app, ui, doc);
     widgets::separator(ui);
+    widgets::section_header(ui, tr("Check designs"), &[], false);
+    row(ui, 32.0, |ui| {
+        if widgets::button(ui, tr("Find hard-coded values"), false, true).clicked() {
+            crate::check_designs::open(app);
+        }
+    });
+    widgets::separator(ui);
     crate::export_panel::page_section(app, ui, doc, page);
 }
 
@@ -520,7 +546,8 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     let t = Tokens::get(ui.ctx());
     let named = named_component(doc, sel);
     let label = header_label(doc, sel, named);
-    let is_frame = sel.len() == 1 && sel.first().and_then(|i| doc.node(*i)).is_some_and(|n| matches!(n.kind, NodeKind::Frame));
+    // One or several frames: the presets resize them all.
+    let is_frame = !sel.is_empty() && crate::selection_cache::every(doc, sel, |n| matches!(n.kind, NodeKind::Frame));
     // Frames and groups convert into each other from the type menu.
     let is_group = !sel.is_empty() && crate::selection_cache::every(doc, sel, |n| matches!(n.kind, NodeKind::Group));
     let kind_items = |app: &mut FigApp, ui: &mut Ui, frame: bool| {
@@ -542,12 +569,12 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     // the orientation icon floating in the middle of the header.
     // The handoff icon also fits beside the frame controls at the panel minimum.
     // A name keeps clear of the three quick actions on the right.
-    let max_label_width = if is_frame {
-        (w - 202.0).clamp(40.0, 120.0)
-    } else if named.is_some() {
-        (w - 132.0).clamp(40.0, 200.0)
-    } else {
-        92.0
+    let max_label_width = match (is_frame, sel.len(), named) {
+        (true, 1, _) => (w - 202.0).clamp(40.0, 120.0),
+        // Several frames omit the two resize buttons and status icon, but have a wider component button.
+        (true, _, _) => (w - 134.0).clamp(40.0, 120.0),
+        (_, _, Some(_)) => (w - 132.0).clamp(40.0, 200.0),
+        _ => 92.0,
     };
     let elided = is_frame || is_group || named.is_some();
     let shown = if elided { widgets::elide_font(ui, &label, max_label_width, semibold(13.0)) } else { label.clone() };
@@ -582,7 +609,7 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     if is_group {
         menu_popup(&resp).width(180.0).show(|ui| kind_items(app, ui, false));
     }
-    if is_frame {
+    if is_frame && sel.len() == 1 {
         let sr_ltr = Rect::from_min_size(pos2(lr_ltr.max.x + 2.0, r.center().y - 12.0), vec2(24.0, 24.0));
         let sr = flip(sr_ltr);
         let sresp = ui.interact(sr, ui.scope_id().with("swap_orient"), Sense::click()).tip(tr("Swap orientation"));
@@ -602,30 +629,66 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
         if figcraft_engine::devinspect::has_status(doc, sel[0]) {
             crate::section_panel::status_icon(app, ui, doc, sel, flip(fit_ltr.translate(vec2(26.0, 0.0))));
         }
-        let ids: Vec<NodeId> = sel.to_vec();
-        menu_popup(&resp).width(260.0).show(|ui| {
+    }
+    if is_frame {
+        let search_id = ui.scope_id().with("frame_preset_search");
+        let query_id = search_id.with("query");
+        let focus_id = search_id.with("focus");
+        // Opening the menu starts a new search, typed into straight away.
+        if resp.clicked() {
+            ui.data_mut(|d| {
+                d.remove::<String>(query_id);
+                d.insert_temp(focus_id, true);
+            });
+        }
+        // A click into the search field keeps the menu open; its rows close it themselves.
+        let menu = menu_popup(&resp).width(260.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        menu.show(|ui| {
+            kind_items(app, ui, true);
+            ui.separator();
+            let mut query: String = ui.data(|d| d.get_temp(query_id)).unwrap_or_default();
+            let (field, _) = ui.allocate_exact_size(vec2(ui.available_width(), FIELD_H), Sense::hover());
+            let search = widgets::search_box(ui, field, search_id, &mut query, tr("Search presets"));
+            a11y::text(&search, tr("Search presets"), &query);
+            // Asked for until the field has it: the menu's first, measuring pass can't take it.
+            if ui.data(|d| d.get_temp::<bool>(focus_id)).is_some() {
+                if search.has_focus() {
+                    ui.data_mut(|d| d.remove::<bool>(focus_id));
+                } else {
+                    search.request_focus();
+                }
+            }
+            ui.data_mut(|d| d.insert_temp(query_id, query.clone()));
             egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-                kind_items(app, ui, true);
-                ui.separator();
                 let mut cat = "";
-                for (c, name, pw, ph) in figcraft_engine::cmd::create::FRAME_PRESETS {
+                let found = figcraft_engine::cmd::create::FRAME_PRESETS
+                    .iter()
+                    .filter(|(c, name, pw, ph)| crate::frame_presets::preset_matches(&query, c, name, *pw, *ph));
+                for (c, name, pw, ph) in found {
                     if *c != cat {
                         cat = c;
                         ui.label(egui::RichText::new(tr(c)).font(semibold(11.0)).color(t.text_secondary));
                     }
                     if menu_item(ui, name, &format!("{}×{}", pw, ph)) {
-                        app.set_props(&ids, json!({"width": pw, "height": ph}));
+                        app.set_props(sel, json!({"width": pw, "height": ph}));
                         ui.close();
                     }
                 }
+                if cat.is_empty() {
+                    let message = tr("No matching presets");
+                    let row = ui.label(egui::RichText::new(message).font(regular(11.0)).color(t.text_tertiary));
+                    a11y::announce(&row, message);
+                }
             });
         });
+        a11y::menu_button(&resp, &label, a11y::menu_open(&resp));
     }
     // Quick actions on the right.
     let mut x = r.max.x - 8.0;
+    let (mask_label, mask_cmd) = mask_action(doc, sel);
     let actions = [
         (Icon::Component, tr("Create component"), "component.create"),
-        (Icon::Mask, tr("Use as mask"), "object.mask"),
+        (Icon::Mask, mask_label, mask_cmd),
         (Icon::Union, tr("Boolean groups"), "bool.union"),
     ];
     // Layers in boolean groups, or one boolean group: the operation they use (checked in the menu).
@@ -637,11 +700,10 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
         let dropdown = cmd == "component.create" && sel.len() > 1;
         let bw = if dropdown { 34.0 } else { 24.0 };
         let br = flip(Rect::from_min_size(pos2(x - bw, r.center().y - 12.0), vec2(bw, 24.0)));
-        let tip = if cmd == "bool.union" { label } else { crate::shortcuts::tip(label, cmd) };
+        // The release mask label already names its key (see `mask_action`).
+        let tip = if matches!(cmd, "bool.union" | "object.releaseMask") { label } else { crate::shortcuts::tip(label, cmd) };
         let bresp = ui.interact(br, ui.scope_id().with(("qa", cmd)), Sense::click()).tip(tip);
-        if bresp.hovered() {
-            ui.painter().rect_filled(br, CornerRadius::same(5), t.hover);
-        }
+        quick_action_state(ui, &bresp, cmd, tip);
         // The boolean button shows the operation in use.
         let icon = match (cmd, current) {
             ("bool.union", Some(op)) => crate::layers::op_icon(op),
@@ -723,6 +785,36 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
         x -= bw + 2.0;
     }
     crate::component_panel::instance_section(app, ui, doc, sel);
+}
+
+/// The mask quick action's label and command: Use as mask, or Release mask when every selected
+/// layer is a mask already (#3234). The release label names the Use as mask key, which takes
+/// the masks off too when they are all that is selected.
+fn mask_action(doc: &Document, sel: &[NodeId]) -> (&'static str, &'static str) {
+    if !figcraft_engine::cmd::structure::releases_mask(doc, sel) {
+        return (tr("Use as mask"), "object.mask");
+    }
+    // The command's own label: the catalog's, so static (it ends in no "…" to add).
+    let label = match crate::i18n::command("object.releaseMask", "Release mask") {
+        std::borrow::Cow::Borrowed(s) => s,
+        std::borrow::Cow::Owned(_) => "Release mask",
+    };
+    (crate::shortcuts::tip(label, "object.mask"), "object.releaseMask")
+}
+
+/// A quick action's background: filled while it is on (Release mask), else on hover. The mask
+/// button is a toggle for screen readers too, pressed while it releases.
+fn quick_action_state(ui: &Ui, resp: &egui::Response, cmd: &str, tip: &str) {
+    let t = Tokens::get(ui.ctx());
+    let on = cmd == "object.releaseMask";
+    if on || cmd == "object.mask" {
+        crate::a11y::toggle(resp, tip, on);
+    }
+    if on {
+        ui.painter().rect_filled(resp.rect, CornerRadius::same(5), t.pressed);
+    } else if resp.hovered() {
+        ui.painter().rect_filled(resp.rect, CornerRadius::same(5), t.hover);
+    }
 }
 
 /// Whether a selected layer is an instance or in one, and whether one is inside an instance (not
@@ -877,7 +969,12 @@ pub fn align_row(app: &mut FigApp, ui: &mut Ui, target: AlignTarget, can_align: 
         };
         picked.response.on_disabled_hover_text(why);
         if let Some(i) = picked.inner {
-            app.run(cmds[i], params());
+            // Shift aligns each layer to its own parent frame.
+            let mut p = params();
+            if !points && ui.input(|i| i.modifiers.shift) {
+                p["perParent"] = json!(true);
+            }
+            app.run(cmds[i], p);
         }
         if count > 2 {
             let more = icons::button(ui, Icon::DistributeH, 24.0, false, tr("Distribute and tidy"));
@@ -1078,7 +1175,7 @@ fn pin_square(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], c: SelConstraints) 
         let name = pin.name();
         a11y::toggle(&resp, name, on);
         let stroke = if on {
-            Stroke::new(2.0, t.accent)
+            Stroke::new(2.0, crate::theme::accent_mark(&t, t.field))
         } else if resp.hovered() || resp.has_focus() {
             Stroke::new(2.0, t.text)
         } else {

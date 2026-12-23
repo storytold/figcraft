@@ -72,7 +72,7 @@ fn between(a: NodeId, b: NodeId) -> impl Fn(&Session) -> Point {
 fn places(s: &Session) -> Vec<(NodeId, [f64; 4])> {
     let doc = s.doc().unwrap();
     doc.nodes()
-        .filter(|n| n.board == Some(BoardItem::MindNode))
+        .filter(|n| matches!(n.board, Some(BoardItem::MindNode { .. })))
         .map(|n| (n.id, doc.world_bounds(n.id).unwrap()))
         .map(|(i, r)| (i, [r.x0, r.y0, r.x1, r.y1]))
         .collect()
@@ -270,4 +270,19 @@ fn a_move_refuses_another_map_and_an_index_out_of_range() {
     let mut d = Session::new();
     d.execute("file.new", &json!({})).unwrap();
     assert!(matches!(d.execute("board.mindMapMove", &json!({"id": c})), Err(crate::EngineError::Disabled(..))), "board files only");
+}
+
+#[test]
+fn a_node_dropped_where_folded_away_nodes_stood_leaves_the_map() {
+    let mut s = board();
+    let (_, [a, _, c], _) = map(&mut s);
+    let kids: Vec<NodeId> = (0..3).map(|_| add(&mut s, a)).collect();
+    let deep = add(&mut s, kids[2]);
+    s.execute("board.mindMapFold", &json!({"id": a, "folded": true})).unwrap();
+    // Where a folded-away node still stands, out of sight: empty space on the canvas.
+    let spot = bx(&s, deep).center();
+    assert!(!s.doc().unwrap().node(deep).unwrap().visible);
+    drag(&mut s, c, |_| spot);
+    assert_eq!(parent(&s, c), None, "it leaves the map as a map of its own");
+    assert!(bx(&s, c).contains(spot), "where it was let go");
 }
