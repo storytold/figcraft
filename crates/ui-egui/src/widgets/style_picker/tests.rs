@@ -992,6 +992,18 @@ fn a_centered_grid_shows_its_offset_only_when_bound() {
     assert!(fields(&s).contains(&"layoutGrids/0/offset".to_string()), "a bound offset shows so its chip can detach it");
 }
 
+#[test]
+fn a_fixed_size_grid_counted_zero_shows_auto() {
+    let mut s = Session::new();
+    let value = json!([{"kind": "columns", "count": 0, "size": 60, "align": "center"}, {"kind": "rows", "count": 0}]);
+    s.execute("style.create", &json!({"type": "grid", "name": "Fit", "value": value})).unwrap();
+    let g = s.doc().unwrap().style("Fit").unwrap().clone();
+    let StyleKind::Grid { grids } = &g.kind else { panic!("a grid style") };
+    let count = |i: usize| grid_number_fields(&g, &grids[i], i).into_iter().find(|(l, _, _)| *l == tr("Count")).expect("a Count row").2;
+    assert_eq!(count(0), tr("Auto"), "fixed-size columns counted 0 fit as many as there is room for");
+    assert_ne!(count(1), tr("Auto"), "a stretched grid has at least one band");
+}
+
 /// The label and description of the control that has the keyboard.
 fn focused_node(u: &mut crate::layers_drag_tests::Ui) -> (String, String) {
     let update = u.frame_output(vec![]).platform_output.accesskit_update.unwrap();
@@ -1001,14 +1013,34 @@ fn focused_node(u: &mut crate::layers_drag_tests::Ui) -> (String, String) {
 
 /// Tab until the focused control is named `label` and its description holds `about`.
 fn tab_to(u: &mut crate::layers_drag_tests::Ui, label: &str, about: &str) {
-    for _ in 0..80 {
+    tab_to_nth(u, label, about, 1);
+}
+
+/// Tab until the `n`th control named `label` whose description holds `about` has the keyboard.
+fn tab_to_nth(u: &mut crate::layers_drag_tests::Ui, label: &str, about: &str, n: usize) {
+    let mut seen = 0;
+    for _ in 0..200 {
         let (l, d) = focused_node(u);
         if l == label && d.contains(about) {
-            return;
+            seen += 1;
+            if seen == n {
+                return;
+            }
         }
         style_key(u, egui::Key::Tab, egui::Modifiers::NONE);
     }
-    panic!("Tab never reached {label:?} ({about})");
+    panic!("Tab never reached {label:?} ({about}) {n} times");
+}
+
+/// The top and bottom of the control that has the keyboard, once a scroll it asked for settled.
+fn focused_span(u: &mut crate::layers_drag_tests::Ui) -> (f32, f32) {
+    for _ in 0..30 {
+        u.frame(vec![]);
+    }
+    let update = u.frame_output(vec![]).platform_output.accesskit_update.unwrap();
+    let node = update.nodes.iter().find(|(id, _)| *id == update.focus).map(|(_, n)| n).expect("a focused control");
+    let b = node.bounds().expect("the focused control's bounds");
+    (b.y0 as f32, b.y1 as f32)
 }
 
 /// Put the keyboard in the open editor's name field (style `name`), then park the pointer away
@@ -1029,15 +1061,70 @@ fn a_grid_styles_fields_bind_and_detach_from_the_keyboard() {
     tab_to(&mut u, "Apply variable", "Gutter");
     style_key(&mut u, egui::Key::Enter, egui::Modifiers::NONE);
     assert!(crate::variable_ui::picker_open(&u.ctx), "the variable picker opens for the gutter");
-    let texts = drawn_texts(&mut u);
-    click(&mut u, text_at(&texts, "Track"));
+    // The picker has the keyboard: Tab goes to its variables and Enter picks one.
+    assert_ne!(focused_node(&mut u).0, "Apply variable", "the keyboard moves into the picker");
+    tab_to(&mut u, "Track", "");
+    style_key(&mut u, egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(!crate::variable_ui::picker_open(&u.ctx), "picking closes the variable picker");
     assert_eq!(bound_on(&u, "Columns", "layoutGrids/0/gutter").as_deref(), Some("Track"));
-    // The chip is named by its variable and says its row and that it detaches.
-    focus_editor(&mut u, "Columns");
-    tab_to(&mut u, "Track", "Gutter");
-    assert!(focused_node(&mut u).1.contains("detach"), "the chip says it detaches");
+    // The keyboard is back on the field: its chip, named by its variable, says its row and that
+    // it detaches.
+    let (label, about) = focused_node(&mut u);
+    assert!(label == "Track" && about.contains("Gutter"), "the gutter's chip has the keyboard ({label}: {about})");
+    assert!(about.contains("detach"), "the chip says it detaches");
     style_key(&mut u, egui::Key::Enter, egui::Modifiers::NONE);
     assert_eq!(bound_on(&u, "Columns", "layoutGrids/0/gutter"), None, "the gutter is detached");
+    let (label, about) = focused_node(&mut u);
+    assert!(label == "Apply variable" && about.contains("Gutter"), "the gutter's button has the keyboard ({label}: {about})");
+    // One Escape closes the picker, not the editor, and gives the keyboard back to the field.
+    style_key(&mut u, egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(crate::variable_ui::picker_open(&u.ctx), "the variable picker opens again");
+    style_key(&mut u, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(!crate::variable_ui::picker_open(&u.ctx), "Escape closes the variable picker");
+    assert!(u.app.ui.style_picker.as_ref().is_some_and(|p| p.edit.is_some()), "the editor stays open");
+    let (label, about) = focused_node(&mut u);
+    assert!(label == "Apply variable" && about.contains("Gutter"), "the gutter's button has the keyboard again ({label}: {about})");
+    assert_eq!(bound_on(&u, "Columns", "layoutGrids/0/gutter"), None, "nothing was bound");
+    assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+}
+
+#[test]
+fn tabbing_to_a_hidden_field_scrolls_its_row_into_view() {
+    let mut s = Session::new();
+    let shadows: Vec<_> = (0..8).map(|_| json!({"type": "dropShadow"})).collect();
+    s.execute("style.create", &json!({"type": "effect", "name": "Stack", "value": shadows})).unwrap();
+    s.execute("variable.createCollection", &json!({"name": "Space", "modes": ["Base"]})).unwrap();
+    s.execute("variable.create", &json!({"collection": "Space", "name": "Lift", "type": "number", "values": {"Base": 6}})).unwrap();
+    // The last shadow row's spread (the first effect: the list shows the top one first) is bound.
+    s.execute("style.bind", &json!({"style": "Stack", "field": "effects/0/spread", "variable": "Lift"})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    u.ctx.enable_accesskit();
+    u.screen = vec2(1440.0, 560.0);
+    open_for_selection(&mut u.app, StyleSlot::Effect, Some("Stack"));
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    let left = editor_left(&mut u);
+    let delete = text_at(&drawn_texts(&mut u).into_iter().filter(|(_, p)| p.x > left && p.x < left + W).collect::<Vec<_>>(), "Delete");
+    assert!(delete.y < u.screen.y, "the editor's buttons are in the window");
+    let shows = |(top, bottom): (f32, f32), what: &str| {
+        assert!(top > 0.0 && bottom < delete.y, "{what} ({top}..{bottom}) shows above the buttons ({})", delete.y)
+    };
+    focus_editor(&mut u, "Stack");
+    // The next to last shadow's spread button, below the properties' fold, comes into view.
+    tab_to_nth(&mut u, "Apply variable", "Spread", 7);
+    shows(focused_span(&mut u), "the 7th Spread button");
+    // So does the last one's chip.
+    tab_to(&mut u, "Lift", "Spread");
+    shows(focused_span(&mut u), "the last Spread chip");
+    // Detached from the keyboard, its button takes the keyboard in view and binds again.
+    style_key(&mut u, egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(bound_on(&u, "Stack", "effects/0/spread"), None);
+    shows(focused_span(&mut u), "the last Spread button");
+    style_key(&mut u, egui::Key::Enter, egui::Modifiers::NONE);
+    tab_to(&mut u, "Lift", "");
+    style_key(&mut u, egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(bound_on(&u, "Stack", "effects/0/spread").as_deref(), Some("Lift"));
     assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
 }
 
