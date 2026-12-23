@@ -92,7 +92,53 @@ pub fn id(p: &Value, key: &str) -> Option<NodeId> {
 }
 
 pub fn req_id(cmd: &str, p: &Value, key: &str) -> Result<NodeId> {
-    id(p, key).ok_or_else(|| bad(cmd, format!("`{key}` must be a node id")))
+    match get(p, key) {
+        Some(v) => id_of(v).ok_or_else(|| not_an_id(cmd, format!("`{key}` must be a node id"), v)),
+        None => Err(bad(cmd, format!("`{key}` must be a node id"))),
+    }
+}
+
+/// A string that looks like a guessed reference to an earlier step (`"$0"`, `"$prev"`).
+fn is_guessed_ref(v: &Value) -> bool {
+    matches!(v, Value::String(s) if s.starts_with('$'))
+}
+
+const REF_HINT: &str = ". To use an earlier step's result, name that step with \"as\": \"name\" and pass";
+
+/// Params that hold a layer id in every command that reads them as one.
+const ID_KEYS: [&str; 10] = ["id", "parent", "layer", "frame", "page", "start", "within", "dest", "mobile", "tablet"];
+/// The same for lists of layer ids.
+const ID_LIST_KEYS: [&str; 4] = ["ids", "targets", "marked", "closeGaps"];
+
+/// Refuse a guessed reference in an id param before the command runs: many commands take an id
+/// they can't read as left out, and would act on the selection or the page instead.
+pub(crate) fn refuse_guessed_refs(cmd: &str, p: &Value) -> Result<()> {
+    for key in ID_KEYS {
+        if let Some(v) = get(p, key).filter(|v| is_guessed_ref(v)) {
+            return Err(not_an_id(cmd, format!("`{key}` must be a node id"), v));
+        }
+    }
+    for key in ID_LIST_KEYS {
+        match get(p, key) {
+            Some(Value::Array(a)) => {
+                if let Some(v) = a.iter().find(|v| is_guessed_ref(v)) {
+                    return Err(not_an_id(cmd, format!("`{key}`: every entry must be a node id"), v));
+                }
+            }
+            Some(v) if is_guessed_ref(v) => {
+                return Err(bad(cmd, format!("`{key}` must be an array (got {}){REF_HINT} [{{\"$ref\": \"name\"}}]", shown(v))));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The error for `v` where one layer id belongs: `what` is wrong, the value, and for a guessed
+/// reference how a step really uses an earlier result.
+pub(crate) fn not_an_id(cmd: &str, what: impl std::fmt::Display, v: &Value) -> EngineError {
+    let hint = if is_guessed_ref(v) { format!("{REF_HINT} {{\"$ref\": \"name\"}}") } else { String::new() };
+    bad(cmd, format!("{what} (got {}){hint}", shown(v)))
 }
 
 /// The offending value for an error message, cut to a few dozen characters so a huge param
@@ -113,7 +159,7 @@ pub(crate) fn shown(v: &Value) -> String {
 pub fn opt_id(cmd: &str, p: &Value, key: &str) -> Result<Option<NodeId>> {
     match get(p, key) {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => id_of(v).map(Some).ok_or_else(|| bad(cmd, format!("`{key}` must be a node id (got {})", shown(v)))),
+        Some(v) => id_of(v).map(Some).ok_or_else(|| not_an_id(cmd, format!("`{key}` must be a node id"), v)),
     }
 }
 

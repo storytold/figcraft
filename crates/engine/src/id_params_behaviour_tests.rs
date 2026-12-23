@@ -49,6 +49,47 @@ fn a_parent_that_is_not_an_id_is_refused_rather_than_becoming_the_page() {
     assert!(doc.node(card).unwrap().children.is_empty(), "nor inside the frame");
 }
 
+/// Guessed references (#3971): the error says how a step really uses an earlier result.
+#[test]
+fn a_guessed_step_reference_is_told_to_use_as_and_ref() {
+    let mut s = Session::new();
+    let card = card(&mut s);
+    for guess in ["$0", "$0.id", "$prev"] {
+        for (command, params) in [
+            ("node.create", rect(json!(guess))),
+            ("node.set", json!({"ids": [guess], "props": {"name": "x"}})),
+            ("node.set", json!({"ids": guess, "props": {"name": "x"}})),
+            ("node.set", json!({"id": guess, "props": {"name": "x"}})),
+            ("instance.create", json!({"component": guess})),
+            // These read an id they can't parse as left out.
+            ("edit.paste", json!({"parent": guess})),
+            ("inspect.code", json!({"id": card, "mobile": guess})),
+            ("design.audit", json!({"ids": guess})),
+            ("edit.paste", json!({"targets": [guess]})),
+        ] {
+            let msg = failed(s.execute(command, &params)).unwrap_or_else(|| panic!("{command} {guess} must be refused"));
+            assert!(msg.contains(guess) && msg.contains(r#""as""#) && msg.contains(r#"{"$ref": "name"}"#), "{command}: {msg}");
+        }
+    }
+    assert_eq!(top(&s), ["Card"], "a refused paste adds nothing");
+    // The form suggested for a list runs.
+    for (command, key) in [("node.set", "ids"), ("design.audit", "ids")] {
+        let msg = failed(s.execute(command, &json!({key: "$0"}))).unwrap_or_else(|| panic!("{command} must be refused"));
+        assert!(msg.contains(r#"[{"$ref": "name"}]"#), "{msg}");
+        let mut params = json!({key: [{"$ref": "name"}]});
+        if command == "node.set" {
+            params["props"] = json!({"name": "Card"});
+        }
+        let steps = json!([{"command": "select.none", "as": "other"}, {"command": "node.create", "as": "name", "params": rect(json!(null))}, {"command": command, "params": params}]);
+        s.execute("command.batch", &json!({"commands": steps})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    // Another wrong value is not taken for a reference.
+    let msg = failed(s.execute("node.create", &rect(json!("Card")))).unwrap_or_else(|| panic!("a name must be refused"));
+    assert!(!msg.contains("$ref"), "{msg}");
+    assert!(s.doc().unwrap().node(card).unwrap().children.is_empty());
+}
+
 #[test]
 fn leaving_the_parent_out_or_null_still_means_the_page() {
     let mut s = Session::new();
