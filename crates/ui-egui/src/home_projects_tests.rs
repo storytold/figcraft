@@ -408,26 +408,64 @@ fn images(s: &[Shape]) -> usize {
         .count()
 }
 
+/// Give the file at `path` a picture, saved after the one Home last read.
+fn give_picture(u: &mut Ui, path: &str) {
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(64, 32, image::Rgba([200, 40, 40, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    std::fs::write(path, figcraft_format::save_bytes(&figcraft_doc::Document::new("File"), Some(&png)).unwrap()).unwrap();
+    let f = std::fs::File::options().write(true).open(path).unwrap();
+    f.set_modified(std::time::SystemTime::now() + Duration::from_secs(5)).unwrap();
+    u.advance_clock(10.0);
+}
+
 #[test]
 fn a_folder_card_shows_the_pictures_of_its_files() {
     let mut l = lib("previews");
     let s = sidebar(&mut l.u, "All folders");
     assert_eq!(images(&s), 0, "brand has no picture yet");
     // brand gets a picture: NORTHWIND BUILDERS' card shows it; the empty Social Media shows none.
-    let mut png = Vec::new();
-    image::RgbaImage::from_pixel(64, 32, image::Rgba([200, 40, 40, 255]))
-        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-        .unwrap();
-    std::fs::write(&l.brand, figcraft_format::save_bytes(&figcraft_doc::Document::new("File"), Some(&png)).unwrap()).unwrap();
-    let f = std::fs::File::options().write(true).open(&l.brand).unwrap();
-    f.set_modified(std::time::SystemTime::now() + Duration::from_secs(5)).unwrap();
-    l.u.advance_clock(10.0);
+    give_picture(&mut l.u, &l.brand);
     let s = settle(&mut l.u);
     assert_eq!(images(&s), 1, "the folder's file's picture is on its card");
     // In the list there are no cards to show it on.
     l.u.app.session.prefs.home_views.insert("projects".into(), "list".into());
     let s = settle(&mut l.u);
     assert_eq!(images(&s), 0);
+}
+
+/// A folder card's pictures run from its start edge: mirrored, the first file's is on the right.
+#[test]
+fn a_folder_cards_pictures_run_from_its_start_edge() {
+    let mut l = lib("previews-mirror");
+    l.u.app.session.projects.move_files(std::slice::from_ref(&l.post), Some(&l.northwind), 6).unwrap();
+    sidebar(&mut l.u, "All folders");
+    let (brand, post) = (l.brand.clone(), l.post.clone());
+    give_picture(&mut l.u, &brand);
+    give_picture(&mut l.u, &post);
+    // The pictures' textures on the page (off the sidebar), read from the left.
+    let order = |s: &[Shape], mirrored: bool| {
+        let page = |x: f32| if mirrored { x < crate::mirror_tests::WINDOW_W - 240.0 } else { x > 240.0 };
+        let mut at: Vec<(f32, egui::TextureId)> = s
+            .iter()
+            .filter_map(|s| match s {
+                Shape::Mesh(m) if m.texture_id != egui::TextureId::default() && m.vertices.iter().all(|v| page(v.pos.x)) => {
+                    Some((m.vertices[0].pos.x, m.texture_id))
+                }
+                _ => None,
+            })
+            .collect();
+        at.sort_by(|a, b| a.0.total_cmp(&b.0));
+        at.into_iter().map(|(_, id)| id).collect::<Vec<_>>()
+    };
+    let english = order(&settle(&mut l.u), false);
+    assert_eq!(english.len(), 2, "both pictures are on the card");
+    assert_ne!(english[0], english[1]);
+    l.u.app.ui.mirrored = true;
+    let mut mirrored = order(&settle(&mut l.u), true);
+    mirrored.reverse();
+    assert_eq!(mirrored, english, "the same pictures, from the other edge");
 }
 
 fn press(u: &mut Ui, key: egui::Key, modifiers: Modifiers) {
@@ -453,6 +491,11 @@ fn color_by_keys(l: &mut Lib, color: &str) {
     let card = egui::Id::unique(("home_folder_card", l.northwind.as_str()));
     l.u.ctx.memory_mut(|m| m.request_focus(card));
     settle(&mut l.u);
+    pick_color_by_keys(l, color);
+}
+
+/// Open the focused folder's Color submenu with Shift+F10, and pick `color`.
+fn pick_color_by_keys(l: &mut Lib, color: &str) {
     press(&mut l.u, egui::Key::F10, Modifiers::SHIFT);
     settle(&mut l.u);
     key_to(&mut l.u, "Color");
@@ -489,6 +532,39 @@ fn a_folder_colour_is_picked_by_keyboard_kept_and_taken_away() {
     assert_eq!(l.u.app.session.projects.folder(&l.northwind).unwrap().color, None);
     assert!(!crate::a11y::focused_name(&l.u.ctx).contains("Purple"));
     assert!(!edged(&shapes(&mut l.u)));
+}
+
+/// A folder far down the page, in the grid and in the list: Tab reaches it, brings it into view,
+/// and Shift+F10 opens its menu to pick a colour and take it away.
+#[test]
+fn a_folder_below_the_page_is_reached_by_tab_and_coloured() {
+    for (view, kind) in [("grid", "home_folder_card"), ("list", "home_folder_row")] {
+        let mut l = lib(&format!("tab-{view}"));
+        // The oldest after the library's own two: last in the default newest-first order.
+        let last = l.u.app.session.projects.create_folder("ZZ LAST", 3).unwrap();
+        for i in 0..40 {
+            l.u.app.session.projects.create_folder(&format!("Folder {i:02}"), 10 + i).unwrap();
+        }
+        l.u.app.session.prefs.home_views.insert("projects".into(), view.into());
+        let s = sidebar(&mut l.u, "All folders");
+        let bottom = l.u.ctx.content_rect().max.y;
+        let below = |s: &[Shape]| crate::mirror_tests::text_rects(s, "ZZ LAST").iter().all(|r| r.min.y >= bottom);
+        assert!(below(&s), "{view}: the folder starts below the page");
+        let target = egui::Id::unique((kind, last.as_str()));
+        for _ in 0..200 {
+            if l.u.ctx.memory(|m| m.focused()) == Some(target) {
+                break;
+            }
+            press(&mut l.u, egui::Key::Tab, Modifiers::NONE);
+        }
+        assert_eq!(l.u.ctx.memory(|m| m.focused()), Some(target), "{view}: Tab reaches it");
+        let s = settle(&mut l.u);
+        assert!(!below(&s), "{view}: brought into view");
+        pick_color_by_keys(&mut l, "Purple");
+        assert_eq!(l.u.app.session.projects.folder(&last).unwrap().color.as_deref(), Some("purple"), "{view}");
+        pick_color_by_keys(&mut l, "None");
+        assert_eq!(l.u.app.session.projects.folder(&last).unwrap().color, None, "{view}");
+    }
 }
 
 #[test]

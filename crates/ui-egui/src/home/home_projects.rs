@@ -1015,6 +1015,15 @@ fn folder_interact(ui: &mut Ui, t: &Tokens, p: &Projects, id: &str, resp: &Respo
     action
 }
 
+/// Whether a folder card or row can be skipped as off screen. One that Tab just reached is
+/// scrolled into view, and a focused one is never skipped, so its keyboard menu still opens.
+fn off_screen(ui: &Ui, resp: &Response, rect: Rect) -> bool {
+    if resp.gained_focus() {
+        resp.scroll_to_me(None);
+    }
+    !resp.has_focus() && !ui.is_rect_visible(rect)
+}
+
 /// What the folder cards' pictures are read from: the first files of each folder
 /// ([`preview_paths`]) and the file pictures Home keeps.
 struct Previews<'a> {
@@ -1034,9 +1043,12 @@ fn paint_previews(ui: &Ui, t: &Tokens, area: Rect, paths: &[&str], pics: &mut Pr
     let n = paths.len().max(1) as f32;
     let w = ((area.width() - PAD * (n + 1.0)) / n).max(1.0);
     let visible = ui.is_rect_visible(area);
+    let rtl = widgets::rtl(ui);
     let mut fading = false;
     for (i, path) in paths.iter().enumerate() {
+        // The first file at the card's start edge: its right in a right-to-left window.
         let r = Rect::from_min_size(pos2(area.min.x + PAD + i as f32 * (w + PAD), area.min.y + PAD), vec2(w, area.height() - 2.0 * PAD));
+        let r = widgets::flip_rect(rtl, area, r);
         let p = ui.painter();
         p.rect_filled(r, CornerRadius::same(4), t.canvas);
         match state.picture(path, visible, time) {
@@ -1076,7 +1088,7 @@ fn folder_grid(ui: &mut Ui, t: &Tokens, p: &Projects, folders: &[String], mut pi
             let resp = ui.interact(rect, Id::unique(("home_folder_card", id)), Sense::click());
             let detail = folder_detail(p, id);
             a11y::named_button(&resp, &spoken(t, f, &detail));
-            if !ui.is_rect_visible(rect) {
+            if off_screen(ui, &resp, rect) {
                 continue;
             }
             in_view.insert(id.clone());
@@ -1143,7 +1155,7 @@ fn folder_list(ui: &mut Ui, t: &Tokens, p: &Projects, folders: &[String], now: u
         let resp = ui.interact(r, Id::unique(("home_folder_row", id)), Sense::click());
         let detail = folder_detail(p, id);
         a11y::named_button(&resp, &spoken(t, f, &detail));
-        if !ui.is_rect_visible(r) {
+        if off_screen(ui, &resp, r) {
             continue;
         }
         if resp.hovered() {
