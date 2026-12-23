@@ -82,7 +82,9 @@ impl Session {
             return self.table_border_down(b, ev.p());
         }
         // A Shift or Cmd/Ctrl press on a cell of the selected table picks cells on release: for the
-        // rest it is a plain press on the table, which keeps it selected and still drags it.
+        // rest it is a plain press on the table, which keeps it selected and still drags it. Its hit
+        // stays deep with Cmd/Ctrl, as when it was armed, to reach the table through an unfilled frame.
+        let deep = ev.cmd;
         let plain;
         let ev = if edits && self.table_press(&sel, ev) {
             plain = PointerEvent { shift: false, cmd: false, ctrl: false, ..ev.clone() };
@@ -106,7 +108,7 @@ impl Session {
                 })
         };
         let label = label_at(&doc, page, &self.tool.labels, ev.p());
-        let leaf = self.hit_pick(&doc, page, ev.p(), ev.tol() * 2.0, ev.cmd);
+        let leaf = self.hit_pick(&doc, page, ev.p(), ev.tol() * 2.0, deep);
         let hit = label.or(leaf);
         let background_under_cmd = leaf.filter(|l| ev.cmd && label.is_none() && board_background(*l));
         let target = label.or_else(|| leaf.filter(|leaf| !board_background(*leaf)).map(|leaf| select_target(&doc, leaf, &sel, ev.cmd)));

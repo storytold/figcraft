@@ -283,7 +283,8 @@ fn shift_click_on_a_layer_over_the_table_selects_it() {
 }
 
 /// An empty, unfilled frame over the table in the same parent frame takes Shift-clicks there as
-/// usual (a Shift-click hits its bounds); the cells it leaves showing still take them.
+/// usual (a Shift-click hits its bounds); the cells it leaves showing still take them, and so does
+/// the cell under it for a Cmd/Ctrl-click, which picks through the frame.
 #[test]
 fn shift_click_on_an_unfilled_frame_over_the_table_selects_it() {
     let (mut s, t, _) = table();
@@ -301,6 +302,9 @@ fn shift_click_on_an_unfilled_frame_over_the_table_selects_it() {
     assert_eq!(active_cells(&s).len(), 4);
     pick(&mut s, t, (1, 2), true, false);
     assert_eq!((s.selection().to_vec(), active_cells(&s).len()), (vec![t], 6), "an exposed cell extends the pick");
+    // Cmd/Ctrl picks deep, through the unfilled frame, so it toggles the (picked) cell under it.
+    click_with(&mut s, Point::new(over.x, 10.0), false, true);
+    assert_eq!((s.selection().to_vec(), active_cells(&s).len()), (vec![t], 5), "a Cmd/Ctrl-click through the frame toggles");
     click_with(&mut s, Point::new(over.x, 10.0), true, false);
     assert_eq!(s.selection(), [t, frame]);
 }
