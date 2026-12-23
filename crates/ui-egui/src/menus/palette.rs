@@ -324,7 +324,10 @@ fn swap_selected(app: &mut FigApp, key: &str) -> bool {
     if !doc.node(id).is_some_and(|node| matches!(node.kind, figcraft_doc::NodeKind::Instance { .. })) {
         return false;
     }
-    app.run("instance.swap", json!({ "ids": [id.0], "component": n }));
+    // Dev Mode refuses it with its notice; still handled, so the row doesn't insert instead.
+    if !super::dev_mode_refuses(app, "instance.swap") {
+        app.run("instance.swap", json!({ "ids": [id.0], "component": n }));
+    }
     true
 }
 

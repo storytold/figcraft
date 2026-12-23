@@ -419,6 +419,15 @@ fn a_modifier_confirm_swaps_the_selected_instance() {
     let (main2, count2, _) = state(&u);
     assert_eq!(main2, alpha, "a plain Enter leaves the selected instance alone");
     assert!(count2 > count0, "and inserts a new instance");
+
+    // Dev Mode only inspects: the swap is refused with its notice and nothing is inserted instead.
+    u.app.session.execute("select.set", &json!({"ids": [inst.0]})).unwrap();
+    u.app.ui.right_tab = crate::RightTab::Inspect;
+    confirm(&mut u, swap);
+    let (main3, count3, _) = state(&u);
+    assert_eq!(main3, alpha, "Dev Mode keeps the instance's component");
+    assert_eq!(count3, count2, "and adds no layer");
+    assert!(u.app.ui.toast.as_ref().is_some_and(|(m, _)| m.contains("Shift+D")), "the Dev Mode notice explains why");
 }
 
 /// The built-in UI kit is offered by the Assets search only while it is enabled for the file.
