@@ -246,31 +246,97 @@ fn a_frame_growing_past_the_devices_screen_scrolls_to_its_animated_content() {
     assert!(card.y1 <= frame.y0 + screen_h + 1e-6, "scrolled to its end, the card shows on the screen: {card:?} in {frame:?}");
 }
 
+/// A scrolling frame "A" (`width` wide) keyed from `from` to `to` over a second (`key`: "Width" or
+/// "Height"), holding "Card" 20 below its top, on `device` (None: no device).
+fn keyed(device: Option<&str>, width: f64, height: f64, key: &str, from: f64, to: f64) -> (figcraft_engine::Session, NodeId, NodeId) {
+    let mut s = figcraft_engine::Session::new();
+    let ex = |s: &mut figcraft_engine::Session, cmd: &str, p: Value| s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"));
+    if let Some(device) = device {
+        ex(&mut s, "proto.settings", json!({"device": device}));
+    }
+    let a = id(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": width, "height": height, "name": "A"})));
+    ex(&mut s, "node.set", json!({"id": a, "props": {"overflow": "vertical"}}));
+    let card = id(&ex(&mut s, "shape.rectangle", json!({"x": 100, "y": 20, "width": 100, "height": 50, "parent": a})));
+    for (time, v) in [(0, from), (1000, to)] {
+        ex(&mut s, "motion.keyframe", json!({"ids": [a], "property": key, "time": time, "value": {"Scalar": v}}));
+    }
+    ex(&mut s, "motion.timeline", json!({"duration": 1000, "fps": 10}));
+    (s, a, card)
+}
+
+/// How far below the top of `a` the card shows.
+fn card_top(p: &mut Presenter, a: NodeId, card: NodeId) -> f64 {
+    let d = p.display().unwrap();
+    d.world_bounds(card).unwrap().y0 - d.world_bounds(a).unwrap().y0
+}
+
 #[test]
 fn a_frame_shrinking_to_fit_the_screen_scrolls_back() {
     // 1,000 → 700 tall on an iPhone 16 (852 tall): scrolled to its end, then it comes to fit.
-    let mut s = figcraft_engine::Session::new();
-    let ex = |s: &mut figcraft_engine::Session, cmd: &str, p: Value| s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"));
-    ex(&mut s, "proto.settings", json!({"device": "iPhone 16"}));
-    let a = id(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 393, "height": 1000, "name": "A"})));
-    ex(&mut s, "node.set", json!({"id": a, "props": {"overflow": "vertical"}}));
-    let card = id(&ex(&mut s, "shape.rectangle", json!({"x": 100, "y": 20, "width": 100, "height": 50, "parent": a})));
-    for (time, h) in [(0, 1000.0), (1000, 700.0)] {
-        ex(&mut s, "motion.keyframe", json!({"ids": [a], "property": "Height", "time": time, "value": {"Scalar": h}}));
-    }
-    ex(&mut s, "motion.timeline", json!({"duration": 1000, "fps": 10}));
+    let (s, a, card) = keyed(Some("iPhone 16"), 393.0, 1000.0, "Height", 1000.0, 700.0);
     let mut p = Presenter::new(a);
     p.sync(&Arc::new(s.doc().unwrap().clone()), 0.0);
-    let top = |p: &mut Presenter| {
-        let d = p.display().unwrap();
-        d.world_bounds(card).unwrap().y0 - d.world_bounds(a).unwrap().y0
-    };
+    let top = |p: &mut Presenter| card_top(p, a, card);
     let unscrolled = top(&mut p);
     p.scroll_to(0.0, f64::MAX / 2.0);
     assert!(top(&mut p) < unscrolled, "scrolled to its end");
     p.clock = 2.0;
     assert!(close(top(&mut p), unscrolled), "fitting the screen, it shows from its top");
     assert_eq!(p.inspect()["scroll"], json!([0.0, 0.0]));
+}
+
+#[test]
+fn a_scroll_to_ending_after_the_frame_shrank_settles_at_its_top() {
+    let (s, a, card) = keyed(Some("iPhone 16"), 393.0, 1000.0, "Height", 1000.0, 700.0);
+    let mut u = Harness::new(s);
+    u.run("proto.present", json!({"start": a}));
+    let p = u.app.ui.present.as_mut().unwrap();
+    let unscrolled = card_top(p, a, card);
+    // Started towards the end of the 1,000 tall frame, it ends after the frame came to fit.
+    p.scroll_anim = Some(ScrollAnim { frames: vec![(a, (0.0, 0.0), (0.0, 148.0))], start: p.clock, dur: 1.5, easing: Easing::Linear });
+    u.frames(120, Vec::new);
+    let p = u.app.ui.present.as_mut().unwrap();
+    assert!(p.scroll_anim.is_none() && p.next_timeline_frame().is_none(), "both ended");
+    assert!(close(card_top(p, a, card), unscrolled), "it shows from its top");
+    assert_eq!(p.inspect()["scroll"], json!([0.0, 0.0]));
+}
+
+#[test]
+fn a_frame_widening_to_fit_the_window_in_fit_width_scrolls_back() {
+    // No device, a fixed layer: the window is the screen. 400 → 4,000 wide at fit width, the
+    // 1,000 tall frame comes to fit the 900 tall window.
+    let (mut s, a, card) = keyed(None, 400.0, 1000.0, "Width", 400.0, 4000.0);
+    let pinned = id(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50, "height": 50, "parent": a})).unwrap());
+    s.execute("node.set", &json!({"id": pinned, "props": {"scrollPosition": "fixed"}})).unwrap();
+    let mut u = Harness::new(s);
+    u.run("proto.present", json!({"start": a}));
+    let p = u.app.ui.present.as_mut().unwrap();
+    p.view.scale = PresentScale::FitWidth;
+    u.frames(2, Vec::new);
+    let p = u.app.ui.present.as_mut().unwrap();
+    let unscrolled = card_top(p, a, card);
+    p.scroll_to(0.0, f64::MAX / 2.0);
+    assert!(card_top(p, a, card) < unscrolled, "taller than the window, it scrolled");
+    u.frames(80, Vec::new);
+    let p = u.app.ui.present.as_mut().unwrap();
+    assert_eq!(p.inspect()["scrollRange"], json!([0.0, 0.0]), "it fits the window");
+    assert!(close(card_top(p, a, card), unscrolled), "it shows from its top");
+    assert_eq!(p.inspect()["scroll"], json!([0.0, 0.0]));
+}
+
+#[test]
+fn preserve_scroll_keeps_what_the_destinations_opening_pose_scrolls() {
+    // B is 700 tall in the file but opens 1,000 tall on an iPhone 16 (852 tall): 148 to scroll.
+    let (mut s, b, _) = keyed(Some("iPhone 16"), 393.0, 700.0, "Height", 1000.0, 700.0);
+    let a = id(&s.execute("frame.create", &json!({"x": 500, "y": 0, "width": 393, "height": 2000, "name": "A"})).unwrap());
+    s.execute("node.set", &json!({"id": a, "props": {"overflow": "vertical"}})).unwrap();
+    let mut p = Presenter::new(a);
+    p.sync(&Arc::new(s.doc().unwrap().clone()), 0.0);
+    p.scroll_to(0.0, 100.0);
+    // Long after A showed: B's timeline starts on arriving, not with A's.
+    p.clock = 5.0;
+    p.go(b, Transition::Instant, 0.0, Easing::Linear, 5.0, true, true);
+    assert_eq!(p.inspect()["scroll"], json!([0.0, 100.0]), "the offset fits B as it opens");
 }
 
 #[test]

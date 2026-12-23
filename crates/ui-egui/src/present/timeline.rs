@@ -80,18 +80,20 @@ impl Presenter {
         if frames != self.timeline_frames {
             self.timeline_frames = frames;
             self.animated = self.doc.as_ref().and_then(|d| self.animate(d));
-            self.clamp_settled_scroll();
             self.rev += 1;
             self.timeline_rev = self.rev;
         }
     }
 
-    /// Keeps scroll offsets inside the ranges of the frame as it animates (a frame that shrinks
-    /// scrolls back), except one a drag or fling moves, which may stretch past its ends.
-    fn clamp_settled_scroll(&mut self) {
+    /// Keeps scroll offsets inside the ranges of the frames as they show now (a frame the timeline
+    /// shrinks, or that comes to fit the window, scrolls back), except one a drag, fling or Scroll
+    /// To moves, which may pass its ends until it settles.
+    pub(super) fn clamp_settled_scroll(&mut self) {
         let Some(base) = self.base() else { return };
         let live = |f: NodeId| {
-            self.drag_scroll.is_some_and(|(t, _)| t == Scroller::Frame(f)) || self.fling.is_some_and(|fl| fl.target == Scroller::Frame(f))
+            self.drag_scroll.is_some_and(|(t, _)| t == Scroller::Frame(f))
+                || self.fling.is_some_and(|fl| fl.target == Scroller::Frame(f))
+                || self.scroll_anim.as_ref().is_some_and(|sa| sa.frames.iter().any(|(m, ..)| *m == f))
         };
         let clamped: Vec<(NodeId, (f64, f64))> =
             self.scroll.iter().filter(|(f, _)| !live(**f)).map(|(f, s)| (*f, clamp_scroll(*s, self.range(base, *f)))).collect();

@@ -131,6 +131,8 @@ impl Presenter {
         {
             return Some(d.clone());
         }
+        // After the timeline step and the layout's screen, either of which may narrow a range.
+        self.clamp_settled_scroll();
         // The timeline first: scrolling then moves the animated layers with their frame, and the
         // screen clips the frame at its animated size.
         let shown = self.base()?;
@@ -236,9 +238,11 @@ impl Presenter {
         self.pan = None;
         self.temp = None;
         self.current = frame;
+        // The destination's timeline starts now, so the kept offset fits its opening pose.
+        self.timeline_since = now;
         self.relayout();
         if let Some(s) = kept
-            && let Some(doc) = self.doc.as_ref()
+            && let Some(doc) = self.base()
         {
             let to = clamp_scroll(s, self.range(doc, frame));
             self.scroll.insert(frame, to);
