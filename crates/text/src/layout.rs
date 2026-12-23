@@ -2165,7 +2165,10 @@ fn shape_segment(chars: &[char], seg: &Segment, face: &Arc<Face>, features: &[Fe
     // Map each source char through the case (title case looks at the char before the segment, so
     // a word split across styled runs is capitalised once) and remember synthesised small caps.
     let mut mapped: Vec<(char, usize, bool)> = Vec::with_capacity(end.saturating_sub(start));
-    let (mut prev, mut before) = crate::breaks::chars_before(chars, start);
+    // A segment of soft hyphens alone maps nothing: looking back from each of a long run of them
+    // would be quadratic.
+    let blank = chars.get(start..end).unwrap_or(&[]).iter().all(|c| *c == SOFT_HYPHEN);
+    let (mut prev, mut before) = if blank { (None, None) } else { crate::breaks::chars_before(chars, start) };
     for (i, c) in chars.get(start..end).unwrap_or(&[]).iter().enumerate() {
         let src = start + i;
         if *c == SOFT_HYPHEN {
