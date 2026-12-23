@@ -272,6 +272,99 @@ fn sketch_blurred_layers_blur_their_borders_together() {
     assert!(bluest < 100, "the border draws");
 }
 
+/// A layer's drop shadow is cast by all its borders: a thick outside border casts one past the
+/// thin inside border's.
+#[test]
+fn sketch_bordered_layers_cast_shadows_from_all_their_borders() {
+    let border = |pos: i64, t: f64, rgb: [f64; 3]| {
+        json!({"isEnabled": true, "fillType": 0, "position": pos, "thickness": t,
+            "color": {"red": rgb[0], "green": rgb[1], "blue": rgb[2], "alpha": 1}})
+    };
+    let shadow = json!({"_class": "shadow", "isEnabled": true, "blurRadius": 0, "offsetX": 20, "offsetY": 0, "spread": 0,
+        "color": {"red": 0, "green": 0, "blue": 0, "alpha": 1}, "contextSettings": {"blendMode": 0, "opacity": 1}});
+    let card = shape(
+        "rectangle",
+        "Card",
+        [20.0, 20.0, 40.0, 40.0],
+        json!({"style": {"fills": [], "borders": [border(1, 2.0, [1.0, 0.0, 0.0]), border(2, 8.0, [0.0, 0.0, 1.0])], "shadows": [shadow]}}),
+    );
+    let board = shape("artboard", "Board", [0.0, 0.0, 120.0, 80.0], json!({"layers": [card]}));
+    let data = base64::engine::general_purpose::STANDARD.encode(sketch_with("50.2", &[("A", "Page")], &[board]));
+    let mut s = Session::new();
+    s.execute("file.open", &json!({"data": data, "name": "x.sketch"})).unwrap();
+    let doc = s.doc().unwrap();
+    let board = doc.nodes().find(|n| n.name == "Board").unwrap().id;
+    let pix = figcraft_render::render_node(doc, board, 1.0).unwrap();
+    // The outside border's right side (x 60–68), 20 px to the right; the inside border's ends at 80.
+    let c = pix.pixel(84, 40).unwrap();
+    assert!(c.red() < 60 && c.blue() < 60, "the outside border's shadow: {c:?}");
+}
+
+/// An alpha mask clips by everything it draws: all its borders, a thick outside one too.
+#[test]
+fn sketch_alpha_masks_clip_by_all_their_borders() {
+    let border = |pos: i64, t: f64| json!({"isEnabled": true, "fillType": 0, "position": pos, "thickness": t, "color": {"red": 1, "green": 0, "blue": 0, "alpha": 1}});
+    let mut mask = shape("rectangle", "Mask", [20.0, 20.0, 40.0, 40.0], json!({"style": {"fills": [], "borders": [border(1, 2.0), border(2, 8.0)]}}));
+    mask["hasClippingMask"] = json!(true);
+    mask["clippingMaskMode"] = json!(1);
+    let under = shape("rectangle", "Under", [0.0, 0.0, 80.0, 80.0], fill(0.0));
+    let group = shape("group", "Masked", [0.0, 0.0, 80.0, 80.0], json!({"layers": [mask, under]}));
+    let board = shape("artboard", "Board", [0.0, 0.0, 80.0, 80.0], json!({"layers": [group]}));
+    let data = base64::engine::general_purpose::STANDARD.encode(sketch_with("50.2", &[("A", "Page")], &[board]));
+    let mut s = Session::new();
+    s.execute("file.open", &json!({"data": data, "name": "x.sketch"})).unwrap();
+    let doc = s.doc().unwrap();
+    let board = doc.nodes().find(|n| n.name == "Board").unwrap().id;
+    let pix = figcraft_render::render_node(doc, board, 1.0).unwrap();
+    let px = |x: u32| pix.pixel(x, 40).unwrap();
+    // The black layer shows through the inside border (x 20–22) and the outside one (x 12–20).
+    for x in [15, 21] {
+        assert!(px(x).red() < 60, "x {x}: {:?}", px(x));
+    }
+    // The middle and well outside show the board's white.
+    for x in [40, 4] {
+        assert!(px(x).red() > 200, "x {x}: {:?}", px(x));
+    }
+}
+
+/// A library symbol draws all its borders on the library page as its instances do.
+#[test]
+fn sketch_library_symbols_draw_all_their_borders() {
+    let border = |pos: i64, t: f64, rgb: [f64; 3]| {
+        json!({"isEnabled": true, "fillType": 0, "position": pos, "thickness": t,
+            "color": {"red": rgb[0], "green": rgb[1], "blue": rgb[2], "alpha": 1}})
+    };
+    let master = shape(
+        "symbolMaster",
+        "Badge",
+        [0.0, 0.0, 40.0, 40.0],
+        json!({"symbolID": "S", "groupBehavior": 1, "layers": [],
+            "style": {"fills": [], "borders": [border(1, 2.0, [1.0, 0.0, 0.0]), border(2, 8.0, [0.0, 0.0, 1.0])]}}),
+    );
+    let inst = shape("symbolInstance", "Copy", [100.0, 100.0, 40.0, 40.0], json!({"symbolID": "S", "overrideValues": []}));
+    let foreign = json!({"foreignSymbols": [{"_class": "MSImmutableForeignSymbol", "sourceLibraryName": "Kit", "symbolMaster": master}]});
+    let data = base64::engine::general_purpose::STANDARD.encode(sketch_with_doc("2026.3.1", &[("A", "Page")], &[inst], foreign));
+    let mut s = Session::new();
+    s.execute("file.open", &json!({"data": data, "name": "x.sketch"})).unwrap();
+    let doc = s.doc().unwrap();
+    for kind in ["component", "instance"] {
+        let n = doc
+            .nodes()
+            .find(|n| match kind {
+                "component" => matches!(n.kind, NodeKind::Component { .. }),
+                _ => matches!(n.kind, NodeKind::Instance { .. }),
+            })
+            .unwrap_or_else(|| panic!("no {kind}"));
+        let b = doc.world_bounds(n.id).unwrap();
+        let area = figcraft_doc::geom::Rect::new(b.x0 - 20.0, b.y0 - 20.0, b.x1 + 20.0, b.y1 + 20.0);
+        let pix = figcraft_render::render_area(doc, &[n.id], area, 1.0).unwrap();
+        // The edge is 20 px into the area: blue outside at 12–20, red inside at 20–22.
+        let (outside, inside) = (pix.pixel(15, 40).unwrap(), pix.pixel(21, 40).unwrap());
+        assert!(outside.alpha() > 200 && outside.blue() > 200 && outside.red() < 60, "{kind} outside: {outside:?}");
+        assert!(inside.alpha() > 200 && inside.red() > 200 && inside.blue() < 60, "{kind} inside: {inside:?}");
+    }
+}
+
 /// A stacked symbol that clips its layers still draws all its borders in full, several outside
 /// and centred ones of different widths too, in the master and in its instances, while its layers
 /// stay clipped and its stack still hugs them.

@@ -159,7 +159,9 @@ fn borders_of_different_widths_become_stroked_copies() {
         "borders",
         json!([border(1, 1.0, 0.1), border(1, 1.0, 0.2), off, border(2, 4.0, 0.3), border(2, 4.0, 0.4), border(0, 2.0, 0.5)]),
     );
-    card = styled(card, "shadows", json!([shadow]));
+    let mut spread = shadow.clone();
+    spread["spread"] = json!(3);
+    card = styled(card, "shadows", json!([shadow, spread]));
     card = styled(card, "contextSettings", json!({"_class": "graphicsContextSettings", "blendMode": 2, "opacity": 0.5}));
     card = styled(card, "blur", json!({"_class": "blur", "isEnabled": true, "radius": 2, "type": 0}));
     let after = r("After");
@@ -167,12 +169,14 @@ fn borders_of_different_widths_become_stroked_copies() {
     let board = node(&doc, "Board");
     let names: Vec<&str> = board.children.iter().map(|c| doc.node(*c).unwrap().name.as_str()).collect();
     assert_eq!(names, ["Card", "After"]);
-    // One frame in the layer's place holds the layer and its copies, and fades, blends and blurs
-    // them together.
+    // One frame in the layer's place holds the layer and its copies, and fades, blends, blurs and
+    // shadows them together.
     let group = doc.node(board.children[0]).unwrap();
     assert_eq!(group.kind, NodeKind::Frame);
     assert!((group.opacity - 0.5).abs() < 1e-6 && group.blend == BlendMode::Multiply, "{group:?}");
-    assert!(group.effects.len() == 1 && matches!(group.effects[0].kind, EffectKind::LayerBlur(_)), "{:?}", group.effects);
+    assert!(group.effects.len() == 2, "{:?}", group.effects);
+    assert!(group.effects.iter().any(|e| matches!(e.kind, EffectKind::LayerBlur(_))), "{:?}", group.effects);
+    assert!(group.effects.iter().any(|e| matches!(&e.kind, EffectKind::DropShadow(s) if s.spread == 0.0)), "{:?}", group.effects);
     let names: Vec<&str> = group.children.iter().map(|c| doc.node(*c).unwrap().name.as_str()).collect();
     assert_eq!(names, ["Card", "Card (border)", "Card (border)"], "copies right above the layer, bottom to top");
     let kids: Vec<&figcraft_doc::Node> = group.children.iter().map(|c| doc.node(*c).unwrap()).collect();
@@ -190,12 +194,13 @@ fn borders_of_different_widths_become_stroked_copies() {
             })
             .collect()
     };
-    // The layer: the first run (and the disabled border), its fill and its shadow.
+    // The layer: the first run (and the disabled border), its fill and its spread shadow (a frame
+    // that doesn't clip would drop the spread).
     assert_eq!(red(kids[0]), [1.0, 2.0]);
     assert_eq!(kids[0].strokes.len(), 3);
     assert_eq!((kids[0].stroke.align, kids[0].stroke.weight), (StrokeAlign::Inside, 1.0));
     assert!(!kids[0].fills.is_empty());
-    assert!(kids[0].effects.len() == 1 && matches!(kids[0].effects[0].kind, EffectKind::DropShadow(_)), "{:?}", kids[0].effects);
+    assert!(kids[0].effects.len() == 1 && matches!(&kids[0].effects[0].kind, EffectKind::DropShadow(s) if s.spread == 3.0), "{:?}", kids[0].effects);
     // The copies: one per later run, with nothing but their borders, in the layer's place.
     assert_eq!(red(kids[1]), [3.0, 4.0]);
     assert_eq!((kids[1].stroke.align, kids[1].stroke.weight), (StrokeAlign::Outside, 4.0));
