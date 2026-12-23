@@ -555,3 +555,125 @@ fn a_folder_lit_for_a_drop_shows_with_an_accent_the_colour_of_the_panel() {
     settle(&mut l.u);
     assert_eq!(l.u.app.session.projects.file(&l.post).unwrap().folder.as_deref(), Some(l.social.as_str()), "and takes the drop");
 }
+
+/// The library with `post` a favourite too, drawn mirrored or not.
+fn favorites_lib(mirrored: bool) -> (Lib, Vec<Shape>) {
+    let mut l = lib(&format!("favorites-mirror-{mirrored}"));
+    l.u.app.session.projects.set_favorite(&Favorite::File(l.post.clone()), true, 6).unwrap();
+    l.u.app.ui.mirrored = mirrored;
+    let s = settle(&mut l.u);
+    (l, s)
+}
+
+/// Mirrored, the sidebar's Favorites (its heading, a folder and a file) run from the right, each
+/// as far in from the window's right edge as from its left in English, and still open on a click.
+#[test]
+fn the_sidebar_favorites_mirror() {
+    use crate::mirror_tests::{WINDOW_W, text_rects};
+    let ((_en, english), (mut l, mirrored)) = (favorites_lib(false), favorites_lib(true));
+    // The last one drawn in the sidebar: the heading comes after the page called Favorites.
+    let find = |s: &[Shape], text: &str, rtl: bool| {
+        text_rects(s, text)
+            .into_iter()
+            .rfind(|r| if rtl { r.min.x > WINDOW_W - 240.0 } else { r.max.x < 240.0 })
+            .unwrap_or_else(|| panic!("no {text:?} in the sidebar"))
+    };
+    for text in ["Favorites", "NORTHWIND BUILDERS", "post"] {
+        let (en, rtl) = (find(&english, text, false), find(&mirrored, text, true));
+        assert!((en.min.x - (WINDOW_W - rtl.max.x)).abs() <= 1.0, "{text:?}: {en:?} in English, {rtl:?} mirrored");
+        assert_eq!(en.min.y, rtl.min.y, "{text:?}: on the same line");
+    }
+    click(&mut l.u, find(&mirrored, "NORTHWIND BUILDERS", true).center());
+    settle(&mut l.u);
+    assert_eq!(projects(&l.u)["folder"], l.northwind.as_str(), "the folder opens");
+    let s = shapes(&mut l.u);
+    click(&mut l.u, find(&s, "post", true).center());
+    assert!(!l.u.app.ui.home, "the file opens");
+}
+
+/// The bounds of the accessible control called (or showing) `name`.
+fn control_rect(u: &mut Ui, name: &str) -> egui::Rect {
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let b = nodes
+        .iter()
+        .map(|(_, n)| n)
+        .find(|n| n.label() == Some(name) || n.value() == Some(name))
+        .and_then(|n| n.bounds())
+        .unwrap_or_else(|| panic!("no {name:?} control"));
+    egui::Rect::from_min_max(Pos2::new(b.x0 as f32, b.y0 as f32), Pos2::new(b.x1 as f32, b.y1 as f32))
+}
+
+/// All projects' toolbar, start to end: the page's filter, the type menu, the sort menu and the
+/// grid and list buttons. Mirrored, they run from the right, each where English has it mirrored
+/// across the window, none over another, and the type menu still picks a type.
+#[test]
+fn the_library_toolbar_mirrors() {
+    use crate::mirror_tests::WINDOW_W;
+    let names = ["Filter this page", "All types", "Last modified", "Show as grid", "Show as list"];
+    let mut placed = Vec::new();
+    for mirrored in [false, true] {
+        let mut l = lib(&format!("toolbar-mirror-{mirrored}"));
+        l.u.app.ui.mirrored = mirrored;
+        l.u.app.ui.home_view.section = crate::home::Section::Projects;
+        settle(&mut l.u);
+        let rects: Vec<egui::Rect> = names.iter().map(|n| control_rect(&mut l.u, n)).collect();
+        for (i, a) in rects.iter().enumerate() {
+            for (b, name) in rects[i + 1..].iter().zip(&names[i + 1..]) {
+                assert!(!a.intersects(b.shrink(0.5)), "mirrored: {mirrored}, {:?} over {name:?}", names[i]);
+            }
+        }
+        for pair in rects.windows(2) {
+            assert_eq!(pair[0].center().x > pair[1].center().x, mirrored, "mirrored: {mirrored}, read from the start: {rects:?}");
+        }
+        click(&mut l.u, rects[1].center());
+        let s = shapes(&mut l.u);
+        let (_, p, size) = texts(&s).into_iter().rfind(|(t, ..)| t.ends_with("Boards")).expect("the type menu's Boards");
+        click(&mut l.u, p + size / 2.0);
+        assert_eq!(l.u.app.ui.home_view.projects.kind, KindFilter::Board, "mirrored: {mirrored}, the type menu picks");
+        placed.push(rects);
+    }
+    for ((name, en), rtl) in names.iter().zip(&placed[0]).zip(&placed[1]) {
+        assert!((en.min.x - (WINDOW_W - rtl.max.x)).abs() <= 1.0, "{name:?}: {en:?} in English, {rtl:?} mirrored");
+    }
+}
+
+/// Favorites (a page of folders and files), as a grid and as a list, then the folder's own page:
+/// the titles, the buttons, the way back, a folder and a file each sit where English has them
+/// mirrored across the window, and the mirrored folder still opens.
+#[test]
+fn the_library_heading_folders_and_files_mirror() {
+    use crate::mirror_tests::{WINDOW_W, text_rects};
+    let names = ["Favorites", "NORTHWIND BUILDERS", "post", "Add file…", "All folders", "NORTHWIND BUILDERS", "Actions for NORTHWIND BUILDERS"];
+    for view in ["grid", "list"] {
+        let mut placed = Vec::new();
+        for mirrored in [false, true] {
+            let mut l = lib(&format!("page-mirror-{view}-{mirrored}"));
+            l.u.app.session.projects.set_favorite(&Favorite::File(l.post.clone()), true, 6).unwrap();
+            l.u.app.ui.mirrored = mirrored;
+            l.u.app.ui.home_view.section = crate::home::Section::Favorites;
+            l.u.app.session.prefs.home_views.insert("projects".into(), view.into());
+            // On the page, not in the sidebar (the window's start 240 points).
+            let on_page = |s: &[Shape], text: &str| {
+                text_rects(s, text)
+                    .into_iter()
+                    .find(|r| if mirrored { r.max.x < WINDOW_W - 240.0 } else { r.min.x > 240.0 })
+                    .unwrap_or_else(|| panic!("{view}, mirrored: {mirrored}: no {text:?} on the page"))
+            };
+            let s = settle(&mut l.u);
+            let mut rects: Vec<egui::Rect> = names[..3].iter().map(|n| on_page(&s, n)).collect();
+            rects.push(control_rect(&mut l.u, names[3]));
+            click(&mut l.u, rects[1].center());
+            let s = settle(&mut l.u);
+            assert_eq!(projects(&l.u)["folder"], l.northwind.as_str(), "{view}, mirrored: {mirrored}: the folder opens");
+            rects.extend(names[4..6].iter().map(|n| on_page(&s, n)));
+            rects.push(control_rect(&mut l.u, names[6]));
+            placed.push(rects);
+        }
+        for ((name, en), rtl) in names.iter().zip(&placed[0]).zip(&placed[1]) {
+            assert!((en.min.x - (WINDOW_W - rtl.max.x)).abs() <= 1.0, "{view}, {name:?}: {en:?} in English, {rtl:?} mirrored");
+            assert_eq!(en.min.y, rtl.min.y, "{view}, {name:?}: on the same line");
+        }
+    }
+}

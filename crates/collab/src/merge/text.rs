@@ -408,12 +408,22 @@ fn merged_paragraphs(src: &[Src], chars: [&[char]; 3], sides: [&TextData; 3]) ->
         let p = po.get(i)? + after;
         Some([(Side::Branch, p, pb.get(j)? + after), (Side::Main, p, pm.get(k)? + after)])
     };
+    // A base paragraph's settings through side paragraphs `tb` and `tm`, merged three ways and
+    // recorded in `used`. A side paragraph whose settings already went to an earlier paragraph: the
+    // other side split it, and its own changes to this part win.
+    let tied = |used: &mut Used, [tb, tm]: [(Side, usize, usize); 2]| -> Option<ParaList> {
+        let wins = match (used.contains(&tb), used.contains(&tm)) {
+            (false, true) => Some(Side::Branch),
+            (true, false) => Some(Side::Main),
+            _ => None,
+        };
+        used.extend([tb, tm]);
+        merge_para(o.para_list(tb.1), b.para_list(tb.2), m.para_list(tm.2), wins)
+    };
     // The settings `s` gives the paragraph it is in (`after` 1: the one it starts, as a line break).
-    let lists = |s: &Src, after: usize| -> Option<Vec<ParaList>> {
+    let lists = |s: &Src, after: usize, used: &mut Used| -> Option<Vec<ParaList>> {
         Some(match *s {
-            Src::Kept { o: i, b: j, m: k } => {
-                vec![merge_para(o.para_list(po.get(i)? + after), b.para_list(pb.get(j)? + after), m.para_list(pm.get(k)? + after), None)?]
-            }
+            Src::Kept { o: i, b: j, m: k } => vec![tied(used, tie((i, j, k), after)?)?],
             Src::Typed(Side::Branch, j, _) => vec![b.para_list(pb.get(j)? + after)],
             Src::Typed(Side::Main, k, _) => vec![m.para_list(pm.get(k)? + after)],
             Src::Same(j, k) => vec![b.para_list(pb.get(j)? + after), m.para_list(pm.get(k)? + after)],
@@ -431,17 +441,9 @@ fn merged_paragraphs(src: &[Src], chars: [&[char]; 3], sides: [&TextData; 3]) ->
         let mut found = Vec::new();
         for s in body {
             if let Src::Kept { o: i, b: j, m: k } = *s {
-                let [tb, tm] = tie((i, j, k), 0)?;
-                if seen.insert([tb, tm]) {
-                    // A side paragraph whose settings already went to an earlier paragraph: the
-                    // other side split it, and its own changes to this part win.
-                    let wins = match (used.contains(&tb), used.contains(&tm)) {
-                        (false, true) => Some(Side::Branch),
-                        (true, false) => Some(Side::Main),
-                        _ => None,
-                    };
-                    found.push(merge_para(o.para_list(tb.1), b.para_list(tb.2), m.para_list(tm.2), wins)?);
-                    used.extend([tb, tm]);
+                let t = tie((i, j, k), 0)?;
+                if seen.insert(t) {
+                    found.push(tied(&mut used, t)?);
                 }
             }
         }
@@ -457,19 +459,14 @@ fn merged_paragraphs(src: &[Src], chars: [&[char]; 3], sides: [&TextData; 3]) ->
         let ends_typed = body.last().filter(|s| ch(s) == Some(&'\n'));
         if found.is_empty() && !filled && ends_typed.is_some_and(|s| over.is_none() || over_of(s).is_some()) {
             for s in body {
-                found.extend(lists(s, 0)?);
+                found.extend(lists(s, 0, &mut used)?);
             }
         }
         // Otherwise it is the paragraph of the first base char a side typed its text over, else
         // the one its line break, or the text's start, starts: its settings merge three ways.
         if found.is_empty() {
             found = match over.map(|s| (s, 0)).or(start.map(|s| (*s, 1))) {
-                Some((s, after)) => {
-                    if let Src::Kept { o: i, b: j, m: k } = s {
-                        used.extend(tie((i, j, k), after)?);
-                    }
-                    lists(&s, after)?
-                }
+                Some((s, after)) => lists(&s, after, &mut used)?,
                 None => {
                     used.extend([(Side::Branch, 0, 0), (Side::Main, 0, 0)]);
                     vec![merge_para(o.para_list(0), b.para_list(0), m.para_list(0), None)?]

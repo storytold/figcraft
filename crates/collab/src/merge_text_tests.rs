@@ -427,6 +427,23 @@ fn a_split_paragraph_keeps_each_sides_settings() {
         assert_eq!(m.characters, "alpha \nbeta");
         assert_eq!(lists(&m), [ListStyle::Bulleted, ListStyle::Numbered]);
     }
+    // The same when the bulleting side also rewrites "beta", so the new paragraph keeps none of
+    // the base chars.
+    for split_on_branch in [true, false] {
+        let (base, mut branch, mut main, t) = files(TextData::new("alpha beta"));
+        let (splits, rewrites) = if split_on_branch { (&mut branch, &mut main) } else { (&mut main, &mut branch) };
+        edit(splits, t, |d| {
+            d.replace_range(6, 6, "\n");
+            d.set_para_lists(7, 11, |p| p.list = ListStyle::Numbered);
+        });
+        edit(rewrites, t, |d| {
+            d.set_para_lists(0, 10, |p| p.list = ListStyle::Bulleted);
+            d.replace_range(6, 10, "BETA");
+        });
+        let m = merged(&base, &branch, &main, t);
+        assert_eq!(m.characters, "alpha \nBETA");
+        assert_eq!(lists(&m), [ListStyle::Bulleted, ListStyle::Numbered]);
+    }
     // Left as it was after the split, the new paragraph takes the other side's bullet too.
     let (base, mut branch, mut main, t) = files(TextData::new("alpha beta"));
     edit(&mut branch, t, |d| d.replace_range(6, 6, "\n"));
