@@ -110,6 +110,41 @@ fn a_guessed_reference_under_another_name_changes_nothing() {
     assert_eq!(s.selection(), [card]);
 }
 
+/// Ids inside other params, and the forms the hint suggests for them.
+#[test]
+fn a_guessed_reference_inside_a_param_is_told_how_to_refer() {
+    let mut s = Session::new();
+    let card = card(&mut s);
+    let slot = |id: Value| json!([{"id": id, "fills": true, "index": 0, "range": null}]);
+    let navigate = |dest: Value| json!({"type": "navigate", "dest": dest});
+    let comments = s.execute("comment.list", &json!({})).unwrap();
+    for (command, params) in [
+        ("comment.add", json!({"x": 10, "y": 10, "text": "Hi", "anchor": "$0"})),
+        ("comment.move", json!({"id": 1, "x": 10, "y": 10, "anchor": "$0"})),
+        ("collab.embedCode", json!({"target": "frame", "id": "$prev"})),
+        ("collab.embedCode", json!({"target": "prototype", "id": "$prev"})),
+        ("proto.interaction.add", json!({"id": card, "action": navigate(json!("$0"))})),
+        ("proto.interaction.add", json!({"id": card, "actions": [navigate(json!("$prev"))]})),
+        ("selection.setPaint", json!({"targets": slot(json!("$0")), "paint": "#ff0000"})),
+        ("object.renameFromContent", json!({"names": {"$prev": "Title"}})),
+    ] {
+        let msg = failed(s.execute(command, &params)).unwrap_or_else(|| panic!("{command} must be refused"));
+        assert!(msg.contains(r#""$ref": "name""#), "{command} {params}: {msg}");
+    }
+    assert_eq!(s.execute("comment.list", &json!({})).unwrap(), comments);
+    s.execute("comment.add", &json!({"x": 10, "y": 10, "text": "Hi", "anchor": true})).unwrap();
+
+    let frame = json!({"type": "frame", "x": 200, "y": 0, "width": 100, "height": 100});
+    let named = json!({"$ref": "next"});
+    let steps = json!([
+        {"command": "node.create", "as": "next", "params": frame},
+        {"command": "proto.interaction.add", "params": {"id": card, "action": navigate(named.clone())}},
+        {"command": "selection.setPaint", "params": {"targets": slot(named.clone()), "paint": "#ff0000"}},
+        {"command": "object.renameFromContent", "params": {"names": [{"id": named, "name": "Title"}]}},
+    ]);
+    s.execute("command.batch", &json!({"commands": steps})).unwrap();
+}
+
 /// Only layer ids get the hint: a name may start with `$`, and paint targets are not bare ids.
 #[test]
 fn a_dollar_string_that_is_no_layer_id_is_left_to_its_command() {

@@ -103,7 +103,17 @@ fn is_guessed_ref(v: &Value) -> bool {
     matches!(v, Value::String(s) if s.starts_with('$'))
 }
 
-const REF_HINT: &str = ". To use an earlier step's result, name that step with \"as\": \"name\" and pass";
+pub(crate) const REF_HINT: &str = ". To use an earlier step's result, name that step with \"as\": \"name\" and pass";
+
+/// Whether a layer id nested in `v` (an action's `dest`, a paint slot's `id`) is a guessed
+/// reference. The depth is bounded by the JSON parser's.
+fn has_guessed_ref(v: &Value) -> bool {
+    match v {
+        Value::Array(a) => a.iter().any(has_guessed_ref),
+        Value::Object(o) => o.iter().any(|(k, v)| (matches!(k.as_str(), "id" | "dest") && is_guessed_ref(v)) || has_guessed_ref(v)),
+        _ => false,
+    }
+}
 
 /// Params that hold a layer id, except where [`names_something_else`].
 const ID_KEYS: [&str; 8] = ["id", "parent", "layer", "frame", "page", "within", "mobile", "tablet"];
@@ -114,6 +124,10 @@ const ID_LIST_KEYS: [&str; 4] = ["ids", "targets", "marked", "closeGaps"];
 /// well start with `$`), or `selection.*`'s paint slots.
 fn names_something_else(cmd: &str, key: &str) -> bool {
     let is = |prefixes: &[&str]| prefixes.iter().any(|p| cmd.starts_with(p));
+    // Its `id` is a layer's, unlike the rest of `collab.*`.
+    if cmd == "collab.embedCode" {
+        return false;
+    }
     match key {
         "id" => is(&[
             "annotation.editCategory",
@@ -144,6 +158,7 @@ fn other_id_keys(cmd: &str) -> (&'static [&'static str], &'static [&'static str]
         "style.create" | "style.update" => (&["from"], &[]),
         "text.onPath" => (&["text", "path"], &[]),
         "measure.distances" => (&["to"], &[]),
+        "comment.add" | "comment.move" => (&["anchor"], &[]),
         "arrange.spacing" => (&[], &["between"]),
         _ if cmd.starts_with("proto.") => (&["start", "dest"], &[]),
         _ if cmd.starts_with("component.") => (&[], &["preferred"]),
@@ -377,7 +392,11 @@ pub fn blend(p: &Value, key: &str) -> Option<BlendMode> {
 pub fn parse<T: serde::de::DeserializeOwned>(cmd: &str, p: &Value, key: &str) -> Result<Option<T>> {
     match get(p, key) {
         None => Ok(None),
-        Some(v) => serde_json::from_value(v.clone()).map(Some).map_err(|e| bad(cmd, format!("`{key}`: {e}"))),
+        Some(v) => serde_json::from_value(v.clone()).map(Some).map_err(|e| {
+            // Only once it failed: an action's `dest` may be a frame's name, `$` and all.
+            let hint = if has_guessed_ref(v) { format!("{REF_HINT} {{\"$ref\": \"name\"}}") } else { String::new() };
+            bad(cmd, format!("`{key}`: {e}{hint}"))
+        }),
     }
 }
 
