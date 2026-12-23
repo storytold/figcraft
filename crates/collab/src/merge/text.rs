@@ -168,9 +168,22 @@ fn hunks<T: PartialEq>(o: &[T], x: &[T]) -> Vec<Hunk> {
     out
 }
 
-/// Both sides' edits of `n` base chars merged, or `None` when edits overlap or insert at the same
-/// place (and aren't the same edit).
-fn merge_edits(n: usize, (bc, hb): (&[char], &[Hunk]), (mc, hm): (&[char], &[Hunk])) -> Option<Edits> {
+/// Edit `h` of base `oc` into `c` as one edit per char it changed, when it replaces as many chars
+/// as it types; `None` for any other edit.
+fn per_char(oc: &[char], c: &[char], h: Hunk) -> Option<Vec<Hunk>> {
+    (h.end - h.start == h.len).then(|| {
+        (0..h.len)
+            .filter(|i| oc.get(h.start + i) != c.get(h.at + i))
+            .map(|i| Hunk { start: h.start + i, end: h.start + i + 1, at: h.at + i, len: 1 })
+            .collect()
+    })
+}
+
+/// Both sides' edits of base `oc` merged, or `None` when edits overlap or insert at the same place
+/// (and aren't the same edit). Overlapping edits that each replace as many chars as they type are
+/// compared char by char, so a char both changed the same way is one edit.
+fn merge_edits(oc: &[char], (bc, mut hb): (&[char], Vec<Hunk>), (mc, mut hm): (&[char], Vec<Hunk>)) -> Option<Edits> {
+    let n = oc.len();
     let typed = |c: &[char], h: &Hunk| c.get(h.at..h.at + h.len).map(<[char]>::to_vec);
     let mut out = Vec::with_capacity(n.max(bc.len()).max(mc.len()));
     let mut removed = Vec::new();
@@ -184,11 +197,17 @@ fn merge_edits(n: usize, (bc, hb): (&[char], &[Hunk]), (mc, hm): (&[char], &[Hun
         // insertion where the other side's edit removes chars goes before them; insertions at the
         // same place, like edits of the same chars, conflict.
         let insertion = |h: &Hunk| h.start == h.end;
-        let (side, h, same) = match (hb.get(ib), hm.get(im)) {
+        let (side, h, same) = match (hb.get(ib).copied(), hm.get(im).copied()) {
             (None, None) => break,
-            (Some(x), Some(y)) if (x.start == y.start && insertion(x) && insertion(y)) || (x.start < y.end && y.start < x.end) => {
-                if (x.start, x.end) != (y.start, y.end) || typed(bc, x)? != typed(mc, y)? {
-                    return None;
+            (Some(x), Some(y)) if (x.start == y.start && insertion(&x) && insertion(&y)) || (x.start < y.end && y.start < x.end) => {
+                if (x.start, x.end) != (y.start, y.end) || typed(bc, &x)? != typed(mc, &y)? {
+                    // Split once: single-char edits that still differ conflict.
+                    if x.end - x.start <= 1 && y.end - y.start <= 1 {
+                        return None;
+                    }
+                    hb.splice(ib..=ib, per_char(oc, bc, x)?);
+                    hm.splice(im..=im, per_char(oc, mc, y)?);
+                    continue;
                 }
                 (ib, im) = (ib + 1, im + 1);
                 (Side::Branch, x, Some(y))
@@ -347,7 +366,8 @@ fn paragraph_of(t: &[char]) -> Vec<usize> {
 }
 
 /// Paragraph settings `o` changed to `b` on the branch and `m` on main, merged field by field;
-/// `None` when a field changed both ways, unless the side `wins` changed it. The result keeps
+/// `None` when a field changed both ways, unless the side `wins` changed it, or when a start a side
+/// set would be dropped because the other side's list isn't numbered. The result keeps
 /// editing's rules: only a numbered paragraph keeps a start, and a plain one keeps a level only
 /// where a side left it plain at that level.
 fn merge_para(o: ParaList, b: ParaList, m: ParaList, wins: Option<Side>) -> Option<ParaList> {
@@ -368,6 +388,12 @@ fn merge_para(o: ParaList, b: ParaList, m: ParaList, wins: Option<Side>) -> Opti
         wrap: field(o.wrap, b.wrap, m.wrap, wins)?,
     };
     if p.list != ListStyle::Numbered {
+        // A start a side set, lost to the other side's list change, conflicts (unless the other
+        // side wins).
+        let lost = |x: ParaList, other: Side| x.start_offset != o.start_offset && x.start_offset != 0 && wins != Some(other);
+        if lost(b, Side::Main) || lost(m, Side::Branch) {
+            return None;
+        }
         p.start_offset = 0;
     }
     if p.list == ListStyle::None && ![o, b, m].iter().any(|x| x.list == ListStyle::None && x.indent == p.indent) {
@@ -542,7 +568,7 @@ fn merged_settings(o: &TextData, b: &TextData, m: &TextData) -> Option<TextData>
 /// both kept changed both ways).
 pub(super) fn merge_text(o: &TextData, b: &TextData, m: &TextData) -> Option<TextData> {
     let [oc, bc, mc]: [Vec<char>; 3] = [o, b, m].map(|t| t.characters.chars().collect());
-    let Edits { src, removed } = merge_edits(oc.len(), (bc.as_slice(), &hunks(&oc, &bc)), (mc.as_slice(), &hunks(&oc, &mc)))?;
+    let Edits { src, removed } = merge_edits(&oc, (bc.as_slice(), hunks(&oc, &bc)), (mc.as_slice(), hunks(&oc, &mc)))?;
     let chars = [oc.as_slice(), bc.as_slice(), mc.as_slice()];
     let mut out = merged_settings(o, b, m)?;
     out.style = merge_value(&o.style, &b.style, &m.style)?;

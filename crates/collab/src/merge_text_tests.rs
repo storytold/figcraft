@@ -411,6 +411,38 @@ fn different_settings_of_the_same_paragraph_merge() {
 }
 
 #[test]
+fn a_start_lost_to_the_other_sides_list_change_conflicts() {
+    // A numbered paragraph: one side bullets it, the other starts it at 5. Either way round it
+    // conflicts, and resolving it for the numbered side keeps the start.
+    for bullet_on_branch in [true, false] {
+        let mut numbered = TextData::new("one");
+        numbered.set_para_lists(0, 3, |p| p.list = ListStyle::Numbered);
+        let (base, mut branch, mut main, t) = files(numbered);
+        let (bullets, starts) = if bullet_on_branch { (&mut branch, &mut main) } else { (&mut main, &mut branch) };
+        edit(bullets, t, |d| d.set_para_lists(0, 3, |p| p.list = ListStyle::Bulleted));
+        edit(starts, t, |d| d.set_para_lists(0, 3, |p| p.start_offset = 4));
+        kind_conflict(&base, &branch, &main, t);
+    }
+}
+
+#[test]
+fn a_shared_change_next_to_one_sides_change_merges() {
+    // "abc": both sides change "b" to "B", one also changes "c" to "C". Either way round.
+    for both_on_branch in [true, false] {
+        let (base, mut branch, mut main, t) = files(TextData::new("abc"));
+        let (both, one) = if both_on_branch { (&mut branch, &mut main) } else { (&mut main, &mut branch) };
+        replace(both, t, "bc", "BC");
+        replace(one, t, "b", "B");
+        assert_eq!(merged(&base, &branch, &main, t).characters, "aBC");
+    }
+    // Different changes of "b" still conflict.
+    let (base, mut branch, mut main, t) = files(TextData::new("abc"));
+    replace(&mut branch, t, "bc", "BC");
+    replace(&mut main, t, "b", "X");
+    kind_conflict(&base, &branch, &main, t);
+}
+
+#[test]
 fn a_split_paragraph_keeps_each_sides_settings() {
     // "alpha beta": one side breaks the line before "beta" and numbers the new paragraph, the
     // other bullets the paragraph. "alpha" is the bullet and "beta" stays numbered, either way
