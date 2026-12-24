@@ -202,7 +202,7 @@ pub(crate) fn handle_input(
     // platform's IME off, which drops the composition (macOS then types plain letters).
     let editing = app.session.ds().map(|d| d.text_edit.is_some()).unwrap_or(false);
     if editing {
-        text_keys(app, ctx, &events, ime_input, paste.held);
+        text_keys(app, ctx, &events, ime_input, paste);
         return;
     }
     if events.is_empty() {
@@ -465,6 +465,28 @@ pub struct PasteEvents {
     /// The modifiers held when this frame's events began: each copy event takes the chord held at
     /// it from these and the modifier changes and keys before it.
     pub held: Modifiers,
+    /// The Cmd/Ctrl chord of a native paste request still waiting for its payload when this
+    /// frame's events began ([`note_paste_chord`]).
+    pub carried: Option<Modifiers>,
+}
+
+/// Where the chord of a native paste request waits for its payload between frames.
+fn paste_chord_id() -> egui::Id {
+    egui::Id::new("figcraft.paste_chord")
+}
+
+/// Note the modifiers `m` reported at an event (`press`: a key or button pressed at it) in the
+/// chord of a native paste request (`chord`). egui-winit swallows Cmd/Ctrl+V's keys, the browser's
+/// image paste takes its key away, and the clipboard can hand the payload over frames later, after
+/// the keys are up: the Cmd/Ctrl chord held last is the request's. A key that comes through, or a
+/// click, is other input, as are other keys held without Cmd/Ctrl (Shift+Insert pastes too). Its
+/// paste event takes it ([`PasteEvents::carried`]).
+fn note_paste_chord(chord: &mut Option<Modifiers>, m: Modifiers, press: bool) {
+    if press || (!m.command && m != Modifiers::NONE) {
+        *chord = None;
+    } else if m.command {
+        *chord = Some(m);
+    }
 }
 
 /// egui-winit swallows a plain Cmd/Ctrl+V, press and release, and sends a paste event for text or
@@ -476,13 +498,22 @@ pub struct PasteEvents {
 pub fn paste_events(app: &mut FigApp, ctx: &Context) -> PasteEvents {
     let board = in_board(app);
     let held = &mut app.ui.held;
-    let mut out = PasteEvents { held: *held, ..Default::default() };
+    let mut chord = ctx.data_mut(|d| d.get_temp::<Modifiers>(paste_chord_id()));
+    let mut out = PasteEvents { held: *held, carried: chord, ..Default::default() };
     ctx.input(|i| {
+        let mut pasted = false;
         for ev in &i.raw.events {
             match ev {
-                Event::ModifiersChanged(m) => *held = *m,
+                Event::ModifiersChanged(m) => {
+                    *held = *m;
+                    note_paste_chord(&mut chord, *m, false);
+                }
                 // A key carries the modifiers held at it, with or without a modifier change event.
-                Event::Key { modifiers, .. } => *held = *modifiers,
+                Event::Key { modifiers, pressed, .. } => {
+                    *held = *modifiers;
+                    note_paste_chord(&mut chord, *modifiers, *pressed);
+                }
+                Event::PointerButton { pressed, modifiers, .. } => note_paste_chord(&mut chord, *modifiers, *pressed),
                 // Without Cmd/Ctrl held it's another paste key (Shift+Insert, a Paste key).
                 Event::Paste(_) if held.command => out.drop_text |= cmd_binding(board, Key::V, *held) != Some("edit.paste"),
                 Event::PasteImage(_) => out.image = true,
@@ -490,7 +521,18 @@ pub fn paste_events(app: &mut FigApp, ctx: &Context) -> PasteEvents {
                 Event::WindowFocused(false) => *held = Modifiers::NONE,
                 _ => {}
             }
+            if matches!(ev, Event::Paste(_) | Event::PasteImage(_)) {
+                (chord, pasted) = (None, true);
+            }
         }
+        // The browser's image paste takes its key away: Cmd/Ctrl held in this frame is its chord.
+        if !pasted && i.raw.modifiers.command {
+            chord = Some(i.raw.modifiers);
+        }
+    });
+    ctx.data_mut(|d| match chord {
+        Some(m) => d.insert_temp(paste_chord_id(), m),
+        None => d.remove::<Modifiers>(paste_chord_id()),
     });
     out
 }
@@ -911,7 +953,7 @@ impl ImeInputBaseline {
 /// Apply a batch of text, IME, paste, copy, cut and key events: reject all IME events for an
 /// interrupted composition, swallow text produced by a key that ran a shortcut, then finish
 /// with triple-click line selection and preedit sync.
-fn text_keys(app: &mut FigApp, ctx: &Context, events: &[Event], ime_input: Option<ImeInputBaseline>, mut held: Modifiers) {
+fn text_keys(app: &mut FigApp, ctx: &Context, events: &[Event], ime_input: Option<ImeInputBaseline>, paste: PasteEvents) {
     // Validate once before the batch: an accepted DeleteSurrounding deliberately clears preedit,
     // but its following Commit still belongs to the same valid transaction. An interrupted
     // composition's deletes and Commit must all be rejected, not just the first stale event.
@@ -920,28 +962,41 @@ fn text_keys(app: &mut FigApp, ctx: &Context, events: &[Event], ime_input: Optio
     // which comes before the next key.
     let mut skip_text = false;
     let paste_in_batch = events.iter().any(|e| matches!(e, Event::Paste(_)));
-    // The browser sends a chord's key and then its paste event. Shift/Alt+Cmd/Ctrl+V's key, not the
-    // modifiers still held when its paste is handled, says to match the style; with copied
-    // properties, Paste properties' key pastes them onto the selected chars or the run at the caret
-    // (the characters on the clipboard stay out), and its paste event is the chord's own. Either
-    // holds for the chord's own paste event only.
-    let (mut style_paste, mut chord_paste) = (false, false);
+    // The browser sends a chord's key and then its paste event, before the key goes up.
+    // Shift/Alt+Cmd/Ctrl+V's key, not the modifiers still held when its paste is handled, says to
+    // match the style; with copied properties, Paste properties' key pastes them onto the selected
+    // chars or the run at the caret (the characters on the clipboard stay out), and its paste event,
+    // with the chord held (`chord_paste`), is the chord's own. On the desktop such a chord brings
+    // no paste event: either ends with the chord's keys.
+    let (mut style_paste, mut chord_paste) = (false, None);
+    // The desktop sends a Cmd/Ctrl+V chord as a paste event alone, maybe frames later.
+    let (mut held, mut chord) = (paste.held, paste.carried);
     for ev in events {
         if reject_ime && matches!(ev, Event::Ime(_)) {
             continue;
         }
-        // The modifiers held at each event: the desktop sends a Cmd/Ctrl+V chord as a paste event
-        // alone, and the keys held at it say which chord it is.
+        // The modifiers held at each event, and the chord a native paste event came by.
         match ev {
-            Event::ModifiersChanged(m) => held = *m,
+            Event::ModifiersChanged(m) => {
+                held = *m;
+                note_paste_chord(&mut chord, *m, false);
+            }
             Event::WindowFocused(false) => held = Modifiers::NONE,
             Event::Key { modifiers, pressed, .. } => {
                 held = *modifiers;
+                note_paste_chord(&mut chord, *modifiers, *pressed);
+                (style_paste, chord_paste) = (false, None);
                 if *pressed {
-                    (skip_text, style_paste, chord_paste) = (false, false, false);
+                    skip_text = false;
                 }
             }
+            Event::PointerButton { pressed, modifiers, .. } => note_paste_chord(&mut chord, *modifiers, *pressed),
             _ => {}
+        }
+        // The chord held at it, or for a payload handed over after the keys went up, the one held last.
+        let by = if held.command { held } else { chord.unwrap_or(held) };
+        if matches!(ev, Event::Paste(_) | Event::PasteImage(_)) {
+            chord = None;
         }
         match ev {
             Event::Text(t) => {
@@ -950,9 +1005,9 @@ fn text_keys(app: &mut FigApp, ctx: &Context, events: &[Event], ime_input: Optio
                 }
             }
             Event::Ime(ime) => ime_event(app, ctx, ime),
-            Event::Paste(_) | Event::PasteImage(_) if std::mem::take(&mut chord_paste) => {}
-            // Text or an image alike: the chord held picks the command, not what the clipboard holds.
-            Event::Paste(_) | Event::PasteImage(_) if held.command && pastes_props(app, Key::V, Some(Key::V), held) => {
+            Event::Paste(_) | Event::PasteImage(_) if chord_paste.take() == Some(held) => {}
+            // Text or an image alike: the chord picks the command, not what the clipboard holds.
+            Event::Paste(_) | Event::PasteImage(_) if by.command && pastes_props(app, Key::V, Some(Key::V), by) => {
                 if !composing(app) {
                     app.run("edit.pasteProperties", json!({}));
                 }
@@ -970,7 +1025,7 @@ fn text_keys(app: &mut FigApp, ctx: &Context, events: &[Event], ime_input: Optio
                     app.run("edit.pasteProperties", json!({}));
                 }
                 skip_text = true;
-                chord_paste = *key == Key::V && m.command;
+                chord_paste = (*key == Key::V && m.command).then_some(*m);
             }
             // On the desktop the chord comes without a paste event: paste the clipboard's characters.
             Event::Key { key: Key::V, pressed: true, modifiers: m, .. } if match_style_chord(*m) => {

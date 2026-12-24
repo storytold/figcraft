@@ -240,13 +240,24 @@ fn during_a_composition_the_chord_is_the_imes() {
 fn paste_properties_on_cmd_v_takes_the_desktops_paste_event() {
     let _keys = crate::shortcuts_tests::user_keys();
     let cmd = Modifiers { command: true, mac_cmd: true, ..Modifiers::NONE };
-    // The desktop sends Cmd/Ctrl+V as a paste event alone, an image paste event for an image, and
-    // Cmd/Ctrl can be let go before the frame handles it.
-    let mut runs = Vec::new();
+    let pressed = Event::ModifiersChanged(cmd);
+    let let_go = Event::ModifiersChanged(Modifiers::NONE);
+    // The desktop sends Cmd/Ctrl+V as a paste event alone (its keys swallowed), an image paste
+    // event for an image, and Cmd/Ctrl can be let go before the frame handles it. A clipboard
+    // that answers later hands the payload over in a later frame, the keys up by then; the
+    // browser's image paste takes the key away, and its image comes frames later too.
+    let mut cases: Vec<(Vec<Event>, Modifiers, Event)> = Vec::new();
     for paste in [Event::Paste("junk".into()), Event::PasteImage(Default::default())] {
+        cases.push((vec![pressed.clone(), paste.clone(), let_go.clone()], Modifiers::NONE, let_go.clone()));
+        cases.push((vec![pressed.clone(), let_go.clone()], Modifiers::NONE, paste.clone()));
+    }
+    cases.push((Vec::new(), cmd, Event::PasteImage(Default::default())));
+    let mut runs = Vec::new();
+    for (request, held, delivered) in cases {
         let (mut u, target) = copied_properties(4, 7);
         u.app.run("pref.shortcut", json!({"id": "edit.pasteProperties", "keys": ["Cmd+V"], "replace": true}));
-        u.frame_with(vec![Event::ModifiersChanged(cmd), paste, Event::ModifiersChanged(Modifiers::NONE)], Modifiers::NONE);
+        u.frame_with(request, held);
+        u.frame_with(vec![delivered], Modifiers::NONE);
         let pasted = text(&u, target);
         u.app.run("edit.undo", json!({}));
         runs.push((pasted, text(&u, target)));
@@ -258,6 +269,7 @@ fn paste_properties_on_cmd_v_takes_the_desktops_paste_event() {
     for (pasted, undone) in runs {
         assert_eq!(pasted.characters, "one two", "the clipboard's characters stay out");
         assert_eq!(pasted.style_at(5).font_style, "Bold", "the word takes the copied look");
+        assert_eq!(pasted.style_at(0).font_style, "Regular", "only the word");
         assert_eq!((undone.characters.as_str(), undone.style_at(5).font_style.as_str()), ("one two", "Regular"), "one undo takes it back");
     }
 }
@@ -289,6 +301,23 @@ fn a_rich_paste_beside_the_default_properties_chord_keeps_its_formatting() {
     u.frame_with(chord.into_iter().chain([Event::Paste("Bold".into())]).collect(), Modifiers::NONE);
     let t = text(&u, target);
     assert_eq!(t.characters, "TargetBold");
+    assert_eq!((t.style_at(6).font_style.as_str(), t.style_at(6).font_size), ("Bold", 24.0), "the pasted characters keep their look");
+}
+
+#[test]
+fn a_desktop_paste_after_the_properties_chord_in_one_frame_keeps_its_formatting() {
+    let _keys = crate::shortcuts_tests::user_keys();
+    let (mut u, target, _) = copy_the_bold_word();
+    u.app.session.clipboard.props = Some(json!({"fontSize": 40}));
+    u.app.session.clipboard.props_source_doc = u.app.session.ds().unwrap().uid;
+    // On the desktop the chord's keys come through, press and release, with no paste event; a plain
+    // Cmd/Ctrl+V then comes as a paste event alone.
+    let cmd = Modifiers { command: true, mac_cmd: true, ..Modifiers::NONE };
+    let release = Event::Key { key: Key::V, physical_key: Some(Key::V), pressed: false, repeat: false, modifiers: PROPS_CHORD };
+    u.frame_with(vec![props_key(), release, Event::ModifiersChanged(cmd), Event::Paste("Bold".into())], cmd);
+    let t = text(&u, target);
+    assert_eq!(t.characters, "TargetBold", "the paste lands");
+    assert_eq!(t.style_at(0).font_size, 40.0, "the properties went on the run at the caret");
     assert_eq!((t.style_at(6).font_style.as_str(), t.style_at(6).font_size), ("Bold", 24.0), "the pasted characters keep their look");
 }
 
