@@ -235,10 +235,17 @@ impl Session {
                 ServerMsg::Branches(list) => {
                     // What waited for a busy tab came before this list (a reconnect's), which has
                     // it. An acknowledgement of an edit of yours that changed nothing would settle
-                    // the edit the reconnect sends again instead, so it goes.
+                    // the edit the reconnect sends again instead, so it goes. So do the reviews of a
+                    // listed branch: its list of them follows, and once it closes the branch's tab,
+                    // an older one would come after it.
                     let me = self.live.sessions.get(&id).and_then(|l| l.client.as_ref()).map(|c| c.id());
                     still_waiting.retain(|m| {
-                        !matches!(m, ServerMsg::Branch(ev) if matches!(&**ev, BranchEvent::Edited { author, changes, .. } if Some(*author) == me && changes.is_empty()))
+                        let ServerMsg::Branch(ev) = m else { return true };
+                        match &**ev {
+                            BranchEvent::Edited { author, changes, .. } => Some(*author) != me || !changes.is_empty(),
+                            BranchEvent::Reviewed { id, .. } | BranchEvent::Reviews { id, .. } => !list.iter().any(|b| b.id == *id),
+                            _ => true,
+                        }
                     });
                     self.live_branches_welcome(id, list);
                     continue;

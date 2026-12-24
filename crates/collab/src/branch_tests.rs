@@ -1608,6 +1608,19 @@ fn a_layer_reordered_where_a_refused_merge_moved_it_keeps_its_old_siblings_order
 }
 
 #[test]
+fn a_layer_added_to_a_frame_a_refused_merge_took_a_layer_out_of_stays_beside_it() {
+    // The merge deletes the rectangle; a new layer is drawn in its frame while the merge waits.
+    let (server, c, _, frame, rect) = after_a_refused_merge(&|d, _, rect| d.remove(rect).unwrap(), &|d, _, frame| {
+        d.create(frame, NodeKind::Rectangle, "New", 10.0, 60.0, 20.0, 20.0).unwrap();
+    });
+    for main in [server.document(), c.document()] {
+        let kids = &main.node(frame).unwrap().children;
+        assert!(kids.contains(&rect), "the refused merge's deletion is undone");
+        assert!(kids.iter().any(|k| main.node(*k).unwrap().name == "New"), "the layer drawn meanwhile is kept");
+    }
+}
+
+#[test]
 fn a_layer_linked_to_a_style_a_refused_merge_brought_links_to_nothing_on_main() {
     // The merge brings a paint style; a layer of main is linked to it while the merge waits.
     let styled = |d: &mut Document, _: NodeId, _: NodeId| {

@@ -163,12 +163,13 @@ fn same_effect(before: &Replica, made: &Diff, with_before: &Replica, with_after:
     if !made.changes.iter().filter(|c| c.node().is_none()).all(|c| there.changes.contains(c)) {
         return false;
     }
-    // The children `n` has here are in the order they have where the batch was made, and the
-    // batch changed that order there too.
+    // The children `n` has both here and where the batch was made are in the same order in both,
+    // and the batch changed that order there too. A child only one of them has (one the merge
+    // took out, back here) has no order there to keep.
     let same_order = |id: NodeId, n: &figcraft_doc::Node| {
-        wb.node(id)
-            .zip(wa.node(id))
-            .is_some_and(|(w, m)| w.children != m.children && m.children.iter().filter(|c| n.children.contains(c)).eq(n.children.iter()))
+        wb.node(id).zip(wa.node(id)).is_some_and(|(w, m)| {
+            w.children != m.children && m.children.iter().filter(|c| n.children.contains(c)).eq(n.children.iter().filter(|c| m.children.contains(c)))
+        })
     };
     // A style only the merge brought: a layer linking to it here would link to nothing.
     let merge_only = |s: &String| !va.styles.iter().any(|st| st.id == *s) && wa.styles.iter().any(|st| st.id == *s);

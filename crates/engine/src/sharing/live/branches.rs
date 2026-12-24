@@ -704,6 +704,14 @@ impl Session {
         let head_doc = Arc::new(view_rep.document().clone());
         let id = wb.id.clone();
         let state = from_status(wb.status);
+        // Closed while you were away (rather than closed before, its tab reopened here).
+        let closed_meanwhile = state != BranchState::Active
+            && self
+                .docs
+                .iter()
+                .find(|d| d.uid == main_uid)
+                .and_then(|m| m.branches.iter().find(|b| b.id == id))
+                .is_some_and(|b| b.state == BranchState::Active);
         self.live_branch_history_base(session_id, &id, base_rep.clone());
         if state == BranchState::Active
             && let Some(live) = self.live.sessions.get_mut(&session_id)
@@ -746,12 +754,14 @@ impl Session {
         }
         if state == BranchState::Active {
             self.update_open_branch_tab(session_id, main_uid, &id, head_doc);
-        } else if let Some(tab) = branches::tab_of(self, main_uid, &id).and_then(|t| self.docs.get(t)) {
+        } else if closed_meanwhile && let Some(tab) = branches::tab_of(self, main_uid, &id).and_then(|t| self.docs.get(t)) {
             // The branch was closed while you were away: its tab closes, as when it is closed
             // while you are here. What the tab has that it never sent (it was busy, showing a
-            // version) opens beside the file first.
+            // version, or nothing was synced of it yet) opens beside the file first. A branch
+            // closed before keeps its reopened tab, with what it has, as it does while connected.
             let mine = tab.document_itself().clone();
-            let unsent = tab_base.is_some_and(|since| diff(&Replica::new((*since).clone()), &mine).is_ok_and(|d| !d.changes.is_empty()));
+            let since = tab_base.unwrap_or_else(|| head_doc.clone());
+            let unsent = diff(&Replica::new((*since).clone()), &mine).is_ok_and(|d| !d.changes.is_empty());
             if unsent && !beside {
                 self.branch_design_beside(main_uid, &id, &mine, false);
             }
@@ -778,16 +788,13 @@ impl Session {
             return;
         }
         // A request for you this file hasn't seen yet (made while you were away), unless it is
-        // your own one the list confirms.
+        // your own one the list confirms, or its branch was merged or archived since: that one
+        // can't be answered any more.
         let you = self.branch_reviewer_name(main_uid);
-        let seen = self
-            .docs
-            .iter()
-            .find(|d| d.uid == main_uid)
-            .and_then(|m| m.branches.iter().find(|b| b.id == id))
-            .and_then(|b| b.reviewers.get(&you))
-            .cloned();
-        let mut invited = reviewers.get(&you).is_some_and(|r| r.decision == Decision::Requested && seen.as_ref() != Some(r));
+        let branch = self.docs.iter().find(|d| d.uid == main_uid).and_then(|m| m.branches.iter().find(|b| b.id == id));
+        let active = branch.is_some_and(|b| b.state == BranchState::Active);
+        let seen = branch.and_then(|b| b.reviewers.get(&you)).cloned();
+        let mut invited = active && reviewers.get(&you).is_some_and(|r| r.decision == Decision::Requested && seen.as_ref() != Some(r));
         if let Some(live) = self.live.doc_mut(main_uid) {
             if live.pending_reviews.get(id).is_some_and(|q| q.iter().any(|p| p.reviewer == you && reviewers.get(&you) == Some(&p.review))) {
                 invited = false;

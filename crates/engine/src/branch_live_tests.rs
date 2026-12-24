@@ -1019,6 +1019,32 @@ fn a_branch_archived_while_its_tab_showed_a_version_closes_with_the_last_edit_on
     assert_eq!(b.head.node(r).unwrap().name, "Peer's last edit");
 }
 
+#[test]
+fn an_edit_on_a_reopened_archived_branch_is_kept_through_a_reconnect() {
+    let mut room = Room::new(base(), 1, 50);
+    room.settle();
+    let (_, r) = frame_and_rect(room.server.document());
+    let id = ok(room.s(0), "branch.create", json!({"name": "Reopened"}))["id"].as_str().unwrap().to_string();
+    room.settle();
+    ok(room.s(0), "branch.archive", json!({"id": id}));
+    room.settle();
+    ok(room.s(0), "branch.open", json!({"id": id}));
+    ok(room.s(0), "node.set", json!({"id": r, "props": {"name": "Edited after reopening"}}));
+    room.disconnect(0);
+    room.reconnect(0);
+    room.settle();
+    let s = room.s(0);
+    assert_eq!(s.doc().unwrap().node(r).unwrap().name, "Edited after reopening", "the reopened tab keeps the edit");
+    let main = crate::branches::file_tab(s);
+    ok(s, "doc.switch", json!({"index": main}));
+    let path = temp_file("reopened-archived");
+    ok(s, "file.saveAs", json!({"path": path}));
+    let reopened = reopen(&path);
+    let b = reopened.ds().unwrap().branches.iter().find(|b| b.id == id).unwrap().clone();
+    assert_eq!(b.state, figcraft_format::BranchState::Archived);
+    assert_eq!(b.head.node(r).unwrap().name, "Edited after reopening");
+}
+
 /// The names in branch `id`'s history as `s` has it (its tab's when open).
 fn branch_history(s: &Session, id: &str) -> Vec<String> {
     let main = s.docs[crate::branches::file_tab(s)].uid;
@@ -1395,6 +1421,64 @@ fn a_review_that_waited_for_a_version_preview_leaves_the_branch_mergeable_after_
     ok(room.s(0), "branch.merge", json!({"id":id}));
     room.settle();
     assert_eq!(ok(room.s(1), "branch.list", json!({}))[0]["state"], "merged", "the server took the merge as current");
+}
+
+#[test]
+fn a_request_that_waited_for_a_preview_doesnt_undo_the_decision_on_a_branch_closed_while_away() {
+    use figcraft_collab::{BranchReq, BranchStatus, Client, ClientMsg, Outgoing};
+    use figcraft_doc::branch_review::{BranchReview, Decision};
+    let (mut s, script, mut server, me) = reviewing_guest(&base());
+    let main = s.docs[s.active].uid;
+    let id = ok(&mut s, "branch.create", json!({}))["id"].as_str().unwrap().to_owned();
+    exchange(&mut s, &script, &mut server, me);
+    let mut join = |name: &str| {
+        let ClientMsg::Hello(h) = Client::hello("f", "", name, "") else { panic!() };
+        server.join(h).unwrap()
+    };
+    let ((kim, _), (lee, _)) = (join("Kim"), join("Lee"));
+    let for_me = |out: Vec<Outgoing>, me: u32| -> Vec<Event> {
+        out.into_iter()
+            .filter_map(|o| match o {
+                Outgoing::To(to, m) if to == me => Some(Event::Sync(m)),
+                Outgoing::All(m) => Some(Event::Sync(m)),
+                Outgoing::Others(from, m) if from != me => Some(Event::Sync(m)),
+                _ => None,
+            })
+            .collect()
+    };
+    let review = |reviewer: &str, decision, note: &str| {
+        let review = BranchReview { decision, note: note.into() };
+        ClientMsg::Branch(Box::new(BranchReq::Review { id: id.clone(), reviewer: reviewer.into(), review }))
+    };
+    // Kim's request for Lee reaches the branch's tab while it shows a version, and waits there.
+    ok(&mut s, "version.preview", json!({"index":0}));
+    push(&script, for_me(server.receive(kim, review("Lee", Decision::Requested, "")), me));
+    poll(&mut s);
+    // The connection drops; Lee approves and Kim archives the branch meanwhile.
+    push(&script, vec![Event::Status(crate::live::Status::Reconnecting { attempt: 1 })]);
+    poll(&mut s);
+    server.leave(me);
+    server.receive(lee, review("Lee", Decision::Approved, "Ship it"));
+    server.receive(kim, ClientMsg::Branch(Box::new(BranchReq::SetState { id: id.clone(), status: BranchStatus::Archived })));
+    // Back: the branch list and its reviews arrive together.
+    let ClientMsg::Hello(mut h) = Client::hello("f", "", "Me", "") else { panic!() };
+    h.resume = s.live_of(main).client().map(Client::resume);
+    let (back, out) = server.join(h).unwrap();
+    let mut incoming = vec![Event::Welcome { info: info(Role::Guest, back), peers: vec![] }];
+    incoming.extend(for_me(out, back));
+    push(&script, incoming);
+    poll(&mut s);
+    exchange(&mut s, &script, &mut server, back);
+    let approved = json!({"decision":"approved","note":"Ship it"});
+    assert_eq!(ok(&mut s, "branch.review", json!({"id":id}))["reviewers"]["Lee"], approved);
+    let index = s.docs.iter().position(|d| d.uid == main).unwrap();
+    ok(&mut s, "doc.switch", json!({"index":index}));
+    let path = temp_file("closed-after-a-waiting-request");
+    ok(&mut s, "file.saveAs", json!({"path":path}));
+    let reopened = reopen(&path);
+    let b = reopened.ds().unwrap().branches.iter().find(|b| b.id == id).unwrap().clone();
+    let lee = &b.reviewers["Lee"];
+    assert_eq!((lee.decision, lee.note.as_str()), (figcraft_doc::branch_review::Decision::Approved, "Ship it"));
 }
 
 #[test]
@@ -2656,6 +2740,27 @@ fn a_request_made_while_you_were_away_is_announced_once() {
     push(&script, vec![list()]);
     poll(&mut s);
     assert_eq!(s.message, None);
+}
+
+#[test]
+fn a_request_left_on_a_closed_branch_is_kept_but_not_announced() {
+    use figcraft_collab::{BranchEvent, ServerMsg};
+    use figcraft_doc::branch_review::{BranchReview, Decision};
+    let (mut s, script, mut server, peer) = reviewing_guest(&base());
+    let main = s.active;
+    let id = ok(&mut s, "branch.create", json!({}))["id"].as_str().unwrap().to_owned();
+    exchange(&mut s, &script, &mut server, peer);
+    ok(&mut s, "branch.archive", json!({"id":id}));
+    exchange(&mut s, &script, &mut server, peer);
+    // Joining again, the branch's reviews still hold an unanswered request for you.
+    let you = s.branch_reviewer_name(s.docs[main].uid);
+    let request = BranchReview { decision: Decision::Requested, note: "Please look".into() };
+    let list = BranchEvent::Reviews { id: id.clone(), reviewers: [(you.clone(), request)].into() };
+    s.message = None;
+    push(&script, vec![Event::Sync(ServerMsg::Branch(Box::new(list)))]);
+    poll(&mut s);
+    assert!(!s.message.as_deref().is_some_and(|m| m.contains("asked to review")), "{:?}", s.message);
+    assert_eq!(ok(&mut s, "branch.review", json!({"id":id}))["reviewers"][&you]["note"], "Please look", "the request stays on record");
 }
 
 #[test]
