@@ -462,11 +462,13 @@ fn properties_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId) {
     let plus = header_with_plus(ui, tr("Properties"), tr("Create component property"));
     menu_popup(&plus).width(180.0).show(|ui| {
         let swap_default = comps.iter().map(|(c, _)| *c).find(|c| *c != owner && first != Some(*c));
-        let items: [(&str, &str, Value); 4] = [
+        let items: [(&str, &str, Value); 5] = [
             (tr("Boolean"), "boolean", json!(true)),
             (if is_set { tr("Variant") } else { tr("Variant (creates a component set)") }, "variant", json!("Default")),
             (tr("Text"), "text", json!("Text")),
             (tr("Instance swap"), "instanceSwap", swap_default.map(|c| json!(c.0)).unwrap_or(Value::Null)),
+            // Unassigned: a frame's Slot row picks it later.
+            (tr("Slot"), "slot", Value::Null),
         ];
         for (label, ty, default) in items {
             if ty == "instanceSwap" && default.is_null() {
@@ -1406,7 +1408,7 @@ pub(crate) fn swap_dropdown(
 }
 
 /// A component menu's groups: a heading (or none) and its components (id, name).
-type CompGroups<'a, T> = Vec<(Option<&'a str>, Vec<(T, &'a str)>)>;
+pub(crate) type CompGroups<'a, T> = Vec<(Option<&'a str>, Vec<(T, &'a str)>)>;
 
 /// A component a swap or slot menu offers: a local one, or one of an enabled library (its id
 /// and the component's id there).
@@ -1492,7 +1494,7 @@ fn component_menu<'a, T: Copy>(
 /// [`component_menu`], with `footer` (rows such as commands) under the list, in place while the
 /// list scrolls. With `keep_open` picking a component (by click or Enter) leaves the menu open, so
 /// that several can be ticked in a row.
-fn component_menu_with<'a, T: Copy>(
+pub(crate) fn component_menu_with<'a, T: Copy>(
     ui: &Ui,
     field: &egui::Response,
     width: f32,

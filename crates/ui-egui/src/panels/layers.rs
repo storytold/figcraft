@@ -116,14 +116,14 @@ pub fn rail(app: &mut FigApp, ui: &mut Ui) -> bool {
     let mut items = vec![
         (Icon::Page, tr("File"), Some(LeftTab::File)),
         (Icon::Assets, tr("Assets"), Some(LeftTab::Assets)),
-        (Icon::Styles, tr("Variables"), None),
+        (Icon::Variable, tr("Variables"), None),
     ];
     // The Agent sits with the file tabs on the desktop: it takes the whole panel while it is open.
     #[cfg(not(target_arch = "wasm32"))]
-    items.insert(2, (Icon::Comment, tr("Agent"), Some(LeftTab::Agent)));
+    items.insert(2, (Icon::Agent, tr("Agent"), Some(LeftTab::Agent)));
     // Icon libraries are downloaded, so the browser build has none.
     #[cfg(not(target_arch = "wasm32"))]
-    items.insert(2, (Icon::Star, tr("Icons"), Some(LeftTab::Icons)));
+    items.insert(2, (Icon::IconLibrary, tr("Icons"), Some(LeftTab::Icons)));
     // More shapes, on boards: their shape sets.
     if app.session.doc().is_ok_and(figcraft_engine::board::is_board) {
         items.push((Icon::Polygon, tr("Shapes"), Some(LeftTab::Shapes)));

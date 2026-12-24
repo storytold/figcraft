@@ -1,9 +1,8 @@
 //! FigCraft's icon set, drawn in code from simple primitives on a 16×16 grid. Original artwork
 //! (MIT OR Apache-2.0): no third-party icons are used anywhere.
 //!
-//! The grid is pixel-exact at 16 px: 1-unit strokes sit on half coordinates (pixel centres) and
-//! fills on whole ones. Larger boxes scale by whole steps and smaller ones are hinted: straight
-//! strokes snap to the pixel grid so they stay one sharp pixel wide at any size.
+//! Tool, mode and sidebar marks share a stroke weight from 14 to 20 points. Strokes taper
+//! in smaller boxes and grow in larger previews. The FigCraft logo keeps its own grid fit.
 
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
@@ -22,6 +21,9 @@ macro_rules! icons {
         }
     };
 }
+
+/// Stroke width in points for standard icons and their custom toolbar and canvas variants.
+pub(crate) const ICON_STROKE: f32 = 1.25;
 
 mod draw;
 
@@ -51,6 +53,14 @@ icons! {
     Text,
     TextOnPath,
     Comment,
+    /// The agent workspace in the navigation rail.
+    Agent,
+    /// The icon browser, distinct from a star shape.
+    IconLibrary,
+    /// Drawing mode, distinct from the pencil tool.
+    Draw,
+    /// Design mode, distinct from the frame tool.
+    Design,
     Actions,
     Chevron,
     ChevronRight,
@@ -448,6 +458,7 @@ mod tests {
                 Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
                 Shape::LineSegment { points, .. } => out.extend(points),
                 Shape::Path(p) => out.extend(&p.points),
+                Shape::Mesh(m) => out.extend(m.vertices.iter().filter(|v| v.color.a() > 0).map(|v| v.pos)),
                 Shape::Circle(c) => out.push(c.center),
                 _ => {}
             }
@@ -485,6 +496,19 @@ mod tests {
             ctx.run_ui(egui::RawInput::default(), |ui| paint(ui.painter(), Rect::from_min_size(Pos2::ZERO, Vec2::splat(32.0)), icon, Color32::WHITE));
         out.textures_delta.clear();
         out.shapes.into_iter().map(|c| c.shape).collect()
+    }
+
+    /// Each navigation control needs a recognisable mark of its own next to the tool or
+    /// command whose icon it used to share.
+    #[test]
+    fn navigation_icons_differ_from_their_former_tools() {
+        for (control, tool) in
+            [(Icon::Agent, Icon::Comment), (Icon::IconLibrary, Icon::Star), (Icon::Draw, Icon::Pencil), (Icon::Design, Icon::Frame)]
+        {
+            let mark = shapes_at_32(control);
+            assert!(!mark.is_empty(), "{control:?} should draw a mark");
+            assert_ne!(mark, shapes_at_32(tool), "{control:?} and {tool:?} should be distinguishable");
+        }
     }
 
     /// Frame and Text stay a grid unit inside the box, so their long hinted strokes don't
