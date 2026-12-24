@@ -1015,8 +1015,9 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   After the fetch, a file that has detached instances of the library's components sends
   `reportDetached` with its counts; the server keeps them beside the file's usage report (in the
   same `usage.json` entry, capped the same way) and answers `detached` with them. It sends
-  `reportInserted` the same way with the instances it has inserted (placed, pasted or duplicated;
-  not those nested in another instance). What either total grows past that file's highest counts
+  `reportInserted` the same way with the instances it has inserted (placed, pasted or duplicated,
+  not those nested in another instance; an instance swapped to a component, or one added to an
+  instance's slot, which counts the added component and not the one holding the slot). What either total grows past that file's highest counts
   in the current week, a Monday at 00:00 UTC, over all files (`actions.json`, a year of weeks,
   capped), and `actions` answers with those weeks. A file that holds copies of the library's
   styles or variables sends `reportAssets` with how many of its layers use each (at most 250 of

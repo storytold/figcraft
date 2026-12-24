@@ -236,6 +236,9 @@ pub struct Libraries {
     /// snapshot: which of the published ones are).
     #[serde(default, skip_serializing_if = "StickerMarks::is_empty")]
     pub stickers: StickerMarks,
+    /// In a published snapshot, the source folder path of each offered component.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub component_folders: BTreeMap<NodeId, Vec<String>>,
     /// Main components cut from a file that published them and pasted into this one: the
     /// library asset each was, so this file's publish review tells them from new components.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -360,6 +363,7 @@ impl Libraries {
             && self.inserted.is_empty()
             && self.asset_counts.is_empty()
             && self.stickers.is_empty()
+            && self.component_folders.is_empty()
             && self.moved.is_empty()
     }
 

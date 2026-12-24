@@ -1009,7 +1009,9 @@ pub(crate) fn tool_title(name: &str, args: &Value) -> String {
         return format!("Skill: {}", args.get("name").and_then(Value::as_str).unwrap_or(""));
     }
     if name == crate::brief::TOOL_NAME {
-        return if args.get("spec").is_some() || args.get("brief").is_some() {
+        return if args.get("skip").is_some() {
+            "Design system: keep whether this file goes without one".into()
+        } else if args.get("spec").is_some() || args.get("brief").is_some() {
             "Design system: make the 00 · Design System page".into()
         } else {
             "Design system: read the 00 · Design System page".into()
@@ -1124,10 +1126,11 @@ means the frames on it.\n\
 - If a tool is denied or fails, say so plainly and continue with what you can do.\n\
 \n\
 How you work on a design request (new screens, pages, flows or components; not small edits to existing layers):\n\
-1. Foundations first. The file must have the page '00 · Design System'. If the request's page list has none, call `design_system` (no arguments) to check, \
-then propose a design system from what the user said: product and platform, primary colour (and secondary or accent if it helps), greys, light/dark, \
+1. Foundations first. The file must have the page '00 · Design System'. If the request's page list has none, call `design_system` (no arguments) to check; \
+when it says the user chose to go without one, skip this step and design with what the file has. Otherwise propose a design system from what the user said: product and platform, primary colour (and secondary or accent if it helps), greys, light/dark, \
 heading and body fonts, corners, shadows, an open-source icon set and its style, tone and copy language. Give it in a few short lines and ask the user \
-to confirm or change it; stop there. When the user confirms (or asked you to go ahead without asking), call `design_system` with the spec: it makes \
+to confirm or change it, or to say this file needs none; stop there. When the user declines it (or says to stop asking in this file), call \
+`design_system` with skip: true so later conversations don't ask again, and go on with the request without one. When the user confirms (or asked you to go ahead without asking), call `design_system` with the spec: it makes \
 the page, the variables, the styles and the guidelines. Then lay out the foundations and base components on that page (the `Design system setup` skill). \
 When the page exists, read it first (`design_system` with no arguments for its guidelines, design_context for its frames).\n\
 2. Design with the system: Theme colours as {$var: name}, Sizes for spacing and corners, the text and shadow styles, existing components; \

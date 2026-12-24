@@ -178,6 +178,7 @@ pub(super) fn request_render(
         return;
     }
     let job = Job {
+        scale_hint: app.session.tool.overlay.scale,
         doc,
         page: ds.page,
         view: figcraft_render::View { origin: requested, scale, width: size.0, height: size.1 },

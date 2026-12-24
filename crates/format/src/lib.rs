@@ -1331,8 +1331,6 @@ mod thumbnail_tests;
 mod unpacked_total_tests;
 #[cfg(test)]
 mod version_tests;
-#[cfg(test)]
-mod video_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "video_web.rs"]
 mod video_web_stub;

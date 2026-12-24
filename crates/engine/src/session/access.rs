@@ -44,7 +44,8 @@ impl Session {
                 let id = t.parse::<u64>().ok().filter(|_| t.bytes().all(|b| b.is_ascii_digit()));
                 id.and_then(|id| self.docs.iter().find(|d| d.uid == id))
             }
-            Value::String(p) => self.docs.iter().find(|d| d.path.as_deref() == Some(p.as_str())),
+            // Compared as paths, so on Windows `C:/a/b` and `C:\a\b` name the same open file.
+            Value::String(p) => self.docs.iter().find(|d| d.path.as_deref().is_some_and(|own| std::path::Path::new(own) == std::path::Path::new(p))),
             _ => None,
         };
         found.map(|d| d.uid).ok_or_else(|| {
