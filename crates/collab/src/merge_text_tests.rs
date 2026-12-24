@@ -233,6 +233,34 @@ fn of_equal_characters_the_one_whose_style_a_side_kept_is_the_one_kept() {
         let (typed, kept) = (m.style_at(0), m.style_at(1));
         assert!(typed.fills == red() && typed.font_size < kept.font_size && kept.fills != red(), "{:?}", m.runs);
     }
+    // Deleting the red "a" and typing "b" on the other side of the plain one: the plain "a" is
+    // still the one kept, so making it 20 px merges onto it and making the deleted one 20 px
+    // conflicts, either way round. (the red "a", where "b" is typed, the text then)
+    for (r, at, want) in [(0, 1, "ab"), (1, 0, "ba")] {
+        let kept_at = want.find('a').unwrap();
+        for (restyled, conflicts) in [(1 - r, false), (r, true)] {
+            for delete_on_branch in [true, false] {
+                let mut base_text = TextData::new("aa");
+                base_text.restyle(r, r + 1, |s| s.fills = red());
+                let (base, mut branch, mut main, t) = files(base_text);
+                let (deletes, restyles) = if delete_on_branch { (&mut branch, &mut main) } else { (&mut main, &mut branch) };
+                edit(deletes, t, |d| {
+                    d.replace_range(r, r + 1, "");
+                    d.replace_range(at, at, "b");
+                });
+                assert_eq!(text(deletes, t).characters, want);
+                edit(restyles, t, |d| d.restyle(restyled, restyled + 1, |s| s.font_size = 20.0));
+                if conflicts {
+                    kind_conflict(&base, &branch, &main, t);
+                } else {
+                    let m = merged(&base, &branch, &main, t);
+                    assert_eq!(m.characters, want);
+                    let (a, b) = (m.style_at(kept_at), m.style_at(1 - kept_at));
+                    assert!(a.font_size > b.font_size && a.fills != red() && b.fills != red(), "{:?}", m.runs);
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -629,6 +657,17 @@ fn a_split_paragraph_keeps_each_sides_settings() {
         let m = merged(&base, &branch, &main, t);
         assert_eq!(m.characters, "alpha \nBETA");
         assert_eq!(lists(&m), [ListStyle::Bulleted, ListStyle::Numbered]);
+    }
+    // The same when the splitting side also rewrites the first half: "RED" is still the bulleted
+    // paragraph's first half, so both halves take the bullet, either way round.
+    for split_on_branch in [true, false] {
+        let (base, mut branch, mut main, t) = files(TextData::new("red blue"));
+        let (splits, lists_it) = if split_on_branch { (&mut branch, &mut main) } else { (&mut main, &mut branch) };
+        replace(splits, t, "red ", "RED\n");
+        edit(lists_it, t, |d| d.set_para_lists(0, 8, |p| p.list = ListStyle::Bulleted));
+        let m = merged(&base, &branch, &main, t);
+        assert_eq!(m.characters, "RED\nblue");
+        assert_eq!(lists(&m), [ListStyle::Bulleted, ListStyle::Bulleted]);
     }
     // Left as it was after the split, the new paragraph takes the other side's bullet too.
     let (base, mut branch, mut main, t) = files(TextData::new("alpha beta"));

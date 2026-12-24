@@ -173,17 +173,18 @@ fn hunks<T: PartialEq>(o: &[T], x: &[T]) -> Vec<Hunk> {
 /// The edits that turn base `o` (chars `oc`) into a side's text `x` (chars `xc`), in order. Chars
 /// line up by char, so a char the side only restyled, or whose style it moved to an equal char,
 /// is kept where it was; a deletion or insertion that could as well be made a few equal chars
-/// earlier or later goes where the side's styles say ([`slid`]).
+/// earlier or later goes where the side's styles say ([`slid`]), and so does either half of a
+/// replacement ([`split`]).
 fn side_hunks(oc: &[char], xc: &[char], o: &TextData, x: &TextData) -> Vec<Hunk> {
     let (so, sx) = (Styles::new(o), Styles::new(x));
-    let mut out = hunks(oc, xc);
-    for i in 0..out.len() {
+    let found = hunks(oc, xc);
+    let mut out: Vec<Hunk> = Vec::with_capacity(found.len());
+    for (i, h) in found.iter().enumerate() {
         // At least one kept char stays between it and the edits next to it.
-        let lo = i.checked_sub(1).and_then(|p| out.get(p)).map_or(0, |p| p.end + 1);
-        let hi = out.get(i + 1).map_or(oc.len(), |n| n.start.saturating_sub(1));
-        if let Some(h) = out.get_mut(i) {
-            *h = slid((oc, &so), (xc, &sx), *h, lo, hi);
-        }
+        let lo = out.last().map_or(0, |p| p.end + 1);
+        let hi = found.get(i + 1).map_or(oc.len(), |n| n.start.saturating_sub(1));
+        let h = slid((oc, &so), (xc, &sx), *h, lo, hi);
+        out.extend(split((oc, &so), (xc, &sx), h, lo, hi));
     }
     out
 }
@@ -234,6 +235,65 @@ fn slid((oc, so): (&[char], &Styles), (xc, sx): (&[char], &Styles), h: Hunk, lo:
     }
     let s = best.0;
     Hunk { start: s, end: s + del, at: h.at + s - h.start, ..h }
+}
+
+/// Replacement `h` of base chars `oc` (styles `so`) by side chars `xc` (styles `sx`) as a deletion
+/// and an insertion apart, when moving one of them within base chars `lo..hi` along a run of equal
+/// chars keeps more chars' style: deleting the red first of two `a`s and typing `b` after the plain
+/// one is found as replacing the second `a`, which would keep the red one. Otherwise `h` as it is,
+/// so a char a side only restyled stays where it was.
+fn split((oc, so): (&[char], &Styles), (xc, sx): (&[char], &Styles), h: Hunk, lo: usize, hi: usize) -> Vec<Hunk> {
+    let Hunk { start: s, end: e, at: a, len: l, whole } = h;
+    if whole || s == e || l == 0 {
+        return vec![h];
+    }
+    let keeps = |(i, j): (usize, usize)| so.at(i).is_some_and(|st| sx.at(j) == Some(st));
+    let eq = |c: &[char], x: usize, y: usize| c.get(x).is_some_and(|ch| c.get(y) == Some(ch));
+    // Moving one half by `t + 1` chars instead of `t` (`way` 0: the deletion back, 1: the deletion
+    // on, 2: the insertion back, 3: the insertion on), while equal chars allow: the kept pair
+    // (base, side) it gains and the one it loses.
+    let step = |way: usize, t: usize| -> Option<((usize, usize), (usize, usize))> {
+        let back = s.checked_sub(1 + t).filter(|i| *i >= lo);
+        let on = Some(e + t).filter(|i| *i < hi);
+        match way {
+            0 => {
+                let (i, j) = (back?, a.checked_sub(1 + t)?);
+                eq(oc, i, e - 1 - t).then_some(((e - 1 - t, j), (i, j)))
+            }
+            1 => {
+                let (i, j) = (on?, a + l + t);
+                eq(oc, s + t, i).then_some(((s + t, j), (i, j)))
+            }
+            2 => {
+                let (i, j) = (back?, a.checked_sub(1 + t)?);
+                eq(xc, j, j + l).then_some(((i, j + l), (i, j)))
+            }
+            _ => {
+                let i = on?;
+                eq(xc, a + t, a + l + t).then_some(((i, a + t), (i, a + l + t)))
+            }
+        }
+    };
+    // (how many more chars keep their style, way, chars moved)
+    let mut best = (0isize, 0, 0);
+    for way in 0..4 {
+        let mut gain = 0isize;
+        for t in 0.. {
+            let Some((won, lost)) = step(way, t) else { break };
+            gain += isize::from(keeps(won)) - isize::from(keeps(lost));
+            if gain > best.0 {
+                best = (gain, way, t + 1);
+            }
+        }
+    }
+    let hunk = |start: usize, end: usize, at: usize, len: usize| Hunk { start, end, at, len, whole: false };
+    match best {
+        (0, ..) => vec![h],
+        (_, 0, k) => vec![hunk(s - k, e - k, a - k, 0), hunk(e, e, a, l)],
+        (_, 1, k) => vec![hunk(s, s, a, l), hunk(s + k, e + k, a + l + k, 0)],
+        (_, 2, k) => vec![hunk(s - k, s - k, a - k, l), hunk(s, e, a + l, 0)],
+        (_, _, k) => vec![hunk(s, e, a, 0), hunk(e + k, e + k, a + k, l)],
+    }
 }
 
 /// Edit `h` of base `oc` into `c` as one edit per char: per char it changed when it replaces as
@@ -541,9 +601,10 @@ fn merged_paragraphs(src: &[Src], chars: [&[char]; 3], sides: [&TextData; 3]) ->
         Src::Typed(Side::Branch, j, Some((i, k))) | Src::Typed(Side::Main, k, Some((i, j))) => Some(Src::Kept { o: i, b: j, m: k }),
         _ => None,
     };
-    // One merged paragraph: the line break that starts it (`None`: the text's start) and its chars.
+    // One merged paragraph: the line break that starts it (`None`: the text's start), its chars
+    // and the merged chars after it.
     let mut used: Used = HashSet::new();
-    let mut one = |start: Option<&Src>, body: &[Src]| -> Option<ParaList> {
+    let mut one = |start: Option<&Src>, body: &[Src], rest: &[Src]| -> Option<ParaList> {
         let mut seen = HashSet::new();
         let mut found = Vec::new();
         let mut head: Option<[(Side, usize, usize); 2]> = None;
@@ -580,10 +641,17 @@ fn merged_paragraphs(src: &[Src], chars: [&[char]; 3], sides: [&TextData; 3]) ->
             None => chars[0].first().is_none_or(|c| *c == '\n'),
         };
         let over = body.iter().find_map(over_of);
+        // Text typed over the start of a base paragraph whose other chars both sides kept come
+        // next: the first half of that paragraph split.
+        let split = over.is_some_and(|o| {
+            let first_kept = rest.iter().find(|s| matches!(s, Src::Kept { .. }) || ch(s) == Some(&'\n'));
+            matches!((o, first_kept), (Src::Kept { o: i, .. }, Some(&Src::Kept { o: k, .. })) if po.get(i) == po.get(k))
+        });
         // Typed chars only, ended by a typed line break: a paragraph a side added, unless its text
-        // was typed over base chars and only its line break was typed apart from them.
+        // was typed over base chars and only its line break was typed apart from them, or it is
+        // the first half of a split paragraph.
         let ends_typed = body.last().filter(|s| ch(s) == Some(&'\n'));
-        if found.is_empty() && !filled && ends_typed.is_some_and(|s| over.is_none() || over_of(s).is_some()) {
+        if found.is_empty() && !filled && !split && ends_typed.is_some_and(|s| over.is_none() || over_of(s).is_some()) {
             for s in body {
                 found.extend(lists(s, 0, &mut used)?);
             }
@@ -606,11 +674,11 @@ fn merged_paragraphs(src: &[Src], chars: [&[char]; 3], sides: [&TextData; 3]) ->
     let (mut from, mut start) = (0, None);
     for (i, s) in src.iter().enumerate() {
         if ch(s) == Some(&'\n') {
-            out.push(one(start, src.get(from..=i)?)?);
+            out.push(one(start, src.get(from..=i)?, src.get(i + 1..)?)?);
             (from, start) = (i + 1, Some(s));
         }
     }
-    out.push(one(start, src.get(from..)?)?);
+    out.push(one(start, src.get(from..)?, &[])?);
     Some((out, used))
 }
 
