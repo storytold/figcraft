@@ -9,7 +9,7 @@ use base64::Engine as _;
 use figcraft_engine::cmd::file::FileSnapshot;
 use figcraft_engine::doc::Document;
 use figcraft_engine::{DocState, Session, branches};
-use figcraft_format::{Branch, Version};
+use figcraft_format::{Branch, BranchState, Version};
 use serde_json::{Value, json};
 
 use super::{Conflict, DocKey, DocumentStore, StoreError, StoreReply, Ticket};
@@ -203,6 +203,7 @@ struct VersionMark {
 struct BranchMark {
     id: String,
     name: String,
+    state: BranchState,
     base: Arc<Document>,
     head: Arc<Document>,
     versions: Vec<VersionMark>,
@@ -227,6 +228,7 @@ impl BranchMark {
         Self {
             id: b.id.clone(),
             name: b.name.clone(),
+            state: b.state,
             base: b.base.clone(),
             head: b.head.clone(),
             versions: b.versions.iter().map(VersionMark::of).collect(),
@@ -236,6 +238,7 @@ impl BranchMark {
     fn is(&self, b: &Branch) -> bool {
         self.id == b.id
             && self.name == b.name
+            && self.state == b.state
             && Arc::ptr_eq(&self.base, &b.base)
             && Arc::ptr_eq(&self.head, &b.head)
             && same_versions(&self.versions, &b.versions)

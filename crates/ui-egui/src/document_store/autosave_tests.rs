@@ -405,6 +405,19 @@ fn text_typed_in_a_branch_tab_is_saved_with_the_file() {
 }
 
 #[test]
+fn an_archived_branch_is_archived_in_the_store_too() {
+    let store = MemoryStore::default();
+    let mut page = Page::open(&store);
+    let branch = page.run("branch.create", json!({"name": "Try"}))["id"].clone();
+    page.save();
+    page.run("branch.archive", json!({"id": branch}));
+    page.frame();
+    assert_eq!(page.state(), SaveState::Saving, "shown as saved");
+    page.save();
+    assert_eq!(store.kept("u/d").unwrap().branches[0].state, figcraft_format::BranchState::Archived);
+}
+
+#[test]
 fn another_tabs_save_is_never_written_over() {
     let store = store_with_three_pages("u/d");
     let other = store.another_tab();
