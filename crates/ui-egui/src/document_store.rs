@@ -128,6 +128,10 @@ pub struct Stamp {
     pub revision: u64,
 }
 
+/// The highest [`Stamp::revision`]: a store whose numbers are floating point, as the browser's are,
+/// can't tell the ones above it apart (2^53 - 1).
+const MAX_REVISION: u64 = (1 << 53) - 1;
+
 /// The [`Stamp`] of each document a store last loaded or saved.
 #[derive(Debug, Default)]
 pub struct Revisions(HashMap<DocKey, Stamp>);
@@ -146,7 +150,10 @@ impl Revisions {
     pub fn next(&self, key: &DocKey, kept: Option<&Stamp>, new_id: impl FnOnce() -> String) -> Result<Stamp, StoreError> {
         if self.0.get(key) == kept {
             let (id, revision) = kept.map_or((None, 0), |k| (k.id.clone(), k.revision));
-            return Ok(Stamp { id: Some(id.unwrap_or_else(new_id)), revision: revision.saturating_add(1) });
+            if revision >= MAX_REVISION {
+                return Err(StoreError::Corrupt(format!("no revision comes after {revision}")));
+            }
+            return Ok(Stamp { id: Some(id.unwrap_or_else(new_id)), revision: revision + 1 });
         }
         Err(StoreError::Conflict(if kept.is_some() { Conflict::Changed } else { Conflict::Removed }))
     }

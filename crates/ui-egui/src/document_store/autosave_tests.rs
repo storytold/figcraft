@@ -527,6 +527,20 @@ fn a_record_without_a_revision_counts_as_the_first() {
 }
 
 #[test]
+fn a_save_never_takes_a_revision_the_browser_cannot_tell_from_the_next() {
+    let mut r = Revisions::default();
+    let key = DocKey::new("u/d").unwrap();
+    let mut kept = Stamp { id: Some("d".into()), revision: (1 << 53) - 3 };
+    for _ in 0..2 {
+        r.note(&key, Some(kept.clone()));
+        kept = r.next(&key, Some(&kept), String::new).unwrap();
+        assert_ne!(kept.revision as f64, (kept.revision + 1) as f64);
+    }
+    r.note(&key, Some(kept.clone()));
+    assert!(matches!(r.next(&key, Some(&kept), String::new), Err(StoreError::Corrupt(_))));
+}
+
+#[test]
 fn a_new_document_under_a_removed_ones_key_is_never_written_over() {
     let store = MemoryStore::default();
     let mut old = Page::open(&store);
