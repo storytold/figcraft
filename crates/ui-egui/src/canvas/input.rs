@@ -80,10 +80,52 @@ pub(crate) struct WheelInput {
     mouse: egui::InputState,
     touchpad: egui::InputState,
     updated_pass: Option<u64>,
+    /// A finger scroll gesture is open: `Start` was seen and no `End`/`Cancel` since.
+    touchpad_gesture: bool,
+    /// When the last touchpad-gesture event arrived; a gesture without `End` expires after this.
+    touchpad_gesture_time: Option<f64>,
+    /// Whether the most recent wheel event came from a mouse; the kind holds until the next event.
+    last_was_mouse: Option<bool>,
 }
 
 #[cfg(target_os = "linux")]
 impl WheelInput {
+    /// Like egui's resting-finger timeout: a finger gesture whose `End` never arrives ends after
+    /// a second of silence, so a later pixel-only mouse wheel is not mistaken for its tail.
+    const GESTURE_TIMEOUT: f64 = 1.0;
+
+    /// Whether a wheel event belongs to the mouse. egui-winit reports every non-macOS source as
+    /// `Unknown`, and winit drops the Wayland axis source, so pixel (`Point`) events arrive as
+    /// `Unknown` too. Only a `Start` opens a finger gesture: a pixel-only mouse wheel reports
+    /// `Move` without one, while finger motion continues inside an open gesture. `End`/`Cancel`
+    /// close it. A `Continuous` touchpad never sends `Start` and cannot be told from a pixel-only
+    /// wheel; see [`Self::GESTURE_TIMEOUT`] for a gesture whose `End` never arrives.
+    fn is_mouse_event(&mut self, source: egui::MouseWheelSource, unit: egui::MouseWheelUnit, phase: egui::TouchPhase, time: f64) -> bool {
+        match source {
+            egui::MouseWheelSource::Wheel => true,
+            egui::MouseWheelSource::Trackpad | egui::MouseWheelSource::Momentum => false,
+            egui::MouseWheelSource::Unknown if unit != egui::MouseWheelUnit::Point => true,
+            egui::MouseWheelSource::Unknown => match phase {
+                egui::TouchPhase::Start => {
+                    self.touchpad_gesture = true;
+                    self.touchpad_gesture_time = Some(time);
+                    false
+                }
+                egui::TouchPhase::End | egui::TouchPhase::Cancel => {
+                    self.touchpad_gesture = false;
+                    self.touchpad_gesture_time = None;
+                    false
+                }
+                egui::TouchPhase::Move => {
+                    if self.touchpad_gesture {
+                        self.touchpad_gesture_time = Some(time);
+                    }
+                    !self.touchpad_gesture
+                }
+            },
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context) -> (egui::Vec2, egui::Vec2) {
         let pass = ctx.cumulative_pass_nr();
         // A first pass can be laid out more than once; advance once per egui pass. Later passes
@@ -92,16 +134,27 @@ impl WheelInput {
             let (raw, pixels_per_point) = ctx.input(|i| (i.raw.clone(), i.pixels_per_point));
             let options = ctx.options(|o| o.input_options);
             let immediate = ctx.requested_repaint_last_pass();
+            let time = raw.time.unwrap_or(f64::NEG_INFINITY);
+            if self.touchpad_gesture && self.touchpad_gesture_time.is_some_and(|last| time - last > Self::GESTURE_TIMEOUT) {
+                self.touchpad_gesture = false;
+                self.touchpad_gesture_time = None;
+            }
             let mut mouse_events = Vec::new();
             let mut touchpad_events = Vec::new();
+            let mut latest = None;
             for event in &raw.events {
-                if let egui::Event::MouseWheel { source, unit, .. } = event {
-                    if is_mouse_wheel(*source, *unit) {
+                if let egui::Event::MouseWheel { source, unit, phase, .. } = event {
+                    let mouse = self.is_mouse_event(*source, *unit, *phase, time);
+                    latest = Some(mouse);
+                    if mouse {
                         mouse_events.push(event.clone());
                     } else {
                         touchpad_events.push(event.clone());
                     }
                 }
+            }
+            if latest.is_some() {
+                self.last_was_mouse = latest;
             }
             self.mouse = std::mem::take(&mut self.mouse).begin_pass(
                 egui::RawInput { events: mouse_events, ..raw.clone() },
@@ -130,17 +183,20 @@ impl WheelInput {
 /// mouse wheel zooms and Cmd/Ctrl+wheel scrolls ([`swap_wheel`]); Shift+wheel still scrolls
 /// sideways, and trackpads, pinches and touch screens are left as they are.
 fn wheel_zoom(app: &mut FigApp, ctx: &egui::Context, zoom: f32, shift: bool) -> (egui::Vec2, f32) {
-    let (wheel, latest, pinch) = ctx.input(|i| {
-        let latest = i.events.iter().rev().find_map(|e| match e {
-            egui::Event::MouseWheel { unit, source, .. } => Some(is_mouse_wheel(*source, *unit)),
-            _ => None,
-        });
+    let (wheel, pinch) = ctx.input(|i| {
         let pinch = i.multi_touch().is_some() || i.events.iter().any(|e| matches!(e, egui::Event::Zoom(_)));
-        (i.smooth_scroll_delta, latest, pinch)
+        (i.smooth_scroll_delta, pinch)
     });
     let speed = ctx.options(|o| o.input_options.scroll_zoom_speed);
     // egui spreads a wheel step over a few frames: the kind holds until the next scroll event.
-    if let Some(mouse) = latest {
+    // On Linux `WheelInput` classifies the events with the touch phase and keeps the kind itself.
+    #[cfg(not(target_os = "linux"))]
+    if let Some(mouse) = ctx.input(|i| {
+        i.events.iter().rev().find_map(|e| match e {
+            egui::Event::MouseWheel { unit, source, .. } => Some(is_mouse_wheel(*source, *unit)),
+            _ => None,
+        })
+    }) {
         app.canvas.wheel_is_mouse = mouse;
     }
     // Only the canvas scales point deltas, and only where it consumes them: a pointer crossing
@@ -148,6 +204,9 @@ fn wheel_zoom(app: &mut FigApp, ctx: &egui::Context, zoom: f32, shift: bool) -> 
     #[cfg(target_os = "linux")]
     let wheel = {
         let (mouse, touchpad) = app.canvas.wheel_input.update(ctx);
+        if let Some(is_mouse) = app.canvas.wheel_input.last_was_mouse {
+            app.canvas.wheel_is_mouse = is_mouse;
+        }
         let plain_pan = !pinch && (zoom - 1.0).abs() <= 1e-6 && (!app.session.prefs.scroll_wheel_zoom || !app.canvas.wheel_is_mouse);
         if plain_pan {
             mouse + touchpad * LINUX_TOUCHPAD_GAIN
@@ -172,7 +231,9 @@ pub(crate) fn invert_zoom_factor(zoom: f32) -> f32 {
 }
 
 /// Whether a scroll event came from a mouse wheel. Only macOS says which device scrolled; elsewhere
-/// a wheel scrolls by lines and a trackpad by points, which is the best guess there is.
+/// a wheel scrolls by lines and a trackpad by points, which is the best guess there is. The Linux
+/// canvas refines that guess with the touch phase in `WheelInput`, so a pixel-only mouse wheel
+/// is not mistaken for a trackpad.
 pub(crate) fn is_mouse_wheel(source: egui::MouseWheelSource, unit: egui::MouseWheelUnit) -> bool {
     match source {
         egui::MouseWheelSource::Wheel => true,
@@ -725,7 +786,11 @@ mod wheel_input_tests {
     use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, Pos2, RawInput, Rect, TouchPhase, Vec2, vec2};
 
     fn wheel(source: MouseWheelSource, unit: MouseWheelUnit, dy: f32) -> Event {
-        Event::MouseWheel { unit, source, delta: vec2(0.0, dy), phase: TouchPhase::Move, modifiers: Modifiers::NONE }
+        wheel_phase(source, unit, dy, TouchPhase::Move)
+    }
+
+    fn wheel_phase(source: MouseWheelSource, unit: MouseWheelUnit, dy: f32, phase: TouchPhase) -> Event {
+        Event::MouseWheel { unit, source, delta: vec2(0.0, dy), phase, modifiers: Modifiers::NONE }
     }
 
     fn input(time: f64, events: Vec<Event>) -> RawInput {
@@ -773,8 +838,10 @@ mod wheel_input_tests {
     fn opposing_device_residuals_keep_requesting_repaints() {
         let ctx = egui::Context::default();
         let mut wheels = WheelInput::default();
+        // A `Trackpad`-sourced point event stays touchpad motion without a gesture `Start` and
+        // leaves the same smoothing residual egui gives an unknown point event of this size.
         let events =
-            vec![wheel(MouseWheelSource::Unknown, MouseWheelUnit::Line, -1.0), wheel(MouseWheelSource::Unknown, MouseWheelUnit::Point, 40.0)];
+            vec![wheel(MouseWheelSource::Unknown, MouseWheelUnit::Line, -1.0), wheel(MouseWheelSource::Trackpad, MouseWheelUnit::Point, 40.0)];
         let (_, mouse, _, aggregate) = frame(&ctx, &mut wheels, 1.0, events);
         assert!(aggregate.abs().max_elem() < 1e-5, "the aggregate residual must cancel for this test: {aggregate}");
         assert!(mouse != Vec2::ZERO, "the mouse residual must remain: {mouse}");
@@ -783,6 +850,61 @@ mod wheel_input_tests {
         let (out, mouse, _, _) = frame(&ctx, &mut wheels, 1.0 + 2.0 / 60.0, vec![]);
         assert!(mouse != Vec2::ZERO, "the separate mouse state still has motion: {mouse}");
         assert_eq!(repaint_delay(&out), std::time::Duration::ZERO, "a pending device residual must request another frame");
+    }
+
+    #[test]
+    fn pixel_only_point_wheel_is_mouse_but_a_finger_gesture_is_touchpad() {
+        let ctx = egui::Context::default();
+        let mut wheels = WheelInput::default();
+        // A pixel-only wheel: point deltas with `Move` and no open gesture.
+        let (_, mouse, touchpad, _) = frame(&ctx, &mut wheels, 1.0, vec![wheel(MouseWheelSource::Unknown, MouseWheelUnit::Point, -6.0)]);
+        assert!(mouse != Vec2::ZERO, "a pixel-only wheel stays at gain 1: {mouse}");
+        assert_eq!(touchpad, Vec2::ZERO);
+        assert_eq!(wheels.last_was_mouse, Some(true));
+
+        // A finger gesture starts with `Start` (whose delta egui ignores) and continues with `Move`.
+        let (_, mouse, touchpad, _) = frame(
+            &ctx,
+            &mut wheels,
+            1.0 + 1.0 / 60.0,
+            vec![
+                wheel_phase(MouseWheelSource::Unknown, MouseWheelUnit::Point, 0.0, TouchPhase::Start),
+                wheel(MouseWheelSource::Unknown, MouseWheelUnit::Point, -6.0),
+            ],
+        );
+        assert_eq!(mouse, Vec2::ZERO);
+        assert!(touchpad != Vec2::ZERO, "finger motion belongs to the touchpad state: {touchpad}");
+        assert_eq!(wheels.last_was_mouse, Some(false));
+
+        // `End` closes the gesture; the next bare `Move` is a pixel-only wheel again.
+        frame(&ctx, &mut wheels, 1.0 + 2.0 / 60.0, vec![wheel_phase(MouseWheelSource::Unknown, MouseWheelUnit::Point, 0.0, TouchPhase::End)]);
+        let (_, mouse, touchpad, _) = frame(&ctx, &mut wheels, 1.0 + 3.0 / 60.0, vec![wheel(MouseWheelSource::Unknown, MouseWheelUnit::Point, -6.0)]);
+        assert!(mouse != Vec2::ZERO, "after End the pixel wheel is at gain 1: {mouse}");
+        assert_eq!(touchpad, Vec2::ZERO);
+        assert_eq!(wheels.last_was_mouse, Some(true));
+    }
+
+    #[test]
+    fn a_finger_gesture_without_end_expires() {
+        let ctx = egui::Context::default();
+        let mut wheels = WheelInput::default();
+        frame(
+            &ctx,
+            &mut wheels,
+            1.0,
+            vec![
+                wheel_phase(MouseWheelSource::Unknown, MouseWheelUnit::Point, 0.0, TouchPhase::Start),
+                wheel(MouseWheelSource::Unknown, MouseWheelUnit::Point, -6.0),
+            ],
+        );
+        // Less than a second of silence: the gesture is still open.
+        let (_, mouse, touchpad, _) = frame(&ctx, &mut wheels, 1.5, vec![wheel(MouseWheelSource::Unknown, MouseWheelUnit::Point, -6.0)]);
+        assert_eq!(mouse, Vec2::ZERO);
+        assert!(touchpad != Vec2::ZERO, "a short pause does not end the gesture: {touchpad}");
+        // After the timeout a bare `Move` is a pixel-only wheel again.
+        let (_, mouse, touchpad, _) = frame(&ctx, &mut wheels, 3.0, vec![wheel(MouseWheelSource::Unknown, MouseWheelUnit::Point, -6.0)]);
+        assert!(mouse != Vec2::ZERO, "the expired gesture no longer accelerates: {mouse}");
+        assert_eq!(touchpad, Vec2::ZERO);
     }
 
     #[test]
