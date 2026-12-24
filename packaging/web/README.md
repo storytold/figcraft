@@ -342,7 +342,7 @@ the origin can read the database.
 | `name` | string | the document's name at the last save |
 | `updatedMs` | number | when it was last saved (`Date.now()`) |
 | `bytes` | `ArrayBuffer` | the whole document as a `.figcraft` file |
-| `id` | string | the document's own id, random, made with its first record; missing in older records |
+| `id` | string | the document's own id, random, made with its first record; missing in one another page wrote without it |
 | `revision` | number | how many times it was saved; missing counts as 0 |
 
 A page of the same origin can list the store, delete a record, or put one there; a page of another

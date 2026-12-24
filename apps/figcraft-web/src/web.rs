@@ -30,7 +30,8 @@ mod tests;
 thread_local! {
     /// The files with unsaved changes as of the last frame, for the panic hook ([`crate::recovery`]).
     static UNSAVED: std::cell::RefCell<crate::recovery::Unsaved> = std::cell::RefCell::default();
-    /// Whether this page is a host's (`?host=parent`, `data-host="page"`): it keeps no recovery copies in local storage.
+    /// Whether this page is a host's (`?host=parent`, `data-host="page"`) or for one document
+    /// (`data-document-key`): it keeps no recovery copies in the list the editor's pages share.
     static HOST_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
