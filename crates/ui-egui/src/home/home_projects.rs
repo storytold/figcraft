@@ -455,9 +455,13 @@ pub(crate) fn sidebar(app: &mut FigApp, ui: &mut Ui, t: &Tokens, area: Rect) {
         ui.painter().rect_filled(head, CornerRadius::same(5), t.hover);
     }
     focus_ring(ui, t, head, &resp, 5);
-    let chevron = if closed { Icon::ChevronRight } else { Icon::Chevron };
-    icons::paint(ui.painter(), Rect::from_center_size(pos2(head.min.x + 14.0, head.center().y), vec2(10.0, 10.0)), chevron, t.icon_secondary);
-    ui.painter().text(pos2(head.min.x + 26.0, head.center().y), Align2::LEFT_CENTER, tr("Favorites"), semibold(11.0), t.text_secondary);
+    // Mirrored in a right-to-left window: chevrons, icons and names start from the right.
+    let rtl = widgets::rtl(ui);
+    let start = widgets::start_align(rtl);
+    let chevron = widgets::disclosure_icon(!closed, rtl);
+    let chevron_at = pos2(widgets::flip_x(rtl, head, head.min.x + 14.0), head.center().y);
+    icons::paint(ui.painter(), Rect::from_center_size(chevron_at, vec2(10.0, 10.0)), chevron, t.icon_secondary);
+    ui.painter().text(pos2(widgets::flip_x(rtl, head, head.min.x + 26.0), head.center().y), start, tr("Favorites"), semibold(11.0), t.text_secondary);
     if resp.clicked() {
         app.ui.home_view.projects.favorites_closed = !closed;
     }
@@ -471,7 +475,8 @@ pub(crate) fn sidebar(app: &mut FigApp, ui: &mut Ui, t: &Tokens, area: Rect) {
     if lib.favorites.is_empty() {
         let galley =
             ui.painter().layout(tr("Add folders and files here from their menus").to_string(), regular(11.0), t.text_tertiary, list.width() - 28.0);
-        ui.painter().galley(pos2(list.min.x + 14.0, list.min.y + 6.0), galley, t.text_tertiary);
+        let x = if rtl { list.max.x - 14.0 - galley.size().x } else { list.min.x + 14.0 };
+        ui.painter().galley(pos2(x, list.min.y + 6.0), galley, t.text_tertiary);
         return;
     }
     let rows: Vec<Row> = lib
@@ -505,9 +510,10 @@ pub(crate) fn sidebar(app: &mut FigApp, ui: &mut Ui, t: &Tokens, area: Rect) {
                     Row::Folder(_) => Icon::Folder,
                     Row::File(_) => Icon::Page,
                 };
-                icons::paint(ui.painter(), Rect::from_center_size(pos2(x + 20.0, r.center().y), vec2(16.0, 16.0)), icon, t.icon);
+                let fx = |x: f32| widgets::flip_x(rtl, r, x);
+                icons::paint(ui.painter(), Rect::from_center_size(pos2(fx(x + 20.0), r.center().y), vec2(16.0, 16.0)), icon, t.icon);
                 let text = widgets::elide_font(ui, &name, r.max.x - x - 40.0, regular(12.0));
-                ui.painter().text(pos2(x + 34.0, r.center().y), Align2::LEFT_CENTER, text, regular(12.0), t.text);
+                ui.painter().text(pos2(fx(x + 34.0), r.center().y), start, text, regular(12.0), t.text);
                 match row {
                     Row::Folder(folder) => {
                         if let Some(path) = dropped_on(ui, t, &resp, r, &[t.panel, t.hover, t.selected_row], 5) {
@@ -729,13 +735,14 @@ pub(crate) fn section(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
 fn header(app: &mut FigApp, ui: &mut Ui, t: &Tokens, page: &Page) -> Option<FolderAction> {
     let mut action = None;
     let lib = &app.session.projects;
+    let rtl = widgets::rtl(ui);
     if let Page::Folder(_) = page {
-        ui.horizontal(|ui| {
+        widgets::start_row(ui, 0.0, |ui| {
             ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
             if link(ui, t, tr("All folders"), "home_crumb_root") {
                 app.ui.home_view.section = Section::Folders;
             }
-            ui.label(egui::RichText::new("›").font(regular(12.0)).color(t.text_tertiary));
+            ui.label(egui::RichText::new(if rtl { "‹" } else { "›" }).font(regular(12.0)).color(t.text_tertiary));
         });
         ui.add_space(6.0);
     }
@@ -746,10 +753,13 @@ fn header(app: &mut FigApp, ui: &mut Ui, t: &Tokens, page: &Page) -> Option<Fold
         Page::Folder(id) => lib.folder(id).map(|f| f.name.clone()).unwrap_or_default(),
     };
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
-    let end = ui.painter().text(pos2(row.min.x, row.center().y), Align2::LEFT_CENTER, &title, semibold(18.0), t.text).max.x;
+    // Laid out from the left, then mirrored across the row in a right-to-left window.
+    let flip = |r: Rect| widgets::flip_rect(rtl, row, r);
+    let title_at = pos2(widgets::flip_x(rtl, row, row.min.x), row.center().y);
+    let end = row.min.x + ui.painter().text(title_at, widgets::start_align(rtl), &title, semibold(18.0), t.text).width();
     if let Page::Folder(id) = page {
         // The folder's own menu, under the chevron beside its name.
-        let menu = Rect::from_center_size(pos2(end + 16.0, row.center().y), vec2(24.0, 24.0));
+        let menu = flip(Rect::from_center_size(pos2(end + 16.0, row.center().y), vec2(24.0, 24.0)));
         let resp = ui.interact(menu, Id::unique(("home_folder_menu", id)), Sense::click());
         a11y::menu_button(&resp, &trf("Actions for {name}", &[("name", &title)]), a11y::menu_open(&resp));
         if resp.hovered() {
@@ -758,7 +768,7 @@ fn header(app: &mut FigApp, ui: &mut Ui, t: &Tokens, page: &Page) -> Option<Fold
         focus_ring(ui, t, menu, &resp, 5);
         icons::paint(ui.painter(), menu.shrink(6.0), Icon::Chevron, t.icon);
         if lib.is_favorite(&Favorite::Folder(id.clone())) {
-            favorite_badge(ui.painter(), t, pos2(menu.max.x + 12.0, row.center().y));
+            favorite_badge(ui.painter(), t, pos2(widgets::flip_x(rtl, row, end + 40.0), row.center().y));
         }
         crate::right::menu_popup(&resp).show(|ui| {
             if let Some(a) = folder_menu(ui, lib, id, false) {
@@ -766,12 +776,13 @@ fn header(app: &mut FigApp, ui: &mut Ui, t: &Tokens, page: &Page) -> Option<Fold
             }
         });
     }
-    // At the right: Add file, and New folder where folders are listed.
+    // At the end: Add file, and New folder where folders are listed.
     let folder = if let Page::Folder(id) = page { Some(id.clone()) } else { None };
     let mut buttons = Rect::from_min_max(pos2(row.max.x - 340.0, row.min.y), row.max);
     buttons.min.x = buttons.min.x.max(end + 48.0);
     let (mut new, mut add_file) = (false, false);
-    ui.scope_builder(egui::UiBuilder::new().max_rect(buttons).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
+    let from_end = if rtl { egui::Layout::left_to_right(egui::Align::Center) } else { egui::Layout::right_to_left(egui::Align::Center) };
+    ui.scope_builder(egui::UiBuilder::new().max_rect(flip(buttons)).layout(from_end), |ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
         if matches!(page, Page::All | Page::Folders) {
             new = widgets::button(ui, tr("New folder"), true, true).clicked();
@@ -815,8 +826,11 @@ fn add_file_dialog(app: &mut FigApp, folder: Option<String>) {
 fn filters(state: &mut ProjectsUi, ui: &mut Ui, t: &Tokens, free: Rect) {
     let label = tr(state.kind.label());
     let w = (ui.painter().layout_no_wrap(label.to_string(), regular(11.0), t.text).size().x + 40.0).max(100.0);
+    // Placed against the sort menu, at `free`'s end edge: its left one when mirrored.
+    let rtl = widgets::rtl(ui);
+    let flip = |r: Rect| widgets::flip_rect(rtl, free, r);
     let menu = Rect::from_min_size(pos2(free.max.x - w, free.min.y), vec2(w, widgets::FIELD_H));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(menu), |ui| {
+    ui.scope_builder(egui::UiBuilder::new().max_rect(flip(menu)), |ui| {
         let resp = widgets::dropdown(ui, label, w, None);
         crate::right::menu_popup(&resp).show(|ui| {
             for k in KindFilter::ALL {
@@ -830,7 +844,7 @@ fn filters(state: &mut ProjectsUi, ui: &mut Ui, t: &Tokens, free: Rect) {
     let field_w = 180.0_f32.min(menu.min.x - free.min.x - 140.0);
     if field_w >= 80.0 {
         let field = Rect::from_min_size(pos2(menu.min.x - 8.0 - field_w, free.min.y), vec2(field_w, widgets::FIELD_H));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(field), |ui| {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(flip(field)), |ui| {
             let resp = widgets::text_input(ui, Id::unique("home_projects_filter"), &mut state.filter, field_w, tr("Filter this page"));
             a11y::text(&resp, tr("Filter this page"), &state.filter);
             if (resp.has_focus() || resp.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -869,11 +883,17 @@ fn folder_grid(ui: &mut Ui, t: &Tokens, p: &Projects, folders: &[String]) -> Opt
     // Folders take a shorter card: their picture is a mark, not a page.
     let (picture_h, card_h) = ((picture_h * 0.55).round(), card_h - picture_h + (picture_h * 0.55).round());
     let mut action = None;
+    let rtl = widgets::rtl(ui);
+    let start = widgets::start_align(rtl);
     for row in folders.chunks(columns) {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), card_h), Sense::hover());
         for (i, id) in row.iter().enumerate() {
             let Some(f) = p.folder(id) else { continue };
-            let rect = Rect::from_min_size(pos2(r.min.x + i as f32 * (card_w + crate::home_recents::GAP), r.min.y), vec2(card_w, card_h));
+            let rect = widgets::flip_rect(
+                rtl,
+                r,
+                Rect::from_min_size(pos2(r.min.x + i as f32 * (card_w + crate::home_recents::GAP), r.min.y), vec2(card_w, card_h)),
+            );
             let resp = ui.interact(rect, Id::unique(("home_folder_card", id)), Sense::click());
             let detail = folder_detail(p, id);
             a11y::named_button(&resp, &format!("{}, {detail}", f.name));
@@ -885,23 +905,19 @@ fn folder_grid(ui: &mut Ui, t: &Tokens, p: &Projects, folders: &[String]) -> Opt
             let area = Rect::from_min_size(rect.min, vec2(rect.width(), picture_h)).shrink(1.0);
             painter.rect_filled(area, CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 }, t.field);
             icons::paint(painter, Rect::from_center_size(area.center(), vec2(40.0, 40.0)), Icon::Folder, t.icon_secondary);
+            // From the card's start edge: its right in a right-to-left window.
+            let fx = |x: f32| widgets::flip_x(rtl, rect, x);
             if p.is_favorite(&Favorite::Folder(id.clone())) {
-                favorite_badge(painter, t, pos2(area.max.x - 18.0, area.min.y + 18.0));
+                favorite_badge(painter, t, pos2(fx(area.max.x - 18.0), area.min.y + 18.0));
             }
             painter.line_segment([pos2(rect.min.x, area.max.y + 0.5), pos2(rect.max.x, area.max.y + 0.5)], Stroke::new(1.0, t.border));
             let y = area.max.y + 1.0 + (card_h - picture_h) / 2.0;
-            icons::paint(painter, Rect::from_center_size(pos2(rect.min.x + 24.0, y), vec2(16.0, 16.0)), Icon::Folder, t.icon);
+            icons::paint(painter, Rect::from_center_size(pos2(fx(rect.min.x + 24.0), y), vec2(16.0, 16.0)), Icon::Folder, t.icon);
             let w = rect.width() - 56.0;
+            painter.text(pos2(fx(rect.min.x + 44.0), y - 8.0), start, widgets::elide_font(ui, &f.name, w, semibold(12.5)), semibold(12.5), t.text);
             painter.text(
-                pos2(rect.min.x + 44.0, y - 8.0),
-                Align2::LEFT_CENTER,
-                widgets::elide_font(ui, &f.name, w, semibold(12.5)),
-                semibold(12.5),
-                t.text,
-            );
-            painter.text(
-                pos2(rect.min.x + 44.0, y + 9.0),
-                Align2::LEFT_CENTER,
+                pos2(fx(rect.min.x + 44.0), y + 9.0),
+                start,
                 widgets::elide_font(ui, &detail, w, regular(11.5)),
                 regular(11.5),
                 t.text_secondary,
@@ -925,6 +941,8 @@ fn folder_grid(ui: &mut Ui, t: &Tokens, p: &Projects, folders: &[String]) -> Opt
 fn folder_list(ui: &mut Ui, t: &Tokens, p: &Projects, folders: &[String], now: u64) -> Option<FolderAction> {
     let width = ui.available_width();
     let mut action = None;
+    let rtl = widgets::rtl(ui);
+    let start = widgets::start_align(rtl);
     for id in folders {
         let Some(f) = p.folder(id) else { continue };
         let (r, _) = ui.allocate_exact_size(vec2(width, 44.0), Sense::hover());
@@ -938,25 +956,20 @@ fn folder_list(ui: &mut Ui, t: &Tokens, p: &Projects, folders: &[String], now: u
             ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
         }
         focus_ring(ui, t, r, &resp, 5);
-        icons::paint(ui.painter(), Rect::from_center_size(pos2(r.min.x + 20.0, r.center().y), vec2(16.0, 16.0)), Icon::Folder, t.icon);
-        let name_end = ui
-            .painter()
-            .text(
-                pos2(r.min.x + 40.0, r.center().y),
-                Align2::LEFT_CENTER,
-                widgets::elide_font(ui, &f.name, width * 0.45, regular(12.0)),
-                regular(12.0),
-                t.text,
-            )
-            .max
-            .x;
+        // From the row's start edge: its right in a right-to-left window.
+        let fx = |x: f32| widgets::flip_x(rtl, r, x);
+        icons::paint(ui.painter(), Rect::from_center_size(pos2(fx(r.min.x + 20.0), r.center().y), vec2(16.0, 16.0)), Icon::Folder, t.icon);
+        let name = widgets::elide_font(ui, &f.name, width * 0.45, regular(12.0));
+        let painted = ui.painter().text(pos2(fx(r.min.x + 40.0), r.center().y), start, name, regular(12.0), t.text);
         if p.is_favorite(&Favorite::Folder(id.clone())) {
-            favorite_badge(ui.painter(), t, pos2(name_end + 12.0, r.center().y));
+            let x = if rtl { painted.min.x - 12.0 } else { painted.max.x + 12.0 };
+            favorite_badge(ui.painter(), t, pos2(x, r.center().y));
         }
-        ui.painter().text(pos2(r.min.x + width * 0.55, r.center().y), Align2::LEFT_CENTER, &detail, regular(11.5), t.text_secondary);
+        ui.painter().text(pos2(fx(r.min.x + width * 0.55), r.center().y), start, &detail, regular(11.5), t.text_secondary);
         if f.created > 0 {
             let made = trf("Created {when}", &[("when", &crate::home_recents::ago(now, f.created))]);
-            ui.painter().text(pos2(r.max.x - 12.0, r.center().y), Align2::RIGHT_CENTER, made, regular(11.5), t.text_secondary);
+            // At the row's end edge: its left in a right-to-left window.
+            ui.painter().text(pos2(fx(r.max.x - 12.0), r.center().y), widgets::start_align(!rtl), made, regular(11.5), t.text_secondary);
         }
         ui.painter().line_segment([pos2(r.min.x, r.max.y - 0.5), pos2(r.max.x, r.max.y - 0.5)], Stroke::new(1.0, t.border.gamma_multiply(0.6)));
         if let Some(a) = folder_interact(ui, t, p, id, &resp, r, 5) {

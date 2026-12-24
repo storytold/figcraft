@@ -258,20 +258,156 @@ pub(crate) type Tile = (String, f64, f64, Affine);
 /// a side), once per pattern and scale in an import: other uses get the same tile.
 fn render_tile(cx: &mut Ctx, pat: &usvg::Pattern, tile: Affine) -> Option<Tile> {
     if cx.pattern_depth >= 2 {
+        cx.note("a pattern nested too deeply was left out");
         return None;
     }
     let r = pat.rect();
     let (rw, rh) = (f64::from(r.width()), f64::from(r.height()));
-    let k = (length_scale(tile) * 2.0).max(0.01).min(MAX_TILE / rw.max(rh));
-    // The tile depends only on the pattern and the scale; the tree outlives the import, so its
-    // address names the pattern (ids repeat across embedded documents).
-    let key = (std::ptr::from_ref(pat), k.to_bits());
+    // Rounded up to a power of two, so shapes of slightly different scales share one tile.
+    let raw = (length_scale(tile) * 2.0).max(0.01);
+    let limit = MAX_TILE / rw.max(rh);
+    // The pixel sides are whole numbers: a scale that rounds them so the placed tile is scaled
+    // differently on the two axes can't be repeated, so a scale that works is kept as it is.
+    // Each axis's scale is the length of its column, so a mirrored or rotated tile is measured too.
+    let [a, b, c, d, ..] = tile.as_coeffs();
+    let (ax, ay) = (a.hypot(b), c.hypot(d));
+    let even = |k: f64| {
+        let (sx, sy) = (ax * rw / (rw * k).ceil().max(1.0), ay * rh / (rh * k).ceil().max(1.0));
+        (sx - sy).abs() <= 1e-6 * sx
+    };
+    let bucket = 2f64.powf(raw.log2().ceil()).min(limit);
+    let k = if !even(bucket) && even(raw.min(limit)) { raw.min(limit) } else { bucket };
+    // The tile depends only on what the pattern draws, its size and the scale. Hashed per pattern
+    // object (the tree outlives the import, so its address names it), as each use of a pattern in
+    // `objectBoundingBox` units is a separate object that draws the same as another of equal bounds.
+    let content = *cx.tile_contents.entry(std::ptr::from_ref(pat)).or_insert_with(|| contents(pat, &mut cx.hash_work));
+    let key = (content, rw.to_bits(), rh.to_bits(), k.to_bits());
     if let Some(t) = cx.tiles.get(&key) {
         return t.clone();
     }
     let t = draw_tile(cx, pat, k);
     cx.tiles.insert(key, t.clone());
     t
+}
+
+/// What names `pat`'s tile: a hash of what it draws (its layers, not where they sit on the page),
+/// or its own address when that can't be hashed (it holds an image, a filter or text, or `work` ran
+/// out), so such a pattern only shares a tile with its own uses.
+pub(crate) fn contents(pat: &usvg::Pattern, work: &mut usize) -> u64 {
+    use std::hash::Hasher;
+    let mut c = Contents { hash: std::collections::hash_map::DefaultHasher::new(), work };
+    match c.group(pat.root()) {
+        Some(()) => c.hash.finish(),
+        None => std::ptr::from_ref(pat).addr() as u64,
+    }
+}
+
+/// Hashes what a pattern draws, without the ids usvg makes up for each use of a paint. Everything
+/// looked at is taken off `work`, a nested pattern once for each use of it, as patterns nested in
+/// patterns can multiply without end. `None` from any step: the content can't be hashed.
+struct Contents<'a> {
+    hash: std::collections::hash_map::DefaultHasher,
+    work: &'a mut usize,
+}
+
+impl std::fmt::Write for Contents<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        std::hash::Hasher::write(&mut self.hash, s.as_bytes());
+        Ok(())
+    }
+}
+
+impl Contents<'_> {
+    fn spend(&mut self, n: usize) -> Option<()> {
+        *self.work = self.work.checked_sub(n)?;
+        Some(())
+    }
+
+    fn put(&mut self, v: &impl std::fmt::Debug) {
+        use std::fmt::Write;
+        let _ = write!(self, "{v:?};");
+    }
+
+    fn group(&mut self, g: &usvg::Group) -> Option<()> {
+        self.spend(1)?;
+        if !g.filters().is_empty() {
+            return None;
+        }
+        self.put(&("group", g.transform(), g.abs_transform(), g.opacity(), g.blend_mode(), g.isolate(), g.children().len()));
+        if let Some(c) = g.clip_path() {
+            self.clip(c)?;
+        }
+        if let Some(m) = g.mask() {
+            self.mask(m)?;
+        }
+        for n in g.children() {
+            match n {
+                usvg::Node::Group(sub) => self.group(sub)?,
+                usvg::Node::Path(p) => self.path(p)?,
+                // An image's pixels and a text's fonts aren't hashed.
+                usvg::Node::Image(_) | usvg::Node::Text(_) => return None,
+            }
+        }
+        Some(())
+    }
+
+    fn clip(&mut self, c: &usvg::ClipPath) -> Option<()> {
+        self.put(&("clip", c.transform(), c.clip_path().is_some()));
+        if let Some(outer) = c.clip_path() {
+            self.clip(outer)?;
+        }
+        self.group(c.root())
+    }
+
+    fn mask(&mut self, m: &usvg::Mask) -> Option<()> {
+        self.put(&("mask", m.rect(), m.kind(), m.mask().is_some()));
+        if let Some(outer) = m.mask() {
+            self.mask(outer)?;
+        }
+        self.group(m.root())
+    }
+
+    fn path(&mut self, p: &usvg::Path) -> Option<()> {
+        self.spend(1 + p.data().points().len())?;
+        self.put(&("path", p.is_visible(), p.paint_order(), p.rendering_mode(), p.abs_transform(), p.data()));
+        if let Some(f) = p.fill() {
+            self.put(&("fill", f.opacity(), f.rule()));
+            self.paint(f.paint())?;
+        }
+        if let Some(s) = p.stroke() {
+            self.spend(s.dasharray().map_or(0, <[f32]>::len))?;
+            self.put(&("stroke", s.opacity(), s.width(), s.miterlimit(), s.linecap(), s.linejoin(), s.dasharray(), s.dashoffset()));
+            self.paint(s.paint())?;
+        }
+        Some(())
+    }
+
+    fn paint(&mut self, p: &usvg::Paint) -> Option<()> {
+        match p {
+            usvg::Paint::Color(c) => {
+                self.put(c);
+                Some(())
+            }
+            usvg::Paint::LinearGradient(g) => {
+                self.put(&("linear", g.x1(), g.y1(), g.x2(), g.y2()));
+                self.gradient(g)
+            }
+            usvg::Paint::RadialGradient(g) => {
+                self.put(&("radial", g.cx(), g.cy(), g.r(), g.fx(), g.fy(), g.fr()));
+                self.gradient(g)
+            }
+            usvg::Paint::Pattern(pat) => {
+                self.put(&("pattern", pat.transform(), pat.rect()));
+                self.group(pat.root())
+            }
+        }
+    }
+
+    fn gradient(&mut self, g: &usvg::BaseGradient) -> Option<()> {
+        self.spend(g.stops().len())?;
+        self.put(&(g.transform(), g.spread_method(), g.stops()));
+        Some(())
+    }
 }
 
 /// [`render_tile`]'s drawing at scale `k`, its layers counted in the import's layer budget.
@@ -282,22 +418,36 @@ fn draw_tile(cx: &mut Ctx, pat: &usvg::Pattern, k: f64) -> Option<Tile> {
     if !(pw.is_finite() && ph.is_finite()) || pw > MAX_TILE || ph > MAX_TILE || cx.full() {
         return None;
     }
+    if cx.tile_pixels + pw * ph > super::MAX_TILE_PIXELS {
+        cx.note("some pattern fills were left out: the file needs more tile images than an import draws");
+        return None;
+    }
+    cx.tile_pixels += pw * ph;
     let mut sub = Document::new("Pattern");
     let page = sub.first_page()?;
     let frame = sub.create(page, NodeKind::Frame, "Tile", 0.0, 0.0, rw, rh).ok()?;
     if let Some(f) = sub.node_mut(frame) {
         f.fills.clear();
     }
-    let (notes, count) = {
+    let (notes, count, tile_pixels, hash_work) = {
         let mut scx = Ctx::new(&mut sub);
         scx.count = cx.count;
+        scx.tile_pixels = cx.tile_pixels;
+        scx.hash_work = cx.hash_work;
         scx.pattern_depth = cx.pattern_depth + 1;
         let (content, base) = unstale(pat.root());
         children(&mut scx, content, frame, base, 0);
-        (std::mem::take(&mut scx.notes), scx.count)
+        (std::mem::take(&mut scx.notes), scx.count, scx.tile_pixels, scx.hash_work)
     };
     cx.count = count;
+    cx.tile_pixels = tile_pixels;
+    cx.hash_work = hash_work;
     cx.notes.extend(notes);
+    // The image's sides are whole pixels, the tile's at scale `k` need not be: stretch the content
+    // over every pixel, or the see-through rest repeats as seams.
+    if let Some(f) = sub.node_mut(frame) {
+        f.transform = Affine::scale_non_uniform(pw / (rw * k), ph / (rh * k));
+    }
     let view = figcraft_render::View { origin: (0.0, 0.0), scale: k, width: pw as u32, height: ph as u32 };
     let mut pix = figcraft_render::Pixmap::new(pw as u32, ph as u32)?;
     figcraft_render::render_nodes_into(&sub, &[frame], &view, &mut pix);
