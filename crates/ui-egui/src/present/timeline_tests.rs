@@ -340,6 +340,53 @@ fn preserve_scroll_keeps_what_the_destinations_opening_pose_scrolls() {
 }
 
 #[test]
+fn preserve_scroll_at_fit_width_keeps_what_the_destinations_window_scrolls() {
+    // No device, fixed layers: the window is each frame's screen. B is 1,400 wide in the file but
+    // opens 400 wide, so at fit width its 700 units are taller than the 900 point window.
+    let (mut s, b, _) = keyed(None, 1400.0, 700.0, "Width", 400.0, 1400.0);
+    let ex = |s: &mut figcraft_engine::Session, cmd: &str, p: Value| s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"));
+    let a = id(&ex(&mut s, "frame.create", json!({"x": 2000, "y": 0, "width": 1400, "height": 2000, "name": "Long"})));
+    ex(&mut s, "node.set", json!({"id": a, "props": {"overflow": "vertical"}}));
+    for parent in [a, b] {
+        let pinned = id(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50, "parent": parent})));
+        ex(&mut s, "node.set", json!({"id": pinned, "props": {"scrollPosition": "fixed"}}));
+    }
+    let mut u = Harness::new(s);
+    u.run("proto.present", json!({"start": a}));
+    u.app.ui.present.as_mut().unwrap().view.scale = PresentScale::FitWidth;
+    u.frames(2, Vec::new);
+    let p = u.app.ui.present.as_mut().unwrap();
+    p.scroll_to(0.0, 100.0);
+    let now = p.clock;
+    p.go(b, Transition::Instant, 0.0, Easing::Linear, now, true, true);
+    u.frames(1, Vec::new);
+    let shown = u.app.inspect()["presenter"].clone();
+    assert!(shown["scrollRange"][1].as_f64().unwrap() > 100.0, "B scrolls in the window as it opens: {shown}");
+    assert_eq!(shown["scroll"], json!([0.0, 100.0]), "the offset is kept");
+}
+
+#[test]
+fn an_overlay_reopened_while_it_closes_plays_from_its_reopening() {
+    let (d, a, b, card) = animated(TimelineSettings { duration_ms: 1000, fps: 10, looping: false });
+    let mut p = Presenter::new(b);
+    p.sync(&Arc::new(d), 0.0);
+    let open = Action::OpenOverlay {
+        dest: a,
+        position: OverlayPosition::Center,
+        close_on_outside: true,
+        background: None,
+        offset: None,
+        anchor: Default::default(),
+    };
+    // A slow transition: closed at 0.5 s, it is still closing when it opens again at 0.6 s.
+    assert!(p.perform(&open, b, Transition::Dissolve, 2.0, Easing::Linear, None, 0.0));
+    assert!(p.perform(&Action::CloseOverlay, a, Transition::Instant, 0.0, Easing::Linear, None, 0.5));
+    assert!(p.perform(&open, b, Transition::Dissolve, 2.0, Easing::Linear, None, 0.6));
+    assert!(!p.closing.is_empty(), "the closing copy still plays");
+    assert_eq!(card_at(&mut p, card, 0.6), (0.0, 1.0), "the reopened overlay starts at its first keyframe");
+}
+
+#[test]
 fn fit_keeps_a_growing_frame_in_the_window() {
     let (u, ..) = growing(None);
     let shown = u.app.inspect()["presenter"].clone();

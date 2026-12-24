@@ -244,7 +244,9 @@ impl Presenter {
         if let Some(s) = kept
             && let Some(doc) = self.base()
         {
-            let to = clamp_scroll(s, self.range(doc, frame));
+            // Without a device the screen is the window, which the next layout measures for this
+            // frame; `display()` clamps the offset then.
+            let to = if viewport(doc, frame).is_some() { clamp_scroll(s, self.range(doc, frame)) } else { s };
             self.scroll.insert(frame, to);
         }
         self.arrive(now);

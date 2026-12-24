@@ -58,7 +58,10 @@ impl Presenter {
         let roots = std::iter::once((self.current, self.timeline_since))
             .chain(self.overlays.iter().map(|o| (o.id, o.opened)))
             .chain(self.closing.iter().map(|(_, o)| (o.id, o.opened)));
+        // An overlay reopened while it still closes plays from its reopening: the first entry wins.
+        let mut seen = std::collections::HashSet::new();
         roots
+            .filter(|(root, _)| seen.insert(*root))
             .filter_map(|(root, since)| {
                 let layers = animated_nodes(doc, root);
                 if layers.is_empty() {
