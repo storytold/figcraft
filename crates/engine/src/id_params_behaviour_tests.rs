@@ -66,6 +66,11 @@ fn a_guessed_step_reference_is_told_to_use_as_and_ref() {
             ("inspect.code", json!({"id": card, "mobile": guess})),
             ("design.audit", json!({"ids": guess})),
             ("edit.paste", json!({"targets": [guess]})),
+            // Their neighbours' `id` is not a layer's, theirs is.
+            ("motion.clip", json!({"id": guess, "kind": "Scale"})),
+            ("library.applyStyle", json!({"library": "l", "style": "s", "id": guess})),
+            ("library.bindVariable", json!({"library": "l", "variable": "v", "field": "width", "id": guess})),
+            ("library.setVariableMode", json!({"library": "l", "collection": "c", "mode": "m", "id": guess})),
         ] {
             let msg = failed(s.execute(command, &params)).unwrap_or_else(|| panic!("{command} {guess} must be refused"));
             assert!(msg.contains(guess) && msg.contains(r#""as""#) && msg.contains(r#"{"$ref": "name"}"#), "{command}: {msg}");
@@ -84,6 +89,13 @@ fn a_guessed_step_reference_is_told_to_use_as_and_ref() {
         s.execute("command.batch", &json!({"commands": steps})).unwrap();
         s.execute("edit.undo", &json!({})).unwrap();
     }
+    // A named step's layer gets the clip.
+    let steps = json!([{"command": "node.create", "as": "name", "params": rect(json!(null))}, {"command": "motion.clip", "params": {"id": {"$ref": "name"}, "kind": "Scale"}}]);
+    let out = s.execute("command.batch", &json!({"commands": steps})).unwrap();
+    let doc = s.doc().unwrap();
+    let clipped: Vec<_> = doc.nodes().filter(|n| !n.motion.clips.is_empty()).map(|n| n.id.0).collect();
+    assert_eq!(clipped.len(), 1, "{out}");
+    s.execute("edit.undo", &json!({})).unwrap();
     // Another wrong value is not taken for a reference.
     let msg = failed(s.execute("node.create", &rect(json!("Card")))).unwrap_or_else(|| panic!("a name must be refused"));
     assert!(!msg.contains("$ref"), "{msg}");
