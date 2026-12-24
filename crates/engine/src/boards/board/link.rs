@@ -31,11 +31,8 @@ const MAX_SITE: usize = 100;
 const DESCRIPTION: &str = "Description";
 /// The name of a card's picture layer.
 const PICTURE: &str = "Picture";
-/// The plug-in data key marking a card's generated layers with their part (`title`,
-/// `description`, `site`, `picture`) and their own id (`title:42`): a refresh rewrites only
-/// those, wherever they sit and whatever they are named, and leaves the layers the user added,
-/// copies of generated ones among them, alone.
-const PART: &str = "figcraft.linkPart";
+/// A card's generated layers: its title, description, site and picture.
+type Parts = [Option<NodeId>; 4];
 /// How much of a page is searched for its title and picture (they are in its head).
 const MAX_HEAD: usize = 512 << 10;
 
@@ -85,15 +82,16 @@ pub(super) fn link_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         n.effects = vec![soft_shadow()];
         n.layout = Some(AutoLayout { mode: LayoutMode::Vertical, gap: LINK_GAP, padding: [LINK_PAD; 4], ..AutoLayout::default() });
         n.child_layout.sizing_v = Sizing::Hug;
-        n.board = Some(BoardItem::Link { url: url.clone() });
+        n.board = Some(BoardItem::Link { url: url.clone(), title: None, description: None, site: None, picture: None });
     })?;
     let title = add_text(doc, card, &url, 14.0, INK, TextAlignH::Left, inner)?;
     if let Some(NodeKind::Text(td)) = doc.node_mut(title).map(|n| &mut n.kind) {
         td.style.font_style = "Bold".into();
     }
-    mark(doc, title, "title")?;
     let site = add_text(doc, card, &site_of(&url), 12.0, AUTHOR_INK, TextAlignH::Left, inner)?;
-    mark(doc, site, "site")?;
+    if let Some(BoardItem::Link { title: t, site: st, .. }) = &mut doc.get_mut(card)?.board {
+        (*t, *st) = (Some(title), Some(site));
+    }
     s.set_selection(vec![card]);
     Ok(json!({"id": card, "url": url}))
 }
@@ -116,6 +114,12 @@ pub(crate) fn meta(html: &str) -> Meta {
     let mut tags: Vec<(String, String)> = Vec::new();
     let mut at = 0;
     while let Some(i) = lower[at..].find("<meta") {
+        // A tag commented out says nothing: the search goes on after the comment.
+        if let Some(c) = lower[at..at + i].find("<!--") {
+            let open = at + c + 4;
+            at = lower[open..].find("-->").map_or(lower.len(), |e| open + e + 3);
+            continue;
+        }
         let start = at + i + 5;
         let Some(close) = tag_end(&lower[start..]) else { break };
         let attrs = attributes(&html[start..start + close]);
@@ -281,7 +285,7 @@ fn without_dot_segments(url: &str) -> String {
 fn card(cmd: &str, s: &Session, p: &Value) -> Result<(NodeId, String)> {
     let id = req_targets(cmd, s, p)?.first().copied().ok_or_else(|| bad(cmd, "select a link card"))?;
     match s.doc()?.get(id)?.board.clone() {
-        Some(BoardItem::Link { url }) => Ok((id, url)),
+        Some(BoardItem::Link { url, .. }) => Ok((id, url)),
         _ => Err(bad(cmd, "that isn't a link card")),
     }
 }
@@ -331,16 +335,17 @@ pub(super) fn preview_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
     };
     let doc = s.doc_mut()?;
-    bind(doc, id)?;
+    let [title_text, old_line, site_text, old_picture] = parts(doc, id)?;
     let (title, site) = (found.title.unwrap_or_else(|| url.clone()), found.site.unwrap_or_else(|| site_of(&page.url)));
-    let title_text = part(doc, id, "title");
     // The description line sits between the title and the site: added when the page has one,
     // taken out when a refresh finds it no longer does.
-    match (&found.description, part(doc, id, "description")) {
-        (Some(description), Some(line)) => set_text(doc, line, description),
+    let line = match (&found.description, old_line) {
+        (Some(description), Some(line)) => {
+            set_text(doc, line, description);
+            Some(line)
+        }
         (Some(description), None) => {
             let line = add_text(doc, id, description, 12.0, INK, TextAlignH::Left, LINK_W - 2.0 * LINK_PAD)?;
-            mark(doc, line, "description")?;
             let n = doc.get_mut(line)?;
             n.name = DESCRIPTION.into();
             if let NodeKind::Text(td) = &mut n.kind {
@@ -354,11 +359,15 @@ pub(super) fn preview_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             let children = &doc.get(id)?.children;
             let below_title = title_text.and_then(|t| children.iter().position(|c| *c == t)).map_or(children.len().saturating_sub(1), |i| i + 1);
             doc.reorder(line, below_title)?;
+            Some(line)
         }
-        (None, Some(line)) => doc.remove(line)?,
-        (None, None) => {}
-    }
-    for (text, value) in [(title_text, &title), (part(doc, id, "site"), &site)] {
+        (None, Some(line)) => {
+            doc.remove(line)?;
+            None
+        }
+        (None, None) => None,
+    };
+    for (text, value) in [(title_text, &title), (site_text, &site)] {
         if let Some(text) = text {
             set_text(doc, text, value);
         }
@@ -370,86 +379,67 @@ pub(super) fn preview_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             None
         }
     });
-    match (&image, part(doc, id, "picture")) {
+    let picture = match (&image, old_picture) {
         // A refreshed page that no longer has a picture (or one that can't be read) loses it.
-        (None, Some(old)) => doc.remove(old)?,
-        (None, None) => {}
-        (Some(hash), first) => {
+        (None, Some(old)) => {
+            doc.remove(old)?;
+            None
+        }
+        (None, None) => None,
+        (Some(hash), old) => {
             let fill = vec![Paint::image(hash.clone(), ImageScaleMode::Fill)];
-            if let Some(old) = first {
+            if let Some(old) = old {
                 doc.get_mut(old)?.fills = fill;
+                Some(old)
             } else {
                 let pic = add(doc, id, NodeKind::Rectangle, PICTURE, (0.0, 0.0), (LINK_W - 2.0 * LINK_PAD, PICTURE_H), |n| {
                     n.fills = fill;
                     n.corners.radii = [4.0; 4];
                     n.child_layout.sizing_h = Sizing::Fill;
                 })?;
-                mark(doc, pic, "picture")?;
                 doc.reorder(pic, 0)?;
+                Some(pic)
             }
         }
-    }
+    };
+    doc.get_mut(id)?.board = Some(BoardItem::Link { url, title: title_text, description: line, site: site_text, picture });
     Ok(json!({"id": id, "title": title, "description": found.description, "site": site, "picture": image.is_some()}))
 }
 
-/// A layer's mark: the part it is and the id of the layer it was made on (`title:42`), or `None`.
-fn mark_of(doc: &Document, id: NodeId) -> Option<(&str, u64)> {
-    let (name, on) = doc.node(id)?.plugin_data.get(PART)?.split_once(':')?;
-    Some((name, on.parse().ok()?))
-}
-
-/// The card's generated layer for `name` (`title`, `description`, `site` or `picture`): the child
-/// marked so on itself. A copy of that layer carries the mark made on the original, so it isn't one.
-fn part(doc: &Document, card: NodeId, name: &str) -> Option<NodeId> {
-    doc.node(card)?.children.iter().copied().find(|c| mark_of(doc, *c) == Some((name, c.0)))
-}
-
-/// Mark layer `id` as the card's generated `name`.
-fn mark(doc: &mut Document, id: NodeId, name: &str) -> Result<()> {
-    doc.get_mut(id)?.plugin_data.insert(PART.into(), format!("{name}:{}", id.0));
-    Ok(())
-}
-
-/// Bind a card whose children carry no mark of their own to its generated layers, so a refresh
-/// finds them. A copy of a whole card has its layers' marks made on the original's: each part's
-/// first copy becomes the copy's own. A card made before the marks has its parts read from the
-/// layout it was made with, and only where that tells them from the user's layers: its first two
-/// texts are its title and site, and an image-filled rectangle at the top its picture when it is
-/// the card's only one.
-// shortcut: a layer duplicated inside a copied card before the copy's first refresh may be taken
-// for the part; tie the parts to the card in the document format if that shows up.
-fn bind(doc: &mut Document, card: NodeId) -> Result<()> {
-    let kids = doc.get(card)?.children.clone();
-    if kids.iter().any(|c| mark_of(doc, *c).is_some_and(|(_, on)| on == c.0)) {
-        return Ok(());
+/// The card's generated layers (title, description, site, picture) that are still inside it. A
+/// card made before it kept them has them found by how the card made them (see [`made_look`]).
+fn parts(doc: &Document, card: NodeId) -> Result<Parts> {
+    let n = doc.get(card)?;
+    let Some(BoardItem::Link { title, description, site, picture, .. }) = n.board else { return Ok([None; 4]) };
+    let ours = |p: Option<NodeId>| p.filter(|p| n.children.contains(p));
+    if title.is_some() || site.is_some() {
+        return Ok([title, description, site, picture].map(ours));
     }
-    let mut parts: Vec<(NodeId, &str)> = Vec::new();
-    if kids.iter().any(|c| mark_of(doc, *c).is_some()) {
-        for name in ["title", "description", "site", "picture"] {
-            if let Some(c) = kids.iter().copied().find(|c| mark_of(doc, *c).is_some_and(|(n, _)| n == name)) {
-                parts.push((c, name));
-            }
+    Ok([0, 1, 2, 3].map(|part| {
+        let mut made = n.children.iter().copied().filter(|c| doc.node(*c).is_some_and(|k| made_look(k, part)));
+        // Two alike (one a copy) can't be told apart: both are left alone.
+        made.next().filter(|_| made.next().is_none())
+    }))
+}
+
+/// Whether `n` still looks the way an older card made its `part` (0 title, 2 site, 3 picture; the
+/// description line came with kept layers): a text's size, weight and colour, the picture's name,
+/// corners and image. A layer the user made or restyled doesn't, and is left alone.
+fn made_look(n: &figcraft_doc::Node, part: usize) -> bool {
+    let text = |size: f64, ink: Color, bold: bool| {
+        n.kind.text().is_some_and(|t| t.style.font_size == size && (t.style.font_style == "Bold") == bold) && n.fills == [Paint::solid(ink)]
+    };
+    match part {
+        0 => text(14.0, INK, true),
+        2 => text(12.0, AUTHOR_INK, false),
+        3 => {
+            matches!(n.kind, NodeKind::Rectangle)
+                && n.name == PICTURE
+                && n.corners.radii == [4.0; 4]
+                && n.fills.iter().any(|f| matches!(f.kind, PaintKind::Image(_)))
         }
-    } else {
-        let texts = kids.iter().copied().filter(|c| doc.node(*c).is_some_and(|n| n.kind.text().is_some()));
-        parts.extend(texts.zip(["title", "site"]));
-        let pictures: Vec<NodeId> = kids
-            .iter()
-            .copied()
-            .filter(|c| {
-                doc.node(*c).is_some_and(|n| matches!(n.kind, NodeKind::Rectangle) && n.fills.iter().any(|f| matches!(f.kind, PaintKind::Image(_))))
-            })
-            .collect();
-        if let [only] = pictures[..]
-            && kids.first() == Some(&only)
-        {
-            parts.push((only, "picture"));
-        }
+        _ => false,
     }
-    for (layer, name) in parts {
-        mark(doc, layer, name)?;
-    }
-    Ok(())
 }
 
 /// Text layer `id` saying `value` instead.

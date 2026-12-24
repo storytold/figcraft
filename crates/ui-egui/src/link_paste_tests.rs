@@ -41,7 +41,7 @@ fn a_web_address_pastes_as_a_link_card_on_a_board() {
     crate::menus::paste(&mut app, Some(&format!("  {URL}\n")), None);
     let doc = app.session.doc().unwrap();
     let [card] = cards(doc)[..] else { panic!("one link card") };
-    assert_eq!(doc.node(card).unwrap().board, Some(BoardItem::Link { url: URL.into() }));
+    assert!(matches!(&doc.node(card).unwrap().board, Some(BoardItem::Link { url, .. }) if url == URL));
     assert_eq!(app.session.selection(), vec![card]);
     let view = app.session.ds().unwrap().view.clone();
     assert!((doc.world_bounds(card).unwrap().center().x - view.cx).abs() < 1.0, "centred in the view");

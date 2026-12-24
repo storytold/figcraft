@@ -122,7 +122,7 @@ fn a_card_names_its_page_by_address_and_site_until_a_preview_is_read() {
     let mut s = board();
     let c = card(&mut s, "https://www.Example.com:8443/post/1");
     let n = node(&s, c);
-    assert_eq!(n.board, Some(BoardItem::Link { url: "https://www.Example.com:8443/post/1".into() }));
+    assert!(matches!(&n.board, Some(BoardItem::Link { url, .. }) if url == "https://www.Example.com:8443/post/1"));
     assert_eq!(s.selection(), vec![c]);
     assert_eq!(shown(&s, c), (vec!["https://www.Example.com:8443/post/1".into(), "example.com".into()], false));
 
@@ -257,10 +257,12 @@ fn a_preview_shows_the_pages_description_as_one_line_under_the_title() {
     s.execute("board.linkPreview", &json!({"id": plain})).unwrap();
     assert_eq!(shown(&s, plain).0, ["Plain", "Only the & meta one", "example.com"]);
 
-    // A `>` inside a quoted value doesn't end the tag, whichever attribute comes first.
+    // A `>` inside a quoted value doesn't end the tag, whichever attribute comes first, and a tag
+    // commented out is not read.
     for (n, tag) in [
         r#"<meta property="og:description" content="From draft > review > publish">"#,
         r#"<meta content='From draft > review > publish' property=og:description>"#,
+        r#"<!-- <meta property="og:description" content="Old draft"> --><meta name="description" content="From draft > review > publish">"#,
     ]
     .into_iter()
     .enumerate()
@@ -279,10 +281,8 @@ fn a_refreshed_preview_shows_what_the_page_says_now() {
     let url = "https://example.com/news";
     let (mut s, web) = online([page(url, "text/html", br#"<head><title>Old</title><meta name="description" content="Before"></head>"#)]);
     let c = card(&mut s, url);
-    // A card saved before its layers were marked still refreshes its title and site.
-    for k in node(&s, c).children.clone() {
-        s.doc_mut().unwrap().get_mut(k).unwrap().plugin_data.clear();
-    }
+    // A card saved before it kept its layers still refreshes its title and site.
+    forget_parts(&mut s, c);
     s.execute("board.linkPreview", &json!({"id": c})).unwrap();
     assert_eq!(shown(&s, c).0, ["Old", "Before", "example.com"]);
 
@@ -338,39 +338,56 @@ fn rects(s: &Session, card: NodeId) -> Vec<NodeId> {
     node(s, card).children.iter().copied().filter(|k| matches!(node(s, *k).kind, NodeKind::Rectangle)).collect()
 }
 
+/// Card `c` as one saved before cards kept their layers: its address alone.
+fn forget_parts(s: &mut Session, c: NodeId) {
+    let n = s.doc_mut().unwrap().get_mut(c).unwrap();
+    let Some(BoardItem::Link { url, .. }) = n.board.clone() else { panic!("a link card") };
+    n.board = Some(BoardItem::Link { url, title: None, description: None, site: None, picture: None });
+}
+
 #[test]
-fn a_card_saved_before_its_layers_were_marked_keeps_the_users_layers_on_refresh() {
-    let url = "https://example.com/old";
+fn a_card_saved_before_it_kept_its_layers_leaves_the_users_alone_on_refresh() {
+    let (old, bare, plain) = ("https://example.com/old", "https://example.com/bare", "https://example.com/plain");
+    let with_picture = |title: &str| format!(r#"<head><title>{title}</title><meta property="og:image" content="/cover.png"></head>"#);
     let (mut s, web) = online([
-        page(url, "text/html", br#"<head><title>Old</title><meta property="og:image" content="/cover.png"></head>"#),
+        page(old, "text/html", with_picture("Old").as_bytes()),
+        page(plain, "text/html", with_picture("Plain").as_bytes()),
+        page(bare, "text/html", b"<head><title>Bare</title></head>"),
         page("https://example.com/cover.png", "image/png", &png()),
     ]);
-    let c = card(&mut s, url);
-    s.execute("board.linkPreview", &json!({"id": c})).unwrap();
-    let generated = node(&s, c).children[0];
-    // Saved before the marks, then given a note under the site, its picture renamed and a picture
-    // of the user's own, named Picture, put in front of it.
-    let note = id(&s.execute("node.create", &json!({"type": "text", "text": "My note", "parent": c})).unwrap(), "id");
-    let mine = id(&s.execute("node.create", &json!({"type": "rectangle", "parent": c})).unwrap(), "id");
-    s.execute("node.reorder", &json!({"id": mine, "index": 0})).unwrap();
-    let doc = s.doc_mut().unwrap();
-    for k in doc.get(c).unwrap().children.clone() {
-        doc.get_mut(k).unwrap().plugin_data.clear();
+    let [c, b, p] = [old, bare, plain].map(|u| card(&mut s, u));
+    for k in [c, b, p] {
+        s.execute("board.linkPreview", &json!({"id": k})).unwrap();
     }
+    let generated = node(&s, c).children[0];
+    // Card `c`: a note put between its title and site, its picture renamed and a picture of the
+    // user's own, named Picture, put in front. Card `b` never had a picture: the user's is its
+    // only one, at the top. Card `p` is as it was made.
+    let note = id(&s.execute("node.create", &json!({"type": "text", "text": "My note", "parent": c})).unwrap(), "id");
+    s.execute("node.reorder", &json!({"id": note, "index": 2})).unwrap();
+    let mine = [c, b].map(|k| id(&s.execute("node.create", &json!({"type": "rectangle", "parent": k})).unwrap(), "id"));
+    let fills = node(&s, generated).fills.clone();
+    let doc = s.doc_mut().unwrap();
     doc.get_mut(generated).unwrap().name = "Cover".into();
-    let fills = doc.get(generated).unwrap().fills.clone();
-    let m = doc.get_mut(mine).unwrap();
-    (m.name, m.fills) = ("Picture".into(), fills);
+    for m in mine {
+        doc.reorder(m, 0).unwrap();
+        let m = doc.get_mut(m).unwrap();
+        (m.name, m.fills) = ("Picture".into(), fills.clone());
+    }
+    for k in [c, b, p] {
+        forget_parts(&mut s, k);
+    }
 
-    web.lock().unwrap().pages.extend([page(
-        url,
-        "text/html",
-        br#"<head><title>New</title><meta property="og:site_name" content="The Site"></head>"#,
-    )]);
-    s.execute("board.linkPreview", &json!({"id": c})).unwrap();
-    assert_eq!(shown(&s, c).0, ["New", "The Site", "My note"], "the title and site change, the note stays");
-    assert_eq!(rects(&s, c), [mine, generated], "which picture is the card's can't be told: both stay");
-    assert_eq!(node(&s, note).kind.text().unwrap().characters, "My note");
+    let now =
+        |u: &str| page(u, "text/html", format!(r#"<head><title>{u} now</title><meta property="og:site_name" content="The Site"></head>"#).as_bytes());
+    web.lock().unwrap().pages.extend([old, bare, plain].map(now));
+    for k in [c, b, p] {
+        assert_eq!(s.execute("board.linkPreview", &json!({"id": k})).unwrap()["picture"], false);
+    }
+    assert_eq!(shown(&s, c).0, [format!("{old} now"), "My note".into(), "The Site".into()], "the title and site change, the note stays");
+    assert_eq!(rects(&s, c), [mine[0], generated], "which picture is the card's can't be told: both stay");
+    assert_eq!(rects(&s, b), [mine[1]], "a picture the card didn't make stays");
+    assert_eq!(shown(&s, p), (vec![format!("{plain} now"), "The Site".into()], false), "an untouched card's own picture goes");
 }
 
 #[test]
@@ -382,25 +399,34 @@ fn copies_of_a_cards_layers_are_the_users_and_a_copied_card_refreshes_its_own() 
     ]);
     let c = card(&mut s, url);
     s.execute("board.linkPreview", &json!({"id": c})).unwrap();
-    // A whole copy of the card, and a copy of its picture put in front of the original.
-    let duplicate = |s: &mut Session, of: NodeId| NodeId(s.execute("edit.duplicate", &json!({"ids": [of]})).unwrap()["ids"][0].as_u64().unwrap());
-    let whole = duplicate(&mut s, c);
+    // A copy of the picture put in front of the original, then the card duplicated and pasted.
     let generated = node(&s, c).children[0];
+    let duplicate = |s: &mut Session, of: NodeId| NodeId(s.execute("edit.duplicate", &json!({"ids": [of]})).unwrap()["ids"][0].as_u64().unwrap());
     let copy = duplicate(&mut s, generated);
     s.execute("node.reorder", &json!({"id": copy, "index": 0})).unwrap();
     assert_eq!(rects(&s, c), [copy, generated]);
+    let whole = duplicate(&mut s, c);
+    s.execute("select.set", &json!({"ids": [c]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("edit.paste", &json!({})).unwrap();
+    let pasted = s.selection()[0];
+    assert!(pasted != c && pasted != whole);
 
+    // The page drops its picture: each card keeps the user's copy (first in each, as in the
+    // original) and loses its own picture; the others are left as they were.
     web.lock().unwrap().pages.extend([page(url, "text/html", b"<head><title>Two</title></head>")]);
-    s.execute("board.linkPreview", &json!({"id": c})).unwrap();
-    assert_eq!(shown(&s, c).0, ["Two", "example.com"]);
-    assert_eq!(rects(&s, c), [copy], "the copy stays and the card's own picture is gone");
-
-    // The copied card is its own: its refresh changes it, and the original no more.
-    web.lock().unwrap().pages.extend([page(url, "text/html", b"<head><title>Three</title></head>")]);
-    s.execute("board.linkPreview", &json!({"id": whole})).unwrap();
-    assert_eq!(shown(&s, whole), (vec!["Three".into(), "example.com".into()], false));
-    assert_eq!(shown(&s, c).0, ["Two", "example.com"]);
-    assert_eq!(rects(&s, c), [copy]);
+    let cards = [c, whole, pasted];
+    let users = cards.map(|k| node(&s, k).children[0]);
+    let before: Vec<_> = cards.iter().map(|k| rects(&s, *k)).collect();
+    for (i, k) in cards.into_iter().enumerate() {
+        s.execute("board.linkPreview", &json!({"id": k})).unwrap();
+        assert_eq!(shown(&s, k).0, ["Two", "example.com"]);
+        assert_eq!(rects(&s, k), [users[i]], "the user's copy stays and the card's own picture is gone");
+        for j in i + 1..cards.len() {
+            assert_eq!(rects(&s, cards[j]), before[j], "only the card refreshed changes");
+        }
+    }
+    assert_eq!(users[0], copy);
 }
 
 #[test]
