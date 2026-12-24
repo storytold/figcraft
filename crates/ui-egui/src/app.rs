@@ -31,6 +31,7 @@ impl FigApp {
         let within = |w: f32, range: std::ops::RangeInclusive<f32>| if w.is_finite() { w.clamp(*range.start(), *range.end()) } else { PANEL_DEFAULT };
         let (left_width, right_width) = (within(left_width, LEFT_PANEL), within(right_width, RIGHT_PANEL));
         let pages_height = session.prefs.pages_height;
+        let host_files = Arc::new(crate::framework::HostFiles::default());
         Self {
             ui: UiState { left_width, right_width, pages_height, ..UiState::default() },
             session,
@@ -86,7 +87,8 @@ impl FigApp {
             ime: egui::ime_context::ImeContextTracker::new(),
             updates_rt: updates_ui::Runtime::default(),
             framework_dialogs: craft_ui::dialog::DialogHost::new(),
-            framework_host: crate::framework::host(),
+            framework_host: crate::framework::host(Arc::clone(&host_files)),
+            host_files,
             #[cfg(test)]
             ime_observations: 0,
         }
@@ -304,6 +306,8 @@ impl FigApp {
     pub(crate) fn frame(&mut self, ui: &mut egui::Ui) {
         motion::begin_frame(self);
         self.frame_body(ui);
+        // Picks the frame's Browse… buttons asked for, while dialogs still have this window as parent.
+        self.open_host_picks(ui.ctx());
         motion::end_frame(self);
     }
 
