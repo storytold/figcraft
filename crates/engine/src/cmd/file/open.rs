@@ -383,14 +383,14 @@ fn whole(p: &Value) -> bool {
 }
 
 /// Refuse a file read without some of its content: saving it again would lose that content. One that
-/// was only repaired is whole.
+/// was only repaired, with nothing removed, is whole.
 fn refuse_incomplete(loaded: &figcraft_format::Loaded) -> Result<()> {
-    let figcraft_format::LeftOut { images, versions, branches, library } = loaded.left_out;
-    if images + versions + branches + library == 0 {
+    let figcraft_format::LeftOut { layers, images, versions, branches, library } = loaded.left_out;
+    if layers + images + versions + branches + library == 0 {
         return Ok(());
     }
     Err(EngineError::Incomplete(format!(
-        "the file doesn't open in full (left out: images {images}, versions {versions}, branches {branches}, published library {library})"
+        "the file doesn't open in full (left out: layers {layers}, images {images}, versions {versions}, branches {branches}, published library {library})"
     )))
 }
 

@@ -66,3 +66,20 @@ fn a_file_repaired_without_losing_anything_opens() {
     let opened = open(&mut s, json.to_string().as_bytes(), true).unwrap();
     assert!(!opened["repairs"].as_array().unwrap().is_empty(), "the page listed twice is reported");
 }
+
+#[test]
+fn a_file_whose_repair_removes_layers_opens_nothing_with_whole() {
+    let mut s = Session::new();
+    let mut run = |p: Value| s.execute("node.create", &p).unwrap()["id"].clone();
+    let frame = run(json!({"type": "frame"}));
+    let other = run(json!({"type": "frame"}));
+    let child = run(json!({"type": "rectangle", "parent": frame}));
+    let mut json = figcraft_format::to_json(&s.docs[0].doc).unwrap();
+    // The frame lists the rectangle, which says another frame is its parent.
+    json["nodes"][child.to_string()]["parent"] = other;
+    let mut s = Session::empty();
+    let refused = open(&mut s, json.to_string().as_bytes(), true);
+    assert!(matches!(refused, Err(EngineError::Incomplete(_))), "{refused:?}");
+    assert!(s.docs.is_empty(), "a tab opened");
+    open(&mut s, json.to_string().as_bytes(), false).expect("it opens as before without `whole`");
+}

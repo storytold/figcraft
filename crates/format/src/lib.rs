@@ -190,9 +190,12 @@ pub struct Loaded {
 }
 
 /// How much of a file's content reading it left out: saving what was read over the file loses it.
-/// `issues` says so in words, among the repairs, which lose nothing.
+/// `issues` says so in words, among the repairs, which lose nothing unless they remove layers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LeftOut {
+    /// Layers a repair removed from the document: ones no page reaches, such as a child whose
+    /// `parent` names another layer than the one listing it, with what is inside them.
+    pub layers: usize,
     /// Images, those past the budget and those only the published library uses too.
     pub images: usize,
     /// Versions of the file (a history whose index can't be read counts as one).
@@ -565,15 +568,22 @@ pub fn from_json(text: &str) -> Result<(Document, Vec<String>), FormatError> {
 /// (a newer file is refused before its document is read), then the document is deserialized
 /// straight from the text.
 fn parse_json(text: &str) -> Result<(Document, Vec<String>, ImageIndex), FormatError> {
+    parse_json_counting(text).map(|(doc, issues, images, _)| (doc, issues, images))
+}
+
+/// [`parse_json`], also counting the layers its repair removed.
+fn parse_json_counting(text: &str) -> Result<(Document, Vec<String>, ImageIndex, usize), FormatError> {
     let (mut doc, header) = compact::parse_compact_document(text)?;
     let images = header.images.map(|hashes| hashes.into_iter().collect());
     let mut issues = doc.validate();
+    let before = doc.node_count();
     if !issues.is_empty() {
         doc.repair();
     }
+    let removed = before.saturating_sub(doc.node_count());
     // Reported, not repaired: the code stays as written for whoever fixes it.
     issues.extend(doc.shader_issues());
-    Ok((doc, issues, images))
+    Ok((doc, issues, images, removed))
 }
 
 pub(crate) fn io_err(e: impl std::fmt::Display) -> FormatError {
@@ -657,8 +667,8 @@ pub(crate) fn load_limited(bytes: &[u8], budget: ImageBudget, total: u64) -> Res
     let trimmed = bytes.iter().position(|b| !b.is_ascii_whitespace()).and_then(|i| bytes.get(i));
     if trimmed == Some(&b'{') {
         let text = std::str::from_utf8(bytes).map_err(|e| FormatError::Corrupt(e.to_string()))?;
-        let (doc, issues) = from_json(text)?;
-        return Ok(Loaded { issues, ..Loaded::from(doc) });
+        let (doc, issues, _, removed) = parse_json_counting(text)?;
+        return Ok(Loaded { issues, left_out: LeftOut { layers: removed, ..LeftOut::default() }, ..Loaded::from(doc) });
     }
     let mut z =
         craft_figcraft_format::Archive::open(bytes, craft_figcraft_format::ArchiveLimits { max_entries: u64::MAX, max_total_bytes: u64::MAX })
@@ -681,9 +691,13 @@ fn load_archive<R: std::io::Read + std::io::Seek>(
     let limit = document_limit(packed, archive_len);
     let mut unpacked = Unpacked::new(total);
     let text = String::from_utf8(unpacked.read(z, "document.json", limit)?).map_err(|e| FormatError::Corrupt(e.to_string()))?;
-    let (mut doc, mut issues, own_images) = parse_json(&text)?;
+    let (mut doc, mut issues, own_images, removed) = parse_json_counting(&text)?;
     let ImagesRead { images, unread, past_budget } = read_images(z, own_images.as_ref(), budget, &mut unpacked);
-    let mut left_out = LeftOut { images: report_lost_images(&mut issues, &unread, &past_budget, own_images.as_ref(), &images), ..LeftOut::default() };
+    let mut left_out = LeftOut {
+        layers: removed,
+        images: report_lost_images(&mut issues, &unread, &past_budget, own_images.as_ref(), &images),
+        ..LeftOut::default()
+    };
     let images_past_budget = past_budget.len();
     doc.published = library_read(library::read(z, &images, &mut unpacked), &mut issues, &mut left_out);
     let mut budget = MAX_VERSION_BYTES;
@@ -1220,7 +1234,7 @@ fn load_archive_lazy(
     let limit = document_limit(packed, archive_len);
     let mut unpacked = Unpacked::new(total);
     let text = String::from_utf8(unpacked.read(&mut z, "document.json", limit)?).map_err(|e| FormatError::Corrupt(e.to_string()))?;
-    let (mut doc, mut issues, own_images) = parse_json(&text)?;
+    let (mut doc, mut issues, own_images, removed) = parse_json_counting(&text)?;
     let index_dims = read_image_index_dims(&text);
 
     // Stream-verify each image member's ZIP integrity and actual unpacked size using one reusable
@@ -1268,7 +1282,7 @@ fn load_archive_lazy(
     // Read library, version history, and branches while the archive is still in `z`.
     let placeholder_keys: BTreeMap<String, ImageData> =
         member_entries.iter().map(|(h, _, _)| (h.clone(), ImageData::new(Arc::new(Vec::new()), 0, 0))).collect();
-    let mut left_out = LeftOut::default();
+    let mut left_out = LeftOut { layers: removed, ..LeftOut::default() };
     doc.published = library_read(library::read(&mut z, &placeholder_keys, &mut unpacked), &mut issues, &mut left_out);
 
     let mut ver_budget = MAX_VERSION_BYTES;
