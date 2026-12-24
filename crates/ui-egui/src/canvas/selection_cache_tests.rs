@@ -463,3 +463,51 @@ fn a_distant_edit_keeps_surround_pixels_visible_after_a_pan() {
     assert!(app.canvas.rect.contains(strip));
     assert!(super::surround_image(&app, 1.0).is_some_and(|(_, rect)| rect.contains(strip)));
 }
+
+#[test]
+fn rotation_handles_follow_the_presented_frame_through_release_and_regrab() {
+    use super::zoom_preview_tests::{job, view_at};
+    use crate::render_worker::render_now;
+
+    let (mut app, ctx, ids) = setup();
+    let id = ids[0];
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let send = |app: &mut FigApp, kind, x, y| {
+        let p = app.to_screen(x, y);
+        super::input::send(app, &ctx, kind, p, &egui::Modifiers::NONE);
+    };
+    let present = |app: &mut FigApp| {
+        let ds = app.session.ds().unwrap();
+        let image = render_now(&job(&ds.doc, ds.page, ds.uid, view_at((50.0, 50.0), 1.0, 200, 200))).unwrap();
+        app.canvas.take_render(&ctx, image, egui::TextureOptions::LINEAR);
+    };
+    let check = |app: &FigApp, pending| {
+        let corner = |doc| figcraft_engine::tools::selection_box(doc, &[id]).unwrap()[2];
+        let shown = corner(app.canvas.tex_doc.as_deref().unwrap());
+        assert_eq!(shown != corner(app.session.doc().unwrap()), pending);
+        let at = app.to_screen(shown.x, shown.y);
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            overlays(app, ui.painter(), &Tokens::light());
+        });
+        out.textures_delta.clear();
+        assert!(
+            out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect.center().distance(at) < 0.1 && r.fill == Color32::WHITE)),
+            "the handle stays on the presented corner at {at:?}"
+        );
+    };
+    present(&mut app);
+    send(&mut app, PointerKind::Down, 58.0, 58.0);
+    send(&mut app, PointerKind::Move, 25.0, 72.0);
+    check(&app, true);
+    present(&mut app);
+    send(&mut app, PointerKind::Move, -5.0, 61.0);
+    check(&app, true);
+    send(&mut app, PointerKind::Up, -5.0, 61.0);
+    check(&app, true);
+    send(&mut app, PointerKind::Down, 25.0, 72.0);
+    assert_eq!(app.session.ds().unwrap().interaction.as_ref().unwrap().label, "Rotate");
+    check(&app, true);
+    send(&mut app, PointerKind::Up, 25.0, 72.0);
+    present(&mut app);
+    check(&app, false);
+}

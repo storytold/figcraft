@@ -30,7 +30,8 @@ impl Session {
         if edits && let Some((id, portion)) = crate::board::path_handle_at(&doc, &sel, ev.p(), ev.zoom) {
             return self.reshape_down(id, portion, ev.p());
         }
-        if self.arc_handles_shown()
+        if displayed.is_none()
+            && self.arc_handles_shown()
             && let Some((id, handle)) = crate::arc_handles::hit(&doc, &sel, ev.p(), ev.zoom)
             && let Some(arc) = crate::arc_handles::arc_of(&doc, id)
         {
@@ -40,7 +41,8 @@ impl Session {
                 crate::arc_handles::handle_at(&doc, id, handle, arc, ev.zoom).map(|at| ArcHint { handle, label: arc.label(handle), at });
             return Ok(());
         }
-        if self.arc_handles_shown()
+        if displayed.is_none()
+            && self.arc_handles_shown()
             && !on_corner_square(&doc, &sel, ev.p(), ev.zoom)
             && let Some((id, handle)) = crate::shape_handles::hit(&doc, &sel, ev.p(), ev.zoom)
         {

@@ -506,10 +506,10 @@ fn selection_overlay(
     sel: &[NodeId],
     zoom: f64,
 ) -> Option<Rect> {
-    // A scale drag can advance several times before its pixels arrive. Draw the frame
+    // A scale or rotation drag can advance several times before its pixels arrive. Draw the frame
     // and handles from the same snapshot as the fill.
     let active_scale = app.session.tool.overlay.scale;
-    let doc = super::scale_handle_doc(app).unwrap_or(doc);
+    let doc = super::displayed_handle_doc(app).unwrap_or(doc);
     let mut size_label = None;
     let (geo, shift, page_shift) = shown_geometry(app, painter, ds, doc, sel);
     let col = geo.col;
@@ -593,7 +593,8 @@ fn selection_overlay(
             painter.circle_filled(c, 5.0, Color32::WHITE);
             painter.circle_stroke(c, 5.0, stroke(col, 1.5));
         }
-        if !measuring && !cropping {
+        // Arc and radius handles are computed from the live document. Wait for that frame too.
+        if !measuring && !cropping && Arc::ptr_eq(doc, &ds.doc) {
             arc_overlay(app, painter, col);
             shape_overlay(app, painter, col);
         }
