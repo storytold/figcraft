@@ -7,6 +7,8 @@ use wasm_bindgen::JsCast as _;
 
 const CANVAS_ID: &str = "figcraft_canvas";
 const LOADING_ID: &str = "figcraft_loading";
+/// The button [`offer_on_loading`] adds there.
+const OFFER_ID: &str = "figcraft_loading_offer";
 /// What the page shows once it stopped on an internal error (styled in `index.html`).
 const STOPPED_ID: &str = "figcraft_stopped";
 /// The local storage key your name is kept under ([`crate::kept`]).
@@ -327,6 +329,11 @@ pub(crate) fn offer_on_loading(label: &str, clicked: impl FnMut() + 'static) {
     let page = web_sys::window().and_then(|w| w.document());
     let Some((page, el)) = page.and_then(|p| Some((p.clone(), p.get_element_by_id(LOADING_ID)?))) else { return };
     let Some(button) = page.create_element("button").ok().and_then(|b| b.dyn_into::<web_sys::HtmlElement>().ok()) else { return };
+    // One offered before stays where the page keeps the words in a place of their own.
+    if let Some(before) = page.get_element_by_id(OFFER_ID) {
+        before.remove();
+    }
+    button.set_id(OFFER_ID);
     button.set_text_content(Some(label));
     button.style().set_css_text("margin-top:12px;padding:6px 12px;font:inherit;pointer-events:auto");
     let clicked = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(clicked).into_js_value();
