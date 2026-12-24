@@ -53,9 +53,9 @@ fn penpot_import_notes_reach_convert_export_and_render() {
     let _ = std::fs::remove_dir_all(d);
 }
 
-/// Converting, exporting and rendering an XD file report what the import left out, as for Penpot.
+/// Converting, exporting, rendering and `run --in` on an XD file report what the import left out.
 #[test]
-fn xd_import_notes_reach_convert_export_and_render() {
+fn xd_import_notes_reach_convert_export_render_and_run() {
     let d = tmp("xd-notes");
     let pad = |n: usize| format!(r#""pad": [{}0]"#, "0,".repeat(n));
     let bounds = r#""uxdesign#bounds": {"x": 0, "y": 0, "width": 400, "height": 300}"#;
@@ -86,6 +86,19 @@ fn xd_import_notes_reach_convert_export_and_render() {
         assert!(out.status.success(), "{command}: {notes}");
         assert!(notes.contains("note: artboards whose layers are missing or damaged were skipped"), "{command}: {notes}");
     }
+    let (script, saved) = (d.join("s.json"), d.join("run.figcraft"));
+    std::fs::write(&script, r#"[{"command": "select.all"}]"#).unwrap();
+    let out = bin().arg("run").arg(&script).arg("--in").arg(&input).arg("--out").arg(&saved).output().unwrap();
+    let notes = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "run: {notes}");
+    assert!(notes.contains("note: artboards whose layers are missing or damaged were skipped"), "run: {notes}");
+    // Stdout holds only the step results.
+    let lines: Vec<serde_json::Value> = String::from_utf8_lossy(&out.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["ok"], true);
+    let info = bin().args(["info", "--json"]).arg(&saved).output().unwrap();
+    let info = String::from_utf8_lossy(&info.stdout);
+    assert!(info.contains(r#""Home""#) && !info.contains(r#""About""#), "{info}");
     let _ = std::fs::remove_dir_all(d);
 }
 

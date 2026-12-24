@@ -605,7 +605,13 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
     let (mut s, input_images_left_out) = match input {
         Some(path) => {
             let mut s = Session::empty();
-            s.execute("file.open", &json!({"path": path})).map_err(|e| CliError::Failed(format!("can't open {path}: {e}")))?;
+            let opened = s.execute("file.open", &json!({"path": path})).map_err(|e| CliError::Failed(format!("can't open {path}: {e}")))?;
+            // The import notes, as `convert` prints them; stdout stays the step results.
+            if matches!(ext(path).as_str(), "penpot" | "xd") {
+                for note in opened["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    errln!(io, "note: {}", plain(note));
+                }
+            }
             let left_out = s.ds().map_err(|e| CliError::Failed(e.to_string()))?.images_lost_saving_to(path).unwrap_or(0);
             (s, left_out)
         }
