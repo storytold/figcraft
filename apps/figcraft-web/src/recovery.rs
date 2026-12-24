@@ -1,8 +1,8 @@
 //! Recovery copies in the browser. The browser build can't catch a panic (wasm32 always aborts),
 //! so a command or frame that panics ends the page instead of failing as on the desktop. The page
 //! follows its files with unsaved changes after every frame ([`Unsaved::follow`]: cheap shared
-//! copies, taken only when a file changed); the panic hook writes them to the page's local storage
-//! ([`store`]) before the page stops, and the next page opens them again as unsaved files
+//! copies, taken only when a file changed); the panic hook adds them to the list in the page's local
+//! storage ([`add`]) before the page stops, and the next page opens them again as unsaved files
 //! ([`restore`], `file.recover`), as the desktop app does with its recovery copies.
 
 use std::sync::Arc;
@@ -82,10 +82,40 @@ pub fn store(files: Vec<String>, mut put: impl FnMut(&str) -> bool) -> usize {
     kept.len()
 }
 
-/// Open the copies the last page kept (`kept`: what [`store`] stored, if anything) as files with
+/// Where a list of recovery copies is kept. Other tabs of the page keep theirs in the same one.
+pub trait Slot {
+    fn read(&self) -> Option<String>;
+    /// Keep `list` in place of what is there: false when it doesn't fit, which leaves that as it is.
+    fn write(&self, list: &str) -> bool;
+}
+
+/// Add as many of `files` as fit, in order, behind the copies the list has already. Returns those
+/// that didn't fit.
+pub fn add(files: Vec<String>, slot: &impl Slot) -> Vec<String> {
+    let doesnt_fit = |file: &String| {
+        let there = copies(slot.read());
+        let before = there.len();
+        let mut tried = 0;
+        let list = there.into_iter().chain([file.clone()]).collect();
+        // The copies already there fit: only the list with the new one behind them is written.
+        let kept = store(list, |list| {
+            tried += 1;
+            tried <= before || slot.write(list)
+        });
+        kept == before
+    };
+    files.into_iter().filter(doesnt_fit).collect()
+}
+
+/// The copies in a stored list; none when it holds junk.
+fn copies(list: Option<String>) -> Vec<String> {
+    list.and_then(|l| serde_json::from_str(&l).ok()).unwrap_or_default()
+}
+
+/// Open the copies the last page kept (`kept`: the list as it was stored, if any) as files with
 /// unsaved changes. Returns how many came back; junk in the storage is skipped.
 pub fn restore(s: &mut Session, kept: Option<String>) -> usize {
-    let files: Vec<String> = kept.and_then(|k| serde_json::from_str(&k).ok()).unwrap_or_default();
+    let files = copies(kept);
     files.iter().filter(|f| s.execute("file.recover", &json!({"data": f})).is_ok()).count()
 }
 

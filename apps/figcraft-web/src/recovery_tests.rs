@@ -1,11 +1,13 @@
 //! Recovery copies in the browser: what a page kept when it stopped opens again, unsaved, on the
 //! next page.
 
+use std::cell::RefCell;
+
 use figcraft_engine::Session;
 use figcraft_ui_egui::browser_stopped;
 use serde_json::json;
 
-use crate::recovery::{Unsaved, reopen, restore, store};
+use crate::recovery::{Slot, Unsaved, add, reopen, restore, store};
 
 fn edited(name: &str) -> Session {
     let mut s = Session::new();
@@ -149,4 +151,30 @@ fn a_host_page_leaves_the_editors_copies_for_the_editor() {
     assert_eq!(reopen(&mut editor, true, take), 1);
     assert!(editor.docs.iter().any(|d| d.doc.name == "Poster" && d.is_dirty()));
     assert!(storage.borrow().is_none(), "taken once");
+}
+
+/// Storage with room for this many bytes.
+struct Room(usize, RefCell<Option<String>>);
+
+impl Slot for Room {
+    fn read(&self) -> Option<String> {
+        self.1.borrow().clone()
+    }
+    fn write(&self, list: &str) -> bool {
+        let fits = list.len() <= self.0;
+        if fits {
+            self.1.replace(Some(list.to_string()));
+        }
+        fits
+    }
+}
+
+#[test]
+fn a_second_tab_that_stops_keeps_its_files_behind_the_firsts() {
+    let slot = Room(60, RefCell::default());
+    let file = |c: &str, len| c.repeat(len);
+    assert!(add(vec![file("a", 20)], &slot).is_empty());
+    // The other tab's second file is over the room left; what is there stays, whatever fits joins it.
+    assert_eq!(add(vec![file("b", 20), file("c", 20), file("d", 1)], &slot), [file("c", 20)]);
+    assert_eq!(slot.read(), Some(json!([file("a", 20), file("b", 20), file("d", 1)]).to_string()));
 }

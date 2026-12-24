@@ -259,8 +259,20 @@ fn keep_unsaved_on_panic() {
     }));
 }
 
-/// Keep the files with unsaved changes, but the tab `besides`, in the page's storage under `key`:
-/// how many there are, and how many it had room for.
+/// The recovery copies under a key of the page's local storage.
+struct LocalSlot<'a>(&'a str);
+
+impl crate::recovery::Slot for LocalSlot<'_> {
+    fn read(&self) -> Option<String> {
+        local_storage()?.get_item(self.0).ok().flatten()
+    }
+    fn write(&self, list: &str) -> bool {
+        local_storage().is_some_and(|s| s.set_item(self.0, list).is_ok())
+    }
+}
+
+/// Keep the files with unsaved changes, but the tab `besides`, in the page's storage under `key`,
+/// behind those another tab kept there: how many there are, and how many it had room for.
 fn keep_unsaved(key: &str, besides: Option<u64>) -> (usize, usize) {
     let (unsaved, files) = UNSAVED.with(|u| {
         let Ok(mut u) = u.try_borrow_mut() else { return Default::default() };
@@ -269,7 +281,8 @@ fn keep_unsaved(key: &str, besides: Option<u64>) -> (usize, usize) {
         }
         (u.count(), u.files())
     });
-    (unsaved, local_storage().map_or(0, |s| crate::recovery::store(files, |v| s.set_item(key, v).is_ok())))
+    let given = files.len();
+    (unsaved, given - crate::recovery::add(files, &LocalSlot(key)).len())
 }
 
 /// The files the last page kept under `key` when it stopped, removed from the storage.
