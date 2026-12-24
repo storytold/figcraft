@@ -108,6 +108,7 @@ pub static MENU: &[MenuItem] = &[
     m!("View", "Pixel grid", "view.pixelGrid"),
     m!("View", "Layout grids", "view.layoutGrids"),
     m!("View", "Rulers", "view.rulers"),
+    m!("View", "Status bar", "view.statusBar"),
     m!("View", "Slices", "view.slices"),
     m!("View", "Comments", "view.comments"),
     m!("View", "Multiplayer cursors", "view.multiplayerCursors"),

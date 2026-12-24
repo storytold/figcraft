@@ -269,11 +269,12 @@ pub fn right_panel(app: &mut FigApp, ui: &mut Ui) {
                 ui.close();
             }
         }
-        let toggles: [(&str, &str, bool); 5] = [
+        let toggles: [(&str, &str, bool); 6] = [
             (tr("Pixel grid"), "view.pixelGrid", v.pixel_grid),
             (tr("Snap to pixel grid"), "view.snapPixel", v.snap_pixel),
             (tr("Layout grids"), "view.layoutGrids", v.layout_grids),
             (tr("Rulers"), "view.rulers", v.rulers),
+            (tr("Status bar"), "view.statusBar", v.status_bar),
             (tr("Outlines"), "view.outlines", v.outlines),
         ];
         for (label, cmd, on) in toggles {

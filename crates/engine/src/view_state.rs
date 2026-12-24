@@ -19,6 +19,7 @@ pub struct ViewState {
     pub pixel_grid: bool,
     pub layout_grids: bool,
     pub rulers: bool,
+    pub status_bar: bool,
     pub outlines: bool,
     /// Outline mode for the selected layers only (the rest draws normally).
     pub outlines_selection: bool,
@@ -63,6 +64,7 @@ impl Default for ViewState {
             pixel_grid: true,
             layout_grids: true,
             rulers: false,
+            status_bar: false,
             outlines: false,
             outlines_selection: false,
             outline_hidden: false,
