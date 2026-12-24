@@ -137,7 +137,7 @@ pub fn opening_message(opening: Opening) -> &'static str {
         Opening::Unreadable => tr("This document couldn't be opened. It may be damaged, or saved by a newer version. Nothing was changed."),
         Opening::TooLarge => tr("This document is too large to open in the browser (over 512 MB). Nothing was changed."),
         Opening::Incomplete => tr(
-            "This document can't be opened in full here: some of its images, versions or branches couldn't be read. It stays closed, as saving it would lose them. Nothing was changed.",
+            "This document can't be opened in full here: some of its layers, images, versions or branches couldn't be read. It stays closed, as saving it would lose them. Nothing was changed.",
         ),
         Opening::NewerVersion => tr("A newer version of FigCraft keeps the documents here. Reload the page to get it. Nothing was changed."),
     }
