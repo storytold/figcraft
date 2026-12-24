@@ -251,6 +251,11 @@ impl Session {
         crate::fonts::settle_stand_ins(self, mark, result.is_ok());
         board::settle_sticker_recents(self, recents, result.is_ok());
         if self.at_outermost() {
+            if result.is_ok()
+                && let Some(size) = cmd::text::chosen_size(self, id, params)
+            {
+                self.remember_text_size(size);
+            }
             self.plugins.prune_panels(&self.docs);
             // A callback whose widget is gone (it deleted it) reports its panel closed. Inside a
             // caller's own group, the caller settles the results ([`Session::batch_results`]).

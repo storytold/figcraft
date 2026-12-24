@@ -419,6 +419,22 @@ pub struct DefaultProps {
     pub text: Option<Value>,
 }
 
+impl DefaultProps {
+    /// Keep the rest of Set default properties, without a style or variable resetting the size.
+    pub(crate) fn set_text_size(&mut self, size: f64) {
+        let props = self.text.get_or_insert_with(|| serde_json::json!({}));
+        if let Some(m) = props.as_object_mut()
+            && m.get("fontSize").and_then(Value::as_f64) != Some(size)
+        {
+            m.insert("fontSize".into(), Value::from(size));
+            m.remove("textStyle");
+            if let Some(bound) = m.get_mut("boundVariables").and_then(Value::as_object_mut) {
+                bound.remove("fontSize");
+            }
+        }
+    }
+}
+
 /// Clipboard contents (internal; the UI mirrors to the system clipboard).
 #[derive(Clone, Debug, Default)]
 pub struct Clipboard {

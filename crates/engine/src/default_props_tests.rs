@@ -94,6 +94,61 @@ fn setting_defaults_leaves_the_copied_properties_alone() {
     assert_eq!(fill(&node(&s, target)), Some(Color::from_hex("#00FF00").unwrap()), "Paste properties pastes what was copied");
 }
 
+#[test]
+fn the_text_tool_remembers_size_changes_without_copying_other_properties() {
+    let mut s = Session::new();
+    let source = id_of(&ex(&mut s, "text.create", json!({"text": "Title"}))["id"]).unwrap();
+    ex(&mut s, "node.set", json!({"id": source, "props": {"fontSize": 38.5, "fill": "#008000"}}));
+    ex(&mut s, "select.none", json!({}));
+    let clicked = draw(&mut s, ToolId::Text, (300.0, 0.0), (300.0, 0.0));
+    let n = node(&s, clicked);
+    assert_eq!(n.kind.text().unwrap().style.font_size, 38.5);
+    assert!(n.height > 30.0);
+    assert_ne!(fill(&n), fill(&node(&s, source)));
+    ex(&mut s, "text.edit.insert", json!({"text": "Body"}));
+    ex(&mut s, "text.style", json!({"id": clicked, "start": 1, "end": 3, "fontSize": 24}));
+    ex(&mut s, "text.edit.end", json!({}));
+    let boxed = draw(&mut s, ToolId::Text, (300.0, 200.0), (500.0, 300.0));
+    assert_eq!(node(&s, boxed).kind.text().unwrap().style.font_size, 24.0);
+    ex(&mut s, "text.edit.end", json!({}));
+    ex(&mut s, "text.sizeUp", json!({"ids": [source]}));
+    let next = draw(&mut s, ToolId::Text, (300.0, 400.0), (300.0, 400.0));
+    assert_eq!(node(&s, next).kind.text().unwrap().style.font_size, node(&s, source).kind.text().unwrap().style.font_size);
+}
+
+#[test]
+fn previews_and_cancelled_size_drags_leave_the_text_tool_default_alone() {
+    let mut s = Session::new();
+    let id = id_of(&ex(&mut s, "text.create", json!({"text": "Label"}))["id"]).unwrap();
+    ex(&mut s, "node.set", json!({"id": id, "props": {"fontSize": 30}}));
+    s.begin_interaction("Font size").unwrap();
+    ex(&mut s, "node.set", json!({"id": id, "props": {"fontSize": 48}}));
+    s.cancel_interaction().unwrap();
+    ex(&mut s, "text.preview", json!({"command": "text.style", "params": {"id": id, "fontSize": 72}}));
+    ex(&mut s, "text.endPreview", json!({}));
+    let made = id_of(&ex(&mut s, "text.create", json!({"text": "Scripted"}))["id"]).unwrap();
+    assert_ne!(node(&s, made).kind.text().unwrap().style.font_size, 30.0);
+    let next = draw(&mut s, ToolId::Text, (400.0, 300.0), (400.0, 300.0));
+    assert_eq!(node(&s, next).kind.text().unwrap().style.font_size, 30.0);
+}
+
+#[test]
+fn the_last_size_replaces_only_the_size_of_the_text_defaults() {
+    let mut s = Session::new();
+    let source = id_of(&ex(&mut s, "text.create", json!({"text": "Label", "props": {"fill": "#008000"}}))["id"]).unwrap();
+    ex(&mut s, "variable.createCollection", json!({"name": "Tokens"}));
+    ex(&mut s, "variable.create", json!({"collection": "Tokens", "name": "body", "type": "number", "value": 18}));
+    ex(&mut s, "variable.bind", json!({"ids": [source], "field": "fontSize", "variable": "body"}));
+    ex(&mut s, "edit.setDefaultProperties", json!({"id": source}));
+    let other = id_of(&ex(&mut s, "text.create", json!({"text": "Title"}))["id"]).unwrap();
+    ex(&mut s, "node.set", json!({"id": other, "props": {"fontSize": 40}}));
+    let label = draw(&mut s, ToolId::Text, (300.0, 0.0), (300.0, 0.0));
+    let n = node(&s, label);
+    assert_eq!(n.kind.text().unwrap().style.font_size, 40.0);
+    assert!(!n.bound.contains_key("fontSize"));
+    assert_eq!(fill(&n), fill(&node(&s, source)));
+}
+
 /// A text layer sets the defaults of new text (its font and fills, laid out at that size), and the
 /// shapes' defaults stay as they were.
 #[test]

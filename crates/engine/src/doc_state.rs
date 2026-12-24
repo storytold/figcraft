@@ -195,6 +195,8 @@ pub struct Interaction {
     /// (a text put on a path): it ends, as ending the edit does, as soon as that text is no longer
     /// edited.
     pub edits_text: Option<TextEdit>,
+    /// A size chosen during typing or a drag becomes the Text tool default only on commit.
+    pub(crate) text_size: Option<f64>,
 }
 
 /// The text being edited on the canvas.

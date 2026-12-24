@@ -101,6 +101,7 @@ impl Session {
                 moved_by: None,
                 settles: false,
                 edits_text: None,
+                text_size: None,
                 control_click: None,
             });
         }
@@ -360,6 +361,9 @@ impl Session {
         let (uid, page) = (ds.uid, made_on.unwrap_or(ds.page));
         ds.revision += 1;
         if !Arc::ptr_eq(&it.doc, &ds.doc) && *it.doc != *ds.doc {
+            if let Some(size) = it.text_size {
+                self.default_props.set_text_size(size);
+            }
             self.record(uid, Some(&it.label), it.doc, it.selection, page);
         } else {
             ds.doc = it.doc;
