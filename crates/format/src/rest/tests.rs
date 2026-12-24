@@ -769,7 +769,9 @@ fn deep_nesting_and_huge_values_are_capped() {
 #[test]
 fn layer_count_is_capped() {
     let kids: Vec<Value> = (0..MAX_NODES + 5).map(|i| json!({"id": i.to_string(), "type": "RECTANGLE", "name": "R"})).collect();
-    let (doc, warnings) = one(Value::Array(kids));
+    let source = file(json!([page("Page", Value::Array(kids))]));
+    let crate::Loaded { doc, issues: warnings, rest_layers_skipped, .. } = load_rest(&source, None, &no_images).unwrap();
+    assert!(rest_layers_skipped);
     assert_eq!(doc.node_count(), MAX_NODES + 1);
     assert!(warnings.iter().any(|w| w.contains("more than")), "{warnings:?}");
 }

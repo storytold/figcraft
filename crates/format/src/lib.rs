@@ -183,11 +183,13 @@ pub struct Loaded {
     pub versions: Vec<Version>,
     pub branches: Vec<Branch>,
     pub images_past_budget: usize,
+    /// A REST import skipped layers. Keep this independent of the bounded list of human-readable notes.
+    pub rest_layers_skipped: bool,
 }
 
 impl From<Document> for Loaded {
     fn from(doc: Document) -> Self {
-        Self { doc, issues: Vec::new(), versions: Vec::new(), branches: Vec::new(), images_past_budget: 0 }
+        Self { doc, issues: Vec::new(), versions: Vec::new(), branches: Vec::new(), images_past_budget: 0, rest_layers_skipped: false }
     }
 }
 
@@ -685,7 +687,7 @@ fn load_archive<R: std::io::Read + std::io::Seek>(
         .collect();
     doc.images = images.into_iter().filter(|(h, _)| !history_only.contains(h)).collect();
     restore_image_dimensions(&text, &mut doc.images)?;
-    Ok(Loaded { doc, issues, versions, branches, images_past_budget })
+    Ok(Loaded { doc, issues, versions, branches, images_past_budget, rest_layers_skipped: false })
 }
 
 /// The archive's `images/` members by hash, within `budget`, and the ones that couldn't be read
@@ -1291,7 +1293,7 @@ fn load_archive_lazy(
         .collect();
     doc.images = images.into_iter().filter(|(h, _)| !history_only.contains(h)).collect();
     restore_image_dimensions(&text, &mut doc.images)?;
-    Ok(Loaded { doc, issues, versions, branches, images_past_budget })
+    Ok(Loaded { doc, issues, versions, branches, images_past_budget, rest_layers_skipped: false })
 }
 
 #[cfg(not(target_arch = "wasm32"))]

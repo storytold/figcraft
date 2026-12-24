@@ -256,6 +256,31 @@ fn a_server_key_flag_and_an_unreachable_app_fail_with_exit_1_and_a_message() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A skipped layer must be reported even for a lossless output format. An unsupported
+/// layer exercises the same import signal as the layer cap without building 200,001 nodes.
+#[test]
+fn convert_reports_skipped_rest_layers_before_writing() {
+    let dir = workdir("rest-skips");
+    let input = dir.join("screen.json");
+    let output = dir.join("screen.figcraft");
+    let source = serde_json::json!({"document": {"type": "DOCUMENT", "children": [
+        {"type": "CANVAS", "children": [{"type": "UNKNOWN_LAYER"}]}
+    ]}});
+    std::fs::write(&input, source.to_string()).unwrap();
+    let args = ["convert", input.to_str().unwrap(), output.to_str().unwrap()];
+    let got = invoke(args);
+    assert_eq!(got.code, 0, "{}", got.err);
+    assert!(got.err.contains("note: UNKNOWN_LAYER") && got.err.contains("skipped"), "{}", got.err);
+    assert!(output.exists());
+
+    std::fs::write(&output, b"previous").unwrap();
+    let refused = invoke(args.into_iter().chain(["--strict"]));
+    assert_eq!(refused.code, 1, "{}", refused.err);
+    assert!(refused.err.contains("--strict") && refused.err.contains("UNKNOWN_LAYER"), "{}", refused.err);
+    assert_eq!(std::fs::read(output).unwrap(), b"previous");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// `--strict` writes what leaves nothing out as without it, and refuses (exit 1, the reasons listed,
 /// no file written or replaced) what would leave something out.
 #[test]

@@ -201,7 +201,7 @@ fn sources(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     out
 }
 
-/// The importers' fixed notes: the string literals passed to `warn` in the `.fig` and REST import
+/// The importers' fixed notes: literals passed to `warn` or `skip_layers` in the `.fig` and REST import
 /// sources. The import report shows a note translated when the catalog has it, so each one is a key
 /// `en.toml` (and every complete language) must have, and an entry for a note the importers no
 /// longer give shows up as unused.
@@ -217,7 +217,7 @@ fn importer_notes() -> BTreeSet<String> {
             if name.contains("tests") || name == "export.rs" || path.starts_with(src.join("fig/export")) {
                 continue;
             }
-            keys.extend(literals(&std::fs::read_to_string(&path).unwrap(), &["warn("]));
+            keys.extend(literals(&std::fs::read_to_string(&path).unwrap(), &["warn(", "skip_layers("]));
         }
     }
     // The `.fig` mapping itself is craft-fig's (`craft_fig::rest`); its notes are ours to translate.
