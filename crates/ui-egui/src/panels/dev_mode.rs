@@ -979,6 +979,8 @@ pub fn focus_stops(app: &mut FigApp, ui: &mut Ui) {
         } else if delete || escape {
             if delete {
                 remove(app, what);
+            } else {
+                cancel_press(app);
             }
             app.ui.dev.picked = None;
             to_canvas(ui);
@@ -1140,11 +1142,22 @@ fn remove(app: &mut FigApp, what: Picked) {
     };
 }
 
+/// Call off the callout or measurement being pressed or dragged: its release then leaves it where
+/// it was. True when one was.
+fn cancel_press(app: &mut FigApp) -> bool {
+    app.ui.dev.preview.clear();
+    app.ui.dev.press.take().is_some()
+}
+
 /// Delete or Backspace removes what is picked on the canvas, Escape lets it go: only while it
 /// shows and the selection it was picked with stands. One that an edit elsewhere removed still
-/// takes the next of these keys while that selection stands, so it never reaches the layer. True
-/// when the key was taken.
+/// takes the next of these keys while that selection stands, so it never reaches the layer.
+/// Escape during a drag calls the drag off first. True when the key was taken.
 pub fn key(app: &mut FigApp, key: Key) -> bool {
+    if key == Key::Escape && cancel_press(app) {
+        app.ui.dev.picked = None;
+        return true;
+    }
     let ours = matches!(key, Key::Delete | Key::Backspace | Key::Escape);
     // While a callout's or measurement's menu shows, these keys are the menu's: Escape closes it
     // (what it was opened on stays picked), Delete and Backspace do nothing behind it.

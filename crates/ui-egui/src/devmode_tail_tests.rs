@@ -1093,6 +1093,32 @@ fn a_drag_let_go_on_the_canvas_lands_there_whatever_the_pointer_did_next() {
 }
 
 #[test]
+fn escape_during_a_drag_leaves_the_callout_or_measurement_where_it_was() {
+    let (mut u, _, a, on_line) = line_over_a_layer();
+    u.run("annotation.add", json!({"id": a, "label": "Primary"}));
+    u.frames(2, Vec::new);
+    let kept = |u: &Ui| {
+        let n = u.app.session.doc().unwrap().node(a).unwrap();
+        (n.measurements[0].offset, n.annotations[0].position)
+    };
+    let b = u.app.session.doc().unwrap().world_bounds(a).unwrap();
+    let grab = u.app.to_screen(b.x1, b.y0) + egui::vec2(24.0 + 40.0, 10.0);
+    assert_eq!(crate::dev_mode::callouts_at(&u.app, grab), 1, "the callout is there");
+    for from in [on_line, grab] {
+        let before = kept(&u);
+        let to = from + egui::vec2(40.0, 30.0);
+        u.button(from, true);
+        u.frame(vec![egui::Event::PointerMoved(to)]);
+        assert!(crate::dev_mode::pressing(&u.app), "dragged");
+        u.key(to, egui::Key::Escape);
+        assert!(!crate::dev_mode::pressing(&u.app), "Escape calls the drag off");
+        u.button(to + egui::vec2(10.0, 0.0), false);
+        u.frames(2, Vec::new);
+        assert_eq!(kept(&u), before, "let go after Escape, it stays where it was");
+    }
+}
+
+#[test]
 fn a_right_click_that_starts_off_a_line_opens_the_canvas_menu() {
     let (mut u, _, _, on_line) = line_over_a_layer();
     // The line runs down the screen: pressed 6 points beside it (out of its reach), let go 4
