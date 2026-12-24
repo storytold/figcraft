@@ -63,10 +63,19 @@ pub const MAX_ASSETS: usize = 200;
 /// Largest side of a layer listed as an icon.
 const ICON_MAX: f64 = 128.0;
 
+/// What [`vector_only`] found among a layer's vector shapes.
+#[derive(Default)]
+struct Shapes {
+    /// A path, boolean, star, polygon or line.
+    paths: bool,
+    /// A vector whose regions draw with their own paints or paint space instead of the layer's
+    /// fills: one shape painted several ways, possibly with an image.
+    region_paints: bool,
+}
+
 /// Whether `id` (visible parts only) is made of vector shapes alone: paths, booleans, stars,
-/// polygons and lines, with rectangles and ellipses among them, in groups or frames. `paths` is
-/// set when one of the former is in it.
-fn vector_only(doc: &Document, id: NodeId, depth: usize, paths: &mut bool) -> bool {
+/// polygons and lines, with rectangles and ellipses among them, in groups or frames.
+fn vector_only(doc: &Document, id: NodeId, depth: usize, found: &mut Shapes) -> bool {
     let Some(n) = doc.node(id) else { return false };
     if !n.visible {
         return true;
@@ -74,32 +83,38 @@ fn vector_only(doc: &Document, id: NodeId, depth: usize, paths: &mut bool) -> bo
     if n.fills.iter().chain(&n.strokes).any(|p| matches!(p.kind, PaintKind::Image(_) | PaintKind::Pattern(_))) {
         return false;
     }
-    match n.kind {
-        NodeKind::Vector { .. } | NodeKind::BooleanOp { .. } | NodeKind::Star { .. } | NodeKind::Polygon { .. } | NodeKind::Line => {
-            *paths = true;
+    match &n.kind {
+        NodeKind::Vector { network } => {
+            found.region_paints |= network.regions.iter().any(|r| r.fills.is_some() || r.paint_space.is_some());
+            found.paths = true;
+            true
+        }
+        NodeKind::BooleanOp { .. } | NodeKind::Star { .. } | NodeKind::Polygon { .. } | NodeKind::Line => {
+            found.paths = true;
             true
         }
         NodeKind::Rectangle | NodeKind::Ellipse { .. } => true,
         NodeKind::Group | NodeKind::Frame | NodeKind::Component { .. } | NodeKind::Instance { .. } => {
-            depth < 16 && !n.children.is_empty() && n.children.iter().all(|c| vector_only(doc, *c, depth + 1, paths))
+            depth < 16 && !n.children.is_empty() && n.children.iter().all(|c| vector_only(doc, *c, depth + 1, found))
         }
         _ => false,
     }
 }
 
 /// Whether `id` draws only vector shapes (see [`vector_only`]) with at least one path among them,
-/// as an icon does, whatever its size.
+/// as an icon does, whatever its size, each painted by its layer's own fills and strokes: a vector
+/// with paints of its own per region isn't, since a Vector Drawable draws a layer as one outline.
 pub(crate) fn vector_shapes_only(doc: &Document, id: NodeId) -> bool {
-    let mut paths = false;
-    vector_only(doc, id, 0, &mut paths) && paths
+    let mut found = Shapes::default();
+    vector_only(doc, id, 0, &mut found) && found.paths && !found.region_paints
 }
 
 /// Why `n` is an asset, if it is one.
 pub(crate) fn asset_kind(doc: &Document, n: &Node) -> Option<AssetKind> {
-    let mut paths = false;
+    let mut found = Shapes::default();
     if !n.exports.is_empty() {
         Some(AssetKind::Export)
-    } else if n.width <= ICON_MAX && n.height <= ICON_MAX && vector_only(doc, n.id, 0, &mut paths) && paths {
+    } else if n.width <= ICON_MAX && n.height <= ICON_MAX && vector_only(doc, n.id, 0, &mut found) && found.paths {
         Some(AssetKind::Icon)
     } else if crate::cmd::lists::effective_fill_lists(n).flatten().any(|p| p.visible && matches!(p.kind, PaintKind::Image(_))) {
         Some(AssetKind::Image)

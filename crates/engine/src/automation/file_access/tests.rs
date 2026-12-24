@@ -765,6 +765,31 @@ fn a_root_given_through_a_link_tells_why_paths_in_it_are_refused() {
 }
 
 #[test]
+fn a_link_is_looked_at_and_removed_as_itself_never_where_it_leads() {
+    let f = Fixture::new("link-entry");
+    if !symlink_file(&f.0.join("root/in.txt"), &f.0.join("root/link.txt")) {
+        eprintln!("skipped: this system doesn't let tests make symbolic links");
+        return;
+    }
+    assert!(symlink_file(&f.0.join("outside/secret.txt"), &f.0.join("root/out.txt")));
+    let roots = Arc::new(f.rw());
+    confined(Some(&roots), || {
+        assert!(super::link_metadata(f.p("root/link.txt")).is_ok_and(|m| m.file_type().is_symlink()), "the link itself");
+        assert!(super::remove_file(f.p("root/link.txt")).is_err(), "a link isn't removed");
+        assert!(super::remove_file(f.p("root/out.txt")).is_err(), "nor one leading out of the root");
+        assert!(super::remove_file(f.p("root/sub")).is_err(), "nor a folder");
+    });
+    assert!(std::fs::read(f.0.join("root/in.txt")).is_ok_and(|b| b == b"in"), "the files they lead to are kept");
+    assert!(std::fs::read(f.0.join("outside/secret.txt")).is_ok_and(|b| b == b"secret"));
+    assert!(std::fs::symlink_metadata(f.0.join("root/link.txt")).is_ok_and(|m| m.file_type().is_symlink()));
+    confined(Some(&roots), || {
+        assert!(super::remove_file(f.p("root/in.txt")).is_ok(), "a regular file is removed");
+        assert!(super::remove_file(f.p("outside/secret.txt")).is_err(), "only inside a write root");
+    });
+    assert!(!f.0.join("root/in.txt").exists() && f.0.join("outside/secret.txt").is_file());
+}
+
+#[test]
 fn only_resolved_paths_count_as_the_apps_own_folder() {
     let f = Fixture::new("own");
     let install = f.0.join("root");

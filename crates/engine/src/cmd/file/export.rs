@@ -518,10 +518,22 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
     // An Android resource switching between a Vector Drawable and density PNGs leaves the old form
     // in the folder, where Android can keep picking it: refused, or with `replace`, removed after
     // the new files are written. Only those exact files are looked at.
-    let stale: Vec<String> = match (dir.as_deref(), layout) {
+    let found = match (dir.as_deref(), layout) {
         (Some(d), Some(super::app_layout::AppLayout::Android)) => super::app_layout::other_forms_in(&jobs, d),
         _ => Vec::new(),
     };
+    // A link (or a folder) there is never removed, nor the file a link leads to.
+    let linked: Vec<&str> = found.iter().filter(|(_, file)| !file).map(|(f, _)| f.as_str()).collect();
+    if !linked.is_empty() {
+        return Err(bad(
+            cmd,
+            format!(
+                "nothing was written: {} in the folder hold the other form of a resource this export writes, but aren't regular files (links or folders), which an export doesn't remove; move them away first",
+                linked.join(", ")
+            ),
+        ));
+    }
+    let stale: Vec<String> = found.into_iter().map(|(f, _)| f).collect();
     let unapproved: Vec<&str> = stale.iter().map(String::as_str).filter(|f| !replace.allows(f)).collect();
     if !unapproved.is_empty() {
         return Err(bad(

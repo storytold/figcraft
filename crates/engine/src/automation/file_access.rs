@@ -700,10 +700,22 @@ pub fn open(path: impl AsRef<Path>) -> Result<std::fs::File> {
     std::fs::File::open(allow(path, Access::Read)?).map_err(io(path))
 }
 
+/// The path to use for `access` to the entry `path` names itself: when confined, its folder
+/// resolved and checked, its own name kept, so a link there is the link and not where it leads.
+fn unfollowed(path: &Path, access: Access) -> Result<PathBuf> {
+    if current().is_none() {
+        return Ok(path.to_path_buf());
+    }
+    let Some(name) = path.file_name() else { return allow(path, access) };
+    plain_name(name).map_err(|why| EngineError::Other(format!("{}: {why}", path.display())))?;
+    let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    Ok(allow(folder, access)?.join(name))
+}
+
 /// What the file system says about `path` itself (a link is not followed).
 pub fn link_metadata(path: impl AsRef<Path>) -> Result<std::fs::Metadata> {
     let path = path.as_ref();
-    std::fs::symlink_metadata(allow(path, Access::Read)?).map_err(io(path))
+    std::fs::symlink_metadata(unfollowed(path, Access::Read)?).map_err(io(path))
 }
 
 /// What the file system says about `path` (links followed).
@@ -921,10 +933,15 @@ pub fn remove_dir_all(path: impl AsRef<Path>) -> Result<()> {
     std::fs::remove_dir_all(allow(path, Access::Write)?).map_err(io(path))
 }
 
-/// Remove file `path`.
+/// Remove regular file `path` itself: a link, folder or device there is refused, so the file a
+/// link leads to is never removed.
 pub fn remove_file(path: impl AsRef<Path>) -> Result<()> {
     let path = path.as_ref();
-    std::fs::remove_file(allow(path, Access::Write)?).map_err(io(path))
+    let at = unfollowed(path, Access::Write)?;
+    if !std::fs::symlink_metadata(&at).map_err(io(path))?.is_file() {
+        return Err(EngineError::Other(format!("{}: not a regular file (a link or a folder?), so it isn't removed", path.display())));
+    }
+    std::fs::remove_file(at).map_err(io(path))
 }
 
 /// Rename `from` to `to` (both written).

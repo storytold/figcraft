@@ -151,6 +151,42 @@ fn android_writes_a_vector_layer_as_one_vector_drawable() {
     assert!(s.execute("file.exportLayers", &json!({"ids": [icon], "layout": "android", "vectorDrawables": "maybe"})).is_err());
 }
 
+/// A 24 × 16 vector in frame `parent` whose one region is painted by `paint` instead of the
+/// layer's own fill.
+fn painted_region(s: &mut Session, parent: NodeId, paint: Option<figcraft_color::Paint>) -> NodeId {
+    use figcraft_geom::Point;
+    let id = id_of(&ex(s, "shape.rectangle", json!({"x": 100, "y": 0, "width": 24, "height": 16, "parent": parent}))["id"]).unwrap();
+    let corners = [Point::new(0.0, 0.0), Point::new(24.0, 0.0), Point::new(24.0, 16.0), Point::new(0.0, 16.0)];
+    let mut network = figcraft_doc::VectorNetwork::from_points(&corners, true);
+    network.regions[0].fills = paint.map(|p| vec![p]);
+    s.doc_mut().unwrap().get_mut(id).unwrap().kind = figcraft_doc::NodeKind::Vector { network: network.into() };
+    id
+}
+
+#[test]
+fn android_keeps_pngs_for_vectors_painted_region_by_region() {
+    use figcraft_color::{Color, ImageScaleMode, Paint};
+    let mut s = Session::new();
+    let frame = |s: &mut Session, name: &str| {
+        let f = id_of(&ex(s, "frame.create", json!({"x": 100, "y": 0, "width": 24, "height": 16}))["id"]).unwrap();
+        ex(s, "node.set", json!({"id": f, "props": {"name": name}}));
+        f
+    };
+    let (plain, image, colour) = (frame(&mut s, "Plain"), frame(&mut s, "Image"), frame(&mut s, "Colour"));
+    painted_region(&mut s, plain, None);
+    painted_region(&mut s, image, Some(Paint::image("region-image", ImageScaleMode::Fill)));
+    painted_region(&mut s, colour, Some(Paint::solid(Color::from_hex("#ff0000").unwrap())));
+    let r = ex(&mut s, "file.exportLayers", json!({"ids": [plain, image, colour], "layout": "android"}));
+    let files = names(&r);
+    assert!(files.contains(&"drawable/plain.xml"), "a vector painted by its layer is a drawable: {files:?}");
+    // A drawable draws the layer as one outline in its own fills: the region's image or colour
+    // would be lost, so these stay density PNGs.
+    for name in ["image", "colour"] {
+        assert!(!files.contains(&format!("drawable/{name}.xml").as_str()), "{files:?}");
+        assert!(files.contains(&format!("drawable-xxxhdpi/{name}.png").as_str()), "{files:?}");
+    }
+}
+
 #[test]
 fn strict_writes_nothing_when_a_drawable_would_change_something() {
     let mut s = Session::new();
@@ -241,6 +277,46 @@ fn switching_an_android_resource_between_drawable_and_pngs_leaves_no_stale_form_
     // `replace` is Android's, and a boolean.
     assert!(s.execute("file.exportLayers", &json!({"ids": [icon], "layout": "ios", "replace": true})).is_err());
     assert!(s.execute("file.exportLayers", &json!({"ids": [icon], "layout": "android", "replace": "maybe"})).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+fn symlink_file(target: &std::path::Path, link: &std::path::Path) -> bool {
+    std::os::unix::fs::symlink(target, link).is_ok()
+}
+
+#[cfg(windows)]
+fn symlink_file(target: &std::path::Path, link: &std::path::Path) -> bool {
+    std::os::windows::fs::symlink_file(target, link).is_ok()
+}
+
+#[test]
+fn replacing_never_removes_a_link_or_the_file_it_leads_to() {
+    let mut s = Session::new();
+    let icon = vector_icon(&mut s, "Star");
+    let dir = std::env::temp_dir().join(format!("figcraft-layout-linked-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let d = dir.to_string_lossy().to_string();
+    ex(&mut s, "file.exportLayers", json!({"ids": [icon], "layout": "android", "dir": d, "vectorDrawables": false}));
+    // One density PNG is a link to another file of the project.
+    let (other, png) = (dir.join("other.png"), dir.join("drawable-mdpi/star.png"));
+    std::fs::write(&other, b"keep").unwrap();
+    std::fs::remove_file(&png).unwrap();
+    if !symlink_file(&other, &png) {
+        eprintln!("skipped: this system doesn't let tests make symbolic links");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    let roots = std::sync::Arc::new(crate::file_access::Roots::new(&[], std::slice::from_ref(&d)).unwrap());
+    let p = json!({"ids": [icon], "layout": "android", "dir": d, "replace": true});
+    for confined in [false, true] {
+        let r = crate::file_access::confined(confined.then_some(&roots), || s.execute("file.exportLayers", &p));
+        let err = r.unwrap_err().to_string();
+        assert!(err.contains("drawable-mdpi/star.png"), "confined {confined}: {err}");
+        assert!(std::fs::read(&other).is_ok_and(|b| b == b"keep"), "confined {confined}: the linked file is kept");
+        assert!(std::fs::symlink_metadata(&png).is_ok_and(|m| m.file_type().is_symlink()), "confined {confined}: the link is kept");
+        assert!(dir.join("drawable-hdpi/star.png").is_file() && !dir.join("drawable/star.xml").exists(), "confined {confined}: nothing written");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

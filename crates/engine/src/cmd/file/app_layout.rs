@@ -7,9 +7,9 @@
 //!   `name@3x.png` and the `Contents.json` that lists them (Apple's Asset Catalog Format Reference).
 //! - Android: one `drawable-<density>/name.png` per density, mdpi (1x), hdpi (1.5x), xhdpi (2x),
 //!   xxhdpi (3x) and xxxhdpi (4x) (Android docs, "Support different pixel densities"). A layer
-//!   drawn only by vector shapes is instead one `drawable/name.xml` Vector Drawable, which scales
-//!   to every density (Android docs, "Vector images overview" and "Drawable resources"), unless
-//!   `vectorDrawables` is false.
+//!   drawn only by vector shapes in its own paints (no vector region painted apart) is instead one
+//!   `drawable/name.xml` Vector Drawable, which scales to every density (Android docs, "Vector
+//!   images overview" and "Drawable resources"), unless `vectorDrawables` is false.
 //!
 //! Names are lower snake case (`Home Icon` → `home_icon`): Android resource names allow only
 //! `a-z`, `0-9` and `_` and start with a letter, and Flutter's style asks for the same.
@@ -160,11 +160,15 @@ pub(super) fn android_other_forms(jobs: &[ExportJob]) -> Vec<String> {
     other.into_iter().collect()
 }
 
-/// The files of [`android_other_forms`] that are in folder `dir` (regular files only).
-pub(super) fn other_forms_in(jobs: &[ExportJob], dir: &str) -> Vec<String> {
+/// The files of [`android_other_forms`] that are in folder `dir`, each with whether it is a regular
+/// file: a link there is looked at itself, never where it leads, and isn't one.
+pub(super) fn other_forms_in(jobs: &[ExportJob], dir: &str) -> Vec<(String, bool)> {
     android_other_forms(jobs)
         .into_iter()
-        .filter(|f| crate::file_access::link_metadata(std::path::Path::new(dir).join(f)).is_ok_and(|m| m.is_file()))
+        .filter_map(|f| {
+            let meta = crate::file_access::link_metadata(std::path::Path::new(dir).join(&f)).ok()?;
+            Some((f, meta.is_file()))
+        })
         .collect()
 }
 
@@ -173,7 +177,7 @@ pub(super) fn other_forms_in(jobs: &[ExportJob], dir: &str) -> Vec<String> {
 /// without `replace`; else the app asks before passing it.
 pub fn android_conflicts(doc: &Document, ids: &[NodeId], vector_drawables: bool, dir: &str) -> Vec<String> {
     let (jobs, _) = layout_jobs(doc, ids, AppLayout::Android, vector_drawables, super::export::MAX_EXPORT_FILES);
-    other_forms_in(&jobs, dir)
+    other_forms_in(&jobs, dir).into_iter().map(|(f, _)| f).collect()
 }
 
 /// The files `file.exportLayers {ids, layout: "android", vectorDrawables}` writes, relative to its
