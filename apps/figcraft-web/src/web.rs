@@ -24,6 +24,9 @@ const STICKER_RECENTS_KEY: &str = "figcraft.stickerRecents";
 /// ([`crate::page_document::PageDocument::recovery_key`]).
 pub(crate) const RECOVERY_KEY: &str = "figcraft.recovery";
 
+#[cfg(test)]
+mod tests;
+
 thread_local! {
     /// The files with unsaved changes as of the last frame, for the panic hook ([`crate::recovery`]).
     static UNSAVED: std::cell::RefCell<crate::recovery::Unsaved> = std::cell::RefCell::default();
@@ -273,6 +276,11 @@ impl crate::recovery::Slot for LocalSlot<'_> {
     }
 }
 
+/// Note the files with unsaved changes as `s` has them now, for the panic hook.
+fn follow_unsaved(s: &Session) {
+    UNSAVED.with(|u| u.try_borrow_mut().map(|mut u| u.follow(s))).ok();
+}
+
 /// The files with unsaved changes, the page's own document in the tab `document` apart.
 fn unsaved_copies(document: Option<u64>) -> crate::recovery::Copies {
     UNSAVED.with(|u| u.try_borrow_mut().map(|mut u| u.split(document)).unwrap_or_default())
@@ -398,7 +406,7 @@ impl eframe::App for WebShell {
     /// report unsaved changes to the host. `FigApp::ui` does not repeat it.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Every frame, hidden or not, starts here: what the last one left is what a panic keeps.
-        UNSAVED.with(|u| u.try_borrow_mut().map(|mut u| u.follow(&self.fig.session))).ok();
+        follow_unsaved(&self.fig.session);
         // Files the host sent join the app's own open queue (a dropped file's), and its answers to
         // confirmed saves land, in the order they came (crate::host).
         if let Some(bridge) = &self.host {
@@ -466,9 +474,6 @@ impl eframe::App for WebShell {
             bridge.navigate(self.fig.ui.present.as_mut(), ui.ctx());
         }
         self.fig.ui(ui);
-        if let Some(document) = &self.document {
-            document.show_state(&mut self.fig, ui.ctx());
-        }
         if !ui.ctx().will_discard()
             && let Some(bridge) = &mut self.prototype
         {
@@ -479,6 +484,12 @@ impl eframe::App for WebShell {
         crate::local_fonts::load_wanted(ui.ctx());
         if crate::local_fonts::take_loaded() {
             self.fig.run("text.refit", serde_json::json!({}));
+        }
+        // The page can go away, or stop, before the next frame: it must know of this one's edits.
+        if let Some(document) = &self.document {
+            follow_unsaved(&self.fig.session);
+            document.follow(&self.fig.session, ui.ctx());
+            document.show_state(&mut self.fig, ui.ctx());
         }
     }
 }

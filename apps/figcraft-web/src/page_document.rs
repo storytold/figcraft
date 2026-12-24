@@ -181,7 +181,7 @@ mod page {
         name: String,
         leaving: Leaving,
         loading: Loading,
-        /// How many other tabs have unsaved changes, which nothing keeps, as of the last frame.
+        /// How many other tabs have unsaved changes, which leaving the page loses.
         others: usize,
         /// The conflict's question is put aside.
         later: bool,
@@ -219,15 +219,13 @@ mod page {
             document
         }
 
-        /// Every frame, hidden or not: open or save the document as it comes due. True in the frame it
-        /// opened.
+        /// As every frame starts, hidden or not: open or save the document as it comes due. True in the
+        /// frame it opened.
         pub fn frame(&self, s: &mut Session, ctx: &egui::Context) -> bool {
             let mut held = self.0.borrow_mut();
             let kept = &mut *held;
-            if let Some(wait) = kept.autosave.frame(s, now_secs()) {
-                ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
-            }
-            kept.others = kept.autosave.others_unsaved(s);
+            let wait = kept.autosave.frame(s, now_secs());
+            kept.followed(s, ctx, wait);
             let loading = kept.loading.next(kept.autosave.opening());
             if let Some(opening) = loading {
                 crate::web::show_loading(opening.map(opening_message));
@@ -243,6 +241,14 @@ mod page {
                 go(&url);
             }
             loading == Some(None)
+        }
+
+        /// Once the UI drew: note the edits made in it, so that leaving before the next frame asks and
+        /// saves them.
+        pub fn follow(&self, s: &Session, ctx: &egui::Context) {
+            let mut kept = self.0.borrow_mut();
+            let wait = kept.autosave.follow(s, now_secs());
+            kept.followed(s, ctx, wait);
         }
 
         /// Where the panic hook keeps the files with unsaved changes: only a page of this document opens
@@ -363,6 +369,14 @@ mod page {
     }
 
     impl Kept {
+        /// The autosave followed `s`, and needs the next frame after `wait`.
+        fn followed(&mut self, s: &Session, ctx: &egui::Context, wait: Option<f64>) {
+            if let Some(wait) = wait {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+            }
+            self.others = self.autosave.others_unsaved(s);
+        }
+
         /// What the page says now that it stopped; `saving`: a save may still end well.
         fn stopped(&mut self, saving: bool, slot: LocalSlot) -> String {
             let stored = self.autosave.stored();
