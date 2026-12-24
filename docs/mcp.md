@@ -1870,7 +1870,7 @@ layers' selected points and segments) and `handles` (the selected Bezier handles
 made active), add?}`, `vector.edit.selectIsland` (every point connected to a selected point or segment),
 `vector.edit.selectAll` (every edited layer's points), `vector.edit.moveVertices`,
 `vector.edit.nudge`, `vector.edit.position {x?, y?}`, `vector.edit.setHandle`, `vector.edit.mirroring
-{mode: none|angle|angleAndLength}`, `vector.edit.smooth {smooth?}`, `vector.edit.bend`,
+{mode: none|angle|angleAndLength}`, `vector.edit.smooth {smooth?}`, `vector.edit.straighten` (removes the selected points’ handles, like `smooth: false`), `vector.edit.bend`,
 `vector.edit.addVertex`, `vector.edit.connect {a, b}`, `vector.edit.pen {x, y, dx?, dy?}` (continues
 from the pen's open end; clicking a point connects or branches), `vector.edit.penEnd`,
 `vector.edit.paint {x, y} | {points}` (paint bucket: fills or unfills the closed area under a page
@@ -1899,8 +1899,9 @@ Several layers at once: with more than one layer in edit mode, a press on anothe
 handle or segment makes it the active layer; Shift-click and marquee or lasso select points in any of
 them; dragging a selected point, the arrows, Delete, `vector.edit.nudge`, `vector.edit.moveVertices`,
 `vector.edit.delete`, `vector.deleteHeal`, `vector.edit.mirroring`, `vector.edit.smooth`,
-`vector.edit.cornerRadius`, `vector.edit.strokeCap` and `vector.edit.strokeJoin` reach every layer's
-selected points in one undo step (a `vertices` list names points of the active layer only). The pen,
+`vector.edit.straighten`, `vector.edit.cornerRadius`, `vector.edit.strokeCap` and `vector.edit.strokeJoin` reach every layer's
+selected points in one undo step (a `vertices` list names points of the active layer only). Smoothing,
+straightening and mirroring include both ends of a selected segment. Smoothing leaves open-path endpoints alone. The pen,
 bend, paint bucket, cut, eraser, join, position and the transform box work in the active layer; the
 box hides while points are selected in more than one layer. Shift-click Bezier handles to select
 several; dragging one drags them all.

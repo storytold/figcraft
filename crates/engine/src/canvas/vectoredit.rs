@@ -871,6 +871,18 @@ fn point_sets(s: &Session, p: &Value, ends: bool) -> Result<Vec<(NodeId, Vec<usi
         .collect())
 }
 
+/// The same conversions as a Bend click, applied in one direction across the selection.
+fn convert_points(s: &mut Session, p: &Value, smooth: bool) -> Result<Value> {
+    let sets = point_sets(s, p, true)?;
+    let convert = if smooth { ops::auto_smooth } else { ops::make_sharp };
+    edit_sets(s, sets, |net, vertices, _| {
+        for &v in vertices {
+            convert(net, v);
+        }
+    })?;
+    Ok(json!({"ok": true}))
+}
+
 /// Edit each layer's network with its points (`f` gets the layer's world transform too).
 fn edit_sets(s: &mut Session, sets: Vec<(NodeId, Vec<usize>)>, f: impl Fn(&mut VectorNetwork, &[usize], Affine)) -> Result<()> {
     let doc = s.doc_mut()?;
@@ -945,6 +957,22 @@ fn axis_edit(p: &Value, key: &str) -> Result<AxisEdit> {
         }
         Some(v) => f64_of(v).filter(|_| !v.is_boolean()).map(AxisEdit::Set).ok_or_else(junk),
     }
+}
+
+/// The handle mode shared by the points that the Mirroring controls will change.
+pub fn selected_mirroring(doc: &Document, ve: &VectorEdit) -> Option<HandleMirroring> {
+    let mut shared = None;
+    for part in ve.parts() {
+        let Some(net) = network(doc, part.id) else { continue };
+        for v in points_of(net, &part.vertices, &part.segments) {
+            let mode = net.mirroring(v);
+            if shared.is_some_and(|m| m != mode) {
+                return None;
+            }
+            shared = Some(mode);
+        }
+    }
+    shared
 }
 
 /// The selected points (and selected segments' ends) of every edited layer, each in its own
@@ -1315,19 +1343,11 @@ pub fn specs() -> Vec<CommandSpec> {
             edit_sets(s, sets, |net, v, _| ops::set_mirroring(net, v, mode))?;
             Ok(json!({"ok": true}))
         }),
-        spec!("vector.edit.smooth", "Smooth or sharpen points", "{vertices?, smooth? (default true)}", true, |s, p| {
-            let smooth = boolean(p, "smooth").unwrap_or(true);
-            let sets = point_sets(s, p, false)?;
-            edit_sets(s, sets, |net, v, _| {
-                for vi in v {
-                    if smooth {
-                        ops::auto_smooth(net, *vi);
-                    } else {
-                        ops::make_sharp(net, *vi);
-                    }
-                }
-            })?;
-            Ok(json!({"ok": true}))
+        spec!("vector.edit.smooth", "Smooth points", "{vertices?, smooth? (default true, false removes handles)}", true, |s, p| {
+            convert_points(s, p, boolean(p, "smooth").unwrap_or(true))
+        }),
+        spec!("vector.edit.straighten", "Straighten points", "{vertices?} remove handles from the selected points", true, |s, p| {
+            convert_points(s, p, false)
         }),
         spec!("vector.edit.bend", "Bend segment", "{segment, t (0..1), x, y (page point the curve passes through)}", true, |s, p| {
             let ve = editing(s)?;
