@@ -2133,7 +2133,8 @@ most when it can't be reached).
   or that `to` doesn't publish, isn't listed: `unmatched` names each such mode as
   `mode <collection>/<mode>`, and the swap's answer names them, and a moved collection's missing
   modes, the same way. A layer that already chooses a mode of `to`'s collection keeps it, so its
-  mode of `from`'s neither counts toward a listing nor moves. Then
+  mode of `from`'s stays too: it neither counts toward a listing nor moves, though one `to` lacks
+  is still named. Then
   name what to move in the swap: `library.swap {from, to, components: [<Button's id>]}` moves
   only Button's instances (a unique name works too) and leaves Badge, every style link and every
   variable binding on `from`; `styles`, `variables` and `collections` take the ids the review

@@ -292,6 +292,56 @@ fn modes_of_a_collection_the_other_library_lacks_are_named() {
     assert!(names_dark(&r), "{r}");
 }
 
+/// A mode of A's that B's choice on the same layer blocks stays named, in the review and in a
+/// swap that moves Button.
+#[test]
+fn a_mode_b_lacks_is_named_on_a_layer_that_chooses_b() {
+    let (_dir, mut s, a, b) = dark_frame_and_libraries("dest-choice", &["Light"]);
+    let frame = s.doc().unwrap().nodes().find(|n| !n.var_modes.is_empty()).unwrap().id;
+    ex(&mut s, "library.setVariableMode", json!({"library": b, "collection": "Theme", "mode": "Light", "ids": [frame]}));
+    let review = ex(&mut s, "library.swapMatches", json!({"from": a, "to": b}));
+    assert_eq!(review["collections"], json!([]), "{review}");
+    assert!(names_dark(&review), "{review}");
+    let pick = json!({"from": a, "to": b, "components": [review["components"][0]["id"]], "expect": review});
+    let r = ex(&mut s, "library.swap", pick);
+    assert_eq!(r["components"], 1, "{r}");
+    assert!(names_dark(&r), "{r}");
+}
+
+/// Where B's choice blocks A's mode, the layer keeps both; another layer's moves, and only that
+/// counts.
+#[test]
+fn a_blocked_mode_stays_while_another_layer_moves() {
+    let (_dir, mut s, a, b) = two_libraries("blocked", &[]);
+    let frame = |s: &mut Session, x: f64| idv(&ex(s, "frame.create", json!({"x": x, "y": 0, "width": 50, "height": 50})));
+    let (kept, moves) = (frame(&mut s, 0.0), frame(&mut s, 100.0));
+    ex(&mut s, "library.setVariableMode", json!({"library": a, "collection": "Theme", "mode": "Dark", "ids": [kept, moves]}));
+    ex(&mut s, "library.setVariableMode", json!({"library": b, "collection": "Theme", "mode": "Light", "ids": [kept]}));
+    let modes = |s: &Session, id: NodeId| {
+        let doc = s.doc().unwrap();
+        let mut v: Vec<(String, String)> = doc
+            .node(id)
+            .unwrap()
+            .var_modes
+            .iter()
+            .map(|(c, m)| {
+                let lib = doc.libraries.collection_import(c).map(|r| r.library.clone()).unwrap_or_default();
+                let name = doc.variables.collection_by_id(c).and_then(|c| c.modes.iter().find(|x| x.id == *m)).map(|x| x.name.clone());
+                (lib, name.unwrap_or_default())
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    let before = modes(&s, kept);
+    let review = ex(&mut s, "library.swapMatches", json!({"from": a, "to": b}));
+    let theme = review["collections"][0]["id"].clone();
+    let r = ex(&mut s, "library.swap", json!({"from": a, "to": b, "collections": [theme], "expect": review}));
+    assert_eq!(r["collections"], 1, "{r}");
+    assert_eq!(modes(&s, kept), before, "A's Dark stays next to B's Light");
+    assert_eq!(modes(&s, moves), [(b.clone(), "Dark".to_string())], "B's Dark only");
+}
+
 /// A layer's own mode of B's collection wins over A's moved onto it, so A's isn't offered or
 /// counted as moved; with A's variable still read, both choices stay as they were.
 #[test]
@@ -661,9 +711,14 @@ fn swap_keeps_the_mode_of_a_collection_that_still_has_a_variable_on_the_old_libr
     let (b_coll, mode) = b_mode.unwrap();
     assert_eq!(doc.variables.collection_by_id(&b_coll).and_then(|c| c.mode_by_id(&mode)).map(|m| m.name.as_str()), Some("Light"));
 
-    // With nothing left on A's Theme, its mode goes with it.
+    // With nothing left on A's Theme, B's Light still blocks A's Dark from moving, so the swap
+    // leaves A's choice as it is rather than dropping it.
     ex(&mut s, "edit.delete", json!({"ids": [glow]}));
-    ex(&mut s, "library.swap", json!({"from": a, "to": b}));
+    let r = ex(&mut s, "library.swap", json!({"from": a, "to": b}));
+    assert_eq!(r["collections"], 0, "{r}");
     let doc = s.doc().unwrap();
-    assert!(doc.node(frame).unwrap().var_modes.keys().all(|c| doc.libraries.collection_import(c).is_some_and(|r| r.library == b)));
+    let mut owners: Vec<Option<String>> =
+        doc.node(frame).unwrap().var_modes.keys().map(|c| doc.libraries.collection_import(c).map(|r| r.library.clone())).collect();
+    owners.sort();
+    assert_eq!(owners, expected, "A's Dark kept next to B's Light");
 }
