@@ -50,6 +50,18 @@ pub const DESIGN_REVIEW: &str = "design-review";
 /// out of what it sends to clients that don't say so (older ones couldn't decode the variant).
 pub const PLUGIN_DATA: &str = "plugin-data";
 
+/// The word a client puts in its [`Hello::client_version`] when it reads a layer's generation
+/// token ([`Prop::Guid`](crate::Prop::Guid) changes and the delta snapshot's guid field deltas):
+/// a server strips the token property from what it sends to clients that don't say so, and sends
+/// them a snapshot instead of a delta snapshot (older ones couldn't decode the variants).
+pub const NODE_GUID: &str = "node-guid";
+
+/// The word a client puts in its [`Hello::client_version`] when it reads a group's repeat
+/// ([`Prop::Repeat`](crate::Prop::Repeat)): a server keeps repeat edits out of the batches and
+/// catch-ups it sends to clients that don't say so, and sends them no delta snapshot (older ones
+/// couldn't decode the variant at all).
+pub const REPEAT: &str = "repeat";
+
 /// The word a client puts in its [`Hello::client_version`] when it reads
 /// [`CatchUp::DeltaSnapshot`]: a server sends a direct value-checked mirror-delta + vector-dedup
 /// compressed snapshot instead of `Vec<Change>` (#1819, #2041).
@@ -120,7 +132,7 @@ pub const NO_PLUGIN_RATINGS: &str = "this server's plugin directory doesn't keep
 /// The `client_version` this build announces: its version, then what it reads beyond the protocol.
 pub fn client_version() -> String {
     format!(
-        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES} {PLUGIN_RATINGS} {PLUGIN_DATA} {LINK_EXPIRY} {HIGH_FIVES}",
+        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES} {PLUGIN_RATINGS} {PLUGIN_DATA} {LINK_EXPIRY} {HIGH_FIVES} {NODE_GUID} {REPEAT}",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -173,6 +185,42 @@ pub fn reads_design_review(client_version: &str) -> bool {
 /// A [`Hello::client_version`] that announces [`PLUGIN_DATA`].
 pub fn reads_plugin_data(client_version: &str) -> bool {
     announces(client_version, PLUGIN_DATA)
+}
+
+/// A [`Hello::client_version`] that announces [`NODE_GUID`].
+pub fn reads_node_guid(client_version: &str) -> bool {
+    announces(client_version, NODE_GUID)
+}
+
+/// A [`Hello::client_version`] that announces [`REPEAT`].
+pub fn reads_repeat(client_version: &str) -> bool {
+    announces(client_version, REPEAT)
+}
+
+/// What a server reads beyond the protocol, as it said when it let a connection in: a client
+/// sends those properties only to a server that said so (an older one never does).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ServerReads {
+    /// Layer tokens ([`NODE_GUID`]).
+    pub node_guid: bool,
+    /// Groups' repeats ([`REPEAT`]).
+    pub repeat: bool,
+}
+
+impl ServerReads {
+    /// Everything this build reads.
+    pub const ALL: ServerReads = ServerReads { node_guid: true, repeat: true };
+
+    /// The words this build's server answers with ([`AdminReply::ReadyWith`],
+    /// [`ServerMsg::HostingWith`]).
+    pub fn words() -> Vec<String> {
+        vec![NODE_GUID.to_string(), REPEAT.to_string()]
+    }
+
+    /// What a server reads by the `words` of its answer.
+    pub fn of(words: &[String]) -> ServerReads {
+        ServerReads { node_guid: words.iter().any(|w| w == NODE_GUID), repeat: words.iter().any(|w| w == REPEAT) }
+    }
 }
 
 /// A [`Hello::client_version`] that announces [`BRANCHES`].
@@ -428,6 +476,17 @@ impl Signal {
     /// A hand raised to another person's cursor; theirs raised back in time makes a high-five.
     /// Passed on, never kept.
     pub const HIGH_FIVE: &str = "highFive";
+    /// From the server, about the client itself (with [`ready`](Self::ready)): it reads layer
+    /// generation tokens ([`Prop::Guid`](crate::Prop::Guid)), so the client sends them in its
+    /// changes. Until a server says so (an older one never does), the client leaves token
+    /// properties out of what it sends, as the server leaves them out for peers that don't
+    /// announce [`NODE_GUID`].
+    pub const NODE_GUID: &str = "nodeGuid";
+    /// From the server, about the client itself (with [`ready`](Self::ready)): it reads groups'
+    /// repeats ([`Prop::Repeat`](crate::Prop::Repeat)), so the client sends them in its changes.
+    /// Until a server says so (an older one never does), the client leaves repeat properties out
+    /// of what it sends, and its app refuses repeat edits to the file.
+    pub const REPEAT: &str = "repeat";
     /// The shortest time between two high-fives from one person (milliseconds): the server drops
     /// the ones that come sooner (on its clock), and a client doesn't send its own sooner. A client
     /// takes the server's spacing of others' high-fives as it is: they may arrive together.
@@ -458,8 +517,9 @@ impl Signal {
     }
 
     /// From the server, about the client itself, after its [`ready`](Self::ready): it takes and
-    /// passes on signals of `kind` too (only [`Signal::HIGH_FIVE`] so far). Clients from before it
-    /// drop a `ready` with a text, so they never take it for the plain one.
+    /// passes on signals of `kind` too ([`Signal::HIGH_FIVE`], [`Signal::NODE_GUID`] and
+    /// [`Signal::REPEAT`] so far).
+    /// Clients from before it drop a `ready` with a text, so they never take it for the plain one.
     pub fn ready_for(kind: &str) -> Signal {
         Signal { kind: Signal::READY.into(), text: kind.into() }
     }
@@ -542,7 +602,9 @@ impl Signal {
                 Some(Signal::chat(if text.trim().is_empty() { "" } else { &text }))
             }
             Signal::SPOTLIGHT if self.text.is_empty() || self.on() => Some(self),
-            Signal::READY if self.text.is_empty() || self.text == Signal::HIGH_FIVE => Some(self),
+            Signal::READY if self.text.is_empty() || [Signal::HIGH_FIVE, Signal::NODE_GUID, Signal::REPEAT].contains(&self.text.as_str()) => {
+                Some(self)
+            }
             Signal::EMOTE => self.emote_of().map(|(kind, page, x, y)| Signal::emote(kind, page, x, y)),
             Signal::HIGH_FIVE => self.high_five_of().map(|(peer, clap)| if clap { Signal::high_five_clap(peer) } else { Signal::high_five(peer) }),
             Signal::NAME => {
@@ -932,6 +994,7 @@ impl AdminReply {
         match self {
             AdminReply::LinksWithExpiry(links) => AdminReply::Links(links),
             AdminReply::LinkWithExpiry(l) => AdminReply::Link(l),
+            AdminReply::ReadyGuid | AdminReply::ReadyWith(_) => AdminReply::Ready,
             other => other,
         }
     }
@@ -997,6 +1060,14 @@ pub enum AdminReply {
     Web {
         web: String,
     },
+    /// Like [`Ready`](Self::Ready), and the server reads layer tokens (`node-guid`): sent only to
+    /// clients that announce [`NODE_GUID`], so a publish upload from one may carry token
+    /// properties (an older client never triggers it, and an older server answers plain `Ready`).
+    ReadyGuid,
+    /// Like [`Ready`](Self::Ready), with the words of what the server reads beyond the protocol
+    /// ([`ServerReads::words`]): sent only to clients that announce [`REPEAT`], so a publish upload
+    /// from one carries what the server reads (an older server answers `Ready` or `ReadyGuid`).
+    ReadyWith(Vec<String>),
 }
 
 /// A file with what its operator moderates by.
@@ -1888,6 +1959,20 @@ pub enum ServerMsg {
         access: Access,
         #[serde(default)]
         secret: u64,
+        /// This server reads layer tokens, so this client's batches may carry token properties
+        /// from the first flush on (no separate signal round-trip). Only serialized when true:
+        /// an older client's welcome decode sees exactly the shape it always did, and this
+        /// client's decode of an older welcome (no field) falls back through
+        /// [`decode_server`]'s older shapes to `false`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        guid_capable: bool,
+        /// This server reads groups' repeats ([`REPEAT`]), as `guid_capable` says it for tokens:
+        /// a reconnect replays this client's queued repeat edits whole from its first flush.
+        /// Serialized only when true, and only after a true `guid_capable` (a server sends it
+        /// only to a client that reads both), so every other welcome keeps its older shape;
+        /// [`decode_server`] reads a welcome without it as `false`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        repeat_capable: bool,
     },
     /// Accepted changes, in order, to everyone (the author's own come back as confirmation).
     Changes(Accepted),
@@ -1960,6 +2045,15 @@ pub enum ServerMsg {
         missing: Vec<String>,
         done: bool,
     },
+    /// Like [`Hosting`](Self::Hosting), from an open-hosting connection whose hello announced
+    /// [`NODE_GUID`]: this server also reads layer tokens, so a publish upload on it may carry
+    /// token properties. Sent only to clients that announce it (older clients get plain
+    /// `Hosting`, older servers answer plain `Hosting` to everyone).
+    HostingGuid(Box<HostInfo>),
+    /// Like [`Hosting`](Self::Hosting), with the words of what the server reads beyond the
+    /// protocol ([`ServerReads::words`]), from an open-hosting connection whose hello announced
+    /// [`REPEAT`] (older clients get `Hosting` or `HostingGuid`, older servers never send it).
+    HostingWith(Box<HostInfo>, Vec<String>),
 }
 
 /// (days since 1970-01-01, seconds-of-day, nanos) → (proleptic Gregorian year, the same wall-clock
@@ -2033,6 +2127,51 @@ pub fn decode_server(bytes: &[u8], max_bytes: usize) -> Result<ServerMsg, Error>
     if bytes.len() > max_bytes {
         return Err(error);
     }
+    // The welcome as it was before the repeat-capability flag joined it (skipped when false,
+    // so a current server's welcome to a client that reads tokens but not repeats has exactly
+    // this shape too).
+    #[derive(Deserialize)]
+    struct WelcomeBeforeRepeat {
+        session: u64,
+        client_id: u32,
+        seq: u64,
+        catch_up: CatchUp,
+        processed: Processed,
+        peers: Vec<Peer>,
+        access: Access,
+        secret: u64,
+        guid_capable: bool,
+    }
+    if let Ok(WelcomeBeforeRepeat { session, client_id, seq, catch_up, processed, peers, access, secret, guid_capable }) = from_postcard(body) {
+        return Ok(ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret, guid_capable, repeat_capable: false });
+    }
+    // The welcome as it was before the token-capability flag joined it (the flag is skipped
+    // when false, so a current server's incapable welcome has exactly this shape too).
+    #[derive(Deserialize)]
+    struct WelcomeBeforeGuid {
+        session: u64,
+        client_id: u32,
+        seq: u64,
+        catch_up: CatchUp,
+        processed: Processed,
+        peers: Vec<Peer>,
+        access: Access,
+        secret: u64,
+    }
+    if let Ok(WelcomeBeforeGuid { session, client_id, seq, catch_up, processed, peers, access, secret }) = from_postcard(body) {
+        return Ok(ServerMsg::Welcome {
+            session,
+            client_id,
+            seq,
+            catch_up,
+            processed,
+            peers,
+            access,
+            secret,
+            guid_capable: false,
+            repeat_capable: false,
+        });
+    }
     #[derive(Deserialize)]
     struct LegacyWelcome {
         session: u64,
@@ -2047,7 +2186,7 @@ pub fn decode_server(bytes: &[u8], max_bytes: usize) -> Result<ServerMsg, Error>
         return Err(error);
     };
     // Zero is the existing sentinel for a host that supplied no reconnect credential.
-    Ok(ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret: 0 })
+    Ok(ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret: 0, guid_capable: false, repeat_capable: false })
 }
 
 /// One postcard value that fills `body` (no trailing bytes).

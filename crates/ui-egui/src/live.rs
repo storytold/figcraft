@@ -205,8 +205,12 @@ pub fn text_on(fill: Color32) -> Color32 {
 
 /// An avatar: the initials in a circle of the person's colour.
 pub fn avatar(painter: &egui::Painter, center: Pos2, r: f32, name: &str, fill: Color32) {
+    avatar_with_ink(painter, center, r, name, fill, text_on(fill));
+}
+
+fn avatar_with_ink(painter: &egui::Painter, center: Pos2, r: f32, name: &str, fill: Color32, ink: Color32) {
     painter.circle_filled(center, r, fill);
-    painter.text(center, Align2::CENTER_CENTER, initials(name), semibold(r * 0.8), text_on(fill));
+    painter.text(center, Align2::CENTER_CENTER, initials(name), semibold(r * 0.8), ink);
 }
 
 /// FigCraft's remote pointer: a notched dart pointing up-left from `tip`, filled with the
@@ -520,7 +524,7 @@ pub fn chat_box(app: &mut FigApp, ctx: &egui::Context) {
     if resp.changed() {
         chat.typed = Some(now);
         if let Err(e) = app.session.live_chat(&chat.text) {
-            app.toast(e.to_string());
+            app.toast_engine(&e);
             return;
         }
     }
@@ -663,7 +667,10 @@ pub fn people_bar(app: &mut FigApp, ui: &mut Ui, area: Rect) {
         Some(i) if !i.name.is_empty() => i.name.clone(),
         _ => app.session.prefs.user_name.clone(),
     };
-    let me_fill = live.info.as_ref().map_or(t.success, |i| color(&i.color));
+    let (me_fill, me_ink) = live.info.as_ref().map_or((t.accent, t.accent_on), |i| {
+        let fill = color(&i.color);
+        (fill, text_on(fill))
+    });
     let peers: Vec<(u32, String, Color32)> = live.peers.values().map(|p| (p.client_id, p.name.clone(), color(&p.color))).collect();
     let follow = live.follow;
     let (in_session, spotlighting) = (live.status == Status::Live, live.spotlighting);
@@ -675,7 +682,7 @@ pub fn people_bar(app: &mut FigApp, ui: &mut Ui, area: Rect) {
     let (show, more) = if peers.len() > fit { (fit - 1, peers.len() - (fit - 1)) } else { (peers.len(), 0) };
     let mut x = area.min.x + R + 2.0;
     let ring = |ui: &Ui, c: Pos2| ui.painter().circle_stroke(c, R + 1.0, Stroke::new(2.0, t.panel));
-    avatar(ui.painter(), pos2(x, cy), R, &me_name, me_fill);
+    avatar_with_ink(ui.painter(), pos2(x, cy), R, &me_name, me_fill, me_ink);
     // Your avatar's menu: spotlight.
     let mut spotlight = false;
     if in_session {
@@ -907,7 +914,7 @@ pub fn with_upload(label: String, upload: Option<&(String, Option<f32>)>) -> Str
 /// stage can't be measured.
 pub fn paint_upload_bar(painter: &egui::Painter, r: Rect, done: Option<f32>, t: &Tokens) {
     painter.rect_filled(r, CornerRadius::same(2), t.hover);
-    let (w, col) = done.map_or((r.width(), t.text_secondary), |d| (r.width() * d.clamp(0.0, 1.0), ACCENT));
+    let (w, col) = done.map_or((r.width(), t.text_secondary), |d| (r.width() * d.clamp(0.0, 1.0), crate::theme::progress(t, t.hover)));
     painter.rect_filled(Rect::from_min_size(r.min, vec2(w, r.height())), CornerRadius::same(2), col);
 }
 

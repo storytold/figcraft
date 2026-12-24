@@ -31,6 +31,7 @@ pub mod proto_run;
 pub mod restore;
 mod selection;
 mod sharing;
+pub mod tab_groups;
 pub use assets::components;
 pub use assets::library;
 pub use assets::library_builtin;
@@ -47,6 +48,7 @@ pub use automation::inspect;
 pub use automation::params;
 pub use boards::board;
 pub use boards::board_grid;
+pub use boards::board_mermaid;
 pub use boards::board_table;
 pub use boards::board_templates;
 pub use boards::timer_music;
@@ -130,14 +132,17 @@ mod view_state;
 
 pub use derived::{changed_nodes, normalize};
 pub use doc_state::{DocState, Footprint, History, HistoryEntry, Interaction, PREVIEW_READ_ONLY, Preedit, TextEdit, VersionPreview};
-pub use error::{EngineError, Result, bad};
+pub use error::{EngineError, MESSAGES, Refusal, Result, bad};
 pub use file_views::{FileView, MAX_FILE_VIEWS, PageView};
 pub use prefs::{
-    AgentSettings, Clipboard, DefaultProps, MAX_RECENT_ACTIONS, Prefs, UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_SIZES, UiRequest, WhenAppClosed,
-    agents_consent, clamp_ui_scale,
+    ACCENT_PRESETS, AgentSettings, Clipboard, DEFAULT_ACCENT, DefaultProps, MAX_RECENT_ACTIONS, Prefs, UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_SIZES,
+    UiRequest, WhenAppClosed, agents_consent, clamp_ui_scale, parse_accent,
 };
 pub use session::Forward;
 pub use view_state::ViewState;
+
+/// An event recorded inside a group: kind, document, path, the file it is located at, data.
+type PendingEvent = (String, String, Option<String>, Option<std::path::PathBuf>, Value);
 
 /// The editing session: open documents, the current tool, clipboard and prefs.
 pub struct Session {
@@ -166,6 +171,8 @@ pub struct Session {
     group_depth: usize,
     /// Nesting depth of [`Session::execute`] (a batch runs its steps inside it).
     exec_depth: usize,
+    /// A command runs as part of the open gesture ([`Session::execute_in_gesture`]).
+    in_gesture: bool,
     /// A change of the font stand-ins made by the commands running now: settled when the outermost
     /// command or group ends ([`fonts::settle_stand_ins`]).
     pub(crate) stand_in_change: Option<fonts::StandInChange>,
@@ -192,10 +199,12 @@ pub struct Session {
     pub projects: projects::Projects,
     /// Session restore: the last run's session while it is on offer, online files on their way.
     pub restore: restore::State,
+    /// The tab bar's groups of tabs (`tabGroup.*`).
+    pub tab_groups: tab_groups::TabGroups,
     /// Live agent events (comment changes), shared with the control channel's `events.poll`.
     pub events: Arc<events::EventLog>,
-    /// Events recorded inside a group: (kind, document, path, data).
-    pending_events: Vec<(String, String, Option<String>, Value)>,
+    /// Events recorded inside a group.
+    pending_events: Vec<PendingEvent>,
     /// Each background save still to replace a tab's file (the tab's uid): reverting or closing
     /// the tab shuts its gate, so the file keeps what the tab went back to (`cmd::file::cancel_saves`).
     pub(crate) save_gates: Vec<(u64, std::sync::Weak<std::sync::Mutex<bool>>)>,
@@ -204,6 +213,15 @@ pub struct Session {
     pub agent: Option<String>,
     /// Where an attached AI agent last worked ([`Session::agent_presence_at`]): display only.
     pub agent_presence: Option<agent::AgentPresence>,
+    /// Whether the window's Agent tab has a model to send to, set by the app each frame
+    /// (`object.renameFromContent` asks it); headless sessions leave it at `None`.
+    pub agent_model: agent::AgentModel,
+    /// Whether the window is waiting for the model's drawing for a `vector.generate`, set by the
+    /// app each frame; one is drawn at a time.
+    pub vector_generating: bool,
+    /// A call is acting on a file brought forward from behind the tab in front
+    /// ([`Session::bring_forward`]); the user's tab comes back when it ends.
+    pub(crate) behind_front: bool,
     /// The instance "Go to main component" came from, while the main it went to is still the
     /// selection there (`component.returnToInstance`).
     pub(crate) return_point: Option<cmd::component::ReturnPoint>,
@@ -288,7 +306,13 @@ mod board_ink_lasso_tests;
 #[cfg(test)]
 mod board_ink_pens_tests;
 #[cfg(test)]
+mod board_library_sticker_tests;
+#[cfg(test)]
 mod board_link_tests;
+#[cfg(test)]
+mod board_mention_tests;
+#[cfg(test)]
+mod board_mermaid_tests;
 #[cfg(test)]
 mod board_mindmap_down_tests;
 #[cfg(test)]
@@ -306,6 +330,8 @@ mod board_mindmap_sides_tests;
 #[cfg(test)]
 mod board_mindmap_tests;
 #[cfg(test)]
+mod board_more_shapes_tests;
+#[cfg(test)]
 mod board_reshape_tests;
 #[cfg(test)]
 mod board_route_around_tests;
@@ -319,6 +345,8 @@ mod board_stack_tests;
 mod board_sticker_tests;
 #[cfg(test)]
 mod board_table_columns_tests;
+#[cfg(test)]
+mod board_table_csv_export_tests;
 #[cfg(test)]
 mod board_table_paste_tests;
 #[cfg(test)]
@@ -496,6 +524,8 @@ mod frames_behaviour_tests;
 #[cfg(test)]
 mod fx_behaviour_tests;
 #[cfg(test)]
+mod generate_vector_tests;
+#[cfg(test)]
 mod gesture_preview_tests;
 #[cfg(test)]
 mod gradient_shorthand_tests;
@@ -578,6 +608,8 @@ mod library_builtin_tests;
 #[cfg(test)]
 mod library_mode_counts_tests;
 #[cfg(test)]
+mod library_moved_tests;
+#[cfg(test)]
 mod library_path_tests;
 #[cfg(test)]
 mod library_range_styles_tests;
@@ -646,6 +678,8 @@ mod multi_select_depth_tests;
 #[cfg(test)]
 mod nested_override_tests;
 #[cfg(test)]
+mod nested_prop_errors_tests;
+#[cfg(test)]
 mod node_create_tree_tests;
 #[cfg(test)]
 mod node_find_tests;
@@ -695,6 +729,8 @@ mod paste_sibling_tests;
 mod path_read_caps_tests;
 #[cfg(test)]
 mod pdf_print_tests;
+#[cfg(test)]
+mod pdf_quality_tests;
 #[cfg(test)]
 mod pen_end_tests;
 #[cfg(test)]
@@ -771,6 +807,10 @@ mod proto_run_tests;
 mod proto_tail_tests;
 #[cfg(test)]
 mod raw_tests;
+#[cfg(test)]
+mod refusal_keys_tests;
+#[cfg(test)]
+mod rename_content_tests;
 #[cfg(test)]
 mod reopen_tests;
 #[cfg(test)]

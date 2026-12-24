@@ -31,7 +31,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     if !app.canvas.rect.shrink(RADIUS).contains(at) {
         return;
     }
-    let accent = crate::theme::under_white(crate::theme::canvas_accent(ctx));
+    let accent = crate::theme::under_white(&crate::theme::Tokens::get(ctx), crate::theme::canvas_accent(ctx));
     let fit = egui::Area::new(Id::unique("board_fit")).fixed_pos(at - vec2(RADIUS, RADIUS)).order(egui::Order::Middle).show(ctx, |ui| {
         let (r, resp) = ui.allocate_exact_size(vec2(2.0 * RADIUS, 2.0 * RADIUS), Sense::click());
         let name = tr("Fit to text");

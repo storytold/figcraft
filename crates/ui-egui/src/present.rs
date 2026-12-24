@@ -37,7 +37,7 @@ use crate::FigApp;
 use crate::a11y::Tip;
 use crate::i18n::{tr, tr_noop};
 use crate::icons::{self, Icon};
-use crate::theme::{ACCENT, Tokens, regular, semibold};
+use crate::theme::{Tokens, regular, semibold};
 use crate::widgets;
 
 mod actions;
@@ -45,6 +45,7 @@ mod chrome;
 mod detail;
 mod device;
 mod draw;
+mod flow_text;
 mod input;
 mod layout;
 mod media;
@@ -65,6 +66,7 @@ pub use chrome::{Pane, PresentTab, PresentWindow, open_window, pane_id, show, sh
 pub(crate) use chrome::{own_title_bar, pane_captions, pane_title_bar, pane_window};
 #[cfg(test)]
 use figcraft_doc::proto::name_path;
+pub(crate) use flow_text::flow_description_plain;
 pub use layout::Place;
 #[cfg(test)]
 use layout::{FULL, layout};
@@ -428,6 +430,8 @@ pub struct Presenter {
     sections: HashMap<NodeId, NodeId>,
     /// The frame shown last, where it was placed and what it could draw into (comment pins go there).
     shown: Option<(NodeId, Place, Rect)>,
+    /// Last frame painted visibly, including an incoming screen partway through a transition.
+    visible_frame: Option<NodeId>,
     /// Controller buttons pressed (true) and let go of (false) since the last frame, in order (as
     /// key trigger names), for the next frame.
     pub pads: Vec<(String, bool)>,
@@ -569,6 +573,7 @@ impl Presenter {
             wheel: None,
             sections: HashMap::new(),
             shown: None,
+            visible_frame: None,
             pads: Vec::new(),
             key_queue: Vec::new(),
             held: Vec::new(),
@@ -656,6 +661,9 @@ mod overlay_anchor_tests;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod flow_picker_tests;
 
 #[cfg(test)]
 mod touch_tests;

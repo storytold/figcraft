@@ -434,6 +434,118 @@ fn library_components_keep_their_variable_bindings() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A library update rewrites the store copies under the same local ids: layers that remain keep
+/// the tokens they already had locally (a plugin holding (id, guid) keeps seeing the same layer,
+/// updated), a layer added in the library mints a fresh local token, and a deleted layer's token
+/// is not resurrected on any layer.
+#[test]
+fn library_updates_keep_store_layer_tokens() {
+    let d = dir("guids");
+    let lib_path = path_str(&d.join("kit.figcraft"));
+    let mut lib = Session::new();
+    theme(&mut lib);
+    let f = idv(&ex(&mut lib, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 40, "name": "Chip"})));
+    let body = idv(&ex(&mut lib, "node.create", json!({"type": "rectangle", "parent": f, "name": "Body", "width": 50, "height": 20})));
+    let dot = idv(&ex(&mut lib, "node.create", json!({"type": "rectangle", "parent": f, "name": "Dot", "x": 60, "width": 10, "height": 10})));
+    ex(&mut lib, "variable.bind", json!({"ids": [body], "field": "fill", "variable": "primary"}));
+    ex(&mut lib, "variable.setMode", json!({"ids": [f], "collection": "Theme", "mode": "Dark"}));
+    let chip = idv(&ex(&mut lib, "component.create", json!({"ids": [f]})));
+    let lid = publish_to(&mut lib, &lib_path);
+
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": lib_path}));
+    let inst = idv(&ex(&mut s, "library.place", json!({"library": lid, "component": "Chip", "x": 0, "y": 0})));
+    // (local id → guid) for a subtree, the store copy's and the instance's alike.
+    let tokens_of = |s: &Session, root: NodeId| {
+        let doc = s.doc().unwrap();
+        doc.subtree(root).into_iter().map(|id| (id, doc.node(id).unwrap().guid)).collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let store_root = |s: &Session| s.doc().unwrap().libraries.components.iter().find(|r| r.key == chip).unwrap().root;
+    let before = tokens_of(&s, store_root(&s));
+    let inst_before = tokens_of(&s, inst);
+    let dot_local = before.keys().find(|id| s.doc().unwrap().node(**id).unwrap().name == "Dot").copied().unwrap();
+    let dot_guid = before[&dot_local];
+    assert!(before.values().all(|g| !g.is_zero()), "store layers carry tokens: {before:?}");
+
+    // The library changes: Body renamed, Dot deleted, a layer added to the main.
+    ex(&mut lib, "node.set", json!({"ids": [body], "props": {"name": "Body v2"}}));
+    ex(&mut lib, "edit.delete", json!({"ids": [dot]}));
+    idv(&ex(&mut lib, "node.create", json!({"type": "rectangle", "parent": chip, "name": "Added", "x": 80, "width": 10, "height": 10})));
+    republish(&mut lib);
+    ex(&mut s, "library.acceptUpdates", json!({}));
+
+    let after = tokens_of(&s, store_root(&s));
+    // Surviving store layers: same local ids, same tokens as before the refresh.
+    for (id, g) in &before {
+        if *id == dot_local {
+            continue;
+        }
+        assert_eq!(after.get(id), Some(g), "store layer {id} keeps its token across the refresh");
+    }
+    assert!(!after.contains_key(&dot_local), "the deleted layer's local id is gone");
+    assert!(!after.values().any(|g| *g == dot_guid), "the deleted layer's token does not resurrect");
+    // The added layer is here with a fresh token of its own: nonzero, and none of the old ones.
+    let added_local = after.keys().find(|id| s.doc().unwrap().node(**id).unwrap().name == "Added").copied().unwrap();
+    let added_guid = after[&added_local];
+    assert!(!added_guid.is_zero() && !before.values().any(|g| *g == added_guid), "the new layer minted locally: {added_guid:?}");
+    // The instance's surviving layers keep their tokens too (sync pinning, unchanged).
+    let inst_after = tokens_of(&s, inst);
+    for (id, g) in &inst_before {
+        if let Some(now) = inst_after.get(id) {
+            assert_eq!(now, g, "instance layer {id} keeps its token");
+        }
+    }
+    healthy(&s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Generation matters, per layer: when the upstream layer is recreated (its token changes) the
+/// refresh does not pin the old local token — the local layer (same reused id) starts a new one —
+/// while layers whose upstream generation held keep theirs.
+#[test]
+fn library_update_renews_token_when_upstream_generation_changes() {
+    let d = dir("guidgen");
+    let lib_path = path_str(&d.join("kit.figcraft"));
+    let mut lib = Session::new();
+    theme(&mut lib);
+    let f = idv(&ex(&mut lib, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 40, "name": "Chip"})));
+    let body = idv(&ex(&mut lib, "node.create", json!({"type": "rectangle", "parent": f, "name": "Body", "width": 50, "height": 20})));
+    ex(&mut lib, "variable.bind", json!({"ids": [body], "field": "fill", "variable": "primary"}));
+    ex(&mut lib, "variable.setMode", json!({"ids": [f], "collection": "Theme", "mode": "Dark"}));
+    let chip = idv(&ex(&mut lib, "component.create", json!({"ids": [f]})));
+    let lid = publish_to(&mut lib, &lib_path);
+
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": lib_path}));
+    idv(&ex(&mut s, "library.place", json!({"library": lid, "component": "Chip", "x": 0, "y": 0})));
+    let local_layers = |s: &Session| {
+        let doc = s.doc().unwrap();
+        let root = doc.libraries.components.iter().find(|r| r.key == chip).unwrap().root;
+        doc.subtree(root).into_iter().map(|id| (doc.node(id).unwrap().name.clone(), id, doc.node(id).unwrap().guid)).collect::<Vec<_>>()
+    };
+    let before = local_layers(&s);
+    let body_before = before.iter().find(|(n, _, _)| n == "Body").unwrap();
+    let chip_before = before.iter().find(|(n, _, _)| n == "Chip").unwrap();
+
+    // Upstream: Body is recreated (new token for the same library id, set directly) with the
+    // design otherwise untouched; the Chip frame itself is untouched. The token change alone
+    // must count as a new asset version (an update is offered) even though nothing drawn moved.
+    lib.doc_mut().unwrap().node_mut(body).unwrap().guid = NodeGuid::fresh();
+    republish(&mut lib);
+    assert_eq!(ex(&mut s, "library.updates", json!({}))["count"], 1, "generation change alone is an update");
+    ex(&mut s, "library.acceptUpdates", json!({}));
+
+    let after = local_layers(&s);
+    let body_after = after.iter().find(|(n, _, _)| n == "Body").expect("layer placed");
+    assert_eq!(body_after.1, body_before.1, "the local id is reused…");
+    assert_ne!(body_after.2, body_before.2, "…but the upstream generation changed, so the token renews");
+    assert!(!body_after.2.is_zero());
+    let chip_after = after.iter().find(|(n, _, _)| n == "Chip").unwrap();
+    assert_eq!(chip_after.2, chip_before.2, "an untouched upstream layer keeps its generation (and token)");
+    healthy(&s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The colour of the first paint of region 0 of vector `id`, as hex.
 fn region_fill(s: &Session, id: NodeId) -> String {
     match &s.doc().unwrap().node(id).unwrap().kind {
@@ -745,6 +857,107 @@ fn accepting_updates_keeps_variables_only_library_styles_use() {
     }
     assert_eq!(fill(&s, ra), "EF6C00");
     assert_eq!(fill(&s, rb), "00838F");
+    healthy(&s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn refreshing_a_linked_component_keeps_retired_modes_cleared() {
+    let d = dir("retired-component");
+    let theme_path = path_str(&d.join("theme.figcraft"));
+    let kit_path = path_str(&d.join("kit.figcraft"));
+    let mut tokens = Session::new();
+    theme(&mut tokens);
+    ex(&mut tokens, "variable.addMode", json!({"collection": "Theme", "name": "Brand"}));
+    ex(&mut tokens, "variable.set", json!({"variable": "primary", "mode": "Brand", "value": "#ff00ff"}));
+    let theme_id = publish_to(&mut tokens, &theme_path);
+
+    let mut kit = Session::new();
+    ex(&mut kit, "library.add", json!({"path": theme_path}));
+    let chip = idv(&ex(&mut kit, "frame.create", json!({"name": "Chip", "x": 0, "y": 0, "width": 40, "height": 20})));
+    ex(&mut kit, "library.bindVariable", json!({"library": theme_id, "variable": "primary", "field": "fill", "ids": [chip]}));
+    ex(&mut kit, "library.setVariableMode", json!({"library": theme_id, "collection": "Theme", "mode": "Brand", "ids": [chip]}));
+    let main = idv(&ex(&mut kit, "component.create", json!({"ids": [chip]})));
+    let kit_id = publish_to(&mut kit, &kit_path);
+
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": theme_path}));
+    ex(&mut s, "library.add", json!({"path": kit_path}));
+    let outer = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
+    ex(&mut s, "library.setVariableMode", json!({"library": theme_id, "collection": "Theme", "mode": "Dark", "ids": [outer]}));
+    let inst = idv(&ex(&mut s, "library.place", json!({"library": kit_id, "component": "Chip", "x": 0, "y": 0})));
+    ex(&mut s, "node.reparent", json!({"ids": [inst], "parent": outer}));
+    assert_eq!(fill(&s, inst), "FF00FF");
+
+    ex(&mut tokens, "variable.removeMode", json!({"collection": "Theme", "mode": "Brand"}));
+    republish(&mut tokens);
+    ex(&mut kit, "node.set", json!({"ids": [main], "props": {"name": "Chip v2"}}));
+    republish(&mut kit);
+    let updated = ex(&mut s, "library.acceptUpdates", json!({}));
+    assert_eq!(updated["collections"], 1);
+    assert_eq!(updated["components"], 1);
+    assert_eq!(fill(&s, inst), "FFFFFF");
+
+    let path = path_str(&d.join("app.figcraft"));
+    ex(&mut s, "file.saveAs", json!({"path": path}));
+    let mut reopened = Session::empty();
+    ex(&mut reopened, "file.open", json!({"path": path}));
+    assert_eq!(fill(&reopened, inst), "FFFFFF", "the instance inherits Dark after reopening");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A mode the library drops: layers set to it (on the copy or an extension of it) inherit the mode
+/// around them again, other layers keep theirs, and undo brings the mode and the setting back.
+#[test]
+fn accepting_a_dropped_mode_clears_the_layers_set_to_it() {
+    let d = dir("retired");
+    let lib_path = path_str(&d.join("theme.figcraft"));
+    let mut lib = Session::new();
+    theme(&mut lib);
+    ex(&mut lib, "variable.addMode", json!({"collection": "Theme", "name": "Brand"}));
+    ex(&mut lib, "variable.set", json!({"variable": "primary", "mode": "Brand", "value": "#ff00ff"}));
+    let lid = publish_to(&mut lib, &lib_path);
+
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": lib_path}));
+    let outer = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 200})));
+    let branded = idv(&ex(&mut s, "frame.create", json!({"x": 10, "y": 10, "width": 100, "height": 100, "parent": outer})));
+    let dark = idv(&ex(&mut s, "frame.create", json!({"x": 300, "y": 0, "width": 100, "height": 100})));
+    let extended = idv(&ex(&mut s, "frame.create", json!({"x": 500, "y": 0, "width": 100, "height": 100})));
+    let rect = idv(&ex(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 20, "height": 20, "parent": branded})));
+    ex(&mut s, "library.bindVariable", json!({"library": lid, "variable": "primary", "field": "fill", "ids": [rect]}));
+    ex(&mut s, "library.setVariableMode", json!({"library": lid, "collection": "Theme", "mode": "Dark", "ids": [outer, dark]}));
+    ex(&mut s, "library.setVariableMode", json!({"library": lid, "collection": "Theme", "mode": "Brand", "ids": [branded]}));
+    let coll = copy_of(&s, "primary").collection;
+    let ext = ex(&mut s, "library.extendCollection", json!({"library": lid, "collection": "Theme"}))["id"].as_str().unwrap().to_string();
+    ex(&mut s, "variable.setMode", json!({"ids": [extended], "collection": ext, "mode": "Brand"}));
+    let mode = |s: &Session, id: NodeId, c: &str| s.doc().unwrap().node(id).unwrap().var_modes.get(c).cloned();
+    let brand = mode(&s, branded, &coll);
+    assert!(brand.is_some() && mode(&s, extended, &ext) == brand);
+    assert_eq!(fill(&s, rect), "FF00FF");
+
+    ex(&mut lib, "variable.removeMode", json!({"collection": "Theme", "mode": "Brand"}));
+    republish(&mut lib);
+    ex(&mut s, "library.acceptUpdates", json!({}));
+    assert_eq!(mode(&s, branded, &coll), None, "the dropped mode is cleared");
+    assert_eq!(mode(&s, extended, &ext), None, "the extension dropped it too");
+    assert_eq!(fill(&s, rect), "FFFFFF", "the frame inherits Dark from around it");
+    assert!(mode(&s, dark, &coll).is_some() && mode(&s, dark, &coll) == mode(&s, outer, &coll), "a mode still published stays");
+    healthy(&s);
+
+    // Saved and reopened, the frame still inherits.
+    let path = path_str(&d.join("app.figcraft"));
+    ex(&mut s, "file.saveAs", json!({"path": path}));
+    let mut t = Session::empty();
+    ex(&mut t, "file.open", json!({"path": path}));
+    assert_eq!(mode(&t, branded, &coll), None);
+    assert_eq!(fill(&t, rect), "FFFFFF");
+
+    // Undo brings the mode, its value and the settings back together.
+    ex(&mut s, "edit.undo", json!({}));
+    assert_eq!(mode(&s, branded, &coll), brand);
+    assert_eq!(mode(&s, extended, &ext), brand);
+    assert_eq!(fill(&s, rect), "FF00FF");
     healthy(&s);
     let _ = std::fs::remove_dir_all(&d);
 }
