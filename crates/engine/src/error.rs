@@ -110,6 +110,8 @@ pub struct Refusal<'a> {
 pub static MESSAGES: &[(&str, &str)] = &[
     ("board.needsBoard", crate::board::NEEDS_BOARD),
     ("board.notOnBoards", crate::board::NOT_ON_BOARDS),
+    ("hosted.close", crate::HOSTED_CLOSE),
+    ("hosted.name", crate::HOSTED_NAME),
     ("library.readOnly", crate::library::READ_ONLY),
     ("live.commentOnly", crate::live::COMMENT_ONLY),
     ("live.publishing", crate::live::PUBLISHING),
