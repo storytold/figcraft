@@ -400,9 +400,34 @@ impl Default for Space {
     }
 }
 
+/// An expanded REST id names its owner and the corresponding layer of the main. Keep only
+/// that last numeric pair, and only under the keyed component or instance that owns the layer.
+#[derive(Clone, Copy)]
+enum LibraryScope<'a> {
+    Main,
+    Instance(&'a str),
+}
+
+impl LibraryScope<'_> {
+    fn layer(self, id: &str) -> Option<&str> {
+        let local = match self {
+            Self::Main => id,
+            Self::Instance(owner) => {
+                let (prefix, local) = id.rsplit_once(';')?;
+                if prefix.strip_prefix('I')? != owner.strip_prefix('I').unwrap_or(owner) {
+                    return None;
+                }
+                local
+            }
+        };
+        fig_sources::guid(local).then_some(local)
+    }
+}
+
 /// A layer [`Ctx::build`] has yet to import, with where it goes.
 struct Layer<'a> {
     j: &'a Value,
+    scope: Option<LibraryScope<'a>>,
     parent: NodeId,
     space: Space,
     parent_mode: Option<LayoutMode>,
@@ -570,7 +595,7 @@ impl<'a> Ctx<'a> {
     /// file's order, on a work list rather than the call stack (#1101): a level took about 4 KB of
     /// stack, so the deepest files filled the browser's 1 MB.
     fn build(&mut self, j: &'a Value, parent: NodeId, space: Space, parent_mode: Option<LayoutMode>, depth: usize, root_abs: bool) {
-        let mut work = vec![Build::Layer(Layer { j, parent, space, parent_mode, depth, root_abs })];
+        let mut work = vec![Build::Layer(Layer { j, parent, space, parent_mode, depth, root_abs, scope: None })];
         while let Some(step) = work.pop() {
             match step {
                 Build::Layer(layer) => self.build_layer(layer, &mut work),
@@ -585,7 +610,7 @@ impl<'a> Ctx<'a> {
     /// One layer of [`Self::build`]: its node, then its children pushed on `work` (and, when its
     /// bounds follow them, the fit after them).
     fn build_layer(&mut self, layer: Layer<'a>, work: &mut Vec<Build<'a>>) {
-        let Layer { j, parent, space, parent_mode, depth, root_abs } = layer;
+        let Layer { j, parent, space, parent_mode, depth, root_abs, scope } = layer;
         if depth > MAX_DEPTH {
             self.warn(format!("layers nested deeper than {MAX_DEPTH} levels were skipped"));
             return;
@@ -628,6 +653,12 @@ impl<'a> Ctx<'a> {
             if let Some(sources) = &mut self.fig_sources {
                 sources.record(id, j, primary);
             }
+            if primary
+                && let Some(local) = scope.and_then(|scope| scope.layer(rid))
+                && let Some(n) = self.doc.node_mut(id)
+            {
+                n.plugin_data.insert(figcraft_doc::FIGMA_LIBRARY_LAYER.into(), local.into());
+            }
             if primary && self.keep_identity {
                 self.record_identity(id, rid, ty, j);
             }
@@ -652,9 +683,22 @@ impl<'a> Ctx<'a> {
         if follows {
             work.push(Build::Fit(id));
         }
+        let scope = match ty {
+            "COMPONENT" if self.filter_model == ImageFilterModel::DesignApi => {
+                text(j, "id").and_then(|r| library_key(&self.component_meta, r)).map(|_| LibraryScope::Main)
+            }
+            "INSTANCE" if self.filter_model == ImageFilterModel::DesignApi => text(j, "componentId")
+                .and_then(|r| library_key(&self.component_meta, r))
+                .and_then(|_| text(j, "id"))
+                .filter(|id| id.strip_prefix('I').map_or_else(|| fig_sources::guid(id), |path| path.split(';').all(fig_sources::guid)))
+                .map(LibraryScope::Instance),
+            _ => scope,
+        };
         // Reversed, so the first child comes off the list first.
         work.extend(
-            kids.iter().rev().map(|c| Build::Layer(Layer { j: c, parent: id, space: inner, parent_mode: mode, depth: depth + 1, root_abs: false })),
+            kids.iter()
+                .rev()
+                .map(|c| Build::Layer(Layer { j: c, parent: id, space: inner, parent_mode: mode, depth: depth + 1, root_abs: false, scope })),
         );
     }
 
