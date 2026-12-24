@@ -534,3 +534,160 @@ fn prompt_normalizes_carriage_returns_in_messages() {
     assert!(quoted.contains(&"> First") && quoted.contains(&"> Second") && quoted.contains(&"> Third"), "{text}");
     assert!(text.contains("- Sam: A B"), "{text}");
 }
+
+#[test]
+fn comment_tool_click_asks_for_a_point_and_drag_for_an_area() {
+    use crate::tools::{PointerEvent, PointerKind, ToolId};
+    let at = |kind, x, y| PointerEvent::at(kind, x, y, 1.0);
+    let mut s = Session::new();
+    s.set_tool(ToolId::Comment);
+    let last = |s: &Session| s.ui_requests.iter().rev().find(|r| r.kind == "comment.new").map(|r| r.data.clone());
+    // A press asks for nothing yet: the release says what it was.
+    s.pointer(&at(PointerKind::Down, 300.0, 200.0)).unwrap();
+    assert!(last(&s).is_none());
+    // A drag up and to the left marks out a region, shown while it goes on.
+    s.pointer(&at(PointerKind::Move, 180.0, 120.0)).unwrap();
+    let shown = s.tool.overlay.comment_area.expect("the region shows while dragging");
+    assert!(shown[0] < shown[2] && shown[1] < shown[3]);
+    s.pointer(&at(PointerKind::Up, 180.0, 120.0)).unwrap();
+    assert!(s.tool.overlay.comment_area.is_none(), "it goes when let go");
+    let req = last(&s).expect("an area comment is asked for");
+    assert_eq!((req["x"].as_f64(), req["y"].as_f64()), (Some(180.0), Some(120.0)), "from its top-left corner");
+    assert!(req["width"].as_f64().unwrap() > 0.0 && req["height"].as_f64().unwrap() > 0.0, "{req}");
+    // A click (a wobble inside the slop) asks for a comment on the point pressed.
+    s.ui_requests.clear();
+    s.pointer(&at(PointerKind::Down, 50.0, 60.0)).unwrap();
+    s.pointer(&at(PointerKind::Move, 51.0, 61.0)).unwrap();
+    assert!(s.tool.overlay.comment_area.is_none());
+    s.pointer(&at(PointerKind::Up, 51.0, 61.0)).unwrap();
+    let req = last(&s).expect("a point comment is asked for");
+    assert_eq!((req["x"].as_f64(), req["y"].as_f64()), (Some(50.0), Some(60.0)));
+    assert!(req.get("width").is_none(), "{req}");
+    // A flat drag (no height) is a click too.
+    s.ui_requests.clear();
+    s.pointer(&at(PointerKind::Down, 50.0, 60.0)).unwrap();
+    s.pointer(&at(PointerKind::Up, 150.0, 60.0)).unwrap();
+    assert!(last(&s).unwrap().get("width").is_none());
+}
+
+/// Whether two regions' corners (page points, from the pin's) are the same.
+fn same_corners(a: [figcraft_doc::geom::Point; 4], b: [figcraft_doc::geom::Point; 4]) -> bool {
+    a.iter().zip(b.iter()).all(|(p, q)| (*p - *q).hypot() < 1e-6)
+}
+
+#[test]
+fn an_area_keeps_its_place_on_turned_frames_when_posted_moved_and_reanchored() {
+    use figcraft_doc::geom::{Point, Vec2};
+    let mut s = Session::new();
+    let turned = frame(&mut s, 0.0, 0.0, "Turned");
+    s.execute("node.set", &json!({"id": turned, "props": {"rotation": 30}})).unwrap();
+    let other = frame(&mut s, 600.0, 0.0, "Other");
+    s.execute("node.set", &json!({"id": other, "props": {"rotation": -45}})).unwrap();
+    // Somewhere well inside the turned frame, found from its own space.
+    let mid = s.doc().unwrap().world_transform(turned) * Point::new(100.0, 100.0);
+    let (x, y, w, h) = (mid.x - 30.0, mid.y - 20.0, 60.0, 40.0);
+    let drawn = [Point::new(x, y), Point::new(x + w, y), Point::new(x + w, y + h), Point::new(x, y + h)];
+    let id =
+        s.execute("comment.add", &json!({"x": x, "y": y, "width": w, "height": h, "text": "Here", "anchor": true})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(comment(&s, id).anchor, Some(turned));
+    let at = |s: &Session| comment(s, id).area_corners(s.doc().unwrap()).unwrap();
+    assert!(same_corners(at(&s), drawn), "posted where it was drawn: {:?}", at(&s));
+    let listed = s.execute("comment.list", &json!({})).unwrap();
+    let size = &listed["comments"][0]["area"];
+    assert!((size["width"].as_f64().unwrap() - w).abs() < 1e-6 && (size["height"].as_f64().unwrap() - h).abs() < 1e-6, "{size}");
+    // Moved onto a frame turned the other way, the region goes along with the pin unchanged.
+    let to = s.doc().unwrap().world_transform(other) * Point::new(100.0, 100.0);
+    s.execute("comment.move", &json!({"id": id, "x": to.x, "y": to.y})).unwrap();
+    assert_eq!(comment(&s, id).anchor, Some(other));
+    let d = Vec2::new(to.x - x, to.y - y);
+    assert!(same_corners(at(&s), drawn.map(|p| p + d)), "moved as previewed: {:?}", at(&s));
+    // Its frame deleted, it stays where it was on the page.
+    let before = at(&s);
+    s.execute("edit.delete", &json!({"ids": [other]})).unwrap();
+    assert_eq!(comment(&s, id).anchor, None);
+    assert!(same_corners(at(&s), before), "kept in place: {:?}", at(&s));
+}
+
+#[test]
+fn zooming_into_a_cluster_of_area_comments_follows_the_pins_not_the_regions() {
+    let mut s = Session::new();
+    // Two comments on one big section, their pins a few units apart.
+    let mut ids = Vec::new();
+    for x in [100, 108] {
+        let r = s.execute("comment.add", &json!({"x": x, "y": 100, "width": 3000, "height": 2000, "text": "Section"})).unwrap();
+        ids.push(r["id"].as_u64().unwrap());
+    }
+    s.execute("view.set", &json!({"zoom": 1, "cx": 104, "cy": 100})).unwrap();
+    let before = s.ds().unwrap().view.zoom;
+    let after = s.execute("comment.zoom", &json!({"ids": ids})).unwrap()["zoom"].as_f64().unwrap();
+    assert!(after > before * 2.0, "the pins come apart: {before} → {after}");
+}
+
+#[test]
+fn opening_an_area_comment_centred_zooms_out_only_as_far_as_its_region_needs() {
+    let mut s = Session::new();
+    let big = s.execute("comment.add", &json!({"x": 0, "y": 0, "width": 3000, "height": 2000, "text": "Big"})).unwrap()["id"].as_u64().unwrap();
+    let small = s.execute("comment.add", &json!({"x": 10, "y": 10, "width": 40, "height": 30, "text": "Small"})).unwrap()["id"].as_u64().unwrap();
+    let point = s.execute("comment.add", &json!({"x": 500, "y": 500, "text": "Point"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("view.set", &json!({"zoom": 4, "cx": 0, "cy": 0})).unwrap();
+    // Too big for the view at this zoom: zoomed out until the whole region shows.
+    s.execute("comment.open", &json!({"id": big, "view": "center"})).unwrap();
+    let v = s.ds().unwrap().view.clone();
+    assert!(v.zoom < 4.0 && 3000.0 * v.zoom <= v.vw && 2000.0 * v.zoom <= v.vh, "zoom {} in {}×{}", v.zoom, v.vw, v.vh);
+    assert!((v.cx - 1500.0).abs() < 1e-6 && (v.cy - 1000.0).abs() < 1e-6);
+    // A region that fits keeps the zoom; a point comment is only centred, as before.
+    s.execute("view.set", &json!({"zoom": 4})).unwrap();
+    s.execute("comment.open", &json!({"id": small, "view": "center"})).unwrap();
+    assert_eq!(s.ds().unwrap().view.zoom, 4.0);
+    s.execute("comment.open", &json!({"id": point, "view": "center"})).unwrap();
+    let v = &s.ds().unwrap().view;
+    assert_eq!((v.zoom, v.cx, v.cy), (4.0, 500.0, 500.0));
+}
+
+#[test]
+fn area_comments_follow_their_frame_and_keep_the_thread_workflow() {
+    let mut s = Session::new();
+    let screen = frame(&mut s, 100.0, 100.0, "Screen");
+    // The region pokes out of the frame at the top-left, but its middle is inside: it pins there.
+    let r = s.execute("comment.add", &json!({"x": 90, "y": 90, "width": 80, "height": 60, "text": "Spacing here", "anchor": true})).unwrap();
+    let id = r["id"].as_u64().unwrap();
+    assert_eq!(comment(&s, id).anchor, Some(screen));
+    let doc = s.doc().unwrap();
+    let b = comment(&s, id).area_bounds(doc).unwrap();
+    assert!(b.width() > 0.0 && b.height() > b.width() / 2.0 && b.x0 < 100.0);
+    // It moves with its frame, and the list reports its region.
+    s.execute("node.set", &json!({"id": screen, "props": {"x": 400}})).unwrap();
+    let listed = s.execute("comment.list", &json!({})).unwrap();
+    let c = &listed["comments"][0];
+    assert!(c["x"].as_f64().unwrap() > 300.0);
+    assert!(c["area"]["width"].as_f64().unwrap() > c["area"]["height"].as_f64().unwrap());
+    let moved = comment(&s, id).area_bounds(s.doc().unwrap()).unwrap();
+    assert!(moved.x0 > b.x0 && (moved.width() - b.width()).abs() < 1e-9);
+    // Replies and resolve work as on any thread; a reply reopens it.
+    s.execute("comment.resolve", &json!({"id": id})).unwrap();
+    s.execute("comment.reply", &json!({"id": id, "text": "Fixed?", "author": "Sam"})).unwrap();
+    assert!(!comment(&s, id).resolved && comment(&s, id).area.is_some());
+    // Opening it centred puts the region's middle, not its pin, in the middle of the view.
+    s.execute("comment.open", &json!({"id": id, "view": "center"})).unwrap();
+    let v = &s.ds().unwrap().view;
+    let mid = comment(&s, id).area_bounds(s.doc().unwrap()).unwrap().center();
+    assert!((v.cx - mid.x).abs() < 1e-6 && (v.cy - mid.y).abs() < 1e-6, "{} {}", v.cx, v.cy);
+    // The brief for an AI agent says it is about a region.
+    let p = s.execute("comment.prompt", &json!({"ids": [id]})).unwrap();
+    assert!(p["text"].as_str().unwrap().contains("- Area:"), "{p}");
+    // A point comment reports no region; a region needs both sides, each positive.
+    let point = add(&mut s, 10.0, 10.0, "Point", "You");
+    assert!(comment(&s, point).area.is_none());
+    for bad in [json!({"width": 10}), json!({"width": 0, "height": 5}), json!({"width": -4, "height": 5}), json!({"width": "x", "height": 5})] {
+        let mut p = json!({"x": 0, "y": 0, "text": "t"});
+        p.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+        assert!(s.execute("comment.add", &p).is_err(), "{p}");
+    }
+    // The region survives a save and a load.
+    let saved = serde_json::to_string(&comment(&s, id)).unwrap();
+    let back: Comment = serde_json::from_str(&saved).unwrap();
+    assert_eq!(back.area, comment(&s, id).area);
+    // Files from before area comments read as point comments.
+    let old: Comment = serde_json::from_str(&serde_json::to_string(&comment(&s, point)).unwrap()).unwrap();
+    assert!(old.area.is_none() && !serde_json::to_string(&old).unwrap().contains("area"));
+}

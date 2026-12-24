@@ -41,7 +41,10 @@ impl egui::DroppedFile for Dropped {
 
 /// A rectangle with an image fill in Fit mode, or a solid one.
 fn layer(with_image: bool) -> (Ui, NodeId) {
-    let mut s = Session::new();
+    layer_in(Session::new(), with_image)
+}
+
+fn layer_in(mut s: Session, with_image: bool) -> (Ui, NodeId) {
     let r = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 80, "props": {"fill": "#00ff00"}})).unwrap();
     let id = crate::present_tests::id(&r);
     if with_image {
@@ -62,9 +65,13 @@ fn open_picker(u: &mut Ui, id: NodeId, index: usize) -> PickerTarget {
 
 /// Drop a PNG with the pointer at `at` (`None`: the platform doesn't say), and let it go through.
 fn drop_png(u: &mut Ui, at: Option<Pos2>, bytes: Vec<u8>) {
+    drop_file(u, at, "new.png", bytes);
+}
+
+fn drop_file(u: &mut Ui, at: Option<Pos2>, name: &str, bytes: Vec<u8>) {
     let events: Vec<Event> = at.map_or(vec![Event::PointerGone], |p| vec![Event::PointerMoved(p)]);
     u.frame_raw(RawInput { events: events.clone(), ..Default::default() });
-    let file = Arc::new(Dropped(Path::new("figcraft-picker-drop").join("new.png"), bytes)) as egui::DroppedFileHandle;
+    let file = Arc::new(Dropped(Path::new("figcraft-picker-drop").join(name), bytes)) as egui::DroppedFileHandle;
     u.frame_raw(RawInput { events, dropped_files: vec![file], ..Default::default() });
     for _ in 0..6 {
         u.frame(vec![]);
@@ -145,6 +152,19 @@ fn a_drop_goes_to_the_canvas_when_the_picker_shows_no_image_or_the_pointer_is_el
     assert_eq!(top_image(&u, id, 1).image, before);
 }
 
+#[test]
+fn a_csv_dropped_while_the_picker_shows_an_image_becomes_a_table_on_the_board() {
+    let mut s = Session::new();
+    s.execute("file.newBoard", &json!({})).unwrap();
+    let (mut u, id) = layer_in(s, true);
+    open_picker(&mut u, id, 1);
+    let (before, count) = (top_image(&u, id, 1).image, layers(&u));
+    // No pointer position: the picker would take a picture, but not a CSV.
+    drop_file(&mut u, None, "people.csv", b"name,role\nAda,lead\n".to_vec());
+    assert_eq!(top_image(&u, id, 1).image, before, "the image stays");
+    assert_eq!(layers(&u), count + 1, "the table is on the board");
+}
+
 /// What the platform's picker does with Upload from computer, counting the times it is asked.
 struct Picker {
     asked: Arc<AtomicUsize>,
@@ -187,10 +207,14 @@ fn fake_picker(u: &mut Ui, bytes: Option<Vec<u8>>, browser: bool, dir: &Path) ->
 }
 
 fn press(u: &mut Ui, at: Pos2) {
+    click_button(u, at, egui::PointerButton::Primary);
+}
+
+fn click_button(u: &mut Ui, at: Pos2, button: egui::PointerButton) {
     u.frame(vec![Event::PointerMoved(at)]);
     u.frame(vec![Event::PointerMoved(at)]);
     for pressed in [true, false] {
-        u.frame(vec![Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
+        u.frame(vec![Event::PointerButton { pos: at, button, pressed, modifiers: egui::Modifiers::NONE }]);
     }
     for _ in 0..4 {
         u.frame(vec![]);
@@ -206,6 +230,190 @@ fn click_image_tab(u: &mut Ui) {
 fn click_upload(u: &mut Ui) {
     let at = text_center(&flat(&u.frame_output(vec![]).shapes), "Upload from computer");
     press(u, at);
+}
+
+#[test]
+fn double_click_resets_only_the_selected_image_adjustment() {
+    let (mut u, id) = layer(true);
+    u.app.session.execute("image.adjust", &json!({"ids": [id], "filters": {"exposure": 0.4, "contrast": 0.7}})).unwrap();
+    open_picker(&mut u, id, 1);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    let track = text_center(&shapes, "Contrast") + egui::vec2(90.0, 0.0);
+    let adjusted = top_image(&u, id, 1).filters;
+    let depth = u.app.session.undo_depth().0;
+    press(&mut u, track);
+    assert_ne!(top_image(&u, id, 1).filters.contrast, adjusted.contrast);
+    press(&mut u, track);
+    assert_eq!(top_image(&u, id, 1).filters, figcraft_color::ImageFilters { contrast: 0.0, ..adjusted });
+    assert_eq!(u.app.session.undo_depth().0, depth + 1);
+    u.app.session.undo().unwrap();
+    assert_eq!(top_image(&u, id, 1).filters, adjusted);
+}
+
+#[test]
+fn double_click_on_neutral_exposure_preserves_the_fill_style_and_history() {
+    let (mut u, id) = layer(true);
+    let style = u.app.session.execute("style.create", &json!({"type": "paint", "name": "Image", "from": id})).unwrap();
+    open_picker(&mut u, id, 1);
+    let track = text_center(&flat(&u.frame_output(vec![]).shapes), "Exposure") + egui::vec2(90.0, 0.0);
+    let depth = u.app.session.undo_depth();
+    let repeat = u.app.session.last_command.clone();
+    press(&mut u, track);
+    assert_ne!(top_image(&u, id, 1).filters.exposure, 0.0);
+    press(&mut u, track);
+    assert_eq!(top_image(&u, id, 1).filters.exposure, 0.0);
+    assert_eq!(u.app.session.doc().unwrap().node(id).unwrap().styles.fill.as_deref(), Some(style["id"].as_str().unwrap()));
+    assert_eq!(u.app.session.undo_depth(), depth);
+    assert_eq!(u.app.session.last_command, repeat);
+    u.app.session.execute("edit.repeat", &json!({})).unwrap();
+    assert_eq!(top_image(&u, id, 1).filters.exposure, 0.0);
+}
+
+#[test]
+fn resetting_a_text_ranges_image_adjustment_preserves_typing() {
+    use figcraft_engine::textedit;
+    let mut s = Session::new();
+    let paint = fit_image(&mut s);
+    let text = crate::present_tests::id(&s.execute("text.create", &json!({"text": "Hi", "x": 0, "y": 0})).unwrap());
+    s.execute("text.style", &json!({"id": text, "start": 0, "end": 2, "textFills": [paint]})).unwrap();
+    textedit::begin(&mut s, text, Some(2), false).unwrap();
+    textedit::insert(&mut s, "!").unwrap();
+    textedit::set_caret(&mut s, 1, true).unwrap();
+    let target = PickerTarget::TextRange { id: text, start: 1, end: 3 };
+    let mut u = Ui::new(s);
+    open(&mut u, &target);
+    let track = text_center(&flat(&u.frame_output(vec![]).shapes), "Tint") + egui::vec2(90.0, 0.0);
+    let tint = |u: &Ui| image_of(super::current_paint(&u.app, &target)).filters.tint;
+    let before = tint(&u);
+    press(&mut u, track);
+    press(&mut u, track);
+    assert_eq!(textedit::selected_text(&u.app.session).as_deref(), Some("i!"));
+    assert_eq!(tint(&u), 0.0);
+    assert_eq!(u.app.session.ds().unwrap().interaction.as_ref().unwrap().label, "Edit text");
+    u.app.session.undo().unwrap();
+    assert_eq!(tint(&u), before);
+    assert_eq!(u.app.session.doc().unwrap().node(text).unwrap().kind.text().unwrap().characters, "Hi!");
+
+    // Typing after a single click keeps the track edit as a separate undo step.
+    textedit::begin(&mut u.app.session, text, Some(3), false).unwrap();
+    textedit::set_caret(&mut u.app.session, 1, true).unwrap();
+    press(&mut u, track);
+    let clicked = tint(&u);
+    assert_ne!(clicked, before);
+    textedit::insert(&mut u.app.session, "ey").unwrap();
+    textedit::end(&mut u.app.session).unwrap();
+    u.app.session.undo().unwrap();
+    assert_eq!(tint(&u), clicked);
+    assert_eq!(u.app.session.doc().unwrap().node(text).unwrap().kind.text().unwrap().characters, "Hi!");
+}
+
+#[test]
+fn double_click_in_one_input_batch_resets_only_contrast_in_one_undo_step() {
+    let (mut u, id) = layer(true);
+    u.app.session.execute("image.adjust", &json!({"ids": [id], "filters": {"exposure": 0.4, "contrast": 0.7}})).unwrap();
+    open_picker(&mut u, id, 1);
+    let track = text_center(&flat(&u.frame_output(vec![]).shapes), "Contrast") + egui::vec2(90.0, 0.0);
+    u.frame(vec![Event::PointerMoved(track)]);
+    let before = top_image(&u, id, 1).filters;
+    let depth = u.app.session.undo_depth().0;
+    let button = |pressed| Event::PointerButton { pos: track, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    u.frame(vec![button(true), button(false), button(true), button(false)]);
+    // The runtime holds events after each press for the next repaint.
+    u.frame(vec![]);
+    u.frame(vec![]);
+    assert_eq!(top_image(&u, id, 1).filters, figcraft_color::ImageFilters { contrast: 0.0, ..before });
+    assert_eq!(u.app.session.undo_depth().0, depth + 1);
+    u.app.session.undo().unwrap();
+    assert_eq!(top_image(&u, id, 1).filters, before);
+}
+
+#[test]
+fn double_click_on_contrast_after_an_exposure_click_resets_contrast_in_one_step() {
+    let (mut u, id) = layer(true);
+    u.app.session.execute("image.adjust", &json!({"ids": [id], "filters": {"contrast": 0.7}})).unwrap();
+    open_picker(&mut u, id, 1);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    let track = |label| text_center(&shapes, label) + egui::vec2(90.0, 0.0);
+    press(&mut u, track("Exposure"));
+    let before = top_image(&u, id, 1).filters;
+    press(&mut u, track("Contrast"));
+    assert_ne!(top_image(&u, id, 1).filters.contrast, before.contrast);
+    press(&mut u, track("Contrast"));
+    assert_eq!(top_image(&u, id, 1).filters, figcraft_color::ImageFilters { contrast: 0.0, ..before });
+    u.app.session.undo().unwrap();
+    assert_eq!(top_image(&u, id, 1).filters, before);
+}
+
+#[test]
+fn right_then_left_click_on_an_adjustment_is_a_single_track_edit() {
+    let (mut u, id) = layer(true);
+    open_picker(&mut u, id, 1);
+    let track = text_center(&flat(&u.frame_output(vec![]).shapes), "Exposure") + egui::vec2(90.0, 0.0);
+    let before = top_image(&u, id, 1).filters;
+    click_button(&mut u, track, egui::PointerButton::Secondary);
+    press(&mut u, track);
+    assert_ne!(top_image(&u, id, 1).filters.exposure, 0.0);
+    u.app.session.undo().unwrap();
+    assert_eq!(top_image(&u, id, 1).filters, before);
+}
+
+#[test]
+fn quick_clicks_on_different_adjustments_commit_independently() {
+    let (mut u, id) = layer(true);
+    open_picker(&mut u, id, 1);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    let track = |label| text_center(&shapes, label) + egui::vec2(90.0, 0.0);
+    let exposure = track("Exposure");
+    let contrast = track("Contrast");
+    // Put both rows within egui's double-click distance.
+    u.ctx.memory_mut(|m| m.options.input_options.max_click_dist = exposure.distance(contrast) + 1.0);
+    let depth = u.app.session.undo_depth().0;
+    press(&mut u, exposure);
+    let first = top_image(&u, id, 1).filters;
+    press(&mut u, contrast);
+    assert_ne!(top_image(&u, id, 1).filters.contrast, first.contrast);
+    u.advance_clock(2.0);
+    u.frame(vec![]);
+    assert_eq!(u.app.session.undo_depth().0, depth + 2);
+    u.app.session.undo().unwrap();
+    assert_eq!(top_image(&u, id, 1).filters, first);
+}
+
+#[test]
+fn fast_slider_drag_commits_the_release_position_in_one_undo_step() {
+    let (mut u, id) = layer(true);
+    open_picker(&mut u, id, 1);
+    let track = text_center(&flat(&u.frame_output(vec![]).shapes), "Exposure") + egui::vec2(90.0, 0.0);
+    let end = egui::pos2(u.ctx.memory(|m| m.area_rect(window_id())).unwrap().right(), track.y);
+    let before = top_image(&u, id, 1).filters;
+    let depth = u.app.session.undo_depth().0;
+    let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    u.frame(vec![Event::PointerMoved(track), button(track, true)]);
+    u.frame(vec![Event::PointerMoved(end), button(end, false)]);
+    assert_eq!(top_image(&u, id, 1).filters.exposure, 1.0);
+    assert_eq!(u.app.session.undo_depth().0, depth + 1);
+    u.app.session.undo().unwrap();
+    assert_eq!(top_image(&u, id, 1).filters, before);
+}
+
+#[test]
+fn dragging_after_a_track_click_keeps_two_undo_steps() {
+    let (mut u, id) = layer(true);
+    open_picker(&mut u, id, 1);
+    let track = text_center(&flat(&u.frame_output(vec![]).shapes), "Exposure") + egui::vec2(90.0, 0.0);
+    let before = top_image(&u, id, 1).filters;
+    press(&mut u, track);
+    let clicked = top_image(&u, id, 1).filters;
+    let end = track + egui::vec2(20.0, 0.0);
+    let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    u.frame(vec![button(track, true)]);
+    u.frame(vec![Event::PointerMoved(end)]);
+    u.frame(vec![button(end, false)]);
+    assert_ne!(top_image(&u, id, 1).filters.exposure, clicked.exposure);
+    u.app.session.undo().unwrap();
+    assert_eq!(top_image(&u, id, 1).filters, clicked);
+    u.app.session.undo().unwrap();
+    assert_eq!(top_image(&u, id, 1).filters, before);
 }
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -311,4 +519,166 @@ fn upload_from_computer_on_a_regions_fill_puts_the_image_in_the_region() {
     let region = network.regions[1].fills.clone().unwrap();
     assert!(matches!(region.last().map(|p| &p.kind), Some(PaintKind::Image(_))), "{region:?}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An image paint in Fit mode with an adjustment, its image held by `s`'s document.
+fn fit_image(s: &mut Session) -> figcraft_color::Paint {
+    let r = s.execute("shape.rectangle", &json!({"x": 0, "y": 400, "width": 20, "height": 20})).unwrap();
+    let id = crate::present_tests::id(&r);
+    let data = base64::engine::general_purpose::STANDARD.encode(png(1));
+    s.execute("image.place", &json!({"data": data, "target": id, "mode": "fit"})).unwrap();
+    s.execute("image.adjust", &json!({"ids": [id], "filters": {"tint": 0.5}})).unwrap();
+    let mut fills = s.doc().unwrap().node(id).unwrap().fills.clone();
+    fills.pop().unwrap()
+}
+
+fn image_of(paint: Option<figcraft_color::Paint>) -> figcraft_color::ImagePaint {
+    match paint.map(|p| p.kind) {
+        Some(PaintKind::Image(img)) => img,
+        other => panic!("not an image: {other:?}"),
+    }
+}
+
+/// Whether the open picker shows the well's asset preview: a textured mesh inside it (the
+/// checkers, swatches and icons are drawn untextured).
+fn shows_preview(u: &mut Ui) -> bool {
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    let Some(picker) = u.ctx.memory(|m| m.area_rect(window_id())) else { return false };
+    shapes.iter().any(|s| match s {
+        egui::Shape::Mesh(m) => m.texture_id != egui::TextureId::default() && picker.contains_rect(m.calc_bounds()),
+        _ => false,
+    })
+}
+
+fn open(u: &mut Ui, target: &PickerTarget) {
+    u.app.ui.picker = Some(target.clone());
+    for _ in 0..4 {
+        u.frame(vec![]);
+    }
+}
+
+/// The open picker on `target`'s solid paint: choosing Image shows the placeholder (Upload from
+/// computer, no preview) and changes nothing; a file dropped on it becomes the paint, filling,
+/// and the well previews it, with the picker still open.
+fn placeholder_fills(u: &mut Ui, target: &PickerTarget, read: &impl Fn(&Ui) -> Option<figcraft_color::Paint>) {
+    let before = read(u);
+    assert!(matches!(before.as_ref().map(|p| &p.kind), Some(PaintKind::Solid { .. })), "{target:?}: {before:?}");
+    assert!(!has_text(&flat(&u.frame_output(vec![]).shapes), "Upload from computer"), "{target:?}: a solid paint has no well");
+    click_image_tab(u);
+    assert!(has_text(&flat(&u.frame_output(vec![]).shapes), "Upload from computer"), "{target:?}: the placeholder");
+    assert!(!shows_preview(u), "{target:?}: no preview until there is a file");
+    assert_eq!(read(u), before, "{target:?}: nothing changes yet");
+    // A file dragged over the picker where it is now (it can move as its content changes).
+    let picker = u.ctx.memory(|m| m.area_rect(window_id())).unwrap();
+    u.frame(vec![Event::PointerMoved(picker.center())]);
+    assert!(super::image_drop_target(&u.app, &u.ctx).is_some(), "{target:?}: the placeholder takes a drop");
+    drop_png(u, None, png(3));
+    assert_eq!(image_of(read(u)).scale_mode, ImageScaleMode::Fill, "{target:?}: the image fills");
+    assert!(shows_preview(u), "{target:?}: the well previews the image");
+    assert_eq!(u.app.ui.picker.as_ref(), Some(target), "{target:?}: the picker stays open");
+}
+
+/// The picker for `target` shows the image well like a layer's: its asset preview, and a file
+/// dropped on it replaces the image keeping the fill mode and adjustments, as one undo step, with
+/// the picker still open; and Upload from computer does the same.
+fn image_well_replaces(name: &str, u: &mut Ui, target: PickerTarget, read: impl Fn(&Ui) -> Option<figcraft_color::Paint>) {
+    open(u, &target);
+    let before = image_of(read(u));
+    assert_eq!(before.scale_mode, ImageScaleMode::Fit);
+    assert!(has_text(&flat(&u.frame_output(vec![]).shapes), "Upload from computer"), "{target:?}: the well shows");
+    assert!(shows_preview(u), "{target:?}: the asset preview");
+    let (count, steps) = (layers(u), u.app.session.undo_depth().0);
+    drop_png(u, None, png(2));
+    let dropped = image_of(read(u));
+    assert_ne!(dropped.image, before.image, "{target:?}: a new image");
+    assert_eq!((dropped.scale_mode, dropped.filters), (before.scale_mode, before.filters), "{target:?}: its settings stay");
+    assert_eq!(layers(u), count, "{target:?}: no new layer");
+    assert_eq!(u.app.session.undo_depth().0, steps + 1, "{target:?}: one undo step");
+    assert_eq!(u.app.ui.picker, Some(target.clone()), "the picker stays open");
+
+    let dir = temp_dir(name);
+    let asked = fake_picker(u, Some(png(8)), false, &dir);
+    click_upload(u);
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    let uploaded = image_of(read(u));
+    assert_ne!(uploaded.image, dropped.image, "{target:?}: uploaded");
+    assert_eq!((uploaded.scale_mode, uploaded.filters), (before.scale_mode, before.filters));
+    assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_text_ranges_image_tab_fills_its_placeholder_and_replaces_the_image() {
+    let mut s = Session::new();
+    let text = NodeId(s.execute("text.create", &json!({"text": "Hello", "x": 0, "y": 0})).unwrap()["id"].as_u64().unwrap());
+    s.execute("text.style", &json!({"id": text, "start": 0, "end": 3, "textFills": ["#3366ff"]})).unwrap();
+    s.execute("select.set", &json!({"ids": [text]})).unwrap();
+    let mut u = Ui::new(s);
+    let target = PickerTarget::TextRange { id: text, start: 0, end: 3 };
+    let read = move |u: &Ui| super::range_fills(u.app.session.doc().unwrap(), text, 0).and_then(|f| f.into_iter().next());
+    open(&mut u, &target);
+    placeholder_fills(&mut u, &target, &read);
+    let rest = super::range_fills(u.app.session.doc().unwrap(), text, 4).unwrap_or_default();
+    assert!(!rest.iter().any(|p| matches!(p.kind, PaintKind::Image(_))), "only the range: {rest:?}");
+    let paint = fit_image(&mut u.app.session);
+    u.app.session.execute("text.style", &json!({"id": text, "start": 0, "end": 3, "textFills": [paint]})).unwrap();
+    u.app.session.execute("select.set", &json!({"ids": [text]})).unwrap();
+    image_well_replaces("text-range", &mut u, target, read);
+}
+
+#[test]
+fn a_paint_styles_image_tab_fills_its_placeholder_and_replaces_the_image() {
+    let mut s = Session::new();
+    let style =
+        s.execute("style.create", &json!({"type": "paint", "name": "Photo", "value": ["#3366ff"]})).unwrap()["id"].as_str().unwrap().to_string();
+    let mut u = Ui::new(s);
+    let target = PickerTarget::Style { id: style.clone(), index: 0 };
+    let key = style.clone();
+    let read = move |u: &Ui| super::style_paints(u.app.session.doc().unwrap(), &key).and_then(|p| p.into_iter().next());
+    open(&mut u, &target);
+    placeholder_fills(&mut u, &target, &read);
+    let paint = fit_image(&mut u.app.session);
+    u.app.session.execute("style.update", &json!({"style": style, "value": [paint]})).unwrap();
+    image_well_replaces("style", &mut u, target, read);
+}
+
+/// The middle left of the last text `s` painted.
+fn text_left(shapes: &[egui::Shape], s: &str) -> Option<Pos2> {
+    shapes.iter().rev().find_map(|shape| match shape {
+        egui::Shape::Text(t) if t.galley.text() == s => Some(Pos2::new(t.pos.x, t.pos.y + t.galley.size().y / 2.0)),
+        _ => None,
+    })
+}
+
+/// A Selection colors row of two differently coloured layers: its swatch opens the picker, whose
+/// Image tab shows the placeholder a file fills; from then on the row's slot holds an image the
+/// well previews and replaces like a layer's.
+#[test]
+fn a_selection_colors_rows_image_tab_fills_its_placeholder_and_replaces_the_image() {
+    let (mut u, green) = layer(false);
+    let r = u.app.session.execute("shape.rectangle", &json!({"x": 300, "y": 100, "width": 80, "height": 80, "props": {"fill": "#ff0000"}})).unwrap();
+    let red = crate::present_tests::id(&r);
+    u.app.session.execute("select.set", &json!({"ids": [green, red]})).unwrap();
+    for _ in 0..4 {
+        u.frame(vec![]);
+    }
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    assert!(has_text(&shapes, "Selection colors"), "the section shows for two colours");
+    let hex = text_left(&shapes, "00FF00").expect("the green row");
+    // The row's swatch: 16 points wide, 8 left of its hex.
+    press(&mut u, Pos2::new(hex.x - 16.0, hex.y));
+    let target = u.app.ui.picker.clone().expect("the row's swatch opens the picker");
+    let PickerTarget::SelectionColor { targets, .. } = &target else { panic!("a Selection colors picker: {target:?}") };
+    assert_eq!(targets.iter().map(|t| t.id).collect::<Vec<_>>(), [green]);
+    let targets = targets.clone();
+    let read = move |u: &Ui| u.app.session.doc().unwrap().node(green).unwrap().fills.first().cloned();
+    placeholder_fills(&mut u, &target, &read);
+    assert!(matches!(u.app.session.doc().unwrap().node(red).unwrap().fills[0].kind, PaintKind::Solid { .. }), "only the row's slots");
+    // Its settings, as the picker's own controls would change them, stay with the next image.
+    let mut fills = u.app.session.doc().unwrap().node(green).unwrap().fills.clone();
+    if let PaintKind::Image(img) = &mut fills[0].kind {
+        img.scale_mode = ImageScaleMode::Fit;
+    }
+    u.app.session.execute("selection.setPaint", &json!({"targets": targets, "paint": fills[0]})).unwrap();
+    image_well_replaces("selection-colors", &mut u, target, read);
 }

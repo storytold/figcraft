@@ -5,6 +5,7 @@
 use figcraft_doc::{Document, NodeId, NodeKind};
 use figcraft_geom::Affine;
 
+use crate::delta_snapshot_tests::LEGACY_CLIENT_VERSION;
 use crate::sim::{Rng, Sim};
 use crate::sim_tests::{Width, base, random_edit};
 use crate::{BatchKind, NoRecompute, Notice, Recompute};
@@ -85,6 +86,55 @@ fn creates_and_deletes_invert() {
     sim.redo(1, &NoRecompute).unwrap();
     settle(&mut sim);
     assert!(!sim.server.document().contains(f));
+    assert!(sim.violations.is_empty(), "{:?}", sim.violations);
+}
+
+/// The undo checker logs what the server accepted from the author's own (unfiltered) relay
+/// copy: recording a legacy peer's filtered copy instead would lose the plugin-data touch and
+/// flag the author's own undo of it as reverting someone else's write.
+#[test]
+fn undoing_a_filtered_write_is_not_a_violation() {
+    let mut sim = Sim::new(base(), 3, 7, 5).unwrap();
+    // Client 0 (lowest id, hence first in the relay order) announces an older build: it reads
+    // neither plugin data nor layer tokens. It rejoins so the announcement takes effect.
+    sim.set_version(0, LEGACY_CLIENT_VERSION);
+    sim.disconnect(0).unwrap();
+    sim.reconnect(0).unwrap();
+    // Client 2 (capable) writes plugin data; client 0 receives the batch without that edit.
+    edit(&mut sim, 2, |d| {
+        d.plugin_data.entry("org.example".into()).or_default().insert("k".into(), "v".into());
+    });
+    sim.settle(&NoRecompute, 10_000).unwrap();
+    // Client 0 leaves; client 2 undoes its own plugin-data write.
+    sim.disconnect(0).unwrap();
+    assert!(sim.undo(2, &NoRecompute).unwrap());
+    sim.settle(&NoRecompute, 10_000).unwrap();
+    assert!(sim.violations.is_empty(), "{:?}", sim.violations);
+}
+
+/// Undoing a deletion is a restoration, not a new creation: the layer comes back with its
+/// original token (the restoration change carries it explicitly, derivation never runs), and
+/// redoing the deletion and undoing again restores the same token again.
+#[test]
+fn undoing_a_delete_restores_the_same_token() {
+    let mut sim = Sim::new(base(), 2, 4, 5).unwrap();
+    let (_, child) = frame(&sim);
+    let guid = sim.server.document().node(child).unwrap().guid;
+    assert!(!guid.is_zero());
+    edit(&mut sim, 0, |d| {
+        d.remove(child).unwrap();
+    });
+    settle(&mut sim);
+    assert!(sim.server.document().node(child).is_none());
+    assert!(sim.undo(0, &NoRecompute).unwrap());
+    settle(&mut sim);
+    assert_eq!(sim.server.document().node(child).unwrap().guid, guid, "restoration carries the original token");
+    assert!(sim.redo(0, &NoRecompute).unwrap());
+    settle(&mut sim);
+    assert!(sim.server.document().node(child).is_none());
+    assert!(sim.undo(0, &NoRecompute).unwrap());
+    settle(&mut sim);
+    assert_eq!(sim.server.document().node(child).unwrap().guid, guid, "and again");
     assert!(sim.violations.is_empty(), "{:?}", sim.violations);
 }
 

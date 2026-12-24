@@ -22,7 +22,16 @@ pub fn draw(app: &FigApp, painter: &egui::Painter, t: &Tokens, avoid: Option<Rec
         painter.rect_stroke(Rect::from_two_pos(app.to_screen(x0, y0), app.to_screen(x1, y1)), CornerRadius::ZERO, line, StrokeKind::Middle);
     }
     let mut labels: Vec<(Pos2, Pos2, String)> = Vec::new();
-    for g in ov.guides.iter().chain(crate::dev_mode::saved_lines(app)) {
+    // The Scale tool's guides describe the latest pointer move. Wait for its handle to reach that frame.
+    let mut guides = ov.guides.as_slice();
+    if ov.scale.is_some()
+        && let Some(shown) = super::scale_handle_doc(app)
+        && let Ok(ds) = app.session.ds()
+        && !std::sync::Arc::ptr_eq(shown, &ds.doc)
+    {
+        guides = &[];
+    }
+    for g in guides.iter().chain(crate::dev_mode::saved_lines(app)) {
         let (a, b) = (app.to_screen(g.x0, g.y0), app.to_screen(g.x1, g.y1));
         if g.x0 == g.x1 && g.y0 == g.y1 {
             for d in [vec2(4.0, 4.0), vec2(4.0, -4.0)] {

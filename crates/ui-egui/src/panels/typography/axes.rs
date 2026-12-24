@@ -10,7 +10,7 @@ use super::{
 /// one undo step, Escape cancels.
 pub(super) fn variable_axes(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], styles: &[TextStyle], face: &figcraft_text::Face) {
     let t = Tokens::get(ui.ctx());
-    let range = figcraft_engine::textedit::selected_range(&app.session);
+    let range = crate::typography::formatting_range(app, ui);
     widgets::label(ui, &face.family, t.text_secondary);
     named_instances(app, ui, ids, range, styles, face);
     // Each style's axis values; a style drawn by another face (e.g. a separate italic file) is mixed.

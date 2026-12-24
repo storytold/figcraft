@@ -3,14 +3,15 @@
 //! Runs the same [`figcraft_ui_egui::FigApp`] as the desktop app through eframe's web runner
 //! (wgpu: WebGPU where available, WebGL2 otherwise). Build with `trunk build --release` from this
 //! directory to test locally; the site lands in `dist/web`. A site to deploy is built with
-//! `packaging/web/package.sh`, which adds the flags that keep the wasm under the hosts' 25 MiB
-//! file cap (see `packaging/web/README.md`).
+//! `packaging/web/package.sh`, which compresses the wasm for hosts with a 25 MiB file cap
+//! (see `packaging/web/README.md`).
 //!
 //! Differences from the desktop app:
 //! - no TCP control server (browsers can't listen on sockets);
 //! - no native file dialogs yet: the session starts with one new document;
 //! - links open in a new browser tab;
-//! - of the preferences, the page keeps only your name across reloads (`kept.rs`);
+//! - of the preferences, the page keeps your name, keyboard shortcuts, board timer music,
+//!   recent stickers, spotlight following, new mask visibility and SVG import grouping across reloads (`kept.rs`);
 //! - an internal error (a panic) can't be caught, so it stops the page: the files with unsaved
 //!   changes are kept in the page's storage and open again on the next reload (`recovery.rs`);
 //! - fonts: the built-in ones, and on request (the font menu's "Use fonts installed on this
@@ -39,6 +40,7 @@
 //!
 //! URL fragment: `#join=<invite link or join code>` joins that live session once the page has
 //! loaded, so a bookmark opens a shared file. `join` takes the rest of the fragment: put it last.
+//! `#join=<link>&node=<layer id>` opens the file on that layer (its page, selected and zoomed to).
 //! The link carries the session's secret; a fragment is never sent to the web host, but the address
 //! bar and the browser history keep it, so the URL is as private as the link itself.
 //! `#present=<file>&start=<frame>` (`file` a path or URL on the page's own site, escaped) only
@@ -48,6 +50,10 @@
 
 #[cfg(target_arch = "wasm32")]
 mod api;
+#[cfg(test)]
+mod embed_entry_tests;
+#[cfg(any(target_arch = "wasm32", test))]
+mod embed_messages;
 #[cfg(target_arch = "wasm32")]
 mod host;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -64,6 +70,10 @@ mod kept;
 mod local_fonts;
 #[cfg(target_arch = "wasm32")]
 mod pasted;
+#[cfg(any(target_arch = "wasm32", test))]
+mod pen;
+#[cfg(test)]
+mod pen_tests;
 #[cfg(test)]
 mod present_entry_tests;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -76,6 +86,8 @@ mod recovery;
 mod recovery_tests;
 #[cfg(any(target_arch = "wasm32", test))]
 mod saved_files;
+#[cfg(target_arch = "wasm32")]
+mod sound;
 #[cfg(target_arch = "wasm32")]
 mod web;
 #[cfg(any(target_arch = "wasm32", test))]
