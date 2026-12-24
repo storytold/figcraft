@@ -235,8 +235,9 @@ fn card_ui(ui: &mut Ui, t: &Tokens, pictures: &Pictures, r: Rect, i: usize, card
         a11y::button(&del, &tip);
         a11y::own_focus(&del);
         if resp.hovered() || resp.has_focus() || del.hovered() || del.has_focus() {
-            ui.painter().rect_filled(x, CornerRadius::same(5), if del.hovered() { t.hover } else { t.menu });
-            icons::paint(ui.painter(), x.shrink(3.0), Icon::Close, t.icon);
+            let bg = if del.hovered() || del.has_focus() { t.menu_hover } else { t.menu };
+            ui.painter().rect_filled(x, CornerRadius::same(5), bg);
+            icons::paint(ui.painter(), x.shrink(3.0), Icon::Close, t.menu_text);
         }
         if del.clicked() {
             return Some(Picked::Delete(own.to_string()));
