@@ -18,7 +18,7 @@ fn state_text(state: SaveState) -> &'static str {
         SaveState::Failing(Trouble::Other) => tr("Not saved, retrying"),
         SaveState::Failing(Trouble::StorageFull) => tr("Not saved: the browser's storage is full"),
         SaveState::Failing(Trouble::TooLarge) => tr("Not saved: the document is over 512 MB"),
-        SaveState::Failing(Trouble::TooManyImages) => tr("Not saved: more images than can be opened again"),
+        SaveState::Failing(Trouble::TooMuchContent) => tr("Not saved: more images, versions or branches than can be opened again"),
         SaveState::Failing(Trouble::NewerVersion) => tr("Not saved: a newer version is in use. Reload the page to get it"),
         SaveState::Conflict(Conflict::Changed) => tr("Not saved: changed in another tab"),
         SaveState::Conflict(Conflict::Removed) => tr("Not saved: removed in another tab"),

@@ -34,6 +34,7 @@ mod movie;
 #[cfg_attr(target_arch = "wasm32", path = "penpot_web.rs")]
 pub mod penpot;
 pub mod raw;
+mod read_back;
 pub mod rest;
 #[cfg_attr(target_arch = "wasm32", path = "sketch_web.rs")]
 pub mod sketch;
@@ -52,6 +53,7 @@ pub use image_store::{DEFAULT_ENCODED_CACHE_BYTES, ZipImageStore};
 #[cfg(not(target_arch = "wasm32"))]
 pub use images_beside::{IMAGES_BESIDE, ImagesBeside, join_images_beside, save_bytes_images_beside};
 pub use library::{is_valid_library_id, read_library, read_library_within};
+pub use read_back::reads_in_full;
 #[cfg(not(target_arch = "wasm32"))]
 pub use streaming_save::{collect_live_images, save_file_with_history};
 

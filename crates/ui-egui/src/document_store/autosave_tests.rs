@@ -763,7 +763,7 @@ fn a_document_the_page_could_not_open_again_is_not_stored_and_stays_unsaved() {
     too_many_images(page.s.docs[0].doc_mut());
     page.until_due();
     assert_eq!(store.saves_waiting(), 0, "a file that won't open again was on its way over the kept one");
-    assert_eq!(page.state(), SaveState::Failing(Trouble::TooManyImages));
+    assert_eq!(page.state(), SaveState::Failing(Trouble::TooMuchContent));
     assert!(!page.autosave.stored(), "closing the page must still ask");
     page.autosave.save_at_once_without_thumbnail(page.now);
     assert_eq!(store.saves_waiting(), 0);
@@ -773,6 +773,28 @@ fn a_document_the_page_could_not_open_again_is_not_stored_and_stays_unsaved() {
     page.save();
     assert_eq!(page.state(), SaveState::Saved);
     assert_eq!(store.pages_kept("u/d"), Some(4));
+}
+
+#[test]
+fn a_history_the_page_could_not_read_again_is_not_stored_and_stays_unsaved() {
+    let store = store_with_three_pages("u/d");
+    let mut page = Page::open(&store);
+    // Each version lists its images in the history's index, which passes what is read of one.
+    let mut doc = figcraft_doc::Document::new("Poster");
+    let image = figcraft_doc::ImageData::new(std::sync::Arc::new(vec![0]), 1, 1);
+    let listed = figcraft_format::MAX_VERSION_INDEX as usize / figcraft_format::MAX_VERSIONS / 128 + 1;
+    doc.images = (0..listed).map(|i| (format!("{i:0128}"), image.clone())).collect();
+    let doc = std::sync::Arc::new(doc);
+    let version = |i| figcraft_format::Version::new(format!("v{i}"), "Listed", "", 0, doc.clone());
+    page.s.docs[0].versions = (0..figcraft_format::MAX_VERSIONS).map(version).collect();
+    page.until_due();
+    assert_eq!(store.saves_waiting(), 0, "a file that won't open again was on its way over the kept one");
+    assert_eq!(page.state(), SaveState::Failing(Trouble::TooMuchContent));
+    assert!(!page.autosave.stored(), "closing the page must still ask");
+
+    page.s.docs[0].versions.truncate(1);
+    page.save();
+    assert_eq!(page.state(), SaveState::Saved);
 }
 
 #[test]

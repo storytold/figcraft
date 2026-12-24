@@ -14,7 +14,7 @@ const STATES: [SaveState; 9] = [
     SaveState::Failing(Trouble::Other),
     SaveState::Failing(Trouble::StorageFull),
     SaveState::Failing(Trouble::TooLarge),
-    SaveState::Failing(Trouble::TooManyImages),
+    SaveState::Failing(Trouble::TooMuchContent),
     SaveState::Failing(Trouble::NewerVersion),
     SaveState::Conflict(Conflict::Changed),
     SaveState::Conflict(Conflict::Removed),
