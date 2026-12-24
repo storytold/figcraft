@@ -99,6 +99,15 @@ fn xd_import_notes_reach_convert_export_render_and_run() {
     let info = bin().args(["info", "--json"]).arg(&saved).output().unwrap();
     let info = String::from_utf8_lossy(&info.stdout);
     assert!(info.contains(r#""Home""#) && !info.contains(r#""About""#), "{info}");
+    // A script step that saves over the source is refused too.
+    let source = std::fs::read(&input).unwrap();
+    let save = d.join("save.json");
+    std::fs::write(&save, serde_json::json!([{"command": "file.save", "params": {"path": input.to_str().unwrap()}}]).to_string()).unwrap();
+    let out = bin().arg("run").arg(&save).arg("--in").arg(&input).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("parts of this input weren't imported"), "{err}");
+    assert!(std::fs::read(&input).unwrap() == source, "the source is unchanged");
     // An output that is a link to the source would replace the only copy of "About".
     #[cfg(unix)]
     {

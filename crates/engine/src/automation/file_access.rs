@@ -625,9 +625,35 @@ pub fn network_refused() -> Option<String> {
 /// What a confined command that would reach the network says.
 pub const NETWORK_REFUSED: &str = "automation roots are set: commands don't reach the network (publishing, live sessions, team libraries, plugin directories, link previews and plugin web requests are off)";
 
+thread_local! {
+    static KEPT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+/// Run `f` with this thread's writes to `source` refused, also under another name for it (a link):
+/// for an input that was only read in part, which writing over would cut down to that part.
+pub fn keeping<R>(source: Option<&str>, f: impl FnOnce() -> R) -> R {
+    /// Puts the outer scope's file back, also when `f` panics.
+    struct Restore(Option<PathBuf>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let outer = self.0.take();
+            KEPT.with(|k| *k.borrow_mut() = outer);
+        }
+    }
+    let Some(source) = source else { return f() };
+    let _restore = Restore(KEPT.with(|k| k.replace(Some(PathBuf::from(source)))));
+    f()
+}
+
 /// The path to use for `access` to `path`: resolved when confined, else as given.
 pub fn allow(path: impl AsRef<Path>, access: Access) -> Result<PathBuf> {
     let path = path.as_ref();
+    if access == Access::Write && KEPT.with(|k| k.borrow().as_ref().is_some_and(|kept| same_file(kept, path))) {
+        return Err(EngineError::Other(format!(
+            "{} wasn't written: parts of this input weren't imported, and writing over it would delete them. Write to another path.",
+            shown(path)
+        )));
+    }
     match current() {
         Some(roots) => roots.check(path, access).map_err(EngineError::Other),
         None => Ok(path.to_path_buf()),

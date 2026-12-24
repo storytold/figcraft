@@ -645,13 +645,16 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
     // them reports work that was rolled back.
     let mut scope = BatchScope::new(&steps).map_err(|e| CliError::Failed(format!("{script}: {e}")))?;
     let mut failed_at = 0;
-    let outcome = s.grouped(&format!("run {script}"), |s| {
-        for (i, step) in steps.iter().enumerate() {
-            failed_at = i;
-            s.batch_step(&mut scope, &step.command, &step.params)?;
-            s.ui_requests.clear();
-        }
-        Ok(())
+    // A step's own save or export must not write over an input that was only read in part.
+    let outcome = figcraft_engine::file_access::keeping(input_over_budget, || {
+        s.grouped(&format!("run {script}"), |s| {
+            for (i, step) in steps.iter().enumerate() {
+                failed_at = i;
+                s.batch_step(&mut scope, &step.command, &step.params)?;
+                s.ui_requests.clear();
+            }
+            Ok(())
+        })
     });
     if let Err(e) = outcome {
         let cmd = steps.get(failed_at).map_or("", |step| step.command.as_str());
