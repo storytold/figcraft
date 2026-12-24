@@ -565,6 +565,12 @@ fn sized_own(n: &Node) -> bool {
     n.overrides.contains("size") || n.overrides.contains("resizing")
 }
 
+/// Every instance of main component `comp` (and of the components that hold those instances)
+/// follows it, as it does after an edit of the main.
+pub fn follow_main(doc: &mut Document, comp: NodeId) {
+    rebuild_instances(doc, &BTreeSet::from([comp]), None);
+}
+
 /// Rebuild every instance of `comps` (and of the components that hold those instances, and so on
 /// outwards), each outermost instance once, inner components first.
 pub(super) fn rebuild_instances(doc: &mut Document, comps: &BTreeSet<NodeId>, before: Option<&Document>) {

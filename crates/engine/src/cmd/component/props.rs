@@ -9,6 +9,7 @@ use super::{
     variant_conflicts, variant_name, variant_options, variant_props, variant_set,
 };
 use crate::components::{instance_prop_list, prop_list};
+use crate::params::opt_id;
 
 /// Whether instance `id` has a component property `name` that a `kind` variable can drive (a
 /// boolean property takes a boolean variable, a text property a string one, and a variant property
@@ -104,7 +105,7 @@ fn coerce(cmd: &str, doc: &Document, name: &str, def: &PropDef, v: &Value) -> Re
         },
         PropDef::InstanceSwap { .. } => match id_of(v).and_then(|c| main_of(doc, c)) {
             Some(c) => Ok(json!(c.0)),
-            None => Err(bad(cmd, format!("`{name}` takes a component id"))),
+            None => Err(crate::params::not_an_id(cmd, format!("`{name}` takes a component id"), v)),
         },
         PropDef::Variant { options, .. } => {
             let t = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
@@ -304,8 +305,9 @@ pub(super) fn add_prop_for(cmd: &str, s: &mut Session, p: &Value) -> Result<Valu
     }
     let owner = Owner::resolve(doc, target).ok_or_else(|| bad(cmd, "select a component, a component set or a layer inside a component"))?;
     // A layer selected inside the component gets bound to the new property.
-    let layer = id(p, "layer")
-        .or_else(|| (target != owner.id() && !matches!(doc.node(target).map(|n| &n.kind), Some(NodeKind::Component { .. }))).then_some(target));
+    let layer = if t.eq_ignore_ascii_case("slot") { opt_id(cmd, p, "layer")? } else { id(p, "layer") };
+    let layer =
+        layer.or_else(|| (target != owner.id() && !matches!(doc.node(target).map(|n| &n.kind), Some(NodeKind::Component { .. }))).then_some(target));
     let comps = owner.components(doc);
     let variants = match &owner {
         Owner::Set(s) => variant_options(doc, *s),
@@ -324,6 +326,10 @@ pub(super) fn add_prop_for(cmd: &str, s: &mut Session, p: &Value) -> Result<Valu
                 .unwrap_or_else(|| name.clone()),
         },
         "instanceswap" | "instance_swap" | "instance" => {
+            // Here `default` is a component; a text property's may well start with `$`.
+            if let Some(v) = get(p, "default") {
+                crate::params::refuse_guessed_ref(cmd, "default", v)?;
+            }
             let d = id(p, "default")
                 .or_else(|| match layer_node.as_ref().map(|n| &n.kind) {
                     Some(NodeKind::Instance { component, .. }) => Some(*component),
@@ -349,9 +355,10 @@ pub(super) fn add_prop_for(cmd: &str, s: &mut Session, p: &Value) -> Result<Valu
             s.set_selection(vec![set]);
             return Ok(json!({"id": set}));
         }
+        // Without a layer the slot is defined unassigned: `component.bindProperty` gives it a frame later.
         "slot" => {
-            if !layer_node.as_ref().is_some_and(|n| matches!(n.kind, NodeKind::Frame)) {
-                return Err(bad(cmd, "a slot is a frame inside the component: select one (or pass `layer`)"));
+            if layer_node.as_ref().is_some_and(|n| !matches!(n.kind, NodeKind::Frame)) {
+                return Err(bad(cmd, "a slot is a frame inside the component: select one, or the component to define the slot unassigned"));
             }
             PropDef::Slot { preferred: preferred_arg(cmd, doc, p)?, settings: SlotSettings::default() }
         }
