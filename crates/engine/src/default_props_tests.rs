@@ -117,8 +117,8 @@ fn new_text_takes_a_text_layers_defaults_and_shapes_keep_theirs() {
 }
 
 /// With New shapes use the selected layer's colour on (#3476), a shape drawn or clicked takes the
-/// selected layer's solid fill, over the default properties; with nothing selected, or a selection
-/// without a solid fill, it keeps the default; off, the selection changes nothing.
+/// selected layer's solid fill over the default properties, even after deselection (#3790).
+/// A selected layer without a solid fill keeps the default. Off, the selection changes nothing.
 #[test]
 fn new_shapes_take_the_selected_layers_color_when_the_preference_is_on() {
     fn drawn_fill(s: &mut Session, tool: ToolId, a: (f64, f64), b: (f64, f64)) -> Option<Color> {
@@ -141,12 +141,39 @@ fn new_shapes_take_the_selected_layers_color_when_the_preference_is_on() {
         ex(&mut s, "select.set", json!({"ids": [green]}));
         assert_eq!(drawn_fill(&mut s, tool, a, b), green_color, "{tool:?}");
     }
-    // Nothing selected, or a line (no fill): the defaults.
+    // Clearing the selection keeps the colour, but selecting a line (no fill) uses the defaults.
     ex(&mut s, "select.none", json!({}));
     let red_color = Some(Color::from_hex("#FF0000").unwrap());
-    assert_eq!(drawn_fill(&mut s, ToolId::Rectangle, (500.0, 0.0), (560.0, 60.0)), red_color);
+    assert_eq!(drawn_fill(&mut s, ToolId::Rectangle, (500.0, 0.0), (560.0, 60.0)), green_color);
     draw(&mut s, ToolId::Line, (600.0, 0.0), (700.0, 0.0));
     assert_eq!(drawn_fill(&mut s, ToolId::Rectangle, (600.0, 100.0), (660.0, 160.0)), red_color);
+}
+
+#[test]
+fn deselecting_remembers_the_edited_fill_only_in_this_document() {
+    let mut s = Session::new();
+    ex(&mut s, "pref.shapeColorFromSelection", json!({"on": true}));
+    let source = styled(&mut s);
+    ex(&mut s, "select.set", json!({"ids": [source]}));
+    ex(&mut s, "node.set", json!({"id": source, "props": {"fill": "#1276B880"}}));
+    let expected = node(&s, source).fills;
+    // Click the empty canvas. Even a second deselect must leave the colour available.
+    s.set_tool(ToolId::Move);
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::at(kind, 150.0, 150.0, 1.0)).unwrap();
+    }
+    assert!(s.selection().is_empty());
+    ex(&mut s, "select.none", json!({}));
+    let clicked = draw(&mut s, ToolId::Ellipse, (300.0, 0.0), (300.0, 0.0));
+    assert_eq!(node(&s, clicked).fills, expected);
+    ex(&mut s, "select.none", json!({}));
+    ex(&mut s, "pref.shapeColorFromSelection", json!({"on": false}));
+    let off = draw(&mut s, ToolId::Star, (400.0, 0.0), (460.0, 60.0));
+    assert_ne!(node(&s, off).fills, expected);
+    ex(&mut s, "pref.shapeColorFromSelection", json!({"on": true}));
+    ex(&mut s, "file.new", json!({}));
+    let other = draw(&mut s, ToolId::Rectangle, (0.0, 0.0), (60.0, 60.0));
+    assert_ne!(node(&s, other).fills, expected);
 }
 
 /// Default properties whose fill follows a colour variable or a paint style don't win the fill
