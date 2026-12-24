@@ -226,12 +226,16 @@ pub fn end(s: &mut Session) -> Result<()> {
 
 /// Insert layer `id` of `from`, its children too, into `doc` where `shown` has layer `text` (the
 /// text that took its place, which `doc` no longer holds): under its parent, at its place in the
-/// list and where it is on the canvas. Instances' copies of the text go, and their copies of the
-/// layer in `from`, overrides and all, come back in their place.
+/// list and where it is on the canvas. Instances follow their main, as they do after an edit of it
+/// (not an edit inside them, which their guard refuses): their copies of the layer in `from`,
+/// overrides and all, come back in place of their copies of the text, and instances made since
+/// take theirs from the main. Comments pinned to what comes back are pinned to it again.
 pub(crate) fn put_back(doc: &mut Document, from: &Document, id: NodeId, shown: &Document, text: NodeId) -> figcraft_doc::DocResult<()> {
     let t = shown.get(text)?;
     let Some(parent) = t.parent else { return Err(figcraft_doc::DocError::NoNode(text)) };
     insert_subtree(doc, from, id, parent, shown.index_in_parent(text), Some(t.transform))?;
+    let edited = doc.dirty().clone();
+    let mut back: BTreeSet<NodeId> = from.subtree(id).into_iter().collect();
     let text_copies = copies_of(doc, text);
     for c in copies_of(from, id) {
         let Some(under) = from.node(c).and_then(|n| n.parent).filter(|p| doc.contains(*p) && !doc.contains(c)) else { continue };
@@ -241,13 +245,37 @@ pub(crate) fn put_back(doc: &mut Document, from: &Document, id: NodeId, shown: &
             doc.remove(k)?;
         }
         insert_subtree(doc, from, c, under, at, None)?;
+        back.extend(from.subtree(c));
     }
-    for k in text_copies {
-        if doc.contains(k) {
-            doc.remove(k)?;
+    if let Some(main) = crate::components::owning_component(doc, id) {
+        crate::components::follow_main(doc, main);
+    }
+    doc.take_dirty();
+    doc.mark_dirty(edited);
+    pin_again(doc, from, &back);
+    Ok(())
+}
+
+/// Comments `from` pins to layers `back` (taken back from it), which their going left pinned to a
+/// layer above them or to the page ([`crate::cmd::comment::follow_anchors`]), pinned to them again
+/// as `from` has them. A comment pinned elsewhere since stays so.
+fn pin_again(doc: &mut Document, from: &Document, back: &BTreeSet<NodeId>) {
+    let pins: Vec<(usize, figcraft_doc::Comment)> = doc
+        .comments
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let was = from.comment(c.id)?;
+            let a = was.anchor.filter(|a| back.contains(a) && c.anchor != Some(*a))?;
+            let followed = doc.page_of(a) == Some(c.page) && c.anchor.is_none_or(|p| doc.ancestors(a).contains(&p));
+            followed.then(|| (i, figcraft_doc::Comment { x: was.x, y: was.y, anchor: was.anchor, area: was.area, ..c.clone() }))
+        })
+        .collect();
+    for (i, c) in pins {
+        if let Some(slot) = doc.comments.get_mut(i) {
+            *slot = c;
         }
     }
-    Ok(())
 }
 
 /// Insert layer `id` of `from`, its children too, into `doc` under `parent` at `at`, at

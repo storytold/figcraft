@@ -189,6 +189,8 @@ impl Session {
         let shown = ds.doc.clone();
         let origin = without_new_text(&it);
         let recorded = overlaps(before, &shown, &it.doc);
+        // The path new text took the place of, and the file it is given back from from now on.
+        let mut replaced = None;
         if recorded {
             // The edit changed what the typing changed (renamed the text being typed, or set the
             // text it made): the typing so far is a step before it, and goes on from after it.
@@ -201,12 +203,15 @@ impl Session {
             self.record(uid, label, before.clone(), it.selection.clone(), page);
         } else {
             // A gesture begun before new text took the place of a path (Text on a path) holds the
-            // path: the edit is carried onto it as made with the path where the text is.
+            // path: the edit is carried onto it as made with the path where the text is. The path
+            // is given back from there, with the copies the edit gave instances it made.
             let swap = it.edits_text.as_ref().and_then(|te| Some((te.id, te.replaced.clone()?)));
             let start = match swap.filter(|(t, (path, _))| !it.doc.contains(*t) && it.doc.contains(*path)) {
                 Some((t, (path, from))) => {
                     let as_path = |d: &Arc<Document>| path_back(d, t, path, &from, d).unwrap_or_else(|| d.clone());
-                    carried(&as_path(before), &as_path(&shown), &it.doc, page)
+                    let start = carried(&as_path(before), &as_path(&shown), &it.doc, page);
+                    replaced = start.contains(path).then(|| (path, start.clone()));
+                    start
                 }
                 None => carried(before, &shown, &it.doc, page),
             };
@@ -219,9 +224,10 @@ impl Session {
         }
         if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) {
             ds.doc = shown;
-            if recorded {
-                for te in [ds.text_edit.as_mut(), it.edits_text.as_mut()].into_iter().flatten() {
-                    te.created = false;
+            for te in [ds.text_edit.as_mut(), it.edits_text.as_mut()].into_iter().flatten() {
+                te.created &= !recorded;
+                if replaced.is_some() {
+                    te.replaced.clone_from(&replaced);
                 }
             }
             ds.interaction = Some(it);
@@ -666,13 +672,15 @@ impl Session {
                     let typing = saved.interaction.as_ref().filter(|b| at_root && b.edits_text.is_some());
                     let goes_on = ds.interaction.as_ref().is_some_and(|it| typing.is_some_and(|b| Arc::ptr_eq(&b.doc, &it.doc)));
                     let left = at_root && left_text_session(ds);
+                    // The session from before the group is the one left open, not one the group
+                    // began after ending that one itself.
+                    let left_open = left && (goes_on || typing.zip(ds.interaction.as_ref()).is_some_and(|(b, it)| same_session(b, it)));
                     if left {
                         ds.interaction = None;
                     }
                     let begun = at_root && !goes_on && ds.interaction.as_ref().is_some_and(|it| it.edits_text.is_some());
                     if let Some(b) = typing.filter(|_| left || !goes_on) {
-                        // Not left open: the group ended the session itself.
-                        typed.push((saved.uid, b.clone(), saved.doc.clone(), saved.page, !left));
+                        typed.push((saved.uid, b.clone(), saved.doc.clone(), saved.page, !left_open));
                     }
                     if !Arc::ptr_eq(&saved.doc, &ds.doc) && (ds.interaction.is_none() || begun) {
                         let doc = crate::fonts::fitted(&saved.doc, &stand_ins);
@@ -937,6 +945,11 @@ fn without_new_text(it: &Interaction) -> Arc<Document> {
 /// The editing session of a text is still open while that text is no longer edited.
 fn left_text_session(ds: &DocState) -> bool {
     ds.text_edit.is_none() && ds.interaction.as_ref().is_some_and(|it| it.edits_text.is_some())
+}
+
+/// Gestures `a` and `b` hold the same text editing session.
+fn same_session(a: &Interaction, b: &Interaction) -> bool {
+    a.edits_text.as_ref().zip(b.edits_text.as_ref()).is_some_and(|(a, b)| a.editing_session == b.editing_session)
 }
 
 /// The step undo or redo of one page takes (see [`pick_for_page`]).

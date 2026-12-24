@@ -383,32 +383,37 @@ fn a_batch_that_moves_empty_text_on_a_path_gives_the_path_back_where_it_left_the
     }
 }
 
-/// Empty text on a path, left by a batch that ends the edit and then deletes the path it gave back:
-/// the deletion stays, and undo brings the path back and redo deletes it again (#3925).
+/// Empty text on a path, left by a batch that ends the edit and then deletes the path it gave back,
+/// also when the batch then edits another text and leaves it: the deletion stays, and undo brings
+/// the path back and redo deletes it again (#3925).
 #[test]
 fn a_batch_that_deletes_the_path_empty_text_gave_back_keeps_it_deleted() {
-    let mut s = Session::new();
-    let v = id(s.execute("vector.create", &json!({"path": "M0 0 L200 0", "x": 40, "y": 100})).unwrap());
-    s.set_tool(crate::tools::ToolId::TextOnPath);
-    click(&mut s, 90.0, 103.0);
-    let t = editing(&s).expect("typing starts on the path");
-    let batch = json!({"commands": [
-        {"command": "text.edit.end", "params": {}},
-        {"command": "edit.delete", "params": {"ids": [v]}},
-    ]});
-    s.execute("command.batch", &batch).unwrap();
-    assert!(editing(&s).is_none() && s.ds().unwrap().interaction.is_none(), "editing ended");
-    let path = |s: &Session| {
-        let doc = s.doc().unwrap();
-        assert_eq!(doc.validate(), Vec::<String>::new());
-        assert!(doc.node(t).is_none(), "the empty text is gone");
-        doc.node(v).is_some()
-    };
-    assert!(!path(&s), "the deletion stays");
-    s.undo().unwrap();
-    assert!(path(&s), "undo brings the path back");
-    s.redo().unwrap();
-    assert!(!path(&s), "redo deletes it again");
+    for other in [false, true] {
+        let mut s = Session::new();
+        let there = id(s.execute("text.create", &json!({"text": "There", "x": 500, "y": 500})).unwrap());
+        let v = id(s.execute("vector.create", &json!({"path": "M0 0 L200 0", "x": 40, "y": 100})).unwrap());
+        s.set_tool(crate::tools::ToolId::TextOnPath);
+        click(&mut s, 90.0, 103.0);
+        let t = editing(&s).expect("typing starts on the path");
+        let mut commands = vec![json!({"command": "text.edit.end", "params": {}}), json!({"command": "edit.delete", "params": {"ids": [v]}})];
+        if other {
+            commands.push(json!({"command": "text.edit.begin", "params": {"id": there}}));
+            commands.push(json!({"command": "select.none", "params": {}}));
+        }
+        s.execute("command.batch", &json!({"commands": commands})).unwrap();
+        assert!(editing(&s).is_none() && s.ds().unwrap().interaction.is_none(), "{other}: editing ended");
+        let path = |s: &Session| {
+            let doc = s.doc().unwrap();
+            assert_eq!(doc.validate(), Vec::<String>::new(), "{other}");
+            assert!(doc.node(t).is_none(), "{other}: the empty text is gone");
+            doc.node(v).is_some()
+        };
+        assert!(!path(&s), "{other}: the deletion stays");
+        s.undo().unwrap();
+        assert!(path(&s), "{other}: undo brings the path back");
+        s.redo().unwrap();
+        assert!(!path(&s), "{other}: redo deletes it again");
+    }
 }
 
 /// An agent sends a layer behind empty text being put on a path, then the text is left, also with
@@ -526,11 +531,12 @@ fn deleting_the_frame_or_page_of_empty_text_on_a_path_keeps_the_file_sound() {
 }
 
 /// Text put on a path in a main component and left empty, by a click on the canvas or the end
-/// command: the instance's copy of the path comes back as it was, its own fill too, without an
-/// undo step (#3925).
+/// command, also after an agent renamed the text: the instance's copy of the path comes back as it
+/// was, its own fill too, without an undo step of its own when nothing else made one (#3925).
 #[test]
 fn empty_text_on_a_main_components_path_keeps_the_instances_override() {
-    for command in [false, true] {
+    for (command, renamed) in [(false, false), (true, false), (false, true), (true, true)] {
+        let case = format!("{command}, {renamed}");
         let mut s = Session::new();
         let f = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 300})).unwrap());
         let v = id(s.execute("vector.create", &json!({"path": "M0 0 L200 0", "x": 40, "y": 100, "parent": f})).unwrap());
@@ -543,22 +549,105 @@ fn empty_text_on_a_main_components_path_keeps_the_instances_override() {
         assert!(was.overrides.contains("fills"));
         s.set_tool(crate::tools::ToolId::TextOnPath);
         click(&mut s, 90.0, 103.0);
-        assert!(editing(&s).is_some() && s.doc().unwrap().node(v).is_none(), "{command}: the text took the path's place");
+        let t = editing(&s).expect("typing starts on the path");
+        assert!(s.doc().unwrap().node(v).is_none(), "{case}: the text took the path's place");
+        if renamed {
+            s.execute_as(Some("Claude"), "node.set", &json!({"id": t, "props": {"name": "Agent's"}})).unwrap();
+        }
         if command {
             s.execute("text.edit.end", &json!({})).unwrap();
         } else {
             click(&mut s, 900.0, 900.0);
         }
-        assert!(editing(&s).is_none(), "{command}: editing ended");
-        assert_eq!(s.undo_labels(100).len(), steps, "{command}: no undo step");
+        assert!(editing(&s).is_none(), "{case}: editing ended");
+        let own_copy = |s: &Session| {
+            let doc = s.doc().unwrap();
+            assert_eq!(doc.validate(), Vec::<String>::new(), "{case}");
+            assert!(doc.node(v).is_some() && doc.node(t).is_none(), "{case}: the path is back");
+            assert_eq!(copy(s), Some(c), "{case}: the instance's own copy is back");
+            let n = doc.node(c).unwrap();
+            assert!(n.fills == was.fills && n.overrides.contains("fills"), "{case}: with its own fill");
+        };
+        own_copy(&s);
+        // The text put on the path, the agent's rename and the path given back are steps once the
+        // rename made the text one a step holds.
+        let added = if renamed { 3 } else { 0 };
+        assert_eq!(s.undo_labels(100).len(), steps + added, "{case}: undo steps");
+        for _ in 0..added {
+            s.undo().unwrap();
+        }
+        own_copy(&s);
+        for _ in 0..added {
+            s.redo().unwrap();
+        }
+        own_copy(&s);
         // A later edit of the main rebuilds its instance.
         s.execute("node.set", &json!({"id": v, "props": {"name": "Line"}})).unwrap();
-        let doc = s.doc().unwrap();
-        assert_eq!(doc.validate(), Vec::<String>::new(), "{command}");
-        assert_eq!(copy(&s), Some(c), "{command}: the instance's own copy is back");
-        let n = s.doc().unwrap().node(c).unwrap();
-        assert!(n.fills == was.fills && n.overrides.contains("fills"), "{command}: with its own fill");
+        own_copy(&s);
     }
+}
+
+/// An agent makes another instance of a main component while empty text is put on the main's
+/// path, then the text is left by a click on the canvas: every instance has its copy of the path
+/// back, the new one too, also through undo and redo (#3925).
+#[test]
+fn empty_text_on_a_main_components_path_gives_the_path_back_to_new_instances() {
+    let mut s = Session::new();
+    let f = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 300})).unwrap());
+    let v = id(s.execute("vector.create", &json!({"path": "M0 0 L200 0", "x": 40, "y": 100, "parent": f})).unwrap());
+    let comp = id(s.execute("component.create", &json!({"ids": [f]})).unwrap());
+    let first = id(s.execute("instance.create", &json!({"component": comp, "x": 400, "y": 0})).unwrap());
+    s.set_tool(crate::tools::ToolId::TextOnPath);
+    click(&mut s, 90.0, 103.0);
+    let t = editing(&s).expect("typing starts on the path");
+    let second = id(s.execute_as(Some("Claude"), "instance.create", &json!({"component": comp, "x": 800, "y": 0})).unwrap());
+    let steps = s.undo_labels(100).len();
+    click(&mut s, 900.0, 900.0);
+    assert!(editing(&s).is_none(), "editing ended");
+    assert_eq!(s.undo_labels(100).len(), steps, "no undo step besides the agent's");
+    let copies = |s: &Session, inst: NodeId| {
+        let doc = s.doc().unwrap();
+        let sources: Vec<_> = doc.subtree(inst).into_iter().filter_map(|n| doc.node(n).and_then(|n| n.source)).collect();
+        (sources.contains(&v), sources.contains(&t))
+    };
+    let check = |s: &Session, made: bool| {
+        let doc = s.doc().unwrap();
+        assert_eq!(doc.validate(), Vec::<String>::new(), "{made}");
+        assert!(doc.node(v).is_some() && doc.node(t).is_none(), "{made}: the path is back");
+        assert_eq!(copies(s, first), (true, false), "{made}: the first instance copies the path");
+        assert_eq!(doc.node(second).is_some(), made, "{made}: the agent's instance");
+        if made {
+            assert_eq!(copies(s, second), (true, false), "the agent's instance copies the path");
+        }
+    };
+    check(&s, true);
+    s.undo().unwrap();
+    check(&s, false);
+    s.redo().unwrap();
+    check(&s, true);
+}
+
+/// A comment pinned to a path, then text put on the path and left empty: the comment stays pinned
+/// to the path where it was, without an undo step, and goes with the path when it moves (#3925).
+#[test]
+fn empty_text_on_a_path_keeps_the_comments_pinned_to_it() {
+    let mut s = Session::new();
+    let v = id(s.execute("vector.create", &json!({"path": "M0 0 L200 0", "x": 40, "y": 100})).unwrap());
+    let c = s.execute("comment.add", &json!({"x": 140, "y": 100, "text": "On the line", "anchor": v})).unwrap()["id"].as_u64().unwrap();
+    let pin = |s: &Session| s.doc().unwrap().comment(c).cloned().unwrap();
+    let (was, steps) = (pin(&s), s.undo_labels(100).len());
+    assert_eq!(was.anchor, Some(v));
+    s.set_tool(crate::tools::ToolId::TextOnPath);
+    click(&mut s, 90.0, 103.0);
+    assert!(editing(&s).is_some() && s.doc().unwrap().node(v).is_none(), "the text took the path's place");
+    click(&mut s, 900.0, 900.0);
+    assert!(editing(&s).is_none() && s.doc().unwrap().node(v).is_some(), "the path is back");
+    assert_eq!(pin(&s), was, "the comment is pinned to the path as it was");
+    assert_eq!(s.undo_labels(100).len(), steps, "no undo step");
+    let at = pin(&s).position(s.doc().unwrap());
+    s.execute("node.set", &json!({"id": v, "props": {"x": 140}})).unwrap();
+    let moved = pin(&s).position(s.doc().unwrap());
+    assert!((moved.0 - at.0 - 100.0).abs() < 1e-6 && (moved.1 - at.1).abs() < 1e-6, "the comment goes with the path: {at:?} → {moved:?}");
 }
 
 /// Text put on a path and left empty by going to another page, by editing a text there, or by
