@@ -97,9 +97,21 @@ pub enum BoardItem {
         #[serde(default)]
         language: CodeLanguage,
     },
-    /// A card for a web page: a frame holding the page's picture (when it has one), title and
-    /// site, laid out top to bottom.
-    Link { url: String },
+    /// A card for a web page: a frame holding the page's picture (when it has one), title, one
+    /// line of description (when it has one) and site, laid out top to bottom.
+    Link {
+        url: String,
+        /// The layers the card made for them: what a refreshed preview rewrites, whatever they
+        /// are named and wherever they sit, leaving what else is put inside (copies of them too).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<NodeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<NodeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        site: Option<NodeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        picture: Option<NodeId>,
+    },
     /// A strip of washi tape: a see-through frame holding its zigzag-ended outline and its print
     /// (vectors), turned to run from where it was started to where it was ended.
     Tape {
@@ -175,8 +187,8 @@ impl BoardItem {
         }
     }
 
-    /// Point the layers this object refers to (a connector's ends, a label's connector, the object
-    /// a stamp or sticker sits on) at their copies in `map`; a connector's or label's others stay,
+    /// Point the layers this object refers to (a connector's ends, a tape's or link card's parts,
+    /// a label's connector, the object a stamp or sticker sits on) at their copies in `map`; a connector's or label's others stay,
     /// and a stamp or sticker whose object wasn't copied sits on nothing (its object isn't among
     /// the copies).
     pub fn remap(&mut self, map: &std::collections::BTreeMap<NodeId, NodeId>) {
@@ -201,13 +213,8 @@ impl BoardItem {
             BoardItem::MindNode { kept_hidden, .. } => {
                 *kept_hidden = kept_hidden.iter().filter_map(|k| map.get(k).copied()).collect();
             }
-            BoardItem::Tape { outline, print, .. } => {
-                for part in [outline, print].into_iter().flatten() {
-                    if let Some(m) = map.get(part) {
-                        *part = *m;
-                    }
-                }
-            }
+            BoardItem::Tape { outline, print, .. } => remap_parts([outline, print], map),
+            BoardItem::Link { title, description, site, picture, .. } => remap_parts([title, description, site, picture], map),
             _ => {}
         }
     }
@@ -1222,4 +1229,13 @@ pub struct Connector {
     /// A mind map's branch: `from` is the parent, `to` the child. The map's shape is read from these.
     #[serde(default, skip_serializing_if = "crate::node::is_default")]
     pub branch: bool,
+}
+
+/// Point each of an object's parts that was copied at its copy.
+fn remap_parts<const N: usize>(parts: [&mut Option<NodeId>; N], map: &std::collections::BTreeMap<NodeId, NodeId>) {
+    for part in parts.into_iter().flatten() {
+        if let Some(m) = map.get(part) {
+            *part = *m;
+        }
+    }
 }
