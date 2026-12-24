@@ -897,7 +897,7 @@ fn overflow_button(ui: &mut Ui, t: &Tokens, r: Rect, salt: &str, label: &'static
 /// Only the free space between `from_x` and `to_x` drags the window (a full-bar drag target would
 /// steal tab drags); double click maximizes.
 pub(crate) fn drag_free_space(ui: &mut Ui, rect: Rect, from_x: f32, to_x: f32) {
-    if from_x >= to_x {
+    if from_x >= to_x || full_screen(ui.ctx()) {
         return;
     }
     let free = Rect::from_min_max(pos2(from_x, rect.min.y), pos2(to_x, rect.max.y));
@@ -909,6 +909,14 @@ pub(crate) fn drag_free_space(ui: &mut Ui, rect: Rect, from_x: f32, to_x: f32) {
         let max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
     }
+}
+
+/// A full-screen window keeps the whole screen: its bar neither moves nor maximizes it. A drag of
+/// the bar hands the move to the system, which on Windows moves a full-screen window off its
+/// screen's corner (it is only put back when it changes screens), with the desktop showing beside
+/// it (#3141).
+pub(crate) fn full_screen(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.viewport().fullscreen.unwrap_or(false))
 }
 
 /// Closes tab `i`: with unsaved changes it asks first (Don't Save / Cancel / Save), and Alt held
