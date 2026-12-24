@@ -285,6 +285,7 @@ impl Session {
     fn execute_one(&mut self, id: &str, params: &Value) -> Result<Value> {
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
         crate::cmd::refuse_unknown_params(id, params)?;
+        crate::params::refuse_guessed_refs(id, params)?;
         // Polling for panel changes must not commit a gesture or dismiss a temporary preview.
         if id == "plugin.event" && params["changes"] == true && self.ds().is_ok_and(crate::plugins::defer_panel_events) {
             return Ok(Value::Null);

@@ -1135,6 +1135,27 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// The script `run --help` shows is one that runs, and its second step uses the first.
+    #[test]
+    fn the_run_help_example_runs() {
+        let mut cli = <crate::args::Cli as clap::CommandFactory>::command();
+        let help = cli.find_subcommand_mut("run").unwrap().render_help().to_string();
+        let example = &help[help.find("\n[\n").unwrap()..=help.rfind(']').unwrap()];
+        let dir = temp_dir("run-help");
+        let script = dir.join("script.json");
+        std::fs::write(&script, example).unwrap();
+        let out = dir.join("out.figcraft");
+        assert_eq!(run_script(script.to_str().unwrap(), None, Some(out.to_str().unwrap()), false, io!()).unwrap(), 0);
+
+        let mut s = Session::empty();
+        s.execute("file.open", &json!({"path": out.to_str().unwrap()})).unwrap();
+        let doc = s.doc().unwrap();
+        let top = doc.node(s.page().unwrap()).unwrap().children.clone();
+        assert_eq!(top.len(), 1);
+        assert_eq!(doc.node(top[0]).unwrap().children.len(), 1, "the rectangle went inside the frame");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Two steps with one name fail before anything runs.
     #[test]
     fn a_script_with_a_name_twice_runs_nothing() {

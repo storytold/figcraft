@@ -92,7 +92,118 @@ pub fn id(p: &Value, key: &str) -> Option<NodeId> {
 }
 
 pub fn req_id(cmd: &str, p: &Value, key: &str) -> Result<NodeId> {
-    id(p, key).ok_or_else(|| bad(cmd, format!("`{key}` must be a node id")))
+    match get(p, key) {
+        Some(v) => id_of(v).ok_or_else(|| not_an_id(cmd, format!("`{key}` must be a node id"), v)),
+        None => Err(bad(cmd, format!("`{key}` must be a node id"))),
+    }
+}
+
+/// A string that looks like a guessed reference to an earlier step (`"$0"`, `"$prev"`).
+fn is_guessed_ref(v: &Value) -> bool {
+    matches!(v, Value::String(s) if s.starts_with('$'))
+}
+
+pub(crate) const REF_HINT: &str = ". To use an earlier step's result, name that step with \"as\": \"name\" and pass";
+
+/// Whether a layer id nested in `v` (an action's `dest`, a paint slot's `id`) is a guessed
+/// reference. The depth is bounded by the JSON parser's.
+fn has_guessed_ref(v: &Value) -> bool {
+    match v {
+        Value::Array(a) => a.iter().any(has_guessed_ref),
+        Value::Object(o) => o.iter().any(|(k, v)| (matches!(k.as_str(), "id" | "dest") && is_guessed_ref(v)) || has_guessed_ref(v)),
+        _ => false,
+    }
+}
+
+/// Params that hold a layer id, except where [`names_something_else`].
+const ID_KEYS: [&str; 8] = ["id", "parent", "layer", "frame", "page", "within", "mobile", "tablet"];
+/// The same for lists of layer ids.
+const ID_LIST_KEYS: [&str; 4] = ["ids", "targets", "marked", "closeGaps"];
+
+/// Commands whose `key` is not a layer id: a comment's, a library's, a category's name (which may
+/// well start with `$`), or `selection.*`'s paint slots.
+fn names_something_else(cmd: &str, key: &str) -> bool {
+    let is = |prefixes: &[&str]| prefixes.iter().any(|p| cmd.starts_with(p));
+    // Their `id` is a layer's, unlike the rest of `collab.*` and `library.*`.
+    if matches!(cmd, "collab.embedCode" | "library.applyStyle" | "library.bindVariable" | "library.setVariableMode") {
+        return false;
+    }
+    match key {
+        "id" => is(&[
+            "annotation.editCategory",
+            "annotation.removeCategory",
+            "branch.",
+            "collab.",
+            "comment.",
+            "library.",
+            "motion.audio",
+            "motion.clipDelete",
+            "motion.clipUpdate",
+            "plugin.",
+            "pref.",
+            "template.",
+            "version.",
+            "window.",
+        ]),
+        "ids" => {
+            is(&["comment.", "design.configure", "library.acceptUpdates", "library.publish", "variable.copy", "variable.export", "variable.move"])
+        }
+        "targets" => is(&["selection."]),
+        _ => false,
+    }
+}
+
+/// Params of some commands that hold a layer id (or a list of them) under another name.
+fn other_id_keys(cmd: &str) -> (&'static [&'static str], &'static [&'static str]) {
+    match cmd {
+        "style.create" | "style.update" => (&["from"], &[]),
+        "text.onPath" => (&["text", "path"], &[]),
+        "measure.distances" => (&["to"], &[]),
+        "comment.add" | "comment.move" => (&["anchor"], &[]),
+        "arrange.spacing" => (&[], &["between"]),
+        _ if cmd.starts_with("proto.") => (&["start", "dest"], &[]),
+        _ if cmd.starts_with("component.") => (&[], &["preferred"]),
+        _ if cmd.starts_with("library.") => (&[], &["pages"]),
+        _ => (&[], &[]),
+    }
+}
+
+/// Refuse a guessed reference in `v`, where one layer id belongs.
+pub(crate) fn refuse_guessed_ref(cmd: &str, key: &str, v: &Value) -> Result<()> {
+    if is_guessed_ref(v) { Err(not_an_id(cmd, format!("`{key}` must be a node id"), v)) } else { Ok(()) }
+}
+
+/// Refuse a guessed reference in an id param before the command runs: many commands take an id
+/// they can't read as left out, and would act on the selection or the page instead.
+pub(crate) fn refuse_guessed_refs(cmd: &str, p: &Value) -> Result<()> {
+    let (more, more_lists) = other_id_keys(cmd);
+    let ours = |key: &&str| !names_something_else(cmd, key);
+    for key in ID_KEYS.iter().copied().filter(ours).chain(more.iter().copied()) {
+        if let Some(v) = get(p, key) {
+            refuse_guessed_ref(cmd, key, v)?;
+        }
+    }
+    for key in ID_LIST_KEYS.iter().copied().filter(ours).chain(more_lists.iter().copied()) {
+        match get(p, key) {
+            Some(Value::Array(a)) => {
+                if let Some(v) = a.iter().find(|v| is_guessed_ref(v)) {
+                    return Err(not_an_id(cmd, format!("`{key}`: every entry must be a node id"), v));
+                }
+            }
+            Some(v) if is_guessed_ref(v) => {
+                return Err(bad(cmd, format!("`{key}` must be an array (got {}){REF_HINT} [{{\"$ref\": \"name\"}}]", shown(v))));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The error for `v` where one layer id belongs: `what` is wrong, the value, and for a guessed
+/// reference how a step really uses an earlier result.
+pub(crate) fn not_an_id(cmd: &str, what: impl std::fmt::Display, v: &Value) -> EngineError {
+    let hint = if is_guessed_ref(v) { format!("{REF_HINT} {{\"$ref\": \"name\"}}") } else { String::new() };
+    bad(cmd, format!("{what} (got {}){hint}", shown(v)))
 }
 
 /// The offending value for an error message, cut to a few dozen characters so a huge param
@@ -113,7 +224,7 @@ pub(crate) fn shown(v: &Value) -> String {
 pub fn opt_id(cmd: &str, p: &Value, key: &str) -> Result<Option<NodeId>> {
     match get(p, key) {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => id_of(v).map(Some).ok_or_else(|| bad(cmd, format!("`{key}` must be a node id (got {})", shown(v)))),
+        Some(v) => id_of(v).map(Some).ok_or_else(|| not_an_id(cmd, format!("`{key}` must be a node id"), v)),
     }
 }
 
@@ -282,7 +393,11 @@ pub fn blend(p: &Value, key: &str) -> Option<BlendMode> {
 pub fn parse<T: serde::de::DeserializeOwned>(cmd: &str, p: &Value, key: &str) -> Result<Option<T>> {
     match get(p, key) {
         None => Ok(None),
-        Some(v) => serde_json::from_value(v.clone()).map(Some).map_err(|e| bad(cmd, format!("`{key}`: {e}"))),
+        Some(v) => serde_json::from_value(v.clone()).map(Some).map_err(|e| {
+            // Only once it failed: an action's `dest` may be a frame's name, `$` and all.
+            let hint = if has_guessed_ref(v) { format!("{REF_HINT} {{\"$ref\": \"name\"}}") } else { String::new() };
+            bad(cmd, format!("`{key}`: {e}{hint}"))
+        }),
     }
 }
 
