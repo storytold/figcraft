@@ -99,6 +99,24 @@ fn xd_import_notes_reach_convert_export_render_and_run() {
     let info = bin().args(["info", "--json"]).arg(&saved).output().unwrap();
     let info = String::from_utf8_lossy(&info.stdout);
     assert!(info.contains(r#""Home""#) && !info.contains(r#""About""#), "{info}");
+    // An output that is a link to the source would replace the only copy of "About".
+    #[cfg(unix)]
+    {
+        let alias = d.join("alias.json");
+        std::os::unix::fs::symlink(&input, &alias).unwrap();
+        let source = std::fs::read(&input).unwrap();
+        let mut convert = bin();
+        convert.arg("convert").arg(&input).arg(&alias).arg("--in-place");
+        let mut run = bin();
+        run.arg("run").arg(&script).arg("--in").arg(&input).arg("--out").arg(&alias).arg("--in-place");
+        for mut cmd in [convert, run] {
+            let out = cmd.output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{err}");
+            assert!(err.contains("wasn't written: parts of"), "{err}");
+            assert!(std::fs::read(&input).unwrap() == source, "the source is unchanged");
+        }
+    }
     let _ = std::fs::remove_dir_all(d);
 }
 

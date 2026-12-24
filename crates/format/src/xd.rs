@@ -59,6 +59,9 @@ const MAX_TOTAL: u64 = 1 << 30;
 const MAX_JSON: u64 = 256 << 20;
 /// Most JSON values (containers and members) all parsed members may hold together.
 const MAX_JSON_VALUES: usize = 4_000_000;
+/// The note on an import that left a part of the file out because of [`MAX_JSON_VALUES`], so a
+/// caller can refuse to write the partial document over the file.
+pub const OVER_BUDGET_NOTE: &str = "parts of the file were left out: its JSON structure exceeds the import value budget";
 const MAX_NOTES: usize = 100;
 /// Longest SVG path data read for one shape.
 const MAX_PATH: usize = 4 << 20;
@@ -85,7 +88,7 @@ pub fn import(bytes: &[u8], name: &str) -> Result<(Document, Vec<String>), Forma
     if !zip.read("mimetype", 256).ok().flatten().is_some_and(|m| m.starts_with(MIME)) {
         return Err(corrupt("not an XD file (no XD project type in `mimetype`)"));
     }
-    let mut json_values = MAX_JSON_VALUES;
+    let mut json_values = JsonBudget { left: MAX_JSON_VALUES, exceeded: false };
     let manifest = read_json(&mut zip, "manifest", &mut json_values)?.ok_or_else(|| corrupt("the file has no `manifest`"))?;
     let mut warnings = Vec::new();
     let resources = match read_json(&mut zip, "resources/graphics/graphicContent.agc", &mut json_values) {
@@ -151,6 +154,10 @@ pub fn import(bytes: &[u8], name: &str) -> Result<(Document, Vec<String>), Forma
     let (doc, more) = crate::rest::import_with_networks_plain(&json, &images, Vec::new(), max_nodes)?;
     let mut warnings = cx.warnings;
     warnings.extend(more);
+    // Past `MAX_NOTES` too: this one decides whether the file may be written over.
+    if json_values.exceeded {
+        warnings.push(OVER_BUDGET_NOTE.to_string());
+    }
     Ok((doc, warnings))
 }
 
@@ -898,10 +905,16 @@ fn argb_color(v: u64) -> Value {
     json!({"r": ch(16), "g": ch(8), "b": ch(0), "a": ch(24)})
 }
 
-/// Read a JSON member, refusing it before serde builds its tree when it would take `values` (the
-/// import-wide budget) below zero. Outside strings each container, comma and colon covers at least
+/// The JSON values the members still to parse may hold, and whether one was refused for holding more.
+struct JsonBudget {
+    left: usize,
+    exceeded: bool,
+}
+
+/// Read a JSON member, refusing it before serde builds its tree when it would take `budget` (the
+/// import-wide one) below zero. Outside strings each container, comma and colon covers at least
 /// one value or key, and the root counts one, so this overestimates; serde still checks the syntax.
-fn read_json(zip: &mut craft_zip::Archive<'_>, name: &str, values: &mut usize) -> Result<Option<Value>, FormatError> {
+fn read_json(zip: &mut craft_zip::Archive<'_>, name: &str, budget: &mut JsonBudget) -> Result<Option<Value>, FormatError> {
     let Some(bytes) = zip.read(name, MAX_JSON).map_err(|e| corrupt(e.to_string()))? else { return Ok(None) };
     let (mut count, mut quoted, mut escaped) = (1_usize, false, false);
     for &byte in &bytes {
@@ -919,10 +932,11 @@ fn read_json(zip: &mut craft_zip::Archive<'_>, name: &str, values: &mut usize) -
             count += 1;
         }
     }
-    if count > *values {
+    if count > budget.left {
+        budget.exceeded = true;
         return Err(corrupt(format!("{name}: JSON structure exceeds import value budget")));
     }
-    *values -= count;
+    budget.left -= count;
     serde_json::from_slice(&bytes).map(Some).map_err(|e| corrupt(format!("{name}: {e}")))
 }
 

@@ -349,6 +349,7 @@ fn a_damaged_links_file_is_a_note() {
 fn a_links_file_over_the_budget_is_a_note() {
     let (doc, warnings) = import(&linked(json!({"pad": vec![0; super::MAX_JSON_VALUES]})), "Proto").unwrap();
     assert!(warnings.iter().any(|w| w.contains("prototype links") && w.contains("value budget")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w == super::OVER_BUDGET_NOTE), "{warnings:?}");
     named(&doc, "Go");
 }
 
@@ -527,6 +528,7 @@ fn shared_resources_over_the_budget_are_skipped_with_a_note() {
     let part = super::MAX_JSON_VALUES * 3 / 8;
     let (doc, warnings) = import(&padded_archive(part * 2, part, 0), "design.xd").unwrap();
     assert!(warnings.iter().any(|w| w.contains("shared colors")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w == super::OVER_BUDGET_NOTE), "{warnings:?}");
     assert!(doc.nodes().any(|n| n.name == "Home"), "the artboards still open");
 }
 
@@ -537,4 +539,7 @@ fn json_members_draw_on_one_budget() {
     assert!(!warnings.iter().any(|w| w.contains("shared colors")), "{warnings:?}");
     assert!(warnings.iter().any(|w| w.contains("damaged were skipped")), "the artboard past the shared budget is skipped: {warnings:?}");
     assert!(!doc.nodes().any(|n| n.name == "Home"));
+    assert!(warnings.iter().any(|w| w == super::OVER_BUDGET_NOTE), "{warnings:?}");
+    let (_, warnings) = import(&padded_archive(part, part, 0), "design.xd").unwrap();
+    assert!(!warnings.iter().any(|w| w == super::OVER_BUDGET_NOTE), "{warnings:?}");
 }

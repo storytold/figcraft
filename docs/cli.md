@@ -316,7 +316,7 @@ frames, one page each), `.fig` (the whole file, experimental, as `export --forma
 (a board, experimental, as `export --format jam`), `.penpot`
 (the whole file as a Penpot 2.x archive, as `export --format penpot`).
 
-When `convert`, `export`, `render` or `run --in` reads a `.penpot` or `.xd` file, import warnings are printed to stderr as `note:` lines.
+When `convert`, `export`, `render` or `run --in` reads a `.penpot` or `.xd` file, import warnings are printed to stderr as `note:` lines. When an `.xd` file holds more JSON than one import reads, `convert` and `run --in` refuse to write over it, also through a link to it.
 `--strict` refuses to write a `.fig`, `.jam` or `.penpot` `<out>` that would leave out or change content,
 as for `export` (a `.figcraft` `<out>` keeps everything); with other outputs it is a usage error,
 unless `--library` is given.
