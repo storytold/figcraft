@@ -526,6 +526,15 @@ fn punctuation_keys_go_by_the_character_a_browser_names() {
     assert_eq!(warnings.matches("browsers don't report").count(), 2, "the keys browsers report aren't: {warnings}");
     // The script reads punctuation keys by their place too, as the same characters.
     assert!(html.contains("const C={BracketLeft:'[',BracketRight:']',Equal:'=',"), "{html}");
+
+    // A modifier key pressed by itself sets its own flag, which isn't a modifier of it; another
+    // modifier held with it still is.
+    let presses = json!([
+        {"key": "Meta", "code": "MetaLeft", "meta": true, "ctrl": true},
+        {"key": "Meta", "code": "MetaLeft", "meta": true},
+    ]);
+    let Some(r) = play_keys(&html, presses) else { return };
+    assert_eq!(r["shown"], json!(["s0", "s1"]), "{r}");
 }
 
 /// Runs the exported page's own script in Node against a stand-in for the browser's page: screens
@@ -1680,6 +1689,25 @@ fn set_variable_and_conditionals_run_in_the_page_script() {
     assert_eq!(r["set"]["visits"], json!(["#s2", "", "#s1", "", "#s2", "", "#s1"]), "one screen change a click: {r}");
     let page: Vec<Value> = ["elseBranch", "toggledOn", "toggledOff", "set"].iter().map(|k| r[*k]["hash"].clone()).collect();
     assert_eq!(page, seen.iter().map(|h| json!(h)).collect::<Vec<_>>(), "the page takes the presenter's branches");
+}
+
+#[test]
+fn keys_and_controller_buttons_play_beside_variable_actions() {
+    let mut s = Session::new();
+    let (home, _) = if_else_prototype(&mut s);
+    let frames = s.doc().unwrap().top_frames(s.page().unwrap());
+    // K on Home goes to Off; the controller's A on Off goes to On.
+    key(&mut s, home, "K", json!({"type": "navigate", "dest": frames[2]}));
+    key(&mut s, frames[2], "gamepad a", json!({"type": "navigate", "dest": frames[1]}));
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    assert!(html.contains("addEventListener('keydown'") && html.contains("getGamepads") && html.contains("data-run="), "{html}");
+
+    // One script holds them all: the variable actions still run...
+    let Some(r) = play(&html, "tap('s0', 'Toggle'); tap('s0', 'Go'); step(10, 'go');") else { return };
+    assert_eq!(r["go"]["hash"], "#s1", "{r}");
+    // ...and so do the key and the controller button.
+    let Some(r) = play_keys(&html, json!([{"key": "k", "code": "KeyK"}, {"pad": [1]}])) else { return };
+    assert_eq!(r["shown"], json!(["s2", "s1"]), "{r}");
 }
 
 #[test]

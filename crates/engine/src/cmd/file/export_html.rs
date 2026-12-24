@@ -308,11 +308,14 @@ impl On {
 /// the shown screen's hidden link for it (`data-key`, see [`key_of`]). Keys go by the character
 /// typed (the keyboard's layout), and by their place (`KeyK`, `Digit1`, `BracketLeft` as `[`) only
 /// when a modifier changed the character, so Shift+1 and Alt+K on a Mac still name 1 and K. Keys
-/// without a character of their own (`Numpad1`, `LaunchApp1`) go by their place too.
-const KEY_SCRIPT: &str = "const C={BracketLeft:'[',BracketRight:']',Equal:'=',Minus:'-',Semicolon:';',Quote:\"'\",Comma:',',Period:'.',Slash:'/',Backslash:'\\\\',Backquote:'`'};\
-addEventListener('keydown',e=>{if(e.repeat||e.isComposing)return;const m=(e.ctrlKey?'ctrl+':'')+(e.altKey?'alt+':'')+(e.shiftKey?'shift+':'')+(e.metaKey?'cmd+':''),s=shown(),\
+/// without a character of their own (`Numpad1`, `LaunchApp1`) go by their place too. A modifier
+/// key pressed by itself (`ShiftLeft`, `MetaLeft`) sets its own flag, which isn't one of its
+/// modifiers. In a block of its own, so its names don't meet the variable script's.
+const KEY_SCRIPT: &str = "{const C={BracketLeft:'[',BracketRight:']',Equal:'=',Minus:'-',Semicolon:';',Quote:\"'\",Comma:',',Period:'.',Slash:'/',Backslash:'\\\\',Backquote:'`'};\
+addEventListener('keydown',e=>{if(e.repeat||e.isComposing)return;const o={Control:'ctrl',Alt:'alt',Shift:'shift',Meta:'cmd'}[e.key],f=(d,n)=>d&&n!==o?n+'+':'',\
+m=f(e.ctrlKey,'ctrl')+f(e.altKey,'alt')+f(e.shiftKey,'shift')+f(e.metaKey,'cmd'),s=shown(),\
 c=C[e.code]||e.code.replace(/^(Key|Digit)/,''),ks=[e.key===' '?'space':e.key];if(c===e.code||m&&!/^[a-z]$/i.test(e.key))ks.push(c);\
-if(s)for(const k of ks){const a=s.querySelector(`a[data-key=\"${CSS.escape(m+k.toLowerCase())}\"]`);if(a){e.preventDefault();a.click();return}}});";
+if(s)for(const k of ks){const a=s.querySelector(`a[data-key=\"${CSS.escape(m+k.toLowerCase())}\"]`);if(a){e.preventDefault();a.click();return}}})}";
 
 /// Controller buttons, only in pages that use them: once a standard-mapped controller connects,
 /// its buttons are read every frame; a button that goes down while the page has the focus clicks
@@ -836,7 +839,8 @@ fn nav_script(key_names: &BTreeSet<String>) -> String {
         script.push_str(KEY_SCRIPT);
     }
     if key_names.iter().any(|k| pads.contains(k)) {
-        let _ = write!(script, "const G={},P=[];{PAD_SCRIPT}", json!(pads));
+        // In a block of its own, so its names don't meet the variable script's.
+        let _ = write!(script, "{{const G={},P=[];{PAD_SCRIPT}}}", json!(pads));
     }
     script
 }
