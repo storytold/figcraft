@@ -123,7 +123,7 @@ fn an_exported_fit_image_passes_by_the_border_the_canvas_padded() {
     let mut d = figcraft_doc::Document::new("padded");
     d.images.insert(hash.into(), data);
     let paint = Paint::image(hash, ImageScaleMode::Fit);
-    let pixmap = |scale: f64, preview: bool| match paint::prepare_at(&paint, 200.0, 200.0, scale, &d, 0.0, preview) {
+    let pixmap = |scale: f64, preview: bool| match paint::prepare_at(&paint, 200.0, 200.0, scale, &d, (0.0, 0.0), preview) {
         Some(paint::Prepared::Pattern { pixmap, .. }) => pixmap,
         _ => panic!("the image didn't draw as a pattern"),
     };
@@ -180,7 +180,7 @@ fn dragging_an_adjustment_on_a_tiled_image_decodes_it_once() {
         if let PaintKind::Image(img) = &mut paint.kind {
             img.filters = f;
         }
-        match paint::prepare_at(&paint, 600.0, 400.0, 1.0, &d, 0.0, true) {
+        match paint::prepare_at(&paint, 600.0, 400.0, 1.0, &d, (0.0, 0.0), true) {
             Some(paint::Prepared::Pattern { pixmap, .. }) => last = Some((f, pixmap)),
             _ => panic!("the tile didn't draw as a pattern"),
         }
@@ -234,4 +234,22 @@ fn exposure_from_samples_of_its_curve_is_the_one_computed() {
         }
         assert!(changed, "exposure {exposure} changed nothing");
     }
+}
+
+#[test]
+fn translucent_design_filters_see_original_png_channels_before_coverage() {
+    use figcraft_color::ImageFilterModel;
+    let mut png = Vec::new();
+    let rgba = image::RgbaImage::from_fn(3, 1, |x, _| image::Rgba([100, 32, 211, [11, 0, 255][x as usize]]));
+    rgba.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let data = ImageData::new(Arc::new(png), 3, 1);
+    let f = ImageFilters { saturation: -1.0, model: ImageFilterModel::DesignArchive, ..Default::default() };
+    let hash = "design-straight-rgb-before-alpha";
+    let p = images::get(hash, Some(&data), &f, ColorProfile::Srgb).unwrap();
+    assert_eq!(&p.data()[..4], &[4, 4, 4, 11], "premultiplying first would yield 3");
+    assert_eq!(&p.data()[4..8], &[0, 0, 0, 0], "transparent source RGB never escapes");
+    let muted = p.data()[8];
+    assert_eq!(&p.data()[8..], &[muted, muted, muted, 255]);
+    let cached = images::get(hash, Some(&data), &f, ColorProfile::Srgb).unwrap();
+    assert!(Arc::ptr_eq(&p, &cached));
 }

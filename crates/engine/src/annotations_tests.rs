@@ -177,7 +177,7 @@ fn ready_for_dev_lists_frames_by_status() {
     assert!(s.execute("inspect.readyForDev", &json!({"status": "none"})).is_err());
     assert!(s.execute("inspect.readyForDev", &json!({"page": a})).is_err(), "not a page");
     let doc = s.doc().unwrap();
-    assert_eq!(crate::devinspect::dev_items(doc, Some(DevStatus::ReadyForDev), Some(pg2)).len(), 1);
+    assert_eq!(crate::devinspect::dev_items(doc, Some(DevStatus::ReadyForDev), false, Some(pg2)).len(), 1);
 }
 
 #[test]

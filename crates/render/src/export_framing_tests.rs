@@ -39,6 +39,11 @@ fn a_layer_that_draws_nothing_stays_out_of_the_export() {
     d.get_mut(ph).unwrap().fills.clear();
     let r = export_bounds(&d, f).unwrap();
     assert_eq!((r.x0, r.y0, r.x1, r.y1), (0.0, 0.0, 300.0, 225.0));
+    // A shader whose code can't be drawn draws nothing either.
+    let broken = figcraft_doc::Shader { pattern: figcraft_doc::ShaderPattern::Code, source: "0.5 + ".into(), ..Default::default() };
+    d.get_mut(ph).unwrap().effects = vec![Effect { kind: EffectKind::Shader(broken), visible: true }];
+    let r = export_bounds(&d, f).unwrap();
+    assert_eq!((r.x0, r.y0, r.x1, r.y1), (0.0, 0.0, 300.0, 225.0));
     // Given a fill, it counts.
     d.get_mut(ph).unwrap().fills = vec![Paint::solid(Color::BLACK)];
     assert!(export_bounds(&d, f).unwrap().width() > 1000.0);

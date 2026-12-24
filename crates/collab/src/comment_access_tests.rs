@@ -200,7 +200,7 @@ fn comment_access_reads_back_and_an_unknown_level_reads_as_view() {
 
 #[test]
 fn managing_clients_that_cant_read_comment_links_get_view_links() {
-    let link = |access| LinkInfo { id: "l".into(), file: "f".into(), access, label: String::new(), created: 0 };
+    let link = |access| LinkInfo { id: "l".into(), file: "f".into(), access, label: String::new(), created: 0, expires: None };
     let listing = AdminReply::Links(vec![link(Access::Edit), link(Access::Comment), link(Access::View)]);
     let AdminReply::Links(old) = listing.clone().for_reader(false) else { panic!() };
     assert_eq!(old.iter().map(|l| l.access).collect::<Vec<_>>(), [Access::Edit, Access::View, Access::View]);

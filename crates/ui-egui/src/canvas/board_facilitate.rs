@@ -54,6 +54,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) {
     }
     let vote = vote_view(app);
     let editable = app.session.active_read_only().is_none();
+    let hidden = app.session.ds().is_ok_and(|d| d.view.ui_hidden);
     let t = Tokens::get(ctx);
     egui::Area::new(egui::Id::unique("board_facilitate"))
         .order(egui::Order::Middle)
@@ -74,9 +75,47 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) {
                         ui.separator();
                         ui.add_space(4.0);
                         vote_part(app, ui, vote, editable, &t);
+                        // The right panel, with its people and Share button, is hidden until asked
+                        // for (and while the interface is minimized with nothing selected): they
+                        // show here whenever it isn't drawn (it draws before the canvas), but not
+                        // while the whole interface is hidden.
+                        if !hidden && app.ui.right_panel_rect.is_none() {
+                            ui.add_space(4.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+                            people_and_share(app, ui);
+                        }
                     });
                 });
         });
+}
+
+/// The pill's end while the board's panel is hidden: you and the others in the session, the
+/// Design panel's button and Share.
+fn people_and_share(app: &mut FigApp, ui: &mut Ui) {
+    /// Avatars shown before the rest fold into a count.
+    const AVATARS: usize = 5;
+    let others = app.session.live().peers.len().min(AVATARS);
+    let w = crate::live::people_width(app, ui.ctx(), others);
+    let (people, _) = ui.allocate_exact_size(vec2(w, CELL), egui::Sense::hover());
+    crate::live::people_bar(app, ui, people);
+    let tip = crate::shortcuts::tip(tr("Design panel"), "view.design");
+    if icons::button(ui, Icon::Panels, CELL, false, tip).clicked() {
+        // A narrow window shows one side panel at a time, opened as its own Design button does.
+        if app.ui.narrow {
+            app.ui.mobile_panel = Some(crate::MobilePanel::Right);
+        } else if app.session.ds().is_ok_and(|d| d.view.ui_minimized && d.selection.is_empty()) {
+            // Minimized, the panel shows only for a selection: the interface comes back, as its
+            // Expand button brings it back, with the panel asked for.
+            app.ui.board_panel = true;
+            app.run("view.minimize", json!({"on": false}));
+        } else {
+            app.run("view.design", json!({}));
+        }
+    }
+    ui.add_space(4.0);
+    let (share, _) = ui.allocate_exact_size(vec2(crate::right::share_width(ui), CELL), egui::Sense::hover());
+    crate::right::share_button(app, ui, share);
 }
 
 fn timer_part(app: &mut FigApp, ui: &mut Ui, timer: Option<BoardTimer>, now: u64, editable: bool, t: &Tokens) {
@@ -102,6 +141,8 @@ fn timer_part(app: &mut FigApp, ui: &mut Ui, timer: Option<BoardTimer>, now: u64
     let (r, _) = ui.allocate_exact_size(vec2(w + 2.0, CELL), egui::Sense::hover());
     ui.painter().text(r.left_center(), Align2::LEFT_CENTER, text, semibold(13.0), color);
     ui.add_space(2.0);
+    // Your own music, whoever runs the timer.
+    crate::timer_music::button(app, ui, CELL);
     if !editable {
         return;
     }
@@ -120,7 +161,7 @@ fn timer_part(app: &mut FigApp, ui: &mut Ui, timer: Option<BoardTimer>, now: u64
     }
 }
 
-/// The timer button's popover: presets and a custom length.
+/// The timer button's popover: presets and a custom length, and your music while it runs.
 fn timer_popup(app: &mut FigApp, anchor: &egui::Response) {
     crate::right::menu_popup(anchor).width(300.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
@@ -145,6 +186,8 @@ fn timer_popup(app: &mut FigApp, anchor: &egui::Response) {
                 start = Some(minutes);
             }
         });
+        ui.separator();
+        crate::timer_music::settings(app, ui);
         if let Some(minutes) = start {
             app.run("board.timer", json!({"action": "start", "minutes": minutes}));
             ui.close();

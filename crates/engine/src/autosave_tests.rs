@@ -1,5 +1,5 @@
 //! Autosave checkpoints: only for unsaved changes since the last version, capped (oldest
-//! autosaves go first, user versions stay), kept in the file with their flag.
+//! autosaves go first, user versions stay), deleted together, kept in the file with their flag.
 
 use serde_json::{Value, json};
 
@@ -51,6 +51,93 @@ fn oldest_autosaves_make_room_and_user_versions_stay() {
     let l = list(&mut s);
     assert_eq!(l.iter().filter(|v| v["auto"] == true).count(), crate::cmd::file::MAX_AUTOSAVES);
     assert_eq!(l[0]["name"], "Keep me");
+}
+
+#[test]
+fn a_full_history_with_autosaves_still_takes_a_named_version() {
+    let mut s = Session::new();
+    for i in 0..crate::cmd::file::MAX_AUTOSAVES {
+        rect(&mut s, i as f64 * 20.0);
+        assert!(autosave(&mut s));
+    }
+    for i in 0..(figcraft_format::MAX_VERSIONS - crate::cmd::file::MAX_AUTOSAVES) {
+        s.execute("file.saveVersion", &json!({"name": format!("v{i}")})).unwrap();
+    }
+    let oldest = list(&mut s)[0]["id"].clone();
+    s.execute("file.saveVersion", &json!({"name": "One more"})).unwrap();
+    let l = list(&mut s);
+    assert_eq!(l.len(), figcraft_format::MAX_VERSIONS);
+    assert!(l.iter().all(|v| v["id"] != oldest), "the oldest autosave made room");
+    assert_eq!(l.last().unwrap()["name"], "One more");
+}
+
+#[test]
+fn autosaves_are_deleted_together_and_named_versions_stay() {
+    let mut s = Session::new();
+    for i in 0..3 {
+        rect(&mut s, i as f64 * 20.0);
+        assert!(autosave(&mut s));
+    }
+    rect(&mut s, 100.0);
+    s.execute("file.saveVersion", &json!({"name": "Keep me"})).unwrap();
+    // The first autosave is two days old.
+    s.ds_mut().unwrap().versions_mut()[0].time -= 2 * 86_400;
+    s.execute("file.markSaved", &json!({})).unwrap();
+    let del = |s: &mut Session, p: Value| s.execute("version.delete", &p).map(|r| r["deleted"].as_u64().unwrap());
+
+    // Invalid or mixed filters delete nothing (not even the version an `index` names).
+    s.execute("version.preview", &json!({"index": 3})).unwrap();
+    for bad in [
+        json!({"auto": true, "olderThan": -1}),
+        json!({"auto": true, "olderThan": "soon"}),
+        json!({"auto": true, "olderThan": false}),
+        json!({"auto": true, "olderThan": null}),
+        json!({"auto": true, "index": 0}),
+        json!({"index": 0, "olderThan": 30}),
+        json!({"auto": false, "olderThan": 30}),
+        json!({"auto": "maybe", "index": 0}),
+        json!({"auto": -1}),
+        json!({"auto": "true"}),
+        json!({"auto": true, "ids": ["x"]}),
+        json!({"ids": [0], "index": 0}),
+    ] {
+        assert!(matches!(del(&mut s, bad.clone()), Err(crate::EngineError::BadParams { .. })), "{bad}");
+    }
+    assert!(s.ds().unwrap().preview.is_some(), "the preview stays");
+    s.execute("version.exitPreview", &json!({})).unwrap();
+    assert_eq!(list(&mut s).len(), 4);
+    assert_eq!(del(&mut s, json!({"auto": true, "olderThan": 30})).unwrap(), 0);
+    assert!(!s.ds().unwrap().is_dirty(), "nothing deleted, nothing to save");
+
+    // Older than a day: only the old one, and its preview ends.
+    let old = list(&mut s)[0]["id"].clone();
+    s.execute("version.preview", &json!({"id": old})).unwrap();
+    assert_eq!(del(&mut s, json!({"auto": true, "olderThan": 1})).unwrap(), 1);
+    assert!(s.ds().unwrap().preview.is_none());
+    assert!(s.ds().unwrap().is_dirty());
+    assert!(list(&mut s).iter().all(|v| v["id"] != old));
+
+    assert_eq!(del(&mut s, json!({"auto": true})).unwrap(), 2);
+    let l = list(&mut s);
+    assert_eq!(l.len(), 1);
+    assert_eq!(l[0]["name"], "Keep me");
+}
+
+#[test]
+fn restoring_keeps_a_design_whose_autosave_was_deleted() {
+    let mut s = Session::new();
+    rect(&mut s, 0.0);
+    s.execute("file.saveVersion", &json!({"name": "A"})).unwrap();
+    rect(&mut s, 100.0);
+    assert!(autosave(&mut s));
+    s.execute("version.delete", &json!({"auto": true})).unwrap();
+    s.execute("version.restore", &json!({"index": 0})).unwrap();
+    let width = |s: &Session| s.ds().unwrap().doc.page_content_bounds(s.ds().unwrap().page).unwrap().x1;
+    let restored = width(&s);
+    let l = list(&mut s);
+    assert_eq!(l.len(), 2, "the design before restoring is kept again");
+    s.execute("version.preview", &json!({"id": l[1]["id"]})).unwrap();
+    assert!(width(&s) > restored, "the kept version holds the later design");
 }
 
 #[test]

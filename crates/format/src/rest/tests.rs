@@ -200,6 +200,7 @@ fn image_filter_tint_turns_magenta_positive_into_native_green_positive() {
         let PaintKind::Image(image) = &named(&doc, name).fills[0].kind else { panic!("{name} is not an image fill") };
         image
     };
+    assert_eq!(image("Magenta").filters.model, figcraft_doc::color::ImageFilterModel::DesignApi);
     // The same sign as a `.fig` import (`fig::tests::image_filters`).
     assert!(close(f64::from(image("Magenta").filters.tint), -0.75));
     assert!(close(f64::from(image("Green").filters.tint), 0.5));
@@ -512,6 +513,26 @@ fn component_cycles_stay_frames() {
     assert!(matches!(named(&doc, "D inner").kind, NodeKind::Instance { .. }));
     assert!(warnings.iter().any(|w| w.contains("inside itself")), "{warnings:?}");
     assert!(warnings.iter().any(|w| w.contains("inside their own main")), "{warnings:?}");
+}
+
+#[test]
+fn component_cycle_groups_handle_long_chains() {
+    // 100k components, each using the next: no cycle, and it must not take quadratic time (#3783).
+    let n = 100_000u64;
+    let mut uses: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+    for i in 0..n {
+        uses.entry(NodeId(i)).or_default().push(NodeId(i + 1));
+    }
+    let groups = super::cycle_groups(&uses);
+    assert_ne!(groups.get(&NodeId(0)), groups.get(&NodeId(1)));
+    // Closing the chain makes every link a cycle; a self-use is one too.
+    uses.entry(NodeId(n)).or_default().push(NodeId(0));
+    uses.entry(NodeId(n + 5)).or_default().push(NodeId(n + 5));
+    uses.entry(NodeId(n + 6)).or_default().push(NodeId(n + 5));
+    let groups = super::cycle_groups(&uses);
+    assert_eq!(groups.get(&NodeId(0)), groups.get(&NodeId(n)));
+    assert_eq!(groups.get(&NodeId(7)), groups.get(&NodeId(8)));
+    assert_ne!(groups.get(&NodeId(n + 6)), groups.get(&NodeId(n + 5)));
 }
 
 #[test]

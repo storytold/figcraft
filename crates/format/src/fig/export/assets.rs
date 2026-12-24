@@ -1,10 +1,23 @@
+use std::collections::BTreeMap;
+
 use super::common::{layout_grid, node_field, prop_type, resolved_type, scope_name, variant_pairs};
 use super::{
     AUX, Action, Affine, Bound, Color, Exporter, Fields, Kv, LAYERS, MAX_NODES, Node, NodeId, NodeKind, Overlay, OverlayPosition, Paint, SlotContent,
     StyleKind, TextData, VariableValue, arr, b, color, e, fl, guid, matrix, o, position, root_fields, s, u, xy,
 };
 
+/// The format has no animation styles (nor the Motion clips that use them): they are left out.
+fn is_animation(st: &figcraft_doc::Style) -> bool {
+    matches!(st.kind, StyleKind::Animation { .. })
+}
+
 impl<'d> Exporter<'d> {
+    fn warn_animation_styles(&mut self) {
+        if self.doc.styles.iter().any(is_animation) {
+            self.warn("animation styles were left out");
+        }
+    }
+
     /// GUIDs for every layer (pages first, then depth-first), component property definitions,
     /// flow starting points and overlay settings, before anything refers to them.
     pub(super) fn assign(&mut self) {
@@ -119,7 +132,8 @@ impl<'d> Exporter<'d> {
             next = next.saturating_add(1);
             next
         };
-        for st in &doc.styles {
+        self.warn_animation_styles();
+        for st in doc.styles.iter().filter(|st| !is_animation(st)) {
             self.style_ids.entry(st.id.as_str()).or_insert_with(&mut node);
         }
         for c in &doc.variables.collections {
@@ -179,6 +193,7 @@ impl<'d> Exporter<'d> {
                 StyleKind::Effect { .. } => ("ROUNDED_RECTANGLE", "EFFECT"),
                 StyleKind::Grid { .. } => ("FRAME", "GRID"),
                 StyleKind::Text { .. } => ("TEXT", "TEXT"),
+                StyleKind::Animation { .. } => continue,
             };
             let mut f = head(local, ty, &st.name);
             f.extend([
@@ -226,6 +241,7 @@ impl<'d> Exporter<'d> {
                     f.push(("fillPaints", self.paints(style.fills.as_deref().unwrap_or(&fills), true, &none)));
                     self.text(&td, &fills, &mut f);
                 }
+                StyleKind::Animation { .. } => {}
             }
             self.nodes.push(o(f));
         }
@@ -248,7 +264,10 @@ impl<'d> Exporter<'d> {
                 self.warn("variables whose collection isn't in the document were left out");
                 continue;
             };
-            let resolved = resolved_type(v.kind);
+            let Some(resolved) = resolved_type(v.kind) else {
+                self.warn("easing variables were left out");
+                continue;
+            };
             let mut values = Vec::new();
             for m in &c.modes {
                 let (Some(mode), Some(val)) = (self.mode_ids.get(&(c.id.as_str(), m.id.as_str())), v.values.get(&m.id)) else { continue };
@@ -264,6 +283,8 @@ impl<'d> Exporter<'d> {
                     // NULs can't be stored in a string.
                     VariableValue::String(x) => ("STRING", ("textValue", s(&x.replace('\0', "")))),
                     VariableValue::Boolean(x) => ("BOOLEAN", ("boolValue", b(*x))),
+                    // Only easing variables hold one, and they were left out above.
+                    VariableValue::Easing(_) => continue,
                     VariableValue::Alias(a) => match self.var_ids.get(a.as_str()) {
                         Some(t) => ("ALIAS", ("alias", o(vec![("guid", guid(LAYERS, *t))]))),
                         None => {
@@ -325,8 +346,32 @@ impl<'d> Exporter<'d> {
         Some(o(vec![
             ("value", o(vec![("alias", o(vec![("guid", guid(LAYERS, local))]))])),
             ("dataType", e("ALIAS")),
-            ("resolvedDataType", e(resolved_type(kind))),
+            ("resolvedDataType", e(resolved_type(kind)?)),
         ]))
+    }
+
+    /// A vector region's paint colour bindings (`fills/<i>/color`, `fills/<i>/stops/<j>/color`),
+    /// for the paints of its style entry.
+    pub(super) fn region_bound(&mut self, bound: &BTreeMap<String, String>) -> Bound {
+        let mut out = Bound::default();
+        for (key, var) in bound {
+            let parts: Vec<&str> = key.split('/').collect();
+            let index = |i: &str| i.parse::<usize>().ok().filter(|_| i.bytes().all(|c| c.is_ascii_digit()));
+            match parts.as_slice() {
+                ["fills", i, "color"] => {
+                    if let (Some(i), Some(a)) = (index(i), self.alias(var)) {
+                        out.paints.insert((true, i), a);
+                    }
+                }
+                ["fills", i, "stops", j, "color"] => {
+                    if let (Some(i), Some(j), Some(a)) = (index(i), index(j), self.alias(var)) {
+                        out.stops.insert((true, i, j), a);
+                    }
+                }
+                _ => self.warn("variables bound to properties the format has no field for were written as their values"),
+            }
+        }
+        out
     }
 
     /// Layer `n`'s variable bindings, sorted into the fields that carry them. What the format has

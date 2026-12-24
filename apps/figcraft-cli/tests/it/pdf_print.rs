@@ -43,3 +43,42 @@ fn pdf_export_with_bleed_marks_and_cmyk() {
     assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn layer_and_folder_pdfs_keep_their_images_at_full_size() {
+    let d = std::env::temp_dir().join(format!("figcraft-cli-print-images-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    // A detailed (noise) 400 × 300 photo as a top-level layer.
+    let mut photo = figcraft_render::Pixmap::new(400, 300).unwrap();
+    let mut seed = 0x2545_f491_u32;
+    for px in photo.data_mut().chunks_exact_mut(4) {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        let [r, g, b, _] = seed.to_le_bytes();
+        px.copy_from_slice(&[r, g, b, 255]);
+    }
+    let png = d.join("photo.png");
+    std::fs::write(&png, figcraft_render::encode_png(&photo).unwrap()).unwrap();
+    let script = d.join("s.jsonl");
+    let place = serde_json::json!({"command": "image.place", "params": {"path": png.to_string_lossy(), "x": 0, "y": 0, "name": "Photo"}});
+    std::fs::write(&script, place.to_string()).unwrap();
+    let file = d.join("doc.figcraft");
+    assert!(bin().arg("run").arg(&script).arg("--out").arg(&file).status().unwrap().success());
+    let full_size = |pdf: &std::path::Path| {
+        let s = String::from_utf8_lossy(&std::fs::read(pdf).unwrap()).into_owned();
+        assert!(s.contains("/Width 400") && s.contains("/Height 300"), "the photo keeps its pixels");
+        assert!(s.contains("/GTS_PDFX"), "the output intent stays");
+    };
+    // One layer's PDF ...
+    let pdf = d.join("node.pdf");
+    let out = bin().arg("export").arg(&file).arg("-o").arg(&pdf).args(["--node", "Photo", "--output-intent"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    full_size(&pdf);
+    // ... and a folder of them.
+    let dir = d.join("out");
+    let out = bin().arg("export").arg(&file).arg("-o").arg(&dir).args(["--format", "pdf", "--output-intent"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    full_size(&dir.join("Photo.pdf"));
+    let _ = std::fs::remove_dir_all(&d);
+}

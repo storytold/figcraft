@@ -223,6 +223,61 @@ fn home_search_finds_known_files_and_opens_an_existing_tab() {
 }
 
 #[test]
+fn home_search_finds_current_text_on_other_pages_once_per_design() {
+    let mut session = Session::new();
+    session.execute("file.rename", &json!({"name": "Wireframes"})).unwrap();
+    let first = session.page().unwrap();
+    session.execute("page.add", &json!({})).unwrap();
+    let labels = ["Visit Maple Harbor", "Maple Harbor map"]
+        .map(|text| session.execute("node.create", &json!({"type": "text", "text": text})).unwrap()["id"].clone());
+    session.execute("page.select", &json!({"id": first})).unwrap();
+    session.execute("file.new", &json!({"name": "Other tab"})).unwrap();
+    let mut u = Ui::new(session);
+    u.app.ui.home = true;
+    u.app.ui.home_view.file_query = "  MAPLE harbor  ".into();
+    let s = settle(&mut u);
+    let rows: Vec<_> = texts(&s).into_iter().filter(|(name, pos, _)| name == "Wireframes" && pos.y > 90.0).collect();
+    assert_eq!(rows.len(), 1);
+    let (_, pos, size) = rows[0];
+    click(&mut u, pos + size / 2.0);
+    assert!(!u.app.ui.home);
+    assert_eq!(u.app.session.active, 0);
+    assert_eq!(u.app.session.docs.len(), 2);
+
+    for id in labels {
+        u.app.run("text.set", json!({"id": id, "characters": "Cedar Cove"})).unwrap();
+    }
+    u.app.ui.home = true;
+    u.app.ui.home_view.file_query = "maple harbor".into();
+    assert!(has_text(&shapes(&mut u), "No files or templates match your search"));
+    u.app.ui.home_view.file_query = "cedar cove".into();
+    assert!(has_text(&shapes(&mut u), "Open files"));
+}
+
+/// Text kept only in the library store (an imported component on no canvas) doesn't find its design;
+/// once it is on a page, the design is listed once.
+#[test]
+fn home_search_skips_text_held_only_in_the_library_store() {
+    let mut session = Session::new();
+    session.execute("file.rename", &json!({"name": "Wireframes"})).unwrap();
+    session.execute("page.add", &json!({})).unwrap();
+    let second = session.page().unwrap();
+    let label = session.execute("node.create", &json!({"type": "text", "text": "Juniper Quay"})).unwrap();
+    let label = figcraft_engine::params::id_of(&label["id"]).unwrap();
+    let doc = session.doc_mut().unwrap();
+    let store = doc.ensure_library_store();
+    doc.reparent(label, store, None).unwrap();
+    let mut u = Ui::new(session);
+    u.app.ui.home = true;
+    u.app.ui.home_view.file_query = "juniper quay".into();
+    assert!(has_text(&settle(&mut u), "No files or templates match your search"));
+
+    u.app.session.doc_mut().unwrap().reparent(label, second, None).unwrap();
+    let s = shapes(&mut u);
+    assert_eq!(texts(&s).into_iter().filter(|(name, pos, _)| name == "Wireframes" && pos.y > 90.0).count(), 1);
+}
+
+#[test]
 fn home_search_shows_a_saved_files_preview() {
     let dir = std::env::temp_dir().join(format!("figcraft-home-search-preview-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -924,7 +979,7 @@ fn a_jam_file_is_a_document_open_and_drops_take() {
 /// the `Cmd/Ctrl + ,` shortcut as well as by clicking Preferences in the sidebar.
 #[test]
 fn home_screen_preferences_shortcut_and_sidebar_access() {
-    let _keys = COMMA_KEY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _keys = crate::shortcuts_tests::user_keys();
     let mut u = first_run();
     u.app.ui.home = true;
     u.frame(vec![]);
@@ -956,7 +1011,7 @@ fn home_screen_preferences_shortcut_and_sidebar_access() {
 /// front of the home screen.
 #[test]
 fn the_reopen_closed_tab_shortcut_works_on_the_home_screen() {
-    let _keys = COMMA_KEY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _keys = crate::shortcuts_tests::user_keys();
     let dir = std::env::temp_dir().join(format!("figcraft-home-reopen-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("only.figcraft").to_string_lossy().into_owned();
@@ -975,10 +1030,6 @@ fn the_reopen_closed_tab_shortcut_works_on_the_home_screen() {
     assert!(!u.app.ui.home, "the reopened file is in front");
 }
 
-/// The tests that press Cmd/Ctrl+, or Shift+Cmd/Ctrl+T take turns: one of them changes those keys, and
-/// the keys the user chose are the whole app's here, not each test's.
-static COMMA_KEY: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 /// Puts the default keys of these commands back when the test ends, a failing one too.
 struct DefaultKeys<'a>(&'a mut Ui, &'static [&'static str]);
 
@@ -994,7 +1045,7 @@ impl Drop for DefaultKeys<'_> {
 /// home screen too, instead of opening Preferences.
 #[test]
 fn a_key_taken_from_preferences_runs_its_new_command_on_the_home_screen() {
-    let _keys = COMMA_KEY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _keys = crate::shortcuts_tests::user_keys();
     let dir = std::env::temp_dir().join(format!("figcraft-home-reopen-comma-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("only.figcraft").to_string_lossy().into_owned();
@@ -1020,7 +1071,7 @@ fn a_key_taken_from_preferences_runs_its_new_command_on_the_home_screen() {
 /// last closed file gone, the press only reports it and the file closed before stays closed.
 #[test]
 fn a_discarded_pass_does_not_reopen_a_second_tab_on_the_home_screen() {
-    let _keys = COMMA_KEY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _keys = crate::shortcuts_tests::user_keys();
     let dir = std::env::temp_dir().join(format!("figcraft-home-reopen-discard-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let first = dir.join("first.figcraft").to_string_lossy().into_owned();

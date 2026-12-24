@@ -33,6 +33,8 @@ enum Target {
     /// Bind it to the weight of the shared text style `style`: a string variable names the face
     /// (`fontStyle`), a number one sets the weight (`fontWeight`).
     StyleWeight { style: String },
+    /// Bind it to timing `field` (duration, delay, easing) of interaction `index` of `ids`.
+    Interaction { ids: Vec<NodeId>, index: usize, field: String },
 }
 
 /// The open variable picker: what it does, the variable type (None: any), where it opens.
@@ -529,6 +531,41 @@ pub fn variable_button(ui: &mut Ui, rect: Rect, id: Id) -> bool {
     resp.clicked()
 }
 
+/// A timing control of interaction `index` of `ids` that can come from a variable (`field`:
+/// duration, delay or easing; `bound`: the variable bound to it now). While bound, the variable's
+/// chip (`width` wide) stands in for it; otherwise `control` lays it out in the current row and a
+/// variable button shows over that area on hover.
+pub fn interaction_bindable(
+    app: &mut FigApp,
+    ui: &mut Ui,
+    (ids, index): (&[NodeId], usize),
+    field: &str,
+    bound: Option<&str>,
+    width: f32,
+    control: impl FnOnce(&mut FigApp, &mut Ui),
+) {
+    let Some(kind) = figcraft_doc::proto::Interaction::bindable(field) else { return control(app, ui) };
+    let area = Rect::from_min_size(ui.cursor().min, vec2(width, widgets::FIELD_H));
+    let key = Id::unique(("interaction_bind", field, index, ids));
+    let picker = |at| Picker { target: Target::Interaction { ids: ids.to_vec(), index, field: field.to_string() }, kind: Some(kind), at };
+    if let Some(var) = bound {
+        let name = app.session.doc().ok().and_then(|d| d.variables.get_by_id(var).map(|v| v.name.clone()));
+        let (r, _) = ui.allocate_exact_size(area.size(), Sense::hover());
+        match widgets::bound_field(ui, key, Lead::None, r, name.as_deref().unwrap_or(tr("Missing variable"))) {
+            Some(BindEvent::Open(at)) => open_picker(ui, picker(at)),
+            Some(BindEvent::Detach) => {
+                app.run("proto.interaction.bind", json!({"ids": ids, "index": index, "field": field, "variable": null}));
+            }
+            None => {}
+        }
+        return;
+    }
+    control(app, ui);
+    if variable_button(ui, area, key) {
+        open_picker(ui, picker(area.left_bottom()));
+    }
+}
+
 /// A field showing the variable `field` of `ids` is bound to, for bindings without a value field
 /// of their own (text content, visibility): `width` wide, at most the row. Nothing when unbound.
 pub fn bound_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], field: &str, kind: VariableType, lead: Lead, width: f32) {
@@ -560,7 +597,7 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
     let (scope, own) = match &p.target {
         Target::Bind { ids, field } => (ids.first().and_then(|id| figcraft_engine::cmd::variables::field_scope(&doc, *id, field)), None),
         Target::Alias { variable, .. } => (None, doc.variables.get_by_id(variable)),
-        Target::Proto(_) | Target::Style { .. } | Target::StyleWeight { .. } => (None, None),
+        Target::Proto(_) | Target::Style { .. } | Target::StyleWeight { .. } | Target::Interaction { .. } => (None, None),
     };
     // A style's fields offer variables scoped to one of the properties the field sets.
     let style_scopes = match &p.target {
@@ -568,7 +605,7 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
         _ => None,
     };
     // Prototypes use this file's variables; a style's fields copy a library's in too.
-    let local_only = matches!(p.target, Target::Proto(_));
+    let local_only = matches!(p.target, Target::Proto(_) | Target::Interaction { .. });
     // A picker offering only this file's variables has no library to warn about.
     let missing = if local_only { Vec::new() } else { unconnected_libraries(app, &doc) };
     let weight_target = matches!(p.target, Target::StyleWeight { .. });
@@ -578,10 +615,25 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
     };
     let current = match &p.target {
         Target::Bind { ids, field } => bound_id(&doc, ids, field),
+        Target::Interaction { ids, index, field } => ids.first().and_then(|i| doc.node(*i)?.interactions.get(*index)?.bound.get(field).cloned()),
         _ => None,
     };
+    // A component property takes what the engine binds to it (a variant: strings, numbers, booleans).
+    let prop = match &p.target {
+        Target::Bind { ids, field } => field.strip_prefix(figcraft_engine::components::PROP_BINDING).map(|name| (ids, name)),
+        _ => None,
+    };
+    use VariableType::{Boolean, Color, Easing, Number, String as Text};
+    let accepted: Vec<_> = [Boolean, Color, Easing, Number, Text]
+        .into_iter()
+        .filter(|&have| match prop {
+            Some((ids, name)) => ids.iter().all(|i| figcraft_engine::cmd::component::check_prop_binding(&doc, *i, name, have).is_ok()),
+            None if weight_target => matches!(have, Text | Number),
+            None => kind_fits(p.kind, field, have),
+        })
+        .collect();
     let keep = |lib: Option<&PublishedLibrary>, v: &Variable| {
-        kind_fits(p.kind, field, v.kind)
+        accepted.contains(&v.kind)
             && !(local_only && lib.is_some())
             && (q.is_empty() || v.name.to_lowercase().contains(&q))
             && scope.is_none_or(|s| v.in_scope(s))
@@ -594,7 +646,7 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
                 })
             && (lib.is_some() || own.is_none_or(|o| figcraft_engine::cmd::variables::alias_target(&doc.variables, o, &v.id).is_ok()))
     };
-    let groups = groups(&doc, &libs, keep);
+    let rows = groups(&doc, &libs, keep);
     let mut chosen: Option<(Pick, VariableType)> = None;
     let mut close = false;
     let area = egui::Area::new(Id::unique("variable_picker_area")).order(egui::Order::Foreground).fixed_pos(p.at + vec2(0.0, 4.0)).show(ctx, |ui| {
@@ -615,7 +667,7 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
             ui.add_space(4.0);
             unconnected_rows(ui, &missing, 224.0);
             egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
-                for (lib, c, vars) in &groups {
+                for (lib, c, vars) in &rows {
                     group_caption(ui, *lib, c);
                     let all = lib.map_or(&doc.variables, |l| &l.doc.variables);
                     for v in vars {
@@ -626,24 +678,18 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
                 }
             });
             end_reveal(ui);
-            if groups.is_empty() {
+            if rows.is_empty() {
                 // Whole sentences per type: languages place the type differently.
-                let (fit, none) = match p.kind {
-                    Some(VariableType::Color) => {
-                        (tr("No colour variables fit here."), tr("No colour variables yet. Create them in Local variables."))
-                    }
-                    Some(VariableType::Number) => {
-                        (tr("No number variables fit here."), tr("No number variables yet. Create them in Local variables."))
-                    }
-                    Some(VariableType::String) => {
-                        (tr("No string variables fit here."), tr("No string variables yet. Create them in Local variables."))
-                    }
-                    Some(VariableType::Boolean) => {
-                        (tr("No boolean variables fit here."), tr("No boolean variables yet. Create them in Local variables."))
-                    }
-                    None => (tr("No variables fit here."), tr("No variables yet. Create them in Local variables.")),
+                let (fit, none) = match accepted.as_slice() {
+                    [Color] => (tr("No colour variables fit here."), tr("No colour variables yet. Create them in Local variables.")),
+                    [Number] => (tr("No number variables fit here."), tr("No number variables yet. Create them in Local variables.")),
+                    [Text] => (tr("No string variables fit here."), tr("No string variables yet. Create them in Local variables.")),
+                    [Boolean] => (tr("No boolean variables fit here."), tr("No boolean variables yet. Create them in Local variables.")),
+                    [Easing] => (tr("No easing variables fit here."), tr("No easing variables yet. Create them in Local variables.")),
+                    _ => (tr("No variables fit here."), tr("No variables yet. Create them in Local variables.")),
                 };
-                let msg = if groups_any_kind(&doc, &libs, p.kind) { fit } else { none };
+                let any = !groups(&doc, &libs, |lib, v| (!local_only || lib.is_none()) && accepted.contains(&v.kind)).is_empty();
+                let msg = if any { fit } else { none };
                 widgets::at_start(ui, |ui| ui.label(egui::RichText::new(msg).font(regular(11.0)).color(t.menu_dim)));
             }
         });
@@ -678,6 +724,9 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
                 let (cmd, params) = style_bind_command(style, field, &pick);
                 app.run(cmd, params);
             }
+            (Target::Interaction { ids, index, field }, _) => {
+                app.run("proto.interaction.bind", json!({"ids": ids, "index": index, "field": field, "variable": pick.id}));
+            }
         }
         close = true;
     }
@@ -689,11 +738,6 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
     } else {
         ctx.data_mut(|d| d.insert_temp(query_id, query));
     }
-}
-
-/// Whether this file or a library offers any variable of `kind` (or any variable).
-fn groups_any_kind(doc: &Document, libs: &[Arc<PublishedLibrary>], kind: Option<VariableType>) -> bool {
-    !groups(doc, libs, |_, v| kind.is_none_or(|k| v.kind == k)).is_empty()
 }
 
 #[cfg(test)]
@@ -782,6 +826,51 @@ mod scope_tests {
         for name in hidden {
             assert!(!texts.iter().any(|t| t == name), "{what}: {name:?} not offered, in {texts:?}");
         }
+    }
+
+    #[test]
+    fn a_variant_picker_offers_compatible_variables_and_binds_the_choice() {
+        let (mut u, id) = variant_picker(&[
+            ("toggle", "boolean", json!(true)),
+            ("count", "number", json!(2)),
+            ("label", "string", json!("true")),
+            ("ink", "color", json!("#000000")),
+        ]);
+        check(&drawn(&mut u), &["toggle", "count", "label"], &["ink"], "variant");
+        let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
+        let at = crate::live_tests::text_center(&shapes, "toggle");
+        u.button(at, true);
+        u.button(at, false);
+        assert_eq!(bound_name(u.app.session.doc().unwrap(), &[id], "componentProperties/On").as_deref(), Some("toggle"));
+    }
+
+    fn variant_picker(vars: &[(&str, &str, serde_json::Value)]) -> (TestUi, NodeId) {
+        let mut s = Session::new();
+        let mut components = Vec::new();
+        for name in ["On=false", "On=true"] {
+            let frame = run(&mut s, "frame.create", json!({"name": name, "x": 0, "y": 0, "width": 40, "height": 20}));
+            components.push(run(&mut s, "component.create", json!({"ids": [frame["id"]]}))["id"].clone());
+        }
+        run(&mut s, "component.combineVariants", json!({"ids": components}));
+        let instance = run(&mut s, "instance.create", json!({"component": components[0], "x": 100, "y": 100}));
+        let id = NodeId(instance["id"].as_u64().unwrap());
+        run(&mut s, "variable.createCollection", json!({"name": "Tokens", "modes": ["Base"]}));
+        for (name, kind, value) in vars {
+            run(&mut s, "variable.create", json!({"collection": "Tokens", "name": name, "type": kind, "values": {"Base": value}}));
+        }
+        let mut u = TestUi::new(s);
+        let target = Target::Bind { ids: vec![id], field: "componentProperties/On".into() };
+        u.ctx.data_mut(|d| d.insert_temp(picker_id(), Picker { target, kind: Some(VariableType::String), at: pos2(400.0, 100.0) }));
+        u.frame(vec![]);
+        (u, id)
+    }
+
+    #[test]
+    fn a_variant_picker_search_recognizes_an_existing_boolean_variable() {
+        let (mut u, _) = variant_picker(&[("toggle", "boolean", json!(true))]);
+        check(&drawn(&mut u), &["toggle"], &[], "before search");
+        u.frame(vec![egui::Event::Text("absent".into())]);
+        check(&drawn(&mut u), &["No variables fit here."], &["toggle"], "unmatched search");
     }
 
     #[test]

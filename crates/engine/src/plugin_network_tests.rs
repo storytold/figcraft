@@ -13,11 +13,13 @@ use crate::{EngineError, Session};
 
 const HOST: &str = "catalogue.example.org";
 
-/// The requests a scripted web got: (address, method).
+/// The requests a scripted web got: (address, method), and the headers and body of the last.
 type Asked = Arc<Mutex<Vec<(String, String)>>>;
+type Sent = Arc<Mutex<(Vec<(String, String)>, Vec<u8>)>>;
 
-/// A scripted web: every request it gets, answered with `body`.
-struct Link(Asked, Vec<u8>);
+/// A scripted web: every request it gets, answered with `body` (a request's own body, when it
+/// sends one, comes back as it was sent).
+struct Link(Asked, Vec<u8>, Sent);
 
 impl LiveLink for Link {
     fn host(&mut self, _: u64, _: HostOptions) -> Result<SessionInfo, String> {
@@ -32,17 +34,25 @@ impl LiveLink for Link {
     fn poll(&mut self) -> Vec<(u64, Event)> {
         Vec::new()
     }
-    fn http(&mut self, url: &str, method: &str) -> Result<HttpResponse, String> {
+    fn http(&mut self, url: &str, method: &str, headers: &[(String, String)], body: &[u8]) -> Result<HttpResponse, String> {
         self.0.lock().unwrap().push((url.into(), method.into()));
-        Ok(HttpResponse { status: 200, content_type: "application/json".into(), location: String::new(), body: self.1.clone() })
+        *self.2.lock().unwrap() = (headers.to_vec(), body.to_vec());
+        let reply = if body.is_empty() { self.1.clone() } else { body.to_vec() };
+        Ok(HttpResponse { status: 200, content_type: "application/json".into(), location: String::new(), body: reply })
     }
+}
+
+/// A session online to a web that answers `body`, the requests it got and what the last sent.
+fn online_sending(body: &[u8]) -> (Session, Asked, Sent) {
+    let (asked, sent) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Default::default())));
+    let mut s = Session::new();
+    s.live.install(Box::new(Link(asked.clone(), body.to_vec(), sent.clone())));
+    (s, asked, sent)
 }
 
 /// A session online to a web that answers `body`, and the requests it got.
 fn online(body: &[u8]) -> (Session, Asked) {
-    let asked = Arc::new(Mutex::new(Vec::new()));
-    let mut s = Session::new();
-    s.live.install(Box::new(Link(asked.clone(), body.to_vec())));
+    let (s, asked, _) = online_sending(body);
     (s, asked)
 }
 
@@ -116,6 +126,59 @@ fn a_plugin_reads_its_hosts_and_nothing_else() {
         assert!(out.as_str().is_some_and(|t| t.contains("asked for") || t.contains("https://")), "{url} {method}: {out}");
     }
     assert_eq!(asked.lock().unwrap().len(), 1, "no refused request reached the network");
+}
+
+#[test]
+fn a_plugin_on_api_12_posts_json_with_its_headers() {
+    let (mut s, asked, sent) = online_sending(b"{}");
+    let mut m = manifest("org.test.post", Some(json!({"allowedDomains": [HOST], "methods": ["GET", "POST"]})));
+    m["api"] = json!(12);
+    m["permissions"]["access"] = json!("write");
+    let url = format!("https://{HOST}/items");
+    let post = json!({"url": url, "method": "post", "headers": {"Content-Type": "application/json"}, "body": r#"{"name":"cat"}"#});
+    import(&mut s, &m, &[post], json!({"confirm": true})).unwrap();
+    let out = s.execute("plugin.run", &json!({"id": "org.test.post"})).unwrap()["output"].clone();
+    let out: Value = out.as_str().and_then(|t| serde_json::from_str(t).ok()).unwrap_or(out);
+    assert_eq!(out["status"], 200, "{out}");
+    assert_eq!(out["body"], r#"{"name":"cat"}"#, "the reply to what it sent");
+    assert_eq!(*asked.lock().unwrap(), vec![(url.clone(), "POST".to_string())]);
+    assert_eq!(*sent.lock().unwrap(), (vec![("Content-Type".to_string(), "application/json".to_string())], br#"{"name":"cat"}"#.to_vec()));
+    // Bytes go as `bodyBase64` and arrive as they were.
+    m["id"] = json!("org.test.bytes");
+    import(&mut s, &m, &[json!({"url": url, "method": "POST", "bodyBase64": b64(&[0xff, 0x00])})], json!({"confirm": true})).unwrap();
+    s.execute("plugin.run", &json!({"id": "org.test.bytes"})).unwrap();
+    assert_eq!(sent.lock().unwrap().1, [0xff, 0x00]);
+    // A header it may not set, a body on a read, or headers and a body it can't be read as, is
+    // refused before the link is asked.
+    for (i, bad) in [
+        json!({"url": url, "method": "POST", "headers": {"Cookie": "a=b"}, "body": "x"}),
+        json!({"url": url, "method": "GET", "body": "x"}),
+        json!({"url": url, "method": "PUT", "body": "x"}),
+        json!({"url": url, "method": "POST", "headers": ["X-Key", "k"]}),
+        json!({"url": url, "method": "POST", "headers": {"X-Key": 1}}),
+        json!({"url": url, "method": "POST", "body": "x", "bodyBase64": "eA=="}),
+        json!({"url": url, "method": "POST", "bodyBase64": "not base64!"}),
+        json!({"url": url, "method": "POST", "body": {"name": "cat"}}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("org.test.post{i}");
+        m["id"] = json!(id);
+        import(&mut s, &m, std::slice::from_ref(&bad), json!({"confirm": true})).unwrap();
+        let out = s.execute("plugin.run", &json!({"id": id})).unwrap()["output"].clone();
+        assert!(out.as_str().is_some_and(|t| serde_json::from_str::<Value>(t).is_err()), "{bad}: {out}");
+    }
+    assert_eq!(asked.lock().unwrap().len(), 2, "no refused request reached the network");
+}
+
+#[test]
+fn an_older_plugin_sends_no_body_or_headers() {
+    let (mut s, _, sent) = online_sending(b"{}");
+    let get = json!({"url": format!("https://{HOST}/"), "headers": {"X-Key": "k"}, "body": "ignored"});
+    let out = run(&mut s, "org.test.old", &[get]);
+    assert_eq!(out["status"], 200, "{out}");
+    assert_eq!(*sent.lock().unwrap(), (Vec::new(), Vec::new()));
 }
 
 #[test]

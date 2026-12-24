@@ -92,7 +92,7 @@ status = "draft — needs native review"
 "some vector segments refer to style settings missing from the file; they use the layer's stroke" = "algunos segmentos vectoriales hacen referencia a configuraciones de estilo que faltan en el archivo; usan el trazo de la capa"
 "style settings of some vector segments aren't supported; those segments use the layer's stroke" = "la configuración de estilo de algunos segmentos vectoriales no es compatible; esos segmentos usan el trazo de la capa"
 "{name} is forgotten on this computer; the file stays on {server}" = "{name} se olvidó en esta computadora; el archivo se queda en {server}"
-"{n} added" = { one = "{n} agregada", other = "{n} agregadas" }
+"{n} added" = { one = "{n} agregada", many = "{n} agregadas", other = "{n} agregadas" }
 "A paste adds at most {count} topics: the rest wasn't pasted" = "Al pegar se agregan como máximo {count} temas: el resto no se pegó"
 "Add a rule" = "Agregar una regla"
 "Add a video fill to a layer in this frame first" = "Agrega antes un relleno de vídeo a una capa de este marco"
