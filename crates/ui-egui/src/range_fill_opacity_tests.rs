@@ -519,10 +519,15 @@ fn type_and_navigate(name: &str, role: Role, before: &str, with: Vec<Event>) {
     u.app.session.execute("page.select", &json!({"id": first})).unwrap();
     assert!((paint_at(&u, t, 1).opacity - 0.5).abs() < 1e-6, "{name}: the characters typed for: {:?}", paint_at(&u, t, 1));
     assert_eq!(paint_at(&u, t, 4).opacity, 1.0, "{name}: only those");
-    assert_eq!(u.app.session.undo_depth().0, steps + 1, "{name}: one undo step");
+    // A page added ends the text's editing session and is a step of its own; the session is
+    // never left open to hold later edits (#3925).
+    let added = usize::from(name == "Add new page");
+    assert_eq!(u.app.session.undo_depth().0, steps + 1 + added, "{name}: one undo step");
+    let pages = u.app.session.doc().unwrap().pages.len();
     u.app.session.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(paint_at(&u, t, 1).opacity, 1.0, "{name}: undone in one step");
-    assert_eq!(u.app.session.undo_depth().0, steps, "{name}: and only that step");
+    assert_eq!(u.app.session.undo_depth().0, steps + added, "{name}: and only that step");
+    assert_eq!(u.app.session.doc().unwrap().pages.len(), pages, "{name}: the pages stay");
 }
 
 #[test]

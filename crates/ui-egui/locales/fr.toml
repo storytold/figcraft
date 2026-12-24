@@ -1837,6 +1837,7 @@ status = "draft — needs native review"
 "{n} files" = { one = "{n} fichier", many = "{n} de fichiers", other = "{n} fichiers" }
 "{n} hours ago" = { one = "il y a {n} heure", many = "il y a {n} d’heures", other = "il y a {n} heures" }
 "{n} instances" = { one = "{n} instance", many = "{n} d’instances", other = "{n} instances" }
+"{n} installs" = { one = "{n} installation", many = "{n} d’installations", other = "{n} installations" }
 "{n} layers" = { one = "{n} calque", many = "{n} de calques", other = "{n} calques" }
 "{n} layers as one file" = { one = "{n} calque en un seul fichier", many = "{n} de calques en un seul fichier", other = "{n} calques en un seul fichier" }
 "{n} layers selected" = { one = "{n} calque sélectionné", many = "{n} de calques sélectionnés", other = "{n} calques sélectionnés" }

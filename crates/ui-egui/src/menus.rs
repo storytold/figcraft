@@ -61,7 +61,7 @@ pub const UI_COMMANDS: &[&str] = &[
 
 /// Engine commands that need parameters whose values [`invoke`] asks for in a dialog, so the
 /// Actions palette offers them though no menu lists them.
-pub const ASKED_IN_UI: &[&str] = &["motion.fromStates", "vector.generate"];
+pub const ASKED_IN_UI: &[&str] = &["motion.fromStates", "vector.generate", "board.saveTemplate"];
 
 /// Dev Mode (the Inspect tab) refuses command `id` from the menus, shortcuts, clipboard, the
 /// Pages list, the layers panel, files dropped on the canvas and the Assets panel: it edits the
@@ -253,6 +253,7 @@ pub fn invoke(app: &mut FigApp, id: &str) {
             app.ui.menu_input = Some(crate::dialogs::MenuInput::Simplify { amount, preview: amount });
         }
         "object.moveToPage" => app.ui.menu_input = Some(crate::dialogs::MenuInput::MoveToPage),
+        "board.saveTemplate" => app.ui.menu_input = Some(crate::dialogs::MenuInput::SaveTemplate { name: String::new(), confirm: false }),
         "motion.fromStates" => app.ui.menu_input = Some(crate::dialogs::MenuInput::MotionFromStates),
         // The description is typed in the Agent tab's composer.
         #[cfg(not(target_arch = "wasm32"))]
@@ -923,6 +924,13 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                     && let Some(at) = entries.iter().position(|e| e.1 == "object.wrapInSection")
                 {
                     entries.insert(at + 1, entry);
+                }
+                // Board objects can be kept as your own template.
+                if has_sel
+                    && app.session.doc().is_ok_and(figcraft_engine::board::is_board)
+                    && let Some(at) = entries.iter().position(|e| e.1 == "object.wrapInSection")
+                {
+                    entries.insert(at + 1, (tr("Save as template…"), "board.saveTemplate"));
                 }
                 if let Some(label) = &combine
                     && let Some(at) = entries.iter().position(|e| e.1 == "component.create")

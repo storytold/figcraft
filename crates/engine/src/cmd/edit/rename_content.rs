@@ -250,6 +250,15 @@ pub(crate) fn rename_from_content(s: &mut Session, p: &Value) -> Result<Value> {
 /// layers of other variants. A name for any other layer, in the selection or not, is skipped, and
 /// so is a name the layer has already: it stays a default name, unmarked, for a later rename.
 fn apply(s: &mut Session, roots: &[NodeId], names: &Value) -> Result<Value> {
+    for v in names.as_array().into_iter().flatten().filter_map(|e| e.get("id")) {
+        crate::params::refuse_guessed_ref(CMD, "id", v)?;
+    }
+    // A reference can't be an object's key, so a map is told to use the array form.
+    if let Some(key) = names.as_object().and_then(|m| m.keys().find(|k| k.trim().starts_with('$'))) {
+        let hint = crate::params::REF_HINT;
+        let form = r#"[{"id": {"$ref": "name"}, "name": "Title"}]"#;
+        return Err(bad(CMD, format!("`names`: every key must be a node id (got {key:?}){hint} the array form: {form}")));
+    }
     let pairs: Vec<(Option<NodeId>, Option<&str>)> = match names {
         Value::Object(m) => m.iter().map(|(k, v)| (k.trim().parse().ok().map(NodeId), v.as_str())).collect(),
         Value::Array(a) => a.iter().map(|e| (e.get("id").and_then(id_of), e.get("name").and_then(Value::as_str))).collect(),

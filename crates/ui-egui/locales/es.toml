@@ -1884,6 +1884,7 @@ status = "draft — needs native review"
 "{n} files" = { one = "{n} archivo", many = "{n} de archivos", other = "{n} archivos" }
 "{n} hours ago" = { one = "hace {n} hora", many = "hace {n} de horas", other = "hace {n} horas" }
 "{n} instances" = { one = "{n} instancia", many = "{n} de instancias", other = "{n} instancias" }
+"{n} installs" = { one = "{n} instalación", many = "{n} de instalaciones", other = "{n} instalaciones" }
 "{n} layers" = { one = "{n} capa", many = "{n} de capas", other = "{n} capas" }
 "{n} layers as one file" = { one = "{n} capa como un solo archivo", many = "{n} de capas como un solo archivo", other = "{n} capas como un solo archivo" }
 "{n} layers selected" = { one = "{n} capa seleccionada", many = "{n} de capas seleccionadas", other = "{n} capas seleccionadas" }

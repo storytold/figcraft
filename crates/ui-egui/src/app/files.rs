@@ -1,6 +1,6 @@
 use super::{
-    AUTO_SAVE_RETRY_SECS, AUTO_SAVE_SECS, AUTOSAVE_SECS, Arc, DialogFuture, FigApp, OsStr, Path, PathBuf, PendingDialog, PickFuture, Picked, Poll,
-    RepaintWaker, Services, TaskContext, Value, Waker, dialogs, i18n, json, repaint_in, windows,
+    AUTO_SAVE_BLOCKED_SECS, AUTO_SAVE_RETRY_SECS, AUTO_SAVE_SECS, AUTOSAVE_SECS, Arc, DialogFuture, FigApp, OsStr, Path, PathBuf, PendingDialog,
+    PickFuture, Picked, Poll, RepaintWaker, Services, TaskContext, Value, Waker, dialogs, i18n, json, repaint_in, windows,
 };
 use crate::Delivery;
 use figcraft_engine::cmd::file::FileSnapshot;
@@ -392,19 +392,44 @@ impl FigApp {
                 && d.is_dirty()
                 && !saving.iter().any(|(uid, _)| *uid == d.uid)
         };
-        let changes = if on { self.session.docs.iter().filter(due).map(|d| d.revision).reduce(u64::wrapping_add) } else { None };
+        // The documents themselves, not their revisions: a command that only reads (an agent
+        // polling) is no change to wait a pause after.
+        let changes = if on {
+            self.session.docs.iter().filter(due).map(|d| Arc::as_ptr(d.document_itself()) as usize as u64).reduce(u64::wrapping_add)
+        } else {
+            None
+        };
+        let busy = self.session.docs.iter().any(|d| d.interaction.is_some() || d.text_preview.is_some());
+        // An edit in progress (one left open, even) holds unsaved changes back: past a while, say
+        // so, once, and again when saving goes on.
+        let mut notice = None;
         match changes {
-            None => self.ui.auto_save_at = None,
+            None => (self.ui.auto_save_at, self.ui.auto_save_blocked) = (None, None),
             Some(changes) => {
                 let at = match self.ui.auto_save_at {
                     Some((at, c)) if c == changes && failed.is_none() => at,
                     _ => now + if failed.is_some() { AUTO_SAVE_RETRY_SECS } else { AUTO_SAVE_SECS },
                 };
                 self.ui.auto_save_at = Some((at, changes));
-                if now < at || self.session.docs.iter().any(|d| d.interaction.is_some() || d.text_preview.is_some()) {
+                if busy {
+                    let (since, said) = self.ui.auto_save_blocked.get_or_insert((now, false));
+                    if !*said && now - *since >= AUTO_SAVE_BLOCKED_SECS {
+                        *said = true;
+                        notice = Some(i18n::tr("Auto-save is waiting for an edit in progress to finish"));
+                    }
+                } else if self.ui.auto_save_blocked.is_some_and(|(_, said)| !said) {
+                    // Idle between gestures: the next one held back is timed afresh.
+                    self.ui.auto_save_blocked = None;
+                }
+                if now < at {
+                    repaint_in(ctx, at - now);
+                } else if busy {
                     // Due but busy: look again in a second.
-                    repaint_in(ctx, if now < at { at - now } else { 1.0 });
+                    repaint_in(ctx, 1.0);
                 } else {
+                    if self.ui.auto_save_blocked.take().is_some_and(|(_, said)| said) {
+                        notice = Some(i18n::tr("Saving automatically again"));
+                    }
                     self.ui.auto_save_at = None;
                     let files: Vec<_> =
                         self.session.docs.iter().filter(due).map(|d| (d.uid, figcraft_engine::cmd::file::FileSnapshot::of(d))).collect();
@@ -427,6 +452,9 @@ impl FigApp {
         if !self.ui.auto_saving.is_empty() {
             // Look again shortly for the files being encoded.
             repaint_in(ctx, 0.1);
+        }
+        if let Some(notice) = notice {
+            self.toast(notice);
         }
         if let Some(e) = failed {
             self.toast(i18n::trf("Couldn't save automatically: {error}", &[("error", &e)]));

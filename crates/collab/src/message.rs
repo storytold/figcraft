@@ -129,10 +129,17 @@ pub const PLUGIN_RATINGS: &str = "plugin-ratings";
 /// [`PluginReply::ReadyWithRatings`]: an older server, which keeps no ratings.
 pub const NO_PLUGIN_RATINGS: &str = "this server's plugin directory doesn't keep ratings";
 
+/// The word a client puts in its [`OpenPlugins::client_version`] (beside [`PLUGIN_RATINGS`]) when
+/// it reads how many times a plugin was installed ([`PluginEntry::installs`]): a server that counts
+/// them lists with [`PluginReply::ListWithInstalls`] and sends bundles with
+/// [`PluginReply::BundleWithInstalls`] only to clients that say so (older ones get the replies they
+/// read, without counts).
+pub const PLUGIN_INSTALLS: &str = "plugin-installs";
+
 /// The `client_version` this build announces: its version, then what it reads beyond the protocol.
 pub fn client_version() -> String {
     format!(
-        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES} {PLUGIN_RATINGS} {PLUGIN_DATA} {LINK_EXPIRY} {HIGH_FIVES} {NODE_GUID} {REPEAT}",
+        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES} {PLUGIN_RATINGS} {PLUGIN_DATA} {LINK_EXPIRY} {HIGH_FIVES} {NODE_GUID} {REPEAT} {PLUGIN_INSTALLS}",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -260,12 +267,18 @@ pub enum PluginReads {
     TeamLibraries,
     /// All of that and the plugins' ratings ([`PLUGIN_RATINGS`] beside [`PLUGIN_TEAM_LIBRARIES`]).
     Ratings,
+    /// All of that and the plugins' install counts ([`PLUGIN_INSTALLS`] beside [`PLUGIN_RATINGS`]).
+    Installs,
 }
 
 /// What a client whose [`OpenPlugins::client_version`] is `client_version` reads of an entry.
 pub fn plugin_reads(client_version: &str) -> PluginReads {
     if announces(client_version, PLUGIN_TEAM_LIBRARIES) {
-        if announces(client_version, PLUGIN_RATINGS) { PluginReads::Ratings } else { PluginReads::TeamLibraries }
+        match (announces(client_version, PLUGIN_RATINGS), announces(client_version, PLUGIN_INSTALLS)) {
+            (true, true) => PluginReads::Installs,
+            (true, false) => PluginReads::Ratings,
+            _ => PluginReads::TeamLibraries,
+        }
     } else if reads_plugin_hosts(client_version) {
         PluginReads::Hosts
     } else {
@@ -276,7 +289,7 @@ pub fn plugin_reads(client_version: &str) -> PluginReads {
 /// An [`OpenPlugins::client_version`] that announces [`PLUGIN_RATINGS`] (and
 /// [`PLUGIN_TEAM_LIBRARIES`], which the replies carrying ratings carry too).
 pub fn reads_plugin_ratings(client_version: &str) -> bool {
-    plugin_reads(client_version) == PluginReads::Ratings
+    plugin_reads(client_version) >= PluginReads::Ratings
 }
 
 /// A [`Hello::client_version`] that announces [`LIBRARY_NOTICES`].
@@ -1357,6 +1370,12 @@ pub struct PluginEntry {
     /// Never encoded with the entry: [`PluginReply::ListWithRatings`] carries it beside it.
     #[serde(skip)]
     pub rating: Option<PluginRating>,
+    /// How many times the plugin (any of its versions) was downloaded to be installed or updated:
+    /// at most once a day from one address. `None` when the server doesn't say (an older server
+    /// counts nothing). Never encoded with the entry: the `…WithInstalls` replies carry it beside
+    /// it (see [`PLUGIN_INSTALLS`]).
+    #[serde(skip)]
+    pub installs: Option<u64>,
 }
 
 /// A plugin's ratings in a directory: how many raters rated it and their stars together (each
@@ -1499,6 +1518,11 @@ pub enum PluginReq {
     Rate { id: String, rater: String, stars: u8 },
     /// Forget every rating of plugin `id` (moderation). Needs the key; sent as [`Rate`](Self::Rate).
     ClearRatings { id: String },
+    /// The bundle of plugin `id` the server sent last on this connection has arrived in full: a
+    /// completed download, which counts as an install ([`PluginEntry::installs`]) once the server
+    /// has also written it all out. Sent only after a [`PluginReply::BundleWithInstalls`];
+    /// answered with [`PluginReply::Noted`], when it is counted.
+    Received { id: String },
 }
 
 impl PluginReq {
@@ -1579,11 +1603,29 @@ pub enum PluginReply {
     Rated(PluginRating),
     /// The ratings cleared: how many there were.
     RatingsCleared(u64),
+    // Newer, sent only to clients announcing [`PLUGIN_INSTALLS`] (see [`PluginReply::for_client`]).
+    /// [`ListWithRatings`](Self::ListWithRatings) with each plugin's install count.
+    ListWithInstalls(Vec<(PluginEntry, PluginRating, u64)>),
+    /// [`BundleWithTeamLibraries`](Self::BundleWithTeamLibraries) with the plugin's install count
+    /// as it will be with this download; the client says when it has it all
+    /// ([`PluginReq::Received`]), and [`Noted`](Self::Noted) gives the count then.
+    BundleWithInstalls {
+        entry: PluginEntry,
+        installs: u64,
+        bundle: Vec<u8>,
+    },
+    /// The answer to [`PluginReq::Received`]: the plugin's install count once the download is
+    /// counted (`None`: the claim matched no bundle sent).
+    Noted {
+        installs: Option<u64>,
+    },
 }
 
 impl PluginReply {
     /// The reply as a server sends it to a client that reads `reads` of an entry: the older
-    /// replies leave out what that client can't read (the ratings too).
+    /// replies leave out what that client can't read (the ratings and install counts too). A
+    /// bundle whose entry has its install count ([`PluginEntry::installs`]) goes to a client that
+    /// reads counts as [`BundleWithInstalls`](Self::BundleWithInstalls).
     pub fn for_client(self, reads: PluginReads) -> Self {
         let publisher = match self {
             PluginReply::Ready { publisher }
@@ -1593,6 +1635,12 @@ impl PluginReply {
             _ => None,
         };
         let reply = match self.plain() {
+            PluginReply::ListWithInstalls(counted) if reads < PluginReads::Installs => {
+                PluginReply::ListWithRatings(counted.into_iter().map(|(e, r, _)| (e, r)).collect())
+            }
+            other => other,
+        };
+        let reply = match reply {
             PluginReply::ListWithRatings(rated) if reads < PluginReads::Ratings => PluginReply::List(rated.into_iter().map(|(e, _)| e).collect()),
             other => other,
         };
@@ -1600,30 +1648,40 @@ impl PluginReply {
             (PluginReads::Plain, Some(publisher), _) => PluginReply::Ready { publisher },
             (PluginReads::Hosts, Some(publisher), _) => PluginReply::ReadyWithHosts { publisher },
             (PluginReads::TeamLibraries, Some(publisher), _) => PluginReply::ReadyWithTeamLibraries { publisher },
-            (PluginReads::Ratings, Some(publisher), _) => PluginReply::ReadyWithRatings { publisher },
+            // A client that reads counts finds them in the listings and bundles themselves.
+            (PluginReads::Ratings | PluginReads::Installs, Some(publisher), _) => PluginReply::ReadyWithRatings { publisher },
+            (PluginReads::Installs, None, PluginReply::Bundle { entry: entry @ PluginEntry { installs: Some(installs), .. }, bundle }) => {
+                PluginReply::BundleWithInstalls { entry, installs, bundle }
+            }
             (PluginReads::Hosts, None, PluginReply::List(entries)) => PluginReply::ListWithHosts(entries),
             (PluginReads::Hosts, None, PluginReply::Bundle { entry, bundle }) => PluginReply::BundleWithHosts { entry, bundle },
             (PluginReads::Hosts, None, PluginReply::Published(entry)) => PluginReply::PublishedWithHosts(entry),
-            (PluginReads::TeamLibraries | PluginReads::Ratings, None, PluginReply::List(entries)) => PluginReply::ListWithTeamLibraries(entries),
-            (PluginReads::TeamLibraries | PluginReads::Ratings, None, PluginReply::Bundle { entry, bundle }) => {
+            (PluginReads::TeamLibraries | PluginReads::Ratings | PluginReads::Installs, None, PluginReply::List(entries)) => {
+                PluginReply::ListWithTeamLibraries(entries)
+            }
+            (PluginReads::TeamLibraries | PluginReads::Ratings | PluginReads::Installs, None, PluginReply::Bundle { entry, bundle }) => {
                 PluginReply::BundleWithTeamLibraries { entry, bundle }
             }
-            (PluginReads::TeamLibraries | PluginReads::Ratings, None, PluginReply::Published(entry)) => {
+            (PluginReads::TeamLibraries | PluginReads::Ratings | PluginReads::Installs, None, PluginReply::Published(entry)) => {
                 PluginReply::PublishedWithTeamLibraries(entry)
             }
             (_, _, other) => other,
         }
     }
 
-    /// The reply as a client handles it: the `…WithHosts` and `…WithTeamLibraries` answers as the
-    /// older ones, their entries keeping what they carry (`ReadyWithHosts`,
-    /// `ReadyWithTeamLibraries`, `ReadyWithRatings` and `ListWithRatings` stay: they say what the
-    /// server lists and keeps; read a listing with [`listing`](Self::listing)).
+    /// The reply as a client handles it: the `…WithHosts`, `…WithTeamLibraries` and
+    /// `BundleWithInstalls` answers as the older ones, their entries keeping what they carry (the
+    /// install count in [`PluginEntry::installs`]; `ReadyWithHosts`, `ReadyWithTeamLibraries`,
+    /// `ReadyWithRatings`, `ListWithRatings` and `ListWithInstalls` stay: they say what the server
+    /// lists and keeps; read a listing with [`listing`](Self::listing)).
     pub fn plain(self) -> Self {
         match self {
             PluginReply::ListWithHosts(entries) | PluginReply::ListWithTeamLibraries(entries) => PluginReply::List(entries),
             PluginReply::BundleWithHosts { entry, bundle } | PluginReply::BundleWithTeamLibraries { entry, bundle } => {
                 PluginReply::Bundle { entry, bundle }
+            }
+            PluginReply::BundleWithInstalls { entry, installs, bundle } => {
+                PluginReply::Bundle { entry: PluginEntry { installs: Some(installs), ..entry }, bundle }
             }
             PluginReply::PublishedWithHosts(entry) | PluginReply::PublishedWithTeamLibraries(entry) => PluginReply::Published(entry),
             other => other,
@@ -1642,21 +1700,15 @@ impl PluginReply {
         }
     }
 
-    /// A listing's entries, each carrying its ratings ([`PluginEntry::rating`]) when the server
-    /// keeps them, and whether it does (also when it lists nothing); `None` for other replies.
+    /// A listing's entries, each carrying its ratings ([`PluginEntry::rating`]) and install count
+    /// ([`PluginEntry::installs`]) when the server keeps them, and whether it keeps ratings (also
+    /// when it lists nothing); `None` for other replies.
     pub fn listing(self) -> Option<(Vec<PluginEntry>, bool)> {
+        let rated = |e: PluginEntry, r: PluginRating, installs: Option<u64>| PluginEntry { rating: Some(r), installs, ..e };
         match self.plain() {
             PluginReply::List(entries) => Some((entries, false)),
-            PluginReply::ListWithRatings(rated) => Some((
-                rated
-                    .into_iter()
-                    .map(|(mut e, r)| {
-                        e.rating = Some(r);
-                        e
-                    })
-                    .collect(),
-                true,
-            )),
+            PluginReply::ListWithRatings(l) => Some((l.into_iter().map(|(e, r)| rated(e, r, None)).collect(), true)),
+            PluginReply::ListWithInstalls(l) => Some((l.into_iter().map(|(e, r, n)| rated(e, r, Some(n))).collect(), true)),
             _ => None,
         }
     }
