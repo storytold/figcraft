@@ -7,6 +7,7 @@ use figcraft_engine::Session;
 use figcraft_ui_egui::browser_stopped;
 use serde_json::json;
 
+use crate::page_document::Rescue;
 use crate::recovery::{Slot, Unsaved, add, reopen, restore, store};
 
 fn edited(name: &str) -> Session {
@@ -177,4 +178,23 @@ fn a_second_tab_that_stops_keeps_its_files_behind_the_firsts() {
     // The other tab's second file is over the room left; what is there stays, whatever fits joins it.
     assert_eq!(add(vec![file("b", 20), file("c", 20), file("d", 1)], &slot), [file("c", 20)]);
     assert_eq!(slot.read(), Some(json!([file("a", 20), file("b", 20), file("d", 1)]).to_string()));
+}
+
+#[test]
+fn a_stopped_pages_own_document_opens_again_with_the_changes_the_store_lacks() {
+    let mut s = edited("The page's own");
+    let own = s.ds().unwrap().uid;
+    s.execute("file.new", &json!({"name": "Another"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    let mut u = Unsaved::default();
+    u.follow(&s);
+    let slot = Room(usize::MAX, RefCell::default());
+    let mut rescue = Rescue::keep(true, u.split(Some(own)), &slot);
+    // A conflict: no save runs, and none will.
+    assert!(rescue.says(false, false, &slot).contains("get your unsaved files back"));
+    let mut next = Session::empty();
+    assert_eq!(restore(&mut next, slot.read()), 2);
+    let names: Vec<_> = next.docs.iter().map(|d| d.doc.name.as_str()).collect();
+    assert_eq!(names, ["The page's own", "Another"]);
+    assert!(next.docs.iter().all(|d| d.is_dirty()));
 }

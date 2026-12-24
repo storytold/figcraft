@@ -2,7 +2,9 @@
 //! ([`figcraft_ui_egui::document_store`]), which the page opens in place of the home screen and
 //! saves as it changes; `data-document-name` is its name.
 
-use figcraft_ui_egui::document_store::{DocKey, Opening, SaveState, document_name};
+use figcraft_ui_egui::document_store::{DocKey, LastChanges, Opening, SaveState, document_name, stopped_message};
+
+use crate::recovery::{Copies, Slot, add, take_out};
 
 /// Which document the canvas's attributes say the page is for.
 #[derive(Debug, PartialEq, Eq)]
@@ -86,13 +88,60 @@ pub struct Stopped {
 }
 
 impl Stopped {
-    /// How many files had unsaved changes and how many of them come back (`None`: not one), as
-    /// [`browser_stopped`](figcraft_ui_egui::browser_stopped) takes them; `stored`: the store has all
-    /// of the document by now.
-    pub fn count(self, stored: bool) -> (usize, Option<usize>) {
-        let (others, kept) = self.others;
-        let kept = kept + usize::from(self.at_risk && stored);
-        (others + usize::from(self.at_risk), (kept > 0).then_some(kept))
+    /// How many files had unsaved changes and how many of them come back (`None`: not one);
+    /// `kept`: the document does, from the store or from the recovery copies.
+    pub fn count(self, kept: bool) -> (usize, Option<usize>) {
+        let (others, kept_others) = self.others;
+        let back = kept_others + usize::from(self.at_risk && kept);
+        (others + usize::from(self.at_risk), (back > 0).then_some(back))
+    }
+}
+
+/// What a page with a document of its own keeps for the next one once it stopped, in the list in
+/// `slot`. The document joins the list only until the store has it: it would come back twice.
+pub struct Rescue {
+    stopped: Stopped,
+    /// The document's copy, while it is in the list.
+    copy: Option<String>,
+    /// The copies of other files that didn't fit.
+    left: Vec<String>,
+}
+
+impl Rescue {
+    /// `at_risk`: the store lacks some of the document.
+    pub fn keep(at_risk: bool, copies: Copies, slot: &impl Slot) -> Self {
+        let copy = copies.document.filter(|copy| at_risk && add(vec![copy.clone()], slot).is_empty());
+        let given = copies.files.len();
+        let left = add(copies.files, slot);
+        Self { stopped: Stopped { at_risk, others: (copies.others, given - left.len()) }, copy, left }
+    }
+
+    /// Where the document's last changes are; `stored`: the store has them, `saving`: a save that
+    /// has not ended may still bring them there. Such a save is also what a file waits for that the
+    /// document's copy left no room for.
+    pub fn changes(&self, stored: bool, saving: bool) -> LastChanges {
+        let safe = stored || self.copy.is_some() || !self.stopped.at_risk;
+        if saving && (!safe || self.copy.is_some() && !self.left.is_empty()) {
+            LastChanges::Saving
+        } else if safe {
+            LastChanges::Kept
+        } else {
+            LastChanges::Lost
+        }
+    }
+
+    /// What the page says now. The first time the store has the document, its copy leaves the list,
+    /// and what didn't fit before gets the room.
+    pub fn says(&mut self, stored: bool, saving: bool, slot: &impl Slot) -> String {
+        if stored && let Some(copy) = self.copy.take() {
+            take_out(&copy, slot);
+            let before = self.left.len();
+            self.left = add(std::mem::take(&mut self.left), slot);
+            self.stopped.others.1 += before - self.left.len();
+        }
+        let changes = self.changes(stored, saving);
+        let (unsaved, kept) = self.stopped.count(changes == LastChanges::Kept);
+        stopped_message(changes, unsaved, kept)
     }
 }
 
@@ -106,15 +155,18 @@ mod page {
 
     use figcraft_engine::Session;
     use figcraft_ui_egui::document_store::{
-        Announcer, ConflictAnswer, DocKey, DocumentAutosave, SaveState, conflict_question, not_replaced_message, opening_message, save_state_badge,
+        Announcer, ConflictAnswer, DocKey, DocumentAutosave, LastChanges, SaveState, conflict_question, not_replaced_message, opening_message,
+        save_state_badge,
     };
     use figcraft_ui_egui::i18n::trf;
-    use figcraft_ui_egui::{Delivery, FigApp, browser_stopped};
+    use figcraft_ui_egui::{Delivery, FigApp};
     use wasm_bindgen::JsCast as _;
     use wasm_bindgen::closure::Closure;
 
-    use super::{Leaving, Loading, Stopped, asks_before_leaving};
+    use super::{Leaving, Loading, Rescue, asks_before_leaving};
     use crate::document_store::IndexedDbStore;
+    use crate::recovery::Copies;
+    use crate::web::LocalSlot;
 
     /// Not on screen: the app is drawn on the canvas, which a screen reader sees nothing of.
     const HEARD_ONLY: &str = "position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap";
@@ -133,7 +185,8 @@ mod page {
         others: usize,
         /// The conflict's question is put aside.
         later: bool,
-        stopped: Stopped,
+        /// Once the page stopped.
+        rescue: Option<Rescue>,
         announcer: Announcer,
         /// Says the save state out loud.
         status: Option<web_sys::Element>,
@@ -156,7 +209,7 @@ mod page {
                 loading: Loading::default(),
                 others: 0,
                 later: false,
-                stopped: Stopped::default(),
+                rescue: None,
                 announcer: Announcer::default(),
                 status: status_line(),
             };
@@ -192,8 +245,8 @@ mod page {
             loading == Some(None)
         }
 
-        /// Where the panic hook keeps the other files: only a page of this document opens them again,
-        /// for the key may tell one user's documents from another's.
+        /// Where the panic hook keeps the files with unsaved changes: only a page of this document opens
+        /// them again, for the key may tell one user's documents from another's.
         pub fn recovery_key(&self) -> &str {
             &self.1
         }
@@ -282,7 +335,11 @@ mod page {
                     return;
                 }
                 // The page's last moments can come in the middle of a frame that stopped.
-                let unsaved = document.0.try_borrow_mut().map_or(true, |mut kept| {
+                let unsaved = document.0.try_borrow_mut().map_or(true, |mut held| {
+                    let kept = &mut *held;
+                    if let Some(rescue) = &kept.rescue {
+                        return rescue.changes(kept.autosave.stored(), kept.store.saving()) == LastChanges::Saving;
+                    }
                     kept.autosave.save_at_once(now_secs());
                     asks_before_leaving(kept.others, kept.autosave.stored())
                 });
@@ -306,11 +363,10 @@ mod page {
     }
 
     impl Kept {
-        /// What the page says now that it stopped: its document counts as kept only once the store
-        /// has all of it.
-        fn stopped(&mut self) -> String {
-            let (unsaved, kept) = self.stopped.count(self.autosave.stored());
-            browser_stopped(unsaved, kept)
+        /// What the page says now that it stopped; `saving`: a save may still end well.
+        fn stopped(&mut self, saving: bool, slot: LocalSlot) -> String {
+            let stored = self.autosave.stored();
+            self.rescue.as_mut().map(|r| r.says(stored, saving, &slot)).unwrap_or_default()
         }
 
         fn file_name(&self) -> String {
@@ -318,27 +374,32 @@ mod page {
         }
     }
 
-    /// The page stopped on an internal error: hand the browser what isn't saved, and `say` what
-    /// becomes of it, again once the browser has it. `keep` keeps the unsaved files but the tab it is
-    /// given, for the next page to find under a key: how many there were, and how many it kept.
-    /// False: the page has no document of its own.
-    pub fn save_on_panic(keep: impl FnOnce(&str, Option<u64>) -> (usize, usize), say: impl Fn(&str) + 'static) -> bool {
+    /// The page stopped on an internal error: keep its files for the next page, `say` what becomes of
+    /// them, then hand the store what it lacks of the document, and `say` it again as that ends.
+    /// Keeping comes first: a second error, in the save for one, ends everything at once. `copies`
+    /// gives the files with unsaved changes, the document in the tab it is given apart. False: the
+    /// page has no document of its own.
+    pub fn save_on_panic(copies: impl FnOnce(Option<u64>) -> Copies, say: impl Fn(&str) + 'static) -> bool {
         let Some(document) = DOCUMENT.with(|d| d.try_borrow().ok().and_then(|d| d.clone())) else { return false };
+        let slot = LocalSlot(document.recovery_key());
         // It stopped in the middle of looking after the document, which is then a file like the others.
         let Ok(mut held) = document.0.try_borrow_mut() else {
-            let (unsaved, kept) = keep(document.recovery_key(), None);
-            say(&browser_stopped(unsaved.max(1), (kept > 0).then_some(kept)));
+            say(&Rescue::keep(false, copies(None), &slot).says(false, false, &slot));
             return true;
         };
         let kept = &mut *held;
-        kept.stopped.at_risk = !kept.autosave.stored();
-        kept.autosave.save_at_once(now_secs());
-        kept.stopped.others = keep(document.recovery_key(), kept.autosave.uid());
-        say(&kept.stopped());
+        let at_risk = !kept.autosave.stored();
+        kept.rescue = Some(Rescue::keep(at_risk, copies(kept.autosave.uid()), &slot));
+        let may_save = !matches!(kept.autosave.state(), Some(SaveState::Conflict(_)));
+        say(&kept.stopped(may_save, slot));
+        kept.autosave.save_at_once_without_thumbnail(now_secs());
+        let saving = kept.store.saving();
+        say(&kept.stopped(saving, slot));
         let document = document.clone();
         kept.store.tell(Rc::new(move || {
             if let Ok(mut kept) = document.0.try_borrow_mut() {
-                say(&kept.stopped());
+                let saving = kept.store.saving();
+                say(&kept.stopped(saving, LocalSlot(document.recovery_key())));
             }
         }));
         true
@@ -417,6 +478,79 @@ mod tests {
         assert_eq!(stopped(true, (2, 2)).count(false), (3, Some(2)), "the document was lost");
         assert_eq!(stopped(false, (2, 2)).count(true), (2, Some(2)));
         assert_eq!(stopped(false, (0, 0)).count(true), (0, None));
+    }
+
+    /// Storage with room for this many bytes.
+    struct Room(usize, std::cell::RefCell<Option<String>>);
+
+    impl Slot for Room {
+        fn read(&self) -> Option<String> {
+            self.1.borrow().clone()
+        }
+        fn write(&self, list: &str) -> bool {
+            let fits = list.len() <= self.0;
+            if fits {
+                self.1.replace(Some(list.to_string()));
+            }
+            fits
+        }
+    }
+
+    impl Room {
+        fn list(&self) -> Vec<String> {
+            serde_json::from_str(&self.read().unwrap_or("[]".into())).unwrap()
+        }
+    }
+
+    fn copies(document: Option<&str>, files: &[&str]) -> Copies {
+        Copies { document: document.map(String::from), others: files.len(), files: files.iter().map(|f| f.to_string()).collect() }
+    }
+
+    #[test]
+    fn a_stopped_page_keeps_its_document_until_the_store_has_it() {
+        let slot = Room(100, Default::default());
+        slot.write(r#"["theirs"]"#);
+        let mut rescue = Rescue::keep(true, copies(Some("document"), &["other"]), &slot);
+        assert_eq!(slot.list(), ["theirs", "document", "other"], "the store may never get it");
+        // Whether the save runs, failed, or never began (a conflict).
+        for saving in [true, false] {
+            assert!(rescue.says(false, saving, &slot).contains("Reload the page to get your unsaved files back."));
+            assert_eq!(slot.list().len(), 3);
+        }
+        // Another copy of the document there would open beside the stored one.
+        assert!(rescue.says(true, false, &slot).contains("Reload the page to get your unsaved files back."));
+        assert_eq!(slot.list(), ["theirs", "other"]);
+    }
+
+    #[test]
+    fn a_document_the_store_has_leaves_no_copy() {
+        let slot = Room(100, Default::default());
+        let mut rescue = Rescue::keep(false, copies(Some("document"), &[]), &slot);
+        assert!(slot.list().is_empty());
+        assert!(rescue.says(true, false, &slot).contains("Reload the page to start again."));
+    }
+
+    #[test]
+    fn a_stopped_page_never_says_to_reload_while_that_loses_its_document() {
+        let slot = Room(12, Default::default());
+        let mut rescue = Rescue::keep(true, copies(Some("a document over the room there is"), &["other"]), &slot);
+        assert_eq!(slot.list(), ["other"]);
+        let saving = rescue.says(false, true, &slot);
+        assert!(saving.contains("Keep this page open") && !saving.contains("Reload"), "{saving}");
+        let lost = rescue.says(false, false, &slot);
+        assert!(lost.contains("couldn't be saved") && lost.contains("are kept") && !lost.contains("Reload"), "{lost}");
+        assert!(rescue.says(true, false, &slot).contains("Reload the page to get your unsaved files back."));
+    }
+
+    #[test]
+    fn a_file_the_documents_copy_left_no_room_for_gets_it_later() {
+        let slot = Room(12, Default::default());
+        let mut rescue = Rescue::keep(true, copies(Some("document"), &["other"]), &slot);
+        assert_eq!(slot.list(), ["document"]);
+        assert!(!rescue.says(false, true, &slot).contains("Reload"), "the other file is only here");
+        assert!(rescue.says(false, false, &slot).contains("the browser had room for"));
+        assert!(rescue.says(true, false, &slot).contains("Reload the page to get your unsaved files back."));
+        assert_eq!(slot.list(), ["other"]);
     }
 
     #[test]

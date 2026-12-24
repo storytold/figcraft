@@ -40,6 +40,8 @@ struct Shared {
     tickets: RefCell<Tickets>,
     answers: RefCell<Vec<(Ticket, Answer)>>,
     revisions: RefCell<Revisions>,
+    /// How many saves have no answer yet.
+    saving: Cell<usize>,
     /// Called with each answer in place of a frame, once the app has stopped.
     told: RefCell<Option<Rc<dyn Fn()>>>,
 }
@@ -53,6 +55,7 @@ impl IndexedDbStore {
             tickets: RefCell::default(),
             answers: RefCell::default(),
             revisions: RefCell::default(),
+            saving: Cell::default(),
             told: RefCell::default(),
         }))
     }
@@ -60,6 +63,11 @@ impl IndexedDbStore {
     /// From now on call `told` with each answer: no frame runs any more.
     pub fn tell(&self, told: Rc<dyn Fn()>) {
         self.0.told.replace(Some(told));
+    }
+
+    /// Whether a save has not been answered yet.
+    pub fn saving(&self) -> bool {
+        self.0.saving.get() > 0
     }
 
     fn answer(&self, work: impl Future<Output = Answer> + 'static) -> Ticket {
@@ -85,20 +93,35 @@ impl DocumentStore for IndexedDbStore {
     }
 
     fn save(&mut self, key: &DocKey, name: &str, bytes: Vec<u8>) -> Ticket {
-        if browser_can_read(FILE, bytes.len() as f64).is_err() {
-            return self.answer(async { Err(StoreError::TooLarge) });
-        }
-        let (shared, key) = (self.0.clone(), key.clone());
-        let record = match record(name, &bytes) {
-            Ok(record) => record,
-            Err(e) => return self.answer(async move { Err(failed(&e)) }),
-        };
+        let begun = self.0.begin(key, name, bytes);
+        let shared = self.0.clone();
+        shared.saving.update(|n| n + 1);
+        self.answer(async move {
+            let answer = match begun {
+                Ok(save) => save.await,
+                Err(e) => Err(e),
+            };
+            shared.saving.update(|n| n - 1);
+            answer
+        })
+    }
+
+    fn poll(&mut self) -> Vec<(Ticket, Answer)> {
+        self.0.answers.take()
+    }
+}
+
+impl Shared {
+    /// Begin a save here when the database is open: a page that is closing has no later.
+    fn begin(self: &Rc<Self>, key: &DocKey, name: &str, bytes: Vec<u8>) -> Result<impl Future<Output = Answer> + use<>, StoreError> {
+        browser_can_read(FILE, bytes.len() as f64).map_err(|_| StoreError::TooLarge)?;
+        let record = record(name, &bytes).map_err(|e| failed(&e))?;
         // The browser has its own copy now.
         drop(bytes);
-        let open = self.0.db.borrow().clone();
-        // Begun here when it can be: a page that is closing has no later.
-        let begun = open.map(|db| shared.replace(&db, &key, &record));
-        self.answer(async move {
+        let open = self.db.borrow().clone();
+        let begun = open.map(|db| self.replace(&db, key, &record));
+        let (shared, key) = (self.clone(), key.clone());
+        Ok(async move {
             let replaced = match begun {
                 Some(replaced) => replaced,
                 None => {
@@ -110,12 +133,6 @@ impl DocumentStore for IndexedDbStore {
         })
     }
 
-    fn poll(&mut self) -> Vec<(Ticket, Answer)> {
-        self.0.answers.take()
-    }
-}
-
-impl Shared {
     async fn load(self: &Rc<Self>, key: &DocKey) -> Answer {
         let db = self.database().await?;
         let request = documents(&db, web_sys::IdbTransactionMode::Readonly)

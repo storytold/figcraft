@@ -367,9 +367,13 @@ download a copy, or load the stored version (offered only when there is one). Th
 in place of the tab's own, which goes only once the other is open.
 
 **Other files.** The document's tab can't be closed. Other files opened in the same window are not
-kept: they show no save state, and closing the page asks while they have unsaved changes. When FigCraft
-stops on an internal error, those the browser has room for go to local storage
-(`figcraft.recovery:<key>`), and the next page of the same document opens them again, unsaved.
+kept: they show no save state, and closing the page asks while they have unsaved changes.
+
+**When FigCraft stops on an internal error.** Files with unsaved changes go to local storage
+(`figcraft.recovery:<key>`) as far as it has room, behind those of another tab that stopped. The next
+page of the same document opens them again, unsaved. The document itself is among them until its last
+changes are stored, and stays there when they can't be: another tab changed it, for one. The page says
+what comes back, and says to keep it open while changes are only on their way to the database.
 
 **Which mode wins.** `embed` pages ignore `data-document-key`. On every other page it comes before
 `data-host`, `?host=parent`, the workspace meta tag, `#present=` and `#join=`, which are then ignored.

@@ -29,6 +29,12 @@ impl Copy {
         let (doc, versions, branches) = recovery_copy(s, d);
         Self { uid: d.uid, stamp: stamp(s, d), doc, versions, branches }
     }
+
+    /// A `.figcraft` file in base64, made without a thumbnail: drawing may be what stopped the page.
+    fn file(&self) -> Option<String> {
+        let bytes = figcraft_format::save_bytes_with_history(&self.doc, None, &self.versions, &self.branches).ok()?;
+        Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+    }
 }
 
 /// The page's files with unsaved changes, as of the last frame.
@@ -49,7 +55,17 @@ impl Unsaved {
         }
     }
 
-    /// Leave out the tab `uid`, which is kept another way.
+    /// What a page that stopped has to keep: the copy of its own document, in the tab `document`,
+    /// apart from the others'.
+    pub fn split(&mut self, document: Option<u64>) -> Copies {
+        let own = self.0.iter().find(|c| Some(c.uid) == document).and_then(Copy::file);
+        if let Some(uid) = document {
+            self.leave_out(uid);
+        }
+        Copies { document: own, others: self.count(), files: self.files() }
+    }
+
+    /// Leave out the tab `uid`.
     pub fn leave_out(&mut self, uid: u64) {
         self.0.retain(|c| c.uid != uid);
     }
@@ -61,12 +77,19 @@ impl Unsaved {
 
     /// Each file as a saved `.figcraft` file in base64 (one that can't be written is left out).
     pub fn files(&self) -> Vec<String> {
-        let b64 = base64::engine::general_purpose::STANDARD;
-        self.0
-            .iter()
-            .filter_map(|c| figcraft_format::save_bytes_with_history(&c.doc, None, &c.versions, &c.branches).ok().map(|b| b64.encode(b)))
-            .collect()
+        self.0.iter().filter_map(Copy::file).collect()
     }
+}
+
+/// The recovery copies of a page that stopped ([`Unsaved::split`]), as files.
+#[derive(Default)]
+pub struct Copies {
+    /// The page's own document, when it has unsaved changes.
+    pub document: Option<String>,
+    /// How many other files have unsaved changes.
+    pub others: usize,
+    /// Those of them that could be written.
+    pub files: Vec<String>,
 }
 
 /// Keep as many of `files` as the storage takes, in order: `put` stores the list's JSON and says
@@ -105,6 +128,15 @@ pub fn add(files: Vec<String>, slot: &impl Slot) -> Vec<String> {
         kept == before
     };
     files.into_iter().filter(doesnt_fit).collect()
+}
+
+/// Take one copy of `file` out of the list. The others stay, those of other tabs too.
+pub fn take_out(file: &str, slot: &impl Slot) {
+    let mut there = copies(slot.read());
+    if let Some(at) = there.iter().position(|c| c == file) {
+        there.remove(at);
+        slot.write(&json!(there).to_string());
+    }
 }
 
 /// The copies in a stored list; none when it holds junk.

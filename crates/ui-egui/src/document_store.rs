@@ -17,7 +17,9 @@ mod badge;
 mod badge_tests;
 
 pub use autosave::{AutosavePolicy, DocumentAutosave, Ended, Opening, SaveState, Trouble};
-pub use badge::{Announcer, ConflictAnswer, conflict_question, not_replaced_message, opening_message, save_state_badge};
+pub use badge::{
+    Announcer, ConflictAnswer, LastChanges, conflict_question, not_replaced_message, opening_message, save_state_badge, stopped_message,
+};
 
 /// The longest key taken (bytes).
 const MAX_KEY_BYTES: usize = 1024;

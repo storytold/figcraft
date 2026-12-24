@@ -244,15 +244,16 @@ fn keep_unsaved_on_panic() {
         // Callbacks that run after the page stopped can panic again: the files are kept once.
         ONCE.call_once(|| {
             // A page's own document tells what becomes of its changes itself.
-            if crate::page_document::save_on_panic(keep_unsaved, show_stopped) {
+            if crate::page_document::save_on_panic(unsaved_copies, show_stopped) {
                 return;
             }
             // A host page keeps the files itself (it hears `dirty`); copies here would open in whichever document starts next.
             let (unsaved, kept) = if HOST_MODE.with(|h| h.get()) {
                 (UNSAVED.with(|u| u.try_borrow().map(|u| u.count()).unwrap_or_default()), None)
             } else {
-                let (unsaved, kept) = keep_unsaved(RECOVERY_KEY, None);
-                (unsaved, Some(kept))
+                let copies = unsaved_copies(None);
+                let given = copies.files.len();
+                (copies.others, Some(given - crate::recovery::add(copies.files, &LocalSlot(RECOVERY_KEY)).len()))
             };
             show_stopped(&figcraft_ui_egui::browser_stopped(unsaved, kept));
         });
@@ -260,7 +261,8 @@ fn keep_unsaved_on_panic() {
 }
 
 /// The recovery copies under a key of the page's local storage.
-struct LocalSlot<'a>(&'a str);
+#[derive(Clone, Copy)]
+pub(crate) struct LocalSlot<'a>(pub &'a str);
 
 impl crate::recovery::Slot for LocalSlot<'_> {
     fn read(&self) -> Option<String> {
@@ -271,18 +273,9 @@ impl crate::recovery::Slot for LocalSlot<'_> {
     }
 }
 
-/// Keep the files with unsaved changes, but the tab `besides`, in the page's storage under `key`,
-/// behind those another tab kept there: how many there are, and how many it had room for.
-fn keep_unsaved(key: &str, besides: Option<u64>) -> (usize, usize) {
-    let (unsaved, files) = UNSAVED.with(|u| {
-        let Ok(mut u) = u.try_borrow_mut() else { return Default::default() };
-        if let Some(uid) = besides {
-            u.leave_out(uid);
-        }
-        (u.count(), u.files())
-    });
-    let given = files.len();
-    (unsaved, given - crate::recovery::add(files, &LocalSlot(key)).len())
+/// The files with unsaved changes, the page's own document in the tab `document` apart.
+fn unsaved_copies(document: Option<u64>) -> crate::recovery::Copies {
+    UNSAVED.with(|u| u.try_borrow_mut().map(|mut u| u.split(document)).unwrap_or_default())
 }
 
 /// The files the last page kept under `key` when it stopped, removed from the storage.
@@ -413,7 +406,8 @@ impl eframe::App for WebShell {
         }
         if let Some(document) = &self.document {
             let s = &mut self.fig.session;
-            // The other files of a page that stopped come back behind the document.
+            // What a page that stopped kept comes back behind the document: its other files, and the
+            // document's own changes when the store didn't get them.
             if document.frame(s, ctx) {
                 let front = s.active;
                 let recovered = crate::recovery::restore(s, take_unsaved(document.recovery_key()));

@@ -142,3 +142,30 @@ pub fn opening_message(opening: Opening) -> &'static str {
         Opening::NewerVersion => tr("A newer version of FigCraft keeps the documents here. Reload the page to get it. Nothing was changed."),
     }
 }
+
+/// Where the last changes of a page's document are once the page stopped on an internal error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LastChanges {
+    /// In the store or in the page's recovery copies, or there were none.
+    Kept,
+    /// Only on their way to the store.
+    Saving,
+    /// Nowhere: the save failed or couldn't begin, and there was no room for a copy.
+    Lost,
+}
+
+/// What a page with a document of its own says once it stopped: `unsaved` files had unsaved changes,
+/// the document among them, and `kept` of them come back (`None`: not one). It asks for a reload only
+/// when that loses nothing the browser may still keep.
+pub fn stopped_message(changes: LastChanges, unsaved: usize, kept: Option<usize>) -> String {
+    let next = match (changes, kept) {
+        (LastChanges::Kept, _) => return crate::browser_stopped(unsaved, Some(kept.unwrap_or_default())),
+        (LastChanges::Saving, _) => tr("This document's last changes are still being saved. Keep this page open until this message changes."),
+        (LastChanges::Lost, Some(_)) => tr(
+            "This document's last changes couldn't be saved. The other unsaved files the browser had room for are kept, and open again with this page.",
+        ),
+        (LastChanges::Lost, None) if unsaved > 1 => tr("Neither this document's last changes nor the other unsaved files could be saved."),
+        (LastChanges::Lost, None) => tr("This document's last changes couldn't be saved."),
+    };
+    format!("{} {next}", tr("FigCraft stopped because of an internal error."))
+}
