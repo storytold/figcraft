@@ -689,7 +689,7 @@ type Failure = (String, String, String);
 fn check_script(s: &mut Session, script: &str, values: &[Result<Value, String>], io: &mut Io) -> CliResult<i32> {
     let mut found: Vec<Failure> = Vec::new();
     let outcomes = s
-        .grouped(&format!("run {script}"), |s| check_steps(s, "", values, false, &mut found))
+        .grouped(&format!("run {script}"), |s| check_steps(s, "", values, script_steps(values), false, &mut found))
         .map_err(|e| CliError::Failed(format!("{script}: {e}")))?;
     for outcome in outcomes {
         outln!(io, "{outcome}");
@@ -716,7 +716,8 @@ fn check_script(s: &mut Session, script: &str, values: &[Result<Value, String>],
 }
 
 /// Check `values`, the steps of one batch (`prefix` says where it is: `""`, or `"4."` inside step
-/// 4), in a scope of their own: their outcomes, each failure added to `found`. A malformed step, or
+/// 4) as written and `steps` as read, in a scope of their own: their outcomes, each failure added to
+/// `found`. A malformed step, or
 /// one whose `as` an earlier step has, fails without running, so a reference to it is one to a
 /// failed step; a nested batch's steps are checked the same way. `aborts`: the batch stops at its
 /// first failed step when it runs.
@@ -724,10 +725,10 @@ fn check_steps(
     s: &mut Session,
     prefix: &str,
     values: &[Result<Value, String>],
+    steps: Vec<Result<BatchStep, String>>,
     aborts: bool,
     found: &mut Vec<Failure>,
 ) -> figcraft_engine::Result<Vec<Value>> {
-    let steps = script_steps(values);
     // What is wrong with each step before it runs.
     let mut early: Vec<Option<String>> = steps.iter().map(|step| step.as_ref().err().cloned()).collect();
     let mut named: HashMap<String, usize> = HashMap::new();
@@ -783,8 +784,10 @@ fn check_steps(
 }
 
 /// The next step of `scope`, a nested `command.batch` with `params`, checked: each of its steps is
-/// checked as a step of the script, and, as when it runs, it fails and is taken back when one of
-/// them failed, unless its `onError` is `"continue"`. Its outcome; the failures are added to `found`.
+/// checked as a step of the script, read as the batch reads it, and, as when it runs, it fails and
+/// is taken back when one of them failed, unless its `onError` is `"continue"`. A step it can't
+/// read, or a name two steps take, fails it before anything runs, so nothing its steps write is
+/// kept. Its outcome; the failures are added to `found`.
 fn check_batch(s: &mut Session, scope: &mut BatchScope, prefix: &str, params: &Value, found: &mut Vec<Failure>) -> figcraft_engine::Result<Value> {
     let i = scope.next_step();
     let (continues, commands) = match batch_params(params) {
@@ -797,10 +800,22 @@ fn check_batch(s: &mut Session, scope: &mut BatchScope, prefix: &str, params: &V
         }
     };
     let values: Vec<Result<Value, String>> = commands.iter().cloned().map(Ok).collect();
+    let steps: Vec<_> = commands.iter().enumerate().map(|(j, c)| figcraft_engine::batch::parse_step(j, c).map_err(|e| e.to_string())).collect();
+    // Why the batch would run none of its steps; that mistake is also listed as a failed step inside.
+    let unread = match steps.iter().find_map(|step| step.as_ref().err()) {
+        Some(e) => Some(e.clone()),
+        None => BatchScope::new(&steps.iter().flatten().cloned().collect::<Vec<_>>()).err().map(|e| e.to_string()),
+    };
     let label = params.get("label").and_then(Value::as_str).unwrap_or("Batch");
     let (mut inner, mut failed_inside) = (Vec::new(), false);
     let checked = s.grouped(label, |s| {
-        inner = check_steps(s, &format!("{prefix}{i}."), &values, !continues, found)?;
+        let prefix = format!("{prefix}{i}.");
+        if let Some(e) = unread {
+            inner = figcraft_engine::file_access::held_writes_discarded(|| check_steps(s, &prefix, &values, steps, !continues, found))?;
+            failed_inside = true;
+            return Err(figcraft_engine::EngineError::Other(e));
+        }
+        inner = check_steps(s, &prefix, &values, steps, !continues, found)?;
         // With "abort", the first failed step fails the batch and takes it back.
         match inner.iter().find(|o| o["ok"] == false) {
             Some(first) if !continues => {

@@ -252,7 +252,7 @@ fn run_check_lists_every_failure_and_writes_nothing() {
     let lines: Vec<Value> = String::from_utf8_lossy(&r.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(lines.len(), 24, "a line for every step");
     let failed: Vec<&Value> = lines.iter().filter(|l| l["ok"] == false).map(|l| &l["step"]).collect();
-    assert_eq!(failed, [1, 2, 3, 4, 5, 7, 10, 12, 13, 14, 16, 17, 18, 19, 22], "{err}");
+    assert_eq!(failed, [1, 2, 3, 4, 5, 7, 10, 12, 13, 14, 16, 17, 18, 19, 20, 22], "{err}");
     assert_eq!(lines[5]["blockedBy"], 1);
     assert!(lines[10].get("blockedBy").is_none(), "a reference with a mistake of its own: {}", lines[10]);
     assert!(err.contains("step 2 (node.set)") && err.contains("bogusProp"), "{err}");
@@ -272,7 +272,7 @@ fn run_check_lists_every_failure_and_writes_nothing() {
     assert!(err.contains("step 18 (node.set)") && err.contains("`field` must be a string"), "{err}");
     // Every step of a nested batch, also one that stops at its first failure or holds a malformed step.
     assert!(err.contains("steps 19.0, 19.1 (no.abort): unknown command"), "{err}");
-    assert!(err.contains("step 20.0 (): `command` (a string) is required"), "{err}");
+    assert!(err.contains("step 20.0 (): ") && err.contains("step 0 has no `command`"), "{err}");
     assert!(err.contains("step 20.1 (no.later): unknown command"), "{err}");
     assert!(err.contains("step 22 (file.exportLayers)") && err.contains("is a file, not a folder"), "{err}");
     assert!(err.contains("check: 20 step(s) failed"), "{err}");
@@ -404,6 +404,39 @@ fn run_check_drops_what_an_aborted_batch_would_have_written() {
     assert!(!err.contains("step 1.2") && !err.contains("step 1.3"), "{err}");
     assert!(err.contains("step 2 (image.place)"), "the export never happened: {err}");
     assert!(lines[0]["ok"] == true && lines[1]["ok"] == false && lines[2]["ok"] == false, "{lines:?}");
+    assert!(!png.exists(), "nothing written");
+    std::fs::remove_dir_all(&d).ok();
+}
+
+/// `run --check` reads a nested batch's steps as the batch does: one with a step it can't read
+/// runs none of them, also with `"onError": "continue"`, so later steps get nothing from it, and
+/// one whose steps it reads (`params` that aren't an object included) checks as it runs.
+#[test]
+fn run_check_reads_nested_steps_as_the_batch_does() {
+    use serde_json::{Value, json};
+    let d = tmp("run-check-nested-read");
+    let png = d.join("made.png");
+    let steps = json!([
+        {"command": "command.batch", "params": {"onError": "continue", "commands": [
+            {"command": "frame.create", "params": {"x": 0, "y": 0, "width": 10, "height": 10}},
+            {"params": {}},
+            {"command": "file.export", "params": {"ids": [{"$step": 0}], "format": "png", "path": png}}
+        ]}},
+        {"command": "node.set", "params": {"ids": [{"$step": 0, "field": "0/result/id"}], "props": {"name": "x"}}},
+        {"command": "image.place", "params": {"path": png}},
+        {"command": "command.batch", "params": {"commands": [{"command": "select.none", "params": []}]}}
+    ]);
+    let script = d.join("s.json");
+    std::fs::write(&script, steps.to_string()).unwrap();
+    let r = bin().args(["--no-system-fonts", "run"]).arg(&script).arg("--check").output().unwrap();
+    let err = String::from_utf8_lossy(&r.stderr);
+    assert_eq!(r.status.code(), Some(1), "{err}");
+    let lines: Vec<Value> = String::from_utf8_lossy(&r.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert!(err.contains("step 0.1 ()") && err.contains("has no `command`"), "{err}");
+    assert_eq!(lines[0]["ok"], false, "the batch runs none of its steps: {}", lines[0]);
+    assert_eq!(lines[1]["blockedBy"], 0, "{}", lines[1]);
+    assert!(err.contains("step 2 (image.place)"), "the batch's export never happens: {err}");
+    assert_eq!(lines[3]["ok"], true, "{err}");
     assert!(!png.exists(), "nothing written");
     std::fs::remove_dir_all(&d).ok();
 }

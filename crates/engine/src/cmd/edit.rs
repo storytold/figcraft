@@ -629,17 +629,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let continue_on_error = crate::batch::continues_on_error(p)?;
             let label = string(p, "label").unwrap_or_else(|| "Batch".into());
             let cmds: Vec<BatchStep> = match get(p, "commands") {
-                Some(Value::Array(a)) => {
-                    let mut out = Vec::new();
-                    for (i, c) in a.iter().enumerate() {
-                        let cmd =
-                            c.get("command").and_then(Value::as_str).ok_or_else(|| bad("command.batch", format!("step {i} has no `command`")))?;
-                        crate::batch::refuse_unknown_step_keys(i, c)?;
-                        let params = c.get("params").cloned().unwrap_or(json!({}));
-                        out.push(BatchStep { name: crate::batch::step_name(i, c)?, ..BatchStep::new(cmd, params) });
-                    }
-                    out
-                }
+                Some(Value::Array(a)) => a.iter().enumerate().map(|(i, c)| crate::batch::parse_step(i, c)).collect::<Result<_>>()?,
                 _ => return Err(bad("command.batch", "`commands` must be an array")),
             };
             Ok(Value::Array(if continue_on_error { s.batch_continue(&label, &cmds)? } else { s.batch(&label, &cmds)? }))

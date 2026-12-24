@@ -458,7 +458,8 @@ impl Session {
     /// refers to a failed step: the error it gives whatever layer that step would have made, its
     /// own mistake (a bad property value, say). Each reference to a failed step's `id`, anywhere in
     /// the params (`id`, `ids`, `parent`…), is stood in for by a new layer of each kind in turn,
-    /// and each to another value of it (a `path`, say) by a value of each JSON type in turn; only
+    /// and each to another value of it (a `path`, say) by a value of each JSON type in turn, the
+    /// others meanwhile by a value of a type the step gets past; only
     /// when the step fails with every one, the same way with each that the error doesn't name (a
     /// rectangle can't hold layers, `path` must be a string, say), is that its error. Nothing the
     /// stand-ins or the step do is kept, in the document or in the held files.
@@ -466,54 +467,81 @@ impl Session {
         if !crate::file_access::writes_are_held() || cmd == "command.batch" {
             return None;
         }
-        /// Stands in `id` and `other` for the references in `v` (under `key`), noting the keys of
-        /// those `other` replaced; whether there were any.
-        fn swap(scope: &BatchScope, v: &mut Value, key: &str, id: &Value, other: &Value, keys: &mut Vec<String>) -> bool {
+        /// Stands in `id` and, in turn, `others` for the references in `v` (under `key`), noting the
+        /// keys of those `others` replaced; whether there were any.
+        fn swap(scope: &BatchScope, v: &mut Value, key: &str, id: &Value, others: &[Value], keys: &mut Vec<String>) -> bool {
             if let Some(names_an_id) = scope.failed_reference(v) {
+                *v = if names_an_id { id.clone() } else { others.get(keys.len()).cloned().unwrap_or_else(|| json!(OTHER)) };
                 if !names_an_id {
                     keys.push(key.to_string());
                 }
-                *v = if names_an_id { id } else { other }.clone();
                 return true;
             }
             match v {
-                Value::Array(a) => a.iter_mut().fold(false, |any, v| swap(scope, v, key, id, other, keys) | any),
-                Value::Object(o) => o.iter_mut().fold(false, |any, (k, v)| swap(scope, v, k, id, other, keys) | any),
+                Value::Array(a) => a.iter_mut().fold(false, |any, v| swap(scope, v, key, id, others, keys) | any),
+                Value::Object(o) => o.iter_mut().fold(false, |any, (k, v)| swap(scope, v, k, id, others, keys) | any),
                 _ => false,
             }
         }
         const OTHER: &str = "stand-in";
-        let stand_in = |round: usize, id: &Value| {
-            // The array holds the new layer, so a whole `ids` list taken from a failed step has a target.
-            let others = [json!(OTHER), json!(1), Value::Null, json!(true), json!([id]), json!({})];
+        const TYPES: usize = 6;
+        // The array holds the new layer, so a whole `ids` list taken from a failed step has a target.
+        let typed = |t: usize, id: &Value| match t % TYPES {
+            0 => json!(OTHER),
+            1 => json!(1),
+            2 => Value::Null,
+            3 => json!(true),
+            4 => json!([id]),
+            _ => json!({}),
+        };
+        // Each reference to another value takes the value of the JSON type `types` gives it.
+        let stand_in = |types: &[usize], id: &Value| {
+            let others: Vec<Value> = types.iter().map(|t| typed(*t, id)).collect();
             let (mut p, mut keys) = (params.clone(), Vec::new());
-            swap(scope, &mut p, "", id, &others[round % others.len()], &mut keys).then_some((p, keys))
+            swap(scope, &mut p, "", id, &others, &mut keys).then_some((p, keys))
+        };
+        let create = |kind: &str| match kind {
+            "text" => json!({"type": kind, "select": false, "text": "Text"}),
+            "vector" => json!({"type": kind, "select": false, "path": "M0 0 L100 100"}),
+            _ => json!({"type": kind, "select": false, "width": 100, "height": 100}),
         };
         let (mut errors, mut failed_with_each) = (Vec::with_capacity(STAND_INS.len()), false);
         let stop = || EngineError::Other(String::new());
+        // The step's error, unless it doesn't fail with `p` or is blocked by another reference.
+        let run = |s: &mut Self, p: &Value| match s.checkpointed(None, |s| s.execute_batch_step(scope, cmd, p)) {
+            Err(e) if !matches!(e, EngineError::Waiting) && scope.take_blocked().is_none() => Ok(e.to_string()),
+            _ => Err(stop()),
+        };
         // Always fails, so everything in it is taken back.
         let _: Result<()> = crate::file_access::held_writes_discarded(|| {
             self.checkpointed(None, |s| {
+                // For each other value in turn, the first type the step gets past (its error doesn't
+                // name the key), the ones before it keeping theirs: an `ids` list and a `name`, say.
+                let first = s.execute("node.create", &create(STAND_INS[0]))?;
+                let mut fit = vec![0; stand_in(&[], &first["id"]).ok_or_else(stop)?.1.len()];
+                for j in 0..fit.len() {
+                    for t in 0..TYPES {
+                        fit[j] = t;
+                        let (p, keys) = stand_in(&fit, &first["id"]).ok_or_else(stop)?;
+                        if !run(s, &p)?.contains(keys[j].as_str()) {
+                            break;
+                        }
+                    }
+                }
                 for (round, kind) in STAND_INS.into_iter().enumerate() {
-                    let create = match kind {
-                        "text" => json!({"type": kind, "select": false, "text": "Text"}),
-                        "vector" => json!({"type": kind, "select": false, "path": "M0 0 L100 100"}),
-                        _ => json!({"type": kind, "select": false, "width": 100, "height": 100}),
-                    };
-                    let made = s.execute("node.create", &create)?;
-                    let (p, keys) = stand_in(round, &made["id"]).ok_or_else(stop)?;
+                    let made = s.execute("node.create", &create(kind))?;
+                    // One other value goes through every type while the rest keep the one that fits.
+                    let mut types = fit.clone();
+                    if !fit.is_empty() {
+                        types[round % fit.len()] += round / fit.len();
+                    }
+                    let (p, keys) = stand_in(&types, &made["id"]).ok_or_else(stop)?;
                     // How errors name a layer: `12 (RECTANGLE "Rectangle")`.
                     let named = format!("{} (", made["id"].as_str().map_or_else(|| made["id"].to_string(), str::to_string));
-                    match s.checkpointed(None, |s| s.execute_batch_step(scope, cmd, &p)) {
-                        // A reference to a failed step elsewhere in the params still blocks it.
-                        Err(e) if !matches!(e, EngineError::Waiting) && scope.take_blocked().is_none() => {
-                            let e = e.to_string();
-                            // Not one about the stand-in: one the step makes whatever is there.
-                            if !e.contains(&named) && !e.contains(OTHER) && !keys.iter().any(|k| e.contains(k.as_str())) {
-                                errors.push(e);
-                            }
-                        }
-                        _ => return Err(stop()),
+                    let e = run(s, &p)?;
+                    // Not one about the stand-in: one the step makes whatever is there.
+                    if !e.contains(&named) && !e.contains(OTHER) && !keys.iter().any(|k| e.contains(k.as_str())) {
+                        errors.push(e);
                     }
                 }
                 failed_with_each = true;

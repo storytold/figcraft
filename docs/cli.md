@@ -387,7 +387,8 @@ that batch.
 `icons.download` and `font.download` check their step but start no download. Steps that reach a
 server still do. stderr lists each failure with its step and command, and every step of a nested
 `command.batch` as `11.0`, `11.1`; without `"onError": "continue"` the nested batch also fails
-when one of its steps did. Equal errors are listed together, and a step that fails only because it
+when one of its steps did, and with it, it still fails, running none of its steps, when it can't
+read one (a step without `command`, say) or two take the same `as`. Equal errors are listed together, and a step that fails only because it
 refers (`$step`, `$ref`) to a failed step says so, its result line naming that step in
 `blockedBy`. A step that would fail whatever the failed step gave it reports its own error instead:
 whatever layer that step made, as its `id`, one of its `ids` or its `parent`, also through a

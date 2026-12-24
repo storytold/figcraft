@@ -83,6 +83,15 @@ pub fn continues_on_error(params: &Value) -> Result<bool> {
     }
 }
 
+/// Step `step` of a `command.batch`'s `commands`, `json` as written. Any step that fails here fails
+/// the whole batch before it runs.
+pub fn parse_step(step: usize, json: &Value) -> Result<BatchStep> {
+    let cmd = json.get("command").and_then(Value::as_str).ok_or_else(|| bad("command.batch", format!("step {step} has no `command`")))?;
+    refuse_unknown_step_keys(step, json)?;
+    let params = json.get("params").cloned().unwrap_or(serde_json::json!({}));
+    Ok(BatchStep { name: step_name(step, json)?, ..BatchStep::new(cmd, params) })
+}
+
 /// Refuse a step key other than `command`, `params` and `as` (`step` is its index, for the
 /// error): `args` in place of `params` would run the command without them.
 pub fn refuse_unknown_step_keys(step: usize, json: &Value) -> Result<()> {
