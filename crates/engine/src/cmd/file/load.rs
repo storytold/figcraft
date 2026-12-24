@@ -170,12 +170,12 @@ fn load_any(
             if let Some(r) = load_sketch(bytes, &file_stem(name_hint)) {
                 return Ok((r?, true, false));
             }
-            if let Some(r) = figcraft_format::rest::try_import_with(bytes, variables, images) {
-                let (mut doc, warnings) = r.map_err(|e| EngineError::Other(e.to_string()))?;
-                link_instances(&mut doc, false);
+            if let Some(r) = figcraft_format::rest::try_load_with(bytes, variables, images) {
+                let mut loaded = r.map_err(|e| EngineError::Other(e.to_string()))?;
+                link_instances(&mut loaded.doc, false);
                 installed_fonts_first();
-                optical_size_follows_text_size(&mut doc);
-                return Ok((figcraft_format::Loaded { issues: warnings, ..doc.into() }, true, false));
+                optical_size_follows_text_size(&mut loaded.doc);
+                return Ok((loaded, true, false));
             }
             let mut loaded = figcraft_format::load_bytes_with_versions(bytes).map_err(|e| EngineError::Other(e.to_string()))?;
             // Older files saved an untouched default title even after the user chose a filename.

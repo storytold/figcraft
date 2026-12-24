@@ -213,7 +213,7 @@ pub struct ConvertArgs {
     pub in_place: bool,
     /// Write nothing and fail (exit 1, listing why) when OUT would leave out or change content.
     /// For .fig, .jam and .penpot, which report what they can't hold, and .figcraft, which holds everything.
-    /// With --library, also when frames stay unlinked
+    /// Also fails when the REST import skips layers or --library leaves frames unlinked
     #[arg(long)]
     pub strict: bool,
     /// Enable this .figcraft library and link the frames a REST JSON import made of its components'

@@ -159,6 +159,11 @@ pub fn try_import(bytes: &[u8], images: ImageResolver) -> Option<Result<(Documen
 /// [`try_import`] with the local variables response (or its `meta`) for the file, when the file
 /// JSON doesn't embed it.
 pub fn try_import_with(bytes: &[u8], variables: Option<&Value>, images: ImageResolver) -> Option<Result<(Document, Vec<String>), FormatError>> {
+    try_load_with(bytes, variables, images).map(|result| result.map(document_and_notes))
+}
+
+/// Like [`try_import_with`], retaining whether the import had to skip layers for strict conversion.
+pub fn try_load_with(bytes: &[u8], variables: Option<&Value>, images: ImageResolver) -> Option<Result<crate::Loaded, FormatError>> {
     let start = bytes.iter().position(|b| !b.is_ascii_whitespace())?;
     if bytes.get(start) != Some(&b'{') {
         return None;
@@ -168,7 +173,7 @@ pub fn try_import_with(bytes: &[u8], variables: Option<&Value>, images: ImageRes
         return None;
     }
     match serde_json::from_str::<Value>(src) {
-        Ok(v) => is_rest_json(&v).then(|| import_with(&v, variables, images)),
+        Ok(v) => is_rest_json(&v).then(|| load_rest(&v, variables, images)),
         // Broken JSON that names a DOCUMENT root: report it as such.
         Err(e) => src.contains("\"DOCUMENT\"").then(|| Err(FormatError::Corrupt(format!("REST API file JSON: {e}")))),
     }
@@ -184,6 +189,14 @@ pub fn import(v: &Value, images: ImageResolver) -> Result<(Document, Vec<String>
 /// in the file JSON (a `meta` with `variableCollections`, or `variableCollections` and
 /// `variables` at the top level) are read too; the first definition of an id wins.
 pub fn import_with(v: &Value, variables: Option<&Value>, images: ImageResolver) -> Result<(Document, Vec<String>), FormatError> {
+    load_rest(v, variables, images).map(document_and_notes)
+}
+
+fn document_and_notes(loaded: crate::Loaded) -> (Document, Vec<String>) {
+    (loaded.doc, loaded.issues)
+}
+
+fn load_rest(v: &Value, variables: Option<&Value>, images: ImageResolver) -> Result<crate::Loaded, FormatError> {
     import_parts(v, variables, images, Vec::new(), MAX_NODES, ImageFilterModel::DesignApi, None)
 }
 
@@ -203,7 +216,7 @@ pub(crate) fn import_with_networks(
     networks: Vec<Option<VectorNetwork>>,
     max_nodes: usize,
 ) -> Result<(Document, Vec<String>), FormatError> {
-    import_parts(v, None, images, networks, max_nodes, ImageFilterModel::DesignArchive, None)
+    import_parts(v, None, images, networks, max_nodes, ImageFilterModel::DesignArchive, None).map(document_and_notes)
 }
 
 /// [`import_with_networks`] that also records each main's Figma identity in its plugin data
@@ -216,7 +229,7 @@ pub(crate) fn import_with_identity(
     networks: Vec<Option<VectorNetwork>>,
     max_nodes: usize,
 ) -> Result<(Document, Vec<String>), FormatError> {
-    import_parts(v, None, images, networks, max_nodes, ImageFilterModel::DesignArchive, Some(renditions))
+    import_parts(v, None, images, networks, max_nodes, ImageFilterModel::DesignArchive, Some(renditions)).map(document_and_notes)
 }
 
 /// [`import_with_networks`] for imports other than `.fig` (no `.fig` source identities): the
@@ -227,7 +240,7 @@ pub(crate) fn import_with_networks_plain(
     networks: Vec<Option<VectorNetwork>>,
     max_nodes: usize,
 ) -> Result<(Document, Vec<String>), FormatError> {
-    import_parts(v, None, images, networks, max_nodes, ImageFilterModel::Native, None)
+    import_parts(v, None, images, networks, max_nodes, ImageFilterModel::Native, None).map(document_and_notes)
 }
 
 fn import_parts(
@@ -238,7 +251,7 @@ fn import_parts(
     max_nodes: usize,
     filter_model: ImageFilterModel,
     pasted: Option<&SourceRenditions>,
-) -> Result<(Document, Vec<String>), FormatError> {
+) -> Result<crate::Loaded, FormatError> {
     let entries: Vec<&Value> = if is_document(v) { vec![v] } else { nodes_entries(v).collect() };
     if entries.is_empty() {
         return Err(FormatError::Corrupt("not a REST API file JSON (no `document`)".into()));
@@ -281,7 +294,7 @@ fn import_parts(
                     if text(c, "type") == Some("CANVAS") {
                         cx.page(c);
                     } else {
-                        cx.warn("document children other than pages were skipped");
+                        cx.skip_layers("document children other than pages were skipped");
                     }
                 }
             }
@@ -291,7 +304,7 @@ fn import_parts(
                 let page = *loose.get_or_insert_with(|| cx.doc.add_page("Imported layers"));
                 cx.build(root, page, Space::default(), None, 0, true);
             }
-            None => cx.warn("entries without a node type were skipped"),
+            None => cx.skip_layers("entries without a node type were skipped"),
         }
     }
     for context in contexts {
@@ -307,8 +320,7 @@ fn import_parts(
     cx.doc.current_page = cx.doc.first_page();
     cx.styles_take_bindings();
     cx.finish();
-    let warnings = cx.warnings.finish();
-    Ok((cx.doc, warnings))
+    Ok(crate::Loaded { issues: cx.warnings.finish(), rest_layers_skipped: cx.layers_skipped, ..cx.doc.into() })
 }
 
 /// The key a style keeps a layer's binding `key` under, when the layer's `slot` link (fill,
@@ -426,6 +438,7 @@ pub(crate) struct Ctx<'a> {
     missing_images: usize,
     warnings: Warnings,
     count: usize,
+    layers_skipped: bool,
     /// REST node id → imported node.
     ids: BTreeMap<String, NodeId>,
     fig_sources: Option<fig_sources::Sources<'a>>,
@@ -486,6 +499,7 @@ impl<'a> Ctx<'a> {
             missing_images: 0,
             warnings: Warnings::default(),
             count: 0,
+            layers_skipped: false,
             ids: BTreeMap::new(),
             fig_sources: None,
             filter_model: ImageFilterModel::Native,
@@ -516,6 +530,11 @@ impl<'a> Ctx<'a> {
 
     pub(crate) fn warn(&mut self, msg: impl Into<String>) {
         self.warnings.add(msg.into());
+    }
+
+    fn skip_layers(&mut self, reason: impl Into<String>) {
+        self.layers_skipped = true;
+        self.warn(reason);
     }
 
     fn collect_meta(&mut self, e: &'a Value) {
@@ -587,20 +606,20 @@ impl<'a> Ctx<'a> {
     fn build_layer(&mut self, layer: Layer<'a>, work: &mut Vec<Build<'a>>) {
         let Layer { j, parent, space, parent_mode, depth, root_abs } = layer;
         if depth > MAX_DEPTH {
-            self.warn(format!("layers nested deeper than {MAX_DEPTH} levels were skipped"));
+            self.skip_layers(format!("layers nested deeper than {MAX_DEPTH} levels were skipped"));
             return;
         }
         if self.count >= self.max_nodes {
             let max = self.max_nodes;
-            self.warn(format!("the file has more than {max} layers; the rest were skipped"));
+            self.skip_layers(format!("the file has more than {max} layers; the rest were skipped"));
             return;
         }
         let Some(ty) = text(j, "type") else {
-            self.warn("layers without a type were skipped");
+            self.skip_layers("layers without a type were skipped");
             return;
         };
         let Some(kind) = self.kind(ty, j) else {
-            self.warn(format!("{} layers are not supported and were skipped", clip_str(ty)));
+            self.skip_layers(format!("{} layers are not supported and were skipped", clip_str(ty)));
             return;
         };
         let (world, w, h) = self.placement(j, space, root_abs);
@@ -620,6 +639,7 @@ impl<'a> Ctx<'a> {
         }
         let (container, follows, mode) = (n.kind.is_container(), n.kind.bounds_follow_children(), n.layout.as_ref().map(|l| l.mode));
         if self.doc.insert(n, parent, None).is_err() {
+            self.skip_layers("layers that could not be inserted were skipped");
             return;
         }
         self.count += 1;
@@ -645,7 +665,7 @@ impl<'a> Ctx<'a> {
             return;
         }
         if !container {
-            self.warn(format!("children of {} layers were skipped", clip_str(ty)));
+            self.skip_layers(format!("children of {} layers were skipped", clip_str(ty)));
             return;
         }
         let inner = Space { world, frame: if follows { space.frame } else { world } };
