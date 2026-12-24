@@ -382,21 +382,16 @@ fn whole(p: &Value) -> bool {
     boolean(p, "whole") == Some(true)
 }
 
-/// Refuse a file read without some of its content: saving it again would lose that content.
-///
-/// The reader lists what it left out and what it repaired together, as text, so any issue counts
-/// but those known to leave everything in the document: a shader whose code can't be drawn is kept
-/// as written, and so is an image only the desktop app shows.
+/// Refuse a file read without some of its content: saving it again would lose that content. One that
+/// was only repaired is whole.
 fn refuse_incomplete(loaded: &figcraft_format::Loaded) -> Result<()> {
-    let kept = loaded.doc.shader_issues();
-    let mut lost = loaded.issues.iter().filter(|i| !kept.contains(i) && !i.ends_with("their original data is preserved when saving"));
-    match (lost.next(), loaded.images_past_budget) {
-        (None, 0) => Ok(()),
-        (Some(first), _) => {
-            Err(EngineError::Incomplete(format!("the file doesn't open in full ({} left out or repaired, e.g. {first})", lost.count() + 1)))
-        }
-        (None, images) => Err(EngineError::Incomplete(format!("the file doesn't open in full ({images} images left out)"))),
+    let figcraft_format::LeftOut { images, versions, branches, library } = loaded.left_out;
+    if images + versions + branches + library == 0 {
+        return Ok(());
     }
+    Err(EngineError::Incomplete(format!(
+        "the file doesn't open in full (left out: images {images}, versions {versions}, branches {branches}, published library {library})"
+    )))
 }
 
 /// Whether `file.import` places the file `name` as an image layer (pictures, camera raw files and

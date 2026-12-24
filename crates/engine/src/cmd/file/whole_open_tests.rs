@@ -56,3 +56,13 @@ fn a_file_whose_content_is_all_there_opens_whatever_else_is_wrong_with_it() {
     let opened = open(&mut s, &bytes, true).unwrap();
     assert!(!opened["repairs"].as_array().unwrap().is_empty(), "the shader is reported");
 }
+
+#[test]
+fn a_file_repaired_without_losing_anything_opens() {
+    let mut json = figcraft_format::to_json(&Session::new().docs[0].doc).unwrap();
+    let pages = json["pages"].as_array_mut().unwrap();
+    pages.push(pages[0].clone());
+    let mut s = Session::empty();
+    let opened = open(&mut s, json.to_string().as_bytes(), true).unwrap();
+    assert!(!opened["repairs"].as_array().unwrap().is_empty(), "the page listed twice is reported");
+}
