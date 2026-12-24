@@ -716,3 +716,23 @@ fn inspect_reports_a_fill_hidden_from_exports_and_it_writes_back() {
     set(&mut s, &[b], json!({"fills": reported}));
     assert!(!s.doc().unwrap().node(b).unwrap().fills[0].show_in_export, "written back, it stays out of exports");
 }
+
+#[cfg(unix)]
+#[test]
+fn an_export_does_not_write_through_a_link_standing_where_a_layer_folder_goes() {
+    let mut s = Session::new();
+    let close = rect(&mut s, 0.0, 0.0, 16.0, 16.0, "#FF0000", None);
+    name(&mut s, close, "icons/close");
+    ex(&mut s, "export.add", json!({"ids": [close]}));
+    let base = std::env::temp_dir().join(format!("figcraft-export-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (out, elsewhere) = (base.join("out"), base.join("elsewhere"));
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, out.join("icons")).unwrap();
+    let r = s.execute("file.exportLayers", &json!({"ids": [close], "dir": out.to_string_lossy()}));
+    let names: Vec<_> = std::fs::read_dir(&elsewhere).unwrap().collect();
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(r.is_err(), "the export says why it wrote nothing");
+    assert!(names.is_empty(), "nothing was written through the link");
+}

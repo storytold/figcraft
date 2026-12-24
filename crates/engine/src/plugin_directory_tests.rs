@@ -768,3 +768,21 @@ fn an_empty_listing_still_says_whether_the_server_keeps_ratings() {
         assert_eq!(s.plugins.directory.as_ref().unwrap().ratings(), keeps);
     }
 }
+
+#[test]
+fn a_folder_of_assets_that_together_pass_the_bundle_limit_is_refused_before_the_second_is_read() {
+    let (mut s, _d) = session();
+    let dir = temp("publish-limit");
+    std::fs::create_dir_all(dir.join("build")).unwrap();
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    std::fs::write(dir.join("build").join("tiny.wasm"), wasm()).unwrap();
+    let text = json!({"id": ID, "name": "Tiny", "version": "1.0.0", "main": "build/tiny.wasm"}).to_string();
+    std::fs::write(dir.join("figcraft-plugin.json"), text).unwrap();
+    // Each file is within the limit on its own (sparse: nothing is stored for the zeros).
+    let each = (crate::plugin_directory::MAX_BUNDLE / 2 + (1 << 20)) as u64;
+    for name in ["a.bin", "b.bin"] {
+        std::fs::File::create(dir.join("assets").join(name)).unwrap().set_len(each).unwrap();
+    }
+    let e = s.execute("plugin.directory.publish", &json!({"path": dir.to_string_lossy(), "server": "ws://h:1/"})).unwrap_err().to_string();
+    assert!(e.contains("b.bin") && e.contains("in all"), "{e}");
+}
