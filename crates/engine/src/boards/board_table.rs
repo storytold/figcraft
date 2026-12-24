@@ -327,8 +327,13 @@ fn make_cell(doc: &mut Document, row: NodeId, index: Option<usize>, width: f64, 
         n.child_layout.min_h = Some(CELL_H);
         n.child_layout.min_w = Some(MIN_CELL);
     })?;
-    add_text(doc, cell, text, TEXT_SIZE, INK, TextAlignH::Left, (width - CELL_PAD[1] - CELL_PAD[3]).max(1.0))?;
+    add_cell_text(doc, cell, width, text)?;
     Ok(cell)
+}
+
+/// Cell `cell`'s text layer of `text`, `width` being the cell's.
+fn add_cell_text(doc: &mut Document, cell: NodeId, width: f64, text: &str) -> Result<NodeId> {
+    add_text(doc, cell, text, TEXT_SIZE, INK, TextAlignH::Left, (width - CELL_PAD[1] - CELL_PAD[3]).max(1.0))
 }
 
 /// A row of `texts` in columns of `widths` (as many).
@@ -876,8 +881,8 @@ pub fn active_cell(s: &Session) -> Option<NodeId> {
 /// A double-click on a table: type in the cell under the pointer (`leaf`). False when it hit no
 /// cell (a column line, the table's edge).
 pub(crate) fn edit_cell(s: &mut Session, doc: &Document, leaf: NodeId) -> Result<bool> {
-    let Some(text) = cell_of(doc, leaf).and_then(|cell| text_in(doc, cell)) else { return Ok(false) };
-    type_in(s, text)?;
+    let Some(cell) = cell_of(doc, leaf) else { return Ok(false) };
+    type_in(s, cell)?;
     Ok(true)
 }
 
@@ -886,8 +891,22 @@ fn text_in(doc: &Document, cell: NodeId) -> Option<NodeId> {
     cells(doc, cell).into_iter().find(|c| doc.node(*c).is_some_and(|n| matches!(n.kind, NodeKind::Text(_))))
 }
 
-/// Typing in text layer `text`, all of it selected.
-fn type_in(s: &mut Session, text: NodeId) -> Result<()> {
+/// Typing in cell `cell`'s text, all of it selected. A cell without a text layer (one emptied
+/// before emptied cell text was kept) gets a new one, in the typing's undo step.
+fn type_in(s: &mut Session, cell: NodeId) -> Result<()> {
+    s.begin_interaction("Edit text")?;
+    let text = match text_in(s.doc()?, cell) {
+        Some(t) => t,
+        None => {
+            let ds = s.ds_mut()?;
+            let before = ds.doc.clone();
+            let width = before.get(cell)?.width;
+            let doc = ds.doc_mut();
+            let t = add_cell_text(doc, cell, width, "")?;
+            crate::normalize(doc, &before);
+            t
+        }
+    };
     textedit::begin(s, text, None, false)?;
     textedit::key(s, "SelectAll", false, false, false)
 }
@@ -924,8 +943,8 @@ pub(crate) fn tab_cell(s: &mut Session, text: NodeId, back: bool) -> Result<bool
             parts(doc, table).0.last().and_then(|r| cells(doc, *r).first().copied())
         }
     };
-    if let Some(t) = next.and_then(|c| text_in(s.doc().ok()?, c)) {
-        type_in(s, t)?;
+    if let Some(c) = next {
+        type_in(s, c)?;
     }
     Ok(true)
 }

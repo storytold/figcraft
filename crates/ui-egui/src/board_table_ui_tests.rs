@@ -108,6 +108,43 @@ fn tab_in_the_last_cell_adds_a_row_in_one_undo_step() {
     assert_eq!(grid(&u, t), before, "then the row, at once");
 }
 
+/// Takes text layer `id` out of its cell, as boards saved before emptied cell text was kept have
+/// it; the cell's.
+fn drop_text(u: &mut Ui, id: NodeId) -> NodeId {
+    let doc = u.app.session.doc_mut().unwrap();
+    let cell = doc.node(id).unwrap().parent.unwrap();
+    doc.remove(id).unwrap();
+    cell
+}
+
+/// The text layer typed in, which must be in cell `cell`.
+fn typing_in_cell(u: &Ui, cell: NodeId) -> NodeId {
+    let id = typing_in(u).expect("typing");
+    assert_eq!(u.app.session.doc().unwrap().node(id).unwrap().parent, Some(cell), "typing in that cell");
+    id
+}
+
+#[test]
+fn tab_and_shift_tab_type_in_a_cell_left_without_text() {
+    let mut u = board();
+    let t = table(&mut u);
+    let g = grid(&u, t);
+    let cell = drop_text(&mut u, g[0][1]);
+    press(&mut u, Key::Tab, Modifiers::NONE);
+    let id = typing_in_cell(&u, cell);
+    u.frame(vec![Event::Text("x".into())]);
+    assert_eq!(text(&u, id), "x");
+    for _ in 0..2 {
+        press(&mut u, Key::Tab, Modifiers::NONE);
+    }
+    assert_eq!(typing_in(&u), Some(g[1][1]));
+    let cell = drop_text(&mut u, g[1][0]);
+    press(&mut u, Key::Tab, Modifiers::SHIFT);
+    let id = typing_in_cell(&u, cell);
+    u.frame(vec![Event::Text("y".into())]);
+    assert_eq!(text(&u, id), "y");
+}
+
 /// The list paragraph at the start of text layer `id`, as (style, nesting).
 fn list_at_start(u: &Ui, id: NodeId) -> (figcraft_doc::ListStyle, u8) {
     match &u.app.session.doc().unwrap().node(id).unwrap().kind {
