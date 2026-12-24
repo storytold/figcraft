@@ -127,3 +127,13 @@ async fn an_upgrade_another_page_blocks_fails_and_works_once_that_is_gone() {
     assert_eq!(load(&mut page, &key).await, Ok(StoreReply::Loaded(None)));
     assert_eq!(save(&mut page, &key, b"kept").await, Ok(StoreReply::Saved));
 }
+
+#[wasm_bindgen_test]
+async fn a_dead_connection_is_replaced_on_the_next_try() {
+    let (mut page, key) = (tab(), key("dead connection"));
+    assert_eq!(load(&mut page, &key).await, Ok(StoreReply::Loaded(None)));
+    // Without the event that says so.
+    page.0.db.borrow().as_ref().unwrap().close();
+    assert!(matches!(save(&mut page, &key, b"kept").await, Err(StoreError::Io(_))));
+    assert_eq!(save(&mut page, &key, b"kept").await, Ok(StoreReply::Saved));
+}

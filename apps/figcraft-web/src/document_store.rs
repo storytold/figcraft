@@ -137,7 +137,8 @@ impl Shared {
 
     async fn load(self: &Rc<Self>, key: &DocKey) -> Answer {
         let db = self.database().await?;
-        let request = documents(&db, web_sys::IdbTransactionMode::Readonly)
+        let request = self
+            .documents(&db, web_sys::IdbTransactionMode::Readonly)
             .and_then(|t| t.object_store(DOCUMENTS))
             .and_then(|s| s.get(&key.as_str().into()))
             .map_err(|e| failed(&e))?;
@@ -152,6 +153,16 @@ impl Shared {
         Ok(StoreReply::Loaded(file.map(|f| js_sys::Uint8Array::new(&f).to_vec())))
     }
 
+    /// [`documents`] of the open database. A connection that is gone, which the browser may not have
+    /// said, is let go: the next request opens the database again.
+    fn documents(&self, db: &web_sys::IdbDatabase, mode: web_sys::IdbTransactionMode) -> Result<web_sys::IdbTransaction, JsValue> {
+        documents(db, mode).inspect_err(|e| {
+            if named(e, "InvalidStateError") {
+                self.db.replace(None);
+            }
+        })
+    }
+
     /// Put `record` in the place of `key`'s if that is still the one this page last loaded or saved.
     /// Reading and writing are one transaction, so no other page's save comes between them.
     fn replace(
@@ -160,7 +171,7 @@ impl Shared {
         key: &DocKey,
         record: &JsValue,
     ) -> Result<impl Future<Output = Answer> + use<>, StoreError> {
-        let transaction = documents(db, web_sys::IdbTransactionMode::Readwrite).map_err(|e| failed(&e))?;
+        let transaction = self.documents(db, web_sys::IdbTransactionMode::Readwrite).map_err(|e| failed(&e))?;
         let store = transaction.object_store(DOCUMENTS).map_err(|e| failed(&e))?;
         let request = store.get(&key.as_str().into()).map_err(|e| failed(&e))?;
         let outcome = Rc::new(Cell::new(None));
