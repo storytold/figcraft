@@ -117,6 +117,25 @@ fn zoom_steps_presets_and_limits() {
 }
 
 #[test]
+fn zoom_selection_or_fit_tracks_the_current_selection() {
+    let mut s = Session::new();
+    let left = rect(&mut s, -400.0, 0.0, 40.0, 60.0, None);
+    let right = rect(&mut s, 850.0, 50.0, 80.0, 100.0, None);
+    rect(&mut s, 2000.0, 0.0, 100.0, 100.0, None);
+    ex(&mut s, "view.set", json!({"vw": 1200, "vh": 800, "bottomInset": 60}));
+    for (ids, expected) in [(vec![left, right], "view.zoomSelection"), (vec![], "view.zoomFit")] {
+        ex(&mut s, "select.set", json!({"ids": ids}));
+        ex(&mut s, expected, json!({}));
+        let target = view(&s);
+        ex(&mut s, "view.set", json!({"zoom": 3, "cx": 7, "cy": 8}));
+        ex(&mut s, "view.zoomSelectionOrFit", json!({}));
+        let actual = view(&s);
+        assert_eq!((actual.zoom, actual.cx, actual.cy), (target.zoom, target.cx, target.cy));
+        assert_eq!(s.selection(), ids);
+    }
+}
+
+#[test]
 fn zoom_to_fit_selection_and_frames() {
     let mut s = Session::new();
     // Reading order: f1 and f2 share the top row, f3 is below.

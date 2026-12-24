@@ -2769,6 +2769,7 @@ name = "English"
 "Zoom to 50%" = "Zoom to 50%"
 "Zoom to fit" = "Zoom to fit"
 "Zoom to selection" = "Zoom to selection"
+"Zoom to selection or fit" = "Zoom to selection or fit"
 "Zoom tool: click to zoom in, drag an area" = "Zoom tool: click to zoom in, drag an area"
 "Zoom tool: zoom out" = "Zoom tool: zoom out"
 "and {n} more" = { one = "and {n} more", other = "and {n} more" }

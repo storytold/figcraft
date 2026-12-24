@@ -182,6 +182,7 @@ static ROWS: &[Row] = &[
     pin(Zoom, "view.zoomIn", &["Shift+Cmd+=", "="], &[]),
     pin(Zoom, "view.zoomOut", &["Shift+-", "Shift+Cmd+-"], &[]),
     pin(Zoom, "view.zoom100", &["Shift+0", "Cmd+0"], &[]),
+    pin(Zoom, "view.zoomSelectionOrFit", &["Shift+3"], &[]),
     pin(Zoom, "view.prevFrame", &["Shift+N", "Home"], &[]),
     pin(Zoom, "view.nextFrame", &["N", "End"], &[]),
     // Text
@@ -427,7 +428,7 @@ fn counts_match_the_docs() {
     let reserved = documented.iter().filter(|r| !r.reserved.is_empty()).count();
     let pinned = ROWS.len() - documented.len();
     // docs/ui-parity.md quotes these.
-    assert_eq!((documented.len(), bound, moved, missing, reserved, pinned), (138, 137, 1, 0, 2, 64));
+    assert_eq!((documented.len(), bound, moved, missing, reserved, pinned), (138, 137, 1, 0, 2, 65));
 }
 
 #[test]
