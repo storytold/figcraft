@@ -31,6 +31,7 @@ const TOGGLES: &[(&str, Slot, bool)] = &[
     ("view.pixelGrid", |v| &mut v.pixel_grid, true),
     ("view.layoutGrids", |v| &mut v.layout_grids, true),
     ("view.rulers", |v| &mut v.rulers, true),
+    ("view.statusBar", |v| &mut v.status_bar, true),
     ("view.slices", |v| &mut v.show_slices, true),
     ("view.comments", |v| &mut v.comments, true),
     ("view.multiplayerCursors", |v| &mut v.multiplayer_cursors, true),
@@ -457,6 +458,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("view.pixelGrid", "Pixel grid", "{on?}", false, |s, p| toggle(s, p, "view.pixelGrid")),
         spec!("view.layoutGrids", "Layout grids", "{on?}", false, |s, p| toggle(s, p, "view.layoutGrids")),
         spec!("view.rulers", "Rulers", "{on?}", false, |s, p| toggle(s, p, "view.rulers")),
+        spec!("view.statusBar", "Status bar", "{on?}", false, |s, p| toggle(s, p, "view.statusBar")),
         spec!("view.slices", "Slices", "{on?}", false, |s, p| toggle(s, p, "view.slices")),
         spec!("view.comments", "Comments", "{on?}", false, |s, p| toggle(s, p, "view.comments")),
         spec!("view.multiplayerCursors", "Multiplayer cursors", "{on?}  others' cursors in a live session", false, |s, p| {

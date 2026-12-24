@@ -17,6 +17,7 @@ mod control;
 mod files;
 mod frame;
 mod ime;
+mod status_bar;
 
 #[cfg(test)]
 pub(crate) use commands::TOGGLE_NOTES;
@@ -457,6 +458,7 @@ impl FigApp {
         // right, the "right" (Design) panel on the left. Their ids and widths stay as they are.
         let mirrored = self.ui.mirrored;
         let side = |start: bool, id: &'static str| if start != mirrored { egui::Panel::left(id) } else { egui::Panel::right(id) };
+        status_bar::show(ui, &self.session, &t);
         // The Motion timeline docks at the bottom of the window, full width, above both side panels.
         if !hidden && !narrow && self.ui.motion_open {
             // The panel takes an exact size and its own top edge drags it. A shrunken window keeps

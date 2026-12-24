@@ -769,6 +769,7 @@ fn view_toggles_are_kept_for_the_next_launch() {
     // (command, turned to, ViewState field, derivation)
     let rows: Vec<(&str, bool, fn(&ViewState) -> bool, &str)> = vec![
         ("view.rulers", true, |v| v.rulers, "rulers shown stay shown"),
+        ("view.statusBar", true, |v| v.status_bar, "the status bar stays visible"),
         ("view.pixelGrid", false, |v| v.pixel_grid, "a hidden pixel grid stays hidden"),
         ("view.layoutGrids", false, |v| v.layout_grids, "hidden layout grids stay hidden"),
         ("view.snapPixel", false, |v| v.snap_pixel, "snapping to the pixel grid off stays off"),
