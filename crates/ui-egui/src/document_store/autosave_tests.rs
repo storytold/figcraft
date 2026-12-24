@@ -677,6 +677,71 @@ fn a_kept_file_that_cannot_be_opened_is_never_written_over() {
     assert_eq!(store.pages_kept("u/d"), Some(3));
 }
 
+/// More tiny images than are read from one file, put in `doc`.
+fn too_many_images(doc: &mut figcraft_doc::Document) {
+    let image = figcraft_doc::ImageData::new(std::sync::Arc::new(vec![0]), 1, 1);
+    doc.images.extend((0..=figcraft_format::IMAGE_BUDGET.images).map(|i| (format!("image-{i}"), image.clone())));
+}
+
+/// A document's file whose branch "Try" is damaged.
+fn file_with_a_damaged_branch() -> Vec<u8> {
+    let mut s = Session::new();
+    let id = s.execute("branch.create", &json!({"name": "Try"})).unwrap()["id"].as_str().unwrap().to_string();
+    let mut bytes = figcraft_engine::cmd::file::file_bytes(&s.docs[0]).unwrap();
+    let member = format!("branches/{id}/head.json");
+    let at = bytes.windows(member.len()).position(|w| w == member.as_bytes()).unwrap() + member.len();
+    // Past any extra field of the member's header, in its data.
+    bytes[at + 40..at + 80].fill(0);
+    bytes
+}
+
+/// The page opens nothing of what `store` keeps, offers it as it is, and never writes over it.
+fn is_left_as_it_is(store: &MemoryStore) {
+    let kept = store.docs.borrow()["u/d"].1.clone();
+    let mut page = Page::asking(store, "u/d");
+    for _ in 0..3 {
+        // An edit of the document, had it opened.
+        let _ = page.s.execute("page.add", &json!({}));
+        page.frame();
+        page.now += SAVE_AT_LEAST_EVERY_SECS;
+        page.autosave.save_now();
+        page.autosave.save_at_once(page.now);
+        page.answer();
+    }
+    assert!(store.docs.borrow()["u/d"].1 == kept, "written over without what couldn't be read");
+    assert!(page.s.docs.is_empty(), "part of the document opened");
+    assert_eq!(page.autosave.opening(), Some(Opening::Incomplete));
+    assert!(page.autosave.refused_file() == Some(&kept[..]), "the kept file can't be taken along");
+}
+
+#[test]
+fn a_kept_file_with_more_images_than_are_read_is_never_written_over() {
+    let mut doc = figcraft_doc::Document::new("Poster");
+    too_many_images(&mut doc);
+    let store = MemoryStore::default();
+    store.docs.borrow_mut().insert("u/d".into(), ("Poster".into(), figcraft_format::save_bytes(&doc, None).unwrap(), UNSTAMPED));
+    is_left_as_it_is(&store);
+}
+
+#[test]
+fn a_kept_file_with_a_damaged_branch_is_never_written_over() {
+    let store = MemoryStore::default();
+    store.docs.borrow_mut().insert("u/d".into(), ("Poster".into(), file_with_a_damaged_branch(), UNSTAMPED));
+    is_left_as_it_is(&store);
+}
+
+#[test]
+fn a_stored_version_that_would_not_open_in_full_leaves_the_document_open() {
+    let (store, mut page) = tab_in_conflict();
+    store.docs.borrow_mut().get_mut("u/d").unwrap().1 = file_with_a_damaged_branch();
+    page.autosave.load_stored();
+    page.answer();
+    assert!(page.autosave.not_replaced());
+    assert_eq!(page.s.docs.len(), 1, "part of the stored version opened");
+    assert!(has_text(&page.s.docs[0].doc, "Only here"));
+    assert_eq!(page.state(), SaveState::Conflict(Conflict::Changed));
+}
+
 #[test]
 fn a_page_going_away_hands_over_what_is_not_stored_yet() {
     let store = MemoryStore::default();

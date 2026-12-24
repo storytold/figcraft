@@ -8,7 +8,7 @@ use std::sync::Arc;
 use base64::Engine as _;
 use figcraft_engine::cmd::file::FileSnapshot;
 use figcraft_engine::doc::Document;
-use figcraft_engine::{DocState, Session, branches};
+use figcraft_engine::{DocState, EngineError, Session, branches};
 use figcraft_format::{Branch, BranchState, Version};
 use serde_json::{Value, json};
 
@@ -283,6 +283,10 @@ pub enum Opening {
     Unreadable,
     /// The store has a file over what the browser build reads. It is left as it is.
     TooLarge,
+    /// The store has a file that would open without some of its content (images past what is read
+    /// from one file, a damaged version or branch), which the next save would then drop. It is left
+    /// as it is.
+    Incomplete,
     /// The store is laid out in a way only a newer version knows. It is left as it is.
     NewerVersion,
 }
@@ -290,8 +294,9 @@ pub enum Opening {
 enum Phase {
     /// Asking the store for the document (`None`: the next try waits until `retry_at`).
     Loading { ticket: Option<Ticket>, failures: u32, retry_at: f64 },
-    /// The kept file can't be opened, for this reason. Nothing is written over it.
-    Refused(Opening),
+    /// The kept file can't be opened, for the reason `why`. Nothing is written over it. `file` is what
+    /// the store keeps, when it could be read.
+    Refused { why: Opening, file: Option<Vec<u8>> },
     /// The document is open in the tab `uid`; `seen` is what it held when last looked at, `saving`
     /// the save running and the snapshot it wrote, `latest` the document as of the last change (as
     /// it was before a gesture or live text preview on screen now), `moving`: that gesture has
@@ -357,8 +362,17 @@ impl DocumentAutosave {
         match &self.phase {
             Phase::Loading { failures: 0, .. } => Some(Opening::Reading),
             Phase::Loading { .. } => Some(Opening::Retrying),
-            Phase::Refused(why) => Some(*why),
+            Phase::Refused { why, .. } => Some(*why),
             Phase::Open { .. } => None,
+        }
+    }
+
+    /// The kept file that can't be opened here, as the store has it, to download: `None` while the
+    /// document is read or open, and when the store didn't hand its file over.
+    pub fn refused_file(&self) -> Option<&[u8]> {
+        match &self.phase {
+            Phase::Refused { file, .. } => file.as_deref(),
+            _ => None,
         }
     }
 
@@ -447,7 +461,7 @@ impl DocumentAutosave {
                 None
             }
             Phase::Loading { retry_at, .. } => Some(*retry_at - now),
-            Phase::Refused(_) => None,
+            Phase::Refused { .. } => None,
             Phase::Open { .. } => self.follow(s, now),
         }
     }
@@ -463,10 +477,10 @@ impl DocumentAutosave {
                 Ok(StoreReply::Loaded(bytes)) => self.open(s, bytes),
                 Err(StoreError::Corrupt(why)) => {
                     log::error!("the kept document is damaged ({why}); it is left as it is");
-                    self.phase = Phase::Refused(Opening::Unreadable);
+                    self.phase = Phase::Refused { why: Opening::Unreadable, file: None };
                 }
-                Err(StoreError::TooLarge) => self.phase = Phase::Refused(Opening::TooLarge),
-                Err(StoreError::Newer) => self.phase = Phase::Refused(Opening::NewerVersion),
+                Err(StoreError::TooLarge) => self.phase = Phase::Refused { why: Opening::TooLarge, file: None },
+                Err(StoreError::Newer) => self.phase = Phase::Refused { why: Opening::NewerVersion, file: None },
                 // What is kept may be there: opening empty and saving would replace it.
                 other => {
                     *failures = failures.saturating_add(1);
@@ -491,10 +505,10 @@ impl DocumentAutosave {
     }
 
     /// Open the kept file `bytes`, or a new document when nothing is kept, under the host's name.
-    /// A kept file that can't be opened (damaged, or written by a newer version) stays in the store
-    /// untouched: a new document here would be saved over it.
+    /// A kept file that can't be opened (damaged, or written by a newer version), or not in full,
+    /// stays in the store untouched: what opened here would be saved over it.
     fn open(&mut self, s: &mut Session, bytes: Option<Vec<u8>>) {
-        self.phase = self.opened(s, bytes).unwrap_or(Phase::Refused(Opening::Unreadable));
+        self.phase = self.opened(s, bytes.as_deref()).unwrap_or_else(|why| Phase::Refused { why, file: bytes });
     }
 
     /// Put the stored version in the place of the open document, which goes only once that is open.
@@ -512,7 +526,7 @@ impl DocumentAutosave {
             }
         };
         let before = self.uid();
-        let Some(phase) = self.opened(s, Some(bytes)) else {
+        let Ok(phase) = self.opened(s, Some(&bytes)) else {
             self.not_replaced = true;
             return;
         };
@@ -526,12 +540,12 @@ impl DocumentAutosave {
         }
     }
 
-    /// `bytes` open as the document (`None`: a new one), or `None` when they can't be.
-    fn opened(&self, s: &mut Session, bytes: Option<Vec<u8>>) -> Option<Phase> {
+    /// `bytes` open as the document (`None`: a new one), or why they can't be. No tab opens then.
+    fn opened(&self, s: &mut Session, bytes: Option<&[u8]>) -> Result<Phase, Opening> {
         let result = match bytes {
             Some(bytes) => {
                 let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-                s.execute("file.open", &json!({ "name": format!("{}.figcraft", self.name), "data": data }))
+                s.execute("file.open", &json!({ "name": format!("{}.figcraft", self.name), "data": data, "whole": true }))
             }
             None => s.execute("file.new", &json!({ "name": self.name })),
         };
@@ -539,10 +553,10 @@ impl DocumentAutosave {
             Ok(out) => out.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok()),
             Err(e) => {
                 log::error!("the kept document couldn't be opened ({e}); it is left as it is");
-                None
+                return Err(if matches!(e, EngineError::Incomplete(_)) { Opening::Incomplete } else { Opening::Unreadable });
             }
         };
-        let ds = opened.and_then(|i| s.docs.get_mut(i))?;
+        let ds = opened.and_then(|i| s.docs.get_mut(i)).ok_or(Opening::Unreadable)?;
         ds.hosted = true;
         let renamed = ds.doc.name != self.name;
         if renamed {
@@ -554,7 +568,7 @@ impl DocumentAutosave {
         if renamed && let Err(e) = s.execute("file.markSaved", &json!({})) {
             log::warn!("the renamed document shows as unsaved: {e}");
         }
-        Some(Phase::Open { uid, seen, latest, saving: None, moving: false })
+        Ok(Phase::Open { uid, seen, latest, saving: None, moving: false })
     }
 
     fn follow(&mut self, s: &Session, now: f64) -> Option<f64> {
