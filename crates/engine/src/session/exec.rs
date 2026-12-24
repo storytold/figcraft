@@ -686,8 +686,15 @@ impl Session {
             return;
         };
         let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
-        let edit = !Arc::ptr_eq(&ds.doc, &bdoc) && ds.interaction.is_none();
         ds.clean_selection();
+        // A command that left the text being edited (deleted it, went to another page): the typing
+        // is a step of its own before this one. A group ends it once, at its end.
+        let ended = if self.group_depth == 0 { self.end_left_text_session(uid, &bdoc, bpage) } else { None };
+        let bdoc = ended.unwrap_or(bdoc);
+        // An agent's edit while the text goes on being typed is a step of its own beside it.
+        let beside = spec.history && self.agent.is_some() && self.exec_depth == 1 && self.group_depth == 0 && !spec.id.starts_with("text.edit.");
+        let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
+        let edit = !Arc::ptr_eq(&ds.doc, &bdoc) && ds.interaction.is_none();
         ds.revision += 1;
         // A table cell picked with a click lasts only while the selection stays put.
         if ds.selection != bsel {
@@ -695,6 +702,8 @@ impl Session {
         }
         if edit {
             self.record(uid, spec.history.then_some(spec.label), bdoc, bsel, bpage);
+        } else if beside {
+            self.record_beside_typing(uid, Some(spec.label), &bdoc, bpage);
         }
     }
 

@@ -988,8 +988,11 @@ pub struct UiState {
     /// When (monotonic [`FrameClock`], seconds) open documents next get an autosave checkpoint.
     pub next_autosave: f64,
     /// With auto-save on: when (monotonic [`FrameClock`], seconds) files with unsaved changes are next saved, and
-    /// the revisions of those files it waits on (a change restarts the wait).
+    /// the documents of those files it waits on, by identity (a change restarts the wait).
     pub auto_save_at: Option<(f64, u64)>,
+    /// With auto-save on: since when (monotonic [`FrameClock`], seconds) unsaved changes wait for
+    /// an edit in progress, and whether the window said so.
+    pub auto_save_blocked: Option<(f64, bool)>,
     /// Files being encoded for auto-save on threads of their own (tab `uid`).
     pub auto_saving: Vec<(u64, AutoSaveEncoding)>,
     /// The Assets panel shows the libraries view (publish this file, enabled libraries).
@@ -1173,6 +1176,7 @@ impl Default for UiState {
             held: egui::Modifiers::NONE,
             next_autosave: 0.0,
             auto_save_at: None,
+            auto_save_blocked: None,
             auto_saving: Vec::new(),
             libraries: false,
             design_map: false,
