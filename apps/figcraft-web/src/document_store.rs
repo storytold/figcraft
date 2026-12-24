@@ -8,11 +8,12 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use figcraft_engine::doc::NodeGuid;
-use figcraft_ui_egui::browser_can_read;
 use figcraft_ui_egui::document_store::{DocKey, DocumentStore, Revisions, Stamp, StoreError, StoreReply, Ticket, Tickets};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast as _, JsValue};
 use wasm_bindgen_futures::JsFuture;
+
+use crate::document_record::{self, readable, saved};
 
 const DATABASE: &str = "figcraft-documents";
 const DOCUMENTS: &str = "documents";
@@ -21,8 +22,6 @@ const UPDATED_MS: &str = "updatedMs";
 const BYTES: &str = "bytes";
 const ID: &str = "id";
 const REVISION: &str = "revision";
-/// What every kept file is, for the check of its size: neither the document's key nor its name says.
-const FILE: &str = "document.figcraft";
 /// How often a database without the documents' store is opened again to add it: another page can
 /// change it in between.
 const UPGRADES: usize = 5;
@@ -117,7 +116,7 @@ impl DocumentStore for IndexedDbStore {
 impl Shared {
     /// Begin a save here when the database is open: a page that is closing has no later.
     fn begin(self: &Rc<Self>, key: &DocKey, name: &str, bytes: Vec<u8>) -> Result<impl Future<Output = Answer> + use<>, StoreError> {
-        browser_can_read(FILE, bytes.len() as f64).map_err(|_| StoreError::TooLarge)?;
+        readable(Some(bytes.len() as f64))?;
         let record = record(name, &bytes).map_err(|e| failed(&e))?;
         // The browser has its own copy now.
         drop(bytes);
@@ -148,10 +147,9 @@ impl Shared {
             return Ok(StoreReply::Loaded(None));
         }
         let file = field(&record, BYTES).and_then(|b| b.dyn_into::<js_sys::ArrayBuffer>().ok());
-        let file = file.ok_or_else(|| StoreError::Corrupt("it has no file".into()))?;
         // Before it is copied in: wasm's memory never shrinks.
-        browser_can_read(FILE, f64::from(file.byte_length())).map_err(|_| StoreError::TooLarge)?;
-        Ok(StoreReply::Loaded(Some(js_sys::Uint8Array::new(&file).to_vec())))
+        readable(file.as_ref().map(|f| f64::from(f.byte_length())))?;
+        Ok(StoreReply::Loaded(file.map(|f| js_sys::Uint8Array::new(&f).to_vec())))
     }
 
     /// Put `record` in the place of `key`'s if that is still the one this page last loaded or saved.
@@ -165,8 +163,7 @@ impl Shared {
         let transaction = documents(db, web_sys::IdbTransactionMode::Readwrite).map_err(|e| failed(&e))?;
         let store = transaction.object_store(DOCUMENTS).map_err(|e| failed(&e))?;
         let request = store.get(&key.as_str().into()).map_err(|e| failed(&e))?;
-        // The stamp written, or why nothing was.
-        let outcome = Rc::new(Cell::new(Err(StoreError::Io("the save was stopped".into()))));
+        let outcome = Rc::new(Cell::new(None));
         let write = {
             let (shared, key, record, outcome) = (self.clone(), key.clone(), record.clone(), outcome.clone());
             let (request, transaction) = (request.clone(), transaction.clone());
@@ -180,7 +177,7 @@ impl Shared {
                     // Already over at worst, with nothing written.
                     let _ = transaction.abort();
                 }
-                outcome.set(wrote);
+                outcome.set(Some(wrote));
             })
         };
         request.set_onsuccess(Some(write.as_ref().unchecked_ref()));
@@ -190,15 +187,9 @@ impl Shared {
             let ended = ended.await;
             request.set_onsuccess(None);
             drop(write);
-            // Its own reason to stop comes before the abort it made.
-            let wrote = outcome.replace(Err(StoreError::Io(String::new())));
-            match (wrote, ended) {
-                (Ok(stamp), Ok(())) => {
-                    shared.revisions.borrow_mut().note(&key, Some(stamp));
-                    Ok(StoreReply::Saved)
-                }
-                (Err(StoreError::Io(_)), Err(e)) | (Ok(_), Err(e)) | (Err(e), _) => Err(e),
-            }
+            let stamp = saved(outcome.take(), ended)?;
+            shared.revisions.borrow_mut().note(&key, Some(stamp));
+            Ok(StoreReply::Saved)
         })
     }
 
@@ -292,7 +283,7 @@ fn put(transaction: &web_sys::IdbTransaction, store: &web_sys::IdbObjectStore, k
     if let Some(id) = &stamp.id {
         js_sys::Reflect::set(record, &ID.into(), &id.into())?;
     }
-    js_sys::Reflect::set(record, &REVISION.into(), &(stamp.revision as f64).into())?;
+    js_sys::Reflect::set(record, &REVISION.into(), &document_record::revision(stamp).into())?;
     store.put_with_key(record, &key.as_str().into())?;
     // Committed here, not when this task ends: a page that is closing has no later. Called by name:
     // the web API is current, but web-sys marks its own binding deprecated, without a reason.
@@ -302,10 +293,8 @@ fn put(transaction: &web_sys::IdbTransaction, store: &web_sys::IdbObjectStore, k
 
 /// The stamp of a kept `record`, `None` when nothing is kept.
 fn stamp(record: &JsValue) -> Option<Stamp> {
-    (!record.is_undefined()).then(|| Stamp {
-        id: field(record, ID).and_then(|id| id.as_string()),
-        revision: field(record, REVISION).and_then(|r| r.as_f64()).map_or(0, |r| r as u64),
-    })
+    let id = || field(record, ID).and_then(|id| id.as_string());
+    (!record.is_undefined()).then(|| document_record::stamp(id(), field(record, REVISION).and_then(|r| r.as_f64())))
 }
 
 fn field(record: &JsValue, name: &str) -> Option<JsValue> {

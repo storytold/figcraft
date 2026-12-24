@@ -54,6 +54,8 @@
 
 #[cfg(target_arch = "wasm32")]
 mod api;
+#[cfg(any(target_arch = "wasm32", test))]
+mod document_record;
 #[cfg(target_arch = "wasm32")]
 mod document_store;
 #[cfg(test)]
