@@ -418,6 +418,38 @@ fn an_archived_branch_is_archived_in_the_store_too() {
 }
 
 #[test]
+fn the_document_is_saved_while_its_tab_shows_an_earlier_version() {
+    let store = MemoryStore::default();
+    let mut page = Page::open(&store);
+    let version = page.run("file.saveVersion", json!({"name": "One page"}))["id"].clone();
+    page.add_page();
+    page.run("version.preview", json!({"id": version}));
+    assert_eq!(page.s.docs[0].doc.pages.len(), 1);
+    page.save();
+    assert_eq!(store.pages_kept("u/d"), Some(2), "the version shown took the document's place");
+    assert_eq!(page.state(), SaveState::Saved);
+    assert!(page.autosave.stored() && page.s.docs[0].preview.is_some());
+}
+
+#[test]
+fn edits_are_saved_while_a_branch_tab_shows_an_earlier_version() {
+    let store = MemoryStore::default();
+    let mut page = Page::open(&store);
+    let branch = page.run("branch.create", json!({"name": "Try"}))["id"].clone();
+    page.run("branch.open", json!({"id": branch}));
+    let version = page.run("file.saveVersion", json!({"name": "One page"}))["id"].clone();
+    page.add_page();
+    page.run("version.preview", json!({"id": version}));
+    page.run("doc.switch", json!({"index": 0}));
+    page.add_page();
+    page.add_page();
+    page.save();
+    let kept = store.kept("u/d").unwrap();
+    assert_eq!((kept.doc.pages.len(), kept.branches[0].head.pages.len()), (3, 2));
+    assert_eq!(page.state(), SaveState::Saved);
+}
+
+#[test]
 fn another_tabs_save_is_never_written_over() {
     let store = store_with_three_pages("u/d");
     let other = store.another_tab();

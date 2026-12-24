@@ -89,6 +89,11 @@ impl FileSnapshot {
         }
     }
 
+    /// [`of`](Self::of) the document itself while a version shows in its place.
+    pub fn of_document_itself(ds: &DocState) -> Self {
+        Self { doc: ds.document_itself().clone(), page: ds.preview.as_ref().map_or(ds.page, |p| p.page), ..Self::of(ds) }
+    }
+
     /// The snapshot with `branches` in place of the file's own: a branch tab's latest edits reach
     /// the file only with the next command ([`crate::branches::current`]).
     pub fn with_branches(self, branches: Vec<figcraft_format::Branch>) -> Self {

@@ -269,7 +269,7 @@ fn branches_now<'a>(s: &Session, ds: &'a DocState) -> Cow<'a, [Branch]> {
 }
 
 fn snapshot(ds: &DocState, branches: Cow<'_, [Branch]>) -> Box<FileSnapshot> {
-    Box::new(FileSnapshot::of(ds).with_branches(branches.into_owned()))
+    Box::new(FileSnapshot::of_document_itself(ds).with_branches(branches.into_owned()))
 }
 
 /// Why a kept document isn't open yet.
@@ -294,7 +294,7 @@ enum Phase {
     Refused(Opening),
     /// The document is open in the tab `uid`; `seen` is what it held when last looked at, `saving`
     /// the save running and the snapshot it wrote, `latest` the document as of the last change (as
-    /// it was before a gesture or preview on screen now), `moving`: a gesture on screen now has
+    /// it was before a gesture or live text preview on screen now), `moving`: that gesture has
     /// changed it since.
     Open { uid: u64, seen: Contents, latest: Box<FileSnapshot>, saving: Option<(Ticket, Box<FileSnapshot>)>, moving: bool },
 }
@@ -562,8 +562,8 @@ impl DocumentAutosave {
         let ds = s.docs.iter().find(|d| d.uid == *uid)?;
         let branches = branches_now(s, ds);
         let changed = !seen.matches(ds, &branches);
-        // Mid-gesture or showing a preview, the document on screen isn't the one to keep.
-        let settled = !ds.between_states() && !branches::tabs(s, *uid).any(DocState::between_states);
+        // In the middle of a gesture, the document isn't one to keep yet.
+        let settled = !ds.unsettled() && !branches::tabs(s, *uid).any(DocState::unsettled);
         *moving = changed && !settled;
         if changed && settled {
             *seen = Contents::of(ds, &branches);

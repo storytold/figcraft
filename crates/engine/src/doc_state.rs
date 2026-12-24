@@ -562,12 +562,13 @@ impl DocState {
         !Arc::ptr_eq(self.document_itself(), &self.saved_doc) || self.versions_changed
     }
 
-    /// The document on screen isn't one to keep: it is in the middle of a gesture, or a version or a
-    /// live preview shows in its place. An open text edit is kept as it is typed, though it is one
-    /// gesture from its start to its end; not a widget's field, whose typing goes to its plugin.
-    pub fn between_states(&self) -> bool {
+    /// The document isn't one to keep yet: it is in the middle of a gesture or of a live text
+    /// preview. An open text edit is kept as it is typed, though it is one gesture from its start to
+    /// its end; not a widget's field, whose typing goes to its plugin. A version shown in the
+    /// document's place changes nothing: [`document_itself`](Self::document_itself) is kept.
+    pub fn unsettled(&self) -> bool {
         let typing = self.text_edit.as_ref().is_some_and(|t| widgets::field_of(&self.doc, t.id).is_none());
-        self.preview.is_some() || self.text_preview.is_some() || (self.interaction.is_some() && !typing)
+        self.text_preview.is_some() || (self.interaction.is_some() && !typing)
     }
 
     /// Show `version` in place of the document (or switch to it from another preview).
