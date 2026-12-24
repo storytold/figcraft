@@ -279,6 +279,31 @@ fn a_typed_rule_stays_when_the_field_loses_focus() {
     assert_eq!(draft.as_deref(), Some("Cards stack"));
 }
 
+/// The Status section's Focus view button.
+fn focus_button(u: &mut crate::layers_drag_tests::Ui) -> Node {
+    tree(u).into_iter().find(|n| n.role() == Role::Button && n.label() == Some("Focus view")).expect("the Focus view button")
+}
+
+#[test]
+fn focus_view_in_a_version_preview_is_disabled_and_says_why() {
+    let mut s = Session::new();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400, "name": "Login"})).unwrap());
+    s.execute("node.set", &json!({"id": f, "props": {"devStatus": "readyForDev"}})).unwrap();
+    s.execute("file.saveVersion", &json!({"name": "Ready"})).unwrap();
+    s.execute("select.set", &json!({"ids": [f]})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    u.app.ui.right_tab = crate::RightTab::Inspect;
+    u.ctx.enable_accesskit();
+    assert!(!focus_button(&mut u).is_disabled(), "usable on the current version");
+    u.app.run("version.preview", json!({"index": 0}));
+    u.app.run("select.set", json!({"ids": [f]}));
+    let button = focus_button(&mut u);
+    assert!(button.is_disabled(), "screen readers hear it is unavailable");
+    let shown = crate::field_ellipsis_tests::hover(&mut u, centre(&button));
+    assert!(shown.iter().any(|t| t == "Go back to the current version to use focus view"), "the tooltip says why: {shown:?}");
+    assert!(!shown.iter().any(|t| t == "Show only this on the canvas"), "not the usual tooltip");
+}
+
 /// The text the field whose editor is `te` shows, as assistive technology reads it.
 fn shown(u: &mut crate::layers_drag_tests::Ui, te: egui::Id) -> String {
     let nodes = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
@@ -377,4 +402,40 @@ fn a_rule_added_while_its_field_keeps_focus_is_added_once() {
     u.frame(vec![activate()]);
     idle(&mut u, 2);
     assert_eq!(u.app.session.doc().unwrap().node(f).unwrap().annotations.len(), 1, "a second activation adds nothing");
+}
+
+/// Developer Mode's toolbar has an Annotation button: named with its key, pressed while the tool
+/// is chosen, chosen by a click as by Shift+T, left with V or Escape; the design toolbar has none.
+#[test]
+fn the_annotation_button_shows_in_developer_mode_and_chooses_the_tool() {
+    // Nothing selected: with a layer selected the tool would hand the keyboard to its note field.
+    let mut u = crate::layers_drag_tests::Ui::new(Session::new());
+    u.ctx.enable_accesskit();
+    let button = |u: &mut crate::layers_drag_tests::Ui| tree(u).into_iter().find(|n| n.role() == Role::Button && n.label() == Some("Annotation"));
+    assert!(button(&mut u).is_none(), "not on the design toolbar");
+    u.app.ui.right_tab = crate::RightTab::Inspect;
+    let b = button(&mut u).expect("the Annotation button in Developer Mode");
+    assert_eq!(b.keyboard_shortcut(), Some(crate::toolbar::pretty_shortcut("Shift+T").as_str()));
+    assert_eq!(b.toggled(), Some(egui::accesskit::Toggled::False));
+    // A click chooses the tool, as Shift+T does, and keeps Developer Mode.
+    click(&mut u, centre(&b));
+    idle(&mut u, 2);
+    assert_eq!(u.app.session.tool.tool, figcraft_engine::ToolId::Annotation);
+    assert_eq!(u.app.ui.right_tab, crate::RightTab::Inspect);
+    assert_eq!(button(&mut u).unwrap().toggled(), Some(egui::accesskit::Toggled::True), "shown active");
+    // A press on the empty canvas gives it the keyboard and keeps the tool. Then V leaves it;
+    // Shift+T chooses it again and Escape leaves it.
+    let canvas = u.app.canvas.rect.center();
+    click(&mut u, canvas);
+    idle(&mut u, 2);
+    assert_eq!(u.app.session.tool.tool, figcraft_engine::ToolId::Annotation, "an empty-canvas press keeps the tool");
+    for (key, modifiers) in [(Key::V, egui::Modifiers::NONE), (Key::T, egui::Modifiers::SHIFT), (Key::Escape, egui::Modifiers::NONE)] {
+        u.frame(vec![Event::PointerMoved(canvas)]);
+        let k = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+        u.frame_with(vec![k(true), k(false)], modifiers);
+        idle(&mut u, 2);
+        let want = if key == Key::T { figcraft_engine::ToolId::Annotation } else { figcraft_engine::ToolId::Move };
+        assert_eq!(u.app.session.tool.tool, want, "after {key:?}");
+    }
+    assert_eq!(button(&mut u).unwrap().toggled(), Some(egui::accesskit::Toggled::False));
 }

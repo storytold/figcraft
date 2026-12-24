@@ -10,6 +10,8 @@
 //!   parent (to the parent's edges where there is none).
 //! - Shift+Alt over an auto layout frame: its padding and the gaps between its children.
 //! - Alt while dragging a ruler guide across a frame: from the guide to the nearest edges inside.
+//! - Alt-hover in vector edit mode: from the selected points to the hovered point or segment (see
+//!   `vectoredit::pointer::point_distances`).
 //!
 //! The canvas draws the lines and places the labels so they never overlap (see the UI crate).
 

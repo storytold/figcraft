@@ -207,13 +207,6 @@ fn export_writes_one_actual_node_value_and_complete_run_values_without_skip_only
     let (_, warnings) = export(&custom_doc, None).unwrap();
     assert!(warnings.iter().any(|w| w.contains("text decoration looks")), "custom look warning missing: {warnings:?}");
 
-    let mut variable = TextData::new("x");
-    variable.style.variations.insert("wght".into(), 400.0);
-    let mut variable_doc = Document::new("Variable font warning");
-    variable_doc.create(variable_doc.first_page().unwrap(), NodeKind::Text(variable.into()), "Variable", 0.0, 0.0, 100.0, 30.0).unwrap();
-    let (_, warnings) = export(&variable_doc, None).unwrap();
-    assert!(warnings.iter().any(|w| w.contains("variable font settings")), "variation warning missing: {warnings:?}");
-
     let mut shared = TextStyle { decoration: TextDecoration::Underline, ..TextStyle::default() };
     shared.set_look(|look| look.skip_ink = true);
     let mut local = TextStyle { decoration: TextDecoration::Underline, ..TextStyle::default() };

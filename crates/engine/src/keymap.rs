@@ -11,7 +11,10 @@
 
 mod custom;
 
-pub use custom::{MAX_KEYS, active, canonical, command_id, custom, holders, is_custom, reserved, set_custom};
+pub use custom::{
+    MAX_FILE as MAX_SHORTCUTS_FILE, MAX_KEYS, active, canonical, command_id, custom, file as shortcuts_file, holders, is_custom,
+    read_kept as read_kept_shortcuts, reserved, set_custom,
+};
 pub(crate) use custom::{read as read_custom, specs};
 
 /// Which platform's keys to use.
@@ -91,6 +94,33 @@ pub enum Context {
     Both,
 }
 
+/// Which files a binding is live in. Two bindings live in different files may share a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// Every file.
+    Any,
+    /// Boards only.
+    Boards,
+    /// Design files only.
+    Designs,
+}
+
+impl Scope {
+    /// Whether a binding of this scope is live in a board (`true`) or a design file.
+    pub fn fits(self, board: bool) -> bool {
+        match self {
+            Scope::Any => true,
+            Scope::Boards => board,
+            Scope::Designs => !board,
+        }
+    }
+
+    /// Whether bindings of the two scopes are live in some file together.
+    pub fn overlaps(self, other: Scope) -> bool {
+        self == other || self == Scope::Any || other == Scope::Any
+    }
+}
+
 /// One command's default keys.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Binding {
@@ -104,11 +134,22 @@ pub struct Binding {
     /// Windows/Linux keys; empty: the macOS keys with `Cmd` read as Ctrl.
     pub other: &'static [&'static str],
     pub context: Context,
+    pub scope: Scope,
 }
 
 impl Binding {
     const fn new(group: Group, id: &'static str, mac: &'static [&'static str]) -> Self {
-        Self { group, id, label: "", mac, other: &[], context: Context::Canvas }
+        Self { group, id, label: "", mac, other: &[], context: Context::Canvas, scope: Scope::Any }
+    }
+    /// Live in boards only.
+    const fn boards(mut self) -> Self {
+        self.scope = Scope::Boards;
+        self
+    }
+    /// Live in design files only.
+    const fn designs(mut self) -> Self {
+        self.scope = Scope::Designs;
+        self
     }
     /// Different keys on Windows and Linux.
     const fn win(mut self, keys: &'static [&'static str]) -> Self {
@@ -176,6 +217,7 @@ pub static KEYS: &[Binding] = &[
     k(Essential, "file.saveAs", &["Shift+Cmd+S"]).both(),
     k(Essential, "file.saveVersion", &["Alt+Cmd+S"]),
     k(Essential, "file.close", &["Cmd+W"]),
+    k(Essential, "file.reopenClosed", &["Shift+Cmd+T"]),
     k(Essential, "edit.findReplace", &["Cmd+F"]),
     // In a live session.
     k(Essential, "collab.cursorChat", &["/"]),
@@ -199,14 +241,16 @@ pub static KEYS: &[Binding] = &[
     k(Tools, "tool.comment", &["C"]),
     k(Tools, "tool.annotation", &["Shift+T"]),
     k(Tools, "tool.shapeBuilder", &["Shift+M"]),
-    // Board tools (on boards only), on keys nothing else uses.
-    k(Tools, "tool.sticky", &["Q"]),
+    // Board tools (on boards only), on keys nothing else uses. Q is the sticky's on boards only: in
+    // design files it selects matching layers in all variants.
+    k(Tools, "tool.sticky", &["Q"]).boards(),
     k(Tools, "tool.shape", &["B"]),
     k(Tools, "tool.connector", &["X"]),
     k(Tools, "tool.marker", &["M"]),
     k(Tools, "tool.highlighter", &["U"]),
     k(Tools, "tool.eraser", &["E"]),
-    k(Tools, "tool.stamp", &["W"]),
+    // Stamps have no key of their own (no free key suits them): the toolbar and Actions reach them.
+    k(Tools, "tool.tape", &["W"]),
     k(Tools, "tool.codeBlock", &["`"]),
     k(Tools, "board.nextSticky", &["Shift+Cmd+Enter"])
         .label("Board: a new sticky beside the selected one, the next shape joined to it, or a mind map node's next sibling")
@@ -295,6 +339,7 @@ pub static KEYS: &[Binding] = &[
     k(Selection, "select.all", &["Cmd+A"]),
     k(Selection, "select.inverse", &["Shift+Cmd+A"]),
     k(Selection, "select.matching", &["Alt+Cmd+A"]),
+    k(Selection, "select.matchingVariants", &["Q"]).designs(),
     k(Selection, "select.none", &["Escape"]),
     k(Selection, "select.children", &["Enter"]),
     k(Selection, "select.parent", &["Shift+Enter", "\\"]),
@@ -354,6 +399,7 @@ pub static KEYS: &[Binding] = &[
     k(Components, "component.create", &["Alt+Cmd+K"]),
     k(Components, "component.detach", &["Alt+Cmd+B"]),
     k(Components, "component.goToMain", &["Ctrl+Alt+Cmd+K"]).win(&["Ctrl+Alt+Shift+K"]),
+    k(Components, "component.multiEditVariants", &["Alt+Shift+Cmd+M"]),
     k(Components, "view.assets", &["Shift+I"]).label("Insert a component (Assets)"),
     // Prototype
     k(Prototype, "proto.present", &["Alt+Cmd+Enter"]).label("Present"),
@@ -368,6 +414,8 @@ pub static GESTURES: &[(Group, &str, &str, &str)] = &[
     (Transform, "Rotate a degree (Shift: 15)", "⌥⌘ ← ↑ → ↓", "Ctrl+Alt+← ↑ → ↓"),
     (Tools, "Place a shape or frame (its tool chosen)", "↵", "Enter"),
     (Tools, "Show and move the placement crosshair (its tool chosen, nothing selected)", "← ↑ → ↓", "← ↑ → ↓"),
+    (Tools, "Board: stamp and emote wheel (let go over one; a tap keeps it open)", "Hold Y", "Hold Y"),
+    (Tools, "Live session: emote wheel (let go over one; a tap keeps it open)", "Hold Y", "Hold Y"),
     (Zoom, "Zoom tool: click to zoom in, drag an area", "Hold Z", "Hold Z"),
     (Zoom, "Zoom tool: zoom out", "Hold ⌥Z", "Hold Alt+Z"),
     (Zoom, "Zoom around the pointer", "⌘ scroll", "Ctrl+scroll"),
@@ -378,6 +426,7 @@ pub static GESTURES: &[(Group, &str, &str, &str)] = &[
     (Selection, "Pick select: into a layer, out to its parent", "↵ / ⇧↵", "Enter / Shift+Enter"),
     (Selection, "Pick select: select the picked layer", "Space", "Space"),
     (Text, "While editing text: next or previous text layer", "⇥ / ⇧⇥", "Tab / Shift+Tab"),
+    (Text, "Auto width", "Double-click a text layer's left or right edge", "Double-click a text layer's left or right edge"),
     (Edit, "Duplicate by dragging", "⌥ drag", "Alt+drag"),
     (Transform, "Nudge (Shift: big nudge)", "← ↑ → ↓", "← ↑ → ↓"),
     (Transform, "Resize by the nudge amount", "⌘ arrows", "Ctrl+arrows"),
@@ -390,6 +439,7 @@ pub static GESTURES: &[(Group, &str, &str, &str)] = &[
     (Transform, "Opacity 10%…90%, 0: 100%", "1…9, 0", "1…9, 0"),
     (Transform, "Exact opacity (4 then 5: 45%)", "Two digits", "Two digits"),
     (Transform, "Suspend snapping while dragging", "Hold ⌃ or ⌘", "Hold Ctrl"),
+    (Transform, "Keep moved layers out of the frame under the pointer", "Hold Space while dragging", "Hold Space while dragging"),
     (Arrange, "Edit padding on all sides", "⌘ click a padding field", "Ctrl+click a padding field"),
     (Arrange, "Set hug contents", "Double-click an edge of an auto layout frame", "Double-click an edge of an auto layout frame"),
     (Arrange, "Set fill container", "⌥ double-click an edge of an auto layout child", "Alt+double-click an edge of an auto layout child"),
@@ -514,9 +564,20 @@ pub fn matches(spec: &str, platform: Platform, key: &str, mods: Mods) -> bool {
 }
 
 /// The binding `key` with these modifiers fires in `context` on `platform` (the user's own keys
-/// in place of a command's defaults).
+/// in place of a command's defaults), in any file: where a board's and a design file's bindings
+/// share the key, the first. [`lookup_in`] picks by the file.
 pub fn lookup(platform: Platform, context: Context, key: &str, mods: Mods) -> Option<&'static Binding> {
-    active().filter(|b| b.live_in(context)).find(|b| b.keys(platform).iter().any(|s| matches(s, platform, key, mods)))
+    lookup_where(platform, context, key, mods, |_| true)
+}
+
+/// [`lookup`] in a board (`board`) or a design file.
+pub fn lookup_in(platform: Platform, context: Context, board: bool, key: &str, mods: Mods) -> Option<&'static Binding> {
+    lookup_where(platform, context, key, mods, |b| b.scope.fits(board))
+}
+
+/// [`lookup`] among the bindings `keep` lets through.
+pub fn lookup_where(platform: Platform, context: Context, key: &str, mods: Mods, keep: impl Fn(&Binding) -> bool) -> Option<&'static Binding> {
+    active().filter(|b| b.live_in(context) && keep(b)).find(|b| b.keys(platform).iter().any(|s| matches(s, platform, key, mods)))
 }
 
 /// A command's keys on `platform` (all its bindings, the menu's first; the user's own if they chose

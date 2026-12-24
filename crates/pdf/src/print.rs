@@ -1,4 +1,4 @@
-//! Print options: bleed, printer's marks, page boxes and CMYK colour.
+//! Print options: bleed, printer's marks, page boxes, CMYK colour and its output intent.
 //!
 //! - **Bleed.** The page grows by the bleed on every side and shows what lies past the trim
 //!   there: a frame's fills reach out to the bleed edge (gradients and images keep their place;
@@ -12,14 +12,16 @@
 //! - **CMYK.** Colours are converted from sRGB with the naive, profile-free formula
 //!   `K = 1 − max(R, G, B)`, `C = (1 − R − K) / (1 − K)` (likewise M and Y), so the same file
 //!   always converts the same way; images and rasterised effects are converted pixel by pixel.
-//!   The colours are DeviceCMYK with no output intent: embedding one needs a CMYK ICC profile,
-//!   and none ships with FigCraft (third-party profiles aren't allowed in the repository). Print
-//!   shops should proof against their own profile. Soft masks stay greyscale/RGB (they're never
+//!   The colours are DeviceCMYK. With the output intent option the file names the CMYK profile
+//!   FigCraft generates for this conversion ([`figcraft_color::cmyk::icc_profile`]) as its
+//!   output intent, so a viewer or a printer's software knows which colours the CMYK values
+//!   stand for; the profile describes the arithmetic, not a press, so print shops should still
+//!   proof against their own. Soft masks stay greyscale/RGB (they're never
 //!   printed), and transparency groups (blend modes, soft masks) blend in RGB as the PDF writer
 //!   declares them.
 
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use figcraft_color::Color;
 use figcraft_doc::PrintSettings;
@@ -39,15 +41,20 @@ pub const MARK_GAP: f64 = 3.0;
 pub const MARK_WIDTH: f32 = 0.25;
 
 /// sRGB → CMYK (all `0..=1`), the naive way: `K = 1 − max(R, G, B)`, `C = (1 − R − K) / (1 − K)`.
-pub fn cmyk_of(r: f32, g: f32, b: f32) -> [f32; 4] {
-    let unit = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
-    let (r, g, b) = (unit(r), unit(g), unit(b));
-    let k = 1.0 - r.max(g).max(b);
-    if k >= 1.0 - 1e-6 {
-        return [0.0, 0.0, 0.0, 1.0];
-    }
-    let ink = |v: f32| ((1.0 - v - k) / (1.0 - k)).clamp(0.0, 1.0);
-    [ink(r), ink(g), ink(b), k]
+pub use figcraft_color::cmyk::from_srgb as cmyk_of;
+
+/// The output intent of a CMYK print: the profile of the naive conversion, made once.
+pub(crate) fn output_intent() -> Option<krilla::OutputIntent> {
+    static PROFILE: OnceLock<Option<krilla::icc::ICCProfile<4>>> = OnceLock::new();
+    let profile = PROFILE.get_or_init(|| krilla::icc::ICCProfile::new(&figcraft_color::cmyk::icc_profile())).clone()?;
+    let name = figcraft_color::cmyk::PROFILE_NAME;
+    Some(krilla::OutputIntent {
+        profile,
+        condition_identifier: "Custom".into(),
+        condition: Some(name.into()),
+        registry_name: None,
+        info: Some(name.into()),
+    })
 }
 
 fn byte(v: f32) -> u8 {
@@ -83,6 +90,12 @@ impl Ink {
     }
 
     /// A `w × h` image from straight (not premultiplied) RGBA pixels, in this colour model.
+    ///
+    /// The pixels are compressed while the image is made and dropped straight after, so an export
+    /// holds only compressed images until the PDF is written, never every full-size buffer.
+    /// That holds because krilla's `rayon` feature is off: with it, compression would be queued
+    /// in the background and the raw buffers could pile up
+    /// (`print_tests::images_compress_when_made` checks this).
     pub(crate) fn bitmap(self, rgba: Vec<u8>, w: u32, h: u32) -> Image {
         if self == Ink::Cmyk
             && let Some(img) = CmykImage::new(&rgba, w, h).and_then(|c| Image::from_custom(c, true).ok())

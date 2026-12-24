@@ -171,7 +171,7 @@ impl Session {
                 targets
             }
         };
-        let (d, guides) = snap(&targets, &[ev.p()], Some(ev.p()), ev.zoom, modes, None);
+        let (d, guides) = snap(&self.visible_targets(&targets), &[ev.p()], Some(ev.p()), ev.zoom, modes, None);
         Ok((ev.p() + d, guides))
     }
 }
