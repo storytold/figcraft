@@ -414,6 +414,18 @@ fn remove_segments_only(net: &mut VectorNetwork, segs: &[usize]) {
 
 /// Delete vertices, joining their neighbours where a vertex had exactly two segments (`heal`).
 pub fn delete_vertices(net: &mut VectorNetwork, idx: &[usize], heal: bool) {
+    delete_vertices_with(net, idx, if heal { DeleteMode::Heal } else { DeleteMode::Break });
+}
+
+/// What happens to the two segments meeting at a deleted point.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeleteMode {
+    Break,
+    Heal,
+    Reconnect,
+}
+
+pub(super) fn delete_vertices_with(net: &mut VectorNetwork, idx: &[usize], mode: DeleteMode) {
     let before = net.vertices.len();
     let mut idx: Vec<usize> = idx.to_vec();
     idx.sort_unstable();
@@ -424,13 +436,15 @@ pub fn delete_vertices(net: &mut VectorNetwork, idx: &[usize], heal: bool) {
         }
         let touching: Vec<usize> = net.incident(vi).into_iter().map(|(i, _)| i).collect();
         let mut healed = None;
-        if heal && let [s1, s2] = touching.as_slice() {
+        if mode != DeleteMode::Break
+            && let [s1, s2] = touching.as_slice()
+        {
             let (Some(x), Some(y)) = (net.segments.get(*s1).copied(), net.segments.get(*s2).copied()) else { continue };
             let o1 = if x.a == vi { (x.b, x.tb) } else { (x.a, x.ta) };
             let o2 = if y.a == vi { (y.b, y.tb) } else { (y.a, y.ta) };
             if o1.0 != o2.0 {
                 let curved = !(x.is_straight() && y.is_straight());
-                let (ta, tb) = if curved { heal_handles(net, vi, o1, o2).unwrap_or((o1.1, o2.1)) } else { (o1.1, o2.1) };
+                let (ta, tb) = if mode == DeleteMode::Heal && curved { heal_handles(net, vi, o1, o2).unwrap_or((o1.1, o2.1)) } else { (o1.1, o2.1) };
                 healed = Some(Segment { a: o1.0, b: o2.0, ta, tb });
             }
         }

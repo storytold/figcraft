@@ -1883,7 +1883,7 @@ regions' paint),
 page line crosses; parts that come apart move to layers of their own above, listed in `layers`),
 `vector.edit.erase {points, radius?}` (the eraser),
 `vector.edit.lasso {points}`, `vector.edit.delete`,
-`vector.deleteHeal`, `vector.join` / `vector.smoothJoin` (join the selected points while editing),
+`vector.deleteHeal`, `vector.deleteReconnect`, `vector.join` / `vector.smoothJoin` (join the selected points while editing),
 `vector.edit.cornerRadius` (rounds the selected sharp points, next to straight or curved segments: a
 curve is cut where the arc meets it and keeps the rest of its shape; drawn and exported;
 `node.set {cornerRadius}` on a vector rounds every point, and on a boolean group every sharp corner of its result, while its layers keep their own radius), `vector.edit.strokeCap {cap, vertices?}`
@@ -1898,7 +1898,7 @@ coordinates are the layer's own.
 Several layers at once: with more than one layer in edit mode, a press on another layer's point,
 handle or segment makes it the active layer; Shift-click and marquee or lasso select points in any of
 them; dragging a selected point, the arrows, Delete, `vector.edit.nudge`, `vector.edit.moveVertices`,
-`vector.edit.delete`, `vector.deleteHeal`, `vector.edit.mirroring`, `vector.edit.smooth`,
+`vector.edit.delete`, `vector.deleteHeal`, `vector.deleteReconnect`, `vector.edit.mirroring`, `vector.edit.smooth`,
 `vector.edit.cornerRadius`, `vector.edit.strokeCap` and `vector.edit.strokeJoin` reach every layer's
 selected points in one undo step (a `vertices` list names points of the active layer only). The pen,
 bend, paint bucket, cut, eraser, join, position and the transform box work in the active layer; the
@@ -1909,7 +1909,10 @@ The Pen tool outside edit mode: clicking the path's first point closes it; click
 own points (not the last) connects there and ends the path; with an open vector selected, a click on
 one of its end points continues that path in edit mode.
 `vector.deleteHeal` fits the healed curve through where the deleted point was, keeping the
-neighbours' tangents. With `pointer`, the Paint bucket and Cut tools also drag (across areas to
+neighbours' tangents. `vector.deleteReconnect` (Alt+Delete or Alt+Backspace) joins the two
+neighbours using their existing handles, dropping the deleted point's curve. Endpoints and
+branches have no unique pair of neighbours, so deleting them creates no bridge.
+With `pointer`, the Paint bucket and Cut tools also drag (across areas to
 paint, across paths to divide), one undo step each; `shift` on a selected point at a corner of the
 points' box takes it out of the selection on a click and scales in proportion on a drag.
 

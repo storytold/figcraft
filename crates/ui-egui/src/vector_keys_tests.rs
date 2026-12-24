@@ -41,6 +41,29 @@ fn shift_delete_in_vector_edit_mode_heals_the_point_instead_of_cutting_the_layer
 }
 
 #[test]
+fn alt_delete_reconnects_the_path_with_the_surviving_handles() {
+    let _keys = crate::shortcuts_tests::user_keys();
+    for key in [egui::Key::Delete, egui::Key::Backspace] {
+        let mut s = Session::new();
+        let path = "M0 50 C0 20 20 0 50 0 C80 0 100 20 100 50 L100 100 L0 100 Z";
+        let layer = id(s.execute("vector.create", &json!({"path": path})).unwrap());
+        s.execute("vector.edit.begin", &json!({"id": layer})).unwrap();
+        s.execute("vector.edit.select", &json!({"vertices": [1]})).unwrap();
+        let mut u = Ui::new(s);
+        let before = net(&u, layer);
+        crate::shortcuts_tests::press(&mut u, key, Modifiers::ALT);
+        let after = net(&u, layer);
+        assert_eq!(after.vertices.len(), before.vertices.len() - 1, "{key:?}");
+        assert!((0..after.vertices.len()).all(|i| after.incident(i).len() == 2), "the path stays closed");
+        let bridge = after.segments.iter().find(|seg| matches!((seg.a, seg.b), (0, 1) | (1, 0))).unwrap();
+        let handles = if bridge.a == 0 { (bridge.ta, bridge.tb) } else { (bridge.tb, bridge.ta) };
+        assert_eq!(handles, (before.segments[0].ta, before.segments[1].tb), "no refit through the old apex");
+        u.app.session.undo().unwrap();
+        assert_eq!(net(&u, layer), before);
+    }
+}
+
+#[test]
 fn a_cut_command_in_edit_mode_takes_the_selected_points_not_the_layer() {
     let mut u = Ui::new(Session::new());
     let path = abc(&mut u);
