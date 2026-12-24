@@ -90,10 +90,17 @@ fn invalid_saves_are_refused_and_change_nothing() {
     let save = |s: &mut Session, p: Value| s.execute("board.saveTemplate", &p);
     s.set_selection(Vec::new());
     assert!(save(&mut s, json!({"name": "Nothing"})).is_err(), "nothing selected");
-    for name in [json!(""), json!("   "), json!("x".repeat(81)), json!("Kanban board"), json!("retrospective")] {
+    // A built-in's id or name in any case, folded as your own names are (a Kelvin sign `K`, a long `ſ`).
+    let reserved = ["Kanban board", "retrospective", "Kanban", "\u{212A}anban", "Retro\u{17F}pective"];
+    for name in [json!(""), json!("   "), json!("x".repeat(81))].into_iter().chain(reserved.map(|n| json!(n))) {
         assert!(save(&mut s, json!({"name": name, "ids": made})).is_err(), "{name}");
     }
     assert!(s.prefs.board_templates.is_empty() && !s.prefs_unsaved);
+    for name in reserved {
+        assert!(s.execute("board.deleteTemplate", &json!({"name": name})).is_err(), "{name}: nothing of yours to delete");
+        let placed = s.execute("board.template", &json!({"name": name, "x": 0, "y": 0})).unwrap();
+        assert!(["kanban", "retrospective"].contains(&placed["name"].as_str().unwrap()), "{name}: the built-in places");
+    }
 
     save(&mut s, json!({"name": "Mine", "ids": [made[0]]})).unwrap();
     assert!(save(&mut s, json!({"name": "mine", "ids": made})).is_err(), "the same name without replace");

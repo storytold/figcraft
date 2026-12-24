@@ -583,8 +583,8 @@ pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::re
 /// that window saves. Your board templates stay as the file holds them ([`change_templates`] keeps
 /// them). Reading, merging and writing hold a lock on
 /// `state.json.lock`, so saves from several app processes at once take turns and none writes over a
-/// change it didn't read. A save that can't take the lock, or that would be too large to read back,
-/// writes nothing. Each failure is logged and returned.
+/// change it didn't read. A save that can't take the lock, finds a file it can't read, or that would
+/// be too large to read back, writes nothing. Each failure is logged and returned.
 pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) -> Result<(), String> {
     let lock = lock_state(dir).map_err(|e| {
         let why = format!("couldn't lock them in {} for saving: {e}", dir.display());
@@ -592,7 +592,12 @@ pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) -> Result<(), String> {
         why
     })?;
     let tmp = dir.join("state.json.tmp");
-    let on_disk = read_state(dir);
+    // Preferences that can't be read stay as they are: this window's copy never replaces them.
+    let on_disk = try_read_state(dir).map_err(|why| {
+        let why = format!("not saved over a file that can't be read: {why}");
+        log::warn!("preferences: {why}");
+        why
+    })?;
     let mut kept = json!(prefs);
     kept["recent_files"] = json!(merged_recents(prefs, &on_disk));
     // The installation's plugin rater id, once kept, stays: a window that read the preferences
@@ -678,7 +683,8 @@ fn kept_rater(on_disk: &Value) -> Option<String> {
 /// rating for the first time at once still end with one id. `None` when it can't be kept.
 pub(crate) fn keep_rater(dir: &Path, mine: &str) -> Option<String> {
     let lock = lock_state(dir).map_err(|e| log::warn!("preferences: couldn't lock them in {} for the rater id: {e}", dir.display())).ok()?;
-    let mut state = read_state(dir);
+    let mut state =
+        try_read_state(dir).map_err(|why| log::warn!("preferences: the rater id isn't kept over a file that can't be read: {why}")).ok()?;
     if let Some(id) = kept_rater(&state) {
         return Some(id);
     }

@@ -198,7 +198,7 @@ fn preferences_too_large_to_read_back_leave_the_last_ones() {
 }
 
 /// A template is saved where there are no preferences yet, but preferences that can't be read
-/// (not JSON, or too large) are left byte for byte, and the save is refused.
+/// (not JSON, or too large) are left byte for byte, and the save is refused, as is any other save of them.
 #[test]
 fn a_template_never_replaces_preferences_that_cant_be_read() {
     let add = |list: Vec<serde_json::Value>| [list, vec![json!({"name": "Standup"})]].concat();
@@ -217,6 +217,9 @@ fn a_template_never_replaces_preferences_that_cant_be_read() {
         }
         let before = std::fs::read(&state).unwrap();
         assert!(crate::services::change_templates(&broken, &mut |list| Ok(add(list))).is_err(), "{case}: refused, and said");
+        // Nor do the window's next preferences save (as on quitting) or a first plugin rating.
+        assert!(crate::services::write_prefs(&broken, &figcraft_engine::Prefs::default()).is_err(), "{case}: the save is refused too");
+        assert!(crate::services::keep_rater(&broken, &"a".repeat(32)).is_none(), "{case}: the rater id isn't kept over it");
         assert!(std::fs::read(&state).unwrap() == before, "{case}: the file is left as it was");
     }
     let _ = std::fs::remove_dir_all(&fresh);

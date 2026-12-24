@@ -86,10 +86,11 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-/// The template called `name` (its id, or its name in any case).
+/// The template called `name` (its id, or its name in any case), matched as your own templates'
+/// names are ([`same_name`](crate::board_own_templates::same_name)).
 pub fn find(name: &str) -> Option<&'static BoardTemplate> {
-    let name = name.trim();
-    TEMPLATES.iter().find(|t| t.id.eq_ignore_ascii_case(name) || t.name.eq_ignore_ascii_case(name))
+    let same = crate::board_own_templates::same_name;
+    TEMPLATES.iter().find(|t| same(t.id, name) || same(t.name, name))
 }
 
 fn template_cmd(s: &mut Session, p: &Value) -> Result<Value> {
