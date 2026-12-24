@@ -242,6 +242,10 @@ pub struct Prefs {
     /// The music this computer plays while a board's timer runs (`board.timerMusic`).
     #[serde(deserialize_with = "crate::timer_music::read")]
     pub timer_music: crate::timer_music::TimerMusic,
+    /// Your own board templates (`board.saveTemplate`), as saved: each is read when it is used, so
+    /// one that no longer reads is skipped with a warning and the others still work.
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::board_own_templates::read")]
+    pub board_templates: Vec<Value>,
     /// Recently run actions (the Actions palette's Recents), newest first, at most
     /// [`MAX_RECENT_ACTIONS`]. Entries are `command:<id>`, `plugin:<plugin>/<command>` or
     /// `widget:<plugin>`.
@@ -383,6 +387,7 @@ impl Default for Prefs {
             ink_pens: Vec::new(),
             sticker_recents: Vec::new(),
             timer_music: Default::default(),
+            board_templates: Vec::new(),
             recent_actions: Vec::new(),
             team_libraries: Vec::new(),
             shortcuts: BTreeMap::new(),

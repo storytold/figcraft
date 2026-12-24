@@ -49,6 +49,7 @@ pub use automation::params;
 pub use boards::board;
 pub use boards::board_grid;
 pub use boards::board_mermaid;
+pub use boards::board_own_templates;
 pub use boards::board_table;
 pub use boards::board_templates;
 pub use boards::timer_music;
@@ -157,6 +158,10 @@ pub struct Session {
     /// A command changed a preference that is kept at once (not only when the app quits): the app
     /// saves the preferences and clears this.
     pub prefs_unsaved: bool,
+    /// Where the host keeps your own board templates from one run to the next: the desktop app with
+    /// a settings folder. The browser, the CLI and the headless MCP server keep none, so the
+    /// templates saved there last while they run.
+    pub template_store: Option<board_own_templates::Store>,
     pub tool: tools::ToolState,
     pub ui_requests: Vec<UiRequest>,
     /// The interface's theme once the UI knows it ([`Session::set_ui_dark`]): new files get the
@@ -331,6 +336,8 @@ mod board_mindmap_sides_tests;
 mod board_mindmap_tests;
 #[cfg(test)]
 mod board_more_shapes_tests;
+#[cfg(test)]
+mod board_own_templates_tests;
 #[cfg(test)]
 mod board_reshape_tests;
 #[cfg(test)]

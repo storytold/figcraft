@@ -1410,10 +1410,23 @@ one undo step and returns the ids it made:
   their line, mind map nodes as their text colour (a board colour in its deeper shade).
   `board.setStyle {ids?, shape?, fontSize?, style?: straight|elbow|curved, startCap?,
   endCap?}`: a shape's outline and text size, a connector's routing and arrowheads.
-- `board.templates` → `[{id, name, description, width, height}]` lists the built-in templates:
-  `retrospective brainstorm weeklyPlanner flowChart kanban`. `board.template {name, x?, y?}` →
-  `{name, ids}` places one (its top-left at `x`, `y`; centred in the view without them) as ordinary
-  sections, stickies, shapes, connectors and text, selected, in one undo step.
+- `board.templates` → `[{id, name, builtIn, description?, width, height, warning?}]` lists the
+  built-in templates (`retrospective brainstorm weeklyPlanner flowChart kanban`), then your own
+  (`builtIn: false`; one that can't be read has a `warning` and no size, and one without a name is
+  listed under the id `#n`, its place in the list). `board.template {name, x?,
+  y?}` → `{name, ids}` places one (its top-left at `x`, `y`; centred in the view without them) as
+  ordinary sections, stickies, shapes, connectors and text, selected, in one undo step; your own
+  are placed as a paste places a copy, connectors joined to the copies.
+- `board.saveTemplate {name, ids?, replace?}` → `{name, layers, kept, warnings?}` saves the
+  selection (or `ids`) as your own template, kept with the preferences: a name of 1–80 characters
+  that isn't a built-in template's or of the form `#n`, `replace: true` to save over one of yours
+  with that name (in any case), at most 2,000 layers and 2 MB saved (images included), and at most
+  32 MB for all your templates together. A headless session and the browser don't keep the
+  preferences: their templates last while they run, and the result says `kept: "session"` (the
+  desktop app's says `"preferences"`, and checks the name and size against the templates kept
+  now, another window's included). An image that can't be read, or that the file doesn't have,
+  is left out and named in `warnings`. `board.deleteTemplate {name}` → `{name}` removes one of
+  yours, by its name or its `#n` id.
 - `board.mermaid {source, x?, y?}` → `{direction, ids, nodes: {diagram id: layer id}, connectors}`
   (the `mermaid_to_board` tool): a Mermaid flowchart (`flowchart` or `graph`, then `TD`, `TB`, `BT`,
   `LR` or `RL`) placed as shapes with text joined by connectors, ranked along its direction (top-left
