@@ -14,6 +14,17 @@ use figcraft_engine::{DocState, Session};
 use figcraft_format::{Branch, Version};
 use serde_json::json;
 
+/// The most text a page's local storage may take in a list of copies: browsers give it about 5 MB,
+/// so this leaves room for one that gives more.
+const MOST_KEPT: u64 = 10 * 1024 * 1024;
+
+/// Whether a file of `bytes` may fit in the storage, as base64. Asked before its copy is made: that
+/// takes several times the file's memory, and running out of it in the panic hook ends the page
+/// before the store gets the document.
+fn may_fit(bytes: u64) -> bool {
+    bytes.saturating_mul(4) / 3 <= MOST_KEPT
+}
+
 /// A file with unsaved changes as of the last frame.
 struct Copy {
     uid: u64,
@@ -31,7 +42,11 @@ impl Copy {
     }
 
     /// A `.figcraft` file in base64, made without a thumbnail: drawing may be what stopped the page.
+    /// None for one the storage can't have room for.
     fn file(&self) -> Option<String> {
+        if !may_fit(figcraft_format::known_size(&self.doc, &self.versions, &self.branches)) {
+            return None;
+        }
         let bytes = figcraft_format::save_bytes_with_history(&self.doc, None, &self.versions, &self.branches).ok()?;
         Some(base64::engine::general_purpose::STANDARD.encode(bytes))
     }
@@ -65,6 +80,14 @@ impl Unsaved {
         Copies { document: own, others: self.count(), files: self.files() }
     }
 
+    /// [`split`](Self::split) where the document's file takes about `size` bytes: no copy is made of
+    /// one the storage can't have room for.
+    pub fn split_sized(&mut self, document: Option<u64>, size: u64) -> Copies {
+        let Some(uid) = document.filter(|_| !may_fit(size)) else { return self.split(document) };
+        self.leave_out(uid);
+        self.split(None)
+    }
+
     /// Leave out the tab `uid`.
     pub fn leave_out(&mut self, uid: u64) {
         self.0.retain(|c| c.uid != uid);
@@ -75,7 +98,8 @@ impl Unsaved {
         self.0.len()
     }
 
-    /// Each file as a saved `.figcraft` file in base64 (one that can't be written is left out).
+    /// Each file as a saved `.figcraft` file in base64 (one that can't be written, or is too large to
+    /// be kept, is left out).
     pub fn files(&self) -> Vec<String> {
         self.0.iter().filter_map(Copy::file).collect()
     }
@@ -84,7 +108,7 @@ impl Unsaved {
 /// The recovery copies of a page that stopped ([`Unsaved::split`]), as files.
 #[derive(Default)]
 pub struct Copies {
-    /// The page's own document, when it has unsaved changes.
+    /// The page's own document, when it has unsaved changes and may fit in the storage.
     pub document: Option<String>,
     /// How many other files have unsaved changes.
     pub others: usize,

@@ -198,3 +198,36 @@ fn a_stopped_pages_own_document_opens_again_with_the_changes_the_store_lacks() {
     assert_eq!(names, ["The page's own", "Another"]);
     assert!(next.docs.iter().all(|d| d.is_dirty()));
 }
+
+#[test]
+fn a_document_too_large_for_the_storage_goes_to_the_store_without_a_copy() {
+    let mut s = edited("The page's own");
+    let own = s.ds().unwrap().uid;
+    let photo = figcraft_engine::doc::ImageData::new(std::sync::Arc::new(vec![0; 16 << 20]), 1, 1);
+    s.docs[0].doc_mut().images.insert("photo".into(), photo);
+    s.execute("file.new", &json!({"name": "Another"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    let mut u = Unsaved::default();
+    u.follow(&s);
+    let copies = u.split(Some(own));
+    assert!(copies.document.is_none(), "a copy no storage has room for was made");
+    let slot = Room(usize::MAX, RefCell::default());
+    let mut rescue = Rescue::keep(true, copies, &slot);
+    assert!(rescue.says(false, true, &slot).contains("Keep this page open"));
+    let mut next = Session::empty();
+    assert_eq!(restore(&mut next, slot.read()), 1, "the other file is kept all the same");
+}
+
+#[test]
+fn a_document_whose_last_file_was_too_large_gets_no_copy() {
+    let s = edited("The page's own");
+    let own = s.ds().unwrap().uid;
+    let copied = |size| {
+        let mut u = Unsaved::default();
+        u.follow(&s);
+        let copies = u.split_sized(Some(own), size);
+        assert_eq!(copies.others, 0, "the document isn't one of the others");
+        copies.document.is_some()
+    };
+    assert!(copied(1 << 20) && !copied(100 << 20));
+}

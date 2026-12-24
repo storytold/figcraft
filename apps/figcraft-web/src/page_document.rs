@@ -410,19 +410,20 @@ mod page {
     /// The page stopped on an internal error: keep its files for the next page, `say` what becomes of
     /// them, then hand the store what it lacks of the document, and `say` it again as that ends.
     /// Keeping comes first: a second error, in the save for one, ends everything at once. `copies`
-    /// gives the files with unsaved changes, the document in the tab it is given apart. False: the
-    /// page has no document of its own.
-    pub fn save_on_panic(copies: impl FnOnce(Option<u64>) -> Copies, say: impl Fn(&str) + 'static) -> bool {
+    /// gives the files with unsaved changes, the document in the tab it is given apart, for which it is
+    /// told about how many bytes the file takes: a document too large for a copy goes straight to the
+    /// store. False: the page has no document of its own.
+    pub fn save_on_panic(copies: impl FnOnce(Option<u64>, u64) -> Copies, say: impl Fn(&str) + 'static) -> bool {
         let Some(document) = DOCUMENT.with(|d| d.try_borrow().ok().and_then(|d| d.clone())) else { return false };
         let slot = LocalSlot(document.recovery_key());
         // It stopped in the middle of looking after the document, which is then a file like the others.
         let Ok(mut held) = document.0.try_borrow_mut() else {
-            say(&Rescue::keep(false, copies(None), &slot).says(false, false, &slot));
+            say(&Rescue::keep(false, copies(None, 0), &slot).says(false, false, &slot));
             return true;
         };
         let kept = &mut *held;
         let at_risk = !kept.autosave.stored();
-        kept.rescue = Some(Rescue::keep(at_risk, copies(kept.autosave.uid()), &slot));
+        kept.rescue = Some(Rescue::keep(at_risk, copies(kept.autosave.uid(), kept.autosave.file_size()), &slot));
         let may_save = !matches!(kept.autosave.state(), Some(SaveState::Conflict(_)));
         say(&kept.stopped(may_save, slot));
         kept.autosave.save_at_once_without_thumbnail(now_secs());

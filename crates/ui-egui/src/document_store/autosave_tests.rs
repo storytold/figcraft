@@ -798,6 +798,21 @@ fn a_history_the_page_could_not_read_again_is_not_stored_and_stays_unsaved() {
 }
 
 #[test]
+fn the_files_size_is_known_before_it_is_made() {
+    let store = store_with_three_pages("u/d");
+    let mut page = Page::open(&store);
+    let kept = |store: &MemoryStore| store.docs.borrow()["u/d"].1.len() as u64;
+    assert_eq!(page.autosave.file_size(), kept(&store), "as it was read");
+    page.add_page();
+    page.save();
+    assert_eq!(page.autosave.file_size(), kept(&store), "as it was saved");
+    let photo = figcraft_doc::ImageData::new(std::sync::Arc::new(vec![0; 1 << 20]), 1, 1);
+    page.s.docs[0].doc_mut().images.insert("photo".into(), photo);
+    page.frame();
+    assert_eq!(page.autosave.file_size(), kept(&store) + (1 << 20), "with an image no save has taken yet");
+}
+
+#[test]
 fn a_page_that_stopped_saves_without_drawing_a_thumbnail() {
     let has_thumbnail = |store: &MemoryStore| store.docs.borrow()["u/d"].1.windows(13).any(|w| w == b"thumbnail.png");
     let store = MemoryStore::default();

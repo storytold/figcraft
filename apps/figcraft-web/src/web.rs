@@ -255,7 +255,7 @@ fn keep_unsaved_on_panic() {
             let (unsaved, kept) = if HOST_MODE.with(|h| h.get()) {
                 (UNSAVED.with(|u| u.try_borrow().map(|u| u.count()).unwrap_or_default()), None)
             } else {
-                let copies = unsaved_copies(None);
+                let copies = unsaved_copies(None, 0);
                 let given = copies.files.len();
                 (copies.others, Some(given - crate::recovery::add(copies.files, &LocalSlot(RECOVERY_KEY)).len()))
             };
@@ -282,9 +282,10 @@ fn follow_unsaved(s: &Session) {
     UNSAVED.with(|u| u.try_borrow_mut().map(|mut u| u.follow(s))).ok();
 }
 
-/// The files with unsaved changes, the page's own document in the tab `document` apart.
-fn unsaved_copies(document: Option<u64>) -> crate::recovery::Copies {
-    UNSAVED.with(|u| u.try_borrow_mut().map(|mut u| u.split(document)).unwrap_or_default())
+/// The files with unsaved changes, the page's own document in the tab `document`, of about `size`
+/// bytes, apart.
+fn unsaved_copies(document: Option<u64>, size: u64) -> crate::recovery::Copies {
+    UNSAVED.with(|u| u.try_borrow_mut().map(|mut u| u.split_sized(document, size)).unwrap_or_default())
 }
 
 /// The files the last page kept under `key` when it stopped, removed from the storage.

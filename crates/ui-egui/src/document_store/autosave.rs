@@ -321,6 +321,9 @@ pub struct DocumentAutosave {
     replacing: Option<Ticket>,
     /// The last one asked for couldn't take it.
     not_replaced: bool,
+    /// What the document's last file, read or made, took besides what is known of it beforehand
+    /// ([`FileSnapshot::known_size`]).
+    unknown_size: u64,
 }
 
 impl DocumentAutosave {
@@ -337,6 +340,7 @@ impl DocumentAutosave {
             phase: Phase::Loading { ticket: Some(ticket), failures: 0, retry_at: 0.0 },
             replacing: None,
             not_replaced: false,
+            unknown_size: 0,
         }
     }
 
@@ -447,6 +451,21 @@ impl DocumentAutosave {
         }
     }
 
+    /// About how many bytes the document's file takes as of its last change, without making it.
+    pub fn file_size(&self) -> u64 {
+        match &self.phase {
+            Phase::Open { latest, .. } => latest.known_size().saturating_add(self.unknown_size),
+            _ => 0,
+        }
+    }
+
+    /// The document as of its last change makes a file of `size` bytes.
+    fn measured(&mut self, size: usize) {
+        if let Phase::Open { latest, .. } = &self.phase {
+            self.unknown_size = (size as u64).saturating_sub(latest.known_size());
+        }
+    }
+
     /// The tab the document is open in.
     pub fn uid(&self) -> Option<u64> {
         match self.phase {
@@ -518,7 +537,9 @@ impl DocumentAutosave {
     /// A kept file that can't be opened (damaged, or written by a newer version), or not in full,
     /// stays in the store untouched: what opened here would be saved over it.
     fn open(&mut self, s: &mut Session, bytes: Option<Vec<u8>>) {
+        let size = bytes.as_ref().map_or(0, Vec::len);
         self.phase = self.opened(s, bytes.as_deref()).unwrap_or_else(|why| Phase::Refused { why, file: bytes });
+        self.measured(size);
     }
 
     /// Put the stored version in the place of the open document, which goes only once that is open.
@@ -541,6 +562,7 @@ impl DocumentAutosave {
             return;
         };
         self.phase = phase;
+        self.measured(bytes.len());
         self.policy = AutosavePolicy::default();
         if let Some(index) = s.docs.iter().position(|d| Some(d.uid) == before) {
             s.docs[index].hosted = false;
@@ -618,7 +640,11 @@ impl DocumentAutosave {
                 *saving = None;
                 self.policy.finished(now, Ended::Failed(Trouble::TooMuchContent));
             }
-            Ok(bytes) => *saving = Some((self.store.save(&self.key, &self.name, bytes), latest.clone())),
+            Ok(bytes) => {
+                let size = bytes.len();
+                *saving = Some((self.store.save(&self.key, &self.name, bytes), latest.clone()));
+                self.measured(size);
+            }
             Err(e) => {
                 log::warn!("couldn't write the document's file ({e}); it stays unsaved and is tried again");
                 *saving = None;

@@ -119,6 +119,11 @@ impl FileSnapshot {
         figcraft_format::save_bytes_with_history(&doc, None, &self.versions, &self.branches).map_err(|e| EngineError::Other(e.to_string()))
     }
 
+    /// The bytes of the file known before it is made ([`figcraft_format::known_size`]).
+    pub fn known_size(&self) -> u64 {
+        figcraft_format::known_size(&self.doc, &self.versions, &self.branches)
+    }
+
     /// [`encode`](Self::encode) for the file at `path`: library links also say where their
     /// files are from its folder.
     fn encode_at(&self, path: Option<&str>) -> Result<Vec<u8>> {

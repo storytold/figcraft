@@ -56,6 +56,7 @@ pub use library::{is_valid_library_id, read_library, read_library_within};
 pub use read_back::reads_in_full;
 #[cfg(not(target_arch = "wasm32"))]
 pub use streaming_save::{collect_live_images, save_file_with_history};
+pub use version_store::known_size;
 
 mod compact;
 mod density;
