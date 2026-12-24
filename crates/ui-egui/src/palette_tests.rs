@@ -159,6 +159,31 @@ fn key(u: &mut Ui, k: Key) {
     ]);
 }
 
+#[test]
+fn choosing_version_history_opens_the_panel() {
+    let _keys = crate::shortcuts_tests::user_keys();
+    let mut u = Ui::new(Session::new());
+    u.app.session.execute("file.saveVersion", &json!({"name": "Checkpoint"})).unwrap();
+    crate::menus::invoke(&mut u.app, "version.list");
+    assert!(!u.app.ui.versions.open, "listing versions is read-only");
+    crate::menus::record_recent(&mut u.app, "command:version.list");
+    for query in ["version", "list versions"] {
+        let groups = crate::menus::palette_sections(&u.app, query, crate::menus::PaletteTab::All);
+        assert!(rows(&groups).iter().all(|row| row.key != "command:version.list"), "{query} includes the data-only query");
+    }
+    crate::shortcuts_tests::press(&mut u, Key::K, Modifiers::COMMAND);
+    u.frame(vec![]);
+    u.frame(vec![Event::Text("version history".into())]);
+    let query = u.app.ui.palette.as_deref().unwrap();
+    assert_eq!(query, "version history");
+    let groups = crate::menus::palette_sections(&u.app, query, crate::menus::PaletteTab::All);
+    assert_eq!(rows(&groups).first().unwrap().key, "command:file.versionHistory");
+    assert_eq!(u.app.ui.palette_hi, 0);
+    key(&mut u, Key::Enter);
+    assert!(u.app.ui.palette.is_none());
+    assert!(u.app.ui.versions.open);
+}
+
 /// Up and Down move the highlight (it stops at the ends); Enter runs the highlighted row.
 #[test]
 fn arrows_move_the_highlight_and_enter_runs_it() {
@@ -232,4 +257,247 @@ fn a_search_offers_only_what_runs_and_one_row_per_label() {
             assert_eq!(twins, 1, "{q:?} offers {label:?} twice: {found:?}");
         }
     }
+}
+
+/// A layer's id, or its link as Copy link to selection copies it, typed in the palette offers that
+/// layer first; Enter selects it, opening its page, and brings it into view. A page's id opens the
+/// page; an id no layer has, or a word, offers no layer (#3628).
+#[test]
+fn a_layer_id_or_link_selects_that_layer() {
+    let mut u = Ui::new(Session::new());
+    let s = &mut u.app.session;
+    let first = s.page().unwrap();
+    let second = figcraft_doc::NodeId(s.execute("page.add", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let v = s.execute("shape.rectangle", &json!({"x": 5000, "y": 4000, "width": 30, "height": 30})).unwrap();
+    let layer = figcraft_doc::NodeId(v["id"].as_u64().unwrap());
+    s.execute("page.select", &json!({"id": first.0})).unwrap();
+    s.execute("select.set", &json!({"ids": []})).unwrap();
+    // An empty page named with a hyphen is a divider: no page to open.
+    let divider = figcraft_doc::NodeId(s.execute("page.add", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("page.rename", &json!({"id": divider.0, "name": "-"})).unwrap();
+    s.execute("page.select", &json!({"id": first.0})).unwrap();
+    // Where the first page was left, which coming back to it restores.
+    s.execute("view.set", &json!({"zoom": 0.5, "cx": -321, "cy": 123})).unwrap();
+    let left = |u: &Ui| {
+        let v = &u.app.session.ds().unwrap().view;
+        (v.cx, v.cy, v.zoom)
+    };
+    let first_view = left(&u);
+    let off_view = |u: &Ui| {
+        let ds = u.app.session.ds().unwrap();
+        let v = &ds.view;
+        // The layer's centre lies outside the part of the page the canvas shows.
+        (v.cx - 5015.0).abs() > v.vw / (2.0 * v.zoom) || (v.cy - 4015.0).abs() > v.vh / (2.0 * v.zoom)
+    };
+    assert!(off_view(&u), "the layer starts out of view");
+
+    for q in [layer.0.to_string(), format!("0:{}", layer.0), format!(" {} ", layer.link())] {
+        let first_row = rows(&crate::menus::palette_sections(&u.app, &q, crate::menus::PaletteTab::All)).first().map(|r| r.key.clone());
+        assert_eq!(first_row, Some(format!("layer:{}", layer.0)), "{q:?} offers the layer first");
+    }
+    let words = [format!("ratio 16:{}", layer.0), format!("x{}", layer.0), format!("figcraft://node/0:{}", layer.0), divider.0.to_string()];
+    for q in ["999999", "figcraft://node/999999", "zoom"].into_iter().map(String::from).chain(words) {
+        let keys: Vec<String> =
+            rows(&crate::menus::palette_sections(&u.app, &q, crate::menus::PaletteTab::All)).iter().map(|r| r.key.clone()).collect();
+        assert!(keys.iter().all(|k| !k.starts_with("layer:")), "{q:?} offers no layer: {keys:?}");
+    }
+
+    crate::menus::set_palette(&mut u.app.ui, true);
+    u.frame(vec![]);
+    u.frame(vec![Event::Text(layer.link())]);
+    // A screen reader reads the row as drawn: the layer's name and its id, highlighted.
+    u.ctx.enable_accesskit();
+    let row = crate::component_swap_default_tests::tree(&mut u)
+        .into_iter()
+        .find(|n| {
+            n.role() == egui::accesskit::Role::ListBoxOption
+                && n.label().is_some_and(|l| l.starts_with("Rectangle") && l.ends_with(&format!("Layer {}", layer.0)))
+        })
+        .expect("the layer's row is named");
+    assert_eq!(row.is_selected(), Some(true), "and highlighted");
+    key(&mut u, Key::Enter);
+    assert!(u.app.ui.palette.is_none(), "Enter runs the row and closes the palette");
+    assert_eq!(u.app.session.selection(), [layer], "the layer is selected");
+    assert_eq!(u.app.session.page().unwrap(), second, "on its page");
+    assert!(!off_view(&u), "and in view");
+    assert!(u.app.session.prefs.recent_actions.is_empty(), "a layer of one file is no recent action");
+
+    crate::menus::run_action(&mut u.app, &format!("layer:{}", first.0));
+    assert_eq!(u.app.session.page().unwrap(), first, "a page's id opens the page");
+    assert_eq!(left(&u), first_view, "where it was left");
+}
+
+/// A component of a library enabled for the file is found in the Assets search, under the
+/// library's name; Enter places one instance linked to the library, undo takes it away, and once
+/// the library is disabled the search no longer offers it.
+#[test]
+fn the_assets_search_places_an_enabled_librarys_component() {
+    use figcraft_doc::NodeKind;
+    let mut lib = Session::new();
+    lib.execute("file.rename", &json!({"name": "Kit"})).unwrap();
+    let f = lib.execute("frame.create", &json!({"x": 0, "y": 0, "width": 60, "height": 60, "name": "Kit card"})).unwrap();
+    lib.execute("component.create", &json!({"ids": [f["id"]]})).unwrap();
+    lib.execute("library.publish", &json!({})).unwrap();
+    let path = std::env::temp_dir().join(format!("figcraft-ui-palette-library-{}-{:?}.figcraft", std::process::id(), std::thread::current().id()));
+    lib.execute("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
+
+    let mut u = Ui::new(Session::new());
+    let added = u.app.session.execute("library.add", &json!({"path": path.to_string_lossy()})).unwrap();
+    let found = |u: &Ui| -> Vec<(String, String)> {
+        crate::menus::palette_sections(&u.app, "kit card", crate::menus::PaletteTab::Assets)
+            .into_iter()
+            .flat_map(|(section, rows)| rows.into_iter().map(move |r| (section.clone(), r.key)))
+            .collect()
+    };
+    let hits = found(&u);
+    assert_eq!(hits.len(), 1, "the library's component is found: {hits:?}");
+    assert_eq!(hits[0].0, "Kit", "under its library's name");
+    let instances = |u: &Ui| -> Vec<figcraft_doc::NodeId> {
+        let doc = u.app.session.doc().unwrap();
+        doc.subtree(u.app.session.page().unwrap())
+            .into_iter()
+            .filter(|i| doc.node(*i).is_some_and(|n| matches!(n.kind, NodeKind::Instance { .. })))
+            .collect()
+    };
+
+    crate::menus::set_palette(&mut u.app.ui, true);
+    u.app.ui.palette_tab = crate::menus::PaletteTab::Assets;
+    u.frame(vec![]);
+    u.frame(vec![Event::Text("kit card".into())]);
+    key(&mut u, Key::Enter);
+    let placed = instances(&u);
+    assert_eq!(placed.len(), 1, "Enter places one instance");
+    let doc = u.app.session.doc().unwrap();
+    let main = doc.node(placed[0]).and_then(|n| match n.kind {
+        NodeKind::Instance { component, .. } => Some(component),
+        _ => None,
+    });
+    assert!(main.is_some_and(|c| doc.is_remote(c)), "linked to the library's component");
+    u.app.session.execute("edit.undo", &json!({})).unwrap();
+    assert!(instances(&u).is_empty(), "undo removes it");
+
+    u.app.session.execute("library.remove", &json!({"id": added["id"]})).unwrap();
+    assert!(found(&u).is_empty(), "a disabled library's components aren't offered");
+    let _ = std::fs::remove_file(path);
+}
+
+/// With one instance selected away from the view's centre, confirming another local component in
+/// the Assets search with Option (macOS) or Ctrl held swaps that instance in place: same layer,
+/// same place, no new layer, one undo restores it. A plain Enter still inserts a new instance.
+#[test]
+fn a_modifier_confirm_swaps_the_selected_instance() {
+    use figcraft_doc::NodeKind;
+    let mut u = Ui::new(Session::new());
+    let s = &mut u.app.session;
+    let mut component = |name: &str, x: i32| {
+        let f = s.execute("frame.create", &json!({"x": x, "y": 0, "width": 40, "height": 40, "name": name})).unwrap();
+        s.execute("component.create", &json!({"ids": [f["id"]]})).unwrap()["id"].as_u64().unwrap()
+    };
+    let (alpha, beta) = (component("Alpha", 0), component("Beta", 100));
+    let inst = figcraft_doc::NodeId(s.execute("instance.place", &json!({"component": alpha, "x": 3000, "y": 3000})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [inst.0]})).unwrap();
+    let state = |u: &Ui| {
+        let doc = u.app.session.doc().unwrap();
+        let n = doc.node(inst).unwrap();
+        let main = match n.kind {
+            NodeKind::Instance { component, .. } => component.0,
+            _ => panic!("not an instance"),
+        };
+        (main, doc.subtree(u.app.session.page().unwrap()).len(), doc.world_bounds(inst))
+    };
+    let (main0, count0, at0) = state(&u);
+    assert_eq!(main0, alpha);
+    let confirm = |u: &mut Ui, modifiers: Modifiers| {
+        // Keyboard only: the Actions shortcut opens the palette on All, Tab moves to Assets.
+        crate::shortcuts_tests::press(u, Key::K, Modifiers::COMMAND);
+        u.frame(vec![]);
+        assert!(u.app.ui.palette.is_some() && u.app.ui.palette_tab == crate::menus::PaletteTab::All, "the Actions shortcut opens the palette");
+        crate::shortcuts_tests::press(u, Key::Tab, Modifiers::NONE);
+        assert!(u.app.ui.palette_tab == crate::menus::PaletteTab::Assets, "Tab moves forward");
+        crate::shortcuts_tests::press(u, Key::Tab, Modifiers::SHIFT);
+        assert!(u.app.ui.palette_tab == crate::menus::PaletteTab::All, "Shift+Tab moves back");
+        // Typed straight after Tab, in the same frame: the search field still has the keys.
+        let tab = |pressed| Event::Key { key: Key::Tab, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        u.frame(vec![tab(true), tab(false), Event::Text("beta".into())]);
+        u.frame(vec![]);
+        assert!(u.app.ui.palette_tab == crate::menus::PaletteTab::Assets, "Tab moves to the Assets tab");
+        assert_eq!(u.app.ui.palette.as_deref(), Some("beta"), "the search field takes what is typed after Tab");
+        let k = |pressed| Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers };
+        // The modifier is let go later in the same frame: the press's own modifiers count.
+        u.frame_with(vec![k(true), k(false), Event::ModifiersChanged(Modifiers::NONE)], modifiers);
+        // The closed field lets go of the keyboard over the next two frames, as an idle app repaints.
+        u.frame(vec![]);
+        u.frame(vec![]);
+        assert!(u.app.ui.palette.is_none(), "confirming closes the palette");
+    };
+    let swap =
+        if crate::shortcuts::platform() == figcraft_engine::keymap::Platform::Mac { Modifiers::ALT } else { Modifiers::CTRL | Modifiers::COMMAND };
+    confirm(&mut u, swap);
+    let (main1, count1, at1) = state(&u);
+    assert_eq!(main1, beta, "the selected instance now uses the chosen component");
+    assert_eq!(count1, count0, "no layer is added");
+    assert_eq!(at1.map(|b| b.origin()), at0.map(|b| b.origin()), "it stays where it was");
+    u.app.session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(state(&u).0, alpha, "one undo restores the original component");
+
+    confirm(&mut u, Modifiers::NONE);
+    let (main2, count2, _) = state(&u);
+    assert_eq!(main2, alpha, "a plain Enter leaves the selected instance alone");
+    assert!(count2 > count0, "and inserts a new instance");
+
+    // Dev Mode only inspects: the swap is refused with its notice and nothing is inserted instead.
+    u.app.session.execute("select.set", &json!({"ids": [inst.0]})).unwrap();
+    u.app.ui.right_tab = crate::RightTab::Inspect;
+    confirm(&mut u, swap);
+    let (main3, count3, _) = state(&u);
+    assert_eq!(main3, alpha, "Dev Mode keeps the instance's component");
+    assert_eq!(count3, count2, "and adds no layer");
+    assert!(u.app.ui.toast.as_ref().is_some_and(|(m, _)| m.contains("Shift+D")), "the Dev Mode notice explains why");
+}
+
+/// The built-in UI kit is offered by the Assets search only while it is enabled for the file.
+#[test]
+fn the_assets_search_offers_the_built_in_kit_only_while_enabled() {
+    let mut u = Ui::new(Session::new());
+    let kit = |u: &Ui| {
+        rows(&crate::menus::palette_sections(&u.app, "button", crate::menus::PaletteTab::Assets))
+            .iter()
+            .any(|r| r.key.starts_with("library:") && r.label == "Button")
+    };
+    assert!(!kit(&u), "a kit the file hasn't enabled isn't offered");
+    let added = u.app.session.execute("library.add", &json!({"path": "builtin:ui-kit"})).unwrap();
+    assert!(kit(&u), "the enabled kit's Button is offered");
+    u.app.session.execute("library.remove", &json!({"id": added["id"]})).unwrap();
+    assert!(!kit(&u), "the disabled kit's Button isn't");
+}
+
+#[test]
+fn compact_labels_match_the_nested_layer_font() {
+    fn painted_font(u: &mut Ui, label: &str) -> egui::FontId {
+        u.frame(vec![]);
+        crate::live_tests::flat(&u.frame_output(vec![]).shapes)
+            .iter()
+            .find_map(|shape| match shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some(t.galley.job.sections[0].format.font_id.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing painted label {label:?}"))
+    }
+
+    let mut s = Session::new();
+    // Keep the frame off canvas so its name is painted only in the layer tree.
+    let frame = s.execute("frame.create", &json!({"x": -10000, "y": 0, "width": 100, "height": 40, "props": {"name": "Outer layer"}})).unwrap();
+    let frame = figcraft_doc::NodeId(frame["id"].as_u64().unwrap());
+    crate::layers_wide_names_tests::named(&mut s, "Nested layer", Some(frame));
+    let mut u = Ui::new(s);
+    u.app.ui.expanded.insert(frame);
+    let font = painted_font(&mut u, "Nested layer");
+    assert_eq!(painted_font(&mut u, "Outer layer"), font);
+    u.app.ui.palette = Some("view.zoomIn".into());
+    assert_eq!(painted_font(&mut u, "view.zoomIn"), font);
+    assert_eq!(painted_font(&mut u, "Zoom in"), font);
+    u.app.ui.palette = None;
+    u.app.ui.shortcuts_panel = true;
+    u.app.ui.shortcuts_tab = figcraft_engine::keymap::Group::Selection;
+    assert_eq!(painted_font(&mut u, "Selection"), font);
 }

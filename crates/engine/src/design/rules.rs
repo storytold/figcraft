@@ -65,7 +65,12 @@ pub(crate) const RULES: &[Rule] = &[
     Rule { id: "type.italic", severity: Severity::Low, fixable: true, description: "Interface text is italic" },
     Rule { id: "type.too-small", severity: Severity::Medium, fixable: false, description: "Body text is smaller than 11px" },
     Rule { id: "type.negative-tracking", severity: Severity::Low, fixable: true, description: "Small text has negative letter spacing" },
-    Rule { id: "color.gradient", severity: Severity::Medium, fixable: false, description: "A shape is filled or stroked with a gradient" },
+    Rule {
+        id: "color.gradient",
+        severity: Severity::Medium,
+        fixable: false,
+        description: "A shape is filled or stroked with a gradient that changes hue",
+    },
     Rule { id: "color.gradient-text", severity: Severity::High, fixable: false, description: "Text is painted with a gradient" },
     Rule {
         id: "color.glow",
@@ -108,6 +113,13 @@ pub(crate) const RULES: &[Rule] = &[
         fixable: false,
         description: "A fixed-size auto layout frame clips children that overflow it, so they are invisible",
     },
+    Rule {
+        id: "layout.text-outside",
+        severity: Severity::High,
+        fixable: false,
+        description: "A text layer runs past the edge of the frame it is in, so it is cut off or spills over",
+    },
+    Rule { id: "layout.text-overlap", severity: Severity::High, fixable: false, description: "Two visible text layers overlap, so neither reads" },
 ];
 
 pub(crate) fn rule(id: &str) -> Option<&'static Rule> {
@@ -121,7 +133,16 @@ pub(crate) fn enabled(id: &str, preset: DesignPreset) -> bool {
         DesignPreset::Recommended => !matches!(id, "color.accents" | "layout.no-auto-layout"),
         DesignPreset::Strict => true,
         DesignPreset::Accessibility => {
-            matches!(id, "color.contrast" | "color.gradient-text" | "type.too-small" | "layout.text-overflow" | "layout.clipped")
+            matches!(
+                id,
+                "color.contrast"
+                    | "color.gradient-text"
+                    | "type.too-small"
+                    | "layout.text-overflow"
+                    | "layout.clipped"
+                    | "layout.text-outside"
+                    | "layout.text-overlap"
+            )
         }
     }
 }

@@ -15,11 +15,19 @@ pub(crate) struct Ui {
     pub(crate) time: f64,
     /// A display's pixels per point and the biggest texture side its GPU takes (None: egui's defaults).
     pub(crate) hidpi: Option<(f32, usize)>,
+    /// The window's size in points.
+    pub(crate) size: egui::Vec2,
 }
 
 impl Ui {
     pub(crate) fn new(s: Session) -> Self {
-        let mut u = Self { ctx: crate::framework::headless_context(), app: FigApp::new(s, Box::new(NoServices)), time: 0.0, hidpi: None };
+        let mut u = Self {
+            ctx: crate::framework::headless_context(),
+            app: FigApp::new(s, Box::new(NoServices)),
+            time: 0.0,
+            hidpi: None,
+            size: vec2(1440.0, 900.0),
+        };
         u.frames(3, Vec::new);
         u
     }
@@ -32,7 +40,7 @@ impl Ui {
     pub(crate) fn frame_output(&mut self, events: Vec<Event>) -> egui::FullOutput {
         self.time += 1.0 / 60.0;
         let mut input =
-            RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))), time: Some(self.time), events, ..Default::default() };
+            RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)), time: Some(self.time), events, ..Default::default() };
         if let Some((ppp, side)) = self.hidpi {
             input.max_texture_side = Some(side);
             input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);

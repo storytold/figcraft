@@ -97,6 +97,37 @@ fn rename_delete_duplicate() {
 }
 
 #[test]
+fn duplicate_leaves_comments_in_the_source() {
+    let dir = std::env::temp_dir().join(format!("figcraft-version-dup-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("copy.figcraft").to_string_lossy().to_string();
+    let comments = |s: &mut Session| s.execute("comment.list", &json!({"page": "all"})).unwrap()["comments"].as_array().unwrap().len();
+    let mut s = Session::new();
+    rect(&mut s, 0.0);
+    s.execute("comment.add", &json!({"x": 0, "y": 0, "text": "Open"})).unwrap();
+    let done = s.execute("comment.add", &json!({"x": 5, "y": 5, "text": "Done"})).unwrap();
+    s.execute("comment.resolve", &json!({"id": done["id"]})).unwrap();
+    let v = s.execute("file.saveVersion", &json!({"name": "Review"})).unwrap();
+    let design = count(&s);
+
+    s.execute("version.duplicate", &json!({"id": v["id"]})).unwrap();
+    assert_eq!(comments(&mut s), 0);
+    s.execute("file.save", &json!({"path": path})).unwrap();
+    let mut t = Session::empty();
+    t.execute("file.open", &json!({"path": path})).unwrap();
+    assert_eq!(count(&t), design);
+    assert_eq!(comments(&mut t), 0);
+
+    // The source and its snapshot keep both threads.
+    s.execute("doc.switch", &json!({"index": 0})).unwrap();
+    assert_eq!(comments(&mut s), 2);
+    let snapshot = crate::cmd::file::read_version(&s.ds().unwrap().versions[0]).unwrap();
+    assert_eq!(snapshot.comments.len(), 2);
+    assert!(snapshot.comments.iter().any(|c| c.resolved));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn bad_indexes_and_ids_are_rejected() {
     let mut s = Session::new();
     rect(&mut s, 0.0);

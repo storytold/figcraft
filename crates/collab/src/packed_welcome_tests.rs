@@ -51,8 +51,11 @@ fn a_packed_welcome_is_much_smaller_and_reads_back_the_same() {
     assert!(matches!(packed, ServerMsg::Welcome { catch_up: CatchUp::Packed(_), .. }));
     let (before, after) = (message::encode(&plain).unwrap().len(), message::encode(&packed).unwrap().len());
     println!("welcome of 4,040 layers: {before} bytes, packed {after} bytes");
+    // This fixture's hello doesn't announce node-guid, so the server strips the tokens before
+    // packing: the payload carries none, and the pre-token ratio holds (a token-carrying
+    // welcome compresses closer to 3x — see the snapshot tests).
     assert!(after * 5 < before, "{before} → {after}");
-    let mut back: ServerMsg = message::decode(&message::encode(&packed).unwrap(), after).unwrap();
+    let mut back: ServerMsg = message::decode_server(&message::encode(&packed).unwrap(), after).unwrap();
     message::unpack(&mut back, before).unwrap();
     assert_eq!(back, plain);
     // The client opens the same document from it.

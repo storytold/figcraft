@@ -146,7 +146,7 @@ fn fill_share(n: &Node) -> f32 {
                 CornerStyle::Concave => std::f64::consts::FRAC_PI_4,
                 CornerStyle::Notch => 1.0,
             };
-            let squared_radii: f64 = n.corners.radii.iter().map(|r| r.clamp(0.0, w.min(h) / 2.0).powi(2)).sum();
+            let squared_radii: f64 = figcraft_geom::fit_corner_radii(w, h, n.corners.radii, n.corners.style).iter().map(|r| r.powi(2)).sum();
             let area = w * h;
             if area > 0.0 { (1.0 - cut * squared_radii / area).clamp(0.0, 1.0) as f32 } else { 1.0 }
         }
@@ -213,7 +213,8 @@ pub fn splat_fills(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine) -> bool {
 pub fn splat_subtree(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, clip: Option<Rect>, alpha: f32, depth: usize) {
     let toned = crate::draw::toned(ctx, n);
     let n = toned.as_deref().unwrap_or(n);
-    if depth > 256 || ctx.skip.contains(&n.id) || !n.visible || n.is_mask {
+    // A layer above a mask never gets here (its parent isn't splattable); a shown mask drawn as a layer does.
+    if depth > 256 || ctx.skip.contains(&n.id) || !n.visible || (n.is_mask && !n.show_mask) {
         return;
     }
     // Sides shared with a sibling on whole pixels, as drawn exactly (#544); not under a
@@ -246,9 +247,11 @@ pub fn splat_subtree(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, clip: Op
         } else {
             clip
         };
-        for c in n.paint_order().filter_map(|c| ctx.bounds.node(ctx.doc, c)) {
-            splat_subtree(ctx, pix, c, xf * c.transform, clip, alpha, depth + 1);
-        }
+        figcraft_doc::each_repeat(ctx.doc, n, |t| {
+            for c in n.paint_order().filter_map(|c| ctx.bounds.node(ctx.doc, c)) {
+                splat_subtree(ctx, pix, c, xf * t * c.transform, clip, alpha, depth + 1);
+            }
+        });
     }
     if n.has_visible_stroke() && !matches!(n.kind, NodeKind::Text(_)) {
         let (r, share) = stroke_box(n);

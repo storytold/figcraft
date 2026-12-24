@@ -305,12 +305,12 @@ fn local_style_drops_move_into_the_folder_above() {
     let (a, b, c) = (st("a", "Top"), st("b", "Brand/One"), st("c", "Brand/Two"));
     let shown = [&a, &b, &c];
     // `Top` dropped between One and Two: into Brand, before Two.
-    assert_eq!(drop_move(&shown, 0, 1), Some(json!({"styles": ["a"], "folder": "Brand", "before": "c"})));
+    assert_eq!(drop_move(&shown, &shown, 0, 1), Some(json!({"styles": ["a"], "folder": "Brand", "before": "c"})));
     // Two dropped at the top: the folder of the style below it (none), before Top.
-    assert_eq!(drop_move(&shown, 2, 0), Some(json!({"styles": ["c"], "folder": "", "before": "a"})));
+    assert_eq!(drop_move(&shown, &shown, 2, 0), Some(json!({"styles": ["c"], "folder": "", "before": "a"})));
     // One dropped last: Brand, at the end.
-    assert_eq!(drop_move(&shown, 1, 2), Some(json!({"styles": ["b"], "folder": "Brand"})));
-    assert_eq!(drop_move(&shown, 5, 0), None);
+    assert_eq!(drop_move(&shown, &shown, 1, 2), Some(json!({"styles": ["b"], "folder": "Brand"})));
+    assert_eq!(drop_move(&shown, &shown, 5, 0), None);
 }
 
 #[test]
@@ -326,7 +326,8 @@ fn local_styles_list_draws_by_type_and_folder() {
     let mut t = 0.0;
     // Nothing selected: the Design panel shows the page, with Local styles; a folder rename in
     // progress draws its field.
-    ctx.data_mut(|d| d.insert_temp(folder_rename_id(), "Brand".to_string()));
+    let primary = app.session.doc().unwrap().style("Brand/Primary").unwrap().id.clone();
+    ctx.data_mut(|d| d.insert_temp(folder_rename_id(), primary));
     for _ in 0..3 {
         frame(&ctx, &mut app, &mut t);
     }
@@ -334,6 +335,215 @@ fn local_styles_list_draws_by_type_and_folder() {
     frame(&ctx, &mut app, &mut t);
     let editing = app.ui.style_picker.as_ref().and_then(|p| p.edit.as_ref()).map(|e| e.name.clone());
     assert_eq!(editing.as_deref(), Some("Danger"), "a local style opens in the style editor");
+}
+
+fn style_key(u: &mut crate::layers_drag_tests::Ui, key: egui::Key, modifiers: egui::Modifiers) {
+    for pressed in [true, false] {
+        u.frame_with(vec![egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }], modifiers);
+    }
+    u.frame(vec![]);
+}
+
+fn style_click(u: &mut crate::layers_drag_tests::Ui, pos: Pos2, button: egui::PointerButton, modifiers: egui::Modifiers) {
+    for pressed in [true, false] {
+        u.frame_with(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button, pressed, modifiers }], modifiers);
+    }
+}
+
+fn picked_rows(u: &mut crate::layers_drag_tests::Ui) -> Vec<String> {
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
+    u.app
+        .session
+        .doc()
+        .unwrap()
+        .styles
+        .iter()
+        .filter_map(|style| {
+            let row = nodes
+                .iter()
+                .map(|(_, n)| n)
+                .find(|n| n.role() == egui::accesskit::Role::ListBoxOption && n.label() == Some(style.name.as_str()))
+                .unwrap();
+            row.is_selected().unwrap().then(|| style.name.clone())
+        })
+        .collect()
+}
+
+#[test]
+fn local_style_range_and_folder_draft_stay_in_their_type_and_file() {
+    use egui::{Modifiers, PointerButton};
+    let mut s = Session::new();
+    for (kind, name, value) in [
+        ("text", "Body", json!({"fontSize": 14})),
+        ("paint", "One", json!(["#112233"])),
+        ("paint", "Two", json!(["#223344"])),
+        ("paint", "Three", json!(["#334455"])),
+    ] {
+        s.execute("style.create", &json!({"type": kind, "name": name, "value": value})).unwrap();
+    }
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    u.ctx.enable_accesskit();
+    let texts = drawn_texts(&mut u);
+    for name in ["Body", "Three"] {
+        style_click(&mut u, text_at(&texts, name), PointerButton::Primary, Modifiers::COMMAND);
+        assert_eq!(picked_rows(&mut u), [name]);
+    }
+    style_click(&mut u, text_at(&texts, "One"), PointerButton::Primary, Modifiers::SHIFT);
+    assert_eq!(picked_rows(&mut u), ["One", "Two", "Three"]);
+    style_click(&mut u, text_at(&texts, "Two"), PointerButton::Primary, Modifiers::COMMAND);
+    assert_eq!(picked_rows(&mut u), ["One", "Three"]);
+    style_click(&mut u, text_at(&texts, "One"), PointerButton::Secondary, Modifiers::NONE);
+    let item = text_at(&drawn_texts(&mut u), "New folder");
+    click(&mut u, item);
+    u.frame(vec![]);
+    u.frame(vec![egui::Event::Text("First file".into())]);
+    assert!(u.ctx.text_edit_focused(), "the original tab is naming a folder");
+    u.app.session.execute("file.duplicate", &json!({})).unwrap();
+    u.frame(vec![]);
+    assert!(picked_rows(&mut u).is_empty());
+    assert!(!u.ctx.text_edit_focused(), "the copied tab has no pending folder");
+    style_key(&mut u, egui::Key::Enter, Modifiers::NONE);
+    let names: Vec<_> = u.app.session.doc().unwrap().styles.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["Body", "One", "Two", "Three"]);
+}
+
+#[test]
+fn local_style_folder_can_be_named_entirely_from_the_keyboard() {
+    use egui::{Key, Modifiers};
+    let mut u = many_styles(StyleSlot::Fill, "", 3, None);
+    u.app.run("select.none", json!({}));
+    u.frame(vec![]);
+    style_key(&mut u, Key::F6, Modifiers::NONE);
+    for target in ["Style 00", "Style 02"] {
+        for _ in 0..160 {
+            if crate::a11y::focused_name(&u.ctx) == target {
+                break;
+            }
+            style_key(&mut u, Key::Tab, Modifiers::NONE);
+        }
+        assert_eq!(crate::a11y::focused_name(&u.ctx), target);
+        style_key(&mut u, Key::Space, Modifiers::NONE);
+    }
+    assert_eq!(picked_rows(&mut u), ["Style 00", "Style 02"]);
+    style_key(&mut u, Key::F10, Modifiers::SHIFT);
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "Edit style");
+    let texts = drawn_texts(&mut u);
+    for (name, selected) in [("Style 00", true), ("Style 01", false), ("Style 02", true)] {
+        let row = text_at(&texts, name);
+        assert_eq!(texts.iter().any(|(text, p)| text == "✓" && p.x > row.x && (p.y - row.y).abs() < 2.0), selected, "{name}");
+    }
+    for item in ["Copy style", "New folder"] {
+        style_key(&mut u, Key::ArrowDown, Modifiers::NONE);
+        assert_eq!(crate::a11y::focused_name(&u.ctx), item);
+    }
+    style_key(&mut u, Key::Enter, Modifiers::NONE);
+    u.frame(vec![egui::Event::Text("Tones".into())]);
+    style_key(&mut u, Key::Enter, Modifiers::NONE);
+    let names: Vec<_> = u.app.session.doc().unwrap().styles.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["Tones/Style 00", "Tones/Style 02", "Style 01"]);
+}
+
+#[test]
+fn a_new_folder_gathers_the_picked_local_styles_in_one_undoable_step() {
+    let mut s = Session::new();
+    let mut linked = Vec::new();
+    for (name, c) in [("Red", "#F24822"), ("Primary/Red", "#14AE5C"), ("Blue", "#0D99FF")] {
+        s.execute("style.create", &json!({"type": "paint", "name": name, "value": [{"type": "solid", "color": c}]})).unwrap();
+        let r = figcraft_engine::params::id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"])
+            .unwrap();
+        s.execute("style.apply", &json!({"ids": [r], "style": name, "target": "fill"})).unwrap();
+        linked.push(r);
+    }
+    s.execute("select.none", &json!({})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    let texts = drawn_texts(&mut u);
+    // Ctrl/⌘-click picks Red and Blue (no editor opens).
+    for name in ["Red", "Blue"] {
+        let p = text_at(&texts, name);
+        style_click(&mut u, p, egui::PointerButton::Primary, egui::Modifiers::COMMAND);
+    }
+    u.frame(vec![]);
+    assert!(u.app.ui.style_picker.is_none(), "picking doesn't open the style editor");
+    // Right-click one of them: New folder, typed in place.
+    let blue = text_at(&texts, "Blue");
+    style_click(&mut u, blue, egui::PointerButton::Secondary, egui::Modifiers::NONE);
+    let item = text_at(&drawn_texts(&mut u), "New folder");
+    click(&mut u, item);
+    u.frame(vec![]);
+    u.frame(vec![egui::Event::Text("///".into())]);
+    style_key(&mut u, egui::Key::Enter, egui::Modifiers::NONE);
+    let before: Vec<_> = u.app.session.doc().unwrap().styles.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(before, ["Red", "Primary/Red", "Blue"]);
+    u.frame(vec![egui::Event::Text(" / Primary // ".into())]);
+    style_key(&mut u, egui::Key::Enter, egui::Modifiers::NONE);
+    let after: Vec<_> = u.app.session.doc().unwrap().styles.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(after, ["Red", "Primary/Red", "Blue"]);
+    assert!(u.ctx.text_edit_focused());
+    assert_eq!(u.app.ui.toast.as_ref().map(|t| t.0.as_str()), Some("Folder already exists. Choose a different name."));
+    u.frame(vec![egui::Event::Text("Tones".into())]);
+    style_key(&mut u, egui::Key::Enter, egui::Modifiers::NONE);
+    let names = |u: &crate::layers_drag_tests::Ui| {
+        let doc = u.app.session.doc().unwrap();
+        linked
+            .iter()
+            .map(|r| doc.node(*r).and_then(|n| StyleSlot::Fill.linked(n)).and_then(|id| doc.style(&id).map(|st| st.name.clone())))
+            .collect::<Vec<_>>()
+    };
+    // Both picked styles are in the folder, still linked to their layers, listed together.
+    assert_eq!(names(&u), [Some("Tones/Red".to_string()), Some("Primary/Red".into()), Some("Tones/Blue".into())]);
+    let doc = u.app.session.doc().unwrap();
+    let groups = by_folder(library::local_styles(doc));
+    let tones = groups.iter().find(|(f, _)| *f == "Tones").map(|(_, l)| l.iter().map(|s| s.name.as_str()).collect::<Vec<_>>());
+    assert_eq!(tones, Some(vec!["Tones/Red", "Tones/Blue"]));
+    // One undo restores both names.
+    u.app.run("edit.undo", json!({}));
+    assert_eq!(names(&u), [Some("Red".to_string()), Some("Primary/Red".into()), Some("Blue".into())]);
+}
+
+#[test]
+fn renaming_a_folder_in_one_style_type_leaves_the_same_folder_of_another_type() {
+    let mut s = Session::new();
+    s.execute("style.create", &json!({"type": "paint", "name": "Brand/Red", "value": [{"type": "solid", "color": "#F24822"}]})).unwrap();
+    s.execute("style.create", &json!({"type": "text", "name": "Brand/Body", "value": {"fontFamily": "Inter", "fontSize": 14}})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    // Text styles are listed first, so the colour section's caption is the last "Brand".
+    let texts = drawn_texts(&mut u);
+    let paint_folder = texts.iter().rev().find(|(t, _)| t == "Brand").map(|(_, p)| *p).unwrap();
+    style_click(&mut u, paint_folder, egui::PointerButton::Secondary, egui::Modifiers::NONE);
+    let item = text_at(&drawn_texts(&mut u), "Rename folder");
+    click(&mut u, item);
+    u.frame(vec![]);
+    style_key(&mut u, egui::Key::A, egui::Modifiers::COMMAND);
+    u.frame(vec![egui::Event::Text("Palette".into())]);
+    style_key(&mut u, egui::Key::Enter, egui::Modifiers::NONE);
+    let names: Vec<_> = u.app.session.doc().unwrap().styles.iter().map(|s| s.name.clone()).collect();
+    assert_eq!(names, ["Palette/Red", "Brand/Body"]);
+}
+
+#[test]
+fn a_new_folder_refuses_a_folder_the_list_shows_or_a_path_the_move_would_cut() {
+    let style = |id: &str, name: &str| Style {
+        id: id.into(),
+        name: name.into(),
+        description: String::new(),
+        kind: StyleKind::Text { style: TextStyle::default(), paragraph: Default::default() },
+        bound: Default::default(),
+    };
+    // An imported name keeps the spaces around its slash; the list shows it in "Primary".
+    let styles = [style("a", "Red"), style("b", "Primary / Red"), style("c", "Blue"), style("d", " Brand / Blue /500")];
+    let shown: Vec<&Style> = styles.iter().collect();
+    let picked = ["a".to_string(), "c".to_string()];
+    for taken in ["Primary", " Primary ", "Brand", "Brand/Blue"] {
+        assert!(new_folder(&shown, &picked, &styles[0], taken).is_err(), "{taken}");
+    }
+    assert!(new_folder(&shown, &picked, &styles[0], "Prim").is_ok(), "a folder name that only starts the same is free");
+    // A path past the name limit would be cut inside a folder name.
+    let deep = "x".repeat(figcraft_engine::cmd::variables::NAME_MAX - 1);
+    let inner = [style("e", &format!("{deep}/Red")), style("f", &format!("{deep}/Blue"))];
+    let shown: Vec<&Style> = inner.iter().collect();
+    let picked = ["e".to_string(), "f".to_string()];
+    assert!(new_folder(&shown, &picked, &inner[0], "Tones").is_err());
 }
 
 fn edit_local_for_test(app: &mut FigApp, ctx: &egui::Context) {
@@ -362,6 +572,36 @@ fn commit_text_field(def: &TextStyle, field: &str, typed: &str) -> Option<TextSt
     match f.act {
         Some(Act::SetText(id, d)) if id == "S" => Some(d),
         _ => None,
+    }
+}
+
+#[test]
+fn a_text_styles_list_title_takes_only_its_font_family_and_fits_its_row() {
+    use figcraft_doc::{LetterSpacing, LineHeight, TextCase, TextDecoration};
+    let plain = TextStyle { font_family: "Playfair Display".into(), ..Default::default() };
+    let odd = [
+        TextStyle { font_style: "Bold Italic".into(), ..plain.clone() },
+        TextStyle { font_size: 120.0, line_height: LineHeight::Pixels(100.0), ..plain.clone() },
+        TextStyle { font_size: 2.0, line_height: LineHeight::Percent(1000.0), ..plain.clone() },
+        TextStyle { letter_spacing: LetterSpacing::Pixels(80.0), case: TextCase::Upper, decoration: TextDecoration::Strikethrough, ..plain.clone() },
+        TextStyle { variations: [("wdth".to_string(), 25.0)].into(), ..plain.clone() },
+    ];
+    let expected = list_title_style(&plain);
+    assert_eq!(expected.font_family, "Playfair Display", "drawn in its own font family");
+    // A generous natural ratio: the drawn line still fits inside the row.
+    assert!(expected.line_height.resolve(expected.font_size, 1.5) < f64::from(TEXT_ROW_H));
+    for def in &odd {
+        assert_eq!(list_title_style(def), expected, "nothing but the font carries over: {def:?}");
+    }
+}
+
+#[test]
+fn a_text_styles_sample_tile_ignores_its_line_height() {
+    use figcraft_doc::LineHeight;
+    for line_height in [LineHeight::Pixels(100.0), LineHeight::Percent(1000.0)] {
+        let def = TextStyle { font_size: 120.0, line_height, ..Default::default() };
+        let shown = sample_style(&def, 24.0);
+        assert!(shown.line_height.resolve(shown.font_size, 1.5) < f64::from(TILE.y), "{line_height:?}");
     }
 }
 
@@ -596,6 +836,442 @@ fn text_style_editor_binds_variables_from_its_fields() {
     assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
 }
 
+/// A session with the effect style "Depth" (a drop shadow), the grid style "Columns" (a column
+/// grid), number variables to bind to their fields ("Lift" scoped to effect numbers, "Track" to
+/// font sizes) and the editor of `style` open on slot `slot`.
+fn effect_grid_session(slot: StyleSlot, style: &str) -> crate::layers_drag_tests::Ui {
+    let mut s = Session::new();
+    s.execute("style.create", &json!({"type": "effect", "name": "Depth", "value": [{"type": "dropShadow"}]})).unwrap();
+    s.execute("style.create", &json!({"type": "grid", "name": "Columns", "value": [{"kind": "columns", "count": 12, "gutter": 16, "offset": 8}]}))
+        .unwrap();
+    s.execute("variable.createCollection", &json!({"name": "Space", "modes": ["Base"]})).unwrap();
+    for (name, value, scope) in [("Lift", 6, "EFFECT_FLOAT"), ("Track", 4, "FONT_SIZE")] {
+        s.execute("variable.create", &json!({"collection": "Space", "name": name, "type": "number", "values": {"Base": value}})).unwrap();
+        s.execute("variable.update", &json!({"variable": name, "scopes": [scope]})).unwrap();
+    }
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    open_for_selection(&mut u.app, slot, Some(style));
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert!(u.app.ui.style_picker.as_ref().is_some_and(|p| p.edit.is_some()), "the {style} editor is open");
+    u
+}
+
+/// The name of the variable on `field` of style `style`.
+fn bound_on(u: &crate::layers_drag_tests::Ui, style: &str, field: &str) -> Option<String> {
+    let doc = u.app.session.doc().unwrap();
+    doc.style(style).unwrap().bound.get(field).map(|v| doc.variables.get(v).map_or_else(|| v.clone(), |x| x.name.clone()))
+}
+
+/// Each `(label, field)` row of the open editor of `style` binds `var` from the variable button its
+/// row shows on hover (the picker offering `var` and not `not_offered`), then detaches it from its chip.
+fn binds_and_detaches_rows(u: &mut crate::layers_drag_tests::Ui, style: &str, rows: &[(&str, &str)], var: &str, not_offered: Option<&str>) {
+    let left = editor_left(u);
+    let in_editor = |u: &mut crate::layers_drag_tests::Ui| -> Vec<(String, Pos2)> {
+        drawn_texts(u).into_iter().filter(|(_, p)| p.x > left && p.x < left + W).collect()
+    };
+    for (label, field) in rows {
+        let y = text_at(&in_editor(u), label).y;
+        click(u, Pos2::new(left + W - 13.0, y));
+        assert!(crate::variable_ui::picker_open(&u.ctx), "{field}: the variable picker opens");
+        let texts = drawn_texts(u);
+        if let Some(other) = not_offered {
+            assert!(!texts.iter().any(|(t, _)| t == other), "{field} does not offer {other}");
+        }
+        click(u, text_at(&texts, var));
+        assert_eq!(bound_on(u, style, field).as_deref(), Some(var), "{field} is bound");
+        for _ in 0..2 {
+            u.frame(vec![]);
+        }
+        // The row shows the variable's chip at its end; a click on it detaches the variable.
+        let chip = text_at(&in_editor(u), var);
+        assert!((chip.y - y).abs() < 2.0, "{field}: the chip is on its row");
+        click(u, chip);
+        assert_eq!(bound_on(u, style, field), None, "{field} is detached");
+    }
+    assert!(u.app.ui.style_picker.is_some(), "the editor stays open");
+    assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+}
+
+#[test]
+fn effect_style_editor_binds_and_detaches_a_shadows_offsets_blur_and_spread() {
+    let mut u = effect_grid_session(StyleSlot::Effect, "Depth");
+    let rows = [("X", "effects/0/offsetX"), ("Y", "effects/0/offsetY"), ("Blur", "effects/0/radius"), ("Spread", "effects/0/spread")];
+    // Effect fields offer the variables scoped to effects, not one scoped to font sizes.
+    binds_and_detaches_rows(&mut u, "Depth", &rows, "Lift", Some("Track"));
+}
+
+#[test]
+fn grid_style_editor_binds_and_detaches_a_column_grids_count_gutter_and_offset() {
+    let mut u = effect_grid_session(StyleSlot::Grid, "Columns");
+    let rows = [("Count", "layoutGrids/0/count"), ("Gutter", "layoutGrids/0/gutter"), ("Offset", "layoutGrids/0/offset")];
+    // Layout grid fields take any number variable.
+    binds_and_detaches_rows(&mut u, "Columns", &rows, "Track", None);
+}
+
+#[test]
+fn a_tall_effect_styles_properties_scroll_to_their_last_field_in_a_short_window() {
+    let mut s = Session::new();
+    let shadows: Vec<_> = (0..8).map(|_| json!({"type": "dropShadow"})).collect();
+    s.execute("style.create", &json!({"type": "effect", "name": "Stack", "value": shadows})).unwrap();
+    s.execute("variable.createCollection", &json!({"name": "Space", "modes": ["Base"]})).unwrap();
+    s.execute("variable.create", &json!({"collection": "Space", "name": "Lift", "type": "number", "values": {"Base": 6}})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    u.screen = vec2(1440.0, 560.0);
+    open_for_selection(&mut u.app, StyleSlot::Effect, Some("Stack"));
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    let left = editor_left(&mut u);
+    let in_editor = |u: &mut crate::layers_drag_tests::Ui| -> Vec<(String, Pos2)> {
+        drawn_texts(u).into_iter().filter(|(_, p)| p.x > left && p.x < left + W).collect()
+    };
+    // The buttons below the properties stay in the window.
+    let delete = text_at(&in_editor(&mut u), "Delete");
+    assert!(delete.y < u.screen.y, "Delete at {} is in the {} pt window", delete.y, u.screen.y);
+    // Scrolled to the end, the last shadow's spread row (the first effect: the list shows the top
+    // one first) is above the buttons and binds from its variable button.
+    let over = Pos2::new(left + W / 2.0, delete.y - 60.0);
+    let wheel = egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        source: egui::MouseWheelSource::Unknown,
+        delta: vec2(0.0, -400.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    };
+    u.frame(vec![egui::Event::PointerMoved(over)]);
+    for _ in 0..6 {
+        u.frame(vec![wheel.clone()]);
+    }
+    for _ in 0..30 {
+        u.frame(vec![]);
+    }
+    let texts = in_editor(&mut u);
+    let delete = text_at(&texts, "Delete");
+    let last = texts.iter().filter(|(t, p)| t == "Spread" && p.y < delete.y).map(|(_, p)| p.y).fold(f32::MIN, f32::max);
+    assert!(last > delete.y - 60.0, "the last Spread row ({last}) shows just above the buttons ({})", delete.y);
+    click(&mut u, Pos2::new(left + W - 13.0, last));
+    assert!(crate::variable_ui::picker_open(&u.ctx), "the variable picker opens");
+    let texts = drawn_texts(&mut u);
+    click(&mut u, text_at(&texts, "Lift"));
+    assert_eq!(bound_on(&u, "Stack", "effects/0/spread").as_deref(), Some("Lift"));
+    assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+}
+
+#[test]
+fn a_square_grid_shows_its_count_gutter_and_offset_only_when_bound() {
+    let mut s = Session::new();
+    s.execute("style.create", &json!({"type": "grid", "name": "Square", "value": [{"kind": "grid", "size": 8}]})).unwrap();
+    let g = s.doc().unwrap().style("Square").unwrap().clone();
+    let StyleKind::Grid { grids } = &g.kind else { panic!("a grid style") };
+    assert!(grid_number_fields(&g, &grids[0], 0).is_empty(), "a square grid has only its size");
+    s.execute("variable.createCollection", &json!({"name": "Space", "modes": ["Base"]})).unwrap();
+    s.execute("variable.create", &json!({"collection": "Space", "name": "Gap", "type": "number", "values": {"Base": 4}})).unwrap();
+    s.execute("style.bind", &json!({"style": "Square", "field": "layoutGrids/0/gutter", "variable": "Gap"})).unwrap();
+    let g = s.doc().unwrap().style("Square").unwrap().clone();
+    let StyleKind::Grid { grids } = &g.kind else { panic!("a grid style") };
+    let shown: Vec<String> = grid_number_fields(&g, &grids[0], 0).into_iter().map(|(_, f, _)| f).collect();
+    assert_eq!(shown, ["layoutGrids/0/gutter"], "a bound field shows so its chip can detach it");
+}
+
+#[test]
+fn a_centered_grid_shows_its_offset_only_when_bound() {
+    let mut s = Session::new();
+    s.execute("style.create", &json!({"type": "grid", "name": "Mid", "value": [{"kind": "columns", "count": 4, "size": 60, "align": "center"}]}))
+        .unwrap();
+    let fields = |s: &Session| -> Vec<String> {
+        let g = s.doc().unwrap().style("Mid").unwrap().clone();
+        let StyleKind::Grid { grids } = &g.kind else { panic!("a grid style") };
+        grid_number_fields(&g, &grids[0], 0).into_iter().map(|(_, f, _)| f).collect()
+    };
+    assert_eq!(fields(&s), ["layoutGrids/0/count", "layoutGrids/0/gutter"], "a centered grid ignores its offset");
+    s.execute("variable.createCollection", &json!({"name": "Space", "modes": ["Base"]})).unwrap();
+    s.execute("variable.create", &json!({"collection": "Space", "name": "Gap", "type": "number", "values": {"Base": 4}})).unwrap();
+    s.execute("style.bind", &json!({"style": "Mid", "field": "layoutGrids/0/offset", "variable": "Gap"})).unwrap();
+    assert!(fields(&s).contains(&"layoutGrids/0/offset".to_string()), "a bound offset shows so its chip can detach it");
+}
+
+#[test]
+fn a_fixed_size_grid_counted_zero_shows_auto() {
+    let mut s = Session::new();
+    let value = json!([{"kind": "columns", "count": 0, "size": 60, "align": "center"}, {"kind": "rows", "count": 0}]);
+    s.execute("style.create", &json!({"type": "grid", "name": "Fit", "value": value})).unwrap();
+    let g = s.doc().unwrap().style("Fit").unwrap().clone();
+    let StyleKind::Grid { grids } = &g.kind else { panic!("a grid style") };
+    let count = |i: usize| grid_number_fields(&g, &grids[i], i).into_iter().find(|(l, _, _)| *l == tr("Count")).expect("a Count row").2;
+    assert_eq!(count(0), tr("Auto"), "fixed-size columns counted 0 fit as many as there is room for");
+    assert_ne!(count(1), tr("Auto"), "a stretched grid has at least one band");
+}
+
+/// The label and description of the control that has the keyboard.
+fn focused_node(u: &mut crate::layers_drag_tests::Ui) -> (String, String) {
+    let update = u.frame_output(vec![]).platform_output.accesskit_update.unwrap();
+    let node = update.nodes.iter().find(|(id, _)| *id == update.focus).map(|(_, n)| n);
+    node.map(|n| (n.label().unwrap_or_default().to_string(), n.description().unwrap_or_default().to_string())).unwrap_or_default()
+}
+
+/// Tab until the focused control is named `label` and its description holds `about`.
+fn tab_to(u: &mut crate::layers_drag_tests::Ui, label: &str, about: &str) {
+    tab_to_nth(u, label, about, 1);
+}
+
+/// Tab until the `n`th control named `label` whose description holds `about` has the keyboard.
+fn tab_to_nth(u: &mut crate::layers_drag_tests::Ui, label: &str, about: &str, n: usize) {
+    let mut seen = 0;
+    for _ in 0..200 {
+        let (l, d) = focused_node(u);
+        if l == label && d.contains(about) {
+            seen += 1;
+            if seen == n {
+                return;
+            }
+        }
+        style_key(u, egui::Key::Tab, egui::Modifiers::NONE);
+    }
+    panic!("Tab never reached {label:?} ({about}) {n} times");
+}
+
+/// The top and bottom of the control that has the keyboard, once a scroll it asked for settled.
+fn focused_span(u: &mut crate::layers_drag_tests::Ui) -> (f32, f32) {
+    for _ in 0..30 {
+        u.frame(vec![]);
+    }
+    let update = u.frame_output(vec![]).platform_output.accesskit_update.unwrap();
+    let node = update.nodes.iter().find(|(id, _)| *id == update.focus).map(|(_, n)| n).expect("a focused control");
+    let b = node.bounds().expect("the focused control's bounds");
+    (b.y0 as f32, b.y1 as f32)
+}
+
+/// Put the keyboard in the open editor's name field (style `name`), then park the pointer away
+/// from the editor.
+fn focus_editor(u: &mut crate::layers_drag_tests::Ui, name: &str) {
+    let left = editor_left(u);
+    let field = drawn_texts(u).into_iter().find(|(t, p)| t == name && p.x > left && p.x < left + W).expect("the name field").1;
+    click(u, field);
+    u.frame(vec![egui::Event::PointerMoved(Pos2::new(2.0, 2.0))]);
+}
+
+#[test]
+fn a_grid_styles_fields_bind_and_detach_from_the_keyboard() {
+    let mut u = effect_grid_session(StyleSlot::Grid, "Columns");
+    u.ctx.enable_accesskit();
+    // With the pointer away from the editor, its variable buttons still take the keyboard.
+    focus_editor(&mut u, "Columns");
+    tab_to(&mut u, "Apply variable", "Gutter");
+    style_key(&mut u, egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(crate::variable_ui::picker_open(&u.ctx), "the variable picker opens for the gutter");
+    // The picker has the keyboard: Tab goes to its variables and Enter picks one.
+    assert_ne!(focused_node(&mut u).0, "Apply variable", "the keyboard moves into the picker");
+    tab_to(&mut u, "Track", "");
+    style_key(&mut u, egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(!crate::variable_ui::picker_open(&u.ctx), "picking closes the variable picker");
+    assert_eq!(bound_on(&u, "Columns", "layoutGrids/0/gutter").as_deref(), Some("Track"));
+    // The keyboard is back on the field: its chip, named by its variable, says its row and that
+    // it detaches.
+    let (label, about) = focused_node(&mut u);
+    assert!(label == "Track" && about.contains("Gutter"), "the gutter's chip has the keyboard ({label}: {about})");
+    assert!(about.contains("detach"), "the chip says it detaches");
+    style_key(&mut u, egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(bound_on(&u, "Columns", "layoutGrids/0/gutter"), None, "the gutter is detached");
+    let (label, about) = focused_node(&mut u);
+    assert!(label == "Apply variable" && about.contains("Gutter"), "the gutter's button has the keyboard ({label}: {about})");
+    // One Escape closes the picker, not the editor, and gives the keyboard back to the field.
+    style_key(&mut u, egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(crate::variable_ui::picker_open(&u.ctx), "the variable picker opens again");
+    style_key(&mut u, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(!crate::variable_ui::picker_open(&u.ctx), "Escape closes the variable picker");
+    assert!(u.app.ui.style_picker.as_ref().is_some_and(|p| p.edit.is_some()), "the editor stays open");
+    let (label, about) = focused_node(&mut u);
+    assert!(label == "Apply variable" && about.contains("Gutter"), "the gutter's button has the keyboard again ({label}: {about})");
+    assert_eq!(bound_on(&u, "Columns", "layoutGrids/0/gutter"), None, "nothing was bound");
+    assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+}
+
+/// The editor of a centered column grid style "Mid" whose offset is bound to "Gap".
+fn centered_grid_editor() -> crate::layers_drag_tests::Ui {
+    let mut s = Session::new();
+    s.execute("style.create", &json!({"type": "grid", "name": "Mid", "value": [{"kind": "columns", "count": 4, "size": 60, "align": "center"}]}))
+        .unwrap();
+    s.execute("variable.createCollection", &json!({"name": "Space", "modes": ["Base"]})).unwrap();
+    s.execute("variable.create", &json!({"collection": "Space", "name": "Gap", "type": "number", "values": {"Base": 4}})).unwrap();
+    s.execute("style.bind", &json!({"style": "Mid", "field": "layoutGrids/0/offset", "variable": "Gap"})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    u.ctx.enable_accesskit();
+    open_for_selection(&mut u.app, StyleSlot::Grid, Some("Mid"));
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert!(u.app.ui.style_picker.as_ref().is_some_and(|p| p.edit.is_some()), "the Mid editor is open");
+    u
+}
+
+#[test]
+fn detaching_a_field_that_leaves_with_its_row_keeps_the_keyboard_and_escape() {
+    let mut u = centered_grid_editor();
+    focus_editor(&mut u, "Mid");
+    tab_to(&mut u, "Gap", "Offset");
+    style_key(&mut u, egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(bound_on(&u, "Mid", "layoutGrids/0/offset"), None, "the offset is detached");
+    // A centered grid ignores its offset, so its row is gone: the grid's size takes the keyboard.
+    let (label, about) = focused_node(&mut u);
+    assert!(
+        label == "Apply variable" && about.contains("Columns") && !about.contains("Offset"),
+        "the grid's size has the keyboard ({label}: {about})"
+    );
+    style_key(&mut u, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(u.app.ui.style_picker.as_ref().is_none_or(|p| p.edit.is_none()), "Escape still closes the editor");
+}
+
+#[test]
+fn escape_closes_only_a_variable_picker_opened_by_pointer() {
+    let mut u = centered_grid_editor();
+    let left = editor_left(&mut u);
+    let y = text_at(&drawn_texts(&mut u).into_iter().filter(|(_, p)| p.x > left && p.x < left + W).collect::<Vec<_>>(), "Gutter").y;
+    click(&mut u, Pos2::new(left + W - 13.0, y));
+    assert!(crate::variable_ui::picker_open(&u.ctx), "the variable picker opens for the gutter");
+    style_key(&mut u, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(!crate::variable_ui::picker_open(&u.ctx), "Escape closes the variable picker");
+    assert!(u.app.ui.style_picker.as_ref().is_some_and(|p| p.edit.is_some()), "the editor stays open");
+    style_key(&mut u, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(u.app.ui.style_picker.as_ref().is_none_or(|p| p.edit.is_none()), "the next Escape closes the editor");
+}
+
+#[test]
+fn tabbing_to_a_hidden_field_scrolls_its_row_into_view() {
+    let mut s = Session::new();
+    let shadows: Vec<_> = (0..8).map(|_| json!({"type": "dropShadow"})).collect();
+    s.execute("style.create", &json!({"type": "effect", "name": "Stack", "value": shadows})).unwrap();
+    s.execute("variable.createCollection", &json!({"name": "Space", "modes": ["Base"]})).unwrap();
+    s.execute("variable.create", &json!({"collection": "Space", "name": "Lift", "type": "number", "values": {"Base": 6}})).unwrap();
+    // The last shadow row's spread (the first effect: the list shows the top one first) is bound.
+    s.execute("style.bind", &json!({"style": "Stack", "field": "effects/0/spread", "variable": "Lift"})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    u.ctx.enable_accesskit();
+    u.screen = vec2(1440.0, 560.0);
+    open_for_selection(&mut u.app, StyleSlot::Effect, Some("Stack"));
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    let left = editor_left(&mut u);
+    let delete = text_at(&drawn_texts(&mut u).into_iter().filter(|(_, p)| p.x > left && p.x < left + W).collect::<Vec<_>>(), "Delete");
+    assert!(delete.y < u.screen.y, "the editor's buttons are in the window");
+    let shows = |(top, bottom): (f32, f32), what: &str| {
+        assert!(top > 0.0 && bottom < delete.y, "{what} ({top}..{bottom}) shows above the buttons ({})", delete.y)
+    };
+    focus_editor(&mut u, "Stack");
+    // The next to last shadow's spread button, below the properties' fold, comes into view.
+    tab_to_nth(&mut u, "Apply variable", "Spread", 7);
+    shows(focused_span(&mut u), "the 7th Spread button");
+    // So does the last one's chip.
+    tab_to(&mut u, "Lift", "Spread");
+    shows(focused_span(&mut u), "the last Spread chip");
+    // Detached from the keyboard, its button takes the keyboard in view and binds again.
+    style_key(&mut u, egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(bound_on(&u, "Stack", "effects/0/spread"), None);
+    shows(focused_span(&mut u), "the last Spread button");
+    style_key(&mut u, egui::Key::Enter, egui::Modifiers::NONE);
+    tab_to(&mut u, "Lift", "");
+    style_key(&mut u, egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(bound_on(&u, "Stack", "effects/0/spread").as_deref(), Some("Lift"));
+    assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+}
+
+/// A library "Type" (modes Base and Large) publishing `Lib size` (a font size: 20, 32), `Lib font`
+/// (a family) and `Lib color`, saved to `dir`; a file with the text style "Body" on a text layer
+/// inside a frame, the library enabled, saved there too. Returns (the library's session, its path,
+/// the file's path, the frame, the text layer).
+fn library_type_files(dir: &std::path::Path) -> (Session, String, String, figcraft_doc::NodeId, figcraft_doc::NodeId) {
+    let path = |n: &str| dir.join(n).to_string_lossy().into_owned();
+    let (library, file) = (path("type.figcraft"), path("site.figcraft"));
+    let mut lib = Session::new();
+    lib.execute("variable.createCollection", &json!({"name": "Type", "modes": ["Base", "Large"]})).unwrap();
+    for (name, ty, values, scope) in [
+        ("Lib size", "number", json!({"Base": 20, "Large": 32}), Some("FONT_SIZE")),
+        ("Lib font", "string", json!({"Base": "Inter", "Large": "Inter"}), Some("FONT_FAMILY")),
+        ("Lib color", "color", json!({"Base": "#FF0000", "Large": "#00FF00"}), None),
+    ] {
+        lib.execute("variable.create", &json!({"collection": "Type", "name": name, "type": ty, "values": values})).unwrap();
+        if let Some(sc) = scope {
+            lib.execute("variable.update", &json!({"variable": name, "scopes": [sc]})).unwrap();
+        }
+    }
+    lib.execute("library.publish", &json!({})).unwrap();
+    lib.execute("file.saveAs", &json!({"path": library})).unwrap();
+    let mut s = Session::new();
+    let f = s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 200})).unwrap()["id"].clone();
+    let t = s.execute("text.create", &json!({"text": "Hello", "x": 10, "y": 10, "parent": f})).unwrap()["id"].clone();
+    s.execute("style.create", &json!({"type": "text", "name": "Body", "value": {"fontFamily": "Inter", "fontStyle": "Regular", "fontSize": 14}}))
+        .unwrap();
+    s.execute("style.apply", &json!({"ids": [t], "style": "Body"})).unwrap();
+    s.execute("library.add", &json!({"path": library})).unwrap();
+    s.execute("file.saveAs", &json!({"path": file})).unwrap();
+    let id = |v: &serde_json::Value| figcraft_engine::params::id_of(v).unwrap();
+    (lib, library, file, id(&f), id(&t))
+}
+
+#[test]
+fn a_style_field_binds_a_library_variable_from_the_editor() {
+    let dir = std::env::temp_dir().join(format!("figcraft-style-library-var-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let (mut lib, library, file, frame_id, text_id) = library_type_files(&dir);
+    let mut s = Session::new();
+    s.execute("file.open", &json!({"path": file})).unwrap();
+    s.execute("select.set", &json!({"ids": [text_id]})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    open_for_selection(&mut u.app, StyleSlot::Text, Some("Body"));
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    let left = editor_left(&mut u);
+    let size_row = text_at(&drawn_texts(&mut u), "Size").y;
+    click(&mut u, Pos2::new(left + W - 11.0, size_row));
+    assert!(crate::variable_ui::picker_open(&u.ctx), "the variable picker opens");
+    let texts = drawn_texts(&mut u);
+    let shown: Vec<&String> = texts.iter().map(|t| &t.0).collect();
+    // The library's variables, under its name, within the field's scopes.
+    assert!(texts.iter().any(|(t, _)| t.ends_with(" · Type")), "the library's collection is captioned: {shown:?}");
+    assert!(!texts.iter().any(|(t, _)| t == "Lib font" || t == "Lib color"), "other scopes and types aren't offered: {shown:?}");
+    click(&mut u, text_at(&texts, "Lib size"));
+    assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+
+    let size_of = |s: &Session, id| s.doc().unwrap().node(id).unwrap().kind.text().unwrap().style.font_size;
+    let bound_copy = |s: &Session| -> Option<String> {
+        let doc = s.doc().unwrap();
+        let v = doc.style("Body")?.bound.get("fontSize")?;
+        figcraft_engine::library::is_remote_variable(doc, v).then(|| doc.variables.get_by_id(v).map(|x| x.name.clone())).flatten()
+    };
+    // Bound to a read-only linked copy; the style and its layer take the value.
+    assert_eq!(bound_copy(&u.app.session).as_deref(), Some("Lib size"));
+    assert_eq!(size_of(&u.app.session, text_id), 20.0);
+    // One undo step takes the binding and the copy back.
+    u.app.session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(bound_copy(&u.app.session), None);
+    assert!(u.app.session.doc().unwrap().variables.variables.is_empty(), "the copy goes with the binding");
+    u.app.session.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(bound_copy(&u.app.session).as_deref(), Some("Lib size"));
+
+    // A layer using the style resolves it in its mode.
+    let lid = u.app.session.doc().unwrap().libraries.enabled[0].id.clone();
+    u.app.session.execute("library.setVariableMode", &json!({"library": lid, "collection": "Type", "mode": "Large", "ids": [frame_id]})).unwrap();
+    assert_eq!(size_of(&u.app.session, text_id), 32.0);
+
+    // Saved and reopened, the binding stays; the library's update reaches the layer.
+    u.app.session.execute("file.save", &json!({})).unwrap();
+    let mut t = Session::new();
+    t.execute("file.open", &json!({"path": file})).unwrap();
+    assert_eq!(bound_copy(&t).as_deref(), Some("Lib size"));
+    assert_eq!(size_of(&t, text_id), 32.0);
+    lib.execute("variable.set", &json!({"variable": "Lib size", "mode": "Large", "value": 40})).unwrap();
+    lib.execute("library.publish", &json!({})).unwrap();
+    lib.execute("file.save", &json!({})).unwrap();
+    t.execute("library.acceptUpdates", &json!({})).unwrap();
+    assert_eq!(bound_copy(&t).as_deref(), Some("Lib size"), "the binding survives the update");
+    assert_eq!(size_of(&t, text_id), 40.0);
+    let _ = (std::fs::remove_dir_all(&dir), library);
+}
+
 /// The picker's 24 pt icon buttons paint their glyphs at 16 pt; a smaller button keeps a smaller one
 /// (#2238).
 #[test]
@@ -608,6 +1284,96 @@ fn style_picker_icon_buttons_paint_16pt() {
         });
         assert!(paints_icon_at_button_size(&painted, icon), "{icon:?} is not 16 pt");
     }
+}
+
+#[test]
+fn fill_opens_the_linked_style_in_its_library_and_reuses_the_tab() {
+    let path = std::env::temp_dir().join(format!("figcraft-style-source-{}.figcraft", std::process::id()));
+    let mut publisher = Session::new();
+    publisher.execute("style.create", &json!({"type": "paint", "name": "Sand", "value": "#ffcc00"})).unwrap();
+    publisher.execute("style.create", &json!({"type": "paint", "name": "Ocean", "value": "#00ffff"})).unwrap();
+    let sand = publisher.doc().unwrap().style("Sand").unwrap().id.clone();
+    let source = publisher.doc().unwrap().style("Ocean").unwrap().id.clone();
+    publisher.execute("library.publish", &json!({})).unwrap();
+    publisher.execute("file.saveAs", &json!({"path": path})).unwrap();
+
+    let mut s = Session::new();
+    s.execute("style.create", &json!({"type": "paint", "name": "Paper", "value": "#ffffff"})).unwrap();
+    let local = s.execute("style.create", &json!({"type": "paint", "name": "Ocean", "value": "#ff0000"})).unwrap();
+    assert_eq!(local["id"], source.as_str());
+    let rect = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [rect]})).unwrap();
+    s.execute("library.add", &json!({"path": path})).unwrap();
+    let library = s.doc().unwrap().libraries.enabled[0].id.clone();
+    s.execute("library.applyStyle", &json!({"library": library, "style": source, "target": "fill", "ids": [rect]})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    let follow = |u: &mut crate::layers_drag_tests::Ui, grid| {
+        u.app.ui.style_grid = grid;
+        open_for_selection(&mut u.app, StyleSlot::Fill, None);
+        let button = crate::panel_width_tests::control(u, egui::accesskit::Role::Button, "Open style in library").unwrap();
+        click(u, button);
+        assert_eq!(u.app.session.docs.len(), 2);
+        assert_eq!(u.app.session.active, 1);
+        u.app.ui.style_picker.as_ref().and_then(|p| p.edit.clone())
+    };
+    let edit = follow(&mut u, false).unwrap();
+    assert_eq!((&edit.id, edit.name.as_str()), (&source, "Ocean"));
+    u.app.run("style.update", json!({"style": sand, "name": source})).unwrap();
+    let paint = text_at(&drawn_texts(&mut u), "00FFFF  100%");
+    click(&mut u, paint);
+    assert!(matches!(&u.app.ui.picker, Some(PickerTarget::Style { id, .. }) if id == &source));
+    // A description typed in the source's editor stays in the source when the consumer comes back
+    // to the front with the editor still open.
+    u.app.ui.style_picker.as_mut().and_then(|p| p.edit.as_mut()).unwrap().description = "From the library".into();
+    u.app.run("doc.switch", json!({"index": 0})).unwrap();
+    u.frame(vec![]);
+    assert!(u.app.ui.style_picker.is_none(), "the editor closes with its file");
+    assert!(u.app.ui.picker.is_none(), "its paint editor closes too");
+    let description = |u: &crate::layers_drag_tests::Ui, i: usize| by_id(&u.app.session.docs[i].doc, &source).unwrap().description.clone();
+    assert_eq!((description(&u, 0), description(&u, 1)), (String::new(), "From the library".into()));
+
+    // An unsaved rename shows, and an earlier style named as the target's id is not it.
+    u.app.run("doc.switch", json!({"index": 1})).unwrap();
+    assert!(by_id(u.app.session.doc().unwrap(), &sand).unwrap().description.is_empty());
+    u.app.run("style.update", json!({"style": source, "name": "Renamed"})).unwrap();
+    u.app.run("doc.switch", json!({"index": 0})).unwrap();
+    let edit = follow(&mut u, true).unwrap();
+    assert_eq!((&edit.id, edit.name.as_str()), (&source, "Renamed"));
+
+    // The source tab in a window of its own: that window comes to the front with the editor.
+    u.ctx.set_embed_viewports(false);
+    let window = crate::windows::open(&mut u.app, &u.ctx, Some(1), None, None).unwrap();
+    u.app.windows.focused = 0;
+    u.frame(vec![]);
+    // Even from Home: the window leaves it for the editor, as a tab click does.
+    crate::windows::as_window(&mut u.app, window, |app| app.ui.home = true).unwrap();
+    open_for_selection(&mut u.app, StyleSlot::Fill, None);
+    let button = crate::panel_width_tests::control(&mut u, egui::accesskit::Role::Button, "Open style in library").unwrap();
+    click(&mut u, button);
+    assert_eq!(u.app.session.docs.len(), 2, "the tab is reused");
+    assert!(u.app.ui.style_picker.is_none(), "the consumer's window opens no editor");
+    assert_eq!(u.app.windows.focused, window);
+    let draw_source = |u: &mut crate::layers_drag_tests::Ui| {
+        let viewport_id = crate::windows::viewport(window);
+        let mut input = RawInput { viewport_id, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, u.screen)), ..Default::default() };
+        input.viewports.insert(viewport_id, Default::default());
+        let mut output = u.ctx.run_ui(input, |ui| crate::windows::draw(&mut u.app, window, ui));
+        output.textures_delta.clear();
+        crate::windows::as_window(&mut u.app, window, |app| app.ui.style_picker.take().and_then(|p| p.edit)).unwrap()
+    };
+    let edit = draw_source(&mut u).unwrap();
+    assert_eq!((&edit.id, edit.name.as_str()), (&source, "Renamed"));
+    assert_eq!(crate::windows::as_window(&mut u.app, window, |app| app.ui.home), Some(false));
+
+    // A deleted source style is reported, not opened.
+    crate::windows::as_window(&mut u.app, window, |app| app.run("style.delete", json!({"style": source})).unwrap());
+    open_for_selection(&mut u.app, StyleSlot::Fill, None);
+    let button = crate::panel_width_tests::control(&mut u, egui::accesskit::Role::Button, "Open style in library").unwrap();
+    click(&mut u, button);
+    assert!(draw_source(&mut u).is_none());
+    let message = crate::windows::as_window(&mut u.app, window, |app| app.ui.toast.as_ref().map(|(message, _)| message.clone())).flatten();
+    assert_eq!(message.as_deref(), Some("The style is no longer in this library"));
+    let _ = std::fs::remove_file(path);
 }
 
 #[test]
@@ -726,14 +1492,12 @@ fn row_in_list(u: &mut crate::layers_drag_tests::Ui, name: &str) -> (f32, f32, f
     let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
     let row = nodes.iter().map(|(_, n)| n).find(|n| n.role() == Role::RadioButton && n.label() == Some(name));
     let b = row.unwrap_or_else(|| panic!("no picker row {name:?}")).bounds().expect("row bounds");
-    let x = (b.x0 + b.x1) / 2.0;
-    // The search field is the text field across the list's width.
+    let search_label = if u.app.ui.style_picker.as_ref().unwrap().slot.paints() { "Search color styles and variables" } else { "Search" };
     let search = nodes
         .iter()
         .map(|(_, n)| n)
-        .filter(|n| n.role() == Role::TextInput)
-        .filter_map(|n| n.bounds())
-        .find(|s| s.x0 <= x && x <= s.x1)
+        .find(|n| n.role() == Role::TextInput && n.label() == Some(search_label))
+        .and_then(|n| n.bounds())
         .expect("the search field over the list");
     (b.y0 as f32, b.y1 as f32, search.y1 as f32)
 }

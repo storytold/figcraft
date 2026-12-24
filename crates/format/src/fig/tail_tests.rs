@@ -416,6 +416,100 @@ fn vector_region_linked_fill_uses_style_paints_without_recording_definition() {
 }
 
 #[test]
+fn vector_region_keeps_its_link_to_a_paint_style() {
+    let (doc, _) = import(&region_canvas_with_link(Some(solid(0.1, 0.2, 0.9)), Some(50), solid(0.9, 0.1, 0.2)), "Linked region").unwrap();
+    let region = &network_of(&doc, "Wave").regions[0];
+    let style = doc.style(region.fill_style.as_deref().expect("the region links the style")).unwrap();
+    assert_eq!(style.name, "Linked Fill");
+    let figcraft_doc::StyleKind::Paint { paints } = &style.kind else { panic!("{style:?}") };
+    assert_eq!(region.fills.as_ref(), Some(paints), "the region shows the style's paints");
+    assert!(region.bound.is_empty());
+
+    // Saved and opened again, the link stays.
+    let (reopened, _) = crate::load_bytes(&crate::save_bytes(&doc, None).unwrap()).unwrap();
+    assert_eq!(network_of(&reopened, "Wave").regions[0].fill_style, region.fill_style);
+}
+
+#[test]
+fn vector_region_without_its_style_keeps_its_own_paints_unlinked() {
+    // A link to a style the file doesn't have, and to a style of another kind.
+    for wire in [
+        region_canvas_with_link(Some(solid(0.1, 0.2, 0.9)), Some(999), solid(0.9, 0.1, 0.2)),
+        region_canvas_with_typed_link(Some(solid(0.1, 0.2, 0.9)), Some(50), "TEXT", solid(0.9, 0.1, 0.2)),
+    ] {
+        let (doc, _) = import(&wire, "Unresolved region link").unwrap();
+        let region = &network_of(&doc, "Wave").regions[0];
+        assert_eq!(region.fill_style, None);
+        assert!(region.fills.is_some());
+    }
+}
+
+/// [`region_canvas`] whose region paints `fill_paints`, with a colour variable (43, in the
+/// `Flags` collection) they can bind.
+fn region_canvas_with_color_variable(fill_paints: Vec<Kv<'static>>) -> Vec<u8> {
+    let mut message = tail_message();
+    let Kv::Array(nodes) = field_mut(&mut message, "nodeChanges").unwrap() else { panic!() };
+    let wave = nodes.iter_mut().find(|node| node.get("name").and_then(Kv::str) == Some("Wave")).unwrap();
+    let Kv::Array(styles) = field_mut(field_mut(wave, "vectorData").unwrap(), "styleOverrideTable").unwrap() else { panic!() };
+    let Kv::Object(fields) = styles.first_mut().unwrap() else { panic!() };
+    fields.push(("fillPaints", arr(fill_paints)));
+    let color =
+        |r, b| o(vec![("value", o(vec![("colorValue", o(vec![("r", f(r)), ("g", f(0.0)), ("b", f(b)), ("a", f(1.0))]))])), ("dataType", e("COLOR"))]);
+    let values = o(vec![(
+        "entries",
+        arr(vec![o(vec![("modeID", g(92)), ("variableData", color(0.0, 1.0))]), o(vec![("modeID", g(93)), ("variableData", color(1.0, 0.0))])]),
+    )]);
+    nodes.push(node(
+        43,
+        Some((2, "#")),
+        "VARIABLE",
+        "Accent",
+        vec![("variableSetID", o(vec![("guid", g(40))])), ("variableResolvedType", e("COLOR")), ("variableDataValues", values)],
+    ));
+    let mut network = network::decode(&square_blob()).unwrap();
+    network.regions[0].style = 1;
+    let Kv::Array(blobs) = field_mut(&mut message, "blobs").unwrap() else { panic!() };
+    *field_mut(blobs.get_mut(1).unwrap(), "bytes").unwrap() = Kv::Bytes(network::encode(&network));
+    canvas(&schema(), &message)
+}
+
+#[test]
+fn vector_region_paint_keeps_its_variable_binding() {
+    let own =
+        o(vec![("type", e("SOLID")), ("color", o(vec![("r", f(0.0)), ("g", f(0.0)), ("b", f(1.0)), ("a", f(1.0))])), ("colorVar", alias_data(43))]);
+    let (doc, _) = import(&region_canvas_with_color_variable(vec![own]), "Bound region").unwrap();
+    let region = &network_of(&doc, "Wave").regions[0];
+    let var = region.bound.get("fills/0/color").expect("the region paint stays bound");
+    let variable = doc.variables.get_by_id(var).unwrap();
+    assert_eq!(variable.kind, figcraft_doc::VariableType::Color);
+    assert_eq!(region.fill_style, None);
+
+    let (reopened, _) = crate::load_bytes(&crate::save_bytes(&doc, None).unwrap()).unwrap();
+    assert_eq!(network_of(&reopened, "Wave").regions[0].bound, region.bound);
+
+    // A `.fig` export writes the binding back (`colorVar` on the region's paint).
+    let (bytes, _) = crate::fig::export::export(&doc, None).unwrap();
+    let (back, _) = import(&bytes, "Again").unwrap();
+    let again = &network_of(&back, "Wave").regions[0];
+    let var = again.bound.get("fills/0/color").expect("the binding survives a .fig export");
+    assert_eq!(back.variables.get_by_id(var).unwrap().name, "Accent");
+}
+
+#[test]
+fn vector_region_style_link_survives_a_fig_export() {
+    let (doc, _) = import(&region_canvas_with_link(Some(solid(0.1, 0.2, 0.9)), Some(50), solid(0.9, 0.1, 0.2)), "Linked region").unwrap();
+    let region = network_of(&doc, "Wave").regions[0].clone();
+    let name = |d: &figcraft_doc::Document, r: &figcraft_doc::Region| d.style(r.fill_style.as_deref().unwrap()).unwrap().name.clone();
+    let (bytes, warnings) = crate::fig::export::export(&doc, None).unwrap();
+    assert!(!warnings.iter().any(|w| w.contains("shared styles")), "{warnings:?}");
+    let (back, _) = import(&bytes, "Again").unwrap();
+    let again = &network_of(&back, "Wave").regions[0];
+    assert!(again.fill_style.is_some(), "the link survives a .fig export");
+    assert_eq!(name(&back, again), name(&doc, &region));
+    assert_eq!(again.fills, region.fills);
+}
+
+#[test]
 fn vector_region_variable_bound_own_fill_wins_over_linked_style() {
     let own =
         o(vec![("type", e("SOLID")), ("color", o(vec![("r", f(0.1)), ("g", f(0.2)), ("b", f(0.9)), ("a", f(1.0))])), ("colorVar", alias_data(41))]);

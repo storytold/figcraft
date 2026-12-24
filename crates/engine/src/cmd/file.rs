@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use figcraft_doc::{
-    BOARD_PAGE, Document, ExportColorProfile, ExportFormat, ExportSetting, ExportSize, FileKind, LineHeight, Node, NodeId, NodeKind, PrintSettings,
-    StyleKind, TextStyle, VdCompat,
+    BOARD_PAGE, Document, ExportColorProfile, ExportFormat, ExportSetting, ExportSize, FileKind, LineHeight, Node, NodeId, NodeKind, PdfImageQuality,
+    PrintSettings, StyleKind, TextStyle, VdCompat,
 };
 use figcraft_format::Version;
 use serde_json::{Value, json};
@@ -17,7 +17,7 @@ use crate::{DocState, EngineError, Result, Session, bad, spec};
 mod app_layout;
 mod export;
 mod export_html;
-mod import_ids;
+pub(crate) mod import_ids;
 mod load;
 mod open;
 mod save;
@@ -27,9 +27,12 @@ pub(crate) use export::FORBIDDEN_FILE_NAME_CHARS;
 #[cfg(test)]
 use export::add_member;
 pub(super) use export::export_setting;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) use export::quality_param;
 pub use export::{
-    ExportJob, backdrop_layers, copy_png, drawn_layers, export_area, export_bytes, export_bytes_with, export_ids, export_jobs, export_scale,
-    exportable_layers, fig_bytes, frames_pdf, jobs_for, penpot_bytes, safe_file_name,
+    ExportJob, backdrop_layers, clipboard_selection_name, copy_png, copy_svg, design_bytes, drawn_layers, export_area, export_bytes,
+    export_bytes_with, export_ids, export_jobs, export_scale, exportable_layers, fig_bytes, frames_pdf, jam_bytes, jobs_for, penpot_bytes,
+    safe_file_name,
 };
 use export::{export, export_frames_pdf, export_layers, pdf_bytes};
 use export_html::export_prototype_html;
@@ -43,15 +46,15 @@ pub use open::RefreshFailure;
 #[cfg(test)]
 use open::append_pages;
 pub(crate) use open::open;
-use open::{import, open_recent, refresh, revert};
+use open::{import, open_recent, refresh, remember_closed, reopen_closed, revert};
 pub(crate) use save::save_ends_preview;
 #[cfg(not(target_arch = "wasm32"))]
 pub use save::{CompletedNativeSave, PreparedNativeSave};
-pub use save::{FileSnapshot, file_bytes, file_bytes_at, thumbnail};
+pub use save::{FileSnapshot, can_be_cover, file_bytes, file_bytes_at, is_chosen_cover, thumbnail};
 use save::{cancel_saves, color_profile, mark_saved, save, save_as};
 pub use version::MAX_AUTOSAVES;
-pub(crate) use version::{add_version, keep_in_history, read_version, unique_id};
-use version::{autosave, restore_version, save_version, version_index, version_json, version_list};
+pub(crate) use version::{add_version, keep_in_history, merge_evictions, read_version, unique_id};
+use version::{autosave, compare_versions, delete_version, restore_version, save_version, version_index, version_json, version_list};
 
 /// A new file of `kind` in a tab of its own.
 fn new_file(s: &mut Session, p: &Value, kind: FileKind) -> Result<Value> {
@@ -99,7 +102,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "file.fontReport",
             "Inspect document fonts",
-            "{}  list fonts used by text layers, which families are available, and sample layers; does not substitute or change the original family names",
+            "{}  list fonts used by text layers, which families are available, and sample layers; under fallbackChars, per installed family and style, the characters it lacks that draw in another font → [{family, style, drawsIn (null when they draw as missing glyphs), kind: gaps|script|emoji, chars, count, layers, layerCount}], and fallbackCharsComplete false when a limit cut that scan short; does not substitute or change the original family names",
             false,
             |s, _| Ok(font_report(s.doc()?))
         ),
@@ -127,7 +130,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "file.export",
             "Export",
-            "{ids? (default selection, else the page), format? (png|jpg|svg|pdf|webp|xml (an Android Vector Drawable, with `warnings` for what it changed or left out), or fig: the whole file as .fig, experimental, with `warnings` for what was left out; other apps may not open every file; or penpot: the whole file as a Penpot 2.x archive, with warnings for unsupported content), scale? (default 1) | size? (2x|512w|512h or {by: scale|width|height, value}: a scale, or a width or height in pixels), path? (else returns base64 `data`), bleed? (PDF: points, or with a unit: \"3mm\", \"0.125in\", \"9pt\"), cropMarks?, bleedMarks?, cmyk?, outputIntent? (PDF print options; outputIntent: CMYK colour with the profile of its conversion as the output intent), contentsOnly? (default true; false also draws the layers that show in their area), includeBoundingBox? (true: only the layers' own boxes, cutting off shadows and outside strokes), svgOutlineText? (default true), svgSimplifyStroke? (default true), svgIdAttribute? (SVG ids, XML android:name), vdCompat? (XML: bestEffort (default: approximate with a warning)|exact (leave out what can't be exact, with a warning)|ignore (no warnings)), colorProfile? (PNG, JPG and WebP: sameAsFile (default: the document's profile)|srgb|displayP3; colors convert, out-of-gamut ones clip; SVG, XML and RGB PDF output are always sRGB; PDF with cmyk is DeviceCMYK, with outputIntent tagged by its CMYK profile), quality? (JPG: 1-100, default 90)}",
+            "{ids? (default selection, else the page), format? (png|jpg|svg|pdf|webp|xml (an Android Vector Drawable, with `warnings` for what it changed or left out), or fig: the whole file as .fig, experimental, with `warnings` for what was left out; other apps may not open every file; or jam: a board as a FigJam .jam, experimental, its stickies and shapes with text as FigJam's own, other board objects as plain layers, with `warnings` for what was left out or written plainly (a design file is refused); or penpot: the whole file as a Penpot 2.x archive, with warnings for unsupported content; or csv: on a board, the selected table's cells, or a row per selected sticky (Text, Color, Author, Stamps under a header row), quoted per RFC 4180, with `rows`), scale? (default 1) | size? (2x|512w|512h or {by: scale|width|height, value}: a scale, or a width or height in pixels), path? (else returns base64 `data`), bleed? (PDF: points, or with a unit: \"3mm\", \"0.125in\", \"9pt\"), cropMarks?, bleedMarks?, cmyk?, outputIntent? (PDF print options; outputIntent: CMYK colour with the profile of its conversion as the output intent), contentsOnly? (default true; false also draws the layers that show in their area), includeBoundingBox? (true: only the layers' own boxes, cutting off shadows and outside strokes), svgOutlineText? (default true), svgSimplifyStroke? (default true), svgIdAttribute? (SVG ids, XML android:name), pdfQuality? (PDF: low|medium (default)|high: how much images are compressed; page size stays the same, and text and vectors too, except those a layer effect draws into one image with a picture, compressed with it), vdCompat? (XML: bestEffort (default: approximate with a warning)|exact (leave out what can't be exact, with a warning)|ignore (no warnings)), colorProfile? (PNG, JPG and WebP: sameAsFile (default: the document's profile)|srgb|displayP3; colors convert, out-of-gamut ones clip; SVG, XML and RGB PDF output are always sRGB; PDF with cmyk is DeviceCMYK, with outputIntent tagged by its CMYK profile), quality? (JPG: 1-100, default 90)}",
             false,
             export
         ),
@@ -161,14 +164,21 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "file.exportPrototypeHtml",
             "Export prototype as HTML",
-            "{path?, page? (page id, default the current page)}  one self-contained HTML file that plays the page's prototype in any browser, offline: every visible top-level frame as an image (starting at the first flow, else the first frame), click interactions that navigate, go back or open a web link as links; a navigate link plays its transition (dissolve, move in/out, push, slide in/out with their direction, duration and easing; smart animate as a dissolve) and going back plays it reversed; returns {frames, warnings (what was left out: other triggers, overlays, scrolling, variables, smart animate played as dissolve)} and base64 `data` without a path",
+            "{path?, page? (page id, default the current page)}  one self-contained HTML file that plays the page's prototype in any browser, offline: every visible top-level frame as an image (starting at the first flow, else the first frame), click (mouse down / up), mouse enter and mouse leave interactions that navigate, go back or open a web link, while hovering that shows a frame until the pointer leaves (mouse and pen, not touch), and After delay ones that navigate, go back or open a web link once their screen has shown for the delay (screens change instantly); those of these triggers that set a variable, set a variable mode or have a conditional run all their actions in the page: number, string and boolean variables start at their values in the frame's modes, a conditional runs the first block whose condition holds (the operators of `proto.evaluate`), and the first of its links that acts is followed (mouse down on the press, mouse up on the release, the click only when mouse up did nothing, and from the keyboard all three in that order; while hovering shows the screen its first navigate goes to, and the variables it changed go back when the pointer leaves, but stay when a screen change ends it); key/gamepad interactions navigate, go back or open a web link while their screen is shown: a key or combination the page hears, or a button of a standard-mapped controller read through the browser's Gamepad API while the page has the focus (some browsers block a new tab opened from a controller button), not those with a hold time; a navigate link plays its transition (dissolve, move in/out, push, slide in/out with their direction, duration and easing; smart animate as a dissolve; while hovering shows at once) and going back plays it reversed; returns {frames, warnings (what was left out: other triggers, keys browsers don't report, key holds, delays on mouse triggers, overlays, scrolling, colour variables, layers bound to variables keeping their exported look, smart animate played as dissolve)} and base64 `data` without a path",
             false,
             export_prototype_html
         ),
         spec!(
+            "file.exportMarkdown",
+            "Export document as Markdown",
+            "{id? (a document, or a layer in one; default the selected one), path?}  its Markdown source exactly as written, as a .md file; returns {path, bytes}, or base64 `data` without a path",
+            false,
+            export::export_markdown
+        ),
+        spec!(
             "file.import",
             "Import",
-            "{path | data (base64) + name, higherFigLimits? (.fig: allow more memory for this import), x?, y?, center? (SVG: centre it on x, y), variables? (REST: the local variables JSON as an object, JSON text or a path)}  SVG becomes an editable frame (shapes, text, gradients, masks, effects; with `warnings` for what it left out), images become image layers, .figcraft, .penpot, REST API file JSON, .fig, .sketch and .xd pages are appended with their variables and flows (REST, .fig, .penpot, .sketch and .xd: with `warnings`; those return `summary` {name, pages, layers, images} of the file read)",
+            "{path | data (base64) + name, higherFigLimits? (.fig: allow more memory for this import), x?, y?, center? (SVG: centre it on x, y), variables? (REST: the local variables JSON as an object, JSON text or a path), target? (an image: becomes this layer's fill instead of a layer of its own), width? (an image: placed this wide, its height keeping the image's proportions), drag? ([x, y], an image: where a drag from x, y ended; the image takes the box the drag spans at its proportions), files? ([{path | data + name}] in place of one file: placed side by side from x, y in one undo step; returns {ids})}  CSV becomes a board table (warnings when truncated to 50 rows or 20 columns), SVG becomes an editable frame (a group for nonempty artwork with pref.importAssetsAsGroups on; shapes, text, gradients, masks, effects; with `warnings` for what it left out), images become image layers, .figcraft, .penpot, REST API file JSON, .fig, .sketch and .xd pages are appended with their variables and flows (REST, .fig, .penpot, .sketch and .xd: with `warnings`; those return `summary` {name, pages, layers, images} of the file read)",
             true,
             import
         ),
@@ -181,42 +191,52 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         spec!("file.close", "Close tab", "{index?, force? (discard unsaved changes)}", false, close),
         spec!(
+            "file.reopenClosed",
+            "Reopen closed tab",
+            "{}  open the file of the tab closed last in this session again, on the page and at the view it was left at; again: the one closed before it, and so on. Files open again since are passed over; one that no longer exists is dropped with an error, and one that can't be read now stays on the list to try again. Returns what `file.open` does",
+            false,
+            reopen_closed
+        ),
+        spec!(
             "file.refresh",
             "Refresh saved files",
             "{automatic? (false: retry immediately; true: failed replacements wait 30 seconds)}  reload externally changed native files with no local edits, previews, branch tabs or live session; keeps tab identity and view; returns {refreshed: [document uid], errors: [message], conflicts: [message] (files another app saved while their tab has unsaved edits, left unloaded)}",
             false,
             refresh
         ),
-        spec!("file.moveTab", "Move tab", "{from, to} (indices among open documents)", false, |s, p| {
-            let from = req_index("file.moveTab", p, "from")?;
-            let to = req_index("file.moveTab", p, "to")?;
-            if from >= s.docs.len() || to >= s.docs.len() {
-                return Err(bad("file.moveTab", "no such document"));
+        spec!(
+            "file.moveTab",
+            "Move tab",
+            "{from, to (indices among open documents), group? (a tab group's id: the tab joins it; null: it leaves its group; default: it joins the group of the tabs either side, or stays in its own beside one of its tabs)}  a group's tabs stay side by side → {index (where the tab is now)}",
+            false,
+            |s, p| {
+                let from = req_index("file.moveTab", p, "from")?;
+                let to = req_index("file.moveTab", p, "to")?;
+                if from >= s.docs.len() || to >= s.docs.len() {
+                    return Err(bad("file.moveTab", "no such document"));
+                }
+                let uid = s.docs[from].uid;
+                let group = s.move_tab_group(p.get("group"))?;
+                if from != to {
+                    let active_uid = s.docs.get(s.active).map(|d| d.uid);
+                    let doc = s.docs.remove(from);
+                    s.docs.insert(to, doc);
+                    s.active = active_uid.and_then(|uid| s.docs.iter().position(|d| d.uid == uid)).unwrap_or(0);
+                }
+                // `null` is meant: it takes the tab out of its group. A tab that stays where it is
+                // keeps its group unless one is named.
+                if from != to || group.is_some() {
+                    s.moved_tab(uid, group);
+                }
+                Ok(json!({"index": s.docs.iter().position(|d| d.uid == uid).unwrap_or(to)}))
             }
-            if from != to {
-                let active_uid = s.docs.get(s.active).map(|d| d.uid);
-                let doc = s.docs.remove(from);
-                s.docs.insert(to, doc);
-                s.active = active_uid.and_then(|uid| s.docs.iter().position(|d| d.uid == uid)).unwrap_or(0);
-            }
-            Ok(json!({"index": to}))
-        }),
+        ),
         spec!(
             "file.recover",
             "Recover file",
-            "{path | data (base64: the copy's bytes, as the browser keeps them)}  open a recovery copy (written while the app runs, read back after a crash) as a document with unsaved changes and no path: saving asks where → {index}",
+            "{path | data (base64: the copy's bytes, as the browser keeps them), file? (the file the copy is of: saving writes there; a tab that shows it with nothing unsaved takes the copy in its place), stamp? (with `file`: the file as the copy's document last read or wrote it, as kept beside the copy; a save refuses to replace what was written to the file since. Default: the file as it is now)}  open a recovery copy (written while the app runs, read back after a crash) as a document with unsaved changes; without `file`, no path: saving asks where → {index}",
             false,
-            |s, p| {
-                let ds = match string(p, "data") {
-                    Some(d) => recovered_from(
-                        &base64::engine::general_purpose::STANDARD.decode(d.trim()).map_err(|e| bad("file.recover", format!("`data`: {e}")))?,
-                    )?,
-                    None => recovered(&req_string("file.recover", p, "path")?)?,
-                };
-                s.docs.push(ds);
-                s.active = s.docs.len() - 1;
-                Ok(json!({"index": s.active}))
-            }
+            recover
         ),
         spec!("file.rename", "Rename file", "{name}", true, |s, p| {
             let name = req_string("file.rename", p, "name")?;
@@ -250,16 +270,26 @@ pub fn specs() -> Vec<CommandSpec> {
             save_version
         ),
         spec!("file.versionHistory", "Show version history", "{}  opens the panel; returns the versions like `version.list`", false, |s, _| {
-            let list = version_list(s.ds()?);
+            let ds = s.ds()?;
+            let list = version_list(ds, 0..ds.versions.len());
             s.request_ui("panel.versionHistory", json!({}));
             Ok(list)
         }),
         spec!(
             "version.list",
             "List versions",
-            "{}  the version history, oldest first: [{id, index, name, description, time (Unix seconds), auto?, previewing?}]",
+            "{layer?}  the version history, optionally filtered to a layer, oldest first: [{id, index, name, description, time (Unix seconds), auto?, previewing?}]",
             false,
-            |s, _| Ok(version_list(s.ds()?))
+            |s, p| {
+                let ds = s.ds()?;
+                if get(p, "layer").is_some() {
+                    let layer = crate::params::req_id("version.list", p, "layer")?;
+                    ds.doc.get(layer)?;
+                    Ok(version_list(ds, crate::devcompare::focused_versions(&ds.versions, layer)))
+                } else {
+                    Ok(version_list(ds, 0..ds.versions.len()))
+                }
+            }
         ),
         spec!(
             "version.restore",
@@ -286,15 +316,13 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(version_json(i, v))
         }),
-        spec!("version.delete", "Delete version", "{id | index}", false, |s, p| {
-            let ds = s.ds_mut()?;
-            let i = version_index("version.delete", ds, p)?;
-            let v = ds.versions_mut().remove(i);
-            if ds.preview.as_ref().is_some_and(|pv| pv.id == v.id) {
-                ds.end_preview();
-            }
-            ok()
-        }),
+        spec!(
+            "version.delete",
+            "Delete version",
+            "{id | index} | {auto: true, olderThan? (days)}  delete one version (→ {ok: true}), or every autosave (→ {deleted}; only those saved at least `olderThan` days ago, when given; named versions stay)",
+            false,
+            delete_version
+        ),
         spec!(
             "version.preview",
             "View version",
@@ -311,6 +339,13 @@ pub fn specs() -> Vec<CommandSpec> {
             }
         ),
         spec!(
+            "version.compare",
+            "Compare versions",
+            "{from (a version id or index from version.list, or \"current\"), to? (the same; default \"current\": the file as it is now, also while a version is shown), show? (open the compare view in the app)} → {name, from: {id, index, name, description, time, auto?} | null (the current file), to: the same, changed, added, removed, modified, truncated, changes: [{id, name, type, change: added|removed|changed, depth (0: a page), layers, properties?: [{section, property, before, after, text}]}]}  every layer that changed from one version to the other, page by page (read-only: nothing is edited)",
+            false,
+            compare_versions
+        ),
+        spec!(
             "version.autosave",
             "Autosave version",
             "{}  save an automatic checkpoint when the document has unsaved changes since the last version (with `pref.autoSave` on: changes made since it was opened); the app does this every 30 minutes; keeps the newest 20 autosaves; deferred while a vector edit click that added a point may still be a double-click's first → {saved, version?, deferred?}",
@@ -323,12 +358,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "version.duplicate",
             "Duplicate version",
-            "{id | index}  open the version as a new document; returns its tab `index`",
+            "{id | index}  open the version as a new document without its comments; returns its tab `index`",
             false,
             |s, p| {
                 let ds = s.ds()?;
                 let v = ds.versions.get(version_index("version.duplicate", ds, p)?).ok_or_else(|| bad("version.duplicate", "no such version"))?;
                 let mut doc = (*read_version(v)?).clone();
+                // The copy carries the design, not the source file's review threads.
+                doc.comments.clear();
                 doc.name = format!("{} ({})", ds.doc.name, v.name);
                 doc.take_dirty();
                 s.docs.push(DocState::new(doc, None));
@@ -377,8 +414,14 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 /// [`export_bytes_with`] and what the export changed or left out (Android Vector Drawable only;
-/// empty for the other formats).
+/// empty for the other formats). Fills hidden from exports are left out.
 pub fn export_file(doc: &Document, ids: &[NodeId], setting: &ExportSetting, scale: f64) -> Result<(Vec<u8>, Vec<String>)> {
+    encode_file(&doc.for_export(), ids, setting, scale)
+}
+
+/// [`export_file`] with every fill drawn as the canvas draws it, fills hidden from exports
+/// included: for what shows the design rather than exporting it (an offline prototype's screens).
+fn encode_file(doc: &Document, ids: &[NodeId], setting: &ExportSetting, scale: f64) -> Result<(Vec<u8>, Vec<String>)> {
     let nothing = || EngineError::Disabled("file.export".into(), "nothing to export".into());
     if ids.is_empty() {
         return Err(nothing());
@@ -398,6 +441,7 @@ pub fn export_file(doc: &Document, ids: &[NodeId], setting: &ExportSetting, scal
         ExportFormat::Svg => {
             let opts = figcraft_svg::SvgOptions {
                 include_ids: setting.svg_id_attribute,
+                clipboard_name: None,
                 outline_text: setting.svg_outline_text,
                 simplify_stroke: setting.svg_simplify_stroke,
                 bounds: Some(area),
@@ -427,7 +471,7 @@ pub fn export_file(doc: &Document, ids: &[NodeId], setting: &ExportSetting, scal
             // Frames export one page each; anything else shares one page.
             let all_frames = own_area && ids.iter().all(|i| doc.node(*i).is_some_and(|n| n.kind.is_frame_like()));
             let groups: Vec<Vec<NodeId>> = if all_frames { ids.iter().map(|i| vec![*i]).collect() } else { vec![drawn] };
-            Ok((pdf_bytes(doc, &groups, &setting.print, (!own_area).then_some(area))?, Vec::new()))
+            Ok((pdf_bytes(doc, &groups, &setting.print, setting.pdf_quality, (!own_area).then_some(area))?, Vec::new()))
         }
         _ => {
             // Layers exported on their own still read the page beneath them for a background blur
@@ -452,13 +496,7 @@ pub fn export_file(doc: &Document, ids: &[NodeId], setting: &ExportSetting, scal
             // JPG has no alpha: the render is flattened over white in the document's profile
             // before the conversion, so translucent pixels match what the document shows.
             if setting.format == ExportFormat::Jpg && !conversion.is_identity() {
-                for [r, g, b, a] in pix.data_mut().as_chunks_mut::<4>().0.iter_mut() {
-                    let under = 255 - *a;
-                    *r = r.saturating_add(under);
-                    *g = g.saturating_add(under);
-                    *b = b.saturating_add(under);
-                    *a = 255;
-                }
+                figcraft_render::flatten_over_white(&mut pix);
             }
             conversion.apply_pixels(pix.data_mut());
             let bytes = figcraft_render::encode_export_with(&pix, setting.format, profile, setting.quality());
@@ -483,6 +521,55 @@ fn vd_compat_param(cmd: &str, p: &Value) -> Result<Option<VdCompat>> {
     }
 }
 
+/// The `pdfQuality` `p` passes: low, medium or high (anything else is an error).
+fn pdf_quality_param(cmd: &str, p: &Value) -> Result<Option<PdfImageQuality>> {
+    match get(p, "pdfQuality") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_str().and_then(PdfImageQuality::from_key).map(Some).ok_or_else(|| bad(cmd, "pdfQuality: low|medium|high")),
+    }
+}
+
+/// `file.recover`: a recovery copy as a document with unsaved changes, of the file `file` when
+/// given, so saving writes back there and a restored tab of that file is this one (#3470).
+fn recover(s: &mut Session, p: &Value) -> Result<Value> {
+    let (mut ds, left_out) = match string(p, "data") {
+        Some(d) => {
+            recovered_from(&base64::engine::general_purpose::STANDARD.decode(d.trim()).map_err(|e| bad("file.recover", format!("`data`: {e}")))?)?
+        }
+        None => recovered(&req_string("file.recover", p, "path")?)?,
+    };
+    if let Some(file) = string(p, "file") {
+        let stamp = match string(p, "stamp") {
+            Some(t) => Some(crate::file_access::Stamp::parse(&t).ok_or_else(|| bad("file.recover", "`stamp` isn't a file stamp kept with a copy"))?),
+            None => None,
+        };
+        let open = s.docs.iter().position(|d| d.path.as_deref().is_some_and(|p| crate::file_access::same_file(p, &file)));
+        // Two tabs never write one file: a tab with unsaved changes of its own keeps it.
+        if open.is_none_or(|i| !s.docs[i].is_dirty()) {
+            ds.path = Some(file.clone());
+            ds.note_on_disk();
+            // The file the copy's changes were made on: a save then refuses to replace what
+            // another app wrote to it since, as it would have in the run that made the copy.
+            if stamp.is_some() {
+                ds.on_disk = stamp;
+            }
+            // Images past what is read from one file aren't in the document: saving over the
+            // file would delete them there, so it is refused, as for the file opened itself.
+            ds = ds.with_images_left_in_file(&file, left_out);
+        }
+        // A tab showing the file as saved (opened from the command line, say) takes the copy.
+        if let Some(i) = open.filter(|_| ds.path.is_some()) {
+            ds.uid = s.docs[i].uid;
+            s.docs[i] = ds;
+            s.active = i;
+            return Ok(json!({"index": i}));
+        }
+    }
+    s.docs.push(ds);
+    s.active = s.docs.len() - 1;
+    Ok(json!({"index": s.active}))
+}
+
 fn close(s: &mut Session, p: &Value) -> Result<Value> {
     let i = if get(p, "index").is_none() { s.active } else { req_index("file.close", p, "index")? };
     let Some(ds) = s.docs.get(i) else { return Err(bad("file.close", "no such document")) };
@@ -492,10 +579,16 @@ fn close(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Disabled("file.close".into(), "the document has unsaved changes (pass force: true to discard)".into()));
     }
     let uid = ds.uid;
+    // A branch tab's file is its main file's, which stays open.
+    let reopenable = ds.path.clone().filter(|_| ds.branch_of.is_none());
     cancel_saves(s, uid);
     let active_uid = s.docs.get(s.active).map(|d| d.uid);
     s.remember_view(i);
     s.remove_tabs(|d| d.uid == uid);
+    s.restore_closed(uid);
+    if let Some(path) = reopenable {
+        remember_closed(s, path);
+    }
     // Removing a tab before the active one shifts its index; keep the same document selected.
     s.active = active_uid.and_then(|a| s.docs.iter().position(|d| d.uid == a)).unwrap_or(i.min(s.docs.len().saturating_sub(1)));
     crate::branches::close_tabs(s, uid, None);
@@ -504,6 +597,9 @@ fn close(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tab_order_tests;
+
+#[cfg(test)]
+mod reopen_closed_tests;
 
 /// Ctrl+Tab / Ctrl+Shift+Tab: the next or previous open document, wrapping around.
 fn cycle_doc(s: &mut Session, dir: i64) -> Result<Value> {

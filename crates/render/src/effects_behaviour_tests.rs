@@ -504,6 +504,7 @@ fn exports_include_what_effects_paint_outside_the_layer() {
             false,
         ),
         ("glass stays inside", vec![fx(EffectKind::Glass(figcraft_doc::Glass::default()))], false),
+        ("a shader stays on the layer's pixels", vec![fx(EffectKind::Shader(figcraft_doc::Shader::default()))], false),
     ];
     for (why, effects, grows) in rows {
         let (w, h) = size(effects);

@@ -275,6 +275,52 @@ fn the_presenter_inspects_the_layer_under_the_pointer() {
     assert_eq!(u.app.inspect()["presentOptions"]["inspect"], json!(true));
 }
 
+/// The inspected screen frame fills the area its drawing is clipped to: its outline and the halo
+/// around it are drawn inside that area, not cut away at its edges.
+#[test]
+fn the_inspected_screen_keeps_its_outline_inside_the_screen() {
+    let (mut s, a, _, _) = setup();
+    // On a device, the presented frame draws only into its screen, which the frame fills across.
+    s.execute("proto.settings", &json!({"device": "iPhone 16"})).unwrap();
+    let mut u = Ui::new(s);
+    u.run("proto.present", json!({"start": a}));
+    u.run("proto.presentOptions", json!({"inspect": true}));
+    u.frames(2, Vec::new);
+    let r = rect_of(&presenter(&u)["hotspots"][0]["rect"]);
+    u.frame(vec![egui::Event::PointerMoved(pos2(r.center().x, r.max.y + 30.0))]);
+    assert_eq!(presenter(&u)["inspected"], json!(a));
+    let out = u.frame_output(vec![]);
+    let shown = out.shapes.iter().any(|c| match &c.shape {
+        egui::Shape::Rect(x) => x.stroke.width == 1.5 && x.rect.width() > c.clip_rect.width() - 20.0 && c.clip_rect.contains_rect(x.rect.expand(3.5)),
+        _ => false,
+    });
+    assert!(shown, "the screen-filling layer's outline shows inside the screen");
+}
+
+/// A layer too thin to outline inside the screen's edge (a 2-point line along the top of the
+/// screen) is still outlined, as much of it as the screen shows.
+#[test]
+fn a_thin_layer_along_the_screens_edge_is_still_outlined() {
+    let (mut s, a, _, _) = setup();
+    s.execute("proto.settings", &json!({"device": "iPhone 16"})).unwrap();
+    let line = id(&s.execute("shape.rectangle", &json!({"x": 200, "y": 0, "width": 100, "height": 2, "parent": a})).unwrap());
+    let mut u = Ui::new(s);
+    u.run("proto.present", json!({"start": a}));
+    u.run("proto.presentOptions", json!({"inspect": true}));
+    u.frames(2, Vec::new);
+    // The button's hotspot (20, 20, 120 × 40 in the frame) places the frame on screen.
+    let r = rect_of(&presenter(&u)["hotspots"][0]["rect"]);
+    let k = r.width() / 120.0;
+    u.frame(vec![egui::Event::PointerMoved(pos2(r.min.x + (250.0 - 20.0) * k, r.min.y + (1.0 - 20.0) * k))]);
+    assert_eq!(presenter(&u)["inspected"], json!(line));
+    let out = u.frame_output(vec![]);
+    let shown = out.shapes.iter().any(|c| match &c.shape {
+        egui::Shape::Rect(x) => x.stroke.width == 1.5 && x.rect.expand(1.5).intersect(c.clip_rect).is_positive(),
+        _ => false,
+    });
+    assert!(shown, "the thin layer's outline shows inside the screen");
+}
+
 #[test]
 fn deleting_a_prototype_interaction_removes_the_interaction_not_the_component() {
     let (s, _a, b, btn) = setup();

@@ -70,12 +70,28 @@ pub fn generate(root: &Path) -> bool {
     let ico_path = dir.join("figcraft.ico");
     let _ = std::fs::remove_file(&ico_path);
     ok &= std::fs::write(&ico_path, ico).is_ok();
-    // The lighter trace keeps the scalable theme icon cheap to render.
+    // QtSvg drops a path whose data is over roughly 250 KB. The traced -small.svg is one 459 KB
+    // ink path and renders as a flat silhouette in Qt-based launchers, so the scalable icon wraps
+    // the 512 px render instead.
+    // Qt 5.15's QtSvg reads xlink:href on <image>; newer renderers read href. Keep both.
     let sd = dir.join("hicolor/scalable/apps");
     let _ = std::fs::create_dir_all(&sd);
     let target = sd.join("ai.storyteller.figcraft.svg");
-    let _ = std::fs::remove_file(&target);
-    ok &= std::fs::copy(dir.join("figcraft-small.svg"), &target).is_ok();
+    let png = dir.join("hicolor/512x512/apps/ai.storyteller.figcraft.png");
+    match std::fs::read(&png) {
+        Ok(bytes) => {
+            use base64::Engine as _;
+            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+            let svg = format!(
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" viewBox=\"0 0 512 512\"><image width=\"512\" height=\"512\" href=\"data:image/png;base64,{data}\" xlink:href=\"data:image/png;base64,{data}\"/></svg>\n"
+            );
+            ok &= std::fs::write(&target, svg).is_ok();
+        }
+        Err(error) => {
+            eprintln!("icon: cannot read {}: {error}", png.display());
+            ok = false;
+        }
+    }
     eprintln!("icon: wrote {}", dir.display());
     ok
 }
