@@ -46,6 +46,8 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
     let bar = crate::toolbar::bar_rect(app, ctx);
     let area = Rect::from_min_max(pos2(bar.min.x, bar.min.y - 8.0 - (PALETTE_H + 16.0)), pos2(bar.max.x, bar.min.y - 8.0));
     let mut run: Option<String> = None;
+    // The modifiers on the Enter press that confirmed `run`; a click reads the frame's.
+    let mut run_mods: Option<egui::Modifiers> = None;
     let mut close = false;
     // A row's context menu: it has the keys and the presses on it.
     let menu_open = egui::Popup::is_any_open(ctx);
@@ -63,14 +65,17 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
         app.ui.palette_armed = false;
     }
     // Taken before the search field sees them (it would move its cursor). Shift+F10 opens the
-    // highlighted row's context menu.
-    let (step, open_menu) = if menu_open {
-        (0, false)
+    // highlighted row's context menu; Tab and Shift+Tab move to the next or previous tab.
+    let (step, open_menu, tab_step) = if menu_open {
+        (0, false, 0)
     } else {
         ctx.input_mut(|i| {
             let step = i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) as i64
                 - i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) as i64;
-            (step, i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10))
+            // Shift+Tab first: the plain pattern would also take it.
+            let back = i.count_and_consume_key(egui::Modifiers::SHIFT, egui::Key::Tab) as i64;
+            let tab_step = i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::Tab) as i64 - back;
+            (step, i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10), tab_step)
         })
     };
     egui::Area::new(Id::unique("palette")).fixed_pos(area.min).order(egui::Order::Foreground).show(ctx, |ui| {
@@ -86,15 +91,18 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
                 let inner = bar_w - 16.0;
                 ui.set_width(inner);
                 ui.set_height(PALETTE_H);
+                // Tab switches palette tabs. Keep it out of focus traversal even on the frame we request focus.
+                let filter = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: false };
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut q)
                         .hint_text(tr("Search actions, layers and tools"))
                         .desired_width(inner - 16.0)
                         .font(compact_label_font())
+                        .event_filter(filter)
                         .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(8))),
                 );
                 if !menu_open {
-                    r.request_focus();
+                    ui.memory_mut(|m| m.request_focus_with_filter(r.id, filter));
                 }
                 crate::widgets::select_all_on_focus(ui, &r, &q);
                 // A new search starts again at the first row.
@@ -104,6 +112,11 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
                 ui.add_space(4.0);
                 // Tabs: All, Assets, Plugins & widgets.
                 let tabs = [(PaletteTab::All, tr("All")), (PaletteTab::Assets, tr("Assets")), (PaletteTab::Plugins, tr("Plugins & widgets"))];
+                if tab_step != 0 {
+                    let at = tabs.iter().position(|(tab, _)| *tab == app.ui.palette_tab).unwrap_or(0) as i64;
+                    app.ui.palette_tab = tabs[(at + tab_step).rem_euclid(tabs.len() as i64) as usize].0;
+                    app.ui.palette_hi = 0;
+                }
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
                     for (tab, label) in tabs {
@@ -117,6 +130,8 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
                                 .fill(if active { t.hover } else { Color32::TRANSPARENT })
                                 .corner_radius(CornerRadius::same(6)),
                         );
+                        // Read out as a tab, the one shown selected (Tab moves between them).
+                        crate::a11y::tab(&resp, label, active);
                         if resp.clicked() {
                             app.ui.palette_tab = tab;
                             app.ui.palette_hi = 0;
@@ -162,8 +177,16 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
                 if let Some(id) = pending.and_then(|row| row.key.strip_prefix("command:")) {
                     super::preview_matching(app, ui.ctx(), id);
                 }
-                if run.is_none() && !menu_open && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                // The modifiers held on Enter's press: they may be let go before the frame ends.
+                let enter = ui.input(|i| {
+                    i.events.iter().find_map(|e| match e {
+                        egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. } => Some(*modifiers),
+                        _ => None,
+                    })
+                });
+                if run.is_none() && !menu_open && enter.is_some() {
                     run = sections.iter().flat_map(|(_, rows)| rows).nth(hi).map(|row| row.key.clone());
+                    run_mods = enter;
                 }
             });
     });
@@ -178,7 +201,12 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
     }
     if let Some(key) = run {
         app.ui.palette = None;
-        run_action(app, &key);
+        // Option (macOS) or Ctrl held while confirming a component swaps the selected instance.
+        let m = run_mods.unwrap_or_else(|| ctx.input(|i| i.modifiers));
+        let swap = if crate::shortcuts::platform() == figcraft_engine::keymap::Platform::Mac { m.alt } else { m.ctrl };
+        if !(swap && swap_selected(app, &key)) {
+            run_action(app, &key);
+        }
         return;
     }
     app.ui.palette = if close { None } else { Some(q) };
@@ -286,6 +314,23 @@ pub(crate) fn run_action(app: &mut FigApp, key: &str) {
             app.run("style.apply", json!({ "style": style }));
         }
     }
+}
+
+/// Swap the one selected instance to the local component a `component:<node>` row names, in place
+/// (one undo step). False when the row is no local component or the selection no single instance:
+/// the row then runs as usual.
+fn swap_selected(app: &mut FigApp, key: &str) -> bool {
+    let Some(n) = key.strip_prefix("component:").and_then(|n| n.parse::<u64>().ok()) else { return false };
+    let Ok(doc) = app.session.doc() else { return false };
+    let &[id] = app.session.selection().as_slice() else { return false };
+    if !doc.node(id).is_some_and(|node| matches!(node.kind, figcraft_doc::NodeKind::Instance { .. })) {
+        return false;
+    }
+    // Dev Mode refuses it with its notice; still handled, so the row doesn't insert instead.
+    if !super::dev_mode_refuses(app, "instance.swap") {
+        app.run("instance.swap", json!({ "ids": [id.0], "component": n }));
+    }
+    true
 }
 
 /// What a command row's context menu does to the command's shortcut.

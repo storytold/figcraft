@@ -2245,7 +2245,11 @@ most when it can't be reached).
   its name when one layer on each side has it. The default variant (`instance.create` with a set, the Assets
   thumbnail) is the one in the set's top-left corner; `component.editProperty {name, default}`
   moves the chosen variant there, `{name, index}` reorders variant properties (the variants'
-  names follow). `component.properties` on a set reports `conflicts`: variants sharing one
+  names follow). The same `{name, index}` moves a boolean, text, instance swap or slot
+  property: `index` is its zero-based place among those properties only (variant properties stay
+  listed first), every variant of a set and every instance take the new order, and an `index`
+  alone changes nothing but the order. When a variant property has the same name, `name` means
+  the variant one unless `shared: true` is given. `component.properties` on a set reports `conflicts`: variants sharing one
   combination of values, and `malformed`: variants whose name isn't a list of `Property=Value`
   pairs (such as `Busy`) or that names a property twice, whose values can't be chosen until they
   are renamed. Deleting the last variant property names every variant `Default`. A set with
@@ -3408,7 +3412,10 @@ ask for other permissions); `plugin.directory.publish {path | plugin, server}` a
 
 `component.playground {id?, properties? {name: value}, language?, path?, scale?}` tries a component
 with other variant, boolean, text (and instance-swap) property values on a copy and returns its
-properties with their values, its code and, with `path`, a PNG of it. The document doesn't change.
+properties with their values, its code and, with `path`, a PNG of it. A slot takes the id of a
+component or component set in the file to fill it with one instance of it (a set's default variant),
+or `null` (or `""`) to leave it empty; a slot left out shows the main's default content, and an id
+that isn't a component is refused. The document doesn't change.
 
 `style.bind {style, field, variable?}` binds a variable inside a shared style (no `variable`:
 unbinds): `fill` or `fills/<i>/color` and `fills/<i>/stops/<j>/color` on a paint style,

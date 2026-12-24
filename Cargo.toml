@@ -141,6 +141,10 @@ skrifa = "0.47"
 harfrust = "0.13"
 unicode-bidi = "0.3"
 unicode-segmentation = "1.13"
+# The Unicode script and emoji presentation of a character a font lacks (`fonts::fallback_kind`):
+# both already in the lock through the shaper's dependencies, MIT or Apache-2.0.
+unicode-script = "0.5"
+unicode-properties = { version = "0.1", default-features = false, features = ["emoji"] }
 # Line breaks between the words of Thai, Lao, Khmer and Burmese, which are written without spaces
 # (#1219): ICU4X's line segmenter with its compiled data (pure Rust, Unicode-3.0 like the icu_*
 # crates already in the lock, whose version it matches). figcraft-text picks the dictionaries, or
@@ -271,6 +275,9 @@ winit = { git = "https://github.com/storytold/winit.git", rev = "60d49bec0ab21a0
 # craft-libs' vendored krilla 0.8.2: decoded PNGs are capped at 1 GiB and reserved fallibly, and a
 # panic while drawing unwinds without aborting.
 krilla = { git = "https://github.com/storytold/craft-libs", rev = "d4d1ef7687474a45a8201b3b75aaedfb707306f5" }
+# craft-libs' vendored linesweeper 0.5.0: booleans return on near-degenerate paths that never came back with the
+# crates.io release. A patch, so craft-pathops uses the same copy (#3978).
+linesweeper = { git = "https://github.com/storytold/craft-libs", rev = "d4d1ef7687474a45a8201b3b75aaedfb707306f5" }
 # craft-libs' vendored PDF renderer and the rasteriser it draws with, which craft-pdf's `raster`
 # feature is built against (the PDF export's tests render their files back with it).
 hayro = { git = "https://github.com/storytold/craft-libs", rev = "d4d1ef7687474a45a8201b3b75aaedfb707306f5" }

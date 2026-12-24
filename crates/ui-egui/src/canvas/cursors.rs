@@ -206,17 +206,30 @@ fn arc(c: Pos2, r: f32, a0: f32, a1: f32) -> Vec<Pos2> {
 pub fn paint(painter: &Painter, at: Pos2, glyph: Glyph) {
     match glyph {
         Glyph::Rotate(degrees) => {
-            // An arc bulging away from the box, through the pointer, with an arrowhead at each end.
-            let (dir, r, half) = (degrees.to_radians(), 11.0, 0.8);
-            let c = at - vec2(dir.cos(), dir.sin()) * r;
-            let pts = arc(c, r, dir - half, dir + half);
-            line(painter, &pts);
-            for (end, sign) in [(dir - half, -1.0), (dir + half, 1.0)] {
-                let tip = c + vec2(end.cos(), end.sin()) * r;
-                // Along the arc at its end, pointing onwards.
-                let t = vec2(-end.sin(), end.cos()) * sign;
-                let n = vec2(end.cos(), end.sin());
-                line(painter, &[tip - t * 4.5 + n * 3.5, tip + t * 1.0, tip - t * 4.5 - n * 3.5]);
+            // A quarter turn through the pointer. Draw both light tips before the dark stroke.
+            use std::f32::consts::FRAC_PI_4;
+
+            let dir = degrees.to_radians();
+            let radius = 8.0;
+            let centre = at - vec2(dir.cos(), dir.sin()) * radius;
+            let (a, b) = (dir - FRAC_PI_4, dir + FRAC_PI_4);
+            let curve = arc(centre, radius, a, b);
+            let (tip, back, half) = (2.3_f32, 1.65, 2.55);
+            let length = tip + back;
+            let side = length.hypot(half);
+            for (colour, halo) in [(EDGE, 0.9), (INK, 0.0)] {
+                painter.add(Shape::line(curve.clone(), Stroke::new(1.65 + 2.0 * halo, colour)));
+                // Offset all three edges equally, including the two sloping sides.
+                let reach = tip + halo * side / half;
+                let spread = half + halo * (side + half) / length;
+                for (angle, sign) in [(a, -1.0), (b, 1.0)] {
+                    let normal = vec2(angle.cos(), angle.sin());
+                    let tangent = vec2(-normal.y, normal.x) * sign;
+                    let end = centre + normal * radius;
+                    let base = end - tangent * (back + halo);
+                    let points = vec![end + tangent * reach, base + normal * spread, base - normal * spread];
+                    painter.add(Shape::convex_polygon(points, colour, Stroke::NONE));
+                }
             }
         }
         Glyph::Crosshair => {
