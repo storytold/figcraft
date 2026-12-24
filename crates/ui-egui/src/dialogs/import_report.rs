@@ -6,7 +6,7 @@ use egui::RichText;
 use serde_json::{Value, json};
 
 use crate::FigApp;
-use crate::i18n::{tr, trn, try_tr};
+use crate::i18n::{tr, trf, trn, try_tr};
 use crate::theme::{Tokens, regular};
 
 /// A report stays small even when a damaged input produces many or very long notes.
@@ -38,12 +38,12 @@ impl Report {
     /// a native file's `repairs` are shown by the engine's own message, and an SVG opened without
     /// notes has nothing to report. `params` are the command's, for the file's name.
     pub fn from_result(command: &str, params: &Value, result: &Value) -> Option<Self> {
-        if !matches!(command, "file.open" | "file.openRecent" | "file.import" | "edit.pasteDesignLayers") {
+        if !matches!(command, "file.open" | "file.openRecent" | "file.import" | "edit.pasteDesignLayers" | "edit.pasteCss" | "edit.pasteReplace") {
             return None;
         }
         let warnings = result.get("warnings").and_then(Value::as_array)?;
         // A paste is reported when something was left out or changed, as an import into the page.
-        let pasted = command == "edit.pasteDesignLayers";
+        let pasted = matches!(command, "edit.pasteDesignLayers" | "edit.pasteCss" | "edit.pasteReplace");
         if pasted && warnings.is_empty() {
             return None;
         }
@@ -134,6 +134,10 @@ impl Report {
 /// The stored notes are lower-case fragments; a known note is shown as a sentence, so its first
 /// letter is capitalised here. Other notes (SVG's, say) are shown as they are.
 pub(crate) fn note_text(note: &str) -> String {
+    use figcraft_engine::board_table::{MAX_COLUMNS, MAX_ROWS, csv_truncated_note};
+    if note == csv_truncated_note() {
+        return trf("Only the first {rows} rows and {columns} columns were imported.", &[("rows", &MAX_ROWS), ("columns", &MAX_COLUMNS)]);
+    }
     let translated = |base: &str| try_tr(base).map_or_else(|| base.to_owned(), sentence);
     match note.rsplit_once(" (×") {
         Some((base, count)) if count.strip_suffix(')').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) => {

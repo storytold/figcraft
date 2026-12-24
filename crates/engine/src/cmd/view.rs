@@ -44,10 +44,12 @@ const TOGGLES: &[(&str, Slot, bool)] = &[
     ("view.snapGeometry", |v| &mut v.snap_geometry, true),
     ("view.snapObjects", |v| &mut v.snap_objects, true),
     ("view.snapPixel", |v| &mut v.snap_pixel, true),
+    // A working mode of the file's window, not a View menu item: it ends with the window.
+    ("component.multiEditVariants", |v| &mut v.variant_multi_edit, false),
 ];
 
 /// View toggle `id`: the file's view changes, and the preferences remember a kept one.
-fn toggle(s: &mut Session, p: &Value, id: &str) -> Result<Value> {
+pub(super) fn toggle(s: &mut Session, p: &Value, id: &str) -> Result<Value> {
     let Some(&(_, f, keep)) = TOGGLES.iter().find(|(k, ..)| *k == id) else { return Err(bad(id, "not a View toggle")) };
     let r = flag(s, p, f)?;
     if keep && let Some(on) = r.get("on").and_then(Value::as_bool) {
@@ -73,7 +75,9 @@ const PREF_TOGGLES: &[(&str, PrefRead)] = &[
     ("view.autoHideNavBar", |p| p.nav_bar_auto_hide),
     ("pref.keepTool", |p| p.keep_tool),
     ("pref.shapeColorFromSelection", |p| p.shape_color_from_selection),
+    ("pref.showNewMasks", |p| p.show_new_masks),
     ("pref.highlightHover", |p| p.highlight_on_hover),
+    ("pref.importAssetsAsGroups", |p| p.import_assets_as_groups),
     ("pref.renameDuplicates", |p| p.rename_duplicates),
     ("pref.showDimensions", |p| p.show_dimensions),
     ("pref.numberKeysOpacity", |p| p.number_keys_opacity),
@@ -85,6 +89,7 @@ const PREF_TOGGLES: &[(&str, PrefRead)] = &[
     ("pref.autoSave", |p| p.auto_save),
     ("pref.startOnHome", |p| p.start_on_home),
     ("pref.keepUnsaved", |p| p.keep_unsaved),
+    ("pref.followSpotlight", |p| p.follow_spotlight),
 ];
 
 /// Whether the View or Preferences menu's toggle `id` is on (the menus show a check mark); `None` for a command
@@ -250,6 +255,14 @@ fn pref(s: &mut Session, p: &Value, f: fn(&mut crate::Prefs) -> &mut bool) -> Re
     let slot = f(&mut s.prefs);
     *slot = boolean(p, "on").unwrap_or(!*slot);
     Ok(json!({"on": *slot}))
+}
+
+fn kept_bool_pref(s: &mut Session, p: &Value, cmd: &str, field: fn(&mut crate::Prefs) -> &mut bool) -> Result<Value> {
+    if p.get("on").is_some() && boolean(p, "on").is_none() {
+        return Err(bad(cmd, "`on` must be true or false"));
+    }
+    s.prefs_unsaved = true;
+    pref(s, p, field)
 }
 
 /// Whether `url` is a server address the preferences keep: `ws://` or `wss://`, without a query or
@@ -559,6 +572,53 @@ pub fn specs() -> Vec<CommandSpec> {
             s.prefs.theme = "system".into();
             ok()
         }),
+        spec!(
+            "pref.accentColor",
+            "Accent color",
+            "{color? (green|blue|purple|orange|default, or a hex colour #RRGGBB or #RGB; omit: just read it)} → {color (#RRGGBB), preset (its name, or null for another colour)}: the interface's colour for selection, focus, active tools and primary buttons; the light and dark themes each take a readable shade of it; collaborators' colours are unchanged",
+            false,
+            |s, p| {
+                const CMD: &str = "pref.accentColor";
+                if get(p, "color").is_some() {
+                    let color = req_string(CMD, p, "color")?;
+                    let accent = crate::parse_accent(&color).ok_or_else(|| {
+                        bad(
+                            CMD,
+                            format!(
+                                "`{}` is not a colour: give green, blue, purple, orange, default or a hex colour such as #0D99FF",
+                                color.chars().take(40).collect::<String>()
+                            ),
+                        )
+                    })?;
+                    if accent != s.prefs.accent {
+                        s.prefs.accent = accent;
+                        // Kept at once, like the other preferences a command changes.
+                        s.prefs_unsaved = true;
+                    }
+                }
+                let color = if s.prefs.accent.is_empty() { crate::DEFAULT_ACCENT } else { s.prefs.accent.as_str() };
+                let preset = crate::ACCENT_PRESETS.iter().find(|(_, hex)| *hex == color).map(|(name, _)| *name);
+                Ok(json!({"color": color, "preset": preset}))
+            }
+        ),
+        spec!(
+            "pref.toolForeground",
+            "Share and tool color",
+            "{color? (auto or hex #RRGGBB or #RGB)} → {color}: foreground for Share and active tools; omit to read",
+            false,
+            |s, p| {
+                const CMD: &str = "pref.toolForeground";
+                if get(p, "color").is_some() {
+                    let color = req_string(CMD, p, "color")?;
+                    let ink = crate::prefs::parse_tool_foreground(&color).ok_or_else(|| bad(CMD, "give auto or a hex colour such as #123456"))?;
+                    if ink != s.prefs.tool_foreground {
+                        s.prefs.tool_foreground = ink;
+                        s.prefs_unsaved = true;
+                    }
+                }
+                Ok(json!({"color": if s.prefs.tool_foreground.is_empty() { "auto" } else { &s.prefs.tool_foreground }}))
+            }
+        ),
         spec!("pref.keepTool", "Keep tool selected after use", "{on?}", false, |s, p| pref(s, p, |x| &mut x.keep_tool)),
         spec!(
             "pref.shapeColorFromSelection",
@@ -567,7 +627,13 @@ pub fn specs() -> Vec<CommandSpec> {
             false,
             |s, p| pref(s, p, |x| &mut x.shape_color_from_selection)
         ),
+        spec!("pref.showNewMasks", "Show new masks by default", "{on?}", false, |s, p| {
+            kept_bool_pref(s, p, "pref.showNewMasks", |x| &mut x.show_new_masks)
+        }),
         spec!("pref.highlightHover", "Highlight layers on hover", "{on?}", false, |s, p| pref(s, p, |x| &mut x.highlight_on_hover)),
+        spec!("pref.importAssetsAsGroups", "Import SVG assets as groups", "{on?}", false, |s, p| {
+            kept_bool_pref(s, p, "pref.importAssetsAsGroups", |x| &mut x.import_assets_as_groups)
+        }),
         spec!("pref.renameDuplicates", "Rename duplicated layers", "{on?}", false, |s, p| pref(s, p, |x| &mut x.rename_duplicates)),
         spec!("pref.showDimensions", "Show dimensions on objects", "{on?}", false, |s, p| pref(s, p, |x| &mut x.show_dimensions)),
         spec!("pref.numberKeysOpacity", "Use number keys for opacity", "{on?}", false, |s, p| pref(s, p, |x| &mut x.number_keys_opacity)),
@@ -635,6 +701,13 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("pref.autoSave", "Save files automatically", "{on?}", false, |s, p| pref(s, p, |x| &mut x.auto_save)),
         spec!("pref.startOnHome", "Start on the Home screen", "{on?}", false, |s, p| pref(s, p, |x| &mut x.start_on_home)),
         spec!("pref.keepUnsaved", "Keep unsaved files when quitting", "{on?}", false, |s, p| pref(s, p, |x| &mut x.keep_unsaved)),
+        spec!(
+            "pref.followSpotlight",
+            "Follow when someone spotlights",
+            "{on?}  on (the default), a spotlight someone starts in a live session takes your view and page along; off, they stay where they are and the spotlight's banner offers to follow → {on}",
+            false,
+            |s, p| kept_bool_pref(s, p, "pref.followSpotlight", |x| &mut x.follow_spotlight)
+        ),
         spec!("pref.nudge", "Nudge amount", "{small?, big?}", false, |s, p| {
             s.prefs.nudge_small = num(p, "small").unwrap_or(s.prefs.nudge_small).clamp(0.01, 1000.0);
             s.prefs.nudge_big = num(p, "big").unwrap_or(s.prefs.nudge_big).clamp(0.01, 10000.0);
@@ -722,6 +795,13 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         spec!("libraries.open", "Libraries", "{}", false, |s, _| ui(s, "panel.libraries")),
         spec!(
+            "designSystem.open",
+            "Design system map",
+            "{}  (the Assets panel's view of component.map: which components use which, and those missing documentation)",
+            false,
+            |s, _| ui(s, "panel.designSystem")
+        ),
+        spec!(
             "tool.set",
             "Choose tool",
             "{tool: move|scale|hand|frame|section|slice|rectangle|line|arrow|ellipse|polygon|star|pen|pencil|text|document|comment|annotation|shapeBuilder | on boards: sticky|shape|connector|marker|highlighter|eraser|stamp|mindMap|codeBlock}",
@@ -792,7 +872,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "tool.pencilBrush",
             "Pencil brush",
-            "{preset? (taper|ink|ribbon|bristle|dots|stars|confetti|leaves | null: plain), spacing?, sizeJitter?, rotationJitter?, scatter?, seed?} (the brush new Pencil strokes get; omit `preset` to read it)",
+            "{preset? (taper|ink|ribbon|bristle|dots|stars|confetti|leaves | null: plain), spacing?, sizeJitter?, rotationJitter?, scatter?, seed?, reversed?} (the brush new Pencil strokes get; omit `preset` to read it)",
             false,
             |s, p| {
                 // `null` (unlike a missing preset) clears the brush.
@@ -997,6 +1077,61 @@ mod start_on_home_tests {
     }
 
     #[test]
+    fn tool_foreground_defaults_to_automatic_and_persists_valid_hex() {
+        let mut s = Session::new();
+        let cmd = "pref.toolForeground";
+        assert_eq!(s.execute(cmd, &json!({})).unwrap()["color"], "auto");
+        assert_eq!(s.execute(cmd, &json!({"color": "abc"})).unwrap()["color"], "#AABBCC");
+        assert!(s.prefs_unsaved);
+        s.prefs_unsaved = false;
+        for invalid in [json!("invalid"), json!("#12345678"), json!(false)] {
+            assert!(s.execute(cmd, &json!({"color": invalid})).is_err());
+        }
+        assert!(!s.prefs_unsaved);
+        let saved = serde_json::to_value(&s.prefs).unwrap();
+        assert_eq!(serde_json::from_value::<crate::Prefs>(saved).unwrap().tool_foreground, "#AABBCC");
+        assert_eq!(s.execute(cmd, &json!({"color": "auto"})).unwrap()["color"], "auto");
+        let old: crate::Prefs = serde_json::from_value(json!({"theme": "dark", "tool_foreground": 42})).unwrap();
+        assert!(old.tool_foreground.is_empty());
+        assert_eq!(old.theme, "dark");
+    }
+
+    #[test]
+    fn the_accent_colour_takes_presets_and_hex_and_persists() {
+        let mut s = Session::new();
+        let read = s.execute("pref.accentColor", &json!({})).unwrap();
+        assert_eq!((read["color"].as_str(), read["preset"].as_str()), (Some(crate::DEFAULT_ACCENT), Some("green")), "the built-in green");
+        assert!(!s.prefs_unsaved, "reading it leaves nothing to save");
+        assert_eq!(s.execute("pref.accentColor", &json!({"color": "Blue"})).unwrap()["preset"], "blue");
+        assert!(s.prefs_unsaved, "a change is kept at once");
+        let blue = s.prefs.accent.clone();
+        assert!(!blue.is_empty());
+        // Saved next to the theme and read back.
+        let saved = serde_json::to_value(&s.prefs).unwrap();
+        assert_eq!(saved["accent"], blue.as_str());
+        let back: crate::Prefs = serde_json::from_value(saved).unwrap();
+        assert_eq!(back.accent, blue);
+        // A hex colour, short or long, with or without `#`, in any case.
+        let set = s.execute("pref.accentColor", &json!({"color": "f80"})).unwrap();
+        assert_eq!((set["color"].as_str(), set["preset"].as_str()), (Some("#FF8800"), None));
+        assert_eq!(s.execute("pref.accentColor", &json!({"color": "#0d99ff"})).unwrap()["color"], blue.as_str(), "the blue preset's own value");
+        // Not a colour: refused, and the accent stays.
+        s.prefs_unsaved = false;
+        for junk in [json!("#12345"), json!("teal"), json!("#GGGGGG"), json!(""), json!(5), json!("#0D99FF; x")] {
+            assert!(s.execute("pref.accentColor", &json!({"color": junk})).is_err(), "{junk} is refused");
+        }
+        assert!(s.prefs.accent == blue && !s.prefs_unsaved, "a refused colour leaves nothing to save");
+        // Back to the built-in green: nothing is saved for it, and older settings files read as it.
+        s.execute("pref.accentColor", &json!({"color": "default"})).unwrap();
+        assert!(s.prefs_unsaved, "the reset is kept at once too");
+        assert!(s.prefs.accent.is_empty() && serde_json::to_value(&s.prefs).unwrap().get("accent").is_none());
+        for (saved, want) in [(json!("#0D99FF"), "#0D99FF"), (json!("nonsense"), ""), (json!(7), ""), (json!(null), "")] {
+            let p: crate::Prefs = serde_json::from_value(json!({"theme": "dark", "accent": saved})).unwrap();
+            assert_eq!((p.theme.as_str(), p.accent.as_str()), ("dark", want), "a hand-edited accent costs only itself");
+        }
+    }
+
+    #[test]
     fn keep_unsaved_is_a_checked_preference_that_persists() {
         let mut s = Session::new();
         assert_eq!(super::checked(&s, "pref.keepUnsaved"), Some(false), "off by default, shown unchecked");
@@ -1009,6 +1144,18 @@ mod start_on_home_tests {
         assert_eq!(super::checked(&s, "pref.keepUnsaved"), Some(false));
         let old: crate::Prefs = serde_json::from_value(json!({"theme": "dark"})).unwrap();
         assert!(!old.keep_unsaved);
+    }
+
+    #[test]
+    fn follow_spotlight_refuses_a_bad_value_and_asks_to_be_kept() {
+        let mut s = Session::new();
+        assert!(s.prefs.follow_spotlight, "on by default");
+        for bad in [json!({"on": {}}), json!({"on": "maybe"}), json!({"on": [true]}), json!({"on": null})] {
+            assert!(s.execute("pref.followSpotlight", &bad).is_err(), "{bad}");
+            assert!(s.prefs.follow_spotlight && !s.prefs_unsaved, "{bad} changed nothing");
+        }
+        assert_eq!(s.execute("pref.followSpotlight", &json!({})).unwrap()["on"], false);
+        assert!(s.prefs_unsaved, "a change is kept at once");
     }
 
     #[test]

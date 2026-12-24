@@ -1,8 +1,11 @@
+use figcraft_doc::NodeId;
+
+use crate::theme::compact_label_font;
 use crate::widgets::plugin_tile::{TILE, plugin_tile};
 
 use super::{
     Align2, Color32, CornerRadius, FigApp, Id, MENU, Rect, SEP, Sense, Stroke, StrokeKind, Tokens, Ui, available, i18n, invoke, json, pos2,
-    pretty_shortcut, record_recent, regular, tr, vec2,
+    pretty_shortcut, record_recent, tr, vec2,
 };
 
 /// The Actions palette's tab.
@@ -40,7 +43,7 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
     // Same centre and width as the toolbar pill (it centres on the canvas, not the window),
     // floating 8 px above it. Fixed size: switching tabs never resizes the panel.
     let bar_w = crate::toolbar::bar_width(app);
-    let bar = crate::toolbar::pill_rect(app.canvas.rect, bar_w);
+    let bar = crate::toolbar::bar_rect(app, ctx);
     let area = Rect::from_min_max(pos2(bar.min.x, bar.min.y - 8.0 - (PALETTE_H + 16.0)), pos2(bar.max.x, bar.min.y - 8.0));
     let mut run: Option<String> = None;
     let mut close = false;
@@ -87,7 +90,7 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
                     egui::TextEdit::singleline(&mut q)
                         .hint_text(tr("Search actions, layers and tools"))
                         .desired_width(inner - 16.0)
-                        .font(regular(14.0))
+                        .font(compact_label_font())
                         .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(8))),
                 );
                 if !menu_open {
@@ -107,8 +110,9 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
                         let active = app.ui.palette_tab == tab;
                         // The frame stays on for every tab (transparent when idle) so the
                         // active pill never moves its neighbours.
+                        let color = if active { t.text } else { t.text_secondary };
                         let resp = ui.add(
-                            egui::Button::new(egui::RichText::new(label).size(12.0).color(if active { t.text } else { t.text_secondary }))
+                            egui::Button::new(egui::RichText::new(label).font(compact_label_font()).color(color))
                                 .frame(true)
                                 .fill(if active { t.hover } else { Color32::TRANSPARENT })
                                 .corner_radius(CornerRadius::same(6)),
@@ -181,13 +185,17 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
     let _ = StrokeKind::Inside;
 }
 
-/// The rows a palette tab shows for the query, by section: All has Recents, the commands by menu,
-/// then plugins and widgets; Assets this file's components and styles; Plugins & widgets those.
+/// The rows a palette tab shows for the query, by section: All has the layer the query names by
+/// its id or link ([`layer_row`]), Recents, the commands by menu,
+/// then plugins and widgets; Assets this file's components, its libraries' and its styles; Plugins
+/// & widgets those.
 pub(crate) fn palette_sections(app: &FigApp, q: &str, tab: PaletteTab) -> Vec<(String, Vec<ActionRow>)> {
     let mut out = match tab {
         PaletteTab::All => {
             let recents = app.session.prefs.recent_actions.iter().filter_map(|key| recent_row(app, key, q)).collect();
-            let mut out = vec![(tr("Recents").to_string(), recents)];
+            // A layer's id or link leads, so Enter goes straight to it.
+            let mut out = vec![(tr("Layers").to_string(), layer_row(app, q).into_iter().collect())];
+            out.push((tr("Recents").to_string(), recents));
             out.extend(command_sections(q));
             out
         }
@@ -202,10 +210,52 @@ pub(crate) fn palette_sections(app: &FigApp, q: &str, tab: PaletteTab) -> Vec<(S
     out
 }
 
+/// The id a query is as a whole: `12`, `0:12`, or the link Copy link to selection copies,
+/// `figcraft://node/12`. Text that only ends in a number (`ratio 16:9`) is a search, not an id.
+fn id_query(q: &str) -> Option<NodeId> {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let t = q.trim();
+    let bare = t.strip_prefix(NodeId::LINK_PREFIX).unwrap_or(t);
+    let whole = match bare.split_once(':') {
+        Some((a, b)) => bare.len() == t.len() && digits(a) && digits(b),
+        None => digits(bare),
+    };
+    if whole { t.parse().ok() } else { None }
+}
+
+/// The layer or page a query names by its id ([`id_query`]), when it is on one of this file's
+/// pages: a row that selects it.
+fn layer_row(app: &FigApp, q: &str) -> Option<ActionRow> {
+    let id = id_query(q)?;
+    let doc = app.session.doc().ok()?;
+    let node = doc.node(id)?;
+    // Library copies live outside the pages, the document's root is no layer, and a divider is
+    // no page to open.
+    doc.page_of(id).filter(|page| doc.pages.contains(page))?;
+    if doc.is_divider(id) {
+        return None;
+    }
+    let hint = if node.is_page() { tr("Page") } else { tr("Layer") };
+    Some(ActionRow { key: format!("layer:{}", id.0), label: node.name.clone(), hint: format!("{hint} {}", id.0), tile: None })
+}
+
 /// Run a palette row: `command:<id>`, `plugin:<plugin>/<command>`, `widget:<plugin>`,
-/// `component:<node>` or `style:<id>`.
+/// `component:<node>`, `library:<node>/<library>`, `style:<id>` or `layer:<node>`.
 pub(crate) fn run_action(app: &mut FigApp, key: &str) {
-    if let Some(id) = key.strip_prefix("command:") {
+    if let Some(node) = key.strip_prefix("layer:") {
+        // A page opens; a layer's page opens (as Go to page does, so the page left keeps its
+        // view), then the layer is selected and zoomed to.
+        let Ok(n) = node.parse::<u64>() else { return };
+        let Ok(doc) = app.session.doc() else { return };
+        let Some(page) = doc.page_of(NodeId(n)) else { return };
+        let is_page = page == NodeId(n);
+        if app.session.page().ok() != Some(page) && app.run("page.select", json!({ "id": page.0 })).is_none() {
+            return;
+        }
+        if !is_page && app.run("select.set", json!({ "ids": [n] })).is_some() {
+            app.run("view.zoomSelection", json!({}));
+        }
+    } else if let Some(id) = key.strip_prefix("command:") {
         record_recent(app, key);
         invoke(app, id);
     } else if let Some(rest) = key.strip_prefix("plugin:") {
@@ -216,10 +266,18 @@ pub(crate) fn run_action(app: &mut FigApp, key: &str) {
     } else if let Some(plugin) = key.strip_prefix("widget:") {
         record_recent(app, key);
         app.run("widget.insert", json!({ "plugin": plugin }));
-    } else if let Some(node) = key.strip_prefix("component:") {
+    } else if let Some((node, lib)) = key
+        .strip_prefix("component:")
+        .map(|n| (n, None))
+        .or_else(|| key.strip_prefix("library:").and_then(|rest| rest.split_once('/')).map(|(n, l)| (n, Some(l))))
+    {
+        // One instance at the view's centre; a library's component comes linked to its library.
         if let Ok(n) = node.parse::<u64>() {
             let (cx, cy) = app.session.ds().map(|d| (d.view.cx, d.view.cy)).unwrap_or((0.0, 0.0));
-            app.run("instance.place", json!({ "component": n, "x": cx, "y": cy }));
+            match lib {
+                None => app.run("instance.place", json!({ "component": n, "x": cx, "y": cy })),
+                Some(lib) => app.run("library.place", json!({ "library": lib, "component": n, "x": cx, "y": cy })),
+            };
         }
     } else if let Some(style) = key.strip_prefix("style:") {
         if app.session.selection().is_empty() {
@@ -300,7 +358,7 @@ pub(crate) struct ActionRow {
 /// A section header with its rows.
 fn section(ui: &mut Ui, t: &Tokens, name: &str, rows: impl FnOnce(&mut Ui)) {
     ui.add_space(10.0);
-    ui.painter().text(pos2(ui.min_rect().min.x + 10.0, ui.cursor().min.y + 8.0), Align2::LEFT_TOP, name, regular(12.5), t.text_secondary);
+    ui.painter().text(pos2(ui.min_rect().min.x + 10.0, ui.cursor().min.y + 8.0), Align2::LEFT_TOP, name, compact_label_font(), t.text_secondary);
     ui.add_space(22.0);
     rows(ui);
 }
@@ -310,6 +368,10 @@ fn section(ui: &mut Ui, t: &Tokens, name: &str, rows: impl FnOnce(&mut Ui)) {
 fn draw_row(ui: &mut Ui, t: &Tokens, s: &figcraft_engine::Session, row: &ActionRow, highlighted: bool) -> egui::Response {
     let w = ui.available_width();
     let (r, resp) = ui.allocate_exact_size(vec2(w, 34.0), Sense::click());
+    // Read out as drawn: the label, then the hint (a shortcut, or which layer an id names); the
+    // highlighted row, which Enter runs, is the selected option.
+    let name = if row.hint.is_empty() { row.label.clone() } else { format!("{}, {}", row.label, row.hint) };
+    crate::a11y::list_item(&resp, &name, highlighted);
     // The highlight pill stays inside the row: it never touches the panel's edges.
     let pill = r.shrink2(vec2(4.0, 1.0));
     if highlighted {
@@ -321,8 +383,8 @@ fn draw_row(ui: &mut Ui, t: &Tokens, s: &figcraft_engine::Session, row: &ActionR
         plugin_tile(ui, t, s, &p.manifest, tile);
         label_x = r.min.x + 38.0;
     }
-    ui.painter().text(pos2(label_x, r.center().y), Align2::LEFT_CENTER, &row.label, regular(13.0), t.text);
-    ui.painter().text(pos2(r.max.x - 10.0, r.center().y), Align2::RIGHT_CENTER, &row.hint, regular(11.0), t.text_secondary);
+    ui.painter().text(pos2(label_x, r.center().y), Align2::LEFT_CENTER, &row.label, compact_label_font(), t.text);
+    ui.painter().text(pos2(r.max.x - 10.0, r.center().y), Align2::RIGHT_CENTER, &row.hint, compact_label_font(), t.text_secondary);
     resp
 }
 
@@ -352,6 +414,10 @@ fn command_row(id: &str, label: String) -> ActionRow {
 /// Most rows a search shows (the best matches).
 const MAX_HITS: usize = 60;
 
+/// Commands whose results the palette would discard. Their UI counterparts are
+/// `designSystem.open` for `component.map` and `file.versionHistory` for `version.list`.
+const DATA_ONLY: &[&str] = &["component.map", "version.list"];
+
 /// Commands grouped by top-level menu, filtered by the query. Without one, the menus' items in
 /// catalog order; a search covers every command (the engine's and the UI's own, "Other" for those
 /// no menu lists, except those that need parameters or read like a menu item), best matches first
@@ -370,6 +436,7 @@ pub(crate) fn command_sections(q: &str) -> Vec<(String, Vec<ActionRow>)> {
     let engine = figcraft_engine::all_commands()
         .iter()
         .filter(|c| !figcraft_engine::cmd::needs_params(c.id) || super::ASKED_IN_UI.contains(&c.id))
+        .filter(|c| !DATA_ONLY.contains(&c.id))
         .map(|c| (c.id, c.label));
     let candidates: Box<dyn Iterator<Item = (&str, &str)>> = if ql.is_empty() { Box::new(menu_items) } else { Box::new(menu_items.chain(engine)) };
     let mut seen = std::collections::HashSet::new();
@@ -467,7 +534,7 @@ fn widget_rows(app: &FigApp, q: &str) -> Vec<ActionRow> {
         .collect()
 }
 
-/// This file's components and styles, filtered by the query.
+/// This file's components, its libraries' components and its styles, filtered by the query.
 fn asset_sections(app: &FigApp, q: &str) -> Vec<(String, Vec<ActionRow>)> {
     let ql = q.to_lowercase();
     let Ok(doc) = app.session.doc() else { return Vec::new() };
@@ -485,6 +552,25 @@ fn asset_sections(app: &FigApp, q: &str) -> Vec<(String, Vec<ActionRow>)> {
     if !components.is_empty() {
         out.push((tr("Components").to_string(), components));
     }
+    // The published components of each library enabled for the file (a built-in one only once
+    // enabled), under the library's name; one not read yet, or that now holds another library,
+    // offers none.
+    for l in &doc.libraries.enabled {
+        let Some(Ok(lib)) = app.session.libraries.cached(&l.path) else { continue };
+        if lib.manifest.id != l.id {
+            continue;
+        }
+        let rows: Vec<ActionRow> = lib
+            .manifest
+            .components
+            .iter()
+            .filter(|a| a.published && matches(&ql, &a.name, ""))
+            .map(|a| ActionRow { key: format!("library:{}/{}", a.id.0, l.id), label: a.name.clone(), hint: tr("Component").to_string(), tile: None })
+            .collect();
+        if !rows.is_empty() {
+            out.push((lib.manifest.name.clone(), rows));
+        }
+    }
     if !styles.is_empty() {
         out.push((tr("Styles").to_string(), styles));
     }
@@ -499,7 +585,7 @@ pub(crate) fn recent_row(app: &FigApp, key: &str, q: &str) -> Option<ActionRow> 
         let menu_label = figcraft_engine::catalog::MENU.iter().find(|m| m.id == id);
         let english = menu_label.map(|m| m.label).or_else(|| spec.map(|s| s.label)).unwrap_or(id);
         let label = i18n::command(id, english);
-        if !available(id) || !matches(&ql, &label, &format!("{english} {id}")) {
+        if DATA_ONLY.contains(&id) || !available(id) || !matches(&ql, &label, &format!("{english} {id}")) {
             return None;
         }
         return Some(command_row(id, label.into_owned()));

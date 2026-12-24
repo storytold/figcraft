@@ -40,14 +40,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "style.apply",
             "Apply style",
-            "{ids?, style (id or name), target? (fill|stroke; paint styles), start?, end? (text styles: these chars; while editing text, the selected chars), clip? (animation styles: this clip id; default every clip of the layers)}  a clip taking an animation style takes its kind, duration, delay and easing and follows edits to it",
+            "{ids?, style (id or name), target? (fill|stroke; paint styles), start?, end? (text styles: these chars; while editing, the selected chars or the caret's style run in mixed text), clip? (animation styles: this clip id; default every clip of the layers)}  a clip taking an animation style takes its kind, duration, delay and easing and follows edits to it",
             true,
             apply
         ),
         spec!(
             "style.detach",
             "Detach style",
-            "{ids?, which: fill|stroke|effect|grid|text|animation, start?, end? (text: these chars; while editing text, the selected chars), clip? (animation: this clip id; default every clip of the layers)}",
+            "{ids?, which: fill|stroke|effect|grid|text|animation, start?, end? (text: these chars; while editing, the selected chars or the caret's style run in mixed text), clip? (animation: this clip id; default every clip of the layers)}",
             true,
             detach
         ),
@@ -76,7 +76,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "style.renameFolder",
             "Rename style folder",
-            "{folder (\"Brand/Blog\"), name (\"Brand/News\")} (renames the styles in it)",
+            "{folder (\"Brand/Blog\"), name (\"Brand/News\"), type? (paint|text|effect|grid|animation: only styles of that type)} (renames the styles in it)",
             true,
             rename_folder
         ),
@@ -176,14 +176,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "variable.create",
             "Create variable",
-            "{collection, name, type: color|number|string|boolean, value (default mode) | values {modeName: value}, description?}  a value may also be {alias: variable} (same type); a colour value may also be {alpha: {variable, opacity 0..1}} (that variable's colour with its alpha replaced by the opacity) or {mix: {from, to, t}} (operands {variable: variable} or {literal: colour}; t is 0..1, 0 gives from and 1 to; blended per channel over the stored values, in the document's colour profile, including alpha; converting the profile keeps a mix's ends exact and moves its colours in between slightly), each alone in its object",
+            "{collection, name, type: color|number|string|boolean|easing, value (default mode) | values {modeName: value}, description?}  an easing value is written as an interaction's easing (linear|easeIn|easeOut|easeInOut|easeInBack|easeOutBack|easeInOutBack|gentle|quick|bouncy|slow|{customBezier {x1, y1, x2, y2}}|{customSpring {mass, stiffness, damping}}; proto.interaction.bind binds one to an interaction); a value may also be {alias: variable} (same type); a colour value may also be {alpha: {variable, opacity 0..1}} (that variable's colour with its alpha replaced by the opacity) or {mix: {from, to, t}} (operands {variable: variable} or {literal: colour}; t is 0..1, 0 gives from and 1 to; blended per channel over the stored values, in the document's colour profile, including alpha; converting the profile keeps a mix's ends exact and moves its colours in between slightly), each alone in its object",
             true,
             var_create
         ),
         spec!(
             "variable.set",
             "Set variable value",
-            "{variable, mode? (name or id; default first), value | {alias: variable} (same type, no loops) | {alpha} | {mix} (colour variables; shapes as in variable.create; no loops)}",
+            "{variable, mode? (name or id; default first), value (an easing variable's as in variable.create) | {alias: variable} (same type, no loops) | {alpha} | {mix} (colour variables; shapes as in variable.create; no loops)}",
             true,
             var_set
         ),
@@ -208,7 +208,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "variable.bind",
             "Bind variable",
-            "{ids?, field (fill|stroke (first paint)|fills/<i>/color|strokes/<i>/color|fills/<i>/stops/<j>/color (gradient stops)|effects/<i>/<offsetX|offsetY|radius|startRadius|spread|color|lightAngle|lightIntensity|refraction|depth|dispersion|splay> (glass: `radius` is its frost; intensity, refraction, dispersion and splay in percent)|layoutGrids/<i>/<size|count|gutter|offset>|componentProperties/<name> (instances: boolean/text properties; variant properties take string variables naming a value)|width|height|opacity (percent)|cornerRadius|gap|paddingHorizontal|characters|visible|fontSize…; list indices bottom first), variable (null unbinds)}",
+            "{ids?, field (fill|stroke (first paint)|fills/<i>/color|strokes/<i>/color|fills/<i>/stops/<j>/color (gradient stops)|effects/<i>/<offsetX|offsetY|radius|startRadius|spread|color|lightAngle|lightIntensity|refraction|depth|dispersion|splay> (glass: `radius` is its frost; intensity, refraction, dispersion and splay in percent)|layoutGrids/<i>/<size|count|gutter|offset>|componentProperties/<name> (instances: boolean/text properties; variant properties take string, number or boolean variables naming a value)|width|height|opacity (percent)|cornerRadius|gap|paddingHorizontal|characters|visible|fontSize…; list indices bottom first), variable (null unbinds)}",
             true,
             bind
         ),
@@ -227,9 +227,9 @@ pub fn specs() -> Vec<CommandSpec> {
 pub(crate) type TextTarget = (NodeId, Option<(usize, usize)>);
 
 /// Text layers a text style command acts on, each with the chars it covers (None = the whole
-/// layer): chars `start..end` when given, else the selected chars of the text being edited (when
-/// it is the target), else every targeted layer.
-pub(crate) fn text_targets(cmd: &str, s: &Session, p: &Value) -> Result<Vec<TextTarget>> {
+/// layer): chars `start..end` when given, else the selection or caret's run in the edited text
+/// (when it is the target), else every targeted layer. Resolve runs against the pre-edit document.
+pub(crate) fn text_targets(cmd: &str, s: &Session, p: &Value, doc: &Document) -> Result<Vec<TextTarget>> {
     let at = |k: &str| num(p, k).filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1e12) as usize);
     let (start, end) = (at("start"), at("end"));
     if start.is_some() || end.is_some() {
@@ -237,7 +237,7 @@ pub(crate) fn text_targets(cmd: &str, s: &Session, p: &Value) -> Result<Vec<Text
         return Ok(req_targets(cmd, s, p)?.into_iter().map(|i| (i, Some(range))).collect());
     }
     let given = targets(s, p);
-    if let Some((id, a, b)) = crate::textedit::selected_range(s)
+    if let Some((id, a, b)) = crate::textedit::styling_range_in(s, doc)
         && a < b
         && given == [id]
     {
@@ -362,7 +362,7 @@ fn detach_style(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "style.detach";
     let which = req_string(cmd, p, "which")?;
     if which == "text" {
-        for (i, range) in text_targets(cmd, s, p)? {
+        for (i, range) in text_targets(cmd, s, p, s.doc()?)? {
             let doc = s.doc_mut()?;
             match range {
                 Some((a, b)) => {
@@ -471,7 +471,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let name = style_name(cmd, &req_string(cmd, p, "name")?)?;
     let from = id(p, "from").or_else(|| s.selection().first().copied());
     // A text style made while editing text takes (and links) the selected chars.
-    let range = match (t.as_str(), crate::textedit::selected_range(s)) {
+    let range = match (t.as_str(), crate::textedit::styling_range(s)) {
         ("text", Some((tid, a, b))) if a < b && from.is_none_or(|f| f == tid) && get(p, "value").is_none() => Some((tid, a, b)),
         _ => None,
     };
@@ -594,12 +594,11 @@ fn apply_style(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "style.apply";
     let st = req_string(cmd, p, "style")?;
     let style = s.doc()?.style(&st).cloned().ok_or_else(|| bad(cmd, format!("no style `{st}`")))?;
-    // Text styles go on chars: a range, the selected chars of the edited text, or whole layers.
     if let StyleKind::Text { style: def, paragraph } = &style.kind {
         // A text style is no property of other layers: they're left alone.
         let doc = s.doc()?;
         let targets: Vec<TextTarget> =
-            text_targets(cmd, s, p)?.into_iter().filter(|(i, _)| doc.node(*i).is_some_and(|n| n.kind.text().is_some())).collect();
+            text_targets(cmd, s, p, doc)?.into_iter().filter(|(i, _)| doc.node(*i).is_some_and(|n| n.kind.text().is_some())).collect();
         if targets.is_empty() {
             return Err(bad(cmd, "a text style goes on text layers"));
         }
@@ -669,7 +668,7 @@ fn bind_style(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
     };
     let doc = s.doc_mut()?;
-    let idx = doc.styles.iter().position(|x| x.id == st || x.name == st).ok_or_else(|| bad(cmd, "no such style"))?;
+    let idx = doc.style_index(&st).ok_or_else(|| bad(cmd, "no such style"))?;
     if doc.styles.get(idx).is_some_and(|x| crate::library::is_remote_style(doc, &x.id)) {
         return Err(EngineError::Disabled(cmd.into(), crate::library::READ_ONLY.into()));
     }
@@ -715,7 +714,7 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "style.update";
     let st = req_string(cmd, p, "style")?;
     let doc = s.doc_mut()?;
-    let idx = doc.styles.iter().position(|x| x.id == st || x.name == st).ok_or_else(|| bad(cmd, "no such style"))?;
+    let idx = doc.style_index(&st).ok_or_else(|| bad(cmd, "no such style"))?;
     if doc.styles.get(idx).is_some_and(|x| crate::library::is_remote_style(doc, &x.id)) {
         return Err(EngineError::Disabled(cmd.into(), crate::library::READ_ONLY.into()));
     }
@@ -785,7 +784,7 @@ fn style_name(cmd: &str, name: &str) -> Result<String> {
 
 /// The index of local style `st` (id or name); library styles are read-only.
 fn local_style_index(doc: &Document, cmd: &str, st: &str) -> Result<usize> {
-    let idx = doc.styles.iter().position(|x| x.id == st || x.name == st).ok_or_else(|| bad(cmd, format!("no style `{st}`")))?;
+    let idx = doc.style_index(st).ok_or_else(|| bad(cmd, format!("no style `{st}`")))?;
     match doc.styles.get(idx) {
         Some(x) if crate::library::is_remote_style(doc, &x.id) => Err(EngineError::Disabled(cmd.into(), crate::library::READ_ONLY.into())),
         _ => Ok(idx),
@@ -856,10 +855,20 @@ fn rename_folder(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "style.renameFolder";
     let from = style_name(cmd, &req_string(cmd, p, "folder")?)?;
     let to = style_name(cmd, &req_string(cmd, p, "name")?)?;
+    let kind = string(p, "type");
+    if let Some(k) = &kind
+        && !["paint", "text", "effect", "grid", "animation"].contains(&k.as_str())
+    {
+        return Err(bad(cmd, format!("unknown style type `{k}`")));
+    }
     let doc = s.doc_mut()?;
     let prefix = format!("{from}/");
     let inside: Vec<usize> = (0..doc.styles.len())
-        .filter(|i| doc.styles.get(*i).is_some_and(|x| x.name.starts_with(&prefix) && !crate::library::is_remote_style(doc, &x.id)))
+        .filter(|i| {
+            doc.styles.get(*i).is_some_and(|x| {
+                x.name.starts_with(&prefix) && kind.as_deref().is_none_or(|k| x.kind.type_name() == k) && !crate::library::is_remote_style(doc, &x.id)
+            })
+        })
         .collect();
     if inside.is_empty() {
         return Err(bad(cmd, format!("no styles in folder `{from}`")));
@@ -1282,6 +1291,8 @@ fn var_value(cmd: &str, vars: &Variables, kind: VariableType, for_id: Option<&Va
         VariableType::Number => VariableValue::Number(f64_of(v).ok_or_else(|| bad(cmd, "invalid value"))?),
         VariableType::String => VariableValue::String(v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())),
         VariableType::Boolean => VariableValue::Boolean(v.as_bool().ok_or_else(|| bad(cmd, "invalid value"))?),
+        // As an interaction's `easing` is written: a preset name or a custom curve.
+        VariableType::Easing => VariableValue::Easing(serde_json::from_value(v.clone()).map_err(|_| bad(cmd, "invalid value: an easing"))?),
     })
 }
 
@@ -1289,7 +1300,7 @@ fn var_value(cmd: &str, vars: &Variables, kind: VariableType, for_id: Option<&Va
 /// then `value` for the modes left, then its type's default). Every value is checked before the
 /// variable exists (alias targets, calculation operands, the 32-variable limit), so a refused one
 /// leaves nothing behind.
-fn var_create(s: &mut Session, p: &Value) -> Result<Value> {
+pub(super) fn var_create(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "variable.create";
     let c = req_string(cmd, p, "collection")?;
     let name = req_string(cmd, p, "name")?;
@@ -1298,7 +1309,8 @@ fn var_create(s: &mut Session, p: &Value) -> Result<Value> {
         "number" | "float" => VariableType::Number,
         "string" => VariableType::String,
         "boolean" | "bool" => VariableType::Boolean,
-        _ => return Err(bad(cmd, "type: color|number|string|boolean")),
+        "easing" => VariableType::Easing,
+        _ => return Err(bad(cmd, "type: color|number|string|boolean|easing")),
     };
     let doc = s.doc_mut()?;
     let coll = doc.variables.collection(&c).cloned().ok_or_else(|| bad(cmd, "no such collection"))?;
@@ -1397,6 +1409,29 @@ pub fn apply_bindings(doc: &mut Document) {
 pub fn apply_bindings_to(doc: &mut Document, only: Option<&std::collections::BTreeSet<NodeId>>) {
     apply_bindings_matching(doc, only, |field| field != "background");
     apply_page_backgrounds(doc, only);
+    apply_interaction_bindings(doc, only);
+}
+
+/// Interactions whose duration, delay or easing is bound to a variable take its value in the modes
+/// of the layer that holds them (a prototype's mode change re-times its animations).
+pub(crate) fn apply_interaction_bindings(doc: &mut Document, only: Option<&std::collections::BTreeSet<NodeId>>) {
+    let has = |n: &Node| n.interactions.iter().any(|it| !it.bound.is_empty());
+    let bound: Vec<NodeId> = match only {
+        Some(ids) => ids.iter().copied().filter(|i| doc.node(*i).is_some_and(has)).collect(),
+        None => doc.nodes().filter(|n| has(n)).map(|n| n.id).collect(),
+    };
+    for id in bound {
+        let modes = doc.modes_for(id);
+        let Some(mut its) = doc.node(id).map(|n| n.interactions.clone()) else { continue };
+        let mut changed = false;
+        for it in &mut its {
+            changed |= it.resolve_bound(&doc.variables, &modes);
+        }
+        // Only a change is written: the layer stays shared with the undo snapshots otherwise.
+        if changed && let Ok(n) = doc.get_mut(id) {
+            n.interactions = its;
+        }
+    }
 }
 
 /// Pages whose background is bound to a colour variable (#2343) show its value in the page's own
@@ -1797,8 +1832,8 @@ fn apply_bindings_matching(doc: &mut Document, only: Option<&std::collections::B
                 VariableValue::Number(x) => json!(x),
                 VariableValue::String(x) => json!(x),
                 VariableValue::Boolean(b) => json!(b),
-                // Resolved values are plain, so these never occur here.
-                VariableValue::Alias(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => continue,
+                // Resolved values are plain, so these never occur here; no layer field takes an easing.
+                VariableValue::Easing(_) | VariableValue::Alias(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => continue,
             };
             sets.insert(field, jv);
         }

@@ -16,7 +16,9 @@ pub(crate) const TOGGLE_NOTES: &[(&str, &str, &str)] = &[
     ("view.snapGeometry", tr_noop("Snap to geometry on"), tr_noop("Snap to geometry off")),
     ("view.snapObjects", tr_noop("Snap to objects on"), tr_noop("Snap to objects off")),
     ("view.snapPixel", tr_noop("Snap to pixel grid on"), tr_noop("Snap to pixel grid off")),
+    ("component.multiEditVariants", tr_noop("Editing matching layers in all variants"), tr_noop("Editing one variant at a time")),
     ("pref.liveDrag", tr_noop("Redraw layers while dragging on"), tr_noop("Redraw layers while dragging off: only the outline moves")),
+    ("pref.followSpotlight", tr_noop("Following spotlights on"), tr_noop("Following spotlights off: your view stays when someone spotlights")),
 ];
 
 impl FigApp {
@@ -136,8 +138,10 @@ impl FigApp {
         }
     }
 
-    /// Show command `id`'s error. One that needs a selection is quietly ignored with nothing
-    /// selected (automation still gets the error).
+    /// Show command `id`'s error: the toast in the UI language ([`FigApp::toast_engine`]), the last
+    /// error and the notifications (which the control channel reports) and the log in the engine's
+    /// English. One that needs a selection is quietly ignored with nothing selected (automation
+    /// still gets the error).
     pub(crate) fn failed(&mut self, id: &str, e: &figcraft_engine::EngineError) {
         if e.is_nothing_selected() {
             return;
@@ -145,7 +149,8 @@ impl FigApp {
         let msg = e.to_string();
         // A plugin's failure text may carry CR or terminal controls: log it escaped.
         log::warn!("{id}: {}", msg.escape_debug());
-        self.show_error(msg);
+        self.toast_engine(e);
+        self.ui.last_error = Some(msg);
     }
 
     /// Show an error as a toast, kept as the last error.
@@ -239,10 +244,14 @@ impl FigApp {
                     if let Some(id) = r.data.get("id").and_then(figcraft_engine::params::id_of)
                         && let Err(e) = figcraft_engine::board::edit_text(&mut self.session, id)
                     {
-                        self.toast(e.to_string());
+                        self.toast_engine(&e);
                     }
                 }
                 "document.editSource" => self.edit_document_source(),
+                #[cfg(not(target_arch = "wasm32"))]
+                "agent.renameLayers" => crate::rename_layers::start(self, &r.data),
+                #[cfg(not(target_arch = "wasm32"))]
+                "agent.generateVector" => crate::generate_vector::start(self, &r.data),
                 // A document's variable link (`document.followLink`): the engine found the variable.
                 "variable.open" => {
                     if let (Some(c), Some(id)) = (r.data["collection"].as_str(), r.data["id"].as_str()) {
@@ -281,6 +290,11 @@ impl FigApp {
                     self.ui.open_left_panel();
                     self.ui.versions = Default::default();
                 }
+                "panel.moreShapes" => {
+                    self.ui.left_tab = LeftTab::Shapes;
+                    self.ui.open_left_panel();
+                    self.ui.versions = Default::default();
+                }
                 "panel.versionHistory" => versions::open(self),
                 "view.versionCompare" => {
                     self.ui.version_compare = Some(crate::version_compare::CompareView::requested(&r.data));
@@ -292,6 +306,13 @@ impl FigApp {
                     self.ui.left_tab = LeftTab::Assets;
                     self.ui.open_left_panel();
                     self.ui.libraries = true;
+                    self.ui.design_map = false;
+                }
+                "panel.designSystem" => {
+                    self.ui.left_tab = LeftTab::Assets;
+                    self.ui.open_left_panel();
+                    self.ui.libraries = false;
+                    self.ui.design_map = true;
                 }
                 "home" => self.ui.home = true,
                 "home.templates" => {
@@ -348,6 +369,7 @@ impl FigApp {
                         self.ui.home = false;
                         let mut pane = present::Pane::new(start, &self.session);
                         pane.window = r.data.get("window").and_then(Value::as_bool).unwrap_or(false);
+                        pane.set_follow(r.data.get("follow").and_then(Value::as_bool).unwrap_or(false));
                         self.ui.preview = Some(pane);
                     }
                 }
@@ -393,6 +415,7 @@ impl FigApp {
                         // Crop mode takes the canvas: an open colour picker would edit the same paint.
                         self.ui.picker = None;
                         self.ui.crop = target;
+                        self.ui.crop_ratio = None;
                     }
                 }
                 "canvas.renameLabel" => {
@@ -464,11 +487,13 @@ impl FigApp {
         crate::control::background(self, ctx);
         self.restore.main_was = self.session.ds().ok().map(|d| d.uid);
         // What happened in a live session (the network woke us for it).
+        let panels = plugins_ui::panel_windows_now(self);
         if self.session.live_poll() {
             if let Some(m) = self.session.message.take() {
                 self.toast(live::failure_text(&m));
             }
             self.background_done(ctx);
+            plugins_ui::wake_detached_panels(self, ctx, &panels);
         }
         // A pass applies others' batches for a limited time: the rest come next frame.
         if self.session.live_backlog() {
@@ -484,6 +509,7 @@ impl FigApp {
         updates_ui::tick(self, ctx);
         crate::plugins_ui::check_updates(self, ctx);
         crate::assets_panel::refresh_libraries(self, ctx);
+        crate::assets_panel::forget_moved_publish_choices(self, ctx);
         // The timer music follows a pause, stop or 0:00 that arrived while the window is hidden;
         // it asks to be woken when the soonest timer runs out.
         crate::timer_music::sync(self, ctx);

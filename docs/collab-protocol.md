@@ -8,7 +8,7 @@ embeds, invite links, document sync end to end (several apps edit one file), liv
 selections, avatars and follow. **Step 3 is implemented**: per-user undo and redo, rejection
 handling and offline queueing with reconnect (`crates/collab`, wired into the engine's live
 session and the transport). **Step 4 is implemented**: the browser build joins sessions a desktop
-app hosts and publishes files to a server, and `figcraft://` invite links open the app and join. Styles, variables, collections,
+app hosts and publishes files to a server, and `figcraft://` invite links open the app's Join dialog. Styles, variables, collections,
 modes and comments created in a session take ids from their creator's id space, and others' text
 carets, cursor chat and spotlights show live (see Presence). **Step 5 is implemented**: the
 standalone `figcraft-server` (`apps/figcraft-server`, running it: [`server.md`](server.md)) keeps
@@ -543,7 +543,7 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   With another document in front (or before the welcome arrives), cursors show in page
   coordinates on whatever page you look at and nothing is outlined.
 - Colours and names: the host hands out the first free colour of an eight-colour palette and
-  "Guest N" to people without a name (Preferences ▸ Your name, `pref.userName`; also in the Share
+  "Guest N" to people without a name (Preferences ▸ Collaboration ▸ Your name, `pref.userName`; also in the Share
   popover and the Join dialog; a desktop start arrives named unless you have set one, because it
   takes the system account's name into that preference). Clearing it goes back to "Guest N" as
   before, with one exception worth knowing: clearing is not a lasting choice - the next desktop
@@ -1015,8 +1015,9 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   After the fetch, a file that has detached instances of the library's components sends
   `reportDetached` with its counts; the server keeps them beside the file's usage report (in the
   same `usage.json` entry, capped the same way) and answers `detached` with them. It sends
-  `reportInserted` the same way with the instances it has inserted (placed, pasted or duplicated;
-  not those nested in another instance). What either total grows past that file's highest counts
+  `reportInserted` the same way with the instances it has inserted (placed, pasted or duplicated,
+  not those nested in another instance; an instance swapped to a component, or one added to an
+  instance's slot, which counts the added component and not the one holding the slot). What either total grows past that file's highest counts
   in the current week, a Monday at 00:00 UTC, over all files (`actions.json`, a year of weeks,
   capped), and `actions` answers with those weeks. A file that holds copies of the library's
   styles or variables sends `reportAssets` with how many of its layers use each (at most 250 of
@@ -1053,7 +1054,8 @@ installing: [`plugins.md`](plugins.md#plugin-directories)):
 - **Who the client is.** The hub knows each connection by its client's address: the socket's peer,
   or behind the configured reverse proxy (`trusted_proxy`) the last address of its
   `X-Forwarded-For`; an IPv6 address counts by its /64. The transport caps connections per address
-  (counted once the WebSocket handshake names the client); the server's backend refuses blocked
+  (counted once the WebSocket handshake names the client, and a direct client's connections still
+  in their handshakes, with the same cap); the server's backend refuses blocked
   addresses and limits new connections, messages and publishes per address with token buckets in a
   table of at most 10,000 addresses. A connection opened with the server key is exempt.
 - **Publishing without the key.** `OpenHosting` then `Admin publish`: the server checks the
@@ -1084,21 +1086,24 @@ installing: [`plugins.md`](plugins.md#plugin-directories)):
 *Built* (opening invite links):
 
 - The desktop app takes an invite link on its command line (`figcraft "figcraft://join?…"`): once
-  the window is up it joins (`collab.join`); a link it can't use opens the Join dialog with the
-  link and the reason. Other arguments are files, as paths or `file://` URLs.
+  the window is up the Join dialog opens with the link filled in, and the app joins
+  (`collab.join`) only when the person confirms with Join or Enter, since a page or a message can
+  also open such a link. Other arguments are files, as paths or `file://` URLs.
 - **Windows**: the app registers itself per user as the opener of `figcraft://` under
   `HKEY_CURRENT_USER\Software\Classes\figcraft` (no administrator rights): the scheme, its icon
-  and `"<figcraft.exe>" "%1"`. Preferences ▸ **Open invite links in FigCraft** (and
+  and `"<figcraft.exe>" "%1"`. Preferences ▸ Collaboration ▸ **Open invite links in FigCraft** (and
   `collab.registerLinks {on?}`) turns it on or off; it defaults to on for installed builds, which
   register on first run, and off for builds from source (inside a Cargo build directory, or debug
   builds), which leave any registration alone. Turning it off removes only this copy's
   registration. The registry sits behind a trait, so tests use a fake.
-- **macOS**: the bundle declares the scheme (`CFBundleURLTypes`), so links open FigCraft; the
-  link itself arrives as an Apple Event, which the windowing layer doesn't pass on yet, so the app
-  opens without joining (paste the link) until it does.
+- **macOS**: the bundle declares the scheme (`CFBundleURLTypes`), so links open FigCraft. The
+  link arrives as a GetURL ('GURL') Apple event rather than on the command line, both at launch
+  and to the app already running; `fmv-macos-events` (0.2) hands it over and the link goes where
+  a link on the command line goes (#960).
 - **Linux and FreeBSD**: the desktop entry declares `x-scheme-handler/figcraft` and passes URLs
-  (`%U`); the app joins from its command line.
-- An app that is already running doesn't receive the link: a second window starts and joins.
+  (`%U`); the app takes the link from its command line.
+- On Windows and Linux an app that is already running doesn't receive the link: a second window
+  starts and shows the Join dialog. On macOS the running app receives it and shows the dialog.
 
 ## Offline and reconnect
 
@@ -1274,7 +1279,7 @@ chooses to share on the network; the default is the invite link with a random to
    resuming connection), followed by client-scoped ids for document-level objects and remote text
    carets on the canvas.
 4. **Browser client** (WebSocket through `web-sys`). **Done** (the web build joins
-   desktop-hosted sessions and publishes files to a server, #917; `figcraft://` links open the desktop app and join).
+   desktop-hosted sessions and publishes files to a server, #917; `figcraft://` links open the desktop app's Join dialog).
 5. **Standalone `figcraft-server`** with persistence, compaction, share links and permissions.
    **Done** (`apps/figcraft-server` on the shared hub; edit and view links, the server key,
    publishing from the app; see [`server.md`](server.md)), followed by open hosting for a public

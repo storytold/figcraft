@@ -15,7 +15,7 @@ use figcraft_doc::color::{BlendMode, Color, ColorProfile};
 use figcraft_doc::geom::Affine;
 use figcraft_doc::{
     AnnotationCategory, Ballots, BoardTimer, Comment, DesignReview, DevSnapshot, Document, FileKind, FontRecord, ImagePreset, Libraries, Node,
-    NodeId, NodeKind, Shared, Style, Variables, VectorNetwork, Vote, VoteRecord,
+    NodeGuid, NodeId, NodeKind, Shared, Style, Variables, VectorNetwork, Vote, VoteRecord,
 };
 use serde::de::{DeserializeSeed, Error as DeError, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -378,6 +378,8 @@ impl NodeAccumulator {
         let (kind, vector_ref) = build_full_kind(self.kind_type, self.kind_network, self.vector_ref, self.kind_extra)?;
         let mut node = Node::new(id, kind, name, 0.0, 0.0);
         // Reset kind-specific Node::new presets back to Node's serde defaults before applying fields.
+        // The token `Node::new` made is not the layer's: a file without one reads as no token.
+        node.guid = NodeGuid::ZERO;
         node.width = width;
         node.height = height;
         node.parent = self.parent.flatten();

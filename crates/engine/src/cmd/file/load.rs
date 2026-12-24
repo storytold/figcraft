@@ -485,8 +485,13 @@ pub(crate) fn load_fig(bytes: &[u8], name: &str) -> Option<Result<figcraft_forma
 
 /// A `.fig` read (`None` when `bytes` are not one) for layers pasted from the clipboard, whose mains keep their Figma identity so
 /// instances pasted later can link to them.
-pub(crate) fn load_fig_pasted(bytes: &[u8], name: &str) -> Option<Result<figcraft_format::Loaded>> {
-    let r = figcraft_format::fig::try_import_pasted(bytes, name)?;
+pub(crate) fn load_fig_pasted(
+    bytes: &[u8],
+    name: &str,
+    image: &dyn Fn(&str) -> Option<Vec<u8>>,
+    renditions: &figcraft_format::rest::SourceRenditions,
+) -> Option<Result<figcraft_format::Loaded>> {
+    let r = figcraft_format::fig::try_import_pasted_with_renditions(bytes, name, image, renditions)?;
     Some(r.map_err(|e| EngineError::Other(e.to_string())).map(|(mut doc, warnings)| {
         link_instances(&mut doc, true);
         installed_fonts_first();
@@ -741,8 +746,10 @@ fn font_report_with_families(doc: &Document, installed: &[String]) -> Value {
         })
         .collect::<Vec<_>>();
     let missing = entries.iter().filter(|v| v.get("available") == Some(&Value::Bool(false))).count();
+    let fallbacks = crate::fonts::fallback_chars(doc);
+    let fallback_chars: Vec<Value> = fallbacks.found.iter().map(crate::fonts::Fallback::to_json).collect();
     json!({"total": entries.len(), "missing": missing, "embeddedFontFiles": 0,
-        "fontLicenseNotices": 0, "fonts": entries,
+        "fontLicenseNotices": 0, "fonts": entries, "fallbackChars": fallback_chars, "fallbackCharsComplete": fallbacks.complete,
         "externalPenpotFontRefs": external_fonts})
 }
 

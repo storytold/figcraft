@@ -1,6 +1,6 @@
 use super::handles::{
-    SNAP_PX, handle_at, held_sides, in_quad, label_at, locked_in, on_corner_square, paints_below, resized_box, scale_factor, selection_box,
-    selection_frame, shape_hint, shared_rotation_degrees,
+    SNAP_PX, handle_at, handle_point, held_sides, in_quad, label_at, locked_in, on_corner_square, paints_below, resized_box, scale_factor,
+    selection_box, selection_frame, shape_hint, shared_rotation_degrees,
 };
 use super::{
     Affine, ArcHandle, ArcHint, Cursor, Document, Gesture, Guide, Handle, ImageScaleMode, LayoutMode, NodeId, NodeKind, PaintKind, Point,
@@ -9,7 +9,7 @@ use super::{
 };
 
 impl Session {
-    pub(super) fn move_down(&mut self, ev: &PointerEvent) -> Result<()> {
+    pub(super) fn move_down(&mut self, ev: &PointerEvent, displayed: Option<&Document>) -> Result<()> {
         let ds = self.ds()?;
         let (doc, sel, page) = (ds.doc.clone(), ds.selection.clone(), ds.page);
         // Clicking outside the text being edited ends editing.
@@ -49,7 +49,7 @@ impl Session {
             self.tool.overlay.shape = shape_hint(&doc, id, handle, ev.zoom);
             return Ok(());
         }
-        if let Some(h) = handle_at(&doc, &sel, ev.p(), ev.zoom).filter(|_| edits) {
+        if let Some(h) = handle_at(displayed.unwrap_or(&doc), &sel, ev.p(), ev.zoom).filter(|_| edits) {
             let ids = roots(&doc, &sel);
             if let Handle::Rotate(_) = h {
                 let Some(b) = selection_box(&doc, &ids) else { return Ok(()) };
@@ -67,6 +67,9 @@ impl Session {
             let Some(frame) = selection_frame(&doc, &ids) else { return Ok(()) };
             let single = ids.len() == 1;
             self.begin_interaction(if self.tool.tool == ToolId::Scale { "Scale" } else { "Resize" })?;
+            if self.tool.tool == ToolId::Scale {
+                self.tool.scale_gesture = self.tool.scale_gesture.wrapping_add(1);
+            }
             self.tool.gesture = Gesture::Resize {
                 start: ev.p(),
                 r: Box::new(ResizeStart { nodes, frame, single, handle: h }),
@@ -197,13 +200,7 @@ impl Session {
                     }
                     return Ok(());
                 }
-                let mut targets = Targets::gather(&doc, page, &ids);
-                // A copy dragged out with Alt snaps to the layers it came from too (they stay put).
-                if ev.alt
-                    && let Some(b) = targets.moving
-                {
-                    targets.add_box(b);
-                }
+                let targets = Targets::gather(&doc, page, &ids);
                 if let Err(e) = self.begin_interaction(if ev.alt { "Duplicate" } else { "Move" }) {
                     if deselect.is_some() {
                         self.set_selection(without_target());
@@ -252,13 +249,10 @@ impl Session {
         let mut g = std::mem::take(&mut self.tool.gesture);
         // Alt makes a move a copy whenever it goes down, before the drag or during it, and letting
         // go of it moves the original again; a copy snaps to the layers it came from too.
-        if let Gesture::Move { targets, duplicate, .. } = &mut g
+        if let Gesture::Move { duplicate, .. } = &mut g
             && *duplicate != ev.alt
         {
             *duplicate = ev.alt;
-            if let Some(b) = targets.moving {
-                if ev.alt { targets.add_box(b) } else { targets.remove_box(b) }
-            }
             if let Some(it) = self.ds_mut().ok().and_then(|ds| ds.interaction.as_mut()) {
                 it.label = if ev.alt { "Duplicate" } else { "Move" }.into();
             }
@@ -273,7 +267,7 @@ impl Session {
             *pending_click = false;
         }
         let res = match &g {
-            Gesture::None => return self.hover(ev),
+            Gesture::None => return self.hover(ev, None),
             Gesture::Marquee { start, additive, base, within, .. } => {
                 let r = Rect::from_points(*start, ev.p());
                 self.tool.overlay.marquee = Some([r.x0, r.y0, r.x1, r.y1]);
@@ -311,15 +305,16 @@ impl Session {
                     let doc = self.doc()?;
                     ids.iter().all(|i| doc.node(*i).is_some_and(crate::snap::always_on_pixels))
                 };
-                if boards || self.ds().map(|ds| ds.view.snap_pixel).unwrap_or(true) {
-                    // Keep the box's origin on whole pixels (a rotated parent frame's, inside one);
-                    // snapping to layers comes after, so it wins on the axes it snaps.
-                    d = targets.round_move(d);
-                }
+                // Keep the box's origin on whole pixels (a rotated parent frame's, inside one);
+                // snapping to layers wins on the axes it aligns, and rounds the rest itself.
+                let whole = boards || self.ds().map(|ds| ds.view.snap_pixel).unwrap_or(true);
                 if snap_on {
-                    let (c, g2) = targets.snap_move(d, SNAP_PX / ev.zoom.max(1e-6));
+                    let targets = targets.in_view_for_move(self.ds()?.view.page_rect(), *duplicate);
+                    let (c, g2) = targets.move_alignment(d, SNAP_PX / ev.zoom.max(1e-6), Some(whole));
                     d += c;
                     guides = g2;
+                } else if whole {
+                    d = targets.round_move(d);
                 }
                 if boards {
                     // Frames, sections and components stay on whole pixels even where a layer
@@ -472,8 +467,15 @@ impl Session {
                 self.tool.overlay.guides = if in_flow {
                     Vec::new()
                 } else if ev.alt {
+                    let view = self.ds()?.view.page_rect();
                     let doc = self.doc()?;
-                    doc.bounds_of(&placed).map(|b| crate::distance::neighbours(doc, page, &placed, b)).unwrap_or_default()
+                    doc.bounds_of(&placed)
+                        .map(|b| {
+                            let mut excluded = placed.clone();
+                            excluded.extend(targets.offscreen_originals(view));
+                            crate::distance::neighbours(doc, page, &excluded, b)
+                        })
+                        .unwrap_or_default()
                 } else {
                     guides
                 };
@@ -547,7 +549,7 @@ impl Session {
                 if handle == crate::shape_handles::ShapeHandle::FontSize {
                     self.preview(|doc, _| crate::shape_handles::scale_text(doc, id, start, ev.p(), ev.zoom))?;
                 } else if let Some(props) = crate::shape_handles::drag(&doc, id, handle, ev.p(), ev.alt) {
-                    self.preview(|doc, _| crate::cmd::props::apply("node.set", doc, id, &props))?;
+                    self.preview_props(id, &props)?;
                 }
                 self.tool.overlay.shape = shape_hint(self.doc()?, id, handle, ev.zoom);
                 self.tool.overlay.shape_hover = Some(handle);
@@ -677,9 +679,10 @@ impl Session {
             (true, true) => Some(Targets::gather(self.doc()?, page, &ids)),
             (true, false) => Some(Targets::gather_for_resize(self.doc()?, page, &ids, held_sides(r.handle, w0, h0, keep, ev.alt))),
         };
-        let mut p = ev.p();
+        // A Scale press can hit a handle from an older render. Apply the drag distance
+        // to the handle on the committed frame before snapping it.
+        let mut p = if scale_tool { frame * handle_point(r.handle, w0, h0) + (ev.p() - start) } else { ev.p() };
         let mut guides = Vec::new();
-        let _ = start;
         // The pixel grid: an upright box's dragged sides land on whole pixels (the Scale tool
         // scales by the factor as dragged). Snapping to layers comes after, so it wins on the axes
         // it snaps.
@@ -693,7 +696,7 @@ impl Session {
             p = Point::new(p.x.round(), p.y.round());
         }
         if let Some(t) = &targets {
-            let (dx, dy, g) = t.snap_point(p.x, p.y, SNAP_PX / ev.zoom.max(1e-6));
+            let (dx, dy, g) = self.visible_targets(t).snap_point(p.x, p.y, SNAP_PX / ev.zoom.max(1e-6));
             p.x += dx;
             p.y += dy;
             guides = g;
@@ -757,7 +760,7 @@ impl Session {
         self.preview(|doc, _| {
             if single {
                 let Some((id, world, _, _)) = nodes.first() else { return Ok(()) };
-                let kept = if keeps(doc, *id) { crate::cmd::props::children_worlds(doc, *id) } else { Vec::new() };
+                let keep = keeps(doc, *id);
                 let t = dragged_box(*world, (nx0, ny0));
                 // Text reflow and auto layout can recompute this box after the preview (a size bound
                 // to a variable lets go of it: the resize is an explicit edit). A text keeps its
@@ -770,15 +773,7 @@ impl Session {
                     let fills = cropped_image_fills(doc, n, *world, t, (nw, nh));
                     doc.get_mut(*id)?.fills = fills;
                 }
-                doc.set_world_transform(*id, t)?;
-                if kept.is_empty() {
-                    crate::cmd::props::resize_node(doc, *id, nw.max(0.01), nh.max(0.01))?;
-                } else {
-                    let old = doc.get(*id).map(|n| (n.width, n.height))?;
-                    figcraft_layout::set_size(doc, *id, nw.max(0.01), nh.max(0.01));
-                    crate::cmd::props::give_size(doc, *id, old, (nw.max(0.01), nh.max(0.01)));
-                    crate::cmd::props::restore_worlds(doc, &kept)?;
-                }
+                place_box(doc, *id, t, (nw.max(0.01), nh.max(0.01)), keep)?;
                 let n = doc.get_mut(*id)?;
                 if matches!(handle, Handle::Corner(_) | Handle::Edge(1) | Handle::Edge(3)) {
                     n.child_layout.sizing_h = Sizing::Fixed;
@@ -916,7 +911,7 @@ impl Session {
         }
         shown?;
         let p = frame * pivot;
-        self.tool.overlay.scale = Some(ScaleHint { factor: k, pivot: [p.x, p.y] });
+        self.tool.overlay.scale = Some(ScaleHint { gesture: self.tool.scale_gesture, factor: k, pivot: [p.x, p.y] });
         self.tool.overlay.guides = guides;
         Ok(())
     }
@@ -957,6 +952,20 @@ fn only_shifted(doc: &Document, moving: &[NodeId]) -> bool {
         }
         !in_flow && !nested
     })
+}
+
+/// Puts layer `id` at world transform `t`, `w` × `h`; with `keep`, what's in it stays where it is
+/// on the page instead of following its constraints.
+pub(crate) fn place_box(doc: &mut Document, id: NodeId, t: Affine, (w, h): (f64, f64), keep: bool) -> Result<()> {
+    let kept = if keep { crate::cmd::props::children_worlds(doc, id) } else { Vec::new() };
+    doc.set_world_transform(id, t)?;
+    if kept.is_empty() {
+        return crate::cmd::props::resize_node(doc, id, w, h);
+    }
+    let old = doc.get(id).map(|n| (n.width, n.height))?;
+    figcraft_layout::set_size(doc, id, w, h);
+    crate::cmd::props::give_size(doc, id, old, (w, h));
+    crate::cmd::props::restore_worlds(doc, &kept)
 }
 
 /// `before`'s fills (from the snapshot `doc`) with each image cropped to the box `dragged` (the

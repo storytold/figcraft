@@ -8,6 +8,12 @@ pub fn export_bytes(doc: &Document, ids: &[NodeId], format: ExportFormat, scale:
     export_bytes_with(doc, ids, &ExportSetting { format, ..Default::default() }, scale)
 }
 
+/// `ids` (or the page) in `format` at `scale` as the canvas draws them, fills hidden from exports
+/// included: for what shows the design rather than exporting it (screenshots, previews).
+pub fn design_bytes(doc: &Document, ids: &[NodeId], format: ExportFormat, scale: f64) -> Result<Vec<u8>> {
+    super::encode_file(doc, ids, &ExportSetting { format, ..Default::default() }, scale).map(|(bytes, _)| bytes)
+}
+
 /// The page area exporting `ids` with `setting` covers: what they paint (a clipping frame's own
 /// area), or their boxes with "include bounding box" and for slices. Hidden layers paint nothing,
 /// so they take no room next to visible ones (a hidden-only export keeps its own area).
@@ -73,9 +79,27 @@ pub fn export_bytes_with(doc: &Document, ids: &[NodeId], setting: &ExportSetting
     export_file(doc, ids, setting, scale).map(|(bytes, _)| bytes)
 }
 
+/// Name for the clipboard's outer SVG viewport and its suggested filename.
+pub fn clipboard_selection_name<'a>(doc: &'a Document, ids: &[NodeId]) -> &'a str {
+    match ids {
+        [id] => doc.node(*id).map_or("Selection", |n| n.name.as_str()),
+        _ => "Selection",
+    }
+}
+
+/// The selected layers as clipboard SVG, with their exact names and hidden state.
+pub fn copy_svg(doc: &Document, ids: &[NodeId]) -> Option<String> {
+    let setting = ExportSetting::default();
+    let area = export_area(doc, ids, &setting)?;
+    let name = clipboard_selection_name(doc, ids);
+    let opts = figcraft_svg::SvgOptions { bounds: Some(area), clipboard_name: Some(name.to_owned()), ..Default::default() };
+    figcraft_svg::export_svg(&doc.in_srgb(), &drawn_layers(doc, ids, &setting), &opts)
+}
+
 /// What Copy as PNG puts on the clipboard: the layers together, at 2x (in the document's colour
 /// profile; the clipboard wants sRGB).
 pub fn copy_png(doc: &Document, ids: &[NodeId]) -> Option<figcraft_render::Pixmap> {
+    let doc = &*doc.for_export();
     let area = export_area(doc, ids, &ExportSetting::default())?;
     figcraft_render::render_area(doc, &crate::cmd::edit::z_sorted(doc, ids), area, 2.0)
 }
@@ -90,6 +114,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
         "fig" => return export_fig(s, p),
         "jam" => return export_jam(s, p),
         "penpot" => return export_penpot(s, p),
+        "csv" => return export_csv(s, p),
         _ => {}
     }
     let doc = s.doc()?;
@@ -157,6 +182,28 @@ pub fn jam_bytes(doc: &Document) -> Result<(Vec<u8>, Vec<String>)> {
     figcraft_format::fig::export_jam(doc, thumbnail(doc).as_deref()).map_err(|e| EngineError::Other(e.to_string()))
 }
 
+/// The selected stickies, or the selected board table's cells, as a CSV file (RFC 4180) that
+/// `file.import` reads back as a table: see [`crate::board_table::csv_rows`]. `warnings` lists
+/// the CSV import's limits the file passes; the file itself keeps everything.
+fn export_csv(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "file.export";
+    crate::board::require(s, cmd)?;
+    let ids = req_targets(cmd, s, p)?;
+    let doc = s.doc()?;
+    let rows = crate::board_table::csv_rows(doc, &ids).map_err(|why| EngineError::Disabled(cmd.into(), why.into()))?;
+    let bytes = crate::board_table::csv_text(&rows).into_bytes();
+    let mut out = match string(p, "path") {
+        Some(path) => {
+            write(&path, &bytes)?;
+            json!({"path": path, "bytes": bytes.len(), "format": "csv"})
+        }
+        None => json!({"format": "csv", "data": base64::engine::general_purpose::STANDARD.encode(&bytes)}),
+    };
+    out["rows"] = json!(rows.len());
+    out["warnings"] = json!(crate::board_table::csv_import_limits(&rows, bytes.len()));
+    Ok(out)
+}
+
 fn export_penpot(s: &mut Session, p: &Value) -> Result<Value> {
     let (bytes, warnings) = penpot_bytes(s.doc()?)?;
     match string(p, "path") {
@@ -179,6 +226,8 @@ pub fn fig_bytes(doc: &Document) -> Result<(Vec<u8>, Vec<String>)> {
 
 /// The scale that gives `ids` (their export area together) `setting`'s export size.
 pub fn export_scale(doc: &Document, ids: &[NodeId], setting: &ExportSetting) -> f64 {
+    // Measured as [`export_file`] draws it, fills hidden from exports left out.
+    let doc = &*doc.for_export();
     // Size-based exports ask for bounds before encoding. Let encoding report the depth error
     // without entering a recursive bounds walk here; SVG/PDF do not use this raster scale.
     if setting.format.is_vector() && figcraft_render::check_export_depth(doc, ids).is_err() {
@@ -188,7 +237,8 @@ pub fn export_scale(doc: &Document, ids: &[NodeId], setting: &ExportSetting) -> 
 }
 
 /// `e` with the `size` ("2x", "512w", "512h" or `{by, value}`), `suffix`, `format` and the
-/// format options (`quality`, `vdCompat`, PDF print options, the SVG flags) that `p` sets.
+/// format options (`quality`, `vdCompat`, `pdfQuality`, PDF print options, the SVG flags) that `p`
+/// sets.
 pub(in crate::cmd) fn export_setting(cmd: &str, mut e: ExportSetting, p: &Value) -> Result<ExportSetting> {
     if let Some(size) = size_param(cmd, p)? {
         e.size = size;
@@ -208,6 +258,9 @@ pub(in crate::cmd) fn export_setting(cmd: &str, mut e: ExportSetting, p: &Value)
     if let Some(q) = quality_param(cmd, p)? {
         e.quality = q;
     }
+    if let Some(q) = pdf_quality_param(cmd, p)? {
+        e.pdf_quality = q;
+    }
     e.print = print_param(cmd, p, e.print)?;
     for (key, slot) in [
         ("contentsOnly", &mut e.contents_only),
@@ -224,13 +277,14 @@ pub(in crate::cmd) fn export_setting(cmd: &str, mut e: ExportSetting, p: &Value)
     Ok(e)
 }
 
-/// The JPG `quality` `p` passes: a whole number from 1 to 100 (anything else is an error).
-fn quality_param(cmd: &str, p: &Value) -> Result<Option<u8>> {
+/// The `quality` `p` passes (a JPG's, or a video's): a whole number from 1 to 100 (anything else
+/// is an error).
+pub(crate) fn quality_param(cmd: &str, p: &Value) -> Result<Option<u8>> {
     let Some(v) = get(p, "quality") else { return Ok(None) };
     let q = if v.is_boolean() { None } else { f64_of(v) };
     match q.filter(|q| q.fract() == 0.0 && (1.0..=100.0).contains(q)) {
         Some(q) => Ok(Some(q as u8)),
-        None => Err(bad(cmd, "quality: a whole number from 1 to 100 (JPG)")),
+        None => Err(bad(cmd, "quality: a whole number from 1 to 100 (JPG, MP4, WebM)")),
     }
 }
 
@@ -466,12 +520,19 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// A PDF with one page per group of layers (an sRGB document), titled after the file; `area`
 /// sizes a single page to that page area instead of the layers' bounds.
-pub(super) fn pdf_bytes(doc: &Document, groups: &[Vec<NodeId>], print: &PrintSettings, area: Option<figcraft_geom::Rect>) -> Result<Vec<u8>> {
-    let opts = figcraft_pdf::PdfOptions { title: Some(doc.name.clone()), print: *print, area, ..Default::default() };
+pub(super) fn pdf_bytes(
+    doc: &Document,
+    groups: &[Vec<NodeId>],
+    print: &PrintSettings,
+    image_quality: PdfImageQuality,
+    area: Option<figcraft_geom::Rect>,
+) -> Result<Vec<u8>> {
+    let opts = figcraft_pdf::PdfOptions { title: Some(doc.name.clone()), print: *print, area, image_quality, ..Default::default() };
     figcraft_pdf::export_groups(doc, groups, &opts).map_err(|e| EngineError::Other(e.to_string()))
 }
 
-/// Every top-level frame of `page` (reading order) as one PDF page each, and the page count.
+/// Every top-level frame of `page` (reading order) as one PDF page each, its images at high
+/// quality, and the page count.
 pub fn frames_pdf(doc: &Document, page: NodeId, print: &PrintSettings) -> Result<(Vec<u8>, usize)> {
     let mut frames = doc.top_frames(page);
     frames.retain(|f| doc.node(*f).is_some_and(|n| n.visible));
@@ -479,7 +540,7 @@ pub fn frames_pdf(doc: &Document, page: NodeId, print: &PrintSettings) -> Result
         return Err(EngineError::Disabled("file.exportFramesPdf".into(), "the page has no visible frames".into()));
     }
     let groups: Vec<Vec<NodeId>> = frames.iter().map(|f| vec![*f]).collect();
-    Ok((pdf_bytes(&doc.in_srgb(), &groups, print, None)?, frames.len()))
+    Ok((pdf_bytes(&doc.for_export().in_srgb(), &groups, print, PdfImageQuality::High, None)?, frames.len()))
 }
 
 /// Every top-level frame of a page (reading order), one PDF page each.

@@ -28,7 +28,7 @@ pub mod shadow;
 
 pub use dots::Dots;
 pub use draw::{at_layer_depth, layer_depth, node_outline, paint_bounds, stroke_fill, subtree_outline, ts_path};
-pub use export_depth::{ExportDepthError, MAX_EXPORT_DEPTH, check_export_depth};
+pub use export_depth::{ExportDepthError, MAX_EXPORT_DEPTH, check_export_depth, check_export_depth_with_hidden};
 pub use retained::{Begun, Retained, Steps, Work};
 pub use tiny_skia::{FillRule, Pixmap};
 
@@ -593,6 +593,18 @@ fn area_at(doc: &Document, ids: &[NodeId], over: Option<(&[NodeId], (f64, f64))>
     let under = beneath.as_ref().map(|(back, m)| backdrop::Under::new(back, (*m, *m), None));
     nodes_into(doc, ids, &view, &mut pix, live, under.as_ref(), false);
     Some(pix)
+}
+
+/// Composite the pixels over opaque white, as a JPG (which has no alpha) shows them.
+pub fn flatten_over_white(p: &mut Pixmap) {
+    // Premultiplied: white under a pixel adds what its alpha leaves uncovered.
+    for [r, g, b, a] in p.data_mut().as_chunks_mut::<4>().0.iter_mut() {
+        let under = 255 - *a;
+        *r = r.saturating_add(under);
+        *g = g.saturating_add(under);
+        *b = b.saturating_add(under);
+        *a = 255;
+    }
 }
 
 /// Un-premultiply into straight RGBA8 bytes.

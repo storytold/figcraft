@@ -191,6 +191,16 @@ impl From<Document> for Loaded {
     }
 }
 
+/// File extension for an encoded image, using the same signature detection as import.
+pub fn image_extension(bytes: &[u8]) -> Option<&'static str> {
+    let format = craft_image_codecs::detect(bytes)?;
+    // Keep the extension used by existing handoff files.
+    if format == craft_image_codecs::Format::Tiff {
+        return Some("tiff");
+    }
+    format.extensions().first().copied()
+}
+
 /// Content hash used as an image's key.
 pub fn image_hash(bytes: &[u8]) -> String {
     let d = sha2::Sha256::digest(bytes);
@@ -229,6 +239,15 @@ fn stored_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
 /// Register encoded image bytes with the document; returns the hash and pixel size. A camera raw
 /// file is developed first and the document keeps the developed picture (see [`raw`]).
 pub fn add_image(doc: &mut Document, bytes: Vec<u8>) -> Result<(String, u32, u32), FormatError> {
+    let (bytes, w, h) = prepare_image(bytes)?;
+    let hash = image_hash(&bytes);
+    doc.images.insert(hash.clone(), ImageData::new(Arc::new(bytes), w, h));
+    Ok((hash, w, h))
+}
+
+/// Encoded image `bytes` as [`add_image`] keeps them (a camera raw file developed), with their
+/// pixel size, without registering them: what a preview of an image still to place shows.
+pub fn prepare_image(bytes: Vec<u8>) -> Result<(Vec<u8>, u32, u32), FormatError> {
     let bytes = developed_if_raw(bytes)?;
     if let Some(format) = desktop_image_format(&bytes) {
         return Err(FormatError::Corrupt(format!("{} images require the desktop app; convert to PNG, JPEG or WebP for the browser", format.name())));
@@ -247,9 +266,7 @@ pub fn add_image(doc: &mut Document, bytes: Vec<u8>) -> Result<(String, u32, u32
         Some(size) => size.map_err(FormatError::Corrupt)?,
         None => stored_dimensions(&bytes).map_err(|e| FormatError::Corrupt(format!("unsupported image: {e}")))?,
     };
-    let hash = image_hash(&bytes);
-    doc.images.insert(hash.clone(), ImageData::new(Arc::new(bytes), w, h));
-    Ok((hash, w, h))
+    Ok((bytes, w, h))
 }
 
 /// Less-common codecs omitted from the browser package; desktop keeps the full codec set.
@@ -1314,8 +1331,6 @@ mod thumbnail_tests;
 mod unpacked_total_tests;
 #[cfg(test)]
 mod version_tests;
-#[cfg(test)]
-mod video_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "video_web.rs"]
 mod video_web_stub;

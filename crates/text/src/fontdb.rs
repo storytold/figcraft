@@ -278,6 +278,18 @@ impl Face {
         self.charmap.get(&(c as u32)).is_some_and(|g| *g != 0)
     }
 
+    /// Whether the face has grapheme cluster `cl`: each of its characters but the joiners and
+    /// variation selectors shaping hides.
+    pub fn covers(&self, cl: &[char]) -> bool {
+        cl.iter()
+            .all(|&c| self.has_char(c) || matches!(c, '\u{034F}' | '\u{200C}' | '\u{200D}' | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}'))
+    }
+
+    /// The characters the face has a glyph for, in no particular order.
+    pub fn chars(&self) -> impl Iterator<Item = char> + '_ {
+        self.charmap.iter().filter(|(_, g)| **g != 0).filter_map(|(c, _)| char::from_u32(*c))
+    }
+
     pub fn glyph_for(&self, c: char) -> u32 {
         self.charmap.get(&(c as u32)).copied().unwrap_or(0)
     }
@@ -594,8 +606,9 @@ fn names(f: &skrifa::FontRef) -> (Option<String>, Option<String>) {
 /// so a web build that embeds one (`FIGCRAFT_EMBED_SCRIPTS`, #1902) draws that script in an Inter
 /// document: the browser has no other fonts. The symbol fonts come last: Apple Symbols (macOS),
 /// Segoe UI Symbol (Windows) and the Noto symbol and math fonts (Linux), for signs such as ⌖ and ⤒
-/// that no text face has.
-const FALLBACK_FAMILIES: [&str; 42] = [
+/// that no text face has. Last is SF Pro (installed, else the macOS system font it names): Apple's
+/// symbols are private-use characters (U+100000 on) that a face such as SF Compact may lack (#3567).
+const FALLBACK_FAMILIES: [&str; 43] = [
     "Inter",
     "Helvetica Neue",
     "Arial",
@@ -638,6 +651,7 @@ const FALLBACK_FAMILIES: [&str; 42] = [
     "Noto Sans Symbols 2",
     "Noto Sans Symbols2",
     "Noto Sans Math",
+    "SF Pro",
 ];
 
 /// A system font file entry not yet loaded.
@@ -651,6 +665,8 @@ struct Pending {
     /// A font the browser named ([`LocalFont`]), by its number there: its bytes are asked for
     /// ([`take_wanted_local_fonts`]) when text uses it, not read from `path`.
     local: Option<usize>,
+    /// The face has variation axes (an `fvar` table); unknown, so false, for a browser font.
+    variable: bool,
 }
 
 /// A font installed on this computer that the browser named (Local Font Access, the web build):
@@ -893,6 +909,36 @@ impl FontDb {
         }
         v.sort_by_key(|a| a.to_lowercase());
         v.dedup();
+        v
+    }
+
+    /// The [`families`](Self::families) with a variable face, read or only scanned.
+    pub fn variable_families(&self) -> Vec<String> {
+        self.families_where(|faces, pending| faces.iter().any(|f| f.is_variable()) || pending.iter().any(|e| e.variable))
+    }
+
+    /// Some fonts the browser named aren't read yet, so whether they are variable isn't known
+    /// ([`variable_families`](Self::variable_families) leaves them out until text uses them).
+    pub fn has_unread_browser_fonts(&self) -> bool {
+        self.pending.values().any(|(_, v)| v.iter().any(|e| e.local.is_some()))
+    }
+
+    /// The [`families`](Self::families) with a face installed on this computer or loaded from a
+    /// file, not only faces the app embeds.
+    pub fn installed_families(&self) -> Vec<String> {
+        self.families_where(|faces, pending| !pending.is_empty() || faces.iter().any(|f| matches!(f.bytes, FontBytes::Shared(_))))
+    }
+
+    /// The [`families`](Self::families) `keep` keeps, given each one's faces read and those waiting.
+    fn families_where(&self, keep: impl Fn(&[&Arc<Face>], &[Pending]) -> bool) -> Vec<String> {
+        let mut v = self.families();
+        v.retain(|family| {
+            let key = family.to_lowercase();
+            let idx = self.families.get(&key).map(|(_, idx)| idx.as_slice()).unwrap_or_default();
+            let faces: Vec<&Arc<Face>> = idx.iter().filter_map(|i| self.faces.get(*i)).collect();
+            let pending = self.pending.get(&key).map(|(_, v)| v.as_slice()).unwrap_or_default();
+            keep(&faces, pending)
+        });
         v
     }
 
@@ -1477,6 +1523,7 @@ impl FontDb {
                 style: f.style,
                 postscript: Some(f.postscript).filter(|p| !p.is_empty()),
                 local: Some(f.id),
+                variable: false,
             };
             found.entry(family.to_lowercase()).or_insert_with(|| (family, Vec::new())).1.push(e);
         }
@@ -1654,13 +1701,14 @@ fn index_font_file(path: &std::path::Path, meta: &std::fs::Metadata, out: &mut B
         return;
     }
     let Some(bytes) = usize::try_from(meta.len()).ok().and_then(|l| index_bytes(path, l)) else { return };
-    for (index, family, style, postscript) in faces_in(&bytes) {
+    for (index, family, style, postscript, variable) in faces_in(&bytes) {
         out.entry(family.to_lowercase()).or_insert_with(|| (family.clone(), Vec::new())).1.push(Pending {
             path: path.to_path_buf(),
             index,
             style,
             postscript,
             local: None,
+            variable,
         });
     }
 }
@@ -1751,7 +1799,7 @@ fn index_bytes(path: &std::path::Path, len: usize) -> Option<Vec<u8>> {
 
 /// (index, family, style, PostScript name) of each face in a font file: outline fonts and colour fonts (Apple Color
 /// Emoji draws most emoji from `sbix`, Noto Color Emoji has no outlines at all).
-fn faces_in(bytes: &[u8]) -> Vec<(u32, String, String, Option<String>)> {
+fn faces_in(bytes: &[u8]) -> Vec<(u32, String, String, Option<String>, bool)> {
     let count = match FileRef::new(bytes) {
         Ok(FileRef::Collection(c)) => c.len(),
         Ok(FileRef::Font(_)) => 1,
@@ -1766,7 +1814,8 @@ fn faces_in(bytes: &[u8]) -> Vec<(u32, String, String, Option<String>)> {
                 .then_some(())?;
             let (family, style) = names(&f);
             let family = public_family(&family?)?;
-            Some((i, family, style.unwrap_or_else(|| "Regular".into()), name_string(&f, StringId::POSTSCRIPT_NAME)))
+            let variable = f.data_for_tag(skrifa::Tag::new(b"fvar")).is_some();
+            Some((i, family, style.unwrap_or_else(|| "Regular".into()), name_string(&f, StringId::POSTSCRIPT_NAME), variable))
         })
         .collect()
 }
@@ -1941,6 +1990,21 @@ pub fn restore_stand_in(family: &str, was: Option<StandIn>) {
 /// All family names known to the global db.
 pub fn family_names() -> Vec<String> {
     db().read().unwrap_or_else(std::sync::PoisonError::into_inner).families()
+}
+
+/// [`FontDb::variable_families`] of the global db.
+pub fn variable_families() -> Vec<String> {
+    db().read().unwrap_or_else(std::sync::PoisonError::into_inner).variable_families()
+}
+
+/// [`FontDb::has_unread_browser_fonts`] of the global db.
+pub fn has_unread_browser_fonts() -> bool {
+    db().read().unwrap_or_else(std::sync::PoisonError::into_inner).has_unread_browser_fonts()
+}
+
+/// [`FontDb::installed_families`] of the global db.
+pub fn installed_families() -> Vec<String> {
+    db().read().unwrap_or_else(std::sync::PoisonError::into_inner).installed_families()
 }
 
 /// The global db has `family` (embedded, loaded or indexed; any case).

@@ -118,7 +118,7 @@ fn band(p: &mut BezPath, f: impl Fn(f64) -> (f64, f64)) {
 }
 
 /// A repeatable pseudo-random number in 0..1 for copy `i`, channel `k` (splitmix64).
-fn rand(seed: u32, i: u64, k: u64) -> f64 {
+pub(crate) fn rand(seed: u32, i: u64, k: u64) -> f64 {
     let mut z = u64::from(seed) ^ i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k.wrapping_mul(0xD1B5_4A32_D192_ED03);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -138,7 +138,12 @@ pub fn outline(path: &BezPath, width: f64, props: &StrokeProps, brush: &Brush) -
 /// square centred on the end.
 pub(crate) fn outline_marked(path: &BezPath, width: f64, props: &StrokeProps, brush: &Brush, marks: Option<&Marks>) -> Option<BezPath> {
     let p = preset(&brush.preset)?;
-    let unit = shape(p.id)?;
+    let mut unit = shape(p.id)?;
+    // Reversed, a stretch shape is turned end for end (half a turn about its middle), so it runs
+    // from the path's end; scatter copies turn one by one as they are laid.
+    if brush.reversed && p.kind == BrushKind::Stretch {
+        unit.apply_affine(Affine::new([-1.0, 0.0, 0.0, -1.0, 1.0, 0.0]));
+    }
     // Each line's own caps and joins (none when `marks` doesn't describe this path).
     let (lines, marked) = match marks {
         Some(m) => {
@@ -522,18 +527,22 @@ fn stretch(out: &mut BezPath, unit: &BezPath, line: &Polyline, steps: usize, sca
     });
 }
 
-/// Copies of `unit` along `lines`, `brush.spacing` weights apart, jittered.
+/// Copies of `unit` along `lines`, `brush.spacing` weights apart, jittered. Reversed, they are laid
+/// from the last line's end back to the first line's start, each pointing back along the path.
 fn scatter(out: &mut BezPath, unit: &BezPath, lines: &[Polyline], width: f64, brush: &Brush, scale: &dyn Fn(f64) -> f64) {
     let total: f64 = lines.iter().map(Polyline::length).sum();
     let b = brush.sanitized();
     let step = (b.spacing * width).max(total / MAX_COPIES as f64).max(1e-3);
     let mut i = 0u64;
-    for line in lines {
+    // Reversed: lines from the last, each read from its end, where the path's left is its other side.
+    let (sign, ordered): (f64, Vec<&Polyline>) = if b.reversed { (-1.0, lines.iter().rev().collect()) } else { (1.0, lines.iter().collect()) };
+    for line in ordered {
         let len = line.length();
         let mut s = step / 2.0;
         while s < len {
-            let t = s / len;
+            let t = 0.5 + sign * (s / len - 0.5);
             if let Some((p, n)) = line.at(t) {
+                let n = n * sign;
                 let r = |k| rand(b.seed, i, k) * 2.0 - 1.0;
                 let size = scale(t) * (1.0 + b.size_jitter * r(0)).max(0.05);
                 let dir = Vec2::new(n.y, -n.x);

@@ -22,7 +22,6 @@ use figcraft_doc::proto::{
 use figcraft_doc::{VariableType, VariableValue};
 use figcraft_geom::Rect;
 
-use super::export::export_bytes_with;
 use super::*;
 use crate::dev::codegen::html::attr_escape;
 
@@ -537,6 +536,7 @@ impl Programs<'_> {
                 VariableType::String => "string",
                 VariableType::Boolean => "boolean",
                 VariableType::Color => "color",
+                VariableType::Easing => "easing",
             };
             out.insert(id, json!({"c": v.collection, "k": kind, "v": values}));
         }
@@ -668,7 +668,8 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
             area = doc.world_bounds(frame).unwrap_or(area);
         }
         let setting = ExportSetting { format: ExportFormat::Png, include_bounding_box: true, ..Default::default() };
-        let png = export_bytes_with(&doc, &[frame], &setting, (MAX_SIDE / area.width().max(area.height())).min(2.0))?;
+        // Screens look as on the canvas: fills hidden from exports still show.
+        let (png, _) = encode_file(&doc, &[frame], &setting, (MAX_SIDE / area.width().max(area.height())).min(2.0))?;
         let name = attr_escape(&doc.get(frame)?.name);
         let (w, h) = (area.width(), area.height());
         let (vw, vh) = scroll.map_or((w, h), |(view, _)| view);
@@ -909,6 +910,9 @@ fn links_of(
         };
         if it.delay_secs() > 0.0 {
             left_out.insert("delays (links act at once)".into());
+        }
+        if !it.bound.is_empty() {
+            left_out.insert("timing from variables (each animation keeps the timing of the file's current modes)".into());
         }
         if run.contains(&on) {
             if !links.iter().any(|(o, _)| *o == on) {

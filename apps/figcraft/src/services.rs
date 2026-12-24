@@ -9,8 +9,13 @@ use figcraft_engine::{Prefs, Session};
 use figcraft_ui_egui::{DialogFuture, FigApp, Services};
 use serde_json::{Value, json};
 
+#[cfg(target_os = "macos")]
+mod svg_clipboard;
+
 pub struct Desktop {
     clipboard: Option<arboard::Clipboard>,
+    #[cfg(test)]
+    clipboard_files: Option<Vec<PathBuf>>,
     egui_ctx: Option<egui::Context>,
     /// Where the preferences live ([`config_dir`]).
     dir: Option<PathBuf>,
@@ -105,6 +110,8 @@ fn seed(to: &Path, from: &Path) {
 impl Desktop {
     /// `x11_window`: the window opens through X11 even on a Wayland session (the pen, #1180).
     pub fn load(recovery: crate::recovery::Shared, x11_window: bool) -> Self {
+        #[cfg(target_os = "macos")]
+        svg_clipboard::prune_old_copies();
         let mut svc = Self::load_from(config_dir(), recovery);
         svc.no_cursor_theme = !x11_window && crate::cursor_theme::missing();
         svc
@@ -130,6 +137,8 @@ impl Desktop {
         let dark = Arc::new(AtomicU8::new(DARK_UNKNOWN));
         Self {
             clipboard: arboard::Clipboard::new().ok(),
+            #[cfg(test)]
+            clipboard_files: None,
             egui_ctx: None,
             dir,
             prefs,
@@ -742,6 +751,12 @@ fn read_clipboard<T>(c: &mut arboard::Clipboard, read: fn(&mut arboard::Clipboar
     read(c)
 }
 
+/// The one copied file, when it is an image this build can read.
+fn single_image_file(files: Vec<PathBuf>) -> Option<PathBuf> {
+    let [path] = <[PathBuf; 1]>::try_from(files).ok()?;
+    image::ImageFormat::from_path(&path).ok()?.reading_enabled().then_some(path)
+}
+
 /// The clipboard's text as Paste to replace takes it: `Ok(None)` when it holds no text, `Err` when
 /// it couldn't be read, so that our older copy doesn't stand in for what the user copied.
 fn clipboard_text(read: Result<String, arboard::Error>) -> Result<Option<String>, ()> {
@@ -774,6 +789,14 @@ pub(crate) fn start_folder(last: Option<PathBuf>) -> Option<PathBuf> {
 }
 
 impl Desktop {
+    fn clipboard_file_list(&mut self) -> Option<Vec<PathBuf>> {
+        #[cfg(test)]
+        if let Some(files) = &self.clipboard_files {
+            return Some(files.clone());
+        }
+        read_clipboard(self.clipboard.as_mut()?, |c| c.get().file_list().ok())
+    }
+
     /// A dialog that starts in the last folder used. The Linux portal does not remember it between
     /// dialogs as macOS and Windows do.
     fn dialog_in_last_folder(&self, title: &str) -> rfd::AsyncFileDialog {
@@ -797,6 +820,10 @@ pub(crate) fn remembering(last: Arc<Mutex<Option<PathBuf>>>, pick: DialogFuture,
 }
 
 impl Services for Desktop {
+    fn design_image_dir(&self) -> Option<PathBuf> {
+        self.dir.clone()
+    }
+
     fn agent_config_path(&self) -> Option<std::path::PathBuf> {
         crate::services::config_dir().map(|d| d.join("agents.json"))
     }
@@ -804,6 +831,17 @@ impl Services for Desktop {
     fn pick_open(&mut self, title: &str, exts: &[&str]) -> DialogFuture {
         let pick = picked(self.dialog_in_last_folder(title).add_filter("Supported files", exts).pick_file());
         remembering(self.last_folder.clone(), pick, false)
+    }
+    fn pick_open_many(&mut self, title: &str, exts: &[&str]) -> figcraft_ui_egui::ManyFuture {
+        let pick = self.dialog_in_last_folder(title).add_filter("Supported files", exts).pick_files();
+        let last = self.last_folder.clone();
+        Box::pin(async move {
+            let paths: Vec<PathBuf> = pick.await?.iter().map(|f| f.path().to_path_buf()).collect();
+            if let (Some(folder), Ok(mut last)) = (paths.first().and_then(|p| folder_to_remember(p, false)), last.lock()) {
+                *last = Some(folder);
+            }
+            (!paths.is_empty()).then_some(paths)
+        })
     }
     fn pick_save(&mut self, title: &str, name: &str, exts: &[&str]) -> DialogFuture {
         let mut dialog = self.dialog_in_last_folder(title).set_file_name(name);
@@ -820,6 +858,12 @@ impl Services for Desktop {
     fn clipboard_set_text(&mut self, s: &str) {
         if let Some(ctx) = &self.egui_ctx {
             ctx.copy_text(s.to_string());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    fn clipboard_set_svg(&mut self, svg: &str, name: &str) {
+        if !svg_clipboard::publish(svg, name) {
+            self.clipboard_set_text(svg);
         }
     }
     fn set_egui_context(&mut self, ctx: &egui::Context) {
@@ -852,6 +896,32 @@ impl Services for Desktop {
     fn clipboard_read_text(&mut self) -> figcraft_ui_egui::TextFuture {
         Box::pin(std::future::ready(self.clipboard.as_mut().ok_or(()).and_then(|c| clipboard_text(c.get_text()))))
     }
+    #[cfg(target_os = "macos")]
+    fn clipboard_get_svg(&mut self, prefix: Option<&str>) -> Option<String> {
+        let board = objc2_app_kit::NSPasteboard::generalPasteboard();
+        // The UTF-8 flavor can contain the full source even if the event carried a preview.
+        // egui-winit normalizes CRLF in the paste event; compare like with like.
+        let plain_text = prefix.map(|_| "public.utf8-plain-text");
+        std::iter::once("public.svg-image").chain(plain_text).find_map(|ty| {
+            let data = board.dataForType(&objc2_foundation::NSString::from_str(ty))?;
+            if data.len() > figcraft_engine::svg_input_byte_limit() {
+                return None;
+            }
+            let mut text = String::from_utf8(data.to_vec()).ok()?;
+            if !figcraft_engine::looks_like_svg(&text) {
+                return None;
+            }
+            if let Some(prefix) = prefix {
+                if !text.starts_with(prefix) && text.contains("\r\n") {
+                    text = text.replace("\r\n", "\n");
+                }
+                if text.len() <= prefix.len() || !text.starts_with(prefix) {
+                    return None;
+                }
+            }
+            Some(text)
+        })
+    }
     fn clipboard_get_html(&mut self) -> Option<String> {
         read_clipboard(self.clipboard.as_mut()?, |c| c.get().html().ok())
     }
@@ -869,11 +939,10 @@ impl Services for Desktop {
         }
         Some((w, h, img.bytes.into_owned()))
     }
-    #[cfg(target_os = "macos")]
+    /// A file manager's copy (Finder, Explorer, GNOME Files' `text/uri-list`) also offers the path
+    /// as text: without this the paste would make a text layer of the path.
     fn clipboard_image_file(&mut self) -> Option<PathBuf> {
-        let files = self.clipboard.as_mut()?.get().file_list().ok()?;
-        let [path] = files.as_slice() else { return None };
-        image::ImageFormat::from_path(path).ok()?.reading_enabled().then(|| path.clone())
+        single_image_file(self.clipboard_file_list()?)
     }
     #[cfg(target_os = "macos")]
     fn clipboard_get_png(&mut self) -> Option<Vec<u8>> {
@@ -1087,6 +1156,50 @@ mod clipboard_text_tests {
         for failed in [arboard::Error::ClipboardOccupied, arboard::Error::ClipboardNotSupported] {
             assert_eq!(clipboard_text(Err(failed)), Err(()));
         }
+    }
+}
+
+#[cfg(test)]
+mod image_file_tests {
+    use super::single_image_file;
+    use std::path::PathBuf;
+
+    #[test]
+    fn desktop_paste_imports_the_copied_file_with_or_without_path_text() {
+        let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/app-icon/figcraft-48.png");
+        let bytes = std::fs::read(&file).unwrap();
+        // egui-winit delivers Ctrl+V as an empty paste event for a file-list-only clipboard.
+        for text in [file.to_string_lossy().into_owned(), String::new()] {
+            let mut desktop = super::Desktop::load_from(None, Default::default());
+            desktop.clipboard = None;
+            desktop.clipboard_files = Some(vec![file.clone()]);
+            let mut app = figcraft_ui_egui::FigApp::new(figcraft_engine::Session::new(), Box::new(desktop));
+            let ctx = figcraft_ui_egui::framework::headless_context();
+            let before = app.session.doc().unwrap().node_count();
+            for events in [vec![], vec![egui::Event::Paste(text)], vec![]] {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0))),
+                    events,
+                    ..Default::default()
+                };
+                app.before_input(&ctx);
+                ctx.run_ui(input, |ui| app.ui(ui)).textures_delta.clear();
+            }
+            let doc = app.session.doc().unwrap();
+            assert_eq!(doc.node_count(), before + 1);
+            assert_eq!(doc.nodes().filter(|n| n.name == "Pasted image").count(), 1);
+            assert_eq!(doc.images.values().next().unwrap().bytes().as_deref().map(Vec::as_slice), Some(bytes.as_slice()));
+        }
+    }
+
+    /// One copied image file pastes as the image; anything else falls back to the clipboard's text.
+    #[test]
+    fn only_one_copied_image_file_pastes_as_an_image() {
+        let photo = PathBuf::from("/home/me/Pictures/photo.JPG");
+        assert_eq!(single_image_file(vec![photo.clone()]), Some(photo.clone()));
+        assert_eq!(single_image_file(vec![]), None);
+        assert_eq!(single_image_file(vec![photo.clone(), PathBuf::from("/home/me/b.png")]), None);
+        assert_eq!(single_image_file(vec![PathBuf::from("/home/me/notes.txt")]), None);
     }
 }
 

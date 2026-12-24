@@ -4,7 +4,7 @@
 
 use serde_json::{Value, json};
 
-use crate::keymap::{self, Context, Mods, Platform, canonical, lookup, primary, reserved};
+use crate::keymap::{self, Context, Mods, Platform, canonical, lookup, lookup_in, primary, reserved};
 use crate::{Prefs, Session};
 
 fn set(s: &mut Session, p: Value) -> Value {
@@ -219,4 +219,43 @@ fn a_shortcuts_file_larger_than_the_limit_is_refused_however_it_comes() {
     assert_eq!(s.prefs.shortcuts, before, "nothing changed");
     assert_eq!(runs("Alt+Shift+F9"), Some("edit.copyLink"));
     assert_eq!(runs("Alt+Shift+F10"), None);
+}
+
+/// The command `spec` runs on the canvas of a board (`board`) or a design file.
+fn runs_in(board: bool, spec: &str) -> Option<&'static str> {
+    let p = Platform::current();
+    let (m, key) = keymap::parse(spec).unwrap();
+    let held = if p == Platform::Mac { m } else { Mods { cmd: m.cmd || m.ctrl, ctrl: false, ..m } };
+    lookup_in(p, Context::Canvas, board, key, held).map(|b| b.id)
+}
+
+#[test]
+fn q_is_the_stickys_on_boards_and_selects_matching_variants_in_design_files_whatever_either_is_rebound_to() {
+    let mut s = Session::new();
+    assert_eq!((runs_in(true, "Q"), runs_in(false, "Q")), (Some("tool.sticky"), Some("select.matchingVariants")));
+    // A board's key and a design file's are no clash.
+    set(&mut s, json!({"id": "tool.sticky", "keys": ["Shift+Q"]}));
+    assert_eq!(runs_in(true, "Shift+Q"), Some("tool.sticky"));
+    assert_eq!(runs_in(false, "Shift+Q"), None, "the sticky's new key does nothing in a design file");
+    assert_eq!(runs_in(false, "Q"), Some("select.matchingVariants"), "Q still selects matching layers there");
+    assert_eq!(runs_in(true, "Q"), None, "and the board's Q went with the sticky");
+    set(&mut s, json!({"id": "tool.sticky", "keys": []}));
+    assert_eq!(runs_in(false, "Q"), Some("select.matchingVariants"), "nor does clearing the sticky's key reach it");
+    set(&mut s, json!({"id": "tool.sticky", "keys": ["Q"]}));
+    set(&mut s, json!({"id": "select.matchingVariants", "keys": ["Alt+Q"]}));
+    assert_eq!((runs_in(true, "Q"), runs_in(false, "Q"), runs_in(false, "Alt+Q")), (Some("tool.sticky"), None, Some("select.matchingVariants")));
+}
+
+#[test]
+fn a_key_a_board_command_and_a_design_file_command_share_survives_saving_and_loading() {
+    let mut s = Session::new();
+    set(&mut s, json!({"id": "tool.sticky", "keys": ["Alt+Q"]}));
+    set(&mut s, json!({"id": "select.matchingVariants", "keys": ["Alt+Q"]}));
+    assert_eq!((runs_in(true, "Alt+Q"), runs_in(false, "Alt+Q")), (Some("tool.sticky"), Some("select.matchingVariants")));
+    let text = s.execute("pref.shortcutsExport", &json!({})).unwrap()["text"].as_str().unwrap().to_string();
+    s.execute("pref.shortcutsReset", &json!({})).unwrap();
+    let v = s.execute("pref.shortcutsImport", &json!({"shortcuts": text})).unwrap();
+    assert!(v["warnings"].as_array().unwrap().is_empty(), "{v}");
+    assert_eq!((runs_in(true, "Alt+Q"), runs_in(false, "Alt+Q")), (Some("tool.sticky"), Some("select.matchingVariants")));
+    assert_eq!((runs_in(true, "Q"), runs_in(false, "Q")), (None, None), "neither fell back to its default");
 }

@@ -20,7 +20,11 @@ mod export_assets;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod export_hidden_roots;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod export_pdf_quality;
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod export_profile;
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod export_webm;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod export_xml;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -30,8 +34,13 @@ mod inspect_fields;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod inspect_response_limit;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod mermaid_board;
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod overlay_anchor;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod protocol;
+mod save_late;
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod screenshot_hidden_fill;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod screenshot_pixel_limit;

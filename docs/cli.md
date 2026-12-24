@@ -101,6 +101,12 @@ installed (it is kept, so a family installed later draws). In a script, `text.st
 `text.clearStandIn` set, list and clear them for the rest of the run
 ([mcp.md](mcp.md) describes them, beside `text.missingFonts`).
 
+A character the text's own face lacks, in an installed family too, draws from the first fallback
+font that has it (Latin, CJK and other script faces, then symbol fonts). The last is SF Pro, or the
+macOS system font it names: Apple's symbols are private-use characters (U+100000 on) that a face
+such as SF Compact may lack. They draw only where such a face is available to the process; with
+`--no-system-fonts`, or on a system without it, they stay missing glyphs.
+
 On Linux and other Unix systems except macOS, user fonts are read from
 `$XDG_DATA_HOME/fonts`, or `$HOME/.local/share/fonts` when `XDG_DATA_HOME` is unset,
 empty or relative. The legacy `$HOME/.fonts` directory is also scanned.
@@ -131,6 +137,21 @@ layers, shownIn}]` with `--json`); their text renders in a fallback font (a clos
 and code families such as SF Pro or Menlo, see `docs/file-format-parity.md`), which each line names:
 `missing font "SF Pro": 2 text layers (shown in Inter)`. When the styles the file uses draw in
 different families (a weight installed as a family of its own), the line names each of them.
+
+Characters an installed family lacks, which draw in a fallback font, are `note:` lines, one per
+family, style, font they draw in and kind: `emoji` (what Unicode shows as emoji by default, such
+as 😀 or ⌚, or asks for with the emoji selector U+FE0F or a keycap), `script` (letters of a
+script the family has no letters of, such as Chinese in a Latin font) or `gaps` (the rest: single
+characters such as ✓, ⅐ or a rare letter of a script it has). For example
+`note: "Merriweather" Regular lacks 2 characters (gaps), drawn in Segoe UI Symbol: ✓ ⅐ (in "Label")`.
+Characters no fallback font has draw as missing glyphs, as does a letter's mark that the font
+drawing the letter lacks: their line says `drawn as missing glyphs` instead of the font. A character the family has is not listed, even when a colour emoji font
+draws it. With `--json` they are `fallbackChars: [{family, style, drawsIn, kind, chars, count,
+layers, layerCount}]` (`drawsIn` is `null` for missing glyphs; at most 40 characters and 5 layer
+names each; `count` and `layerCount` are the totals), as `file.fontReport` lists them. Text
+without such characters reports nothing. The check
+lays out the first 20,000 text layers and keeps 256 entries at most; when it stops short,
+`fallbackCharsComplete` is `false` and a last `note:` line says there may be more.
 
 Every subcommand that reads a file also takes the public REST API file JSON (the response of
 `GET /v1/files/:key` or of its nodes endpoint, written to a `.json` file): it is imported on the fly.
@@ -164,7 +185,7 @@ $ figcraft-cli diff design.fig roundtrip.fig
 show what was dropped or added, not what changed inside a layer: equal counts don't prove the files
 are identical.
 
-### `export <file> -o <out> [--format png|jpg|svg|webp|pdf|xml|fig|jam|penpot|mp4] [--scale N] [--page NAME] [--node ID|NAME] [--bleed LENGTH] [--crop-marks] [--bleed-marks] [--cmyk] [--output-intent] [--vd-compat bestEffort|exact|ignore] [--strict] [--layout flat|flutter|ios|android]`
+### `export <file> -o <out> [--format png|jpg|svg|webp|pdf|xml|fig|jam|penpot|mp4|webm] [--scale N] [--page NAME] [--node ID|NAME] [--bleed LENGTH] [--crop-marks] [--bleed-marks] [--cmyk] [--output-intent] [--vd-compat bestEffort|exact|ignore] [--strict] [--layout flat|flutter|ios|android]`
 
 - `<out>` is a directory: one file per top-level frame of the selected page, named
   after the frame (`Home.png`, `Settings.png`…); with no frames, one file per top-level layer.
@@ -190,9 +211,21 @@ are identical.
   and shapes with text (all 30 kinds, their colours, line, text and size) as FigJam's own objects,
   its connectors as FigJam connectors (each end attached to the layer it joins by its side, or a
   free point; straight, elbow or curved, with a path reshaped by hand; caps, dashes, weight, colour,
-  and the label as the connector's text), and every other layer as `--format fig` writes it. Ink
-  strokes, tables, code blocks, stamps, stickers, mind maps, washi tape and link cards are written
-  as their plain layers, with a `note:`
+  and the label as the connector's text), its mind maps as their nodes (each a frame holding its
+  text, every node but the first naming its parent and its place among its siblings, so the map
+  opens again with every node and branch, and the font, emphasis, colour and links on a node's
+  text; a map of one node, the side each branch grows on, an org chart and a fold, with what
+  it hides and what under it was hidden by hand, are kept, and a branch with a label, or one
+  hidden by hand, is written as its connector and opens as the branch, with its label, shown or
+  hidden as it was; the other branches' own look and the nodes' text sizes, line heights, letter
+  spacing and variable font axis values are not kept, with a `note:` line; a map with a node holding a picture, drawing a box, turned, in another frame or
+  section than its first node, or more than a million units from its page's or frame's origin is
+  written as frames joined by connectors, unfolded (a layer hidden by hand stays hidden), with a
+  `note:` line naming the node; a second branch reaching a node, or a branch with an end moved off the map's nodes
+  (onto a shape, or a free point), is written as a connector, and
+  nodes in a loop of branches as frames joined by connectors, each with a `note:` line), and
+  every other layer as `--format fig` writes it. Ink strokes, tables, code blocks, stamps,
+  stickers, washi tape and link cards are written as their plain layers, with a `note:`
   line each naming the object, so `--strict` refuses them. A sticky or shape holding other layers
   of its own (an image or shape put inside it) keeps them as a plain frame, with a `note:` line too. A design file is refused (export it as `.fig`). Checked by
   opening the file again in FigCraft; not yet checked in FigJam.
@@ -216,7 +249,14 @@ are identical.
   plays its own page's timeline (with `--page`, it must be on that page). A page with
   nothing animated, more than 3600 frames, more than 2 billion pixels in all or a side past 8192
   pixels is refused with the reason. It is `motion.export {format: "mp4"}` (see `docs/mcp.md`).
-- `--strict` (with `fig`, `jam`, `penpot` or `xml`, the formats that report what they can't hold) turns
+- `--format webm` (or an `<out>` ending in `.webm`) writes the same frames as a VP9 video in a
+  WebM file, refused for the same reasons. It is `motion.export {format: "webm"}`.
+- Both video formats carry the page's audio tracks, mixed as the timeline preview plays them
+  (each track's trimmed part from its start, at its volume, cut at the end of the timeline): AAC
+  in an MP4, Opus in a WebM. A track whose sound file can't be read is left out (or stops where
+  it can't be read further or the file ends before its trim does, or is silent when its trim starts past the file's end) with a `note:`
+  line naming it; with `--strict`, nothing is written instead.
+- `--strict` (with `fig`, `jam`, `penpot`, `xml`, `mp4` or `webm`, the formats that report what they can't hold) turns
   those notes into a failure: when the export would leave out or change anything, nothing is
   written or replaced, and the command exits 1 with the reasons on one `error:` line. A folder of
   drawables is written only when none of its files leaves anything out. With another format, or
@@ -311,7 +351,7 @@ Runs commands in a headless session (a new document, or `--in`), printing one JS
 
 The script groups document edits into **one undo step**, like running the same commands through
 `command.batch` (the MCP tool `batch`, the control channel, and plugins). A step key
-other than `command`, `params` and `as`, or a parameter the command's doc (`figcraft-cli commands`)
+other than `command`, `params` and `as`, or a parameter the command's doc (`figcraft-cli commands ID`)
 doesn't list, fails the script with an error naming it (`ids` and `id` are always taken). A step named
 with `"as"` can be used by later steps: `{"$ref": "name"}` in a step's params is the `id` in that
 step's result (`{"$step": n}` does the same by zero-based position), and `"field"` takes another key
@@ -328,7 +368,9 @@ created ([Step references](mcp.md#step-references) has the rules):
 ```
 
 The result lines are printed once the script is through, so none of them reports work a later step
-took back. `--strict` (with `--out` ending in `.fig`, `.penpot` or `.figcraft`) refuses to save a
+took back. Then each character the document's text draws in another font than its installed family
+and style is a `warning:` line on stderr, as `info` describes it (none when the script closed the
+last document). `--strict` (with `--out` ending in `.fig`, `.penpot` or `.figcraft`) refuses to save a
 result that would leave out or change content, as for `export`: the result lines are printed, the
 file is not written, and the command exits 1.
 
@@ -399,15 +441,22 @@ figcraft-cli render in/doc.figcraft -o ./escaped.png \
 This is for driving the CLI from a script or an agent that should not reach the rest of the disk;
 the flags leave the output identical when nothing strays outside the roots.
 
-### `commands [--json] [--filter TEXT]`
+### `commands [ID]... [--all] [--json] [--filter TEXT]`
 
-Every command with its label, shortcut, undoable flag (`*`) and parameter docs; `--json` for
-machines.
+Without arguments, an overview short enough to read whole: every command id, one line per prefix
+(`node: create (Create layer), …`), with its label unless every word of the label is already in the id (`branch: merge` for Merge
+branch, but `select: next (Select next sibling)`).
+`commands node.create node.set` shows those commands with their label, shortcut, undoable flag
+(`*`) and parameter docs; an unknown id exits 1 and names the ids it may have meant.
+`--filter TEXT` finds the commands whose id or label contains the text, or else whose parameter docs
+do: up to 10 matches are shown with their parameters, more as one line each (id and label).
+`--all` shows every command with its parameters, and `--json` the same for machines (both filter by
+id, label and parameter docs).
 
 ### `mcp [--headless | --attach PORT | --when-closed launch|headless|error] [--automation-read-root DIR]… [--automation-write-root DIR]… [--automation-allow-server URL]…`
 
 Serve MCP on stdio, in one of two setups ([mcp.md › Set up](mcp.md#set-up)). In the open window:
-turn on agents for FigCraft (Preferences › AI agents… › Let AI agents use this window; with the
+turn on agents for FigCraft (Preferences › Integrations › AI agents… › Let AI agents use this window; with the
 Craft suite's `AI-MCP` flag, the ArtCraft Launcher's *Settings › AI agents* switch instead) and
 register `figcraft-cli mcp --automation-read-root DIR --automation-write-root DIR`, with roots that
 hold FigCraft's agent folders (a call reaches the window only while they do), which finds the window
@@ -435,7 +484,7 @@ The one-shot `run` has no network link.
 
 The desktop app's own command line is `figcraft [--control PORT] [--fresh] [files…]
 [figcraft://join?…]`: files and an invite link open in front of the windows and tabs from last
-time, which open again by themselves (unless Preferences ▸ Start on the Home screen); `--fresh`
+time, which open again by themselves (unless Preferences ▸ General ▸ Start on the Home screen); `--fresh`
 starts without them once (`session.restore` still brings them back in that run). Holding Shift
 while the app starts does the same as `--fresh`: the Home screen opens, with Restore last session
 on offer. The key is read on Windows, macOS and X11; on Wayland the app can't tell whether it is

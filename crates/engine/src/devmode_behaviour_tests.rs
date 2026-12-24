@@ -295,9 +295,26 @@ fn ready_frames_edited_after_marking_show_as_changed_until_resolved_or_completed
     assert!(changed(&mut s).is_empty());
     let all = ex(&mut s, "inspect.readyForDev", json!({"status": "any"}));
     assert_eq!(all["items"][0]["changed"], false, "a completed frame isn't changed: {all}");
-    // Completed frames don't turn changed when edited.
+    // Completed frames turn changed when edited too.
     ex(&mut s, "node.set", json!({"id": r, "props": {"width": 80}}));
-    assert!(!s.doc().unwrap().node(a).unwrap().dev_changed);
+    assert_eq!(changed(&mut s), vec!["Login"]);
+}
+
+#[test]
+fn the_changed_filter_looks_past_a_full_list_of_unchanged_frames() {
+    let mut s = Session::new();
+    let done: Vec<NodeId> = (0..500).map(|i| frame(&mut s, f64::from(i) * 300.0, "Done")).collect();
+    status(&mut s, &done, "completed");
+    let late = frame(&mut s, -300.0, "Late");
+    let r = rect(&mut s, late, 20.0);
+    status(&mut s, &[late], "readyForDev");
+    ex(&mut s, "node.set", json!({"id": r, "props": {"width": 60}}));
+    let any = names(&ex(&mut s, "inspect.readyForDev", json!({"status": "any"})));
+    assert!(!any.contains(&"Late".to_string()), "the unchanged frames fill the list first");
+    assert_eq!(names(&ex(&mut s, "inspect.readyForDev", json!({"status": "changed"}))), vec!["Late"]);
+    // The Inspector's list asks the same way.
+    let items = crate::devinspect::dev_items(s.doc().unwrap(), None, true, None);
+    assert_eq!(items.iter().map(|i| i.id).collect::<Vec<_>>(), vec![late]);
 }
 
 #[test]

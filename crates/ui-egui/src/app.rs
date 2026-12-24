@@ -36,6 +36,8 @@ impl FigApp {
             session,
             canvas: canvas::CanvasState::default(),
             services,
+            #[cfg(not(target_arch = "wasm32"))]
+            design_paste: Default::default(),
             worker: None,
             fonts_installed: false,
             script_fonts: None,
@@ -60,10 +62,13 @@ impl FigApp {
             monitors_ppp: None,
             restore: crate::restore::Restore::default(),
             pending_dialog: None,
+            dialog_front: None,
             ui_context: None,
             automation_roots: None,
             #[cfg(not(target_arch = "wasm32"))]
             agents: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            in_app_folders: Default::default(),
             control_input_doc: None,
             control_synthetic: false,
             input_acks: Vec::new(),
@@ -161,7 +166,12 @@ impl FigApp {
         self.ui.dark = dark;
         // New files take the theme's page colour (existing pages keep theirs).
         self.session.set_ui_dark(dark);
-        theme::apply_with(ctx, if dark { theme::Tokens::dark() } else { theme::Tokens::light() }, self.reduce_motion());
+        let tokens = if dark { theme::Tokens::dark() } else { theme::Tokens::light() };
+        let mut tokens = tokens.with_accent(theme::accent_color(&self.session.prefs.accent));
+        if !self.session.prefs.tool_foreground.is_empty() {
+            tokens.tool_foreground = theme::accent_color(&self.session.prefs.tool_foreground);
+        }
+        theme::apply_with(ctx, tokens, self.reduce_motion());
         if self.worker.is_none() {
             self.worker = Some(render_worker::Worker::new(ctx.clone()));
         }
@@ -255,6 +265,7 @@ impl FigApp {
         // The Comments panel says again which row the pointer is over, if it shows at all.
         self.ui.comments.panel_hover = None;
         self.frame(ui);
+        crate::board_mention::forget_closed(self);
         windows::quit_key(&ctx);
         windows::settle(self, &ctx, files);
         if self.session.prefs != prefs {
@@ -317,6 +328,8 @@ impl FigApp {
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
+        crate::chat::publish_model(self);
+        #[cfg(not(target_arch = "wasm32"))]
         crate::chat::shortcut(self, &ctx);
         // A field that had the keyboard when the frame began keeps its keys from the shortcuts
         // even if it lets go during the frame (Enter commits it), or as it began (egui drops the
@@ -328,10 +341,19 @@ impl FigApp {
         let paste = shortcuts::paste_events(self, &ctx);
         // A dialog that closed acts first, in the window it was opened from.
         self.poll_dialog(&ctx);
+        // A GIF made for a download takes a step a frame.
+        crate::menus::poll_gif_export(self);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::design_paste::poll(self);
+        // An overlay background scrub whose row went away last frame is its own undo step before
+        // this frame's requests and keys edit or undo.
+        crate::proto_panel::finish_lost_scrub(self, &ctx, false);
         // Control requests run first so their results reflect this frame.
         crate::control::drain(self, &ctx);
         windows::requests(self, &ctx);
         selection_spacing::sync(self, &ctx);
+        // Before any click handler can change the file, page, selection or tab under it.
+        crate::right::paints::commit_range_opacity(self, ui);
         let doc_uid = self.session.ds().ok().map(|d| d.uid);
         let cur_sel = self.session.selection().to_vec();
         widgets::update_selection_snapshot(&ctx, doc_uid, cur_sel);
@@ -349,6 +371,8 @@ impl FigApp {
         self.sync_dev_mode();
         self.end_pen_outside_design();
         tabs::relink_presents(self);
+        // A library style followed from another window opens in this window's editor.
+        style_picker::leave_for_requested(self, &ctx);
         // A window that only presents has no tabs to go to (crate::view_only).
         let view_only = self.ui.view_only.is_some();
         // An embed of a file's canvas: the editor below draws it, its interface hidden.
@@ -458,13 +482,21 @@ impl FigApp {
         }
         // The panels are as wide as asked, less in a window too small for them and the canvas.
         let left_open = !hidden && !minimized && if narrow { mobile == Some(MobilePanel::Left) } else { !self.ui.left_collapsed };
+        // The buttons floating at the canvas's top left sit inside the corner the rulers leave, not
+        // on them; a narrow window's strip beside the open panel grows by the left ruler to hold them.
+        let ruler = self.ruler_inset();
+        let strip = MOBILE_STRIP + ruler;
         let (left_w, right_w) = if narrow {
-            let w = (ui.available_width() - MOBILE_STRIP).max(0.0);
+            let w = (ui.available_width() - strip).max(0.0);
             (if left_open { w } else { 0.0 }, w)
         } else {
             fit_panels(ui.available_width(), left_open.then_some(self.ui.left_width), right_open.then_some(self.ui.right_width))
         };
-        let rows = ui.available_rect_before_wrap().y_range();
+        let room = ui.available_rect_before_wrap();
+        let rows = room.y_range();
+        // The toolbar's pill, taken once, so the sidebars make room for the one it draws.
+        let pill = (!hidden && mobile.is_none()).then(|| toolbar::kind(self));
+        let bar = self.toolbar_footprint(&ctx, room, left_open.then_some(left_w), right_open.then_some(right_w), pill);
         let mut edges: Vec<(&str, f32, f32, f32)> = Vec::new();
         // The x of the edge facing the canvas of a panel `w` wide on the window's start (left)
         // side, or its end side, and which way a drag to the right sizes it.
@@ -489,12 +521,15 @@ impl FigApp {
                         LeftTab::Plugins => i18n::tr("Plugins"),
                         LeftTab::Agent => i18n::tr("Agent"),
                         LeftTab::Icons => i18n::tr("Icons"),
+                        LeftTab::Shapes => i18n::tr("More shapes"),
                     };
                     a11y::region(&mut self.ui.nav, ui, a11y::Region::Layers, egui::accesskit::Role::Pane, label);
-                    layers::left_panel(self, ui)
+                    self.above_toolbar(ui, bar, layers::left_panel)
                 });
         }
         self.ui.right_panel_rect = None;
+        self.ui.proto_editor_rect = None;
+        self.ui.variant_preview.clear();
         // Set again only by a Design panel that draws the button, so another tab's press dismisses.
         self.ui.layout_settings_button = None;
         self.ui.stroke_settings_button = None;
@@ -515,7 +550,7 @@ impl FigApp {
                     let doc_uid = self.session.ds().ok().map(|d| d.uid);
                     let cur_sel = self.session.selection().to_vec();
                     widgets::update_selection_snapshot(ui.ctx(), doc_uid, cur_sel);
-                    right::right_panel(self, ui)
+                    self.above_toolbar(ui, bar, right::right_panel)
                 });
         }
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.canvas)).show(ui, |ui| {
@@ -525,31 +560,35 @@ impl FigApp {
             // Zoom to selection (0 when it's hidden), in the canvas's rect: set first, as the canvas's
             // first sizing may fit a join link's layer.
             let rect = ui.max_rect();
-            let inset = if !hidden && mobile.is_none() { f64::from(rect.max.y - toolbar::covered_top(self, rect)) } else { 0.0 };
+            let inset = pill.map_or(0.0, |pill| f64::from(rect.max.y - toolbar::covered_top(pill, rect)));
             if let Ok(ds) = self.session.ds_mut() {
                 ds.view.bottom_inset = inset;
             }
             canvas::show(self, ui, &mut worker);
             self.worker = Some(worker);
-            if !hidden && mobile.is_none() {
+            if let Some(pill) = pill {
                 ui.scope_builder(egui::UiBuilder::new().id_salt("toolbar"), |ui| {
+                    // Painted and pressed over the sidebars where the canvas is narrower than it.
+                    ui.set_clip_rect(ctx.content_rect());
                     a11y::container(ui, egui::accesskit::Role::Toolbar, i18n::tr("Tools"));
-                    toolbar::show(self, ui);
+                    toolbar::show(self, ui, pill);
                 });
             }
         });
         if narrow {
             // In the strip beside the open panel; with none open, on the Design panel's side.
             let at_right = (mobile == Some(MobilePanel::Left)) != mirrored;
-            let x = if at_right { ctx.content_rect().max.x - MOBILE_STRIP + 4.0 } else { ctx.content_rect().min.x + 4.0 };
-            self.mobile_buttons(&ctx, egui::pos2(x, rows.min + 8.0));
+            let x = if at_right { ctx.content_rect().max.x - strip } else { ctx.content_rect().min.x } + ruler + 4.0;
+            self.mobile_buttons(&ctx, egui::pos2(x, rows.min + ruler + 8.0));
         } else if minimized {
             // Where the navigation bar was: on the right in a mirrored window.
-            let x = if mirrored { ctx.content_rect().max.x - 40.0 } else { ctx.content_rect().min.x + 8.0 };
-            self.expand_button(&ctx, egui::pos2(x, rows.min + 8.0));
+            let x = if mirrored { ctx.content_rect().max.x - 40.0 } else { ctx.content_rect().min.x + ruler + 8.0 };
+            self.expand_button(&ctx, egui::pos2(x, rows.min + ruler + 8.0));
         }
-        // The panels' edges, over the canvas and the panels (drawn after them: they take the press).
+        // The panels' edges, over the canvas and the panels (drawn after them: they take the press),
+        // stopping above the toolbar where it reaches across one.
         for (name, x, shown, grows) in edges {
+            let rows = Self::edge_rows(bar, x, rows);
             if let Some(w) = Self::panel_edge(ui, name, x, rows, shown, grows) {
                 let (l, r) = if name == "left" { (w, self.ui.right_width) } else { (self.ui.left_width, w) };
                 self.set_panel_widths(l, r);
@@ -575,6 +614,9 @@ impl FigApp {
             live::dialog_keys(self, &ctx);
             super::shortcuts_panel::keys(self, &ctx);
             dialogs::keys(self, &ctx);
+            // The editor may have closed under a scrub this frame (a press on the canvas), or the
+            // interface been hidden: the panels drew its row this frame if it still shows.
+            crate::proto_panel::finish_lost_scrub(self, &ctx, true);
             shortcuts::handle_input(self, &ctx, typing, paste, ime_input, field_save);
             menus::popups(self, &ctx);
             variable_ui::picker(self, &ctx);
@@ -627,7 +669,7 @@ pub(crate) fn right_tab_label(tab: RightTab) -> &'static str {
 }
 
 impl FigApp {
-    /// The page evaluated at the playhead while Motion is open, so the renderer previews the
+    /// The Simplify preview or current page, evaluated at the playhead while Motion is open to preview the
     /// animation. The result is cached per document revision, page and playhead: the renderer
     /// recognises what it draws by the document's pointer, so an unchanged preview must hand back
     /// the same one.
@@ -636,10 +678,10 @@ impl FigApp {
     /// undo all see the real document, so a gesture that starts while the preview is on cannot
     /// record evaluated values. Only the pixels are previewed.
     pub(crate) fn preview_document(&mut self) -> Option<Arc<figcraft_doc::Document>> {
-        // The preview is a picture, not an edit: nothing it draws can reach the document.
+        let simplified = self.simplify_preview();
         if !self.ui.motion_open {
             self.ui.motion.preview = None;
-            return None;
+            return simplified;
         }
         let (uid, revision, page) = {
             let ds = self.session.ds().ok()?;
@@ -651,10 +693,10 @@ impl FigApp {
         {
             return Some(doc.clone());
         }
-        let doc = self.session.doc().ok()?;
+        let doc = simplified.as_deref().unwrap_or(self.session.doc().ok()?);
         if figcraft_doc::anim::motion::animated_nodes(doc, page).is_empty() {
             self.ui.motion.preview = None;
-            return None;
+            return simplified;
         }
         let measure = figcraft_engine::cmd::animation::LaidOutText;
         let evaluated = Arc::new(figcraft_doc::anim::motion::evaluate_measured(doc, page, self.ui.motion.playhead_ms, &measure));

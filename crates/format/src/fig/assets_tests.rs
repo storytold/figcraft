@@ -106,7 +106,7 @@ fn themed() -> Document {
         g.stops = vec![ColorStop { position: 0.0, color: Color::BLACK }, ColorStop { position: 1.0, color: Color::WHITE }];
         n.fills = vec![
             solid(0.5, 0.5, 0.5),
-            Paint { kind: PaintKind::Gradient(g), opacity: 1.0, visible: true, blend: BlendMode::Normal, color_alpha: 1.0 },
+            Paint { kind: PaintKind::Gradient(g), opacity: 1.0, visible: true, blend: BlendMode::Normal, color_alpha: 1.0, show_in_export: true },
         ];
         n.strokes = vec![solid(0.0, 0.0, 0.0), solid(1.0, 0.0, 0.0)];
         n.effects = vec![Effect {
@@ -1190,6 +1190,7 @@ fn the_schema_numbers_variables_styles_and_instance_data_as_the_format_does() {
     assert_eq!((node("variableConsumptionMap"), node("variableModeBySetMap"), node("variableSetModes")), (307, 316, 312));
     assert_eq!((node("variableSetID"), node("variableResolvedType"), node("variableDataValues"), node("variableScopes")), (313, 314, 315, 353));
     assert_eq!((node("styleType"), node("sortPosition"), node("description")), (163, 320, 318));
+    assert_eq!((node("isSymbolPublishable"), node("isPublishable")), (123, 174));
     assert_eq!(
         (node("styleIdForFill"), node("styleIdForStrokeFill"), node("styleIdForText"), node("styleIdForEffect"), node("styleIdForGrid")),
         (332, 333, 334, 335, 336)
@@ -1583,6 +1584,7 @@ fn checkbox_variable_and_conditional_actions_round_trip() {
         duration_ms: 300,
         easing: Easing::EaseOut,
         delay_ms: 0,
+        bound: Default::default(),
     });
 
     let (bytes, warnings) = export(&doc, None).unwrap();
@@ -1637,6 +1639,7 @@ fn overdeep_conditional_is_omitted_without_losing_the_export() {
         duration_ms: 300,
         easing: Easing::EaseOut,
         delay_ms: 0,
+        bound: Default::default(),
     });
 
     let (bytes, warnings) = export(&doc, None).unwrap();
@@ -1677,6 +1680,7 @@ fn conditional_expression_depth_boundary_round_trips() {
             duration_ms: 300,
             easing: Easing::EaseOut,
             delay_ms: 0,
+            bound: Default::default(),
         });
 
         let (bytes, warnings) = export(&doc, None).unwrap();
@@ -1721,6 +1725,7 @@ fn instance_override_conditions_respect_the_kiwi_depth_limit() {
             duration_ms: 300,
             easing: Easing::EaseOut,
             delay_ms: 0,
+            bound: Default::default(),
         });
     }
 

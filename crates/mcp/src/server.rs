@@ -7,7 +7,7 @@ use figcraft_engine::file_access::{Roots, confined};
 
 use serde_json::{Value, json};
 
-use crate::backend::Backend;
+use crate::backend::{Backend, CallFailure};
 use crate::prompts;
 use crate::resources;
 use crate::tools::{call_tool, tool_definitions};
@@ -31,7 +31,9 @@ const MAX_LINE: usize = 32 * 1024 * 1024;
 pub const INSTRUCTIONS: &str = "FigCraft is an interface design tool: pages hold frames, \
 groups, shapes, text, components and instances, with auto layout, styles, variables and prototyping. \
 Coordinates are page units (1 unit = 1 px at 100% zoom), x right and y DOWN. create_node and set_properties \
-take x/y RELATIVE TO THE PARENT (the page when there is no parent, so page coordinates); inspect_document \
+take x/y RELATIVE TO THE PARENT (the page when there is no parent, so page coordinates). Without a parent a new \
+layer goes on the page shown, which the user or another agent may switch at any time: pass the page id as \
+`parent` to put it on that page whatever is shown. inspect_document \
 reports both x/y relative to the parent frame (groups don't count) and absoluteBounds in page coordinates. Children of an auto-layout frame are \
 positioned by the layout (set layout, gap, padding, mainAlign, crossAlign, sizingH/sizingV instead). \
 Every menu item, panel action and shortcut is a command: find ids and params with list_commands (use a filter) \
@@ -78,14 +80,31 @@ struct AsAgent<'a> {
     agent: &'a str,
 }
 
-impl Backend for AsAgent<'_> {
-    fn call(&mut self, method: &str, mut params: Value) -> Result<Value, String> {
+impl AsAgent<'_> {
+    fn signed(&self, method: &str, mut params: Value) -> Value {
         if method == "engine.execute"
             && let Some(p) = params.as_object_mut()
         {
             p.insert("agent".into(), json!(self.agent));
         }
+        params
+    }
+}
+
+impl Backend for AsAgent<'_> {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let params = self.signed(method, params);
         self.inner.call(method, params)
+    }
+
+    fn call_with_outcome(&mut self, method: &str, params: Value) -> Result<Value, CallFailure> {
+        let params = self.signed(method, params);
+        self.inner.call_with_outcome(method, params)
+    }
+
+    fn call_within(&mut self, method: &str, params: Value, wait: std::time::Duration) -> Result<Value, String> {
+        let params = self.signed(method, params);
+        self.inner.call_within(method, params, wait)
     }
 
     fn has_ui(&self) -> bool {

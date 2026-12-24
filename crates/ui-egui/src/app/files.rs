@@ -56,7 +56,7 @@ impl FigApp {
             }
         };
         let name = keep.unwrap_or_else(|| r["name"].as_str().unwrap_or_default()).to_string();
-        let delivery = self.deliver_document(&name, &r);
+        let delivery = self.deliver_document(&name, &r, keep.is_none());
         if let Some(out) = r.as_object_mut() {
             out.remove("data");
             out.insert("name".into(), json!(name));
@@ -101,12 +101,12 @@ impl FigApp {
 
     /// [`download`](Self::download) for the document's own file (`file.saveAs {data: true}`'s
     /// result), through [`Services::deliver_document`] with the file as it is now.
-    fn deliver_document(&mut self, name: &str, result: &Value) -> Delivery {
+    fn deliver_document(&mut self, name: &str, result: &Value, save_as: bool) -> Delivery {
         use base64::Engine as _;
         let bytes = result["data"].as_str().and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok());
         let file = self.session.docs.get(figcraft_engine::branches::file_tab(&self.session)).map(FileSnapshot::of);
         let delivery = match (bytes, file) {
-            (Some(bytes), Some(file)) => self.services.deliver_document(name, &bytes, file),
+            (Some(bytes), Some(file)) => self.services.deliver_document(name, &bytes, file, save_as),
             _ => Delivery::Refused,
         };
         if delivery == Delivery::Refused {
@@ -182,12 +182,39 @@ impl FigApp {
             &["penpot", "svg", "png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "heic", "heif", "avif", "figcraft", "fig", "jam", "sketch", "xd"]
         };
         // Camera raw files place as the image they develop to; videos as a layer with a video fill.
-        let exts: Vec<&str> =
+        let mut exts: Vec<&str> =
             exts.iter().chain(figcraft_format::raw::openable_extensions()).chain(&figcraft_format::video::EXTENSIONS).copied().collect();
-        let title = if place { i18n::tr("Place image") } else { i18n::tr("Import") };
-        self.pick_file(title, &exts, true, |app, file| {
-            app.run_user("file.import", file);
-        });
+        if !place {
+            if self.session.doc().is_ok_and(figcraft_engine::board::is_board) {
+                exts.push("csv");
+            }
+            self.pick_file(i18n::tr("Import"), &exts, true, |app, file| {
+                app.run_user("file.import", file);
+            });
+            return;
+        }
+        // Several images picked wait in the placement queue, to be placed one at a time.
+        self.start_pick(
+            |services| -> PickFuture {
+                let title = i18n::tr("Place image");
+                match services.pick_open_contents_many(title, &exts) {
+                    Some(read) => Box::pin(async move { read.await.map(Picked::Several) }),
+                    None => {
+                        let pick = services.pick_open_many(title, &exts);
+                        Box::pin(async move { pick.await.map(Picked::Paths) })
+                    }
+                }
+            },
+            true,
+            |app, picked| {
+                // Those that could be read are placed; the user is told about the others.
+                let (files, unread) = picked.files();
+                if !unread.is_empty() {
+                    app.show_error(unread.join("\n"));
+                }
+                crate::place_queue::start(app, files);
+            },
+        );
     }
 
     /// Pick a file to open or import; `done` gets it as `file.open` and `file.import` take it (a
@@ -197,9 +224,7 @@ impl FigApp {
         self.start_pick(
             |services| -> PickFuture {
                 match services.pick_open_contents(title, exts) {
-                    Some(read) => {
-                        Box::pin(async move { read.await.map(|r| r.map_or_else(Picked::Unreadable, |(name, bytes)| Picked::Contents(name, bytes))) })
-                    }
+                    Some(read) => picked_contents(read),
                     None => {
                         let pick = services.pick_open(title, exts);
                         Box::pin(async move { pick.await.map(Picked::Path) })
@@ -308,7 +333,9 @@ impl FigApp {
         if let Some(Some(i)) = index {
             self.session.active = i;
         }
+        self.dialog_front = before;
         done(self, picked);
+        self.dialog_front = None;
         if doc.is_some()
             && self.session.ds().ok().map(|d| d.uid) == doc
             && let Some(i) = before.and_then(|u| self.session.docs.iter().position(|d| d.uid == u))
@@ -437,6 +464,11 @@ impl FigApp {
         }
         failed
     }
+}
+
+/// A file the platform picked and read ([`Services::pick_open_contents`]) as a pick.
+fn picked_contents(read: crate::ContentsFuture) -> PickFuture {
+    Box::pin(async move { read.await.map(|r| r.map_or_else(Picked::Unreadable, |(name, bytes)| Picked::Contents(name, bytes))) })
 }
 
 /// A `.figcraft` file name: the document format a Save writes (a `.fig` is an export copy).
