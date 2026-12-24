@@ -450,6 +450,7 @@ fn every_command_survives_junk_params() {
         json!({}),
         json!(null),
         json!({"ids": ["x", -1, 99999]}),
+        json!({"vertices": [null, 1e308, -1, "bad", 0, 0, 99999999]}),
         json!({"id": "nope", "x": "NaN", "props": 5}),
         json!([1, 2, 3]),
         json!({"variations": {"wght": 1e308, "": "x", "slnt": null}, "props": {"fontVariations": [1], "variationSettings": {"wdth": "-1e9"}}, "text": 7, "cursor": -3}),

@@ -48,6 +48,7 @@ use crate::cmd::props::enum_of;
 use crate::params::{boolean, f64_of, get, id, num, num_or, req_num, string, targets};
 use crate::{EngineError, Result, Session, bad, spec};
 
+pub(crate) use ops::DeleteMode;
 pub(crate) use pointer::{SplitClick, VGesture};
 pub use width::{WHit, WidthHandle, width_handles, width_hit, width_preview};
 
@@ -792,8 +793,8 @@ fn index(cmd: &str, p: &Value, key: &str) -> Result<usize> {
     Ok(v as usize)
 }
 
-/// Delete the points and segments of `parts` (`heal` keeps paths through deleted points closed).
-pub(crate) fn delete_selection(s: &mut Session, parts: Vec<EditPart>, heal: bool, then_select_next: bool) -> Result<()> {
+/// Delete the points and segments of `parts`, optionally joining the surviving ends.
+pub(crate) fn delete_selection(s: &mut Session, parts: Vec<EditPart>, mode: DeleteMode, then_select_next: bool) -> Result<()> {
     let doc = s.doc_mut()?;
     let mut next = Vec::new();
     for EditPart { id, vertices: verts, segments: segs, .. } in parts {
@@ -802,11 +803,16 @@ pub(crate) fn delete_selection(s: &mut Session, parts: Vec<EditPart>, heal: bool
             // Segments first (their indices refer to the network before points go).
             let segs: Vec<usize> =
                 segs.into_iter().filter(|si| net.segments.get(*si).is_some_and(|x| !verts.contains(&x.a) && !verts.contains(&x.b))).collect();
-            let pts: Vec<Point> = verts.iter().filter_map(|v| net.vertices.get(*v)).map(|v| v.point()).collect();
-            ops::remove_segments(net, &segs);
-            // Point indices may have shifted: find them again by position.
-            let now: Vec<usize> = pts.iter().filter_map(|p| net.vertices.iter().position(|v| v.point() == *p)).collect();
-            ops::delete_vertices(net, &now, heal);
+            let now = if segs.is_empty() {
+                // Keep the selected indices even if two different points coincide.
+                verts
+            } else {
+                let pts: Vec<Point> = verts.iter().filter_map(|v| net.vertices.get(*v)).map(|v| v.point()).collect();
+                ops::remove_segments(net, &segs);
+                // Point indices may have shifted: find them again by position.
+                pts.iter().filter_map(|p| net.vertices.iter().position(|v| v.point() == *p)).collect()
+            };
+            ops::delete_vertices_with(net, &now, mode);
             following.iter().filter_map(|p| net.vertices.iter().position(|v| v.point() == *p)).collect::<Vec<usize>>()
         })?;
         next.push((id, following));
@@ -1020,6 +1026,9 @@ pub fn key(s: &mut Session, name: &str, shift: bool, alt: bool, cmd: bool) -> Re
             if let Some(i) = ve.width_point {
                 s.execute("vector.edit.widthPoint", &json!({"action": "remove", "index": i}))?;
             }
+        }
+        ("Backspace" | "Delete", false, true, false) => {
+            s.execute("vector.deleteReconnect", &json!({}))?;
         }
         ("Backspace" | "Delete", heal, false, false) => {
             s.execute(if heal { "vector.deleteHeal" } else { "vector.edit.delete" }, &json!({}))?;
@@ -1351,7 +1360,12 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         spec!("vector.deleteHeal", "Delete and heal selection", "{vertices?} (default the selected points of every edited layer)", true, |s, p| {
             let parts = point_sets(s, p, false)?.into_iter().map(|(id, vertices)| EditPart::new(id, vertices, vec![])).collect();
-            delete_selection(s, parts, true, true)?;
+            delete_selection(s, parts, DeleteMode::Heal, true)?;
+            Ok(json!({"ok": true}))
+        }),
+        spec!("vector.deleteReconnect", "Delete points and reconnect", "{vertices?} join each selected point's two neighbours without refitting their handles", true, |s, p| {
+            let parts = point_sets(s, p, false)?.into_iter().map(|(id, vertices)| EditPart::new(id, vertices, vec![])).collect();
+            delete_selection(s, parts, DeleteMode::Reconnect, true)?;
             Ok(json!({"ok": true}))
         }),
         spec!("vector.edit.delete", "Delete points", "{vertices?, segments?} (default the selection in every edited layer)", true, |s, p| {
@@ -1360,7 +1374,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 (None, None) => ve.parts(),
                 (v, sg) => vec![EditPart::new(ve.id, v.unwrap_or_default(), sg.unwrap_or_default())],
             };
-            delete_selection(s, parts, false, true)?;
+            delete_selection(s, parts, DeleteMode::Break, true)?;
             Ok(json!({"ok": true}))
         }),
         spec!("vector.edit.cornerRadius", "Point corner radius", "{radius, vertices?}", true, |s, p| {
