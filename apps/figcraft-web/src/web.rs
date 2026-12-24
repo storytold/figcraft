@@ -141,6 +141,7 @@ pub fn start() {
                             sound: crate::sound::WebSound::new(),
                         }),
                     );
+                    fig.ui.reserve_canvas = true;
                     fig.note_recovered(recovered);
                     fig.note_shortcuts_left_out(&shortcuts_left_out);
                     // A workspace opens on its files: Home ▸ Online lists the team's.

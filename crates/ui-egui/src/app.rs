@@ -3,7 +3,9 @@ use super::clock::{
 };
 use super::open::open_extensions;
 use super::services::{DialogFuture, PickFuture, Picked, RepaintWaker, Services};
-use super::state::{LEFT_PANEL, LeftTab, MOBILE_STRIP, MobilePanel, NARROW_WIDTH, PANEL_DEFAULT, RIGHT_PANEL, RightTab, TitleBar, fit_panels};
+use super::state::{
+    CANVAS_MIN, LEFT_PANEL, LeftTab, MOBILE_STRIP, MobilePanel, NARROW_WIDTH, PANEL_DEFAULT, RIGHT_PANEL, RightTab, TitleBar, fit_panels,
+};
 use super::{
     Arc, Done, FigApp, NodeId, OsStr, Path, PathBuf, PendingAck, PendingDialog, Poll, Session, TaskContext, UiState, Value, Waker, a11y, branch_ui,
     canvas, cjk, comments, cursors, dev_compare, dialogs, frame_stats, home, home_recents, i18n, icons, import_report, json, layers, live, menus,
@@ -313,6 +315,18 @@ impl FigApp {
         motion::end_frame(self);
     }
 
+    /// Whether to show one panel at a time and how much room to reserve when docking them.
+    fn panel_layout(&self, width: f32, minimized: bool, show_right: bool) -> (bool, f32) {
+        if !self.ui.reserve_canvas || minimized || self.ui.left_collapsed || !show_right {
+            return (width < NARROW_WIDTH, CANVAS_MIN);
+        }
+        // In the web editor keep as much canvas as the two default sidebars. Use the
+        // panels' minima so dragging a divider can't make both panels disappear.
+        let rail = if self.session.prefs.nav_bar_auto_hide { 0.0 } else { layers::RAIL_WIDTH };
+        let canvas_min = 2.0 * PANEL_DEFAULT;
+        (width - rail < LEFT_PANEL.start() + RIGHT_PANEL.start() + canvas_min, canvas_min)
+    }
+
     fn frame_body(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         // Before anything reads the keys: the window's Escape, which the runtime routes to no
@@ -440,15 +454,18 @@ impl FigApp {
         // panels are minimized, the left sidebar remains minimized while the right sidebar expands
         // [...] Once all objects are deselected, the right panel minimizes again" (Explore the
         // navigation bar and left sidebar). The toolbar stays; Hide UI takes everything.
-        let narrow = !hidden && ui.available_width() < NARROW_WIDTH;
+        let wants_minimized = self.session.ds().is_ok_and(|d| d.view.ui_minimized);
+        let show_right = self.right_panel_shown(hidden);
+        let (compact, canvas_min) = self.panel_layout(ui.available_width(), wants_minimized, show_right);
+        let narrow = !hidden && compact;
         // A narrow window has no sidebars beside the canvas to take: its panels open from their
         // buttons as before, and the interface is minimized again once the window is wide.
-        let minimized = !hidden && !narrow && self.session.ds().is_ok_and(|d| d.view.ui_minimized);
+        let minimized = !hidden && !narrow && wants_minimized;
         let right_minimized = minimized && self.session.selection().is_empty();
         let mobile = self.ui.mobile_panel.filter(|_| narrow);
         self.ui.narrow = narrow;
         // A narrow window shows the right panel when its button asks for it, a board's too.
-        let right_open = (self.right_panel_shown(hidden) && !narrow && !right_minimized) || mobile == Some(MobilePanel::Right);
+        let right_open = (show_right && !narrow && !right_minimized) || mobile == Some(MobilePanel::Right);
         // A field left for the canvas commits as the panels draw, before the canvas takes the press.
         canvas::release_fields_for_press(&ctx);
         // A highlighted fill, stroke or effect row goes with the panel it's in, before it draws.
@@ -496,7 +513,9 @@ impl FigApp {
             let w = (ui.available_width() - strip).max(0.0);
             (if left_open { w } else { 0.0 }, w)
         } else {
-            fit_panels(ui.available_width(), left_open.then_some(self.ui.left_width), right_open.then_some(self.ui.right_width))
+            // fit_panels already holds back CANVAS_MIN.
+            let avail = ui.available_width() - (canvas_min - CANVAS_MIN);
+            fit_panels(avail, left_open.then_some(self.ui.left_width), right_open.then_some(self.ui.right_width))
         };
         let room = ui.available_rect_before_wrap();
         let rows = room.y_range();
