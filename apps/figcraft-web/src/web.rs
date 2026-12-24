@@ -581,7 +581,12 @@ impl Services for WebServices {
         if self.download(name, bytes) { Delivery::Saved } else { Delivery::Refused }
     }
     fn save_kept(&mut self, s: &Session, doc: u64) -> Option<Delivery> {
-        self.document.as_ref()?.save_now(s, doc, &self.ctx)
+        let document = self.document.as_ref()?;
+        let delivery = document.save_now(s, doc, &self.ctx)?;
+        if let Some(name) = document.file_name(doc) {
+            crate::api::forget(&name);
+        }
+        Some(delivery)
     }
     fn host_file(&self, doc: u64) -> Option<String> {
         if let Some(document) = &self.document {
