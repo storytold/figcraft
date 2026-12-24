@@ -356,13 +356,14 @@ enum FolderAction {
 }
 
 /// The folder colours ([`figcraft_engine::projects::FOLDER_COLORS`], in its order): each one's id,
-/// name and tone in the theme.
+/// name and tone in the theme. None follows the app accent (Preferences), so a saved colour keeps
+/// its look whichever accent is picked.
 pub(crate) fn palette(t: &Tokens) -> [(&'static str, &'static str, Color32); 5] {
     [
         ("red", tr_noop("Red"), t.danger),
         ("yellow", tr_noop("Yellow"), t.warning),
         ("green", tr_noop("Green"), t.success),
-        ("teal", tr_noop("Teal"), t.accent),
+        ("teal", tr_noop("Teal"), crate::theme::BRAND),
         ("purple", tr_noop("Purple"), t.component),
     ]
 }

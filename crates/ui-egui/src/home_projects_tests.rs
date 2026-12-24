@@ -567,6 +567,25 @@ fn a_folder_below_the_page_is_reached_by_tab_and_coloured() {
     }
 }
 
+/// A folder's colour is its own: picking another app accent leaves a teal folder teal.
+#[test]
+fn a_teal_folder_stays_teal_under_another_accent() {
+    let mut l = lib("teal-accent");
+    sidebar(&mut l.u, "All folders");
+    l.u.app.session.projects.set_folder_color(&l.northwind, Some("teal")).unwrap();
+    let teal = |l: &Lib| crate::home_projects::palette(&crate::theme::Tokens::get(&l.u.ctx))[3].2;
+    let edged = |s: &[Shape], c: egui::Color32| s.iter().any(|s| matches!(s, Shape::Rect(r) if r.stroke.color == c));
+    let before = teal(&l);
+    assert!(edged(&shapes(&mut l.u), before), "tinted teal");
+    l.u.app.session.execute("pref.accentColor", &serde_json::json!({"color": "#0D99FF"})).unwrap();
+    let s = settle(&mut l.u);
+    let accent = crate::theme::Tokens::get(&l.u.ctx).accent;
+    assert_ne!(accent, before, "the accent changed");
+    assert_eq!(teal(&l), before, "the swatch keeps its tone");
+    assert!(edged(&s, before), "the card keeps its teal");
+    assert!(!edged(&s, accent), "and doesn't take the accent");
+}
+
 #[test]
 fn a_coloured_folder_icon_stays_legible_in_every_theme() {
     for t in [crate::theme::Tokens::light(), crate::theme::Tokens::dark()] {
