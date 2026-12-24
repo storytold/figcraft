@@ -513,13 +513,18 @@ fn settings(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeId) {
     let ctx = ui.ctx().clone();
     let (drawn_id, frame) = (background_drawn_id(&ctx), ctx.cumulative_frame_nr());
     ctx.data_mut(|d| d.insert_temp(drawn_id, frame));
+    // A hex typed in another file or on another page isn't this one's: it goes uncommitted.
+    let (hex_id, here) = (Id::unique("proto_bg"), app.session.ds().ok().map(|d| (d.uid, page)));
+    if ctx.data(|d| d.get_temp(hex_id.with("owner"))) != Some(here) {
+        widgets::drop_field_edit(&ctx, hex_id);
+        ctx.data_mut(|d| d.insert_temp(hex_id.with("owner"), here));
+    }
     row(ui, 32.0, |ui| {
         let p = Paint::solid(bg);
         let (sw, opacity) =
             widgets::paint_field(ui, Id::unique("proto_bg_swatch"), Id::unique("proto_bg_a"), &p, ui.available_width(), |child, text_r| {
                 let r = text_r.shrink2(vec2(0.0, 4.0));
-                if let Some(h) =
-                    widgets::text_field_inline_named(child, Id::unique("proto_bg"), &bg.to_hex(), r, regular(11.0), tr("Background color (hex)"))
+                if let Some(h) = widgets::text_field_inline_named(child, hex_id, &bg.to_hex(), r, regular(11.0), tr("Background color (hex)"))
                     && let Some(c) = widgets::typed_color(&h, bg)
                 {
                     new_color = Some((c, None));
@@ -619,7 +624,7 @@ pub(crate) fn apart_from_background_gesture<R>(app: &mut FigApp, ctx: &egui::Con
         }
         _ => None,
     };
-    let Some((uid, page)) = scrub.or(picker) else { return f(app) };
+    let Some((uid, page)) = scrub.or(picker) else { return with_waiting_gesture(app, f) };
     #[cfg(not(target_arch = "wasm32"))]
     let from = app.session.undo_depth().0;
     let Some(aside) = app.session.set_gesture_aside(uid, page) else { return f(app) };
@@ -643,6 +648,28 @@ pub(crate) fn apart_from_background_gesture<R>(app: &mut FigApp, ctx: &egui::Con
     // A scrub whose gesture is over ignores the rest of its drag already (`settings`).
     if !goes_on && picker.is_some() {
         app.ui.picker_cut = true;
+    }
+    r
+}
+
+/// Run `f` while a background gesture set aside in the live file in front may still wait to sync
+/// (a version preview kept it): when `f` sends it, its step is the person's, not an agent's.
+fn with_waiting_gesture<R>(app: &mut FigApp, f: impl FnOnce(&mut FigApp) -> R) -> R {
+    #[cfg(not(target_arch = "wasm32"))]
+    let waiting = app
+        .session
+        .ds()
+        .ok()
+        .map(|d| d.uid)
+        .filter(|uid| app.session.live_aside_waiting(*uid))
+        .map(|uid| (uid, app.session.undo_depth().0, app.chat.agent_steps()));
+    let r = f(app);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some((uid, from, agent_steps)) = waiting
+        && !app.session.live_aside_waiting(uid)
+        && app.session.live_aside_stepped(uid)
+    {
+        app.chat.person_step_inside(uid, from, agent_steps);
     }
     r
 }

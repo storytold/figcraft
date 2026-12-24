@@ -2571,6 +2571,99 @@ fn the_undo_key_mid_background_drag_takes_back_the_drag() {
     }
 }
 
+/// Cmd/Ctrl+V during a prototype background drag: the paste is an undo step of its own after the
+/// drag's, and the rest of the drag changes nothing.
+#[test]
+fn the_paste_key_mid_background_drag_is_its_own_undo_step() {
+    let mut u = Ui::new(Session::new());
+    u.app.run("proto.settings", json!({"background": "#336699"}));
+    u.app.session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    u.app.run("edit.copy", json!({}));
+    u.app.run("select.none", json!({}));
+    let (before, nodes) = (shown_background(&u), u.app.session.doc().unwrap().nodes().count());
+    let from = hold_background_drag(&mut u, false);
+    let held = shown_background(&u);
+    assert_ne!(held, before, "the drag is live");
+    let m = Modifiers::COMMAND;
+    let v = |pressed| Event::Key { key: Key::V, physical_key: Some(Key::V), pressed, repeat: false, modifiers: m };
+    u.frame_with(vec![v(true), v(false)], m);
+    u.frame(vec![]);
+    finish_background_drag(&mut u, from);
+    let count = |u: &Ui| u.app.session.doc().unwrap().nodes().count();
+    assert!(count(&u) > nodes, "pasted");
+    assert_eq!(shown_background(&u), held, "the rest of the drag changed nothing");
+    u.app.run("edit.undo", json!({"scope": "file"}));
+    assert_eq!((count(&u), shown_background(&u)), (nodes, held), "undo takes back the paste alone");
+    u.app.run("edit.undo", json!({"scope": "file"}));
+    assert_eq!(shown_background(&u), before, "then the drag");
+}
+
+/// A hex typed into the Background row and not committed doesn't follow a switch to another file:
+/// Enter there leaves that file's colour and undo history alone.
+#[test]
+fn a_background_hex_draft_stays_with_its_file() {
+    let mut s = Session::new();
+    s.execute("proto.settings", &json!({"background": "#336699"})).unwrap();
+    s.execute("file.new", &json!({"name": "Other"})).unwrap();
+    s.execute("proto.settings", &json!({"background": "#AA5500"})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.right_tab = crate::state::RightTab::Prototype;
+    u.frame(vec![]);
+    let hex = u.ctx.read_response(Id::unique("proto_bg").with("click")).expect("the hex field").rect.center();
+    click(&mut u, hex);
+    u.frame(vec![Event::Text("112233".into())]);
+    let (before, steps) = (shown_background(&u), undo_steps(&u));
+    u.app.run("doc.nextTab", json!({}));
+    u.frame(vec![]);
+    let (other, other_steps) = (shown_background(&u), undo_steps(&u));
+    key(&mut u, Key::Enter, Modifiers::NONE);
+    assert_eq!((shown_background(&u), undo_steps(&u)), (other, other_steps), "the other file is untouched");
+    u.app.run("doc.nextTab", json!({}));
+    u.frame(vec![]);
+    assert_eq!((shown_background(&u), undo_steps(&u)), (before, steps), "the draft went uncommitted");
+}
+
+/// In a live file, an agent shows a version during the person's background drag, goes back and
+/// makes a layer: the drag, sent when the preview ends, stays the person's, and Undo answer takes
+/// back the layer alone.
+#[test]
+fn undo_answer_leaves_a_live_drag_sent_after_a_version_preview() {
+    use crate::chat::Entry;
+    let (mut h, _) = crate::live_tests::Harness::new();
+    h.joined();
+    h.sync();
+    let mut u = Ui::new(Session::new());
+    std::mem::swap(&mut u.app, &mut h.app);
+    u.frame(vec![]);
+    u.app.session.execute("file.saveVersion", &json!({"name": "Before"})).unwrap();
+    let nodes = u.app.session.doc().unwrap().nodes().count();
+    let from = hold_background_drag(&mut u, false);
+    let held = shown_background(&u);
+    u.app.chat.begin_turn(&u.app.session);
+    let at = pos2(from.x - 50.0, from.y);
+    let calls = [
+        ("version.preview", json!({"index": 0})),
+        ("version.exitPreview", json!({})),
+        ("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})),
+    ];
+    for (command, params) in calls {
+        let call = json!({"command": command, "params": params, "window": 0, "agent": figcraft_agent::AGENT_NAME});
+        assert!(control_mid_drag(&mut u, "engine.execute", call, at).is_ok(), "{command}");
+    }
+    u.frame_with(
+        vec![Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }],
+        Modifiers::NONE,
+    );
+    u.app.chat.apply(figcraft_agent::ChatEvent::Done { stopped: false });
+    u.app.chat.finish_turn(&u.app.session);
+    let i = u.app.chat.entries.iter().position(|e| matches!(e, Entry::Changes { .. })).expect("the answer's changes");
+    let Entry::Changes { steps, .. } = u.app.chat.entries[i] else { panic!("a changes line") };
+    assert!(u.app.chat.can_undo(i), "Undo answer is offered");
+    assert_eq!(steps, 1, "the agent's layer alone");
+    u.app.run("edit.undo", json!({"scope": "file"}));
+    assert_eq!((u.app.session.doc().unwrap().nodes().count(), shown_background(&u)), (nodes, held));
+}
+
 /// An agent's edit that arrives during a prototype background drag the person began before the
 /// turn: Undo answer takes back the agent's edit alone, and the person's colour stays.
 #[test]

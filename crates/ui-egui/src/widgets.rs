@@ -492,11 +492,16 @@ pub fn number_field_bindable(
 /// Drop only this editor's transient state, before a natural focus-loss branch can read it.
 fn cancel_retargeted_field_save(ui: &mut Ui, id: Id) {
     let editor = id.with("te");
-    if !crate::shortcuts::take_field_save_cancellation(ui.ctx(), editor) {
-        return;
+    if crate::shortcuts::take_field_save_cancellation(ui.ctx(), editor) {
+        drop_field_edit(ui.ctx(), id);
     }
+}
+
+/// End what text field `id` is editing without committing it: its draft and its focus go.
+pub(crate) fn drop_field_edit(ctx: &egui::Context, id: Id) {
+    let editor = id.with("te");
     let select_all = select_all_id(editor);
-    ui.data_mut(|d| {
+    ctx.data_mut(|d| {
         d.remove::<String>(id);
         d.remove::<String>(id.with("editing"));
         d.remove::<String>(id.with("kept"));
@@ -505,7 +510,7 @@ fn cancel_retargeted_field_save(ui: &mut Ui, id: Id) {
         d.remove::<bool>(select_all);
         d.remove::<egui::text_edit::TextEditState>(editor);
     });
-    ui.memory_mut(|m| m.surrender_focus(editor));
+    ctx.memory_mut(|m| m.surrender_focus(editor));
 }
 
 /// A snapshot of the active document and selection generation.

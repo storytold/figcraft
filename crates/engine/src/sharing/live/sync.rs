@@ -127,6 +127,11 @@ impl Session {
         self.live.doc(uid).is_some_and(|l| l.aside_stepped)
     }
 
+    /// Whether a gesture set aside on document `uid` still waits to sync (a preview kept it).
+    pub fn live_aside_waiting(&self, uid: u64) -> bool {
+        self.live.doc(uid).is_some_and(|l| l.aside.is_some())
+    }
+
     /// A group of commands on document `uid` starts (`on`) or ends: in between its edits don't
     /// sync on their own.
     pub(crate) fn live_hold(&mut self, uid: u64, on: bool) {
