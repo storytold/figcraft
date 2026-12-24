@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use figcraft_collab::message::{self, Access, CatchUp, ClientMsg, Hello, Presence, ServerMsg, Signal};
 use figcraft_collab::{Client, Limits};
-use figcraft_doc::{Document, NodeId};
+use figcraft_doc::{Document, NodeGuid, NodeId};
 use figcraft_engine::live::{Event, PEOPLE, Status, TOO_LARGE_TO_JOIN};
 use tungstenite::protocol::WebSocket;
 use tungstenite::{Bytes, Message};
@@ -95,6 +95,7 @@ pub(crate) fn host_on_loopback(limits: NetLimits, core: Limits, tls: bool) -> (H
         file: FILE.into(),
         token: TOKEN.into(),
         view_token: None,
+        comment_token: None,
         doc,
         name: "Hana".into(),
         limits,
@@ -161,7 +162,7 @@ impl Raw {
     fn next(&mut self) -> Option<ServerMsg> {
         loop {
             match self.0.read() {
-                Ok(Message::Binary(b)) => return Some(message::decode(&b, 64 << 20).unwrap()),
+                Ok(Message::Binary(b)) => return Some(message::decode_server(&b, 64 << 20).unwrap()),
                 Ok(Message::Close(_)) | Err(_) => return None,
                 Ok(_) => {}
             }
@@ -253,13 +254,21 @@ fn a_wrong_token_or_file_is_refused() {
 /// Join `addr` with `token` over a bare socket and make an edit: what the welcome allowed, and
 /// whether the host took the edit (`Changes`) or rejected it (`Reject`).
 fn join_and_edit(addr: SocketAddr, token: &str) -> (Access, ServerMsg) {
+    join_and_change(addr, token, |doc| {
+        doc.add_page("Mine");
+    })
+}
+
+/// Join `addr` with `token` over a bare socket and change the file with `f`: what the welcome
+/// allowed, and whether the host took the change (`Changes`) or rejected it (`Reject`).
+fn join_and_change(addr: SocketAddr, token: &str, f: impl FnOnce(&mut Document)) -> (Access, ServerMsg) {
     let mut raw = Raw::hello(addr, token);
     let mut welcome = std::iter::from_fn(|| raw.next()).find(|m| matches!(m, ServerMsg::Welcome { .. })).expect("a welcome");
     message::unpack(&mut welcome, 64 << 20).unwrap();
     let ServerMsg::Welcome { access, .. } = welcome else { panic!("not a welcome: {welcome:?}") };
     let mut client = Client::join(welcome).unwrap();
     let mut doc = client.document().clone();
-    doc.add_page("Mine");
+    f(&mut doc);
     assert!(raw.send(&client.edit(&doc).unwrap().unwrap()));
     let answer = std::iter::from_fn(|| raw.next()).find(|m| matches!(m, ServerMsg::Changes(_) | ServerMsg::Reject { .. })).expect("an answer");
     (access, answer)
@@ -281,6 +290,7 @@ fn a_view_token_lets_people_look_and_not_edit() {
             file: FILE.into(),
             token: TOKEN.into(),
             view_token: Some(view.into()),
+            comment_token: None,
             doc,
             name: "Hana".into(),
             limits: fast_limits(),
@@ -299,6 +309,57 @@ fn a_view_token_lets_people_look_and_not_edit() {
     assert!(matches!(answer, ServerMsg::Changes(_)), "{answer:?}");
     let refusal = Raw::hello(host.addr(), "WrongWrongWrongWrong00").refusal();
     assert!(refusal.as_deref().is_some_and(|r| r.contains("token")), "{refusal:?}");
+    host.stop();
+}
+
+/// A session hosted with a comment token as well (a local network share's comment code): whoever
+/// joins with it is welcomed as a commenter, their comment threads are taken and reach the host,
+/// their other edits are rejected with the comment-only reason; the edit and view tokens keep what
+/// they allow, and a comment token equal to either of them isn't hosted.
+#[test]
+fn a_comment_token_lets_people_comment_and_not_edit() {
+    const VIEW: &str = "ViewOnlyViewOnlyView00";
+    const COMMENT: &str = "CommentCommentComment0";
+    let mut probe = Probe::new();
+    let cfg = |comment: &str| {
+        let mut doc = Document::new("Shared file");
+        doc.repair();
+        HostConfig {
+            addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            any_port_if_taken: false,
+            file: FILE.into(),
+            token: TOKEN.into(),
+            view_token: Some(VIEW.into()),
+            comment_token: Some(comment.into()),
+            doc,
+            name: "Hana".into(),
+            limits: fast_limits(),
+            core: Limits::default(),
+            tls: false,
+        }
+    };
+    for taken in [TOKEN, VIEW] {
+        let e = Host::start(cfg(taken), probe.inbox.clone()).err().expect("a comment token equal to another token is refused");
+        assert!(e.to_string().contains("comment secret"), "{e}");
+    }
+    let mut host = Host::start(cfg(COMMENT), probe.inbox.clone()).unwrap();
+    let (access, answer) = join_and_edit(host.addr(), COMMENT);
+    assert_eq!(access, Access::Comment);
+    assert!(matches!(&answer, ServerMsg::Reject { reason, .. } if reason == figcraft_collab::COMMENT_ONLY), "{answer:?}");
+    let (access, answer) = join_and_change(host.addr(), COMMENT, |d| {
+        let (id, page) = (d.new_comment_id(), d.first_page().unwrap());
+        let first = figcraft_doc::Message::new("Cy", "Bigger logo?", 0);
+        let c =
+            figcraft_doc::Comment { id, page, x: 10.0, y: 20.0, anchor: None, area: None, first, resolved: false, replies: vec![], read_by: None };
+        d.comments.push(c);
+    });
+    assert_eq!(access, Access::Comment);
+    assert!(matches!(answer, ServerMsg::Changes(_)), "{answer:?}");
+    probe.wait("the host gets the comment", |e| {
+        e.iter().any(|e| matches!(e, Event::Sync(ServerMsg::Changes(c)) if format!("{c:?}").contains("Bigger logo?")))
+    });
+    assert_eq!(join_and_edit(host.addr(), VIEW).0, Access::View);
+    assert_eq!(join_and_edit(host.addr(), TOKEN).0, Access::Edit);
     host.stop();
 }
 
@@ -322,6 +383,7 @@ fn a_file_with_review_settings_past_the_limits_is_not_shared() {
         file: FILE.into(),
         token: TOKEN.into(),
         view_token: None,
+        comment_token: None,
         doc,
         name: "Hana".into(),
         limits: fast_limits(),
@@ -766,25 +828,72 @@ fn upload_keeps_the_connection(idle: Duration, keepalive: Duration, stall: Durat
 /// client from before gets it as it always did (#1665).
 #[test]
 fn welcomes_are_packed_only_for_clients_that_read_them() {
-    let (mut host, _hp, invite) = start();
+    // A fixture of this test's own, so the page's minted token is known exactly.
+    let mut doc = Document::new("Shared file");
+    doc.repair();
+    let page = doc.first_page().unwrap();
+    let page_guid = doc.node(page).unwrap().guid;
+    let probe = Probe::new();
+    let cfg = HostConfig {
+        addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        any_port_if_taken: false,
+        file: FILE.into(),
+        token: TOKEN.into(),
+        view_token: None,
+        comment_token: None,
+        doc,
+        name: "Hana".into(),
+        limits: fast_limits(),
+        core: Limits::default(),
+        tls: false,
+    };
+    let mut host = Host::start(cfg, probe.inbox.clone()).unwrap();
+    let invite = Invite { server: host.endpoint(host.addr().to_string()), file: FILE.into(), token: TOKEN.into() };
     let addr: SocketAddr = invite.server.host.parse().unwrap();
     let mut old = Raw::connect(addr);
     let ClientMsg::Hello(h) = Client::hello(FILE, TOKEN, "Old", "") else { panic!("not a hello") };
     assert!(old.send(&ClientMsg::Hello(Hello { client_version: "0.12.1 signals hosting comments".into(), ..h.clone() })));
-    let Some(ServerMsg::Welcome { catch_up: CatchUp::Snapshot(plain), .. }) = old.next() else { panic!("no plain welcome") };
+    let Some(ServerMsg::Welcome { catch_up: CatchUp::Snapshot(plain), guid_capable: old_capable, .. }) = old.next() else {
+        panic!("no plain welcome")
+    };
+    assert!(!old_capable, "the legacy welcome carries no token capability");
+    // Wire-level, before any replay: the plain snapshot contains no token property at all.
+    assert!(
+        plain.iter().all(|c| match c {
+            figcraft_collab::Change::Create { props, .. } => props.iter().all(|(p, _)| *p != figcraft_collab::Prop::Guid),
+            figcraft_collab::Change::Set { prop, .. } => *prop != figcraft_collab::Prop::Guid,
+            _ => true,
+        }),
+        "no Guid property in the legacy snapshot: {plain:?}"
+    );
     let mut mid = Raw::connect(addr);
     assert!(mid.send(&ClientMsg::Hello(Hello { client_version: "0.18.1 signals hosting comments packed design-review branches".into(), ..h })));
     let Some(mut packed_welcome @ ServerMsg::Welcome { catch_up: CatchUp::Packed(_), .. }) = mid.next() else { panic!("no packed welcome") };
     message::unpack(&mut packed_welcome, 64 << 20).unwrap();
     assert!(matches!(packed_welcome, ServerMsg::Welcome { catch_up: CatchUp::Snapshot(s), .. } if s == plain), "the same document");
     let mut new = Raw::hello(addr, TOKEN);
-    let Some(mut delta_welcome @ ServerMsg::Welcome { catch_up: CatchUp::DeltaSnapshot(_), .. }) = new.next() else {
+    let Some(mut delta_welcome @ ServerMsg::Welcome { catch_up: CatchUp::DeltaSnapshot(_), guid_capable: new_capable, .. }) = new.next() else {
         panic!("no delta snapshot welcome")
     };
+    assert!(new_capable, "the capable welcome carries the token capability");
     message::unpack(&mut delta_welcome, 64 << 20).unwrap();
     let delta_doc = Client::join(delta_welcome).unwrap().document().clone();
     let plain_doc = figcraft_collab::Replica::from_snapshot(plain).unwrap().document().clone();
-    assert_eq!(delta_doc, plain_doc, "delta snapshot opens the exact same document");
+    // The capable peer's delta snapshot carries the layers' tokens whole; the older peer's plain
+    // snapshot has them stripped, so its replay derives its own. Strict equality (tokens
+    // included) is the capable peer's contract — pinned here against the packed snapshot's
+    // stripped form rebuilt tokenlessly — while the legacy peer agrees on the design.
+    let tokenless = |doc: &Document| {
+        let mut doc = doc.clone();
+        for id in doc.ids().collect::<Vec<_>>() {
+            if let Some(n) = doc.node_mut(id) {
+                n.guid = NodeGuid::ZERO;
+            }
+        }
+        doc
+    };
+    assert_eq!(delta_doc.node(page).unwrap().guid, page_guid, "the delta snapshot carries the exact minted token, not a derived stand-in");
+    assert_eq!(tokenless(&delta_doc), tokenless(&plain_doc), "same design in both welcomes, tokens aside");
     host.stop();
 }
 
@@ -829,6 +938,40 @@ fn signals_reach_only_clients_that_read_them_and_are_rate_limited() {
     assert!(chats.iter().all(|s| s.kind == Signal::CHAT && s.text.ends_with(' ')), "cleaned on the way");
     assert!(new.send(&ClientMsg::Ping));
     assert_eq!(until_presence_or_pong(&mut new), Some(ServerMsg::Pong), "still connected");
+    host.stop();
+}
+
+#[test]
+fn emotes_go_round_a_session_and_a_flood_of_them_is_held_back() {
+    let (mut host, mut hp, invite) = start();
+    let addr: SocketAddr = invite.server.host.parse().unwrap();
+    hp.wait("the host's own ready", |e| e.iter().any(|e| matches!(e, Event::Signal(_, s) if s.kind == Signal::READY)));
+    let mut ada = Raw::hello(addr, TOKEN);
+    let Some(ServerMsg::Welcome { client_id: me, .. }) = ada.next() else { panic!("no welcome") };
+    assert_eq!(ada.next(), Some(ServerMsg::Signal { client_id: me, signal: Signal::ready() }));
+    // The host's emote reaches Ada as it was sent.
+    let page = NodeId(3);
+    host.send(ClientMsg::Signal(Signal::emote("heart", page, 10.0, -20.5)));
+    let hana = host.me().client_id;
+    let got = loop {
+        match ada.next() {
+            Some(ServerMsg::Signal { client_id, signal }) if client_id == hana => break signal,
+            Some(_) => {}
+            None => panic!("the emote never came"),
+        }
+    };
+    assert_eq!(got.emote_of(), Some(("heart", page, 10.0, -20.5)));
+    // Ada floods: the excess is dropped, the connection stays and what passes reads as emotes.
+    for i in 0..200 {
+        assert!(ada.send(&ClientMsg::Signal(Signal::emote("clap", page, f64::from(i), 0.0))));
+    }
+    assert!(ada.send(&ClientMsg::Presence(presence(3.0, 4.0))));
+    hp.wait("the flood's end", |e| e.iter().any(|e| matches!(e, Event::Presence(id, _) if *id == me)));
+    let emotes: Vec<&Signal> = hp.events.iter().filter_map(|e| if let Event::Signal(id, s) = e { (*id == me).then_some(s) } else { None }).collect();
+    assert!(emotes.len() >= 40 && emotes.len() < 200, "{} of 200 got through", emotes.len());
+    assert!(emotes.iter().all(|s| s.emote_of().is_some_and(|(kind, p, _, _)| kind == "clap" && p == page)));
+    assert!(ada.send(&ClientMsg::Ping));
+    assert_eq!(until_presence_or_pong(&mut ada), Some(ServerMsg::Pong), "still connected");
     host.stop();
 }
 
@@ -885,6 +1028,7 @@ fn a_welcome_over_the_size_limit_says_the_file_is_too_large() {
         file: FILE.into(),
         token: TOKEN.into(),
         view_token: None,
+        comment_token: None,
         doc,
         name: "Hana".into(),
         limits: fast_limits(),

@@ -19,9 +19,9 @@ const VARIABLES_SIDECAR: &str = ".variables.json";
 /// `.json` that is the user's keys, not a document.
 const SHORTCUTS_FILE: &str = ".shortcuts.json";
 
-/// The name `craft-web-host` gives an open request that carries no usable one (it cleans a host's
-/// name and falls back to this).
-const NAMELESS: &str = "document";
+/// The name an open request stands under when the host sent no usable one (`craft-web-host` cleans
+/// a host's name and gives `None` for that).
+pub(crate) const NAMELESS: &str = "document";
 
 /// A usable file name for an open request: the cleaned name the crate hands over, or
 /// [`DEFAULT_OPEN_NAME`] when the host sent none.

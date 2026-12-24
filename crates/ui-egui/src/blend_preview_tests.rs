@@ -48,7 +48,8 @@ fn every_row_of_the_blend_menu_previews_its_own_mode_under_the_pointer() {
 fn a_hovered_layer_blend_shows_on_the_canvas_and_leaves_no_trace() {
     let (mut u, a) = scene();
     let ctx = u.ctx.clone();
-    assert_eq!(u.app.session.doc().unwrap().node(a).unwrap().blend, BlendMode::Normal);
+    let before = u.app.session.doc().unwrap().node(a).unwrap().blend;
+    assert_ne!(before, BlendMode::Multiply);
     let steps = u.app.session.undo_labels(100).len();
     crate::right::preview_blend(&mut u.app, &ctx, &[a], BlendMode::Multiply);
     assert_eq!(u.app.session.doc().unwrap().node(a).unwrap().blend, BlendMode::Multiply, "the canvas shows the hovered mode");
@@ -56,7 +57,7 @@ fn a_hovered_layer_blend_shows_on_the_canvas_and_leaves_no_trace() {
     // Nothing asks for it on the next frame: the layer is back as it was.
     u.frame(vec![]);
     u.frame(vec![]);
-    assert_eq!(u.app.session.doc().unwrap().node(a).unwrap().blend, BlendMode::Normal, "the preview ended");
+    assert_eq!(u.app.session.doc().unwrap().node(a).unwrap().blend, before, "the preview ended");
     assert!(!figcraft_engine::textpreview::active(&u.app.session));
     assert_eq!(u.app.session.undo_labels(100).len(), steps, "a preview is no undo step");
 }
@@ -64,6 +65,7 @@ fn a_hovered_layer_blend_shows_on_the_canvas_and_leaves_no_trace() {
 #[test]
 fn picking_after_a_preview_is_one_step_back_to_the_original() {
     let (mut u, a) = scene();
+    let before = u.app.session.doc().unwrap().node(a).unwrap().blend;
     let steps = u.app.session.undo_labels(100).len();
     crate::right::preview_blend(&mut u.app, &u.ctx.clone(), &[a], BlendMode::Multiply);
     // The click lands while the hovered mode shows: the pick applies to the document, not the preview.
@@ -72,7 +74,7 @@ fn picking_after_a_preview_is_one_step_back_to_the_original() {
     assert!(!figcraft_engine::textpreview::active(&u.app.session), "the pick ended the preview");
     assert_eq!(u.app.session.undo_labels(100).len(), steps + 1, "one undo step");
     u.app.session.undo().unwrap();
-    assert_eq!(u.app.session.doc().unwrap().node(a).unwrap().blend, BlendMode::Normal, "undo goes back to the original, not the hovered mode");
+    assert_eq!(u.app.session.doc().unwrap().node(a).unwrap().blend, before, "undo goes back to the original, not the hovered mode");
 }
 
 #[test]
