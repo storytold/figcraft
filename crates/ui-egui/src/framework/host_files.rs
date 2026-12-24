@@ -119,8 +119,15 @@ impl Files for HostFiles {
 impl FigApp {
     /// Opens the folder dialogs the framework asked for in this frame. Each answers its pick when the dialog
     /// closes. One asked for while another dialog is open is answered as cancelled: FigCraft opens one at a time.
+    /// So is one a frame of simulated input asked for ([`figcraft_engine::file_access::automated`]): its answer would
+    /// arrive in a later frame, the person's own, and set what only they may choose.
     pub(crate) fn open_host_picks(&mut self, ctx: &egui::Context) {
         for (id, title) in self.host_files.take_asked() {
+            if figcraft_engine::file_access::automated() {
+                self.host_files.answer(id, Picked::Cancelled);
+                self.show_error(tr("Agents can't choose this folder: only a person can").to_string());
+                continue;
+            }
             if self.pending_dialog.is_some() {
                 self.host_files.answer(id, Picked::Cancelled);
                 continue;
