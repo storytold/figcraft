@@ -129,6 +129,26 @@ pub fn points(app: &mut FigApp, ui: &mut Ui, doc: &Document, ve: &VectorEdit) {
         let e = widgets::number_field_mixed(ui, Id::unique("vpt_y"), Lead::Text("Y"), shared(|p| p.y), "", col, 1.0);
         point_edit(app, "y", e);
     });
+    // Handle commands include selected segment ends and points in the other edited layers.
+    row(ui, 32.0, |ui| {
+        for (label, cmd) in [(tr("Smooth"), "vector.edit.smooth"), (tr("Straight"), "vector.edit.straighten")] {
+            if widgets::button(ui, label, false, true).on_hover_text(crate::shortcuts::tip(label, cmd)).clicked() {
+                app.run(cmd, json!({}));
+            }
+        }
+    });
+    widgets::sublabels(ui, tr("Mirroring"), None);
+    row(ui, 32.0, |ui| {
+        let modes = [HandleMirroring::None, HandleMirroring::Angle, HandleMirroring::AngleAndLength];
+        let buttons =
+            [(Icon::HandlesFree, tr("No mirroring")), (Icon::HandlesAngle, tr("Mirror angle")), (Icon::HandlesEqual, tr("Mirror angle and length"))];
+        let active = vectoredit::selected_mirroring(doc, ve).and_then(|mode| modes.iter().position(|m| *m == mode));
+        if let Some(i) = widgets::start_segmented(ui, &buttons, active, (col * 2.0 + 8.0) / 3.0)
+            && let Some(mode) = modes.get(i)
+        {
+            app.run("vector.edit.mirroring", json!({"mode": mode.id()}));
+        }
+    });
     // The rest edits the active layer's points.
     if pts.is_empty() {
         ui.add_space(8.0);
@@ -145,7 +165,6 @@ pub fn points(app: &mut FigApp, ui: &mut Ui, doc: &Document, ve: &VectorEdit) {
     }
     let vertex = |v: &usize| net.vertices.get(*v).copied();
     let radius = same(pts.iter().map(|v| vertex(v).map(|x| x.radius))).flatten();
-    let mirror = same(pts.iter().map(|v| net.mirroring(*v)));
     // A point's own cap and join (`Some(None)`: the layer's; `None`: mixed).
     let cap = same(pts.iter().map(|v| vertex(v).map(|x| x.cap))).flatten();
     let join = same(pts.iter().map(|v| vertex(v).map(|x| x.join))).flatten();
@@ -154,23 +173,6 @@ pub fn points(app: &mut FigApp, ui: &mut Ui, doc: &Document, ve: &VectorEdit) {
         let e =
             widgets::number_field(ui, Id::unique("vpt_radius"), Lead::Icon(Icon::CornerRadius, tr("Corner radius")), radius.map(round), "", col, 1.0);
         point_field(app, "vector.edit.cornerRadius", e, |v| json!({"radius": v.max(0.0)}));
-    });
-    widgets::sublabels(ui, tr("Mirroring"), None);
-    row(ui, 32.0, |ui| {
-        let label = |m: HandleMirroring| match m {
-            HandleMirroring::None => tr("No mirroring"),
-            HandleMirroring::Angle => tr("Mirror angle"),
-            HandleMirroring::AngleAndLength => tr("Mirror angle and length"),
-        };
-        let resp = widgets::dropdown(ui, mirror.map(label).unwrap_or(tr("Mixed")), col * 2.0 + 8.0, None);
-        menu_popup(&resp).show(|ui| {
-            for m in [HandleMirroring::None, HandleMirroring::Angle, HandleMirroring::AngleAndLength] {
-                if menu_item(ui, label(m), "") {
-                    app.run("vector.edit.mirroring", json!({"mode": m.id()}));
-                    ui.close();
-                }
-            }
-        });
     });
     // The stroke where it ends and turns at these points.
     let own = |set: Option<Option<&'static str>>| match set {

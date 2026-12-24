@@ -870,6 +870,19 @@ fn draw(p: &P, icon: Icon) {
         Bend => {
             bend(p);
         }
+        HandlesFree | HandlesAngle | HandlesEqual => {
+            // A square vertex and two round handles. The middle example has unequal arms.
+            let (x, y) = match icon {
+                HandlesFree => (2.0, 5.0),
+                HandlesAngle => (5.0, 10.0),
+                _ => (2.0, 12.0),
+            };
+            p.line(x, y, 8.0, 8.0);
+            p.line(8.0, 8.0, 14.0, 4.0);
+            p.dot(x, y, 1.5);
+            p.dot(14.0, 4.0, 1.5);
+            p.fill_rect(6.5, 6.5, 9.5, 9.5, 0.0);
+        }
         PaintBucket => {
             p.rounded(&[(2.0, 8.6), (7.2, 3.4), (12.4, 8.6), (7.2, 13.8)], 1.1);
             p.fill(&[(2.4, 8.6), (12.0, 8.6), (7.2, 13.35)]);

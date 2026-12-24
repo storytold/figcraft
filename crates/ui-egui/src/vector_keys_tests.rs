@@ -95,3 +95,44 @@ fn a_cut_command_outside_edit_mode_cuts_the_layer() {
     u.frame_with(vec![Event::Cut], Modifiers::SHIFT);
     assert!(u.app.session.doc().unwrap().node(path).is_none(), "outside edit mode the selected layer is cut");
 }
+
+#[test]
+fn smooth_and_straight_buttons_edit_selected_points_across_layers() {
+    use crate::missing_fonts_tests::click_button;
+    let mut s = Session::new();
+    let mut square = |x| id(s.execute("shape.rectangle", &json!({"x": x, "width": 100, "height": 80})).unwrap());
+    let (a, b) = (square(0), square(200));
+    s.execute("vector.edit.begin", &json!({"ids": [a, b]})).unwrap();
+    s.execute("vector.edit.select", &json!({"id": a, "segments": [0]})).unwrap();
+    s.execute("vector.edit.select", &json!({"id": b, "vertices": [2], "add": true})).unwrap();
+    let mut u = Ui::new(s);
+    let curved = |u: &Ui, id| {
+        let n = net(u, id);
+        (0..n.vertices.len()).filter(|&v| n.incident(v).iter().any(|&(i, start)| n.handle(i, start) != Some((0.0, 0.0)))).collect::<Vec<_>>()
+    };
+    click_button(&mut u, "Smooth");
+    assert_eq!(curved(&u, a), [0, 1]);
+    assert_eq!(curved(&u, b), [2]);
+    click_button(&mut u, "Straight");
+    assert!(curved(&u, a).is_empty() && curved(&u, b).is_empty());
+    u.app.session.undo().unwrap();
+    assert_eq!(curved(&u, a), [0, 1]);
+    assert_eq!(curved(&u, b), [2]);
+    u.app.session.undo().unwrap();
+    assert!(curved(&u, a).is_empty() && curved(&u, b).is_empty());
+}
+
+#[test]
+fn point_conversion_actions_are_searchable_and_accept_shortcuts() {
+    let _keys = crate::shortcuts_tests::user_keys();
+    let mut u = Ui::new(Session::new());
+    let layer = abc(&mut u);
+    for (name, command, smooth) in [("Smooth points", "vector.edit.smooth", true), ("Straighten points", "vector.edit.straighten", false)] {
+        let results = crate::menus::palette_sections(&u.app, name, crate::menus::PaletteTab::All);
+        assert!(results.into_iter().flat_map(|(_, rows)| rows).any(|r| r.key == format!("command:{command}")));
+        u.app.run("pref.shortcut", json!({"id": command, "keys": ["Alt+Shift+F9"]}));
+        crate::shortcuts_tests::press(&mut u, egui::Key::F9, Modifiers::ALT | Modifiers::SHIFT);
+        u.app.run("pref.shortcutsReset", json!({}));
+        assert_eq!(net(&u, layer).segments.iter().any(|seg| !seg.is_straight()), smooth);
+    }
+}
