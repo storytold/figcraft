@@ -669,8 +669,22 @@ fn show_only(doc: &mut Document, order: &[(NodeId, Option<NodeId>)], shown: &[(N
     Ok(())
 }
 
+/// `scale`, lowered so an image of what covers `area` stays within [`MAX_SIDE`]: a fixed layer
+/// far wider than the screen, for one, which the content's size doesn't count.
+fn layer_scale(scale: f64, area: Rect) -> f64 {
+    scale.min(MAX_SIDE / area.width().max(area.height()))
+}
+
+/// A PNG of `frame` drawn in `area` of the page at `scale`, as [`encode_file`] draws it.
+fn area_png(doc: &Document, frame: NodeId, area: Rect, scale: f64) -> Result<Vec<u8>> {
+    let pix = figcraft_render::render_area_over(doc, &[frame], &super::export::backdrop_layers(doc, &[frame]), area, scale)
+        .ok_or_else(|| EngineError::Other("render failed".into()))?;
+    figcraft_render::encode_export_with(&pix, ExportFormat::Png, doc.color_profile, ExportSetting::DEFAULT_QUALITY).map_err(EngineError::Other)
+}
+
 /// The fixed and sticky layers of scrolling `frame` (its direct children, as in the player), each
-/// drawn alone at `scale`, and the images of the scrolling layers above each sticky one (the whole
+/// drawn alone at `scale` (less for one too big for it; one a mask clips with that mask, where it
+/// is at the start), and the images of the scrolling layers above each sticky one (the whole
 /// frame's size, without its own fills, strokes and effects), in the order the frame paints them.
 /// Leaves them all hidden in `doc`, so the frame's image is the content under every sticky layer
 /// and nothing shows twice. Each image keeps the masks that clip its layers.
@@ -682,7 +696,10 @@ fn pin_layers(doc: &mut Document, frame: NodeId, scale: f64) -> Result<Vec<Pinne
         format!("<img{class} alt=\"{}\" src=\"data:image/png;base64,{}\">", attr_escape(alt), base64::engine::general_purpose::STANDARD.encode(png))
     };
     let mut layers: Vec<Pinned> = Vec::new();
-    for &(c, _) in &order {
+    // The layers a mask clips, by their place in `layers`, with their names: drawn below, in the
+    // frame with that mask.
+    let mut masked: Vec<(usize, String)> = Vec::new();
+    for &(c, mask) in &order {
         let Some(n) = doc.node(c).filter(|n| n.visible) else { continue };
         if n.scroll_position == ScrollPosition::Scrolls {
             if let Some(p) = layers.iter_mut().rev().find(|p| p.at == ScrollPosition::Sticky) {
@@ -695,23 +712,31 @@ fn pin_layers(doc: &mut Document, frame: NodeId, scale: f64) -> Result<Vec<Pinne
         // has an image; its geometry is where it sticks.
         let Some(bounds) = doc.world_bounds(c) else { continue };
         let Some(paint) = super::export::export_area(doc, &[c], &painted).filter(|b| b.width() > 0.0 && b.height() > 0.0) else { continue };
-        let img = png_img(&name, encode_file(doc, &[c], &painted, scale)?.0, "");
+        let img = if mask.is_some() {
+            masked.push((layers.len(), name));
+            String::new()
+        } else {
+            png_img(&name, encode_file(doc, &[c], &painted, layer_scale(scale, paint))?.0, "")
+        };
         let (links, above, above_img, above_links) = (String::new(), Vec::new(), String::new(), String::new());
         layers.push(Pinned { layer: c, at, bounds, paint, img, constraints, links, above, above_img, above_links });
     }
-    // The scrolling layers above each sticky one: the frame with only them showing, without its own
-    // paint (under the content's image).
+    // The frame without its own paint (under the content's image), with only some of its layers
+    // showing: each masked layer in what it paints, and the scrolling layers above each sticky one.
     let whole = ExportSetting { format: ExportFormat::Png, include_bounding_box: true, ..Default::default() };
     let shown: Vec<(NodeId, bool, bool)> = order.iter().filter_map(|&(c, _)| doc.node(c).map(|n| (c, n.visible, n.show_mask))).collect();
-    let n = doc.get(frame)?;
-    let own_paint = (n.fills.clone(), n.strokes.clone(), n.effects.clone());
+    let n = doc.get_mut(frame)?;
+    let own_paint = (std::mem::take(&mut n.fills), std::mem::take(&mut n.strokes), std::mem::take(&mut n.effects));
+    for (k, name) in masked {
+        let (c, paint) = (layers[k].layer, layers[k].paint);
+        show_only(doc, &order, &shown, |x| x == c)?;
+        layers[k].img = png_img(&name, area_png(doc, frame, paint, layer_scale(scale, paint))?, "");
+    }
     for k in 0..layers.len() {
         if layers[k].above.is_empty() {
             continue;
         }
         show_only(doc, &order, &shown, |c| layers[k].above.contains(&c))?;
-        let n = doc.get_mut(frame)?;
-        (n.fills, n.strokes, n.effects) = (Vec::new(), Vec::new(), Vec::new());
         layers[k].above_img = png_img("", encode_file(doc, &[frame], &whole, scale)?.0, " class=\"o\"");
     }
     // The content under every sticky layer.

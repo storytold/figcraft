@@ -587,12 +587,17 @@ fn a_vertically_scrolling_frame_scrolls_in_a_box_with_its_links() {
     assert!(!warnings.contains("fixed and sticky") && !warnings.contains("scrolling"), "{warnings}");
 }
 
-/// The pixel at `(x, y)` of the `n`th embedded image in `html`.
-fn pixel(html: &str, n: usize, x: u32, y: u32) -> [u8; 4] {
+/// The `n`th embedded image in `html`.
+fn image_of(html: &str, n: usize) -> image::RgbaImage {
     let key = "src=\"data:image/png;base64,";
     let at = html.match_indices(key).nth(n).unwrap().0 + key.len();
     let png = base64::engine::general_purpose::STANDARD.decode(&html[at..at + html[at..].find('"').unwrap()]).unwrap();
-    image::load_from_memory(&png).unwrap().to_rgba8().get_pixel(x, y).0
+    image::load_from_memory(&png).unwrap().to_rgba8()
+}
+
+/// The pixel at `(x, y)` of the `n`th embedded image in `html`.
+fn pixel(html: &str, n: usize, x: u32, y: u32) -> [u8; 4] {
+    image_of(html, n).get_pixel(x, y).0
 }
 
 #[test]
@@ -763,6 +768,27 @@ fn a_fixed_line_with_no_height_is_an_image_of_its_own() {
 }
 
 #[test]
+fn a_fixed_layer_far_wider_than_the_screen_still_exports() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
+    ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 300, "parent": a, "props": {"fill": "#ffffff"}}));
+    let divider = idv(&ex(&mut s, "shape.line", json!({"x": 0, "y": 10, "width": 9000, "parent": a})));
+    ex(
+        &mut s,
+        "node.set",
+        json!({"ids": [divider], "props": {"name": "Divider", "stroke": "#ff0000", "strokeWeight": 2, "scrollPosition": "fixed"}}),
+    );
+    ex(&mut s, "node.set", json!({"ids": [a], "props": {"overflow": "vertical"}}));
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    let fixed = &screen(&html, 0)[screen(&html, 0).find("<div class=\"f\"").unwrap()..];
+    // It stays a fixed layer; only its image has fewer pixels than the content's 2x would give it.
+    assert!(fixed.contains("<img alt=\"Divider\""), "{fixed}");
+    let width = image_of(&html, 1).width();
+    assert!(width < 9000 * 2 && width > 100 * 2, "{width}");
+    assert_eq!(pixel(&html, 1, 10, 0)[..3], [255, 0, 0], "the line's image");
+}
+
+#[test]
 fn layers_split_around_a_sticky_one_in_the_order_the_frame_paints_them() {
     let mut s = Session::new();
     let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
@@ -802,7 +828,10 @@ fn layers_above_a_sticky_one_keep_the_mask_under_it() {
     ex(&mut s, "node.set", json!({"ids": [row], "props": {"scrollPosition": "sticky"}}));
     ex(&mut s, "node.set", json!({"ids": [a], "props": {"overflow": "vertical"}}));
     let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
-    // At 2x, the overlay of the card is clipped to the mask's half, and the mask doesn't show.
+    // At 2x, the row's own image (200 by 40) is clipped to the mask's half too.
+    assert_eq!(pixel(&html, 1, 50, 20), [0, 255, 0, 255], "the row inside the mask");
+    assert_eq!(pixel(&html, 1, 150, 20)[3], 0, "none of the row outside");
+    // The overlay of the card is clipped to the mask's half, and the mask doesn't show.
     assert_eq!(pixel(&html, 2, 50, 130), [0, 0, 255, 255], "the card inside the mask");
     assert_eq!(pixel(&html, 2, 150, 130)[3], 0, "none of it outside");
     assert_eq!(pixel(&html, 2, 50, 300)[3], 0, "no mask of its own");
