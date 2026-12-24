@@ -105,13 +105,9 @@ pub(crate) fn layout_grids(l: &Value, h: f64, node: &mut JsonMap<String, Value>)
     }
 }
 
-/// Notes about what the layer has that FigCraft keeps only as laid out: Smart Layout,
-/// and overrides a master locks.
+/// Notes about what the layer has that FigCraft doesn't keep: overrides a master locks. (Smart
+/// Layout that auto layout can't show is noted by `stack::apply_smart`.)
 pub(crate) fn notes(cx: &mut Cx, l: &Value) {
-    // Stacks become auto layout; the older Smart Layout doesn't.
-    if l.get("groupLayout").and_then(|g| str_field(g, "_class")) == Some("MSImmutableInferredGroupLayout") {
-        cx.warn("Smart Layout was imported as laid out; it doesn't resize with its content");
-    }
     let locked = l.get("overrideProperties").and_then(Value::as_array).is_some_and(|p| p.iter().any(|o| bool_field(o, "canOverride") == Some(false)));
     if locked {
         cx.warn("overrides Sketch symbols locked can be changed in FigCraft");
