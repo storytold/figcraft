@@ -27,6 +27,9 @@ const FILE: &str = "document.figcraft";
 /// change it in between.
 const UPGRADES: usize = 5;
 
+#[cfg(test)]
+pub(crate) mod tests;
+
 type Answer = Result<StoreReply, StoreError>;
 
 /// Cheap to clone: every clone is the same store.

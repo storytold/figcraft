@@ -405,3 +405,21 @@ on SwiftShader:
   --use-angle=swiftshader --enable-unsafe-swiftshader --window-size=1440,900 \
   --timeout=30000 --screenshot=figcraft-web.png "http://127.0.0.1:8767/?webgl"
 ```
+
+## Tests in a browser
+
+The code only the browser build has (the document database, a page's own document from open to stop)
+is tested in a real browser with [`wasm-bindgen-test`](https://crates.io/crates/wasm-bindgen-test). The
+runner's version must be `wasm-bindgen`'s in `Cargo.lock`, and ChromeDriver's must be Chrome's:
+
+```sh
+cargo install wasm-bindgen-cli --version 0.2.129
+export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner CHROMEDRIVER=/path/to/chromedriver
+cargo test -p figcraft-web --target wasm32-unknown-unknown
+```
+
+A Chrome that isn't in the usual place, or needs flags (`--no-sandbox` as root), is named in a file
+`WASM_BINDGEN_TEST_WEBDRIVER_JSON` points at:
+`{"goog:chromeOptions": {"binary": "/path/to/chrome", "args": ["--headless", "--no-sandbox"]}}`.
+`NO_HEADLESS=1` serves the tests for any browser to open instead. The other tests of the crate run
+natively, with `cargo test -p figcraft-web`.
