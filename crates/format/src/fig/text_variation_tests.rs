@@ -430,3 +430,88 @@ fn fractional_and_oversized_override_levels_rank_as_the_text_they_go_with() {
     assert_eq!(shown(Kv::Uint(256), Kv::Uint(1 << 40)), "scnd", "levels past the deepest rank as one");
     assert_eq!(shown(Kv::Uint(1 << 40), Kv::Uint(300)), "scnd");
 }
+
+/// A main's text in the file's cached library keeps its axes, in the store and in the instance
+/// placed from it.
+#[test]
+fn a_cached_library_mains_text_keeps_its_axes() {
+    let main_axes = vec![variations(vec![axis(tag(b"opsz"), 14.0), axis(tag(b"wght"), 600.0)])];
+    let main_run = vec![variations(vec![axis(tag(b"opsz"), 30.0)])];
+    let value = rest(vec![
+        node(3, "CANVAS", "Library", 1, vec![("internalOnly", Kv::Bool(true))]),
+        node(20, "SYMBOL", "Cached main", 3, vec![]),
+        text(21, "Label", 20, main_axes, main_run),
+        node(30, "INSTANCE", "Placed", 2, vec![("symbolData", object(vec![("symbolID", guid(20))]))]),
+    ]);
+    let doc = import(&value);
+    let store = doc.library_store().expect("the cached main is kept in the library store");
+    let main = doc.nodes().find(|n| n.name == "Cached main").unwrap().id;
+    assert!(doc.ancestors(main).contains(&store), "the main is in the store");
+    let label_in =
+        |parent| doc.nodes().find(|n| n.name == "Label" && n.parent == Some(parent)).map(|n| layer_and_run(n.kind.text().unwrap())).unwrap();
+    let expected = (axes(&[("opsz", 14.0), ("wght", 600.0)]), axes(&[("opsz", 30.0)]));
+    assert_eq!(label_in(main), expected, "the stored main");
+    assert_eq!(label_in(doc.nodes().find(|n| n.name == "Placed").unwrap().id), expected, "the placed instance");
+}
+
+/// An override row naming the text by its old key, and a derived row, are resolved as the import
+/// resolves the text they set: the run axes shown are those of the text data shown.
+#[test]
+fn override_keys_and_derived_rows_carry_the_axes_of_the_text_they_set() {
+    let path = |id: u64| ("guidPath", object(vec![("guids", Kv::Array(vec![guid(id)]))]));
+    let instance = |id: u64, name: &str, rows: Vec<Kv<'static>>, derived: Vec<Kv<'static>>| {
+        let data = object(vec![("symbolID", guid(20)), ("symbolOverrides", Kv::Array(rows))]);
+        node(id, "INSTANCE", name, 2, vec![("symbolData", data), ("derivedSymbolData", Kv::Array(derived))])
+    };
+    let keyed = object(vec![path(121), variations(vec![axis(tag(b"opsz"), 40.0)]), run_text(50.0, "keyd")]);
+    let derived = object(vec![path(21), variations(vec![axis(tag(b"opsz"), 70.0)]), run_text(60.0, "derv")]);
+    let mut label = text(21, "Label", 20, vec![variations(vec![axis(tag(b"opsz"), 14.0)])], vec![variations(vec![axis(tag(b"opsz"), 30.0)])]);
+    if let Kv::Object(fields) = &mut label {
+        fields.push(("overrideKey", guid(121)));
+    }
+    let value = rest(vec![
+        node(20, "SYMBOL", "Main", 2, vec![]),
+        label,
+        instance(30, "Keyed", vec![keyed], vec![]),
+        instance(31, "Derived", vec![], vec![derived]),
+    ]);
+    let doc = import(&value);
+    let in_instance = |name: &str| {
+        let inst = doc.nodes().find(|n| n.name == name).unwrap().id;
+        let td = doc.nodes().find(|n| n.name == "Label" && n.parent == Some(inst)).unwrap().kind.text().unwrap();
+        let (layer, run) = layer_and_run(td);
+        (td.characters.clone(), layer, run)
+    };
+    assert_eq!(in_instance("Keyed"), ("keyd".into(), axes(&[("opsz", 40.0)]), axes(&[("opsz", 50.0)])));
+    assert_eq!(in_instance("Derived"), ("derv".into(), axes(&[("opsz", 70.0)]), axes(&[("opsz", 60.0)])));
+}
+
+/// A well-formed tag is kept whether or not a font has that axis: the import knows no font faces,
+/// and the renderer applies only the axes the face in use declares, so a custom axis survives a
+/// round trip and an unsupported one changes nothing.
+#[test]
+fn a_well_formed_axis_tag_is_kept_for_the_face_to_apply() {
+    let layer = vec![variations(vec![axis(tag(b"opsz"), 12.0), axis(tag(b"zzzz"), 3.0), axis(tag(b"GRAD"), 20.0)])];
+    let doc = import(&rest(vec![text(10, "Label", 2, layer, vec![])]));
+    assert_eq!(text_of(&doc, "Label").style.variations, axes(&[("GRAD", 20.0), ("opsz", 12.0), ("zzzz", 3.0)]));
+}
+
+/// The message is left as it was: each record's own text case is back, and no axis token is left.
+#[test]
+fn mapping_leaves_the_text_case_of_the_message_alone() {
+    let layer = vec![("textCase", Kv::Enum("UPPER")), variations(vec![axis(tag(b"opsz"), 12.0)])];
+    let run = vec![("textCase", Kv::Enum("LOWER")), variations(vec![axis(tag(b"opsz"), 20.0)])];
+    let base = vec![
+        object(vec![("guid", guid(1)), ("type", Kv::Enum("DOCUMENT")), ("name", Kv::Str("Document".into()))]),
+        node(2, "CANVAS", "Page", 1, vec![]),
+        text(10, "Label", 2, layer, run),
+    ];
+    let mut message = object(vec![("nodeChanges", Kv::Array(base))]);
+    let before = message.clone();
+    let (value, _, _) = super::map::to_rest_with(&mut message, "Case", crate::rest::MAX_NODES, false, [false; 2]);
+    assert_eq!(message, before);
+    let mapped = &value["document"]["children"][0]["children"][0];
+    assert_eq!(mapped["style"]["textCase"], "UPPER");
+    assert_eq!(mapped["styleOverrideTable"]["5"]["textCase"], "LOWER");
+    assert_eq!(mapped["style"]["fontVariations"], serde_json::json!({"opsz": 12.0}));
+}

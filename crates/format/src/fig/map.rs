@@ -74,13 +74,13 @@ pub(super) fn to_rest(msg: &Kv, name: &str, max_nodes: usize) -> (Value, Vec<Str
 /// Map a FigJam whiteboard's stickies as native board items when `board` is true.
 #[cfg(test)]
 pub(super) fn to_rest_for(msg: &Kv, name: &str, max_nodes: usize, board: bool) -> (Value, Vec<String>, Vec<Option<VectorNetwork>>) {
-    to_rest_with(msg, name, max_nodes, board, [false; 2])
+    to_rest_with(&mut msg.clone(), name, max_nodes, board, [false; 2])
 }
 
 /// [`to_rest_for`] for a file whose schema has the far padding fields `sides` says
 /// ([`far_padding_fields`]): a layer that leaves such a field out has no padding on that side.
 pub(super) fn to_rest_with(
-    msg: &Kv,
+    msg: &mut Kv,
     name: &str,
     max_nodes: usize,
     board: bool,
@@ -113,7 +113,7 @@ pub(super) fn to_rest_with(
     // The variable font axes a text sets itself (its own optical size among them) live in a field
     // the shared mapper does not copy, so the import set `opsz` from the size even where the file
     // set another.
-    font_variations(msg, &mut mapped.json);
+    font_variations(msg, name, &options, &mut mapped.json);
     (mapped.json, mapped.warnings, networks)
 }
 
@@ -148,132 +148,111 @@ fn axis_values(record: &Kv) -> Option<serde_json::Map<String, Value>> {
     (!axes.is_empty()).then_some(axes)
 }
 
-/// The axes a text record sets: on the layer, and on each styled run by its style ID. Style IDs
-/// belong to the record's own text data, so `text_data` says whether it carries one.
-#[derive(Default)]
-struct TextAxes {
-    layer: Option<serde_json::Map<String, Value>>,
-    runs: Vec<(String, serde_json::Map<String, Value>)>,
-    text_data: bool,
-}
+/// Where [`stash_axes`] keeps a record's own `textCase` while its axes ride in that field.
+const TEXT_CASE_STASH: &str = "figcraftTextCase";
 
-impl TextAxes {
-    fn of(record: &Kv) -> Self {
-        let runs = record
-            .get("textData")
-            .and_then(|d| d.get("styleOverrideTable"))
-            .map(Kv::list)
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|row| {
-                let id = row.get("styleID").and_then(Kv::f64).filter(|i| i.fract() == 0.0 && *i >= 0.0)?;
-                Some(((id as u64).to_string(), axis_values(row)?))
-            })
-            .collect();
-        TextAxes { layer: axis_values(record), runs, text_data: record.get("textData").is_some() }
-    }
-
-    fn sets_axes(&self) -> bool {
-        self.layer.is_some() || !self.runs.is_empty()
-    }
-
-    /// Kept for a layer: it sets axes, or its text data stands in for another record's runs.
-    fn is_empty(&self) -> bool {
-        !self.sets_axes() && !self.text_data
-    }
-}
-
-/// The axes several override rows for one layer path set, each part (the layer's axes, the text
-/// data with its run axes) from the row with the lowest `overrideLevel` that sets it: the
-/// instance's own row (level 0) beats a row restating a nested instance's level, whatever their
-/// wire order. Among rows of one level the later wins. The winning levels are kept, as rows of
-/// different instances on a nested copy's path are compared by them too ([`text_axes_sources`]).
-#[derive(Default)]
-struct RowAxes {
-    axes: TextAxes,
-    layer_level: f64,
-    data_level: f64,
-}
-
-/// The deepest `overrideLevel` told apart; deeper levels rank as this one, as the shared mapper's.
-const MAX_OVERRIDE_LEVEL: f64 = 256.0;
-
-/// A row's `overrideLevel` as the shared mapper ranks it: a whole number (a fraction is cut off)
-/// from 0 to [`MAX_OVERRIDE_LEVEL`]; a missing, negative or non-finite one is 0.
-fn override_level(row: &Kv) -> f64 {
-    let level = row.get("overrideLevel").and_then(Kv::f64).filter(|l| l.is_finite()).unwrap_or(0.0);
-    level.trunc().clamp(0.0, MAX_OVERRIDE_LEVEL)
-}
-
-impl RowAxes {
-    fn add(&mut self, row: &Kv) {
-        let level = override_level(row);
-        let axes = TextAxes::of(row);
-        if axes.layer.is_some() && (self.axes.layer.is_none() || level <= self.layer_level) {
-            self.axes.layer = axes.layer;
-            self.layer_level = level;
-        }
-        if axes.text_data && (!self.axes.text_data || level <= self.data_level) {
-            self.axes.runs = axes.runs;
-            self.axes.text_data = true;
-            self.data_level = level;
-        }
-    }
-}
+/// What a record's axes ride as in `textCase`: this, then their index.
+const AXES_TOKEN: &str = "figcraft-axes:";
 
 /// Write the axes text layers set onto their mapped `style.fontVariations`, and each styled run's
-/// onto its `styleOverrideTable` entry; the REST importer reads them from there. An explicit
-/// `opsz` there wins over the one the import takes from the text size; the other axes are kept
-/// as given. An expanded copy takes the layer's axes, and the text data with its run axes, each
-/// from the override whose instance depth plus `overrideLevel` is lowest (the outer one on a tie),
-/// else from its component text; style IDs are that text data's own. An override of the layer's axes keeps the component's run axes, and
-/// replacement text data keeps the component's layer axes but none of its run axes.
-fn font_variations(msg: &Kv, json: &mut Value) {
-    let mut by_id: std::collections::BTreeMap<String, RowAxes> = std::collections::BTreeMap::new();
-    for n in msg.get("nodeChanges").map(Kv::list).unwrap_or_default() {
-        let Some(id) = node_id(n) else { continue };
-        let axes = TextAxes::of(n);
-        if !axes.is_empty() {
-            by_id.insert(id.clone(), RowAxes { axes, ..RowAxes::default() });
+/// onto its `styleOverrideTable` entry; the REST importer reads them from there. An explicit `opsz`
+/// there wins over the one the import takes from the text size; the other axes are kept as given.
+/// Each axis set comes from the record the shared mapper takes for the text, as it resolves every
+/// other text setting: the layer's from the topmost of its main, linked text style, override and
+/// derived rows (old override keys too), the runs' from the text data it shows (a text property's
+/// value too). Walks the document and the cached library branches.
+///
+/// shortcut: the mapper does not read `fontVariations`, so each record's axes ride in its
+/// `textCase` (its own stashed) through a second mapping of the message; drop the second mapping
+/// once the shared mapper carries the axes itself.
+fn font_variations(msg: &mut Kv, name: &str, options: &rest::Options, json: &mut Value) {
+    let axes = stash_axes(msg);
+    let tokens = (!axes.is_empty()).then(|| rest::to_rest(msg, name, options).json);
+    unstash_axes(msg);
+    let Some(mut tokens) = tokens else { return };
+    let token = |style: Option<&Value>| -> Option<usize> {
+        style?.get("textCase")?.as_str()?.strip_prefix(AXES_TOKEN)?.parse().ok().filter(|i| *i < axes.len())
+    };
+    // Each mapped text's axis sets by its id: the layer's, then its runs' by style ID.
+    type Sets = (Option<usize>, Vec<(String, usize)>);
+    let mut by_id: std::collections::HashMap<String, Sets> = std::collections::HashMap::new();
+    each_mapped_layer(&mut tokens, &mut |layer| {
+        let Some(id) = layer.get("id").and_then(Value::as_str).filter(|_| layer.get("type").and_then(Value::as_str) == Some("TEXT")) else {
+            return;
+        };
+        let runs: Vec<(String, usize)> = layer
+            .get("styleOverrideTable")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter_map(|(sid, run)| Some((sid.clone(), token(Some(run))?)))
+            .collect();
+        let own = token(layer.get("style"));
+        if own.is_some() || !runs.is_empty() {
+            by_id.entry(id.to_string()).or_insert((own, runs));
         }
-        // Several rows can name one path (a nested level restated next to the instance's own).
-        let mut rows: std::collections::BTreeMap<String, RowAxes> = std::collections::BTreeMap::new();
-        for row in n.get("symbolData").and_then(|d| d.get("symbolOverrides")).map(Kv::list).unwrap_or_default() {
-            let path: Option<Vec<String>> =
-                row.get("guidPath").and_then(|p| p.get("guids")).map(Kv::list).unwrap_or_default().iter().map(origin).collect();
-            if let Some(path) = path.filter(|p| !p.is_empty()) {
-                rows.entry(format!("I{id};{}", path.join(";"))).or_default().add(row);
-            }
-        }
-        by_id.extend(rows.into_iter().filter(|(_, r)| !r.axes.is_empty()));
-    }
-    if !by_id.values().any(|r| r.axes.sets_axes()) {
-        return;
-    }
-    each_tree_layer(json, &mut |layer| {
+    });
+    each_mapped_layer(json, &mut |layer| {
         if layer.get("type").and_then(Value::as_str) != Some("TEXT") {
             return;
         }
-        let Some(sources) = layer.get("id").and_then(Value::as_str).map(|id| text_axes_sources(&by_id, id)) else { return };
-        // The lowest effective depth wins; `min_by` keeps the first (outer) source on a tie.
-        let pick = |level: fn(&RowAxes) -> Option<f64>| {
-            sources.iter().filter_map(|(depth, r)| Some((depth + level(r)?, *r))).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, r)| r)
-        };
-        let layer_axes = pick(|r| r.axes.layer.is_some().then_some(r.layer_level)).and_then(|r| r.axes.layer.as_ref());
-        let runs = pick(|r| r.axes.text_data.then_some(r.data_level)).map(|r| &r.axes.runs);
-        if let Some(values) = layer_axes
+        let Some((own, runs)) = layer.get("id").and_then(Value::as_str).and_then(|id| by_id.get(id)) else { return };
+        if let Some(i) = own
             && let Some(style) = layer.get_mut("style").and_then(Value::as_object_mut)
         {
-            style.insert("fontVariations".into(), Value::Object(values.clone()));
+            style.insert("fontVariations".into(), Value::Object(axes[*i].clone()));
         }
-        let Some(runs) = runs.filter(|r| !r.is_empty()) else { return };
         let Some(table) = layer.get_mut("styleOverrideTable").and_then(Value::as_object_mut) else { return };
-        for (id, values) in runs {
-            if let Some(run) = table.get_mut(id).and_then(Value::as_object_mut) {
-                run.insert("fontVariations".into(), Value::Object(values.clone()));
+        for (sid, i) in runs {
+            if let Some(run) = table.get_mut(sid).and_then(Value::as_object_mut) {
+                run.insert("fontVariations".into(), Value::Object(axes[*i].clone()));
             }
         }
     });
+}
+
+/// Put each record's usable axes ([`axis_values`]) in its `textCase` as a token, and every
+/// record's own `textCase` under [`TEXT_CASE_STASH`], so a token is the only `textCase` the mapper
+/// sees. Returns the axis sets by token index. The walk is iterative and leaves the blobs alone.
+fn stash_axes(msg: &mut Kv) -> Vec<serde_json::Map<String, Value>> {
+    let mut axes = Vec::new();
+    let mut pending: Vec<&mut Kv> = vec![msg];
+    while let Some(value) = pending.pop() {
+        let own = axis_values(value);
+        match value {
+            Kv::Object(fields) => {
+                for (key, _) in fields.iter_mut().filter(|(key, _)| *key == "textCase") {
+                    *key = TEXT_CASE_STASH;
+                }
+                if let Some(values) = own {
+                    fields.push(("textCase", Kv::Str(format!("{AXES_TOKEN}{}", axes.len()))));
+                    axes.push(values);
+                }
+                pending.extend(fields.iter_mut().filter(|(key, _)| *key != "blobs").map(|(_, v)| v));
+            }
+            Kv::Array(items) => pending.extend(items.iter_mut()),
+            _ => {}
+        }
+    }
+    axes
+}
+
+/// Undo [`stash_axes`]: drop the tokens and put each record's own `textCase` back.
+fn unstash_axes(msg: &mut Kv) {
+    let mut pending: Vec<&mut Kv> = vec![msg];
+    while let Some(value) = pending.pop() {
+        match value {
+            Kv::Object(fields) => {
+                fields.retain(|(key, _)| *key != "textCase");
+                for (key, _) in fields.iter_mut().filter(|(key, _)| *key == TEXT_CASE_STASH) {
+                    *key = "textCase";
+                }
+                pending.extend(fields.iter_mut().filter(|(key, _)| *key != "blobs").map(|(_, v)| v));
+            }
+            Kv::Array(items) => pending.extend(items.iter_mut()),
+            _ => {}
+        }
+    }
 }
 
 /// The far padding fields of a node and the REST fields they map to, right then bottom.
@@ -523,24 +502,6 @@ fn glass_source<'a, V>(by_id: &'a std::collections::BTreeMap<String, V>, id: &st
         rest = suffix.split_once(';').map(|(_, r)| r);
     }
     by_id.get(own_guid(id))
-}
-
-/// Every record setting axes for mapped layer `id` with its instance depth: the outermost
-/// instance's override at 0, the next instance's at 1 and so on ([`glass_source`]'s order, all of
-/// them rather than the first), and the component text last, below every override (infinite
-/// depth). A row's depth plus its `overrideLevel` is the level it sets, so an outer row restating
-/// level 2 loses to the own row (level 0) of the instance at depth 1.
-fn text_axes_sources<'a>(by_id: &'a std::collections::BTreeMap<String, RowAxes>, id: &str) -> Vec<(f64, &'a RowAxes)> {
-    let mut out = Vec::new();
-    let mut rest = Some(id.strip_prefix('I').unwrap_or(id));
-    let mut depth = 0.0;
-    while let Some(suffix) = rest.filter(|r| r.contains(';')) {
-        out.extend(by_id.get(&format!("I{suffix}")).map(|r| (depth, r)));
-        rest = suffix.split_once(';').map(|(_, r)| r);
-        depth += 1.0;
-    }
-    out.extend(by_id.get(own_guid(id)).map(|r| (f64::INFINITY, r)));
-    out
 }
 
 /// The guid of the file layer a mapped layer comes from. An expanded copy's id is its path of
