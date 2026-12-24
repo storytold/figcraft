@@ -66,6 +66,147 @@ pub(crate) fn added(
     wanted(base, head, main, client, in_session).rename(head, main, client, start)
 }
 
+/// Git copies have no reserved client range. Keep non-colliding additions
+/// stable. A replacement must be unused even in the ancestor and incoming
+/// copy, since those ids still participate in the three-way comparison, and in
+/// every saved branch version. An incoming branch or version that holds what is
+/// renamed is renamed with it. A style, variable or collection both sides added
+/// alike stays one.
+/// Returns theirs renamed and what was renamed (under its old ids).
+pub(super) fn independent(
+    base: &Document,
+    local: &figcraft_format::Loaded,
+    remote: &mut figcraft_format::Loaded,
+) -> Result<Option<(Rekeyed, Wanted)>, String> {
+    let (ours, theirs) = (&local.doc, &remote.doc);
+    let client = ours.client_id();
+    let mut collisions = wanted(base, theirs, ours, client, false);
+    collisions.styles.retain(|id| ours.styles.iter().any(|s| s.id == *id));
+    collisions.variables.retain(|id| ours.variables.get_by_id(id).is_some());
+    collisions.collections.retain(|id| ours.variables.collection_by_id(id).is_some());
+    collisions.comments.retain(|id| ours.comments.iter().any(|c| c.id == *id));
+    // Restoring either history keeps today's comments. Compare layer
+    // identities even when neither layer is still live.
+    // A single-user allocator owns every space, including numbers from
+    // branches already merged into the main file.
+    let owns = |n: u64| client == 0 || space_of(n) == client;
+    let mut highest = None;
+    let mut reserve = |doc: &Document| {
+        for d in std::iter::once(doc).chain(doc.published.as_deref().map(|p| p.doc.as_ref())) {
+            highest = highest.max(numbers(d).filter(|n| owns(*n)).max());
+            if owns(d.next_id().0) {
+                highest = highest.max(d.next_id().0.checked_sub(1));
+            }
+        }
+    };
+    reserve(base);
+    let mut identities = |file: &figcraft_format::Loaded| -> Result<_, String> {
+        for branch in &file.branches {
+            reserve(&branch.base);
+            reserve(&branch.head);
+        }
+        let mut layers = BTreeMap::new();
+        let mut visit = |doc: &Document| {
+            reserve(doc);
+            for node in doc.nodes().filter(|n| !base.contains(n.id)) {
+                // Undo may reuse a number within one file. It matters only
+                // when the other file also has a claim on that number.
+                let identity = layers.entry(node.id).or_insert(Some(node.guid));
+                if *identity != Some(node.guid) {
+                    *identity = None;
+                }
+            }
+        };
+        visit(&file.doc);
+        for v in file.versions.iter().chain(file.branches.iter().flat_map(|b| &b.versions)) {
+            visit(&*v.document().map_err(|e| e.to_string())?);
+        }
+        Ok(layers)
+    };
+    let local_layers = identities(local)?;
+    collisions.nodes.clear();
+    for (id, incoming) in identities(remote)? {
+        let Some(local) = local_layers.get(&id) else { continue };
+        let (Some(a), Some(b)) = (local, incoming) else {
+            return Err(format!("layer {} has different identities in saved snapshots", id.0));
+        };
+        if a.is_zero() || *a != b {
+            collisions.nodes.push(id);
+        }
+    }
+    let start = highest.unwrap_or(0).checked_add(1).map(NodeId);
+    let (branches, versions) = (&mut remote.branches, &mut remote.versions);
+    // Alike on both sides: one asset, unless something it names is renamed.
+    let mut styles = take_alike(&mut collisions.styles, |id| theirs.style(id) == ours.style(id));
+    let mut variables = take_alike(&mut collisions.variables, |id| theirs.variables.get_by_id(id) == ours.variables.get_by_id(id));
+    let mut collections = take_alike(&mut collisions.collections, |id| theirs.variables.collection_by_id(id) == ours.variables.collection_by_id(id));
+    let allocation_space = start.filter(|_| client == 0).map_or(client, |id| space_of(id.0));
+    let ids = loop {
+        let mut ids = Ids::new(ours, allocation_space, start);
+        ids.give(&collisions)?;
+        let renamed = ids.applied(theirs);
+        let count = styles.len() + variables.len() + collections.len();
+        collisions.styles.extend(take_alike(&mut styles, |id| renamed.style(id) != ours.style(id)));
+        collisions.variables.extend(take_alike(&mut variables, |id| renamed.variables.get_by_id(id) != ours.variables.get_by_id(id)));
+        collisions
+            .collections
+            .extend(take_alike(&mut collections, |id| renamed.variables.collection_by_id(id) != ours.variables.collection_by_id(id)));
+        if count == styles.len() + variables.len() + collections.len() {
+            break ids;
+        }
+    };
+    let Some(last) = ids.last() else {
+        return Ok(highest.filter(|n| *n >= ours.next_id().0).map(|n| (Rekeyed { doc: theirs.clone(), last: NodeId(n) }, collisions)));
+    };
+    let remap = |doc: &Document| {
+        let mut copy = ids.applied(doc);
+        copy.reserve_ids(last);
+        Arc::new(copy)
+    };
+    let holds = |d: &Document| {
+        collisions.nodes.iter().any(|id| d.contains(*id))
+            || d.styles.iter().any(|s| ids.styles.contains_key(&s.id))
+            || collisions.variables.iter().any(|id| d.variables.get_by_id(id).is_some())
+            || collisions.collections.iter().any(|id| d.variables.collection_by_id(id).is_some())
+            || d.comments.iter().any(|c| ids.comments.contains_key(&c.id))
+    };
+    let renamed_version = |v: &figcraft_format::Version, snapshot: &Document| {
+        let mut updated = figcraft_format::Version::new(v.id.clone(), &v.name, &v.description, v.time, remap(snapshot));
+        updated.auto = v.auto;
+        updated
+    };
+    // The file's own history: restoring a version keeps today's comments, which
+    // must not land on whatever kept one of its old ids.
+    for v in versions {
+        let snapshot = v.document().map_err(|e| e.to_string())?;
+        if holds(&snapshot) {
+            *v = renamed_version(v, &snapshot);
+        }
+    }
+    for branch in branches {
+        // Branches created or updated after the addition share the main
+        // document's identity. Keep their saved snapshots in the same space.
+        if holds(&branch.base) || holds(&branch.head) {
+            branch.base = remap(&branch.base);
+            branch.head = remap(&branch.head);
+        }
+        for v in &mut branch.versions {
+            let snapshot = v.document().map_err(|e| e.to_string())?;
+            if holds(&snapshot) {
+                *v = renamed_version(v, &snapshot);
+            }
+        }
+    }
+    Ok(Some((Rekeyed { doc: ids.applied(theirs), last }, collisions)))
+}
+
+/// Move the ids `alike` picks out of `ids`.
+fn take_alike(ids: &mut Vec<String>, alike: impl Fn(&str) -> bool) -> Vec<String> {
+    let (taken, kept) = std::mem::take(ids).into_iter().partition(|id| alike(id));
+    *ids = kept;
+    taken
+}
+
 /// What [`added`] renames.
 fn wanted(base: &Document, head: &Document, main: &Document, client: u32, in_session: bool) -> Wanted {
     // Every number main may have handed out in the space lies below `handed`; a branch made in the
@@ -144,11 +285,11 @@ pub(crate) fn restored(main: &Document, merged: &Document, client: u32, start: O
 
 /// What to give new ids: layers, styles, variables, collections and comment threads.
 #[derive(Default)]
-struct Wanted {
-    nodes: Vec<NodeId>,
-    styles: Vec<String>,
-    variables: Vec<String>,
-    collections: Vec<String>,
+pub(super) struct Wanted {
+    pub(super) nodes: Vec<NodeId>,
+    pub(super) styles: Vec<String>,
+    pub(super) variables: Vec<String>,
+    pub(super) collections: Vec<String>,
     comments: Vec<u64>,
 }
 
@@ -250,20 +391,59 @@ impl Ids {
             }
         }
         rename_layers(&mut out, &self.nodes);
+        if !self.nodes.is_empty() || !self.variables.is_empty() {
+            let replace = |url: &str| match figcraft_doc::md_target(url)? {
+                figcraft_doc::MdTarget::Layer(id) => self.nodes.get(&id).map(|new| new.link()),
+                figcraft_doc::MdTarget::Variable(id) => self.variables.get(&id).map(|new| format!("{}{new}", figcraft_doc::MD_VARIABLE_LINK)),
+                figcraft_doc::MdTarget::Bad => None,
+            };
+            let documents: Vec<_> = out.nodes().filter(|n| n.markdown.is_some()).map(|n| n.id).collect();
+            for id in documents {
+                let Some(node) = out.node_mut(id) else { continue };
+                let Some(source) = &node.markdown else { continue };
+                if let Some(updated) = figcraft_doc::md_rewrite_links(source, replace) {
+                    node.markdown = Some(updated.into());
+                }
+                // Branches and versions open without rebuilding text runs.
+                for child in node.children.clone() {
+                    if let Some(text) = out.node_mut(child).and_then(|n| n.kind.text_mut()) {
+                        for run in &mut text.runs {
+                            if let Some(url) = run.style.link.as_deref().and_then(replace) {
+                                run.style.link = Some(url);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         out
     }
 }
 
 /// The highest number `doc` uses in client space `client` (layers, styles, variables, collections,
 /// modes, comments).
-fn highest_in(doc: &Document, client: u32) -> Option<u64> {
+pub(super) fn highest_in(doc: &Document, client: u32) -> Option<u64> {
+    numbers(doc).filter(|n| space_of(*n) == client).max()
+}
+
+fn numbers(doc: &Document) -> impl Iterator<Item = u64> + '_ {
+    let modes = doc.variables.collections.iter().flat_map(|c| c.modes.iter().filter_map(|m| mode_number(&m.id)));
+    allocated_ids(doc).map(|(n, _)| n).chain(modes)
+}
+
+/// Numbered ids, distinguished by which document table owns them.
+pub(super) fn allocated_ids(doc: &Document) -> impl Iterator<Item = (u64, &'static str)> + '_ {
     let nodes = doc.ids().map(|id| id.0);
     let comments = doc.comments.iter().map(|c| c.id);
     let styles = doc.styles.iter().filter_map(|s| id_number(&s.id, STYLE_ID_PREFIX));
     let vars = doc.variables.variables.iter().filter_map(|v| id_number(&v.id, VARIABLE_ID_PREFIX));
     let colls = doc.variables.collections.iter().filter_map(|c| id_number(&c.id, COLLECTION_ID_PREFIX));
-    let modes = doc.variables.collections.iter().flat_map(|c| c.modes.iter().filter_map(|m| mode_number(&m.id)));
-    nodes.chain(comments).chain(styles).chain(vars).chain(colls).chain(modes).filter(|n| space_of(*n) == client).max()
+    nodes
+        .map(|n| (n, "layer"))
+        .chain(comments.map(|n| (n, "comment")))
+        .chain(styles.map(|n| (n, "style")))
+        .chain(vars.map(|n| (n, "variable")))
+        .chain(colls.map(|n| (n, "collection")))
 }
 
 /// Rename the layers of `doc` by `map`, and every place that names a layer.
@@ -354,6 +534,15 @@ fn rename_layers(doc: &mut Document, map: &BTreeMap<NodeId, NodeId>) {
     for c in &mut libs.components {
         to(&mut c.root);
         c.ids.values_mut().for_each(to);
+    }
+    for marked in [&mut libs.stickers.pages, &mut libs.stickers.components] {
+        *marked = std::mem::take(marked)
+            .into_iter()
+            .map(|mut id| {
+                to(&mut id);
+                id
+            })
+            .collect();
     }
     // Paint and text styles keep paints of their own: a pattern in one tiles a layer too.
     for st in &mut doc.styles {
@@ -453,9 +642,14 @@ fn rename_in_node(n: &mut Node, map: &BTreeMap<NodeId, NodeId>, swaps: &[String]
             }
         }
         Some(BoardItem::Label { connector }) => to(connector),
-        Some(BoardItem::Stamp { on, .. }) => {
+        Some(BoardItem::Stamp { on, .. } | BoardItem::Sticker { on, .. }) => {
             if let Some(o) = on.as_mut() {
                 to(o);
+            }
+        }
+        Some(BoardItem::Tape { outline, print, .. }) => {
+            for part in [outline, print].into_iter().flatten() {
+                to(part);
             }
         }
         Some(BoardItem::MindNode { kept_hidden, .. }) => {

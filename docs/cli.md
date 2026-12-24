@@ -185,6 +185,52 @@ $ figcraft-cli diff design.fig roundtrip.fig
 show what was dropped or added, not what changed inside a layer: equal counts don't prove the files
 are identical.
 
+### `merge-file <base> <ours> <theirs>`
+
+Merge two native `.figcraft` archives against their common ancestor. To use this
+as a Git merge driver, commit this line in the repository's `.gitattributes`:
+
+```gitattributes
+*.figcraft -text merge=figcraft
+```
+
+With `figcraft-cli` on PATH, run this in each clone that performs merges:
+
+```sh
+git config merge.figcraft.driver 'figcraft-cli merge-file %O %A %B'
+```
+
+Git supplies three temporary files. On success the command replaces only ours,
+atomically, and exits 0. It merges design edits using the same rules as file
+branches, renumbers incoming additions when their IDs collide, and regenerates
+the thumbnail. It checks that the completed archive reopens before replacing
+ours. Viewing different pages is harmless. Conflicting explicit opening-page
+choices require manual resolution.
+Versions and embedded branches merge by ID. Two different changes to the same
+history entry require manual resolution. The driver also stops when layer
+identities no longer match the base (for example, after a previous merge
+renumbered a layer on one side). When it renumbers a style, variable or
+collection, it notes that in the file (the reserved, read-only document plugin store
+`figcraft.merge`), and a later merge from the line whose item moved stops.
+A style, variable or collection both sides added alike stays one when its
+references also agree. If matching content cannot distinguish two items that
+ended up with different IDs, a later merge from either original line stops.
+Embedded branches with disjoint additions can use the same original ID space
+and get separate spaces for future edits. The driver stops when a publication
+would name the other side's work, when an active embedded branch could no
+longer be reviewed, when the merged file would
+hold more plugin data than it can keep, or when ours was saved again while
+merging.
+
+On a conflict or unreadable input the command exits 1 and leaves all three
+inputs intact. During a Git merge, use `git checkout-index --stage=all -- path/to/design.figcraft`
+to extract the base, ours and theirs as separate temporary files. Review the
+copies in FigCraft, save the resolved design at the original path, then run
+`git add -- path/to/design.figcraft`. The driver runs only where configured.
+Direct calls should use separate copies of the input archives. Native FigCraft saves and the merge driver share a lock
+during replacement. Concurrent saves wait up to two seconds for the lock. If an interrupted save leaves the named lock file behind,
+remove it after confirming the save has stopped.
+
 ### `export <file> -o <out> [--format png|jpg|svg|webp|pdf|xml|fig|jam|penpot|mp4|webm] [--scale N] [--page NAME] [--node ID|NAME] [--bleed LENGTH] [--crop-marks] [--bleed-marks] [--cmyk] [--output-intent] [--vd-compat bestEffort|exact|ignore] [--strict] [--layout flat|flutter|ios|android]`
 
 - `<out>` is a directory: one file per top-level frame of the selected page, named

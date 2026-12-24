@@ -110,6 +110,43 @@ fn create_staging(path: &Path) -> std::io::Result<(PathBuf, File)> {
     Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free staging name next to the file"))
 }
 
+/// A short-lived sibling lock shared by native archive writers. Acquiring it
+/// before the final check keeps another FigCraft save from replacing the same
+/// destination between that check and the rename.
+struct ReplacementLock(PathBuf);
+
+impl ReplacementLock {
+    fn acquire(dest: &Path) -> Result<Self, FormatError> {
+        let name = dest.file_name().ok_or_else(|| FormatError::Io(format!("{} has no filename", dest.display())))?;
+        // Case-equivalent names on Windows and macOS must contend for the
+        // same lock. Hashing keeps even the longest filenames within NAME_MAX.
+        let name = name.to_string_lossy().to_lowercase();
+        let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+        let lock = dest.with_file_name(format!(".figcraft-save-{hash:016x}.lock"));
+        // Ordinary saves serialize. Bound the wait so a stale lock left by
+        // an interrupted process cannot hang a save indefinitely.
+        let started = std::time::Instant::now();
+        loop {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
+                Ok(_) => return Ok(Self(lock)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && started.elapsed() < std::time::Duration::from_secs(2) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return Err(FormatError::Io(format!("save lock {} already exists for {}", lock.display(), dest.display())));
+                }
+                Err(e) => return Err(io_err(e)),
+            }
+        }
+    }
+}
+
+impl Drop for ReplacementLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Write a `.figcraft` archive with history and branches directly to `path` via a sibling
 /// staging file and atomic rename, streaming image members without buffering the archive in
 /// memory. `before_replace` runs once the archive is written, right before it replaces `path`: an
@@ -124,6 +161,20 @@ pub fn save_file_with_history<Held>(
     extra_stores: &[Arc<dyn ImageLoader>],
     before_replace: impl FnOnce() -> Result<Held, FormatError>,
 ) -> Result<u64, FormatError> {
+    save_file_with_staged_check(doc, path, thumbnail_png, versions, branches, extra_stores, |_| before_replace())
+}
+
+/// Like [`save_file_with_history`], with access to the completed staging
+/// archive so a caller can verify it before the atomic replacement.
+pub fn save_file_with_staged_check<Held>(
+    doc: &Document,
+    path: &Path,
+    thumbnail_png: Option<&[u8]>,
+    versions: &[Version],
+    branches: &[Branch],
+    extra_stores: &[Arc<dyn ImageLoader>],
+    before_replace: impl FnOnce(&Path) -> Result<Held, FormatError>,
+) -> Result<u64, FormatError> {
     let (tmp, file) = create_staging(path).map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))?;
     let write_result = (|| -> Result<u64, FormatError> {
         let mut z = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, file));
@@ -135,9 +186,13 @@ pub fn save_file_with_history<Held>(
         drop(file);
         Ok(len)
     })()
-    .and_then(|len| before_replace().map(|held| (len, held)));
+    .and_then(|len| {
+        let lock = ReplacementLock::acquire(path)?;
+        let held = before_replace(&tmp)?;
+        Ok((len, lock, held))
+    });
 
-    let (written_bytes, _held) = match write_result {
+    let (written_bytes, _lock, _held) = match write_result {
         Ok(written) => written,
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
@@ -174,4 +229,31 @@ pub fn save_file_with_history<Held>(
         return Err(FormatError::Io(format!("{}: {e}", path.display())));
     }
     Ok(written_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_competing_save_cannot_replace_the_file_after_the_final_check() {
+        let dir = std::env::temp_dir().join(format!("figcraft-save-contention-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("design.figcraft");
+        let original = Document::new("Original");
+        let merge = Document::new("Merged");
+        let competitor = Document::new("Other writer");
+        crate::save_file(&original, &path, None).unwrap();
+        save_file_with_staged_check(&merge, &path, None, &[], &[], &[], |_| {
+            assert!(crate::save_file(&competitor, &path, None).unwrap_err().to_string().contains("save lock"));
+            assert_eq!(crate::load_file_with_versions(&path).unwrap().doc.name, "Original");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(crate::load_file_with_versions(&path).unwrap().doc.name, "Merged");
+        crate::save_file(&competitor, &path, None).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
 }

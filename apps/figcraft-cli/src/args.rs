@@ -40,6 +40,7 @@ pub struct Cli {
 pub enum Command {
     Info(InfoArgs),
     Diff(DiffArgs),
+    MergeFile(MergeFileArgs),
     Export(ExportArgs),
     Convert(ConvertArgs),
     Render(RenderArgs),
@@ -92,6 +93,19 @@ pub struct InfoArgs {
     /// Print JSON
     #[arg(long)]
     pub json: bool,
+    #[command(flatten)]
+    pub roots: RootArgs,
+}
+
+/// Merge two native archives against a common base, replacing OURS only on success
+#[derive(Args)]
+pub struct MergeFileArgs {
+    /// The common ancestor
+    pub base: String,
+    /// The current side and output file
+    pub ours: String,
+    /// The incoming side
+    pub theirs: String,
     #[command(flatten)]
     pub roots: RootArgs,
 }

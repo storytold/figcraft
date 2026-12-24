@@ -277,6 +277,13 @@ pub(super) fn restore_version(s: &mut Session, p: &Value) -> Result<Value> {
     let i = version_index(CMD, ds, p)?;
     let v = ds.versions.get(i).ok_or_else(|| bad(CMD, "no such version"))?;
     let (id, mut doc) = (v.id.clone(), read_version(v)?);
+    let history = crate::branches::MOVED_ASSETS;
+    if ds.doc.plugin_data.contains_key(history)
+        && !doc.plugin_data.contains_key(history)
+        && doc.plugin_data.len() >= figcraft_doc::plugin_store::MAX_PLUGIN_STORES
+    {
+        return Err(EngineError::Other("restoring this version would exceed the document plugin data limit".into()));
+    }
     // Restoring never loses work: the document as it is goes into the history first.
     keep_in_history(ds);
     let out = ds.versions.iter().enumerate().find(|(_, v)| v.id == id).map_or(Value::Null, |(i, v)| version_json(i, v));
@@ -284,6 +291,12 @@ pub(super) fn restore_version(s: &mut Session, p: &Value) -> Result<Value> {
     d.name = ds.doc.name.clone();
     // What the file published belongs to the file, not to the version.
     d.published = ds.doc.published.clone();
+    // File-level identity records and allocated numbers survive restoration
+    // just as the publication and today's comment anchors do.
+    if let Some(records) = ds.doc.plugin_data.get(history) {
+        d.plugin_data.insert(history.into(), records.clone());
+    }
+    d.reserve_ids(figcraft_doc::NodeId(ds.doc.next_id().0.saturating_sub(1)));
     // Comments are a conversation about the file, kept apart from its design history: they stay,
     // and those on layers the version doesn't have stay where they were.
     d.comments = ds.doc.comments.clone();
