@@ -64,7 +64,7 @@ use std::io::Write;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 
-use figcraft_doc::{Document, ImageData};
+use figcraft_doc::{Document, ImageData, PublishedLibrary};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 #[cfg(test)]
@@ -190,7 +190,7 @@ pub struct Loaded {
 /// `issues` says so in words, among the repairs, which lose nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LeftOut {
-    /// Images, those past the budget too.
+    /// Images, those past the budget and those only the published library uses too.
     pub images: usize,
     /// Versions of the file (a history whose index can't be read counts as one).
     pub versions: usize,
@@ -682,13 +682,7 @@ fn load_archive<R: std::io::Read + std::io::Seek>(
     let ImagesRead { images, unread, past_budget } = read_images(z, own_images.as_ref(), budget, &mut unpacked);
     let mut left_out = LeftOut { images: report_lost_images(&mut issues, &unread, &past_budget, own_images.as_ref(), &images), ..LeftOut::default() };
     let images_past_budget = past_budget.len();
-    match library::read(z, &images, &mut unpacked) {
-        Ok(lib) => doc.published = lib.map(Arc::new),
-        Err(e) => {
-            issues.push(format!("the published library was skipped: {e}"));
-            left_out.library += 1;
-        }
-    }
+    doc.published = library_read(library::read(z, &images, &mut unpacked), &mut issues, &mut left_out);
     let mut budget = MAX_VERSION_BYTES;
     let (mut lost_versions, mut lost_branches) = (Vec::new(), Vec::new());
     let versions = read_versions(z, raw.as_deref_mut(), "versions", &images, &mut lost_versions, &mut budget, &mut unpacked);
@@ -772,6 +766,29 @@ struct ImagesRead {
 
 /// Most lost images reported one by one (the rest as a count).
 const MAX_IMAGE_ISSUES: usize = 20;
+
+/// The library `read` came to, with what it lacks reported.
+fn library_read(
+    read: Result<Option<(PublishedLibrary, usize)>, FormatError>,
+    issues: &mut Vec<String>,
+    left_out: &mut LeftOut,
+) -> Option<Arc<PublishedLibrary>> {
+    match read {
+        Ok(read) => {
+            let (library, images) = read?;
+            if images > 0 {
+                issues.push(format!("images only the published library uses couldn't be read ({images}): saving this file again drops them"));
+                left_out.images += images;
+            }
+            Some(Arc::new(library))
+        }
+        Err(e) => {
+            issues.push(format!("the published library was skipped: {e}"));
+            left_out.library += 1;
+            None
+        }
+    }
+}
 
 /// Report the images that couldn't be read. Returns how many those are.
 fn report_lost_images(
@@ -1249,13 +1266,7 @@ fn load_archive_lazy(
     let placeholder_keys: BTreeMap<String, ImageData> =
         member_entries.iter().map(|(h, _, _)| (h.clone(), ImageData::new(Arc::new(Vec::new()), 0, 0))).collect();
     let mut left_out = LeftOut::default();
-    match library::read(&mut z, &placeholder_keys, &mut unpacked) {
-        Ok(lib) => doc.published = lib.map(Arc::new),
-        Err(e) => {
-            issues.push(format!("the published library was skipped: {e}"));
-            left_out.library += 1;
-        }
-    }
+    doc.published = library_read(library::read(&mut z, &placeholder_keys, &mut unpacked), &mut issues, &mut left_out);
 
     let mut ver_budget = MAX_VERSION_BYTES;
     let has_history = z.contains("versions/index.json") || z.contains(BRANCH_INDEX);
@@ -1282,7 +1293,7 @@ fn load_archive_lazy(
         images.insert(hash.clone(), ImageData::lazy(hash, declared, w, h, Arc::clone(&store)));
     }
     let images_past_budget = past_budget.len();
-    left_out.images = report_lost_images(&mut issues, &unread, &past_budget, own_images.as_ref(), &images);
+    left_out.images += report_lost_images(&mut issues, &unread, &past_budget, own_images.as_ref(), &images);
 
     // Replace placeholder image entries in versions and branches with the real lazy ImageData handles.
     let rebind_map = |map: &mut BTreeMap<String, ImageData>| {
