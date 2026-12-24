@@ -353,12 +353,32 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     // a dropped document opens as a file of its own, as on the home screen. Dev Mode imports
     // nothing into the design, and says so once for the whole drop.
     import_dropped(app, &ctx, hover_pos);
+    // The press and the release carry their own positions: both in one frame (a quick click or a
+    // slow frame) would otherwise send the press from the hover position the pointer ended at. The
+    // release also carries the keys held as the button went up: a key let go or a move later in the
+    // same frame (Alt after an Alt-drag) must not change what the drop does.
+    let (press_pos, release) = ctx.input(|i| {
+        let (mut press, mut release) = (None, None);
+        for e in &i.events {
+            if let egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers } = e {
+                if *pressed {
+                    press = Some(*pos);
+                } else {
+                    release = Some((*pos, *modifiers));
+                }
+            }
+        }
+        (press, release)
+    });
+    let release_mods = release.map_or(mods, |(_, m)| m);
     let Some(pos) = hover_pos.filter(|p| app.canvas.rect.contains(*p)) else {
-        // A drag released off the canvas, or off the window, ends where the pointer was last seen.
+        // A drag released off the canvas, or off the window, ends where the button went up, else
+        // where the pointer was last seen.
         if app.canvas.dragging && !ctx.input(|i| i.pointer.primary_down()) {
             app.canvas.dragging = false;
-            if let Some(at) = hover_pos.or_else(|| app.canvas.last_pointer.map(|p| app.to_screen(p.x, p.y))) {
-                send(app, &ctx, PointerKind::Up, at, &mods);
+            let at = release.map(|(p, _)| p).or(hover_pos).or_else(|| app.canvas.last_pointer.map(|p| app.to_screen(p.x, p.y)));
+            if let Some(at) = at {
+                send(app, &ctx, PointerKind::Up, at, &release_mods);
             }
         }
         pan_past_edge(app, &ctx, &mods);
@@ -457,21 +477,6 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     let primary_pressed = ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
     let primary_down = ctx.input(|i| i.pointer.primary_down());
     let primary_released = ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
-    // The press and the release carry their own positions: both in one frame (a quick click or a
-    // slow frame) would otherwise send the press from the hover position the pointer ended at.
-    let (press_pos, release_pos) = ctx.input(|i| {
-        let (mut press, mut release) = (None, None);
-        for e in &i.events {
-            if let egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, .. } = e {
-                if *pressed {
-                    press = Some(*pos);
-                } else {
-                    release = Some(*pos);
-                }
-            }
-        }
-        (press, release)
-    });
     let kind = if primary_pressed && resp.hovered() {
         app.canvas.dragging = true;
         app.ui.context_menu = None;
@@ -499,14 +504,18 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
         super::autopan::pan(app, &ctx, pos);
     }
     if let Some(k) = kind {
-        let at = if matches!(k, PointerKind::Down) { press_pos.unwrap_or(pos) } else { pos };
-        send(app, &ctx, k, at, &mods);
+        let release_at = release.map_or(pos, |(p, _)| p);
+        match k {
+            PointerKind::Down => send(app, &ctx, k, press_pos.unwrap_or(pos), &mods),
+            PointerKind::Up => send(app, &ctx, k, release_at, &release_mods),
+            _ => send(app, &ctx, k, pos, &mods),
+        }
         // The pointer also let go within this frame (a quick click, or a slow frame): the tools get
         // the release too, so the press's gesture ends — a quick click with a shape tool still
         // draws and returns to Move, and a double-click right after drawing finds the Move tool.
         if matches!(k, PointerKind::Down) && primary_released {
             app.canvas.dragging = false;
-            send(app, &ctx, PointerKind::Up, release_pos.unwrap_or(pos), &mods);
+            send(app, &ctx, PointerKind::Up, release_at, &release_mods);
         }
     }
     frame_for_ink_hold(app, &ctx);
