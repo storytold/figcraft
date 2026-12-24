@@ -743,6 +743,25 @@ fn a_stored_version_that_would_not_open_in_full_leaves_the_document_open() {
 }
 
 #[test]
+fn a_document_the_page_could_not_open_again_is_not_stored_and_stays_unsaved() {
+    let store = store_with_three_pages("u/d");
+    let mut page = Page::open(&store);
+    too_many_images(page.s.docs[0].doc_mut());
+    page.until_due();
+    assert_eq!(store.saves_waiting(), 0, "a file that won't open again was on its way over the kept one");
+    assert_eq!(page.state(), SaveState::Failing(Trouble::TooManyImages));
+    assert!(!page.autosave.stored(), "closing the page must still ask");
+    page.autosave.save_at_once_without_thumbnail(page.now);
+    assert_eq!(store.saves_waiting(), 0);
+
+    page.s.docs[0].doc_mut().images.clear();
+    page.add_page();
+    page.save();
+    assert_eq!(page.state(), SaveState::Saved);
+    assert_eq!(store.pages_kept("u/d"), Some(4));
+}
+
+#[test]
 fn a_page_that_stopped_saves_without_drawing_a_thumbnail() {
     let has_thumbnail = |store: &MemoryStore| store.docs.borrow()["u/d"].1.windows(13).any(|w| w == b"thumbnail.png");
     let store = MemoryStore::default();

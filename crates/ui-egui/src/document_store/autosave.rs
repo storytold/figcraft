@@ -43,6 +43,8 @@ pub enum Trouble {
     Other,
     StorageFull,
     TooLarge,
+    /// The document has more images than opening its file again would read.
+    TooManyImages,
     NewerVersion,
 }
 
@@ -610,6 +612,12 @@ impl DocumentAutosave {
     fn save(&mut self, now: f64, encode: fn(&FileSnapshot) -> figcraft_engine::Result<Vec<u8>>) {
         let Phase::Open { latest, saving, .. } = &mut self.phase else { return };
         self.policy.started(now);
+        if !latest.images_fit() {
+            log::warn!("the document has more images than opening it again would read; it stays unsaved");
+            *saving = None;
+            self.policy.finished(now, Ended::Failed(Trouble::TooManyImages));
+            return;
+        }
         match encode(latest) {
             Ok(bytes) => *saving = Some((self.store.save(&self.key, &self.name, bytes), latest.clone())),
             Err(e) => {

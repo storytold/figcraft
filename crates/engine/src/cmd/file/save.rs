@@ -119,6 +119,22 @@ impl FileSnapshot {
         figcraft_format::save_bytes_with_history(&doc, None, &self.versions, &self.branches).map_err(|e| EngineError::Other(e.to_string()))
     }
 
+    /// Whether opening the file again would read all of its images: together they stay within
+    /// [`figcraft_format::IMAGE_BUDGET`], past which the reader leaves images out.
+    pub fn images_fit(&self) -> bool {
+        let of_branches =
+            self.branches.iter().flat_map(|b| [&b.base.images, &b.head.images].into_iter().chain(b.versions.iter().map(Version::images)));
+        // An image used in several places is in the file once.
+        let mut counted = std::collections::HashSet::new();
+        let mut bytes = 0u64;
+        for (hash, image) in std::iter::once(&self.doc.images).chain(self.versions.iter().map(Version::images)).chain(of_branches).flatten() {
+            if counted.insert(hash.as_str()) {
+                bytes = bytes.saturating_add(image.byte_len());
+            }
+        }
+        counted.len() <= figcraft_format::IMAGE_BUDGET.images && bytes <= figcraft_format::IMAGE_BUDGET.bytes
+    }
+
     /// [`encode`](Self::encode) for the file at `path`: library links also say where their
     /// files are from its folder.
     fn encode_at(&self, path: Option<&str>) -> Result<Vec<u8>> {

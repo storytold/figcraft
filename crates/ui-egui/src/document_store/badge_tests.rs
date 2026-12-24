@@ -8,12 +8,13 @@ use super::{Announcer, Conflict, ConflictAnswer, SaveState, Trouble, conflict_qu
 use crate::present_tests::Ui;
 use crate::theme::{Tokens, ratio};
 
-const STATES: [SaveState; 8] = [
+const STATES: [SaveState; 9] = [
     SaveState::Saved,
     SaveState::Saving,
     SaveState::Failing(Trouble::Other),
     SaveState::Failing(Trouble::StorageFull),
     SaveState::Failing(Trouble::TooLarge),
+    SaveState::Failing(Trouble::TooManyImages),
     SaveState::Failing(Trouble::NewerVersion),
     SaveState::Conflict(Conflict::Changed),
     SaveState::Conflict(Conflict::Removed),
