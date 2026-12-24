@@ -24,7 +24,8 @@
 //! text's wrap style over a paragraph's own changes only the paragraphs it shows on, and merges
 //! apart from the paragraph's other list settings. A paragraph one side deleted (or ran into
 //! another) while the other changed its settings is a conflict too, one for all the paragraphs a
-//! single edit deletes: resolved for the side that deleted them, they go; for the other, their
+//! single edit deletes, whichever side their run's conflict takes: resolved for the side that
+//! deleted them, they go; for the other, their
 //! base chars stay with the changed settings, and the rest of that edit still applies. Paragraphs
 //! both sides typed alike merge their wrap style and other list settings apart too, each against
 //! the paragraph they were typed in (whose settings a typed paragraph copies); one of those set
@@ -314,12 +315,31 @@ impl TextMerge {
                 match (dropped.first(), dropped.last()) {
                     // Keeping the paragraphs the other side changed keeps their base chars.
                     (Some(&first), Some(&last)) if pick(&para_name(first)).unwrap_or(Side::Main) != side => {
-                        edits.extend(keeping(h, self.span(first).start..self.span(last).end).map(|h| (side, h)));
+                        let to_base = &self.paras(side).to_base;
+                        edits.extend(keeping(h, self.span(first).start..self.span(last).end, to_base).map(|h| (side, h)));
                     }
                     _ => edits.push((side, h.clone())),
                 }
             }
+            // Paragraphs the other side's edits delete still go where their conflict picks that
+            // side, though the run takes this side's edits.
+            if g.conflicts() {
+                let other = side.other();
+                for h in g.hunks(other) {
+                    let dropped: Vec<usize> = self.dropped_by(other, h).collect();
+                    if let (Some(&first), Some(&last)) = (dropped.first(), dropped.last())
+                        && pick(&para_name(first)).unwrap_or(Side::Main) == other
+                    {
+                        let (start, end) = (self.span(first).start.max(h.start), self.span(last).end.min(h.end));
+                        // shortcut: this side's restyle of a deleted char inside it keeps that char;
+                        // drop such chars if a restyled-and-deleted paragraph needs to merge exactly.
+                        edits.push((other, Hunk { start, end, with: Vec::new(), at: h.at }));
+                    }
+                }
+            }
         }
+        // Those deletions can overlap this side's edits, which `apply` then runs together.
+        edits.sort_by_key(|(_, h)| h.start);
         let merged = self.apply(0..self.base.len(), edits.iter().map(|(side, h)| (*side, h)));
         let paras = self.merged_paras(&merged, pick);
         let mut map = self.fields.resolved(pick);
@@ -339,8 +359,8 @@ impl TextMerge {
         serde_json::to_value(NodeKind::Text(Shared::new(text))).ok()
     }
 
-    /// The base's chars `range` with `edits` (inside it, in text order, not overlapping) applied,
-    /// each with where it comes from.
+    /// The base's chars `range` with `edits` (inside it, in text order) applied, each with where it
+    /// comes from. Overlapping edits replace the chars they cover together.
     fn apply<'a>(&self, range: Range<usize>, edits: impl Iterator<Item = (Side, &'a Hunk)>) -> Vec<(Styled, Origin)> {
         let kept = |r: Range<usize>| {
             let chars = self.base.get(r.clone()).unwrap_or_default().iter().cloned();
@@ -500,12 +520,15 @@ impl TextMerge {
     }
 }
 
-/// Edit `h` with base chars `keep` (clamped to the chars it replaces) kept: its typed chars go
-/// before them.
-fn keeping(h: &Hunk, keep: Range<usize>) -> impl Iterator<Item = Hunk> {
+/// Edit `h` with base chars `keep` (clamped to the chars it replaces) kept: its chars go before
+/// them, from the first lined up (`to_base`, its side's) with a base char after them on.
+fn keeping(h: &Hunk, keep: Range<usize>, to_base: &[Option<usize>]) -> impl Iterator<Item = Hunk> {
     let (start, end) = (keep.start.clamp(h.start, h.end), keep.end.clamp(h.start, h.end));
-    let before = Hunk { start: h.start, end: start, with: h.with.clone(), at: h.at };
-    let after = Hunk { start: end, end: h.end, with: Vec::new(), at: h.at + h.with.len() };
+    let after_keep = |i: &usize| to_base.get(h.at + i).copied().flatten().is_some_and(|b| b >= end);
+    let split = (0..h.with.len()).find(after_keep).unwrap_or(h.with.len());
+    let (head, tail) = h.with.split_at(split);
+    let before = Hunk { start: h.start, end: start, with: head.to_vec(), at: h.at };
+    let after = Hunk { start: end, end: h.end, with: tail.to_vec(), at: h.at + split };
     [before, after].into_iter().filter(|h| h.start < h.end || !h.with.is_empty())
 }
 

@@ -545,11 +545,37 @@ fn a_deleted_paragraphs_choice_holds_where_its_run_conflicts_too() {
         let para = &para;
         move |k: &Key| Some(if k == para { b } else { r })
     };
-    let (doc, _) = p.merge(&main, Side::Branch, &picks(Side::Branch, Side::Main)).unwrap();
+    for (r, a) in [(Side::Branch, "X"), (Side::Main, "Y")] {
+        let (doc, _) = p.merge(&main, Side::Branch, &picks(r, Side::Main)).unwrap();
+        let t = text(&doc, id);
+        assert_eq!((t.characters.clone(), list_of(t, "B"), list_of(t, a)), (format!("{a}\nB\nC"), ListStyle::Numbered, ListStyle::None));
+        let (doc, _) = p.merge(&main, Side::Branch, &picks(r, Side::Branch)).unwrap();
+        assert_eq!(text(&doc, id).characters, format!("{a}\nC"));
+    }
+}
+
+#[test]
+fn keeping_a_deleted_paragraph_keeps_it_before_the_same_edits_restyle() {
+    // The branch deletes "B" and makes "C" larger, one edit; main numbers B. Keeping B puts it
+    // back before C, which stays larger.
+    let (base, mut branch, mut main, id) = files_with(TextData::new("A\nB\nC"));
+    edit(&mut branch, id, |t| {
+        t.replace_range(2, 4, "");
+        t.restyle(2, 3, |s| s.font_size *= 2.0);
+    });
+    edit(&mut main, id, |t| t.set_para_lists(2, 3, |pl| pl.list = ListStyle::Numbered));
+    let p = plan(&base, &branch, &main).unwrap();
+    let key = Key::Field(id, Prop::Kind, "paragraph_2".into());
+    assert_eq!(p.conflicts.iter().map(|c| &c.key).collect::<Vec<_>>(), [&key]);
+    let plain = size_of(text(&base, id), "C");
+    let (doc, _) = p.merge(&main, Side::Branch, &|_| Some(Side::Main)).unwrap();
     let t = text(&doc, id);
-    assert_eq!((t.characters.as_str(), list_of(t, "B"), list_of(t, "X")), ("X\nB\nC", ListStyle::Numbered, ListStyle::None));
-    let (doc, _) = p.merge(&main, Side::Branch, &picks(Side::Branch, Side::Branch)).unwrap();
-    assert_eq!(text(&doc, id).characters, "X\nC");
+    assert_eq!((t.characters.as_str(), list_of(t, "B")), ("A\nB\nC", ListStyle::Numbered));
+    assert!(size_of(t, "C") > plain && size_of(t, "B") == plain);
+    let (doc, _) = p.merge(&main, Side::Branch, &|_| Some(Side::Branch)).unwrap();
+    let t = text(&doc, id);
+    assert_eq!(t.characters, "A\nC");
+    assert!(size_of(t, "C") > plain);
 }
 
 #[test]
