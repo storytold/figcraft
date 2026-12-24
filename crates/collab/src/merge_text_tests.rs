@@ -219,6 +219,46 @@ fn of_equal_characters_the_one_whose_style_a_side_kept_is_the_one_kept() {
     let m = merged(&base, &branch, &main, t);
     assert_eq!(m.characters, "a");
     assert!(m.style_at(0).fills != red() && m.style_at(0).font_size > m.style.font_size, "{:?}", m.style_at(0));
+    // Typing a red "a" before a plain one the other side makes 20 px: the typed one is the red one.
+    for type_on_branch in [true, false] {
+        let (base, mut branch, mut main, t) = files(TextData::new("a b"));
+        let (types, restyles) = if type_on_branch { (&mut branch, &mut main) } else { (&mut main, &mut branch) };
+        edit(types, t, |d| {
+            d.replace_range(0, 0, "a");
+            d.restyle(0, 1, |s| s.fills = red());
+        });
+        edit(restyles, t, |d| d.restyle(0, 1, |s| s.font_size = 20.0));
+        let m = merged(&base, &branch, &main, t);
+        assert_eq!(m.characters, "aa b");
+        let (typed, kept) = (m.style_at(0), m.style_at(1));
+        assert!(typed.fills == red() && typed.font_size < kept.font_size && kept.fills != red(), "{:?}", m.runs);
+    }
+}
+
+#[test]
+fn moving_a_style_between_equal_characters_merges_with_a_restyle_of_both() {
+    // "aa" with the first "a" red. One side moves the red to the second "a" (and maybe types
+    // elsewhere), the other makes both 20 px: either way round, "aa" keeps the moved red and the
+    // size on both.
+    for typed in ["", " b"] {
+        for move_on_branch in [true, false] {
+            let mut base_text = TextData::new("aa");
+            base_text.restyle(0, 1, |s| s.fills = red());
+            let plain = base_text.style.fills.clone();
+            let (base, mut branch, mut main, t) = files(base_text);
+            let (moves, sizes) = if move_on_branch { (&mut branch, &mut main) } else { (&mut main, &mut branch) };
+            edit(moves, t, |d| {
+                d.restyle(0, 1, |s| s.fills = plain.clone());
+                d.restyle(1, 2, |s| s.fills = red());
+                d.replace_range(2, 2, typed);
+            });
+            edit(sizes, t, |d| d.restyle(0, 2, |s| s.font_size = 20.0));
+            let m = merged(&base, &branch, &main, t);
+            assert_eq!(m.characters, format!("aa{typed}"));
+            assert!(m.style_at(0).fills != red() && m.style_at(1).fills == red(), "{:?}", m.runs);
+            assert!((0..2).all(|i| m.style_at(i).font_size == 20.0), "{:?}", m.runs);
+        }
+    }
 }
 
 #[test]
@@ -233,14 +273,29 @@ fn joined_paragraphs_keep_the_first_ones_settings() {
         let m = merged(&base, &branch, &main, t);
         assert_eq!((m.characters.as_str(), lists(&m)), ("ab", vec![ListStyle::Bulleted]));
     }
-    // Bulleting only "b", whose settings the join drops, conflicts.
+    // The same when the side that bullets "a" also rewrites it as "x".
     for join_on_branch in [true, false] {
         let (base, mut branch, mut main, t) = files(TextData::new("a\nb"));
         let (joins, lists_it) = if join_on_branch { (&mut branch, &mut main) } else { (&mut main, &mut branch) };
         replace(joins, t, "\n", "");
-        edit(lists_it, t, |d| d.set_para_lists(2, 3, |p| p.list = ListStyle::Bulleted));
-        assert_eq!(text(lists_it, t).para_list(1).list, ListStyle::Bulleted);
-        kind_conflict(&base, &branch, &main, t);
+        replace(lists_it, t, "a", "x");
+        edit(lists_it, t, |d| d.set_para_lists(0, 1, |p| p.list = ListStyle::Bulleted));
+        let m = merged(&base, &branch, &main, t);
+        assert_eq!((m.characters.as_str(), lists(&m)), ("xb", vec![ListStyle::Bulleted]));
+    }
+    // Bulleting only "b", whose settings the join drops, conflicts, with "a" rewritten or not.
+    for rewrite in [false, true] {
+        for join_on_branch in [true, false] {
+            let (base, mut branch, mut main, t) = files(TextData::new("a\nb"));
+            let (joins, lists_it) = if join_on_branch { (&mut branch, &mut main) } else { (&mut main, &mut branch) };
+            replace(joins, t, "\n", "");
+            if rewrite {
+                replace(lists_it, t, "a", "x");
+            }
+            edit(lists_it, t, |d| d.set_para_lists(2, 3, |p| p.list = ListStyle::Bulleted));
+            assert_eq!(text(lists_it, t).para_list(1).list, ListStyle::Bulleted);
+            kind_conflict(&base, &branch, &main, t);
+        }
     }
 }
 
@@ -316,14 +371,20 @@ fn a_paragraph_whose_text_is_replaced_keeps_the_other_sides_settings() {
         }
     }
     // Rewritten with a line break at its end, or deleted with its line break, it is no longer the
-    // same paragraph: the other side's bullet would be lost, so they conflict, either way round.
+    // same paragraph: the other side's bullet would be lost, so they conflict, either way round,
+    // also when the side that bullets it types before it.
     for (text, from, to) in [("one\ntwo", "two", "xyz\n"), ("one\ntwo\nthree", "two\n", "")] {
-        for rewrite_on_branch in [true, false] {
-            let (base, mut branch, mut main, t) = files(TextData::new(text));
-            let (rewrites, lists_it) = if rewrite_on_branch { (&mut branch, &mut main) } else { (&mut main, &mut branch) };
-            replace(rewrites, t, from, to);
-            edit(lists_it, t, |d| d.set_para_lists(4, 7, |p| p.list = ListStyle::Bulleted));
-            kind_conflict(&base, &branch, &main, t);
+        for prefix in ["", "!!"] {
+            for rewrite_on_branch in [true, false] {
+                let (base, mut branch, mut main, t) = files(TextData::new(text));
+                let (rewrites, lists_it) = if rewrite_on_branch { (&mut branch, &mut main) } else { (&mut main, &mut branch) };
+                replace(rewrites, t, from, to);
+                edit(lists_it, t, |d| {
+                    d.replace_range(0, 0, prefix);
+                    d.set_para_lists(4 + prefix.len(), 7 + prefix.len(), |p| p.list = ListStyle::Bulleted);
+                });
+                kind_conflict(&base, &branch, &main, t);
+            }
         }
     }
     // Its settings changed both ways conflict.
