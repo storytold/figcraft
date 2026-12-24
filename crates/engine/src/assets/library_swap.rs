@@ -76,40 +76,62 @@ fn match_components(doc: &Document, records: &[ImportedComponent], m: &LibraryMa
     pairs
 }
 
-/// `from`'s copies in `doc`, each by its local id with its name as [`Swapped::dropped`] gives it.
-fn copies_of(doc: &Document, from: &str) -> Vec<(String, String)> {
+/// A retained copy's asset type and document name.
+pub struct RetainedAsset {
+    pub kind: &'static str,
+    pub name: String,
+}
+
+impl std::fmt::Display for RetainedAsset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", self.kind.to_ascii_lowercase(), self.name)
+    }
+}
+
+/// `from`'s copies in `doc`, keyed by their local ids.
+fn copies_of(doc: &Document, from: &str) -> Vec<(String, RetainedAsset)> {
     let libs = &doc.libraries;
     let coll_name = |id: &str| doc.variables.collection_by_id(id).map(|c| c.name.clone()).unwrap_or_default();
-    let components = libs
-        .components
-        .iter()
-        .filter(|r| r.library == from)
-        .map(|r| (format!("node {}", r.root.0), format!("component {}", doc.node(r.root).map(|n| n.name.as_str()).unwrap_or_default())));
-    let styles = libs
-        .styles
-        .iter()
-        .filter(|r| r.library == from)
-        .map(|r| (format!("style {}", r.local), format!("style {}", doc.style(&r.local).map(|st| st.name.as_str()).unwrap_or_default())));
+    let components = libs.components.iter().filter(|r| r.library == from).map(|r| {
+        (format!("node {}", r.root.0), RetainedAsset { kind: "Component", name: doc.node(r.root).map(|n| n.name.clone()).unwrap_or_default() })
+    });
+    let styles = libs.styles.iter().filter(|r| r.library == from).map(|r| {
+        (format!("style {}", r.local), RetainedAsset { kind: "Style", name: doc.style(&r.local).map(|st| st.name.clone()).unwrap_or_default() })
+    });
     let variables = libs.variables.iter().filter(|r| r.library == from).map(|r| {
         let name = doc.variables.get_by_id(&r.local).map(|v| format!("{}/{}", coll_name(&v.collection), v.name)).unwrap_or_default();
-        (format!("variable {}", r.local), format!("variable {name}"))
+        (format!("variable {}", r.local), RetainedAsset { kind: "Variable", name })
     });
     let collections = libs
         .collections
         .iter()
         .filter(|r| r.library == from)
-        .map(|r| (format!("collection {}", r.local), format!("collection {}", coll_name(&r.local))));
+        .map(|r| (format!("collection {}", r.local), RetainedAsset { kind: "Collection", name: coll_name(&r.local) }));
     components.chain(styles).chain(variables).chain(collections).collect()
+}
+
+/// Library IDs stored on the document's imported copies.
+pub(crate) fn retained_origins(doc: &Document) -> impl Iterator<Item = &str> {
+    let l = &doc.libraries;
+    let records = l.styles.iter().chain(&l.variables).chain(&l.collections).map(|r| r.library.as_str());
+    l.components.iter().map(|r| r.library.as_str()).chain(records)
+}
+
+/// Removed libraries with retained copies, grouped by their stored library ID.
+pub fn missing_libraries(doc: &Document) -> impl Iterator<Item = (&str, Vec<RetainedAsset>)> {
+    let listed: BTreeSet<_> = crate::library::listed_links(doc).map(|link| link.id.as_str()).collect();
+    let ids: BTreeSet<_> = retained_origins(doc).filter(|id| !listed.contains(id)).collect();
+    ids.into_iter().map(move |id| (id, copies_of(doc, id).into_iter().map(|(_, name)| name).collect()))
 }
 
 /// A layer's explicit modes after a swap: a mode of A's collection becomes B's mode of the same
 /// name (`colls`: A's collection → B's, and A's mode ids → B's), and stays as well while that
-/// collection still has a variable on A (`still_a`). A mode the layer already chose of B's
+/// collection still supplies a mode to layers on A (`keep_old`). A mode the layer already chose of B's
 /// collection wins over one moved from A's.
 fn move_modes(
     old: BTreeMap<String, String>,
     colls: &BTreeMap<String, (String, BTreeMap<String, String>)>,
-    still_a: &BTreeSet<String>,
+    keep_old: impl Fn(&str) -> bool,
 ) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     let mut moved = Vec::new();
@@ -117,7 +139,7 @@ fn move_modes(
         match colls.get(&c).and_then(|(b, modes)| modes.get(&mode).map(|bm| (b.clone(), bm.clone()))) {
             Some(to) => {
                 moved.push(to);
-                if still_a.contains(&c) {
+                if keep_old(&c) {
                     out.insert(c, mode);
                 }
             }
@@ -132,6 +154,29 @@ fn move_modes(
     out
 }
 
+/// During recovery from a removed library (`from` no longer listed): the layers of instances still
+/// on `from` and of their mains, which keep their original bindings, and those layers' ancestors,
+/// which keep their modes of `from`'s collections. Both empty for a listed library.
+fn kept_on_removed(doc: &Document, from: &str) -> (BTreeSet<NodeId>, BTreeSet<NodeId>) {
+    let (mut preserved, mut ancestors) = (BTreeSet::new(), BTreeSet::new());
+    if crate::library::listed_links(doc).any(|link| link.id == from) {
+        return (preserved, ancestors);
+    }
+    let mut roots = BTreeSet::new();
+    for n in doc.nodes() {
+        if let NodeKind::Instance { component, .. } = n.kind
+            && crate::library::library_of(doc, component) == Some(from)
+        {
+            roots.extend([n.id, component]);
+        }
+    }
+    for root in roots {
+        preserved.extend(doc.subtree(root));
+        ancestors.extend(doc.ancestors(root));
+    }
+    (preserved, ancestors)
+}
+
 /// Swap the copies of library `from` in `doc` to library `to` by names (see the module docs).
 pub fn swap_library(doc: &mut Document, from: &str, to: &PublishedLibrary) -> Result<Swapped> {
     let m = &to.manifest;
@@ -144,7 +189,7 @@ pub fn swap_library(doc: &mut Document, from: &str, to: &PublishedLibrary) -> Re
     prune(doc, from)?;
     let mut out = Swapped::default();
     let kept: BTreeSet<String> = copies_of(doc, from).into_iter().map(|(id, _)| id).collect();
-    out.dropped = before.into_iter().filter(|(id, _)| !kept.contains(id)).map(|(_, name)| name).collect();
+    out.dropped = before.into_iter().filter(|(id, _)| !kept.contains(id)).map(|(_, asset)| asset.to_string()).collect();
     let store = doc.library_store();
     let outside = |d: &Document, id: NodeId| store.is_none_or(|s| d.page_of(id) != Some(s));
 
@@ -206,8 +251,11 @@ pub fn swap_library(doc: &mut Document, from: &str, to: &PublishedLibrary) -> Re
         }
     }
 
+    let (preserved, mode_ancestors) = kept_on_removed(doc, from);
+    let movable = |d: &Document, id| outside(d, id) && !preserved.contains(&id);
+
     // Styles the document's own layers link to: by name and type.
-    let linked: BTreeSet<String> = doc.nodes().filter(|n| outside(doc, n.id)).flat_map(|n| style_links(n).cloned()).collect();
+    let linked: BTreeSet<String> = doc.nodes().filter(|n| movable(doc, n.id)).flat_map(|n| style_links(n).cloned()).collect();
     let style_recs: Vec<ImportedRecord> = doc.libraries.styles.iter().filter(|r| r.library == from && linked.contains(&r.local)).cloned().collect();
     let style_keys = match_styles(doc, &style_recs, m, &mut out);
     let imported = import_styles(doc, to, &style_keys.values().cloned().collect(), false);
@@ -218,14 +266,22 @@ pub fn swap_library(doc: &mut Document, from: &str, to: &PublishedLibrary) -> Re
     let coll_name = |d: &Document, id: &str| d.variables.collection_by_id(id).map(|c| c.name.clone()).unwrap_or_default();
     // Variables the document's own layers bind or its own variables alias or calculate from.
     let remote: BTreeSet<String> = doc.libraries.variables.iter().map(|r| r.local.clone()).collect();
+    // Shared local aliases keep their source wherever an unmatched instance reads them,
+    // including through another alias, a calculation or a linked style.
+    let bindings = preserved
+        .iter()
+        .filter_map(|id| doc.node(*id))
+        .flat_map(|n| n.bound_variables().chain(style_links(n).filter_map(|id| doc.style(id)).flat_map(|style| style.bound.values())));
+    let kept_variables = crate::library::alias_closure(&doc.variables, bindings.cloned());
+    let movable_alias = |id: &str| !remote.contains(id) && !kept_variables.contains(id);
     let aliases = doc
         .variables
         .variables
         .iter()
-        .filter(|v| !remote.contains(&v.id))
+        .filter(|v| movable_alias(&v.id))
         .flat_map(|v| v.values.values())
         .flat_map(|x| x.references().into_iter().cloned());
-    let used: BTreeSet<String> = doc.nodes().filter(|n| outside(doc, n.id)).flat_map(|n| n.bound_variables().cloned()).chain(aliases).collect();
+    let used: BTreeSet<String> = doc.nodes().filter(|n| movable(doc, n.id)).flat_map(|n| n.bound_variables().cloned()).chain(aliases).collect();
     let var_recs: Vec<ImportedRecord> = doc.libraries.variables.iter().filter(|r| r.library == from && used.contains(&r.local)).cloned().collect();
     let lib_coll = |name: &str| to.doc.variables.collections.iter().find(|c| c.name == name && m.collection(&c.id).is_some_and(|x| x.published));
     let mut var_keys: BTreeMap<String, String> = BTreeMap::new();
@@ -289,7 +345,7 @@ pub fn swap_library(doc: &mut Document, from: &str, to: &PublishedLibrary) -> Re
         .filter_map(|r| doc.variables.get_by_id(&r.local).map(|v| v.collection.clone()))
         .collect();
     let anims = animation_styles(doc, &styles);
-    let ids: Vec<NodeId> = doc.nodes().map(|n| n.id).collect();
+    let ids: Vec<NodeId> = doc.nodes().map(|n| n.id).filter(|id| !preserved.contains(id)).collect();
     for id in ids {
         let Ok(n) = doc.get_mut(id) else { continue };
         for r in [&mut n.styles.fill, &mut n.styles.stroke, &mut n.styles.effect, &mut n.styles.grid, &mut n.styles.text] {
@@ -311,9 +367,10 @@ pub fn swap_library(doc: &mut Document, from: &str, to: &PublishedLibrary) -> Re
             |s| Some(styles.get(s).cloned().unwrap_or_else(|| s.to_string())),
             |v| Some(vars.get(v).cloned().unwrap_or_else(|| v.to_string())),
         );
-        n.var_modes = move_modes(std::mem::take(&mut n.var_modes), &colls, &still_a);
+        // An unmatched subtree may inherit its mode from a layer that also contains moved assets.
+        n.var_modes = move_modes(std::mem::take(&mut n.var_modes), &colls, |c| still_a.contains(c) || mode_ancestors.contains(&id));
     }
-    for v in doc.variables.variables.iter_mut().filter(|v| !remote.contains(&v.id)) {
+    for v in doc.variables.variables.iter_mut().filter(|v| movable_alias(&v.id)) {
         for r in v.values.values_mut().flat_map(VariableValue::references_mut) {
             if let Some(b) = vars.get(r.as_str()) {
                 *r = b.clone();

@@ -1,7 +1,7 @@
 //! What the page keeps across reloads, in the browser's local storage: your name (Preferences ▸
 //! Your name), so a reload or a later visit joins live sessions and comments as you, the keys you
 //! chose in the Keyboard shortcuts panel, your board timer music (which loop, how loud, muted), the
-//! board stickers you used last, whether a spotlight takes your view along, and whether new masks stay visible.
+//! board stickers you used last, whether a spotlight takes your view along, whether new masks stay visible, and whether SVG artwork imports as groups.
 
 use figcraft_engine::timer_music::TimerMusic;
 use figcraft_engine::{Prefs, Session};
@@ -97,6 +97,46 @@ impl KeptStickerRecents {
     /// The storage holds `kept` now.
     pub fn written(&mut self, kept: String) {
         self.last = kept;
+    }
+}
+
+const FOLLOW_SPOTLIGHT_KEY: &str = "figcraft.followSpotlight";
+const SHOW_NEW_MASKS_KEY: &str = "figcraft.showNewMasks";
+const IMPORT_AS_GROUPS_KEY: &str = "figcraft.importAssetsAsGroups";
+
+/// The last values read or written by this tab. Saving an unrelated preference must
+/// preserve changes made by another tab.
+pub struct KeptBools {
+    follow_spotlight: bool,
+    show_new_masks: bool,
+    import_assets_as_groups: bool,
+}
+
+impl KeptBools {
+    pub fn restore(prefs: &mut Prefs, mut get: impl FnMut(&str) -> Option<String>) -> Self {
+        restore_bool(&mut prefs.follow_spotlight, get(FOLLOW_SPOTLIGHT_KEY));
+        restore_bool(&mut prefs.show_new_masks, get(SHOW_NEW_MASKS_KEY));
+        restore_bool(&mut prefs.import_assets_as_groups, get(IMPORT_AS_GROUPS_KEY));
+        Self {
+            follow_spotlight: prefs.follow_spotlight,
+            show_new_masks: prefs.show_new_masks,
+            import_assets_as_groups: prefs.import_assets_as_groups,
+        }
+    }
+
+    pub fn save<E: std::fmt::Debug>(&mut self, prefs: &Prefs, mut set: impl FnMut(&str, &str) -> Result<(), E>) {
+        for (key, last, value) in [
+            (FOLLOW_SPOTLIGHT_KEY, &mut self.follow_spotlight, prefs.follow_spotlight),
+            (SHOW_NEW_MASKS_KEY, &mut self.show_new_masks, prefs.show_new_masks),
+            (IMPORT_AS_GROUPS_KEY, &mut self.import_assets_as_groups, prefs.import_assets_as_groups),
+        ] {
+            if *last != value {
+                match set(key, &value.to_string()) {
+                    Ok(()) => *last = value,
+                    Err(e) => log::warn!("couldn't keep {key}: {e:?}"),
+                }
+            }
+        }
     }
 }
 
@@ -259,6 +299,32 @@ mod tests {
             let mut fresh = Session::new();
             restore_bool(&mut fresh.prefs.follow_spotlight, junk.map(String::from));
             assert!(fresh.prefs.follow_spotlight, "{junk:?}");
+        }
+    }
+
+    #[test]
+    fn svg_import_container_survives_a_reload() {
+        use base64::Engine as _;
+
+        let mut storage = std::collections::HashMap::new();
+        let mut page = Session::new();
+        let mut kept = super::KeptBools::restore(&mut page.prefs, |_| None);
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="10" height="10"/></svg>"#;
+        let import = json!({"name": "mark.svg", "data": base64::engine::general_purpose::STANDARD.encode(svg)});
+        for on in [true, false] {
+            page.execute("pref.importAssetsAsGroups", &json!({"on": on})).unwrap();
+            assert!(page.prefs_unsaved, "the checkbox change requests a save before reload");
+            kept.save(&page.prefs, |key, value| {
+                storage.insert(key.to_owned(), value.to_owned());
+                Ok::<_, ()>(())
+            });
+
+            page = Session::new();
+            kept = super::KeptBools::restore(&mut page.prefs, |key| storage.get(key).cloned());
+            assert_eq!(page.prefs.import_assets_as_groups, on);
+            page.execute("file.import", &import).unwrap();
+            let root = page.doc().unwrap().get(page.selection()[0]).unwrap();
+            assert_eq!(root.kind.type_name(), if on { "GROUP" } else { "FRAME" });
         }
     }
 

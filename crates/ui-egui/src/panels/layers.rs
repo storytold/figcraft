@@ -10,7 +10,7 @@ use serde_json::json;
 use crate::a11y::{self, Region, RowInfo, Tip};
 use crate::i18n::{tr, trf, trn};
 use crate::icons::{self, Icon};
-use crate::theme::{Tokens, regular, semibold};
+use crate::theme::{Tokens, compact_label_font, regular, semibold};
 use crate::{FigApp, LeftTab};
 
 pub const ROW: f32 = 32.0;
@@ -815,7 +815,7 @@ pub(crate) fn rows_for(ui: &Ui, doc: &Arc<Document>, page: NodeId, expanded: &BT
     }
     let rows = Arc::new(listed_rows(doc, page, expanded, filter));
     // Outside the context's data lock: laying out the names takes the context too.
-    let width = widest_row(ui, doc, page, &rows);
+    let width = widest_row(ui, doc, &rows);
     ui.data_mut(|d| {
         d.insert_temp(id, RowCache { doc: Some(doc.clone()), page: Some(page), expanded: ex, filter: filter.to_string(), rows: rows.clone(), width })
     });
@@ -838,12 +838,6 @@ fn row_name(n: &figcraft_doc::Node) -> &str {
     if n.name.is_empty() { tr(n.kind.label()) } else { &n.name }
 }
 
-/// The font a row's name is drawn in: top-level frames and sections stand out.
-fn name_font(doc: &Document, page: NodeId, n: &figcraft_doc::Node) -> egui::FontId {
-    let top_level = doc.node(n.parent.unwrap_or(page)).is_some_and(|p| p.is_page());
-    if top_level && (n.kind.is_frame_like() || matches!(n.kind, NodeKind::Section { .. })) { semibold(11.0) } else { regular(11.0) }
-}
-
 /// The width the widest of `rows` needs to show its whole name, from the panel's left edge: the
 /// row's margins, its indent, the disclosure triangle and icon, the name in its font (up to
 /// [`NAME_ROOM`]) and the eye and padlock's room. The list is made this wide, so it scrolls
@@ -852,11 +846,11 @@ fn name_font(doc: &Document, page: NodeId, n: &figcraft_doc::Node) -> egui::Font
 /// under the widest found, so no name that could be the widest is skipped: a list with one long
 /// name lays out a handful, a list of names all alike lays them all out, through egui's galley
 /// cache. A name is laid out as it is painted: on one line, cut at [`NAME_ROOM`].
-fn widest_row(ui: &Ui, doc: &Document, page: NodeId, rows: &[Row]) -> f32 {
+fn widest_row(ui: &Ui, doc: &Document, rows: &[Row]) -> f32 {
     // What sits left of the name (the row's margin, the indent's start, the triangle and icon)
     // and right of it (the eye and padlock, the margin): see the row loop in `layers`.
     const AROUND: f32 = 8.0 + 4.0 + 36.0 + 56.0 + 8.0;
-    // No glyph of the 11 pt fonts is wider than this: a name's byte count bounds its width.
+    // No glyph of the layer font is wider than this: a name's byte count bounds its width.
     const GLYPH: f32 = 12.0;
     let indent = |r: &Row| r.depth as f32 * 16.0;
     let mut bounds: Vec<(f32, usize)> =
@@ -868,7 +862,7 @@ fn widest_row(ui: &Ui, doc: &Document, page: NodeId, rows: &[Row]) -> f32 {
             break;
         }
         let Some((r, n)) = rows.get(i).and_then(|r| doc.node(r.id).map(|n| (r, n))) else { continue };
-        let w = crate::bidi::name_galley(ui.painter(), row_name(n), name_font(doc, page, n), Color32::WHITE, NAME_ROOM).size().x;
+        let w = crate::bidi::name_galley(ui.painter(), row_name(n), compact_label_font(), Color32::WHITE, NAME_ROOM).size().x;
         widest = widest.max(indent(r) + w);
     }
     widest + AROUND
@@ -1063,7 +1057,7 @@ fn rename_field(app: &mut FigApp, ui: &mut Ui, id: NodeId, depth: usize, name: &
     let rect = Rect::from_min_max(pos2(row_x0(rr, depth) + 32.0, r.min.y + 4.0), pos2(rr.max.x - 4.0, r.max.y - 4.0));
     let rect = crate::widgets::flip_rect(crate::widgets::rtl(ui), rr, rect);
     let start = app.ui.rename.is_some_and(|x| x.start);
-    let (out, open) = crate::widgets::rename_field(ui, rename_id(id), name, rect, regular(11.0), start);
+    let (out, open) = crate::widgets::rename_field(ui, rename_id(id), name, rect, compact_label_font(), start);
     // Tab and Shift+Tab are the rename's own: they go on to the next and previous rows' names. The
     // filter holds from the pass the field takes the keyboard, which `TextEdit::lock_focus` doesn't.
     let editor = rename_id(id).with("te");
@@ -1645,7 +1639,7 @@ fn layers(app: &mut FigApp, ui: &mut Ui) {
                 }
             } else {
                 let col = row_color(&t, is_comp, shown, t.text, t.text_tertiary);
-                let font = name_font(&doc, page, n);
+                let font = compact_label_font();
                 let name = row_name(n).to_string();
                 // Room before the lock and eye buttons (the row is wide enough for the whole
                 // name, up to `NAME_ROOM`: a row widened by a deeper name gives no more).

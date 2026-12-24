@@ -84,7 +84,7 @@ tool; opt-in), **silent** (the documentation doesn't say; the case pins the curr
 | Connections drawn and dragged on the canvas; interaction editor | done | dragging a connection out of a layer and holding the pointer within about 15 px of the canvas edge, or past it, pans the view toward it at `40 x (15 - d)` screen px/s (600 at the edge), so a link can reach a frame off screen (measured in Figma at 100%; #2015; `proto_canvas::tests`) |
 | Several actions per interaction; drag to reorder; conditional blocks with else-if/else | done | one undo step per edit |
 | Expressions (`count + 1`, `mode(Theme) == "Dark"`, `accent[Dark]`) | done | checked when entered; `proto.evaluate` computes one where a layer's interaction would run (MCP and agents) |
-| Flows, starting points, descriptions | done | |
+| Flows, starting points, descriptions | done | In the Prototype tab, drag the named tag above the starting frame’s label onto another visible top-level frame on the same page that has no flow start. You can also use the move button in the flow row and choose a frame with the keyboard. The flow keeps its name, description and place in the list. Undo once to return it to its original frame. |
 | Overlays: position, close on click outside, background, animate out, stacking, timers from when they open | done | |
 | Scroll behaviour: overflow directions, fixed (drawn on top), sticky, preserve scroll position, scroll to with an offset, momentum and overscroll | done | |
 | Key combinations (`Shift+K`), recorded in the editor and imported from REST files | done | |

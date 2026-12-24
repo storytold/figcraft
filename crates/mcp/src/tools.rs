@@ -388,7 +388,7 @@ fn tools() -> Vec<Value> {
         tool(
             "export",
             "Export",
-            "Export layers (default: the selection, else every top-level layer of the current page) as png, jpg, svg, webp, pdf or xml (an Android Vector Drawable, with `warnings` for what it changed or left out, per `vdCompat`) at `scale`, or the whole file as `fig` (experimental: written from public format knowledge, with `warnings` for what was left out; other apps may not open every file), or the page's Motion timeline as a `webm` video with its audio tracks mixed in (of the one layer in `ids`, else of the whole current page; desktop only) (PDF: with `bleed`, `cropMarks`, `bleedMarks`, `cmyk` and `outputIntent` for print; options `contentsOnly`, `includeBoundingBox`, and for SVG `svgOutlineText`, `svgIdAttribute`, `svgSimplifyStroke`; for XML `svgIdAttribute` and `vdCompat`; for png, jpg and webp `colorProfile`). With `path` the file is written there (absolute path recommended) and the result says where. Without `path`: png/jpg/webp come back as an image content block, svg as text, xml as text followed by `{format, warnings}`, other formats as base64 `data`.",
+            "Export layers (default: the selection, else every top-level layer of the current page) as png, jpg, svg, webp, pdf or xml (an Android Vector Drawable, with `warnings` for what it changed or left out, per `vdCompat`) at `scale`, or the whole file as `fig` (experimental: written from public format knowledge, with `warnings` for what was left out; other apps may not open every file), or the page's Motion timeline as a `webm` video with its audio tracks mixed in (of the one layer in `ids`, else of the whole current page; desktop only) (PDF: with `bleed`, `cropMarks`, `bleedMarks`, `cmyk` and `outputIntent` for print, and `pdfQuality` for its images; options `contentsOnly`, `includeBoundingBox`, and for SVG `svgOutlineText`, `svgIdAttribute`, `svgSimplifyStroke`; for XML `svgIdAttribute` and `vdCompat`; for png, jpg and webp `colorProfile`). With `path` the file is written there (absolute path recommended) and the result says where. Without `path`: png/jpg/webp come back as an image content block, svg as text, xml as text followed by `{format, warnings}`, other formats as base64 `data`.",
             obj(
                 json!({
                     "ids": ids_schema("Layers to export (several are composited into one image)"),
@@ -401,6 +401,7 @@ fn tools() -> Vec<Value> {
                     "bleedMarks": boolean("PDF: bleed marks"),
                     "cmyk": boolean("PDF: CMYK colour instead of RGB"),
                     "outputIntent": boolean("PDF: CMYK colour (turns `cmyk` on) with the profile of its conversion as the file's output intent, so viewers and print software know which colours the CMYK stands for"),
+                    "pdfQuality": {"type": "string", "enum": ["low", "medium", "high"], "description": "PDF: how much images are compressed (default medium; high keeps them as they are). Page size stays the same, and text and vectors too, except those a layer effect draws into one image with a picture, compressed with it"},
                     "contentsOnly": boolean("Only the layers themselves (default true); false also draws every other layer that shows in their area"),
                     "includeBoundingBox": boolean("Export the layers' own boxes, cutting off shadows and outside strokes (default false)"),
                     "svgOutlineText": boolean("SVG: text as outlines (default true); false keeps `<text>` elements"),
@@ -1333,6 +1334,7 @@ fn export(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, Str
         "bleedMarks",
         "cmyk",
         "outputIntent",
+        "pdfQuality",
         "contentsOnly",
         "includeBoundingBox",
         "svgOutlineText",

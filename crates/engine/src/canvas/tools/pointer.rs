@@ -182,6 +182,18 @@ impl Session {
 
     /// Feed one pointer event to the current tool.
     pub fn pointer(&mut self, ev: &PointerEvent) -> Result<()> {
+        self.pointer_with_scale_handles(ev, None)
+    }
+
+    /// Dispatch a canvas event with Scale handles hit-tested where the displayed image puts them.
+    pub fn pointer_with_scale_handles(&mut self, ev: &PointerEvent, displayed: Option<&Document>) -> Result<()> {
+        let displayed = displayed.filter(|snapshot| {
+            self.acting_tool() == ToolId::Scale
+                && matches!(ev.kind, PointerKind::Hover | PointerKind::Down)
+                && self.ds().is_ok_and(|ds| {
+                    !std::ptr::eq(*snapshot, ds.doc.as_ref()) && ds.selection.iter().all(|id| ds.doc.node(*id).is_some() && !locked_in(&ds.doc, *id))
+                })
+        });
         // A click that added a point at a midpoint is kept now, unless this goes on its
         // double-click.
         if !self.continues_click(ev) {
@@ -215,7 +227,7 @@ impl Session {
             return self.shape_builder_pointer(ev);
         }
         match ev.kind {
-            PointerKind::Hover => self.hover(ev),
+            PointerKind::Hover => self.hover(ev, displayed),
             PointerKind::Down => match tool {
                 ToolId::Move | ToolId::Scale => {
                     // While a board's vote runs, a click on an object votes.
@@ -227,7 +239,7 @@ impl Session {
                     let now = self.ds()?.selection.clone();
                     let [_, last] = std::mem::take(&mut self.tool.selections_before_last_two_presses);
                     self.tool.selections_before_last_two_presses = [last, Some((ev.p(), now))];
-                    self.move_down(ev)
+                    self.move_down(ev, displayed)
                 }
                 ToolId::Hand => {
                     let v = &self.ds()?.view;
@@ -306,7 +318,7 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn hover(&mut self, ev: &PointerEvent) -> Result<()> {
+    pub(super) fn hover(&mut self, ev: &PointerEvent, displayed: Option<&Document>) -> Result<()> {
         let tool = self.acting_tool();
         let ds = self.ds()?;
         let (doc, sel, page) = (ds.doc.clone(), ds.selection.clone(), ds.page);
@@ -343,7 +355,7 @@ impl Session {
         if matches!(tool, ToolId::Move | ToolId::Scale) && on_edited {
             cursor = Cursor::Text;
         } else if matches!(tool, ToolId::Move | ToolId::Scale) && arc_hover.is_none() && shape_hover.is_none() {
-            if let Some(h) = handle_at(&doc, &sel, ev.p(), ev.zoom).filter(|_| !self.tool.dev_mode) {
+            if let Some(h) = handle_at(displayed.unwrap_or(&doc), &sel, ev.p(), ev.zoom).filter(|_| !self.tool.dev_mode) {
                 cursor = resize_cursor(&doc, &sel, h);
             } else {
                 let leaf = self.hit_pick(&doc, page, ev.p(), ev.tol() * 2.0, ev.cmd);

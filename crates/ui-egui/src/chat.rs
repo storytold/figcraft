@@ -733,7 +733,8 @@ impl Chat {
     }
 
     /// The tool calls waiting to run: each becomes a control request, exactly like one from the
-    /// control channel, so window routing, screenshots and automation roots apply. Each carries
+    /// control channel, so window routing and screenshots apply, confined to what `roots` makes
+    /// (asked once, when the first call arrives). Each carries
     /// [`READ_ONLY_MARK`] (the turn was sent in Developer Mode), which the window it reaches checks
     /// with its own mode just before it runs the call ([`refuse_in_developer_mode`]).
     ///
@@ -741,7 +742,11 @@ impl Chat {
     /// now. It runs every frame, the Agent tab shown or not, so it keeps the agent's live flag
     /// current, and while that window is in Developer Mode, or the turn was sent in it, a call that
     /// isn't a read is refused here instead of run.
-    pub(crate) fn take_bridge_calls(&mut self, roots: Option<Arc<figcraft_engine::file_access::Roots>>, developer_mode: bool) -> Vec<ControlRequest> {
+    pub(crate) fn take_bridge_calls(
+        &mut self,
+        roots: impl FnOnce() -> Option<Arc<figcraft_engine::file_access::Roots>>,
+        developer_mode: bool,
+    ) -> Vec<ControlRequest> {
         self.live_read_only = developer_mode;
         if let Some(w) = &self.worker {
             w.set_read_only(developer_mode);
@@ -751,6 +756,8 @@ impl Chat {
         // What Stop or a turn's end took back since the last frame runs nothing.
         self.pump();
         let Some(bridge) = &self.bridge else { return requests };
+        let mut roots = Some(roots);
+        let mut confined = None;
         while let Ok(call) = bridge.calls.try_recv() {
             if call.wanted.as_ref().is_some_and(|w| !w()) {
                 let _ = call.reply.send(Err(figcraft_agent::bridge::NOT_WANTED.into()));
@@ -776,7 +783,10 @@ impl Chat {
             {
                 params["document"] = json!(document);
             }
-            requests.push(ControlRequest { id: json!(0), method: call.method, params, reply: tx, state, roots: roots.clone() });
+            if let Some(make) = roots.take() {
+                confined = make();
+            }
+            requests.push(ControlRequest { id: json!(0), method: call.method, params, reply: tx, state, roots: confined.clone() });
         }
         requests
     }
@@ -1950,7 +1960,7 @@ impl Chat {
                                 }
                             }
                             let (label, hint) = if self.auto {
-                                (tr("Auto"), tr("Everything runs without asking"))
+                                (tr("Auto"), tr("Everything runs without asking; files stay in the folders agents may use"))
                             } else {
                                 (tr("Ask"), tr("Files and network ask first"))
                             };
@@ -4217,6 +4227,9 @@ fn take_dropped_images(app: &mut FigApp, ctx: &egui::Context, panel: egui::Rect)
         let name = f.path().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| tr("Dropped image").to_string());
         match figcraft_engine::file_access::read_capped(f.path(), crate::MAX_CLIPBOARD_PNG_BYTES as u64) {
             Ok(b) => app.chat.attach_png(ctx, name, &b),
+            Err(_) if crate::services::hidden_by_sandbox(f.path(), crate::services::in_flatpak()) => {
+                app.chat.error = Some(crate::services::sandbox_unreadable(&name));
+            }
             Err(e) => app.chat.error = Some(trf("Can't read {name}: {error}", &[("name", &name), ("error", &e)])),
         }
     }

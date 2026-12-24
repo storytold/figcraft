@@ -6,7 +6,11 @@ pub enum MenuInput {
     Link(String),
     Offset(f64),
     /// How much Simplify vector simplifies, 0 (least) to 100 (most); see [`simplify_tolerance`].
-    Simplify(f64),
+    Simplify {
+        amount: f64,
+        /// Includes a valid number being typed before the field settles.
+        preview: f64,
+    },
     MoveToPage,
     /// The frame Motion keys the selected frame's layers towards (`motion.fromStates`).
     MotionFromStates,
@@ -91,7 +95,7 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
     let title = match &input {
         MenuInput::Link(_) => i18n::command("text.link", "Create link"),
         MenuInput::Offset(_) => i18n::command("vector.offset", "Offset path"),
-        MenuInput::Simplify(_) => i18n::command("vector.simplify", "Simplify vector"),
+        MenuInput::Simplify { .. } => i18n::command("vector.simplify", "Simplify vector"),
         MenuInput::MoveToPage => i18n::command("object.moveToPage", "Move to page"),
         MenuInput::MotionFromStates => i18n::command("motion.fromStates", "Keyframes from two states"),
         MenuInput::GifExport { .. } => tr("Export as GIF").into(),
@@ -108,8 +112,21 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
     type VideoAt = (u64, figcraft_doc::NodeId, &'static str, u32, u8, Option<figcraft_doc::NodeId>);
     #[cfg(not(target_arch = "wasm32"))]
     let mut video_at: Option<VideoAt> = None;
-    window(&title, ctx).open(&mut open).show(ctx, |ui| {
-        ui.set_width(320.0);
+    let simplify = matches!(input, MenuInput::Simplify { .. });
+    let dialog = if simplify {
+        let bar = crate::toolbar::covered(crate::toolbar::kind(app), app, ctx, app.canvas.rect);
+        super::floating(&title, ctx)
+            .id(egui::Id::unique("simplify_dialog"))
+            .pivot(egui::Align2::CENTER_BOTTOM)
+            .fixed_pos(bar.center_top() - egui::vec2(0.0, 8.0))
+            .auto_sized()
+    } else {
+        window(&title, ctx)
+    };
+    dialog.open(&mut open).show(ctx, |ui| {
+        if !simplify {
+            ui.set_width(320.0);
+        }
         match &mut input {
             MenuInput::Link(url) => {
                 ui.horizontal(|ui| {
@@ -134,20 +151,26 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
                     }
                 });
             }
-            MenuInput::Simplify(amount) => {
+            MenuInput::Simplify { amount, preview } => {
                 ui.horizontal(|ui| {
                     let id = egui::Id::unique("menu_input_simplify");
                     // A double-click on the slider takes it back to the default.
-                    if let Some((v, _)) = crate::widgets::slider(ui, id, 0.0..=100.0, None, Some(*amount), 150.0, tr("Simplify")) {
+                    if let Some((v, _)) = crate::widgets::slider(ui, id, 0.0..=100.0, None, Some(*preview), 150.0, tr("Simplify")) {
                         *amount = v.unwrap_or(SIMPLIFY_DEFAULT);
                     }
                     if let Some(crate::widgets::FieldEdit::Set(v) | crate::widgets::FieldEdit::Scrub(v, _)) =
-                        crate::widgets::number_field(ui, id.with("field"), crate::widgets::Lead::None, Some(amount.round()), "", 56.0, 1.0)
+                        crate::widgets::number_field(ui, id.with("field"), crate::widgets::Lead::Named(tr("Simplify")), Some(amount.round()), "", 56.0, 1.0)
                     {
                         *amount = if v.is_finite() { v.clamp(0.0, 100.0) } else { SIMPLIFY_DEFAULT };
                     }
-                    if crate::widgets::button(ui, tr("Simplify"), true, true).clicked() {
-                        action = Some(("vector.simplify", json!({"tolerance": simplify_tolerance(*amount)})));
+                    let draft = crate::widgets::number_draft(ui, id.with("field"), amount.round());
+                    let next = draft.filter(|v| v.is_finite()).unwrap_or(*amount).clamp(0.0, 100.0);
+                    if *preview != next {
+                        *preview = next;
+                        ctx.request_repaint();
+                    }
+                    if crate::widgets::button(ui, tr("Accept"), true, true).clicked() {
+                        action = Some(("vector.simplify", json!({"tolerance": simplify_tolerance(*preview)})));
                     }
                 });
             }

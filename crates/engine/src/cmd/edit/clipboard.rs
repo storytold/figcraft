@@ -801,6 +801,9 @@ pub(super) fn paste_replace(s: &mut Session, p: &Value) -> Result<Value> {
         let page = scratch.first_page().ok_or_else(|| bad("edit.pasteReplace", "no page"))?;
         let frame = figcraft_svg::import_svg(&mut scratch, svg.as_bytes(), page, 0.0, 0.0, "Pasted SVG")
             .map_err(|e| bad("edit.pasteReplace", e.to_string()))?;
+        if s.prefs.import_assets_as_groups && !scratch.get(frame)?.children.is_empty() {
+            crate::cmd::structure::frame_to_group(&mut scratch, frame)?;
+        }
         let (nodes, images, bounds) = copied(&scratch, &[frame]);
         let ours = std::mem::replace(&mut s.clipboard, crate::Clipboard { nodes, images, bounds, ..Default::default() });
         let mut p = p.clone();

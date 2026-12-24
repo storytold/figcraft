@@ -129,35 +129,30 @@ impl Editor {
 /// A click on row `id`: plain selects only it, Shift extends from the anchor to it through the
 /// rows shown (added to the selection with Cmd/Ctrl), Cmd/Ctrl (or Shift without an anchor) toggles it.
 pub(crate) fn select_clicked(st: &mut Editor, id: &str, m: egui::Modifiers) {
-    select_in(&mut st.selected, &mut st.anchor, &st.order, id, m);
-}
-
-/// [`select_clicked`] on any list: `selected` and `anchor` change, `order` is the rows shown.
-pub(crate) fn select_in(selected: &mut Vec<String>, anchor: &mut Option<String>, order: &[String], id: &str, m: egui::Modifiers) {
-    let pos = |x: &str| order.iter().position(|o| o == x);
-    let from = anchor.as_deref().filter(|a| selected.iter().any(|s| s == a)).and_then(pos);
+    let pos = |x: &str| st.order.iter().position(|o| o == x);
+    let anchor = st.anchor.as_deref().filter(|a| st.selected.iter().any(|s| s == a)).and_then(pos);
     if m.shift
-        && let (Some(ai), Some(bi)) = (from, pos(id))
+        && let (Some(ai), Some(bi)) = (anchor, pos(id))
     {
         let (lo, hi) = (ai.min(bi), ai.max(bi));
-        let mut s: Vec<String> = if m.command { selected.clone() } else { vec![] };
-        for x in order.get(lo..=hi).unwrap_or_default() {
+        let mut s: Vec<String> = if m.command { st.selected.clone() } else { vec![] };
+        for x in st.order.get(lo..=hi).unwrap_or_default() {
             if !s.contains(x) {
                 s.push(x.clone());
             }
         }
-        *selected = s;
+        st.selected = s;
     } else if m.shift || m.command {
-        match selected.iter().position(|x| x == id) {
+        match st.selected.iter().position(|x| x == id) {
             Some(i) => {
-                selected.remove(i);
+                st.selected.remove(i);
             }
-            None => selected.push(id.to_string()),
+            None => st.selected.push(id.to_string()),
         }
-        *anchor = Some(id.to_string());
+        st.anchor = Some(id.to_string());
     } else {
-        *selected = vec![id.to_string()];
-        *anchor = Some(id.to_string());
+        st.selected = vec![id.to_string()];
+        st.anchor = Some(id.to_string());
     }
 }
 
@@ -2223,17 +2218,23 @@ fn details(app: &mut FigApp, ctx: &Context, vars: &Variables, st: &mut Editor) {
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
+        // A long description or many scopes can outgrow a short window.
+        .vscroll(true)
         .default_width(280.0)
         .frame(egui::Frame::window(&ctx.global_style()).fill(t.panel).inner_margin(egui::Margin::same(16)))
         .show(ctx, |ui| {
             ui.set_width(260.0);
+            let inherited = v.extends.is_some();
             widgets::label(ui, tr("Name"), t.text_secondary);
             if let Some(n) = widgets::text_field(ui, Id::unique(("var_detail_name", &v.id)), &v.name, 260.0, "") {
                 app.run("variable.update", json!({"variable": v.id, "name": n}));
             }
             ui.add_space(6.0);
             widgets::label(ui, tr("Description"), t.text_secondary);
-            if let Some(d) = widgets::text_field(ui, Id::unique(("var_detail_desc", &v.id)), &v.description, 260.0, tr("What it's for")) {
+            if inherited {
+                ui.label(if v.description.is_empty() { tr("No description") } else { &v.description });
+                widgets::label(ui, tr("Edit the description and scope in the parent collection."), t.text_secondary);
+            } else if let Some(d) = widgets::text_field(ui, Id::unique(("var_detail_desc", &v.id)), &v.description, 260.0, tr("What it's for")) {
                 app.run("variable.update", json!({"variable": v.id, "description": d}));
             }
             ui.add_space(6.0);
@@ -2259,6 +2260,9 @@ fn details(app: &mut FigApp, ctx: &Context, vars: &Variables, st: &mut Editor) {
             }
             ui.add_space(10.0);
             widgets::label(ui, tr("Scoping: where pickers offer it"), t.text_secondary);
+            if inherited {
+                ui.disable();
+            }
             // "All" off hides it everywhere; on, from everywhere it fits.
             if widgets::checkbox(ui, v.scopes.is_none(), tr("All supported properties")) {
                 app.run("variable.update", json!({"variable": v.id, "scopes": if v.scopes.is_none() { json!([]) } else { Value::Null }}));
