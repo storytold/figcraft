@@ -213,7 +213,7 @@ impl Drop for Open {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hub::{Admission, Closing};
+    use crate::hub::{Access, Admission, Closing};
 
     struct Noop;
 
@@ -311,6 +311,63 @@ mod tests {
         }
         assert_eq!(refused.as_deref(), Some("no"), "the backend, not the address's share, answered the hello");
         drop((ws, idle));
+        hosting.stop();
+    }
+
+    /// A backend that lets every hello into an empty file.
+    struct Admits;
+
+    impl Backend for Admits {
+        fn admit(&mut self, _file: &str, _token: &str) -> Result<Admission, String> {
+            Ok(Admission { access: Access::Edit, link: None })
+        }
+
+        fn open(&mut self, _file: &str) -> Result<Server, String> {
+            let mut doc = figcraft_doc::Document::new("File");
+            doc.repair();
+            Ok(Server::new(doc, "", figcraft_collab::Limits::default()))
+        }
+
+        fn closing(&self) -> Closing {
+            Closing::Ended
+        }
+    }
+
+    /// A connection stops counting in its address's handshakes once its own handshake is done, not
+    /// when it closes: with the address's share of clients joined and still connected, as many new
+    /// connections may start their handshakes.
+    #[test]
+    fn a_finished_handshake_frees_its_place_at_once() {
+        use figcraft_collab::Client;
+        use figcraft_collab::message::{self, ServerMsg};
+        use std::net::TcpStream;
+        use tungstenite::{Bytes, Message};
+
+        let limits = NetLimits { max_per_address: 2, max_connections: 16, hello_timeout: Duration::from_secs(30), ..NetLimits::default() };
+        let mut hosting = Hosting::serve(TcpListener::bind("127.0.0.1:0").unwrap(), Admits, limits).unwrap();
+        let addr = hosting.addr();
+        // The address's share of clients, each welcomed (the hub hears a hello only after the
+        // handshake) and kept open.
+        let joined: Vec<_> = (0..limits.max_per_address)
+            .map(|_| {
+                let s = TcpStream::connect(addr).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let mut ws = tungstenite::client::client(format!("ws://{addr}/"), s).unwrap().0;
+                ws.send(Message::Binary(Bytes::from(message::encode(&Client::hello("0123456789abcdef", "t", "x", "")).unwrap()))).unwrap();
+                loop {
+                    if let Message::Binary(b) = ws.read().unwrap()
+                        && let Ok(ServerMsg::Welcome { .. }) = message::decode(&b, 64 << 20)
+                    {
+                        break ws;
+                    }
+                }
+            })
+            .collect();
+        // As many connections again, none of which starts a handshake: each is let in to wait for
+        // one instead of being closed at once.
+        let idle: Vec<TcpStream> = (0..limits.max_per_address).map(|_| TcpStream::connect(addr).unwrap()).collect();
+        until("the new connections to be let in beside the joined ones", || hosting.connections() == 2 * limits.max_per_address);
+        drop((joined, idle));
         hosting.stop();
     }
 }

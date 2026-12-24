@@ -6,7 +6,11 @@ pub enum MenuInput {
     Link(String),
     Offset(f64),
     /// How much Simplify vector simplifies, 0 (least) to 100 (most); see [`simplify_tolerance`].
-    Simplify(f64),
+    Simplify {
+        amount: f64,
+        /// Includes a valid number being typed before the field settles.
+        preview: f64,
+    },
     MoveToPage,
     /// The frame Motion keys the selected frame's layers towards (`motion.fromStates`).
     MotionFromStates,
@@ -22,8 +26,8 @@ pub enum MenuInput {
         node: Option<figcraft_doc::NodeId>,
         looping: bool,
     },
-    /// The frame rate to export `page`'s timeline in the file `doc` (a document uid) at as a
-    /// `format` (`mp4`, `webm`) video (`motion.export {format, page, fps}`): the timeline's own to
+    /// The quality and frame rate to export `page`'s timeline in the file `doc` (a document uid) at as a
+    /// `format` (`mp4`, `webm`) video (`motion.export {format, page, fps, quality}`): the timeline's own to
     /// start with, which the export leaves as it is; of `node` alone, a top-level frame at its own
     /// size, when there is one. The browser version has no video encoder.
     #[cfg(not(target_arch = "wasm32"))]
@@ -32,6 +36,7 @@ pub enum MenuInput {
         page: figcraft_doc::NodeId,
         format: &'static str,
         fps: u32,
+        quality: u8,
         node: Option<figcraft_doc::NodeId>,
     },
 }
@@ -90,7 +95,7 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
     let title = match &input {
         MenuInput::Link(_) => i18n::command("text.link", "Create link"),
         MenuInput::Offset(_) => i18n::command("vector.offset", "Offset path"),
-        MenuInput::Simplify(_) => i18n::command("vector.simplify", "Simplify vector"),
+        MenuInput::Simplify { .. } => i18n::command("vector.simplify", "Simplify vector"),
         MenuInput::MoveToPage => i18n::command("object.moveToPage", "Move to page"),
         MenuInput::MotionFromStates => i18n::command("motion.fromStates", "Keyframes from two states"),
         MenuInput::GifExport { .. } => tr("Export as GIF").into(),
@@ -104,11 +109,24 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
     type GifAt = (u64, figcraft_doc::NodeId, Option<figcraft_doc::NodeId>, Option<u32>, bool);
     let mut gif_at: Option<GifAt> = None;
     #[cfg(not(target_arch = "wasm32"))]
-    type VideoAt = (u64, figcraft_doc::NodeId, &'static str, u32, Option<figcraft_doc::NodeId>);
+    type VideoAt = (u64, figcraft_doc::NodeId, &'static str, u32, u8, Option<figcraft_doc::NodeId>);
     #[cfg(not(target_arch = "wasm32"))]
     let mut video_at: Option<VideoAt> = None;
-    window(&title, ctx).open(&mut open).show(ctx, |ui| {
-        ui.set_width(320.0);
+    let simplify = matches!(input, MenuInput::Simplify { .. });
+    let dialog = if simplify {
+        let bar = crate::toolbar::covered(crate::toolbar::kind(app), app, ctx, app.canvas.rect);
+        super::floating(&title, ctx)
+            .id(egui::Id::unique("simplify_dialog"))
+            .pivot(egui::Align2::CENTER_BOTTOM)
+            .fixed_pos(bar.center_top() - egui::vec2(0.0, 8.0))
+            .auto_sized()
+    } else {
+        window(&title, ctx)
+    };
+    dialog.open(&mut open).show(ctx, |ui| {
+        if !simplify {
+            ui.set_width(320.0);
+        }
         match &mut input {
             MenuInput::Link(url) => {
                 ui.horizontal(|ui| {
@@ -133,20 +151,26 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
                     }
                 });
             }
-            MenuInput::Simplify(amount) => {
+            MenuInput::Simplify { amount, preview } => {
                 ui.horizontal(|ui| {
                     let id = egui::Id::unique("menu_input_simplify");
                     // A double-click on the slider takes it back to the default.
-                    if let Some((v, _)) = crate::widgets::slider(ui, id, 0.0..=100.0, None, Some(*amount), 150.0, tr("Simplify")) {
+                    if let Some((v, _)) = crate::widgets::slider(ui, id, 0.0..=100.0, None, Some(*preview), 150.0, tr("Simplify")) {
                         *amount = v.unwrap_or(SIMPLIFY_DEFAULT);
                     }
                     if let Some(crate::widgets::FieldEdit::Set(v) | crate::widgets::FieldEdit::Scrub(v, _)) =
-                        crate::widgets::number_field(ui, id.with("field"), crate::widgets::Lead::None, Some(amount.round()), "", 56.0, 1.0)
+                        crate::widgets::number_field(ui, id.with("field"), crate::widgets::Lead::Named(tr("Simplify")), Some(amount.round()), "", 56.0, 1.0)
                     {
                         *amount = if v.is_finite() { v.clamp(0.0, 100.0) } else { SIMPLIFY_DEFAULT };
                     }
-                    if crate::widgets::button(ui, tr("Simplify"), true, true).clicked() {
-                        action = Some(("vector.simplify", json!({"tolerance": simplify_tolerance(*amount)})));
+                    let draft = crate::widgets::number_draft(ui, id.with("field"), amount.round());
+                    let next = draft.filter(|v| v.is_finite()).unwrap_or(*amount).clamp(0.0, 100.0);
+                    if *preview != next {
+                        *preview = next;
+                        ctx.request_repaint();
+                    }
+                    if crate::widgets::button(ui, tr("Accept"), true, true).clicked() {
+                        action = Some(("vector.simplify", json!({"tolerance": simplify_tolerance(*preview)})));
                     }
                 });
             }
@@ -239,28 +263,28 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
                 });
             }
             #[cfg(not(target_arch = "wasm32"))]
-            MenuInput::VideoExport { doc, page, format, fps, node } => {
-                ui.horizontal(|ui| {
-                    let name = tr("Frames per second");
-                    crate::widgets::label(ui, name, t.text_secondary);
-                    let id = egui::Id::unique("menu_input_video_fps");
-                    if let Some(crate::widgets::FieldEdit::Set(v) | crate::widgets::FieldEdit::Scrub(v, _)) =
-                        crate::widgets::number_field(ui, id, crate::widgets::Lead::Named(name), Some(f64::from(*fps)), "", 56.0, 1.0)
-                        && v.is_finite()
-                    {
-                        // The rates `motion.export` takes: whole frames, up to a timeline's fastest.
-                        *fps = v.round().clamp(1.0, f64::from(figcraft_doc::anim::motion::TimelineSettings::MAX_FPS)) as u32;
-                    }
-                    if crate::widgets::button(ui, tr("Export video"), true, true).clicked() {
-                        video_at = Some((*doc, *page, *format, *fps, *node));
-                    }
-                });
+            MenuInput::VideoExport { doc, page, format, fps, quality, node } => {
+                let mut number = |name, id, value, max| {
+                    ui.horizontal(|ui| {
+                        crate::widgets::label(ui, name, t.text_secondary);
+                        match crate::widgets::number_field(ui, id, crate::widgets::Lead::Named(name), Some(value), "", 56.0, 1.0) {
+                            Some(crate::widgets::FieldEdit::Set(v) | crate::widgets::FieldEdit::Scrub(v, _)) if v.is_finite() => v.round().clamp(1.0, max),
+                            _ => value,
+                        }
+                    }).inner
+                };
+                let max_fps = f64::from(figcraft_doc::anim::motion::TimelineSettings::MAX_FPS);
+                *fps = number(tr("Frames per second"), egui::Id::unique("menu_input_video_fps"), f64::from(*fps), max_fps) as u32;
+                *quality = number(tr("Quality"), egui::Id::unique("menu_input_video_quality"), f64::from(*quality), 100.0) as u8;
+                if crate::widgets::button(ui, tr("Export video"), true, true).clicked() {
+                    video_at = Some((*doc, *page, *format, *fps, *quality, *node));
+                }
             }
         }
     });
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some((doc, page, format, fps, node)) = video_at {
-        crate::menus::export_video_at(app, doc, page, format, fps, node);
+    if let Some((doc, page, format, fps, quality, node)) = video_at {
+        crate::menus::export_video_at(app, doc, page, format, fps, quality, node);
         return;
     }
     if let Some((doc, page, node, rate, looping)) = gif_at {

@@ -91,7 +91,7 @@ fn a_tool_call_becomes_a_control_request_and_its_answer_comes_back() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut requests = Vec::new();
     while requests.is_empty() && Instant::now() < deadline {
-        requests = chat.take_bridge_calls(None, false);
+        requests = chat.take_bridge_calls(|| None, false);
         if requests.is_empty() {
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -124,7 +124,7 @@ fn a_request_of_a_call_that_is_no_longer_wanted_never_runs() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut requests = Vec::new();
     while requests.is_empty() && Instant::now() < deadline {
-        requests = chat.take_bridge_calls(None, false);
+        requests = chat.take_bridge_calls(|| None, false);
         if requests.is_empty() {
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -139,7 +139,7 @@ fn a_request_of_a_call_that_is_no_longer_wanted_never_runs() {
     assert_eq!(answer, Err(figcraft_agent::bridge::NOT_WANTED.to_string()));
     // And the call sends nothing more.
     assert_eq!(remote.request("engine.execute", json!({"command": "frame.create"})), Err(figcraft_agent::bridge::NOT_WANTED.to_string()));
-    assert!(chat.take_bridge_calls(None, false).is_empty());
+    assert!(chat.take_bridge_calls(|| None, false).is_empty());
 }
 
 #[test]
@@ -1173,7 +1173,7 @@ fn a_window_capture_is_pinned_to_the_turns_file() {
     });
     let deadline = Instant::now() + Duration::from_secs(10);
     while !agent.is_finished() && Instant::now() < deadline {
-        let calls = u.app.chat.take_bridge_calls(None, false);
+        let calls = u.app.chat.take_bridge_calls(|| None, false);
         for c in &calls {
             assert_eq!(c.params["document"], json!(a), "{} reads the turn's file", c.method);
         }
@@ -1379,7 +1379,7 @@ fn the_window_refuses_an_edit_for_a_developer_mode_turn_whatever_the_agent_tab_s
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut requests = Vec::new();
         while requests.is_empty() && !agent.is_finished() && Instant::now() < deadline {
-            requests = chat.take_bridge_calls(None, developer_mode);
+            requests = chat.take_bridge_calls(|| None, developer_mode);
             std::thread::sleep(Duration::from_millis(2));
         }
         // The panel was never drawn: the agent's own flag still follows the window.

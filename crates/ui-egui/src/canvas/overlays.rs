@@ -15,7 +15,7 @@ use figcraft_doc::{HConstraint, Sizing, VConstraint};
 pub(super) fn overlays(app: &FigApp, painter: &egui::Painter, t: &Tokens) -> Vec<(NodeId, [Point; 4])> {
     let mut labels = Vec::new();
     let Ok(ds) = app.session.ds() else { return labels };
-    let doc = ds.doc.clone();
+    let doc = app.canvas.simplify.as_ref().map_or_else(|| ds.doc.clone(), |preview| preview.shown.clone());
     let page = ds.page;
     let sel = ds.selection.clone();
     let zoom = ds.view.zoom;
@@ -103,6 +103,7 @@ pub(super) fn overlays(app: &FigApp, painter: &egui::Painter, t: &Tokens) -> Vec
     // The selection's size label, which measurement labels keep clear of.
     let mut size_label = None;
     if let Some(ve) = ds.vector_edit.clone()
+        && !app.simplify_freezes_points()
         && let Some(o) = figcraft_engine::vectoredit::overlay(&doc, &ve)
     {
         // The Variable width tool shows width points in place of the path's points.
@@ -505,6 +506,10 @@ fn selection_overlay(
     sel: &[NodeId],
     zoom: f64,
 ) -> Option<Rect> {
+    // A scale drag can advance several times before its pixels arrive. Draw the frame
+    // and handles from the same snapshot as the fill.
+    let active_scale = app.session.tool.overlay.scale;
+    let doc = super::scale_handle_doc(app).unwrap_or(doc);
     let mut size_label = None;
     let (geo, shift, page_shift) = shown_geometry(app, painter, ds, doc, sel);
     let col = geo.col;
@@ -533,7 +538,11 @@ fn selection_overlay(
         // A selected connector's handles are its two ends (drag one onto another object).
         let connector = figcraft_engine::board::selected_connector_ends(doc, sel).map(|(_, ends)| ends);
         let mut label = if is_line { fmt(w) } else { dimensions_label(doc, sel, w, h) };
-        let scale = app.session.tool.overlay.scale;
+        let scale = if Arc::ptr_eq(doc, &ds.doc) {
+            active_scale
+        } else {
+            app.canvas.tex_scale.filter(|hint| active_scale.is_some_and(|active| active.gesture == hint.gesture))
+        };
         if let Some(hint) = scale {
             label = format!("{label} · {}x", fmt(hint.factor.abs()));
         }
@@ -591,6 +600,7 @@ fn selection_overlay(
         if app.session.tool.tool == ToolId::Scale {
             // The point that stays put: the dragged pivot, else the anchor.
             let pivot = scale
+                .or(active_scale)
                 .map(|h| Point::new(h.pivot[0], h.pivot[1]))
                 .or_else(|| figcraft_engine::tools::scale_anchor_point(doc, sel, app.session.tool.scale_anchor));
             if let Some(p) = pivot {

@@ -180,18 +180,27 @@ fn settles_click(history: bool, id: &str) -> bool {
     !QUERIES.contains(&id) && (history || ["file.", "version.", "vector.edit."].iter().any(|p| id.starts_with(p)))
 }
 
+/// `path` with its links resolved while it still leads to the file the document was read from or
+/// saved to (`on_disk`, by file identity), else `None`: such an event reaches no confined agent, as
+/// a link changed since the load could point the path into a folder the document didn't come from.
+fn located(path: &str, on_disk: Option<&crate::library::Stamp>) -> Option<std::path::PathBuf> {
+    let resolved = crate::file_access::resolved(path).ok()?;
+    let now = crate::library::stat(resolved.to_str()?).ok()?;
+    (now.identity.is_some() && now.identity == on_disk?.identity).then_some(resolved)
+}
+
 impl Session {
     /// Append a live event with the active document's identity (nothing without one). Inside a
     /// [`Session::grouped`] call the event is buffered and committed only when the group succeeds.
     fn record_event(&mut self, kind: &str, data: Value) {
-        let (document, path) = match self.ds() {
-            Ok(d) => (d.doc.name.clone(), d.path.clone()),
-            Err(_) => (String::new(), None),
+        let (document, path, located) = match self.ds() {
+            Ok(d) => (d.doc.name.clone(), d.path.clone(), d.path.as_deref().and_then(|p| located(p, d.on_disk.as_ref()))),
+            Err(_) => (String::new(), None, None),
         };
         if self.group_depth > 0 {
-            self.pending_events.push((kind.to_string(), document, path, data));
+            self.pending_events.push((kind.to_string(), document, path, located, data));
         } else {
-            self.events.push(kind, &document, path.as_deref(), data);
+            self.events.push_located(kind, &document, path.as_deref(), located, data);
         }
     }
 
@@ -204,8 +213,8 @@ impl Session {
     /// Commit events buffered by a successful group.
     pub(super) fn flush_pending_events(&mut self) {
         let pending = std::mem::take(&mut self.pending_events);
-        for (kind, document, path, data) in pending {
-            self.events.push(&kind, &document, path.as_deref(), data);
+        for (kind, document, path, located, data) in pending {
+            self.events.push_located(&kind, &document, path.as_deref(), located, data);
         }
     }
 
@@ -594,7 +603,7 @@ impl Session {
             // A text style goes on the chars the command styled. Styling chars is no edit of the
             // layer: it stays in its variant, whatever it did to the layer's paragraphs.
             Some("textStyle") => {
-                let targets = crate::cmd::styles::text_targets(id, self, &params).unwrap_or_default();
+                let targets = crate::cmd::styles::text_targets(id, self, &params, bdoc).unwrap_or_default();
                 if targets.iter().any(|(_, range)| range.is_some()) {
                     return Ok(());
                 }

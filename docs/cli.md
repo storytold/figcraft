@@ -138,6 +138,21 @@ and code families such as SF Pro or Menlo, see `docs/file-format-parity.md`), wh
 `missing font "SF Pro": 2 text layers (shown in Inter)`. When the styles the file uses draw in
 different families (a weight installed as a family of its own), the line names each of them.
 
+Characters an installed family lacks, which draw in a fallback font, are `note:` lines, one per
+family, style, font they draw in and kind: `emoji` (what Unicode shows as emoji by default, such
+as 😀 or ⌚, or asks for with the emoji selector U+FE0F or a keycap), `script` (letters of a
+script the family has no letters of, such as Chinese in a Latin font) or `gaps` (the rest: single
+characters such as ✓, ⅐ or a rare letter of a script it has). For example
+`note: "Merriweather" Regular lacks 2 characters (gaps), drawn in Segoe UI Symbol: ✓ ⅐ (in "Label")`.
+Characters no fallback font has draw as missing glyphs, as does a letter's mark that the font
+drawing the letter lacks: their line says `drawn as missing glyphs` instead of the font. A character the family has is not listed, even when a colour emoji font
+draws it. With `--json` they are `fallbackChars: [{family, style, drawsIn, kind, chars, count,
+layers, layerCount}]` (`drawsIn` is `null` for missing glyphs; at most 40 characters and 5 layer
+names each; `count` and `layerCount` are the totals), as `file.fontReport` lists them. Text
+without such characters reports nothing. The check
+lays out the first 20,000 text layers and keeps 256 entries at most; when it stops short,
+`fallbackCharsComplete` is `false` and a last `note:` line says there may be more.
+
 Every subcommand that reads a file also takes the public REST API file JSON (the response of
 `GET /v1/files/:key` or of its nodes endpoint, written to a `.json` file): it is imported on the fly.
 Image fills come from `images/<imageRef>.png` (or `.jpg`, …) next to the JSON when present, else a
@@ -336,7 +351,7 @@ Runs commands in a headless session (a new document, or `--in`), printing one JS
 
 The script groups document edits into **one undo step**, like running the same commands through
 `command.batch` (the MCP tool `batch`, the control channel, and plugins). A step key
-other than `command`, `params` and `as`, or a parameter the command's doc (`figcraft-cli commands`)
+other than `command`, `params` and `as`, or a parameter the command's doc (`figcraft-cli commands ID`)
 doesn't list, fails the script with an error naming it (`ids` and `id` are always taken). A step named
 with `"as"` can be used by later steps: `{"$ref": "name"}` in a step's params is the `id` in that
 step's result (`{"$step": n}` does the same by zero-based position), and `"field"` takes another key
@@ -353,7 +368,9 @@ created ([Step references](mcp.md#step-references) has the rules):
 ```
 
 The result lines are printed once the script is through, so none of them reports work a later step
-took back. `--strict` (with `--out` ending in `.fig`, `.penpot` or `.figcraft`) refuses to save a
+took back. Then each character the document's text draws in another font than its installed family
+and style is a `warning:` line on stderr, as `info` describes it (none when the script closed the
+last document). `--strict` (with `--out` ending in `.fig`, `.penpot` or `.figcraft`) refuses to save a
 result that would leave out or change content, as for `export`: the result lines are printed, the
 file is not written, and the command exits 1.
 
@@ -424,10 +441,17 @@ figcraft-cli render in/doc.figcraft -o ./escaped.png \
 This is for driving the CLI from a script or an agent that should not reach the rest of the disk;
 the flags leave the output identical when nothing strays outside the roots.
 
-### `commands [--json] [--filter TEXT]`
+### `commands [ID]... [--all] [--json] [--filter TEXT]`
 
-Every command with its label, shortcut, undoable flag (`*`) and parameter docs; `--json` for
-machines.
+Without arguments, an overview short enough to read whole: every command id, one line per prefix
+(`node: create (Create layer), …`), with its label unless every word of the label is already in the id (`branch: merge` for Merge
+branch, but `select: next (Select next sibling)`).
+`commands node.create node.set` shows those commands with their label, shortcut, undoable flag
+(`*`) and parameter docs; an unknown id exits 1 and names the ids it may have meant.
+`--filter TEXT` finds the commands whose id or label contains the text, or else whose parameter docs
+do: up to 10 matches are shown with their parameters, more as one line each (id and label).
+`--all` shows every command with its parameters, and `--json` the same for machines (both filter by
+id, label and parameter docs).
 
 ### `mcp [--headless | --attach PORT | --when-closed launch|headless|error] [--automation-read-root DIR]… [--automation-write-root DIR]… [--automation-allow-server URL]…`
 

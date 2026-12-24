@@ -21,7 +21,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "variable.update",
             "Edit variable",
-            "{variable, name?, description?, scopes? ([scope ids]; null or [\"ALL_SCOPES\"] = every supported property, [] = hidden from pickers), hiddenFromPublishing? (left out when the file is published as a library), codeSyntax? {WEB?, iOS?, ANDROID?: name code uses (\"\" clears)}}",
+            "{variable, name?, description?, scopes? ([scope ids]; null or [\"ALL_SCOPES\"] = every supported property, [] = hidden from pickers), hiddenFromPublishing? (left out when the file is published as a library), codeSyntax? {WEB?, iOS?, ANDROID?: name code uses (\"\" clears)}}; an inherited variable takes its name, description and scopes from the variable it extends",
             true,
             update
         ),
@@ -176,6 +176,14 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => None,
     };
+    if var.extends.is_some() {
+        if p.get("description").is_some() {
+            return Err(inherited(cmd, "an inherited variable's description"));
+        }
+        if p.get("scopes").is_some() {
+            return Err(inherited(cmd, "an inherited variable's scopes"));
+        }
+    }
     let scopes = match p.get("scopes") {
         None => None,
         Some(Value::Null) => Some(None),
@@ -752,6 +760,8 @@ pub fn sync_extensions(doc: &mut Document) {
                         v.overrides.clear();
                     }
                     v.name.clone_from(&p.name);
+                    v.description.clone_from(&p.description);
+                    v.scopes.clone_from(&p.scopes);
                     v.overrides.retain(|m| modes.contains(m));
                     let own = std::mem::take(&mut v.values);
                     v.values =

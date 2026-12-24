@@ -228,6 +228,7 @@ fn a_finished_background_render_wakes_the_ui() {
     let ds = s.ds().unwrap();
     let mut worker = crate::render_worker::Worker::new(ctx.clone());
     worker.submit(crate::render_worker::Job {
+        scale_hint: None,
         doc: ds.doc.clone(),
         page: ds.page,
         view: figcraft_render::View { origin: (0.0, 0.0), scale: 1.0, width: 120, height: 120 },
@@ -422,20 +423,31 @@ fn a_hidden_window_answers_at_once() {
         reply: tx.clone(),
         state: Default::default(),
     };
-    h.app.control_queue.push(request(1, "engine.execute", json!({"command": "file.save", "params": {"path": path.to_string_lossy()}})));
+    h.app.control_queue.push(request(
+        1,
+        "engine.execute",
+        json!({"command": "file.save", "params": {"path": path.to_string_lossy()}, "ticket": "mine"}),
+    ));
     h.app.control_queue.push(request(2, "ui.inspect", json!({})));
     h.app.control_queue.push(request(3, "ui.screenshot", json!({"path": dir.join("shot.png").to_string_lossy()})));
     let mut hidden = RawInput::default();
     hidden.viewports.insert(ViewportId::ROOT, egui::ViewportInfo { minimized: Some(true), ..Default::default() });
     let ctx = h.ctx.clone();
     let _ = ctx.run_logic(&hidden, |ctx| crate::control::background(&mut h.app, ctx));
-    let saved = rx.try_recv().unwrap();
-    assert_eq!(saved.id, json!(1));
-    assert!(saved.result.is_ok() && path.exists(), "saved while hidden: {:?}", saved.result);
+    // #3926: the save is written on a worker, so the pass answers what comes after it meanwhile.
     let inspected = rx.try_recv().unwrap();
     assert_eq!(inspected.id, json!(2));
     assert!(inspected.result.is_ok(), "the interface's state: {:?}", inspected.result);
-    assert!(rx.try_recv().is_err(), "a capture queues for a forced hidden paint");
+    assert!(rx.try_recv().is_err(), "the save is still being written, and a capture queues for a forced hidden paint");
+    let mut status = |ticket: &str| crate::control::handle(&mut h.app, &ctx, "save.status", &json!({"ticket": ticket})).unwrap();
+    assert_eq!(status("mine")["state"], "saving");
+    assert_eq!(status("theirs")["state"], "unknown", "another client's ticket isn't this save");
+    crate::control_async::finish_saves(&mut h.app);
+    let saved = rx.try_recv().unwrap();
+    assert_eq!(saved.id, json!(1));
+    assert!(saved.result.is_ok() && path.exists(), "saved while hidden: {:?}", saved.result);
+    let done = crate::control::handle(&mut h.app, &ctx, "save.status", &json!({"ticket": "mine"})).unwrap();
+    assert_eq!((&done["state"], &done["ok"], &done["result"]), (&json!("done"), &json!(true), &saved.result.unwrap()), "how it ended: {done}");
     assert_eq!(h.app.capture.shots.len(), 1, "one admitted capture");
     assert!(h.app.control_queue.is_empty(), "nothing waits for the window");
     // Its deadline expires it once, with the same error the transport used to get.
@@ -445,6 +457,60 @@ fn a_hidden_window_answers_at_once() {
     assert_eq!(shot.id, json!(3));
     assert!(shot.result.unwrap_err().contains("didn't deliver a screenshot"), "a capture needs paint");
     assert!(h.app.capture.shots.is_empty(), "released after its deadline");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #3926: saves sent by two clients each keep their own outcome under their own ticket; a third,
+/// given up on while it waited in the queue behind them, never starts.
+#[test]
+fn each_queued_save_answers_for_its_own_ticket() {
+    let dir = std::env::temp_dir().join(format!("figcraft-ticket-saves-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str| dir.join(format!("{name}.figcraft"));
+    let (mut h, _) = document();
+    h.settle();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let save = |id: u64, name: &str| ControlRequest {
+        roots: None,
+        id: json!(id),
+        method: "engine.execute".into(),
+        params: json!({"command": "file.save", "params": {"path": file(name).to_string_lossy()}, "ticket": name}),
+        reply: tx.clone(),
+        state: Default::default(),
+    };
+    let given_up = save(3, "c");
+    let gate = given_up.state.clone();
+    h.app.control_queue.extend([save(1, "a"), save(2, "b"), given_up]);
+    let mut hidden = RawInput::default();
+    hidden.viewports.insert(ViewportId::ROOT, egui::ViewportInfo { minimized: Some(true), ..Default::default() });
+    let ctx = h.ctx.clone();
+    let _ = ctx.run_logic(&hidden, |ctx| crate::control::background(&mut h.app, ctx));
+    assert_eq!(h.app.control_queue.len(), 2, "the later saves wait for the one being written");
+    // The client stopped waiting for its reply (the transport's timeout).
+    gate.cancel_if_open();
+    // Each save finishes, and the next logic pass starts what waited behind it.
+    for _ in 0..2 {
+        crate::control_async::finish_saves(&mut h.app);
+        let _ = ctx.run_logic(&hidden, |ctx| crate::control::background(&mut h.app, ctx));
+    }
+    crate::control_async::finish_saves(&mut h.app);
+    assert!(h.app.control_queue.is_empty(), "nothing still waits");
+    let replies: Vec<_> = rx.try_iter().collect();
+    assert_eq!(replies.iter().map(|r| r.id.clone()).collect::<Vec<_>>(), [json!(1), json!(2)], "the given-up save is not answered");
+    let mut status = |ticket: &str| crate::control::handle(&mut h.app, &ctx, "save.status", &json!({"ticket": ticket})).unwrap();
+    for (ticket, reply) in ["a", "b"].into_iter().zip(&replies) {
+        let done = status(ticket);
+        assert_eq!((&done["state"], &done["ok"]), (&json!("done"), &json!(true)), "{ticket}: {done}");
+        assert_eq!(Some(&done["result"]), reply.result.as_ref().ok(), "{ticket} keeps its own outcome");
+        assert!(file(ticket).exists());
+    }
+    assert_ne!(status("a")["result"], status("b")["result"], "each its own file");
+    assert_eq!(status("c")["state"], "unknown", "never started");
+    assert!(!file("c").exists(), "a save given up on before it started writes nothing");
+    // Answers are kept a while, then forgotten without another save.
+    crate::control_async::age_tickets(&mut h.app, Duration::from_secs(16 * 60));
+    let aged = crate::control::handle(&mut h.app, &ctx, "save.status", &json!({"ticket": "a"})).unwrap();
+    assert_eq!(aged["state"], "unknown", "too long ago");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
