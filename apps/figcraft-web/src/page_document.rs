@@ -158,7 +158,7 @@ mod page {
         Announcer, ConflictAnswer, DocKey, DocumentAutosave, LastChanges, SaveState, conflict_question, not_replaced_message, opening_message,
         save_state_badge,
     };
-    use figcraft_ui_egui::i18n::trf;
+    use figcraft_ui_egui::i18n::{tr, trf};
     use figcraft_ui_egui::{Delivery, FigApp};
     use wasm_bindgen::JsCast as _;
     use wasm_bindgen::closure::Closure;
@@ -235,8 +235,14 @@ mod page {
                 status.set_text_content(Some(news));
             }
             let leave = kept.leaving.next(state);
+            let refused = loading.is_some() && kept.autosave.refused_file().is_some();
             // The browser may ask the page about leaving before this returns (`save_before_leaving`).
             drop(held);
+            if refused {
+                // Not in the frame: the canvas hears that it loses the focus.
+                let document = self.clone();
+                wasm_bindgen_futures::spawn_local(async move { document.offer_refused_file() });
+            }
             if let Some(url) = leave {
                 go(&url);
             }
@@ -255,6 +261,19 @@ mod page {
         /// them again, for the key may tell one user's documents from another's.
         pub fn recovery_key(&self) -> &str {
             &self.1
+        }
+
+        /// The file the store keeps can't be opened here: a button downloads it as it is.
+        fn offer_refused_file(&self) {
+            let document = self.clone();
+            crate::web::offer_on_loading(tr("Download a copy"), move || {
+                let kept = document.0.borrow();
+                let name = kept.file_name();
+                let Some(Err(e)) = kept.autosave.refused_file().map(|file| crate::web::download(&name, file)) else { return };
+                log::error!("couldn't download the document: {e:?}");
+                crate::web::show_loading(Some(&trf("Couldn't download {name}", &[("name", &name)])));
+                document.offer_refused_file();
+            });
         }
 
         /// The document is on screen (not while it is read, or can't be).

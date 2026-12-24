@@ -109,6 +109,24 @@ async fn until(done: impl Fn() -> bool) {
     panic!("it never came to that");
 }
 
+#[wasm_bindgen_test]
+async fn a_document_that_cant_be_opened_can_be_downloaded_with_the_keyboard_at_once() {
+    let dom = web_sys::window().unwrap().document().unwrap();
+    let line = dom.create_element("div").unwrap();
+    line.set_id(LOADING_ID);
+    dom.body().unwrap().append_child(&line).unwrap();
+    let (mut other, key) = (tab(), DocKey::new("refused").unwrap());
+    load(&mut other, &key).await.unwrap();
+    save(&mut other, &key, b"not a document").await.unwrap();
+    let mut page = Page::new("refused");
+    let button = || line.query_selector("button").unwrap();
+    page.frames_until(|_| button().is_some()).await;
+    assert_eq!(dom.active_element(), button());
+    assert_eq!(button().unwrap().text_content().as_deref(), Some("Download a copy"));
+    assert_ne!(line.text_content(), button().unwrap().text_content(), "why it isn't open stays");
+    line.remove();
+}
+
 /// The page stops as the panic hook has it; what it says is added to the list returned.
 fn stop() -> std::rc::Rc<std::cell::RefCell<Vec<String>>> {
     let said = std::rc::Rc::<std::cell::RefCell<Vec<String>>>::default();

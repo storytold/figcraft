@@ -319,6 +319,21 @@ pub(crate) fn show_loading(text: Option<&str>) {
     }
 }
 
+/// A button under what [`show_loading`] says, until that changes. It takes the keyboard's focus: it is
+/// all there is to use, and from the canvas the Tab key doesn't reach it.
+pub(crate) fn offer_on_loading(label: &str, clicked: impl FnMut() + 'static) {
+    let page = web_sys::window().and_then(|w| w.document());
+    let Some((page, el)) = page.and_then(|p| Some((p.clone(), p.get_element_by_id(LOADING_ID)?))) else { return };
+    let Some(button) = page.create_element("button").ok().and_then(|b| b.dyn_into::<web_sys::HtmlElement>().ok()) else { return };
+    button.set_text_content(Some(label));
+    button.style().set_css_text("margin-top:12px;padding:6px 12px;font:inherit;pointer-events:auto");
+    let clicked = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(clicked).into_js_value();
+    if button.add_event_listener_with_callback("click", clicked.unchecked_ref()).and_then(|()| el.append_child(&button)).is_err() {
+        log::error!("couldn't offer {label}");
+    }
+    let _ = button.focus();
+}
+
 /// `escaped`, unescaped (as it is when it can't be).
 fn decoded(escaped: &str) -> String {
     js_sys::decode_uri_component(escaped).ok().and_then(|s| s.as_string()).unwrap_or_else(|| escaped.to_string())

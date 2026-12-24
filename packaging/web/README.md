@@ -360,7 +360,8 @@ open.
 The tab strip shows Saved, Saving… or why a save failed; a failed one is tried again until it works.
 Closing the page with changes that aren't stored yet hands them to the browser and asks first. The
 browser may still drop them when the user leaves at that question. Documents over 512 MB are
-neither opened nor saved. The browser can clear an origin's storage: ask for
+neither opened nor saved. A kept document that can't be opened, or not in full, stays as it is; the
+page says why and, when it could read the file, offers it as a download. The browser can clear an origin's storage: ask for
 `navigator.storage.persist()` in the page if that matters.
 
 **Two tabs.** A save only replaces the `id` and `revision` its tab last loaded or saved. When another tab saved or
