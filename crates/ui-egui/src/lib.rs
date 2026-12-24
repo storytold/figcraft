@@ -231,6 +231,8 @@ mod frame_label_tests;
 #[cfg(test)]
 mod frame_new_from_selection_tests;
 #[cfg(test)]
+mod frame_preset_menu_tests;
+#[cfg(test)]
 mod gap_handle_tests;
 #[cfg(test)]
 mod glass_drag_tests;
@@ -516,6 +518,8 @@ mod usage_chart_tests;
 mod usage_summary_tests;
 #[cfg(test)]
 mod variable_picker_tests;
+#[cfg(test)]
+mod variables_calc_ui_tests;
 #[cfg(test)]
 mod variables_clipboard_tests;
 #[cfg(test)]

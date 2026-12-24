@@ -466,7 +466,7 @@ fn actions_button(app: &mut FigApp, ui: &mut Ui, x: f32, cy: f32, row: Row, t: &
     } else if resp.hovered() {
         ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
     }
-    icons::paint(ui.painter(), glyph_rect(r), Icon::Actions, if open { t.accent_on } else { t.icon });
+    icons::paint(ui.painter(), glyph_rect(r), Icon::Actions, if open { crate::theme::text_ink(t.tool_foreground, t.accent) } else { t.icon });
     if resp.clicked() {
         crate::menus::toggle_palette(&mut app.ui);
     }
@@ -809,7 +809,7 @@ pub(crate) fn tool_cell(ui: &mut Ui, t: &Tokens, r: Rect, id: impl egui::AsIdSal
     } else if resp.hovered() {
         ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
     }
-    icons::paint(ui.painter(), glyph_rect(r), icon, if active { t.accent_on } else { t.icon });
+    icons::paint(ui.painter(), glyph_rect(r), icon, if active { crate::theme::text_ink(t.tool_foreground, t.accent) } else { t.icon });
     resp
 }
 
@@ -879,7 +879,7 @@ fn standing_cell(ui: &mut Ui, t: &Tokens, r: Rect, id: impl egui::AsIdSalt, acti
     painter.rect_filled(body, CornerRadius::ZERO, if active { t.accent } else { t.field });
     painter.rect_stroke(body, CornerRadius::ZERO, edge, StrokeKind::Inside);
     // Two ridges along the body.
-    let ridge = Stroke::new(1.0, if active { t.accent_on } else { t.border });
+    let ridge = Stroke::new(1.0, if active { crate::theme::text_ink(t.tool_foreground, t.accent) } else { t.border });
     for dx in [-half / 3.0, half / 3.0] {
         painter.line_segment([pos2(cx + dx, shoulder + 3.0), pos2(cx + dx, body.max.y)], ridge);
     }

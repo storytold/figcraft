@@ -106,6 +106,14 @@ wrote for that port (or `FIGCRAFT_CONTROL_TOKEN`; see [control-protocol.md](cont
 to 60 s over each request; `--timeout SECONDS` (1–600) raises that for a client that sends big
 batches: `figcraft-cli mcp --attach 7979 --timeout 300`. Headless has no such limit.
 
+`save_file` in the open window or an attached app can take longer than that. A `.figcraft` save
+is written on the app's worker thread, so when its reply is lost or comes too late while the file
+is still being written, `save_file` keeps asking the app how that save went (`save.status`, see
+[control-protocol.md](control-protocol.md)) for up to 10 more minutes, then returns its real
+outcome. Allow for that wait when you set your own deadline for the call. If the app still can't
+say by then, `save_file` fails and asks you to check the file before saving again. A save that was
+refused, failed while writing, or never started fails at once.
+
 While an attached agent works, the app shows where, as it shows a person in a live session: its
 avatar, in a colour of its own and named as its comments are signed ("Claude (agent)", see
 Comments), joins the people row at the top of the right panel, and the canvas outlines the layers
@@ -496,6 +504,7 @@ whatever FigCraft's settings say, as above.
   tint, highlights, shadows; each -1..1). `image.adjust {ids?, target?: fill|stroke, index?,
   preset?, filters?}` applies a built-in preset (`vivid`, `muted`, `warm`, `cool`, `blackAndWhite`,
   `fade`, `reset`) or one saved in the file, with any `filters` values on top.
+  In the image picker, double-click a slider's track or thumb with the left mouse button to reset that adjustment to zero.
   `image.replace {ids?, target?: fill|stroke, index?, data | path}` puts another image in a paint
   (by default each layer's top image paint), keeping its fill mode, crop, position and adjustments;
   a paint at `index` that isn't an image becomes one, filling the layer. In place of `ids`, pass
@@ -919,8 +928,9 @@ It searches strict descendants of `root`, or the current page without one, in st
 `name`, `text` (text layers only) and `component` (instances by their main component's name) are
 case-insensitive literal substrings; `type` is a canonical layer type, case-insensitive. All
 filters must match. The result is `{"ids": [...], "total": N}`: at most `limit` ids (default 100,
-0 to 10000), with every match counted in `total`; `limit: 0` counts only. A root on another page
-works without switching pages. Unknown roots or types and invalid limits are errors. In a batch,
+0 to 10000), with every match counted in `total`; `limit: 0` counts only. Without a root the
+result also has `page: {id, name, otherPages}`: the page searched and how many pages were not, so a
+layer elsewhere isn't taken for missing. A root on another page works without switching pages. Unknown roots or types and invalid limits are errors. In a batch,
 a later step can use `{"$step": 0, "field": "ids/0"}` to target the first match.
 
 ## Tools
@@ -1715,6 +1725,7 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   its value as the arrow keys do (up adds, Shift the big step; a trackpad steps every 24 points);
   off by default, when the wheel only scrolls the panels. A field without the keyboard never takes
   the wheel (#286).
+- `pref.importAssetsAsGroups {on?}` toggles importing SVG artwork as groups. It defaults to off.
 - `pref.showNewMasks {on?}` makes new masks start with **Show mask** enabled. Defaults to off.
 - `pref.shapeColorFromSelection {on?}`: New shapes use the selected layer's color (off by
   default). On, rectangles, ellipses, polygons and stars drawn or clicked with their tools take the
@@ -1745,6 +1756,9 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   saved with its preferences; a `--headless` server changes only its own session, and the choice
   is gone when that process exits. Omit `color` to read it. Returns `{color, preset}` (`preset` is null for a
   custom colour).
+- `pref.toolForeground {color?}` reads or sets the Share label and active tool glyph colour.
+  Supply `auto` for automatic contrast (the default), or an RGB hex colour in the same format as
+  `pref.accentColor`. Returns `{color}` with `auto` or the normalized hex value.
 - `pref.shortcut {id, keys?, reset?, replace?}`: a command's own keys (#2036), kept in the
   preferences: `keys` (`["Shift+Cmd+L"]`, the keymap's notation, Cmd being Ctrl on Windows and
   Linux; at most 4; `[]` for none) replace its default keys on every platform, and a command with
@@ -2136,9 +2150,13 @@ name and sets them this way);
   file (an extended one included), and the extension follows its edits at once (values, new
   variables and modes, renames). The Variables editor offers Extend collection on a collection's
   row (this file's or a library's) and marks overridden values, with a reset button.
-- **Update**: `library.updates` lists the components, styles, variable collections and variables
-  with a newer published version; `library.acceptUpdates {ids? (library ids)}` pulls them in,
-  keeping instance overrides; bound layers, aliases and explicit modes follow the updated values.
+- **Update**: `library.updates` lists pending components, styles, variable collections and variables
+  under each library's name, version and release `description`. Reading it leaves the updates pending.
+  Pass each row’s opaque `release` token to `library.acceptUpdates` as `{"ids":{"library-id":"<release>"}}`.
+  A stale token leaves all updates pending, even after a same-version republish.
+  A numeric value checks only the version. An array of ids accepts the latest
+  revisions of those libraries. Omitting `ids` accepts updates from all enabled libraries.
+  Instance overrides are kept, and bound layers, aliases and explicit modes follow the updated values.
 - **Paste between files**: instances copied from another open file (`edit.copy` there, `edit.paste`
   here) follow their mains: library components join (or bring along) this file's copies of the
   same library, components the other file publishes as a library are used from it (and that
@@ -2177,10 +2195,19 @@ most when it can't be reached).
   `detached` adds up every detach, `detachesKnown` is false from a server that doesn't keep them).
   `insertions` and `detachments` count the weeks that overlap the last `days` (1–365, default 30;
   `week` is the week's Monday, seconds since 1970 UTC, and a week is listed only when something
-  happened in it); an insertion is an instance placed, pasted or duplicated, not one nested in
-  another instance. `actionsKnown` is false from a server that doesn't keep weeks. `library` is an
+  happened in it). Placing, pasting or duplicating an instance counts once for its component.
+  Swapping credits the replacement component. Adding content to an instance slot credits the
+  components added there. Instances nested inside another instance count with their parent.
+  `actionsKnown` is false from a server that doesn't keep weeks. Every published component,
+  style and variable is listed, one nobody reported using with zeros; from a server that keeps
+  no style and variable reports (`assetsKnown` false) their `layers` and `files` are
+  `null`, unknown rather than zero. `library` is an
   enabled team library; omit it for the active document's own library on its server.
-- `library.swap {from, to}` (any two enabled libraries, files or team) re-points every instance,
+- `library.swap {from, to}` (any two enabled libraries, files or team; `from` may also be the id of
+  a removed library listed under `missing` in `library.list`). The Assets panel's Libraries view
+  groups retained copies by missing library ID and offers enabled replacements. The list includes
+  unused copies awaiting cleanup. When recovering a missing source, unmatched instances and their
+  mains keep their original style and variable links. The command re-points each matching instance,
   style and variable copied from `from` to the published asset of the same name in `to` (variants
   by name in their set, styles by name and type, variables by collection, name and type, modes by
   name), keeping overrides; one undo step → `{components, styles, variables, unmatched: [names
@@ -2218,7 +2245,11 @@ most when it can't be reached).
   its name when one layer on each side has it. The default variant (`instance.create` with a set, the Assets
   thumbnail) is the one in the set's top-left corner; `component.editProperty {name, default}`
   moves the chosen variant there, `{name, index}` reorders variant properties (the variants'
-  names follow). `component.properties` on a set reports `conflicts`: variants sharing one
+  names follow). The same `{name, index}` moves a boolean, text, instance swap or slot
+  property: `index` is its zero-based place among those properties only (variant properties stay
+  listed first), every variant of a set and every instance take the new order, and an `index`
+  alone changes nothing but the order. When a variant property has the same name, `name` means
+  the variant one unless `shared: true` is given. `component.properties` on a set reports `conflicts`: variants sharing one
   combination of values, and `malformed`: variants whose name isn't a list of `Property=Value`
   pairs (such as `Busy`) or that names a property twice, whose values can't be chosen until they
   are renamed. Deleting the last variant property names every variant `Default`. A set with
@@ -2421,8 +2452,10 @@ everything; File ▸ Export says so in a toast and lists the limits in the expor
 ### Importing SVG
 
 `open_file {path}` opens an SVG as a new document; `run_command {command: "file.import", params:
-{path | data + name, x?, y?, center?}}` adds it to the current page as a frame (top-left at `x, y`,
-or centred there with `center: true`, as pasting does). It comes in editable: groups named from
+{path | data + name, x?, y?, center?}}` adds it to the current page as a frame by default. The SVG viewport
+has its top-left at `x, y`, or is centred there with `center: true`, as pasting does. With `pref.importAssetsAsGroups`
+on, the returned layer is a group fitted to the imported artwork. An SVG with no imported layers
+keeps its frame. It comes in editable: groups named from
 their `id`, transforms baked into the layers, `<rect>`/`<circle>`/`<ellipse>`/`<line>` (and paths
 tracing those outlines) as rectangles with their corner radius, ellipses and lines, everything else
 as vectors; strokes with their width, dashes, caps, joins and miter limit; linear and radial
@@ -2662,7 +2695,9 @@ versions are named "Version N"), `version.list {layer?}` (oldest first; `time` i
 name and the comments stay, comments on layers the version lacks staying where they were, and the
 design it replaces is first kept as an autosave unless a version of it was just saved or restored),
 `version.rename {id | index, name, description?}` (a titled autosave becomes a named version),
-`version.delete {id | index}` and
+`version.delete {id | index}`, `version.delete {auto: true, olderThan?}` (deletes every autosave
+when the age is omitted, or those at least `olderThan` days old when given a nonnegative number; named versions stay;
+returns `{deleted}`) and
 `version.duplicate {id | index}` (opens the version's design as a new document tab, without its comment threads).
 
 To list a layer's history, pass `{"command":"version.list","params":{"layer":42}}` to
@@ -2682,13 +2717,17 @@ for the current file) and each change is a layer added, removed or changed, page
 gestures are refused until `version.restore` keeps it or `version.exitPreview` goes back. Saving,
 closing or saving a version ends the preview first, and `version.list` marks the shown version
 `previewing`. Indexes are validated
-(a negative or out-of-range index is an error). A file keeps at most 100 versions.
+(a negative or out-of-range index is an error). A file keeps at most 100 versions: a full history
+drops its oldest autosave to take a new version, and refuses one only when all 100 are named
+(a shared branch's history refuses it when full; see Branches).
 `version.autosave` saves an automatic checkpoint (`auto: true`, named "Autosave") when the document
 has unsaved changes since its last version; the app runs it every 30 minutes for each open document,
 and a file keeps the newest 20 autosaves (user versions are never dropped for them). Merging a
-branch adds the main file as it was (an autosave, when it changed since its last version) and then
-`Merged “<branch>”`. `file.versionHistory` returns the same list and opens the panel in the app.
-Versions stay with the person who saved them: in a live session they aren't shared.
+branch keeps the current main design in history, reusing its checkpoint when available, and adds
+`Merged “<branch>”`. If both designs cannot fit, the merge is refused and any active version preview
+stays open. `file.versionHistory` returns the same list and opens the panel in the app.
+The main file's version history and private branch histories stay local. On servers that
+synchronize branch histories, everyone in the session can see a shared branch's versions.
 
 ### Branches
 
@@ -2732,10 +2771,15 @@ branches). Driven with `run_command`:
 Each branch keeps its own version history: on a branch tab, `file.saveVersion`, `version.autosave`
 and the `version.*` commands (list, preview, restore, rename, delete, duplicate) act on the
 branch's versions, which are saved in the file with the branch and stay with it when it is merged
-or archived.
+or archived. On a branch shared in a live session, deleting a version deletes it for everyone,
+including a version someone else named after your copy of the history was last updated. To avoid
+deleting such a version, that history refuses `version.delete {auto: true}`, so delete autosaves
+by `id` or `index`. When the history is full, `file.saveVersion` is refused rather than dropping
+an autosave. Both restrictions also apply while reconnecting and when a merged or archived
+shared branch is reopened.
 
-In a live session branches work the same way and stay with the person who made them (others
-don't see them). A branch made in the session makes its ids in your own client space, far above
+In a live session, other participants can open shared branches. Private branches stay with the
+person who made them. A branch made in the session makes its ids in your own client space, far above
 the ids the main file makes, so the session server takes them. Everyone's edits on main while the
 branch is open are main's changes in the review (against the branch's own base), and conflicts
 with them are resolved as offline. `branch.merge` is one edit of the session document: everyone

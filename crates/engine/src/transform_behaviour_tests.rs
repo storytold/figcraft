@@ -1105,6 +1105,66 @@ fn a_turned_layer_beyond_a_corner_of_the_view_is_not_snapped_to() {
 }
 
 #[test]
+fn an_alt_copy_skips_its_turned_original_beyond_a_corner_of_the_view() {
+    // Only the diamond's bounding box reaches into the viewport ending at (100, 100).
+    // Exercise both ways of starting a copy: Alt at pointer down or during the drag.
+    let side = 15.0 * std::f64::consts::SQRT_2;
+    let copy_right = |s: &Session| bounds(s, s.selection()[0]).x1;
+    for down in [ALT, NONE] {
+        let mut s = Session::new();
+        ex(&mut s, "view.set", json!({"zoom": 1, "vw": 1200, "vh": 800, "cx": -500, "cy": -300}));
+        ex(&mut s, "view.snapPixel", json!({"on": false}));
+        let d = rect(&mut s, 111.0 - side / 2.0, 111.0 - side / 2.0, side, side, None);
+        set(&mut s, &[d], json!({"rotation": 45}));
+        ex(&mut s, "select.set", json!({"ids": [d]}));
+        // The right edge is half a pixel short and faces the original across an overlapping y-span.
+        let to = Point::new(80.5, 88.0);
+        s.pointer(&ev(PointerKind::Down, Point::new(111.0, 111.0), down)).unwrap();
+        s.pointer(&ev(PointerKind::Move, to, ALT)).unwrap();
+        assert_ne!(s.selection(), [d], "a copy moves");
+        assert!(near(copy_right(&s), 95.5), "alt at down {}: copy ends at {}", down.alt, copy_right(&s));
+        assert!(s.tool.overlay.guides.is_empty(), "offscreen original supplied a distance guide");
+        // Pan the original into view, measure a gap, then return to the same fractional position.
+        s.ds_mut().unwrap().view.cx = -400.0;
+        s.ds_mut().unwrap().view.cy = -200.0;
+        s.pointer(&ev(PointerKind::Move, Point::new(71.0, 88.0), ALT)).unwrap();
+        assert!(s.tool.overlay.guides.iter().any(|g| near(g.x0, 86.0) && near(g.x1, 96.0)), "visible original supplies a distance guide");
+        s.pointer(&ev(PointerKind::Move, to, ALT)).unwrap();
+        s.pointer(&ev(PointerKind::Up, to, ALT)).unwrap();
+        assert!(near(copy_right(&s), 96.0), "alt at down {}: copy ends at {}", down.alt, copy_right(&s));
+    }
+}
+
+#[test]
+fn a_multi_layer_alt_drag_snaps_to_the_box_of_the_visible_originals() {
+    let mut s = Session::new();
+    ex(&mut s, "view.set", json!({"zoom": 1, "vw": 1200, "vh": 800, "cx": -500, "cy": -300}));
+    ex(&mut s, "view.snapPixel", json!({"on": false}));
+    let r = rect(&mut s, 60.0, 60.0, 10.0, 30.0, None);
+    let side = 15.0 * std::f64::consts::SQRT_2;
+    let d = rect(&mut s, 111.0 - side / 2.0, 111.0 - side / 2.0, side, side, None);
+    set(&mut s, &[d], json!({"rotation": 45}));
+    ex(&mut s, "select.set", json!({"ids": [r, d]}));
+    let copy_left = |s: &Session| s.doc().unwrap().bounds_of(&s.selection()).unwrap().x0;
+    let to = Point::new(102.5, 75.0);
+    s.pointer(&ev(PointerKind::Down, Point::new(69.0, 75.0), ALT)).unwrap();
+    s.pointer(&ev(PointerKind::Move, to, ALT)).unwrap();
+    assert_eq!(s.selection().len(), 2);
+    assert!(s.selection().iter().all(|id| *id != r && *id != d));
+    assert!(near(copy_left(&s), 93.5), "hidden diamond shifted the copy to {}", copy_left(&s));
+
+    // Only the rectangle is visible. Its centre at 65 remains a target.
+    s.pointer(&ev(PointerKind::Move, Point::new(74.5, 75.0), ALT)).unwrap();
+    assert!(near(copy_left(&s), 65.0));
+    // Once the diamond shows, the two originals' box has its centre at 93.
+    s.ds_mut().unwrap().view.cx = -400.0;
+    s.ds_mut().unwrap().view.cy = -200.0;
+    s.pointer(&ev(PointerKind::Move, to, ALT)).unwrap();
+    s.pointer(&ev(PointerKind::Up, to, ALT)).unwrap();
+    assert!(near(copy_left(&s), 93.0));
+}
+
+#[test]
 fn a_resized_frame_snaps_to_the_layers_in_it() {
     // #3047: dragging a frame's bottom edge near its content's bottom fits it there.
     let mut s = Session::new();

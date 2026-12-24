@@ -53,8 +53,8 @@ pub use save::{CompletedNativeSave, PreparedNativeSave};
 pub use save::{FileSnapshot, can_be_cover, file_bytes, file_bytes_at, is_chosen_cover, thumbnail};
 use save::{cancel_saves, color_profile, mark_saved, save, save_as};
 pub use version::MAX_AUTOSAVES;
-pub(crate) use version::{add_version, keep_in_history, read_version, unique_id};
-use version::{autosave, compare_versions, restore_version, save_version, version_index, version_json, version_list};
+pub(crate) use version::{add_version, keep_in_history, merge_evictions, read_version, unique_id};
+use version::{autosave, compare_versions, delete_version, restore_version, save_version, version_index, version_json, version_list};
 
 /// A new file of `kind` in a tab of its own.
 fn new_file(s: &mut Session, p: &Value, kind: FileKind) -> Result<Value> {
@@ -102,7 +102,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "file.fontReport",
             "Inspect document fonts",
-            "{}  list fonts used by text layers, which families are available, and sample layers; does not substitute or change the original family names",
+            "{}  list fonts used by text layers, which families are available, and sample layers; under fallbackChars, per installed family and style, the characters it lacks that draw in another font → [{family, style, drawsIn (null when they draw as missing glyphs), kind: gaps|script|emoji, chars, count, layers, layerCount}], and fallbackCharsComplete false when a limit cut that scan short; does not substitute or change the original family names",
             false,
             |s, _| Ok(font_report(s.doc()?))
         ),
@@ -178,7 +178,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "file.import",
             "Import",
-            "{path | data (base64) + name, higherFigLimits? (.fig: allow more memory for this import), x?, y?, center? (SVG: centre it on x, y), variables? (REST: the local variables JSON as an object, JSON text or a path), target? (an image: becomes this layer's fill instead of a layer of its own), width? (an image: placed this wide, its height keeping the image's proportions), drag? ([x, y], an image: where a drag from x, y ended; the image takes the box the drag spans at its proportions), files? ([{path | data + name}] in place of one file: placed side by side from x, y in one undo step; returns {ids})}  CSV becomes a board table (warnings when truncated to 50 rows or 20 columns), SVG becomes an editable frame (shapes, text, gradients, masks, effects; with `warnings` for what it left out), images become image layers, .figcraft, .penpot, REST API file JSON, .fig, .sketch and .xd pages are appended with their variables and flows (REST, .fig, .penpot, .sketch and .xd: with `warnings`; those return `summary` {name, pages, layers, images} of the file read)",
+            "{path | data (base64) + name, higherFigLimits? (.fig: allow more memory for this import), x?, y?, center? (SVG: centre it on x, y), variables? (REST: the local variables JSON as an object, JSON text or a path), target? (an image: becomes this layer's fill instead of a layer of its own), width? (an image: placed this wide, its height keeping the image's proportions), drag? ([x, y], an image: where a drag from x, y ended; the image takes the box the drag spans at its proportions), files? ([{path | data + name}] in place of one file: placed side by side from x, y in one undo step; returns {ids})}  CSV becomes a board table (warnings when truncated to 50 rows or 20 columns), SVG becomes an editable frame (a group for nonempty artwork with pref.importAssetsAsGroups on; shapes, text, gradients, masks, effects; with `warnings` for what it left out), images become image layers, .figcraft, .penpot, REST API file JSON, .fig, .sketch and .xd pages are appended with their variables and flows (REST, .fig, .penpot, .sketch and .xd: with `warnings`; those return `summary` {name, pages, layers, images} of the file read)",
             true,
             import
         ),
@@ -316,15 +316,13 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(version_json(i, v))
         }),
-        spec!("version.delete", "Delete version", "{id | index}", false, |s, p| {
-            let ds = s.ds_mut()?;
-            let i = version_index("version.delete", ds, p)?;
-            let v = ds.versions_mut().remove(i);
-            if ds.preview.as_ref().is_some_and(|pv| pv.id == v.id) {
-                ds.end_preview();
-            }
-            ok()
-        }),
+        spec!(
+            "version.delete",
+            "Delete version",
+            "{id | index} | {auto: true, olderThan? (days)}  delete one version (→ {ok: true}), or every autosave (→ {deleted}; only those saved at least `olderThan` days ago, when given; named versions stay)",
+            false,
+            delete_version
+        ),
         spec!(
             "version.preview",
             "View version",

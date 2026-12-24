@@ -151,3 +151,12 @@ fn library_survives_a_save_with_versions() {
     assert_eq!(read_library(std::io::Cursor::new(&again)).unwrap().unwrap().manifest, lib.manifest);
     assert_eq!(crate::load_bytes_with_versions(&again).unwrap().versions.len(), 1);
 }
+
+#[test]
+fn a_library_image_that_does_not_hash_to_its_key_is_left_out() {
+    let (d, _, hash) = published();
+    let bytes = save_bytes(&d, None).unwrap();
+    let swapped = replace_member(&bytes, &format!("library/images/{hash}"), Some(b"other bytes"));
+    let lib = read_library(std::io::Cursor::new(&swapped)).unwrap().unwrap();
+    assert!(!lib.doc.images.contains_key(&hash), "bytes that don't hash to the key aren't kept under it");
+}

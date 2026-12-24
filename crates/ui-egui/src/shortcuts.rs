@@ -213,6 +213,19 @@ pub(crate) fn handle_input(
     if events.is_empty() {
         return;
     }
+    if app.simplify_freezes_points() {
+        // The dialog owns editing keys, even after a canvas pan. Keep canvas navigation available.
+        for event in &events {
+            if let Event::Key { key, physical_key, pressed: true, modifiers, repeat } = event
+                && let Some(binding) = lookup_live(app, keymap::Context::Canvas, *key, *physical_key, *modifiers)
+                && binding.group == keymap::Group::Zoom
+                && (!repeat || matches!(binding.id, "view.zoomIn" | "view.zoomOut"))
+            {
+                run_binding(app, binding.id);
+            }
+        }
+        return;
+    }
     // An image-only clipboard brings no paste event with text: the desktop shell sends an image
     // paste event instead, and in the browser it's the key press that pastes.
     let paste_event = events.iter().any(|e| matches!(e, Event::Paste(_)));
@@ -553,7 +566,7 @@ pub fn run_binding(app: &mut FigApp, id: &str) {
                 return;
             }
             if let Err(e) = app.session.escape() {
-                app.toast(e.to_string());
+                app.toast_engine(&e);
             }
             app.ui.context_menu = None;
         }
@@ -659,7 +672,7 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
         Ok(true) => return true,
         Ok(false) => {}
         Err(e) => {
-            app.toast(e.to_string());
+            app.toast_engine(&e);
             return true;
         }
     }
@@ -914,7 +927,7 @@ fn enter_text(app: &mut FigApp) -> bool {
         Ok(true) => return true,
         Ok(false) => {}
         Err(e) => {
-            app.toast(e.to_string());
+            app.toast_engine(&e);
             return true;
         }
     }
@@ -1024,7 +1037,7 @@ fn text_keys(app: &mut FigApp, ctx: &Context, events: &[Event], ime_input: Optio
 fn insert_text(app: &mut FigApp, ctx: &Context, t: &str) {
     let before = ime_stamp(app);
     if let Err(e) = figcraft_engine::textedit::insert(&mut app.session, t) {
-        app.toast(e.to_string());
+        app.toast_engine(&e);
     }
     if ime_stamp(app) != before {
         note_ime_application_change(app, ctx);
@@ -1051,7 +1064,7 @@ fn paste_text(app: &mut FigApp, ctx: &Context, t: &str, match_style: bool) {
     };
     let before = ime_stamp(app);
     if let Err(e) = figcraft_engine::textedit::insert_rich(&mut app.session, &copied) {
-        app.toast(e.to_string());
+        app.toast_engine(&e);
     }
     if ime_stamp(app) != before {
         note_ime_application_change(app, ctx);
@@ -1069,14 +1082,14 @@ fn ime_event(app: &mut FigApp, ctx: &Context, ev: &egui::ImeEvent) {
                 Ok(ImeInsertion::Plain) => ime_receipt(app, ctx, before),
                 Ok(ImeInsertion::Transformed) => note_ime_application_change(app, ctx),
                 Ok(ImeInsertion::Nothing) => {}
-                Err(e) => app.toast(e.to_string()),
+                Err(e) => app.toast_engine(&e),
             }
         }
         // The composition shows inline at the caret; the document gets it on Commit.
         egui::ImeEvent::Preedit { text, active_range_chars } => {
             let cursor = active_range_chars.as_ref().map(|r| r.start);
             if let Err(e) = figcraft_engine::textedit::preedit(&mut app.session, text, cursor) {
-                app.toast(e.to_string());
+                app.toast_engine(&e);
             }
         }
         // An IME replacing text around the caret (0.37's incoming byte-counted deletion)
@@ -1086,7 +1099,7 @@ fn ime_event(app: &mut FigApp, ctx: &Context, ev: &egui::ImeEvent) {
             match figcraft_engine::textedit::delete_surrounding_bytes(&mut app.session, *before_bytes, *after_bytes) {
                 Ok(true) => ime_receipt(app, ctx, before),
                 Ok(false) => {}
-                Err(e) => app.toast(e.to_string()),
+                Err(e) => app.toast_engine(&e),
             }
         }
         egui::ImeEvent::DeleteSurrounding { before_chars, after_chars } => {
@@ -1094,7 +1107,7 @@ fn ime_event(app: &mut FigApp, ctx: &Context, ev: &egui::ImeEvent) {
             match figcraft_engine::textedit::delete_surrounding_chars(&mut app.session, *before_chars, *after_chars) {
                 Ok(true) => ime_receipt(app, ctx, before),
                 Ok(false) => {}
-                Err(e) => app.toast(e.to_string()),
+                Err(e) => app.toast_engine(&e),
             }
         }
         // Legacy Enabled/Disabled events were ignored by the original event dispatcher too.
@@ -1154,7 +1167,7 @@ fn text_key_event(app: &mut FigApp, ctx: &Context, key: Key, physical: Option<Ke
     let before = ime_stamp(app);
     let (word, line) = keymap::text_motion(platform(), name, mods(m));
     if let Err(e) = figcraft_engine::textedit::key(&mut app.session, name, m.shift, word, line) {
-        app.toast(e.to_string());
+        app.toast_engine(&e);
     }
     if ime_stamp(app) != before {
         note_ime_application_change(app, ctx);

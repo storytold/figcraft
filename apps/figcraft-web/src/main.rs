@@ -11,7 +11,7 @@
 //! - no native file dialogs yet: the session starts with one new document;
 //! - links open in a new browser tab;
 //! - of the preferences, the page keeps your name, keyboard shortcuts, board timer music,
-//!   recent stickers, spotlight following and new mask visibility across reloads (`kept.rs`);
+//!   recent stickers, spotlight following, new mask visibility and SVG import grouping across reloads (`kept.rs`);
 //! - an internal error (a panic) can't be caught, so it stops the page: the files with unsaved
 //!   changes are kept in the page's storage and open again on the next reload (`recovery.rs`);
 //! - fonts: the built-in ones, and on request (the font menu's "Use fonts installed on this

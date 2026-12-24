@@ -466,6 +466,9 @@ pub struct VectorAdd {
 /// The Scale tool's live readout while dragging a handle.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct ScaleHint {
+    /// Identifies readouts from the same handle drag across rendered frames.
+    #[serde(skip)]
+    pub gesture: u64,
     pub factor: f64,
     pub pivot: [f64; 2],
 }
@@ -690,6 +693,7 @@ pub(crate) struct HighlighterPreview {
 pub struct ToolState {
     pub tool: ToolId,
     pub(crate) gesture: Gesture,
+    pub(crate) scale_gesture: u64,
     pub(crate) highlighter_generation: u64,
     pub(crate) highlighter_preview: Option<HighlighterPreview>,
     pub overlay: Overlay,

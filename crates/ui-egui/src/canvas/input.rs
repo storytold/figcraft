@@ -7,6 +7,7 @@ use super::{FigApp, Point, PointerKind, Pos2, Rect, Ui, json, pointer_event};
 pub(crate) struct HoverKey {
     event: figcraft_engine::tools::PointerEvent,
     doc: Option<(u64, figcraft_engine::doc::NodeId, u64)>,
+    scale_frame: Option<u64>,
     selection: Vec<figcraft_engine::doc::NodeId>,
     tool: figcraft_engine::ToolId,
     modes: [bool; 3],
@@ -17,6 +18,7 @@ impl HoverKey {
         let ds = app.session.ds().ok();
         HoverKey {
             event,
+            scale_frame: super::scale_handle_doc(app).map(|_| app.canvas.tex_seq),
             doc: ds.map(|d| (d.uid, d.page, d.revision)),
             selection: ds.map(|d| d.selection.clone()).unwrap_or_default(),
             tool: app.session.tool.tool,
@@ -447,7 +449,7 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     if resp.double_clicked() || (resp.triple_clicked() && (!editing || empty_canvas())) {
         let ev = pointer_event(app, PointerKind::DoubleClick, pos, &mods);
         if let Err(e) = app.session.pointer(&ev) {
-            app.toast(e.to_string());
+            app.toast_engine(&e);
         }
         app.canvas.dragging = false;
         return true;
@@ -570,7 +572,7 @@ fn crop_mode_multi_click(app: &mut FigApp, resp: &egui::Response, pos: Pos2, mod
     true
 }
 
-fn send(app: &mut FigApp, ctx: &egui::Context, kind: PointerKind, pos: Pos2, m: &egui::Modifiers) {
+pub(super) fn send(app: &mut FigApp, ctx: &egui::Context, kind: PointerKind, pos: Pos2, m: &egui::Modifiers) {
     let ev = pointer_event(app, kind, pos, m);
     // A hover where nothing changed since the last one finds what that one found (the state is
     // taken after it ran: what it set, such as the hovered layer, is part of it).
@@ -598,10 +600,11 @@ fn send(app: &mut FigApp, ctx: &egui::Context, kind: PointerKind, pos: Pos2, m: 
     app.canvas.last_pointer = Some(Point::new(ev.x, ev.y));
     // A gesture something else committed under the held button (a colour picker closing on this
     // press) leaves the rest of its drag with nothing to edit: that is not worth saying.
-    if let Err(e) = app.session.pointer(&ev)
+    let displayed = super::scale_handle_doc(app).cloned();
+    if let Err(e) = app.session.pointer_with_scale_handles(&ev, displayed.as_deref())
         && !matches!(e, figcraft_engine::EngineError::NoGesture)
     {
-        app.toast(e.to_string());
+        app.toast_engine(&e);
     }
     if let Some(rect) = marquee {
         crate::proto_canvas::marquee(app, ctx, rect);

@@ -35,6 +35,8 @@ clap = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+# Synthetic fonts with known characters (the fallback character report).
+figcraft-engine = { workspace = true, features = ["test-support"] }
 # Tests write a sound file to place on the timeline and read the sound of the video exported.
 figcraft-format = { workspace = true, features = ["test-support"] }
 # The window's side of the challenge sign-in, for a fake window in the live client's tests.

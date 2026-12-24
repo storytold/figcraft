@@ -272,8 +272,13 @@ fn edit(s: &mut Session, f: impl FnOnce(&mut TextData, &mut TextEdit)) -> Result
 /// document untouched, so an IME deletion that finds nothing to delete does not cancel an
 /// in-progress composition.
 fn edit_if(s: &mut Session, f: impl FnOnce(&mut TextData, &mut TextEdit) -> bool) -> Result<bool> {
+    let Some(mut te) = s.ds()?.text_edit.clone() else { return Err(EngineError::Other("not editing text".into())) };
+    // Typing after a range's slider click starts another text step, even inside the double-click interval.
+    if s.ds()?.interaction.as_ref().is_some_and(|edit| edit.control_click.is_some()) {
+        s.commit_interaction()?;
+    }
+    resume(s)?;
     let ds = s.ds_mut()?;
-    let Some(mut te) = ds.text_edit.clone() else { return Err(EngineError::Other("not editing text".into())) };
     let before = ds.doc.clone();
     let doc = ds.doc_mut();
     let n = doc.get_mut(te.id)?;

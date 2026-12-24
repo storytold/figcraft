@@ -16,9 +16,9 @@
 //! when their tile first shows (a few per frame), are cached, and re-render only when their
 //! component's layers change (compared by the document's shared layer snapshots).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use egui::{Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use figcraft_doc::{Document, NodeId, NodeKind, Style, StyleKind};
@@ -220,6 +220,8 @@ struct Listing {
     libraries: Vec<Section>,
     /// Library components and styles in this file with a newer published version.
     updates: usize,
+    pending: Vec<(String, Arc<figcraft_doc::PublishedLibrary>)>,
+    releases: std::sync::OnceLock<Result<BTreeMap<String, String>, String>>,
 }
 
 /// Rendered thumbnails keyed by source and component (None: it renders to nothing), and the
@@ -386,6 +388,7 @@ fn build_listing(app: &FigApp, doc: &Document, q: &str, only: Option<&Source>, k
         (Vec::new(), Vec::new())
     };
     let mut updates = 0;
+    let mut pending = Vec::new();
     let mut libraries = Vec::new();
     for l in library::listed_links(doc) {
         let shown = shows(&Source::Library(l.id.clone()));
@@ -393,7 +396,11 @@ fn build_listing(app: &FigApp, doc: &Document, q: &str, only: Option<&Source>, k
         let mut sec = Section { id: l.id.clone(), name: l.name.clone(), builtin, doc: None, error: None, tiles: Vec::new(), styles: Vec::new() };
         match app.session.libraries.cached(&l.path) {
             Some(Ok(lib)) if lib.manifest.id == l.id => {
-                updates += library::pending(doc, lib).count();
+                let count = library::pending(doc, lib).count();
+                if count > 0 {
+                    updates += count;
+                    pending.push((shown_path(&l.path), lib.clone()));
+                }
                 if !shown {
                     continue;
                 }
@@ -416,7 +423,7 @@ fn build_listing(app: &FigApp, doc: &Document, q: &str, only: Option<&Source>, k
             libraries.push(sec);
         }
     }
-    Listing { key, local, local_styles, libraries, updates }
+    Listing { key, local, local_styles, libraries, updates, pending, releases: Default::default() }
 }
 
 /// Re-read enabled library files that changed on disk (throttled), every logic tick whether or not
@@ -526,6 +533,10 @@ fn distinct_ending(p: &str, others: &[String]) -> String {
     (1..n).find(|&k| others.iter().all(|o| ending(o, k) != ending(p, k))).map_or_else(|| p.to_string(), |k| ending(p, k))
 }
 
+fn library_label(name: &str, path: &str, twins: &[String]) -> String {
+    if twins.is_empty() { name.to_string() } else { trf("{name} ({file})", &[("name", &name), ("file", &distinct_ending(path, twins))]) }
+}
+
 /// The library choice under the search field: every source, this file or one listed library;
 /// returns the one chosen (None: all). A chosen library that is no longer listed falls back to all.
 /// Libraries sharing a name show their file (or team link) too, with as many of its folders as
@@ -537,12 +548,7 @@ fn source_row(ui: &mut Ui, doc: &Document, w: f32) -> Option<Source> {
         .iter()
         .map(|l| {
             let twins: Vec<String> = listed.iter().filter(|o| o.name == l.name && o.id != l.id).map(|o| shown_path(&o.path)).collect();
-            let name = if twins.is_empty() {
-                l.name.clone()
-            } else {
-                trf("{name} ({file})", &[("name", &l.name), ("file", &distinct_ending(&shown_path(&l.path), &twins))])
-            };
-            (Source::Library(l.id.clone()), name)
+            (Source::Library(l.id.clone()), library_label(&l.name, &shown_path(&l.path), &twins))
         })
         .collect();
     let mut chosen: Option<Source> = ui.data(|d| d.get_temp(id)).filter(|s: &Source| *s == Source::Local || links.iter().any(|(l, _)| l == s));
@@ -573,8 +579,9 @@ fn source_row(ui: &mut Ui, doc: &Document, w: f32) -> Option<Source> {
     chosen
 }
 
-/// "Library updates available" with a button that pulls them in.
-fn updates_banner(app: &mut FigApp, ui: &mut Ui, w: f32, count: usize) {
+/// Toggle the review for the pending releases shown in this file.
+fn updates_banner(ui: &mut Ui, w: f32, count: usize, id: Id) -> bool {
+    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
     let t = Tokens::get(ui.ctx());
     let (row, _) = ui.allocate_exact_size(vec2(w, 44.0), Sense::hover());
     let r = Rect::from_min_max(pos2(row.min.x + 12.0, row.min.y + 4.0), pos2(row.max.x - 12.0, row.max.y - 4.0));
@@ -583,19 +590,62 @@ fn updates_banner(app: &mut FigApp, ui: &mut Ui, w: f32, count: usize) {
     ui.interact(r, Id::unique("asset_updates"), Sense::hover()).on_hover_text(what);
     let rtl = rtl(ui);
     ui.painter().text(pos2(flip_x(rtl, r, r.min.x + 10.0), r.center().y), start_align(rtl), tr("Library updates available"), semibold(11.0), t.text);
-    // The Update button at the banner's end: its left end when mirrored.
+    // The review button at the banner's end: its left end when mirrored.
     let end = flip_rect(rtl, r, Rect::from_min_max(pos2(r.max.x - 70.0, r.min.y + 6.0), pos2(r.max.x - 6.0, r.max.y)));
     let mut builder = egui::UiBuilder::new().max_rect(end);
     if rtl {
         builder = builder.layout(egui::Layout::right_to_left(egui::Align::Min));
     }
     let mut child = ui.new_child(builder);
-    if crate::widgets::button(&mut child, tr("Update"), true, true).clicked()
+    if crate::widgets::button(&mut child, if open { tr("Close") } else { tr("Review") }, true, true).clicked() {
+        open = !open;
+        ui.data_mut(|d| d.insert_temp(id, open));
+    }
+    open
+}
+
+fn review_id(uid: u64) -> Id {
+    Id::unique("asset_update_review").with(uid)
+}
+
+pub(crate) fn open_update_review(app: &mut FigApp) {
+    if let (Ok(ds), Some(ctx)) = (app.session.ds(), &app.ui_context) {
+        ctx.data_mut(|d| d.insert_temp(review_id(ds.uid), true));
+        app.ui.left_tab = crate::LeftTab::Assets;
+        app.ui.open_left_panel();
+        app.ui.libraries = false;
+        app.ui.design_map = false;
+    }
+}
+
+fn update_review(app: &mut FigApp, ui: &mut Ui, listing: &Listing, id: Id, releases: &BTreeMap<String, String>) {
+    let Ok(doc) = app.session.doc() else { return };
+    for (path, lib) in &listing.pending {
+        let m = &lib.manifest;
+        ui.group(|ui| {
+            let twins: Vec<_> = library::listed_links(doc)
+                .filter(|l| {
+                    let cached = app.session.libraries.cached(&l.path).and_then(Result::ok).filter(|lib| lib.manifest.id == l.id);
+                    let name = cached.map_or(&l.name, |lib| &lib.manifest.name);
+                    l.id != m.id && *name == m.name
+                })
+                .map(|l| shown_path(&l.path))
+                .collect();
+            let name = library_label(&m.name, path, &twins);
+            ui.strong(trf("{name} v{version}", &[("name", &name), ("version", &m.version)]));
+            if !m.description.is_empty() {
+                ui.add(egui::Label::new(m.description.as_str()).wrap());
+            }
+        });
+    }
+    // A refresh between pointer down and release requires a click on the new review.
+    if ui.push_id(releases, |ui| crate::widgets::button(ui, tr("Update"), true, true)).inner.clicked()
         && !crate::menus::dev_mode_refuses(app, "library.acceptUpdates")
-        && let Some(v) = app.run("library.acceptUpdates", json!({}))
+        && let Some(v) = app.run("library.acceptUpdates", json!({"ids": releases}))
     {
         let (c, s) = (v["components"].as_u64().unwrap_or(0), v["styles"].as_u64().unwrap_or(0));
         let (c, s) = (trn("{n} components", c as usize, &[]), trn("{n} styles", s as usize, &[]));
+        ui.data_mut(|d| d.remove::<bool>(id));
         app.toast(trf("Updated {components} and {styles}", &[("components", &c), ("styles", &s)]));
     }
 }
@@ -1080,8 +1130,24 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
             l
         }
     };
-    if listing.updates > 0 {
-        updates_banner(app, ui, w, listing.updates);
+    let review_id = review_id(uid);
+    if listing.updates > 0 && updates_banner(ui, w, listing.updates, review_id) {
+        let releases = listing.releases.get_or_init(|| {
+            listing
+                .pending
+                .iter()
+                .map(|(_, lib)| library::release_token(lib).map(|r| (lib.manifest.id.clone(), r)).map_err(|e| e.to_string()))
+                .collect()
+        });
+        match releases {
+            Ok(releases) => {
+                egui::ScrollArea::vertical().id_salt(review_id.with(releases)).show(ui, |ui| update_review(app, ui, &listing, review_id, releases));
+            }
+            Err(e) => {
+                ui.label(e);
+            }
+        }
+        return;
     }
     let mut thumbs: Thumbs = ui.data(|d| d.get_temp(Id::unique("asset_thumbs"))).unwrap_or_default();
     if thumbs.local_uid != uid {
@@ -1681,8 +1747,10 @@ fn with_inserted(used: String, n: u64) -> String {
 fn asset_rows(ui: &mut Ui, w: f32, id: Id, v: &Value, kind: &str, rows: usize) {
     let actions = v["assetActionsKnown"].as_bool().unwrap_or(false);
     for (i, a) in v[kind].as_array().into_iter().flatten().take(rows).enumerate() {
-        let (n, f) = (a["layers"].as_u64().unwrap_or(0), a["files"].as_u64().unwrap_or(0));
-        let counts = trf("{instances} in {files}", &[("instances", &trn("{n} layers", n as usize, &[])), ("files", &files_n(f))]);
+        let counts = match (a["layers"].as_u64(), a["files"].as_u64()) {
+            (Some(n), Some(f)) => trf("{instances} in {files}", &[("instances", &trn("{n} layers", n as usize, &[])), ("files", &files_n(f))]),
+            _ => tr("Usage unavailable").to_owned(),
+        };
         let counts = with_detached(true, with_inserted(counts, a["insertions"].as_u64().unwrap_or(0)), a["detachments"].as_u64().unwrap_or(0));
         let name = match (a["name"].as_str(), a["collection"].as_str()) {
             (Some(mode), Some(collection)) if kind == "modes" => trf("{collection} · {mode}", &[("collection", &collection), ("mode", &mode)]),
@@ -1750,21 +1818,24 @@ pub(crate) fn period_totals(v: &Value, kind: &str) -> Option<(u64, u64)> {
 }
 
 /// Which list Show usage shows: `components`, `styles`, `variables` or `modes` (a choice kept with
-/// the answer's `id`), `None` for nothing to list. A server from before style and variable reports
-/// shows just components, and says so.
+/// the answer's `id`). Without asset reporting, offer the kinds with an inventory.
 fn usage_kind(ui: &mut Ui, w: f32, id: Id, v: &Value) -> Option<&'static str> {
     const KINDS: [(&str, &str); 4] = [("components", "Components"), ("styles", "Styles"), ("variables", "Variables"), ("modes", "Variable modes")];
-    if v["assetsKnown"].as_bool() != Some(true) {
+    let known = v["assetsKnown"].as_bool() == Some(true);
+    let available = |kind: &str| known || kind == "components" || (kind != "modes" && v[kind].as_array().is_some_and(|rows| !rows.is_empty()));
+    if !known {
         hint(ui, tr("This server doesn't count styles and variables"));
-        return Some(KINDS[0].0);
+        if !KINDS[1..].iter().any(|k| available(k.0)) {
+            return Some(KINDS[0].0);
+        }
     }
     let id = id.with("kind");
-    let mut at = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0);
+    let mut at = ui.data(|d| d.get_temp::<usize>(id)).filter(|&i| KINDS.get(i).is_some_and(|k| available(k.0))).unwrap_or(0);
     start_row(ui, |ui| {
         let chosen = KINDS.get(at).map_or("", |k| tr(k.1));
         let resp = crate::widgets::dropdown(ui, chosen, w - PAD * 2.0, None);
         crate::right::menu_popup(&resp).width(w - PAD * 2.0).show(|ui| {
-            for (i, k) in KINDS.iter().enumerate() {
+            for (i, k) in KINDS.iter().enumerate().filter(|(_, k)| available(k.0)) {
                 if crate::right::menu_item(ui, tr(k.1), "") {
                     at = i;
                     ui.close();
@@ -1785,6 +1856,18 @@ fn usage_row(ui: &mut Ui, w: f32, name: &str, counts: &str) {
     crate::bidi::paint_name_from(ui.painter(), pos2(x, r.min.y + 10.0), rtl, name, regular(11.0), t.text, w - PAD * 2.0);
     let counts = crate::widgets::elide_font(ui, counts, w - PAD * 2.0, regular(10.0));
     ui.painter().text(pos2(x, r.min.y + 25.0), start_align(rtl), counts, regular(10.0), t.text_secondary);
+}
+
+/// Choose an enabled replacement for a listed or missing source.
+fn swap_menu(anchor: &egui::Response, doc: &Document, from: &str, swap: &mut Option<(String, String)>) {
+    crate::right::menu_popup(anchor).show(|ui| {
+        for other in doc.libraries.enabled.iter().filter(|o| o.id != from) {
+            if crate::right::menu_item(ui, &trf("Swap to {name}", &[("name", &other.name)]), "") {
+                *swap = Some((from.to_owned(), other.id.clone()));
+                ui.close();
+            }
+        }
+    });
 }
 
 /// Compare libraries: the components inserted from two of this file's team libraries week by week
@@ -1856,15 +1939,27 @@ pub(crate) fn compare_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Doc
     if two && (ask || period.is_some()) {
         request_comparison(app, ui.ctx(), document, result_id, sources.map(|(id, path)| (id.clone(), path.clone())), period.unwrap_or(days), now);
     }
-    match shown {
-        Some(pair) => compare_answer(ui, w, result_id, &pair.answers, pair.end, picks.map(|i| labels[i].as_str())),
-        None => ui.add_space(8.0),
+    if let Some(pair) = shown {
+        // Keep the same region while this result stays on screen. Returning to a cached
+        // result after its region disappeared must not announce it a second time.
+        let frame = ui.ctx().cumulative_frame_nr();
+        let first = *pair.first_shown.get_or_init(|| frame);
+        let ready_id = result_id.with(("ready", first));
+        let ready = (first == frame || ui.ctx().read_response(ready_id).is_some())
+            .then(|| ui.interact(Rect::from_min_size(ui.cursor().min, egui::Vec2::ZERO), ready_id, Sense::hover()));
+        let outcome = compare_answer(ui, w, result_id, &pair.answers, pair.end, picks.map(|i| labels[i].as_str()));
+        if let Some(ready) = ready {
+            crate::a11y::announce(&ready, &outcome);
+        }
+    } else {
+        ui.add_space(8.0);
     }
 }
 
 struct Comparison {
     answers: [Value; 2],
     end: u64,
+    first_shown: OnceLock<u64>,
 }
 
 fn request_comparison(app: &mut FigApp, ctx: &egui::Context, document: u64, result_id: Id, sources: [(String, String); 2], days: u64, end: u64) {
@@ -1881,7 +1976,7 @@ fn request_comparison(app: &mut FigApp, ctx: &egui::Context, document: u64, resu
         app.session.active = index;
         let both: crate::Done = Box::new(move |app, ctx, b| {
             if source(app).is_some() {
-                ctx.data_mut(|d| d.insert_temp(result_id, Arc::new(Comparison { answers: [a, b], end })));
+                ctx.data_mut(|d| d.insert_temp(result_id, Arc::new(Comparison { answers: [a, b], end, first_shown: OnceLock::new() })));
             }
         });
         app.run_background(ctx, USAGE, json!({"library": second, "days": days}), both);
@@ -1892,17 +1987,19 @@ fn request_comparison(app: &mut FigApp, ctx: &egui::Context, document: u64, resu
 
 /// Compare libraries' answer: each library's insertions in the period, then a row a week, the
 /// latest first, with each library's count in its own column (the choice of all rows kept with `id`).
-pub(crate) fn compare_answer(ui: &mut Ui, w: f32, id: Id, pair: &[Value; 2], end: u64, names: [&str; 2]) {
-    let mut counted = true;
+/// Returns the outcome to announce when the replies arrive.
+pub(crate) fn compare_answer(ui: &mut Ui, w: f32, id: Id, pair: &[Value; 2], end: u64, names: [&str; 2]) -> String {
+    let mut unavailable = Vec::new();
     for (v, name) in pair.iter().zip(names) {
         if v["actionsKnown"].as_bool() != Some(true) {
-            hint(ui, &trf("{name}: this server doesn't count insertions", &[("name", &name)]));
-            counted = false;
+            let message = trf("{name}: this server doesn't count insertions", &[("name", &name)]);
+            hint(ui, &message);
+            unavailable.push(message);
         }
     }
-    if !counted {
+    if !unavailable.is_empty() {
         ui.add_space(8.0);
-        return;
+        return unavailable.join("\n");
     }
     let days = pair[0]["days"].as_u64().unwrap_or(USAGE_PERIODS[0].0);
     let label = USAGE_PERIODS.iter().find(|p| p.0 == days).map_or(USAGE_PERIODS[0].2, |p| p.2);
@@ -1911,8 +2008,9 @@ pub(crate) fn compare_answer(ui: &mut Ui, w: f32, id: Id, pair: &[Value; 2], end
     let shared = compared_weeks(&pair[0], &pair[1]);
     let weeks = &shared[..shared.partition_point(|(week, _, _)| *week <= end)];
     if weeks.is_empty() {
-        hint(ui, tr("No shared weeks to compare"));
-        return;
+        let message = tr("No shared weeks to compare");
+        hint(ui, message);
+        return message.to_owned();
     }
     if weeks.len() < shared.len() || pair[0]["periodWeeks"] != pair[1]["periodWeeks"] {
         hint(ui, tr("Totals include only weeks covered by both libraries"));
@@ -1920,7 +2018,14 @@ pub(crate) fn compare_answer(ui: &mut Ui, w: f32, id: Id, pair: &[Value; 2], end
     for (total, name) in [weeks.iter().map(|w| w.1).sum(), weeks.iter().map(|w| w.2).sum()].into_iter().zip(names) {
         hint(ui, &trf("{name}: {counts}", &[("name", &name), ("counts", &inserted_n(total))]));
     }
-    compare_row(ui, w, [tr("Week of"), names[0], names[1]], true);
+    let fit = |name: &str| crate::widgets::elide_font(ui, name, compare_col(w) - 6.0, semibold(10.0));
+    let heads = column_names(names, fit);
+    let cut = heads.iter().zip(names).any(|(head, name)| fit(head) != name);
+    let mut head = compare_row(ui, w, [tr("Week of"), &heads[0], &heads[1]], true);
+    if cut {
+        head = head.on_hover_text(format!("{}\n{}", names[0], names[1]));
+    }
+    crate::a11y::label(&head, &[tr("Week of"), names[0], names[1]].join(" · "));
     let all_id = id.with("all");
     let all = ui.data(|d| d.get_temp::<bool>(all_id)).unwrap_or(false);
     for (start, a, b) in weeks.iter().rev().take(if all { usize::MAX } else { USAGE_ROWS }) {
@@ -1934,6 +2039,7 @@ pub(crate) fn compare_answer(ui: &mut Ui, w: f32, id: Id, pair: &[Value; 2], end
     }
     show_all(ui, all_id, all, weeks.len());
     ui.add_space(8.0);
+    tr("Comparison ready").to_owned()
 }
 
 /// Only compare weeks covered by both responses. Older responses establish coverage
@@ -1946,20 +2052,43 @@ pub(crate) fn compared_weeks(a: &Value, b: &Value) -> Vec<(u64, u64, u64)> {
     counts(a).into_iter().filter_map(|(date, left)| Some((date, left, *right.get(&date)?))).collect()
 }
 
+/// The two library columns' headings: their names, unless both would show the same once cut to
+/// fit (`fit`); then each from the word where they start to differ ("…v2", "…v3"), or from the
+/// character when that word is too long to show it, the full names a hover away.
+pub(crate) fn column_names(names: [&str; 2], fit: impl Fn(&str) -> String) -> [String; 2] {
+    let distinct = |heads: &[String; 2]| fit(&heads[0]) != fit(&heads[1]);
+    let whole = names.map(str::to_owned);
+    if distinct(&whole) {
+        return whole;
+    }
+    // The names agree up to here, so it is a character boundary in both.
+    let differ = names[0].char_indices().zip(names[1].chars()).find(|((_, a), b)| a != b).map_or(names[0].len().min(names[1].len()), |((i, _), _)| i);
+    let from = |at: usize| {
+        names.map(|name| match &name[at..] {
+            rest if at > 0 && !rest.is_empty() => format!("…{rest}"),
+            _ => name.to_owned(),
+        })
+    };
+    let by_word = from(names[0][..differ].trim_end_matches(|c: char| !c.is_whitespace()).len());
+    if distinct(&by_word) { by_word } else { from(differ) }
+}
+
+/// The width of a Compare libraries column in a row `w` wide.
+fn compare_col(w: f32) -> f32 {
+    (w - PAD * 2.0) / 3.0
+}
+
 /// A Compare libraries row: three columns, the week and each library's count (`head`: their titles).
 fn compare_row(ui: &mut Ui, w: f32, cells: [&str; 3], head: bool) -> egui::Response {
     let t = Tokens::get(ui.ctx());
     let (r, resp) = ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
     let rtl = rtl(ui);
-    let col = (w - PAD * 2.0) / 3.0;
+    let col = compare_col(w);
     let (font, color) = if head { (semibold(10.0), t.text_secondary) } else { (regular(10.0), t.text) };
     for (i, cell) in cells.iter().enumerate() {
         let x = flip_x(rtl, r, r.min.x + PAD + col * i as f32);
         let shown = crate::widgets::elide_font(ui, cell, col - 6.0, font.clone());
         ui.painter().text(pos2(x, r.center().y), start_align(rtl), shown, font.clone(), color);
-    }
-    if head {
-        crate::a11y::label(&resp, &cells.join(" · "));
     }
     resp
 }
@@ -2030,13 +2159,21 @@ fn enabled_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
                 ui.painter().rect_filled(sw, CornerRadius::same(5), t.hover);
             }
             icons::paint(ui.painter(), crate::widgets::icon_glyph_rect(sw), Icon::Swap, t.icon);
-            crate::right::menu_popup(&sr).show(|ui| {
-                for other in doc.libraries.enabled.iter().filter(|o| o.id != l.id) {
-                    if crate::right::menu_item(ui, &trf("Swap to {name}", &[("name", &other.name)]), "") {
-                        swap = Some((l.id.clone(), other.id.clone()));
-                        ui.close();
-                    }
-                }
+            swap_menu(&sr, doc, &l.id, &mut swap);
+        }
+    }
+    let mut missing = figcraft_engine::library_swap::missing_libraries(doc).peekable();
+    if missing.peek().is_some() {
+        title(ui, w, tr("Missing libraries"));
+    }
+    for (id, assets) in missing {
+        hint(ui, id);
+        let labels: Vec<_> = assets.iter().map(|a| trf("{kind} {name}", &[("kind", &tr(a.kind)), ("name", &a.name)])).collect();
+        hint(ui, &labels.join(", "));
+        if !doc.libraries.enabled.is_empty() {
+            ui.push_id(id, |ui| {
+                let anchor = start_row(ui, |ui| crate::widgets::button(ui, tr("Swap library"), false, true));
+                swap_menu(&anchor, doc, id, &mut swap);
             });
         }
     }
@@ -2800,6 +2937,50 @@ mod tests {
         assert!(label.galley.rows.len() > 1 && !label.galley.elided);
         let right = u.app.canvas.rect.left();
         assert!(label.pos.x >= right - crate::PANEL_DEFAULT && label.pos.x + label.galley.size().x <= right);
+    }
+
+    #[test]
+    fn missing_library_can_swap_to_the_only_enabled_library() {
+        use crate::export_preview_tests::{click, labelled};
+
+        let dir = std::env::temp_dir().join(format!("figcraft-assets-recovery-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::new();
+        for title in ["Original", "Replacement"] {
+            let path = dir.join(format!("{title}.figcraft"));
+            let mut kit = Session::new();
+            ok(&mut kit, "file.rename", json!({"name": title}));
+            component(&mut kit, "Button", "");
+            if title == "Original" {
+                component(&mut kit, "Card", "");
+            }
+            let id = ok(&mut kit, "library.publish", json!({}))["id"].clone();
+            ok(&mut kit, "file.saveAs", json!({"path": path}));
+            ok(&mut s, "library.add", json!({"path": path}));
+            if title == "Original" {
+                for name in ["Button", "Card"] {
+                    ok(&mut s, "library.place", json!({"library": id, "component": name}));
+                }
+                ok(&mut s, "library.remove", json!({"id": id}));
+                let design = dir.join("design.figcraft");
+                ok(&mut s, "file.saveAs", json!({"path": design}));
+                s = Session::empty();
+                ok(&mut s, "file.open", json!({"path": design}));
+            }
+        }
+        let before = s.doc().unwrap().libraries.clone();
+        let mut u = Ui::new(s);
+        u.app.ui.left_tab = crate::LeftTab::Assets;
+        u.app.ui.libraries = true;
+        let at = |u: &mut Ui, label: &str| labelled(u).into_iter().find(|(text, _)| text == label).unwrap_or_else(|| panic!("missing {label}")).1;
+        let button = at(&mut u, "Swap library");
+        click(&mut u, button);
+        let target = at(&mut u, "Swap to Replacement");
+        click(&mut u, target);
+        at(&mut u, "Component Card");
+        u.app.session.undo().unwrap();
+        assert_eq!(u.app.session.doc().unwrap().libraries, before);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

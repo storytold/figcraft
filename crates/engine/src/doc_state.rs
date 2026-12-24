@@ -167,9 +167,19 @@ pub struct History {
     pub(crate) group_step: Option<usize>,
 }
 
+/// A control's tentative edit, which a second click can discard.
+#[derive(Clone, Debug)]
+pub struct ControlClick {
+    pub id: u64,
+    pub released: bool,
+    pub(crate) previous_command: Option<(String, serde_json::Value)>,
+}
+
 /// An in-progress gesture: the document before it started, so previews re-apply from scratch.
 #[derive(Clone, Debug)]
 pub struct Interaction {
+    /// The control awaiting the second click of a double-click. Another edit or Undo commits the first.
+    pub control_click: Option<ControlClick>,
     pub label: String,
     pub doc: Arc<Document>,
     pub selection: Vec<NodeId>,
@@ -248,8 +258,8 @@ pub struct DocState {
     /// font instance, a dragged axis slider): `doc` shows the preview until [`textpreview::end`] puts this back.
     pub text_preview: Option<Arc<Document>>,
     /// The document as of the last version saved or restored (none yet): autosaves, restores and
-    /// merges only add a checkpoint for changes since.
-    checkpoint: Option<Arc<Document>>,
+    /// merges only add a checkpoint for changes since. With the id of the version that holds it.
+    checkpoint: Option<(String, Arc<Document>)>,
     /// Dev Mode focus view: the frame or section shown alone on the canvas (see [`Self::focused`]).
     pub focus: Option<NodeId>,
     /// Canvas position before entering focus view, kept across steps.
@@ -316,6 +326,11 @@ pub(crate) const ENDS_PREVIEW: &[&str] =
 static NEXT_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl DocState {
+    /// Whether a control has a released click waiting for its double-click.
+    pub(crate) fn has_pending_click(&self) -> bool {
+        self.interaction.as_ref().and_then(|edit| edit.control_click.as_ref()).is_some_and(|click| click.released)
+    }
+
     pub fn new(mut doc: Document, path: Option<String>) -> Self {
         if doc.pages.is_empty() {
             doc.repair();
@@ -433,7 +448,7 @@ impl DocState {
             Ok(())
         };
         pin_doc(&mut self.saved_doc)?;
-        if let Some(c) = self.checkpoint.as_mut() {
+        if let Some((_, c)) = self.checkpoint.as_mut() {
             pin_doc(c)?;
         }
         for e in &mut self.history.undo {
@@ -496,12 +511,21 @@ impl DocState {
     pub fn changed_since_checkpoint(&self) -> bool {
         let doc = self.preview.as_ref().map_or(&self.doc, |p| &p.doc);
         // Normalising after a command can copy a document without changing it: compare contents then.
-        self.checkpoint.as_ref().is_none_or(|c| !Arc::ptr_eq(doc, c) && **doc != **c)
+        self.checkpoint.as_ref().is_none_or(|(_, c)| !Arc::ptr_eq(doc, c) && **doc != **c)
     }
 
-    /// Note that a version of the current document was just saved (or restored).
-    pub(crate) fn mark_checkpoint(&mut self) {
-        self.checkpoint = Some(self.doc.clone());
+    /// The document as it is now is held by a version still in the history (not deleted since).
+    pub(crate) fn current_version(&self) -> Option<&figcraft_format::Version> {
+        let (id, _) = self.checkpoint.as_ref()?;
+        if self.changed_since_checkpoint() {
+            return None;
+        }
+        self.versions.iter().find(|v| v.id == *id)
+    }
+
+    /// Note that version `id` of the current document was just saved (or restored).
+    pub(crate) fn mark_checkpoint(&mut self, id: String) {
+        self.checkpoint = Some((id, self.doc.clone()));
     }
 
     /// Push a snapshot undo step: the document was `before` (shown with `selection` on `page`).

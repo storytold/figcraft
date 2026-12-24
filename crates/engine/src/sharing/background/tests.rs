@@ -309,8 +309,11 @@ fn a_usage_query_keeps_a_newer_library_cached_while_it_waited() {
         wire.lock().unwrap().library = Some(older.clone());
         s.execute("library.add", &json!({"path": LINK})).unwrap();
         assert_eq!(s.start_background("library.usage", json!({"library": LINK})).unwrap(), None);
-        let (job, req) = wire.lock().unwrap().out.pop().unwrap();
-        assert!(matches!(req, NetRequest::Library { req: LibraryReq::Fetch { .. }, .. }));
+        // The usage reports come first; the inventory fetch follows them.
+        while !matches!(wire.lock().unwrap().out.last(), Some((_, NetRequest::Library { req: LibraryReq::Fetch { .. }, .. }))) {
+            assert!(answer(&mut s, &wire) > 0);
+        }
+        let (job, _) = wire.lock().unwrap().out.pop().unwrap();
         // Another operation caches the newer publication before the fetch's reply arrives.
         s.libraries.insert(LINK, Ok(newer.clone()));
         wire.lock().unwrap().answers.push(Event::Net { job, reply: Box::new(NetReply::Library(Ok(reply.clone()))) });

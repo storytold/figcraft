@@ -22,7 +22,7 @@ use figcraft_doc::{
 };
 use serde_json::Value;
 
-use crate::components::{holds_content, inside_instance, path_map};
+use crate::components::{holds_content, inside_instance, path_map, slot_scope};
 use crate::params::id_of;
 use crate::{EngineError, Result};
 
@@ -126,10 +126,12 @@ fn no_library_assets(doc: &Document) -> bool {
 
 /// The layers under `roots` (themselves included) that belong to no instance, as
 /// [`inside_instance`] decides: an instance is one, the layers in it aren't, except the content
-/// a slot of it holds, which stands alone. A root inside an instance counts nothing of its own.
+/// a slot of it holds, which stands alone. A root inside an instance counts nothing of its own,
+/// unless it lies in a slot: the slot takes it as its own content once the command ends.
 fn own_layers(doc: &Document, roots: &[NodeId]) -> Vec<NodeId> {
+    let in_slot = |r: NodeId| doc.node(r).and_then(|n| n.parent).is_some_and(|p| slot_scope(doc, p).is_some());
     let mut out = Vec::new();
-    let mut stack: Vec<(NodeId, bool)> = roots.iter().map(|r| (*r, inside_instance(doc, *r))).collect();
+    let mut stack: Vec<(NodeId, bool)> = roots.iter().map(|r| (*r, inside_instance(doc, *r) && !in_slot(*r))).collect();
     while let Some((id, in_instance)) = stack.pop() {
         let Some(n) = doc.node(id) else { continue };
         if !in_instance {
@@ -180,8 +182,8 @@ pub(crate) fn counting_links<T>(s: &mut crate::Session, detach: bool, edit: impl
 /// duplicated) and in what they hold as inserted, and the library styles, variables and variable
 /// modes of the rest, for the libraries' analytics. An instance inside another instance is part
 /// of it and isn't counted on its own, and what an instance uses is counted as the instance alone
-/// (with the modes it sets itself); the content a slot holds stands alone and counts, and copies
-/// made inside an instance count nothing, as in [`own_layers`].
+/// (with the modes it sets itself); the content a slot holds or is given stands alone and
+/// counts, and copies made elsewhere inside an instance count nothing, as in [`own_layers`].
 pub(crate) fn count_inserted(doc: &mut Document, roots: &[NodeId]) {
     if doc.libraries.components.is_empty() && no_library_assets(doc) {
         return;
@@ -190,8 +192,7 @@ pub(crate) fn count_inserted(doc: &mut Document, roots: &[NodeId]) {
     let mut assets = Vec::new();
     for n in own_layers(doc, roots).into_iter().filter_map(|id| doc.node(id)) {
         if let NodeKind::Instance { component, .. } = n.kind {
-            let root = asset_root(doc, component);
-            found.extend(doc.libraries.components.iter().find(|r| Some(r.root) == root).map(|r| (r.library.clone(), r.key)));
+            found.extend(library_component(doc, component));
         }
         assets.extend(library_keys(doc, n));
     }
@@ -200,6 +201,46 @@ pub(crate) fn count_inserted(doc: &mut Document, roots: &[NodeId]) {
     }
     for (library, key) in assets {
         doc.libraries_mut().count_asset(&library, &key, false, 1);
+    }
+}
+
+/// Credit instances moved into an instance slot. Content in a slot carried along with the
+/// moved layers stays in its original slot.
+pub(crate) fn count_slot_entries(doc: &mut Document, before: &Document, roots: &[NodeId]) {
+    if doc.libraries.components.is_empty() {
+        return;
+    }
+    let slot = |d: &Document, id| d.node(id)?.parent.and_then(|p| slot_scope(d, p));
+    for &root in roots {
+        if doc.node(root).and_then(|n| n.parent) == before.node(root).and_then(|n| n.parent) {
+            continue;
+        }
+        let Some(dest) = slot(doc, root) else { continue };
+        if slot(before, root) == Some(dest) || crate::components::owning_instance(doc, dest).is_none() {
+            continue;
+        }
+        for id in own_layers(doc, &[root]) {
+            if let Some(NodeKind::Instance { component, .. }) = doc.node(id).map(|n| &n.kind)
+                && slot(doc, id) == Some(dest)
+            {
+                count_component_inserted(doc, *component);
+            }
+        }
+    }
+}
+
+/// The library and key of the library component that `component` (a library copy's main, or a
+/// component inside one) belongs to; `None` for a local component.
+fn library_component(doc: &Document, component: NodeId) -> Option<(String, NodeId)> {
+    let root = asset_root(doc, component);
+    doc.libraries.components.iter().find(|r| Some(r.root) == root).map(|r| (r.library.clone(), r.key))
+}
+
+/// Count one insert of main component `component` when it is a library component (an instance
+/// swapped to it, or a new one in a slot), for the libraries' analytics; nothing else is new.
+pub(crate) fn count_component_inserted(doc: &mut Document, component: NodeId) {
+    if let Some((library, key)) = library_component(doc, component) {
+        doc.libraries_mut().count_insert(&library, key);
     }
 }
 
@@ -377,7 +418,7 @@ pub fn default_selection(doc: &Document, prev: Option<&LibraryManifest>) -> Sele
 }
 
 /// `seeds` (variable ids) and every variable they alias or calculate from, transitively, by id.
-fn alias_closure(vars: &Variables, seeds: impl IntoIterator<Item = VariableId>) -> BTreeSet<VariableId> {
+pub(crate) fn alias_closure(vars: &Variables, seeds: impl IntoIterator<Item = VariableId>) -> BTreeSet<VariableId> {
     let mut out = BTreeSet::new();
     let mut stack: Vec<VariableId> = seeds.into_iter().collect();
     if stack.is_empty() {
@@ -625,6 +666,28 @@ pub fn publish(doc: &Document, prev: Option<&PublishedLibrary>, sel: &Selection,
         return Err(disabled(cmd, format!("no changes to publish since version {}", p.manifest.version)));
     }
     Ok(PublishedLibrary { manifest, doc: Arc::new(snap) })
+}
+
+/// Identity of the snapshot being reviewed. Publishing builds a fresh Library page, whose
+/// generation survives saving and cannot be rewound by undo. Older snapshots lack generation
+/// tokens, so identify those by their manifest, document and image contents.
+pub fn release_token(lib: &PublishedLibrary) -> Result<String> {
+    if let Some(page) = lib.doc.pages.first().and_then(|p| lib.doc.node(*p))
+        && !page.guid.is_zero()
+    {
+        return Ok(format!("{}-{}", lib.manifest.version, page.guid));
+    }
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    serde_json::to_writer(&mut hash, &lib.manifest).map_err(|e| EngineError::Other(e.to_string()))?;
+    figcraft_format::write_json(&lib.doc, &mut hash).map_err(|e| EngineError::Other(e.to_string()))?;
+    for image in lib.doc.images.values() {
+        hash.update(image.byte_len().to_le_bytes());
+        if !image.stream_to(&mut hash).map_err(|e| EngineError::Other(e.to_string()))? {
+            return Err(EngineError::Other("library image unavailable".into()));
+        }
+    }
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 pub(crate) use crate::file_access::Stamp;

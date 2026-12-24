@@ -337,7 +337,7 @@ fn write(app: &mut FigApp, target: &PickerTarget, paint: &Paint, live: bool) {
         let _ = app.session.begin_interaction("Color");
     }
     if let Err(e) = app.session.execute(cmd, &params) {
-        app.toast(e.to_string());
+        app.toast_engine(&e);
     } else if let PickerTarget::OverlayBackground { slot, .. } = target
         && let Some(result) = OverlayOwner::for_slot(app, slot)
         && let Some(PickerTarget::OverlayBackground { owner, .. }) = &mut app.ui.picker
@@ -1167,7 +1167,47 @@ fn image_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &
             ui.painter().text(at, widgets::start_align(rtl), tr(label), regular(11.0), t.text);
             let mut v = val;
             let r = ui.add(egui::Slider::new(&mut v, -1.0..=1.0).show_value(false));
-            if r.changed() {
+            let primary = egui::PointerButton::Primary;
+            // Keep the slider's drag capture from the press, even when the first move and release share a frame.
+            // A release and another press in one frame can also leave the same drag active.
+            let click =
+                ui.input(|i| i.pointer.button_clicked(primary)) && (r.drag_stopped() || (!r.drag_started() && ui.ctx().dragged_id() == Some(r.id)));
+            // egui counts clicks across buttons. Only a primary click on this slider can
+            // continue its pending interaction, including when the first click hit the thumb.
+            let owned = |app: &FigApp| {
+                app.session
+                    .ds()
+                    .ok()
+                    .and_then(|d| d.interaction.as_ref()?.control_click.as_ref())
+                    .filter(|edit| edit.id == r.id.value())
+                    .map(|edit| edit.released)
+            };
+            let pending = owned(app) == Some(true);
+            // A recent click elsewhere can make egui count this slider's second click as a triple.
+            let reset = pending && click && ui.input(|i| i.pointer.button_double_clicked(primary) || i.pointer.button_triple_clicked(primary));
+            if reset {
+                // The first track click may have detached a paint style. Reset from the original paint.
+                let _ = app.session.cancel_interaction();
+                let Some(original) = current_paint(app, target) else { return };
+                *paint = original;
+                let PaintKind::Image(original) = &paint.kind else { return };
+                img = original.clone();
+                v = 0.0;
+            } else if pending && r.is_pointer_button_down_on() && ui.input(|i| i.pointer.could_any_button_be_click()) {
+                // Wait until this second press becomes a click or an independent drag.
+                v = val;
+            }
+            let live = r.is_pointer_button_down_on() || r.dragged() || r.drag_stopped() || click;
+            if !reset && (click || (live && v != val)) {
+                if app.session.ds().is_ok_and(|d| d.interaction.as_ref().is_some_and(|it| it.label == "Edit text")) {
+                    let _ = figcraft_engine::textedit::checkpoint(&mut app.session);
+                }
+                if !app.session.begin_control_click("Color", r.id.value()).unwrap_or(false) {
+                    return;
+                }
+            }
+            if reset || v != val {
+                let before = img.filters;
                 let f = &mut img.filters;
                 match label {
                     "Exposure" => f.exposure = v,
@@ -1178,12 +1218,24 @@ fn image_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &
                     "Highlights" => f.highlights = v,
                     _ => f.shadows = v,
                 }
-                paint.kind = PaintKind::Image(img.clone());
-                write(app, target, paint, !r.drag_stopped());
+                if img.filters != before {
+                    paint.kind = PaintKind::Image(img.clone());
+                    write(app, target, paint, live);
+                }
             }
-            if r.drag_stopped() {
+            if click && !reset {
+                if let Ok(d) = app.session.ds_mut()
+                    && let Some(edit) = d.interaction.as_mut().and_then(|it| it.control_click.as_mut())
+                {
+                    edit.released = true;
+                    app.canvas.click_pending_since = Some(ui.input(|i| i.time));
+                    ui.ctx().request_repaint();
+                }
+            } else if reset || (r.drag_stopped() && owned(app).is_some()) {
                 finish(app);
+                let _ = figcraft_engine::textedit::resume(&mut app.session);
             }
+            r.on_hover_text(tr("Double-click to reset this adjustment"));
         });
     }
 }

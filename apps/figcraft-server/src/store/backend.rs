@@ -251,7 +251,7 @@ impl Backend for Store {
             return failed(BUSY_ADMIN.into());
         }
         match req {
-            Admin::Publish { name, snapshot } => match self.publish(&name, &snapshot) {
+            Admin::Publish { name, snapshot } => match self.publish_snapshot(&name, std::borrow::Cow::Owned(snapshot)) {
                 Ok((file, edit, view)) => AdminReply::Published { file, edit, view }.into(),
                 Err(e) => failed(e),
             },
