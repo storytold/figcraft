@@ -129,7 +129,7 @@ fn after_a_conflict_nothing_is_saved_any_more() {
 /// What is kept in memory: name, file and stamp by key.
 type Docs = Rc<RefCell<HashMap<String, (String, Vec<u8>, Stamp)>>>;
 
-/// The stamp of a record from before there were any.
+/// The stamp of a record another page wrote without an id or a revision.
 const UNSTAMPED: Stamp = Stamp { id: None, revision: 0 };
 
 fn new_id() -> String {

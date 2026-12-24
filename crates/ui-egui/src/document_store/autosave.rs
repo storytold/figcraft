@@ -84,8 +84,8 @@ impl Changes {
 
 /// When to save, on a clock the caller gives (seconds, monotonic). Pure timing: it never sees the
 /// document or the store. One save comes due at a time; changes made while one runs wait for the next;
-/// a failed save puts its changes back and the next try waits 1 s, 2 s, 4 s … at most 30 s. After a
-/// conflict nothing is due any more.
+/// a failed save puts its changes back and the next try waits longer after each failure in a row
+/// ([`retry_delay`]). After a conflict nothing is due any more.
 #[derive(Debug, Default)]
 pub struct AutosavePolicy {
     unsaved: Option<Changes>,
@@ -154,7 +154,7 @@ impl AutosavePolicy {
     }
 
     /// How long from `now` until a save is due; `None` when nothing waits for the clock (all saved,
-    /// or a save is running).
+    /// a save is running, or a conflict ended saving).
     pub fn wait(&self, now: f64) -> Option<f64> {
         let at = match (self.unsaved, self.saving) {
             _ if self.conflict.is_some() => return None,

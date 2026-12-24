@@ -1137,7 +1137,6 @@ struct TabPaint<'a> {
     width: f32,
     /// [active, body hovered, close hovered, unsaved changes].
     state: [bool; 4],
-    /// It has a close button.
     closable: bool,
     /// In a live session: whether others get in.
     live: Option<bool>,

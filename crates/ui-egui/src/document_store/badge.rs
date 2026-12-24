@@ -31,8 +31,8 @@ pub(super) fn state_ink(t: &Tokens, state: SaveState) -> Color32 {
     text_ink(ink, t.tab_bar)
 }
 
-/// Show `state` in the tab strip's end. True when it was clicked, which only a conflict takes: its
-/// question ([`conflict_question`]) was put aside.
+/// Show `state` in the tab strip's end. True when it was clicked, which only a conflict takes: the
+/// click brings back its question ([`conflict_question`]) that was put aside.
 pub fn save_state_badge(ctx: &egui::Context, state: SaveState, mirrored: bool) -> bool {
     let t = Tokens::get(ctx);
     let text = state_text(state);
@@ -85,8 +85,7 @@ pub enum ConflictAnswer {
 }
 
 /// Ask what to do about a document another tab changed or removed. A removed one has no stored
-/// version to load: this tab may hold the only copy. It doesn't take the keyboard from what is being
-/// typed.
+/// version to load: this tab may hold the only copy.
 pub fn conflict_question(ctx: &egui::Context, what: Conflict) -> Option<ConflictAnswer> {
     let t = Tokens::get(ctx);
     let (mut open, mut answer) = (true, None);

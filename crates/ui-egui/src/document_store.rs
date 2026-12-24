@@ -122,7 +122,8 @@ pub trait DocumentStore {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stamp {
     /// The document's own, made up when it is first kept and never used again: one kept under the
-    /// key of a removed document is another document. `None` in a record from before there were ids.
+    /// key of a removed document is another document. `None` in a record another page wrote
+    /// without one.
     pub id: Option<String>,
     /// Each save counts one up from what is kept.
     pub revision: u64,
