@@ -411,7 +411,15 @@ impl DocumentAutosave {
     /// Hand the store what no save has taken yet, now, for a page about to go away.
     pub fn save_at_once(&mut self, now: f64) {
         if self.policy.waiting() {
-            self.save(now);
+            self.save(now, FileSnapshot::encode);
+        }
+    }
+
+    /// [`save_at_once`](Self::save_at_once) for a page that stopped on an error: the file is made
+    /// without drawing its thumbnail, as drawing may be what failed.
+    pub fn save_at_once_without_thumbnail(&mut self, now: f64) {
+        if self.policy.waiting() {
+            self.save(now, FileSnapshot::encode_without_thumbnail);
         }
     }
 
@@ -571,7 +579,11 @@ impl DocumentAutosave {
         Ok(Phase::Open { uid, seen, latest, saving: None, moving: false })
     }
 
-    fn follow(&mut self, s: &Session, now: f64) -> Option<f64> {
+    /// Note what changed in the document since it was last looked at, and start the save that is due.
+    /// [`frame`](Self::frame) does this too; call it again after the UI pass, so that an edit made in
+    /// it counts before the page can go away. Returns how long until the next frame is needed for the
+    /// document, as `frame` does.
+    pub fn follow(&mut self, s: &Session, now: f64) -> Option<f64> {
         let Phase::Open { uid, seen, latest, moving, .. } = &mut self.phase else { return None };
         let ds = s.docs.iter().find(|d| d.uid == *uid)?;
         let branches = branches_now(s, ds);
@@ -589,16 +601,16 @@ impl DocumentAutosave {
             *latest = snapshot(ds, branches);
         }
         if self.policy.due(now) {
-            self.save(now);
+            self.save(now, FileSnapshot::encode);
         }
         self.policy.wait(now)
     }
 
-    /// Start a save of the document as of its last change.
-    fn save(&mut self, now: f64) {
+    /// Start a save of the document as of its last change, its file made by `encode`.
+    fn save(&mut self, now: f64, encode: fn(&FileSnapshot) -> figcraft_engine::Result<Vec<u8>>) {
         let Phase::Open { latest, saving, .. } = &mut self.phase else { return };
         self.policy.started(now);
-        match latest.encode() {
+        match encode(latest) {
             Ok(bytes) => *saving = Some((self.store.save(&self.key, &self.name, bytes), latest.clone())),
             Err(e) => {
                 log::warn!("couldn't write the document's file ({e}); it stays unsaved and is tried again");

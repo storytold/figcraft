@@ -743,6 +743,22 @@ fn a_stored_version_that_would_not_open_in_full_leaves_the_document_open() {
 }
 
 #[test]
+fn a_page_that_stopped_saves_without_drawing_a_thumbnail() {
+    let has_thumbnail = |store: &MemoryStore| store.docs.borrow()["u/d"].1.windows(13).any(|w| w == b"thumbnail.png");
+    let store = MemoryStore::default();
+    let mut page = Page::open(&store);
+    page.run("node.create", json!({"type": "rectangle"}));
+    page.save();
+    assert!(has_thumbnail(&store));
+    page.add_page();
+    page.frame();
+    page.autosave.save_at_once_without_thumbnail(page.now);
+    page.answer();
+    assert!(page.autosave.stored() && !has_thumbnail(&store));
+    assert_eq!(store.pages_kept("u/d"), Some(2));
+}
+
+#[test]
 fn a_page_going_away_hands_over_what_is_not_stored_yet() {
     let store = MemoryStore::default();
     let mut page = Page::open(&store);

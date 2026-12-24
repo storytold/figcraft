@@ -110,6 +110,15 @@ impl FileSnapshot {
         self.encode_at(self.path.as_deref())
     }
 
+    /// [`encode`](Self::encode) for a program that is stopping on an error: nothing is drawn or
+    /// measured, as that may be what failed, so the file has no thumbnail and its font record stays
+    /// as it was.
+    pub fn encode_without_thumbnail(&self) -> Result<Vec<u8>> {
+        let mut doc = (*self.doc).clone();
+        doc.current_page = Some(crate::cmd::page::opening_choice(&doc).unwrap_or(self.page));
+        figcraft_format::save_bytes_with_history(&doc, None, &self.versions, &self.branches).map_err(|e| EngineError::Other(e.to_string()))
+    }
+
     /// [`encode`](Self::encode) for the file at `path`: library links also say where their
     /// files are from its folder.
     fn encode_at(&self, path: Option<&str>) -> Result<Vec<u8>> {
