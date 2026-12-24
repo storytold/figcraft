@@ -90,6 +90,7 @@ fn a_sets_usage_breaks_down_by_variant() {
     assert_eq!(set["instances"], 3);
     assert_eq!(set["variants"][0], json!({"id": removed, "name": null, "instances": 2}));
     assert_eq!(set["unknownVariantInstances"], 0);
+    assert_eq!(set["variantsComplete"], true, "every report has variant detail: the counts are exact");
 
     let legacy = Usage { file: "Legacy".into(), components: vec![(set_id, 3)] };
     let req = LibraryReq::Fetch { have: Some(2), usage: Some(legacy) };
@@ -99,6 +100,7 @@ fn a_sets_usage_breaks_down_by_variant() {
     assert_eq!(set["instances"], 6);
     assert_eq!(set["files"], 2);
     assert_eq!(set["unknownVariantInstances"], 3);
+    assert_eq!(set["variantsComplete"], false, "an aggregate-only report leaves the variant counts partial");
     assert_eq!(variants(&u).iter().map(|v| v.1).sum::<u64>(), 3);
 
     // A colleague publishes an unused variant while Ada has version two cached.
