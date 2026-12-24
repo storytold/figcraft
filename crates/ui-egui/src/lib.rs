@@ -30,6 +30,8 @@ mod control_async;
 mod design_paste;
 pub mod dialogs;
 pub mod framework;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod generate_vector;
 pub mod home;
 pub mod i18n;
 pub mod icons;
@@ -41,6 +43,8 @@ mod packed;
 pub mod pending_open;
 pub mod popover;
 pub mod present;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod rename_layers;
 pub mod restore;
 pub mod shortcuts;
 pub mod tabs;
@@ -51,6 +55,8 @@ pub mod view_only;
 pub mod widgets;
 pub mod windows;
 
+#[cfg(test)]
+mod accent_preferences_tests;
 #[cfg(test)]
 mod agent_roots_tests;
 #[cfg(test)]
@@ -65,6 +71,8 @@ mod board_connect_tests;
 mod board_fit_tests;
 #[cfg(test)]
 mod board_line_tests;
+#[cfg(test)]
+mod board_mention_ui_tests;
 #[cfg(test)]
 mod board_mind_layout_ui_tests;
 #[cfg(test)]
@@ -95,12 +103,20 @@ mod emoji_font_tests;
 mod eraser_bar_tests;
 #[cfg(test)]
 mod find_results_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod generate_vector_tests;
 #[cfg(test)]
 mod image_double_click_tests;
 #[cfg(test)]
 mod ink_bar_pens_tests;
 #[cfg(test)]
+mod point_accent_tests;
+#[cfg(test)]
 mod publish_withdraw_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod rename_layers_tests;
+#[cfg(test)]
+mod sandbox_unreadable_tests;
 #[cfg(test)]
 mod scrollbar_tests;
 #[cfg(test)]
@@ -116,6 +132,8 @@ mod a11y_tests;
 mod async_dialog_tests;
 #[cfg(test)]
 mod blend_preview_tests;
+#[cfg(test)]
+mod board_reading_order_tests;
 #[cfg(test)]
 mod bool_menu_icon_tests;
 #[cfg(test)]
@@ -213,6 +231,8 @@ mod frame_label_tests;
 #[cfg(test)]
 mod frame_new_from_selection_tests;
 #[cfg(test)]
+mod frame_preset_menu_tests;
+#[cfg(test)]
 mod gap_handle_tests;
 #[cfg(test)]
 mod glass_drag_tests;
@@ -275,7 +295,11 @@ mod layout_settings_tests;
 #[cfg(test)]
 mod library_beacon_tests;
 #[cfg(test)]
+mod library_compare_tests;
+#[cfg(test)]
 mod link_paste_tests;
+#[cfg(test)]
+mod linked_style_row_tests;
 #[cfg(test)]
 mod live_chat_tests;
 #[cfg(test)]
@@ -326,6 +350,8 @@ mod mind_paste_tests;
 mod mirror_tests;
 #[cfg(test)]
 mod missing_fonts_tests;
+#[cfg(test)]
+mod more_shapes_panel_tests;
 #[cfg(test)]
 mod motion_animation_tests;
 #[cfg(test)]
@@ -386,6 +412,8 @@ mod popover_tests;
 #[cfg(test)]
 mod popup_width_tests;
 #[cfg(test)]
+mod preferences_sections_tests;
+#[cfg(test)]
 mod present_copy_link_tests;
 #[cfg(test)]
 mod present_links_tests;
@@ -409,11 +437,15 @@ mod property_rows_tests;
 #[cfg(test)]
 mod proto_editor_tests;
 #[cfg(test)]
+mod proto_overlay_background_tests;
+#[cfg(test)]
 mod proto_reorder_tests;
 #[cfg(test)]
 mod proto_responsive_tests;
 #[cfg(test)]
 mod proto_variant_connect_tests;
+#[cfg(test)]
+mod range_fill_opacity_tests;
 #[cfg(test)]
 mod region_fill_rows_tests;
 #[cfg(test)]
@@ -449,11 +481,15 @@ mod stroke_row_tests;
 #[cfg(test)]
 mod stroke_settings_tests;
 #[cfg(test)]
+mod style_copy_tests;
+#[cfg(test)]
 mod style_folder_rename_tests;
 #[cfg(test)]
 mod style_props_tests;
 #[cfg(test)]
 mod tab_copy_id_tests;
+#[cfg(test)]
+mod tab_groups_tests;
 #[cfg(test)]
 mod table_paste_tests;
 #[cfg(test)]
@@ -482,6 +518,10 @@ mod usage_chart_tests;
 mod usage_summary_tests;
 #[cfg(test)]
 mod variable_picker_tests;
+#[cfg(test)]
+mod variables_calc_ui_tests;
+#[cfg(test)]
+mod variables_clipboard_tests;
 #[cfg(test)]
 mod variables_drag_tests;
 #[cfg(test)]
@@ -542,6 +582,7 @@ pub use canvas::board_bar;
 pub use canvas::board_connect;
 pub use canvas::board_facilitate;
 pub use canvas::board_fit;
+pub use canvas::board_mention;
 pub use canvas::comments;
 pub use canvas::cursors;
 pub use canvas::frame_add;
@@ -592,6 +633,7 @@ pub use panels::right;
 pub use panels::scale_panel;
 pub use panels::section_panel;
 pub use panels::selection_colors;
+pub use panels::shapes_panel;
 pub use panels::shortcuts_panel;
 pub use panels::typography;
 pub use panels::variable_ui;
@@ -675,6 +717,8 @@ pub struct UiState {
     pub right_width: f32,
     /// The right sidebar as drawn this frame, after fitting the window.
     pub right_panel_rect: Option<egui::Rect>,
+    /// The interaction editor beside the Prototype panel, when drawn this frame.
+    pub proto_editor_rect: Option<egui::Rect>,
     /// The layers the Design panel showed, and the pass it did, while one of its fields had the
     /// keyboard (see `design_selection`).
     pub field_selection: Option<(u64, Vec<figcraft_doc::NodeId>)>,
@@ -733,6 +777,8 @@ pub struct UiState {
     pub agent_settings: bool,
     /// A menu command that needs a value before the engine can run it.
     pub menu_input: Option<dialogs::MenuInput>,
+    /// The GIF being made a step a frame for a browser download (`menus::poll_gif_export`).
+    pub gif_export: Option<menus::GifDownload>,
     /// File ▸ Rename: the file name in the left panel starts its inline rename on the next frame.
     pub rename_file: bool,
     /// What the interface size drew last frame and whether the window held it back. Set by
@@ -878,6 +924,8 @@ pub struct UiState {
     pub stroke_settings_anchor: Option<f32>,
     /// The style picker shows colour styles as a grid of swatches.
     pub style_grid: bool,
+    /// Pasted style IDs by open document, for placement at the bottom of Local styles.
+    pasted_styles: std::collections::BTreeMap<u64, BTreeSet<String>>,
     /// Style folders closed in the style picker.
     pub style_folds: BTreeSet<String>,
     /// The live text preview the panels show (`text.preview`'s command and params) and the
@@ -905,6 +953,8 @@ pub struct UiState {
     /// on the right, the Design panel on the left, popovers beside it on its right.
     pub mirrored: bool,
     pub comments: comments::CommentUi,
+    /// The @mention picker while typing in board text.
+    pub board_mention: board_mention::BoardMentionPick,
     pub versions: versions::VersionUi,
     /// The branch review dialog, while open.
     pub branch_review: Option<branch_ui::ReviewView>,
@@ -983,6 +1033,7 @@ impl Default for UiState {
             left_width: PANEL_DEFAULT,
             right_width: PANEL_DEFAULT,
             right_panel_rect: None,
+            proto_editor_rect: None,
             field_selection: None,
             variant_value_edit: None,
             right_tab: RightTab::Design,
@@ -1015,6 +1066,7 @@ impl Default for UiState {
             preferences: false,
             agent_settings: false,
             menu_input: None,
+            gif_export: None,
             rename_file: false,
             ui_scale: ui_scale::plan(1.0, None, None),
             shortcuts_panel: false,
@@ -1092,6 +1144,7 @@ impl Default for UiState {
             stroke_settings_button: None,
             stroke_settings_anchor: None,
             style_grid: false,
+            pasted_styles: Default::default(),
             style_folds: BTreeSet::new(),
             text_preview: None,
             text_preview_wanted: false,
@@ -1106,6 +1159,7 @@ impl Default for UiState {
             narrow: false,
             mirrored: false,
             comments: comments::CommentUi::default(),
+            board_mention: board_mention::BoardMentionPick::default(),
             versions: versions::VersionUi::default(),
             branch_review: None,
             version_compare: None,
@@ -1205,6 +1259,9 @@ pub struct FigApp {
     restore: restore::Restore,
     /// Native dialogs complete asynchronously so their modal event loop never re-enters winit.
     pending_dialog: Option<PendingDialog>,
+    /// While a dialog's continuation runs with its pinned file put in front: the file the person
+    /// had in front ([`FigApp::poll_dialog`]).
+    pub(crate) dialog_front: Option<u64>,
     /// The latest UI context schedules the first poll and wakes the app when a dialog completes.
     ui_context: Option<egui::Context>,
     /// The automation roots the app was started with: every frame and control request runs
@@ -1214,6 +1271,10 @@ pub struct FigApp {
     /// Nightly, which never opens the control channel, and in tests.
     #[cfg(not(target_arch = "wasm32"))]
     pub agents: Option<agents::Agents>,
+    /// The agent folders the Agent tab's own agent is confined to when the app has no automation
+    /// roots (#3866).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) in_app_folders: agents::InAppFolders,
     /// The active-document id when synthetic input was queued: a batch is dropped when the file
     /// changed before a UI pass applied it.
     pub(crate) control_input_doc: Option<u64>,

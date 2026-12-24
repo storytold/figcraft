@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use figcraft_collab::message::{Access, Detached, LibraryReply, LibraryReq, WeekActions};
 use figcraft_collab_net::hub::Backend;
-use figcraft_doc::NodeId;
-use figcraft_engine::Session;
+use figcraft_collab_net::{NetLimits, manage};
+use figcraft_doc::{NodeId, NodeKind};
+use figcraft_engine::{PointerEvent, PointerKind, Session, ToolId};
 use serde_json::{Value, json};
 
 use crate::hardening_tests::archive;
@@ -79,6 +80,177 @@ fn placing_pasting_and_duplicating_count_as_insertions_this_week() {
     b.refresh_server_libraries();
     let u = usage_when(&mut a, json!({"days": 1}), |u| u["days"] == 1);
     assert_eq!(u["insertions"], 3, "{u}");
+    server.stop();
+}
+
+/// Swapping an instance to a library component and adding one to an instance's empty slot each
+/// insert that component once; the component holding the slot and a swap to the same component
+/// count nothing.
+#[test]
+fn swapping_and_filling_a_slot_count_as_insertions() {
+    check_slot_insertions(|b, holder, button, _, _| {
+        ex(b, "instance.slotInsert", json!({"id": holder, "slot": "Content", "component": button}));
+    });
+}
+
+#[test]
+fn swapping_slot_content_counts_only_the_independent_instance() {
+    check_slot_insertions(|b, holder, button, _, _| {
+        let inner = id(&ex(b, "frame.create", json!({"width": 10, "height": 10})));
+        let inner = id(&ex(b, "component.create", json!({"ids": [inner]})));
+        let outer = id(&ex(b, "frame.create", json!({"width": 20, "height": 20})));
+        ex(b, "instance.create", json!({"component": inner, "parent": outer, "x": 0, "y": 0}));
+        let outer = id(&ex(b, "component.create", json!({"ids": [outer]})));
+        let content = id(&ex(b, "instance.slotInsert", json!({"id": holder, "slot": "Content", "component": outer})));
+        let nested = b.doc().unwrap().node(content).unwrap().children[0];
+        let baseline = b.doc().unwrap().libraries.inserted.clone();
+        ex(b, "instance.swap", json!({"ids": [nested], "component": button}));
+        assert_eq!(b.doc().unwrap().libraries.inserted, baseline);
+        ex(b, "instance.swap", json!({"ids": [content], "component": button}));
+    });
+}
+
+#[test]
+fn swapping_and_placing_into_an_empty_slot_count_as_insertions() {
+    check_slot_insertions(|b, holder, _, lid, _| {
+        let doc = b.doc().unwrap();
+        let slot = doc.node(holder).unwrap().children[0];
+        let at = doc.world_bounds(slot).unwrap().center();
+        let placed = ex(b, "library.place", json!({"library": lid, "component": "Button", "x": at.x, "y": at.y}));
+        assert_eq!(placed["parent"], json!(slot));
+    });
+}
+
+#[test]
+fn swapping_and_pasting_into_an_empty_slot_count_as_insertions() {
+    check_slot_insertions(|b, holder, button, _, _| {
+        let doc = b.doc().unwrap();
+        let slot = doc.node(holder).unwrap().children[0];
+        let copied = doc.nodes().find(|n| matches!(n.kind, NodeKind::Instance { component, .. } if component == button)).unwrap().id;
+        ex(b, "edit.copy", json!({"ids": [copied]}));
+        ex(b, "select.set", json!({"ids": [slot]}));
+        let pasted = ex(b, "edit.paste", json!({}));
+        let pasted = pasted["ids"][0].as_u64().map(NodeId);
+        assert_eq!(pasted.and_then(|p| b.doc().unwrap().node(p)?.parent), Some(slot));
+    });
+}
+
+#[test]
+fn swapping_and_creating_in_an_empty_slot_count_as_insertions() {
+    check_slot_insertions(|b, holder, button, _, _| {
+        let slot = b.doc().unwrap().node(holder).unwrap().children[0];
+        ex(b, "instance.create", json!({"component": button, "parent": slot, "x": 0, "y": 0}));
+    });
+}
+
+fn drag(b: &mut Session, id: NodeId, x: f64, y: f64, alt: bool) {
+    let from = b.doc().unwrap().world_bounds(id).unwrap().center();
+    b.set_selection(vec![id]);
+    for (kind, x, y) in [
+        (PointerKind::Down, from.x, from.y),
+        (PointerKind::Move, (from.x + x) / 2.0, (from.y + y) / 2.0),
+        (PointerKind::Move, x, y),
+        (PointerKind::Up, x, y),
+    ] {
+        let mut ev = PointerEvent::at(kind, x, y, 1.0);
+        ev.alt = alt;
+        b.pointer(&ev).unwrap();
+    }
+}
+
+#[test]
+fn layers_reparent_into_a_slot_counts_once() {
+    check_slot_insertions(|b, holder, _, _, button| {
+        let slot = b.doc().unwrap().node(holder).unwrap().children[0];
+        ex(b, "layers.reparent", json!({"ids": [button], "parent": slot}));
+        let sibling = id(&ex(b, "shape.rectangle", json!({"parent": slot, "width": 20, "height": 20})));
+        ex(b, "layers.reparent", json!({"ids": [button], "parent": slot, "index": 1}));
+        assert_eq!(b.doc().unwrap().node(slot).unwrap().children, [sibling, button]);
+    });
+}
+
+#[test]
+fn dragging_a_frame_into_a_slot_counts_its_component() {
+    check_slot_insertions(|b, holder, _, _, button| {
+        let frame = id(&ex(b, "frame.create", json!({"x": 0, "y": 300, "width": 80, "height": 40})));
+        ex(b, "layers.reparent", json!({"ids": [button], "parent": frame}));
+        let slot = b.doc().unwrap().node(holder).unwrap().children[0];
+        let at = b.doc().unwrap().world_bounds(slot).unwrap().center();
+        b.set_tool(ToolId::Move);
+        drag(b, frame, at.x, at.y, false);
+        assert_eq!(b.doc().unwrap().node(slot).unwrap().children, [frame]);
+        assert_eq!(b.doc().unwrap().node(frame).unwrap().children, [button]);
+    });
+}
+
+#[test]
+fn swapping_and_dragging_into_an_empty_slot_count_as_insertions() {
+    for duplicate in [false, true] {
+        check_slot_insertions(|b, holder, _, _, button| {
+            let slot = b.doc().unwrap().node(holder).unwrap().children[0];
+            b.set_tool(ToolId::Move);
+            let at = b.doc().unwrap().world_bounds(slot).unwrap().center();
+            drag(b, button, at.x, at.y, duplicate);
+            let children = &b.doc().unwrap().node(slot).unwrap().children;
+            assert_eq!(children.len(), 1);
+            let dropped = children[0];
+            assert_eq!(dropped != button, duplicate);
+            let sibling = id(&ex(b, "shape.rectangle", json!({"parent": slot, "width": 20, "height": 20})));
+            let r = b.doc().unwrap().world_bounds(sibling).unwrap();
+            drag(b, dropped, r.x1 - 1.0, r.center().y, false);
+            assert_eq!(b.doc().unwrap().node(slot).unwrap().children, [sibling, dropped]);
+        });
+    }
+}
+
+fn check_slot_insertions(fill_slot: impl FnOnce(&mut Session, NodeId, NodeId, &str, NodeId)) {
+    let dir = TempDir::new("library-swap-actions");
+    let cfg = config(dir.path());
+    let mut server = crate::start(&cfg).unwrap();
+    let addr = server.addr();
+    let mut a = session("Ada");
+    let f = id(&ex(&mut a, "frame.create", json!({"x": 0, "y": 0, "width": 40, "height": 20, "name": "Button"})));
+    ex(&mut a, "component.create", json!({"ids": [f]}));
+    let h = id(&ex(&mut a, "frame.create", json!({"x": 0, "y": 100, "width": 200, "height": 100, "name": "Holder"})));
+    let content = id(&ex(&mut a, "frame.create", json!({"x": 10, "y": 10, "width": 100, "height": 50, "parent": h, "name": "Content"})));
+    ex(&mut a, "node.set", json!({"id": content, "props": {"layout": "horizontal", "sizingH": "fixed", "sizingV": "fixed"}}));
+    ex(&mut a, "component.create", json!({"ids": [h]}));
+    ex(&mut a, "component.makeSlot", json!({"id": content}));
+    let p = publish(&mut a, dir.path(), addr);
+    ex(&mut a, "library.publishToServer", json!({}));
+
+    // Bo places a Holder and a Button: one insertion each.
+    let mut b = session("Bo");
+    let lid = ex(&mut b, "library.add", json!({"path": p.view}))["id"].as_str().unwrap().to_string();
+    let holder = id(&ex(&mut b, "library.place", json!({"library": lid, "component": "Holder", "x": 300, "y": 0})));
+    let button = id(&ex(&mut b, "library.place", json!({"library": lid, "component": "Button", "x": 0, "y": 0})));
+    let Some(NodeKind::Instance { component: button_main, .. }) = b.doc().unwrap().node(button).map(|n| n.kind.clone()) else {
+        panic!("not an instance")
+    };
+    let of = |u: &Value, name: &str| {
+        let c = u["components"].as_array().unwrap().iter().find(|c| c["name"] == name).cloned();
+        c.map_or(json!(0), |c| c["insertions"].clone())
+    };
+    b.refresh_server_libraries();
+    let u = usage_when(&mut a, json!({}), |u| u["insertions"] == 2);
+    assert_eq!((of(&u, "Button"), of(&u, "Holder")), (json!(1), json!(1)), "{u}");
+
+    // A local instance swapped to the Button (and again, to the same one), then the Button added
+    // to the Holder's empty slot.
+    let g = id(&ex(&mut b, "frame.create", json!({"x": 0, "y": 200, "width": 10, "height": 10, "name": "Mine"})));
+    let mine = id(&ex(&mut b, "component.create", json!({"ids": [g]})));
+    let local = id(&ex(&mut b, "instance.create", json!({"component": mine, "x": 0, "y": 200})));
+    for _ in 0..2 {
+        ex(&mut b, "instance.swap", json!({"ids": [local], "component": button_main}));
+    }
+    fill_slot(&mut b, holder, button_main, &lid, button);
+    let report = figcraft_engine::library_server::inserted(b.doc().unwrap(), &lid).unwrap();
+    for _ in 0..2 {
+        let reply = manage::library(&p.view, LibraryReq::ReportInserted(report.clone()), &NetLimits::default(), Duration::from_secs(5)).unwrap();
+        assert_eq!(reply, LibraryReply::Noted);
+        let u = ex(&mut a, "library.usage", json!({}));
+        assert_eq!((u["insertions"].clone(), of(&u, "Button"), of(&u, "Holder")), (json!(4), json!(3), json!(1)), "{u}");
+    }
     server.stop();
 }
 

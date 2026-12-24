@@ -22,7 +22,7 @@ use std::sync::Arc;
 use figcraft_color::{Paint, PaintKind};
 use serde::{Deserialize, Serialize};
 
-use crate::{CollectionId, Document, Node, NodeId, NodeKind, StyleKind, VariableId};
+use crate::{CollectionId, Document, Node, NodeGuid, NodeId, NodeKind, StyleKind, VariableId};
 
 /// Name of the library store's root (never shown; older readers list it as a page).
 pub const STORE_NAME: &str = "Library components";
@@ -179,6 +179,14 @@ pub struct ImportedComponent {
     /// Library node id → local node id for every layer of the copy (kept across updates).
     #[serde(default)]
     pub ids: BTreeMap<NodeId, NodeId>,
+    /// The upstream generation token of each copied layer at the last import, by library node
+    /// id: an update keeps a local layer's own token only while its upstream layer kept the
+    /// same token (same generation); a layer whose upstream token changed (recreated in the
+    /// library) starts a new local token instead of silently inheriting the old identity.
+    /// Absent on records from files saved before tokens were tracked (their first update
+    /// re-mints and starts tracking).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub guids: BTreeMap<NodeId, NodeGuid>,
 }
 
 /// A library style, variable or variable collection copied into the document (a linked,
@@ -224,6 +232,60 @@ pub struct Libraries {
     /// (reported like [`Self::detached`]), at most [`MAX_DETACH_COUNTS`] of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub asset_counts: Vec<AssetCount>,
+    /// Which of this file's components its library offers as board stickers (in a published
+    /// snapshot: which of the published ones are).
+    #[serde(default, skip_serializing_if = "StickerMarks::is_empty")]
+    pub stickers: StickerMarks,
+    /// In a published snapshot, the source folder path of each offered component.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub component_folders: BTreeMap<NodeId, Vec<String>>,
+    /// Main components cut from a file that published them and pasted into this one: the
+    /// library asset each was, so this file's publish review tells them from new components.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moved: Vec<MovedComponent>,
+}
+
+/// A main component (or set) moved into this file from a library file that published it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MovedComponent {
+    /// The local main's (or set's) id.
+    pub root: NodeId,
+    /// The library it was published in: its id and its name then.
+    pub library: String,
+    #[serde(default)]
+    pub library_name: String,
+    /// Its id in that library, and its published name.
+    pub key: NodeId,
+    #[serde(default)]
+    pub name: String,
+}
+
+/// How a library offers its components as board stickers. In a file: the whole library, or the
+/// components on the pages marked for stickers. In a published snapshot, which keeps no pages:
+/// the whole library, or the published components that came from such pages.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StickerMarks {
+    /// Every published component is a sticker.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub library: bool,
+    /// The file's pages whose components are stickers.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub pages: BTreeSet<NodeId>,
+    /// In a published snapshot: the published components (or sets) that are stickers.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub components: BTreeSet<NodeId>,
+}
+
+impl StickerMarks {
+    pub fn is_empty(&self) -> bool {
+        !self.library && self.pages.is_empty() && self.components.is_empty()
+    }
+
+    /// Whether published component (or set) `id` of a snapshot with these marks is a sticker.
+    pub fn offers(&self, id: NodeId) -> bool {
+        self.library || self.components.contains(&id)
+    }
 }
 
 /// Most library components a document counts detaches for.
@@ -300,6 +362,9 @@ impl Libraries {
             && self.detached.is_empty()
             && self.inserted.is_empty()
             && self.asset_counts.is_empty()
+            && self.stickers.is_empty()
+            && self.component_folders.is_empty()
+            && self.moved.is_empty()
     }
 
     /// Serde helper: leave the field out of files that use no libraries.
@@ -314,6 +379,11 @@ impl Libraries {
     /// The import record of the copy rooted at local node `root`.
     pub fn import_of(&self, root: NodeId) -> Option<&ImportedComponent> {
         self.components.iter().find(|c| c.root == root)
+    }
+
+    /// Where local main (or set) `root` was moved from, when it was cut from a library file.
+    pub fn moved_from(&self, root: NodeId) -> Option<&MovedComponent> {
+        self.moved.iter().find(|m| m.root == root)
     }
 
     /// The import record of the local (remote) style `local`.

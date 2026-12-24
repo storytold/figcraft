@@ -4,8 +4,8 @@ use figcraft_collab::merge::{self, Side};
 
 use super::types::{Event, MAX_PEERS, PageInfo, Role, SessionId, SessionInfo, Status};
 use super::{
-    Access, Arc, Client, ClientMsg, DocState, Document, EngineError, Live, NodeId, PUBLISHING, Peer, Presence, Result, Resume, ServerMsg, Session,
-    Signal, ToolId, display_name, editing_hint, editing_of, limited_by, sanitize, tool_left,
+    Access, Arc, Client, ClientMsg, DocState, Document, EngineError, LibraryMain, Live, NodeId, PUBLISHING, Peer, Presence, Result, Resume,
+    ServerMsg, Session, Signal, ToolId, display_name, editing_hint, editing_of, limited_by, sanitize, tool_left,
 };
 
 /// What a live session's document holding components that contain each other's instances shows
@@ -37,6 +37,8 @@ fn reset_for_reconnect(live: &mut Live) {
     live.chats.clear();
     live.chat.clear();
     live.high_fives = false;
+    live.server_reads_guid = false;
+    live.server_reads_repeat = false;
     live.hands.clear();
     live.spotlight = None;
     // What the dropped connection had waiting goes again once it is back.
@@ -127,6 +129,12 @@ impl Session {
         }
         ds.clean_selection();
         ds.revision += 1;
+        crate::plugins::remote_panel_events(&mut self.plugins.panels, ds, &old);
+        // A panel whose widget a collaborator deleted closes before it is called back; inside a
+        // command or group (a live undo) it closes once that settles, which a failure rolls back.
+        if self.at_outermost() {
+            self.plugins.prune_panels(&self.docs);
+        }
     }
 
     /// Your presence in the active document's session now: its page, selection, viewport and
@@ -176,6 +184,24 @@ impl Session {
         let sliced = std::mem::take(&mut self.live.sliced);
         if events.is_empty() && !sliced {
             return false;
+        }
+        // A ready_for(nodeGuid) anywhere in this batch proves the server reads tokens on this
+        // connection: apply it before anything flushes (a welcome below may merge offline work
+        // and send it straight out), whatever order the batch lists the messages in. The signal
+        // itself is still handled in order below (it flags the current client too).
+        for (id, e) in &events {
+            if let Event::Signal(peer, sig) = e
+                && sig.kind == Signal::READY
+                && (sig.text == Signal::NODE_GUID || sig.text == Signal::REPEAT)
+                && let Some(live) = self.live.sessions.get_mut(id)
+                && live.info.as_ref().is_none_or(|i| i.me == *peer)
+            {
+                if sig.text == Signal::NODE_GUID {
+                    live.server_reads_guid = true;
+                } else {
+                    live.server_reads_repeat = true;
+                }
+            }
         }
         for (id, e) in events {
             self.live_event(id, e);
@@ -306,6 +332,22 @@ impl Session {
             // The host takes high-fives too.
             (Signal::READY, _) if sig.text == Signal::HIGH_FIVE && live.info.as_ref().is_some_and(|i| i.me == peer) => {
                 live.high_fives = true;
+            }
+            // The host reads layer tokens: this session's client may send them from now on (it
+            // strips them until told, so an older host never chokes on the property), and a
+            // client created by a welcome later in this same poll inherits the session flag.
+            (Signal::READY, _) if sig.text == Signal::NODE_GUID && live.info.as_ref().is_some_and(|i| i.me == peer) => {
+                live.server_reads_guid = true;
+                if let Some(c) = live.client.as_mut() {
+                    c.note_server_reads_guid();
+                }
+            }
+            // Likewise groups' repeats.
+            (Signal::READY, _) if sig.text == Signal::REPEAT && live.info.as_ref().is_some_and(|i| i.me == peer) => {
+                live.server_reads_repeat = true;
+                if let Some(c) = live.client.as_mut() {
+                    c.note_server_reads_repeat();
+                }
             }
             (Signal::READY, _) if sig.text.is_empty() && live.info.as_ref().is_some_and(|i| i.me == peer) => {
                 live.signals = true;
@@ -481,6 +523,16 @@ impl Session {
             Ok(c) => c,
             Err(e) => return self.live_fail(id, format!("Couldn't open the shared file: {e}")),
         };
+        // This connection already proved it reads layer tokens (a signal from this poll or an
+        // earlier one): hand that to the fresh client now, before anything it sends — including
+        // offline work merged below, whose first flush would otherwise strip the tokens and let
+        // the server derive different ones than the ones shown here.
+        if self.live.sessions.get(&id).is_some_and(|l| l.server_reads_guid) {
+            client.note_server_reads_guid();
+        }
+        if self.live.sessions.get(&id).is_some_and(|l| l.server_reads_repeat) {
+            client.note_server_reads_repeat();
+        }
         let mut merged = None;
         let Some(live) = self.live.sessions.get(&id) else { return };
         let existing = live.doc_uid.filter(|u| self.docs.iter().any(|d| d.uid == *u));
@@ -555,9 +607,30 @@ impl Session {
         live.deferred.clear();
         live.stranded = None;
         let open_on = live.open_on.take();
+        let library_main = live.library_main.take();
         self.live.send(id, merged);
         if let Some(layer) = open_on.filter(|_| self.tab() == Some(uid)) {
             self.live_open_on(layer);
+            if let Some(back) = library_main {
+                self.live_library_main_opened(layer, back);
+            }
+        }
+    }
+
+    /// A team library's file that Go to main component joined is open on `main`: with the main
+    /// selected there, Return to instance goes back; a main the file no longer has is said so.
+    fn live_library_main_opened(&mut self, main: NodeId, back: LibraryMain) {
+        let found = self.ds().is_ok_and(|ds| {
+            ds.selection == [main]
+                && ds
+                    .doc
+                    .node(main)
+                    .is_some_and(|n| matches!(n.kind, figcraft_doc::NodeKind::Component { .. } | figcraft_doc::NodeKind::ComponentSet { .. }))
+        });
+        if found {
+            self.set_return_point(back.from, back.instance);
+        } else {
+            self.message = Some(format!("{}: the main component isn't in this file any more", back.name));
         }
     }
 
@@ -670,6 +743,12 @@ impl Session {
     pub(crate) fn live_comment_edit(&self, uid: u64, doc: &Document) -> bool {
         let client = self.live.doc(uid).and_then(|l| l.client.as_ref());
         client.is_some_and(|c| c.access() == Access::Comment && c.changes_only_comments(doc))
+    }
+
+    /// Whether document `uid` is in a live session whose server hasn't said it reads groups'
+    /// repeats (an older one couldn't decode them): a repeat edit there wouldn't be shared.
+    pub(crate) fn live_drops_repeats(&self, uid: u64) -> bool {
+        self.live.doc(uid).is_some_and(|l| !l.server_reads_repeat && !l.client.as_ref().is_some_and(|c| c.server_reads_repeat()))
     }
 
     /// The active document can't be edited now (see [`live_read_only`](Self::live_read_only)).

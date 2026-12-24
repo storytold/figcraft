@@ -129,6 +129,8 @@ fn assert_same(a: &Document, b: &Document, what: &str) {
         let m = |i: NodeId| map.get(&i).copied().unwrap_or(i);
         let mut y = y.clone();
         y.id = m(y.id);
+        // Design equality, not identity: the other side's layers carry tokens of their own.
+        y.guid = x.guid;
         y.parent = y.parent.map(m);
         y.source = y.source.map(m);
         y.children = y.children.iter().map(|c| m(*c)).collect();
@@ -731,6 +733,38 @@ fn alt_dropping_a_component_onto_an_instance_swaps_it() {
     s.undo().unwrap();
     s.undo().unwrap();
     healthy(s.doc().unwrap());
+}
+
+#[test]
+fn nested_drop_swaps_the_innermost_instance_not_the_same_set_one() {
+    let (mut s, ds, inst) = session();
+    let doc = &s.doc().unwrap().clone();
+    let (button, icon, glyph) = inst
+        .iter()
+        .copied()
+        .filter(|i| variant_set(doc, main_of(doc, *i)) == Some(ds.button))
+        .find_map(|i| {
+            let icon = find_path(doc, i, &["Icon"]).filter(|c| doc.node(*c).unwrap().visible)?;
+            find_path(doc, i, &["Icon", "Glyph"]).map(|g| (i, icon, g))
+        })
+        .unwrap();
+    s.ds_mut().unwrap().page = doc.page_of(button).unwrap();
+    let (main, icon_main) = (main_of(doc, button), comp_of(doc, icon));
+    // A variant of the button's own set, held over the button's icon.
+    let other = doc.node(ds.button).unwrap().children.iter().copied().find(|v| *v != main).unwrap();
+    let (x, y) = centre(doc, glyph);
+    let pt = figcraft_geom::Point::new(x, y);
+    assert_eq!(crate::drop::swap_target(doc, s.page().unwrap(), pt, None, Some(other)), Some(icon), "the highlight targets the icon");
+    let r = ex(&mut s, "instance.swapAt", json!({"component": other, "x": x, "y": y, "nested": true}));
+    assert_eq!(r["id"], json!(icon.0));
+    let doc = s.doc().unwrap();
+    healthy(doc);
+    assert_eq!(comp_of(doc, icon), Some(other), "the icon was swapped");
+    assert_eq!(main_of(doc, button), main, "the button kept its variant");
+    s.undo().unwrap();
+    let doc = s.doc().unwrap();
+    assert_eq!(comp_of(doc, icon), icon_main, "undo restores the icon");
+    assert_eq!(find_path(doc, button, &["Icon"]), Some(icon), "inside the same button");
 }
 
 #[test]
