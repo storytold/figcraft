@@ -381,6 +381,14 @@ fn definitions_with_all_their_artwork_in_states_are_components() {
     let (inst, main) = instance(&doc, "Off use");
     assert_eq!(main.name, "State=Off", "{warnings:?}");
     assert_eq!(chars(inside(&doc, inst, "Label")), "Off");
+    // A sole state isn't a variant: its artwork is the component's.
+    let states = json!([{"id": "s-only", "name": "Only", "group": {"children": button_layers("Only", (0, 0, 0))}}]);
+    let def = json!({"type": "syncRef", "name": "Solo", "meta": {"ux": {"symbolId": "S1", "states": states}}, "group": {"children": []}});
+    let layers = json!([use_of("Solo use", "S1", 0.0, 0.0, Some("s-only"), false, json!([]))]);
+    let (doc, warnings) = import(&file(layers, json!([def])), "Kit").unwrap();
+    let (inst, main) = instance(&doc, "Solo use");
+    assert_eq!(main.name, "Solo", "{warnings:?}");
+    assert_eq!(chars(inside(&doc, inst, "Label")), "Only");
 }
 
 #[test]
@@ -469,7 +477,7 @@ fn copied_artwork_stops_at_the_budget() {
     // without, however short its text.
     let text = "y";
     let mut ranged = label(text);
-    ranged["meta"] = json!({"ux": {"rangedStyles": vec![json!({"length": 0, "fontSize": 9}); 2000]}});
+    ranged["meta"] = json!({"ux": {"rangedStyles": vec![json!({"length": 0, "fontSize": 9}); 200]}});
     let instances = |l: Value| {
         let def = json!({"type": "syncRef", "name": "L", "meta": {"ux": {"symbolId": "L1"}}, "group": {"children": [l]}});
         let uses: Vec<Value> = (0..40).map(|i| use_of(&format!("U{i}"), "L1", 0.0, 0.0, None, false, json!([]))).collect();
@@ -479,4 +487,25 @@ fn copied_artwork_stops_at_the_budget() {
     let ((plain, _), (styled, warnings)) = (instances(label(text)), instances(ranged));
     assert!(styled > 0 && styled < plain, "{styled} styled copies, {plain} plain");
     assert!(warnings.iter().any(|w| w.contains("copies")), "{warnings:?}");
+    // So do many shadows, each a few bytes of the file.
+    let mut shadowed = label(text);
+    shadowed["style"]["filters"] = json!([{"type": "dropShadow", "params": {"dropShadows": vec![json!({}); 500]}}]);
+    let (shadows, warnings) = instances(shadowed);
+    assert!(shadows > 0 && shadows < plain, "{shadows} shadowed copies, {plain} plain");
+    assert!(warnings.iter().any(|w| w.contains("copies")), "{warnings:?}");
+
+    // States with layers of their own each repeat their definition's clip shape.
+    let outline = format!("M0 0{}", "L1 1".repeat(5000));
+    let states: Vec<Value> = (0..40)
+        .map(|i| json!({"id": format!("s{i}"), "name": format!("S{i}"), "group": {"children": [rect("Own", 0.0, 0.0, 4.0, 4.0, (0, 0, 0))]}}))
+        .collect();
+    let def = json!({"type": "syncRef", "name": "Clipped", "style": {"clipPath": {"ref": "c"}}, "meta": {"ux": {"symbolId": "K1", "states": states}},
+        "group": {"children": []}});
+    let resources = json!({"meta": {"ux": {"symbols": [def]}}, "clipPaths": {"c": {"children": [{"type": "shape", "shape": {"type": "path", "path": outline}}]}}});
+    let bytes = file_with(json!([]), resources);
+    let masks = |doc: &Document| doc.nodes().filter(|n| n.is_mask).count();
+    let (doc, warnings) = import_copying(&bytes, "Kit", 10 * outline.len()).unwrap();
+    assert!(masks(&doc) > 0 && masks(&doc) < 40, "{} clip shapes", masks(&doc));
+    assert!(warnings.iter().any(|w| w.contains("copies")), "{warnings:?}");
+    assert_eq!(masks(&import(&bytes, "Kit").unwrap().0), 40);
 }

@@ -15,12 +15,15 @@
 //! instance of the variant for its state, keeping its own layers, so what it overrides stays (a
 //! use without layers shows its main's); the editor then links its layers to the main's by name. A
 //! use whose definition or state isn't in the file, whose layers don't all have a namesake of the
-//! same kind in its main's, or nested more than [`MAX_NESTING`] components deep, is a plain group,
-//! with a note. A clip path on a main or a use clips it as it clips a group (a use without layers
-//! keeps its own clip path over its main's). Layers copied for uses without layers and for states
-//! reusing their definition's stop at [`MAX_COPIED`].
+//! same kind in its main's (a clip shape or a path of the same outline, a nested use that is an
+//! instance where its main's is), or nested more than [`MAX_NESTING`] components deep, is a plain
+//! group, with a note. A definition with one state shows that state's layers when it has none of
+//! its own. A clip path on a main or a use clips it as it clips a group (a use without layers
+//! keeps its own clip path over its main's). Layers copied for uses without layers, for states
+//! reusing their definition's and for the clip shapes each state repeats stop at [`MAX_COPIED`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
 
 use figcraft_doc::geom::{Affine, Point, Rect};
 use serde_json::{Map, Value, json};
@@ -39,6 +42,8 @@ const MAX_NESTING: usize = 32;
 /// Most bytes (by [`Cx::copy_cost`]) copied layers may add, and what one counts for by itself.
 pub(super) const MAX_COPIED: usize = 256 << 20;
 const LAYER_COST: usize = 1024;
+/// About the most one styled range or effect entry makes once mapped.
+const ENTRY_COST: usize = 256;
 
 /// The file's component definitions and what their mapping has handed out so far.
 #[derive(Default)]
@@ -89,15 +94,16 @@ impl<'a> Components<'a> {
 
     fn add(&mut self, id: &str, def: &'a Value) {
         // A definition may keep all its artwork in its states.
-        if self.defs.len() < MAX_DEFS && (!content(def).is_empty() || states(def).iter().any(|s| !content(s).is_empty())) {
+        if self.defs.len() < MAX_DEFS && (!content(def).is_empty() || listed_states(def).iter().any(|s| !content(s).is_empty())) {
             self.defs.entry(id.to_string()).or_insert(def);
         }
     }
 
     /// What definition `sid` (`def`) shows in `state` (an index into [`states`], `None` without
     /// states): the main on the canvas's own layers when it shows that state, else the state's,
-    /// else the definition's. Mains and uses without layers of their own both show this, so a
-    /// use differs from its main only where the file says it does.
+    /// else the definition's (else, without states, its one listed state's). Mains and uses
+    /// without layers of their own both show this, so a use differs from its main only where the
+    /// file says it does.
     fn layers_for(&self, sid: &str, def: &'a Value, state: Option<usize>) -> &'a [Value] {
         if let Some(&c) = self.canvas.get(sid)
             && requested_state(def, c) == Some(state)
@@ -107,7 +113,7 @@ impl<'a> Components<'a> {
         }
         match state.and_then(|i| states(def).get(i)) {
             Some(s) => non_empty(content(s), content(def)),
-            None => content(def),
+            None => non_empty(content(def), listed_states(def).first().map_or(&[][..], content)),
         }
     }
 
@@ -123,10 +129,15 @@ impl<'a> Components<'a> {
     }
 }
 
-/// A definition's states, at most [`MAX_STATES`] of them (none when it has fewer than two).
+/// The states a definition lists, at most [`MAX_STATES`] of them.
+fn listed_states(def: &Value) -> &[Value] {
+    let s = ux(def).map_or(&[][..], |u| list(u, "states"));
+    &s[..s.len().min(MAX_STATES)]
+}
+
+/// A definition's states, as variants: none when it lists fewer than two.
 fn states(def: &Value) -> &[Value] {
-    let s = def.get("meta").and_then(|m| m.get("ux")).map_or(&[][..], |u| list(u, "states"));
-    let s = &s[..s.len().min(MAX_STATES)];
+    let s = listed_states(def);
     if s.len() < 2 { &[] } else { s }
 }
 
@@ -146,9 +157,8 @@ fn requested_state(def: &Value, j: &Value) -> Option<Option<usize>> {
     if let Some(i) = states.iter().position(|s| state_id(s) == Some(w)) {
         return Some(Some(i));
     }
-    let listed = ux(def).map_or(&[][..], |u| list(u, "states"));
     let own = ux(def).and_then(|u| str_of(u, "stateId")) == Some(w);
-    (states.is_empty() && (own || listed.iter().take(MAX_STATES).any(|s| state_id(s) == Some(w)))).then_some(None)
+    (states.is_empty() && (own || listed_states(def).iter().any(|s| state_id(s) == Some(w)))).then_some(None)
 }
 
 /// The layers a definition or state holds.
@@ -243,7 +253,8 @@ impl<'a> Cx<'a> {
         let holder = if bare && self.clip_shapes(j).is_none() { main_holder } else { j };
         // The editor links an instance's layers to its main's by name path: one with no match there
         // (or a layer of another kind) would lose what it shows the first time the main changes.
-        if !std::ptr::eq(holder, main_holder) && !self.linkable(sid, state, holder, layers, main_holder, theirs) {
+        // (Inside the use, as its nested uses are mapped.)
+        if !std::ptr::eq(holder, main_holder) && !self.expanding(sid, false, |cx| cx.linkable(sid, state, holder, layers, main_holder, theirs)) {
             self.warn("component uses whose layers don't match their component's were imported as groups");
             return self.expanding(sid, bare, |cx| cx.group_of(j, layers, m));
         }
@@ -251,7 +262,7 @@ impl<'a> Cx<'a> {
             Some(s) => self.main_id(sid, s),
             None => self.main_id(sid, ""),
         };
-        let mut o = self.expanding(sid, bare, |cx| cx.boxed("INSTANCE", holder, layers, m))?;
+        let mut o = self.expanding(sid, bare, |cx| cx.boxed("INSTANCE", holder, layers, m, false))?;
         o.insert("componentId".into(), main.into());
         Some(o)
     }
@@ -283,7 +294,7 @@ impl<'a> Cx<'a> {
         let holder = self.components.holder(sid, def);
         if states.is_empty() {
             let layers = self.components.layers_for(sid, def, None);
-            let mut o = self.boxed("COMPONENT", holder, layers, m)?;
+            let mut o = self.boxed("COMPONENT", holder, layers, m, false)?;
             o.insert("id".into(), self.main_id(sid, "").into());
             if let Some(n) = name {
                 o.insert("name".into(), n.into());
@@ -305,7 +316,7 @@ impl<'a> Cx<'a> {
             // A state without layers of its own copies its definition's.
             let copying = self.copying;
             self.copying |= std::ptr::eq(layers, content(def));
-            let v = self.boxed("COMPONENT", holder, layers, Affine::IDENTITY);
+            let v = self.boxed("COMPONENT", holder, layers, Affine::IDENTITY, true);
             self.copying = copying;
             let Some(mut v) = v else { continue };
             let (vw, vh) = size_of(&v);
@@ -334,9 +345,12 @@ impl<'a> Cx<'a> {
 
     /// A frame-like layer of type `ty` around `layers` (in the space `m` takes to the enclosing
     /// frame's), clipped by `holder`'s clip path, as large as what they cover and placed where they
-    /// start.
-    fn boxed(&mut self, ty: &str, holder: &Value, layers: &[Value], m: Affine) -> Option<Map<String, Value>> {
+    /// start. `shared_clip`: the clip shapes are copies (each state repeats its holder's).
+    fn boxed(&mut self, ty: &str, holder: &Value, layers: &[Value], m: Affine, shared_clip: bool) -> Option<Map<String, Value>> {
+        let was = self.copying;
+        self.copying |= shared_clip;
         let mut kids = self.clip_masks(holder, Affine::IDENTITY);
+        self.copying = was;
         kids.extend(layers.iter().filter_map(|c| self.node(c, Affine::IDENTITY)));
         let b = bounds(&kids, 0)?;
         for k in &mut kids {
@@ -363,44 +377,52 @@ impl<'a> Cx<'a> {
 
     /// The name paths of `layers` (inside `holder`, whose clip masks come first) below `prefix`, as
     /// the editor gives them: a layer's name, `#k` on its k-th repeat among its siblings. A nested
-    /// use of a known component ends a path: its layers link to its own main.
-    fn paths(&self, holder: &Value, layers: &[Value], prefix: &str, out: &mut BTreeSet<String>, depth: usize) {
+    /// use that becomes an instance ends a path: its layers link to its own main.
+    fn paths(&mut self, holder: &Value, layers: &[Value], prefix: &str, out: &mut BTreeSet<String>, depth: usize) {
         if depth > MAX_DEPTH {
             return;
         }
-        let masks = self.clip_shapes(holder).map_or(0, |s| s.iter().filter(|s| str_of(s, "type") == Some("shape")).count());
+        let masks = self.clip_shapes(holder).unwrap_or(&[]).iter().filter(|s| str_of(s, "type") == Some("shape"));
         let mut seen: BTreeMap<String, usize> = BTreeMap::new();
-        for l in std::iter::repeat_n(None, masks).chain(layers.iter().map(Some)) {
+        for (mask, l) in masks.map(|s| (true, s)).chain(layers.iter().map(|l| (false, l))) {
             // Unnamed layers take their kind's name; the kind stands in for it, on both sides.
-            let name =
-                l.map_or_else(|| "Clip".to_string(), |l| str_of(l, "name").map_or_else(|| format!("\0{}", str_of(l, "type").unwrap_or("")), clip));
+            let name = match str_of(l, "name") {
+                _ if mask => "Clip".to_string(),
+                Some(n) => clip(n),
+                None => format!("\0{}", str_of(l, "type").unwrap_or("")),
+            };
             let k = seen.entry(name.clone()).or_insert(0);
             let seg = if *k == 0 { name } else { format!("{name}#{k}") };
             *k += 1;
             let path = if prefix.is_empty() { seg } else { format!("{prefix}/{seg}") };
-            let inner = l.filter(|l| {
-                matches!(str_of(l, "type"), Some("group" | "syncRef")) && use_of(l).is_none_or(|u| !self.components.defs.contains_key(u))
-            });
-            if let Some(l) = inner {
+            let instance = !mask && self.links(l);
+            if !mask && !instance && matches!(str_of(l, "type"), Some("group" | "syncRef")) {
                 self.paths(l, content(l), &path, out, depth + 1);
             }
             // With the kind of layer it maps to: the editor can't carry a layer's content onto
-            // one of another kind (a text onto a rectangle).
-            out.insert(format!("{path}\u{1}{}", l.map_or("mask", |l| self.kind(l))));
+            // one of another kind (a text onto a rectangle), nor an outline onto another.
+            let kind = if instance { "component".to_string() } else { kind(l) };
+            out.insert(format!("{path}\u{1}{}{kind}", if mask { "mask " } else { "" }));
         }
     }
 
-    /// What kind of layer `l` maps to, as far as linking goes: a use of a known component, a
-    /// shape by its kind, a group (a use of an unknown one too), else its type.
-    fn kind<'v>(&self, l: &'v Value) -> &'v str {
-        if use_of(l).is_some_and(|u| self.components.defs.contains_key(u)) {
-            return "component";
+    /// Whether `l` maps to an instance where it sits now (inside the uses [`Components::chain`]
+    /// lists): a use of a known component, showing a state it has, whose own layers (or clip
+    /// path) link to its main's, as [`Cx::component_use`] decides.
+    fn links(&mut self, l: &Value) -> bool {
+        let Some((sid, def)) = use_of(l).and_then(|u| Some((u, *self.components.defs.get(u)?))) else { return false };
+        let Some(state) = requested_state(def, l) else { return false };
+        let chain = &self.components.chain;
+        // A use of a component it is inside is left out or repeats: never checked into.
+        if chain.len() >= MAX_NESTING || chain.iter().any(|c| c == sid) {
+            return false;
         }
-        match str_of(l, "type") {
-            Some("shape") => l.get("shape").and_then(|s| str_of(s, "type")).unwrap_or(""),
-            Some("syncRef") => "group",
-            t => t.unwrap_or(""),
+        let (own, theirs, main_holder) = (content(l), self.components.layers_for(sid, def, state), self.components.holder(sid, def));
+        if own.is_empty() && self.clip_shapes(l).is_none() {
+            return true;
         }
+        let sid = sid.to_string();
+        self.expanding(&sid, false, |cx| cx.linkable(&sid, state, l, non_empty(own, theirs), main_holder, theirs))
     }
 
     /// Mains of definitions that no main on the canvas placed: a page of their own, side by side.
@@ -423,21 +445,47 @@ impl<'a> Cx<'a> {
 
     /// What copying layer `j` (for a use without layers of its own, or a state reusing its
     /// definition's) adds to the import, roughly in bytes: the layer itself, everything it holds
-    /// but its child layers (text, styled ranges, path data, effects), the gradients it names, and
-    /// a number per character where it has styled ranges.
+    /// but its child layers (text, styled ranges, path data, effects), the gradients it names, a
+    /// number per character where it has styled ranges, and what each styled range and effect
+    /// makes, however little of the file it takes.
     pub(super) fn copy_cost(&self, j: &Value) -> usize {
         let own: usize = j.as_object().map_or(0, |o| o.iter().filter(|(k, _)| *k != "group").map(|(k, v)| k.len() + json_size(v)).sum());
-        let ranged = ux(j).is_some_and(|u| !list(u, "rangedStyles").is_empty());
-        let units = if ranged { j.get("text").and_then(|t| str_of(t, "rawText")).map_or(0, |t| t.encode_utf16().count()) } else { 0 };
+        let ranges = ux(j).map_or(0, |u| list(u, "rangedStyles").len());
+        let units = if ranges > 0 { j.get("text").and_then(|t| str_of(t, "rawText")).map_or(0, |t| t.encode_utf16().count()) } else { 0 };
         let gradients = self.resources.get("resources").and_then(|r| r.get("gradients"));
         let style = j.get("style");
+        let filters = style.map_or(&[][..], |s| list(s, "filters"));
+        let shadows: usize = filters.iter().map(|f| f.get("params").map_or(0, |p| list(p, "dropShadows").len())).sum();
         let named: usize = ["fill", "stroke"]
             .iter()
             .filter_map(|k| str_of(style?.get(k)?.get("gradient")?, "ref"))
             .filter_map(|r| gradients?.get(r))
             .map(json_size)
             .sum();
-        LAYER_COST + own + units * 32 + named
+        LAYER_COST + own + units * 32 + named + (ranges + filters.len() + shadows) * ENTRY_COST
+    }
+}
+
+/// What kind of layer `l` (not an instance) maps to, as far as linking goes: a shape by its kind
+/// (a path or line with its outline, which a rebuild takes from the main), a group (a use too),
+/// else its type.
+fn kind(l: &Value) -> String {
+    match str_of(l, "type") {
+        Some("shape") => {
+            let s = l.get("shape").unwrap_or(&Value::Null);
+            let ty = str_of(s, "type").unwrap_or("");
+            if !matches!(ty, "path" | "line") {
+                return ty.to_string();
+            }
+            let mut h = std::hash::DefaultHasher::new();
+            str_of(s, "path").hash(&mut h);
+            for k in ["x1", "y1", "x2", "y2"] {
+                num(s, k).map(f64::to_bits).hash(&mut h);
+            }
+            format!("{ty} {:x}", h.finish())
+        }
+        Some("syncRef") => "group".to_string(),
+        t => t.unwrap_or("").to_string(),
     }
 }
 

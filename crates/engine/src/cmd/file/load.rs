@@ -854,7 +854,9 @@ fn xd_geometry_overrides(doc: &mut Document) {
             NodeKind::Text(t) if t.auto_resize == figcraft_doc::TextAutoResize::Height => w,
             _ => w || h,
         };
-        let moved = n.source.is_some() && n.transform.as_coeffs().iter().zip(m.transform.as_coeffs()).any(|(a, b)| (a - b).abs() > 1e-6);
+        // Linking makes a placed use's source its own component: that isn't a layer it mirrors.
+        let moved = n.source.is_some_and(|s| Some(s) != own)
+            && n.transform.as_coeffs().iter().zip(m.transform.as_coeffs()).any(|(a, b)| (a - b).abs() > 1e-6);
         changed.extend([(resized, "size"), (moved, "position")].into_iter().filter(|(c, _)| *c).map(|(_, g)| (id, g)));
     }
     for (id, g) in changed {
