@@ -356,13 +356,14 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     // The press and the release carry their own positions: both in one frame (a quick click or a
     // slow frame) would otherwise send the press from the hover position the pointer ended at. The
     // release also carries the keys held as the button went up: a key let go or a move later in the
-    // same frame (Alt after an Alt-drag) must not change what the drop does.
-    let (press_pos, release) = ctx.input(|i| {
+    // same frame (Alt after an Alt-drag) must not change what the drop does. The press keeps its
+    // own keys too: a Cmd or Ctrl let go later in that frame still picks a table cell.
+    let (press, release) = ctx.input(|i| {
         let (mut press, mut release) = (None, None);
         for e in &i.events {
             if let egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers } = e {
                 if *pressed {
-                    press = Some(*pos);
+                    press = Some((*pos, *modifiers));
                 } else {
                     release = Some((*pos, *modifiers));
                 }
@@ -467,7 +468,9 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
         })
     };
     if resp.double_clicked() || (resp.triple_clicked() && (!editing || empty_canvas())) {
-        let ev = pointer_event(app, PointerKind::DoubleClick, pos, &mods);
+        // The click's own keys: a Cmd/Ctrl let go later in the frame still picks a table cell.
+        let (at, m) = press.or(release).unwrap_or((pos, mods));
+        let ev = pointer_event(app, PointerKind::DoubleClick, at, &m);
         if let Err(e) = app.session.pointer(&ev) {
             app.toast_engine(&e);
         }
@@ -506,7 +509,10 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     if let Some(k) = kind {
         let release_at = release.map_or(pos, |(p, _)| p);
         match k {
-            PointerKind::Down => send(app, &ctx, k, press_pos.unwrap_or(pos), &mods),
+            PointerKind::Down => {
+                let (at, m) = press.unwrap_or((pos, mods));
+                send(app, &ctx, k, at, &m);
+            }
             PointerKind::Up => send(app, &ctx, k, release_at, &release_mods),
             _ => send(app, &ctx, k, pos, &mods),
         }
