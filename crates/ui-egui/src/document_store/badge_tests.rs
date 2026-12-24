@@ -141,3 +141,40 @@ fn close_and_rename_are_offered_for_other_files_only() {
     assert!(!u.app.ui.rename_file);
     assert_eq!(u.app.session.docs.len(), 2);
 }
+
+/// A platform that keeps the document in front by itself, and answers later.
+struct Keeping;
+
+impl crate::Services for Keeping {
+    fn host_file(&self, _doc: u64) -> Option<String> {
+        Some("Poster.figcraft".into())
+    }
+    fn save_kept(&mut self, _s: &Session, _doc: u64) -> Option<crate::Delivery> {
+        Some(crate::Delivery::Pending)
+    }
+}
+
+#[test]
+fn a_save_of_the_pages_document_says_when_its_font_record_may_be_incomplete() {
+    let mut app = crate::FigApp::new(Session::new(), Box::new(Keeping));
+    let save = |app: &mut crate::FigApp| {
+        let saved = app.save_download(Some("Poster.figcraft")).unwrap();
+        (saved.get("warnings").is_some(), app.ui.toast.take().unwrap().0)
+    };
+    let (warned, plain) = save(&mut app);
+    assert!(!warned);
+    let s = &mut app.session;
+    let text = s.execute("text.create", &json!({"text": "A", "x": 0, "y": 0})).unwrap()["id"].clone();
+    let text = figcraft_engine::params::id_of(&text).unwrap();
+    // Two collections of 65 modes: more combinations than a save checks.
+    let modes: Vec<String> = (0..65).map(|i| format!("M{i}")).collect();
+    for (collection, var, key) in [("Families", "Family", "fontFamily"), ("Styles", "Style", "fontStyle")] {
+        s.execute("variable.createCollection", &json!({"name": collection, "modes": modes})).unwrap();
+        s.execute("variable.create", &json!({"collection": collection, "name": var, "type": "string", "value": "Regular"})).unwrap();
+        let id = s.doc().unwrap().variables.get(var).unwrap().id.clone();
+        s.doc_mut().unwrap().get_mut(text).unwrap().bound.insert(key.into(), id);
+    }
+    let (warned, toast) = save(&mut app);
+    assert!(warned);
+    assert_ne!(toast, plain, "the user isn't told");
+}

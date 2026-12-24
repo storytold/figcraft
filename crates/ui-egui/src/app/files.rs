@@ -49,10 +49,12 @@ impl FigApp {
     /// error says why nothing was handed over; it was shown as the user's Save shows it.
     pub(crate) fn save_download(&mut self, keep: Option<&str>) -> Result<Value, String> {
         // Kept by the platform itself: no file to write here only to hand it over.
-        let tab = self.session.docs.get(figcraft_engine::branches::file_tab(&self.session)).map(|d| d.uid);
-        let kept = tab.filter(|_| keep.is_some()).and_then(|uid| self.services.save_kept(&self.session, uid));
-        let mut r = if kept.is_some() {
-            json!({})
+        let tab = self.session.docs.get(figcraft_engine::branches::file_tab(&self.session)).filter(|_| keep.is_some());
+        let kept = tab.and_then(|d| Some((self.services.save_kept(&self.session, d.uid)?, FileSnapshot::of_document_itself(d))));
+        let (kept, file) = kept.unzip();
+        let by_platform = kept.is_some();
+        let mut r = if let Some(file) = file {
+            file.with_font_warning(json!({}))
         } else {
             match self.session.execute("file.saveAs", &json!({"data": true})) {
                 Ok(r) => r,
@@ -75,7 +77,15 @@ impl FigApp {
                 dialogs::file_saved(self, &r);
             }
             Delivery::Pending => {
-                self.toast(i18n::trf("Saving {name}…", &[("name", &name)]));
+                // A host's answer brings the warning along later (`document_stored`), the platform's doesn't.
+                self.toast(if by_platform && r.get("warnings").is_some() {
+                    i18n::trf(
+                        "Saving {name}… Some fonts may be missing from the file's font record: text is bound to font variables in too many mode combinations.",
+                        &[("name", &name)],
+                    )
+                } else {
+                    i18n::trf("Saving {name}…", &[("name", &name)])
+                });
                 r["pending"] = json!(true);
             }
             Delivery::Refused => return Err(format!("{name} wasn't saved: it couldn't be handed over")),
