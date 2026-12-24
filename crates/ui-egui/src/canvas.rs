@@ -75,6 +75,8 @@ pub struct CanvasState {
     tex_view: Option<figcraft_render::View>,
     /// Geometry of the layers in the displayed texture.
     tex_doc: Option<Arc<Document>>,
+    /// The just-committed rotation, until its pixels arrive. Any subsequent edit supersedes it.
+    pending_rotation: Weak<Document>,
     tex_scale: Option<figcraft_engine::tools::ScaleHint>,
     /// The file ([`figcraft_engine::DocState::uid`]) and page the texture shows: it is drawn only
     /// on them.
@@ -226,6 +228,7 @@ impl Default for CanvasState {
             tex_pixels: None,
             tex_view: None,
             tex_doc: None,
+            pending_rotation: Weak::new(),
             tex_scale: None,
             tex_of: None,
             tex_coarse: false,
@@ -426,6 +429,9 @@ impl CanvasState {
         }
         self.take_pixels(ctx, done.image, filter);
         self.tex_frame = (done.frame != 0 && !done.coarse).then_some(done.frame);
+        if self.pending_rotation.as_ptr() == Arc::as_ptr(&done.doc) {
+            self.pending_rotation = Weak::new();
+        }
         self.tex_doc = Some(done.doc);
         self.tex_scale = done.scale_hint;
         self.tex_view = Some(done.view);
@@ -631,12 +637,16 @@ impl FigApp {
     }
 }
 
-/// Scale handles follow the image on screen, including the gap between pressing a handle and moving it.
-fn scale_handle_doc(app: &FigApp) -> Option<&Arc<Document>> {
+/// Keep the transform box on the displayed fill through the last frame of a scale or rotation.
+fn displayed_handle_doc(app: &FigApp) -> Option<&Arc<Document>> {
     let ds = app.session.ds().ok()?;
     let scaling = app.session.tool.overlay.scale.is_some()
         || (app.session.tool.tool == ToolId::Scale && ds.interaction.as_ref().is_none_or(|i| i.label == "Scale"));
-    (scaling && app.ui.motion.preview.is_none() && app.canvas.tex_of == Some((ds.uid, ds.page))).then_some(app.canvas.tex_doc.as_ref()).flatten()
+    let rotating = app.session.tool.rotating() || (ds.interaction.is_none() && app.canvas.pending_rotation.as_ptr() == Arc::as_ptr(&ds.doc));
+    if !(scaling || rotating) || app.ui.motion.preview.is_some() || app.canvas.tex_of != Some((ds.uid, ds.page)) {
+        return None;
+    }
+    app.canvas.tex_doc.as_ref().filter(|shown| Arc::ptr_eq(shown, &ds.doc) || ds.selection.iter().all(|id| shown.node(*id).is_some()))
 }
 
 fn surround_image(app: &FigApp, ppp: f32) -> Option<(egui::TextureId, Rect)> {

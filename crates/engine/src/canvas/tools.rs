@@ -789,6 +789,11 @@ impl ToolState {
         !matches!(self.gesture, Gesture::None)
     }
 
+    /// The selection is being rotated from a corner of its transform box.
+    pub fn rotating(&self) -> bool {
+        matches!(self.gesture, Gesture::Rotate { .. })
+    }
+
     /// Whether layers are being moved (pressed on, dragged or not yet): Space then keeps them in
     /// their parent instead of panning.
     pub fn moves_layers(&self) -> bool {

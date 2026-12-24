@@ -182,16 +182,22 @@ impl Session {
 
     /// Feed one pointer event to the current tool.
     pub fn pointer(&mut self, ev: &PointerEvent) -> Result<()> {
-        self.pointer_with_scale_handles(ev, None)
+        self.pointer_with_displayed_handles(ev, None)
     }
 
     /// Dispatch a canvas event with Scale handles hit-tested where the displayed image puts them.
     pub fn pointer_with_scale_handles(&mut self, ev: &PointerEvent, displayed: Option<&Document>) -> Result<()> {
+        self.pointer_with_displayed_handles(ev, displayed.filter(|_| self.acting_tool() == ToolId::Scale))
+    }
+
+    /// Hit-test the displayed transform box while the latest scale or rotation is still rendering.
+    pub fn pointer_with_displayed_handles(&mut self, ev: &PointerEvent, displayed: Option<&Document>) -> Result<()> {
         let displayed = displayed.filter(|snapshot| {
-            self.acting_tool() == ToolId::Scale
+            matches!(self.acting_tool(), ToolId::Scale | ToolId::Move)
                 && matches!(ev.kind, PointerKind::Hover | PointerKind::Down)
                 && self.ds().is_ok_and(|ds| {
-                    !std::ptr::eq(*snapshot, ds.doc.as_ref()) && ds.selection.iter().all(|id| ds.doc.node(*id).is_some() && !locked_in(&ds.doc, *id))
+                    !std::ptr::eq(*snapshot, ds.doc.as_ref())
+                        && ds.selection.iter().all(|id| snapshot.node(*id).is_some() && ds.doc.node(*id).is_some() && !locked_in(&ds.doc, *id))
                 })
         });
         // A click that added a point at a midpoint is kept now, unless this goes on its
@@ -346,9 +352,10 @@ impl Session {
         let mut widget_hover = Vec::new();
         let mut guides = Vec::new();
         let mut measure_box = None;
-        let arc_hover = if self.arc_handles_shown() { crate::arc_handles::hit(&doc, &sel, ev.p(), ev.zoom).map(|(_, h)| h) } else { None };
+        let arc_hover =
+            if displayed.is_none() && self.arc_handles_shown() { crate::arc_handles::hit(&doc, &sel, ev.p(), ev.zoom).map(|(_, h)| h) } else { None };
         self.tool.overlay.arc_hover = arc_hover;
-        let shape_hover = if self.arc_handles_shown() && !on_corner_square(&doc, &sel, ev.p(), ev.zoom) {
+        let shape_hover = if displayed.is_none() && self.arc_handles_shown() && !on_corner_square(&doc, &sel, ev.p(), ev.zoom) {
             crate::shape_handles::hit(&doc, &sel, ev.p(), ev.zoom).map(|(_, h)| h)
         } else {
             None
@@ -361,7 +368,7 @@ impl Session {
             cursor = Cursor::Text;
         } else if matches!(tool, ToolId::Move | ToolId::Scale) && arc_hover.is_none() && shape_hover.is_none() {
             if let Some(h) = handle_at(displayed.unwrap_or(&doc), &sel, ev.p(), ev.zoom).filter(|_| !self.tool.dev_mode) {
-                cursor = resize_cursor(&doc, &sel, h);
+                cursor = resize_cursor(displayed.unwrap_or(&doc), &sel, h);
             } else {
                 let leaf = self.hit_pick(&doc, page, ev.p(), ev.tol() * 2.0, ev.cmd);
                 if leaf.and_then(|l| crate::widgets::target_at(&doc, l, ev.p())).is_some()

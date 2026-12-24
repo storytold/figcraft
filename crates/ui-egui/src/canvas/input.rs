@@ -7,7 +7,7 @@ use super::{FigApp, Point, PointerKind, Pos2, Rect, Ui, json, pointer_event};
 pub(crate) struct HoverKey {
     event: figcraft_engine::tools::PointerEvent,
     doc: Option<(u64, figcraft_engine::doc::NodeId, u64)>,
-    scale_frame: Option<u64>,
+    handle_frame: Option<u64>,
     selection: Vec<figcraft_engine::doc::NodeId>,
     tool: figcraft_engine::ToolId,
     modes: [bool; 3],
@@ -18,7 +18,7 @@ impl HoverKey {
         let ds = app.session.ds().ok();
         HoverKey {
             event,
-            scale_frame: super::scale_handle_doc(app).map(|_| app.canvas.tex_seq),
+            handle_frame: super::displayed_handle_doc(app).map(|_| app.canvas.tex_seq),
             doc: ds.map(|d| (d.uid, d.page, d.revision)),
             selection: ds.map(|d| d.selection.clone()).unwrap_or_default(),
             tool: app.session.tool.tool,
@@ -615,11 +615,18 @@ pub(super) fn send(app: &mut FigApp, ctx: &egui::Context, kind: PointerKind, pos
     app.canvas.last_pointer = Some(Point::new(ev.x, ev.y));
     // A gesture something else committed under the held button (a colour picker closing on this
     // press) leaves the rest of its drag with nothing to edit: that is not worth saying.
-    let displayed = super::scale_handle_doc(app).cloned();
-    if let Err(e) = app.session.pointer_with_scale_handles(&ev, displayed.as_deref())
-        && !matches!(e, figcraft_engine::EngineError::NoGesture)
-    {
-        app.toast_engine(&e);
+    let displayed = super::displayed_handle_doc(app).cloned();
+    let releasing_rotation = kind == PointerKind::Up && app.session.tool.rotating();
+    match app.session.pointer_with_displayed_handles(&ev, displayed.as_deref()) {
+        Ok(()) if releasing_rotation => {
+            if let Ok(ds) = app.session.ds()
+                && app.canvas.tex_doc.as_ref().is_some_and(|shown| !std::sync::Arc::ptr_eq(shown, &ds.doc))
+            {
+                app.canvas.pending_rotation = std::sync::Arc::downgrade(&ds.doc);
+            }
+        }
+        Err(e) if !matches!(e, figcraft_engine::EngineError::NoGesture) => app.toast_engine(&e),
+        _ => {}
     }
     if let Some(rect) = marquee {
         crate::proto_canvas::marquee(app, ctx, rect);
