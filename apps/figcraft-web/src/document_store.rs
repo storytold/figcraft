@@ -245,7 +245,8 @@ impl Shared {
 }
 
 /// Open the database, at `version` or as it is, with the documents' store when this makes or
-/// upgrades it.
+/// upgrades it. An upgrade waits for every other page to close its connection: one that doesn't
+/// fails this, and the next try has to wait for that page.
 async fn open(version: Option<f64>) -> Result<web_sys::IdbDatabase, JsValue> {
     let factory = web_sys::window().map(|w| w.indexed_db()).transpose()?.flatten().ok_or("the browser offers none")?;
     let request = match version {
@@ -254,16 +255,33 @@ async fn open(version: Option<f64>) -> Result<web_sys::IdbDatabase, JsValue> {
     }?;
     let made = request.clone();
     let make = Closure::<dyn FnMut()>::new(move || {
-        // A failure here fails the open, with its reason.
+        // Only logged: the database then opens without the store, and `database` tries again.
         let db = made.result().ok().and_then(|db| db.dyn_into::<web_sys::IdbDatabase>().ok());
         if let Some(Err(e)) = db.map(|db| db.create_object_store(DOCUMENTS)) {
             log::error!("couldn't make the document database: {e:?}");
         }
     });
     request.set_onupgradeneeded(Some(make.as_ref().unchecked_ref()));
-    let opened = done(&request).await;
+    let answered = JsFuture::from(js_sys::Promise::new(&mut |resolve, reject| {
+        request.set_onsuccess(Some(&resolve));
+        request.set_onerror(Some(&reject));
+        request.set_onblocked(Some(&reject));
+    }));
+    let failed = answered.await.err();
+    if failed.is_some_and(|e| e.dyn_ref::<web_sys::Event>().is_some_and(|e| e.type_() == "blocked")) {
+        // The upgrade still happens once the other page is gone; nothing waits for its connection.
+        let late = request.clone();
+        let close = Closure::once_into_js(move || {
+            if let Some(db) = late.result().ok().and_then(|db| db.dyn_into::<web_sys::IdbDatabase>().ok()) {
+                db.close();
+            }
+        });
+        request.set_onsuccess(Some(close.unchecked_ref()));
+        make.forget();
+        return Err("another page keeps the database open".into());
+    }
     request.set_onupgradeneeded(None);
-    opened?.dyn_into()
+    result(&request)?.dyn_into()
 }
 
 fn documents(db: &web_sys::IdbDatabase, mode: web_sys::IdbTransactionMode) -> Result<web_sys::IdbTransaction, JsValue> {
@@ -309,10 +327,19 @@ fn done(request: &web_sys::IdbRequest) -> impl Future<Output = Result<JsValue, J
     }));
     let request = request.clone();
     async move {
-        let failed = answered.await.is_err();
+        // Which of the two it was, the request says too.
+        let _ = answered.await;
         request.set_onsuccess(None);
         request.set_onerror(None);
-        if failed { Err(request.error().ok().flatten().map_or(JsValue::NULL, JsValue::from)) } else { request.result() }
+        result(&request)
+    }
+}
+
+/// What the ended `request` gave.
+fn result(request: &web_sys::IdbRequest) -> Result<JsValue, JsValue> {
+    match request.error()? {
+        Some(e) => Err(e.into()),
+        None => request.result(),
     }
 }
 

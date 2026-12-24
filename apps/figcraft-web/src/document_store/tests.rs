@@ -117,3 +117,13 @@ async fn a_database_made_without_the_documents_store_gets_it() {
     assert_eq!(load(&mut page, &key).await, Ok(StoreReply::Loaded(None)));
     assert_eq!(save(&mut page, &key, b"kept").await, Ok(StoreReply::Saved));
 }
+
+#[wasm_bindgen_test]
+async fn an_upgrade_another_page_blocks_fails_and_works_once_that_is_gone() {
+    let in_the_way = only_looked_at().await;
+    let (mut page, key) = (tab(), key("blocked"));
+    assert!(matches!(load(&mut page, &key).await, Err(StoreError::Unavailable(_))));
+    in_the_way.close();
+    assert_eq!(load(&mut page, &key).await, Ok(StoreReply::Loaded(None)));
+    assert_eq!(save(&mut page, &key, b"kept").await, Ok(StoreReply::Saved));
+}

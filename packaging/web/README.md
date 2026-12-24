@@ -352,7 +352,9 @@ put where there is none needs a new random `id` (`crypto.randomUUID()`), never o
 still open on a deleted document takes a record with the same `id` and `revision` for its own and
 saves over it. Open the database
 without a version number: FigCraft raises it when it has to add the object store, and closes its
-connection when another page asks for an upgrade.
+connection when another page asks for an upgrade. Do the same in your page (`db.onversionchange = () =>
+db.close()`): until every connection is closed FigCraft can't add the store, and the document doesn't
+open.
 
 **Saving.** A change is saved a second after the last one, and at least every 10 seconds while changes keep coming.
 The tab strip shows Saved, Saving… or why a save failed; a failed one is tried again until it works.
