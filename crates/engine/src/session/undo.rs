@@ -80,10 +80,30 @@ impl Session {
             return Err(EngineError::Disabled(label.to_string(), PREVIEW_READ_ONLY.into()));
         }
         if ds.interaction.is_none() {
-            ds.interaction =
-                Some(Interaction { label: label.to_string(), doc: ds.doc.clone(), selection: ds.selection.clone(), moved_by: None, settles: false });
+            ds.interaction = Some(Interaction {
+                label: label.to_string(),
+                doc: ds.doc.clone(),
+                selection: ds.selection.clone(),
+                moved_by: None,
+                settles: false,
+                control_click: None,
+            });
         }
         Ok(())
+    }
+
+    /// Start or continue a control's tentative click without taking over another gesture.
+    pub fn begin_control_click(&mut self, label: &str, id: u64) -> Result<bool> {
+        self.settle_click()?;
+        if let Some(edit) = &self.ds()?.interaction {
+            return Ok(edit.control_click.as_ref().is_some_and(|click| click.id == id));
+        }
+        self.begin_interaction(label)?;
+        let previous_command = self.last_command.clone();
+        if let Some(edit) = &mut self.ds_mut()?.interaction {
+            edit.control_click = Some(crate::doc_state::ControlClick { id, released: false, previous_command });
+        }
+        Ok(true)
     }
 
     /// [`begin_interaction`](Self::begin_interaction) for a gesture that steps aside for another
@@ -178,11 +198,24 @@ impl Session {
         self.commit_interaction_in(uid)
     }
 
+    /// [`commit_interaction`](Self::commit_interaction) for edits made with `page` shown, the page
+    /// shown now being the one they landed on (as a command that deleted the page it ran on).
+    pub fn commit_interaction_made_on(&mut self, page: NodeId) -> Result<()> {
+        let uid = self.ds()?.uid;
+        self.commit_gesture(uid, Some(page))
+    }
+
     /// Finish the gesture of document `uid` (open or not, shown or not) as one undo step.
     pub(crate) fn commit_interaction_in(&mut self, uid: u64) -> Result<()> {
+        self.commit_gesture(uid, None)
+    }
+
+    /// Finish the gesture of document `uid` as one undo step made on page `made_on` (`None`: the
+    /// page shown).
+    fn commit_gesture(&mut self, uid: u64, made_on: Option<NodeId>) -> Result<()> {
         let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return Ok(()) };
         let Some(it) = ds.interaction.take() else { return Ok(()) };
-        let (uid, page) = (ds.uid, ds.page);
+        let (uid, page) = (ds.uid, made_on.unwrap_or(ds.page));
         ds.revision += 1;
         if !Arc::ptr_eq(&it.doc, &ds.doc) && *it.doc != *ds.doc {
             self.record(uid, Some(&it.label), it.doc, it.selection, page);
@@ -199,6 +232,9 @@ impl Session {
             ds.doc = it.doc;
             ds.selection = it.selection;
             ds.revision += 1;
+            if let Some(click) = it.control_click {
+                self.last_command = click.previous_command;
+            }
         }
         Ok(())
     }
@@ -304,6 +340,7 @@ impl Session {
             }
         }
         cmd::facilitate::keep(&before, &mut ds.doc);
+        let step = e.footprint.clone();
         let other = HistoryEntry { label: e.label, doc: before, selection: ds.selection.clone(), page: ds.page, footprint: e.footprint };
         if back {
             ds.history.redo.push(other);
@@ -320,6 +357,12 @@ impl Session {
                 doc.node(*id)
                     .is_some_and(|n| matches!(n.kind, figcraft_doc::NodeKind::Component { .. } | figcraft_doc::NodeKind::ComponentSet { .. }))
             });
+            // A cut undone left its mains in their library: pasting them is no longer a move.
+            if self.clipboard.undone_cut.is_none() && self.clipboard.moved_components.iter().any(|m| doc.contains(m.root)) {
+                self.clipboard.undone_cut = Some(step);
+            }
+        } else if !back && self.clipboard.source_doc == uid && self.clipboard.undone_cut.as_ref().is_some_and(|cut| Arc::ptr_eq(cut, &step)) {
+            self.clipboard.undone_cut = None;
         }
         Ok(true)
     }

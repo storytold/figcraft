@@ -385,8 +385,10 @@ fn keys(app: &mut FigApp, ctx: &Context) {
     if widget.is_some() && on_background && press.is_none() {
         tabbed(&mut app.ui.nav, ctx, at_end, focused);
     }
-    // F6 / Shift+F6 (and the commands they run).
-    if let Some((id, key, m)) = binding_pressed(ctx, &[NEXT_REGION, PREVIOUS_REGION]) {
+    // F6 / Shift+F6 (and the commands they run); an open modal keeps the keyboard.
+    if !ctx.memory(|m| m.top_modal_layer().is_some())
+        && let Some((id, key, m)) = binding_pressed(ctx, &[NEXT_REGION, PREVIOUS_REGION])
+    {
         ctx.input_mut(|i| i.consume_key(m, key));
         app.ui.nav.step(if id == NEXT_REGION { 1 } else { -1 });
     }
@@ -969,6 +971,11 @@ pub fn toggle(resp: &Response, tip: &str, on: bool) {
 /// A static, non-editable text label.
 pub fn label(resp: &Response, text: &str) {
     node(resp, text, |n| n.set_role(Role::Label));
+}
+
+/// A heading over a group of controls (a Preferences section), for a screen reader's list of headings.
+pub fn heading(resp: &Response, text: &str) {
+    node(resp, text, |n| n.set_role(Role::Heading));
 }
 
 /// A status shown in place (a badge), with what it means.

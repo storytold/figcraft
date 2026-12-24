@@ -28,7 +28,7 @@ app that can't write the file doesn't listen.
 **The agents channel.** While the person lets agents use FigCraft, the window also serves the same
 methods on a loopback port of the suite's agents channel (craft-libs
 `craft_automation::agents::AgentLink`, the same in every Craft app). The consent is the person's
-own: Preferences › AI agents… › Let AI agents use this window (`connectAgents` in the preferences,
+own: Preferences › Integrations › AI agents… › Let AI agents use this window (`connectAgents` in the preferences,
 off by default, as PhotoCraft saves it; a saved Control Port alone is no consent). Allow Agent Control off refuses agents either way. With the Craft suite's `AI-MCP` flag, the
 ArtCraft Launcher's agents switch decides instead. Only the person changes these: `pref.agents`
 refuses a change from any control-channel request (the agents channel, `--control`, the in-app
@@ -420,7 +420,7 @@ file; a batch whose file changed before a frame took it is not applied, and its 
 
 Invoke a menu item exactly like clicking it (this may open a dialog). Returns `{ok, lastError}`.
 
-### `ui.set {rightTab?, leftTab?, theme?, home?, homeSection?, homeSearch?, homeFolder?, homeProjectsKind?, homeProjectsFilter?, homeProjectsView?, homeRecentsView?, homeRecentsSort?, homeRecentsOrder?, palette?, mainMenu?, focusRegion?, colorPicker?, variables?, layerFilter?, collapseLayers?, exportPreview?, preview?, previewWindow?, presentScroll?, colorProfileDialog?, stylePicker?, stylePickerEdit?, stylePickerView?, iconGallery?, protoEditor?, contextMenu?, contextSelectLayer?, commentOpen?, commentDraft?, commentFilter?, commentSort?, commentSearch?, commentReply?, commentEdit?, presentComments?, devCompare?, devCompareMode?, devCompareSplit?, annotationFilter?, resetFrameStats?, pluginsWindow?, pluginsTab?, pluginConfirm?, pluginForm?, devCompareVersion?, versionCompare?, versionCompareMode?, notices?}`
+### `ui.set {rightTab?, leftTab?, theme?, home?, homeSection?, homeSearch?, homeFolder?, homeProjectsKind?, homeProjectsFilter?, homeProjectsView?, homeRecentsView?, homeRecentsSort?, homeRecentsOrder?, palette?, mainMenu?, focusRegion?, colorPicker?, variables?, layerFilter?, collapseLayers?, exportPreview?, preview?, previewWindow?, previewFollow?, presentScroll?, colorProfileDialog?, stylePicker?, stylePickerEdit?, stylePickerView?, iconGallery?, protoEditor?, contextMenu?, contextSelectLayer?, commentOpen?, commentDraft?, commentFilter?, commentSort?, commentSearch?, commentReply?, commentEdit?, presentComments?, devCompare?, devCompareMode?, devCompareSplit?, annotationFilter?, resetFrameStats?, pluginsWindow?, pluginsTab?, pluginConfirm?, pluginForm?, devCompareVersion?, versionCompare?, versionCompareMode?, notices?}`
 
 Switch panels and modes: `rightTab` `design|prototype|inspect`, `leftTab` `file|assets|plugins|shapes` (`shapes`: the More shapes panel of a board), `theme`,
 `home` (bool), `homeSection` (`recents`, `online`, `templates`, or the project library's `projects`, `folders`, `favorites` or `folder`: which section the home screen shows, as `ui.inspect` reports it; opening
@@ -446,7 +446,9 @@ layers tree), `exportPreview` (bool: the Design panel Export section's preview),
 frame id: open the prototype preview pane like `proto.preview`; false or `null` closes it),
 `previewWindow` (bool: show the open preview pane in an OS window of its own, or back over the
 canvas; a one-window build keeps it over the canvas; `ui.inspect`
-reports it as `previewWindow`), `presentWindow` (false or `null`: close the presentation in an OS
+reports it as `previewWindow`), `previewFollow` (bool: the open preview pane's following, also
+`proto.preview {follow}`: the editor selects and shows each screen the prototype reaches, and
+turned on, the screen on now; `ui.inspect` reports it as `preview.follow`), `presentWindow` (false or `null`: close the presentation in an OS
 window of its own, which `proto.present {window: true}` opens, ending it; `ui.inspect` reports its
 player as `presentWindow`, `null` without one), `presentScroll` (`[x, y]`: scroll the presented screen, the full window's else the pane's, clamped
 to what it can scroll), `colorProfileDialog` (`srgb|displayP3`: open File ▸ Color profile with that
@@ -524,6 +526,20 @@ command does the same.
 Closing a window closes its files, asking first when one has unsaved changes; the main window
 closing while others are open takes over one of them, and closing the last window quits.
 
+### `save.status {ticket}`
+
+The desktop app writes a `file.save` to a `.figcraft` path on a worker thread, in a hidden window
+too, so the window keeps answering while a large file is written. A save can still take longer than
+its request waits for a reply (60 s by default); the file is saved when it finishes. A client that
+sends `engine.execute {command: "file.save", params, ticket}` with a `ticket` of its own (a unique
+string of up to 128 bytes) can ask how that save stands: `save.status {ticket}` answers
+`{state: "saving"}`, `{state: "done", ok: true, result}`, `{state: "done", ok: false, error}`, or
+`{state: "unknown"}` when no save with that ticket started on the worker (it expired in the queue
+before it started, failed before writing, or finished more than 15 minutes ago). Saves to a `.fig`
+copy or a file with no path run on the UI thread and are not tracked. `figcraft-cli mcp`'s
+`save_file` sends a ticket and, when the reply is lost or comes too late, asks about it for up to
+10 minutes.
+
 ### `agent.folders {}`
 
 The folders this connection's requests may open files from and save them to:
@@ -545,7 +561,7 @@ request, and `figcraft-cli mcp` sends it nothing else: the call fails and says t
 ### `app.quit {}`
 
 Close the app (every window, without asking about unsaved changes). Their changes are lost,
-unless Preferences ▸ Keep unsaved files when quitting (`pref.keepUnsaved`) is on and their recovery
+unless Preferences ▸ Files ▸ Keep unsaved files when quitting (`pref.keepUnsaved`) is on and their recovery
 copies could be written: then they open again, unsaved, at the next start. With that preference
 on, a copy that can't be written refuses the quit with an error and leaves the files open.
 

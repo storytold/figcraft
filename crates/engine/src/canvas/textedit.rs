@@ -272,8 +272,13 @@ fn edit(s: &mut Session, f: impl FnOnce(&mut TextData, &mut TextEdit)) -> Result
 /// document untouched, so an IME deletion that finds nothing to delete does not cancel an
 /// in-progress composition.
 fn edit_if(s: &mut Session, f: impl FnOnce(&mut TextData, &mut TextEdit) -> bool) -> Result<bool> {
+    let Some(mut te) = s.ds()?.text_edit.clone() else { return Err(EngineError::Other("not editing text".into())) };
+    // Typing after a range's slider click starts another text step, even inside the double-click interval.
+    if s.ds()?.interaction.as_ref().is_some_and(|edit| edit.control_click.is_some()) {
+        s.commit_interaction()?;
+    }
+    resume(s)?;
     let ds = s.ds_mut()?;
-    let Some(mut te) = ds.text_edit.clone() else { return Err(EngineError::Other("not editing text".into())) };
     let before = ds.doc.clone();
     let doc = ds.doc_mut();
     let n = doc.get_mut(te.id)?;
@@ -1268,9 +1273,29 @@ fn whole_mentions(text: &str, mut spans: Vec<(usize, usize, figcraft_doc::TextSt
 
 /// The selected range while editing (for styling commands), or None.
 pub fn selected_range(s: &Session) -> Option<(NodeId, usize, usize)> {
-    let te = s.ds().ok()?.text_edit.clone()?;
-    let (a, b) = range(&te);
+    let te = s.ds().ok()?.text_edit.as_ref()?;
+    let (a, b) = range(te);
     Some((te.id, a, b))
+}
+
+/// The character range shown by formatting controls. At a caret in mixed text, use the run
+/// to its left (the first run at the start), as for the caret's own appearance.
+pub fn styling_range(s: &Session) -> Option<(NodeId, usize, usize)> {
+    styling_range_in(s, s.ds().ok()?.document_itself())
+}
+
+pub(crate) fn styling_range_in(s: &Session, doc: &Document) -> Option<(NodeId, usize, usize)> {
+    let selected @ (id, a, b) = selected_range(s)?;
+    if a == b
+        && let Some(t) = doc.node(id)?.kind.text()
+        && !t.runs.is_empty()
+    {
+        let at = a.saturating_sub(1);
+        if let Some((start, end, _)) = t.spans().into_iter().find(|(start, end, _)| *start <= at && at < *end) {
+            return Some((id, start, end));
+        }
+    }
+    Some(selected)
 }
 
 #[cfg(test)]

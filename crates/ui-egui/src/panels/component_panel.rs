@@ -18,14 +18,14 @@ use egui::{Id, Sense, Ui, vec2};
 use figcraft_doc::{Document, Node, NodeId, NodeKind, PropDef, SlotSettings, VariableType};
 use figcraft_engine::cmd::component::{can_add_variant, can_combine_variants};
 use figcraft_engine::components::{
-    PROP_BINDING, default_variant, inside_instance, instance_prop_list, owning_component, owning_instance, prop_list, slot_def, slot_edited,
-    slots_of, variant_conflicts, variant_name, variant_options, variant_props, variant_set, variants_with,
+    PROP_BINDING, default_variant, inside_instance, instance_prop_list, malformed_variants, owning_component, owning_instance, prop_list, slot_def,
+    slot_edited, slots_of, variant_conflicts, variant_name, variant_options, variant_props, variant_set, variants_with,
 };
 use figcraft_engine::library;
 use serde_json::{Value, json};
 
 use crate::FigApp;
-use crate::i18n::{tr, tr_noop, trn};
+use crate::i18n::{tr, tr_noop, trf, trn};
 use crate::icons::{self, Icon};
 use crate::list_drag::ListDrag;
 use crate::right::{menu_item, menu_popup, row, row_rect};
@@ -135,6 +135,18 @@ pub(crate) fn docs_link(app: &mut FigApp, ui: &mut Ui, url: &str) {
     });
 }
 
+/// Read-only documentation for the instance panel and Inspect.
+pub(crate) fn localized_component_docs(doc: &Document, id: NodeId) -> (String, String) {
+    use figcraft_engine::components::{NoteSource, component_docs_with_labels};
+    component_docs_with_labels(doc, id, |source, name, note| {
+        let args: &[(&str, &dyn std::fmt::Display)] = &[("name", &name), ("note", &note)];
+        match source {
+            NoteSource::Set => trf("Set {name}: {note}", args),
+            NoteSource::Variant => trf("Variant {name}: {note}", args),
+        }
+    })
+}
+
 /// A component's description and documentation link (from
 /// [`figcraft_engine::components::component_docs`]), read-only.
 pub(crate) fn docs_ui(app: &mut FigApp, ui: &mut Ui, description: &str, url: &str) {
@@ -228,7 +240,7 @@ fn slot_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, slot: NodeId, nam
 /// The fill menu of slot `slot` inside an instance: its preferred components first, then (unless
 /// it takes `only_preferred` ones) every local component of `comps` and the published components
 /// of enabled libraries, under a search field as in the swap menus; then, in place while those
-/// scroll, select the slot and reset it to the main's default content.
+/// scroll, select the slot, clear it and reset it to the main's default content.
 fn slot_fill(
     app: &mut FigApp,
     ui: &mut Ui,
@@ -240,8 +252,9 @@ fn slot_fill(
     w: f32,
 ) {
     let edited = slot_edited(doc, slot);
-    let label = match (edited, doc.node(slot).map_or(0, |n| n.children.len())) {
-        (false, 0) => tr("Empty").to_string(),
+    let count = doc.node(slot).map_or(0, |n| n.children.len());
+    let label = match (edited, count) {
+        (_, 0) => tr("Empty").to_string(),
         (false, _) => tr("Default content").to_string(),
         (true, k) => trn("{n} layers", k, &[]),
     };
@@ -262,6 +275,10 @@ fn slot_fill(
     let footer = |ui: &mut Ui| {
         if menu_item(ui, tr("Select slot"), "") {
             cmd = Some(("select.set", json!({"ids": [slot.0]})));
+            ui.close();
+        }
+        if count > 0 && menu_item(ui, tr("Clear slot"), "") {
+            cmd = Some(("instance.clearSlot", json!({"id": slot.0})));
             ui.close();
         }
         if edited && menu_item(ui, tr("Reset slot"), "") {
@@ -350,9 +367,7 @@ fn current_variant_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, variant: &N
             });
         });
     }
-    if variant_conflicts(doc, set).iter().any(|g| g.contains(&variant.id)) {
-        conflicts_warning(app, ui, doc, set);
-    }
+    variant_warnings(app, ui, doc, set, Some(variant.id));
     // The set's other properties apply to this variant too, at their defaults: listed so they
     // don't look missing (#3020), edited on the set like the variant properties. A slot has no
     // default to show.
@@ -377,14 +392,33 @@ fn current_variant_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, variant: &N
     }
 }
 
-/// The warning that variants of `set` share a combination of property values, with a button that
-/// selects every variant in the conflicting groups.
-fn conflicts_warning(app: &mut FigApp, ui: &mut Ui, doc: &Document, set: NodeId) {
+/// The set's variant diagnostics that concern `variant` (any variant when `None`): variants sharing
+/// a combination of property values, and names that aren't `Property=Value` pairs. Each warning
+/// has a button that selects the variants it is about.
+fn variant_warnings(app: &mut FigApp, ui: &mut Ui, doc: &Document, set: NodeId, variant: Option<NodeId>) {
+    let concerns = |ids: &[NodeId]| !ids.is_empty() && variant.is_none_or(|v| ids.contains(&v));
+    let conflicts: Vec<NodeId> = variant_conflicts(doc, set).into_iter().flatten().collect();
+    if concerns(&conflicts) {
+        variant_warning(
+            app,
+            ui,
+            tr("Some variants have the same property values: give each one a unique combination"),
+            tr("Select conflicting variants"),
+            conflicts,
+        );
+    }
+    let malformed = malformed_variants(doc, set);
+    if concerns(&malformed) {
+        let note = tr("Some variant names aren't Property=Value pairs, so their values can't be chosen: rename them");
+        variant_warning(app, ui, note, tr("Select invalid variants"), malformed);
+    }
+}
+
+fn variant_warning(app: &mut FigApp, ui: &mut Ui, note: &str, button: &str, ids: Vec<NodeId>) {
     let t = Tokens::get(ui.ctx());
-    widgets::note(ui, tr("Some variants have the same property values: give each one a unique combination"), t.warning);
+    widgets::note(ui, note, t.warning);
     row(ui, 32.0, |ui| {
-        if widgets::button(ui, tr("Select conflicting variants"), false, true).clicked() {
-            let ids: Vec<NodeId> = variant_conflicts(doc, set).into_iter().flatten().collect();
+        if widgets::button(ui, button, false, true).clicked() {
             app.run("select.set", json!({"ids": ids}));
         }
     });
@@ -448,12 +482,12 @@ fn properties_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId) {
     if defs.is_empty() && variants.is_empty() {
         widgets::note(ui, tr("Add properties to make instances configurable"), t.text_tertiary);
     }
-    if is_set && !variant_conflicts(doc, owner).is_empty() {
-        conflicts_warning(app, ui, doc, owner);
+    if is_set {
+        variant_warnings(app, ui, doc, owner, None);
     }
     // Variant properties, one row each: the name (renamed in place), the values, a button that
     // opens Edit property (the default and the values) and delete. Dragged by their left margin to
-    // reorder them (only among themselves: the shared ones keep the engine's order).
+    // reorder them among themselves.
     let mut drag = ListDrag::in_order(ui, ("variant_props", owner));
     for (i, (k, vals)) in variants.iter().enumerate() {
         let header = row_rect(ui, 32.0, |ui| {
@@ -497,17 +531,26 @@ fn properties_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId) {
     {
         app.run("component.editProperty", json!({"id": owner, "name": k, "index": to}));
     }
-    // Shared properties.
-    for (k, d) in &defs {
-        if matches!(d, PropDef::Variant { .. }) {
-            continue;
-        }
-        row(ui, 32.0, |ui| {
+    // Shared properties, dragged by their left margin as the variant ones are, among themselves;
+    // Alt+Up / Alt+Down on a focused name move it one place. `shared` keeps a variant property of
+    // the same name from moving instead.
+    let shared: Vec<&(String, PropDef)> = defs.iter().filter(|(_, d)| !matches!(d, PropDef::Variant { .. })).collect();
+    let mut drag = ListDrag::in_order(ui, ("shared_props", owner));
+    let mut moved = None;
+    for (i, (k, d)) in shared.iter().copied().enumerate() {
+        let header = row_rect(ui, 32.0, |ui| {
             let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
             icons::paint(ui.painter(), ir, type_icon(d), COMPONENT);
             let name_w = name_width(ui, SHARED_W + BUTTON + widgets::GUTTER, 96.0);
-            if let Some(nn) = widgets::text_field(ui, Id::unique(("prop_name", owner, k.as_str())), k, name_w, tr("Name")) {
+            let name_id = Id::unique(("prop_name", owner, k.as_str()));
+            if let Some(nn) = widgets::text_field(ui, name_id, k, name_w, tr("Name")) {
                 rename_property(app, owner, k, &nn);
+            }
+            if ui.memory(|m| m.has_focus(name_id.with("click")))
+                && let Some(down) = crate::variables_panel::take_step(ui)
+                && let Some(to) = if down { Some(i + 1).filter(|t| *t < shared.len()) } else { i.checked_sub(1) }
+            {
+                moved = Some((i, to));
             }
             match d {
                 PropDef::Boolean { default } => {
@@ -541,6 +584,12 @@ fn properties_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId) {
                 edit_button(app, ui, owner, k);
             });
         });
+        drag.row(ui, i, header, header, || k.clone());
+    }
+    if let Some((from, to)) = drag.finish(ui).or(moved)
+        && let Some((k, _)) = shared.get(from)
+    {
+        app.run("component.editProperty", json!({"id": owner, "name": k, "index": to, "shared": true}));
     }
     // A lone main component too: Add variant makes it a set of itself and the new variant.
     if can_add_variant(doc, owner) {
@@ -1129,8 +1178,9 @@ fn instance_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, n: &Node) {
             app.run("component.goToMain", json!({"id": id}));
         }
     });
-    // The main component's description and documentation link (the set's when the variant has none).
-    let (description, url) = figcraft_engine::components::component_docs(doc, id);
+    // The main component's description and documentation link: a variant's set's and own
+    // descriptions together, each labelled; its set's link when it has none.
+    let (description, url) = localized_component_docs(doc, id);
     if !(description.is_empty() && url.is_empty()) {
         docs_ui(app, ui, &description, &url);
     }

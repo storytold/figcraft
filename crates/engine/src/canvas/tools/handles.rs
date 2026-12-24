@@ -532,7 +532,7 @@ pub(crate) fn held_sides(handle: Handle, w0: f64, h0: f64, keep: bool, from_cent
 }
 
 /// A handle's point in its box's axes (`w0`×`h0`): a corner or an edge's middle.
-fn handle_point(h: Handle, w0: f64, h0: f64) -> Point {
+pub(super) fn handle_point(h: Handle, w0: f64, h0: f64) -> Point {
     match h {
         Handle::Corner(0) | Handle::Rotate(0) => Point::new(0.0, 0.0),
         Handle::Corner(1) | Handle::Rotate(1) => Point::new(w0, 0.0),

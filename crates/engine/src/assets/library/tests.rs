@@ -174,6 +174,19 @@ fn publish_manifest_roundtrip() {
     republish_bumps_touched(&mut s, &k);
 }
 
+/// Renaming only a component's page is a change to publish: readers file it under the new name.
+#[test]
+fn renaming_a_source_folder_republishes() {
+    let mut s = Session::new();
+    let k = kit(&mut s);
+    ex(&mut s, "library.publish", json!({}));
+    ex(&mut s, "page.rename", json!({"name": "Renamed"}));
+    let r = ex(&mut s, "library.publish", json!({}));
+    assert_eq!(r["version"], 2);
+    let snap = s.doc().unwrap().published.clone().unwrap().doc.clone();
+    assert_eq!(asset_folder(&snap, k.button).0.first().map(String::as_str), Some("Renamed"));
+}
+
 /// `add_place_and_update_keep_overrides`: library copies refuse every edit and roll back.
 fn assert_remote_read_only(s: &mut Session, b: NodeId, remote_button: NodeId) {
     let unchanged = s.doc().unwrap().clone();
@@ -235,6 +248,67 @@ fn library_updates_flow(s: &mut Session, lib: &mut Session, k: &Kit, lid: &str, 
     ex(s, "component.resetInstance", json!({"ids": [b]}));
     assert_eq!(chars(s, node(s, b).children[0]), "Go");
     card_inst
+}
+
+#[test]
+fn update_review_distinguishes_older_snapshots_with_identical_manifests() {
+    let mut s = Session::new();
+    let k = kit(&mut s);
+    ex(&mut s, "library.publish", json!({}));
+    let mut lib = s.doc().unwrap().published.as_deref().unwrap().clone();
+    let doc = Arc::make_mut(&mut lib.doc);
+    let page = doc.pages[0];
+    doc.node_mut(page).unwrap().guid = NodeGuid::ZERO;
+    let before = release_token(&lib).unwrap();
+    let bytes = crate::library_server::archive(&lib).unwrap();
+    let reread = crate::library_server::read_archive(&bytes).unwrap();
+    assert_eq!(release_token(&reread).unwrap(), before);
+    Arc::make_mut(&mut lib.doc).node_mut(k.label).unwrap().name = "Caption".into();
+    assert_ne!(release_token(&lib).unwrap(), before);
+}
+
+/// Reviewing updates shows each library's release note beside its name and version, and leaves
+/// every update pending.
+#[test]
+fn update_review_shows_each_publishers_note() {
+    let d = dir("notes");
+    let mut s = Session::new();
+    let mut libs = Vec::new();
+    for (file, note) in [("alpha.figcraft", "Rounder buttons"), ("beta.figcraft", "New brand blue")] {
+        let path = path_str(&d.join(file));
+        let mut lib = Session::new();
+        let k = kit(&mut lib);
+        let lid = publish_to(&mut lib, &path);
+        ex(&mut s, "library.add", json!({"path": path}));
+        ex(&mut s, "library.place", json!({"library": lid, "component": "Button", "x": 0, "y": 0}));
+        ex(&mut lib, "text.set", json!({"id": k.label, "characters": "Go"}));
+        ex(&mut lib, "library.publish", json!({"description": note}));
+        ex(&mut lib, "file.save", json!({}));
+        libs.push((lid, note));
+    }
+    let review = |s: &mut Session| ex(s, "library.updates", json!({}));
+    let first = review(&mut s);
+    for (lid, note) in &libs {
+        let row = first["libraries"].as_array().unwrap().iter().find(|l| l["id"] == *lid).unwrap_or_else(|| panic!("{lid} listed: {first}"));
+        assert_eq!((row["description"].as_str(), row["version"].as_u64()), (Some(*note), Some(2)), "{row}");
+        assert!(row["name"].as_str().is_some_and(|n| !n.is_empty()), "{row}");
+    }
+    assert_eq!(review(&mut s), first, "reviewing accepts nothing");
+    let doc = s.doc().unwrap();
+    assert!(libs.iter().all(|(lid, _)| doc.libraries.link(lid).map(|l| l.version) == Some(1)), "both revisions stay pending");
+    let rows = first["libraries"].as_array().unwrap();
+    libs.sort_by(|a, b| a.0.cmp(&b.0));
+    let (first, second) = (&libs[0].0, &libs[1].0);
+    for invalid in [json!(1), json!("unknown")] {
+        assert!(s.execute("library.acceptUpdates", &json!({"ids": {first: 2, second: invalid}})).is_err());
+        assert!(s.doc().unwrap().libraries.enabled.iter().all(|l| l.version == 1), "check both revisions before applying either");
+    }
+    let token = &rows.iter().find(|row| row["id"] == *first).unwrap()["release"];
+    assert!(token.is_string());
+    ex(&mut s, "library.acceptUpdates", json!({"ids": {first: token}}));
+    let remaining = review(&mut s);
+    assert_eq!(remaining["libraries"].as_array().unwrap().len(), 1);
+    assert_eq!(remaining["libraries"][0]["id"], *second);
 }
 
 /// Detaching an instance of a library component counts it, for the library's analytics: kept with
@@ -963,4 +1037,67 @@ fn a_cached_team_library_gives_its_guidelines_when_confined() {
     assert!(entry["error"].as_str().is_some_and(|e| e.contains(crate::file_access::NETWORK_REFUSED)), "{l}");
     assert_eq!(entry["documents"], json!([{"name": "Voice", "markdown": "Short sentences."}]), "{l}");
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `library.place` given the content that was looked at (`snapshot`) or its `version` places
+/// nothing once other content was published, even under the same version number (publish, undo,
+/// edit, publish again), nor with a malformed check; it places from the content it was given.
+#[test]
+fn place_refuses_content_it_was_not_given() {
+    let d = dir("place-snapshot");
+    let lib_path = path_str(&d.join("kit.figcraft"));
+    let mut lib = Session::new();
+    let k = kit(&mut lib);
+    let lid = publish_to(&mut lib, &lib_path);
+    ex(&mut lib, "node.set", json!({"id": k.card.0, "props": {"name": "Panel"}}));
+    let v2 = ex(&mut lib, "library.publish", json!({}))["version"].clone();
+    ex(&mut lib, "file.save", json!({}));
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": lib_path}));
+    let seen = crate::cmd::library::snapshot_tag(&s.load_library(&lib_path).unwrap().doc);
+    lib.undo().unwrap();
+    ex(&mut lib, "node.set", json!({"id": k.card.0, "props": {"name": "Tile"}}));
+    assert_eq!(ex(&mut lib, "library.publish", json!({}))["version"], v2, "the same version number again");
+    ex(&mut lib, "file.save", json!({}));
+    let count = |s: &Session| s.doc().unwrap().nodes().count();
+    let before = count(&s);
+    for check in [
+        json!({"snapshot": seen}),
+        json!({"version": 1}),
+        json!({"version": "2"}),
+        json!({"version": -1}),
+        json!({"version": null}),
+        json!({"snapshot": 7}),
+        json!({"snapshot": null}),
+    ] {
+        let mut p = json!({"library": lid, "component": k.button.0});
+        p.as_object_mut().unwrap().extend(check.as_object().unwrap().clone());
+        assert!(s.execute("library.place", &p).is_err(), "{p}");
+        assert_eq!(count(&s), before, "{p} placed nothing");
+    }
+    let now = crate::cmd::library::snapshot_tag(&s.load_library(&lib_path).unwrap().doc);
+    ex(&mut s, "library.place", json!({"library": lid, "component": k.button.0, "snapshot": now, "version": v2}));
+    let placed = count(&s);
+    assert!(placed > before);
+    ex(&mut s, "library.place", json!({"library": lid, "component": k.button.0}));
+    assert!(count(&s) > placed, "without a check it places as before");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A library snapshot's tag covers its images' bytes, which its JSON leaves out: the same document
+/// without an image it references, or with other bytes of the same size under the image's key, is
+/// other content.
+#[test]
+fn a_snapshot_tag_changes_with_an_images_bytes() {
+    let image = |bytes: Vec<u8>| figcraft_doc::ImageData::new(Arc::new(bytes), 1, 1);
+    let mut with = Document::new("Kit");
+    with.images.insert("a1b2".into(), image(vec![1, 2, 3]));
+    let tag = crate::cmd::library::snapshot_tag;
+    assert_eq!(tag(&with), tag(&with.clone()), "the same content, the same tag");
+    let mut without = with.clone();
+    without.images.clear();
+    assert_ne!(tag(&with), tag(&without), "a missing image");
+    let mut swapped = with.clone();
+    swapped.images.insert("a1b2".into(), image(vec![3, 2, 1]));
+    assert_ne!(tag(&with), tag(&swapped), "other bytes under the same key, size and length");
 }
