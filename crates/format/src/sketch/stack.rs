@@ -100,12 +100,12 @@ fn item(src: &Value, m: &mut JsonMap<String, Value>, row: bool, stretch: bool) {
             h = "FILL";
         }
     }
-    let wrapped_text = src.get("_class").and_then(Value::as_str) == Some("text") && wraps_text(m);
-    if wrapped_text {
-        hug_text(m, h, v);
+    let wrapped = wraps_reflowing(m);
+    if wrapped {
+        hug_layer(m, h, v);
     }
-    // A text's frame hugs it where the text isn't stretched.
-    let hug = |s: &'static str| if wrapped_text && s != "FILL" { "HUG" } else { s };
+    // The frame hugs its layer where that isn't stretched.
+    let hug = |s: &'static str| if wrapped && s != "FILL" { "HUG" } else { s };
     m.insert("layoutSizingHorizontal".into(), json!(hug(h)));
     m.insert("layoutSizingVertical".into(), json!(hug(v)));
     let (main, cross) = if row { (h, v) } else { (v, h) };
@@ -117,18 +117,22 @@ fn item(src: &Value, m: &mut JsonMap<String, Value>, row: bool, stretch: bool) {
     }
 }
 
-/// Whether `m` is the frame `tree::bordered` put a text and its border copies in: a frame whose
-/// first layer is the text.
-fn wraps_text(m: &JsonMap<String, Value>) -> bool {
+/// Whether `m` is the frame `tree::bordered` put a layer a layout resizes (a text, a stack) and
+/// its border copies in: a frame whose first layer is that layer, its id with `-bordered`.
+fn wraps_reflowing(m: &JsonMap<String, Value>) -> bool {
+    let Some(layer) = m.get("children").and_then(Value::as_array).and_then(|k| k.first()) else { return false };
+    let is = |k: &str| layer.get(k).and_then(Value::as_str);
     m.get("type").and_then(Value::as_str) == Some("FRAME")
-        && m.get("children").and_then(Value::as_array).and_then(|k| k.first()).and_then(|t| t.get("type")).and_then(Value::as_str) == Some("TEXT")
+        && m.get("id").and_then(Value::as_str).is_some_and(|id| is("id") == Some(format!("{id}-bordered").as_str()))
+        && (is("type") == Some("TEXT") || layer.get("layoutMode").is_some())
 }
 
-/// Make the frame `m` holding a stacked text and its border copies (see [`wraps_text`]) an auto
-/// layout of the text alone, hugging it where the item (sized `h` by `v`) doesn't fill the stack
-/// and stretching it where it does: the stack places the frame by the text's measured size, and
-/// the copies, out of that layout and of fixed size, stretch to the frame as it changes.
-fn hug_text(m: &mut JsonMap<String, Value>, h: &str, v: &str) {
+/// Make the frame `m` holding a stacked text or stack and its border copies (see
+/// [`wraps_reflowing`]) an auto layout of that layer alone, hugging it where the item (sized `h`
+/// by `v`) doesn't fill the stack and stretching it where it does: the stack places the frame by
+/// the layer's measured size, and the copies, out of that layout and of fixed size, stretch to the
+/// frame as it changes.
+fn hug_layer(m: &mut JsonMap<String, Value>, h: &str, v: &str) {
     let mode = |s: &str| if s == "FILL" { "FIXED" } else { "AUTO" };
     m.insert("layoutMode".into(), json!("HORIZONTAL"));
     m.insert("itemSpacing".into(), json!(0.0));

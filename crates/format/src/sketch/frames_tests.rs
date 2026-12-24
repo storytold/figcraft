@@ -104,6 +104,24 @@ fn bordered_stack_items_stay_one_item() {
     assert_eq!(inside, ["Two", "Two (border)"]);
 }
 
+/// Border copies, and the frames holding them, count against the file's layer budget before
+/// they're made: the import stays within it, keeps the copies it has room for, and says which
+/// borders it left out.
+#[test]
+fn border_copies_are_budgeted() {
+    let border = |pos: i64, t: f64| json!({"_class": "border", "isEnabled": true, "fillType": 0, "color": color(0.0, 0.0, 0.0, 1.0), "position": pos, "thickness": t});
+    let layers: Vec<Value> = (0..30)
+        .map(|i| styled(rect(&format!("R{i}"), 0.0, 0.0, 20.0, 20.0), "borders", json!([border(1, 1.0), border(2, 4.0), border(0, 2.0)])))
+        .collect();
+    let z = sketch_zip("2026.3.1", 196, document(&["P"]), &[page("P", "Page", layers)], &[]);
+    // Each layer takes four with its frame and two copies: the eleventh has no room for its copies.
+    let (doc, warnings) = super::import_within_nodes(&z, "f", 42).unwrap();
+    let layers = doc.nodes().filter(|n| !matches!(n.kind, NodeKind::Page { .. })).count();
+    assert!(layers <= 42, "{layers} layers");
+    assert_eq!(doc.nodes().filter(|n| n.name == "R0 (border)").count(), 2, "the first layer's borders fit");
+    assert!(warnings.iter().any(|w| w.contains("borders past")), "{warnings:?}");
+}
+
 /// A frame resized as an instance's layer follows its pins and sizing (Sketch 2025+ keep them in
 /// `horizontalPins`/`horizontalSizing`, `resizingConstraint` stays 63).
 #[test]

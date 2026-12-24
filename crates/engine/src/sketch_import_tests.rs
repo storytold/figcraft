@@ -410,12 +410,15 @@ fn sketch_overridden_bordered_text_reflows_its_stack() {
     let font = json!({"name": "Helvetica", "size": 12});
     let run = json!({"location": 0, "length": 2, "attributes": {"MSAttributedStringFontAttribute": {"attributes": font}}});
     let border = |pos: i64, t: f64| json!({"isEnabled": true, "fillType": 0, "position": pos, "thickness": t, "color": {"red": 1, "green": 0, "blue": 0, "alpha": 1}});
+    // A spread shadow too, which a layout can't measure through a group.
+    let shadow = json!({"_class": "shadow", "isEnabled": true, "blurRadius": 0, "offsetX": 2, "offsetY": 2, "spread": 3,
+        "color": {"red": 0, "green": 0, "blue": 0, "alpha": 1}, "contextSettings": {"blendMode": 0, "opacity": 1}});
     let label = shape(
         "text",
         "Label",
         [8.0, 4.0, 14.0, 16.0],
         json!({"attributedString": {"string": "Go", "attributes": [run]}, "horizontalSizing": 1, "verticalSizing": 1,
-            "style": {"fills": [], "borders": [border(1, 1.0), border(2, 3.0)]}}),
+            "style": {"fills": [], "borders": [border(1, 1.0), border(2, 3.0)], "shadows": [shadow]}}),
     );
     let dot = shape("oval", "Dot", [28.0, 9.0, 6.0, 6.0], json!({"points": []}));
     let layout = json!({"_class": "MSImmutableFlexGroupLayout", "flexDirection": 0, "justifyContent": 0, "alignItems": 1, "allGuttersGap": 6, "stackingOrder": 0});
@@ -572,6 +575,102 @@ fn sketch_clipped_symbols_draw_all_their_borders() {
         // The layer reaching past the edge stays clipped there.
         assert!(px(11).alpha() < 30, "{kind}: the clip lets {:?} through", px(11));
     }
+}
+
+/// A symbol that clips its layers casts its spread shadow from all it draws, its outside border
+/// too, in the master and in its instances.
+#[test]
+fn sketch_clipped_symbols_spread_shadows_from_all_their_borders() {
+    let border = |pos: i64, t: f64| json!({"isEnabled": true, "fillType": 0, "position": pos, "thickness": t, "color": {"red": 1, "green": 0, "blue": 0, "alpha": 1}});
+    let shadow = json!({"_class": "shadow", "isEnabled": true, "blurRadius": 0, "offsetX": 20, "offsetY": 0, "spread": 4,
+        "color": {"red": 0, "green": 0, "blue": 0, "alpha": 1}, "contextSettings": {"blendMode": 0, "opacity": 1}});
+    let master = shape(
+        "symbolMaster",
+        "Badge",
+        [0.0, 0.0, 40.0, 40.0],
+        json!({"symbolID": "S", "groupBehavior": 1, "clippingBehavior": 1, "layers": [],
+            "style": {"fills": [], "borders": [border(1, 2.0), border(2, 8.0)], "shadows": [shadow]}}),
+    );
+    let inst = shape("symbolInstance", "Copy", [100.0, 100.0, 40.0, 40.0], json!({"symbolID": "S", "overrideValues": []}));
+    let data = base64::engine::general_purpose::STANDARD.encode(sketch_with("2026.3.1", &[("A", "Page")], &[master, inst]));
+    let mut s = Session::new();
+    s.execute("file.open", &json!({"data": data, "name": "x.sketch"})).unwrap();
+    let doc = s.doc().unwrap();
+    for kind in ["component", "instance"] {
+        let n = doc
+            .nodes()
+            .find(|n| match kind {
+                "component" => matches!(n.kind, NodeKind::Component { .. }),
+                _ => matches!(n.kind, NodeKind::Instance { .. }),
+            })
+            .unwrap_or_else(|| panic!("no {kind}"));
+        let b = doc.world_bounds(n.id).unwrap();
+        let area = figcraft_doc::geom::Rect::new(b.x0 - 20.0, b.y0 - 20.0, b.x1 + 40.0, b.y1 + 20.0);
+        let pix = figcraft_render::render_area(doc, &[n.id], area, 1.0).unwrap();
+        // The right edge is at 60 in the area, the outside border's to 68: its shadow 20 to the
+        // right reaches 88, and 92 with the spread. The inside border's ends at 84 spread.
+        let c = pix.pixel(90, 40).unwrap();
+        assert!(c.alpha() > 200 && c.red() < 60, "{kind}: the spread shadow of the outside border: {c:?}");
+    }
+}
+
+/// A stack with borders of different widths inside another stack still hugs its layers when an
+/// override changes them: the outer stack makes room for it, and its borders follow it.
+#[test]
+fn sketch_bordered_stacks_reflow_their_parent_stack() {
+    let font = json!({"name": "Helvetica", "size": 12});
+    let run = json!({"location": 0, "length": 2, "attributes": {"MSAttributedStringFontAttribute": {"attributes": font}}});
+    let border = |pos: i64, t: f64| json!({"isEnabled": true, "fillType": 0, "position": pos, "thickness": t, "color": {"red": 1, "green": 0, "blue": 0, "alpha": 1}});
+    let label = shape(
+        "text",
+        "Label",
+        [4.0, 4.0, 14.0, 16.0],
+        json!({"attributedString": {"string": "Go", "attributes": [run]}, "horizontalSizing": 1, "verticalSizing": 1}),
+    );
+    let layout = |gap: f64| json!({"_class": "MSImmutableFlexGroupLayout", "flexDirection": 0, "justifyContent": 0, "alignItems": 1, "allGuttersGap": gap, "stackingOrder": 0});
+    let chip = shape(
+        "group",
+        "Chip",
+        [8.0, 4.0, 22.0, 24.0],
+        json!({"groupBehavior": 1, "groupLayout": layout(0.0), "horizontalSizing": 1, "verticalSizing": 1,
+            "leftPadding": 4, "rightPadding": 4, "topPadding": 4, "bottomPadding": 4, "layers": [label],
+            "style": {"fills": [], "borders": [border(1, 1.0), border(2, 3.0)]}}),
+    );
+    let dot = shape("oval", "Dot", [36.0, 13.0, 6.0, 6.0], json!({"points": []}));
+    // Sketch lists a stack's first item last: the chip, then the dot.
+    let master = shape(
+        "symbolMaster",
+        "Row",
+        [0.0, 0.0, 52.0, 32.0],
+        json!({"symbolID": "S", "groupBehavior": 1, "groupLayout": layout(6.0), "horizontalSizing": 1, "verticalSizing": 1,
+            "leftPadding": 8, "rightPadding": 10, "topPadding": 4, "bottomPadding": 4, "layers": [dot, chip]}),
+    );
+    let ov = json!([{"_class": "overrideValue", "overrideName": "Label_stringValue", "value": "A much longer label here"}]);
+    let inst = shape(
+        "symbolInstance",
+        "Long",
+        [0.0, 100.0, 160.0, 32.0],
+        json!({"symbolID": "S", "overrideValues": ov, "horizontalSizing": 1, "verticalSizing": 1}),
+    );
+    let data = base64::engine::general_purpose::STANDARD.encode(sketch_with("2026.3.1", &[("A", "Page")], &[master, inst]));
+    let mut s = Session::new();
+    s.execute("file.open", &json!({"data": data, "name": "x.sketch"})).unwrap();
+    let doc = s.doc().unwrap();
+    let inst = doc.nodes().find(|n| n.name == "Long").unwrap().id;
+    let under = doc.subtree(inst);
+    let find = |name: &str| under.iter().copied().find(|id| doc.node(*id).is_some_and(|n| n.name == name)).unwrap();
+    let text = under.iter().copied().find(|id| doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)))).unwrap();
+    let stack = doc.node(text).unwrap().parent.unwrap();
+    let item = doc.node(stack).unwrap().parent.unwrap();
+    let bounds = |id| doc.world_bounds(id).unwrap();
+    let (t, st, it, d) = (bounds(text), bounds(stack), bounds(item), bounds(find("Dot")));
+    assert!(t.width() > 60.0, "the label was measured: {t:?}");
+    assert!((st.x0 - t.x0 + 4.0).abs() < 0.5 && (st.x1 - t.x1 - 4.0).abs() < 0.5, "the inner stack hugs the label: {st:?} {t:?}");
+    assert!((it.x0 - st.x0).abs() < 0.5 && (it.x1 - st.x1).abs() < 0.5, "the item is the inner stack's size: {it:?} {st:?}");
+    assert!((d.x0 - st.x1 - 6.0).abs() < 0.5, "the dot after the inner stack and the gap: {d:?} {st:?}");
+    let copy = bounds(find("Chip (border)"));
+    assert!((copy.x0 - st.x0).abs() < 0.5 && (copy.x1 - st.x1).abs() < 0.5, "the border {copy:?} follows the inner stack {st:?}");
+    assert!(!doc.node(stack).unwrap().strokes.is_empty(), "the inner stack keeps its first border");
 }
 
 /// Border copies of a stack item move and resize with it when the stack lays an instance out
