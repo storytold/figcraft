@@ -125,7 +125,7 @@ pub(crate) fn docs_link(app: &mut FigApp, ui: &mut Ui, url: &str) {
         let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
         icons::paint(ui.painter(), ir, Icon::Link, t.icon_secondary);
         let label = tr("View documentation");
-        let resp = ui.caption(egui::RichText::new(label).font(crate::theme::regular(11.0)).color(t.accent_text)).interact(Sense::click());
+        let resp = ui.caption_with_sense(egui::RichText::new(label).font(crate::theme::regular(11.0)).color(t.accent_text), Sense::click());
         crate::a11y::link(&resp, label);
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);

@@ -17,6 +17,7 @@ pub trait EditorUi {
     fn check(&mut self, on: &mut bool, text: impl Into<WidgetText>) -> Response;
     fn link_action(&mut self, text: impl Into<WidgetText>) -> Response;
     fn caption(&mut self, text: impl Into<WidgetText>) -> Response;
+    fn caption_with_sense(&mut self, text: impl Into<WidgetText>, sense: egui::Sense) -> Response;
     fn action(&mut self, text: impl Into<WidgetText>) -> Response;
     fn compact_action(&mut self, text: impl Into<WidgetText>) -> Response;
     fn choice(&mut self, selected: bool, text: impl Into<WidgetText>) -> Response;
@@ -66,6 +67,13 @@ impl EditorUi for Ui {
 
     fn caption(&mut self, text: impl Into<WidgetText>) -> Response {
         caption(self, text.into(), self.wrap_mode())
+    }
+
+    fn caption_with_sense(&mut self, text: impl Into<WidgetText>, sense: egui::Sense) -> Response {
+        // Craft's display text may have no host widget rectangle. Register the hit
+        // target directly instead of trying to upgrade a passive response.
+        let label = self.caption(text);
+        self.interact(label.rect, label.id, sense)
     }
 
     fn action(&mut self, text: impl Into<WidgetText>) -> Response {
@@ -128,6 +136,13 @@ impl Widget for Caption {
 
 fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode) -> Response {
     let galley = text.into_galley(ui, Some(mode), ui.available_width(), TextStyle::Body);
+    let (id, rect) = ui.allocate_space(galley.size());
+    let rect = ui.layout().align_size_within_rect(galley.size(), rect);
+    // A long library update can be scrolled entirely outside the review.
+    // Keep its extent for the scrollbar without submitting hidden text.
+    if !ui.is_rect_visible(rect) {
+        return ui.interact(rect, id, egui::Sense::hover());
+    }
     let runs: Vec<_> = galley
         .job
         .sections
@@ -147,8 +162,6 @@ fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode) -> Response {
             span
         })
         .collect();
-    let (id, rect) = ui.allocate_space(galley.size());
-    let rect = ui.layout().align_size_within_rect(galley.size(), rect);
     let how = if mode == TextWrapMode::Truncate { Elide::End } else { Elide::Off };
     let response = Text::spans(&runs).id(id).elide(how).show_at(ui, rect);
     ui.ctx().accesskit_node_builder(response.id, |node| node.clear_label());

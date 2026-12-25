@@ -290,7 +290,7 @@ fn type_settings(
     ui.horizontal(|ui| {
         for (i, l) in tabs.iter().enumerate() {
             let col = if tab == i { t.text } else { t.text_secondary };
-            let r = ui.caption(egui::RichText::new(tr(l)).font(semibold(11.5)).color(col)).interact(Sense::click());
+            let r = ui.caption_with_sense(egui::RichText::new(tr(l)).font(semibold(11.5)).color(col), Sense::click());
             if r.clicked() {
                 tab = i;
             }
@@ -555,8 +555,7 @@ fn decoration_details(app: &mut FigApp, ui: &mut Ui, styles: &[TextStyle], apply
             let tip = tr("Back to the font's value");
             if !auto
                 && ui
-                    .caption(egui::RichText::new(tr("Auto")).font(regular(11.0)).color(Tokens::get(ui.ctx()).accent_text))
-                    .interact(Sense::click())
+                    .caption_with_sense(egui::RichText::new(tr("Auto")).font(regular(11.0)).color(Tokens::get(ui.ctx()).accent_text), Sense::click())
                     .on_hover_text(tip)
                     .clicked()
             {

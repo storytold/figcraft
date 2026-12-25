@@ -1231,7 +1231,7 @@ fn image(ui: &mut Ui, p: &Param, pressable: bool, t: &Tokens, field_w: f32) -> b
         None => {
             let text: &str = if p.label.is_empty() { tr("Image") } else { &p.label };
             let color = if pressable { t.text } else { t.text_secondary };
-            let resp = ui.caption(RichText::new(text).font(regular(11.0)).color(color)).interact(sense);
+            let resp = ui.caption_with_sense(RichText::new(text).font(regular(11.0)).color(color), sense);
             if !pressable {
                 return false;
             }

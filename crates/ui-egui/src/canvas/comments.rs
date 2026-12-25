@@ -1424,7 +1424,7 @@ fn threads(app: &mut FigApp, ui: &mut Ui, frames: Option<&[NodeId]>) -> Option<u
             ui.add_space(16.0);
             ui.caption(egui::RichText::new(tr(app.ui.comments.filter.label())).font(regular(11.0)).color(t.text_secondary));
             ui.add_space(4.0);
-            if ui.caption(egui::RichText::new(tr("Show open")).font(regular(11.0)).color(t.accent_text)).interact(Sense::click()).clicked() {
+            if ui.caption_with_sense(egui::RichText::new(tr("Show open")).font(regular(11.0)).color(t.accent_text), Sense::click()).clicked() {
                 app.ui.comments.filter = Filter::Open;
             }
         });
