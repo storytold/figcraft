@@ -483,3 +483,42 @@ fn fill_children_whose_tiny_clampings_add_up_past_the_tolerance_still_settle() {
         assert!((pos(&d, *k).2 - 100.0).abs() < 1e-6, "{:?}", pos(&d, *k));
     }
 }
+
+/// "Set the constraint to the right": a hugging frame grows away from the side it is pinned to.
+#[test]
+fn a_hugging_frame_keeps_the_side_it_is_constrained_to() {
+    use HConstraint as H;
+    use VConstraint as V;
+    // The frame at (60, 60), 100 × 100, comes to hug its 40 × 40 child.
+    let cases = [
+        (H::Left, V::Top, (60.0, 60.0)),
+        (H::Right, V::Bottom, (120.0, 120.0)),
+        (H::Center, V::Center, (60.0, 60.0)),
+        (H::Right, V::Top, (120.0, 60.0)),
+        (H::Scale, V::TopBottom, (60.0, 60.0)),
+    ];
+    for mode in [LayoutMode::Horizontal, LayoutMode::Grid] {
+        // A child of the row that ignores its flow is placed by its constraints too; one in it isn't.
+        for (row, absolute) in [(false, false), (true, true), (true, false)] {
+            for (horizontal, vertical, place) in cases {
+                let mut d = Document::new("t");
+                let p = d.first_page().unwrap();
+                let outer = d.create(p, NodeKind::Frame, "Outer", 0.0, 0.0, 200.0, 200.0).unwrap();
+                d.get_mut(outer).unwrap().layout = row.then(|| AutoLayout { padding: [0.0; 4], ..Default::default() });
+                let f = d.create(outer, NodeKind::Frame, "Pill", 60.0, 60.0, 100.0, 100.0).unwrap();
+                let n = d.get_mut(f).unwrap();
+                n.layout = Some(AutoLayout { mode, padding: [0.0; 4], grid_columns: 1, grid_rows: 1, ..Default::default() });
+                (n.child_layout.sizing_h, n.child_layout.sizing_v) = (Sizing::Hug, Sizing::Hug);
+                n.child_layout.absolute = absolute;
+                n.constraints = figcraft_doc::Constraints { horizontal, vertical };
+                d.create(f, NodeKind::Rectangle, "R", 0.0, 0.0, 40.0, 40.0).unwrap();
+                layout_frame(&mut d, f, &NoMeasure);
+                let want = if row && !absolute { (60.0, 60.0) } else { place };
+                assert_eq!(pos(&d, f), (want.0, want.1, 40.0, 40.0), "{mode:?} {horizontal:?} {vertical:?}, in a row {row}, absolute {absolute}");
+                // Laid out again, it stays.
+                layout_frame(&mut d, f, &NoMeasure);
+                assert_eq!(pos(&d, f), (want.0, want.1, 40.0, 40.0));
+            }
+        }
+    }
+}

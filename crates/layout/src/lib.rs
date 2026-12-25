@@ -692,6 +692,38 @@ fn distribute_flow_lines(items: &mut [Item], lines: &[Vec<usize>], inner_main: f
     }
 }
 
+/// `n`'s box in its parent's space.
+fn bounds(n: &figcraft_doc::Node) -> figcraft_geom::Rect {
+    figcraft_geom::transform_rect_bbox(n.transform, n.local_rect())
+}
+
+/// A frame resized to hug its content grows away from the side of its parent it is constrained to:
+/// it moves so its right or bottom side stays where it was in its bounds before, `was`. Any other
+/// constraint leaves it at its left and top. Only where constraints apply: in a frame, out of any
+/// auto layout flow.
+fn keep_pinned_side(doc: &mut Document, id: NodeId, was: figcraft_geom::Rect) {
+    let Some(n) = doc.node(id) else { return };
+    let now = bounds(n);
+    if (now.width() - was.width()).abs() < 1e-9 && (now.height() - was.height()).abs() < 1e-9 {
+        return;
+    }
+    let free = |p: &figcraft_doc::Node| p.kind.is_frame_like() && (p.layout.is_none() || n.child_layout.absolute);
+    if !n.parent.and_then(|p| doc.node(p)).is_some_and(free) {
+        return;
+    }
+    let x = match n.constraints.horizontal {
+        HConstraint::Right => was.x1 - now.width(),
+        _ => now.x0,
+    };
+    let y = match n.constraints.vertical {
+        VConstraint::Bottom => was.y1 - now.height(),
+        _ => now.y0,
+    };
+    if x != now.x0 || y != now.y0 {
+        place(doc, id, x, y);
+    }
+}
+
 /// Lay out one auto layout frame's children and size the frame if it hugs.
 pub fn layout_frame(doc: &mut Document, frame: NodeId, m: &dyn Measure) {
     let Some(_nested) = Nested::enter() else { return };
@@ -700,6 +732,7 @@ pub fn layout_frame(doc: &mut Document, frame: NodeId, m: &dyn Measure) {
     let horizontal = matches!(al.mode, LayoutMode::Horizontal);
     let (hug_w, hug_h) = (f.child_layout.sizing_h == Sizing::Hug, f.child_layout.sizing_v == Sizing::Hug);
     let (ow, oh) = (f.width, f.height);
+    let was = bounds(f);
     // The frame's own min/max apply whatever its sizing (`frame_axis`).
     let fcl = f.child_layout.clone();
     let (pt, pr, pb, pl) = insets(f, &al);
@@ -797,6 +830,7 @@ pub fn layout_frame(doc: &mut Document, frame: NodeId, m: &dyn Measure) {
     }
     let (nw, nh) = (frame_axis(nw, fcl.min_w, fcl.max_w, pl + pr, hug_w), frame_axis(nh, fcl.min_h, fcl.max_h, pt + pb, hug_h));
     set_size(doc, frame, nw, nh);
+    keep_pinned_side(doc, frame, was);
     apply_constraints(doc, frame, ow, oh);
     let inner_main = if horizontal { nw - pl - pr } else { nh - pt - pb };
     let inner_cross = if horizontal { nh - pt - pb } else { nw - pl - pr };
@@ -1145,6 +1179,7 @@ pub fn grid_geometry(doc: &Document, frame: NodeId) -> Option<GridGeometry> {
 fn layout_grid(doc: &mut Document, frame: NodeId, al: &AutoLayout, m: &dyn Measure) {
     let Some(f) = doc.node(frame) else { return };
     let (fw, fh) = (f.width, f.height);
+    let was = bounds(f);
     let fcl = f.child_layout.clone();
     let (hug_w, hug_h) = (fcl.sizing_h == Sizing::Hug, fcl.sizing_v == Sizing::Hug);
     // A fixed axis takes its own min/max first, so the tracks see the final size.
@@ -1167,6 +1202,7 @@ fn layout_grid(doc: &mut Document, frame: NodeId, al: &AutoLayout, m: &dyn Measu
     }
     let g = if widened { grid_geometry(doc, frame).unwrap_or(g) } else { g };
     set_size(doc, frame, g.width, g.height);
+    keep_pinned_side(doc, frame, was);
     apply_constraints(doc, frame, fw, fh);
     // The frame's alignment in each cell; a child's own alignment wins.
     let frame_h = match al.main_align {

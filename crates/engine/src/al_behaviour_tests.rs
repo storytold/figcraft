@@ -787,3 +787,36 @@ fn an_absolute_child_of_an_auto_layout_frame_still_aligns_to_it() {
     s.execute("align.right", &json!({"ids": [kid]})).unwrap();
     assert_eq!(s.doc().unwrap().world_bounds(kid).unwrap().x1, 200.0);
 }
+
+/// A note pinned to its card's bottom that hugs its content: an instance with a taller bar grows it
+/// upwards, and it stays there through later edits of the instance and the main.
+#[test]
+fn a_hugging_note_pinned_to_the_bottom_grows_upwards_in_an_instance() {
+    use crate::components::tests::{copy_of, ex, idv, node};
+    let mut s = Session::new();
+    let card = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 100, "name": "Card"})));
+    let note = idv(&ex(&mut s, "frame.create", json!({"x": 150, "y": 0, "width": 40, "height": 20, "parent": card, "name": "Note"})));
+    let bar = rect(&mut s, note, 20.0, 14.0, "#333333");
+    ex(&mut s, "node.set", json!({"id": note, "props": {"layout": "horizontal", "padding": 4, "sizingH": "hug", "sizingV": "hug"}}));
+    let height = node(&s, note).height;
+    let props = json!({"constraints": {"horizontal": "left", "vertical": "bottom"}, "y": 92.0 - height});
+    ex(&mut s, "node.set", json!({"id": note, "props": props}));
+    let card = idv(&ex(&mut s, "component.create", json!({"ids": [card]})));
+    let inst = idv(&ex(&mut s, "instance.create", json!({"component": card, "x": 300, "y": 0})));
+    let copy = copy_of(&s, inst, note);
+    let bottom = |s: &Session, id: NodeId| node(s, id).transform.as_coeffs()[5] + node(s, id).height;
+    let taller = json!({"id": copy_of(&s, inst, bar), "props": {"height": 44}});
+    ex(&mut s, "node.set", taller);
+    assert_eq!(node(&s, copy).height, height + 30.0);
+    assert_eq!(bottom(&s, copy), 92.0);
+    // Later edits don't move it on.
+    ex(&mut s, "node.set", json!({"id": inst, "props": {"x": 320}}));
+    ex(&mut s, "node.set", json!({"id": card, "props": {"fill": "#eeeeee"}}));
+    ex(&mut s, "node.set", json!({"id": note, "props": {"gap": 3}}));
+    assert_eq!(bottom(&s, copy), 92.0);
+    // A taller instance keeps the distance to its edge, also when the main's own bar changes.
+    ex(&mut s, "node.set", json!({"id": inst, "props": {"height": 160}}));
+    assert_eq!(bottom(&s, copy), 152.0);
+    ex(&mut s, "node.set", json!({"id": bar, "props": {"height": 30}}));
+    assert_eq!((bottom(&s, note), bottom(&s, copy)), (92.0, 152.0));
+}
