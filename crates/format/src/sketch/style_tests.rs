@@ -261,6 +261,27 @@ fn shadows_and_blurs() {
 }
 
 #[test]
+fn shadows_keep_their_blend_mode() {
+    let shadow = |mode: i64| {
+        json!({"_class": "shadow", "isEnabled": true, "blurRadius": 4, "offsetX": 0, "offsetY": 1, "spread": -2, "color": color(0.2, 0.2, 0.2, 1.0),
+        "contextSettings": {"_class": "graphicsContextSettings", "blendMode": mode, "opacity": 1}})
+    };
+    // Sketch 2025 and newer mark inner shadows in the one `shadows` list.
+    let mut marked = shadow(17);
+    marked["isInnerShadow"] = json!(true);
+    let (doc, _) = open(vec![styled(styled(r("Lit"), "shadows", json!([shadow(16), marked])), "innerShadows", json!([shadow(2)]))]);
+    let blends: Vec<BlendMode> = node(&doc, "Lit")
+        .effects
+        .iter()
+        .map(|e| match &e.kind {
+            EffectKind::DropShadow(s) | EffectKind::InnerShadow(s) => s.blend,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(blends, [BlendMode::PlusDarker, BlendMode::PlusLighter, BlendMode::Multiply]);
+}
+
+#[test]
 fn opacity_and_blend() {
     let modes = [
         BlendMode::Normal,

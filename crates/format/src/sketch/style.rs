@@ -297,8 +297,10 @@ pub(crate) fn effects(cx: &mut Cx, style: &Value) -> Vec<Value> {
             let mut c = s.get("color").and_then(color).unwrap_or_else(|| json!({"r": 0.0, "g": 0.0, "b": 0.0, "a": 0.5}));
             let o = s.get("contextSettings").and_then(|c| num(c, "opacity")).unwrap_or(1.0).clamp(0.0, 1.0);
             c["a"] = json!(c["a"].as_f64().unwrap_or(1.0) * o);
+            let blend = s.get("contextSettings").and_then(|c| c.get("blendMode")).and_then(Value::as_i64).and_then(blend);
             out.push(json!({
                 "type": ty,
+                "blendMode": blend,
                 "visible": s.get("isEnabled").and_then(Value::as_bool).unwrap_or(true),
                 "radius": num(s, "blurRadius").unwrap_or(0.0).clamp(0.0, 1e6),
                 "spread": num(s, "spread").unwrap_or(0.0),
