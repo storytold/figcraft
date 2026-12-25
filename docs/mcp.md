@@ -3175,6 +3175,12 @@ ask for other permissions); `plugin.directory.publish {path | plugin, server}` a
 
 ### Developer Mode
 
+- **Layer notes in code**. Set `includeAnnotations: true` on `inspect.code` or `inspect.exportUno`
+  to add comments before the snippet, after any XML declaration. Each note names its layer and id,
+  category if set, and pinned properties with their current values. CSS covers just the selected
+  layer. Tree outputs also include visible descendants in layer order. Units in notes stay as
+  written. The option defaults to off and is unavailable for raw templates and plug-in languages
+  whose comment syntax is unknown.
 - **Pages as React + Tailwind:** `inspect.code {id, language: "tailwind"}` writes a layer tree as a
   React function component styled with Tailwind CSS v4 utilities and no stylesheet. Auto layout
   becomes `flex`/`flex-col`/`gap-*`/`p-*` on the 4px spacing scale, fixed-width auto layout frames

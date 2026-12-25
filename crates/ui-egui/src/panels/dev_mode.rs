@@ -112,6 +112,8 @@ pub struct DevUi {
     focus_key: Option<(u64, u64)>,
     code: Option<((u64, u64, NodeId, CodeLang), String)>,
     pub code_plugin: Option<String>,
+    pub include_annotations: bool,
+    pub comments: Option<((u64, u64, NodeId, CodeLang), figcraft_engine::codegen::CodeComments)>,
     plugin_snippet: Option<(SnippetKey, Snippet)>,
     generating: Option<(SnippetKey, mpsc::Receiver<Snippet>)>,
     playground: Playground,
