@@ -1,6 +1,7 @@
 use super::view_state::ViewState;
 use super::{
     Arc, BTreeMap, BTreeSet, Deserialize, Document, NodeId, Serialize, cmd, components, file_access, guides, library, rotation_origin, vectoredit,
+    widgets,
 };
 
 /// One undo step.
@@ -191,6 +192,10 @@ pub struct Interaction {
     /// its own, and the gesture starts again after it: the gesture's edits so far are dropped for
     /// it to make again ([`Session::begin_settling_interaction`](crate::Session::begin_settling_interaction)).
     pub settles: bool,
+    /// The text editing session the gesture holds, as it began, whatever the gesture was begun as
+    /// (a text put on a path): it ends, as ending the edit does, as soon as that text is no longer
+    /// edited.
+    pub edits_text: Option<TextEdit>,
 }
 
 /// The text being edited on the canvas.
@@ -200,8 +205,14 @@ pub struct TextEdit {
     /// Caret position and selection anchor (char indices).
     pub caret: usize,
     pub anchor: usize,
-    /// The node was created by this edit (deleted if left empty).
+    /// The node was created by this edit (deleted if left empty), and no undo step holds it yet:
+    /// left empty, it goes without one.
     pub created: bool,
+    /// The path layer this new text took the place of (Text on a path), with the file that holds
+    /// it: left empty, the text gives it back where the text is. Kept with the editing session, as
+    /// the gesture may be dropped (entering Dev Mode) or begun again (an agent's edit of the text).
+    #[serde(skip)]
+    pub replaced: Option<(NodeId, Arc<Document>)>,
     /// Identity of this editing session (`textedit::begin` assigns a fresh one).
     ///
     /// The IME owner is `(document uid, node)`, which stays the same through ordinary edits
@@ -250,6 +261,9 @@ pub struct DocState {
     /// This tab shows a branch: the `uid` of its main file's tab and the branch id. Its edits go
     /// into the main file's branch (and are saved with the main file).
     pub branch_of: Option<(u64, String)>,
+    /// The page the browser build runs in keeps this document and names it: its tab can't be closed
+    /// ([`HOSTED_CLOSE`]) nor the file renamed ([`HOSTED_NAME`]).
+    pub hosted: bool,
     /// The version history or the branches changed since the last save.
     pub(crate) versions_changed: bool,
     /// A version shown in place of the document (read-only).
@@ -318,6 +332,11 @@ pub struct VersionPreview {
 /// Why edits are refused while a version is shown.
 pub const PREVIEW_READ_ONLY: &str = "you're viewing an earlier version: restore it or go back to the current version to edit";
 
+/// Why `file.close` is refused for a document its page keeps ([`DocState::hosted`]).
+pub const HOSTED_CLOSE: &str = "this page is for this document: its tab stays open";
+/// Why `file.rename` is refused for a document its page keeps ([`DocState::hosted`]).
+pub const HOSTED_NAME: &str = "the page this document belongs to names it";
+
 /// Commands that first end a version preview: they act on the document itself. Saving does so
 /// only with a native destination; export copies and pending format choices keep the preview.
 pub(crate) const ENDS_PREVIEW: &[&str] =
@@ -360,6 +379,7 @@ impl DocState {
             versions: Vec::new(),
             branches: Vec::new(),
             branch_of: None,
+            hosted: false,
             versions_changed: false,
             preview: None,
             text_preview: None,
@@ -542,6 +562,15 @@ impl DocState {
         !Arc::ptr_eq(self.document_itself(), &self.saved_doc) || self.versions_changed
     }
 
+    /// The document isn't one to keep yet: it is in the middle of a gesture or of a live text
+    /// preview. An open text edit is kept as it is typed, though it is one gesture from its start to
+    /// its end; not a widget's field, whose typing goes to its plugin. A version shown in the
+    /// document's place changes nothing: [`document_itself`](Self::document_itself) is kept.
+    pub fn unsettled(&self) -> bool {
+        let typing = self.text_edit.as_ref().is_some_and(|t| widgets::field_of(&self.doc, t.id).is_none());
+        self.text_preview.is_some() || (self.interaction.is_some() && !typing)
+    }
+
     /// Show `version` in place of the document (or switch to it from another preview).
     pub fn start_preview(&mut self, id: &str, name: &str, time: u64, doc: Arc<Document>) {
         let previous_doc = std::mem::replace(&mut self.doc, doc);
@@ -678,8 +707,9 @@ impl DocState {
         self.selection.retain(|id| doc.contains(*id) && doc.page_of(*id) == Some(page) && *id != page);
         let mut seen = BTreeSet::new();
         self.selection.retain(|id| seen.insert(*id));
+        // Text editing ends once its text is gone or another page shows.
         if let Some(te) = &self.text_edit
-            && !doc.contains(te.id)
+            && doc.page_of(te.id) != Some(page)
         {
             self.text_edit = None;
         }

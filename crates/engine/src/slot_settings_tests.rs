@@ -264,6 +264,33 @@ fn emptying_the_last_text_a_slot_needs_keeps_it_and_says_why() {
     healthy(&s);
 }
 
+/// A new text box left empty in a slot goes without taking back an agent's edit made meanwhile,
+/// which stays a step of its own (#3925).
+#[test]
+fn a_new_text_box_left_empty_in_a_slot_keeps_an_agents_edit() {
+    let mut s = Session::new();
+    let (c, _, content, _) = slot_card(&mut s);
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": c, "x": 400, "y": 0})));
+    let islot = copy_of(&s, i, content);
+    let other = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 600, "width": 10, "height": 10})));
+    let held = kids(&s, islot);
+    let steps = s.undo_depth().0;
+    let (x, y) = in_slot(&s, islot);
+    s.set_tool(ToolId::Text);
+    s.pointer(&PointerEvent::at(PointerKind::Down, x, y, 1.0)).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Up, x, y, 1.0)).unwrap();
+    assert_ne!(kids(&s, islot), held, "the text box went into the slot");
+    s.execute_as(Some("Claude"), "command.batch", &json!({"commands": [{"command": "edit.delete", "params": {"ids": [other]}}]})).unwrap();
+    crate::textedit::end(&mut s).unwrap();
+    assert_eq!(kids(&s, islot), held, "the empty text box goes");
+    assert!(s.doc().unwrap().node(other).is_none(), "the agent's deletion stays");
+    assert_eq!(s.undo_depth().0, steps + 1, "a step, the deletion's");
+    s.undo().unwrap();
+    assert!(s.doc().unwrap().node(other).is_some());
+    assert_eq!(kids(&s, islot), held);
+    healthy(&s);
+}
+
 #[test]
 fn layers_put_in_a_filling_slot_fill_it_across_its_direction() {
     let mut s = Session::new();
