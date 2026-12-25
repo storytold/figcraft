@@ -128,6 +128,36 @@ fn one_command_builds_a_page_with_an_image_an_svg_and_instances() {
 }
 
 #[test]
+fn an_svgs_colour_keeps_the_opacity_and_the_missing_fills_of_its_text() {
+    let mut s = Session::new();
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="60"><text y="20" font-size="16" fill="#f00" fill-opacity="0.5">Soft <tspan fill="#0f0">run</tspan></text><text y="50" font-size="16" fill="none" stroke="#00f">Line</text></svg>"##;
+    let out = s.execute("node.create", &json!({"type": "svg", "data": svg, "color": "#123456"})).unwrap();
+    let doc = s.doc().unwrap();
+    let texts: Vec<_> = doc.subtree(id(&out["id"])).into_iter().filter_map(|i| doc.node(i)).filter(|n| n.kind.text().is_some()).collect();
+    let mut paints = Vec::new();
+    for n in &texts {
+        paints.extend(n.fills.iter().chain(&n.strokes));
+        paints.extend(n.kind.text().unwrap().runs.iter().filter_map(|r| r.style.fills.as_ref()).flatten());
+    }
+    assert!(paints.len() >= 2 && paints.iter().all(|p| p.solid_color().unwrap().to_hex() == "123456"), "{paints:?}");
+    assert!(texts.iter().any(|n| n.fills.iter().any(|p| (p.opacity - 0.5).abs() < 0.01)));
+    assert!(texts.iter().any(|n| n.fills.is_empty() && !n.strokes.is_empty()));
+}
+
+#[test]
+fn an_instance_keeps_the_name_it_is_given() {
+    let mut s = Session::new();
+    let card = json!({"type": "component", "name": "Card", "children": [{"type": "text", "as": "title", "text": "Card"}]});
+    let made = s.execute("node.create", &card).unwrap();
+    s.execute("component.addProperty", &json!({"id": made["named"]["title"], "name": "Title", "type": "text"})).unwrap();
+    let params = json!({"type": "instance", "name": "Mine", "component": made["id"], "properties": {"Title": "Hello"}});
+    let one = id(&s.execute("node.create", &params).unwrap()["id"]);
+    s.execute("node.create", &json!({"type": "rectangle", "parent": made["id"]})).unwrap();
+    assert_eq!(s.doc().unwrap().node(one).unwrap().name, "Mine");
+    assert_eq!(texts(&s, one), ["Hello"]);
+}
+
+#[test]
 fn a_later_step_takes_a_layer_of_the_tree_by_its_name() {
     let mut s = Session::new();
     let page = json!({"type": "frame", "as": "page", "children": [{"type": "frame", "children": [{"type": "text", "as": "title", "text": "Old"}]}]});
@@ -147,6 +177,9 @@ fn a_later_step_takes_a_layer_of_the_tree_by_its_name() {
     twice["children"][0]["as"] = json!("title");
     let e = s.execute("node.create", &twice).unwrap_err().to_string();
     assert!(e.contains("\"title\" names two layers"), "{e}");
+    twice["children"][0]["as"] = json!("");
+    let e = s.execute("node.create", &twice).unwrap_err().to_string();
+    assert!(e.contains("children[0]: `as` must be a name"), "{e}");
     let e = s.batch("twice", &[step("node.create", None, page), step("frame.create", Some("title"), json!({}))]).unwrap_err().to_string();
     assert!(e.contains("step 1") && e.contains("\"title\""), "{e}");
     assert_eq!(s.doc().unwrap().nodes().count(), count);

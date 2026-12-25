@@ -1165,6 +1165,17 @@ mod tests {
             let step = json!({"command": "node.create", "params": tree});
             assert!(approval("run_command", &step).is_some() && approval("batch", &json!({"commands": [step]})).is_some());
         }
+        // What a step takes from an earlier one isn't known yet: it may be an image.
+        let named = |v: Value| json!({"commands": [{"command": "node.create", "params": v}]});
+        for tree in [
+            json!({"type": {"$step": 0, "field": "name"}, "path": "a.svg"}),
+            json!({"type": "frame", "children": {"$ref": "made", "field": "children"}}),
+            json!({"type": "instance", "component": 1, "overrides": {"Photo": {"$ref": "made"}}}),
+        ] {
+            assert!(approval("batch", &named(tree.clone())).is_some(), "{tree}");
+        }
+        let instance = json!({"type": "instance", "parent": {"$ref": "page"}, "component": {"$ref": "card"}, "overrides": {"Title": {"text": "Hi"}}});
+        assert!(approval("batch", &named(instance)).is_none(), "ids of earlier steps read nothing");
         let drawn = json!({"type": "frame", "children": [{"type": "vector", "path": "M0 0L9 9"}, {"type": "image", "data": "iVBO"}]});
         assert!(approval("create_node", &drawn).is_none());
         assert!(approval("set_properties", &json!({})).is_none());

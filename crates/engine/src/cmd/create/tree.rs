@@ -37,25 +37,26 @@ pub(super) fn check_params(p: &Value, t: &str) -> Result<()> {
 /// The names (`as`) the layers of a `node.create` tree carry, each with its layer's place in the
 /// result (`children/1/children/0`; empty for the layer itself). A name used twice is refused.
 pub(crate) fn names(p: &Value) -> Result<Vec<(String, String)>> {
-    fn walk(p: &Value, path: String, out: &mut Vec<(String, String)>) -> Result<()> {
+    fn walk(p: &Value, path: String, at: String, out: &mut Vec<(String, String)>) -> Result<()> {
+        let refuse = |why: String| bad(CMD, if at.is_empty() { why } else { format!("{at}: {why}") });
         match p.get("as") {
             None | Some(Value::Null) => {}
             Some(Value::String(name)) if !name.is_empty() => {
                 if out.iter().any(|(n, _)| n == name) {
-                    return Err(bad(CMD, format!("`as` \"{name}\" names two layers")));
+                    return Err(refuse(format!("`as` \"{name}\" names two layers")));
                 }
                 out.push((name.clone(), path.clone()));
             }
-            Some(_) => return Err(bad(CMD, "`as` must be a name (a non-empty string)")),
+            Some(_) => return Err(refuse("`as` must be a name (a non-empty string)".into())),
         }
         for (i, kid) in p.get("children").and_then(Value::as_array).into_iter().flatten().enumerate() {
-            let sep = if path.is_empty() { "" } else { "/" };
-            walk(kid, format!("{path}{sep}children/{i}"), out)?;
+            let (slash, dot) = if path.is_empty() { ("", "") } else { ("/", ".") };
+            walk(kid, format!("{path}{slash}children/{i}"), format!("{at}{dot}children[{i}]"), out)?;
         }
         Ok(())
     }
     let mut out = Vec::new();
-    walk(p, String::new(), &mut out)?;
+    walk(p, String::new(), String::new(), &mut out)?;
     Ok(out)
 }
 
@@ -72,13 +73,16 @@ pub(crate) fn carries_data(p: &Value) -> bool {
 }
 
 /// Whether `test` holds for one of the objects in a `node.create` tree that name an image or SVG:
-/// a layer of that type, or an instance override's `image` (a string there is a path).
+/// a layer of that type, or an instance override's `image` (a string there is a path). In a batch
+/// step not yet run, a reference to an earlier step may stand for any of them, so it counts as one.
 fn any_source(p: &Value, test: &dyn Fn(&Value) -> bool) -> bool {
-    let of_type = string(p, "type").is_some_and(|t| t.eq_ignore_ascii_case("image") || t.eq_ignore_ascii_case("svg"));
-    let overrides = get(p, "overrides").and_then(Value::as_object).into_iter().flat_map(Map::values);
-    (of_type && test(p))
-        || overrides.filter_map(|o| get(o, "image")).any(test)
-        || get(p, "children").and_then(Value::as_array).is_some_and(|kids| kids.iter().any(|kid| any_source(kid, test)))
+    let is_ref = |v: &Value| v.get("$step").is_some() || v.get("$ref").is_some();
+    let of_type = get(p, "type").is_some_and(|t| is_ref(t) || t.as_str().is_some_and(|t| ["image", "svg"].iter().any(|x| t.eq_ignore_ascii_case(x))));
+    let in_override = |o: &Value| is_ref(o) || get(o, "image").is_some_and(|i| is_ref(i) || test(i));
+    is_ref(p)
+        || (of_type && test(p))
+        || get(p, "overrides").is_some_and(|all| is_ref(all) || all.as_object().is_some_and(|all| all.values().any(in_override)))
+        || get(p, "children").is_some_and(|kids| is_ref(kids) || kids.as_array().is_some_and(|kids| kids.iter().any(|kid| any_source(kid, test))))
 }
 
 pub(super) fn scale_mode(p: &Value) -> Result<ImageScaleMode> {
@@ -153,12 +157,11 @@ fn recolour(doc: &mut Document, root: NodeId, color: Color) -> Result<()> {
             masks.insert(id);
             continue;
         }
-        if matches!(n.kind, NodeKind::Text(_)) {
-            let fill = Map::from_iter([("fill".to_string(), json!(color.to_css_hex()))]);
-            crate::cmd::props::apply(CMD, doc, id, &fill)?;
-            continue;
-        }
-        for paint in n.fills.iter_mut().chain(&mut n.strokes).filter(|x| !matches!(x.kind, PaintKind::Image(_))) {
+        let runs = match &mut n.kind {
+            NodeKind::Text(t) => t.runs.iter_mut().filter_map(|r| r.style.fills.as_mut()).flatten().collect(),
+            _ => Vec::new(),
+        };
+        for paint in n.fills.iter_mut().chain(&mut n.strokes).chain(runs).filter(|x| !matches!(x.kind, PaintKind::Image(_))) {
             paint.kind = solid.kind.clone();
             paint.opacity *= solid.opacity;
         }
@@ -177,7 +180,10 @@ pub(super) fn instance(s: &mut Session, p: &Value) -> Result<Value> {
     let id = crate::components::create_instance(doc, main, parent, 0.0, 0.0)?;
     crate::library::count_inserted(doc, &[id]);
     if let Some(name) = string(p, "name") {
-        doc.get_mut(id)?.name = name;
+        let n = doc.get_mut(id)?;
+        n.name = name;
+        // The instance's own, so a rebuild (a variant switch, an edit to the main) keeps it.
+        n.overrides.insert("name".into());
     }
     if let Some(v) = get(p, "properties").filter(|v| !v.is_null()) {
         component::set_props(s, &json!({"ids": [id], "properties": v}))?;
