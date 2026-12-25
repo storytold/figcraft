@@ -36,6 +36,8 @@ pub(crate) struct Choice {
     pub mark: Mark,
     /// The tool the choice picks when it isn't the group's own.
     pub tool: Option<ToolId>,
+    /// The command it runs instead of picking a tool (More shapes opens its panel).
+    pub run: Option<&'static str>,
 }
 
 /// The choices a board tool's flyout offers.
@@ -43,7 +45,14 @@ pub(crate) fn choices(options: Options, board: &BoardTool, current: ToolId) -> V
     match options {
         Options::Colors => BOARD_COLORS
             .iter()
-            .map(|(n, c)| Choice { label: color_label(n), params: json!({"color": n}), on: board.sticky == *c, mark: Mark::Color(*c), tool: None })
+            .map(|(n, c)| Choice {
+                label: color_label(n),
+                params: json!({"color": n}),
+                on: board.sticky == *c,
+                mark: Mark::Color(*c),
+                tool: None,
+                run: None,
+            })
             .collect(),
         Options::Shapes => BoardShape::ALL
             .iter()
@@ -53,6 +62,7 @@ pub(crate) fn choices(options: Options, board: &BoardTool, current: ToolId) -> V
                 on: current != ToolId::MindMap && board.shape == *b,
                 mark: Mark::Shape(*b),
                 tool: None,
+                run: None,
             })
             .chain([Choice {
                 label: ToolId::MindMap.label(),
@@ -60,6 +70,16 @@ pub(crate) fn choices(options: Options, board: &BoardTool, current: ToolId) -> V
                 on: current == ToolId::MindMap,
                 mark: Mark::Icon(Icon::MindMap),
                 tool: Some(ToolId::MindMap),
+                run: None,
+            }])
+            // The further sets, in a panel beside the board.
+            .chain([Choice {
+                label: tr_noop("More shapes"),
+                params: json!({}),
+                on: false,
+                mark: Mark::Icon(Icon::Dots),
+                tool: None,
+                run: Some("board.moreShapes"),
             }])
             .collect(),
         // The stamps, then the stickers the same tool places.
@@ -71,13 +91,15 @@ pub(crate) fn choices(options: Options, board: &BoardTool, current: ToolId) -> V
                 on: board.sticker.is_none() && board.stamp == *b,
                 mark: Mark::Stamp(*b),
                 tool: None,
+                run: None,
             })
             .chain(Sticker::ALL.iter().map(|k| Choice {
                 label: k.label(),
                 params: json!({"sticker": k.id()}),
-                on: board.sticker == Some(*k),
+                on: board.sticker == Some((*k).into()),
                 mark: Mark::Sticker(*k),
                 tool: None,
+                run: None,
             }))
             .collect(),
         Options::Tapes => TapePattern::ALL
@@ -88,6 +110,7 @@ pub(crate) fn choices(options: Options, board: &BoardTool, current: ToolId) -> V
                 on: board.tape == *t,
                 mark: Mark::Tape(*t, board.tape_color),
                 tool: None,
+                run: None,
             })
             .collect(),
         Options::None => Vec::new(),
@@ -157,6 +180,9 @@ fn c32(c: figcraft_color::Color) -> Color32 {
 /// What the selection has that the bar can change.
 #[derive(Default)]
 struct Has {
+    /// Two or more stickies selected, with nothing else but stamps and stickers on them: the
+    /// stickies, for the sort menu (empty for none).
+    sort: Vec<NodeId>,
     color: bool,
     shape: Option<BoardShape>,
     text: bool,
@@ -169,7 +195,7 @@ struct Has {
     table: bool,
     /// The first selected code block's language: the bar ends in the language menu.
     code: Option<CodeLanguage>,
-    /// One link card selected: the bar offers to open its page.
+    /// One link card selected: the bar offers to open its page and to refresh its preview.
     link: Option<NodeId>,
     /// One layer with an image fill selected: the bar offers to crop it (`image.crop`).
     crop: Option<NodeId>,
@@ -201,11 +227,13 @@ struct Line {
 fn has(app: &FigApp) -> Option<Has> {
     let ds = app.session.ds().ok()?;
     let mut h = Has::default();
+    let mut stickies = Vec::new();
     let mut others = false;
     for n in ds.selection.iter().filter_map(|id| ds.doc.node(*id)) {
         others |= n.board.is_some() && !matches!(n.board, Some(BoardItem::Connector(_)));
         match &n.board {
             Some(BoardItem::Sticky { .. }) => {
+                stickies.push(n.id);
                 h.color = true;
                 let size = figcraft_engine::board::text_of(&ds.doc, n.id)
                     .and_then(|t| ds.doc.node(t))
@@ -265,6 +293,14 @@ fn has(app: &FigApp) -> Option<Has> {
             Some(BoardItem::Stamp { .. } | BoardItem::Sticker { .. } | BoardItem::Link { .. } | BoardItem::StackCount) | None => {}
         }
     }
+    // A marquee over stamped stickies takes their stamps too.
+    if stickies.len() >= 2 {
+        let set: std::collections::HashSet<NodeId> = stickies.iter().copied().collect();
+        let on_sticky = |id: &NodeId| ds.doc.node(*id).and_then(|n| n.board.as_ref()?.stuck_on()?).is_some_and(|on| set.contains(&on));
+        if ds.selection.iter().all(|id| set.contains(id) || on_sticky(id)) {
+            h.sort = stickies;
+        }
+    }
     h.only_lines = h.connector.is_some() && !others;
     (h.color
         || h.text
@@ -292,6 +328,8 @@ const STICKY_W: f32 = 96.0;
 const LANGUAGE_W: f32 = 104.0;
 /// The Open link button's width.
 pub(crate) const OPEN_W: f32 = 88.0;
+/// The Refresh preview button's width.
+const REFRESH_W: f32 = 116.0;
 /// The mind map layout menu's width: its name ("Both sides") and the chevron.
 const MIND_W: f32 = 92.0;
 /// The tape pattern menu's width: its name ("Striped tape") and the chevron.
@@ -330,11 +368,17 @@ impl Has {
         if self.link.is_some() || self.crop.is_some() {
             w += OPEN_W;
         }
+        if self.link.is_some() {
+            w += REFRESH_W;
+        }
         if self.mind.is_some() {
             w += MIND_W + PART_END;
         }
         if self.tape.is_some() {
             w += TAPE_W + PART_END;
+        }
+        if !self.sort.is_empty() {
+            w += SORT_W + PART_END;
         }
         if self.stack.is_some() {
             w += STACK_W + PART_END;
@@ -402,6 +446,9 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         if let Some((pattern, ids)) = &h.tape {
             x = tape_part(app, ui, *pattern, ids, pos2(x, cy), &t);
         }
+        if !h.sort.is_empty() {
+            x = sort_part(app, ui, &h.sort, pos2(x, cy), &t);
+        }
         if let Some(layout) = h.stack {
             x = stack_part(app, ui, layout, pos2(x, cy), &t);
         }
@@ -410,6 +457,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         }
         if let Some(id) = h.link {
             button_part(app, ui, ("bb_open_link", tr("Open link")), ("board.openLink", json!({"id": id})), pos2(x, cy), &t);
+            refresh_part(app, ui, id, pos2(x + OPEN_W, cy), &t);
         }
         if let Some(id) = h.crop {
             button_part(app, ui, ("bb_crop", tr("Crop image")), ("image.crop", json!({"ids": [id]})), pos2(x, cy), &t);
@@ -440,8 +488,8 @@ fn color_part(app: &mut FigApp, ui: &mut Ui, mut x: f32, cy: f32, t: &Tokens, li
         }
         paint_choice(ui.painter(), r, &Mark::Color(*c), t.icon);
         if resp.clicked() {
-            let cell = figcraft_engine::board_table::active_cell(&app.session);
-            app.run("board.setColor", cell.map_or(json!({"color": name}), |c| json!({"ids": [c], "color": name})));
+            let cells = figcraft_engine::board_table::active_cells(&app.session);
+            app.run("board.setColor", if cells.is_empty() { json!({"color": name}) } else { json!({"ids": cells, "color": name}) });
         }
         x += SWATCH + GAP;
     }
@@ -586,14 +634,29 @@ pub(crate) fn button_part(
     at: Pos2,
     t: &Tokens,
 ) -> bool {
-    let r = Rect::from_min_size(pos2(at.x, at.y - CELL / 2.0), vec2(OPEN_W - 8.0, CELL));
+    text_button(ui, (at, OPEN_W), key, label, t) && app.run(cmd, params).is_some()
+}
+
+/// The Refresh preview button at `at` (its left edge and middle) for link card `id`:
+/// `board.linkPreview` read again in the background, like a paste's.
+fn refresh_part(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Pos2, t: &Tokens) {
+    if text_button(ui, (at, REFRESH_W), "bb_refresh_link", tr("Refresh preview"), t)
+        && let Err(e) = app.session.start_background_each("board.linkPreview", json!({"id": id}))
+    {
+        app.failed("board.linkPreview", &e);
+    }
+}
+
+/// A text button `w` wide at `at` (its left edge and middle) saying `label`; whether it was clicked.
+fn text_button(ui: &mut Ui, (at, w): (Pos2, f32), key: &str, label: &str, t: &Tokens) -> bool {
+    let r = Rect::from_min_size(pos2(at.x, at.y - CELL / 2.0), vec2(w - 8.0, CELL));
     let resp = ui.interact(r, ui.scope_id().with(key), Sense::click());
     a11y::button(&resp, label);
     if resp.hovered() {
         ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
     }
     ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, label, semibold(11.0), t.text);
-    resp.clicked() && app.run(cmd, params).is_some()
+    resp.clicked()
 }
 
 /// The tape pattern menu at `at` (its left edge and middle), showing `pattern`:
@@ -648,6 +711,22 @@ fn mind_part(app: &mut FigApp, ui: &mut Ui, sides: MindSides, at: Pos2, t: &Toke
         mind_image_items(app, ui);
     });
     divider(at.x + MIND_W)
+}
+
+const SORT_W: f32 = 68.0;
+
+fn sort_part(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], at: Pos2, t: &Tokens) -> f32 {
+    let tip = tr("Sort stickies");
+    let resp = menu_button(ui, (at, SORT_W), "bb_sort", (tip, tip), tr("Sort"), t);
+    crate::right::menu_popup(&resp).show(|ui| {
+        for (key, label) in [("color", tr("Color")), ("author", tr("Author")), ("stamps", tr("Stamp count"))] {
+            if crate::right::menu_item(ui, label, "") {
+                app.run("board.sort", json!({"by": key, "ids": ids}));
+                ui.close();
+            }
+        }
+    });
+    divider(at.x + SORT_W)
 }
 
 /// The name the stack menu shows for `layout`.
@@ -975,7 +1054,8 @@ pub fn stamp_author(app: &FigApp, painter: &egui::Painter, pointer: Option<Pos2>
     let (Some(at), Ok(ds)) = (pointer, app.session.ds()) else { return };
     let Some(n) = ds.hover.and_then(|h| ds.doc.node(h)) else { return };
     let Some(BoardItem::Stamp { author, .. } | BoardItem::Sticker { author, .. }) = &n.board else { return };
-    if author.is_empty() || !matches!(n.kind, NodeKind::Frame) {
+    // A library sticker is an instance of its component.
+    if author.is_empty() || !matches!(n.kind, NodeKind::Frame | NodeKind::Instance { .. }) {
         return;
     }
     let t = Tokens::get(painter.ctx());

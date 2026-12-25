@@ -103,6 +103,41 @@ fn commands_lists_in_json_and_as_text() {
     assert!(text.out.contains("  "), "{}", text.out);
 }
 
+/// #3951: agents read the list whole, so it starts short, explains one command by id, and keeps
+/// the full list behind `--all` and `--json`.
+#[test]
+fn commands_start_short_and_explain_ids() {
+    let two = invoke(["commands", "node.create", "node.set"]);
+    assert_eq!((two.code, two.err.as_str()), (0, ""));
+    let ids: Vec<&str> = two.out.lines().filter(|l| !l.starts_with(' ')).map(|l| l.split(['*', ' ']).next().unwrap()).collect();
+    assert_eq!(ids, ["node.create", "node.set"], "{}", two.out);
+    let unknown = invoke(["commands", "node.create", "node.crate"]);
+    assert_eq!((unknown.code, unknown.out.as_str()), (1, ""));
+    assert!(unknown.err.starts_with("error: ") && unknown.err.contains("did you mean `node.create`"), "{}", unknown.err);
+
+    let all = invoke(["commands", "--all"]);
+    let overview = invoke(["commands"]);
+    assert_eq!(overview.code, 0);
+    assert!(overview.out.len() < 20_000 && all.out.len() > 5 * overview.out.len(), "{} vs {}", overview.out.len(), all.out.len());
+    assert!(overview.out.lines().any(|l| l.starts_with("node: ") && l.contains("create")), "{}", overview.out);
+    // A label that says more than its id stays; one that only restates it goes.
+    assert!(overview.out.lines().any(|l| l.starts_with("select: ") && l.contains("next (Select next sibling)")), "{}", overview.out);
+    assert!(overview.out.lines().any(|l| l.starts_with("layout: ") && l.contains("add (Add auto layout)")), "{}", overview.out);
+    assert!(overview.out.lines().any(|l| l.starts_with("branch: ") && l.contains("merge,")), "{}", overview.out);
+
+    let filtered = invoke(["commands", "--filter", "variable"]);
+    assert_eq!(filtered.code, 0);
+    assert!(filtered.out.len() < 5_000 && filtered.out.contains("figcraft-cli commands ID"), "{}", filtered.out);
+    // Ids and labels come first: a label match is listed, a match only in the parameters is not.
+    let listed = |id: &str| filtered.out.lines().any(|l| l.split_whitespace().next() == Some(id));
+    assert!(listed("text.setVariations") && !listed("node.set"), "{}", filtered.out);
+    // A few matches show their parameters; a text only the parameters hold still finds them.
+    let few = invoke(["commands", "--filter", "shape.rectangle"]);
+    assert!(few.out.starts_with("shape.rectangle") && few.out.contains("\n    {"), "{}", few.out);
+    let in_params = invoke(["commands", "--filter", "absoluteRotation"]);
+    assert!(in_params.out.contains("node.set"), "{}", in_params.out);
+}
+
 #[test]
 fn a_failed_command_exits_1_and_a_closed_stdout_is_not_an_error() {
     let got = invoke(["info", "missing.figcraft"]);

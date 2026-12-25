@@ -75,8 +75,8 @@ pub use high_five::{HIGH_FIVE_CLAP, HIGH_FIVE_FADE, HIGH_FIVE_WAIT, Hand, Hands,
 use host::unavailable;
 pub use host::{MAX_REPORT, hosting_json, with_key};
 pub(crate) use host::{clean_shared, share_answer};
-pub(crate) use join::start_join;
 pub use join::{can_remove_people, specs};
+pub(crate) use join::{join_library_main, start_join};
 pub use types::{
     Bind, DEFAULT_SERVER, Event, HostOptions, HttpResponse, LiveLink, MAX_NAME, MAX_PEERS, MAX_SELECTION, MAX_WEB_BYTES, NO_HOSTING, NO_HTTP,
     NO_SESSION, NO_WEB, NetReply, NetRequest, ONLINE_OFF, PEOPLE, PageInfo, PublishOptions, Published, Role, SessionId, SessionInfo, Share, Shared,
@@ -129,7 +129,7 @@ pub struct Live {
     deferred: Vec<ServerMsg>,
     /// Nesting of [`Session::grouped`] on the session document: its edits sync once, at the end.
     hold: u32,
-    /// A gesture set aside for a request from outside it ([`Session::set_gesture_aside`]), not
+    /// A gesture set aside for a request from outside it ([`Session::set_held_gesture_aside`]), not
     /// synced yet: its label, the page it was made on and the document it left. The next edit that
     /// syncs sends it first, as a step of its own; a request that syncs nothing leaves it to go on.
     pub(crate) aside: Option<(String, NodeId, Arc<Document>)>,
@@ -202,6 +202,16 @@ pub struct Live {
     publish_failed: bool,
     /// The layer the join link named (`&node=`): the file opens on it when it first arrives.
     open_on: Option<NodeId>,
+    /// Go to main component started this join on a team library's main (`open_on`).
+    library_main: Option<LibraryMain>,
+}
+
+/// Where Go to main component on a team library's instance came from: the instance in the tab
+/// with uid `from`, and the library's name, for a main the file no longer has.
+struct LibraryMain {
+    from: u64,
+    instance: NodeId,
+    name: String,
 }
 
 /// What's kept of a session you joined once it can't go on by itself. The tab stays yours to work

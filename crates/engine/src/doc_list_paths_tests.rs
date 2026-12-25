@@ -101,3 +101,15 @@ fn a_files_link_names_that_file_even_beside_a_file_named_after_its_id() {
         assert!(s.document_uid(&json!(bad)).is_err(), "{bad}");
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn an_open_files_path_names_it_with_either_separator_on_windows() {
+    let mut s = two_files();
+    let back = s.docs[0].uid;
+    s.docs[0].path = Some(r"C:\Users\me\Designs\file.figcraft".into());
+    for written in [r"C:\Users\me\Designs\file.figcraft", "C:/Users/me/Designs/file.figcraft", r"C:/Users\me/Designs\file.figcraft"] {
+        assert_eq!(s.document_uid(&json!(written)).unwrap(), back, "{written}");
+    }
+    assert!(s.document_uid(&json!("C:/Users/me/Designs/other.figcraft")).is_err());
+}

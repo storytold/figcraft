@@ -82,7 +82,9 @@ audits with):
    drag went wrong — look at it before slicing.
 4. **Hands present:** at least the hour and minute hands exist (`hand_*`),
    with batons/indices (`idx_*`/`mtick_*`) if the design has them.
-5. **AOD twin:** `…_AOD` exists next to every `…_ACTIVE` frame you ship.
+5. **AOD twin:** `…_AOD` exists next to every `…_ACTIVE` frame you ship. The
+   [AOD twin](../plugins/examples/aod-twin/README.md) example plugin makes it from the
+   selected active frame (duplicate, strip everything but `time_*`/`date_*`, rename).
 
 ## Export slices with a manifest
 

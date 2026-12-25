@@ -1947,13 +1947,16 @@ mod tests {
 
     /// File ▸ Export animation as GIF… exports the page it started on even when another page (with
     /// no animation) is open by the time the save dialog answers; a timeline a GIF plays at its
-    /// own rate asks for no rate.
+    /// own rate asks for no rate. The dialog starts from the timeline's looping, and playing this
+    /// GIF once leaves the timeline looping.
     #[test]
     fn the_gif_menu_item_saves_the_starting_pages_gif() {
         use serde_json::json;
         let mut s = moving_rectangle();
-        s.execute("motion.timeline", &json!({"duration": 1000, "fps": 30})).unwrap();
-        let expected = gif_of(&mut s, json!({}));
+        s.execute("motion.timeline", &json!({"duration": 1000, "fps": 30, "loop": true})).unwrap();
+        let page = s.page().unwrap();
+        let expected = gif_of(&mut s, json!({"loop": false}));
+        assert_ne!(expected, gif_of(&mut s, json!({})), "the timeline's own GIF repeats");
 
         let path = std::env::temp_dir().join(format!("figcraft-menu-gif-export-{}.gif", std::process::id()));
         let _ = std::fs::remove_file(&path);
@@ -1962,13 +1965,19 @@ mod tests {
         u.frame(vec![]);
         assert!(crate::menus::available("motion.exportGif"));
         crate::menus::invoke(&mut u.app, "motion.exportGif");
-        assert!(u.app.ui.menu_input.is_none(), "30 fps needs no other rate");
+        assert!(
+            matches!(u.app.ui.menu_input, Some(crate::dialogs::MenuInput::GifExport { looping: true, .. })),
+            "asks how it plays, as the timeline does at first"
+        );
+        crate::missing_fonts_tests::click_button(&mut u, "Play once");
+        crate::missing_fonts_tests::click_button(&mut u, "Export GIF");
         let other = u.app.session.execute("page.add", &json!({"name": "Still"})).unwrap()["id"].clone();
         u.app.session.execute("page.select", &json!({"id": other})).unwrap();
         finish_export(&mut u);
         let written = std::fs::read(&path).expect("the export writes the GIF where the dialog said");
         let _ = std::fs::remove_file(&path);
         assert_eq!(written, expected);
+        assert!(u.app.session.doc().unwrap().timelines[&page].looping, "the timeline still loops");
     }
 
     /// A page with two animated frames: the export asks which one, and writes that one's GIF.
@@ -2083,6 +2092,7 @@ mod tests {
         u.app.services = Box::new(Downloads(handed.clone()));
         u.frame(vec![]);
         crate::menus::invoke(&mut u.app, "motion.exportGif");
+        crate::missing_fonts_tests::click_button_now(&mut u, "Export GIF");
         assert!(u.app.ui.gif_export.is_some(), "under way");
         u.frame(vec![]);
         assert!(u.app.ui.gif_export.is_some() && handed.borrow().is_empty(), "one step a frame: not done after one");

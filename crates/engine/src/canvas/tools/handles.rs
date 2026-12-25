@@ -532,7 +532,7 @@ pub(crate) fn held_sides(handle: Handle, w0: f64, h0: f64, keep: bool, from_cent
 }
 
 /// A handle's point in its box's axes (`w0`×`h0`): a corner or an edge's middle.
-fn handle_point(h: Handle, w0: f64, h0: f64) -> Point {
+pub(super) fn handle_point(h: Handle, w0: f64, h0: f64) -> Point {
     match h {
         Handle::Corner(0) | Handle::Rotate(0) => Point::new(0.0, 0.0),
         Handle::Corner(1) | Handle::Rotate(1) => Point::new(w0, 0.0),
@@ -582,7 +582,7 @@ pub(crate) fn scale_factor(handle: Handle, q: Point, w0: f64, h0: f64, from_cent
         _ => (true, true),
     };
     let pivot = if from_center { Point::new(w0 / 2.0, h0 / 2.0) } else { handle_point(opposite(handle), w0, h0) };
-    let ratio = |on: bool, to: f64, from: f64, p: f64| (on && (from - p).abs() > EPS).then(|| (to - p) / (from - p));
+    let ratio = |on: bool, to: f64, from: f64, p: f64| (on && (from - p).abs() > EPS).then_some((to - p) / (from - p));
     let kx = ratio(ax_x, q.x, h.x, pivot.x);
     let ky = ratio(ax_y, q.y, h.y, pivot.y);
     let k = match (kx, ky) {

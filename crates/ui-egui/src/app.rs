@@ -1,4 +1,6 @@
-use super::clock::{AUTO_SAVE_RETRY_SECS, AUTO_SAVE_SECS, AUTOSAVE_SECS, CJK_CHANGES, FrameClock, TOAST_SECS, ToastClock, repaint_in};
+use super::clock::{
+    AUTO_SAVE_BLOCKED_SECS, AUTO_SAVE_RETRY_SECS, AUTO_SAVE_SECS, AUTOSAVE_SECS, CJK_CHANGES, FrameClock, TOAST_SECS, ToastClock, repaint_in,
+};
 use super::open::open_extensions;
 use super::services::{DialogFuture, PickFuture, Picked, RepaintWaker, Services};
 use super::state::{LEFT_PANEL, LeftTab, MOBILE_STRIP, MobilePanel, NARROW_WIDTH, PANEL_DEFAULT, RIGHT_PANEL, RightTab, TitleBar, fit_panels};
@@ -31,6 +33,7 @@ impl FigApp {
         let within = |w: f32, range: std::ops::RangeInclusive<f32>| if w.is_finite() { w.clamp(*range.start(), *range.end()) } else { PANEL_DEFAULT };
         let (left_width, right_width) = (within(left_width, LEFT_PANEL), within(right_width, RIGHT_PANEL));
         let pages_height = session.prefs.pages_height;
+        let host_files = Arc::new(crate::framework::HostFiles::default());
         Self {
             ui: UiState { left_width, right_width, pages_height, ..UiState::default() },
             session,
@@ -62,10 +65,13 @@ impl FigApp {
             monitors_ppp: None,
             restore: crate::restore::Restore::default(),
             pending_dialog: None,
+            dialog_front: None,
             ui_context: None,
             automation_roots: None,
             #[cfg(not(target_arch = "wasm32"))]
             agents: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            in_app_folders: Default::default(),
             control_input_doc: None,
             control_synthetic: false,
             input_acks: Vec::new(),
@@ -83,7 +89,8 @@ impl FigApp {
             ime: egui::ime_context::ImeContextTracker::new(),
             updates_rt: updates_ui::Runtime::default(),
             framework_dialogs: craft_ui::dialog::DialogHost::new(),
-            framework_host: crate::framework::host(),
+            framework_host: crate::framework::host(Arc::clone(&host_files)),
+            host_files,
             #[cfg(test)]
             ime_observations: 0,
         }
@@ -164,7 +171,11 @@ impl FigApp {
         // New files take the theme's page colour (existing pages keep theirs).
         self.session.set_ui_dark(dark);
         let tokens = if dark { theme::Tokens::dark() } else { theme::Tokens::light() };
-        theme::apply_with(ctx, tokens.with_accent(theme::accent_color(&self.session.prefs.accent)), self.reduce_motion());
+        let mut tokens = tokens.with_accent(theme::accent_color(&self.session.prefs.accent));
+        if !self.session.prefs.tool_foreground.is_empty() {
+            tokens.tool_foreground = theme::accent_color(&self.session.prefs.tool_foreground);
+        }
+        theme::apply_with(ctx, tokens, self.reduce_motion());
         if self.worker.is_none() {
             self.worker = Some(render_worker::Worker::new(ctx.clone()));
         }
@@ -298,6 +309,8 @@ impl FigApp {
     pub(crate) fn frame(&mut self, ui: &mut egui::Ui) {
         motion::begin_frame(self);
         self.frame_body(ui);
+        // Picks the frame's Browse… buttons asked for, while dialogs still have this window as parent.
+        self.open_host_picks(ui.ctx());
         motion::end_frame(self);
         crate::proto_panel::end_background_scrub(self, ui.ctx());
     }
@@ -340,10 +353,15 @@ impl FigApp {
         crate::menus::poll_gif_export(self);
         #[cfg(not(target_arch = "wasm32"))]
         crate::design_paste::poll(self);
+        // An overlay background scrub whose row went away last frame is its own undo step before
+        // this frame's requests and keys edit or undo.
+        crate::proto_panel::finish_lost_scrub(self, &ctx, false);
         // Control requests run first so their results reflect this frame.
         crate::control::drain(self, &ctx);
         windows::requests(self, &ctx);
         selection_spacing::sync(self, &ctx);
+        // Before any click handler can change the file, page, selection or tab under it.
+        crate::right::paints::commit_range_opacity(self, ui);
         let doc_uid = self.session.ds().ok().map(|d| d.uid);
         let cur_sel = self.session.selection().to_vec();
         widgets::update_selection_snapshot(&ctx, doc_uid, cur_sel);
@@ -361,6 +379,8 @@ impl FigApp {
         self.sync_dev_mode();
         self.end_pen_outside_design();
         tabs::relink_presents(self);
+        // A library style followed from another window opens in this window's editor.
+        style_picker::leave_for_requested(self, &ctx);
         // A window that only presents has no tabs to go to (crate::view_only).
         let view_only = self.ui.view_only.is_some();
         // An embed of a file's canvas: the editor below draws it, its interface hidden.
@@ -509,12 +529,14 @@ impl FigApp {
                         LeftTab::Plugins => i18n::tr("Plugins"),
                         LeftTab::Agent => i18n::tr("Agent"),
                         LeftTab::Icons => i18n::tr("Icons"),
+                        LeftTab::Shapes => i18n::tr("More shapes"),
                     };
                     a11y::region(&mut self.ui.nav, ui, a11y::Region::Layers, egui::accesskit::Role::Pane, label);
                     self.above_toolbar(ui, bar, layers::left_panel)
                 });
         }
         self.ui.right_panel_rect = None;
+        self.ui.proto_editor_rect = None;
         self.ui.variant_preview.clear();
         // Set again only by a Design panel that draws the button, so another tab's press dismisses.
         self.ui.layout_settings_button = None;
@@ -600,6 +622,9 @@ impl FigApp {
             live::dialog_keys(self, &ctx);
             super::shortcuts_panel::keys(self, &ctx);
             dialogs::keys(self, &ctx);
+            // The editor may have closed under a scrub this frame (a press on the canvas), or the
+            // interface been hidden: the panels drew its row this frame if it still shows.
+            crate::proto_panel::finish_lost_scrub(self, &ctx, true);
             shortcuts::handle_input(self, &ctx, typing, paste, ime_input, field_save);
             menus::popups(self, &ctx);
             variable_ui::picker(self, &ctx);
@@ -652,7 +677,7 @@ pub(crate) fn right_tab_label(tab: RightTab) -> &'static str {
 }
 
 impl FigApp {
-    /// The page evaluated at the playhead while Motion is open, so the renderer previews the
+    /// The Simplify preview or current page, evaluated at the playhead while Motion is open to preview the
     /// animation. The result is cached per document revision, page and playhead: the renderer
     /// recognises what it draws by the document's pointer, so an unchanged preview must hand back
     /// the same one.
@@ -661,10 +686,10 @@ impl FigApp {
     /// undo all see the real document, so a gesture that starts while the preview is on cannot
     /// record evaluated values. Only the pixels are previewed.
     pub(crate) fn preview_document(&mut self) -> Option<Arc<figcraft_doc::Document>> {
-        // The preview is a picture, not an edit: nothing it draws can reach the document.
+        let simplified = self.simplify_preview();
         if !self.ui.motion_open {
             self.ui.motion.preview = None;
-            return None;
+            return simplified;
         }
         let (uid, revision, page) = {
             let ds = self.session.ds().ok()?;
@@ -676,10 +701,10 @@ impl FigApp {
         {
             return Some(doc.clone());
         }
-        let doc = self.session.doc().ok()?;
+        let doc = simplified.as_deref().unwrap_or(self.session.doc().ok()?);
         if figcraft_doc::anim::motion::animated_nodes(doc, page).is_empty() {
             self.ui.motion.preview = None;
-            return None;
+            return simplified;
         }
         let measure = figcraft_engine::cmd::animation::LaidOutText;
         let evaluated = Arc::new(figcraft_doc::anim::motion::evaluate_measured(doc, page, self.ui.motion.playhead_ms, &measure));

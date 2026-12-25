@@ -354,6 +354,7 @@ Client → server:
 | `Admin {rename {file, name} \| listing \| reports \| block {ip} \| unblock {ip} \| blocked}` | Later managing requests: rename a file on the server, the files with what the operator moderates by, the reports, blocking addresses (an IPv6 address: its /64). Owner tokens may only rename their file. |
 | `Report {reason}` | On a joined connection, only to a server that sent `Hosting`: report the file to the operator (at most 500 characters kept; ten an hour per address). |
 | `Plugins {list {query} \| fetch {id, version?} \| publish {bundle} \| unpublish {id, version?}}` | A request on a plugin directory connection; each gets one `Plugins` reply, in order. `bundle` is a plugin bundle's bytes (`figcraft_plugin::bundle`). |
+| `Plugins {received {id}}` | Newer: sent only after a `bundleWithInstalls` reply, to say that bundle of plugin `id` arrived in full, which counts it as an install once the server has also written all of it out (once; nothing for a plugin other than the one sent last). Answered, once counted, with `Plugins noted {installs}`, the plugin's count then (null when the claim matched no bundle sent). A client that doesn't send it (one from before the counts) has its download counted once the server has written it all out. |
 | `Plugins {publishWithHosts {bundle}}` | Newer: publish a bundle whose plugin reads from the web (`permissions.network`). A client sends it only to a server that opened with `readyWithHosts`; against an older one it refuses to publish the plugin itself. |
 | `Resolve {protocol, client_version, code}` | Instead of `Hello`: ask which file a join code opens (the code's nine symbols). Answered with `Resolved`, then the server closes the connection; a code it doesn't know, too many wrong ones from the address, or a session hosted by an app is `Refused` with the reason. |
 | `Images {keys}` | Only to a server that sent a `CatchUp::Lean` welcome: the bytes of these images of the file (content-hash keys, at most 1,024; other keys are ignored). Answered with `Images`. |
@@ -378,6 +379,7 @@ Server → client:
 | `Reported {error?}` | The answer to `Report`: kept, or why not. |
 | `Plugins {ready {publisher} \| list [entry] \| bundle {entry, bundle} \| published entry \| removed [version] \| failed {reason}}` | A plugin directory connection's answer: opened (with the key or not), the latest version of each plugin with the versions kept, a bundle and its entry (its SHA-256 among them), kept, unpublished, or why not. |
 | `Plugins {readyWithHosts {publisher} \| listWithHosts [entry] \| bundleWithHosts {entry, bundle} \| publishedWithHosts entry}` | Newer, sent only to a client whose `OpenPlugins` `client_version` announces `plugin-hosts`: the same answers, each entry with `hosts`, the hosts its plugin reads from the web (empty when it doesn't). The older answers carry entries without `hosts`, as an older server sends them, so an older client reads them as before (and refuses to install a plugin that reads the web). |
+| `Plugins {listWithInstalls [(entry, rating, installs)] \| bundleWithInstalls {entry, installs, bundle}}` | Newer still, sent only to a client whose `client_version` announces `plugin-installs` beside `plugin-ratings` (and `plugin-team-libraries`): the listing with each plugin's ratings and `installs`, how many times it was installed (each completed download, at most once a day per address), and a bundle with the count as it would be with that download (`noted` gives the count once it is counted). The count goes beside the entry, never in it, so every other answer's bytes stay as they were; a client that doesn't read counts gets the answers it reads, and reads a missing count as unknown, as from an older server. |
 | `Resolved {file, token}` | The answer to `Resolve`: the file the code opens and its link's token, which the client then joins with in an ordinary `Hello` on a new connection (so reconnects, access and revocation are the link's). |
 | `Images {images: [{key, width, height, bytes}], missing, done}` | The answer to `Images`, in one or more messages within the size limit (the last `done`): the images' raw bytes, and the keys the file no longer holds. |
 | `Admin {code {code}}` | The answer to `Admin code`: the link's new join code, shown this once (the server keeps only what it needs to recognise it). |
@@ -543,7 +545,7 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   With another document in front (or before the welcome arrives), cursors show in page
   coordinates on whatever page you look at and nothing is outlined.
 - Colours and names: the host hands out the first free colour of an eight-colour palette and
-  "Guest N" to people without a name (Preferences ▸ Your name, `pref.userName`; also in the Share
+  "Guest N" to people without a name (Preferences ▸ Collaboration ▸ Your name, `pref.userName`; also in the Share
   popover and the Join dialog; a desktop start arrives named unless you have set one, because it
   takes the system account's name into that preference). Clearing it goes back to "Guest N" as
   before, with one exception worth knowing: clearing is not a lasting choice - the next desktop
@@ -1015,8 +1017,9 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   After the fetch, a file that has detached instances of the library's components sends
   `reportDetached` with its counts; the server keeps them beside the file's usage report (in the
   same `usage.json` entry, capped the same way) and answers `detached` with them. It sends
-  `reportInserted` the same way with the instances it has inserted (placed, pasted or duplicated;
-  not those nested in another instance). What either total grows past that file's highest counts
+  `reportInserted` the same way with the instances it has inserted (placed, pasted or duplicated,
+  not those nested in another instance; an instance swapped to a component, or one added to an
+  instance's slot, which counts the added component and not the one holding the slot). What either total grows past that file's highest counts
   in the current week, a Monday at 00:00 UTC, over all files (`actions.json`, a year of weeks,
   capped), and `actions` answers with those weeks. A file that holds copies of the library's
   styles or variables sends `reportAssets` with how many of its layers use each (at most 250 of
@@ -1090,7 +1093,7 @@ installing: [`plugins.md`](plugins.md#plugin-directories)):
   also open such a link. Other arguments are files, as paths or `file://` URLs.
 - **Windows**: the app registers itself per user as the opener of `figcraft://` under
   `HKEY_CURRENT_USER\Software\Classes\figcraft` (no administrator rights): the scheme, its icon
-  and `"<figcraft.exe>" "%1"`. Preferences ▸ **Open invite links in FigCraft** (and
+  and `"<figcraft.exe>" "%1"`. Preferences ▸ Collaboration ▸ **Open invite links in FigCraft** (and
   `collab.registerLinks {on?}`) turns it on or off; it defaults to on for installed builds, which
   register on first run, and off for builds from source (inside a Cargo build directory, or debug
   builds), which leave any registration alone. Turning it off removes only this copy's

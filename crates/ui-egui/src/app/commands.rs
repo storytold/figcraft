@@ -138,8 +138,10 @@ impl FigApp {
         }
     }
 
-    /// Show command `id`'s error. One that needs a selection is quietly ignored with nothing
-    /// selected (automation still gets the error).
+    /// Show command `id`'s error: the toast in the UI language ([`FigApp::toast_engine`]), the last
+    /// error and the notifications (which the control channel reports) and the log in the engine's
+    /// English. One that needs a selection is quietly ignored with nothing selected (automation
+    /// still gets the error).
     pub(crate) fn failed(&mut self, id: &str, e: &figcraft_engine::EngineError) {
         if e.is_nothing_selected() {
             return;
@@ -147,7 +149,8 @@ impl FigApp {
         let msg = e.to_string();
         // A plugin's failure text may carry CR or terminal controls: log it escaped.
         log::warn!("{id}: {}", msg.escape_debug());
-        self.show_error(msg);
+        self.toast_engine(e);
+        self.ui.last_error = Some(msg);
     }
 
     /// Show an error as a toast, kept as the last error.
@@ -241,7 +244,7 @@ impl FigApp {
                     if let Some(id) = r.data.get("id").and_then(figcraft_engine::params::id_of)
                         && let Err(e) = figcraft_engine::board::edit_text(&mut self.session, id)
                     {
-                        self.toast(e.to_string());
+                        self.toast_engine(&e);
                     }
                 }
                 "document.editSource" => self.edit_document_source(),
@@ -252,7 +255,8 @@ impl FigApp {
                 // A document's variable link (`document.followLink`): the engine found the variable.
                 "variable.open" => {
                     if let (Some(c), Some(id)) = (r.data["collection"].as_str(), r.data["id"].as_str()) {
-                        self.ui.variables = Some(crate::variables_panel::Editor::at_variable(c.into(), id.into()));
+                        let next = crate::variables_panel::Editor::at_variable(c.into(), id.into());
+                        crate::variables_panel::replace(self, Some(next));
                     }
                 }
                 "panel.prototype" => self.ui.right_tab = RightTab::Prototype,
@@ -284,6 +288,11 @@ impl FigApp {
                 "panel.layers" => self.ui.left_tab = LeftTab::File,
                 "panel.assets" => {
                     self.ui.left_tab = LeftTab::Assets;
+                    self.ui.open_left_panel();
+                    self.ui.versions = Default::default();
+                }
+                "panel.moreShapes" => {
+                    self.ui.left_tab = LeftTab::Shapes;
                     self.ui.open_left_panel();
                     self.ui.versions = Default::default();
                 }
@@ -361,6 +370,7 @@ impl FigApp {
                         self.ui.home = false;
                         let mut pane = present::Pane::new(start, &self.session);
                         pane.window = r.data.get("window").and_then(Value::as_bool).unwrap_or(false);
+                        pane.set_follow(r.data.get("follow").and_then(Value::as_bool).unwrap_or(false));
                         self.ui.preview = Some(pane);
                     }
                 }
@@ -500,6 +510,7 @@ impl FigApp {
         updates_ui::tick(self, ctx);
         crate::plugins_ui::check_updates(self, ctx);
         crate::assets_panel::refresh_libraries(self, ctx);
+        crate::assets_panel::forget_moved_publish_choices(self, ctx);
         // The timer music follows a pause, stop or 0:00 that arrived while the window is hidden;
         // it asks to be woken when the soonest timer runs out.
         crate::timer_music::sync(self, ctx);

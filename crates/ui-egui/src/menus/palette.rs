@@ -1,10 +1,11 @@
 use figcraft_doc::NodeId;
 
+use crate::theme::compact_label_font;
 use crate::widgets::plugin_tile::{TILE, plugin_tile};
 
 use super::{
     Align2, Color32, CornerRadius, FigApp, Id, MENU, Rect, SEP, Sense, Stroke, StrokeKind, Tokens, Ui, available, i18n, invoke, json, pos2,
-    pretty_shortcut, record_recent, regular, tr, vec2,
+    pretty_shortcut, record_recent, tr, vec2,
 };
 
 /// The Actions palette's tab.
@@ -45,6 +46,8 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
     let bar = crate::toolbar::bar_rect(app, ctx);
     let area = Rect::from_min_max(pos2(bar.min.x, bar.min.y - 8.0 - (PALETTE_H + 16.0)), pos2(bar.max.x, bar.min.y - 8.0));
     let mut run: Option<String> = None;
+    // The modifiers on the Enter press that confirmed `run`; a click reads the frame's.
+    let mut run_mods: Option<egui::Modifiers> = None;
     let mut close = false;
     // A row's context menu: it has the keys and the presses on it.
     let menu_open = egui::Popup::is_any_open(ctx);
@@ -62,14 +65,17 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
         app.ui.palette_armed = false;
     }
     // Taken before the search field sees them (it would move its cursor). Shift+F10 opens the
-    // highlighted row's context menu.
-    let (step, open_menu) = if menu_open {
-        (0, false)
+    // highlighted row's context menu; Tab and Shift+Tab move to the next or previous tab.
+    let (step, open_menu, tab_step) = if menu_open {
+        (0, false, 0)
     } else {
         ctx.input_mut(|i| {
             let step = i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) as i64
                 - i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) as i64;
-            (step, i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10))
+            // Shift+Tab first: the plain pattern would also take it.
+            let back = i.count_and_consume_key(egui::Modifiers::SHIFT, egui::Key::Tab) as i64;
+            let tab_step = i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::Tab) as i64 - back;
+            (step, i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10), tab_step)
         })
     };
     egui::Area::new(Id::unique("palette")).fixed_pos(area.min).order(egui::Order::Foreground).show(ctx, |ui| {
@@ -85,15 +91,18 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
                 let inner = bar_w - 16.0;
                 ui.set_width(inner);
                 ui.set_height(PALETTE_H);
+                // Tab switches palette tabs. Keep it out of focus traversal even on the frame we request focus.
+                let filter = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: false };
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut q)
                         .hint_text(tr("Search actions, layers and tools"))
                         .desired_width(inner - 16.0)
-                        .font(regular(14.0))
+                        .font(compact_label_font())
+                        .event_filter(filter)
                         .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(8))),
                 );
                 if !menu_open {
-                    r.request_focus();
+                    ui.memory_mut(|m| m.request_focus_with_filter(r.id, filter));
                 }
                 crate::widgets::select_all_on_focus(ui, &r, &q);
                 // A new search starts again at the first row.
@@ -103,18 +112,26 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
                 ui.add_space(4.0);
                 // Tabs: All, Assets, Plugins & widgets.
                 let tabs = [(PaletteTab::All, tr("All")), (PaletteTab::Assets, tr("Assets")), (PaletteTab::Plugins, tr("Plugins & widgets"))];
+                if tab_step != 0 {
+                    let at = tabs.iter().position(|(tab, _)| *tab == app.ui.palette_tab).unwrap_or(0) as i64;
+                    app.ui.palette_tab = tabs[(at + tab_step).rem_euclid(tabs.len() as i64) as usize].0;
+                    app.ui.palette_hi = 0;
+                }
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
                     for (tab, label) in tabs {
                         let active = app.ui.palette_tab == tab;
                         // The frame stays on for every tab (transparent when idle) so the
                         // active pill never moves its neighbours.
+                        let color = if active { t.text } else { t.text_secondary };
                         let resp = ui.add(
-                            egui::Button::new(egui::RichText::new(label).size(12.0).color(if active { t.text } else { t.text_secondary }))
+                            egui::Button::new(egui::RichText::new(label).font(compact_label_font()).color(color))
                                 .frame(true)
                                 .fill(if active { t.hover } else { Color32::TRANSPARENT })
                                 .corner_radius(CornerRadius::same(6)),
                         );
+                        // Read out as a tab, the one shown selected (Tab moves between them).
+                        crate::a11y::tab(&resp, label, active);
                         if resp.clicked() {
                             app.ui.palette_tab = tab;
                             app.ui.palette_hi = 0;
@@ -160,8 +177,16 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
                 if let Some(id) = pending.and_then(|row| row.key.strip_prefix("command:")) {
                     super::preview_matching(app, ui.ctx(), id);
                 }
-                if run.is_none() && !menu_open && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                // The modifiers held on Enter's press: they may be let go before the frame ends.
+                let enter = ui.input(|i| {
+                    i.events.iter().find_map(|e| match e {
+                        egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. } => Some(*modifiers),
+                        _ => None,
+                    })
+                });
+                if run.is_none() && !menu_open && enter.is_some() {
                     run = sections.iter().flat_map(|(_, rows)| rows).nth(hi).map(|row| row.key.clone());
+                    run_mods = enter;
                 }
             });
     });
@@ -176,7 +201,12 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
     }
     if let Some(key) = run {
         app.ui.palette = None;
-        run_action(app, &key);
+        // Option (macOS) or Ctrl held while confirming a component swaps the selected instance.
+        let m = run_mods.unwrap_or_else(|| ctx.input(|i| i.modifiers));
+        let swap = if crate::shortcuts::platform() == figcraft_engine::keymap::Platform::Mac { m.alt } else { m.ctrl };
+        if !(swap && swap_selected(app, &key)) {
+            run_action(app, &key);
+        }
         return;
     }
     app.ui.palette = if close { None } else { Some(q) };
@@ -185,7 +215,8 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
 
 /// The rows a palette tab shows for the query, by section: All has the layer the query names by
 /// its id or link ([`layer_row`]), Recents, the commands by menu,
-/// then plugins and widgets; Assets this file's components and styles; Plugins & widgets those.
+/// then plugins and widgets; Assets this file's components, its libraries' and its styles; Plugins
+/// & widgets those.
 pub(crate) fn palette_sections(app: &FigApp, q: &str, tab: PaletteTab) -> Vec<(String, Vec<ActionRow>)> {
     let mut out = match tab {
         PaletteTab::All => {
@@ -203,6 +234,7 @@ pub(crate) fn palette_sections(app: &FigApp, q: &str, tab: PaletteTab) -> Vec<(S
         out.push((tr("Plugins").to_string(), plugin_rows(app, q)));
         out.push((tr("Widgets").to_string(), widget_rows(app, q)));
     }
+    out.iter_mut().for_each(|(_, rows)| rows.retain(|r| !r.key.strip_prefix("command:").is_some_and(|id| super::hosted_refuses(app, id))));
     out.retain(|(_, rows)| !rows.is_empty());
     out
 }
@@ -237,7 +269,7 @@ fn layer_row(app: &FigApp, q: &str) -> Option<ActionRow> {
 }
 
 /// Run a palette row: `command:<id>`, `plugin:<plugin>/<command>`, `widget:<plugin>`,
-/// `component:<node>`, `style:<id>` or `layer:<node>`.
+/// `component:<node>`, `library:<node>/<library>`, `style:<id>` or `layer:<node>`.
 pub(crate) fn run_action(app: &mut FigApp, key: &str) {
     if let Some(node) = key.strip_prefix("layer:") {
         // A page opens; a layer's page opens (as Go to page does, so the page left keeps its
@@ -263,10 +295,18 @@ pub(crate) fn run_action(app: &mut FigApp, key: &str) {
     } else if let Some(plugin) = key.strip_prefix("widget:") {
         record_recent(app, key);
         app.run("widget.insert", json!({ "plugin": plugin }));
-    } else if let Some(node) = key.strip_prefix("component:") {
+    } else if let Some((node, lib)) = key
+        .strip_prefix("component:")
+        .map(|n| (n, None))
+        .or_else(|| key.strip_prefix("library:").and_then(|rest| rest.split_once('/')).map(|(n, l)| (n, Some(l))))
+    {
+        // One instance at the view's centre; a library's component comes linked to its library.
         if let Ok(n) = node.parse::<u64>() {
             let (cx, cy) = app.session.ds().map(|d| (d.view.cx, d.view.cy)).unwrap_or((0.0, 0.0));
-            app.run("instance.place", json!({ "component": n, "x": cx, "y": cy }));
+            match lib {
+                None => app.run("instance.place", json!({ "component": n, "x": cx, "y": cy })),
+                Some(lib) => app.run("library.place", json!({ "library": lib, "component": n, "x": cx, "y": cy })),
+            };
         }
     } else if let Some(style) = key.strip_prefix("style:") {
         if app.session.selection().is_empty() {
@@ -275,6 +315,23 @@ pub(crate) fn run_action(app: &mut FigApp, key: &str) {
             app.run("style.apply", json!({ "style": style }));
         }
     }
+}
+
+/// Swap the one selected instance to the local component a `component:<node>` row names, in place
+/// (one undo step). False when the row is no local component or the selection no single instance:
+/// the row then runs as usual.
+fn swap_selected(app: &mut FigApp, key: &str) -> bool {
+    let Some(n) = key.strip_prefix("component:").and_then(|n| n.parse::<u64>().ok()) else { return false };
+    let Ok(doc) = app.session.doc() else { return false };
+    let &[id] = app.session.selection().as_slice() else { return false };
+    if !doc.node(id).is_some_and(|node| matches!(node.kind, figcraft_doc::NodeKind::Instance { .. })) {
+        return false;
+    }
+    // Dev Mode refuses it with its notice; still handled, so the row doesn't insert instead.
+    if !super::dev_mode_refuses(app, "instance.swap") {
+        app.run("instance.swap", json!({ "ids": [id.0], "component": n }));
+    }
+    true
 }
 
 /// What a command row's context menu does to the command's shortcut.
@@ -347,7 +404,7 @@ pub(crate) struct ActionRow {
 /// A section header with its rows.
 fn section(ui: &mut Ui, t: &Tokens, name: &str, rows: impl FnOnce(&mut Ui)) {
     ui.add_space(10.0);
-    ui.painter().text(pos2(ui.min_rect().min.x + 10.0, ui.cursor().min.y + 8.0), Align2::LEFT_TOP, name, regular(12.5), t.text_secondary);
+    ui.painter().text(pos2(ui.min_rect().min.x + 10.0, ui.cursor().min.y + 8.0), Align2::LEFT_TOP, name, compact_label_font(), t.text_secondary);
     ui.add_space(22.0);
     rows(ui);
 }
@@ -372,8 +429,8 @@ fn draw_row(ui: &mut Ui, t: &Tokens, s: &figcraft_engine::Session, row: &ActionR
         plugin_tile(ui, t, s, &p.manifest, tile);
         label_x = r.min.x + 38.0;
     }
-    ui.painter().text(pos2(label_x, r.center().y), Align2::LEFT_CENTER, &row.label, regular(13.0), t.text);
-    ui.painter().text(pos2(r.max.x - 10.0, r.center().y), Align2::RIGHT_CENTER, &row.hint, regular(11.0), t.text_secondary);
+    ui.painter().text(pos2(label_x, r.center().y), Align2::LEFT_CENTER, &row.label, compact_label_font(), t.text);
+    ui.painter().text(pos2(r.max.x - 10.0, r.center().y), Align2::RIGHT_CENTER, &row.hint, compact_label_font(), t.text_secondary);
     resp
 }
 
@@ -403,9 +460,9 @@ fn command_row(id: &str, label: String) -> ActionRow {
 /// Most rows a search shows (the best matches).
 const MAX_HITS: usize = 60;
 
-/// Commands that only return data, which a palette row would drop, for automation alone; each
-/// has a command that shows the same in the app (`component.map`: `designSystem.open`).
-const DATA_ONLY: &[&str] = &["component.map"];
+/// Commands whose results the palette would discard. Their UI counterparts are
+/// `designSystem.open` for `component.map` and `file.versionHistory` for `version.list`.
+const DATA_ONLY: &[&str] = &["component.map", "version.list"];
 
 /// Commands grouped by top-level menu, filtered by the query. Without one, the menus' items in
 /// catalog order; a search covers every command (the engine's and the UI's own, "Other" for those
@@ -523,7 +580,7 @@ fn widget_rows(app: &FigApp, q: &str) -> Vec<ActionRow> {
         .collect()
 }
 
-/// This file's components and styles, filtered by the query.
+/// This file's components, its libraries' components and its styles, filtered by the query.
 fn asset_sections(app: &FigApp, q: &str) -> Vec<(String, Vec<ActionRow>)> {
     let ql = q.to_lowercase();
     let Ok(doc) = app.session.doc() else { return Vec::new() };
@@ -541,6 +598,25 @@ fn asset_sections(app: &FigApp, q: &str) -> Vec<(String, Vec<ActionRow>)> {
     if !components.is_empty() {
         out.push((tr("Components").to_string(), components));
     }
+    // The published components of each library enabled for the file (a built-in one only once
+    // enabled), under the library's name; one not read yet, or that now holds another library,
+    // offers none.
+    for l in &doc.libraries.enabled {
+        let Some(Ok(lib)) = app.session.libraries.cached(&l.path) else { continue };
+        if lib.manifest.id != l.id {
+            continue;
+        }
+        let rows: Vec<ActionRow> = lib
+            .manifest
+            .components
+            .iter()
+            .filter(|a| a.published && matches(&ql, &a.name, ""))
+            .map(|a| ActionRow { key: format!("library:{}/{}", a.id.0, l.id), label: a.name.clone(), hint: tr("Component").to_string(), tile: None })
+            .collect();
+        if !rows.is_empty() {
+            out.push((lib.manifest.name.clone(), rows));
+        }
+    }
     if !styles.is_empty() {
         out.push((tr("Styles").to_string(), styles));
     }
@@ -555,7 +631,7 @@ pub(crate) fn recent_row(app: &FigApp, key: &str, q: &str) -> Option<ActionRow> 
         let menu_label = figcraft_engine::catalog::MENU.iter().find(|m| m.id == id);
         let english = menu_label.map(|m| m.label).or_else(|| spec.map(|s| s.label)).unwrap_or(id);
         let label = i18n::command(id, english);
-        if !available(id) || !matches(&ql, &label, &format!("{english} {id}")) {
+        if DATA_ONLY.contains(&id) || !available(id) || !matches(&ql, &label, &format!("{english} {id}")) {
             return None;
         }
         return Some(command_row(id, label.into_owned()));

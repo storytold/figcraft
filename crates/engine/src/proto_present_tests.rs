@@ -245,9 +245,9 @@ fn beside_held_background(s: &mut Session, command: &str, params: serde_json::Va
     let (uid, page) = (s.ds().unwrap().uid, s.page().unwrap());
     s.begin_interaction("Prototype background").unwrap();
     s.execute("proto.settings", &json!({"background": "#33669980"})).unwrap();
-    let aside = s.set_gesture_aside(uid, page).expect("a gesture held");
+    let aside = s.set_held_gesture_aside(uid, page).expect("a gesture held");
     let r = s.execute(command, &params);
-    (r, s.resume_gesture(aside))
+    (r, s.resume_held_gesture(aside))
 }
 
 /// A read from outside a held background gesture sees the live colour and leaves the gesture

@@ -180,18 +180,27 @@ fn settles_click(history: bool, id: &str) -> bool {
     !QUERIES.contains(&id) && (history || ["file.", "version.", "vector.edit."].iter().any(|p| id.starts_with(p)))
 }
 
+/// `path` with its links resolved while it still leads to the file the document was read from or
+/// saved to (`on_disk`, by file identity), else `None`: such an event reaches no confined agent, as
+/// a link changed since the load could point the path into a folder the document didn't come from.
+fn located(path: &str, on_disk: Option<&crate::library::Stamp>) -> Option<std::path::PathBuf> {
+    let resolved = crate::file_access::resolved(path).ok()?;
+    let now = crate::library::stat(resolved.to_str()?).ok()?;
+    (now.identity.is_some() && now.identity == on_disk?.identity).then_some(resolved)
+}
+
 impl Session {
     /// Append a live event with the active document's identity (nothing without one). Inside a
     /// [`Session::grouped`] call the event is buffered and committed only when the group succeeds.
     fn record_event(&mut self, kind: &str, data: Value) {
-        let (document, path) = match self.ds() {
-            Ok(d) => (d.doc.name.clone(), d.path.clone()),
-            Err(_) => (String::new(), None),
+        let (document, path, located) = match self.ds() {
+            Ok(d) => (d.doc.name.clone(), d.path.clone(), d.path.as_deref().and_then(|p| located(p, d.on_disk.as_ref()))),
+            Err(_) => (String::new(), None, None),
         };
         if self.group_depth > 0 {
-            self.pending_events.push((kind.to_string(), document, path, data));
+            self.pending_events.push((kind.to_string(), document, path, located, data));
         } else {
-            self.events.push(kind, &document, path.as_deref(), data);
+            self.events.push_located(kind, &document, path.as_deref(), located, data);
         }
     }
 
@@ -204,8 +213,8 @@ impl Session {
     /// Commit events buffered by a successful group.
     pub(super) fn flush_pending_events(&mut self) {
         let pending = std::mem::take(&mut self.pending_events);
-        for (kind, document, path, data) in pending {
-            self.events.push(&kind, &document, path.as_deref(), data);
+        for (kind, document, path, located, data) in pending {
+            self.events.push_located(&kind, &document, path.as_deref(), located, data);
         }
     }
 
@@ -229,6 +238,7 @@ impl Session {
     /// as it was.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
         let mark = crate::fonts::stand_ins_mark(self);
+        let recents = board::sticker_recents_mark(self);
         let file = self.docs.get(self.active).map(|d| d.uid);
         if self.at_outermost() {
             self.plugins.pruned.clear();
@@ -239,6 +249,7 @@ impl Session {
         let mut result = self.execute_one(id, params);
         self.exec_depth -= 1;
         crate::fonts::settle_stand_ins(self, mark, result.is_ok());
+        board::settle_sticker_recents(self, recents, result.is_ok());
         if self.at_outermost() {
             self.plugins.prune_panels(&self.docs);
             // A callback whose widget is gone (it deleted it) reports its panel closed. Inside a
@@ -274,6 +285,7 @@ impl Session {
     fn execute_one(&mut self, id: &str, params: &Value) -> Result<Value> {
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
         crate::cmd::refuse_unknown_params(id, params)?;
+        crate::params::refuse_guessed_refs(id, params)?;
         // Polling for panel changes must not commit a gesture or dismiss a temporary preview.
         if id == "plugin.event" && params["changes"] == true && self.ds().is_ok_and(crate::plugins::defer_panel_events) {
             return Ok(Value::Null);
@@ -286,6 +298,16 @@ impl Session {
         if settles_click(spec.history, id) {
             self.settle_click()?;
         }
+        // An edit of another's during a settling gesture is made on the document as the gesture
+        // found it and kept as an undo step of its own; the gesture starts again after it. (A
+        // group such as `command.batch` does the same as it begins: [`Session::grouped`].)
+        let aside = if spec.history && self.exec_depth == 1 { self.set_gesture_aside() } else { None };
+        let result = self.execute_edit(spec, id, params);
+        self.resume_gesture(aside);
+        result
+    }
+
+    fn execute_edit(&mut self, spec: &CommandSpec, id: &str, params: &Value) -> Result<Value> {
         board::refuse_on_board(self, id)?;
         // Revert replaces the document's uid: refuse before ending previews or syncing branches.
         if id == "file.revert" && self.live().doc_uid.is_some() {
@@ -582,7 +604,7 @@ impl Session {
             // A text style goes on the chars the command styled. Styling chars is no edit of the
             // layer: it stays in its variant, whatever it did to the layer's paragraphs.
             Some("textStyle") => {
-                let targets = crate::cmd::styles::text_targets(id, self, &params).unwrap_or_default();
+                let targets = crate::cmd::styles::text_targets(id, self, &params, bdoc).unwrap_or_default();
                 if targets.iter().any(|(_, range)| range.is_some()) {
                     return Ok(());
                 }
@@ -665,15 +687,24 @@ impl Session {
             return;
         };
         let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
-        let edit = !Arc::ptr_eq(&ds.doc, &bdoc) && ds.interaction.is_none();
         ds.clean_selection();
+        // A command that left the text being edited (deleted it, went to another page): the typing
+        // is a step of its own before this one. A group ends it once, at its end.
+        let ended = if self.group_depth == 0 { self.end_left_text_session(uid, &bdoc, bpage) } else { None };
+        let bdoc = ended.unwrap_or(bdoc);
+        // An agent's edit while the text goes on being typed is a step of its own beside it.
+        let beside = spec.history && self.agent.is_some() && self.exec_depth == 1 && self.group_depth == 0 && !spec.id.starts_with("text.edit.");
+        let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
+        let edit = !Arc::ptr_eq(&ds.doc, &bdoc) && ds.interaction.is_none();
         ds.revision += 1;
         // A table cell picked with a click lasts only while the selection stays put.
         if ds.selection != bsel {
-            self.tool.table_cell = None;
+            self.tool.table_pick = Default::default();
         }
         if edit {
             self.record(uid, spec.history.then_some(spec.label), bdoc, bsel, bpage);
+        } else if beside {
+            self.record_beside_typing(uid, Some(spec.label), &bdoc, bpage);
         }
     }
 

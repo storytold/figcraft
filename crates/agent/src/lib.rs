@@ -6,23 +6,24 @@
 //!
 //! The app shows a chat panel; the panel owns a [`Worker`], which owns an [`Agent`]. Every tool
 //! call goes through [`figcraft_mcp::Backend`], so the in-app agent and an external MCP client
-//! behave the same.
+//! behave the same. The command-line agents (Claude Code, Codex, OpenCode) run through craft-agent,
+//! with FigCraft's tools and rules from [`tools`].
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod anthropic;
 pub mod bridge;
 pub mod brief;
-pub mod cli;
 pub mod config;
 pub mod documents;
 pub mod http;
-pub mod mcp_http;
 pub mod neutral;
 pub mod openai;
+pub mod readonly;
 pub mod session;
 pub mod skills;
 pub mod sse;
+pub mod tools;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -66,6 +67,9 @@ pub enum Command {
         context: Option<String>,
         /// Images the person attached (references, a render of the selection).
         images: Vec<neutral::Image>,
+        /// The turn reads only (sent in Developer Mode), whatever the live flag says when the
+        /// thread takes it up; `None` follows the live flag.
+        read_only: Option<bool>,
     },
     /// Switch the model (or endpoint) without losing the conversation.
     SetProvider(Provider),
@@ -88,6 +92,9 @@ pub struct Worker {
     pub permission: Arc<AtomicU8>,
     /// Whether a turn that changes the canvas ends with a look at it.
     pub review: Arc<AtomicBool>,
+    /// Developer Mode: the next turn gets the read-only tool set ([`readonly`]), and a call to
+    /// anything else is refused while it is set.
+    pub read_only: Arc<AtomicBool>,
     /// The skills the model can load; the panel keeps it current.
     pub skills: skills::SkillBook,
     /// False once the thread ended (a panic included), so the panel can say so.
@@ -112,18 +119,21 @@ impl Worker {
         let cancel = Arc::new(AtomicBool::new(false));
         let permission = Arc::new(AtomicU8::new(0));
         let review = Arc::new(AtomicBool::new(true));
+        let read_only = Arc::new(AtomicBool::new(false));
         let skills: skills::SkillBook = Arc::new(std::sync::RwLock::new(skills::builtins()));
         let thread_skills = skills.clone();
         let alive = Arc::new(AtomicBool::new(true));
         let thread_cancel = cancel.clone();
         let thread_permission = permission.clone();
         let thread_review = review.clone();
+        let thread_read_only = read_only.clone();
         let thread_alive = alive.clone();
         let handle = std::thread::Builder::new().name("figcraft-agent".into()).spawn(move || {
             let _alive = Alive(thread_alive);
             let mut agent = Agent::new(provider, backend);
             agent.permission = thread_permission;
             agent.review = thread_review;
+            agent.read_only = thread_read_only;
             agent.skills = thread_skills;
             let mut history: Option<std::path::PathBuf> = None;
             // Every event wakes the window: it is idle between frames and would otherwise show
@@ -136,9 +146,10 @@ impl Worker {
             let sink = |event: ChatEvent| shared(event);
             while let Ok(command) = inbox.recv() {
                 match command {
-                    Command::Turn { text, context, images } => {
+                    Command::Turn { text, context, images, read_only } => {
                         thread_cancel.store(false, Ordering::Relaxed);
-                        match agent.run_turn_with(&text, context, images, &sink, &thread_cancel) {
+                        let read_only = read_only.unwrap_or_else(|| agent.read_only.load(Ordering::Relaxed));
+                        match agent.run_turn_as(&text, context, images, read_only, &sink, &thread_cancel) {
                             Ok(()) => {}
                             Err(e) => {
                                 sink(ChatEvent::Error(e));
@@ -186,7 +197,7 @@ impl Worker {
                 }
             }
         });
-        Self { commands, events, cancel, permission, review, skills, alive, handle: handle.ok() }
+        Self { commands, events, cancel, permission, review, read_only, skills, alive, handle: handle.ok() }
     }
 
     pub fn send_turn(&self, text: String, context: Option<String>) -> Result<(), String> {
@@ -195,7 +206,14 @@ impl Worker {
 
     /// [`send_turn`](Self::send_turn) with images attached to the request.
     pub fn send_turn_with(&self, text: String, context: Option<String>, images: Vec<neutral::Image>) -> Result<(), String> {
-        self.commands.send(Command::Turn { text, context, images }).map_err(|_| "the agent thread stopped".to_string())
+        self.commands.send(Command::Turn { text, context, images, read_only: None }).map_err(|_| "the agent thread stopped".to_string())
+    }
+
+    /// [`send_turn_with`](Self::send_turn_with) for a turn whose mode was decided when it was
+    /// sent: `read_only` (Developer Mode) holds for the whole turn, however the live flag changes
+    /// before the thread takes it up.
+    pub fn send_turn_as(&self, text: String, context: Option<String>, images: Vec<neutral::Image>, read_only: bool) -> Result<(), String> {
+        self.commands.send(Command::Turn { text, context, images, read_only: Some(read_only) }).map_err(|_| "the agent thread stopped".to_string())
     }
 
     pub fn clear(&self) -> Result<(), String> {
@@ -217,6 +235,11 @@ impl Worker {
 
     pub fn set_review(&self, on: bool) {
         self.review.store(on, Ordering::Relaxed);
+    }
+
+    /// Developer Mode on or off: the next turn reads only, or gets the full tool set back.
+    pub fn set_read_only(&self, on: bool) {
+        self.read_only.store(on, Ordering::Relaxed);
     }
 
     /// False once the agent thread ended (a panic included).
@@ -302,8 +325,13 @@ pub fn sized_for_requests(provider: &Provider, system: &str) -> Provider {
 
 /// The model ids an endpoint lists (`GET {base}/models`).
 pub fn list_models(provider: &Provider) -> Result<Vec<String>, String> {
-    if provider.kind.is_cli() {
-        return cli::models(provider.kind).ok_or_else(|| format!("{} keeps its own model list", provider.kind.label()));
+    if let Some(kind) = provider.kind.cli_kind() {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(listed) = craft_agent::cli::models(kind) {
+            return Ok(listed);
+        }
+        let _ = kind;
+        return Err(format!("{} keeps its own model list", provider.kind.label()));
     }
     let v = fetch_models(&http::Http::new(), provider)?;
     let mut ids: Vec<String> = v

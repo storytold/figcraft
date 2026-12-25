@@ -791,3 +791,51 @@ fn marks_lapse_when_the_selection_or_document_changes_and_do_not_come_back() {
         assert_eq!([xy(&u, ids[1]).0, xy(&u, ids[2]).0, xy(&u, ids[0]).0], [100., 180., 260.], "after leaving the {leave}");
     }
 }
+
+#[test]
+fn delete_removes_only_the_marked_layers_and_the_rest_close_up_in_one_undo_step() {
+    for vertical in [false, true] {
+        let (mut u, ids) = line(vertical);
+        let at = |u: &Ui, id| if vertical { xy(u, id).1 } else { xy(u, id).0 };
+        let before = u.app.session.doc().unwrap().clone();
+        let history = u.app.session.undo_depth().0;
+        let first = centre(&u, ids[0]);
+        shift_click(&mut u, first);
+        key(&mut u, Key::Delete);
+        let doc = u.app.session.doc().unwrap();
+        assert!(!doc.contains(ids[0]) && doc.contains(ids[1]) && doc.contains(ids[2]));
+        let step = if vertical { 90. } else { 80. };
+        assert_eq!([at(&u, ids[1]), at(&u, ids[2])], [100., 100. + step], "the gap closes from the start");
+        assert_eq!(u.app.session.selection(), ids[1..]);
+        assert_eq!(u.app.session.undo_depth().0, history + 1);
+        u.app.run("edit.undo", json!({}));
+        assert_eq!(u.app.session.doc().unwrap(), &before);
+        // Without marks, Delete takes the whole selection as before.
+        u.app.session.execute("select.set", &json!({"ids":ids})).unwrap();
+        u.frame(vec![]);
+        key(&mut u, Key::Delete);
+        assert!(ids.iter().all(|id| !u.app.session.doc().unwrap().contains(*id)));
+    }
+}
+
+#[test]
+fn delete_while_a_marked_ring_is_held_changes_nothing() {
+    let (mut u, ids) = line(false);
+    let before = u.app.session.doc().unwrap().clone();
+    let history = u.app.session.undo_depth().0;
+    let first = centre(&u, ids[0]);
+    shift_click(&mut u, first);
+    // Well past the double-click window, so the press below starts a ring drag.
+    u.advance_clock(10.0);
+    u.frame(vec![Event::PointerMoved(first)]);
+    u.button(first, true);
+    assert!(u.app.session.ds().unwrap().interaction.is_some(), "the ring drag is under way");
+    key(&mut u, Key::Delete);
+    assert!(u.app.session.ds().unwrap().interaction.is_some(), "Delete leaves the gesture alone");
+    assert_eq!(u.app.session.doc().unwrap(), &before, "and deletes nothing during it");
+    key(&mut u, Key::Escape);
+    u.button(first, false);
+    u.frame(vec![]);
+    assert_eq!(u.app.session.doc().unwrap(), &before);
+    assert_eq!(u.app.session.undo_depth().0, history);
+}

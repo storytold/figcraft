@@ -31,6 +31,20 @@ fn edits_made_while_the_save_was_on_its_way_stay_unsaved() {
 }
 
 #[test]
+fn a_later_snapshot_still_counts_after_an_earlier_one_was_confirmed() {
+    let mut s = Session::new();
+    rect(&mut s, 0.0);
+    let first = FileSnapshot::of(s.ds().unwrap());
+    rect(&mut s, 20.0);
+    s.execute("file.saveVersion", &json!({"name": "v1"})).unwrap();
+    let mut second = FileSnapshot::of(s.ds().unwrap());
+    assert!(first.delivered_before(&mut s, &mut second));
+    assert!(s.ds().unwrap().is_dirty(), "the second one isn't stored yet");
+    assert!(second.delivered(&mut s));
+    assert!(!s.ds().unwrap().is_dirty());
+}
+
+#[test]
 fn a_confirmation_for_a_tab_saved_or_closed_since_changes_nothing() {
     let mut s = Session::new();
     rect(&mut s, 0.0);

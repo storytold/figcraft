@@ -1,6 +1,6 @@
 use super::actions::find_trigger;
 use super::chrome::layer_at;
-use super::layout::{Layout, Place, hotspots};
+use super::layout::{Layout, Place};
 use super::navigate::next_delay;
 use super::scroll::{COAST_MIN, DECAY_DRAG, DECAY_WHEEL, RUBBER_PTS, clamp_scroll, page_settings, rubber_band, scrollers_at, units_per_point};
 use super::transition::{direction_vec, lerp};
@@ -29,7 +29,7 @@ fn follow_drag(p: &mut Presenter, pos: Option<egui::Pos2>, down: bool, now: f64)
 fn release_drag_scroll(p: &mut Presenter, l: &Layout, down: bool, velocity: Vec2, now: f64) {
     if !down && let Some((t, _)) = p.drag_scroll.take() {
         let u = units_per_point(t, l.scale);
-        let r = p.doc.as_ref().map_or((0.0, 0.0), |b| p.limits(b, t));
+        let r = p.base().map_or((0.0, 0.0), |b| p.limits(b, t));
         let along = |v: f32, r: f64| if r > 0.0 { -f64::from(v) * u } else { 0.0 };
         p.fling = Some(Fling { target: t, vel: (along(velocity.x, r.0), along(velocity.y, r.1)), decay: DECAY_DRAG, bounce: true, at: now });
     }
@@ -131,7 +131,7 @@ fn wheel_scroll(p: &mut Presenter, l: &Layout, base: &Document, targets: Vec<Scr
 /// screen. The device body stays in place even when the drag begins outside its screen.
 /// Panning the whole view remains available only without a mobile device.
 fn begin_drag_scroll(p: &mut Presenter, doc: &Document, root: NodeId, place: &Place, start: Pos2, d: Vec2) {
-    if let Some(base) = p.doc.clone() {
+    if let Some(base) = p.base().cloned() {
         let horizontal = d.x.abs() >= d.y.abs();
         let scrolls = scrollers_at(p, &base, doc, root, place, start);
         let on_axis = |range: (f64, f64)| if horizontal { range.0 > 0.0 } else { range.1 > 0.0 };
@@ -154,7 +154,7 @@ fn begin_drag_scroll(p: &mut Presenter, doc: &Document, root: NodeId, place: &Pl
 fn drag_scrolls(p: &mut Presenter, ctx: &egui::Context, l: &Layout, down: bool, pos: Option<Pos2>) {
     if down
         && let (Some((t, from)), Some(start), Some(q)) = (p.drag_scroll, p.press, pos)
-        && let Some(base) = p.doc.as_ref()
+        && let Some(base) = p.base()
     {
         let (d, u) = (q - start, units_per_point(t, l.scale));
         let r = p.limits(base, t);
@@ -424,10 +424,14 @@ pub(super) struct InputMode {
     pub keys_on: bool,
     pub pane: bool,
     pub now: f64,
+    /// A hotspot the keyboard or a screen reader activated: it plays its click.
+    pub activate: Option<NodeId>,
+    /// The active screen's [`super::layout::hotspots`].
+    pub hot: Vec<(NodeId, Rect)>,
 }
 
 pub(super) fn input(p: &mut Presenter, ctx: &egui::Context, l: &Layout, mode: InputMode) {
-    let InputMode { over_area, clicks, keys_on, pane, now } = mode;
+    let InputMode { over_area, clicks, keys_on, pane, now, activate, hot } = mode;
     let (pos, pressed, released, down, wheel, velocity, dt, (keys, repeats), focused, keys_down) = ctx.input(|i| {
         // The keyboard repeating a held key.
         let repeats: Vec<egui::Key> = i
@@ -492,12 +496,18 @@ pub(super) fn input(p: &mut Presenter, ctx: &egui::Context, l: &Layout, mode: In
     let pos = pos.filter(|_| over_area || p.press.is_some());
     release_drag_scroll(p, l, down, velocity, now);
     // The active layer: the top overlay, else the frame.
-    let (root, place, clip) = l.active(p.current);
+    let (root, place, _) = l.active(p.current);
     let doc = &l.disp;
-    let hot = hotspots(doc, root, &place, clip);
     p.hot.clone_from(&hot);
     if keys_on {
         claim_keys(p, ctx, doc, root, &repeats, now);
+    }
+    if let Some(id) = activate
+        && let Some(&(_, r)) = hot.iter().find(|h| h.0 == id)
+        && let Some(k) = find_trigger(doc, id, |t| *t == Trigger::OnClick)
+        && p.fire(id, k, Some(r), now)
+    {
+        return;
     }
     if p.fire_waiting(root, now) {
         return;
@@ -514,7 +524,7 @@ pub(super) fn input(p: &mut Presenter, ctx: &egui::Context, l: &Layout, mode: In
     // pans a view bigger than the window. When it stops it coasts on, slowing down.
     if wheel != Vec2::ZERO
         && let Some(q) = pos
-        && let Some(base) = p.doc.clone()
+        && let Some(base) = p.base().cloned()
     {
         let mut targets: Vec<Scroller> = scrollers_at(p, &base, doc, root, &place, q).into_iter().map(Scroller::Frame).collect();
         if p.pan_range != (0.0, 0.0) {
@@ -543,7 +553,7 @@ pub(super) fn input(p: &mut Presenter, ctx: &egui::Context, l: &Layout, mode: In
         p.press = pos;
         p.dragged = false;
         // Pressing catches a fling (one springing back from past an end carries on).
-        let overscrolled = |f: &Fling| p.doc.as_ref().is_some_and(|b| clamp_scroll(p.offset(f.target), p.limits(b, f.target)) != p.offset(f.target));
+        let overscrolled = |f: &Fling| p.base().is_some_and(|b| clamp_scroll(p.offset(f.target), p.limits(b, f.target)) != p.offset(f.target));
         p.fling = p.fling.filter(overscrolled);
         p.wheel = None;
         if let (Some((_, _, orect)), Some(o), Some(q)) = (l.overlays.last(), p.overlays.last(), pos)

@@ -1,6 +1,7 @@
 use super::view_state::ViewState;
 use super::{
     Arc, BTreeMap, BTreeSet, Deserialize, Document, NodeId, Serialize, cmd, components, file_access, guides, library, rotation_origin, vectoredit,
+    widgets,
 };
 
 /// One undo step.
@@ -167,9 +168,19 @@ pub struct History {
     pub(crate) group_step: Option<usize>,
 }
 
+/// A control's tentative edit, which a second click can discard.
+#[derive(Clone, Debug)]
+pub struct ControlClick {
+    pub id: u64,
+    pub released: bool,
+    pub(crate) previous_command: Option<(String, serde_json::Value)>,
+}
+
 /// An in-progress gesture: the document before it started, so previews re-apply from scratch.
 #[derive(Clone, Debug)]
 pub struct Interaction {
+    /// The control awaiting the second click of a double-click. Another edit or Undo commits the first.
+    pub control_click: Option<ControlClick>,
     pub label: String,
     pub doc: Arc<Document>,
     pub selection: Vec<NodeId>,
@@ -177,6 +188,14 @@ pub struct Interaction {
     /// their outlines, box and everything else that doesn't depend on where they are can follow
     /// by shifting what was worked out from `doc` (#1571). `None` for any other change.
     pub moved_by: Option<(f64, f64)>,
+    /// Another command that edits while the gesture is open is made on `doc`, as an undo step of
+    /// its own, and the gesture starts again after it: the gesture's edits so far are dropped for
+    /// it to make again ([`Session::begin_settling_interaction`](crate::Session::begin_settling_interaction)).
+    pub settles: bool,
+    /// The text editing session the gesture holds, as it began, whatever the gesture was begun as
+    /// (a text put on a path): it ends, as ending the edit does, as soon as that text is no longer
+    /// edited.
+    pub edits_text: Option<TextEdit>,
 }
 
 /// The text being edited on the canvas.
@@ -186,8 +205,14 @@ pub struct TextEdit {
     /// Caret position and selection anchor (char indices).
     pub caret: usize,
     pub anchor: usize,
-    /// The node was created by this edit (deleted if left empty).
+    /// The node was created by this edit (deleted if left empty), and no undo step holds it yet:
+    /// left empty, it goes without one.
     pub created: bool,
+    /// The path layer this new text took the place of (Text on a path), with the file that holds
+    /// it: left empty, the text gives it back where the text is. Kept with the editing session, as
+    /// the gesture may be dropped (entering Dev Mode) or begun again (an agent's edit of the text).
+    #[serde(skip)]
+    pub replaced: Option<(NodeId, Arc<Document>)>,
     /// Identity of this editing session (`textedit::begin` assigns a fresh one).
     ///
     /// The IME owner is `(document uid, node)`, which stays the same through ordinary edits
@@ -236,6 +261,9 @@ pub struct DocState {
     /// This tab shows a branch: the `uid` of its main file's tab and the branch id. Its edits go
     /// into the main file's branch (and are saved with the main file).
     pub branch_of: Option<(u64, String)>,
+    /// The page the browser build runs in keeps this document and names it: its tab can't be closed
+    /// ([`HOSTED_CLOSE`]) nor the file renamed ([`HOSTED_NAME`]).
+    pub hosted: bool,
     /// The version history or the branches changed since the last save.
     pub(crate) versions_changed: bool,
     /// A version shown in place of the document (read-only).
@@ -244,10 +272,12 @@ pub struct DocState {
     /// font instance, a dragged axis slider): `doc` shows the preview until [`textpreview::end`] puts this back.
     pub text_preview: Option<Arc<Document>>,
     /// The document as of the last version saved or restored (none yet): autosaves, restores and
-    /// merges only add a checkpoint for changes since.
-    checkpoint: Option<Arc<Document>>,
+    /// merges only add a checkpoint for changes since. With the id of the version that holds it.
+    checkpoint: Option<(String, Arc<Document>)>,
     /// Dev Mode focus view: the frame or section shown alone on the canvas (see [`Self::focused`]).
     pub focus: Option<NodeId>,
+    /// Canvas position before entering focus view, kept across steps.
+    pub(crate) focus_entry: Option<crate::PageView>,
     /// The ruler guide clicked last: its page or frame and index (see [`Self::selected_guide`]).
     pub guide: Option<(NodeId, usize)>,
     /// The selection's rotation origin, when moved or shown (see [`rotation_origin`]; not saved).
@@ -295,10 +325,17 @@ pub struct VersionPreview {
     pub(crate) doc: Arc<Document>,
     pub(crate) selection: Vec<NodeId>,
     pub(crate) page: NodeId,
+    /// The live canvas centre and zoom, put back with a focus view the preview suspended.
+    pub(crate) view: (f64, f64, f64),
 }
 
 /// Why edits are refused while a version is shown.
 pub const PREVIEW_READ_ONLY: &str = "you're viewing an earlier version: restore it or go back to the current version to edit";
+
+/// Why `file.close` is refused for a document its page keeps ([`DocState::hosted`]).
+pub const HOSTED_CLOSE: &str = "this page is for this document: its tab stays open";
+/// Why `file.rename` is refused for a document its page keeps ([`DocState::hosted`]).
+pub const HOSTED_NAME: &str = "the page this document belongs to names it";
 
 /// Commands that first end a version preview: they act on the document itself. Saving does so
 /// only with a native destination; export copies and pending format choices keep the preview.
@@ -308,10 +345,16 @@ pub(crate) const ENDS_PREVIEW: &[&str] =
 static NEXT_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl DocState {
+    /// Whether a control has a released click waiting for its double-click.
+    pub(crate) fn has_pending_click(&self) -> bool {
+        self.interaction.as_ref().and_then(|edit| edit.control_click.as_ref()).is_some_and(|click| click.released)
+    }
+
     pub fn new(mut doc: Document, path: Option<String>) -> Self {
         if doc.pages.is_empty() {
             doc.repair();
         }
+        cmd::variables::sync_extensions(&mut doc);
         doc.link_layer_text_styles();
         cmd::styles::apply_paint_bindings_on_load(&mut doc);
         components::mark_layer_modes(&mut doc);
@@ -336,10 +379,12 @@ impl DocState {
             versions: Vec::new(),
             branches: Vec::new(),
             branch_of: None,
+            hosted: false,
             versions_changed: false,
             preview: None,
             text_preview: None,
             focus: None,
+            focus_entry: None,
             guide: None,
             rotation_origin: None,
             view_from_prefs: false,
@@ -423,7 +468,7 @@ impl DocState {
             Ok(())
         };
         pin_doc(&mut self.saved_doc)?;
-        if let Some(c) = self.checkpoint.as_mut() {
+        if let Some((_, c)) = self.checkpoint.as_mut() {
             pin_doc(c)?;
         }
         for e in &mut self.history.undo {
@@ -486,12 +531,21 @@ impl DocState {
     pub fn changed_since_checkpoint(&self) -> bool {
         let doc = self.preview.as_ref().map_or(&self.doc, |p| &p.doc);
         // Normalising after a command can copy a document without changing it: compare contents then.
-        self.checkpoint.as_ref().is_none_or(|c| !Arc::ptr_eq(doc, c) && **doc != **c)
+        self.checkpoint.as_ref().is_none_or(|(_, c)| !Arc::ptr_eq(doc, c) && **doc != **c)
     }
 
-    /// Note that a version of the current document was just saved (or restored).
-    pub(crate) fn mark_checkpoint(&mut self) {
-        self.checkpoint = Some(self.doc.clone());
+    /// The document as it is now is held by a version still in the history (not deleted since).
+    pub(crate) fn current_version(&self) -> Option<&figcraft_format::Version> {
+        let (id, _) = self.checkpoint.as_ref()?;
+        if self.changed_since_checkpoint() {
+            return None;
+        }
+        self.versions.iter().find(|v| v.id == *id)
+    }
+
+    /// Note that version `id` of the current document was just saved (or restored).
+    pub(crate) fn mark_checkpoint(&mut self, id: String) {
+        self.checkpoint = Some((id, self.doc.clone()));
     }
 
     /// Push a snapshot undo step: the document was `before` (shown with `selection` on `page`).
@@ -508,17 +562,25 @@ impl DocState {
         !Arc::ptr_eq(self.document_itself(), &self.saved_doc) || self.versions_changed
     }
 
+    /// The document isn't one to keep yet: it is in the middle of a gesture or of a live text
+    /// preview. An open text edit is kept as it is typed, though it is one gesture from its start to
+    /// its end; not a widget's field, whose typing goes to its plugin. A version shown in the
+    /// document's place changes nothing: [`document_itself`](Self::document_itself) is kept.
+    pub fn unsettled(&self) -> bool {
+        let typing = self.text_edit.as_ref().is_some_and(|t| widgets::field_of(&self.doc, t.id).is_none());
+        self.text_preview.is_some() || (self.interaction.is_some() && !typing)
+    }
+
     /// Show `version` in place of the document (or switch to it from another preview).
     pub fn start_preview(&mut self, id: &str, name: &str, time: u64, doc: Arc<Document>) {
-        self.end_preview();
-        self.preview = Some(VersionPreview {
-            id: id.to_string(),
-            name: name.to_string(),
-            time,
-            doc: std::mem::replace(&mut self.doc, doc),
-            selection: std::mem::take(&mut self.selection),
-            page: self.page,
-        });
+        let previous_doc = std::mem::replace(&mut self.doc, doc);
+        let previous_selection = std::mem::take(&mut self.selection);
+        // A switch replaces the displayed snapshot while the original live state stays suspended.
+        let (doc, selection, page, view) = match self.preview.take() {
+            Some(live) => (live.doc, live.selection, live.page, live.view),
+            None => (previous_doc, previous_selection, self.page, (self.view.cx, self.view.cy, self.view.zoom)),
+        };
+        self.preview = Some(VersionPreview { id: id.to_string(), name: name.to_string(), time, doc, selection, page, view });
         self.page = Some(self.page)
             .filter(|pg| self.doc.pages.contains(pg))
             .or_else(|| self.doc.current_page.filter(|pg| self.doc.pages.contains(pg)))
@@ -530,7 +592,8 @@ impl DocState {
         self.revision += 1;
     }
 
-    /// End a version preview, putting the document, selection and page back. False when none.
+    /// End a version preview, putting the document, selection and page back, and the view too when
+    /// a focus view comes back with them. False when none.
     pub fn end_preview(&mut self) -> bool {
         let Some(p) = self.preview.take() else { return false };
         self.doc = p.doc;
@@ -540,6 +603,9 @@ impl DocState {
         self.vector_edit = None;
         self.interaction = None;
         self.clean_selection();
+        if self.focused().is_some() {
+            (self.view.cx, self.view.cy, self.view.zoom) = p.view;
+        }
         self.revision += 1;
         true
     }
@@ -562,13 +628,14 @@ impl DocState {
     /// Fit the current page's content (or centre on the origin when empty).
     /// Show `page` at the view it was left at in this session, or one that fits its content the
     /// first time; the page shown till now keeps its view for when it comes back. The page shown
-    /// already keeps its view.
+    /// already keeps its view. Leaving the page ends focus view and forgets where it began.
     pub fn open_page(&mut self, page: NodeId) {
         if page == self.page {
             return;
         }
         self.page_views.insert(self.page, (self.view.cx, self.view.cy, self.view.zoom));
         self.page = page;
+        self.end_stale_focus();
         match self.page_views.get(&page) {
             Some(&(cx, cy, zoom)) => (self.view.cx, self.view.cy, self.view.zoom) = (cx, cy, zoom),
             None => self.zoom_to_fit(),
@@ -617,9 +684,20 @@ impl DocState {
         }
     }
 
-    /// The layer the focus view shows, while it exists on the current page.
+    /// The layer the focus view shows, while it exists on the current page. A version preview
+    /// suspends it: the session belongs to the live document and comes back with it.
     pub fn focused(&self) -> Option<NodeId> {
-        self.focus.filter(|f| self.doc.page_of(*f) == Some(self.page))
+        self.focus.filter(|f| self.preview.is_none() && self.doc.page_of(*f) == Some(self.page))
+    }
+
+    /// Focus view ends, and forgets where it began, once its frame is gone or another page shows.
+    /// A version preview is checked against the live document and page it puts back, so browsing
+    /// the preview keeps the session.
+    pub(crate) fn end_stale_focus(&mut self) {
+        let (live, shown) = self.preview.as_ref().map_or((&self.doc, self.page), |p| (&p.doc, p.page));
+        if self.focus.is_some_and(|f| live.page_of(f) != Some(shown)) {
+            (self.focus, self.focus_entry) = (None, None);
+        }
     }
 
     /// Drop selected ids that no longer exist or aren't on the current page.
@@ -629,8 +707,9 @@ impl DocState {
         self.selection.retain(|id| doc.contains(*id) && doc.page_of(*id) == Some(page) && *id != page);
         let mut seen = BTreeSet::new();
         self.selection.retain(|id| seen.insert(*id));
+        // Text editing ends once its text is gone or another page shows.
         if let Some(te) = &self.text_edit
-            && !doc.contains(te.id)
+            && doc.page_of(te.id) != Some(page)
         {
             self.text_edit = None;
         }
@@ -638,6 +717,7 @@ impl DocState {
         if self.vector_edit.as_mut().is_some_and(|ve| doc.page_of(ve.id) != Some(page) || !ve.clamp_doc(&doc)) {
             self.vector_edit = None;
         }
+        self.end_stale_focus();
         // A moved rotation origin lasts as long as its selection.
         if self.rotation_origin.as_ref().is_some_and(|o| o.ids != self.selection) {
             self.rotation_origin = None;

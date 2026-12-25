@@ -5,8 +5,9 @@
 //! and while the pointer is over one the canvas shows it on the selected text (or the selected
 //! chars of the text being edited). Click applies a style (a library's is copied in, linked); a
 //! local style's edit button (or a right-click) edits its name, description and values; `+`
-//! creates a style from the selection (for text, the selected chars); the detach button unlinks
-//! it. Colour slots also list colour variables to bind (this file's, then each enabled library's).
+//! creates a style from the selection (for text, the selected chars). The library button opens
+//! an applied paint style in its source file. Detach unlinks the style. Colour slots also list
+//! colour variables to bind (this file's, then each enabled library's).
 //! Opened from a Selection colors row ([`open_for_colors`]) it acts on that row's paints instead.
 
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Response, Sense, Stroke, Ui, pos2, vec2};
@@ -34,6 +35,9 @@ const W: f32 = 224.0;
 const ROW_H: f32 = 26.0;
 /// Height of a text style's list row (its name in its own font).
 const TEXT_ROW_H: f32 = 32.0;
+/// What the style editor keeps below its properties: the space, the buttons row and the
+/// popover's bottom margin.
+const EDITOR_FOOTER_H: f32 = 56.0;
 /// Side of a swatch in the grid view.
 const SWATCH: f32 = 24.0;
 /// A text style's tile in the grid view.
@@ -172,6 +176,8 @@ pub struct Picker {
     /// The paint of a Fill or Stroke slot a colour variable binds to: the colour picker's paint
     /// when Libraries opened it, else the first (a style still goes on the whole slot).
     paint: usize,
+    /// The file it was opened in (document uid): its ids and the style edited are that file's.
+    pub(super) doc: u64,
 }
 
 /// The source menu's choice: every source, this file's styles, or one enabled library's (by
@@ -208,14 +214,28 @@ impl Picker {
     }
 }
 
+/// A new picker for `slot` of `ids` in the file in front, its top at `y`, listing every source.
+fn picker(app: &FigApp, slot: StyleSlot, ids: Vec<NodeId>, y: f32) -> Picker {
+    Picker { slot, ids, y, query: String::new(), edit: None, source: Source::All, colors: None, reveal: true, paint: 0, doc: front(app) }
+}
+
+/// The uid of the file in front (0: none).
+fn front(app: &FigApp) -> u64 {
+    app.session.ds().map_or(0, |d| d.uid)
+}
+
+/// This file's style with id `id`, never one only named so (as [`Document::style`] also finds).
+pub(super) fn by_id<'a>(doc: &'a Document, id: &str) -> Option<&'a Style> {
+    doc.styles.iter().find(|s| s.id == id)
+}
+
 /// Open the picker for `slot` of `ids`, level with the pointer.
 pub fn open(app: &mut FigApp, ui: &Ui, ids: &[NodeId], slot: StyleSlot) {
     let y = ui.input(|i| i.pointer.interact_pos()).map_or(140.0, |p| p.y - 12.0);
     // Opening the style picker closes the colour picker (it would linger beside it).
     crate::colorpicker::close(app);
     app.ui.style_picker_popover = None;
-    app.ui.style_picker =
-        Some(Picker { slot, ids: ids.to_vec(), y, query: String::new(), edit: None, source: Source::All, colors: None, reveal: true, paint: 0 });
+    app.ui.style_picker = Some(picker(app, slot, ids.to_vec(), y));
 }
 
 /// [`open`] from the row of paint `paint` of a Fill or Stroke `slot`: a colour variable picked
@@ -248,17 +268,70 @@ pub fn open_for_paint(app: &mut FigApp, target: &PickerTarget, y: f32) -> bool {
     };
     crate::colorpicker::close(app);
     app.ui.style_picker_popover = None;
-    app.ui.style_picker = Some(Picker { slot, ids, y, query: String::new(), edit: None, source: Source::All, colors, reveal: true, paint });
+    app.ui.style_picker = Some(Picker { colors, paint, ..picker(app, slot, ids, y) });
     true
 }
 
 /// Open the picker for `slot` of the selection (the control channel), optionally editing `style`.
 pub fn open_for_selection(app: &mut FigApp, slot: StyleSlot, style: Option<&str>) {
-    let ids = app.session.selection();
     let edit = style.and_then(|s| app.session.doc().ok()?.style(s).map(editing));
+    open_editing(app, slot, edit, 140.0);
+}
+
+/// [`open_for_selection`] editing `edit` (`None`: the list).
+fn open_editing(app: &mut FigApp, slot: StyleSlot, edit: Option<Editing>, y: f32) {
     crate::colorpicker::close(app);
     app.ui.style_picker_popover = None;
-    app.ui.style_picker = Some(Picker { slot, ids, y: 140.0, query: String::new(), edit, source: Source::All, colors: None, reveal: true, paint: 0 });
+    app.ui.style_picker = Some(Picker { edit, ..picker(app, slot, app.session.selection(), y) });
+}
+
+/// A request for the window that owns the library tab, consumed on its next frame.
+#[derive(Clone)]
+struct SourceRequest {
+    uid: u64,
+    slot: StyleSlot,
+    library: String,
+    style: String,
+}
+
+fn source_request_id(window: u64) -> Id {
+    Id::unique(("style_picker_source_request", window))
+}
+
+/// Leave Home or a presentation, as a tab click does, when this window has a source request for
+/// the file in front: [`show`] opens its editor later in the frame. Call before either draws.
+pub fn leave_for_requested(app: &mut FigApp, ctx: &egui::Context) {
+    let key = source_request_id(app.windows.current);
+    if ctx.data(|d| d.get_temp::<Option<SourceRequest>>(key)).flatten().is_some_and(|r| r.uid == front(app)) {
+        crate::tabs::pause_present(app);
+        app.ui.home = false;
+    }
+}
+
+/// Open the requested source editor when its window next draws.
+fn open_requested(app: &mut FigApp, ctx: &egui::Context) {
+    let key = source_request_id(app.windows.current);
+    let Some(SourceRequest { uid, slot, library, style }) = ctx.data_mut(|d| d.remove_temp::<Option<SourceRequest>>(key)).flatten() else { return };
+    if front(app) != uid || !app.shows(uid) {
+        return;
+    }
+    if let Some(previous) = app.ui.style_picker.take()
+        && let Some(e) = previous.edit
+    {
+        commit_edit_in(app, previous.doc, &e);
+    }
+    // The existing tab may have unpublished edits, including a rename or deletion.
+    let edit = app.session.doc().ok().and_then(|doc| {
+        if doc.published.as_ref()?.manifest.id != library || library::is_remote_style(doc, &style) {
+            return None;
+        }
+        by_id(doc, &style).filter(|s| slot.holds(&s.kind)).map(editing)
+    });
+    if edit.is_some() {
+        open_editing(app, slot, edit, 140.0);
+    } else {
+        app.toast(tr("The style is no longer in this library"));
+    }
 }
 
 fn editing(s: &Style) -> Editing {
@@ -474,6 +547,11 @@ enum Act {
     /// Make a colour variable of a Selection colors row's paint and bind it there.
     CreateVariable,
     Detach,
+    OpenSource {
+        library: String,
+        style: String,
+        path: String,
+    },
     Edit(String),
     Back,
     EditPaint(String, usize),
@@ -794,10 +872,10 @@ fn listing(app: &FigApp, ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut 
     let (hr, _) = ui.allocate_exact_size(vec2(W, 24.0), Sense::hover());
     // Its buttons from the row's end: the right, or the left when mirrored.
     let rtl = widgets::rtl(ui);
-    let mut x = hr.max.x - 24.0;
+    let mut end = hr.max.x;
     let mut slot_rect = || {
-        let r = widgets::flip_rect(rtl, hr, Rect::from_min_size(pos2(x, hr.min.y), vec2(24.0, 24.0)));
-        x -= 26.0;
+        let r = widgets::flip_rect(rtl, hr, Rect::from_min_size(pos2(end - 24.0, hr.min.y), vec2(24.0, 24.0)));
+        end -= 26.0;
         r
     };
     let create_tip = if slot == StyleSlot::Text { tr("Create style from the selected text") } else { tr("Create style") };
@@ -808,14 +886,31 @@ fn listing(app: &FigApp, ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut 
     if link != Some(None) && menu_icon(ui, slot_rect(), Icon::Detach, tr("Detach style"), false).clicked() {
         out.act = Some(Act::Detach);
     }
+    if slot.paints()
+        && let Some(Key { library: Some(id), style }) = &applied
+        && let Some(source) = doc.libraries.link(id)
+        && !figcraft_engine::library_builtin::is_builtin_link(&source.path)
+        && !figcraft_engine::library_server::is_server_link(&source.path)
+        && menu_icon(ui, slot_rect(), Icon::Library, tr("Open style in library"), false).clicked()
+    {
+        out.act = Some(Act::OpenSource { library: id.clone(), style: style.clone(), path: source.path.clone() });
+    }
     if slot.has_grid() {
         let (icon, tip) = if grid { (Icon::ViewList, tr("Show as list")) } else { (Icon::ViewGrid, tr("Show as grid")) };
         if menu_icon(ui, slot_rect(), icon, tip, false).clicked() {
             out.act = Some(Act::ToggleView);
         }
     }
-    ui.add_space(4.0);
-    let r = ui.add(egui::TextEdit::singleline(&mut p.query).hint_text(tr("Search")).font(regular(11.0)).desired_width(W));
+    let search_label = if slot.paints() { tr("Search color styles and variables") } else { tr("Search") };
+    let search = egui::TextEdit::singleline(&mut p.query).hint_text(tr("Search")).font(regular(11.0)).desired_width(W);
+    let r = if slot.paints() {
+        let rect = widgets::flip_rect(rtl, hr, Rect::from_min_max(hr.min, pos2(end - 4.0, hr.max.y)));
+        ui.place(rect, search.desired_width(rect.width()))
+    } else {
+        ui.add_space(4.0);
+        ui.add(search)
+    };
+    crate::a11y::text(&r, search_label, &p.query);
     crate::widgets::select_all_on_focus(ui, &r, &p.query);
     if !r.has_focus() && !crate::a11y::field_focused(ui.ctx()) {
         r.request_focus();
@@ -879,7 +974,7 @@ fn listing(app: &FigApp, ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut 
     }
     area.show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        if sources.iter().all(|(_, l)| l.is_empty()) {
+        if colors.is_empty() && sources.iter().all(|(_, l)| l.is_empty()) {
             let any = library::local_styles(doc).any(|s| slot.holds(&s.kind));
             let hint = match (any, slot) {
                 (true, _) => tr("No matching styles"),
@@ -896,7 +991,7 @@ fn listing(app: &FigApp, ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut 
                 caption(ui, &l.manifest.name);
             } else if list.is_empty() {
                 continue;
-            } else if sources.len() > 1 {
+            } else if !colors.is_empty() || sources.len() > 1 {
                 caption(ui, tr("This file"));
             }
             let lib_id = lib.map(|l| l.manifest.id.clone());
@@ -995,16 +1090,35 @@ fn property_row(ui: &mut Ui, label: &str, paint: Option<&Paint>, slot: StyleSlot
     paint.is_some() && resp.clicked()
 }
 
-/// The variable on `field` of the style a [`property_row`] just drew: its name at the row's end
-/// (a click unbinds it), or, with the pointer over the row, the button that opens the variable
-/// picker for it. True when the pointer is on it (the row's own click isn't meant then).
-fn binding_cell(ui: &mut Ui, doc: &Document, style: &Style, field: &str, kind: figcraft_doc::VariableType, out: &mut Frame) -> bool {
+/// The variable on `field` of the style a [`property_row`] named `label` just drew: its name at the
+/// row's end (a click unbinds it), or the button that opens the variable picker for it, shown while
+/// the pointer is over the row or the button has the keyboard. Both tell screen readers the row's
+/// `label`. True when the pointer is on it (the row's own click isn't meant then). Opened from the
+/// keyboard, the picker takes it, and it comes back to the field's control when the picker closes
+/// (as after a detach from the keyboard); a control that gains the keyboard scrolls its row into
+/// view.
+fn binding_cell(ui: &mut Ui, doc: &Document, style: &Style, label: &str, field: &str, kind: figcraft_doc::VariableType, out: &mut Frame) -> bool {
     let t = Tokens::get(ui.ctx());
     let row = ui.min_rect();
     let row = Rect::from_min_max(pos2(row.min.x, row.max.y - ROW_H), row.max);
     let Some(name) = style.bound.get(field).map(|v| doc.variables.get_by_id(v).map_or(v.as_str(), |x| x.name.as_str())) else {
         let b = Rect::from_center_size(pos2(row.max.x - 13.0, row.center().y), vec2(20.0, 20.0));
-        if ui.rect_contains_pointer(row) && menu_icon(ui, b, Icon::Variable, tr("Apply variable"), false).clicked() {
+        let resp = ui.interact(b, Id::unique(("style_binding_apply", &style.id, field)), Sense::click()).tip(tr("Apply variable"));
+        crate::a11y::describe(&resp, label);
+        binding_focus(ui, &resp, row, &style.id, field);
+        if ui.rect_contains_pointer(row) || resp.has_focus() {
+            if resp.hovered() {
+                ui.painter().rect_filled(b, CornerRadius::same(5), t.menu_hover);
+            }
+            icons::paint(ui.painter(), b.shrink(5.0), Icon::Variable, t.menu_text);
+        }
+        if resp.clicked() {
+            // From the keyboard: the picker's search field takes it only when no other control has
+            // it, and gives it back here.
+            if resp.has_focus() {
+                resp.surrender_focus();
+                return_focus_to(ui, &style.id, field);
+            }
             crate::variable_ui::open_style(ui, &style.id, field, kind, row.left_bottom());
         }
         return ui.rect_contains_pointer(b);
@@ -1013,16 +1127,61 @@ fn binding_cell(ui: &mut Ui, doc: &Document, style: &Style, field: &str, kind: f
     let shown = widgets::elide_font(ui, leaf(name), 90.0, regular(10.0));
     let w = ui.painter().layout_no_wrap(shown.clone(), regular(10.0), t.menu_dim).size().x + 22.0;
     let chip = Rect::from_min_max(pos2(row.max.x - w - 4.0, row.min.y + 4.0), pos2(row.max.x - 4.0, row.max.y - 4.0));
-    let resp =
-        ui.interact(chip, id, Sense::click()).on_hover_text(crate::i18n::trf("Bound to {name}. Click to detach the variable.", &[("name", &name)]));
-    ui.painter().rect_filled(chip, CornerRadius::same(4), if resp.hovered() { t.menu_hover } else { t.menu });
+    let detach = trf("Bound to {name}. Click to detach the variable.", &[("name", &name)]);
+    let resp = ui.interact(chip, id, Sense::click());
+    crate::a11y::named_button(&resp, name);
+    crate::a11y::describe(&resp, label);
+    crate::a11y::describe(&resp, &detach);
+    let resp = resp.on_hover_text(detach);
+    binding_focus(ui, &resp, row, &style.id, field);
+    ui.painter().rect_filled(chip, CornerRadius::same(4), if resp.hovered() || resp.has_focus() { t.menu_hover } else { t.menu });
     ui.painter().rect_stroke(chip, CornerRadius::same(4), Stroke::new(1.0, t.menu_dim.gamma_multiply(0.4)), egui::StrokeKind::Inside);
     icons::paint(ui.painter(), Rect::from_center_size(pos2(chip.min.x + 9.0, chip.center().y), vec2(11.0, 11.0)), Icon::Variable, t.menu_dim);
     ui.painter().text(pos2(chip.min.x + 18.0, chip.center().y), Align2::LEFT_CENTER, shown, regular(10.0), t.menu_text);
     if resp.clicked() {
+        if resp.has_focus() {
+            return_focus_to(ui, &style.id, field);
+        }
         out.act = Some(Act::Unbind(style.id.clone(), field.to_string()));
     }
     resp.hovered()
+}
+
+/// Where the keyboard goes once the variable picker a [`binding_cell`] opened closes, or its chip
+/// detached: the style's id and the field.
+fn binding_return_id() -> Id {
+    Id::unique("style_binding_return")
+}
+
+/// Send the keyboard back to the control of `field` of style `style` once the variable picker is
+/// closed.
+fn return_focus_to(ui: &Ui, style: &str, field: &str) {
+    ui.data_mut(|d| d.insert_temp(binding_return_id(), (style.to_string(), field.to_string())));
+}
+
+/// Where the editor keeps whether the variable picker was open when it last drew: it draws first, so an Escape
+/// that has just closed it was the picker's, however it was opened.
+fn variables_open_id() -> Id {
+    Id::unique("style_editor_variables_open")
+}
+
+/// Whether the keyboard waits to come back to a [`binding_cell`] from the variable picker, which
+/// is closed.
+fn returning_from_variables(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<(String, String)>(binding_return_id())).is_some() && !crate::variable_ui::picker_open(ctx)
+}
+
+/// The keyboard on `resp`, the control of `field` of style `style` in `row`: given back once the
+/// variable picker is closed, and its row scrolled into view when it gains it.
+fn binding_focus(ui: &Ui, resp: &Response, row: Rect, style: &str, field: &str) {
+    let back = ui.data(|d| d.get_temp::<(String, String)>(binding_return_id()));
+    if back.is_some_and(|(s, f)| s == style && f == field) && returning_from_variables(ui.ctx()) {
+        ui.data_mut(|d| d.remove::<(String, String)>(binding_return_id()));
+        resp.request_focus();
+    }
+    if resp.gained_focus() {
+        ui.scroll_to_rect(row, None);
+    }
 }
 
 /// The field of effect `fx` (item `i` of an effect style) a variable binds from its row, and its
@@ -1034,6 +1193,51 @@ fn effect_binding(fx: &figcraft_doc::Effect, i: usize) -> Option<(String, figcra
         K::LayerBlur(_) | K::BackgroundBlur(_) => Some((format!("effects/{i}/radius"), V::Number)),
         _ => None,
     }
+}
+
+/// The number fields of effect `fx` (item `i`) that take a variable on rows of their own under the
+/// effect's row: a shadow's offsets, blur and spread, each with its value as shown.
+fn effect_number_fields(fx: &figcraft_doc::Effect, i: usize) -> Vec<(&'static str, String, String)> {
+    use figcraft_doc::EffectKind as K;
+    let num = widgets::fmt_num_local;
+    match &fx.kind {
+        K::DropShadow(s) | K::InnerShadow(s) => vec![
+            ("X", format!("effects/{i}/offsetX"), num(s.offset.0)),
+            ("Y", format!("effects/{i}/offsetY"), num(s.offset.1)),
+            (tr("Blur"), format!("effects/{i}/radius"), num(s.radius)),
+            (tr("Spread"), format!("effects/{i}/spread"), num(s.spread)),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+/// The number fields of layout grid `g` (item `i`) besides its size that take a variable on rows of
+/// their own under the grid's row: a column or row grid's count, gutter and offset (a centered one
+/// has no offset), each with its value as the Design panel shows it (Auto for fixed-size columns or
+/// rows that fit as many as there is room for). A square grid has none. A field the grid doesn't
+/// use shows only while bound, so its chip can detach it.
+fn grid_number_fields(style: &Style, g: &figcraft_doc::LayoutGrid, i: usize) -> Vec<(&'static str, String, String)> {
+    let lines = g.kind != GridKind::Grid;
+    let num = widgets::fmt_num_local;
+    // A stretched grid has at least one band.
+    let count = if crate::right::effects::auto_count(g) { tr("Auto").to_string() } else { num(f64::from(g.count.max(1))) };
+    let all = [
+        (tr("Count"), format!("layoutGrids/{i}/count"), count, lines),
+        (tr("Gutter"), format!("layoutGrids/{i}/gutter"), num(g.gutter), lines),
+        (tr("Offset"), format!("layoutGrids/{i}/offset"), num(g.offset), lines && g.align != figcraft_doc::GridAlign::Center),
+    ];
+    all.into_iter()
+        .filter(|(_, field, _, used)| *used || style.bound.contains_key(field))
+        .map(|(label, field, value, _)| (label, field, value))
+        .collect()
+}
+
+/// A field row under a property row of the editor: the field's name and its value, indented.
+fn field_row(ui: &mut Ui, label: &str, value: &str) {
+    let t = Tokens::get(ui.ctx());
+    let (r, _) = ui.allocate_exact_size(vec2(W, ROW_H), Sense::hover());
+    ui.painter().text(pos2(r.min.x + 26.0, r.center().y), Align2::LEFT_CENTER, label, regular(11.0), t.menu_dim);
+    ui.painter().text(pos2(r.min.x + 76.0, r.center().y), Align2::LEFT_CENTER, value, regular(11.0), t.menu_text);
 }
 
 /// A layout grid's summary ("Columns 12", "Grid 8").
@@ -1359,7 +1563,7 @@ fn editor(ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut Frame) {
     let slot = p.slot;
     let has_selection = !p.ids.is_empty();
     let Some(e) = p.edit.as_mut() else { return };
-    let Some(style) = doc.style(&e.id).cloned() else {
+    let Some(style) = by_id(doc, &e.id).cloned() else {
         out.act = Some(Act::Back);
         return;
     };
@@ -1384,7 +1588,10 @@ fn editor(ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut Frame) {
     ui.add(egui::TextEdit::multiline(&mut e.description).font(regular(11.0)).desired_width(W).desired_rows(2));
     ui.add_space(8.0);
     caption(ui, tr("Properties"));
-    ui.scope(|ui| {
+    // The properties scroll when they don't fit between here and the window's bottom, keeping room
+    // for the buttons below them (a style with several shadows has many rows).
+    let room = ui.ctx().content_rect().max.y - ui.cursor().min.y - EDITOR_FOOTER_H;
+    egui::ScrollArea::vertical().id_salt("style_editor_scroll").max_height(room.max(ROW_H * 3.0)).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         match &style.kind {
             StyleKind::Paint { paints } if paints.is_empty() => caption(ui, tr("No paints")),
@@ -1395,7 +1602,7 @@ fn editor(ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut Frame) {
                     let clicked = property_row(ui, &label, Some(paint), slot);
                     // A solid paint's colour takes a variable.
                     let on_binding = matches!(paint.kind, PaintKind::Solid { .. })
-                        && binding_cell(ui, doc, &style, &format!("fills/{i}/color"), figcraft_doc::VariableType::Color, out);
+                        && binding_cell(ui, doc, &style, &label, &format!("fills/{i}/color"), figcraft_doc::VariableType::Color, out);
                     if clicked && !on_binding {
                         out.act = Some(Act::EditPaint(style.id.clone(), i));
                     }
@@ -1403,16 +1610,34 @@ fn editor(ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut Frame) {
             }
             StyleKind::Effect { effects } => {
                 for (i, fx) in effects.iter().enumerate().rev() {
-                    property_row(ui, tr(fx.label()), None, slot);
+                    let name = tr(fx.label());
+                    property_row(ui, name, None, slot);
                     if let Some((field, kind)) = effect_binding(fx, i) {
-                        binding_cell(ui, doc, &style, &field, kind, out);
+                        binding_cell(ui, doc, &style, name, &field, kind, out);
+                    }
+                    for (label, field, value) in effect_number_fields(fx, i) {
+                        field_row(ui, label, &value);
+                        binding_cell(ui, doc, &style, &format!("{name}, {label}"), &field, figcraft_doc::VariableType::Number, out);
                     }
                 }
             }
             StyleKind::Grid { grids } => {
                 for (i, g) in grids.iter().enumerate() {
-                    property_row(ui, &grid_label(g), None, slot);
-                    binding_cell(ui, doc, &style, &format!("layoutGrids/{i}/size"), figcraft_doc::VariableType::Number, out);
+                    let name = grid_label(g);
+                    property_row(ui, &name, None, slot);
+                    let size = format!("layoutGrids/{i}/size");
+                    binding_cell(ui, doc, &style, &name, &size, figcraft_doc::VariableType::Number, out);
+                    let fields = grid_number_fields(&style, g, i);
+                    // A field the grid doesn't use leaves with its chip: the keyboard goes to the size.
+                    let back = ui.data(|d| d.get_temp::<(String, String)>(binding_return_id()));
+                    let prefix = format!("layoutGrids/{i}/");
+                    if back.is_some_and(|(s, f)| s == style.id && f.starts_with(&prefix) && f != size && !fields.iter().any(|(_, x, _)| *x == f)) {
+                        return_focus_to(ui, &style.id, &size);
+                    }
+                    for (label, field, value) in fields {
+                        field_row(ui, label, &value);
+                        binding_cell(ui, doc, &style, &format!("{name}, {label}"), &field, figcraft_doc::VariableType::Number, out);
+                    }
                 }
             }
             StyleKind::Text { style: def, .. } => text_properties(ui, doc, &style, def, out),
@@ -1437,9 +1662,10 @@ fn editor(ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut Frame) {
     });
 }
 
-/// Write the typed name and description of the style being edited, when they changed.
-fn commit_edit(app: &mut FigApp, doc: &Document, e: &Editing) {
-    let Some(s) = doc.style(&e.id) else { return };
+/// Write the typed name and description of the style being edited, when they changed, to the
+/// file in front.
+fn commit_edit(app: &mut FigApp, e: &Editing) {
+    let Some(s) = app.session.doc().ok().and_then(|d| by_id(d, &e.id)) else { return };
     let name = e.name.trim();
     let mut q = json!({"style": e.id});
     if !name.is_empty() && name != s.name {
@@ -1453,18 +1679,27 @@ fn commit_edit(app: &mut FigApp, doc: &Document, e: &Editing) {
     }
 }
 
+/// [`commit_edit`] to open file `uid`, in front or not (nothing when it closed).
+fn commit_edit_in(app: &mut FigApp, uid: u64, e: &Editing) {
+    let Ok(forward) = app.session.bring_forward(&json!(uid)) else { return };
+    commit_edit(app, e);
+    app.session.put_back(forward);
+}
+
 /// The picker popover (call once per frame).
 pub fn show(app: &mut FigApp, ctx: &egui::Context) {
+    open_requested(app, ctx);
     let Some(mut p) = app.ui.style_picker.take() else { return };
-    let Ok(doc) = app.session.ds().map(|d| d.text_preview.clone().unwrap_or_else(|| d.doc.clone())) else { return };
-    // A new selection closes the picker (it acts on the layers it was opened for).
-    if app.session.selection() != p.ids {
+    // A new selection or file in front closes the picker (it acts on the layers it was opened
+    // for); the style being edited keeps its typed name in its own file.
+    if app.session.selection() != p.ids || front(app) != p.doc {
         if let Some(e) = &p.edit {
-            commit_edit(app, &doc, e);
+            commit_edit_in(app, p.doc, e);
         }
         app.ui.style_picker_popover = None;
         return;
     }
+    let Ok(doc) = app.session.ds().map(|d| d.text_preview.clone().unwrap_or_else(|| d.doc.clone())) else { return };
     let screen = ctx.content_rect();
     // Beside the Design panel, on its canvas side; further out while the colour picker (which
     // sits there) is open.
@@ -1496,13 +1731,17 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         app.ui.picker.as_ref().filter(|t| matches!(t, PickerTarget::Style { .. })).and(ctx.memory(|m| m.area_rect(crate::colorpicker::window_id())));
     let variables = crate::variable_ui::picker_rect(ctx);
     let holds: Vec<Rect> = picker_rect.into_iter().chain(variables).collect();
-    let closed = pop.show(ctx, Open::At(pos2(x, y)), Hold { rects: &holds, escape: variables.is_some() || picker_rect.is_some() }, |ui| {
+    let was_open = ctx.data(|d| d.get_temp::<bool>(variables_open_id())).unwrap_or(false);
+    let escape = variables.is_some() || picker_rect.is_some() || was_open;
+    let closed = pop.show(ctx, Open::At(pos2(x, y)), Hold { rects: &holds, escape }, |ui| {
         if p.edit.is_some() {
             editor(ui, &doc, &mut p, &mut out);
         } else {
             listing(app, ui, &doc, &mut p, &mut out);
         }
     });
+    let open = crate::variable_ui::picker_open(ctx);
+    ctx.data_mut(|d| d.insert_temp(variables_open_id(), open));
     let mut close = closed;
     let ids = p.ids.clone();
     let slot = p.slot;
@@ -1549,15 +1788,30 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
                 p.reveal = true;
             }
         }
-        Some(Act::Edit(id)) => p.edit = doc.style(&id).map(editing),
+        Some(Act::OpenSource { library, style, path }) => {
+            let tabs_before = app.session.docs.len();
+            // A document-supplied path must pass the library loader's local-file checks.
+            if !app.session.libraries.load(&path).is_ok_and(|lib| lib.manifest.id == library) {
+                app.toast(tr("The source library is unavailable"));
+            } else if app.run("file.open", json!({"path": path})).is_some() {
+                let uid = front(app);
+                // A newly opened tab joins the drawing window at the end of its frame.
+                let owner = if app.session.active >= tabs_before { app.windows.current } else { app.windows.of(uid) };
+                ctx.data_mut(|d| d.insert_temp(source_request_id(owner), Some(SourceRequest { uid, slot, library, style })));
+                ctx.request_repaint_of(crate::windows::viewport(owner));
+                app.ui.style_picker_popover = None;
+                return;
+            }
+        }
+        Some(Act::Edit(id)) => p.edit = by_id(&doc, &id).map(editing),
         Some(Act::Back) => {
             if let Some(e) = p.edit.take() {
-                commit_edit(app, &doc, &e);
+                commit_edit(app, &e);
             }
         }
         Some(Act::EditPaint(id, index)) => {
             if let Some(e) = &p.edit {
-                commit_edit(app, &doc, e);
+                commit_edit(app, e);
             }
             app.open_picker(PickerTarget::Style { id, index }, None);
         }
@@ -1565,7 +1819,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             app.run("style.bind", json!({"style": id, "field": field}));
         }
         Some(Act::SetText(id, def)) => {
-            let picked = match doc.style(&id).map(|s| &s.kind) {
+            let picked = match by_id(&doc, &id).map(|s| &s.kind) {
                 Some(StyleKind::Text { style, .. }) => style.font_family != def.font_family,
                 _ => false,
             };
@@ -1591,11 +1845,15 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     }
     if close {
         if let Some(e) = &p.edit {
-            commit_edit(app, &doc, e);
+            commit_edit(app, e);
         }
         if matches!(app.ui.picker, Some(PickerTarget::Style { .. })) {
             app.ui.picker = None;
         }
+        ctx.data_mut(|d| {
+            d.remove::<(String, String)>(binding_return_id());
+            d.remove::<bool>(variables_open_id());
+        });
         app.ui.style_picker_popover = None;
     } else {
         app.ui.style_picker = Some(p);
@@ -1607,25 +1865,80 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
 fn edit_local(app: &mut FigApp, ui: &Ui, slot: StyleSlot, id: &str) {
     let y = ui.input(|i| i.pointer.interact_pos()).map_or(140.0, |p| p.y - 12.0);
     let edit = app.session.doc().ok().and_then(|d| d.style(id).map(editing));
-    crate::colorpicker::close(app);
-    app.ui.style_picker_popover = None;
-    app.ui.style_picker =
-        Some(Picker { slot, ids: app.session.selection(), y, query: String::new(), edit, source: Source::All, colors: None, reveal: true, paint: 0 });
+    open_editing(app, slot, edit, y);
 }
 
 /// `style.move` for the shown style `from` dropped at shown position `to` (`shown` in display
 /// order): before the style that ends up under it, into the folder of its new neighbour above
 /// (below at the top).
-fn drop_move(shown: &[&Style], from: usize, to: usize) -> Option<Value> {
+fn drop_move(local: &[&Style], shown: &[&Style], from: usize, to: usize) -> Option<Value> {
     let moved = shown.get(from)?;
     let rest: Vec<&Style> = shown.iter().enumerate().filter(|(i, _)| *i != from).map(|(_, s)| *s).collect();
     let below = rest.get(to);
-    let near = to.checked_sub(1).and_then(|i| rest.get(i)).or(below)?;
+    let above = to.checked_sub(1).and_then(|i| rest.get(i));
+    let near = above.into_iter().chain(below).find(|s| s.kind.type_name() == moved.kind.type_name())?;
     let mut q = json!({"styles": [moved.id], "folder": folder(&near.name)});
-    if let Some(b) = below {
+    // Type and folder grouping can put the next displayed row earlier in document order.
+    // At the end of a folder, insert immediately after our neighbour in the document.
+    let before = if below.is_some_and(|s| s.kind.type_name() == near.kind.type_name() && folder(&s.name) == folder(&near.name)) {
+        below
+    } else {
+        local.iter().skip_while(|s| s.id != near.id).skip(1).find(|s| s.id != moved.id)
+    };
+    if let Some(b) = before {
         q["before"] = json!(b.id);
     }
     Some(q)
+}
+
+/// `style.move` for a new folder `name` around the `picked` styles of `shown` (display order):
+/// inside the folder of the first of them, where that one is listed.
+fn new_folder(shown: &[&Style], picked: &[String], first: &Style, name: &str) -> Result<Value, &'static str> {
+    use figcraft_engine::cmd::variables::{NAME_MAX, tidy_name};
+    let name = tidy_name(name);
+    if name.is_empty() {
+        return Err(tr("Enter a folder name"));
+    }
+    let path = tidy_name(&format!("{}/{name}", folder(&first.name)));
+    // style.move would cut a longer path, and the cut could split a folder name.
+    if path.chars().count() > NAME_MAX {
+        return Err(tr("Folder name is too long. Choose a shorter name."));
+    }
+    // Compare folders as the list shows them: "Primary / Red" sits in "Primary".
+    let prefix = format!("{path}/");
+    if shown.iter().any(|s| format!("{}/", tidy_name(folder(&s.name))).starts_with(&prefix)) {
+        return Err(tr("Folder already exists. Choose a different name."));
+    }
+    let members: Vec<_> = shown.iter().filter(|s| picked.contains(&s.id)).map(|s| &s.id).collect();
+    let mut q = json!({"styles": members, "folder": path});
+    if let Some(b) = shown.iter().skip_while(|s| s.id != first.id).find(|s| !picked.contains(&s.id)) {
+        q["before"] = json!(b.id);
+    }
+    Ok(q)
+}
+
+/// The new folder's name field in the Local styles list (state under `id`): the `style.move` that
+/// `submit` builds from the entered name. A refused name stays in the open field, with a toast.
+fn new_folder_field(app: &mut FigApp, ui: &mut Ui, id: Id, indent: f32, submit: impl FnOnce(&str) -> Result<Value, &'static str>) -> Option<Value> {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+    let text_r = Rect::from_min_max(pos2(r.min.x + widgets::PAD + indent, r.min.y + 2.0), pos2(r.max.x - widgets::PAD, r.max.y - 2.0));
+    let start = ui.data_mut(|d| d.remove_temp::<String>(id.with("start")));
+    let (out, mut open) = widgets::rename_field(ui, id.with("name"), start.as_deref().unwrap_or(""), text_r, regular(11.0), start.is_some());
+    let mut q = None;
+    if let Some(name) = out {
+        match submit(&name) {
+            Ok(v) => q = Some(v),
+            Err(message) => {
+                app.toast(message);
+                ui.data_mut(|d| d.insert_temp(id.with("start"), name));
+                open = true;
+            }
+        }
+    }
+    if !open {
+        ui.data_mut(|d| d.remove::<(String, Vec<String>)>(id));
+    }
+    q
 }
 
 /// The id of the folder caption being renamed in the Local styles list (temp data).
@@ -1633,58 +1946,129 @@ fn folder_rename_id() -> Id {
     Id::unique("local_style_folder_rename")
 }
 
+#[derive(Clone, Default)]
+struct StyleSelection {
+    ids: Vec<String>,
+    anchor: Option<String>,
+}
+
+impl StyleSelection {
+    fn pick(&mut self, shown: &[&Style], index: usize, range: bool) {
+        let anchor = self.anchor.as_ref().and_then(|id| shown.iter().position(|s| s.id == *id));
+        // Folders belong to one style type. A pick in another section starts a new selection.
+        if anchor.is_none() {
+            self.ids.clear();
+        }
+        if let Some(start) = anchor.filter(|_| range) {
+            self.ids = shown[start.min(index)..=start.max(index)].iter().map(|s| s.id.clone()).collect();
+        } else {
+            let id = &shown[index].id;
+            self.anchor = Some(id.clone());
+            if self.ids.contains(id) {
+                self.ids.retain(|other| other != id);
+            } else {
+                self.ids.push(id.clone());
+            }
+        }
+    }
+}
+
 /// The Design panel's Local styles (shown with nothing selected): this file's styles by type
-/// (text, colour, effect, grid), then by folder. A click edits a style; right-click offers edit,
-/// duplicate and delete; a row dragged by its grip moves (into the folder it lands in, renamed to
-/// match); right-click on a folder renames it (and the styles in it).
+/// and folder, followed by recently pasted styles in paste order. A click edits a style,
+/// Ctrl/⌘-click or Space toggles it and Shift-click picks a range. Right-click or Shift+F10 offers
+/// edit, copy (to paste into another file), duplicate, delete and a new folder around the picked
+/// styles (named in place). Dragging a row moves it into the folder it lands in. Right-click on a
+/// folder renames it and the styles of that type in it.
 pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
     let t = Tokens::get(ui.ctx());
     let renaming: Option<String> = ui.data(|d| d.get_temp(folder_rename_id()));
+    let Ok(uid) = app.session.ds().map(|ds| ds.uid) else { return };
+    let selection_id = Id::unique(("local_style_selection", uid));
+    let new_folder_id = selection_id.with("new_folder");
+    let mut picked: StyleSelection = ui.data(|d| d.get_temp(selection_id)).unwrap_or_default();
+    let grouping: Option<(String, Vec<String>)> = ui.data(|d| d.get_temp(new_folder_id));
     let mut run: Option<(&'static str, Value)> = None;
     let mut edit: Option<(StyleSlot, String)> = None;
+    let mut copy: Option<&Style> = None;
+    let local: Vec<_> = library::local_styles(doc).filter(|s| !matches!(s.kind, StyleKind::Animation { .. })).collect();
+    let pasted = app.session.ds().ok().and_then(|ds| app.ui.pasted_styles.get(&ds.uid));
+    // Only the trailing run of pastes stays below the grouped list. Moving a row or creating
+    // another style lets the preceding rows return to their usual type and folder.
+    let split = local.iter().rposition(|s| !pasted.is_some_and(|ids| ids.contains(&s.id))).map_or(0, |i| i + 1);
+    let (ordinary, tail) = local.split_at(split);
+    let mut shown = Vec::with_capacity(local.len());
     for slot in [StyleSlot::Text, StyleSlot::Fill, StyleSlot::Effect, StyleSlot::Grid] {
-        let groups = by_folder(library::local_styles(doc).filter(|s| slot.holds(&s.kind)));
-        if groups.is_empty() {
-            continue;
+        for (_, group) in by_folder(ordinary.iter().copied().filter(|s| slot.holds(&s.kind))) {
+            shown.extend(group);
         }
+    }
+    shown.extend_from_slice(tail);
+    let mut drag = crate::list_drag::ListDrag::in_order(ui, "local_styles");
+    let mut index = 0;
+    let mut target_row = None;
+    for section in shown.chunk_by(|a, b| a.kind.type_name() == b.kind.type_name()) {
+        let slot = match section[0].kind {
+            StyleKind::Paint { .. } => StyleSlot::Fill,
+            StyleKind::Text { .. } => StyleSlot::Text,
+            StyleKind::Effect { .. } => StyleSlot::Effect,
+            StyleKind::Grid { .. } => StyleSlot::Grid,
+            StyleKind::Animation { .. } => continue,
+        };
         crate::right::row(ui, 24.0, |ui| widgets::label(ui, slot.title(), t.text_secondary));
-        let mut drag = crate::list_drag::ListDrag::in_order(ui, ("local_styles", slot.key()));
-        let mut shown: Vec<&Style> = Vec::new();
-        for (f, list) in &groups {
+        // Selection and new folders stay within one style type, wherever its rows are listed.
+        let kind = section[0].kind.type_name();
+        let same_type: Vec<&Style> = shown.iter().copied().filter(|s| s.kind.type_name() == kind).collect();
+        let section_start = index;
+        // The new folder's name field goes right above the first of the styles it gathers.
+        let grouped = grouping.as_ref().filter(|(key, _)| key == slot.key()).map(|(_, ids)| ids);
+        let anchor = grouped.and_then(|ids| same_type.iter().find(|s| ids.contains(&s.id))).map(|s| s.id.as_str());
+        for list in section.chunk_by(|a, b| folder(&a.name) == folder(&b.name)) {
+            let first = list[0];
+            let f = folder(&first.name);
             let indent = if f.is_empty() { 0.0 } else { 12.0 };
             if !f.is_empty() {
                 let w = ui.available_width();
                 let (r, resp) = ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
                 let text_r = Rect::from_min_max(pos2(r.min.x + widgets::PAD, r.min.y + 2.0), pos2(r.max.x - widgets::PAD, r.max.y - 2.0));
-                if renaming.as_deref() == Some(*f) {
+                if renaming.as_deref() == Some(&first.id) {
                     // Focused as it is first drawn: a focus asked for before its field is drawn
                     // isn't in the screen reader tree (UI Automation aborts the app, #224).
                     let start = ui.data_mut(|d| d.remove_temp::<bool>(folder_rename_id().with("start"))).unwrap_or(false);
-                    let (out, open) = widgets::rename_field(ui, folder_rename_id().with(*f), f, text_r, regular(11.0), start);
+                    let (out, open) = widgets::rename_field(ui, folder_rename_id().with(&first.id), f, text_r, regular(11.0), start);
                     if let Some(name) = out {
-                        run = Some(("style.renameFolder", json!({"folder": f, "name": name})));
+                        // Each type lists its own folders, so the rename leaves other types' styles alone.
+                        run = Some(("style.renameFolder", json!({"folder": f, "name": name, "type": kind})));
                     }
                     if !open {
                         ui.data_mut(|d| d.remove::<String>(folder_rename_id()));
                     }
                 } else {
-                    let resp = resp.tip(*f);
+                    let resp = resp.tip(f);
                     crate::bidi::paint_name(ui.painter(), text_r.left_center(), f, semibold(11.0), t.text, text_r.width());
                     crate::right::context_popup(&resp).show(|ui| {
                         if crate::right::menu_item(ui, tr("Rename folder"), "") {
-                            ui.data_mut(|d| d.insert_temp(folder_rename_id(), f.to_string()));
+                            ui.data_mut(|d| d.insert_temp(folder_rename_id(), first.id.clone()));
                             ui.data_mut(|d| d.insert_temp(folder_rename_id().with("start"), true));
                             ui.close();
                         }
                     });
                 }
             }
-            for s in list {
-                let index = shown.len();
-                shown.push(s);
+            for &s in list {
+                if anchor == Some(s.id.as_str())
+                    && let Some(ids) = grouped
+                    && let Some(q) = new_folder_field(app, ui, new_folder_id, indent, |name| new_folder(&same_type, ids, s, name))
+                {
+                    run = Some(("style.move", q));
+                    picked = StyleSelection::default();
+                }
                 let w = ui.available_width();
-                let (r, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
-                if resp.hovered() {
+                let (_, r) = ui.allocate_space(vec2(w, 28.0));
+                let resp = ui.interact(r, selection_id.with(&s.id), Sense::click());
+                let is_picked = picked.ids.contains(&s.id);
+                if is_picked {
+                    ui.painter().rect_filled(r, CornerRadius::ZERO, t.selected_row);
+                } else if resp.hovered() {
                     ui.painter().rect_filled(r, CornerRadius::ZERO, t.hover);
                 }
                 let x = r.min.x + widgets::PAD + indent;
@@ -1696,26 +2080,60 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
                     }
                     _ => icons::paint(ui.painter(), icon_r, slot.icon(), t.icon_secondary),
                 }
-                let mut name_w = r.max.x - widgets::PAD - (x + 24.0);
-                if let Some(def) = text_def(s) {
-                    let meta = ui.painter().text(
-                        pos2(r.max.x - widgets::PAD, r.center().y),
-                        Align2::RIGHT_CENTER,
-                        text_meta(def),
-                        regular(10.0),
-                        t.text_secondary,
-                    );
-                    name_w -= meta.width() + 8.0;
+                let mut right = r.max.x - widgets::PAD;
+                if is_picked {
+                    let mark = ui.painter().text(pos2(right, r.center().y), Align2::RIGHT_CENTER, "✓", regular(12.0), t.text);
+                    right -= mark.width() + 8.0;
                 }
-                crate::bidi::paint_name(ui.painter(), pos2(x + 24.0, r.center().y), leaf(&s.name), regular(11.0), t.text, name_w);
+                if let Some(def) = text_def(s) {
+                    let meta = ui.painter().text(pos2(right, r.center().y), Align2::RIGHT_CENTER, text_meta(def), regular(10.0), t.text_secondary);
+                    right -= meta.width() + 8.0;
+                }
+                crate::bidi::paint_name(ui.painter(), pos2(x + 24.0, r.center().y), leaf(&s.name), regular(11.0), t.text, right - (x + 24.0));
                 let tip = if s.description.is_empty() { s.name.clone() } else { format!("{}\n{}", s.name, s.description) };
                 let resp = resp.tip(tip);
-                if resp.clicked() {
-                    edit = Some((slot, s.id.clone()));
+                crate::a11y::list_item(&resp, leaf(&s.name), is_picked);
+                let space = resp.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space));
+                if space || resp.clicked() {
+                    let mods = ui.input(|i| i.modifiers);
+                    if space || mods.command || mods.shift {
+                        picked.pick(section, index - section_start, mods.shift);
+                    } else {
+                        picked = StyleSelection { ids: Vec::new(), anchor: Some(s.id.clone()) };
+                        edit = Some((slot, s.id.clone()));
+                    }
                 }
-                crate::right::context_popup(&resp).show(|ui| {
+                if resp.has_focus()
+                    && ui.input_mut(|i| {
+                        if i.modifiers.alt || i.modifiers.shift {
+                            return false;
+                        }
+                        let key = i.consume_key(egui::Modifiers::COMMAND, egui::Key::C);
+                        let before = i.events.len();
+                        i.events.retain(|e| !matches!(e, egui::Event::Copy));
+                        key || i.events.len() != before
+                    })
+                {
+                    copy = Some(s);
+                }
+                let closed = crate::right::row_menu(&resp, r, |ui| {
                     if crate::right::menu_item(ui, tr("Edit style"), "") {
                         edit = Some((slot, s.id.clone()));
+                        ui.close();
+                    }
+                    if crate::right::menu_item(ui, tr("Copy style"), "") {
+                        copy = Some(s);
+                        ui.close();
+                    }
+                    if crate::right::menu_item(ui, tr("New folder"), "") {
+                        // Around the picked styles when this is one of them, else around this one.
+                        if !is_picked {
+                            picked = StyleSelection { ids: vec![s.id.clone()], anchor: Some(s.id.clone()) };
+                        }
+                        ui.data_mut(|d| {
+                            d.insert_temp(new_folder_id, (slot.key().to_string(), picked.ids.clone()));
+                            d.insert_temp(new_folder_id.with("start"), String::new());
+                        });
                         ui.close();
                     }
                     if crate::right::menu_item(ui, tr("Duplicate"), "") {
@@ -1727,20 +2145,43 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
                         ui.close();
                     }
                 });
+                if closed {
+                    resp.request_focus();
+                }
+                if ui.rect_contains_pointer(r.expand2(vec2(0.0, r.height() / 2.0))) {
+                    target_row = Some(index);
+                }
                 drag.row(ui, index, r, r, || leaf(&s.name).to_string());
+                index += 1;
             }
         }
-        if let Some(q) = drag.finish(ui).and_then(|(from, to)| drop_move(&shown, from, to)) {
-            run = Some(("style.move", q));
-        }
     }
+    let target_kind = target_row.map(|i| shown[i].kind.type_name());
+    let dropped = drag.finish_if(ui, |from| shown.get(from).is_some_and(|s| Some(s.kind.type_name()) == target_kind));
+    if let Some((from, to)) = dropped
+        && let Some(q) = drop_move(&local, &shown, from, to)
+        && app.run("style.move", q).is_some()
+        && target_row.is_some_and(|index| index < ordinary.len())
+        && let Ok(ds) = app.session.ds()
+        && let Some(ids) = app.ui.pasted_styles.get_mut(&ds.uid)
+    {
+        ids.remove(&shown[from].id);
+    }
+    ui.data_mut(|d| d.insert_temp(selection_id, picked));
     if let Some((cmd, q)) = run {
         app.run(cmd, q);
     }
     if let Some((slot, id)) = edit {
         edit_local(app, ui, slot, &id);
     }
+    if let Some(s) = copy {
+        copy_style(app, s, doc);
+    }
 }
+
+mod clipboard;
+use clipboard::copy_style;
+pub(crate) use clipboard::{STYLE_CLIP, paste_style};
 
 #[cfg(test)]
 mod tests;

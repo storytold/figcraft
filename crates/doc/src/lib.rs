@@ -13,6 +13,7 @@ pub mod board;
 mod board_code;
 mod board_mindmap;
 mod board_route;
+mod board_shape_sets;
 mod board_sticker;
 mod board_tape;
 pub mod colors;
@@ -49,6 +50,7 @@ pub use board_mindmap::{MIND_GAP_X, MIND_GAP_Y, MIND_MAX_DEPTH, MIND_MAX_NODES, 
 pub use board_route::{
     END_GAP, MAX_RUNS, RouteEnd, attach_points, attached_sides, path_handles, reshaped, restyled, route_along, route_around, route_points,
 };
+pub use board_shape_sets::ShapeSet;
 pub use board_sticker::*;
 pub use board_tape::*;
 pub use colors::*;
@@ -1313,8 +1315,13 @@ impl Document {
         format!("{base} {next}")
     }
 
+    /// Resolve a style reference, preferring the stable ID over a matching display name.
+    pub fn style_index(&self, key: &str) -> Option<usize> {
+        self.styles.iter().position(|s| s.id == key).or_else(|| self.styles.iter().position(|s| s.name == key))
+    }
+
     pub fn style(&self, id: &str) -> Option<&Style> {
-        self.styles.iter().find(|s| s.id == id || s.name == id)
+        self.styles.get(self.style_index(id)?)
     }
 
     /// The effective variable modes for a node: the ones it sets over [`Self::inherited_modes`].
@@ -1456,12 +1463,9 @@ impl Document {
         for k in gone {
             self.nodes.remove(&k);
         }
-        // Snapshots of layers that are gone or no longer changed since marked ready for dev, or that
-        // don't start with their layer, are dropped.
-        self.dev_snapshots.retain(|k, snap| {
-            self.nodes.get(k).is_some_and(|n| n.dev_status == DevStatus::ReadyForDev && n.dev_changed)
-                && snap.nodes.first().is_some_and(|n| n.id == *k)
-        });
+        // Snapshots of layers that are gone or no longer changed since their handoff status was set,
+        // or that don't start with their layer, are dropped.
+        self.dev_snapshots.retain(|k, snap| self.nodes.get(k).is_some_and(|n| n.has_dev_change()) && snap.nodes.first().is_some_and(|n| n.id == *k));
         let store = self.libraries.store.filter(|s| self.nodes.get(s).is_some_and(|n| n.is_page()));
         if store != self.libraries.store {
             Arc::make_mut(&mut self.libraries).store = store;

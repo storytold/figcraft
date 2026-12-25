@@ -207,10 +207,14 @@ fn fake_picker(u: &mut Ui, bytes: Option<Vec<u8>>, browser: bool, dir: &Path) ->
 }
 
 fn press(u: &mut Ui, at: Pos2) {
+    click_button(u, at, egui::PointerButton::Primary);
+}
+
+fn click_button(u: &mut Ui, at: Pos2, button: egui::PointerButton) {
     u.frame(vec![Event::PointerMoved(at)]);
     u.frame(vec![Event::PointerMoved(at)]);
     for pressed in [true, false] {
-        u.frame(vec![Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
+        u.frame(vec![Event::PointerButton { pos: at, button, pressed, modifiers: egui::Modifiers::NONE }]);
     }
     for _ in 0..4 {
         u.frame(vec![]);
@@ -226,6 +230,190 @@ fn click_image_tab(u: &mut Ui) {
 fn click_upload(u: &mut Ui) {
     let at = text_center(&flat(&u.frame_output(vec![]).shapes), "Upload from computer");
     press(u, at);
+}
+
+#[test]
+fn double_click_resets_only_the_selected_image_adjustment() {
+    let (mut u, id) = layer(true);
+    u.app.session.execute("image.adjust", &json!({"ids": [id], "filters": {"exposure": 0.4, "contrast": 0.7}})).unwrap();
+    open_picker(&mut u, id, 1);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    let track = text_center(&shapes, "Contrast") + egui::vec2(90.0, 0.0);
+    let adjusted = top_image(&u, id, 1).filters;
+    let depth = u.app.session.undo_depth().0;
+    press(&mut u, track);
+    assert_ne!(top_image(&u, id, 1).filters.contrast, adjusted.contrast);
+    press(&mut u, track);
+    assert_eq!(top_image(&u, id, 1).filters, figcraft_color::ImageFilters { contrast: 0.0, ..adjusted });
+    assert_eq!(u.app.session.undo_depth().0, depth + 1);
+    u.app.session.undo().unwrap();
+    assert_eq!(top_image(&u, id, 1).filters, adjusted);
+}
+
+#[test]
+fn double_click_on_neutral_exposure_preserves_the_fill_style_and_history() {
+    let (mut u, id) = layer(true);
+    let style = u.app.session.execute("style.create", &json!({"type": "paint", "name": "Image", "from": id})).unwrap();
+    open_picker(&mut u, id, 1);
+    let track = text_center(&flat(&u.frame_output(vec![]).shapes), "Exposure") + egui::vec2(90.0, 0.0);
+    let depth = u.app.session.undo_depth();
+    let repeat = u.app.session.last_command.clone();
+    press(&mut u, track);
+    assert_ne!(top_image(&u, id, 1).filters.exposure, 0.0);
+    press(&mut u, track);
+    assert_eq!(top_image(&u, id, 1).filters.exposure, 0.0);
+    assert_eq!(u.app.session.doc().unwrap().node(id).unwrap().styles.fill.as_deref(), Some(style["id"].as_str().unwrap()));
+    assert_eq!(u.app.session.undo_depth(), depth);
+    assert_eq!(u.app.session.last_command, repeat);
+    u.app.session.execute("edit.repeat", &json!({})).unwrap();
+    assert_eq!(top_image(&u, id, 1).filters.exposure, 0.0);
+}
+
+#[test]
+fn resetting_a_text_ranges_image_adjustment_preserves_typing() {
+    use figcraft_engine::textedit;
+    let mut s = Session::new();
+    let paint = fit_image(&mut s);
+    let text = crate::present_tests::id(&s.execute("text.create", &json!({"text": "Hi", "x": 0, "y": 0})).unwrap());
+    s.execute("text.style", &json!({"id": text, "start": 0, "end": 2, "textFills": [paint]})).unwrap();
+    textedit::begin(&mut s, text, Some(2), false).unwrap();
+    textedit::insert(&mut s, "!").unwrap();
+    textedit::set_caret(&mut s, 1, true).unwrap();
+    let target = PickerTarget::TextRange { id: text, start: 1, end: 3 };
+    let mut u = Ui::new(s);
+    open(&mut u, &target);
+    let track = text_center(&flat(&u.frame_output(vec![]).shapes), "Tint") + egui::vec2(90.0, 0.0);
+    let tint = |u: &Ui| image_of(super::current_paint(&u.app, &target)).filters.tint;
+    let before = tint(&u);
+    press(&mut u, track);
+    press(&mut u, track);
+    assert_eq!(textedit::selected_text(&u.app.session).as_deref(), Some("i!"));
+    assert_eq!(tint(&u), 0.0);
+    assert_eq!(u.app.session.ds().unwrap().interaction.as_ref().unwrap().label, "Edit text");
+    u.app.session.undo().unwrap();
+    assert_eq!(tint(&u), before);
+    assert_eq!(u.app.session.doc().unwrap().node(text).unwrap().kind.text().unwrap().characters, "Hi!");
+
+    // Typing after a single click keeps the track edit as a separate undo step.
+    textedit::begin(&mut u.app.session, text, Some(3), false).unwrap();
+    textedit::set_caret(&mut u.app.session, 1, true).unwrap();
+    press(&mut u, track);
+    let clicked = tint(&u);
+    assert_ne!(clicked, before);
+    textedit::insert(&mut u.app.session, "ey").unwrap();
+    textedit::end(&mut u.app.session).unwrap();
+    u.app.session.undo().unwrap();
+    assert_eq!(tint(&u), clicked);
+    assert_eq!(u.app.session.doc().unwrap().node(text).unwrap().kind.text().unwrap().characters, "Hi!");
+}
+
+#[test]
+fn double_click_in_one_input_batch_resets_only_contrast_in_one_undo_step() {
+    let (mut u, id) = layer(true);
+    u.app.session.execute("image.adjust", &json!({"ids": [id], "filters": {"exposure": 0.4, "contrast": 0.7}})).unwrap();
+    open_picker(&mut u, id, 1);
+    let track = text_center(&flat(&u.frame_output(vec![]).shapes), "Contrast") + egui::vec2(90.0, 0.0);
+    u.frame(vec![Event::PointerMoved(track)]);
+    let before = top_image(&u, id, 1).filters;
+    let depth = u.app.session.undo_depth().0;
+    let button = |pressed| Event::PointerButton { pos: track, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    u.frame(vec![button(true), button(false), button(true), button(false)]);
+    // The runtime holds events after each press for the next repaint.
+    u.frame(vec![]);
+    u.frame(vec![]);
+    assert_eq!(top_image(&u, id, 1).filters, figcraft_color::ImageFilters { contrast: 0.0, ..before });
+    assert_eq!(u.app.session.undo_depth().0, depth + 1);
+    u.app.session.undo().unwrap();
+    assert_eq!(top_image(&u, id, 1).filters, before);
+}
+
+#[test]
+fn double_click_on_contrast_after_an_exposure_click_resets_contrast_in_one_step() {
+    let (mut u, id) = layer(true);
+    u.app.session.execute("image.adjust", &json!({"ids": [id], "filters": {"contrast": 0.7}})).unwrap();
+    open_picker(&mut u, id, 1);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    let track = |label| text_center(&shapes, label) + egui::vec2(90.0, 0.0);
+    press(&mut u, track("Exposure"));
+    let before = top_image(&u, id, 1).filters;
+    press(&mut u, track("Contrast"));
+    assert_ne!(top_image(&u, id, 1).filters.contrast, before.contrast);
+    press(&mut u, track("Contrast"));
+    assert_eq!(top_image(&u, id, 1).filters, figcraft_color::ImageFilters { contrast: 0.0, ..before });
+    u.app.session.undo().unwrap();
+    assert_eq!(top_image(&u, id, 1).filters, before);
+}
+
+#[test]
+fn right_then_left_click_on_an_adjustment_is_a_single_track_edit() {
+    let (mut u, id) = layer(true);
+    open_picker(&mut u, id, 1);
+    let track = text_center(&flat(&u.frame_output(vec![]).shapes), "Exposure") + egui::vec2(90.0, 0.0);
+    let before = top_image(&u, id, 1).filters;
+    click_button(&mut u, track, egui::PointerButton::Secondary);
+    press(&mut u, track);
+    assert_ne!(top_image(&u, id, 1).filters.exposure, 0.0);
+    u.app.session.undo().unwrap();
+    assert_eq!(top_image(&u, id, 1).filters, before);
+}
+
+#[test]
+fn quick_clicks_on_different_adjustments_commit_independently() {
+    let (mut u, id) = layer(true);
+    open_picker(&mut u, id, 1);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    let track = |label| text_center(&shapes, label) + egui::vec2(90.0, 0.0);
+    let exposure = track("Exposure");
+    let contrast = track("Contrast");
+    // Put both rows within egui's double-click distance.
+    u.ctx.memory_mut(|m| m.options.input_options.max_click_dist = exposure.distance(contrast) + 1.0);
+    let depth = u.app.session.undo_depth().0;
+    press(&mut u, exposure);
+    let first = top_image(&u, id, 1).filters;
+    press(&mut u, contrast);
+    assert_ne!(top_image(&u, id, 1).filters.contrast, first.contrast);
+    u.advance_clock(2.0);
+    u.frame(vec![]);
+    assert_eq!(u.app.session.undo_depth().0, depth + 2);
+    u.app.session.undo().unwrap();
+    assert_eq!(top_image(&u, id, 1).filters, first);
+}
+
+#[test]
+fn fast_slider_drag_commits_the_release_position_in_one_undo_step() {
+    let (mut u, id) = layer(true);
+    open_picker(&mut u, id, 1);
+    let track = text_center(&flat(&u.frame_output(vec![]).shapes), "Exposure") + egui::vec2(90.0, 0.0);
+    let end = egui::pos2(u.ctx.memory(|m| m.area_rect(window_id())).unwrap().right(), track.y);
+    let before = top_image(&u, id, 1).filters;
+    let depth = u.app.session.undo_depth().0;
+    let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    u.frame(vec![Event::PointerMoved(track), button(track, true)]);
+    u.frame(vec![Event::PointerMoved(end), button(end, false)]);
+    assert_eq!(top_image(&u, id, 1).filters.exposure, 1.0);
+    assert_eq!(u.app.session.undo_depth().0, depth + 1);
+    u.app.session.undo().unwrap();
+    assert_eq!(top_image(&u, id, 1).filters, before);
+}
+
+#[test]
+fn dragging_after_a_track_click_keeps_two_undo_steps() {
+    let (mut u, id) = layer(true);
+    open_picker(&mut u, id, 1);
+    let track = text_center(&flat(&u.frame_output(vec![]).shapes), "Exposure") + egui::vec2(90.0, 0.0);
+    let before = top_image(&u, id, 1).filters;
+    press(&mut u, track);
+    let clicked = top_image(&u, id, 1).filters;
+    let end = track + egui::vec2(20.0, 0.0);
+    let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    u.frame(vec![button(track, true)]);
+    u.frame(vec![Event::PointerMoved(end)]);
+    u.frame(vec![button(end, false)]);
+    assert_ne!(top_image(&u, id, 1).filters.exposure, clicked.exposure);
+    u.app.session.undo().unwrap();
+    assert_eq!(top_image(&u, id, 1).filters, clicked);
+    u.app.session.undo().unwrap();
+    assert_eq!(top_image(&u, id, 1).filters, before);
 }
 
 fn temp_dir(name: &str) -> PathBuf {

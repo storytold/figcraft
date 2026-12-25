@@ -195,6 +195,35 @@ fn a_given_stroke_weight_and_a_selected_frame_place_and_draw_it() {
 }
 
 #[test]
+fn a_fill_only_drawing_is_refused_when_a_stroke_width_is_requested() {
+    let mut s = Session::new();
+    let page = s.page().unwrap();
+    let count = node(&s, page).children.len();
+    let depth = s.undo_depth().0;
+    let filled = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="3"/><path d="M11 2h2v3h-2z"/>
+    </svg>"#;
+    let err = s.execute("vector.generate", &json!({"prompt": "gear", "svg": filled, "stroke": 1.5})).unwrap_err();
+    assert!(matches!(&err, EngineError::BadParams { msg, .. } if msg.contains("no strokes") && msg.contains("Try again")), "{err}");
+    assert_eq!(node(&s, page).children.len(), count);
+    assert_eq!(s.undo_depth().0, depth);
+    let result = ex(&mut s, "vector.generate", json!({"prompt": "gear", "svg": filled}));
+    assert_eq!(result["shapes"], 2);
+}
+
+#[test]
+fn a_requested_stroke_width_preserves_fill_only_details() {
+    let mut s = Session::new();
+    let mixed = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2">
+        <path d="M12 2v3"/><circle cx="12" cy="12" r="1" fill="black" stroke="none"/>
+    </svg>"#;
+    let id = idv(&ex(&mut s, "vector.generate", json!({"prompt": "gear", "svg": mixed, "stroke": 1.5})));
+    let layers: Vec<Node> = drawn(&s, id).into_iter().map(|l| node(&s, l)).collect();
+    assert!(layers.iter().any(|n| n.strokes.is_empty() && !n.fills.is_empty()), "the dot stays filled");
+    assert!(layers.iter().any(|n| !n.strokes.is_empty() && n.stroke.weight == 1.5), "the path takes the requested width");
+}
+
+#[test]
 fn markup_the_importer_cant_read_is_refused_with_its_reason() {
     let mut s = Session::new();
     let page = s.page().unwrap();
