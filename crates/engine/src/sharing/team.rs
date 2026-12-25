@@ -20,6 +20,9 @@ pub struct TeamFile {
     /// Its id on the server, and its name there.
     pub file: String,
     pub name: String,
+    /// Creation time in seconds since 1970 and size on disk, to tell namesakes apart.
+    pub created: u64,
+    pub bytes: u64,
     /// When it last changed (seconds since 1970) and how many people are in it now.
     pub updated: u64,
     pub people: u32,
@@ -88,6 +91,8 @@ fn listed(web: String, files: Vec<figcraft_collab::message::TeamFile>) -> TeamLi
         .map(|f| TeamFile {
             name: f.file.name.trim().chars().filter(|c| !c.is_control()).take(256).collect(),
             file: f.file.id,
+            created: f.file.created,
+            bytes: f.file.bytes,
             updated: f.file.updated,
             people: f.file.people,
             access: f.access,
