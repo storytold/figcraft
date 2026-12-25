@@ -211,7 +211,7 @@ impl FigApp {
 
     /// The Design panel's Markdown field shown, with the keyboard in it.
     fn edit_document_source(&mut self) {
-        self.ui.right_tab = RightTab::Design;
+        self.show_right_tab(RightTab::Design);
         // Boards hide the Design panel until asked for: the field is in it.
         self.ui.board_panel |= self.session.doc().is_ok_and(figcraft_engine::board::is_board);
         // So does a hidden interface, and a narrow window until its button opens the panel.
@@ -481,7 +481,7 @@ impl FigApp {
                     let shown =
                         |id| self.session.selection().contains(&id) && self.session.doc().is_ok_and(|d| d.node(id).is_some_and(|n| !n.is_page()));
                     if let Some(id) = r.data.get("id").and_then(figcraft_engine::params::id_of).filter(|id| shown(*id)) {
-                        self.ui.right_tab = RightTab::Inspect;
+                        self.show_right_tab(RightTab::Inspect);
                         self.ui.dev.focus_new_note = Some(id);
                     }
                 }

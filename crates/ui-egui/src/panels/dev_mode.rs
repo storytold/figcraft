@@ -1024,17 +1024,17 @@ pub fn annotations_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: No
         }
         ui.add_space(6.0);
     }
-    // The Annotation tool asked for this layer's note: put the caret in the new-note field, once.
-    if app.ui.dev.focus_new_note == Some(id) {
-        app.ui.dev.focus_new_note = None;
-        ui.memory_mut(|m| m.request_focus(Id::unique(("annot_new", id)).with("te")));
-    }
     // A new annotation starts as a note; properties are pinned to it afterwards.
-    if n.annotations.len() < annotations::MAX_PER_LAYER
-        && let Some(label) = widgets::multiline_field(ui, Id::unique(("annot_new", id)), "", tr("Add an annotation for developers"), 1)
+    let field = Id::unique(("annot_new", id));
+    let can_add = n.annotations.len() < annotations::MAX_PER_LAYER;
+    if can_add
+        && let Some(label) = widgets::multiline_field(ui, field, "", tr("Add an annotation for developers"), 1)
         && !label.trim().is_empty()
     {
         app.run("annotation.add", json!({"id": id, "label": label}));
+    }
+    if app.ui.dev.focus_new_note == Some(id) && (!can_add || widgets::focus_after_canvas_press(ui, field)) {
+        app.ui.dev.focus_new_note = None;
     }
     ui.add_space(4.0);
 }

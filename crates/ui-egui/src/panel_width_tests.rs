@@ -785,3 +785,39 @@ fn narrow_sidebar_shortcuts_switch_panels_without_changing_the_wide_layout() {
     u.frame(vec![]);
     assert_eq!(edges(&u), wide, "asking for the Prototype panel shows it");
 }
+
+#[test]
+fn explicit_field_requests_reopen_the_sidebar_and_take_focus_once() {
+    for minimized in [false, true] {
+        for markdown in [false, true] {
+            let mut u = Ui::new(Session::new());
+            let made = if markdown {
+                u.app.run("node.create", json!({"type": "document", "markdown": "# Notes"}))
+            } else {
+                u.app.run("shape.rectangle", json!({"width": 100, "height": 50}))
+            };
+            let id = figcraft_engine::params::id_of(&made.unwrap()["id"]).unwrap();
+            u.app.run("select.set", json!({"ids": [id]}));
+            if minimized {
+                u.app.run("pref.keepSidebarMinimized", json!({"on": true}));
+                u.app.run("view.minimize", json!({"on": true}));
+            } else {
+                u.app.run("view.rightSidebar", json!({}));
+            }
+            u.frame(vec![]);
+            assert!(u.app.ui.right_panel_rect.is_none());
+            let (request, field) = if markdown {
+                ("document.editSource", crate::markdown_panel::field_id(id))
+            } else {
+                ("annotation.new", egui::Id::unique(("annot_new", id)))
+            };
+            u.app.session.request_ui(request, json!({"id": id}));
+            u.app.handle_ui_requests();
+            u.frame(vec![]);
+            u.frame(vec![]);
+            assert!(u.app.ui.right_panel_rect.is_some(), "{request}, minimized {minimized}");
+            assert!(u.ctx.memory(|m| m.has_focus(field.with("te"))), "{request}, minimized {minimized}");
+            assert!(!u.app.ui.focus_markdown && u.app.ui.dev.focus_new_note.is_none());
+        }
+    }
+}
