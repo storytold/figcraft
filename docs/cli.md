@@ -432,8 +432,8 @@ past the first 200).
 
 A script that fails writes no preview. When the folder can't be written, the command exits 1; a file
 saved with `--out` stays. Files of an earlier preview are replaced only where the names are the same,
-so give a changed set of pages a fresh folder. A picture never replaces the `--in` or `--out` file or
-a file a step names by `path`: the preview is then refused. With automation roots, the folder must be in a write
+so give a changed set of pages a fresh folder. A picture never replaces the script, the
+`--in` or `--out` file or a file a step read or wrote: the preview is then refused. With automation roots, the folder must be in a write
 root. In a script or over MCP, `design.sheet` returns a sheet as data, and the MCP tool
 `screenshot {sheet: true}` returns it as an image.
 

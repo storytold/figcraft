@@ -618,7 +618,7 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
     run_script_then(script, input, out, strict, |_, _, _| Ok(()), io)
 }
 
-/// The files a step's params name (`path`, `paths`), those of a batch's steps included.
+/// The files a step's params or result name (`path`, `paths`), those of a batch's steps included.
 fn paths_in(params: &Value, out: &mut Vec<String>) {
     match params {
         Value::Object(o) => {
@@ -636,7 +636,7 @@ fn paths_in(params: &Value, out: &mut Vec<String>) {
 }
 
 /// [`run_script`], and `then` once the result is saved, with the session it ran in and the files the
-/// run was given or the script names, which `then` must not replace; a script that failed doesn't
+/// run was given or its steps read or wrote, which `then` must not replace; a script that failed doesn't
 /// get there.
 pub fn run_script_then(
     script: &str,
@@ -683,7 +683,10 @@ pub fn run_script_then(
         return Ok(1);
     }
     // A plugin panel the script's end closed (its widget is gone) reports as closed.
+    let mut named: Vec<String> = std::iter::once(script).chain(input).chain(out).map(str::to_string).collect();
     for (i, (step, v)) in steps.iter().zip(s.batch_results(scope)).enumerate() {
+        paths_in(&step.params, &mut named);
+        paths_in(&v, &mut named);
         outln!(io, "{}", json!({"step": i, "command": step.command, "ok": true, "result": v}));
     }
     // The script's text as it draws: a character its font lacks shows in another one. A script
@@ -703,8 +706,6 @@ pub fn run_script_then(
         }
         errln!(io, "wrote {out}");
     }
-    let mut named: Vec<String> = input.into_iter().chain(out).map(str::to_string).collect();
-    steps.iter().for_each(|step| paths_in(&step.params, &mut named));
     then(&s, &named, io)?;
     Ok(0)
 }

@@ -77,14 +77,9 @@ pub struct Reviewed {
 /// frames counts as one page with all it holds. Also returns how many top-level layers lie outside
 /// the frames, on no picture.
 pub fn pages(doc: &Document) -> (Vec<Shown>, usize) {
-    // A frame in a hidden section, or in one that hides its contents, isn't drawn either.
-    let shown = |id: &NodeId| {
-        doc.node(*id).is_some_and(|n| n.visible)
-            && doc.ancestors(*id).into_iter().all(|a| doc.node(a).is_none_or(|n| n.visible && !n.hides_contents()))
-    };
     let (mut ids, mut loose) = (Vec::new(), 0);
     for page in &doc.pages {
-        let frames: Vec<NodeId> = doc.top_frames(*page).into_iter().filter(shown).collect();
+        let frames: Vec<NodeId> = doc.top_frames(*page).into_iter().filter(|id| on_canvas(doc, *id)).collect();
         let layers = || doc.node(*page).into_iter().flat_map(|p| &p.children).filter_map(|c| doc.node(*c)).filter(|n| n.visible);
         if !frames.is_empty() {
             ids.extend(frames);
@@ -94,6 +89,11 @@ pub fn pages(doc: &Document) -> (Vec<Shown>, usize) {
         }
     }
     (numbered(doc, &ids), loose)
+}
+
+/// Whether the canvas draws `id`: it and all it is in are visible, in no section that hides its contents.
+fn on_canvas(doc: &Document, id: NodeId) -> bool {
+    doc.node(id).is_some_and(|n| n.visible) && doc.ancestors(id).into_iter().all(|a| doc.node(a).is_none_or(|n| n.visible && !n.hides_contents()))
 }
 
 /// The visible layers of `ids`, numbered from 1.
@@ -123,7 +123,7 @@ pub fn review(doc: &Document, shown: &mut [Shown], time: Duration) -> Reviewed {
         let report = audit::collect(doc, &[page.id], None, "", "selection", &settings, audit::MAX_NODES);
         let unchecked = audit::unchecked(&report, &settings);
         done.partly += usize::from(unchecked.iter().any(|u| u["rule"].as_str().is_some_and(|r| asked.contains(r))));
-        let found = report.findings.into_iter().filter(|f| asked.contains(f.rule) && settings.enabled(f.rule));
+        let found = report.findings.into_iter().filter(|f| asked.contains(f.rule) && settings.enabled(f.rule) && on_canvas(doc, f.node));
         page.findings =
             found.map(|f| Finding { rule: f.rule, layer: f.node, path: inside(&f.path, &page.name), message: short(&f.message) }).collect();
         page.findings.extend(missing_glyphs(doc, page.id));
@@ -148,7 +148,9 @@ fn missing_glyphs(doc: &Document, root: NodeId) -> Vec<Finding> {
     let (mut out, mut stack) = (Vec::new(), vec![root]);
     while let Some(id) = stack.pop() {
         let Some(n) = doc.node(id).filter(|n| n.visible && n.opacity > 0.001) else { continue };
-        stack.extend(n.children.iter().rev());
+        if !n.hides_contents() {
+            stack.extend(n.children.iter().rev());
+        }
         let NodeKind::Text(t) = &n.kind else { continue };
         let Some((layout, _)) = figcraft_text::layout_node(n) else { continue };
         let chars: Vec<char> = t.characters.chars().collect();
@@ -200,7 +202,11 @@ fn drawn(doc: &Document, id: NodeId) -> Option<(Vec<NodeId>, Rect)> {
     // A hidden layer isn't drawn, so it takes no room either.
     let visible = |c: &NodeId| doc.node(*c).is_some_and(|n| n.visible);
     let layers = if n.is_page() { n.children.iter().copied().filter(visible).collect() } else { vec![id] };
-    let area = layers.iter().filter_map(|l| figcraft_render::export_bounds(doc, *l)).reduce(|a, b| a.union(b))?;
+    // A section that hides its contents draws only its own box.
+    let bounds = |l: &NodeId| {
+        if doc.node(*l).is_some_and(|n| n.hides_contents()) { doc.world_bounds(*l) } else { figcraft_render::export_bounds(doc, *l) }
+    };
+    let area = layers.iter().filter_map(bounds).reduce(|a, b| a.union(b))?;
     Some((layers, area))
 }
 
@@ -437,6 +443,18 @@ mod tests {
         assert_eq!(shown.iter().map(|p| p.id).collect::<Vec<_>>(), doc.pages, "the page, for its section");
         let (_, area) = drawn(doc, shown[0].id).unwrap();
         assert!(area.width() < 1000.0, "{area:?} has no room for the hidden layer");
+
+        // A section that hides its contents: no room and no findings for what is in it.
+        let text = json!({"text": "\u{0378}", "parent": section, "x": 50_000, "y": 0});
+        s.execute("text.create", &text).unwrap();
+        let hide = |s: &mut Session, hidden: bool| s.execute("section.toggleContents", &json!({"ids": [section], "hidden": hidden})).unwrap();
+        hide(&mut s, true);
+        let doc = s.doc().unwrap();
+        let (mut shown, _) = pages(doc);
+        review(doc, &mut shown, Duration::from_secs(600));
+        assert!(shown[0].findings.is_empty(), "{:?}", shown[0].findings);
+        assert!(drawn(doc, shown[0].id).unwrap().1.width() < 1000.0);
+        hide(&mut s, false);
 
         let frame = s.execute("node.create", &json!({"type": "frame", "parent": section, "x": 20, "y": 20, "width": 50, "height": 50})).unwrap();
         let ids = |s: &Session| pages(s.doc().unwrap()).0.iter().map(|p| json!(p.id)).collect::<Vec<_>>();

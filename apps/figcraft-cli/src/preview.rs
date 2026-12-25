@@ -87,10 +87,10 @@ fn sheet_paths(dir: &str, pages: usize) -> Vec<String> {
     sheet_stems(pages).map(|stem| join(dir, &format!("{stem}.png"))).collect()
 }
 
-/// Fail when one of `paths` is a file in `keep`: the run's input or output, or a file the script names.
+/// Fail when one of `paths` is a file in `keep`: the run's input or output, or a file a step read or wrote.
 fn refuse_replacing(dir: &str, paths: impl Iterator<Item = String>, keep: &[String]) -> CliResult<()> {
     for path in paths {
-        if keep.iter().any(|k| figcraft_engine::file_access::same_file(k, &path)) {
+        if Path::new(&path).exists() && keep.iter().any(|k| figcraft_engine::file_access::same_file(k, &path)) {
             return Err(failed(dir, format!("{path} is a file this run reads or writes, which it would replace: choose another folder")));
         }
     }

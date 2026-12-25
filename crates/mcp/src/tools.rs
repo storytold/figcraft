@@ -418,13 +418,13 @@ fn tools() -> Vec<Value> {
         tool(
             "screenshot",
             "Screenshot",
-            "Look at the design: renders the given layers (or the whole current page, with its background) to PNG and returns it as image content, plus its size and the scale used. The image is scaled down to fit `maxSize` pixels. With `window: true` (or a window id from `inspect_ui`'s `windows`) and an attached app, captures that app window including the UI instead. With `sheet: true`, returns a contact sheet instead: every top-level frame of the document small, numbered and named (twelve a sheet; `sheet: 2` is the next), pages with layout problems marked and the problems listed.",
+            "Look at the design: renders the given layers (or the whole current page, with its background) to PNG and returns it as image content, plus its size and the scale used. The image is scaled down to fit `maxSize` pixels. With `window: true` (or a window id from `inspect_ui`'s `windows`) and an attached app, captures that app window including the UI instead. With `sheet: true`, returns a contact sheet instead: every visible top-level frame of the document small, numbered and named (twelve a sheet; `sheet: 2` is the next), pages with layout problems marked and the problems listed.",
             obj(
                 json!({
                     "ids": ids_schema("Layers to render (default: the whole current page)"),
                     "scale": num("Requested scale (default 1; reduced to fit maxSize)"),
                     "maxSize": int("Largest side in pixels (default 1600)"),
-                    "sheet": {"description": "A contact sheet of the document's top-level frames (or of `ids`) with their layout problems, at most 1568 px a side (not with scale or maxSize): true for the first, or a sheet number", "anyOf": [{"type": "boolean"}, {"type": "integer", "minimum": 1}]},
+                    "sheet": {"description": "A contact sheet of the document's visible top-level frames (or of `ids`) with their layout problems, at most 1568 px a side (not with scale or maxSize): true for the first, or a sheet number", "anyOf": [{"type": "boolean"}, {"type": "integer", "minimum": 1}]},
                     "window": {"description": "Capture the app window: true for the one in front, or a window id (attached app only; headless renders the page)", "anyOf": [{"type": "boolean"}, {"type": "integer"}]},
                 }),
                 &[],

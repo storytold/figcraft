@@ -98,6 +98,18 @@ fn sheets_replace_no_file_of_the_run() {
     let (ok, err) = cli(&d, &["run", "s.json", "--preview", "look"]);
     assert!(!ok && err.contains("would replace"), "{err}");
     assert_eq!(std::fs::read(d.join("look/_sheet.png")).unwrap(), saved);
+    // Nor a file a step wrote into a folder it was given, or the script itself.
+    let mut steps = frame(0, "_sheet", "Short").to_vec();
+    steps.push(json!({"command": "export.add", "params": {"ids": [{"$ref": "f0"}]}}));
+    steps.push(json!({"command": "file.exportLayers", "params": {"ids": [{"$ref": "f0"}], "dir": "layers"}}));
+    script(&d, &steps);
+    let (ok, err) = cli(&d, &["run", "s.json", "--preview", "layers"]);
+    assert!(!ok && err.contains("would replace"), "{err}");
+    assert_eq!(files(&d.join("layers")), ["_sheet.png"]);
+    std::fs::create_dir_all(d.join("own")).unwrap();
+    std::fs::copy(d.join("s.json"), d.join("own/_sheet.png")).unwrap();
+    assert!(!cli(&d, &["run", "own/_sheet.png", "--preview", "own"]).0);
+    assert_eq!(files(&d.join("own")), ["_sheet.png"]);
 
     script(&d, &frame(0, "_sheet", "Short"));
     assert!(cli(&d, &["run", "s.json", "--out", "doc.figcraft"]).0);
