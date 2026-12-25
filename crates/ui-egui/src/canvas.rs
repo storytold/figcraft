@@ -1002,6 +1002,9 @@ fn describe_box([x0, y0, x1, y1]: [f64; 4]) -> String {
 }
 
 #[cfg(test)]
+mod alt_drop_tests;
+
+#[cfg(test)]
 mod builder_poly_tests;
 
 #[cfg(test)]

@@ -340,10 +340,14 @@ struct Known {
     /// still under way.
     asked: bool,
     pending: bool,
+    /// The pending dates were asked for ahead of the rest ([`Recents::refresh_first`]).
+    rushed: bool,
     /// The picture shown (an older one stays until a changed file's new one is in).
     shown: Option<Ready>,
     /// The picture being read, by the file's [`Stat::version`].
     wanted: Option<Option<(std::time::SystemTime, u64)>>,
+    /// The picture being read was asked for ahead of the rest ([`Recents::refresh_first`]).
+    wanted_rushed: bool,
     /// What the file is, read without its picture ([`Recents::discover_kind`]), and whether that
     /// was asked for.
     kind: Option<figcraft_doc::FileKind>,
@@ -364,6 +368,8 @@ pub struct Recents {
     /// the window gets the focus back.
     checked: f64,
     focused: bool,
+    /// Files whose pictures are in view now ([`Recents::refresh_first`]): read before the rest.
+    urgent: HashSet<String>,
 }
 
 /// How often the dates of the recent files in view are read again (seconds).
@@ -408,23 +414,71 @@ fn run(job: Job) -> Reply {
     }
 }
 
+/// The reader's work: what is in view now goes before what was queued earlier.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct Queue {
+    urgent: std::collections::VecDeque<Job>,
+    rest: std::collections::VecDeque<Job>,
+    /// The loader is gone: the thread ends.
+    closed: bool,
+    /// Nothing is read while this is set, so a test sees the order jobs are taken in.
+    #[cfg(test)]
+    held: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type Shared = std::sync::Arc<(std::sync::Mutex<Queue>, std::sync::Condvar)>;
+
+/// The next job, urgent ones first; `None` once the loader is gone.
+#[cfg(not(target_arch = "wasm32"))]
+fn next_job(queue: &Shared) -> Option<Job> {
+    let (lock, ready) = &**queue;
+    let mut q = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    loop {
+        #[cfg(test)]
+        let held = q.held && !q.closed;
+        #[cfg(not(test))]
+        let held = false;
+        if !held && let Some(job) = q.urgent.pop_front().or_else(|| q.rest.pop_front()) {
+            return Some(job);
+        }
+        if q.closed {
+            return None;
+        }
+        q = ready.wait(q).unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+}
+
 /// Reads files on a thread of its own (on the web, where there are no files to read, in place).
 struct Loader {
     #[cfg(not(target_arch = "wasm32"))]
-    thread: Option<(std::sync::mpsc::Sender<Job>, std::sync::mpsc::Receiver<Reply>)>,
+    thread: Option<(Shared, std::sync::mpsc::Receiver<Reply>)>,
     /// Replies read in place.
     done: Vec<Reply>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for Loader {
+    fn drop(&mut self) {
+        if let Some((queue, _)) = &self.thread {
+            let (lock, ready) = &**queue;
+            lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).closed = true;
+            ready.notify_all();
+        }
+    }
 }
 
 impl Loader {
     fn new(ctx: &egui::Context) -> Loader {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let (tx, jobs) = std::sync::mpsc::channel::<Job>();
+            let queue = Shared::default();
+            let jobs = queue.clone();
             let (done_tx, rx) = std::sync::mpsc::channel::<Reply>();
             let ctx = ctx.clone();
             let spawned = std::thread::Builder::new().name("figcraft-recents".into()).spawn(move || {
-                while let Ok(job) = jobs.recv() {
+                while let Some(job) = next_job(&jobs) {
                     let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(job)));
                     if let Ok(reply) = reply
                         && done_tx.send(reply).is_err()
@@ -435,7 +489,7 @@ impl Loader {
                 }
             });
             let thread = match spawned {
-                Ok(_) => Some((tx, rx)),
+                Ok(_) => Some((queue, rx)),
                 Err(e) => {
                     log::warn!("recent files: no reader thread ({e}); reading in place");
                     None
@@ -450,15 +504,21 @@ impl Loader {
         }
     }
 
-    fn submit(&mut self, job: Job) {
+    /// Queue `job`; an `urgent` one goes before everything queued that isn't.
+    fn submit(&mut self, job: Job, urgent: bool) {
         #[cfg(not(target_arch = "wasm32"))]
-        let job = match &self.thread {
-            Some((tx, _)) => match tx.send(job) {
-                Ok(()) => return,
-                Err(std::sync::mpsc::SendError(job)) => job,
-            },
-            None => job,
-        };
+        if let Some((queue, _)) = &self.thread {
+            let (lock, ready) = &**queue;
+            let mut q = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if urgent {
+                q.urgent.push_back(job)
+            } else {
+                q.rest.push_back(job)
+            }
+            ready.notify_one();
+            return;
+        }
+        let _ = urgent;
         self.done.push(run(job));
     }
 
@@ -471,12 +531,59 @@ impl Loader {
         };
         out
     }
+
+    /// Move the waiting read of `path`'s picture (at `version`) ahead of everything that isn't
+    /// urgent. One already being read, or read in place, is left as it is.
+    fn rush_preview(&mut self, path: &str, version: Option<(std::time::SystemTime, u64)>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((queue, _)) = &self.thread {
+            let (lock, _) = &**queue;
+            let mut q = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let at = q.rest.iter().position(|j| matches!(j, Job::Preview(p, v) if p == path && *v == version));
+            if let Some(job) = at.and_then(|i| q.rest.remove(i)) {
+                q.urgent.push_back(job);
+            }
+        }
+        let _ = (path, version);
+    }
+
+    /// How many jobs wait that `which` picks out.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    fn waiting(&self, which: impl Fn(&Job) -> bool) -> usize {
+        let Some((queue, _)) = &self.thread else { return 0 };
+        let q = queue.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        q.urgent.iter().chain(&q.rest).filter(|j| which(j)).count()
+    }
+
+    /// Stop or resume reading ([`Queue::held`]).
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    fn hold(&self, on: bool) {
+        if let Some((queue, _)) = &self.thread {
+            let (lock, ready) = &**queue;
+            lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).held = on;
+            ready.notify_all();
+        }
+    }
 }
 
 impl Recents {
     /// Take in what the reader found, forget files no longer listed, and ask for the dates of
     /// files not looked at since the recent files came into view. `time`: the input time.
     pub(crate) fn refresh(&mut self, ctx: &egui::Context, paths: &[String], time: f64) {
+        self.refresh_first(ctx, &[], paths, time);
+    }
+
+    /// [`Recents::refresh`] for `first` and `paths`, where `first` (pictures in view) are read
+    /// before anything already waiting to be read.
+    pub(crate) fn refresh_first(&mut self, ctx: &egui::Context, first: &[String], paths: &[String], time: f64) {
+        self.urgent = first.iter().cloned().collect();
+        let joined: Vec<String>;
+        let paths: &[String] = if first.is_empty() {
+            paths
+        } else {
+            joined = first.iter().chain(paths).cloned().collect();
+            &joined
+        };
         let pass = ctx.cumulative_pass_nr();
         let (focused, refocused) = ctx.input(|i| (i.focused, i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true)))));
         let back = pass > self.drawn.saturating_add(1) || refocused || (focused && !self.focused);
@@ -494,6 +601,7 @@ impl Recents {
                     if let Some(k) = self.files.get_mut(&path) {
                         k.stat = Some(stat);
                         k.pending = false;
+                        k.rushed = false;
                     }
                 }
                 Reply::Preview(path, version, preview) => {
@@ -510,6 +618,7 @@ impl Recents {
                         let arrived = if k.shown.is_some() { f64::NEG_INFINITY } else { time };
                         k.shown = Some(Ready { version, page, texture, kind: preview.kind, arrived });
                         k.wanted = None;
+                        k.wanted_rushed = false;
                     }
                 }
                 Reply::Kind(path, kind) => {
@@ -527,10 +636,13 @@ impl Recents {
         }
         for p in paths {
             let k = self.files.entry(p.clone()).or_default();
-            if !k.pending && !k.asked {
+            let urgent = self.urgent.contains(p);
+            // A file come into view while its dates wait behind others is asked for again, first.
+            if (!k.pending && !k.asked) || (urgent && k.pending && !k.rushed) {
                 k.pending = true;
                 k.asked = true;
-                loader.submit(Job::Stat(p.clone()));
+                k.rushed = urgent;
+                loader.submit(Job::Stat(p.clone()), urgent);
             }
         }
     }
@@ -541,16 +653,30 @@ impl Recents {
     pub(crate) fn picture(&mut self, path: &str, visible: bool, time: f64) -> Option<(Option<Color32>, Option<egui::TextureHandle>, f32)> {
         let k = self.files.get_mut(path)?;
         let stat = k.stat.filter(|s| s.exists)?;
-        let current = k.shown.as_ref().is_some_and(|r| r.version == stat.version) || k.wanted == Some(stat.version);
+        let shown = k.shown.as_ref().is_some_and(|r| r.version == stat.version);
+        let queued = k.wanted == Some(stat.version);
+        let urgent = self.urgent.contains(path);
         if visible
-            && !current
+            && !shown
             && let Some(loader) = self.loader.as_mut()
         {
-            loader.submit(Job::Preview(path.to_string(), stat.version));
-            k.wanted = Some(stat.version);
+            if !queued {
+                loader.submit(Job::Preview(path.to_string(), stat.version), urgent);
+                k.wanted = Some(stat.version);
+                k.wanted_rushed = urgent;
+            } else if urgent && !k.wanted_rushed {
+                // Waiting behind others while it is now wanted first: the same read, moved ahead.
+                loader.rush_preview(path, stat.version);
+                k.wanted_rushed = true;
+            }
         }
         let r = k.shown.as_ref()?;
         Some((r.page, r.texture.clone(), (((time - r.arrived) / FADE_SECS) as f32).clamp(0.0, 1.0)))
+    }
+
+    /// Whether `path` was found missing when its dates were last read.
+    pub(crate) fn missing(&self, path: &str) -> bool {
+        self.files.get(path).and_then(|k| k.stat).is_some_and(|s| !s.exists)
     }
 
     /// What `path` is, once its picture or a read of its own ([`Recents::discover_kind`]) says.
@@ -571,7 +697,7 @@ impl Recents {
         if !Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("figcraft")) {
             k.kind = Some(figcraft_doc::FileKind::Design);
         } else if let Some(loader) = self.loader.as_mut() {
-            loader.submit(Job::Kind(path.to_string()));
+            loader.submit(Job::Kind(path.to_string()), false);
         }
     }
 
@@ -987,6 +1113,28 @@ struct CardPaint<'a> {
     favorite: bool,
 }
 
+/// A file's picture ([`Recents::picture`]) in `area`: its page colour filling it, its thumbnail
+/// fitted inside, both at `alpha` while fading in.
+pub(crate) fn paint_picture(
+    p: &egui::Painter,
+    area: Rect,
+    radius: CornerRadius,
+    page: Option<Color32>,
+    texture: Option<&egui::TextureHandle>,
+    alpha: f32,
+) {
+    if let Some(page) = page {
+        p.rect_filled(area, radius, page.gamma_multiply(alpha));
+    }
+    if let Some(texture) = texture {
+        let size = texture.size_vec2();
+        let inner = area.shrink(area.height() * 0.05);
+        let fit = (inner.width() / size.x.max(1.0)).min(inner.height() / size.y.max(1.0));
+        let image = Rect::from_center_size(inner.center(), size * fit);
+        p.image(texture.id(), image, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE.gamma_multiply(alpha));
+    }
+}
+
 fn card(paint: CardPaint<'_>) {
     let CardPaint { ui, tokens: t, rect, picture_h, response: resp, selected, file, stat, picture, alpha, now, favorite } = paint;
     let p = ui.painter();
@@ -996,16 +1144,7 @@ fn card(paint: CardPaint<'_>) {
     p.rect_filled(area, top, t.canvas);
     match picture {
         Some((page, texture, _)) if stat.exists && (page.is_some() || texture.is_some()) => {
-            if let Some(page) = page {
-                p.rect_filled(area, top, page.gamma_multiply(alpha));
-            }
-            if let Some(texture) = texture {
-                let size = texture.size_vec2();
-                let inner = area.shrink(area.height() * 0.05);
-                let fit = (inner.width() / size.x.max(1.0)).min(inner.height() / size.y.max(1.0));
-                let image = Rect::from_center_size(inner.center(), size * fit);
-                p.image(texture.id(), image, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE.gamma_multiply(alpha));
-            }
+            paint_picture(p, area, top, page, texture.as_ref(), alpha)
         }
         // Being read: the empty area, the picture fades in.
         None if stat.exists => {}
@@ -1204,6 +1343,87 @@ pub(crate) fn type_label(file: &Shown) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The reader's order of work (it has a thread of its own only off the web).
+    #[cfg(not(target_arch = "wasm32"))]
+    mod reader {
+        use super::super::*;
+
+        /// A file in a fresh temporary folder, and paths of files that aren't there beside it.
+        fn files(tag: &str, n: usize) -> (std::path::PathBuf, String, Vec<String>) {
+            let dir = std::env::temp_dir().join(format!("figcraft-recents-{tag}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let seen = dir.join("seen.figcraft");
+            std::fs::write(&seen, b"not a real file").unwrap();
+            let seen = seen.to_string_lossy().into_owned();
+            let backlog = (0..n).map(|i| dir.join(format!("gone-{i}.figcraft")).to_string_lossy().into_owned()).collect();
+            (dir, seen, backlog)
+        }
+
+        /// How many replies the reader sends before the first one `wanted` picks out.
+        fn replies_before(r: &mut Recents, wanted: impl Fn(&Reply) -> bool) -> usize {
+            let loader = r.loader.as_mut().expect("a reader");
+            let start = std::time::Instant::now();
+            let mut before = 0;
+            loop {
+                for reply in loader.poll() {
+                    if wanted(&reply) {
+                        return before;
+                    }
+                    before += 1;
+                }
+                assert!(start.elapsed() < std::time::Duration::from_secs(60), "never read ({before} others)");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+
+        /// A file come into view is read ahead of others already waiting to be read (a folder card's
+        /// pictures on a page that listed the whole library first).
+        #[test]
+        fn a_file_in_view_is_read_before_a_backlog() {
+            let (dir, seen, backlog) = files("backlog", 2_000);
+            let ctx = egui::Context::default();
+            let mut r = Recents::default();
+            r.refresh(&ctx, &[], 0.0);
+            // Held while the work is queued, so the order it is taken in is what is measured.
+            r.loader.as_ref().expect("a reader").hold(true);
+            r.refresh(&ctx, &backlog, 0.0);
+            r.refresh_first(&ctx, std::slice::from_ref(&seen), &backlog, 0.0);
+            r.loader.as_ref().expect("a reader").hold(false);
+            let before = replies_before(&mut r, |reply| matches!(reply, Reply::Stat(p, _) if *p == seen));
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(before, 0, "read after {before} of the {} waiting", backlog.len());
+        }
+
+        /// A picture already waiting behind other reads (asked for by a file card) is moved ahead of
+        /// them once a folder card in view wants it too.
+        #[test]
+        fn a_waiting_picture_is_moved_ahead_when_in_view() {
+            let (dir, seen, backlog) = files("rush", 2_000);
+            let ctx = egui::Context::default();
+            let mut r = Recents::default();
+            let start = std::time::Instant::now();
+            while r.files.get(&seen).and_then(|k| k.stat).is_none() {
+                assert!(start.elapsed() < std::time::Duration::from_secs(30), "never read");
+                r.refresh(&ctx, std::slice::from_ref(&seen), 0.0);
+            }
+            let mut all = vec![seen.clone()];
+            all.extend(backlog);
+            r.loader.as_ref().expect("a reader").hold(true);
+            // Its picture is asked for after the backlog, in the ordinary order; then it comes into view.
+            r.refresh(&ctx, &all, 0.0);
+            let _ = r.picture(&seen, true, 0.0);
+            r.refresh_first(&ctx, std::slice::from_ref(&seen), &all, 0.0);
+            let _ = r.picture(&seen, true, 0.0);
+            // Moved, not asked for twice: the picture is decoded once.
+            let reads = r.loader.as_ref().expect("a reader").waiting(|j| matches!(j, Job::Preview(p, _) if *p == seen));
+            assert_eq!(reads, 1);
+            r.loader.as_ref().expect("a reader").hold(false);
+            let before = replies_before(&mut r, |reply| matches!(reply, Reply::Preview(p, _, _) if *p == seen));
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(before, 0, "read after {before} of the {} waiting", all.len() - 1);
+        }
+    }
 
     /// `date` keeps the exact "Mon D, YYYY" (UTC) output the hand-rolled days-from-civil code
     /// produced. With no catalog loaded the month and format strings pass through in English.

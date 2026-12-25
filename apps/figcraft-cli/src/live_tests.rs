@@ -120,6 +120,56 @@ fn options(dir: &Path, allowed: bool) -> Options {
     }
 }
 
+#[test]
+fn resource_discovery_never_starts_the_app_but_a_tool_can() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = folder("discovery");
+    let mut o = options(&dir, true);
+    o.when_closed = Some(WhenAppClosed::Launch);
+    let starts = Arc::new(AtomicUsize::new(0));
+    let count = starts.clone();
+    o.launch = Some(Box::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        Err("test launcher".into())
+    }));
+    let mut server = figcraft_mcp::Server::new(Box::new(LiveBackend::new(o)));
+    let mut request = |method: &str, params: Value| {
+        let reply = server.handle(json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})).unwrap();
+        assert!(reply.get("error").is_none(), "{reply}");
+        reply["result"].clone()
+    };
+    request("initialize", json!({}));
+    let list = request("resources/list", json!({}));
+    assert!(list["resources"].as_array().unwrap().iter().any(|r| r["uri"] == figcraft_mcp::DOC_URI));
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+    request("tools/call", json!({"name": "design_documents", "arguments": {}}));
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+
+    // A window can appear while the client stays connected. Discovery sees it immediately.
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    publish(&dir, window_of(TOKEN, &dir, Probe::Answers, ran.clone()), TOKEN);
+    request("resources/list", json!({}));
+    assert_eq!(*ran.lock().unwrap(), ["document.inspect"]);
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn discovery_uses_an_existing_headless_document_without_starting_one() {
+    let dir = folder("headless-discovery");
+    let mut o = options(&dir, true);
+    o.when_closed = Some(WhenAppClosed::Headless);
+    let mut backend = LiveBackend::new(o);
+    assert!(backend.list_design_documents().unwrap().is_empty());
+    assert!(backend.live.current().is_none(), "listing must not pin the route");
+    let layer = json!({"type": "document", "name": "Spacing", "markdown": "8 px steps"});
+    backend.call("engine.execute", json!({"command": "node.create", "params": layer})).unwrap();
+    let docs = backend.list_design_documents().unwrap();
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs[0].markdown, "8 px steps");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // With the launcher's switch on and the app accepting agents, a call goes to the open window, with
 // the token from the app's token file.
 #[test]
@@ -152,7 +202,10 @@ fn a_window_with_folders_outside_the_roots_gets_no_call() {
         LiveBackend::new(o)
     };
     for window in [&outside, &dir] {
-        let error = backend(window).call("document.inspect", json!({})).unwrap_err();
+        let mut b = backend(window);
+        let error = b.list_design_documents().unwrap_err();
+        assert!(error.contains("outside the folders `figcraft-cli mcp` was given"), "{error}");
+        let error = b.call("document.inspect", json!({})).unwrap_err();
         assert!(error.contains("outside the folders `figcraft-cli mcp` was given"), "{error}");
     }
     let reply = backend(&inside).call("document.inspect", json!({})).unwrap();

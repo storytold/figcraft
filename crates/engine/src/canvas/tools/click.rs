@@ -79,6 +79,19 @@ impl Session {
         if self.tool.tool == ToolId::Pen {
             return self.pen_double_click(ev);
         }
+        // A quick Shift or Cmd/Ctrl click on a cell of the selected table still picks cells: it is a
+        // press (sent here when it came along with the double-click) and a release, as its press
+        // was a plain one.
+        if self.table_press_missed(ev) {
+            self.pointer(&PointerEvent { kind: super::PointerKind::Down, ..ev.clone() })?;
+            // The press began something else (a border's resize): its release ends it.
+            if !self.table_picks_on_release(ev) {
+                return self.up(ev);
+            }
+        }
+        if self.table_picks_on_release(ev) {
+            return self.up(&PointerEvent { shift: false, cmd: false, ctrl: false, ..ev.clone() });
+        }
         let edits = !self.tool.dev_mode;
         // A frame's or section's name label: rename it there (the canvas puts a field over it).
         // Labels come before widgets, as on a press; the second press began a move: undo it.
@@ -444,8 +457,11 @@ impl Session {
         }
         d.insert(n, parent, index)?;
         d.remove(path)?;
+        // Settled as an edit leaves it, so another's edit meanwhile tells apart an edit of it.
+        crate::normalize(d, &doc);
         ds.selection = vec![id];
         textedit::begin(self, id, Some(0), true)?;
+        textedit::took_place_of(self, path, doc)?;
         if !self.prefs.keep_tool {
             self.tool.tool = ToolId::Move;
         }
