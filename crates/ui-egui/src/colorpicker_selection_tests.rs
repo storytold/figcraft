@@ -565,3 +565,40 @@ fn scrubbing_a_field_hides_the_selections_frame_until_let_go() {
     u.button(to, false);
     assert!(painted_around(&u.frame_output(vec![]), area, accent) > 0, "letting go brings the frame back");
 }
+
+#[test]
+fn kept_color_picker_follows_the_selected_paint_and_waits_without_a_target() {
+    let (mut u, a, b) = two();
+    u.app.session.execute("pref.keepColorPickerOpen", &json!({"on": true})).unwrap();
+    let paint = |id| PickerTarget::Paint { fills: true, index: 0, ids: vec![id] };
+    u.app.open_picker(paint(a), None);
+    u.frame(vec![]);
+    u.frame(vec![]);
+    let at = u.app.to_screen(50.0, 10.0);
+    u.button(at, true);
+    u.button(at, false);
+    u.frame(vec![]);
+    assert_eq!(u.app.ui.picker, Some(paint(b)));
+    u.app.run("select.none", json!({}));
+    u.frame(vec![]);
+    assert!(u.app.ui.picker_popover.is_some(), "the window waits for a new selection");
+    assert!(!matches!(u.app.ui.picker, Some(PickerTarget::Paint { .. })), "no stale paint target");
+    u.app.run("select.set", json!({"ids": [a]}));
+    u.frame(vec![]);
+    assert_eq!(u.app.ui.picker, Some(paint(a)));
+    crate::shortcut_keys_tests::press(&mut u, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(u.app.ui.picker.is_none());
+    assert_eq!(u.app.session.selection(), vec![a], "Escape closes the picker first");
+}
+
+#[test]
+fn a_kept_picker_does_not_follow_the_same_layer_id_into_another_tab() {
+    let (mut u, a, _) = two();
+    u.app.session.execute("pref.keepColorPickerOpen", &json!({"on": true})).unwrap();
+    u.app.open_picker(PickerTarget::Paint { fills: true, index: 0, ids: vec![a] }, None);
+    u.frame(vec![]);
+    u.app.run("file.new", json!({}));
+    assert_eq!(rect(&mut u.app.session, 10.0), a);
+    u.frame(vec![]);
+    assert!(u.app.ui.picker.is_none());
+}
