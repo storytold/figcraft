@@ -3,6 +3,8 @@
 //! theme toggle, carries a dot while some are unread and opens the list; closing the list marks
 //! them read.
 
+use crate::controls::EditorUi as _;
+use craft_ui::contract::Show as _;
 use std::collections::VecDeque;
 
 use egui::{Rect, Sense, Ui, Vec2, pos2, vec2};
@@ -135,7 +137,7 @@ fn list(app: &mut FigApp, ctx: &egui::Context, t: &Tokens, anchor: Rect) {
     let mut copy = None;
     let close = pop.show(ctx, Open::At(at), Hold { rects: &[anchor], escape: false }, |ui| {
         if notices.list.is_empty() {
-            ui.label(egui::RichText::new(tr("No notifications")).color(t.text_secondary));
+            ui.caption(egui::RichText::new(tr("No notifications")).color(t.text_secondary));
             return;
         }
         egui::ScrollArea::vertical().max_height(LIST_HEIGHT).auto_shrink([false, true]).show(ui, |ui| {
@@ -174,10 +176,10 @@ fn row(ui: &mut Ui, t: &Tokens, i: usize, n: &Notice) -> bool {
             }
             ui.vertical(|ui| {
                 ui.set_width(WIDTH - 2.0 * 12.0 - 8.0 - 12.0);
-                ui.add(egui::Label::new(egui::RichText::new(&n.text).font(regular(12.0)).color(t.text)).selectable(true).wrap());
+                craft_ui::text::SelectableText::new(tr("Message"), &n.text).multiline().show(ui);
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(crate::canvas::comments::ago_long(n.at)).font(regular(11.0)).color(t.text_secondary));
-                    copy = ui.link(egui::RichText::new(tr("Copy")).font(regular(11.0))).clicked();
+                    ui.caption(egui::RichText::new(crate::canvas::comments::ago_long(n.at)).font(regular(11.0)).color(t.text_secondary));
+                    copy = ui.link_action(egui::RichText::new(tr("Copy")).font(regular(11.0))).clicked();
                 });
             });
         });

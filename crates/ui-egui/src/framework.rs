@@ -17,7 +17,7 @@ use craft_host::{AppInfo, Host};
 use craft_keymap::{Chord, Mods, Overrides};
 use craft_ui::fonts::{I18nScripts, SystemFonts, UiFonts};
 use craft_ui::runtime::commands::{CommandInput, CommandSet as _, NavCommand, QuitCommand};
-use craft_ui::runtime::env::{RootEnv, Scale};
+use craft_ui::runtime::env::Scale;
 use craft_ui::runtime::focus::{EditSet, KeepKeys, KeyUse};
 use craft_ui::runtime::frame::{FrameInput, FrameOutput};
 use craft_ui::runtime::keys::{Intent, with_window_intents};
@@ -107,13 +107,6 @@ fn command_overrides() -> Arc<Overrides> {
         .clone()
 }
 
-/// The root values every frame starts from, made once: the runtime caches the theme it resolves for a root by its
-/// sizes' allocation, so a new `RootEnv` each frame resolved the whole theme again in every pass (#2778).
-fn base_root() -> RootEnv {
-    static ROOT: OnceLock<RootEnv> = OnceLock::new();
-    ROOT.get_or_init(RootEnv::new).clone()
-}
-
 /// The Alt+digit chords the keymap in force binds: the default panel keys (Alt+1 Layers and the rest) the user left
 /// alone and any they gave a command themselves. On Windows and Linux the runtime's Alt+numpad code entry takes every
 /// Alt+digit a canvas does not claim. Worked out again only when the user's keys change: their bindings are interned
@@ -158,7 +151,7 @@ impl FigApp {
     /// gathered since the last frame and gives the coming passes the root values (theme mode, interface scale and
     /// direction).
     pub fn before_input(&mut self, ctx: &egui::Context) {
-        embed::before_input(ctx, |output| self.frame_input(output));
+        embed::before_input(ctx, |output| self.frame_input(ctx, output));
     }
 
     /// The root values of this frame. FigCraft registers no commands with the runtime and lets it toggle no chrome, so
@@ -166,10 +159,12 @@ impl FigApp {
     /// ([`crate::ui_scale::plan`], recorded by its last pass): the runtime is the one writer of egui's zoom factor. A
     /// Ctrl+wheel stays a wheel event: FigCraft's canvas reads it itself (Preferences ▸ Scroll wheel zoom swaps it with
     /// the plain wheel).
-    fn frame_input(&mut self, _output: FrameOutput) -> FrameInput {
-        let mode = if self.ui.dark { craft_theme::Mode::Dark } else { craft_theme::Mode::Light };
+    fn frame_input(&mut self, ctx: &egui::Context, _output: FrameOutput) -> FrameInput {
         let direction = if self.ui.mirrored { craft_i18n::Direction::Rtl } else { craft_i18n::Direction::Ltr };
-        let root = base_root().mode(mode).scale(Scale::new(self.ui.ui_scale.zoom)).direction(direction).ctrl_wheel_pinch(false);
+        let root = crate::controls::palette::environment(ctx, self.ui.dark, crate::theme::accent_color(&self.session.prefs.accent))
+            .scale(Scale::new(self.ui.ui_scale.zoom))
+            .direction(direction)
+            .ctrl_wheel_pinch(false);
         FrameInput::new(root).commands(CommandInput::new().overrides(command_overrides())).host(Arc::clone(&self.framework_host))
     }
 

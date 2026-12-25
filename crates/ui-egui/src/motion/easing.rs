@@ -3,6 +3,7 @@
 //! Lists the preset curves and applies the chosen one to the selected keyframe (the segment's
 //! start), so the interpolation of that segment changes immediately.
 
+use crate::controls::EditorUi as _;
 use egui::{Align2, CornerRadius, Layout, Rect, RichText, Sense, Shape, Stroke, Ui, UiBuilder, pos2, vec2};
 use figcraft_doc::NodeId;
 use figcraft_doc::anim::motion::{
@@ -22,7 +23,7 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui, rect: Rect, t: &Tokens) {
     egui::ScrollArea::vertical().id_salt("motion_easing").auto_shrink([false, false]).show(ui, |ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
         let Some(k) = app.ui.motion.selected else {
-            ui.label(RichText::new(tr("Select a segment")).font(regular(11.0)).color(t.text_tertiary));
+            ui.caption(RichText::new(tr("Select a segment")).font(regular(11.0)).color(t.text_tertiary));
             return;
         };
         let current = easing_of(app, k);

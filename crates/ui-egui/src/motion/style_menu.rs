@@ -3,6 +3,7 @@
 //! Picking one links the open clip to it (a library's is copied in, linked); Detach style unlinks
 //! the clip and keeps its values.
 
+use crate::controls::EditorUi as _;
 use egui::{Color32, CornerRadius, Painter, Rect, RichText, Shape, Ui, pos2, vec2};
 use figcraft_doc::anim::motion::{Clip, ClipDirection, ClipKind, ClipMode, ClipStyle};
 use figcraft_doc::{Document, NodeId, StyleKind};
@@ -126,7 +127,7 @@ pub(crate) fn dropdown(ui: &mut Ui, styles: &Styles, still: bool) -> Option<Pick
     menu_popup(&resp).show(|ui| {
         let t = Tokens::get(ui.ctx());
         if styles.entries.is_empty() {
-            ui.label(RichText::new(tr("No styles yet.")).font(regular(11.0)).color(t.text_secondary));
+            ui.caption(RichText::new(tr("No styles yet.")).font(regular(11.0)).color(t.text_secondary));
         }
         let now = ui.input(|i| i.time) * 1000.0;
         let grouped = styles.entries.iter().any(|e| e.library.is_some());
@@ -134,7 +135,7 @@ pub(crate) fn dropdown(ui: &mut Ui, styles: &Styles, still: bool) -> Option<Pick
         for (i, e) in styles.entries.iter().enumerate() {
             let g = e.library.as_ref().map(|l| l.1.as_str());
             if grouped && (i == 0 || g != group) {
-                ui.label(RichText::new(g.unwrap_or(tr("This file"))).font(regular(10.0)).color(t.text_secondary));
+                ui.caption(RichText::new(g.unwrap_or(tr("This file"))).font(regular(10.0)).color(t.text_secondary));
             }
             group = g;
             let on = styles.current == Some(i);
@@ -149,7 +150,7 @@ pub(crate) fn dropdown(ui: &mut Ui, styles: &Styles, still: bool) -> Option<Pick
             }
         }
         if styles.linked.is_some() {
-            ui.separator();
+            ui.rule();
             if menu_item(ui, tr("Detach style"), "") {
                 pick = Some(Pick::Detach);
                 ui.close();

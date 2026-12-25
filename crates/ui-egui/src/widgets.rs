@@ -1,6 +1,7 @@
 //! Figma-style compact controls: number fields with scrub labels, text fields, dropdowns,
 //! segmented buttons, colour swatches and section headers.
 
+use crate::controls::EditorUi as _;
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
 use crate::a11y::{self, Tip};
@@ -2131,7 +2132,7 @@ pub fn button(ui: &mut Ui, label: &str, primary: bool, enabled: bool) -> Respons
 
 /// Text in a row.
 pub fn label(ui: &mut Ui, text: &str, color: Color32) {
-    ui.label(egui::RichText::new(text).font(regular(11.0)).color(color));
+    ui.caption(egui::RichText::new(text).font(regular(11.0)).color(color));
 }
 
 /// Text shown in `rect` that turns into an editor on click (or when its editor has focus, e.g.
@@ -2309,7 +2310,7 @@ pub fn setting_row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
 /// A short secondary note (an empty list's hint) that wraps inside the panel's side padding.
 pub fn note(ui: &mut Ui, text: &str, color: Color32) {
     egui::Frame::NONE.inner_margin(egui::Margin::symmetric(PAD as i8, 6)).show(ui, |ui| {
-        ui.add(egui::Label::new(egui::RichText::new(text).font(regular(11.0)).color(color)).wrap());
+        ui.add(crate::controls::Caption::new(egui::RichText::new(text).font(regular(11.0)).color(color)).wrap());
     });
 }
 

@@ -2,6 +2,7 @@ use super::{
     Align2, Context, CornerRadius, ExportFormat, ExportSetting, ExportSize, FigApp, Path, RichText, Sense, Stroke, Tokens, Value, export_files,
     export_jobs, export_layers, exportable_layers, json, regular, save_one, suggested_name, tr, tr_noop, trf, trn, vec2, window,
 };
+use crate::controls::EditorUi as _;
 
 /// A `.fig` Save as result is an export; only native saves report that the document was saved
 /// (and when its font record may be incomplete).
@@ -159,7 +160,7 @@ pub(super) fn export_dialog(app: &mut FigApp, ctx: &Context) {
         super::scrolling_body(ui, |ui| {
             ui.set_width(320.0);
             let caption = |ui: &mut egui::Ui, s: &str| {
-                ui.label(RichText::new(s).font(regular(11.0)).color(t.text_secondary));
+                ui.caption(RichText::new(s).font(regular(11.0)).color(t.text_secondary));
             };
             let divider = |ui: &mut egui::Ui| {
                 ui.add_space(10.0);
@@ -184,7 +185,7 @@ pub(super) fn export_dialog(app: &mut FigApp, ctx: &Context) {
                 caption(ui, tr("With the layers' export settings"));
                 const SHOWN: usize = 6;
                 for j in jobs.iter().take(SHOWN) {
-                    ui.label(RichText::new(&j.file).font(regular(12.0)).color(t.text));
+                    ui.caption(RichText::new(&j.file).font(regular(12.0)).color(t.text));
                 }
                 if jobs.len() > SHOWN {
                     caption(ui, &trn("and {n} more", jobs.len() - SHOWN, &[]));

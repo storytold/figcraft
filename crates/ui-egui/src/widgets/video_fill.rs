@@ -3,6 +3,7 @@
 //! document, its undo history and the file don't change, and the preview ends when the picker
 //! closes or shows another paint.
 
+use crate::controls::EditorUi as _;
 use std::sync::Arc;
 
 use egui::Ui;
@@ -164,14 +165,13 @@ pub(crate) fn controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, img
         ui.spacing_mut().slider_width = (ui.available_width() - text_w - 16.0 - ui.spacing().item_spacing.x * 2.0).max(40.0);
         let mut v = at;
         let name = tr("Video position");
-        let r = ui.add(egui::Slider::new(&mut v, 0.0..=total).show_value(false)).on_hover_text(name);
-        r.widget_info(|| egui::WidgetInfo::slider(true, v, name));
+        let r = crate::controls::track(ui, name, &mut v, 0.0..=total).on_hover_text(name);
         if r.changed() {
             p.at = v.clamp(0.0, total);
             p.since = playing.then_some(now);
             at = p.at;
         }
-        ui.label(egui::RichText::new(readout).font(font).color(t.text_secondary));
+        ui.caption(egui::RichText::new(readout).font(font).color(t.text_secondary));
     });
     // The canvas shows the still first frame until the preview moves off it.
     let moved = playing || at > 0.0;

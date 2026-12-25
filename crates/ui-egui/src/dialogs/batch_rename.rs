@@ -1,4 +1,5 @@
 use super::{Context, FigApp, NodeId, RichText, Tokens, json, tr, trn, window};
+use crate::controls::EditorUi as _;
 
 /// The Rename layers dialog's fields.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -60,7 +61,7 @@ pub(super) fn batch_rename_dialog(app: &mut FigApp, ctx: &Context) {
     let mut apply = false;
     window(tr("Rename layers"), ctx).id(egui::Id::unique("Rename layers")).open(&mut open).show(ctx, |ui| {
         ui.set_width(320.0);
-        ui.label(RichText::new(trn("{n} layers", n, &[])).color(t.text_secondary));
+        ui.caption(RichText::new(trn("{n} layers", n, &[])).color(t.text_secondary));
         ui.add_space(6.0);
         let r = ui.add(egui::TextEdit::singleline(&mut b.find).hint_text(tr("Match (empty: the whole name)")).desired_width(300.0));
         crate::widgets::select_all_on_focus(ui, &r, &b.find);
@@ -71,31 +72,31 @@ pub(super) fn batch_rename_dialog(app: &mut FigApp, ctx: &Context) {
         crate::widgets::select_all_on_focus(ui, &to, &b.to);
         ui.horizontal(|ui| {
             for (label, code) in [(tr("Current name"), "$&"), (tr("Number ↑"), "$n"), (tr("Number ↓"), "$N")] {
-                if ui.button(label).clicked() {
+                if ui.action(label).clicked() {
                     b.to.push_str(code);
                     to.request_focus();
                 }
             }
         });
         ui.horizontal(|ui| {
-            ui.label(tr("Start ascending from / stop descending at"));
-            ui.add(egui::DragValue::new(&mut b.start).range(0..=1_000_000));
+            ui.caption(tr("Start ascending from / stop descending at"));
+            crate::controls::number(ui, tr("Start ascending from / stop descending at"), &mut b.start, 0..=1_000_000, 1.0);
         });
         ui.add_space(8.0);
         match &rename {
             Err(e) => {
-                ui.label(RichText::new(e).color(t.danger));
+                ui.caption(RichText::new(e).color(t.danger));
             }
             Ok(_) => {
                 for (old, new) in &preview {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(old).color(t.text_secondary));
-                        ui.label("→");
-                        ui.label(new);
+                        ui.caption(RichText::new(old).color(t.text_secondary));
+                        ui.caption("→");
+                        ui.caption(new);
                     });
                 }
                 if ready && n > PREVIEW_ROWS {
-                    ui.label(RichText::new(trn("and {n} more", n - PREVIEW_ROWS, &[])).color(t.text_secondary));
+                    ui.caption(RichText::new(trn("and {n} more", n - PREVIEW_ROWS, &[])).color(t.text_secondary));
                 }
             }
         }

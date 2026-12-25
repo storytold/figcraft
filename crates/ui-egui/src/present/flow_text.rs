@@ -3,6 +3,7 @@
 //! presentation lists its flows so participant instructions stay readable. Any other shows exactly
 //! as written, as every description did before it could be formatted.
 
+use crate::controls::EditorUi as _;
 use egui::{Color32, FontId, RichText, TextWrapMode, Ui};
 use figcraft_doc::proto::Flow;
 use figcraft_doc::{MdBlock, MdInline, MdStyle, md_blocks, md_inline};
@@ -113,7 +114,7 @@ pub(super) fn flow_description(ui: &mut Ui, f: &Flow, size: f32, color: Color32)
     // Menus keep their text on one line; instructions wrap to the menu's width.
     ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
     if !f.formatted {
-        ui.label(RichText::new(f.description.trim()).font(regular(size)).color(color));
+        ui.caption(RichText::new(f.description.trim()).font(regular(size)).color(color));
         return None;
     }
     let link_color = Tokens::get(ui.ctx()).accent_text;
@@ -123,7 +124,7 @@ pub(super) fn flow_description(ui: &mut Ui, f: &Flow, size: f32, color: Color32)
             ui.spacing_mut().item_spacing.x = 0.0;
             ui.add_space(f32::from(line.level) * size * 1.5);
             if !line.marker.is_empty() {
-                ui.label(RichText::new(format!("{} ", line.marker)).font(regular(size)).color(color));
+                ui.caption(RichText::new(format!("{} ", line.marker)).font(regular(size)).color(color));
             }
             // Wrapped lines of a list item hang under its text, not its marker.
             ui.horizontal_wrapped(|ui| {
@@ -142,12 +143,12 @@ pub(super) fn flow_description(ui: &mut Ui, f: &Flow, size: f32, color: Color32)
                     match run.link {
                         // Underlined, so colour is not the only sign of a link.
                         Some(url) => {
-                            if ui.link(text.color(link_color).underline()).on_hover_text(url.as_str()).clicked() {
+                            if ui.link_action(text.color(link_color).underline()).on_hover_text(url.as_str()).clicked() {
                                 clicked = Some(url);
                             }
                         }
                         None => {
-                            ui.label(text);
+                            ui.caption(text);
                         }
                     }
                 }

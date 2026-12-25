@@ -8,6 +8,7 @@
 //! (once a drag or a text preview is over), so bound layers leave it. It opens from the Design
 //! panel with nothing selected.
 
+use crate::controls::EditorUi as _;
 use std::sync::{Arc, Weak};
 
 use egui::{Align2, Id, RichText, Sense, pos2, vec2};
@@ -218,16 +219,16 @@ fn body(ui: &mut egui::Ui, t: &Tokens, shown: &mut Shown) -> Act {
     ui.set_width(380.0);
     let focus = std::mem::take(&mut shown.focus);
     if shown.stale {
-        ui.label(RichText::new(tr("Waiting for the edit to finish…")).color(t.text_secondary).font(regular(11.0)));
+        ui.caption(RichText::new(tr("Waiting for the edit to finish…")).color(t.text_secondary).font(regular(11.0)));
     }
     if shown.rows.is_empty() {
         if !shown.stale {
-            ui.add(egui::Label::new(tr("Nothing found: no hard-coded value on this page matches a variable or style.")).wrap());
+            ui.add(crate::controls::Caption::new(tr("Nothing found: no hard-coded value on this page matches a variable or style.")).wrap());
         }
     } else {
         let n = shown.rows.len();
         let intro = trf("Hard-coded values that match a variable or style: {n}", &[("n", &n)]);
-        ui.add(egui::Label::new(RichText::new(intro).color(t.text_secondary).font(regular(11.0))).wrap());
+        ui.add(crate::controls::Caption::new(RichText::new(intro).color(t.text_secondary).font(regular(11.0))).wrap());
         ui.add_space(6.0);
         let left: Vec<bool> = shown.rows.iter().map(|r| left_by_apply_all(&shown.rows, r)).collect();
         let enabled = !shown.stale;
@@ -270,9 +271,9 @@ fn row(ui: &mut egui::Ui, t: &Tokens, r: &mut Row, enabled: bool, left: bool) ->
         let value = value_text(&r.value);
         ui.vertical(|ui| {
             ui.set_width(150.0);
-            ui.add(egui::Label::new(RichText::new(&r.name).color(t.text)).truncate());
+            ui.add(crate::controls::Caption::new(RichText::new(&r.name).color(t.text)).truncate());
             let detail = RichText::new(format!("{property} · {value}")).color(t.text_secondary).font(regular(11.0));
-            ui.add(egui::Label::new(detail).truncate());
+            ui.add(crate::controls::Caption::new(detail).truncate());
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let picked = match_label(r.picked());
@@ -292,7 +293,7 @@ fn row(ui: &mut egui::Ui, t: &Tokens, r: &mut Row, enabled: bool, left: bool) ->
     });
     if left {
         let note = tr("Apply to all binds this layer's variables and leaves this style, which would drop them.");
-        ui.add(egui::Label::new(RichText::new(note).color(t.text_tertiary).font(regular(11.0))).wrap());
+        ui.add(crate::controls::Caption::new(RichText::new(note).color(t.text_tertiary).font(regular(11.0))).wrap());
     }
     apply
 }

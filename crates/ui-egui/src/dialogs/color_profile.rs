@@ -1,4 +1,5 @@
 use super::{ColorProfile, Context, FigApp, RichText, Tokens, json, regular, tr, trf, window};
+use crate::controls::EditorUi as _;
 
 /// File ▸ Color profile: pick sRGB or Display P3, then keep the colours' appearance (convert the
 /// values) or keep the values (reinterpret them in the new space).
@@ -13,7 +14,7 @@ pub(super) fn color_profile_dialog(app: &mut FigApp, ctx: &Context) {
     let mut apply = None;
     window(tr("Color profile"), ctx).open(&mut open).show(ctx, |ui| {
         ui.set_width(340.0);
-        ui.label(RichText::new(tr("Color values in this file are in this color space.")).color(t.text_secondary).font(regular(11.0)));
+        ui.caption(RichText::new(tr("Color values in this file are in this color space.")).color(t.text_secondary).font(regular(11.0)));
         ui.add_space(8.0);
         for p in ColorProfile::ALL {
             let label = if p == current { trf("{profile} (current)", &[("profile", &p.label())]) } else { p.label().to_string() };
@@ -23,10 +24,10 @@ pub(super) fn color_profile_dialog(app: &mut FigApp, ctx: &Context) {
         }
         ui.add_space(8.0);
         if chosen == current {
-            ui.label(RichText::new(tr("Choose another profile to change it.")).color(t.text_secondary).font(regular(11.0)));
+            ui.caption(RichText::new(tr("Choose another profile to change it.")).color(t.text_secondary).font(regular(11.0)));
             return;
         }
-        ui.label(
+        ui.caption(
             RichText::new(trf(
                 "Keep appearance converts every color value to {profile} so colors look the same. Keep values leaves the numbers as they are, so colors shift.",
                 &[("profile", &chosen.label())],
@@ -35,7 +36,7 @@ pub(super) fn color_profile_dialog(app: &mut FigApp, ctx: &Context) {
         );
         if !chosen.is_srgb() {
             ui.add_space(4.0);
-            ui.label(
+            ui.caption(
                 RichText::new(tr("The canvas previews colors in sRGB; PNG, JPG and WebP exports that use the file's profile are tagged Display P3."))
                     .color(t.text_secondary)
                     .font(regular(11.0)),

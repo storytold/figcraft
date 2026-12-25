@@ -1,5 +1,6 @@
 //! The left panel: file header, File/Assets tabs, pages and the layers tree.
 
+use crate::controls::EditorUi as _;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -390,7 +391,7 @@ fn branch_header(app: &mut FigApp, ui: &mut Ui, head: Rect, rtl: bool) {
                 ui.close();
             }
         }
-        ui.separator();
+        ui.rule();
         if on_active_branch {
             if crate::right::menu_item_beside_checks(ui, tr("Review and merge"), "") {
                 chosen = Some(MenuAction::Review);
@@ -400,7 +401,7 @@ fn branch_header(app: &mut FigApp, ui: &mut Ui, head: Rect, rtl: bool) {
                 chosen = Some(MenuAction::Archive);
                 ui.close();
             }
-            ui.separator();
+            ui.rule();
         }
         if main_in_window && crate::right::menu_item_beside_checks(ui, tr("Create branch…"), "") {
             chosen = Some(MenuAction::CreateBranch(main_uid, current_branch_id.is_some()));
@@ -597,26 +598,26 @@ fn pages(app: &mut FigApp, ui: &mut Ui) {
                 ui.data_mut(|d| d.insert_temp(page_rename_start_id(), true));
             }
             crate::right::context_popup(&resp).show(|ui| {
-                if ui.button(tr("Rename page")).clicked() {
+                if ui.action(tr("Rename page")).clicked() {
                     if !crate::menus::dev_mode_refuses(app, "page.rename") {
                         app.ui.rename_page = Some((id, name.clone()));
                         ui.data_mut(|d| d.insert_temp(page_rename_start_id(), true));
                     }
                     ui.close();
                 }
-                if ui.button(tr("Duplicate page")).clicked() {
+                if ui.action(tr("Duplicate page")).clicked() {
                     if !crate::menus::dev_mode_refuses(app, "page.duplicate") {
                         app.run("page.duplicate", json!({"id": id}));
                     }
                     ui.close();
                 }
                 // Copy link to page (#2379); a divider can't be linked.
-                if !divider && ui.button(tr("Copy link to page")).clicked() {
+                if !divider && ui.action(tr("Copy link to page")).clicked() {
                     crate::menus::copy_link(app, id);
                     ui.close();
                 }
                 // The page the file opens on, for everyone (#1817); a divider can't be one.
-                if !divider && ui.button(tr("Set as opening page")).clicked() {
+                if !divider && ui.action(tr("Set as opening page")).clicked() {
                     if !crate::menus::dev_mode_refuses(app, "page.setOpening") {
                         app.run("page.setOpening", json!({"id": id}));
                     }
@@ -631,7 +632,7 @@ fn pages(app: &mut FigApp, ui: &mut Ui) {
                     }
                     ui.close();
                 }
-                if ui.button(tr("Delete page")).clicked() {
+                if ui.action(tr("Delete page")).clicked() {
                     if !crate::menus::dev_mode_refuses(app, "page.delete") {
                         delete_page(app, id);
                     }
@@ -1560,7 +1561,7 @@ fn layers(app: &mut FigApp, ui: &mut Ui) {
             ui.horizontal(|ui| {
                 ui.add_space(16.0);
                 let hint = if filter.is_empty() { tr("Add a frame (F) or a shape (R) to get started") } else { tr("No matching layers") };
-                ui.add(egui::Label::new(egui::RichText::new(hint).font(regular(11.0)).color(t.text_secondary)).wrap());
+                ui.add(crate::controls::Caption::new(egui::RichText::new(hint).font(regular(11.0)).color(t.text_secondary)).wrap());
             });
         }
         drag_autoscroll(ui, dragging.is_some());

@@ -27,6 +27,7 @@ mod combo_menu;
 pub mod control;
 #[cfg(not(target_arch = "wasm32"))]
 mod control_async;
+mod controls;
 mod design_paste;
 pub mod dialogs;
 pub mod document_store;

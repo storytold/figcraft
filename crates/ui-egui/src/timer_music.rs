@@ -2,6 +2,7 @@
 //! and the frame-by-frame step that starts and stops them through the platform's sound output as
 //! the open boards' timers run, pause, run out and stop. The settings are `board.timerMusic`.
 
+use crate::controls::EditorUi as _;
 use std::sync::Arc;
 
 use egui::{RichText, Ui};
@@ -78,7 +79,7 @@ pub fn sync(app: &mut FigApp, ctx: &egui::Context) {
 pub fn settings(app: &mut FigApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let m = app.session.prefs.timer_music;
-    ui.label(RichText::new(tr("Music")).font(semibold(12.0)));
+    ui.caption(RichText::new(tr("Music")).font(semibold(12.0)));
     let mut change = None;
     let names = NAMES.map(tr);
     let active = Track::ALL.iter().position(|t| *t == m.track).unwrap_or(0);

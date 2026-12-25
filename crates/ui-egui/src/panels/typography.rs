@@ -281,7 +281,7 @@ pub(crate) fn live(app: &mut FigApp, label: &str, cmd: &str, params: Value, done
 pub(crate) fn field_row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui, f32) -> R) -> R {
     let t = Tokens::get(ui.ctx());
     ui.horizontal(|ui| {
-        ui.add_sized(vec2(110.0, FIELD_H), egui::Label::new(egui::RichText::new(label).font(regular(11.0)).color(t.text)));
+        ui.add_sized(vec2(110.0, FIELD_H), crate::controls::Caption::new(egui::RichText::new(label).font(regular(11.0)).color(t.text)));
         add(ui, ui.available_width())
     })
     .inner

@@ -4,6 +4,7 @@
 //! cell, spans and alignment in its cell, and clip content. Everything goes through `node.set`
 //! props or `layout.*` commands.
 
+use crate::controls::EditorUi as _;
 use std::sync::Arc;
 
 use egui::{Align2, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
@@ -232,7 +233,7 @@ fn dimensions(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], has
                     }
                 }
                 if can_limit {
-                    ui.separator();
+                    ui.rule();
                     let (min, max) = (first.and_then(|n| limit(n, horizontal, true)), first.and_then(|n| limit(n, horizontal, false)));
                     if min.is_none() && menu_item(ui, tr(axis.add_min), "") {
                         app.set_props(&ids2, json!({axis.min: current}));

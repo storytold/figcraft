@@ -5,6 +5,7 @@
 //! Appearance, Text (on a text layer) and Fill (and Clip while one is selected). Every animatable field shows its value at
 //! the playhead and carries a diamond that adds or removes a keyframe there.
 
+use crate::controls::EditorUi as _;
 use egui::{Align2, CornerRadius, Rect, RichText, Sense, Shape, Stroke, Ui, pos2, vec2};
 use figcraft_color::PaintKind;
 use figcraft_doc::NodeId;
@@ -51,7 +52,7 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui, rect: Rect, t: &Tokens) {
         // and rows carry their own 16 pt), a 1 pt separator between sections.
         ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
         let Some(layer) = selected_layer(app) else {
-            ui.label(RichText::new(tr("Select a layer")).font(regular(11.0)).color(t.text_tertiary));
+            ui.caption(RichText::new(tr("Select a layer")).font(regular(11.0)).color(t.text_tertiary));
             return;
         };
         // The layer's name only: Motion mode has none of the component / mask / boolean actions or

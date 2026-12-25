@@ -2,6 +2,7 @@
 //! looks up only the seven-slider keys present in the current design clipboard.
 use super::desktop::{CACHE, cache_space};
 use super::{FigApp, STANDARD, tr, trf};
+use crate::controls::EditorUi as _;
 use base64::Engine as _;
 use figcraft_color::ImageFilters;
 use figcraft_engine::cmd::edit::{design_images, source_renditions};
@@ -232,12 +233,15 @@ pub(super) fn poll(app: &mut FigApp) {
 
 pub(super) fn controls(app: &mut FigApp, ui: &mut egui::Ui) {
     if ui
-        .add_enabled(!app.control_synthetic && app.design_paste.appearances.is_none(), egui::Button::new(tr("Import source SVG appearances…")))
+        .add_enabled(
+            !app.control_synthetic && app.design_paste.appearances.is_none(),
+            crate::controls::Action::new(tr("Import source SVG appearances…")),
+        )
         .clicked()
     {
         app.pick_file(tr("Choose source SVG appearances"), &["svg"], true, start);
     }
-    ui.label(tr(
+    ui.caption(tr(
         "After pasting design layers, choose their exported SVG to match adjusted image pixels. Matching appearances are also used on future pastes.",
     ));
 }

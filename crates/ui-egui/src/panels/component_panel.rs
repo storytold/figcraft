@@ -14,6 +14,7 @@
 //!   (preferred ones first, then local ones and those of enabled libraries), select it, reset it
 //!   to the main's default content.
 
+use crate::controls::EditorUi as _;
 use egui::{Id, Sense, Ui, vec2};
 use figcraft_doc::{Document, Node, NodeId, NodeKind, PropDef, SlotSettings, VariableType};
 use figcraft_engine::cmd::component::{can_add_variant, can_combine_variants};
@@ -124,7 +125,7 @@ pub(crate) fn docs_link(app: &mut FigApp, ui: &mut Ui, url: &str) {
         let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
         icons::paint(ui.painter(), ir, Icon::Link, t.icon_secondary);
         let label = tr("View documentation");
-        let resp = ui.add(egui::Label::new(egui::RichText::new(label).font(crate::theme::regular(11.0)).color(t.accent_text)).sense(Sense::click()));
+        let resp = ui.caption(egui::RichText::new(label).font(crate::theme::regular(11.0)).color(t.accent_text)).interact(Sense::click());
         crate::a11y::link(&resp, label);
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -154,7 +155,7 @@ pub(crate) fn docs_ui(app: &mut FigApp, ui: &mut Ui, description: &str, url: &st
         let t = Tokens::get(ui.ctx());
         ui.horizontal(|ui| {
             ui.add_space(crate::widgets::PAD);
-            ui.add(egui::Label::new(egui::RichText::new(description).font(crate::theme::regular(11.0)).color(t.text_secondary)).wrap());
+            ui.add(crate::controls::Caption::new(egui::RichText::new(description).font(crate::theme::regular(11.0)).color(t.text_secondary)).wrap());
         });
     }
     docs_link(app, ui, url);
@@ -201,7 +202,7 @@ fn header_with_plus(ui: &mut Ui, title: &str, tip: &str) -> egui::Response {
     let t = Tokens::get(ui.ctx());
     let mut plus = None;
     row(ui, 36.0, |ui| {
-        ui.label(egui::RichText::new(title).font(semibold(11.0)).color(t.text));
+        ui.caption(egui::RichText::new(title).font(semibold(11.0)).color(t.text));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             plus = Some(icons::button(ui, Icon::Plus, 24.0, false, tip));
         });
@@ -228,7 +229,7 @@ fn slot_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, slot: NodeId, nam
     let comps = local_components(app, ui, doc);
     widgets::separator(ui);
     row(ui, 36.0, |ui| {
-        ui.label(egui::RichText::new(tr("Slot")).font(semibold(11.0)).color(t.text));
+        ui.caption(egui::RichText::new(tr("Slot")).font(semibold(11.0)).color(t.text));
     });
     row(ui, 32.0, |ui| {
         prop_label(ui, name, Icon::Slot);
@@ -382,7 +383,7 @@ fn current_variant_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, variant: &N
             prop_label(ui, &k, type_icon(&d));
             let w = (ui.available_width() - widgets::PAD_RIGHT).max(0.0);
             let shown = widgets::elide(ui, &value, w);
-            let resp = ui.label(egui::RichText::new(&shown).font(crate::theme::regular(11.0)).color(t.text));
+            let resp = ui.caption(egui::RichText::new(&shown).font(crate::theme::regular(11.0)).color(t.text));
             // The name is painted: read the two together.
             crate::a11y::label(&resp, &format!("{k}: {value}"));
             if shown != value {
@@ -472,7 +473,7 @@ fn properties_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId) {
         ];
         for (label, ty, default) in items {
             if ty == "instanceSwap" && default.is_null() {
-                ui.label(egui::RichText::new(tr("Instance swap (no other component)")).color(t.text_tertiary));
+                ui.caption(egui::RichText::new(tr("Instance swap (no other component)")).color(t.text_tertiary));
                 continue;
             }
             if menu_item(ui, label, "") {
@@ -877,7 +878,7 @@ fn bind_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, n: &Node) {
     let defs = prop_list(doc, comp);
     widgets::separator(ui);
     row(ui, 36.0, |ui| {
-        ui.label(egui::RichText::new(tr("Component property")).font(semibold(11.0)).color(t.text));
+        ui.caption(egui::RichText::new(tr("Component property")).font(semibold(11.0)).color(t.text));
     });
     for field in bind_fields(n) {
         bind_row(app, ui, n, &defs, field);
@@ -1055,7 +1056,7 @@ fn overrides_ui(app: &mut FigApp, ui: &mut Ui, n: &Node) {
     }
     widgets::separator(ui);
     row(ui, 36.0, |ui| {
-        ui.label(egui::RichText::new(tr("Overrides")).font(semibold(11.0)).color(t.text));
+        ui.caption(egui::RichText::new(tr("Overrides")).font(semibold(11.0)).color(t.text));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if icons::button(ui, Icon::Reset, 24.0, false, tr("Reset all overrides on this layer")).clicked() {
                 app.run("component.resetOverride", json!({"id": n.id}));
@@ -1116,7 +1117,7 @@ fn instance_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, n: &Node) {
     let nested = inside_instance(doc, id);
     widgets::separator(ui);
     row(ui, 36.0, |ui| {
-        ui.label(egui::RichText::new(if nested { tr("Nested instance") } else { tr("Instance") }).font(semibold(11.0)).color(t.text));
+        ui.caption(egui::RichText::new(if nested { tr("Nested instance") } else { tr("Instance") }).font(semibold(11.0)).color(t.text));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let more = icons::button(ui, Icon::Dots, 24.0, false, tr("More instance actions"));
             menu_popup(&more).width(220.0).show(|ui| {
@@ -1202,7 +1203,7 @@ fn instance_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, n: &Node) {
             row(ui, 28.0, |ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
                 icons::paint(ui.painter(), r, Icon::Instance, crate::theme::COMPONENT);
-                ui.label(egui::RichText::new(&cn.name).font(semibold(11.0)).color(t.text));
+                ui.caption(egui::RichText::new(&cn.name).font(semibold(11.0)).color(t.text));
             });
             instance_props(app, ui, doc, &[cn.id], &comps);
         }
@@ -1224,7 +1225,7 @@ fn instances_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     let comps = local_components(app, ui, doc);
     widgets::separator(ui);
     row(ui, 36.0, |ui| {
-        ui.label(egui::RichText::new(tr("Instance")).font(semibold(11.0)).color(t.text));
+        ui.caption(egui::RichText::new(tr("Instance")).font(semibold(11.0)).color(t.text));
     });
     instance_props(app, ui, doc, sel, &comps);
 }
@@ -1592,7 +1593,7 @@ fn comp_rows<T: Copy>(ui: &mut Ui, found: &CompSearch<T>, checked: &impl Fn(T) -
     let mut k = 0;
     for (heading, comps) in &found.groups {
         if let Some(h) = heading {
-            ui.label(egui::RichText::new(*h).font(semibold(11.0)).color(t.text_secondary));
+            ui.caption(egui::RichText::new(*h).font(semibold(11.0)).color(t.text_secondary));
         }
         for (c, name) in comps {
             let lit = found.hi == Some(k);

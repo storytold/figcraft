@@ -2,6 +2,7 @@ use super::{
     Arc, CJK_CHANGES, FigApp, LEFT_PANEL, MobilePanel, PANEL_DEFAULT, RIGHT_PANEL, RightTab, TOAST_SECS, ToastClock, Value, a11y, cjk, i18n, icons,
     json, repaint_in, theme,
 };
+use crate::controls::EditorUi as _;
 
 impl FigApp {
     /// Show what `command params` would do on the canvas as a live preview (`text.preview`) while
@@ -512,7 +513,7 @@ impl FigApp {
                         // Wrapped at a readable width (the area alone would wrap at a sliver).
                         let width = (screen.width() - 64.0).clamp(120.0, 480.0);
                         let galley = ui.painter().layout(msg.clone(), theme::regular(12.0), egui::Color32::WHITE, width);
-                        crate::a11y::announce(&ui.label(galley), &msg);
+                        crate::a11y::announce(&ui.caption(galley), &msg);
                     });
             });
     }

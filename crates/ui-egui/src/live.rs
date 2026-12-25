@@ -13,6 +13,7 @@
 //! and it fades a few seconds after the last change (frames are asked for only until then).
 //! Spotlight: your avatar's menu asks everyone to follow you; a banner says so and stops it.
 
+use crate::controls::EditorUi as _;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -595,7 +596,7 @@ pub fn connection_banner(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) ->
                 try_now = button(ui, label);
             }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.add(egui::Label::new(egui::RichText::new(text).font(regular(11.0)).color(ink)).truncate());
+                ui.add(crate::controls::Caption::new(egui::RichText::new(text).font(regular(11.0)).color(ink)).truncate());
             });
         });
     });
@@ -624,7 +625,7 @@ pub fn spotlight_banner(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) {
     };
     let t = Tokens::get(ctx);
     let clicked = widgets::canvas_banner(ctx, egui::Id::unique("live_spotlight"), canvas, |ui| {
-        ui.label(egui::RichText::new(text).font(regular(11.0)).color(t.text));
+        ui.caption(egui::RichText::new(text).font(regular(11.0)).color(t.text));
         widgets::button(ui, button, true, true).clicked()
     });
     if clicked {
@@ -810,7 +811,7 @@ pub fn share_popover(app: &mut FigApp, anchor: &egui::Response) {
             let published = app.session.live().published.is_some();
             let share = app.session.live().share.clone().filter(|_| status.active());
             let title = if status.active() { tr("Live session") } else { tr("Share this file") };
-            ui.label(egui::RichText::new(title).font(semibold(12.0)));
+            ui.caption(egui::RichText::new(title).font(semibold(12.0)));
             // Connecting with a tab already chosen and nobody's welcome yet: the upload.
             let publishing = status == Status::Connecting && role.is_none() && app.session.live().doc_uid.is_some();
             let (line, col) = match (&status, role) {
@@ -853,7 +854,7 @@ pub fn share_popover(app: &mut FigApp, anchor: &egui::Response) {
                 _ => guest_ui(app, ui, &t),
             }
         });
-        ui.separator();
+        ui.rule();
         if menu_item(ui, tr("Export…"), "") {
             app.ui.export_preview = true;
             ui.close();
@@ -1230,7 +1231,7 @@ pub fn name_field(app: &mut FigApp, ui: &mut Ui, id: egui::Id, width: f32) {
 /// Under what starts a share: the join field, then the Advanced part (`advanced` draws it while
 /// it is open).
 fn join_and_advanced(app: &mut FigApp, ui: &mut Ui, t: &Tokens, advanced: impl FnOnce(&mut FigApp, &mut Ui, &Tokens)) {
-    ui.separator();
+    ui.rule();
     widgets::label(ui, tr("Join with a code"), t.text);
     join_row(app, ui, JOIN_WIDTH);
     if widgets::disclosure(ui, tr("Advanced"), app.ui.live.advanced) {
@@ -1341,7 +1342,7 @@ fn share_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens, share: &Share) {
         Some(code) => {
             ui.vertical_centered(|ui| {
                 ui.add_space(2.0);
-                ui.label(egui::RichText::new(&code).font(egui::FontId::monospace(if online { 24.0 } else { 15.0 })).color(t.text))
+                ui.caption(egui::RichText::new(&code).font(egui::FontId::monospace(if online { 24.0 } else { 15.0 })).color(t.text))
                     .on_hover_text(tr("Others type this under Share ▸ Join with a code"));
             });
             ui.horizontal(|ui| {
@@ -1380,7 +1381,7 @@ fn share_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens, share: &Share) {
         widgets::label(ui, &trf("These codes and links stop working on {date}.", &[("date", &date)]), t.text_secondary);
     }
     let here = trf("Here: {names}", &[("names", &names.join(", "))]);
-    ui.label(egui::RichText::new(widgets::elide(ui, &here, ui.available_width())).font(regular(11.0)).color(t.text_secondary)).on_hover_text(here);
+    ui.caption(egui::RichText::new(widgets::elide(ui, &here, ui.available_width())).font(regular(11.0)).color(t.text_secondary)).on_hover_text(here);
     if let Some(h) = &hosting {
         host_line(ui, t, &h.operator, &h.terms);
         expiry_line(ui, t, h.expires);
@@ -1501,7 +1502,7 @@ fn host_line(ui: &mut Ui, t: &Tokens, operator: &str, terms: &str) {
             if !operator.is_empty() {
                 widgets::label(ui, "·", t.text_secondary);
             }
-            ui.hyperlink_to(egui::RichText::new(tr("Terms")).font(regular(11.0)), terms).on_hover_text(terms);
+            ui.web_link(egui::RichText::new(tr("Terms")).font(regular(11.0)), terms).on_hover_text(terms);
         }
     });
 }
@@ -1562,7 +1563,7 @@ fn link_rows(app: &mut FigApp, ui: &mut Ui, rows: &[(&str, &String, &str)]) {
             ui.vertical(|ui| {
                 ui.set_width(w);
                 widgets::label(ui, label, t.text_secondary);
-                ui.label(egui::RichText::new(widgets::elide(ui, value, w)).font(regular(10.5)).monospace());
+                ui.caption(egui::RichText::new(widgets::elide(ui, value, w)).font(regular(10.5)).monospace());
             });
             if widgets::button(ui, tr("Copy"), false, true).on_hover_text(trf("Copy the {label}", &[("label", &label.to_lowercase())])).clicked() {
                 app.clipboard_set_text(value);

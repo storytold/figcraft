@@ -3,6 +3,7 @@
 //! [`crate::online`]) and Templates (the starter templates as cards with thumbnails rendered from
 //! the documents themselves, searched and filtered by kind).
 
+use crate::controls::EditorUi as _;
 use std::collections::BTreeMap;
 
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
@@ -376,7 +377,7 @@ fn search_results(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
         template_grid(app, ui, t, &templates);
     }
     if count == 0 && templates.is_empty() {
-        ui.label(egui::RichText::new(tr("No files or templates match your search")).font(semibold(13.0)).color(t.text));
+        ui.caption(egui::RichText::new(tr("No files or templates match your search")).font(semibold(13.0)).color(t.text));
         ui.add_space(6.0);
         widgets::label(ui, tr("Try another search, or browse templates."), t.text_secondary);
         ui.add_space(16.0);
@@ -410,13 +411,13 @@ fn card_frame(ui: &Ui, t: &Tokens, rect: Rect, resp: &Response) {
 }
 
 fn heading(ui: &mut Ui, t: &Tokens, text: &str) {
-    ui.label(egui::RichText::new(text).font(semibold(18.0)).color(t.text));
+    ui.caption(egui::RichText::new(text).font(semibold(18.0)).color(t.text));
     ui.add_space(24.0);
 }
 
 pub(crate) fn subheading(ui: &mut Ui, t: &Tokens, text: &str) {
     ui.add_space(28.0);
-    ui.label(egui::RichText::new(text).font(semibold(12.0)).color(t.text_secondary));
+    ui.caption(egui::RichText::new(text).font(semibold(12.0)).color(t.text_secondary));
     ui.add_space(12.0);
 }
 
@@ -638,9 +639,9 @@ fn templates(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
     let shown: Vec<&Template> = TEMPLATES.iter().filter(|x| matches(x, &query, kind)).collect();
     if shown.is_empty() {
         ui.add_space(24.0);
-        ui.label(egui::RichText::new(tr("No templates match your search")).font(semibold(13.0)).color(t.text));
+        ui.caption(egui::RichText::new(tr("No templates match your search")).font(semibold(13.0)).color(t.text));
         ui.add_space(6.0);
-        ui.label(egui::RichText::new(tr("Try another word, or look at every kind.")).font(regular(12.0)).color(t.text_secondary));
+        ui.caption(egui::RichText::new(tr("Try another word, or look at every kind.")).font(regular(12.0)).color(t.text_secondary));
         ui.add_space(14.0);
         if widgets::button(ui, tr("Show all templates"), false, true).clicked() {
             app.ui.home_view.query.clear();

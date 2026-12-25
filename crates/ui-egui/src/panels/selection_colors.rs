@@ -224,7 +224,10 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Arc<Document>, ids: &[NodeId
         if !all {
             crate::right::row(ui, 32.0, |ui| {
                 let label = trn("See all {n} colors", colors.len(), &[]);
-                if ui.add(egui::Button::new(egui::RichText::new(label).font(crate::theme::regular(11.0)).color(t.text)).frame(false)).clicked() {
+                if ui
+                    .add(crate::controls::Action::new(egui::RichText::new(label).font(crate::theme::regular(11.0)).color(t.text)).frame(false))
+                    .clicked()
+                {
                     ui.data_mut(|d| d.insert_temp(all_key, SeeAll { document: uid, ids: ids.to_vec(), frame }));
                 }
             });

@@ -3,6 +3,7 @@
 //! build.rs from contributors/contributors.json; nothing is
 //! read at run time.
 
+use crate::controls::EditorUi as _;
 use std::cmp::Ordering;
 
 use egui::RichText;
@@ -261,40 +262,39 @@ fn contributors_in(ui: &mut egui::Ui, contributors: &[Contributor], total_commit
     let id = egui::Id::unique("credits_view");
     let mut v = ui.data_mut(|d| d.get_temp::<View>(id)).unwrap_or_default();
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(tr("Show")).color(t.text_secondary));
+        ui.caption(RichText::new(tr("Show")).color(t.text_secondary));
         for m in NameMode::ALL {
-            if ui.selectable_label(v.names == m, m.label()).clicked() {
+            if ui.choice(v.names == m, m.label()).clicked() {
                 v.names = m;
             }
         }
-        ui.separator();
-        ui.label(RichText::new(tr("Sort")).color(t.text_secondary));
-        egui::ComboBox::from_id_salt("credits_sort").selected_text(v.key.label().0).show_ui(ui, |ui| {
-            for k in SortKey::ALL {
-                if ui.selectable_label(v.key == k, k.label().0).clicked() {
-                    v.key = k;
-                    v.ascending = k.default_ascending();
-                }
-            }
-        });
+        ui.rule();
+        ui.caption(RichText::new(tr("Sort")).color(t.text_secondary));
+        use craft_ui::contract::{Bind, Entry, Show as _};
+        let keys = SortKey::ALL.map(|k| Entry::new(k, k.label().0));
+        let previous = v.key;
+        craft_ui::pickers::Select::new(tr("Sort"), Bind::bound(&mut v.key), &keys).look(craft_ui::pickers::SelectLook::Fitted).show(ui);
+        if v.key != previous {
+            v.ascending = v.key.default_ascending();
+        }
         // egui's icon font has these arrows; the UI font (Inter) may not have ▲/▼.
-        if ui.button(if v.ascending { "⏶" } else { "⏷" }).on_hover_text(tr("Reverse the order")).clicked() {
+        if ui.action(if v.ascending { "⏶" } else { "⏷" }).on_hover_text(tr("Reverse the order")).clicked() {
             v.ascending = !v.ascending;
         }
-        ui.separator();
-        if ui.selectable_label(!v.table, tr("Grab bag")).clicked() {
+        ui.rule();
+        if ui.choice(!v.table, tr("Grab bag")).clicked() {
             v.table = false;
         }
-        if ui.selectable_label(v.table, tr("Table")).clicked() {
+        if ui.choice(v.table, tr("Table")).clicked() {
             v.table = true;
         }
     });
     let list = sorted(contributors, v.names, v.key, v.ascending);
     let counts = trf("Contributors: {people} · Commits: {commits}", &[("people", &group(list.len() as u64)), ("commits", &group(total_commits))]);
-    ui.label(RichText::new(counts).small().color(t.text_secondary));
-    ui.separator();
+    ui.caption(RichText::new(counts).small().color(t.text_secondary));
+    ui.rule();
     if list.is_empty() {
-        ui.label(RichText::new(tr("No contributor data was built into this copy.")).color(t.text_secondary));
+        ui.caption(RichText::new(tr("No contributor data was built into this copy.")).color(t.text_secondary));
     } else if v.table {
         table(ui, &list, &mut v, LIST_HEIGHT);
     } else {
@@ -326,7 +326,7 @@ fn table_height(ui: &egui::Ui, rows: usize) -> f32 {
 }
 
 fn link(ui: &mut egui::Ui, c: &Contributor, names: NameMode) -> egui::Response {
-    ui.hyperlink_to(c.name(names), format!("https://github.com/{}", c.login)).on_hover_text(c.summary())
+    ui.web_link(c.name(names), format!("https://github.com/{}", c.login)).on_hover_text(c.summary())
 }
 
 fn text_width(ui: &egui::Ui, text: &str, font: &egui::FontId) -> f32 {
@@ -454,7 +454,7 @@ fn cell(ui: &mut egui::Ui, numeric: bool, text: &str) {
     let layout = if numeric { egui::Layout::right_to_left(egui::Align::Center) } else { egui::Layout::left_to_right(egui::Align::Center) };
     ui.with_layout(layout, |ui| {
         ui.add_space(CELL_PAD);
-        ui.add(egui::Label::new(text).selectable(false));
+        ui.add(crate::controls::Caption::new(text));
     });
 }
 
@@ -533,7 +533,7 @@ fn model_widths(ui: &egui::Ui, rows: &[[String; 6]]) -> Vec<Option<f32>> {
 fn models_in(ui: &mut egui::Ui, models: &[Model], total_commits: u64) {
     let t = Tokens::get(ui.ctx());
     if models.is_empty() {
-        ui.label(RichText::new(tr("No model credits were built into this copy.")).color(t.text_secondary));
+        ui.caption(RichText::new(tr("No model credits were built into this copy.")).color(t.text_secondary));
         return;
     }
     // Counted against every commit, or the busiest model's if the total somehow trails it.

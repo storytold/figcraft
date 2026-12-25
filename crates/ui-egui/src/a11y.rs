@@ -19,6 +19,7 @@
 //! context again (a nested call deadlocks; debug builds panic after 10 s): read what they need
 //! first, as everything here does (`a11y_tests` runs every path with the tree on).
 
+use crate::controls::EditorUi as _;
 use craft_ui::runtime::overlay::{self, OpenFilter};
 use egui::accesskit::{self, Role, Toggled};
 use egui::{Context, CornerRadius, Event, FocusDirection, Id, Key, LayerId, Modifiers, Order, Pos2, Rect, Response, Stroke, StrokeKind, Ui};
@@ -1435,7 +1436,7 @@ impl Tip for Response {
             button(&self, tip.as_ref());
         }
         self.on_hover_ui(move |ui| {
-            ui.label(tip.as_ref());
+            ui.caption(tip.as_ref());
         })
     }
 }

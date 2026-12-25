@@ -1,6 +1,7 @@
 //! What the page shows of a kept document: where saving it stands, in the window's top corner, what
 //! to do when another tab changed it, and before it is open, why not.
 
+use crate::controls::EditorUi as _;
 use egui::{Align2, Area, Color32, Id, Order, RichText};
 
 use super::{Conflict, Opening, SaveState, Trouble};
@@ -45,7 +46,7 @@ pub fn save_state_badge(ctx: &egui::Context, state: SaveState, mirrored: bool) -
                 if asks {
                     return crate::widgets::button(ui, text, false, true).clicked();
                 }
-                let shown = ui.label(RichText::new(text).font(regular(12.0)).color(state_ink(&t, state)));
+                let shown = ui.caption(RichText::new(text).font(regular(12.0)).color(state_ink(&t, state)));
                 crate::a11y::label(&shown, text);
                 false
             })

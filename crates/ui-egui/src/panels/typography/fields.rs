@@ -8,6 +8,7 @@ use super::{
     common, field_row, icons, json, layer_fonts, live, menu_item, menu_popup, more_features, regular, row, semibold, text_style_params, tr, tr_noop,
     trf, trim_num, uniform, vec2, widgets,
 };
+use crate::controls::EditorUi as _;
 
 /// The font rows: family, style and size, line height and letter spacing.
 pub(super) fn font_rows(
@@ -215,7 +216,7 @@ fn apply_variable_item(ui: &mut Ui, ids: &[NodeId], field: &str, anchor: &egui::
         crate::variable_ui::open(ui, ids, field, VariableType::String, anchor.rect.left_bottom());
         ui.close();
     } else {
-        ui.separator();
+        ui.rule();
     }
     picked
 }
@@ -259,7 +260,7 @@ fn local_fonts_item(ui: &mut Ui) -> bool {
     if picked {
         ui.close();
     } else {
-        ui.separator();
+        ui.rule();
     }
     picked
 }
@@ -289,7 +290,7 @@ fn type_settings(
     ui.horizontal(|ui| {
         for (i, l) in tabs.iter().enumerate() {
             let col = if tab == i { t.text } else { t.text_secondary };
-            let r = ui.add(egui::Label::new(egui::RichText::new(tr(l)).font(semibold(11.5)).color(col)).sense(Sense::click()));
+            let r = ui.caption(egui::RichText::new(tr(l)).font(semibold(11.5)).color(col)).interact(Sense::click());
             if r.clicked() {
                 tab = i;
             }
@@ -554,10 +555,8 @@ fn decoration_details(app: &mut FigApp, ui: &mut Ui, styles: &[TextStyle], apply
             let tip = tr("Back to the font's value");
             if !auto
                 && ui
-                    .add(
-                        egui::Label::new(egui::RichText::new(tr("Auto")).font(regular(11.0)).color(Tokens::get(ui.ctx()).accent_text))
-                            .sense(Sense::click()),
-                    )
+                    .caption(egui::RichText::new(tr("Auto")).font(regular(11.0)).color(Tokens::get(ui.ctx()).accent_text))
+                    .interact(Sense::click())
                     .on_hover_text(tip)
                     .clicked()
             {
