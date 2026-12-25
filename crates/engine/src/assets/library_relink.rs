@@ -157,13 +157,19 @@ pub fn matches(doc: &Document, lib: &PublishedLibrary) -> Vec<(NodeId, NodeId)> 
 /// Make each frame of `found` ([`matches`]) an instance of its component of `lib`, copying those
 /// components into the library store. Returns how many frames it linked.
 pub fn relink(doc: &mut Document, lib: &PublishedLibrary, found: Vec<(NodeId, NodeId)>) -> Result<usize> {
+    relink_with(doc, lib, found, true)
+}
+
+/// Standalone callers need the copies of local components updated here. In a session, let
+/// normalization do that after the guards have checked the authored changes.
+pub(crate) fn relink_with(doc: &mut Document, lib: &PublishedLibrary, found: Vec<(NodeId, NodeId)>, sync_followers: bool) -> Result<usize> {
     if found.is_empty() {
         return Ok(0);
     }
     let wanted: Vec<NodeId> = found.iter().map(|(_, c)| *c).collect::<BTreeSet<_>>().into_iter().collect();
     let map = import(doc, lib, &wanted, false)?;
     let pairs = found.into_iter().filter_map(|(frame, c)| Some((frame, *map.get(&c)?))).collect();
-    Ok(link_local(doc, pairs, true))
+    Ok(link_local(doc, pairs, sync_followers))
 }
 
 /// Resolve frames and previously unlinked instances against genuine definitions in this document.
@@ -209,7 +215,7 @@ pub(super) fn link_local(doc: &mut Document, pairs: Vec<(NodeId, NodeId)>, sync_
     for i in &outer {
         sync_instance(doc, *i);
     }
-    // Design paste runs inside a regular edit. Normalization propagates authored changes
+    // Design paste and the relink command run inside a regular edit. Normalization propagates authored changes
     // into existing followers after the instance structure guard.
     if !sync_followers {
         return linked.len();

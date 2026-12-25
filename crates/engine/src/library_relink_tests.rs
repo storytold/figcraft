@@ -157,6 +157,52 @@ fn frames_link_to_the_library_components_of_their_key() {
 }
 
 #[test]
+fn relinking_a_changed_button_updates_existing_header_copies_in_one_edit() {
+    let kit = published_kit("nested-drift", json!({}));
+    for change in ["added", "removed", "renamed"] {
+        let mut v = screen();
+        for index in [2, 3] {
+            let layers = &mut v["document"]["children"][0]["children"][index]["children"][0]["children"];
+            match change {
+                "added" => *layers = json!([]),
+                "removed" => {
+                    let id = if index == 2 { "7:9" } else { "I8:1;7:9" };
+                    layers.as_array_mut().unwrap().push(json!({"type": "RECTANGLE", "name": "Retired", "id": id}));
+                }
+                _ => layers[0]["name"] = json!("Old caption"),
+            }
+        }
+        let mut s = Session::new();
+        open(&mut s, &v, "screen.json");
+        ex(&mut s, "library.add", json!({"path": kit}));
+        let copy = layer(s.doc().unwrap(), "Header copy", |_| true).id;
+        let before = s.doc().unwrap().subtree(copy);
+        let out = ex(&mut s, "library.relink", json!({}));
+        assert_eq!(out["unlinked"], json!(1), "{change}: {out}");
+        let check = |s: &Session| {
+            healthy(s);
+            let doc = s.doc().unwrap();
+            let button = main_of(layer(doc, "Go", |_| true)).unwrap();
+            assert!(doc.is_remote(button));
+            let header = layer(doc, "Header", |_| true).id;
+            assert_eq!(doc.node(copy).and_then(main_of), Some(header));
+            for holder in [header, copy] {
+                let back = doc.node(doc.node(holder).unwrap().children[0]).unwrap();
+                assert_eq!(main_of(back), Some(button));
+                assert_eq!(back.children.len(), 1);
+                assert_eq!(doc.node(back.children[0]).unwrap().name, "Label");
+                assert_eq!(shown_text(doc, back.id), "Back");
+            }
+        };
+        check(&s);
+        ex(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc().unwrap().subtree(copy), before);
+        ex(&mut s, "edit.redo", json!({}));
+        check(&s);
+    }
+}
+
+#[test]
 fn a_component_the_library_holds_only_as_a_dependency_is_not_linked() {
     // The Button is left out of the publish, so it is in the snapshot only because the Card uses it.
     let kit = published_kit("card-only", json!({"exclude": ["Button"]}));
