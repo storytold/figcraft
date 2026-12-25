@@ -34,6 +34,12 @@ fn width(s: &str) -> f64 {
     layout(&wrapping(s), None, None).width
 }
 
+/// The width of a line that ends in `part` and the hyphen of a soft hyphen. That hyphen isn't kerned
+/// with the letter before it, as a typed one is ("f-" in Inter).
+fn hyphenated(part: &str) -> f64 {
+    width(part) + width("-")
+}
+
 #[test]
 fn a_line_breaks_at_a_soft_hyphen_and_shows_a_hyphen() {
     if !have_fonts() {
@@ -41,7 +47,7 @@ fn a_line_breaks_at_a_soft_hyphen_and_shows_a_hyphen() {
     }
     let t = wrapping(SOFT);
     // Room for the longest part and its hyphen, not for two parts.
-    let w = ["Donau-", "dampf-", "schiff-", "fahrt"].map(width).into_iter().fold(0.0, f64::max) + 1.0;
+    let w = ["Donau", "dampf", "schiff", "fahrt"].map(hyphenated).into_iter().fold(0.0, f64::max) + 1.0;
     let l = layout(&t, Some(w), None);
     assert_eq!(drawn(&t, &l), ["Donau-", "dampf-", "schiff-", "fahrt"]);
     assert!(l.lines.iter().all(|line| line.width <= w && !line.splits_word), "{:?}", l.lines);
@@ -100,7 +106,7 @@ fn a_ligature_opens_at_a_soft_hyphen() {
         return;
     }
     let t = wrapping("Auf\u{AD}lage");
-    let l = layout(&t, Some(width("Auf-") + 0.5), None);
+    let l = layout(&t, Some(hyphenated("Auf") + 0.5), None);
     assert_eq!(drawn(&t, &l)[0], "Auf-");
 }
 
@@ -122,7 +128,7 @@ fn carets_and_selections_pass_over_soft_hyphens() {
     // Backspace and Delete still take it alone.
     assert_eq!((backspace_step(SOFT, 6), grapheme_step(SOFT, 5, true)), (5, 6));
     // Where the line breaks, the caret before the soft hyphen is before the drawn hyphen.
-    let l = layout(&t, Some(width("Donau-") + 1.0), None);
+    let l = layout(&t, Some(hyphenated("Donau") + 1.0), None);
     let hyphen = &l.glyphs[l.lines[0].glyph_end - 1];
     assert_eq!(l.caret(5), (hyphen.x, 0));
     assert_eq!(l.caret(6).1, 1);
@@ -176,7 +182,7 @@ fn an_ellipsis_replaces_the_hyphen() {
     let mut t = wrapping(SOFT);
     t.auto_resize = TextAutoResize::Truncate;
     t.max_lines = 1;
-    let l = layout(&t, Some(width("Donau-") + 1.0), Some(500.0));
+    let l = layout(&t, Some(hyphenated("Donau") + 1.0), Some(500.0));
     assert!(l.truncated && l.lines.len() == 1 && !l.lines[0].splits_word);
     assert!(!drawn(&t, &l)[0].contains('-'), "{:?}", drawn(&t, &l));
 }
@@ -261,7 +267,7 @@ fn an_ellipsis_replaces_the_hyphen_right_to_left() {
     }
     let mut t = wrapping("שלום\u{AD}עולםעולם");
     // Room for the hyphen and an ellipsis of any font.
-    let w = width("שלום-") + 24.0;
+    let w = hyphenated("שלום") + 24.0;
     let whole = layout(&t, Some(w), None);
     assert!(whole.lines[0].rtl && drawn(&t, &whole)[0].ends_with('-'), "{:?}", drawn(&t, &whole));
     t.auto_resize = TextAutoResize::Truncate;
@@ -279,7 +285,7 @@ fn aligned_and_styled_lines_hold_their_hyphen() {
     if !have_fonts() {
         return;
     }
-    let w = width("schiff-") + 6.0;
+    let w = hyphenated("schiff") + 6.0;
     for wrap_style in [WrapStyle::Auto, WrapStyle::Balance, WrapStyle::Pretty] {
         for (align, hanging) in [(TextAlignH::Right, false), (TextAlignH::Justified, false), (TextAlignH::Right, true)] {
             let mut t = wrapping(&format!("Die {SOFT}"));
