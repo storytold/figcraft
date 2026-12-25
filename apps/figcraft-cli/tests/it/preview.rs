@@ -12,9 +12,10 @@ fn dir(name: &str) -> PathBuf {
     d
 }
 
-/// Runs the CLI in `d`: whether it succeeded, and its stderr.
+/// Runs the CLI in `d`, with the installed fonts, since a build without craft-fonts has no others:
+/// whether it succeeded, and its stderr.
 fn cli(d: &Path, args: &[&str]) -> (bool, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_figcraft-cli")).current_dir(d).arg("--no-system-fonts").args(args).output().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_figcraft-cli")).current_dir(d).args(args).output().unwrap();
     (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
 }
 

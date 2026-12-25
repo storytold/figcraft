@@ -413,6 +413,8 @@ mod tests {
     /// font has.
     #[test]
     fn the_command_names_the_page_of_each_problem() {
+        // Measure with system fonts when the optional craft-fonts checkout is absent.
+        figcraft_text::scan_system_fonts();
         let mut s = Session::new();
         let mut frame = |x: i32, name: &str, text: &str| {
             let f = s.execute("node.create", &json!({"type": "frame", "name": name, "x": x, "y": 0, "width": 300, "height": 200})).unwrap();
@@ -420,7 +422,7 @@ mod tests {
         };
         frame(0, "Fine", "ok");
         frame(400, "Too long", "This line is far too long for the frame it is in");
-        frame(800, "Tofu", "\u{10FFFD}");
+        frame(800, "Tofu", "\u{0378}");
         let r = s.execute("design.sheet", &json!({})).unwrap();
         let png = base64::engine::general_purpose::STANDARD.decode(r["data"].as_str().unwrap()).unwrap();
         assert!(png.starts_with(b"\x89PNG"));
