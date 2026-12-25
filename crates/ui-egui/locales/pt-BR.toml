@@ -1724,6 +1724,7 @@ status = "draft — needs native review"
 "{n} files" = { one = "{n} arquivo", many = "{n} de arquivos", other = "{n} arquivos" }
 "{n} hours ago" = { one = "há {n} hora", many = "há {n} de horas", other = "há {n} horas" }
 "{n} instances" = { one = "{n} instância", many = "{n} de instâncias", other = "{n} instâncias" }
+"{n} installs" = { one = "{n} instalação", many = "{n} de instalações", other = "{n} instalações" }
 "{n} layers" = { one = "{n} camada", many = "{n} de camadas", other = "{n} camadas" }
 "{n} layers as one file" = { one = "{n} camada em um só arquivo", many = "{n} de camadas em um só arquivo", other = "{n} camadas em um só arquivo" }
 "{n} layers selected" = { one = "{n} camada selecionada", many = "{n} de camadas selecionadas", other = "{n} camadas selecionadas" }
@@ -1974,7 +1975,6 @@ status = "draft — needs native review"
 "Each library downloads once from the npm registry and stays on this computer." = "Cada biblioteca é baixada uma vez do registro npm e fica neste computador."
 "Edit property" = "Editar propriedade"
 "Endpoint" = "Endpoint"
-"Everything runs without asking" = "Tudo é executado sem perguntar"
 "Extra fine" = "Extrafino"
 "Extra thick" = "Extragrosso"
 "FigCraft makes each request for it ({methods}), without your cookies or sign-ins, and follows no redirects. What it reads can reach your document. Import only plugins you trust." = "O FigCraft faz cada solicitação por ele ({methods}), sem seus cookies ou logins, e não segue redirecionamentos. O que ele lê pode chegar ao seu documento. Importe apenas plugins em que você confia."

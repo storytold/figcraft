@@ -7,7 +7,19 @@ use super::{
 /// they are sent or dropped), or the close.
 pub(crate) enum Out {
     Bytes(Bytes, Option<Charge>),
+    /// Tell the hub ([`HubIn::Written`]) once everything queued before it has been written out
+    /// and flushed; dropped with the queue, unsent, when a write fails or the connection ends.
+    Written(Written),
     Close(CloseCode, String),
+}
+
+/// What a connection's writer tells the hub once the messages queued before it are written out.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Written {
+    /// The bundle of plugin `id` went out in full on connection `conn`, to address `ip`
+    /// ([`ip_key`](super::ip_key)); `confirms`: its client also says when it has it
+    /// (`PluginReq::Received`).
+    Plugin { conn: u64, ip: IpAddr, id: String, confirms: bool },
 }
 
 /// One message's bytes held for one or more connections (a broadcast shares one buffer), counted
@@ -221,6 +233,8 @@ pub(super) enum HubIn {
     LocalMsg(ClientMsg),
     /// The person hosting removes client `id` from their file (app sessions).
     Remove(u32),
+    /// A connection's writer wrote out what was queued before an [`Out::Written`].
+    Written(Written),
     /// Cut every connection without a word (tests: a network failure).
     #[cfg(test)]
     Cut,

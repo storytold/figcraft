@@ -24,11 +24,13 @@ fn tgz(files: &[(&str, &str)]) -> Vec<u8> {
 
 #[test]
 fn archive_paths_map_to_variants_and_names_and_nothing_else_gets_out() {
-    let [phosphor, bootstrap] = &LIBRARIES;
+    let [phosphor, bootstrap, hugeicons] = &LIBRARIES;
     assert_eq!((phosphor.place)("package/assets/regular/star.svg").as_deref(), Some("regular/star.svg"));
     assert_eq!((phosphor.place)("package/assets/bold/star-four-bold.svg").as_deref(), Some("bold/star-four.svg"));
     assert_eq!((bootstrap.place)("package/icons/heart.svg").as_deref(), Some("regular/heart.svg"));
     assert_eq!((bootstrap.place)("package/icons/heart-fill.svg").as_deref(), Some("fill/heart.svg"));
+    assert_eq!((hugeicons.place)("package/dist/esm/ArrowDownAZIcon.js").as_deref(), Some("regular/arrow-down-az.svg"));
+    assert_eq!((hugeicons.place)("package/dist/esm/Grid2x2Icon.js").as_deref(), Some("regular/grid-2x2.svg"));
     for outside in [
         "package/assets/bold/../../evil-bold.svg",
         "package/assets/heavy/star-heavy.svg",
@@ -36,8 +38,70 @@ fn archive_paths_map_to_variants_and_names_and_nothing_else_gets_out() {
         "package/dist/index.mjs",
         "package/icons/sub/x.svg",
         "package/icons/Upper.svg",
+        "package/dist/esm/../EvilIcon.js",
+        "package/dist/esm/StarIcon.js.map",
+        "package/dist/esm/index.js",
+        "package/dist/cjs/StarIcon.js",
     ] {
-        assert_eq!((phosphor.place)(outside).or((bootstrap.place)(outside)), None, "{outside}");
+        assert!(LIBRARIES.iter().all(|lib| (lib.place)(outside).is_none()), "{outside}");
+    }
+}
+
+/// Original test geometry, in the per-icon module format of @hugeicons/core-free-icons 4.5.0.
+const MARK: &str = r#"const Mark01Icon = [
+  ["path", { d: "M5 4L13 12L5 20", stroke: "currentColor", strokeLinecap: "round", strokeLinejoin: "round", strokeWidth: "1.5", key: "0" }],
+  ["circle", { cx: "19", cy: "12", r: "2", fill: "currentColor", key: "1" }]
+];
+
+export { Mark01Icon as default };
+//# sourceMappingURL=Mark01Icon.js.map
+"#;
+
+#[test]
+fn hugeicons_places_round_strokes_and_fills_in_the_chosen_colour() {
+    let lib = super::library("hugeicons").unwrap();
+    let old = format!("/** @deprecated Use Mark01Icon. */\n{}", MARK.replace("Mark01Icon", "OldMarkIcon"));
+    let archive = tgz(&[
+        ("package/LICENSE.md", "MIT"),
+        ("package/dist/esm/Mark01Icon.js", MARK),
+        ("package/dist/esm/OldMarkIcon.js", &old),
+        ("package/dist/esm/index.js", "export {}"),
+    ]);
+    let root = dir().unwrap();
+    assert_eq!(unpack(lib, &archive, &root), Ok(2));
+    assert_eq!(fa::read_capped(root.join(lib.id).join("LICENSE"), 100).unwrap(), b"MIT");
+    assert!(super::preview(lib, "regular", "old-mark", figcraft_color::Color::BLACK).is_some(), "old names still have a tile");
+    let mut s = Session::new();
+    let found = s.execute("icons.search", &json!({"library": lib.id, "query": "mark 01"})).unwrap();
+    let name = &found["icons"][0]["name"];
+    assert_eq!(name, "mark-01");
+    let r = s.execute("icons.insert", &json!({"library": lib.id, "name": name, "color": "#1256AB"})).unwrap();
+    let id = serde_json::from_value(r["id"].clone()).unwrap();
+    let doc = s.doc().unwrap();
+    let nodes = doc.subtree(id);
+    let colour = figcraft_color::Color::from_hex("#1256AB");
+    let line = nodes.iter().filter_map(|i| doc.node(*i)).find(|n| !n.strokes.is_empty()).unwrap();
+    assert!(line.fills.is_empty(), "the open line has no implicit SVG fill");
+    assert_eq!(line.strokes[0].solid_color(), colour);
+    assert_eq!(line.stroke.cap_start, figcraft_doc::StrokeCap::Round);
+    assert_eq!(line.stroke.join, figcraft_doc::StrokeJoin::Round);
+    assert!(nodes.iter().filter_map(|i| doc.node(*i)).any(|n| n.fills.iter().any(|f| f.solid_color() == colour)), "the dot keeps its fill");
+}
+
+#[test]
+fn hugeicons_refuses_incomplete_data_and_anything_other_than_static_shapes() {
+    let data = MARK.as_bytes();
+    for i in 0..data.len() {
+        assert!(super::hugeicons::svg(&data[..i]).is_none(), "accepted a cut at {i}");
+    }
+    for invalid in [
+        MARK.replace("circle", "script"),
+        MARK.replace("strokeWidth", "onload"),
+        MARK.replace("currentColor", "url(remote)"),
+        MARK.replace("M5 4", "M5 4\" href=\"other"),
+        MARK.replace("\"1.5\"", "width()"),
+    ] {
+        assert!(super::hugeicons::svg(invalid.as_bytes()).is_none(), "{invalid}");
     }
 }
 
@@ -110,9 +174,19 @@ fn nothing_downloads_until_the_user_turns_downloading_on() {
 #[test]
 fn an_archive_without_icons_installs_nothing() {
     let into = dir().unwrap().join("empty-archive");
-    let refused = unpack(&LIBRARIES[1], &tgz(&[("package/README.md", "hi")]), &into);
+    let refused = unpack(&LIBRARIES[1], &tgz(&[("package/LICENSE", "MIT"), ("package/README.md", "hi")]), &into);
     assert!(refused.is_err());
     assert!(!fa::exists(into.join("bootstrap")));
+}
+
+#[test]
+fn an_icon_archive_without_its_licence_is_never_installed() {
+    let into = dir().unwrap().join("missing-licence");
+    let lib = super::library("hugeicons").unwrap();
+    let archive = tgz(&[("package/dist/esm/Mark01Icon.js", MARK)]);
+    let error = unpack(lib, &archive, &into).unwrap_err();
+    assert!(error.contains("licence"), "{error}");
+    assert!(!fa::exists(into.join(lib.id)));
 }
 
 #[test]
@@ -122,6 +196,7 @@ fn a_drawing_finds_the_downloaded_icon_of_its_shape() {
     let (square, circle, minus) =
         (svg(r#"<path d="M40,40H216V216H40Z"/>"#), svg(r#"<circle cx="128" cy="128" r="96"/>"#), svg(r#"<path d="M24,120H232V136H24Z"/>"#));
     let archive = tgz(&[
+        ("package/LICENSE", "MIT"),
         ("package/assets/regular/square.svg", &square),
         ("package/assets/regular/circle.svg", &circle),
         ("package/assets/regular/minus.svg", &minus),
@@ -161,6 +236,7 @@ fn icons_that_dont_render_are_shaped_once_not_forever() {
     let _one = PHOSPHOR.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let blank = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"></svg>"#;
     let archive = tgz(&[
+        ("package/LICENSE", "MIT"),
         ("package/assets/regular/star.svg", SQUARE),
         ("package/assets/thin/blank-thin.svg", blank),
         ("package/assets/thin/broken-thin.svg", "<svg"),

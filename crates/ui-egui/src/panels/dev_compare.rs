@@ -45,11 +45,30 @@ pub struct CompareView {
     /// The change row under the pointer (its layer is highlighted).
     hovered: Option<NodeId>,
     cache: Option<Cached>,
+    /// The ids of the saved versions (oldest first) and those of them that touch the layer.
+    history: (Vec<String>, Vec<String>),
 }
 
 impl CompareView {
     pub fn new(id: NodeId, version: Option<String>) -> Self {
-        Self { id, mode: Mode::default(), split: 0.5, version, hovered: None, cache: None }
+        Self { id, mode: Mode::default(), split: 0.5, version, hovered: None, cache: None, history: Default::default() }
+    }
+
+    /// Open the Inspector's saved-version comparison at the newest entry in its menu.
+    pub(super) fn latest(id: NodeId, versions: &[figcraft_format::Version]) -> Self {
+        let mut view = Self::new(id, None);
+        view.version = view.history(versions).last().cloned();
+        view
+    }
+
+    fn history(&mut self, versions: &[figcraft_format::Version]) -> &[String] {
+        if !self.history.0.iter().eq(versions.iter().map(|v| &v.id)) {
+            self.history = (
+                versions.iter().map(|v| v.id.clone()).collect(),
+                devcompare::focused_versions(versions, self.id).map(|i| versions[i].id.clone()).collect(),
+            );
+        }
+        &self.history.1
     }
 
     /// The view `dev.compare {show}` (or `ui.set`) asks for: `data` holds the layer's `id` and the
@@ -149,10 +168,13 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     let Some(node) = doc.node(view.id) else { return };
     let status = node.dev_status;
     let ready = !status.is_none();
-    // Newest first; a version deleted meanwhile falls back to the handoff snapshot (or the newest
-    // version, for a layer without a handoff status).
-    let versions: Vec<VersionRow> = ds.versions.iter().rev().map(|v| (v.id.clone(), v.name.clone(), v.time)).collect();
-    if view.version.as_ref().is_some_and(|v| !versions.iter().any(|(id, ..)| id == v)) || (!ready && view.version.is_none()) {
+    // Worked out again only when a version is saved or deleted (each is read and compared).
+    let kept = view.history(&ds.versions);
+    // The versions that touch the layer, newest first; a version deleted meanwhile falls back to
+    // the handoff snapshot (or the newest of them, for a layer without a handoff status).
+    let versions: Vec<VersionRow> =
+        ds.versions.iter().rev().filter(|v| kept.contains(&v.id)).map(|v| (v.id.clone(), v.name.clone(), v.time)).collect();
+    if view.version.as_ref().is_some_and(|v| !ds.versions.iter().any(|x| x.id == *v)) || (!ready && view.version.is_none()) {
         view.version = if ready { None } else { versions.first().map(|(id, ..)| id.clone()) };
     }
     if view.version.is_none() && !ready {
@@ -173,7 +195,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         let after = Shot::of_changes(ctx, &doc, view.id, &cmp.changes, false);
         view.cache = Some(Cached { doc: doc.clone(), version: view.version.clone(), version_doc, cmp, before, after });
     }
-    let version_name = view.version.as_ref().and_then(|v| versions.iter().find(|(id, ..)| id == v)).map(|(_, name, _)| name.clone());
+    let version_name = view.version.as_ref().and_then(|v| ds.versions.iter().find(|x| x.id == *v)).map(|x| x.name.clone());
     let t = Tokens::get(ctx);
     let screen = ctx.content_rect();
     let size = vec2(1120.0_f32.min(screen.width() - 64.0).max(560.0), 700.0_f32.min(screen.height() - 96.0).max(320.0));
@@ -207,7 +229,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
                     }
                 });
             });
-            if let Some(a) = footer(ui, &t, &cache.cmp, status, &versions, view.version.as_deref()) {
+            if let Some(a) = footer(ui, &t, &cache.cmp, status, &versions, view.version.as_deref(), version_name.as_deref()) {
                 action = Some(a);
             }
         });
@@ -422,7 +444,7 @@ fn list(ui: &mut Ui, t: &Tokens, cmp: &Comparison, from_version: bool, hovered: 
     let summary = if !cmp.snapshot {
         tr("Changes unknown").to_string()
     } else if cmp.changes.is_empty() {
-        tr("No changes").to_string()
+        if from_version && cmp.changed { tr("Changed") } else { tr("No changes") }.to_string()
     } else {
         let parts: Vec<String> = [(cmp.modified, tr_noop("{n} changed")), (cmp.added, tr_noop("{n} added")), (cmp.removed, tr_noop("{n} removed"))]
             .iter()
@@ -517,8 +539,16 @@ pub(crate) fn property_lines<'a>(ui: &mut Ui, t: &Tokens, depth: usize, lines: i
 
 /// Resolve and Close, and left of them what it compares with: the snapshot from when it was
 /// given its handoff `status` (none: no snapshot) or one of the saved `versions` (`version`, the
-/// one picked).
-fn footer(ui: &mut Ui, t: &Tokens, cmp: &Comparison, status: DevStatus, versions: &[VersionRow], version: Option<&str>) -> Option<Action> {
+/// one picked, named `version_name`: kept when another tool picked a version left out of the list).
+fn footer(
+    ui: &mut Ui,
+    t: &Tokens,
+    cmp: &Comparison,
+    status: DevStatus,
+    versions: &[VersionRow],
+    version: Option<&str>,
+    version_name: Option<&str>,
+) -> Option<Action> {
     let completed = status == DevStatus::Completed;
     let marked = if completed { tr("When marked completed") } else { tr("When marked ready") };
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), BAR_H + 1.0), Sense::hover());
@@ -529,9 +559,7 @@ fn footer(ui: &mut Ui, t: &Tokens, cmp: &Comparison, status: DevStatus, versions
         ui.spacing_mut().item_spacing.x = 8.0;
         if !versions.is_empty() {
             widgets::label(ui, tr("Compare with"), t.text_secondary);
-            let picked = version.and_then(|v| versions.iter().find(|(id, ..)| id == v));
-            let label = picked.map_or_else(|| marked.to_string(), |(_, name, _)| name.clone());
-            let resp = widgets::dropdown(ui, &label, 220.0, Some(Icon::Clock));
+            let resp = widgets::dropdown(ui, version_name.unwrap_or(marked), 220.0, Some(Icon::Clock));
             crate::right::menu_popup(&resp).show(|ui| {
                 if !status.is_none() && crate::right::menu_check(ui, version.is_none(), marked, "") {
                     out = Some(Action::Against(None));
@@ -564,4 +592,141 @@ fn footer(ui: &mut Ui, t: &Tokens, cmp: &Comparison, status: DevStatus, versions
         }
     });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use figcraft_engine::Session;
+    use serde_json::Value;
+
+    fn ex(s: &mut Session, cmd: &str, p: Value) -> Value {
+        s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"))
+    }
+
+    fn id(v: &Value) -> NodeId {
+        NodeId(v["id"].as_u64().unwrap())
+    }
+
+    #[test]
+    fn the_picker_skips_versions_that_only_changed_other_layers() {
+        let mut s = Session::new();
+        let focused = id(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 200, "name": "Focused"})));
+        let child = id(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40, "parent": focused})));
+        let sibling = id(&ex(&mut s, "frame.create", json!({"x": 300, "y": 0, "width": 200, "height": 200, "name": "Sibling"})));
+        let base = ex(&mut s, "file.saveVersion", json!({"name": "Baseline"}))["id"].as_str().unwrap().to_string();
+        ex(&mut s, "node.set", json!({"id": sibling, "props": {"width": 260}}));
+        let other = ex(&mut s, "file.saveVersion", json!({"name": "Sibling only"}))["id"].as_str().unwrap().to_string();
+        ex(&mut s, "node.set", json!({"id": child, "props": {"width": 60}}));
+        let edit = ex(&mut s, "file.saveVersion", json!({"name": "Child"}))["id"].as_str().unwrap().to_string();
+
+        let ds = s.ds().unwrap();
+        assert_eq!(CompareView::new(focused, None).history(&ds.versions), [base.clone(), edit.clone()]);
+        assert_eq!(CompareView::new(sibling, None).history(&ds.versions), [base.clone(), other], "the sibling's own history keeps its edit");
+    }
+
+    #[test]
+    fn focused_history_keeps_a_stacking_change() {
+        let mut s = Session::new();
+        let frame = json!({"x": 0, "y": 0, "width": 100, "height": 100});
+        let focused = id(&ex(&mut s, "frame.create", frame.clone()));
+        ex(&mut s, "frame.create", frame);
+        let base = ex(&mut s, "file.saveVersion", json!({"name": "Baseline"}));
+        ex(&mut s, "arrange.front", json!({"ids": [focused]}));
+        let front = ex(&mut s, "file.saveVersion", json!({"name": "Front"}));
+        assert_eq!(ex(&mut s, "version.list", json!({"layer": focused})), json!([base, front]));
+        let cmp = ex(&mut s, "dev.compare", json!({"id": focused, "version": base["id"]}));
+        assert_eq!(cmp["changes"][0]["id"], json!(focused));
+        assert_eq!(cmp["changes"][0]["properties"][0]["property"], "order");
+    }
+
+    #[test]
+    fn focused_history_keeps_siblings_crossing_in_opposite_directions() {
+        let mut s = Session::new();
+        let mut frame = json!({"x": 0, "y": 0, "width": 100, "height": 100});
+        let bottom = id(&ex(&mut s, "frame.create", frame.clone()));
+        let focused = id(&ex(&mut s, "frame.create", frame.clone()));
+        frame["name"] = json!("Top");
+        let top = id(&ex(&mut s, "frame.create", frame));
+        let base = ex(&mut s, "file.saveVersion", json!({"name": "Baseline"}));
+        ex(&mut s, "arrange.front", json!({"ids": [bottom]}));
+        ex(&mut s, "arrange.back", json!({"ids": [top]}));
+        let swapped = ex(&mut s, "file.saveVersion", json!({"name": "Swapped"}));
+
+        assert_eq!(
+            CompareView::new(focused, None).history(&s.ds().unwrap().versions),
+            [base["id"].as_str().unwrap(), swapped["id"].as_str().unwrap()]
+        );
+        assert_eq!(ex(&mut s, "version.list", json!({"layer": focused})), json!([base, swapped]));
+        let cmp = ex(&mut s, "dev.compare", json!({"id": focused, "version": base["id"]}));
+        assert_eq!(cmp["changes"][0]["id"], json!(focused));
+        let change = &cmp["changes"][0]["properties"][0];
+        assert_eq!(change["property"], "order");
+        assert_eq!(change["before"], "below Top");
+        assert_eq!(change["after"], "above Top");
+    }
+
+    #[test]
+    fn inspector_opens_and_picks_the_focused_image_revisions() {
+        use crate::present_tests::Ui;
+        use base64::Engine as _;
+        use egui::accesskit::Role;
+
+        fn png(red: u8) -> String {
+            let image = image::RgbaImage::from_pixel(2, 2, image::Rgba([red, 0, 0, 255]));
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+            base64::engine::general_purpose::STANDARD.encode(bytes.into_inner())
+        }
+
+        fn click(u: &mut Ui, role: Role, label: &str) {
+            let nodes = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
+            let bounds = nodes
+                .iter()
+                .map(|(_, n)| n)
+                .find(|n| n.role() == role && (n.label() == Some(label) || n.value() == Some(label)))
+                .and_then(|n| n.bounds())
+                .unwrap_or_else(|| panic!("missing {label}"));
+            let at = pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32);
+            u.button(at, true);
+            u.button(at, false);
+            u.frames(2, Vec::new);
+        }
+
+        let mut s = Session::new();
+        let focused = id(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 200})));
+        let child = id(&ex(&mut s, "image.place", json!({"parent": focused, "data": png(0), "width": 40, "height": 40})));
+        let baseline = ex(&mut s, "file.saveVersion", json!({"name": "Baseline"}))["id"].clone();
+        ex(&mut s, "frame.create", json!({"x": 500, "y": 0, "width": 200, "height": 200}));
+        ex(&mut s, "file.saveVersion", json!({"name": "Unrelated sibling"}));
+        let original = s.doc().unwrap().node(child).unwrap().fills.clone();
+        ex(&mut s, "image.replace", json!({"ids": [child], "data": png(255)}));
+        let edit = ex(&mut s, "file.saveVersion", json!({"name": "New image"}))["id"].clone();
+        let replacement = s.doc().unwrap().node(child).unwrap().fills.clone();
+        ex(&mut s, "frame.create", json!({"x": 300, "y": 0, "width": 200, "height": 200}));
+        let sibling = ex(&mut s, "file.saveVersion", json!({"name": "Sibling only"}))["id"].clone();
+        let history = ex(&mut s, "version.list", json!({"layer": focused}));
+        let listed: Vec<_> = history.as_array().unwrap().iter().map(|v| (&v["id"], &v["index"])).collect();
+        assert_eq!(listed, [(&baseline, &json!(0)), (&edit, &json!(2))]);
+        assert_eq!(ex(&mut s, "dev.compare", json!({"id": focused, "version": baseline}))["changed"], true);
+        ex(&mut s, "select.set", json!({"ids": [focused]}));
+        let mut u = Ui::new(s);
+        u.ctx.enable_accesskit();
+        u.app.ui.right_tab = crate::RightTab::Inspect;
+        u.frames(2, Vec::new);
+        click(&mut u, Role::Button, "Compare changes");
+        assert_eq!(u.app.inspect()["devCompare"]["version"], edit);
+        for (from, to, version, fills, changed) in
+            [("New image", "Baseline", baseline, original, true), ("Baseline", "New image", edit, replacement, false)]
+        {
+            click(&mut u, Role::ComboBox, from);
+            click(&mut u, Role::MenuItemCheckBox, to);
+            assert_eq!(u.app.inspect()["devCompare"]["version"], version);
+            let cache = u.app.ui.dev.compare.as_ref().unwrap().cache.as_ref().unwrap();
+            assert_eq!(cache.version_doc.as_ref().unwrap().node(child).unwrap().fills, fills);
+            assert_eq!(cache.cmp.changed, changed);
+        }
+        u.run("dev.compare", json!({"id": focused, "version": sibling, "show": true}));
+        assert_eq!(u.app.inspect()["devCompare"]["version"], sibling);
+    }
 }

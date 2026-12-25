@@ -152,6 +152,12 @@ fn requests(h: &mut KnownHistory, branch: &str, local: &[Version], base: &Replic
 }
 
 impl Session {
+    /// The session tracks this branch's history across reconnects and after merge or archive.
+    /// A newly shared branch has only its replica until the server confirms its creation.
+    pub(crate) fn live_branch_history_shared(&self, main_uid: u64, id: &str) -> bool {
+        self.live.doc(main_uid).is_some_and(|l| l.branch_histories.contains_key(id) || l.branch_replicas.contains_key(id))
+    }
+
     /// Send what changed in the history of the shared branches of live document `main_uid` since
     /// the server last heard (every frame, like the branches' edits).
     pub(super) fn live_branch_versions_sync(&mut self, main_uid: u64) {

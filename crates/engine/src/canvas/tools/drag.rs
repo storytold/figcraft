@@ -1,6 +1,6 @@
 use super::handles::{
-    SNAP_PX, handle_at, held_sides, in_quad, label_at, locked_in, on_corner_square, paints_below, resized_box, scale_factor, selection_box,
-    selection_frame, shape_hint, shared_rotation_degrees,
+    SNAP_PX, handle_at, handle_point, held_sides, in_quad, label_at, locked_in, on_corner_square, paints_below, resized_box, scale_factor,
+    selection_box, selection_frame, shape_hint, shared_rotation_degrees,
 };
 use super::{
     Affine, ArcHandle, ArcHint, Cursor, Document, Gesture, Guide, Handle, ImageScaleMode, LayoutMode, NodeId, NodeKind, PaintKind, Point,
@@ -9,7 +9,7 @@ use super::{
 };
 
 impl Session {
-    pub(super) fn move_down(&mut self, ev: &PointerEvent) -> Result<()> {
+    pub(super) fn move_down(&mut self, ev: &PointerEvent, displayed: Option<&Document>) -> Result<()> {
         let ds = self.ds()?;
         let (doc, sel, page) = (ds.doc.clone(), ds.selection.clone(), ds.page);
         // Clicking outside the text being edited ends editing.
@@ -49,7 +49,7 @@ impl Session {
             self.tool.overlay.shape = shape_hint(&doc, id, handle, ev.zoom);
             return Ok(());
         }
-        if let Some(h) = handle_at(&doc, &sel, ev.p(), ev.zoom).filter(|_| edits) {
+        if let Some(h) = handle_at(displayed.unwrap_or(&doc), &sel, ev.p(), ev.zoom).filter(|_| edits) {
             let ids = roots(&doc, &sel);
             if let Handle::Rotate(_) = h {
                 let Some(b) = selection_box(&doc, &ids) else { return Ok(()) };
@@ -67,6 +67,9 @@ impl Session {
             let Some(frame) = selection_frame(&doc, &ids) else { return Ok(()) };
             let single = ids.len() == 1;
             self.begin_interaction(if self.tool.tool == ToolId::Scale { "Scale" } else { "Resize" })?;
+            if self.tool.tool == ToolId::Scale {
+                self.tool.scale_gesture = self.tool.scale_gesture.wrapping_add(1);
+            }
             self.tool.gesture = Gesture::Resize {
                 start: ev.p(),
                 r: Box::new(ResizeStart { nodes, frame, single, handle: h }),
@@ -75,12 +78,20 @@ impl Session {
             };
             return Ok(());
         }
-        if edits {
-            if let Some(b) = crate::board_table::border_at(&doc, &sel, ev.p(), ev.zoom) {
-                return self.table_border_down(b, ev.p());
-            }
-            self.table_press(&sel, ev.p());
+        if edits && let Some(b) = crate::board_table::border_at(&doc, &sel, ev.p(), ev.zoom) {
+            return self.table_border_down(b, ev.p());
         }
+        // A Shift or Cmd/Ctrl press on a cell of the selected table picks cells on release: for the
+        // rest it is a plain press on the table, which keeps it selected and still drags it. Its hit
+        // stays deep with Cmd/Ctrl, as when it was armed, to reach the table through an unfilled frame.
+        let deep = ev.cmd;
+        let plain;
+        let ev = if edits && self.table_press(&sel, ev) {
+            plain = PointerEvent { shift: false, cmd: false, ctrl: false, ..ev.clone() };
+            &plain
+        } else {
+            ev
+        };
         // A frame's name label picks the frame itself. The background of a top-level frame with
         // layers in it is like the canvas (a press starts a marquee inside it) unless the frame is
         // selected; stepping out from a selected descendant is handled by the marquee below.
@@ -97,7 +108,7 @@ impl Session {
                 })
         };
         let label = label_at(&doc, page, &self.tool.labels, ev.p());
-        let leaf = self.hit_pick(&doc, page, ev.p(), ev.tol() * 2.0, ev.cmd);
+        let leaf = self.hit_pick(&doc, page, ev.p(), ev.tol() * 2.0, deep);
         let hit = label.or(leaf);
         let background_under_cmd = leaf.filter(|l| ev.cmd && label.is_none() && board_background(*l));
         let target = label.or_else(|| leaf.filter(|leaf| !board_background(*leaf)).map(|leaf| select_target(&doc, leaf, &sel, ev.cmd)));
@@ -197,13 +208,7 @@ impl Session {
                     }
                     return Ok(());
                 }
-                let mut targets = Targets::gather(&doc, page, &ids);
-                // A copy dragged out with Alt snaps to the layers it came from too (they stay put).
-                if ev.alt
-                    && let Some(b) = targets.moving
-                {
-                    targets.add_box(b);
-                }
+                let targets = Targets::gather(&doc, page, &ids);
                 if let Err(e) = self.begin_interaction(if ev.alt { "Duplicate" } else { "Move" }) {
                     if deselect.is_some() {
                         self.set_selection(without_target());
@@ -252,13 +257,10 @@ impl Session {
         let mut g = std::mem::take(&mut self.tool.gesture);
         // Alt makes a move a copy whenever it goes down, before the drag or during it, and letting
         // go of it moves the original again; a copy snaps to the layers it came from too.
-        if let Gesture::Move { targets, duplicate, .. } = &mut g
+        if let Gesture::Move { duplicate, .. } = &mut g
             && *duplicate != ev.alt
         {
             *duplicate = ev.alt;
-            if let Some(b) = targets.moving {
-                if ev.alt { targets.add_box(b) } else { targets.remove_box(b) }
-            }
             if let Some(it) = self.ds_mut().ok().and_then(|ds| ds.interaction.as_mut()) {
                 it.label = if ev.alt { "Duplicate" } else { "Move" }.into();
             }
@@ -273,7 +275,7 @@ impl Session {
             *pending_click = false;
         }
         let res = match &g {
-            Gesture::None => return self.hover(ev),
+            Gesture::None => return self.hover(ev, None),
             Gesture::Marquee { start, additive, base, within, .. } => {
                 let r = Rect::from_points(*start, ev.p());
                 self.tool.overlay.marquee = Some([r.x0, r.y0, r.x1, r.y1]);
@@ -311,15 +313,16 @@ impl Session {
                     let doc = self.doc()?;
                     ids.iter().all(|i| doc.node(*i).is_some_and(crate::snap::always_on_pixels))
                 };
-                if boards || self.ds().map(|ds| ds.view.snap_pixel).unwrap_or(true) {
-                    // Keep the box's origin on whole pixels (a rotated parent frame's, inside one);
-                    // snapping to layers comes after, so it wins on the axes it snaps.
-                    d = targets.round_move(d);
-                }
+                // Keep the box's origin on whole pixels (a rotated parent frame's, inside one);
+                // snapping to layers wins on the axes it aligns, and rounds the rest itself.
+                let whole = boards || self.ds().map(|ds| ds.view.snap_pixel).unwrap_or(true);
                 if snap_on {
-                    let (c, g2) = targets.snap_move(d, SNAP_PX / ev.zoom.max(1e-6));
+                    let targets = targets.in_view_for_move(self.ds()?.view.page_rect(), *duplicate);
+                    let (c, g2) = targets.move_alignment(d, SNAP_PX / ev.zoom.max(1e-6), Some(whole));
                     d += c;
                     guides = g2;
+                } else if whole {
+                    d = targets.round_move(d);
                 }
                 if boards {
                     // Frames, sections and components stay on whole pixels even where a layer
@@ -472,8 +475,15 @@ impl Session {
                 self.tool.overlay.guides = if in_flow {
                     Vec::new()
                 } else if ev.alt {
+                    let view = self.ds()?.view.page_rect();
                     let doc = self.doc()?;
-                    doc.bounds_of(&placed).map(|b| crate::distance::neighbours(doc, page, &placed, b)).unwrap_or_default()
+                    doc.bounds_of(&placed)
+                        .map(|b| {
+                            let mut excluded = placed.clone();
+                            excluded.extend(targets.offscreen_originals(view));
+                            crate::distance::neighbours(doc, page, &excluded, b)
+                        })
+                        .unwrap_or_default()
                 } else {
                     guides
                 };
@@ -677,9 +687,10 @@ impl Session {
             (true, true) => Some(Targets::gather(self.doc()?, page, &ids)),
             (true, false) => Some(Targets::gather_for_resize(self.doc()?, page, &ids, held_sides(r.handle, w0, h0, keep, ev.alt))),
         };
-        let mut p = ev.p();
+        // A Scale press can hit a handle from an older render. Apply the drag distance
+        // to the handle on the committed frame before snapping it.
+        let mut p = if scale_tool { frame * handle_point(r.handle, w0, h0) + (ev.p() - start) } else { ev.p() };
         let mut guides = Vec::new();
-        let _ = start;
         // The pixel grid: an upright box's dragged sides land on whole pixels (the Scale tool
         // scales by the factor as dragged). Snapping to layers comes after, so it wins on the axes
         // it snaps.
@@ -693,7 +704,7 @@ impl Session {
             p = Point::new(p.x.round(), p.y.round());
         }
         if let Some(t) = &targets {
-            let (dx, dy, g) = t.snap_point(p.x, p.y, SNAP_PX / ev.zoom.max(1e-6));
+            let (dx, dy, g) = self.visible_targets(t).snap_point(p.x, p.y, SNAP_PX / ev.zoom.max(1e-6));
             p.x += dx;
             p.y += dy;
             guides = g;
@@ -908,7 +919,7 @@ impl Session {
         }
         shown?;
         let p = frame * pivot;
-        self.tool.overlay.scale = Some(ScaleHint { factor: k, pivot: [p.x, p.y] });
+        self.tool.overlay.scale = Some(ScaleHint { gesture: self.tool.scale_gesture, factor: k, pivot: [p.x, p.y] });
         self.tool.overlay.guides = guides;
         Ok(())
     }
@@ -1038,4 +1049,52 @@ fn slid_onto_the_image(start: f64, len: f64, flipped: bool, image: (f64, f64), l
         return start;
     }
     start.max(lo).min(hi - len)
+}
+
+#[test]
+fn releasing_alt_after_the_last_move_drops_the_main_instead_of_its_instance() {
+    use crate::components::tests::{ex, idv, kids, node};
+    use crate::tools::PointerKind;
+    use serde_json::json;
+
+    let mut s = Session::new();
+    let frame = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
+    let main = idv(&ex(&mut s, "component.create", json!({"ids": [frame]})));
+    let event = |kind, x, alt| PointerEvent { alt, ..PointerEvent::at(kind, x, 50.0, 1.0) };
+    s.pointer(&event(PointerKind::Down, 50.0, true)).unwrap();
+    s.pointer(&event(PointerKind::Move, 250.0, true)).unwrap();
+    let [preview] = s.selection()[..] else { panic!("one instance selected") };
+    assert!(matches!(node(&s, preview).kind, NodeKind::Instance { component, .. } if component == main));
+
+    s.pointer(&event(PointerKind::Up, 250.0, false)).unwrap();
+    assert_eq!(kids(&s, s.page().unwrap()), [main]);
+    assert_eq!(s.selection(), [main]);
+    assert_eq!(s.doc().unwrap().world_bounds(main).unwrap().x0, 200.0);
+}
+
+#[test]
+fn a_component_drag_lands_where_the_button_goes_up_not_at_the_last_move() {
+    use crate::components::tests::{ex, idv, kids, node};
+    use crate::tools::PointerKind;
+    use serde_json::json;
+
+    let event = |kind, x, alt| PointerEvent { alt, ..PointerEvent::at(kind, x, 50.0, 1.0) };
+    for alt in [true, false] {
+        let mut s = Session::new();
+        let frame = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
+        let main = idv(&ex(&mut s, "component.create", json!({"ids": [frame]})));
+        s.pointer(&event(PointerKind::Down, 50.0, true)).unwrap();
+        s.pointer(&event(PointerKind::Move, 200.0, true)).unwrap();
+        s.pointer(&event(PointerKind::Move, 250.0, alt)).unwrap();
+        s.pointer(&event(PointerKind::Up, 400.0, alt)).unwrap();
+        let [dropped] = s.selection()[..] else { panic!("one layer selected") };
+        let x0 = s.doc().unwrap().world_bounds(dropped).unwrap().x0;
+        assert_eq!(x0, 350.0, "the drop keeps the 50-point grab offset (alt {alt})");
+        if alt {
+            assert!(matches!(node(&s, dropped).kind, NodeKind::Instance { component, .. } if component == main));
+            assert_eq!(s.doc().unwrap().world_bounds(main).unwrap().x0, 0.0);
+        } else {
+            assert_eq!(kids(&s, s.page().unwrap()), [main]);
+        }
+    }
 }

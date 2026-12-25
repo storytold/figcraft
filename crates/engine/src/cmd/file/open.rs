@@ -119,6 +119,9 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return open_data(s, &d, p, variables.as_ref());
     }
+    if whole(p) {
+        return Err(bad("file.open", "`whole` goes with `data`"));
+    }
     let path = req_string("file.open", p, "path")?;
     crate::file_access::allow(&path, crate::file_access::Access::Read)?;
     // Already open (also through a path alias): switch to it, and say when the file changed on
@@ -352,12 +355,16 @@ pub(super) fn revert(s: &mut Session) -> Result<()> {
 
 /// [`open`] for a file given as base64 `data` (a file dropped without a path on disk): `name` tells
 /// the format. It opens as a new document with no path, so the first save asks where to put it.
+/// With `whole`, a file that wouldn't open in full opens nothing ([`refuse_incomplete`]).
 fn open_data(s: &mut Session, data: &str, p: &Value, variables: Option<&Value>) -> Result<Value> {
     let name = req_string("file.open", p, "name")?;
     let data = data.split_once(',').map_or(data, |(_, b)| b);
     let bytes = base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(|e| bad("file.open", e.to_string()))?;
     let (loaded, rest, retryable) =
         load_with(&bytes, &name, variables, &figcraft_format::rest::no_images, boolean(p, "higherFigLimits").unwrap_or(false))?;
+    if whole(p) {
+        refuse_incomplete(&loaded)?;
+    }
     let warnings = rest || matches!(ext(&name).as_str(), "svg" | "penpot");
     let summary = import_summary(&loaded.doc);
     s.docs.push(DocState::new(loaded.doc, None).with_versions(loaded.versions).with_branches(loaded.branches));
@@ -368,6 +375,23 @@ fn open_data(s: &mut Session, data: &str, p: &Value, variables: Option<&Value>) 
         out["retryWithHigherFigLimits"] = json!(true);
     }
     Ok(out)
+}
+
+/// `file.open {whole: true}`.
+fn whole(p: &Value) -> bool {
+    boolean(p, "whole") == Some(true)
+}
+
+/// Refuse a file read without some of its content: saving it again would lose that content. One that
+/// was only repaired, with nothing removed, is whole.
+fn refuse_incomplete(loaded: &figcraft_format::Loaded) -> Result<()> {
+    let figcraft_format::LeftOut { layers, images, versions, branches, library } = loaded.left_out;
+    if layers + images + versions + branches + library == 0 {
+        return Ok(());
+    }
+    Err(EngineError::Incomplete(format!(
+        "the file doesn't open in full (left out: layers {layers}, images {images}, versions {versions}, branches {branches}, published library {library})"
+    )))
 }
 
 /// Whether `file.import` places the file `name` as an image layer (pictures, camera raw files and
@@ -452,6 +476,7 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
     match ext(&name).as_str() {
         "csv" => crate::board_table::import_csv(s, &bytes, p),
         "svg" => {
+            let as_group = s.prefs.import_assets_as_groups;
             let doc = s.doc_mut()?;
             let (x, y) = (x.unwrap_or(center.0), y.unwrap_or(center.1));
             let imported =
@@ -462,6 +487,9 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
                 && let Some(n) = doc.node_mut(id)
             {
                 n.transform = figcraft_geom::Affine::translate(((x - n.width / 2.0).round(), (y - n.height / 2.0).round()));
+            }
+            if as_group && !doc.get(id)?.children.is_empty() {
+                crate::cmd::structure::frame_to_group(doc, id)?;
             }
             s.set_selection(vec![id]);
             let mut out = json!({"id": id});

@@ -1,12 +1,15 @@
 //! Property editing: `node.set` and the shorthand keys every surface uses.
 
-use figcraft_color::{Color, Paint};
+use std::collections::BTreeMap;
+
+use figcraft_color::{Color, ColorStop, ImageFilters, ImageRendition, ImageScaleMode, Paint, PaintKind, PatternPaint, VideoPlayback};
 use figcraft_doc::{
     AutoLayout, Brush, ChildLayout, DecorationStyle, DevStatus, Document, DynamicStroke, Effect, GridTrack, LayoutMode, LetterSpacing, LineHeight,
-    ListStyle, MAX_LIST_INDENT, MaskType, Node, NodeId, NodeKind, Repeat, Sizing, StrokeCap, StrokeProps, TextAutoResize, TextCase, TextData,
-    TextDecoration, TextPosition, WidthPoint, WidthPreset, WidthProfile, style_weight, valid_axis_tag, valid_feature_tag,
+    ListStyle, MAX_LIST_INDENT, MaskType, Node, NodeId, NodeKind, Repeat, Sizing, StrokeCap, StrokeProps, TextAlignV, TextAutoResize, TextCase,
+    TextData, TextDecoration, TextPosition, WidthPoint, WidthPreset, WidthProfile, style_weight, valid_axis_tag, valid_feature_tag,
 };
 use figcraft_geom::{Affine, Point};
+use figcraft_layout::Placement;
 use serde_json::{Map, Value, json};
 
 use crate::params::{bool_of, color_of, f64_of, fraction_of, get, paints_of};
@@ -18,13 +21,19 @@ pub const STROKE_SIDES: [&str; 4] = ["strokeTopWeight", "strokeRightWeight", "st
 /// Keys `node.set` understands (documented for agents).
 pub const KEYS: &str = "name, visible, locked, opacity (0-1 or \"50%\"), blend, x, y (relative to the parent frame; groups don't count), width, height, rotation (degrees), absoluteRotation (degrees on the page: the layer's angle plus its parents', what the Design panel's field shows; one of the two per call), \
 fills (paints or colours; gradients as {type: linearGradient|radialGradient|angularGradient|diamondGradient, stops: [\"#hex\", ...], from?, to?} too), fill (colour, {$var: variable id or name}, or \"none\"/null: no fill), strokes, stroke (colour, {$var: variable id or name}, or \"none\"/null: no stroke), strokeWeight, strokeAlign (inside|center|outside), strokeSides [t,r,b,l], strokeTopWeight / strokeRightWeight / strokeBottomWeight / strokeLeftWeight (one side; turns on individual strokes), \
-strokeCap / startCap / endCap, strokeJoin, miterAngle (degrees: sharper joins bevel; or miterLimit as a ratio), dashes [..], dashCap (none|round|square; null: dashes take startCap and endCap), widthProfile (preset uniform|wedge|taper|eye|rounded|pinch, [[t, scale], ...] or null), brush (preset id, {preset, spacing, sizeJitter, rotationJitter, scatter, seed, reversed} or null), dynamicStroke (a hand-drawn wobble: {frequency? (turns per 100 px, 0.1-100), wiggle? (px, 0-100), smoothing? (0-1)}: keys left out keep the layer's values; wiggle 0, null or false turns it off; true for the defaults), cornerRadius (n or [tl,tr,br,bl]), cornerStyle (round|chamfer|concave|notch), cornerSmoothing (0-1), effects, \
+strokeCap / startCap / endCap, strokeJoin, miterAngle (degrees: sharper joins bevel; or miterLimit as a ratio), dashes [..], dashCap (none|round|square; null: dashes take startCap and endCap), widthProfile (preset uniform|wedge|taper|eye|rounded|pinch, [[t, scale], ...] or null), brush (preset id, {preset, spacing, sizeJitter, rotationJitter, scatter, seed, reversed} or null), dynamicStroke (a hand-drawn wobble: {frequency? (turns per 100 px, 0.1-100), wiggle? (px, 0-100), smoothing? (0-1)}: keys left out keep the layer's values; wiggle 0, null or false turns it off; true for the defaults), cornerRadius (n or [tl,tr,br,bl]), cornerStyle (round|chamfer|concave|notch), cornerSmoothing (0-1), \
+effects (a list, one per type: {\"type\": \"dropShadow\", \"color\": \"#00000040\", \"offset\": [0, 4], \"radius\": 8, \"spread\": 0, \"showBehind\": false} | \
+{\"type\": \"innerShadow\", \"color\": \"#00000040\", \"offset\": [0, 2], \"radius\": 4, \"spread\": 0} | {\"type\": \"layerBlur\", \"radius\": 8} | \
+{\"type\": \"backgroundBlur\", \"radius\": 8, \"blurType\": \"progressive\", \"startRadius\": 0, \"start\": [0.5, 0], \"end\": [0.5, 1]} | \
+{\"type\": \"noise\", \"mode\": \"mono\", \"size\": 0.5, \"density\": 0.5, \"color\": \"#00000040\"} | {\"type\": \"texture\", \"size\": 0.5, \"radius\": 4, \"clipToShape\": true} | \
+{\"type\": \"glass\", \"lightAngle\": -45, \"lightIntensity\": 0.8, \"refraction\": 0.8, \"depth\": 20, \"dispersion\": 0.5, \"frost\": 4, \"splay\": 0} | \
+{\"type\": \"shader\", \"pattern\": \"waves\", \"scale\": 32, \"angle\": 0, \"color\": \"#3366FF80\", \"secondary\": \"#FF599980\"}; points take [x, y] or {x, y}), \
 clip, isMask, maskType (alpha|vector|luminance), showMask (the mask draws as a layer too, under what it masks), repeat (a group draws its layers again: {kind: radial|horizontal|vertical, count (1-1000, its own place included), offset (radial: from the group centre to the circle centre; row or column: the gap)} or null), layout (null|horizontal|vertical|grid|{...}), gap, crossGap, padding (n or [t,r,b,l]), paddingTop/Right/Bottom/Left, \
 mainAlign (min|center|max, or the auto gaps spaceBetween|spaceAround|spaceEvenly), crossAlign (min|center|max|baseline: first text baselines, horizontal layouts), contentAlign (wrapped lines: auto = packed where crossAlign says | spaceBetween), wrap (rows of a horizontal layout, columns of a vertical one), strokesIncluded (the frame's inside stroke takes up space), reverseZ (canvas stacking: true = first on top), \
 columnGap / rowGap (aliases of gap / crossGap), gridColumns, gridRows, columnTracks / rowTracks ([120 | \"1fr\" | \"auto\" | {sizing, value}]), \
 gridColumn / gridRow (0-based cell anchor, null = auto), gridColumnSpan, gridRowSpan, gridAlignH / gridAlignV (a grid child's alignment in its cell: min|center|max, auto/null = the frame's), sizingH / sizingV (fixed|hug|fill), \
 absolute (ignore auto layout; follows constraints), minWidth, maxWidth, minHeight, maxHeight (null removes), constraints {horizontal, vertical}, grids, exports, characters, fontFamily, fontStyle, fontWeight (a number: 400 Regular, 600 Semi Bold — the nearest face the family has), \
-fontSize, lineHeight (auto|px|\"150%\"), letterSpacing (px|\"2%\"), textAlign (left|center|right|justified), textAlignVertical, textAutoResize \
+fontSize, lineHeight (auto|px|\"150%\"), letterSpacing (px|\"2%\"), textAlign (left|center|right|justified), textAlignVertical (top|middle|bottom; center = middle), textAutoResize \
 (widthAndHeight|height|none|truncate), wordBreak (normal|keepAll: Korean wraps word by word), textDecoration, textDecorationStyle (solid|dotted|wavy), textDecorationThickness / textDecorationOffset \
 (auto|px|\"10%\" of the font size; the offset runs from the baseline down to an underline's top edge), textDecorationSkipInk (underlines break around descenders), \
 textDecorationColor (colour, or auto/null: the text's), textCase (original|upper|lower|title|smallCaps), paragraphSpacing, paragraphIndent, \
@@ -94,19 +103,219 @@ pub fn snake(v: &Value) -> Value {
 /// `v` as an effect list, refusing keys an effect doesn't read: serde dropped them without a word,
 /// so a shadow given `offsetY` kept the default offset.
 pub fn effects_from(cmd: &str, v: &Value) -> Result<Vec<Effect>> {
-    let effects: Vec<Effect> = serde_json::from_value(snake(v)).map_err(|e| bad(cmd, format!("effects: {e}")))?;
-    for (i, given) in v.as_array().into_iter().flatten().enumerate() {
-        refuse_ignored_effect_keys(cmd, &format!("effects[{i}]"), given, |v| serde_json::from_value(snake(v)).ok())?;
+    let Some(list) = v.as_array() else {
+        return Err(bad(cmd, format!("effects: got {}, expected a list of effects like [{{\"type\": \"dropShadow\", \"offset\": [0, 4]}}]", got(v))));
+    };
+    let mut effects = Vec::with_capacity(list.len());
+    for (i, original) in list.iter().enumerate() {
+        let at = format!("effects[{i}]");
+        let given = &effect_points(original);
+        let effect = serde_json::from_value(snake(given))
+            .map_err(|e| bad(cmd, effect_problem(&at, original, true).unwrap_or_else(|| format!("{at}: {e}"))))?;
+        refuse_ignored_effect_keys(cmd, &at, given, |v| serde_json::from_value(snake(v)).ok())?;
+        effects.push(effect);
     }
     Ok(effects)
 }
 
 /// `p[key]` as one effect, read as serde reads it (its aliases too), refusing keys it doesn't read.
 pub fn effect_from(cmd: &str, p: &Value, key: &str) -> Result<Option<Effect>> {
-    let Some(v) = get(p, key) else { return Ok(None) };
-    let effect: Effect = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("`{key}`: {e}")))?;
+    let Some(original) = get(p, key) else { return Ok(None) };
+    let v = &effect_points(original);
+    let effect: Effect =
+        serde_json::from_value(v.clone()).map_err(|e| bad(cmd, effect_problem(key, original, false).unwrap_or_else(|| format!("`{key}`: {e}"))))?;
     refuse_ignored_effect_keys(cmd, &format!("`{key}`"), v, |v| serde_json::from_value(v.clone()).ok())?;
     Ok(Some(effect))
+}
+
+/// An effect with a point (a shadow's offset, a progressive blur's ends) given as `{x, y}`, which
+/// is unambiguous, turned into the `[x, y]` it reads. No effect has a field that is an `{x, y}` object.
+fn effect_points(v: &Value) -> Value {
+    let mut v = v.clone();
+    for field in v.as_object_mut().into_iter().flat_map(|o| o.values_mut()) {
+        let point = field.as_object().filter(|p| p.len() == 2).and_then(|p| Some(json!([p.get("x")?.as_f64()?, p.get("y")?.as_f64()?])));
+        if let Some(point) = point {
+            *field = point;
+        }
+    }
+    v
+}
+
+/// What is wrong with effect `given` at path `at`, when it doesn't read: its type, or the first key
+/// whose value doesn't fit, with what it takes. Values are quoted as given, before [`effect_points`].
+/// `snake_keys` as the caller reads keys: [`effects_from`] after [`snake`], [`effect_from`] as given.
+fn effect_problem(at: &str, given: &Value, snake_keys: bool) -> Option<String> {
+    if !given.is_object() {
+        return Some(format!("{at}: got {}, expected an effect like {{\"type\": \"dropShadow\", \"offset\": [0, 4]}}", got(given)));
+    }
+    let ty = given.get("type");
+    let Some(example) = ty.and_then(Value::as_str).filter(|t| Effect::TYPES.iter().any(|(_, n)| n == t)).and_then(Effect::of_type) else {
+        let types: Vec<&str> = Effect::TYPES.iter().map(|(_, n)| *n).collect();
+        return Some(format!("{at}.type: got {}, expected one of {}", ty.map_or_else(|| "nothing".into(), got), types.join(", ")));
+    };
+    let mut example = serde_json::to_value(example).ok()?;
+    if let Some(o) = example.as_object_mut().filter(|_| ty.and_then(Value::as_str) == Some("shader")) {
+        // A code shader's fields, which the default leaves out; each one works on its own.
+        o.insert("source".into(), json!(SHADER_SOURCE_EXAMPLE));
+        o.insert("params".into(), json!([{"name": "speed", "value": 2}]));
+    }
+    bad_key::<Effect>(at, &effect_points(given), given, &example, snake_keys)
+}
+
+/// Shader code the errors show as an example: it compiles without the parameters shown beside it.
+const SHADER_SOURCE_EXAMPLE: &str = "x";
+
+/// The paint the errors show as an example, besides a plain colour.
+const GRADIENT_EXAMPLE: &str = r##"{"type": "linearGradient", "stops": ["#FF0000", "#0000FF"]}"##;
+
+/// `v` as `key`'s paints, or an error naming the first one that isn't a paint, what in it is wrong
+/// and the form it takes.
+fn paints_from(cmd: &str, key: &str, v: &Value) -> Result<Vec<Paint>> {
+    paints_of(v).ok_or_else(|| {
+        let why = paint_problem(key, v).map(|w| format!(": {w}")).unwrap_or_default();
+        bad(cmd, format!("`{key}` must be paints or colours{why}"))
+    })
+}
+
+/// What is wrong with the first paint of `v` that doesn't read (see [`paints_from`]).
+fn paint_problem(key: &str, v: &Value) -> Option<String> {
+    let (at, given) = match v {
+        Value::Array(a) => a.iter().enumerate().find(|(_, p)| crate::params::paint_of(p).is_none()).map(|(i, p)| (format!("{key}[{i}]"), p))?,
+        other => (key.to_string(), other),
+    };
+    if !given.is_object() {
+        return Some(format!("{at}: got {}, expected a colour like \"#FF0000\" or a paint like {GRADIENT_EXAMPLE}", got(given)));
+    }
+    // A colour as `{r, g, b, a?}` takes no `type`: its wrong channel is what to name.
+    if given.get("type").is_none() && ["r", "g", "b"].iter().any(|k| given.get(k).is_some()) {
+        return bad_key::<Color>(&at, given, given, &json!(Color::BLACK), false)
+            .or_else(|| Some(format!("{at}: got {}, expected a colour like {{\"r\": 1, \"g\": 0, \"b\": 0}} or \"#FF0000\"", got(given))));
+    }
+    let mut norm = given.clone();
+    crate::params::normalize_paint(&mut norm);
+    let example = match norm.get("type").and_then(Value::as_str) {
+        Some("solid") => Paint::solid(Color::BLACK),
+        // `fooGradient` reads as a gradient of kind `foo`: the type given is what is wrong.
+        Some("gradient") if given.get("kind").is_some() || serde_json::from_value::<figcraft_color::GradientKind>(norm["kind"].clone()).is_ok() => {
+            crate::params::paint_of(&serde_json::from_str(GRADIENT_EXAMPLE).ok()?)?
+        }
+        Some("image") => {
+            // A wrong adjustment by name, so it can be replaced without resetting the others.
+            if let Some(filters) = norm.get("filters")
+                && let Some(why) = bad_key::<ImageFilters>(&format!("{at}.filters"), filters, filters, &json!(ImageFilters::default()), false)
+            {
+                return Some(why);
+            }
+            let mut image = Paint::image("hash of a stored image", ImageScaleMode::default());
+            if let PaintKind::Image(img) = &mut image.kind {
+                // Left out of the paint unless set: shown with the two images it names.
+                img.rendition = Some(Box::new(ImageRendition {
+                    original: "hash of the original image".into(),
+                    filters: ImageFilters::default(),
+                    image: "hash of the rendered image".into(),
+                }));
+                // Left out at its default too: shown playing once, to show the keys it takes.
+                img.video = VideoPlayback { looping: false, ..VideoPlayback::default() };
+            }
+            image
+        }
+        // `source` is the id of the layer drawn as the tile.
+        Some("pattern") => Paint { kind: PaintKind::Pattern(PatternPaint::new(1)), ..Paint::solid(Color::BLACK) },
+        _ => {
+            let ty = given.get("type").map_or_else(|| "nothing".into(), got);
+            return Some(format!(
+                "{at}.type: got {ty}, expected solid, linearGradient, radialGradient, angularGradient, diamondGradient, image or pattern"
+            ));
+        }
+    };
+    match norm.get("stops") {
+        Some(stops) if !stops.is_array() => {
+            return Some(format!("{at}.stops: got {}, expected a list of colours like [\"#FF0000\", \"#0000FF\"]", got(stops)));
+        }
+        Some(Value::Array(stops)) => {
+            if let Some((j, stop)) =
+                stops.iter().enumerate().find(|(_, s)| serde_json::from_value::<figcraft_color::ColorStop>((*s).clone()).is_err())
+            {
+                let at = format!("{at}.stops[{j}]");
+                let like = ColorStop { position: 0.5, color: Color::new(1.0, 0.0, 0.0, 1.0) };
+                // A stop object's wrong field by name; anything else (a missing field, not an object) as a whole.
+                return bad_key::<ColorStop>(&at, stop, stop, &serde_json::to_value(like).ok()?, false).or_else(|| {
+                    Some(format!("{at}: got {}, expected a colour like \"#FF0000\" or {{\"position\": 0.5, \"color\": \"#FF0000\"}}", got(stop)))
+                });
+            }
+        }
+        _ => {}
+    }
+    bad_key::<Paint>(&at, &norm, given, &serde_json::to_value(example).ok()?, false)
+}
+
+/// A value an error quotes, with what kind of value it is: `"4" (a string)`.
+fn got(v: &Value) -> String {
+    let kind = match v {
+        Value::Null => return "null".into(),
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    };
+    format!("{} ({kind})", crate::params::shown(v))
+}
+
+/// Where object `given` stops reading as a `T`: the first of its keys whose value, put into
+/// `example` (a `T` that reads), makes that fail, as `{at}.{key}: got …, expected a value like …`.
+/// With `snake_keys` (what `T` reads after [`snake`]) keys are matched in their snake_case form.
+/// The value quoted is the one under the same key in `shown`, the input before it was normalized.
+fn bad_key<T: serde::de::DeserializeOwned + serde::Serialize>(
+    at: &str,
+    given: &Value,
+    shown: &Value,
+    example: &Value,
+    snake_keys: bool,
+) -> Option<String> {
+    let (Some(fields), Some(base)) = (given.as_object(), example.as_object()) else { return None };
+    fields.iter().find_map(|(k, v)| {
+        let one = Value::Object(Map::from_iter([(k.clone(), v.clone())]));
+        let Value::Object(one) = (if snake_keys { snake(&one) } else { one }) else { return None };
+        let (key, value) = one.into_iter().next()?;
+        let parses = |probe: Map<String, Value>| serde_json::from_value::<T>(Value::Object(probe)).ok();
+        // An alias (`startOffset`) of a field `example` writes under its own name (`start`): the field
+        // whose value, moved under `key`, reads back the same, and next to `key` collides with it.
+        let field = if base.contains_key(&key) {
+            key.clone()
+        } else {
+            let alias_of = |b: &String, e: &Value| {
+                let mut both = base.clone();
+                both.insert(key.clone(), e.clone());
+                let mut moved = base.clone();
+                moved.remove(b);
+                moved.insert(key.clone(), e.clone());
+                parses(both).is_none() && parses(moved).and_then(|t| serde_json::to_value(t).ok()).as_ref() == Some(example)
+            };
+            base.iter().find(|(b, e)| alias_of(b, e)).map_or_else(|| key.clone(), |(b, _)| b.clone())
+        };
+        let reads = |value: &Value| {
+            let mut probe = base.clone();
+            probe.remove(&field);
+            probe.insert(key.clone(), value.clone());
+            parses(probe).is_some()
+        };
+        if reads(&value) {
+            return None;
+        }
+        // A field `example` leaves out (unset, or at a default it doesn't write) takes the first of these that reads.
+        // The six numbers are an image's tile transform (the identity), `{seed, origin}` a grain's anchor.
+        let stand_ins = || {
+            let matrix = json!(figcraft_color::IDENTITY6);
+            [json!(1.0), json!(true), json!([0.0, 0.0]), matrix, json!({"seed": 0, "origin": [0.0, 0.0]}), json!(Color::BLACK), json!("text")]
+                .into_iter()
+                .find(|s| reads(s))
+        };
+        // A colour object is shown as hex, where the field reads hex.
+        let hex = |e: &Value| color_of(e).filter(|_| e.is_object()).map(|c| json!(c.to_css_hex())).filter(|h| reads(h));
+        let like = base.get(&field).cloned().or_else(stand_ins).map(|e| format!(", expected a value like {}", hex(&e).unwrap_or(e)));
+        Some(format!("{at}.{k}: got {}{}", got(shown.get(k).unwrap_or(v)), like.unwrap_or_default()))
+    })
 }
 
 /// Most keys an effect object may carry (the widest effect takes about a dozen).
@@ -552,9 +761,9 @@ fn apply_geometry(
     doc: &mut Document,
     id: NodeId,
     props: &Map<String, Value>,
-    k: &str,
-    v: &Value,
+    (k, v): (&str, &Value),
     path_offset: &mut (f64, f64),
+    explicit: &mut BTreeMap<NodeId, Option<Placement>>,
 ) -> Result<bool> {
     match k {
         "path" => {
@@ -603,7 +812,7 @@ fn apply_geometry(
                     (false, false) => (ow, val),
                 }
             };
-            resize_node(doc, id, nw, nh)?;
+            resize_node_except(doc, id, nw, nh, explicit)?;
             // A height set, even to the one it has, is the one a board shape keeps.
             if !is_w {
                 give_height(doc, id);
@@ -669,7 +878,7 @@ fn apply_look(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) -> 
             let b = v.as_str().and_then(figcraft_color::BlendMode::from_name).ok_or_else(|| bad(cmd, "unknown blend mode"))?;
             doc.get_mut(id)?.blend = b;
         }
-        "fills" => set_paints(doc.get_mut(id)?, true, paints_of(v).ok_or_else(|| bad(cmd, "`fills` must be paints or colours"))?),
+        "fills" => set_paints(doc.get_mut(id)?, true, paints_from(cmd, "fills", v)?),
         "fill" => {
             if paint_none(v) {
                 set_paints(doc.get_mut(id)?, true, vec![]);
@@ -678,7 +887,7 @@ fn apply_look(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) -> 
                 set_paints(doc.get_mut(id)?, true, vec![Paint::solid(c)]);
             }
         }
-        "strokes" => set_paints(doc.get_mut(id)?, false, paints_of(v).ok_or_else(|| bad(cmd, "`strokes` must be paints or colours"))?),
+        "strokes" => set_paints(doc.get_mut(id)?, false, paints_from(cmd, "strokes", v)?),
         "stroke" => {
             if paint_none(v) {
                 set_paints(doc.get_mut(id)?, false, vec![]);
@@ -1085,7 +1294,10 @@ fn apply_text(cmd: &str, doc: &mut Document, id: NodeId, props: &Map<String, Val
             text_mut(cmd, doc.get_mut(id)?)?.align_h = enum_of(v).ok_or_else(|| bad(cmd, "textAlign: left|center|right|justified"))?
         }
         "textAlignVertical" => {
-            text_mut(cmd, doc.get_mut(id)?)?.align_v = enum_of(v).ok_or_else(|| bad(cmd, "textAlignVertical: top|middle|bottom"))?
+            // `center`, as the horizontal key says it, can only mean the middle.
+            let align = if v.as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case("center")) { Some(TextAlignV::Middle) } else { enum_of(v) };
+            text_mut(cmd, doc.get_mut(id)?)?.align_v =
+                align.ok_or_else(|| bad(cmd, format!("textAlignVertical: got {}, expected top, middle (or center) or bottom", got(v))))?
         }
         "textAutoResize" => {
             text_mut(cmd, doc.get_mut(id)?)?.auto_resize =
@@ -1311,6 +1523,17 @@ fn apply_variable(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value)
 
 /// Apply a property map to one node. `x`/`y` are relative to the parent.
 pub fn apply(cmd: &str, doc: &mut Document, id: NodeId, props: &Map<String, Value>) -> Result<()> {
+    apply_except(cmd, doc, id, props, &mut BTreeMap::new())
+}
+
+/// Apply properties without resizing descendants whose sizes the same edit sets explicitly.
+pub(super) fn apply_except(
+    cmd: &str,
+    doc: &mut Document,
+    id: NodeId,
+    props: &Map<String, Value>,
+    explicit: &mut BTreeMap<NodeId, Option<Placement>>,
+) -> Result<()> {
     layout_keys_beside_none(cmd, props)?;
     let mut unknown = Vec::new();
     let mut keys: Vec<(&String, &Value)> = props.iter().collect();
@@ -1320,7 +1543,7 @@ pub fn apply(cmd: &str, doc: &mut Document, id: NodeId, props: &Map<String, Valu
     for (k, v) in keys {
         let k = k.as_str();
         if apply_variable(cmd, doc, id, k, v)?
-            || apply_geometry(cmd, doc, id, props, k, v, &mut path_offset)?
+            || apply_geometry(cmd, doc, id, props, (k, v), &mut path_offset, explicit)?
             || apply_look(cmd, doc, id, k, v)?
             || apply_corners(cmd, doc, id, k, v)?
             || apply_layout(cmd, doc, id, k, v)?
@@ -1727,6 +1950,10 @@ pub fn restore_worlds(doc: &mut Document, worlds: &[(NodeId, Affine)]) -> Result
 }
 
 pub fn resize_node(doc: &mut Document, id: NodeId, w: f64, h: f64) -> Result<()> {
+    resize_node_except(doc, id, w, h, &mut BTreeMap::new())
+}
+
+fn resize_node_except(doc: &mut Document, id: NodeId, w: f64, h: f64, explicit: &mut BTreeMap<NodeId, Option<Placement>>) -> Result<()> {
     let n = doc.get(id)?;
     let (ow, oh) = (n.width, n.height);
     let group = n.kind.bounds_follow_children();
@@ -1750,7 +1977,7 @@ pub fn resize_node(doc: &mut Document, id: NodeId, w: f64, h: f64) -> Result<()>
         figcraft_layout::scale_group_children(doc, id, kx, ky);
     } else {
         // In an auto layout frame this moves only the children that ignore auto layout.
-        figcraft_layout::apply_constraints(doc, id, ow, oh);
+        figcraft_layout::apply_constraints_except(doc, id, ow, oh, explicit);
     }
     give_size(doc, id, (ow, oh), (w, h));
     for (c, old) in inner {

@@ -52,6 +52,38 @@ fn a_refused_slot_names_make_slot() {
     assert!(err.contains("`component.makeSlot`") && err.contains("a property named `Content` already exists"), "{err}");
 }
 
+/// A slot property defined on a main without a frame survives a save, is assigned a nested frame
+/// later (one property, which instances fill), and undoing the assignment keeps the definition.
+#[test]
+fn a_slot_defined_unassigned_takes_a_frame_later() {
+    let mut s = Session::new();
+    let (c, title, ..) = slot_card(&mut s);
+    let body = idv(&ex(&mut s, "frame.create", json!({"x": 150, "y": 10, "width": 40, "height": 30, "parent": c, "name": "Body"})));
+    // A layer that can't be a slot is still refused; the component alone defines it unassigned.
+    refused(&mut s, "component.addProperty", json!({"id": c, "name": "Body", "type": "slot", "layer": title}));
+    refused(&mut s, "component.addProperty", json!({"id": c, "name": "Body", "type": "slot", "layer": "bad-id"}));
+    ex(&mut s, "component.addProperty", json!({"id": c, "name": "Body", "type": "slot"}));
+    let slot_props = |s: &mut Session| props_of(s, c).into_iter().filter(|p| p["name"] == "Body").collect::<Vec<_>>();
+    assert_eq!(slot_props(&mut s)[0]["layers"], json!([]));
+    assert!(!is_slot(s.doc().unwrap(), body));
+    let bytes = figcraft_format::save_bytes(s.doc().unwrap(), None).unwrap();
+    let mut s = Session::with_document(figcraft_format::load_bytes(&bytes).unwrap().0);
+    assert_eq!(slot_props(&mut s).len(), 1, "the unassigned slot survives the save");
+    ex(&mut s, "component.bindProperty", json!({"layer": body, "property": "Body", "field": "slot"}));
+    let p = slot_props(&mut s);
+    assert_eq!((p.len(), &p[0]["type"], &p[0]["layers"]), (1, &json!("slot"), &json!([body.0])));
+    assert!(s.undo().unwrap());
+    let p = slot_props(&mut s);
+    assert_eq!((p.len(), &p[0]["layers"]), (1, &json!([])), "undoing the assignment keeps the definition");
+    assert!(!is_slot(s.doc().unwrap(), body));
+    assert!(s.redo().unwrap());
+    let (chip, _) = chip(&mut s);
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": c, "x": 400, "y": 0})));
+    let ichip = idv(&ex(&mut s, "instance.slotInsert", json!({"id": i, "slot": "Body", "component": chip})));
+    assert_eq!(kids(&s, copy_of(&s, i, body)), vec![ichip]);
+    healthy(&s);
+}
+
 #[test]
 fn slots_are_frames_of_a_main_with_a_slot_property() {
     let mut s = Session::new();
@@ -695,4 +727,57 @@ fn random_slot_edits_keep_instances_consistent() {
             assert!(s.doc().unwrap().validate().is_empty());
         }
     }
+}
+
+/// Clearing a slot leaves it empty on purpose (kept when the file is reopened, other instances
+/// untouched) while the main keeps its default content for Reset; a minimum item count refuses it.
+#[test]
+fn a_cleared_slot_stays_empty_until_reset() {
+    let mut s = Session::new();
+    let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 300, "height": 200, "name": "Card"})));
+    let content = idv(&ex(&mut s, "frame.create", json!({"x": 10, "y": 50, "width": 280, "height": 140, "parent": f, "name": "Content"})));
+    ex(&mut s, "text.create", json!({"text": "Label", "x": 0, "y": 0, "parent": content, "props": {"name": "Label"}}));
+    let c = idv(&ex(&mut s, "component.create", json!({"ids": [f]})));
+    ex(&mut s, "component.makeSlot", json!({"id": content}));
+    let (icon, _) = chip(&mut s);
+    let a = idv(&ex(&mut s, "instance.create", json!({"component": c, "x": 400, "y": 0})));
+    let b = idv(&ex(&mut s, "instance.create", json!({"component": c, "x": 800, "y": 0})));
+    let aslot = copy_of(&s, a, content);
+    ex(&mut s, "instance.slotInsert", json!({"id": aslot, "component": icon}));
+    assert_eq!(kids(&s, aslot).len(), 2);
+    let names = |s: &Session, id: NodeId| kids(s, id).iter().map(|k| node(s, *k).name.clone()).collect::<Vec<_>>();
+    // A minimum item count refuses it.
+    ex(&mut s, "component.editProperty", json!({"id": c, "name": "Content", "minItems": 1}));
+    refused(&mut s, "instance.clearSlot", json!({"id": aslot}));
+    ex(&mut s, "component.editProperty", json!({"id": c, "name": "Content", "minItems": null}));
+    assert_eq!(ex(&mut s, "instance.clearSlot", json!({"id": a, "slot": "Content"}))["changed"], true);
+    assert!(kids(&s, aslot).is_empty() && slot_edited(s.doc().unwrap(), aslot));
+    assert_eq!(ex(&mut s, "instance.clearSlot", json!({"id": aslot}))["changed"], false);
+    healthy(&s);
+    let (mut t, _) = crate::component_cycle_tests::reopened(s.doc().unwrap());
+    assert!(kids(&t, aslot).is_empty() && slot_edited(t.doc().unwrap(), aslot), "still empty once reopened");
+    assert_eq!(names(&t, copy_of(&t, b, content)), ["Label"], "the other instance keeps the default");
+    assert_eq!(names(&t, content), ["Label"], "the main keeps its default");
+    ex(&mut t, "instance.resetSlot", json!({"id": aslot}));
+    assert_eq!(names(&t, aslot), ["Label"]);
+    healthy(&t);
+    // The main's own slot, or an instance without `slot`, isn't cleared.
+    refused(&mut t, "instance.clearSlot", json!({"id": content}));
+    refused(&mut t, "instance.clearSlot", json!({"id": a}));
+}
+
+#[test]
+fn clear_slot_uses_selection_only_when_requested_and_skips_empty_undo_steps() {
+    let mut s = Session::new();
+    let (c, _, content, _) = slot_card(&mut s);
+    let a = idv(&ex(&mut s, "instance.create", json!({"component": c, "x": 400, "y": 0})));
+    let slot = copy_of(&s, a, content);
+    let original = kids(&s, slot);
+    s.set_selection(vec![slot]);
+    refused(&mut s, "instance.clearSlot", json!({"id": "bad"}));
+    assert_eq!(ex(&mut s, "instance.clearSlot", json!({}))["changed"], true);
+    assert!(kids(&s, slot).is_empty());
+    assert_eq!(ex(&mut s, "instance.clearSlot", json!({}))["changed"], false);
+    assert!(s.undo().unwrap());
+    assert_eq!(kids(&s, slot), original);
 }

@@ -17,12 +17,12 @@ use std::sync::Arc;
 use figcraft_doc::proto::Action;
 use figcraft_doc::{
     Collection, CollectionId, Document, ImportedComponent, ImportedRecord, ImportedStyle, LibraryAsset, LibraryCollection, LibraryLink,
-    LibraryManifest, LibraryStyle, LibraryVariable, Node, NodeGuid, NodeId, NodeKind, PropDef, PublishedLibrary, Style, StyleKind, Variable,
-    VariableId, Variables, node_images, paint_images, used_images,
+    LibraryManifest, LibraryStyle, LibraryVariable, MovedComponent, Node, NodeGuid, NodeId, NodeKind, PropDef, PublishedLibrary, Style, StyleKind,
+    Variable, VariableId, Variables, node_images, paint_images, used_images,
 };
 use serde_json::Value;
 
-use crate::components::{holds_content, inside_instance, path_map};
+use crate::components::{holds_content, inside_instance, path_map, slot_scope};
 use crate::params::id_of;
 use crate::{EngineError, Result};
 
@@ -72,9 +72,12 @@ pub fn with_hidden_name(name: &str, hidden: bool) -> String {
 /// `Buttons`). Returns the folders, outermost first, and the name shown on its tile.
 pub fn asset_folder(doc: &Document, id: NodeId) -> (Vec<String>, String) {
     let Some(n) = doc.node(id) else { return (Vec::new(), String::new()) };
-    let mut folders: Vec<String> = doc.ancestors(id).iter().rev().filter_map(|a| doc.node(*a)).map(|a| a.name.trim().to_string()).collect();
     let mut parts: Vec<String> = n.name.split('/').map(str::trim).filter(|p| !p.is_empty()).map(str::to_string).collect();
     let label = parts.pop().unwrap_or_else(|| n.name.clone());
+    if let Some(folders) = doc.libraries.component_folders.get(&id) {
+        return (folders.clone(), label);
+    }
+    let mut folders: Vec<String> = doc.ancestors(id).iter().rev().filter_map(|a| doc.node(*a)).map(|a| a.name.trim().to_string()).collect();
     folders.extend(parts);
     (folders, label)
 }
@@ -123,10 +126,12 @@ fn no_library_assets(doc: &Document) -> bool {
 
 /// The layers under `roots` (themselves included) that belong to no instance, as
 /// [`inside_instance`] decides: an instance is one, the layers in it aren't, except the content
-/// a slot of it holds, which stands alone. A root inside an instance counts nothing of its own.
+/// a slot of it holds, which stands alone. A root inside an instance counts nothing of its own,
+/// unless it lies in a slot: the slot takes it as its own content once the command ends.
 fn own_layers(doc: &Document, roots: &[NodeId]) -> Vec<NodeId> {
+    let in_slot = |r: NodeId| doc.node(r).and_then(|n| n.parent).is_some_and(|p| slot_scope(doc, p).is_some());
     let mut out = Vec::new();
-    let mut stack: Vec<(NodeId, bool)> = roots.iter().map(|r| (*r, inside_instance(doc, *r))).collect();
+    let mut stack: Vec<(NodeId, bool)> = roots.iter().map(|r| (*r, inside_instance(doc, *r) && !in_slot(*r))).collect();
     while let Some((id, in_instance)) = stack.pop() {
         let Some(n) = doc.node(id) else { continue };
         if !in_instance {
@@ -177,8 +182,8 @@ pub(crate) fn counting_links<T>(s: &mut crate::Session, detach: bool, edit: impl
 /// duplicated) and in what they hold as inserted, and the library styles, variables and variable
 /// modes of the rest, for the libraries' analytics. An instance inside another instance is part
 /// of it and isn't counted on its own, and what an instance uses is counted as the instance alone
-/// (with the modes it sets itself); the content a slot holds stands alone and counts, and copies
-/// made inside an instance count nothing, as in [`own_layers`].
+/// (with the modes it sets itself); the content a slot holds or is given stands alone and
+/// counts, and copies made elsewhere inside an instance count nothing, as in [`own_layers`].
 pub(crate) fn count_inserted(doc: &mut Document, roots: &[NodeId]) {
     if doc.libraries.components.is_empty() && no_library_assets(doc) {
         return;
@@ -187,8 +192,7 @@ pub(crate) fn count_inserted(doc: &mut Document, roots: &[NodeId]) {
     let mut assets = Vec::new();
     for n in own_layers(doc, roots).into_iter().filter_map(|id| doc.node(id)) {
         if let NodeKind::Instance { component, .. } = n.kind {
-            let root = asset_root(doc, component);
-            found.extend(doc.libraries.components.iter().find(|r| Some(r.root) == root).map(|r| (r.library.clone(), r.key)));
+            found.extend(library_component(doc, component));
         }
         assets.extend(library_keys(doc, n));
     }
@@ -197,6 +201,46 @@ pub(crate) fn count_inserted(doc: &mut Document, roots: &[NodeId]) {
     }
     for (library, key) in assets {
         doc.libraries_mut().count_asset(&library, &key, false, 1);
+    }
+}
+
+/// Credit instances moved into an instance slot. Content in a slot carried along with the
+/// moved layers stays in its original slot.
+pub(crate) fn count_slot_entries(doc: &mut Document, before: &Document, roots: &[NodeId]) {
+    if doc.libraries.components.is_empty() {
+        return;
+    }
+    let slot = |d: &Document, id| d.node(id)?.parent.and_then(|p| slot_scope(d, p));
+    for &root in roots {
+        if doc.node(root).and_then(|n| n.parent) == before.node(root).and_then(|n| n.parent) {
+            continue;
+        }
+        let Some(dest) = slot(doc, root) else { continue };
+        if slot(before, root) == Some(dest) || crate::components::owning_instance(doc, dest).is_none() {
+            continue;
+        }
+        for id in own_layers(doc, &[root]) {
+            if let Some(NodeKind::Instance { component, .. }) = doc.node(id).map(|n| &n.kind)
+                && slot(doc, id) == Some(dest)
+            {
+                count_component_inserted(doc, *component);
+            }
+        }
+    }
+}
+
+/// The library and key of the library component that `component` (a library copy's main, or a
+/// component inside one) belongs to; `None` for a local component.
+fn library_component(doc: &Document, component: NodeId) -> Option<(String, NodeId)> {
+    let root = asset_root(doc, component);
+    doc.libraries.components.iter().find(|r| Some(r.root) == root).map(|r| (r.library.clone(), r.key))
+}
+
+/// Count one insert of main component `component` when it is a library component (an instance
+/// swapped to it, or a new one in a slot), for the libraries' analytics; nothing else is new.
+pub(crate) fn count_component_inserted(doc: &mut Document, component: NodeId) {
+    if let Some((library, key)) = library_component(doc, component) {
+        doc.libraries_mut().count_insert(&library, key);
     }
 }
 
@@ -374,7 +418,7 @@ pub fn default_selection(doc: &Document, prev: Option<&LibraryManifest>) -> Sele
 }
 
 /// `seeds` (variable ids) and every variable they alias or calculate from, transitively, by id.
-fn alias_closure(vars: &Variables, seeds: impl IntoIterator<Item = VariableId>) -> BTreeSet<VariableId> {
+pub(crate) fn alias_closure(vars: &Variables, seeds: impl IntoIterator<Item = VariableId>) -> BTreeSet<VariableId> {
     let mut out = BTreeSet::new();
     let mut stack: Vec<VariableId> = seeds.into_iter().collect();
     if stack.is_empty() {
@@ -530,6 +574,7 @@ pub fn publish(doc: &Document, prev: Option<&PublishedLibrary>, sel: &Selection,
     let libs = snap.libraries_mut();
     (libs.styles, libs.variables, libs.collections) = from;
     libs.stickers = stickers;
+    libs.component_folders = components.iter().map(|id| (*id, asset_folder(doc, *id).0)).collect();
     for h in used_images(&snap) {
         if let Some(img) = doc.images.get(&h) {
             snap.images.insert(h, img.clone());
@@ -616,10 +661,33 @@ pub fn publish(doc: &Document, prev: Option<&PublishedLibrary>, sel: &Selection,
         && (LibraryManifest { version: p.manifest.version, time: p.manifest.time, ..manifest.clone() }) == p.manifest
         && texts(&p.doc) == texts(&snap)
         && p.doc.libraries.stickers == snap.libraries.stickers
+        && p.doc.libraries.component_folders == snap.libraries.component_folders
     {
         return Err(disabled(cmd, format!("no changes to publish since version {}", p.manifest.version)));
     }
     Ok(PublishedLibrary { manifest, doc: Arc::new(snap) })
+}
+
+/// Identity of the snapshot being reviewed. Publishing builds a fresh Library page, whose
+/// generation survives saving and cannot be rewound by undo. Older snapshots lack generation
+/// tokens, so identify those by their manifest, document and image contents.
+pub fn release_token(lib: &PublishedLibrary) -> Result<String> {
+    if let Some(page) = lib.doc.pages.first().and_then(|p| lib.doc.node(*p))
+        && !page.guid.is_zero()
+    {
+        return Ok(format!("{}-{}", lib.manifest.version, page.guid));
+    }
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    serde_json::to_writer(&mut hash, &lib.manifest).map_err(|e| EngineError::Other(e.to_string()))?;
+    figcraft_format::write_json(&lib.doc, &mut hash).map_err(|e| EngineError::Other(e.to_string()))?;
+    for image in lib.doc.images.values() {
+        hash.update(image.byte_len().to_le_bytes());
+        if !image.stream_to(&mut hash).map_err(|e| EngineError::Other(e.to_string()))? {
+            return Err(EngineError::Other("library image unavailable".into()));
+        }
+    }
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 pub(crate) use crate::file_access::Stamp;
@@ -990,7 +1058,8 @@ pub struct VariableMap {
 /// Copy library variables `keys` (with every variable they alias) and collections `collections`
 /// (with those of the variables) into `doc` as linked, read-only copies. Copies the document
 /// already has are kept, or with `update` refreshed in place (same ids, so bindings, aliases and
-/// explicit modes follow) when the library has a newer version.
+/// explicit modes follow; layers set to a mode the library dropped inherit theirs again) when the
+/// library has a newer version.
 pub fn import_variables(
     doc: &mut Document,
     lib: &PublishedLibrary,
@@ -1015,6 +1084,7 @@ pub fn import_variables(
                     && let Some(slot) = doc.variables.collections.iter_mut().find(|x| x.id == r.local)
                 {
                     *slot = Collection { id: r.local.clone(), extends: None, ..c.clone() };
+                    crate::cmd::variables::clear_retired_modes(doc, &r.local);
                     set_record(&mut doc.libraries_mut().collections, ImportedRecord { version, ..r.clone() });
                 }
                 r.local
@@ -1103,7 +1173,13 @@ fn remap_definition_props(props: &mut BTreeMap<String, PropDef>, map: &BTreeMap<
 /// parents, instance mains and prototype destinations; this maps the rest: mirrored layers,
 /// instance swap properties and (with `styles` and `vars`) style links, variable bindings and
 /// explicit modes; references the maps don't know are dropped (bindings with their values kept).
-fn localize(n: &mut Node, src: &Document, map: &BTreeMap<NodeId, NodeId>, styles: Option<&BTreeMap<String, String>>, vars: Option<&VariableMap>) {
+fn localize(
+    n: &mut Node,
+    src: &Document,
+    map: &BTreeMap<NodeId, NodeId>,
+    styles: Option<&BTreeMap<String, String>>,
+    vars: Option<(&VariableMap, &Variables)>,
+) {
     n.source = n.source.and_then(|s| map.get(&s).copied());
     let swaps = match &n.kind {
         NodeKind::Instance { component, .. } if !map.contains_key(component) => {
@@ -1140,11 +1216,18 @@ fn localize(n: &mut Node, src: &Document, map: &BTreeMap<NodeId, NodeId>, styles
         n.map_region_links(|s| styles.get(s).cloned(), |v| Some(v.to_string()));
         n.motion.map_clip_styles(|s| styles.get(s).cloned());
     }
-    if let Some(vars) = vars {
+    if let Some((vars, destination)) = vars {
         n.bound = std::mem::take(&mut n.bound).into_iter().filter_map(|(f, v)| vars.variables.get(&v).map(|l| (f, l.clone()))).collect();
         n.map_region_links(|s| Some(s.to_string()), |v| vars.variables.get(v).cloned());
         n.map_interaction_variables(|v| vars.variables.get(v).cloned());
-        n.var_modes = std::mem::take(&mut n.var_modes).into_iter().filter_map(|(c, m)| vars.collections.get(&c).map(|l| (l.clone(), m))).collect();
+        n.var_modes = std::mem::take(&mut n.var_modes)
+            .into_iter()
+            .filter_map(|(c, m)| {
+                let local = destination.collection_by_id(vars.collections.get(&c)?)?;
+                local.mode_by_id(&m)?;
+                Some((local.id.clone(), m))
+            })
+            .collect();
     }
     n.plugin_data.remove("figcraft.thumbnail");
     for it in &mut n.interactions {
@@ -1228,7 +1311,7 @@ pub fn import(doc: &mut Document, lib: &PublishedLibrary, keys: &[NodeId], updat
         let mut nodes = Vec::with_capacity(sub.len());
         for id in sub {
             let Some(mut n) = src.node(*id).cloned() else { continue };
-            localize(&mut n, src, &map, Some(&styles), Some(&vars));
+            localize(&mut n, src, &map, Some(&styles), Some((&vars, &doc.variables)));
             node_images(&n, &mut hashes);
             nodes.push(n);
         }
@@ -1719,6 +1802,34 @@ pub fn published_main(doc: &mut Document, src: &Document, src_path: Option<&str>
         return Ok(None);
     }
     Ok(from_published(doc, src, src_path, &[root])?.get(&main).copied())
+}
+
+/// The library identity carried by a cut: this file's published asset, else the origin of a main
+/// moved into this file that it has not published yet.
+pub(crate) fn cut_origin(doc: &Document, root: NodeId) -> Option<MovedComponent> {
+    let published = doc.published.as_ref().and_then(|l| {
+        let m = &l.manifest;
+        let asset = m.component(root).filter(|a| a.published)?;
+        Some(MovedComponent { root, library: m.id.clone(), library_name: m.name.clone(), key: root, name: asset.name.clone() })
+    });
+    published.or_else(|| doc.libraries.moved_from(root).cloned())
+}
+
+/// Attach each cut main's origin to its pasted root. Later pastes are copies while that root exists.
+pub(crate) fn record_moved(doc: &mut Document, moved: &[MovedComponent], map: &BTreeMap<NodeId, NodeId>) {
+    for origin in moved {
+        let Some(&root) = map.get(&origin.root) else { continue };
+        if doc.published.as_ref().is_some_and(|own| own.manifest.id == origin.library) {
+            continue;
+        }
+        let same_asset = |x: &MovedComponent| x.library == origin.library && x.key == origin.key;
+        if doc.libraries.moved.iter().any(|x| same_asset(x) && doc.contains(x.root)) {
+            continue;
+        }
+        let libs = doc.libraries_mut();
+        libs.moved.retain(|x| !same_asset(x));
+        libs.moved.push(MovedComponent { root, ..origin.clone() });
+    }
 }
 
 /// Refuse edits of library copies, except by library commands (and imports of other files,
