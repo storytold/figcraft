@@ -572,6 +572,9 @@ impl FigApp {
             }
             canvas::show(self, ui, &mut worker);
             self.worker = Some(worker);
+            if minimized {
+                self.minimized_actions(&ctx, rect, mirrored);
+            }
             if let Some(pill) = pill {
                 ui.scope_builder(egui::UiBuilder::new().id_salt("toolbar"), |ui| {
                     // Painted and pressed over the sidebars where the canvas is narrower than it.

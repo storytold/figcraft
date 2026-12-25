@@ -90,6 +90,9 @@ pub struct Prefs {
     /// selection outline follows the pointer, and the canvas shows them where they were until the
     /// drag ends, so a move in a heavy file asks for no render while it lasts (`pref.liveDrag`).
     pub live_drag: bool,
+    /// Button groups shown beside Expand on the minimized canvas.
+    pub minimized_history: bool,
+    pub minimized_zoom: bool,
     /// A mouse wheel zooms the canvas about the pointer, and Cmd/Ctrl+wheel scrolls it (off: the
     /// other way round). Trackpads are unchanged.
     pub scroll_wheel_zoom: bool,
@@ -342,6 +345,8 @@ impl Default for Prefs {
             number_keys_opacity: true,
             show_dimensions: true,
             live_drag: true,
+            minimized_history: true,
+            minimized_zoom: true,
             scroll_wheel_zoom: false,
             invert_zoom: false,
             wheel_steps_fields: false,

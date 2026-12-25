@@ -396,6 +396,31 @@ pub(crate) fn control(u: &mut Ui, role: egui::accesskit::Role, label: &str) -> O
     Some(pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
 }
 
+#[test]
+fn minimized_actions_follow_preferences_and_operate_on_the_document() {
+    use egui::accesskit::Role;
+    let (mut u, _) = ui();
+    let toolbar = |u: &mut Ui| control(u, Role::Toolbar, "Minimized canvas controls");
+    assert!(toolbar(&mut u).is_none());
+    u.app.run("view.minimize", json!({"on":true}));
+    assert!(toolbar(&mut u).is_some());
+    let undo = control(&mut u, Role::Button, "Undo").unwrap();
+    let depth = u.app.session.undo_depth().0;
+    u.button(undo, true);
+    u.button(undo, false);
+    assert!(u.app.session.undo_depth().0 < depth);
+    u.app.run("pref.minimizedHistory", json!({"on":false})).unwrap();
+    assert!(control(&mut u, Role::Button, "Undo").is_none());
+    let zoom = control(&mut u, Role::Button, "Zoom in").unwrap();
+    let scale = u.app.session.ds().unwrap().view.zoom;
+    u.button(zoom, true);
+    u.button(zoom, false);
+    assert!(u.app.session.ds().unwrap().view.zoom > scale);
+    u.app.run("pref.minimizedZoom", json!({"on":false})).unwrap();
+    assert!(toolbar(&mut u).is_none());
+    assert!(control(&mut u, Role::Button, "Expand the interface").is_some());
+}
+
 /// "You can click Minimize next to the file name to collapse the navigation bar, left sidebar,
 /// and right sidebar" (Explore the navigation bar and left sidebar; Shift+Cmd/Ctrl+\ too): the
 /// rail and both sidebars go, the toolbar and the widths stay. "If you select an object while

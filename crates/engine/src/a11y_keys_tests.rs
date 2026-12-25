@@ -124,3 +124,15 @@ fn the_invert_zoom_preference_toggles_and_is_saved() {
     let old: crate::Prefs = serde_json::from_value(json!({"theme": "dark"})).unwrap();
     assert!(!old.invert_zoom);
 }
+
+#[test]
+fn minimized_groups_persist_independently_and_reject_invalid_settings() {
+    let mut s = Session::new();
+    s.prefs = serde_json::from_value(json!({"theme":"dark"})).unwrap();
+    assert!(s.execute("pref.minimizedZoom", &json!({"on":"sometimes"})).is_err());
+    s.execute("pref.minimizedHistory", &json!({"on":false})).unwrap();
+    let saved: crate::Prefs = serde_json::from_value(serde_json::to_value(&s.prefs).unwrap()).unwrap();
+    assert!(!saved.minimized_history && saved.minimized_zoom);
+    assert_eq!(s.execute("pref.minimizedZoom", &json!({})).unwrap()["on"], false);
+    assert_eq!(s.execute("pref.minimizedHistory", &json!({"on":"false"})).unwrap()["on"], false);
+}
