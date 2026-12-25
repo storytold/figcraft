@@ -59,7 +59,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "node.create",
             "Create layer",
-            "{type: rectangle|ellipse|polygon|star|line|arrow|vector|text|frame|section|component|slice|document, x?, y? (relative to the parent frame; groups don't count), width?, height?, parent? (id; default: the page), index?, name?, text? | characters? (for text), markdown? (for a document: its Markdown source, which its layers are made from: headings, paragraphs, lists, fenced code, links), path? | points? (vector: SVG path data | [[x,y],..]; x/y move their own origin, so the layer's left/top is x/y plus their box's unscaled offset), closed? (vector), props? {node.set keys}, select? (default true), children? ([node.create params without parent, each with children? of its own]: made inside it in the same undo step; the result mirrors the tree, {id, children: [{id, children?}, …]})}",
+            "{type: rectangle|ellipse|polygon|star|line|arrow|vector|text|frame|section|component|slice|document, x?, y? (relative to the parent frame; groups don't count), width?, height?, parent? (id; default: the page), index?, name?, text? | characters? (for text), markdown? (for a document: its Markdown source, which its layers are made from: headings, paragraphs, lists, fenced code, links), path? | points? (vector: SVG path data | [[x,y],..]; x/y move their own origin, so the layer's left/top is x/y plus their box's unscaled offset), closed? (vector), props? {node.set keys}, fit? (text only: size it to its box, true | text.fit's {minSize?, maxSize?, maxLines?, orphans?}: the largest font size at which it fits `width` and, when given, `height`; without `height` it needs maxLines or maxSize; the result says {fit: {fontSize, lines, width, height, fits, orphan}}), select? (default true), children? ([node.create params without parent, each with children? of its own]: made inside it in the same undo step; the result mirrors the tree, {id, children: [{id, children?}, …]})}",
             true,
             create
         ),
@@ -99,7 +99,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "text.create",
             "Text",
-            "{text | characters, x?, y? (ignored inside an auto layout parent unless props.absolute is true, which keeps the transform they set), parent?, index?, name? (default: the first line), width? (fixed width wraps), props? (fontSize, fontWeight, fontFamily, …), select? (default true)}",
+            "{text | characters, x?, y? (ignored inside an auto layout parent unless props.absolute is true, which keeps the transform they set), parent?, index?, name? (default: the first line), width? (fixed width wraps), height? (with fit, or a fixed-size text), props? (fontSize, fontWeight, fontFamily, …), fit? (text only: size it to its box, true | text.fit's {minSize?, maxSize?, maxLines?, orphans?}: the largest font size at which it fits `width` and, when given, `height`; without `height` it needs maxLines or maxSize; the result says {fit: {fontSize, lines, width, height, fits, orphan}}), select? (default true)}",
             true,
             |s, p| { create_kind(s, p, "text") }
         ),
@@ -547,14 +547,26 @@ fn create_layer(s: &mut Session, p: &Value) -> Result<Value> {
     keep_fixed_text_height(cmd, doc, nid, p)?;
     // A family that isn't installed, or a `fontStyle` it lacks, draws in another face, the same as
     // `node.set` says.
-    let warnings = match get(p, "props") {
+    let mut warnings = match get(p, "props") {
         Some(Value::Object(props)) if doc.node(nid).is_some_and(|n| n.kind.text().is_some()) => super::edit::font_warnings(doc, &[nid], props),
         _ => Vec::new(),
+    };
+    let fitted = match get(p, "fit") {
+        None | Some(Value::Bool(false)) => None,
+        Some(options) => Some(crate::textfit::fit_new(cmd, doc, nid, options, num(p, "height"))?),
     };
     if boolean(p, "select").unwrap_or(true) {
         ds.selection = vec![nid];
     }
-    if warnings.is_empty() { Ok(json!({"id": nid})) } else { Ok(json!({"id": nid, "warnings": warnings})) }
+    let mut out = json!({"id": nid});
+    if let Some((fit, warning)) = fitted {
+        out["fit"] = fit;
+        warnings.extend(warning);
+    }
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
+    }
+    Ok(out)
 }
 
 fn frame_create(s: &mut Session, p: &Value) -> Result<Value> {

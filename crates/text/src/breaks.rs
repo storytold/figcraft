@@ -196,6 +196,23 @@ pub(crate) fn safe_emergency_break(a: char, b: char) -> bool {
     !is_trailing_mark(b) && !matches!(a, '\u{0E40}'..='\u{0E44}' | '\u{0EC0}'..='\u{0EC4}')
 }
 
+/// The first word (up to a space on either side) that a line of `layout`, the layout of `t`, breaks
+/// where the text allows no break: the box is narrower than the word.
+pub fn broken_word(t: &figcraft_doc::TextData, layout: &crate::TextLayout) -> Option<String> {
+    let chars: Vec<char> = t.characters.chars().collect();
+    let words = word_breaks(&chars);
+    let held = if t.word_break == figcraft_doc::WordBreak::KeepAll { keep_all_holds(&chars) } else { Vec::new() };
+    let marked = |list: &[bool], at: usize| list.get(at).copied().unwrap_or(false);
+    let broken = |at: &usize| {
+        let (Some(&a), Some(&b)) = (at.checked_sub(1).and_then(|i| chars.get(i)), chars.get(*at)) else { return false };
+        !(is_space(a) || is_space(b) || marked(&words, *at) || (break_between(a, b) && !marked(&held, *at)))
+    };
+    let at = layout.lines.iter().filter(|l| !l.para_end && !l.break_after).map(|l| l.char_end).find(broken)?;
+    let ends = |c: &&char| is_space(**c) || matches!(**c, '\n' | '\u{2028}');
+    let start = chars.iter().take(at).rev().take_while(|c| !ends(c)).count();
+    Some(chars.iter().skip(at - start).take_while(|c| !ends(c)).collect())
+}
+
 /// For each char of `text`, whether it starts a grapheme cluster (a user-perceived character:
 /// an emoji sequence, a letter with its combining marks).
 pub(crate) fn grapheme_starts(text: &str) -> Vec<bool> {

@@ -946,7 +946,7 @@ a later step can use `{"$step": 0, "field": "ids/0"}` to target the first match.
 | `create_node {type, x, y, width, height, parent, index, name, text, path, props, fields?, outline?}` | Create a frame, rectangle, ellipse, polygon, star, line, arrow, text, vector, section, component or slice; returns `{id, node}`. `warnings` reports a fontFamily that isn't installed (with where to get it) or a fontStyle that draws in another face. `fields` / `outline` shrink `node` as they do for `get_node`; a bad option is an error and creates nothing. |
 | `mermaid_to_board {source, x?, y?}` | A Mermaid flowchart as editable board objects on the open board: shapes with text joined by connectors that follow them, laid out along the diagram's direction, in one undo step (`board.mermaid`, below under Boards). Returns `{direction, ids, nodes, connectors}`; what a board can't draw is refused with the reason. |
 | `set_properties {ids, props, fields?, outline?}` | `node.set` on layers (geometry, fills, strokes, effects, corner radius, auto layout, sizing, constraints, masks (`isMask`, `maskType: alpha\|vector\|luminance`, `showMask`: the mask also draws as a layer under what it masks), a group's repeat (`repeat: {kind: radial\|horizontal\|vertical, count, offset}` or `null`: its layers drawn `count` times around a circle `offset` below its centre or in a row or column `offset` apart; repeats inside repeats draw at most 10,000 copies together, and an edit that would take one past that (a new repeat, a move into a repeated group, a main component edit its instances would multiply) is refused, while one a file brings in stays as it is through edits, Undo and Redo; a group inside an instance takes its repeat from the main component; `get_node` shows `repeat.drawn: false` when the copy cap keeps a repeat from drawing (repeats around it already multiply past 10,000), and `true` otherwise, a repeat reopened from a file included; `run_command` `object.applyRepeat` makes the copies real layers, the copies of several layers each in a group of their own, outer repeats before the ones in them (refused when holding the copies would change the box of a group a pattern tiles, auto layout included), and `object.ungroup`, `vector.flatten`, `component.create` (and its multiple and set forms) on the group itself, and `bool.subtractEach` / `bool.intersectEach` on layers in it refuse a repeated group until then; SVG and PDF export write the copies of the layers they export as those layers), handoff status (`devStatus: none\|readyForDev\|completed`; marking again clears "Changed"), a section's `sectionContentsHidden`, text…); returns the updated layers (up to 20) and `warnings` (a fontFamily that isn't installed, with where to get it; a fontStyle that draws in another face), which `fields` / `outline` shrink as they do for `get_node`; a bad option is an error and sets nothing. |
-| `create_node {type, x, y, width, height, parent, index, name, text, path, props, children}` | Create a frame, rectangle, ellipse, polygon, star, line, arrow, text, vector, section, component or slice; returns `{id, node}`. `warnings` reports a fontFamily that isn't installed (with where to get it) or a fontStyle that draws in another face. `children` makes the layers inside it in the same call and undo step: each takes the same keys but `parent`, its own `children` included, and the result's `children` mirrors the tree (`[{id, children?}, …]`), so a batch step names any of them with a `field` path such as `children/1/id`. A refused child is named by its place (`children[1].children[0]: …`) and nothing is made (#2185). |
+| `create_node {type, x, y, width, height, parent, index, name, text, path, props, fit, children}` | Create a frame, rectangle, ellipse, polygon, star, line, arrow, text, vector, section, component or slice; returns `{id, node}`. `warnings` reports a fontFamily that isn't installed (with where to get it) or a fontStyle that draws in another face. `fit` makes a text as large as its `width` and `height` allow (`text.fit`, under [Filling copies with data](#filling-copies-with-data)). `children` makes the layers inside it in the same call and undo step: each takes the same keys but `parent`, its own `children` included, and the result's `children` mirrors the tree (`[{id, children?}, …]`), so a batch step names any of them with a `field` path such as `children/1/id`. A refused child is named by its place (`children[1].children[0]: …`) and nothing is made (#2185). |
 | `set_properties {ids, props}` | `node.set` on layers (geometry, fills, strokes, effects, corner radius, auto layout, sizing, constraints, masks (`isMask`, `maskType: alpha\|vector\|luminance`, `showMask`: the mask also draws as a layer under what it masks), a group's repeat (`repeat: {kind: radial\|horizontal\|vertical, count, offset}` or `null`: its layers drawn `count` times around a circle `offset` below its centre or in a row or column `offset` apart; repeats inside repeats draw at most 10,000 copies together, and an edit that would take one past that (a new repeat, a move into a repeated group, a main component edit its instances would multiply) is refused, while one a file brings in stays as it is through edits, Undo and Redo; a group inside an instance takes its repeat from the main component; `get_node` shows `repeat.drawn: false` when the copy cap keeps a repeat from drawing (repeats around it already multiply past 10,000), and `true` otherwise, a repeat reopened from a file included; `run_command` `object.applyRepeat` makes the copies real layers, the copies of several layers each in a group of their own, outer repeats before the ones in them (refused when holding the copies would change the box of a group a pattern tiles, auto layout included), and `object.ungroup`, `vector.flatten`, `component.create` (and its multiple and set forms) on the group itself, and `bool.subtractEach` / `bool.intersectEach` on layers in it refuse a repeated group until then; SVG and PDF export write the copies of the layers they export as those layers), handoff status (`devStatus: none\|readyForDev\|completed`; marking again clears "Changed"), a section's `sectionContentsHidden`, text…); returns the updated layers. |
 | `inspect_document {depth, allPages, fields?, outline?}` | The document as JSON (its `id`, layer tree, styles, selection, history); `fields` selects layer properties, `outline: true` gives a compact tree (below). The tools that act on a document also take `document` (see Naming the document below). |
 | `get_node {id, depth, fields?, outline?}` | One layer as JSON; takes the same `fields` and `outline` options; `pluginData` (`{key: value}`, values as strings) when the layer or page has layer data written with `set_properties {props: {pluginData}}`. |
@@ -1138,12 +1138,41 @@ format. Text `fit` runs after the resize. Use case: one call turns a 1080×1350 
 (1080×1920) and square (1080×1080) files for each slide of a carousel; the frame must be auto layout (fixed-
 position children keep their place).
 
-`text.fit {ids?, maxLines?, minSize?, orphans?}` gives a text layer with a fixed width (auto height or fixed size)
-the largest font size, down to `minSize` (default 60% of the current), at which it stays within `maxLines` lines
-and its box's height. Every style run scales by the same factor. A one-word last line (an orphan) is avoided by
-shrinking up to 8% more, else by keeping the last two words together with a no-break space. A one-word paragraph after a hard line break is not an orphan. Text never
-grows, text that already fits keeps its exact size, and sizes round to a tenth without going below `minSize`.
-Returns `{fitted: [{id, fontSize, lines, fits, orphan}]}`. Use case: a carousel slide "Lighthouse 100. Loads in under
+`text.fit {ids?, width?, height?, minSize?, maxSize?, maxLines?, orphans?, same?}` gives a text layer the largest
+font size at which it stays within its box and `maxLines` lines and no word is broken in the middle. It sets the
+size once; the text stays ordinary text. Every style run scales by the same factor, and so do line heights and
+letter spacing set in pixels.
+
+- **As large as its box:** `width` and `height` give the text that box first, and it may grow as well as shrink,
+  from `minSize` (default 8) to `maxSize` (default: no limit). Without `height` the box is as tall as the text, so
+  `maxLines` or `maxSize` has to limit it. `maxSize` alone lets a text grow in the box it has.
+- **Shrink only:** without `width`, `height` and `maxSize` text never grows: it goes down to `minSize` (default 60%
+  of the current size), and text that already fits keeps its exact size.
+- **One size for several texts:** `same: true` gives all `ids` the largest size at which each of them fits, so card
+  headlines match.
+- **Orphans:** with `orphans: true` (the default when only shrinking) a one-word last line is avoided by shrinking up
+  to 8% more, else by keeping the last two words together with a no-break space. A one-word paragraph after a hard
+  line break is not an orphan.
+
+Returns `{fitted: [{id, fontSize, lines, width, height, fits, orphan}], warnings?}`; `width` and `height` are the drawn
+text's. A text that doesn't fit even at `minSize` gets `minSize`, `fits: false` and a warning with its name and the
+reason. Text on a path is refused.
+
+`node.create` and `text.create` take the same as `fit` (`true` or `{minSize?, maxSize?, maxLines?, orphans?}`), also
+inside `children`: the layer's `width` and `height` are the box, and the result has `fit` with the entry above. Text
+that fills an auto layout parent has no size yet when it is made: run `text.fit` on it in a later step.
+
+```json
+{"command": "node.create", "params": {"type": "frame", "width": 1080, "height": 1080, "children": [
+  {"type": "text", "text": "Fresh bread every morning", "x": 80, "y": 80, "width": 920, "height": 400, "fit": true, "props": {"fontStyle": "Bold"}}
+]}}
+{"command": "text.fit", "params": {"ids": [12, 15, 18], "width": 280, "height": 90, "maxLines": 2, "same": true}}
+```
+
+`text.measure {text, props?, width?}` returns `{width, height, lines, warnings?}` for a text with those `node.set` props,
+wrapped at `width` when given, and changes nothing.
+
+Use case of shrinking: a carousel slide "Lighthouse 100. Loads in under
 1s." at 96px broke into three lines with "1s." alone; with `fit: {maxLines: 3}` it is two balanced lines.
 
 ```json

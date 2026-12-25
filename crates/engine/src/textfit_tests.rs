@@ -133,3 +133,159 @@ fn review_a_one_word_paragraph_is_not_an_orphan() {
     let NodeKind::Text(tx) = &doc.node(t).unwrap().kind else { panic!() };
     assert_eq!(tx.characters, "Two words\nOne", "no no-break space in an earlier paragraph");
 }
+
+/// The one `fitted` entry of a `text.fit` result.
+fn entry(r: &serde_json::Value) -> &serde_json::Value {
+    assert_eq!(r["fitted"].as_array().map(Vec::len), Some(1), "{r}");
+    &r["fitted"][0]
+}
+
+fn made(s: &mut Session, text: &str, props: serde_json::Value) -> NodeId {
+    figcraft_text::scan_system_fonts();
+    idv(&ex(s, "text.create", json!({"text": text, "name": "Title", "props": props})))
+}
+
+/// Text made without a box grows to the one the call gives it, on one line and wrapped: a little
+/// larger no longer fits, and one undo takes it all back.
+#[test]
+fn text_grows_to_the_box_it_is_given() {
+    let mut s = Session::new();
+    let t = made(&mut s, "Fresh bread every morning", json!({"fontSize": 12}));
+    let one = ex(&mut s, "text.fit", json!({"ids": [t], "width": 600, "maxLines": 1}));
+    let one = entry(&one).clone();
+    assert_eq!((one["lines"].as_u64(), one["fits"].as_bool()), (Some(1), Some(true)), "{one}");
+    let width = one["width"].as_f64().unwrap();
+    assert!(width <= 600.5 && width > 570.0, "it fills the width: {one}");
+
+    let wrapped = ex(&mut s, "text.fit", json!({"ids": [t], "width": 600, "height": 400}));
+    let wrapped = entry(&wrapped).clone();
+    assert!(wrapped["lines"].as_u64() > Some(1) && wrapped["fits"] == true, "{wrapped}");
+    let chosen = size(&s, t);
+    assert!(chosen > one["fontSize"].as_f64().unwrap(), "{wrapped}");
+    let n = s.doc().unwrap().node(t).unwrap();
+    assert_eq!((n.width, n.height), (600.0, 400.0), "the box is the one asked for");
+    let larger = ex(&mut s, "text.fit", json!({"ids": [t], "minSize": chosen + 0.2, "maxSize": chosen + 0.2}));
+    assert_eq!(entry(&larger)["fits"], false, "a little larger doesn't fit: {larger}");
+
+    for _ in 0..3 {
+        ex(&mut s, "edit.undo", json!({}));
+    }
+    assert_eq!(size(&s, t), 12.0, "each fit is one undo step");
+}
+
+#[test]
+fn a_long_word_is_never_broken() {
+    let mut s = Session::new();
+    let word = "Donaudampfschifffahrtsgesellschaft";
+    let t = made(&mut s, &format!("Die {word}"), json!({}));
+    // The height alone would allow far larger text, with the word cut in two.
+    let r = ex(&mut s, "text.fit", json!({"ids": [t], "width": 400, "height": 900}));
+    assert_eq!(entry(&r)["fits"], true, "{r}");
+    let chosen = size(&s, t);
+    let one = ex(&mut s, "text.measure", json!({"text": word, "props": {"fontSize": chosen}}));
+    let width = one["width"].as_f64().unwrap();
+    assert!(width <= 400.5 && width > 380.0, "the word fills the width: {one}");
+    let cut = ex(&mut s, "text.measure", json!({"text": word, "props": {"fontSize": chosen * 1.2}, "width": 400}));
+    assert!(cut["warnings"].to_string().contains(word), "{cut}");
+}
+
+#[test]
+fn text_that_cannot_fit_gets_the_smallest_size_and_a_warning() {
+    let mut s = Session::new();
+    let t = made(&mut s, "Donaudampfschifffahrtsgesellschaft", json!({}));
+    for (limits, reason) in
+        [(json!({"width": 60, "height": 300, "minSize": 20}), "Donaudampf"), (json!({"width": 2000, "height": 10, "minSize": 20}), "tall")]
+    {
+        let mut p = limits;
+        p["ids"] = json!([t]);
+        let r = ex(&mut s, "text.fit", p);
+        assert_eq!((entry(&r)["fits"].as_bool(), size(&s, t)), (Some(false), 20.0), "{r}");
+        let warning = r["warnings"][0].as_str().unwrap();
+        assert!(warning.contains("Title") && warning.contains(reason), "{warning}");
+    }
+    // Nothing would stop it from growing, and an impossible range is a mistake.
+    assert!(s.execute("text.fit", &json!({"ids": [t], "width": 300})).is_err());
+    assert!(s.execute("text.fit", &json!({"ids": [t], "height": 50, "minSize": 30, "maxSize": 20})).is_err());
+}
+
+/// Styles in one text keep their proportions, a pixel line height among them, and a size bound to
+/// a variable lets go of it (the variable would write its value back).
+#[test]
+fn mixed_styles_and_bound_sizes_scale() {
+    let mut s = Session::new();
+    let t = made(&mut s, "Big and small", json!({"fontSize": 20, "lineHeight": 24}));
+    ex(&mut s, "text.style", json!({"id": t, "start": 8, "end": 13, "fontSize": 10}));
+    ex(&mut s, "variable.createCollection", json!({"name": "Type"}));
+    ex(&mut s, "variable.create", json!({"collection": "Type", "name": "title", "type": "number", "value": 20}));
+    let bound = made(&mut s, "Bound", json!({"fontSize": 20}));
+    ex(&mut s, "variable.bind", json!({"ids": [bound], "field": "fontSize", "variable": "title"}));
+    ex(&mut s, "text.fit", json!({"ids": [t, bound], "width": 600, "maxLines": 1}));
+    assert!(size(&s, bound) > 25.0, "{}", size(&s, bound));
+    let doc = s.doc().unwrap();
+    let NodeKind::Text(tx) = &doc.node(t).unwrap().kind else { panic!() };
+    let (big, small) = (tx.style_at(0), tx.style_at(9));
+    assert!(big.font_size > 25.0, "{}", big.font_size);
+    assert!((big.font_size / small.font_size - 2.0).abs() < 0.02, "{} {}", big.font_size, small.font_size);
+    let figcraft_doc::LineHeight::Pixels(line) = big.line_height else { panic!("{:?}", big.line_height) };
+    assert!((line / big.font_size - 1.2).abs() < 0.01, "{line}");
+}
+
+#[test]
+fn several_texts_share_the_largest_size_all_fit_at() {
+    let mut s = Session::new();
+    let short = made(&mut s, "Rye", json!({"fontSize": 14}));
+    let long = made(&mut s, "Sourdough with walnuts", json!({"fontSize": 30}));
+    let limits = json!({"ids": [short, long], "width": 300, "height": 60, "maxLines": 1});
+    let r = ex(&mut s, "text.fit", limits.clone());
+    let alone: Vec<f64> = r["fitted"].as_array().unwrap().iter().map(|f| f["fontSize"].as_f64().unwrap()).collect();
+    assert!(alone[0] > alone[1], "each has its own size: {r}");
+    let mut same = limits;
+    same["same"] = json!(true);
+    let r = ex(&mut s, "text.fit", same);
+    assert!(r["fitted"].as_array().unwrap().iter().all(|f| f["fits"] == true), "{r}");
+    assert_eq!((size(&s, short), size(&s, long)), (alone[1], alone[1]), "the size of the one with the least room");
+}
+
+/// `fit` in a `children` tree sizes the text as it is made, in the same undo step.
+#[test]
+fn text_is_fitted_as_it_is_created() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let page = s.page().unwrap();
+    let tree = |fit: serde_json::Value| {
+        json!({"type": "frame", "width": 800, "height": 600, "children": [
+            {"type": "text", "text": "Fresh bread every morning", "x": 40, "y": 40, "width": 720, "height": 200, "fit": fit}
+        ]})
+    };
+    let r = ex(&mut s, "node.create", tree(json!(true)));
+    let made = &r["children"][0];
+    let t = idv(made);
+    assert_eq!(made["fit"]["fits"], true, "{r}");
+    assert_eq!(made["fit"]["fontSize"].as_f64(), Some(size(&s, t)), "{r}");
+    assert!(made["fit"]["height"].as_f64() <= Some(200.5) && size(&s, t) > 40.0, "{r}");
+    assert_eq!(s.doc().unwrap().node(t).unwrap().height, 200.0);
+    ex(&mut s, "edit.undo", json!({}));
+    assert!(s.doc().unwrap().node(page).unwrap().children.is_empty(), "one undo step");
+
+    for (params, says) in [
+        (tree(json!({"size": 3})), "`size`"),
+        (json!({"type": "text", "text": "Hi", "fit": true}), "width"),
+        (json!({"type": "rectangle", "fit": true}), "text"),
+    ] {
+        let e = s.execute("node.create", &params).unwrap_err().to_string();
+        assert!(e.contains(says), "{e}");
+    }
+}
+
+#[test]
+fn measuring_text_changes_nothing() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let page = s.page().unwrap();
+    let r = ex(&mut s, "text.measure", json!({"text": "Fresh bread every morning", "props": {"fontSize": 40}}));
+    let wide = r["width"].as_f64().unwrap();
+    assert_eq!(r["lines"], 1, "{r}");
+    let r = ex(&mut s, "text.measure", json!({"text": "Fresh bread every morning", "props": {"fontSize": 40}, "width": wide * 0.6}));
+    assert!(r["lines"].as_u64() > Some(1) && r["width"].as_f64() < Some(wide), "{r}");
+    assert!(s.doc().unwrap().node(page).unwrap().children.is_empty());
+}

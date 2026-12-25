@@ -213,7 +213,7 @@ fn tools() -> Vec<Value> {
                     "x": num("Left, relative to the parent frame (default 0). For a vector with `path` or `points`, x/y move their own origin instead: data whose box starts at (30, 0) makes a layer whose left is x + 30. Start the path at 0,0 to place its left edge at x, or set x afterwards with set_properties (which moves the left edge)"),
                     "y": num("Top, relative to the parent frame (default 0). For a vector with `path` or `points`, their own top is added, as for x"),
                     "width": num("Width (default 100; text hugs its content unless width is set, which makes it wrap; for a vector with path, width/height scale the path, one alone keeping its proportion, and without them the path's own box is used)"),
-                    "height": num("Height (default 100; ignored for lines/arrows and auto-height text)"),
+                    "height": num("Height (default 100; ignored for lines/arrows and auto-height text; with fit, the height of the text's box)"),
                     "parent": id_schema("Parent frame/group/component id, or a page id to put the layer on that page whichever page is shown (default: the current page, which a person or another agent may switch at any time)"),
                     "index": int("Z-index among the parent's children (default: on top)"),
                     "name": string("Layer name"),
@@ -223,6 +223,7 @@ fn tools() -> Vec<Value> {
                     "closed": boolean("For type vector: close the path"),
                     "select": boolean("Select the new layer (default true)"),
                     "props": {"type": "object", "description": "Any set_properties keys applied at creation, e.g. {\"fill\":\"#3366FF\",\"cornerRadius\":12,\"fontSize\":24,\"layout\":\"vertical\",\"gap\":8,\"padding\":16}"},
+                    "fit": {"type": ["boolean", "object"], "description": "For type text: true makes the font size the largest at which the text fits width and height without breaking a word, or {minSize?, maxSize?, maxLines?, orphans?} to limit it (without height, give maxLines or maxSize). The result's `fit` has the fontSize, lines, width, height and whether it fits; `warnings` says why when it doesn't"},
                     "children": {"type": "array", "items": {"type": "object"}, "description": "Layers to make inside this one in the same call and undo step: each takes these same keys except parent (and select), including its own children. The result's `children` mirrors the tree ([{id, children?}, ...]), so a batch step can name any of them with a field path such as children/1/id. A refused child is named by its place (children[1].children[0]: ...) and nothing is made"},
                     "fields": fields_schema(),
                     "outline": outline_schema(),
@@ -965,7 +966,9 @@ fn create_node(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult
     // Checked before the layer is made, so a bad option changes nothing.
     let options = inspection_options(a)?;
     let mut params = Map::new();
-    for k in ["type", "x", "y", "width", "height", "parent", "index", "name", "text", "path", "points", "closed", "props", "select", "children"] {
+    for k in
+        ["type", "x", "y", "width", "height", "parent", "index", "name", "text", "path", "points", "closed", "props", "fit", "select", "children"]
+    {
         if let Some(v) = a.get(k).filter(|v| !v.is_null()) {
             params.insert(k.into(), v.clone());
         }
@@ -975,7 +978,7 @@ fn create_node(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult
     let id = r.get("id").cloned().ok_or("node.create returned no id")?;
     let node = node_get(b, id_arg(&id)?, 0, &options)?;
     let mut out = json!({"id": id, "node": node});
-    for k in ["warnings", "children"] {
+    for k in ["fit", "warnings", "children"] {
         if let Some(v) = r.get(k) {
             out[k] = v.clone();
         }
