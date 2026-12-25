@@ -162,3 +162,55 @@ fn presets_keep_the_sizes_of_the_prototype_devices() {
     }
     assert!(n >= 8, "{n} presets are devices");
 }
+
+#[test]
+fn add_beside_moves_a_set_as_one_and_pushes_only_the_chosen_side() {
+    for (side, dx, dy) in [("left", -480.0, 0.0), ("right", 480.0, 0.0), ("above", 0.0, -140.0), ("below", 0.0, 140.0)] {
+        let mut s = Session::new();
+        let a = frame(&mut s, 0.0, 0.0);
+        let b = frame(&mut s, 240.0, 0.0);
+        let x = if dx < 0.0 { -240.0 } else { dx };
+        let other = frame(&mut s, x, dy);
+        let pos = |s: &Session, id| s.doc().unwrap().world_bounds(id).unwrap().origin();
+        let result = s.execute("frame.addBeside", &json!({"ids":[a,b],"side":side})).unwrap();
+        let copies = s.selection();
+        assert_eq!(json!(copies), result["ids"]);
+        assert_eq!(copies.len(), 2);
+        assert!(copies.iter().all(|id| *id != a && *id != b));
+        assert_eq!(pos(&s, copies[0]), figcraft_geom::Point::new(dx, dy));
+        assert_eq!(pos(&s, copies[1]), figcraft_geom::Point::new(240.0 + dx, dy));
+        assert_eq!(pos(&s, other), figcraft_geom::Point::new(x + dx, dy + dy));
+        s.undo().unwrap();
+        assert!(copies.iter().all(|id| !s.doc().unwrap().contains(*id)));
+        assert_eq!(pos(&s, other), figcraft_geom::Point::new(x, dy));
+    }
+}
+
+#[test]
+fn add_beside_validates_the_side_and_obstacles_before_moving_a_column() {
+    let mut s = Session::new();
+    let a = frame(&mut s, 0.0, 0.0);
+    let b = frame(&mut s, 0.0, 140.0);
+    s.execute("node.set", &json!({"id": a, "props": {"locked":true}})).unwrap();
+    let rev = s.ds().unwrap().history.undo.len();
+    for side in [json!("above"), json!("diagonal"), json!([])] {
+        assert!(s.execute("frame.addBeside", &json!({"id":b, "side":side})).is_err());
+    }
+    assert_eq!(s.ds().unwrap().history.undo.len(), rev);
+    assert_eq!(s.doc().unwrap().world_bounds(a).unwrap().y0, 0.0);
+}
+
+#[test]
+fn add_beside_can_make_empty_frames_for_the_whole_selection() {
+    let mut s = Session::new();
+    let a = frame(&mut s, 0.0, 0.0);
+    let b = frame(&mut s, 240.0, 0.0);
+    s.execute("shape.rectangle", &json!({"parent": a, "width": 10, "height": 10})).unwrap();
+    s.execute("select.set", &json!({"ids":[a,b]})).unwrap();
+    s.execute("frame.addBeside", &json!({"empty":true, "side":"above"})).unwrap();
+    assert_eq!(s.selection().len(), 2);
+    for id in s.selection() {
+        assert!(s.doc().unwrap().get(id).unwrap().children.is_empty());
+        assert_eq!(s.doc().unwrap().world_bounds(id).unwrap().y0, -200.0);
+    }
+}
