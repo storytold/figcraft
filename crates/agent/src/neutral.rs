@@ -25,6 +25,9 @@ pub enum Block {
         id: String,
         name: String,
         args: Value,
+        /// Needed only within the active turn. Never save it with the conversation.
+        #[serde(skip)]
+        signature: Option<String>,
     },
     /// What the tool returned, for the model to read on the next step.
     ToolResult {
@@ -34,6 +37,12 @@ pub enum Block {
         text: String,
         images: Vec<Image>,
     },
+}
+
+impl From<&crate::Invocation> for Block {
+    fn from(call: &crate::Invocation) -> Self {
+        Self::ToolCall { id: call.id.clone(), name: call.name.clone(), args: call.args.clone(), signature: call.signature.clone() }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

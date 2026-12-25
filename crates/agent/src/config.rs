@@ -212,6 +212,10 @@ impl Provider {
         }
     }
 
+    pub(crate) fn is_gemini(&self) -> bool {
+        self.kind == ApiKind::OpenAiCompletions && self.base_url.trim_end_matches('/') == GEMINI_BASE
+    }
+
     /// The endpoint a request goes to.
     pub fn endpoint(&self) -> String {
         let root = self.base_url.trim_end_matches('/');
@@ -266,6 +270,8 @@ impl Preset {
     }
 }
 
+const GEMINI_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
+
 pub const PRESETS: &[Preset] = &[
     Preset {
         name: "Anthropic",
@@ -282,6 +288,14 @@ pub const PRESETS: &[Preset] = &[
         blurb: "GPT models with an API key",
         key_url: Some("https://platform.openai.com/api-keys"),
         prefer: &["gpt-5", "gpt-4.1"],
+    },
+    Preset {
+        name: "Google Gemini",
+        kind: ApiKind::OpenAiCompletions,
+        base_url: GEMINI_BASE,
+        blurb: "Gemini models with a Google AI Studio key",
+        key_url: Some("https://aistudio.google.com/apikey"),
+        prefer: &["gemini-flash-latest", "gemini-pro-latest", "gemini-"],
     },
     Preset {
         name: "OpenCode Go",
@@ -510,6 +524,20 @@ mod tests {
         let shown = format!("{p:?}");
         assert!(!shown.contains("<hidden>"));
         assert!(shown.contains("api_key: \"\""));
+    }
+
+    #[test]
+    fn gemini_connects_through_the_google_compatibility_endpoint() {
+        let preset = PRESETS.iter().find(|p| p.name == "Google Gemini").expect("Gemini connection card");
+        assert_eq!(preset.key_url, Some("https://aistudio.google.com/apikey"));
+        let mut p = Provider::from_preset(preset);
+        assert!(preset.needs_key() && !p.ready());
+        assert_eq!(p.kind, ApiKind::OpenAiCompletions);
+        assert_eq!(p.endpoint(), "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions");
+        let models = ["gemini-embedding-001", "gemini-flash-latest", "gemini-3-pro-image-preview"].map(String::from);
+        p.model = pick_model(preset.prefer, &models).unwrap();
+        assert_eq!(p.model, "gemini-flash-latest");
+        assert!(p.ready() && p.vision);
     }
 
     #[test]
