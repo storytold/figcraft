@@ -70,6 +70,14 @@ pub const LIBRARY_NOTICES: &str = "library-notices";
 /// clients that say so (older ones keep a branch's history on their own computer).
 pub const BRANCH_VERSIONS: &str = "branch-versions";
 
+/// The word a client puts in its [`Hello::client_version`] (with [`BRANCHES`]) when it reads
+/// [`BranchEvent::Updates`]: a server tells only clients that say so who made a shared branch's
+/// latest updates from main.
+pub const BRANCH_UPDATES: &str = "branch-updates";
+
+/// The most updates from main of one shared branch a [`BranchEvent::Updates`] names.
+pub const MAX_BRANCH_UPDATES: usize = 16;
+
 /// The word a client puts in its managing or hosting connection's `client_version` when it reads
 /// [`AdminReply::LinksWithExpiry`] and [`AdminReply::LinkWithExpiry`]: a server tells a link's
 /// expiry ([`LinkInfo::expires`]) only to clients that say so (older ones get the link without it).
@@ -125,7 +133,7 @@ pub const NO_PLUGIN_RATINGS: &str = "this server's plugin directory doesn't keep
 /// The `client_version` this build announces: its version, then what it reads beyond the protocol.
 pub fn client_version() -> String {
     format!(
-        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES} {PLUGIN_RATINGS} {PLUGIN_DATA} {LINK_EXPIRY} {HIGH_FIVES} {BRUSHES}",
+        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES} {PLUGIN_RATINGS} {PLUGIN_DATA} {LINK_EXPIRY} {HIGH_FIVES} {BRUSHES} {BRANCH_UPDATES}",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -193,6 +201,11 @@ pub fn reads_branches(client_version: &str) -> bool {
 /// A [`Hello::client_version`] that announces [`BRANCH_VERSIONS`].
 pub fn reads_branch_versions(client_version: &str) -> bool {
     announces(client_version, BRANCH_VERSIONS)
+}
+
+/// A [`Hello::client_version`] that announces [`BRANCH_UPDATES`].
+pub fn reads_branch_updates(client_version: &str) -> bool {
+    announces(client_version, BRANCH_UPDATES)
 }
 
 /// A managing or hosting connection's `client_version` that announces [`LINK_EXPIRY`].
@@ -1679,6 +1692,15 @@ pub enum BranchEvent {
         id: String,
         reason: String,
     },
+    /// Who made the branch's latest updates from main (at most [`MAX_BRANCH_UPDATES`], oldest
+    /// first, as the server has kept them since it started): each one's author and the `rev` it
+    /// gave the branch. Sent right before [`ServerMsg::Branches`] to clients announcing
+    /// [`BRANCH_UPDATES`], so one whose update's answer was lost in a disconnect knows whether
+    /// the server took it.
+    Updates {
+        id: String,
+        updates: Vec<(u32, u64)>,
+    },
 }
 
 impl BranchEvent {
@@ -1689,7 +1711,8 @@ impl BranchEvent {
             BranchEvent::Edited { id, .. }
             | BranchEvent::UpdatedFromMain { id, .. }
             | BranchEvent::State { id, .. }
-            | BranchEvent::Rejected { id, .. } => id,
+            | BranchEvent::Rejected { id, .. }
+            | BranchEvent::Updates { id, .. } => id,
         }
     }
 }

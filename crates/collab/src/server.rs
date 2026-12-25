@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 use crate::change::{Change, Entry, Family, Json, Prop, Reads, Target};
 use crate::message::{
     Accepted, Access, BranchEvent, BranchReq, BranchStatus, BranchVersionEvent, BranchVersionReq, CatchUp, ClientMsg, Hello, ImageBytes, ImageRef,
-    MAX_IMAGES_PER_REQUEST, MAX_SHARED_BRANCHES, MAX_SHARED_VERSION_DESCRIPTION, MAX_SHARED_VERSION_NAME, MAX_SHARED_VERSIONS, PROTOCOL, Peer,
-    Presence, Processed, Resume, ServerMsg, SharedBranch, SharedVersion, Signal, reads_branch_versions, reads_branches, reads_comments,
-    reads_delta_snapshot, reads_high_fives, reads_image_cache, reads_signals,
+    MAX_BRANCH_UPDATES, MAX_IMAGES_PER_REQUEST, MAX_SHARED_BRANCHES, MAX_SHARED_VERSION_DESCRIPTION, MAX_SHARED_VERSION_NAME, MAX_SHARED_VERSIONS,
+    PROTOCOL, Peer, Presence, Processed, Resume, ServerMsg, SharedBranch, SharedVersion, Signal, reads_branch_updates, reads_branch_versions,
+    reads_branches, reads_comments, reads_delta_snapshot, reads_high_fives, reads_image_cache, reads_signals,
 };
 use crate::replica::{Mode, Replica, create_change};
 use crate::{Error, Limits, diff, docprops, same_secret};
@@ -107,6 +107,9 @@ struct BranchData {
     removed: BTreeSet<Entry>,
     /// The branch's own version history, oldest first.
     versions: Vec<VersionData>,
+    /// Who made its latest updates from main and the `rev` each gave it, oldest first (at most
+    /// [`MAX_BRANCH_UPDATES`], since the server started: see [`BranchEvent::Updates`]).
+    updates: Vec<(u32, u64)>,
 }
 
 impl BranchData {
@@ -617,6 +620,16 @@ impl Server {
         }
         if branches {
             self.branches_capable.insert(id);
+            // Who updated each branch from main goes first: a client back with an update's answer
+            // lost reads it before it takes the branches in.
+            if reads_branch_updates(&hello_version) {
+                let updated = self.branches.iter().filter(|b| b.status == BranchStatus::Active && !b.updates.is_empty());
+                outs.extend(
+                    updated.map(|b| {
+                        Outgoing::To(id, ServerMsg::Branch(Box::new(BranchEvent::Updates { id: b.id.clone(), updates: b.updates.clone() })))
+                    }),
+                );
+            }
             outs.push(Outgoing::To(id, readable(ServerMsg::Branches(self.wire_branches_within_limit()), reads)));
         } else {
             self.branches_capable.remove(&id);
@@ -1291,6 +1304,7 @@ impl Server {
             deleted: BTreeSet::new(),
             removed: BTreeSet::new(),
             versions: Vec::new(),
+            updates: Vec::new(),
         };
         if !self.branches_fit_wire(None, &candidate) {
             return self.branch_reject(from, &id, "shared branches would exceed the session's message size limit");
@@ -1448,6 +1462,9 @@ impl Server {
         candidate.head = next_head;
         candidate.rev = branch.rev.saturating_add(1);
         candidate.base_rev = candidate.rev;
+        candidate.updates.push((from, candidate.rev));
+        let over = candidate.updates.len().saturating_sub(MAX_BRANCH_UPDATES);
+        candidate.updates.drain(..over);
         // Every version still goes out in a message of its own from the new base: a history is
         // sent whole, never cut short.
         if !candidate.versions.iter().all(|v| wire_version(&candidate, v).is_some_and(|w| self.version_fits(&candidate, &w))) {
@@ -1831,6 +1848,7 @@ fn branch_from_wire(main: &Replica, wb: SharedBranch) -> Result<BranchData, Erro
         deleted: BTreeSet::new(),
         removed: BTreeSet::new(),
         versions: Vec::new(),
+        updates: Vec::new(),
     })
 }
 
@@ -1937,7 +1955,7 @@ fn readable(mut msg: ServerMsg, reads: Reads) -> ServerMsg {
                 keep(base_changes);
                 keep(head_changes);
             }
-            BranchEvent::State { .. } | BranchEvent::Rejected { .. } => {}
+            BranchEvent::State { .. } | BranchEvent::Rejected { .. } | BranchEvent::Updates { .. } => {}
         },
         ServerMsg::BranchVersion(ev) => match ev.as_mut() {
             BranchVersionEvent::History { versions, .. } => versions.iter_mut().for_each(|v| keep(&mut v.diff)),

@@ -116,7 +116,7 @@ macro_rules! node_props {
             }
 
             /// Field property `self` of `n`.
-            pub(crate) fn get(self, n: &Node) -> Result<Json, Error> {
+            pub fn get(self, n: &Node) -> Result<Json, Error> {
                 match self {
                     Prop::Parent | Prop::Position => Err(Error::Invalid(format!("{self:?} is not a field"))),
                     $(Prop::$variant => Json::of(&n.$field)),*

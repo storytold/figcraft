@@ -269,6 +269,37 @@ fn shared_branch_aggregate_wire_size_is_bounded() {
     assert!(encoded.len() <= 512, "encoded branches frame {} > 512", encoded.len());
 }
 
+/// Who updated a branch from main reaches a client that reads it before the branches (so one back
+/// from a disconnect knows whether its update was taken), and never an older client.
+#[test]
+fn who_updated_a_branch_goes_before_the_branches_to_clients_that_read_it() {
+    let (d, _, _, rect) = doc();
+    let mut server = Server::new(d, "tok", Limits::default());
+    let a = join_editor(&mut server, "Ada");
+    server.receive(a, create_req("b1", "Updated", server.seq(), Vec::new(), Vec::new()));
+    let name = Change::Set { id: rect, prop: Prop::Name, value: Json::of("MainRect").unwrap() };
+    let update = BranchReq::UpdateFromMain { id: "b1".into(), base_changes: vec![name.clone()], head_changes: vec![name] };
+    server.receive(a, ClientMsg::Branch(Box::new(update)));
+    let updates = |outs: &[Outgoing]| {
+        outs.iter().enumerate().find_map(|(i, o)| match o {
+            Outgoing::To(_, ServerMsg::Branch(e)) => match e.as_ref() {
+                BranchEvent::Updates { updates, .. } => Some((i, updates.clone())),
+                _ => None,
+            },
+            _ => None,
+        })
+    };
+    let branches = |outs: &[Outgoing]| outs.iter().position(|o| matches!(o, Outgoing::To(_, ServerMsg::Branches(_))));
+    let (_, outs) = join_as(&mut server, hello("Bo"), Access::Edit);
+    let (at, by) = updates(&outs).expect("who updated the branch");
+    assert!(branches(&outs).is_some_and(|b| at < b), "before the branches");
+    assert!(by.iter().any(|(author, _)| *author == a));
+    let older = crate::message::client_version().replace(" branch-updates", "");
+    let (_, outs) = join_as(&mut server, Hello { client_version: older, ..hello("Old") }, Access::Edit);
+    assert!(branches(&outs).is_some());
+    assert!(updates(&outs).is_none(), "an older client can't read it");
+}
+
 #[test]
 fn shared_branch_journal_replay_and_state_round_trip() {
     let (d, _, frame, rect) = doc();
