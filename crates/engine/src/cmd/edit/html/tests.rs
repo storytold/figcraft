@@ -152,7 +152,7 @@ fn a_poster_places_absolute_parts_against_its_container() {
 fn what_is_left_out_is_named() {
     let p = Page::html(
         "<style>@media print{p{color:red}} p::before{content:'x'} .n{float:left;width:calc(100% - 3px)}</style><script>document.write('no')</script>
-         <p class=n id=n>Text</p><p style='margin-top:-5px;color:var(--gone)'>More</p><video src=a.mp4>fallback</video><link rel=stylesheet href=site.css>",
+         <p class=n id=n>Text</p><p style='margin-top:-30px;color:var(--gone)'>More</p><video src=a.mp4>fallback</video><link rel=stylesheet href=site.css>",
     );
     let w = p.warnings();
     for left_out in
@@ -175,6 +175,9 @@ fn block_margins_collapse_and_uneven_ones_keep_their_place() {
     assert!(close(a.y0, 30.0), "the first margin shows through the page's own: {a:?}");
     assert!(close(b.y0 - a.y1, 24.0) && close(c.y0 - b.y1, 10.0) && close(d.y0, c.y1), "{a:?} {b:?} {c:?} {d:?}");
     assert!(close(d.center().x, 400.0) && close(d.width(), 200.0), "{d:?}");
+    // A negative margin takes from the one it meets.
+    let p = Page::html("<p id=a style='margin:0 0 16px'>A</p><p id=b style='margin:-5px 0 0'>B</p>");
+    assert!(close(p.at("b").y0 - p.at("a").y1, 11.0) && p.left_out().is_empty(), "{}", p.out);
 }
 
 #[test]
