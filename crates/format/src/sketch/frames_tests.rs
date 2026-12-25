@@ -518,6 +518,7 @@ fn glass_bends_by_its_distortion_and_reaches_in_by_its_depth() {
         styled(rect("Large", 0.0, 60.0, 200.0, 160.0), "blurs", glass(0.2, 0.9)),
         styled(rect("Shallow", 0.0, 230.0, 200.0, 160.0), "blurs", glass(0.2, 0.5)),
         styled(rect("Weak", 0.0, 400.0, 200.0, 160.0), "blurs", glass(0.1, 0.9)),
+        styled(rect("Flat", 0.0, 570.0, 200.0, 160.0), "blurs", glass(0.2, 0.0)),
     ]);
     // (how far the edge bends the backdrop, how far in it reaches)
     let g = |name: &str| match &node(&doc, name).effects[0].kind {
@@ -529,6 +530,7 @@ fn glass_bends_by_its_distortion_and_reaches_in_by_its_depth() {
     assert!(close(thin.0, large.0) && close(shallow.0, large.0), "{thin:?} {large:?} {shallow:?}");
     assert!(close(weak.0 * 2.0, large.0), "{weak:?} {large:?}");
     assert!(large.0 > 5.0, "a visible bend: {large:?}");
+    assert_eq!(g("Flat").0, 0.0, "no depth, no bend");
     assert!(shallow.1 < large.1 && thin.1 < large.1 && thin.1 < 25.0, "{thin:?} {large:?} {shallow:?}");
 }
 

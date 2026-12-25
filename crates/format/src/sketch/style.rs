@@ -349,14 +349,15 @@ const GLASS_REACH: f64 = 37.0;
 /// FigCraft's glass does: it stops at refraction 1.
 fn glass(b: &Value, frost: f64, w: f64, h: f64) -> Value {
     let share = |k: &str, neutral: f64| num(b, k).unwrap_or(neutral).clamp(0.0, 1.0);
-    let depth = (share("depth", 0.5) * (w.min(h) / 2.0).clamp(0.0, GLASS_REACH)).max(1.0);
+    let reach = share("depth", 0.5) * (w.min(h) / 2.0).clamp(0.0, GLASS_REACH);
+    let depth = reach.max(1.0);
     json!({
         "type": "GLASS",
         "visible": true,
         "radius": frost,
         "lightIntensity": 0,
         "dispersion": share("chromaticAberrationMultiplier", 0.0),
-        "refraction": (share("distortion", 0.5) * GLASS_BEND / depth).min(1.0),
+        "refraction": (share("distortion", 0.5) * GLASS_BEND).min(reach) / depth,
         "depth": depth,
     })
 }
