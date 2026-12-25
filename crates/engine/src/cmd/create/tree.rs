@@ -1,6 +1,8 @@
 //! What `node.create` makes beside plain layers: images, SVG files and component instances, at the
 //! top or among `children`, and the names (`as`) later steps call the layers of its tree by.
 
+use std::collections::HashSet;
+
 use figcraft_color::{Color, ImageScaleMode, Paint, PaintKind};
 use figcraft_doc::{Document, NodeId, NodeKind};
 use figcraft_geom::Affine;
@@ -37,12 +39,12 @@ pub(super) fn check_params(p: &Value, t: &str) -> Result<()> {
 /// The names (`as`) the layers of a `node.create` tree carry, each with its layer's place in the
 /// result (`children/1/children/0`; empty for the layer itself). A name used twice is refused.
 pub(crate) fn names(p: &Value) -> Result<Vec<(String, String)>> {
-    fn walk(p: &Value, path: String, at: String, out: &mut Vec<(String, String)>) -> Result<()> {
+    fn walk<'a>(p: &'a Value, path: String, at: String, seen: &mut HashSet<&'a str>, out: &mut Vec<(String, String)>) -> Result<()> {
         let refuse = |why: String| bad(CMD, if at.is_empty() { why } else { format!("{at}: {why}") });
         match p.get("as") {
             None | Some(Value::Null) => {}
             Some(Value::String(name)) if !name.is_empty() => {
-                if out.iter().any(|(n, _)| n == name) {
+                if !seen.insert(name) {
                     return Err(refuse(format!("`as` \"{name}\" names two layers")));
                 }
                 out.push((name.clone(), path.clone()));
@@ -51,12 +53,12 @@ pub(crate) fn names(p: &Value) -> Result<Vec<(String, String)>> {
         }
         for (i, kid) in p.get("children").and_then(Value::as_array).into_iter().flatten().enumerate() {
             let (slash, dot) = if path.is_empty() { ("", "") } else { ("/", ".") };
-            walk(kid, format!("{path}{slash}children/{i}"), format!("{at}{dot}children[{i}]"), out)?;
+            walk(kid, format!("{path}{slash}children/{i}"), format!("{at}{dot}children[{i}]"), seen, out)?;
         }
         Ok(())
     }
     let mut out = Vec::new();
-    walk(p, String::new(), String::new(), &mut out)?;
+    walk(p, String::new(), String::new(), &mut HashSet::new(), &mut out)?;
     Ok(out)
 }
 
@@ -164,6 +166,7 @@ fn recolour(doc: &mut Document, root: NodeId, color: Color) -> Result<()> {
         for paint in n.fills.iter_mut().chain(&mut n.strokes).chain(runs).filter(|x| !matches!(x.kind, PaintKind::Image(_))) {
             paint.kind = solid.kind.clone();
             paint.opacity *= solid.opacity;
+            paint.color_alpha = solid.color_alpha;
         }
     }
     Ok(())
