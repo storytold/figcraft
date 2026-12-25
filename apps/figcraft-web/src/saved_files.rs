@@ -22,6 +22,12 @@ impl SavedFiles {
         self.0.drain(..extra);
     }
 
+    /// Drop the file kept as `path`: a newer save of it went elsewhere.
+    pub fn forget(&mut self, path: &str) {
+        let name = file_name(path);
+        self.0.retain(|(n, _)| n != name);
+    }
+
     /// A kept file by its name, or by a path ending in it.
     pub fn get(&self, name: &str) -> Option<&[u8]> {
         let wanted = file_name(name);
@@ -48,6 +54,15 @@ mod tests {
         assert_eq!(s.get("poster.png"), Some(&b"two"[..]));
         assert_eq!(s.get("/exports/poster.png"), Some(&b"two"[..]));
         assert_eq!(s.get("missing.png"), None);
+    }
+
+    #[test]
+    fn a_file_saved_elsewhere_since_is_not_read_back() {
+        let mut s = SavedFiles::default();
+        s.keep("Poster.figcraft", b"old");
+        s.keep("notes.txt", b"notes");
+        s.forget("Poster.figcraft");
+        assert_eq!(s.list().collect::<Vec<_>>(), vec![("notes.txt", 5)]);
     }
 
     #[test]

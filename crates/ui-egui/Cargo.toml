@@ -47,6 +47,8 @@ toml = "1"
 figcraft-format = { workspace = true, features = ["test-support"] }
 brotli = { workspace = true }
 wat = { workspace = true }
+# Writes the `.xd` archives the imported-prototype player tests open.
+zip = { workspace = true }
 # Keep the test font features explicit; production uses the same bundled fallback faces.
 # Dependency dev-features do not propagate into app release builds.
 egui = { workspace = true, features = ["default_fonts", "monochrome_emoji_fonts"] }

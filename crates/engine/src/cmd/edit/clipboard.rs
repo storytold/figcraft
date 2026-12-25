@@ -53,9 +53,9 @@ pub(super) fn store_clipboard(
     Ok(())
 }
 
-type Copied = (Vec<(NodeId, Vec<Node>)>, BTreeMap<String, ImageData>, Option<figcraft_geom::Rect>);
+pub(crate) type Copied = (Vec<(NodeId, Vec<Node>)>, BTreeMap<String, ImageData>, Option<figcraft_geom::Rect>);
 
-fn copied(doc: &Document, ids: &[NodeId]) -> Copied {
+pub(crate) fn copied(doc: &Document, ids: &[NodeId]) -> Copied {
     let ids = z_sorted(doc, &roots(doc, ids));
     let mut nodes = Vec::new();
     let mut images = BTreeMap::new();
@@ -799,8 +799,9 @@ pub(super) fn paste_replace(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(svg) = string(p, "svg") {
         let mut scratch = Document::new("svg");
         let page = scratch.first_page().ok_or_else(|| bad("edit.pasteReplace", "no page"))?;
-        let frame = figcraft_svg::import_svg(&mut scratch, svg.as_bytes(), page, 0.0, 0.0, "Pasted SVG")
+        let imported = figcraft_svg::import_svg_with_notes(&mut scratch, svg.as_bytes(), page, 0.0, 0.0, "Pasted SVG")
             .map_err(|e| bad("edit.pasteReplace", e.to_string()))?;
+        let frame = imported.frame;
         if s.prefs.import_assets_as_groups && !scratch.get(frame)?.children.is_empty() {
             crate::cmd::structure::frame_to_group(&mut scratch, frame)?;
         }
@@ -810,7 +811,13 @@ pub(super) fn paste_replace(s: &mut Session, p: &Value) -> Result<Value> {
         p.as_object_mut().map(|o| o.remove("svg"));
         let out = paste_replace(s, &p);
         s.clipboard = ours;
-        return out;
+        // What the import left out is reported with the replacement, as an import's notes are.
+        return out.map(|mut v| {
+            if !imported.notes.is_empty() {
+                v["warnings"] = json!(imported.notes);
+            }
+            v
+        });
     }
     let targets = req_targets("edit.pasteReplace", s, p)?;
     let mut out = Vec::new();

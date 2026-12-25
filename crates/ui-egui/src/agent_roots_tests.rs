@@ -1,9 +1,12 @@
 //! A control request carrying roots (an agent let in by the ArtCraft Launcher's switch, #2740)
 //! reads and writes files only inside them, while the app itself runs without roots.
 
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
+use std::task::Poll;
 
 use egui::{RawInput, ViewportId, ViewportInfo};
 use figcraft_engine::Session;
@@ -11,7 +14,7 @@ use figcraft_engine::file_access::Roots;
 use serde_json::{Value, json};
 
 use crate::control::{ControlReply, ControlRequest};
-use crate::{FigApp, NoServices};
+use crate::{DialogFuture, FigApp, NoServices, Services};
 
 fn folder(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("figcraft-agent-roots-{name}-{}", std::process::id()));
@@ -87,7 +90,7 @@ fn a_request_with_roots_saves_inside_them_and_nowhere_else() {
 }
 
 /// One production frame of the main window with `events`, guarded as the desktop app runs it.
-fn guarded_frame(ctx: &egui::Context, app: &mut FigApp, events: Vec<egui::Event>, time: f64) {
+fn guarded_frame(ctx: &egui::Context, app: &mut FigApp, events: Vec<egui::Event>, time: f64) -> egui::FullOutput {
     app.clock.set_test_now(Some(time));
     let input = RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0))),
@@ -98,6 +101,7 @@ fn guarded_frame(ctx: &egui::Context, app: &mut FigApp, events: Vec<egui::Event>
     app.before_input(ctx);
     let mut out = ctx.run_ui(input, |ui| crate::windows::guard(app, &ui.ctx().clone(), |app| app.ui(ui)));
     out.textures_delta.clear();
+    out
 }
 
 /// Queue a Save shortcut through `ui.input` with `roots`, and run the frames that apply it.
@@ -343,6 +347,94 @@ fn a_simulated_click_cannot_tick_the_consent() {
     frame(&mut app, vec![egui::Event::PointerMoved(p), button(true), button(false)]);
     frame(&mut app, vec![]);
     assert_eq!(app.session.prefs.connect_agents, Some(false), "the person's click in a window started with roots");
+}
+
+/// Folder dialogs that stay open until `answer` holds a folder; `opened` counts them.
+#[derive(Clone, Default)]
+struct SlowFolderDialogs {
+    opened: Rc<Cell<usize>>,
+    answer: Rc<RefCell<Option<PathBuf>>>,
+}
+
+impl Services for SlowFolderDialogs {
+    fn pick_folder(&mut self, _title: &str) -> DialogFuture {
+        self.opened.set(self.opened.get() + 1);
+        let answer = Rc::clone(&self.answer);
+        Box::pin(std::future::poll_fn(move |_| answer.borrow_mut().take().map_or(Poll::Pending, |folder| Poll::Ready(Some(folder)))))
+    }
+}
+
+// Nor can it pick an agent folder: the dialog may answer long after the simulated click's frames, in
+// a frame that is the person's own, so a click sent with `ui.input` on Browse… opens none. The
+// person's own click does, and the folder is kept however late the answer comes.
+#[test]
+fn a_simulated_click_cannot_browse_for_an_agent_folder() {
+    use egui::accesskit::Role;
+    let ctx = crate::framework::headless_context();
+    let dialogs = SlowFolderDialogs::default();
+    let mut app = FigApp::new(Session::new(), Box::new(dialogs.clone()));
+    let switch = craft_automation::agents::AgentSwitch::fixed(true, false);
+    app.agents = Some(crate::agents::Agents::new(None, "FigCraft test".into(), switch, Box::new(|_, _| None)));
+    app.ui.preferences = true;
+    app.ui.agent_settings = true;
+    ctx.enable_accesskit();
+    let mut time = 0.0;
+    let mut frames = |app: &mut FigApp, events: Vec<egui::Event>, more: usize| {
+        time += 1.0 / 60.0;
+        let mut out = guarded_frame(&ctx, app, events, time);
+        for _ in 0..more {
+            time += 1.0 / 60.0;
+            out = guarded_frame(&ctx, app, vec![], time);
+        }
+        out
+    };
+    let nodes = frames(&mut app, vec![], 5).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    // Open from comes first, save to second.
+    let mut browse: Vec<_> = nodes
+        .iter()
+        .filter(|(_, n)| n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with("Browse…")))
+        .filter_map(|(_, n)| n.bounds())
+        .map(|b| egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+        .collect();
+    browse.sort_by(|a, b| a.y.total_cmp(&b.y));
+    assert_eq!(browse.len(), 2, "a Browse… beside each folder");
+    let folders = |app: &FigApp| (app.session.prefs.agents.read_root.clone(), app.session.prefs.agents.write_root.clone());
+
+    for roots in [Some(Arc::new(Roots::none())), None] {
+        for at in &browse {
+            let (reply, _rx) = channel();
+            app.control_queue.push(ControlRequest {
+                roots: roots.clone(),
+                id: json!(1),
+                method: "ui.input".into(),
+                params: json!({"events": [{"down": [at.x, at.y]}, {"up": [at.x, at.y]}]}),
+                reply,
+                state: Default::default(),
+            });
+            frames(&mut app, vec![], 1);
+            let events = crate::windows::take_input(&mut app, ViewportId::ROOT);
+            assert!(!events.is_empty(), "the simulated click");
+            app.ui.last_error = None;
+            frames(&mut app, events, 5);
+            *dialogs.answer.borrow_mut() = Some("/agent".into());
+            frames(&mut app, vec![], 5);
+            assert_eq!(folders(&app), Default::default(), "a simulated click picks no folder (roots: {})", roots.is_some());
+            assert_eq!(dialogs.opened.get(), 0, "nor opens a dialog");
+            assert!(app.ui.last_error.is_some(), "and is told so");
+        }
+    }
+
+    *dialogs.answer.borrow_mut() = None;
+    for (at, folder) in browse.iter().zip(["/work/in", "/work/out"]) {
+        for pressed in [true, false] {
+            let button = egui::Event::PointerButton { pos: *at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            frames(&mut app, vec![egui::Event::PointerMoved(*at), button], 1);
+        }
+        frames(&mut app, vec![], 5);
+        *dialogs.answer.borrow_mut() = Some(folder.into());
+        frames(&mut app, vec![], 5);
+    }
+    assert_eq!(folders(&app), ("/work/in".into(), "/work/out".into()), "the person's own picks are kept");
 }
 
 // The frames that may still finish a simulated click are the frames of the window it was sent

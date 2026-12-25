@@ -167,6 +167,7 @@ fn describe(s: &Session, e: &PluginEntry) -> Value {
     v["installed"] = json!(have);
     v["update"] = json!(have.is_some_and(|h| newer(&e.version, h)));
     v["rating"] = rating_json(e.rating);
+    v["installs"] = json!(e.installs);
     v
 }
 
@@ -452,6 +453,12 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let path = save(s, &mut manifest, &bundle).map_err(|e| fail(&e))?;
+    // The listing Browse shows takes the count that came with the download (this install in it).
+    if let Some(n) = entry.installs
+        && let Some(listing) = s.plugins.directory.as_mut().filter(|l| l.server == source)
+    {
+        listing.entries.iter_mut().filter(|e| e.id == entry.id).for_each(|e| e.installs = Some(n));
+    }
     let out = json!({
         "installed": manifest.id,
         "name": manifest.name,
@@ -461,6 +468,8 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
         "teamLibraries": entry.team_libraries,
         "path": path,
         "source": source,
+        // The directory's count with this install in it (null: the server doesn't count).
+        "installs": entry.installs,
     });
     let replaced = register(s, InstalledPlugin { manifest, path, source: Some(source) }, bundle.wasm);
     let mut out = out;
@@ -644,14 +653,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "plugin.directory.list",
             "Browse plugin directory",
-            "{server? (ws://host:port/; default: the one browsed last), query?} → {server, ratings (false: the server keeps none), plugins: [{id, name, version, description, author, api, access, commands, widget, bytes, sha256, published, versions, hosts (it reads from the web), teamLibraries ([{server, file}] it may enable; no file: any library on that server), installed, update, rating: {average, count} | null}]}",
+            "{server? (ws://host:port/; default: the one browsed last), query?} → {server, ratings (false: the server keeps none), plugins: [{id, name, version, description, author, api, access, commands, widget, bytes, sha256, published, versions, hosts (it reads from the web), teamLibraries ([{server, file}] it may enable; no file: any library on that server), installs (times installed; null: the server doesn't count them), installed, update, rating: {average, count} | null}]}",
             false,
             list
         ),
         spec!(
             "plugin.directory.install",
             "Install plugin from directory",
-            "{id, version? (default: the latest), confirm: true (required: installing runs the plugin's code), server?, sha256? (the one shown), hosts (required when it reads from the web: the hosts shown, which approves them; refused if it reads from others), teamLibraries (required when it enables team libraries: the ones shown, as listed or as share links, which approves them; refused if it enables others), samePermissions? (true: update only if its permissions stay as installed)} downloads, checks the SHA-256 and installs or updates it → {installed, name, version, permissions, sha256, teamLibraries, path, source, replaced}",
+            "{id, version? (default: the latest), confirm: true (required: installing runs the plugin's code), server?, sha256? (the one shown), hosts (required when it reads from the web: the hosts shown, which approves them; refused if it reads from others), teamLibraries (required when it enables team libraries: the ones shown, as listed or as share links, which approves them; refused if it enables others), samePermissions? (true: update only if its permissions stay as installed)} downloads, checks the SHA-256 and installs or updates it → {installed, name, version, permissions, sha256, teamLibraries, path, source, installs (the directory's count, this install included; null: not counted), replaced}",
             false,
             install
         ),
