@@ -2,6 +2,7 @@
 //! with the layout problems [`super::audit`] finds marked on the pages that have them, so an agent
 //! (or a person) sees what a script built with one look (#3955).
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
@@ -112,6 +113,26 @@ fn drawn_in(doc: &Document, id: NodeId, root: Option<NodeId>) -> bool {
     true
 }
 
+/// `doc` with what `id` is in shown: a page asked for by id is drawn on its own, also from a hidden
+/// section, while the audit skips text the canvas doesn't draw. A copy only when something hides it.
+fn uncovered(doc: &Document, id: NodeId) -> Cow<'_, Document> {
+    let hiding: Vec<NodeId> =
+        doc.ancestors(id).into_iter().filter(|a| doc.node(*a).is_some_and(|n| !n.visible || n.opacity <= 0.001 || n.hides_contents())).collect();
+    if hiding.is_empty() {
+        return Cow::Borrowed(doc);
+    }
+    let mut doc = doc.clone();
+    for a in hiding {
+        if let Some(n) = doc.node_mut(a) {
+            (n.visible, n.opacity) = (true, 1.0);
+            if n.hides_contents() {
+                n.kind = NodeKind::Section { contents_hidden: false };
+            }
+        }
+    }
+    Cow::Owned(doc)
+}
+
 /// The visible layers of `ids`, numbered from 1.
 pub fn numbered(doc: &Document, ids: &[NodeId]) -> Vec<Shown> {
     ids.iter()
@@ -136,6 +157,7 @@ pub fn review(doc: &Document, shown: &mut [Shown], time: Duration) -> Reviewed {
             break;
         }
         done.pages += 1;
+        let doc = &*uncovered(doc, page.id);
         let report = audit::collect(doc, &[page.id], None, "", "selection", &settings, audit::MAX_NODES);
         let unchecked = audit::unchecked(&report, &settings);
         done.partly += usize::from(unchecked.iter().any(|u| u["rule"].as_str().is_some_and(|r| asked.contains(r))));
