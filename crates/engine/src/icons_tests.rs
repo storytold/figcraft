@@ -254,3 +254,37 @@ fn icons_that_dont_render_are_shaped_once_not_forever() {
     assert!(built.is_empty(), "no icon had a shape");
     assert!(ready().is_some_and(|s| s.is_empty()), "the empty result is kept");
 }
+
+#[test]
+fn local_svg_library_reloads_without_downloading_and_places_editable_icons() {
+    let dir = dir().unwrap().join("local");
+    fa::create_dir_all(&dir).unwrap();
+    fa::write(dir.join("sun-dial.svg"), SQUARE.as_bytes()).unwrap();
+    fa::write(dir.join("notes.txt"), b"not an icon").unwrap();
+    fa::write(dir.join("oversized.svg"), &vec![b' '; super::MAX_SVG as usize + 1]).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir.join("sun-dial.svg"), dir.join("link.svg")).unwrap();
+    let mut s = Session::new();
+    let list = |s: &mut Session| s.execute("icons.search", &json!({"library":"local"})).unwrap();
+    assert_eq!(list(&mut s)["total"], 1);
+    assert!(s.execute("icons.download", &json!({"library":"local"})).is_err());
+    assert!(!downloads_allowed());
+    for name in ["link", "oversized", "../sun-dial"] {
+        assert!(s.execute("icons.insert", &json!({"library":"local","name":name})).is_err());
+    }
+    fa::rename(dir.join("sun-dial.svg"), dir.join("new-sun.svg")).unwrap();
+    s.execute("icons.reloadLocal", &json!({})).unwrap();
+    assert_eq!(list(&mut s)["icons"][0]["name"], "new-sun");
+    let r = s.execute("icons.insert", &json!({"library":"local","name":"new-sun","size":36,"color":"#ff0000"})).unwrap();
+    let id = serde_json::from_value(r["id"].clone()).unwrap();
+    let doc = s.doc().unwrap();
+    assert_eq!(doc.get(id).unwrap().size(), (36.0, 36.0));
+    assert!(
+        doc.subtree(id)
+            .iter()
+            .any(|i| doc.node(*i).is_some_and(|n| n.fills.iter().any(|p| matches!(p.kind,PaintKind::Solid{color} if color.r>0.99 && color.g<0.01))))
+    );
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!s.doc().unwrap().contains(id));
+    fa::remove_dir_all(&dir).unwrap();
+}

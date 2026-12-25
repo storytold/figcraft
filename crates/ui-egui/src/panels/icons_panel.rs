@@ -96,10 +96,29 @@ fn sketch_key(lib: &'static str, c: &Choice) -> SketchKey {
 
 pub fn show(app: &mut FigApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
-    let installed: Vec<&'static Library> = LIBRARIES.iter().filter(|l| icons::installed(l)).collect();
-    offer_downloads(app, ui, &installed);
     let choice_id = Id::unique("icons_choice");
     let mut c: Choice = ui.data(|d| d.get_temp(choice_id)).unwrap_or_default();
+    ui.horizontal_wrapped(|ui| {
+        ui.add_space(PAD);
+        if widgets::button(ui, tr("Icons folder"), false, true).clicked() {
+            match icons::local_folder() {
+                Ok(path) => {
+                    app.services.reveal_path(&path);
+                    c.library = icons::LOCAL.id;
+                }
+                Err(error) => app.session.message = Some(error.to_string()),
+            }
+        }
+        if widgets::button(ui, tr("Reload icons"), false, icons::installed(&icons::LOCAL)).clicked()
+            && app.run("icons.reloadLocal", json!({})).is_some()
+        {
+            c.library = icons::LOCAL.id;
+            c.query.clear();
+            c.strokes.clear();
+        }
+    });
+    let installed: Vec<_> = icons::libraries().filter(|l| icons::installed(l)).collect();
+    offer_downloads(app, ui, &installed);
     let Some(lib) = installed.iter().find(|l| l.id == c.library).or(installed.first()).copied() else {
         widgets::note(ui, tr("Download an icon library to search its icons and place them in your design."), t.text_secondary);
         return;
@@ -111,6 +130,30 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
     controls(ui, &installed, lib, &mut c);
     sketch_pad(ui, &mut c);
     let names = icons::names(lib, &c.variant);
+    if lib.id == icons::LOCAL.id {
+        // Compare snapshots, including when a reload replaced an SVG under the same name.
+        // Drop textures outside egui's data lock.
+        let previous = ui.data_mut(|d| {
+            let id = Id::unique("local_icon_names");
+            let previous = d.get_temp::<Arc<[String]>>(id);
+            if previous.is_none_or(|old| !Arc::ptr_eq(&old, &names)) {
+                d.insert_temp(id, names.clone());
+                d.remove::<SketchHits>(Id::unique("icons_sketch_hits"));
+                return d.remove_temp::<Thumbs>(Id::unique("icons_thumbs"));
+            }
+            None
+        });
+        drop(previous);
+        if names.is_empty() {
+            widgets::note(
+                ui,
+                tr("Add SVG files like my-icon.svg to the local folder, then choose Reload icons. Use lowercase letters, digits and hyphens."),
+                t.text_secondary,
+            );
+            ui.data_mut(|d| d.insert_temp(choice_id, c));
+            return;
+        }
+    }
     let (hits, fresh) = sketch_hits(ui, lib, &c);
     let found: Vec<&str> = match &hits {
         Some(Ok(hits)) => {
@@ -184,6 +227,7 @@ fn variant_label(v: &str) -> &'static str {
 
 /// Library and variant, search, size and colour.
 fn controls(ui: &mut Ui, installed: &[&'static Library], lib: &Library, c: &mut Choice) {
+    let title = |l: &Library| if l.id == icons::LOCAL.id { tr("Local icons") } else { l.name };
     let w = ui.available_width();
     // The variant names are short; the library's name takes the rest.
     let variant_w = 84.0;
@@ -191,10 +235,10 @@ fn controls(ui: &mut Ui, installed: &[&'static Library], lib: &Library, c: &mut 
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         ui.add_space(PAD);
-        let r = widgets::dropdown(ui, lib.name, library_w, None);
+        let r = widgets::dropdown(ui, title(lib), library_w, None);
         crate::right::menu_popup(&r).show(|ui| {
             for l in installed {
-                if crate::right::menu_item(ui, l.name, "") {
+                if crate::right::menu_item(ui, title(l), "") {
                     c.library = l.id;
                     ui.close();
                 }
