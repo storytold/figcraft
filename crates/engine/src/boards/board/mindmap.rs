@@ -497,6 +497,33 @@ pub(super) fn mind_map_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"id": root, "text": label, "children": made}))
 }
 
+/// Colour the line into this topic and the lines below it, even inside folded branches.
+pub(super) fn mind_map_branch_color(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "board.mindMapBranchColor";
+    require(s, cmd)?;
+    let color = super::color_param(cmd, p)?.ok_or_else(|| bad(cmd, "`color` is required"))?;
+    let node =
+        super::opt_id(cmd, p, "id")?.or_else(|| target(s)).ok_or_else(|| EngineError::Disabled(cmd.into(), "select a mind map node first".into()))?;
+    let doc = s.doc()?;
+    if !matches!(doc.get(node)?.board, Some(BoardItem::MindNode { .. })) {
+        return Err(bad(cmd, "that isn't a mind map node"));
+    }
+    let bs = branches(doc);
+    let (_, kids) = children_of(&bs);
+    let (_, mut lines) = fold::below(&kids, node);
+    if let Some(b) = arriving(&bs, node) {
+        lines.push(b.line);
+    }
+    if lines.is_empty() {
+        return Err(bad(cmd, "this mind map has no branches"));
+    }
+    let doc = s.doc_mut()?;
+    for &line in &lines {
+        doc.get_mut(line)?.strokes = vec![Paint::solid(super::line_shade(color))];
+    }
+    Ok(json!({"ids": lines}))
+}
+
 /// What `board.mindMapAdd` adds to when it is given no `id`: the owner of the text being typed in,
 /// else the first selected layer (or the board object whose text that is).
 fn target(s: &Session) -> Option<NodeId> {
@@ -588,6 +615,13 @@ pub(super) fn mind_map_add(s: &mut Session, p: &Value) -> Result<Value> {
     fold::unfold_to(doc, &bs, parent);
     let (node, label) = make_node(doc, container, (local.x, local.y), &text, false)?;
     let line = branch(doc, page, parent, node, grow)?;
+    // Continue a solid branch colour, leaving the first level and complex paints at the default.
+    if let Some(b) = arriving(&bs, parent)
+        && let [paint] = doc.get(b.line)?.strokes.as_slice()
+        && let Some(color) = paint.solid_color()
+    {
+        doc.get_mut(line)?.strokes = vec![Paint::solid(color)];
+    }
     s.set_selection(vec![node]);
     if boolean(p, "edit") == Some(true) {
         s.request_ui("board.editText", json!({"id": node}));
