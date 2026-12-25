@@ -13,6 +13,7 @@
 
 #[cfg(test)]
 mod fixture;
+mod font_features;
 #[cfg(test)]
 mod frames_tests;
 mod path;
