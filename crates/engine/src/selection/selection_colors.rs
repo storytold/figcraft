@@ -170,7 +170,9 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 fn checked_targets(s: &Session, p: &Value, cmd: &str) -> Result<Vec<PaintTarget>> {
-    let ts: Vec<PaintTarget> = parse(cmd, p, "targets")?.ok_or_else(|| bad(cmd, "`targets` is required"))?;
+    let shape =
+        |e: EngineError| bad(cmd, format!("`targets` is a list of paint slots as selection.colors lists them, {{id, fills, index, range}}: {e}"));
+    let ts: Vec<PaintTarget> = parse(cmd, p, "targets").map_err(shape)?.ok_or_else(|| bad(cmd, "`targets` is required"))?;
     if ts.is_empty() {
         return Err(bad(cmd, "`targets` must not be empty"));
     }

@@ -579,7 +579,7 @@ impl FigApp {
             .active_read_only()
             .or_else(|| self.session.ds().is_ok_and(|ds| ds.preview.is_some()).then_some(figcraft_engine::PREVIEW_READ_ONLY));
         if let Some(why) = reason {
-            self.toast(tr(why));
+            self.toast_reason(why);
         }
         reason.is_some()
     }
@@ -1005,6 +1005,9 @@ fn describe_box([x0, y0, x1, y1]: [f64; 4]) -> String {
         &[("w", &w), ("h", &h), ("x", &x), ("y", &y), ("cmd", &cmd)],
     )
 }
+
+#[cfg(test)]
+mod alt_drop_tests;
 
 #[cfg(test)]
 mod builder_poly_tests;
