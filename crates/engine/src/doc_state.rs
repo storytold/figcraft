@@ -191,6 +191,10 @@ pub struct Interaction {
     /// its own, and the gesture starts again after it: the gesture's edits so far are dropped for
     /// it to make again ([`Session::begin_settling_interaction`](crate::Session::begin_settling_interaction)).
     pub settles: bool,
+    /// The text editing session the gesture holds, as it began, whatever the gesture was begun as
+    /// (a text put on a path): it ends, as ending the edit does, as soon as that text is no longer
+    /// edited.
+    pub edits_text: Option<TextEdit>,
 }
 
 /// The text being edited on the canvas.
@@ -200,8 +204,14 @@ pub struct TextEdit {
     /// Caret position and selection anchor (char indices).
     pub caret: usize,
     pub anchor: usize,
-    /// The node was created by this edit (deleted if left empty).
+    /// The node was created by this edit (deleted if left empty), and no undo step holds it yet:
+    /// left empty, it goes without one.
     pub created: bool,
+    /// The path layer this new text took the place of (Text on a path), with the file that holds
+    /// it: left empty, the text gives it back where the text is. Kept with the editing session, as
+    /// the gesture may be dropped (entering Dev Mode) or begun again (an agent's edit of the text).
+    #[serde(skip)]
+    pub replaced: Option<(NodeId, Arc<Document>)>,
     /// Identity of this editing session (`textedit::begin` assigns a fresh one).
     ///
     /// The IME owner is `(document uid, node)`, which stays the same through ordinary edits
@@ -678,8 +688,9 @@ impl DocState {
         self.selection.retain(|id| doc.contains(*id) && doc.page_of(*id) == Some(page) && *id != page);
         let mut seen = BTreeSet::new();
         self.selection.retain(|id| seen.insert(*id));
+        // Text editing ends once its text is gone or another page shows.
         if let Some(te) = &self.text_edit
-            && !doc.contains(te.id)
+            && doc.page_of(te.id) != Some(page)
         {
             self.text_edit = None;
         }

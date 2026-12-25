@@ -869,12 +869,16 @@ fn star_picker(ui: &mut Ui, t: &Tokens) -> Option<u8> {
     picked
 }
 
-/// "1.2.0 · by Ada · 54 KB · can edit the document · reads from the web: api.example.org" under a
-/// directory plugin's name.
+/// "1.2.0 · by Ada · 12 installs · 54 KB · can edit the document · reads from the web:
+/// api.example.org" under a directory plugin's name (the installs only from a server that counts
+/// them).
 fn entry_summary(e: &PluginEntry) -> String {
     let mut parts = vec![e.version.clone()];
     if !e.author.is_empty() {
         parts.push(trf("by {author}", &[("author", &e.author)]));
+    }
+    if let Some(n) = e.installs {
+        parts.push(trn("{n} installs", usize::try_from(n).unwrap_or(usize::MAX), &[]));
     }
     parts.push(size(e.bytes));
     parts.push(access_text(&e.access).to_string());
