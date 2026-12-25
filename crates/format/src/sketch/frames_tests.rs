@@ -486,6 +486,28 @@ fn glass_and_progressive_blurs() {
     assert_eq!((b.start_radius, b.radius), (48.0, 0.0));
 }
 
+/// A glass frosts like a background blur of the same Sketch radius, has no light rim and splits
+/// colours only as far as its chromatic aberration.
+#[test]
+fn glass_adds_no_rim_and_frosts_like_a_blur() {
+    let blur = |ty: i64, aberration: f64| json!({"_class": "blur", "isEnabled": true, "type": ty, "radius": 12, "chromaticAberrationMultiplier": aberration});
+    let (doc, _) = open(vec![
+        styled(rect("Plain", 0.0, 0.0, 40.0, 40.0), "blurs", json!([blur(4, 0.0)])),
+        styled(rect("Fringed", 50.0, 0.0, 40.0, 40.0), "blurs", json!([blur(4, 0.5)])),
+        styled(rect("Blur", 100.0, 0.0, 40.0, 40.0), "blurs", json!([blur(3, 0.0)])),
+    ]);
+    let glass = |name: &str| match &node(&doc, name).effects[0].kind {
+        figcraft_doc::EffectKind::Glass(g) => g.clone(),
+        other => panic!("{name}: {other:?}"),
+    };
+    let figcraft_doc::EffectKind::BackgroundBlur(b) = &node(&doc, "Blur").effects[0].kind else { panic!("not a background blur") };
+    let (plain, fringed) = (glass("Plain"), glass("Fringed"));
+    assert_eq!(plain.frost, b.radius);
+    assert_eq!(plain.light_intensity, 0.0);
+    assert_eq!(plain.dispersion, 0.0);
+    assert!(fringed.dispersion > plain.dispersion, "{fringed:?}");
+}
+
 /// Angled (2), inside-square (3) and inside-arc (4) corners stay a rectangle with that corner
 /// style and its radii, so the corners can still be edited.
 #[test]
