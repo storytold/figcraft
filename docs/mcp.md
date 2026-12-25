@@ -49,7 +49,10 @@ stays connected. What agents ask the window to read or write is confined to the 
 page (shown with the `AI-MCP` flag; once set, they apply without it too), unless the app was started
 with automation roots of its own, which apply instead; agents can't change these settings
 (`pref.agents` refuses every request from an agent or the control channel), and the
-`agent_folders` tool tells an agent where it may work. A call that finds FigCraft closed follows
+`agent_folders` tool tells an agent where it may work.
+
+Connecting a client and listing tools, prompts or resources leaves a closed app closed.
+A tool call or explicit resource read that finds FigCraft closed follows
 *When FigCraft is closed* (on the same page with the `AI-MCP` flag; start it by default): `launch`
 starts it and waits for it, `headless` serves a session without a window instead (in the agent
 folders, or the automation roots given to `mcp`), and `error` answers with an error that asks to
@@ -3803,6 +3806,10 @@ A name a tool or command doesn't take (`run_command {args}` for `params`, a step
 `id` are taken by every command.
 
 ## Resources
+
+`resources/list` always advertises the document, commands and comments. It also lists Markdown
+documents from an open window or an existing headless session. Listing alone never starts a
+window or chooses a new headless session. List again after opening a file to see its documents.
 
 | URI | Content |
 |---|---|
