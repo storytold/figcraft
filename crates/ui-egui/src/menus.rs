@@ -238,6 +238,9 @@ pub fn invoke(app: &mut FigApp, id: &str) {
             app.run("app.preferences", json!({}));
         }
         // The file name in the left panel's header turns into its editor, the name selected.
+        "file.rename" if app.session.front_is_hosted() => {
+            app.run_user(id, json!({"name": ""}));
+        }
         "file.rename" => {
             app.ui.left_tab = crate::LeftTab::File;
             app.ui.open_left_panel();
@@ -327,7 +330,7 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         }
         "edit.paste" => clipboard::paste_from_menu(app, None),
         "edit.pasteReplace" => clipboard::paste_replace(app),
-        "file.close" if app.session.ds().is_ok_and(|d| d.is_dirty() && d.branch_of.is_none()) => {
+        "file.close" if app.session.ds().is_ok_and(|d| d.is_dirty() && d.branch_of.is_none() && !d.hosted) => {
             crate::windows::ask_close_tab(app, app.session.active);
         }
         _ => {
@@ -552,6 +555,15 @@ pub fn available(id: &str) -> bool {
         && !platform_hides(id)
 }
 
+/// Command `id` can't be used on the file in front, as its page keeps and names it.
+pub(crate) fn hosted_refuses(app: &FigApp, id: &str) -> bool {
+    match id {
+        "file.close" => app.session.ds().is_ok_and(|d| d.hosted),
+        "file.rename" => app.session.front_is_hosted(),
+        _ => false,
+    }
+}
+
 /// Commands this platform can't run, left out of its menus: the browser can neither start another
 /// app nor see the file it saves, has no video encoder, and has no Agent tab to draw a vector with.
 fn platform_hides(id: &str) -> bool {
@@ -605,7 +617,7 @@ fn menu_level(app: &mut FigApp, ui: &mut Ui, prefix: &str) -> bool {
                 continue;
             }
             // One window in the browser.
-            let enabled = available(m.id) && !(m.id == "window.new" && ui.ctx().embed_viewports());
+            let enabled = available(m.id) && !hosted_refuses(app, m.id) && !(m.id == "window.new" && ui.ctx().embed_viewports());
             let checked = figcraft_engine::cmd::view::checked(&app.session, m.id).unwrap_or(false);
             let (hit, highlighted) =
                 item_row(ui, &i18n::menu_item(m.id, m.label), crate::shortcuts::shortcut(m.id).unwrap_or(""), enabled, checked, &t);
