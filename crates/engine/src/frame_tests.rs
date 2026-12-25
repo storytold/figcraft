@@ -214,3 +214,30 @@ fn add_beside_can_make_empty_frames_for_the_whole_selection() {
         assert_eq!(s.doc().unwrap().world_bounds(id).unwrap().y0, -200.0);
     }
 }
+
+#[test]
+fn add_beside_reports_created_ids_even_off_the_active_page() {
+    for empty in [true, false] {
+        let mut s = Session::new();
+        let original = s.ds().unwrap().page;
+        let a = frame(&mut s, 0.0, 0.0);
+        let b = frame(&mut s, 300.0, 0.0);
+        s.execute("page.add", &json!({})).unwrap();
+        let active = s.ds().unwrap().page;
+        assert_ne!(original, active);
+        let one = s.execute("frame.addBeside", &json!({"id":b, "empty":empty})).unwrap();
+        let copy = id_of(&one["id"]).expect("the single-frame result has an id");
+        let two = s.execute("frame.addBeside", &json!({"ids":[a,b], "side":"above", "empty":empty})).unwrap();
+        let pair = two["ids"].as_array().unwrap();
+        assert_eq!(pair.len(), 2);
+        let made = [copy, id_of(&pair[0]).unwrap(), id_of(&pair[1]).unwrap()];
+        for (i, id) in made.iter().enumerate() {
+            assert_ne!(*id, a);
+            assert_ne!(*id, b);
+            assert!(!made[..i].contains(id));
+            assert_eq!(s.doc().unwrap().page_of(*id), Some(original));
+        }
+        assert_eq!(s.ds().unwrap().page, active);
+        assert!(s.selection().is_empty());
+    }
+}

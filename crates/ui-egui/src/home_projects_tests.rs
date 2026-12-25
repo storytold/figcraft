@@ -401,6 +401,232 @@ fn a_missing_file_offers_to_be_located_and_is_never_dropped() {
     assert!(l.u.app.session.projects.file(&l.gone).is_some(), "still known");
 }
 
+/// Preview images in the main content area (right of the sidebar).
+fn images(s: &[Shape]) -> usize {
+    s.iter()
+        .filter(|s| matches!(s, Shape::Mesh(m) if m.texture_id != egui::TextureId::default() && m.vertices.iter().any(|v| v.pos.x > 240.0)))
+        .count()
+}
+
+/// Give the file at `path` a picture, saved after the one Home last read.
+fn give_picture(u: &mut Ui, path: &str) {
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(64, 32, image::Rgba([200, 40, 40, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    std::fs::write(path, figcraft_format::save_bytes(&figcraft_doc::Document::new("File"), Some(&png)).unwrap()).unwrap();
+    let f = std::fs::File::options().write(true).open(path).unwrap();
+    f.set_modified(std::time::SystemTime::now() + Duration::from_secs(5)).unwrap();
+    u.advance_clock(10.0);
+}
+
+#[test]
+fn a_folder_card_shows_the_pictures_of_its_files() {
+    let mut l = lib("previews");
+    let s = sidebar(&mut l.u, "All folders");
+    assert_eq!(images(&s), 0, "brand has no picture yet");
+    // brand gets a picture: NORTHWIND BUILDERS' card shows it; the empty Social Media shows none.
+    give_picture(&mut l.u, &l.brand);
+    let s = settle(&mut l.u);
+    assert_eq!(images(&s), 1, "the folder's file's picture is on its card");
+    // In the list there are no cards to show it on.
+    l.u.app.session.prefs.home_views.insert("projects".into(), "list".into());
+    let s = settle(&mut l.u);
+    assert_eq!(images(&s), 0);
+}
+
+/// A folder card's pictures run from its start edge: mirrored, the first file's is on the right.
+#[test]
+fn a_folder_cards_pictures_run_from_its_start_edge() {
+    let mut l = lib("previews-mirror");
+    l.u.app.session.projects.move_files(std::slice::from_ref(&l.post), Some(&l.northwind), 6).unwrap();
+    sidebar(&mut l.u, "All folders");
+    let (brand, post) = (l.brand.clone(), l.post.clone());
+    give_picture(&mut l.u, &brand);
+    give_picture(&mut l.u, &post);
+    // The pictures' textures on the page (off the sidebar), read from the left.
+    let order = |s: &[Shape], mirrored: bool| {
+        let page = |x: f32| if mirrored { x < crate::mirror_tests::WINDOW_W - 240.0 } else { x > 240.0 };
+        let mut at: Vec<(f32, egui::TextureId)> = s
+            .iter()
+            .filter_map(|s| match s {
+                Shape::Mesh(m) if m.texture_id != egui::TextureId::default() && m.vertices.iter().all(|v| page(v.pos.x)) => {
+                    Some((m.vertices[0].pos.x, m.texture_id))
+                }
+                _ => None,
+            })
+            .collect();
+        at.sort_by(|a, b| a.0.total_cmp(&b.0));
+        at.into_iter().map(|(_, id)| id).collect::<Vec<_>>()
+    };
+    let english = order(&settle(&mut l.u), false);
+    assert_eq!(english.len(), 2, "both pictures are on the card");
+    assert_ne!(english[0], english[1]);
+    l.u.app.ui.mirrored = true;
+    let mut mirrored = order(&settle(&mut l.u), true);
+    mirrored.reverse();
+    assert_eq!(mirrored, english, "the same pictures, from the other edge");
+}
+
+fn press(u: &mut Ui, key: egui::Key, modifiers: Modifiers) {
+    for pressed in [true, false] {
+        u.frame(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }]);
+    }
+}
+
+/// Move the keyboard down the open menu to the item whose name is `name`.
+fn key_to(u: &mut Ui, name: &str) {
+    for _ in 0..12 {
+        if crate::a11y::focused_name(&u.ctx) == name {
+            return;
+        }
+        press(u, egui::Key::ArrowDown, Modifiers::NONE);
+        u.frame(vec![]);
+    }
+    panic!("no {name:?} in the menu (at {:?})", crate::a11y::focused_name(&u.ctx));
+}
+
+/// Open NORTHWIND BUILDERS' Color submenu from the keyboard alone, and pick `color`.
+fn color_by_keys(l: &mut Lib, color: &str) {
+    let card = egui::Id::unique(("home_folder_card", l.northwind.as_str()));
+    l.u.ctx.memory_mut(|m| m.request_focus(card));
+    settle(&mut l.u);
+    pick_color_by_keys(l, color);
+}
+
+/// Open the focused folder's Color submenu with Shift+F10, and pick `color`.
+fn pick_color_by_keys(l: &mut Lib, color: &str) {
+    press(&mut l.u, egui::Key::F10, Modifiers::SHIFT);
+    settle(&mut l.u);
+    key_to(&mut l.u, "Color");
+    press(&mut l.u, egui::Key::ArrowRight, Modifiers::NONE);
+    settle(&mut l.u);
+    key_to(&mut l.u, color);
+    press(&mut l.u, egui::Key::Enter, Modifiers::NONE);
+    settle(&mut l.u);
+}
+
+#[test]
+fn a_folder_colour_is_picked_by_keyboard_kept_and_taken_away() {
+    let mut l = lib("color");
+    sidebar(&mut l.u, "All folders");
+    let ink = |l: &Lib| crate::home_projects::palette(&crate::theme::Tokens::get(&l.u.ctx));
+    assert_eq!(ink(&l).map(|c| c.0), figcraft_engine::projects::FOLDER_COLORS, "a tone for every colour the library keeps");
+    let purple = ink(&l)[4].2;
+    let edged = |s: &[Shape]| s.iter().any(|s| matches!(s, Shape::Rect(r) if r.stroke.color == purple));
+    assert!(!edged(&shapes(&mut l.u)));
+    color_by_keys(&mut l, "Purple");
+    assert_eq!(l.u.app.session.projects.folder(&l.northwind).unwrap().color.as_deref(), Some("purple"));
+    // Shown at once: the card is edged in the colour, its name stays, and what it's called says it.
+    let s = shapes(&mut l.u);
+    assert!(edged(&s), "tinted");
+    assert!(has_text(&s, "NORTHWIND BUILDERS"), "the name stays");
+    let named = crate::a11y::focused_name(&l.u.ctx);
+    assert!(named.starts_with("NORTHWIND BUILDERS") && named.contains("Purple"), "{named:?}");
+    // Kept: what was saved reads back with it after a restart.
+    let saved = l.log.lock().unwrap().saved.last().cloned().expect("saved");
+    let (back, _) = Projects::from_json(&saved.to_json()).unwrap();
+    assert_eq!(back.folder(&l.northwind).unwrap().color.as_deref(), Some("purple"));
+    // None takes it away.
+    color_by_keys(&mut l, "None");
+    assert_eq!(l.u.app.session.projects.folder(&l.northwind).unwrap().color, None);
+    assert!(!crate::a11y::focused_name(&l.u.ctx).contains("Purple"));
+    assert!(!edged(&shapes(&mut l.u)));
+}
+
+/// A folder far down the page, in the grid and in the list: Tab reaches it, brings it into view,
+/// and Shift+F10 opens its menu to pick a colour and take it away.
+#[test]
+fn a_folder_below_the_page_is_reached_by_tab_and_coloured() {
+    for (view, kind) in [("grid", "home_folder_card"), ("list", "home_folder_row")] {
+        let mut l = lib(&format!("tab-{view}"));
+        // The oldest after the library's own two: last in the default newest-first order.
+        let last = l.u.app.session.projects.create_folder("ZZ LAST", 3).unwrap();
+        for i in 0..40 {
+            l.u.app.session.projects.create_folder(&format!("Folder {i:02}"), 10 + i).unwrap();
+        }
+        l.u.app.session.prefs.home_views.insert("projects".into(), view.into());
+        let s = sidebar(&mut l.u, "All folders");
+        let bottom = l.u.ctx.content_rect().max.y;
+        let below = |s: &[Shape]| crate::mirror_tests::text_rects(s, "ZZ LAST").iter().all(|r| r.min.y >= bottom);
+        assert!(below(&s), "{view}: the folder starts below the page");
+        let target = egui::Id::unique((kind, last.as_str()));
+        for _ in 0..200 {
+            if l.u.ctx.memory(|m| m.focused()) == Some(target) {
+                break;
+            }
+            press(&mut l.u, egui::Key::Tab, Modifiers::NONE);
+        }
+        assert_eq!(l.u.ctx.memory(|m| m.focused()), Some(target), "{view}: Tab reaches it");
+        let s = settle(&mut l.u);
+        assert!(!below(&s), "{view}: brought into view");
+        pick_color_by_keys(&mut l, "Purple");
+        assert_eq!(l.u.app.session.projects.folder(&last).unwrap().color.as_deref(), Some("purple"), "{view}");
+        pick_color_by_keys(&mut l, "None");
+        assert_eq!(l.u.app.session.projects.folder(&last).unwrap().color, None, "{view}");
+    }
+}
+
+/// A folder's colour is its own: picking another app accent leaves a teal folder teal.
+#[test]
+fn a_teal_folder_stays_teal_under_another_accent() {
+    let mut l = lib("teal-accent");
+    sidebar(&mut l.u, "All folders");
+    l.u.app.session.projects.set_folder_color(&l.northwind, Some("teal")).unwrap();
+    let teal = |l: &Lib| crate::home_projects::palette(&crate::theme::Tokens::get(&l.u.ctx))[3].2;
+    let edged = |s: &[Shape], c: egui::Color32| s.iter().any(|s| matches!(s, Shape::Rect(r) if r.stroke.color == c));
+    let before = teal(&l);
+    assert!(edged(&shapes(&mut l.u), before), "tinted teal");
+    l.u.app.session.execute("pref.accentColor", &serde_json::json!({"color": "#0D99FF"})).unwrap();
+    let s = settle(&mut l.u);
+    let accent = crate::theme::Tokens::get(&l.u.ctx).accent;
+    assert_ne!(accent, before, "the accent changed");
+    assert_eq!(teal(&l), before, "the swatch keeps its tone");
+    assert!(edged(&s, before), "the card keeps its teal");
+    assert!(!edged(&s, accent), "and doesn't take the accent");
+}
+
+#[test]
+fn a_coloured_folder_icon_stays_legible_in_every_theme() {
+    for t in [crate::theme::Tokens::light(), crate::theme::Tokens::dark()] {
+        let on = [t.bg, t.panel, t.field, t.hover];
+        for (id, _, tone) in crate::home_projects::palette(&t) {
+            let ink = crate::home_projects::legible(tone, t.icon, &on);
+            for b in on {
+                assert!(contrast(ink, b) >= 3.0, "{id} on {b:?}: {}", contrast(ink, b));
+            }
+            // A tone that already reads is kept as it is.
+            if on.iter().all(|b| contrast(tone, *b) >= 3.0) {
+                assert_eq!(ink, tone, "{id}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_coloured_empty_folder_glyph_reads_on_its_tinted_card() {
+    for t in [crate::theme::Tokens::light(), crate::theme::Tokens::dark()] {
+        for (id, _, tone) in crate::home_projects::palette(&t) {
+            let (tile, glyph) = crate::home_projects::tile_colors(&t, tone);
+            assert_ne!(tile, t.field, "{id}: the card is tinted");
+            assert!(contrast(glyph, tile) >= 3.0, "{id} on {tile:?}: {}", contrast(glyph, tile));
+        }
+    }
+}
+
+#[test]
+fn a_folder_found_in_search_says_its_colour() {
+    let mut l = lib("search-color");
+    l.u.app.session.projects.set_folder_color(&l.northwind, Some("green")).unwrap();
+    l.u.app.ui.home_view.file_query = "northwind".into();
+    settle(&mut l.u);
+    let row = egui::Id::unique(("search_folder", l.northwind.as_str()));
+    l.u.ctx.memory_mut(|m| m.request_focus(row));
+    settle(&mut l.u);
+    let named = crate::a11y::focused_name(&l.u.ctx);
+    assert!(named.starts_with("NORTHWIND BUILDERS") && named.contains("Green"), "{named:?}");
+}
+
 #[test]
 fn a_failed_save_is_said_once_and_tried_again() {
     let mut l = lib("failing");

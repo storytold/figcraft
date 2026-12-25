@@ -215,7 +215,9 @@ fn add_beside(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let (dx, dy) = make_room(s, page, &ids, p)?;
-    if boolean(p, "empty") == Some(true) {
+    // The selection only contains layers on the active page. Automation can create
+    // frames on another page, so return the creation result even when none can be selected.
+    let result = if boolean(p, "empty") == Some(true) {
         let mut made = Vec::with_capacity(ids.len());
         for id in ids {
             let doc = s.doc()?;
@@ -228,14 +230,16 @@ fn add_beside(s: &mut Session, p: &Value) -> Result<Value> {
             s.doc_mut()?.get_mut(nid)?.transform = transform;
             made.push(nid);
         }
+        let result = json!({"ids": made});
         s.set_selection(made);
+        result
     } else {
-        super::edit::duplicate(s, &json!({"ids":ids, "dx":dx, "dy":dy}))?;
-    }
-    let made = s.selection();
-    match made.as_slice() {
-        [id] => Ok(json!({"id":id})),
-        _ => Ok(json!({"ids":made})),
+        super::edit::duplicate(s, &json!({"ids": ids, "dx": dx, "dy": dy}))?
+    };
+    match result["ids"].as_array().map(Vec::as_slice) {
+        Some([id]) => Ok(json!({"id": id})),
+        Some([]) | None => Err(bad(CMD, "no frames made")),
+        _ => Ok(result),
     }
 }
 

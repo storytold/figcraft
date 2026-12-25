@@ -17,6 +17,9 @@ pub enum EngineError {
     /// The default decoder budget was reached and the larger per-file budget is available.
     #[error("{0}")]
     FigImportBudget(String),
+    /// `file.open {whole: true}` of a file some of whose content can't be read: nothing was opened.
+    #[error("{0}")]
+    Incomplete(String),
     /// A preview was asked for with no gesture open (something committed it under a held button).
     /// Not for the user: the canvas drops it, as the drag it belonged to is over.
     #[error("no gesture in progress")]
@@ -107,6 +110,8 @@ pub struct Refusal<'a> {
 pub static MESSAGES: &[(&str, &str)] = &[
     ("board.needsBoard", crate::board::NEEDS_BOARD),
     ("board.notOnBoards", crate::board::NOT_ON_BOARDS),
+    ("hosted.close", crate::HOSTED_CLOSE),
+    ("hosted.name", crate::HOSTED_NAME),
     ("library.readOnly", crate::library::READ_ONLY),
     ("live.commentOnly", crate::live::COMMENT_ONLY),
     ("live.publishing", crate::live::PUBLISHING),

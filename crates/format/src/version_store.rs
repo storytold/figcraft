@@ -308,6 +308,23 @@ pub(crate) fn write_archive<W: Write + Seek>(
     Ok(())
 }
 
+/// The bytes of a file known before it is written: its images, stored as they are, and the versions
+/// kept compressed. What it takes besides is mostly the document itself.
+pub fn known_size(doc: &Document, versions: &[Version], branches: &[Branch]) -> u64 {
+    let histories = || versions.iter().chain(branches.iter().flat_map(|b| &b.versions));
+    let library = doc.published.iter().map(|library| &library.doc.images);
+    let of_branches = branches.iter().flat_map(|b| [&b.base.images, &b.head.images]);
+    let mut counted = BTreeSet::new();
+    let images = std::iter::once(&doc.images).chain(histories().map(Version::images)).chain(of_branches).chain(library).flatten();
+    // An image used in several places is in the file once.
+    let images = images.filter(|(hash, _)| counted.insert(hash.as_str())).map(|(_, image)| image.byte_len());
+    let kept = histories().map(|v| match &v.snapshot {
+        Snapshot::Doc(_) => 0,
+        Snapshot::Stored(stored) => stored.compressed_len(),
+    });
+    images.chain(kept).fold(0, u64::saturating_add)
+}
+
 /// Write image `img` (key `hash`) as member `name`, or keep it in `beside` when given and the
 /// key is a content hash.
 fn write_image_or_keep<W: Write + Seek>(

@@ -40,7 +40,7 @@ pub(crate) const DOCUMENT_FIELDS: [&str; 2] = ["name", "markdown"];
 const WALK_DEPTH: u64 = 32;
 
 /// Every Markdown document layer on every page, in page and layer order, however deep.
-pub fn design_documents(b: &mut dyn Backend) -> Result<Vec<DesignDocument>, String> {
+pub fn design_documents(b: &mut (impl Backend + ?Sized)) -> Result<Vec<DesignDocument>, String> {
     let tree = b.call("document.inspect", json!({"allPages": true, "depth": WALK_DEPTH, "fields": DOCUMENT_FIELDS}))?;
     fn children(n: &Value) -> impl Iterator<Item = Value> + '_ {
         n.get("children").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default().iter().rev().cloned()
@@ -79,7 +79,7 @@ pub fn list(b: &mut dyn Backend) -> Value {
         json!({"uri": COMMANDS_URI, "name": "commands", "title": "Command catalog", "description": "Every FigCraft command with label, menu, shortcut and parameter docs.", "mimeType": "application/json"}),
         json!({"uri": COMMENTS_URI, "name": "comments", "title": "Open comments", "description": "Every open comment thread on every page, as JSON (the same objects as comment.list).", "mimeType": "application/json"}),
     ];
-    match design_documents(b) {
+    match b.list_design_documents() {
         Ok(docs) => resources.extend(docs.iter().map(|d| {
             json!({"uri": format!("{MARKDOWN_PREFIX}{}", d.id), "name": d.name, "title": d.name, "description": format!("Design-language document on the page \"{}\": the team's rules for this design, as Markdown.", d.page), "mimeType": "text/markdown"})
         })),
