@@ -79,7 +79,7 @@ pub struct Reviewed {
 pub fn pages(doc: &Document) -> (Vec<Shown>, usize) {
     let (mut ids, mut loose) = (Vec::new(), 0);
     for page in &doc.pages {
-        let frames: Vec<NodeId> = doc.top_frames(*page).into_iter().filter(|id| on_canvas(doc, *id)).collect();
+        let frames: Vec<NodeId> = doc.top_frames(*page).into_iter().filter(|id| drawn_in(doc, *id, None)).collect();
         let layers = || doc.node(*page).into_iter().flat_map(|p| &p.children).filter_map(|c| doc.node(*c)).filter(|n| n.visible);
         if !frames.is_empty() {
             ids.extend(frames);
@@ -91,9 +91,25 @@ pub fn pages(doc: &Document) -> (Vec<Shown>, usize) {
     (numbered(doc, &ids), loose)
 }
 
-/// Whether the canvas draws `id`: it and all it is in are visible, in no section that hides its contents.
-fn on_canvas(doc: &Document, id: NodeId) -> bool {
-    doc.node(id).is_some_and(|n| n.visible) && doc.ancestors(id).into_iter().all(|a| doc.node(a).is_none_or(|n| n.visible && !n.hides_contents()))
+/// Whether a picture of `root` (`None`: the canvas) draws `id`: it and all it is in, up to `root`,
+/// are visible, in no section that hides its contents.
+fn drawn_in(doc: &Document, id: NodeId, root: Option<NodeId>) -> bool {
+    let shows = |id: NodeId| doc.node(id).is_none_or(|n| n.visible && !n.hides_contents());
+    if !doc.node(id).is_some_and(|n| n.visible) {
+        return false;
+    }
+    if Some(id) == root {
+        return true;
+    }
+    for a in doc.ancestors(id) {
+        if !shows(a) {
+            return false;
+        }
+        if Some(a) == root {
+            break;
+        }
+    }
+    true
 }
 
 /// The visible layers of `ids`, numbered from 1.
@@ -123,7 +139,8 @@ pub fn review(doc: &Document, shown: &mut [Shown], time: Duration) -> Reviewed {
         let report = audit::collect(doc, &[page.id], None, "", "selection", &settings, audit::MAX_NODES);
         let unchecked = audit::unchecked(&report, &settings);
         done.partly += usize::from(unchecked.iter().any(|u| u["rule"].as_str().is_some_and(|r| asked.contains(r))));
-        let found = report.findings.into_iter().filter(|f| asked.contains(f.rule) && settings.enabled(f.rule) && on_canvas(doc, f.node));
+        let found =
+            report.findings.into_iter().filter(|f| asked.contains(f.rule) && settings.enabled(f.rule) && drawn_in(doc, f.node, Some(page.id)));
         page.findings =
             found.map(|f| Finding { rule: f.rule, layer: f.node, path: inside(&f.path, &page.name), message: short(&f.message) }).collect();
         page.findings.extend(missing_glyphs(doc, page.id));
@@ -461,6 +478,14 @@ mod tests {
         assert_eq!(ids(&s), [frame["id"].clone()]);
         s.execute("node.set", &json!({"id": section, "props": {"visible": false}})).unwrap();
         assert!(ids(&s).is_empty(), "nothing is drawn");
+
+        // Asked for by id, the frame is drawn all the same, so its problems count.
+        figcraft_text::scan_system_fonts();
+        s.execute("text.create", &json!({"text": "Too long for this frame", "parent": frame["id"], "x": 0, "y": 0})).unwrap();
+        let doc = s.doc().unwrap();
+        let mut asked = numbered(doc, &[crate::params::id_of(&frame["id"]).unwrap()]);
+        review(doc, &mut asked, Duration::from_secs(600));
+        assert!(asked[0].findings.iter().any(|f| f.rule == "layout.text-outside"), "{:?}", asked[0].findings);
     }
 
     /// The command returns a readable PNG with the page a problem is on, and names characters no
