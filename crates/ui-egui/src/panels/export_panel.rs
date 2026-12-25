@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_doc::color::ColorProfile;
-use figcraft_doc::{Document, ExportColorProfile, ExportFormat, ExportSetting, ExportSize, NodeId, NodeKind, PrintSettings, VdCompat};
+use figcraft_doc::{
+    Document, ExportColorProfile, ExportFormat, ExportSetting, ExportSize, NodeId, NodeKind, PdfImageQuality, PrintSettings, VdCompat,
+};
 use figcraft_engine::cmd::file::export_jobs;
 use serde_json::{Value, json};
 
@@ -207,11 +209,15 @@ pub(crate) fn format_tip(f: ExportFormat) -> Option<&'static str> {
 const VD_COMPAT: [(VdCompat, &str); 3] =
     [(VdCompat::BestEffort, tr_noop("Best effort")), (VdCompat::Exact, tr_noop("Exact only")), (VdCompat::Ignore, tr_noop("Ignore unsupported"))];
 
+/// The PDF image qualities, as the advanced options list them.
+const PDF_QUALITY: [(PdfImageQuality, &str); 3] =
+    [(PdfImageQuality::Low, tr_noop("Low")), (PdfImageQuality::Medium, tr_noop("Medium")), (PdfImageQuality::High, tr_noop("High"))];
+
 /// A setting's advanced options: ignore overlapping layers (`contentsOnly`), include bounding box
 /// for text layers (and for any setting that has it on, so it can be turned off); for SVG outline
 /// text, the id attribute and simplified strokes; for XML (Android Vector Drawable) the id attribute
-/// (as `android:name`) and the compatibility mode; for PNG, JPG and WebP the color profile (`file`
-/// is the document's). Returns the changed option as command params.
+/// (as `android:name`) and the compatibility mode; for PDF the image quality; for PNG, JPG and WebP
+/// the color profile (`file` is the document's). Returns the changed option as command params.
 fn advanced_options(ui: &mut Ui, e: &ExportSetting, text: bool, file: ColorProfile) -> Option<Value> {
     let mut out = None;
     let mut option = |ui: &mut Ui, key: &str, on: bool, label: &str| {
@@ -236,6 +242,16 @@ fn advanced_options(ui: &mut Ui, e: &ExportSetting, text: bool, file: ColorProfi
             let on = e.vd_compat == mode;
             if widgets::radio(ui, on, tr(label)) && !on {
                 out = Some(json!({"vdCompat": mode.key()}));
+            }
+        }
+    }
+    if e.format == ExportFormat::Pdf {
+        ui.add_space(4.0);
+        widgets::label(ui, tr("Image quality"), Tokens::get(ui.ctx()).text_secondary);
+        for (q, label) in PDF_QUALITY {
+            let on = e.pdf_quality == q;
+            if widgets::radio(ui, on, tr(label)) && !on {
+                out = Some(json!({"pdfQuality": q.key()}));
             }
         }
     }
@@ -519,9 +535,19 @@ pub(crate) fn export_layers(app: &mut FigApp, ids: &[NodeId], assets: bool) {
 
 /// Run `file.exportLayers` with `params` into a folder the user picks. No folders in the browser,
 /// and it lets a page start one download at a time: the files arrive together as one zip (#969).
-pub(crate) fn export_files(app: &mut FigApp, mut params: Value) {
+pub(crate) fn export_files(app: &mut FigApp, params: Value) {
+    export_files_if(app, params, |_, _| true);
+}
+
+/// [`export_files`], written only when `still` holds just before writing (after the folder is
+/// picked): what was confirmed may have changed while the picker was open. `still` may bring the
+/// parameters up to date with the file as it is then.
+pub(crate) fn export_files_if(app: &mut FigApp, mut params: Value, still: impl FnOnce(&mut FigApp, &mut Value) -> bool + 'static) {
     let layout = params.get("layout").is_some();
     if app.services.downloads() {
+        if !still(app, &mut params) {
+            return;
+        }
         let name = format!("{}.zip", app.session.doc().map_or("Export", |d| d.name.as_str()));
         params["zip"] = json!(true);
         if let Some(r) = app.run("file.exportLayers", params)
@@ -532,6 +558,9 @@ pub(crate) fn export_files(app: &mut FigApp, mut params: Value) {
         return;
     }
     app.pick_folder(tr("Export"), move |app, dir| {
+        if !still(app, &mut params) {
+            return;
+        }
         params["dir"] = json!(dir.to_string_lossy());
         if let Some(r) = app.run("file.exportLayers", params) {
             exported_toast(app, &r, layout);
@@ -556,10 +585,19 @@ fn exported_toast(app: &mut FigApp, r: &Value, layout: bool) {
 
 /// Export `ids` together as one file with `setting`, through a save dialog suggesting `file`.
 pub(crate) fn save_one(app: &mut FigApp, ids: &[NodeId], setting: &ExportSetting, file: &str) {
+    save_one_if(app, ids, setting, file, |_| true);
+}
+
+/// [`save_one`], written only when `still` holds just before writing (after the file is picked):
+/// what was confirmed may have changed while the save dialog was open.
+pub(crate) fn save_one_if(app: &mut FigApp, ids: &[NodeId], setting: &ExportSetting, file: &str, still: impl FnOnce(&mut FigApp) -> bool + 'static) {
     let ext = setting.format.ext();
     let mut params = setting_params(setting);
     params["ids"] = json!(ids);
     if app.services.downloads() {
+        if !still(app) {
+            return;
+        }
         if let Some(r) = app.run("file.export", params)
             && app.download(file, &r)
         {
@@ -568,6 +606,9 @@ pub(crate) fn save_one(app: &mut FigApp, ids: &[NodeId], setting: &ExportSetting
         return;
     }
     app.pick_save(tr("Export"), file, &[ext], move |app, p| {
+        if !still(app) {
+            return;
+        }
         params["path"] = json!(p.to_string_lossy());
         if let Some(r) = app.run("file.export", params) {
             let name = p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();

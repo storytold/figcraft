@@ -72,7 +72,13 @@ pub enum RequestState {
 #[derive(Clone, Default)]
 pub struct RequestGate {
     state: Arc<Mutex<RequestState>>,
+    /// Whether the in-app agent's call this request belongs to is still wanted: an open request
+    /// is cancelled once it says no (Stop, the turn's end), checked wherever the gate is read.
+    wanted: Option<Wanted>,
 }
+
+/// Whether a request's caller still wants it (`craft_agent::Wanted`).
+pub type Wanted = Arc<dyn Fn() -> bool + Send + Sync>;
 
 impl RequestGate {
     /// Create a request gate in its default `Open` state.
@@ -80,9 +86,23 @@ impl RequestGate {
         Self::default()
     }
 
+    /// An open gate that cancels itself once `wanted` says no.
+    pub fn while_wanted(wanted: Option<Wanted>) -> Self {
+        Self { wanted, ..Self::default() }
+    }
+
+    /// The state under its lock, an open request cancelled first when it is no longer wanted.
+    fn lock(&self) -> std::sync::MutexGuard<'_, RequestState> {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *state == RequestState::Open && self.wanted.as_ref().is_some_and(|w| !w()) {
+            *state = RequestState::Cancelled;
+        }
+        state
+    }
+
     /// Return a copy of the gate's current request state.
     pub fn state(&self) -> RequestState {
-        *self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        *self.lock()
     }
 
     /// Whether the gate is `Cancelled`.
@@ -98,7 +118,7 @@ impl RequestGate {
     /// Cancel an open request, as the transport's timeout does. Returns the resulting state so a
     /// timeout that lost the race knows to consume the already-queued reply.
     pub fn cancel_if_open(&self) -> RequestState {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.lock();
         if *state == RequestState::Open {
             *state = RequestState::Cancelled;
         }
@@ -108,7 +128,7 @@ impl RequestGate {
     /// Start a request the UI answers at once, unless the transport already gave up on it: then
     /// it must not run at all. `false` when it was cancelled (or already settled).
     pub fn start(&self) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.lock();
         if *state != RequestState::Open {
             return false;
         }
@@ -120,7 +140,7 @@ impl RequestGate {
     /// then mark it replied before releasing the gate. `None` means the transport cancelled it or
     /// it was already committed; the closure must not have run then.
     pub fn commit<T>(&self, finish: impl FnOnce() -> T) -> Option<T> {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.lock();
         if *state != RequestState::Open {
             return None;
         }
@@ -541,13 +561,24 @@ fn request_paint(app: &FigApp, ctx: &Context) {
 /// Work a logic-only callback can do safely: expire deadlines, admit or park screenshot requests,
 /// and answer state-only control requests for hidden windows. Input/geometry are never read here.
 pub fn background(app: &mut FigApp, ctx: &Context) {
-    // The in-app agent's tool calls join the control queue, so routing, screenshots and the
-    // automation roots apply exactly as they do for an attached MCP client.
+    // The in-app agent's tool calls join the control queue, so routing and screenshots apply
+    // exactly as they do for an attached MCP client. They run confined to the app's automation
+    // roots, or to the agent folders when it has none, as an outside agent's do (#3866).
     #[cfg(not(target_arch = "wasm32"))]
     {
         crate::control_async::poll(app, ctx);
-        let roots = app.automation_roots.clone();
-        let calls = app.chat.take_bridge_calls(roots);
+        // The mode of the window the turn works in, not of the main window.
+        let turn_window = app.chat.turn_window().unwrap_or(app.windows.focused);
+        let developer_mode = crate::windows::as_window(app, turn_window, |app| crate::chat::developer_mode(app)).unwrap_or(false);
+        // Made only when a call is waiting, so a window whose agent is idle creates no folder.
+        let roots = || match &app.automation_roots {
+            Some(own) => Some(own.clone()),
+            None => {
+                let default = app.agents.as_ref().map_or_else(crate::agents::app_default_folder, |a| a.default_folder().map(Into::into));
+                Some(app.in_app_folders.roots(&app.session.prefs.agents, default.as_deref(), &app.session.prefs.agent_servers))
+            }
+        };
+        let calls = app.chat.take_bridge_calls(roots, developer_mode);
         app.control_queue.extend(calls);
     }
     let now = app.clock.now();
@@ -591,13 +622,28 @@ pub fn background(app: &mut FigApp, ctx: &Context) {
             let _ = r.reply.send(ControlReply { id: r.id, result: Err(error) });
             continue;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::control_async::waits_for_save(app, &r) {
+            app.control_queue.push(r);
+            continue;
+        }
         if !r.begin() {
             continue;
         }
         // Outside a frame, so outside the frame's guard: within the window's swap, a panic still
         // ends in recovery copies and leaves every window its own state.
         let prefs = app.session.prefs.clone();
+        let (id, reply) = (r.id.clone(), r.reply.clone());
         let res = crate::windows::as_window(app, target, |app| {
+            // A save is written on a worker here too, as in a frame: a large file must not hold up
+            // the logic pass of a window that isn't drawing (#3926). The worker answers it.
+            #[cfg(not(target_arch = "wasm32"))]
+            let r = {
+                if let Err(e) = crate::chat::refuse_in_developer_mode(app, &r.method, &r.params) {
+                    return Some(Err(e));
+                }
+                crate::control_async::try_dispatch_save(app, ctx, r)?
+            };
             let mut res = Err("internal error".to_string());
             // Every control-channel gesture is fenced from the user's system clipboard.
             let before = app.control_synthetic;
@@ -608,7 +654,7 @@ pub fn background(app: &mut FigApp, ctx: &Context) {
                 });
             });
             app.control_synthetic = before;
-            res
+            Some(res)
         });
         // A preference the command changed (the interface size, the theme) applies as each
         // window's next frame begins; no frame's end-of-frame check ran here, so ask every window.
@@ -617,7 +663,16 @@ pub fn background(app: &mut FigApp, ctx: &Context) {
                 ctx.request_repaint_of(crate::windows::viewport(id));
             }
         }
-        let _ = r.reply.send(ControlReply { id: r.id, result: res.unwrap_or_else(|| Err(format!("no window {target}"))) });
+        match res {
+            // On a worker, which answers it.
+            Some(None) => {}
+            Some(Some(result)) => {
+                let _ = reply.send(ControlReply { id, result });
+            }
+            None => {
+                let _ = reply.send(ControlReply { id, result: Err(format!("no window {target}")) });
+            }
+        }
     }
     // A window a request still waits for is checked again soon: if it draws, its frame answers;
     // if it doesn't (minimised under Wayland), the next logic pass does.
@@ -827,6 +882,14 @@ fn route_queued(app: &mut FigApp, ctx: &Context, viewport: egui::ViewportId, now
         // file switch can't send the batch's keys or pointer into another document (#1503).
         ctx.request_repaint();
         app.control_queue.push(r);
+        return;
+    }
+    // An in-app agent call checks this window's mode before any path can start its work (a save
+    // or a video export runs on a worker without reaching `handle`).
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Err(e) = crate::chat::refuse_in_developer_mode(app, &r.method, &r.params) {
+        let _ = r.reply.send(ControlReply { id: r.id, result: Err(e) });
+        ctx.request_repaint();
         return;
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -1454,14 +1517,16 @@ fn ui_set_panels(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), Strin
     // The Variables editor: true / a collection (id or name) / {library, collection?} (an
     // enabled library's, by id or name) opens it, false closes it.
     match p.get("variables") {
-        Some(Value::Bool(open)) => app.ui.variables = open.then(Default::default),
-        Some(Value::String(c)) => app.ui.variables = Some(crate::variables_panel::Editor::on(Some(c.clone()))),
+        // Through `replace`, which finishes a scrub the editor it replaces left open.
+        Some(Value::Bool(open)) => crate::variables_panel::replace(app, open.then(Default::default)),
+        Some(Value::String(c)) => crate::variables_panel::replace(app, Some(crate::variables_panel::Editor::on(Some(c.clone())))),
         Some(v @ Value::Object(_)) => {
             let text = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
-            app.ui.variables = Some(match text("library") {
+            let next = match text("library") {
                 Some(lib) => crate::variables_panel::Editor::in_library(lib, text("collection")),
                 None => crate::variables_panel::Editor::on(text("collection")),
-            });
+            };
+            crate::variables_panel::replace(app, Some(next));
         }
         _ => {}
     }
@@ -1505,6 +1570,10 @@ fn ui_set_panels(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), Strin
     // The preview pane in an OS window of its own (true) or over the canvas (false).
     if let Some(on) = p.get("previewWindow").and_then(Value::as_bool) {
         app.ui.preview.as_mut().ok_or("no preview is open")?.window = on;
+    }
+    // The open preview pane's following: the editor selects and shows each screen it reaches.
+    if let Some(on) = p.get("previewFollow").and_then(Value::as_bool) {
+        app.ui.preview.as_mut().ok_or("no preview is open")?.set_follow(on);
     }
     // The presentation in a window of its own: false or null closes the window, ending it.
     if matches!(p.get("presentWindow"), Some(Value::Bool(false) | Value::Null)) {
@@ -1681,6 +1750,9 @@ pub fn handle(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Resul
     // panel can tell its steps from the person's (Undo answer takes back only the agent's).
     #[cfg(not(target_arch = "wasm32"))]
     {
+        // An in-app agent call checks this window's mode here, as it runs, not where it was queued.
+        let unmarked = crate::chat::refuse_in_developer_mode(app, method, p)?;
+        let p = unmarked.as_ref().unwrap_or(p);
         let ours = app.chat.running && p.get("agent").and_then(Value::as_str) == Some(figcraft_agent::AGENT_NAME);
         let before = if ours { app.chat.before_agent_call(&app.session) } else { None };
         let r = handle_method(app, ctx, method, p);
@@ -1694,6 +1766,11 @@ pub fn handle(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Resul
 }
 
 fn handle_method(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Result<Value, String> {
+    // The window's saves, whichever tab a `document` names.
+    #[cfg(not(target_arch = "wasm32"))]
+    if method == "save.status" {
+        return crate::control_async::save_status(app, p);
+    }
     if !DOCUMENT_METHODS.contains(&method) {
         front_only(&app.session, app.session.ds().ok().map(|d| d.uid), method, p)?;
     }
@@ -1707,7 +1784,8 @@ fn handle_method(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Re
             let layers_generation = app.session.clipboard.layers_generation;
             let agent = p.get("agent").and_then(Value::as_str);
             let selection_before = app.session.document_selection_revision();
-            let r = in_document(app, p, |s| s.execute_as(agent, cmd, &params).map_err(|e| e.to_string()));
+            let r =
+                in_document(app, p, |s| crate::proto_panel::beside_scrub(s, ctx, |s| s.execute_as(agent, cmd, &params).map_err(|e| e.to_string())));
             // Like clicking a tab, explicitly selecting a file moves the presenter out of the foreground.
             if r.is_ok() && app.session.document_selection_revision() != selection_before {
                 crate::tabs::pause_present(app);

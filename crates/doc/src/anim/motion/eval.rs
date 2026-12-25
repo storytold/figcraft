@@ -336,7 +336,7 @@ fn line_height_px(style: &TextStyle, measure: &dyn TextMeasure) -> Option<f64> {
 fn in_unit(px: f64, font_size: f64, unit: TextUnit) -> Option<f64> {
     match unit {
         TextUnit::Pixels => Some(px),
-        TextUnit::Percent => (font_size > 0.0).then(|| px / font_size * 100.0),
+        TextUnit::Percent => (font_size > 0.0).then_some(px / font_size * 100.0),
     }
 }
 

@@ -1,7 +1,7 @@
 //! Board templates: ready-made layouts (a retrospective, a brainstorm, a weekly planner, a flow
 //! chart, a kanban board) placed on a board as ordinary board objects in one undo step. They are
 //! built in code by running the board commands, so everything in them edits like anything else on
-//! the board; their wording is FigCraft's own.
+//! the board; their wording is FigCraft's own. Your own templates are in `board_own_templates`.
 
 use std::sync::Arc;
 
@@ -67,33 +67,41 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "board.template",
             "Board template",
-            "{name (a template id from board.templates), x?, y? (its top-left on the page; default centred in the view)} → {name, ids}  its sections, stickies, shapes, connectors and text, selected",
+            "{name (a template id from board.templates: built-in or your own), x?, y? (its top-left on the page; default centred in the view)} → {name, ids}  its sections, stickies, shapes, connectors and text, selected",
             true,
             template_cmd
         ),
-        spec!("board.templates", "List board templates", "{} → [{id, name, description, width, height}]", false, |_, _| {
-            Ok(Value::Array(
-                TEMPLATES
-                    .iter()
-                    .map(|t| json!({"id": t.id, "name": t.name, "description": t.description, "width": t.size.0, "height": t.size.1}))
-                    .collect(),
-            ))
-        }),
+        spec!(
+            "board.templates",
+            "List board templates",
+            "{} → [{id, name, builtIn, description?, width, height, warning?}]  the built-in templates, then your own (board.saveTemplate); one of yours that can't be read has a warning and no size",
+            false,
+            |s, _| {
+                let built_in = TEMPLATES.iter().map(
+                    |t| json!({"id": t.id, "name": t.name, "builtIn": true, "description": t.description, "width": t.size.0, "height": t.size.1}),
+                );
+                Ok(Value::Array(built_in.chain(crate::board_own_templates::list(s)).collect()))
+            }
+        ),
     ]
 }
 
-/// The template called `name` (its id, or its name in any case).
+/// The template called `name` (its id, or its name in any case), matched as your own templates'
+/// names are ([`same_name`](crate::board_own_templates::same_name)).
 pub fn find(name: &str) -> Option<&'static BoardTemplate> {
-    let name = name.trim();
-    TEMPLATES.iter().find(|t| t.id.eq_ignore_ascii_case(name) || t.name.eq_ignore_ascii_case(name))
+    let same = crate::board_own_templates::same_name;
+    TEMPLATES.iter().find(|t| same(t.id, name) || same(t.name, name))
 }
 
 fn template_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "board.template";
     require(s, cmd)?;
-    let names = || TEMPLATES.iter().map(|t| t.id).collect::<Vec<_>>().join(", ");
-    let name = string(p, "name").ok_or_else(|| bad(cmd, format!("`name` is one of {}", names())))?;
-    let t = find(&name).ok_or_else(|| bad(cmd, format!("no template `{name}`: one of {}", names())))?;
+    let names = |s: &Session| TEMPLATES.iter().map(|t| t.id).chain(crate::board_own_templates::names(s)).collect::<Vec<_>>().join(", ");
+    let name = string(p, "name").ok_or_else(|| bad(cmd, format!("`name` is one of {}", names(s))))?;
+    let Some(t) = find(&name) else {
+        return crate::board_own_templates::place(s, cmd, &name, |s, size| top_left(cmd, s, p, size))?
+            .ok_or_else(|| bad(cmd, format!("no template `{name}`: one of {}", names(s))));
+    };
     let at = top_left(cmd, s, p, t.size)?;
     let made = build(s, at, t.make)?;
     Ok(json!({"name": t.id, "ids": made}))

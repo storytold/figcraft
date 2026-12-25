@@ -80,7 +80,7 @@ and the date the server deletes the file unless someone opens it.
 
 **Share ▸ Online ▸ Start sharing** in the app (`collab.share`) is the short way to do all of the
 above on a server open to the public: it publishes the open file to the server in **Preferences ▸
-Server for online sharing** (the FigCraft server unless you put yours there; Reset goes back; empty
+Collaboration ▸ Server for online sharing** (the FigCraft server unless you put yours there; Reset goes back; empty
 turns online sharing off), then shows a **join code** such as `K7M-2QX-9TD` in place of the links.
 Someone else types it under **Share ▸ Join with a code** (or on the home screen, or
 `collab.join {code}`) with the same server in their Preferences, and is in the file. The popover
@@ -194,7 +194,7 @@ someone in, so keep it off on a server open to anyone.
   does the time those links expire (its team link stops opening then too). Files
   only published, or shared with links that have no code, aren't listed. The list names each file,
   when it last changed and how many people are in it, most recently changed first (at most 500).
-- **In the app.** Home ▸ Online asks the server in **Preferences ▸ Server for online sharing** for
+- **In the app.** Home ▸ Online asks the server in **Preferences ▸ Collaboration ▸ Server for online sharing** for
   its list each time it opens (not the public server FigCraft ships with, which keeps none) and
   shows it below your own online files, under **Shared by your team on …**. Clicking a row joins
   the file. Scripts and agents read it from `collab.files {refresh: true}` (`team`).
@@ -348,7 +348,9 @@ which other files use without anyone copying the library file around.
   yet is kept there first). The server keeps the latest version of each file's library. Each asset
   keeps the version it last changed in, so files using the library update only what changed; the
   server's version is the one that counts, so when someone published since, the next publish
-  follows it. Publishing needs an edit link: a view link's publish is refused.
+  follows it. Publishing needs an edit link: a view link's publish is refused. A library publishes
+  from its main file: merge a branch's edits first, then publish from the main file (a publish from
+  a branch tab, to the server or to the file, is refused).
 - **Using.** In another file, paste one of the library file's links (a **view link** is enough)
   into **Assets ▸ Libraries** (`library.add {path: <link>}`). The library is listed in the Assets
   panel like a library file: placing a component or applying a style copies it in as a read-only
@@ -369,15 +371,20 @@ which other files use without anyone copying the library file around.
   says it isn't checked yet, and **Check for updates** (`library.check`) asks its server and
   checks it by itself from then on (#1097). Placing one of its components or applying one of its
   styles asks the server too, since you did that yourself.
-- **Usage.** Each time a file's app asks for the library it reports which of its components the
-  file uses and how often, and then how many instances of each the file has detached and inserted
-  (counted in the file when you detach one, or place, paste or duplicate one), and how many of its
-  layers use each of the library's styles and variables and set each of its variable modes.
-  **Show usage** in the library file
-  (`library.usage`) lists the files and the instances and detaches of each component, the
-  insertions and detachments of the past 30 days, 90 days or year, and, by its Type choice, the
-  layers and files using each style and variable with their insertions and detachments, and
-  those setting each variable mode with its insertions. Applying a style or variable, or setting
+- **Usage.** When a file checks its enabled team libraries in the background, it reports which
+  components it uses and how often, along with each component's insertions and detaches.
+  Placing, pasting or duplicating an instance counts as an insertion. A swap credits the
+  replacement component, and adding content to an instance slot credits the components added.
+  The file also reports how many layers use each library style and variable and set each
+  variable mode.
+  **Show usage** in the library file (`library.usage`) reads the published inventory without
+  submitting a usage report. It lists every published component, style and variable, including
+  those with zero reported use. If the server doesn't support style and variable usage reports,
+  those rows show **Usage unavailable**. The panel lists reporting files, instances and detaches
+  per component, and insertions and detachments over the past 30 days, 90 days or year. Use
+  **Type** to see how many layers and files use each style or variable, or set each variable
+  mode. Styles and variables show insertions and detachments, and modes show insertions.
+  Applying a style or variable, or setting
   a mode, or copying or duplicating content that uses it, inserts it, and the Detach button
   detaches it. Under each component, style and variable (not variable modes) a small chart shows
   the period week by week: insertions rise above its middle line and detachments hang below it. Point
@@ -388,6 +395,20 @@ which other files use without anyone copying the library file around.
   what a file's totals grow past their highest in the week it hears of it, keeps a year of weeks,
   and counts an undo and a redo once. A server from before these counts refuses the reports
   (nothing comes of it) and Show usage says it doesn't count them.
+- **Comparing two libraries.** With two or more team libraries enabled and checked, the
+  libraries view has **Compare libraries**: choose two of them, for example an old library and
+  the one replacing it, and **Compare** asks both servers for their usage over the same period
+  (`library.usage {library, days}` for each). It shows each library's components inserted in the
+  period, then a row a week, the latest first, with the week's first day and each library's
+  insertions in its own column. Choosing 30 days, 90 days or 1 year asks both again; their weeks
+  and totals include only weeks covered by both answers up to the start of the comparison.
+  If either library moves to another server link, choose **Compare** to fetch its new counts.
+  Numbers distinguish same-named libraries in the selectors and results. Two names that would
+  look the same once cut to fit the table's columns are headed from the word where they differ,
+  and hovering the headings shows both full names. A screen reader announces when the table is
+  ready. If a server doesn't count insertions or the libraries have no shared weeks, the panel
+  shows the reason and the screen reader announces it. Compare and Show usage share one request: starting
+  one stops the other.
 - **Swapping.** `library.swap` (the swap button by an enabled library) moves a file's instances,
   styles and variables from one library to another's of the same names, keeping overrides.
 
@@ -426,6 +447,18 @@ port as everything else; no other service is involved.
   server checks again when it reads the bundle back from disk (a damaged one is never sent, and is
   logged). Downloads share a budget of about 32 MiB a second, so many at once are turned away with
   "busy" rather than queued in memory.
+- **Install counts.** A download of a plugin's bundle counts as an install of that plugin (all its
+  versions together) once it is complete: the server has written all of it out and, for an app
+  that shows counts, the app says all of it arrived (one cut off on the way doesn't count; an app
+  from before the counts can't say so, and its download counts once written). At most one counts a
+  day (UTC) from one address (an IPv6 address: its /64), so refreshing,
+  reinstalling or a server restart doesn't inflate it. The count is kept with the plugin's entries in
+  `plugins/index.json`, carries on to new versions and is shown in the app's Browse list,
+  `plugin.directory.list` and `figcraft-server plugins`. Who counted today is kept in
+  `plugins/counted.bin` without the addresses: each is a salted hash of the address and the plugin,
+  with a new salt every day, when the file starts over (at most 100,000 address and plugin pairs a
+  day; past that, downloads that day count no more). Apps from before the counts browse as before,
+  without them.
 - **Moderation** is the operator's: `figcraft-server plugins` lists every plugin and its versions,
   `figcraft-server plugins remove ID [--version V]` takes a version, or the whole plugin, down (it
   works on a running server too). Installed copies keep working; users can't tell the server to
@@ -455,7 +488,7 @@ port as everything else; no other service is involved.
 | `figcraft-server links list FILE` | A file's links: id, access, created, expiry (`never` when it has none), label |
 | `figcraft-server links create FILE --access edit\|comment\|view [--label TEXT] [--expires DAY\|TIME]` | A new link, printed once; with `--expires` it stops opening after that day (`2027-01-31`, UTC) or at that time (`2027-01-31T18:00:00Z`), and joining with it then says it expired |
 | `figcraft-server links revoke FILE LINK` | Revoke a link: it no longer joins, and whoever joined with it is disconnected |
-| `figcraft-server plugins [list]` | The plugin directory: every plugin, its versions, author, access, size, rating (average and count) and SHA-256 |
+| `figcraft-server plugins [list]` | The plugin directory: every plugin, its versions, author, access, installs, size, rating (average and count) and SHA-256 |
 | `figcraft-server plugins remove ID [--version V]` | Unpublish a version of a plugin, or every version |
 | `figcraft-server plugins clear-ratings ID` | Forget every rating of a plugin |
 | `figcraft-server reports` | What people in files reported to you: when, which file, the link and address they came with, why |
@@ -497,7 +530,7 @@ are errors):
 | `max_total_mb` | 10240 | Publishing without the key stops while all files take this many MiB |
 | `max_files_per_ip` | 20 | Open: most files one address published without the key… |
 | `max_mb_per_ip` | 256 | …and their MiB |
-| `max_connections_per_ip` | 32 | Open: most connections from one address at once |
+| `max_connections_per_ip` | 32 | Open: most connections from one address at once, and as many again that haven't finished their handshake (direct clients only) |
 | `connects_per_minute` | 30 | Open: new connections an address may open a minute (a burst of as many) |
 | `publishes_per_hour` | 10 | Open: files an address may publish without the key an hour |
 | `messages_per_second` | 200 | Open: messages an address may send a second (a burst of four seconds' worth) |
@@ -533,8 +566,9 @@ behaves as before (blocked addresses, report rates and the limits on
                                archive; library.bin when it was published by an older server)
 <data>/files/<id>/usage.json   which files use that library's components, as their apps report it
 <data>/files/<id>/actions.json its components' insertions and detachments week by week
-<data>/plugins/index.json      the plugin directory: every version kept (manifest fields, size, SHA-256)
+<data>/plugins/index.json      the plugin directory: every version kept (manifest fields, size, SHA-256, install count)
 <data>/plugins/<sha256>.bin    a plugin bundle, named by the SHA-256 of its bytes
+<data>/plugins/counted.bin     who counted as an install today (salted hashes, no addresses)
 <data>/plugins/ratings.json    plugin ratings: by plugin, the stars of each rater (by its id's SHA-256)
 <data>/blocked.json            the addresses the operator blocked
 <data>/reports.json            the last 1,000 reports people sent about files
@@ -640,8 +674,12 @@ keeps the key for everything else.
   per file (also as it grows), `max_total_mb` and 32 addresses' worth of publishing an hour. An
   address is an IPv4 address or an IPv6 /64; an IPv6 /56 and /48 also count together, with 2 and 4
   times one address's limits, and a /48 never more than an eighth of any budget everyone shares
-  (connections, queued bytes, bytes being read, publishing, downloads). Each refusal says why ("too many connections from your address…",
-  "this server is full…") and the app shows it. See also [Resource limits](#resource-limits).
+  (connections, queued bytes, bytes being read, publishing, downloads). A refusal after the
+  WebSocket handshake says why ("too many connections from your address", "the server is busy")
+  and the app shows it. Two limits act before the handshake, so a connection past them is closed at
+  once with no reason, as it has no WebSocket yet to carry one: `max_connections`, for every
+  connection, direct or through `trusted_proxy`, and a direct client's share of connections that
+  haven't finished their handshake. See also [Resource limits](#resource-limits).
   Behind a reverse proxy set `trusted_proxy` to its address: the server then counts the client its
   `X-Forwarded-For` names (the last address in it, the one the proxy added) and believes the header
   from no one else. The tables of addresses keep at most 10,000 addresses (the least recently seen
@@ -724,6 +762,7 @@ are larger.
 | Bytes being read | Messages not yet whole: the largest message and 1 MiB per block, 192 MiB for everyone; past everyone's budget the readers holding the most are cut off until it fits (their bytes count as free at once), and a reader is refused only when it is the biggest |
 | Bytes waiting for the server | 128 MiB of read messages not handled yet: past it a connection is dropped as busy |
 | Connections | `max_connections` (512) in all (*always*); `max_connections_per_ip` (32) per address, ×2 per IPv6 /56 (at most a sixteenth of all), ×4 per /48 (at most an eighth of all), joins included, so no block can take every connection; one-shot requests (asking about hosting, libraries, browsing plugins) can't take the last eighth, which stays for people joining files, and are dropped after 20 idle seconds |
+| Connections in their handshake | A direct client's connections that haven't finished their WebSocket handshake have a budget of their own, as large as the one above per address and block, so an address can hold its share in handshakes beside its share after them; one past it is closed before its handshake, with no reason. Behind `trusted_proxy` a connection counts against its address only once its handshake names the client, but `max_connections` applies before the handshake on both paths, and a connection past it is closed the same way |
 | Rates | Per address and block: `connects_per_minute`, `publishes_per_hour` (and 32 addresses' worth for everyone), `messages_per_second` (cursors, selections, cursor chat and pings have their own budget beside it, twice that, so an office moving its cursors together doesn't trip it); reports, ten an hour (*always*); requests that change files (join codes, links, renames, removals, blocks, publishing with the key, plugin ratings), sixty a minute, with the server key or an owner token too ("too many changes to this server's files from your address…"; listing and looking aren't counted) (*always*); downloads of libraries and plugins, 1 MiB a second with bursts of 16 MiB per address (*always*; a larger one is served once the address's budget is full, which it then pays back at that rate before its next download), checked before anything is read, within 32 MiB a second (512 MiB at once) for libraries and for plugins, everyone together |
 | Team libraries | Only files published with the key hold one on a public server; an archive is at most `max_file_mb` and everything it unpacks to counts against the same cap (*always*), so a zip bomb is refused before it expands |
 | Usage reports | Kept in memory, written at most once a minute per library and when the server stops; at most 1,000 components per file and 200 files per library (*always*) |
@@ -945,14 +984,17 @@ Set `web_url = "https://figcraft.example.com/app/"` for browser links and
 `/app/embed`.
 
 **In Docker instead of systemd.** [`packaging/server/Dockerfile`](../packaging/server/Dockerfile)
-builds a small image (the binary on a distroless base, no shell) that runs as an unprivileged
-user, keeps its files in the `/data` volume and stops gracefully on `docker stop`. Build it from
+builds a small image (the binary on a [Docker Hardened Images](https://dhi.io) static base, no
+shell) that runs as an unprivileged user (uid 65532), keeps its files in the `/data` volume and
+stops gracefully on `docker stop`. Build it from
 the repository root, give it a settings file with your `public_url`, and publish its port on the
 loopback interface only (ports Docker publishes bypass `ufw`), with the proxy from step 4 in front
 (connections then come from Docker's bridge, so a `trusted_proxy` is that bridge's gateway address,
-`172.17.0.1` by default):
+`172.17.0.1` by default). Its base images come from `dhi.io`, which wants a login (a free Docker
+account) before the first build:
 
 ```sh
+docker login dhi.io
 docker build -f packaging/server/Dockerfile -t figcraft-server .
 sudo install -d /etc/figcraft-server
 printf 'listen = "0.0.0.0:47900"\ndata = "/data"\npublic_url = "wss://figcraft.example.com/"\n' | sudo tee /etc/figcraft-server/server.toml
@@ -975,6 +1017,7 @@ proxy's connections from Docker's address range (`172.16.0.0/12`; set
 ```sh
 cd packaging/server
 echo FIGCRAFT_SERVER_PUBLIC_URL=wss://figcraft.example.com/ > .env
+docker login dhi.io
 docker compose up -d --build
 docker compose exec figcraft-server figcraft-server --config /etc/figcraft-server/server.toml key
 ```
@@ -995,6 +1038,8 @@ so: upgrade apps and server together when the release notes say the protocol cha
 sudo systemctl restart figcraft-server
 ```
 
+With Docker or Compose, run `docker login dhi.io` first: the rebuild pulls the base images from
+`dhi.io`, so it fails without the login, also for an installation first built on the earlier bases.
 With Docker: rebuild the image, then `docker rm -f figcraft-server` and the `docker run` above
 again (the volume keeps the files); with Compose, `docker compose up -d --build` in
 `packaging/server` (it reads `.env` again).

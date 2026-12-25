@@ -54,7 +54,7 @@ mod variables;
 #[cfg(test)]
 mod video_tests;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use figcraft_doc::color::{ImageFilterModel, Paint, PaintKind};
@@ -400,9 +400,34 @@ impl Default for Space {
     }
 }
 
+/// An expanded REST id names its owner and the corresponding layer of the main. Keep only
+/// that last numeric pair, and only under the keyed component or instance that owns the layer.
+#[derive(Clone, Copy)]
+enum LibraryScope<'a> {
+    Main,
+    Instance(&'a str),
+}
+
+impl LibraryScope<'_> {
+    fn layer(self, id: &str) -> Option<&str> {
+        let local = match self {
+            Self::Main => id,
+            Self::Instance(owner) => {
+                let (prefix, local) = id.rsplit_once(';')?;
+                if prefix.strip_prefix('I')? != owner.strip_prefix('I').unwrap_or(owner) {
+                    return None;
+                }
+                local
+            }
+        };
+        fig_sources::guid(local).then_some(local)
+    }
+}
+
 /// A layer [`Ctx::build`] has yet to import, with where it goes.
 struct Layer<'a> {
     j: &'a Value,
+    scope: Option<LibraryScope<'a>>,
     parent: NodeId,
     space: Space,
     parent_mode: Option<LayoutMode>,
@@ -436,9 +461,9 @@ pub(crate) struct Ctx<'a> {
     /// The ids of the styles imported so far (`doc.styles` is a Vec: a lookup per reference
     /// would be quadratic in a document with many distinct references).
     style_ids: BTreeSet<String>,
-    /// The ids of the styles the file's own style nodes built (`styleDefinitions`): they hold what
-    /// the file saved for them and never take bindings from the layers that use them.
-    defined_styles: BTreeSet<String>,
+    /// Indices in `doc.styles` of the file's own definitions, also used to resolve text runs.
+    /// These definitions never take bindings from the layers that use them.
+    defined_styles: BTreeMap<String, usize>,
     /// Instances (imported as frames until their main is resolved) with their JSON.
     instances: Vec<(NodeId, &'a Value)>,
     /// `SLOT` layers (imported as frames until their slot property is resolved) with their JSON.
@@ -493,7 +518,7 @@ impl<'a> Ctx<'a> {
             set_meta: BTreeMap::new(),
             style_meta: BTreeMap::new(),
             style_ids: BTreeSet::new(),
-            defined_styles: BTreeSet::new(),
+            defined_styles: BTreeMap::new(),
             instances: Vec::new(),
             slots: Vec::new(),
             slot_defaults: BTreeMap::new(),
@@ -570,7 +595,7 @@ impl<'a> Ctx<'a> {
     /// file's order, on a work list rather than the call stack (#1101): a level took about 4 KB of
     /// stack, so the deepest files filled the browser's 1 MB.
     fn build(&mut self, j: &'a Value, parent: NodeId, space: Space, parent_mode: Option<LayoutMode>, depth: usize, root_abs: bool) {
-        let mut work = vec![Build::Layer(Layer { j, parent, space, parent_mode, depth, root_abs })];
+        let mut work = vec![Build::Layer(Layer { j, parent, space, parent_mode, depth, root_abs, scope: None })];
         while let Some(step) = work.pop() {
             match step {
                 Build::Layer(layer) => self.build_layer(layer, &mut work),
@@ -585,7 +610,7 @@ impl<'a> Ctx<'a> {
     /// One layer of [`Self::build`]: its node, then its children pushed on `work` (and, when its
     /// bounds follow them, the fit after them).
     fn build_layer(&mut self, layer: Layer<'a>, work: &mut Vec<Build<'a>>) {
-        let Layer { j, parent, space, parent_mode, depth, root_abs } = layer;
+        let Layer { j, parent, space, parent_mode, depth, root_abs, scope } = layer;
         if depth > MAX_DEPTH {
             self.warn(format!("layers nested deeper than {MAX_DEPTH} levels were skipped"));
             return;
@@ -628,6 +653,12 @@ impl<'a> Ctx<'a> {
             if let Some(sources) = &mut self.fig_sources {
                 sources.record(id, j, primary);
             }
+            if primary
+                && let Some(local) = scope.and_then(|scope| scope.layer(rid))
+                && let Some(n) = self.doc.node_mut(id)
+            {
+                n.plugin_data.insert(figcraft_doc::FIGMA_LIBRARY_LAYER.into(), local.into());
+            }
             if primary && self.keep_identity {
                 self.record_identity(id, rid, ty, j);
             }
@@ -652,9 +683,22 @@ impl<'a> Ctx<'a> {
         if follows {
             work.push(Build::Fit(id));
         }
+        let scope = match ty {
+            "COMPONENT" if self.filter_model == ImageFilterModel::DesignApi => {
+                text(j, "id").and_then(|r| library_key(&self.component_meta, r)).map(|_| LibraryScope::Main)
+            }
+            "INSTANCE" if self.filter_model == ImageFilterModel::DesignApi => text(j, "componentId")
+                .and_then(|r| library_key(&self.component_meta, r))
+                .and_then(|_| text(j, "id"))
+                .filter(|id| id.strip_prefix('I').map_or_else(|| fig_sources::guid(id), |path| path.split(';').all(fig_sources::guid)))
+                .map(LibraryScope::Instance),
+            _ => scope,
+        };
         // Reversed, so the first child comes off the list first.
         work.extend(
-            kids.iter().rev().map(|c| Build::Layer(Layer { j: c, parent: id, space: inner, parent_mode: mode, depth: depth + 1, root_abs: false })),
+            kids.iter()
+                .rev()
+                .map(|c| Build::Layer(Layer { j: c, parent: id, space: inner, parent_mode: mode, depth: depth + 1, root_abs: false, scope })),
         );
     }
 
@@ -965,9 +1009,10 @@ impl<'a> Ctx<'a> {
             let on = if figcraft_doc::stamp_holder(doc, parent) {
                 Some(parent)
             } else {
-                let targets = beside.entry(parent).or_insert_with(|| figcraft_doc::StampTargets::new(doc, parent));
+                let root = figcraft_doc::stamp_search_root(doc, parent);
+                let targets = beside.entry(root).or_insert_with(|| figcraft_doc::StampTargets::new(doc, root));
                 match doc.world_bounds(id).map(|b| b.center()) {
-                    Some(middle) => targets.find(middle, &mut budget).unwrap_or_else(|| {
+                    Some(middle) => targets.find_for(doc, id, middle, &mut budget).unwrap_or_else(|| {
                         unresolved += 1;
                         None
                     }),
@@ -1148,6 +1193,10 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    fn defined_style(&self, id: &str) -> Option<&Style> {
+        self.defined_styles.get(id).and_then(|&i| self.doc.styles.get(i))
+    }
+
     /// Shared styles with their values (`styleDefinitions`, written by the `.fig` import: a list of
     /// `{id, name, description, styleType, node}`, the node being a layer that shows the style), in
     /// the file's order. Layers then link to them; styles that no layer uses come across too.
@@ -1195,7 +1244,7 @@ impl<'a> Ctx<'a> {
             self.bindings(&mut sample, node);
             let bound = sample.bound.iter().filter_map(|(k, v)| Some((style_binding(slot, k)?, v.clone()))).collect();
             self.style_ids.insert(id.to_string());
-            self.defined_styles.insert(id.to_string());
+            self.defined_styles.insert(id.to_string(), self.doc.styles.len());
             self.doc.styles.push(Style { id: id.to_string(), name, description, kind, bound });
         }
     }
@@ -1228,6 +1277,12 @@ impl<'a> Ctx<'a> {
             self.style_ids.insert(sid.to_string());
             self.doc.styles.push(Style { id: sid.to_string(), name, description, kind, bound: BTreeMap::new() });
         }
+        if self.fig_sources.is_some()
+            && let Some(t) = n.kind.text()
+            && !t.runs.is_empty()
+        {
+            n.styles.text = t.text_style_link().flatten().map(str::to_owned);
+        }
     }
 
     /// Variables bound to what a layer takes from a shared style belong to the style: a style
@@ -1250,7 +1305,7 @@ impl<'a> Ctx<'a> {
                 // A style the file's own style node built never takes a layer's binding. A style
                 // that has bindings already keeps them: only what agrees leaves the layer.
                 let Some(st) = self.doc.styles.iter_mut().find(|s| s.id == sid) else { continue };
-                let takes = st.bound.is_empty() && !self.defined_styles.contains(sid.as_str());
+                let takes = st.bound.is_empty() && !self.defined_styles.contains_key(sid.as_str());
                 for (key, style_key, var) in found {
                     if takes {
                         st.bound.insert(style_key, var);
@@ -1358,7 +1413,7 @@ impl<'a> Ctx<'a> {
             if self.doc.page_of(id) == Some(page)
                 && let Some(NodeKind::Page { flows, .. }) = self.doc.node_mut(page).map(|n| &mut n.kind)
             {
-                flows.push(Flow { name, start: id, description: String::new() });
+                flows.push(Flow { name, start: id, description: String::new(), formatted: false });
             }
         }
         if self.missing_images > 0 && !fig {
@@ -1550,15 +1605,16 @@ impl<'a> Ctx<'a> {
         let owner = |doc: &Document, id: NodeId| {
             doc.ancestors(id).into_iter().find(|a| doc.node(*a).is_some_and(|n| matches!(n.kind, NodeKind::Component { .. })))
         };
-        let mut uses: BTreeMap<NodeId, BTreeSet<NodeId>> = BTreeMap::new();
+        let mut uses: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
         for (inst, c, _) in &links {
             if let Some(o) = owner(&self.doc, *inst) {
-                uses.entry(o).or_default().insert(*c);
+                uses.entry(o).or_default().push(*c);
             }
         }
+        let groups = cycle_groups(&uses);
         let mut linked = Vec::new();
         for (inst, c, j) in links {
-            if owner(&self.doc, inst).is_some_and(|o| reaches(&uses, c, o)) {
+            if owner(&self.doc, inst).is_some_and(|o| groups.get(&o).is_some_and(|g| groups.get(&c) == Some(g))) {
                 self.warn("instances that would nest a component inside itself were imported as frames");
                 continue;
             }
@@ -1736,19 +1792,79 @@ pub fn short_prop_name(raw: &str) -> &str {
     }
 }
 
-/// Whether component `to` is reachable from component `from` through the instances inside them.
-fn reaches(uses: &BTreeMap<NodeId, BTreeSet<NodeId>>, from: NodeId, to: NodeId) -> bool {
-    let mut seen = BTreeSet::new();
-    let mut stack = vec![from];
-    while let Some(c) = stack.pop() {
-        if c == to {
-            return true;
+/// The strongly connected component of every component that takes part in `uses`, found once in
+/// linear time with hash lookups, so each link check is a constant-time lookup. A link from `o` to `c`
+/// lies on a cycle exactly when both share a component.
+fn cycle_groups(uses: &HashMap<NodeId, Vec<NodeId>>) -> HashMap<NodeId, usize> {
+    struct Walk<'g> {
+        uses: &'g HashMap<NodeId, Vec<NodeId>>,
+        index: HashMap<NodeId, usize>,
+        low: HashMap<NodeId, usize>,
+        on_stack: HashSet<NodeId>,
+        stack: Vec<NodeId>,
+        work: Vec<(NodeId, std::vec::IntoIter<NodeId>)>,
+        group: HashMap<NodeId, usize>,
+        groups: usize,
+    }
+    impl Walk<'_> {
+        fn enter(&mut self, n: NodeId) {
+            let at = self.index.len();
+            self.index.insert(n, at);
+            self.low.insert(n, at);
+            self.stack.push(n);
+            self.on_stack.insert(n);
+            let children: Vec<NodeId> = self.uses.get(&n).into_iter().flatten().copied().collect();
+            self.work.push((n, children.into_iter()));
         }
-        if seen.insert(c) {
-            stack.extend(uses.get(&c).into_iter().flatten().copied());
+        fn run(&mut self, start: NodeId) {
+            self.enter(start);
+            while let Some((n, children)) = self.work.last_mut() {
+                let n = *n;
+                if let Some(m) = children.next() {
+                    if !self.index.contains_key(&m) {
+                        self.enter(m);
+                    } else if self.on_stack.contains(&m) {
+                        let m_index = self.index.get(&m).copied().unwrap_or(0);
+                        let low = self.low.get(&n).copied().unwrap_or(0);
+                        self.low.insert(n, low.min(m_index));
+                    }
+                    continue;
+                }
+                self.work.pop();
+                let low = self.low.get(&n).copied().unwrap_or(0);
+                if self.index.get(&n).copied() == Some(low) {
+                    while let Some(top) = self.stack.pop() {
+                        self.on_stack.remove(&top);
+                        self.group.insert(top, self.groups);
+                        if top == n {
+                            break;
+                        }
+                    }
+                    self.groups += 1;
+                }
+                if let Some((parent, _)) = self.work.last() {
+                    let parent_low = self.low.get(parent).copied().unwrap_or(0);
+                    self.low.insert(*parent, parent_low.min(low));
+                }
+            }
         }
     }
-    false
+    let mut walk = Walk {
+        uses,
+        index: HashMap::new(),
+        low: HashMap::new(),
+        on_stack: HashSet::new(),
+        stack: Vec::new(),
+        work: Vec::new(),
+        group: HashMap::new(),
+        groups: 0,
+    };
+    for n in uses.keys().chain(uses.values().flatten()).copied() {
+        if !walk.index.contains_key(&n) {
+            walk.run(n);
+        }
+    }
+    walk.group
 }
 
 /// The override group of an overridden field name.

@@ -73,7 +73,7 @@ fn columns_follow_the_width() {
 }
 
 fn shown(path: &str, modified: Option<u64>, created: Option<u64>) -> Shown {
-    let stat = Some(Stat { exists: modified.is_some(), modified, created });
+    let stat = Some(Stat { exists: modified.is_some(), modified, created, ..Default::default() });
     Shown { path: path.into(), name: Path::new(path).file_stem().unwrap().to_string_lossy().into(), stat, kind: Default::default() }
 }
 
@@ -121,7 +121,7 @@ fn view_and_sort_are_kept_in_the_preferences_and_come_back() {
 
 /// What the services were asked to do.
 #[derive(Default)]
-struct Log {
+pub(crate) struct Log {
     saved: Vec<Prefs>,
     revealed: Vec<PathBuf>,
 }
@@ -175,7 +175,7 @@ fn files(name: &str) -> (PathBuf, Vec<String>) {
     (dir, paths)
 }
 
-fn home(name: &str) -> (Ui, Vec<String>, Arc<Mutex<Log>>) {
+pub(crate) fn home(name: &str) -> (Ui, Vec<String>, Arc<Mutex<Log>>) {
     let (_, paths) = files(name);
     let mut s = Session::empty();
     s.prefs.recent_files = paths.clone();
@@ -194,7 +194,7 @@ fn recents(u: &Ui) -> Value {
 
 /// Frames until every file has been looked at and every picture in view is in (the reader is a
 /// thread of its own) and the fades are over.
-fn settle(u: &mut Ui) -> Vec<Shape> {
+pub(crate) fn settle(u: &mut Ui) -> Vec<Shape> {
     for _ in 0..400 {
         u.frame(vec![]);
         let r = recents(u);
@@ -238,7 +238,7 @@ fn double_click(u: &mut Ui, p: Pos2) {
     u.frame(vec![]);
 }
 
-fn press(u: &mut Ui, key: Key) {
+pub(crate) fn press(u: &mut Ui, key: Key) {
     for pressed in [true, false] {
         u.frame(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }]);
     }
@@ -566,6 +566,35 @@ fn the_home_screen_draws_no_frames_once_the_pictures_are_in() {
     let (_, delay) = h.frame(vec![]);
     assert!(delay >= Duration::from_secs(1), "a frame in {delay:?}: {:?}", h.ctx.repaint_causes());
     assert_eq!(file(&h.app.inspect()["homeRecents"], "pic")["picture"], "picture");
+}
+
+#[test]
+fn a_resave_within_the_same_second_reads_the_new_picture() {
+    let (_, paths) = files("resave");
+    // Both saves fall in one whole second, so only the full time tells them apart.
+    let hour_ago = (SystemTime::now() - Duration::from_secs(HOUR)).duration_since(SystemTime::UNIX_EPOCH).unwrap();
+    let second = SystemTime::UNIX_EPOCH + Duration::from_secs(hour_ago.as_secs());
+    let save = |thumb: Option<&[u8]>, at: SystemTime| {
+        std::fs::write(&paths[0], figcraft_format::save_bytes(&figcraft_doc::Document::new("File"), thumb).unwrap()).unwrap();
+        std::fs::File::options().write(true).open(&paths[0]).unwrap().set_modified(at).unwrap();
+    };
+    save(Some(&png(64, 32)), second);
+    let (mut h, _) = crate::live_tests::Harness::new();
+    h.app.session.prefs.recent_files = paths.clone();
+    h.app.session.prefs.getting_started_dismissed = true;
+    h.app.ui.home = true;
+    let picture = |h: &mut crate::live_tests::Harness| file(&h.app.inspect()["homeRecents"], "pic")["picture"].clone();
+    let wait = |h: &mut crate::live_tests::Harness, want: &str| {
+        (0..400).any(|_| {
+            h.frame(vec![]);
+            std::thread::sleep(Duration::from_millis(5));
+            picture(h) == want
+        })
+    };
+    assert!(wait(&mut h, "picture"));
+    save(None, second + Duration::from_millis(500));
+    h.skip(2.5);
+    assert!(wait(&mut h, "page"), "the card shows the resaved file without its old picture");
 }
 
 #[test]

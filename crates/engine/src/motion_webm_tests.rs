@@ -89,6 +89,69 @@ fn a_trimmed_audio_track_plays_in_the_video_where_it_sits_on_the_timeline() {
     }
 }
 
+/// Both formats exported at a rate other than the timeline's play for the timeline's length with
+/// the motion where the timeline has it, and the document keeps its own rate.
+#[test]
+fn a_video_exported_at_its_own_frame_rate_keeps_the_timelines_timing() {
+    let (mut s, id) = moving_rectangle();
+    ex(&mut s, "motion.timeline", json!({"duration": 2000, "fps": 30}));
+    // The mean x of the dark (rectangle) pixels `secs` into the video.
+    let dark_x = |p: &mut Player, secs: f64| {
+        let pic = p.frame_at(secs).expect("a frame");
+        let xs: Vec<f64> = pic.rgba.chunks_exact(4).enumerate().filter(|(_, px)| px[0] < 128).map(|(i, _)| (i % pic.width as usize) as f64).collect();
+        assert!(!xs.is_empty(), "the rectangle is in the frame at {secs} s");
+        xs.iter().sum::<f64>() / xs.len() as f64
+    };
+    for format in ["mp4", "webm"] {
+        let play = |out: &Value| {
+            let bytes = base64::engine::general_purpose::STANDARD.decode(out["data"].as_str().expect("data")).expect("base64");
+            Player::new(Clip::open(Arc::new(bytes)).expect("a video the reader plays")).expect("a player")
+        };
+        // Exported at half the timeline's rate, then again at its own.
+        let (half, own) = (
+            ex(&mut s, "motion.export", json!({"node": id, "format": format, "fps": 15})),
+            ex(&mut s, "motion.export", json!({"node": id, "format": format})),
+        );
+        assert_eq!((half["fps"].as_u64(), own["fps"].as_u64()), (Some(15), Some(30)), "{format}: the rate chosen, then the timeline's");
+        assert!(half["frames"].as_u64() < own["frames"].as_u64(), "{format}: fewer frames at the lower rate");
+        let (mut half, mut own) = (play(&half), play(&own));
+        for (p, rate) in [(&half, 15.0), (&own, 30.0)] {
+            let (secs, frame) = p.clip().timing();
+            assert!((secs - 2.0).abs() < 1e-3 && (frame * rate - 1.0).abs() < 1e-3, "{format} at {rate} fps: plays 2 s, {frame} s a frame: {secs} s");
+        }
+        // The motion is where the timeline has it at the same time, whichever the rate.
+        let (start, at) = (dark_x(&mut half, 0.01), dark_x(&mut half, 0.41));
+        assert!(at > start + 30.0, "{format}: the rectangle has moved right: {start} → {at}");
+        assert!((at - dark_x(&mut own, 0.41)).abs() < 2.0, "{format}: in the same place at both rates");
+    }
+    let page = s.ds().expect("doc").page;
+    assert_eq!(s.doc().expect("doc").timelines[&page].fps, 30, "the document keeps its own rate");
+    for fps in [json!(0), json!(241), json!(2.5), json!("fast"), json!(true)] {
+        let err = s.execute("motion.export", &json!({"node": id, "format": "mp4", "fps": fps})).expect_err("not a video rate");
+        assert!(err.to_string().contains("`fps`"), "{fps}: {err}");
+    }
+}
+
+/// A silent timeline that is a whole number of frames at its own rate but not at the one chosen:
+/// both formats keep the chosen cadence and end with the timeline, the last frame cut short.
+#[test]
+fn a_silent_video_at_a_chosen_rate_ends_with_the_timeline() {
+    let (mut s, id) = moving_rectangle();
+    ex(&mut s, "motion.timeline", json!({"duration": 1500, "fps": 30}));
+    for format in ["mp4", "webm"] {
+        let out = ex(&mut s, "motion.export", json!({"node": id, "format": format, "fps": 15}));
+        let bytes = base64::engine::general_purpose::STANDARD.decode(out["data"].as_str().expect("data")).expect("base64");
+        assert_eq!((out["fps"].as_u64(), out["frames"].as_u64()), (Some(15), Some(23)), "{format}: a frame every 1/15 s, the last one cut");
+        let mut p = Player::new(Clip::open(Arc::new(bytes)).expect("a video the reader plays")).expect("a player");
+        let (secs, _) = p.clip().timing();
+        assert!((secs - 1.5).abs() < 1e-3, "{format}: ends with the timeline: {secs} s");
+        // 0.4 s in (frame 6) the rectangle is where the timeline has it then, clear of the left
+        // edge it covers at the start.
+        let start = left_red(&mut p, 0.0);
+        assert!(left_red(&mut p, 0.41) > start + 100, "{format}: the motion at its time");
+    }
+}
+
 /// A timeline that ends between two frames: the picture and the sound of both formats end
 /// together, at the timeline's end, so a looping player starts both over at once.
 #[test]
@@ -137,6 +200,47 @@ fn an_odd_sized_export_reports_the_size_it_encoded() {
     let reported = (out["width"].as_u64().expect("width") as u32, out["height"].as_u64().expect("height") as u32);
     assert_eq!(figcraft_format::video::size(&bytes), Some(reported), "the result names the video's own size");
     assert!(reported.0 > 21 && reported.1 > 13, "odd sides are encoded a pixel larger: {reported:?}");
+}
+
+/// `includeBoundingBox` still holds a sliding layer's box over the whole timeline, while `nodeBox`
+/// keeps the layer's box as designed, scaled or moved, in either format.
+#[test]
+fn node_box_holds_the_designed_box_and_the_bounding_box_still_follows_the_slide() {
+    let (mut s, id) = moving_rectangle();
+    ex(&mut s, "motion.keyframe", json!({"ids": [id], "property": "Scale", "time": 0, "value": AnimValue::Vec2(Vec2::new(0.5, 0.5))}));
+    ex(&mut s, "motion.keyframe", json!({"ids": [id], "property": "Scale", "time": 500, "value": AnimValue::Vec2(Vec2::new(1.0, 1.0))}));
+    let size = |s: &mut Session, p: Value| {
+        let out = ex(s, "motion.export", p);
+        (out["width"].as_u64().expect("width"), out["height"].as_u64().expect("height"))
+    };
+    let (w, _) = size(&mut s, json!({"node": id, "format": "webm", "includeBoundingBox": true}));
+    assert!(w > 2 * 20, "the bounding box covers the whole slide: {w}");
+    for format in ["mp4", "webm"] {
+        assert_eq!(size(&mut s, json!({"node": id, "format": format, "nodeBox": true})), (20, 20), "{format}: the designed box at 1×");
+    }
+    assert!(s.execute("motion.export", &json!({"format": "webm", "nodeBox": true})).is_err(), "nodeBox names no box without a node");
+    // A page is not a layer, whether it holds one layer or more.
+    let page = s.page().expect("page").0;
+    for _ in 0..2 {
+        let refused = s.execute("motion.export", &json!({"node": page, "format": "mp4", "nodeBox": true}));
+        assert!(refused.is_err(), "a page's id is refused: {refused:?}");
+        ex(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 10, "height": 10}));
+    }
+}
+
+/// A layer turned on the canvas exports upright at its own width and height with `nodeBox`.
+#[test]
+fn node_box_keeps_a_turned_layers_design_size() {
+    let mut s = Session::new();
+    let id = ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 30, "height": 10, "props": {"rotation": 90}}))["id"].as_u64().expect("id");
+    ex(&mut s, "motion.keyframe", json!({"ids": [id], "property": "Opacity", "time": 0, "value": {"Scalar": 0.5}}));
+    ex(&mut s, "motion.timeline", json!({"duration": 100, "fps": 10}));
+    let turned = ex(&mut s, "motion.export", json!({"node": id, "format": "mp4"}));
+    assert!(turned["height"].as_u64() > turned["width"].as_u64(), "without it, the canvas's upright box: {turned}");
+    for format in ["mp4", "webm"] {
+        let out = ex(&mut s, "motion.export", json!({"node": id, "format": format, "nodeBox": true}));
+        assert_eq!((out["width"].as_u64(), out["height"].as_u64()), (Some(30), Some(10)), "{format}: its own width and height");
+    }
 }
 
 #[test]

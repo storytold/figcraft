@@ -12,7 +12,7 @@ use serde_json::json;
 
 use crate::FigApp;
 use crate::i18n::{self, tr, tr_noop, trf};
-use crate::theme::{Tokens, regular};
+use crate::theme::{Tokens, compact_label_font, regular};
 
 /// Most keys a row shows (a command's first bindings; the rest stay in the menus' alternates).
 const MAX_KEYS: usize = 2;
@@ -294,10 +294,13 @@ pub fn keys(app: &mut FigApp, ctx: &Context) {
         rebind.recording = false;
         return;
     }
+    // The desktop shell sends some chords (Cmd/Ctrl+X, say) as clipboard events, not keys; the
+    // modifiers held are the frame's.
+    let held = app.ui.held;
     let pressed = ctx.input(|i| {
         i.events.iter().find_map(|e| match e {
             Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
-            _ => None,
+            _ => crate::shortcuts::clipboard_key(e, held).map(|k| (k, held)),
         })
     });
     let Some((key, m)) = pressed else { return };
@@ -307,7 +310,9 @@ pub fn keys(app: &mut FigApp, ctx: &Context) {
     if key == Key::Tab {
         return;
     }
-    ctx.input_mut(|i| i.events.retain(|e| !matches!(e, Event::Key { .. } | Event::Text(_))));
+    ctx.input_mut(|i| {
+        i.events.retain(|e| !matches!(e, Event::Key { .. } | Event::Text(_) | Event::Copy | Event::Cut | Event::Paste(_) | Event::PasteImage(_)))
+    });
     if key == Key::Escape {
         return;
     }
@@ -506,7 +511,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     grip(ui, &t);
                     egui::ScrollArea::horizontal().id_salt("shortcut_tabs").show(ui, |ui| {
-                        crate::dialogs::tab_strip(ui, &t, &Group::ALL, |g| tr(g.label()), &mut app.ui.shortcuts_tab);
+                        crate::dialogs::tab_strip(ui, &t, &Group::ALL, |g| tr(g.label()), &mut app.ui.shortcuts_tab, compact_label_font());
                     });
                 });
             });

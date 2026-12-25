@@ -37,20 +37,28 @@ pub fn parse_accent(color: &str) -> Option<String> {
     if color.eq_ignore_ascii_case("default") {
         return Some(String::new());
     }
-    let hex = match ACCENT_PRESETS.iter().find(|(name, _)| name.eq_ignore_ascii_case(color)) {
-        Some((_, hex)) => hex.trim_start_matches('#').to_string(),
-        None => color.strip_prefix('#').unwrap_or(color).to_ascii_uppercase(),
+    let color = match ACCENT_PRESETS.iter().find(|(name, _)| name.eq_ignore_ascii_case(color)) {
+        Some((_, hex)) => *hex,
+        None => color,
     };
-    if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+    let hex = parse_rgb(color)?;
+    Some(if hex == DEFAULT_ACCENT { String::new() } else { hex })
+}
+
+fn parse_rgb(color: &str) -> Option<String> {
+    if !matches!(color.strip_prefix('#').unwrap_or(color).len(), 3 | 6) {
         return None;
     }
-    let hex = match hex.len() {
-        3 => hex.chars().flat_map(|c| [c, c]).collect(),
-        6 => hex,
-        _ => return None,
-    };
-    let hex = format!("#{hex}");
-    Some(if hex == DEFAULT_ACCENT { String::new() } else { hex })
+    figcraft_color::Color::from_hex(color).map(|c| c.to_css_hex())
+}
+
+pub(crate) fn parse_tool_foreground(color: &str) -> Option<String> {
+    let color = color.trim();
+    if color.eq_ignore_ascii_case("auto") { Some(String::new()) } else { parse_rgb(color) }
+}
+
+fn read_tool_foreground<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    Ok(Value::deserialize(d)?.as_str().and_then(parse_tool_foreground).unwrap_or_default())
 }
 
 /// Reads the saved accent; anything that isn't a colour reads as the built-in green, so a settings
@@ -70,6 +78,10 @@ pub struct Prefs {
     /// the selected layer instead of the default grey (`pref.shapeColorFromSelection`, off by
     /// default).
     pub shape_color_from_selection: bool,
+    /// Placed and pasted SVG artwork comes in as a group fitted to its layers instead of a frame
+    /// (`pref.importAssetsAsGroups`, off by default).
+    pub import_assets_as_groups: bool,
+    pub show_new_masks: bool,
     pub rename_duplicates: bool,
     pub highlight_on_hover: bool,
     pub number_keys_opacity: bool,
@@ -94,6 +106,9 @@ pub struct Prefs {
     /// else in a settings file edited by hand reads as empty.
     #[serde(skip_serializing_if = "String::is_empty", deserialize_with = "read_accent")]
     pub accent: String,
+    /// Share label and active tool glyphs, or empty for automatic contrast.
+    #[serde(skip_serializing_if = "String::is_empty", deserialize_with = "read_tool_foreground")]
+    pub tool_foreground: String,
     /// The widths of the main window's left and right panels (the interface keeps them within its
     /// limits; other windows have their own while they are open).
     pub panel_widths: (f32, f32),
@@ -227,6 +242,10 @@ pub struct Prefs {
     /// The music this computer plays while a board's timer runs (`board.timerMusic`).
     #[serde(deserialize_with = "crate::timer_music::read")]
     pub timer_music: crate::timer_music::TimerMusic,
+    /// Your own board templates (`board.saveTemplate`), as saved: each is read when it is used, so
+    /// one that no longer reads is skipped with a warning and the others still work.
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::board_own_templates::read")]
+    pub board_templates: Vec<Value>,
     /// Recently run actions (the Actions palette's Recents), newest first, at most
     /// [`MAX_RECENT_ACTIONS`]. Entries are `command:<id>`, `plugin:<plugin>/<command>` or
     /// `widget:<plugin>`.
@@ -316,6 +335,8 @@ impl Default for Prefs {
             nudge_big: 10.0,
             keep_tool: false,
             shape_color_from_selection: false,
+            import_assets_as_groups: false,
+            show_new_masks: false,
             rename_duplicates: false,
             highlight_on_hover: true,
             number_keys_opacity: true,
@@ -326,6 +347,7 @@ impl Default for Prefs {
             wheel_steps_fields: false,
             theme: "system".into(),
             accent: String::new(),
+            tool_foreground: String::new(),
             panel_widths: (240.0, 240.0),
             pages_height: None,
             language: "system".into(),
@@ -365,6 +387,7 @@ impl Default for Prefs {
             ink_pens: Vec::new(),
             sticker_recents: Vec::new(),
             timer_music: Default::default(),
+            board_templates: Vec::new(),
             recent_actions: Vec::new(),
             team_libraries: Vec::new(),
             shortcuts: BTreeMap::new(),
@@ -424,6 +447,10 @@ pub struct Clipboard {
     pub source_doc: u64,
     /// Copied component/set roots, excluding cuts and originals discarded by undo (ids are reused).
     pub copied_components: std::collections::BTreeSet<NodeId>,
+    /// Published identities of mains on the clipboard from the current cut.
+    pub moved_components: Vec<figcraft_doc::MovedComponent>,
+    /// While the cut is undone, only redoing that history step can reactivate its origins.
+    pub(crate) undone_cut: Option<Arc<crate::Footprint>>,
     /// Monotonic generation of the copied layers (contents, images, bounds and source). A UI
     /// clipboard mirror records it, so a later programmatic copy that never touched the system
     /// clipboard is not mistaken for the user's own copy just because the text still matches.

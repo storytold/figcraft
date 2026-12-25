@@ -49,6 +49,7 @@ pub use automation::params;
 pub use boards::board;
 pub use boards::board_grid;
 pub use boards::board_mermaid;
+pub use boards::board_own_templates;
 pub use boards::board_table;
 pub use boards::board_templates;
 pub use boards::timer_music;
@@ -131,8 +132,10 @@ mod session;
 mod view_state;
 
 pub use derived::{changed_nodes, normalize};
-pub use doc_state::{DocState, Footprint, History, HistoryEntry, Interaction, PREVIEW_READ_ONLY, Preedit, TextEdit, VersionPreview};
-pub use error::{EngineError, Result, bad};
+pub use doc_state::{
+    DocState, Footprint, HOSTED_CLOSE, HOSTED_NAME, History, HistoryEntry, Interaction, PREVIEW_READ_ONLY, Preedit, TextEdit, VersionPreview,
+};
+pub use error::{EngineError, MESSAGES, Refusal, Result, bad};
 pub use file_views::{FileView, MAX_FILE_VIEWS, PageView};
 pub use prefs::{
     ACCENT_PRESETS, AgentSettings, Clipboard, DEFAULT_ACCENT, DefaultProps, MAX_RECENT_ACTIONS, Prefs, UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_SIZES,
@@ -140,6 +143,9 @@ pub use prefs::{
 };
 pub use session::Forward;
 pub use view_state::ViewState;
+
+/// An event recorded inside a group: kind, document, path, the file it is located at, data.
+type PendingEvent = (String, String, Option<String>, Option<std::path::PathBuf>, Value);
 
 /// The editing session: open documents, the current tool, clipboard and prefs.
 pub struct Session {
@@ -154,6 +160,10 @@ pub struct Session {
     /// A command changed a preference that is kept at once (not only when the app quits): the app
     /// saves the preferences and clears this.
     pub prefs_unsaved: bool,
+    /// Where the host keeps your own board templates from one run to the next: the desktop app with
+    /// a settings folder. The browser, the CLI and the headless MCP server keep none, so the
+    /// templates saved there last while they run.
+    pub template_store: Option<board_own_templates::Store>,
     pub tool: tools::ToolState,
     pub ui_requests: Vec<UiRequest>,
     /// The interface's theme once the UI knows it ([`Session::set_ui_dark`]): new files get the
@@ -200,8 +210,8 @@ pub struct Session {
     pub tab_groups: tab_groups::TabGroups,
     /// Live agent events (comment changes), shared with the control channel's `events.poll`.
     pub events: Arc<events::EventLog>,
-    /// Events recorded inside a group: (kind, document, path, data).
-    pending_events: Vec<(String, String, Option<String>, Value)>,
+    /// Events recorded inside a group.
+    pending_events: Vec<PendingEvent>,
     /// Each background save still to replace a tab's file (the tab's uid): reverting or closing
     /// the tab shuts its gate, so the file keeps what the tab went back to (`cmd::file::cancel_saves`).
     pub(crate) save_gates: Vec<(u64, std::sync::Weak<std::sync::Mutex<bool>>)>,
@@ -329,11 +339,15 @@ mod board_mindmap_tests;
 #[cfg(test)]
 mod board_more_shapes_tests;
 #[cfg(test)]
+mod board_own_templates_tests;
+#[cfg(test)]
 mod board_reshape_tests;
 #[cfg(test)]
 mod board_route_around_tests;
 #[cfg(test)]
 mod board_shape_fit_tests;
+#[cfg(test)]
+mod board_sort_tests;
 #[cfg(test)]
 mod board_stack_tests;
 #[cfg(test)]
@@ -603,6 +617,8 @@ mod library_builtin_tests;
 #[cfg(test)]
 mod library_mode_counts_tests;
 #[cfg(test)]
+mod library_moved_tests;
+#[cfg(test)]
 mod library_path_tests;
 #[cfg(test)]
 mod library_range_styles_tests;
@@ -671,6 +687,8 @@ mod multi_select_depth_tests;
 #[cfg(test)]
 mod nested_override_tests;
 #[cfg(test)]
+mod nested_prop_errors_tests;
+#[cfg(test)]
 mod node_create_tree_tests;
 #[cfg(test)]
 mod node_find_tests;
@@ -720,6 +738,8 @@ mod paste_sibling_tests;
 mod path_read_caps_tests;
 #[cfg(test)]
 mod pdf_print_tests;
+#[cfg(test)]
+mod pdf_quality_tests;
 #[cfg(test)]
 mod pen_end_tests;
 #[cfg(test)]
@@ -796,6 +816,8 @@ mod proto_run_tests;
 mod proto_tail_tests;
 #[cfg(test)]
 mod raw_tests;
+#[cfg(test)]
+mod refusal_keys_tests;
 #[cfg(test)]
 mod rename_content_tests;
 #[cfg(test)]

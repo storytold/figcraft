@@ -10,6 +10,10 @@ pub const AUTO_SAVE_SECS: f64 = 3.0;
 
 pub(crate) const AUTO_SAVE_RETRY_SECS: f64 = 60.0;
 
+/// With auto-save on: how long unsaved changes wait for an edit in progress before the window says
+/// so (seconds).
+pub(crate) const AUTO_SAVE_BLOCKED_SECS: f64 = 120.0;
+
 /// How long a toast shows (seconds).
 pub(crate) const TOAST_SECS: f64 = 3.0;
 

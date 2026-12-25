@@ -21,6 +21,24 @@ fn copy_onto(s: &mut Session, from: NodeId, to: NodeId) {
 }
 
 #[test]
+fn layer_copy_supplies_both_paste_commands() {
+    let mut s = Session::new();
+    let (target, first, second) = (frame(&mut s, 0.0), frame(&mut s, 200.0), frame(&mut s, 400.0));
+    s.execute("node.set", &json!({"id": second, "props": {"opacity": 0.25}})).unwrap();
+    let page = s.page().unwrap();
+    s.set_selection(vec![second, first]);
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("node.set", &json!({"id": second, "props": {"opacity": 1.0}})).unwrap();
+
+    s.execute("edit.pasteProperties", &json!({"id": target})).unwrap();
+    assert_eq!(s.doc().unwrap().get(target).unwrap().opacity, 0.25);
+    s.execute("edit.paste", &json!({"parent": page})).unwrap();
+    let pasted = s.selection();
+    assert_eq!(pasted.len(), 2);
+    assert!(pasted.iter().any(|id| s.doc().unwrap().get(*id).unwrap().opacity == 0.25));
+}
+
+#[test]
 fn a_frame_pastes_its_styles_variables_and_layout_grids() {
     let mut s = Session::new();
     let (a, b, c) = (frame(&mut s, 0.0), frame(&mut s, 200.0), frame(&mut s, 400.0));
@@ -240,7 +258,9 @@ fn the_run_at_the_caret_stays_in_its_variant() {
     s.execute("text.edit.begin", &json!({"id": texts[0], "caret": 1})).unwrap();
     s.execute("edit.pasteProperties", &json!({})).unwrap();
     assert_eq!(style_at(&s, texts[0], 0).font_style, "Bold", "the run at the caret takes the copy");
-    assert_ne!(at(&s, texts[0]), place_s, "the bigger centred text grew about its middle");
+    if laid_out(&s, texts[0]) {
+        assert_ne!(at(&s, texts[0]), place_s, "the bigger centred text grew about its middle");
+    }
     assert_eq!((style_at(&s, texts[1], 0), at(&s, texts[1])), (plain.clone(), place), "the other variant's text is its own, where it was");
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute("edit.redo", &json!({})).unwrap();
@@ -476,7 +496,8 @@ fn pastes_on_an_emptied_label_a_slot_keeps_undo_one_at_a_time() {
     }
     crate::textedit::insert(&mut s, "Hi").unwrap();
     crate::textedit::end(&mut s).unwrap();
-    ex(&mut s, "edit.delete", json!({"ids": [kids(&s, slot)[0]]}));
+    let typed = kids(&s, slot)[0];
+    ex(&mut s, "edit.delete", json!({"ids": [typed]}));
     let t = kids(&s, slot)[0];
     // Emptied, as the slot's minimum keeps it when the edit ends.
     crate::textedit::begin(&mut s, t, None, false).unwrap();
@@ -507,6 +528,11 @@ fn just_after_a_mention_filling_the_label_the_mention_keeps_its_look() {
     copied(&mut s, json!({"fontSize": 40}));
     s.execute("edit.pasteProperties", &json!({})).unwrap();
     assert_eq!(style_at(&s, t, 0), mention, "typing there wouldn't take the mention's look: nor does the paste");
+}
+
+/// Whether text `t` lays out glyphs, so typing in it changes its size (CI has no fonts).
+fn laid_out(s: &Session, t: NodeId) -> bool {
+    figcraft_text::layout_node(s.doc().unwrap().node(t).unwrap()).is_some_and(|(l, _)| !l.glyphs.is_empty())
 }
 
 /// Text "a" with `line_height`, in a group repeated 1000 times down a column.
@@ -557,6 +583,10 @@ fn typing_that_takes_a_repeat_past_the_range_refuses_the_paste_that_would_bring_
     // One tall line keeps the copies in range, two take them past it, and the pasted line height
     // would bring them back: undoing the paste would bring back what the typing did.
     let t = repeated_text(&mut s, 1e305);
+    if !laid_out(&s, t) {
+        eprintln!("skipped: no fonts on this machine");
+        return;
+    }
     typed_with_redo(&mut s, t, "\nx", json!({"lineHeight": 10}));
     assert_refused(&mut s, t, "a\nx");
 }
@@ -565,6 +595,10 @@ fn typing_that_takes_a_repeat_past_the_range_refuses_the_paste_that_would_bring_
 fn typing_that_would_overflow_a_repeated_counterpart_refuses_the_paste() {
     let mut s = Session::new();
     let texts = variant_labels(&mut s);
+    if !laid_out(&s, texts[0]) {
+        eprintln!("skipped: no fonts on this machine");
+        return;
+    }
     // Each label in a group of the same name, the other variant's repeated down in a column: one
     // line keeps its copies in the number range, two lines would take them past it.
     s.execute("component.multiEditVariants", &json!({"on": false})).unwrap();

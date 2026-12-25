@@ -16,6 +16,8 @@ use super::{
 pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrome: Chrome) -> Option<BarAction> {
     let ctx = ui.ctx().clone();
     p.clock = now;
+    // Fit, panning and scrolling measure the timelines' frame of this clock.
+    p.step_timelines();
     // Hide UI (the full-window presenter only): no bar, the prototype takes the whole window.
     let hidden = p.view.hide_ui && !chrome.pane;
     let bar = Rect::from_min_size(rect.min, vec2(rect.width(), if hidden { 0.0 } else { chrome.bar_h }));
@@ -115,6 +117,10 @@ pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrom
         && let Some((_, due)) = next_delay(p, &l.disp, l.active(p.current).0, now)
     {
         crate::repaint_in(&ctx, due.min(60.0));
+    }
+    // And for the next frame of a Motion timeline playing.
+    if let Some(due) = p.next_timeline_frame() {
+        crate::repaint_in(&ctx, due);
     }
     // And for the soonest mouse trigger waiting out its delay.
     if let Some(due) = p.waiting.iter().map(|w| w.due - now).reduce(f64::min) {
@@ -365,6 +371,7 @@ fn top_bar(p: &mut Presenter, ui: &mut Ui, bar: Rect, now: f64, chrome: Chrome) 
             (BarAction::Close, tr_noop("Close preview"), Icon::Close),
             (BarAction::Present, tr_noop("Present"), Icon::Play),
             (BarAction::Restart, tr_noop("Restart"), Icon::Reset),
+            (BarAction::Follow, tr_noop("Follow on the canvas"), Icon::Frame),
         ]
     } else if chrome.view_only {
         // Nothing to close to, and nothing that changes the file.
@@ -402,7 +409,13 @@ fn top_bar(p: &mut Presenter, ui: &mut Ui, bar: Rect, now: f64, chrome: Chrome) 
         if icons_only {
             resp = resp.tip(shown);
         }
-        let on = (act == BarAction::Comments && p.view.comments) || (act == BarAction::Inspect && p.view.inspect);
+        let on = (act == BarAction::Comments && p.view.comments)
+            || (act == BarAction::Inspect && p.view.inspect)
+            || (act == BarAction::Follow && chrome.follow);
+        if act == BarAction::Follow {
+            resp = resp.tip(tr("Select and show each screen the prototype reaches on the canvas"));
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, shown));
+        }
         if on {
             crate::theme::accent_box(ui.painter(), &t, br, CornerRadius::same(5), t.accent);
         } else if resp.hovered() {
@@ -446,11 +459,11 @@ fn top_bar(p: &mut Presenter, ui: &mut Ui, bar: Rect, now: f64, chrome: Chrome) 
         lx += 38.0;
     }
     // The flow playing: its name on the picker, its description on hover; the menu lists each
-    // flow with its description.
+    // flow with its description, formatted, its links opening through the link notice.
     let playing = flows.iter().find(|f| f.start == p.start);
     if !flows.is_empty() {
         let label = playing.map_or(tr("Flows"), |f| f.name.as_str()).to_owned();
-        let tip = playing.map(|f| f.description.trim()).filter(|d| !d.is_empty()).unwrap_or(tr("Flows")).to_string();
+        let tip = playing.map(|f| super::flow_description_plain(f, "\n")).filter(|d| !d.is_empty()).unwrap_or_else(|| tr("Flows").to_string());
         let galley = left.layout_no_wrap(label, semibold(11.5), text);
         let fr = Rect::from_min_size(pos2(lx, bar.center().y - 12.0), vec2(galley.size().x + 30.0, 24.0));
         let resp = ui.interact(fr.intersect(left.clip_rect()), ui.scope_id().with("pflows"), Sense::click()).tip(tip);
@@ -466,11 +479,16 @@ fn top_bar(p: &mut Presenter, ui: &mut Ui, bar: Rect, now: f64, chrome: Chrome) 
                     p.restart(f.start, now);
                     ui.close();
                 }
-                let d = f.description.trim();
-                if !d.is_empty() {
-                    egui::Frame::NONE.inner_margin(egui::Margin { left: 26, right: 8, top: 0, bottom: 4 }).show(ui, |ui| {
-                        ui.add(egui::Label::new(egui::RichText::new(d).font(regular(10.5)).color(t.text_secondary)).wrap());
-                    });
+                if !f.description.trim().is_empty() {
+                    let link = egui::Frame::NONE
+                        .inner_margin(egui::Margin { left: 26, right: 8, top: 0, bottom: 4 })
+                        .show(ui, |ui| super::flow_text::flow_description(ui, f, 10.5, t.text_secondary))
+                        .inner;
+                    if let Some(url) = link {
+                        // The viewer's own click: it opens as the prototype's own links do.
+                        p.urls.push((url, true, true));
+                        ui.close();
+                    }
                 }
             }
         });

@@ -12,6 +12,11 @@ pub fn copy_to_clipboard(s: &mut Session, cmd: &str, ids: &[NodeId]) -> Result<(
         return Err(EngineError::Disabled(cmd.into(), "pages can't be copied; use page.duplicate".into()));
     }
     let (nodes, images, bounds) = copied(&ds.doc, &layers);
+    if cmd == "edit.copy"
+        && let Some(&first) = layers.first()
+    {
+        store_layer_props(s, first)?;
+    }
     store_clipboard(s, cmd, nodes, images, bounds)
 }
 
@@ -25,6 +30,12 @@ pub(super) fn store_clipboard(
 ) -> Result<()> {
     let ds = s.ds()?;
     let (source, source_path, uid) = (ds.doc.clone(), ds.path.clone(), ds.uid);
+    s.clipboard.moved_components = if cmd == "edit.cut" {
+        nodes.iter().flat_map(|(_, sub)| sub).filter_map(|n| crate::library::cut_origin(&source, n.id)).collect()
+    } else {
+        Vec::new()
+    };
+    s.clipboard.undone_cut = None;
     s.clipboard.source = Some(source);
     s.clipboard.source_path = source_path;
     s.clipboard.source_doc = uid;
@@ -42,9 +53,9 @@ pub(super) fn store_clipboard(
     Ok(())
 }
 
-type Copied = (Vec<(NodeId, Vec<Node>)>, BTreeMap<String, ImageData>, Option<figcraft_geom::Rect>);
+pub(crate) type Copied = (Vec<(NodeId, Vec<Node>)>, BTreeMap<String, ImageData>, Option<figcraft_geom::Rect>);
 
-fn copied(doc: &Document, ids: &[NodeId]) -> Copied {
+pub(crate) fn copied(doc: &Document, ids: &[NodeId]) -> Copied {
     let ids = z_sorted(doc, &roots(doc, ids));
     let mut nodes = Vec::new();
     let mut images = BTreeMap::new();
@@ -262,6 +273,8 @@ pub(super) fn paste_design_layers(s: &mut Session, p: &Value) -> Result<Value> {
         source: Some(doc),
         source_path: None,
         copied_components: BTreeSet::new(),
+        moved_components: Vec::new(),
+        undone_cut: None,
         layers_generation,
     };
     let mut out = paste(s, p)?;
@@ -454,6 +467,9 @@ fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_vari
         if clip.source_doc == 0 {
             crate::library::link_waiting_design_instances(doc);
         }
+    }
+    if clip.undone_cut.is_none() {
+        crate::library::record_moved(doc, &clip.moved_components, &all);
     }
     drop_dangling_bindings(doc, all.values().copied());
     crate::library::count_inserted(doc, &out);
@@ -785,15 +801,25 @@ pub(super) fn paste_replace(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(svg) = string(p, "svg") {
         let mut scratch = Document::new("svg");
         let page = scratch.first_page().ok_or_else(|| bad("edit.pasteReplace", "no page"))?;
-        let frame = figcraft_svg::import_svg(&mut scratch, svg.as_bytes(), page, 0.0, 0.0, "Pasted SVG")
+        let imported = figcraft_svg::import_svg_with_notes(&mut scratch, svg.as_bytes(), page, 0.0, 0.0, "Pasted SVG")
             .map_err(|e| bad("edit.pasteReplace", e.to_string()))?;
+        let frame = imported.frame;
+        if s.prefs.import_assets_as_groups && !scratch.get(frame)?.children.is_empty() {
+            crate::cmd::structure::frame_to_group(&mut scratch, frame)?;
+        }
         let (nodes, images, bounds) = copied(&scratch, &[frame]);
         let ours = std::mem::replace(&mut s.clipboard, crate::Clipboard { nodes, images, bounds, ..Default::default() });
         let mut p = p.clone();
         p.as_object_mut().map(|o| o.remove("svg"));
         let out = paste_replace(s, &p);
         s.clipboard = ours;
-        return out;
+        // What the import left out is reported with the replacement, as an import's notes are.
+        return out.map(|mut v| {
+            if !imported.notes.is_empty() {
+                v["warnings"] = json!(imported.notes);
+            }
+            v
+        });
     }
     let targets = req_targets("edit.pasteReplace", s, p)?;
     let mut out = Vec::new();
@@ -876,24 +902,27 @@ pub(super) fn copy_props_of(doc: &Document, id: NodeId) -> Value {
 
 pub(super) fn copy_props(s: &mut Session, p: &Value) -> Result<Value> {
     let id = targets(s, p).first().copied().ok_or_else(|| bad("edit.copyProperties", "select one layer"))?;
-    let doc = s.doc()?;
-    let v = copy_props_of(doc, id);
+    store_layer_props(s, id).cloned()
+}
+
+fn store_layer_props(s: &mut Session, id: NodeId) -> Result<&Value> {
+    let ds = s.ds()?;
+    let props = copy_props_of(&ds.doc, id);
     // The images its paints show go along, for a paste into another file (one whose data can't be
     // read stays named by its key only).
     let mut images = BTreeMap::new();
-    for p in doc.node(id).into_iter().flat_map(layer_paints) {
+    for p in ds.doc.node(id).into_iter().flat_map(layer_paints) {
         if let figcraft_color::PaintKind::Image(img) = &p.kind {
             for key in img.assets() {
-                if let Some(d) = doc.images.get(key).and_then(|d| d.materialize()) {
+                if let Some(d) = ds.doc.images.get(key).and_then(|d| d.materialize()) {
                     images.insert(key.to_owned(), d);
                 }
             }
         }
     }
-    s.clipboard.props = Some(v.clone());
+    s.clipboard.props_source_doc = ds.uid;
     s.clipboard.props_images = images;
-    s.clipboard.props_source_doc = s.ds()?.uid;
-    Ok(v)
+    Ok(s.clipboard.props.insert(props))
 }
 
 /// Whether copied property `k` links to a shared style: `fontStyle` and `cornerStyle` are values

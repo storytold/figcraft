@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use figcraft_color::{BlendMode, Gradient, GradientKind, ImagePaint, ImageScaleMode, Paint, PaintKind, PatternPaint};
-use figcraft_doc::{Document, EffectKind, MaskType as DocMaskType, Node, NodeId, NodeKind, StrokeAlign};
+use figcraft_doc::{Document, EffectKind, MaskType as DocMaskType, Node, NodeId, NodeKind, PdfImageQuality, StrokeAlign};
 use figcraft_geom::{Affine, BezPath, Rect, Shape};
 
 use crate::plus_darker::{Scope, own_layer, uses_plus_darker};
@@ -224,6 +224,63 @@ fn sniff(b: &[u8]) -> Sniffed {
     } else {
         Sniffed::Other
     }
+}
+
+/// What an image becomes below high quality (none at high): the JPEG quality an opaque RGB image is
+/// written at, and the share of its width and height kept by one a JPEG can't hold (CMYK colour,
+/// transparency).
+fn reduction(quality: PdfImageQuality) -> Option<(u8, f32)> {
+    match quality {
+        PdfImageQuality::Low => Some((40, 0.5)),
+        PdfImageQuality::Medium => Some((75, 0.75)),
+        PdfImageQuality::High => None,
+    }
+}
+
+/// `pm` with `k` of its width and height (at least a pixel each).
+fn downsampled(pm: &tiny_skia::Pixmap, k: f32) -> Option<tiny_skia::Pixmap> {
+    let side = |v: u32| ((v as f32 * k).round() as u32).max(1);
+    let (w, h) = (side(pm.width()), side(pm.height()));
+    let mut out = tiny_skia::Pixmap::new(w, h)?;
+    let paint = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() };
+    let scale = tiny_skia::Transform::from_scale(w as f32 / pm.width() as f32, h as f32 / pm.height() as f32);
+    out.draw_pixmap(0, 0, pm.as_ref(), &paint, scale, None);
+    Some(out)
+}
+
+/// Encode source or rendered pixels for an image, keeping an original encoding when it fits best.
+pub(crate) fn quality_image(pm: &tiny_skia::Pixmap, ink: Ink, quality: PdfImageQuality, original: Option<Image>) -> Image {
+    let full = || ink.bitmap(figcraft_render::to_rgba8(pm), pm.width(), pm.height());
+    match reduction(quality) {
+        None => original.unwrap_or_else(full),
+        // An opaque RGB image as a JPEG, then as a smaller one, when that makes the file
+        // smaller than what high quality writes; else that.
+        Some((q, k)) if ink == Ink::Rgb && pm.pixels().iter().all(|p| p.alpha() == u8::MAX) => {
+            let kept = original.unwrap_or_else(full);
+            let limit = embedded_size(&kept);
+            let smaller = |i: &Image| limit.is_none_or(|l| embedded_size(i).is_some_and(|n| n < l));
+            let jpeg = |p: &tiny_skia::Pixmap| {
+                let bytes = figcraft_render::encode_jpeg(p, figcraft_color::Color::WHITE, q).ok()?;
+                Image::from_jpeg(krilla::Data::from(bytes), true).ok()
+            };
+            jpeg(pm).filter(|i| smaller(i)).or_else(|| downsampled(pm, k).and_then(|p| jpeg(&p)).filter(|i| smaller(i))).unwrap_or(kept)
+        }
+        // What a JPEG can't hold keeps fewer pixels instead, drawn at the same size.
+        Some((_, k)) => downsampled(pm, k).map_or_else(full, |p| ink.bitmap(figcraft_render::to_rgba8(&p), p.width(), p.height())),
+    }
+}
+
+/// The bytes `image` adds to a PDF, measured as a one-page file holding only it (the same for
+/// every image, so sizes compare).
+fn embedded_size(image: &Image) -> Option<usize> {
+    let size = Size::from_wh(1.0, 1.0)?;
+    let mut pdf = krilla::Document::new();
+    let mut page = pdf.start_page_with(krilla::page::PageSettings::new(size));
+    let mut s = page.surface();
+    s.draw_image(image.clone(), size);
+    s.finish();
+    page.finish();
+    pdf.finish().ok().map(|b| b.len())
 }
 
 impl<'a> Exporter<'a> {
@@ -551,20 +608,23 @@ impl<'a> Exporter<'a> {
         // Decoding through the renderer checks the image is readable and applies adjustments.
         let made = figcraft_render::images::get(hash, data, filters, self.doc.color_profile).map(|pm| {
             let (pw, ph) = (pm.width(), pm.height());
-            // Unadjusted RGB images embed their original bytes (JPEG stays JPEG).
-            let original = data.filter(|_| filters.is_identity() && ink == Ink::Rgb).and_then(|d| {
-                let raw = d.bytes()?;
-                let kind = sniff(&raw);
-                let bytes = krilla::Data::from(raw);
-                match kind {
-                    Sniffed::Png => Image::from_png(bytes, true).ok(),
-                    Sniffed::Jpeg => Image::from_jpeg(bytes, true).ok(),
-                    Sniffed::Gif => Image::from_gif(bytes, true).ok(),
-                    Sniffed::Webp => Image::from_webp(bytes, true).ok(),
-                    Sniffed::Other => None,
-                }
-            });
-            let image = original.filter(|i| i.size() == (pw, ph)).unwrap_or_else(|| ink.bitmap(figcraft_render::to_rgba8(&pm), pw, ph));
+            // At high quality, unadjusted RGB images embed their original bytes (JPEG stays JPEG).
+            let original = data
+                .filter(|_| filters.is_identity() && ink == Ink::Rgb)
+                .and_then(|d| {
+                    let raw = d.bytes()?;
+                    let kind = sniff(&raw);
+                    let bytes = krilla::Data::from(raw);
+                    match kind {
+                        Sniffed::Png => Image::from_png(bytes, true).ok(),
+                        Sniffed::Jpeg => Image::from_jpeg(bytes, true).ok(),
+                        Sniffed::Gif => Image::from_gif(bytes, true).ok(),
+                        Sniffed::Webp => Image::from_webp(bytes, true).ok(),
+                        Sniffed::Other => None,
+                    }
+                })
+                .filter(|i| i.size() == (pw, ph));
+            let image = quality_image(&pm, ink, self.opts.image_quality, original);
             (image, pw, ph)
         });
         self.images.insert(key, made.clone());
