@@ -205,3 +205,26 @@ fn the_selected_color_drops_the_default_fills_variable_and_style() {
         assert!(n.styles.fill.is_none() && n.bound.is_empty(), "source {i}: {:?} {:?}", n.styles.fill, n.bound);
     }
 }
+
+#[test]
+fn deletion_and_page_changes_keep_the_latest_selected_fill() {
+    for command in ["edit.delete", "page.add", "page.select", "view.nextPage", "view.prevPage", "page.delete"] {
+        let mut s = Session::new();
+        ex(&mut s, "pref.shapeColorFromSelection", json!({"on": true}));
+        ex(&mut s, "page.add", json!({}));
+        if command == "view.nextPage" {
+            ex(&mut s, "page.select", json!({"index": 0}));
+        }
+        let red = styled(&mut s);
+        s.set_selection(vec![red]);
+        ex(&mut s, "select.none", json!({}));
+        let blue = styled(&mut s);
+        s.set_selection(vec![blue]);
+        ex(&mut s, "node.set", json!({"id": blue, "props": {"fill": "#0000FF"}}));
+        let expected = node(&s, blue).fills;
+        ex(&mut s, command, if command == "page.select" { json!({"index": 0}) } else { json!({}) });
+        assert!(s.selection().is_empty(), "{command}");
+        let drawn = draw(&mut s, ToolId::Rectangle, (200.0, 0.0), (260.0, 60.0));
+        assert_eq!(node(&s, drawn).fills, expected, "{command}");
+    }
+}

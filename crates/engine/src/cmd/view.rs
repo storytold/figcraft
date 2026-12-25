@@ -216,9 +216,8 @@ fn page_step(s: &mut Session, dir: i64) -> Result<Value> {
             _ => break ds.page,
         }
     };
-    let ds = s.ds_mut()?;
-    ds.open_page(pg);
-    ds.selection.clear();
+    s.set_selection(vec![]);
+    s.ds_mut()?.open_page(pg);
     Ok(json!({"page": pg}))
 }
 
