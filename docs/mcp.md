@@ -1989,7 +1989,11 @@ FigCraft plays videos without sound, so mute is state only. Without `index` it s
 fill of the layers and reads the first; `index`, the fill's place among the layer's fills as the
 `fill.*` commands count it, sets or reads only that fill and is refused when it isn't a video fill.
 The presenter's `ui.inspect` lists the video fills on screen under `videos` (`id`, `fill`, `time`,
-`playing`, `muted`). Expressions are `{value: {type: number|string|boolean|color|alias, value}}` (`alias` reads
+`playing`, `muted`). A page's Motion timeline (keyframes and clips, `motion.*`) plays in the
+presenter and the preview pane on the player's copy, from when a screen shows (an overlay's from
+when it opens), stepping at the timeline's fps and starting over when it loops (else holding its
+end); showing another screen leaves it, and the file never changes. `ui.inspect` lists them under
+`timelines` (`root`, `timeMs`, `loop`). Expressions are `{value: {type: number|string|boolean|color|alias, value}}` (`alias` reads
 a variable) or `{op: {op, args}}` with `add` (text joins when a string is involved), `subtract`,
 `multiply`, `divide`, `equals`, `notEqual`, `less`, `lessOrEqual`, `greater`, `greaterOrEqual`,
 `and`, `or`, `not` and `negate`; `{inMode: {variable, mode}}` reads a variable's value in one mode

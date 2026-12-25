@@ -586,11 +586,11 @@ Hours in this narrative are the builders' estimates; the tables above supersede 
 10. **Motion (animation)**: *landed:* a per-page timeline (duration, fps, loop) with keyframe tracks
     for position, scale, rotation, width, height and opacity; clips (slide, fade, scale, rotate,
     resize, in and out) with delay, duration, repeat and yoyo; bezier and spring easing per
-    segment; playback over the canvas preview; and every edit as one engine command (`motion.*`),
+    segment; playback over the canvas preview, and in the prototype player and preview pane from
+    when a screen shows; and every edit as one engine command (`motion.*`),
     so a drag is one undo step and a read-only document refuses it. Animation sits beside Prototype
     in the mode switcher and opens the Motion timeline. *Left:* exporting the animation (the
-    Export button is left out until it works), animation in the prototype player and on
-    interactions, animating text by character, word or line, audio, saved animation styles, Smart Animate produced from two
+    Export button is left out until it works), animation started by prototype interactions, animating text by character, word or line, audio, saved animation styles, Smart Animate produced from two
     states, and a frame-rate readout. Editing a layer's base values while the canvas shows the
     animated pose edits the base: where a keyframe sits at the playhead, that keyframe still wins on
     screen until the playhead moves.
@@ -654,7 +654,7 @@ listed once at the end.
 | 11 Jun | A browser extension capturing a live web page as editable layers | missing, owner decision: [45](gaps.md#45-capturing-a-web-page-as-layers) |
 | 15 Jun | Tab groups in the desktop app | missing: [39](gaps.md#39-accessibility-preferences-and-the-window) |
 | 18 Jun | The design agent searches the web | missing: [19](gaps.md#19-ai-features) |
-| 23–24 Jun | A keyframe timeline with presets, exported as CSS, JSON, React, MP4, WebM, animated SVG and GIF | timeline present (Motion); its export and playback in prototypes tracked ([prototyping-parity](prototyping-parity.md)) |
+| 23–24 Jun | A keyframe timeline with presets, exported as CSS, JSON, React, MP4, WebM, animated SVG and GIF | timeline present (Motion), playing in prototypes from when a screen shows; its export and playback started by interactions tracked ([prototyping-parity](prototyping-parity.md)) |
 | 23–24 Jun, 12 Nov | 3D rotation of layers on x, y and z with canvas handles, with CSS in the handoff mode | missing: [29](gaps.md#29-3d-rotation-of-layers) |
 | 23–24 Jun, 1 Sep | Shaders as fills and effects, generated from a prompt or image; later animated, following the pointer, with their code shown and published to a library | present: built-in patterns, and code, animation and the pointer since 2026-12-10 ([30](gaps.md#30-shaders-written-as-code-none-left)); generation tracked under AI ([19](gaps.md#19-ai-features)) |
 | 23–24 Jun, 13 Aug, 26 Aug | An assistant on the canvas with skills and connectors, in a window of its own | present: the in-app agent with skills ([harness](harness.md)) |
@@ -676,7 +676,7 @@ listed once at the end.
 | 3 Dec | Editing a canvas together inside an outside chat assistant | out of scope (another company's product) |
 | 15 Oct | Design-system guidelines published with a library for agents; a design-system view mapping which components use which and flagging missing information (preview) | missing: [40](gaps.md#40-libraries-and-components-the-tail) (documents in the open file present, [31](gaps.md#31-design-language-documents-none-left)) |
 | 23 Oct | iPhone 18 and iPhone Duo frame and device presets | missing until their sizes are public: [41](gaps.md#41-prototyping-the-tail) |
-| 10 Dec | Prototyping by the assistant and through MCP; motion variables setting an interaction's duration, easing and delay; a motion instance playing and looping in a prototype; interactions carried into code | the assistant and MCP present; motion variables and interactions in generated code missing ([41](gaps.md#41-prototyping-the-tail)); the timeline playing in prototypes tracked ([prototyping-parity](prototyping-parity.md)) |
+| 10 Dec | Prototyping by the assistant and through MCP; motion variables setting an interaction's duration, easing and delay; a motion instance playing and looping in a prototype; interactions carried into code | the assistant and MCP present; motion variables and interactions in generated code missing ([41](gaps.md#41-prototyping-the-tail)); the timeline playing in prototypes from when a screen shows present, started by interactions tracked ([prototyping-parity](prototyping-parity.md)) |
 | Jul–Dec | Separate products and administration: prompt-to-app updates and its content management, slides, the generative media product and its tools, AI credit reports and limits, recommended resources, approved OAuth and MCP clients, MCP sign-in through an identity provider, guest rules by email domain, publishing templates and skills to a workspace, cloning connected code repositories | out of scope as separate products ([Weights](#weights)); administration waits on accounts ([2](gaps.md#2-multiplayer-and-sharing-are-a-preview-without-accounts)) |
 
 ### Found feature by feature, 2026-12-11
