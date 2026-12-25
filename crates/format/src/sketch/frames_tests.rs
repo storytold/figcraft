@@ -508,6 +508,30 @@ fn glass_adds_no_rim_and_frosts_like_a_blur() {
     assert!(fringed.dispersion > plain.dispersion, "{fringed:?}");
 }
 
+/// A glass bends the backdrop as far at the edge of a small layer as of a large one, in proportion
+/// to its distortion, and its depth is a share of the layer's thickness.
+#[test]
+fn glass_bends_by_its_distortion_and_reaches_in_by_its_depth() {
+    let glass = |distortion: f64, depth: f64| json!([{"_class": "blur", "isEnabled": true, "type": 4, "radius": 0, "distortion": distortion, "depth": depth}]);
+    let (doc, _) = open(vec![
+        styled(rect("Thin", 0.0, 0.0, 200.0, 50.0), "blurs", glass(0.2, 0.9)),
+        styled(rect("Large", 0.0, 60.0, 200.0, 160.0), "blurs", glass(0.2, 0.9)),
+        styled(rect("Shallow", 0.0, 230.0, 200.0, 160.0), "blurs", glass(0.2, 0.5)),
+        styled(rect("Weak", 0.0, 400.0, 200.0, 160.0), "blurs", glass(0.1, 0.9)),
+    ]);
+    // (how far the edge bends the backdrop, how far in it reaches)
+    let g = |name: &str| match &node(&doc, name).effects[0].kind {
+        figcraft_doc::EffectKind::Glass(g) => (g.refraction * g.depth, g.depth),
+        other => panic!("{name}: {other:?}"),
+    };
+    let (thin, large, shallow, weak) = (g("Thin"), g("Large"), g("Shallow"), g("Weak"));
+    let close = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    assert!(close(thin.0, large.0) && close(shallow.0, large.0), "{thin:?} {large:?} {shallow:?}");
+    assert!(close(weak.0 * 2.0, large.0), "{weak:?} {large:?}");
+    assert!(large.0 > 5.0, "a visible bend: {large:?}");
+    assert!(shallow.1 < large.1 && thin.1 < large.1 && thin.1 < 25.0, "{thin:?} {large:?} {shallow:?}");
+}
+
 /// Angled (2), inside-square (3) and inside-arc (4) corners stay a rectangle with that corner
 /// style and its radii, so the corners can still be edited.
 #[test]
