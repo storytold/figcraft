@@ -235,8 +235,10 @@ impl Widget for Action {
         } else if let Some(selected) = self.selected {
             let mut button = Button::new(label).tight().id(id).selected(selected).variant(craft_theme::Variant::GHOST);
             if selected {
-                let ink = ui.visuals().selection.bg_fill;
-                button = button.tint(craft_theme::Rgba(ink.to_srgba_unmultiplied()));
+                // Craft chooses the text colour from the tint. Give it the visible
+                // colour after the translucent selection is drawn over the panel.
+                let fill = crate::theme::over(ui.visuals().selection.bg_fill, ui.visuals().panel_fill);
+                button = button.tint(craft_theme::Rgba(fill.to_srgba_unmultiplied()));
             }
             button.show_at(ui, rect).response
         } else {
