@@ -486,6 +486,54 @@ fn glass_and_progressive_blurs() {
     assert_eq!((b.start_radius, b.radius), (48.0, 0.0));
 }
 
+/// A glass frosts like a background blur of the same Sketch radius, has no light rim and splits
+/// colours only as far as its chromatic aberration.
+#[test]
+fn glass_adds_no_rim_and_frosts_like_a_blur() {
+    let blur = |ty: i64, aberration: f64| json!({"_class": "blur", "isEnabled": true, "type": ty, "radius": 12, "chromaticAberrationMultiplier": aberration});
+    let (doc, _) = open(vec![
+        styled(rect("Plain", 0.0, 0.0, 40.0, 40.0), "blurs", json!([blur(4, 0.0)])),
+        styled(rect("Fringed", 50.0, 0.0, 40.0, 40.0), "blurs", json!([blur(4, 0.5)])),
+        styled(rect("Blur", 100.0, 0.0, 40.0, 40.0), "blurs", json!([blur(3, 0.0)])),
+    ]);
+    let glass = |name: &str| match &node(&doc, name).effects[0].kind {
+        figcraft_doc::EffectKind::Glass(g) => g.clone(),
+        other => panic!("{name}: {other:?}"),
+    };
+    let figcraft_doc::EffectKind::BackgroundBlur(b) = &node(&doc, "Blur").effects[0].kind else { panic!("not a background blur") };
+    let (plain, fringed) = (glass("Plain"), glass("Fringed"));
+    assert_eq!(plain.frost, b.radius);
+    assert_eq!(plain.light_intensity, 0.0);
+    assert_eq!(plain.dispersion, 0.0);
+    assert!(fringed.dispersion > plain.dispersion, "{fringed:?}");
+}
+
+/// A glass bends the backdrop as far at the edge of a small layer as of a large one, in proportion
+/// to its distortion, and its depth is a share of the layer's thickness.
+#[test]
+fn glass_bends_by_its_distortion_and_reaches_in_by_its_depth() {
+    let glass = |distortion: f64, depth: f64| json!([{"_class": "blur", "isEnabled": true, "type": 4, "radius": 0, "distortion": distortion, "depth": depth}]);
+    let (doc, _) = open(vec![
+        styled(rect("Thin", 0.0, 0.0, 200.0, 50.0), "blurs", glass(0.2, 0.9)),
+        styled(rect("Large", 0.0, 60.0, 200.0, 160.0), "blurs", glass(0.2, 0.9)),
+        styled(rect("Shallow", 0.0, 230.0, 200.0, 160.0), "blurs", glass(0.2, 0.5)),
+        styled(rect("Weak", 0.0, 400.0, 200.0, 160.0), "blurs", glass(0.1, 0.9)),
+        styled(rect("Flat", 0.0, 570.0, 200.0, 160.0), "blurs", glass(0.2, 0.0)),
+    ]);
+    // (how far the edge bends the backdrop, how far in it reaches)
+    let g = |name: &str| match &node(&doc, name).effects[0].kind {
+        figcraft_doc::EffectKind::Glass(g) => (g.refraction * g.depth, g.depth),
+        other => panic!("{name}: {other:?}"),
+    };
+    let (thin, large, shallow, weak) = (g("Thin"), g("Large"), g("Shallow"), g("Weak"));
+    let close = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    assert!(close(thin.0, large.0) && close(shallow.0, large.0), "{thin:?} {large:?} {shallow:?}");
+    assert!(close(weak.0 * 2.0, large.0), "{weak:?} {large:?}");
+    assert!(large.0 > 5.0, "a visible bend: {large:?}");
+    assert_eq!(g("Flat").0, 0.0, "no depth, no bend");
+    assert!(shallow.1 < large.1 && thin.1 < large.1 && thin.1 < 25.0, "{thin:?} {large:?} {shallow:?}");
+}
+
 /// Angled (2), inside-square (3) and inside-arc (4) corners stay a rectangle with that corner
 /// style and its radii, so the corners can still be edited.
 #[test]

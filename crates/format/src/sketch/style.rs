@@ -26,7 +26,7 @@ pub(crate) fn apply(cx: &mut Cx, style: &Value, w: f64, h: f64, node: &mut JsonM
         node.insert("fills".into(), Value::Array(fills));
     }
     borders(cx, style, w, h, node);
-    let effects = effects(cx, style);
+    let effects = effects(cx, style, w, h);
     if !effects.is_empty() {
         node.insert("effects".into(), Value::Array(effects));
     }
@@ -287,8 +287,8 @@ fn stroke_shape(b: &Value, node: &mut JsonMap<String, Value>) {
     }
 }
 
-/// Shadows, inner shadows and the blur as REST effects.
-pub(crate) fn effects(cx: &mut Cx, style: &Value) -> Vec<Value> {
+/// Shadows, inner shadows and the blur of a `w`×`h` layer as REST effects.
+pub(crate) fn effects(cx: &mut Cx, style: &Value, w: f64, h: f64) -> Vec<Value> {
     let mut out = Vec::new();
     for (key, ty) in [("shadows", "DROP_SHADOW"), ("innerShadows", "INNER_SHADOW")] {
         for s in list(style, key) {
@@ -318,13 +318,7 @@ pub(crate) fn effects(cx: &mut Cx, style: &Value) -> Vec<Value> {
         match b.get("type").and_then(Value::as_i64).unwrap_or(0) {
             0 => out.push(json!({"type": "LAYER_BLUR", "visible": true, "radius": deviation})),
             3 => out.push(background_blur(b, deviation)),
-            4 => out.push(json!({
-                "type": "GLASS",
-                "visible": true,
-                "radius": radius,
-                "refraction": num(b, "distortion").unwrap_or(0.5).clamp(0.0, 1.0),
-                "depth": num(b, "depth").unwrap_or(0.5).clamp(0.0, 1.0),
-            })),
+            4 => out.push(glass(b, deviation, w, h)),
             kind => {
                 // A motion blur softens an edge across it as much as a Gaussian one of the same
                 // radius; a zoom blur about as much as a plain blur of half its radius.
@@ -335,6 +329,37 @@ pub(crate) fn effects(cx: &mut Cx, style: &Value) -> Vec<Value> {
     }
     out.truncate(MAX_LIST);
     out
+}
+
+/// The furthest a glass of `distortion` 1 bends the backdrop at its edge, in pixels, whatever the
+/// layer's size.
+const GLASS_BEND: f64 = 66.0;
+
+/// How far in a glass of `depth` 1 bends the backdrop, in pixels: half the layer's shorter side,
+/// up to this much.
+const GLASS_REACH: f64 = 37.0;
+
+/// A glass on a `w`×`h` layer. It frosts as Sketch's blurs do (`frost`), splits colours only by
+/// its chromatic aberration and draws no light rim of its own (kits draw theirs with shadows).
+///
+/// Sketch's `distortion` and `depth` are shares; FigCraft's glass bends by `refraction` × `depth`
+/// and its depth is a length. [`GLASS_BEND`] and [`GLASS_REACH`] fit FigCraft's lens profile to
+/// how far Sketch moves a position-coded backdrop, measured on synthetic files of several sizes,
+/// depths and distortions (within half a pixel). A bend longer than the reach is past what
+/// FigCraft's glass does: it stops at refraction 1.
+fn glass(b: &Value, frost: f64, w: f64, h: f64) -> Value {
+    let share = |k: &str, neutral: f64| num(b, k).unwrap_or(neutral).clamp(0.0, 1.0);
+    let reach = share("depth", 0.5) * (w.min(h) / 2.0).clamp(0.0, GLASS_REACH);
+    let depth = reach.max(1.0);
+    json!({
+        "type": "GLASS",
+        "visible": true,
+        "radius": frost,
+        "lightIntensity": 0,
+        "dispersion": share("chromaticAberrationMultiplier", 0.0),
+        "refraction": (share("distortion", 0.5) * GLASS_BEND).min(reach) / depth,
+        "depth": depth,
+    })
 }
 
 /// A background blur; a progressive one (`isProgressive`) ramps along its gradient, whose stops'
