@@ -734,6 +734,48 @@ fn centre(u: &mut Ui, label: &str, role: egui::accesskit::Role) -> Pos2 {
     Pos2::new(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
 }
 
+#[test]
+fn the_file_picker_only_calls_the_panel_that_requested_it() {
+    struct Picker(Option<std::path::PathBuf>);
+    impl crate::Services for Picker {
+        fn pick_open(&mut self, title: &str, exts: &[&str]) -> crate::DialogFuture {
+            assert!(title.contains("reader"));
+            assert_eq!(exts, ["pdf"]);
+            Box::pin(std::future::ready(self.0.take()))
+        }
+    }
+    let spec = json!({"controls":[{"type":"file","name":"pick","label":"Document","options":["pdf"]}]});
+    let mut s = Session::new();
+    open_plugin(&mut s, "reader", 17, &module_showing(&spec));
+    let mut u = Ui::new(s);
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let choose = |u: &mut Ui, path| {
+        u.app.services = Box::new(Picker(path));
+        let at = centre(u, "Choose file… Document", egui::accesskit::Role::Button);
+        u.button(at, true);
+        u.button(at, false);
+        assert!(u.app.pending_dialog.is_some());
+    };
+    choose(&mut u, None);
+    u.frame(vec![]);
+    assert_eq!(layers(&u), 0);
+    let path = std::env::temp_dir().join(format!("figcraft-panel-{}.pdf", std::process::id()));
+    std::fs::write(&path, [0, 255]).unwrap();
+    choose(&mut u, Some(path.clone()));
+    u.app.run("plugin.run", json!({"id":"reader"})).unwrap();
+    u.frame(vec![]);
+    assert_eq!(layers(&u), 0, "a second run cannot collect the previous run's file");
+    choose(&mut u, Some(path.clone()));
+    // Inspect the picker callback before the next frame delivers an editor change for its edit.
+    u.app.poll_dialog(&u.ctx);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(layers(&u), 1);
+    let message = &u.app.ui.toast.as_ref().unwrap().0;
+    assert!(message.contains("AP8=") && message.contains(path.file_name().unwrap().to_str().unwrap()), "{message}");
+    assert!(!message.contains(path.to_str().unwrap()));
+}
+
 /// With API 10 a named picture is a button, named for screen readers by its label: a click calls
 /// the plugin back with its name as the event, as a panel button does; so does one that can't be
 /// shown (a click on its label). A picture without a name stays a picture and does nothing.
