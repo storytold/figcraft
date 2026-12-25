@@ -384,7 +384,7 @@ fn space_at_primary(i: &egui::InputState, pressed: bool) -> Option<bool> {
     let idx = i
         .events
         .iter()
-        .position(|e| matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: p, .. } if *p == pressed))?;
+        .rposition(|e| matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: p, .. } if *p == pressed))?;
     // Space's event: (down after it, down before it; a key repeat was down already).
     let space = |e: &egui::Event| match e {
         egui::Event::Key { key: egui::Key::Space, pressed, repeat, .. } => Some((*pressed, *repeat || !*pressed)),

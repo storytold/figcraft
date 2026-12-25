@@ -240,7 +240,9 @@ fn scrubby_zoom_starts_when_space_releases_in_press_frame_and_stops_on_page_swit
     // 2. Switching pages mid-drag cancels scrubby zoom so the new page's view is not overwritten.
     u.app.session.execute("page.select", &json!({"id": page2})).unwrap();
     let page2_zoom = u.zoom();
+    let page2_cx = u.cx();
     u.frame(vec![Event::PointerMoved(dragged_more)], Modifiers::NONE);
     assert_eq!(u.zoom(), page2_zoom, "switching pages mid-drag must not apply old scrubby zoom to the new page");
+    assert_eq!(u.cx(), page2_cx, "switching pages mid-drag must not move the new page's view centre");
     u.frame(vec![button(dragged_more, false, Modifiers::NONE)], Modifiers::NONE);
 }
