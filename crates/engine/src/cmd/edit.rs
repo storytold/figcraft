@@ -571,6 +571,13 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             ok()
         }),
+        spec!(
+            "grid.setTotal",
+            "Set layout grid span",
+            "{ids?, index, total}  set the total width of centered columns or height of centered rows including interior gutters, keeping the fixed count and gutter",
+            true,
+            set_grid_total
+        ),
         spec!("grid.remove", "Remove layout grid", "{ids?, index}", true, |s, p| {
             let i = req_index("grid.remove", p, "index")?;
             for id in req_targets("grid.remove", s, p)? {
@@ -660,6 +667,45 @@ pub fn specs() -> Vec<CommandSpec> {
             }
         }),
     ]
+}
+
+/// Count and interior gaps as drawn by `figcraft_layout::grid_lines`. Auto count depends
+/// on the frame and cannot be inverted to a unique band size.
+fn centered_bands(g: &LayoutGrid) -> Option<(f64, f64)> {
+    if g.align != figcraft_doc::GridAlign::Center || g.kind == figcraft_doc::GridKind::Grid || g.count == 0 {
+        return None;
+    }
+    let count = f64::from(g.count.min(500));
+    Some((count, (count - 1.0) * g.gutter.max(0.0)))
+}
+
+/// Total span shown beside the per-column width or per-row height.
+pub fn grid_total(g: &LayoutGrid) -> Option<f64> {
+    let (count, gaps) = centered_bands(g)?;
+    let size = if g.size.is_finite() && g.size > 0.0 { g.size } else { 60.0 };
+    let total = count * size + gaps;
+    total.is_finite().then_some(total)
+}
+
+fn set_grid_total(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "grid.setTotal";
+    let i = req_index(cmd, p, "index")?;
+    let total = req_num(cmd, p, "total")?;
+    let field = format!("layoutGrids/{i}/size");
+    for id in req_targets(cmd, s, p)? {
+        let n = s.doc_mut()?.get_mut(id)?;
+        if n.bound.contains_key(&field) {
+            return Err(bad(cmd, "the grid size is bound to a variable"));
+        }
+        let g = n.grids.get_mut(i).ok_or_else(|| bad(cmd, "no grid at this index"))?;
+        let (count, gaps) = centered_bands(g).ok_or_else(|| bad(cmd, "choose centered columns or rows with a fixed count"))?;
+        let size = (total - gaps) / count;
+        if !size.is_finite() || size < 1.0 {
+            return Err(bad(cmd, "total must leave at least one pixel per column or row after gutters"));
+        }
+        g.size = size;
+    }
+    ok()
 }
 
 /// Repeating an in-line duplicate (`marked`) inserts the next copies after the last ones, in the

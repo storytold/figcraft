@@ -3654,6 +3654,11 @@ characters in different colours) it fails instead of guessing. It changes nothin
 A layer's fills, strokes, effects and layout grids are lists kept **bottom first**: index 0 paints
 first, the last one is on top (the Design panel lists them the other way round, topmost first).
 
+- **Centered layout grids.** `grid.setTotal {ids?, index, total}` sets the width of all columns
+  or height of all rows together. The index starts at zero from the bottom. The command keeps
+  the count and gutter and divides the remaining space equally. It refuses Auto count, a size
+  bound to a variable, and totals leaving less than one pixel per band. This sets the band size
+  once. Changing the count or gutter later changes the total.
 - **Reorder:** `fill.move`, `stroke.move`, `effect.move` and `grid.move {ids?, from, to}` move one
   item (one undo step for every layer given; out-of-range or equal indices change nothing, negative
   or fractional ones are refused). The item keeps everything (an image fill its image, scale mode
