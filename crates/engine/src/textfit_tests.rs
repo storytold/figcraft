@@ -277,6 +277,62 @@ fn text_is_fitted_as_it_is_created() {
     }
 }
 
+/// What limits a size besides the box: the sizes the other styles and texts have, and the lines the
+/// layer shows.
+#[test]
+fn sizes_stay_within_what_every_part_allows() {
+    let mut s = Session::new();
+    let t = made(&mut s, "aB", json!({"fontSize": 10}));
+    ex(&mut s, "text.style", json!({"id": t, "start": 1, "end": 2, "fontSize": 40}));
+    ex(&mut s, "text.fit", json!({"ids": [t], "width": 90000, "height": 90000}));
+    let NodeKind::Text(tx) = &s.doc().unwrap().node(t).unwrap().kind else { panic!() };
+    let ratio = tx.style_at(1).font_size / tx.style_at(0).font_size;
+    assert!((ratio - 4.0).abs() < 0.01, "the largest style stops the others: {ratio}");
+
+    // Shrinking only, a blank text neither grows nor lets the others be larger than it.
+    let (blank, large) = (headline(&mut s, "", 300.0), headline(&mut s, "Rye", 300.0));
+    ex(&mut s, "node.set", json!({"id": blank, "props": {"fontSize": 50}}));
+    ex(&mut s, "text.fit", json!({"ids": [large, blank], "same": true}));
+    assert_eq!((size(&s, large), size(&s, blank)), (50.0, 50.0));
+
+    // Lines the layer would cut off don't count as fitting.
+    let cut = headline(&mut s, "Sourdough with walnuts", 300.0);
+    ex(&mut s, "node.set", json!({"id": cut, "props": {"maxLines": 1}}));
+    let r = ex(&mut s, "text.fit", json!({"ids": [cut], "minSize": 5}));
+    assert_eq!((entry(&r)["lines"].as_u64(), entry(&r)["fits"].as_bool()), (Some(1), Some(true)), "{r}");
+
+    let f = idv(&ex(&mut s, "frame.create", json!({"width": 400, "height": 400})));
+    ex(&mut s, "text.create", json!({"text": "Rye", "parent": f, "width": 300, "name": "Title"}));
+    let grow = json!({"id": f, "rows": [{"Title": {"text": "Rye", "fit": {"maxSize": 90}}}]});
+    assert!(s.execute("data.fill", &grow).is_err(), "copies only shrink");
+}
+
+/// The size is worked out from what the layer ends up with: its variables' values, and the height
+/// it was given though layers follow it in the parent.
+#[test]
+fn a_created_text_is_fitted_to_its_final_content_and_box() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "Copy"}));
+    ex(&mut s, "variable.create", json!({"collection": "Copy", "name": "title", "type": "string", "value": "A\nB\nC"}));
+    let bound = json!({"characters": s.doc().unwrap().variables.get("title").unwrap().id});
+    let r = ex(&mut s, "text.create", json!({"text": "A", "width": 300, "height": 90, "fit": true, "props": {"boundVariables": bound}}));
+    assert_eq!(r["fit"]["lines"], 3, "{r}");
+    let m = ex(&mut s, "text.measure", json!({"text": "A", "props": {"boundVariables": bound}}));
+    assert_eq!(m["lines"], 3, "{m}");
+
+    let r = ex(
+        &mut s,
+        "node.create",
+        json!({"type": "frame", "width": 400, "height": 200, "props": {"layout": "vertical"}, "children": [
+            {"type": "text", "text": "Fresh bread", "width": 300, "height": 200, "fit": true},
+            {"type": "rectangle", "width": 300, "height": 100}
+        ]}),
+    );
+    let t = idv(&r["children"][0]);
+    assert_eq!(s.doc().unwrap().node(t).unwrap().height, 200.0, "{r}");
+}
+
 #[test]
 fn measuring_text_changes_nothing() {
     figcraft_text::scan_system_fonts();

@@ -1147,7 +1147,7 @@ letter spacing set in pixels.
   from `minSize` (default 8) to `maxSize` (default: no limit). Without `height` the box is as tall as the text, so
   `maxLines` or `maxSize` has to limit it. `maxSize` alone lets a text grow in the box it has.
 - **Shrink only:** without `width`, `height` and `maxSize` text never grows: it goes down to `minSize` (default 60%
-  of the current size), and text that already fits keeps its exact size.
+  of the current size, with `same` of the smallest), and text that already fits keeps its exact size.
 - **One size for several texts:** `same: true` gives all `ids` the largest size at which each of them fits, so card
   headlines match.
 - **Orphans:** with `orphans: true` (the default when only shrinking) a one-word last line is avoided by shrinking up
@@ -1155,7 +1155,7 @@ letter spacing set in pixels.
   line break is not an orphan.
 
 Returns `{fitted: [{id, fontSize, lines, width, height, fits, orphan}], warnings?}`; `width` and `height` are the drawn
-text's. A text that doesn't fit even at `minSize` gets `minSize`, `fits: false` and a warning with its name and the
+text's. A layer's own line limit counts like `maxLines`. A text that doesn't fit even at `minSize` gets `minSize`, `fits: false` and a warning with its name and the
 reason. Text on a path is refused.
 
 `node.create` and `text.create` take the same as `fit` (`true` or `{minSize?, maxSize?, maxLines?, orphans?}`), also

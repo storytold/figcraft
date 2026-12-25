@@ -547,19 +547,23 @@ fn create_layer(s: &mut Session, p: &Value) -> Result<Value> {
     keep_fixed_text_height(cmd, doc, nid, p)?;
     // A family that isn't installed, or a `fontStyle` it lacks, draws in another face, the same as
     // `node.set` says.
-    let mut warnings = match get(p, "props") {
+    let warnings = match get(p, "props") {
         Some(Value::Object(props)) if doc.node(nid).is_some_and(|n| n.kind.text().is_some()) => super::edit::font_warnings(doc, &[nid], props),
         _ => Vec::new(),
     };
-    let fitted = match get(p, "fit") {
-        None | Some(Value::Bool(false)) => None,
-        Some(options) => Some(crate::textfit::fit_new(cmd, doc, nid, options, num(p, "height"))?),
-    };
+    let out = fit_created(cmd, doc, nid, p, warnings)?;
     if boolean(p, "select").unwrap_or(true) {
         ds.selection = vec![nid];
     }
+    Ok(out)
+}
+
+/// `node.create`'s result for the layer `nid` it made: its id, how its text was sized when the call
+/// asked for `fit`, and what to warn about.
+fn fit_created(cmd: &str, doc: &mut Document, nid: NodeId, p: &Value, mut warnings: Vec<String>) -> Result<Value> {
     let mut out = json!({"id": nid});
-    if let Some((fit, warning)) = fitted {
+    if let Some(options) = get(p, "fit").filter(|f| **f != Value::Bool(false)) {
+        let (fit, warning) = crate::textfit::fit_new(cmd, doc, nid, options, num(p, "height"))?;
         out["fit"] = fit;
         warnings.extend(warning);
     }
