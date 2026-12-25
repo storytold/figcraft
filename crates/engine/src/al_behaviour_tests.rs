@@ -787,3 +787,61 @@ fn an_absolute_child_of_an_auto_layout_frame_still_aligns_to_it() {
     s.execute("align.right", &json!({"ids": [kid]})).unwrap();
     assert_eq!(s.doc().unwrap().world_bounds(kid).unwrap().x1, 200.0);
 }
+
+#[test]
+fn hug_growth_and_shrink_keep_the_aligned_point_only_on_the_outer_frame() {
+    for (axis, main, cross) in [("horizontal", "center", "max"), ("vertical", "max", "center")] {
+        let mut s = Session::new();
+        let f = al_frame(&mut s, json!({"layout": axis, "sizingH": "hug", "sizingV": "hug", "mainAlign": main, "crossAlign": cross}));
+        let child = id(s.execute("frame.create", &json!({"parent": f, "width": 20, "height": 20})).unwrap());
+        set(
+            &mut s,
+            child,
+            json!({"layout": "horizontal", "mainAlign": "max", "crossAlign": "max", "sizingH": "hug", "sizingV": "hug", "padding": 0}),
+        );
+        let r = rect(&mut s, child, 20.0, 20.0, "#abc");
+        let (x, y) = pos(&s, f);
+        set(&mut s, r, json!({"width": 80, "height": 50}));
+        assert_eq!(size(&s, f), (80.0, 50.0));
+        assert_eq!(pos(&s, f), (x - 30.0, y - 30.0), "keep the bottom centre");
+        assert_eq!(pos(&s, child), (0.0, 0.0), "the parent places the child");
+        set(&mut s, r, json!({"width": 20, "height": 20}));
+        assert_eq!(pos(&s, f), (x, y));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(pos(&s, f), (x - 30.0, y - 30.0));
+    }
+}
+
+#[test]
+fn a_bottom_aligned_hug_instance_grows_up_for_a_text_override() {
+    let mut s = Session::new();
+    let f = al_frame(&mut s, json!({"layout": "vertical", "sizingV": "hug", "mainAlign": "max"}));
+    s.execute("text.create", &json!({"parent": f, "text": "First"})).unwrap();
+    let main = id(s.execute("component.create", &json!({"ids": [f]})).unwrap());
+    let inst = id(s.execute("instance.create", &json!({"component": main, "x": 300, "y": 120})).unwrap());
+    let label = s.doc().unwrap().node(inst).unwrap().children[0];
+    let bottom = pos(&s, inst).1 + size(&s, inst).1;
+    set(&mut s, label, json!({"characters": "First\nSecond"}));
+    assert!(size(&s, inst).1 > size(&s, main).1);
+    assert_eq!(pos(&s, inst).1 + size(&s, inst).1, bottom);
+    set(&mut s, label, json!({"characters": "First"}));
+    assert_eq!(pos(&s, inst).1, 120.0);
+}
+
+#[test]
+fn free_hug_frames_in_instances_stay_at_their_mains_offset() {
+    let mut s = Session::new();
+    let f = id(s.execute("frame.create", &json!({"width": 300, "height": 200})).unwrap());
+    let inner = id(s.execute("frame.create", &json!({"parent": f, "width": 100, "height": 100})).unwrap());
+    set(&mut s, inner, json!({"layout": "horizontal", "sizingH": "hug", "sizingV": "hug", "mainAlign": "max", "crossAlign": "center", "padding": 0}));
+    let child = rect(&mut s, inner, 20.0, 20.0, "#abc");
+    let main = id(s.execute("component.create", &json!({"ids": [f]})).unwrap());
+    let inst = id(s.execute("instance.create", &json!({"component": main, "x": 400, "y": 120})).unwrap());
+    let copy = s.doc().unwrap().node(inst).unwrap().children[0];
+    let (x, y) = pos(&s, inner);
+    assert_eq!(pos(&s, copy), (x, y));
+    set(&mut s, child, json!({"width": 80, "height": 50}));
+    assert_eq!(pos(&s, inner), (x - 60.0, y - 15.0));
+    assert_eq!(size(&s, copy), size(&s, inner));
+    assert_eq!(pos(&s, copy), pos(&s, inner));
+}

@@ -1122,3 +1122,29 @@ fn left_aligned_auto_width_text_still_grows_to_the_right() {
     s.execute("node.set", &json!({"id": t, "props": {"characters": "abcdefghijklmnop"}})).unwrap();
     assert_eq!(s.doc().unwrap().world_transform(t), left);
 }
+
+#[test]
+fn automatic_text_height_keeps_its_aligned_point_as_lines_come_and_go() {
+    for (sizing, align, fraction, rotation) in
+        [("widthAndHeight", "bottom", 1.0, 0.0), ("height", "middle", 0.5, 0.0), ("height", "bottom", 1.0, 90.0), ("widthAndHeight", "top", 0.0, 0.0)]
+    {
+        let mut s = Session::new();
+        let t = text(&mut s, "A", json!({"fontSize": 20, "fontFamily": test_mono_font(), "textAlignVertical": align}));
+        s.execute("node.set", &json!({"id": t, "props": {"x": 20, "y": 45, "rotation": rotation, "textAutoResize": sizing}})).unwrap();
+        let anchor = |s: &Session| {
+            let at = s.doc().unwrap().world_transform(t) * figcraft_geom::kurbo::Point::new(0.0, size(s, t).1 * fraction);
+            (at.x, at.y)
+        };
+        let fixed = anchor(&s);
+        let height = size(&s, t).1;
+        begin(&mut s, t, Some(1), false).unwrap();
+        crate::textedit::insert(&mut s, "\nA").unwrap();
+        assert!(size(&s, t).1 > height);
+        assert_near(anchor(&s), fixed, align);
+        for _ in 0..2 {
+            key(&mut s, "Backspace", false, false, false).unwrap();
+        }
+        assert_eq!(size(&s, t).1, height);
+        assert_near(anchor(&s), fixed, align);
+    }
+}

@@ -81,14 +81,9 @@ pub fn normalize(doc: &mut Document, before: &Document) {
         if let Some((w, h)) = figcraft_text::auto_size(n)
             && ((w - n.width).abs() > 1e-6 || (h - n.height).abs() > 1e-6)
         {
-            let dw = w - n.width;
-            let left_share = share_of_growth_to_the_left(doc, before, n);
+            let was = (n.width, n.height);
             figcraft_layout::set_size(doc, id, w, h);
-            if left_share > 0.0
-                && let Some(n) = doc.node_mut(id)
-            {
-                n.transform *= figcraft_geom::kurbo::Affine::translate((-dw * left_share, 0.0));
-            }
+            keep_resize_anchor(doc, before, id, was);
         }
     }
     touched.extend(doc.take_dirty());
@@ -165,6 +160,12 @@ pub fn normalize(doc: &mut Document, before: &Document) {
             .filter_map(|i| doc.node_arc(i).map(|a| (a.clone(), doc.dirty().contains(&i))))
             .collect();
         figcraft_layout::layout_frame(doc, f, &m);
+        if let Some((frame, _)) = kept.first().filter(|(n, _)| n.id == f) {
+            // Sync may have temporarily given a copy its main's size. Measure its
+            // actual growth from the last settled instance, including overrides.
+            let was = before.node(f).filter(|old| frame.source.is_some() && old.source == frame.source).unwrap_or(frame);
+            keep_resize_anchor(doc, before, f, (was.width, was.height));
+        }
         for (a, was_dirty) in kept {
             doc.keep_if_unchanged(a, was_dirty);
         }
@@ -229,22 +230,57 @@ pub(crate) fn only_moved_layers(doc: &mut Document, before: &Document, touched: 
     out
 }
 
-/// How much of a width change auto-width text `n` takes on its left: all of it when right
-/// aligned (it keeps its right edge), half when centred (it keeps its middle), none otherwise.
-/// Only when it had the same alignment as auto-width text before the edit and no auto layout
-/// flow places it.
-fn share_of_growth_to_the_left(doc: &Document, before: &Document, n: &Node) -> f64 {
-    use figcraft_doc::{TextAlignH, TextAutoResize};
-    let auto_width_align = |n: &Node| n.kind.text().filter(|t| t.auto_resize == TextAutoResize::WidthAndHeight).map(|t| t.align_h);
-    let in_flow = !n.child_layout.absolute && n.parent.and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some() && p.kind.is_frame_like());
-    let align = auto_width_align(n);
-    if in_flow || align != before.node(n.id).and_then(auto_width_align) {
-        return 0.0;
+/// The point that stays put on each automatically sized axis, as a fraction of its length.
+fn resize_anchor(n: &Node) -> (f64, f64) {
+    use figcraft_doc::{CrossAlign, LayoutMode, MainAlign, Sizing, TextAlignH, TextAlignV, TextAutoResize};
+    if let Some(t) = n.kind.text() {
+        let x = match (t.auto_resize, t.align_h) {
+            (TextAutoResize::WidthAndHeight, TextAlignH::Right) => 1.0,
+            (TextAutoResize::WidthAndHeight, TextAlignH::Center) => 0.5,
+            _ => 0.0,
+        };
+        let y = match (t.auto_resize, t.align_v) {
+            (TextAutoResize::WidthAndHeight | TextAutoResize::Height, TextAlignV::Bottom) => 1.0,
+            (TextAutoResize::WidthAndHeight | TextAutoResize::Height, TextAlignV::Middle) => 0.5,
+            _ => 0.0,
+        };
+        return (x, y);
     }
-    match align {
-        Some(TextAlignH::Right) => 1.0,
-        Some(TextAlignH::Center) => 0.5,
+    let Some(layout) = n.layout.as_ref() else { return (0.0, 0.0) };
+    let main = match layout.main_align {
+        MainAlign::Max => 1.0,
+        MainAlign::Center => 0.5,
         _ => 0.0,
+    };
+    let cross = match layout.cross_align {
+        CrossAlign::Max => 1.0,
+        CrossAlign::Center => 0.5,
+        _ => 0.0,
+    };
+    let (x, y) = if layout.mode == LayoutMode::Vertical { (cross, main) } else { (main, cross) };
+    let cl = &n.child_layout;
+    (if cl.sizing_h == Sizing::Hug { x } else { 0.0 }, if cl.sizing_v == Sizing::Hug { y } else { 0.0 })
+}
+
+/// Apply only the size change due to measuring content. A parent layout places its own
+/// children, and a new layer or newly chosen alignment has no previous anchor to preserve.
+fn keep_resize_anchor(doc: &mut Document, before: &Document, id: NodeId, (w, h): (f64, f64)) {
+    let (Some(n), Some(old)) = (doc.node(id), before.node(id)) else { return };
+    if (w, h) == (n.width, n.height)
+        || old.parent != n.parent
+        || (!n.child_layout.absolute && n.parent.and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some() && p.kind.is_frame_like()))
+    {
+        return;
+    }
+    let (x, y) = resize_anchor(n);
+    let (old_x, old_y) = resize_anchor(old);
+    let dx = if x == old_x { (w - n.width) * x } else { 0.0 };
+    let dy = if y == old_y { (h - n.height) * y } else { 0.0 };
+    if (dx, dy) != (0.0, 0.0)
+        && let Some(n) = doc.node_mut(id)
+    {
+        // Translate in the layer's axes so a turned caption keeps the same point on the page.
+        n.transform *= figcraft_geom::kurbo::Affine::translate((dx, dy));
     }
 }
 
