@@ -216,3 +216,31 @@ fn scrubby_zoom_same_frame_events_and_cursor_on_modifier_release() {
     u.frame(vec![Event::PointerMoved(start)], Modifiers::NONE);
     assert_eq!(u.zoom(), zoom_after_release, "motion after release must not keep zooming");
 }
+
+#[test]
+fn scrubby_zoom_starts_when_space_releases_in_press_frame_and_stops_on_page_switch() {
+    let mut u = Frames::new();
+    let page1 = u.app.session.page().unwrap().0;
+    let page2 = u.app.session.execute("page.add", &json!({"name": "Page 2"})).unwrap()["id"].as_u64().unwrap();
+    u.app.session.execute("page.select", &json!({"id": page1})).unwrap();
+    let rect = u.app.canvas.rect;
+    let start = Pos2::new(rect.min.x + 220.0, rect.center().y);
+    let dragged = Pos2::new(start.x + 54.0, rect.center().y);
+    let dragged_more = Pos2::new(start.x + 104.0, rect.center().y);
+    let m = cmd_mods();
+
+    // 1. Space released later in the same frame as the primary press still starts scrubby zoom.
+    u.frame(vec![Event::PointerMoved(start)], Modifiers::NONE);
+    let zoom0 = u.zoom();
+    u.frame(vec![space(true, m)], m);
+    u.frame(vec![button(start, true, m), space(false, m)], m);
+    u.frame(vec![Event::PointerMoved(dragged)], Modifiers::NONE);
+    assert!(u.zoom() > zoom0 * 1.9, "press while Space was down still zooms after same-frame Space release");
+
+    // 2. Switching pages mid-drag cancels scrubby zoom so the new page's view is not overwritten.
+    u.app.session.execute("page.select", &json!({"id": page2})).unwrap();
+    let page2_zoom = u.zoom();
+    u.frame(vec![Event::PointerMoved(dragged_more)], Modifiers::NONE);
+    assert_eq!(u.zoom(), page2_zoom, "switching pages mid-drag must not apply old scrubby zoom to the new page");
+    u.frame(vec![button(dragged_more, false, Modifiers::NONE)], Modifiers::NONE);
+}

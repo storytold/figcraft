@@ -63,12 +63,13 @@ pub(crate) mod sticker_picker;
 pub mod variant_add;
 pub mod widget_bar;
 
-/// An active Cmd/Ctrl + Space scrubby zoom drag: the document it started on, where it began on
-/// screen and on the page, its starting zoom, whether it has crossed the drag deadzone, and its
-/// last direction for the cursor.
+/// An active Cmd/Ctrl + Space scrubby zoom drag: the document and page it started on, where it
+/// began on screen and on the page, its starting zoom, whether it has crossed the drag deadzone,
+/// and its last direction for the cursor.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ScrubbyZoom {
     pub(crate) doc_uid: u64,
+    pub(crate) page: NodeId,
     pub(crate) start: Pos2,
     pub(crate) anchor: (f64, f64),
     pub(crate) zoom0: f64,

@@ -55,7 +55,7 @@ fn update_scrubby_zoom(app: &mut FigApp, pos: Pos2) {
         app.canvas.scrubby_zoom = None;
         return;
     };
-    if ds.uid != state.doc_uid {
+    if ds.uid != state.doc_uid || ds.page != state.page {
         app.canvas.scrubby_zoom = None;
         return;
     }
@@ -88,6 +88,7 @@ fn scrubby_zoom(app: &mut FigApp, ctx: &egui::Context, resp: &egui::Response, po
                 let anchor = app.to_page(start);
                 app.canvas.scrubby_zoom = Some(super::ScrubbyZoom {
                     doc_uid: ds.uid,
+                    page: ds.page,
                     start,
                     anchor: (anchor.x, anchor.y),
                     zoom0: ds.view.zoom,
@@ -376,21 +377,23 @@ fn settle_click(app: &mut FigApp, ctx: &egui::Context) {
     }
 }
 
-/// Whether Space was down when the primary button went up this frame (None: it didn't), from the
-/// order of the frame's events: the last Space event before the release says, or else the state
-/// the frame began with.
-fn space_at_release(i: &egui::InputState) -> Option<bool> {
-    let release =
-        i.events.iter().position(|e| matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. }))?;
+/// Whether Space was down when the primary button went down (`pressed = true`) or up
+/// (`pressed = false`) this frame (`None`: it didn't), from the order of the frame's events: the
+/// last Space event before that button event says, or else the state the frame began with.
+fn space_at_primary(i: &egui::InputState, pressed: bool) -> Option<bool> {
+    let idx = i
+        .events
+        .iter()
+        .position(|e| matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: p, .. } if *p == pressed))?;
     // Space's event: (down after it, down before it; a key repeat was down already).
     let space = |e: &egui::Event| match e {
         egui::Event::Key { key: egui::Key::Space, pressed, repeat, .. } => Some((*pressed, *repeat || !*pressed)),
         _ => None,
     };
-    Some(match i.events[..release].iter().rev().find_map(space) {
+    Some(match i.events[..idx].iter().rev().find_map(space) {
         Some((down, _)) => down,
-        // None before the release: as it was before the first one after it, or as it is now.
-        None => i.events[release..].iter().find_map(space).map_or_else(|| i.key_down(egui::Key::Space), |(_, before)| before),
+        // None before the button event: as it was before the first one after it, or as it is now.
+        None => i.events[idx..].iter().find_map(space).map_or_else(|| i.key_down(egui::Key::Space), |(_, before)| before),
     })
 }
 
@@ -416,30 +419,6 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     let scroll = wheel + pan;
     let editing_text = app.session.ds().map(|d| d.text_edit.is_some()).unwrap_or(false);
     let typing_elsewhere = crate::a11y::field_focused(&ctx);
-    // A drop takes Space as it was when the button went up, even where Space went down or up later
-    // in the same frame.
-    let space_keep = ctx.input(space_at_release).unwrap_or(space) && !editing_text && !typing_elsewhere;
-    let space = space && !editing_text && !typing_elsewhere;
-    // Space pressed while layers are being moved keeps them in their parent instead of panning.
-    let moving = app.canvas.dragging && app.session.tool.moves_layers();
-    app.canvas.scrubby_zoom_armed = space && mods.command && !mods.shift && !app.canvas.dragging && app.canvas.middle_pan.is_none();
-    app.canvas.space_pan = space && !moving && !mods.command;
-    app.canvas.space_keep = space_keep && moving;
-    if !app.canvas.dragging
-        && crate::selection_spacing::input(
-            app,
-            &ctx,
-            hover_pos,
-            resp.hovered(),
-            app.canvas.space_pan || app.canvas.scrubby_zoom_armed || app.canvas.scrubby_zoom.is_some(),
-        )
-    {
-        return false;
-    }
-    // Dropped files import onto the canvas, behind a card while they do ([`crate::pending_open`]);
-    // a dropped document opens as a file of its own, as on the home screen. Dev Mode imports
-    // nothing into the design, and says so once for the whole drop.
-    import_dropped(app, &ctx, hover_pos);
     // The press and the release carry their own positions: both in one frame (a quick click or a
     // slow frame) would otherwise send the press from the hover position the pointer ended at. The
     // release also carries the keys held as the button went up: a key let go or a move later in the
@@ -462,6 +441,32 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
         }
         (press, release, moved_pos)
     });
+    // A drop takes Space as it was when the button went up, and scrubby zoom takes Space and
+    // modifiers as they were when the button went down, even if Space changed later in the frame.
+    let space_keep = ctx.input(|i| space_at_primary(i, false)).unwrap_or(space) && !editing_text && !typing_elsewhere;
+    let space_press = ctx.input(|i| space_at_primary(i, true)).unwrap_or(space) && !editing_text && !typing_elsewhere;
+    let space = space && !editing_text && !typing_elsewhere;
+    let press_mods = press.map_or(mods, |(_, m)| m);
+    // Space pressed while layers are being moved keeps them in their parent instead of panning.
+    let moving = app.canvas.dragging && app.session.tool.moves_layers();
+    app.canvas.scrubby_zoom_armed = space_press && press_mods.command && !press_mods.shift && !app.canvas.dragging && app.canvas.middle_pan.is_none();
+    app.canvas.space_pan = space && !moving && !mods.command;
+    app.canvas.space_keep = space_keep && moving;
+    if !app.canvas.dragging
+        && crate::selection_spacing::input(
+            app,
+            &ctx,
+            hover_pos,
+            resp.hovered(),
+            app.canvas.space_pan || app.canvas.scrubby_zoom_armed || app.canvas.scrubby_zoom.is_some(),
+        )
+    {
+        return false;
+    }
+    // Dropped files import onto the canvas, behind a card while they do ([`crate::pending_open`]);
+    // a dropped document opens as a file of its own, as on the home screen. Dev Mode imports
+    // nothing into the design, and says so once for the whole drop.
+    import_dropped(app, &ctx, hover_pos);
     let release_mods = release.map_or(mods, |(_, m)| m);
     let Some(pos) = hover_pos.filter(|p| app.canvas.rect.contains(*p)) else {
         // A drag released off the canvas, or off the window, ends where the button went up, else
