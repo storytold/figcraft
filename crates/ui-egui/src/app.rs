@@ -475,7 +475,7 @@ impl FigApp {
         let mirrored = self.ui.mirrored;
         let side = |start: bool, id: &'static str| if start != mirrored { egui::Panel::left(id) } else { egui::Panel::right(id) };
         // The Motion timeline docks at the bottom of the window, full width, above both side panels.
-        if !hidden && !narrow && self.ui.motion_open {
+        if !hidden && ui.available_width() >= NARROW_WIDTH && self.ui.motion_open {
             // The panel takes an exact size and its own top edge drags it. A shrunken window keeps
             // a strip of canvas rather than eating it whole.
             let tallest = (ui.available_height() - 160.0).max(motion::timeline::MIN_H);

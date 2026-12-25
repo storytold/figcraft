@@ -734,3 +734,18 @@ fn a_held_press_keeps_its_page_point_when_the_canvas_moves() {
     assert_eq!(frame_x(&u, ids[3]), 1410.0);
     assert_eq!(u.app.session.ds().unwrap().history.undo.len(), steps, "no history step");
 }
+
+#[test]
+fn the_web_timeline_uses_window_width_even_when_the_sidebars_share_space() {
+    for (width, visible) in [(740.0, false), (880.0, true)] {
+        let mut u = Ui::new(Session::new());
+        u.app.ui.reserve_canvas = true;
+        u.screen = vec2(width, 900.0);
+        u.frame(vec![]);
+        assert!(u.app.ui.narrow);
+        let full = u.app.canvas.rect.height();
+        u.app.ui.motion_open = true;
+        u.frame(vec![]);
+        assert_eq!(u.app.canvas.rect.height() < full, visible, "timeline at {width} points");
+    }
+}
