@@ -98,7 +98,8 @@ impl WheelInput {
     /// `Unknown`, and winit drops the Wayland axis source, so pixel (`Point`) events arrive as
     /// `Unknown` too. Only a `Start` opens a finger gesture: a pixel-only mouse wheel reports
     /// `Move` without one, while finger motion continues inside an open gesture. `End`/`Cancel`
-    /// close it. A `Continuous` touchpad never sends `Start` and cannot be told from a pixel-only
+    /// close it. winit never emits a `Start` phase for a `continuous`-source device (a pointing
+    /// stick or button-based scroll, not a finger touchpad), so it cannot be told from a pixel-only
     /// wheel; see [`Self::GESTURE_TIMEOUT`] for a gesture whose `End` never arrives.
     fn is_mouse_event(&mut self, source: egui::MouseWheelSource, unit: egui::MouseWheelUnit, phase: egui::TouchPhase, time: f64) -> bool {
         match source {
