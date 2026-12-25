@@ -294,3 +294,30 @@ fn an_export_that_left_something_out_lists_it_in_an_export_report() {
     assert!(texts.iter().any(|t| t.starts_with("Text style links of layers whose font, size")), "{texts:?}");
     assert!(!texts.iter().any(|t| t == "Import report" || t == "Opened as a new document"), "{texts:?}");
 }
+
+#[test]
+fn report_finds_missing_component_frames_across_pages() {
+    use crate::panel_width_tests::control;
+    use egui::accesskit::Role;
+
+    let mut s = Session::new();
+    let page = s.ds().unwrap().page;
+    let badge = s.execute("frame.create", &json!({"width":84,"height":32,"name":"[Missing component] Badge"})).unwrap();
+    s.execute("page.add", &json!({})).unwrap();
+    s.execute("text.create", &json!({"text":"[Missing component]"})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    crate::import_report::capture(
+        &mut u.app,
+        "file.open",
+        &json!({}),
+        &json!({"warnings":["instances of components that aren't in the file show no layers (×2)"]}),
+    );
+    let button = control(&mut u, Role::Button, "Find missing components").unwrap();
+    u.button(button, true);
+    u.button(button, false);
+    let ds = u.app.session.ds().unwrap();
+    assert_eq!(ds.page, page);
+    assert_eq!(json!(ds.selection), json!([badge["id"]]));
+    assert_eq!(u.app.ui.find.as_ref().unwrap().results.len(), 1);
+    assert!(u.app.ui.import_report.is_none());
+}
