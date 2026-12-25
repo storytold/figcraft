@@ -533,9 +533,13 @@ fn control(u: &mut Ui, command: &str, params: Value) {
 /// whose undo history is full.
 #[test]
 fn a_control_read_during_an_opacity_scrub_keeps_it_one_undo_step() {
-    for (command, params, full) in
-        [("node.get", json!({"id": "BTN"}), false), ("proto.settings", json!({}), false), ("node.get", json!({"id": "BTN"}), true)]
-    {
+    for (command, params, full) in [
+        ("node.get", json!({"id": "BTN"}), false),
+        ("proto.settings", json!({}), false),
+        ("node.get", json!({"id": "BTN"}), true),
+        ("version.list", json!({}), false),
+        ("command.batch", json!({"commands": [{"command": "version.list"}]}), false),
+    ] {
         let (mut u, btn, slot) = color_action();
         if full {
             u.run("object.rename", json!({"ids": [btn], "name": "Renamed"}));
@@ -659,6 +663,47 @@ fn a_control_deletion_during_an_opacity_scrub_restores_its_selection() {
     assert_eq!(set_value(&u, btn), scrubbed);
     assert!(u.app.session.undo().unwrap());
     assert_eq!(set_value(&u, btn), json!("#11223344"));
+}
+
+/// A plugin panel's poll for changes in the middle of an opacity scrub is held back (nothing to
+/// report yet), and the drag goes on as one undo step.
+#[test]
+fn a_plugin_change_poll_during_an_opacity_scrub_waits_for_its_end() {
+    let (mut u, btn, slot) = color_action();
+    let (scrubbed, at) = start_opacity_scrub(&mut u, btn, &slot);
+    let ctx = u.ctx.clone();
+    let poll = json!({"command": "plugin.event", "params": {"id": "com.example.watch", "changes": true}});
+    let got = crate::control::handle(&mut u.app, &ctx, "engine.execute", &poll);
+    assert_eq!(got, Ok(Value::Null), "the poll waits for the scrub to end");
+    for k in 1..=3 {
+        u.frame(vec![Event::PointerMoved(at + egui::vec2(10.0 * k as f32, 0.0))]);
+    }
+    assert_ne!(set_value(&u, btn), scrubbed, "the drag goes on after the poll");
+    u.button(at + egui::vec2(30.0, 0.0), false);
+    u.frames(2, Vec::new);
+    assert!(u.app.session.undo().unwrap());
+    assert_eq!(set_value(&u, btn), json!("#11223344"), "one undo takes back the whole drag");
+}
+
+/// The picker opened with one layer selected closes once another layer is selected with it, rather
+/// than write its colour to a layer it wasn't opened on.
+#[test]
+fn selecting_more_layers_closes_a_set_variable_picker() {
+    let (mut u, btn, slot) = color_action();
+    let other = crate::present_tests::id(&u.run("shape.rectangle", json!({"x": 200, "y": 20, "width": 40, "height": 40})));
+    u.run("proto.interaction.add", json!({"id": other, "action": {"type": "setVariable", "variable": "tint", "value": "#11223344"}}));
+    u.run("select.set", json!({"ids": [btn]}));
+    crate::proto_panel::open_editor(&u.ctx, Some((btn, 0)));
+    u.ctx.data_mut(|d| d.insert_temp(egui::Id::unique(("proto_open_action", btn, 0usize)), vec![0usize]));
+    u.frames(3, Vec::new);
+    let swatch = u.ctx.read_response(field(&u, &slot, "proto_set_swatch")).expect("the colour row shows a swatch").rect;
+    click(&mut u, swatch.center());
+    u.frames(2, Vec::new);
+    assert!(u.app.ui.picker.is_some());
+    u.run("select.set", json!({"ids": [btn, other]}));
+    u.frames(2, Vec::new);
+    assert_eq!(u.app.ui.picker, None, "the picker closes with the selection it was opened for");
+    assert_eq!(set_value(&u, other), json!("#11223344"), "the other layer keeps its colour");
 }
 
 /// A control edit replaces the colour action in the middle of an opacity scrub: the rest of the

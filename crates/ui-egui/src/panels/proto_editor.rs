@@ -763,8 +763,10 @@ pub fn end_scrub_step(session: &mut figcraft_engine::Session) -> bool {
 /// front. The engine records the call as it records any: an edit is a step of its own (with the
 /// selection and page it began on), a save or a read is none. A read leaves the scrub open and one
 /// step; after anything else the scrub is the step before the call's, as if it had ended first.
-/// The scrub is settled first for history travel (undo, redo, a version preview, also in a batch),
-/// and in a file shared live, whose undo steps the session keeps, for a call that may edit.
+/// The scrub is settled first for history travel (undo, redo, showing or restoring a version, also
+/// in a batch), and in a file shared live, whose undo steps the session keeps, for a call that may
+/// edit. A plugin's poll for changes runs inside the scrub, which holds the change back until it
+/// ends; polled in a batch with other steps, the scrub ends first.
 pub fn apart_from_scrub<T>(
     session: &mut figcraft_engine::Session,
     cmd: &str,
@@ -774,9 +776,14 @@ pub fn apart_from_scrub<T>(
     use std::sync::Arc;
     let open = |d: &figcraft_engine::DocState| d.interaction.as_ref().is_some_and(|i| i.label == SCRUB_LABEL);
     let Some((uid, page)) = session.ds().ok().filter(|d| open(d)).map(|d| (d.uid, d.page)) else { return f(session) };
-    if any_step(cmd, params, &|c| matches!(c, "edit.undo" | "edit.redo") || c.starts_with("version."))
-        || session.live_doc(uid) && any_step(cmd, params, &|c| c.starts_with("file.") || figcraft_engine::find_command(c).is_none_or(|s| s.history))
-    {
+    let steps = steps_of(cmd, params);
+    let poll = |(c, p): &(&str, &Value)| *c == "plugin.event" && p["changes"] == true;
+    if steps.iter().all(poll) {
+        return f(session);
+    }
+    let travels = |(c, _): &(&str, &Value)| matches!(*c, "edit.undo" | "edit.redo" | "version.preview" | "version.exitPreview" | "version.restore");
+    let may_edit = |(c, _): &(&str, &Value)| c.starts_with("file.") || figcraft_engine::find_command(c).is_none_or(|s| s.history);
+    if steps.iter().any(|s| travels(s) || poll(s)) || session.live_doc(uid) && steps.iter().any(may_edit) {
         end_scrub_step(session);
         return f(session);
     }
@@ -803,13 +810,11 @@ pub fn apart_from_scrub<T>(
     r
 }
 
-/// Whether `cmd` (with `params`), or a step of it when it is a batch, is one `is` picks.
-fn any_step(cmd: &str, params: &Value, is: &dyn Fn(&str) -> bool) -> bool {
-    is(cmd)
-        || cmd == "command.batch"
-            && params["commands"].as_array().is_some_and(|steps| {
-                steps.iter().any(|s| s["command"].as_str().is_some_and(|c| any_step(c, s.get("params").unwrap_or(&Value::Null), is)))
-            })
+/// The commands `cmd` (with `params`) runs, with their params: the steps of a batch, nested
+/// batches included; any other command itself.
+fn steps_of<'a>(cmd: &'a str, params: &'a Value) -> Vec<(&'a str, &'a Value)> {
+    let Some(steps) = params["commands"].as_array().filter(|_| cmd == "command.batch") else { return vec![(cmd, params)] };
+    steps.iter().filter_map(|s| Some((s["command"].as_str()?, &s["params"]))).flat_map(|(c, p)| steps_of(c, p)).collect()
 }
 
 /// The fixed colour the set variable action at `slot` gives its colour variable (the variable's

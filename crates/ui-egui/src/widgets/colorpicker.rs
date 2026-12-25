@@ -368,32 +368,35 @@ fn set_variable_layer(app: &FigApp, target: &PickerTarget) -> Option<std::sync::
 /// After the picker or a set variable colour row wrote a value: the layer as it is now is the one
 /// an open set variable value's picker edits.
 pub(crate) fn rebase_set_variable(app: &mut FigApp) {
-    if let Some((target, _)) = app.ui.picker_layer.take() {
-        app.ui.picker_layer = set_variable_layer(app, &target).map(|layer| (target, layer));
+    if let Some((target, _, selection)) = app.ui.picker_layer.take() {
+        app.ui.picker_layer = set_variable_layer(app, &target).map(|layer| (target, layer, selection));
     }
 }
 
-/// Tie a set variable value's picker, just opened from its swatch, to the file, page and layer it
-/// was opened on, before a shortcut later in the frame can switch files.
+/// Tie a set variable value's picker, just opened from its swatch, to the file, page, layer and
+/// selection it was opened on, before a shortcut later in the frame can switch files.
 pub(crate) fn bind_set_variable(app: &mut FigApp) {
     let Some(target @ PickerTarget::SetVariableValue { .. }) = app.ui.picker.clone() else { return };
     let Ok(ds) = app.session.ds() else { return };
     app.ui.picker_context = Some((target.clone(), ds.uid, ds.page, true));
-    app.ui.picker_layer = set_variable_layer(app, &target).map(|layer| (target, layer));
+    let selection = app.session.selection();
+    app.ui.picker_layer = set_variable_layer(app, &target).map(|layer| (target, layer, selection));
 }
 
 /// Whether a set variable value's layer was edited other than by the picker's or a colour row's
-/// own writes since its picker opened: an undo, a redo, a removal or a control call may have put
-/// another interaction or action where it points, however like the first, even while the picker
-/// was out of view. The picker then closes rather than edit whatever has that place now. A picker
-/// opened some other way starts from what it finds.
+/// own writes since its picker opened, or the selection it writes to changed: an undo, a redo, a
+/// removal or a control call may have put another interaction or action where it points, however
+/// like the first, even while the picker was out of view, and more layers selected would take its
+/// edits too. The picker then closes rather than edit what it wasn't opened on. A picker opened
+/// some other way starts from what it finds.
 fn set_variable_moved(app: &mut FigApp, target: &PickerTarget) -> bool {
     let Some(layer) = set_variable_layer(app, target) else { return true };
+    let selection = app.session.selection();
     match &app.ui.picker_layer {
         // The record holds the layer, so an edit can't change it in place: it makes a new copy.
-        Some((t, before)) if t == target => !std::sync::Arc::ptr_eq(before, &layer),
+        Some((t, before, opened)) if t == target => !std::sync::Arc::ptr_eq(before, &layer) || !same_layers(opened, &selection),
         _ => {
-            app.ui.picker_layer = Some((target.clone(), layer));
+            app.ui.picker_layer = Some((target.clone(), layer, selection));
             false
         }
     }

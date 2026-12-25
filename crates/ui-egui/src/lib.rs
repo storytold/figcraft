@@ -805,9 +805,10 @@ pub struct UiState {
     pub picker: Option<colorpicker::PickerTarget>,
     /// The picker target and document/page it belongs to, for safe retargeting across tabs.
     pub(crate) picker_context: Option<(colorpicker::PickerTarget, u64, NodeId, bool)>,
-    /// A set variable value's picker: its target and its layer as the picker or the value's row
-    /// last left it, until the picker closes. Held, so any other edit gives the layer a new copy.
-    pub(crate) picker_layer: Option<(colorpicker::PickerTarget, std::sync::Arc<figcraft_doc::Node>)>,
+    /// A set variable value's picker: its target, its layer as the picker or the value's row last
+    /// left it, and the layers selected when it opened, until it closes. The layer is held, so any
+    /// other edit gives it a new copy.
+    pub(crate) picker_layer: Option<(colorpicker::PickerTarget, std::sync::Arc<figcraft_doc::Node>, Vec<NodeId>)>,
     /// Crop mode (`image.crop`): the layer and the index of the image fill whose crop handles
     /// show on the canvas until Enter, Escape or a click outside the image.
     pub crop: Option<(NodeId, usize)>,
