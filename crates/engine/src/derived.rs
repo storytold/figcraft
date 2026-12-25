@@ -1,3 +1,5 @@
+use figcraft_doc::Style;
+
 use super::{Arc, BTreeSet, Document, Node, NodeId, board, cmd, components, measure, style_vars};
 
 /// Nodes added or modified since `before`, using `Document::changed_ids` so shared B-tree
@@ -52,7 +54,10 @@ pub fn normalize(doc: &mut Document, before: &Document) {
     cmd::styles::apply_bindings_to(doc, scope.as_ref());
     style_vars::refresh(doc, Some(before), scope.as_ref());
     if doc.styles != before.styles {
-        let changed_styles: Vec<String> = doc.styles.iter().filter(|s| !before.styles.contains(s)).map(|s| s.id.clone()).collect();
+        // A new name or description alone changes no layer (one may show values of its own, as an
+        // import resolves them at the layer's size).
+        let same_values = |s: &Style| before.style(&s.id).is_some_and(|b| b.kind == s.kind && b.bound == s.bound);
+        let changed_styles: Vec<String> = doc.styles.iter().filter(|s| !same_values(s)).map(|s| s.id.clone()).collect();
         for sid in changed_styles {
             cmd::styles::propagate_style(doc, &sid, before.style(&sid));
         }
