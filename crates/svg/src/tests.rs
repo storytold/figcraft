@@ -768,7 +768,7 @@ fn live_text_draws_the_hyphen_of_a_broken_soft_hyphen() {
             text.runs.push(StyleRun { start: 0, end: 3, style });
             text.normalize();
         }
-        let id = d.create(page, NodeKind::Text(text.into()), "Text", 0.0, 0.0, 135.0, 80.0).unwrap();
+        let id = d.create(page, NodeKind::Text(text.into()), "Text", 0.0, 0.0, 170.0, 80.0).unwrap();
         d.get_mut(id).unwrap().fills = vec![Paint::solid(Color::BLACK)];
         let svg = export_svg(&d, &[id], &SvgOptions { outline_text: false, ..SvgOptions::default() }).unwrap();
         assert!(!svg.contains('\u{AD}'), "{svg}");
