@@ -70,3 +70,29 @@ fn an_instance_of_a_library_component_keeps_its_key_and_values() {
     assert!(warnings.iter().any(|w| w.contains("aren't in the file")), "{warnings:?}");
     assert!(warnings.iter().any(|w| w.contains("keep their component's key")), "{warnings:?}");
 }
+
+#[test]
+fn only_numeric_layer_ids_under_their_own_keyed_instance_are_kept() {
+    let v = file(
+        json!([
+            {"id": "5:1", "name": "Outer", "type": "INSTANCE", "componentId": "9:1", "children": [
+                {"id": "I5:1;2:2", "name": "Icon", "type": "INSTANCE", "componentId": "9:2", "children": [
+                    {"id": "I5:1;2:2;1:3", "name": "Shape", "type": "RECTANGLE"},
+                    {"id": "I5:1;1:4", "name": "Wrong owner", "type": "RECTANGLE"}
+                ]},
+                {"id": "I5:1;bad", "name": "Invalid", "type": "TEXT"},
+                {"id": format!("I5:1;1:{}", "9".repeat(90)), "name": "Too long", "type": "TEXT"}
+            ]},
+            {"id": "I5:1;2:7", "name": "Outside", "type": "TEXT"}
+        ]),
+        json!({"9:1": {"key": "outer"}, "9:2": {"key": "icon"}}),
+        json!({}),
+    );
+    let (doc, _) = import(&v, &no_images).unwrap();
+    let local = |name| named(&doc, name).plugin_data.get(figcraft_doc::FIGMA_LIBRARY_LAYER).map(String::as_str);
+    assert_eq!(local("Icon"), Some("2:2"));
+    assert_eq!(local("Shape"), Some("1:3"));
+    for name in ["Wrong owner", "Invalid", "Too long", "Outside"] {
+        assert_eq!(local(name), None, "{name}");
+    }
+}

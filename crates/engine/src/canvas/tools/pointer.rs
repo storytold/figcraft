@@ -200,10 +200,11 @@ impl Session {
             self.settle_click()?;
         }
         // A held button sends the same move every frame: running the gesture again would only
-        // rebuild the same preview (a new document, and a canvas render, every frame).
-        if ev.kind != PointerKind::Move {
+        // rebuild the same preview (a new document, and a canvas render, every frame). The release
+        // reads the last move to tell whether it lands elsewhere (`up`).
+        if !matches!(ev.kind, PointerKind::Move | PointerKind::Up) {
             self.tool.last_move = None;
-        } else if self.tool.busy() {
+        } else if ev.kind == PointerKind::Move && self.tool.busy() {
             // A marker or highlighter stroke that rested long enough goes on: the rest makes a shape.
             if self.tool.last_move.as_ref() == Some(ev) && !self.ink_hold_due() {
                 return Ok(());
@@ -252,6 +253,10 @@ impl Session {
                 ToolId::Document => self.document_down(ev),
                 ToolId::Pen => self.pen_down(ev),
                 ToolId::Pencil => {
+                    // Cmd/Ctrl-click on a stroke picks up its style instead of drawing.
+                    if ev.cmd && self.pencil_pick_up(ev)? {
+                        return Ok(());
+                    }
                     // The preview draws in the colour the stroke will have (#1741).
                     self.tool.overlay.pen_color = self.pencil_color_at(ev.p()).ok();
                     self.tool.gesture = Gesture::Pencil { points: vec![ev.p()], pressure: vec![ev.pressure] };

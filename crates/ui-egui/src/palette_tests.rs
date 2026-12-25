@@ -381,6 +381,80 @@ fn the_assets_search_places_an_enabled_librarys_component() {
     let _ = std::fs::remove_file(path);
 }
 
+/// With one instance selected away from the view's centre, confirming another local component in
+/// the Assets search with Option (macOS) or Ctrl held swaps that instance in place: same layer,
+/// same place, no new layer, one undo restores it. A plain Enter still inserts a new instance.
+#[test]
+fn a_modifier_confirm_swaps_the_selected_instance() {
+    use figcraft_doc::NodeKind;
+    let mut u = Ui::new(Session::new());
+    let s = &mut u.app.session;
+    let mut component = |name: &str, x: i32| {
+        let f = s.execute("frame.create", &json!({"x": x, "y": 0, "width": 40, "height": 40, "name": name})).unwrap();
+        s.execute("component.create", &json!({"ids": [f["id"]]})).unwrap()["id"].as_u64().unwrap()
+    };
+    let (alpha, beta) = (component("Alpha", 0), component("Beta", 100));
+    let inst = figcraft_doc::NodeId(s.execute("instance.place", &json!({"component": alpha, "x": 3000, "y": 3000})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [inst.0]})).unwrap();
+    let state = |u: &Ui| {
+        let doc = u.app.session.doc().unwrap();
+        let n = doc.node(inst).unwrap();
+        let main = match n.kind {
+            NodeKind::Instance { component, .. } => component.0,
+            _ => panic!("not an instance"),
+        };
+        (main, doc.subtree(u.app.session.page().unwrap()).len(), doc.world_bounds(inst))
+    };
+    let (main0, count0, at0) = state(&u);
+    assert_eq!(main0, alpha);
+    let confirm = |u: &mut Ui, modifiers: Modifiers| {
+        // Keyboard only: the Actions shortcut opens the palette on All, Tab moves to Assets.
+        crate::shortcuts_tests::press(u, Key::K, Modifiers::COMMAND);
+        u.frame(vec![]);
+        assert!(u.app.ui.palette.is_some() && u.app.ui.palette_tab == crate::menus::PaletteTab::All, "the Actions shortcut opens the palette");
+        crate::shortcuts_tests::press(u, Key::Tab, Modifiers::NONE);
+        assert!(u.app.ui.palette_tab == crate::menus::PaletteTab::Assets, "Tab moves forward");
+        crate::shortcuts_tests::press(u, Key::Tab, Modifiers::SHIFT);
+        assert!(u.app.ui.palette_tab == crate::menus::PaletteTab::All, "Shift+Tab moves back");
+        // Typed straight after Tab, in the same frame: the search field still has the keys.
+        let tab = |pressed| Event::Key { key: Key::Tab, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        u.frame(vec![tab(true), tab(false), Event::Text("beta".into())]);
+        u.frame(vec![]);
+        assert!(u.app.ui.palette_tab == crate::menus::PaletteTab::Assets, "Tab moves to the Assets tab");
+        assert_eq!(u.app.ui.palette.as_deref(), Some("beta"), "the search field takes what is typed after Tab");
+        let k = |pressed| Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers };
+        // The modifier is let go later in the same frame: the press's own modifiers count.
+        u.frame_with(vec![k(true), k(false), Event::ModifiersChanged(Modifiers::NONE)], modifiers);
+        // The closed field lets go of the keyboard over the next two frames, as an idle app repaints.
+        u.frame(vec![]);
+        u.frame(vec![]);
+        assert!(u.app.ui.palette.is_none(), "confirming closes the palette");
+    };
+    let swap =
+        if crate::shortcuts::platform() == figcraft_engine::keymap::Platform::Mac { Modifiers::ALT } else { Modifiers::CTRL | Modifiers::COMMAND };
+    confirm(&mut u, swap);
+    let (main1, count1, at1) = state(&u);
+    assert_eq!(main1, beta, "the selected instance now uses the chosen component");
+    assert_eq!(count1, count0, "no layer is added");
+    assert_eq!(at1.map(|b| b.origin()), at0.map(|b| b.origin()), "it stays where it was");
+    u.app.session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(state(&u).0, alpha, "one undo restores the original component");
+
+    confirm(&mut u, Modifiers::NONE);
+    let (main2, count2, _) = state(&u);
+    assert_eq!(main2, alpha, "a plain Enter leaves the selected instance alone");
+    assert!(count2 > count0, "and inserts a new instance");
+
+    // Dev Mode only inspects: the swap is refused with its notice and nothing is inserted instead.
+    u.app.session.execute("select.set", &json!({"ids": [inst.0]})).unwrap();
+    u.app.ui.right_tab = crate::RightTab::Inspect;
+    confirm(&mut u, swap);
+    let (main3, count3, _) = state(&u);
+    assert_eq!(main3, alpha, "Dev Mode keeps the instance's component");
+    assert_eq!(count3, count2, "and adds no layer");
+    assert!(u.app.ui.toast.as_ref().is_some_and(|(m, _)| m.contains("Shift+D")), "the Dev Mode notice explains why");
+}
+
 /// The built-in UI kit is offered by the Assets search only while it is enabled for the file.
 #[test]
 fn the_assets_search_offers_the_built_in_kit_only_while_enabled() {

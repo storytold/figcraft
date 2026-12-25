@@ -31,7 +31,7 @@ pub(super) struct Sources<'a> {
     rejected: usize,
 }
 
-fn guid(s: &str) -> bool {
+pub(super) fn guid(s: &str) -> bool {
     let Some((session, local)) = s.split_once(':') else { return false };
     s.len() <= 41
         && [session, local].into_iter().all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()) && part.parse::<u64>().is_ok())
