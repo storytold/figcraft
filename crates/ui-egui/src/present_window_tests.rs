@@ -276,6 +276,27 @@ fn the_window_changes_its_own_files_device_while_another_file_is_in_front() {
     assert!(!presenting(&u));
 }
 
+/// A device change its file refuses (an earlier version is on the canvas) says why in the window,
+/// which may cover the editor, in the UI language; the notifications keep the engine's English.
+#[test]
+fn a_refused_device_change_says_why_in_the_window() {
+    let (mut u, a, ..) = setup();
+    u.run("file.saveVersion", json!({"name": "Before"}));
+    u.run("version.preview", json!({"index": 0}));
+    let second = Second::install(&u);
+    u.run("proto.present", json!({"window": true, "start": a}));
+    second.frame(&mut u, vec![]);
+    let err = u.app.session.execute("proto.settings", &json!({"device": "iPhone 17", "responsive": true})).unwrap_err();
+    let shown = crate::i18n::engine_error(&err);
+    second.click_label(&mut u, "iPhone 16");
+    second.click_label(&mut u, "iPhone 17  402×874");
+    second.frame(&mut u, vec![]);
+    assert!(second.painted(&shown).is_some(), "the window says why: {shown:?}");
+    assert!(u.app.ui.toast.is_none(), "the editor's window has no toast to show");
+    assert!(painted_maybe(&mut u, &shown).is_none());
+    assert_eq!(u.app.inspect()["notices"]["items"][0]["text"], json!(err.to_string()));
+}
+
 #[test]
 fn the_windows_settings_leave_the_editors_page_and_selection_on_another_page_alone() {
     let (mut u, second, a, ..) = in_window();

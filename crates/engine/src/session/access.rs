@@ -19,6 +19,11 @@ impl Session {
         )
     }
 
+    /// The file in front (a branch tab: its main file) is one its page keeps ([`DocState::hosted`]).
+    pub fn front_is_hosted(&self) -> bool {
+        self.docs.get(crate::branches::file_tab(self)).is_some_and(|d| d.hosted)
+    }
+
     /// Lets the UI distinguish explicit file selection from temporary request routing.
     pub fn document_selection_revision(&self) -> u64 {
         self.document_selection_revision
@@ -105,7 +110,7 @@ impl Session {
         ds.revision += 1;
         // A table cell picked with a click lasts only while the selection stays put.
         if moved {
-            self.tool.table_cell = None;
+            self.tool.table_pick = Default::default();
             // Selecting something else on the canvas (no command runs) ends the way back too.
             self.drop_return_point_on_reselect();
         }

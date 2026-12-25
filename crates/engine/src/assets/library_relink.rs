@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use figcraft_doc::{Document, FIGMA_MAIN_KEY, FIGMA_MAIN_PROPS, NodeId, NodeKind, PropDef, PublishedLibrary};
+use figcraft_doc::{Document, FIGMA_LIBRARY_LAYER, FIGMA_MAIN_KEY, FIGMA_MAIN_PROPS, NodeId, NodeKind, PropDef, PublishedLibrary};
 use serde_json::Value;
 
 use crate::Result;
@@ -59,12 +59,34 @@ fn own_layers(doc: &Document, root: NodeId) -> Vec<&figcraft_doc::Node> {
     own
 }
 
+/// A layer may have been renamed or moved. Pair unique REST layer ids within this component
+/// only. A nested instance belongs to this main, but its children belong to its own main.
+fn library_layers(doc: &Document, frame: NodeId, main: NodeId) -> BTreeMap<NodeId, NodeId> {
+    if !doc.node(frame).is_some_and(|n| n.plugin_data.contains_key(FIGMA_MAIN_KEY)) {
+        return BTreeMap::new();
+    }
+    let unique = |root| {
+        let mut ids = BTreeMap::new();
+        for n in own_layers(doc, root) {
+            if let Some(key) = n.plugin_data.get(FIGMA_LIBRARY_LAYER) {
+                ids.entry(key).and_modify(|id| *id = None).or_insert(Some(n.id));
+            }
+        }
+        ids
+    };
+    let copies = unique(frame);
+    if copies.is_empty() {
+        return BTreeMap::new();
+    }
+    unique(main).into_iter().filter_map(|(key, source)| Some((source?, copies.get(key).copied().flatten()?))).collect()
+}
+
 /// The property values frame `frame` kept ([`FIGMA_MAIN_PROPS`]) that main `main` defines, named
 /// as `main` names them: the same name, else the one property whose name without its `#id` suffix
 /// is the same. A text or boolean value is read from the frame's layer bound to the property (else
 /// the one at the place of the main's bound layer), when the frame still has it, so an edit made
 /// after the import stays, also for a property the import kept no value of.
-fn props_for(doc: &Document, frame: NodeId, main: NodeId) -> BTreeMap<String, Value> {
+fn props_for(doc: &Document, frame: NodeId, main: NodeId, copies: &BTreeMap<NodeId, NodeId>) -> BTreeMap<String, Value> {
     let Some(NodeKind::Component { props: defs, .. }) = doc.node(main).map(|n| &n.kind) else { return BTreeMap::new() };
     let kept = doc.node(frame).and_then(|n| n.plugin_data.get(FIGMA_MAIN_PROPS)).and_then(|s| serde_json::from_str::<Value>(s).ok());
     let kept = match kept {
@@ -89,7 +111,7 @@ fn props_for(doc: &Document, frame: NodeId, main: NodeId) -> BTreeMap<String, Va
         own.iter().find_map(|l| l.prop_refs.iter().find(|(_, p)| names(p)).and_then(|(f, _)| value(f, l))).or_else(|| {
             mains.iter().find_map(|(m, path)| {
                 let field = doc.node(*m)?.prop_refs.iter().find(|(_, p)| *p == prop)?.0.as_str();
-                value(field, doc.node(*frame_at.get(path)?)?)
+                value(field, doc.node(*copies.get(m).or_else(|| frame_at.get(path))?)?)
             })
         })
     };
@@ -135,13 +157,19 @@ pub fn matches(doc: &Document, lib: &PublishedLibrary) -> Vec<(NodeId, NodeId)> 
 /// Make each frame of `found` ([`matches`]) an instance of its component of `lib`, copying those
 /// components into the library store. Returns how many frames it linked.
 pub fn relink(doc: &mut Document, lib: &PublishedLibrary, found: Vec<(NodeId, NodeId)>) -> Result<usize> {
+    relink_with(doc, lib, found, true)
+}
+
+/// Standalone callers need the copies of local components updated here. In a session, let
+/// normalization do that after the guards have checked the authored changes.
+pub(crate) fn relink_with(doc: &mut Document, lib: &PublishedLibrary, found: Vec<(NodeId, NodeId)>, sync_followers: bool) -> Result<usize> {
     if found.is_empty() {
         return Ok(0);
     }
     let wanted: Vec<NodeId> = found.iter().map(|(_, c)| *c).collect::<BTreeSet<_>>().into_iter().collect();
     let map = import(doc, lib, &wanted, false)?;
     let pairs = found.into_iter().filter_map(|(frame, c)| Some((frame, *map.get(&c)?))).collect();
-    Ok(link_local(doc, pairs, true))
+    Ok(link_local(doc, pairs, sync_followers))
 }
 
 /// Resolve frames and previously unlinked instances against genuine definitions in this document.
@@ -149,9 +177,10 @@ pub(super) fn link_local(doc: &mut Document, pairs: Vec<(NodeId, NodeId)>, sync_
     let mut linked = BTreeSet::new();
     let mut graph = crate::components::RelinkGraph::default();
     for (frame, main) in pairs {
+        let copies = library_layers(doc, frame, main);
         let props = match doc.node(frame).map(|n| &n.kind) {
             Some(NodeKind::Instance { props, .. }) => props.clone(),
-            _ => props_for(doc, frame, main),
+            _ => props_for(doc, frame, main, &copies),
         };
         if !graph.accept(doc, frame, main, &props) {
             continue;
@@ -165,6 +194,12 @@ pub(super) fn link_local(doc: &mut Document, pairs: Vec<(NodeId, NodeId)>, sync_
             n.plugin_data.remove(FIGMA_MAIN_KEY);
         }
         n.plugin_data.remove(FIGMA_MAIN_PROPS);
+        // Rebase validates these sources and computes overrides before synchronising the main.
+        for (source, copy) in copies {
+            if let Some(child) = doc.node_mut(copy) {
+                child.source.get_or_insert(source);
+            }
+        }
         linked.insert(frame);
     }
     // Innermost first, so outer instances settle last (as when a file is opened).
@@ -180,7 +215,7 @@ pub(super) fn link_local(doc: &mut Document, pairs: Vec<(NodeId, NodeId)>, sync_
     for i in &outer {
         sync_instance(doc, *i);
     }
-    // Design paste runs inside a regular edit. Normalization propagates authored changes
+    // Design paste and the relink command run inside a regular edit. Normalization propagates authored changes
     // into existing followers after the instance structure guard.
     if !sync_followers {
         return linked.len();

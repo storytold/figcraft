@@ -527,8 +527,9 @@ pub(crate) fn library_page(cx: &mut Cx, masters: &[Value]) -> Value {
             f.insert("y".into(), json!(0.0));
         }
         x += w + 100.0;
-        if let Some(node) = component(cx, &placed, Affine::IDENTITY, 0, true) {
-            kids.push(node);
+        // Bordered as a page's own masters are (see `tree::children`).
+        if let Some(Value::Object(node)) = component(cx, &placed, Affine::IDENTITY, 0, true) {
+            kids.push(Value::Object(super::tree::bordered(cx, node)));
         }
     }
     let mut page = JsonMap::new();

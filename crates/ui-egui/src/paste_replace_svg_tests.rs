@@ -65,3 +65,17 @@ fn a_clipboard_that_cant_be_read_replaces_nothing_and_says_so() {
     assert!(app.session.doc().unwrap().node(chosen).is_some(), "not replaced with our older copy");
     assert!(app.ui.toast.is_some(), "the user is told");
 }
+
+#[test]
+fn what_the_svg_import_left_out_is_reported_after_the_replace() {
+    // A rotated repeating pattern can't be placed: the import notes it, and the replace shows the note.
+    let pattern = r#"<pattern id="p" patternUnits="userSpaceOnUse" width="10" height="10" patternTransform="rotate(30)">"#;
+    let open = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">"#;
+    let svg = format!(r##"{open}<defs>{pattern}<rect width="5" height="5"/></pattern></defs><rect width="100" height="100" fill="url(#p)"/></svg>"##);
+    let (mut app, answer, chosen, _) = asked();
+    assert!(app.ui.import_report.is_none());
+    *answer.borrow_mut() = Some(Ok(Some(svg)));
+    app.poll_dialog(&egui::Context::default());
+    assert!(app.session.doc().unwrap().node(chosen).is_none(), "the SVG replaced the layer");
+    assert!(app.ui.import_report.is_some(), "the omitted fill is reported");
+}

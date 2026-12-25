@@ -116,14 +116,14 @@ pub fn rail(app: &mut FigApp, ui: &mut Ui) -> bool {
     let mut items = vec![
         (Icon::Page, tr("File"), Some(LeftTab::File)),
         (Icon::Assets, tr("Assets"), Some(LeftTab::Assets)),
-        (Icon::Styles, tr("Variables"), None),
+        (Icon::Variable, tr("Variables"), None),
     ];
     // The Agent sits with the file tabs on the desktop: it takes the whole panel while it is open.
     #[cfg(not(target_arch = "wasm32"))]
-    items.insert(2, (Icon::Comment, tr("Agent"), Some(LeftTab::Agent)));
+    items.insert(2, (Icon::Agent, tr("Agent"), Some(LeftTab::Agent)));
     // Icon libraries are downloaded, so the browser build has none.
     #[cfg(not(target_arch = "wasm32"))]
-    items.insert(2, (Icon::Star, tr("Icons"), Some(LeftTab::Icons)));
+    items.insert(2, (Icon::IconLibrary, tr("Icons"), Some(LeftTab::Icons)));
     // More shapes, on boards: their shape sets.
     if app.session.doc().is_ok_and(figcraft_engine::board::is_board) {
         items.push((Icon::Polygon, tr("Shapes"), Some(LeftTab::Shapes)));
@@ -226,7 +226,8 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
             // Dev Mode only inspects: the header shows the file name as a label, and a click
             // refuses the rename with the same message as File ▸ Rename, instead of opening an
             // editor whose commit would be refused (gaps #16).
-            let editable = !(app.ui.right_tab == crate::RightTab::Inspect && !figcraft_engine::devinspect::dev_mode_allows("file.rename"));
+            let editable = !(app.ui.right_tab == crate::RightTab::Inspect && !figcraft_engine::devinspect::dev_mode_allows("file.rename"))
+                && !crate::menus::hosted_refuses(app, "file.rename");
             if editable {
                 if let (Some(new), _) = crate::widgets::rename_field(ui, Id::unique("filename"), &name, nr, semibold(13.0), start)
                     && !crate::menus::dev_mode_refuses(app, "file.rename")
@@ -242,8 +243,8 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
                 if shown != name {
                     resp = resp.on_hover_text(&name);
                 }
-                if resp.clicked() {
-                    crate::menus::dev_mode_refuses(app, "file.rename");
+                if resp.clicked() && !crate::menus::dev_mode_refuses(app, "file.rename") {
+                    crate::menus::invoke(app, "file.rename");
                 }
             }
         }

@@ -111,9 +111,9 @@ pub(super) fn layout(p: &mut Presenter, area: Rect, chrome: Chrome, ppp: f32) ->
     let fills = settings.responsive && device.is_none();
     let whole_area = (f64::from(area.width().round()), f64::from(area.height().round()));
     p.respond_to(settings.responsive.then(|| device.map_or(whole_area, |d| (d.width, d.height))));
-    // The frame at its own size (the display copy is sized to its screen), and whether it has
-    // layers that keep to its screen as it scrolls.
-    let base = p.doc.as_ref()?;
+    // The frame at its own (animated) size (the display copy is sized to its screen), and whether
+    // it has layers that keep to its screen as it scrolls.
+    let base = p.base()?;
     let frame = base.world_bounds(p.current)?;
     let pins = base
         .node(p.current)

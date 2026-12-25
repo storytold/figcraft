@@ -122,6 +122,17 @@ fn pixel_preview(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"on": v.pixel_preview, "scale": v.pixel_scale}))
 }
 
+/// Fit the page unless the caller prefers a selection and there is one to fit.
+fn zoom_fit(s: &mut Session, prefer_selection: bool) -> Result<Value> {
+    let ds = s.ds_mut()?;
+    if !(prefer_selection && ds.zoom_to_selection())
+        && let Some(bounds) = ds.doc.page_content_bounds(ds.page)
+    {
+        ds.view.fit(bounds, 256.0);
+    }
+    Ok(json!({"zoom": ds.view.zoom}))
+}
+
 /// Zoom the active document to `z` about the view's centre, keeping that point in place.
 fn zoom_to(s: &mut Session, z: f64) -> Result<Value> {
     let v = view(s)?;
@@ -406,13 +417,8 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("view.zoom100", "Zoom to 100%", "{}", false, |s, _| zoom_to(s, 1.0)),
         spec!("view.zoom50", "Zoom to 50%", "{}", false, |s, _| zoom_to(s, 0.5)),
         spec!("view.zoom200", "Zoom to 200%", "{}", false, |s, _| zoom_to(s, 2.0)),
-        spec!("view.zoomFit", "Zoom to fit", "{}", false, |s, _| {
-            let ds = s.ds_mut()?;
-            if let Some(b) = ds.doc.page_content_bounds(ds.page) {
-                ds.view.fit(b, 256.0);
-            }
-            Ok(json!({"zoom": ds.view.zoom}))
-        }),
+        spec!("view.zoomFit", "Zoom to fit", "{}", false, |s, _| zoom_fit(s, false)),
+        spec!("view.zoomSelectionOrFit", "Zoom to selection or fit", "{}", false, |s, _| zoom_fit(s, true)),
         spec!("view.zoomSelection", "Zoom to selection", "{}", false, |s, _| {
             let ds = s.ds_mut()?;
             ds.zoom_to_selection();

@@ -102,6 +102,20 @@ fn number_keys_set_opacity_and_two_quick_digits_an_exact_percentage() {
 }
 
 #[test]
+fn shift_three_zooms_to_selection_or_fits_the_page() {
+    let (mut u, _, b) = setup();
+    u.app.run("select.set", json!({"ids": [b]}));
+    press(&mut u, Key::Num3, Modifiers::SHIFT);
+    let selected = zoom(&u);
+    u.app.run("select.none", json!({}));
+    press(&mut u, Key::Num3, Modifiers::SHIFT);
+    let page = zoom(&u);
+    assert!(page < selected);
+    press(&mut u, Key::Num1, Modifiers::SHIFT);
+    assert_eq!(zoom(&u), page);
+}
+
+#[test]
 fn shift_digits_zoom() {
     let (mut u, _, b) = setup();
     u.app.run("view.set", json!({"zoom": 0.5}));

@@ -389,6 +389,83 @@ fn following_shows_their_viewport_and_page() {
     assert_eq!(s.execute("collab.follow", &json!({})).unwrap()["follow"], serde_json::Value::Null);
 }
 
+/// Following a person to another page ends the text being edited there and then: the typing goes
+/// out as a step of its own, and edits coming in are taken in (#3925).
+#[test]
+fn following_a_person_to_another_page_ends_the_text_being_edited() {
+    let (mut s, script) = session();
+    s.execute("collab.host", &json!({})).unwrap();
+    let t = s.execute("text.create", &json!({"text": "Hello", "x": 0, "y": 0})).unwrap()["id"].as_u64().map(NodeId).unwrap();
+    let first = s.page().unwrap();
+    let second = s.execute("page.add", &json!({"name": "Two"})).unwrap()["id"].as_u64().map(NodeId).unwrap();
+    s.execute("page.select", &json!({"id": first.0})).unwrap();
+    push(&script, vec![Event::PeerJoined(peer(5, "Ada")), Event::Presence(5, viewport(first, 0.0, 0.0, 600.0, 400.0))]);
+    s.live_poll();
+    let (mut server, me, welcome) = serve(s.doc().unwrap());
+    push(&script, vec![welcome]);
+    s.live_poll();
+    s.execute("collab.follow", &json!({"client": 5})).unwrap();
+    let steps = s.undo_depth().0;
+    crate::textedit::begin(&mut s, t, Some(5), false).unwrap();
+    crate::textedit::insert(&mut s, "!").unwrap();
+    push(&script, vec![Event::Presence(5, viewport(second, 0.0, 0.0, 600.0, 400.0))]);
+    s.live_poll();
+    let ds = s.ds().unwrap();
+    assert_eq!(ds.page, second, "followed there");
+    assert!(ds.text_edit.is_none() && ds.interaction.is_none(), "editing ended with its page");
+    assert_eq!(s.undo_depth().0, steps + 1, "the typing is a step");
+    let echoed = relay(&script, &mut server, me);
+    push(&script, echoed);
+    s.live_poll();
+    let typed = |d: &Document| d.node(t).and_then(|n| n.kind.text().map(|d| d.characters.clone()));
+    assert_eq!(typed(server.document()).as_deref(), Some("Hello!"), "the typing went out");
+    // Someone renames the text: it comes in.
+    let ClientMsg::Hello(h) = Client::hello("f", "", "Bo", "") else { panic!("no hello") };
+    let (bo, outs) = server.join(h).unwrap();
+    let Some(Outgoing::To(_, w)) = outs.into_iter().next() else { panic!("no welcome") };
+    let mut client = Client::join(w).unwrap();
+    let mut d = client.document().clone();
+    d.node_mut(t).unwrap().name = "Bo's".into();
+    let m = client.edit(&d).unwrap().unwrap();
+    let incoming =
+        server.receive(bo, m).into_iter().filter_map(|o| if let Outgoing::All(m @ ServerMsg::Changes(_)) = o { Some(Event::Sync(m)) } else { None });
+    push(&script, incoming.collect());
+    s.live_poll();
+    assert_eq!(s.doc().unwrap().node(t).unwrap().name, "Bo's");
+    assert_eq!(typed(s.doc().unwrap()).as_deref(), Some("Hello!"));
+}
+
+/// Text put on a path and left empty by following a person to another page gives the path back,
+/// with no undo step, as ending the edit does (#3925).
+#[test]
+fn following_a_person_away_from_text_left_empty_on_a_path_puts_the_path_back() {
+    let (mut s, script) = session();
+    s.execute("collab.host", &json!({})).unwrap();
+    let v = s.execute("vector.create", &json!({"path": "M0 0 L200 0", "x": 40, "y": 100})).unwrap()["id"].as_u64().map(NodeId).unwrap();
+    let first = s.page().unwrap();
+    let second = s.execute("page.add", &json!({"name": "Two"})).unwrap()["id"].as_u64().map(NodeId).unwrap();
+    s.execute("page.select", &json!({"id": first.0})).unwrap();
+    push(&script, vec![Event::PeerJoined(peer(5, "Ada")), Event::Presence(5, viewport(first, 0.0, 0.0, 600.0, 400.0))]);
+    s.live_poll();
+    let (_server, _me, welcome) = serve(s.doc().unwrap());
+    push(&script, vec![welcome]);
+    s.live_poll();
+    s.execute("collab.follow", &json!({"client": 5})).unwrap();
+    let (before, steps) = (s.doc().unwrap().clone(), s.undo_depth().0);
+    s.set_tool(crate::tools::ToolId::TextOnPath);
+    for kind in [crate::tools::PointerKind::Down, crate::tools::PointerKind::Up] {
+        s.pointer(&crate::tools::PointerEvent::at(kind, 90.0, 103.0, 1.0)).unwrap();
+    }
+    assert!(s.ds().unwrap().text_edit.is_some() && s.doc().unwrap().node(v).is_none(), "the text took the path's place");
+    push(&script, vec![Event::Presence(5, viewport(second, 0.0, 0.0, 600.0, 400.0))]);
+    s.live_poll();
+    let ds = s.ds().unwrap();
+    assert_eq!(ds.page, second, "followed there");
+    assert!(ds.text_edit.is_none() && ds.interaction.is_none(), "editing ended with its page");
+    assert!(*s.doc().unwrap() == before, "the path is back as it was");
+    assert_eq!(s.undo_depth().0, steps, "no undo step");
+}
+
 /// #3148: one view follows a person or an AI agent, never both.
 #[test]
 fn following_a_person_and_following_an_agent_take_over_from_each_other() {

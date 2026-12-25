@@ -1,11 +1,13 @@
 //! Link cards (#2205): a web address on a board as a card ([`BoardItem::Link`]) showing the page's
 //! title and site, and its picture once a preview is read. `board.link` makes the card from the
 //! address alone, so it works offline; `board.linkPreview` reads the page through the session's
-//! network link ([`NetRequest::Web`]) and fills the card in. Without the network (the browser
+//! network link ([`NetRequest::Web`]) and fills the card in: its title, a one-line description,
+//! its site and its picture. Run again (the bar's Refresh preview) it shows what the page says
+//! now. Without the network (the browser
 //! build, headless sessions) the preview fails with a reason and the card stays as it was made.
 
-use figcraft_color::{Color, ImageScaleMode, Paint};
-use figcraft_doc::{AutoLayout, BoardItem, LayoutMode, NodeId, NodeKind, Sizing, TextAlignH};
+use figcraft_color::{Color, ImageScaleMode, Paint, PaintKind};
+use figcraft_doc::{AutoLayout, BoardItem, Document, LayoutMode, NodeId, NodeKind, Sizing, TextAlignH};
 use serde_json::{Value, json};
 
 use super::code::coord;
@@ -19,10 +21,18 @@ const LINK_W: f64 = 320.0;
 const LINK_PAD: f64 = 12.0;
 const LINK_GAP: f64 = 4.0;
 const PICTURE_H: f64 = 160.0;
-/// The longest address a card takes, and how much of a page's title and site it shows.
+/// The longest address a card takes, and how much of a page's title, description and site it
+/// keeps.
 const MAX_URL: usize = 2048;
 const MAX_TITLE: usize = 300;
+const MAX_DESCRIPTION: usize = 300;
 const MAX_SITE: usize = 100;
+/// The name of a card's description layer: the one line between its title and its site.
+const DESCRIPTION: &str = "Description";
+/// The name of a card's picture layer.
+const PICTURE: &str = "Picture";
+/// A card's generated layers: its title, description, site and picture.
+type Parts = [Option<NodeId>; 4];
 /// How much of a page is searched for its title and picture (they are in its head).
 const MAX_HEAD: usize = 512 << 10;
 
@@ -72,27 +82,31 @@ pub(super) fn link_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         n.effects = vec![soft_shadow()];
         n.layout = Some(AutoLayout { mode: LayoutMode::Vertical, gap: LINK_GAP, padding: [LINK_PAD; 4], ..AutoLayout::default() });
         n.child_layout.sizing_v = Sizing::Hug;
-        n.board = Some(BoardItem::Link { url: url.clone() });
+        n.board = Some(BoardItem::Link { url: url.clone(), title: None, description: None, site: None, picture: None });
     })?;
     let title = add_text(doc, card, &url, 14.0, INK, TextAlignH::Left, inner)?;
     if let Some(NodeKind::Text(td)) = doc.node_mut(title).map(|n| &mut n.kind) {
         td.style.font_style = "Bold".into();
     }
-    add_text(doc, card, &site_of(&url), 12.0, AUTHOR_INK, TextAlignH::Left, inner)?;
+    let site = add_text(doc, card, &site_of(&url), 12.0, AUTHOR_INK, TextAlignH::Left, inner)?;
+    if let Some(BoardItem::Link { title: t, site: st, .. }) = &mut doc.get_mut(card)?.board {
+        (*t, *st) = (Some(title), Some(site));
+    }
     s.set_selection(vec![card]);
     Ok(json!({"id": card, "url": url}))
 }
 
-/// What a page says about itself: its title, site name and picture.
+/// What a page says about itself: its title, description, site name and picture.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Meta {
     pub title: Option<String>,
+    pub description: Option<String>,
     pub site: Option<String>,
     pub image: Option<String>,
 }
 
-/// The title, site name and picture a page's head names: its sharing tags first, then its
-/// `<title>`. Values are unescaped, their spaces collapsed.
+/// The title, description, site name and picture a page's head names: its sharing tags first,
+/// then its `<title>` and its `description` meta tag. Values are unescaped, their spaces collapsed.
 pub(crate) fn meta(html: &str) -> Meta {
     let lower = html.to_ascii_lowercase();
     let end = lower.find("</head").unwrap_or(lower.len());
@@ -100,8 +114,14 @@ pub(crate) fn meta(html: &str) -> Meta {
     let mut tags: Vec<(String, String)> = Vec::new();
     let mut at = 0;
     while let Some(i) = lower[at..].find("<meta") {
+        // A tag commented out says nothing: the search goes on after the comment.
+        if let Some(c) = lower[at..at + i].find("<!--") {
+            let open = at + c + 4;
+            at = lower[open..].find("-->").map_or(lower.len(), |e| open + e + 3);
+            continue;
+        }
         let start = at + i + 5;
-        let Some(close) = lower[start..].find('>') else { break };
+        let Some(close) = tag_end(&lower[start..]) else { break };
         let attrs = attributes(&html[start..start + close]);
         let get = |k: &str| attrs.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         if let (Some(key), Some(content)) = (get("property").or_else(|| get("name")), get("content")) {
@@ -109,7 +129,8 @@ pub(crate) fn meta(html: &str) -> Meta {
         }
         at = start + close;
     }
-    let first = |keys: &[&str]| keys.iter().find_map(|k| tags.iter().find(|(n, v)| n == k && !v.trim().is_empty()).map(|(_, v)| clean(v)));
+    // A value that is empty once unescaped (`&#32;`, `&nbsp;`) gives way to the next key.
+    let first = |keys: &[&str]| keys.iter().find_map(|k| tags.iter().filter(|(n, _)| n == k).map(|(_, v)| clean(v)).find(|v| !v.is_empty()));
     let title_tag = lower.find("<title").and_then(|i| {
         let open = i + lower[i..].find('>')? + 1;
         let close = open + lower[open..].find("</title")?;
@@ -117,9 +138,30 @@ pub(crate) fn meta(html: &str) -> Meta {
     });
     Meta {
         title: first(&["og:title", "twitter:title"]).or(title_tag).map(|t| t.chars().take(MAX_TITLE).collect()),
+        description: first(&["og:description", "twitter:description", "description"]).map(|t| t.chars().take(MAX_DESCRIPTION).collect()),
         site: first(&["og:site_name", "application-name"]).map(|t| t.chars().take(MAX_SITE).collect()),
         image: first(&["og:image", "og:image:url", "og:image:secure_url", "twitter:image", "twitter:image:src"]),
     }
+}
+
+/// Where a tag's attributes end: its first `>` outside a quoted value.
+fn tag_end(tag: &str) -> Option<usize> {
+    let mut quote = None;
+    let mut after_eq = false;
+    for (i, c) in tag.char_indices() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '>' => return Some(i),
+            // As in `attributes`, a quote opens a value only right after `=`.
+            None if after_eq && (c == '"' || c == '\'') => quote = Some(c),
+            None => {}
+        }
+        if !c.is_whitespace() {
+            after_eq = c == '=';
+        }
+    }
+    None
 }
 
 /// A tag's attributes (`name="value"`, `name='value'` or `name=value`), names lowercased.
@@ -243,7 +285,7 @@ fn without_dot_segments(url: &str) -> String {
 fn card(cmd: &str, s: &Session, p: &Value) -> Result<(NodeId, String)> {
     let id = req_targets(cmd, s, p)?.first().copied().ok_or_else(|| bad(cmd, "select a link card"))?;
     match s.doc()?.get(id)?.board.clone() {
-        Some(BoardItem::Link { url }) => Ok((id, url)),
+        Some(BoardItem::Link { url, .. }) => Ok((id, url)),
         _ => Err(bad(cmd, "that isn't a link card")),
     }
 }
@@ -281,8 +323,9 @@ pub(super) fn preview_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) if is_picture => Some(page.body),
         Some(src) => match read(s, &src) {
             Ok(p) => Some(p.body),
-            // A background preview that is still waiting is not a failure.
-            Err(EngineError::Waiting) => None,
+            // A background preview that is still waiting is not a failure: the card changes only
+            // once its picture has been read too.
+            Err(EngineError::Waiting) => return Err(EngineError::Waiting),
             Err(_) => {
                 // Only the host: the address and the network's error text may carry a path, a query or credentials.
                 log::warn!("link card picture from {} can't be read", site_of(&src));
@@ -292,12 +335,41 @@ pub(super) fn preview_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
     };
     let doc = s.doc_mut()?;
-    let texts: Vec<NodeId> = doc.get(id)?.children.iter().copied().filter(|c| doc.node(*c).is_some_and(|n| n.kind.text().is_some())).collect();
+    let [title_text, old_line, site_text, old_picture] = parts(doc, id)?;
     let (title, site) = (found.title.unwrap_or_else(|| url.clone()), found.site.unwrap_or_else(|| site_of(&page.url)));
-    for (text, value) in texts.iter().zip([&title, &site]) {
-        if let Some(NodeKind::Text(td)) = doc.node_mut(*text).map(|n| &mut n.kind) {
-            let len = td.char_count();
-            td.replace_range(0, len, value);
+    // The description line sits between the title and the site: added when the page has one,
+    // taken out when a refresh finds it no longer does.
+    let line = match (&found.description, old_line) {
+        (Some(description), Some(line)) => {
+            set_text(doc, line, description);
+            Some(line)
+        }
+        (Some(description), None) => {
+            let line = add_text(doc, id, description, 12.0, INK, TextAlignH::Left, LINK_W - 2.0 * LINK_PAD)?;
+            let n = doc.get_mut(line)?;
+            n.name = DESCRIPTION.into();
+            if let NodeKind::Text(td) = &mut n.kind {
+                // One line, ending in an ellipsis when the page says more.
+                td.max_lines = 1;
+            }
+            if let Some((w, h)) = figcraft_text::auto_size(doc.get(line)?) {
+                let n = doc.get_mut(line)?;
+                (n.width, n.height) = (w, h);
+            }
+            let children = &doc.get(id)?.children;
+            let below_title = title_text.and_then(|t| children.iter().position(|c| *c == t)).map_or(children.len().saturating_sub(1), |i| i + 1);
+            doc.reorder(line, below_title)?;
+            Some(line)
+        }
+        (None, Some(line)) => {
+            doc.remove(line)?;
+            None
+        }
+        (None, None) => None,
+    };
+    for (text, value) in [(title_text, &title), (site_text, &site)] {
+        if let Some(text) = text {
+            set_text(doc, text, value);
         }
     }
     let image = picture.and_then(|bytes| match crate::cmd::create::add_readable_image(doc, bytes) {
@@ -307,20 +379,73 @@ pub(super) fn preview_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             None
         }
     });
-    if let Some(hash) = &image {
-        let first = doc.get(id)?.children.first().copied().filter(|c| doc.node(*c).is_some_and(|n| matches!(n.kind, NodeKind::Rectangle)));
-        let fill = vec![Paint::image(hash.clone(), ImageScaleMode::Fill)];
-        match first {
-            Some(old) => doc.get_mut(old)?.fills = fill,
-            None => {
-                let pic = add(doc, id, NodeKind::Rectangle, "Picture", (0.0, 0.0), (LINK_W - 2.0 * LINK_PAD, PICTURE_H), |n| {
+    let picture = match (&image, old_picture) {
+        // A refreshed page that no longer has a picture (or one that can't be read) loses it.
+        (None, Some(old)) => {
+            doc.remove(old)?;
+            None
+        }
+        (None, None) => None,
+        (Some(hash), old) => {
+            let fill = vec![Paint::image(hash.clone(), ImageScaleMode::Fill)];
+            if let Some(old) = old {
+                doc.get_mut(old)?.fills = fill;
+                Some(old)
+            } else {
+                let pic = add(doc, id, NodeKind::Rectangle, PICTURE, (0.0, 0.0), (LINK_W - 2.0 * LINK_PAD, PICTURE_H), |n| {
                     n.fills = fill;
                     n.corners.radii = [4.0; 4];
                     n.child_layout.sizing_h = Sizing::Fill;
                 })?;
                 doc.reorder(pic, 0)?;
+                Some(pic)
             }
         }
+    };
+    doc.get_mut(id)?.board = Some(BoardItem::Link { url, title: title_text, description: line, site: site_text, picture });
+    Ok(json!({"id": id, "title": title, "description": found.description, "site": site, "picture": image.is_some()}))
+}
+
+/// The card's generated layers (title, description, site, picture) that are still inside it. A
+/// card made before it kept them has them found by how the card made them (see [`made_look`]).
+fn parts(doc: &Document, card: NodeId) -> Result<Parts> {
+    let n = doc.get(card)?;
+    let Some(BoardItem::Link { title, description, site, picture, .. }) = n.board else { return Ok([None; 4]) };
+    let ours = |p: Option<NodeId>| p.filter(|p| n.children.contains(p));
+    if title.is_some() || site.is_some() {
+        return Ok([title, description, site, picture].map(ours));
     }
-    Ok(json!({"id": id, "title": title, "site": site, "picture": image.is_some()}))
+    Ok([0, 1, 2, 3].map(|part| {
+        let mut made = n.children.iter().copied().filter(|c| doc.node(*c).is_some_and(|k| made_look(k, part)));
+        // Two alike (one a copy) can't be told apart: both are left alone.
+        made.next().filter(|_| made.next().is_none())
+    }))
+}
+
+/// Whether `n` still looks the way an older card made its `part` (0 title, 2 site, 3 picture; the
+/// description line came with kept layers): a text's size, weight and colour, the picture's name,
+/// corners and image. A layer the user made or restyled doesn't, and is left alone.
+fn made_look(n: &figcraft_doc::Node, part: usize) -> bool {
+    let text = |size: f64, ink: Color, bold: bool| {
+        n.kind.text().is_some_and(|t| t.style.font_size == size && (t.style.font_style == "Bold") == bold) && n.fills == [Paint::solid(ink)]
+    };
+    match part {
+        0 => text(14.0, INK, true),
+        2 => text(12.0, AUTHOR_INK, false),
+        3 => {
+            matches!(n.kind, NodeKind::Rectangle)
+                && n.name == PICTURE
+                && n.corners.radii == [4.0; 4]
+                && n.fills.iter().any(|f| matches!(f.kind, PaintKind::Image(_)))
+        }
+        _ => false,
+    }
+}
+
+/// Text layer `id` saying `value` instead.
+fn set_text(doc: &mut figcraft_doc::Document, id: NodeId, value: &str) {
+    if let Some(NodeKind::Text(td)) = doc.node_mut(id).map(|n| &mut n.kind) {
+        let len = td.char_count();
+        td.replace_range(0, len, value);
+    }
 }

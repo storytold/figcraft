@@ -163,6 +163,13 @@ impl Desktop {
         self.dir.is_some()
     }
 
+    /// Where your board templates are kept: the settings folder's preferences, if there is one
+    /// ([`change_templates`]).
+    pub fn template_store(&self) -> Option<figcraft_engine::board_own_templates::Store> {
+        let dir = self.dir.clone()?;
+        Some(std::sync::Arc::new(move |change: &mut dyn FnMut(Vec<Value>) -> figcraft_engine::Result<Vec<Value>>| change_templates(&dir, change)))
+    }
+
     /// winit reports no system theme on Linux and the BSDs: there the freedesktop colour scheme
     /// answers instead, read once and then watched in the background, calling `wake` when it
     /// changes (an idle window draws no frames). Elsewhere this does nothing.
@@ -445,32 +452,29 @@ const MAX_STATE: u64 = 64 << 20;
 /// What `dir`'s preferences file holds, or an empty object. A file this large isn't one the app
 /// wrote: nothing waits on it.
 fn read_state(dir: &Path) -> Value {
+    try_read_state(dir).unwrap_or_else(|why| {
+        log::warn!("preferences: {why}");
+        json!({})
+    })
+}
+
+/// What `dir`'s preferences file holds, an empty object when there is none, or why it can't be read.
+fn try_read_state(dir: &Path) -> Result<Value, String> {
     let path = dir.join(STATE);
     let len = match std::fs::metadata(&path) {
         Ok(m) => m.len(),
-        Err(e) => {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                log::warn!("preferences: can't stat the file: {:?}", e.kind());
-            }
-            return json!({});
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({})),
+        Err(e) => return Err(format!("can't stat the file: {:?}", e.kind())),
     };
     if len > MAX_STATE {
-        return json!({});
+        return Err(format!("the file takes {} MB, more than the {} MB that can be read", len >> 20, MAX_STATE >> 20));
     }
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(e) => {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                log::warn!("preferences: can't read the file: {:?}", e.kind());
-            }
-            return json!({});
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({})),
+        Err(e) => return Err(format!("can't read the file: {:?}", e.kind())),
     };
-    serde_json::from_str(&text).unwrap_or_else(|e| {
-        log::warn!("preferences: the file isn't valid JSON: {e}");
-        json!({})
-    })
+    serde_json::from_str(&text).map_err(|e| format!("the file isn't valid JSON: {e}"))
 }
 
 /// This run's recent files, then the ones another app window kept in `on_disk` since this run read
@@ -576,9 +580,11 @@ pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::re
 /// The recent files are merged with the ones on disk ([`merged_recents`]), and the agent consent
 /// saved there stays unless `prefs` holds a newer change of it ([`Prefs::connect_agents_at`]):
 /// another app window's older copy never brings back consent the person took back, however often
-/// that window saves. Reading, merging and writing hold a lock on `state.json.lock`, so saves from
-/// several app processes at once take turns and none writes over a change it didn't read. A save
-/// that can't take the lock writes nothing. Either failure is logged and returned.
+/// that window saves. Your board templates stay as the file holds them ([`change_templates`] keeps
+/// them). Reading, merging and writing hold a lock on
+/// `state.json.lock`, so saves from several app processes at once take turns and none writes over a
+/// change it didn't read. A save that can't take the lock, finds a file it can't read, or that would
+/// be too large to read back, writes nothing. Each failure is logged and returned.
 pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) -> Result<(), String> {
     let lock = lock_state(dir).map_err(|e| {
         let why = format!("couldn't lock them in {} for saving: {e}", dir.display());
@@ -586,7 +592,12 @@ pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) -> Result<(), String> {
         why
     })?;
     let tmp = dir.join("state.json.tmp");
-    let on_disk = read_state(dir);
+    // Preferences that can't be read stay as they are: this window's copy never replaces them.
+    let on_disk = try_read_state(dir).map_err(|why| {
+        let why = format!("not saved over a file that can't be read: {why}");
+        log::warn!("preferences: {why}");
+        why
+    })?;
     let mut kept = json!(prefs);
     kept["recent_files"] = json!(merged_recents(prefs, &on_disk));
     // The installation's plugin rater id, once kept, stays: a window that read the preferences
@@ -605,15 +616,60 @@ pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) -> Result<(), String> {
             };
         }
     }
-    let written = std::fs::create_dir_all(dir)
-        .and_then(|()| write_private(&tmp, json!({"prefs": kept}).to_string().as_bytes()))
-        .and_then(|()| std::fs::rename(&tmp, dir.join(STATE)));
+    // Your board templates as kept now: each save and delete wrote its own change ([`change_templates`]),
+    // and this window's list may be older.
+    if let Some(saved) = on_disk.get("prefs").filter(|p| p.is_object()) {
+        kept["board_templates"] = saved.get("board_templates").cloned().unwrap_or_else(|| json!([]));
+    }
+    let text = json!({"prefs": kept}).to_string();
+    // A file the next start couldn't read would lose every preference: the last one stays instead.
+    if text.len() as u64 > MAX_STATE {
+        drop(lock);
+        let why = format!("they take {} MB, more than the {} MB that can be read back", text.len() >> 20, MAX_STATE >> 20);
+        log::warn!("preferences: {why}");
+        return Err(why);
+    }
+    let written =
+        std::fs::create_dir_all(dir).and_then(|()| write_private(&tmp, text.as_bytes())).and_then(|()| std::fs::rename(&tmp, dir.join(STATE)));
     drop(lock);
     written.map_err(|e| {
         let why = format!("couldn't write them in {}: {e}", dir.display());
         log::warn!("preferences: {why}");
         why
     })
+}
+
+/// Your board templates' [`figcraft_engine::board_own_templates::Store`] in `dir`: `change` runs on
+/// the templates the preferences file holds now and what it returns is written there, holding the
+/// lock [`write_prefs`] holds, so a save from another app window since this one read them is seen.
+/// A change refused, a lock not taken or a file too large to read back writes nothing.
+pub(crate) fn change_templates(
+    dir: &Path,
+    change: &mut dyn FnMut(Vec<Value>) -> figcraft_engine::Result<Vec<Value>>,
+) -> figcraft_engine::Result<Vec<Value>> {
+    let fail = |why: String| {
+        log::warn!("preferences: {why}");
+        figcraft_engine::EngineError::Other(format!("your templates weren't saved: {why}"))
+    };
+    let lock = lock_state(dir).map_err(|e| fail(format!("couldn't lock the preferences in {}: {e}", dir.display())))?;
+    // Preferences that can't be read stay as they are: a list of templates never replaces them.
+    let mut state = try_read_state(dir).map_err(fail)?;
+    if !state.get("prefs").is_some_and(Value::is_object) {
+        state = json!({"prefs": {}});
+    }
+    let theirs = state["prefs"].get("board_templates").and_then(Value::as_array).cloned().unwrap_or_default();
+    let list = change(theirs)?;
+    state["prefs"]["board_templates"] = json!(list);
+    let text = state.to_string();
+    if text.len() as u64 > MAX_STATE {
+        return Err(fail(format!("the preferences would take {} MB, more than the {} MB that can be read back", text.len() >> 20, MAX_STATE >> 20)));
+    }
+    let tmp = dir.join("state.json.tmp");
+    write_private(&tmp, text.as_bytes())
+        .and_then(|()| std::fs::rename(&tmp, dir.join(STATE)))
+        .map_err(|e| fail(format!("couldn't write them in {}: {e}", dir.display())))?;
+    drop(lock);
+    Ok(list)
 }
 
 /// The plugin rater id kept in the preferences file `on_disk`, if a valid one is.
@@ -627,7 +683,8 @@ fn kept_rater(on_disk: &Value) -> Option<String> {
 /// rating for the first time at once still end with one id. `None` when it can't be kept.
 pub(crate) fn keep_rater(dir: &Path, mine: &str) -> Option<String> {
     let lock = lock_state(dir).map_err(|e| log::warn!("preferences: couldn't lock them in {} for the rater id: {e}", dir.display())).ok()?;
-    let mut state = read_state(dir);
+    let mut state =
+        try_read_state(dir).map_err(|why| log::warn!("preferences: the rater id isn't kept over a file that can't be read: {why}")).ok()?;
     if let Some(id) = kept_rater(&state) {
         return Some(id);
     }

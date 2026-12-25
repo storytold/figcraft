@@ -337,7 +337,7 @@ fn write(app: &mut FigApp, target: &PickerTarget, paint: &Paint, live: bool) {
         let _ = app.session.begin_interaction("Color");
     }
     if let Err(e) = app.session.execute(cmd, &params) {
-        app.toast(e.to_string());
+        app.toast_engine(&e);
     } else if let PickerTarget::OverlayBackground { slot, .. } = target
         && let Some(result) = OverlayOwner::for_slot(app, slot)
         && let Some(PickerTarget::OverlayBackground { owner, .. }) = &mut app.ui.picker

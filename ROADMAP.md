@@ -134,6 +134,8 @@ Ranked; detail and milestones in [`docs/roadmap.md`](docs/roadmap.md).
 
 ## Progress log
 
+- **2026-12-22** · Browser documents (M9): a page of the browser build can be for one document that the browser keeps (`data-document-key`), opened on load and saved as it changes.
+
 - **2026-12-18** · Preferences groups related controls under labelled section headings that screen readers can navigate (#3727).
 
 - **2026-12-10** · Nested instances keep their constraint layout (M3, #3445): an instance nested in another component's auto layout and set to fill it kept its laid-out box when an instance of the outer component was rebuilt, but its layers came back at the geometry of its main's size, so a vector set to scale or pinned to the bottom edge no longer reached the box's edge. A rebuild now places them by their constraints from the main layer's size. Test: `nested_instance_layers_follow_constraints_after_rebuilds`. Numbers unchanged.
@@ -377,6 +379,7 @@ Ranked; detail and milestones in [`docs/roadmap.md`](docs/roadmap.md).
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-22 | minor | M9: a page of the browser build can be for one document (`data-document-key` and `data-document-name` on the canvas). It opens from the browser's storage in place of the home screen and is saved as it changes, typed text included; a tab never saves over what another tab saved, a failed save says why and is tried again, a document that can't be opened can be downloaded, and one whose page stopped on an error comes back ([README](packaging/web/README.md)). Pages without the attribute are unchanged. |
 | 2026-12-18 | minor | #3796: Preferences includes an accent colour picker alongside hex entry. The local profile circle follows the accent outside live sessions. Share and active tools can use a custom foreground colour or automatic contrast. |
 | 2026-12-17 | minor | M7: the desktop Icons tab also offers Hugeicons Free (Stroke Rounded, MIT). Search by name or drawing and place editable vectors after downloading the library. Numbers unchanged |
 | 2026-12-12 | patch | #3565: the bottom toolbar keeps its full width when the canvas between the sidebars is narrower than it, reaching over the sidebars instead of shrinking; it scrolls sideways only when the window itself is too narrow for it. A sidebar it reaches over ends its content above it, so the ends of its lists and the Agent composer stay clear of it, and the sidebars' edges and the Help button keep clear of it. Numbers unchanged |

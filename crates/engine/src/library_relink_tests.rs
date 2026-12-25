@@ -157,6 +157,52 @@ fn frames_link_to_the_library_components_of_their_key() {
 }
 
 #[test]
+fn relinking_a_changed_button_updates_existing_header_copies_in_one_edit() {
+    let kit = published_kit("nested-drift", json!({}));
+    for change in ["added", "removed", "renamed"] {
+        let mut v = screen();
+        for index in [2, 3] {
+            let layers = &mut v["document"]["children"][0]["children"][index]["children"][0]["children"];
+            match change {
+                "added" => *layers = json!([]),
+                "removed" => {
+                    let id = if index == 2 { "7:9" } else { "I8:1;7:9" };
+                    layers.as_array_mut().unwrap().push(json!({"type": "RECTANGLE", "name": "Retired", "id": id}));
+                }
+                _ => layers[0]["name"] = json!("Old caption"),
+            }
+        }
+        let mut s = Session::new();
+        open(&mut s, &v, "screen.json");
+        ex(&mut s, "library.add", json!({"path": kit}));
+        let copy = layer(s.doc().unwrap(), "Header copy", |_| true).id;
+        let before = s.doc().unwrap().subtree(copy);
+        let out = ex(&mut s, "library.relink", json!({}));
+        assert_eq!(out["unlinked"], json!(1), "{change}: {out}");
+        let check = |s: &Session| {
+            healthy(s);
+            let doc = s.doc().unwrap();
+            let button = main_of(layer(doc, "Go", |_| true)).unwrap();
+            assert!(doc.is_remote(button));
+            let header = layer(doc, "Header", |_| true).id;
+            assert_eq!(doc.node(copy).and_then(main_of), Some(header));
+            for holder in [header, copy] {
+                let back = doc.node(doc.node(holder).unwrap().children[0]).unwrap();
+                assert_eq!(main_of(back), Some(button));
+                assert_eq!(back.children.len(), 1);
+                assert_eq!(doc.node(back.children[0]).unwrap().name, "Label");
+                assert_eq!(shown_text(doc, back.id), "Back");
+            }
+        };
+        check(&s);
+        ex(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc().unwrap().subtree(copy), before);
+        ex(&mut s, "edit.redo", json!({}));
+        check(&s);
+    }
+}
+
+#[test]
 fn a_component_the_library_holds_only_as_a_dependency_is_not_linked() {
     // The Button is left out of the publish, so it is in the snapshot only because the Card uses it.
     let kit = published_kit("card-only", json!({"exclude": ["Button"]}));
@@ -247,4 +293,55 @@ fn a_label_hidden_after_the_import_stays_hidden() {
     assert_eq!(props.get("Shown"), Some(&json!(false)), "the hidden label wins over the main's default");
     let text = doc.subtree(go.id).into_iter().filter_map(|i| doc.node(i)).find(|n| matches!(n.kind, NodeKind::Text(_))).unwrap();
     assert!(!text.visible);
+}
+
+#[test]
+fn relinking_uses_the_library_layer_id_when_a_label_and_swapped_icon_were_renamed() {
+    let dir = std::env::temp_dir().join(format!("figcraft-relink-renamed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let library = dir.join("kit.figcraft");
+    let screen = dir.join("screen.figcraft");
+    let mut kit = Session::new();
+    let kit_json = rest(
+        "Kit",
+        json!([
+            {"type": "COMPONENT", "id": "1:1", "name": "Dot"},
+            {"type": "COMPONENT", "id": "1:2", "name": "Star"},
+            {"type": "COMPONENT", "id": "2:1", "name": "Button", "children": [
+                {"type": "INSTANCE", "id": "2:2", "name": "Icon", "componentId": "1:1"},
+                {"type": "TEXT", "id": "2:3", "name": "Label", "characters": "Button"},
+                {"type": "TEXT", "id": "2:4", "name": "Hint", "characters": "Hint"}
+            ]}
+        ]),
+        json!({"1:1": {"key": "dot"}, "1:2": {"key": "star"}, "2:1": {"key": "button"}}),
+    );
+    open(&mut kit, &kit_json, "kit.json");
+    ex(&mut kit, "library.publish", json!({}));
+    ex(&mut kit, "file.saveAs", json!({"path": library}));
+    let screen_json = rest(
+        "Screen",
+        json!([{"type": "INSTANCE", "id": "5:1", "componentId": "40:1", "name": "Action", "children": [
+            {"type": "TEXT", "id": "I5:1;2:4", "name": "Extra", "characters": "Irreversible"},
+            {"type": "INSTANCE", "id": "I5:1;2:2", "name": "Star", "componentId": "40:2"},
+            {"type": "TEXT", "id": "I5:1;2:3", "name": "Delete", "characters": "Delete"}
+        ]}]),
+        json!({"40:1": {"key": "button", "remote": true}, "40:2": {"key": "star", "remote": true}}),
+    );
+    let mut imported = Session::new();
+    open(&mut imported, &screen_json, "screen.json");
+    ex(&mut imported, "file.saveAs", json!({"path": screen}));
+    let mut s = Session::new();
+    ex(&mut s, "file.open", json!({"path": screen}));
+    ex(&mut s, "library.add", json!({"path": library}));
+    let out = ex(&mut s, "library.relink", json!({}));
+    assert_eq!(out["linked"], 2, "{out}");
+    let doc = s.doc().unwrap();
+    let action = layer(doc, "Action", |n| main_of(n).is_some());
+    let children: Vec<_> = action.children.iter().filter_map(|i| doc.node(*i)).collect();
+    let text: Vec<_> = children.iter().filter_map(|n| Some(n.kind.text()?.characters.as_str())).collect();
+    assert_eq!(text, ["Delete", "Irreversible"], "the library's order with the screen's edits");
+    let icon = children.iter().find_map(|n| main_of(n)).unwrap();
+    assert_eq!(doc.node(icon).unwrap().name, "Star");
+    healthy(&s);
+    let _ = std::fs::remove_dir_all(dir);
 }

@@ -246,7 +246,7 @@ pub fn animated_svg(doc: &Document, page: NodeId, ids: &[NodeId], setting: &Expo
                 }
             }
             for (tag, _, inner) in shown.iter_mut().filter(|_| held) {
-                inner.extend(parse(tag).first().and_then(|e| e.attr("transform").map_or(Some(Affine::IDENTITY), matrix)).and_then(&markup));
+                inner.extend(parse(tag).first().and_then(|e| e.attr("transform").map_or(Some(Affine::IDENTITY), matrix)).and_then(markup));
             }
             if moved && clip_moves {
                 warnings.push(format!("{name}: the clip of the frame around it moves with it"));

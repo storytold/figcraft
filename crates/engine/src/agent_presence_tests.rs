@@ -189,6 +189,47 @@ fn following_never_takes_the_agent_back_to_a_page_it_left() {
     assert!(s.agent_following());
 }
 
+/// Following an agent to another page ends the text being edited there and then: the typing stays,
+/// and no gesture is left open to hold auto-save or later edits. The agent's edit, made by itself
+/// or in a batch, and the typing are steps of their own, each undone and redone on its page (#3925).
+#[test]
+fn following_an_agent_away_ends_the_text_being_edited() {
+    for batch in [false, true] {
+        let mut s = Session::new();
+        let other = id(&s.execute("page.add", &json!({"name": "Other"})).unwrap());
+        let r = rect(&mut s, None, 0);
+        s.execute("view.prevPage", &json!({})).unwrap();
+        let t = id(&s.execute("text.create", &json!({"text": "Hello", "x": 0, "y": 0})).unwrap());
+        s.execute_as(Some("Claude"), "shape.rectangle", &json!({"x": 200, "y": 0, "width": 40, "height": 40, "select": false})).unwrap();
+        s.execute("agent.follow", &json!({"on": true})).unwrap();
+        crate::textedit::begin(&mut s, t, Some(5), false).unwrap();
+        crate::textedit::insert(&mut s, "!").unwrap();
+        let rename = json!({"id": r, "props": {"name": "Agent's"}});
+        if batch {
+            s.execute_as(Some("Claude"), "command.batch", &json!({"commands": [{"command": "node.set", "params": rename}]})).unwrap();
+        } else {
+            s.execute_as(Some("Claude"), "node.set", &rename).unwrap();
+        }
+        let ds = s.ds().unwrap();
+        assert_eq!(ds.page, other, "{batch}: followed there");
+        assert!(ds.text_edit.is_none() && ds.interaction.is_none(), "{batch}: editing ended with its page");
+        let text = |s: &Session| s.doc().unwrap().node(t).and_then(|n| n.kind.text().map(|d| d.characters.clone()));
+        let name = |s: &Session| s.doc().unwrap().node(r).unwrap().name.clone();
+        assert_eq!(text(&s).as_deref(), Some("Hello!"));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_ne!(name(&s), "Agent's", "{batch}: the agent's edit is taken back");
+        assert_eq!(text(&s).as_deref(), Some("Hello!"), "{batch}: the typing stays");
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(name(&s), "Agent's", "{batch}: and made again");
+        s.execute("view.prevPage", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(text(&s).as_deref(), Some("Hello"), "{batch}: the typing is taken back");
+        assert_eq!(name(&s), "Agent's", "{batch}: the agent's edit stays");
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!((text(&s).as_deref(), name(&s).as_str()), (Some("Hello!"), "Agent's"), "{batch}: the typing is made again");
+    }
+}
+
 #[test]
 fn a_batch_that_edits_then_goes_to_another_page_is_followed_there() {
     let mut s = Session::new();

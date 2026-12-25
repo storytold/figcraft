@@ -350,25 +350,36 @@ impl Session {
         if !to_page && live.followed.is_some_and(|f| f.from == viewport && close(ds.view.vw, f.vw) && close(ds.view.vh, f.vh)) {
             return;
         }
+        // Typing on the page left is a step of its own (synced), never a gesture left open.
+        let left = to_page.then(|| (ds.uid, ds.doc.clone(), ds.page));
         if to_page {
             ds.page = page;
             ds.selection.clear();
             ds.text_edit = None;
         }
-        if !(w > 0.0 && h > 0.0 && x.is_finite() && y.is_finite()) {
-            return;
+        if w > 0.0 && h > 0.0 && x.is_finite() && y.is_finite() {
+            ds.view.cx = x + w / 2.0;
+            ds.view.cy = y + h / 2.0;
+            let zoom = (ds.view.vw / w).min(ds.view.vh / h);
+            if zoom.is_finite() {
+                ds.view.zoom = zoom.clamp(ViewState::MIN_ZOOM, ViewState::MAX_ZOOM);
+            }
+            ds.revision += 1;
+            // The canvas keeps the followed view when it first gets its size (no page or `&node=` fit).
+            ds.fit_when_sized = false;
+            live.followed = Some(FollowedView {
+                from: viewport,
+                page: ds.page,
+                cx: ds.view.cx,
+                cy: ds.view.cy,
+                zoom: ds.view.zoom,
+                vw: ds.view.vw,
+                vh: ds.view.vh,
+            });
         }
-        ds.view.cx = x + w / 2.0;
-        ds.view.cy = y + h / 2.0;
-        let zoom = (ds.view.vw / w).min(ds.view.vh / h);
-        if zoom.is_finite() {
-            ds.view.zoom = zoom.clamp(ViewState::MIN_ZOOM, ViewState::MAX_ZOOM);
+        if let Some((uid, doc, page)) = left {
+            self.end_left_text_session(uid, &doc, page);
         }
-        ds.revision += 1;
-        // The canvas keeps the followed view when it first gets its size (no page or `&node=` fit).
-        ds.fit_when_sized = false;
-        live.followed =
-            Some(FollowedView { from: viewport, page: ds.page, cx: ds.view.cx, cy: ds.view.cy, zoom: ds.view.zoom, vw: ds.view.vw, vh: ds.view.vh });
     }
 
     /// Session `id`'s file is kept by a server that never expires it, and the server confirmed all

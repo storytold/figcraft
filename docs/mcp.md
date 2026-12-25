@@ -49,7 +49,10 @@ stays connected. What agents ask the window to read or write is confined to the 
 page (shown with the `AI-MCP` flag; once set, they apply without it too), unless the app was started
 with automation roots of its own, which apply instead; agents can't change these settings
 (`pref.agents` refuses every request from an agent or the control channel), and the
-`agent_folders` tool tells an agent where it may work. A call that finds FigCraft closed follows
+`agent_folders` tool tells an agent where it may work.
+
+Connecting a client and listing tools, prompts or resources leaves a closed app closed.
+A tool call or explicit resource read that finds FigCraft closed follows
 *When FigCraft is closed* (on the same page with the `AI-MCP` flag; start it by default): `launch`
 starts it and waits for it, `headless` serves a session without a window instead (in the agent
 folders, or the automation roots given to `mcp`), and `error` answers with an error that asks to
@@ -1179,6 +1182,12 @@ one undo step and returns the ids it made:
   (`sticky` or a `board.shape` kind) makes that kind instead: a shape after a shape keeps its
   size, a shape after a sticky is a new shape's size (the app's picker on a "+" let go on empty
   board).
+- `board.sort {by: color|author|stamps, ids?}` → `{id}` moves two or more stickies on the current
+  board page into a new section to their right. Each colour, author or attached stamp count
+  (including zero) gets a labelled group; a colour is the one a sticky shows. Omit `ids` to sort
+  the selection (stamps and stickers on the selected stickies may be selected too; they go with
+  their stickies), or use **Sort** in the bar above the selected stickies. Given `ids` must all be
+  stickies. One undo restores their original positions.
 - `board.stack {ids?}` → `{id, count, stickies}`: the stickies and sticky stacks given (or
   selected) as one stack (`{type: stack, layout?: fan}`) where the first one is: a frame holding the
   stickies, bottom first, piled 6 units below and right of each other, with a badge counting them
@@ -1285,9 +1294,12 @@ one undo step and returns the ids it made:
 - `board.link {url, x?, y?, parent?}` → `{id, url}`: a link card (`link` with its `url`, one `http` or
   `https` address): a white card holding the address as its title and the site under it, 320 wide,
   centred in the view by default. One undo step.
-- `board.linkPreview {id?}` → `{id, title, site, picture}`: reads the card's page and shows the title,
-  site name and picture its head names (its sharing tags, else its `<title>`), the picture above the
-  title. Only the desktop app reads pages (10 seconds at most, 4 MB at most, no cookies); the browser
+- `board.linkPreview {id?}` → `{id, title, description, site, picture}`: reads the card's page and shows the title,
+  description, site name and picture its head names (its sharing tags, else its `<title>` and its
+  `description` meta tag), the picture above the title and the description as one line under it,
+  ending in an ellipsis when it is longer (`description` is `null` when the page has none). Run again
+  (Refresh preview in the bar over one card) it updates the card to what the page says now, and takes
+  the description line out when the page no longer has one. One undo step. Only the desktop app reads pages (10 seconds at most, 4 MB at most, no cookies); the browser
   build, scripts without the network and a server with automation roots refuse with a reason and leave the card as it was.
 - `board.openLink {id?}` → `{id, url}`: asks the app to open the card's page in the browser.
 - `board.shape {shape, x, y, width?, height?, text?, color?, parent?}` → `{id, text}`: a shape with centred,
@@ -1401,10 +1413,23 @@ one undo step and returns the ids it made:
   their line, mind map nodes as their text colour (a board colour in its deeper shade).
   `board.setStyle {ids?, shape?, fontSize?, style?: straight|elbow|curved, startCap?,
   endCap?}`: a shape's outline and text size, a connector's routing and arrowheads.
-- `board.templates` → `[{id, name, description, width, height}]` lists the built-in templates:
-  `retrospective brainstorm weeklyPlanner flowChart kanban`. `board.template {name, x?, y?}` →
-  `{name, ids}` places one (its top-left at `x`, `y`; centred in the view without them) as ordinary
-  sections, stickies, shapes, connectors and text, selected, in one undo step.
+- `board.templates` → `[{id, name, builtIn, description?, width, height, warning?}]` lists the
+  built-in templates (`retrospective brainstorm weeklyPlanner flowChart kanban`), then your own
+  (`builtIn: false`; one that can't be read has a `warning` and no size, and one without a name is
+  listed under the id `#n`, its place in the list). `board.template {name, x?,
+  y?}` → `{name, ids}` places one (its top-left at `x`, `y`; centred in the view without them) as
+  ordinary sections, stickies, shapes, connectors and text, selected, in one undo step; your own
+  are placed as a paste places a copy, connectors joined to the copies.
+- `board.saveTemplate {name, ids?, replace?}` → `{name, layers, kept, warnings?}` saves the
+  selection (or `ids`) as your own template, kept with the preferences: a name of 1–80 characters
+  that isn't a built-in template's or of the form `#n`, `replace: true` to save over one of yours
+  with that name (in any case), at most 2,000 layers and 2 MB saved (images included), and at most
+  32 MB for all your templates together. A headless session and the browser don't keep the
+  preferences: their templates last while they run, and the result says `kept: "session"` (the
+  desktop app's says `"preferences"`, and checks the name and size against the templates kept
+  now, another window's included). An image that can't be read, or that the file doesn't have,
+  is left out and named in `warnings`. `board.deleteTemplate {name}` → `{name}` removes one of
+  yours, by its name or its `#n` id.
 - `board.mermaid {source, x?, y?}` → `{direction, ids, nodes: {diagram id: layer id}, connectors}`
   (the `mermaid_to_board` tool): a Mermaid flowchart (`flowchart` or `graph`, then `TD`, `TB`, `BT`,
   `LR` or `RL`) placed as shapes with text joined by connectors, ranked along its direction (top-left
@@ -1441,7 +1466,7 @@ one undo step and returns the ids it made:
   `node.set {id, props: {characters}}` changes a cell. A cell's row grows with its text. `board.tableEdit {id?, action: addRow|addColumn|removeRow|removeColumn|resizeColumn|resizeRow,
   index?, size?}` → the same answer: `index` is where the new row or column goes, which one goes or
   which column `resizeColumn` sizes to `size` wide (default the last; the table grows or shrinks
-  with it, and each column keeps at least 40), or which row `resizeRow` makes at least `size` tall (the line under it included; it still grows with its text, and keeps at least 41); `id` may be the table or any layer in it. `board.setColor {ids, color}` colours a cell through its text id from `cells`, or every cell through the table's id.
+  with it, and each column keeps at least 40), or which row `resizeRow` makes at least `size` tall (the line under it included; it still grows with its text, and keeps at least 41); `id` may be the table or any layer in it. `board.setColor {ids, color}` colours a cell through its text id from `cells`, several cells at once (in one undo step) through several of those ids, or every cell through the table's id. On the canvas, with the table selected, a click picks a cell, a Shift-click the rectangle of cells from the anchor cell (the one last clicked or Cmd/Ctrl-clicked into the pick; further Shift-clicks grow or shrink the rectangle from it, and when a Cmd/Ctrl-click takes it out, the cell picked last of those left becomes the anchor) to it, and a Cmd/Ctrl-click adds a cell or takes it out (also with `pointer {kind: click, shift}` or `{cmd}`); every picked cell is outlined, the bar's colours go on all of them, and Escape lets them go before it deselects the table.
 - Tools for `pointer`: `tool.sticky {color?}`, `tool.shape {shape?}`, `tool.connector {style?: straight|elbow|curved}`
   (drag from one object to another), `tool.marker {color?}`, `tool.highlighter {color?}`,
   `tool.pens {save?, tool?, use?, remove?}` (up to three saved Marker or Highlighter inks, kept with the preferences: `save: true` keeps the ink in hand in the next free slot, `save: 1`–`3` into that slot (one in use, which it replaces, or the next free one; the ink another pen keeps is refused), `tool` naming whose ink; `use: n` takes up that pen's tool and ink; `remove: n`; returns `{pens: [{slot, tool, color, weight}], active?}`), `tool.inkLasso` (draw a loop around marker and highlighter strokes to select them, Shift adding to the selection; the Move tool then takes over), `tool.eraser {mode?, size?}` (drag over strokes: `mode: stroke`, the default, takes each stroke it touches whole; `mode: point` cuts only the part under it, `size` small, medium or large; the mode and size stay for the session; returns `{tool, mode, size}`), `tool.stamp {stamp? | sticker? | component?, library?}`, `tool.mindMap` (a click places a mind map, the first node's text starting
@@ -1967,7 +1992,11 @@ FigCraft plays videos without sound, so mute is state only. Without `index` it s
 fill of the layers and reads the first; `index`, the fill's place among the layer's fills as the
 `fill.*` commands count it, sets or reads only that fill and is refused when it isn't a video fill.
 The presenter's `ui.inspect` lists the video fills on screen under `videos` (`id`, `fill`, `time`,
-`playing`, `muted`). Expressions are `{value: {type: number|string|boolean|color|alias, value}}` (`alias` reads
+`playing`, `muted`). A page's Motion timeline (keyframes and clips, `motion.*`) plays in the
+presenter and the preview pane on the player's copy, from when a screen shows (an overlay's from
+when it opens), stepping at the timeline's fps and starting over when it loops (else holding its
+end); showing another screen leaves it, and the file never changes. `ui.inspect` lists them under
+`timelines` (`root`, `timeMs`, `loop`). Expressions are `{value: {type: number|string|boolean|color|alias, value}}` (`alias` reads
 a variable) or `{op: {op, args}}` with `add` (text joins when a string is involved), `subtract`,
 `multiply`, `divide`, `equals`, `notEqual`, `less`, `lessOrEqual`, `greater`, `greaterOrEqual`,
 `and`, `or`, `not` and `negate`; `{inMode: {variable, mode}}` reads a variable's value in one mode
@@ -2218,9 +2247,11 @@ most when it can't be reached).
 - `library.relink {library? (an enabled library; all of them when omitted)}` links the frames a REST
   import made of instances of library components: each keeps its component's library key, and
   becomes an instance of the component with that key in the library (published from a REST import
-  of the library file, which keeps its mains' keys), copied in; overrides are found by comparing
-  values, and the instance's text and boolean values come back as property values (read from the
-  frame's layers, so an edit made after the import stays). One undo step → `{linked, unlinked,
+  of the library file, which keeps its mains' keys), copied in. The importer keeps the main
+  layer id within each keyed component. Relinking uses it to match renamed text and swapped
+  icons before comparing values. Files imported without these ids still use layer names. The
+  instance's text and boolean properties come from the frame's layers, so an edit made after
+  import stays. One undo step → `{linked, unlinked,
   skipped: [{id, name, error}] (libraries that couldn't be read)}`; `unlinked` counts the frames
   still waiting once the libraries it ran on are done, so with one library named it includes frames
   another enabled library has. Refused while no library is enabled. A build pipeline does it in one step:
@@ -2245,7 +2276,11 @@ most when it can't be reached).
   its name when one layer on each side has it. The default variant (`instance.create` with a set, the Assets
   thumbnail) is the one in the set's top-left corner; `component.editProperty {name, default}`
   moves the chosen variant there, `{name, index}` reorders variant properties (the variants'
-  names follow). `component.properties` on a set reports `conflicts`: variants sharing one
+  names follow). The same `{name, index}` moves a boolean, text, instance swap or slot
+  property: `index` is its zero-based place among those properties only (variant properties stay
+  listed first), every variant of a set and every instance take the new order, and an `index`
+  alone changes nothing but the order. When a variant property has the same name, `name` means
+  the variant one unless `shared: true` is given. `component.properties` on a set reports `conflicts`: variants sharing one
   combination of values, and `malformed`: variants whose name isn't a list of `Property=Value`
   pairs (such as `Busy`) or that names a property twice, whose values can't be chosen until they
   are renamed. Deleting the last variant property names every variant `Default`. A set with
@@ -3408,7 +3443,10 @@ ask for other permissions); `plugin.directory.publish {path | plugin, server}` a
 
 `component.playground {id?, properties? {name: value}, language?, path?, scale?}` tries a component
 with other variant, boolean, text (and instance-swap) property values on a copy and returns its
-properties with their values, its code and, with `path`, a PNG of it. The document doesn't change.
+properties with their values, its code and, with `path`, a PNG of it. A slot takes the id of a
+component or component set in the file to fill it with one instance of it (a set's default variant),
+or `null` (or `""`) to leave it empty; a slot left out shows the main's default content, and an id
+that isn't a component is refused. The document doesn't change.
 
 `style.bind {style, field, variable?}` binds a variable inside a shared style (no `variable`:
 unbinds): `fill` or `fills/<i>/color` and `fills/<i>/stops/<j>/color` on a paint style,
@@ -3536,7 +3574,18 @@ through the outlines of its layers.
   length; medium pressure, 0.5, draws the stroke weight, from a tenth of it to twice it); without
   pressure (a mouse) the stroke stays uniform. `pointer` takes `pressure` and, for drags,
   `pressureTo`. `tool.pencilBrush {preset?, …}` sets the brush new Pencil strokes get (`null`
-  clears it; no `preset` reads it). The desktop app reads pressure from pen input on Windows; in the
+  clears it; no `preset` reads it). A Cmd/Ctrl-click with the Pencil on a layer's stroke (`pointer`
+  with `cmd`) draws nothing and picks up its style instead: its weight (kept to the Pencil's 0.1 to
+  100 range), the colour of its top visible solid stroke paint (a stroke painted only with
+  gradients or images leaves the Pencil's colour as it is) and its brush (none for a plain stroke)
+  become the Pencil's (`tool.ink` and `tool.pencilBrush` read them back). It takes the stroke the
+  canvas shows on top where it is painted (only the sides a border has, a boolean group's around
+  its result, a frame's border over its layers, nothing a mask or a clipping frame's outline leaves
+  out): a click inside a filled shape away from its border, or on a stroke the canvas doesn't show
+  there (under an opaque fill, gradient or image, behind a mask, with no opacity), draws as usual.
+  Whether a stroke shows is the renderer's answer: the canvas around the pointer (only the focused
+  layer in the focus view) changes when the stroke's colours change or it is taken away. A mask
+  that isn't shown never gives its stroke. The desktop app reads pressure from pen input on Windows; in the
   browser from stylus touch events that report a force; macOS and Linux tablets report none.
 
 ### Selection colors
@@ -3759,6 +3808,10 @@ A name a tool or command doesn't take (`run_command {args}` for `params`, a step
 `id` are taken by every command.
 
 ## Resources
+
+`resources/list` always advertises the document, commands and comments. It also lists Markdown
+documents from an open window or an existing headless session. Listing alone never starts a
+window or chooses a new headless session. List again after opening a file to see its documents.
 
 | URI | Content |
 |---|---|

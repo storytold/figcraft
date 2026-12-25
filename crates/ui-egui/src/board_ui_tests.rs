@@ -799,7 +799,7 @@ fn the_bars_colours_go_on_the_picked_cell_or_the_whole_table() {
     let (a, b) = (cell_of(&u, 1, 1), cell_of(&u, 1, 0));
     let at = u.app.to_screen(240.0, 60.0);
     click(&mut u, at);
-    assert_eq!(figcraft_engine::board_table::active_cell(&u.app.session), Some(a));
+    assert_eq!(figcraft_engine::board_table::active_cells(&u.app.session), [a]);
     let blue = swatch(&mut u);
     click(&mut u, blue);
     assert!(filled(&u, a) && !filled(&u, b), "only the picked cell");
@@ -808,10 +808,70 @@ fn the_bars_colours_go_on_the_picked_cell_or_the_whole_table() {
     click(&mut u, off);
     click(&mut u, at);
     assert_eq!(u.app.session.selection(), [t]);
-    assert_eq!(figcraft_engine::board_table::active_cell(&u.app.session), None);
+    assert!(figcraft_engine::board_table::active_cells(&u.app.session).is_empty());
     let blue = swatch(&mut u);
     click(&mut u, blue);
     assert!(filled(&u, b), "the whole table");
+}
+
+/// Several cells of a table: Shift-click picks a range, Cmd/Ctrl-click one more, the bar colours
+/// them all in one undo step, and Escape lets them go.
+#[test]
+fn shift_and_cmd_clicks_pick_several_cells_for_the_bars_colours() {
+    let mut u = board();
+    let t = id(&u.app.run("board.table", json!({"rows": 3, "columns": 3, "x": 0, "y": 0})).unwrap());
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    u.frame(vec![]);
+    let cell = |u: &Ui, r: usize, c: usize| {
+        let d = u.app.session.doc().unwrap();
+        let row = d.node(t).unwrap().children[r];
+        d.node(row).unwrap().children[c]
+    };
+    let filled = |u: &Ui, n: NodeId| !u.app.session.doc().unwrap().node(n).unwrap().fills.is_empty();
+    let picked = |u: &Ui| figcraft_engine::board_table::active_cells(&u.app.session);
+    // In the middle of the cell, however tall the fonts make its row.
+    // The press and the release in one frame (a quick click on a slow frame, the keys let go by
+    // the frame's end) or one frame each.
+    let click_in = |u: &mut Ui, (r, c): (usize, usize), mods: Modifiers, together: bool| {
+        let n = cell(u, r, c);
+        let mid = u.app.session.doc().unwrap().world_bounds(n).unwrap().center();
+        let p = u.app.to_screen(mid.x, mid.y);
+        u.frame_with(vec![Event::PointerMoved(p)], mods);
+        let button = |pressed| Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: mods };
+        if together {
+            u.frame_with(vec![button(true), button(false)], Modifiers::NONE);
+        } else {
+            for pressed in [true, false] {
+                u.frame_with(vec![button(pressed)], mods);
+            }
+        }
+        u.frame_with(vec![], Modifiers::NONE);
+    };
+    let click_with = |u: &mut Ui, at: (usize, usize), mods: Modifiers| click_in(u, at, mods, false);
+    click_with(&mut u, (0, 0), Modifiers::NONE);
+    click_with(&mut u, (1, 1), Modifiers::SHIFT);
+    let range = vec![cell(&u, 0, 0), cell(&u, 0, 1), cell(&u, 1, 0), cell(&u, 1, 1)];
+    assert_eq!((u.app.session.selection(), picked(&u)), (vec![t], range.clone()));
+    click_with(&mut u, (2, 2), Modifiers::COMMAND);
+    assert_eq!((u.app.session.selection(), picked(&u).len()), (vec![t], 5));
+    // Quick Cmd/Ctrl clicks on the same cell come as double and triple clicks, the double with its
+    // press and release in one frame and Cmd/Ctrl let go by the frame's end: each still toggles it.
+    for (left, together) in [(4, true), (5, false)] {
+        click_in(&mut u, (2, 2), Modifiers::COMMAND, together);
+        assert_eq!((u.app.session.selection(), picked(&u).len()), (vec![t], left));
+        assert!(u.app.session.ds().unwrap().text_edit.is_none(), "no typing in the cell");
+    }
+    let tree = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
+    let b = tree.iter().map(|(_, n)| n).find(|n| n.label() == Some("Blue")).and_then(|n| n.bounds()).unwrap();
+    click(&mut u, pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32));
+    assert!(range.iter().all(|c| filled(&u, *c)) && filled(&u, cell(&u, 2, 2)));
+    assert!(!filled(&u, cell(&u, 0, 2)) && !filled(&u, cell(&u, 2, 0)), "only the picked cells");
+    // Escape lets the cells go; the table stays selected.
+    press(&mut u, Key::Escape, Modifiers::NONE);
+    assert_eq!((u.app.session.selection(), picked(&u)), (vec![t], vec![]));
+    u.app.run("edit.undo", json!({}));
+    assert!(!filled(&u, cell(&u, 0, 0)) && !filled(&u, cell(&u, 2, 2)), "one undo step");
 }
 
 /// Moving a selected connector's end with the mouse: it snaps to a side, and with Cmd/Ctrl held it
@@ -1181,4 +1241,40 @@ fn outline_of(b: &Option<BoardItem>) -> Option<BoardShape> {
         Some(BoardItem::Shape { shape, .. }) => Some(*shape),
         _ => None,
     }
+}
+
+#[test]
+fn board_sort_menu_groups_the_selected_stickies() {
+    let mut u = board();
+    let a = id(&u.app.session.execute("board.sticky", &json!({})).unwrap());
+    let b = id(&u.app.session.execute("board.sticky", &json!({"x": 240})).unwrap());
+    let stamp = id(&u.app.session.execute("board.stamp", &json!({"x": 100, "y": 100})).unwrap());
+    select(&mut u, &[a, stamp]);
+    assert!(!has_text(&flat(&u.frame_output(vec![]).shapes), "Sort"));
+    // A marquee from the empty board around both notes takes the stamp on one too.
+    select(&mut u, &[a, b]);
+    u.app.session.execute("view.zoomSelection", &json!({})).unwrap();
+    u.app.session.execute("view.zoomOut", &json!({})).unwrap();
+    select(&mut u, &[]);
+    u.button(u.app.to_screen(-30.0, -30.0), true);
+    for (x, y) in [(100.0, 50.0), (300.0, 150.0), (470.0, 230.0)] {
+        u.frame(vec![Event::PointerMoved(u.app.to_screen(x, y))]);
+    }
+    u.button(u.app.to_screen(470.0, 230.0), false);
+    u.frame(vec![]);
+    let mut selected = u.app.session.selection().to_vec();
+    selected.sort();
+    assert_eq!(selected, [a, b, stamp]);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    click(&mut u, text_center(&shapes, "Sort"));
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    for label in ["Color", "Author", "Stamp count"] {
+        assert!(has_text(&shapes, label));
+    }
+    click(&mut u, text_center(&shapes, "Stamp count"));
+    let section = u.app.session.selection()[0];
+    let doc = u.app.session.doc().unwrap();
+    assert!(doc.is_ancestor(section, a) && doc.is_ancestor(section, b));
+    let group = |id| doc.get(doc.get(id).unwrap().parent.unwrap()).unwrap().name.clone();
+    assert_eq!((group(a), group(b)), ("1 stamp".to_string(), "0 stamps".to_string()));
 }

@@ -39,6 +39,8 @@ pub struct PresentWindow {
     pub doc_uid: u64,
     /// Its comment mode's open thread and draft, apart from the editor's.
     pub comments: crate::comments::CommentUi,
+    /// The toast it raised and until when it shows, in this window, which may cover the editor.
+    pub toast: Option<(String, f64)>,
 }
 
 /// Where a full presenter plays, and what it may do there.
@@ -110,7 +112,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
                 None => app.ui.present.take(),
             };
             if let (Some(pres), Some(doc_uid)) = (closed, tab_file.or_else(|| app.session.ds().ok().map(|d| d.uid))) {
-                app.ui.present_window = Some(PresentWindow { pres, doc_uid, comments: Default::default() });
+                app.ui.present_window = Some(PresentWindow { pres, doc_uid, comments: Default::default(), toast: None });
             }
         }
         None => {}
@@ -123,7 +125,7 @@ pub fn open_window(app: &mut FigApp, start: NodeId) {
     let Ok(ds) = app.session.ds() else { return };
     let mut pres = Presenter::new(start);
     pres.view = app.ui.present_view;
-    app.ui.present_window = Some(PresentWindow { pres, doc_uid: ds.uid, comments: Default::default() });
+    app.ui.present_window = Some(PresentWindow { pres, doc_uid: ds.uid, comments: Default::default(), toast: None });
 }
 
 /// The presentation's own OS window.
@@ -184,12 +186,25 @@ pub fn show_window(app: &mut FigApp, ctx: &egui::Context) {
         }
         // Its comment mode keeps its own thread and draft, so the editor's stay as they are.
         std::mem::swap(&mut app.ui.comments, &mut w.comments);
+        // What it says (a refused device change, a copied link) shows here, not in the editor's
+        // window it may cover; the notifications keep it as they keep every toast.
+        let editor_toast = app.ui.toast.take();
         ended = full(app, ui, &mut w.pres, Host { live, view_only: false, window: true, pop: false, owner: Some(w.doc_uid) });
+        if let Some((msg, _)) = std::mem::replace(&mut app.ui.toast, editor_toast) {
+            w.toast = Some((msg, now + crate::clock::TOAST_SECS));
+        }
         std::mem::swap(&mut app.ui.comments, &mut w.comments);
+        w.toast = w.toast.take().filter(|(_, until)| *until > now);
+        if let Some((msg, _)) = &w.toast {
+            FigApp::draw_toast(ui.ctx(), msg.clone());
+        }
         if ui.input(|i| i.viewport().close_requested()) {
             ended = Some(Ended::Close);
         }
     });
+    if let Some((_, until)) = &w.toast {
+        crate::clock::repaint_in(ctx, until - now);
+    }
     if ended != Some(Ended::Close) {
         app.ui.present_window = Some(w);
     }
@@ -395,7 +410,7 @@ fn settings_for(app: &mut FigApp, owner: Option<u64>, p: &Presenter, mut params:
     match result {
         Ok(_) => true,
         Err(e) => {
-            app.toast(e.to_string());
+            app.toast_engine(&e);
             false
         }
     }
