@@ -1,0 +1,14 @@
+[package]
+name = "figcraft-params"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FigCraft automation arguments shared by the engine and MCP tools"
+
+[lints]
+workspace = true
+
+[dependencies]
+figcraft-color = { workspace = true }
+figcraft-doc = { workspace = true }
+serde_json = { workspace = true }
