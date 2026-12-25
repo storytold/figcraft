@@ -203,6 +203,32 @@ is the from-source manifest for a Flathub submission (not built in CI; vendor cr
 The `linux-riscv64` job cross-compiles with `CROSS_ARCH`/`CROSS_TARGET`/`CROSS_COMPILE` and
 `EMULATOR=qemu-riscv64` and packages only the tarball (`--formats tar`).
 
+#### Arch Linux
+
+The [figcraft-bin recipe](../packaging/linux/aur/PKGBUILD) repackages the stable Arch
+archives. It keeps the desktop entry, icons, app metadata, MIME types, notices, CLI,
+completions and manuals. It conflicts with the direct release package
+(`ai.storyteller.figcraft`) because they install the same files.
+
+After publishing a stable release, set `pkgver` to its version without the leading
+`v` and reset `pkgrel` to 1. For a packaging-only change increment `pkgrel` instead.
+Check both release archives against their published digests, update both
+`sha256sums_*` entries and compare the dependencies with each archive’s `.PKGINFO`.
+From `packaging/linux/aur`, regenerate the metadata and check the package on Arch
+with `base-devel` installed as a regular user.
+
+```sh
+makepkg --printsrcinfo > .SRCINFO
+makepkg --verifysource
+makepkg -Cs
+pacman -Qip "$(makepkg --packagelist)"
+pacman -Qlp "$(makepkg --packagelist)"
+```
+
+Check the version, architecture, conflicts, binaries and license directory.
+Commit only `PKGBUILD` and `.SRCINFO` from that directory. AUR publication is a
+separate step for the package maintainer.
+
 ### FreeBSD
 
 The `freebsd` job runs `packaging/freebsd/package.sh` in a FreeBSD 15.1 VM
