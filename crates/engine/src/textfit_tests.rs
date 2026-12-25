@@ -288,12 +288,16 @@ fn sizes_stay_within_what_every_part_allows() {
     let NodeKind::Text(tx) = &s.doc().unwrap().node(t).unwrap().kind else { panic!() };
     let ratio = tx.style_at(1).font_size / tx.style_at(0).font_size;
     assert!((ratio - 4.0).abs() < 0.01, "the largest style stops the others: {ratio}");
+    let past = json!({"ids": [t], "width": 90000, "height": 90000, "minSize": 2000, "maxSize": 3000});
+    assert!(s.execute("text.fit", &past).is_err(), "a floor the largest style can't follow is refused");
 
     // Shrinking only, a blank text neither grows nor lets the others be larger than it.
     let (blank, large) = (headline(&mut s, "", 300.0), headline(&mut s, "Rye", 300.0));
     ex(&mut s, "node.set", json!({"id": blank, "props": {"fontSize": 50}}));
     ex(&mut s, "text.fit", json!({"ids": [large, blank], "same": true}));
     assert_eq!((size(&s, large), size(&s, blank)), (50.0, 50.0));
+    let r = ex(&mut s, "text.fit", json!({"ids": [blank], "minSize": 60, "maxSize": 70}));
+    assert_eq!((size(&s, blank), entry(&r)["fits"].as_bool()), (60.0, Some(true)), "{r}");
 
     // Lines the layer would cut off don't count as fitting.
     let cut = headline(&mut s, "Sourdough with walnuts", 300.0);

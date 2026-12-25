@@ -201,6 +201,9 @@ impl Job {
         // Room for the largest run to grow in proportion.
         let largest = t.runs.iter().map(|r| r.style.font_size).fold(size, f64::max);
         let max = max.min(MAX_SIZE * size / largest);
+        if let Some(asked) = o.min.filter(|m| o.grow && *m > max) {
+            return Err(bad(cmd, format!("`minSize` ({asked}) is too large for {id}: its largest style would pass {MAX_SIZE} px above {}", px(max))));
+        }
         let min = min.min(max);
         if o.grow && o.max.is_none() && limits.lines.is_none() && limits.height.is_infinite() {
             return Err(bad(cmd, format!("nothing limits the size of {id}: pass `height`, `maxLines` or `maxSize`")));
@@ -215,13 +218,14 @@ impl Job {
 }
 
 /// The largest size every one of `jobs` fits at: the ceiling exactly, else a whole tenth, else the
-/// floor (which may not fit). Blank text keeps its size, the smallest of them when several do.
+/// floor (which may not fit). Blank text keeps its size, the smallest of them when several do, as
+/// far as the floor and the ceiling allow.
 fn largest(jobs: &[Job]) -> f64 {
-    if jobs.iter().all(Job::blank) {
-        return jobs.iter().map(|j| j.text.style.font_size.max(1.0)).fold(MAX_SIZE, f64::min);
-    }
     let max = jobs.iter().map(|j| j.max).fold(MAX_SIZE, f64::min);
     let min = jobs.iter().map(|j| j.min).fold(MAX_SIZE, f64::min).min(max);
+    if jobs.iter().all(Job::blank) {
+        return jobs.iter().map(|j| j.text.style.font_size).fold(MAX_SIZE, f64::min).max(min).min(max);
+    }
     let fits = |size: f64| jobs.iter().all(|j| j.blank() || j.limits.fits(&resized(&j.text, size)));
     if fits(max) {
         return max;
