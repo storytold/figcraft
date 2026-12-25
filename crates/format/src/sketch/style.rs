@@ -359,6 +359,7 @@ fn glass(b: &Value, frost: f64, w: f64, h: f64) -> Value {
         "dispersion": share("chromaticAberrationMultiplier", 0.0),
         "refraction": (share("distortion", 0.5) * GLASS_BEND).min(reach) / depth,
         "depth": depth,
+        "saturation": num(b, "saturation").unwrap_or(1.0),
     })
 }
 

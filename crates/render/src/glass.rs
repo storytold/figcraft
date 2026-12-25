@@ -906,6 +906,24 @@ impl Geometry {
     }
 }
 
+/// Moves each colour away from its grey (Rec. 601 luma) by `s`: 1 leaves it, 0 is that grey.
+/// Alpha stays, and no channel leaves its range.
+fn saturate(p: &mut Pixmap, s: f32) {
+    if (s - 1.0).abs() < 1e-3 {
+        return;
+    }
+    let w = p.width() as usize;
+    fx::rows_mut(p.data_mut(), w, |_, rows| {
+        for px in rows.as_chunks_mut::<4>().0 {
+            let [r, g, b, a] = px.map(f32::from);
+            let grey = 0.299 * r + 0.587 * g + 0.114 * b;
+            // Premultiplied: a channel is at most its alpha.
+            let [r, g, b] = [r, g, b].map(|c| (grey + s * (c - grey)).round().clamp(0.0, a) as u8);
+            *px = [r, g, b, px[3]];
+        }
+    });
+}
+
 /// The glass of a `w` × `h` layer whose `shape` maps through `xf` (local → layer pixels), from
 /// `back`, its backdrop padded by `pad` pixels each way, at `scale` device pixels per unit. `rect`:
 /// the rounded rectangle the shape is, when it is one, so its fields are worked out in closed form.
@@ -938,6 +956,7 @@ pub fn glass(g: &Glass, frame: EffectFrame<'_>, rect: Option<RoundedRect>) -> Op
     };
     let mut frosted = back.clone();
     fx::blur(&mut frosted, g.frost / 2.0 * scale);
+    saturate(&mut frosted, g.saturation as f32);
     let ang = g.light_angle.to_radians();
     let light = (ang.sin() as f32, -ang.cos() as f32);
     // The centre of the layer's bounds in its own frame (see `own_frame`), which `splay` bends away

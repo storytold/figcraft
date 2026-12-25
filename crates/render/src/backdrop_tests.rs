@@ -351,3 +351,26 @@ fn hostile_backdrop_values_do_not_crash() {
     d.get_mut(pane).unwrap().effects = vec![Effect { kind: EffectKind::BackgroundBlur(figcraft_doc::Blur::uniform(1e12)), visible: true }];
     assert!(render_node(&d, f, 0.5).is_some());
 }
+
+/// A glass's saturation moves the backdrop's colours away from (or to) their grey and leaves greys
+/// and alpha alone; 1 changes nothing.
+#[test]
+fn glass_saturation_moves_colours_from_their_grey() {
+    let centre = |hex: &str, saturation: f64| {
+        let mut d = Document::new("t");
+        let p = d.first_page().unwrap();
+        let f = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 200.0, 200.0).unwrap();
+        d.get_mut(f).unwrap().fills = vec![Paint::solid(Color::from_hex(hex).unwrap())];
+        let r = d.create(f, NodeKind::Rectangle, "R", 40.0, 40.0, 120.0, 120.0).unwrap();
+        let n = d.get_mut(r).unwrap();
+        n.fills = vec![];
+        n.effects = vec![Effect { kind: EffectKind::Glass(Glass { saturation, ..Glass::default() }), visible: true }];
+        px(&render_node(&d, f, 1.0).unwrap(), 100, 100)
+    };
+    // Its grey: .299 × 180 + .587 × 90 + .114 × 90 = 117.
+    assert_eq!(centre("B45A5A", 1.0), [180, 90, 90, 255]);
+    assert_eq!(centre("B45A5A", 2.0), [243, 63, 63, 255]);
+    assert_eq!(centre("B45A5A", 0.0), [117, 117, 117, 255]);
+    assert_eq!(centre("B45A5A", 4.0), [255, 9, 9, 255], "red stops at full");
+    assert_eq!(centre("808080", 3.0), [128, 128, 128, 255]);
+}

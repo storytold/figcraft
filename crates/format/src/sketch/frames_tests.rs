@@ -471,7 +471,7 @@ fn tints_keep_opacity() {
 
 #[test]
 fn glass_and_progressive_blurs() {
-    let glass = json!({"_class": "blur", "isEnabled": true, "type": 4, "radius": 10, "distortion": 0.6, "depth": 0.7, "center": "{0.5, 0.5}"});
+    let glass = json!({"_class": "blur", "isEnabled": true, "type": 4, "radius": 10, "distortion": 0.6, "depth": 0.7, "saturation": 1.8, "center": "{0.5, 0.5}"});
     let prog = json!({"_class": "blur", "isEnabled": true, "type": 3, "radius": 24, "isProgressive": true, "center": "{0.5, 0.5}",
         "gradient": {"_class": "gradient", "gradientType": 0, "from": "{0.5, 0}", "to": "{0.5, 1}", "stops": [
             {"_class": "gradientStop", "position": 0, "color": color(0.0, 0.0, 0.0, 1.0)}, {"_class": "gradientStop", "position": 1, "color": color(0.0, 0.0, 0.0, 0.0)}]}});
@@ -479,7 +479,8 @@ fn glass_and_progressive_blurs() {
         styled(rect("Glass", 0.0, 0.0, 40.0, 40.0), "blurs", json!([glass])),
         styled(rect("Prog", 50.0, 0.0, 40.0, 40.0), "blurs", json!([prog])),
     ]);
-    assert!(matches!(node(&doc, "Glass").effects[0].kind, figcraft_doc::EffectKind::Glass(_)), "{warnings:?}");
+    let figcraft_doc::EffectKind::Glass(g) = &node(&doc, "Glass").effects[0].kind else { panic!("not glass: {warnings:?}") };
+    assert_eq!(g.saturation, 1.8);
     let figcraft_doc::EffectKind::BackgroundBlur(b) = &node(&doc, "Prog").effects[0].kind else { panic!("not a background blur") };
     assert_eq!(b.blur_type, figcraft_doc::BlurType::Progressive);
     // Sketch's radius is the blur's standard deviation; FigCraft's twice it.

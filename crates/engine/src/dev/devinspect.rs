@@ -469,14 +469,15 @@ pub fn properties_with(doc: &Document, id: NodeId, fmt: ColorFormat) -> Vec<Sect
             EffectKind::Glass(g) => prop(
                 "Glass",
                 format!(
-                    "{}° {}% refraction {}% depth {} dispersion {}% frost {} splay {}%",
+                    "{}° {}% refraction {}% depth {} dispersion {}% frost {} splay {}%{}",
                     num(g.light_angle),
                     pct(g.light_intensity),
                     pct(g.refraction),
                     num(g.depth),
                     pct(g.dispersion),
                     num(g.sanitized().frost),
-                    pct(g.splay)
+                    pct(g.splay),
+                    if g.saturation == 1.0 { String::new() } else { format!(" saturation {}%", pct(g.saturation)) }
                 ),
             ),
             EffectKind::Shader(s) => prop(
