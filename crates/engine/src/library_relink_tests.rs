@@ -248,3 +248,54 @@ fn a_label_hidden_after_the_import_stays_hidden() {
     let text = doc.subtree(go.id).into_iter().filter_map(|i| doc.node(i)).find(|n| matches!(n.kind, NodeKind::Text(_))).unwrap();
     assert!(!text.visible);
 }
+
+#[test]
+fn relinking_uses_the_library_layer_id_when_a_label_and_swapped_icon_were_renamed() {
+    let dir = std::env::temp_dir().join(format!("figcraft-relink-renamed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let library = dir.join("kit.figcraft");
+    let screen = dir.join("screen.figcraft");
+    let mut kit = Session::new();
+    let kit_json = rest(
+        "Kit",
+        json!([
+            {"type": "COMPONENT", "id": "1:1", "name": "Dot"},
+            {"type": "COMPONENT", "id": "1:2", "name": "Star"},
+            {"type": "COMPONENT", "id": "2:1", "name": "Button", "children": [
+                {"type": "INSTANCE", "id": "2:2", "name": "Icon", "componentId": "1:1"},
+                {"type": "TEXT", "id": "2:3", "name": "Label", "characters": "Button"},
+                {"type": "TEXT", "id": "2:4", "name": "Hint", "characters": "Hint"}
+            ]}
+        ]),
+        json!({"1:1": {"key": "dot"}, "1:2": {"key": "star"}, "2:1": {"key": "button"}}),
+    );
+    open(&mut kit, &kit_json, "kit.json");
+    ex(&mut kit, "library.publish", json!({}));
+    ex(&mut kit, "file.saveAs", json!({"path": library}));
+    let screen_json = rest(
+        "Screen",
+        json!([{"type": "INSTANCE", "id": "5:1", "componentId": "40:1", "name": "Action", "children": [
+            {"type": "TEXT", "id": "I5:1;2:4", "name": "Extra", "characters": "Irreversible"},
+            {"type": "INSTANCE", "id": "I5:1;2:2", "name": "Star", "componentId": "40:2"},
+            {"type": "TEXT", "id": "I5:1;2:3", "name": "Delete", "characters": "Delete"}
+        ]}]),
+        json!({"40:1": {"key": "button", "remote": true}, "40:2": {"key": "star", "remote": true}}),
+    );
+    let mut imported = Session::new();
+    open(&mut imported, &screen_json, "screen.json");
+    ex(&mut imported, "file.saveAs", json!({"path": screen}));
+    let mut s = Session::new();
+    ex(&mut s, "file.open", json!({"path": screen}));
+    ex(&mut s, "library.add", json!({"path": library}));
+    let out = ex(&mut s, "library.relink", json!({}));
+    assert_eq!(out["linked"], 2, "{out}");
+    let doc = s.doc().unwrap();
+    let action = layer(doc, "Action", |n| main_of(n).is_some());
+    let children: Vec<_> = action.children.iter().filter_map(|i| doc.node(*i)).collect();
+    let text: Vec<_> = children.iter().filter_map(|n| Some(n.kind.text()?.characters.as_str())).collect();
+    assert_eq!(text, ["Delete", "Irreversible"], "the library's order with the screen's edits");
+    let icon = children.iter().find_map(|n| main_of(n)).unwrap();
+    assert_eq!(doc.node(icon).unwrap().name, "Star");
+    healthy(&s);
+    let _ = std::fs::remove_dir_all(dir);
+}
