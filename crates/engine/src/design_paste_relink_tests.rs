@@ -833,10 +833,13 @@ fn overlapping_recovered_definitions_have_one_parent_per_child() {
     let dest_page = doc.pages[0];
     let existing = doc.create(dest_page, main(), "A", 0., 0., 10., 10.).unwrap();
     for n in [src.get_mut(a).unwrap(), doc.get_mut(existing).unwrap()] {
+        n.plugin_data.insert("fig.guid".into(), "1:11".into());
+        n.plugin_data.insert("fig.file".into(), "Source".into());
         n.plugin_data.insert("fig.key".into(), "outer".into());
     }
     let mut pasted = BTreeMap::from([(instance, doc.alloc_id())]);
     crate::library::retain_design_mains(&mut doc, &src, &mut pasted).unwrap();
+    assert_eq!(doc.nodes().filter(|n| n.name == "A").map(|n| n.id).collect::<Vec<_>>(), [existing]);
     let (inner, outer) = (pasted[&c], pasted[&b]);
     assert!(
         matches!(&doc.get(inner).unwrap().kind, NodeKind::Component {props,..} if matches!(props.get("Swap"),Some(PropDef::InstanceSwap{default,..}) if *default==outer))

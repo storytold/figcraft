@@ -104,6 +104,9 @@ fn layer_names_decode_id_escapes() {
     assert_eq!(layer_name("bad_xZZ_escape", "Group"), "bad_xZZ_escape");
     assert_eq!(layer_name("tail_x2", "Group"), "tail_x2");
     assert_eq!(layer_name("ctl_x07_", "Group"), "ctl_x07_");
+    for bad in ["_x0000_", "_xD800_", "_xFFFE_", "_x110000_", "_x+7_", "_xé_"] {
+        assert_eq!(layer_name(bad, "Group"), bad);
+    }
     assert_eq!(layer_name("", "Group"), "Group");
     assert_eq!(layer_name("é_x41_", "Group"), "éA");
 }

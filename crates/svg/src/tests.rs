@@ -720,3 +720,164 @@ fn live_text_drawn_closer_together_is_outlined() {
     let svg = export_svg(&d, &[id], &SvgOptions { outline_text: false, ..SvgOptions::default() }).unwrap();
     assert!(!svg.contains("<tspan") && svg.contains("<path "), "{svg}");
 }
+
+#[test]
+fn clipboard_keeps_height_fitted_text_live_at_its_saved_baselines() {
+    let Some((d, id, _)) = stand_in_text(true) else { return };
+    let (layout, _) = figcraft_text::layout_node(d.get(id).unwrap()).unwrap();
+    let sy = layout.glyphs[0].warp.as_coeffs()[3];
+    assert!(sy > 0.0 && sy < 1.0);
+    let opts = SvgOptions { outline_text: false, clipboard_name: Some("Label".into()), ..Default::default() };
+    let svg = export_svg(&d, &[id], &opts).unwrap();
+    assert!(svg.contains(&format!("<text transform=\"matrix(1 0 0 {} ", coeff(sy))), "{svg}");
+    let ys: Vec<f64> =
+        svg.split("<tspan ").skip(1).map(|span| span.split_once("y=\"").unwrap().1.split('"').next().unwrap().parse().unwrap()).collect();
+    assert_eq!(ys.len(), layout.lines.len());
+    for (line, y) in layout.lines.iter().zip(ys) {
+        assert!((layout.glyphs[line.glyph_start].y - y * sy).abs() < 0.001);
+    }
+}
+
+#[test]
+fn clipboard_stroked_type_keeps_the_outline_over_its_shadow() {
+    let Some((mut d, id, _)) = stand_in_text(false) else { return };
+    let n = d.get_mut(id).unwrap();
+    n.stroke.weight = 1.0;
+    n.strokes = vec![Paint::solid(Color::from_hex("00000080").unwrap())];
+    n.effects = vec![Effect {
+        kind: EffectKind::DropShadow(Shadow { offset: (3.0, 4.0), color: Color::BLACK, show_behind: false, ..Default::default() }),
+        visible: true,
+    }];
+    let opts = SvgOptions { clipboard_name: Some("Count".into()), outline_text: false, ..Default::default() };
+    let svg = export_svg(&d, &[id], &opts).unwrap();
+    assert!(!svg.contains("<feImage"));
+    let (_, ink) = svg.split_once("<image ").unwrap();
+    assert!(ink.contains("<path "));
+    let mut dest = Document::new("Received");
+    let page = dest.first_page().unwrap();
+    let imported = import_svg_with_notes(&mut dest, svg.as_bytes(), page, 0., 0., "Count").unwrap();
+    assert!(imported.notes.is_empty(), "{:?}", imported.notes);
+    assert_eq!(dest.images.len(), 1);
+    assert!(dest.nodes().any(|n| matches!(n.kind, NodeKind::Vector { .. })));
+    let file = export_svg(&d, &[id], &SvgOptions::default()).unwrap();
+    assert!(file.contains("<feImage"));
+}
+
+#[test]
+fn clipboard_names_are_limited_before_xml_escaping() {
+    check_clipboard_name(&format!("{}Label", "_".repeat(40)));
+}
+
+#[test]
+fn clipboard_names_preserve_unicode_and_literal_escape_sequences() {
+    for name in ["★ Favourite", "Non\u{a0}breaking", "雪 · ★ _x2605_", "\u{f0000}"] {
+        check_clipboard_name(name);
+    }
+}
+
+fn check_clipboard_name(name: &str) {
+    let mut d = Document::new("Names");
+    let id = d.create(d.first_page().unwrap(), NodeKind::Rectangle, name, 0., 0., 20., 20.).unwrap();
+    d.get_mut(id).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+    let opts = SvgOptions { include_ids: true, clipboard_name: Some(name.into()), ..Default::default() };
+    let svg = export_svg(&d, &[id], &opts).unwrap();
+    let mut dest = Document::new("Dest");
+    let page = dest.first_page().unwrap();
+    import_svg(&mut dest, svg.as_bytes(), page, 0., 0., "Root").unwrap();
+    assert!(dest.nodes().any(|n| n.name == name), "{svg}");
+}
+
+fn paste_label(text: &str, align: figcraft_doc::TextAlignH, truncate: bool) -> String {
+    paste_paragraph(figcraft_doc::TextData::new(text), align, truncate)
+}
+
+fn paste_paragraph(mut t: figcraft_doc::TextData, align: figcraft_doc::TextAlignH, truncate: bool) -> String {
+    use figcraft_doc::TextAutoResize;
+    figcraft_text::scan_system_fonts();
+    let mut doc = Document::new("Label");
+    t.align_h = align;
+    t.auto_resize = if truncate { TextAutoResize::Truncate } else { TextAutoResize::None };
+    let id = doc.create(doc.first_page().unwrap(), NodeKind::Text(t.into()), "Caption", 0., 0., 180., if truncate { 18. } else { 120. }).unwrap();
+    doc.get_mut(id).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+    let (layout, _) = figcraft_text::layout_node(doc.get(id).unwrap()).unwrap();
+    if label_font_available() {
+        assert_eq!(layout.truncated, truncate);
+    }
+    let opts = SvgOptions { clipboard_name: Some("Root".into()), outline_text: false, ..Default::default() };
+    export_svg(&doc, &[id], &opts).unwrap()
+}
+
+// Called after paste_paragraph scans system fonts. Without any face, we
+// can still check the clipboard contents but cannot measure or import glyphs.
+fn label_font_available() -> bool {
+    figcraft_text::fontdb::find_face("Inter", "Regular").is_some()
+}
+
+#[test]
+fn clipboard_truncated_type_preserves_the_ellipsis_without_revealing_cut_text() {
+    let svg = paste_label("Line one\nHidden copy\nThird", figcraft_doc::TextAlignH::Left, true);
+    assert!(!svg.contains("<text") && !svg.contains("Hidden copy"));
+    if label_font_available() {
+        assert!(svg.contains("<path "));
+    }
+}
+
+#[test]
+fn clipboard_justification_keeps_the_laid_out_glyph_positions() {
+    let svg = paste_label("One two three four five six seven eight nine ten", figcraft_doc::TextAlignH::Justified, false);
+    assert!(!svg.contains("<text") && svg.contains("<path "));
+}
+
+#[test]
+fn clipboard_direction_follows_each_paragraph() {
+    let svg = paste_label("Hello!\nשלום!", figcraft_doc::TextAlignH::Left, false);
+    assert!(svg.contains("שלום!") && svg.contains("Hello!"));
+    if label_font_available() {
+        assert_eq!(svg.matches("direction=\"rtl\"").count(), 1, "{svg}");
+    }
+}
+
+#[test]
+fn positioned_rtl_hebrew_keeps_the_first_line_indent() {
+    let mut text = figcraft_doc::TextData::new("שלום!\nשלום!");
+    text.paragraph_indent = 24.;
+    let svg = paste_paragraph(text, figcraft_doc::TextAlignH::Right, false);
+    assert_eq!(svg.matches("שלום!").count(), 2, "{svg}");
+    if label_font_available() {
+        assert_eq!(svg.matches("<tspan x=\"156\"").count(), 2, "{svg}");
+    }
+}
+
+#[test]
+fn positioned_rtl_hebrew_hangs_the_opening_quote_outside_the_box() {
+    let mut text = figcraft_doc::TextData::new("“שלום”");
+    text.hanging_punctuation = true;
+    let svg = paste_paragraph(text, figcraft_doc::TextAlignH::Right, false);
+    assert!(svg.contains("“שלום”"));
+    if !label_font_available() {
+        return;
+    }
+    let (_, span) = svg.split_once("<tspan x=\"").unwrap();
+    let (x, _) = span.split_once('"').unwrap();
+    assert!(x.parse::<f64>().unwrap() > 180., "{svg}");
+}
+
+#[test]
+fn clipboard_rtl_anchor_survives_editable_import() {
+    let mut text = figcraft_doc::TextData::new("Hello!\nשלום!");
+    text.paragraph_indent = 24.;
+    let svg = paste_paragraph(text, figcraft_doc::TextAlignH::Right, false);
+    let mut dest = Document::new("Dest");
+    let page = dest.first_page().unwrap();
+    import_svg(&mut dest, svg.as_bytes(), page, 0., 0., "Root").unwrap();
+    if !label_font_available() {
+        assert!(svg.contains("Hello!") && svg.contains("שלום!"));
+        assert!(dest.validate().is_empty());
+        return;
+    }
+    let latin = dest.nodes().find(|n| matches!(&n.kind, NodeKind::Text(t) if t.characters == "Hello!")).unwrap();
+    assert!((dest.world_transform(latin.id).as_coeffs()[4] + latin.width - 180.).abs() < 1.);
+    let caption = dest.nodes().find(|n| matches!(&n.kind, NodeKind::Text(t) if t.characters == "שלום!")).unwrap();
+    let right = dest.world_transform(caption.id).as_coeffs()[4] + caption.width;
+    assert!((right - 156.).abs() < 0.01, "right edge {right} in {svg}");
+}

@@ -259,3 +259,20 @@ fn text_layers_are_named_by_their_text_or_id() {
     assert_eq!(n.kind.text().map(|t| t.style.font_size), Some(20.0));
     assert_eq!(n.transform.as_coeffs()[0], 1.0);
 }
+
+#[test]
+fn document_css_can_center_a_right_to_left_label() {
+    figcraft_text::scan_system_fonts();
+    if figcraft_text::fontdb::find_face("Inter", "Regular").is_none() {
+        return;
+    }
+    for marker in ["", r#"data-figcraft-rtl-start="true""#] {
+        let (d, _) = import(&format!(
+            r#"<style>.caption {{ text-anchor: middle }}</style>
+            <text><tspan class="caption" x="100" y="40" direction="rtl" unicode-bidi="isolate" text-anchor="start" {marker}>שלום!</tspan></text>"#,
+        ));
+        let label = d.nodes().find(|n| matches!(&n.kind, figcraft_doc::NodeKind::Text(t) if t.characters == "שלום!")).unwrap();
+        let center = d.world_transform(label.id).as_coeffs()[4] + label.width / 2.;
+        assert!((center - 100.).abs() < 0.01, "center {center} with {marker}");
+    }
+}

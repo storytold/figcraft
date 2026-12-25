@@ -255,3 +255,94 @@ fn clipboard_crops_each_image_into_its_own_named_layer_under_one_frame_clip() {
     assert_eq!(centre("Left sample").red(), 255);
     assert_eq!(centre("Right sample").green(), 190);
 }
+
+#[test]
+fn cropped_frame_background_excludes_its_editable_children() {
+    use figcraft_color::{ImageScaleMode, PaintKind};
+    use figcraft_doc::{ImageData, TextData};
+    figcraft_text::scan_system_fonts();
+    let mut doc = Document::new("Clipboard test");
+    let page = doc.first_page().unwrap();
+    let frame = doc.create(page, NodeKind::Frame, "Ticket", 20., 30., 80., 40.).unwrap();
+    let mut strip = Pixmap::new(32, 8).unwrap();
+    for (i, pixel) in strip.data_mut().chunks_exact_mut(4).enumerate() {
+        pixel.copy_from_slice(if i % 32 < 16 { &[250, 0, 0, 255] } else { &[0, 170, 0, 255] });
+    }
+    let key = "frame-background-strip";
+    doc.images.insert(key.into(), ImageData::new(figcraft_render::encode_png(&strip).unwrap().into(), 32, 8));
+    let mut fill = Paint::image(key, ImageScaleMode::Crop);
+    if let PaintKind::Image(img) = &mut fill.kind {
+        img.crop = Some([0.5, 0., 0., 1., 0.5, 0.]);
+    }
+    doc.get_mut(frame).unwrap().fills = vec![fill];
+    let badge = doc.create(frame, NodeKind::Rectangle, "Badge", 25., 5., 30., 30.).unwrap();
+    doc.get_mut(badge).unwrap().fills = vec![Paint::solid(Color::WHITE)];
+    let label = doc.create(frame, NodeKind::Text(TextData::new("Edit me").into()), "1 / Label", 1., 1., 76., 36.).unwrap();
+    doc.get_mut(label).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+    let opts = SvgOptions { clipboard_name: Some("Ticket".into()), outline_text: false, include_ids: true, ..Default::default() };
+    let svg = export_svg(&doc, &[frame], &opts).unwrap();
+    assert_eq!(svg.matches("<image").count(), 1);
+    assert!(!svg.contains("<pattern"));
+    let encoded = svg.split_once("data:image/png;base64,").unwrap().1.split('"').next().unwrap();
+    let pixels = Pixmap::decode_png(&base64::engine::general_purpose::STANDARD.decode(encoded).unwrap()).unwrap();
+    let centre = pixels.pixel(pixels.width() / 2, pixels.height() / 2).unwrap();
+    assert_eq!((centre.red(), centre.green()), (0, 170), "the white child was not flattened into the crop");
+    assert!(svg.contains("<text") && svg.contains("Edit me"));
+    assert!(svg.contains("id=\"_x31__x20__x2F__x20_Label\""));
+    let mut reopened = Document::new("Received");
+    let page = reopened.first_page().unwrap();
+    import_svg(&mut reopened, svg.as_bytes(), page, 0., 0., "Ticket").unwrap();
+    if figcraft_text::fontdb::find_face("Inter", "Regular").is_some() {
+        assert!(reopened.nodes().any(|n| matches!(&n.kind, NodeKind::Text(t) if t.characters == "Edit me")));
+        assert!(reopened.nodes().any(|n| n.name == "1 / Label"));
+    }
+    assert!(reopened.nodes().any(|n| n.name == "Badge"));
+    assert_eq!(reopened.images.len(), 1);
+    doc.get_mut(label).unwrap().strokes = vec![Paint::solid(Color::WHITE)];
+    assert!(!export_svg(&doc, &[frame], &opts).unwrap().contains("<text"));
+}
+
+fn image_frame() -> (Document, NodeId) {
+    let mut doc = Document::new("Frame");
+    let src = doc.create(doc.first_page().unwrap(), NodeKind::Frame, "Photo", 100., 100., 20., 20.).unwrap();
+    let mut strip = Pixmap::new(20, 20).unwrap();
+    for pixel in strip.data_mut().chunks_exact_mut(4) {
+        pixel.copy_from_slice(&[0, 255, 255, 255]);
+    }
+    doc.images.insert("cyan".into(), figcraft_doc::ImageData::new(figcraft_render::encode_png(&strip).unwrap().into(), 20, 20));
+    doc.get_mut(src).unwrap().fills = vec![Paint::image("cyan", figcraft_color::ImageScaleMode::Fill)];
+    let child = doc.create(src, NodeKind::Rectangle, "Badge", 0., 0., 5., 5.).unwrap();
+    doc.get_mut(child).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+    (doc, src)
+}
+
+#[test]
+fn clipboard_pass_through_background_keeps_its_blend_mode() {
+    use figcraft_color::BlendMode;
+    let (mut doc, src) = image_frame();
+    let n = doc.get_mut(src).unwrap();
+    n.blend = BlendMode::PassThrough;
+    n.fills[0].blend = BlendMode::Multiply;
+    let opts = SvgOptions { clipboard_name: Some("Frame".into()), ..Default::default() };
+    let svg = export_svg(&doc, &[src], &opts).unwrap();
+    assert!(svg.contains("mix-blend-mode:multiply") && svg.contains("data-name=\"Badge\""));
+}
+
+#[test]
+fn clipboard_pattern_places_frame_images_in_tile_coordinates() {
+    use figcraft_color::PatternPaint;
+    let (mut doc, src) = image_frame();
+    let dst = doc.create(doc.first_page().unwrap(), NodeKind::Rectangle, "Pattern", 0., 0., 80., 80.).unwrap();
+    doc.get_mut(dst).unwrap().fills = vec![Paint { kind: PaintKind::Pattern(PatternPaint::new(src.0)), ..Paint::solid(Color::WHITE) }];
+    let opts = SvgOptions { clipboard_name: Some("Pattern".into()), ..Default::default() };
+    let svg = export_svg(&doc, &[dst], &opts).unwrap();
+    let tile = svg.split_once("<pattern ").unwrap().1.split_once("</pattern>").unwrap().0;
+    let image = tile.split_once("<image ").unwrap().1;
+    assert!(!image.contains("transform="));
+    let encoded = image.split_once("data:image/png;base64,").unwrap().1.split('"').next().unwrap();
+    let pixels = Pixmap::decode_png(&base64::engine::general_purpose::STANDARD.decode(encoded).unwrap()).unwrap();
+    let p = pixels.pixel(pixels.width() / 2, pixels.height() / 2).unwrap();
+    assert_eq!((p.red(), p.green(), p.blue()), (0, 255, 255));
+    let badge = pixels.pixel(2, 2).unwrap();
+    assert_eq!((badge.green(), badge.alpha()), (0, 255));
+}
