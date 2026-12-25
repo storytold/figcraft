@@ -358,3 +358,33 @@ fn view_toggles_say_their_state_and_nothing_selected_stays_quiet() {
     u.app.run("vector.flatten", json!({"ids": [999_999]}));
     assert!(toast(&u).is_some());
 }
+
+#[test]
+fn command_space_drag_zooms_around_the_press_without_selecting_or_panning() {
+    let mut s = Session::new();
+    s.execute("shape.rectangle", &json!({"width": 100, "height": 80})).unwrap();
+    let mut u = Ui::new(s);
+    let anchor = u.app.canvas.rect.center() + egui::vec2(-60.0, 40.0);
+    let page = u.app.to_page(anchor);
+    let before = view(&u);
+    let selected = u.app.session.selection();
+    let space = |pressed| Event::Key { key: Key::Space, physical_key: None, pressed, repeat: false, modifiers: cmd() };
+    let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: cmd() };
+    u.frame_with(vec![Event::PointerMoved(anchor), space(true)], cmd());
+    u.frame_with(vec![button(anchor, true)], cmd());
+    let right = anchor + egui::vec2(160.0, 20.0);
+    u.frame_with(vec![Event::PointerMoved(right)], cmd());
+    assert!(view(&u).2 > before.2);
+    assert!(u.app.to_screen(page.x, page.y).distance(anchor) < 0.01);
+    u.frame_with(vec![Event::PointerMoved(anchor)], cmd());
+    assert_eq!(view(&u), before);
+    let left = anchor - egui::vec2(100.0, 0.0);
+    u.frame_with(vec![Event::PointerMoved(left), button(left, false), space(false), Event::PointerMoved(right)], cmd());
+    let released = view(&u);
+    assert!(released.2 < before.2);
+    assert!(u.app.to_screen(page.x, page.y).distance(anchor) < 0.01);
+    u.frame(vec![Event::PointerMoved(anchor)]);
+    assert_eq!(view(&u), released);
+    assert_eq!(u.app.session.selection(), selected);
+    assert!(u.app.ui.key_box.is_none());
+}

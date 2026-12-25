@@ -131,6 +131,9 @@ pub struct CanvasState {
     /// The zoom tool (Z held): zooming out (Alt) or in, and where its drag started.
     zoom_tool: Option<bool>,
     zoom_drag: Option<Pos2>,
+    /// Cmd/Ctrl+Space held for a horizontal zoom drag, or tapped for keyboard selection.
+    scrub_zoom: Option<input::ScrubZoom>,
+    pub(crate) area_on_release: bool,
     /// The stamp wheel, while it is open (Y held on a board).
     pub wheel: Option<stamp_wheel::Wheel>,
     /// An emote clicked on the wheel, streaming from the pointer while its button stays down.
@@ -257,6 +260,8 @@ impl Default for CanvasState {
             emote_stream: None,
             placing: None,
             zoom_drag: None,
+            scrub_zoom: None,
+            area_on_release: false,
             last_pointer: None,
             hovering: false,
             last_hover: None,

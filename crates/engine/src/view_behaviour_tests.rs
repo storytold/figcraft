@@ -191,6 +191,7 @@ fn the_zoom_tool_and_pointer_zoom_keep_the_point_under_the_pointer() {
     let rows: Vec<(Value, f64, &str)> = vec![
         (json!({"x": 100, "y": 50}), 2.0, "a click with the zoom tool zooms in a step about the clicked point"),
         (json!({"x": 100, "y": 50, "out": true}), 0.5, "Alt with the zoom tool zooms out about the clicked point"),
+        (json!({"x": 100, "y": 50, "zoom": 1.375}), 1.375, "a continuous drag can stop between steps"),
     ];
     for (p, zoom, why) in rows {
         ex(&mut s, "view.set", json!({"zoom": 1, "cx": 0, "cy": 0}));
@@ -200,6 +201,9 @@ fn the_zoom_tool_and_pointer_zoom_keep_the_point_under_the_pointer() {
         assert!(near(view(&s).zoom, zoom), "{why}");
         assert!(near(before.0, after.0) && near(before.1, after.1), "{why}: the point moved from {before:?} to {after:?}");
     }
+    let saved = view(&s);
+    assert!(s.execute("view.zoomAt", &json!({"x": 100, "y": 50, "zoom": -2})).is_err());
+    assert_eq!(view(&s), saved);
     // Dragging an area with the zoom tool fills the view with it.
     ex(&mut s, "view.zoomAt", json!({"x": 0, "y": 0, "width": 300, "height": 200}));
     let v = view(&s);

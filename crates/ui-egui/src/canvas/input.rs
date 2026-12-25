@@ -41,6 +41,57 @@ fn left(app: &mut FigApp) {
     app.session.pointer_left();
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ScrubZoom {
+    file: u64,
+    page: figcraft_doc::NodeId,
+    start_x: f32,
+    anchor: Point,
+    zoom: f64,
+}
+
+/// A horizontal drag doubles or halves the starting zoom every 160 screen points. Using
+/// distance from the press keeps it reversible even after reaching the zoom limits.
+fn scrub_zoom(app: &mut FigApp, resp: &egui::Response, press: Option<(Pos2, egui::Modifiers)>, release: Option<Pos2>, typing: bool) -> bool {
+    let ctx = &resp.ctx;
+    let Ok(ds) = app.session.ds() else { return false };
+    if let Some((pos, m)) = press
+        && m.command
+        && !typing
+        && !app.canvas.dragging
+        && app.canvas.middle_pan.is_none()
+        && resp.hovered()
+        && app.canvas.rect.contains(pos)
+        && ctx.input(|i| space_at_button(i, true) == Some(true))
+    {
+        app.canvas.area_on_release = false;
+        app.canvas.scrub_zoom = Some(ScrubZoom { file: ds.uid, page: ds.page, start_x: pos.x, anchor: app.to_page(pos), zoom: ds.view.zoom });
+        app.ui.layers_focus = false;
+        app.ui.pages_focus = None;
+        app.ui.key_box = None;
+        app.ui.pick = None;
+    }
+    let Some(drag) = app.canvas.scrub_zoom.take() else { return false };
+    if (drag.file, drag.page) != (ds.uid, ds.page) {
+        return false;
+    }
+    let down = ctx.input(|i| i.pointer.primary_down());
+    if down {
+        app.canvas.scrub_zoom = Some(drag);
+    }
+    app.canvas.space_pan = false;
+    if let Some(pos) = release.or_else(|| ctx.input(|i| i.pointer.hover_pos())) {
+        let dx = f64::from(pos.x - drag.start_x);
+        use figcraft_engine::ViewState;
+        let zoom = (drag.zoom * (dx / 160.0).exp2()).clamp(ViewState::MIN_ZOOM, ViewState::MAX_ZOOM);
+        app.canvas.zoom_tool = Some(dx < 0.0);
+        if zoom.is_finite() && zoom != ds.view.zoom {
+            app.run("view.zoomAt", json!({"x": drag.anchor.x, "y": drag.anchor.y, "zoom": zoom}));
+        }
+    }
+    true
+}
+
 /// The zoom tool while Z is held (Alt: zoom out): a click zooms a step about the pointer, a drag
 /// zooms to the dragged area. Takes the pointer from the other tools while it's active.
 fn zoom_tool(app: &mut FigApp, ui: &Ui, resp: &egui::Response, pos: Pos2, mods: egui::Modifiers, typing: bool) -> bool {
@@ -298,21 +349,21 @@ fn settle_click(app: &mut FigApp, ctx: &egui::Context) {
     }
 }
 
-/// Whether Space was down when the primary button went up this frame (None: it didn't), from the
-/// order of the frame's events: the last Space event before the release says, or else the state
-/// the frame began with.
-fn space_at_release(i: &egui::InputState) -> Option<bool> {
-    let release =
-        i.events.iter().position(|e| matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. }))?;
+/// Read Space at the primary button event, even when the key changes later in the frame.
+fn space_at_button(i: &egui::InputState, down: bool) -> Option<bool> {
+    let button = i
+        .events
+        .iter()
+        .position(|e| matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed, .. } if *pressed == down))?;
     // Space's event: (down after it, down before it; a key repeat was down already).
     let space = |e: &egui::Event| match e {
         egui::Event::Key { key: egui::Key::Space, pressed, repeat, .. } => Some((*pressed, *repeat || !*pressed)),
         _ => None,
     };
-    Some(match i.events[..release].iter().rev().find_map(space) {
+    Some(match i.events[..button].iter().rev().find_map(space) {
         Some((down, _)) => down,
-        // None before the release: as it was before the first one after it, or as it is now.
-        None => i.events[release..].iter().find_map(space).map_or_else(|| i.key_down(egui::Key::Space), |(_, before)| before),
+        // None before the button event: as it was before the first one after it, or as it is now.
+        None => i.events[button..].iter().find_map(space).map_or_else(|| i.key_down(egui::Key::Space), |(_, before)| before),
     })
 }
 
@@ -340,7 +391,7 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     let typing_elsewhere = crate::a11y::field_focused(&ctx);
     // A drop takes Space as it was when the button went up, even where Space went down or up later
     // in the same frame.
-    let space_keep = ctx.input(space_at_release).unwrap_or(space) && !editing_text && !typing_elsewhere;
+    let space_keep = ctx.input(|i| space_at_button(i, false)).unwrap_or(space) && !editing_text && !typing_elsewhere;
     let space = space && !editing_text && !typing_elsewhere;
     // Space pressed while layers are being moved keeps them in their parent instead of panning.
     let moving = app.canvas.dragging && app.session.tool.moves_layers();
@@ -371,6 +422,9 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
         }
         (press, release)
     });
+    if scrub_zoom(app, resp, press, release.map(|(p, _)| p), editing_text || typing_elsewhere) {
+        return true;
+    }
     let release_mods = release.map_or(mods, |(_, m)| m);
     let Some(pos) = hover_pos.filter(|p| app.canvas.rect.contains(*p)) else {
         // A drag released off the canvas, or off the window, ends where the button went up, else

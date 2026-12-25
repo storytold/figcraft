@@ -242,6 +242,7 @@ pub(crate) fn handle_input(
     // The last key pressed: the browser sends it before its clipboard event.
     let mut last_key = None;
     for ev in &events {
+        resolve_area_chord(app, ev);
         match ev {
             Event::ModifiersChanged(m) => held = *m,
             Event::WindowFocused(false) => held = Modifiers::NONE,
@@ -287,6 +288,30 @@ pub(crate) fn handle_input(
             }
             _ => {}
         }
+    }
+}
+
+fn run_or_defer_area(app: &mut FigApp, ctx: &Context, id: &str, key: Key, m: Modifiers) {
+    if id == "select.area" && key == Key::Space && m.command {
+        app.canvas.area_on_release = !ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed());
+    } else {
+        run_binding(app, id);
+    }
+}
+
+/// Ctrl+Space is also the keyboard selection shortcut on Windows and Linux. A tap
+/// starts selection, a pointer press takes the chord for zooming instead.
+fn resolve_area_chord(app: &mut FigApp, event: &Event) {
+    if !app.canvas.area_on_release {
+        return;
+    }
+    match event {
+        Event::PointerButton { pressed: true, .. } | Event::WindowFocused(false) => app.canvas.area_on_release = false,
+        Event::Key { key: Key::Space, pressed: false, .. } | Event::Key { pressed: true, repeat: false, .. } => {
+            app.canvas.area_on_release = false;
+            run_binding(app, "select.area");
+        }
+        _ => {}
     }
 }
 
@@ -685,7 +710,7 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
             if matches!(b.id, "edit.undo" | "edit.redo") && crate::selection_spacing::cancel(app, ctx) {
                 return true;
             }
-            run_binding(app, b.id);
+            run_or_defer_area(app, ctx, b.id, key, m);
         }
         return true;
     }
