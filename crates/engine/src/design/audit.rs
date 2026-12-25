@@ -1362,7 +1362,7 @@ impl Ctx<'_> {
 }
 
 /// The layer's name, or a stand-in when it has none; long names are cut so paths stay readable.
-fn label(n: &Node) -> String {
+pub(super) fn label(n: &Node) -> String {
     let name = n.name.trim();
     if name.is_empty() {
         return format!("{} {}", n.kind.type_name(), n.id.0);

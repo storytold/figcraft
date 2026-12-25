@@ -418,12 +418,13 @@ fn tools() -> Vec<Value> {
         tool(
             "screenshot",
             "Screenshot",
-            "Look at the design: renders the given layers (or the whole current page, with its background) to PNG and returns it as image content, plus its size and the scale used. The image is scaled down to fit `maxSize` pixels. With `window: true` (or a window id from `inspect_ui`'s `windows`) and an attached app, captures that app window including the UI instead.",
+            "Look at the design: renders the given layers (or the whole current page, with its background) to PNG and returns it as image content, plus its size and the scale used. The image is scaled down to fit `maxSize` pixels. With `window: true` (or a window id from `inspect_ui`'s `windows`) and an attached app, captures that app window including the UI instead. With `sheet: true`, returns a contact sheet instead: every top-level frame of the document small, numbered and named (twelve a sheet; `sheet: 2` is the next), pages with layout problems marked and the problems listed.",
             obj(
                 json!({
                     "ids": ids_schema("Layers to render (default: the whole current page)"),
                     "scale": num("Requested scale (default 1; reduced to fit maxSize)"),
                     "maxSize": int("Largest side in pixels (default 1600)"),
+                    "sheet": {"description": "A contact sheet of the document's top-level frames (or of `ids`) with their layout problems: true for the first, or a sheet number", "anyOf": [{"type": "boolean"}, {"type": "integer", "minimum": 1}]},
                     "window": {"description": "Capture the app window: true for the one in front, or a window id (attached app only; headless renders the page)", "anyOf": [{"type": "boolean"}, {"type": "integer"}]},
                 }),
                 &[],
@@ -1438,6 +1439,9 @@ fn screenshot(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult,
         let (w, h) = png_info(&bytes);
         return Ok(ToolResult::image(&bytes, "image/png", &json!({"source": "window", "width": w, "height": h})));
     }
+    if let Some(sheet) = a.get("sheet").filter(|v| !matches!(v, Value::Null | Value::Bool(false))) {
+        return contact_sheet(b, a, sheet);
+    }
     let max = n_arg(a, "maxSize")?.unwrap_or(1600.0).clamp(16.0, 8192.0);
     let req = n_arg(a, "scale")?.unwrap_or(1.0);
     if req <= 0.0 {
@@ -1468,6 +1472,21 @@ fn screenshot(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult,
         "image/png",
         &json!({"source": if ids.is_empty() { "page" } else { "layers" }, "ids": ids, "scale": scale, "width": w, "height": h}),
     ))
+}
+
+/// `screenshot {sheet}`: the document's frames on one contact sheet, with their layout problems.
+fn contact_sheet(b: &mut dyn Backend, a: &Map<String, Value>, sheet: &Value) -> Result<ToolResult, String> {
+    let number = if sheet == &Value::Bool(true) { json!(1) } else { sheet.clone() };
+    let mut params = json!({"sheet": number});
+    if let Some(ids) = ids_arg(a, "ids")? {
+        params["ids"] = json!(ids);
+    }
+    let mut r = exec(b, "design.sheet", params)?;
+    let bytes = decode_data(&r)?;
+    if let Some(o) = r.as_object_mut() {
+        o.remove("data");
+    }
+    Ok(ToolResult::image(&bytes, "image/png", &r))
 }
 
 fn open_file(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, String> {

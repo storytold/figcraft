@@ -75,6 +75,7 @@ pub use content::synthetic_ds;
 pub use content::templates;
 pub use content::textfit;
 pub use design::contrast;
+pub use design::sheet;
 pub use dev::annotations;
 pub use dev::asset_handoff;
 pub use dev::code_connect;

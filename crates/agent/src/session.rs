@@ -969,6 +969,7 @@ pub(crate) fn mutating(name: &str, args: &Value) -> bool {
                 || cmd.starts_with("style.list")
                 || cmd == "design.audit"
                 || cmd == "design.assert"
+                || cmd == "design.sheet"
                 || cmd == "design.rules"
                 || cmd == "node.find"
                 || cmd == "comment.list"
