@@ -174,3 +174,45 @@ fn ctrl_space_tap_opens_select_area_while_drag_zooms_without_opening_it() {
 
     u.ctx.set_os(prev_os);
 }
+
+#[test]
+fn scrubby_zoom_same_frame_events_and_cursor_on_modifier_release() {
+    let mut u = Frames::new();
+    let rect = u.app.canvas.rect;
+    let start = Pos2::new(rect.min.x + 220.0, rect.min.y + 180.0);
+    let moved = Pos2::new(start.x + 54.0, start.y);
+    let moved_more = Pos2::new(start.x + 104.0, start.y);
+    let m = cmd_mods();
+
+    // 1. Same-frame press + move anchors at the press point (`start`) and zooms to `moved`.
+    // (`embed::before_input` may defer the post-press move to the next frame.)
+    u.frame(vec![Event::PointerMoved(start)], Modifiers::NONE);
+    let zoom0 = u.zoom();
+    let anchor0 = u.app.to_page(start);
+    u.frame(vec![space(true, m)], m);
+    u.frame(vec![button(start, true, m), Event::PointerMoved(moved)], m);
+    u.frame(vec![], m);
+    let zoom_after_press_move = u.zoom();
+    assert!(zoom_after_press_move > zoom0 * 1.9, "same-frame press+move zooms from press origin: {zoom0} -> {zoom_after_press_move}");
+    let anchor1 = u.app.to_page(start);
+    assert!(
+        (anchor1.x - anchor0.x).abs() < 1e-3 && (anchor1.y - anchor0.y).abs() < 1e-3,
+        "same-frame press+move stays anchored at press point: {anchor0:?} vs {anchor1:?}"
+    );
+
+    // 2. Releasing Cmd/Ctrl mid-drag while keeping Space held keeps the zoom cursor (not grab).
+    u.frame(vec![Event::PointerMoved(moved)], Modifiers::NONE);
+    let cursor = u.app.canvas.cursor.map(|c| c.name()).unwrap_or_default();
+    assert_eq!(cursor, "zoom-in", "cursor stays zoom-in while scrubby drag is active");
+
+    // 3. Same-frame move + release applies the final release position before clearing the drag.
+    u.frame(vec![Event::PointerMoved(moved_more), button(moved_more, false, Modifiers::NONE)], Modifiers::NONE);
+    let zoom_after_release = u.zoom();
+    assert!(
+        zoom_after_release > zoom_after_press_move * 1.9,
+        "same-frame move+release applies final drag position: {zoom_after_press_move} -> {zoom_after_release}"
+    );
+    u.frame(vec![space(false, Modifiers::NONE)], Modifiers::NONE);
+    u.frame(vec![Event::PointerMoved(start)], Modifiers::NONE);
+    assert_eq!(u.zoom(), zoom_after_release, "motion after release must not keep zooming");
+}

@@ -63,10 +63,12 @@ pub(crate) mod sticker_picker;
 pub mod variant_add;
 pub mod widget_bar;
 
-/// An active Cmd/Ctrl + Space scrubby zoom drag: where it began on screen and on the page, its
-/// starting zoom, whether it has crossed the drag deadzone, and its last direction for the cursor.
+/// An active Cmd/Ctrl + Space scrubby zoom drag: the document it started on, where it began on
+/// screen and on the page, its starting zoom, whether it has crossed the drag deadzone, and its
+/// last direction for the cursor.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ScrubbyZoom {
+    pub(crate) doc_uid: u64,
     pub(crate) start: Pos2,
     pub(crate) anchor: (f64, f64),
     pub(crate) zoom0: f64,
@@ -914,7 +916,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     // The cursor: the tool's, unless something on the canvas with its own has the pointer.
     app.canvas.cursor = None;
     if let (true, Some(at)) = (own_cursor && resp.hovered(), ctx.input(|i| i.pointer.hover_pos())) {
-        let panning = app.canvas.space_pan || app.canvas.middle_pan.is_some();
+        let panning = (app.canvas.space_pan || app.canvas.middle_pan.is_some()) && app.canvas.scrubby_zoom.is_none();
         let zoom_cursor =
             app.canvas.zoom_tool.or_else(|| app.canvas.scrubby_zoom.map(|s| s.out).or_else(|| app.canvas.scrubby_zoom_armed.then_some(false)));
         let mut shown = crate::cursors::on_canvas(panning, ctx.input(|i| i.pointer.any_down()), zoom_cursor, app.session.tool.overlay.cursor);

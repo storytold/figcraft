@@ -51,6 +51,14 @@ const SCRUBBY_ZOOM_DEADZONE: f64 = 4.0;
 /// Apply one frame of an active Cmd/Ctrl + Space scrubby zoom drag at screen position `pos`.
 fn update_scrubby_zoom(app: &mut FigApp, pos: Pos2) {
     let Some(mut state) = app.canvas.scrubby_zoom else { return };
+    let Ok(ds) = app.session.ds_mut() else {
+        app.canvas.scrubby_zoom = None;
+        return;
+    };
+    if ds.uid != state.doc_uid {
+        app.canvas.scrubby_zoom = None;
+        return;
+    }
     let dx = f64::from(pos.x - state.start.x);
     if !state.scrubbed && dx.abs() <= SCRUBBY_ZOOM_DEADZONE {
         return;
@@ -59,17 +67,15 @@ fn update_scrubby_zoom(app: &mut FigApp, pos: Pos2) {
     let effective_dx = if dx.abs() <= SCRUBBY_ZOOM_DEADZONE { 0.0 } else { dx - dx.signum() * SCRUBBY_ZOOM_DEADZONE };
     state.out = effective_dx < 0.0;
     app.canvas.scrubby_zoom = Some(state);
-    if let Ok(ds) = app.session.ds_mut() {
-        let z = state.zoom0 * (effective_dx / SCRUBBY_ZOOM_DOUBLING).exp2();
-        ds.view.set_zoom_at(z, state.anchor);
-        ds.revision += 1;
-    }
+    let z = state.zoom0 * (effective_dx / SCRUBBY_ZOOM_DOUBLING).exp2();
+    ds.view.set_zoom_at(z, state.anchor);
+    ds.revision += 1;
 }
 
 /// Cmd/Ctrl + Space + primary drag: scrubby zoom in (drag right) or out (drag left) around the
 /// point where the drag started. Takes the pointer from tools and Space panning while active.
-fn scrubby_zoom(app: &mut FigApp, ctx: &egui::Context, resp: &egui::Response, pos: Pos2) -> bool {
-    let primary_pressed = ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
+fn scrubby_zoom(app: &mut FigApp, ctx: &egui::Context, resp: &egui::Response, pos: Pos2, press: Option<Pos2>, release: Option<Pos2>) -> bool {
+    let primary_pressed = press.is_some() || ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
     let primary_down = ctx.input(|i| i.pointer.primary_down());
     if app.canvas.scrubby_zoom.is_none() {
         if !app.canvas.scrubby_zoom_armed {
@@ -77,10 +83,27 @@ fn scrubby_zoom(app: &mut FigApp, ctx: &egui::Context, resp: &egui::Response, po
         }
         if resp.hovered() && primary_pressed {
             app.ui.pending_select_area = false;
+            let start = press.unwrap_or(pos);
             if let Ok(ds) = app.session.ds() {
-                let anchor = app.to_page(pos);
-                app.canvas.scrubby_zoom =
-                    Some(super::ScrubbyZoom { start: pos, anchor: (anchor.x, anchor.y), zoom0: ds.view.zoom, scrubbed: false, out: false });
+                let anchor = app.to_page(start);
+                app.canvas.scrubby_zoom = Some(super::ScrubbyZoom {
+                    doc_uid: ds.uid,
+                    start,
+                    anchor: (anchor.x, anchor.y),
+                    zoom0: ds.view.zoom,
+                    scrubbed: false,
+                    out: false,
+                });
+            }
+            if primary_down {
+                if pos != start {
+                    update_scrubby_zoom(app, pos);
+                }
+            } else {
+                if let Some(rel) = release {
+                    update_scrubby_zoom(app, rel);
+                }
+                app.canvas.scrubby_zoom = None;
             }
         }
         return true;
@@ -88,6 +111,9 @@ fn scrubby_zoom(app: &mut FigApp, ctx: &egui::Context, resp: &egui::Response, po
     if primary_down {
         update_scrubby_zoom(app, pos);
     } else {
+        if let Some(rel) = release {
+            update_scrubby_zoom(app, rel);
+        }
         app.canvas.scrubby_zoom = None;
     }
     true
@@ -399,7 +425,15 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     app.canvas.scrubby_zoom_armed = space && mods.command && !mods.shift && !app.canvas.dragging && app.canvas.middle_pan.is_none();
     app.canvas.space_pan = space && !moving && !mods.command;
     app.canvas.space_keep = space_keep && moving;
-    if !app.canvas.dragging && crate::selection_spacing::input(app, &ctx, hover_pos, resp.hovered(), app.canvas.space_pan) {
+    if !app.canvas.dragging
+        && crate::selection_spacing::input(
+            app,
+            &ctx,
+            hover_pos,
+            resp.hovered(),
+            app.canvas.space_pan || app.canvas.scrubby_zoom_armed || app.canvas.scrubby_zoom.is_some(),
+        )
+    {
         return false;
     }
     // Dropped files import onto the canvas, behind a card while they do ([`crate::pending_open`]);
@@ -411,18 +445,22 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     // release also carries the keys held as the button went up: a key let go or a move later in the
     // same frame (Alt after an Alt-drag) must not change what the drop does. The press keeps its
     // own keys too: a Cmd or Ctrl let go later in that frame still picks a table cell.
-    let (press, release) = ctx.input(|i| {
-        let (mut press, mut release) = (None, None);
+    let (press, release, moved_pos) = ctx.input(|i| {
+        let (mut press, mut release, mut moved_pos) = (None, None, None);
         for e in &i.events {
-            if let egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers } = e {
-                if *pressed {
-                    press = Some((*pos, *modifiers));
-                } else {
-                    release = Some((*pos, *modifiers));
+            match e {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers } => {
+                    if *pressed {
+                        press = Some((*pos, *modifiers));
+                    } else {
+                        release = Some((*pos, *modifiers));
+                    }
                 }
+                egui::Event::PointerMoved(p) => moved_pos = Some(*p),
+                _ => {}
             }
         }
-        (press, release)
+        (press, release, moved_pos)
     });
     let release_mods = release.map_or(mods, |(_, m)| m);
     let Some(pos) = hover_pos.filter(|p| app.canvas.rect.contains(*p)) else {
@@ -447,6 +485,9 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
                     update_scrubby_zoom(app, p);
                 }
             } else {
+                if let Some((rel, _)) = release {
+                    update_scrubby_zoom(app, rel);
+                }
                 app.canvas.scrubby_zoom = None;
             }
         }
@@ -467,8 +508,11 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     if resp.hovered() {
         zoom_or_scroll(app, pos, zoom_delta, scroll, mods.shift);
     }
-    if zoom_tool(app, ui, resp, pos, mods, editing_text || typing_elsewhere)
-        || scrubby_zoom(app, &ctx, resp, pos)
+    let (press_pos, release_pos) = (press.map(|(p, _)| p), release.map(|(p, _)| p));
+    let scrub_pos = moved_pos.unwrap_or(pos);
+    if (app.canvas.scrubby_zoom.is_some() && scrubby_zoom(app, &ctx, resp, scrub_pos, press_pos, release_pos))
+        || zoom_tool(app, ui, resp, pos, mods, editing_text || typing_elsewhere)
+        || scrubby_zoom(app, &ctx, resp, scrub_pos, press_pos, release_pos)
         || crate::stamp_wheel::open(app)
         || crate::stamp_wheel::streaming(app, &ctx)
     {
