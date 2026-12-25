@@ -566,6 +566,7 @@ pub(crate) const CONTROL_RADIUS: u8 = 5;
 /// egui visuals for tokens `t`.
 fn visuals(t: Tokens) -> Visuals {
     let mut v = if t.dark { Visuals::dark() } else { Visuals::light() };
+    v.interact_cursor = Some(egui::CursorIcon::PointingHand);
     v.panel_fill = t.panel;
     v.window_fill = t.panel;
     v.extreme_bg_color = t.field;
