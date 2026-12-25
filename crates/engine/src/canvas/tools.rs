@@ -481,6 +481,8 @@ pub(crate) struct ResizeStart {
     frame: (Affine, f64, f64),
     /// One layer (resized in place) rather than several (mapped from the old box to the new).
     single: bool,
+    /// The press hit an older render, so the committed handle can be elsewhere.
+    from_displayed_box: bool,
     handle: Handle,
 }
 

@@ -511,3 +511,39 @@ fn rotation_handles_follow_the_presented_frame_through_release_and_regrab() {
     present(&mut app);
     check(&app, false);
 }
+
+#[test]
+fn resizing_a_still_displayed_corner_after_rotation_uses_only_the_drag_distance() {
+    use super::zoom_preview_tests::{job, view_at};
+    use crate::render_worker::render_now;
+
+    let (mut app, ctx, ids) = setup();
+    let id = ids[0];
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let ds = app.session.ds_mut().unwrap();
+    ds.view.snap_objects = false;
+    ds.view.snap_pixel = false;
+    let image = render_now(&job(&ds.doc, ds.page, ds.uid, view_at((50.0, 50.0), 1.0, 200, 200))).unwrap();
+    app.canvas.take_render(&ctx, image, egui::TextureOptions::LINEAR);
+    let send = |app: &mut FigApp, kind, x, y| {
+        let p = app.to_screen(x, y);
+        super::input::send(app, &ctx, kind, p, &egui::Modifiers::NONE);
+    };
+    send(&mut app, PointerKind::Down, 58.0, 58.0);
+    send(&mut app, PointerKind::Move, 25.0, 72.0);
+    send(&mut app, PointerKind::Up, 25.0, 72.0);
+    let corners = |app: &FigApp| figcraft_engine::tools::selection_box(app.session.doc().unwrap(), &[id]).unwrap();
+    let rotated = corners(&app);
+    // The texture hasn't caught up. Its lower right corner is still at (50, 50).
+    send(&mut app, PointerKind::Down, 50.0, 50.0);
+    assert_eq!(app.session.ds().unwrap().interaction.as_ref().unwrap().label, "Resize");
+    let held = super::displayed_handle_doc(&app).is_some();
+    send(&mut app, PointerKind::Move, 56.0, 58.0);
+    send(&mut app, PointerKind::Up, 56.0, 58.0);
+    let resized = corners(&app);
+    let delta = resized[2] - rotated[2];
+    assert!((delta.x - 6.0).abs() < 0.01 && (delta.y - 8.0).abs() < 0.01, "{delta:?}");
+    assert!(rotated[0].distance(resized[0]) < 0.01);
+    assert!(held, "the displayed box stays put until the first move");
+    assert!(super::displayed_handle_doc(&app).is_none());
+}

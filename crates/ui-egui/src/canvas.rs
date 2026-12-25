@@ -642,7 +642,9 @@ fn displayed_handle_doc(app: &FigApp) -> Option<&Arc<Document>> {
     let ds = app.session.ds().ok()?;
     let scaling = app.session.tool.overlay.scale.is_some()
         || (app.session.tool.tool == ToolId::Scale && ds.interaction.as_ref().is_none_or(|i| i.label == "Scale"));
-    let rotating = app.session.tool.rotating() || (ds.interaction.is_none() && app.canvas.pending_rotation.as_ptr() == Arc::as_ptr(&ds.doc));
+    // Pressing a resize handle doesn't change the document until the first move.
+    let rotating = app.session.tool.rotating()
+        || (ds.interaction.as_ref().is_none_or(|i| i.label == "Resize") && app.canvas.pending_rotation.as_ptr() == Arc::as_ptr(&ds.doc));
     if !(scaling || rotating) || app.ui.motion.preview.is_some() || app.canvas.tex_of != Some((ds.uid, ds.page)) {
         return None;
     }

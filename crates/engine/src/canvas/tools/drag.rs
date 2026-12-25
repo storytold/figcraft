@@ -74,7 +74,7 @@ impl Session {
             }
             self.tool.gesture = Gesture::Resize {
                 start: ev.p(),
-                r: Box::new(ResizeStart { nodes, frame, single, handle: h }),
+                r: Box::new(ResizeStart { nodes, frame, single, from_displayed_box: displayed.is_some(), handle: h }),
                 scale_tool: self.tool.tool == ToolId::Scale,
                 moved: false,
             };
@@ -689,9 +689,9 @@ impl Session {
             (true, true) => Some(Targets::gather(self.doc()?, page, &ids)),
             (true, false) => Some(Targets::gather_for_resize(self.doc()?, page, &ids, held_sides(r.handle, w0, h0, keep, ev.alt))),
         };
-        // A Scale press can hit a handle from an older render. Apply the drag distance
-        // to the handle on the committed frame before snapping it.
-        let mut p = if scale_tool { frame * handle_point(r.handle, w0, h0) + (ev.p() - start) } else { ev.p() };
+        // Scale and a resize begun on a still-visible pre-rotation handle apply
+        // the drag distance to the committed frame before snapping.
+        let mut p = if scale_tool || r.from_displayed_box { frame * handle_point(r.handle, w0, h0) + (ev.p() - start) } else { ev.p() };
         let mut guides = Vec::new();
         // The pixel grid: an upright box's dragged sides land on whole pixels (the Scale tool
         // scales by the factor as dragged). Snapping to layers comes after, so it wins on the axes
