@@ -68,6 +68,12 @@ pub trait Services {
     fn host_file(&self, _doc: u64) -> Option<String> {
         None
     }
+    /// Save the tab `doc` (a document uid) where the platform keeps it by itself, without asking for
+    /// its file: a page's own document, which is saved as it changes. `None`: a Save goes the usual way.
+    /// [`Delivery::Saved`] only when it holds the tab as `_s` has it now.
+    fn save_kept(&mut self, _s: &Session, _doc: u64) -> Option<Delivery> {
+        None
+    }
     /// A folder to write several files into.
     fn pick_folder(&mut self, _title: &str) -> DialogFuture {
         Box::pin(std::future::ready(None))

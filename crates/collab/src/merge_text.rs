@@ -223,6 +223,8 @@ pub(crate) struct TextMerge {
     main: Paras,
     /// Every other setting ([`BY_RUN`] left out), field by field.
     fields: Fields,
+    /// The paragraph whose conflict decides each base paragraph's ([`lead`](Self::lead)).
+    leads: Vec<usize>,
 }
 
 impl TextMerge {
@@ -253,7 +255,9 @@ impl TextMerge {
             g.lists_differ = !g.branch.is_empty() && g.branch == g.main && differ;
         }
         let spans = base_paragraphs(&base).into_iter().map(|(opening, chars)| opening.unwrap_or(chars.start)..chars.end).collect();
-        Some(TextMerge { base, groups, spans, base_paras, branch, main, fields })
+        let mut merge = TextMerge { base, groups, spans, base_paras, branch, main, fields, leads: Vec::new() };
+        merge.leads = merge.leads();
+        Some(merge)
     }
 
     fn paras(&self, side: Side) -> &Paras {
@@ -316,7 +320,7 @@ impl TextMerge {
                 let dropped: Vec<usize> = self.dropped_by(side, h).collect();
                 match (dropped.first(), dropped.last()) {
                     // Keeping the paragraphs the other side changed keeps their base chars.
-                    (Some(&first), Some(&last)) if pick(&para_name(first)).unwrap_or(Side::Main) != side => {
+                    (Some(&first), Some(&last)) if pick(&para_name(self.lead(first))).unwrap_or(Side::Main) != side => {
                         mine.extend(around(h, self.span(first).start..self.span(last).end, to_base));
                     }
                     _ => mine.push(h.clone()),
@@ -330,7 +334,7 @@ impl TextMerge {
                 for h in g.hunks(other) {
                     let dropped: Vec<usize> = self.dropped_by(other, h).collect();
                     if let (Some(&first), Some(&last)) = (dropped.first(), dropped.last())
-                        && pick(&para_name(first)).unwrap_or(Side::Main) == other
+                        && pick(&para_name(self.lead(first))).unwrap_or(Side::Main) == other
                     {
                         let (start, end) = (self.span(first).start.max(h.start), self.span(last).end.min(h.end));
                         // This side's chars in those paragraphs go with them.
@@ -417,18 +421,36 @@ impl TextMerge {
         self.paras(side).of_base.get(k) == Some(&None) && self.para_conflicts(k)
     }
 
-    /// The paragraph whose conflict decides base paragraph `k`'s: the first that the edit deleting
-    /// `k` deletes with it, else `k`.
+    /// The paragraph whose conflict decides base paragraph `k`'s: the first of the paragraphs that
+    /// the edits deleting `k` delete together, linked through any they share, else `k`.
     fn lead(&self, k: usize) -> usize {
-        let span = self.span(k);
-        let edits = self
-            .groups
-            .iter()
-            .flat_map(|g| [Side::Branch, Side::Main].into_iter().flat_map(move |side| g.hunks(side).iter().map(move |h| (side, h))));
-        edits
-            .filter(|(side, h)| h.start < h.end && h.start < span.end && span.start < h.end && self.drops(*side, k))
-            .find_map(|(side, h)| self.dropped_by(side, h).next())
-            .unwrap_or(k)
+        self.leads.get(k).copied().unwrap_or(k)
+    }
+
+    /// [`lead`](Self::lead) of every base paragraph: the paragraphs each edit deletes joined, as a
+    /// union-find whose roots are the first of their group.
+    fn leads(&self) -> Vec<usize> {
+        fn root(leads: &[usize], mut k: usize) -> usize {
+            while let Some(&p) = leads.get(k).filter(|p| **p != k) {
+                k = p;
+            }
+            k
+        }
+        let mut leads: Vec<usize> = (0..self.spans.len()).collect();
+        for g in &self.groups {
+            for side in [Side::Branch, Side::Main] {
+                for h in g.hunks(side) {
+                    let roots: Vec<usize> = self.dropped_by(side, h).map(|k| root(&leads, k)).collect();
+                    let Some(&first) = roots.iter().min() else { continue };
+                    for r in roots {
+                        if let Some(l) = leads.get_mut(r) {
+                            *l = first;
+                        }
+                    }
+                }
+            }
+        }
+        (0..leads.len()).map(|k| root(&leads, k)).collect()
     }
 
     /// Base paragraph `k`'s list settings in the base, on the branch and on main, each with the

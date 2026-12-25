@@ -52,6 +52,38 @@ fn a_refused_slot_names_make_slot() {
     assert!(err.contains("`component.makeSlot`") && err.contains("a property named `Content` already exists"), "{err}");
 }
 
+/// A slot property defined on a main without a frame survives a save, is assigned a nested frame
+/// later (one property, which instances fill), and undoing the assignment keeps the definition.
+#[test]
+fn a_slot_defined_unassigned_takes_a_frame_later() {
+    let mut s = Session::new();
+    let (c, title, ..) = slot_card(&mut s);
+    let body = idv(&ex(&mut s, "frame.create", json!({"x": 150, "y": 10, "width": 40, "height": 30, "parent": c, "name": "Body"})));
+    // A layer that can't be a slot is still refused; the component alone defines it unassigned.
+    refused(&mut s, "component.addProperty", json!({"id": c, "name": "Body", "type": "slot", "layer": title}));
+    refused(&mut s, "component.addProperty", json!({"id": c, "name": "Body", "type": "slot", "layer": "bad-id"}));
+    ex(&mut s, "component.addProperty", json!({"id": c, "name": "Body", "type": "slot"}));
+    let slot_props = |s: &mut Session| props_of(s, c).into_iter().filter(|p| p["name"] == "Body").collect::<Vec<_>>();
+    assert_eq!(slot_props(&mut s)[0]["layers"], json!([]));
+    assert!(!is_slot(s.doc().unwrap(), body));
+    let bytes = figcraft_format::save_bytes(s.doc().unwrap(), None).unwrap();
+    let mut s = Session::with_document(figcraft_format::load_bytes(&bytes).unwrap().0);
+    assert_eq!(slot_props(&mut s).len(), 1, "the unassigned slot survives the save");
+    ex(&mut s, "component.bindProperty", json!({"layer": body, "property": "Body", "field": "slot"}));
+    let p = slot_props(&mut s);
+    assert_eq!((p.len(), &p[0]["type"], &p[0]["layers"]), (1, &json!("slot"), &json!([body.0])));
+    assert!(s.undo().unwrap());
+    let p = slot_props(&mut s);
+    assert_eq!((p.len(), &p[0]["layers"]), (1, &json!([])), "undoing the assignment keeps the definition");
+    assert!(!is_slot(s.doc().unwrap(), body));
+    assert!(s.redo().unwrap());
+    let (chip, _) = chip(&mut s);
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": c, "x": 400, "y": 0})));
+    let ichip = idv(&ex(&mut s, "instance.slotInsert", json!({"id": i, "slot": "Body", "component": chip})));
+    assert_eq!(kids(&s, copy_of(&s, i, body)), vec![ichip]);
+    healthy(&s);
+}
+
 #[test]
 fn slots_are_frames_of_a_main_with_a_slot_property() {
     let mut s = Session::new();

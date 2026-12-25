@@ -143,6 +143,89 @@ fn a_second_window_quitting_keeps_the_first_ones_recent_files() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Two app windows open at once: a template one saves is seen by the other's save of the same name
+/// (which asks before replacing it, leaving the kept one as it was) and by its preferences save
+/// (which never drops it), and a template without a name deleted in one stays deleted.
+#[test]
+fn every_window_saves_templates_against_the_ones_kept_now() {
+    use crate::services::write_prefs;
+    let dir = root("templates");
+    write_prefs(&dir, &figcraft_engine::Prefs { board_templates: vec![json!("not a template")], ..Default::default() }).unwrap();
+    let load = || Desktop::load_from(Some(dir.clone()), Arc::new(Mutex::new(None)));
+    let kept = || load().prefs.unwrap_or_default().board_templates;
+    // A window's session as it starts, with a sticky selected on a board.
+    let window = || {
+        let svc = load();
+        let mut s = Session::new();
+        s.prefs = svc.prefs.clone().unwrap_or_default();
+        s.template_store = svc.template_store();
+        s.execute("file.newBoard", &json!({})).unwrap();
+        s.execute("board.sticky", &json!({"x": 0, "y": 0, "text": "One"})).unwrap();
+        s.execute("select.all", &json!({})).unwrap();
+        s
+    };
+    let (mut a, mut b) = (window(), window());
+    assert_eq!(a.execute("board.saveTemplate", &json!({"name": "Standup"})).unwrap()["kept"], "preferences");
+    assert!(b.execute("board.saveTemplate", &json!({"name": "standup"})).is_err(), "B asks before saving over A's");
+    write_prefs(&dir, &b.prefs).unwrap();
+    assert_eq!(kept(), a.prefs.board_templates, "A's stays, and B's older list doesn't drop it");
+
+    b.execute("board.deleteTemplate", &json!({"name": "#1"})).unwrap();
+    write_prefs(&dir, &a.prefs).unwrap();
+    let left = kept();
+    assert!(left.len() == 1 && left[0]["name"] == "Standup", "deleted for good, even after A's older list is saved: {left:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Preferences too large for the next start to read back aren't written: the last ones stay.
+#[test]
+fn preferences_too_large_to_read_back_leave_the_last_ones() {
+    use crate::services::write_prefs;
+    let dir = root("too-large");
+    write_prefs(&dir, &figcraft_engine::Prefs { recent_files: vec!["C:/a.figcraft".into()], ..Default::default() }).unwrap();
+    let pad = "x".repeat(65 << 20);
+    let huge = figcraft_engine::Prefs { recent_files: vec![pad.clone()], ..Default::default() };
+    assert!(write_prefs(&dir, &huge).is_err(), "refused, and said");
+    let template = crate::services::change_templates(&dir, &mut |mut list| {
+        list.push(json!({"name": "Huge", "pad": pad}));
+        Ok(list)
+    });
+    assert!(template.is_err(), "a template that makes them too large is refused, and said");
+    let kept = Desktop::load_from(Some(dir.clone()), Arc::new(Mutex::new(None))).prefs.expect("the last preferences still read");
+    assert_eq!(kept.recent_files, ["C:/a.figcraft"]);
+    assert!(kept.board_templates.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A template is saved where there are no preferences yet, but preferences that can't be read
+/// (not JSON, or too large) are left byte for byte, and the save is refused, as is any other save of them.
+#[test]
+fn a_template_never_replaces_preferences_that_cant_be_read() {
+    let add = |list: Vec<serde_json::Value>| [list, vec![json!({"name": "Standup"})]].concat();
+    let fresh = root("templates-fresh");
+    let saved = crate::services::change_templates(&fresh, &mut |list| Ok(add(list))).expect("saved without preferences");
+    assert_eq!(saved.len(), 1);
+    let kept = Desktop::load_from(Some(fresh.clone()), Arc::new(Mutex::new(None))).prefs.expect("they read back");
+    assert_eq!(kept.board_templates.len(), 1);
+
+    let broken = root("templates-unreadable");
+    let state = broken.join("state.json");
+    std::fs::write(&state, b"{\"prefs\": {\"recent_files\": [").unwrap();
+    for case in ["not JSON", "too large"] {
+        if case == "too large" {
+            std::fs::OpenOptions::new().write(true).open(&state).unwrap().set_len((64 << 20) + 1).unwrap();
+        }
+        let before = std::fs::read(&state).unwrap();
+        assert!(crate::services::change_templates(&broken, &mut |list| Ok(add(list))).is_err(), "{case}: refused, and said");
+        // Nor do the window's next preferences save (as on quitting) or a first plugin rating.
+        assert!(crate::services::write_prefs(&broken, &figcraft_engine::Prefs::default()).is_err(), "{case}: the save is refused too");
+        assert!(crate::services::keep_rater(&broken, &"a".repeat(32)).is_none(), "{case}: the rater id isn't kept over it");
+        assert!(std::fs::read(&state).unwrap() == before, "{case}: the file is left as it was");
+    }
+    let _ = std::fs::remove_dir_all(&fresh);
+    let _ = std::fs::remove_dir_all(&broken);
+}
+
 /// Two app windows opened before the first plugin rating rate as the installation's one rater id,
 /// and neither a window's stale copy of the preferences nor an id it made itself replaces or
 /// drops the kept one, so a restart rates as the same rater.

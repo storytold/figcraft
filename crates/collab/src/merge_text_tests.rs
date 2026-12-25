@@ -501,6 +501,32 @@ fn paragraphs_one_edit_deleted_together_are_one_choice() {
 }
 
 #[test]
+fn paragraphs_deleted_by_edits_that_share_one_are_one_choice() {
+    // The branch deletes "\nB\n" and "t\nD\n" apart, both running into "Cat"; main numbers B,
+    // Cat and D. One choice, under B's key, decides all three.
+    let (base, mut branch, mut main, id) = files_with(TextData::new("A\nB\nCat\nD\nE"));
+    edit(&mut branch, id, |t| {
+        t.replace_range(6, 10, "");
+        t.replace_range(1, 4, "");
+    });
+    edit(&mut main, id, |t| t.set_para_lists(2, 9, |pl| pl.list = ListStyle::Numbered));
+    let p = plan(&base, &branch, &main).unwrap();
+    let key = Key::Field(id, Prop::Kind, "paragraph_2".into());
+    assert_eq!(p.conflicts.iter().map(|c| &c.key).collect::<Vec<_>>(), [&key]);
+    let pick = |side: Side| {
+        let key = &key;
+        move |k: &Key| (k == key).then_some(side)
+    };
+    let (doc, _) = p.merge(&main, Side::Branch, &pick(Side::Branch)).unwrap();
+    assert_eq!(text(&doc, id).characters, "ACaE");
+    let (doc, _) = p.merge(&main, Side::Branch, &pick(Side::Main)).unwrap();
+    let t = text(&doc, id);
+    assert_eq!(t.characters, "A\nB\nCat\nD\nE");
+    let lists = [list_of(t, "A"), list_of(t, "B"), list_of(t, "Cat"), list_of(t, "D"), list_of(t, "E")];
+    assert_eq!(lists, [ListStyle::None, ListStyle::Numbered, ListStyle::Numbered, ListStyle::Numbered, ListStyle::None]);
+}
+
+#[test]
 fn a_paragraph_both_sides_typed_alike_merges_against_the_one_it_was_typed_in() {
     // "B" is numbered, so a paragraph typed after it starts numbered. Both append "C"; the branch
     // takes C out of the list and main makes it pretty: C ends plain and pretty.
