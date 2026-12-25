@@ -320,7 +320,16 @@ fn import_parts(
     cx.doc.current_page = cx.doc.first_page();
     cx.styles_take_bindings();
     cx.finish();
-    Ok(crate::Loaded { issues: cx.warnings.finish(), rest_layers_skipped: cx.layers_skipped, ..cx.doc.into() })
+    let rest_layers_skipped = cx.first_layer_skip.is_some();
+    // If earlier notes filled the report, give the first lost layer the last
+    // slot. Check before finish adds repeat counts to the messages.
+    let omitted = cx.first_layer_skip.filter(|reason| !cx.warnings.seen().any(|note| note == reason));
+    let mut issues = cx.warnings.finish();
+    if let Some(reason) = omitted {
+        issues.pop();
+        issues.push(reason);
+    }
+    Ok(crate::Loaded { issues, rest_layers_skipped, ..cx.doc.into() })
 }
 
 /// The key a style keeps a layer's binding `key` under, when the layer's `slot` link (fill,
@@ -438,7 +447,7 @@ pub(crate) struct Ctx<'a> {
     missing_images: usize,
     warnings: Warnings,
     count: usize,
-    layers_skipped: bool,
+    first_layer_skip: Option<String>,
     /// REST node id → imported node.
     ids: BTreeMap<String, NodeId>,
     fig_sources: Option<fig_sources::Sources<'a>>,
@@ -499,7 +508,7 @@ impl<'a> Ctx<'a> {
             missing_images: 0,
             warnings: Warnings::default(),
             count: 0,
-            layers_skipped: false,
+            first_layer_skip: None,
             ids: BTreeMap::new(),
             fig_sources: None,
             filter_model: ImageFilterModel::Native,
@@ -533,7 +542,8 @@ impl<'a> Ctx<'a> {
     }
 
     fn skip_layers(&mut self, reason: impl Into<String>) {
-        self.layers_skipped = true;
+        let reason = reason.into();
+        self.first_layer_skip.get_or_insert_with(|| reason.clone());
         self.warn(reason);
     }
 

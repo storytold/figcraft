@@ -281,6 +281,24 @@ fn convert_reports_skipped_rest_layers_before_writing() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn convert_reports_skipped_rest_layers_even_after_the_warning_limit() {
+    let dir = workdir("rest-full-warnings");
+    let input = dir.join("screen.json");
+    let output = dir.join("screen.figcraft");
+    // More distinct paint warnings than the REST reader keeps, then one lost layer.
+    let mut children: Vec<_> = (0..250).map(|i| serde_json::json!({"type": "RECTANGLE", "fills": [{"type": format!("PAINT_{i}")}]})).collect();
+    children.push(serde_json::json!({"type": "UNKNOWN_LAYER"}));
+    let source = serde_json::json!({"document": {"type": "DOCUMENT", "children": [{"type": "CANVAS", "children": children}]}});
+    std::fs::write(&input, source.to_string()).unwrap();
+    let got = invoke(["convert", input.to_str().unwrap(), output.to_str().unwrap()]);
+    assert_eq!(got.code, 0, "{}", got.err);
+    assert!(got.err.contains("PAINT_0 ") && !got.err.contains("PAINT_249 "), "the warning list should be full");
+    assert!(got.err.lines().any(|line| line.starts_with("note: UNKNOWN_LAYER") && line.contains("skipped")));
+    assert!(output.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// `--strict` writes what leaves nothing out as without it, and refuses (exit 1, the reasons listed,
 /// no file written or replaced) what would leave something out.
 #[test]
