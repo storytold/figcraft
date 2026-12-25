@@ -1,0 +1,154 @@
+//! A layer's surface cut by its edge once. Glass, fills and inner shadows all end at the same
+//! outline; antialiased one by one, a pixel the outline half covers takes half of each on top of
+//! the others, and comes out darker (or lighter) than either side of the edge. Here they are drawn
+//! past the edge at full strength, and the outline then cuts what they come to.
+
+use figcraft_geom::{Affine, BezPath, Shape};
+use tiny_skia::{FillRule, IntRect, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Rect, Transform};
+
+use crate::draw::ts_transform;
+
+/// Draws a layer's inner shadows onto a pixmap that has the layer's origin at the given place,
+/// `uncut` or each within the layer's shape.
+pub(crate) type Inner<'a> = &'a dyn Fn(&mut Pixmap, (i32, i32), bool);
+
+/// A layer's backdrop effects (from the layer's origin): at full strength all over with the
+/// coverage of the shape to cut them by, or already cut with none.
+pub(crate) type Back<'a> = (&'a Pixmap, Option<&'a Pixmap>);
+
+/// What a layer paints besides its fills, within the same outline.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Surface<'a> {
+    /// The layer's backdrop effects, under the fills.
+    pub back: Option<Back<'a>>,
+    /// Its inner shadows, over the fills.
+    pub inner: Option<Inner<'a>>,
+}
+
+impl Surface<'_> {
+    /// Whether there is more than the fills to cut by the outline.
+    pub fn shares_edge(&self) -> bool {
+        self.back.is_some_and(|(_, cover)| cover.is_some()) || self.inner.is_some()
+    }
+
+    /// The backdrop effects alone, cut by the shape, onto the layer's empty pixmap.
+    pub fn draw_back(&self, pix: &mut Pixmap) {
+        if let Some(b) = self.back {
+            lay_under(pix, b);
+        }
+    }
+
+    /// The inner shadows, each cut by the shape.
+    pub fn draw_inner(&self, pix: &mut Pixmap) {
+        if let Some(f) = self.inner {
+            f(pix, (0, 0), false);
+        }
+    }
+
+    /// Draw the backdrop effects, `fills` and inner shadows onto `pix`, cut together by `path`
+    /// (by `rule`, placed by `xf`). `fills` paints the path it is given, which covers all of the
+    /// pixmap it draws into, placed by the transform. False, with nothing drawn, when it can't
+    /// (past the layer budget).
+    pub fn draw_cut(&self, pix: &mut Pixmap, path: &BezPath, rule: FillRule, xf: Affine, fills: impl FnOnce(&mut Pixmap, &Path, Affine)) -> bool {
+        let Some(edge) = lines(path, xf) else { return true };
+        let Some(area) = pixels(edge.bounds(), pix) else { return true };
+        let (x, y, w, h) = (area.x(), area.y(), area.width(), area.height());
+        let at = Affine::translate((-f64::from(x), -f64::from(y))) * xf;
+        let Some(everywhere) = ts_transform(at).invert().and_then(|inv| {
+            let r = Rect::from_ltrb(-1.0, -1.0, w as f32 + 1.0, h as f32 + 1.0)?;
+            PathBuilder::from_rect(r).transform(inv)
+        }) else {
+            return false;
+        };
+        let Some(_held) = crate::layer_budget::Held::take(w, h, 3) else { return false };
+        let (Some(mut drawn), Some(mut cover)) = (copy(pix, area), Pixmap::new(w, h)) else { return false };
+        cover.fill_path(&edge, &white(), rule, Transform::from_translate(-x as f32, -y as f32), None);
+        if let Some((b, _)) = self.back {
+            drawn.draw_pixmap(-x, -y, b.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        }
+        fills(&mut drawn, &everywhere, at);
+        if let Some(f) = self.inner {
+            f(&mut drawn, (-x, -y), true);
+        }
+        mix(pix, (x as u32, y as u32), &drawn, &cover);
+        true
+    }
+}
+
+fn white() -> Paint<'static> {
+    let mut p = Paint::default();
+    p.set_color_rgba8(255, 255, 255, 255);
+    p.anti_alias = true;
+    p
+}
+
+/// `path` placed by `xf`, its curves as lines: the rasteriser steps along a curve from where the
+/// pixmap cuts it, so a band's edge would come out unlike the whole render's.
+fn lines(path: &BezPath, xf: Affine) -> Option<Path> {
+    let device = xf * path.clone();
+    let side = device.bounding_box().size().max_side();
+    if !side.is_finite() {
+        return None;
+    }
+    let mut out = BezPath::new();
+    figcraft_geom::kurbo::flatten(device, CURVE_PX.max(side * CURVE_SHARE), |el| out.push(el));
+    crate::draw::ts_path(&out)
+}
+
+/// How far from a curve, in pixels, the lines that stand for it may run.
+const CURVE_PX: f64 = 0.02;
+/// The same as a share of the path's longer side: zoomed far in, a curve keeps a bounded number of lines.
+const CURVE_SHARE: f64 = 1e-6;
+
+/// The pixels of `pix` that `b` touches.
+fn pixels(b: Rect, pix: &Pixmap) -> Option<IntRect> {
+    let (w, h) = (pix.width() as f32, pix.height() as f32);
+    let (l, t) = (b.left().floor().clamp(0.0, w), b.top().floor().clamp(0.0, h));
+    let (r, b) = (b.right().ceil().clamp(0.0, w), b.bottom().ceil().clamp(0.0, h));
+    IntRect::from_xywh(l as i32, t as i32, (r - l) as u32, (b - t) as u32)
+}
+
+/// The pixels of `p` in `area` (empty where it lies outside).
+fn copy(p: &Pixmap, area: IntRect) -> Option<Pixmap> {
+    let mut out = Pixmap::new(area.width(), area.height())?;
+    let source = PixmapPaint { blend_mode: tiny_skia::BlendMode::Source, ..Default::default() };
+    out.draw_pixmap(-area.x(), -area.y(), p.as_ref(), &source, Transform::identity(), None);
+    Some(out)
+}
+
+fn alpha(px: &[u8; 4]) -> u32 {
+    u32::from(px[3])
+}
+
+/// Turn `pix` at `at` into `drawn` as far as `cover` goes.
+fn mix(pix: &mut Pixmap, (x, y): (u32, u32), drawn: &Pixmap, cover: &Pixmap) {
+    let (w, stride) = (drawn.width() as usize * 4, pix.width() as usize * 4);
+    let rows = pix.data_mut().chunks_exact_mut(stride).skip(y as usize);
+    for ((row, d), c) in rows.zip(drawn.data().chunks_exact(w)).zip(cover.data().chunks_exact(w)) {
+        let Some(row) = row.get_mut(x as usize * 4..x as usize * 4 + w) else { continue };
+        for ((to, from), c) in row.as_chunks_mut::<4>().0.iter_mut().zip(d.as_chunks::<4>().0).zip(c.as_chunks::<4>().0) {
+            let c = alpha(c);
+            for (t, f) in to.iter_mut().zip(from) {
+                *t = ((u32::from(*t) * (255 - c) + u32::from(*f) * c + 127) / 255) as u8;
+            }
+        }
+    }
+}
+
+/// Lay backdrop effects under a layer's own pixels `layer`, which end at the same edge: along it
+/// the two share one pixel, so the backdrop shows as far as the shape covers more of it than the
+/// layer paints.
+pub(crate) fn lay_under(layer: &mut Pixmap, (back, cover): Back) {
+    let Some(cover) = cover else {
+        let under = PixmapPaint { blend_mode: tiny_skia::BlendMode::DestinationOver, ..Default::default() };
+        layer.draw_pixmap(0, 0, back.as_ref(), &under, Transform::identity(), None);
+        return;
+    };
+    let px = layer.data_mut().as_chunks_mut::<4>().0.iter_mut();
+    for ((l, b), c) in px.zip(back.data().as_chunks::<4>().0).zip(cover.data().as_chunks::<4>().0) {
+        let shows = alpha(c).saturating_sub(alpha(l));
+        for (l, b) in l.iter_mut().zip(b) {
+            *l = (u32::from(*l) + (u32::from(*b) * shows + 127) / 255).min(255) as u8;
+        }
+    }
+}
