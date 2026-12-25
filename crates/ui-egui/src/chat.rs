@@ -222,6 +222,7 @@ pub enum Action {
     ExportAssets(usize),
 
     RemoveImage(usize),
+    ChooseImages,
     PasteImage,
     AttachRender,
     CopyText(String),
@@ -1920,6 +1921,10 @@ impl Chat {
                         let attach = attach.on_hover_text(tr("Attach an image or the selection. You can also drop an image on this panel."));
                         let has_selection = !self.selection.is_empty();
                         crate::right::menu_popup(&attach).show(|ui| {
+                            if crate::right::menu_item(ui, tr("Choose images…"), "") {
+                                *action = Some(Action::ChooseImages);
+                                ui.close();
+                            }
                             if crate::right::menu_item(ui, tr("Paste image from clipboard"), "") {
                                 *action = Some(Action::PasteImage);
                                 ui.close();
@@ -3221,6 +3226,7 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
         Some(Action::RemoveImage(i)) if i < app.chat.images.len() => {
             app.chat.images.remove(i);
         }
+        Some(Action::ChooseImages) => choose_images(app, ctx),
         Some(Action::PasteImage) => paste_image(app, ctx, false),
         Some(Action::AttachRender) => attach_render(app, ctx),
         Some(Action::CopyText(text)) => ctx.copy_text(text),
@@ -4209,29 +4215,65 @@ fn attach_render(app: &mut FigApp, ctx: &egui::Context) {
     }
 }
 
+const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif"];
+
+fn choose_images(app: &mut FigApp, ctx: &egui::Context) {
+    let ctx = ctx.clone();
+    let conversation = app.chat.conv();
+    app.start_pick(
+        |services| {
+            let pick = services.pick_open_many(tr("Choose images…"), IMAGE_EXTENSIONS);
+            Box::pin(async move { pick.await.map(crate::Picked::Paths) })
+        },
+        true,
+        move |app, picked| {
+            if let crate::Picked::Paths(paths) = picked
+                && app.chat.conv() == conversation
+            {
+                attach_paths(app, &ctx, paths.iter().map(PathBuf::as_path));
+            }
+        },
+    );
+}
+
 /// Images dropped on the Agent panel are attached instead of placed on the canvas.
 fn take_dropped_images(app: &mut FigApp, ctx: &egui::Context, panel: egui::Rect) {
     let over = ctx.input(|i| i.pointer.latest_pos().or(i.pointer.hover_pos())).is_some_and(|p| panel.contains(p));
     if !over || ctx.input(|i| i.raw.dropped_files.is_empty()) {
         return;
     }
-    let image_ext = |p: &Path| {
-        p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif"))
-    };
+    let image_ext = |p: &Path| p.extension().and_then(|e| e.to_str()).is_some_and(|e| IMAGE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()));
     let dropped = ctx.input_mut(|i| {
         let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut i.raw.dropped_files).into_iter().partition(|f| image_ext(f.path()));
         i.raw.dropped_files = rest;
         mine
     });
-    for f in dropped {
-        let name = f.path().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| tr("Dropped image").to_string());
-        match figcraft_engine::file_access::read_capped(f.path(), crate::MAX_CLIPBOARD_PNG_BYTES as u64) {
+    attach_paths(app, ctx, dropped.iter().map(|f| f.path()));
+}
+
+/// Picked and dropped files share the same limits. A later success must not erase a
+/// failed file's message, and files past the attachment limit need not be opened.
+fn attach_paths<'a>(app: &mut FigApp, ctx: &egui::Context, paths: impl Iterator<Item = &'a Path>) {
+    let mut errors = Vec::new();
+    for (index, path) in paths.enumerate() {
+        if index >= MAX_IMAGES || app.chat.images.len() >= MAX_IMAGES {
+            errors.push(trf("At most {count} images go with one request.", &[("count", &MAX_IMAGES)]));
+            break;
+        }
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| tr("Dropped image").to_string());
+        match figcraft_engine::file_access::read_capped(path, crate::MAX_CLIPBOARD_PNG_BYTES as u64) {
             Ok(b) => app.chat.attach_png(ctx, name, &b),
-            Err(_) if crate::services::hidden_by_sandbox(f.path(), crate::services::in_flatpak()) => {
+            Err(_) if crate::services::hidden_by_sandbox(path, crate::services::in_flatpak()) => {
                 app.chat.error = Some(crate::services::sandbox_unreadable(&name));
             }
             Err(e) => app.chat.error = Some(trf("Can't read {name}: {error}", &[("name", &name), ("error", &e)])),
         }
+        if let Some(error) = app.chat.error.take() {
+            errors.push(error);
+        }
+    }
+    if !errors.is_empty() {
+        app.chat.error = Some(errors.join("\n"));
     }
 }
 

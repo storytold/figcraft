@@ -221,7 +221,8 @@ offers a few example requests, or the connection choices when nothing is connect
   waits for it to end; one that arrives in Inspect or after another file came to the front is
   dropped. With `svg` (markup of an MCP client's own) no model is asked, and `parent`, `x` and
   `y` choose the frame and the point the middle goes to.
-- **Images.** The composer's **+** pastes an image from the clipboard or attaches a render of the
+- **Images.** The composer's **+** menu offers **Choose images…** for one or more PNG, JPEG,
+  WebP or GIF files. It can also paste an image from the clipboard or attach a render of the
   selection (`file.export` PNG); ⌘V in the composer attaches a clipboard image; an image dropped
   on the Agent tab is attached instead of placed on the canvas. Images are scaled to 1568 px at
   most, sent as PNG, six per request at most. API-key models get them as image blocks (a model
