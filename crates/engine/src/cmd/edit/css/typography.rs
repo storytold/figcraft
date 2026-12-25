@@ -6,7 +6,7 @@ pub(super) fn is_typography(key: &str) -> bool {
     key.starts_with("font-") || key.starts_with("text-") || matches!(key, "letter-spacing" | "line-height" | "content")
 }
 
-pub(super) fn apply(text: &mut TextData, key: &str, value: &str) -> Option<()> {
+pub(in crate::cmd::edit) fn apply(text: &mut TextData, key: &str, value: &str) -> Option<()> {
     let style = &mut text.style;
     match key {
         "content" => {

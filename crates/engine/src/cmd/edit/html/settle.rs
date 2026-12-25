@@ -1,0 +1,439 @@
+//! What a page only knows once its content is measured: which layers fill and which hug, items
+//! that give way in a full row, equal heights, absolute parts, gradients. Widths come first (text
+//! wraps by them), then heights, then the parts placed against finished boxes.
+use std::collections::BTreeSet;
+
+use figcraft_doc::{Document, HConstraint, LayoutMode, Node, NodeId, NodeKind, Sizing, TextAutoResize, VConstraint};
+use figcraft_geom::Affine;
+use figcraft_layout::{flow_children, insets, layout_page};
+
+use super::build::{Absolute, Made};
+use super::style::{Len, length};
+use super::{assets, function, number, parts};
+use crate::measure::TextMeasure;
+
+/// Passes the widths may take: each settles at least one more level of nesting.
+const MAX_PASSES: usize = 2 * super::dom::MAX_DEPTH;
+
+/// Give `n` a size of its own along `axis` (0 across, 1 down).
+pub(super) fn fix(n: &mut Node, axis: usize, v: f64) {
+    let v = v.clamp(0.0, super::MAX_SIDE);
+    if axis == 0 {
+        n.width = v;
+        n.child_layout.sizing_h = Sizing::Fixed;
+    } else {
+        n.height = v;
+        n.child_layout.sizing_v = Sizing::Fixed;
+    }
+    if let NodeKind::Text(t) = &mut n.kind {
+        t.auto_resize = if axis == 0 { TextAutoResize::Height } else { TextAutoResize::None };
+        if let Some((_, h)) = figcraft_text::auto_size(n) {
+            n.height = h;
+        }
+    }
+}
+
+fn sizing(n: &Node, axis: usize) -> Sizing {
+    if axis == 0 { n.child_layout.sizing_h } else { n.child_layout.sizing_v }
+}
+
+fn set_sizing(doc: &mut Document, id: NodeId, axis: usize, s: Sizing) -> bool {
+    let Some(n) = doc.node_mut(id).filter(|n| sizing(n, axis) != s) else { return false };
+    if axis == 0 {
+        n.child_layout.sizing_h = s;
+        if let NodeKind::Text(t) = &mut n.kind {
+            t.auto_resize = if s == Sizing::Hug { TextAutoResize::WidthAndHeight } else { TextAutoResize::Height };
+        }
+    } else {
+        n.child_layout.sizing_v = s;
+    }
+    true
+}
+
+fn extent(doc: &Document, id: NodeId, axis: usize) -> f64 {
+    doc.node(id).map_or(0.0, |n| if axis == 0 { n.width } else { n.height })
+}
+
+/// An auto layout frame as the passes see it.
+struct Frame {
+    mode: LayoutMode,
+    wrap: bool,
+    gap: f64,
+    /// Room for the children across.
+    inner: f64,
+    hugs: [bool; 2],
+    kids: Vec<NodeId>,
+}
+
+fn frame(doc: &Document, id: NodeId) -> Option<Frame> {
+    let n = doc.node(id)?;
+    let al = n.layout.as_ref()?;
+    let (_, r, _, l) = insets(n, al);
+    let gap = if al.main_align.is_auto_gap() { 0.0 } else { al.gap };
+    let hugs = [sizing(n, 0) == Sizing::Hug, sizing(n, 1) == Sizing::Hug];
+    Some(Frame { mode: al.mode, wrap: al.wrap, gap, inner: (n.width - l - r).max(0.0), hugs, kids: flow_children(doc, id) })
+}
+
+/// The narrowest `id` gets without breaking a word.
+fn least_width(doc: &Document, made: &Made, id: NodeId, own: bool) -> f64 {
+    let Some(n) = doc.node(id) else { return 0.0 };
+    if let NodeKind::Text(t) = &n.kind {
+        if made.nowrap.contains(&id) {
+            return n.width;
+        }
+        let mut words: Vec<&str> = t.characters.split_whitespace().collect();
+        words.sort_by_key(|w| std::cmp::Reverse(w.chars().count()));
+        let width = |w: &str| {
+            let mut one = (**t).clone();
+            (one.characters, one.auto_resize) = (w.to_string(), TextAutoResize::WidthAndHeight);
+            one.runs.clear();
+            figcraft_text::layout_cached(&one, None, None).width.ceil()
+        };
+        return words.into_iter().take(4).map(width).fold(0.0, f64::max).min(n.width);
+    }
+    let Some((al, f)) = n.layout.as_ref().zip(frame(doc, id)).filter(|_| own || sizing(n, 0) != Sizing::Fixed) else { return n.width };
+    if n.clip {
+        return 0.0;
+    }
+    let (_, r, _, l) = insets(n, al);
+    let kids = f.kids.iter().map(|k| least_width(doc, made, *k, false));
+    let content = match f.mode {
+        LayoutMode::Horizontal if !f.wrap => kids.sum::<f64>() + f.gap * f.kids.len().saturating_sub(1) as f64,
+        LayoutMode::Grid => kids.fold(0.0, f64::max) * f64::from(al.grid_columns),
+        _ => kids.fold(0.0, f64::max),
+    };
+    (content + l + r).min(n.width)
+}
+
+/// The items of a full row give way by their size, none below its longest word (CSS Flexbox §9.7).
+fn give_way(doc: &mut Document, made: &Made, f: &Frame) -> bool {
+    let gaps = f.gap * f.kids.len().saturating_sub(1) as f64;
+    let fills = |id: &NodeId| doc.node(*id).is_some_and(|n| sizing(n, 0) == Sizing::Fill);
+    let mut items: Vec<(NodeId, f64, f64)> =
+        f.kids.iter().filter(|k| !fills(k)).map(|k| (*k, extent(doc, *k, 0), made.shrink.get(k).copied().unwrap_or(1.0).max(0.0))).collect();
+    if items.iter().map(|i| i.1).sum::<f64>() + gaps <= f.inner + 0.5 {
+        return false;
+    }
+    let least: Vec<f64> = items.iter().map(|i| least_width(doc, made, i.0, true)).collect();
+    let before: Vec<f64> = items.iter().map(|i| i.1).collect();
+    let mut open: Vec<usize> = (0..items.len()).filter(|i| items.get(*i).is_some_and(|i| i.2 > 0.0)).collect();
+    while !open.is_empty() {
+        let over = items.iter().map(|i| i.1).sum::<f64>() + gaps - f.inner;
+        let weight: f64 = open.iter().filter_map(|i| Some(before.get(*i)? * items.get(*i)?.2)).sum();
+        if over <= 0.01 || weight <= 0.0 {
+            break;
+        }
+        let mut held = Vec::new();
+        for i in &open {
+            let (Some(item), Some(b), Some(min)) = (items.get_mut(*i), before.get(*i), least.get(*i)) else { continue };
+            item.1 -= over * b * item.2 / weight;
+            if item.1 <= *min {
+                item.1 = *min;
+                held.push(*i);
+            }
+        }
+        if held.is_empty() {
+            break;
+        }
+        open.retain(|i| !held.contains(i));
+    }
+    let given: Vec<(NodeId, f64)> = items.iter().zip(&before).filter(|(i, b)| *b - i.1 > 0.5).map(|(i, _)| (i.0, i.1)).collect();
+    let alone = given.len() == 1 && items.len() == f.kids.len();
+    for (id, w) in &given {
+        if alone {
+            set_sizing(doc, *id, 0, Sizing::Fill);
+        } else if let Some(n) = doc.node_mut(*id) {
+            fix(n, 0, *w);
+        }
+    }
+    !given.is_empty()
+}
+
+/// Items that share a row in unequal parts (`flex: 2` beside `flex: 1`).
+fn share(doc: &mut Document, made: &Made, f: &Frame) -> bool {
+    let parts: Vec<(NodeId, f64)> = f.kids.iter().filter_map(|k| Some((*k, *made.shares.get(k)?))).collect();
+    let total: f64 = parts.iter().map(|p| p.1).sum();
+    if total <= 0.0 {
+        return false;
+    }
+    // What is shared is the room inside their padding (CSS: a zero flex basis is a content size).
+    let pads = |id: NodeId| doc.node(id).and_then(|n| Some(insets(n, n.layout.as_ref()?))).map_or(0.0, |(_, r, _, l)| l + r);
+    let parts: Vec<(NodeId, f64, f64)> = parts.into_iter().map(|(id, part)| (id, part, pads(id))).collect();
+    let others: f64 = f.kids.iter().filter(|k| !made.shares.contains_key(k)).map(|k| extent(doc, *k, 0)).sum();
+    let free = (f.inner - others - parts.iter().map(|p| p.2).sum::<f64>() - f.gap * f.kids.len().saturating_sub(1) as f64).max(0.0);
+    let mut changed = false;
+    for (id, part, pad) in parts {
+        let w = pad + free * part / total;
+        if let Some(n) = doc.node_mut(id).filter(|n| (n.width - w).abs() > 0.01 || sizing(n, 0) != Sizing::Fixed) {
+            fix(n, 0, w);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Of the children that take a hugging frame's size, the largest keeps hugging and gives it.
+fn largest_leads(doc: &mut Document, f: &Frame, wants: &BTreeSet<NodeId>, axis: usize) -> bool {
+    let lead = f.kids.iter().copied().max_by(|a, b| extent(doc, *a, axis).total_cmp(&extent(doc, *b, axis)));
+    let mut changed = false;
+    for k in f.kids.iter().filter(|k| wants.contains(k) && Some(**k) != lead) {
+        changed |= set_sizing(doc, *k, axis, Sizing::Fill);
+    }
+    changed
+}
+
+/// One frame's children across. `measured`: its own width is final for this pass.
+fn widths_of(doc: &mut Document, made: &Made, id: NodeId, measured: bool, led: &mut BTreeSet<NodeId>) -> bool {
+    let Some(f) = frame(doc, id) else { return false };
+    let mut changed = false;
+    if !f.hugs[0] {
+        for k in f.kids.iter().filter(|k| made.fill[0].contains(k) && !made.shares.contains_key(k)) {
+            let fits = !made.nowrap.contains(k) || (measured && extent(doc, *k, 0) <= f.inner);
+            changed |= fits && set_sizing(doc, *k, 0, Sizing::Fill);
+        }
+    }
+    if !measured || changed {
+        return changed;
+    }
+    let row = f.mode == LayoutMode::Horizontal;
+    if f.hugs[0] {
+        return !row && led.insert(id) && largest_leads(doc, &f, &made.fill[0], 0);
+    }
+    if row && !f.wrap {
+        return share(doc, made, &f) || give_way(doc, made, &f);
+    }
+    if f.mode == LayoutMode::Grid {
+        return false;
+    }
+    // Content wider than its room takes the room and wraps.
+    for k in &f.kids {
+        let Some(n) = doc.node_mut(*k).filter(|n| sizing(n, 0) == Sizing::Hug && n.width > f.inner + 0.5) else { continue };
+        if matches!(n.kind, NodeKind::Text(_)) {
+            if !made.nowrap.contains(k) {
+                n.child_layout.max_w = Some(f.inner);
+                changed = true;
+            }
+        } else {
+            changed |= set_sizing(doc, *k, 0, Sizing::Fill);
+        }
+    }
+    changed
+}
+
+fn widths(doc: &mut Document, made: &Made, led: &mut BTreeSet<NodeId>) {
+    for _ in 0..MAX_PASSES {
+        layout_page(doc, made.root, &TextMeasure);
+        // Below a frame that changed, this pass's measurements no longer hold.
+        let mut stale = BTreeSet::new();
+        for id in doc.subtree(made.root) {
+            let measured = !doc.node(id).and_then(|n| n.parent).is_some_and(|p| stale.contains(&p));
+            if widths_of(doc, made, id, measured, led) || !measured {
+                stale.insert(id);
+            }
+        }
+        if stale.is_empty() {
+            return;
+        }
+    }
+}
+
+/// Children side by side in a row that hugs them (a wrapped line, a grid's row) get the tallest
+/// one's height as their least.
+fn level_rows(doc: &mut Document, made: &mut Made, f: &Frame) {
+    let top = |doc: &Document, k: NodeId| doc.node(k).map_or(0, |n| (n.transform.translation().y * 4.0).round() as i64);
+    let spans = |doc: &Document, k: NodeId| doc.node(k).is_some_and(|n| n.child_layout.row_span() > 1);
+    let mut rows = std::collections::BTreeMap::<i64, f64>::new();
+    for k in f.kids.iter().filter(|k| !spans(doc, **k)) {
+        let tallest = rows.entry(top(doc, *k)).or_default();
+        *tallest = tallest.max(extent(doc, *k, 1));
+    }
+    for k in &f.kids {
+        if !made.fill[1].contains(k) || spans(doc, *k) {
+            continue;
+        }
+        let least = rows.get(&top(doc, *k)).copied();
+        if let Some(n) = doc.node_mut(*k).filter(|n| least.is_some_and(|l| l > n.height + 0.01) && n.child_layout.min_h.is_none()) {
+            n.child_layout.min_h = least;
+            made.leveled.insert(*k);
+        }
+    }
+}
+
+fn heights(doc: &mut Document, made: &mut Made) {
+    let layers = doc.subtree(made.root);
+    for id in &layers {
+        if made.leveled.remove(id)
+            && let Some(n) = doc.node_mut(*id)
+        {
+            n.child_layout.min_h = None;
+        }
+        if made.fill[1].contains(id) {
+            set_sizing(doc, *id, 1, Sizing::Hug);
+        }
+    }
+    layout_page(doc, made.root, &TextMeasure);
+    for id in layers {
+        let Some(mut f) = frame(doc, id).filter(|f| f.kids.iter().any(|k| made.fill[1].contains(k))) else { continue };
+        // A column kept tall by its minimum has room for the items that grow.
+        if f.hugs[1] && f.mode == LayoutMode::Vertical {
+            let least = doc.node(id).and_then(|n| n.child_layout.min_h.filter(|m| n.height <= m + 0.01));
+            if let Some((n, least)) = doc.node_mut(id).zip(least) {
+                fix(n, 1, least);
+                f.hugs[1] = false;
+            }
+        }
+        match (f.hugs[1], f.mode) {
+            (false, _) => {
+                for k in f.kids.iter().filter(|k| made.fill[1].contains(k)) {
+                    set_sizing(doc, *k, 1, Sizing::Fill);
+                }
+            }
+            (true, LayoutMode::Horizontal) if !f.wrap => {
+                largest_leads(doc, &f, &made.fill[1], 1);
+            }
+            (true, LayoutMode::Vertical) => {}
+            (true, _) => level_rows(doc, made, &f),
+        }
+    }
+    layout_page(doc, made.root, &TextMeasure);
+}
+
+/// `transform` about the middle of a `w` × `h` box.
+fn transform(value: &str, (w, h): (f64, f64)) -> Option<Affine> {
+    let mut out = Affine::IDENTITY;
+    for op in parts(value, b' ').filter(|v| *v != "none") {
+        let (name, _) = op.split_once('(')?;
+        let args: Vec<&str> = parts(function(op, name)?, b',').collect();
+        let len = |i: usize, whole: f64| args.get(i).map_or(Some(0.0), |a| length(a)?.of(Some(whole)));
+        out *= match name {
+            "translate" => Affine::translate((len(0, w)?, len(1, h)?)),
+            "translatex" => Affine::translate((len(0, w)?, 0.0)),
+            "translatey" => Affine::translate((0.0, len(0, h)?)),
+            "rotate" => {
+                let a = args.first()?;
+                let turn = a.strip_suffix("turn").and_then(number).map(|t| t * 360.0);
+                Affine::rotate(turn.or_else(|| number(a.strip_suffix("deg").unwrap_or(a)))?.to_radians())
+            }
+            _ => return None,
+        };
+    }
+    Some(Affine::translate((w / 2.0, h / 2.0)) * out * Affine::translate((-w / 2.0, -h / 2.0)))
+}
+
+/// Size and place one absolute part; whether its size changed, so its content is laid out again.
+fn place(doc: &mut Document, made: &mut Made, a: &Absolute) -> bool {
+    let Some(within) = doc.node(a.within) else { return false };
+    let drawn = !within.strokes.is_empty();
+    let border = if drawn { within.stroke.sides.unwrap_or([within.stroke.weight; 4]) } else { [0.0; 4] };
+    let room = [within.width - border[1] - border[3], within.height - border[0] - border[2]];
+    let Some(n) = doc.node(a.node) else { return false };
+    let now = [n.width, n.height];
+    let ends = [(a.inset[3], a.inset[1]), (a.inset[0], a.inset[2])];
+    let is_layer_of_boxes = n.layout.is_some() || n.kind.text().is_some();
+    let mut changed = false;
+    for axis in 0..2 {
+        let whole = Some(room[axis]);
+        let edge = |l: Option<Len>| l.and_then(|l| l.of(whole));
+        let (start, end) = (edge(ends[axis].0), edge(ends[axis].1));
+        let want = match (a.size[axis], start, end) {
+            (Some(l), ..) => l.of(whole).map(|v| v + a.around[axis]),
+            (None, Some(s), Some(e)) if is_layer_of_boxes => Some(room[axis] - s - e),
+            // As wide as its content, but no wider than the room beside its edge.
+            (None, s, e) if axis == 0 && is_layer_of_boxes && !made.nowrap.contains(&a.node) => {
+                Some(room[0] - s.or(e).unwrap_or(0.0)).filter(|w| *w > 0.0 && now[0] > w + 0.5)
+            }
+            _ => None,
+        };
+        if let Some(v) = want.map(|v| v.max(0.0)).filter(|v| (v - now[axis]).abs() > 0.01) {
+            let (w, h) = if axis == 0 { (v, now[1]) } else { (extent(doc, a.node, 0), v) };
+            let _ = crate::cmd::props::resize_node(doc, a.node, w, h);
+            if let Some(n) = doc.node_mut(a.node) {
+                fix(n, axis, v);
+            }
+            changed = true;
+        }
+    }
+    let (w, h) = (extent(doc, a.node, 0), extent(doc, a.node, 1));
+    let at = |start: Option<Len>, end: Option<Len>, whole: f64, size: f64, margins: [f64; 2]| match (
+        start.and_then(|l| l.of(Some(whole))),
+        end.and_then(|l| l.of(Some(whole))),
+    ) {
+        (Some(s), _) => s + margins[0],
+        (None, Some(e)) => whole - e - size - margins[1],
+        _ => margins[0],
+    };
+    let x = border[3] + at(ends[0].0, ends[0].1, room[0], w, [a.margin[3], a.margin[1]]);
+    let y = border[0] + at(ends[1].0, ends[1].1, room[1], h, [a.margin[0], a.margin[2]]);
+    let turned = transform(&a.transform, (w, h)).unwrap_or_else(|| {
+        made.notes.add(&format!("`transform: {}` is not supported", a.transform), &a.who);
+        Affine::IDENTITY
+    });
+    if let Some(n) = doc.node_mut(a.node) {
+        n.transform = Affine::translate((x, y)) * turned;
+        n.constraints.horizontal = match ends[0] {
+            (Some(_), Some(_)) => HConstraint::LeftRight,
+            (None, Some(_)) => HConstraint::Right,
+            _ => HConstraint::Left,
+        };
+        n.constraints.vertical = match ends[1] {
+            (Some(_), Some(_)) => VConstraint::TopBottom,
+            (None, Some(_)) => VConstraint::Bottom,
+            _ => VConstraint::Top,
+        };
+    }
+    changed
+}
+
+/// Put each absolute part among its container's children where CSS paints it: under everything
+/// for a negative z-index, else above what isn't positioned, by z-index and place in the page.
+fn stack(doc: &mut Document, made: &Made) {
+    let key = |id: &NodeId| made.paint_order.get(id).copied().unwrap_or_default();
+    let containers: BTreeSet<NodeId> = made.absolute.iter().map(|a| a.within).collect();
+    for within in containers {
+        let children = doc.node(within).map(|n| n.children.clone()).unwrap_or_default();
+        let is_loose = |id: &NodeId| doc.node(*id).is_some_and(|n| n.child_layout.absolute);
+        let (mut loose, mut order): (Vec<NodeId>, Vec<NodeId>) = children.into_iter().partition(is_loose);
+        loose.sort_by_key(|id| (key(id).1, key(id).2));
+        for id in loose {
+            let (_, z, el) = key(&id);
+            let above = |other: &NodeId| {
+                let (positioned, oz, oel) = key(other);
+                if z < 0 { !positioned || oz > z } else { positioned && (oz, oel) > (z, el) }
+            };
+            let at = order.iter().position(above).unwrap_or(order.len());
+            order.insert(at, id);
+        }
+        for (i, id) in order.into_iter().enumerate() {
+            let _ = doc.reparent(id, within, Some(i));
+        }
+    }
+}
+
+pub(super) fn settle(doc: &mut Document, made: &mut Made) {
+    stack(doc, made);
+    // Containers before the parts inside them.
+    let mut absolute = std::mem::take(&mut made.absolute);
+    absolute.sort_by_key(|a| doc.ancestors(a.node).len());
+    let mut led = BTreeSet::new();
+    for _ in 0..4 {
+        widths(doc, made, &mut led);
+        heights(doc, made);
+        let changed = absolute.iter().fold(false, |changed, a| place(doc, made, a) | changed);
+        if !changed {
+            break;
+        }
+    }
+    for (id, radii) in std::mem::take(&mut made.radii) {
+        if let Some(n) = doc.node_mut(id) {
+            let side = n.width.min(n.height);
+            n.corners.radii = radii.map(|r| r.of(Some(side)).unwrap_or(0.0).max(0.0));
+        }
+    }
+    for (id, images, fit, who) in std::mem::take(&mut made.backgrounds) {
+        let size = (extent(doc, id, 0), extent(doc, id, 1));
+        let fills = assets::backgrounds(&images, fit.as_deref(), size, doc, &mut made.pictures, (&mut made.notes, &who));
+        if let Some(n) = doc.node_mut(id) {
+            n.fills.extend(fills);
+        }
+    }
+}

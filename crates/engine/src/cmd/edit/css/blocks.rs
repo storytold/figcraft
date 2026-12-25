@@ -1,7 +1,7 @@
 //! A design snippet is a list of declarations per layer, optionally wrapped in selector braces.
 //! This intentionally does not resolve a stylesheet against an HTML tree.
 use std::collections::{BTreeMap, BTreeSet};
-pub(super) const MAX_BYTES: usize = 16 * 1024 * 1024;
+pub(in crate::cmd::edit) const MAX_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct Block<'a> {
@@ -50,7 +50,7 @@ impl Context {
     }
 }
 
-pub(super) fn parts(text: &str, delimiter: u8) -> impl Iterator<Item = &str> {
+pub(in crate::cmd::edit) fn parts(text: &str, delimiter: u8) -> impl Iterator<Item = &str> {
     let mut context = Context::default();
     // str::split asks the predicate about each character in order.
     text.split(move |c: char| {

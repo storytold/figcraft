@@ -1692,6 +1692,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-html"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=d4d1ef7687474a45a8201b3b75aaedfb707306f5#d4d1ef7687474a45a8201b3b75aaedfb707306f5"
+
+[[package]]
 name = "craft-i18n"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=d4d1ef7687474a45a8201b3b75aaedfb707306f5#d4d1ef7687474a45a8201b3b75aaedfb707306f5"
@@ -3318,6 +3323,7 @@ dependencies = [
  "craft-font-catalog",
  "craft-font-store",
  "craft-heif",
+ "craft-html",
  "craft-pdf",
  "craft-raw",
  "deunicode",

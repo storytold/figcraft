@@ -1100,6 +1100,9 @@ fn command_reason(cmd: &str) -> Option<String> {
     if cmd == "image.place" || cmd == "image.replace" {
         return Some("reads an image file".into());
     }
+    if cmd == "node.createFromHtml" {
+        return Some("may read an HTML file and the images it names".into());
+    }
     None
 }
 
