@@ -318,10 +318,14 @@ pub(crate) fn effects(cx: &mut Cx, style: &Value) -> Vec<Value> {
         match b.get("type").and_then(Value::as_i64).unwrap_or(0) {
             0 => out.push(json!({"type": "LAYER_BLUR", "visible": true, "radius": deviation})),
             3 => out.push(background_blur(b, deviation)),
+            // Sketch's glass frosts as its blurs do, splits colours only by its chromatic
+            // aberration and draws no light rim of its own (kits draw theirs with shadows).
             4 => out.push(json!({
                 "type": "GLASS",
                 "visible": true,
-                "radius": radius,
+                "radius": deviation,
+                "lightIntensity": 0,
+                "dispersion": num(b, "chromaticAberrationMultiplier").unwrap_or(0.0).clamp(0.0, 1.0),
                 "refraction": num(b, "distortion").unwrap_or(0.5).clamp(0.0, 1.0),
                 "depth": num(b, "depth").unwrap_or(0.5).clamp(0.0, 1.0),
             })),
