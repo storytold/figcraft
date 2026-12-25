@@ -824,3 +824,39 @@ fn stamps_detect_same_size_atomic_replacements_with_identical_timestamps() {
         assert!(super::stamp(f.p("outside/secret.txt")).unwrap_err().to_string().contains("automation path rejected"));
     });
 }
+
+/// The files a `node.create` tree names are read inside the roots only, wherever they are in it.
+#[test]
+fn a_layer_tree_reads_only_inside_the_roots() {
+    let f = Fixture::new("tree");
+    let roots = Arc::new(f.rw());
+    let mut s = Session::new();
+    let made = s.execute("node.create", &json!({"type": "component", "children": [{"type": "rectangle", "name": "Photo"}]})).unwrap();
+    for dir in ["root", "outside"] {
+        s.execute("file.export", &json!({"format": "png", "path": f.p(&format!("{dir}/a.png"))})).unwrap();
+        std::fs::write(
+            f.0.join(dir).join("a.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><rect width="9" height="9"/></svg>"#,
+        )
+        .unwrap();
+    }
+    let before = s.doc().unwrap().nodes().count();
+    confined(Some(&roots), || {
+        let tree = |dir: &str, i: usize| {
+            let kids = [
+                json!({"type": "image", "path": f.p(&format!("{dir}/a.png"))}),
+                json!({"type": "svg", "path": f.p(&format!("{dir}/a.svg"))}),
+                json!({"type": "instance", "component": made["id"], "overrides": {"Photo": {"image": f.p(&format!("{dir}/a.png"))}}}),
+            ];
+            json!({"type": "frame", "children": [kids[i]]})
+        };
+        for i in 0..3 {
+            let e = s.execute("node.create", &tree("outside", i)).unwrap_err().to_string();
+            assert!(e.contains("children[0]: ") && e.contains("automation path rejected"), "{e}");
+            assert_eq!(s.doc().unwrap().nodes().count(), before);
+        }
+        for i in 0..3 {
+            s.execute("node.create", &tree("root", i)).unwrap();
+        }
+    });
+}

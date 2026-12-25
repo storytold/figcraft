@@ -1040,9 +1040,10 @@ pub fn approval(tool: &str, args: &Value) -> Option<String> {
         "component_mappings" => Some("reads a code project".into()),
         "run_command" => {
             let cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
-            command_reason(cmd).or_else(|| if cmd == "command.batch" { batch_reason(args.get("params"), 0) } else { None })
+            command_reason(cmd, args.get("params")).or_else(|| if cmd == "command.batch" { batch_reason(args.get("params"), 0) } else { None })
         }
         "batch" => batch_reason(Some(args), 0),
+        "create_node" => command_reason("node.create", Some(args)),
         _ => None,
     }
 }
@@ -1055,11 +1056,11 @@ fn batch_reason(params: Option<&Value>, depth: usize) -> Option<String> {
     }
     params?.get("commands")?.as_array()?.iter().find_map(|step| {
         let cmd = step.get("command").and_then(Value::as_str).unwrap_or("");
-        command_reason(cmd).or_else(|| if cmd == "command.batch" { batch_reason(step.get("params"), depth + 1) } else { None })
+        command_reason(cmd, step.get("params")).or_else(|| if cmd == "command.batch" { batch_reason(step.get("params"), depth + 1) } else { None })
     })
 }
 
-fn command_reason(cmd: &str) -> Option<String> {
+fn command_reason(cmd: &str, params: Option<&Value>) -> Option<String> {
     let file = [
         "file.open",
         "file.save",
@@ -1097,7 +1098,8 @@ fn command_reason(cmd: &str) -> Option<String> {
     if cmd.starts_with("variable.import") || cmd.starts_with("variable.export") || cmd.starts_with("codeConnect.") {
         return Some("reads or writes a file".into());
     }
-    if cmd == "image.place" || cmd == "image.replace" {
+    let tree_reads = || cmd == "node.create" && params.is_some_and(figcraft_engine::cmd::create::reads_file);
+    if cmd == "image.place" || cmd == "image.replace" || tree_reads() {
         return Some("reads an image file".into());
     }
     None
@@ -1152,6 +1154,19 @@ mod tests {
     #[test]
     fn canvas_edits_need_no_approval_but_files_do() {
         assert!(approval("create_node", &json!({})).is_none());
+        // A layer made from a file reads it, wherever in the tree it is.
+        for child in [
+            json!({"type": "image", "path": "a.png"}),
+            json!({"type": "SVG", "path": "a.svg"}),
+            json!({"type": "instance", "component": 1, "overrides": {"Photo": {"image": "a.png"}}}),
+        ] {
+            let tree = json!({"type": "frame", "children": [{"type": "frame", "children": [child]}]});
+            assert!(approval("create_node", &tree).is_some(), "{tree}");
+            let step = json!({"command": "node.create", "params": tree});
+            assert!(approval("run_command", &step).is_some() && approval("batch", &json!({"commands": [step]})).is_some());
+        }
+        let drawn = json!({"type": "frame", "children": [{"type": "vector", "path": "M0 0L9 9"}, {"type": "image", "data": "iVBO"}]});
+        assert!(approval("create_node", &drawn).is_none());
         assert!(approval("set_properties", &json!({})).is_none());
         assert!(approval("run_command", &json!({"command": "node.set"})).is_none());
         assert!(approval("run_command", &json!({"command": "file.save"})).is_some());

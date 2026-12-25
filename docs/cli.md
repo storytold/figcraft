@@ -367,6 +367,24 @@ created ([Step references](mcp.md#step-references) has the rules):
 ]
 ```
 
+One `node.create` can build a whole page: its `children` take images, SVG files and component
+instances beside frames and texts, and `"as"` on any layer in the tree names it for later steps
+([A page in one call](mcp.md#a-page-in-one-call)):
+
+```json
+[
+  {"command": "node.create", "as": "button", "params": {"type": "component", "name": "Button", "x": 900, "props": {"layout": "horizontal", "padding": 12, "fill": "#1D3557"}, "children": [
+    {"type": "text", "name": "Label", "text": "Button", "props": {"fill": "#FFFFFF"}}]}},
+  {"command": "node.create", "params": {"type": "frame", "name": "Home", "width": 800, "props": {"layout": "vertical", "gap": 24, "padding": 40}, "children": [
+    {"type": "svg", "path": "logo.svg", "height": 32},
+    {"type": "text", "as": "title", "text": "Spring trips", "props": {"fontSize": 48}},
+    {"type": "image", "path": "lake.jpg", "height": 300, "props": {"sizingH": "fill"}},
+    {"type": "instance", "component": {"$ref": "button"}, "overrides": {"Label": {"text": "Book now"}}},
+    {"type": "instance", "component": {"$ref": "button"}, "overrides": {"Label": {"text": "Ask us"}}}]}},
+  {"command": "node.set", "params": {"ids": [{"$ref": "title"}], "props": {"fill": "#E63946"}}}
+]
+```
+
 The result lines are printed once the script is through, so none of them reports work a later step
 took back. Then each character the document's text draws in another font than its installed family
 and style is a `warning:` line on stderr, as `info` describes it (none when the script closed the
