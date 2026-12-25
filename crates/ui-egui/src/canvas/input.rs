@@ -41,6 +41,58 @@ fn left(app: &mut FigApp) {
     app.session.pointer_left();
 }
 
+/// Horizontal drag in screen points that doubles (or halves) the zoom during a scrubby zoom,
+/// matching VectorCraft and PhotoCraft (`craft-libs` `ZoomDrag::DOUBLING`).
+const SCRUBBY_ZOOM_DOUBLING: f64 = 50.0;
+
+/// Screen points of horizontal movement before scrubby zoom starts changing the zoom.
+const SCRUBBY_ZOOM_DEADZONE: f64 = 4.0;
+
+/// Apply one frame of an active Cmd/Ctrl + Space scrubby zoom drag at screen position `pos`.
+fn update_scrubby_zoom(app: &mut FigApp, pos: Pos2) {
+    let Some(mut state) = app.canvas.scrubby_zoom else { return };
+    let dx = f64::from(pos.x - state.start.x);
+    if !state.scrubbed && dx.abs() <= SCRUBBY_ZOOM_DEADZONE {
+        return;
+    }
+    state.scrubbed = true;
+    let effective_dx = if dx.abs() <= SCRUBBY_ZOOM_DEADZONE { 0.0 } else { dx - dx.signum() * SCRUBBY_ZOOM_DEADZONE };
+    state.out = effective_dx < 0.0;
+    app.canvas.scrubby_zoom = Some(state);
+    if let Ok(ds) = app.session.ds_mut() {
+        let z = state.zoom0 * (effective_dx / SCRUBBY_ZOOM_DOUBLING).exp2();
+        ds.view.set_zoom_at(z, state.anchor);
+        ds.revision += 1;
+    }
+}
+
+/// Cmd/Ctrl + Space + primary drag: scrubby zoom in (drag right) or out (drag left) around the
+/// point where the drag started. Takes the pointer from tools and Space panning while active.
+fn scrubby_zoom(app: &mut FigApp, ctx: &egui::Context, resp: &egui::Response, pos: Pos2) -> bool {
+    let primary_pressed = ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
+    let primary_down = ctx.input(|i| i.pointer.primary_down());
+    if app.canvas.scrubby_zoom.is_none() {
+        if !app.canvas.scrubby_zoom_armed {
+            return false;
+        }
+        if resp.hovered() && primary_pressed {
+            app.ui.pending_select_area = false;
+            if let Ok(ds) = app.session.ds() {
+                let anchor = app.to_page(pos);
+                app.canvas.scrubby_zoom =
+                    Some(super::ScrubbyZoom { start: pos, anchor: (anchor.x, anchor.y), zoom0: ds.view.zoom, scrubbed: false, out: false });
+            }
+        }
+        return true;
+    }
+    if primary_down {
+        update_scrubby_zoom(app, pos);
+    } else {
+        app.canvas.scrubby_zoom = None;
+    }
+    true
+}
+
 /// The zoom tool while Z is held (Alt: zoom out): a click zooms a step about the pointer, a drag
 /// zooms to the dragged area. Takes the pointer from the other tools while it's active.
 fn zoom_tool(app: &mut FigApp, ui: &Ui, resp: &egui::Response, pos: Pos2, mods: egui::Modifiers, typing: bool) -> bool {
@@ -344,7 +396,8 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     let space = space && !editing_text && !typing_elsewhere;
     // Space pressed while layers are being moved keeps them in their parent instead of panning.
     let moving = app.canvas.dragging && app.session.tool.moves_layers();
-    app.canvas.space_pan = space && !moving;
+    app.canvas.scrubby_zoom_armed = space && mods.command && !mods.shift && !app.canvas.dragging && app.canvas.middle_pan.is_none();
+    app.canvas.space_pan = space && !moving && !mods.command;
     app.canvas.space_keep = space_keep && moving;
     if !app.canvas.dragging && crate::selection_spacing::input(app, &ctx, hover_pos, resp.hovered(), app.canvas.space_pan) {
         return false;
@@ -387,7 +440,16 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
         if !app.canvas.dragging && std::mem::take(&mut app.canvas.hovering) {
             left(app);
         }
-        // A pan whose button was released off the canvas is over.
+        // A pan or scrubby zoom whose button was released off the canvas is over.
+        if app.canvas.scrubby_zoom.is_some() {
+            if ctx.input(|i| i.pointer.primary_down()) {
+                if let Some(p) = hover_pos {
+                    update_scrubby_zoom(app, p);
+                }
+            } else {
+                app.canvas.scrubby_zoom = None;
+            }
+        }
         if !ctx.input(|i| pan_button_down(i) || i.pointer.primary_down()) {
             app.canvas.middle_pan = None;
         }
@@ -406,6 +468,7 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
         zoom_or_scroll(app, pos, zoom_delta, scroll, mods.shift);
     }
     if zoom_tool(app, ui, resp, pos, mods, editing_text || typing_elsewhere)
+        || scrubby_zoom(app, &ctx, resp, pos)
         || crate::stamp_wheel::open(app)
         || crate::stamp_wheel::streaming(app, &ctx)
     {

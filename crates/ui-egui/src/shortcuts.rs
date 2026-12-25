@@ -207,6 +207,7 @@ pub(crate) fn handle_input(
     // platform's IME off, which drops the composition (macOS then types plain letters).
     let editing = app.session.ds().map(|d| d.text_edit.is_some()).unwrap_or(false);
     if editing {
+        app.ui.pending_select_area = false;
         text_keys(app, ctx, &events, ime_input);
         return;
     }
@@ -243,13 +244,29 @@ pub(crate) fn handle_input(
     let mut last_key = None;
     for ev in &events {
         match ev {
-            Event::ModifiersChanged(m) => held = *m,
-            Event::WindowFocused(false) => held = Modifiers::NONE,
+            Event::ModifiersChanged(m) => {
+                held = *m;
+                if !m.command && std::mem::take(&mut app.ui.pending_select_area) {
+                    run_binding(app, "select.area");
+                }
+            }
+            Event::WindowFocused(false) => {
+                held = Modifiers::NONE;
+                app.ui.pending_select_area = false;
+            }
+            Event::PointerButton { pressed: true, .. } => {
+                app.ui.pending_select_area = false;
+            }
             // A key carries the modifiers held at it, with or without a modifier change event.
             Event::Key { key, pressed, repeat, modifiers, .. } => {
                 held = *modifiers;
                 if *pressed {
                     last_key = Some(*key);
+                    if *key != Key::Space {
+                        app.ui.pending_select_area = false;
+                    }
+                } else if *key == Key::Space && std::mem::take(&mut app.ui.pending_select_area) {
+                    run_binding(app, "select.area");
                 }
                 if *key == Key::C && *pressed && !*repeat && modifiers.command {
                     c_ran = cmd_binding(board, Key::C, *modifiers);
@@ -683,6 +700,13 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
         }
         if !repeat || matches!(b.id, "edit.undo" | "edit.redo" | "view.zoomIn" | "view.zoomOut") {
             if matches!(b.id, "edit.undo" | "edit.redo") && crate::selection_spacing::cancel(app, ctx) {
+                return true;
+            }
+            // On Windows/Linux, Ctrl+Space is bound to `select.area`, while holding Ctrl+Space and
+            // dragging on the canvas performs scrubby zoom. Defer `select.area` until release so a
+            // tap still opens the selection box and a drag zooms without opening it.
+            if b.id == "select.area" && key == Key::Space && m.command {
+                app.ui.pending_select_area = true;
                 return true;
             }
             run_binding(app, b.id);
