@@ -80,6 +80,7 @@ const PREF_TOGGLES: &[(&str, PrefRead)] = &[
     ("pref.importAssetsAsGroups", |p| p.import_assets_as_groups),
     ("pref.renameDuplicates", |p| p.rename_duplicates),
     ("pref.showDimensions", |p| p.show_dimensions),
+    ("pref.scaleTextOnResize", |p| p.scale_text_on_resize),
     ("pref.numberKeysOpacity", |p| p.number_keys_opacity),
     ("pref.liveDrag", |p| p.live_drag),
     ("pref.scrollWheelZoom", |p| p.scroll_wheel_zoom),
@@ -637,6 +638,13 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("pref.renameDuplicates", "Rename duplicated layers", "{on?}", false, |s, p| pref(s, p, |x| &mut x.rename_duplicates)),
         spec!("pref.showDimensions", "Show dimensions on objects", "{on?}", false, |s, p| pref(s, p, |x| &mut x.show_dimensions)),
         spec!("pref.numberKeysOpacity", "Use number keys for opacity", "{on?}", false, |s, p| pref(s, p, |x| &mut x.number_keys_opacity)),
+        spec!(
+            "pref.scaleTextOnResize",
+            "Scale text when dragging corners",
+            "{on?}  in the Move tool, dragging a single text layer's corner scales its type and box together. Edges still resize the box. Off by default → {on}",
+            false,
+            |s, p| pref(s, p, |x| &mut x.scale_text_on_resize)
+        ),
         spec!(
             "pref.liveDrag",
             "Redraw layers while dragging",

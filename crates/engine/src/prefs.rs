@@ -86,6 +86,8 @@ pub struct Prefs {
     pub highlight_on_hover: bool,
     pub number_keys_opacity: bool,
     pub show_dimensions: bool,
+    /// The Move tool scales one text layer from its corners. Edges still resize the box.
+    pub scale_text_on_resize: bool,
     /// Layers being moved are drawn where the pointer takes them on every frame. Off: only their
     /// selection outline follows the pointer, and the canvas shows them where they were until the
     /// drag ends, so a move in a heavy file asks for no render while it lasts (`pref.liveDrag`).
@@ -341,6 +343,7 @@ impl Default for Prefs {
             highlight_on_hover: true,
             number_keys_opacity: true,
             show_dimensions: true,
+            scale_text_on_resize: false,
             live_drag: true,
             scroll_wheel_zoom: false,
             invert_zoom: false,
