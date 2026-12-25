@@ -9,6 +9,15 @@ use super::{
 };
 
 impl Session {
+    /// Keep edges for wrapping. Only a text corner takes the same gesture as K, including
+    /// mixed font sizes, the opposite pivot and Alt from centre.
+    fn scales_from_handle(&self, doc: &Document, sel: &[NodeId], h: Handle) -> bool {
+        self.tool.tool == ToolId::Scale
+            || (self.prefs.scale_text_on_resize
+                && matches!(h, Handle::Corner(_))
+                && matches!(sel, [id] if doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)))))
+    }
+
     pub(super) fn move_down(&mut self, ev: &PointerEvent, displayed: Option<&Document>) -> Result<()> {
         let ds = self.ds()?;
         let (doc, sel, page) = (ds.doc.clone(), ds.selection.clone(), ds.page);
@@ -66,16 +75,13 @@ impl Session {
                 ids.iter().filter_map(|i| doc.node(*i).map(|n| (*i, doc.world_transform(*i), n.width, n.height))).collect();
             let Some(frame) = selection_frame(&doc, &ids) else { return Ok(()) };
             let single = ids.len() == 1;
-            self.begin_interaction(if self.tool.tool == ToolId::Scale { "Scale" } else { "Resize" })?;
-            if self.tool.tool == ToolId::Scale {
+            let scale_tool = self.scales_from_handle(&doc, &sel, h);
+            self.begin_interaction(if scale_tool { "Scale" } else { "Resize" })?;
+            if scale_tool {
                 self.tool.scale_gesture = self.tool.scale_gesture.wrapping_add(1);
             }
-            self.tool.gesture = Gesture::Resize {
-                start: ev.p(),
-                r: Box::new(ResizeStart { nodes, frame, single, handle: h }),
-                scale_tool: self.tool.tool == ToolId::Scale,
-                moved: false,
-            };
+            self.tool.gesture =
+                Gesture::Resize { start: ev.p(), r: Box::new(ResizeStart { nodes, frame, single, handle: h }), scale_tool, moved: false };
             return Ok(());
         }
         if edits && let Some(b) = crate::board_table::border_at(&doc, &sel, ev.p(), ev.zoom) {

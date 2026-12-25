@@ -308,3 +308,29 @@ fn no_text_size_handle_inside_a_locked_frame() {
     s.execute("node.set", &json!({"ids": [f], "props": {"locked": true}})).unwrap();
     assert!(handles(s.doc().unwrap(), &[t], 1.0).is_empty(), "the frame's lock covers the text in it");
 }
+
+#[test]
+fn text_corner_scaling_is_opt_in_and_still_leaves_edges_for_reflow() {
+    let mut s = Session::new();
+    let t = create(&mut s, "text.create", json!({"text": "Caption", "x": 100, "y": 100, "props": {"fontSize": 20, "lineHeight": 24}}));
+    let bounds = s.doc().unwrap().world_bounds(t).unwrap();
+    let corner = (bounds.x1, bounds.y1);
+    let twice = (bounds.x1 + bounds.width(), bounds.y1 + bounds.height());
+    let original = text_style(&s, t);
+    drag(&mut s, corner, twice, false);
+    assert_eq!(text_style(&s, t).0, original.0, "ordinary resizing fixes the box without scaling the font");
+    s.undo().unwrap();
+    s.execute("pref.scaleTextOnResize", &json!({"on": true})).unwrap();
+    let saved = serde_json::to_value(&s.prefs).unwrap();
+    s.prefs = serde_json::from_value(saved).unwrap();
+    drag(&mut s, corner, twice, false);
+    let (font, line, at) = text_style(&s, t);
+    assert_eq!((font, line), (40.0, figcraft_doc::LineHeight::Pixels(48.0)));
+    assert!((at - original.2).hypot() < 1e-6);
+    assert_eq!(s.doc().unwrap().node(t).unwrap().kind.text().unwrap().auto_resize, figcraft_doc::TextAutoResize::WidthAndHeight);
+    s.undo().unwrap();
+    assert_eq!(text_style(&s, t), original, "one undo restores the type and its anchor");
+    drag(&mut s, (bounds.x1, bounds.center().y), (twice.0, bounds.center().y), false);
+    assert_eq!(text_style(&s, t).0, original.0);
+    assert_eq!(s.doc().unwrap().node(t).unwrap().kind.text().unwrap().auto_resize, figcraft_doc::TextAutoResize::Height);
+}
