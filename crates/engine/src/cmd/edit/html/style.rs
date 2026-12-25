@@ -269,7 +269,7 @@ impl Style {
     }
 }
 
-fn four<'a>(v: &'a str) -> [&'a str; 4] {
+fn four(v: &str) -> [&str; 4] {
     let w: Vec<&str> = parts(v, b' ').collect();
     let at = |i: usize, or: usize, last: usize| w.get(i).or(w.get(or)).or(w.get(last)).copied().unwrap_or("");
     [at(0, 0, 0), at(1, 0, 0), at(2, 0, 0), at(3, 1, 0)]
@@ -376,7 +376,7 @@ fn background(value: &str, notes: &mut Notes, who: &str) -> Vec<(String, String)
 fn font(value: &str) -> Vec<(String, String)> {
     let words: Vec<&str> = parts(value, b' ').collect();
     let is_size = |w: &&str| w.starts_with(|c: char| c.is_ascii_digit() || c == '.') && number(w).is_none();
-    let Some(at) = words.iter().position(|w| is_size(w)) else { return vec![("font".into(), value.into())] };
+    let Some(at) = words.iter().position(is_size) else { return vec![("font".into(), value.into())] };
     let mut out = vec![("font-style".to_string(), "normal".to_string()), ("font-weight".to_string(), "normal".to_string())];
     for w in words.iter().take(at) {
         let name = match *w {
@@ -448,6 +448,9 @@ fn font_size(v: &str, parent: f64) -> Option<f64> {
     }
 }
 
+/// What decides between declarations: `!important`, where they come from, how exact the selector is.
+type Strength = (bool, u8, (u32, u32, u32));
+
 /// Every element's computed style, in the order of `dom.els`.
 pub(super) fn compute(dom: &Dom, view: (f64, Option<f64>), notes: &mut Notes) -> Result<Vec<Style>, String> {
     let builtin = rules(include_str!("ua.css"), &mut Notes::default())?;
@@ -458,7 +461,7 @@ pub(super) fn compute(dom: &Dom, view: (f64, Option<f64>), notes: &mut Notes) ->
         let parent = e.parent.and_then(|p| out.get(p));
         let who = e.label();
         // The declarations that apply, weakest first.
-        let mut hits: Vec<((bool, u8, (u32, u32, u32)), Rc<[Decl]>)> = Vec::new();
+        let mut hits: Vec<(Strength, Rc<[Decl]>)> = Vec::new();
         for (origin, rule) in builtin.iter().map(|r| (0, r)).chain(own.iter().map(|r| (1, r))) {
             if rule.selector.matches(dom, i, &mut work) {
                 hits.push(((false, origin, rule.selector.weight), rule.decls.clone()));
