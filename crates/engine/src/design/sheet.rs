@@ -77,20 +77,19 @@ pub struct Reviewed {
 /// frames counts as one page with all it holds. Also returns how many top-level layers lie outside
 /// the frames, on no picture.
 pub fn pages(doc: &Document) -> (Vec<Shown>, usize) {
-    let visible = |id: &NodeId| doc.node(*id).is_some_and(|n| n.visible);
+    // A frame in a hidden section, or in one that hides its contents, isn't drawn either.
+    let shown = |id: &NodeId| {
+        doc.node(*id).is_some_and(|n| n.visible)
+            && doc.ancestors(*id).into_iter().all(|a| doc.node(a).is_none_or(|n| n.visible && !n.hides_contents()))
+    };
     let (mut ids, mut loose) = (Vec::new(), 0);
     for page in &doc.pages {
-        let frames: Vec<NodeId> = doc.top_frames(*page).into_iter().filter(visible).collect();
-        let others = doc
-            .node(*page)
-            .into_iter()
-            .flat_map(|p| &p.children)
-            .filter(|c| doc.node(**c).is_some_and(|n| n.visible && !n.kind.is_frame_like() && !matches!(n.kind, NodeKind::Section { .. })));
-        let others = others.count();
+        let frames: Vec<NodeId> = doc.top_frames(*page).into_iter().filter(shown).collect();
+        let layers = || doc.node(*page).into_iter().flat_map(|p| &p.children).filter_map(|c| doc.node(*c)).filter(|n| n.visible);
         if !frames.is_empty() {
             ids.extend(frames);
-            loose += others;
-        } else if others > 0 {
+            loose += layers().filter(|n| !n.kind.is_frame_like() && !matches!(n.kind, NodeKind::Section { .. })).count();
+        } else if layers().next().is_some() {
             ids.push(*page);
         }
     }
@@ -153,23 +152,29 @@ fn missing_glyphs(doc: &Document, root: NodeId) -> Vec<Finding> {
         let NodeKind::Text(t) = &n.kind else { continue };
         let Some((layout, _)) = figcraft_text::layout_node(n) else { continue };
         let chars: Vec<char> = t.characters.chars().collect();
-        let missing: BTreeSet<char> = layout
+        // A glyph stands for a cluster, a letter with its marks: which of its characters the font
+        // lacks isn't known, so the cluster is named whole.
+        let missing: BTreeSet<&[char]> = layout
             .glyphs
             .iter()
             .filter(|g| g.gid == 0)
             .filter_map(|g| chars.get(g.char_start..g.char_end))
-            .flatten()
-            .copied()
-            .filter(|c| draws(*c))
+            .filter(|cluster| cluster.iter().any(|c| draws(*c)))
             .collect();
         if !missing.is_empty() {
-            let list: Vec<String> = missing.iter().take(10).map(|c| format!("{c} (U+{:04X})", u32::from(*c))).collect();
+            let list: Vec<String> = missing.iter().take(10).map(|c| cluster(c)).collect();
             let more = if missing.len() > 10 { format!(" and {} more", missing.len() - 10) } else { String::new() };
-            let message = format!("No font has these characters, they draw as empty boxes: {}{more}", list.join(", "));
+            let message = format!("Drawn with an empty box, as no font has it whole: {}{more}", list.join(", "));
             out.push(Finding { rule: "text.missing-glyph", layer: id, path: audit::label(n), message });
         }
     }
     out
+}
+
+/// Characters that draw together, with their code points: `é (U+0065 U+0301)`.
+fn cluster(chars: &[char]) -> String {
+    let codes: Vec<String> = chars.iter().map(|c| format!("U+{:04X}", u32::from(*c))).collect();
+    format!("{} ({})", chars.iter().collect::<String>(), codes.join(" "))
 }
 
 /// Whether a character should show something: not a space, a control or an invisible joiner.
@@ -192,7 +197,9 @@ pub fn picture(doc: &Document, page: &Shown, scale: f64, max: (u32, u32)) -> Res
 /// What a page's picture shows: its layers, and the area they paint.
 fn drawn(doc: &Document, id: NodeId) -> Option<(Vec<NodeId>, Rect)> {
     let n = doc.node(id)?;
-    let layers = if n.is_page() { n.children.clone() } else { vec![id] };
+    // A hidden layer isn't drawn, so it takes no room either.
+    let visible = |c: &NodeId| doc.node(*c).is_some_and(|n| n.visible);
+    let layers = if n.is_page() { n.children.iter().copied().filter(visible).collect() } else { vec![id] };
     let area = layers.iter().filter_map(|l| figcraft_render::export_bounds(doc, *l)).reduce(|a, b| a.union(b))?;
     Some((layers, area))
 }
@@ -407,6 +414,35 @@ mod tests {
         assert_eq!(reviewed.pages, 0);
         assert!(note(shown.len(), reviewed, 0).unwrap().contains("weren't checked"));
         assert_eq!(note(shown.len(), review(doc, &mut shown, Duration::from_secs(600)), 0), None);
+    }
+
+    /// Pages show what the canvas draws: no frame of a hidden section, a page that holds only a
+    /// section, and no room for a hidden layer.
+    #[test]
+    fn pages_hold_what_the_canvas_draws() {
+        let mut s = Session::new();
+        let mut make = |kind: &str, parent: Option<&Value>, x: i32| {
+            let mut p = json!({"type": kind, "x": x, "y": 0, "width": 300, "height": 200});
+            if let Some(parent) = parent {
+                p["parent"] = parent.clone();
+            }
+            s.execute("node.create", &p).unwrap()["id"].clone()
+        };
+        let section = make("section", None, 0);
+        make("rectangle", Some(&section), 20);
+        let far = make("rectangle", None, 90_000);
+        s.execute("node.set", &json!({"id": far, "props": {"visible": false}})).unwrap();
+        let doc = s.doc().unwrap();
+        let (shown, _) = pages(doc);
+        assert_eq!(shown.iter().map(|p| p.id).collect::<Vec<_>>(), doc.pages, "the page, for its section");
+        let (_, area) = drawn(doc, shown[0].id).unwrap();
+        assert!(area.width() < 1000.0, "{area:?} has no room for the hidden layer");
+
+        let frame = s.execute("node.create", &json!({"type": "frame", "parent": section, "x": 20, "y": 20, "width": 50, "height": 50})).unwrap();
+        let ids = |s: &Session| pages(s.doc().unwrap()).0.iter().map(|p| json!(p.id)).collect::<Vec<_>>();
+        assert_eq!(ids(&s), [frame["id"].clone()]);
+        s.execute("node.set", &json!({"id": section, "props": {"visible": false}})).unwrap();
+        assert!(ids(&s).is_empty(), "nothing is drawn");
     }
 
     /// The command returns a readable PNG with the page a problem is on, and names characters no

@@ -425,14 +425,15 @@ layout problems on 2 of 12 checked page(s)
 
 The list, on stderr, names the page's number and name, the layer inside it and the problem, 40 at
 most. It holds what the `layout.*` rules of `design.audit` find (text cut off, outside its frame or on
-other text, clipped layers; rules the file turned off stay off) and characters no font has. Problems
+other text, clipped layers; rules the file turned off stay off) and characters that draw with an empty box because no font has them. Problems
 don't change the exit code. The check stops after 10 seconds and a `note:` line says which pages it
 didn't reach; other `note:` lines name what no picture shows (layers outside every frame, frames
 past the first 200).
 
 A script that fails writes no preview. When the folder can't be written, the command exits 1; a file
 saved with `--out` stays. Files of an earlier preview are replaced only where the names are the same,
-so give a changed set of pages a fresh folder. With automation roots, the folder must be in a write
+so give a changed set of pages a fresh folder. A picture never replaces the `--in` or `--out` file or
+a file a step names by `path`: the preview is then refused. With automation roots, the folder must be in a write
 root. In a script or over MCP, `design.sheet` returns a sheet as data, and the MCP tool
 `screenshot {sheet: true}` returns it as an image.
 

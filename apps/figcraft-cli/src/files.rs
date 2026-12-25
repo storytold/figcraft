@@ -448,6 +448,10 @@ pub fn export(file: &str, out: &str, t: &Target, io: &mut Io) -> CliResult<i32> 
     }
     let (mut pending, mut left_out) = (Vec::new(), Vec::new());
     let mut used = std::collections::BTreeSet::new();
+    // A frame named like a sheet gets another name, so neither file replaces the other.
+    if t.sheet && fmt == ExportFormat::Png {
+        used.extend(preview::sheet_stems(ids.len()));
+    }
     let mut next_suffix: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for &id in &ids {
         let base = sanitize(doc.node(id).map(|n| n.name.as_str()).unwrap_or("layer"));
@@ -485,7 +489,9 @@ pub fn export(file: &str, out: &str, t: &Target, io: &mut Io) -> CliResult<i32> 
         }
     }
     if t.sheet {
-        preview::sheets(&doc, figcraft_engine::sheet::numbered(&doc, &ids), 0, out, None, io)?;
+        // As the exported files show them.
+        let doc = doc.for_export();
+        preview::sheets(&doc, figcraft_engine::sheet::numbered(&doc, &ids), 0, out, &[file.to_string()], io)?;
     }
     Ok(0)
 }
@@ -609,17 +615,35 @@ pub fn parse_script(text: &str) -> Result<Vec<BatchStep>, String> {
 pub const MAX_SCRIPT: u64 = 1 << 30;
 
 pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: bool, io: &mut Io) -> CliResult<i32> {
-    run_script_then(script, input, out, strict, |_, _| Ok(()), io)
+    run_script_then(script, input, out, strict, |_, _, _| Ok(()), io)
 }
 
-/// [`run_script`], and `then` with the session it ran in once the result is saved; a script that
-/// failed doesn't get there.
+/// The files a step's params name (`path`, `paths`), those of a batch's steps included.
+fn paths_in(params: &Value, out: &mut Vec<String>) {
+    match params {
+        Value::Object(o) => {
+            for (key, v) in o {
+                match v {
+                    Value::String(s) if key == "path" => out.push(s.clone()),
+                    Value::Array(a) if key == "paths" => out.extend(a.iter().filter_map(Value::as_str).map(str::to_string)),
+                    _ => paths_in(v, out),
+                }
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|v| paths_in(v, out)),
+        _ => {}
+    }
+}
+
+/// [`run_script`], and `then` once the result is saved, with the session it ran in and the files the
+/// run was given or the script names, which `then` must not replace; a script that failed doesn't
+/// get there.
 pub fn run_script_then(
     script: &str,
     input: Option<&str>,
     out: Option<&str>,
     strict: bool,
-    then: impl FnOnce(&Session, &mut Io) -> CliResult<()>,
+    then: impl FnOnce(&Session, &[String], &mut Io) -> CliResult<()>,
     io: &mut Io,
 ) -> CliResult<i32> {
     let bytes = figcraft_engine::file_access::read_capped(script, MAX_SCRIPT).map_err(|e| CliError::Failed(e.to_string()))?;
@@ -679,7 +703,9 @@ pub fn run_script_then(
         }
         errln!(io, "wrote {out}");
     }
-    then(&s, io)?;
+    let mut named: Vec<String> = input.into_iter().chain(out).map(str::to_string).collect();
+    steps.iter().for_each(|step| paths_in(&step.params, &mut named));
+    then(&s, &named, io)?;
     Ok(0)
 }
 

@@ -84,6 +84,29 @@ fn one_page_has_one_sheet_and_a_failed_script_none() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Neither the saved result nor a file the script opened is replaced by a picture, and a frame named
+/// like a sheet keeps its file beside the sheet.
+#[test]
+fn sheets_replace_no_file_of_the_run() {
+    let d = dir("replace");
+    script(&d, &frame(0, "_sheet", "Short"));
+    let (ok, err) = cli(&d, &["run", "s.json", "--out", "look/_sheet.png", "--preview", "look"]);
+    assert!(!ok && err.contains("would replace"), "{err}");
+    assert_eq!(files(&d.join("look")), ["_sheet.png"], "only the saved result");
+    let saved = std::fs::read(d.join("look/_sheet.png")).unwrap();
+    script(&d, &[json!({"command": "file.open", "params": {"path": "look/_sheet.png"}})]);
+    let (ok, err) = cli(&d, &["run", "s.json", "--preview", "look"]);
+    assert!(!ok && err.contains("would replace"), "{err}");
+    assert_eq!(std::fs::read(d.join("look/_sheet.png")).unwrap(), saved);
+
+    script(&d, &frame(0, "_sheet", "Short"));
+    assert!(cli(&d, &["run", "s.json", "--out", "doc.figcraft"]).0);
+    let (ok, err) = cli(&d, &["export", "doc.figcraft", "-o", "out", "--sheet"]);
+    assert!(ok, "{err}");
+    assert_eq!(files(&d.join("out")), ["_sheet 2.png", "_sheet.png"]);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A folder that can't be made fails the call and says so; the document is saved all the same.
 #[test]
 fn an_unwritable_preview_folder_fails_after_the_save() {

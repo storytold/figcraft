@@ -60,4 +60,5 @@ fn a_screenshot_sheet_is_an_image_of_every_frame() {
     assert_eq!(info["pages"].as_array().map(Vec::len), Some(2), "{info}");
     assert!(info.get("data").is_none(), "the picture is not sent twice");
     assert!(crate::call_tool(&mut b, "screenshot", &json!({"sheet": 2})).is_error);
+    assert!(crate::call_tool(&mut b, "screenshot", &json!({"sheet": true, "maxSize": 80})).is_error, "not silently larger");
 }

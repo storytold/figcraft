@@ -22,9 +22,9 @@ fn failed(dir: &str, e: impl std::fmt::Display) -> CliError {
     CliError::Failed(format!("can't write the preview to {dir}: {e}"))
 }
 
-/// Write each top-level frame of `s`'s document as a picture into `dir`, then their contact sheets. `input`
-/// is the file the script opened, which no picture may replace.
-pub fn write(s: &Session, dir: &str, input: Option<&str>, io: &mut Io) -> CliResult<()> {
+/// Write each top-level frame of `s`'s document as a picture into `dir`, then their contact sheets.
+/// `keep`: files no picture may replace.
+pub fn write(s: &Session, dir: &str, keep: &[String], io: &mut Io) -> CliResult<()> {
     let doc = s.doc().map_err(|e| failed(dir, e))?;
     let (mut pages, loose) = sheet::pages(doc);
     if pages.is_empty() {
@@ -35,24 +35,27 @@ pub fn write(s: &Session, dir: &str, input: Option<&str>, io: &mut Io) -> CliRes
         pages.truncate(MAX_PAGES);
     }
     let digits = pages.len().to_string().len().max(2);
-    for page in &pages {
-        let path = join(dir, &format!("{:0digits$}-{}.png", page.number, sanitize(&page.name)));
+    let paths: Vec<String> = pages.iter().map(|p| join(dir, &format!("{:0digits$}-{}.png", p.number, sanitize(&p.name)))).collect();
+    // Before the first picture, so a refusal leaves the folder as it was.
+    refuse_replacing(dir, paths.iter().cloned().chain(sheet_paths(dir, pages.len())), keep)?;
+    for (page, path) in pages.iter().zip(&paths) {
         let pix = sheet::picture(doc, page, 1.0, (PAGE_SIDE, PAGE_SIDE)).map_err(|e| failed(dir, e))?;
         let png = figcraft_render::encode_export(&pix, figcraft_doc::ExportFormat::Png, doc.color_profile).map_err(|e| failed(dir, e))?;
-        save(&path, &png, dir, input)?;
+        write_file(path, &png).map_err(|e| failed(dir, e))?;
     }
     errln!(io, "wrote {} page picture(s) to {dir}", pages.len());
-    sheets(doc, pages, loose, dir, input, io)
+    sheets(doc, pages, loose, dir, keep, io)
 }
 
 /// Check `pages` for layout problems, write their contact sheets into `dir` and list both on
-/// stderr. `loose`: top-level layers on no picture.
-pub fn sheets(doc: &Document, mut pages: Vec<Shown>, loose: usize, dir: &str, input: Option<&str>, io: &mut Io) -> CliResult<()> {
+/// stderr. `loose`: top-level layers on no picture. `keep`: files no sheet may replace.
+pub fn sheets(doc: &Document, mut pages: Vec<Shown>, loose: usize, dir: &str, keep: &[String], io: &mut Io) -> CliResult<()> {
+    let paths = sheet_paths(dir, pages.len());
+    refuse_replacing(dir, paths.iter().cloned(), keep)?;
     let reviewed = sheet::review(doc, &mut pages, REVIEW_TIME);
-    for (i, on) in pages.chunks(PAGES_PER_SHEET).enumerate() {
-        let path = join(dir, &if i == 0 { "_sheet.png".to_string() } else { format!("_sheet-{}.png", i + 1) });
+    for (on, path) in pages.chunks(PAGES_PER_SHEET).zip(&paths) {
         let (png, width, height) = sheet::sheet(doc, on).map_err(|e| failed(dir, e))?;
-        save(&path, &png, dir, input)?;
+        write_file(path, &png).map_err(|e| failed(dir, e))?;
         let (first, last) = (on.first().map_or(0, |p| p.number), on.last().map_or(0, |p| p.number));
         errln!(io, "wrote {path} ({width}×{height}, pages {first}-{last})");
     }
@@ -75,9 +78,21 @@ fn join(dir: &str, name: &str) -> String {
     Path::new(dir).join(name).to_string_lossy().into_owned()
 }
 
-fn save(path: &str, png: &[u8], dir: &str, input: Option<&str>) -> CliResult<()> {
-    if input.is_some_and(|input| figcraft_engine::file_access::same_file(input, path)) {
-        return Err(failed(dir, format!("{path} is the input, which it would replace")));
+/// The file names, without extension, of the sheets for `pages` pages.
+pub fn sheet_stems(pages: usize) -> impl Iterator<Item = String> {
+    (1..=pages.div_ceil(PAGES_PER_SHEET)).map(|n| if n == 1 { "_sheet".to_string() } else { format!("_sheet-{n}") })
+}
+
+fn sheet_paths(dir: &str, pages: usize) -> Vec<String> {
+    sheet_stems(pages).map(|stem| join(dir, &format!("{stem}.png"))).collect()
+}
+
+/// Fail when one of `paths` is a file in `keep`: the run's input or output, or a file the script names.
+fn refuse_replacing(dir: &str, paths: impl Iterator<Item = String>, keep: &[String]) -> CliResult<()> {
+    for path in paths {
+        if keep.iter().any(|k| figcraft_engine::file_access::same_file(k, &path)) {
+            return Err(failed(dir, format!("{path} is a file this run reads or writes, which it would replace: choose another folder")));
+        }
     }
-    write_file(path, png).map_err(|e| failed(dir, e))
+    Ok(())
 }

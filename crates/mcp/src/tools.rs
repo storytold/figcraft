@@ -424,7 +424,7 @@ fn tools() -> Vec<Value> {
                     "ids": ids_schema("Layers to render (default: the whole current page)"),
                     "scale": num("Requested scale (default 1; reduced to fit maxSize)"),
                     "maxSize": int("Largest side in pixels (default 1600)"),
-                    "sheet": {"description": "A contact sheet of the document's top-level frames (or of `ids`) with their layout problems: true for the first, or a sheet number", "anyOf": [{"type": "boolean"}, {"type": "integer", "minimum": 1}]},
+                    "sheet": {"description": "A contact sheet of the document's top-level frames (or of `ids`) with their layout problems, at most 1568 px a side (not with scale or maxSize): true for the first, or a sheet number", "anyOf": [{"type": "boolean"}, {"type": "integer", "minimum": 1}]},
                     "window": {"description": "Capture the app window: true for the one in front, or a window id (attached app only; headless renders the page)", "anyOf": [{"type": "boolean"}, {"type": "integer"}]},
                 }),
                 &[],
@@ -1476,6 +1476,10 @@ fn screenshot(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult,
 
 /// `screenshot {sheet}`: the document's frames on one contact sheet, with their layout problems.
 fn contact_sheet(b: &mut dyn Backend, a: &Map<String, Value>, sheet: &Value) -> Result<ToolResult, String> {
+    // Shrunk, its small text could no longer be read.
+    if let Some(k) = ["maxSize", "scale"].into_iter().find(|k| a.get(*k).is_some_and(|v| !v.is_null())) {
+        return Err(format!("`{k}` doesn't go with `sheet`: a contact sheet has a fixed size, at most 1568 px a side"));
+    }
     let number = if sheet == &Value::Bool(true) { json!(1) } else { sheet.clone() };
     let mut params = json!({"sheet": number});
     if let Some(ids) = ids_arg(a, "ids")? {
