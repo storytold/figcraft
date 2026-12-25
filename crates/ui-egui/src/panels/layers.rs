@@ -93,6 +93,13 @@ pub fn node_icon(doc: &Document, id: NodeId) -> Icon {
 /// The slim icon rail at the far left: main menu, File, Assets, Variables. Returns whether one of
 /// its controls has the keyboard.
 pub fn rail(app: &mut FigApp, ui: &mut Ui) -> bool {
+    if crate::plugins_ui::docked_panels(app).next().is_none() {
+        return rail_items(app, ui);
+    }
+    egui::ScrollArea::vertical().id_salt("plugin_rail").auto_shrink([false, false]).show(ui, |ui| rail_items(app, ui)).inner
+}
+
+fn rail_items(app: &mut FigApp, ui: &mut Ui) -> bool {
     let t = Tokens::get(ui.ctx());
     let r = ui.max_rect();
     let mut y = r.min.y + 8.0;
@@ -128,15 +135,23 @@ pub fn rail(app: &mut FigApp, ui: &mut Ui) -> bool {
     if app.session.doc().is_ok_and(figcraft_engine::board::is_board) {
         items.push((Icon::Polygon, tr("Shapes"), Some(LeftTab::Shapes)));
     }
-    if crate::dialogs::plugins_ui::any_docked(app) {
-        items.push((Icon::Actions, tr("Plugins"), Some(LeftTab::Plugins)));
-    }
-    for (icon, label, tab) in items {
+    let built_in = items.into_iter().map(|(icon, label, tab)| (icon, label, tab, None));
+    let plugins = crate::plugins_ui::docked_panels(app).map(|p| (Icon::Actions, p.manifest.name.as_str(), Some(LeftTab::Plugins), Some(&p.manifest)));
+    let mut clicked = None;
+    for (icon, label, tab, plugin) in built_in.chain(plugins) {
         let ir = Rect::from_center_size(pos2(r.center().x, y + 18.0), vec2(40.0, 36.0));
         let hit = Rect::from_min_max(pos2(r.min.x, y), pos2(r.max.x, y + 56.0));
-        let resp = ui.interact(hit, ui.scope_id().with(("rail", label)), Sense::click()).tip(label);
+        let key = match plugin {
+            Some(m) => ui.scope_id().with(("plugin_tab", &m.id)),
+            None => ui.scope_id().with(("rail", label)),
+        };
+        let resp = ui.interact(hit, key, Sense::click()).tip(label);
+        if resp.gained_focus() {
+            resp.scroll_to_me(None);
+        }
         focused |= resp.has_focus();
-        let active = tab.is_some_and(|tb| tb == app.ui.left_tab && !app.ui.left_collapsed && !app.ui.versions.open);
+        let active = tab.is_some_and(|tb| tb == app.ui.left_tab && !app.ui.left_collapsed && !app.ui.versions.open)
+            && plugin.is_none_or(|m| app.ui.docked_plugin.as_ref() == Some(&m.id));
         if tab.is_some() {
             a11y::tab(&resp, label, active);
         }
@@ -145,30 +160,42 @@ pub fn rail(app: &mut FigApp, ui: &mut Ui) -> bool {
         } else if resp.hovered() {
             ui.painter().rect_filled(ir, CornerRadius::same(6), t.hover);
         }
-        icons::paint(ui.painter(), Rect::from_center_size(ir.center(), Vec2::splat(RAIL_ICON)), icon, if active { t.accent_text } else { t.icon });
+        let art = Rect::from_center_size(ir.center(), Vec2::splat(RAIL_ICON));
+        if let Some(m) = plugin {
+            crate::widgets::plugin_tile::plugin_tile(ui, &t, &app.session, m, art);
+        } else {
+            icons::paint(ui.painter(), art, icon, if active { t.accent_text } else { t.icon });
+        }
         let shown = crate::widgets::elide_font(ui, label, (r.width() - 6.0).max(0.0), regular(10.0));
         ui.painter().text(pos2(r.center().x, y + 46.0), Align2::CENTER_CENTER, shown, regular(10.0), t.text);
         if resp.clicked() {
-            match tab {
-                Some(tb) => {
-                    // Leaving the version history shows the tab rather than collapsing it.
-                    if active {
-                        app.ui.close_left_panel();
-                    } else {
-                        app.ui.left_tab = tb;
-                        app.ui.open_left_panel();
-                    }
-                    app.ui.versions = Default::default();
-                    // Remember whether the window should open on the Agent tab next time.
-                    #[cfg(not(target_arch = "wasm32"))]
-                    app.chat.remember_tab(tb == LeftTab::Agent && !app.ui.left_collapsed);
-                }
-                None => {
-                    app.ui.variables.get_or_insert_with(Default::default);
-                }
-            }
+            clicked = Some((tab, active, plugin.map(|m| m.id.clone())));
         }
         y += 68.0;
+    }
+    ui.set_min_height(y - r.min.y - 12.0);
+    if let Some((tab, active, plugin)) = clicked {
+        if let Some(id) = plugin {
+            app.ui.docked_plugin = Some(id);
+        }
+        match tab {
+            Some(tb) => {
+                // Leaving the version history shows the tab rather than collapsing it.
+                if active {
+                    app.ui.close_left_panel();
+                } else {
+                    app.ui.left_tab = tb;
+                    app.ui.open_left_panel();
+                }
+                app.ui.versions = Default::default();
+                // Remember whether the window should open on the Agent tab next time.
+                #[cfg(not(target_arch = "wasm32"))]
+                app.chat.remember_tab(tb == LeftTab::Agent && !app.ui.left_collapsed);
+            }
+            None => {
+                app.ui.variables.get_or_insert_with(Default::default);
+            }
+        }
     }
     focused
 }

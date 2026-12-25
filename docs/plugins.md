@@ -93,11 +93,11 @@ running a plugin again replaces its own panel. An open panel costs nothing while
 frames are drawn).
 
 **Docked panels.** A panel whose spec says `"placement": "sidebar"` shows in the left sidebar
-instead, under a Plugins tab on the rail beside File and Assets (the tab is there only while such a
-panel is open). A newly docked panel opens the sidebar on that tab; the panels of several plugins
-stack there, each under its title with a close button that ends its plugin's session, and their
-fields take the sidebar's width. Everything else is as for a floating panel. `"floating"` is the
-default; an older FigCraft ignores `placement` and floats the panel.
+under its own tab beside File and Assets. Each tab uses the plugin’s name and icon. Opening a
+sidebar panel selects its tab. Switching tabs keeps the session, field values and scroll position.
+Only the selected plugin’s controls are visible. Click the selected tab to collapse the sidebar,
+or close the panel to end that session and remove its tab. The last panel closes back to File.
+The default placement is `"floating"`. Older versions that ignore `placement` float the panel.
 
 **Libraries a plugin ships (API 8).** A plugin can bring libraries with it (icon sets, logos, a
 design system's components) as `.figcraft` library files in its `assets` folder, and name them in
@@ -733,7 +733,7 @@ plugin is removed.
 ```
 
 `title` defaults to the plugin's name. `placement` is `floating` (the default, a window over the
-canvas) or `sidebar` (docked in the left sidebar's Plugins tab). Controls are the manifest's parameter types (`text`,
+canvas) or `sidebar` (docked in its own left sidebar tab). Controls are the manifest's parameter types (`text`,
 `number`, `boolean`, `select`, `list`, `slider`, `color`) plus `button`, `note` (text in `label`, up to
 1,000 characters, no `name` needed) and `image` (`data`: a PNG, JPEG, WebP, GIF, BMP or TIFF file as
 base64, at most 256 KB and 4,096 pixels on a side; `label` is what screen readers say, and what
