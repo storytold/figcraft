@@ -1,0 +1,81 @@
+//! Drop shadows cast from the layer's outline, filled solid ([`Shadow::from_outline`]).
+
+use figcraft_color::{Color, Paint};
+use figcraft_doc::{Document, Effect, EffectKind, NodeId, NodeKind, Shadow};
+
+use crate::{Pixmap, View, render_node, render_nodes_into};
+
+/// A sharp black shadow cast from the outline, by `offset`, grown by `spread`.
+fn shadow(offset: (f64, f64), spread: f64) -> Effect {
+    let s = Shadow { color: Color::BLACK, offset, radius: 0.0, spread, from_outline: true, ..Shadow::default() };
+    Effect { kind: EffectKind::DropShadow(s), visible: true }
+}
+
+/// A 40 × 40 layer of `kind` at (30, 20) with a grey fill at `opacity`.
+fn layer(kind: NodeKind, opacity: f32, fx: Vec<Effect>) -> (Document, NodeId) {
+    let mut d = Document::new("solid");
+    let p = d.first_page().unwrap();
+    let n = d.create(p, kind, "L", 30.0, 20.0, 40.0, 40.0).unwrap();
+    let node = d.get_mut(n).unwrap();
+    (node.fills, node.clip, node.effects) = (vec![Paint::solid(Color::from_hex("787878").unwrap())], false, fx);
+    node.fills[0].opacity = opacity;
+    (d, n)
+}
+
+/// The alpha at each page point of node `id`, drawn alone.
+fn alphas<const N: usize>(d: &Document, id: NodeId, at: [(u32, u32); N]) -> [u8; N] {
+    let mut pix = Pixmap::new(140, 140).unwrap();
+    render_nodes_into(d, &[id], &View { origin: (0.0, 0.0), scale: 1.0, width: 140, height: 140 }, &mut pix);
+    at.map(|(x, y)| pix.pixel(x, y).unwrap().alpha())
+}
+
+#[test]
+fn a_translucent_fill_casts_at_full_strength() {
+    for kind in [NodeKind::Rectangle, NodeKind::Frame] {
+        for opacity in [0.01, 0.5, 1.0] {
+            let (d, n) = layer(kind.clone(), opacity, vec![shadow((0.0, 50.0), 0.0)]);
+            assert_eq!(alphas(&d, n, [(50, 69), (50, 90), (50, 110)]), [0, 255, 0], "{kind:?}, a fill at {opacity}");
+        }
+        // Behind the layer it stays hidden: only the fill shows there.
+        let (d, n) = layer(kind.clone(), 0.5, vec![shadow((10.0, 10.0), 0.0)]);
+        assert_eq!(alphas(&d, n, [(50, 40), (75, 65)]), [128, 255], "{kind:?}");
+    }
+}
+
+#[test]
+fn a_child_outside_its_frame_casts_nothing_for_it() {
+    let (mut d, n) = layer(NodeKind::Frame, 1.0, vec![shadow((0.0, 50.0), 0.0)]);
+    let c = d.create(n, NodeKind::Rectangle, "C", 30.0, 10.0, 25.0, 15.0).unwrap();
+    d.get_mut(c).unwrap().fills = vec![Paint::solid(Color::WHITE)];
+    assert_eq!(alphas(&d, n, [(80, 35), (80, 85), (60, 85)]), [255, 0, 255], "the child, below it, below the frame");
+}
+
+#[test]
+fn it_spreads_and_moves_by_fractions_of_a_pixel() {
+    for opacity in [0.5, 1.0] {
+        let (d, n) = layer(NodeKind::Frame, opacity, vec![shadow((0.0, 0.0), 0.5)]);
+        assert_eq!(alphas(&d, n, [(50, 18), (50, 19)]).map(|a| a.div_ceil(4)), [0, 32], "spread, a fill at {opacity}");
+        let (d, n) = layer(NodeKind::Frame, opacity, vec![shadow((0.5, 50.5), 0.0)]);
+        assert_eq!(alphas(&d, n, [(50, 70), (50, 71), (30, 90), (70, 90)]).map(|a| a.div_ceil(4)), [32, 64, 32, 32], "moved, a fill at {opacity}");
+    }
+}
+
+/// An export takes in the spread an unclipped frame's shadow is drawn with.
+#[test]
+fn an_unclipped_frames_export_takes_in_the_spread() {
+    let (d, n) = layer(NodeKind::Frame, 1.0, vec![shadow((0.0, 0.0), 6.0)]);
+    let p = render_node(&d, n, 1.0).unwrap();
+    assert_eq!((p.width(), p.height()), (52, 52));
+}
+
+/// A group has no outline of its own: its pixels cast the shadow, as without the mark.
+#[test]
+fn a_group_casts_from_its_pixels() {
+    let mut d = Document::new("group");
+    let p = d.first_page().unwrap();
+    let g = d.create(p, NodeKind::Group, "G", 30.0, 20.0, 40.0, 40.0).unwrap();
+    let r = d.create(g, NodeKind::Rectangle, "R", 0.0, 0.0, 25.0, 40.0).unwrap();
+    d.get_mut(r).unwrap().fills = vec![Paint::solid(Color::WHITE)];
+    d.get_mut(g).unwrap().effects = vec![shadow((0.0, 50.0), 0.0)];
+    assert_eq!(alphas(&d, g, [(40, 90), (60, 90)]), [255, 0]);
+}

@@ -1235,9 +1235,9 @@ impl Node {
     pub fn outline_spreads(&self) -> impl Iterator<Item = (f64, f64)> + '_ {
         let corners = if self.grows_by_exactly_its_spread() { 1.0 } else { SPREAD_MITER_LIMIT };
         let layer = self.layer_effects_reach();
-        let outlined = self.may_spread_as_an_outline() && self.shadows_spread();
+        let outlined = self.may_spread_as_an_outline();
         self.effects.iter().filter(|e| e.visible).filter_map(move |e| match &e.kind {
-            EffectKind::DropShadow(s) if outlined && s.spread.is_finite() && s.spread > 0.0 => {
+            EffectKind::DropShadow(s) if outlined && self.spreads(s) && s.spread.is_finite() && s.spread > 0.0 => {
                 let page = s.reach(0.0);
                 Some((effect_reach(s.spread) * corners, layer + effect_reach(page)))
             }
@@ -1288,10 +1288,9 @@ impl Node {
         // A filled outline's spread grows in local units (see [`Node::outline_spreads`]): a box by
         // its spread all round, sharp corners' mitres anywhere within a circle of it.
         let [a, b, c, d, _, _] = world.as_coeffs();
-        let (exact, layer, outlined) =
-            (self.grows_by_exactly_its_spread(), self.layer_effects_reach(), self.may_spread_as_an_outline() && self.shadows_spread());
+        let (exact, layer, outlined) = (self.grows_by_exactly_its_spread(), self.layer_effects_reach(), self.may_spread_as_an_outline());
         self.effects.iter().filter(|e| e.visible).fold(grown, |r, e| match &e.kind {
-            EffectKind::DropShadow(s) if outlined && s.spread.is_finite() && s.spread > 0.0 => {
+            EffectKind::DropShadow(s) if outlined && self.spreads(s) && s.spread.is_finite() && s.spread > 0.0 => {
                 let spread = effect_reach(s.spread);
                 let outline = if exact {
                     figcraft_geom::transform_rect_bbox(world, base.inflate(spread, spread))
@@ -1373,30 +1372,31 @@ impl Node {
         stroke + glyphs
     }
 
-    /// Whether this node's drop shadows grow (or shrink) by their spread. A frame that doesn't clip
-    /// its content casts them as it is, whatever their spread, as the reference tool draws them
-    /// (measured, #2777); clipping its content again brings the spread back.
-    pub fn shadows_spread(&self) -> bool {
-        !(self.kind.is_frame_like() && !self.clip)
+    /// Whether drop shadow `s` of this node grows (or shrinks) by its spread. A frame that doesn't
+    /// clip its content casts its shadows as it is, whatever their spread, as the reference tool
+    /// draws them (measured, #2777); clipping its content again brings the spread back, and a
+    /// shadow cast from the outline has it all the same ([`Shadow::from_outline`]).
+    pub fn spreads(&self, s: &Shadow) -> bool {
+        s.from_outline || !self.kind.is_frame_like() || self.clip
     }
 
     /// The spread drop shadow `s` of this node is drawn with: its own, or none (see
-    /// [`Node::shadows_spread`]).
+    /// [`Node::spreads`]).
     pub fn shadow_spread(&self, s: &Shadow) -> f64 {
-        if self.shadows_spread() { s.spread } else { 0.0 }
+        if self.spreads(s) { s.spread } else { 0.0 }
     }
 
-    /// A copy of this node whose drop shadows have no spread, when it ignores theirs (see
-    /// [`Node::shadows_spread`]) and one has a spread; `None` when it draws them as they are.
+    /// A copy of this node whose drop shadows have no spread where it ignores theirs (see
+    /// [`Node::spreads`]); `None` when it draws them all as they are.
     /// Boxed: renderers keep it on the stack of every layer they draw.
     pub fn without_ignored_spread(&self) -> Option<Box<Node>> {
-        let spreads = |e: &Effect| matches!(&e.kind, EffectKind::DropShadow(s) if s.spread != 0.0);
-        if self.shadows_spread() || !self.effects.iter().any(spreads) {
+        let ignored = |e: &Effect| matches!(&e.kind, EffectKind::DropShadow(s) if s.spread != 0.0 && !self.spreads(s));
+        if !self.effects.iter().any(ignored) {
             return None;
         }
         let mut n = Box::new(self.clone());
-        for e in &mut n.effects {
-            if let EffectKind::DropShadow(s) = &mut e.kind {
+        for (e, own) in n.effects.iter_mut().zip(&self.effects) {
+            if let (true, EffectKind::DropShadow(s)) = (ignored(own), &mut e.kind) {
                 s.spread = 0.0;
             }
         }
@@ -1436,14 +1436,14 @@ impl Node {
     /// [`SPREAD_MITER_LIMIT`]). Rectangles, frames and whole ellipses grow by exactly the spread,
     /// unless their stroke has corners (see [`Node::grows_by_exactly_its_spread`]).
     fn spread_miter_reach(&self) -> f64 {
-        if self.grows_by_exactly_its_spread() || !self.shadows_spread() {
+        if self.grows_by_exactly_its_spread() {
             return 0.0;
         }
         self.effects
             .iter()
             .filter(|e| e.visible)
             .filter_map(|e| match &e.kind {
-                EffectKind::DropShadow(s) if s.spread.is_finite() => Some(s.spread.max(0.0) * (SPREAD_MITER_LIMIT - 1.0)),
+                EffectKind::DropShadow(s) if self.spreads(s) && s.spread.is_finite() => Some(s.spread.max(0.0) * (SPREAD_MITER_LIMIT - 1.0)),
                 _ => None,
             })
             .fold(0.0, f64::max)

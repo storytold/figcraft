@@ -598,3 +598,24 @@ fn stretching_stacks_fill_items_across() {
     assert_eq!(sizing("Stretch", "Fixed"), LayoutSizing::Fill);
     assert_eq!(sizing("Stretch", "Hug"), LayoutSizing::Fill);
 }
+
+/// Sketch casts shadows from the outline (measured): a frame's spreads clipping its content or not.
+#[test]
+fn a_frames_shadow_spreads_clipping_or_not() {
+    let shadow =
+        json!({"_class": "shadow", "isEnabled": true, "blurRadius": 0, "offsetX": 0, "offsetY": 0, "spread": 4, "color": color(0.0, 0.0, 0.0, 1.0)});
+    let mut layers = Vec::new();
+    for (name, clipping) in [("Loose", 2), ("Clipping", 1)] {
+        let mut f = styled(frame_group(name, 0.0, 0.0, 50.0, 50.0, vec![]), "shadows", json!([shadow]));
+        f["clippingBehavior"] = json!(clipping);
+        layers.push(f);
+    }
+    let (doc, _) = open(layers);
+    assert_eq!((node(&doc, "Loose").clip, node(&doc, "Clipping").clip), (false, true));
+    for name in ["Loose", "Clipping"] {
+        let n = node(&doc, name);
+        let figcraft_doc::EffectKind::DropShadow(s) = &n.effects[0].kind else { panic!("{name}: no shadow") };
+        assert!(s.from_outline, "{name}");
+        assert_eq!(n.shadow_spread(s), 4.0, "{name}");
+    }
+}

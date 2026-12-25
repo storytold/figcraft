@@ -866,6 +866,8 @@ mod shadow_silhouette_tests;
 #[cfg(test)]
 mod shown_mask_tests;
 #[cfg(test)]
+mod solid_shadow_tests;
+#[cfg(test)]
 mod solo_tests;
 #[cfg(test)]
 mod spread_tests;

@@ -588,11 +588,25 @@ pub struct Shadow {
     /// Drop shadows only: show behind transparent areas of the layer.
     #[serde(alias = "showBehind")]
     pub show_behind: bool,
+    /// Drop shadows only: cast from the layer's own outline, filled solid, as Sketch does: at full
+    /// strength under a translucent fill, without what a frame's children paint past it, with the
+    /// spread whether or not the frame clips them, and moved by fractions of a pixel too. Set for
+    /// imported layers; a layer with no outline of its own (a group) casts from its pixels.
+    #[serde(alias = "fromOutline", skip_serializing_if = "std::ops::Not::not")]
+    pub from_outline: bool,
 }
 
 impl Default for Shadow {
     fn default() -> Self {
-        Self { color: Color::new(0.0, 0.0, 0.0, 0.25), offset: (0.0, 4.0), radius: 4.0, spread: 0.0, blend: BlendMode::Normal, show_behind: false }
+        Self {
+            color: Color::new(0.0, 0.0, 0.0, 0.25),
+            offset: (0.0, 4.0),
+            radius: 4.0,
+            spread: 0.0,
+            blend: BlendMode::Normal,
+            show_behind: false,
+            from_outline: false,
+        }
     }
 }
 

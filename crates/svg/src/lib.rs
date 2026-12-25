@@ -555,7 +555,9 @@ impl W<'_> {
             .or_else(|| (!grains.is_empty() || n.isolates_children()).then(|| "isolation:isolate".to_string()));
         let inherited = self.clip.clone();
         let spreads = n.effects.iter().any(|e| e.visible && matches!(&e.kind, EffectKind::DropShadow(s) if s.spread != 0.0));
-        let sil = if spreads { figcraft_render::shadow::silhouette(self.doc, n) } else { None };
+        // Shadows cast from the outline (all of an imported layer's are) come from it here too.
+        let solid = figcraft_render::shadow::solid_outline(self.doc, n);
+        let sil = if solid.is_some() || !spreads { solid } else { figcraft_render::shadow::silhouette(self.doc, n) };
         // Spread shadows are painted outside the layer's compositing group. Keep them with the
         // named layer so hiding or moving it in the receiving editor includes those shadows.
         let group_shadows = clipboard && sil.is_some();

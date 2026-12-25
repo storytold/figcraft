@@ -5,7 +5,7 @@
 //! Ellipses stay ellipses, stars keep their points, text keeps its letterforms, and a rectangle's
 //! corner radii grow with the spread. Layers whose pixels aren't one outline (groups, layers with
 //! image fills, ...) spread their pixels instead (a square neighbourhood). A frame that doesn't
-//! clip its content ignores the spread ([`figcraft_doc::Node::shadows_spread`]).
+//! clip its content ignores the spread ([`figcraft_doc::Node::spreads`]).
 //!
 //! The canvas, PNG/JPG/WebP exports and the PDF export's shadow images all come from here.
 
@@ -33,6 +33,14 @@ pub type Outline = (BezPath, FillRule);
 /// or patterns (whose transparent pixels cast no shadow).
 pub fn silhouette(doc: &Document, n: &Node) -> Option<Vec<Outline>> {
     outlines(doc, n, |f| f.visible && f.opacity > 0.0)
+}
+
+/// The outline that casts a node's shadows marked [`Shadow::from_outline`], in local space: that of
+/// its visible fills, however translucent, and its stroke area, whatever its children paint. `None`
+/// for layers with none (groups, frames that show no fill or stroke) or with only images or
+/// patterns for fills: those cast from their pixels.
+pub fn solid_outline(doc: &Document, n: &Node) -> Option<Vec<Outline>> {
+    drop_shadows(n).any(|s| s.from_outline).then(|| outlines_with(doc, n, |f| f.visible && f.opacity > 0.0, true)).flatten()
 }
 
 /// The area a node's paints cover, in local space: the outline of its visible fills (translucent
@@ -187,6 +195,8 @@ pub struct Caster<'a> {
     pub silhouette: Option<Vec<Outline>>,
     /// The node's [`cover`] in the layer's pixels; only when a shadow hides behind the layer.
     pub cover: Option<Pixmap>,
+    /// See [`solid_outline`].
+    pub solid: Option<Vec<Outline>>,
     /// The node's opacity, which the layer is drawn over its shadows at.
     pub opacity: f32,
 }
@@ -197,13 +207,14 @@ fn drop_shadows(n: &Node) -> impl Iterator<Item = &Shadow> {
 
 /// What hides node `n`'s drop shadows that don't show behind transparent areas: its [`cover`],
 /// or `None` when its pixels do that (layers that aren't one outline; effects that move the
-/// pixels past the paints) or no shadow hides.
+/// pixels past the paints) or no shadow hides. A frame whose shadows are cast from its outline
+/// hides them behind it, whatever its children paint.
 pub fn hiding_cover(doc: &Document, n: &Node) -> Option<Vec<Outline>> {
     let moved = n.effects.iter().any(|e| matches!(e.kind, EffectKind::LayerBlur(_) | EffectKind::Texture(_)) && e.reach() > 0.0);
     if moved || !drop_shadows(n).any(|s| !s.show_behind) {
         return None;
     }
-    cover(doc, n)
+    cover(doc, n).or_else(|| solid_outline(doc, n))
 }
 
 impl<'a> Caster<'a> {
@@ -211,7 +222,8 @@ impl<'a> Caster<'a> {
     pub fn new(doc: &Document, n: &Node, layer: &'a Pixmap, xf: Affine, scale: f64) -> Self {
         let silhouette = if drop_shadows(n).any(|s| s.spread != 0.0) { silhouette(doc, n) } else { None };
         let cover = hiding_cover(doc, n).and_then(|c| spread_alpha(&c, 0.0, xf, layer.width(), layer.height()));
-        Caster { layer, xf, scale, silhouette, cover, opacity: n.opacity.clamp(0.0, 1.0) }
+        let solid = solid_outline(doc, n);
+        Caster { layer, xf, scale, silhouette, cover, solid, opacity: n.opacity.clamp(0.0, 1.0) }
     }
 }
 
@@ -222,8 +234,9 @@ pub fn drop_shadow(c: &Caster, s: &Shadow) -> Option<Pixmap> {
     let (w, h) = (c.layer.width(), c.layer.height());
     let (dx, dy) = (s.offset.0 * c.scale, s.offset.1 * c.scale);
     let spread = if s.spread.is_finite() { s.spread } else { 0.0 };
-    let mut sh = match c.silhouette.as_deref() {
-        Some(sil) if spread != 0.0 && dx.is_finite() && dy.is_finite() => spread_alpha(sil, spread, Affine::translate((dx, dy)) * c.xf, w, h)?,
+    let solid = c.solid.as_deref().filter(|_| s.from_outline);
+    let mut sh = match solid.or_else(|| c.silhouette.as_deref().filter(|_| spread != 0.0)) {
+        Some(sil) if dx.is_finite() && dy.is_finite() => spread_alpha(sil, spread, Affine::translate((dx, dy)) * c.xf, w, h)?,
         _ => {
             let mut base = c.layer.clone();
             fx::morph(&mut base, whole_px(spread * c.scale));
@@ -434,9 +447,14 @@ pub fn outline_drop_shadow(
     let spread = if s.spread.is_finite() { s.spread } else { 0.0 };
     let sigma = (s.radius / 2.0 * scale).min(fx::MAX_SIGMA);
     let sigma = if sigma.is_finite() && sigma > 0.3 { sigma } else { 0.0 };
-    // As from the layer's pixels: without a spread the offset is whole pixels.
+    // As from the layer's pixels: without a spread the offset is whole pixels (or it is marked as
+    // cast from the outline: exact).
     let (dx, dy) = (s.offset.0 * scale, s.offset.1 * scale);
-    let (dx, dy) = if spread != 0.0 && dx.is_finite() && dy.is_finite() { (dx, dy) } else { (f64::from(whole_px(dx)), f64::from(whole_px(dy))) };
+    let (dx, dy) = if (spread != 0.0 || s.from_outline) && dx.is_finite() && dy.is_finite() {
+        (dx, dy)
+    } else {
+        (f64::from(whole_px(dx)), f64::from(whole_px(dy)))
+    };
     let cast = Affine::translate((dx, dy)) * xf;
     // Where the shadow can show: its outlines, spread and blurred, on the pixmap.
     let reach = (sigma * 4.0).ceil() + 2.0;
