@@ -944,6 +944,7 @@ pub struct UiState {
     /// The Rename layers dialog (several layers), while open.
     pub batch_rename: Option<dialogs::BatchRenameUi>,
     pub left_collapsed: bool,
+    pub right_collapsed: bool,
     /// The auto-hidden navigation bar shows over the layers panel (`view.autoHideNavBar`).
     pub nav_bar_out: bool,
     /// One of the shown navigation bar's controls has the keyboard: the bar stays out.
@@ -1158,6 +1159,7 @@ impl Default for UiState {
             find: None,
             batch_rename: None,
             left_collapsed: false,
+            right_collapsed: false,
             nav_bar_out: false,
             nav_bar_focus: false,
             mobile_panel: None,
