@@ -160,14 +160,21 @@ fn step(z: f64, up: bool) -> f64 {
     }
 }
 
-/// The zoom tool: a click zooms a step in (or out) about the clicked point, a dragged area fills
-/// the view.
+/// The zoom tool: a click takes a step, a horizontal scrub sets a precise zoom about the
+/// pressed point and a dragged area fills the view.
 fn zoom_at(s: &mut Session, p: &Value) -> Result<Value> {
     let (Some(x), Some(y)) = (num(p, "x").filter(|v| v.is_finite()), num(p, "y").filter(|v| v.is_finite())) else {
         return Err(bad("view.zoomAt", "`x` and `y` (page coordinates) are required"));
     };
     let v = view(s)?;
     match (num(p, "width"), num(p, "height")) {
+        _ if get(p, "zoom").is_some() => {
+            let z = req_num("view.zoomAt", p, "zoom")?;
+            if !z.is_finite() || z <= 0.0 {
+                return Err(bad("view.zoomAt", "zoom must be positive and finite"));
+            }
+            v.set_zoom_at(z, (x, y));
+        }
         (Some(w), Some(h)) if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 => {
             v.fit(figcraft_geom::Rect::new(x, y, x + w, y + h), ViewState::MAX_ZOOM);
         }
@@ -445,7 +452,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "view.zoomAt",
             "Zoom tool",
-            "{x, y (page point kept in place), out? (zoom out a step), width?, height? (an area to fit instead)}",
+            "{x, y (page point kept in place), zoom? (exact scale, 1 = 100%), out? (zoom out a step), width?, height? (an area to fit instead)}",
             false,
             zoom_at
         ),
