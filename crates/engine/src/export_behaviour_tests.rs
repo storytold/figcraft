@@ -586,3 +586,133 @@ fn a_raster_export_past_the_side_limit_names_the_limit_and_the_size() {
         assert!(s.execute("file.export", &json!({"ids": [f], "format": format})).is_ok(), "{format} has no side limit");
     }
 }
+
+/// A frame fill with "show in exports" off stays on the canvas, but every exporter leaves it out:
+/// the export is transparent where it was, while the frame's contents still export. The flag is
+/// set through `node.set` and `fill.set` and survives a save and reopen.
+#[test]
+fn a_fill_hidden_from_exports_shows_on_the_canvas_only() {
+    let mut s = Session::new();
+    let f = frame(&mut s, 0.0, 0.0, 40.0, 40.0, true);
+    set(&mut s, &[f], json!({"fills": [{"type": "solid", "color": "#FF0000", "showInExport": false}]}));
+    rect(&mut s, 10.0, 10.0, 20.0, 20.0, "#0000FF", Some(f));
+    let (exported, canvas) = export_vs_canvas(s.doc().unwrap(), &[f]);
+    assert_eq!(canvas.get_pixel(2, 2).0, [255, 0, 0, 255], "the canvas draws the fill");
+    assert_eq!(exported.get_pixel(2, 2).0[3], 0, "the export is transparent where the fill was");
+    assert_eq!(exported.get_pixel(20, 20).0, canvas.get_pixel(20, 20).0, "the frame's contents still export");
+    // JPG has no alpha: where the fill was is its plain white background (JPG is lossy: near).
+    let jpg = pixels(&export(&mut s, json!({"ids": [f], "format": "jpg"})));
+    assert!(jpg.get_pixel(2, 2).0[..3].iter().all(|c| *c > 230), "the JPG is white where the fill was");
+    let [r, _, b, _] = jpg.get_pixel(20, 20).0;
+    assert!(b > 200 && r < 60, "the JPG keeps the frame's contents");
+    let vectors = |s: &mut Session| ["svg", "pdf"].map(|format| export(s, json!({"ids": [f], "format": format})));
+    let hidden = vectors(&mut s);
+    assert!(!text(&hidden[0]).to_ascii_lowercase().contains("ff0000"), "the SVG leaves the fill out");
+    let bytes = figcraft_format::save_bytes(s.doc().unwrap(), None).unwrap();
+    let (back, _) = figcraft_format::load_bytes(&bytes).unwrap();
+    assert!(!back.node(f).unwrap().fills[0].show_in_export, "the flag survives a save and reopen");
+    ex(&mut s, "fill.set", json!({"ids": [f], "index": 0, "showInExport": true, "visible": false}));
+    assert_eq!(vectors(&mut s)[1], hidden[1], "the PDF is the one of a frame with its fill hidden");
+    ex(&mut s, "fill.set", json!({"ids": [f], "index": 0, "visible": true}));
+    let (exported, _) = export_vs_canvas(s.doc().unwrap(), &[f]);
+    assert_eq!(exported.get_pixel(2, 2).0, [255, 0, 0, 255], "turned back on, the fill exports");
+    let shown = vectors(&mut s);
+    assert!(text(&shown[0]).to_ascii_lowercase().contains("ff0000"), "turned back on, the SVG has the fill");
+    assert_ne!(shown[1], hidden[1], "turned back on, the PDF has the fill");
+}
+
+/// How many pixels of `img` are opaque red.
+fn red_pixels(img: &image::RgbaImage) -> usize {
+    img.pixels().filter(|p| p.0[0] > 200 && p.0[1] < 60 && p.0[2] < 60 && p.0[3] > 200).count()
+}
+
+/// A vector region's own fill hidden from exports draws on the canvas and stays out of the
+/// export, like a layer's own fill (a text's character fills: `figcraft_doc`'s colour tests).
+#[test]
+fn a_region_fill_hidden_from_exports_stays_out() {
+    let mut s = Session::new();
+    let f = frame(&mut s, 0.0, 0.0, 100.0, 100.0, true);
+    let v = id(&ex(&mut s, "vector.create", json!({"points": [[0, 0], [40, 0], [40, 40], [0, 40]], "closed": true, "parent": f})));
+    ex(&mut s, "fill.set", json!({"ids": [v], "regions": [0], "paint": {"type": "solid", "color": "#FF0000", "showInExport": false}}));
+    let own = match &s.doc().unwrap().node(v).unwrap().kind {
+        figcraft_doc::NodeKind::Vector { network } => network.regions.iter().filter_map(|r| r.fills.as_ref()).flatten().count(),
+        _ => 0,
+    };
+    assert_eq!(own, 1, "the region has a fill of its own");
+    let (exported, canvas) = export_vs_canvas(s.doc().unwrap(), &[f]);
+    assert!(red_pixels(&canvas) > 0, "the canvas draws the region's fill");
+    assert_eq!(red_pixels(&exported), 0, "the export leaves it out");
+    let svg = text(&export(&mut s, json!({"ids": [f], "format": "svg"}))).to_ascii_lowercase();
+    assert!(!svg.contains("ff0000"), "the SVG leaves it out");
+}
+
+/// A width asked for is the width that comes out, when hiding a fill from exports shrinks what
+/// the export covers.
+#[test]
+fn a_fixed_width_export_measures_without_the_hidden_fills() {
+    let mut s = Session::new();
+    let small = rect(&mut s, 0.0, 0.0, 20.0, 20.0, "#0000FF", None);
+    let big = rect(&mut s, 0.0, 0.0, 100.0, 100.0, "#FF0000", None);
+    ex(&mut s, "fill.set", json!({"ids": [big], "index": 0, "showInExport": false}));
+    let g = id(&ex(&mut s, "object.group", json!({"ids": [small, big]})));
+    let d = s.doc().unwrap();
+    let setting = figcraft_doc::ExportSetting::default();
+    let area = |d: &figcraft_doc::Document| crate::cmd::file::export_area(d, &[g], &setting).map(|b| b.width().round());
+    assert_eq!((area(d), area(&d.for_export())), (Some(100.0), Some(20.0)), "the hidden fill is what made the group wider");
+    assert_eq!(png_size(&export(&mut s, json!({"ids": [g], "size": "40w"}))), (40, 40));
+}
+
+/// An offline prototype shows its screens as the canvas does: a frame fill hidden from exports
+/// stays in its screen.
+#[test]
+fn an_offline_prototype_keeps_fills_hidden_from_exports() {
+    let mut s = Session::new();
+    let f = frame(&mut s, 0.0, 0.0, 40.0, 40.0, true);
+    set(&mut s, &[f], json!({"fills": [{"type": "solid", "color": "#FF0000", "showInExport": false}]}));
+    let html = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    let html = text(&base64::engine::general_purpose::STANDARD.decode(html["data"].as_str().unwrap()).unwrap());
+    let png = html.split("data:image/png;base64,").nth(1).and_then(|r| r.split('"').next()).unwrap();
+    let screen = pixels(&base64::engine::general_purpose::STANDARD.decode(png).unwrap());
+    assert_eq!(screen.get_pixel(2, 2).0, [255, 0, 0, 255], "the screen shows the frame's fill");
+}
+
+/// Text in two runs, the second hidden from exports and sent as whole paints the way the Fill
+/// section's range row sends them: the run keeps the flag, and the export leaves that run out
+/// while the other still exports. The pixels are compared where a font lays the text out (CI has
+/// no fonts, so nothing draws there).
+#[test]
+fn a_text_run_hidden_from_exports_stays_out_and_the_other_run_exports() {
+    let mut s = Session::new();
+    let f = frame(&mut s, 0.0, 0.0, 400.0, 100.0, true);
+    let t = id(&ex(&mut s, "text.create", json!({"text": "HHHHHH", "x": 10, "y": 10, "parent": f})));
+    ex(&mut s, "text.style", json!({"id": t, "start": 0, "end": 6, "fontSize": 48, "textFills": ["#0000FF"]}));
+    let mut red = figcraft_color::Paint::solid(figcraft_color::Color::from_hex("FF0000").unwrap());
+    red.show_in_export = false;
+    ex(&mut s, "text.style", json!({"id": t, "start": 3, "end": 6, "textFills": [red]}));
+    let tx = s.doc().unwrap().node(t).unwrap().kind.text().unwrap().clone();
+    let flag = |i: usize| tx.style_at(i).fills.clone().unwrap()[0].show_in_export;
+    assert!(flag(0) && !flag(4), "only the second run is hidden from exports");
+    if figcraft_text::layout_node(s.doc().unwrap().node(t).unwrap()).is_none_or(|(l, _)| l.glyphs.is_empty()) {
+        return;
+    }
+    let blue = |img: &image::RgbaImage| img.pixels().filter(|p| p.0[2] > 200 && p.0[0] < 60 && p.0[1] < 60 && p.0[3] > 200).count();
+    let (exported, canvas) = export_vs_canvas(s.doc().unwrap(), &[f]);
+    assert!(red_pixels(&canvas) > 0 && blue(&canvas) > 0, "the canvas draws both runs");
+    assert_eq!(red_pixels(&exported), 0, "the export leaves the hidden run out");
+    assert_eq!(blue(&exported), blue(&canvas), "the other run exports as it draws");
+}
+
+/// Inspecting a layer reports a solid fill hidden from exports, and writing what it reports back
+/// keeps the fill out of exports; an ordinary fill reports no such key.
+#[test]
+fn inspect_reports_a_fill_hidden_from_exports_and_it_writes_back() {
+    let mut s = Session::new();
+    let a = rect(&mut s, 0.0, 0.0, 20.0, 20.0, "#FF0000", None);
+    let b = rect(&mut s, 40.0, 0.0, 20.0, 20.0, "#0000FF", None);
+    assert!(crate::inspect::node_json(s.doc().unwrap(), b, 0)["fills"][0].get("showInExport").is_none(), "an ordinary fill");
+    ex(&mut s, "fill.set", json!({"ids": [a], "index": 0, "showInExport": false}));
+    let reported = crate::inspect::node_json(s.doc().unwrap(), a, 0)["fills"].clone();
+    assert_eq!(reported[0]["showInExport"], false, "{reported}");
+    set(&mut s, &[b], json!({"fills": reported}));
+    assert!(!s.doc().unwrap().node(b).unwrap().fills[0].show_in_export, "written back, it stays out of exports");
+}

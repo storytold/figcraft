@@ -10,7 +10,7 @@ use serde_json::json;
 use crate::a11y::{self, Region, RowInfo, Tip};
 use crate::i18n::{tr, trf, trn};
 use crate::icons::{self, Icon};
-use crate::theme::{ACCENT, Tokens, regular, semibold};
+use crate::theme::{Tokens, compact_label_font, regular, semibold};
 use crate::{FigApp, LeftTab};
 
 pub const ROW: f32 = 32.0;
@@ -49,6 +49,7 @@ pub fn node_icon(doc: &Document, id: NodeId) -> Icon {
     match &n.kind {
         NodeKind::Page { .. } => Icon::Page,
         NodeKind::Frame if figcraft_engine::components::is_slot(doc, id) => Icon::Slot,
+        NodeKind::Frame if n.markdown.is_some() => Icon::Page,
         NodeKind::Frame => {
             if let Some(l) = &n.layout {
                 match l.mode {
@@ -115,14 +116,18 @@ pub fn rail(app: &mut FigApp, ui: &mut Ui) -> bool {
     let mut items = vec![
         (Icon::Page, tr("File"), Some(LeftTab::File)),
         (Icon::Assets, tr("Assets"), Some(LeftTab::Assets)),
-        (Icon::Styles, tr("Variables"), None),
+        (Icon::Variable, tr("Variables"), None),
     ];
     // The Agent sits with the file tabs on the desktop: it takes the whole panel while it is open.
     #[cfg(not(target_arch = "wasm32"))]
-    items.insert(2, (Icon::Comment, tr("Agent"), Some(LeftTab::Agent)));
+    items.insert(2, (Icon::Agent, tr("Agent"), Some(LeftTab::Agent)));
     // Icon libraries are downloaded, so the browser build has none.
     #[cfg(not(target_arch = "wasm32"))]
-    items.insert(2, (Icon::Star, tr("Icons"), Some(LeftTab::Icons)));
+    items.insert(2, (Icon::IconLibrary, tr("Icons"), Some(LeftTab::Icons)));
+    // More shapes, on boards: their shape sets.
+    if app.session.doc().is_ok_and(figcraft_engine::board::is_board) {
+        items.push((Icon::Polygon, tr("Shapes"), Some(LeftTab::Shapes)));
+    }
     if crate::dialogs::plugins_ui::any_docked(app) {
         items.push((Icon::Actions, tr("Plugins"), Some(LeftTab::Plugins)));
     }
@@ -195,6 +200,7 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
         // Reached only in the browser build, where the tab has no conversation.
         LeftTab::Agent => Some(tr("Agent")),
         LeftTab::Icons => Some(tr("Icons")),
+        LeftTab::Shapes => Some(tr("More shapes")),
         LeftTab::File => None,
     } {
         ui.painter().text(pos2(fx(head.min.x + 16.0), head.min.y + 24.0), align, title, semibold(13.0), t.text);
@@ -217,8 +223,29 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
             }
         } else {
             let name = app.session.doc().map(|d| d.name.clone()).unwrap_or_default();
-            if let (Some(new), _) = crate::widgets::rename_field(ui, Id::unique("filename"), &name, nr, semibold(13.0), start) {
-                app.run("file.rename", json!({"name": new}));
+            // Dev Mode only inspects: the header shows the file name as a label, and a click
+            // refuses the rename with the same message as File ▸ Rename, instead of opening an
+            // editor whose commit would be refused (gaps #16).
+            let editable = !(app.ui.right_tab == crate::RightTab::Inspect && !figcraft_engine::devinspect::dev_mode_allows("file.rename"))
+                && !crate::menus::hosted_refuses(app, "file.rename");
+            if editable {
+                if let (Some(new), _) = crate::widgets::rename_field(ui, Id::unique("filename"), &name, nr, semibold(13.0), start)
+                    && !crate::menus::dev_mode_refuses(app, "file.rename")
+                {
+                    app.run("file.rename", json!({"name": new}));
+                }
+            } else {
+                let shown = crate::widgets::elide_font(ui, &name, (nr.width() - 4.0).max(0.0), semibold(13.0));
+                let tx = if rtl { nr.max.x - 2.0 } else { nr.min.x + 2.0 };
+                ui.painter().text(pos2(tx, nr.center().y), align, &shown, semibold(13.0), t.text);
+                let mut resp = ui.interact(nr, ui.scope_id().with("filename_readonly"), Sense::click());
+                a11y::label(&resp, &name);
+                if shown != name {
+                    resp = resp.on_hover_text(&name);
+                }
+                if resp.clicked() && !crate::menus::dev_mode_refuses(app, "file.rename") {
+                    crate::menus::invoke(app, "file.rename");
+                }
             }
         }
         branch_header(app, ui, head, rtl);
@@ -248,6 +275,7 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
         LeftTab::Icons => {}
         LeftTab::Assets => crate::assets_panel::show(app, ui),
         LeftTab::Plugins => crate::dialogs::plugins_ui::docked(app, ui),
+        LeftTab::Shapes => crate::shapes_panel::show(app, ui),
     }
 }
 
@@ -529,7 +557,12 @@ fn pages(app: &mut FigApp, ui: &mut Ui) {
                 // The gap between rows counts too.
                 && pointer.is_some_and(|p| resp.interact_rect.expand2(vec2(0.0, 3.0)).contains(p))
             {
-                ui.painter().rect_stroke(r, CornerRadius::same(5), Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+                ui.painter().rect_stroke(
+                    r,
+                    CornerRadius::same(5),
+                    Stroke::new(2.0, crate::theme::accent_over(&t, t.panel)),
+                    egui::StrokeKind::Inside,
+                );
                 if ui.input(|i| i.pointer.any_released()) {
                     move_to = Some((id, name.clone()));
                 }
@@ -586,6 +619,15 @@ fn pages(app: &mut FigApp, ui: &mut Ui) {
                 if !divider && ui.button(tr("Set as opening page")).clicked() {
                     if !crate::menus::dev_mode_refuses(app, "page.setOpening") {
                         app.run("page.setOpening", json!({"id": id}));
+                    }
+                    ui.close();
+                }
+                // Its components are offered as stickers on boards that use this file as a
+                // library.
+                let stickers = app.session.doc().is_ok_and(|d| d.libraries.stickers.pages.contains(&id));
+                if !divider && crate::right::menu_check(ui, stickers, tr("Offer as board stickers"), "") {
+                    if !crate::menus::dev_mode_refuses(app, "library.setStickers") {
+                        app.run("library.setStickers", json!({"pages": [id], "stickers": !stickers}));
                     }
                     ui.close();
                 }
@@ -671,7 +713,7 @@ fn pages_edge(app: &mut FigApp, ui: &mut Ui, shown: f32) {
     if active {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
     }
-    let (width, colour) = if active { (2.0, ACCENT) } else { (1.0, t.border) };
+    let (width, colour) = if active { (2.0, crate::theme::accent_over(&t, t.panel)) } else { (1.0, t.border) };
     ui.painter().line_segment([line.left_center(), line.right_center()], Stroke::new(width, colour));
     let asked = if resp.double_clicked() {
         Some(None)
@@ -774,7 +816,7 @@ pub(crate) fn rows_for(ui: &Ui, doc: &Arc<Document>, page: NodeId, expanded: &BT
     }
     let rows = Arc::new(listed_rows(doc, page, expanded, filter));
     // Outside the context's data lock: laying out the names takes the context too.
-    let width = widest_row(ui, doc, page, &rows);
+    let width = widest_row(ui, doc, &rows);
     ui.data_mut(|d| {
         d.insert_temp(id, RowCache { doc: Some(doc.clone()), page: Some(page), expanded: ex, filter: filter.to_string(), rows: rows.clone(), width })
     });
@@ -797,12 +839,6 @@ fn row_name(n: &figcraft_doc::Node) -> &str {
     if n.name.is_empty() { tr(n.kind.label()) } else { &n.name }
 }
 
-/// The font a row's name is drawn in: top-level frames and sections stand out.
-fn name_font(doc: &Document, page: NodeId, n: &figcraft_doc::Node) -> egui::FontId {
-    let top_level = doc.node(n.parent.unwrap_or(page)).is_some_and(|p| p.is_page());
-    if top_level && (n.kind.is_frame_like() || matches!(n.kind, NodeKind::Section { .. })) { semibold(11.0) } else { regular(11.0) }
-}
-
 /// The width the widest of `rows` needs to show its whole name, from the panel's left edge: the
 /// row's margins, its indent, the disclosure triangle and icon, the name in its font (up to
 /// [`NAME_ROOM`]) and the eye and padlock's room. The list is made this wide, so it scrolls
@@ -811,11 +847,11 @@ fn name_font(doc: &Document, page: NodeId, n: &figcraft_doc::Node) -> egui::Font
 /// under the widest found, so no name that could be the widest is skipped: a list with one long
 /// name lays out a handful, a list of names all alike lays them all out, through egui's galley
 /// cache. A name is laid out as it is painted: on one line, cut at [`NAME_ROOM`].
-fn widest_row(ui: &Ui, doc: &Document, page: NodeId, rows: &[Row]) -> f32 {
+fn widest_row(ui: &Ui, doc: &Document, rows: &[Row]) -> f32 {
     // What sits left of the name (the row's margin, the indent's start, the triangle and icon)
     // and right of it (the eye and padlock, the margin): see the row loop in `layers`.
     const AROUND: f32 = 8.0 + 4.0 + 36.0 + 56.0 + 8.0;
-    // No glyph of the 11 pt fonts is wider than this: a name's byte count bounds its width.
+    // No glyph of the layer font is wider than this: a name's byte count bounds its width.
     const GLYPH: f32 = 12.0;
     let indent = |r: &Row| r.depth as f32 * 16.0;
     let mut bounds: Vec<(f32, usize)> =
@@ -827,7 +863,7 @@ fn widest_row(ui: &Ui, doc: &Document, page: NodeId, rows: &[Row]) -> f32 {
             break;
         }
         let Some((r, n)) = rows.get(i).and_then(|r| doc.node(r.id).map(|n| (r, n))) else { continue };
-        let w = crate::bidi::name_galley(ui.painter(), row_name(n), name_font(doc, page, n), Color32::WHITE, NAME_ROOM).size().x;
+        let w = crate::bidi::name_galley(ui.painter(), row_name(n), compact_label_font(), Color32::WHITE, NAME_ROOM).size().x;
         widest = widest.max(indent(r) + w);
     }
     widest + AROUND
@@ -1022,7 +1058,7 @@ fn rename_field(app: &mut FigApp, ui: &mut Ui, id: NodeId, depth: usize, name: &
     let rect = Rect::from_min_max(pos2(row_x0(rr, depth) + 32.0, r.min.y + 4.0), pos2(rr.max.x - 4.0, r.max.y - 4.0));
     let rect = crate::widgets::flip_rect(crate::widgets::rtl(ui), rr, rect);
     let start = app.ui.rename.is_some_and(|x| x.start);
-    let (out, open) = crate::widgets::rename_field(ui, rename_id(id), name, rect, regular(11.0), start);
+    let (out, open) = crate::widgets::rename_field(ui, rename_id(id), name, rect, compact_label_font(), start);
     // Tab and Shift+Tab are the rename's own: they go on to the next and previous rows' names. The
     // filter holds from the pass the field takes the keyboard, which `TextEdit::lock_focus` doesn't.
     let editor = rename_id(id).with("te");
@@ -1130,7 +1166,15 @@ fn drop_zone(ui: &mut Ui, p: egui::Pos2, rects: [Rect; 2], x0: f32, id: NodeId, 
     }
     .clamp(clip.min.y + 1.0, (clip.max.y - 1.0).max(clip.min.y + 1.0));
     if zone == 0 {
-        ui.painter().rect_stroke(rr, CornerRadius::same(5), Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(
+            rr,
+            CornerRadius::same(5),
+            Stroke::new(2.0, {
+                let t = Tokens::get(ui.ctx());
+                crate::theme::accent_over(&t, t.panel)
+            }),
+            egui::StrokeKind::Inside,
+        );
         // Holding over a collapsed group or frame opens it, to drop deeper inside.
         if collapsed {
             open = hold_opens(ui, id);
@@ -1402,7 +1446,12 @@ fn paint_row_bg(ui: &Ui, t: &Tokens, rr: Rect, state: [bool; 3], hovered: bool) 
     if selected {
         ui.painter().rect_filled(rr, CornerRadius::same(5), if is_comp { t.component_row } else { t.selected_row });
     } else if !in_selected && hovered {
-        ui.painter().rect_stroke(rr, CornerRadius::same(5), Stroke::new(1.0, if is_comp { t.component } else { ACCENT }), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(
+            rr,
+            CornerRadius::same(5),
+            Stroke::new(1.0, if is_comp { t.component } else { crate::theme::accent_over(t, t.panel) }),
+            egui::StrokeKind::Inside,
+        );
     }
 }
 
@@ -1591,7 +1640,7 @@ fn layers(app: &mut FigApp, ui: &mut Ui) {
                 }
             } else {
                 let col = row_color(&t, is_comp, shown, t.text, t.text_tertiary);
-                let font = name_font(&doc, page, n);
+                let font = compact_label_font();
                 let name = row_name(n).to_string();
                 // Room before the lock and eye buttons (the row is wide enough for the whole
                 // name, up to `NAME_ROOM`: a row widened by a deeper name gives no more).

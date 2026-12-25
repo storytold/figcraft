@@ -14,6 +14,7 @@ use super::{
 fn dynamic_keys() -> BTreeSet<String> {
     let mut keys: BTreeSet<String> = figcraft_engine::catalog::MENU.iter().flat_map(|m| m.menu.split('/')).map(str::to_string).collect();
     keys.extend(dynamic_labels().into_iter().map(str::to_string));
+    keys.extend(super::ENGINE_FRAMES.map(str::to_string));
     keys
 }
 
@@ -141,8 +142,10 @@ fn dynamic_labels() -> Vec<&'static str> {
     let mut v: Vec<&'static str> = figcraft_engine::ToolId::ALL.iter().map(|t| t.label()).collect();
     v.extend(figcraft_engine::vectoredit::VTool::ALL.iter().map(|t| t.label()));
     // Board shapes, stamps and code languages (the board tools' flyouts and the contextual bar).
-    v.extend(figcraft_doc::BoardShape::ALL.iter().map(|b| b.label()));
+    v.extend(figcraft_doc::BoardShape::every().map(|b| b.label()));
+    v.extend(figcraft_doc::ShapeSet::ALL.iter().map(|s| s.label()));
     v.extend(figcraft_doc::Stamp::ALL.iter().map(|b| b.label()));
+    v.extend(figcraft_doc::Sticker::ALL.iter().map(|k| k.label()));
     v.extend(figcraft_doc::TapePattern::ALL.iter().chain([&figcraft_doc::TapePattern::Image]).map(|t| t.label()));
     v.extend(figcraft_doc::CodeLanguage::ALL.iter().map(|l| l.label()));
     v.extend(figcraft_engine::board::MindSides::ALL.iter().map(|m| m.label()));
@@ -225,6 +228,13 @@ fn importer_notes() -> BTreeSet<String> {
         }
     }
     keys
+}
+
+/// Why shader code can't be drawn: the templates `figcraft_doc::ShaderError` carries, each given to
+/// `fail(` in the shader language's source. The Design panel shows them translated.
+fn shader_errors() -> BTreeSet<String> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../doc/src/shader_code.rs");
+    literals(&std::fs::read_to_string(path).unwrap(), &["fail("]).into_iter().collect()
 }
 
 /// The `src` directory of the craft-fig sources this build uses, as Cargo resolved them.
@@ -318,7 +328,7 @@ fn english() -> &'static Lang {
 
 #[test]
 fn every_key_in_the_code_is_in_the_english_catalog_and_no_other() {
-    let used: BTreeSet<String> = used_keys().into_iter().chain(dynamic_keys()).chain(importer_notes()).collect();
+    let used: BTreeSet<String> = used_keys().into_iter().chain(dynamic_keys()).chain(importer_notes()).chain(shader_errors()).collect();
     let en: BTreeSet<String> = english().ui().iter().map(|(k, _)| k.to_string()).collect();
     let missing: Vec<_> = used.difference(&en).collect();
     let unused: Vec<_> = en.difference(&used).collect();
@@ -339,6 +349,12 @@ fn english_text_is_its_key_except_plurals() {
         }
     }
     assert!(english().commands().is_empty() && english().menu().is_empty(), "English command labels come from the engine");
+    assert!(english().engine().is_empty(), "English refusals come from the engine (figcraft_engine::MESSAGES)");
+}
+
+/// The keys `[engine]` entries translate: the engine's refusals, with their English text.
+fn engine_messages() -> &'static [(&'static str, &'static str)] {
+    figcraft_engine::MESSAGES
 }
 
 /// The ids `[commands]` entries translate: every command and every main-menu item.
@@ -374,6 +390,13 @@ fn catalogs_have_known_keys_and_matching_placeholders() {
         for (id, _) in lang.menu() {
             assert!(menu_worded_differently().contains(id), "{}: [menu] {id:?} reads like the command; [commands] covers it", lang.code);
         }
+        for (key, t) in lang.engine() {
+            let english = engine_messages().iter().find(|(k, _)| k == key).map(|(_, e)| *e);
+            let english = english.unwrap_or_else(|| panic!("{}: unknown [engine] key {key:?}", lang.code));
+            assert!(matches!(t, Text::Plain(s) if !s.trim().is_empty()), "{}: [engine] {key:?} is empty or plural", lang.code);
+            let got = placeholders(forms(t)[0]);
+            assert_eq!(got, placeholders(english), "{}: [engine] {key:?} placeholders differ from English", lang.code);
+        }
     }
 }
 
@@ -388,7 +411,15 @@ fn missing_translations_report() {
         let ui: Vec<_> = english().ui().iter().map(|(k, _)| *k).filter(|k| own().all(|l| find(l.ui(), k).is_none())).collect();
         let commands: Vec<_> = ids.iter().filter(|id| own().all(|l| find(l.commands(), id).is_none())).collect();
         let menu: Vec<_> = worded.iter().filter(|id| own().all(|l| find(l.menu(), id).is_none())).collect();
-        println!("{}: {} UI strings, {} command labels, {} menu wordings missing", lang.code, ui.len(), commands.len(), menu.len());
+        let engine: Vec<_> = engine_messages().iter().map(|(k, _)| *k).filter(|k| own().all(|l| find(l.engine(), k).is_none())).collect();
+        println!(
+            "{}: {} UI strings, {} command labels, {} menu wordings, {} engine messages missing",
+            lang.code,
+            ui.len(),
+            commands.len(),
+            menu.len(),
+            engine.len()
+        );
         for k in ui {
             println!("  {k:?}");
         }
@@ -397,6 +428,9 @@ fn missing_translations_report() {
         }
         for id in menu {
             println!("  [menu] {id}");
+        }
+        for key in engine {
+            println!("  [engine] {key}");
         }
     }
 }
@@ -416,12 +450,52 @@ fn lookups_fall_back_to_english_and_fill_placeholders() {
     assert!(matches!(lookup(es, k), Some(x) if std::ptr::eq(x, t)));
 }
 
+/// A refusal from the engine reads in the UI language by its stable key, its command id and batch
+/// step kept; English reads exactly as the engine's text (what the control channel returns).
+#[test]
+fn engine_refusals_read_in_the_ui_language_with_english_fallback() {
+    use figcraft_engine::EngineError;
+    use figcraft_engine::board::NEEDS_BOARD;
+    let es = LANGS.iter().position(|l| l.code == "es").unwrap();
+    assert!(LANGS[es].draft);
+    let refused = EngineError::Disabled("board.sticky".into(), NEEDS_BOARD.into());
+    assert_eq!(super::engine_error_in(0, &refused), refused.to_string(), "English reads as the engine");
+    let shown = super::engine_error_in(es, &refused);
+    let reason = find(LANGS[es].engine(), "board.needsBoard").map(forms).unwrap()[0];
+    assert!(shown.contains(reason) && shown.contains("`board.sticky`") && !shown.contains(NEEDS_BOARD), "{shown}");
+    assert_ne!(shown, refused.to_string());
+    // In a batch, the step is kept.
+    let step = EngineError::Disabled("board.sticky".into(), format!("step 3: {NEEDS_BOARD}"));
+    let shown = super::engine_error_in(es, &step);
+    assert!(shown.contains(reason) && shown.contains('3') && !shown.contains("step 3"), "{shown}");
+    // Every refusal reads in every language, the English text where its catalog has no entry.
+    for (i, lang) in LANGS.iter().enumerate() {
+        for (key, english) in engine_messages() {
+            let e = EngineError::Disabled("x.y".into(), (*english).into());
+            let want = chain(i).find_map(|l| find(l.engine(), key)).map_or(*english, |t| forms(t)[0]);
+            assert!(super::engine_error_in(i, &e).contains(want), "{}: {key}", lang.code);
+        }
+    }
+    // A language whose catalog lacks the key: English.
+    let untranslated = |i: usize| LANGS[i].code != "en" && chain(i).all(|c| find(c.engine(), "board.needsBoard").is_none());
+    if let Some(i) = (0..LANGS.len()).find(|&i| untranslated(i)) {
+        assert!(super::engine_error_in(i, &refused).contains(NEEDS_BOARD), "{}", LANGS[i].code);
+    }
+    // Errors that aren't known refusals read as the engine wrote them.
+    for e in [EngineError::Disabled("x.y".into(), "not a known reason".into()), EngineError::NoDocument] {
+        assert_eq!(super::engine_error_in(es, &e), e.to_string());
+    }
+}
+
 #[test]
 fn a_live_failure_the_ui_knows_is_read_back_for_translation() {
     use figcraft_engine::live::TOO_LARGE_TO_JOIN;
     let reason = TOO_LARGE_TO_JOIN.replace("{mb}", "1024");
     assert!(matches!(crate::live::failure_text(&reason), std::borrow::Cow::Owned(t) if t == reason));
     assert!(matches!(crate::live::failure_text("Couldn't reach the server"), std::borrow::Cow::Borrowed(_)));
+    // Someone's spotlight you don't follow is said with the banner's translated text.
+    let spotlight = format!("Hana{}", figcraft_engine::live::SPOTLIGHTING_SUFFIX);
+    assert!(matches!(crate::live::failure_text(&spotlight), std::borrow::Cow::Owned(t) if t == "Hana is spotlighting"));
 }
 
 #[test]
@@ -536,7 +610,9 @@ fn latin_american_spanish_overlays_spanish() {
     // An overlay lists only what differs from the catalog under it.
     for lang in LANGS.iter().filter(|l| l.parent != 0) {
         let under = &LANGS[lang.parent];
-        for (table, base) in [(lang.ui(), under.ui()), (lang.commands(), under.commands()), (lang.menu(), under.menu())] {
+        for (table, base) in
+            [(lang.ui(), under.ui()), (lang.commands(), under.commands()), (lang.menu(), under.menu()), (lang.engine(), under.engine())]
+        {
             for (k, t) in table {
                 let same = find(base, k).is_some_and(|b| forms(b) == forms(t));
                 assert!(!same, "{}: {k:?} reads as in {}", lang.code, under.code);
@@ -803,6 +879,55 @@ fn polish_integer_plurals() {
 }
 
 #[test]
+fn french_spanish_and_portuguese_take_many_for_whole_millions() {
+    let at = |code: &str| LANGS.iter().position(|l| l.code == code).unwrap();
+    for code in ["fr", "es", "es-419", "pt-BR"] {
+        // Whole millions past the 32-bit range too (a `usize` count on the web).
+        for n in [1_000_000, 2_000_000, 7_000_000, 1_000_000_000, 5_000_000_000, 1_000_000_000_000] {
+            assert_eq!(plural(code, n), Plural::Many, "{code}: {n}");
+            assert_eq!(decimal_plural(code, n, 0, 0), Plural::Many, "{code}: {n}");
+            assert_eq!(Decimal::new(n as f64, 1).plural(code), Plural::Many, "{code}: {n}");
+        }
+        for n in [2, 5, 999_999, 1_000_001, 1_500_000, 2_000_001, 5_000_000_001] {
+            assert_eq!(plural(code, n), Plural::Other, "{code}: {n}");
+            assert_eq!(Decimal::new(n as f64, 1).plural(code), Plural::Other, "{code}: {n}");
+        }
+        // 1,000,000.5 has a fraction: not `many`.
+        assert_ne!(decimal_plural(code, 1_000_000, 1, 5), Plural::Many, "{code}");
+    }
+    for code in ["fr", "pt-BR"] {
+        assert_eq!(plural(code, 0), Plural::One, "{code}");
+        assert_eq!(plural(code, 1), Plural::One, "{code}");
+    }
+    assert_eq!(plural("es", 0), Plural::Other);
+    assert_eq!(plural("es", 1), Plural::One);
+    // Their catalogs translate every English plural with a `many` form, and 1,000,000 picks it.
+    let english_plurals: Vec<_> = LANGS[0].ui().iter().filter(|(_, t)| matches!(t, Text::Plural(_))).map(|(k, _)| *k).collect();
+    assert!(!english_plurals.is_empty());
+    for code in ["fr", "es", "pt-BR"] {
+        for key in &english_plurals {
+            let many = match find(LANGS[at(code)].ui(), key) {
+                Some(Text::Plural(Forms { many: Some(many), .. })) => *many,
+                _ => panic!("{code}: {key:?} has no plural entry with a `many` form"),
+            };
+            assert_eq!(counted(at(code), key, 1_000_000), many, "{code}: {key}");
+        }
+    }
+    let layers = |code: &str| [0, 1, 2, 1_000_000, 1_000_001].map(|n| counted(at(code), "{n} layers", n));
+    assert_eq!(layers("fr"), ["{n} calque", "{n} calque", "{n} calques", "{n} de calques", "{n} calques"]);
+    assert_eq!(layers("es"), ["{n} capas", "{n} capa", "{n} capas", "{n} de capas", "{n} capas"]);
+    assert_eq!(layers("es-419"), layers("es"));
+    assert_eq!(layers("pt-BR"), ["{n} camada", "{n} camada", "{n} camadas", "{n} de camadas", "{n} camadas"]);
+    // An entry without `many` reads `other`, as Czech's do.
+    let cs = at("cs");
+    let other = |key: &str| match find(LANGS[cs].ui(), key) {
+        Some(Text::Plural(Forms { many: None, other, .. })) => *other,
+        _ => panic!("{key}: a Czech plural without `many`"),
+    };
+    assert_eq!(counted_by(cs, "{n} layers", |_| Plural::Many), other("{n} layers"));
+}
+
+#[test]
 fn plural_fallback_uses_the_language_of_its_catalog() {
     // A plural es-419 doesn't overlay reads Spanish's entry under Spanish's rule.
     let es = LANGS.iter().position(|l| l.code == "es").unwrap();
@@ -812,10 +937,13 @@ fn plural_fallback_uses_the_language_of_its_catalog() {
     }
     // Unsupported optional categories use other; existing one/other languages are unchanged.
     for code in ["en", "es", "de"] {
-        for n in [0, 2, 11, 21, 1_000_000] {
+        for n in [0, 2, 11, 21, 1_000_001] {
             assert_eq!(plural(code, n), Plural::Other, "{code}: {n}");
         }
         assert_eq!(plural(code, 1), Plural::One, "{code}");
+    }
+    for code in ["en", "de"] {
+        assert_eq!(plural(code, 1_000_000), Plural::Other, "{code}");
     }
     assert_eq!(counted(0, "{n} layers", 21), "{n} layers");
     assert_eq!(counted(0, "unknown {n}", 21), "unknown {n}");
@@ -878,7 +1006,7 @@ fn every_catalog_language_has_its_decimal_plural_rule() {
 fn decimal_counts_without_a_fraction_keep_the_integer_rule() {
     for lang in LANGS {
         for n in (0..=200).chain([1_000, 1_000_000]) {
-            assert_eq!(decimal_plural(lang.code, n as u64, 0, 0), plural(lang.code, n), "{}: {n}", lang.code);
+            assert_eq!(decimal_plural(lang.code, n, 0, 0), plural(lang.code, n), "{}: {n}", lang.code);
             assert_eq!(Decimal::new(n as f64, 1).plural(lang.code), plural(lang.code, n), "{}: {n}", lang.code);
         }
     }

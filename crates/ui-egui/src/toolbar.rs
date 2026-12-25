@@ -64,7 +64,7 @@ fn glyph_rect(r: Rect) -> Rect {
     Rect::from_center_size(r.center(), vec2(GLYPH, GLYPH))
 }
 
-struct Group {
+pub(crate) struct Group {
     key: &'static str,
     /// The flyout button's name for screen readers.
     name: &'static str,
@@ -114,7 +114,8 @@ const SHAPE: Group = Group::tools(
         (ToolId::Star, Icon::Star),
     ],
 );
-const TEXT: Group = Group::tools("text", tr_noop("Text"), &[(ToolId::Text, Icon::Text), (ToolId::TextOnPath, Icon::TextOnPath)]);
+const TEXT: Group =
+    Group::tools("text", tr_noop("Text"), &[(ToolId::Text, Icon::Text), (ToolId::TextOnPath, Icon::TextOnPath), (ToolId::Document, Icon::Page)]);
 const COMMENT: Group = Group::tools("comment", tr_noop("Comment"), &[(ToolId::Comment, Icon::Comment)]);
 const PEN: Group = Group::tools(
     "pen",
@@ -170,27 +171,73 @@ fn remembered(ui: &Ui, key: &str, default: ToolId) -> ToolId {
     ui.data(|d| d.get_temp::<u8>(egui::Id::unique(("tb_last", key)))).and_then(|i| ToolId::ALL.get(i as usize).copied()).unwrap_or(default)
 }
 
-pub fn show(app: &mut FigApp, ui: &mut Ui) {
+/// The pill the toolbar shows. Taken once a frame, before the sidebars make room for it, so they and
+/// the toolbar agree on it even when the canvas changes the mode under it (a double-click that ends
+/// vector edit): the new pill shows the next frame.
+#[derive(Clone, Copy)]
+pub(crate) enum Kind {
+    /// A file you can't edit now (view only, or on its way to a server), and why: moving around only.
+    ViewOnly(&'static str),
+    /// Vector edit mode swaps the tools for the edit tools, with the one in use.
+    Edit(VTool),
+    /// So does the shape builder, for its merge/remove modes.
+    Builder,
+    /// The main tools: these groups, and whether the file is a board.
+    Main(&'static [Group], bool),
+}
+
+/// The pill the toolbar shows for the app as it is now.
+pub(crate) fn kind(app: &FigApp) -> Kind {
+    if let Some(why) = app.session.active_read_only() {
+        Kind::ViewOnly(why)
+    } else if let Some(tool) = app.session.ds().ok().and_then(|d| d.vector_edit.as_ref()).map(|v| v.tool) {
+        Kind::Edit(tool)
+    } else if app.session.tool.tool == ToolId::ShapeBuilder {
+        Kind::Builder
+    } else {
+        let board = app.session.doc().is_ok_and(figcraft_engine::board::is_board);
+        Kind::Main(groups_for(app, board), board)
+    }
+}
+
+/// Whether `drawn` is still the pill for the app as it is now.
+fn current(app: &FigApp, drawn: Kind) -> bool {
+    match (drawn, kind(app)) {
+        (Kind::ViewOnly(a), Kind::ViewOnly(b)) => a == b,
+        (Kind::Edit(a), Kind::Edit(b)) => a == b,
+        (Kind::Builder, Kind::Builder) => true,
+        (Kind::Main(a, x), Kind::Main(b, y)) => std::ptr::eq(a, b) && x == y,
+        _ => false,
+    }
+}
+
+/// Draws the pill `kind` (the frame's [`kind`]), and another frame when the app has moved on from it.
+pub(crate) fn show(app: &mut FigApp, ui: &mut Ui, kind: Kind) {
     let t = Tokens::get(ui.ctx());
     let canvas = app.canvas.rect;
     app.ui.actions_rect = None;
-    // A file you can't edit now (view only, or on its way to a server): moving around only.
-    if let Some(why) = app.session.active_read_only() {
-        view_only_toolbar(app, ui, why);
-        return;
+    match kind {
+        Kind::ViewOnly(why) => view_only_toolbar(app, ui, why),
+        Kind::Edit(tool) => edit_toolbar(app, ui, tool),
+        Kind::Builder => builder_toolbar(app, ui),
+        Kind::Main(groups, board) => main_toolbar(app, ui, canvas, &t, groups, board),
     }
-    // Vector edit mode swaps the tools for the edit tools.
-    if let Some(tool) = app.session.ds().ok().and_then(|d| d.vector_edit.as_ref()).map(|v| v.tool) {
-        edit_toolbar(app, ui, tool);
-        return;
+    if !current(app, kind) {
+        ui.ctx().request_repaint();
     }
-    // So does the shape builder, for its merge/remove modes.
-    if app.session.tool.tool == ToolId::ShapeBuilder {
-        builder_toolbar(app, ui);
-        return;
+}
+
+/// How wide the pill `kind` asks to be, measured before it draws.
+fn width(kind: Kind, app: &FigApp, ctx: &egui::Context) -> f32 {
+    match kind {
+        Kind::ViewOnly(why) => {
+            let (tools, label, _) = view_only_parts(why);
+            view_only_width(tools.len(), badge_text(ctx, label).size().x)
+        }
+        Kind::Edit(_) => edit_width(),
+        Kind::Builder => builder_width(builder_hint(ctx, app).size().x),
+        Kind::Main(groups, board) => main_width(groups, board),
     }
-    let board = app.session.doc().is_ok_and(figcraft_engine::board::is_board);
-    main_toolbar(app, ui, canvas, &t, board);
 }
 
 /// Whether the toolbar is in Draw mode: chosen in the mode switcher, and only while designing.
@@ -211,17 +258,26 @@ fn groups_for(app: &FigApp, board: bool) -> &'static [Group] {
     }
 }
 
-/// The top of what the toolbar covers on the canvas at `canvas`: the pill's top edge, or with the
+/// The top of what the pill `kind` covers on the canvas at `canvas`: the pill's top edge, or with the
 /// main toolbar's standing drawing tools shown (Draw mode), the top of the room they take above it.
-pub(crate) fn covered_top(app: &FigApp, canvas: Rect) -> f32 {
-    let pill = pill_rect(canvas, 0.0);
-    // The main toolbar is shown unless the file is read only, or vector edit or the shape builder
-    // swaps it for their own pills (see `show`).
-    let main = app.session.active_read_only().is_none()
-        && app.session.ds().ok().is_none_or(|d| d.vector_edit.is_none())
-        && app.session.tool.tool != ToolId::ShapeBuilder;
-    let board = app.session.doc().is_ok_and(figcraft_engine::board::is_board);
-    if main && groups_for(app, board).iter().any(|g| g.stand) { stand_rect(pill).min.y } else { pill.min.y }
+pub(crate) fn covered_top(kind: Kind, canvas: Rect) -> f32 {
+    let pill = pill_rect(canvas, canvas, 0.0);
+    let stands = matches!(kind, Kind::Main(groups, _) if groups.iter().any(|g| g.stand));
+    if stands { stand_rect(pill).min.y } else { pill.min.y }
+}
+
+/// What the pill `kind` covers under the canvas at `canvas` in the window `ctx` shows, over the canvas
+/// and the sidebars it reaches across, up to [`covered_top`]. Measured, so it works before the
+/// toolbar draws, for the canvas's place this frame.
+pub(crate) fn covered(kind: Kind, app: &FigApp, ctx: &egui::Context, canvas: Rect) -> Rect {
+    let pill = pill_rect(canvas, ctx.content_rect(), width(kind, app, ctx));
+    pill.with_min_y(covered_top(kind, canvas).min(pill.min.y))
+}
+
+/// How far above its `bottom` a sidebar spanning `x` ends its content so it comes clear of what the
+/// toolbar `covered` (8 pt above it); 0 where it doesn't reach, or isn't shown.
+pub(crate) fn clearance(covered: Option<Rect>, x: egui::Rangef, bottom: f32) -> f32 {
+    covered.filter(|c| c.x_range().intersects(x)).map_or(0.0, |c| (bottom - c.min.y + 8.0).max(0.0))
 }
 
 /// The main toolbar pill's width for the active file: the Actions palette matches it so the two
@@ -243,8 +299,7 @@ fn main_width(groups: &[Group], board: bool) -> f32 {
 
 /// The main toolbar pill: the tool groups with their flyouts, Actions, then the
 /// Draw · Design · Prototype · Animation · Inspect mode switcher (on a board, its two buttons).
-fn main_toolbar(app: &mut FigApp, ui: &mut Ui, canvas: Rect, t: &Tokens, board: bool) {
-    let groups = groups_for(app, board);
+fn main_toolbar(app: &mut FigApp, ui: &mut Ui, canvas: Rect, t: &Tokens, groups: &'static [Group], board: bool) {
     let width = main_width(groups, board);
     let rect = pill(ui, &mut app.ui.nav, canvas, width, t);
     let row = Row::new(app, rect);
@@ -278,7 +333,7 @@ fn main_toolbar(app: &mut FigApp, ui: &mut Ui, canvas: Rect, t: &Tokens, board: 
     let above = if stands { stand_rect(rect) } else { rect };
     crate::canvas::ink_bar::show(app, ui, above);
     return_button(app, ui, above, t);
-    help_button(app, ui, canvas, rect, t);
+    help_button(app, ui, canvas, above, t);
 }
 
 /// "Return to instance" above the toolbar pill at `pill`, after Go to main component while the main
@@ -407,11 +462,11 @@ fn actions_button(app: &mut FigApp, ui: &mut Ui, x: f32, cy: f32, row: Row, t: &
     // The Actions button reads on while its panel is open; clicking it again closes it.
     let open = app.ui.palette.is_some();
     if open {
-        ui.painter().rect_filled(r, CornerRadius::same(5), t.accent);
+        crate::theme::accent_box(ui.painter(), t, r, CornerRadius::same(5), t.accent);
     } else if resp.hovered() {
         ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
     }
-    icons::paint(ui.painter(), glyph_rect(r), Icon::Actions, if open { t.accent_on } else { t.icon });
+    icons::paint(ui.painter(), glyph_rect(r), Icon::Actions, if open { crate::theme::text_ink(t.tool_foreground, t.accent) } else { t.icon });
     if resp.clicked() {
         crate::menus::toggle_palette(&mut app.ui);
     }
@@ -421,8 +476,8 @@ fn actions_button(app: &mut FigApp, ui: &mut Ui, x: f32, cy: f32, row: Row, t: &
 /// The mode switcher from `x` in `row`: Draw · Design · Prototype · Animation · Inspect (code).
 fn mode_switcher(app: &mut FigApp, ui: &mut Ui, x: f32, cy: f32, row: Row, t: &Tokens) {
     let modes = [
-        (Icon::Pencil, tr("Draw")),
-        (Icon::Frame, tr("Design")),
+        (Icon::Draw, tr("Draw")),
+        (Icon::Design, tr("Design")),
         (Icon::Prototype, tr("Prototype")),
         (Icon::Timer, tr("Animation")),
         (Icon::Code, tr("Inspect")),
@@ -497,12 +552,14 @@ fn pick_mode(app: &mut FigApp, i: usize) {
     }
 }
 
-/// The floating help button at the bottom right of the canvas.
-fn help_button(app: &mut FigApp, ui: &mut Ui, canvas: Rect, pill: Rect, t: &Tokens) {
+/// The floating help button at the bottom right of the canvas, clear of what the toolbar covers
+/// at `covered` (the pill, and Draw mode's standing tools above it).
+fn help_button(app: &mut FigApp, ui: &mut Ui, canvas: Rect, covered: Rect, t: &Tokens) {
     let mut hr = Rect::from_center_size(pos2(canvas.max.x - 32.0, canvas.max.y - 32.0), vec2(32.0, 32.0));
-    // Above the pill when they'd overlap (a narrow window).
-    if hr.intersects(pill) {
-        hr = hr.translate(vec2(0.0, -(pill.height() + 12.0)));
+    // Above them when they'd overlap (a narrow window), as far above as it is above the canvas's
+    // bottom edge otherwise.
+    if hr.intersects(covered) {
+        hr = hr.translate(vec2(0.0, covered.min.y - 16.0 - hr.max.y));
     }
     let hresp = ui.interact(hr, ui.scope_id().with("help"), Sense::click()).tip(tr("Help and resources"));
     ui.painter().circle_filled(hr.center() + vec2(0.0, 1.0), 17.0, Color32::from_black_alpha(20));
@@ -532,23 +589,44 @@ fn help_button(app: &mut FigApp, ui: &mut Ui, canvas: Rect, pill: Rect, t: &Toke
 /// The pill shown for a file you can't edit now: Move and Hand (and Comment with a comment link),
 /// and a badge saying why ("View only", "Can comment", or "Publishing…" until the file is on the
 /// server).
+/// A file you can't edit's pill, by `why`: its tools (Move and Hand, and Comment with a comment
+/// link), and its badge's words and mark.
+fn view_only_parts(why: &str) -> (&'static [(ToolId, Icon)], &'static str, Icon) {
+    const MOVING: [(ToolId, Icon); 3] = [(ToolId::Move, Icon::Move), (ToolId::Hand, Icon::Hand), (ToolId::Comment, Icon::Comment)];
+    match why {
+        figcraft_engine::live::PUBLISHING => (&MOVING[..2], tr("Publishing…"), Icon::Eye),
+        figcraft_engine::live::COMMENT_ONLY => (&MOVING[..], tr("Can comment"), Icon::Comment),
+        _ => (&MOVING[..2], tr("View only"), Icon::Eye),
+    }
+}
+
+/// A file you can't edit's badge words, `label`.
+fn badge_text(ctx: &egui::Context, label: &str) -> std::sync::Arc<egui::Galley> {
+    let t = Tokens::get(ctx);
+    ctx.fonts_mut(|f| f.layout_no_wrap(label.to_string(), crate::theme::semibold(11.5), t.text))
+}
+
+/// A file you can't edit's badge, around its words `words` wide.
+fn badge_width(words: f32) -> f32 {
+    12.0 + 14.0 + 6.0 + words + 12.0
+}
+
+/// A file you can't edit's pill: `tools` and the badge around its words `words` wide.
+fn view_only_width(tools: usize, words: f32) -> f32 {
+    PAD * 2.0 + tools as f32 * (TOOL_CELL + GAP) + DIVIDER + GAP + badge_width(words)
+}
+
 fn view_only_toolbar(app: &mut FigApp, ui: &mut Ui, why: &'static str) {
     let t = Tokens::get(ui.ctx());
     // The editing tools are off: the tool falls back to moving around.
-    if !figcraft_engine::live::tool_left(why, app.session.tool.tool) {
+    // Still can't: the pill is the frame's, from before the canvas's input.
+    if app.session.active_read_only() == Some(why) && !figcraft_engine::live::tool_left(why, app.session.tool.tool) {
         app.run("tool.set", json!({"tool": "move"}));
     }
-    let comment = why == figcraft_engine::live::COMMENT_ONLY;
-    let moving = [(ToolId::Move, Icon::Move), (ToolId::Hand, Icon::Hand), (ToolId::Comment, Icon::Comment)];
-    let tools = if comment { &moving[..] } else { &moving[..2] };
-    let (label, badge_icon) = match why {
-        figcraft_engine::live::PUBLISHING => (tr("Publishing…"), Icon::Eye),
-        _ if comment => (tr("Can comment"), Icon::Comment),
-        _ => (tr("View only"), Icon::Eye),
-    };
-    let text = ui.painter().layout_no_wrap(label.to_string(), crate::theme::semibold(11.5), t.text);
-    let badge_w = 12.0 + 14.0 + 6.0 + text.size().x + 12.0;
-    let width = PAD * 2.0 + tools.len() as f32 * (TOOL_CELL + GAP) + DIVIDER + GAP + badge_w;
+    let (tools, label, badge_icon) = view_only_parts(why);
+    let text = badge_text(ui.ctx(), label);
+    let badge_w = badge_width(text.size().x);
+    let width = view_only_width(tools.len(), text.size().x);
     let rect = pill(ui, &mut app.ui.nav, app.canvas.rect, width, &t);
     let row = Row::new(app, rect);
     let cy = rect.center().y;
@@ -579,12 +657,16 @@ fn view_only_toolbar(app: &mut FigApp, ui: &mut Ui, why: &'static str) {
     return_button(app, ui, rect, &t);
 }
 
+/// The vector edit pill's width: the edit tools and Done.
+fn edit_width() -> f32 {
+    VTool::ALL.len() as f32 * (TOOL_CELL + GAP) + PAD * 2.0 + DIVIDER + GAP + DONE_W
+}
+
 /// The pill shown in vector edit mode: the edit tools and Done.
 fn edit_toolbar(app: &mut FigApp, ui: &mut Ui, current: VTool) {
     let t = Tokens::get(ui.ctx());
     let canvas = app.canvas.rect;
-    let width = VTool::ALL.len() as f32 * (TOOL_CELL + GAP) + PAD * 2.0 + DIVIDER + GAP + DONE_W;
-    let rect = pill(ui, &mut app.ui.nav, canvas, width, &t);
+    let rect = pill(ui, &mut app.ui.nav, canvas, edit_width(), &t);
     let row = Row::new(app, rect);
     let cy = rect.center().y;
     let mut x = rect.min.x + PAD;
@@ -622,22 +704,32 @@ fn edit_toolbar(app: &mut FigApp, ui: &mut Ui, current: VTool) {
     }
 }
 
-/// The pill shown while the shape builder is active: Merge and Remove modes, a hint and Done.
-fn builder_toolbar(app: &mut FigApp, ui: &mut Ui) {
-    let t = Tokens::get(ui.ctx());
-    let remove = app.session.tool.builder_remove;
+/// The shape builder pill's hint: what a click or drag does now.
+fn builder_hint(ctx: &egui::Context, app: &FigApp) -> std::sync::Arc<egui::Galley> {
+    let t = Tokens::get(ctx);
     let has_regions = figcraft_engine::shapebuilder::current(&app.session).is_some_and(|a| !a.regions.is_empty());
     let alt = pretty_shortcut("Alt");
     let hint = if !has_regions {
         tr("Select overlapping shapes").to_string()
-    } else if remove {
+    } else if app.session.tool.builder_remove {
         trf("Click or drag to remove · {alt} merges", &[("alt", &alt)])
     } else {
         trf("Click or drag to merge · {alt} removes", &[("alt", &alt)])
     };
-    let galley = ui.painter().layout_no_wrap(hint, regular(12.0), t.text_secondary);
-    let width = PAD * 2.0 + 2.0 * (TOOL_CELL + GAP) + 2.0 * (DIVIDER + GAP) + galley.size().x + GAP + DONE_W;
-    let rect = pill(ui, &mut app.ui.nav, app.canvas.rect, width, &t);
+    ctx.fonts_mut(|f| f.layout_no_wrap(hint, regular(12.0), t.text_secondary))
+}
+
+/// The shape builder pill's width: Merge and Remove, a hint `hint` wide and Done.
+fn builder_width(hint: f32) -> f32 {
+    PAD * 2.0 + 2.0 * (TOOL_CELL + GAP) + 2.0 * (DIVIDER + GAP) + hint + GAP + DONE_W
+}
+
+/// The pill shown while the shape builder is active: Merge and Remove modes, a hint and Done.
+fn builder_toolbar(app: &mut FigApp, ui: &mut Ui) {
+    let t = Tokens::get(ui.ctx());
+    let remove = app.session.tool.builder_remove;
+    let galley = builder_hint(ui.ctx(), app);
+    let rect = pill(ui, &mut app.ui.nav, app.canvas.rect, builder_width(galley.size().x), &t);
     let row = Row::new(app, rect);
     let cy = rect.center().y;
     let mut x = rect.min.x + PAD;
@@ -663,11 +755,21 @@ fn builder_toolbar(app: &mut FigApp, ui: &mut Ui) {
     }
 }
 
-/// Where a toolbar pill `width` wide sits: centred 12 px above the canvas's bottom edge.
-/// (Never wider than the canvas less a margin: on a phone the main toolbar scrolls inside it.)
-pub(crate) fn pill_rect(canvas: Rect, width: f32) -> Rect {
-    let width = width.min((canvas.width() - 16.0).max(0.0));
-    Rect::from_center_size(pos2(canvas.center().x, canvas.max.y - 12.0 - PILL_H / 2.0), vec2(width, PILL_H))
+/// Where a toolbar pill `width` wide sits: centred 12 px above the canvas's bottom edge. A canvas
+/// narrower than the pill doesn't shrink it: it reaches over the sidebars, moved along to stay 8 px
+/// inside the `window`. (Never wider than the window less that margin: on a phone the main toolbar
+/// scrolls inside it.)
+pub(crate) fn pill_rect(canvas: Rect, window: Rect, width: f32) -> Rect {
+    let width = width.min((window.width() - 16.0).max(0.0));
+    let half = width / 2.0;
+    // `max` then `min`, not `clamp`: a window under 16 px wide has its bounds crossed.
+    let x = canvas.center().x.max(window.min.x + 8.0 + half).min(window.max.x - 8.0 - half);
+    Rect::from_center_size(pos2(x, canvas.max.y - 12.0 - PILL_H / 2.0), vec2(width, PILL_H))
+}
+
+/// The main toolbar pill's rect for the active file in the window `ctx` shows.
+pub(crate) fn bar_rect(app: &FigApp, ctx: &egui::Context) -> Rect {
+    pill_rect(app.canvas.rect, ctx.content_rect(), bar_width(app))
 }
 
 /// The toolbar pill's height.
@@ -676,7 +778,7 @@ const PILL_H: f32 = 48.0;
 /// The floating pill (shadow, panel, border) `width` wide at the bottom centre of the canvas: the
 /// toolbar region keyboard navigation moves through.
 fn pill(ui: &Ui, nav: &mut Nav, canvas: Rect, width: f32, t: &Tokens) -> Rect {
-    let rect = pill_rect(canvas, width);
+    let rect = pill_rect(canvas, ui.ctx().content_rect(), width);
     // The pill takes the press and the drag over it: its buttons sense clicks only, and egui gives
     // a drag the canvas under them would sense to the canvas, so the pen placed an anchor there.
     // Not focusable: the keyboard walks the buttons, not the pill.
@@ -702,15 +804,12 @@ pub(crate) fn tool_cell(ui: &mut Ui, t: &Tokens, r: Rect, id: impl egui::AsIdSal
         ui.label(tip);
     });
     a11y::toggle(&resp, tip, active);
-    let bg = if active {
-        t.accent
+    if active {
+        crate::theme::accent_box(ui.painter(), t, r, CornerRadius::same(5), t.accent);
     } else if resp.hovered() {
-        t.hover
-    } else {
-        Color32::TRANSPARENT
-    };
-    ui.painter().rect_filled(r, CornerRadius::same(5), bg);
-    icons::paint(ui.painter(), glyph_rect(r), icon, if active { t.accent_on } else { t.icon });
+        ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
+    }
+    icons::paint(ui.painter(), glyph_rect(r), icon, if active { crate::theme::text_ink(t.tool_foreground, t.accent) } else { t.icon });
     resp
 }
 
@@ -718,10 +817,6 @@ pub(crate) fn tool_cell(ui: &mut Ui, t: &Tokens, r: Rect, id: impl egui::AsIdSal
 const STAND_REST: f32 = 8.0;
 const STAND_HOVER: f32 = 12.0;
 const STAND_UP: f32 = 20.0;
-/// A standing tool's body width, and the length of its point.
-const STAND_W: f32 = 12.0;
-const STAND_TIP: f32 = 13.0;
-
 /// A standing tool's outline, which reads against the pill as a control's edge should (3:1) where
 /// the body's own fill doesn't (the faint field colour, or the accent on a light pill): the icon
 /// colour when chosen, else the secondary icon colour.
@@ -757,7 +852,7 @@ fn standing_cell(ui: &mut Ui, t: &Tokens, r: Rect, id: impl egui::AsIdSalt, acti
     // so it is opened for the button as well as for the painting. The painter is taken while it is
     // open: a painter's `with_clip_rect` only narrows its clip, never opens it.
     let clip = ui.clip_rect();
-    let stand_clip = Rect::from_min_max(pos2(clip.min.x, top - STAND_UP - 1.0), pos2(clip.max.x, r.max.y + 4.0));
+    let stand_clip = Rect::from_min_max(pos2(clip.min.x, top - STAND_UP - 2.5), pos2(clip.max.x, r.max.y + 4.0));
     ui.set_clip_rect(stand_clip);
     let resp = ui.interact(hit, ui.scope_id().with(id), Sense::click_and_drag()).on_hover_ui(|ui| {
         ui.label(tip);
@@ -773,43 +868,101 @@ fn standing_cell(ui: &mut Ui, t: &Tokens, r: Rect, id: impl egui::AsIdSalt, acti
         STAND_REST
     };
     let (cx, tip_y) = (r.center().x, top - rise);
-    let shoulder = tip_y + STAND_TIP;
-    let half = STAND_W / 2.0;
-    let edge = Stroke::new(1.0, stand_edge(t, active));
-    let body = Rect::from_min_max(pos2(cx - half, shoulder), pos2(cx + half, r.max.y + 8.0));
-    painter.rect_filled(body, CornerRadius::ZERO, if active { t.accent } else { t.field });
-    painter.rect_stroke(body, CornerRadius::ZERO, edge, StrokeKind::Inside);
-    // Two ridges along the body.
-    let ridge = Stroke::new(1.0, if active { t.accent_on } else { t.border });
-    for dx in [-half / 3.0, half / 3.0] {
-        painter.line_segment([pos2(cx + dx, shoulder + 3.0), pos2(cx + dx, body.max.y)], ridge);
-    }
-    if let Point::Lead(ink) = point {
-        // A sharpened point, its lead in the ink colour.
-        painter.add(egui::Shape::convex_polygon(vec![pos2(cx - half, shoulder), pos2(cx + half, shoulder), pos2(cx, tip_y)], t.panel, edge));
-        let len = STAND_TIP * 0.4;
-        let w = half * len / STAND_TIP;
-        let (left, right) = match ink {
-            Some(c) => (c, c),
-            None => (crate::theme::c32(figcraft_engine::tools::PENCIL_STROKE.0), Color32::WHITE),
-        };
-        let base = tip_y + len;
-        painter.add(egui::Shape::convex_polygon(vec![pos2(cx - w, base), pos2(cx, base), pos2(cx, tip_y)], left, Stroke::NONE));
-        painter.add(egui::Shape::convex_polygon(vec![pos2(cx, base), pos2(cx + w, base), pos2(cx, tip_y)], right, Stroke::NONE));
-    } else {
-        // A nib with its slit and breather hole.
-        let nib = vec![
-            pos2(cx - half, shoulder),
-            pos2(cx + half, shoulder),
-            pos2(cx + half - 1.0, tip_y + 6.0),
-            pos2(cx, tip_y),
-            pos2(cx - half + 1.0, tip_y + 6.0),
-        ];
-        painter.add(egui::Shape::convex_polygon(nib, t.icon, Stroke::NONE));
-        painter.line_segment([pos2(cx, tip_y + 2.0), pos2(cx, shoulder - 4.0)], Stroke::new(1.0, t.panel));
-        painter.circle_filled(pos2(cx, shoulder - 4.0), 1.5, t.panel);
-    }
+    standing_art(&painter, t, cx, tip_y, r.max.y + 4.0, active, point);
     resp
+}
+
+/// A sprung fountain nib and a faceted wood pencil. The end sits at the clip line of the pill.
+fn standing_art(p: &egui::Painter, t: &Tokens, cx: f32, y: f32, end: f32, active: bool, point: Point) {
+    use egui::{Pos2, Shape};
+    let width = icons::ICON_STROKE;
+    let outline = stand_edge(t, active);
+    let edge = Stroke::new(width, outline);
+    let body = if active { t.accent } else { t.field };
+    let at = |dx: f32, dy: f32| pos2(cx + dx, y + dy);
+    let quad = |a: Pos2, b: Pos2, c: Pos2| {
+        (0..=6).map(move |i| {
+            let v = i as f32 / 6.0;
+            a + (b - a) * (2.0 * v * (1.0 - v)) + (c - a) * (v * v)
+        })
+    };
+    let fill = |pts: Vec<Pos2>, color| {
+        p.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+    };
+    let line = |pts: Vec<Pos2>| {
+        p.add(Shape::line(pts, edge));
+    };
+    // Above the pill the canvas may have any colour. Pair the white silhouette with a
+    // dark inner line on active tips; muted tools keep the editor's theme.
+    let rim = if active { Tokens::light().icon } else { outline };
+    let head = Stroke::new(width, rim);
+    let halo = |path: &[Pos2]| {
+        if active {
+            p.add(Shape::line(path.to_vec(), Stroke::new(width + 2.2, Color32::WHITE)));
+        }
+    };
+    let h = end - y;
+    match point {
+        Point::Nib => {
+            // The ink channel runs into a circular vent. Its collar bridges the nib and barrel.
+            let mut nib = vec![at(-4.65, 17.0), at(-6.48, 10.1)];
+            nib.extend(quad(at(-6.48, 10.1), at(-6.9, 8.5), at(-5.95, 7.25)).skip(1));
+            nib.extend(quad(at(-0.88, 1.02), at(0.0, -0.07), at(0.88, 1.02)));
+            nib.extend(quad(at(5.95, 7.25), at(6.9, 8.5), at(6.48, 10.1)));
+            nib.push(at(4.65, 17.0));
+            halo(&nib);
+            fill(nib.clone(), if active { Color32::WHITE } else { t.panel });
+            p.add(Shape::line(nib, head));
+            p.line_segment([at(0.0, 0.9), at(0.0, 9.95)], head);
+            p.circle_filled(at(0.0, 9.95), 1.92, rim);
+            let mut barrel = vec![at(-6.8, h)];
+            barrel.extend(quad(at(-6.8, 24.2), at(-6.8, 21.3), at(-5.65, 19.0)));
+            barrel.extend(quad(at(5.65, 19.0), at(6.8, 21.3), at(6.8, 24.2)));
+            barrel.push(at(6.8, h));
+            fill(barrel.clone(), body);
+            line(barrel);
+            let mut band: Vec<_> = quad(at(-5.45, 16.0), at(-7.3, 16.0), at(-7.3, 17.85)).collect();
+            band.extend(quad(at(-7.3, 17.85), at(-7.3, 19.7), at(-5.45, 19.7)).skip(1));
+            band.extend(quad(at(5.45, 19.7), at(7.3, 19.7), at(7.3, 17.85)));
+            band.extend(quad(at(7.3, 17.85), at(7.3, 16.0), at(5.45, 16.0)).skip(1));
+            if active {
+                p.add(Shape::closed_line(band.clone(), Stroke::new(2.2, Color32::WHITE)));
+            }
+            fill(band, rim);
+        }
+        Point::Lead(ink) => {
+            let (left, right) = match ink {
+                Some(c) => (c, c),
+                None => (crate::theme::c32(figcraft_engine::tools::PENCIL_STROKE.0), Color32::WHITE),
+            };
+            let wood = t.panel.lerp_to_gamma(Color32::from_rgb(0xe4, 0xb7, 0x7d), if t.dark { 0.76 } else { 0.54 });
+            let flank = body.lerp_to_gamma(Color32::BLACK, if active { 0.16 } else { 0.11 });
+            let mut contour = vec![at(-6.35, h), at(-6.35, 16.35)];
+            contour.extend(quad(at(-0.81, 1.53), at(0.0, -0.55), at(0.81, 1.53)));
+            contour.extend([at(6.35, 16.35), at(6.35, h)]);
+            halo(&contour[1..contour.len() - 1]);
+            fill(contour.clone(), wood);
+            // One shallow arc separates the sharpened wood from each of the two lacquer facets.
+            let mut front = vec![at(-6.35, h)];
+            front.extend(quad(at(-6.35, 16.35), at(-2.2, 12.35), at(2.15, 16.35)));
+            front.push(at(2.15, h));
+            let mut side = vec![at(2.15, h)];
+            side.extend(quad(at(2.15, 16.35), at(4.25, 13.95), at(6.35, 16.35)));
+            side.push(at(6.35, h));
+            fill(front.clone(), body);
+            fill(side.clone(), flank);
+            let mut cut = front[1..front.len() - 1].to_vec();
+            cut.extend_from_slice(&side[2..side.len() - 1]);
+            p.add(Shape::line(cut, head));
+            // Keep the automatic black/white split. A selected colour fills the entire lead.
+            fill(vec![at(-2.90, 7.2), at(-0.78, 1.4), at(0.0, 0.65), at(0.0, 7.2)], left);
+            fill(vec![at(0.0, 7.2), at(0.0, 0.65), at(0.78, 1.4), at(2.90, 7.2)], right);
+            p.add(Shape::line(vec![at(-2.90, 7.2), at(2.90, 7.2)], head));
+            p.add(Shape::line(contour[1..contour.len() - 1].to_vec(), head));
+            line(contour[..2].to_vec());
+            line(contour[contour.len() - 2..].to_vec());
+        }
+    }
 }
 
 const DONE_W: f32 = 56.0;
@@ -819,30 +972,47 @@ const DONE_W: f32 = 56.0;
 fn done_button(ui: &mut Ui, t: &Tokens, at: egui::Pos2, row: Row, tip: &str) -> bool {
     let done = row.place(Rect::from_min_size(pos2(at.x + DIVIDER + GAP, at.y - 14.0), vec2(DONE_W, 28.0)));
     let resp = ui.interact(done, ui.scope_id().with("tool_done"), Sense::click()).tip(tip);
-    ui.painter().rect_filled(done, CornerRadius::same(6), if resp.hovered() { t.accent_hover } else { t.accent });
+    crate::theme::accent_box(ui.painter(), t, done, CornerRadius::same(6), if resp.hovered() { t.accent_hover } else { t.accent });
     ui.painter().text(done.center(), Align2::CENTER_CENTER, tr("Done"), crate::theme::semibold(11.5), t.accent_on);
     resp.clicked()
 }
 
 /// A board tool's flyout over its button `anchor`, its bottom at `bottom`: the colours, shapes or
-/// stamps it places, in rows of up to eight, from the right in a mirrored window. A pick chooses
-/// the tool with it.
+/// stamps it places, in rows of up to eight, from the right in a mirrored window. The Stamp tool's
+/// has its sticker search, Recents and library stickers above them. A pick chooses the tool with
+/// it.
 fn options_flyout(app: &mut FigApp, ui: &mut Ui, g: &Group, anchor: Rect, bottom: f32) {
     let t = Tokens::get(ui.ctx());
     let Some(&(tool, _)) = g.tools.first() else { return };
-    let items = crate::board_bar::choices(g.options, &app.session.tool.board, app.session.tool.tool);
+    let mut items = crate::board_bar::choices(g.options, &app.session.tool.board, app.session.tool.tool);
     let (cell, pad) = (32.0, 8.0);
     let cols = items.len().clamp(1, 8);
+    // The search filters the built-in stickers as well.
+    let stickers = (g.options == Options::Stamps).then(|| crate::canvas::sticker_picker::Stickers::read(app, ui.ctx()));
+    if let Some(s) = &stickers {
+        items.retain(|c| !matches!(c.mark, crate::board_bar::Mark::Sticker(_)) || s.shows(tr(c.label)));
+    }
+    let builtin = items.iter().filter(|c| matches!(c.mark, crate::board_bar::Mark::Sticker(_))).count();
+    let top = stickers.as_ref().map_or(0.0, |s| s.height(cols, builtin));
     let rows = items.len().div_ceil(cols);
-    let size = vec2(cols as f32 * (cell + 4.0) - 4.0 + 2.0 * pad, rows as f32 * (cell + 4.0) - 4.0 + 2.0 * pad);
+    let size = vec2(cols as f32 * (cell + 4.0) - 4.0 + 2.0 * pad, rows as f32 * (cell + 4.0) - 4.0 + 2.0 * pad + top);
     let rtl = app.ui.mirrored;
-    let mut chosen = None;
+    let (mut chosen, mut dropped) = (None, None);
     let corner = pos2(flyout_x(anchor, size.x, rtl), bottom - size.y);
     egui::Area::new(flyout_id(g.key)).fixed_pos(corner).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         ui.painter().rect_filled(rect, CornerRadius::same(crate::theme::MENU_RADIUS), t.menu);
+        if let Some(s) = &stickers {
+            use crate::canvas::sticker_picker::Pick;
+            let part = Rect::from_min_size(rect.min + vec2(pad, pad), vec2(size.x - 2.0 * pad, top));
+            match s.show(app, ui, part, cols, builtin) {
+                Some(Pick::Choose(params)) => chosen = Some((format!("tool.{}", tool.id()), params)),
+                Some(Pick::Drop(params)) => dropped = Some(params),
+                None => {}
+            }
+        }
         for (i, c) in items.iter().enumerate() {
-            let at = vec2((i % cols) as f32, (i / cols) as f32) * (cell + 4.0);
+            let at = vec2((i % cols) as f32, (i / cols) as f32) * (cell + 4.0) + vec2(0.0, top);
             let r = crate::widgets::flip_rect(rtl, rect, Rect::from_min_size(rect.min + vec2(pad, pad) + at, vec2(cell, cell)));
             let resp = ui.interact(r, ui.scope_id().with(("opt", g.key, i)), Sense::click()).on_hover_text(tr(c.label));
             a11y::menu_item(&resp, tr(c.label), "", Some(c.on));
@@ -852,15 +1022,23 @@ fn options_flyout(app: &mut FigApp, ui: &mut Ui, g: &Group, anchor: Rect, bottom
             }
             crate::board_bar::paint_choice(ui.painter(), r.shrink(5.0), &c.mark, t.menu_text);
             if resp.clicked() {
-                chosen = Some((c.tool.unwrap_or(tool), c.params.clone()));
+                chosen = Some(match c.run {
+                    Some(cmd) => (cmd.to_string(), c.params.clone()),
+                    None => (format!("tool.{}", c.tool.unwrap_or(tool).id()), c.params.clone()),
+                });
             }
         }
     });
     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         app.ui.tool_flyout = None;
     }
-    if let Some((tool, params)) = chosen {
-        app.run(&format!("tool.{}", tool.id()), params);
+    if let Some((cmd, params)) = chosen {
+        app.run(&cmd, params);
+        app.ui.tool_flyout = None;
+    }
+    // A sticker dragged out of the flyout is placed where it was let go.
+    if let Some(params) = dropped {
+        app.run("board.sticker", params);
         app.ui.tool_flyout = None;
     }
 }
@@ -943,14 +1121,33 @@ mod tests {
     fn pill_never_outgrows_a_phone_canvas() {
         let full = main_width(GROUPS, false);
         let phone = Rect::from_min_size(pos2(0.0, 0.0), vec2(375.0, 700.0));
-        let pill = pill_rect(phone, full);
+        let pill = pill_rect(phone, phone, full);
         assert!(pill.width() <= phone.width() - 16.0 && pill.min.x >= 8.0 && pill.max.x <= phone.max.x - 8.0, "{pill:?}");
         // Narrower than its items, so it scrolls under a drag or the wheel (#1209).
         assert!(full > pill.width(), "{full} in {}", pill.width());
         // A desktop canvas keeps the full width, and a degenerate one doesn't go negative.
         let wide = Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 800.0));
-        assert_eq!(pill_rect(wide, full).width(), full);
-        assert_eq!(pill_rect(Rect::from_min_size(pos2(0.0, 0.0), vec2(4.0, 4.0)), full).width(), 0.0);
+        assert_eq!(pill_rect(wide, wide, full).width(), full);
+        let tiny = Rect::from_min_size(pos2(0.0, 0.0), vec2(4.0, 4.0));
+        assert_eq!(pill_rect(tiny, tiny, full).width(), 0.0);
+    }
+
+    /// A canvas narrower than the pill between two sidebars doesn't shrink it: it reaches over
+    /// them, centred on the canvas, and is moved along only as far as keeps it inside the window.
+    #[test]
+    fn the_pill_reaches_over_the_sidebars() {
+        let full = main_width(GROUPS, false);
+        let window = Rect::from_min_size(pos2(0.0, 0.0), vec2(full + 100.0, 800.0));
+        let between = Rect::from_x_y_ranges(300.0..=full - 100.0, 40.0..=800.0);
+        assert!(between.width() < full, "the canvas is narrower than the pill");
+        let pill = pill_rect(between, window, full);
+        assert_eq!(pill.width(), full, "full width over the sidebars");
+        assert!(pill.min.x < between.min.x && pill.max.x > between.max.x, "{pill:?} over both sides of {between:?}");
+        assert!(window.shrink(8.0).x_range().contains(pill.min.x) && window.shrink(8.0).x_range().contains(pill.max.x), "{pill:?} inside the window");
+        // A canvas off to one side: the pill moves in rather than leaving the window.
+        let off = Rect::from_x_y_ranges(window.max.x - 200.0..=window.max.x, 40.0..=800.0);
+        let pill = pill_rect(off, window, full);
+        assert!(pill.max.x <= window.max.x - 8.0 && pill.center().x < off.center().x, "{pill:?}");
     }
 
     /// The width the pill asks for is the width its items take — the groups, Actions and the end (the mode switcher, or a board's two buttons), PAD in from either end and one
@@ -959,7 +1156,7 @@ mod tests {
     fn the_pill_is_as_wide_as_its_items() {
         let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 800.0));
         for (groups, board) in [(GROUPS, false), (DEV_GROUPS, false), (BOARD_GROUPS, true)] {
-            let pill = pill_rect(canvas, main_width(groups, board));
+            let pill = pill_rect(canvas, canvas, main_width(groups, board));
             let mut x = pill.min.x + PAD;
             for g in groups {
                 x += TOOL_CELL + if g.has_flyout() { FLYOUT_GAP + FLYOUT_W } else { 0.0 } + GAP;
@@ -990,6 +1187,19 @@ mod tests {
                 Shape::LineSegment { stroke, .. } => Some(stroke.width),
                 Shape::Path(p) => Some(p.stroke.width),
                 Shape::Rect(r) => Some(r.stroke.width),
+                Shape::Mesh(mesh) => {
+                    // Rounded strokes have four vertices across the strip. At the first
+                    // full section the two antialias fringes span one pixel each.
+                    let (inner, outer) = mesh
+                        .vertices
+                        .chunks_exact(4)
+                        .map(|v| (v[1].pos.distance(v[2].pos), v[0].pos.distance(v[3].pos)))
+                        .find(|(inner, outer)| (outer - inner - 2.0 / ppp).abs() < 0.0001)
+                        .expect("full stroke cross section");
+                    // Discard floating-point noise from measuring the painted vertices.
+                    let width = (inner + outer) * 0.5;
+                    Some((width * 10_000.0).round() / 10_000.0)
+                }
                 _ => None,
             })
             .filter(|w| *w > 0.0)
@@ -998,15 +1208,19 @@ mod tests {
         w
     }
 
-    /// The flyout carets and the marks beside them draw with one stroke width (#737), and the
-    /// mode switcher's marks are the tool marks' size (#738).
+    /// The tool marks, their flyout carets and the smaller mode marks share one stroke
+    /// width at the sizes the toolbar actually uses (#737, #738).
     #[test]
     fn toolbar_marks_share_one_stroke_width() {
-        for ppp in [1.0, 1.5, 2.0] {
+        // At 1.75×, rounding to whole pixels gave the caret one pixel and the tool two.
+        for ppp in [1.0, 1.5, 1.75, 2.0] {
             let mark = widths(ppp, Icon::Rectangle, GLYPH);
             assert_eq!(mark.len(), 1, "one width at {ppp}×: {mark:?}");
             assert_eq!(widths(ppp, Icon::Chevron, CARET), mark, "caret at {ppp}×");
             assert_eq!(widths(ppp, Icon::Code, GLYPH), mark, "mode mark at {ppp}×");
+            for icon in [Icon::Draw, Icon::Design, Icon::Prototype, Icon::Timer, Icon::Code] {
+                assert_eq!(widths(ppp, icon, MODE_GLYPH), mark, "{icon:?} at {ppp}×");
+            }
             for icon in [Icon::Frame, Icon::Text, Icon::Annotate] {
                 assert_eq!(widths(ppp, icon, GLYPH), mark, "{icon:?} at {ppp}×");
             }

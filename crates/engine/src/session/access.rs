@@ -6,6 +6,8 @@ pub struct Forward {
     target: u64,
     shown: Option<u64>,
     selection_revision: u64,
+    /// [`Session::behind_front`] before the call, for a call inside another.
+    behind_front: bool,
 }
 
 impl Session {
@@ -15,6 +17,11 @@ impl Session {
             command,
             "file.new" | "file.open" | "file.reopenClosed" | "doc.switch" | "doc.nextTab" | "doc.previousTab" | "proto.present" | "proto.preview"
         )
+    }
+
+    /// The file in front (a branch tab: its main file) is one its page keeps ([`DocState::hosted`]).
+    pub fn front_is_hosted(&self) -> bool {
+        self.docs.get(crate::branches::file_tab(self)).is_some_and(|d| d.hosted)
     }
 
     /// Lets the UI distinguish explicit file selection from temporary request routing.
@@ -42,7 +49,8 @@ impl Session {
                 let id = t.parse::<u64>().ok().filter(|_| t.bytes().all(|b| b.is_ascii_digit()));
                 id.and_then(|id| self.docs.iter().find(|d| d.uid == id))
             }
-            Value::String(p) => self.docs.iter().find(|d| d.path.as_deref() == Some(p.as_str())),
+            // Compared as paths, so on Windows `C:/a/b` and `C:\a\b` name the same open file.
+            Value::String(p) => self.docs.iter().find(|d| d.path.as_deref().is_some_and(|own| std::path::Path::new(own) == std::path::Path::new(p))),
             _ => None,
         };
         found.map(|d| d.uid).ok_or_else(|| {
@@ -58,12 +66,15 @@ impl Session {
         if let Some(i) = self.docs.iter().position(|d| d.uid == uid) {
             self.active = i;
         }
-        Ok(Forward { target: uid, shown, selection_revision: self.document_selection_revision })
+        let behind_front = self.behind_front;
+        self.behind_front = behind_front || shown.is_some_and(|s| s != uid);
+        Ok(Forward { target: uid, shown, selection_revision: self.document_selection_revision, behind_front })
     }
 
     /// Bring back the tab that was in front before [`Session::bring_forward`], unless the request
     /// itself moved the front to another open file (`file.open`, `doc.switch`…), as it would have.
     pub fn put_back(&mut self, f: Forward) {
+        self.behind_front = f.behind_front;
         let selected = self.document_selection_revision != f.selection_revision;
         let moved = selected || (self.docs.iter().any(|d| d.uid == f.target) && self.ds().ok().map(|d| d.uid) != Some(f.target));
         if let Some(i) = f.shown.and_then(|u| self.docs.iter().position(|d| d.uid == u)).filter(|_| !moved) {
@@ -99,7 +110,7 @@ impl Session {
         ds.revision += 1;
         // A table cell picked with a click lasts only while the selection stays put.
         if moved {
-            self.tool.table_cell = None;
+            self.tool.table_pick = Default::default();
             // Selecting something else on the canvas (no command runs) ends the way back too.
             self.drop_return_point_on_reselect();
         }

@@ -3335,6 +3335,11 @@ impl LayerImport<'_, '_> {
         if matches!(typ, "rect" | "circle" | "path" | "bool") {
             fills = self.svg_fills(v, typ, abs, geometry, fills);
         }
+        if typ == "frame" && v.get("hideFillOnExport").and_then(Value::as_bool) == Some(true) {
+            for fill in &mut fills {
+                fill.show_in_export = false;
+            }
+        }
         fills
     }
 

@@ -6,53 +6,19 @@ use serde_json::{Value, json};
 
 use super::edit::{roots, z_sorted};
 use super::{CommandSpec, ok};
-use crate::params::{boolean, get, num, num_or, req_id, req_num, req_targets, string};
+use crate::params::{boolean, get, id_of, num, num_or, req_id, req_num, req_targets, string};
 use crate::{Result, Session, bad, spec};
+
+const ALIGN_PARAMS: &str = "{ids?, perParent? (each layer to its own parent frame, as Shift with the align buttons)} (in vector edit mode without ids: the selected points, and nothing moves with none selected)";
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        spec!(
-            "align.left",
-            "Align left",
-            "{ids?} (in vector edit mode without ids: the selected points, and nothing moves with none selected)",
-            true,
-            |s, p| align(s, p, Al::Left)
-        ),
-        spec!(
-            "align.hcenter",
-            "Align horizontal centers",
-            "{ids?} (in vector edit mode without ids: the selected points, and nothing moves with none selected)",
-            true,
-            |s, p| align(s, p, Al::HCenter)
-        ),
-        spec!(
-            "align.right",
-            "Align right",
-            "{ids?} (in vector edit mode without ids: the selected points, and nothing moves with none selected)",
-            true,
-            |s, p| align(s, p, Al::Right)
-        ),
-        spec!(
-            "align.top",
-            "Align top",
-            "{ids?} (in vector edit mode without ids: the selected points, and nothing moves with none selected)",
-            true,
-            |s, p| align(s, p, Al::Top)
-        ),
-        spec!(
-            "align.vcenter",
-            "Align vertical centers",
-            "{ids?} (in vector edit mode without ids: the selected points, and nothing moves with none selected)",
-            true,
-            |s, p| align(s, p, Al::VCenter)
-        ),
-        spec!(
-            "align.bottom",
-            "Align bottom",
-            "{ids?} (in vector edit mode without ids: the selected points, and nothing moves with none selected)",
-            true,
-            |s, p| align(s, p, Al::Bottom)
-        ),
+        spec!("align.left", "Align left", ALIGN_PARAMS, true, |s, p| align(s, p, Al::Left)),
+        spec!("align.hcenter", "Align horizontal centers", ALIGN_PARAMS, true, |s, p| align(s, p, Al::HCenter)),
+        spec!("align.right", "Align right", ALIGN_PARAMS, true, |s, p| align(s, p, Al::Right)),
+        spec!("align.top", "Align top", ALIGN_PARAMS, true, |s, p| align(s, p, Al::Top)),
+        spec!("align.vcenter", "Align vertical centers", ALIGN_PARAMS, true, |s, p| align(s, p, Al::VCenter)),
+        spec!("align.bottom", "Align bottom", ALIGN_PARAMS, true, |s, p| align(s, p, Al::Bottom)),
         spec!(
             "distribute.horizontal",
             "Distribute horizontal spacing",
@@ -70,7 +36,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "arrange.spacing",
             "Spacing",
-            "{ids?, horizontal?, vertical?, fromGesture?} (page units; fromGesture uses the interaction snapshot)",
+            "{ids?, horizontal?, vertical?, between?, fromGesture?} (page units; between [before, after] sets the gap between two neighbouring layers only, keeping the others; fromGesture uses the interaction snapshot)",
             true,
             spacing
         ),
@@ -104,8 +70,12 @@ pub fn specs() -> Vec<CommandSpec> {
             let (dx, dy) = (num_or(p, "dx", 0.0), num_or(p, "dy", 0.0));
             let ids = req_targets("transform.move", s, p)?;
             let doc = s.doc_mut()?;
-            for i in roots(doc, &ids) {
+            let ids = roots(doc, &ids);
+            for &i in &ids {
                 move_world(doc, i, dx, dy)?;
+            }
+            if (dx, dy) != (0.0, 0.0) {
+                crate::board::stack_drops(doc, &ids, &ids);
             }
             ok()
         }),
@@ -228,15 +198,18 @@ fn in_auto_layout_flow(doc: &Document, id: NodeId) -> bool {
 fn align_target(doc: &Document, roots: &[NodeId]) -> Option<Rect> {
     match roots {
         [] => None,
-        [id] => {
-            let parent = doc.node(*id)?.parent.filter(|pp| !doc.node(*pp).is_some_and(Node::is_page))?;
-            if in_auto_layout_flow(doc, *id) {
-                return None;
-            }
-            Some(doc.world_bounds(parent).unwrap_or_default())
-        }
+        [id] => parent_target(doc, *id),
         _ => Some(doc.bounds_of(roots).unwrap_or_default()),
     }
+}
+
+/// The frame `id` aligns to on its own: its parent, unless that is the page or places it by auto layout.
+fn parent_target(doc: &Document, id: NodeId) -> Option<Rect> {
+    let parent = doc.node(id)?.parent.filter(|pp| !doc.node(*pp).is_some_and(Node::is_page))?;
+    if in_auto_layout_flow(doc, id) {
+        return None;
+    }
+    Some(doc.world_bounds(parent).unwrap_or_default())
 }
 
 fn align(s: &mut Session, p: &Value, a: Al) -> Result<Value> {
@@ -255,8 +228,14 @@ fn align(s: &mut Session, p: &Value, a: Al) -> Result<Value> {
     let ids = req_targets("align", s, p)?;
     let doc = s.doc_mut()?;
     let ids = roots(doc, &ids);
-    let Some(target) = align_target(doc, &ids) else { return ok() };
-    for i in ids {
+    // Targets are taken before anything moves: moving a layer resizes a group around it.
+    let targets: Vec<(NodeId, Rect)> = if boolean(p, "perParent") == Some(true) {
+        ids.iter().filter_map(|&i| Some((i, parent_target(doc, i)?))).collect()
+    } else {
+        let Some(target) = align_target(doc, &ids) else { return ok() };
+        ids.iter().map(|&i| (i, target)).collect()
+    };
+    for (i, target) in targets {
         let Some(b) = doc.world_bounds(i) else { continue };
         let (dx, dy) = match a {
             Al::Left => (target.x0 - b.x0, 0.0),
@@ -527,6 +506,9 @@ pub fn scale_node(doc: &mut Document, id: NodeId, k: f64) -> Result<()> {
                 && img.scale_mode == figcraft_color::ImageScaleMode::Tile
             {
                 img.scale *= k;
+                // The grid's start scales too; its axes turn as they did.
+                img.tile_transform[4] *= k;
+                img.tile_transform[5] *= k;
             }
         }
     };
@@ -781,6 +763,23 @@ fn spacing(s: &mut Session, p: &Value) -> Result<Value> {
     let ds = s.ds()?;
     let base = ds.interaction.as_ref().filter(|_| boolean(p, "fromGesture") == Some(true)).map(|i| i.doc.clone()).unwrap_or_else(|| ds.doc.clone());
     let layout = crate::selection_spacing::selection_spacing(&base, &ids);
+    // One gap between two neighbouring layers, the others kept, instead of every gap made one.
+    let between = match get(p, "between") {
+        None => None,
+        Some(v) => {
+            // Exactly two entries, each a layer id: a malformed entry is refused, not skipped.
+            match v.as_array().map(Vec::as_slice) {
+                Some([before, after]) => match (id_of(before), id_of(after)) {
+                    (Some(before), Some(after)) => Some((before, after)),
+                    _ => return Err(bad("arrange.spacing", "`between` takes two layer ids")),
+                },
+                _ => return Err(bad("arrange.spacing", "`between` takes two layer ids")),
+            }
+        }
+    };
+    if between.is_some() && get(p, "horizontal").is_some() == get(p, "vertical").is_some() {
+        return Err(bad("arrange.spacing", "`between` takes one of horizontal or vertical"));
+    }
     let mut offsets = std::collections::BTreeMap::<NodeId, (Option<f64>, Option<f64>)>::new();
     let mut any = false;
     for (key, axis, vertical) in [("horizontal", &layout.horizontal, false), ("vertical", &layout.vertical, true)] {
@@ -791,9 +790,14 @@ fn spacing(s: &mut Session, p: &Value) -> Result<Value> {
         if value.abs() > 1_000_000.0 {
             return Err(bad("arrange.spacing", "spacing out of range"));
         }
-        let axis = axis.as_ref().ok_or_else(|| bad("arrange.spacing", "selection has no spacing on this axis"))?;
+        let moves = match &between {
+            Some((before, after)) => {
+                crate::selection_spacing::gap_offsets(&base, &ids, vertical, *before, *after, value).map_err(|e| bad("arrange.spacing", e))?
+            }
+            None => axis.as_ref().ok_or_else(|| bad("arrange.spacing", "selection has no spacing on this axis"))?.offsets(value),
+        };
         any = true;
-        for (id, delta) in axis.offsets(value) {
+        for (id, delta) in moves {
             if !delta.is_finite() {
                 return Err(bad("arrange.spacing", "non-finite spacing result"));
             }

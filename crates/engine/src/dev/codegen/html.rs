@@ -7,7 +7,7 @@ use super::{CodeLang, Ctx, Document, LayoutMode, Node, NodeId, NodeKind, Param, 
 
 /// A word for the node's kind, naming layers whose name transliterates to nothing ("###" →
 /// `.text`, `.frame`), instead of the anonymous `layer-`.
-fn kind_word(n: &Node) -> &str {
+pub(crate) fn kind_word(n: &Node) -> &str {
     match &n.kind {
         NodeKind::Page { .. } => "page",
         NodeKind::Frame => "frame",
@@ -161,6 +161,8 @@ pub(crate) struct Markup<'c, 'a> {
     pub rules: Vec<(String, String, String)>,
     /// Each layer's path and what CSS can't draw of it (see `left_out`), so variants can say it.
     pub left_out: Vec<(String, String)>,
+    /// The class each written layer got, in the order they were written.
+    pub classes: Vec<(NodeId, String)>,
     /// Instances as their own (overridden) layers instead of component calls, except those
     /// connected to code (page code).
     pub inline: bool,
@@ -226,6 +228,7 @@ impl<'c, 'a> Markup<'c, 'a> {
             class_prefix: None,
             rules: Vec::new(),
             left_out: Vec::new(),
+            classes: Vec::new(),
             inline: false,
             fluid: false,
             fluid_leaves: f64::INFINITY,
@@ -400,6 +403,7 @@ impl<'c, 'a> Markup<'c, 'a> {
                 }
             }
         };
+        self.classes.push((n.id, class.clone()));
         let pad = self.pad(depth);
         let attr = if self.lang == CodeLang::React { "className" } else { "class" };
         // How it sits in its parent: in the flex flow, or placed at its position.

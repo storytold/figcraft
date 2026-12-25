@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use super::{
     Access, Action, AdminReply, BLOCKED, Change, Entry, FILES, FileInfo, FileRow, HostInfo, Instant, IpAddr, KEY_ONLY, LINKS, LOG, LOG_HEADER,
     MAX_BLOCKED, MAX_OWNED, MAX_PARKED, MAX_PARKED_BYTES, MAX_REPORTS, META, Meta, NewLink, OpenFile, OwnedFile, PARK_FOR, Parked, REPORTS, Replica,
@@ -8,6 +10,10 @@ use super::{
 impl Store {
     /// Keep a document (its snapshot) as a new file with an edit link and a view link.
     pub fn publish(&mut self, name: &str, snapshot: &[Change]) -> Result<(FileInfo, NewLink, NewLink), String> {
+        self.publish_snapshot(name, Cow::Borrowed(snapshot))
+    }
+
+    pub(super) fn publish_snapshot(&mut self, name: &str, snapshot: Cow<'_, [Change]>) -> Result<(FileInfo, NewLink, NewLink), String> {
         self.keep(name, snapshot, None, false, &|_| Ok(())).map(|(info, edit, view, _)| (info, edit, view))
     }
 
@@ -18,7 +24,7 @@ impl Store {
         if !self.cfg.hosting.team_publish {
             return Err(KEY_ONLY.into());
         }
-        let (info, edit, view, owner) = self.keep(name, snapshot, None, true, &|_| Ok(()))?;
+        let (info, edit, view, owner) = self.keep(name, Cow::Borrowed(snapshot), None, true, &|_| Ok(()))?;
         Ok((info, edit, view, owner.unwrap_or_default()))
     }
 
@@ -82,7 +88,7 @@ impl Store {
             }
             Ok(())
         };
-        let (info, edit, view, owner) = self.keep(name, snapshot, Some(ip), false, &fits)?;
+        let (info, edit, view, owner) = self.keep(name, Cow::Borrowed(snapshot), Some(ip), false, &fits)?;
         Ok((info, edit, view, owner.unwrap_or_default()))
     }
 
@@ -92,7 +98,7 @@ impl Store {
     fn keep(
         &mut self,
         name: &str,
-        snapshot: &[Change],
+        snapshot: Cow<'_, [Change]>,
         ip: Option<IpAddr>,
         team: bool,
         fits: &dyn Fn(u64) -> Result<(), String>,
@@ -103,11 +109,11 @@ impl Store {
         if let Some(why) = self.low_disk() {
             return Err(why);
         }
-        let replica = Replica::from_snapshot(snapshot.to_vec()).map_err(|e| format!("the file couldn't be read: {e}"))?;
+        let replica = Replica::from_snapshot(snapshot.into_owned()).map_err(|e| format!("the file couldn't be read: {e}"))?;
         if replica.document().node_count() > self.cfg.core.max_nodes {
             return Err(format!("the file has more than {} layers", self.cfg.core.max_nodes));
         }
-        let mut doc = replica.document().clone();
+        let mut doc = replica.into_document();
         // The name the file keeps, whichever one it comes from, is cleaned.
         let name = match clean_name(name) {
             n if n.is_empty() => clean_name(&doc.name),
@@ -116,7 +122,9 @@ impl Store {
         doc.name = name.clone();
         let server = Server::new(doc, "", self.cfg.core);
         let state = server.state().map_err(|e| e.to_string())?;
+        drop(server);
         let bytes = disk::encode_snapshot(1, &state)?;
+        drop(state);
         if bytes.len() as u64 > self.cfg.max_file_bytes {
             return Err(format!("the file is {} MiB; this server keeps files up to {} MiB", bytes.len() >> 20, self.cfg.max_file_bytes >> 20));
         }
@@ -225,12 +233,7 @@ impl Store {
     pub fn sweep(&mut self) -> Vec<String> {
         let t = now();
         self.next_sweep = t.saturating_add(SWEEP_EVERY);
-        // Files kept loaded after everyone left let go once their time is up.
-        for e in self.files.values_mut() {
-            if e.parked.as_ref().is_some_and(|p| p.at.elapsed() > PARK_FOR) {
-                e.parked = None;
-            }
-        }
+        self.unpark_due();
         let due: Vec<String> =
             self.files.iter().filter(|(_, e)| e.log.is_none() && self.expires(&e.meta).is_some_and(|x| x <= t)).map(|(id, _)| id.clone()).collect();
         for id in &due {
@@ -296,6 +299,7 @@ impl Store {
     pub(super) fn park(&mut self, file: &str, server: Server, log: super::Log) {
         let size = self.bytes(file);
         if size > MAX_PARKED_BYTES {
+            log::info!("event=unloaded file={file} reason=too_large");
             return;
         }
         let mut parked: Vec<(String, Instant, u64)> =
@@ -309,6 +313,7 @@ impl Store {
             }
             if let Some(e) = self.files.get_mut(id) {
                 e.parked = None;
+                log::info!("event=unloaded file={id} reason=room");
             }
             n -= 1;
             held = held.saturating_sub(*b);
@@ -321,7 +326,40 @@ impl Store {
     /// `file`'s session as it was left, while it is still kept loaded ([`PARK_FOR`]).
     pub(super) fn unpark(&mut self, file: &str) -> Option<(Server, super::Log)> {
         let p = self.files.get_mut(file)?.parked.take()?;
-        (p.at.elapsed() <= PARK_FOR).then_some((p.server, p.log))
+        if p.at.elapsed() >= PARK_FOR {
+            log::info!("event=unloaded file={file} reason=idle");
+            return None;
+        }
+        Some((p.server, p.log))
+    }
+
+    /// When the next file kept loaded after everyone left is let go ([`PARK_FOR`]).
+    pub(super) fn unpark_at(&self) -> Option<Instant> {
+        self.files.values().filter_map(|e| e.parked.as_ref()).map(|p| p.at + PARK_FOR).min()
+    }
+
+    /// Let go of the files kept loaded whose time is up: their memory goes back.
+    pub(super) fn unpark_due(&mut self) {
+        for (id, e) in &mut self.files {
+            if e.parked.as_ref().is_some_and(|p| p.at.elapsed() >= PARK_FOR) {
+                e.parked = None;
+                log::info!("event=unloaded file={id} reason=idle");
+            }
+        }
+    }
+
+    /// How many files are kept loaded after everyone left (tests).
+    #[cfg(test)]
+    pub fn parked(&self) -> usize {
+        self.files.values().filter(|e| e.parked.is_some()).count()
+    }
+
+    /// Make the files kept loaded look left `by` longer ago (tests: their time up without waiting).
+    #[cfg(test)]
+    pub fn age_parked(&mut self, by: std::time::Duration) {
+        for p in self.files.values_mut().filter_map(|e| e.parked.as_mut()) {
+            p.at = p.at.checked_sub(by).unwrap_or(p.at);
+        }
     }
 
     /// What the server says about its hosting (with `file`'s expiry).

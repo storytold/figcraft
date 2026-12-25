@@ -4,7 +4,8 @@
 //! Keys are the English text as written in the code: `tr("Fill")`,
 //! `trf("Delete {name}", &[("name", &name)])`, `trn("{n} layers", count)`. A key a catalog lacks
 //! shows its English text, so the UI never shows a raw key. Command labels are looked up by command
-//! id ([`command`]): ids, the CLI, MCP and the control channel stay English.
+//! id ([`command`]), and the engine's refusals by their stable key ([`engine_error`]): ids, the CLI,
+//! MCP and the control channel stay English.
 
 use std::borrow::Cow;
 use std::fmt::Display;
@@ -51,6 +52,7 @@ struct Tables {
     ui: Vec<(&'static str, Text)>,
     commands: Vec<(&'static str, Text)>,
     menu: Vec<(&'static str, Text)>,
+    engine: Vec<(&'static str, Text)>,
 }
 
 impl Lang {
@@ -70,6 +72,11 @@ impl Lang {
         &self.tables().menu
     }
 
+    /// The engine's refusals by stable key ([`figcraft_engine::MESSAGES`]), sorted.
+    pub fn engine(&'static self) -> &'static [(&'static str, Text)] {
+        &self.tables().engine
+    }
+
     fn tables(&'static self) -> &'static Tables {
         self.tables.get_or_init(|| {
             unpack(self.packed, self.unpacked_len).unwrap_or_else(|| {
@@ -80,14 +87,14 @@ impl Lang {
     }
 }
 
-/// Decode a packed catalog: a whole Brotli stream of exactly `len` bytes, then three tables of
+/// Decode a packed catalog: a whole Brotli stream of exactly `len` bytes, then four tables of
 /// rows (see build.rs `table`). The text lives as long as the program, like the baked-in strings
 /// it replaces.
 fn unpack(packed: &[u8], len: usize) -> Option<Tables> {
     let raw = crate::packed::unpack(packed, len)?;
     let raw: &'static [u8] = Vec::leak(raw);
     let mut at = 0;
-    let mut tables = [Vec::new(), Vec::new(), Vec::new()];
+    let mut tables = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     for rows in &mut tables {
         let count = u32_at(raw, &mut at)?;
         for _ in 0..count {
@@ -106,8 +113,8 @@ fn unpack(packed: &[u8], len: usize) -> Option<Tables> {
             rows.push((key, text));
         }
     }
-    let [ui, commands, menu] = tables;
-    (at == raw.len()).then_some(Tables { ui, commands, menu })
+    let [ui, commands, menu, engine] = tables;
+    (at == raw.len()).then_some(Tables { ui, commands, menu, engine })
 }
 
 fn u32_at(raw: &[u8], at: &mut usize) -> Option<u32> {
@@ -268,7 +275,12 @@ pub fn tr(key: &str) -> &str {
 /// [`tr`] for text that comes from data and may have no catalog entry (an importer's notes, say):
 /// `None` when the catalog doesn't have it.
 pub fn try_tr(key: &str) -> Option<&str> {
-    match lookup(CURRENT.load(Ordering::Relaxed), key)? {
+    try_tr_in(CURRENT.load(Ordering::Relaxed), key)
+}
+
+/// [`try_tr`] in language `lang`.
+fn try_tr_in(lang: usize, key: &str) -> Option<&'static str> {
+    match lookup(lang, key)? {
         Text::Plain(s) | Text::Plural(Forms { other: s, .. }) => Some(s),
     }
 }
@@ -314,7 +326,7 @@ fn decimal_in(lang: usize, key: &str, n: f64, decimals: usize, args: &[(&str, &d
 /// Pick a plural using the catalog that supplies the text: an English fallback keeps English's
 /// rule, even when the selected language is Russian.
 fn counted(lang: usize, key: &str, n: usize) -> &str {
-    counted_by(lang, key, |code| plural(code, n))
+    counted_by(lang, key, |code| plural(code, n as u64))
 }
 
 /// [`counted`] with the plural category `rule` gives for the supplying catalog's language code.
@@ -343,7 +355,7 @@ enum Plural {
 }
 
 /// CLDR integer rules. Existing one/other catalogs may omit the extra forms.
-fn plural(code: &str, n: usize) -> Plural {
+fn plural(code: &str, n: u64) -> Plural {
     match code {
         "cs" if n == 1 => Plural::One,
         "cs" if (2..=4).contains(&n) => Plural::Few,
@@ -356,6 +368,7 @@ fn plural(code: &str, n: usize) -> Plural {
         "bs" if (2..=4).contains(&(n % 10)) && !(12..=14).contains(&(n % 100)) => Plural::Few,
         "bs" => Plural::Other,
         "ja" | "ko" | "th" | "zh-Hans" | "zh-Hant" | "vi" => Plural::Other,
+        "fr" | "es" | "es-419" | "pt-BR" if n != 0 && n.is_multiple_of(1_000_000) => Plural::Many,
         "fr" | "pt-BR" | "hi" if n <= 1 => Plural::One,
         _ if n == 1 => Plural::One,
         _ => Plural::Other,
@@ -397,13 +410,13 @@ impl Decimal {
 }
 
 /// CLDR rules for a count written with `v` fraction digits (operands as in [`Decimal`]). Without a
-/// fraction it is [`plural`]'s integer rule. With one: Czech takes `many`; Bosnian picks by the
-/// fraction digits (1.1 one, 1.2 few, 1.5 other); French and Brazilian Portuguese take `one` below
-/// 2; Hindi, Bengali and Hebrew take `one` below 1; everything else, Russian and Polish included,
-/// takes `other`.
+/// fraction it is [`plural`]'s integer rule, whole millions taking French, Spanish and Portuguese
+/// `many`. With one: Czech takes `many`; Bosnian picks by the fraction digits (1.1 one, 1.2 few,
+/// 1.5 other); French and Brazilian Portuguese take `one` below 2; Hindi, Bengali and Hebrew take
+/// `one` below 1; everything else, Russian and Polish included, takes `other`.
 fn decimal_plural(code: &str, i: u64, v: usize, f: u64) -> Plural {
     if v == 0 {
-        return plural(code, usize::try_from(i).unwrap_or(usize::MAX));
+        return plural(code, i);
     }
     match code {
         "cs" => Plural::Many,
@@ -415,15 +428,15 @@ fn decimal_plural(code: &str, i: u64, v: usize, f: u64) -> Plural {
     }
 }
 
-// CLDR's million-count "many" in French, Spanish and Portuguese still reads their existing
-// "other" wording. Czech supplies separate few forms; Russian and Polish supply few/many forms;
+// French, Spanish (es-419 too) and Brazilian Portuguese take CLDR's `many` for whole millions
+// (1,000,000, 2,000,000; not 1,000,001), where their catalogs write "{n} de …". Czech supplies separate few forms; Russian and Polish supply few/many forms;
 // Bosnian takes Russian's one and few and reads "other" for the rest (CLDR has no "many" there).
 
 /// Whether count `n` takes the "one" form: 0 and 1 in French, Brazilian Portuguese and Hindi, never in
 /// Japanese, Korean, Thai, Chinese and Vietnamese (no plural forms: always "other"), 1 elsewhere (CLDR's integer rules).
 #[cfg(test)]
 fn plural_one(lang: usize, n: usize) -> bool {
-    plural(LANGS.get(lang).map_or("en", |l| l.code), n) == Plural::One
+    plural(LANGS.get(lang).map_or("en", |l| l.code), n as u64) == Plural::One
 }
 
 /// Replace each `{name}` in `text` with its argument, in one pass (an argument's own braces stay).
@@ -451,6 +464,50 @@ fn fill(text: &str, args: &[(&str, &dyn Display)]) -> String {
     out.push_str(rest);
     out
 }
+
+/// An engine error as the UI shows it (a toast): a refusal with a stable key
+/// ([`EngineError::refusal`](figcraft_engine::EngineError::refusal)) in the current language, its
+/// command id and batch step kept; any other error, and a key no catalog translates, reads the
+/// engine's English. What the CLI, MCP and the control channel return stays `e.to_string()`.
+pub fn engine_error(e: &figcraft_engine::EngineError) -> String {
+    engine_error_in(CURRENT.load(Ordering::Relaxed), e)
+}
+
+/// [`engine_error`] in language `lang`.
+fn engine_error_in(lang: usize, e: &figcraft_engine::EngineError) -> String {
+    let Some(r) = e.refusal() else { return e.to_string() };
+    let tr = |key| try_tr_in(lang, key).unwrap_or(key);
+    let why = reason_in(lang, r.key).unwrap_or(r.english);
+    let [refused, at_step] = ENGINE_FRAMES;
+    let why = match r.step {
+        Some(step) => fill(tr(at_step), &[("step", &step), ("why", &why)]),
+        None => why.to_string(),
+    };
+    fill(tr(refused), &[("command", &r.command), ("why", &why)])
+}
+
+/// A refusal's reason on its own (the engine's English `english`, a read-only file's reason say)
+/// in the current language: by its stable key in [`figcraft_engine::MESSAGES`], else `english`.
+pub fn engine_reason(english: &str) -> &str {
+    engine_reason_in(CURRENT.load(Ordering::Relaxed), english)
+}
+
+/// [`engine_reason`] in language `lang`.
+fn engine_reason_in(lang: usize, english: &str) -> &str {
+    let key = figcraft_engine::MESSAGES.iter().find(|(_, e)| *e == english).map(|(k, _)| *k);
+    key.and_then(|k| reason_in(lang, k)).unwrap_or(english)
+}
+
+/// The `[engine]` text of refusal key `key` in language `lang` (or the catalog it overlays).
+fn reason_in(lang: usize, key: &str) -> Option<&'static str> {
+    match chain(lang).find_map(|l| find(l.engine(), key))? {
+        Text::Plain(s) | Text::Plural(Forms { other: s, .. }) => Some(s),
+    }
+}
+
+/// The UI keys [`engine_error`] puts a refusal's reason in, worded as the engine's English
+/// ([`EngineError::Disabled`](figcraft_engine::EngineError::Disabled) and its batch step).
+const ENGINE_FRAMES: [&str; 2] = ["command `{command}` is not available right now: {why}", "step {step}: {why}"];
 
 /// A command's label in the current language: the catalog's by command id, else `english` (the
 /// engine's label).

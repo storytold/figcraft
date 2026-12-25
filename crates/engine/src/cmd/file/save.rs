@@ -3,7 +3,20 @@ use super::load::{ext, file_stem, write};
 use super::open::remember;
 use super::*;
 
-/// Thumbnail PNG of the chosen frame, or the first page's content (file browsers / home screen).
+/// Whether `id` can be the file's cover: a frame, or a section on a board.
+pub fn can_be_cover(doc: &Document, id: NodeId) -> bool {
+    doc.node(id).is_some_and(|n| n.kind.is_frame_like() || (doc.kind == FileKind::Board && matches!(n.kind, NodeKind::Section { .. })))
+}
+
+/// Whether this layer carries a custom cover marker belonging to it.
+pub fn is_chosen_cover(doc: &Document, id: NodeId) -> bool {
+    let Some(n) = doc.node(id) else { return false };
+    let Some(marker) = n.plugin_data.get("figcraft.thumbnail") else { return false };
+    // Copies have a different generation token. Older files marked frames with plain "true".
+    can_be_cover(doc, id) && (u128::from_str_radix(marker, 16) == Ok(n.guid.0) || (marker == "true" && n.kind.is_frame_like()))
+}
+
+/// Thumbnail PNG of the chosen cover ([`can_be_cover`]), or the first page's content (file browsers / home screen).
 pub fn thumbnail(doc: &Document) -> Option<Vec<u8>> {
     let render = |page, b: figcraft_geom::Rect, solo| {
         let scale = (400.0 / b.width().max(b.height()).max(1.0)).min(2.0);
@@ -19,8 +32,7 @@ pub fn thumbnail(doc: &Document) -> Option<Vec<u8>> {
     };
     doc.ids()
         .find_map(|id| {
-            let n = doc.node(id)?;
-            if !n.kind.is_frame_like() || n.plugin_data.get("figcraft.thumbnail").map(String::as_str) != Some("true") {
+            if !is_chosen_cover(doc, id) {
                 return None;
             }
             // Hidden library-store pages are not document pages.
@@ -50,6 +62,7 @@ pub fn file_bytes_at(ds: &DocState, path: &str) -> Result<Vec<u8>> {
 /// A document's file as it is at one moment, so the slow part of saving it (the thumbnail and the
 /// encoding) can run on another thread while editing goes on: [`encode`](Self::encode) there, then
 /// [`save`](Self::save) the bytes back on the session's thread.
+#[derive(Clone)]
 pub struct FileSnapshot {
     uid: u64,
     path: Option<String>,
@@ -76,6 +89,17 @@ impl FileSnapshot {
         }
     }
 
+    /// [`of`](Self::of) the document itself while a version shows in its place.
+    pub fn of_document_itself(ds: &DocState) -> Self {
+        Self { doc: ds.document_itself().clone(), page: ds.preview.as_ref().map_or(ds.page, |p| p.page), ..Self::of(ds) }
+    }
+
+    /// The snapshot with `branches` in place of the file's own: a branch tab's latest edits reach
+    /// the file only with the next command ([`crate::branches::current`]).
+    pub fn with_branches(self, branches: Vec<figcraft_format::Branch>) -> Self {
+        Self { branches, ..self }
+    }
+
     /// The uid of the tab the snapshot was taken of.
     pub fn uid(&self) -> u64 {
         self.uid
@@ -84,6 +108,20 @@ impl FileSnapshot {
     /// The file's bytes: content, thumbnail and version history.
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.encode_at(self.path.as_deref())
+    }
+
+    /// [`encode`](Self::encode) for a program that is stopping on an error: nothing is drawn or
+    /// measured, as that may be what failed, so the file has no thumbnail and its font record stays
+    /// as it was.
+    pub fn encode_without_thumbnail(&self) -> Result<Vec<u8>> {
+        let mut doc = (*self.doc).clone();
+        doc.current_page = Some(crate::cmd::page::opening_choice(&doc).unwrap_or(self.page));
+        figcraft_format::save_bytes_with_history(&doc, None, &self.versions, &self.branches).map_err(|e| EngineError::Other(e.to_string()))
+    }
+
+    /// The bytes of the file known before it is made ([`figcraft_format::known_size`]).
+    pub fn known_size(&self) -> u64 {
+        figcraft_format::known_size(&self.doc, &self.versions, &self.branches)
     }
 
     /// [`encode`](Self::encode) for the file at `path`: library links also say where their
@@ -98,8 +136,8 @@ impl FileSnapshot {
     /// relative to its folder, the faces its text is set in recorded) and its thumbnail.
     fn prepared(&self, path: Option<&str>) -> (Document, Option<Vec<u8>>) {
         let mut doc = (*self.doc).clone();
-        let opening = doc.pages.iter().copied().find(|&p| matches!(doc.get(p).map(|n| &n.kind), Ok(NodeKind::Page { opening: true, .. })));
-        doc.current_page = Some(opening.unwrap_or(self.page));
+        // The same choice a join makes, also when two people chose at once.
+        doc.current_page = Some(crate::cmd::page::opening_choice(&doc).unwrap_or(self.page));
         if let Some(path) = path {
             crate::library::relate_links(&mut doc, path);
         }
@@ -135,6 +173,20 @@ impl FileSnapshot {
     /// changes) when the tab was closed, saved, reverted or given another path since.
     pub fn delivered(self, s: &mut Session) -> bool {
         self.saved_as_of(s)
+    }
+
+    /// [`delivered`](Self::delivered), with `newer`, a later snapshot of the same tab, still to be
+    /// stored: `newer` counts from this save on, so storing it marks the file saved too.
+    pub fn delivered_before(self, s: &mut Session, newer: &mut Self) -> bool {
+        let saved = self.doc.clone();
+        let newest = self.tab(s).is_some_and(|d| d.uid == newer.uid && d.revision == newer.revision);
+        if !self.saved_as_of(s) {
+            return false;
+        }
+        newer.saved = saved;
+        // Saving counted the tab's revision up: nothing in it changed since `newer`.
+        newer.revision += u64::from(newest);
+        true
     }
 
     /// The tab this snapshot was taken of, unless it was closed, saved, reverted or given another

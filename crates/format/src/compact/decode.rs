@@ -15,7 +15,7 @@ use figcraft_doc::color::{BlendMode, Color, ColorProfile};
 use figcraft_doc::geom::Affine;
 use figcraft_doc::{
     AnnotationCategory, Ballots, BoardTimer, Comment, DesignReview, DevSnapshot, Document, FileKind, FontRecord, ImagePreset, Libraries, Node,
-    NodeId, NodeKind, Shared, Style, Variables, VectorNetwork, Vote, VoteRecord,
+    NodeGuid, NodeId, NodeKind, Shared, Style, Variables, VectorNetwork, Vote, VoteRecord,
 };
 use serde::de::{DeserializeSeed, Error as DeError, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -99,6 +99,7 @@ struct CompactDocWire {
     vote_history: Vec<VoteRecord>,
     timelines: BTreeMap<NodeId, TimelineSettings>,
     fonts: Vec<FontRecord>,
+    plugin_data: figcraft_doc::PluginStore,
 }
 
 enum CompactNodeEntry {
@@ -173,6 +174,7 @@ struct DocParseState {
     vote_history: Option<Vec<VoteRecord>>,
     timelines: Option<BTreeMap<NodeId, TimelineSettings>>,
     fonts: Option<Vec<FontRecord>>,
+    plugin_data: Option<figcraft_doc::PluginStore>,
 }
 
 impl DocParseState {
@@ -203,6 +205,7 @@ impl DocParseState {
             vote_history: self.vote_history.unwrap_or_default(),
             timelines: self.timelines.unwrap_or_default(),
             fonts: self.fonts.unwrap_or_default(),
+            plugin_data: self.plugin_data.unwrap_or_default(),
         })
     }
 }
@@ -232,6 +235,7 @@ fn read_doc_field<'de, A: MapAccess<'de>>(key: &str, map: &mut A, s: &mut DocPar
         "vote_history" => s.vote_history = Some(map.next_value()?),
         "timelines" => s.timelines = Some(map.next_value()?),
         "fonts" => s.fonts = Some(map.next_value()?),
+        "plugin_data" => s.plugin_data = Some(map.next_value()?),
         _ => {
             let _ = map.next_value::<IgnoredAny>()?;
         }
@@ -374,6 +378,8 @@ impl NodeAccumulator {
         let (kind, vector_ref) = build_full_kind(self.kind_type, self.kind_network, self.vector_ref, self.kind_extra)?;
         let mut node = Node::new(id, kind, name, 0.0, 0.0);
         // Reset kind-specific Node::new presets back to Node's serde defaults before applying fields.
+        // The token `Node::new` made is not the layer's: a file without one reads as no token.
+        node.guid = NodeGuid::ZERO;
         node.width = width;
         node.height = height;
         node.parent = self.parent.flatten();
@@ -484,6 +490,9 @@ fn materialize(wire: CompactDocWire, budget: usize) -> Result<Document, FormatEr
     doc.vote_history = wire.vote_history;
     doc.timelines = wire.timelines;
     doc.fonts = wire.fonts;
+    doc.plugin_data = wire.plugin_data;
+    // A file edited by hand keeps only the plugins' data that is within the limits.
+    figcraft_doc::plugin_store::clamp_store(&mut doc.plugin_data);
     doc.set_raw_nodes(resolved, wire.next_id);
     Ok(doc)
 }

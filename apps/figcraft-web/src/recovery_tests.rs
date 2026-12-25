@@ -1,11 +1,14 @@
 //! Recovery copies in the browser: what a page kept when it stopped opens again, unsaved, on the
 //! next page.
 
+use std::cell::RefCell;
+
 use figcraft_engine::Session;
 use figcraft_ui_egui::browser_stopped;
 use serde_json::json;
 
-use crate::recovery::{Unsaved, reopen, restore, store};
+use crate::page_document::Rescue;
+use crate::recovery::{Slot, Unsaved, add, reopen, restore, store};
 
 fn edited(name: &str) -> Session {
     let mut s = Session::new();
@@ -57,6 +60,21 @@ fn the_latest_edit_is_kept_and_a_saved_file_is_not() {
     u.follow(&s);
     assert_eq!(u.count(), 0);
     assert!(u.files().is_empty());
+}
+
+#[test]
+fn a_file_kept_another_way_is_left_out_and_the_others_come_back() {
+    let mut s = edited("The page's own");
+    let own = s.ds().unwrap().uid;
+    s.execute("file.new", &json!({"name": "Another"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    let mut u = Unsaved::default();
+    u.follow(&s);
+    assert_eq!(u.count(), 2);
+    u.leave_out(own);
+    let mut next = Session::empty();
+    assert_eq!(restore(&mut next, stored(&u)), 1);
+    assert_eq!(next.ds().unwrap().doc.name, "Another");
 }
 
 #[test]
@@ -134,4 +152,82 @@ fn a_host_page_leaves_the_editors_copies_for_the_editor() {
     assert_eq!(reopen(&mut editor, true, take), 1);
     assert!(editor.docs.iter().any(|d| d.doc.name == "Poster" && d.is_dirty()));
     assert!(storage.borrow().is_none(), "taken once");
+}
+
+/// Storage with room for this many bytes.
+struct Room(usize, RefCell<Option<String>>);
+
+impl Slot for Room {
+    fn read(&self) -> Option<String> {
+        self.1.borrow().clone()
+    }
+    fn write(&self, list: &str) -> bool {
+        let fits = list.len() <= self.0;
+        if fits {
+            self.1.replace(Some(list.to_string()));
+        }
+        fits
+    }
+}
+
+#[test]
+fn a_second_tab_that_stops_keeps_its_files_behind_the_firsts() {
+    let slot = Room(60, RefCell::default());
+    let file = |c: &str, len| c.repeat(len);
+    assert!(add(vec![file("a", 20)], &slot).is_empty());
+    // The other tab's second file is over the room left; what is there stays, whatever fits joins it.
+    assert_eq!(add(vec![file("b", 20), file("c", 20), file("d", 1)], &slot), [file("c", 20)]);
+    assert_eq!(slot.read(), Some(json!([file("a", 20), file("b", 20), file("d", 1)]).to_string()));
+}
+
+#[test]
+fn a_stopped_pages_own_document_opens_again_with_the_changes_the_store_lacks() {
+    let mut s = edited("The page's own");
+    let own = s.ds().unwrap().uid;
+    s.execute("file.new", &json!({"name": "Another"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    let mut u = Unsaved::default();
+    u.follow(&s);
+    let slot = Room(usize::MAX, RefCell::default());
+    let mut rescue = Rescue::keep(true, u.split(Some(own)), &slot);
+    // A conflict: no save runs, and none will.
+    assert!(rescue.says(false, false, &slot).contains("get your unsaved files back"));
+    let mut next = Session::empty();
+    assert_eq!(restore(&mut next, slot.read()), 2);
+    let names: Vec<_> = next.docs.iter().map(|d| d.doc.name.as_str()).collect();
+    assert_eq!(names, ["The page's own", "Another"]);
+    assert!(next.docs.iter().all(|d| d.is_dirty()));
+}
+
+#[test]
+fn a_document_too_large_for_the_storage_goes_to_the_store_without_a_copy() {
+    let mut s = edited("The page's own");
+    let own = s.ds().unwrap().uid;
+    let photo = figcraft_engine::doc::ImageData::new(std::sync::Arc::new(vec![0; 16 << 20]), 1, 1);
+    s.docs[0].doc_mut().images.insert("photo".into(), photo);
+    s.execute("file.new", &json!({"name": "Another"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    let mut u = Unsaved::default();
+    u.follow(&s);
+    let copies = u.split(Some(own));
+    assert!(copies.document.is_none(), "a copy no storage has room for was made");
+    let slot = Room(usize::MAX, RefCell::default());
+    let mut rescue = Rescue::keep(true, copies, &slot);
+    assert!(rescue.says(false, true, &slot).contains("Keep this page open"));
+    let mut next = Session::empty();
+    assert_eq!(restore(&mut next, slot.read()), 1, "the other file is kept all the same");
+}
+
+#[test]
+fn a_document_whose_last_file_was_too_large_gets_no_copy() {
+    let s = edited("The page's own");
+    let own = s.ds().unwrap().uid;
+    let copied = |size| {
+        let mut u = Unsaved::default();
+        u.follow(&s);
+        let copies = u.split_sized(Some(own), size);
+        assert_eq!(copies.others, 0, "the document isn't one of the others");
+        copies.document.is_some()
+    };
+    assert!(copied(1 << 20) && !copied(100 << 20));
 }

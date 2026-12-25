@@ -166,6 +166,33 @@ fn segment_point(doc: &Document, id: NodeId, seg: usize, t: f64) -> Option<Point
     Some(doc.world_transform(id) * c.eval(t.clamp(0.0, 1.0)))
 }
 
+/// Alt-hover in edit mode: the distances from the selected points (of every edited layer, by their
+/// page bounds) to the hovered point of layer `on`, or to the place under the pointer on a hovered
+/// segment. Nothing over a selected point, a handle, or with no point selected.
+pub(crate) fn point_distances(doc: &Document, ve: &VectorEdit, on: NodeId, h: VHit) -> Vec<crate::snap::Guide> {
+    let mut hovered_selected = false;
+    let mut from: Option<Rect> = None;
+    for part in ve.parts() {
+        let Some(net) = network(doc, part.id) else { continue };
+        let w = doc.world_transform(part.id);
+        for v in points_of(net, &part.vertices, &part.segments) {
+            hovered_selected |= part.id == on && h == (VHit::Vertex { index: v });
+            if let Some(p) = net.vertices.get(v).map(|x| w * x.point()) {
+                from = Some(from.map_or(Rect::from_points(p, p), |r| r.union_pt(p)));
+            }
+        }
+    }
+    let to = match h {
+        VHit::Vertex { index } => network(doc, on).and_then(|n| n.vertices.get(index)).map(|v| doc.world_transform(on) * v.point()),
+        VHit::Segment { seg, t } => segment_point(doc, on, seg, t),
+        _ => None,
+    };
+    match (from, to) {
+        (Some(a), Some(b)) if !hovered_selected => crate::distance::between(a, Rect::from_points(b, b)),
+        _ => Vec::new(),
+    }
+}
+
 fn erase_all(net: &mut VectorNetwork, stamps: &[Point], radius: f64) -> bool {
     stamps.iter().fold(false, |acc, c| ops::erase(net, *c, radius) | acc)
 }
@@ -281,25 +308,24 @@ impl Session {
         super::set_tool(self, VTool::Move)
     }
 
-    /// Whether a click that added a point at a segment's midpoint waits to be known as a click,
-    /// not a double-click's first: the point shows but is no undo step and isn't synced yet. The
-    /// canvas calls [`settle_click`](Self::settle_click) once the double-click time is over.
+    /// Whether a released click is waiting for a possible double-click. The canvas calls
+    /// [`settle_click`](Self::settle_click) when the double-click interval expires.
     pub fn click_pending(&self) -> bool {
-        self.tool.split_click.is_some_and(|sc| sc.state == SplitState::Released)
+        self.tool.split_click.is_some_and(|sc| sc.state == SplitState::Released) || self.ds().is_ok_and(|d| d.has_pending_click())
     }
 
     /// [`click_pending`](Self::click_pending) in document `uid`.
     pub(crate) fn click_pending_in(&self, uid: u64) -> bool {
         self.tool.split_click.is_some_and(|sc| sc.state == SplitState::Released && sc.uid == uid)
+            || self.docs.iter().find(|d| d.uid == uid).is_some_and(|d| d.has_pending_click())
     }
 
-    /// Keep the point a waiting click added (see [`click_pending`](Self::click_pending)) as an
-    /// undo step. Anything other than a press or double-click on that point does this first.
+    /// Keep the edit from a waiting click (see [`click_pending`](Self::click_pending)) as an undo step.
     pub fn settle_click(&mut self) -> Result<()> {
-        if !self.click_pending() {
-            return Ok(());
+        if self.ds().is_ok_and(|d| d.has_pending_click()) {
+            self.commit_interaction()?;
         }
-        let Some(sc) = self.tool.split_click.take() else { return Ok(()) };
+        let Some(sc) = self.tool.split_click.take_if(|sc| sc.state == SplitState::Released) else { return Ok(()) };
         let Some(ds) = self.docs.iter_mut().find(|d| d.uid == sc.uid) else { return Ok(()) };
         let Some(it) = ds.interaction.take() else { return Ok(()) };
         let page = ds.page;
@@ -613,6 +639,14 @@ impl Session {
             }
             VTool::Width => self.width_hover(ve, ev)?,
             _ => {}
+        }
+        // Alt: the distances from the selected points to the hovered point or segment.
+        if ev.alt
+            && !ev.cmd
+            && ve.tool == VTool::Move
+            && let (Some(on), Some(h)) = (self.tool.overlay.vector_hover_on, self.tool.overlay.vector_hover)
+        {
+            self.tool.overlay.guides = point_distances(&doc, ve, on, h);
         }
         let topo = region.and_then(|(on, _)| network(&doc, on)).map_or(0, VectorNetwork::topology_key);
         if let Ok(ds) = self.ds_mut() {
@@ -1127,7 +1161,7 @@ impl Session {
                     None => {}
                 }
                 let moved: Vec<Point> = snap.from.iter().map(|p| *p + d).collect();
-                let (c, guides) = point_snap::snap(&snap.targets, &moved, snap.grab.map(|g| g + d), ev.zoom, modes, lock);
+                let (c, guides) = point_snap::snap(&self.visible_targets(&snap.targets), &moved, snap.grab.map(|g| g + d), ev.zoom, modes, lock);
                 d += c;
                 self.tool.overlay.guides = guides;
                 let ld = to_local(d);
@@ -1148,7 +1182,7 @@ impl Session {
             }
             VGesture::Handle { seg, start, independent, from, group, targets } => {
                 let alt = independent || ev.alt;
-                let (c, guides) = point_snap::snap(&targets, &[ev.p()], Some(ev.p()), ev.zoom, modes, None);
+                let (c, guides) = point_snap::snap(&self.visible_targets(&targets), &[ev.p()], Some(ev.p()), ev.zoom, modes, None);
                 self.tool.overlay.guides = guides;
                 let lp = inv * (ev.p() + c);
                 self.preview(|doc, _| {
@@ -1167,7 +1201,7 @@ impl Session {
             }
             VGesture::BoxScale { b, handle, targets, .. } => {
                 // The dragged corner or edge snaps like a resize handle.
-                let (c, guides) = point_snap::snap(&targets, &[ev.p()], None, ev.zoom, (modes.0, false), None);
+                let (c, guides) = point_snap::snap(&self.visible_targets(&targets), &[ev.p()], None, ev.zoom, (modes.0, false), None);
                 self.tool.overlay.guides = guides;
                 let q = b.frame.inverse() * (ev.p() + c);
                 let (x0, y0, x1, y1) = crate::tools::resized_box(handle, q, b.width, b.height, ev.shift, ev.alt);

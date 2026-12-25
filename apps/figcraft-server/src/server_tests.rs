@@ -179,6 +179,42 @@ fn revoked_links_stop_working_at_once() {
 }
 
 #[test]
+fn expired_links_stop_opening_and_say_why() {
+    let dir = TempDir::new("expire");
+    let mut server = crate::start(&config(dir.path())).unwrap();
+    let addr = server.addr();
+    let mut a = session("Ada");
+    let p = publish(&mut a, dir.path(), addr);
+    let file = Invite::parse(&p.edit).unwrap().file;
+    let endpoint = Endpoint::plain(addr.to_string());
+    let ask = |req: Admin| manage::request(&endpoint, &key(dir.path()), vec![req], &NetLimits::default(), Duration::from_secs(5)).unwrap().remove(0);
+    let soon = crate::store::now() + 3600;
+    let AdminReply::Link(client) = ask(Admin::create_link(&file, Access::View, "Client".into(), Some(soon))) else { panic!() };
+    // Kept with the link, and shown with it; the file's other links have none.
+    let AdminReply::Links(links) = ask(Admin::Links { file: file.clone() }) else { panic!() };
+    let expiry = |id: &str| links.iter().find(|l| l.id == id).map(|l| l.expires);
+    assert_eq!((client.link.expires, expiry(&client.link.id)), (Some(soon), Some(Some(soon))));
+    assert!(links.iter().filter(|l| l.id != client.link.id).all(|l| l.expires.is_none()));
+    // A time already past isn't taken.
+    let past = ask(Admin::create_link(&file, Access::View, String::new(), Some(1)));
+    assert!(matches!(&past, AdminReply::Failed { reason } if reason.contains("in the past")), "{past:?}");
+    // Before its time it opens.
+    let link = Invite { server: endpoint.clone(), file: file.clone(), token: client.token.clone() }.link();
+    let mut c = join(&link, "Cy");
+    pump(&mut [&mut a, &mut c], "Cy in", |s| s.iter().all(|x| live(x)));
+    // Its time comes while the server runs: the link no longer opens, and whoever tries is told
+    // why; a link without an expiry opens.
+    crate::store::set_date(dir.path(), soon);
+    let mut d = session("Di");
+    d.execute("collab.join", &json!({"link": link})).unwrap();
+    let when = format!("expired on {}", message::utc_date(soon));
+    pump(&mut [&mut d], "the refusal", |s| matches!(&s[0].live().status, Status::Failed { reason } if reason.contains(&when)));
+    let mut e = join(&p.view, "Eve");
+    pump(&mut [&mut a, &mut e], "Eve in", |s| live(s[1]));
+    server.stop();
+}
+
+#[test]
 fn fuzzed_frames_dont_hurt_the_server() {
     let dir = TempDir::new("fuzz");
     // Open to the public, so publishing without the key and owner tokens are fuzzed too (with

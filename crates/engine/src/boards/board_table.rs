@@ -16,8 +16,9 @@
 //! Dragging the border between two rows sizes the row above it in the same way: the row keeps at
 //! least that height and still grows with its text.
 //!
-//! A cell clicked in the selected table is the active cell, which the board colours apply to; it
-//! is a tool state, not the selection, so a cell can't be moved or deleted out of its table. Every
+//! A cell clicked in the selected table is picked, and the board colours apply to it; Shift-click
+//! picks the range from that cell to another, Cmd/Ctrl-click picks one cell more or less, and
+//! Escape lets them go. The picked cells are a tool state, not the selection, so a cell can't be moved or deleted out of its table. Every
 //! cell is as tall as its row ([`settle_cells`]), so a cell's colour reaches the row's line.
 
 use std::collections::BTreeSet;
@@ -33,7 +34,7 @@ use serde_json::{Value, json};
 use crate::board::{INK, add_text, require};
 use crate::cmd::CommandSpec;
 use crate::params::{get, id, num, num_or, opt_index, req_string};
-use crate::tools::{Gesture, PointerEvent, within_slop};
+use crate::tools::{Gesture, PointerEvent, ToolId, within_slop};
 use crate::{EngineError, Result, Session, bad, spec, textedit};
 
 /// The most rows and columns a table has.
@@ -78,46 +79,225 @@ pub fn spreadsheet_cells(text: &str) -> Option<(Vec<Vec<String>>, bool)> {
     if !text.contains('\t') {
         return None;
     }
-    // A spreadsheet ends its copy with a line break: no empty row after the last.
+    // A spreadsheet ends its copy with a line break: no empty row after the last, nor a line break
+    // in a last cell whose quote is never closed.
     let text = text.strip_suffix("\r\n").or_else(|| text.strip_suffix(['\n', '\r'])).unwrap_or(text);
-    let (mut rows, mut row, mut cell) = (Vec::new(), Vec::new(), String::new());
-    let (mut quoted, mut cell_start) = (false, true);
+    let (cells, more, multiple_columns) = delimited_cells(text, '\t').ok()?;
+    multiple_columns.then_some((cells, more))
+}
+
+/// Keep only cells that fit in a board table, even while reading a wide row.
+/// The last flag detects spreadsheet clipboard data even beyond the retained rows.
+fn delimited_cells(text: &str, separator: char) -> Result<(Vec<Vec<String>>, bool, bool)> {
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut cell = String::new();
+    let (mut quoted, mut closed_quote, mut cell_start, mut row_ended) = (false, false, true, false);
+    let (mut more, mut multiple_columns) = (false, false);
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
+        let keep = rows.len() < MAX_ROWS && row.len() < MAX_COLUMNS;
+        more |= !keep;
+        row_ended = false;
         if quoted {
-            match c {
-                '"' if chars.peek() == Some(&'"') => {
-                    chars.next();
-                    cell.push('"');
-                }
-                '"' => quoted = false,
-                c => cell.push(c),
+            if c == '"' && chars.next_if_eq(&'"').is_none() {
+                quoted = false;
+                closed_quote = true;
+                continue;
             }
+            if keep {
+                cell.push(c);
+            }
+        } else if c == separator || matches!(c, '\r' | '\n') {
+            if keep {
+                row.push(std::mem::take(&mut cell));
+            }
+            if c == separator {
+                multiple_columns = true;
+            } else {
+                if c == '\r' {
+                    chars.next_if_eq(&'\n');
+                }
+                if rows.len() < MAX_ROWS {
+                    rows.push(std::mem::take(&mut row));
+                }
+                row_ended = true;
+            }
+            cell_start = true;
+            closed_quote = false;
+        } else {
+            if c == '"' && cell_start {
+                quoted = true;
+            } else if separator == ',' && (closed_quote || c == '"') {
+                return Err(bad("file.import", "unexpected text or quote in CSV field"));
+            } else if keep {
+                cell.push(c);
+            }
+            cell_start = false;
+        }
+    }
+    if quoted && separator == ',' {
+        return Err(bad("file.import", "unterminated quoted CSV field"));
+    }
+    // Pasted text has its final line break stripped already: a line break left there is an empty row.
+    if !row_ended || separator == '\t' {
+        if rows.len() < MAX_ROWS && row.len() < MAX_COLUMNS {
+            row.push(cell);
+            rows.push(row);
+        } else {
+            more = true;
+            if rows.len() < MAX_ROWS {
+                rows.push(row);
+            }
+        }
+    }
+    Ok((rows, more, multiple_columns))
+}
+
+/// The largest CSV file `file.import` reads (checked before it is read or decoded).
+pub const MAX_CSV_BYTES: u64 = 4 << 20;
+/// The most characters one imported CSV cell may hold.
+pub const MAX_CSV_CELL_CHARS: usize = 10_000;
+
+/// The note a CSV import gives when it kept only the first [`MAX_ROWS`] × [`MAX_COLUMNS`] cells.
+pub fn csv_truncated_note() -> String {
+    format!("Only the first {MAX_ROWS} rows and {MAX_COLUMNS} columns were imported.")
+}
+
+pub(crate) fn import_csv(s: &mut Session, bytes: &[u8], p: &Value) -> Result<Value> {
+    require(s, "file.import")?;
+    if bytes.len() as u64 > MAX_CSV_BYTES {
+        return Err(csv_too_large());
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| bad("file.import", "CSV must be UTF-8 text"))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if text.is_empty() {
+        return Err(bad("file.import", "the CSV file is empty"));
+    }
+    let (cells, more, _) = delimited_cells(text, ',')?;
+    if cells.iter().flatten().any(|c| c.chars().nth(MAX_CSV_CELL_CHARS).is_some()) {
+        return Err(bad("file.import", format!("a CSV cell is longer than {MAX_CSV_CELL_CHARS} characters")));
+    }
+    let mut out = build_table(s, &json!({"x": p["x"], "y": p["y"]}), &cells, "file.import")?;
+    if more {
+        out["warnings"] = json!([csv_truncated_note()]);
+    }
+    Ok(out)
+}
+
+/// The header of a CSV of stickies: a row per sticky under it.
+pub const STICKY_CSV_HEADER: [&str; 4] = ["Text", "Color", "Author", "Stamps"];
+
+/// What `ids` export as CSV: the cells of the one table they are or are in, or a row per sticky
+/// among them (and inside the sections, stacks, groups and frames among them) under
+/// [`STICKY_CSV_HEADER`], in layer order. `Err` says what to select instead.
+pub fn csv_rows(doc: &Document, ids: &[NodeId]) -> std::result::Result<Vec<Vec<String>>, &'static str> {
+    let mut tables: Vec<NodeId> = ids.iter().filter_map(|i| table_of(doc, *i)).collect();
+    tables.sort_unstable();
+    tables.dedup();
+    let mut stickies = Vec::new();
+    let mut stack: Vec<NodeId> = crate::cmd::edit::z_sorted(doc, ids).into_iter().rev().collect();
+    // A layer named twice, or named with a group it is in, gives one row.
+    let mut seen = BTreeSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
             continue;
         }
-        match c {
-            '"' if cell_start => quoted = true,
-            '\t' => row.push(std::mem::take(&mut cell)),
-            '\r' if chars.peek() == Some(&'\n') => continue,
-            '\n' | '\r' => {
-                row.push(std::mem::take(&mut cell));
-                rows.push(std::mem::take(&mut row));
-            }
-            c => cell.push(c),
+        let Some(n) = doc.node(id) else { continue };
+        match &n.board {
+            Some(BoardItem::Sticky { .. }) => stickies.push(id),
+            // A table's cells are never stickies.
+            Some(BoardItem::Table) => {}
+            _ => stack.extend(n.children.iter().rev().copied()),
         }
-        cell_start = matches!(c, '\t' | '\n' | '\r');
     }
-    row.push(cell);
-    rows.push(row);
-    if !rows.iter().any(|r| r.len() > 1) {
-        return None;
+    let text = |id: NodeId| {
+        let t = doc
+            .node(id)
+            .and_then(|n| n.children.iter().find_map(|c| doc.node(*c).and_then(|k| if let NodeKind::Text(t) = &k.kind { Some(t) } else { None })));
+        t.map(|t| t.characters.clone()).unwrap_or_default()
+    };
+    match (tables.as_slice(), stickies.is_empty()) {
+        ([table], true) => Ok(parts(doc, *table).0.iter().map(|r| cells(doc, *r).into_iter().map(text).collect()).collect()),
+        ([], false) => {
+            let mut stamps = std::collections::HashMap::<NodeId, usize>::new();
+            for n in doc.nodes() {
+                if let Some(BoardItem::Stamp { on: Some(on), .. }) = &n.board {
+                    *stamps.entry(*on).or_default() += 1;
+                }
+            }
+            let mut rows = vec![STICKY_CSV_HEADER.iter().map(|h| h.to_string()).collect::<Vec<_>>()];
+            for id in stickies {
+                let Some(n) = doc.node(id) else { continue };
+                let note = crate::board::text_of(doc, id)
+                    .and_then(|t| doc.node(t))
+                    .and_then(|t| if let NodeKind::Text(t) = &t.kind { Some(t.characters.clone()) } else { None });
+                let color = n.fills.iter().rev().find_map(|f| f.solid_color()).map(|c| {
+                    let hex = c.with_alpha(1.0).to_hex();
+                    figcraft_doc::BOARD_COLORS
+                        .iter()
+                        .find(|(_, b)| b.to_hex() == hex)
+                        .map_or_else(|| format!("#{hex}"), |(name, _)| (*name).to_string())
+                });
+                let author = n.board.as_ref().map_or("", BoardItem::author);
+                rows.push(vec![
+                    note.unwrap_or_default(),
+                    color.unwrap_or_default(),
+                    author.to_string(),
+                    stamps.get(&id).copied().unwrap_or(0).to_string(),
+                ]);
+            }
+            Ok(rows)
+        }
+        _ => Err("select one table, or stickies"),
     }
-    let more = rows.len() > MAX_ROWS || rows.iter().any(|r| r.len() > MAX_COLUMNS);
-    rows.truncate(MAX_ROWS);
-    for r in &mut rows {
-        r.truncate(MAX_COLUMNS);
+}
+
+/// `rows` as CSV text (RFC 4180): fields separated by commas, a CRLF after each row, and a field
+/// holding a comma, a quote or a line break in quotes, a quote in it doubled. A row of one empty
+/// field is written as an empty line, which [`import_csv`] reads back as that row. A field that
+/// starts with U+FEFF is quoted too, so the first one isn't read back as a byte order mark.
+pub fn csv_text(rows: &[Vec<String>]) -> String {
+    let mut out = String::new();
+    for row in rows {
+        for (i, field) in row.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            if field.contains([',', '"', '\r', '\n']) || field.starts_with('\u{feff}') {
+                out.push('"');
+                out.push_str(&field.replace('"', "\"\""));
+                out.push('"');
+            } else {
+                out.push_str(field);
+            }
+        }
+        out.push_str("\r\n");
     }
-    Some((rows, more))
+    out
+}
+
+/// What an exported CSV of `rows`, `bytes` long, holds that [`import_csv`] can't read back in
+/// full: one note per limit it passes (the file itself keeps everything).
+pub fn csv_import_limits(rows: &[Vec<String>], bytes: usize) -> Vec<String> {
+    let mut notes = Vec::new();
+    if bytes as u64 > MAX_CSV_BYTES {
+        notes.push(format!("The file is larger than {} MiB: the CSV import refuses it.", MAX_CSV_BYTES >> 20));
+    }
+    // The import measures only the cells it keeps: a long cell past them is cut, not refused.
+    let kept = rows.iter().take(MAX_ROWS).flat_map(|r| r.iter().take(MAX_COLUMNS));
+    if kept.into_iter().any(|c| c.chars().nth(MAX_CSV_CELL_CHARS).is_some()) {
+        notes.push(format!("A cell is longer than {MAX_CSV_CELL_CHARS} characters: the CSV import refuses the file."));
+    }
+    if rows.len() > MAX_ROWS || rows.iter().any(|r| r.len() > MAX_COLUMNS) {
+        notes.push(format!("The file has {} rows: the CSV import keeps only the first {MAX_ROWS} rows and {MAX_COLUMNS} columns.", rows.len()));
+    }
+    notes
+}
+
+/// The error for a CSV file larger than [`MAX_CSV_BYTES`].
+pub(crate) fn csv_too_large() -> EngineError {
+    bad("file.import", format!("the CSV file is larger than {} MiB", MAX_CSV_BYTES >> 20))
 }
 
 /// A count from 1 to `max` (`default` when missing).
@@ -329,6 +509,10 @@ fn table_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             .collect::<Result<_>>()?,
         Some(_) => return Err(bad(cmd, "`cells` is a list of rows, each a list of texts")),
     };
+    build_table(s, p, &given, cmd)
+}
+
+fn build_table(s: &mut Session, p: &Value, given: &[Vec<String>], cmd: &str) -> Result<Value> {
     let widest = given.iter().map(Vec::len).max().unwrap_or(0);
     let rows = count(cmd, p, "rows", if given.is_empty() { 3 } else { given.len() }, MAX_ROWS)?;
     let columns = count(cmd, p, "columns", if widest == 0 { 3 } else { widest }, MAX_COLUMNS)?;
@@ -603,34 +787,137 @@ impl Session {
         Ok(())
     }
 
-    /// A press with the Move tool: a click that follows on the selected table picks a cell.
-    pub(crate) fn table_press(&mut self, sel: &[NodeId], p: Point) {
+    /// A press with the Move tool: a click that follows on the selected table picks a cell (with
+    /// Shift the range from the anchor cell to it, with Cmd/Ctrl one cell more or less). True for
+    /// a Shift or Cmd/Ctrl press on a cell of the selected table: it picks cells, so it must not
+    /// change the selection.
+    pub(crate) fn table_press(&mut self, sel: &[NodeId], ev: &PointerEvent) -> bool {
         let table = self.doc().ok().and_then(|d| match sel {
             [t] => table_of(d, *t).filter(|found| found == t),
             _ => None,
         });
-        self.tool.table_press = table.map(|_| p);
+        let how = if ev.shift {
+            Pick::Range
+        } else if ev.cmd {
+            Pick::Toggle
+        } else {
+            Pick::One
+        };
+        // A modified press on anything but a cell (a layer above the table, a line) selects as usual.
+        let picks = how != Pick::One && self.on_selected_tables_cell(ev);
+        self.tool.table_press = table.filter(|_| how == Pick::One || picks).map(|_| (ev.p(), how));
         if table.is_none() {
-            self.tool.table_cell = None;
+            self.tool.table_pick = TablePick::default();
+        }
+        picks
+    }
+
+    /// Whether `ev` is on a cell of the selected table, with no other layer above it there (hit as
+    /// the press selects: Cmd/Ctrl deep, so Shift on an unfilled frame over the table still hits it).
+    fn on_selected_tables_cell(&self, ev: &PointerEvent) -> bool {
+        let Ok(ds) = self.ds() else { return false };
+        let (doc, [t]) = (&ds.doc, ds.selection.as_slice()) else { return false };
+        table_of(doc, *t) == Some(*t)
+            && cell_at(doc, *t, ev.p()).is_some()
+            && self.hit_pick(doc, ds.page, ev.p(), ev.tol() * 2.0, ev.cmd).is_none_or(|h| h == *t || doc.is_ancestor(*t, h))
+    }
+
+    /// The release of [`Self::table_press`]: the cell under it is picked, or the range from the
+    /// anchor to it, or it is added to or taken out of the picked cells.
+    pub(crate) fn table_release(&mut self, ev: &PointerEvent) {
+        let Some((_, how)) = self.tool.table_press.take().filter(|(s, _)| within_slop(ev, *s)) else { return };
+        let picked = active_cells(self);
+        let anchor = self.tool.table_pick.anchor.filter(|a| picked.contains(a));
+        let Ok(doc) = self.doc() else { return };
+        let Some(table) = self.selection().first().copied().filter(|t| table_of(doc, *t) == Some(*t)) else { return };
+        let Some(cell) = cell_at(doc, table, ev.p()) else {
+            // A plain click on a line or the table's edge lets the cells go.
+            if how == Pick::One {
+                self.tool.table_pick = TablePick::default();
+            }
+            return;
+        };
+        let pick = match (how, anchor) {
+            (Pick::Range, Some(anchor)) => TablePick { cells: range(doc, table, anchor, cell), anchor: Some(anchor) },
+            (Pick::Toggle, _) if picked.contains(&cell) => {
+                let cells: Vec<NodeId> = picked.into_iter().filter(|c| *c != cell).collect();
+                TablePick { anchor: anchor.filter(|a| cells.contains(a)).or_else(|| cells.last().copied()), cells }
+            }
+            (Pick::Toggle, _) => TablePick { cells: picked.into_iter().chain([cell]).collect(), anchor: Some(cell) },
+            _ => TablePick { cells: vec![cell], anchor: Some(cell) },
+        };
+        self.tool.table_pick = pick;
+        if let Ok(ds) = self.ds_mut() {
+            ds.revision += 1;
         }
     }
 
-    /// The release of [`Self::table_press`]: the cell under it is the active one.
-    pub(crate) fn table_release(&mut self, ev: &PointerEvent) {
-        if self.tool.table_press.take().is_none_or(|s| !within_slop(ev, s)) {
-            return;
-        }
-        let cell = (|| {
-            let doc = self.doc().ok()?;
-            let table = *self.selection().first()?;
-            table_of(doc, table).filter(|t| *t == table)?;
-            let q = across(doc, table, ev.p());
-            let rows = parts(doc, table).0;
-            let row = slot_of(&row_heights(doc, &rows), q.y).and_then(|i| rows.get(i).copied())?;
-            slot_of(&column_widths(doc, &rows), q.x).and_then(|i| cells(doc, row).get(i).copied())
-        })();
-        self.tool.table_cell = cell;
+    /// Whether the release at `ev` ends a Shift or Cmd/Ctrl press on a cell of the selected table,
+    /// which picks cells (however soon it follows another click).
+    pub(crate) fn table_picks_on_release(&self, ev: &PointerEvent) -> bool {
+        self.tool.table_press.is_some_and(|(s, how)| how != Pick::One && within_slop(ev, s)) && self.on_selected_tables_cell(ev)
     }
+
+    /// Whether a Shift or Cmd/Ctrl double-click at `ev` on a cell of the selected table came
+    /// without its press (a quick click whose press and release arrived together).
+    pub(crate) fn table_press_missed(&self, ev: &PointerEvent) -> bool {
+        self.tool.table_press.is_none()
+            && matches!(self.tool.tool, ToolId::Move | ToolId::Scale)
+            && !self.tool.dev_mode
+            && (ev.shift || ev.cmd)
+            && self.on_selected_tables_cell(ev)
+    }
+
+    /// Escape with cells picked in the selected table: they are let go and the table stays
+    /// selected. False when none were picked.
+    pub(crate) fn table_escape(&mut self) -> bool {
+        if active_cells(self).is_empty() {
+            return false;
+        }
+        self.tool.table_pick = TablePick::default();
+        if let Ok(ds) = self.ds_mut() {
+            ds.revision += 1;
+        }
+        true
+    }
+}
+
+/// How a click in the selected table picks: the cell alone, the range from the anchor to it
+/// (Shift), or one cell more or less (Cmd/Ctrl).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pick {
+    One,
+    Range,
+    Toggle,
+}
+
+/// The cells picked in the selected table, in the order they were picked, and the one a
+/// Shift-click range starts from.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct TablePick {
+    pub(crate) cells: Vec<NodeId>,
+    pub(crate) anchor: Option<NodeId>,
+}
+
+/// The cell of `table` under `p`, on the page.
+fn cell_at(doc: &Document, table: NodeId, p: Point) -> Option<NodeId> {
+    let q = across(doc, table, p);
+    let rows = parts(doc, table).0;
+    let row = slot_of(&row_heights(doc, &rows), q.y).and_then(|i| rows.get(i).copied())?;
+    slot_of(&column_widths(doc, &rows), q.x).and_then(|i| cells(doc, row).get(i).copied())
+}
+
+/// The row and column of `cell` in `table`.
+fn place(doc: &Document, table: NodeId, cell: NodeId) -> Option<(usize, usize)> {
+    parts(doc, table).0.iter().enumerate().find_map(|(r, row)| cells(doc, *row).iter().position(|c| *c == cell).map(|c| (r, c)))
+}
+
+/// The cells of `table` in the rectangle with corners `a` and `b`, row by row.
+fn range(doc: &Document, table: NodeId, a: NodeId, b: NodeId) -> Vec<NodeId> {
+    let (Some((r0, c0)), Some((r1, c1))) = (place(doc, table, a), place(doc, table, b)) else { return vec![b] };
+    let rows = parts(doc, table).0;
+    let (left, wide) = (c0.min(c1), c0.abs_diff(c1) + 1);
+    rows[r0.min(r1)..=r0.max(r1)].iter().flat_map(|row| cells(doc, *row).into_iter().skip(left).take(wide)).collect()
 }
 
 /// The cells of the tables `touched` layers are in as tall as their rows: a row hugs its tallest
@@ -683,11 +970,15 @@ pub(crate) fn cells_of(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     ids.iter().flat_map(of).collect()
 }
 
-/// The cell the board colours apply to: the one last clicked in the selected table.
-pub fn active_cell(s: &Session) -> Option<NodeId> {
-    let (cell, ds) = (s.tool.table_cell?, s.ds().ok()?);
-    let [table] = ds.selection.as_slice() else { return None };
-    (table_of(&ds.doc, *table) == Some(*table) && ds.doc.is_ancestor(*table, cell)).then_some(cell)
+/// The cells the board colours apply to: the ones picked in the selected table, in the order they
+/// were picked (none: the table's colours go on every cell).
+pub fn active_cells(s: &Session) -> Vec<NodeId> {
+    let Ok(ds) = s.ds() else { return Vec::new() };
+    let [table] = ds.selection.as_slice() else { return Vec::new() };
+    if table_of(&ds.doc, *table) != Some(*table) {
+        return Vec::new();
+    }
+    s.tool.table_pick.cells.iter().copied().filter(|c| ds.doc.is_ancestor(*table, *c) && cell_of(&ds.doc, *c) == Some(*c)).collect()
 }
 
 /// A double-click on a table: type in the cell under the pointer (`leaf`). False when it hit no
