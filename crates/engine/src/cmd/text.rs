@@ -19,6 +19,10 @@ fn finite(v: f64) -> f64 {
 /// Read the size a formatting command actually applied, including clamping and range edits.
 /// Creating a layer, selecting existing text and hovering a preview never choose a new size.
 pub(crate) fn chosen_size(s: &Session, cmd: &str, p: &Value) -> Option<f64> {
+    let (cmd, p) = match &s.last_command {
+        Some((last, params)) if cmd == "edit.repeat" => (last.as_str(), params),
+        _ => (cmd, p),
+    };
     let start = match cmd {
         "node.set" if get(p, "props").unwrap_or(p).get("fontSize").is_some() => 0,
         "text.style" if get(p, "fontSize").is_some() => num(p, "start").unwrap_or(0.0) as usize,

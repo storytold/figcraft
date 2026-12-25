@@ -233,3 +233,28 @@ fn the_selected_color_drops_the_default_fills_variable_and_style() {
         assert!(n.styles.fill.is_none() && n.bound.is_empty(), "source {i}: {:?} {:?}", n.styles.fill, n.bound);
     }
 }
+
+#[test]
+fn repeated_size_edits_set_the_size_of_the_next_label() {
+    let mut s = Session::new();
+    let id = id_of(&ex(&mut s, "text.create", json!({"text": "Label"}))["id"]).unwrap();
+    ex(&mut s, "node.set", json!({"id": id, "props": {"fontSize": 20}}));
+    ex(&mut s, "text.sizeUp", json!({"ids": [id]}));
+    ex(&mut s, "edit.repeat", json!({}));
+    assert_eq!(node(&s, id).kind.text().unwrap().style.font_size, 22.0);
+    let next = draw(&mut s, ToolId::Text, (300.0, 0.0), (300.0, 0.0));
+    assert_eq!(node(&s, next).kind.text().unwrap().style.font_size, 22.0);
+}
+
+#[test]
+fn only_committed_batch_steps_set_the_size_of_the_next_label() {
+    let mut s = Session::new();
+    let id = id_of(&ex(&mut s, "text.create", json!({"text": "Label"}))["id"]).unwrap();
+    let set = |size| json!({"command": "node.set", "params": {"id": id, "props": {"fontSize": size}}});
+    ex(&mut s, "command.batch", json!({"commands": [set(24), set(42)]}));
+    let failed = json!({"commands": [set(70), {"command": "page.select", "params": {"index": 10}}]});
+    assert!(s.execute("command.batch", &failed).is_err());
+    assert_eq!(node(&s, id).kind.text().unwrap().style.font_size, 42.0);
+    let next = draw(&mut s, ToolId::Text, (300.0, 0.0), (300.0, 0.0));
+    assert_eq!(node(&s, next).kind.text().unwrap().style.font_size, 42.0);
+}
