@@ -239,6 +239,8 @@ pub(crate) struct SentRequest {
     /// How many versions it asked for (one for an edit in place), whatever Versions says when it
     /// is tried again.
     variants: u8,
+    /// The open document it was sent in (its uid): its images are let go when that document closes.
+    doc: Option<u64>,
 }
 
 /// An API-key connection being tried: the preset, and the provider with its model list once the
@@ -902,7 +904,9 @@ impl Chat {
         if self.running {
             return;
         }
-        if self.doc_key != key {
+        // The same file closed and opened again is another open document: what was left unsent in
+        // the one that closed (its queue, its composer) never goes from this one.
+        if self.doc_key != key || (self.live_doc.is_some() && uid.is_some() && self.live_doc != uid) {
             self.show_document(key.clone(), uid);
         }
         self.live_doc = uid;
@@ -1103,9 +1107,11 @@ impl Chat {
         self.queue.clear();
     }
 
-    /// The requests that waited for the conversation now on screen.
+    /// The requests that waited for the conversation now on screen, when typed in the open document
+    /// now on screen: another one's (the file closed and opened again) stay until it closes.
     fn unpark_queue(&mut self) {
-        (self.queue, self.turn_failed, _) = self.conv().and_then(|c| self.parked.remove(&c)).unwrap_or_default();
+        let conv = self.conv().filter(|c| self.parked.get(c).is_some_and(|(_, _, uid)| uid.is_none() || *uid == self.live_doc));
+        (self.queue, self.turn_failed, _) = conv.and_then(|c| self.parked.remove(&c)).unwrap_or_default();
     }
 
     /// Keep the conversation on disk (the last 200 lines), beside the agent's own context.
@@ -3154,13 +3160,15 @@ impl Chat {
         self.waiting.retain(|uid, _| open.contains(uid));
         self.doc_keys.retain(|uid, _| open.contains(uid));
         self.parked.retain(|_, (_, _, uid)| uid.is_none_or(|uid| open.contains(&uid)));
+        self.last_sent.retain(|_, r| r.doc.is_none_or(|uid| open.contains(&uid)));
     }
 
     /// The open documents something is kept for.
     #[cfg(test)]
     pub(crate) fn kept_for(&self) -> std::collections::BTreeSet<u64> {
         let parked = self.parked.values().filter_map(|(_, _, uid)| *uid);
-        self.composers.keys().chain(self.waiting.keys()).chain(self.doc_keys.keys()).copied().chain(parked).collect()
+        let sent = self.last_sent.values().filter_map(|r| r.doc);
+        self.composers.keys().chain(self.waiting.keys()).chain(self.doc_keys.keys()).copied().chain(parked).chain(sent).collect()
     }
 }
 
@@ -3624,21 +3632,27 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
     }
 }
 
-/// The next request queued in the conversation on screen, sent in its file while another tab of
-/// the same window is in front: that tab's conversation shows only once this one's queue is done.
-/// (Its file in front, [`prepare`] sends it as usual.)
+/// The next request queued in the conversation on screen, sent in its file while another tab is in
+/// front, of the same window or (in the side panel) of another one: that tab's conversation shows
+/// only once this one's queue is done. (Its file in front, [`prepare`] sends it as usual.)
 fn send_queued_in_its_file(app: &mut FigApp, ctx: &egui::Context) {
     if app.chat.running || app.chat.turn_failed || app.chat.queue.is_empty() {
         return;
     }
     let Some(doc) = app.chat.live_doc else { return };
     let Some(i) = app.session.docs.iter().position(|d| d.uid == doc) else { return };
-    if i == app.session.active || app.windows.of(doc) != owner(app) || key_of_uid(app, doc) != app.chat.doc_key {
+    let home = app.windows.of(doc);
+    // In the side panel the conversation follows the window in front, so it goes through the window
+    // the turn before it was pinned to; in a window of its own, only the one it was moved out of.
+    let theirs = home == owner(app) || (app.chat.popped.is_none() && app.chat.window == Some(home));
+    if i == app.session.active || !theirs || key_of_uid(app, doc) != app.chat.doc_key {
         return;
     }
     let front = std::mem::replace(&mut app.session.active, i);
+    let focused = std::mem::replace(&mut app.windows.focused, home);
     let request = app.chat.queue.remove(0);
     send_queued(app, ctx, request);
+    app.windows.focused = focused;
     if front < app.session.docs.len() {
         app.session.active = front;
     }
@@ -3736,6 +3750,7 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
         images: images.clone(),
         layers: layers.clone(),
         variants,
+        doc: work_file(app),
     };
     app.chat.last_sent.insert(app.chat.conv().unwrap_or_default(), request);
     let mut model_text = text.clone();
@@ -3879,9 +3894,11 @@ fn selected_layers(app: &FigApp) -> Vec<(LayerRef, icons::Icon)> {
 }
 
 /// Whether the file in front is the one whose conversation shows (or none shows yet).
-/// Never one the chat may not act on ([`chat_file`]).
+/// Never one the chat may not act on ([`chat_file`]); in a window of its own, never one Home hides
+/// in the window it was moved out of, as for Send ([`work_file`]).
 fn shows_this_file(app: &FigApp) -> bool {
-    let Some(front) = chat_file(app) else { return false };
+    let front = if app.chat.popped.is_some() { work_file(app) } else { chat_file(app) };
+    let Some(front) = front else { return false };
     app.chat.live_doc.is_none() || Some(front) == app.chat.live_doc
 }
 

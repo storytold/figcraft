@@ -1505,6 +1505,110 @@ fn a_request_waiting_for_a_closed_file_is_let_go_and_not_back_when_it_opens_agai
 }
 
 #[test]
+fn a_follow_up_queued_behind_a_turn_that_ended_unseen_goes_before_ask_agent_in_another_window() {
+    let (mut u, _second, other) = two_windows().expect("a second window");
+    let (base, bodies, release) = held_stand_in().expect("stand-in");
+    connect(&mut u, &base);
+    let file = u.app.session.ds().expect("the main window's file").uid;
+    // In the main window's side panel: a turn, and a follow-up queued behind it.
+    u.app.windows.focused = 0;
+    crate::chat::ask(&mut u.app, Some("Make a pricing card"));
+    crate::chat::ask(&mut u.app, Some("Then a footer"));
+    assert_eq!(u.app.chat.queue.len(), 1, "a follow-up queued");
+    // The panel shows the layers: the app's background pass takes the turn's end in.
+    u.app.ui.left_tab = LeftTab::File;
+    u.frame(vec![]);
+    let _ = release.send(());
+    let ctx = u.ctx.clone();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while u.app.chat.running && std::time::Instant::now() < deadline {
+        crate::chat::background(&mut u.app, &ctx);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!u.app.chat.running, "the turn ended unseen");
+    // Ask agent… in the other window, now in front.
+    u.app.windows.focused = other;
+    crate::windows::as_window(&mut u.app, other, |app| crate::chat::ask(app, Some("Add a frame")));
+    let wait = std::time::Duration::from_secs(10);
+    let _first = bodies.recv_timeout(wait).expect("the first request");
+    let next = bodies.recv_timeout(wait).expect("the follow-up goes at once");
+    assert!(next.contains("Then a footer") && !next.contains("Add a frame"), "the follow-up goes first: {}", &next[..next.len().min(400)]);
+    assert_eq!((u.app.chat.window, u.app.chat.document), (Some(0), Some(file)), "in the file it was typed for");
+    assert_eq!(u.app.windows.focused, other, "the other window stays in front");
+}
+
+#[test]
+fn a_request_queued_in_a_file_closed_and_opened_again_between_frames_doesnt_go() {
+    let mut u = agent_tab();
+    let second = Second::install(&u);
+    let dir = chats_in("chat-queue-reopened");
+    u.app.chat.chats_dir = Some(dir.join("agent-chats"));
+    let path = dir.join("a.figcraft");
+    u.run("file.saveAs", json!({"path": path.to_string_lossy()}));
+    connect(&mut u, "http://127.0.0.1:9/v1");
+    u.run("agent.window", json!({"on": true}));
+    second.frame(&mut u, vec![]);
+    let first = u.app.session.ds().expect("a file").uid;
+    // A request with a screenshot queued behind a turn of this file, which then ends.
+    u.app.chat.running = true;
+    let ctx = u.ctx.clone();
+    u.app.chat.attach_png(&ctx, "shot.png".into(), &png());
+    second.type_text(&mut u, "Rebuild this screenshot");
+    second.key(&mut u, Key::Enter);
+    assert_eq!(u.app.chat.queue.len(), 1, "queued");
+    u.app.chat.running = false;
+    // The file closes and opens again with no frame between.
+    let index = u.app.session.active;
+    u.app.session.execute("file.close", &json!({"index": index, "force": true})).expect("closed");
+    u.app.session.execute("file.open", &json!({"path": path.to_string_lossy()})).expect("opened");
+    u.app.handle_ui_requests();
+    second.frame(&mut u, vec![]);
+    u.frame(vec![]);
+    let sent = u.app.chat.entries.iter().any(|e| matches!(e, Entry::User(t) if t == "Rebuild this screenshot"));
+    assert!(!sent && u.app.chat.queue.is_empty(), "the closed tab's request doesn't go from the reopened one");
+    assert!(!u.app.chat.kept_for().contains(&first), "let go with its file");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn home_in_the_chats_window_hides_its_files_selection_from_the_chat() {
+    let mut u = agent_tab();
+    let second = Second::install(&u);
+    connect(&mut u, "http://127.0.0.1:9/v1");
+    let made = u.run("node.create", json!({"type": "frame", "name": "Own card", "x": 0, "y": 0, "width": 50, "height": 50}));
+    u.run("select.set", json!({"ids": [crate::present_tests::id(&made).0]}));
+    u.run("agent.window", json!({"on": true}));
+    second.frame(&mut u, vec![]);
+    let tree = |second: &Second| second.tree().nodes.into_iter().map(|(_, n)| n).collect::<Vec<Node>>();
+    let (chip, rename) = ("Leave Own card out of the request", "Rename the layers from their content");
+    let nodes = tree(&second);
+    assert!(button(&nodes, chip).is_some() && button(&nodes, rename).is_some(), "offered with the file in front");
+    // Home comes to the front; the file stays open behind it.
+    u.app.ui.home = true;
+    second.frame(&mut u, vec![]);
+    second.frame(&mut u, vec![]);
+    let nodes = tree(&second);
+    assert!(button(&nodes, chip).is_none(), "its selection isn't offered");
+    assert!(button(&nodes, rename).is_none(), "nor renaming its layers");
+}
+
+#[test]
+fn a_closed_files_last_request_is_let_go() {
+    let mut u = agent_tab();
+    connect(&mut u, "http://127.0.0.1:9/v1");
+    let first = u.app.session.ds().expect("a file").uid;
+    let ctx = u.ctx.clone();
+    u.app.chat.attach_png(&ctx, "shot.png".into(), &png());
+    crate::chat::ask(&mut u.app, Some("Rebuild this screenshot"));
+    assert!(u.app.chat.kept_for().contains(&first), "kept for Try again");
+    u.run("file.new", json!({}));
+    let index = u.app.session.docs.iter().position(|d| d.uid == first).expect("open");
+    u.run("file.close", json!({"index": index, "force": true}));
+    u.frame(vec![]);
+    assert!(!u.app.chat.kept_for().contains(&first), "its images go with the file");
+}
+
+#[test]
 fn closing_the_window_and_the_apps_shutdown_wait_for_the_agent_once_between_them() {
     let mut u = agent_tab();
     let second = Second::install(&u);
