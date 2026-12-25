@@ -1173,6 +1173,17 @@ fn large_files_get_a_larger_value_budget() {
     assert_eq!(craft_fig::value_budget(32 << 20), craft_fig::value_budget(MAX_CANVAS as usize));
 }
 
+/// A 9 MB zstd canvas of near-identical screens unpacked to 105 million values (11.7 per
+/// compressed byte) and was refused even by the retry with higher limits (#1786).
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn the_retry_covers_files_of_near_identical_screens() {
+    let (default, raised) = super::budgets(9_000_000);
+    assert!(default.0 < 105_000_000);
+    assert!(raised.0 >= 105_000_000, "{}", raised.0);
+    assert!(raised.0 <= craft_fig::value_budget(usize::MAX));
+}
+
 #[test]
 fn the_layer_cap_follows_the_file_size() {
     // A small (or broken) file keeps the REST import's cap: instances expand into a layer per

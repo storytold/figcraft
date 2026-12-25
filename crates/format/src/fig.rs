@@ -149,7 +149,9 @@ fn import_with_image_limit(bytes: &[u8], name: &str, image_limit: u64) -> Result
 fn budgets(packed: usize) -> ((usize, usize), (usize, usize)) {
     let default = (craft_fig::value_budget(packed), layer_budget(packed));
     if cfg!(target_pointer_width = "64") {
-        let values = default.0.saturating_mul(2).max(64_000_000).min(craft_fig::value_budget(usize::MAX));
+        // The retry goes to the ceiling: zstd packs near-identical screens so tightly that a real
+        // file needs about 12 values per compressed byte, more than any per-byte budget allows (#1786).
+        let values = craft_fig::value_budget(usize::MAX);
         let layers = default.1.saturating_mul(4).min(craft_fig::rest::MAX_FIG_NODES);
         (default, (values, layers))
     } else {
