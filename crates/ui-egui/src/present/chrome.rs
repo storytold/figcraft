@@ -473,7 +473,7 @@ fn navigation_bar(p: &mut Presenter, ctx: &egui::Context, now: f64, devices: boo
                         let scale_menu = ui.menu_button(format!("{}    ", tr(p.view.scale.label(settings.device().is_some()))), |ui| {
                             navigation_menu(ui, |ui| {
                                 for scale in PresentScale::options(settings.device().is_some()) {
-                                    if ui.choice(p.view.scale == *scale, tr(scale.label(settings.device().is_some()))).clicked() {
+                                    if ui.selectable_label(p.view.scale == *scale, tr(scale.label(settings.device().is_some()))).clicked() {
                                         p.set_scale(*scale);
                                         ui.close();
                                     }
@@ -498,20 +498,20 @@ fn device_menu(ui: &mut Ui, settings: &PrototypeSettings, chevron: Color32) -> O
     let menu = ui.menu_button(format!("{model}    "), |ui| {
         navigation_menu(ui, |ui| {
             egui::ScrollArea::vertical().max_height(410.0).show(ui, |ui| {
-                if ui.choice(settings.device.is_empty() || settings.device == "None", tr("No device")).clicked() {
+                if ui.selectable_label(settings.device.is_empty() || settings.device == "None", tr("No device")).clicked() {
                     choice = Some("None".to_owned());
                     ui.close();
                 }
                 ui.rule();
                 for device in PrototypeSettings::DEVICES {
                     let label = format!("{}  {}×{}", device.name, device.width as u32, device.height as u32);
-                    if ui.choice(settings.device == device.name, label).clicked() {
+                    if ui.selectable_label(settings.device == device.name, label).clicked() {
                         choice = Some(device.name.to_owned());
                         ui.close();
                     }
                 }
                 ui.rule();
-                if ui.choice(settings.device == PrototypeSettings::CUSTOM_DEVICE, tr("Custom size")).clicked() {
+                if ui.selectable_label(settings.device == PrototypeSettings::CUSTOM_DEVICE, tr("Custom size")).clicked() {
                     choice = Some(PrototypeSettings::CUSTOM_DEVICE.to_owned());
                     ui.close();
                 }
@@ -528,6 +528,7 @@ pub(super) fn paint_menu_chevron(painter: &egui::Painter, button: Rect, color: C
 }
 
 fn navigation_menu(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    // The immediate viewport handles clicks on these rows in the presentation window itself.
     ui.set_min_width(212.0);
     add(ui);
 }

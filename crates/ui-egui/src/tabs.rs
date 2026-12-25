@@ -712,7 +712,8 @@ fn group_menu(ui: &mut Ui, resp: &egui::Response, rect: Rect, view: &GroupView, 
 fn group_controls(ui: &mut Ui, view: &GroupView, t: &Tokens, draft_id: egui::Id) -> Option<(&'static str, serde_json::Value)> {
     let mut out = None;
     let mut name = ui.data(|d| d.get_temp::<String>(draft_id)).unwrap_or_else(|| view.name.clone());
-    let field = crate::controls::input(ui, crate::controls::field(&mut name, tr("Group name")).placeholder(tr("Group name")).limit(MAX_NAME), 180.);
+    // Keep the popup’s editor in its focus chain so arrow keys still reach the following rows.
+    let field = ui.add(egui::TextEdit::singleline(&mut name).hint_text(tr("Group name")).char_limit(MAX_NAME).desired_width(180.0));
     crate::a11y::text(&field, tr("Group name"), &name);
     if field.changed() {
         out = Some(("tabGroup.set", json!({"group": view.id, "name": name})));

@@ -4,7 +4,6 @@
 //! them read.
 
 use crate::controls::EditorUi as _;
-use craft_ui::contract::Show as _;
 use std::collections::VecDeque;
 
 use egui::{Rect, Sense, Ui, Vec2, pos2, vec2};
@@ -176,10 +175,11 @@ fn row(ui: &mut Ui, t: &Tokens, i: usize, n: &Notice) -> bool {
             }
             ui.vertical(|ui| {
                 ui.set_width(WIDTH - 2.0 * 12.0 - 8.0 - 12.0);
-                craft_ui::text::SelectableText::new(tr("Message"), &n.text).multiline().show(ui);
+                // Keep the wrapped message and its Copy link in one newest-first row.
+                ui.add(egui::Label::new(egui::RichText::new(&n.text).font(regular(12.0)).color(t.text)).selectable(true).wrap());
                 ui.horizontal(|ui| {
-                    ui.caption(egui::RichText::new(crate::canvas::comments::ago_long(n.at)).font(regular(11.0)).color(t.text_secondary));
-                    copy = ui.link_action(egui::RichText::new(tr("Copy")).font(regular(11.0))).clicked();
+                    ui.label(egui::RichText::new(crate::canvas::comments::ago_long(n.at)).font(regular(11.0)).color(t.text_secondary));
+                    copy = ui.link(egui::RichText::new(tr("Copy")).font(regular(11.0))).clicked();
                 });
             });
         });
