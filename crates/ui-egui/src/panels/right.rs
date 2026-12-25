@@ -254,6 +254,7 @@ pub fn right_panel(app: &mut FigApp, ui: &mut Ui) {
             (tr("Zoom to 100%"), "view.zoom100"),
             (tr("Zoom to 200%"), "view.zoom200"),
             (tr("Zoom to selection"), "view.zoomSelection"),
+            (tr("Zoom to selection or fit"), "view.zoomSelectionOrFit"),
         ] {
             if menu_item(ui, label, crate::shortcuts::shortcut(cmd).unwrap_or("")) {
                 app.run(cmd, json!({}));

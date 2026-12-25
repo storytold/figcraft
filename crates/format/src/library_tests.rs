@@ -160,3 +160,29 @@ fn a_library_image_that_does_not_hash_to_its_key_is_left_out() {
     let lib = read_library(std::io::Cursor::new(&swapped)).unwrap().unwrap();
     assert!(!lib.doc.images.contains_key(&hash), "bytes that don't hash to the key aren't kept under it");
 }
+
+#[test]
+fn an_image_only_the_library_uses_is_reported_when_it_is_left_out() {
+    let (mut d, _, hash) = published();
+    let good = save_bytes(&d, None).unwrap();
+    let member = format!("library/images/{hash}");
+    let swapped = replace_member(&good, &member, Some(b"other bytes"));
+    let mut damaged = good.clone();
+    let at = damaged.windows(member.len()).position(|w| w == member.as_bytes()).unwrap() + member.len();
+    // Past any extra field of the member's header, in its data.
+    damaged[at + 40..at + 60].fill(0);
+    for bytes in [swapped, damaged] {
+        let path = std::env::temp_dir().join(format!("figcraft-library-image-{}.figcraft", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        for loaded in [crate::load_bytes_with_versions(&bytes).unwrap(), crate::load_file_with_versions(&path).unwrap()] {
+            assert_eq!(loaded.left_out.images, 1);
+            assert_eq!(loaded.issues.len(), 1, "{:?}", loaded.issues);
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+    // One the library was published without is no loss.
+    let lib = Arc::make_mut(d.published.as_mut().unwrap());
+    Arc::make_mut(&mut lib.doc).images.clear();
+    let loaded = crate::load_bytes_with_versions(&save_bytes(&d, None).unwrap()).unwrap();
+    assert!(loaded.left_out == Default::default() && loaded.issues.is_empty(), "{:?}", loaded.issues);
+}

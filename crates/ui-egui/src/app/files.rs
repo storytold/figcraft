@@ -48,15 +48,24 @@ impl FigApp {
     /// was handed over as, with `saved` and, while the host has yet to confirm it, `pending`. The
     /// error says why nothing was handed over; it was shown as the user's Save shows it.
     pub(crate) fn save_download(&mut self, keep: Option<&str>) -> Result<Value, String> {
-        let mut r = match self.session.execute("file.saveAs", &json!({"data": true})) {
-            Ok(r) => r,
-            Err(e) => {
-                self.failed("file.saveAs", &e);
-                return Err(e.to_string());
+        // Kept by the platform itself: no file to write here only to hand it over.
+        let tab = self.session.docs.get(figcraft_engine::branches::file_tab(&self.session)).filter(|_| keep.is_some());
+        let kept = tab.and_then(|d| Some((self.services.save_kept(&self.session, d.uid)?, FileSnapshot::of_document_itself(d))));
+        let (kept, file) = kept.unzip();
+        let by_platform = kept.is_some();
+        let mut r = if let Some(file) = file {
+            file.with_font_warning(json!({}))
+        } else {
+            match self.session.execute("file.saveAs", &json!({"data": true})) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.failed("file.saveAs", &e);
+                    return Err(e.to_string());
+                }
             }
         };
         let name = keep.unwrap_or_else(|| r["name"].as_str().unwrap_or_default()).to_string();
-        let delivery = self.deliver_document(&name, &r, keep.is_none());
+        let delivery = kept.unwrap_or_else(|| self.deliver_document(&name, &r, keep.is_none()));
         if let Some(out) = r.as_object_mut() {
             out.remove("data");
             out.insert("name".into(), json!(name));
@@ -68,7 +77,15 @@ impl FigApp {
                 dialogs::file_saved(self, &r);
             }
             Delivery::Pending => {
-                self.toast(i18n::trf("Saving {name}…", &[("name", &name)]));
+                // A host's answer brings the warning along later (`document_stored`), the platform's doesn't.
+                self.toast(if by_platform && r.get("warnings").is_some() {
+                    i18n::trf(
+                        "Saving {name}… Some fonts may be missing from the file's font record: text is bound to font variables in too many mode combinations.",
+                        &[("name", &name)],
+                    )
+                } else {
+                    i18n::trf("Saving {name}…", &[("name", &name)])
+                });
                 r["pending"] = json!(true);
             }
             Delivery::Refused => return Err(format!("{name} wasn't saved: it couldn't be handed over")),

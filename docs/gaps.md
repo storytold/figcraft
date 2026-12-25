@@ -35,7 +35,7 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 | 19 | AI features (with the agent and one-click tools found 2026-12-10) | AI | 36–70 | [target-app-parity](target-app-parity.md) |
 | 20 | Mobile apps (view, mirror, comment, and board editing by touch) | Platforms | 24–48 | [hardware-parity](hardware-parity.md) |
 | 21 | Menu items without a command: none left (landed 2026-10-11) | Feature | — | [parity-checklist](parity-checklist.md) |
-| 22 | Screen readers never run with a person; the browser has no accessibility tree (every desktop window publishes one since 2026-12-10, #3455) | UI/UX | 3–6 | [ui-parity](ui-parity.md) |
+| 22 | Screen readers never run with a person; the browser has no accessibility tree (a page's own document says failed saves through a status element; every desktop window publishes one since 2026-12-10, #3455) | UI/UX | 3–6 | [ui-parity](ui-parity.md) |
 | 23 | CMYK output intent for print PDFs: landed 2026-12-06 with FigCraft's own profile of its conversion; a print shop's press profile stays theirs to apply | File format | — | [file-format-parity](file-format-parity.md) |
 | 24 | Boards: the whiteboard tail (templates, tables, `.jam`, sorting, CSV and PDF in, mentions…) | Feature | 32–64 | [boards-parity](boards-parity.md) |
 | 25 | Checking designs against the design system: none left (`variable.suggest` and the Check designs window landed 2026-12-10, #3459, #3466) | Feature | — | [components-parity](components-parity.md) |

@@ -1437,6 +1437,20 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     super::video_fill::end_unseen(app, ctx);
 }
 
+/// Draw a following picker early only when the canvas took focus from its own field.
+pub(crate) fn show_on_blur(app: &mut FigApp, ctx: &egui::Context, field: Id) -> bool {
+    if !app.session.prefs.keep_color_picker_open || !ctx.read_response(field).is_some_and(|r| r.layer_id.id == window_id()) {
+        return false;
+    }
+    let Some(target @ PickerTarget::Paint { .. }) = &app.ui.picker else { return false };
+    if !current_paint(app, target).is_some_and(|p| matches!(p.kind, PaintKind::Solid { .. } | PaintKind::Gradient(_))) {
+        return false;
+    }
+    show(app, ctx);
+    ctx.request_repaint();
+    true
+}
+
 fn waiting_for_paint(app: &mut FigApp, ctx: &egui::Context, fills: bool) {
     let top = app.ui.picker_button.map_or(140.0, |r| r.min.y);
     let open = beside_design_panel(app, ctx.content_rect(), top);
@@ -1444,7 +1458,7 @@ fn waiting_for_paint(app: &mut FigApp, ctx: &egui::Context, fills: bool) {
     pop.tab = None;
     let message = if fills { tr("Select one layer with a matching fill.") } else { tr("Select one layer with a matching stroke.") };
     if pop.show(ctx, open, Hold { rects: &[], escape: false }, |ui| {
-        ui.label(message);
+        crate::a11y::announce(&ui.label(message), message);
     }) {
         close_picker(app);
     } else {

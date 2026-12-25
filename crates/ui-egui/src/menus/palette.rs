@@ -234,6 +234,7 @@ pub(crate) fn palette_sections(app: &FigApp, q: &str, tab: PaletteTab) -> Vec<(S
         out.push((tr("Plugins").to_string(), plugin_rows(app, q)));
         out.push((tr("Widgets").to_string(), widget_rows(app, q)));
     }
+    out.iter_mut().for_each(|(_, rows)| rows.retain(|r| !r.key.strip_prefix("command:").is_some_and(|id| super::hosted_refuses(app, id))));
     out.retain(|(_, rows)| !rows.is_empty());
     out
 }

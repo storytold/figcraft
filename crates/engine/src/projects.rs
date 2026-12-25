@@ -13,8 +13,12 @@ use std::collections::{BTreeSet, HashSet};
 use figcraft_doc::FileKind;
 use serde::{Deserialize, Serialize};
 
-/// The library format written now.
-pub const VERSION: u32 = 1;
+/// The newest library format this build reads and writes: 2 keeps folder colours.
+pub const VERSION: u32 = 2;
+/// The format a library without folder colours is written in, so a build from before colours
+/// still reads it. One with colours is written as [`VERSION`]: such a build refuses it rather than
+/// saving over it without them.
+pub const PLAIN_VERSION: u32 = 1;
 /// Caps that keep a damaged or hostile library file from costing the app its memory.
 pub const MAX_FOLDERS: usize = 5_000;
 pub const MAX_FILES: usize = 50_000;
@@ -24,6 +28,9 @@ pub const MAX_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_NAME: usize = 120;
 /// The name a folder gets when it has none.
 pub const UNTITLED: &str = "Untitled folder";
+/// The colours a folder can be marked with, by the id it is kept under (the app draws each in its
+/// theme's tone).
+pub const FOLDER_COLORS: &[&str] = &["red", "yellow", "green", "teal", "purple"];
 
 /// Why a library file's text wasn't taken.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,6 +90,9 @@ pub struct Folder {
     pub name: String,
     /// Seconds since 1970.
     pub created: u64,
+    /// One of [`FOLDER_COLORS`] (`None`: no colour).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -186,7 +196,7 @@ impl Projects {
         let clean = clean_name(name);
         let name = self.unique_name(if clean.is_empty() { UNTITLED } else { &clean });
         let id = self.new_id().ok_or("no folder ids are left")?;
-        self.folders.push(Folder { id: id.clone(), name, created: now });
+        self.folders.push(Folder { id: id.clone(), name, created: now, color: None });
         self.unsaved = true;
         Ok(id)
     }
@@ -219,6 +229,21 @@ impl Projects {
             && f.name != name
         {
             f.name = name;
+            self.unsaved = true;
+        }
+        Ok(())
+    }
+
+    /// Mark `id` with `color` (one of [`FOLDER_COLORS`]; `None` takes its colour away).
+    pub fn set_folder_color(&mut self, id: &str, color: Option<&str>) -> Result<(), String> {
+        if let Some(c) = color
+            && !FOLDER_COLORS.contains(&c)
+        {
+            return Err(format!("no colour {c}: use one of {}", FOLDER_COLORS.join(", ")));
+        }
+        let f = self.folder_mut(id).ok_or_else(|| format!("no folder {id}"))?;
+        if f.color.as_deref() != color {
+            f.color = color.map(str::to_string);
             self.unsaved = true;
         }
         Ok(())
@@ -382,6 +407,10 @@ impl Projects {
                 f.name = clean;
                 fixes += 1;
             }
+            if f.color.as_deref().is_some_and(|c| !FOLDER_COLORS.contains(&c)) {
+                f.color = None;
+                fixes += 1;
+            }
         }
         let known: HashSet<String> = self.folders.iter().map(|f| f.id.clone()).collect();
         // Unique paths, in folders that exist.
@@ -459,8 +488,20 @@ impl Projects {
         Ok((projects, fixes))
     }
 
+    /// The format the library is written in: [`PLAIN_VERSION`] unless a folder has a colour.
+    pub fn written_version(&self) -> u32 {
+        if self.folders.iter().any(|f| f.color.is_some()) { VERSION } else { PLAIN_VERSION }
+    }
+
     /// The library as its file keeps it.
     pub fn to_json(&self) -> String {
-        serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".into())
+        let mut value = match serde_json::to_value(self) {
+            Ok(v) => v,
+            Err(_) => return "{}".into(),
+        };
+        if let Some(head) = value.as_object_mut() {
+            head.insert("version".into(), self.written_version().into());
+        }
+        serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into())
     }
 }

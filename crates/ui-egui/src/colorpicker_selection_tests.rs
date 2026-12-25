@@ -579,8 +579,14 @@ fn kept_color_picker_follows_the_selected_paint_and_waits_without_a_target() {
     u.button(at, false);
     u.frame(vec![]);
     assert_eq!(u.app.ui.picker, Some(paint(b)));
+    u.ctx.enable_accesskit();
     u.app.run("select.none", json!({}));
-    u.frame(vec![]);
+    let tree = u.frame_output(vec![]).platform_output.accesskit_update.unwrap();
+    assert!(tree.nodes.iter().any(|(_, node)| {
+        node.role() == egui::accesskit::Role::Status
+            && node.live() == Some(egui::accesskit::Live::Polite)
+            && node.label() == Some("Select one layer with a matching fill.")
+    }));
     assert!(u.app.ui.picker_popover.is_some(), "the window waits for a new selection");
     assert!(!matches!(u.app.ui.picker, Some(PickerTarget::Paint { .. })), "no stale paint target");
     u.app.run("select.set", json!({"ids": [a]}));
@@ -601,4 +607,35 @@ fn a_kept_picker_does_not_follow_the_same_layer_id_into_another_tab() {
     assert_eq!(rect(&mut u.app.session, 10.0), a);
     u.frame(vec![]);
     assert!(u.app.ui.picker.is_none());
+}
+
+#[test]
+fn a_kept_picker_commits_fields_to_their_layer_before_a_canvas_press_selects_another() {
+    for (model, field, draft) in
+        [(0usize, egui::Id::unique("cp_hex").with("click"), "FF0000"), (1, egui::Id::unique(("cp_f", "r")).with("field"), "255")]
+    {
+        let (mut u, a, b) = two();
+        u.app.session.execute("pref.keepColorPickerOpen", &json!({"on": true})).unwrap();
+        let paint = |id| PickerTarget::Paint { fills: true, index: 0, ids: vec![id] };
+        let rgba = |u: &Ui, id| u.app.session.doc().unwrap().node(id).unwrap().fills[0].solid_color().unwrap().to_rgba8();
+        let original = rgba(&u, b);
+        assert_eq!(rgba(&u, a), original);
+        u.ctx.data_mut(|d| d.insert_temp(egui::Id::unique("cp_model"), model));
+        u.app.open_picker(paint(a), None);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        let p = u.ctx.read_response(field).unwrap().rect.center();
+        u.button(p, true);
+        u.button(p, false);
+        u.frame(vec![egui::Event::Text(draft.into())]);
+        u.frame(vec![]);
+        let at = u.app.to_screen(50.0, 10.0);
+        u.button(at, true);
+        u.button(at, false);
+        u.frame(vec![]);
+        assert_eq!(u.app.ui.picker, Some(paint(b)));
+        assert_eq!(rgba(&u, b), original, "the new selection must not receive {draft}");
+        assert_eq!(rgba(&u, a), if model == 0 { [255, 0, 0, 255] } else { [255, original[1], original[2], 255] });
+    }
 }

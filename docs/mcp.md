@@ -49,7 +49,10 @@ stays connected. What agents ask the window to read or write is confined to the 
 page (shown with the `AI-MCP` flag; once set, they apply without it too), unless the app was started
 with automation roots of its own, which apply instead; agents can't change these settings
 (`pref.agents` refuses every request from an agent or the control channel), and the
-`agent_folders` tool tells an agent where it may work. A call that finds FigCraft closed follows
+`agent_folders` tool tells an agent where it may work.
+
+Connecting a client and listing tools, prompts or resources leaves a closed app closed.
+A tool call or explicit resource read that finds FigCraft closed follows
 *When FigCraft is closed* (on the same page with the `AI-MCP` flag; start it by default): `launch`
 starts it and waits for it, `headless` serves a session without a window instead (in the agent
 folders, or the automation roots given to `mcp`), and `error` answers with an error that asks to
@@ -1989,7 +1992,11 @@ FigCraft plays videos without sound, so mute is state only. Without `index` it s
 fill of the layers and reads the first; `index`, the fill's place among the layer's fills as the
 `fill.*` commands count it, sets or reads only that fill and is refused when it isn't a video fill.
 The presenter's `ui.inspect` lists the video fills on screen under `videos` (`id`, `fill`, `time`,
-`playing`, `muted`). Expressions are `{value: {type: number|string|boolean|color|alias, value}}` (`alias` reads
+`playing`, `muted`). A page's Motion timeline (keyframes and clips, `motion.*`) plays in the
+presenter and the preview pane on the player's copy, from when a screen shows (an overlay's from
+when it opens), stepping at the timeline's fps and starting over when it loops (else holding its
+end); showing another screen leaves it, and the file never changes. `ui.inspect` lists them under
+`timelines` (`root`, `timeMs`, `loop`). Expressions are `{value: {type: number|string|boolean|color|alias, value}}` (`alias` reads
 a variable) or `{op: {op, args}}` with `add` (text joins when a string is involved), `subtract`,
 `multiply`, `divide`, `equals`, `notEqual`, `less`, `lessOrEqual`, `greater`, `greaterOrEqual`,
 `and`, `or`, `not` and `negate`; `{inMode: {variable, mode}}` reads a variable's value in one mode
@@ -2240,9 +2247,11 @@ most when it can't be reached).
 - `library.relink {library? (an enabled library; all of them when omitted)}` links the frames a REST
   import made of instances of library components: each keeps its component's library key, and
   becomes an instance of the component with that key in the library (published from a REST import
-  of the library file, which keeps its mains' keys), copied in; overrides are found by comparing
-  values, and the instance's text and boolean values come back as property values (read from the
-  frame's layers, so an edit made after the import stays). One undo step → `{linked, unlinked,
+  of the library file, which keeps its mains' keys), copied in. The importer keeps the main
+  layer id within each keyed component. Relinking uses it to match renamed text and swapped
+  icons before comparing values. Files imported without these ids still use layer names. The
+  instance's text and boolean properties come from the frame's layers, so an edit made after
+  import stays. One undo step → `{linked, unlinked,
   skipped: [{id, name, error}] (libraries that couldn't be read)}`; `unlinked` counts the frames
   still waiting once the libraries it ran on are done, so with one library named it includes frames
   another enabled library has. Refused while no library is enabled. A build pipeline does it in one step:
@@ -3799,6 +3808,10 @@ A name a tool or command doesn't take (`run_command {args}` for `params`, a step
 `id` are taken by every command.
 
 ## Resources
+
+`resources/list` always advertises the document, commands and comments. It also lists Markdown
+documents from an open window or an existing headless session. Listing alone never starts a
+window or chooses a new headless session. List again after opening a file to see its documents.
 
 | URI | Content |
 |---|---|
