@@ -467,8 +467,13 @@ pub fn export_bounds(doc: &Document, id: NodeId) -> Option<Rect> {
     let own = |n: &figcraft_doc::Node, world: Affine| {
         (!n.draws_nothing()).then(|| drawn_bounds(doc, n, world).unwrap_or_else(|| n.own_export_bounds(world)))
     };
+    // A frame's shadows cast from its outline don't follow its children.
+    let grow = |n: &figcraft_doc::Node, kids: Rect| match shadow::solid_outline(doc, n) {
+        Some(_) => n.without_outline_shadows().grow_by_export_effects(kids),
+        None => n.grow_by_export_effects(kids),
+    };
     // A layer that draws nothing at all exports at its box.
-    doc.world_render_bounds_with(id, &own, &|n, kids| n.grow_by_export_effects(kids)).or_else(|| doc.world_render_bounds(id))
+    doc.world_render_bounds_with(id, &own, &grow).or_else(|| doc.world_render_bounds(id))
 }
 
 /// The page area `n` paints itself under `world` (its children aside), measured on the outlines

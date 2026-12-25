@@ -1403,6 +1403,15 @@ impl Node {
         Some(n)
     }
 
+    /// A copy of this node without the drop shadows cast from its outline alone (see
+    /// [`Shadow::from_outline`]): the effects that apply to what its children paint too. Boxed, as
+    /// [`Node::without_ignored_spread`].
+    pub fn without_outline_shadows(&self) -> Box<Node> {
+        let mut n = Box::new(self.clone());
+        n.effects.retain(|e| !matches!(&e.kind, EffectKind::DropShadow(s) if s.from_outline));
+        n
+    }
+
     /// Whether a drop shadow's spread can grow this node's outline (see [`Node::outline_spreads`]):
     /// not a group's or stroked text's, which the renderer spreads as pixels, in page units. Others
     /// can still turn out to be drawn that way (children, images with alpha): counted both ways.

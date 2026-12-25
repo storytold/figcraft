@@ -68,6 +68,27 @@ fn an_unclipped_frames_export_takes_in_the_spread() {
     assert_eq!((p.width(), p.height()), (52, 52));
 }
 
+/// An export makes room for a frame's shadow round the frame, not round its children: theirs are
+/// taken in by themselves.
+#[test]
+fn an_export_grows_by_the_shadow_round_the_frame_alone() {
+    let size = |own: bool, child_shadow: bool| {
+        let (mut d, n) = layer(NodeKind::Frame, 1.0, if own { vec![shadow((0.0, 20.0), 0.0)] } else { vec![] });
+        let c = d.create(n, NodeKind::Rectangle, "C", 30.0, 25.0, 20.0, 10.0).unwrap();
+        let c = d.get_mut(c).unwrap();
+        c.fills = vec![Paint::solid(Color::WHITE)];
+        if child_shadow {
+            c.effects = vec![shadow((0.0, 9.0), 0.0)];
+        }
+        let p = render_node(&d, n, 1.0).unwrap();
+        (p.width(), p.height())
+    };
+    // The child reaches 10 past the right edge, and its shadow 4 past the bottom one.
+    assert_eq!([size(false, false), size(false, true)], [(50, 40), (50, 44)]);
+    // The frame's shadow reaches 20 below the frame, past the child's.
+    assert_eq!([size(true, false), size(true, true)], [(50, 60), (50, 60)]);
+}
+
 /// A group has no outline of its own: its pixels cast the shadow, as without the mark.
 #[test]
 fn a_group_casts_from_its_pixels() {
