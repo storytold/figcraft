@@ -88,6 +88,113 @@ fn save_chosen_again_while_writing_saves_the_tab_it_was_chosen_in() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A due auto-save held back by an edit in progress: a short gesture says nothing, one that goes
+/// on says so once, and saving going on again is said too (#3925).
+#[test]
+fn an_auto_save_held_back_by_an_edit_in_progress_says_so() {
+    let dir = std::env::temp_dir().join(format!("figcraft-auto-save-blocked-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("doc.figcraft");
+    let mut s = Session::new();
+    s.execute("file.saveAs", &json!({"path": file.to_string_lossy()})).unwrap();
+    s.execute("pref.autoSave", &json!({"on": true})).unwrap();
+    let mut app = FigApp::new(s, Box::new(NoServices));
+    let ctx = egui::Context::default();
+    // The gesture's end is a change of its own: the save waits its pause, then the file is written.
+    let save = |app: &mut FigApp, now: f64| {
+        let due = now + crate::AUTO_SAVE_SECS;
+        app.auto_save_tick(&ctx, now);
+        app.auto_save_tick(&ctx, due);
+        while !app.ui.auto_saving.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            app.auto_save_tick(&ctx, due);
+        }
+    };
+    let toast = |app: &mut FigApp| app.ui.toast.take().map(|(t, _)| t);
+    // A short gesture holds the save back a moment, silently.
+    app.session.execute("shape.rectangle", &json!({"width": 10, "height": 10})).unwrap();
+    app.auto_save_tick(&ctx, 0.0);
+    app.session.begin_interaction("Move").unwrap();
+    app.auto_save_tick(&ctx, 10.0);
+    app.session.commit_interaction().unwrap();
+    save(&mut app, 11.0);
+    assert!(!app.session.ds().unwrap().is_dirty(), "saved once the gesture ended");
+    assert_eq!(toast(&mut app), None);
+    // One left open holds it back: past a while the window says so, once.
+    app.session.execute("shape.rectangle", &json!({"x": 50, "width": 10, "height": 10})).unwrap();
+    app.auto_save_tick(&ctx, 100.0);
+    app.session.begin_interaction("Move").unwrap();
+    app.auto_save_tick(&ctx, 110.0);
+    app.auto_save_tick(&ctx, 110.0 + crate::clock::AUTO_SAVE_BLOCKED_SECS / 2.0);
+    assert_eq!(toast(&mut app), None, "not yet");
+    app.auto_save_tick(&ctx, 110.0 + crate::clock::AUTO_SAVE_BLOCKED_SECS);
+    assert!(toast(&mut app).is_some_and(|t| t.contains("waiting")), "said");
+    app.auto_save_tick(&ctx, 110.0 + crate::clock::AUTO_SAVE_BLOCKED_SECS * 2.0);
+    assert_eq!(toast(&mut app), None, "only once");
+    assert!(app.session.ds().unwrap().is_dirty());
+    // Once it ends, the file is saved and the window says saving goes on.
+    app.session.cancel_interaction().unwrap();
+    save(&mut app, 1000.0);
+    assert!(toast(&mut app).is_some_and(|t| t.contains("again")), "said again");
+    assert!(!app.session.ds().unwrap().is_dirty(), "saved");
+    // Short gestures between edits made less than the pause apart, for longer than the warning
+    // waits: none holds the save back for long, and nothing is said.
+    let r = app.session.execute("shape.rectangle", &json!({"x": 100, "width": 10, "height": 10})).unwrap()["id"].clone();
+    let mut now = 2000.0;
+    while now < 2000.0 + 1.5 * crate::clock::AUTO_SAVE_BLOCKED_SECS {
+        app.session.begin_interaction("Move").unwrap();
+        app.auto_save_tick(&ctx, now);
+        app.session.cancel_interaction().unwrap();
+        app.session.execute("node.set", &json!({"id": r, "props": {"name": format!("{now}")}})).unwrap();
+        app.auto_save_tick(&ctx, now + 0.5);
+        assert_eq!(toast(&mut app), None, "at {now}");
+        now += 1.0;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A client reading the file more often than the auto-save pause (an agent polling) neither keeps
+/// the save waiting nor hides that an edit in progress holds it back (#3925).
+#[test]
+fn reads_polled_faster_than_the_auto_save_pause_hold_neither_the_save_nor_its_warning() {
+    let dir = std::env::temp_dir().join(format!("figcraft-auto-save-polled-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("doc.figcraft");
+    let mut s = Session::new();
+    s.execute("file.saveAs", &json!({"path": file.to_string_lossy()})).unwrap();
+    s.execute("pref.autoSave", &json!({"on": true})).unwrap();
+    let mut app = FigApp::new(s, Box::new(NoServices));
+    let ctx = egui::Context::default();
+    let r = app.session.execute("shape.rectangle", &json!({"width": 10, "height": 10})).unwrap()["id"].clone();
+    let step = crate::AUTO_SAVE_SECS / 3.0;
+    let mut now = 0.0;
+    let poll = |app: &mut FigApp, now: &mut f64, until: f64| {
+        let mut said = Vec::new();
+        while *now < until && app.session.ds().unwrap().is_dirty() {
+            app.session.execute("node.get", &json!({"id": r})).unwrap();
+            app.auto_save_tick(&ctx, *now);
+            while !app.ui.auto_saving.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                app.auto_save_tick(&ctx, *now);
+            }
+            said.extend(app.ui.toast.take().map(|(t, _)| t));
+            *now += step;
+        }
+        said
+    };
+    app.session.begin_interaction("Move").unwrap();
+    let said = poll(&mut app, &mut now, crate::clock::AUTO_SAVE_BLOCKED_SECS + 1.0);
+    assert!(said.iter().any(|t| t.contains("waiting")), "the held-back save is said: {said:?}");
+    assert!(app.session.ds().unwrap().is_dirty());
+    app.session.cancel_interaction().unwrap();
+    let start = now;
+    let said = poll(&mut app, &mut now, start + crate::clock::AUTO_SAVE_BLOCKED_SECS);
+    assert!(!app.session.ds().unwrap().is_dirty(), "saved while the reads went on");
+    assert!(now - start <= crate::AUTO_SAVE_SECS + 2.0 * step, "after the pause");
+    assert!(said.iter().any(|t| t.contains("again")), "{said:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn an_auto_save_waits_for_an_agents_save_instead_of_racing_it() {
     let dir = std::env::temp_dir().join(format!("figcraft-auto-save-race-{}", std::process::id()));

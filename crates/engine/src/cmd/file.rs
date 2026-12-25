@@ -88,7 +88,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "file.open",
             "Open",
-            "{path | data (base64) + name (tells the format; opens as a new unsaved document), variables? (REST: the local variables JSON as an object, JSON text or a path; default `<name>.variables.json` or `variables.json` next to the file), higherFigLimits? (.fig: allow more memory for this open), reload? (a file already open: read it again into its tab, which must have no unsaved changes)} (.figcraft, .json: FigCraft or REST API file JSON, .fig (best effort), .penpot, .sketch (Sketch 48 or newer, best effort), .xd (Adobe XD, best effort), .svg, .png, .jpg …); REST, .fig, .penpot, .sketch and .xd imports return `warnings`; a file opened anew returns `summary` {name, pages, layers, images} (one that was already open returns its `index`, with `stale: true` when the file changed on disk since the tab read or saved it, or `reloaded: true` after `reload`)",
+            "{path | data (base64) + name (tells the format; opens as a new unsaved document), variables? (REST: the local variables JSON as an object, JSON text or a path; default `<name>.variables.json` or `variables.json` next to the file), higherFigLimits? (.fig: allow more memory for this open), reload? (a file already open: read it again into its tab, which must have no unsaved changes), whole? (with data: open nothing, and fail, when some of the file's content (images, versions, branches, its published library) couldn't be read)} (.figcraft, .json: FigCraft or REST API file JSON, .fig (best effort), .penpot, .sketch (Sketch 48 or newer, best effort), .xd (Adobe XD, best effort), .svg, .png, .jpg …); REST, .fig, .penpot, .sketch and .xd imports return `warnings`; a file opened anew returns `summary` {name, pages, layers, images} (one that was already open returns its `index`, with `stale: true` when the file changed on disk since the tab read or saved it, or `reloaded: true` after `reload`)",
             false,
             open
         ),
@@ -164,7 +164,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "file.exportPrototypeHtml",
             "Export prototype as HTML",
-            "{path?, page? (page id, default the current page)}  one self-contained HTML file that plays the page's prototype in any browser, offline: every visible top-level frame as an image (starting at the first flow, else the first frame), click (mouse down / up), mouse enter and mouse leave interactions that navigate, go back or open a web link, while hovering that shows a frame until the pointer leaves (mouse and pen, not touch), and After delay ones that navigate, go back or open a web link once their screen has shown for the delay (screens change instantly); those of these triggers that set a variable, set a variable mode or have a conditional run all their actions in the page: number, string and boolean variables start at their values in the frame's modes, a conditional runs the first block whose condition holds (the operators of `proto.evaluate`), and the first of its links that acts is followed (mouse down on the press, mouse up on the release, the click only when mouse up did nothing, and from the keyboard all three in that order; while hovering shows the screen its first navigate goes to, and the variables it changed go back when the pointer leaves, but stay when a screen change ends it); a navigate link plays its transition (dissolve, move in/out, push, slide in/out with their direction, duration and easing; smart animate as a dissolve; while hovering shows at once) and going back plays it reversed; returns {frames, warnings (what was left out: other triggers, delays on mouse triggers, overlays, scrolling, colour variables, layers bound to variables keeping their exported look, smart animate played as dissolve)} and base64 `data` without a path",
+            "{path?, page? (page id, default the current page)}  one self-contained HTML file that plays the page's prototype in any browser, offline: every visible top-level frame as an image (starting at the first flow, else the first frame), click (mouse down / up), mouse enter and mouse leave interactions that navigate, go back or open a web link, while hovering that shows a frame until the pointer leaves (mouse and pen, not touch), and After delay ones that navigate, go back or open a web link once their screen has shown for the delay (screens change instantly); those of these triggers that set a variable, set a variable mode or have a conditional run all their actions in the page: number, string and boolean variables start at their values in the frame's modes, a conditional runs the first block whose condition holds (the operators of `proto.evaluate`), and the first of its links that acts is followed (mouse down on the press, mouse up on the release, the click only when mouse up did nothing, and from the keyboard all three in that order; while hovering shows the screen its first navigate goes to, and the variables it changed go back when the pointer leaves, but stay when a screen change ends it); key/gamepad interactions navigate, go back or open a web link while their screen is shown: a key or combination the page hears, or a button of a standard-mapped controller read through the browser's Gamepad API while the page has the focus (some browsers block a new tab opened from a controller button), not those with a hold time; a navigate link plays its transition (dissolve, move in/out, push, slide in/out with their direction, duration and easing; smart animate as a dissolve; while hovering shows at once) and going back plays it reversed; returns {frames, warnings (what was left out: other triggers, keys browsers don't report, key holds, delays on mouse triggers, overlays, scrolling, colour variables, layers bound to variables keeping their exported look, smart animate played as dissolve)} and base64 `data` without a path",
             false,
             export_prototype_html
         ),
@@ -240,6 +240,9 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         spec!("file.rename", "Rename file", "{name}", true, |s, p| {
             let name = req_string("file.rename", p, "name")?;
+            if s.front_is_hosted() {
+                return Err(EngineError::Disabled("file.rename".into(), crate::HOSTED_NAME.into()));
+            }
             s.doc_mut()?.name = name;
             ok()
         }),
@@ -573,6 +576,9 @@ fn recover(s: &mut Session, p: &Value) -> Result<Value> {
 fn close(s: &mut Session, p: &Value) -> Result<Value> {
     let i = if get(p, "index").is_none() { s.active } else { req_index("file.close", p, "index")? };
     let Some(ds) = s.docs.get(i) else { return Err(bad("file.close", "no such document")) };
+    if ds.hosted {
+        return Err(EngineError::Disabled("file.close".into(), crate::HOSTED_CLOSE.into()));
+    }
     // A branch tab's edits are in its main file already (which then has unsaved changes).
     if ds.branch_of.is_none() && ds.is_dirty() && !boolean(p, "force").unwrap_or(false) {
         s.request_ui("dialog.unsaved", json!({"index": i}));
@@ -622,6 +628,9 @@ mod staging_write_tests;
 
 #[cfg(test)]
 mod thumbnail_tests;
+
+#[cfg(test)]
+mod whole_open_tests;
 
 #[cfg(test)]
 mod zip_cap_tests;
