@@ -465,6 +465,11 @@ whatever FigCraft's settings say, as above.
   string and gradients can be written `{"type": "linearGradient", "stops": ["#7048E8", "#1098AD"]}`;
   the engine reads them as its paint JSON, so `run_command`, `figcraft-cli run` and the control
   channel take them too. Effects passed through the MCP tools may use hex `color` strings as well.
+- To span one gradient across separate layers, use `fill.set` with
+  `{"ids":[12,15],"spanGradient":true,"paint":{"type":"linearGradient","stops":["#7048E8","#1098AD"],"from":[0,0.5],"to":[1,0.5]}}`.
+  The handles are relative to the combined page-aligned bounds, including any gaps. Use two or
+  more whole layers on one page. Each keeps its own editable fill, so the gradient moves with
+  each layer afterwards. Omit `spanGradient` to repeat the gradient in each layer.
 - **Blend modes**: `blend` on a layer (`node.set`) or a paint (`fill.set` / `stroke.set`) is a
   menu label or CSS keyword (`"Normal"`, `"pass through"`, `"multiply"`, `"plusDarker"`, ...;
   `normal` is Normal). Every layer starts as pass-through: a shape's or text's blended paints blend

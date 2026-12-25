@@ -1338,6 +1338,19 @@ fn gradient_controls(
     } else {
         inset(ui, actions);
     }
+    if let PickerTarget::Paint { fills: true, index, ids } = target
+        && ids.len() > 1
+        && figcraft_engine::vectoredit::selected_regions(&app.session, ids).is_none()
+        && widgets::start_row(ui, 16.0, |ui| widgets::button(ui, tr("Span gradient across layers"), false, true)).inner.clicked()
+    {
+        finish(app);
+        if app.run("fill.set", json!({"ids":ids, "index":index, "paint":paint, "spanGradient":true})).is_some() {
+            // Each layer now has different local handles. A further write from this picker
+            // would copy the first layer's handles onto the others.
+            close(app);
+            return None;
+        }
+    }
     // The selected stop's colour can come from a colour variable.
     if let PickerTarget::Paint { fills, index, ids } = target {
         let field = format!("{}/{index}/stops/{sel}/color", if *fills { "fills" } else { "strokes" });

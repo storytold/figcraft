@@ -311,6 +311,27 @@ fn a_gradient_drag_released_off_the_canvas_ends_there() {
     }
 }
 
+#[test]
+fn span_gradient_keeps_both_layers_selected_and_closes_the_common_picker() {
+    let (mut u, a, b) = two();
+    let ids = vec![a, b];
+    let gradient = json!({"type":"linearGradient","from":[0,0.5],"to":[1,0.5],"stops":["#ff0000","#0000ff"]});
+    u.app.run("select.set", json!({"ids":ids})).unwrap();
+    u.app.run("fill.set", json!({"paint":gradient})).unwrap();
+    u.app.open_picker(PickerTarget::Paint { fills: true, index: 0, ids: ids.clone() }, None);
+    let depth = u.app.session.undo_depth().0;
+    crate::missing_fonts_tests::click_button(&mut u, "Span gradient across layers");
+    assert!(u.app.ui.picker.is_none());
+    assert_eq!(u.app.session.selection(), ids);
+    assert_eq!(u.app.session.undo_depth().0, depth + 1);
+    let doc = u.app.session.doc().unwrap();
+    let axis = |id| {
+        let figcraft_color::PaintKind::Gradient(g) = &doc.node(id).unwrap().fills[0].kind else { panic!("gradient") };
+        (g.from.0, g.to.0)
+    };
+    assert!(axis(a).1 > 1.0 && axis(b).0 < 0.0, "the gradient crosses the gap between the layers");
+}
+
 /// A rectangle with a linear gradient fill, selected, its picker open and the canvas settled; a
 /// second layer drawn after it leaves an undo step that isn't the gradient's. Rulers on or off.
 fn gradient_ui(rulers: bool) -> Ui {
