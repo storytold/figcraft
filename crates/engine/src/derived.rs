@@ -160,10 +160,11 @@ pub fn normalize(doc: &mut Document, before: &Document) {
             .filter_map(|i| doc.node_arc(i).map(|a| (a.clone(), doc.dirty().contains(&i))))
             .collect();
         figcraft_layout::layout_frame(doc, f, &m);
-        // A mirrored frame takes its position from the component. A rebuild can give it
-        // the main's size temporarily, until this layout reapplies the instance's content.
-        if let Some((frame, _)) = kept.first().filter(|(n, _)| n.id == f && n.source.is_none()) {
-            keep_resize_anchor(doc, before, f, (frame.width, frame.height));
+        if let Some((frame, _)) = kept.first().filter(|(n, _)| n.id == f) {
+            // Sync may have temporarily given a copy its main's size. Measure its
+            // actual growth from the last settled instance, including overrides.
+            let was = before.node(f).filter(|old| frame.source.is_some() && old.source == frame.source).unwrap_or(frame);
+            keep_resize_anchor(doc, before, f, (was.width, was.height));
         }
         for (a, was_dirty) in kept {
             doc.keep_if_unchanged(a, was_dirty);
