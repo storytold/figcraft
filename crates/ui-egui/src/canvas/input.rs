@@ -90,17 +90,25 @@ pub(crate) struct WheelInput {
 
 #[cfg(target_os = "linux")]
 impl WheelInput {
-    /// Like egui's resting-finger timeout: a finger gesture whose `End` never arrives ends after
-    /// a second of silence, so a later pixel-only mouse wheel is not mistaken for its tail.
+    /// A finger gesture whose `End` never arrives ends after a second of silence, so a later
+    /// pixel-only mouse wheel is not mistaken for its tail. egui's 1 s resting-finger timeout
+    /// applies only to a source it knows is a trackpad (macOS); on Linux, whose source is always
+    /// `Unknown`, egui falls back to 0.15 s, which would end a resting finger's gesture and hand
+    /// its continuation to the mouse state as a pixel-only wheel. This keeps the full second.
     const GESTURE_TIMEOUT: f64 = 1.0;
 
     /// Whether a wheel event belongs to the mouse. egui-winit reports every non-macOS source as
-    /// `Unknown`, and winit drops the Wayland axis source, so pixel (`Point`) events arrive as
-    /// `Unknown` too. Only a `Start` opens a finger gesture: a pixel-only mouse wheel reports
-    /// `Move` without one, while finger motion continues inside an open gesture. `End`/`Cancel`
-    /// close it. winit never emits a `Start` phase for a `continuous`-source device (a pointing
-    /// stick or button-based scroll, not a finger touchpad), so it cannot be told from a pixel-only
-    /// wheel; see [`Self::GESTURE_TIMEOUT`] for a gesture whose `End` never arrives.
+    /// `Unknown`, and winit keeps the Wayland axis source for its own phase policy: wheel,
+    /// wheel-tilt and continuous sources, and any discrete step, report `Move` and never `Start`
+    /// (storytold/winit `5506b1a9`, "W13"), so pixel (`Point`) events arrive as `Unknown` too.
+    /// Only a `Start` opens a finger gesture: a pixel-only mouse wheel reports `Move` without
+    /// one, while finger motion continues inside an open gesture. `End`/`Cancel` close it. A
+    /// `continuous`-source device (a pointing stick or button-based scroll, not a finger
+    /// touchpad) never reports `Start`, so it cannot be told from a pixel-only wheel. A compositor
+    /// that sends no `wl_pointer.axis_source` at all cannot be told apart either: its pixel-only
+    /// wheels emit the same `Start`…`Move` stream as a finger gesture and send no `axis_stop`, so
+    /// they take the touchpad gain; see [`Self::GESTURE_TIMEOUT`] for a gesture whose `End`
+    /// never arrives.
     fn is_mouse_event(&mut self, source: egui::MouseWheelSource, unit: egui::MouseWheelUnit, phase: egui::TouchPhase, time: f64) -> bool {
         match source {
             egui::MouseWheelSource::Wheel => true,
@@ -878,13 +886,15 @@ mod wheel_input_tests {
         assert_eq!(touchpad, Vec2::ZERO);
         assert_eq!(wheels.last_was_mouse, Some(true));
 
-        // A finger gesture starts with `Start` (whose delta egui ignores) and continues with `Move`.
+        // A finger gesture starts with `Start`, which carries the gesture's first delta the way
+        // winit sends it (egui's smoothing ignores a `Start` delta; only the phase opens the
+        // gesture), and continues with `Move`.
         let (_, mouse, touchpad, _) = frame(
             &ctx,
             &mut wheels,
             1.0 + 1.0 / 60.0,
             vec![
-                wheel_phase(MouseWheelSource::Unknown, MouseWheelUnit::Point, 0.0, TouchPhase::Start),
+                wheel_phase(MouseWheelSource::Unknown, MouseWheelUnit::Point, -3.0, TouchPhase::Start),
                 wheel(MouseWheelSource::Unknown, MouseWheelUnit::Point, -6.0),
             ],
         );
