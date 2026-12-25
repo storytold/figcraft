@@ -787,3 +787,27 @@ fn an_absolute_child_of_an_auto_layout_frame_still_aligns_to_it() {
     s.execute("align.right", &json!({"ids": [kid]})).unwrap();
     assert_eq!(s.doc().unwrap().world_bounds(kid).unwrap().x1, 200.0);
 }
+
+#[test]
+fn hug_growth_and_shrink_keep_the_aligned_point_only_on_the_outer_frame() {
+    for (axis, main, cross) in [("horizontal", "center", "max"), ("vertical", "max", "center")] {
+        let mut s = Session::new();
+        let f = al_frame(&mut s, json!({"layout": axis, "sizingH": "hug", "sizingV": "hug", "mainAlign": main, "crossAlign": cross}));
+        let child = id(s.execute("frame.create", &json!({"parent": f, "width": 20, "height": 20})).unwrap());
+        set(
+            &mut s,
+            child,
+            json!({"layout": "horizontal", "mainAlign": "max", "crossAlign": "max", "sizingH": "hug", "sizingV": "hug", "padding": 0}),
+        );
+        let r = rect(&mut s, child, 20.0, 20.0, "#abc");
+        let (x, y) = pos(&s, f);
+        set(&mut s, r, json!({"width": 80, "height": 50}));
+        assert_eq!(size(&s, f), (80.0, 50.0));
+        assert_eq!(pos(&s, f), (x - 30.0, y - 30.0), "keep the bottom centre");
+        assert_eq!(pos(&s, child), (0.0, 0.0), "the parent places the child");
+        set(&mut s, r, json!({"width": 20, "height": 20}));
+        assert_eq!(pos(&s, f), (x, y));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(pos(&s, f), (x - 30.0, y - 30.0));
+    }
+}
