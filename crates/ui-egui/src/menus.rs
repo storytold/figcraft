@@ -309,13 +309,17 @@ pub fn invoke(app: &mut FigApp, id: &str) {
             }
             // A partial copy put temporary layers on the engine clipboard; mirror their SVG.
             let refused = partial && ran.is_none();
-            let svg = if partial { ran.and_then(|_| figcraft_engine::cmd::edit::clipboard_svg(&app.session)) } else { svg };
+            let svg = if partial { ran.as_ref().and_then(|_| figcraft_engine::cmd::edit::clipboard_svg(&app.session)) } else { svg };
             // Mirror to the system clipboard (text or SVG, else a marker) and remember it, so a
             // later paste knows whether the clipboard still holds our layers. Control-channel
             // gestures keep the engine's copy but never replace the user's clipboard; `run` then
             // invalidates the old mirror because it no longer describes the engine clipboard.
             if !app.control_synthetic && !refused {
-                let text = if let Some(svg) = svg {
+                let design_text = plain.clone().unwrap_or_else(|| format!("figcraft://clipboard/{}", ids.len()));
+                let design_html = (ran.is_some() && !partial).then(|| figcraft_engine::cmd::edit::clipboard_design_html(&app.session)).flatten();
+                let text = if design_html.is_some_and(|html| app.clipboard_set_design(&html, &design_text)) {
+                    design_text
+                } else if let Some(svg) = svg {
                     app.clipboard_set_svg(&svg, &name);
                     svg
                 } else {

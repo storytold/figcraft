@@ -239,7 +239,7 @@ impl<'d> Exporter<'d> {
                     td.take_paragraph_style(paragraph);
                     let fills = [Paint::solid(Color::BLACK)];
                     f.push(("fillPaints", self.paints(style.fills.as_deref().unwrap_or(&fills), true, &none)));
-                    self.text(&td, &fills, &mut f);
+                    self.text(&td, &fills, &mut f, Some((100.0, 100.0)));
                 }
                 StyleKind::Animation { .. } => {}
             }

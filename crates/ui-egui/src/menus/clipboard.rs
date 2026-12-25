@@ -63,9 +63,17 @@ pub(crate) fn paste_event(app: &mut FigApp, event_text: Option<&str>, at: Option
     if sys_text.as_deref().is_some_and(|t| crate::widgets::style_picker::paste_style(app, t)) {
         return;
     }
-    // Only HTML that holds readable design data takes this path; other HTML pastes as before.
+    // The text matching `last_copy` means the system clipboard still holds what we mirrored only
+    // while the engine clipboard is the one we mirrored. A control-channel copy changes the engine
+    // clipboard without writing the system clipboard, so its generation no longer matches and the
+    // user's own text is pasted instead of the programmatic selection.
+    let ours = sys_text.as_deref().is_some_and(|t| our_copy(app, t));
+    // Only HTML that holds readable design data takes this path; other HTML pastes as before. Our
+    // own copy is already in the engine clipboard (with images and bindings intact), so a self-paste
+    // keeps using it instead of re-reading the HTML mirror.
     let html = app.services.clipboard_get_html();
-    if let Some((html, bytes)) = html.as_deref().and_then(|h| figcraft_engine::cmd::edit::design_clipboard_buffer(h).map(|bytes| (h, bytes))) {
+    if !ours && let Some((html, bytes)) = html.as_deref().and_then(|h| figcraft_engine::cmd::edit::design_clipboard_buffer(h).map(|bytes| (h, bytes)))
+    {
         if dev_mode_refuses(app, "edit.paste") {
             return;
         }
@@ -74,11 +82,6 @@ pub(crate) fn paste_event(app: &mut FigApp, event_text: Option<&str>, at: Option
         crate::design_paste::paste(app, bytes, source, text, at);
         return;
     }
-    // The text matching `last_copy` means the system clipboard still holds what we mirrored only
-    // while the engine clipboard is the one we mirrored. A control-channel copy changes the engine
-    // clipboard without writing the system clipboard, so its generation no longer matches and the
-    // user's own text is pasted instead of the programmatic selection.
-    let ours = sys_text.as_deref().is_some_and(|t| our_copy(app, t));
     let (cx, cy) = at.or_else(|| app.session.ds().ok().map(|d| (d.view.cx, d.view.cy))).unwrap_or((0.0, 0.0));
     let file = app.services.clipboard_image_file();
     if file.is_some() || !ours {

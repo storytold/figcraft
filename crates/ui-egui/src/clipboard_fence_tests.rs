@@ -17,6 +17,12 @@ use crate::{FigApp, Services};
 struct Recorded {
     text: Vec<String>,
     svg_names: Vec<String>,
+    /// Native design writes attempted: `(html, alt_text)`.
+    designs: Vec<(String, String)>,
+    /// Whether the test platform accepts native design HTML.
+    accept_design: bool,
+    /// The HTML flavour the system clipboard holds, when one was accepted.
+    last_html: Option<String>,
     pngs: usize,
     /// What the system clipboard holds now (the last text written).
     last_text: Option<String>,
@@ -36,9 +42,23 @@ impl Services for Clipboard {
         self.0.lock().unwrap().svg_names.push(name.into());
         self.clipboard_set_text(svg);
     }
+    /// Record a native design write and accept it when the test platform does.
+    fn clipboard_set_design(&mut self, html: &str, alt_text: &str) -> bool {
+        let mut r = self.0.lock().unwrap();
+        r.designs.push((html.to_string(), alt_text.to_string()));
+        if r.accept_design {
+            r.last_html = Some(html.to_string());
+            r.last_text = Some(alt_text.to_string());
+        }
+        r.accept_design
+    }
     /// Return the test system clipboard's last text.
     fn clipboard_get_text(&mut self) -> Option<String> {
         self.0.lock().unwrap().last_text.clone()
+    }
+    /// Return the test system clipboard's HTML flavour.
+    fn clipboard_get_html(&mut self) -> Option<String> {
+        self.0.lock().unwrap().last_html.clone()
     }
     /// Count a PNG clipboard write in the test clipboard service.
     fn clipboard_set_png(&mut self, _w: u32, _h: u32, _rgba: &[u8]) {
@@ -293,4 +313,75 @@ fn design_copies_offer_a_named_file_and_literal_svg_text_stays_plain() {
         assert_eq!(w.app.services.clipboard_get_text().as_deref(), Some(literal));
     }
     assert_eq!(w.recorded.lock().unwrap().svg_names.len(), 3);
+}
+
+/// Asserts a user's design copy writes native design HTML when the platform takes it (with the
+/// plain-text alternative), falls back to SVG when it doesn't, and a synthetic copy writes neither.
+#[test]
+fn a_design_copy_prefers_native_html_and_falls_back_to_svg() {
+    let mut w = Win::new();
+    w.recorded.lock().unwrap().accept_design = true;
+    crate::menus::invoke(&mut w.app, "edit.copy");
+    {
+        let r = w.recorded.lock().unwrap();
+        assert_eq!(r.designs.len(), 1, "the native design HTML was written");
+        let (html, alt) = &r.designs[0];
+        assert!(html.contains("data-metadata=\"<!--(figmeta)"), "{html:.120}");
+        assert!(figcraft_engine::cmd::edit::design_clipboard_buffer(html).is_some(), "canvas payload present");
+        assert_eq!(alt, "figcraft://clipboard/1");
+        assert!(r.svg_names.is_empty(), "no SVG mirror when native HTML is accepted");
+        assert_eq!(r.last_text.as_deref(), Some("figcraft://clipboard/1"));
+    }
+    assert_eq!(w.app.ui.last_copy.as_deref(), Some("figcraft://clipboard/1"));
+    assert_eq!(w.app.ui.last_copy_generation, w.app.session.clipboard.layers_generation);
+
+    // The platform refusing the HTML leaves the SVG mirror as before.
+    w.recorded.lock().unwrap().accept_design = false;
+    crate::menus::invoke(&mut w.app, "edit.copy");
+    {
+        let r = w.recorded.lock().unwrap();
+        assert_eq!(r.designs.len(), 2, "native write was attempted");
+        assert_eq!(r.svg_names.len(), 1, "SVG mirror took over");
+        assert!(r.last_text.as_deref().is_some_and(|t| t.starts_with("<svg")), "{:?}", r.last_text);
+    }
+
+    // Cut mirrors the same native HTML.
+    w.recorded.lock().unwrap().accept_design = true;
+    crate::menus::invoke(&mut w.app, "edit.cut");
+    {
+        let r = w.recorded.lock().unwrap();
+        assert_eq!(r.designs.len(), 3, "cut writes native design HTML too");
+        assert_eq!(r.designs[2].1, "figcraft://clipboard/1");
+    }
+    let page = w.app.session.page().unwrap();
+    assert!(w.app.session.doc().unwrap().node(page).unwrap().children.is_empty(), "cut removed the layer");
+
+    // Synthetic input is fenced from the native design flavour too.
+    let _ = w.app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 100, "height": 50}));
+    let _ = w.app.run("select.all", json!({}));
+    w.app.control_synthetic = true;
+    crate::menus::invoke(&mut w.app, "edit.copy");
+    w.app.control_synthetic = false;
+    assert_eq!(w.recorded.lock().unwrap().designs.len(), 3, "synthetic copy leaves the system clipboard alone");
+}
+
+/// Asserts a paste of FigCraft's own design copy keeps using the engine clipboard (images and
+/// bindings intact) instead of re-importing the HTML mirror.
+#[test]
+fn a_self_paste_of_a_native_design_copy_uses_the_engine_clipboard() {
+    let mut w = Win::new();
+    w.recorded.lock().unwrap().accept_design = true;
+    crate::menus::invoke(&mut w.app, "edit.copy");
+    let before = w.app.session.clipboard.layers_generation;
+    assert_eq!(w.recorded.lock().unwrap().designs.len(), 1);
+    assert!(w.app.services.clipboard_get_html().is_some(), "the mirror is on the system clipboard");
+    let page = w.app.session.page().unwrap();
+    assert_eq!(w.app.session.doc().unwrap().node(page).unwrap().children.len(), 1);
+
+    // The platform hands over the plain-text flavour written with the HTML.
+    let alt = w.app.services.clipboard_get_text();
+    crate::menus::paste(&mut w.app, alt.as_deref(), None);
+    assert_eq!(w.app.session.doc().unwrap().node(page).unwrap().children.len(), 2, "the copy pasted");
+    assert_eq!(w.app.session.clipboard.layers_generation, before, "engine paste, not the HTML mirror");
+    assert_eq!(w.app.ui.last_copy.as_deref(), Some("figcraft://clipboard/1"));
 }
