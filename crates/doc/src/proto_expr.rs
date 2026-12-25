@@ -248,7 +248,11 @@ fn as_text(v: &VariableValue) -> Option<String> {
     match v {
         VariableValue::String(s) => Some(s.clone()),
         VariableValue::Number(_) | VariableValue::Boolean(_) => Some(v.display()),
-        VariableValue::Color(_) | VariableValue::Alias(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => None,
+        VariableValue::Color(_)
+        | VariableValue::Easing(_)
+        | VariableValue::Alias(_)
+        | VariableValue::ColorAlpha { .. }
+        | VariableValue::ColorMix { .. } => None,
     }
 }
 
@@ -289,7 +293,7 @@ fn apply(op: ExprOp, vals: &[VariableValue]) -> Option<VariableValue> {
         Add => fold(|a, b| Some(a + b)),
         Subtract => fold(|a, b| Some(a - b)),
         Multiply => fold(|a, b| Some(a * b)),
-        Divide => fold(|a, b| (b != 0.0).then(|| a / b)),
+        Divide => fold(|a, b| (b != 0.0).then_some(a / b)),
         Equals | NotEqual => {
             let (first, rest) = vals.split_first()?;
             if rest.is_empty() {

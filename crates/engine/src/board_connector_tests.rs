@@ -8,7 +8,7 @@ use serde_json::json;
 
 use crate::Session;
 use crate::board::route;
-use crate::board_tests::{board, connector, drawn, id, near, node};
+use crate::board_tests::{board, connector, drawn, id, near, node, size_label};
 use crate::tools::{PointerEvent, PointerKind, handle_at};
 
 /// A board with three 100 × 100 shapes in a row 300 apart, and an elbow connector from the
@@ -312,4 +312,30 @@ fn a_connector_end_snaps_to_the_attach_point_under_the_pointer() {
         (End::Node { node: a, side: Side::Right, at: None }, End::Node { node: b, side: Side::Top, at: None })
     );
     assert_eq!(drawn(&s, k), vec![Point::new(104.0, 50.0), Point::new(350.0, 196.0)]);
+}
+
+#[test]
+fn an_object_moved_onto_only_an_elbows_label_slides_the_label_clear() {
+    let mut s = board();
+    let mut shape = |x: f64, y: f64, w: f64, h: f64| id(&s.execute("board.shape", &json!({"x": x, "y": y, "width": w, "height": h})).unwrap(), "id");
+    let (a, b, block) = (shape(0.0, 0.0, 100.0, 100.0), shape(0.0, 300.0, 100.0, 100.0), shape(500.0, 500.0, 40.0, 44.0));
+    let k = id(
+        &s.execute("board.connector", &json!({"from": a, "to": b, "fromSide": "bottom", "toSide": "top", "style": "elbow", "label": "x"})).unwrap(),
+        "id",
+    );
+    // A label wider than its line (as fonts draw it; tests may have none), placed on the route.
+    let label = size_label(&mut s, k, (100.0, 24.0));
+    s.execute("transform.move", &json!({"ids": [b], "dx": 0, "dy": 10})).unwrap();
+    let bounds = |s: &Session, id| s.doc().unwrap().world_bounds(id).unwrap();
+    let before = bounds(&s, label);
+    // The block onto the label's right half only: clear of the line and both ends.
+    s.execute("transform.move", &json!({"ids": [block], "dx": before.center().x + 10.0 - 500.0, "dy": before.y0 - 10.0 - 500.0})).unwrap();
+    let (r, l) = (bounds(&s, block), bounds(&s, label));
+    assert!(r.x0 > drawn(&s, k)[0].x + 2.0, "the block keeps off the line: {r:?}");
+    assert!(r.intersect(l).area() <= 0.0, "the label slid off the block: {l:?} {r:?}");
+    assert!(before.width() >= 100.0 && (l.center().x - before.center().x).abs() < 1e-6, "still on its line: {before:?} {l:?}");
+    // The block moved away again, clear of the label and its line: the label goes back.
+    s.execute("transform.move", &json!({"ids": [block], "dx": 500, "dy": 0})).unwrap();
+    assert!(bounds(&s, block).intersect(l).area() <= 0.0);
+    assert_eq!(bounds(&s, label), before, "back at the middle");
 }

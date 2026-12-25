@@ -136,7 +136,7 @@ pub fn develop(bytes: &[u8]) -> Result<Developed, FormatError> {
         }
     });
     drop(picture);
-    let rgb = rgb.into_oriented(craft_geom::Orientation::from_exif(raw.orientation.to_exif()));
+    let rgb = rgb.into_oriented(craft_crop_geom::Orientation::from_exif(raw.orientation.to_exif()));
     let (width, height) = (u32::try_from(rgb.width).map_err(|_| too_large())?, u32::try_from(rgb.height).map_err(|_| too_large())?);
 
     let image = craft_image_codecs::Image::from_u8(width, height, craft_image_codecs::ChannelLayout::Rgb, rgb.data.into_flattened())

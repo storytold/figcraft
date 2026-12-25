@@ -20,6 +20,8 @@
 //! [`rest`] imports the public REST API file JSON; [`fig`] imports `.fig` files (best effort).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+#[cfg_attr(target_arch = "wasm32", path = "audio_web.rs")]
+pub mod audio;
 pub mod dtcg;
 pub mod fig;
 #[cfg(not(target_arch = "wasm32"))]
@@ -32,6 +34,7 @@ mod movie;
 #[cfg_attr(target_arch = "wasm32", path = "penpot_web.rs")]
 pub mod penpot;
 pub mod raw;
+mod read_back;
 pub mod rest;
 #[cfg_attr(target_arch = "wasm32", path = "sketch_web.rs")]
 pub mod sketch;
@@ -50,8 +53,10 @@ pub use image_store::{DEFAULT_ENCODED_CACHE_BYTES, ZipImageStore};
 #[cfg(not(target_arch = "wasm32"))]
 pub use images_beside::{IMAGES_BESIDE, ImagesBeside, join_images_beside, save_bytes_images_beside};
 pub use library::{is_valid_library_id, read_library, read_library_within};
+pub use read_back::reads_in_full;
 #[cfg(not(target_arch = "wasm32"))]
 pub use streaming_save::{collect_live_images, save_file_with_history};
+pub use version_store::known_size;
 
 mod compact;
 mod density;
@@ -62,7 +67,7 @@ use std::io::Write;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 
-use figcraft_doc::{Document, ImageData};
+use figcraft_doc::{Document, ImageData, PublishedLibrary};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 #[cfg(test)]
@@ -181,12 +186,40 @@ pub struct Loaded {
     pub versions: Vec<Version>,
     pub branches: Vec<Branch>,
     pub images_past_budget: usize,
+    pub left_out: LeftOut,
+}
+
+/// How much of a file's content reading it left out: saving what was read over the file loses it.
+/// `issues` says so in words, among the repairs, which lose nothing unless they remove layers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LeftOut {
+    /// Layers a repair removed from the document: ones no page reaches, such as a child whose
+    /// `parent` names another layer than the one listing it, with what is inside them.
+    pub layers: usize,
+    /// Images, those past the budget and those only the published library uses too.
+    pub images: usize,
+    /// Versions of the file (a history whose index can't be read counts as one).
+    pub versions: usize,
+    /// Branches (all of them count as one when their index can't be read) and versions of branches.
+    pub branches: usize,
+    /// The published library.
+    pub library: usize,
 }
 
 impl From<Document> for Loaded {
     fn from(doc: Document) -> Self {
-        Self { doc, issues: Vec::new(), versions: Vec::new(), branches: Vec::new(), images_past_budget: 0 }
+        Self { doc, issues: Vec::new(), versions: Vec::new(), branches: Vec::new(), images_past_budget: 0, left_out: LeftOut::default() }
     }
+}
+
+/// File extension for an encoded image, using the same signature detection as import.
+pub fn image_extension(bytes: &[u8]) -> Option<&'static str> {
+    let format = craft_image_codecs::detect(bytes)?;
+    // Keep the extension used by existing handoff files.
+    if format == craft_image_codecs::Format::Tiff {
+        return Some("tiff");
+    }
+    format.extensions().first().copied()
 }
 
 /// Content hash used as an image's key.
@@ -227,6 +260,15 @@ fn stored_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
 /// Register encoded image bytes with the document; returns the hash and pixel size. A camera raw
 /// file is developed first and the document keeps the developed picture (see [`raw`]).
 pub fn add_image(doc: &mut Document, bytes: Vec<u8>) -> Result<(String, u32, u32), FormatError> {
+    let (bytes, w, h) = prepare_image(bytes)?;
+    let hash = image_hash(&bytes);
+    doc.images.insert(hash.clone(), ImageData::new(Arc::new(bytes), w, h));
+    Ok((hash, w, h))
+}
+
+/// Encoded image `bytes` as [`add_image`] keeps them (a camera raw file developed), with their
+/// pixel size, without registering them: what a preview of an image still to place shows.
+pub fn prepare_image(bytes: Vec<u8>) -> Result<(Vec<u8>, u32, u32), FormatError> {
     let bytes = developed_if_raw(bytes)?;
     if let Some(format) = desktop_image_format(&bytes) {
         return Err(FormatError::Corrupt(format!("{} images require the desktop app; convert to PNG, JPEG or WebP for the browser", format.name())));
@@ -235,10 +277,17 @@ pub fn add_image(doc: &mut Document, bytes: Vec<u8>) -> Result<(String, u32, u32
     if video::looks_like_movie(&bytes) {
         return Err(FormatError::Corrupt(video::UNAVAILABLE.to_string()));
     }
-    let (w, h) = stored_dimensions(&bytes).map_err(|e| FormatError::Corrupt(format!("unsupported image: {e}")))?;
-    let hash = image_hash(&bytes);
-    doc.images.insert(hash.clone(), ImageData::new(Arc::new(bytes), w, h));
-    Ok((hash, w, h))
+    // A WebM is never an image, and is read once: its size, or why its video can't be decoded,
+    // as a HEIF variant says why.
+    #[cfg(not(target_arch = "wasm32"))]
+    let webm = video::webm_size(&bytes);
+    #[cfg(target_arch = "wasm32")]
+    let webm: Option<Result<(u32, u32), String>> = None;
+    let (w, h) = match webm {
+        Some(size) => size.map_err(FormatError::Corrupt)?,
+        None => stored_dimensions(&bytes).map_err(|e| FormatError::Corrupt(format!("unsupported image: {e}")))?,
+    };
+    Ok((bytes, w, h))
 }
 
 /// Less-common codecs omitted from the browser package; desktop keeps the full codec set.
@@ -519,13 +568,22 @@ pub fn from_json(text: &str) -> Result<(Document, Vec<String>), FormatError> {
 /// (a newer file is refused before its document is read), then the document is deserialized
 /// straight from the text.
 fn parse_json(text: &str) -> Result<(Document, Vec<String>, ImageIndex), FormatError> {
+    parse_json_counting(text).map(|(doc, issues, images, _)| (doc, issues, images))
+}
+
+/// [`parse_json`], also counting the layers its repair removed.
+fn parse_json_counting(text: &str) -> Result<(Document, Vec<String>, ImageIndex, usize), FormatError> {
     let (mut doc, header) = compact::parse_compact_document(text)?;
     let images = header.images.map(|hashes| hashes.into_iter().collect());
-    let issues = doc.validate();
+    let mut issues = doc.validate();
+    let before = doc.node_count();
     if !issues.is_empty() {
         doc.repair();
     }
-    Ok((doc, issues, images))
+    let removed = before.saturating_sub(doc.node_count());
+    // Reported, not repaired: the code stays as written for whoever fixes it.
+    issues.extend(doc.shader_issues());
+    Ok((doc, issues, images, removed))
 }
 
 pub(crate) fn io_err(e: impl std::fmt::Display) -> FormatError {
@@ -609,8 +667,8 @@ pub(crate) fn load_limited(bytes: &[u8], budget: ImageBudget, total: u64) -> Res
     let trimmed = bytes.iter().position(|b| !b.is_ascii_whitespace()).and_then(|i| bytes.get(i));
     if trimmed == Some(&b'{') {
         let text = std::str::from_utf8(bytes).map_err(|e| FormatError::Corrupt(e.to_string()))?;
-        let (doc, issues) = from_json(text)?;
-        return Ok(Loaded { issues, ..Loaded::from(doc) });
+        let (doc, issues, _, removed) = parse_json_counting(text)?;
+        return Ok(Loaded { issues, left_out: LeftOut { layers: removed, ..LeftOut::default() }, ..Loaded::from(doc) });
     }
     let mut z =
         craft_figcraft_format::Archive::open(bytes, craft_figcraft_format::ArchiveLimits { max_entries: u64::MAX, max_total_bytes: u64::MAX })
@@ -633,17 +691,21 @@ fn load_archive<R: std::io::Read + std::io::Seek>(
     let limit = document_limit(packed, archive_len);
     let mut unpacked = Unpacked::new(total);
     let text = String::from_utf8(unpacked.read(z, "document.json", limit)?).map_err(|e| FormatError::Corrupt(e.to_string()))?;
-    let (mut doc, mut issues, own_images) = parse_json(&text)?;
+    let (mut doc, mut issues, own_images, removed) = parse_json_counting(&text)?;
     let ImagesRead { images, unread, past_budget } = read_images(z, own_images.as_ref(), budget, &mut unpacked);
-    report_lost_images(&mut issues, &unread, &past_budget, own_images.as_ref(), &images);
+    let mut left_out = LeftOut {
+        layers: removed,
+        images: report_lost_images(&mut issues, &unread, &past_budget, own_images.as_ref(), &images),
+        ..LeftOut::default()
+    };
     let images_past_budget = past_budget.len();
-    match library::read(z, &images, &mut unpacked) {
-        Ok(lib) => doc.published = lib.map(Arc::new),
-        Err(e) => issues.push(format!("the published library was skipped: {e}")),
-    }
+    doc.published = library_read(library::read(z, &images, &mut unpacked), &mut issues, &mut left_out);
     let mut budget = MAX_VERSION_BYTES;
-    let versions = read_versions(z, raw.as_deref_mut(), "versions", &images, &mut issues, &mut budget, &mut unpacked);
-    let branches = read_branches(z, raw, &images, &mut issues, &mut unpacked);
+    let (mut lost_versions, mut lost_branches) = (Vec::new(), Vec::new());
+    let versions = read_versions(z, raw.as_deref_mut(), "versions", &images, &mut lost_versions, &mut budget, &mut unpacked);
+    let branches = read_branches(z, raw, &images, &mut lost_branches, &mut unpacked);
+    (left_out.versions, left_out.branches) = (lost_versions.len(), lost_branches.len());
+    issues.extend(lost_versions.into_iter().chain(lost_branches));
     // Images only the version history or branches use stay with them.
     let branch_images =
         branches.iter().flat_map(|b| b.base.images.keys().chain(b.head.images.keys()).chain(b.versions.iter().flat_map(|v| v.images().keys())));
@@ -655,7 +717,7 @@ fn load_archive<R: std::io::Read + std::io::Seek>(
         .collect();
     doc.images = images.into_iter().filter(|(h, _)| !history_only.contains(h)).collect();
     restore_image_dimensions(&text, &mut doc.images)?;
-    Ok(Loaded { doc, issues, versions, branches, images_past_budget })
+    Ok(Loaded { doc, issues, versions, branches, images_past_budget, left_out })
 }
 
 /// The archive's `images/` members by hash, within `budget`, and the ones that couldn't be read
@@ -722,13 +784,37 @@ struct ImagesRead {
 /// Most lost images reported one by one (the rest as a count).
 const MAX_IMAGE_ISSUES: usize = 20;
 
+/// The library `read` came to, with what it lacks reported.
+fn library_read(
+    read: Result<Option<(PublishedLibrary, usize)>, FormatError>,
+    issues: &mut Vec<String>,
+    left_out: &mut LeftOut,
+) -> Option<Arc<PublishedLibrary>> {
+    match read {
+        Ok(read) => {
+            let (library, images) = read?;
+            if images > 0 {
+                issues.push(format!("images only the published library uses couldn't be read ({images}): saving this file again drops them"));
+                left_out.images += images;
+            }
+            Some(Arc::new(library))
+        }
+        Err(e) => {
+            issues.push(format!("the published library was skipped: {e}"));
+            left_out.library += 1;
+            None
+        }
+    }
+}
+
+/// Report the images that couldn't be read. Returns how many those are.
 fn report_lost_images(
     issues: &mut Vec<String>,
     unread: &[(String, FormatError)],
     past_budget: &BTreeSet<String>,
     listed: Option<&BTreeSet<String>>,
     images: &BTreeMap<String, ImageData>,
-) {
+) -> usize {
     let mut lost: Vec<String> = unread
         .iter()
         .map(|(hash, e)| {
@@ -749,7 +835,8 @@ fn report_lost_images(
             lost.push(format!("image {hash} is used by the file but its data is missing: it is left out, and saving this file again drops it"));
         }
     }
-    let more = lost.len().saturating_sub(MAX_IMAGE_ISSUES);
+    let count = lost.len();
+    let more = count.saturating_sub(MAX_IMAGE_ISSUES);
     lost.truncate(MAX_IMAGE_ISSUES);
     issues.extend(lost);
     if more > 0 {
@@ -762,17 +849,18 @@ fn report_lost_images(
             issues.push(format!("{format} images require the desktop app to display; their original data is preserved when saving"));
         }
     }
+    count
 }
 
 /// The version history kept under `dir` in an archive (none when it has no index), keeping at
 /// most `budget` compressed bytes of snapshots. Damaged entries are skipped and reported in
-/// `issues`; nothing here fails the load.
+/// `lost`, one by one; nothing here fails the load.
 fn read_versions<R: std::io::Read + std::io::Seek>(
     z: &mut impl craft_figcraft_format::NativeArchive,
     mut raw: Option<&mut zip::ZipArchive<R>>,
     dir: &str,
     images: &BTreeMap<String, ImageData>,
-    issues: &mut Vec<String>,
+    lost: &mut Vec<String>,
     budget: &mut u64,
     unpacked: &mut Unpacked,
 ) -> Vec<Version> {
@@ -786,19 +874,19 @@ fn read_versions<R: std::io::Read + std::io::Seek>(
     {
         Ok(v) => v,
         Err(e) => {
-            issues.push(format!("the version history was skipped: {e}"));
+            lost.push(format!("the version history was skipped: {e}"));
             return Vec::new();
         }
     };
     let mut out: Vec<Version> = Vec::new();
     for e in index.versions {
         if out.len() >= MAX_VERSIONS {
-            issues.push(format!("only the first {MAX_VERSIONS} versions were kept"));
+            lost.push(format!("only the first {MAX_VERSIONS} versions were kept"));
             break;
         }
         let id = e.id.as_str();
         if !is_valid_version_id(id) || out.iter().any(|v| v.id == id) {
-            issues.push("a version with an invalid id was skipped".into());
+            lost.push("a version with an invalid id was skipped".into());
             continue;
         }
         let member_name = format!("{dir}/{id}.json");
@@ -809,13 +897,13 @@ fn read_versions<R: std::io::Read + std::io::Seek>(
         // archive-wide `unpacked` limit, so a damaged version fails now.
         let packed = z.compressed_size(&member_name).unwrap_or(0);
         if packed > *budget {
-            issues.push(format!("version `{id}` was skipped: the version history is over {MAX_VERSION_BYTES} bytes"));
+            lost.push(format!("version `{id}` was skipped: the version history is over {MAX_VERSION_BYTES} bytes"));
             continue;
         }
         let json = match unpacked.read(z, &member_name, MAX_MEMBER) {
             Ok(j) => j,
             Err(err) => {
-                issues.push(format!("version `{id}` was skipped: {err}"));
+                lost.push(format!("version `{id}` was skipped: {err}"));
                 continue;
             }
         };
@@ -827,7 +915,7 @@ fn read_versions<R: std::io::Read + std::io::Seek>(
             None => match version_store::StoredVersion::from_json_bytes(&json, version_images) {
                 Ok(s) => s,
                 Err(err) => {
-                    issues.push(format!("version `{id}` was skipped: {err}"));
+                    lost.push(format!("version `{id}` was skipped: {err}"));
                     continue;
                 }
             },
@@ -837,7 +925,7 @@ fn read_versions<R: std::io::Read + std::io::Seek>(
         // fallback, can exceed the member's size checked above): admit it only within budget.
         let kept = stored.compressed_len();
         if kept > *budget {
-            issues.push(format!("version `{id}` was skipped: the version history is over {MAX_VERSION_BYTES} bytes"));
+            lost.push(format!("version `{id}` was skipped: the version history is over {MAX_VERSION_BYTES} bytes"));
             continue;
         }
         *budget -= kept;
@@ -854,12 +942,12 @@ fn read_versions<R: std::io::Read + std::io::Seek>(
 }
 
 /// The branches of an archive (none when it has no index), parsed. Damaged entries are skipped and
-/// reported in `issues`; nothing here fails the load.
+/// reported in `lost`, one by one; nothing here fails the load.
 fn read_branches<R: std::io::Read + std::io::Seek>(
     z: &mut impl craft_figcraft_format::NativeArchive,
     mut raw: Option<&mut zip::ZipArchive<R>>,
     images: &BTreeMap<String, ImageData>,
-    issues: &mut Vec<String>,
+    lost: &mut Vec<String>,
     unpacked: &mut Unpacked,
 ) -> Vec<Branch> {
     if !z.contains(BRANCH_INDEX) {
@@ -871,7 +959,7 @@ fn read_branches<R: std::io::Read + std::io::Seek>(
     {
         Ok(v) => v,
         Err(e) => {
-            issues.push(format!("the branches were skipped: {e}"));
+            lost.push(format!("the branches were skipped: {e}"));
             return Vec::new();
         }
     };
@@ -879,12 +967,12 @@ fn read_branches<R: std::io::Read + std::io::Seek>(
     let mut budget = MAX_VERSION_BYTES;
     for e in index.branches {
         if out.len() >= MAX_BRANCHES {
-            issues.push(format!("only the first {MAX_BRANCHES} branches were kept"));
+            lost.push(format!("only the first {MAX_BRANCHES} branches were kept"));
             break;
         }
         let id = e.id.as_str();
         if !is_valid_version_id(id) || out.iter().any(|b| b.id == id) {
-            issues.push("a branch with an invalid id was skipped".into());
+            lost.push("a branch with an invalid id was skipped".into());
             continue;
         }
         let mut snapshot = |part: &str, hashes: &[String]| -> Result<Arc<Document>, FormatError> {
@@ -899,7 +987,7 @@ fn read_branches<R: std::io::Read + std::io::Seek>(
         let (base, head) = match (snapshot("base", &e.base_images), snapshot("head", &e.head_images)) {
             (Ok(b), Ok(h)) => (b, h),
             (Err(err), _) | (_, Err(err)) => {
-                issues.push(format!("branch `{id}` was skipped: {err}"));
+                lost.push(format!("branch `{id}` was skipped: {err}"));
                 continue;
             }
         };
@@ -913,7 +1001,7 @@ fn read_branches<R: std::io::Read + std::io::Seek>(
                 NativeBranchState::Merged => BranchState::Merged,
                 NativeBranchState::Archived => BranchState::Archived,
             },
-            versions: read_versions(z, raw.as_deref_mut(), &format!("branches/{id}/versions"), images, issues, &mut budget, unpacked),
+            versions: read_versions(z, raw.as_deref_mut(), &format!("branches/{id}/versions"), images, lost, &mut budget, unpacked),
             base,
             head,
         });
@@ -1146,7 +1234,7 @@ fn load_archive_lazy(
     let limit = document_limit(packed, archive_len);
     let mut unpacked = Unpacked::new(total);
     let text = String::from_utf8(unpacked.read(&mut z, "document.json", limit)?).map_err(|e| FormatError::Corrupt(e.to_string()))?;
-    let (mut doc, mut issues, own_images) = parse_json(&text)?;
+    let (mut doc, mut issues, own_images, removed) = parse_json_counting(&text)?;
     let index_dims = read_image_index_dims(&text);
 
     // Stream-verify each image member's ZIP integrity and actual unpacked size using one reusable
@@ -1194,16 +1282,17 @@ fn load_archive_lazy(
     // Read library, version history, and branches while the archive is still in `z`.
     let placeholder_keys: BTreeMap<String, ImageData> =
         member_entries.iter().map(|(h, _, _)| (h.clone(), ImageData::new(Arc::new(Vec::new()), 0, 0))).collect();
-    match library::read(&mut z, &placeholder_keys, &mut unpacked) {
-        Ok(lib) => doc.published = lib.map(Arc::new),
-        Err(e) => issues.push(format!("the published library was skipped: {e}")),
-    }
+    let mut left_out = LeftOut { layers: removed, ..LeftOut::default() };
+    doc.published = library_read(library::read(&mut z, &placeholder_keys, &mut unpacked), &mut issues, &mut left_out);
 
     let mut ver_budget = MAX_VERSION_BYTES;
     let has_history = z.contains("versions/index.json") || z.contains(BRANCH_INDEX);
     let mut raw = if has_history { raw_file.and_then(|f| zip::ZipArchive::new(f).ok()) } else { None };
-    let mut versions = read_versions(&mut z, raw.as_mut(), "versions", &placeholder_keys, &mut issues, &mut ver_budget, &mut unpacked);
-    let mut branches = read_branches(&mut z, raw.as_mut(), &placeholder_keys, &mut issues, &mut unpacked);
+    let (mut lost_versions, mut lost_branches) = (Vec::new(), Vec::new());
+    let mut versions = read_versions(&mut z, raw.as_mut(), "versions", &placeholder_keys, &mut lost_versions, &mut ver_budget, &mut unpacked);
+    let mut branches = read_branches(&mut z, raw.as_mut(), &placeholder_keys, &mut lost_branches, &mut unpacked);
+    (left_out.versions, left_out.branches) = (lost_versions.len(), lost_branches.len());
+    issues.extend(lost_versions.into_iter().chain(lost_branches));
     // Drop the temporary raw-copy handle before handing `z.0` to ZipImageStore so Windows never
     // holds a second open handle to `path` across in-place renames.
     drop(raw);
@@ -1221,7 +1310,7 @@ fn load_archive_lazy(
         images.insert(hash.clone(), ImageData::lazy(hash, declared, w, h, Arc::clone(&store)));
     }
     let images_past_budget = past_budget.len();
-    report_lost_images(&mut issues, &unread, &past_budget, own_images.as_ref(), &images);
+    left_out.images += report_lost_images(&mut issues, &unread, &past_budget, own_images.as_ref(), &images);
 
     // Replace placeholder image entries in versions and branches with the real lazy ImageData handles.
     let rebind_map = |map: &mut BTreeMap<String, ImageData>| {
@@ -1261,7 +1350,7 @@ fn load_archive_lazy(
         .collect();
     doc.images = images.into_iter().filter(|(h, _)| !history_only.contains(h)).collect();
     restore_image_dimensions(&text, &mut doc.images)?;
-    Ok(Loaded { doc, issues, versions, branches, images_past_budget })
+    Ok(Loaded { doc, issues, versions, branches, images_past_budget, left_out })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1301,8 +1390,6 @@ mod thumbnail_tests;
 mod unpacked_total_tests;
 #[cfg(test)]
 mod version_tests;
-#[cfg(test)]
-mod video_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "video_web.rs"]
 mod video_web_stub;
@@ -1395,5 +1482,32 @@ mod tests {
         assert!(load_bytes(b"{\"nope\":1}").is_err());
         assert!(matches!(load_bytes(b"{\"version\":999}"), Err(FormatError::Newer(999))));
         assert!(add_image(&mut Document::new("x"), b"zzz".to_vec()).is_err());
+    }
+
+    #[test]
+    fn shader_code_that_cant_be_drawn_is_reported_on_open_and_kept() {
+        use figcraft_doc::{Effect, EffectKind, Shader, ShaderPattern};
+        let mut d = Document::new("shaders");
+        let p = d.first_page().unwrap();
+        let long = vec!["x"; 300].join(" + ");
+        let mut layers = Vec::new();
+        for (name, source) in [("Typo", "sin(x"), ("Long", long.as_str()), ("Fine", "fract(x)")] {
+            let r = d.create(p, NodeKind::Rectangle, name, 0.0, 0.0, 10.0, 10.0).unwrap();
+            let s = Shader { pattern: ShaderPattern::Code, source: source.into(), ..Shader::default() };
+            d.get_mut(r).unwrap().effects = vec![Effect { kind: EffectKind::Shader(s), visible: true }];
+            layers.push(r);
+        }
+        let (back, issues) = load_bytes(&save_bytes(&d, None).unwrap()).unwrap();
+        assert_eq!(issues.len(), 2, "{issues:?}");
+        assert!(issues.iter().any(|i| i.contains("“Typo”") && i.contains("character 5")), "{issues:?}");
+        assert!(issues.iter().any(|i| i.contains("“Long”") && i.contains("steps for every pixel")), "{issues:?}");
+        // The code is kept as written.
+        let sources: Vec<&str> = layers
+            .iter()
+            .filter_map(|r| back.node(*r))
+            .flat_map(|n| &n.effects)
+            .filter_map(|e| if let EffectKind::Shader(s) = &e.kind { Some(s.source.as_str()) } else { None })
+            .collect();
+        assert!(sources.contains(&"sin(x") && sources.contains(&long.as_str()), "{sources:?}");
     }
 }

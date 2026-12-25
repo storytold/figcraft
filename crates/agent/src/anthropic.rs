@@ -37,7 +37,7 @@ fn wire_messages(messages: &[Message]) -> Vec<Value> {
         let mut content = Vec::new();
         for b in &m.blocks {
             match b {
-                Block::Text(t) => content.push(json!({"type": "text", "text": t})),
+                Block::Text(t) | Block::Context(t) => content.push(json!({"type": "text", "text": t})),
                 Block::Image(i) => content.push(json!({
                     "type": "image",
                     "source": {"type": "base64", "media_type": i.mime, "data": i.data},

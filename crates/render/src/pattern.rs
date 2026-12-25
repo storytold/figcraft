@@ -16,7 +16,7 @@ use crate::paint::Prepared;
 const MAX_CELL_PX: f64 = 2048.0;
 /// How deep patterns nest (a source filled with a pattern); deeper ones, and a source filled
 /// with its own pattern, draw nothing.
-pub const MAX_DEPTH: u32 = 2;
+pub const MAX_DEPTH: u32 = figcraft_doc::MAX_PATTERN_DEPTH;
 
 thread_local! {
     static DEPTH: Cell<u32> = const { Cell::new(0) };
@@ -35,10 +35,18 @@ pub fn nested<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
 }
 
 /// Pattern `pt` on a `w`×`h` box drawn into one cell at about `scale` device pixels per unit and
-/// `time` seconds into animated GIFs:
+/// `time` seconds into animated GIFs, with code shaders reading `shader_time` ([`crate::Live`]):
 /// the pixmap, the cell and the pixmap's pixels per unit on each axis (whole pixels per cell, so
 /// the repeat lines up exactly).
-pub fn cell_pixmap(doc: &Document, pt: &PatternPaint, w: f64, h: f64, scale: f64, time: f64) -> Option<(Pixmap, PatternCell, (f64, f64))> {
+pub fn cell_pixmap(
+    doc: &Document,
+    pt: &PatternPaint,
+    w: f64,
+    h: f64,
+    scale: f64,
+    time: f64,
+    shader_time: f64,
+) -> Option<(Pixmap, PatternCell, (f64, f64))> {
     // Past the nesting limit nothing is drawn, so don't allocate a cell first.
     if DEPTH.with(Cell::get) >= MAX_DEPTH {
         return None;
@@ -47,7 +55,9 @@ pub fn cell_pixmap(doc: &Document, pt: &PatternPaint, w: f64, h: f64, scale: f64
     let cell = pt.cell(src.width, src.height, w, h)?;
     let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     let k = scale.min(MAX_CELL_PX / cell.size.0.max(cell.size.1));
-    let (pw, ph) = ((cell.size.0 * k).ceil().clamp(1.0, MAX_CELL_PX), (cell.size.1 * k).ceil().clamp(1.0, MAX_CELL_PX));
+    // Whole pixels, not counting rounding noise in the size (a box refitted to turned layers).
+    let px = |v: f64| (v - 1e-6).ceil().clamp(1.0, MAX_CELL_PX);
+    let (pw, ph) = (px(cell.size.0 * k), px(cell.size.1 * k));
     let (kx, ky) = (pw / cell.size.0, ph / cell.size.1);
     let mut pix = Pixmap::new(pw as u32, ph as u32)?;
     let bounds = Bounds::default();
@@ -63,6 +73,9 @@ pub fn cell_pixmap(doc: &Document, pt: &PatternPaint, w: f64, h: f64, scale: f64
         magnified_image_pixels: false,
         under: None,
         time,
+        // The source's code shaders play on with the layer the pattern fills; a pointer has no one
+        // place in a repeat, so they read it at their centre.
+        live: crate::Live { time: shader_time, pointer: None },
         casting: false,
         masking: false,
         dark_sections: false,
@@ -82,8 +95,8 @@ pub fn cell_pixmap(doc: &Document, pt: &PatternPaint, w: f64, h: f64, scale: f64
 }
 
 /// The shader for pattern `pt` on a `w`×`h` box shown at `scale` device pixels per unit.
-pub fn prepare(doc: &Document, pt: &PatternPaint, w: f64, h: f64, scale: f64, time: f64, opacity: f32) -> Option<Prepared> {
-    let (pix, cell, (kx, ky)) = cell_pixmap(doc, pt, w, h, scale, time)?;
+pub fn prepare(doc: &Document, pt: &PatternPaint, w: f64, h: f64, scale: f64, time: f64, shader_time: f64, opacity: f32) -> Option<Prepared> {
+    let (pix, cell, (kx, ky)) = cell_pixmap(doc, pt, w, h, scale, time, shader_time)?;
     let transform = Transform::from_row((1.0 / kx) as f32, 0.0, 0.0, (1.0 / ky) as f32, cell.origin.0 as f32, cell.origin.1 as f32);
     Some(Prepared::Pattern { pixmap: Arc::new(pix), mode: SpreadMode::Repeat, quality: FilterQuality::Bilinear, opacity, transform })
 }

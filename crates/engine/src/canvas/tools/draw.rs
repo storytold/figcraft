@@ -46,7 +46,7 @@ impl Session {
         // Snapping to layers is worked out at the pointer and wins on the axes it snaps; the pixel
         // grid takes the others.
         let objects = self.ds().map(|d| d.view.snap_objects).unwrap_or(true) && !ev.cmd && !ev.ctrl;
-        let (dx, dy, guides) = targets.snap_point_on(p.x, p.y, objects.then(|| SNAP_PX / ev.zoom.max(1e-6)), grid);
+        let (dx, dy, guides) = self.visible_targets(targets).snap_point_on(p.x, p.y, objects.then(|| SNAP_PX / ev.zoom.max(1e-6)), grid);
         p.x += dx;
         p.y += dy;
         if board {
@@ -56,11 +56,9 @@ impl Session {
         let page = self.page()?;
         // Edit ▸ Set default properties: what new shapes take (not frames, sections, slices, lines
         // or arrows, which keep their own look).
-        let defaults = if matches!(tool, ToolId::Rectangle | ToolId::Ellipse | ToolId::Polygon | ToolId::Star) {
-            self.default_props.shape.clone()
-        } else {
-            None
-        };
+        let shape = matches!(tool, ToolId::Rectangle | ToolId::Ellipse | ToolId::Polygon | ToolId::Star);
+        let defaults = if shape { self.default_props.shape.clone() } else { None };
+        let selection_color = shape && self.prefs.shape_color_from_selection;
         self.preview(|doc, sel| {
             let a = on_grid(start);
             let b = if click { a + (raw - start) } else { keep_size(a, p, raw - start, grid, matches!(tool, ToolId::Line | ToolId::Arrow)) };
@@ -118,6 +116,17 @@ impl Session {
                     log::warn!("default properties not applied to a new shape: {e}");
                 }
             }
+            // `sel` is still the selection from before the shape: its colour wins over the defaults,
+            // so the default fill's style link and variable bindings go with the default fill.
+            if selection_color
+                && let Some(paint) = selected_color(doc, sel)
+                && let Some(n) = doc.node_mut(nid)
+            {
+                use crate::cmd::lists::{BoundList, list_binding};
+                n.fills = vec![paint];
+                n.styles.fill = None;
+                n.bound.retain(|k, _| !list_binding(k).is_some_and(|(l, ..)| l == BoundList::Fills));
+            }
             *sel = vec![nid];
             created = Some(nid);
             let _ = page;
@@ -126,6 +135,21 @@ impl Session {
         self.tool.overlay.guides = guides;
         self.tool.gesture = Gesture::Draw { start, id: created, parent, targets: targets.clone() };
         Ok(())
+    }
+
+    /// Commit what was drawn, unless it went into an instance's slot (or is a frame drawn around
+    /// some of its layers) whose settings refuse it, like a drop: then it is undone and the reason
+    /// returned.
+    fn commit_drawn(&mut self) -> Result<Option<String>> {
+        let drawn = self.selection();
+        let enclosed: Vec<NodeId> = drawn.iter().filter_map(|d| self.doc().ok()?.node(*d)).flat_map(|n| n.children.clone()).collect();
+        let refusal = self.slot_refused(&[drawn, enclosed].concat());
+        if refusal.is_some() {
+            self.cancel_interaction()?;
+        } else {
+            self.commit_interaction()?;
+        }
+        Ok(refusal)
     }
 
     /// A mind map node's drag shows the node where it is let go, which may be past the last move:
@@ -139,10 +163,40 @@ impl Session {
         Ok(())
     }
 
+    /// Whether a drop of `moving` is undone, and why (`Some(None)`: undone without a word).
+    fn drop_refusal(&self, moving: &[NodeId]) -> Result<Option<Option<String>>> {
+        // A drop into a repeated group that would leave a repeat past the copies drawn together
+        // loses copies without a word, as `node.reparent` would.
+        let ds = self.ds()?;
+        if let Some(why) = ds.interaction.as_ref().and_then(|it| crate::session::repeat_refusal(&ds.doc, &it.doc)) {
+            return Ok(Some(Some(why)));
+        }
+        // Reordering or dragging layers out of an instance (outside its slots), or moving layers
+        // inside one, are edits only its main can make, and a slot takes only what its settings
+        // allow.
+        Ok(self.refused(moving, true).then(|| self.slot_refused(moving)))
+    }
+
+    /// Count a moved instance entering a different slot. Auto layout may have reparented it
+    /// during the preview, and an Alt-drag already counted its copy.
+    fn count_slot_drop(&mut self, moving: &[NodeId], duplicate: bool) -> Result<()> {
+        let ds = self.ds_mut()?;
+        if !duplicate
+            && !ds.doc.libraries.components.is_empty()
+            && let Some(before) = ds.interaction.as_ref().map(|it| it.doc.clone())
+        {
+            crate::library::count_slot_entries(ds.doc_mut(), &before, moving);
+        }
+        Ok(())
+    }
+
     pub(super) fn up(&mut self, ev: &PointerEvent) -> Result<()> {
-        // Alt or Space went down or up since the last move: the drop is a copy or a move, into the
-        // frame under the pointer or not, as the release has it.
-        if matches!(&self.tool.gesture, Gesture::Move { moved: true, duplicate, keep_parent, .. } if *duplicate != ev.alt || *keep_parent != ev.space)
+        // Alt or Space went down or up since the last move, or the pointer moved on before letting
+        // go: the drop is a copy or a move, into the frame under the pointer or not, and lands
+        // where the release has it.
+        let last = self.tool.last_move.take();
+        let elsewhere = last.is_none_or(|m| m.p() != ev.p());
+        if matches!(&self.tool.gesture, Gesture::Move { moved: true, duplicate, keep_parent, .. } if elsewhere || *duplicate != ev.alt || *keep_parent != ev.space)
         {
             self.drag(ev)?;
         } else {
@@ -162,6 +216,8 @@ impl Session {
         self.tool.overlay.drop_cell = None;
         self.tool.overlay.stamp_target = None;
         let drop_target = self.tool.overlay.drop_target.take();
+        // Why a drop was undone, when the user should hear it (a slot's settings refused it).
+        let mut refusal = None;
         match g {
             Gesture::Move { ids, moved, duplicate, start, deselect, keep, keep_parent, .. } => {
                 if moved {
@@ -182,9 +238,7 @@ impl Session {
                         let before = ds.doc.clone();
                         let d = ds.doc_mut();
                         for m in &moving {
-                            // Group, boolean group and instance layers stay put: they only move.
-                            let from = d.node(*m).and_then(|n| n.parent);
-                            if from.is_some_and(|f| crate::drop::keeps_layers(d, f)) || crate::components::structure_locked(d, target) {
+                            if stays_in_parent(d, *m, target) {
                                 continue;
                             }
                             // A layer can't go into itself; it stays where it is.
@@ -197,16 +251,16 @@ impl Session {
                         }
                         crate::normalize(ds.doc_mut(), &before);
                     }
-                    // Reordering or dragging layers out of an instance (outside its slots), or
-                    // moving layers inside one, are edits only its main can make: the gesture is
-                    // undone.
-                    if self.refused(&moving, true) {
+                    if let Some(why) = self.drop_refusal(&moving)? {
+                        refusal = why;
                         self.cancel_interaction()?;
                     } else {
+                        self.count_slot_drop(&moving, duplicate)?;
+                        self.select_dropped_stacks();
                         self.commit_interaction()?;
                         // Duplicate repeats a free Alt-drag's step (an auto layout places its own).
                         if duplicate && !in_al && moving.len() == sources.len() {
-                            self.ds_mut()?.last_duplicate = Some(crate::cmd::edit::Duplicated { sources, copies: moving });
+                            self.ds_mut()?.last_duplicate = Some(crate::cmd::edit::Duplicated { sources, copies: moving, row: Vec::new() });
                         }
                     }
                 } else {
@@ -225,6 +279,7 @@ impl Session {
                     }
                     if deselect.is_none() && !(ev.shift || ev.cmd || duplicate) {
                         self.widget_click(start, ev.tol() * 2.0)?;
+                        self.document_link_click(start, ev.tol() * 2.0)?;
                     }
                 }
             }
@@ -262,7 +317,7 @@ impl Session {
                     take_enclosed(ds.doc_mut(), drawn)?;
                     crate::normalize(ds.doc_mut(), &before);
                 }
-                self.commit_interaction()?;
+                refusal = self.commit_drawn()?;
                 // A placement by the pointer takes the placement crosshair with it, as Enter does.
                 self.tool.place_at = None;
                 if !self.prefs.keep_tool {
@@ -286,11 +341,12 @@ impl Session {
             Gesture::TextSelect { .. } | Gesture::TextBox { .. } | Gesture::Marquee { .. } | Gesture::None => {}
             Gesture::PenDrag { .. } | Gesture::ShapeBuild { .. } | Gesture::Origin => {}
             Gesture::Vector(_) => self.commit_interaction()?,
+            Gesture::CommentArea { start } => self.comment_area_up(ev, start),
         }
         if let Ok(ds) = self.ds_mut() {
             ds.revision += 1;
         }
-        Ok(())
+        refusal.map_or(Ok(()), |m| Err(crate::EngineError::Disabled(self.tool.tool.label().into(), m)))
     }
 
     /// A Pencil, Marker or Highlighter stroke let go: made as drawn, or as the clean shape a
@@ -306,7 +362,19 @@ impl Session {
         }
         // The stroke ends where the button came up, even without a move to get there.
         pencil_add(&mut points, &mut pressure, ev);
-        self.pencil_finish(&points, &pressure)
+        self.pencil_finish(&points, &pressure, ev.zoom)
+    }
+
+    /// After a move gesture: a sticky the drop put in a sticky stack stands for its stack, which is
+    /// what is selected now.
+    fn select_dropped_stacks(&mut self) {
+        let stacked = self.ds().ok().and_then(|ds| {
+            let it = ds.interaction.as_ref()?;
+            Some(crate::board::select_stacks(&it.doc, &ds.doc, &ds.selection))
+        });
+        if let Some(sel) = stacked.filter(|sel| *sel != self.selection()) {
+            self.set_selection(sel);
+        }
     }
 }
 
@@ -328,4 +396,20 @@ pub(crate) fn keep_size(a: Point, b: Point, dragged: Vec2, grid: Option<f64>, li
         return if dragged.x.abs() >= dragged.y.abs() { Point::new(a.x + cell(dragged.x), b.y) } else { Point::new(b.x, a.y + cell(dragged.y)) };
     }
     Point::new(if met(b.x, a.x) { a.x + cell(dragged.x) } else { b.x }, if met(b.y, a.y) { a.y + cell(dragged.y) } else { b.y })
+}
+
+/// Whether layer `m`, dropped into `target`, stays in its parent. Group, boolean group and
+/// instance layers stay put (they only move), as does what can't change an instance's structure;
+/// a sticky in a sticky stack stays in it too: the drag stacked it, or kept it in its own stack,
+/// and only stickies moved off a stack leave it.
+fn stays_in_parent(d: &figcraft_doc::Document, m: NodeId, target: NodeId) -> bool {
+    let from = d.node(m).and_then(|n| n.parent);
+    from.is_some_and(|f| crate::drop::keeps_layers(d, f) || crate::board::is_stack(d, f)) || crate::components::structure_locked(d, target)
+}
+
+/// The colour a new shape takes with Preferences ▸ New shapes use the selected layer's colour: the
+/// top visible solid fill of the first selected layer that has one. Gradients and images aren't a
+/// colour: without a solid fill the shape keeps its default.
+fn selected_color(doc: &figcraft_doc::Document, sel: &[NodeId]) -> Option<figcraft_color::Paint> {
+    sel.iter().filter_map(|id| doc.node(*id)).find_map(|n| n.fills.iter().rev().find(|p| p.visible && p.solid_color().is_some())).cloned()
 }

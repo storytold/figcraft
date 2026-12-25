@@ -13,6 +13,20 @@ pub fn label_of(doc: &Document, id: NodeId) -> Option<NodeId> {
     doc.node(parent)?.children.iter().copied().find(|c| doc.node(*c).is_some_and(|n| n.board == Some(BoardItem::Label { connector: id })))
 }
 
+/// A connector label's text size and its padding (top, right, bottom, left).
+const LABEL_TEXT: f64 = 12.0;
+const LABEL_PADDING: [f64; 4] = [3.0, 6.0, 3.0, 6.0];
+
+/// The width and height a label with `text` takes on a connector.
+pub fn label_size(text: &str) -> (f64, f64) {
+    let mut td =
+        TextData { characters: crate::cmd::props::normalize_line_endings(text), auto_resize: TextAutoResize::WidthAndHeight, ..TextData::default() };
+    td.style.font_size = LABEL_TEXT;
+    let l = figcraft_text::layout_cached(&td, None, None);
+    let [t, r, b, left] = LABEL_PADDING;
+    (l.width.ceil() + left + r, l.height + t + b)
+}
+
 /// Give connector `id` the label `text` (empty removes it); the label's id.
 pub(super) fn set_label(doc: &mut Document, id: NodeId, text: &str) -> Result<Option<NodeId>> {
     let existing = label_of(doc, id);
@@ -36,12 +50,12 @@ pub(super) fn set_label(doc: &mut Document, id: NodeId, text: &str) -> Result<Op
         n.fills = vec![Paint::solid(Color::WHITE)];
         n.corners.radii = [4.0; 4];
         n.clip = false;
-        n.layout = Some(AutoLayout { padding: [3.0, 6.0, 3.0, 6.0], ..AutoLayout::default() });
+        n.layout = Some(AutoLayout { padding: LABEL_PADDING, ..AutoLayout::default() });
         n.child_layout.sizing_h = Sizing::Hug;
         n.child_layout.sizing_v = Sizing::Hug;
         n.board = Some(BoardItem::Label { connector: id });
     })?;
-    let t = add_text(doc, l, text, 12.0, INK, TextAlignH::Center, 40.0)?;
+    let t = add_text(doc, l, text, LABEL_TEXT, INK, TextAlignH::Center, 40.0)?;
     if let Some(n) = doc.node_mut(t)
         && let NodeKind::Text(td) = &mut n.kind
     {
@@ -89,14 +103,26 @@ pub(super) fn set_color(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
             BoardItem::Connector(_) | BoardItem::Ink => doc.get_mut(id)?.strokes = vec![Paint::solid(line_shade(color))],
-            BoardItem::MindNode => {
+            BoardItem::MindNode { .. } => {
                 let Some(text) = text_of(doc, id) else { continue };
                 let n = doc.get_mut(text)?;
                 // Characters coloured one by one follow the layer's colour.
                 crate::cmd::lists::take_character_fills(n);
                 n.fills = vec![Paint::solid(line_shade(color))];
             }
-            BoardItem::Label { .. } | BoardItem::Stamp { .. } | BoardItem::Table | BoardItem::CodeBlock { .. } | BoardItem::Link { .. } => continue,
+            // A stack's colour is its stickies'.
+            BoardItem::Stack { .. } => {
+                for st in super::stack_stickies(doc, id) {
+                    doc.get_mut(st)?.fills = vec![Paint::solid(color)];
+                }
+            }
+            BoardItem::Label { .. }
+            | BoardItem::Stamp { .. }
+            | BoardItem::Sticker { .. }
+            | BoardItem::Table
+            | BoardItem::CodeBlock { .. }
+            | BoardItem::Link { .. }
+            | BoardItem::StackCount => continue,
         }
         changed.push(id);
     }
@@ -149,7 +175,7 @@ impl Restyle {
         // Text sizes: the text of stickies, shapes, labels and mind nodes (a sticky's note grows taller
         // when its text no longer fits, by its auto layout).
         let sized = match (self.size, &item) {
-            (Some(size), BoardItem::Sticky { .. } | BoardItem::Shape { .. } | BoardItem::Label { .. } | BoardItem::MindNode) => {
+            (Some(size), BoardItem::Sticky { .. } | BoardItem::Shape { .. } | BoardItem::Label { .. } | BoardItem::MindNode { .. }) => {
                 resize_text(doc, id, size)
             }
             _ => false,
@@ -283,6 +309,17 @@ pub(crate) fn copied_items(doc: &Document, map: &BTreeMap<NodeId, NodeId>) -> Ve
 /// connector's end there stays where it is drawn, as a point, and a label without its connector
 /// goes.
 pub(crate) fn rejoin(doc: &mut Document, originals: &[(NodeId, BoardItem)], map: &BTreeMap<NodeId, NodeId>, foreign: bool) {
+    // A copy of a mind map layer hidden only by a fold shows; a fold copied with it hides it again.
+    if !foreign {
+        let away = super::hidden_by_fold(doc);
+        for copy in map.iter().filter(|(o, _)| away.contains(o)).map(|(_, c)| *c) {
+            if doc.node(copy).is_some_and(|n| !n.visible)
+                && let Some(n) = doc.node_mut(copy)
+            {
+                n.visible = true;
+            }
+        }
+    }
     for (copy, item) in originals {
         let mut item = item.clone();
         let copied = |n: NodeId| map.contains_key(&n);
@@ -301,7 +338,9 @@ pub(crate) fn rejoin(doc: &mut Document, originals: &[(NodeId, BoardItem)], map:
                 let _ = doc.remove(*copy);
                 continue;
             }
-            BoardItem::Connector(_) | BoardItem::Label { .. } => {}
+            // A folded mind map node's record of layers hidden by hand names the copies of those
+            // layers, which may have been copied apart from it.
+            BoardItem::Connector(_) | BoardItem::Label { .. } | BoardItem::MindNode { .. } => {}
             _ => continue,
         }
         item.remap(map);

@@ -34,6 +34,7 @@ fn colourful() -> (Document, NodeId) {
             duration_ms: 300,
             easing: Default::default(),
             delay_ms: 0,
+            bound: Default::default(),
         }];
     }
     if let Some(NodeKind::Text(td)) = d.node_mut(t).map(|n| &mut n.kind) {
@@ -142,4 +143,25 @@ fn text_decoration_colour_is_visited() {
     s.set_look(|l| l.color = Some(RED));
     s.for_each_color_mut(&mut |c| *c = Color::BLACK);
     assert_eq!(s.look().color, Some(Color::BLACK), "decoration colour not visited");
+}
+
+#[test]
+fn for_export_turns_off_text_fills_hidden_from_exports() {
+    let (mut d, r) = colourful();
+    assert!(matches!(d.for_export(), std::borrow::Cow::Borrowed(_)), "nothing hidden: no copy");
+    let t = d.ids().find(|i| d.node(*i).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)))).unwrap();
+    let hide = |ps: &mut Vec<Paint>| ps.iter_mut().for_each(|p| p.show_in_export = false);
+    if let Some(NodeKind::Text(td)) = d.node_mut(t).map(|n| &mut n.kind) {
+        td.style.fills = Some(vec![Paint::solid(RED)]);
+        td.style.fills.iter_mut().for_each(hide);
+        td.runs.iter_mut().filter_map(|r| r.style.fills.as_mut()).for_each(hide);
+    }
+    let e = d.for_export();
+    let td = e.node(t).unwrap().kind.text().unwrap();
+    let shown = |ps: &Option<Vec<Paint>>| ps.iter().flatten().map(|p| p.visible).collect::<Vec<_>>();
+    assert_eq!(shown(&td.style.fills), [false], "the text's own fills");
+    assert_eq!(shown(&td.runs[0].style.fills), [false], "a run's fills");
+    assert!(e.node(r).unwrap().fills[0].visible, "a fill that exports stays");
+    let orig = d.node(t).unwrap().kind.text().unwrap();
+    assert_eq!(shown(&orig.runs[0].style.fills), [true], "the document itself is untouched");
 }

@@ -1,7 +1,30 @@
 use super::scroll::{apply_scroll, clamp_scroll, fit_viewport, page_settings, raise_fixed, viewport};
-use super::{Anim, Arc, Document, Easing, NodeId, Presenter, Scroller, Snapshot, Transition, Trigger, Value, Visit, json};
+use super::{
+    Action, Anim, Arc, Document, Easing, HashMap, HashSet, NodeId, Presenter, Scroller, Snapshot, Transition, Trigger, Value, VecDeque, Visit, json,
+};
 
 impl Presenter {
+    /// The last frame the renderer showed, which can precede the navigation destination.
+    pub fn shown_frame(&self) -> Option<NodeId> {
+        self.visible_frame
+    }
+
+    /// Move to the adjacent top-level frame on this page, remembering the frame being left.
+    pub fn step_frame(&mut self, forward: bool, now: f64) -> bool {
+        let Some(doc) = &self.doc else { return false };
+        let frames = doc.top_frames(doc.page_of(self.current).unwrap_or(self.current));
+        let Some(index) = frames.iter().position(|id| *id == self.current) else { return false };
+        let next = if forward { frames.get(index + 1) } else { index.checked_sub(1).and_then(|i| frames.get(i)) };
+        let Some(&frame) = next else { return false };
+        self.go(frame, Transition::Instant, 0.0, Easing::Linear, now, true, false);
+        true
+    }
+
+    /// Follow the prototype's Back action, including its overlay and history handling.
+    pub fn back(&mut self, now: f64) {
+        self.perform(&Action::Back, self.current, Transition::Instant, 0.0, Easing::Linear, None, now);
+    }
+
     /// Close the top overlay; it animates out with its opening transition reversed.
     pub(super) fn close_overlay(&mut self, now: f64) -> bool {
         let Some(o) = self.overlays.pop() else { return false };
@@ -29,6 +52,7 @@ impl Presenter {
         self.relayout();
         if first {
             self.arrived = now;
+            self.timeline_since = now;
             return;
         }
         if !doc.contains(self.current) {
@@ -50,7 +74,7 @@ impl Presenter {
         // The edit's playback options replace what video actions set.
         self.reset_media(now);
         self.scroll.retain(|f, _| doc.contains(*f));
-        if let Some(laid) = self.doc.as_ref() {
+        if let Some(laid) = self.base() {
             let clamped: Vec<(NodeId, (f64, f64))> = self.scroll.iter().map(|(f, s)| (*f, clamp_scroll(*s, self.range(laid, *f)))).collect();
             self.scroll.extend(clamped);
         }
@@ -72,6 +96,10 @@ impl Presenter {
         self.uses_pads = d.as_ref().is_some_and(figcraft_doc::proto::uses_gamepad);
         self.doc = d;
         self.rev += 1;
+        // The timelines play on the new layout.
+        self.timeline_frames.clear();
+        self.animated = None;
+        self.step_timelines();
     }
 
     /// After an action changed layers of `design` (since `before`): text resizes to what it shows,
@@ -93,17 +121,23 @@ impl Presenter {
         }
     }
 
-    /// The player's document with scroll offsets applied and the presented frame sized to the
-    /// device's screen (cached per revision).
+    /// The player's document with the Motion timelines shown at the player's clock, scroll offsets
+    /// applied and the presented frame sized to the device's screen (cached per revision; a
+    /// timeline's next frame is a new one).
     pub(crate) fn display(&mut self) -> Option<Document> {
+        self.step_timelines();
         if let Some((r, d)) = &self.display
             && *r == self.rev
         {
             return Some(d.clone());
         }
-        let doc = self.doc.as_ref()?;
-        let mut d = apply_scroll(doc, &self.scroll);
-        if let Some(vp) = self.screen(doc) {
+        // After the timeline step and the layout's screen, either of which may narrow a range.
+        self.clamp_settled_scroll();
+        // The timeline first: scrolling then moves the animated layers with their frame, and the
+        // screen clips the frame at its animated size.
+        let shown = self.base()?;
+        let mut d = apply_scroll(shown, &self.scroll);
+        if let Some(vp) = self.screen(shown) {
             fit_viewport(&mut d, self.current, vp);
         }
         self.apply_media(&mut d);
@@ -113,7 +147,7 @@ impl Presenter {
 
     /// The player's state for `ui.inspect`.
     pub fn inspect(&self) -> Value {
-        let doc = self.doc.as_ref();
+        let doc = self.base();
         let pan = self.offset(Scroller::View);
         json!({
             "current": self.current,
@@ -133,7 +167,9 @@ impl Presenter {
             "hotspots": self.hot.iter().map(|(id, r)| json!({"id": id, "rect": [r.min.x, r.min.y, r.max.x, r.max.y]})).collect::<Vec<_>>(),
             "hotspotFlash": self.flash_until > self.clock,
             "waiting": self.waiting.len(),
+            "held": self.held.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(),
             "videos": self.media_json(),
+            "timelines": self.timelines_json(),
             "inspect": self.view.inspect,
             "inspected": self.inspected,
             "hideUi": self.view.hide_ui,
@@ -177,6 +213,7 @@ impl Presenter {
             figcraft_engine::proto_run::remember_sections(doc, self.current, &mut self.sections);
         }
         self.arrived = now;
+        self.timeline_since = now;
         self.delays_fired.clear();
         self.media.clear();
         self.media_seen.clear();
@@ -201,11 +238,15 @@ impl Presenter {
         self.pan = None;
         self.temp = None;
         self.current = frame;
+        // The destination's timeline starts now, so the kept offset fits its opening pose.
+        self.timeline_since = now;
         self.relayout();
         if let Some(s) = kept
-            && let Some(doc) = self.doc.as_ref()
+            && let Some(doc) = self.base()
         {
-            let to = clamp_scroll(s, self.range(doc, frame));
+            // Without a device the screen is the window, which the next layout measures for this
+            // frame; `display()` clamps the offset then.
+            let to = if viewport(doc, frame).is_some() { clamp_scroll(s, self.range(doc, frame)) } else { s };
             self.scroll.insert(frame, to);
         }
         self.arrive(now);
@@ -224,7 +265,15 @@ impl Presenter {
         self.pan = None;
         self.anim = None;
         self.temp = None;
+        self.held.clear();
+        self.key_queue.clear();
+        // The prototype starts over: typing in a widget's field, and widget events waiting for
+        // the copy it is about to drop, go with it.
+        self.field_edit = None;
+        self.widget_events.clear();
         self.design = self.original.clone();
+        // Widget timers asked for before the restart belong to the run it ends.
+        self.widget_timers = figcraft_engine::widgets::CopyTimers::default();
         self.relayout();
         self.arrive(now);
     }
@@ -242,6 +291,10 @@ impl Presenter {
         // A layer the temporary change added is gone again (and its id may be issued anew).
         fired.retain(|(id, _)| restored.contains(*id));
         self.begin(t.transition.reversed(), t.dur, t.easing, now);
+        // A screen put back shows its Motion timeline from the start; a change within it leaves it.
+        if t.snap.current != self.current {
+            self.timeline_since = now;
+        }
         self.current = t.snap.current;
         self.design = Some(t.snap.doc);
         self.relayout();
@@ -254,6 +307,58 @@ impl Presenter {
         self.hovered.clear();
         self.rev += 1;
     }
+}
+
+impl Presenter {
+    /// The frames of the flow playing: [`flow_frames`] from where it started, with the frame on
+    /// screen (wherever it came from).
+    pub fn flow_frames(&self) -> Vec<NodeId> {
+        let mut out = self.doc.as_ref().map(|d| flow_frames(d, self.start)).unwrap_or_default();
+        if !out.contains(&self.current) {
+            out.push(self.current);
+        }
+        out
+    }
+}
+
+/// The screens a flow from `start` can reach: `start`, then every frame a "Navigate to" leads to
+/// from a screen already reached or from an overlay one opens (overlays themselves aren't screens),
+/// in the order they are reached. A destination counts as the player shows it: a section as its
+/// first frame, a layer inside a frame as that frame.
+pub fn flow_frames(doc: &Document, start: NodeId) -> Vec<NodeId> {
+    let no_visits = HashMap::new();
+    let mut screens = vec![start];
+    // What has been walked for its interactions (screens and overlays alike); a frame first opened
+    // as an overlay still becomes a screen when a "Navigate to" leads there.
+    let mut walked: HashSet<NodeId> = HashSet::from([start]);
+    let mut queue: VecDeque<NodeId> = VecDeque::from([start]);
+    while let Some(root) = queue.pop_front() {
+        for id in doc.subtree(root) {
+            let Some(n) = doc.node(id) else { continue };
+            for it in &n.interactions {
+                for a in figcraft_doc::proto::walk(&it.actions) {
+                    let (dest, screen) = match a {
+                        Action::Navigate { dest, .. } => {
+                            let Some(top) = figcraft_engine::proto_run::navigate_target(doc, *dest, &no_visits) else { continue };
+                            (top, true)
+                        }
+                        Action::OpenOverlay { dest, .. } | Action::SwapOverlay { dest } => (*dest, false),
+                        _ => continue,
+                    };
+                    if !doc.contains(dest) {
+                        continue;
+                    }
+                    if screen && !screens.contains(&dest) {
+                        screens.push(dest);
+                    }
+                    if walked.insert(dest) {
+                        queue.push_back(dest);
+                    }
+                }
+            }
+        }
+    }
+    screens
 }
 
 /// The soonest "after delay" interaction in `root`'s subtree that hasn't fired yet, and the seconds

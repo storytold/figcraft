@@ -1,4 +1,6 @@
-use super::handles::{PATH_REACH_PX, label_at, locked_in, path_candidates, readable_text_fills};
+use super::handles::{
+    PATH_REACH_PX, colours_along, fills_show_on, label_at, locked_in, path_candidates, readable_text_fills, readable_text_fills_over,
+};
 use super::{
     Affine, Document, Gesture, Node, NodeId, NodeKind, Point, PointerEvent, Rect, Result, Session, Sizing, TextAutoResize, TextData, TextPath,
     ToolId, frame_at, json, select_target, textedit, within_slop,
@@ -13,6 +15,15 @@ impl Session {
     /// a sticky or a shape on a board; editing the field like any text, its plugin told when editing
     /// ends). Whether it was taken.
     fn object_double_click(&mut self, doc: &Document, leaf: NodeId, sel: &[NodeId], p: Point, edits: bool) -> Result<bool> {
+        // A document is edited in its source: the Design panel's field takes the keys.
+        if edits
+            && matches!(self.tool.tool, ToolId::Move | ToolId::Scale)
+            && let Some(d) = crate::markdown_doc::document_of(doc, leaf)
+        {
+            self.set_selection(vec![d]);
+            self.request_ui("document.editSource", serde_json::json!({"id": d}));
+            return Ok(true);
+        }
         if matches!(self.tool.tool, ToolId::Move | ToolId::Scale) && self.board_double_click(doc, leaf, sel)? {
             return Ok(true);
         }
@@ -67,6 +78,19 @@ impl Session {
         let (doc, sel, page) = (ds.doc.clone(), ds.selection.clone(), ds.page);
         if self.tool.tool == ToolId::Pen {
             return self.pen_double_click(ev);
+        }
+        // A quick Shift or Cmd/Ctrl click on a cell of the selected table still picks cells: it is a
+        // press (sent here when it came along with the double-click) and a release, as its press
+        // was a plain one.
+        if self.table_press_missed(ev) {
+            self.pointer(&PointerEvent { kind: super::PointerKind::Down, ..ev.clone() })?;
+            // The press began something else (a border's resize): its release ends it.
+            if !self.table_picks_on_release(ev) {
+                return self.up(ev);
+            }
+        }
+        if self.table_picks_on_release(ev) {
+            return self.up(&PointerEvent { shift: false, cmd: false, ctrl: false, ..ev.clone() });
         }
         let edits = !self.tool.dev_mode;
         // A frame's or section's name label: rename it there (the canvas puts a field over it).
@@ -257,13 +281,15 @@ impl Session {
 
     pub(super) fn text_down(&mut self, ev: &PointerEvent) -> Result<()> {
         let ds = self.ds()?;
-        let (doc, page) = (ds.doc.clone(), ds.page);
         if let Some(te) = ds.text_edit.clone() {
-            if doc.world_bounds(te.id).is_some_and(|b| b.contains(ev.p())) {
+            if ds.doc.world_bounds(te.id).is_some_and(|b| b.contains(ev.p())) {
                 return self.text_click(te.id, ev, ev.shift);
             }
             textedit::end(self)?;
         }
+        // Read after the edit before ended: it may have taken an empty text box away.
+        let ds = self.ds()?;
+        let (doc, page) = (ds.doc.clone(), ds.page);
         // Clicking existing text edits it.
         if let Some(leaf) = self.hit(&doc, page, ev.p(), ev.tol() * 2.0)
             && doc.node(leaf).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)))
@@ -276,6 +302,12 @@ impl Session {
         // New text at the click (Figma puts the baseline-ish top-left there).
         let parent = frame_at(&doc, page, ev.p(), &[]).unwrap_or(page);
         let defaults = self.default_props.text.clone();
+        // Text put into an instance's slot is part of the step, as the slot takes it as its own
+        // content: an empty one left behind then puts the slot back as it was.
+        let in_slot = crate::components::slot_scope(&doc, parent).is_some_and(|s| crate::components::owning_instance(&doc, s).is_some());
+        if in_slot {
+            self.begin_interaction(ToolId::Text.label())?;
+        }
         let ds = self.ds_mut()?;
         let d = ds.doc_mut();
         let id = d.alloc_id();
@@ -288,6 +320,17 @@ impl Session {
             n.fills = fills;
         }
         d.insert(n, parent, None)?;
+        if in_slot {
+            // Goes in like a drop: the slot adopts it (filling with it, when set to), or its
+            // settings refuse it.
+            crate::normalize(d, &doc);
+            if let Some(why) = crate::components::slot_refusal(&doc, d, parent) {
+                self.cancel_interaction()?;
+                return Err(crate::EngineError::Disabled(ToolId::Text.label().into(), why));
+            }
+        }
+        let ds = self.ds_mut()?;
+        let d = ds.doc_mut();
         // Edit ▸ Set default properties from a text layer: its fills and font (best effort).
         if let Some(defaults) = &defaults
             && let Err(e) = crate::cmd::edit::apply_copied_props("edit.setDefaultProperties", d, id, defaults)
@@ -359,9 +402,9 @@ impl Session {
 
     /// A press with the Text on a path tool: on a path, a new empty text layer goes onto it,
     /// starting where it was pressed, and typing starts. The text takes the path layer's place,
-    /// geometry, transform, constraints and effects, and its fills when one of them shows; the path
-    /// layer is removed. Ending the edit with nothing typed puts the path back without an undo step
-    /// ([`textedit::end`]). Elsewhere a press does nothing.
+    /// geometry, transform, constraints and effects, and its fills when text in them shows where
+    /// it goes ([`fills_show_on`]); the path layer is removed. Ending the edit with nothing typed
+    /// puts the path back without an undo step ([`textedit::end`]). Elsewhere a press does nothing.
     pub(super) fn text_on_path_down(&mut self, ev: &PointerEvent) -> Result<()> {
         if let Some(te) = self.ds()?.text_edit.clone() {
             if self.ds()?.doc.world_bounds(te.id).is_some_and(|b| b.contains(ev.p())) {
@@ -389,12 +432,15 @@ impl Session {
             n.effects = pn.effects.clone();
             n.styles.effect = pn.styles.effect.clone();
         }
-        // A path drawn with a stroke only has no fill to give: the text gets the usual one.
-        let filled = pn.fills.iter().any(|f| f.visible);
+        // A path drawn with a stroke only has no fill to give, and text in a fill about the colour
+        // of what is behind it can't be seen (a new shape's grey on a light page): the text gets
+        // the usual one, readable on what is behind the path.
+        let behind = colours_along(&doc, pn, start, false, TextData::default().style.font_size, 0.0, 0.0);
+        let filled = fills_show_on(pn, &behind);
         if filled {
             n.fills = pn.fills.clone();
             n.styles.fill = pn.styles.fill.clone();
-        } else if let Some(fills) = readable_text_fills(d, parent) {
+        } else if let Some(fills) = readable_text_fills_over(&doc, &behind, parent) {
             n.fills = fills;
         }
         // As `text.onPath`: a binding goes with the list it binds into (`fill`, `fills`, `fills/N/…`).
@@ -411,8 +457,11 @@ impl Session {
         }
         d.insert(n, parent, index)?;
         d.remove(path)?;
+        // Settled as an edit leaves it, so another's edit meanwhile tells apart an edit of it.
+        crate::normalize(d, &doc);
         ds.selection = vec![id];
         textedit::begin(self, id, Some(0), true)?;
+        textedit::took_place_of(self, path, doc)?;
         if !self.prefs.keep_tool {
             self.tool.tool = ToolId::Move;
         }
@@ -432,8 +481,13 @@ impl Session {
         n.transform = pw.inverse() * Affine::translate((r.x0.round(), r.y0.round()));
         n.width = r.width().round().max(1.0);
         n.height = r.height().round().max(line);
-        n.child_layout.sizing_h = Sizing::Fixed;
-        n.child_layout.sizing_v = Sizing::Fixed;
+        // A side a slot set to fill (when it took the new layer) keeps filling it.
+        let l = &mut n.child_layout;
+        for s in [&mut l.sizing_h, &mut l.sizing_v] {
+            if *s != Sizing::Fill {
+                *s = Sizing::Fixed;
+            }
+        }
         if let NodeKind::Text(t) = &mut n.kind {
             t.auto_resize = TextAutoResize::None;
         }

@@ -61,26 +61,38 @@ pub use limits::{Admission, Block, ip_blocks, ip_key};
 pub use queue::wide_block;
 #[cfg(test)]
 use queue::{BlockUse, Blocks};
-use queue::{Charges, HubIn, InFlight, Line, Out, Push};
+use queue::{Charges, HubIn, InFlight, Line, Out, Push, Written};
 
 /// Most messages the hub handles before it sends what they produced (bounds the delay a burst
 /// adds).
 const BURST: usize = 256;
+
+/// A plugin's bundle sent to a client that says when it has one: counted once its writer has
+/// written it (`written`) and the client has said it has it (`received`), in either order.
+struct Delivery {
+    id: String,
+    written: bool,
+    received: bool,
+}
 
 /// What a connection is for.
 enum Kind {
     /// In `file`'s session as client `id`, through link `link`; `notices`: its client reads
     /// [`ServerMsg::LibraryPublished`].
     Joined { file: String, id: u32, link: Option<String>, notices: bool },
-    /// Managing the server's files; `comments`: its client reads comment links.
-    Managing { comments: bool },
+    /// Managing the server's files; `comments`: its client reads comment links; `expiry`: link
+    /// expiry (`message::LINK_EXPIRY`).
+    Managing { comments: bool, expiry: bool },
     /// Using `file`'s team library through link `link` of `access` (revoking it disconnects).
     Library { file: String, access: Access, link: Option<String> },
-    /// Using the plugin directory; `publisher`: with the server's key.
-    Plugins { publisher: bool },
+    /// Using the plugin directory; `publisher`: with the server's key; `reads`: what its client
+    /// reads of an entry (`message::PLUGIN_HOSTS`, `message::PLUGIN_TEAM_LIBRARIES`,
+    /// `message::PLUGIN_INSTALLS`); `delivery`: the bundle sent last to a client that says when it
+    /// has one, until it is counted.
+    Plugins { publisher: bool, reads: message::PluginReads, delivery: Option<Delivery> },
     /// Publishing without the key, or managing the file `owns` with its owner token; `comments`:
-    /// its client reads comment links.
-    Hosting { owns: Option<String>, comments: bool },
+    /// its client reads comment links; `expiry`: link expiry.
+    Hosting { owns: Option<String>, comments: bool, expiry: bool },
 }
 
 /// A connection whose first message the hub is looking at.
@@ -171,7 +183,9 @@ struct Hub<B> {
 impl<B: Backend> Hub<B> {
     fn run(mut self, rx: &Receiver<HubIn>) {
         'run: loop {
-            let due = earliest(self.rooms.values().flat_map(|r| r.throttles.values().map(Throttle::due)));
+            // Presence held back, and whatever the backend does on its own (letting go of a file
+            // everyone left): both come due without anyone connecting.
+            let due = earliest(self.rooms.values().flat_map(|r| r.throttles.values().map(Throttle::due)).chain([self.backend.wake_at()]));
             let first = match due {
                 Some(d) => match rx.recv_timeout(d.saturating_duration_since(Instant::now())) {
                     Ok(m) => Some(m),
@@ -194,6 +208,9 @@ impl<B: Backend> Hub<B> {
                 }
             }
             self.flush_due(Instant::now());
+            if self.backend.wake_at().is_some_and(|t| t <= Instant::now()) {
+                self.backend.wake();
+            }
             self.send_out();
         }
         self.send_out();
@@ -254,6 +271,7 @@ impl<B: Backend> Hub<B> {
                     self.client_message(&file, id, msg, None);
                 }
             }
+            HubIn::Written(w) => self.written(w),
             HubIn::Remove(id) => {
                 if let Some(file) = self.local.clone()
                     && let Err(why) = self.remove_peer(&file, id)
@@ -324,10 +342,44 @@ impl<B: Backend> Hub<B> {
                 ClientMsg::Ping => self.answer(conn, &ServerMsg::Pong),
                 _ => self.kick(&[conn], "only library requests are spoken on this connection"),
             },
-            Some(Kind::Plugins { publisher }) => match msg {
+            Some(Kind::Plugins { publisher, reads, .. }) => match msg {
+                // The client has the bundle sent last in full: once its writer has written it
+                // too, a completed download.
+                ClientMsg::Plugins(PluginReq::Received { id }) => {
+                    let written = match self.delivery(conn) {
+                        Some(Some(d)) if d.id == id && !d.received => {
+                            d.received = true;
+                            d.written
+                        }
+                        _ => return self.answer(conn, &ServerMsg::Plugins(Box::new(PluginReply::Noted { installs: None }))),
+                    };
+                    // Otherwise answered when the writer says it wrote the bundle.
+                    if written {
+                        self.delivered(conn, ip, &id);
+                    }
+                }
                 ClientMsg::Plugins(req) => {
-                    let reply = self.backend.plugins(ip, *publisher, req);
+                    let reply = self.backend.plugins(ip, *publisher, req).for_client(*reads);
+                    let bundle = match &reply {
+                        PluginReply::Bundle { entry, .. }
+                        | PluginReply::BundleWithHosts { entry, .. }
+                        | PluginReply::BundleWithTeamLibraries { entry, .. }
+                        | PluginReply::BundleWithInstalls { entry, .. } => Some(entry.id.clone()),
+                        _ => None,
+                    };
+                    // A client sent the count with its bundle also says when it has it.
+                    let confirms = matches!(reply, PluginReply::BundleWithInstalls { .. });
+                    if let Some(slot) = self.delivery(conn) {
+                        *slot = bundle.clone().filter(|_| confirms).map(|id| Delivery { id, written: false, received: false });
+                    }
                     self.answer(conn, &ServerMsg::Plugins(Box::new(reply)));
+                    // The writer reports the bundle once it is written and flushed (never if the
+                    // connection fails first; a full queue loses the report, not the download).
+                    if let Some(id) = bundle
+                        && let Some(c) = self.conns.get(&conn)
+                    {
+                        let _ = c.out.tx.try_send(Out::Written(Written::Plugin { conn, ip, id, confirms }));
+                    }
                 }
                 ClientMsg::Ping => self.answer(conn, &ServerMsg::Pong),
                 _ => self.kick(&[conn], "only plugin directory requests are spoken on this connection"),
@@ -534,8 +586,18 @@ impl<B: Backend> Hub<B> {
             return refuse(&c.out, &why);
         }
         log::info!("live session: connection {conn} manages files");
-        let comments = message::reads_comments(&m.client_version);
-        self.take_in(conn, c, Kind::Managing { comments }, &ServerMsg::Admin(Box::new(AdminReply::Ready)));
+        let (comments, expiry) = (message::reads_comments(&m.client_version), message::reads_link_expiry(&m.client_version));
+        // A client announcing node-guid may publish token properties, one announcing repeat
+        // repeats too; say so in the ready answer so its upload can carry them (clients that
+        // don't announce either get the plain ready).
+        let reply = if message::reads_repeat(&m.client_version) {
+            AdminReply::ReadyWith(message::ServerReads::words())
+        } else if message::reads_node_guid(&m.client_version) {
+            AdminReply::ReadyGuid
+        } else {
+            AdminReply::Ready
+        };
+        self.take_in(conn, c, Kind::Managing { comments, expiry }, &ServerMsg::Admin(Box::new(reply)));
     }
 
     fn open_library(&mut self, conn: u64, o: OpenLibrary, c: Pending) {
@@ -558,7 +620,48 @@ impl<B: Backend> Hub<B> {
         if publisher && let Err(why) = self.backend.manage(&o.key) {
             return refuse(&c.out, &why);
         }
-        self.take_in(conn, c, Kind::Plugins { publisher }, &ServerMsg::Plugins(Box::new(PluginReply::Ready { publisher })));
+        let reads = message::plugin_reads(&o.client_version);
+        let ready = PluginReply::Ready { publisher }.for_client(reads);
+        self.take_in(conn, c, Kind::Plugins { publisher, reads, delivery: None }, &ServerMsg::Plugins(Box::new(ready)));
+    }
+
+    /// Plugin directory connection `conn`'s bundle on its way (`None` inside: none waits).
+    fn delivery(&mut self, conn: u64) -> Option<&mut Option<Delivery>> {
+        match self.conns.get_mut(&conn) {
+            Some(Conn { kind: Kind::Plugins { delivery, .. }, .. }) => Some(delivery),
+            _ => None,
+        }
+    }
+
+    /// A connection's writer wrote out a plugin's bundle in full. From a client that doesn't say
+    /// when it has a bundle, that is a completed download; from one that does, it is once the
+    /// client has said so too.
+    fn written(&mut self, w: Written) {
+        let Written::Plugin { conn, ip, id, confirms } = w;
+        if !confirms {
+            self.backend.plugin_sent(ip, &id);
+            return;
+        }
+        let received = match self.delivery(conn) {
+            Some(Some(d)) if d.id == id && !d.written => {
+                d.written = true;
+                d.received
+            }
+            _ => false,
+        };
+        if received {
+            self.delivered(conn, ip, &id);
+        }
+    }
+
+    /// Both the writer and the client say connection `conn` delivered plugin `id`'s bundle: count
+    /// it and answer the client's [`PluginReq::Received`] with the plugin's count.
+    fn delivered(&mut self, conn: u64, ip: IpAddr, id: &str) {
+        if let Some(slot) = self.delivery(conn) {
+            *slot = None;
+        }
+        let installs = self.backend.plugin_sent(ip, id);
+        self.answer(conn, &ServerMsg::Plugins(Box::new(PluginReply::Noted { installs })));
     }
 
     /// An open hosting connection: what the server says about its hosting, then publishing (when
@@ -575,8 +678,17 @@ impl<B: Backend> Hub<B> {
             }
         };
         let owns = (!o.owner.is_empty()).then(|| o.file.clone());
-        let comments = message::reads_comments(&o.client_version);
-        self.take_in(conn, c, Kind::Hosting { owns, comments }, &ServerMsg::Hosting(Box::new(info)));
+        let (comments, expiry) = (message::reads_comments(&o.client_version), message::reads_link_expiry(&o.client_version));
+        // A client announcing node-guid learns from this answer that a publish upload on it may
+        // carry token properties; everyone else gets the plain hosting answer as always.
+        let reply = if message::reads_repeat(&o.client_version) {
+            ServerMsg::HostingWith(Box::new(info), message::ServerReads::words())
+        } else if message::reads_node_guid(&o.client_version) {
+            ServerMsg::HostingGuid(Box::new(info))
+        } else {
+            ServerMsg::Hosting(Box::new(info))
+        };
+        self.take_in(conn, c, Kind::Hosting { owns, comments, expiry }, &reply);
     }
 
     /// A join code: the file it opens and the token to join it with, then the connection closes
@@ -629,9 +741,11 @@ impl<B: Backend> Hub<B> {
     /// Answer a managing or hosting request (as its client reads it), and disconnect whoever it
     /// affects.
     fn handled(&mut self, conn: u64, handled: Handled) {
-        let comments =
-            self.conns.get(&conn).is_some_and(|c| matches!(c.kind, Kind::Managing { comments: true } | Kind::Hosting { comments: true, .. }));
-        self.answer(conn, &ServerMsg::Admin(Box::new(handled.reply.for_reader(comments))));
+        let (comments, expiry) = match self.conns.get(&conn).map(|c| &c.kind) {
+            Some(Kind::Managing { comments, expiry } | Kind::Hosting { comments, expiry, .. }) => (*comments, *expiry),
+            _ => (false, false),
+        };
+        self.answer(conn, &ServerMsg::Admin(Box::new(handled.reply.for_reader(comments).with_expiry(expiry))));
         for (file, link) in handled.revoked {
             let with = |joined: bool| -> Vec<u64> {
                 let uses = |c: &Conn| match &c.kind {
@@ -872,3 +986,6 @@ mod barred_tests;
 
 #[cfg(test)]
 mod preauth_tests;
+
+#[cfg(test)]
+mod wake_tests;

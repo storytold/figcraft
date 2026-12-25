@@ -111,9 +111,9 @@ pub(super) fn layout(p: &mut Presenter, area: Rect, chrome: Chrome, ppp: f32) ->
     let fills = settings.responsive && device.is_none();
     let whole_area = (f64::from(area.width().round()), f64::from(area.height().round()));
     p.respond_to(settings.responsive.then(|| device.map_or(whole_area, |d| (d.width, d.height))));
-    // The frame at its own size (the display copy is sized to its screen), and whether it has
-    // layers that keep to its screen as it scrolls.
-    let base = p.doc.as_ref()?;
+    // The frame at its own (animated) size (the display copy is sized to its screen), and whether
+    // it has layers that keep to its screen as it scrolls.
+    let base = p.base()?;
     let frame = base.world_bounds(p.current)?;
     let pins = base
         .node(p.current)
@@ -208,6 +208,12 @@ pub(super) struct Chrome {
     /// The pane's pop-out button, or the full presenter's "Open in new window": `None` where the
     /// player can't have a window of its own, else whether it is in one now.
     pub(super) pop: Option<bool>,
+    /// The width at the right a floating side panel covers below the bar: the prototype is fitted
+    /// beside it.
+    pub(super) covered_right: f32,
+    /// The pane's Follow button is on: the editor selects and shows each screen the prototype reaches.
+    pub(super) follow: bool,
 }
 
-pub(super) const FULL: Chrome = Chrome { pane: false, bar_h: 40.0, pad: 32.0, round: 0, keys: true, view_only: false, pop: None };
+pub(super) const FULL: Chrome =
+    Chrome { pane: false, bar_h: 40.0, pad: 32.0, round: 0, keys: true, view_only: false, pop: None, covered_right: 0.0, follow: false };

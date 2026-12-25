@@ -117,6 +117,25 @@ fn zoom_steps_presets_and_limits() {
 }
 
 #[test]
+fn zoom_selection_or_fit_tracks_the_current_selection() {
+    let mut s = Session::new();
+    let left = rect(&mut s, -400.0, 0.0, 40.0, 60.0, None);
+    let right = rect(&mut s, 850.0, 50.0, 80.0, 100.0, None);
+    rect(&mut s, 2000.0, 0.0, 100.0, 100.0, None);
+    ex(&mut s, "view.set", json!({"vw": 1200, "vh": 800, "bottomInset": 60}));
+    for (ids, expected) in [(vec![left, right], "view.zoomSelection"), (vec![], "view.zoomFit")] {
+        ex(&mut s, "select.set", json!({"ids": ids}));
+        ex(&mut s, expected, json!({}));
+        let target = view(&s);
+        ex(&mut s, "view.set", json!({"zoom": 3, "cx": 7, "cy": 8}));
+        ex(&mut s, "view.zoomSelectionOrFit", json!({}));
+        let actual = view(&s);
+        assert_eq!((actual.zoom, actual.cx, actual.cy), (target.zoom, target.cx, target.cy));
+        assert_eq!(s.selection(), ids);
+    }
+}
+
+#[test]
 fn zoom_to_fit_selection_and_frames() {
     let mut s = Session::new();
     // Reading order: f1 and f2 share the top row, f3 is below.
@@ -323,11 +342,11 @@ fn snapping_to_the_pixel_grid_places_and_moves_on_whole_pixels() {
 
 #[test]
 fn a_large_pixel_grid_leaves_a_nearby_layer_edge_in_reach() {
-    // A layer with edges at x 48, 68 and 88, far above everything else; a 100 px grid. Rounding to
-    // the grid first would take an edge dragged to 47 or 87 out of the layer's reach.
+    // A layer with edges at x 48, 68 and 88, in view but well above everything else; a 100 px grid.
+    // Rounding to the grid first would take an edge dragged to 47 or 87 out of the layer's reach.
     let setup = || {
         let mut s = Session::new();
-        rect(&mut s, 48.0, -1000.0, 40.0, 40.0, None);
+        rect(&mut s, 48.0, -60.0, 40.0, 40.0, None);
         ex(&mut s, "view.pixelGridSize", json!({"size": 100}));
         s
     };
@@ -462,6 +481,11 @@ fn rulers() {
     let mut s = Session::new();
     assert!(!view(&s).rulers, "docs silent: the rulers start hidden (pinned)");
     assert_eq!(ex(&mut s, "view.rulers", json!({})), json!({"on": true}), "View ▸ Rulers (Shift+R) shows them");
+    assert!(view(&s).rulers_shown());
+    ex(&mut s, "view.toggleUi", json!({}));
+    assert!(!view(&s).rulers_shown() && view(&s).rulers, "hiding the interface hides the rulers without turning them off");
+    ex(&mut s, "view.toggleUi", json!({}));
+    assert!(view(&s).rulers_shown(), "showing the interface again brings them back");
     // (zoom, labelled tick spacing in page pixels, derivation)
     let rows: Vec<(f64, f64, &str)> = vec![
         (1.0, 50.0, "docs silent: rulers count page pixels with labels at least 50 points apart (pinned)"),
@@ -590,6 +614,21 @@ fn a_selected_guide_is_deleted_and_nudged_with_the_keyboard() {
     assert_eq!(s.ds().unwrap().selected_guide(), None, "selecting a layer deselects the guide");
     assert!(!s.tool_key("Delete", false, false, false).unwrap(), "Delete then deletes layers, not the guide");
     assert!(s.execute("guide.select", &json!({"index": 7})).is_err(), "only an existing guide can be selected");
+}
+
+#[test]
+fn a_selected_guide_ignores_the_keyboard_while_the_interface_is_hidden() {
+    let mut s = Session::new();
+    ex(&mut s, "guide.add", json!({"vertical": true, "offset": 100}));
+    let page = s.page().unwrap();
+    ex(&mut s, "guide.select", json!({"index": 0}));
+    ex(&mut s, "view.toggleUi", json!({"on": true}));
+    for key in ["ArrowRight", "Delete"] {
+        assert!(!s.tool_key(key, false, false, false).unwrap(), "{key} doesn't reach a guide hidden with the rulers");
+    }
+    assert_eq!(guide_list(&s, page), vec![(true, 100.0)], "the hidden guide is left as it was");
+    ex(&mut s, "view.toggleUi", json!({"on": false}));
+    assert_eq!(s.ds().unwrap().selected_guide(), Some((page, 0)), "showing the interface again brings its selection back");
 }
 
 #[test]

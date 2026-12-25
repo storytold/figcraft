@@ -138,6 +138,8 @@ impl Session {
                 return self.tape_abandon();
             }
             self.tool.gesture = Gesture::None;
+            // The release that follows picks no table cell either.
+            self.tool.table_press = None;
             self.tool.highlighter_preview = None;
             self.tool.ink_hold = Default::default();
             self.tool.overlay = Overlay::default();
@@ -166,12 +168,15 @@ impl Session {
             self.set_tool(ToolId::Move);
             return Ok(());
         }
+        // Cells picked in the selected table are let go before the table is deselected.
+        if self.table_escape() {
+            return Ok(());
+        }
         let sel = self.selection();
         if let Some(f) = self.ds()?.focused()
             && (sel.is_empty() || sel == [f])
         {
-            self.ds_mut()?.focus = None;
-            return Ok(());
+            return crate::cmd::section::unfocus(self);
         }
         // Escape clears the selection whatever its nesting (measured in Figma: it never selects the
         // parent).

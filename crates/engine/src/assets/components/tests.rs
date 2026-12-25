@@ -431,6 +431,45 @@ fn resized_instances_follow_constraints_and_auto_layout() {
     healthy(&s);
 }
 
+#[test]
+fn nested_instance_layers_follow_constraints_after_rebuilds() {
+    let mut s = Session::new();
+    // Graph: no auto layout, a bottom-pinned Base and a scaling Ramp.
+    let g = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 320, "height": 96, "name": "Graph"})));
+    let pts = |p: Value| json!({"points": p, "closed": true, "parent": g});
+    let base = idv(&ex(&mut s, "vector.create", pts(json!([[0, 86], [320, 86], [320, 96], [0, 96]]))));
+    let ramp = idv(&ex(&mut s, "vector.create", pts(json!([[0, 96], [320, 10], [320, 96]]))));
+    ex(&mut s, "node.set", json!({"id": base, "props": {"constraints": {"horizontal": "scale", "vertical": "bottom"}}}));
+    ex(&mut s, "node.set", json!({"id": ramp, "props": {"constraints": {"horizontal": "scale", "vertical": "scale"}}}));
+    let graph = idv(&ex(&mut s, "component.create", json!({"ids": [g]})));
+    // Readout: vertical auto layout, a header and a Graph that fills it.
+    let r = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 400, "width": 398, "height": 300, "name": "Readout"})));
+    let head = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 398, "height": 60, "parent": r})));
+    let ng = idv(&ex(&mut s, "instance.create", json!({"component": graph, "x": 0, "y": 60, "parent": r})));
+    ex(&mut s, "node.set", json!({"id": r, "props": {"layout": "vertical", "padding": 0, "gap": 0}}));
+    ex(&mut s, "node.set", json!({"id": ng, "props": {"sizingH": "fill", "sizingV": "fill"}}));
+    let readout = idv(&ex(&mut s, "component.create", json!({"ids": [r]})));
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": readout, "x": 600, "y": 400})));
+    ex(&mut s, "node.set", json!({"id": i, "props": {"height": 400}}));
+    let (main_ramp_h, main_h) = (node(&s, ramp).height, node(&s, graph).height);
+    let check = |s: &Session, when: &str| {
+        let nested = copy_of(s, i, ng);
+        let (b, rp) = (copy_of(s, nested, copy_of(s, ng, base)), copy_of(s, nested, copy_of(s, ng, ramp)));
+        let h = node(s, nested).height;
+        assert!(h > main_h + 1.0, "{when}: the nested graph grew ({h})");
+        let bottom = node(s, b).transform.as_coeffs()[5] + node(s, b).height;
+        assert!((bottom - h).abs() < 0.5, "{when}: Base on the bottom edge ({bottom} of {h})");
+        let share = node(s, rp).height / h;
+        assert!((share - main_ramp_h / main_h).abs() < 0.01, "{when}: Ramp scaled with the box ({share})");
+    };
+    check(&s, "after the instance resize");
+    ex(&mut s, "node.set", json!({"id": head, "props": {"fill": "#ff0000"}}));
+    check(&s, "after a Readout main edit");
+    ex(&mut s, "node.set", json!({"id": ramp, "props": {"x": 70}}));
+    check(&s, "after a Graph main edit");
+    healthy(&s);
+}
+
 /// The tail of `component_properties_apply_to_instances`: unbind, delete, then a variant property.
 fn unbind_delete_and_vary(s: &mut Session, c: NodeId, i: NodeId, title: NodeId, dot: NodeId) {
     // Unbind and delete.

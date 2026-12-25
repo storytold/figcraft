@@ -13,8 +13,9 @@ use crate::FigApp;
 use crate::a11y;
 use crate::i18n::{tr, tr_noop};
 use crate::icons::{self, Icon};
-use crate::theme::{ACCENT, Tokens, regular, semibold};
+use crate::theme::{Tokens, regular, semibold};
 use crate::widgets;
+pub mod home_projects;
 pub mod home_recents;
 pub mod online;
 pub mod server_files;
@@ -26,14 +27,24 @@ pub enum Section {
     Recents,
     Online,
     Templates,
+    /// The project library ([`crate::home_projects`]): every file in it.
+    Projects,
+    /// Every folder.
+    Folders,
+    Favorites,
+    /// One folder's page ([`Home::folder`]).
+    Folder,
 }
 
 impl Section {
-    /// The sidebar, top to bottom.
-    const ALL: [(Section, Icon, &str); 3] = [
+    /// The sidebar, top to bottom (the library's sections after the first three).
+    const ALL: [(Section, Icon, &str); 6] = [
         (Section::Recents, Icon::Home, tr_noop("Recents")),
         (Section::Online, Icon::Online, tr_noop("Online")),
         (Section::Templates, Icon::Assets, tr_noop("Templates")),
+        (Section::Projects, Icon::Page, tr_noop("All projects")),
+        (Section::Folders, Icon::Folder, tr_noop("All folders")),
+        (Section::Favorites, Icon::Star, tr_noop("Favorites")),
     ];
 
     /// The id `ui.set {homeSection}` and `ui.inspect` use.
@@ -42,11 +53,20 @@ impl Section {
             Section::Recents => "recents",
             Section::Online => "online",
             Section::Templates => "templates",
+            Section::Projects => "projects",
+            Section::Folders => "folders",
+            Section::Favorites => "favorites",
+            Section::Folder => "folder",
         }
     }
 
     pub fn parse(id: &str) -> Option<Section> {
-        Section::ALL.into_iter().map(|(section, ..)| section).find(|section| section.id() == id)
+        Section::ALL.into_iter().map(|(section, ..)| section).chain([Section::Folder]).find(|section| section.id() == id)
+    }
+
+    /// One of the project library's pages.
+    pub fn library(self) -> bool {
+        matches!(self, Section::Projects | Section::Folders | Section::Favorites | Section::Folder)
     }
 }
 
@@ -61,6 +81,10 @@ pub struct Home {
     pub kind: Option<Kind>,
     /// The recent files: what is known about each, and the selection.
     pub recents: crate::home_recents::Recents,
+    /// The folder [`Section::Folder`] shows (an id of the project library).
+    pub folder: Option<String>,
+    /// The project library's pages, dialogs and sidebar.
+    pub projects: crate::home_projects::ProjectsUi,
 }
 
 const SIDEBAR: f32 = 240.0;
@@ -118,7 +142,7 @@ pub(crate) fn file_row(ui: &Ui, t: &Tokens, r: Rect, resp: &Response, row: &File
         widgets::elide_start_font(ui, row.detail, detail_room, detail_font.clone())
     };
     let cut = name != row.name || detail != row.detail;
-    if crate::i18n::right_to_left() {
+    if widgets::rtl(ui) {
         if let Some((icon, tint)) = row.mark {
             icons::paint(ui.painter(), Rect::from_min_size(pos2(r.max.x - 24.0, r.center().y - 8.0), vec2(16.0, 16.0)), icon, tint);
         }
@@ -136,10 +160,16 @@ pub(crate) fn file_row(ui: &Ui, t: &Tokens, r: Rect, resp: &Response, row: &File
 
 /// A row of Recents' own lists: laid out in place, named for screen readers, ringed with the
 /// keyboard on it; true when chosen.
-fn listed(ui: &mut Ui, t: &Tokens, id: Id, height: f32, row: &FileRow) -> bool {
+pub(crate) fn listed(ui: &mut Ui, t: &Tokens, id: Id, height: f32, row: &FileRow) -> bool {
+    listed_as(ui, t, id, height, row, row.name)
+}
+
+/// [`listed`], named `said` for screen readers (the row's name and what else it shows, such as a
+/// folder's colour).
+pub(crate) fn listed_as(ui: &mut Ui, t: &Tokens, id: Id, height: f32, row: &FileRow, said: &str) -> bool {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().min(640.0), height), Sense::hover());
     let mut resp = ui.interact(r, id, Sense::click());
-    a11y::button(&resp, row.name);
+    a11y::button(&resp, said);
     if file_row(ui, t, r, &resp, row) {
         // Cut to fit: in full on hover.
         resp = resp.on_hover_text(format!("{}\n{}", row.name, row.detail));
@@ -153,7 +183,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
     dropped(app, ui.ctx());
     egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.panel)).show(ui, |ui| {
         let rect = ui.max_rect();
-        let rtl = crate::i18n::right_to_left();
+        let rtl = widgets::rtl(ui);
         let side = if rtl {
             Rect::from_min_size(pos2(rect.max.x - SIDEBAR, rect.min.y), vec2(SIDEBAR, rect.height()))
         } else {
@@ -180,6 +210,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
                         if app.ui.home_view.file_query.trim().is_empty() {
                             match app.ui.home_view.section {
                                 Section::Templates => templates(app, ui, &t),
+                                section if section.library() && crate::home_projects::available() => crate::home_projects::section(app, ui, &t),
                                 _ => recents(app, ui, &t),
                             }
                         } else {
@@ -213,8 +244,19 @@ fn dropped(app: &mut FigApp, ctx: &egui::Context) {
 /// tabs (choosing one clears the file query) and Preferences at the bottom.
 fn sidebar(app: &mut FigApp, ui: &mut Ui, t: &Tokens, left: Rect) {
     let mut y = left.min.y + 20.0;
-    crate::theme::paint_app_icon(ui, Rect::from_min_size(pos2(left.min.x + 12.0, y - 4.0), vec2(32.0, 32.0)));
-    crate::theme::paint_wordmark(ui.painter(), pos2(left.min.x + 52.0, y + 12.0), 16.0, t);
+    // Mirrored, the icon is at the sidebar's right and the wordmark (which reads left to right)
+    // ends 8 points before it.
+    let rtl = widgets::rtl(ui);
+    let icon = widgets::flip_rect(rtl, left, Rect::from_min_size(pos2(left.min.x + 12.0, y - 4.0), vec2(32.0, 32.0)));
+    crate::theme::paint_app_icon(ui, icon);
+    let mark_x = if rtl {
+        let font = crate::theme::brand(16.0);
+        let width = |s: &str| ui.painter().layout_no_wrap(s.to_string(), font.clone(), t.text).size().x;
+        icon.min.x - 8.0 - width("Fig") - width("Craft")
+    } else {
+        left.min.x + 52.0
+    };
+    crate::theme::paint_wordmark(ui.painter(), pos2(mark_x, y + 12.0), 16.0, t);
     y += 52.0;
     let search = Rect::from_min_size(pos2(left.min.x + 8.0, y), vec2(SIDEBAR - 16.0, widgets::FIELD_H));
     ui.scope_builder(egui::UiBuilder::new().max_rect(search), |ui| {
@@ -231,7 +273,16 @@ fn sidebar(app: &mut FigApp, ui: &mut Ui, t: &Tokens, left: Rect) {
         }
     });
     y += widgets::FIELD_H + 12.0;
-    for (section, icon, label) in Section::ALL {
+    for (i, (section, icon, label)) in Section::ALL.into_iter().enumerate() {
+        if section.library() && !crate::home_projects::available() {
+            continue;
+        }
+        if i == 3 {
+            // The project library below the files and templates.
+            y += 6.0;
+            ui.painter().line_segment([pos2(left.min.x + 16.0, y), pos2(left.max.x - 16.0, y)], Stroke::new(1.0, t.border));
+            y += 8.0;
+        }
         let r = Rect::from_min_size(pos2(left.min.x + 8.0, y), vec2(SIDEBAR - 16.0, 32.0));
         let resp = ui.interact(r, ui.scope_id().with(("home_section", label)), Sense::click());
         let current = app.ui.home_view.file_query.trim().is_empty() && app.ui.home_view.section == section;
@@ -240,7 +291,7 @@ fn sidebar(app: &mut FigApp, ui: &mut Ui, t: &Tokens, left: Rect) {
             ui.painter().rect_filled(r, CornerRadius::same(5), if current { t.selected_row } else { t.hover });
         }
         focus_ring(ui, t, r, &resp, 5);
-        if crate::i18n::right_to_left() {
+        if rtl {
             icons::paint(ui.painter(), Rect::from_min_size(pos2(r.max.x - 26.0, r.center().y - 8.0), vec2(16.0, 16.0)), icon, t.icon);
             ui.painter().text(pos2(r.max.x - 36.0, r.center().y), Align2::RIGHT_CENTER, tr(label), regular(12.0), t.text);
         } else {
@@ -250,10 +301,14 @@ fn sidebar(app: &mut FigApp, ui: &mut Ui, t: &Tokens, left: Rect) {
         if resp.clicked() {
             app.ui.home_view.section = section;
             app.ui.home_view.file_query.clear();
+            app.ui.home_view.projects.filter.clear();
         }
         y += 34.0;
     }
     let pref_y = (left.max.y - 44.0).max(y + 12.0);
+    // The favourites under them, down to Preferences.
+    let rest = Rect::from_min_max(pos2(left.min.x + 8.0, y + 14.0), pos2(left.max.x - 8.0, pref_y - 12.0));
+    crate::home_projects::sidebar(app, ui, t, rest);
     if pref_y > y + 12.0 {
         ui.painter().line_segment([pos2(left.min.x + 12.0, pref_y - 6.0), pos2(left.max.x - 12.0, pref_y - 6.0)], Stroke::new(1.0, t.border));
     }
@@ -266,7 +321,7 @@ fn sidebar(app: &mut FigApp, ui: &mut Ui, t: &Tokens, left: Rect) {
     }
     focus_ring(ui, t, r, &resp, 5);
     let key_label = figcraft_engine::keymap::display("Cmd+,", crate::shortcuts::platform());
-    if crate::i18n::right_to_left() {
+    if rtl {
         icons::paint(ui.painter(), Rect::from_min_size(pos2(r.max.x - 26.0, r.center().y - 8.0), vec2(16.0, 16.0)), Icon::Adjust, t.icon);
         ui.painter().text(pos2(r.max.x - 36.0, r.center().y), Align2::RIGHT_CENTER, tr("Preferences"), regular(12.0), t.text);
         ui.painter().text(pos2(r.min.x + 8.0, r.center().y), Align2::LEFT_CENTER, &key_label, regular(11.0), t.text_secondary);
@@ -292,6 +347,7 @@ fn search_results(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
     let query = app.ui.home_view.file_query.trim().to_lowercase();
     let mut count = open_files(app, ui, t, &query);
     count += crate::home_recents::section(app, ui, t, &query);
+    count += crate::home_projects::search(app, ui, t, &query);
 
     let online: Vec<_> = app.session.prefs.online_files.iter().filter(|f| file_matches(&f.name, &f.server, &query)).cloned().collect();
     let mut open_online = None;
@@ -334,8 +390,13 @@ fn search_results(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
     }
 }
 
+/// How a row of cards runs: from the left, or from the right in a right-to-left window.
+fn row_layout(ui: &Ui) -> egui::Layout {
+    if widgets::rtl(ui) { egui::Layout::right_to_left(egui::Align::Min) } else { egui::Layout::left_to_right(egui::Align::Min) }
+}
+
 /// A ring around a card or row that has the keyboard.
-fn focus_ring(ui: &Ui, t: &Tokens, rect: Rect, resp: &Response, radius: u8) {
+pub(crate) fn focus_ring(ui: &Ui, t: &Tokens, rect: Rect, resp: &Response, radius: u8) {
     if resp.has_focus() {
         ui.painter().rect_stroke(rect, CornerRadius::same(radius), Stroke::new(2.0, t.focus), StrokeKind::Outside);
     }
@@ -353,7 +414,7 @@ fn heading(ui: &mut Ui, t: &Tokens, text: &str) {
     ui.add_space(24.0);
 }
 
-fn subheading(ui: &mut Ui, t: &Tokens, text: &str) {
+pub(crate) fn subheading(ui: &mut Ui, t: &Tokens, text: &str) {
     ui.add_space(28.0);
     ui.label(egui::RichText::new(text).font(semibold(12.0)).color(t.text_secondary));
     ui.add_space(12.0);
@@ -370,18 +431,21 @@ fn action_card(ui: &mut Ui, t: &Tokens, icon: Icon, title: &str, sub: &str) -> b
         resp = resp.on_hover_text(format!("{title}\n{sub}"));
     }
     card_frame(ui, t, r, &resp);
-    let ir = Rect::from_min_size(pos2(r.min.x + 16.0, r.center().y - 16.0), vec2(32.0, 32.0));
+    // Laid out left to right, mirrored inside the card in a right-to-left window.
+    let rtl = widgets::rtl(ui);
+    let ir = widgets::flip_rect(rtl, r, Rect::from_min_size(pos2(r.min.x + 16.0, r.center().y - 16.0), vec2(32.0, 32.0)));
     ui.painter().rect_filled(ir, CornerRadius::same(6), t.accent);
     icons::paint(ui.painter(), ir.shrink(8.0), icon, t.accent_on);
-    ui.painter().text(pos2(r.min.x + 60.0, r.center().y - 8.0), Align2::LEFT_CENTER, title_shown, semibold(12.0), t.text);
-    ui.painter().text(pos2(r.min.x + 60.0, r.center().y + 9.0), Align2::LEFT_CENTER, sub_shown, regular(11.0), t.text_secondary);
+    let (x, start) = (widgets::flip_x(rtl, r, r.min.x + 60.0), widgets::start_align(rtl));
+    ui.painter().text(pos2(x, r.center().y - 8.0), start, title_shown, semibold(12.0), t.text);
+    ui.painter().text(pos2(x, r.center().y + 9.0), start, sub_shown, regular(11.0), t.text_secondary);
     resp.clicked()
 }
 
 fn recents(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
     heading(ui, t, tr("Recents"));
     let (mut new_file, mut new_board, mut open, mut restore) = (false, false, false, false);
-    ui.horizontal_wrapped(|ui| {
+    ui.with_layout(row_layout(ui).with_main_wrap(true), |ui| {
         new_file = action_card(ui, t, Icon::PenNib, tr("New design file"), tr("Start from a blank canvas"));
         new_board = action_card(ui, t, Icon::Board, tr("New board"), tr("Sticky notes, shapes and connectors"));
         open = action_card(ui, t, Icon::Page, tr("Open file"), tr("Open .figcraft, .svg or images"));
@@ -426,20 +490,23 @@ fn recents(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
     crate::home_recents::section(app, ui, t, "");
 }
 
-/// The Open files list: the documents whose name or path has `query` (lower case; all for ""), a
-/// row each; choosing one shows its tab. How many are listed.
+/// List each open file matching by name, path or design text across all pages once.
+/// Choosing a row shows its tab. Returns how many were listed.
 fn open_files(app: &mut FigApp, ui: &mut Ui, t: &Tokens, query: &str) -> usize {
-    let hit = |d: &&figcraft_engine::DocState| file_matches(&d.doc.name, d.path.as_deref().unwrap_or_default(), query);
-    let count = app.session.docs.iter().filter(hit).count();
-    if count == 0 {
-        return 0;
-    }
-    subheading(ui, t, tr("Open files"));
+    let mut count = 0;
     let mut switch = None;
-    for (i, d) in app.session.docs.iter().enumerate().filter(|(_, d)| hit(d)) {
+    for (i, d) in app.session.docs.iter().enumerate() {
         let detail = d.path.as_deref().unwrap_or_default();
+        let matches = query.is_empty() || file_matches(&d.doc.name, detail, query) || (d.doc.kind.is_design() && page_text_matches(&d.doc, query));
+        if !matches {
+            continue;
+        }
+        if count == 0 {
+            subheading(ui, t, tr("Open files"));
+        }
+        count += 1;
         let row = FileRow {
-            mark: Some((icons::file_mark(d.doc.kind), ACCENT)),
+            mark: Some((icons::file_mark(d.doc.kind), crate::theme::accent_over(t, t.panel))),
             name: &d.doc.name,
             ink: t.text,
             detail,
@@ -455,6 +522,16 @@ fn open_files(app: &mut FigApp, ui: &mut Ui, t: &Tokens, query: &str) -> usize {
         app.ui.home = false;
     }
     count
+}
+
+/// Whether a text layer on one of `doc`'s pages has `query` (lower case). The library store holds
+/// imported components that are on no canvas, so it is left out.
+fn page_text_matches(doc: &figcraft_doc::Document, query: &str) -> bool {
+    doc.pages
+        .iter()
+        .flat_map(|p| doc.subtree(*p))
+        .filter_map(|id| doc.node(id)?.kind.text())
+        .any(|text| text.characters.to_lowercase().contains(query))
 }
 
 /// The file joined from the home screen (a code, or one of your online files) opened in a tab of
@@ -480,8 +557,12 @@ fn getting_started(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
     let (rect, _) = ui.allocate_exact_size(vec2(width, 52.0 + rows as f32 * cell_h + 8.0), Sense::hover());
     a11y::container_bounds(ui, rect);
     ui.painter().rect_filled(rect, CornerRadius::same(8), t.field);
-    ui.painter().text(rect.min + vec2(16.0, 24.0), Align2::LEFT_CENTER, tr("Getting started"), semibold(13.0), t.text);
-    let close = Rect::from_min_size(pos2(rect.max.x - 36.0, rect.min.y + 12.0), vec2(24.0, 24.0));
+    // Laid out left to right, mirrored inside the card in a right-to-left window: the tips run
+    // from the right, each with its number at its right and its text after it.
+    let rtl = widgets::rtl(ui);
+    let (fx, flip, start) = (|x: f32| widgets::flip_x(rtl, rect, x), |r: Rect| widgets::flip_rect(rtl, rect, r), widgets::start_align(rtl));
+    ui.painter().text(pos2(fx(rect.min.x + 16.0), rect.min.y + 24.0), start, tr("Getting started"), semibold(13.0), t.text);
+    let close = flip(Rect::from_min_size(pos2(rect.max.x - 36.0, rect.min.y + 12.0), vec2(24.0, 24.0)));
     if widgets::icon_button_at(
         ui,
         ui.scope_id().with("tips_close"),
@@ -497,16 +578,17 @@ fn getting_started(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
             rect.min + vec2(16.0 + (i % columns) as f32 * cell_w, 48.0 + (i / columns) as f32 * cell_h),
             vec2(cell_w - 16.0, cell_h),
         );
-        let badge = Rect::from_min_size(cell.min + vec2(0.0, 2.0), vec2(20.0, 20.0));
+        let badge = flip(Rect::from_min_size(cell.min + vec2(0.0, 2.0), vec2(20.0, 20.0)));
         ui.painter().rect_filled(badge, CornerRadius::same(10), t.panel);
         ui.painter().text(badge.center(), Align2::CENTER_CENTER, (i + 1).to_string(), semibold(10.0), t.text_secondary);
         let x = cell.min.x + 30.0;
-        let title_end = ui.painter().text(pos2(x, cell.min.y + 12.0), Align2::LEFT_CENTER, tr(title), semibold(12.0), t.text).max.x;
+        let title_r = ui.painter().text(pos2(fx(x), cell.min.y + 12.0), start, tr(title), semibold(12.0), t.text);
         if let Some(key) = shortcut(command) {
-            ui.painter().text(pos2(title_end + 8.0, cell.min.y + 12.0), Align2::LEFT_CENTER, key, regular(11.0), t.text_tertiary);
+            let key_x = if rtl { title_r.min.x - 8.0 } else { title_r.max.x + 8.0 };
+            ui.painter().text(pos2(key_x, cell.min.y + 12.0), start, key, regular(11.0), t.text_tertiary);
         }
-        let galley = lines(ui, tr(line), regular(11.0), t.text_secondary, cell.max.x - x, 2);
-        ui.painter().galley(pos2(x, cell.min.y + 24.0), galley, t.text_secondary);
+        let galley = lines(ui, tr(line), regular(11.0), t.text_secondary, cell.max.x - x, 2, rtl);
+        ui.painter().galley(pos2(fx(x), cell.min.y + 24.0), galley, t.text_secondary);
     }
 }
 
@@ -515,10 +597,14 @@ pub(crate) fn shortcut(command: &str) -> Option<String> {
     crate::shortcuts::shortcut(command).map(|key| figcraft_engine::keymap::display(key, crate::shortcuts::platform()))
 }
 
-/// `text` wrapped at `width`, at most `rows` lines (the last one ends with an ellipsis).
-fn lines(ui: &Ui, text: &str, font: egui::FontId, color: Color32, width: f32, rows: usize) -> std::sync::Arc<egui::Galley> {
+/// `text` wrapped at `width`, at most `rows` lines (the last one ends with an ellipsis). Its lines
+/// start at the galley's position: they run to the right of it, or end on it when `rtl`.
+fn lines(ui: &Ui, text: &str, font: egui::FontId, color: Color32, width: f32, rows: usize, rtl: bool) -> std::sync::Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::simple(text.to_string(), font, color, width.max(1.0));
     job.wrap.max_rows = rows;
+    if rtl {
+        job.halign = egui::Align::RIGHT;
+    }
     ui.fonts_mut(|f| f.layout_job(job))
 }
 
@@ -542,7 +628,7 @@ fn templates(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
         let active = app.ui.home_view.kind.and_then(|k| Kind::ALL.iter().position(|x| *x == k)).map_or(0, |i| i + 1);
         ui.scope(|ui| {
             ui.set_max_width((labels.len() as f32 * 124.0).min(ui.available_width()));
-            if let Some(i) = widgets::segmented_text(ui, &labels, active) {
+            if let Some(i) = widgets::start_segmented_text(ui, &labels, active) {
                 app.ui.home_view.kind = i.checked_sub(1).and_then(|i| Kind::ALL.get(i).copied());
             }
         });
@@ -573,10 +659,10 @@ fn template_grid(app: &mut FigApp, ui: &mut Ui, t: &Tokens, list: &[&Template]) 
     let mut chosen = None;
     let mut rendered = false;
     for row in list.chunks(columns) {
-        ui.horizontal(|ui| {
+        ui.with_layout(row_layout(ui), |ui| {
             for template in row {
                 let key = (template.id, dark);
-                if !thumbs.0.contains_key(&key) && ui.is_rect_visible(Rect::from_min_size(ui.cursor().min, vec2(CARD_W, CARD_H))) {
+                if !thumbs.0.contains_key(&key) && ui.is_rect_visible(next_card(ui)) {
                     if rendered {
                         // One a frame keeps the screen moving; the rest follow.
                         ui.ctx().request_repaint();
@@ -598,6 +684,14 @@ fn template_grid(app: &mut FigApp, ui: &mut Ui, t: &Tokens, list: &[&Template]) 
     {
         app.ui.home = false;
     }
+}
+
+/// Where the next card of a row goes: after the cursor's leading edge, its left (its right in a
+/// right-to-left row, whose cursor reaches out to minus infinity on the left).
+fn next_card(ui: &Ui) -> Rect {
+    let cursor = ui.cursor();
+    let x = if widgets::rtl(ui) { cursor.max.x - CARD_W } else { cursor.min.x };
+    Rect::from_min_size(pos2(x, cursor.min.y), vec2(CARD_W, CARD_H))
 }
 
 fn template_card(ui: &mut Ui, t: &Tokens, template: &Template, thumb: Option<&Thumb>) -> bool {
@@ -622,13 +716,16 @@ fn template_card(ui: &mut Ui, t: &Tokens, template: &Template, thumb: Option<&Th
         }
     }
     ui.painter().line_segment([picture.left_bottom(), picture.right_bottom()], Stroke::new(1.0, t.border));
-    let (x, w) = (r.min.x + 14.0, CARD_W - 28.0);
+    // The text from the card's start edge: its right in a right-to-left window.
+    let rtl = widgets::rtl(ui);
+    let (x, w) = (widgets::flip_x(rtl, r, r.min.x + 14.0), CARD_W - 28.0);
+    let start = widgets::start_align(rtl);
     let y = picture.max.y + 20.0;
-    ui.painter().text(pos2(x, y), Align2::LEFT_CENTER, widgets::elide_font(ui, name, w, semibold(12.0)), semibold(12.0), t.text);
-    let galley = lines(ui, description, regular(11.0), t.text_secondary, w, 2);
+    ui.painter().text(pos2(x, y), start, widgets::elide_font(ui, name, w, semibold(12.0)), semibold(12.0), t.text);
+    let galley = lines(ui, description, regular(11.0), t.text_secondary, w, 2, rtl);
     ui.painter().galley(pos2(x, y + 11.0), galley, t.text_secondary);
     let tag = format!("{} · {}", tr(template.kind.label()), template.size);
-    ui.painter().text(pos2(x, r.max.y - 15.0), Align2::LEFT_CENTER, widgets::elide_font(ui, &tag, w, regular(10.0)), regular(10.0), t.text_tertiary);
+    ui.painter().text(pos2(x, r.max.y - 15.0), start, widgets::elide_font(ui, &tag, w, regular(10.0)), regular(10.0), t.text_tertiary);
     resp.clicked()
 }
 

@@ -4,6 +4,8 @@
 //! guide lines (with spacing labels) for the canvas to draw in red. Vector points also snap to
 //! other points (see `vectoredit::snap`); landing on one shows a marker (a zero-length guide).
 
+use std::collections::HashMap;
+
 use figcraft_doc::{BoardItem, Document, HConstraint, Node, NodeId, NodeKind, VConstraint};
 use figcraft_geom::{Affine, Point, Rect, Vec2, transform_rect_bbox};
 use serde::Serialize;
@@ -71,6 +73,22 @@ pub struct Targets {
     pub space: Affine,
     /// The moving layers' box in snap space when gathered.
     pub moving: Option<Rect>,
+    /// Page outlines of the originals used for snapping and measuring during a copy drag.
+    pub moving_corners: Vec<(NodeId, [Point; 4])>,
+    /// What each layer added above, with its corners on the page: a turned layer's box reaches past
+    /// its corners, so [`Targets::in_view`] tells by these whether the layer shows.
+    pub outlines: Vec<Outline>,
+}
+
+/// One layer's share of [`Targets`]: the lines of its box `rect` (snap space) along x and along y,
+/// and the box itself among the spacing boxes, each when set; `corners` are its corners on the page.
+#[derive(Clone, Copy, Debug)]
+pub struct Outline {
+    pub rect: Rect,
+    pub corners: [Point; 4],
+    pub xs: bool,
+    pub ys: bool,
+    pub boxed: bool,
 }
 
 /// Which of a box's sides along one axis stay put while it is resized: its start, its centre and
@@ -131,12 +149,15 @@ impl Targets {
                     VConstraint::Center => held[1].centre,
                     VConstraint::TopBottom | VConstraint::Scale => held[1].start && held[1].end,
                 };
+            let (xs, ys) = box_lines(r);
             if stays_x {
-                t.xs.extend([r.x0, r.center().x, r.x1].map(|x| (x, r.y0, r.y1)));
+                t.xs.extend(xs);
             }
             if stays_y {
-                t.ys.extend([r.y0, r.center().y, r.y1].map(|y| (y, r.x0, r.x1)));
+                t.ys.extend(ys);
             }
+            let corners = corners(k.local_rect()).map(|p| doc.world_transform(k.id) * p);
+            t.outlines.push(Outline { rect: r, corners, xs: stays_x, ys: stays_y, boxed: false });
         }
         t
     }
@@ -158,7 +179,16 @@ impl Targets {
         let to = space.inverse();
         // A layer's box in snap space.
         let bbox = |id: NodeId| doc.node(id).map(|n| transform_rect_bbox(to * doc.world_transform(id), n.local_rect())).filter(|b| b.is_finite());
-        let mut t = Targets { space, moving: moving.iter().filter_map(|m| bbox(*m)).reduce(|a, b| a.union(b)), ..Default::default() };
+        let page_corners = |id, rect| {
+            let m = doc.world_transform(id);
+            corners(rect).map(|p| m * p)
+        };
+        let mut t = Targets {
+            space,
+            moving: moving.iter().filter_map(|m| bbox(*m)).reduce(|a, b| a.union(b)),
+            moving_corners: moving.iter().filter_map(|&id| doc.node(id).map(|n| (id, page_corners(id, n.local_rect())))).collect(),
+            ..Default::default()
+        };
         // The parent frame's own box (and its layout grids).
         if parent != page
             && let Some(b) = bbox(parent)
@@ -198,6 +228,7 @@ impl Targets {
                 }
                 if let Some(b) = bbox(*c) {
                     t.add_box(b);
+                    t.outlines.push(Outline { rect: b, corners: page_corners(*c, n.local_rect()), xs: true, ys: true, boxed: true });
                 }
             }
         }
@@ -276,12 +307,9 @@ impl Targets {
 
     /// A box to snap to (in snap space): its edges and centre lines, and equal spacing with it.
     pub fn add_box(&mut self, r: Rect) {
-        for x in [r.x0, r.center().x, r.x1] {
-            self.xs.push((x, r.y0, r.y1));
-        }
-        for y in [r.y0, r.center().y, r.y1] {
-            self.ys.push((y, r.x0, r.x1));
-        }
+        let (xs, ys) = box_lines(r);
+        self.xs.extend(xs);
+        self.ys.extend(ys);
         self.boxes.push(r);
     }
 
@@ -292,15 +320,20 @@ impl Targets {
                 v.remove(i);
             }
         };
-        for x in [r.x0, r.center().x, r.x1] {
-            take(&mut self.xs, (x, r.y0, r.y1));
+        let (xs, ys) = box_lines(r);
+        for s in xs {
+            take(&mut self.xs, s);
         }
-        for y in [r.y0, r.center().y, r.y1] {
-            take(&mut self.ys, (y, r.x0, r.x1));
+        for s in ys {
+            take(&mut self.ys, s);
         }
         if let Some(i) = self.boxes.iter().rposition(|b| *b == r) {
             self.boxes.remove(i);
         }
+    }
+
+    pub fn offscreen_originals(&self, view: Rect) -> impl Iterator<Item = NodeId> + '_ {
+        self.moving_corners.iter().filter(move |(_, q)| !quad_meets(q, view)).map(|(id, _)| *id)
     }
 
     /// A point to snap onto (a vector point, a segment midpoint): lines through it on both axes,
@@ -309,6 +342,68 @@ impl Targets {
         self.xs.push((p.x, p.y, p.y));
         self.ys.push((p.y, p.x, p.x));
         self.points.push(p);
+    }
+
+    /// These targets cut down to what shows in `view` (a page rectangle: the visible canvas): the
+    /// lines that cross it, the boxes that overlap it and the points in it. A layer scrolled out of
+    /// sight offers no snapping, so nothing pulls toward what can't be seen (#3770).
+    pub fn in_view(&self, view: Rect) -> Targets {
+        self.in_view_for_move(view, false)
+    }
+
+    pub(crate) fn in_view_for_move(&self, view: Rect, duplicate: bool) -> Targets {
+        let to = self.space.inverse();
+        let v = transform_rect_bbox(to, view);
+        if !v.is_finite() {
+            let mut targets = self.clone();
+            if duplicate && let Some(b) = self.moving {
+                targets.add_box(b);
+            }
+            return targets;
+        }
+        // The moving box includes the entire selection. Its stationary snap target only spans
+        // originals that show, recomputed in snap space as the canvas pans.
+        let originals = if duplicate {
+            figcraft_geom::points_bounds(self.moving_corners.iter().filter(|(_, q)| quad_meets(q, view)).flat_map(|(_, q)| q.map(|p| to * p)))
+        } else {
+            None
+        };
+        let original_lines = originals.map(box_lines);
+        let overlaps = |a: Rect, b: Rect| a.x0 <= b.x1 && a.x1 >= b.x0 && a.y0 <= b.y1 && a.y1 >= b.y0;
+        // For a rotated frame, overlap must hold on the page axes as well as the frame axes.
+        let visible = |b| overlaps(b, v) && (self.space == Affine::IDENTITY || overlaps(transform_rect_bbox(self.space, b), view));
+        // A layer whose outline misses the view takes its lines with it, whatever its box reaches:
+        // counted by value (0: x line, 1: y line, 2: box) and dropped once each in the same pass.
+        let mut hidden: HashMap<(u8, [u64; 4]), usize> = HashMap::new();
+        let mut hide = |k: u8, v: [f64; 4]| *hidden.entry((k, v.map(f64::to_bits))).or_default() += 1;
+        for o in self.outlines.iter().filter(|o| !quad_meets(&o.corners, view)) {
+            let (xs, ys) = box_lines(o.rect);
+            for ((k, on), lines) in [((0, o.xs), xs), ((1, o.ys), ys)] {
+                lines.into_iter().filter(|_| on).for_each(|(p, a, b)| hide(k, [p, a, b, 0.0]));
+            }
+            if o.boxed {
+                hide(2, [o.rect.x0, o.rect.y0, o.rect.x1, o.rect.y1]);
+            }
+        }
+        let mut shown = |k: u8, v: [f64; 4]| match hidden.get_mut(&(k, v.map(f64::to_bits))) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                false
+            }
+            _ => true,
+        };
+        let xs = self.xs.iter().chain(original_lines.iter().flat_map(|(xs, _)| xs));
+        let ys = self.ys.iter().chain(original_lines.iter().flat_map(|(_, ys)| ys));
+        Targets {
+            xs: xs.copied().filter(|&(x, a, b)| visible(Rect::new(x, a, x, b)) && shown(0, [x, a, b, 0.0])).collect(),
+            ys: ys.copied().filter(|&(y, a, b)| visible(Rect::new(a, y, b, y)) && shown(1, [y, a, b, 0.0])).collect(),
+            boxes: self.boxes.iter().copied().chain(originals).filter(|&b| visible(b) && shown(2, [b.x0, b.y0, b.x1, b.y1])).collect(),
+            points: self.points.iter().copied().filter(|&p| visible(Rect::from_points(p, p))).collect(),
+            space: self.space,
+            moving: self.moving,
+            moving_corners: Vec::new(),
+            outlines: Vec::new(),
+        }
     }
 
     /// Snap a moving box `r` given in snap space: returns the correction (a page vector) and the
@@ -324,14 +419,18 @@ impl Targets {
     /// vector) and the guides to draw. Besides lines, the box snaps to equal spacing with the
     /// layers beside it (whichever is nearer on each axis), and equal gaps show labelled.
     pub fn snap_move(&self, d: Vec2, threshold: f64) -> (Vec2, Vec<Guide>) {
-        self.snap_move_on(d, Some(threshold), None)
+        self.move_alignment(d, Some(threshold), false, None)
     }
 
-    /// [`Self::snap_move`] with the pixel grid: snapping to layers (`threshold`; `None`: off) is
-    /// worked out where the pointer put the box, so a large grid cell never takes it out of reach
-    /// of a layer nearby or into reach of one far off; the axes it leaves free put the box's origin
-    /// on the nearest multiple of `grid` (the grid's cell; `None`: off) in snap space.
-    pub fn snap_move_on(&self, d: Vec2, threshold: Option<f64>, grid: Option<f64>) -> (Vec2, Vec<Guide>) {
+    /// [`Self::snap_move`] with easing and the pixel grid. Snapping to layers (`threshold`;
+    /// `None`: off) is worked out where the pointer put the box, so a large grid cell never takes it
+    /// out of reach of a layer nearby or into reach of one far off. With `ease`, in the outer half
+    /// of the range the box is only pulled part of the way, more the nearer it gets, so it eases
+    /// into alignment instead of jumping, and lets go without a jump either (#3770). `grid` (the
+    /// grid's cell; `None`: off) puts the box's origin, in snap space, on the nearest multiple of it
+    /// on the axes nothing snapped, and with `ease` on those not fully pulled, short of the target
+    /// (one that reaches it lands on it).
+    pub(crate) fn move_alignment(&self, d: Vec2, threshold: Option<f64>, ease: bool, grid: Option<f64>) -> (Vec2, Vec<Guide>) {
         let Some(b) = self.moving else { return (Vec2::ZERO, Vec::new()) };
         let r = b + self.to_space_vec(d);
         let (mut dx, mut dy) = (None, None);
@@ -346,19 +445,28 @@ impl Targets {
                 }
             }
         }
-        if let Some(k) = grid {
-            dx = dx.or_else(|| Some(crate::view_state::round_to(r.x0, k) - r.x0));
-            dy = dy.or_else(|| Some(crate::view_state::round_to(r.y0, k) - r.y0));
-        }
-        let c = Vec2::new(dx.unwrap_or(0.0), dy.unwrap_or(0.0));
-        let at = r + c;
+        let on_grid = |o: f64| grid.map_or(o, |k| crate::view_state::round_to(o, k));
+        // Full strength in the inner half of the range, fading to none at its edge; each axis apart
+        // (`o`: the box's origin on it before the pull).
+        let ease_axis = |v: Option<f64>, o: f64| match v {
+            None => on_grid(o) - o,
+            Some(v) if !ease => v,
+            Some(v) => {
+                let range = threshold.unwrap_or(0.0);
+                let s = if range > 0.0 { (2.0 * (1.0 - v.abs() / range)).clamp(0.0, 1.0) } else { 1.0 };
+                let e = if grid.is_some() && s < 1.0 { on_grid(o + v * s) - o } else { v * s };
+                if v * (v - e) <= 0.0 { v } else { e }
+            }
+        };
+        let eased = Vec2::new(ease_axis(dx, r.x0), ease_axis(dy, r.y0));
+        let at = r + eased;
         let mut guides = Vec::new();
         if threshold.is_some() {
             guides = self.guides_for(at);
             guides.extend(self.spacing_guides(at, true));
             guides.extend(self.spacing_guides(at, false));
         }
-        (self.to_page_vec(c), self.to_page(guides))
+        (self.to_page_vec(eased), self.to_page(guides))
     }
 
     /// The ways `r` can be spaced equally in its row (`horizontal`) or column, worked out as a row
@@ -593,6 +701,36 @@ pub fn place_guide_offset(v: f64, snapped: Option<f64>, grid: Option<f64>) -> f6
         (None, Some(step)) => crate::view_state::round_to(v, step),
         (None, None) => (v * 100.0).round() / 100.0,
     }
+}
+
+impl crate::Session {
+    /// `t` limited to the canvas the viewport shows (see [`Targets::in_view`]), checked on every
+    /// pointer move so layers panned into view while dragging become targets.
+    pub(crate) fn visible_targets(&self, t: &Targets) -> Targets {
+        self.ds().map(|ds| t.in_view(ds.view.page_rect())).unwrap_or_else(|_| t.clone())
+    }
+}
+
+/// Whether parallelogram `q` (corners in order) and `r` share any point: neither the box's axes
+/// nor `q`'s two edge directions separate them.
+fn quad_meets(q: &[Point; 4], r: Rect) -> bool {
+    let corners = corners(r);
+    let apart = |n: Vec2| {
+        let span = |ps: &[Point]| ps.iter().map(|p| n.dot(p.to_vec2())).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(v), b.max(v)));
+        let ((a0, a1), (b0, b1)) = (span(q), span(&corners));
+        a1 < b0 || b1 < a0
+    };
+    ![Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0), q[1] - q[0], q[3] - q[0]].into_iter().map(|e| Vec2::new(-e.y, e.x)).any(apart)
+}
+
+/// `r`'s edge and centre lines: x lines across its y-span, y lines across its x-span.
+fn box_lines(r: Rect) -> ([Span; 3], [Span; 3]) {
+    ([r.x0, r.center().x, r.x1].map(|x| (x, r.y0, r.y1)), [r.y0, r.center().y, r.y1].map(|y| (y, r.x0, r.x1)))
+}
+
+/// `r`'s corners, clockwise from its origin.
+fn corners(r: Rect) -> [Point; 4] {
+    [r.origin(), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)]
 }
 
 /// The parent of the moving layers (the first one's), or the page.

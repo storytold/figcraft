@@ -2,7 +2,7 @@
 
 use figcraft_doc::color::{Color, Paint};
 use figcraft_doc::geom::{Affine, Point};
-use figcraft_doc::{Document, Guide, NodeKind, TextData, VectorNetwork};
+use figcraft_doc::{Document, Guide, NodeGuid, NodeKind, TextData, VectorNetwork};
 
 use super::*;
 
@@ -128,6 +128,44 @@ fn mirrored_layers_are_elided_and_roundtrip_deterministically() {
     assert_docs_exact(&doc, &loaded);
     let preview = thumbnail::archive_preview(std::io::Cursor::new(&archive), 64);
     assert!(preview.page.is_some());
+}
+
+/// A mirrored layer has a token of its own, unlike its source: the mirror delta carries it, so
+/// a save/reopen keeps both layers' tokens and they stay distinct.
+#[test]
+fn mirrored_layers_keep_their_own_guid() {
+    let mut doc = Document::new("Guids");
+    let page = doc.first_page().unwrap();
+    let comp = doc
+        .create(
+            page,
+            NodeKind::Component { description: "Card".into(), props: Default::default(), prop_order: Vec::new() },
+            "Card",
+            0.0,
+            0.0,
+            400.0,
+            300.0,
+        )
+        .unwrap();
+    let src = doc.create(comp, NodeKind::Rectangle, "L", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let inst = doc.create(page, NodeKind::Instance { component: comp, props: Default::default() }, "Card", 500.0, 0.0, 400.0, 300.0).unwrap();
+    doc.get_mut(inst).unwrap().source = Some(comp);
+    let mut copy = doc.node(src).unwrap().clone();
+    copy.id = doc.alloc_id();
+    copy.parent = None;
+    copy.children.clear();
+    copy.source = Some(src);
+    copy.guid = NodeGuid::fresh();
+    let copy_id = copy.id;
+    doc.insert(copy, inst, None).unwrap();
+
+    let mut compact_json = Vec::new();
+    write_json(&doc, &mut compact_json).unwrap();
+    let text = std::str::from_utf8(&compact_json).unwrap();
+    let (back, issues) = from_json(text).unwrap();
+    assert!(issues.is_empty(), "{issues:?}");
+    assert_docs_exact(&doc, &back);
+    assert_ne!(back.node(copy_id).unwrap().guid, back.node(src).unwrap().guid);
 }
 
 #[test]

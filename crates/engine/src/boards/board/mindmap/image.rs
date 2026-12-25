@@ -24,7 +24,7 @@ const MIND_IMAGE_KEY: &str = "figcraft.mindImage";
 
 /// The picture on mind map node `node`: the marked rectangle in its frame.
 pub fn mind_image_of(doc: &Document, node: NodeId) -> Option<NodeId> {
-    let n = doc.node(node).filter(|n| n.board == Some(BoardItem::MindNode))?;
+    let n = doc.node(node).filter(|n| matches!(n.board, Some(BoardItem::MindNode { .. })))?;
     n.children
         .iter()
         .copied()
@@ -34,7 +34,7 @@ pub fn mind_image_of(doc: &Document, node: NodeId) -> Option<NodeId> {
 /// The mind map node a command works on: `id`, else the selected or edited one.
 fn node_param(cmd: &str, s: &Session, p: &Value) -> Result<NodeId> {
     let node = id(p, "id").or_else(|| target(s)).ok_or_else(|| EngineError::Disabled(cmd.into(), "select a mind map node first".into()))?;
-    if s.doc()?.get(node)?.board != Some(BoardItem::MindNode) {
+    if !matches!(s.doc()?.get(node)?.board, Some(BoardItem::MindNode { .. })) {
         return Err(bad(cmd, "that isn't a mind map node"));
     }
     Ok(node)

@@ -2,7 +2,7 @@
 
 FigCraft's interface strings live in one TOML catalog per language in
 [`crates/ui-egui/locales/`](../crates/ui-egui/locales). The build bakes every catalog into the
-binary (desktop and web); nothing is read at run time. Preferences ▸ Language picks the language
+binary (desktop and web); nothing is read at run time. Preferences ▸ General ▸ Language picks the language
 and the interface switches at once. System takes the first of the OS's preferred languages that has
 a catalog (the browser's language on the web; on Windows only the first preferred language counts,
 since that list also holds the languages added for a keyboard, and a first language without a
@@ -38,6 +38,15 @@ maintainer changes its status.
   `[menu]`, the few menu items the main menu words differently from the command (the Select matching
   submenu's "Fill" for "Select same fill"). Command ids, the CLI, MCP and control-channel output stay
   English.
+- **`[engine]`** translates the engine's refusals that the app shows as toasts (a board command on
+  a design file, prototyping or Developer Mode on a board, an edit of a library copy, a view-only or
+  comment-only live file, a file being published, an earlier version on the canvas) by stable key:
+  `"live.viewOnly" = "…"`. The keys and their English text are `MESSAGES` in
+  `crates/engine/src/error.rs`; `en.toml` has no `[engine]` table, since English comes from the
+  engine. The toast wraps the reason in the `[ui]` strings
+  ``"command `{command}` is not available right now: {why}"`` and, for a step of a batch,
+  `"step {step}: {why}"`. A key a catalog lacks reads the engine's English; the CLI, MCP and the
+  control channel (`lastError` and the notifications in `ui.inspect` too) always read English.
 - `[meta] name` is the language's own name (the picker shows it untranslated); `[meta] status` marks
   a draft (the Preferences window says so).
 - A **regional overlay** (`es-419.toml`: a code with a region whose language has a catalog) lists
@@ -177,7 +186,7 @@ checks of long labels in the right panel.
 1. Copy `crates/ui-egui/locales/es.toml` to `<code>.toml` (a BCP 47 code: `fr`, `pt-BR`, `ja`) and
    set `[meta] name` and `status = "draft — needs native review"`.
 2. Translate every value; keep the keys. Keep `{placeholders}` exactly, "…" where English has it,
-   brand names and keyboard glyphs. English labels of commands: `figcraft-cli commands`.
+   brand names and keyboard glyphs. English labels of commands: `figcraft-cli commands --all`.
 3. Plurals: give `one` only if the language has a singular form (Japanese, Korean, Chinese and
    Vietnamese give only `other`). `other` is required; `one`, `few` and `many` are optional. `trn` picks `one` for
    1 (also 0 in French, Brazilian Portuguese and Hindi). Russian uses `one` for 1, 21, 31… except 11;
@@ -186,7 +195,11 @@ checks of long labels in the right panel.
    [`crates/ui-egui/src/i18n.rs`](../crates/ui-egui/src/i18n.rs). A missing form reads `other`;
    a missing key uses the fallback catalog's own plural rule. Czech uses `one` for 1, `few` for
    2–4 and `other` for 0 and 5+ (e.g. `{n} vrstva`, `{n} vrstvy`, `{n} vrstev`). Keep `{n}` in all
-   three forms. Czech's CLDR `many` applies only to decimals; `trn` takes integer counts.
+   three forms. Czech's CLDR `many` applies only to decimals (`trn_decimal`, "1,5 sekundy"); give
+   it where a string takes a decimal count, else decimals read `other`. Decimal counts
+   (`trn_decimal`) follow CLDR's rule for numbers with a fraction: Bosnian picks by the fraction
+   digits (1,1 `one`, 1,2 `few`, 1,5 `other`), French and Brazilian Portuguese take `one` below 2,
+   Hindi, Bengali and Hebrew `one` below 1, Russian, Polish and the rest `other`.
    Polish uses `one` for 1 only, `few` like Russian (2–4, 22–24… except 12–14) and `many` for
    the other integers, including 0 and 21 (e.g. `{n} warstwa`, `{n} warstwy`, `{n} warstw`).
    Bosnian uses `one` for 1, 21, 31… except 11, `few` for 2–4, 22–24… except 12–14, and `other`
@@ -210,7 +223,7 @@ until a maintainer approves it (its `status` says which).
 ## Adding strings in code
 
 Wrap every string a user sees or a screen reader hears: `tr` for plain text, `trf` for `{named}`
-placeholders, `trn` for counts, `tr_noop` for literals in `const` tables that are looked up later
+placeholders, `trn` for counts, `trn_decimal` for decimal counts ("1.5 seconds"), `tr_noop` for literals in `const` tables that are looked up later
 with `tr(label)`. The key must be a string literal as the first argument (the check reads the
 source). Don't wrap ids, command ids, JSON, log messages, file extensions or document content. Then
 add the key to `en.toml`; translations may follow later.

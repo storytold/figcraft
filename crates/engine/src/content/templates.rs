@@ -16,6 +16,7 @@ mod landing;
 mod mobile;
 mod slides;
 mod social;
+mod watchface;
 mod wireframe;
 
 use figcraft_color::Color;
@@ -133,6 +134,14 @@ pub static TEMPLATES: &[Template] = &[
         kind: Kind::Kit,
         size: "24 × 24",
         make: icon_set::build,
+    },
+    Template {
+        id: "watch-face",
+        name: "Watch face",
+        description: "A 466 x 466 round smartwatch face: fumé dial, applied indices, hands at the 10:08:36 preview time, complications row, plus a dim AOD twin",
+        kind: Kind::App,
+        size: "466 × 466",
+        make: watchface::build,
     },
 ];
 

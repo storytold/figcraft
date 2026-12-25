@@ -63,6 +63,7 @@ fn info(role: Role, name: &str) -> SessionInfo {
         network: true,
         access: Access::Edit,
         view: None,
+        comment: None,
     }
 }
 
@@ -73,7 +74,7 @@ fn links(file: &str, n: usize) -> SharedLinks {
         link: format!("figcraft://join?server={SERVER}&file={file}&token=Shared{what}Shared{what}0{n}"),
         code: Some(code),
     };
-    SharedLinks { edit: link("edit", format!("NEWED1T0{n}")), view: Some(link("view", format!("NEWV1EW0{n}"))), comment: None }
+    SharedLinks { edit: link("edit", format!("NEWED1T0{n}")), view: Some(link("view", format!("NEWV1EW0{n}"))), comment: None, expires: None }
 }
 
 impl LiveLink for Link {
@@ -135,7 +136,7 @@ impl LiveLink for Link {
         };
         Ok((HostInfo::default(), Some(reply)))
     }
-    fn share(&mut self, _: &str, file: &str, owner: &str, revoke: &[String], create: bool) -> Result<Option<SharedLinks>, String> {
+    fn share(&mut self, _: &str, file: &str, owner: &str, revoke: &[String], create: bool, _: Option<u64>) -> Result<Option<SharedLinks>, String> {
         let mut s = self.0.lock().unwrap();
         s.shares.push((file.into(), owner.into(), revoke.to_vec(), create));
         let n = s.shares.iter().filter(|a| a.3).count();
@@ -172,7 +173,7 @@ fn edit_link(server: &str, file: &str) -> String {
 }
 
 /// A record as the preferences file holds it: `File <id>`, shared with a code or not.
-fn record(server: &str, file: &str, shared: bool) -> Value {
+pub(crate) fn record(server: &str, file: &str, shared: bool) -> Value {
     let mut r = json!({"server": server, "file": file, "name": format!("File {file}"), "owner": OWNER, "edit": edit_link(server, file), "created": 1_791_800_000u64, "opened": 1_791_800_000u64});
     if shared {
         r["shared"] = serde_json::to_value(links(file, 0)).unwrap();

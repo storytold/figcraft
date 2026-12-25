@@ -3,7 +3,7 @@
 //! Board objects are ordinary nodes (frames, vectors, text) with a [`BoardItem`] on them, so
 //! rendering, hit testing, undo, saving, export, copy and paste and live sessions treat them like
 //! any other layer. The metadata says what the object is for: which text a sticky note fits, what
-//! a connector joins, who placed a stamp.
+//! a connector joins, who placed a stamp or sticker.
 
 use std::f64::consts::FRAC_1_SQRT_2;
 
@@ -12,6 +12,7 @@ use figcraft_geom::kurbo::{Ellipse, RoundedRect};
 use figcraft_geom::{BezPath, Point, Rect, Shape, Vec2};
 use serde::{Deserialize, Serialize};
 
+use crate::board_shape_sets as sets;
 use crate::{CodeLanguage, NodeId};
 
 /// What a file is for: designing screens, or a board to think together on.
@@ -64,23 +65,53 @@ pub enum BoardItem {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         on: Option<NodeId>,
     },
+    /// A sticker: a frame holding its picture's parts (vectors scaled with it), or, with no
+    /// `sticker`, an instance of a component from an enabled sticker library; who placed it, and
+    /// the object it sits on, as a stamp's (it moves with it).
+    Sticker {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sticker: Option<crate::Sticker>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        author: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on: Option<NodeId>,
+    },
     /// A marker or highlighter stroke (what the eraser takes).
     Ink,
     /// A table: a frame of row frames holding cell frames with text (its column lines are thin
     /// rectangles laid over it).
     Table,
     /// A mind map's node: a frame hugging its text, with no outline. What it hangs from is the
-    /// branch (a connector with `branch`) arriving at it.
-    MindNode,
+    /// branch (a connector with `branch`) arriving at it. `folded`: the branches leaving it and
+    /// every node under them are hidden, and the map is laid out without them. `kept_hidden`: the
+    /// layers under it a fold hides that were hidden by hand, so they stay hidden when it unfolds.
+    MindNode {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        folded: bool,
+        #[serde(default, rename = "keptHidden", skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+        kept_hidden: std::collections::BTreeSet<NodeId>,
+    },
     /// A code block: a dark panel holding one monospace text (its first text layer), as wide as
     /// it was made and as tall as its lines. `language` picks the highlighting.
     CodeBlock {
         #[serde(default)]
         language: CodeLanguage,
     },
-    /// A card for a web page: a frame holding the page's picture (when it has one), title and
-    /// site, laid out top to bottom.
-    Link { url: String },
+    /// A card for a web page: a frame holding the page's picture (when it has one), title, one
+    /// line of description (when it has one) and site, laid out top to bottom.
+    Link {
+        url: String,
+        /// The layers the card made for them: what a refreshed preview rewrites, whatever they
+        /// are named and wherever they sit, leaving what else is put inside (copies of them too).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<NodeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<NodeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        site: Option<NodeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        picture: Option<NodeId>,
+    },
     /// A strip of washi tape: a see-through frame holding its zigzag-ended outline and its print
     /// (vectors), turned to run from where it was started to where it was ended.
     Tape {
@@ -93,6 +124,15 @@ pub enum BoardItem {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         print: Option<NodeId>,
     },
+    /// A stack of stickies: a frame holding them (the first at the bottom), moved as one, with a
+    /// badge counting them on top. `layout` says how they lie in it.
+    Stack {
+        #[serde(default, skip_serializing_if = "crate::node::is_default")]
+        layout: StackLayout,
+    },
+    /// What a [`BoardItem::Stack`] makes to count its stickies: its badge (a frame) and the number
+    /// in it (a text). The stack keeps nothing else in its badge.
+    StackCount,
 }
 
 impl BoardItem {
@@ -105,11 +145,13 @@ impl BoardItem {
                 | BoardItem::Shape { .. }
                 | BoardItem::Label { .. }
                 | BoardItem::Stamp { .. }
+                | BoardItem::Sticker { .. }
                 | BoardItem::Table
-                | BoardItem::MindNode
+                | BoardItem::MindNode { .. }
                 | BoardItem::CodeBlock { .. }
                 | BoardItem::Link { .. }
                 | BoardItem::Tape { .. }
+                | BoardItem::Stack { .. }
         )
     }
 
@@ -117,24 +159,41 @@ impl BoardItem {
     pub fn has_text(&self) -> bool {
         matches!(
             self,
-            BoardItem::Sticky { .. } | BoardItem::Shape { .. } | BoardItem::Label { .. } | BoardItem::MindNode | BoardItem::CodeBlock { .. }
+            BoardItem::Sticky { .. } | BoardItem::Shape { .. } | BoardItem::Label { .. } | BoardItem::MindNode { .. } | BoardItem::CodeBlock { .. }
         )
     }
 
-    /// Who made it (stickies and stamps; empty when unknown).
+    /// Who made it (stickies, stamps and stickers; empty when unknown).
     pub fn author(&self) -> &str {
         match self {
-            BoardItem::Sticky { author } | BoardItem::Stamp { author, .. } => author,
+            BoardItem::Sticky { author } | BoardItem::Stamp { author, .. } | BoardItem::Sticker { author, .. } => author,
             _ => "",
         }
     }
 
-    /// Point the layers this object refers to (a connector's ends, a label's connector, the object
-    /// a stamp sits on) at their copies in `map`; a connector's or label's others stay, and a stamp
-    /// whose object wasn't copied sits on nothing (its object isn't among the copies).
+    /// What a stamp or sticker sits on (`Some(None)`: nothing); `None` for other objects.
+    pub fn stuck_on(&self) -> Option<Option<NodeId>> {
+        match self {
+            BoardItem::Stamp { on, .. } | BoardItem::Sticker { on, .. } => Some(*on),
+            _ => None,
+        }
+    }
+
+    /// What a stamp or sticker sits on, to change; `None` for other objects.
+    pub fn stuck_on_mut(&mut self) -> Option<&mut Option<NodeId>> {
+        match self {
+            BoardItem::Stamp { on, .. } | BoardItem::Sticker { on, .. } => Some(on),
+            _ => None,
+        }
+    }
+
+    /// Point the layers this object refers to (a connector's ends, a tape's or link card's parts,
+    /// a label's connector, the object a stamp or sticker sits on) at their copies in `map`; a connector's or label's others stay,
+    /// and a stamp or sticker whose object wasn't copied sits on nothing (its object isn't among
+    /// the copies).
     pub fn remap(&mut self, map: &std::collections::BTreeMap<NodeId, NodeId>) {
         match self {
-            BoardItem::Stamp { on, .. } => {
+            BoardItem::Stamp { on, .. } | BoardItem::Sticker { on, .. } => {
                 *on = on.and_then(|o| map.get(&o).copied());
             }
             BoardItem::Connector(c) => {
@@ -151,13 +210,11 @@ impl BoardItem {
                     *connector = *m;
                 }
             }
-            BoardItem::Tape { outline, print, .. } => {
-                for part in [outline, print].into_iter().flatten() {
-                    if let Some(m) = map.get(part) {
-                        *part = *m;
-                    }
-                }
+            BoardItem::MindNode { kept_hidden, .. } => {
+                *kept_hidden = kept_hidden.iter().filter_map(|k| map.get(k).copied()).collect();
             }
+            BoardItem::Tape { outline, print, .. } => remap_parts([outline, print], map),
+            BoardItem::Link { title, description, site, picture, .. } => remap_parts([title, description, site, picture], map),
             _ => {}
         }
     }
@@ -169,13 +226,38 @@ impl BoardItem {
             BoardItem::Connector(_) => "connector",
             BoardItem::Label { .. } => "label",
             BoardItem::Stamp { .. } => "stamp",
+            BoardItem::Sticker { .. } => "sticker",
             BoardItem::Ink => "ink",
             BoardItem::Table => "table",
-            BoardItem::MindNode => "mindNode",
+            BoardItem::MindNode { .. } => "mindNode",
             BoardItem::CodeBlock { .. } => "codeBlock",
             BoardItem::Link { .. } => "link",
             BoardItem::Tape { .. } => "tape",
+            BoardItem::Stack { .. } => "stack",
+            BoardItem::StackCount => "stackCount",
         }
+    }
+}
+
+/// How the stickies of a [`BoardItem::Stack`] lie: piled up, each a little below and right of the
+/// one under it, or fanned out side by side in a row so every note reads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StackLayout {
+    #[default]
+    Pile,
+    Fan,
+}
+
+impl StackLayout {
+    pub fn id(self) -> &'static str {
+        match self {
+            StackLayout::Pile => "pile",
+            StackLayout::Fan => "fan",
+        }
+    }
+    pub fn from_id(s: &str) -> Option<StackLayout> {
+        [StackLayout::Pile, StackLayout::Fan].into_iter().find(|l| l.id().eq_ignore_ascii_case(s))
     }
 }
 
@@ -272,9 +354,26 @@ pub enum BoardShape {
     MultipleDocuments,
     SummingJunction,
     Or,
+    // The further sets ([`ShapeSet`]), offered by the More shapes panel.
+    Server,
+    Cloud,
+    User,
+    Firewall,
+    Browser,
+    MobileDevice,
+    Action,
+    State,
+    FinalNode,
+    SendSignal,
+    ReceiveSignal,
+    Page,
+    PageGroup,
+    Milestone,
 }
 
 impl BoardShape {
+    /// The basic and flowchart outlines: the ones the board toolbar's shapes flyout and the
+    /// selection bar's shape menu offer. [`BoardShape::MORE`] are the further ones.
     pub const ALL: [BoardShape; 30] = [
         BoardShape::Rectangle,
         BoardShape::RoundedRectangle,
@@ -307,6 +406,29 @@ impl BoardShape {
         BoardShape::SummingJunction,
         BoardShape::Or,
     ];
+
+    /// The outlines only the More shapes panel offers (with the others, in their [`ShapeSet`]).
+    pub const MORE: [BoardShape; 14] = [
+        BoardShape::Server,
+        BoardShape::Cloud,
+        BoardShape::User,
+        BoardShape::Firewall,
+        BoardShape::Browser,
+        BoardShape::MobileDevice,
+        BoardShape::Action,
+        BoardShape::State,
+        BoardShape::FinalNode,
+        BoardShape::SendSignal,
+        BoardShape::ReceiveSignal,
+        BoardShape::Page,
+        BoardShape::PageGroup,
+        BoardShape::Milestone,
+    ];
+
+    /// Every outline: [`BoardShape::ALL`], then [`BoardShape::MORE`].
+    pub fn every() -> impl Iterator<Item = BoardShape> {
+        BoardShape::ALL.into_iter().chain(BoardShape::MORE)
+    }
 
     /// The id used in commands and saved files, and the English name shown in the UI.
     fn names(self) -> (&'static str, &'static str) {
@@ -341,6 +463,20 @@ impl BoardShape {
             BoardShape::MultipleDocuments => ("multipleDocuments", "Multiple documents"),
             BoardShape::SummingJunction => ("summingJunction", "Summing junction"),
             BoardShape::Or => ("or", "Or"),
+            BoardShape::Server => ("server", "Server"),
+            BoardShape::Cloud => ("cloud", "Cloud"),
+            BoardShape::User => ("user", "User"),
+            BoardShape::Firewall => ("firewall", "Firewall"),
+            BoardShape::Browser => ("browser", "Browser window"),
+            BoardShape::MobileDevice => ("mobileDevice", "Mobile device"),
+            BoardShape::Action => ("action", "Action"),
+            BoardShape::State => ("state", "State"),
+            BoardShape::FinalNode => ("finalNode", "Final node"),
+            BoardShape::SendSignal => ("sendSignal", "Send signal"),
+            BoardShape::ReceiveSignal => ("receiveSignal", "Receive signal"),
+            BoardShape::Page => ("page", "Web page"),
+            BoardShape::PageGroup => ("pageGroup", "Page group"),
+            BoardShape::Milestone => ("milestone", "Milestone"),
         }
     }
 
@@ -349,7 +485,7 @@ impl BoardShape {
     }
 
     pub fn from_id(s: &str) -> Option<BoardShape> {
-        BoardShape::ALL.into_iter().find(|b| b.id().eq_ignore_ascii_case(s))
+        BoardShape::every().find(|b| b.id().eq_ignore_ascii_case(s))
     }
 
     pub fn label(self) -> &'static str {
@@ -466,6 +602,22 @@ impl BoardShape {
                 p.close_path();
                 p
             }
+            BoardShape::Server => sets::server(w, h),
+            BoardShape::Cloud => sets::cloud(w, h),
+            BoardShape::User => sets::user(w, h),
+            BoardShape::Firewall => sets::firewall(w, h),
+            BoardShape::Browser => sets::browser(w, h),
+            BoardShape::MobileDevice => sets::mobile_device(w, h),
+            BoardShape::Action => RoundedRect::new(0.0, 0.0, w, h, r * 0.3).to_path(0.1),
+            BoardShape::State => with_lines(RoundedRect::new(0.0, 0.0, w, h, r * 0.16).to_path(0.1), w, h, &[[0.0, 0.28, 1.0, 0.28]]),
+            BoardShape::FinalNode => sets::final_node(w, h),
+            BoardShape::SendSignal => poly(&[(0.0, 0.0), (0.8, 0.0), (1.0, 0.5), (0.8, 1.0), (0.0, 1.0)]),
+            // The notch is drawn as lines on a full box, so its left side's middle, where a
+            // connector arrives, is on the outline.
+            BoardShape::ReceiveSignal => with_lines(Rect::new(0.0, 0.0, w, h).to_path(0.1), w, h, &[[0.0, 0.0, 0.2, 0.5], [0.2, 0.5, 0.0, 1.0]]),
+            BoardShape::Page => with_lines(Rect::new(0.0, 0.0, w, h).to_path(0.1), w, h, &[[0.0, 0.2, 1.0, 0.2]]),
+            BoardShape::PageGroup => sets::page_group(w, h),
+            BoardShape::Milestone => sets::milestone(w, h),
         }
     }
 
@@ -474,7 +626,14 @@ impl BoardShape {
     pub fn grows_both_ways(self) -> bool {
         matches!(
             self,
-            BoardShape::Ellipse | BoardShape::Diamond | BoardShape::Hexagon | BoardShape::Octagon | BoardShape::SummingJunction | BoardShape::Or
+            BoardShape::Ellipse
+                | BoardShape::Diamond
+                | BoardShape::Hexagon
+                | BoardShape::Octagon
+                | BoardShape::SummingJunction
+                | BoardShape::Or
+                | BoardShape::Cloud
+                | BoardShape::FinalNode
         )
     }
 
@@ -508,6 +667,20 @@ impl BoardShape {
             BoardShape::Folder => [0.22, 0.08, 0.08, 0.08],
             BoardShape::Shield => [0.08, 0.12, 0.3, 0.12],
             BoardShape::SummingJunction | BoardShape::Or => [0.16, 0.16, 0.16, 0.16],
+            BoardShape::Server => [0.3, 0.08, 0.08, 0.08],
+            BoardShape::Cloud => [0.4, 0.16, 0.14, 0.16],
+            BoardShape::User => [0.6, 0.12, 0.04, 0.12],
+            BoardShape::Firewall => [0.34, 0.08, 0.08, 0.08],
+            BoardShape::Browser => [0.24, 0.08, 0.08, 0.08],
+            BoardShape::MobileDevice => [0.16, 0.1, 0.18, 0.1],
+            BoardShape::Action => [0.08, 0.12, 0.08, 0.12],
+            BoardShape::State => [0.34, 0.08, 0.08, 0.08],
+            BoardShape::FinalNode => [0.28, 0.28, 0.28, 0.28],
+            BoardShape::SendSignal => [0.08, 0.22, 0.08, 0.08],
+            BoardShape::ReceiveSignal => [0.08, 0.08, 0.08, 0.22],
+            BoardShape::Page => [0.26, 0.08, 0.08, 0.08],
+            BoardShape::PageGroup => [0.16, 0.16, 0.08, 0.08],
+            BoardShape::Milestone => [0.06, 0.2, 0.46, 0.08],
         }
     }
 }
@@ -614,7 +787,7 @@ fn multiple_documents(w: f64, h: f64) -> BezPath {
 }
 
 /// The ellipse filling the box, closed so lines can follow it in the same path.
-fn circle(w: f64, h: f64) -> BezPath {
+pub(crate) fn circle(w: f64, h: f64) -> BezPath {
     let mut p = Ellipse::from_rect(Rect::new(0.0, 0.0, w, h)).to_path(0.1);
     p.close_path();
     p
@@ -622,7 +795,7 @@ fn circle(w: f64, h: f64) -> BezPath {
 
 /// `outline` with straight `lines` across it (`[x0, y0, x1, y1]` in the unit box of `w` × `h`),
 /// drawn as lines, not regions.
-fn with_lines(mut p: BezPath, w: f64, h: f64, lines: &[[f64; 4]]) -> BezPath {
+pub(crate) fn with_lines(mut p: BezPath, w: f64, h: f64, lines: &[[f64; 4]]) -> BezPath {
     for [x0, y0, x1, y1] in lines {
         p.move_to((x0 * w, y0 * h));
         p.line_to((x1 * w, y1 * h));
@@ -652,23 +825,69 @@ pub struct MarkPart {
 /// A stamp badge's size.
 pub const STAMP_SIZE: f64 = 40.0;
 
-/// The object a stamp at `p` among `parent`'s layers sits on: the topmost child of `parent` whose
-/// box holds `p`, other than stamps, connectors and their labels, ink and `except`.
+/// The object a stamp at `p` among `parent`'s layers sits on: the topmost layer whose shown box
+/// holds `p` ([`each_stamp_layer`]), other than `except` and a section or group holding it.
+/// Stickers sit on objects by the same rules.
 pub fn stamp_target(doc: &crate::Document, parent: NodeId, p: Point, except: Option<NodeId>) -> Option<NodeId> {
-    let top = doc.node(parent)?.children.clone();
-    top.into_iter().rev().filter(|c| Some(*c) != except).find(|c| stamp_takes(doc, *c) && doc.world_bounds(*c).is_some_and(|b| b.contains(p)))
+    let mut on = None;
+    each_stamp_layer(doc, parent, 0, &mut |id, b| {
+        let hit = b.contains(p) && !except.is_some_and(|e| holds(doc, id, e));
+        on = on.or(hit.then_some(id));
+        hit
+    });
+    on
+}
+
+/// Calls `f` on the layers among `parent`'s that a stamp may sit on, topmost first, with their
+/// boxes, until it returns true; whether it did. Those are its children other than stamps,
+/// stickers, connectors and their labels and ink, and the layers in a section or group as it shows
+/// them (a sorted sticky): above the section, also beyond its box (neither clips), and none while
+/// it hides its contents.
+fn each_stamp_layer(doc: &crate::Document, parent: NodeId, depth: usize, f: &mut dyn FnMut(NodeId, Rect) -> bool) -> bool {
+    let Some(node) = doc.node(parent) else { return false };
+    for &c in node.children.iter().rev() {
+        let (Some(n), Some(b)) = (doc.node(c), doc.world_bounds(c)) else { continue };
+        if !stamp_takes(doc, c) {
+            continue;
+        }
+        if (depth < crate::MAX_RENDER_DEPTH && opens_to_stamps(n) && each_stamp_layer(doc, c, depth + 1, f)) || f(c, b) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether layer `id` is stamp `stamp` or holds it: a stamp never sits on itself or on the section
+/// or group it was sorted into.
+fn holds(doc: &crate::Document, id: NodeId, stamp: NodeId) -> bool {
+    id == stamp || doc.is_ancestor(id, stamp)
+}
+
+/// Whether [`each_stamp_layer`] looks in layer `n`: a section showing its contents, or a group.
+fn opens_to_stamps(n: &crate::Node) -> bool {
+    n.board.is_none() && !n.hides_contents() && matches!(n.kind, crate::NodeKind::Section { .. } | crate::NodeKind::Group)
 }
 
 /// What stamp `stamp` sits on with its middle at `p`, wherever it is: in a sticky or shape, that
 /// object when `p` is on it; else the topmost layer beside it there ([`stamp_target`] among its
-/// parent's layers: the page's, or a section's or frame's for one inside it). The importer, a
-/// stamp let go after a move and the outline while it is dragged all decide by this.
+/// parent's layers: the page's, or a frame's for one inside it; one in a section or group, sorted
+/// with its sticky, looks from where the search enters those). The importer, a stamp let go after
+/// a move and the outline while it is dragged all decide by this.
 pub fn stamp_target_of(doc: &crate::Document, stamp: NodeId, p: Point) -> Option<NodeId> {
     let parent = doc.node(stamp)?.parent?;
     if stamp_holder(doc, parent) {
         return doc.world_bounds(parent).is_some_and(|b| b.contains(p)).then_some(parent);
     }
-    stamp_target(doc, parent, p, Some(stamp))
+    stamp_target(doc, stamp_search_root(doc, parent), p, Some(stamp))
+}
+
+/// Where the search for what a stamp in layer `parent` sits on starts: out of the sections and
+/// groups [`stamp_target`] looks in, so a sorted stamp finds stickies in other groups.
+pub fn stamp_search_root(doc: &crate::Document, mut parent: NodeId) -> NodeId {
+    while let Some(up) = doc.node(parent).filter(|n| opens_to_stamps(n)).and_then(|n| n.parent) {
+        parent = up;
+    }
+    parent
 }
 
 /// Whether a stamp inside layer `parent` sits on it: a sticky or shape holds the stamps in it.
@@ -676,10 +895,15 @@ pub fn stamp_holder(doc: &crate::Document, parent: NodeId) -> bool {
     doc.node(parent).and_then(|p| p.board.as_ref()).is_some_and(|b| matches!(b, BoardItem::Sticky { .. } | BoardItem::Shape { .. }))
 }
 
-/// Whether layer `id` is one a stamp may sit on: visible, and not a stamp, connector, label or ink.
+/// Whether layer `id` is one a stamp may sit on: visible, and not a stamp, sticker, connector,
+/// label or ink.
 fn stamp_takes(doc: &crate::Document, id: NodeId) -> bool {
     doc.node(id).is_some_and(|n| {
-        n.visible && !matches!(n.board, Some(BoardItem::Stamp { .. } | BoardItem::Connector(_) | BoardItem::Label { .. } | BoardItem::Ink))
+        n.visible
+            && !matches!(
+                n.board,
+                Some(BoardItem::Stamp { .. } | BoardItem::Sticker { .. } | BoardItem::Connector(_) | BoardItem::Label { .. } | BoardItem::Ink)
+            )
     })
 }
 
@@ -709,10 +933,11 @@ impl StampTargets {
 
     /// The layers of `parent` a stamp may sit on.
     pub fn new(doc: &crate::Document, parent: NodeId) -> StampTargets {
-        let targets: Vec<(NodeId, Rect)> = doc
-            .node(parent)
-            .map(|p| p.children.iter().rev().filter(|c| stamp_takes(doc, **c)).filter_map(|c| Some((*c, doc.world_bounds(*c)?))).collect())
-            .unwrap_or_default();
+        let mut targets: Vec<(NodeId, Rect)> = Vec::new();
+        each_stamp_layer(doc, parent, 0, &mut |id, b| {
+            targets.push((id, b));
+            false
+        });
         let all = targets.iter().map(|t| t.1).reduce(|a, b| a.union(b)).filter(|r| r.width().is_finite() && r.height().is_finite());
         let side = (targets.len() as f64).sqrt().ceil().clamp(1.0, Self::MAX_SIDE as f64) as usize;
         let mut index = StampTargets { targets, cells: vec![Vec::new(); side * side], wide: Vec::new(), origin: Point::ZERO, cell: (1.0, 1.0), side };
@@ -750,11 +975,22 @@ impl StampTargets {
     /// The topmost layer whose box holds `p`, looking at no more than `budget` boxes (it counts
     /// down): `None` when the budget ran out before the answer was known.
     pub fn find(&self, p: Point, budget: &mut usize) -> Option<Option<NodeId>> {
+        self.find_where(p, budget, |_| false)
+    }
+
+    /// [`Self::find`] for stamp `stamp`, as [`stamp_target_of`] decides: never the stamp itself
+    /// nor a section or group holding it.
+    pub fn find_for(&self, doc: &crate::Document, stamp: NodeId, p: Point, budget: &mut usize) -> Option<Option<NodeId>> {
+        self.find_where(p, budget, |id| holds(doc, id, stamp))
+    }
+
+    fn find_where(&self, p: Point, budget: &mut usize, skip: impl Fn(NodeId) -> bool) -> Option<Option<NodeId>> {
         let (c, r) = self.slot(p);
         let mut first = |list: &[u32]| -> Option<Option<u32>> {
             for i in list {
                 *budget = budget.checked_sub(1)?;
-                if self.targets[*i as usize].1.contains(p) {
+                let (id, b) = self.targets[*i as usize];
+                if b.contains(p) && !skip(id) {
                     return Some(Some(*i));
                 }
             }
@@ -993,4 +1229,13 @@ pub struct Connector {
     /// A mind map's branch: `from` is the parent, `to` the child. The map's shape is read from these.
     #[serde(default, skip_serializing_if = "crate::node::is_default")]
     pub branch: bool,
+}
+
+/// Point each of an object's parts that was copied at its copy.
+fn remap_parts<const N: usize>(parts: [&mut Option<NodeId>; N], map: &std::collections::BTreeMap<NodeId, NodeId>) {
+    for part in parts.into_iter().flatten() {
+        if let Some(m) = map.get(part) {
+            *part = *m;
+        }
+    }
 }
