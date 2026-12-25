@@ -370,6 +370,28 @@ fn bare_uses_stop_copying_past_the_budget() {
 }
 
 #[test]
+fn prototype_links_on_a_components_page_main_are_kept() {
+    let mut bg = rect("Bg", 0.0, 0.0, 80.0, 40.0, (0, 0, 255));
+    bg["id"] = json!("bg");
+    let def = json!({"type": "syncRef", "name": "Button", "meta": {"ux": {"symbolId": "B1"}}, "group": {"children": [bg]}});
+    let links = json!({"interactions": {"bg": [{"triggerEvent": "tap", "action": "artboard-transition", "properties": {"destination": "a1"}}]}});
+    // As `file` builds it, with no use on the canvas and a links file.
+    let manifest = json!({"children": [{"path": "artwork", "children": [
+        {"path": "artboard-a1", "name": "Home", "uxdesign#bounds": {"x": 0, "y": 0, "width": 600, "height": 400}}
+    ]}]});
+    let bytes = archive(&[
+        ("manifest", manifest),
+        ("artwork/artboard-a1/graphics/graphicContent.agc", json!({"children": [{"type": "artboard", "artboard": {"children": []}}]})),
+        ("resources/graphics/graphicContent.agc", json!({"resources": {"meta": {"ux": {"symbols": [def]}}}})),
+        ("interactions/interactions.json", links),
+    ]);
+    let (doc, warnings) = import(&bytes, "Kit").unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(doc.pages.len(), 2, "the main is on the components page");
+    assert_eq!(all(&doc, "Bg")[0].interactions.len(), 1, "the main's layer keeps its link");
+}
+
+#[test]
 fn definitions_with_all_their_artwork_in_states_are_components() {
     let states = json!([
         {"id": "s-a", "name": "On", "group": {"children": button_layers("On", (0, 255, 0))}},
