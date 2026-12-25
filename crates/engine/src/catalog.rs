@@ -108,6 +108,7 @@ pub static MENU: &[MenuItem] = &[
     m!("View", "Pixel grid", "view.pixelGrid"),
     m!("View", "Layout grids", "view.layoutGrids"),
     m!("View", "Rulers", "view.rulers"),
+    // FigCraft's own (in `OWN`): mode, zoom, layer counts and snapping at a glance.
     m!("View", "Status bar", "view.statusBar"),
     m!("View", "Slices", "view.slices"),
     m!("View", "Comments", "view.comments"),
@@ -335,7 +336,7 @@ pub fn items() -> impl Iterator<Item = &'static MenuItem> {
 /// Items the parity count leaves out (as it does the `collab.` ones): FigCraft's own, and the
 /// navigation bar's auto-hide and the document tool and export, whose places in the reference menu
 /// aren't recorded here.
-const OWN: [&str; 20] = [
+const OWN: [&str; 21] = [
     "edit.duplicateAsInstances",
     "bool.subtractEach",
     "bool.intersectEach",
@@ -351,6 +352,7 @@ const OWN: [&str; 20] = [
     "image.editInPhotoCraft",
     "text.directionAuto",
     "view.autoHideNavBar",
+    "view.statusBar",
     "pref.liveDrag",
     "tool.document",
     "file.exportMarkdown",
