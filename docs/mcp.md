@@ -2249,7 +2249,8 @@ most when it can't be reached).
   becomes an instance of the component with that key in the library (published from a REST import
   of the library file, which keeps its mains' keys), copied in. The importer keeps the main
   layer id within each keyed component. Relinking uses it to match renamed text and swapped
-  icons before comparing values. Files imported without these ids still use layer names. The
+  icons before comparing values. Matched layers take the library's current names and keep
+  their text edits and icon swaps. Files imported without these ids still use layer names. The
   instance's text and boolean properties come from the frame's layers, so an edit made after
   import stays. One undo step → `{linked, unlinked,
   skipped: [{id, name, error}] (libraries that couldn't be read)}`; `unlinked` counts the frames

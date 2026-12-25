@@ -297,7 +297,7 @@ fn a_label_hidden_after_the_import_stays_hidden() {
 
 #[test]
 fn relinking_uses_the_library_layer_id_when_a_label_and_swapped_icon_were_renamed() {
-    let dir = std::env::temp_dir().join(format!("figcraft-relink-renamed-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("figcraft-relink-renamed-swap-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let library = dir.join("kit.figcraft");
     let screen = dir.join("screen.figcraft");
@@ -340,6 +340,8 @@ fn relinking_uses_the_library_layer_id_when_a_label_and_swapped_icon_were_rename
     let children: Vec<_> = action.children.iter().filter_map(|i| doc.node(*i)).collect();
     let text: Vec<_> = children.iter().filter_map(|n| Some(n.kind.text()?.characters.as_str())).collect();
     assert_eq!(text, ["Delete", "Irreversible"], "the library's order with the screen's edits");
+    let names: Vec<_> = children.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(names, ["Icon", "Label", "Hint"], "the matched layers follow the library's names");
     let icon = children.iter().find_map(|n| main_of(n)).unwrap();
     assert_eq!(doc.node(icon).unwrap().name, "Star");
     healthy(&s);
