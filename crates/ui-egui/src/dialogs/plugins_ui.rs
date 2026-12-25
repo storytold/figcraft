@@ -432,7 +432,7 @@ fn panel_windows(app: &mut FigApp, ctx: &Context) {
         let at = egui::pos2(right - PANEL_STEP * (i % 3) as f32, 52.0 + 28.0 * (i / 3) as f32);
         floating(open.title(), ctx).id(Id::unique(("plugin_panel", id))).pivot(Align2::RIGHT_TOP).default_pos(at).open(&mut keep).show(ctx, |ui| {
             ui.set_width(320.0);
-            used = controls(ui, id, &open.panel.controls, &open.values, open.manifest.api, &t, FIELD_W);
+            used = controls(ui, id, &open.panel.controls, &open.values, open.manifest.api, &t, false);
         });
         if !keep {
             actions.push((id.to_string(), None));
@@ -450,8 +450,6 @@ pub fn docked(app: &mut FigApp, ui: &mut Ui) {
     let mut actions: Vec<(String, Option<Used>)> = Vec::new();
     egui::ScrollArea::vertical().id_salt("plugin_docked").auto_shrink([false, false]).show(ui, |ui| {
         egui::Frame::NONE.inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
-            // The fields take what the captions leave, up to a window's width.
-            let field_w = (ui.available_width() * 0.6).clamp(100.0, FIELD_W);
             for open in window_panels(app).filter(|p| is_docked(p)) {
                 let id = open.manifest.id.as_str();
                 ui.horizontal(|ui| {
@@ -464,7 +462,7 @@ pub fn docked(app: &mut FigApp, ui: &mut Ui) {
                     });
                 });
                 ui.add_space(6.0);
-                let used = controls(ui, id, &open.panel.controls, &open.values, open.manifest.api, &t, field_w);
+                let used = controls(ui, id, &open.panel.controls, &open.values, open.manifest.api, &t, true);
                 actions.extend(used.into_iter().map(|u| (id.to_string(), Some(u))));
                 ui.add_space(16.0);
             }
@@ -1114,7 +1112,7 @@ fn form_window(app: &mut FigApp, ctx: &Context) {
     let title = if label.contains(name.as_str()) { label.to_string() } else { format!("{name}: {label}") };
     window(&title, ctx).id(Id::unique("plugin_form")).open(&mut open).show(ctx, |ui| {
         ui.set_width(320.0);
-        for used in controls(ui, &format!("{}/{}", form.id, form.command), &command.params, &form.values, api, &t, FIELD_W) {
+        for used in controls(ui, &format!("{}/{}", form.id, form.command), &command.params, &form.values, api, &t, false) {
             match used {
                 Used::Set(name, v) => {
                     form.values.insert(name, v);
@@ -1137,26 +1135,38 @@ fn form_window(app: &mut FigApp, ctx: &Context) {
     }
 }
 
-/// Parameters or panel controls in two columns (label, field `field_w` wide); buttons in a row share
-/// one line, the first button filled; with plugin API `api` 10 a named image is pressed like a
-/// button. Returns what the user did to which control.
-fn controls(ui: &mut Ui, salt: &str, params: &[Param], values: &Map<String, Value>, api: u32, t: &Tokens, field_w: f32) -> Vec<Used> {
+fn needs_caption(p: &Param) -> bool {
+    !matches!(p.kind, ParamKind::Boolean | ParamKind::Button | ParamKind::Note | ParamKind::Image)
+}
+
+/// Parameters or panel controls, with a caption column when needed. Consecutive buttons share a
+/// row, wrapping in the sidebar. Returns what the user did to which control.
+fn controls(ui: &mut Ui, salt: &str, params: &[Param], values: &Map<String, Value>, api: u32, t: &Tokens, docked: bool) -> Vec<Used> {
+    let captions = params.iter().any(needs_caption);
+    let field_w = if !docked {
+        FIELD_W
+    } else if captions {
+        (ui.available_width() * 0.6).clamp(100.0, FIELD_W)
+    } else {
+        ui.available_width()
+    };
     // A tap can commit a field and press a button in one frame. Apply the field change before
     // delivering the button event, regardless of the controls' visual order.
     let mut used = Vec::new();
     let mut button_hits = Vec::new();
     let mut first_button = true;
-    egui::Grid::new(("plugin_controls", salt)).num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+    egui::Grid::new(("plugin_controls", salt)).num_columns(if captions { 2 } else { 1 }).spacing([12.0, 8.0]).show(ui, |ui| {
         for row in params.chunk_by(|a, b| a.kind == ParamKind::Button && b.kind == ParamKind::Button) {
             let Some(p) = row.first() else { continue };
-            // Checkboxes and buttons carry their own label; a list's sits by its first item.
-            let caption = if matches!(p.kind, ParamKind::Boolean | ParamKind::Button | ParamKind::Note | ParamKind::Image) { "" } else { p.title() };
-            // Unwrapped: the column is as wide as its widest caption ("Palette" wrapped otherwise).
-            let caption = egui::Label::new(RichText::new(caption).font(regular(11.0)).color(t.text_secondary)).extend();
-            if p.kind == ParamKind::List {
-                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| ui.add(caption));
-            } else {
-                ui.add(caption);
+            if captions {
+                let caption = if needs_caption(p) { p.title() } else { "" };
+                // Unwrapped: the column is as wide as its widest caption ("Palette" wrapped otherwise).
+                let caption = egui::Label::new(RichText::new(caption).font(regular(11.0)).color(t.text_secondary)).extend();
+                if p.kind == ParamKind::List {
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| ui.add(caption));
+                } else {
+                    ui.add(caption);
+                }
             }
             let hit = match p.kind {
                 ParamKind::Note => {
@@ -1173,13 +1183,28 @@ fn controls(ui: &mut Ui, salt: &str, params: &[Param], values: &Map<String, Valu
                     None
                 }
                 ParamKind::Button => {
-                    let button = ui
-                        .horizontal(|ui| {
-                            let pressed = row.iter().filter(|b| widgets::button(ui, b.title(), std::mem::take(&mut first_button), true).clicked());
-                            pressed.last().map(|b| Used::Set(b.name.clone(), Value::Null))
-                        })
-                        .inner;
-                    button_hits.extend(button);
+                    let draw = |ui: &mut Ui| {
+                        if docked {
+                            ui.set_max_width(field_w);
+                        }
+                        for b in row {
+                            let title = b.title();
+                            let label = if docked { widgets::elide_font(ui, title, field_w - 24.0, regular(11.0)) } else { title.to_owned() };
+                            let resp = widgets::button(ui, &label, std::mem::take(&mut first_button), true);
+                            if resp.clicked() {
+                                button_hits.push(Used::Set(b.name.clone(), Value::Null));
+                            }
+                            if label != title {
+                                crate::a11y::named_button(&resp, title);
+                                resp.on_hover_text(title);
+                            }
+                        }
+                    };
+                    if docked {
+                        ui.horizontal_wrapped(draw);
+                    } else {
+                        ui.horizontal(draw);
+                    }
                     None
                 }
                 _ => {
