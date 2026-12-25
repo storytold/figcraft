@@ -130,20 +130,19 @@ pub fn begin(s: &mut Session, id: NodeId, caret: Option<usize>, created: bool) -
     let ds = s.ds_mut()?;
     // Editing the same layer again (a double-click into a text just made) keeps it new.
     let created = created || ds.text_edit.as_ref().is_some_and(|te| te.id == id && te.created);
+    // Beginning again within the same undo step keeps the layers typed into with this one protected
+    // from the other variants' mirroring.
+    let edited_with = ds
+        .text_edit
+        .as_ref()
+        .filter(|te| !te.edited_with.is_empty())
+        .map_or_else(Vec::new, |te| te.edited_with.iter().copied().chain([te.id]).filter(|e| *e != id).collect());
     let (caret, anchor) = match caret {
         Some(c) => (c.min(n), c.min(n)),
         None => (n, 0),
     };
-    ds.text_edit = Some(TextEdit {
-        id,
-        caret,
-        anchor,
-        created,
-        editing_session: next_editing_session(),
-        preedit: None,
-        others: Vec::new(),
-        edited_with: Vec::new(),
-    });
+    ds.text_edit =
+        Some(TextEdit { id, caret, anchor, created, editing_session: next_editing_session(), preedit: None, others: Vec::new(), edited_with });
     ds.selection = vec![id];
     ds.revision += 1;
     s.live_text_notice(id);

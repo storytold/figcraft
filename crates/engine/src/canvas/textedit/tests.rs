@@ -1461,3 +1461,24 @@ fn variant_labels_keep_their_own_text_after_a_click_narrows_the_edit() {
     s.undo().unwrap();
     assert_eq!((data(&s, small).characters, data(&s, large).characters), ("Small".into(), "Large".into()));
 }
+
+#[test]
+fn variant_labels_keep_their_own_text_when_the_narrowed_edit_is_begun_again() {
+    let mut s = Session::new();
+    let [small, large] = two_variant_labels(&mut s);
+    let steps = s.ds().unwrap().history.undo.len();
+    s.execute("text.edit.begin", &json!({"ids": [small, large]})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "End"})).unwrap();
+    s.execute("text.edit.insert", &json!({"text": "!"})).unwrap();
+    let Some(b) = s.doc().unwrap().world_bounds(large) else { return };
+    let (x, y) = ((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0);
+    s.pointer(&ev(PointerKind::Down, x, y, false)).unwrap();
+    s.pointer(&ev(PointerKind::Up, x, y, false)).unwrap();
+    // Only moving the caret, through the command, within the same undo step.
+    s.execute("text.edit.begin", &json!({"id": large, "caret": 6})).unwrap();
+    s.execute("text.edit.end", &json!({})).unwrap();
+    assert_eq!((data(&s, small).characters, data(&s, large).characters), ("Small!".into(), "Large!".into()));
+    assert_eq!(s.ds().unwrap().history.undo.len(), steps + 1, "one undo step");
+    s.undo().unwrap();
+    assert_eq!((data(&s, small).characters, data(&s, large).characters), ("Small".into(), "Large".into()));
+}
