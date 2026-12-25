@@ -28,7 +28,7 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 | 12 | Video fills; HEIC images | File format | 3–6 | [file-format-parity](file-format-parity.md) |
 | 13 | Vector tail: none left (boolean hit testing on the result landed 2026-10-11) | Feature | — | [target-app-parity](target-app-parity.md) |
 | 14 | Variables: extended collections checked on real libraries (the tail landed 2026-10-12) | Feature | 0–1 | [components-parity](components-parity.md) |
-| 15 | Prototyping: media triggers and actions; controllers on macOS, Linux and FreeBSD (controller buttons on key/gamepad triggers, widgets in prototypes landed) | Feature | 2–5 | [prototyping-parity](prototyping-parity.md) |
+| 15 | Prototyping: media triggers and actions; controllers on Linux and FreeBSD (controller buttons on key/gamepad triggers, widgets in prototypes landed) | Feature | 2–5 | [prototyping-parity](prototyping-parity.md) |
 | 16 | Dev Mode: renaming the file in Dev Mode to check; the editor extension is left to the MCP server (publishing mappings from the code repository landed 2026-10-30) | Feature | 1–2 | [dev-mode-parity](dev-mode-parity.md) |
 | 17 | Branching: text runs merged whole, branch version history stays local (shared branches in live sessions landed 2026-11-26; live branches, export settings and guides item by item, and history entries for creation and updates landed 2026-10-24) | Feature | 1–2 | [collaboration-parity](collaboration-parity.md) |
 | 18 | Display P3 on screen: blocked upstream (egui-wgpu picks an 8-bit sRGB surface); gamut warning and soft-proof sRGB landed, as did several windows | Hardware | 4–8 | [hardware-parity](hardware-parity.md) |
@@ -562,9 +562,11 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   After video ends and Video reaches a time triggers; play/pause, play, pause, mute/unmute, mute,
   unmute, skip forward, skip backward and skip to a time actions, run on the presenter's copy
   (`crates/engine/src/proto_media_tests.rs`, `crates/ui-egui/src/present/media_tests.rs`).
+- **Landed:** the player reads controllers on macOS (GameController, each controller's extended
+  gamepad mapped to the standard layout; `apps/figcraft/src/gamepad.rs`).
 - **Missing:** sound (videos play silent; Mute is state only, as the panel and command say); `.fig`
   and Penpot export leave video triggers and actions out with a warning; one set of options per
-  layer (a layer with several video fills gets them all); controllers on macOS, Linux and FreeBSD
+  layer (a layer with several video fills gets them all); controllers on Linux and FreeBSD
   (the usual Rust controller library links libudev on Linux; a pure-Rust reader per platform, or an
   owner decision on that dependency).
 - **Estimate:** 1–3 h (controllers).
