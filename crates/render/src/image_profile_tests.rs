@@ -368,6 +368,33 @@ fn png_colour_chunks() {
     assert_eq!(Source::of(&chunk(b"gAMA", &be(&[0]))).name, None);
 }
 
+/// A PNG's `cICP` chunk (primaries, transfer, matrix, range) names its colour space, before any
+/// profile it has too.
+#[test]
+fn png_code_points() {
+    let img = samples();
+    let with = |icc: Option<Vec<u8>>, points: [u8; 4]| crate::png_insert_chunk(png(&img, icc), b"cICP", &points);
+    let p3 = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+    let as_profile = pixels(&png(&img, Some(p3)), ColorProfile::Srgb);
+    let plain = pixels(&png(&img, None), ColorProfile::Srgb);
+    assert_ne!(as_profile, plain);
+    // Display P3, alone and beside another profile.
+    for icc in [None, Some(adobe())] {
+        let bytes = with(icc, [12, 13, 0, 1]);
+        assert_eq!(Source::of(&bytes).name.as_deref(), Some("Display P3"));
+        assert_eq!(pixels(&bytes, ColorProfile::Srgb), as_profile);
+    }
+    let srgb = with(Some(adobe()), [1, 13, 0, 1]);
+    assert_eq!((Source::of(&srgb).name.as_deref(), pixels(&srgb, ColorProfile::Srgb)), (Some("sRGB"), plain.clone()));
+    // Linear sRGB: 90 of 255 is 0.353, which the curve makes 0.629.
+    let linear = pixels(&with(None, [1, 8, 0, 1]), ColorProfile::Srgb);
+    assert!(linear[0][2].abs_diff(160) <= 1, "{linear:?}");
+    // HDR curves, a narrow range and reserved numbers: as without the chunk.
+    for points in [[9, 16, 0, 1], [9, 18, 0, 1], [12, 13, 0, 0], [3, 13, 0, 1], [12, 2, 0, 1], [200, 200, 0, 1]] {
+        assert_eq!(pixels(&with(None, points), ColorProfile::Srgb), plain, "{points:?}");
+    }
+}
+
 #[test]
 fn profile_names_are_cached_and_cleaned() {
     let img = samples();
