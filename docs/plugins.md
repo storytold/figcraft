@@ -318,7 +318,7 @@ plugins: import them in the script.
 | `plugin.run` | `{id, command?, params?, fuel?}` | Runs a command (default: the first) with its parameters checked against the manifest and the missing ones filled with their defaults; `fuel` lowers the instruction budget (for the panel's callbacks too). Returns `{plugin, command, output, logs, calls, fuel, panel}`; `output` is the plugin's result, parsed as JSON when it is JSON; `panel` is the plugin's open panel (as `plugin.ui` returns it) or null. |
 | `plugin.ui` | `{id?}` | Plugin `id`'s open panel: `{plugin, command, title, placement, controls, values}` (`values`: every field's current value by name), or null. Without `id`, the panel opened last. |
 | `plugin.event` | `{id, changes: true}` | Delivers pending editor changes to an API 16 panel. Returns null when nothing is pending or a gesture is in progress. |
-| `plugin.event` | `{id, control, value?}` | Uses a control of plugin `id`'s open panel, as a click would: a button (no `value`), or a field set to `value` (checked like a parameter: a number is clamped, a list or menu value must be one of its options, a colour must be hex). The plugin is called back; returns like `plugin.run`. |
+| `plugin.event` | `{id, control, value?}` | Uses a control of plugin `id`'s open panel, as a click would: a button (no `value`), a file input (inline `{name, data}` as in [Panel spec](#panel-spec)), or a field set to `value` (checked like a parameter: a number is clamped, a list or menu value must be one of its options, a colour must be hex). The plugin is called back; returns like `plugin.run`. |
 | `plugin.close` | `{id}` | Closes plugin `id`'s panel and ends its session. `{closed}` says whether one was open. |
 | `plugins.runLast` | `{}` | Runs the last plugin command again. |
 | `plugins.manage` | `{}` | Opens the Plugins window; returns the list like `plugin.list`. |
@@ -473,7 +473,7 @@ does, but there is no folder to keep a plugin in, so it lasts as long as the pag
 | `main` | Required. The module, a `.wasm` path relative to the manifest, inside its folder. |
 | `icon` | Optional: an `.svg` or `.png` file in the plugin's `assets` folder (`"icon.svg"`; `"assets/icon.svg"` reads the same), 256 KB at most, drawn in the plugin's 18 pt tile in the Actions palette (Plugins & widgets, Recents) and Manage plugins, fitted and with rounded corners. Without one, or when it can't be read or drawn, the tile shows the name's first letter. A plugin published to a directory must ship the icon it names, within 256 KB. The browser build keeps no plugin folder, so there a plugin's tile always shows the letter (on its `color`). |
 | `color` | Optional: the tile's background, `#RRGGBB`. It shows behind the letter (in black or white, whichever reads better) and behind a transparent icon. |
-| `api` | The plugin API version the plugin was written for: `1` (the default), `2` (panels and settings), `3` (widgets), `4` (saving files, widget fields and property menus), `5` (panels from widgets), `6` (widget lines and SVG), `7` (the time), `8` (libraries it ships), `9` (reading the web), `10` (clickable panel images), `11` (team libraries), `12` (sending data to the web), `13` (widget timers), `14` (widget field settings), `15` (code generators) or `16` (editor changes in panels). A manifest asking for a newer one than FigCraft runs is refused, so a plugin that needs panels, widgets, `saveFile`, `libraries`, `network` or `teamLibraries` fails clearly on an older FigCraft. |
+| `api` | The plugin API version the plugin was written for: `1` (the default), `2` (panels and settings), `3` (widgets), `4` (saving files, widget fields and property menus), `5` (panels from widgets), `6` (widget lines and SVG), `7` (the time), `8` (libraries it ships), `9` (reading the web), `10` (clickable panel images), `11` (team libraries), `12` (sending data to the web), `13` (widget timers), `14` (widget field settings), `15` (code generators), `16` (editor changes in panels) or `17` (desktop file inputs). A manifest asking for a newer one than FigCraft runs is refused, so a plugin that needs panels, widgets, `saveFile`, `libraries`, `network` or `teamLibraries` fails clearly on an older FigCraft. |
 | `permissions.saveFile` | API 4: `true` lets the plugin offer a file to save (an exporter's output). FigCraft asks the user where it goes with its own Save dialog (a download in the browser); the plugin never gets a path. Manage plugins lists it ("can save files"). A plugin directory's entries don't carry it (their wire format stays as it is), so installing any API 4 plugin from one says it may offer files to save. |
 | `codegen` | API 15. Declares the language label and file extension for a [code generator](#code-generators-api-15). |
 | `widget` | API 3: `true` when the plugin draws a widget (it's listed in Plugins ▸ Widgets). |
@@ -558,7 +558,7 @@ as `plugin`: `document.pluginData {plugin, key?}`, `document.setPluginData {plug
 Whatever its manifest says, FigCraft refuses these calls (the plugin gets the refusal as an error
 it can handle):
 
-- read or write files: a plugin never gets a path or the disk. With `permissions.saveFile` it can
+- read or write files: a plugin never gets a path or the disk. It can receive a file the user chooses for a [panel input](#panel-spec). With `permissions.saveFile` it can
   only hand FigCraft a file (one per run, 16 MB at most, a plain file name) for the user to save
   through FigCraft's own dialog; the user can cancel it;
 - files and the app: `file.*`, `app.*`, `pref.*`, `help.*`, `library.add` (except the libraries its
@@ -598,11 +598,11 @@ allocation or copy. This also applies when the configured per-call overhead is z
 read is charged for the bytes actually returned, not the requested buffer size. `calls` counts
 every ABI import, including calls which only query the reply length.
 
-## ABI (version 16)
+## ABI (version 17)
 
 Version 2 adds panels and settings to version 1, version 3 adds widgets, version 4 adds
 `save_file` and widget fields and property menus (new keys in the widget description and new
-widget events), version 5 lets a widget open its plugin's panel (no new imports), and version 6 adds lines and SVG to the widget description, version 9 adds `http_request`, version 10 makes a panel's named images call the plugin back (no new imports or keys), version 11 lets `library.add` take a team library's link (no new imports), version 12 lets `http_request` send headers and a body (no new imports), version 13 adds `widget_timer` and the timer event, version 14 adds a field's `placeholder`, `maxLength` and `singleLine` to the widget description, version 15 adds a code generation callback using the same entry point, and version 16 adds editor changes to panel callbacks (no new imports). A module written for an older version runs unchanged and gets the input it always
+widget events), version 5 lets a widget open its plugin's panel (no new imports), and version 6 adds lines and SVG to the widget description, version 9 adds `http_request`, version 10 makes a panel's named images call the plugin back (no new imports or keys), version 11 lets `library.add` take a team library's link (no new imports), version 12 lets `http_request` send headers and a body (no new imports), version 13 adds `widget_timer` and the timer event, version 14 adds a field's `placeholder`, `maxLength` and `singleLine` to the widget description, version 15 adds a code generation callback using the same entry point, version 16 adds editor changes to panel callbacks and version 17 adds file inputs (no new imports). A module written for an older version runs unchanged and gets the input it always
 got. A widget description with a field or a menu from a plugin whose manifest says `3` is refused, as
 is one with a line or an SVG from a manifest that says less than `6`, and one with a field setting from a manifest that says less than `14`,
 and a FigCraft that runs an older API refuses a manifest that asks for `4` when it's imported. Strings are UTF-8 `(ptr, len)` pairs in the plugin's linear memory; all values
@@ -735,7 +735,7 @@ plugin is removed.
 `title` defaults to the plugin's name. `placement` is `floating` (the default, a window over the
 canvas) or `sidebar` (docked in the left sidebar's Plugins tab). Controls are the manifest's parameter types (`text`,
 `number`, `boolean`, `select`, `list`, `slider`, `color`) plus `button`, `note` (text in `label`, up to
-1,000 characters, no `name` needed) and `image` (`data`: a PNG, JPEG, WebP, GIF, BMP or TIFF file as
+1,000 characters, no `name` needed), `file` (API 17) and `image` (`data`: a PNG, JPEG, WebP, GIF, BMP or TIFF file as
 base64, at most 256 KB and 4,096 pixels on a side; `label` is what screen readers say, and what
 shows if the picture can't be; no `name` needed), in order, each `name` unique. A field shows its `value`; a
 field without one keeps what the user entered before the panel was updated, so a plugin can update
@@ -752,6 +752,27 @@ An image without a name, or in a plugin written for an older API, only shows.
 ```json
 {"type": "image", "name": "pick-sunset", "label": "Sunset palette", "data": "iVBORw0KGgo…"}
 ```
+
+**Desktop file inputs (API 17).** Give a file button a name and a list of allowed extensions
+(1–16 ASCII letters or digits each, without dots, matched case-insensitively).
+
+```json
+{"type": "file", "name": "source", "label": "Document", "options": ["pdf"]}
+```
+
+Activate **Choose file…** with a click, Enter or Space. The native picker names the plugin
+that will receive the file. Only share files with plugins you trust, especially if you approved
+network access. Canceling sends no event. A successful pick sends just the base name and the
+file contents as standard base64, once, outside the panel's persistent `values`.
+
+```json
+{"control": "source", "value": {"name": "sample.pdf", "data": "JVBERi0="}}
+```
+
+The desktop reads at most 8 MiB of file contents. The same plain name rules as for saving apply
+(128 characters at most, no folders or `..`). The plugin must check the actual format. Automation
+can supply the same inline `value` to `plugin.event` without a picker. A path cannot substitute for
+the bytes. The browser has no file button, and there is no drop target or streaming interface.
 
 ### Widget description
 

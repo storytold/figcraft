@@ -193,3 +193,15 @@ fn panels_are_validated_and_keep_entered_values() {
     assert!(manifest("button").is_err() && manifest("note").is_err());
     assert!(manifest("color").is_ok() && manifest("list").is_ok());
 }
+
+#[test]
+fn file_controls_require_plain_extensions_and_have_no_stored_value() {
+    for options in [json!([]), json!(["*.pdf"]), json!(["pdf;txt"]), json!(["../pdf"])] {
+        let spec = json!({"controls":[{"type":"file","name":"pick","options":options}]});
+        assert!(Panel::parse(&spec.to_string()).is_err());
+    }
+    let panel = Panel::parse(r#"{"controls":[{"type":"file","name":"pick","options":["pdf","Jpg"]}]}"#).unwrap();
+    let mut previous = serde_json::Map::new();
+    previous.insert("pick".into(), json!("old"));
+    assert!(panel.values(&previous).is_empty());
+}

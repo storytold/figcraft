@@ -85,6 +85,7 @@ enum Used {
     Set(String, Value),
     /// Asked for the colour picker for a colour field.
     Pick(String),
+    File(String),
 }
 
 /// The value of colour field `control` of plugin `plugin`'s parameters form (when it's open) or
@@ -482,9 +483,42 @@ fn apply(app: &mut FigApp, actions: Vec<(String, Option<Used>)>) {
                 app.run("plugin.close", json!({"id": id}));
             }
             Some(Used::Set(control, value)) => run(app, "plugin.event", json!({"id": id, "control": control, "value": value})),
+            Some(Used::File(control)) => pick_panel_file(app, id, control),
             Some(Used::Pick(control)) => app.open_picker(PickerTarget::PluginField { plugin: id, control, pending: None }, None),
         }
     }
+}
+
+/// Only a user gesture can start the native picker. A later run of the same plugin must
+/// never receive a result intended for the panel that was on screen.
+fn pick_panel_file(app: &mut FigApp, id: String, control: String) {
+    use base64::Engine as _;
+    let Some(open) = app.session.plugins.panel(&id) else { return };
+    let Some(input) = open.panel.control(&control).filter(|c| c.kind == ParamKind::File).cloned() else { return };
+    let serial = open.serial();
+    let title = trf("Choose a file to share with {plugin}", &[("plugin", &id)]);
+    let extensions: Vec<_> = input.options.iter().map(String::as_str).collect();
+    app.pick_open(&title, &extensions, {
+        let expected = input.clone();
+        move |app, path| {
+            if !app.session.plugins.panel(&id).is_some_and(|p| p.serial() == serial && p.panel.control(&control) == Some(&expected)) {
+                return;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                app.toast(tr("The file name needs to be valid UTF-8"));
+                return;
+            };
+            let bytes = match figcraft_engine::file_access::read_capped(&path, figcraft_engine::plugins::MAX_PANEL_FILE_BYTES as u64) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    app.show_error(e.to_string());
+                    return;
+                }
+            };
+            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+            run(app, "plugin.event", json!({"id": id, "control": control, "value": {"name": name, "data": data}}));
+        }
+    });
 }
 
 /// What the Manage plugins window asks for.
@@ -1120,6 +1154,7 @@ fn form_window(app: &mut FigApp, ctx: &Context) {
                     form.values.insert(name, v);
                 }
                 Used::Pick(control) => pick = Some(control),
+                Used::File(_) => {} // Manifest parameters cannot be file inputs.
             }
         }
         ui.add_space(12.0);
@@ -1159,6 +1194,19 @@ fn controls(ui: &mut Ui, salt: &str, params: &[Param], values: &Map<String, Valu
                 ui.add(caption);
             }
             let hit = match p.kind {
+                ParamKind::File => {
+                    if cfg!(target_arch = "wasm32") {
+                        ui.label(tr("File selection requires the desktop app"));
+                    } else {
+                        let label = tr("Choose file…");
+                        let response = widgets::button(ui, label, false, true);
+                        crate::a11y::named_button(&response, &format!("{label} {}", p.title()));
+                        if response.clicked() {
+                            button_hits.push(Used::File(p.name.clone()));
+                        }
+                    }
+                    None
+                }
                 ParamKind::Note => {
                     ui.vertical(|ui| {
                         ui.set_max_width(field_w);
@@ -1347,7 +1395,7 @@ fn field(ui: &mut Ui, id: Id, p: &Param, current: &Value, field_w: f32) -> Optio
             }
             typed
         }
-        ParamKind::Button | ParamKind::Note | ParamKind::Image => None,
+        ParamKind::Button | ParamKind::Note | ParamKind::Image | ParamKind::File => None,
     };
     v.map(|v| Used::Set(p.name.clone(), v))
 }

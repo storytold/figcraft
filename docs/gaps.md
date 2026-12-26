@@ -297,6 +297,8 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   panel of fields and buttons drawn with FigCraft's widgets and is called back for each button or
   changed value (one undo step per callback, same sandbox limits), driven headless with
   `plugin.ui` / `plugin.event` / `plugin.close`; per-plugin settings kept with the preferences.
+  Desktop file inputs (API 17, #3152) give a panel one user-selected file per callback, up to 8 MiB,
+  without its path. Drag and drop and reading larger files in chunks remain open.
   Widgets (plugin API 3, 2026-10-12): a plugin draws a layer of its own on the canvas (Plugins ▸
   Widgets, `widget.insert`), validated and built with locked layers inside, called back for clicks
   on the parts it names (one undo step each, a fresh metered sandbox, the state kept in the layer
