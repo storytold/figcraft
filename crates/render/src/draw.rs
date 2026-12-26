@@ -34,6 +34,8 @@ pub struct Ctx<'a, 'd> {
     /// A canvas preview at any zoom ([`crate::Options::lod`]): large images shown smaller than
     /// their pixels draw from smaller copies (see [`crate::images::shown`]).
     pub preview: bool,
+    /// For the canvas: `preview`, or a pattern's cell in one, whose images are an export's.
+    pub canvas: bool,
     pub magnified_image_pixels: bool,
     /// The surfaces under the one being drawn into, when it is an isolated layer (for backdrops).
     pub under: Option<&'a Under<'a>>,
@@ -52,6 +54,19 @@ pub struct Ctx<'a, 'd> {
     pub masking: bool,
     /// [`crate::Options::dark_sections`].
     pub dark_sections: bool,
+    /// The page drawn is one the system's own graphics draw ([`Document::system_drawing`]).
+    pub system_drawing: bool,
+    /// It is, and not for the canvas: its edges lie on the pixels where the system puts them.
+    pub system_edges: bool,
+}
+
+impl Ctx<'_, '_> {
+    /// This render for layer `id`, drawn as its page is ([`Document::system_drawing`]).
+    #[must_use]
+    pub fn on_page_of(self, id: NodeId) -> Self {
+        let system_drawing = self.doc.system_drawing(id);
+        Self { system_drawing, system_edges: system_drawing && !self.canvas, ..self }
+    }
 }
 
 /// What one render works out about layers with children, which a walk down their subtree finds:
@@ -235,7 +250,8 @@ fn paint_each(
     let stretch = crate::paint::max_stretch(a, b, c, d);
     for p in paints {
         let k = if matches!(p.kind, PaintKind::Image(_)) { stretch } else { scale };
-        let Some(prep) = prepare_at(p, w, h, k, ctx.doc, (ctx.time, ctx.live.time), ctx.preview) else { continue };
+        let preview = if matches!(p.kind, PaintKind::Pattern(_)) { ctx.canvas } else { ctx.preview };
+        let Some(prep) = prepare_at(p, w, h, k, ctx.doc, (ctx.time, ctx.live.time), preview) else { continue };
         let prep = if ctx.magnified_image_pixels && matches!(p.kind, PaintKind::Image(_)) { pixels_when_magnified(prep, scale) } else { prep };
         let prep = if matches!(p.kind, PaintKind::Image(_)) { averaged_when_shrunk(prep, path, xf, (pix.width(), pix.height())) } else { prep };
         let paint = tiny_skia::Paint { shader: prep.shader(), anti_alias: true, blend_mode: ts_blend(p.blend), ..Default::default() };
@@ -253,11 +269,15 @@ fn paint_each(
                 continue;
             };
             let t = ts_transform(Affine::translate((-f64::from(r.x()), -f64::from(r.y()))) * xf);
-            alone.fill_path(path, &tiny_skia::Paint { blend_mode: tiny_skia::BlendMode::SourceOver, ..paint }, rule, t, None);
+            let over = tiny_skia::Paint { blend_mode: tiny_skia::BlendMode::SourceOver, ..paint };
+            crate::fine_edges::fill(&mut alone, path, &over, rule, t, ctx.system_edges);
             crate::paint::composite(pix, (r.x(), r.y()), &alone, 1.0, p.blend);
             continue;
         }
-        pix.fill_path(path, &paint, rule, ts_transform(xf), mask);
+        match mask {
+            None => crate::fine_edges::fill(pix, path, &paint, rule, ts_transform(xf), ctx.system_edges),
+            _ => pix.fill_path(path, &paint, rule, ts_transform(xf), mask),
+        }
     }
 }
 
@@ -915,14 +935,14 @@ fn shadows_hidden(n: &Node, xf: Affine, size: (u32, u32)) -> bool {
     (n.kind.is_frame_like() || matches!(n.kind, NodeKind::Rectangle))
         && n.corners.style.is_round()
         && n.fills.iter().any(|f| f.visible)
-        && clip_covers(n, xf, size)
+        && clip_covers(n, xf, size, false)
 }
 
-/// The outlines the drop shadows of `n` are cast from in a render (`lod`: one that draws small
-/// layers as stand-ins, [`Ctx::lod`]), or `None` when they come from the layer's pixels. The
+/// The outlines the drop shadows of `n` are cast from in a render at `scale` (`lod`: one that draws
+/// small layers as stand-ins, [`Ctx::lod`]), or `None` when they come from the layer's pixels. The
 /// retained renderer asks too: what an edit inside `n` redraws depends on it.
-pub(crate) fn outline_cast(doc: &Document, n: &Node, lod: bool) -> Option<Vec<shadow::Outline>> {
-    if lod || backdrop::has_effects(n) { None } else { shadow::outline_caster(doc, n) }
+pub(crate) fn outline_cast(doc: &Document, n: &Node, lod: bool, scale: f64) -> Option<Vec<shadow::Outline>> {
+    if lod || backdrop::has_effects(n) { None } else { shadow::outline_caster_at(doc, n, scale) }
 }
 
 fn needs_layer(n: &Node) -> bool {
@@ -1032,7 +1052,9 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     let dev = device_rect(xf, local);
     // Effects that read outside (blur) need a margin when culling. Absurd effects (a spread or
     // blur of millions of pixels) keep a sane layer: what lies further off reads as empty.
-    let blur_margin = (effect_margin(n) * ctx.scale).min(MAX_EFFECT_MARGIN_PX);
+    // On a page the system draws, small shadows (its own or a layer's inside) reach further.
+    let tail = if ctx.system_drawing { crate::fx::SMALL_SHADOW_TAIL } else { 0.0 };
+    let blur_margin = (effect_margin(n) * ctx.scale + tail).min(MAX_EFFECT_MARGIN_PX);
     let view = Rect::new(0.0, 0.0, f64::from(pw), f64::from(ph)).inflate(blur_margin, blur_margin);
     if dev.intersect(view).is_zero_area() && !(dev.width() == 0.0 || dev.height() == 0.0) {
         return;
@@ -1054,7 +1076,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     // above or left of the pixmap came out short by the margin (a band missing at its far edge).
     // Drop shadows cast from the layer's outline need none of its pixels: the layer then ends
     // where the pixmap does (plus what its other effects read), however far the shadows reach.
-    let cast_outline = outline_cast(ctx.doc, n, ctx.lod);
+    let cast_outline = outline_cast(ctx.doc, n, ctx.lod, ctx.scale);
     if let Some(outlines) = &cast_outline
         && shadows_only(n)
     {
@@ -1063,7 +1085,8 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         let hidden = shadows_hidden(n, xf, (pw, ph));
         for s in n.effects.iter().filter(|e| e.visible).filter_map(|e| if let EffectKind::DropShadow(s) = &e.kind { Some(s) } else { None }) {
             if (!hidden || s.show_behind)
-                && let Some((sh, at)) = shadow::outline_drop_shadow(outlines, cover.as_deref().unwrap_or(outlines), s, xf, ctx.scale, (pw, ph), 1.0)
+                && let Some((sh, at)) =
+                    shadow::outline_drop_shadow(outlines, cover.as_deref().unwrap_or(outlines), s, xf, ctx.scale, ctx.system_drawing, (pw, ph), 1.0)
             {
                 composite(pix, at, &sh, 1.0, s.blend);
             }
@@ -1078,7 +1101,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         }
         None => view,
     };
-    let vis = dev.intersect(view);
+    let vis = dev.inflate(tail, tail).intersect(view);
     let (x0, y0) = (vis.x0.floor(), vis.y0.floor());
     let (w, h) = (vis.x1.ceil() - x0, vis.y1.ceil() - y0);
     if !(x0.is_finite() && y0.is_finite() && w >= 1.0 && h >= 1.0) {
@@ -1118,8 +1141,8 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
             for e in n.effects.iter().filter(|e| e.visible) {
                 if let EffectKind::InnerShadow(s) = &e.kind
                     && let Some(inner) = match &fills {
-                        Some(f) => shadow::inner_shadow_of(f, ctx.scale, s),
-                        None => shape.as_ref().and_then(|sh| shadow::inner_shadow(sh, lw, lh, lxf, ctx.scale, s)),
+                        Some(f) => shadow::inner_shadow_of(f, ctx.scale, ctx.system_drawing, s),
+                        None => shape.as_ref().and_then(|sh| shadow::inner_shadow(sh, lw, lh, lxf, ctx.scale, ctx.system_drawing, s)),
                     }
                 {
                     // Blended by its own mode with the fills under it (a linear burn darkens them).
@@ -1142,7 +1165,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         let cover = layer.clone();
         for e in n.effects.iter().filter(|e| e.visible) {
             if let EffectKind::InnerShadow(s) = &e.kind
-                && let Some(sh) = shadow::inner_shadow_of(&cover, ctx.scale, s)
+                && let Some(sh) = shadow::inner_shadow_of(&cover, ctx.scale, ctx.system_drawing, s)
             {
                 composite(&mut layer, (0, 0), &sh, 1.0, s.blend);
             }
@@ -1168,7 +1191,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
             .filter(|e| e.visible)
             .filter_map(|e| match &e.kind {
                 EffectKind::DropShadow(s) => {
-                    shadow::outline_drop_shadow(outlines, cover.as_deref().unwrap_or(outlines), s, xf, ctx.scale, (pw, ph), op)
+                    shadow::outline_drop_shadow(outlines, cover.as_deref().unwrap_or(outlines), s, xf, ctx.scale, ctx.system_drawing, (pw, ph), op)
                         .map(|sh| (sh, s.blend))
                 }
                 _ => None,
@@ -1241,7 +1264,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         let inner = |p: &mut Pixmap| {
             for e in n.effects.iter().filter(|e| e.visible) {
                 if let EffectKind::InnerShadow(s) = &e.kind
-                    && let Some(inner) = shape.as_ref().and_then(|sh| shadow::inner_shadow(sh, lw, lh, lxf, ctx.scale, s))
+                    && let Some(inner) = shape.as_ref().and_then(|sh| shadow::inner_shadow(sh, lw, lh, lxf, ctx.scale, ctx.system_drawing, s))
                 {
                     composite(p, (lx, ly), &inner, 1.0, s.blend);
                 }
@@ -1481,8 +1504,13 @@ fn covering(edges: &Edges, side: usize, at: f64, (lo, hi): (f64, f64), tol: f64)
 /// what lies under them show through (#544). Sides whose stretches match round to the nearest
 /// pixel alike; a side meeting part of a longer one, which keeps its place, rounds outward over
 /// it when both are [`opaque_box`]es (translucent, the strip drawn twice would show darker) and
-/// stays put otherwise. A side, or part of one, meeting nothing keeps its exact coverage.
+/// stays put otherwise. A side, or part of one, meeting nothing keeps its exact coverage. An
+/// export of a page the system draws ([`Ctx::system_edges`]) moves none: its graphics fill each
+/// box where it lies, hairline and all.
 pub(crate) fn snapped_box(ctx: &Ctx, n: &Node, xf: Affine) -> Option<Rect> {
+    if ctx.system_edges {
+        return None;
+    }
     let b = snapping_box(n)?;
     let parent = n.parent?;
     if !lod::axis_aligned(xf) {
@@ -1807,7 +1835,7 @@ fn draw_children_clipped(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, dept
     let Some(ir) = int_rect(dev, (pw, ph)) else { return };
     // A clip that takes in the whole pixmap cuts nothing off here (a frame larger than the view,
     // or than the band or patch of it being drawn): the children draw as they are.
-    if clip_covers(n, xf, (pw, ph)) {
+    if clip_covers(n, xf, (pw, ph), ctx.system_edges) {
         draw_children(ctx, pix, n, xf, depth);
         return;
     }
@@ -1830,7 +1858,7 @@ fn draw_children_clipped(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, dept
         let own_box = (square_aligned && clip.is_none()).then(|| n.local_rect().to_path(0.1));
         clip.or(own_box.as_ref()).and_then(ts_path).and_then(|cp| {
             let mut m = Mask::new(ir.width(), ir.height())?;
-            m.fill_path(&cp, FillRule::Winding, true, ts_transform(lxf));
+            crate::fine_edges::clip(&mut m, &cp, FillRule::Winding, ts_transform(lxf), ctx.system_edges);
             Some(m)
         })
     };
@@ -1887,8 +1915,9 @@ fn on_whole_pixels(r: Rect, size: (u32, u32)) -> bool {
 
 /// Whether the box of frame `n` (its rounded corners cut off), drawn at `xf`, takes in every
 /// pixel of a `size` pixmap: its clip then cuts nothing there. Errs towards `false`: smoothed,
-/// chamfered and concave corners count as cut off square.
-pub(crate) fn clip_covers(n: &Node, xf: Affine, size: (u32, u32)) -> bool {
+/// chamfered and concave corners count as cut off square, and so do round ones drawn in straight
+/// `pieces`, which lie inside their arc ([`crate::system_curves`]).
+pub(crate) fn clip_covers(n: &Node, xf: Affine, size: (u32, u32), pieces: bool) -> bool {
     #[cfg(test)]
     if NO_COVER_SHORTCUTS.with(std::cell::Cell::get) {
         return false;
@@ -1912,7 +1941,7 @@ pub(crate) fn clip_covers(n: &Node, xf: Affine, size: (u32, u32)) -> bool {
             let (dx, dy) = ((p.x - cx).abs(), (p.y - cy).abs());
             let zone = r * (1.0 + smooth);
             // Outside the corner's square, or (a round corner) within its arc.
-            dx >= zone || dy >= zone || (smooth == 0.0 && (r - dx).powi(2) + (r - dy).powi(2) <= r * r)
+            dx >= zone || dy >= zone || (smooth == 0.0 && !pieces && (r - dx).powi(2) + (r - dy).powi(2) <= r * r)
         })
     };
     let inv = xf.inverse();

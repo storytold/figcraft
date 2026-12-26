@@ -301,3 +301,26 @@ fn an_edit_inside_a_layer_whose_shadow_is_cast_from_its_pixels_redraws_the_shado
     d2.get_mut(c).unwrap().visible = false;
     same(&mut r, &Arc::new(d2), "the child hidden");
 }
+
+/// Small shadows the system draws show a little past the layer's own paint area: moving the layer
+/// clears that too.
+#[test]
+fn moving_a_layer_with_a_small_shadow_the_system_draws() {
+    let mut d = Document::new("small shadow");
+    let page = d.first_page().unwrap();
+    if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+        *system_drawing = true;
+    }
+    let c = d.create(page, NodeKind::Rectangle, "C", 40.0, 40.0, 79.98, 59.98).unwrap();
+    let n = d.get_mut(c).unwrap();
+    n.fills = vec![Paint::solid(Color::from_hex("E03030").unwrap())];
+    let shadow = figcraft_doc::Shadow { color: Color::BLACK, offset: (0.0, 0.0), radius: 0.01, ..figcraft_doc::Shadow::default() };
+    n.effects = vec![Effect { kind: EffectKind::DropShadow(shadow), visible: true }];
+    let doc = Arc::new(d);
+    let v = View { origin: (0.0, 0.0), scale: 1.0, width: 500, height: 450 };
+    let mut r = Retained::default();
+    check(&mut r, &doc, page, &v, "first");
+    let mut moved = (*doc).clone();
+    moved.get_mut(c).unwrap().transform = Affine::translate((200.0, 200.0));
+    check(&mut r, &Arc::new(moved), page, &v, "moved");
+}
