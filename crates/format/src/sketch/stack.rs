@@ -69,20 +69,46 @@ pub(crate) fn apply(l: &Value, node: &mut JsonMap<String, Value>) {
             sources.entry(id).or_insert(src);
         }
     }
+    let holder = (mode(cross) == "AUTO").then(|| holds_across(l, row)).flatten();
     if let Some(kids) = node.get_mut("children").and_then(Value::as_array_mut) {
         // Children were built one per source layer, skipped ones aside: match them by id.
         for kid in kids.iter_mut() {
             let Some(src) = kid.get("id").and_then(Value::as_str).and_then(|id| sources.get(id).copied()) else { continue };
             let Some(m) = kid.as_object_mut() else { continue };
-            item(src, m, row, stretch);
+            item(src, m, row, stretch, holder.is_some_and(|h| std::ptr::eq(h, src)));
         }
         kids.reverse();
     }
 }
 
-/// An item's place in its stack: absolute, or sized fixed, hugging or filling.
-fn item(src: &Value, m: &mut JsonMap<String, Value>, row: bool, stretch: bool) {
-    if src.get("flexItem").and_then(|f| f.get("ignoreLayout")).and_then(Value::as_bool) == Some(true) {
+/// The item that gives the hugging stack `l` its size across, when that is one that fills it:
+/// Sketch counts such an item by its own size, an auto layout only the items that don't fill. None
+/// where the size saved for the stack isn't that item's with the padding.
+fn holds_across(l: &Value, row: bool) -> Option<&Value> {
+    let (size, sizing, pads) = if row {
+        ("height", "verticalSizing", ["topPadding", "bottomPadding"])
+    } else {
+        ("width", "horizontalSizing", ["leftPadding", "rightPadding"])
+    };
+    let across = |v: &Value| v.get("frame").and_then(|f| f.get(size)).and_then(Value::as_f64).filter(|x| x.is_finite());
+    let widest = super::tree::layers(l)
+        .iter()
+        .filter(|i| i.get("isVisible").and_then(Value::as_bool) != Some(false) && !ignores_layout(i))
+        .filter_map(|i| Some((across(i)?, i.get(sizing).and_then(Value::as_i64) == Some(2), i)))
+        // Of items as large, one that doesn't fill.
+        .max_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)))?;
+    let pad: f64 = pads.iter().filter_map(|k| l.get(*k).and_then(Value::as_f64)).sum();
+    (widest.1 && (across(l)? - pad - widest.0).abs() < 0.01).then_some(widest.2)
+}
+
+fn ignores_layout(src: &Value) -> bool {
+    src.get("flexItem").and_then(|f| f.get("ignoreLayout")).and_then(Value::as_bool) == Some(true)
+}
+
+/// An item's place in its stack: absolute, or sized fixed, hugging or filling. One that `holds`
+/// the stack's size across ([`holds_across`]) keeps its own there.
+fn item(src: &Value, m: &mut JsonMap<String, Value>, row: bool, stretch: bool, holds: bool) {
+    if ignores_layout(src) {
         m.insert("layoutPositioning".into(), json!("ABSOLUTE"));
         return;
     }
@@ -99,6 +125,9 @@ fn item(src: &Value, m: &mut JsonMap<String, Value>, row: bool, stretch: bool) {
         } else {
             h = "FILL";
         }
+    }
+    if holds {
+        *(if row { &mut v } else { &mut h }) = "FIXED";
     }
     let wrapped = wraps_reflowing(m);
     if wrapped {
