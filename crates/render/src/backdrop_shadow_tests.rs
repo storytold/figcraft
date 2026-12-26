@@ -3,7 +3,7 @@
 //! shape, and the blur reads what lies under the layer with its own shadow there, so a shadow
 //! that shows behind transparent areas is seen, blurred, through the layer.
 
-use figcraft_color::{Color, Paint};
+use figcraft_color::{BlendMode, Color, Paint};
 use figcraft_doc::{Blur, Document, Effect, EffectKind, NodeId, NodeKind, Shadow};
 
 use super::*;
@@ -76,4 +76,88 @@ fn a_shadow_showing_behind_is_seen_through_the_background_blur() {
     let got = render_node(&d, f, 1.0).unwrap();
     let (top, low) = (px(&got, 120, 50), px(&got, 120, 110));
     assert!(top[0].abs_diff(low[0]) <= 2, "a hidden shadow shows: top {top:?}, lower half {low:?}");
+}
+
+/// The system blurs what is under a layer before the layer's shadow: along the pane's lower edge
+/// the blur shows no trace of the shadow just past it, and the shadow there is all it was.
+#[test]
+fn the_system_blurs_the_backdrop_before_it_draws_the_shadow() {
+    let draw = |system: bool, blur: bool, shadow: bool, faded: bool| {
+        let (mut d, f) = scene(false, blur);
+        let page = d.first_page().unwrap();
+        if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+            *system_drawing = system;
+        }
+        let pane = *d.node(f).unwrap().children.last().unwrap();
+        if !shadow {
+            d.get_mut(pane).unwrap().effects.remove(0);
+        }
+        // One whose fill blends with the blur under it, together at part of their strength.
+        if faded {
+            let n = d.get_mut(pane).unwrap();
+            (n.opacity, n.blend, n.fills[0].blend) = (0.7, BlendMode::PassThrough, BlendMode::Multiply);
+        }
+        render_node(&d, f, 1.0).unwrap()
+    };
+    for faded in [false, true] {
+        let trace = |system| px(&draw(system, true, false, faded), 120, 118)[0].abs_diff(px(&draw(system, true, true, faded), 120, 118)[0]);
+        assert!(trace(false) > 4, "faded {faded}: elsewhere the blur takes the shadow in");
+        assert_eq!(trace(true), 0, "faded {faded}");
+        assert!(max_diff_below_pane(&draw(true, true, true, faded), &draw(true, false, true, faded)) <= 2, "faded {faded}");
+    }
+}
+
+/// Between that blur and the content: a shadow that shows behind a faded pane whose fill blends
+/// with the blur darkens it as much as one drawn on the canvas under it, no more past its edge.
+#[test]
+fn the_system_draws_a_shadow_behind_a_faded_pane_over_its_blur() {
+    let draw = |shadow: bool, blur: bool, fill: f32| {
+        let (mut d, f) = scene(true, blur);
+        let page = d.first_page().unwrap();
+        if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+            *system_drawing = true;
+        }
+        let pane = *d.node(f).unwrap().children.last().unwrap();
+        let n = d.get_mut(pane).unwrap();
+        n.fills = vec![Paint { blend: BlendMode::Multiply, opacity: fill, ..Paint::solid(Color::WHITE) }];
+        (n.opacity, n.blend) = (0.7, BlendMode::PassThrough);
+        if !shadow {
+            n.effects.remove(0);
+        }
+        render_node(&d, f, 1.0).unwrap()
+    };
+    // Black as strong as the fill that casts it: over the blur in the pane's lower half, at the
+    // pane's 70%, and as without the blur below it.
+    for fill in [1.0, 0.8] {
+        let (with, without) = (draw(true, true, fill), draw(false, true, fill));
+        let at = |p: &Pixmap, y| f64::from(px(p, 120, y)[0]);
+        assert!((at(&with, 50) - at(&without, 50)).abs() <= 1.0, "fill {fill}: no shadow there");
+        let (shown, want) = (at(&with, 100), at(&without, 100) - 0.7 * f64::from(fill) * at(&draw(false, true, 0.0), 100));
+        assert!((shown - want).abs() < 8.0, "fill {fill}: {shown} in the shadow, not {want}");
+        assert!(max_diff_below_pane(&with, &draw(true, false, fill)) <= 2, "fill {fill}");
+    }
+}
+
+/// What is kept of the blur for a shadow behind the layer counts for the layers' budget; past it
+/// the shadow goes onto the canvas alone, and nothing else is left out.
+#[test]
+fn a_blur_kept_for_a_shadow_behind_it_counts_for_the_budget() {
+    let draw = |show_behind: bool, limit: u64| {
+        let (mut d, f) = scene(show_behind, true);
+        let page = d.first_page().unwrap();
+        if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+            *system_drawing = true;
+        }
+        let pane = *d.node(f).unwrap().children.last().unwrap();
+        let n = d.get_mut(pane).unwrap();
+        (n.opacity, n.blend, n.fills[0].blend) = (0.7, BlendMode::PassThrough, BlendMode::Multiply);
+        crate::layer_budget::within(limit, || render_node(&d, f, 1.0).unwrap())
+    };
+    let (hidden, least) = draw(false, crate::layer_budget::BUDGET);
+    let (behind, most) = draw(true, crate::layer_budget::BUDGET);
+    // Two pixmaps as large as the pane at least.
+    assert!(most >= least + 2 * 120 * 80 * 4, "{least} without, {most} with");
+    let (tight, held) = draw(true, least);
+    assert!(held <= least && px(&tight, 120, 50) == px(&hidden, 120, 50), "the pane is drawn");
+    assert!(max_diff_below_pane(&tight, &behind) <= 2, "and its shadow below it");
 }

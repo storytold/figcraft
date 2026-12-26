@@ -910,7 +910,7 @@ impl Geometry {
 /// `back`, its backdrop padded by `pad` pixels each way, at `scale` device pixels per unit. `rect`:
 /// the rounded rectangle the shape is, when it is one, so its fields are worked out in closed form.
 pub fn glass(g: &Glass, frame: EffectFrame<'_>, rect: Option<RoundedRect>) -> Option<Pixmap> {
-    let EffectFrame { shape, back, pad, size: (w, h), xf, scale } = frame;
+    let EffectFrame { shape, back, pad, size: (w, h), xf, scale, uncut, .. } = frame;
     let g = g.sanitized();
     let depth = (g.depth * scale).clamp(1.0, 1024.0);
     let bevel = (BEVEL * scale).min(1024.0);
@@ -957,6 +957,7 @@ pub fn glass(g: &Glass, frame: EffectFrame<'_>, rect: Option<RoundedRect>) -> Op
             let y = y0 + dy;
             for (x, dst_px) in row.chunks_exact_mut(4).enumerate() {
                 let Some((c, d, inward, toward)) = geometry.at(x as i64, y as i64) else { continue };
+                let c = if uncut { 1.0 } else { c };
                 if c <= 0.0 {
                     continue;
                 }
