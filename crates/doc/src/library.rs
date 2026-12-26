@@ -422,6 +422,7 @@ impl Document {
                 prototype: Default::default(),
                 opening: false,
                 audio: Default::default(),
+                system_drawing: false,
             },
             STORE_NAME,
             0.0,
