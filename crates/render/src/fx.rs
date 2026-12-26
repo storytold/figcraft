@@ -455,16 +455,25 @@ pub fn plus_lighter_adding_alpha(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap,
     plus(dst, at, src, opacity, Plus::LighterAddingAlpha);
 }
 
+/// [`plus_darker`] as Core Graphics draws its own (`R = MAX(0, 1 - ((1 - D) + (1 - S)))`): what
+/// source and backdrop each take away from white adds up, and so do the alphas, premultiplied. A
+/// translucent source, the soft edge of a letter say, darkens by all it takes away, not by the
+/// share its alpha has of the finished blend. Checked on renders of a snippet of our own.
+pub fn plus_darker_adding_alpha(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32) {
+    plus(dst, at, src, opacity, Plus::DarkerAddingAlpha);
+}
+
 /// The blends [`plus`] draws.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Plus {
     Darker,
+    DarkerAddingAlpha,
     Lighter,
     LighterAddingAlpha,
 }
 
-/// Linear dodge (see [`plus_lighter`] and [`plus_lighter_adding_alpha`]) or burn (the general
-/// formula, premultiplied: `cs (1 - ab) + cb (1 - as) + as ab B(Cb, Cs)`).
+/// Linear dodge (see [`plus_lighter`] and [`plus_lighter_adding_alpha`]) or burn (see
+/// [`plus_darker_adding_alpha`], else the general formula, premultiplied: `cs (1 - ab) + cb (1 - as) + as ab B(Cb, Cs)`).
 fn plus(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32, kind: Plus) {
     let o = if opacity.is_finite() { opacity.clamp(0.0, 1.0) } else { 0.0 };
     overlap_rows(dst, at, src, |dp, sp, _, _| {
@@ -475,11 +484,15 @@ fn plus(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32, kind: Plus
                 continue;
             }
             let da = f(d[3]);
-            let alpha = if kind == Plus::LighterAddingAlpha { (sa + da).min(1.0) } else { (sa + da - sa * da).clamp(0.0, 1.0) };
+            let alpha = match kind {
+                Plus::LighterAddingAlpha | Plus::DarkerAddingAlpha => (sa + da).min(1.0),
+                Plus::Lighter | Plus::Darker => (sa + da - sa * da).clamp(0.0, 1.0),
+            };
             for c in 0..3 {
                 let (sc, dc) = (f(s[c]) * o, f(d[c]));
                 let v = match kind {
                     Plus::Darker => sc * (1.0 - da) + dc * (1.0 - sa) + (sa * dc + da * sc - sa * da).max(0.0),
+                    Plus::DarkerAddingAlpha => alpha - (da - dc) - (sa - sc),
                     Plus::Lighter | Plus::LighterAddingAlpha => (sc + dc).min(alpha),
                 };
                 d[c] = (v.clamp(0.0, 1.0) * 255.0).round() as u8;

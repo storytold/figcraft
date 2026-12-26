@@ -116,6 +116,29 @@ fn plus_lighter_adds_alphas_on_a_page_drawn_as_the_system_draws() {
     }
 }
 
+/// The system's plus darker adds up what each colour takes away from white, and the alphas:
+/// black at 25% over `#B3B3B3` takes a quarter of white away, elsewhere a quarter of the grey left;
+/// black at 75% over `#B3B3B3` at 50% covers all of what is under them, elsewhere seven eighths.
+#[test]
+fn plus_darker_adds_alphas_on_a_page_drawn_as_the_system_draws() {
+    let cases = [(("B3B3B3", 1.0), ("000000", 0.25), 134, 115), (("B3B3B3", 0.5), ("000000", 0.75), 54, 26)];
+    for ((under, a), (over, b), plain, by_system) in cases {
+        for (system, want) in [(false, plain), (true, by_system)] {
+            let (mut d, p) = page();
+            if let NodeKind::Page { system_drawing, background, .. } = &mut d.get_mut(p).unwrap().kind {
+                (*system_drawing, *background) = (system, Color::WHITE);
+            }
+            let mut under = Paint::solid(hex(under));
+            under.opacity = a;
+            let id = d.create(p, NodeKind::Rectangle, "L", 40.0, 40.0, 120.0, 120.0).unwrap();
+            let n = d.get_mut(id).unwrap();
+            (n.fills, n.blend) = (vec![under, blended(over, b, BlendMode::PlusDarker)], BlendMode::Normal);
+            let got = px(&render(&d), 100, 100);
+            assert!(near(got, [want; 3], 2), "{system}: {got:?} want {want}");
+        }
+    }
+}
+
 #[test]
 fn a_pass_through_frames_fills_blend_with_the_backdrop_under_its_shadows() {
     for effects in [vec![], vec![faint()]] {
