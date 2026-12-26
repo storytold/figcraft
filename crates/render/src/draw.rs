@@ -1131,12 +1131,16 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     let first_back = if !casts || nested() { read_backdrop(pix, back_cover.is_some() && !casts) } else { None };
     let op = n.opacity.clamp(0.0, 1.0);
     // Drawn onto the canvas after its shadows, the layer below is only what they are cast from.
-    let through = !ctx.casting && blends_through(ctx.doc, n, casts || first_back.is_some());
+    // The system's graphics draw the backdrop effects first, then the shadows over them and the
+    // content over both: the blur doesn't take the shadows in, and along the edge they stay whole.
+    let straight_on = !ctx.casting && blends_through(ctx.doc, n, ctx.system_drawing);
+    let back_first = casts && ctx.system_drawing && (straight_on || n.blend != BlendMode::PassThrough || !content_blends(ctx.doc, n));
+    let through = straight_on && (back_first || !(casts || first_back.is_some()));
     // Likewise with a backdrop of its own kept apart for its shadows: the content is drawn again,
     // onto that backdrop, so its blend modes reach it as they do without the shadows.
     // (A group's inner shadows are cast from its pixels alone, so a group stays as it is.)
     let onto_backdrop =
-        casts && !ctx.casting && n.blend == BlendMode::PassThrough && !matches!(n.kind, NodeKind::Group) && content_blends(ctx.doc, n);
+        casts && !back_first && !ctx.casting && n.blend == BlendMode::PassThrough && !matches!(n.kind, NodeKind::Group) && content_blends(ctx.doc, n);
     {
         // Inner shadows paint over the fills, under the children and strokes: cast from around the
         // outline, or around the fills' pixels where images paint their own alpha.
@@ -1163,21 +1167,16 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         let back = first_back.as_ref().filter(|_| !casts).map(|b| (b, back_cover.as_ref()));
         draw_content(&sub, &mut layer, n, lxf, depth, Surface { back, inner: has_inner.then_some(&inner) });
     }
-    // A group is no outline of its own: its inner shadows are cast from around what its layers
-    // draw together, over them.
-    if matches!(n.kind, NodeKind::Group) && n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::InnerShadow(_))) {
-        let cover = layer.clone();
-        for e in n.effects.iter().filter(|e| e.visible) {
-            if let EffectKind::InnerShadow(s) = &e.kind
-                && let Some(sh) = shadow::inner_shadow_of(&cover, ctx.scale, s)
-            {
-                ctx.composite(&mut layer, (0, 0), &sh, 1.0, s.blend);
-            }
-        }
-    }
+    draw_group_inner_shadows(ctx, &mut layer, n);
     // Layer blur, noise and texture, in list order, over everything else.
     if !casts {
         layer_effects(ctx, &mut layer, n, id, lxf);
+    }
+    if back_first && let Some(mut b) = read_backdrop(pix, back_cover.is_some()) {
+        if let Some(cover) = &back_cover {
+            crate::fx::mask_by(&mut b, cover, false);
+        }
+        ctx.composite(pix, (lx, ly), &b, op, n.blend);
     }
     // Drop shadows go under the layer, in effect-list order. A layer in a blend mode of its own
     // (Normal included) is a group: its shadows blend by their own modes among themselves, then
@@ -1253,7 +1252,9 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
             ctx.composite(pix, (lx, ly), g, op, BlendMode::Normal);
         }
     }
-    if casts {
+    if back_first {
+        layer_effects(ctx, &mut layer, n, id, lxf);
+    } else if casts {
         // The backdrop with the shadows under it, the content over it, then the layer effects.
         if let Some(b) = &read_backdrop(pix, back_cover.is_some()) {
             let back = (b, back_cover.as_ref());
@@ -1280,6 +1281,22 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     ctx.composite(pix, (lx, ly), &layer, op, n.blend);
 }
 
+/// The inner shadows of `n` if it is a group, over its `layer`: a group is no outline of its own, so
+/// they are cast from around what its layers draw together.
+fn draw_group_inner_shadows(ctx: &Ctx, layer: &mut Pixmap, n: &Node) {
+    if !matches!(n.kind, NodeKind::Group) || !n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::InnerShadow(_))) {
+        return;
+    }
+    let cover = layer.clone();
+    for e in n.effects.iter().filter(|e| e.visible) {
+        if let EffectKind::InnerShadow(s) = &e.kind
+            && let Some(sh) = shadow::inner_shadow_of(&cover, ctx.scale, s)
+        {
+            ctx.composite(layer, (0, 0), &sh, 1.0, s.blend);
+        }
+    }
+}
+
 /// `n`'s inner shadows, cast from its outline `shape`, over what `p` holds where its `size` layer
 /// lies (`at`; local → layer pixels through `lxf`), each blended by its own mode and cut by the
 /// outline, or `uncut` for what is cut as a whole (see [`Surface`]).
@@ -1304,14 +1321,19 @@ fn draw_inner_shadows(
 }
 
 /// Whether pass-through layer `n` draws straight onto the canvas after its shadows instead of as
-/// a layer: fully opaque, with no effect but drop and inner shadows (`backdrop`: it has background
-/// blur or glass) and with paints or layers inside in a blend mode of their own, which would
-/// otherwise blend only with the layer's other content.
-fn blends_through(doc: &Document, n: &Node, backdrop: bool) -> bool {
-    if n.blend != BlendMode::PassThrough || n.opacity < 0.999 || backdrop {
+/// a layer: fully opaque, with no effect but drop and inner shadows (`backdrops`: or background
+/// blur and glass, already on the canvas) and with paints or layers inside in a blend mode of
+/// their own, which would otherwise blend only with the layer's other content.
+fn blends_through(doc: &Document, n: &Node, backdrops: bool) -> bool {
+    if n.blend != BlendMode::PassThrough || n.opacity < 0.999 {
         return false;
     }
-    if !n.effects.iter().filter(|e| e.shows()).all(|e| matches!(e.kind, EffectKind::DropShadow(_) | EffectKind::InnerShadow(_))) {
+    let stays = |e: &Effect| match e.kind {
+        EffectKind::DropShadow(_) | EffectKind::InnerShadow(_) => true,
+        EffectKind::BackgroundBlur(_) | EffectKind::Glass(_) => backdrops,
+        _ => false,
+    };
+    if !n.effects.iter().filter(|e| e.shows()).all(stays) {
         return false;
     }
     content_blends(doc, n)

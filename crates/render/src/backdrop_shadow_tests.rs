@@ -77,3 +77,25 @@ fn a_shadow_showing_behind_is_seen_through_the_background_blur() {
     let (top, low) = (px(&got, 120, 50), px(&got, 120, 110));
     assert!(top[0].abs_diff(low[0]) <= 2, "a hidden shadow shows: top {top:?}, lower half {low:?}");
 }
+
+/// The system blurs what is under a layer before the layer's shadow: along the pane's lower edge
+/// the blur shows no trace of the shadow just past it, and the shadow there is all it was.
+#[test]
+fn the_system_blurs_the_backdrop_before_it_draws_the_shadow() {
+    let draw = |system: bool, blur: bool, shadow: bool| {
+        let (mut d, f) = scene(false, blur);
+        let page = d.first_page().unwrap();
+        if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+            *system_drawing = system;
+        }
+        let pane = *d.node(f).unwrap().children.last().unwrap();
+        if !shadow {
+            d.get_mut(pane).unwrap().effects.remove(0);
+        }
+        render_node(&d, f, 1.0).unwrap()
+    };
+    let trace = |system| px(&draw(system, true, false), 120, 118)[0].abs_diff(px(&draw(system, true, true), 120, 118)[0]);
+    assert!(trace(false) > 4, "elsewhere the blur takes the shadow in");
+    assert_eq!(trace(true), 0);
+    assert!(max_diff_below_pane(&draw(true, true, true), &draw(true, false, true)) <= 2);
+}
