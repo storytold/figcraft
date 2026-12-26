@@ -3929,7 +3929,8 @@ true}` works in an auto layout parent. They take no `children`. There is no focu
 image: `image.crop` and `image.cropZoom` adjust one afterwards.
 
 `overrides` changes layers inside the instance by name: `text`, `fill`, `image` (a path, or `{path |
-data, mode?}`, which replaces the layer's fills) and any other `set_properties` key. When two layers
+data, mode?}`, which replaces the layer's fills) and any other `set_properties` key. A value given
+here takes the place of a variable bound to it, as with `set_properties`. When two layers
 have the name, put the name of the layer around it first: `Header/Title`.
 
 `"as": "title"` names any layer of the tree. A later step of the same batch takes it as `{"$ref":
@@ -3966,7 +3967,9 @@ This builds a nested tree in one call and one undo step, without guessing ids or
 `{"$step": n}` refers to a step by its zero-based position instead, and works in the same places;
 the two can be mixed. Names are any non-empty string and must be unique within the batch, together with
 the names `as` gives layers inside a `node.create` step's tree, which work the same way ([A page in one
-call](#a-page-in-one-call)); `"field"` then reads that layer's part of the result.
+call](#a-page-in-one-call)); `"field"` then reads that layer's part of the result. So that every name is
+known and checked before the first step runs, a reference can't stand for a whole `node.create` layer, its
+`children` or an `as`: such a batch is refused. References among a layer's other params work as anywhere.
 
 `"field"` takes something other than the `id`: a key of the result (`{"$ref": "card", "field":
 "name"}`) or a path into it, with `/` between the parts and list items by zero-based index, the way

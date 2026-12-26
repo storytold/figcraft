@@ -36,11 +36,24 @@ pub(super) fn check_params(p: &Value, t: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether `v` is a batch reference (`{"$step": n}` or `{"$ref": name}`) not yet replaced.
+fn is_ref(v: &Value) -> bool {
+    v.get("$step").is_some() || v.get("$ref").is_some()
+}
+
 /// The names (`as`) the layers of a `node.create` tree carry, each with its layer's place in the
-/// result (`children/1/children/0`; empty for the layer itself). A name used twice is refused.
+/// result (`children/1/children/0`; empty for the layer itself). A name used twice is refused, and so
+/// is a batch reference in place of a layer or of `children`: the names in it would only be known
+/// once the steps before it ran, too late to check them against the others.
 pub(crate) fn names(p: &Value) -> Result<Vec<(String, String)>> {
     fn walk<'a>(p: &'a Value, path: String, at: String, seen: &mut HashSet<&'a str>, out: &mut Vec<(String, String)>) -> Result<()> {
         let refuse = |why: String| bad(CMD, if at.is_empty() { why } else { format!("{at}: {why}") });
+        if is_ref(p) {
+            return Err(refuse("a reference can't stand for a whole layer: write out its params, with references among them".into()));
+        }
+        if p.get("children").is_some_and(is_ref) {
+            return Err(refuse("a reference can't stand for `children`: list the layers, with references among their params".into()));
+        }
         match p.get("as") {
             None | Some(Value::Null) => {}
             Some(Value::String(name)) if !name.is_empty() => {
@@ -78,7 +91,6 @@ pub(crate) fn carries_data(p: &Value) -> bool {
 /// a layer of that type, or an instance override's `image` (a string there is a path). In a batch
 /// step not yet run, a reference to an earlier step may stand for any of them, so it counts as one.
 fn any_source(p: &Value, test: &dyn Fn(&Value) -> bool) -> bool {
-    let is_ref = |v: &Value| v.get("$step").is_some() || v.get("$ref").is_some();
     let of_type = get(p, "type").is_some_and(|t| is_ref(t) || t.as_str().is_some_and(|t| ["image", "svg"].iter().any(|x| t.eq_ignore_ascii_case(x))));
     let in_override = |o: &Value| is_ref(o) || get(o, "image").is_some_and(|i| is_ref(i) || test(i));
     is_ref(p)
@@ -265,9 +277,18 @@ fn override_layer(s: &mut Session, id: NodeId, changes: &Value) -> Result<Vec<St
         props.insert("fills".into(), json!([Paint::image(hash, mode)]));
     }
     let doc = s.doc_mut()?;
-    crate::cmd::props::apply(CMD, doc, id, &props)?;
+    apply_own(doc, id, &props)?;
     let text = doc.node(id).is_some_and(|n| n.kind.text().is_some());
     Ok(if text { crate::cmd::edit::font_warnings(doc, &[id], &props) } else { Vec::new() })
+}
+
+/// Set `props` on a layer that may come with variables bound (an instance's, from its main): a
+/// value given here takes the place of its variable, as with `node.set`.
+fn apply_own(doc: &mut Document, id: NodeId, props: &Map<String, Value>) -> Result<()> {
+    let before = crate::cmd::styles::bound_before(doc, &[id]);
+    crate::cmd::props::apply(CMD, doc, id, props)?;
+    crate::cmd::styles::detach_edited(doc, &before);
+    Ok(())
 }
 
 /// Put the new layer `id` at `x`, `y` in the parent frame's space, and at child `index`.
@@ -286,7 +307,7 @@ fn finish(s: &mut Session, id: NodeId, p: &Value, own: Map<String, Value>, warni
         props.extend(given.clone());
     }
     let ds = s.ds_mut()?;
-    crate::cmd::props::apply(CMD, ds.doc_mut(), id, &props)?;
+    apply_own(ds.doc_mut(), id, &props)?;
     if crate::params::boolean(p, "select").unwrap_or(true) {
         ds.selection = vec![id];
     }

@@ -210,3 +210,62 @@ fn a_refused_image_svg_or_instance_names_its_place_and_nothing_is_made() {
         assert_eq!((s.doc().unwrap().nodes().count(), s.doc().unwrap().images.len()), (count, images), "{msg}");
     }
 }
+
+#[test]
+fn an_override_takes_the_place_of_the_variable_bound_to_it() {
+    let mut s = Session::new();
+    s.execute("variable.createCollection", &json!({"name": "Copy", "modes": ["Default"]})).unwrap();
+    for (name, kind, value) in [("label", "string", json!("Bound")), ("wide", "number", json!(120)), ("ink", "color", json!("#00ff00"))] {
+        s.execute("variable.create", &json!({"collection": "Copy", "name": name, "type": kind, "value": value})).unwrap();
+    }
+    let main = json!({"type": "component", "name": "Button", "width": 80, "height": 40, "children": [
+        {"type": "text", "as": "label", "name": "Label", "text": "Go"}
+    ]});
+    let made = s.execute("node.create", &main).unwrap();
+    let (button, label) = (id(&made["id"]), id(&made["named"]["label"]));
+    for (layer, field, variable) in [(label, "characters", "label"), (label, "fill", "ink"), (button, "width", "wide")] {
+        s.execute("variable.bind", &json!({"ids": [layer], "field": field, "variable": variable})).unwrap();
+    }
+    let page = json!({"type": "frame", "width": 600, "height": 200, "children": [
+        {"type": "instance", "as": "own", "component": button, "width": 200, "overrides": {"Label": {"text": "Book now", "fill": "#ff0000"}}},
+        {"type": "instance", "as": "plain", "component": button}
+    ]});
+    let made = s.execute("node.create", &page).unwrap();
+    let (own, plain) = (id(&made["named"]["own"]), id(&made["named"]["plain"]));
+    let shown = |s: &Session, root| {
+        let doc = s.doc().unwrap();
+        let label = doc.subtree(root).into_iter().filter_map(|i| doc.node(i)).find(|n| n.name == "Label").unwrap();
+        (texts(s, root).concat(), label.fills[0].solid_color().unwrap().to_hex(), doc.node(root).unwrap().width)
+    };
+    let mine = ("Book now".to_string(), "FF0000".to_string(), 200.0);
+    let bound = |text: &str| (text.to_string(), "00FF00".to_string(), 120.0);
+    assert_eq!((shown(&s, own), shown(&s, plain)), (mine.clone(), bound("Bound")));
+    // Neither an edit of the main component nor one of the variable brings the variable's text back.
+    s.execute("node.set", &json!({"ids": [label], "props": {"fontSize": 20}})).unwrap();
+    s.execute("node.create", &json!({"type": "rectangle", "parent": button, "width": 5, "height": 5})).unwrap();
+    assert_eq!((shown(&s, own), shown(&s, plain)), (mine.clone(), bound("Bound")));
+    s.execute("variable.set", &json!({"variable": "label", "value": "Changed"})).unwrap();
+    assert_eq!((shown(&s, own), shown(&s, plain)), (mine, bound("Changed")));
+}
+
+#[test]
+fn a_reference_that_could_bring_names_is_refused_before_any_step_runs() {
+    let mut s = Session::new();
+    let count = s.doc().unwrap().nodes().count();
+    let tree = json!({"$step": 0, "field": "tree"});
+    for (params, why) in [
+        (tree.clone(), "can't stand for a whole layer"),
+        (json!({"type": "frame", "children": tree}), "can't stand for `children`"),
+        (json!({"type": "frame", "children": [{"type": "frame", "children": [tree]}]}), "children[0].children[0]: a reference can't stand"),
+        (json!({"type": "frame", "children": [{"type": "text", "as": {"$ref": "title"}}]}), "children[0]: `as` must be a name"),
+    ] {
+        // The first step has a name the tree could bring a second time.
+        let steps = [step("node.create", Some("title"), json!({"type": "frame"})), step("node.create", None, params)];
+        let e = s.batch("names", &steps).unwrap_err().to_string();
+        assert!(e.contains("step 1") && e.contains(why), "{e}");
+        // Going on after a failed step would keep the first one, had it run.
+        let e = s.batch_continue("names", &steps).unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+        assert_eq!(s.doc().unwrap().nodes().count(), count);
+    }
+}
