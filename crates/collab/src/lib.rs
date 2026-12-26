@@ -32,6 +32,7 @@ pub mod frac;
 mod heap;
 mod history;
 pub mod merge;
+mod merge_text;
 pub mod message;
 pub mod replica;
 pub mod server;
@@ -172,6 +173,8 @@ mod keyed_list_tests;
 mod merge_list_tests;
 #[cfg(test)]
 mod merge_tests;
+#[cfg(test)]
+mod merge_text_tests;
 #[cfg(test)]
 mod owned_tests;
 #[cfg(test)]
