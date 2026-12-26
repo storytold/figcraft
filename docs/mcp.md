@@ -1147,7 +1147,8 @@ letter spacing set in pixels.
   from `minSize` (default 8) to `maxSize` (default: no limit). Without `height` the box is as tall as the text, so
   `maxLines` or `maxSize` has to limit it. `maxSize` alone lets a text grow in the box it has.
 - **Shrink only:** without `width`, `height` and `maxSize` text never grows: it goes down to `minSize` (default 60%
-  of the current size, with `same` of the smallest), and text that already fits keeps its exact size.
+  of the current size, with `same` of the smallest), and text that already fits keeps its exact size. Text that
+  is smaller than `minSize` already keeps its size too, with a warning.
 - **One size for several texts:** `same: true` gives all `ids` the largest size at which each of them fits, so card
   headlines match. A `minSize` you give holds for all of them, so a call that would need a smaller size is refused.
 - **Orphans:** with `orphans: true` (the default when only shrinking) a one-word last line is avoided by shrinking up
@@ -1156,7 +1157,8 @@ letter spacing set in pixels.
 
 Returns `{fitted: [{id, fontSize, lines, width, height, fits, orphan}], warnings?}`; `width` and `height` are the drawn
 text's, justified lines at their full width. A layer's own line limit counts like `maxLines`, and in an auto layout parent the
-layer's min and max sizes count. No style of a text goes below 1 px, so that they keep their proportions. A text that doesn't fit even at `minSize` gets `minSize`, `fits: false` and a warning with its name and the
+layer's min and max sizes count. Text that fills such a parent is fitted to the height its siblings leave it once they
+have their new sizes. No style of a text goes below 1 px, so that they keep their proportions. A text that doesn't fit even at `minSize` gets `minSize`, `fits: false` and a warning with its name and the
 reason. Text on a path is refused.
 
 `node.create` and `text.create` take the same as `fit` (`true` or `{minSize?, maxSize?, maxLines?, orphans?}`), also

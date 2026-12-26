@@ -28,7 +28,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "text.fit",
             "Fit text to its box",
-            "{ids? (text layers; default the selection), width?, height? (px: give the text this box first; without height it is as tall as its text), minSize? (smallest font size, px; default 60% of the current, with same of the smallest, or 8 when it may grow), maxSize? (largest font size, px; default the current, or no limit with width or height), maxLines? (default: the layer's own line limit, else only the box height), orphans? (avoid a one-word last line; default true, or false when it may grow), same? (true: one size for all the texts, the largest at which each fits)}  the largest font size at which the text fits and no word is broken. Only shrinks, unless width, height or maxSize is given: then it may grow. Without width the text needs a fixed width (fixed or auto-height text)  → {fitted: [{id, fontSize, lines, width, height (of the drawn text), fits, orphan}], warnings? (which text doesn't fit at minSize, and why)}",
+            "{ids? (text layers; default the selection), width?, height? (px: give the text this box first; without height it is as tall as its text), minSize? (smallest font size, px; default 60% of the current, with same of the smallest, or 8 when it may grow), maxSize? (largest font size, px; default the current, or no limit with width or height), maxLines? (default: the layer's own line limit, else only the box height), orphans? (avoid a one-word last line; default true, or false when it may grow), same? (true: one size for all the texts, the largest at which each fits)}  the largest font size at which the text fits and no word is broken. Only shrinks, unless width, height or maxSize is given: then it may grow. Without width the text needs a fixed width (fixed or auto-height text)  → {fitted: [{id, fontSize, lines, width, height (of the drawn text), fits, orphan}], warnings? (which text doesn't fit at minSize, and why; which is smaller than minSize already and may not grow)}",
             true,
             fit
         ),
@@ -195,6 +195,10 @@ struct Job {
     /// What no other text it shares a size with may take it below: the size the call names, or the
     /// one that keeps its smallest style at 1 px.
     floor: f64,
+    /// The smallest size the call names, when the text is smaller already and may not grow.
+    under: Option<f64>,
+    /// Its height is what its siblings leave of their auto layout parent.
+    fills: bool,
 }
 
 impl Job {
@@ -212,6 +216,7 @@ impl Job {
         let own = (t.truncates() && t.max_lines > 0).then_some(t.max_lines as usize);
         let lines = o.lines.into_iter().chain(own).min();
         let (width, height) = committed_box(doc, n);
+        let fills = boxed && n.child_layout.sizing_v == Sizing::Fill && placed_by_parent(doc, n);
         let limits = Limits { width, height: if boxed { height } else { most_height(doc, n) }, lines };
         let size = t.style.font_size.max(1.0);
         let (min, max) = o.range(size);
@@ -235,7 +240,7 @@ impl Job {
         if o.grow && o.max.is_none() && limits.lines.is_none() && limits.height.is_infinite() {
             return Err(bad(cmd, format!("nothing limits the size of {id}: pass `height`, `maxLines` or `maxSize`")));
         }
-        Ok(Self { id, text: TextData::clone(t), limits, min, max, floor })
+        Ok(Self { id, text: TextData::clone(t), limits, min, max, floor, under: o.min.filter(|m| !o.grow && *m > max), fills })
     }
 
     /// Nothing to read: fits at any size.
@@ -249,7 +254,7 @@ impl Job {
 /// far as the floor and the ceiling allow. An error when one text's ceiling is below what another
 /// may shrink to.
 fn largest(cmd: &str, jobs: &[Job]) -> Result<f64> {
-    let max = jobs.iter().map(|j| j.max).fold(MAX_SIZE, f64::min);
+    let (min, max) = shared_range(jobs);
     let floor = jobs.iter().map(|j| j.floor).fold(1.0, f64::max);
     if floor > max && jobs.iter().any(|j| j.text.style.font_size > max) {
         let held = jobs.iter().find(|j| j.max <= max).map_or(NodeId(0), |j| j.id);
@@ -262,7 +267,6 @@ fn largest(cmd: &str, jobs: &[Job]) -> Result<f64> {
             ),
         ));
     }
-    let min = jobs.iter().map(|j| j.min).fold(MAX_SIZE, f64::min).max(floor).min(max);
     if jobs.iter().all(Job::blank) {
         return Ok(jobs.iter().map(|j| j.text.style.font_size).fold(MAX_SIZE, f64::min).max(min).min(max));
     }
@@ -278,6 +282,13 @@ fn largest(cmd: &str, jobs: &[Job]) -> Result<f64> {
         return Ok(largest_uneven(&jobs, lo, hi, &at).map_or(min, at));
     }
     Ok(if fits(min) { at(last_true(lo, hi, |t| fits(at(t)))) } else { min })
+}
+
+/// The smallest and the largest size to try for `jobs` that share one.
+fn shared_range(jobs: &[Job]) -> (f64, f64) {
+    let max = jobs.iter().map(|j| j.max).fold(MAX_SIZE, f64::min);
+    let floor = jobs.iter().map(|j| j.floor).fold(1.0, f64::max);
+    (jobs.iter().map(|j| j.min).fold(MAX_SIZE, f64::min).max(floor).min(max), max)
 }
 
 /// The last of `lo..hi` for which `holds`, which is true at `lo` and, once false, stays false.
@@ -308,7 +319,8 @@ fn largest_uneven(jobs: &[&Job], lo: u32, hi: u32, size: &dyn Fn(u32) -> f64) ->
     let possible = |t: u32| {
         jobs.iter().zip(&thinnest).all(|(j, thin)| {
             let m = measure(&resized(&j.text, size(t)), j.limits.width);
-            let least = m.lines.saturating_sub(1) as f64 * thin * size(t);
+            // A line worked out from the font rounds to whole pixels, down by up to half of one.
+            let least = m.lines.saturating_sub(1) as f64 * (thin * size(t) - 0.5).max(0.0);
             let flat = Measured { height: least, ..m };
             j.limits.exceeded(&flat).is_none()
         })
@@ -359,19 +371,22 @@ fn largest_uneven(jobs: &[&Job], lo: u32, hi: u32, size: &dyn Fn(u32) -> f64) ->
     }
 }
 
-/// The height of the lowest line any style of `t` makes, as a share of the text's own size, less a
-/// little for sizes that round.
+/// The height of the lowest line any style of `t` makes, before it rounds to whole pixels, as a share
+/// of the text's own size, less a little for sizes that round.
 fn thinnest_line(t: &TextData) -> f64 {
     let line = |style: &TextStyle| {
-        let one = TextData { characters: "x".into(), style: style.clone(), ..Default::default() };
-        figcraft_text::layout(&one, None, None).lines.first().map_or(0.0, |l| l.height)
+        // So large that rounding hardly counts.
+        const LARGE: f64 = 1000.0;
+        let one = resized(&TextData { characters: "x".into(), style: style.clone(), ..Default::default() }, LARGE);
+        figcraft_text::layout(&one, None, None).lines.first().map_or(0.0, |l| l.height) * style.font_size.max(1.0) / LARGE
     };
     let least = t.runs.iter().map(|r| line(&r.style)).fold(line(&t.style), f64::min);
     0.9 * least / t.style.font_size.max(1.0)
 }
 
 /// Up to 8% smaller than `size` (not below the floor) may pull a word down to an orphaned last
-/// line. The size, and whether an orphan is left (to be kept together with a no-break space).
+/// line. Only sizes that fit count: with lines of different heights a smaller one may not. The size,
+/// and whether an orphan is left (to be kept together with a no-break space).
 fn avoid_orphan(job: &Job, size: f64) -> (f64, bool) {
     let orphan = |size: f64| measure(&resized(&job.text, size), job.limits.width).orphan;
     let (mut at, mut left) = (size, orphan(size));
@@ -380,7 +395,9 @@ fn avoid_orphan(job: &Job, size: f64) -> (f64, bool) {
         if !left || smaller < job.min {
             break;
         }
-        (at, left) = (smaller, orphan(smaller));
+        if job.limits.fits(&resized(&job.text, smaller)) {
+            (at, left) = (smaller, orphan(smaller));
+        }
     }
     (at, left)
 }
@@ -408,7 +425,7 @@ fn fit_together(cmd: &str, doc: &mut Document, jobs: Vec<Job>, orphans: bool) ->
     let mut out = Vec::with_capacity(jobs.len());
     for job in jobs {
         let blank = job.blank();
-        let Job { id, text, limits, .. } = job;
+        let Job { id, text, limits, under, .. } = job;
         let mut t = resized(&text, size);
         if orphaned && measure(&t, limits.width).orphan {
             keep_together(&mut t, &limits);
@@ -419,8 +436,16 @@ fn fit_together(cmd: &str, doc: &mut Document, jobs: Vec<Job>, orphans: bool) ->
         // What shows of it: a line limit or a truncating box may cut text that doesn't fit.
         let drawn = figcraft_text::layout(&t, Some(limits.width), limits.height.is_finite().then_some(limits.height));
         let n = doc.get_mut(id)?;
-        let warning =
-            why.as_ref().map(|why| format!("text \"{}\" ({id}) does not fit at {} px, the smallest size allowed: {why}", n.name.trim(), px(size)));
+        let warning = match (&why, under.filter(|_| !blank)) {
+            (None, None) => None,
+            (Some(why), None) => Some(format!("text \"{}\" ({id}) does not fit at {} px, the smallest size allowed: {why}", n.name.trim(), px(size))),
+            (why, Some(min)) => Some(format!(
+                "text \"{}\" ({id}) is {} px, smaller than `minSize` ({min}){}; pass `width`, `height` or `maxSize` to let it grow",
+                n.name.trim(),
+                px(size),
+                why.as_ref().map_or(String::new(), |why| format!(", and does not fit: {why}")),
+            )),
+        };
         out.push((
             json!({"id": id.0, "fontSize": px(t.style.font_size), "lines": m.lines, "width": hundredth(drawn.drawn_width()), "height": hundredth(drawn.height), "fits": why.is_none(), "orphan": orphans && m.orphan}),
             warning,
@@ -428,6 +453,65 @@ fn fit_together(cmd: &str, doc: &mut Document, jobs: Vec<Job>, orphans: bool) ->
         n.kind = NodeKind::Text(t.into());
     }
     Ok(out)
+}
+
+/// What a command starts from, to see what the layout makes of its edits before it ends.
+struct Start {
+    doc: Document,
+    bound: Vec<std::sync::Arc<Node>>,
+}
+
+impl Start {
+    /// Give the texts of `jobs` that fill their parent's height the box they have once `doc`, edited
+    /// since, is laid out.
+    fn settle_boxes(&self, doc: &Document, jobs: &mut [Job]) {
+        let mut laid_out = doc.clone();
+        crate::cmd::styles::detach_edited(&mut laid_out, &self.bound);
+        crate::normalize(&mut laid_out, &self.doc);
+        for job in jobs.iter_mut().filter(|j| j.fills) {
+            if let Some(n) = laid_out.node(job.id) {
+                (job.limits.width, job.limits.height) = committed_box(&laid_out, n);
+            }
+        }
+    }
+
+    /// Hold `jobs`, which share a size, to the largest at which each fits the box the layout leaves
+    /// it: a text that fills its parent has less room the larger its siblings get.
+    fn settle_shared(&self, cmd: &str, doc: &Document, jobs: &mut [Job]) -> Result<()> {
+        // At most what suits them with all the height there is.
+        for job in jobs.iter_mut().filter(|j| j.fills) {
+            job.limits.height = f64::INFINITY;
+        }
+        let most = largest(cmd, jobs)?;
+        let (min, _) = shared_range(jobs);
+        let mut fits = |size: f64| -> Result<bool> {
+            let mut sized = doc.clone();
+            for job in jobs.iter() {
+                sized.get_mut(job.id)?.kind = NodeKind::Text(resized(&job.text, size).into());
+            }
+            self.settle_boxes(&sized, jobs);
+            Ok(jobs.iter().all(|j| j.blank() || j.limits.fits(&resized(&j.text, size))))
+        };
+        // In tenths, as in `largest`.
+        let (mut lo, mut hi) = ((min * 10.0).floor() as u32, (most * 10.0).ceil() as u32);
+        let mut size = most;
+        if !fits(most)? {
+            size = min;
+            if fits(min)? {
+                while hi - lo > 1 {
+                    let mid = lo.midpoint(hi);
+                    if fits((f64::from(mid) / 10.0).max(min))? { lo = mid } else { hi = mid }
+                }
+                size = (f64::from(lo) / 10.0).max(min);
+            }
+            fits(size)?;
+        }
+        for job in jobs {
+            job.max = size;
+            job.min = job.min.min(size);
+        }
+        Ok(())
+    }
 }
 
 /// Give text `id` a box `width` wide and, when given, `height` tall (else as tall as its lines).
@@ -481,23 +565,46 @@ fn fit(s: &mut Session, p: &Value) -> Result<Value> {
     let boxed = width.is_some() || height.is_some();
     let options = Options::read(CMD, p, boxed)?;
     let doc = s.doc_mut()?;
-    let bound = crate::cmd::styles::bound_before(doc, &ids);
+    let start = Start { doc: doc.clone(), bound: crate::cmd::styles::bound_before(doc, &ids) };
     if boxed {
         for id in &ids {
             set_box(CMD, doc, *id, width, height)?;
         }
     }
     let jobs = ids.iter().map(|id| Job::new(CMD, doc, *id, &options)).collect::<Result<Vec<_>>>()?;
-    let groups = if boolean(p, "same") == Some(true) { vec![jobs] } else { jobs.into_iter().map(|j| vec![j]).collect() };
-    let (mut fitted, mut warnings) = (Vec::new(), Vec::new());
-    for group in groups {
-        for (entry, warning) in fit_together(CMD, doc, group, options.orphans)? {
-            fitted.push(entry);
-            warnings.extend(warning);
+    let results = if jobs.len() > 1 && boolean(p, "same") == Some(true) {
+        let mut jobs = jobs;
+        if jobs.iter().any(|j| j.fills) {
+            start.settle_shared(CMD, doc, &mut jobs)?;
         }
+        fit_together(CMD, doc, jobs, options.orphans)?
+    } else {
+        // Texts that fill what the others leave come last, in the box they then have.
+        let (last, first): (Vec<_>, Vec<_>) = jobs.into_iter().partition(|j| j.fills);
+        let mut results = std::collections::HashMap::new();
+        let mut fit_each = |doc: &mut Document, jobs: Vec<Job>| -> Result<()> {
+            for job in jobs {
+                let id = job.id;
+                results.extend(fit_together(CMD, doc, vec![job], options.orphans)?.into_iter().map(|r| (id, r)));
+            }
+            Ok(())
+        };
+        let mut last = last;
+        let changed = !first.is_empty();
+        fit_each(doc, first)?;
+        if changed && !last.is_empty() {
+            start.settle_boxes(doc, &mut last);
+        }
+        fit_each(doc, last)?;
+        ids.iter().filter_map(|id| results.remove(id)).collect()
+    };
+    let (mut fitted, mut warnings) = (Vec::new(), Vec::new());
+    for (entry, warning) in results {
+        fitted.push(entry);
+        warnings.extend(warning);
     }
     // A size bound to a variable would take the variable's value back.
-    crate::cmd::styles::detach_edited(doc, &bound);
+    crate::cmd::styles::detach_edited(doc, &start.bound);
     let mut out = json!({"fitted": fitted});
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings);

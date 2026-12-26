@@ -429,6 +429,81 @@ fn a_shared_size_keeps_the_smallest_size_asked_for() {
     assert_eq!((size(&s, large), size(&s, small)), (20.0, 20.0));
 }
 
+/// Without leave to grow, a text smaller than `minSize` keeps its size, and the call says so.
+#[test]
+fn text_already_under_the_smallest_size_is_warned_about() {
+    let mut s = Session::new();
+    let (a, b) = (made(&mut s, "Rye", json!({"fontSize": 20})), made(&mut s, "Oat", json!({"fontSize": 20})));
+    for t in [a, b] {
+        ex(&mut s, "node.set", json!({"id": t, "props": {"width": 300, "textAutoResize": "height"}}));
+    }
+    let r = ex(&mut s, "text.fit", json!({"ids": [a, b], "same": true, "minSize": 30}));
+    assert_eq!((size(&s, a), size(&s, b)), (20.0, 20.0));
+    let warnings = r["warnings"].as_array().unwrap();
+    assert!(warnings.len() == 2 && warnings.iter().all(|w| w.to_string().contains("smaller than `minSize` (30)")), "{r}");
+    ex(&mut s, "node.set", json!({"id": a, "props": {"width": 5}}));
+    let r = ex(&mut s, "text.fit", json!({"ids": [a], "minSize": 30}));
+    assert_eq!(entry(&r)["fits"], false, "{r}");
+    assert!(r["warnings"].to_string().contains("does not fit") && !r["warnings"].to_string().contains("smallest size allowed"), "{r}");
+}
+
+/// Line heights round to whole pixels, so many small lines can take less than their sizes suggest.
+#[test]
+fn rounded_line_heights_do_not_rule_out_a_size_that_fits() {
+    let mut s = Session::new();
+    let t = made(&mut s, &["a"; 20].join("\n"), json!({"fontSize": 2.5, "lineHeight": "100%"}));
+    ex(&mut s, "text.style", json!({"id": t, "start": 0, "end": 1, "fontSize": 2.6}));
+    let r = ex(&mut s, "text.fit", json!({"ids": [t], "width": 500, "height": 20, "minSize": 1}));
+    assert!(entry(&r)["fits"] == true && size(&s, t) > 1.2, "{r}");
+}
+
+/// A smaller size without the orphan can put tall words on two lines, and no longer fit.
+#[test]
+fn an_orphan_is_not_avoided_at_a_size_that_does_not_fit() {
+    let mut s = Session::new();
+    let t = made(&mut s, "aaaa aa aa aa", json!({"fontSize": 100, "lineHeight": "100%"}));
+    ex(&mut s, "text.style", json!({"id": t, "start": 5, "end": 10, "lineHeight": "300%"}));
+    let r = ex(&mut s, "text.measure", json!({"text": "aaaa aa", "props": {"fontSize": 100}}));
+    // Just too large for "aaaa aa" on one line: "aaaa", the tall "aa aa", then "aa" alone.
+    let large = (200.0 / (r["width"].as_f64().unwrap() / 100.0) * 1.03 * 10.0).round() / 10.0;
+    let fit = json!({"ids": [t], "width": 200, "height": large * 5.1, "maxSize": large, "orphans": true});
+    let r = ex(&mut s, "text.fit", fit);
+    assert_eq!((entry(&r)["fits"].as_bool(), entry(&r)["lines"].as_u64()), (Some(true), Some(3)), "{r}");
+}
+
+/// A text that fills its parent is fitted to the height its siblings leave at their new sizes.
+#[test]
+fn text_that_fills_its_parent_fits_what_its_siblings_leave() {
+    figcraft_text::scan_system_fonts();
+    for same in [false, true] {
+        let mut s = Session::new();
+        let r = ex(
+            &mut s,
+            "node.create",
+            json!({"type": "frame", "width": 1000, "height": 400, "props": {"layout": "vertical"}, "children": [
+                {"type": "text", "text": "x", "width": 900, "height": 100, "props": {"fontSize": 10, "lineHeight": "100%"}},
+                {"type": "text", "text": "a\nb\nc", "width": 900, "props": {"fontSize": 10, "lineHeight": "100%"}}
+            ]}),
+        );
+        let (fills, sibling) = (idv(&r["children"][0]), idv(&r["children"][1]));
+        ex(&mut s, "node.set", json!({"id": fills, "props": {"sizingV": "fill"}}));
+        let height = |s: &Session, id: NodeId| s.doc().unwrap().node(id).unwrap().height;
+        assert_eq!((height(&s, fills), height(&s, sibling)), (370.0, 30.0));
+
+        let r = ex(&mut s, "text.fit", json!({"ids": [fills, sibling], "maxSize": 110, "same": same}));
+        let entries = r["fitted"].as_array().unwrap();
+        assert_eq!(entries.iter().map(idv).collect::<Vec<_>>(), [fills, sibling], "{r}");
+        assert!(entries.iter().all(|e| e["fits"] == true), "{r}");
+        assert!(entries[0]["height"].as_f64().unwrap() <= height(&s, fills) + 0.5, "{r}");
+        if same {
+            assert!(size(&s, fills) == size(&s, sibling) && (98.0..=101.0).contains(&size(&s, fills)), "{r}");
+        } else {
+            assert_eq!(size(&s, sibling), 110.0, "{r}");
+            assert!((68.0..=71.0).contains(&size(&s, fills)), "{r}");
+        }
+    }
+}
+
 /// No style stops at 1 px while the others go on shrinking.
 #[test]
 fn the_smallest_style_keeps_its_proportion() {
