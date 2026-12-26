@@ -857,6 +857,21 @@ fn a_fill_hidden_from_exports_is_written_with_a_warning() {
 }
 
 #[test]
+fn a_shadow_cast_from_the_outline_is_written_with_a_warning() {
+    let mut doc = Document::new("t");
+    let page = doc.first_page().unwrap();
+    let r = doc.create(page, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let mut warns = |from_outline, visible| {
+        let s = figcraft_doc::Shadow { from_outline, ..Default::default() };
+        doc.get_mut(r).unwrap().effects = vec![figcraft_doc::Effect { kind: figcraft_doc::EffectKind::DropShadow(s), visible }];
+        export(&doc, None).unwrap().1.iter().any(|w| w.contains("cast from a layer's outline"))
+    };
+    assert!(warns(true, true));
+    assert!(!warns(false, true), "an ordinary shadow is no loss");
+    assert!(!warns(true, false), "nor is a hidden one");
+}
+
+#[test]
 fn a_shader_effect_is_left_out_with_a_warning_and_the_others_kept() {
     let mut doc = Document::new("t");
     let page = doc.first_page().unwrap();

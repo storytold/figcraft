@@ -37,10 +37,19 @@ pub fn silhouette(doc: &Document, n: &Node) -> Option<Vec<Outline>> {
 
 /// The outline that casts a node's shadows marked [`Shadow::from_outline`], in local space: that of
 /// its visible fills, however translucent, and its stroke area, whatever its children paint. `None`
-/// for layers with none (groups, frames that show no fill or stroke) or with only images or
-/// patterns for fills: those cast from their pixels.
+/// for layers with none (groups, frames that show no fill or stroke), with only images or patterns
+/// for fills, or with colour glyphs (emoji), whose ink isn't their outline: those cast from their
+/// pixels.
 pub fn solid_outline(doc: &Document, n: &Node) -> Option<Vec<Outline>> {
-    drop_shadows(n).any(|s| s.from_outline).then(|| outlines_with(doc, n, |f| f.visible && f.opacity > 0.0, true)).flatten()
+    if !drop_shadows(n).any(|s| s.from_outline) || has_color_glyphs(n) {
+        return None;
+    }
+    outlines_with(doc, n, |f| f.visible && f.opacity > 0.0, true)
+}
+
+/// Whether `n` is a text with a glyph that carries its own colours (emoji).
+fn has_color_glyphs(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Text(_)) && figcraft_text::layout_node(n).is_some_and(|(l, _)| l.glyphs.iter().any(|g| g.color(1.0).is_some()))
 }
 
 /// `outlines` as one; `None` where they are too complex for that.

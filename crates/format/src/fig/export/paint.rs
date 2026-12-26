@@ -229,6 +229,9 @@ impl<'d> Exporter<'d> {
         match &x.kind {
             EffectKind::DropShadow(sh) | EffectKind::InnerShadow(sh) => {
                 let ty = if matches!(x.kind, EffectKind::DropShadow(_)) { "DROP_SHADOW" } else { "INNER_SHADOW" };
+                if sh.from_outline && x.visible && ty == "DROP_SHADOW" {
+                    self.warn("shadows cast from a layer's outline were written as ordinary ones, cast from what the layer paints");
+                }
                 f.extend([
                     ("type", e(ty)),
                     ("color", color(sh.color)),
