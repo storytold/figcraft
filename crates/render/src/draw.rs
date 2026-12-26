@@ -932,7 +932,7 @@ fn shadows_hidden(n: &Node, xf: Affine, size: (u32, u32)) -> bool {
     (n.kind.is_frame_like() || matches!(n.kind, NodeKind::Rectangle))
         && n.corners.style.is_round()
         && n.fills.iter().any(|f| f.visible)
-        && clip_covers(n, xf, size)
+        && clip_covers(n, xf, size, false)
 }
 
 /// The outlines the drop shadows of `n` are cast from in a render (`lod`: one that draws small
@@ -1833,7 +1833,7 @@ fn draw_children_clipped(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, dept
     let Some(ir) = int_rect(dev, (pw, ph)) else { return };
     // A clip that takes in the whole pixmap cuts nothing off here (a frame larger than the view,
     // or than the band or patch of it being drawn): the children draw as they are.
-    if clip_covers(n, xf, (pw, ph)) {
+    if clip_covers(n, xf, (pw, ph), ctx.system_edges) {
         draw_children(ctx, pix, n, xf, depth);
         return;
     }
@@ -1913,8 +1913,9 @@ fn on_whole_pixels(r: Rect, size: (u32, u32)) -> bool {
 
 /// Whether the box of frame `n` (its rounded corners cut off), drawn at `xf`, takes in every
 /// pixel of a `size` pixmap: its clip then cuts nothing there. Errs towards `false`: smoothed,
-/// chamfered and concave corners count as cut off square.
-pub(crate) fn clip_covers(n: &Node, xf: Affine, size: (u32, u32)) -> bool {
+/// chamfered and concave corners count as cut off square, and so do round ones drawn in straight
+/// `pieces`, which lie inside their arc ([`crate::system_curves`]).
+pub(crate) fn clip_covers(n: &Node, xf: Affine, size: (u32, u32), pieces: bool) -> bool {
     #[cfg(test)]
     if NO_COVER_SHORTCUTS.with(std::cell::Cell::get) {
         return false;
@@ -1938,7 +1939,7 @@ pub(crate) fn clip_covers(n: &Node, xf: Affine, size: (u32, u32)) -> bool {
             let (dx, dy) = ((p.x - cx).abs(), (p.y - cy).abs());
             let zone = r * (1.0 + smooth);
             // Outside the corner's square, or (a round corner) within its arc.
-            dx >= zone || dy >= zone || (smooth == 0.0 && (r - dx).powi(2) + (r - dy).powi(2) <= r * r)
+            dx >= zone || dy >= zone || (smooth == 0.0 && !pieces && (r - dx).powi(2) + (r - dy).powi(2) <= r * r)
         })
     };
     let inv = xf.inverse();

@@ -91,7 +91,7 @@ fn a_pixmap_in_a_round_corner_is_not_taken_in() {
     let page = d.first_page().unwrap();
     let f = d.create(page, NodeKind::Frame, "F", 0.0, 0.0, 200.0, 100.0).unwrap();
     d.get_mut(f).unwrap().corners.radii = [40.0, 0.0, 0.0, 0.0];
-    let at = |d: &Document, x: f64, y: f64| clip_covers(d.node(f).unwrap(), Affine::translate((-x, -y)), (10, 10));
+    let at = |d: &Document, x: f64, y: f64| clip_covers(d.node(f).unwrap(), Affine::translate((-x, -y)), (10, 10), false);
     assert!(at(&d, 100.0, 40.0), "the middle");
     assert!(at(&d, 190.0, 0.0), "a square corner, up to the edges");
     assert!(!at(&d, 195.0, 0.0), "across the right edge");
@@ -135,5 +135,29 @@ fn a_view_in_a_corner_a_chamfer_cuts_off_shows_nothing_of_the_frame() {
         let (new, old) = both(&d, page, &v);
         assert_eq!(new.data(), old.data(), "{style:?}");
         assert_eq!(new.data().get(..4), Some(&[255u8, 255, 255, 255][..]), "{style:?}: the page shows");
+    }
+}
+
+/// A round corner the system draws is cut in straight pieces inside the arc: small patches of an
+/// export between the two are cut as the whole is.
+#[test]
+fn a_patch_at_a_corner_drawn_in_pieces_is_cut_as_the_whole_is() {
+    let mut d = Document::new("pieces");
+    let page = d.first_page().unwrap();
+    if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+        *system_drawing = true;
+    }
+    let f = d.create(page, NodeKind::Frame, "F", 0.0, 0.0, 80.0, 80.0).unwrap();
+    d.get_mut(f).unwrap().corners.radii = [30.0; 4];
+    let c = d.create(f, NodeKind::Rectangle, "C", 0.0, 0.0, 80.0, 80.0).unwrap();
+    d.get_mut(c).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+    let draw = |x: u32, y: u32, side: u32| {
+        let v = View { origin: (f64::from(x), f64::from(y)), scale: 1.0, width: side, height: side };
+        render_view_single(&d, page, &v, &white()).unwrap()
+    };
+    let whole = draw(0, 0, 30);
+    for (x, y) in (0..30).flat_map(|y| (0..30).map(move |x| (x, y))) {
+        let (one, all) = (draw(x, y, 1).pixel(0, 0).unwrap().red(), whole.pixel(x, y).unwrap().red());
+        assert!(one.abs_diff(all) <= 1, "({x}, {y}): {one}, not {all}");
     }
 }
