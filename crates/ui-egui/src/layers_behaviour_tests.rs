@@ -1100,6 +1100,32 @@ fn icon_of(u: &mut Ui, id: NodeId) -> Pos2 {
     Pos2::new(left.expect("the row has a left edge") + 34.0, y)
 }
 
+#[test]
+fn the_layer_outline_follows_individual_rectangle_corners_and_undo() {
+    let (mut u, [_, _, _, layer]) = four();
+    let at = icon_of(&mut u, layer);
+    // Compare the painted outline with its own top corners, independent of the icon size.
+    let gaps = |u: &mut Ui| {
+        let out = u.frame_output(vec![Event::PointerGone]);
+        let points = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Path(p) if p.closed && egui::Rect::from_points(&p.points).contains(at) => Some(&p.points),
+                _ => None,
+            })
+            .expect("rectangle mark in the layer row");
+        let bounds = egui::Rect::from_points(points);
+        [bounds.left_top(), bounds.right_top()].map(|corner| points.iter().map(|p| p.distance(corner)).fold(f32::INFINITY, f32::min))
+    };
+    let before = gaps(&mut u);
+    u.app.session.execute("node.set", &json!({"id": layer, "props": {"topLeftRadius": 10}})).unwrap();
+    let [left, right] = gaps(&mut u);
+    assert!(left > right, "only the top left corner should recede");
+    u.app.session.undo().unwrap();
+    assert_eq!(gaps(&mut u), before);
+}
+
 /// Measured in Figma's web app, 2026-11-12: a double-click on a layer's icon zooms the canvas to
 /// the layer and starts no rename (a double-click on the name renames, as before).
 #[test]
