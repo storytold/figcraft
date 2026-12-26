@@ -598,3 +598,22 @@ fn stretching_stacks_fill_items_across() {
     assert_eq!(sizing("Stretch", "Fixed"), LayoutSizing::Fill);
     assert_eq!(sizing("Stretch", "Hug"), LayoutSizing::Fill);
 }
+
+/// A hidden item of a stack takes no place in it, unless it says it keeps it: that one is there
+/// with nothing to see.
+#[test]
+fn a_hidden_item_can_keep_its_place_in_a_stack() {
+    let hidden = |id: &str, x: f64, keeps: bool| {
+        let mut l = with(rect(id, x, 0.0, 20.0, 20.0), "isVisible", json!(false));
+        l["flexItem"] = json!({"_class": "MSImmutableFlexItem", "preserveSpaceWhenHidden": keeps});
+        l
+    };
+    let items = vec![hidden("Kept", 0.0, true), hidden("Gone", 0.0, false), rect("Shown", 20.0, 0.0, 20.0, 20.0)];
+    let row = stack(frame_group("Row", 0.0, 0.0, 40.0, 20.0, items), 0, 0, 0, 0.0, [0.0; 4]);
+    let z = sketch_zip("2026.1", 190, document(&["P"]), &[page("P", "Page", vec![row])], &[]);
+    let (doc, _) = import(&z, "f").unwrap();
+    let named = |name: &str| doc.nodes().find(|n| n.name == name).unwrap();
+    assert_eq!((named("Kept").visible, named("Kept").opacity), (true, 0.0));
+    assert!(!named("Gone").visible);
+    assert_eq!(named("Shown").opacity, 1.0);
+}
