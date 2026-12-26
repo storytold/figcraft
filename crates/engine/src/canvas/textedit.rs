@@ -764,16 +764,17 @@ fn reading_order(doc: &Document, ids: Vec<NodeId>) -> Vec<NodeId> {
 
 /// The kind of word char `i` belongs to: 0 for spaces and punctuation, else its script, so a word
 /// ends where the script changes (Han, hiragana, katakana and Hangul runs are words of their own in
-/// text without spaces). Combining marks and voicing marks belong to the char before them.
+/// text without spaces). Combining marks, voicing marks and soft hyphens belong to the char before them.
 fn word_class(chars: &[char], mut i: usize) -> u8 {
     while i > 0
         && chars.get(i).is_some_and(
-            // Combining marks, and the Thai vowels and tone marks written above and below a
+            // The soft hyphen, combining marks, and the Thai vowels and tone marks written above and below a
             // letter (U+0E31, U+0E34–0E3A, U+0E47–0E4E), which aren't alphanumeric themselves.
             |c| {
                 matches!(
                     *c as u32,
-                    0x0300..=0x036F
+                    0x00AD
+                        | 0x0300..=0x036F
                         | 0x0E31
                         | 0x0E34..=0x0E3A
                         | 0x0E47..=0x0E4E
@@ -923,7 +924,7 @@ pub fn key(s: &mut Session, key: &str, shift: bool, word: bool, line: bool) -> R
         // Plain arrows move on screen through right-to-left runs, by char elsewhere.
         "Left" | "Right" => match layout.as_ref().and_then(|l| l.visual_step(cur, key == "Right")) {
             Some(i) => i.min(n),
-            None => figcraft_text::grapheme_step(&t.characters, cur, key == "Right").min(n),
+            None => figcraft_text::caret_step(&t.characters, cur, key == "Right", layout.as_deref()).min(n),
         },
         "Home" if line => 0,
         "End" if line => n,
