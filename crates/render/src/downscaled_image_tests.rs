@@ -180,3 +180,21 @@ fn an_export_of_a_page_drawn_as_the_system_draws_scales_images_as_the_system_doe
         assert!(lo >= 126 && hi <= 129, "at {scale}: reds {lo}..={hi}");
     }
 }
+
+/// Only the halves an image is brought down through take room from the layers' budget: shown at
+/// three quarters, a large image has none, and a budget with room for the pixels drawn is enough.
+#[test]
+fn an_image_shown_over_half_its_size_needs_no_room_for_halves() {
+    let img = Pixmap::new(400, 400).unwrap();
+    let area = tiny_skia::IntRect::from_xywh(0, 0, 10, 10).unwrap();
+    let clip = tiny_skia::Rect::from_xywh(0.0, 0.0, 10.0, 10.0).unwrap();
+    let draw = |scale: f32, limit: u64| {
+        let m = tiny_skia::Transform::from_scale(scale, scale);
+        crate::layer_budget::within(limit, || crate::resample::shrunk(&img, m, area, clip, crate::resample::Shrink::System).is_some())
+    };
+    assert_eq!(draw(0.75, 10 * 10 * 4), (true, 10 * 10 * 4));
+    // At a quarter: a half and then its half, with the first let go once the second is made.
+    let halves = (200 * 200 + 100 * 100) * 4;
+    assert_eq!(draw(0.25, halves), (true, halves));
+    assert!(!draw(0.25, halves - 1).0);
+}

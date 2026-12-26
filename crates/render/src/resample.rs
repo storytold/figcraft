@@ -145,21 +145,21 @@ fn spans(start: i32, n: usize, clip: (f64, f64), t: f64, s: f64, len: usize) -> 
 /// - what that leaves, a fraction of a pixel or an enlargement, blends neighbours by [`BLENDS`].
 fn system(src: &Pixmap, m: Transform, area: IntRect) -> Option<Pixmap> {
     let (mut sx, mut sy) = (f64::from(m.sx), f64::from(m.sy));
-    // A half of the image, then of that: under two thirds of its pixels in all.
-    let _held = crate::layer_budget::Held::take(src.width().div_ceil(2), src.height().div_ceil(2), 2)?;
-    let mut half: Option<Pixmap> = None;
+    // The half drawn from, with its share of the layers' budget: none is held where none is made.
+    let mut half: Option<(Pixmap, crate::layer_budget::Held)> = None;
     loop {
-        let from = half.as_ref().unwrap_or(src);
+        let from = half.as_ref().map_or(src, |(p, _)| p);
         let (w, h) = (from.width(), from.height());
         if sx.abs() > 0.5 || sy.abs() > 0.5 || w < 2 || h < 2 {
             break;
         }
+        let held = crate::layer_budget::Held::take(w / 2, h / 2, 1)?;
         let next = halved(from)?;
         sx *= f64::from(w) / f64::from(next.width());
         sy *= f64::from(h) / f64::from(next.height());
-        half = Some(next);
+        half = Some((next, held));
     }
-    let src = half.as_ref().unwrap_or(src);
+    let src = half.as_ref().map_or(src, |(p, _)| p);
     let _drawn = crate::layer_budget::Held::take(area.width(), area.height(), 1)?;
     let cols = system_spans(area.x(), area.width() as usize, f64::from(m.tx), sx, src.width() as usize)?;
     let rows = system_spans(area.y(), area.height() as usize, f64::from(m.ty), sy, src.height() as usize)?;

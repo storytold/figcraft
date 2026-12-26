@@ -248,7 +248,7 @@ fn paint_each(
     // An image picks its copy by the direction shown the most device pixels (a layer can be squeezed).
     let [a, b, c, d, ..] = xf.as_coeffs();
     let stretch = crate::paint::max_stretch(a, b, c, d);
-    let how = if ctx.system_drawing && !ctx.preview { Shrink::System } else { Shrink::Average };
+    let how = if ctx.system_edges { Shrink::System } else { Shrink::Average };
     for p in paints {
         let k = if matches!(p.kind, PaintKind::Image(_)) { stretch } else { scale };
         let Some(prep) = prepare_at(p, w, h, k, ctx.doc, (ctx.time, ctx.live.time), ctx.preview) else { continue };
