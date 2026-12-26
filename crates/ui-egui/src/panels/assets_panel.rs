@@ -1786,6 +1786,24 @@ fn component_rows(ui: &mut Ui, w: f32, id: Id, v: &Value, known: bool, rows: usi
         };
         let added = if actions { c["insertions"].as_u64().unwrap_or(0) } else { 0 };
         usage_row(ui, w, name, &with_inserted(right, added));
+        // A set's variants, indented under it.
+        let mut variant_row = |name: &str, count: &str| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.add_space(PAD);
+                usage_row(ui, w - PAD, name, count);
+            });
+        };
+        // Reports without variant detail leave each variant's count a lower bound.
+        let complete = c["variantsComplete"].as_bool().unwrap_or(true);
+        for x in c["variants"].as_array().into_iter().flatten() {
+            let count = instances_n(x["instances"].as_u64().unwrap_or(0));
+            let count = if complete { count } else { trf("At least {instances}", &[("instances", &count)]) };
+            variant_row(x["name"].as_str().unwrap_or(tr("(no longer published)")), &count);
+        }
+        if let Some(n) = c["unknownVariantInstances"].as_u64().filter(|n| *n > 0) {
+            variant_row(tr("Unknown variant"), &instances_n(n));
+        }
         if actions {
             usage_chart(ui, w, id.with(("components", i)), name, v, c);
         }

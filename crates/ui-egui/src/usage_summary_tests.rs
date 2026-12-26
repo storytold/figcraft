@@ -76,6 +76,33 @@ fn show_usage_draws_the_totals_the_period_and_the_list_chosen() {
 }
 
 #[test]
+fn show_usage_lists_unused_variants_and_instances_with_unknown_variant() {
+    let v = json!({"files": [{}, {}], "instances": 4, "components": [{
+        "name": "Chip", "instances": 4, "files": 2, "unknownVariantInstances": 3, "variantsComplete": false,
+        "variants": [{"name": "Default", "instances": 1}, {"name": "Pressed", "instances": 0}]
+    }]});
+    let shapes = drawn(&v, 0);
+    for label in ["Chip", "Default", "At least 1 instance", "Pressed", "At least 0 instances", "Unknown variant", "3 instances"] {
+        assert!(has_text(&shapes, label), "{label}");
+    }
+    assert!(!has_text(&shapes, "0 instances"), "a partial count never reads as an exact zero");
+}
+
+#[test]
+fn show_usage_gives_exact_variant_counts_when_every_report_has_variant_detail() {
+    let v = json!({"files": [{}], "instances": 1, "components": [{
+        "name": "Chip", "instances": 1, "files": 1, "unknownVariantInstances": 0, "variantsComplete": true,
+        "variants": [{"name": "Default", "instances": 1}, {"name": "Pressed", "instances": 0}]
+    }]});
+    let shapes = drawn(&v, 0);
+    for label in ["1 instance", "0 instances"] {
+        assert!(has_text(&shapes, label), "{label}");
+    }
+    assert!(!has_text(&shapes, "At least 0 instances"));
+    assert!(!has_text(&shapes, "Unknown variant"));
+}
+
+#[test]
 fn unused_inventory_rows_distinguish_zero_from_unavailable_reporting() {
     for (kind, list) in [(1, "styles"), (2, "variables")] {
         for (known, count, expected, absent) in

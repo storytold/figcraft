@@ -197,10 +197,11 @@ pub fn library(link: &str, req: LibraryReq, limits: &NetLimits, timeout: Duratio
     let open = OpenLibrary { protocol: PROTOCOL, file: invite.file, token: invite.token, client_version: message::client_version() };
     let mut ws = connect(&invite.server, limits, timeout)?;
     send(&mut ws, &ClientMsg::OpenLibrary(open))?;
-    match reply(&mut ws, limits, lib)? {
-        LibraryReply::Ready { .. } => {}
+    let req = match reply(&mut ws, limits, lib)? {
+        LibraryReply::Ready { .. } => req.without_variants(),
+        LibraryReply::ReadyWithVariants { .. } => req,
         other => return Err(format!("the server answered {other:?} instead of opening the library")),
-    }
+    };
     send(&mut ws, &ClientMsg::Library(req))?;
     let r = reply(&mut ws, limits, lib)?;
     close(ws);

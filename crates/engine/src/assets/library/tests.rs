@@ -651,7 +651,7 @@ fn library_variants_swaps_and_undo() {
         ex(&mut lib, "node.set", json!({"id": f, "props": {"fill": color}}));
         variants.push(idv(&ex(&mut lib, "component.create", json!({"ids": [f]}))));
     }
-    ex(&mut lib, "component.combineVariants", json!({"ids": variants}));
+    let set = idv(&ex(&mut lib, "component.combineVariants", json!({"ids": variants})));
     for name in ["Icon A", "Icon B"] {
         let f = idv(&ex(&mut lib, "frame.create", json!({"x": 0, "y": 100, "width": 16, "height": 16, "name": name})));
         ex(&mut lib, "component.create", json!({"ids": [f]}));
@@ -674,6 +674,9 @@ fn library_variants_swaps_and_undo() {
     ex(&mut s, "instance.swap", json!({"ids": [icon], "component": b}));
     assert!(matches!(node(&s, icon).kind, NodeKind::Instance { component, .. } if component == b));
     healthy(&s);
+    let (used, detail) = crate::library_server::usage_with_variants(s.doc().unwrap(), &lid);
+    assert!(used.components.contains(&(set, 1)) && used.components.len() == 2, "{used:?}");
+    assert_eq!(detail, [((set, variants[1]), 1)]);
     // Undo goes back step by step, to before the first copy.
     for _ in 0..5 {
         s.undo().unwrap();
