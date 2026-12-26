@@ -203,3 +203,61 @@ fn pixel_line_height_spaces_baselines_of_mixed_sizes() {
     let lean = (f.ascent - f.descent) * 84.0 / f.upem / 2.0;
     assert!((line.baseline - (line.top + line.height / 2.0) - lean).abs() < 1e-9, "mixed pixel heights: baseline {}", line.baseline);
 }
+
+/// The system's text layout takes a letter's width as the font gives it, off the advance grid.
+#[test]
+fn system_text_advances_by_the_fonts_exact_widths() {
+    let Some(f) = face() else { return };
+    // A letter whose width isn't on the grid of 1024 steps per em (any font on another grid has one).
+    let off = |c: char| {
+        let ems = f.advance(f.glyph_for(c)) * 1024.0 / f.upem;
+        f.has_char(c) && (ems - ems.round()).abs() > 0.2
+    };
+    let Some(c) = ('a'..='z').find(|c| off(*c)) else { return };
+    let mut t = text(&c.to_string().repeat(40), &f, 100.0);
+    let width = |t: &TextData| layout(t, None, None).glyphs.iter().map(|g| g.advance).sum::<f64>();
+    let grid = width(&t);
+    t.system_text = true;
+    let l = layout(&t, None, None);
+    let g = &l.glyphs[0];
+    let own = (g.face.advance_at(g.gid, &g.coords) + g.face.advance_fraction(g.gid, &g.coords)) * 100.0 / g.face.upem;
+    // Kerning between two of the same letter, if any, is the same all along.
+    let kerned = l.glyphs.iter().take(39).map(|g| g.advance).fold(f64::NAN, f64::min) - own;
+    assert!((l.glyphs[39].advance - own).abs() < 1e-3, "{} for a letter {own} wide", l.glyphs[39].advance);
+    assert!((width(&t) - 40.0 * own - 39.0 * kerned).abs() < 0.05 && (width(&t) - grid).abs() > 0.1, "{} against {grid} on the grid", width(&t));
+}
+
+/// The system's lines end past the last letter's own spacing: right-aligned text stops that far
+/// from its edge and a box around it is that much wider.
+#[test]
+fn system_text_counts_the_spacing_after_the_last_letter() {
+    let Some(f) = face() else { return };
+    let mut t = text("Wide", &f, 20.0);
+    t.style.letter_spacing = LetterSpacing::Pixels(6.0);
+    t.align_h = figcraft_doc::TextAlignH::Right;
+    t.auto_resize = TextAutoResize::Height;
+    let end = |t: &TextData| {
+        let l = layout(t, Some(200.0), None);
+        (l.lines[0].x + l.lines[0].width, l.glyphs.last().map_or(0.0, |g| g.x + g.advance), l.lines[0].width)
+    };
+    let (_, letter, width) = end(&t);
+    t.system_text = true;
+    let (line, moved, wider) = end(&t);
+    assert!((line - 200.0).abs() < 1e-9, "{line}");
+    assert!((letter - moved - 6.0).abs() < 0.1 && (wider - width - 6.0).abs() < 0.1, "{letter} → {moved}, {width} → {wider}");
+}
+
+/// Auto-width text is a whole number of pixels wide; the system centres its lines in that box.
+#[test]
+fn system_text_is_centred_in_its_whole_pixel_box() {
+    let Some(f) = face() else { return };
+    // The two texts can't both be a whole number of pixels wide.
+    for s in ["il", "ill"] {
+        let mut t = text(s, &f, 17.3);
+        t.align_h = figcraft_doc::TextAlignH::Center;
+        t.system_text = true;
+        let natural = layout(&t, None, None).width;
+        let l = layout(&t, Some(natural.ceil()), None);
+        assert!((l.lines[0].x - (natural.ceil() - natural) / 2.0).abs() < 1e-9, "{s}: {} in {}", l.lines[0].x, natural.ceil());
+    }
+}

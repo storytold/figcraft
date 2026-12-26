@@ -329,6 +329,16 @@ impl Face {
         self.advance_at(gid, &no_coords())
     }
 
+    /// What a variable font's shaping rounds off glyph `gid`'s advance at variation `coords`: the
+    /// part of its change from the default instance under a font unit.
+    pub fn advance_fraction(&self, gid: u32, coords: &Coords) -> f64 {
+        use skrifa::raw::TableProvider;
+        skrifa::FontRef::from_index(self.bytes.data(), self.index)
+            .ok()
+            .and_then(|f| f.hvar().ok()?.advance_delta(GlyphId::new(gid), coords))
+            .map_or(0.0, |d| d.to_f64() - f64::from(d.to_i32()))
+    }
+
     /// Horizontal advance in font units at variation `coords`.
     pub fn advance_at(&self, gid: u32, coords: &Coords) -> f64 {
         let key = (gid, coords.clone());

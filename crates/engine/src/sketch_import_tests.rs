@@ -899,6 +899,7 @@ fn sketch_text_keeps_the_platform_tracking() {
     s.execute("file.open", &json!({"data": data, "name": "x.sketch"})).unwrap();
     let doc = s.doc().unwrap();
     let NodeKind::Text(td) = &doc.nodes().find(|n| n.name == "Label").unwrap().kind else { panic!("not text") };
+    assert!(td.system_text, "measured as the system measures it");
     let ls = td.style.letter_spacing.resolve(13.0);
     assert!((ls - (-12.0 * 13.0 / 2048.0)).abs() < 1e-6, "{ls}");
     // A named style's optical size follows the size there: the text carries it.

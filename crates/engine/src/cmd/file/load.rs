@@ -201,6 +201,7 @@ fn load_sketch(bytes: &[u8], name: &str) -> Option<Result<figcraft_format::Loade
         match_font_families(&mut doc);
         platform_tracking(&mut doc);
         sketch_line_heights(&mut doc);
+        system_text(&mut doc);
         link_instances(&mut doc, false);
         reflow_overridden_text(&mut doc);
         figcraft_format::Loaded { issues: warnings, ..doc.into() }
@@ -351,6 +352,18 @@ fn optical_size_follows_text_size(doc: &mut Document) {
             style.variations.entry("opsz".into()).or_insert(style.font_size);
         }
     });
+}
+
+/// Sketch measures lines as the system's own text layout does ([`TextData::system_text`]).
+///
+/// [`TextData::system_text`]: figcraft_doc::TextData::system_text
+fn system_text(doc: &mut Document) {
+    let ids: Vec<NodeId> = doc.nodes().filter(|n| matches!(n.kind, NodeKind::Text(_))).map(|n| n.id).collect();
+    for id in ids {
+        if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
+            t.system_text = true;
+        }
+    }
 }
 
 /// A lookup of the installed face for a text style, cached per family and style.

@@ -650,7 +650,7 @@ fn shape_text(text: &TextData) -> ShapedText {
                     level,
                 });
             } else {
-                let seg = Segment { start: seg_start, end: seg_end, style, size, spacing, st_idx, level };
+                let seg = Segment { start: seg_start, end: seg_end, style, size, spacing, st_idx, level, exact: text.system_text };
                 shape_segment(&chars, &seg, &face, &features, &mut items);
             }
             seg_start = seg_end;
@@ -1377,6 +1377,7 @@ fn finish_layout(out: &mut TextLayout, finish: LayoutFinish<'_>) {
 
     // Horizontal alignment within the box.
     let align_width = match text.auto_resize {
+        TextAutoResize::WidthAndHeight if text.system_text => box_width.map_or(out.width, |w| w.max(out.width)),
         TextAutoResize::WidthAndHeight => out.width,
         _ => box_width.unwrap_or(out.width),
     };
@@ -1763,6 +1764,9 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
             }
         }
         condense_glyphs(out.glyphs.get_mut(text_start..).unwrap_or(&mut []), letters_x, condense);
+        // The system's lines end past the last letter's own spacing.
+        let last = items.get(*s..vis_end).and_then(<[Item]>::last).filter(|_| text.system_text);
+        let trailing = last.and_then(|it| styles.get(it.style)).map_or(0.0, |s| s.letter_spacing.resolve(s.font_size));
         let char_start = items.get(*s).map(|it| it.char_start).unwrap_or_else(|| chars.len());
         let char_end = items.get(e.saturating_sub(1)).map(|it| it.char_end).unwrap_or(char_start).max(char_start);
         out.lines.push(Line {
@@ -1773,7 +1777,7 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
             top: y,
             height: lh,
             baseline,
-            width: width + line_indent - hang_l - hang_r,
+            width: width + line_indent - hang_l - hang_r + trailing,
             x: 0.0,
             para_end: *para_end,
             break_after: line_break_after(&items, *e),
@@ -2011,7 +2015,12 @@ struct Segment<'a> {
     st_idx: usize,
     /// Bidi level (odd: shaped right to left).
     level: u8,
+    /// Letters advance by the font's exact widths ([`TextData::system_text`]).
+    exact: bool,
 }
+
+/// How much finer than a font unit [`Segment::exact`] text is shaped.
+const EXACT: i32 = 256;
 
 /// Synthesised small caps: lower-case letters drawn as capitals at this fraction of the size.
 const SMALL_CAP_SCALE: f64 = 0.72;
@@ -2067,7 +2076,7 @@ fn shape_segment(chars: &[char], seg: &Segment, face: &Arc<Face>, features: &[Fe
     // Variable fonts: the axis values the style asks for (named instance, implied weight, custom).
     let values = face.axis_values(style);
     let coords = face.coords(&values);
-    let shape = |feats: &[Feature]| -> Vec<(u32, u32, i32, i32, i32)> {
+    let shape = |feats: &[Feature]| -> Vec<(u32, u32, f64, f64, f64)> {
         let mut raw = Vec::new();
         if let Some(hb) = face.hb() {
             let instance = (!coords.is_empty()).then(|| {
@@ -2086,9 +2095,10 @@ fn shape_segment(chars: &[char], seg: &Segment, face: &Arc<Face>, features: &[Fe
             let rtl = seg.level % 2 == 1;
             buf.set_direction(if rtl { Direction::RightToLeft } else { Direction::LeftToRight });
             buf.guess_segment_properties();
-            let gb = shaper.shape(buf, ShapeOptions::new().features(feats));
+            let gb = shaper.shape(buf, ShapeOptions::new().features(feats).scale(seg.exact.then_some(face.upem as i32 * EXACT)));
+            let units = |v: i32| f64::from(v) / if seg.exact { f64::from(EXACT) } else { 1.0 };
             for (info, pos) in gb.glyph_infos().iter().zip(gb.glyph_positions()) {
-                raw.push((info.glyph_id, info.cluster, pos.x_advance, pos.x_offset, pos.y_offset));
+                raw.push((info.glyph_id, info.cluster, units(pos.x_advance), units(pos.x_offset), units(pos.y_offset)));
             }
             // Right-to-left glyphs come out in visual order; items are kept in logical order
             // (lines put runs back in visual order).
@@ -2098,7 +2108,7 @@ fn shape_segment(chars: &[char], seg: &Segment, face: &Arc<Face>, features: &[Fe
         } else {
             for (u, src, _) in &mapped {
                 let gid = face.glyph_for(*u);
-                raw.push((gid, *src as u32, face.advance_at(gid, &coords) as i32, 0, 0));
+                raw.push((gid, *src as u32, face.advance_at(gid, &coords).trunc(), 0.0, 0.0));
             }
         }
         raw
@@ -2112,7 +2122,7 @@ fn shape_segment(chars: &[char], seg: &Segment, face: &Arc<Face>, features: &[Fe
     let script = [(b"sups", true), (b"subs", false)].into_iter().find(|(tag, _)| feats.iter().any(|f| f.tag == Tag::new(tag) && f.value != 0));
     // The glyph a cluster's character has on its own, after the case mapping shaping saw.
     let plain_gid = |cl: usize| mapped.iter().find(|(_, src, _)| *src == cl).map(|(u, _, _)| face.glyph_for(*u));
-    let unchanged = |raw: &[(u32, u32, i32, i32, i32)]| {
+    let unchanged = |raw: &[(u32, u32, f64, f64, f64)]| {
         raw.iter().any(|&(gid, cl, ..)| {
             let cl = cl as usize;
             chars.get(cl).is_some_and(|c| c.is_alphanumeric()) && plain_gid(cl) == Some(gid)
@@ -2149,7 +2159,9 @@ fn shape_segment(chars: &[char], seg: &Segment, face: &Arc<Face>, features: &[Fe
         let spacing = if last_in_cluster { seg.spacing * (cend - cl) as f64 } else { 0.0 };
         // The glyph's own advance and what shaping added to it (kerning) each land on the grid.
         let own = face.advance_at(gid, &coords);
-        let adv = (on_grid(own, face.upem) + on_grid(f64::from(xa) - own, face.upem)) * seg.size * scale + spacing;
+        let ems =
+            if seg.exact { (xa + face.advance_fraction(gid, &coords)) / face.upem } else { on_grid(own, face.upem) + on_grid(xa - own, face.upem) };
+        let adv = ems * seg.size * scale + spacing;
         items.push(Item {
             face: face.clone(),
             coords: coords.clone(),
@@ -2157,8 +2169,8 @@ fn shape_segment(chars: &[char], seg: &Segment, face: &Arc<Face>, features: &[Fe
             gid,
             adv,
             spacing,
-            dx: f64::from(xo) * k * scale,
-            dy: f64::from(yo) * k * scale + script_shift * k,
+            dx: xo * k * scale,
+            dy: yo * k * scale + script_shift * k,
             char_start: cl,
             char_end: cend,
             style: seg.st_idx,
