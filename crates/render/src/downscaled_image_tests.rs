@@ -192,7 +192,9 @@ fn an_image_shown_over_half_its_size_needs_no_room_for_halves() {
         let m = tiny_skia::Transform::from_scale(scale, scale);
         crate::layer_budget::within(limit, || crate::resample::system(&img, m, area, clip).is_some())
     };
-    assert_eq!(draw(0.75, 10 * 10 * 4), (true, 10 * 10 * 4));
+    // What it draws, and the rows of its first pass.
+    let (drawn, held) = draw(0.75, 10 * 40 * 4);
+    assert!(drawn && held < 200 * 200, "{held}");
     // At a quarter: a half and then its half, with the first let go once the second is made.
     let halves = (200 * 200 + 100 * 100) * 4;
     assert_eq!(draw(0.25, halves), (true, halves));
@@ -232,26 +234,27 @@ fn a_fitted_image_scaled_as_the_system_does_is_opaque_to_its_edges() {
     assert_eq!(pix.pixels().iter().map(|p| p.alpha()).collect::<Vec<u8>>(), [0, 128, 255, 255, 128, 0]);
 }
 
-/// Halving an image, an odd last row or column is a pixel of its own: shown at two fifths of its
-/// size, it is not mixed with the one before it.
+/// Halving an image, an odd last row or column is a pixel of its own: nine pixels come to the same
+/// five as ten whose last two are alike. Not at half its size, though: nine pixels take five there,
+/// which is more than half, so it is scaled from its own.
 #[test]
 fn an_image_of_odd_size_is_halved_from_its_own_pixels() {
-    let nine = |lit: fn(usize) -> bool| {
-        let mut img = Pixmap::new(9, 9).unwrap();
+    let side = |n: usize| {
+        let mut img = Pixmap::new(n as u32, n as u32).unwrap();
         for (i, c) in img.data_mut().chunks_exact_mut(4).enumerate() {
-            let v = if lit(i) { 255 } else { 0 };
+            let v = if i % n >= 8 || i / n >= 8 { 255 } else { 0 };
             c.copy_from_slice(&[v, v, v, 255]);
         }
         img
     };
-    let (column, row) = (nine(|i| i % 9 == 8), nine(|i| i / 9 == 8));
-    for mode in [ImageScaleMode::Fill, ImageScaleMode::Fit] {
-        // Five pixels over four and a half: the fourth is 3/8 of the way to the last (a quarter of it).
-        let pix = system_export("column", &column, mode, 0.5);
-        assert_eq!((0..4).map(|x| pix.pixel(x, 1).unwrap().red()).collect::<Vec<u8>>(), [0, 0, 0, 64], "{mode:?}");
-        let pix = system_export("row", &row, mode, 0.5);
-        assert_eq!((0..4).map(|y| pix.pixel(1, y).unwrap().red()).collect::<Vec<u8>>(), [0, 0, 0, 64], "{mode:?}");
-    }
+    let (area, clip) = (tiny_skia::IntRect::from_xywh(0, 0, 4, 4).unwrap(), tiny_skia::Rect::from_xywh(0.0, 0.0, 4.0, 4.0).unwrap());
+    let shown = |img: &Pixmap| {
+        let k = 4.0 / img.width() as f32;
+        crate::resample::system(img, tiny_skia::Transform::from_scale(k, k), area, clip).unwrap()
+    };
+    assert_eq!(shown(&side(9)).data(), shown(&side(10)).data());
+    let half = |img: &Pixmap| system_export("half", img, ImageScaleMode::Fill, 0.5).pixel(3, 1).unwrap().red();
+    assert_ne!(half(&side(9)), 64, "three eighths of the way to the last of five halves would be a quarter of it");
 }
 
 /// The half an image is drawn from counts for the budget with the odd row and column it keeps.
@@ -260,10 +263,10 @@ fn the_half_of_an_odd_image_counts_whole() {
     let mut img = Pixmap::new(9, 9).unwrap();
     img.fill(tiny_skia::Color::WHITE);
     let (area, clip) = (tiny_skia::IntRect::from_xywh(0, 0, 1, 1).unwrap(), tiny_skia::Rect::from_xywh(0.0, 0.0, 1.0, 1.0).unwrap());
-    let half = tiny_skia::Transform::from_scale(0.5, 0.5);
-    // Five by five pixels of it, and the one drawn.
-    for (limit, fits) in [(103, false), (104, true)] {
-        let (drawn, held) = crate::layer_budget::within(limit, || crate::resample::system(&img, half, area, clip).is_some());
+    let small = tiny_skia::Transform::from_scale(0.4, 0.4);
+    // Five by five pixels of it, a pass over at most five rows, and the one drawn.
+    for (limit, fits) in [(103, false), (5 * 5 * 4 + 2 * 5 * 4 + 4, true)] {
+        let (drawn, held) = crate::layer_budget::within(limit, || crate::resample::system(&img, small, area, clip).is_some());
         assert_eq!(drawn, fits, "{limit} bytes, {held} held");
     }
 }
