@@ -235,6 +235,15 @@ pub fn outline(doc: &Document, n: &Node) -> Option<Outline> {
     }
 }
 
+/// The shape `n`'s backdrop effects show through as it is drawn: its letters where the system puts
+/// them (`letters`), or else its [`outline`]. `None` without such effects.
+pub fn shown_through(doc: &Document, n: &Node, letters: Option<&Outline>) -> Option<Outline> {
+    if !has_effects(n) {
+        return None;
+    }
+    letters.cloned().or_else(|| outline(doc, n))
+}
+
 /// Where node `id`'s shape lies on its page (what its backdrop effects cover).
 pub fn shape_bounds(doc: &Document, id: NodeId) -> Option<Rect> {
     let shape = outline(doc, doc.node(id)?)?;
