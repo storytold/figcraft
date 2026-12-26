@@ -286,3 +286,14 @@ fn artboards_ignore_their_style() {
     assert!(node(&doc, "Board").strokes.is_empty());
     assert_eq!(node(&doc, "Frame").strokes.len(), 1);
 }
+
+/// The setting comes with the import and stays with the file.
+#[test]
+fn an_imported_page_is_drawn_as_the_system_draws_it() {
+    let (doc, _) = open(vec![artboard("A", "Board", 0.0, 0.0, 100.0, 100.0, vec![])]);
+    let board = node(&doc, "Board").id;
+    assert!(doc.system_drawing(board));
+    let saved = crate::load_bytes(&crate::save_bytes(&doc, None).unwrap()).unwrap().0;
+    assert!(saved.system_drawing(board));
+    assert!(!figcraft_doc::Document::new("New").system_drawing(figcraft_doc::NodeId(1)));
+}
