@@ -7,7 +7,7 @@
 //! is named `<path>_<property>`: `path` is the `do_objectID` of a layer of the master, or of
 //! nested instances and then a layer of theirs, joined by `/`; properties: `stringValue` (text),
 //! `symbolID` (swap a nested instance; empty hides it), `image`, `layerStyle` and `textStyle`
-//! (shared style ids).
+//! (shared style ids), `fillColor` (older files) and `color:fill-<n>` (one fill's colour).
 
 use std::collections::BTreeMap;
 
@@ -19,6 +19,8 @@ use super::tree::{Cx, base, bool_field, children, local, size, str_field};
 
 /// Work units an override handed on to a nested instance costs (the JSON values it adds).
 const OVERRIDE_COST: u64 = 8;
+/// Most overrides read from one instance.
+const MAX_OVERRIDES: usize = 100_000;
 /// Most masters read from one file.
 const MAX_MASTERS: usize = 100_000;
 
@@ -173,7 +175,7 @@ pub(crate) fn instance(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, roo
         node.insert("children".into(), json!([]));
         return Some(Value::Object(node));
     }
-    let Some(m) = cx.symbols.master(sid).cloned() else {
+    let Some(mut m) = cx.symbols.master(sid).cloned() else {
         cx.warn("instances of symbols that aren't in the file were imported as empty frames");
         let mut node = base(l, "FRAME", parent, world, w, h, root);
         node.insert("children".into(), json!([]));
@@ -188,6 +190,16 @@ pub(crate) fn instance(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, roo
     if l.get("scale").and_then(Value::as_f64).is_some_and(|s| s.is_finite() && s != 0.0 && (s - 1.0).abs() > 1e-9) {
         cx.warn("scaled symbol instances were imported at their size, unscaled");
     }
+    let overrides = overrides(l);
+    // An override of the style of the instance itself, or of a colour in it, is one of its master's: handed on by the instance
+    // around it, or its own by its id.
+    let id = str_field(l, "do_objectID").unwrap_or("");
+    let own = |prop: &str| overrides.get(&format!("_{prop}")).or_else(|| overrides.get(&format!("{id}_{prop}")));
+    if let Some((sid, style)) = own("layerStyle").and_then(Value::as_str).and_then(|sid| shared_style(&cx.shared, false, sid)) {
+        m["style"] = linked(style, sid);
+    }
+    fill_colors(&mut m, own);
+    line_and_shadow_colors(&mut m, own);
     let mut node = base(l, "INSTANCE", parent, world, w, h, root);
     node.insert("componentId".into(), json!(str_field(&m, "do_objectID").unwrap_or(sid)));
     frame_look(cx, &m, w, h, &mut node);
@@ -210,18 +222,16 @@ pub(crate) fn instance(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, roo
     super::tree::extras(cx, l, h, &mut node);
     // An instance shows its master's grids (else they'd differ, and count as an override).
     super::proto::layout_grids(&m, h, &mut node);
-    let overrides = overrides(l);
     let nested = nested(&overrides);
     let mut copy = m;
-    let mut budget = cx.work_left();
+    let (mut budget, mut all) = (cx.work_left(), true);
     if let Some(layers) = copy.get_mut("layers").and_then(Value::as_array_mut) {
-        apply(layers, &overrides, &nested, &cx.shared, &cx.symbols, 0, &mut budget);
+        all = apply(layers, &overrides, &nested, &cx.shared, &cx.symbols, 0, &mut budget);
     }
     let used = cx.work_left().saturating_sub(budget);
     cx.spend(used);
-    if budget == 0 {
-        // The budget ran out handing overrides on: noted.
-        cx.spend(1);
+    if !all {
+        cx.warn("symbol overrides past what the import handles were skipped; those layers keep their symbol's look");
     }
     // The tint: the instance's own (a colour override on it, or its fill), else a graphic master's.
     let own = str_field(l, "do_objectID").map(|id| format!("{id}_fillColor"));
@@ -326,14 +336,14 @@ fn overrides(l: &Value) -> BTreeMap<String, Value> {
         .map(Vec::as_slice)
         .unwrap_or_default()
         .iter()
-        .take(100_000)
+        .take(MAX_OVERRIDES)
         .filter_map(|o| Some((str_field(o, "overrideName")?.to_string(), o.get("value")?.clone())))
         .collect()
 }
 
 /// The overrides of layers inside nested instances, by the nested instance's id: `X/rest_prop` →
 /// `X` → [(`rest_prop`, value)].
-fn nested(ov: &BTreeMap<String, Value>) -> BTreeMap<&str, Vec<(&str, &Value)>> {
+pub(super) fn nested(ov: &BTreeMap<String, Value>) -> BTreeMap<&str, Vec<(&str, &Value)>> {
     let mut out: BTreeMap<&str, Vec<(&str, &Value)>> = BTreeMap::new();
     for (k, v) in ov {
         if let Some((first, rest)) = k.split_once('/') {
@@ -346,8 +356,8 @@ fn nested(ov: &BTreeMap<String, Value>) -> BTreeMap<&str, Vec<(&str, &Value)>> {
 /// Apply `ov` to the layers of a master's copy: to the layers it names, and passed on to nested
 /// instances for the layers inside them (an outer override wins over the nested instance's own).
 /// Each override handed to a nested instance costs [`OVERRIDE_COST`] units of `budget` plus its
-/// value's [`weight`]; once it is spent, the rest aren't handed on.
-fn apply(
+/// value's [`weight`]; the first one past it and those after it aren't handed on. Whether all were.
+pub(super) fn apply(
     layers: &mut [Value],
     ov: &BTreeMap<String, Value>,
     nested: &BTreeMap<&str, Vec<(&str, &Value)>>,
@@ -355,13 +365,19 @@ fn apply(
     symbols: &Symbols,
     depth: usize,
     budget: &mut u64,
-) {
+) -> bool {
     if depth > 64 || ov.is_empty() {
-        return;
+        return true;
     }
+    let mut all = true;
     for l in layers {
         let Some(id) = str_field(l, "do_objectID").map(str::to_string) else { continue };
         let get = |prop: &str| ov.get(&format!("{id}_{prop}"));
+        for sizing in ["horizontalSizing", "verticalSizing"] {
+            if let Some(v) = get(sizing).filter(|v| v.is_i64()) {
+                l[sizing] = v.clone();
+            }
+        }
         match str_field(l, "_class") {
             Some("symbolInstance") => {
                 match get("symbolID").map(|v| v.as_str().unwrap_or("")) {
@@ -370,20 +386,37 @@ fn apply(
                     Some(other) if symbols.master(other).is_some() => l["symbolID"] = json!(other),
                     _ => {}
                 }
-                let inner = nested.get(id.as_str()).map(Vec::as_slice).unwrap_or_default();
+                // Its fill colours: a tint's when it has that fill, else its master's (handed on).
+                let tints = fill_colors(l, get);
+                let of_fill = format!("{id}_{FILL_COLOR}");
+                let own: Vec<(&str, &Value)> = ov
+                    .range(of_fill.clone()..)
+                    .take_while(|(k, _)| k.starts_with(&of_fill))
+                    .filter(|(k, _)| k.get(of_fill.len()..).and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| n >= tints))
+                    // So are its borders' and shadows' colours and its style.
+                    .chain([BORDER_COLOR, SHADOW_COLOR, "layerStyle"].into_iter().flat_map(|prop| {
+                        let of = format!("{id}_{prop}");
+                        ov.range(of.clone()..).take_while(move |(k, _)| k.starts_with(&of))
+                    }))
+                    .filter_map(|(k, v)| Some((k.get(id.len()..)?, v)))
+                    .collect();
+                let handed = nested.get(id.as_str()).map(Vec::as_slice).unwrap_or_default();
+                let given = own.len() + handed.len();
                 // Each costs its copy's size: deep chains of large overrides use up the budget.
-                let mut take = 0;
-                for (_, v) in inner {
-                    let cost = OVERRIDE_COST + weight(v, 0);
-                    if cost > *budget {
-                        break;
-                    }
-                    *budget -= cost;
-                    take += 1;
-                }
-                if take > 0 {
+                let fits: Vec<(&str, &Value)> = own
+                    .into_iter()
+                    .chain(handed.iter().copied())
+                    .take_while(|(_, v)| {
+                        let left = budget.checked_sub(OVERRIDE_COST + weight(v, 0));
+                        *budget = left.unwrap_or(*budget);
+                        left.is_some()
+                    })
+                    .collect();
+                all &= fits.len() == given;
+                if !fits.is_empty() {
                     let mut own = l.get("overrideValues").and_then(Value::as_array).cloned().unwrap_or_default();
-                    own.extend(inner.iter().take(take).map(|(rest, v)| json!({"_class": "overrideValue", "overrideName": rest, "value": v})));
+                    own.extend(fits.iter().map(|(rest, v)| json!({"_class": "overrideValue", "overrideName": rest, "value": v})));
+                    all &= own.len() <= MAX_OVERRIDES;
                     l["overrideValues"] = Value::Array(own);
                 }
                 if let Some(v) = get("isVisible") {
@@ -418,7 +451,7 @@ fn apply(
                 if let Some(v) = get("isVisible") {
                     l["isVisible"] = json!(visible(v));
                 }
-                // A colour override on a shape or group: its first fill's colour.
+                // A colour override on a shape or group in older files: its first fill's colour.
                 if let Some(c) = get("fillColor").filter(|c| c.is_object())
                     && let Some(f) = l
                         .get_mut("style")
@@ -433,14 +466,8 @@ fn apply(
             }
         }
         for (prop, text) in [("layerStyle", false), ("textStyle", true)] {
-            let sid = get(prop).and_then(Value::as_str);
-            // Shared styles that aren't objects are junk: left alone.
-            let Some((sid, style)) = sid.and_then(|sid| Some((sid, shared.style(text, sid).filter(|s| s.is_object())?))) else { continue };
-            let mut style = style.clone();
-            if let Some(m) = style.as_object_mut() {
-                // The layer now uses that shared style: it links to it.
-                m.insert("sharedObjectID".into(), json!(sid));
-            }
+            let Some((sid, style)) = get(prop).and_then(Value::as_str).and_then(|sid| shared_style(shared, text, sid)) else { continue };
+            let style = linked(style, sid);
             if text
                 && let Some(enc) = style.get("textStyle").and_then(|t| t.get("encodedAttributes"))
                 && let Some(runs) = l.get_mut("attributedString").and_then(|a| a.get_mut("attributes")).and_then(Value::as_array_mut)
@@ -452,6 +479,14 @@ fn apply(
             if let Some(m) = l.as_object_mut() {
                 m.insert("style".into(), style);
             }
+        }
+        // The colours of a shape's or group's fills, also of those a layer style override brought.
+        if !matches!(str_field(l, "_class"), Some("text" | "bitmap")) {
+            fill_colors(l, get);
+        }
+        line_and_shadow_colors(l, get);
+        if str_field(l, "_class") == Some("text") {
+            super::text::restyle(l, get);
         }
         // An image override on a shape: its top image fill's image (after a layer style override,
         // which would replace the fills).
@@ -471,9 +506,61 @@ fn apply(
             f.insert("image".into(), img.clone());
         }
         if let Some(kids) = l.get_mut("layers").and_then(Value::as_array_mut) {
-            apply(kids, ov, nested, shared, symbols, depth + 1, budget);
+            all &= apply(kids, ov, nested, shared, symbols, depth + 1, budget);
         }
     }
+    all
+}
+
+/// Shared style `sid` with its id; `None` for one the file doesn't have, or junk.
+fn shared_style<'s>(shared: &'s Shared, text: bool, sid: &'s str) -> Option<(&'s str, &'s Value)> {
+    shared.style(text, sid).filter(|s| s.is_object()).map(|s| (sid, s))
+}
+
+/// Shared style `style` as a layer's own, linked to it by its id.
+fn linked(style: &Value, sid: &str) -> Value {
+    let mut style = style.clone();
+    if let Some(m) = style.as_object_mut() {
+        m.insert("sharedObjectID".into(), json!(sid));
+    }
+    style
+}
+
+/// The property that overrides the colour of a layer's fill, less the fill's index.
+const FILL_COLOR: &str = "color:fill-";
+/// The same of a border and a shadow.
+const BORDER_COLOR: &str = "color:border-";
+const SHADOW_COLOR: &str = "color:shadow-";
+
+/// Give the borders and shadows of `l` (Sketch JSON) the colours `get` has for them.
+fn line_and_shadow_colors<'v>(l: &mut Value, get: impl Fn(&str) -> Option<&'v Value>) {
+    for (list, prop) in [("borders", BORDER_COLOR), ("shadows", SHADOW_COLOR)] {
+        let each = l.get_mut("style").and_then(|s| s.get_mut(list)).and_then(Value::as_array_mut);
+        for (i, p) in each.into_iter().flatten().enumerate() {
+            if let Some(c) = get(&format!("{prop}{i}")).filter(|c| c.is_object())
+                && let Some(p) = p.as_object_mut()
+            {
+                if list == "borders" {
+                    p.insert("fillType".into(), json!(0));
+                }
+                p.insert("color".into(), c.clone());
+            }
+        }
+    }
+}
+
+/// Give the fills of `l` (Sketch JSON) the colours `get` has for them; how many fills it has.
+fn fill_colors<'v>(l: &mut Value, get: impl Fn(&str) -> Option<&'v Value>) -> usize {
+    let Some(fills) = l.get_mut("style").and_then(|s| s.get_mut("fills")).and_then(Value::as_array_mut) else { return 0 };
+    for (i, f) in fills.iter_mut().enumerate() {
+        if let Some(c) = get(&format!("{FILL_COLOR}{i}")).filter(|c| c.is_object())
+            && let Some(f) = f.as_object_mut()
+        {
+            f.insert("fillType".into(), json!(0));
+            f.insert("color".into(), c.clone());
+        }
+    }
+    fills.len()
 }
 
 /// A visibility override's value: "0", 0 or false hide.

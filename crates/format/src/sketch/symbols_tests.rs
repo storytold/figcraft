@@ -231,6 +231,32 @@ fn override_fan_out_is_bounded() {
     assert!(warnings.iter().any(|w| w.contains("expand")), "{warnings:?}");
 }
 
+/// An override too large for what is left of the budget is skipped with those after it, and that is
+/// reported: a nested instance's own fill colour comes before the ones for the layers inside it.
+#[test]
+fn an_override_past_the_budget_is_reported() {
+    use super::symbols::{Symbols, apply, nested, weight};
+    let (red, green) = (color(1.0, 0.0, 0.0, 1.0), color(0.0, 1.0, 0.0, 1.0));
+    let ov = [("Nested_color:fill-0", &red), ("Nested/Leaf_fillColor", &green)].map(|(k, v)| (k.to_owned(), v.clone())).into();
+    let shared = super::shared::Shared::read(&json!({}));
+    let symbols = Symbols::read(&json!({}), &[]);
+    let one = 8 + weight(&red, 0);
+    for (mut budget, whole, names) in
+        [(2 * one, true, vec!["_color:fill-0", "Leaf_fillColor"]), (2 * one - 1, false, vec!["_color:fill-0"]), (one - 1, false, vec![])]
+    {
+        let mut layers = [instance("Nested", "SI", 0.0, 0.0, 40.0, 40.0, &[])];
+        assert_eq!(apply(&mut layers, &ov, &nested(&ov), &shared, &symbols, 0, &mut budget), whole);
+        let handed = layers[0]["overrideValues"].as_array().unwrap();
+        assert_eq!(handed.iter().filter_map(|o| o["overrideName"].as_str()).collect::<Vec<_>>(), names);
+    }
+    // Nor are more read than an instance may have.
+    for (has, whole) in [(99_998, true), (99_999, false)] {
+        let mut layers = [instance("Nested", "SI", 0.0, 0.0, 40.0, 40.0, &[])];
+        layers[0]["overrideValues"] = json!(vec![json!({}); has]);
+        assert_eq!(apply(&mut layers, &ov, &nested(&ov), &shared, &symbols, 0, &mut (2 * one)), whole, "{has} of its own");
+    }
+}
+
 /// Sketch 50 stores "not scaled" as `scale: 0`.
 #[test]
 fn scale_zero_is_unscaled() {
@@ -397,6 +423,31 @@ fn image_overrides_survive_layer_style_overrides() {
     assert!(shown.is_some() && shown != original, "{shown:?} {original:?}");
 }
 
+/// So do the colours of single fills: the style replaces the fills, then each gets its colour.
+#[test]
+fn fill_colours_survive_layer_style_overrides() {
+    let solid = |r: f64, g: f64, b: f64| json!({"_class": "fill", "isEnabled": true, "fillType": 0, "color": color(r, g, b, 1.0)});
+    let mut d = document(&["P", "S"]);
+    d["layerStyles"]["objects"] = json!([{"_class": "sharedStyle", "do_objectID": "LS", "name": "Two",
+        "value": {"_class": "style", "fills": [solid(1.0, 0.0, 0.0), solid(0.0, 1.0, 0.0)], "borders": []}}]);
+    let tile = styled(rect("Tile", 0.0, 0.0, 20.0, 20.0), "fills", json!([solid(0.0, 0.0, 0.0)]));
+    let over = [("Tile_layerStyle", json!("LS")), ("Tile_color:fill-1", color(0.0, 0.0, 1.0, 1.0))];
+    let pages = [
+        page("P", "Page", vec![instance("I", "S", 0.0, 0.0, 20.0, 20.0, &over)]),
+        page("S", "Symbols", vec![master("M", "S", "Card", 20.0, 20.0, vec![tile])]),
+    ];
+    let (doc, _) = import(&sketch_zip("2026.3.1", 196, d, &pages, &[]), "f").unwrap();
+    let fills: Vec<_> = inside(&doc, instance_of(&doc, "I").0, "Tile")
+        .fills
+        .iter()
+        .filter_map(|p| match &p.kind {
+            figcraft_doc::color::PaintKind::Solid { color } => Some([color.r, color.g, color.b]),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fills, [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]);
+}
+
 /// How Sketch lays out a resized instance's layers, measured on its renders: a master of 200×100
 /// with a 100×40 rectangle at (20, 30), shown at 320×60.
 #[test]
@@ -444,4 +495,63 @@ fn swap_to_a_missing_symbol_keeps_the_original() {
     let (inst, _) = instance_of(&doc, "I");
     assert!(doc.subtree(inst.id).into_iter().filter_map(|i| doc.node(i)).any(|n| n.name == "Dot A"));
     assert!(!warnings.iter().any(|w| w.contains("empty frames")), "{warnings:?}");
+}
+
+/// Overrides of a text's size, weight and alignment, of the colour of a border or a shadow, and of a
+/// layer's sizing.
+#[test]
+fn overrides_of_type_lines_and_sizing() {
+    let label = text("Label", 0.0, 0.0, 80.0, 20.0, "Go", &[(0, 2, "SFPro-RegularItalic", 14.0, BLACK)]);
+    let line = json!({"_class": "border", "isEnabled": true, "fillType": 0, "thickness": 1, "position": 1, "color": color(0.0, 0.0, 0.0, 1.0)});
+    let cast =
+        json!({"_class": "shadow", "isEnabled": true, "blurRadius": 4, "offsetX": 0, "offsetY": 2, "spread": 0, "color": color(0.0, 0.0, 0.0, 1.0)});
+    let mut row = styled(styled(frame_group("Row", 0.0, 0.0, 60.0, 20.0, vec![]), "borders", json!([line])), "shadows", json!([cast]));
+    row["horizontalSizing"] = json!(0);
+    let mut inner = styled(master("MI", "SI", "Inner", 60.0, 20.0, vec![]), "shadows", json!([cast]));
+    inner["groupBehavior"] = json!(1);
+    let nested = instance("Nested", "SI", 0.0, 0.0, 60.0, 20.0, &[]);
+    let m = stack(master("M", "S", "Main", 100.0, 80.0, vec![label, row, nested]), 1, 0, 0, 0.0, [0.0; 4]);
+    let red = || color(1.0, 0.0, 0.0, 1.0);
+    let over = [
+        ("Label_textSize", json!("20.00")),
+        ("Label_textWeight", json!({"NSCTFontWeightTrait": 0.3, "NSCTFontSlantTrait": 0})),
+        ("Label_textHAlign", json!("center")),
+        ("Row_color:border-0", red()),
+        ("Row_color:shadow-0", red()),
+        ("Row_horizontalSizing", json!(2)),
+        ("Nested_color:shadow-0", red()),
+    ];
+    let own = instance("Own", "SI", 200.0, 0.0, 60.0, 20.0, &[("Own_color:shadow-0", red())]);
+    let (doc, _) = open_version("2026.3.1", 196, vec![instance("I", "S", 0.0, 0.0, 100.0, 80.0, &over), own], vec![m, inner]);
+    let top = doc.nodes().find(|n| n.name == "I").unwrap();
+    let at = |name: &str| top.children.iter().filter_map(|c| doc.node(*c)).find(|n| n.name == name).unwrap();
+    let NodeKind::Text(t) = &at("Label").kind else { panic!("not text") };
+    assert_eq!((t.style.font_size, t.style.font_style.as_str(), t.align_h), (20.0, "Semi Bold Italic", figcraft_doc::TextAlignH::Center));
+    let is_red = |c: figcraft_doc::color::Color| (c.r, c.g) == (1.0, 0.0);
+    let shadow = |n: &figcraft_doc::Node| matches!(&n.effects[0].kind, figcraft_doc::EffectKind::DropShadow(s) if is_red(s.color));
+    let row = at("Row");
+    assert!(matches!(&row.strokes[0].kind, figcraft_doc::color::PaintKind::Solid { color } if is_red(*color)));
+    assert_eq!(row.child_layout.sizing_h, figcraft_doc::Sizing::Fill);
+    assert!(shadow(row) && shadow(at("Nested")) && shadow(instance_of(&doc, "Own").0));
+}
+
+/// A layer style given to an instance is its symbol's in that place, by the instance itself or by the
+/// one around it.
+#[test]
+fn a_layer_style_override_of_an_instance_restyles_its_symbol() {
+    let mut shown = styled(master("MI", "SI", "Inner", 20.0, 20.0, vec![]), "fills", json!([solid_fill(0.0, 0.0, 0.0, 1.0)]));
+    shown["groupBehavior"] = json!(1);
+    (shown["includeBackgroundColorInInstance"], shown["includeBackgroundColorInExport"]) = (json!(true), json!(true));
+    let m = master("M", "S", "Main", 40.0, 40.0, vec![instance("Nested", "SI", 0.0, 0.0, 20.0, 20.0, &[])]);
+    let mut d = document(&["P", "S"]);
+    let red = json!({"_class": "style", "fills": [solid_fill(1.0, 0.0, 0.0, 1.0)]});
+    d["layerStyles"] =
+        json!({"_class": "sharedStyleContainer", "objects": [{"_class": "sharedStyle", "do_objectID": "RED", "name": "Red", "value": red}]});
+    let own = instance("Own", "SI", 100.0, 0.0, 20.0, 20.0, &[("Own_layerStyle", json!("RED"))]);
+    let layers = vec![instance("I", "S", 0.0, 0.0, 40.0, 40.0, &[("Nested_layerStyle", json!("RED"))]), own];
+    let z = sketch_zip("2026.3.1", 196, d, &[page("P", "Page", layers), page("S", "Symbols", vec![shown, m])], &[]);
+    let (doc, _) = import(&z, "f").unwrap();
+    let is_red = |n: &figcraft_doc::Node| matches!(&n.fills[..], [p] if matches!(&p.kind, figcraft_doc::color::PaintKind::Solid { color } if (color.r, color.g) == (1.0, 0.0)));
+    let nested = instance_of(&doc, "I").0.children.iter().filter_map(|c| doc.node(*c)).find(|n| n.name == "Nested").unwrap();
+    assert!(is_red(instance_of(&doc, "Own").0) && is_red(nested));
 }
