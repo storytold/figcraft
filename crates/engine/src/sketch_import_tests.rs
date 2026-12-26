@@ -910,7 +910,7 @@ fn sketch_text_keeps_the_platform_tracking() {
 
 /// Apple's text engine counts the letter spacing after a line's last letter when it fits the line:
 /// a tightly set word stays on its line in a box a little too narrow without it, a widely set one
-/// needs that much more room. Edited, the text wraps as any other.
+/// needs that much more room. No saved line breaks are needed for it.
 #[test]
 fn sketch_text_wraps_with_its_last_letter_spacing() {
     // A font this computer has: a stand-in for a missing one keeps saved lines however wide they are.
