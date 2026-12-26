@@ -960,7 +960,7 @@ impl Document {
         let own = (walk.own)(n, pre * world);
         let visit = walk.left.get();
         walk.left.set(visit.saturating_sub(1));
-        if (n.clip && n.kind.is_frame_like() && !n.kind.bounds_follow_children()) || depth >= MAX_RENDER_DEPTH || visit == 0 {
+        if n.hides_contents() || (n.clip && n.kind.is_frame_like() && !n.kind.bounds_follow_children()) || depth >= MAX_RENDER_DEPTH || visit == 0 {
             return own;
         }
         // Each copy of a repeated group's layers is measured where it is drawn.
