@@ -908,6 +908,52 @@ fn sketch_text_keeps_the_platform_tracking() {
     assert_eq!(td.style.variations.get("opsz").copied(), named.then_some(13.0), "{:?}", td.style);
 }
 
+/// Apple's text engine counts the letter spacing after a line's last letter when it fits the line:
+/// a tightly set word stays on its line in a box a little too narrow without it, a widely set one
+/// needs that much more room. Edited, the text wraps as any other.
+#[test]
+fn sketch_text_wraps_with_its_last_letter_spacing() {
+    // A font this computer has: a stand-in for a missing one keeps saved lines however wide they are.
+    let fonts = [
+        ("Inter", "Inter-Regular"),
+        ("Helvetica", "Helvetica"),
+        ("Arial", "ArialMT"),
+        ("Liberation Sans", "LiberationSans"),
+        ("DejaVu Sans", "DejaVuSans"),
+    ];
+    let Some((_, name)) = fonts.into_iter().find(|(family, _)| figcraft_text::find_face(family, "Regular").is_some()) else { return };
+    let open = |kerning: f64, width: f64| {
+        let font = json!({"MSAttributedStringFontAttribute": {"attributes": {"name": name, "size": 20}}, "kerning": kerning});
+        let run = json!({"location": 0, "length": 7, "attributes": font});
+        let sizes = json!({"attributedString": {"string": "one two", "attributes": [run]}, "horizontalSizing": 0, "verticalSizing": 1});
+        let t = shape("text", "Label", [0.0, 0.0, width, 24.0], sizes);
+        let data = base64::engine::general_purpose::STANDARD.encode(sketch_with("64", &[("A", "Page")], &[t]));
+        let mut s = Session::new();
+        s.execute("file.open", &json!({"data": data, "name": "x.sketch"})).unwrap();
+        s
+    };
+    let lines = |s: &Session| {
+        let n = s.doc().unwrap().nodes().find(|n| n.name == "Label").unwrap();
+        figcraft_text::layout_node(n).unwrap().0.lines.len()
+    };
+    for kerning in [-5.0, -1.0, 1.0] {
+        // The line's own width: with the spacing between its seven letters, without the one after them.
+        let s = open(0.0, 1000.0);
+        let n = s.doc().unwrap().nodes().find(|n| n.name == "Label").unwrap();
+        let bare = figcraft_text::layout_node(n).unwrap().0.lines[0].width + 6.0 * kerning;
+        assert!(bare > 30.0, "{bare}");
+        for (off, want) in [(-0.4, 2), (0.0, 1), (0.4, 1)] {
+            let mut s = open(kerning, bare + kerning + off);
+            assert_eq!(lines(&s), want, "kerning {kerning}, {off} px past the line");
+            let id = s.doc().unwrap().nodes().find(|n| n.name == "Label").unwrap().id.to_string();
+            s.execute("text.set", &json!({"id": id, "characters": "one  two"})).unwrap();
+            let t = s.doc().unwrap().nodes().find(|n| n.name == "Label").unwrap();
+            let NodeKind::Text(td) = &t.kind else { panic!("not text") };
+            assert!(td.saved_breaks_for(t.width).is_none(), "an edited text wraps by its own measure");
+        }
+    }
+}
+
 /// A text an override changed is measured again, and the stack around it re-flows: a hugging chip
 /// grows to its new label.
 #[test]

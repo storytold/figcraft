@@ -203,7 +203,10 @@ fn load_sketch(bytes: &[u8], name: &str) -> Option<Result<figcraft_format::Loade
         sketch_line_heights(&mut doc);
         system_text(&mut doc);
         link_instances(&mut doc, false);
+        // Before the reflow, whose heights hang on the lines, and after it for the boxes it resized.
+        keep_platform_lines(&mut doc);
         reflow_overridden_text(&mut doc);
+        keep_platform_lines(&mut doc);
         figcraft_format::Loaded { issues: warnings, ..doc.into() }
     }))
 }
@@ -337,6 +340,54 @@ fn platform_tracking(doc: &mut Document) {
         }
     });
     optical_size_follows_text_size(doc);
+}
+
+/// Apple's text engine fits a line with the letter spacing after its last letter; FigCraft's, like
+/// Figma's, without it. With tight tracking a word that just fits its box there wraps here, with wide
+/// tracking the other way round. Texts whose lines come out different keep that engine's as their
+/// saved line breaks, until they are edited or resized.
+fn keep_platform_lines(doc: &mut Document) {
+    let wrapped = |n: &figcraft_doc::Node| match &n.kind {
+        NodeKind::Text(t) => {
+            t.path.is_none() && t.auto_resize != figcraft_doc::TextAutoResize::WidthAndHeight && t.saved_breaks_for(n.width).is_none()
+        }
+        _ => false,
+    };
+    let ids: Vec<NodeId> = doc.nodes().filter(|n| wrapped(n)).map(|n| n.id).collect();
+    for id in ids {
+        let Some(n) = doc.node(id) else { continue };
+        let NodeKind::Text(t) = &n.kind else { continue };
+        let Some(starts) = platform_line_starts(t, n.width, n.height) else { continue };
+        let w = n.width;
+        if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
+            t.save_breaks(starts, w);
+        }
+    }
+}
+
+/// The chars that start a wrapped line of `t` in a `w` × `h` box where letter spacing counts after a
+/// line's last letter; None when they are the lines FigCraft gives it.
+fn platform_line_starts(t: &figcraft_doc::TextData, w: f64, h: f64) -> Option<Vec<usize>> {
+    // Of several spacings, the one that changes the least; tight and wide ones mixed: none.
+    let each = || t.spans().into_iter().map(|(_, _, s)| s.letter_spacing.resolve(s.font_size));
+    let (low, high) = (each().fold(f64::INFINITY, f64::min), each().fold(f64::NEG_INFINITY, f64::max));
+    let spacing = if high < 0.0 { high } else { low.max(0.0) };
+    if spacing == 0.0 || !spacing.is_finite() || w - spacing <= 0.0 {
+        return None;
+    }
+    let ours = figcraft_text::layout_cached(t, Some(w), Some(h));
+    // Most texts are far from the limit: a wider box changes nothing without a wrapped line, a
+    // narrower one nothing while every line has room to spare.
+    let hangs =
+        if spacing < 0.0 { ours.lines.iter().any(|l| !l.para_end && !l.break_after) } else { ours.lines.iter().any(|l| l.width + spacing > w) };
+    if !hangs || ours.truncated {
+        return None;
+    }
+    let starts = |l: &figcraft_text::TextLayout| -> Vec<usize> {
+        l.lines.iter().zip(l.lines.iter().skip(1)).filter(|(a, _)| !a.break_after).map(|(_, b)| b.char_start).collect()
+    };
+    let theirs = starts(&figcraft_text::layout_cached(t, Some(w - spacing), Some(h)));
+    (theirs != starts(&ours)).then_some(theirs)
 }
 
 /// Figma and Sketch set a variable font's optical size to the text size (within the axis), also

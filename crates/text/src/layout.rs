@@ -991,7 +991,8 @@ fn break_lines(
                     }
                     Some(i)
                 }
-                Some(false) if !any_width && width > room * SAVED_LINE_SLACK + 1.0 => return None,
+                // The engine that saved them may count tight letter spacing after the line's last letter.
+                Some(false) if !any_width && width + it.spacing.min(0.0) > room * SAVED_LINE_SLACK + 1.0 => return None,
                 Some(false) => None,
                 None => (width > room + 1e-6).then(|| {
                     let brk = last_break.filter(|b| *b >= line_start).map_or_else(|| emergency_break(items, first, i), |b| b + 1);
