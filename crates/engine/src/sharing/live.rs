@@ -63,6 +63,7 @@ use crate::{DocState, EngineError, Result, Session, TextEdit, ViewState, bad, sp
 
 mod branch_versions;
 mod branches;
+mod comment_notices;
 mod embed;
 mod events;
 mod high_five;
@@ -71,6 +72,7 @@ mod join;
 mod sync;
 mod types;
 
+pub use comment_notices::{COMMENT_MENTION, COMMENT_REPLY};
 pub use high_five::{HIGH_FIVE_CLAP, HIGH_FIVE_FADE, HIGH_FIVE_WAIT, Hand, Hands, WAVE_NEAR, Wave};
 use host::unavailable;
 pub use host::{MAX_REPORT, hosting_json, with_key};

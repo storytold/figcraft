@@ -1080,9 +1080,14 @@ pub fn join_status(app: &FigApp, ui: &mut Ui, t: &Tokens, session: SessionId) {
     }
 }
 
-/// Why a live session failed, or someone starting a spotlight you don't follow, in the UI language
+/// A live session failure, comment notice or spotlight in the UI language
 /// when it is a message the UI knows (the transport's English otherwise).
 pub(crate) fn failure_text(reason: &str) -> Cow<'_, str> {
+    for key in [figcraft_engine::live::COMMENT_MENTION, figcraft_engine::live::COMMENT_REPLY] {
+        if let Some(file) = key.strip_prefix("{file}").and_then(|suffix| reason.strip_suffix(suffix)) {
+            return Cow::Owned(trf(key, &[("file", &file)]));
+        }
+    }
     if let Some(name) = reason.strip_suffix(figcraft_engine::live::SPOTLIGHTING_SUFFIX) {
         return Cow::Owned(trf("{name} is spotlighting", &[("name", &name)]));
     }

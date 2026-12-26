@@ -224,6 +224,7 @@ impl Session {
         let mut still_waiting = Vec::new();
         let mut out = Vec::new();
         let mut changed_main = false;
+        let mut peer_comments = false;
         let started = web_time::Instant::now();
         let mut processed = 0usize;
         while let Some(m) = waiting.next() {
@@ -295,6 +296,14 @@ impl Session {
                     return;
                 }
             }
+            // Only a peer's comment batch can raise a notice. A welcome can contain the
+            // entire history, and our own changes come back through here too.
+            if let ServerMsg::Changes(acc) = &m
+                && acc.author != client.id()
+                && acc.changes.iter().any(|change| change.is_comment())
+            {
+                peer_comments = true;
+            }
             match client.receive(m, &EngineRecompute) {
                 Ok(more) => {
                     out.extend(more);
@@ -325,9 +334,14 @@ impl Session {
             let doc = super::events::with_own_library(&self.docs, uid, client.document().clone());
             // Edits the server refused were rolled back: say why (the UI's toast).
             let notices: Vec<String> = client.take_notices().iter().map(figcraft_collab::Notice::message).collect();
-            live.synced = Some(doc.clone());
+            let previous = live.synced.replace(doc.clone());
             if !notices.is_empty() {
                 self.message = Some(notices.join("; "));
+            } else if peer_comments
+                && self.message.is_none()
+                && let Some(before) = previous
+            {
+                self.message = super::comment_notices::notice(self, &before, &doc);
             }
             self.live.send(id, out);
             self.apply_remote(uid, doc);
