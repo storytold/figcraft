@@ -942,7 +942,7 @@ a later step can use `{"$step": 0, "field": "ids/0"}` to target the first match.
 |---|---|
 | `list_commands {filter?, brief?}` | Every command: id, label, menu, shortcut, undoable, params doc. `brief: true` leaves the params docs out (a fraction of the size, for scanning all commands) and matches `filter` against the id, label and menu only; one command's params come from `figcraft://command/{id}` (#2534). |
 | `run_command {command, params}` | Run any command (e.g. `align.left`, `layout.add`, `component.create`, `instance.place` (drop an instance at a page point into the frame or auto layout slot under it), `component.exposeInstance` / `instance.exposed` (nested instance properties on instances), `component.makeSlot` / `instance.slotInsert` / `instance.resetSlot` / `instance.clearSlot` (slots, below), `inspect.code` (CSS, HTML + CSS for a whole frame, React, Leptos, Vue, SwiftUI, Jetpack Compose, Android layout XML (`android`), ArkUI or Flutter for a layer; components take their properties as parameters and instances are calls, see Developer Mode below), `inspect.properties` (layout, auto layout, typography, fills, strokes and effects with their style and variable names; `colorFormat`: hex, rgb, css, hsl or hsb), `inspect.assets` (layers under the selection with export settings, icons and images, each with its `kind`), `inspect.code` takes `unit: rem` and `rootFontSize` for CSS, HTML, React, Leptos and Vue, `style.create`, `variable.bind`, `variable.update` (rename, describe, scope), `variable.set` with `{alias}` or a colour calculation (`{alpha}`, `{mix}`), `variable.renameMode` / `variable.removeMode`, `variable.deleteCollection`, `proto.interaction.add`, `codeConnect.set` (components linked to real code, see Developer Mode below)). |
-| `batch {commands: [{command, params}], label?}` | Several commands as one undo step (`command.batch`), which keeps one copy of the document however many steps there are (an `edit.undo` step undoes the batch's edits so far together); all-or-nothing for open documents and their document state. Failed inner commands are removed from the journal; preferences, clipboard, tool state and UI requests are not rolled back. A step can use what an earlier step returned: name it with `"as": "card"` and `{"$ref": "card"}` anywhere in a later step's params becomes the `id` in its result (`{"$step": n}` does the same by zero-based position); `"field"` takes another key or a slash path such as `ids/0` (see Step references below). |
+| `batch {commands: [{command, params?, each?, as?}], label?, onError?}` | Several commands as one undo step (`command.batch`), which keeps one copy of the document however many steps there are (an `edit.undo` step undoes the batch's edits so far together); all-or-nothing for open documents and their document state. Failed inner commands are removed from the journal; preferences, clipboard, tool state and UI requests are not rolled back. A step can use what an earlier step returned: name it with `"as": "card"` and `{"$ref": "card"}` anywhere in a later step's params becomes the `id` in its result (`{"$step": n}` does the same by zero-based position); `"field"` takes another key or a slash path such as `ids/0` (see Step references below). |
 | `create_node {type, x, y, width, height, parent, index, name, text, path, props, fields?, outline?}` | Create a frame, rectangle, ellipse, polygon, star, line, arrow, text, vector, section, component or slice; returns `{id, node}`. `warnings` reports a fontFamily that isn't installed (with where to get it) or a fontStyle that draws in another face. `fields` / `outline` shrink `node` as they do for `get_node`; a bad option is an error and creates nothing. |
 | `mermaid_to_board {source, x?, y?}` | A Mermaid flowchart as editable board objects on the open board: shapes with text joined by connectors that follow them, laid out along the diagram's direction, in one undo step (`board.mermaid`, below under Boards). Returns `{direction, ids, nodes, connectors}`; what a board can't draw is refused with the reason. |
 | `set_properties {ids, props, fields?, outline?}` | `node.set` on layers (geometry, fills, strokes, effects, corner radius, auto layout, sizing, constraints, masks (`isMask`, `maskType: alpha\|vector\|luminance`, `showMask`: the mask also draws as a layer under what it masks), a group's repeat (`repeat: {kind: radial\|horizontal\|vertical, count, offset}` or `null`: its layers drawn `count` times around a circle `offset` below its centre or in a row or column `offset` apart; repeats inside repeats draw at most 10,000 copies together, and an edit that would take one past that (a new repeat, a move into a repeated group, a main component edit its instances would multiply) is refused, while one a file brings in stays as it is through edits, Undo and Redo; a group inside an instance takes its repeat from the main component; `get_node` shows `repeat.drawn: false` when the copy cap keeps a repeat from drawing (repeats around it already multiply past 10,000), and `true` otherwise, a repeat reopened from a file included; `run_command` `object.applyRepeat` makes the copies real layers, the copies of several layers each in a group of their own, outer repeats before the ones in them (refused when holding the copies would change the box of a group a pattern tiles, auto layout included), and `object.ungroup`, `vector.flatten`, `component.create` (and its multiple and set forms) on the group itself, and `bool.subtractEach` / `bool.intersectEach` on layers in it refuse a repeated group until then; SVG and PDF export write the copies of the layers they export as those layers), handoff status (`devStatus: none\|readyForDev\|completed`; marking again clears "Changed"), a section's `sectionContentsHidden`, text…); returns the updated layers (up to 20) and `warnings` (a fontFamily that isn't installed, with where to get it; a fontStyle that draws in another face), which `fields` / `outline` shrink as they do for `get_node`; a bad option is an error and sets nothing. |
@@ -3911,6 +3911,29 @@ references fail only their step, but a malformed `commands` list, an invalid `on
 with the same `as` still reject the whole batch before any step runs. A step that has to wait for
 background work makes the whole call wait, as without `onError`. A nested batch has its own
 `onError`.
+
+### Repeat a command for several rows
+
+In the MCP `batch` tool, give a step an `each` array to run its command once per row.
+For example, to bind two swatches to different variables in one undo step, pass these arguments
+with the layer ids and variable names from your document.
+
+```json
+{"commands":[{"command":"variable.bind","params":{"field":"fill"},"each":[
+  {"ids":[12],"variable":"Blue/500"},
+  {"ids":[15],"variable":"Green/500"}
+]}]}
+```
+
+Each row replaces matching top-level keys in `params`. A row's `props` replaces the whole
+`props` object. Results, error step numbers and `$step` references use the expanded order,
+starting at zero. A repeated step can use earlier names but cannot have its own `as`.
+The usual undo and `onError` rules apply to the expanded steps.
+
+Each group needs at least one object. Across a call, groups can have at most 4096 rows and
+1 MiB of repeated command names and shared parameters, measured as the JSON pair
+`[command, params]` per row. Invalid groups reject the call before the first edit.
+This shorthand belongs to the MCP tool. It sends ordinary steps to `command.batch`.
 
 ### Step references
 

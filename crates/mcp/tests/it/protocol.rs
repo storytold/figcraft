@@ -454,3 +454,50 @@ fn json_results_are_sent_without_indentation() {
     let text = r["result"]["contents"][0]["text"].as_str().expect("a text resource");
     assert_eq!(text, compact(text), "resources send their JSON without indentation");
 }
+
+#[test]
+fn repeated_steps_share_parameters_and_return_addressable_results_in_one_edit() {
+    let mut c = Client::new();
+    let results = c.ok(
+        "batch",
+        json!({"commands":[
+            {"command":"node.create","as":"frame","params":{"type":"frame"}},
+            {"command":"node.create","params":{"parent":{"$ref":"frame"},"type":"text","text":"First"},"each":[
+                {"name":"Heading"},{"name":"Label","text":"Second"}
+            ]},
+            {"command":"text.set","params":{"ids":[{"$step":2}],"text":"Changed"}}
+        ]}),
+    );
+    assert_eq!(results.as_array().unwrap().len(), 4);
+    let frame = c.node(&results[0]["id"]);
+    assert_eq!(frame["children"].as_array().unwrap().len(), 2);
+    assert_eq!(c.node(&results[1]["id"])["characters"], "First");
+    assert_eq!(c.node(&results[2]["id"])["characters"], "Changed");
+    c.ok("undo", json!({}));
+    assert!(c.page_children().is_empty());
+}
+
+#[test]
+fn failed_rows_use_the_batch_policy_and_invalid_expansions_run_nothing() {
+    let mut c = Client::new();
+    let text = c.create(json!({"type":"text","text":"Before"}));
+    let rect = c.create(json!({"type":"rectangle"}));
+    let commands = json!([{"command":"text.set","params":{"text":"After"},"each":[{"ids":[text]},{"ids":[rect]},{"ids":[text],"text":"Last"}]}]);
+    assert!(c.err("batch", json!({"commands":commands})).contains("step 1"));
+    assert_eq!(c.node(&text)["characters"], "Before");
+    let results = c.ok("batch", json!({"commands":commands,"onError":"continue"}));
+    assert_eq!(results[0]["ok"], true);
+    assert_eq!(results[1]["ok"], false);
+    assert_eq!(results[2]["ok"], true);
+    assert_eq!(c.node(&text)["characters"], "Last");
+    for invalid in [
+        json!({"command":"page.rename","each":[]}),
+        json!({"command":"page.rename","each":[{"name":"Changed"},false]}),
+        json!({"command":"page.rename","as":"alias","each":[{"name":"Changed"}]}),
+        json!({"command":"page.rename","params":{"name":"x".repeat(8192)},"each":vec![json!({});512]}),
+    ] {
+        let before = c.doc()["pages"][0]["name"].clone();
+        c.err("batch", json!({"commands":[{"command":"page.rename","params":{"name":"Unexpected"}},invalid],"onError":"continue"}));
+        assert_eq!(c.doc()["pages"][0]["name"], before);
+    }
+}
