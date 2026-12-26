@@ -946,7 +946,7 @@ a later step can use `{"$step": 0, "field": "ids/0"}` to target the first match.
 | `create_node {type, x, y, width, height, parent, index, name, text, path, props, fields?, outline?}` | Create a frame, rectangle, ellipse, polygon, star, line, arrow, text, vector, section, component or slice; returns `{id, node}`. `warnings` reports a fontFamily that isn't installed (with where to get it) or a fontStyle that draws in another face. `fields` / `outline` shrink `node` as they do for `get_node`; a bad option is an error and creates nothing. |
 | `mermaid_to_board {source, x?, y?}` | A Mermaid flowchart as editable board objects on the open board: shapes with text joined by connectors that follow them, laid out along the diagram's direction, in one undo step (`board.mermaid`, below under Boards). Returns `{direction, ids, nodes, connectors}`; what a board can't draw is refused with the reason. |
 | `set_properties {ids, props, fields?, outline?}` | `node.set` on layers (geometry, fills, strokes, effects, corner radius, auto layout, sizing, constraints, masks (`isMask`, `maskType: alpha\|vector\|luminance`, `showMask`: the mask also draws as a layer under what it masks), a group's repeat (`repeat: {kind: radial\|horizontal\|vertical, count, offset}` or `null`: its layers drawn `count` times around a circle `offset` below its centre or in a row or column `offset` apart; repeats inside repeats draw at most 10,000 copies together, and an edit that would take one past that (a new repeat, a move into a repeated group, a main component edit its instances would multiply) is refused, while one a file brings in stays as it is through edits, Undo and Redo; a group inside an instance takes its repeat from the main component; `get_node` shows `repeat.drawn: false` when the copy cap keeps a repeat from drawing (repeats around it already multiply past 10,000), and `true` otherwise, a repeat reopened from a file included; `run_command` `object.applyRepeat` makes the copies real layers, the copies of several layers each in a group of their own, outer repeats before the ones in them (refused when holding the copies would change the box of a group a pattern tiles, auto layout included), and `object.ungroup`, `vector.flatten`, `component.create` (and its multiple and set forms) on the group itself, and `bool.subtractEach` / `bool.intersectEach` on layers in it refuse a repeated group until then; SVG and PDF export write the copies of the layers they export as those layers), handoff status (`devStatus: none\|readyForDev\|completed`; marking again clears "Changed"), a section's `sectionContentsHidden`, text…); returns the updated layers (up to 20) and `warnings` (a fontFamily that isn't installed, with where to get it; a fontStyle that draws in another face), which `fields` / `outline` shrink as they do for `get_node`; a bad option is an error and sets nothing. |
-| `create_node {type, x, y, width, height, parent, index, name, text, path, props, children}` | Create a frame, rectangle, ellipse, polygon, star, line, arrow, text, vector, section, component or slice; returns `{id, node}`. `warnings` reports a fontFamily that isn't installed (with where to get it) or a fontStyle that draws in another face. `children` makes the layers inside it in the same call and undo step: each takes the same keys but `parent`, its own `children` included, and the result's `children` mirrors the tree (`[{id, children?}, …]`), so a batch step names any of them with a `field` path such as `children/1/id`. A refused child is named by its place (`children[1].children[0]: …`) and nothing is made (#2185). |
+| `create_node {type, x, y, width, height, parent, index, name, text, path, data, mode, color, component, properties, overrides, as, props, children}` | Create a frame, rectangle, ellipse, polygon, star, line, arrow, text, vector, section, component, slice, image, svg or instance; returns `{id, node}`. `warnings` reports a fontFamily that isn't installed (with where to get it) or a fontStyle that draws in another face. `children` makes the layers inside it in the same call and undo step: each takes the same keys but `parent`, its own `children` included, and the result's `children` mirrors the tree (`[{id, children?}, …]`), so a batch step names any of them with a `field` path such as `children/1/id`. A refused child is named by its place (`children[1].children[0]: …`) and nothing is made (#2185). Images, SVG files, component instances and named layers can be in the tree too: see [A page in one call](#a-page-in-one-call). |
 | `set_properties {ids, props}` | `node.set` on layers (geometry, fills, strokes, effects, corner radius, auto layout, sizing, constraints, masks (`isMask`, `maskType: alpha\|vector\|luminance`, `showMask`: the mask also draws as a layer under what it masks), a group's repeat (`repeat: {kind: radial\|horizontal\|vertical, count, offset}` or `null`: its layers drawn `count` times around a circle `offset` below its centre or in a row or column `offset` apart; repeats inside repeats draw at most 10,000 copies together, and an edit that would take one past that (a new repeat, a move into a repeated group, a main component edit its instances would multiply) is refused, while one a file brings in stays as it is through edits, Undo and Redo; a group inside an instance takes its repeat from the main component; `get_node` shows `repeat.drawn: false` when the copy cap keeps a repeat from drawing (repeats around it already multiply past 10,000), and `true` otherwise, a repeat reopened from a file included; `run_command` `object.applyRepeat` makes the copies real layers, the copies of several layers each in a group of their own, outer repeats before the ones in them (refused when holding the copies would change the box of a group a pattern tiles, auto layout included), and `object.ungroup`, `vector.flatten`, `component.create` (and its multiple and set forms) on the group itself, and `bool.subtractEach` / `bool.intersectEach` on layers in it refuse a repeated group until then; SVG and PDF export write the copies of the layers they export as those layers), handoff status (`devStatus: none\|readyForDev\|completed`; marking again clears "Changed"), a section's `sectionContentsHidden`, text…); returns the updated layers. |
 | `inspect_document {depth, allPages, fields?, outline?}` | The document as JSON (its `id`, layer tree, styles, selection, history); `fields` selects layer properties, `outline: true` gives a compact tree (below). The tools that act on a document also take `document` (see Naming the document below). |
 | `get_node {id, depth, fields?, outline?}` | One layer as JSON; takes the same `fields` and `outline` options; `pluginData` (`{key: value}`, values as strings) when the layer or page has layer data written with `set_properties {props: {pluginData}}`. |
@@ -3912,6 +3912,43 @@ with the same `as` still reject the whole batch before any step runs. A step tha
 background work makes the whole call wait, as without `onError`. A nested batch has its own
 `onError`.
 
+### A page in one call
+
+`create_node` (engine `node.create`) builds a whole page as one tree, in one undo step. Beside frames,
+texts and shapes, a layer in it, or the layer itself, can be:
+
+| `type` | takes |
+| --- | --- |
+| `image` | `path` or `data` (base64), `mode` (`fill`, `fit`, `crop`, `tile`; default `fill`), `width`, `height` |
+| `svg` | `path` or `data` (base64, or the SVG's own text), `width`, `height`, `color` (every fill and stroke takes it and keeps its opacity; images and masks stay). It becomes a frame of editable layers |
+| `instance` | `component` (a component's or component set's id), `properties` ({name: value}), `overrides` ({layer name: changes}) |
+
+One of `width` and `height` keeps an image's or SVG's proportions; neither uses its own size. All three
+take `x`, `y`, `name` and `props` like any layer, so `"props": {"sizingH": "fill"}` or `{"absolute":
+true}` works in an auto layout parent. They take no `children`. There is no focus point for a cropped
+image: `image.crop` and `image.cropZoom` adjust one afterwards.
+
+`overrides` changes layers inside the instance by name: `text`, `fill`, `image` (a path, or `{path |
+data, mode?}`, which replaces the layer's fills) and any other `set_properties` key. A value given
+here takes the place of a variable bound to it, as with `set_properties`. When two layers
+have the name, put the name of the layer around it first: `Header/Title`.
+
+`"as": "title"` names any layer of the tree. A later step of the same batch takes it as `{"$ref":
+"title"}`, and the result's `named` maps each name to its id:
+
+```json
+{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"create_node","arguments":{
+  "type":"frame","name":"Home","width":800,"props":{"layout":"vertical","gap":24,"padding":40},"children":[
+    {"type":"svg","path":"logo.svg","height":32,"color":"#1D3557"},
+    {"type":"text","as":"title","text":"Spring trips","props":{"fontSize":48,"sizingH":"fill"}},
+    {"type":"image","path":"lake.jpg","height":300,"props":{"sizingH":"fill","cornerRadius":12}},
+    {"type":"instance","component":12,"overrides":{"Label":{"text":"Book now"}}},
+    {"type":"instance","component":12,"overrides":{"Label":{"text":"Ask us"}}}]}}}
+```
+
+Files are read inside the automation folders only, as `image.place` reads them. A name used twice, a
+layer name the instance doesn't have or a file that can't be read refuses the whole call.
+
 ### Step references
 
 A step in a `batch` can use what an earlier step returned. Give the step a name with `"as"` (next to
@@ -3928,7 +3965,11 @@ This builds a nested tree in one call and one undo step, without guessing ids or
 ```
 
 `{"$step": n}` refers to a step by its zero-based position instead, and works in the same places;
-the two can be mixed. Names are any non-empty string and must be unique within the batch.
+the two can be mixed. Names are any non-empty string and must be unique within the batch, together with
+the names `as` gives layers inside a `node.create` step's tree, which work the same way ([A page in one
+call](#a-page-in-one-call)); `"field"` then reads that layer's part of the result. So that every name is
+known and checked before the first step runs, a reference can't stand for a whole `node.create` layer, its
+`children` or an `as`: such a batch is refused. References among a layer's other params work as anywhere.
 
 `"field"` takes something other than the `id`: a key of the result (`{"$ref": "card", "field":
 "name"}`) or a path into it, with `/` between the parts and list items by zero-based index, the way

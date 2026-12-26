@@ -42,3 +42,20 @@ fn create_node_and_set_properties_report_a_font_family_that_isnt_installed() {
     let w = out["warnings"][0].as_str().unwrap();
     assert!(w.contains("Robotoo 7f3b") && w.contains("isn't installed"), "{w}");
 }
+
+#[test]
+fn create_node_makes_a_tree_with_an_svg_and_an_instance_and_names_its_layers() {
+    let mut c = Client::new();
+    let main = c.ok("create_node", json!({"type": "component", "children": [{"type": "text", "name": "Label", "text": "Button"}]}));
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>"##;
+    let out = c.ok(
+        "create_node",
+        json!({"type": "frame", "children": [
+            {"type": "svg", "as": "logo", "data": svg, "color": "#ff0000"},
+            {"type": "instance", "as": "go", "component": main["id"], "overrides": {"Label": {"text": "Go", "fills": ["#00ff00"]}}}
+        ]}),
+    );
+    assert_eq!(out["named"]["go"], out["children"][1]["id"]);
+    let label = c.ok("get_node", json!({"id": out["named"]["go"]}))["children"][0].clone();
+    assert_eq!(label["characters"], "Go", "{label}");
+}

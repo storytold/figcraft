@@ -9,6 +9,11 @@ use super::{CommandSpec, ok};
 use crate::params::{boolean, f64_of, get, id, num, num_or, opt_id, req_targets, string};
 use crate::{EngineError, Result, Session, bad, spec};
 
+mod tree;
+
+pub use tree::reads_file;
+pub(crate) use tree::{carries_data, names};
+
 pub const PLACED_IMAGE_MAX_SIDE: f64 = 4096.0;
 
 /// Frame presets shown by the Frame tool (category, name, width, height).
@@ -59,7 +64,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "node.create",
             "Create layer",
-            "{type: rectangle|ellipse|polygon|star|line|arrow|vector|text|frame|section|component|slice|document, x?, y? (relative to the parent frame; groups don't count), width?, height?, parent? (id; default: the page), index?, name?, text? | characters? (for text), markdown? (for a document: its Markdown source, which its layers are made from: headings, paragraphs, lists, fenced code, links), path? | points? (vector: SVG path data | [[x,y],..]; x/y move their own origin, so the layer's left/top is x/y plus their box's unscaled offset), closed? (vector), props? {node.set keys}, select? (default true), children? ([node.create params without parent, each with children? of its own]: made inside it in the same undo step; the result mirrors the tree, {id, children: [{id, children?}, …]})}",
+            "{type: rectangle|ellipse|polygon|star|line|arrow|vector|text|frame|section|component|slice|document|image|svg|instance, x?, y? (relative to the parent frame; groups don't count), width?, height?, parent? (id; default: the page), index?, name?, text? | characters? (for text), markdown? (for a document: its Markdown source, which its layers are made from: headings, paragraphs, lists, fenced code, links), path? | points? (image, svg: path is the file to read, and one of width and height keeps its proportions; vector: SVG path data | [[x,y],..]; x/y move their own origin, so the layer's left/top is x/y plus their box's unscaled offset), closed? (vector), data? (image: base64; svg: base64 or the SVG text), mode? (image: fill|fit|crop|tile), color? (svg: every fill and stroke takes it), component? (instance: a component or set id), properties? (instance: {name: value}), overrides? (instance: {layer name or Group/name: {text?, fill?, image? (a path | {path | data, mode?}), any other node.set key}}), as? (a name, unique in the tree: later steps take the layer with {\"$ref\": name}, and `named` in the result has its id), props? {node.set keys}, select? (default true), children? ([node.create params without parent, each with children? of its own]: made inside it in the same undo step; the result mirrors the tree, {id, children: [{id, children?}, …]}; image, svg and instance take none)}",
             true,
             create
         ),
@@ -376,17 +381,36 @@ fn keep_fixed_text_height(cmd: &str, doc: &mut Document, nid: NodeId, p: &Value)
 /// object, with children of its own), in one command so one undo step. The result mirrors the
 /// tree: `{id, children: [{id, children: […]}, …]}`, so a batch step names any layer in it with a
 /// `field` path (`children/1/id`). A refused child names its place (`children[1].children[0]: …`)
-/// and nothing is made.
+/// and nothing is made. `named` holds the id of each layer the tree names with `as`.
 pub fn create(s: &mut Session, p: &Value) -> Result<Value> {
+    let names = names(p)?;
+    let mut out = create_tree(s, p)?;
+    if !names.is_empty() {
+        let id_at = |path: &str| if path.is_empty() { out["id"].clone() } else { out.pointer(&format!("/{path}/id")).cloned().unwrap_or_default() };
+        let named: serde_json::Map<String, Value> = names.into_iter().map(|(name, path)| (name, id_at(&path))).collect();
+        out["named"] = Value::Object(named);
+    }
+    Ok(out)
+}
+
+/// What an error says, without the command a [`EngineError::BadParams`] names.
+fn message(e: EngineError) -> String {
+    match e {
+        EngineError::BadParams { msg, .. } => msg,
+        other => other.to_string(),
+    }
+}
+
+fn create_tree(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "node.create";
     let mut out = create_layer(s, p)?;
     let Some(kids) = get(p, "children") else { return Ok(out) };
     let Value::Array(kids) = kids else { return Err(bad(cmd, "`children` must be a list of node.create params")) };
     // The path of the child the error came from, in front of the error.
-    let at = |i: usize, e: crate::EngineError| match e {
-        crate::EngineError::BadParams { cmd, msg } => {
-            let msg = if msg.starts_with("children[") { format!("children[{i}].{msg}") } else { format!("children[{i}]: {msg}") };
-            crate::EngineError::BadParams { cmd, msg }
+    let at = |i: usize, e: EngineError| match e {
+        EngineError::BadParams { .. } | EngineError::Disabled(..) | EngineError::NoNode(_) | EngineError::Other(_) => {
+            let msg = message(e);
+            bad(cmd, if msg.starts_with("children[") { format!("children[{i}].{msg}") } else { format!("children[{i}]: {msg}") })
         }
         other => other,
     };
@@ -400,16 +424,16 @@ pub fn create(s: &mut Session, p: &Value) -> Result<Value> {
         kid.insert("parent".into(), out["id"].clone());
         kid.insert("select".into(), json!(false));
         let kid = Value::Object(kid);
-        made.push(super::refuse_unknown_params(cmd, &kid).and_then(|()| create(s, &kid)).map_err(|e| at(i, e))?);
+        made.push(super::refuse_unknown_params(cmd, &kid).and_then(|()| create_tree(s, &kid)).map_err(|e| at(i, e))?);
     }
     out["children"] = Value::Array(made);
     Ok(out)
 }
 
-fn create_layer(s: &mut Session, p: &Value) -> Result<Value> {
+/// The layer a new one goes in (`parent`, default the page) and the space its x and y are in: the
+/// frame's, as a group has none of its own.
+fn parent_of(s: &Session, p: &Value, section: bool) -> Result<(NodeId, figcraft_geom::Affine)> {
     let cmd = "node.create";
-    let t = string(p, "type").ok_or_else(|| bad(cmd, "`type` is required"))?;
-    let (mut kind, base) = kind_for(&t).ok_or_else(|| bad(cmd, format!("unknown type `{t}`")))?;
     let page = s.page()?;
     let parent = crate::params::opt_id(cmd, p, "parent")?.unwrap_or(page);
     let doc = s.doc()?;
@@ -422,11 +446,25 @@ fn create_layer(s: &mut Session, p: &Value) -> Result<Value> {
     if pn.markdown.is_some() {
         return Err(bad(cmd, crate::markdown_doc::NO_LAYERS_IN));
     }
-    if base == "Section" && !doc.takes_sections(parent) {
+    if section && !doc.takes_sections(parent) {
         return Err(bad(cmd, "sections go on the page or in other sections"));
     }
-    // X and Y are in the frame's space: a group parent has none of its own.
-    let space = if pn.kind.bounds_follow_children() { doc.frame_relative(parent) } else { figcraft_geom::Affine::IDENTITY };
+    Ok((parent, if pn.kind.bounds_follow_children() { doc.frame_relative(parent) } else { figcraft_geom::Affine::IDENTITY }))
+}
+
+fn create_layer(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "node.create";
+    let t = string(p, "type").ok_or_else(|| bad(cmd, "`type` is required"))?;
+    let lower = t.to_ascii_lowercase();
+    tree::check_params(p, &lower)?;
+    let (mut kind, base) = match lower.as_str() {
+        "svg" => return tree::svg(s, p),
+        "instance" => return tree::instance(s, p),
+        "image" => (NodeKind::Rectangle, "Image"),
+        _ => kind_for(&t).ok_or_else(|| bad(cmd, format!("unknown type `{t}`")))?,
+    };
+    let (parent, space) = parent_of(s, p, base == "Section")?;
+    let image = if base == "Image" { Some(tree::image(s, p)?) } else { None };
     let x = num_or(p, "x", 0.0);
     let y = num_or(p, "y", 0.0);
     let (mut w, mut h) = match base {
@@ -436,7 +474,10 @@ fn create_layer(s: &mut Session, p: &Value) -> Result<Value> {
         "Section" => (num_or(p, "width", 400.0), num_or(p, "height", 300.0)),
         // As tall as its blocks: the layout pass sets the height.
         "Document" => (num_or(p, "width", figcraft_doc::MD_WIDTH), 2.0 * figcraft_doc::MD_PAD),
-        _ => (num_or(p, "width", 100.0), num_or(p, "height", 100.0)),
+        _ => match &image {
+            Some((_, w, h)) => (*w, *h),
+            None => (num_or(p, "width", 100.0), num_or(p, "height", 100.0)),
+        },
     };
     let markdown = match get(p, "markdown") {
         None | Some(Value::Null) => None,
@@ -505,6 +546,9 @@ fn create_layer(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = ds.doc_mut();
     let nid = doc.alloc_id();
     let mut node = if base == "Section" { Node::new_section(nid, name, w, h) } else { Node::new(nid, kind, name, w, h) };
+    if let Some((paint, ..)) = image {
+        node.fills = vec![paint];
+    }
     if app_text && let Some(fills) = crate::tools::readable_text_fills(doc, parent) {
         node.fills = fills;
     }
