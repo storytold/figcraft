@@ -442,7 +442,8 @@ Hours in this narrative are the builders' estimates; the tables above supersede 
    another design app (`edit.pasteDesignLayers`: the `.fig` canvas in the clipboard's HTML read
    like a `.fig` file, best effort; tested with clipboard HTML made from our own export only).
    File ▸ Save as… to a `.fig` name writes an experimental export copy and the document keeps its
-   `.figcraft` path. SVG import is editable and
+   `.figcraft` path. Scripts can refresh an SVG with stable element ids and keep local transforms
+   and paint edits (`file.import`, #3650). SVG import is editable and
    checked against a corpus of synthetic files (expected pixels worked out by hand, layer structure,
    export and re-import): groups named from their ids with transforms baked into the layers;
    rectangles (corner radius), ellipses and lines kept as those shapes; gradients with exact

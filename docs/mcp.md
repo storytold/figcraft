@@ -2503,6 +2503,22 @@ and `viewBox`/`preserveAspectRatio` are resolved. The result's `warnings` list w
 Linked files are never read, only data URIs; documents nested more than 256 elements deep
 (references followed) are refused.
 
+**Refreshing a linked SVG (#3650)**
+
+Run `file.import {"path":"badge.svg","linkSvg":true}` and keep the returned frame `id`.
+Later run `file.import {"path":"badge.svg","updateSvg":42}`, replacing 42 with that id.
+Both calls also accept base64 `data` with `name`. Supply the source explicitly each time.
+Only the file stem and element information travel with the drawing. Refresh never opens
+a path found in the document.
+
+Linked artwork always uses a frame, even when ordinary imports use groups. Every imported
+layer needs a unique SVG element id. Use the same source name, active page, element ids,
+layer types and group hierarchy on refresh. A mismatch fails without changing the drawing.
+Refresh keeps the frame position, layer ids, names and stacking order. A layer's local transform,
+fills and stroke paints override the source when they differ from the last import.
+Dimensions, shape or text content, corner radii, stroke settings, effects, blend mode and
+opacity come from the new SVG. Undo reverses the refresh in one step.
+
 ### Importing `.fig` files
 
 `open_file {path}` (a new, untitled document; the file is never saved over) and `file.import`
