@@ -695,6 +695,8 @@ fn patch(
             }
             edited_areas(&last.doc, doc, page, id, lod, &mut areas)?;
         }
+        // Small shadows the system draws show a little past the areas they are counted in.
+        let reach = if doc.system_drawing(page) { reach + crate::fx::SMALL_SHADOW_TAIL as i64 } else { reach };
         for r in areas {
             if let Some(p) = to_px(r, view.scale, px) {
                 damage.push(Px { x0: p.x0 - reach, y0: p.y0 - reach, x1: p.x1 + reach, y1: p.y1 + reach });

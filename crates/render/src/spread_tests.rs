@@ -70,6 +70,19 @@ fn negative_spread_shrinks_an_ellipse_as_an_ellipse() {
     assert_eq!(at(83.0), 0);
 }
 
+/// A box shrunk by more than half its side is gone, not turned inside out; by less, it is a smaller one.
+#[test]
+fn a_box_shrunk_past_its_middle_is_gone() {
+    let square = [(figcraft_geom::kurbo::Shape::to_path(&figcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0), 0.1), FillRule::Winding)];
+    for system in [false, true] {
+        for (by, left) in [(-4.0, 4), (-5.0, 0), (-6.0, 0), (-20.0, 0)] {
+            let a = shadow::spread_alpha(&square, by, Affine::translate((5.0, 5.0)), 20, 20, system).unwrap();
+            let ink = a.pixels().iter().filter(|p| p.alpha() > 0).count();
+            assert_eq!(ink, left, "shrunk by {by}, system {system}");
+        }
+    }
+}
+
 #[test]
 fn spread_keeps_star_points_sharp() {
     let star = NodeKind::Star { count: 5, inner_ratio: 0.381_966 };

@@ -45,9 +45,7 @@ fn small_shadows_are_as_soft_as_the_systems() {
         for (inner, fill) in [(true, 1.0), (false, 1.0), (false, 0.999)] {
             let got = across_edge(true, radius, inner, fill);
             let off = got.iter().zip(want).map(|(g, w)| (g - w).abs()).fold(0.0, f64::max);
-            // The layer such a one is cast from ends a little past the radius, and its tail with it.
-            let most = if fill < 1.0 { 0.035 } else { 0.02 };
-            assert!(off < most, "radius {radius}, inner {inner}, fill {fill}: {got:.2?}, want {want:.2?}");
+            assert!(off < 0.02, "radius {radius}, inner {inner}, fill {fill}: {got:.2?}, want {want:.2?}");
         }
     }
     // Without a radius the edge is sharp, and on another page a radius of 1 is hardly soft.
@@ -59,7 +57,45 @@ fn small_shadows_are_as_soft_as_the_systems() {
 /// Past the small radii both pages draw the same shadow.
 #[test]
 fn larger_shadows_are_the_same_on_every_page() {
-    for inner in [false, true] {
-        assert_eq!(across_edge(true, 12.0, inner, 1.0), across_edge(false, 12.0, inner, 1.0));
+    // From 16 on, one cast from an outline is drawn at half its size.
+    for radius in [12.0, 16.0, 40.0] {
+        for (inner, fill) in [(true, 1.0), (false, 1.0), (false, 0.999)] {
+            assert_eq!(
+                across_edge(true, radius, inner, fill),
+                across_edge(false, radius, inner, fill),
+                "radius {radius}, inner {inner}, fill {fill}"
+            );
+        }
+    }
+}
+
+/// A shadow softer than its radius shows further out than one that isn't: a shape just past the
+/// edge of what is drawn still casts it there, and one cast from a layer's pixels isn't cut.
+#[test]
+fn the_tail_of_a_small_shadow_is_not_cut() {
+    let mut d = Document::new("tail");
+    let page = d.first_page().unwrap();
+    if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+        *system_drawing = true;
+    }
+    let kind = EffectKind::DropShadow(Shadow { color: Color::BLACK, offset: (0.0, 0.0), radius: 0.25, spread: 0.0, ..Shadow::default() });
+    let group = d.create(page, NodeKind::Group, "Group", 10.0, 10.0, 30.0, 30.0).unwrap();
+    let id = d.create(group, NodeKind::Rectangle, "Box", 0.0, 0.0, 30.0, 30.0).unwrap();
+    d.get_mut(id).unwrap().fills = vec![Paint::solid(Color::WHITE)];
+    let alpha = |d: &Document, x: f64| {
+        let v = View { origin: (x, 20.0), scale: 1.0, width: 1, height: 1 };
+        render_view(d, page, &v, &Options { background: Some(Color::TRANSPARENT), ..Default::default() }).unwrap().pixel(0, 0).unwrap().alpha()
+    };
+    for on in [id, group] {
+        d.get_mut(on).unwrap().effects = vec![Effect { kind: kind.clone(), visible: true }];
+        let whole = View { origin: (0.0, 0.0), scale: 1.0, width: 50, height: 50 };
+        let all = render_view(&d, page, &whole, &Options { background: Some(Color::TRANSPARENT), ..Default::default() }).unwrap();
+        // The pixels right of the box's right side, at 40.
+        let tail: Vec<u8> = (40..43).map(|x| all.pixel(x, 20).unwrap().alpha()).collect();
+        assert!(tail[1] >= 5, "{tail:?}");
+        for (x, a) in (40..43).zip(&tail) {
+            assert_eq!(alpha(&d, f64::from(x)), *a, "drawn by itself, {x} pixels in");
+        }
+        d.get_mut(on).unwrap().effects.clear();
     }
 }
