@@ -967,7 +967,10 @@ impl Document {
         let own = (walk.own)(n, pre * world);
         let visit = walk.left.get();
         walk.left.set(visit.saturating_sub(1));
-        if (n.clip && n.kind.is_frame_like() && !n.kind.bounds_follow_children()) || depth >= MAX_RENDER_DEPTH || visit == 0 {
+        let clips = n.clip && n.kind.is_frame_like() && !n.kind.bounds_follow_children();
+        // One that counts for nothing itself still cuts its children off at its box.
+        let within = (clips && own.is_none()).then(|| figcraft_geom::transform_rect_bbox(pre * world, n.local_rect()));
+        if (clips && own.is_some()) || depth >= MAX_RENDER_DEPTH || visit == 0 {
             return own;
         }
         // Each copy of a repeated group's layers is measured where it is drawn.
@@ -980,6 +983,10 @@ impl Document {
                 kids = Some(kids.map_or(r, |k| k.union(r)));
             }
         });
+        let kids = match within {
+            Some(b) => kids.map(|k| k.intersect(b)).filter(|k| k.width() > 0.0 && k.height() > 0.0),
+            None => kids,
+        };
         match (kids, &n.kind) {
             (Some(kids), NodeKind::Group) => Some((walk.grow)(n, kids)),
             // An unclipped frame's effects apply to its children too, past its box included.

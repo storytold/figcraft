@@ -104,6 +104,31 @@ fn an_unpainted_frame_adds_nothing_to_an_export_of_a_page_drawn_as_the_system_dr
     assert_eq!(export_bounds(&d, f).unwrap().x1, 100.0);
 }
 
+/// One that clips adds what of its layers shows in it, and no more; so does what a mask without a
+/// paint of its own clips.
+#[test]
+fn an_unpainted_frame_that_clips_adds_what_shows_in_it() {
+    let (mut d, p) = page();
+    set_system_drawing(&mut d, p, true);
+    let f = d.create(p, NodeKind::Frame, "Card", 0.0, 0.0, 100.0, 60.0).unwrap();
+    let n = d.get_mut(f).unwrap();
+    (n.fills, n.clip) = (vec![Paint::solid(Color::WHITE)], false);
+    let holder = d.create(f, NodeKind::Frame, "Holder", 80.0, 10.0, 80.0, 20.0).unwrap();
+    let n = d.get_mut(holder).unwrap();
+    (n.fills, n.clip) = (vec![], true);
+    let label = d.create(holder, NodeKind::Rectangle, "Label", 5.0, 5.0, 20.0, 10.0).unwrap();
+    d.get_mut(label).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+    assert_eq!(export_bounds(&d, f).unwrap().x1, 105.0);
+    d.get_mut(label).unwrap().width = 200.0;
+    assert_eq!(export_bounds(&d, f).unwrap().x1, 160.0, "cut off at its box");
+    d.get_mut(label).unwrap().width = 20.0;
+    let mask = d.create(holder, NodeKind::Rectangle, "Mask", 0.0, 0.0, 80.0, 20.0).unwrap();
+    let n = d.get_mut(mask).unwrap();
+    (n.fills, n.is_mask, n.mask_type) = (vec![], true, figcraft_doc::MaskType::Vector);
+    d.get_mut(holder).unwrap().children = vec![mask, label];
+    assert_eq!(export_bounds(&d, f).unwrap().x1, 105.0, "what the mask clips, not the mask");
+}
+
 /// A layer exports every pixel it is in, however little of one; a side that arithmetic left a
 /// billionth (or a file's single precision a hundred-thousandth) off a pixel's is on it.
 #[test]
