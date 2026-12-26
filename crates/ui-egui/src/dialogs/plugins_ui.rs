@@ -416,6 +416,11 @@ fn show_docked_tab(app: &mut FigApp) {
     app.ui.docked_plugins = docked;
 }
 
+/// Wrapped options can make a panel or a parameter form taller than the window.
+fn show_controls(window: egui::Window<'_>, ctx: &Context, body: impl FnOnce(&mut Ui)) {
+    window.show(ctx, |ui| super::scrolling_body(ui, body));
+}
+
 /// The panels running plugins show as windows, at first beside the properties panel and each
 /// other (they can be moved): a pressed button or a changed value calls its plugin back
 /// (`plugin.event`); closing one ends its plugin's session.
@@ -430,7 +435,8 @@ fn panel_windows(app: &mut FigApp, ctx: &Context) {
         let mut used = Vec::new();
         // Side by side leftwards from the properties panel, three to a row.
         let at = egui::pos2(right - PANEL_STEP * (i % 3) as f32, 52.0 + 28.0 * (i / 3) as f32);
-        floating(open.title(), ctx).id(Id::unique(("plugin_panel", id))).pivot(Align2::RIGHT_TOP).default_pos(at).open(&mut keep).show(ctx, |ui| {
+        let panel = floating(open.title(), ctx).id(Id::unique(("plugin_panel", id))).pivot(Align2::RIGHT_TOP).default_pos(at);
+        show_controls(panel.open(&mut keep), ctx, |ui| {
             ui.set_width(320.0);
             used = controls(ui, id, &open.panel.controls, &open.values, open.manifest.api, &t, FIELD_W);
         });
@@ -1112,7 +1118,7 @@ fn form_window(app: &mut FigApp, ctx: &Context) {
     let mut pick = None;
     let label = command.label.trim_end_matches(['…', '.']).trim();
     let title = if label.contains(name.as_str()) { label.to_string() } else { format!("{name}: {label}") };
-    window(&title, ctx).id(Id::unique("plugin_form")).open(&mut open).show(ctx, |ui| {
+    show_controls(window(&title, ctx).id(Id::unique("plugin_form")).open(&mut open), ctx, |ui| {
         ui.set_width(320.0);
         for used in controls(ui, &format!("{}/{}", form.id, form.command), &command.params, &form.values, api, &t, FIELD_W) {
             match used {
@@ -1325,7 +1331,7 @@ fn field(ui: &mut Ui, id: Id, p: &Param, current: &Value, field_w: f32) -> Optio
             ui.vertical(|ui| {
                 p.options
                     .iter()
-                    .filter(|o| widgets::radio(ui, value == Some(o.as_str()), o) && value != Some(o.as_str()))
+                    .filter(|o| widgets::wrapped_radio(ui, value == Some(o.as_str()), o, field_w) && value != Some(o.as_str()))
                     .last()
                     .map(|o| Value::String(o.clone()))
             })
