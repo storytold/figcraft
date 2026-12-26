@@ -100,6 +100,20 @@ fn a_page_copies_its_timeline_and_deletes_it_with_the_page() {
     assert!(s.doc().unwrap().timelines.contains_key(&copy), "the copy keeps its own");
 }
 
+/// A page from a `.sketch` file is drawn as in the app it comes from; so is its copy.
+#[test]
+fn a_duplicated_page_is_drawn_as_its_source() {
+    let mut s = Session::new();
+    let page = s.page().unwrap();
+    for drawn in [false, true] {
+        if let NodeKind::Page { system_drawing, .. } = &mut s.doc_mut().unwrap().get_mut(page).unwrap().kind {
+            *system_drawing = drawn;
+        }
+        let copy = id_of(&ex(&mut s, "page.duplicate", json!({"id": page.0})));
+        assert_eq!(s.doc().unwrap().system_drawing(copy), drawn);
+    }
+}
+
 #[test]
 fn page_duplicate_rejects_a_frame() {
     let mut s = Session::new();
