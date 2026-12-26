@@ -344,11 +344,19 @@ fn font_features_of_later_runs() {
     assert!(warnings.iter().any(|w| w.contains("font features")), "{warnings:?}");
 }
 
-/// A run with more features than a text keeps still has its superscript.
+/// A run with more features than a text keeps, or many settings that name none, still has its
+/// superscript, wherever it is in the list.
 #[test]
 fn many_font_features_leave_the_position() {
     let tag = |i: usize| json!({"CTFeatureOpenTypeTag": format!("aa{i:02}"), "CTFeatureOpenTypeValue": 1});
-    let features: Vec<_> = std::iter::once(feature(10, 1)).chain((0..70).map(tag)).collect();
-    let (td, _) = featured(&[(1, json!(features))]);
-    assert_eq!(td.style.position, figcraft_doc::TextPosition::Superscript);
+    let raised = std::iter::once(feature(10, 1));
+    let features: Vec<Vec<Value>> = vec![
+        raised.clone().chain((0..70).map(tag)).collect(),
+        (0..70).map(tag).chain(raised.clone()).collect(),
+        (0..70).map(|_| feature(9999, 1)).chain(raised).collect(),
+    ];
+    for f in features {
+        let (td, _) = featured(&[(1, json!(f))]);
+        assert_eq!(td.style.position, figcraft_doc::TextPosition::Superscript, "{f:?}");
+    }
 }

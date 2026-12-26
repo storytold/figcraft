@@ -4,8 +4,8 @@
 
 use serde_json::{Map as JsonMap, Value, json};
 
-/// Most features read from one run: with the two of [`POSITION`], as many as the REST reader keeps.
-const MAX_FEATURES: usize = 62;
+/// Most features a run has, the two of [`POSITION`] included: as many as the REST reader keeps.
+const MAX_FEATURES: usize = 64;
 /// The features that set where characters sit, which each run has for itself.
 const POSITION: [&str; 2] = ["SUPS", "SUBS"];
 
@@ -13,7 +13,7 @@ const POSITION: [&str; 2] = ["SUPS", "SUBS"];
 /// starts from the text's (its first run's) and would keep that one's.
 pub(super) fn flags(settings: Option<&Value>) -> Value {
     let mut out: JsonMap<String, Value> = POSITION.iter().map(|t| ((*t).to_owned(), json!(0))).collect();
-    for f in settings.and_then(Value::as_array).into_iter().flatten().take(MAX_FEATURES) {
+    for f in settings.and_then(Value::as_array).into_iter().flatten() {
         let number = |k: &str| f.get(k).and_then(Value::as_u64);
         let found = match (number("CTFeatureTypeIdentifier"), number("CTFeatureSelectorIdentifier")) {
             (Some(kind), Some(selector)) => registry(kind, selector),
@@ -22,7 +22,9 @@ pub(super) fn flags(settings: Option<&Value>) -> Value {
                 (t.to_ascii_uppercase(), number("CTFeatureOpenTypeValue") != Some(0))
             }),
         };
-        if let Some((tag, on)) = found {
+        if let Some((tag, on)) = found
+            && (out.len() < MAX_FEATURES || out.contains_key(&tag))
+        {
             out.insert(tag, json!(u8::from(on)));
         }
     }
