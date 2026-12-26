@@ -353,6 +353,47 @@ fn fills_of_graphics_and_instances_are_tints() {
     assert_eq!(solid_of(in_instance(&doc, "Via", "Glyph")), Some([0.0, 1.0, 0.0]));
 }
 
+/// `color:fill-<n>` gives the n-th fill of a frame, a shape or a nested instance another colour.
+/// An instance's fills are its master's: they paint its background, never tint its layers, and a
+/// fill the master doesn't have adds none.
+#[test]
+fn fill_color_overrides_by_index() {
+    let (black, blue) = (solid_fill(0.0, 0.0, 0.0, 1.0), solid_fill(0.0, 0.0, 1.0, 1.0));
+    let mut tile = styled(group("Tile", 0.0, 0.0, 40.0, 40.0, vec![]), "fills", json!([black, blue]));
+    tile["groupBehavior"] = json!(1);
+    let shape = styled(rect("Shape", 50.0, 0.0, 40.0, 40.0), "fills", json!([black, blue]));
+    let leaf = styled(rect("Leaf", 5.0, 5.0, 30.0, 30.0), "fills", json!([black]));
+    let mut icon = styled(master("MI", "SI", "Icon", 40.0, 40.0, vec![leaf]), "fills", json!([blue]));
+    icon["groupBehavior"] = json!(1);
+    icon["includeBackgroundColorInInstance"] = json!(true);
+    icon["includeBackgroundColorInExport"] = json!(true);
+    let mut card = master("MC", "SC", "Card", 160.0, 40.0, vec![tile, shape, instance("Nested", "SI", 100.0, 0.0, 40.0, 40.0, &[])]);
+    card["groupBehavior"] = json!(1);
+    let (red, green) = (color(1.0, 0.0, 0.0, 1.0), color(0.0, 1.0, 0.0, 1.0));
+    let over = |name: &str, prop: &str, c: &Value| {
+        let of = |layer: &str| format!("{layer}_color:{prop}");
+        let (a, b, n) = (of("Tile"), of("Shape"), of("Nested"));
+        instance(name, "SC", 0.0, 0.0, 160.0, 40.0, &[(&a, c.clone()), (&b, c.clone()), (&n, c.clone())])
+    };
+    let via = instance("Path", "SC", 0.0, 0.0, 160.0, 40.0, &[("Nested/Leaf_color:fill-0", green.clone())]);
+    let doc = open_symbols(vec![over("First", "fill-0", &red), over("Second", "fill-1", &green), via], vec![icon, card]);
+    let fills = |inst: &str, name: &str| -> Vec<[f32; 3]> {
+        let paint = |p: &figcraft_doc::color::Paint| match &p.kind {
+            figcraft_doc::color::PaintKind::Solid { color } => Some([color.r, color.g, color.b]),
+            _ => None,
+        };
+        in_instance(&doc, inst, name).fills.iter().filter_map(paint).collect()
+    };
+    let (black, red, green, blue) = ([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    for layer in ["Tile", "Shape"] {
+        assert_eq!(fills("First", layer), [red, blue], "{layer}");
+        assert_eq!(fills("Second", layer), [black, green], "{layer}");
+    }
+    assert_eq!((fills("First", "Nested"), fills("First", "Leaf")), (vec![red], vec![black]));
+    assert_eq!((fills("Second", "Nested"), fills("Second", "Leaf")), (vec![blue], vec![black]));
+    assert_eq!((fills("Path", "Nested"), fills("Path", "Leaf")), (vec![blue], vec![green]));
+}
+
 #[test]
 fn text_color_overrides() {
     let label = text("Label", 0.0, 0.0, 80.0, 20.0, "Go", &[(0, 2, "Helvetica", 14.0, [0.0, 0.0, 0.0, 1.0])]);
