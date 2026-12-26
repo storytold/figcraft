@@ -1404,3 +1404,37 @@ fn inspect_code_is_kept_whole_in_the_conversation() {
     chat.apply(figcraft_agent::ChatEvent::Code { language: "react".into(), code: code.clone() });
     assert!(matches!(chat.entries.last(), Some(Entry::Code { code: c, .. }) if *c == code), "the block holds the code as Inspect made it");
 }
+
+#[test]
+fn picking_agent_images_keeps_readable_files_and_reports_the_bad_one() {
+    use crate::component_swap_default_tests::{centre, click, tree};
+    use std::path::PathBuf;
+
+    struct Picks(Vec<PathBuf>);
+    impl crate::Services for Picks {
+        fn pick_open_many(&mut self, _: &str, _: &[&str]) -> crate::ManyFuture {
+            Box::pin(std::future::ready(Some(std::mem::take(&mut self.0))))
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("figcraft-agent-pick-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let paths = ["first.png", "broken.png", "last.png"].map(|name| dir.join(name));
+    for path in [&paths[0], &paths[2]] {
+        image::RgbaImage::new(1, 1).save(path).unwrap();
+    }
+    std::fs::write(&paths[1], b"bad png").unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(figcraft_engine::Session::new());
+    u.app.services = Box::new(Picks(paths.to_vec()));
+    u.app.ui.left_tab = crate::LeftTab::Agent;
+    u.ctx.enable_accesskit();
+    for label in ["Attach", "Choose images…"] {
+        u.frame(vec![]);
+        let item = tree(&mut u).into_iter().find(|n| n.label() == Some(label)).expect(label);
+        click(&mut u, centre(&item));
+    }
+    u.frame(vec![]);
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(u.app.chat.images.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["first.png", "last.png"]);
+    assert!(u.app.chat.error.as_deref().is_some_and(|e| e.contains("broken.png")));
+}
