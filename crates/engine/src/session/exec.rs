@@ -251,6 +251,8 @@ impl Session {
         crate::fonts::settle_stand_ins(self, mark, result.is_ok());
         board::settle_sticker_recents(self, recents, result.is_ok());
         if self.at_outermost() {
+            // Nothing around the command can refuse it now.
+            self.version_rollback.clear();
             self.plugins.prune_panels(&self.docs);
             // A callback whose widget is gone (it deleted it) reports its panel closed. Inside a
             // caller's own group, the caller settles the results ([`Session::batch_results`]).
@@ -332,6 +334,10 @@ impl Session {
             ds.end_preview();
         }
         let before = self.ds().ok().map(|d| (d.doc.clone(), d.selection.clone(), d.page, d.uid));
+        // The version shown in place of that document goes back with it (a step may end or start one).
+        let preview_before = self.ds().ok().map(|d| d.preview.clone());
+        // Version histories the command (or a step of it) adds to: a refusal puts them back.
+        let versions_mark = self.version_rollback.len();
         // Cut and copy write the clipboard before a later check can refuse the command.
         let clipboard_before = self.clipboard.clone();
         // A failed command must not count a document selection made by a nested batch.
@@ -395,7 +401,11 @@ impl Session {
                     ds.doc = doc;
                     ds.selection = sel;
                     ds.page = page;
+                    if let Some(preview) = preview_before {
+                        ds.preview = preview;
+                    }
                 }
+                self.roll_back_versions(versions_mark);
                 self.clipboard = clipboard_before;
                 self.document_selection_revision = selection_revision_before;
             }
@@ -428,11 +438,15 @@ impl Session {
     /// records anything. `before` is the file before the edit.
     pub(crate) fn check_grouped_edit(&self, id: &str, before: Arc<Document>) -> Result<()> {
         let ds = self.ds()?;
-        let before = Some((before, ds.selection.clone(), ds.page, ds.uid));
-        self.check_instance_structure(id, &before)
-            .and_then(|()| self.check_preview(id, &before))
-            .and_then(|()| self.check_live_access(id, &before))
-            .and_then(|()| self.check_finite_geometry(id, &before))
+        self.check_edit_of(id, &Some((before, ds.selection.clone(), ds.page, ds.uid)))
+    }
+
+    /// [`Self::check_grouped_edit`] for the tab `before` names (the tab active when the edit began).
+    pub(crate) fn check_edit_of(&self, id: &str, before: &Option<(Arc<Document>, Vec<NodeId>, NodeId, u64)>) -> Result<()> {
+        self.check_instance_structure(id, before)
+            .and_then(|()| self.check_preview(id, before))
+            .and_then(|()| self.check_live_access(id, before))
+            .and_then(|()| self.check_finite_geometry(id, before))
     }
 
     /// A version shown in place of the document is read-only: refuse an edit (it is rolled back).

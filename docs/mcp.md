@@ -2137,6 +2137,13 @@ build has no file system, so there the commands that read library files return a
   (`variable.update {variable, hiddenFromPublishing: true}`). Components, styles and variables that
   published assets use (a component's bound variables, a variable's alias targets) come along,
   unoffered. Each asset keeps the version it last changed in; publishing with no changes is refused.
+  Each publication also adds a "Published library" version to the file's history, with
+  `description` as its note and the design as it was published (`version.preview` shows it); the
+  answer's `historyVersion` is that version. When the history is full of named versions (no
+  autosave to make room), the publication is refused and nothing changes: delete old versions first.
+  A refused batch takes its publications and their versions back; inside a batch, saving a
+  `.figcraft` file (this one or a copy) after a publication is refused, so save after the batch
+  (a `.fig` export goes through); so is creating, updating, merging or archiving its branches.
   To publish branch edits, merge them with `branch.merge`, then run `library.publish` from the main
   tab. Save the file (`file.save`) so other files see the new version.
 - **Enable**: `library.add {path}` / `library.remove {id}` (id, name or path) / `library.list

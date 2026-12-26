@@ -136,6 +136,11 @@ pub(crate) fn unique_id(taken: impl Fn(&str) -> bool) -> String {
     }
 }
 
+/// Why `cmd` can't add a named version: the history is full.
+pub(crate) fn history_full(cmd: &str) -> EngineError {
+    EngineError::Disabled(cmd.into(), format!("the version history is full ({} versions): delete old versions first", figcraft_format::MAX_VERSIONS))
+}
+
 /// Whether the active tab is a branch shared in a live session. A version removed from its history
 /// is deleted for everyone by id, even when someone named that autosave in a change not yet received
 /// here, so autosaves are not removed in bulk or to make room in that history.
@@ -147,22 +152,17 @@ fn shared_branch_tab(s: &Session) -> Result<bool> {
 /// history makes room by dropping its oldest autosave (except on a shared branch,
 /// [`shared_branch_tab`]); only one full of named versions refuses.
 pub(super) fn save_version(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "file.saveVersion";
     let shared = shared_branch_tab(s)?;
     let ds = s.ds_mut()?;
-    let full = || {
-        EngineError::Disabled(
-            "file.saveVersion".into(),
-            format!("the version history is full ({} versions): delete old versions first", figcraft_format::MAX_VERSIONS),
-        )
-    };
     if shared && ds.versions.len() >= figcraft_format::MAX_VERSIONS {
-        return Err(full());
+        return Err(history_full(CMD));
     }
     let name =
         string(p, "name").map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("Version {}", ds.versions.len() + 1));
     let description = string(p, "description").unwrap_or_default();
     // The version opens on the page shown when it was saved.
-    add_version(ds, &name, description.trim(), false).ok_or_else(full)
+    add_version(ds, &name, description.trim(), false).ok_or_else(|| history_full(CMD))
 }
 
 /// `version.delete`: the version `id` or `index` names (→ `{ok}`), or with `auto: true` every

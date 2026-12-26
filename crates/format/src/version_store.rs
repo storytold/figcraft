@@ -92,10 +92,13 @@ impl StoredVersion {
     }
 
     /// Copy the pre-compressed member verbatim into `writer` under `name` (zero recompression).
-    pub(crate) fn write_raw_into<W: Write + Seek>(&self, writer: &mut ZipWriter<W>, name: &str) -> Result<(), FormatError> {
+    /// Returns the member's declared unpacked size.
+    pub(crate) fn write_raw_into<W: Write + Seek>(&self, writer: &mut ZipWriter<W>, name: &str) -> Result<u64, FormatError> {
         let mut archive = ZipArchive::new(Cursor::new(self.archive.as_slice())).map_err(io_err)?;
         let entry = archive.by_index_raw(0).map_err(io_err)?;
-        writer.raw_copy_file_rename(entry, name).map_err(io_err)
+        let size = entry.size();
+        writer.raw_copy_file_rename(entry, name).map_err(io_err)?;
+        Ok(size)
     }
 }
 
@@ -149,35 +152,52 @@ impl<W: Write> Write for MergeObject<W> {
     }
 }
 
+struct CountBytes<W> {
+    inner: W,
+    bytes: u64,
+}
+
+impl<W: Write> Write for CountBytes<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.bytes += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 fn write_serialized_json_entry<W: Write + Seek, T: serde::Serialize>(
     writer: &mut ZipWriter<W>,
     name: &str,
     doc: &Document,
     payload: &T,
-) -> Result<(), FormatError> {
-    writer.start_file(name, deflate_options(true)).map_err(io_err)?;
-    let mut buf = BufWriter::with_capacity(256 * 1024, writer);
+    large_file: bool,
+) -> Result<u64, FormatError> {
+    writer.start_file(name, deflate_options(large_file)).map_err(io_err)?;
+    let mut buf = BufWriter::with_capacity(256 * 1024, CountBytes { inner: writer, bytes: 0 });
     let images = native_image_index(doc);
     write!(buf, r#"{{"format":"{}","version":{},"imageIndex":"#, crate::FORMAT, crate::VERSION).map_err(io_err)?;
     serde_json::to_writer(&mut buf, &images).map_err(io_err)?;
     let mut body = MergeObject::new(&mut buf);
     serde_json::to_writer(&mut body, &FiniteValue(payload)).map_err(io_err)?;
     buf.flush().map_err(io_err)?;
-    Ok(())
+    Ok(buf.get_ref().bytes)
 }
 
-pub(crate) fn write_json_entry<W: Write + Seek>(
-    writer: &mut ZipWriter<W>,
-    name: &str,
-    doc: &Document,
-    allow_compact: bool,
-) -> Result<(), FormatError> {
-    if allow_compact {
+fn write_history_entry<W: Write + Seek>(writer: &mut ZipWriter<W>, name: &str, doc: &Document, allow_compact: bool) -> Result<u64, FormatError> {
+    let size = if allow_compact {
         let compact = crate::compact::CompactDocument::new(doc);
-        write_serialized_json_entry(writer, name, doc, &compact)
+        write_serialized_json_entry(writer, name, doc, &compact, false)?
     } else {
-        write_serialized_json_entry(writer, name, doc, doc)
+        write_serialized_json_entry(writer, name, doc, doc, false)?
+    };
+    if size > MAX_MEMBER {
+        return Err(FormatError::Io(format!("{name}: history snapshot is too large")));
     }
+    Ok(size)
 }
 
 pub(crate) fn write_deflated_bytes<W: Write + Seek>(writer: &mut ZipWriter<W>, name: &str, bytes: &[u8]) -> Result<(), FormatError> {
@@ -200,15 +220,60 @@ pub(crate) fn write_image_stream<W: Write + Seek>(writer: &mut ZipWriter<W>, nam
     }
 }
 
-pub(crate) fn write_versions<W: Write + Seek>(
+fn charge_history(budget: &mut u64, size: u64) -> Result<(), FormatError> {
+    *budget = budget.checked_sub(size).ok_or_else(|| FormatError::Io("version history exceeds the native byte limit".into()))?;
+    Ok(())
+}
+
+fn write_doc_snapshot<W: Write + Seek>(
+    writer: &mut ZipWriter<W>,
+    name: &str,
+    doc: &Document,
+    allow_compact: bool,
+    budget: &mut u64,
+) -> Result<u64, FormatError> {
+    // Measure the single-entry archive the reader retains. Compress once, then copy the member.
+    let mut single = ZipWriter::new(Cursor::new(Vec::new()));
+    let size = write_history_entry(&mut single, SINGLE_ENTRY_NAME, doc, allow_compact)?;
+    let bytes = single.finish().map_err(io_err)?;
+    charge_history(budget, bytes.get_ref().len() as u64)?;
+    let mut archive = ZipArchive::new(bytes).map_err(io_err)?;
+    writer.raw_copy_file_rename(archive.by_index_raw(0).map_err(io_err)?, name).map_err(io_err)?;
+    Ok(size)
+}
+
+/// Write a history index, which the reader skips with all its history past `limit` bytes.
+fn write_history_index<W: Write + Seek>(writer: &mut ZipWriter<W>, name: &str, bytes: &[u8], limit: u64) -> Result<u64, FormatError> {
+    if bytes.len() as u64 > limit {
+        return Err(FormatError::Io(format!("{name}: version history index is too large")));
+    }
+    write_deflated_bytes(writer, name, bytes)?;
+    Ok(bytes.len() as u64)
+}
+
+/// The limits the native reader keeps history within: compressed snapshot bytes in RAM, bytes it
+/// unpacks from the whole archive, and the size of each history index.
+pub(crate) struct ReadLimits {
+    pub(crate) history: u64,
+    pub(crate) unpacked: u64,
+    pub(crate) index: u64,
+}
+
+pub(crate) const READ_LIMITS: ReadLimits =
+    ReadLimits { history: crate::MAX_VERSION_BYTES, unpacked: crate::MAX_UNPACKED, index: crate::MAX_VERSION_INDEX };
+
+fn write_versions<W: Write + Seek>(
     writer: &mut ZipWriter<W>,
     dir: &str,
     versions: &[Version],
     allow_compact: bool,
-) -> Result<(), FormatError> {
+    budget: &mut u64,
+    index_limit: u64,
+) -> Result<u64, FormatError> {
     if versions.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
+    let mut unpacked = 0u64;
     let mut ids = BTreeSet::new();
     let mut index = Vec::with_capacity(versions.len());
     for v in versions {
@@ -216,8 +281,8 @@ pub(crate) fn write_versions<W: Write + Seek>(
             return Err(FormatError::Io(format!("invalid or duplicate version id `{}`", v.id)));
         }
         let name = format!("{dir}/{}.json", v.id);
-        match &v.snapshot {
-            Snapshot::Doc(d) => write_json_entry(writer, &name, d, allow_compact)?,
+        unpacked += match &v.snapshot {
+            Snapshot::Doc(d) => write_doc_snapshot(writer, &name, d, allow_compact, budget)?,
             Snapshot::Stored(stored) => {
                 if !allow_compact
                     && stored.uses_compact()
@@ -227,12 +292,13 @@ pub(crate) fn write_versions<W: Write + Seek>(
                 {
                     d.images = stored.images.clone();
                     crate::restore_image_dimensions(text, &mut d.images)?;
-                    write_json_entry(writer, &name, &d, false)?;
+                    write_doc_snapshot(writer, &name, &d, false, budget)?
                 } else {
-                    stored.write_raw_into(writer, &name)?;
+                    charge_history(budget, stored.compressed_len())?;
+                    stored.write_raw_into(writer, &name)?
                 }
             }
-        }
+        };
         index.push(NativeVersionEntry {
             id: v.id.clone(),
             name: v.name.clone(),
@@ -243,7 +309,7 @@ pub(crate) fn write_versions<W: Write + Seek>(
         });
     }
     let index_bytes = craft_figcraft_format::write_version_index(&NativeVersionIndex { versions: index }).map_err(io_err)?;
-    write_deflated_bytes(writer, &format!("{dir}/index.json"), &index_bytes)
+    Ok(unpacked + write_history_index(writer, &format!("{dir}/index.json"), &index_bytes, index_limit)?)
 }
 
 /// Every member of a `.figcraft` archive except the ZIP trailer, in the one order both the
@@ -258,32 +324,52 @@ pub(crate) fn write_archive<W: Write + Seek>(
     thumbnail_png: Option<&[u8]>,
     versions: &[Version],
     branches: &[Branch],
+    beside: Option<&mut BTreeMap<String, ImageData>>,
+) -> Result<(), FormatError> {
+    write_archive_with_limit(z, doc, thumbnail_png, versions, branches, beside, &READ_LIMITS)
+}
+
+pub(crate) fn write_archive_with_limit<W: Write + Seek>(
+    z: &mut ZipWriter<W>,
+    doc: &Document,
+    thumbnail_png: Option<&[u8]>,
+    versions: &[Version],
+    branches: &[Branch],
     mut beside: Option<&mut BTreeMap<String, ImageData>>,
+    limits: &ReadLimits,
 ) -> Result<(), FormatError> {
     let compact = crate::compact::CompactDocument::new(doc);
     let allow_compact = compact.is_compact();
-    write_serialized_json_entry(z, "document.json", doc, &compact)?;
+    // What the reader unpacks before the history (it stops reading images at their own budget).
+    let mut before_history = write_serialized_json_entry(z, "document.json", doc, &compact, true)?;
+    let mut images = 0u64;
     let mut written = BTreeSet::new();
     let branch_images = branches.iter().flat_map(|b| [&b.base.images, &b.head.images].into_iter().chain(b.versions.iter().map(Version::images)));
     for (hash, img) in std::iter::once(&doc.images).chain(versions.iter().map(Version::images)).chain(branch_images).flatten() {
         if written.insert(hash.clone()) {
-            write_image_or_keep(z, format!("images/{hash}"), hash, img, beside.as_deref_mut())?;
+            images += write_image_or_keep(z, format!("images/{hash}"), hash, img, beside.as_deref_mut())?;
         }
     }
+    before_history += images.min(crate::IMAGE_BUDGET.bytes);
     if let Some(t) = thumbnail_png {
         write_stored_bytes(z, "thumbnail.png", t)?;
     }
-    write_versions(z, "versions", versions, allow_compact)?;
+    let mut main_budget = limits.history;
+    let mut history = write_versions(z, "versions", versions, allow_compact, &mut main_budget, limits.index)?;
     if !branches.is_empty() {
+        let mut branch_budget = limits.history;
         let mut ids = BTreeSet::new();
         let mut index = Vec::with_capacity(branches.len());
         for b in branches {
             if !is_valid_version_id(&b.id) || !ids.insert(b.id.as_str()) {
                 return Err(FormatError::Io(format!("invalid or duplicate branch id `{}`", b.id)));
             }
-            write_json_entry(z, &format!("branches/{}/base.json", b.id), &b.base, allow_compact)?;
-            write_json_entry(z, &format!("branches/{}/head.json", b.id), &b.head, allow_compact)?;
-            write_versions(z, &format!("branches/{}/versions", b.id), &b.versions, allow_compact)?;
+            for (part, doc) in [("base", &b.base), ("head", &b.head)] {
+                let size = write_history_entry(z, &format!("branches/{}/{part}.json", b.id), doc, allow_compact)?;
+                charge_history(&mut branch_budget, size)?;
+                history += size;
+            }
+            history += write_versions(z, &format!("branches/{}/versions", b.id), &b.versions, allow_compact, &mut branch_budget, limits.index)?;
             let images = |d: &Document| d.images.keys().cloned().collect::<Vec<String>>();
             index.push(NativeBranchEntry {
                 id: b.id.clone(),
@@ -300,10 +386,15 @@ pub(crate) fn write_archive<W: Write + Seek>(
             });
         }
         let branch_bytes = craft_figcraft_format::write_branch_index(&NativeBranchIndex { branches: index }).map_err(io_err)?;
-        write_deflated_bytes(z, BRANCH_INDEX, &branch_bytes)?;
+        history += write_history_index(z, BRANCH_INDEX, &branch_bytes, limits.index)?;
     }
     if let Some(lib) = &doc.published {
-        write_library(z, lib, &written, beside)?;
+        before_history += write_library(z, lib, &written, beside)?;
+    }
+    // The reader unpacks the history last, within one archive-wide budget: past it, history is
+    // skipped on open and the next save drops it.
+    if history > 0 && before_history.saturating_add(history) > limits.unpacked {
+        return Err(FormatError::Io("version history exceeds the native unpacked size limit".into()));
     }
     Ok(())
 }
@@ -326,21 +417,22 @@ pub fn known_size(doc: &Document, versions: &[Version], branches: &[Branch]) -> 
 }
 
 /// Write image `img` (key `hash`) as member `name`, or keep it in `beside` when given and the
-/// key is a content hash.
+/// key is a content hash. Returns the image's size, which the saved file holds either way (a kept
+/// image is put back into it, see [`crate::images_beside`]).
 fn write_image_or_keep<W: Write + Seek>(
     z: &mut ZipWriter<W>,
     name: String,
     hash: &str,
     img: &ImageData,
     beside: Option<&mut BTreeMap<String, ImageData>>,
-) -> Result<(), FormatError> {
+) -> Result<u64, FormatError> {
     match beside {
         Some(kept) if ImageData::claims_content_hash(hash) => {
             kept.insert(name, img.clone());
-            Ok(())
         }
-        _ => write_image_stream(z, &name, img),
+        _ => write_image_stream(z, &name, img)?,
     }
+    Ok(img.byte_len())
 }
 
 pub(crate) fn write_library<W: Write + Seek>(
@@ -348,16 +440,17 @@ pub(crate) fn write_library<W: Write + Seek>(
     lib: &PublishedLibrary,
     written: &BTreeSet<String>,
     mut beside: Option<&mut BTreeMap<String, ImageData>>,
-) -> Result<(), FormatError> {
+) -> Result<u64, FormatError> {
     let manifest_bytes = craft_figcraft_format::library::write_manifest(&library::to_native_manifest(&lib.manifest)).map_err(io_err)?;
     write_deflated_bytes(writer, craft_figcraft_format::library::MANIFEST, &manifest_bytes)?;
-    write_json_entry(writer, craft_figcraft_format::library::DOCUMENT, &lib.doc, false)?;
+    let mut size = manifest_bytes.len() as u64;
+    size += write_serialized_json_entry(writer, craft_figcraft_format::library::DOCUMENT, &lib.doc, lib.doc.as_ref(), true)?;
     for (hash, img) in &lib.doc.images {
         if written.contains(hash) || !ImageData::is_valid_key(hash) {
             continue;
         }
         let member = format!("{}{hash}", craft_figcraft_format::library::IMAGES_PREFIX);
-        write_image_or_keep(writer, member, hash, img, beside.as_deref_mut())?;
+        size += write_image_or_keep(writer, member, hash, img, beside.as_deref_mut())?;
     }
-    Ok(())
+    Ok(size)
 }
