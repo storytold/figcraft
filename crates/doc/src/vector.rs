@@ -255,6 +255,19 @@ impl VectorNetwork {
         Self { vertices, segments, regions }
     }
 
+    /// Whether the network is one region's outline and nothing else: each segment once in its loops,
+    /// with a side that is filled and one that isn't.
+    pub fn is_one_outline(&self) -> bool {
+        let [region] = self.regions.as_slice() else { return false };
+        let mut used = vec![0u8; self.segments.len()];
+        for i in region.loops.iter().flatten() {
+            if let Some(u) = used.get_mut(*i) {
+                *u = u.saturating_add(1);
+            }
+        }
+        used.iter().all(|u| *u == 1) && (region.loops.len() == 1 || region.winding == WindingRule::EvenOdd)
+    }
+
     /// A network from a bezier path: each subpath becomes a chain (closed subpaths a loop + region).
     pub fn from_path(path: &BezPath) -> Self {
         use figcraft_geom::kurbo::PathEl;

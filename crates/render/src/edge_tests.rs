@@ -205,3 +205,55 @@ fn the_system_cuts_a_border_by_the_shape_it_runs_along() {
     near(draw(false, StrokeAlign::Outside, 0.5, 2.0, half(Color::WHITE), Some(Color::WHITE)), [0.5, 0.625]);
     near(draw(true, StrokeAlign::Outside, 0.5, 2.0, half(Color::WHITE), Some(Color::WHITE)), [0.5, 0.75]);
 }
+
+/// What a border shows is the same as on other pages but along the outline: a line of a network that
+/// is no part of its outline, corners by the border's own join, holes, and all of it where the
+/// budget for layers has no room for the cut.
+#[test]
+fn a_border_the_system_draws_keeps_all_of_itself() {
+    use figcraft_doc::{Region, StrokeAlign, StrokeJoin, VectorNetwork, WindingRule};
+    use figcraft_geom::{BezPath, Rect, Shape as _};
+    let square = |x: f64, side: f64| Rect::new(x, x, x + side, x + side).to_path(0.1);
+    let draw = |system: bool, network: &VectorNetwork, fill: bool, join: StrokeJoin, align: StrokeAlign| {
+        let mut d = Document::new("borders");
+        let page = d.first_page().unwrap();
+        if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+            *system_drawing = system;
+        }
+        let r = d.create(page, NodeKind::Vector { network: network.clone().into() }, "V", 10.0, 10.0, 60.0, 60.0).unwrap();
+        let n = d.get_mut(r).unwrap();
+        (n.fills, n.strokes) = (if fill { vec![Paint::solid(grey(0.5))] } else { vec![] }, vec![Paint::solid(Color::WHITE)]);
+        (n.stroke.weight, n.stroke.align, n.stroke.join) = (4.0, align, join);
+        let opts = Options { background: Some(Color::BLACK), ..Default::default() };
+        render_view(&d, page, &View { origin: (0.0, 0.0), scale: 1.0, width: 80, height: 80 }, &opts).unwrap()
+    };
+    let alike = |network: &VectorNetwork, fill: bool, join: StrokeJoin, align: StrokeAlign, what: &str| {
+        let [plain, system] = [false, true].map(|s| red(&draw(s, network, fill, join, align)));
+        let off = plain.iter().zip(&system).filter(|(a, b)| (*a - *b).abs() > 40.0).count();
+        assert_eq!(off, 0, "{what}, fill {fill}, {align:?}");
+    };
+    let mut with_line = VectorNetwork::from_path(&square(0.0, 40.0));
+    let line = VectorNetwork::from_path(&BezPath::from_vec(vec![
+        figcraft_geom::kurbo::PathEl::MoveTo((50.0, 0.0).into()),
+        figcraft_geom::kurbo::PathEl::LineTo((50.0, 40.0).into()),
+    ]));
+    let first = with_line.vertices.len();
+    with_line.vertices.extend(line.vertices);
+    with_line.segments.extend(line.segments.into_iter().map(|s| figcraft_doc::Segment { a: s.a + first, b: s.b + first, ..s }));
+    let mut holed = square(0.0, 60.0);
+    holed.extend(square(20.0, 20.0));
+    let mut holed = VectorNetwork::from_path(&holed);
+    holed.regions = vec![Region { loops: vec![(0..4).collect(), (4..8).collect()], winding: WindingRule::EvenOdd, ..Default::default() }];
+    let plain = VectorNetwork::from_path(&square(0.0, 40.0));
+    for fill in [true, false] {
+        for align in [StrokeAlign::Inside, StrokeAlign::Outside] {
+            alike(&with_line, fill, StrokeJoin::Miter, align, "a line beside the outline");
+            alike(&holed, fill, StrokeJoin::Miter, align, "a hole");
+            alike(&plain, fill, StrokeJoin::Round, align, "a round join");
+        }
+        // Room for one layer of the shape's size, not for the border's in it.
+        let room = 40 * 40 * 4 * 4;
+        let (tight, _) = crate::layer_budget::within(room, || draw(true, &plain, fill, StrokeJoin::Miter, StrokeAlign::Inside));
+        assert_eq!(red(&tight)[30 * 80 + 12], 255.0, "the border without room for its layer, fill {fill}");
+    }
+}

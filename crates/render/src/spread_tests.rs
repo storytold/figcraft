@@ -289,6 +289,6 @@ fn the_system_spreads_a_box_or_circle_as_one_larger_or_smaller_one() {
             .chain([figcraft_geom::kurbo::PathEl::ClosePath])
             .collect(),
     );
-    assert!(crate::system_curves::grown(&star, 2.0).is_none());
-    assert!(crate::system_curves::grown(&rounded(0.0), -7.0).is_none());
+    assert!(crate::system_curves::grown(&star, 2.0, true).is_none());
+    assert!(crate::system_curves::grown(&rounded(0.0), -7.0, true).is_none());
 }

@@ -147,7 +147,7 @@ pub fn spread_alpha(outlines: &[Outline], spread: f64, xf: Affine, w: u32, h: u3
     if system
         && spread != 0.0
         && let [(path, rule)] = outlines
-        && let Some(tp) = crate::system_curves::grown(path, spread).as_ref().and_then(ts_path)
+        && let Some(tp) = crate::system_curves::grown(path, spread, true).as_ref().and_then(ts_path)
     {
         crate::fine_edges::fill(&mut p, &tp, &fill, *rule, t, true);
         return Some(p);

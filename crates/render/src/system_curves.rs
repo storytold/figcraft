@@ -62,8 +62,9 @@ fn halve(p: [Point; 4], xf: Transform, left: u32, out: &mut PathBuilder) {
 
 /// `path` grown by `by` (shrunk where that is negative) as one shape, its rounded corners longer in
 /// radius by as much and its square ones square: for one closed convex shape (a rounded box, a
-/// circle, a capsule). `None` for any other path, or one that shrinks past a corner's radius or to nothing.
-pub(crate) fn grown(path: &BezPath, by: f64) -> Option<BezPath> {
+/// circle, a capsule). `None` for any other path, or one that shrinks past a corner's radius or to nothing,
+/// or (unless `square`) one with a square corner.
+pub(crate) fn grown(path: &BezPath, by: f64, square: bool) -> Option<BezPath> {
     let sides = sides(path)?;
     // Clockwise on screen or not: which way is out.
     let turn = path.area().signum();
@@ -90,7 +91,7 @@ pub(crate) fn grown(path: &BezPath, by: f64) -> Option<BezPath> {
         // A square corner between two straight sides: where they meet.
         starts.push(if bend.abs() < 1e-3 {
             s.from
-        } else if bend * turn > 0.0 && before.arrives.dot(s.leaves) > -1e-3 && before.handles.is_none() && s.handles.is_none() {
+        } else if square && bend * turn > 0.0 && before.arrives.dot(s.leaves) > -1e-3 && before.handles.is_none() && s.handles.is_none() {
             before.to + before.arrives * ((s.from - before.to).cross(s.leaves) / bend)
         } else {
             return None;

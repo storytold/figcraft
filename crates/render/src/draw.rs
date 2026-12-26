@@ -1172,18 +1172,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         let back = first_back.as_ref().filter(|_| !casts).map(|b| (b, back_cover.as_ref()));
         draw_content(&sub, &mut layer, n, lxf, depth, Surface { back, inner: has_inner.then_some(&inner), contents: None });
     }
-    // A group is no outline of its own: its inner shadows are cast from around what its layers
-    // draw together, over them.
-    if matches!(n.kind, NodeKind::Group) && n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::InnerShadow(_))) {
-        let cover = layer.clone();
-        for e in n.effects.iter().filter(|e| e.visible) {
-            if let EffectKind::InnerShadow(s) = &e.kind
-                && let Some(sh) = shadow::inner_shadow_of(&cover, ctx.scale, ctx.system_drawing, s)
-            {
-                composite(&mut layer, (0, 0), &sh, 1.0, s.blend);
-            }
-        }
-    }
+    draw_group_inner_shadows(ctx, &mut layer, n);
     // Layer blur, noise and texture, in list order, over everything else.
     if !casts {
         layer_effects(ctx, &mut layer, n, id, lxf);
@@ -1294,6 +1283,22 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         return;
     }
     composite(pix, (lx, ly), &layer, op, n.blend);
+}
+
+/// The inner shadows of `n` if it is a group, over its `layer`: a group is no outline of its own, so
+/// they are cast from around what its layers draw together.
+fn draw_group_inner_shadows(ctx: &Ctx, layer: &mut Pixmap, n: &Node) {
+    if !matches!(n.kind, NodeKind::Group) || !n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::InnerShadow(_))) {
+        return;
+    }
+    let cover = layer.clone();
+    for e in n.effects.iter().filter(|e| e.visible) {
+        if let EffectKind::InnerShadow(s) = &e.kind
+            && let Some(sh) = shadow::inner_shadow_of(&cover, ctx.scale, ctx.system_drawing, s)
+        {
+            composite(layer, (0, 0), &sh, 1.0, s.blend);
+        }
+    }
 }
 
 /// `n`'s inner shadows, cast from its outline `shape`, over what `p` holds where its `size` layer
@@ -1660,6 +1665,12 @@ fn system_border(ctx: &Ctx, n: &Node, closed: bool) -> Option<Border> {
     if !ctx.system_edges || !closed || !n.has_visible_stroke() || !plain_stroke(n) || props.sides.is_some() {
         return None;
     }
+    // Only an outline has two sides: a network's other lines are stroked over their middle.
+    if let NodeKind::Vector { network } = &n.kind
+        && !network.is_one_outline()
+    {
+        return None;
+    }
     let opaque = n.fills.iter().any(|f| f.visible && shadow::fills_opaque(ctx.doc, n, f));
     match props.align {
         StrokeAlign::Center => None,
@@ -1669,23 +1680,26 @@ fn system_border(ctx: &Ctx, n: &Node, closed: bool) -> Option<Border> {
     }
 }
 
-/// Draw `n`'s strokes along its closed outline `path` as `how` says, but for its last cut where that
+/// Draw `n`'s strokes along its closed outline `path` (filled by `rule`) as `how` says, but for its last cut where that
 /// is with the fills'. False, with nothing drawn, when it can't.
-fn draw_system_border(ctx: &Ctx, pix: &mut Pixmap, n: &Node, path: &BezPath, how: Border, xf: Affine) -> bool {
+fn draw_system_border(ctx: &Ctx, pix: &mut Pixmap, n: &Node, (path, rule): (&BezPath, FillRule), how: Border, xf: Affine) -> bool {
     let w = n.stroke.weight;
-    let band = match (crate::system_curves::grown(path, w), crate::system_curves::grown(path, -w)) {
+    // A square corner grows square: what shows of an inside border's is cut off, an outside one's
+    // is as its join (a right angle's miter is √2 long).
+    let square = n.stroke.align == StrokeAlign::Inside || (n.stroke.join == StrokeJoin::Miter && n.stroke.miter_limit > std::f64::consts::SQRT_2);
+    let grown = |by| crate::system_curves::grown(path, by, square);
+    let band = match (grown(w), grown(-w)) {
         (Some(mut outer), Some(inner)) => {
             outer.extend(inner);
             (outer, FillRule::EvenOdd)
         }
         _ => (figcraft_pathops::stroke_center(path, w * 2.0, &n.stroke), FillRule::Winding),
     };
-    let (Some(tp), rule) = (ts_path(path), band.1) else { return false };
-    let Some(band) = ts_path(&band.0) else { return false };
-    let cut = (how == Border::Over).then_some((&tp, n.stroke.align == StrokeAlign::Inside));
-    let Some((cover, place)) = edge::border(pix, (&band, rule), cut, xf) else { return true };
+    let (Some(tp), Some(area)) = (ts_path(path), ts_path(&band.0)) else { return false };
+    let cut = (how == Border::Over).then_some((&tp, rule, n.stroke.align == StrokeAlign::Inside));
+    let Some((cover, place)) = edge::border(pix, (&area, band.1), cut, xf) else { return true };
     edge::through(pix, &cover, place, xf, |_, drawn, all, at| {
-        let area = PaintArea { path: all, rule: FillRule::Winding, within: band.bounds() };
+        let area = PaintArea { path: all, rule: FillRule::Winding, within: area.bounds() };
         fill_with(drawn, area, &n.strokes, n.width, n.height, at, ctx, isolates_paints(n));
     })
 }
@@ -1785,22 +1799,23 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
                 && (!(strokes_under && n.has_visible_stroke()) || border == Some(Border::Together))
                 && n.fills.iter().any(|f| f.visible && f.opacity > 0.0)
                 && !clip_covers(n, xf, (pix.width(), pix.height()), ctx.system_edges);
+            let bordered = std::cell::Cell::new(false);
             let contents = |p: &mut Pixmap, at: Affine, below: &Pixmap, place: (i32, i32), clip: &Mask| {
                 let under = Under { clip: Some(clip), replaces: true, ..Under::new(below, place, ctx.under) };
                 if with_contents {
                     draw_children(&Ctx { under: Some(&under), ..*ctx }, p, n, at, depth);
                 }
                 if border == Some(Border::Together)
-                    && let Some((path, _)) = &outline
+                    && let Some((path, rule)) = &outline
                 {
-                    draw_system_border(ctx, p, n, path, Border::Together, at);
+                    bordered.set(draw_system_border(ctx, p, n, (path, *rule), Border::Together, at));
                 }
             };
             let surface = Surface { contents: (with_contents || border == Some(Border::Together)).then_some(&contents), ..surface };
             if border == Some(Border::Under)
-                && let Some((path, _)) = &outline
+                && let Some((path, rule)) = &outline
             {
-                draw_system_border(ctx, pix, n, path, Border::Under, xf);
+                bordered.set(draw_system_border(ctx, pix, n, (path, *rule), Border::Under, xf));
             }
             // One outline cuts the whole surface at once, unless the shadows are cast from what it cuts.
             let cut = surface.shares_edge()
@@ -1824,7 +1839,7 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
                 surface.draw_inner(pix);
             }
             let stroke = |pix: &mut Pixmap| {
-                if !n.has_visible_stroke() || border == Some(Border::Under) || (cut && border == Some(Border::Together)) {
+                if !n.has_visible_stroke() || bordered.get() {
                     return;
                 }
                 let geom = match &n.kind {
@@ -1832,7 +1847,8 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
                     _ => figcraft_doc::geometry::stroke_geometry(n),
                 };
                 if let Some(g) = geom {
-                    if border == Some(Border::Over) && draw_system_border(ctx, pix, n, &g, Border::Over, xf) {
+                    let rule = outline.as_ref().map_or(FillRule::Winding, |(_, r)| *r);
+                    if border == Some(Border::Over) && draw_system_border(ctx, pix, n, (&g, rule), Border::Over, xf) {
                         return;
                     }
                     let area = stroke_area(n, &g, closed);

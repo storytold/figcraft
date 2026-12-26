@@ -111,12 +111,17 @@ pub(crate) fn through(
     true
 }
 
-/// The coverage in `pix` of the `band` along a shape's outline `path` (both placed by `xf`; the band
-/// filled by its rule), cut by that outline to what lies `inside` it or outside where one is given, and
+/// The coverage in `pix` of the `band` along a shape's outline `path` (both placed by `xf` and filled
+/// by their rules), cut by that outline to what lies `inside` it or outside where one is given, and
 /// where that is; `None` when it lies off `pix`. How the system's graphics draw a border on one side
 /// of a shape: in a pixel the outline crosses, the share of it the border covers and the share the
 /// shape does multiply.
-pub(crate) fn border(pix: &Pixmap, (band, rule): (&Path, FillRule), cut: Option<(&Path, bool)>, xf: Affine) -> Option<(Pixmap, (i32, i32))> {
+pub(crate) fn border(
+    pix: &Pixmap,
+    (band, rule): (&Path, FillRule),
+    cut: Option<(&Path, FillRule, bool)>,
+    xf: Affine,
+) -> Option<(Pixmap, (i32, i32))> {
     let t = ts_transform(xf);
     let area = pixels(band.bounds().transform(t)?, pix)?;
     let place = (area.x(), area.y());
@@ -127,8 +132,8 @@ pub(crate) fn border(pix: &Pixmap, (band, rule): (&Path, FillRule), cut: Option<
         Some(c)
     };
     let mut cover = coverage(band, rule)?;
-    if let Some((path, inside)) = cut {
-        crate::fx::mask_by(&mut cover, &coverage(path, FillRule::Winding)?, !inside);
+    if let Some((path, rule, inside)) = cut {
+        crate::fx::mask_by(&mut cover, &coverage(path, rule)?, !inside);
     }
     Some((cover, place))
 }
