@@ -92,6 +92,19 @@ pub(crate) fn open(app: &mut FigApp, f: &OnlineFile) {
     }
 }
 
+/// Search only the last team listing for the current server. Keep the unfiltered list intact.
+pub(super) fn search_team(app: &mut FigApp, ui: &mut Ui, t: &Tokens, query: &str) -> usize {
+    let Some(mut team) = app.session.team().cloned() else { return 0 };
+    let TeamList::Files { files, .. } = &mut team.list else { return 0 };
+    let host = server_host(&team.server);
+    files.retain(|f| super::file_matches(&f.name, host, query));
+    let count = files.len();
+    if count > 0 {
+        team_section(app, ui, t, &team);
+    }
+    count
+}
+
 /// The Online section of the home screen, in `main`.
 pub fn section(app: &mut FigApp, ui: &mut Ui, main: Rect, t: &Tokens) {
     let ctx = ui.ctx().clone();

@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::FigApp;
 use crate::a11y;
-use crate::i18n::tr;
+use crate::i18n::{tr, trn};
 use crate::theme::{Tokens, semibold};
 use crate::widgets;
 
@@ -26,6 +26,7 @@ pub struct ServerFiles {
     key: String,
     /// What the server listed (`collab.serverFiles`' files), once asked.
     files: Option<Vec<Value>>,
+    query: String,
     /// The keyboard goes to the address field on the next frame.
     focus: bool,
 }
@@ -34,7 +35,7 @@ pub struct ServerFiles {
 pub fn open(app: &mut FigApp) {
     let server = app.session.prefs.publish_server.trim().to_string();
     let key = app.ui.live.share_key.as_ref().filter(|(at, _)| *at == server).map(|(_, k)| k.clone()).unwrap_or_default();
-    app.ui.online.server_files = Some(ServerFiles { server, key, files: None, focus: true });
+    app.ui.online.server_files = Some(ServerFiles { server, key, focus: true, ..Default::default() });
 }
 
 /// File `file` was removed from the server: its row goes.
@@ -72,6 +73,7 @@ pub fn dialog(app: &mut FigApp, ctx: &egui::Context) {
     if acts.list && !server.is_empty() && !key.is_empty() {
         let done: crate::Done = Box::new(|app, _, v| {
             if let Some(w) = app.ui.online.server_files.as_mut() {
+                w.query.clear();
                 w.files = Some(v["files"].as_array().cloned().unwrap_or_default());
             }
         });
@@ -113,6 +115,27 @@ fn body(ui: &mut Ui, t: &Tokens, w: &mut ServerFiles, asking: bool) -> Acts {
     match &w.files {
         Some(files) if files.is_empty() => widgets::label(ui, tr("No files on this server"), t.text_secondary),
         Some(files) => {
+            let label = tr("Search server files");
+            let search = widgets::text_input(ui, Id::unique("server_files_search"), &mut w.query, W, label);
+            if !w.query.is_empty()
+                && (search.has_focus() || search.lost_focus())
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                w.query.clear();
+                search.request_focus();
+            }
+            a11y::text(&search, label, &w.query);
+            let query = w.query.trim().to_lowercase();
+            let filtered;
+            let files = if query.is_empty() {
+                files
+            } else {
+                filtered =
+                    files.iter().filter(|f| f["name"].as_str().is_some_and(|s| s.to_lowercase().contains(&query))).cloned().collect::<Vec<_>>();
+                let count = trn("{n} files", filtered.len(), &[]);
+                a11y::announce(&ui.label(egui::RichText::new(&count).color(t.text_secondary)), &count);
+                &filtered
+            };
             egui::ScrollArea::vertical().id_salt("server_files").max_height(280.0).show(ui, |ui| {
                 for f in files {
                     acts.remove = row(ui, t, f).or(acts.remove.take());

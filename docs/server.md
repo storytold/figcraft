@@ -197,7 +197,9 @@ someone in, so keep it off on a server open to anyone.
 - **In the app.** Home ▸ Online asks the server in **Preferences ▸ Collaboration ▸ Server for online sharing** for
   its list each time it opens (not the public server FigCraft ships with, which keeps none) and
   shows it below your own online files, under **Shared by your team on …**. Clicking a row joins
-  the file. Scripts and agents read it from `collab.files {refresh: true}` (`team`).
+  the file. Home search includes the last team list loaded for that server. In **Files on a server…**,
+  use **Search server files** to filter the operator's list by name. Both searches run locally.
+  Scripts and agents read the team list from `collab.files {refresh: true}` (`team`).
 - **Links without a secret.** A file of the list is named by the server and the file:
   `figcraft://join?server=wss://figcraft.example.com/&file=<id>&team=1`. The row's menu copies it
   (**Copy link**), and it can go into a ticket or a chat: it joins only while the file is shared,

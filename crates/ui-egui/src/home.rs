@@ -341,7 +341,7 @@ fn file_matches(name: &str, location: &str, query: &str) -> bool {
 }
 
 /// One search over known files and starter templates. It never sends a query or owner token to a
-/// server; online files are opened through their existing owner-token command only on click.
+/// server. An online result only connects when clicked, with its owner token or team link.
 fn search_results(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
     heading(ui, t, tr("Search results"));
     let query = app.ui.home_view.file_query.trim().to_lowercase();
@@ -370,6 +370,7 @@ fn search_results(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
             }
         }
     }
+    count += online::search_team(app, ui, t, &query);
     let templates: Vec<&Template> = TEMPLATES.iter().filter(|template| matches(template, &query, None)).collect();
     if !templates.is_empty() {
         subheading(ui, t, tr("Templates"));
