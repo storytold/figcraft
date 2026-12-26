@@ -331,35 +331,31 @@ pub(crate) fn effects(cx: &mut Cx, style: &Value, w: f64, h: f64) -> Vec<Value> 
     out
 }
 
-/// The furthest a glass of `distortion` 1 bends the backdrop at its edge, in pixels, whatever the
-/// layer's size.
-const GLASS_BEND: f64 = 66.0;
+/// How soft the edge of a glass of `depth` 1 is, in pixels, on a layer whose shorter side is
+/// [`GLASS_FULL`] or more; on a smaller one as much less.
+const GLASS_SOFT: f64 = 10.0;
 
-/// How far in a glass of `depth` 1 bends the backdrop, in pixels: half the layer's shorter side,
-/// up to this much.
-const GLASS_REACH: f64 = 37.0;
+/// The shorter side of the smallest layer whose glass is as soft as on any larger one.
+const GLASS_FULL: f64 = 80.0;
 
 /// A glass on a `w`×`h` layer. It frosts as Sketch's blurs do (`frost`), splits colours only by
 /// its chromatic aberration and draws no light rim of its own (kits draw theirs with shadows).
 ///
-/// Sketch's `distortion` and `depth` are shares; FigCraft's glass bends by `refraction` × `depth`
-/// and its depth is a length. [`GLASS_BEND`] and [`GLASS_REACH`] fit FigCraft's lens profile to
-/// how far Sketch moves a position-coded backdrop, measured on synthetic files of several sizes,
-/// depths and distortions (within half a pixel). A bend longer than the reach is past what
-/// FigCraft's glass does: it stops at refraction 1.
+/// Its lens pulls the backdrop towards the layer's centre ([`figcraft_doc::Glass::pull`]), measured
+/// on synthetic files with a position-coded backdrop, of several sizes, depths and distortions.
 fn glass(b: &Value, frost: f64, w: f64, h: f64) -> Value {
     let share = |k: &str, neutral: f64| num(b, k).unwrap_or(neutral).clamp(0.0, 1.0);
-    let reach = share("depth", 0.5) * (w.min(h) / 2.0).clamp(0.0, GLASS_REACH);
-    let depth = reach.max(1.0);
     json!({
         "type": "GLASS",
         "visible": true,
         "radius": frost,
         "lightIntensity": 0,
         "dispersion": share("chromaticAberrationMultiplier", 0.0),
-        "refraction": (share("distortion", 0.5) * GLASS_BEND).min(reach) / depth,
-        "depth": depth,
+        "refraction": share("distortion", 0.5),
+        "depth": share("depth", 0.5).max(0.1) * GLASS_SOFT * (w.min(h) / GLASS_FULL).clamp(0.0, 1.0),
+        "pull": true,
         "saturation": num(b, "saturation").unwrap_or(1.0),
+        "brightness": (num(b, "brightness").unwrap_or(1.0) - 1.0) / 2.0,
     })
 }
 

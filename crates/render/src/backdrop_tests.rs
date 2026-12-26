@@ -383,6 +383,7 @@ fn background_blur_in_a_plus_lighter_group_reads_the_groups_own_sum() {
         let got = render_node(&d, frame, 1.0).unwrap().pixel(40, 40).unwrap().alpha();
         assert!(got.abs_diff(want) <= 2, "{system}: {got}, not {want}");
     }
+}
 
 /// A glass's saturation moves the backdrop's colours away from (or to) their grey and leaves greys
 /// and alpha alone; 1 changes nothing.
@@ -427,4 +428,34 @@ fn background_blur_saturation_moves_colours_from_their_grey() {
     assert_eq!(centre("B45A5A", 0.0), [109, 109, 109, 255]);
     assert_eq!(centre("B45A5A", 2.0), [251, 71, 71, 255]);
     assert_eq!(centre("808080", 3.0), [128, 128, 128, 255]);
+}
+
+/// A glass that pulls draws what is behind it towards the middle of its layer: at the middle of an
+/// edge by its share of [`Glass::PULL`], in the middle not at all. Brightness adds to every channel.
+#[test]
+fn a_pulling_glass_draws_its_backdrop_in_from_the_edges() {
+    let shown = |glass: Glass| {
+        let mut d = Document::new("lens");
+        let p = d.first_page().unwrap();
+        let f = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 255.0, 200.0).unwrap();
+        // A level brighter each pixel to the right.
+        let mut ramp = figcraft_color::Gradient::default_for(figcraft_color::GradientKind::Linear, Color::BLACK);
+        ramp.stops = [(0.0, Color::BLACK), (1.0, Color::WHITE)].map(|(position, color)| figcraft_color::ColorStop { position, color }).into();
+        (ramp.from, ramp.to, ramp.width) = ((0.0, 0.5), (1.0, 0.5), (0.0, 1.0));
+        d.get_mut(f).unwrap().fills = vec![Paint { kind: figcraft_color::PaintKind::Gradient(ramp), ..Paint::solid(Color::BLACK) }];
+        let r = d.create(f, NodeKind::Rectangle, "R", 47.0, 20.0, 160.0, 160.0).unwrap();
+        let n = d.get_mut(r).unwrap();
+        n.fills = vec![];
+        n.effects = vec![Effect { kind: EffectKind::Glass(glass), visible: true }];
+        let pix = render_node(&d, f, 1.0).unwrap();
+        move |x: u32, y: u32| f64::from(px(&pix, x, y)[0])
+    };
+    let lens = Glass { pull: true, refraction: 0.5, depth: 4.0, frost: 0.0, dispersion: 0.0, light_intensity: 0.0, ..Glass::default() };
+    let at = shown(lens.clone());
+    let far = Glass::PULL * 0.5;
+    assert!((at(47, 100) - 47.0 - far).abs() < 2.5, "the left edge: {}", at(47, 100));
+    assert!((at(206, 100) - 206.0 + far).abs() < 2.5, "the right edge: {}", at(206, 100));
+    assert!((at(127, 100) - 127.0).abs() < 1.5 && (at(127, 21) - 127.0).abs() < 1.5, "across the middle: {}", at(127, 100));
+    let bright = shown(Glass { brightness: 0.1, ..lens });
+    assert!((bright(127, 100) - at(127, 100) - 25.5).abs() < 1.5, "{}", bright(127, 100));
 }

@@ -349,6 +349,8 @@ fn effect(cx: &mut Ctx, e: &Value) -> Option<Effect> {
                     frost: len(e, "radius").unwrap_or(d.frost),
                     splay: num(e, "splay").unwrap_or(d.splay),
                     saturation: num(e, "saturation").unwrap_or(d.saturation),
+                    brightness: num(e, "brightness").unwrap_or(d.brightness),
+                    pull: flag(e, "pull").unwrap_or(false),
                 }
                 .sanitized(),
             )

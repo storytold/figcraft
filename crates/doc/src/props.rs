@@ -890,6 +890,15 @@ pub struct Glass {
     /// (0–[`Self::MAX_SATURATION`]).
     #[serde(skip_serializing_if = "is_one")]
     pub saturation: f64,
+    /// Added to each of the backdrop's channels (-1–1): 0 leaves it as it is.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub brightness: f64,
+    /// The backdrop is drawn towards the centre of the layer's bounds, the more the further from it,
+    /// instead of in from the nearest edge: as the lens of the system whose file a page came from
+    /// draws it. `refraction` is then a share of [`Self::PULL`] and `depth` how soft the lens' edge
+    /// is (the deviation of a Gaussian).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pull: bool,
 }
 
 /// A saturation that changes nothing, which isn't saved.
@@ -899,7 +908,18 @@ fn is_one(v: &f64) -> bool {
 
 impl Default for Glass {
     fn default() -> Self {
-        Self { light_angle: -45.0, light_intensity: 0.8, refraction: 0.8, depth: 20.0, dispersion: 0.5, frost: 4.0, splay: 0.0, saturation: 1.0 }
+        Self {
+            light_angle: -45.0,
+            light_intensity: 0.8,
+            refraction: 0.8,
+            depth: 20.0,
+            dispersion: 0.5,
+            frost: 4.0,
+            splay: 0.0,
+            saturation: 1.0,
+            brightness: 0.0,
+            pull: false,
+        }
     }
 }
 
@@ -950,13 +970,19 @@ impl Glass {
             light_angle: ok(self.light_angle, d.light_angle, -3600.0, 3600.0),
             light_intensity: ok(self.light_intensity, d.light_intensity, 0.0, 1.0),
             refraction: ok(self.refraction, d.refraction, 0.0, 1.0),
-            depth: ok(self.depth, d.depth, 1.0, 1000.0),
+            depth: ok(self.depth, d.depth, if self.pull { 0.01 } else { 1.0 }, 1000.0),
             dispersion: ok(self.dispersion, d.dispersion, 0.0, 1.0),
             frost: ok(self.frost, d.frost, 0.0, Self::MAX_FROST),
             splay: ok(self.splay, d.splay, 0.0, 1.0),
             saturation: ok(self.saturation, d.saturation, 0.0, Self::MAX_SATURATION),
+            brightness: ok(self.brightness, d.brightness, -1.0, 1.0),
+            pull: self.pull,
         }
     }
+
+    /// How far a glass that pulls ([`Self::pull`]) of `refraction` 1 moves the backdrop at the middle
+    /// of an edge, in document units.
+    pub const PULL: f64 = 58.8;
 
     /// How far `dispersion` splits the colour channels, as a share of the bend: at full dispersion
     /// red moves up to this much further and blue as much less. Matched to the reference tool:
@@ -969,6 +995,10 @@ impl Glass {
     /// [`Self::DISPERSION_SPREAD`] × `dispersion` times that again.
     pub fn max_bend(&self) -> f64 {
         let g = self.sanitized();
+        if g.pull {
+            // At most half as far again as at the middle of an edge, both ways at once in a corner.
+            return g.refraction * Self::PULL * 2.2 * (1.0 + Self::DISPERSION_SPREAD * g.dispersion);
+        }
         g.refraction * g.depth * (1.0 + Self::DISPERSION_SPREAD * g.dispersion)
     }
 }
