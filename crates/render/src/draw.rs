@@ -284,6 +284,27 @@ fn paint_each(
     }
 }
 
+/// Paint `paints`, bottom first, over each of `letters` by itself, as the system's text drawing does
+/// ([`crate::fine_edges::fill_letter`]). False, with nothing drawn, for paints that have to see the
+/// text as a whole: pictures, and those that blend with each other.
+fn fill_letters(ctx: &Ctx, pix: &mut Pixmap, paints: &[Paint], letters: &[tiny_skia::Path], (w, h): (f64, f64), xf: Affine) -> bool {
+    let plain = |p: &Paint| {
+        matches!(p.kind, PaintKind::Solid { .. } | PaintKind::Gradient(_)) && matches!(p.blend, BlendMode::Normal | BlendMode::PassThrough)
+    };
+    if paints.iter().any(|p| p.visible && !plain(p)) {
+        return false;
+    }
+    let scale = xf.determinant().abs().sqrt();
+    for p in paints {
+        let Some(prep) = prepare_at(p, w, h, scale, ctx.doc, (ctx.time, ctx.live.time), ctx.preview) else { continue };
+        let paint = tiny_skia::Paint { shader: prep.shader(), anti_alias: true, ..Default::default() };
+        for letter in letters {
+            crate::fine_edges::fill_letter(pix, letter, &paint, ts_transform(xf));
+        }
+    }
+    true
+}
+
 /// Stroke outline cache: (geometry hash) → outline path.
 fn stroke_cache() -> &'static Mutex<PathCache> {
     static C: OnceLock<Mutex<PathCache>> = OnceLock::new();
@@ -1624,6 +1645,7 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
             let mut ink: Vec<(usize, Ink)> = Vec::new();
             // Group glyphs by style so runs with their own fills paint with them.
             let mut by_style: HashMap<usize, BezPath> = HashMap::new();
+            let mut letters: HashMap<usize, Vec<tiny_skia::Path>> = HashMap::new();
             // Letters on the pixels the system's text drawing puts them on. A stroke follows the
             // outline as designed, so stroked text keeps it.
             let on_pixels = !ctx.designed_letters && has_letters_on_pixels(n, t);
@@ -1637,12 +1659,19 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
                     }
                     None => {
                         let path = on_pixels.then(|| g.pixel_path(gxf)).flatten().unwrap_or_else(|| g.path());
+                        if on_pixels && ctx.system_edges {
+                            letters.entry(g.style).or_default().extend(ts_path(&path));
+                        }
                         by_style.entry(g.style).or_default().extend(path.elements().iter().copied());
                     }
                 }
             }
             for d in &layout.decorations {
-                by_style.entry(d.style).or_default().extend(d.path().elements().iter().copied());
+                let path = d.path();
+                if on_pixels && ctx.system_edges {
+                    letters.entry(d.style).or_default().extend(ts_path(&path));
+                }
+                by_style.entry(d.style).or_default().extend(path.elements().iter().copied());
             }
             // A run can have ink and no outline at all (bitmap-only fonts).
             let mut keys: Vec<usize> = by_style.keys().copied().chain(ink.iter().map(|(style, _)| *style)).collect();
@@ -1652,7 +1681,9 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
             // strokes on top.
             for k in &keys {
                 let fills = layout.styles.get(*k).and_then(|s| s.fills.as_ref()).unwrap_or(&n.fills);
-                if let Some(path) = by_style.get(k) {
+                if let Some(path) = by_style.get(k)
+                    && !letters.get(k).is_some_and(|l| fill_letters(ctx, pix, fills, l, (w, h), gxf))
+                {
                     fill_outline(ctx, pix, n, fills, path, FillRule::Winding, gxf);
                 }
                 for (_, item) in ink.iter().filter(|(style, _)| style == k) {

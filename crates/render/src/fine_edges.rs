@@ -28,8 +28,18 @@ pub(crate) fn fill(pix: &mut Pixmap, path: &tiny_skia::Path, paint: &Paint, rule
     }
     let pieces = chords(path, xf);
     let path = pieces.as_ref().unwrap_or(path);
-    if fill_finer(pix, path, paint, rule, xf).is_none() {
+    if fill_finer(pix, path, paint, Some(rule), xf).is_none() {
         pix.fill_path(path, paint, rule, xf, None);
+    }
+}
+
+/// [`fill`] with the outline of one letter as the system's text drawing fills it: where parts of it
+/// overlap, what they cover of a pixel adds up.
+pub(crate) fn fill_letter(pix: &mut Pixmap, path: &tiny_skia::Path, paint: &Paint, xf: Transform) {
+    let pieces = chords(path, xf);
+    let path = pieces.as_ref().unwrap_or(path);
+    if fill_finer(pix, path, paint, None, xf).is_none() {
+        pix.fill_path(path, paint, FillRule::Winding, xf, None);
     }
 }
 
@@ -41,7 +51,7 @@ pub(crate) fn clip(mask: &mut Mask, path: &tiny_skia::Path, rule: FillRule, xf: 
     let pieces = chords(path, xf);
     let path = pieces.as_ref().unwrap_or(path);
     let size = (mask.width() as i32, mask.height() as i32);
-    let drawn = finer(path, rule, xf, size, |edges, (x, y)| {
+    let drawn = finer(path, Some(rule), xf, size, |edges, (x, y)| {
         let (w, into) = (mask.width() as usize, mask.data_mut());
         for (row, y) in edges.data().chunks_exact(edges.width() as usize).zip(y..) {
             for (v, x) in row.iter().zip(x..) {
@@ -60,8 +70,9 @@ pub(crate) fn clip(mask: &mut Mask, path: &tiny_skia::Path, rule: FillRule, xf: 
     }
 }
 
-/// [`fill`] with finer edges, or `None` (nothing drawn) for a path that keeps tiny-skia's.
-fn fill_finer(pix: &mut Pixmap, path: &tiny_skia::Path, paint: &Paint, rule: FillRule, xf: Transform) -> Option<()> {
+/// [`fill`] with finer edges, or `None` (nothing drawn) for a path that keeps tiny-skia's. Without a
+/// `rule`, overlaps add up ([`fill_letter`]).
+fn fill_finer(pix: &mut Pixmap, path: &tiny_skia::Path, paint: &Paint, rule: Option<FillRule>, xf: Transform) -> Option<()> {
     use tiny_skia::BlendMode as B;
     // The paint alone, already cut to the edges, gives the same by these: what they give goes from
     // the backdrop to the blend in step with the paint's coverage. Clearing is taking it out.
@@ -121,7 +132,7 @@ fn paint_through(pix: &mut Pixmap, edges: &Mask, at: (i32, i32), paint: &Paint, 
 /// tiny-skia's edges, with nothing drawn.
 fn finer(
     path: &tiny_skia::Path,
-    rule: FillRule,
+    rule: Option<FillRule>,
     xf: Transform,
     size: (i32, i32),
     mut draw: impl FnMut(Mask, (i32, i32)) -> Option<()>,
@@ -167,7 +178,9 @@ fn finer(
             *o = if plain { crate::area::box_level(*c) } else { crate::area::level(*c) };
         }
         // Outlines that overlap cover a pixel no more than once, and a hole in one is a hole.
-        if lines.outlines > 1 || cover.iter().any(|c| c.abs() > 1.0 + 1e-6) {
+        if let Some(rule) = rule
+            && (lines.outlines > 1 || cover.iter().any(|c| c.abs() > 1.0 + 1e-6))
+        {
             let mut fine = Mask::new(w * FINER, h * FINER)?;
             fine.fill_path(path, rule, true, xf.post_translate(-x0, -(at as f32)).post_scale(FINER as f32, FINER as f32));
             let mut once = Mask::new(w, h)?;

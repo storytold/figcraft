@@ -169,3 +169,30 @@ fn text_drawn_for_a_vector_export_has_its_letters_as_designed() {
     };
     assert!(off(Alone::Plain) <= 2 && off(Alone::WithEffects) > 20, "{} {}", off(Alone::Plain), off(Alone::WithEffects));
 }
+
+/// The system fills each letter by itself: where two cover the same part of a pixel, the second takes
+/// its share of what the first left. Drawn as one outline, two in one place are as dark as one.
+#[test]
+fn each_letter_is_filled_by_itself_on_a_page_the_system_draws() {
+    let ink = |text: &str, system: bool| {
+        let (mut d, p, id) = scene(41.0, 20.0, |_, t| t.system_text = true);
+        if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(p).unwrap().kind {
+            *system_drawing = system;
+        }
+        let n = d.get_mut(id).unwrap();
+        // The system's text has a whole width; the letter's own isn't.
+        let (layout, _) = figcraft_text::layout_node(n).unwrap();
+        let advance = layout.lines[0].width;
+        let NodeKind::Text(t) = &mut n.kind else { panic!("not a text") };
+        t.characters = text.into();
+        // Each letter on the one before.
+        t.style.letter_spacing = figcraft_doc::LetterSpacing::Pixels(-advance);
+        let pix = render_view(&d, p, &VIEW, &Options { lod: false, ..Options::default() }).unwrap();
+        pix.pixels().iter().map(|c| 255 - u64::from(c.red())).sum::<u64>()
+    };
+    if ink("H", true) == ink("", true) {
+        return; // No font.
+    }
+    assert!(ink("HH", true) > ink("H", true), "the edges are drawn twice");
+    assert_eq!(ink("HH", false), ink("H", false), "one outline");
+}
