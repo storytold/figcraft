@@ -73,10 +73,12 @@ struct Casters {
     /// Of the shadows marked [`Shadow::from_outline`].
     solid: Option<Vec<Outline>>,
     /// The layer's own pixels, moved past its paints, hide its shadows (see
-    /// [`shadow::hiding_cover`](figcraft_render::shadow::hiding_cover)): only its filter has them,
-    /// so it draws those shadows, from the outline still. A filter can't blend with what is under
-    /// the layer: a shadow with a blend mode stays apart, cut out by an image of the pixels.
+    /// [`shadow::hiding_cover`](figcraft_render::shadow::hiding_cover)): only its filter has them.
     blurred: bool,
+    /// The blurred layer's filter draws the marked shadows, from the outline still. All of them or
+    /// none, so they lie in their order. A filter can't blend with what is under the layer: with a
+    /// shadow that has a blend mode they stay apart, cut out by an image of the pixels.
+    in_filter: bool,
     /// Of the others, those with a spread.
     silhouette: Option<Vec<Outline>>,
 }
@@ -85,9 +87,15 @@ impl Casters {
     fn new(doc: &Document, n: &Node) -> Self {
         let solid = figcraft_render::shadow::solid_outline(doc, n);
         let blurred = n.effects.iter().any(|e| matches!(e.kind, EffectKind::LayerBlur(_)) && e.reach() > 0.0);
-        let mut cast = Casters { solid, blurred, silhouette: None };
-        let spreads = |s: &Shadow| s.spread != 0.0 && !(s.from_outline && cast.solid.is_some()) && !cast.in_filter(s);
-        if n.effects.iter().any(|e| e.visible && matches!(&e.kind, EffectKind::DropShadow(s) if spreads(s))) {
+        let any = |f: &dyn Fn(&Shadow) -> bool| n.effects.iter().any(|e| e.visible && matches!(&e.kind, EffectKind::DropShadow(s) if f(s)));
+        let marked = |s: &Shadow| s.from_outline && solid.is_some();
+        let blends = any(&|s| marked(s) && blend_css(s.blend).is_some());
+        // Whether the filter has shadows to draw anyway, and whether some are drawn before it.
+        let (within, apart) = (any(&|s| !marked(s) && s.spread == 0.0), any(&|s| if marked(s) { s.show_behind } else { s.spread != 0.0 }));
+        let in_filter = blurred && !blends && (within || !apart);
+        let spreads = any(&|s| s.spread != 0.0 && !marked(s));
+        let mut cast = Casters { solid, blurred, in_filter, silhouette: None };
+        if spreads {
             cast.silhouette = figcraft_render::shadow::silhouette(doc, n);
         }
         cast
@@ -97,15 +105,9 @@ impl Casters {
         self.solid.is_none() && self.silhouette.is_none()
     }
 
-    /// Whether `s`, cast from the outline, is drawn in the layer's filter for the pixels that
-    /// hide it there.
-    fn in_filter(&self, s: &Shadow) -> bool {
-        self.blurred && s.from_outline && !s.show_behind && blend_css(s.blend).is_none()
-    }
-
     /// What casts `s`; `None`: the layer's pixels.
     fn of(&self, s: &Shadow) -> Option<&[Outline]> {
-        if self.in_filter(s) {
+        if self.in_filter && s.from_outline {
             return None;
         }
         let solid = self.solid.as_deref().filter(|_| s.from_outline);
@@ -1368,6 +1370,15 @@ impl W<'_> {
     /// Drop shadows cast from an outline ([`Casters`]), as geometry under the layer: the outline
     /// offset by the spread (exactly, like the renderer), moved, blurred and faded.
     fn drop_shadows(&mut self, n: &Node, cast: &Casters, xf: Affine, clip: Option<&str>) {
+        // As the renderer has it: under a layer with a blend mode of its own (Normal included)
+        // they blend among themselves, then lie under it as one.
+        let blends = |s: &Shadow| cast.of(s).is_some() && blend_css(s.blend).is_some() && s.color.a > 0.0;
+        let grouped = n.blend != figcraft_color::BlendMode::PassThrough
+            && n.effects.iter().any(|e| e.visible && matches!(&e.kind, EffectKind::DropShadow(s) if blends(s)));
+        let opacity = f64::from(n.opacity.clamp(0.0, 1.0));
+        if grouped {
+            self.body.tag("g").attr("opacity", num(opacity)).attr("style", "isolation:isolate").open();
+        }
         for e in n.effects.iter().filter(|e| e.visible) {
             let EffectKind::DropShadow(s) = &e.kind else { continue };
             let Some(sil) = cast.of(s).filter(|_| s.offset.0.is_finite() && s.offset.1.is_finite()) else { continue };
@@ -1391,13 +1402,16 @@ impl W<'_> {
                 self.cover_input(n, xf, s.from_outline)
             };
             let filter = self.blur_filter(s.radius, region, cover.as_deref());
-            let op = f64::from(s.color.a * n.opacity.clamp(0.0, 1.0));
+            let op = f64::from(s.color.a) * if grouped { 1.0 } else { opacity };
             let style = blend_css(s.blend).map(|b| format!("mix-blend-mode:{b}"));
             let body = self.spread_paths(sil, s.spread, at, &hex(s.color));
             self.body.tag("g").attr("opacity", num(op)).attr_opt("style", style.as_deref()).attr_opt("clip-path", clip.map(clip_url)).open();
             self.body.tag("g").attr_opt("filter", filter.as_deref().map(clip_url)).open();
             self.body.raw(&body);
             self.body.close();
+            self.body.close();
+        }
+        if grouped {
             self.body.close();
         }
     }
