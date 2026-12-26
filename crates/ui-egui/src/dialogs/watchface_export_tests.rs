@@ -459,3 +459,59 @@ fn permission_change_during_picker_never_writes() {
     file_access::confined(Some(&roots), || file_access::by_person(|| app.poll_dialog(&egui::Context::default())));
     assert!(!path.exists());
 }
+
+fn ready_dirty_watchface_for_escape() -> (crate::layers_drag_tests::Ui, Vec<u8>, u64) {
+    let (mut s, a, b) = session();
+    s.execute("pref.keepUnsaved", &serde_json::json!({"on":false})).unwrap();
+    s.execute("node.set", &serde_json::json!({"id":a,"props":{"name":"Day edited"}})).unwrap();
+    assert!(s.ds().unwrap().is_dirty());
+    assert_eq!(s.ds().unwrap().selection, vec![a, b]);
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    let bytes = ready(&mut u.app, a);
+    let uid = u.app.session.ds().unwrap().uid;
+    u.frame(vec![]);
+    assert_ready_watchface_after_escape(&u, &bytes, uid);
+    (u, bytes, uid)
+}
+
+fn assert_ready_watchface_after_escape(u: &crate::layers_drag_tests::Ui, bytes: &[u8], uid: u64) {
+    assert!(u.app.ui.watchface_open, "the ready export stays open");
+    let Some(Phase::Ready { archive, .. }) = u.app.watchface_export.as_ref().map(|s| &s.phase) else {
+        panic!("the ready export was lost");
+    };
+    assert_eq!(archive.bytes.as_slice(), bytes, "exact ZIP bytes are retained");
+    assert_eq!(u.app.session.ds().unwrap().uid, uid);
+    assert!(u.app.session.ds().unwrap().is_dirty());
+    assert!(!u.app.ui.quit);
+}
+
+fn watchface_escape(u: &mut crate::layers_drag_tests::Ui) {
+    u.frame(vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+}
+
+#[test]
+fn escape_window_close_confirmation_preserves_ready_watchface() {
+    let (mut u, bytes, uid) = ready_dirty_watchface_for_escape();
+    crate::windows::request_close(&mut u.app, &u.ctx);
+    assert!(u.app.ui.confirm_close, "dirty window close asks");
+    u.frame(vec![]);
+    assert!(u.app.ui.confirm_close);
+    assert_ready_watchface_after_escape(&u, &bytes, uid);
+    watchface_escape(&mut u);
+    assert!(!u.app.ui.confirm_close, "Escape cancels foreground window close");
+    assert_ready_watchface_after_escape(&u, &bytes, uid);
+}
+
+#[test]
+fn escape_tab_close_confirmation_preserves_ready_watchface() {
+    let (mut u, bytes, uid) = ready_dirty_watchface_for_escape();
+    let active = u.app.session.active;
+    crate::windows::ask_close_tab(&mut u.app, active);
+    assert_eq!(u.app.ui.close_tab, Some(crate::windows::TabClose::Ask(uid)), "dirty tab close asks");
+    u.frame(vec![]);
+    assert_eq!(u.app.ui.close_tab, Some(crate::windows::TabClose::Ask(uid)));
+    assert_ready_watchface_after_escape(&u, &bytes, uid);
+    watchface_escape(&mut u);
+    assert_eq!(u.app.ui.close_tab, None, "Escape cancels foreground tab close");
+    assert_ready_watchface_after_escape(&u, &bytes, uid);
+}
