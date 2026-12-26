@@ -27,6 +27,7 @@ pub mod pattern;
 mod resample;
 pub mod retained;
 pub mod shader;
+mod shading;
 pub mod shadow;
 mod system_curves;
 

@@ -245,6 +245,17 @@ fn system_tile(ctx: &Ctx, img: &ImagePaint, device: Transform, opacity: f32) -> 
     })
 }
 
+/// Gradient paint `p` of a `w` × `h` box, drawn into `path` under `xf` (local → device) on a
+/// `limit`-sized pixmap as the system draws it ([`crate::shading::system`]). `None` for others.
+fn shaded_by_the_system(ctx: &Ctx, p: &Paint, (w, h): (f64, f64), path: &tiny_skia::Path, xf: Affine, limit: (u32, u32)) -> Option<Prepared> {
+    let PaintKind::Gradient(g) = &p.kind else { return None };
+    if !(ctx.system_edges && p.visible && p.opacity > 0.0) {
+        return None;
+    }
+    let size = (crate::paint::paint_side(w), crate::paint::paint_side(h));
+    on_device_pixels(path, xf, limit, 1.0, |_, area, _| crate::shading::system(g, size, p.opacity.clamp(0.0, 1.0), xf, area))
+}
+
 /// The device pixels `path` covers under `xf` (local → device) on a `limit`-sized pixmap, as
 /// `draw`n: given local → device, their area, and the path's bounds there.
 fn on_device_pixels(
@@ -314,6 +325,8 @@ fn paint_each(
     for p in paints {
         let limit = (pix.width(), pix.height());
         let prep = if let Some(prep) = scaled_by_the_system(ctx, p, (w, h), path, xf, limit) {
+            prep
+        } else if let Some(prep) = shaded_by_the_system(ctx, p, (w, h), path, xf, limit) {
             prep
         } else {
             let k = if matches!(p.kind, PaintKind::Image(_)) { stretch } else { scale };
