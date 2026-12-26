@@ -16,7 +16,7 @@ use crate::library::{
     import_variables, is_remote_variable, listed_links, pending, prune, publish, publishable, published_collections, published_variables,
 };
 use crate::library_builtin::is_builtin_link;
-use crate::library_relink::{matches, relink, unlinked};
+use crate::library_relink::{matches, relink_with, unlinked};
 use crate::library_server::{archive, is_mode_key, is_server_link, mode_key, read_archive, shown_path};
 use crate::library_swap::{missing_libraries, retained_origins};
 use crate::live::{NetReply, NetRequest, PublishOptions};
@@ -1115,7 +1115,7 @@ fn relink_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         // Untouched unless something links, so a run that links nothing is no undo step.
         let found = matches(s.doc()?, &lib);
         if !found.is_empty() {
-            linked += relink(s.doc_mut()?, &lib, found)?;
+            linked += relink_with(s.doc_mut()?, &lib, found, false)?;
         }
     }
     Ok(json!({"linked": linked, "unlinked": unlinked(s.doc()?), "skipped": skipped}))

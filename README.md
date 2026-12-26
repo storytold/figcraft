@@ -277,6 +277,8 @@ If you clone it after a first build, run `cargo clean -p figcraft-text` once so 
 
 **Start from a template.** The home screen's Templates tab has nine starter files (a mobile app, a landing page, a dashboard, a design system starter, a wireframe kit, social post sizes, presentation slides, an icon set starter with 54 line icons and a watch face starter), also under File ▸ New from template…. They are built in code from original, synthetic content, so scripts and agents can open them too: `file.newFromTemplate {template}` ([`docs/mcp.md`](docs/mcp.md#starter-templates)).
 
+**Organise projects in folders.** The home screen's project library keeps files in folders without moving them on disk. In the grid, a folder's card shows small pictures of the first few files in it. To mark a folder with a colour, right-click it, or focus it with Tab and press Shift+F10 or the Menu key, then choose Color and a colour; Color ▸ None takes it away. The colour is kept with the library and its name is read out with the folder's, so it never stands alone. Scripts and agents use `projects.colorFolder {id, color}`.
+
 **Choose a file's cover.** Select a frame, or on a board a section, and choose Object ▸ Set as thumbnail (`object.setThumbnail {id}`). The next save shows only that layer in the file's thumbnail and on its Home card. To use the first-page overview again, right-click the chosen frame or section on the canvas, choose Restore default thumbnail, and save. The layer stays in the file.
 
 For the web build, install [trunk](https://trunkrs.dev/) and run `cargo xtask wasm`.

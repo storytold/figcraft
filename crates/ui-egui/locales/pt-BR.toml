@@ -1724,6 +1724,7 @@ status = "draft — needs native review"
 "{n} files" = { one = "{n} arquivo", many = "{n} de arquivos", other = "{n} arquivos" }
 "{n} hours ago" = { one = "há {n} hora", many = "há {n} de horas", other = "há {n} horas" }
 "{n} instances" = { one = "{n} instância", many = "{n} de instâncias", other = "{n} instâncias" }
+"{n} installs" = { one = "{n} instalação", many = "{n} de instalações", other = "{n} instalações" }
 "{n} layers" = { one = "{n} camada", many = "{n} de camadas", other = "{n} camadas" }
 "{n} layers as one file" = { one = "{n} camada em um só arquivo", many = "{n} de camadas em um só arquivo", other = "{n} camadas em um só arquivo" }
 "{n} layers selected" = { one = "{n} camada selecionada", many = "{n} de camadas selecionadas", other = "{n} camadas selecionadas" }

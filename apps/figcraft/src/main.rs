@@ -483,6 +483,7 @@ fn main() -> eframe::Result {
         session.prefs = prefs;
         kept_ports::tell(&mut session);
     }
+    session.template_store = svc.template_store();
     // The project library, or on a first run with it the recent design files to start from. It is
     // in place before the files named on the command line open, so they join it.
     session.projects = svc.projects.take().unwrap_or_else(|| projects_store::seeded(&session.prefs.recent_files));

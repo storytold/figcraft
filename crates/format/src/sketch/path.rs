@@ -180,6 +180,7 @@ fn unstroked(node: &mut Value, depth: usize) {
     }
     if let Some(m) = node.as_object_mut() {
         m.remove("strokes");
+        m.remove(super::style::MORE_BORDERS);
         if let Some(kids) = m.get_mut("children").and_then(Value::as_array_mut) {
             for k in kids {
                 unstroked(k, depth + 1);
