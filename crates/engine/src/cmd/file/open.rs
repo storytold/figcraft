@@ -123,14 +123,15 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("file.open", "`whole` goes with `data`"));
     }
     let path = req_string("file.open", p, "path")?;
-    crate::file_access::allow(&path, crate::file_access::Access::Read)?;
+    let reload = boolean(p, "reload").unwrap_or(false);
+    crate::file_access::allow(&path, crate::file_access::Access::Read).map_err(|e| if reload { reload_refusal(e) } else { e })?;
     // Already open (also through a path alias): switch to it, and say when the file changed on
     // disk since this tab read or saved it (`stale`), or read it again (`reload`).
     if let Some(i) = s.docs.iter().position(|d| d.path.as_deref().is_some_and(|p| crate::file_access::same_file(p, &path))) {
         s.active = i;
         remember(s, &path);
         let stale = s.ds()?.on_disk.as_ref().is_some_and(|read| crate::library::stat(&path).ok().as_ref() != Some(read));
-        if !boolean(p, "reload").unwrap_or(false) {
+        if !reload {
             return Ok(if stale { json!({"index": i, "stale": true}) } else { json!({"index": i}) });
         }
         if s.ds()?.is_dirty() {
@@ -328,9 +329,16 @@ pub(super) fn refresh(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"refreshed": refreshed, "errors": errors, "conflicts": conflict_messages}))
 }
 
+fn reload_refusal(error: EngineError) -> EngineError {
+    EngineError::Other(format!(
+        "{error}. Ask the user to review any unsaved edits in FigCraft before reloading. Revert to saved discards those edits."
+    ))
+}
+
 /// Replace the active tab's document with its file as saved (`file.revert`, `file.open {reload}`).
 pub(super) fn revert(s: &mut Session) -> Result<()> {
     let path = s.ds()?.path.clone().ok_or_else(|| EngineError::Disabled("file.revert".into(), "the file was never saved".into()))?;
+    crate::file_access::allow(&path, crate::file_access::Access::Read).map_err(reload_refusal)?;
     super::cancel_saves(s, s.ds()?.uid);
     // Stamped before reading: a change made during the read makes the next save refuse.
     let on_disk = crate::library::stat(&path).ok();

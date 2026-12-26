@@ -474,6 +474,12 @@ fn named_snapshot(ds: &DocState, path: &str) -> FileSnapshot {
 /// Refuse writing tab `i`'s file to `path` when another tab has that file open, when it would drop
 /// images that weren't loaded, or (without `overwrite`) when its own file changed on disk.
 fn check_destination(s: &Session, i: usize, path: &str, overwrite: bool) -> Result<()> {
+    // Refuse before preparing a background save. The writer still checks the path at use.
+    crate::file_access::allow(path, crate::file_access::Access::Write).map_err(|e| {
+        EngineError::Other(format!(
+            "{e}. If only the agent is restricted, ask the user to choose File ▸ Save in that tab. If the window was started with write roots, manual saves must also stay within them. Saving elsewhere changes the tab's path."
+        ))
+    })?;
     if s.docs.iter().enumerate().any(|(j, d)| j != i && d.path.as_deref().is_some_and(|p| crate::file_access::same_file(p, path))) {
         return Err(EngineError::Other(format!("{} is already open in another tab: switch to it, or save under another name", file_stem(path))));
     }

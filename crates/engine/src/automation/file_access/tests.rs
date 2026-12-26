@@ -824,3 +824,32 @@ fn stamps_detect_same_size_atomic_replacements_with_identical_timestamps() {
         assert!(super::stamp(f.p("outside/secret.txt")).unwrap_err().to_string().contains("automation path rejected"));
     });
 }
+
+#[test]
+fn an_open_file_outside_the_roots_offers_a_manual_save_without_losing_edits() {
+    let f = Fixture::new("manual-save");
+    let path = f.p("outside/open.figcraft");
+    let mut s = Session::new();
+    s.execute("file.save", &json!({"path": path})).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let roots = Arc::new(f.rw());
+    confined(Some(&roots), || {
+        s.execute("node.create", &json!({"type": "rectangle"})).unwrap();
+        for (command, params, hint) in [
+            ("file.save", json!({}), "File ▸ Save"),
+            ("file.save", json!({"path": path, "overwrite": true}), "File ▸ Save"),
+            ("file.open", json!({"path": path, "reload": true}), "unsaved"),
+            ("file.revert", json!({}), "unsaved"),
+        ] {
+            let error = s.execute(command, &params).unwrap_err().to_string();
+            assert!(error.contains("automation path rejected") && error.contains(hint), "{command}: {error}");
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(matches!(crate::cmd::file::PreparedNativeSave::prepare(&mut s, &json!({})), Err(e) if e.to_string().contains("File ▸ Save")));
+    });
+    assert!(s.ds().unwrap().is_dirty());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    s.execute("file.save", &json!({})).unwrap();
+    assert!(!s.ds().unwrap().is_dirty());
+    assert_ne!(std::fs::read(&path).unwrap(), before);
+}
