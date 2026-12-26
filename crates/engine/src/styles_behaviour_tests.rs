@@ -443,6 +443,25 @@ fn two_styled_ranges(characters: &str) -> (Session, NodeId, NodeId, NodeId, Stri
 }
 
 #[test]
+fn editing_an_instance_shifts_its_detached_text_values() {
+    let (mut s, label, _, copy, _, accent, paint) = two_styled_ranges("Hello");
+    run(&mut s, "style.delete", json!({"styles": [accent, paint]}));
+    assert!(node(&s, copy).overrides.contains("textValues/0/2/fontSize"));
+    run(&mut s, "text.edit.begin", json!({"id": copy, "caret": 0}));
+    run(&mut s, "text.edit.insert", json!({"text": "🌿"}));
+    run(&mut s, "text.edit.end", json!({}));
+    // Typing at the start of a styled run extends that run, including the new character.
+    assert!(node(&s, copy).overrides.contains("textValues/0/3/fontSize"));
+    assert!(!node(&s, copy).overrides.contains("textValues/0/2/fontSize"));
+    run(&mut s, "text.style", json!({"id": label, "start": 0, "end": 5, "fontSize": 37}));
+    let layer = node(&s, copy);
+    let text = layer.kind.text().unwrap();
+    assert_eq!(text.characters, "🌿Hello");
+    assert_eq!(text.style_at(1).font_size, 32.0);
+    assert_eq!(text.style_at(2).font_size, 32.0);
+}
+
+#[test]
 fn deleting_one_of_two_equal_characters_keeps_the_survivors_size() {
     for rebuild in [false, true] {
         let (mut s, label, _, copy, _, accent, paint) = two_styled_ranges("Heello");
@@ -703,6 +722,36 @@ fn healing_a_corner_keeps_an_instances_detached_face_paint() {
     assert_eq!(regions(&s, inst_vector).len(), 1);
     assert_ne!(regions(&s, inst_vector)[0].fills, dark_paint, "the removed face's paint is gone");
     assert!(!detached(&s), "with its override");
+}
+
+#[test]
+fn removing_a_face_does_not_transfer_detached_paint_to_a_coincident_subpath() {
+    let mut s = Session::new();
+    run(&mut s, "variable.createCollection", json!({"name": "Tokens", "modes": ["Light", "Dark"]}));
+    run(&mut s, "variable.create", json!({"collection": "Tokens", "name": "ink", "type": "color", "values": {"Light": "#FFFFFF", "Dark": "#000000"}}));
+    let ink = sid(run(&mut s, "style.create", json!({"type": "paint", "name": "Ink", "value": ["#FFFFFF"]})));
+    run(&mut s, "style.bind", json!({"style": ink, "field": "fill", "variable": "ink"}));
+    let vector = id(run(&mut s, "vector.create", json!({"path": "M0 0h30v30h-30z M0 0h30v30z"})));
+    {
+        let n = s.doc_mut().unwrap().get_mut(vector).unwrap();
+        let NodeKind::Vector { network } = &mut n.kind else { panic!("a vector") };
+        // Independent subpaths with coincident coordinates, but distinct vertex indices.
+        network.regions = vec![
+            Region { loops: vec![vec![0, 1, 2, 3]], fill_style: Some(ink.clone()), fills: Some(vec![Paint::solid(Color::WHITE)]), ..Default::default() },
+            Region { loops: vec![vec![4, 5, 6]], fills: Some(vec![Paint::solid(Color::WHITE)]), ..Default::default() },
+        ];
+    }
+    let main = id(run(&mut s, "component.create", json!({"ids": [vector]})));
+    let inst = id(run(&mut s, "instance.create", json!({"component": main})));
+    run(&mut s, "variable.setMode", json!({"ids": [inst], "collection": "Tokens", "mode": "Dark"}));
+    let copy = node(&s, inst).children[0];
+    run(&mut s, "style.delete", json!({"styles": [ink]}));
+    assert_ne!(regions(&s, copy)[0].fills, regions(&s, vector)[0].fills);
+    run(&mut s, "vector.edit.begin", json!({"id": vector}));
+    run(&mut s, "vector.edit.delete", json!({"vertices": [0, 1, 2, 3]}));
+    assert_eq!(regions(&s, copy).len(), 1);
+    assert_eq!(regions(&s, copy)[0].fills, Some(vec![Paint::solid(Color::WHITE)]));
+    assert!(!node(&s, copy).overrides.iter().any(|g| g.starts_with(crate::components::REGION_FILL)));
 }
 
 #[test]
