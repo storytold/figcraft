@@ -404,10 +404,18 @@ fn actual_accesskit_has_40_distinct_named_watchface_pixel_fields() {
     setup.assign_active(a).unwrap();
     u.ctx.enable_accesskit();
     let mut names = std::collections::BTreeSet::new();
+    let mut widths = std::collections::BTreeMap::new();
     for _ in 0..4 {
         let out = u.frame_output(vec![]);
         if let Some(update) = out.platform_output.accesskit_update {
-            names.extend(update.nodes.into_iter().filter_map(|(_, node)| node.label().map(str::to_owned)));
+            for (_, node) in update.nodes {
+                if let Some(name) = node.label() {
+                    names.insert(name.to_owned());
+                    if let Some(bounds) = node.bounds() {
+                        widths.insert(name.to_owned(), bounds.x1 - bounds.x0);
+                    }
+                }
+            }
         }
     }
     assert!(u.app.ui.watchface_open, "setup dialog stayed open");
@@ -416,6 +424,8 @@ fn actual_accesskit_has_40_distinct_named_watchface_pixel_fields() {
             for field in ["X", "Y", "Width", "Height"] {
                 let name = format!("{mode} {role} {field}");
                 assert!(names.contains(&name), "missing accessible name {name}; observed labels {names:?}");
+                let width = widths.get(&name).expect("named pixel field has bounds");
+                assert!(*width >= 53.0, "pixel field {name} too narrow: {width} points");
             }
         }
     }

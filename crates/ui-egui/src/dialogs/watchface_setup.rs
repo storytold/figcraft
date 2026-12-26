@@ -294,7 +294,7 @@ impl WatchfaceSetup {
                     ui.label(tr(label));
                     for (k, raw) in self.cells[i][j].iter_mut().enumerate() {
                         let column = ["X", "Y", "Width", "Height"][k];
-                        ui.add(egui::TextEdit::singleline(raw).desired_width(54.))
+                        ui.add(egui::TextEdit::singleline(raw).desired_width(54.).min_size(egui::vec2(54., 0.)))
                             .accessible_name(format!("{} {} {}", ["ACTIVE", "AOD"][i], tr(label), tr(column)))
                             .on_hover_text(tr("Enter an explicit whole pixel number from 0 to 466; width and height must be positive."));
                     }
