@@ -117,6 +117,7 @@ fn themed() -> Document {
                 spread: 0.0,
                 blend: BlendMode::Normal,
                 show_behind: false,
+                from_outline: false,
             }),
             visible: true,
         }];
@@ -425,6 +426,7 @@ fn styled() -> Document {
             spread: 1.0,
             blend: BlendMode::Normal,
             show_behind: false,
+            from_outline: false,
         }),
         visible: true,
     };
@@ -1445,6 +1447,7 @@ fn a_scaled_instance_keeps_main_equal_stroke_and_effect_lengths() {
                 spread: 2.0,
                 blend: BlendMode::Normal,
                 show_behind: false,
+                from_outline: false,
             }),
             visible: true,
         }];

@@ -1059,7 +1059,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         && shadows_only(n)
     {
         // Nothing else asks for a layer: the shadows go onto the pixmap and the node over them.
-        let cover = shadow::hiding_cover(ctx.doc, n);
+        let cover = shadow::hiding_cover(ctx.doc, n, false);
         let hidden = shadows_hidden(n, xf, (pw, ph));
         for s in n.effects.iter().filter(|e| e.visible).filter_map(|e| if let EffectKind::DropShadow(s) = &e.kind { Some(s) } else { None }) {
             if (!hidden || s.show_behind)
@@ -1161,7 +1161,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     let blended = n.blend != BlendMode::PassThrough
         && n.effects.iter().any(|e| e.visible && matches!(&e.kind, EffectKind::DropShadow(s) if s.blend != BlendMode::Normal && s.color.a > 0.0));
     if let Some(outlines) = &cast_outline {
-        let cover = shadow::hiding_cover(ctx.doc, n);
+        let cover = shadow::hiding_cover(ctx.doc, n, false);
         let shadows: Vec<_> = n
             .effects
             .iter()

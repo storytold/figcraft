@@ -68,6 +68,53 @@ impl Default for SvgOptions {
     }
 }
 
+/// The outlines a layer's drop shadows are cast from, those that aren't cast from its pixels.
+struct Casters {
+    /// Of the shadows marked [`Shadow::from_outline`].
+    solid: Option<Vec<Outline>>,
+    /// The layer's own pixels, moved past its paints, hide its shadows (see
+    /// [`shadow::hiding_cover`](figcraft_render::shadow::hiding_cover)): only its filter has them.
+    blurred: bool,
+    /// The blurred layer's filter draws the marked shadows, from the outline still. All of them or
+    /// none, so they lie in their order. A filter can't blend with what is under the layer: with a
+    /// shadow that has a blend mode they stay apart, cut out by an image of the pixels.
+    in_filter: bool,
+    /// Of the others, those with a spread.
+    silhouette: Option<Vec<Outline>>,
+}
+
+impl Casters {
+    fn new(doc: &Document, n: &Node) -> Self {
+        let solid = figcraft_render::shadow::solid_outline(doc, n);
+        let blurred = n.effects.iter().any(|e| matches!(e.kind, EffectKind::LayerBlur(_)) && e.reach() > 0.0);
+        let any = |f: &dyn Fn(&Shadow) -> bool| n.effects.iter().any(|e| e.visible && matches!(&e.kind, EffectKind::DropShadow(s) if f(s)));
+        let marked = |s: &Shadow| s.from_outline && solid.is_some();
+        let blends = any(&|s| marked(s) && blend_css(s.blend).is_some());
+        // Whether the filter has shadows to draw anyway, and whether some are drawn before it.
+        let (within, apart) = (any(&|s| !marked(s) && s.spread == 0.0), any(&|s| if marked(s) { s.show_behind } else { s.spread != 0.0 }));
+        let in_filter = blurred && !blends && (within || !apart);
+        let spreads = any(&|s| s.spread != 0.0 && !marked(s));
+        let mut cast = Casters { solid, blurred, in_filter, silhouette: None };
+        if spreads {
+            cast.silhouette = figcraft_render::shadow::silhouette(doc, n);
+        }
+        cast
+    }
+
+    fn is_empty(&self) -> bool {
+        self.solid.is_none() && self.silhouette.is_none()
+    }
+
+    /// What casts `s`; `None`: the layer's pixels.
+    fn of(&self, s: &Shadow) -> Option<&[Outline]> {
+        if self.in_filter && s.from_outline {
+            return None;
+        }
+        let solid = self.solid.as_deref().filter(|_| s.from_outline);
+        solid.or_else(|| self.silhouette.as_deref().filter(|_| s.spread != 0.0))
+    }
+}
+
 struct NodePaint<'a> {
     node: &'a Node,
     xf: Affine,
@@ -185,6 +232,31 @@ fn raster_view(b: Rect, k: f64) -> Option<View> {
     let k = if side > MAX_RASTER_SIDE { k * MAX_RASTER_SIDE / side } else { k };
     let (w, h) = ((b.width() * k).ceil().max(1.0), (b.height() * k).ceil().max(1.0));
     Some(View { origin: (b.x0, b.y0), scale: k, width: w as u32, height: h as u32 })
+}
+
+/// `content` (markup of area `b`) as an image, a filter input named `result`.
+fn image_input(content: &str, b: Rect, result: &str) -> String {
+    let mut img = SvgWriter::fragment();
+    img.tag("svg")
+        .attr("xmlns", SVG_NS)
+        .attr("viewBox", format_args!("{} {} {} {}", num(b.x0), num(b.y0), num(b.width()), num(b.height())))
+        .attr("width", num(b.width()))
+        .attr("height", num(b.height()))
+        .open();
+    img.raw(content);
+    img.close();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(img.finish());
+    let mut out = SvgWriter::fragment();
+    out.tag("feImage")
+        .attr("href", format_args!("data:image/svg+xml;base64,{b64}"))
+        .attr("x", num(b.x0))
+        .attr("y", num(b.y0))
+        .attr("width", num(b.width()))
+        .attr("height", num(b.height()))
+        .attr("preserveAspectRatio", "none")
+        .attr("result", result)
+        .empty();
+    out.finish()
 }
 
 /// CSS `mix-blend-mode` value for a blend mode other than normal (else `None`).
@@ -393,12 +465,12 @@ impl W<'_> {
     /// The layer's filter: drop shadows (but those drawn as `exact` geometry: see
     /// [`W::drop_shadows`]) and layer blurs, as the canvas draws them: the blurs one after another,
     /// the shadows cast from and cut out by the layer they leave.
-    fn filter_for(&mut self, n: &Node, exact: bool, xf: Affine) -> Option<String> {
+    fn filter_for(&mut self, n: &Node, cast: &Casters, xf: Affine) -> Option<String> {
         let fx: Vec<&figcraft_doc::Effect> = n
             .effects
             .iter()
             .filter(|e| e.visible)
-            .filter(|e| !(exact && matches!(&e.kind, EffectKind::DropShadow(s) if s.spread != 0.0)))
+            .filter(|e| !matches!(&e.kind, EffectKind::DropShadow(s) if cast.of(s).is_some()))
             .filter(|e| matches!(e.kind, EffectKind::DropShadow(_) | EffectKind::LayerBlur { .. }))
             .collect();
         if fx.is_empty() {
@@ -452,8 +524,8 @@ impl W<'_> {
                 .attr("result", "la")
                 .empty();
         }
-        let cover = self.cover_input(n, xf);
-        let cast = if blurred { "la" } else { "SourceAlpha" };
+        let cover = self.cover_input(n, xf, false);
+        let pixels = if blurred { "la" } else { "SourceAlpha" };
         let knock = if cover.is_some() {
             "cover"
         } else if blurred {
@@ -468,18 +540,22 @@ impl W<'_> {
         for (i, e) in fx.iter().enumerate() {
             let EffectKind::DropShadow(s) = &e.kind else { continue };
             let sid = format!("s{i}");
-            let src = if s.spread != 0.0 {
+            let outline = cast.solid.as_deref().filter(|_| s.from_outline).and_then(|o| self.outline_input(o, s.spread, xf, &format!("s{i}m")));
+            let src = if let Some(o) = &outline {
+                self.defs.raw(o);
+                format!("s{i}m")
+            } else if s.spread != 0.0 {
                 let mid = format!("s{i}m");
                 self.defs
                     .tag("feMorphology")
-                    .attr("in", cast)
+                    .attr("in", pixels)
                     .attr("operator", if s.spread > 0.0 { "dilate" } else { "erode" })
                     .attr("radius", num(s.spread.abs()))
                     .attr("result", &mid)
                     .empty();
                 mid
             } else {
-                cast.to_string()
+                pixels.to_string()
             };
             self.defs.tag("feOffset").attr("in", &src).attr("dx", num(s.offset.0)).attr("dy", num(s.offset.1)).empty();
             self.defs.tag("feGaussianBlur").attr("stdDeviation", num(s.radius / 2.0)).empty();
@@ -554,18 +630,15 @@ impl W<'_> {
             .map(|b| format!("mix-blend-mode:{b}"))
             .or_else(|| (!grains.is_empty() || n.isolates_children()).then(|| "isolation:isolate".to_string()));
         let inherited = self.clip.clone();
-        let spreads = n.effects.iter().any(|e| e.visible && matches!(&e.kind, EffectKind::DropShadow(s) if s.spread != 0.0));
-        let sil = if spreads { figcraft_render::shadow::silhouette(self.doc, n) } else { None };
-        // Spread shadows are painted outside the layer's compositing group. Keep them with the
+        let cast = Casters::new(self.doc, n);
+        // Shadows drawn as geometry are painted outside the layer's compositing group. Keep them with the
         // named layer so hiding or moving it in the receiving editor includes those shadows.
-        let group_shadows = clipboard && sil.is_some();
+        let group_shadows = clipboard && !cast.is_empty();
         if group_shadows {
             self.body.tag("g").attr("data-name", &n.name).attr_opt("display", (!n.visible).then_some("none")).open();
         }
-        if let Some(sil) = &sil {
-            self.drop_shadows(n, sil, xf, inherited.as_deref());
-        }
-        let fid = self.filter_for(n, sil.is_some(), xf);
+        self.drop_shadows(n, &cast, xf, inherited.as_deref());
+        let fid = self.filter_for(n, &cast, xf);
         let leaf = matches!(n.kind, NodeKind::BooleanOp { .. }) || n.children.is_empty();
         let isolated = n.opacity < 0.999 || style.is_some() || fid.is_some() || n.effects.iter().any(|e| e.shows());
         let (paint_clip, kid_clip) = if isolated || leaf { (None, None) } else { (inherited.clone(), inherited.clone()) };
@@ -1219,8 +1292,9 @@ impl W<'_> {
     }
 
     /// A Gaussian blur filter over `region` (page units), cut out by `cover` (a filter input
-    /// named `cover`, see [`W::cover_input`]); `None` for no blur and no cover.
-    fn blur_filter(&mut self, radius: f64, region: Rect, cover: Option<&str>) -> Option<String> {
+    /// named `cover`, see [`W::cover_input`]) or, `inside`, down to it; `None` for no blur and no
+    /// cover.
+    fn blur_filter(&mut self, radius: f64, region: Rect, cover: Option<&str>, inside: bool) -> Option<String> {
         let blur = radius.is_finite() && radius > 0.0;
         if !blur && cover.is_none() {
             return None;
@@ -1241,7 +1315,12 @@ impl W<'_> {
         }
         if let Some(c) = cover {
             self.defs.raw(c);
-            self.defs.tag("feComposite").attr("in", if blur { "b" } else { "SourceGraphic" }).attr("in2", "cover").attr("operator", "out").empty();
+            self.defs
+                .tag("feComposite")
+                .attr("in", if blur { "b" } else { "SourceGraphic" })
+                .attr("in2", "cover")
+                .attr("operator", if inside { "in" } else { "out" })
+                .empty();
         }
         self.defs.close();
         Some(fid)
@@ -1250,53 +1329,64 @@ impl W<'_> {
     /// The area `n`'s paints cover, as a filter input named `cover` (an image of its outlines
     /// through `xf`), when its drop shadows hide behind it there (see
     /// [`shadow::hiding_cover`](figcraft_render::shadow::hiding_cover)).
-    fn cover_input(&self, n: &Node, xf: Affine) -> Option<String> {
-        let cover = figcraft_render::shadow::hiding_cover(self.doc, n)?;
-        let b = cover
+    fn cover_input(&mut self, n: &Node, xf: Affine, from_outline: bool) -> Option<String> {
+        let cover = figcraft_render::shadow::hiding_cover(self.doc, n, from_outline)?;
+        self.outline_input(&cover, 0.0, xf, "cover")
+    }
+
+    /// `outlines` (local, through `xf`) grown or shrunk by `spread`, as a filter input named
+    /// `result`: an image of them, opaque.
+    fn outline_input(&mut self, outlines: &[Outline], spread: f64, xf: Affine, result: &str) -> Option<String> {
+        // Mitres reach past the spread, in the outline's own units.
+        let reach = if spread.is_finite() { spread.max(0.0) * SPREAD_MITER_LIMIT } else { 0.0 };
+        let [a, b_, c, d, _, _] = xf.as_coeffs();
+        let b = outlines
             .iter()
             .map(|(p, _)| figcraft_geom::transform_rect_bbox(xf, figcraft_geom::Shape::bounding_box(p)))
             .reduce(|a, b| a.union(b))?
-            .inflate(1.0, 1.0);
+            .inflate(reach * a.hypot(c) + 1.0, reach * b_.hypot(d) + 1.0)
+            // In whole units: an image set between pixels is moved onto them, or smoothed.
+            .expand();
         if !(b.width() > 0.0 && b.height() > 0.0 && [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite())) {
             return None;
         }
-        let mut img = SvgWriter::fragment();
-        img.tag("svg")
-            .attr("xmlns", SVG_NS)
-            .attr("viewBox", format_args!("{} {} {} {}", num(b.x0), num(b.y0), num(b.width()), num(b.height())))
-            .attr("width", num(b.width()))
-            .attr("height", num(b.height()))
-            .open();
-        for (p, rule) in &cover {
-            img.tag("path")
-                .attr("transform", matrix(xf))
-                .attr("d", path_d(p))
-                .attr_opt("fill-rule", (*rule == figcraft_render::FillRule::EvenOdd).then_some("evenodd"))
-                .empty();
-        }
-        img.close();
-        let b64 = base64::engine::general_purpose::STANDARD.encode(img.finish());
-        let mut out = SvgWriter::fragment();
-        out.tag("feImage")
-            .attr("href", format_args!("data:image/svg+xml;base64,{b64}"))
-            .attr("x", num(b.x0))
-            .attr("y", num(b.y0))
-            .attr("width", num(b.width()))
-            .attr("height", num(b.height()))
-            .attr("preserveAspectRatio", "none")
-            .attr("result", "cover")
-            .empty();
-        Some(out.finish())
+        // The image is a document of its own: what it refers to goes in it.
+        let defs = std::mem::replace(&mut self.defs, SvgWriter::fragment());
+        let paths = self.spread_paths(outlines, spread, xf, "#000000");
+        let own = std::mem::replace(&mut self.defs, defs).finish();
+        Some(image_input(&(own + &paths), b, result))
     }
 
-    /// Drop shadows with spread, as geometry under the layer: its silhouette offset by the
-    /// spread (exactly, like the renderer), moved, blurred and faded.
-    fn drop_shadows(&mut self, n: &Node, sil: &[Outline], xf: Affine, clip: Option<&str>) {
+    /// The pixels of layer `n` without its drop shadows, as a filter input named `cover`: what
+    /// hides a shadow behind a blurred layer outside the layer's own filter.
+    fn pixels_input(&self, n: &Node) -> Option<String> {
+        let mut doc = self.visible_for_render(n.id, n).into_owned();
+        let layer = doc.node_mut(n.id)?;
+        layer.effects.retain(|e| !matches!(e.kind, EffectKind::DropShadow(_)));
+        layer.opacity = 1.0;
+        let view = raster_view(figcraft_render::raster_bounds(&doc, n.id)?, RASTER_SCALE)?;
+        let pix = figcraft_render::render_alone(&doc, n.id, &view, Alone::WithEffects, self.mask.is_some())?;
+        let area = Rect::new(0.0, 0.0, f64::from(view.width), f64::from(view.height));
+        let b = figcraft_geom::transform_rect_bbox(self.page * Affine::translate(view.origin) * Affine::scale(1.0 / view.scale), area).expand();
+        Some(image_input(&self.image(&pix, &view, None, None)?, b, "cover"))
+    }
+
+    /// Drop shadows cast from an outline ([`Casters`]), as geometry under the layer: the outline
+    /// offset by the spread (exactly, like the renderer), moved, blurred and faded.
+    fn drop_shadows(&mut self, n: &Node, cast: &Casters, xf: Affine, clip: Option<&str>) {
+        let translucent = figcraft_render::shadow::translucent_cover(self.doc, n);
+        // As the renderer has it: under a layer with a blend mode of its own (Normal included)
+        // they blend among themselves, then lie under it as one.
+        let blends = |s: &Shadow| cast.of(s).is_some() && blend_css(s.blend).is_some() && s.color.a > 0.0;
+        let grouped = n.blend != figcraft_color::BlendMode::PassThrough
+            && n.effects.iter().any(|e| e.visible && matches!(&e.kind, EffectKind::DropShadow(s) if blends(s)));
+        let opacity = f64::from(n.opacity.clamp(0.0, 1.0));
+        if grouped {
+            self.body.tag("g").attr("opacity", num(opacity)).attr("style", "isolation:isolate").open();
+        }
         for e in n.effects.iter().filter(|e| e.visible) {
             let EffectKind::DropShadow(s) = &e.kind else { continue };
-            if s.spread == 0.0 || !(s.offset.0.is_finite() && s.offset.1.is_finite()) {
-                continue;
-            }
+            let Some(sil) = cast.of(s).filter(|_| s.offset.0.is_finite() && s.offset.1.is_finite()) else { continue };
             let at = Affine::translate(s.offset) * xf;
             let Some(b) =
                 sil.iter().map(|(p, _)| figcraft_geom::transform_rect_bbox(at, figcraft_geom::Shape::bounding_box(p))).reduce(|a, b| a.union(b))
@@ -1309,15 +1399,26 @@ impl W<'_> {
             let [a, b_, c, d, _, _] = xf.as_coeffs();
             let blur = s.radius.abs() * 1.5 + 2.0;
             let region = b.inflate(spread * a.hypot(c) + blur, spread * b_.hypot(d) + blur);
-            let cover = if s.show_behind { None } else { self.cover_input(n, xf) };
-            let filter = self.blur_filter(s.radius, region, cover.as_deref());
-            let op = f64::from(s.color.a * n.opacity.clamp(0.0, 1.0));
+            // Round translucent fills, what shows of it is one path, not all but the cover.
+            let shown = translucent.as_ref().filter(|_| s.from_outline && !s.show_behind && !cast.blurred);
+            let shown = shown.and_then(|c| figcraft_render::shadow::cut(c, sil, s, xf, s.offset));
+            let (cover, inside) = match shown {
+                Some(p) => (self.outline_input(&[(p, figcraft_render::FillRule::EvenOdd)], 0.0, Affine::IDENTITY, "cover"), true),
+                None if s.show_behind => (None, false),
+                None if cast.blurred && s.from_outline => (self.pixels_input(n), false),
+                None => (self.cover_input(n, xf, s.from_outline), false),
+            };
+            let filter = self.blur_filter(s.radius, region, cover.as_deref(), inside);
+            let op = f64::from(s.color.a) * if grouped { 1.0 } else { opacity };
             let style = blend_css(s.blend).map(|b| format!("mix-blend-mode:{b}"));
             let body = self.spread_paths(sil, s.spread, at, &hex(s.color));
             self.body.tag("g").attr("opacity", num(op)).attr_opt("style", style.as_deref()).attr_opt("clip-path", clip.map(clip_url)).open();
             self.body.tag("g").attr_opt("filter", filter.as_deref().map(clip_url)).open();
             self.body.raw(&body);
             self.body.close();
+            self.body.close();
+        }
+        if grouped {
             self.body.close();
         }
     }
@@ -1359,7 +1460,7 @@ impl W<'_> {
         rect(&mut self.defs, "white");
         self.defs.raw(&hole);
         self.defs.close();
-        let filter = self.blur_filter(s.radius, r, None);
+        let filter = self.blur_filter(s.radius, r, None, false);
         self.body.tag("g").attr("clip-path", clip_url(&cid)).open();
         self.body.tag("g").attr("opacity", num(f64::from(s.color.a))).attr_opt("filter", filter.as_deref().map(clip_url)).open();
         self.body.tag("g").attr("mask", clip_url(&mid)).open();
@@ -1501,6 +1602,8 @@ mod mask_export_tests;
 mod pattern_depth_tests;
 #[cfg(test)]
 mod raster_fx_tests;
+#[cfg(test)]
+mod solid_shadow_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
