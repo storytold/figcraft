@@ -751,3 +751,27 @@ fn the_scan_tells_variable_faces_as_reading_them_does() {
         assert_eq!(scanned, Some(read.is_variable()), "{} {}", f.family, f.style);
     }
 }
+
+#[test]
+fn index_bytes_reads_no_more_than_about_the_files_size() {
+    // A directory of 80 name records, each a different 200 kB range of a 1 MB file: the reads
+    // stop once they total about the file's size, instead of copying 16 MB.
+    let mut bytes = vec![0xAAu8; 1_000_000];
+    bytes[..12].fill(0);
+    bytes[..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    bytes[4..6].copy_from_slice(&80u16.to_be_bytes());
+    for k in 0..80usize {
+        let rec = 12 + 16 * k;
+        bytes[rec..rec + 4].copy_from_slice(b"name");
+        bytes[rec + 4..rec + 16].fill(0);
+        bytes[rec + 8..rec + 12].copy_from_slice(&u32::try_from(2000 + 10_000 * k).unwrap().to_be_bytes());
+        bytes[rec + 12..rec + 16].copy_from_slice(&200_000u32.to_be_bytes());
+    }
+    let file = std::env::temp_dir().join(format!("figcraft-font-budget-{}.ttf", std::process::id()));
+    std::fs::write(&file, &bytes).unwrap();
+    let indexed = index_bytes(&file, bytes.len());
+    let _ = std::fs::remove_file(&file);
+    let indexed = indexed.unwrap();
+    assert_eq!(indexed[240_000], 0xAA, "the first ranges are read");
+    assert_eq!(indexed[600_000], 0, "the ranges past the budget are not");
+}
