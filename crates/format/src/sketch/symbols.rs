@@ -215,15 +215,17 @@ pub(crate) fn instance(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, roo
     super::proto::layout_grids(&m, h, &mut node);
     let nested = nested(&overrides);
     let mut copy = m;
-    let mut budget = cx.work_left();
+    let (mut budget, mut all) = (cx.work_left(), true);
     if let Some(layers) = copy.get_mut("layers").and_then(Value::as_array_mut) {
-        apply(layers, &overrides, &nested, &cx.shared, &cx.symbols, 0, &mut budget);
+        all = apply(layers, &overrides, &nested, &cx.shared, &cx.symbols, 0, &mut budget);
     }
     let used = cx.work_left().saturating_sub(budget);
     cx.spend(used);
     if budget == 0 {
         // The budget ran out handing overrides on: noted.
         cx.spend(1);
+    } else if !all {
+        cx.warn("symbol overrides past what the import handles were skipped; those layers keep their symbol's look");
     }
     // The tint: the instance's own (a colour override on it, or its fill), else a graphic master's.
     let own = str_field(l, "do_objectID").map(|id| format!("{id}_fillColor"));
@@ -335,7 +337,7 @@ fn overrides(l: &Value) -> BTreeMap<String, Value> {
 
 /// The overrides of layers inside nested instances, by the nested instance's id: `X/rest_prop` →
 /// `X` → [(`rest_prop`, value)].
-fn nested(ov: &BTreeMap<String, Value>) -> BTreeMap<&str, Vec<(&str, &Value)>> {
+pub(super) fn nested(ov: &BTreeMap<String, Value>) -> BTreeMap<&str, Vec<(&str, &Value)>> {
     let mut out: BTreeMap<&str, Vec<(&str, &Value)>> = BTreeMap::new();
     for (k, v) in ov {
         if let Some((first, rest)) = k.split_once('/') {
@@ -348,8 +350,8 @@ fn nested(ov: &BTreeMap<String, Value>) -> BTreeMap<&str, Vec<(&str, &Value)>> {
 /// Apply `ov` to the layers of a master's copy: to the layers it names, and passed on to nested
 /// instances for the layers inside them (an outer override wins over the nested instance's own).
 /// Each override handed to a nested instance costs [`OVERRIDE_COST`] units of `budget` plus its
-/// value's [`weight`]; once it is spent, the rest aren't handed on.
-fn apply(
+/// value's [`weight`]; the first one past it and those after it aren't handed on. Whether all were.
+pub(super) fn apply(
     layers: &mut [Value],
     ov: &BTreeMap<String, Value>,
     nested: &BTreeMap<&str, Vec<(&str, &Value)>>,
@@ -357,10 +359,11 @@ fn apply(
     symbols: &Symbols,
     depth: usize,
     budget: &mut u64,
-) {
+) -> bool {
     if depth > 64 || ov.is_empty() {
-        return;
+        return true;
     }
+    let mut all = true;
     for l in layers {
         let Some(id) = str_field(l, "do_objectID").map(str::to_string) else { continue };
         let get = |prop: &str| ov.get(&format!("{id}_{prop}"));
@@ -393,6 +396,7 @@ fn apply(
                     *budget -= cost;
                     take += 1;
                 }
+                all &= take == inner.len();
                 if take > 0 {
                     let mut own = l.get("overrideValues").and_then(Value::as_array).cloned().unwrap_or_default();
                     own.extend(inner.iter().take(take).map(|(rest, v)| json!({"_class": "overrideValue", "overrideName": rest, "value": v})));
@@ -430,7 +434,6 @@ fn apply(
                 if let Some(v) = get("isVisible") {
                     l["isVisible"] = json!(visible(v));
                 }
-                fill_colors(l, get);
                 // A colour override on a shape or group in older files: its first fill's colour.
                 if let Some(c) = get("fillColor").filter(|c| c.is_object())
                     && let Some(f) = l
@@ -466,6 +469,10 @@ fn apply(
                 m.insert("style".into(), style);
             }
         }
+        // The colours of a shape's or group's fills, also of those a layer style override brought.
+        if !matches!(str_field(l, "_class"), Some("text" | "bitmap")) {
+            fill_colors(l, get);
+        }
         // An image override on a shape: its top image fill's image (after a layer style override,
         // which would replace the fills).
         if str_field(l, "_class") != Some("bitmap")
@@ -484,9 +491,10 @@ fn apply(
             f.insert("image".into(), img.clone());
         }
         if let Some(kids) = l.get_mut("layers").and_then(Value::as_array_mut) {
-            apply(kids, ov, nested, shared, symbols, depth + 1, budget);
+            all &= apply(kids, ov, nested, shared, symbols, depth + 1, budget);
         }
     }
+    all
 }
 
 /// The property that overrides the colour of a layer's fill, less the fill's index.
