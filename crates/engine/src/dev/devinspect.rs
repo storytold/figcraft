@@ -477,7 +477,10 @@ pub fn properties_with(doc: &Document, id: NodeId, fmt: ColorFormat) -> Vec<Sect
                     pct(g.dispersion),
                     num(g.sanitized().frost),
                     pct(g.splay),
-                    if g.saturation == 1.0 { String::new() } else { format!(" saturation {}%", pct(g.saturation)) }
+                    match g.sanitized().saturation {
+                        1.0 => String::new(),
+                        v => format!(" saturation {}%", pct(v)),
+                    }
                 ),
             ),
             EffectKind::Shader(s) => prop(

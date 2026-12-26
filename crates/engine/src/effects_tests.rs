@@ -212,6 +212,11 @@ fn inspect_and_css_show_the_new_effects() {
     assert!(fx.rows[3].value.starts_with("Waves "), "{}", fx.rows[3].value);
     let css = code_for(doc, r, CodeLang::Css);
     assert!(css.contains("backdrop-filter: blur(2px);"), "{css}");
+    // Glass past the range draws at its most: that is what shows.
+    s.execute("effect.set", &json!({"ids": [r], "index": 2, "effect": {"type": "glass", "saturation": 8}})).unwrap();
+    let sections = crate::devinspect::properties(s.doc().unwrap(), r);
+    let fx = sections.iter().find(|s| s.title == "Effects").unwrap();
+    assert!(fx.rows[2].value.ends_with(" saturation 400%"), "{}", fx.rows[2].value);
 }
 
 #[test]
