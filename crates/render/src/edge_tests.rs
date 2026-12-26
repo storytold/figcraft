@@ -140,11 +140,17 @@ fn a_child_outside_a_blurring_frame_sees_the_backdrop_unblurred() {
 
 /// The system cuts a frame's fills and what it clips together: a dark photo filling a round white
 /// frame on a dark page lets none of the white through at the edge, and what only covers half of
-/// the frame leaves the other half's edge as it is without it.
+/// the frame leaves the other half's edge as it is without it. So too over a fill whose own pixels
+/// cast the frame's inner shadow (an image with a hole in it).
 #[test]
 fn the_system_cuts_what_a_frame_clips_with_its_fills() {
-    let draw = |system: bool, child: Option<f64>| {
+    let mut img = Pixmap::new(40, 40).unwrap();
+    img.fill(tiny_skia::Color::WHITE);
+    img.data_mut()[(20 * 40 + 10) * 4..][..4].fill(0);
+    let holed = std::sync::Arc::new(encode_png(&img).unwrap());
+    let draw = |system: bool, child: Option<f64>, image: bool| {
         let mut d = Document::new("contents");
+        d.images.insert("holed".into(), figcraft_doc::ImageData::new(holed.clone(), 40, 40));
         let page = d.first_page().unwrap();
         if let NodeKind::Page { system_drawing, background, .. } = &mut d.get_mut(page).unwrap().kind {
             (*system_drawing, *background) = (system, Color::BLACK);
@@ -152,6 +158,11 @@ fn the_system_cuts_what_a_frame_clips_with_its_fills() {
         let f = d.create(page, NodeKind::Frame, "Round", 10.0, 10.0, 40.0, 40.0).unwrap();
         let n = d.get_mut(f).unwrap();
         (n.fills, n.clip, n.corners.radii) = (vec![Paint::solid(Color::WHITE)], true, [20.0; 4]);
+        if image {
+            n.fills = vec![Paint::image("holed", figcraft_color::ImageScaleMode::Fill)];
+            let shade = Shadow { color: grey(0.6), offset: (0.0, 2.0), radius: 4.0, ..Shadow::default() };
+            n.effects = vec![Effect { kind: EffectKind::InnerShadow(shade), visible: true }];
+        }
         if let Some(w) = child {
             let c = d.create(f, NodeKind::Rectangle, "Photo", 0.0, 0.0, w, 40.0).unwrap();
             d.get_mut(c).unwrap().fills = vec![Paint::solid(Color::BLACK)];
@@ -159,11 +170,16 @@ fn the_system_cuts_what_a_frame_clips_with_its_fills() {
         let opts = Options { background: Some(Color::BLACK), ..Default::default() };
         red(&render_view(&d, page, &View { origin: (0.0, 0.0), scale: 1.0, width: 60, height: 60 }, &opts).unwrap())
     };
-    assert!(draw(false, Some(40.0)).iter().any(|v| *v > 40.0), "elsewhere each is cut on its own");
-    assert!(draw(true, Some(40.0)).iter().all(|v| *v < 2.0));
-    let (half, bare) = (draw(true, Some(20.0)), draw(true, None));
-    for (i, (h, b)) in half.iter().zip(&bare).enumerate() {
-        let want = if i % 60 < 30 { 0.0 } else { *b };
-        assert!((h - want).abs() < 2.0, "({}, {}): {h}, not {want}", i % 60, i / 60);
+    for image in [false, true] {
+        assert!(draw(false, Some(40.0), image).iter().any(|v| *v > 40.0), "elsewhere each is cut on its own");
+        let most = draw(true, Some(40.0), image).into_iter().fold(0.0, f64::max);
+        assert!(most < 2.0, "image {image}: {most} shows");
+        let (half, bare) = (draw(true, Some(20.0), image), draw(true, None, image));
+        // Cut on its own, as without contents, a shadow adds its own share to an edge pixel's.
+        let near = if image { 20.0 } else { 2.0 };
+        for (i, (h, b)) in half.iter().zip(&bare).enumerate() {
+            let want = if i % 60 < 30 { 0.0 } else { *b };
+            assert!((h - want).abs() < near, "image {image}, ({}, {}): {h}, not {want}", i % 60, i / 60);
+        }
     }
 }
