@@ -1081,7 +1081,8 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         let hidden = shadows_hidden(n, xf, (pw, ph));
         for s in n.effects.iter().filter(|e| e.visible).filter_map(|e| if let EffectKind::DropShadow(s) = &e.kind { Some(s) } else { None }) {
             if (!hidden || s.show_behind)
-                && let Some((sh, at)) = shadow::outline_drop_shadow(outlines, cover.as_deref().unwrap_or(outlines), s, xf, ctx.scale, (pw, ph), 1.0)
+                && let Some((sh, at)) =
+                    shadow::outline_drop_shadow(outlines, cover.as_deref().unwrap_or(outlines), s, xf, ctx.scale, ctx.system_drawing, (pw, ph), 1.0)
             {
                 composite(pix, at, &sh, 1.0, s.blend);
             }
@@ -1116,7 +1117,10 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     // Fills or inner shadows end at the same edge: the outline then cuts them together, by this.
     let has_inner = shape.is_some() && n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::InnerShadow(_)));
     let shares_edge = !matches!(n.kind, NodeKind::Group | NodeKind::Text(_)) && (has_inner || n.fills.iter().any(|f| f.visible && f.opacity > 0.0));
-    let back_cover = back_shape.as_ref().filter(|_| shares_edge).and_then(|sh| shadow::spread_alpha(std::slice::from_ref(sh), 0.0, lxf, lw, lh));
+    let back_cover = back_shape
+        .as_ref()
+        .filter(|_| shares_edge)
+        .and_then(|sh| shadow::spread_alpha(std::slice::from_ref(sh), 0.0, lxf, lw, lh, ctx.system_drawing));
     let read_backdrop =
         |pix: &Pixmap, uncut: bool| back_shape.as_ref().and_then(|sh| backdrop_layer(ctx, pix, n, sh, (lx, ly), (lw, lh), lxf, uncut));
     // With drop shadows too, the layer casts them from what it paints, not from the backdrop, and
@@ -1147,7 +1151,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
             let fills = l.clone();
             for e in n.effects.iter().filter(|e| e.visible) {
                 if let EffectKind::InnerShadow(s) = &e.kind
-                    && let Some(inner) = shadow::inner_shadow_of(&fills, ctx.scale, s)
+                    && let Some(inner) = shadow::inner_shadow_of(&fills, ctx.scale, ctx.system_drawing, s)
                 {
                     composite(l, (0, 0), &inner, 1.0, s.blend);
                 }
@@ -1168,7 +1172,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         let cover = layer.clone();
         for e in n.effects.iter().filter(|e| e.visible) {
             if let EffectKind::InnerShadow(s) = &e.kind
-                && let Some(sh) = shadow::inner_shadow_of(&cover, ctx.scale, s)
+                && let Some(sh) = shadow::inner_shadow_of(&cover, ctx.scale, ctx.system_drawing, s)
             {
                 composite(&mut layer, (0, 0), &sh, 1.0, s.blend);
             }
@@ -1194,7 +1198,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
             .filter(|e| e.visible)
             .filter_map(|e| match &e.kind {
                 EffectKind::DropShadow(s) => {
-                    shadow::outline_drop_shadow(outlines, cover.as_deref().unwrap_or(outlines), s, xf, ctx.scale, (pw, ph), op)
+                    shadow::outline_drop_shadow(outlines, cover.as_deref().unwrap_or(outlines), s, xf, ctx.scale, ctx.system_drawing, (pw, ph), op)
                         .map(|sh| (sh, s.blend))
                 }
                 _ => None,
@@ -1302,7 +1306,7 @@ fn draw_inner_shadows(
     let cast = if uncut { shadow::inner_shadow_uncut } else { shadow::inner_shadow };
     for e in n.effects.iter().filter(|e| e.visible) {
         if let EffectKind::InnerShadow(s) = &e.kind
-            && let Some(inner) = shape.and_then(|sh| cast(sh, size.0, size.1, lxf, ctx.scale, s))
+            && let Some(inner) = shape.and_then(|sh| cast(sh, size.0, size.1, lxf, ctx.scale, ctx.system_drawing, s))
         {
             composite(p, at, &inner, 1.0, s.blend);
         }

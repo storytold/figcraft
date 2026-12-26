@@ -3,6 +3,8 @@
 //! pieces. A small circle's edge then lies up to a sixth of a pixel inside the true one, which shows as a
 //! lighter rim round icons and buttons. The rule was measured on what that public framework draws.
 
+use figcraft_geom::kurbo::{PathEl, PathSeg};
+use figcraft_geom::{BezPath, Point as Pt, Shape, Vec2};
 use tiny_skia::{Path, PathBuilder, PathSegment, Point, Transform};
 
 /// A curve is halved while either of its handles' bends (how far a handle is from the middle of its
@@ -56,4 +58,92 @@ fn halve(p: [Point; 4], xf: Transform, left: u32, out: &mut PathBuilder) {
     let m = mid(abc, bcd);
     halve([a, ab, abc, m], xf, left - 1, out);
     halve([m, bcd, cd, d], xf, left - 1, out);
+}
+
+/// `path` grown by `by` (shrunk where that is negative) as one shape, its rounded corners longer in
+/// radius by as much and its square ones square: for one closed convex shape (a rounded box, a
+/// circle, a capsule). `None` for any other path, or one that shrinks past a corner's radius.
+pub(crate) fn grown(path: &BezPath, by: f64) -> Option<BezPath> {
+    let sides = sides(path)?;
+    // Clockwise on screen or not: which way is out.
+    let turn = path.area().signum();
+    if !(by.is_finite() && turn != 0.0) {
+        return None;
+    }
+    let out = |along: Vec2| Vec2::new(along.y, -along.x) * (turn * by);
+    let moved = |s: &Side| -> Option<Side> {
+        let (from, to) = (s.from + out(s.leaves), s.to + out(s.arrives));
+        let (was, is) = (s.to - s.from, to - from);
+        // Turned round: nothing is left of it.
+        if was.dot(is) <= 0.0 {
+            return None;
+        }
+        let k = is.hypot() / was.hypot();
+        let handles = s.handles.map(|(a, b)| (from + (a - s.from) * k, to + (b - s.to) * k));
+        Some(Side { from, to, handles, ..*s })
+    };
+    let wide = sides.iter().map(moved).collect::<Option<Vec<_>>>()?;
+    let mut path = BezPath::new();
+    for (i, s) in wide.iter().enumerate() {
+        let before = wide.get((i + wide.len() - 1) % wide.len())?;
+        let bend = before.arrives.cross(s.leaves);
+        // A square corner between two straight sides: where they meet.
+        let start = if bend.abs() < 1e-3 {
+            s.from
+        } else if bend * turn > 0.0 && before.arrives.dot(s.leaves) > -1e-3 && before.handles.is_none() && s.handles.is_none() {
+            before.to + before.arrives * ((s.from - before.to).cross(s.leaves) / bend)
+        } else {
+            return None;
+        };
+        if i == 0 {
+            path.move_to(start);
+        } else {
+            path.line_to(start);
+        }
+        if let Some((a, b)) = s.handles {
+            path.curve_to(a, b, s.to);
+        }
+    }
+    path.close_path();
+    Some(path)
+}
+
+/// A straight or curved piece of a shape's outline, and the (unit) directions it leaves and arrives in.
+struct Side {
+    from: Pt,
+    to: Pt,
+    handles: Option<(Pt, Pt)>,
+    leaves: Vec2,
+    arrives: Vec2,
+}
+
+/// The sides of `path`, one closed convex shape of a few straight and cubic pieces; `None` for any other.
+fn sides(path: &BezPath) -> Option<Vec<Side>> {
+    const MOST: usize = 64;
+    let turn = path.area().signum();
+    let mut sides: Vec<Side> = Vec::new();
+    for (i, seg) in path.segments().enumerate() {
+        let (from, to, handles) = match seg {
+            PathSeg::Line(l) => (l.p0, l.p1, None),
+            PathSeg::Cubic(c) => (c.p0, c.p3, Some((c.p1, c.p2))),
+            PathSeg::Quad(_) => return None,
+        };
+        if i >= MOST || sides.last().is_some_and(|s| (s.to - from).hypot() > 1e-9) {
+            return None;
+        }
+        if (to - from).hypot() < 1e-9 {
+            continue;
+        }
+        let (a, b) = handles.unwrap_or((to, from));
+        let (first, middle, last) = (a - from, if handles.is_some() { b - a } else { to - from }, to - b);
+        // Bends one way only, by less than half a turn.
+        if handles.is_some() && (first.cross(middle) * turn < -1e-6 || middle.cross(last) * turn < -1e-6 || first.dot(last) < -1e-6) {
+            return None;
+        }
+        let unit = |v: Vec2| (v.hypot() > 1e-9).then(|| v / v.hypot());
+        sides.push(Side { from, to, handles, leaves: unit(first)?, arrives: unit(last)? });
+    }
+    let closed = path.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count() == 1
+        && sides.first().zip(sides.last()).is_some_and(|(a, z)| (z.to - a.from).hypot() < 1e-9);
+    closed.then_some(sides)
 }
