@@ -125,3 +125,65 @@ fn scaling_an_imported_svg_scales_its_strokes_and_text() {
         assert!(*b > a * 1.99, "{a} → {b}");
     }
 }
+
+#[test]
+fn refresh_linked_svg_matches_ids_and_keeps_local_edits_across_saves() {
+    let source = |x, colour: &str, width, second: &str| {
+        data(&format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50">
+        <rect id="badge" x="{x}" width="{width}" height="12" fill="{colour}"/>
+        <rect id="{second}" x="60" width="15" height="15" fill="{colour}"/></svg>"#
+        ))
+    };
+    let mut s = Session::new();
+    let result = s.execute("file.import", &json!({"data":source(4,"red",20,"dot"),"name":"art.svg","linkSvg":true,"x":90})).unwrap();
+    let frame = id_of(&result["id"]).unwrap();
+    let children = s.doc().unwrap().get(frame).unwrap().children.clone();
+    let (a, b) = (children[0], children[1]);
+    s.execute("node.set", &json!({"ids":[a],"props":{"x":14,"name":"Custom"}})).unwrap();
+    s.execute("fill.set", &json!({"ids":[a],"paint":{"type":"solid","color":"#00ff00"}})).unwrap();
+    let bytes = figcraft_format::save_bytes(s.doc().unwrap(), None).unwrap();
+    let mut s = Session::with_document(figcraft_format::load_bytes(&bytes).unwrap().0);
+    let before = s.doc().unwrap().get(a).unwrap().clone();
+    let other = s.doc().unwrap().get(b).unwrap().fills.clone();
+    let update = |colour: &str, second: &str| json!({"data":source(8,colour,30,second),"name":"art.svg","updateSvg":frame});
+    let result = s.execute("file.import", &update("blue", "dot")).unwrap();
+    assert_eq!(id_of(&result["id"]), Some(frame));
+    let doc = s.doc().unwrap();
+    let now = doc.get(a).unwrap();
+    assert_eq!((&now.name, now.transform, &now.fills), (&before.name, before.transform, &before.fills));
+    assert!(now.width > before.width);
+    assert_ne!(doc.get(b).unwrap().fills, other);
+    assert_eq!(doc.get(frame).unwrap().children, children);
+    let updated = doc.clone();
+    assert!(s.execute("file.import", &update("black", "missing")).is_err());
+    assert_eq!(s.doc().unwrap(), &updated, "a mismatched source leaves no partial update");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().get(a).unwrap(), &before);
+    assert_eq!(s.doc().unwrap().get(b).unwrap().fills, other);
+}
+
+#[test]
+fn refresh_matches_original_svg_ids_even_when_their_display_names_collide() {
+    // Two distinct ids decode to the same layer name. Reverse their order in the update.
+    let drawing = |first: &str, second: &str| {
+        data(&format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50">
+        <rect id="{first}" width="10" height="8"/><rect id="{second}" width="30" height="6"/></svg>"#
+        ))
+    };
+    let mut s = Session::new();
+    let result = s.execute("file.import", &json!({"data": drawing("A_x42_", "AB"), "name":"icon.svg", "linkSvg":true})).unwrap();
+    let frame = id_of(&result["id"]).unwrap();
+    let children = s.doc().unwrap().get(frame).unwrap().children.clone();
+    let doc = s.doc().unwrap();
+    assert_eq!(doc.get(children[0]).unwrap().name, doc.get(children[1]).unwrap().name);
+    let widths = |s: &Session| children.iter().map(|&id| s.doc().unwrap().get(id).unwrap().width).collect::<Vec<_>>();
+    let mut reversed = widths(&s);
+    reversed.reverse();
+    s.execute("file.import", &json!({"data":drawing("AB", "A_x42_"),"name":"icon.svg","updateSvg":frame})).unwrap();
+    assert_eq!(widths(&s), reversed);
+    let before = s.doc().unwrap().clone();
+    assert!(s.execute("file.import", &json!({"data":drawing("AB",""),"name":"icon.svg","linkSvg":true})).is_err());
+    assert_eq!(s.doc().unwrap(), &before);
+}

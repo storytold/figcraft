@@ -409,7 +409,7 @@ const PLACE_ALL_GAP: f64 = 20.0;
 fn import_all(s: &mut Session, p: &Value, files: &Value) -> Result<Value> {
     const CMD: &str = "file.import";
     let files = files.as_array().filter(|f| !f.is_empty()).ok_or_else(|| bad(CMD, "`files` must be a non-empty array"))?;
-    if ["path", "data", "target", "width", "drag"].iter().any(|k| p.get(*k).is_some()) {
+    if ["path", "data", "target", "width", "drag", "linkSvg", "updateSvg"].iter().any(|k| p.get(*k).is_some()) {
         return Err(bad(CMD, "pass `files`, or `path` or `data` for one file"));
     }
     // Every entry is checked before any is imported: a refused list changes nothing.
@@ -472,6 +472,14 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let center = s.ds().map(|d| (d.view.cx, d.view.cy)).unwrap_or((0.0, 0.0));
     if !places_as_image(&name) && ["target", "width", "drag"].iter().any(|k| p.get(*k).is_some()) {
         return Err(bad("file.import", "`target`, `width` and `drag` are for images"));
+    }
+    if get(p, "linkSvg").is_some() || get(p, "updateSvg").is_some() {
+        if ext(&name) != "svg" {
+            return Err(bad("file.import", "linkSvg and updateSvg require an SVG file"));
+        }
+        if get(p, "updateSvg").is_some() || boolean(p, "linkSvg").ok_or_else(|| bad("file.import", "linkSvg must be a boolean"))? {
+            return linked_svg::import(s, p, &bytes, &file_stem(&name), (x.unwrap_or(center.0), y.unwrap_or(center.1)));
+        }
     }
     match ext(&name).as_str() {
         "csv" => crate::board_table::import_csv(s, &bytes, p),
