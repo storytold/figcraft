@@ -229,6 +229,9 @@ fn fold_keys(operands: &[(BezPath, BoolOp)]) -> Vec<u64> {
         .collect()
 }
 
+/// Most path elements the prefixes of one fold may hold together while it runs.
+const MAX_RETAINED_PREFIX_ELEMENTS: usize = 4_000_000;
+
 /// The fold of two or more `operands` from the longest cached prefix (`keys`: [`fold_keys`]); the
 /// steps it computes count against one [`FoldBudget`].
 fn fold_from_cache(operands: &[(BezPath, BoolOp)], keys: &[u64]) -> Result<BezPath, PathOpsError> {
@@ -246,11 +249,19 @@ fn fold_from_cache(operands: &[(BezPath, BoolOp)], keys: &[u64]) -> Result<BezPa
     };
     let mut budget = FoldBudget::default();
     let mut fresh = Vec::new();
-    for ((p, op), key) in operands.iter().zip(keys).skip(start + 1) {
+    // Every prefix is kept for the next draw, but the copies a fold holds before it finishes are
+    // bounded: disjoint operands make each prefix longer than the last, so all of them together
+    // grow with the square of the operands. Past the allowance only the result is kept.
+    let mut retained = 0usize;
+    let last = operands.len().saturating_sub(1);
+    for (i, ((p, op), key)) in operands.iter().zip(keys).enumerate().skip(start + 1) {
         STEPS.with(|s| s.set(s.get() + 1));
         budget.spend(&acc, p)?;
         acc = figcraft_pathops::boolean_step(&acc, p, *op)?;
-        fresh.push((*key, Arc::new(acc.clone())));
+        retained = retained.saturating_add(acc.elements().len());
+        if retained <= MAX_RETAINED_PREFIX_ELEMENTS || i == last {
+            fresh.push((*key, Arc::new(acc.clone())));
+        }
     }
     let mut c = locked(cache());
     for (k, p) in fresh {
