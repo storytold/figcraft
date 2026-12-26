@@ -11,6 +11,45 @@ use crate::control::ControlReply;
 use figcraft_agent::ChatEvent;
 
 #[test]
+fn the_attachment_shows_the_source_size_and_can_be_removed_by_keyboard() {
+    use crate::home_recents_tests::press;
+    use crate::live_tests::{flat, texts};
+    use egui::{Key, accesskit::Role};
+
+    let mut u = crate::layers_drag_tests::Ui::new(figcraft_engine::Session::new());
+    u.app.ui.left_tab = crate::LeftTab::Agent;
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    // The tiny GIF we generate here has a different byte count from the PNG sent to a model.
+    let mut gif = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(1, 1).write_to(&mut gif, image::ImageFormat::Gif).unwrap();
+    let name = "A long reference image name that cannot fit in a single attachment.gif";
+    let size = format!("{} B", gif.get_ref().len());
+    u.app.chat.attach_png(&u.ctx, name.into(), gif.get_ref());
+    u.frame(vec![]);
+    let out = u.frame_output(vec![]);
+    assert!(texts(&flat(&out.shapes)).iter().any(|(s, _, _)| s.contains('…') && s.contains(&size)));
+    let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+    for role in [Role::Image, Role::Button] {
+        assert!(nodes.iter().any(|(_, n)| n.role() == role && n.label().is_some_and(|s| s.contains(name) && s.contains(&size))));
+    }
+    // Shift+F6 moves from the canvas to the sidebar. Tab then walks the panel controls.
+    crate::shortcuts_tests::press(&mut u, Key::F6, egui::Modifiers::SHIFT);
+    let mut seen = Vec::new();
+    for _ in 0..100 {
+        let focused = crate::a11y::focused_name(&u.ctx);
+        if focused.contains(name) {
+            break;
+        }
+        seen.push(focused);
+        press(&mut u, Key::Tab);
+    }
+    assert!(crate::a11y::focused_name(&u.ctx).contains(name), "{seen:?}");
+    press(&mut u, Key::Enter);
+    assert!(u.app.chat.images.is_empty());
+}
+
+#[test]
 fn attachment_limits_apply_before_decoding() {
     let ctx = egui::Context::default();
     let mut chat = Chat::default();

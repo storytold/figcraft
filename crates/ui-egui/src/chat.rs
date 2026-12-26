@@ -142,6 +142,8 @@ pub enum SelKind {
 pub struct Attachment {
     pub name: String,
     pub image: figcraft_agent::neutral::Image,
+    /// Original byte count, before scaling and converting to PNG for the model.
+    source_bytes: u64,
     thumb: Option<egui::TextureHandle>,
 }
 
@@ -1318,7 +1320,12 @@ impl Chat {
             egui::ColorImage::from_rgba_unmultiplied([small.width() as usize, small.height() as usize], small.as_raw()),
             egui::TextureOptions::LINEAR,
         );
-        self.images.push(Attachment { name, image: figcraft_agent::neutral::Image { mime: "image/png".into(), data }, thumb: Some(thumb) });
+        self.images.push(Attachment {
+            name,
+            source_bytes: bytes.len() as u64,
+            image: figcraft_agent::neutral::Image { mime: "image/png".into(), data },
+            thumb: Some(thumb),
+        });
         self.error = None;
     }
 
@@ -2855,6 +2862,9 @@ fn small_x(ui: &mut Ui, t: &Tokens, name: &str) -> bool {
     if resp.hovered() {
         ui.painter().circle_filled(rect.center(), 7.0, t.hover);
     }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect, CornerRadius::same(4), Stroke::new(2.0, t.focus), egui::StrokeKind::Inside);
+    }
     icons::paint(ui.painter(), rect.shrink(2.0), icons::Icon::Close, if resp.hovered() { t.text } else { t.icon_secondary });
     a11y::named_button(&resp, name);
     resp.on_hover_text(name).clicked()
@@ -2889,11 +2899,15 @@ fn layer_chip(ui: &mut Ui, t: &Tokens, name: &str, icon: icons::Icon, removable:
     out
 }
 
-/// An attached image: a thumbnail and its name; `true` when its × was clicked.
+/// An attached image: a thumbnail, its name and its original size; `true` when its × was clicked.
 fn image_chip(ui: &mut Ui, t: &Tokens, img: &Attachment) -> bool {
     let font = regular(10.5);
-    let shown = widgets::elide_font(ui, &img.name, 100.0, font.clone());
-    let galley = ui.painter().layout_no_wrap(shown, font, t.text);
+    // Keep the size readable even when the name has to be shortened.
+    let suffix = format!(" · {}", crate::dialogs::plugins_ui::size(img.source_bytes));
+    let full = format!("{}{suffix}", img.name);
+    let reserved = ui.painter().layout_no_wrap(suffix.clone(), font.clone(), t.text).size().x;
+    let shown = widgets::elide_font(ui, &img.name, 100.0 - reserved, font.clone());
+    let galley = ui.painter().layout_no_wrap(format!("{shown}{suffix}"), font, t.text);
     let w = 4.0 + 16.0 + 4.0 + galley.size().x + 20.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 22.0), Sense::hover());
     ui.painter().rect(rect, CornerRadius::same(6), t.panel, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
@@ -2905,10 +2919,11 @@ fn image_chip(ui: &mut Ui, t: &Tokens, img: &Attachment) -> bool {
         None => icons::paint(ui.painter(), tr_, icons::Icon::Image, t.icon_secondary),
     }
     ui.painter().galley(pos2(rect.min.x + 24.0, rect.center().y - galley.size().y / 2.0), galley, t.text);
-    a11y::image(&resp, &trf("Attached image {name}", &[("name", &img.name)]));
+    a11y::image(&resp, &trf("Attached image {name}", &[("name", &full)]));
+    resp.on_hover_text(&full);
     let xr = egui::Rect::from_center_size(pos2(rect.max.x - 10.0, rect.center().y), vec2(14.0, 14.0));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(xr));
-    small_x(&mut child, t, &trf("Remove image {name}", &[("name", &img.name)]))
+    small_x(&mut child, t, &trf("Remove image {name}", &[("name", &full)]))
 }
 
 /// An image a past request carried: its name, not clickable.
