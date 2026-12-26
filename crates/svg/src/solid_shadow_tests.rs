@@ -60,14 +60,15 @@ fn a_shadow_hidden_by_a_blurred_layer_is_cut_out_by_its_pixels() {
     ] {
         let mut d = Document::new("blurred");
         let p = d.first_page().unwrap();
-        let r = d.create(p, kind, "R", 0.0, 0.0, 40.0, 40.0).unwrap();
+        let r = d.create(p, kind, "R", 0.25, 0.0, 40.0, 40.0).unwrap();
         let n = d.get_mut(r).unwrap();
         let s = Shadow { color: Color::BLACK, offset: (0.0, 4.0), from_outline: true, show_behind, spread, ..Shadow::default() };
         let blur = figcraft_doc::Blur { radius: 6.0, ..Default::default() };
         n.effects = [EffectKind::DropShadow(s), EffectKind::LayerBlur(blur)].map(|kind| Effect { kind, visible: true }).into();
         n.fills = vec![Paint::solid(Color::WHITE)];
         n.fills[0].opacity = 0.5;
-        let svg = export_svg(&d, &[r], &SvgOptions::default()).unwrap();
+        let bounds = Some(figcraft_geom::Rect::new(-60.0, -60.0, 100.0, 100.0));
+        let svg = export_svg(&d, &[r], &SvgOptions { bounds, ..SvgOptions::default() }).unwrap();
         assert_eq!(
             (from_pixels(&svg), svg.matches(r#"operator="out""#).count()),
             (pixels, pixels),
@@ -79,6 +80,8 @@ fn a_shadow_hidden_by_a_blurred_layer_is_cut_out_by_its_pixels() {
             let b64 = image.split_once("base64,").unwrap().1.split_once('"').unwrap().0;
             let image = String::from_utf8(base64::engine::general_purpose::STANDARD.decode(b64).unwrap()).unwrap();
             assert!(image.contains(r##"fill="#000000""##), "the outline, opaque: {image}");
+            let view = image.split_once("viewBox=\"").unwrap().1.split_once('"').unwrap().0;
+            assert!(!view.contains('.'), "on whole units: {image}");
             assert_eq!(image.contains(r#"stroke-width="6""#), spread > 0.0, "grown by the spread: {image}");
         }
     }
