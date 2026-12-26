@@ -106,3 +106,34 @@ fn the_system_blurs_the_backdrop_before_it_draws_the_shadow() {
         assert!(max_diff_below_pane(&draw(true, true, true, faded), &draw(true, false, true, faded)) <= 2, "faded {faded}");
     }
 }
+
+/// Between that blur and the content: a shadow that shows behind a faded pane whose fill blends
+/// with the blur darkens it as much as one drawn on the canvas under it, no more past its edge.
+#[test]
+fn the_system_draws_a_shadow_behind_a_faded_pane_over_its_blur() {
+    let draw = |shadow: bool, blur: bool, fill: f32| {
+        let (mut d, f) = scene(true, blur);
+        let page = d.first_page().unwrap();
+        if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+            *system_drawing = true;
+        }
+        let pane = *d.node(f).unwrap().children.last().unwrap();
+        let n = d.get_mut(pane).unwrap();
+        n.fills = vec![Paint { blend: BlendMode::Multiply, opacity: fill, ..Paint::solid(Color::WHITE) }];
+        (n.opacity, n.blend) = (0.7, BlendMode::PassThrough);
+        if !shadow {
+            n.effects.remove(0);
+        }
+        render_node(&d, f, 1.0).unwrap()
+    };
+    // Black as strong as the fill that casts it: over the blur in the pane's lower half, at the
+    // pane's 70%, and as without the blur below it.
+    for fill in [1.0, 0.8] {
+        let (with, without) = (draw(true, true, fill), draw(false, true, fill));
+        let at = |p: &Pixmap, y| f64::from(px(p, 120, y)[0]);
+        assert!((at(&with, 50) - at(&without, 50)).abs() <= 1.0, "fill {fill}: no shadow there");
+        let (shown, want) = (at(&with, 100), at(&without, 100) - 0.7 * f64::from(fill) * at(&draw(false, true, 0.0), 100));
+        assert!((shown - want).abs() < 8.0, "fill {fill}: {shown} in the shadow, not {want}");
+        assert!(max_diff_below_pane(&with, &draw(true, false, fill)) <= 2, "fill {fill}");
+    }
+}

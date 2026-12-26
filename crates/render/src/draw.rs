@@ -1189,6 +1189,12 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         }
         ctx.composite(pix, (lx, ly), &b, op, n.blend);
     }
+    // Where the backdrop goes with the content instead, what shows behind the layer lies on it.
+    let shows_behind = n.effects.iter().any(|e| e.visible && matches!(&e.kind, EffectKind::DropShadow(s) if s.show_behind));
+    let mut kept = unshadowed.as_mut().filter(|_| shows_behind).and_then(|back| {
+        let cover = shadow::spread_alpha(std::slice::from_ref(back_shape.as_ref()?), 0.0, lxf, lw, lh)?;
+        Some(Kept { back, cover, uncut: back_cover.is_some(), at: (lx, ly) })
+    });
     // Drop shadows go under the layer, in effect-list order. A layer in a blend mode of its own
     // (Normal included) is a group: its shadows blend by their own modes among themselves, then
     // lie under it as one (two linear-burn shadows darken where they overlap, not the backdrop
@@ -1205,8 +1211,11 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
             .filter(|e| e.visible)
             .filter_map(|e| match &e.kind {
                 EffectKind::DropShadow(s) => {
-                    shadow::outline_drop_shadow(outlines, cover.as_deref().unwrap_or(outlines), s, xf, ctx.scale, (pw, ph), op)
-                        .map(|sh| (sh, s.blend))
+                    let (mut sh, at) = shadow::outline_drop_shadow(outlines, cover.as_deref().unwrap_or(outlines), s, xf, ctx.scale, (pw, ph), op)?;
+                    if let Some(kept) = kept.as_mut().filter(|_| s.show_behind) {
+                        kept.take(ctx, &mut sh, at, s.blend);
+                    }
+                    Some(((sh, at), s.blend))
                 }
                 _ => None,
             })
@@ -1251,8 +1260,11 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         let mut group = held.as_ref().and_then(|_| Pixmap::new(lw, lh));
         for e in n.effects.iter().filter(|e| e.visible) {
             if let EffectKind::DropShadow(s) = &e.kind
-                && let Some(sh) = shadow::drop_shadow(&caster, s)
+                && let Some(mut sh) = shadow::drop_shadow(&caster, s)
             {
+                if let Some(kept) = kept.as_mut().filter(|_| s.show_behind) {
+                    kept.take(ctx, &mut sh, (lx, ly), s.blend);
+                }
                 match group.as_mut() {
                     Some(g) => ctx.composite(g, (0, 0), &sh, 1.0, s.blend),
                     None => ctx.composite(pix, (lx, ly), &sh, op, s.blend),
@@ -1291,6 +1303,33 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         return;
     }
     ctx.composite(pix, (lx, ly), &layer, op, n.blend);
+}
+
+/// A layer's backdrop effects read before its shadows, to go under its content once they are drawn.
+struct Kept<'a> {
+    back: &'a mut Pixmap,
+    /// How much of each of its pixels the layer's shape covers.
+    cover: Pixmap,
+    /// Whether the backdrop is yet to be cut by the shape.
+    uncut: bool,
+    /// Where they lie on the canvas.
+    at: (i32, i32),
+}
+
+impl Kept<'_> {
+    /// Draw what of `shadow` (`at` a place on the canvas) lies behind the layer onto the backdrop,
+    /// which would hide it, and leave the rest of it for the canvas.
+    fn take(&mut self, ctx: &Ctx, shadow: &mut Pixmap, at: (i32, i32), blend: BlendMode) {
+        let (x, y) = (at.0 - self.at.0, at.1 - self.at.1);
+        let Some(mut behind) = Pixmap::new(self.cover.width(), self.cover.height()) else { return };
+        crate::paint::composite(&mut behind, (x, y), shadow, 1.0, BlendMode::Normal);
+        if !self.uncut {
+            crate::fx::mask_by(&mut behind, &self.cover, false);
+        }
+        ctx.composite(self.back, (0, 0), &behind, 1.0, blend);
+        let cut = tiny_skia::PixmapPaint { blend_mode: tiny_skia::BlendMode::DestinationOut, ..Default::default() };
+        shadow.draw_pixmap(-x, -y, self.cover.as_ref(), &cut, Transform::identity(), None);
+    }
 }
 
 /// The inner shadows of `n` if it is a group, over its `layer`: a group is no outline of its own, so
