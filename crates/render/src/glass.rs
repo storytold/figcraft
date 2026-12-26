@@ -694,7 +694,7 @@ fn shape_fields(shape: &Outline, xf: Affine, w: u32, h: u32, m: u32, r: usize, r
     if let Some((edge, shift)) = whole_shape(shape, xf, m, r) {
         return Some((Fields::of(edge, reach), shift));
     }
-    let cov = spread_alpha(std::slice::from_ref(shape), 0.0, Affine::translate((f64::from(m), f64::from(m))) * xf, w + 2 * m, h + 2 * m)?;
+    let cov = spread_alpha(std::slice::from_ref(shape), 0.0, Affine::translate((f64::from(m), f64::from(m))) * xf, w + 2 * m, h + 2 * m, false)?;
     Some((Fields::new(&cov, -i64::from(m), -i64::from(m), r, reach), (0, 0)))
 }
 
@@ -751,7 +751,7 @@ fn whole_shape(shape: &Outline, xf: Affine, m: u32, r: usize) -> Option<(Arc<Edg
     let compute = || {
         // Rastered against the shape's own bounds (not the window), so the margin can't move a
         // coverage value.
-        let raster = spread_alpha(std::slice::from_ref(shape), 0.0, Affine::translate((1.0 - x0, 1.0 - y0)) * own, rw as u32, rh as u32)?;
+        let raster = spread_alpha(std::slice::from_ref(shape), 0.0, Affine::translate((1.0 - x0, 1.0 - y0)) * own, rw as u32, rh as u32, false)?;
         let mut win = Pixmap::new(ww as u32, wh as u32)?;
         let (row, at) = (raster.width() as usize * 4, (margin as usize, margin as usize));
         let stride = win.width() as usize * 4;
@@ -910,7 +910,7 @@ impl Geometry {
 /// `back`, its backdrop padded by `pad` pixels each way, at `scale` device pixels per unit. `rect`:
 /// the rounded rectangle the shape is, when it is one, so its fields are worked out in closed form.
 pub fn glass(g: &Glass, frame: EffectFrame<'_>, rect: Option<RoundedRect>) -> Option<Pixmap> {
-    let EffectFrame { shape, back, pad, size: (w, h), xf, scale } = frame;
+    let EffectFrame { shape, back, pad, size: (w, h), xf, scale, uncut } = frame;
     let g = g.sanitized();
     let depth = (g.depth * scale).clamp(1.0, 1024.0);
     let bevel = (BEVEL * scale).min(1024.0);
@@ -957,6 +957,7 @@ pub fn glass(g: &Glass, frame: EffectFrame<'_>, rect: Option<RoundedRect>) -> Op
             let y = y0 + dy;
             for (x, dst_px) in row.chunks_exact_mut(4).enumerate() {
                 let Some((c, d, inward, toward)) = geometry.at(x as i64, y as i64) else { continue };
+                let c = if uncut { 1.0 } else { c };
                 if c <= 0.0 {
                     continue;
                 }

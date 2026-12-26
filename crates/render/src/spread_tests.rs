@@ -64,10 +64,23 @@ fn negative_spread_shrinks_an_ellipse_as_an_ellipse() {
     let node = d.node(n).unwrap();
     let sil = shadow::silhouette(&d, node).unwrap();
     let xf = Affine::translate((100.0, 100.0));
-    let a = shadow::spread_alpha(&sil, -20.0, xf, 400, 400).unwrap();
+    let a = shadow::spread_alpha(&sil, -20.0, xf, 400, 400, false).unwrap();
     let at = |r: f64| alpha(&a, 200.0 + r * std::f64::consts::FRAC_1_SQRT_2, 200.0 + r * std::f64::consts::FRAC_1_SQRT_2);
     assert_eq!(at(77.0), 255);
     assert_eq!(at(83.0), 0);
+}
+
+/// A box shrunk by more than half its side is gone, not turned inside out; by less, it is a smaller one.
+#[test]
+fn a_box_shrunk_past_its_middle_is_gone() {
+    let square = [(figcraft_geom::kurbo::Shape::to_path(&figcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0), 0.1), FillRule::Winding)];
+    for system in [false, true] {
+        for (by, left) in [(-4.0, 4), (-5.0, 0), (-6.0, 0), (-20.0, 0)] {
+            let a = shadow::spread_alpha(&square, by, Affine::translate((5.0, 5.0)), 20, 20, system).unwrap();
+            let ink = a.pixels().iter().filter(|p| p.alpha() > 0).count();
+            assert_eq!(ink, left, "shrunk by {by}, system {system}");
+        }
+    }
 }
 
 #[test]
@@ -129,12 +142,12 @@ fn spread_of_layers_without_one_outline_grows_their_pixels() {
 fn spread_bands_are_cached_and_hostile_values_are_safe() {
     let (d, n) = shape(ellipse(), vec![]);
     let sil = shadow::silhouette(&d, d.node(n).unwrap()).unwrap();
-    let a = shadow::spread_alpha(&sil, 7.0, Affine::IDENTITY, 300, 300).unwrap();
-    let b = shadow::spread_alpha(&sil, 7.0, Affine::IDENTITY, 300, 300).unwrap();
+    let a = shadow::spread_alpha(&sil, 7.0, Affine::IDENTITY, 300, 300, false).unwrap();
+    let b = shadow::spread_alpha(&sil, 7.0, Affine::IDENTITY, 300, 300, false).unwrap();
     assert_eq!(a.data(), b.data());
     for s in [f64::NAN, f64::INFINITY, -f64::INFINITY, 1e12, -1e12, 0.0] {
-        assert!(shadow::spread_alpha(&sil, s, Affine::IDENTITY, 50, 50).is_some());
-        assert!(shadow::spread_alpha(&sil, 3.0, Affine::scale(s), 50, 50).is_some());
+        assert!(shadow::spread_alpha(&sil, s, Affine::IDENTITY, 50, 50, false).is_some());
+        assert!(shadow::spread_alpha(&sil, 3.0, Affine::scale(s), 50, 50, false).is_some());
     }
     for s in [f64::NAN, 1e12, -1e12] {
         let (d, n) =
@@ -246,4 +259,36 @@ fn a_dashed_stroke_without_a_spread_keeps_its_bounds() {
         let b = crate::export_bounds(&d, n).unwrap();
         assert_eq!((b.x0, b.y0, b.x1, b.y1), (80.0, 80.0, 320.0, 320.0), "{kind:?}");
     }
+}
+
+/// On a page drawn as the system draws, the shadow of a rounded box, a square one or a circle is
+/// that of one larger or smaller one, corners and all: the same coverage at every pixel.
+#[test]
+fn the_system_spreads_a_box_or_circle_as_one_larger_or_smaller_one() {
+    use figcraft_geom::kurbo::{Circle, Rect, RoundedRect, Shape};
+    let rounded = |grown: f64| RoundedRect::new(10.3 - grown, 10.0 - grown, 40.0 + grown, 30.6 + grown, 6.0 + grown).to_path(0.01);
+    let square = |grown: f64| Rect::new(10.3, 10.0, 40.0, 30.6).inflate(grown, grown).to_path(0.01);
+    let circle = |grown: f64| Circle::new((25.0, 20.0), 9.0 + grown).to_path(0.01);
+    let shapes: [&dyn Fn(f64) -> figcraft_geom::BezPath; 3] = [&rounded, &square, &circle];
+    for (i, shape) in shapes.into_iter().enumerate() {
+        for spread in [3.0, 0.5, -0.5, -3.0] {
+            let drawn = |path, by| shadow::spread_alpha(&[(path, FillRule::Winding)], by, Affine::IDENTITY, 50, 40, true).unwrap();
+            let (got, want) = (drawn(shape(0.0), spread), drawn(shape(spread), 0.0));
+            let off = got.pixels().iter().zip(want.pixels()).map(|(a, b)| a.alpha().abs_diff(b.alpha())).max();
+            assert!(off <= Some(3), "shape {i} by {spread}: {off:?}");
+        }
+    }
+    // Others spread as elsewhere: a star, and a box shrunk past its corners' radius.
+    let star = figcraft_geom::kurbo::BezPath::from_vec(
+        (0..10)
+            .map(|i| {
+                let (r, a) = (if i % 2 == 0 { 15.0 } else { 6.0 }, f64::from(i) * std::f64::consts::PI / 5.0);
+                let p = (20.0 + r * a.sin(), 20.0 - r * a.cos());
+                if i == 0 { figcraft_geom::kurbo::PathEl::MoveTo(p.into()) } else { figcraft_geom::kurbo::PathEl::LineTo(p.into()) }
+            })
+            .chain([figcraft_geom::kurbo::PathEl::ClosePath])
+            .collect(),
+    );
+    assert!(crate::system_curves::grown(&star, 2.0, true).is_none());
+    assert!(crate::system_curves::grown(&rounded(0.0), -7.0, true).is_none());
 }
