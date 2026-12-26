@@ -83,7 +83,8 @@ pub(crate) fn apply(l: &Value, node: &mut JsonMap<String, Value>) {
 
 /// The item that gives the hugging stack `l` its size across, when that is one that fills it:
 /// Sketch counts such an item by its own size, an auto layout only the items that don't fill. None
-/// where the size saved for the stack isn't that item's with the padding.
+/// where the size saved for the stack isn't that item's with the padding. A turned item takes up more
+/// than its own size, so it isn't one.
 fn holds_across(l: &Value, row: bool) -> Option<&Value> {
     let (size, sizing, pads) = if row {
         ("height", "verticalSizing", ["topPadding", "bottomPadding"])
@@ -91,9 +92,10 @@ fn holds_across(l: &Value, row: bool) -> Option<&Value> {
         ("width", "horizontalSizing", ["leftPadding", "rightPadding"])
     };
     let across = |v: &Value| v.get("frame").and_then(|f| f.get(size)).and_then(Value::as_f64).filter(|x| x.is_finite());
+    let turned = |v: &Value| v.get("rotation").and_then(Value::as_f64).is_some_and(|r| r != 0.0);
     let widest = super::tree::layers(l)
         .iter()
-        .filter(|i| i.get("isVisible").and_then(Value::as_bool) != Some(false) && !ignores_layout(i))
+        .filter(|i| i.get("isVisible").and_then(Value::as_bool) != Some(false) && !ignores_layout(i) && !turned(i))
         .filter_map(|i| Some((across(i)?, i.get(sizing).and_then(Value::as_i64) == Some(2), i)))
         // Of items as large, one that doesn't fill.
         .max_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)))?;
@@ -130,13 +132,15 @@ fn item(src: &Value, m: &mut JsonMap<String, Value>, row: bool, stretch: bool, h
         *(if row { &mut v } else { &mut h }) = "FIXED";
     }
     let wrapped = wraps_reflowing(m);
+    // The side that holds the stack's size keeps it, the layer inside filling it.
+    let (held_h, held_v) = (holds && !row, holds && row);
     if wrapped {
-        hug_layer(m, h, v);
+        hug_layer(m, if held_h { "FILL" } else { h }, if held_v { "FILL" } else { v });
     }
     // The frame hugs its layer where that isn't stretched.
-    let hug = |s: &'static str| if wrapped && s != "FILL" { "HUG" } else { s };
-    m.insert("layoutSizingHorizontal".into(), json!(hug(h)));
-    m.insert("layoutSizingVertical".into(), json!(hug(v)));
+    let hug = |s: &'static str, held: bool| if wrapped && s != "FILL" && !held { "HUG" } else { s };
+    m.insert("layoutSizingHorizontal".into(), json!(hug(h, held_h)));
+    m.insert("layoutSizingVertical".into(), json!(hug(v, held_v)));
     let (main, cross) = if row { (h, v) } else { (v, h) };
     if main == "FILL" {
         m.insert("layoutGrow".into(), json!(1));
