@@ -12,6 +12,7 @@ use tiny_skia::{FillRule, FilterQuality, IntRect, Mask, MaskType, Pixmap, Pixmap
 
 use crate::backdrop::{self, Under};
 use crate::boolean::{PathCache, locked};
+use crate::edge::{self, Surface};
 use crate::paint::{Prepared, composite, prepare_at, ts_blend};
 use crate::{blur, grain, lod, shadow};
 
@@ -167,18 +168,15 @@ fn pixels_when_magnified(prep: Prepared, device_scale: f64) -> Prepared {
     Prepared::Pattern { pixmap, mode, quality, opacity, transform }
 }
 
-/// An image pattern shown smaller than its pixels, straight, drawn into `path` under `xf` (local
+/// An image pattern shown smaller than its pixels, straight, drawn `within` bounds under `xf` (local
 /// → device) on a `limit`-sized pixmap: replaced by the device pixels it covers, each the average
 /// of the image under it (see [`crate::resample`]), laid on the pixel grid. Others as they are.
-fn averaged_when_shrunk(prep: Prepared, path: &tiny_skia::Path, xf: Affine, limit: (u32, u32)) -> Prepared {
+fn averaged_when_shrunk(prep: Prepared, within: tiny_skia::Rect, xf: Affine, limit: (u32, u32)) -> Prepared {
     let Prepared::Pattern { pixmap, mode: tiny_skia::SpreadMode::Pad, opacity, transform, .. } = &prep else { return prep };
     let device = ts_transform(xf);
-    let area = path
-        .bounds()
-        .transform(device)
-        .and_then(|b| int_rect(Rect::new(b.left().into(), b.top().into(), b.right().into(), b.bottom().into()), limit));
+    let Some(clip) = within.transform(device) else { return prep };
+    let area = int_rect(Rect::new(clip.left().into(), clip.top().into(), clip.right().into(), clip.bottom().into()), limit);
     let (Some(area), Some(back)) = (area, device.invert()) else { return prep };
-    let Some(clip) = path.bounds().transform(device) else { return prep };
     let Some(avg) = crate::resample::area_averaged(pixmap, device.pre_concat(*transform), area, clip) else { return prep };
     Prepared::Pattern {
         pixmap: std::sync::Arc::new(avg),
@@ -189,16 +187,32 @@ fn averaged_when_shrunk(prep: Prepared, path: &tiny_skia::Path, xf: Affine, limi
     }
 }
 
-/// Paint `paints` over `path`, bottom first. Each blends by its own mode with what lies under it:
+/// What paints cover: `path`, filled by `rule`, and the bounds the layer's outline keeps them
+/// `within` (the path's own, unless an outline cuts it later).
+#[derive(Clone, Copy)]
+struct PaintArea<'a> {
+    path: &'a tiny_skia::Path,
+    rule: FillRule,
+    within: tiny_skia::Rect,
+}
+
+impl<'a> PaintArea<'a> {
+    fn new(path: &'a tiny_skia::Path, rule: FillRule) -> Self {
+        PaintArea { path, rule, within: path.bounds() }
+    }
+}
+
+/// Paint `paints` `on` an area, bottom first. Each blends by its own mode with what lies under it:
 /// within a layer that isn't pass-through (`isolate`), only with the paints below it in the list,
 /// the list then laid over the canvas as one (the reference tool's: a shape's fills on a
 /// coloured backdrop, a plus-lighter or luminosity fill over a translucent one, come out the
 /// same with or without effects on the shape); a pass-through frame's paints blend with the
 /// backdrop too.
-fn fill_with(pix: &mut Pixmap, path: &tiny_skia::Path, paints: &[Paint], w: f64, h: f64, xf: Affine, rule: FillRule, ctx: &Ctx, isolate: bool) {
+fn fill_with(pix: &mut Pixmap, on: PaintArea, paints: &[Paint], w: f64, h: f64, xf: Affine, ctx: &Ctx, isolate: bool) {
     let blended = |p: &Paint| p.visible && p.opacity > 0.0 && !matches!(p.blend, BlendMode::Normal | BlendMode::PassThrough);
     if isolate && paints.iter().any(blended) {
-        let area = path
+        let area = on
+            .path
             .bounds()
             .transform(ts_transform(xf))
             .and_then(|b| int_rect(Rect::new(b.left().into(), b.top().into(), b.right().into(), b.bottom().into()), (pix.width(), pix.height())));
@@ -208,27 +222,18 @@ fn fill_with(pix: &mut Pixmap, path: &tiny_skia::Path, paints: &[Paint], w: f64,
             && let Some(mut alone) = Pixmap::new(r.width(), r.height())
         {
             let at = Affine::translate((-f64::from(r.x()), -f64::from(r.y()))) * xf;
-            paint_each(&mut alone, path, paints, w, h, at, rule, ctx, None);
+            paint_each(&mut alone, on, paints, w, h, at, ctx, None);
             let pp = PixmapPaint::default();
             pix.draw_pixmap(r.x(), r.y(), alone.as_ref(), &pp, Transform::identity(), None);
             return;
         }
     }
-    paint_each(pix, path, paints, w, h, xf, rule, ctx, None);
+    paint_each(pix, on, paints, w, h, xf, ctx, None);
 }
 
-/// Paint `paints` over `path` onto `pix`, each by its own blend mode.
-fn paint_each(
-    pix: &mut Pixmap,
-    path: &tiny_skia::Path,
-    paints: &[Paint],
-    w: f64,
-    h: f64,
-    xf: Affine,
-    rule: FillRule,
-    ctx: &Ctx,
-    mask: Option<&Mask>,
-) {
+/// Paint `paints` `on` an area of `pix`, each by its own blend mode.
+fn paint_each(pix: &mut Pixmap, on: PaintArea, paints: &[Paint], w: f64, h: f64, xf: Affine, ctx: &Ctx, mask: Option<&Mask>) {
+    let PaintArea { path, rule, within } = on;
     let scale = xf.determinant().abs().sqrt();
     // An image picks its copy by the direction shown the most device pixels (a layer can be squeezed).
     let [a, b, c, d, ..] = xf.as_coeffs();
@@ -237,7 +242,7 @@ fn paint_each(
         let k = if matches!(p.kind, PaintKind::Image(_)) { stretch } else { scale };
         let Some(prep) = prepare_at(p, w, h, k, ctx.doc, (ctx.time, ctx.live.time), ctx.preview) else { continue };
         let prep = if ctx.magnified_image_pixels && matches!(p.kind, PaintKind::Image(_)) { pixels_when_magnified(prep, scale) } else { prep };
-        let prep = if matches!(p.kind, PaintKind::Image(_)) { averaged_when_shrunk(prep, path, xf, (pix.width(), pix.height())) } else { prep };
+        let prep = if matches!(p.kind, PaintKind::Image(_)) { averaged_when_shrunk(prep, within, xf, (pix.width(), pix.height())) } else { prep };
         let paint = tiny_skia::Paint { shader: prep.shader(), anti_alias: true, blend_mode: ts_blend(p.blend), ..Default::default() };
         if crate::paint::own_blend(p.blend) {
             // No tiny-skia mode: the paint alone over its pixels, then blended in.
@@ -1046,7 +1051,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         return;
     }
     if !needs_layer(n) {
-        draw_content(ctx, pix, n, xf, depth, None);
+        draw_content(ctx, pix, n, xf, depth, Surface::default());
         return;
     }
     // Isolated layer covering the node's paint bounds, clipped to the visible area + margin. Its
@@ -1068,7 +1073,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
                 composite(pix, at, &sh, 1.0, s.blend);
             }
         }
-        draw_content(ctx, pix, n, xf, depth, None);
+        draw_content(ctx, pix, n, xf, depth, Surface::default());
         return;
     }
     let view = match &cast_outline {
@@ -1095,7 +1100,12 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     // Background blur and glass: the whole backdrop under the layer (every surface below this
     // one, composited), through the shape, under the content.
     let back_shape = if backdrop::has_effects(n) { backdrop::outline(ctx.doc, n) } else { None };
-    let read_backdrop = |pix: &Pixmap| back_shape.as_ref().and_then(|sh| backdrop_layer(ctx, pix, n, sh, (lx, ly), (lw, lh), lxf));
+    // Fills or inner shadows end at the same edge: the outline then cuts them together, by this.
+    let has_inner = shape.is_some() && n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::InnerShadow(_)));
+    let shares_edge = !matches!(n.kind, NodeKind::Group | NodeKind::Text(_)) && (has_inner || n.fills.iter().any(|f| f.visible && f.opacity > 0.0));
+    let back_cover = back_shape.as_ref().filter(|_| shares_edge).and_then(|sh| shadow::spread_alpha(std::slice::from_ref(sh), 0.0, lxf, lw, lh));
+    let read_backdrop =
+        |pix: &Pixmap, uncut: bool| back_shape.as_ref().and_then(|sh| backdrop_layer(ctx, pix, n, sh, (lx, ly), (lw, lh), lxf, uncut));
     // With drop shadows too, the layer casts them from what it paints, not from the backdrop, and
     // the backdrop is read again once they lie under it (a shadow showing behind is seen through
     // it). Until then, the layer's content sees the backdrop read first under it (#255).
@@ -1103,38 +1113,41 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     // Kept apart, the first read is only what backdrop effects inside the content see: without
     // any, the backdrop (blur or glass, the costly part) is computed once, after the shadows.
     let nested = || ctx.doc.subtree(id).iter().skip(1).any(|c| ctx.doc.node(*c).is_some_and(backdrop::has_effects));
-    let first_back = if !casts || nested() { read_backdrop(pix) } else { None };
-    if !casts && let Some(b) = &first_back {
-        layer.draw_pixmap(0, 0, b.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-    }
+    // It is cut by the shape then: nothing else cuts what they see.
+    let first_back = if !casts || nested() { read_backdrop(pix, back_cover.is_some() && !casts) } else { None };
     let op = n.opacity.clamp(0.0, 1.0);
     // Drawn onto the canvas after its shadows, the layer below is only what they are cast from.
     let through = !ctx.casting && blends_through(ctx.doc, n, casts || first_back.is_some());
+    // Likewise with a backdrop of its own kept apart for its shadows: the content is drawn again,
+    // onto that backdrop, so its blend modes reach it as they do without the shadows.
+    // (A group's inner shadows are cast from its pixels alone, so a group stays as it is.)
+    let onto_backdrop =
+        casts && !ctx.casting && n.blend == BlendMode::PassThrough && !matches!(n.kind, NodeKind::Group) && content_blends(ctx.doc, n);
     {
         // Inner shadows paint over the fills, under the children and strokes: cast from around the
         // outline, or around the fills' pixels where images paint their own alpha.
-        let inner = |l: &mut Pixmap| {
-            let fills = shadow::inner_from_pixels(ctx.doc, n).then(|| l.clone());
+        let inner = |l: &mut Pixmap, at: (i32, i32), uncut: bool| {
+            if !shadow::inner_from_pixels(ctx.doc, n) {
+                draw_inner_shadows(ctx, l, n, shape.as_ref(), at, (lw, lh), lxf, uncut);
+                return;
+            }
+            let fills = l.clone();
             for e in n.effects.iter().filter(|e| e.visible) {
                 if let EffectKind::InnerShadow(s) = &e.kind
-                    && let Some(inner) = match &fills {
-                        Some(f) => shadow::inner_shadow_of(f, ctx.scale, s),
-                        None => shape.as_ref().and_then(|sh| shadow::inner_shadow(sh, lw, lh, lxf, ctx.scale, s)),
-                    }
+                    && let Some(inner) = shadow::inner_shadow_of(&fills, ctx.scale, s)
                 {
-                    // Blended by its own mode with the fills under it (a linear burn darkens them).
                     composite(l, (0, 0), &inner, 1.0, s.blend);
                 }
             }
         };
-        let has_inner = shape.is_some() && n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::InnerShadow(_)));
         // Backdrops further down see this layer composited onto `pix` (over its backdrop, when
         // that is kept apart for now).
         let under = Under { opacity: op, blend: n.blend, ..Under::new(pix, (lx, ly), ctx.under) };
         let over_back = first_back.as_ref().filter(|_| casts).map(|b| Under::new(b, (0, 0), Some(&under)));
         let content_under = over_back.as_ref().unwrap_or(&under);
-        let sub = Ctx { under: Some(content_under), casting: ctx.casting || through, ..*ctx };
-        draw_content(&sub, &mut layer, n, lxf, depth, has_inner.then_some(&inner as &dyn Fn(&mut Pixmap)));
+        let sub = Ctx { under: Some(content_under), casting: ctx.casting || through || onto_backdrop, ..*ctx };
+        let back = first_back.as_ref().filter(|_| !casts).map(|b| (b, back_cover.as_ref()));
+        draw_content(&sub, &mut layer, n, lxf, depth, Surface { back, inner: has_inner.then_some(&inner) });
     }
     // A group is no outline of its own: its inner shadows are cast from around what its layers
     // draw together, over them.
@@ -1228,9 +1241,16 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     }
     if casts {
         // The backdrop with the shadows under it, the content over it, then the layer effects.
-        if let Some(mut b) = read_backdrop(pix) {
-            b.draw_pixmap(0, 0, layer.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-            layer = b;
+        if let Some(b) = &read_backdrop(pix, back_cover.is_some()) {
+            let back = (b, back_cover.as_ref());
+            if onto_backdrop {
+                let inner = |p: &mut Pixmap, at: (i32, i32), uncut: bool| draw_inner_shadows(ctx, p, n, shape.as_ref(), at, (lw, lh), lxf, uncut);
+                let under = Under { opacity: op, blend: n.blend, ..Under::new(pix, (lx, ly), ctx.under) };
+                layer.fill(tiny_skia::Color::TRANSPARENT);
+                draw_content(&Ctx { under: Some(&under), ..*ctx }, &mut layer, n, lxf, depth, Surface { back: Some(back), inner: Some(&inner) });
+            } else {
+                edge::lay_under(&mut layer, back);
+            }
         }
         layer_effects(ctx, &mut layer, n, id, lxf);
     }
@@ -1238,20 +1258,35 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         // A pass-through layer whose only effects are shadows isn't a group: once its shadows lie
         // under it, what it paints blends by its own modes with the backdrop, as without them
         // (the layer above was what the shadows were cast from).
-        let inner = |p: &mut Pixmap| {
-            for e in n.effects.iter().filter(|e| e.visible) {
-                if let EffectKind::InnerShadow(s) = &e.kind
-                    && let Some(inner) = shape.as_ref().and_then(|sh| shadow::inner_shadow(sh, lw, lh, lxf, ctx.scale, s))
-                {
-                    composite(p, (lx, ly), &inner, 1.0, s.blend);
-                }
-            }
-        };
-        let has_inner = shape.is_some() && n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::InnerShadow(_)));
-        draw_content(ctx, pix, n, xf, depth, has_inner.then_some(&inner as &dyn Fn(&mut Pixmap)));
+        let inner =
+            |p: &mut Pixmap, (x, y): (i32, i32), uncut: bool| draw_inner_shadows(ctx, p, n, shape.as_ref(), (x + lx, y + ly), (lw, lh), lxf, uncut);
+        draw_content(ctx, pix, n, xf, depth, Surface { back: None, inner: has_inner.then_some(&inner) });
         return;
     }
     composite(pix, (lx, ly), &layer, op, n.blend);
+}
+
+/// `n`'s inner shadows, cast from its outline `shape`, over what `p` holds where its `size` layer
+/// lies (`at`; local → layer pixels through `lxf`), each blended by its own mode and cut by the
+/// outline, or `uncut` for what is cut as a whole (see [`Surface`]).
+fn draw_inner_shadows(
+    ctx: &Ctx,
+    p: &mut Pixmap,
+    n: &Node,
+    shape: Option<&shadow::Outline>,
+    at: (i32, i32),
+    size: (u32, u32),
+    lxf: Affine,
+    uncut: bool,
+) {
+    let cast = if uncut { shadow::inner_shadow_uncut } else { shadow::inner_shadow };
+    for e in n.effects.iter().filter(|e| e.visible) {
+        if let EffectKind::InnerShadow(s) = &e.kind
+            && let Some(inner) = shape.and_then(|sh| cast(sh, size.0, size.1, lxf, ctx.scale, s))
+        {
+            composite(p, at, &inner, 1.0, s.blend);
+        }
+    }
 }
 
 /// Whether pass-through layer `n` draws straight onto the canvas after its shadows instead of as
@@ -1265,6 +1300,12 @@ fn blends_through(doc: &Document, n: &Node, backdrop: bool) -> bool {
     if !n.effects.iter().filter(|e| e.shows()).all(|e| matches!(e.kind, EffectKind::DropShadow(_) | EffectKind::InnerShadow(_))) {
         return false;
     }
+    content_blends(doc, n)
+}
+
+/// Whether what `n` paints (its own paints, or layers inside it) has blend modes that reach what
+/// lies under it, and can be drawn there directly: inner shadows cast from its own pixels can't.
+fn content_blends(doc: &Document, n: &Node) -> bool {
     if shadow::inner_from_pixels(doc, n) && n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::InnerShadow(_))) {
         return false;
     }
@@ -1287,12 +1328,22 @@ fn paints_blend(n: &Node) -> bool {
 
 /// Node `n`'s backdrop effects through its backdrop outline `sh`, for its `size` layer at `at` on
 /// `pix` (local → layer pixels through `lxf`): what `pix` holds there now, over what lies under it.
-fn backdrop_layer(ctx: &Ctx, pix: &Pixmap, n: &Node, sh: &shadow::Outline, at: (i32, i32), size: (u32, u32), lxf: Affine) -> Option<Pixmap> {
+/// `uncut`: the outline doesn't cut them yet (see [`Surface`]).
+fn backdrop_layer(
+    ctx: &Ctx,
+    pix: &Pixmap,
+    n: &Node,
+    sh: &shadow::Outline,
+    at: (i32, i32),
+    size: (u32, u32),
+    lxf: Affine,
+    uncut: bool,
+) -> Option<Pixmap> {
     let ((lx, ly), (lw, lh)) = (at, size);
     let pad = backdrop::pad(n, ctx.scale);
     let p = i32::try_from(pad).unwrap_or(0);
     let back = backdrop::backdrop(pix, ctx.under, lx.saturating_sub(p), ly.saturating_sub(p), lw + pad * 2, lh + pad * 2)?;
-    backdrop::effects(n, backdrop::EffectFrame { shape: sh, back: &back, pad, size: (lw, lh), xf: lxf, scale: ctx.scale })
+    backdrop::effects(n, backdrop::EffectFrame { shape: sh, back: &back, pad, size: (lw, lh), xf: lxf, scale: ctx.scale, uncut })
 }
 
 /// Node `n`'s layer blur, noise, texture and shader on its `layer`, in list order.
@@ -1351,9 +1402,6 @@ fn isolates_paints(n: &Node) -> bool {
     n.blend != BlendMode::PassThrough
 }
 
-/// What paints over a node's fills, under its children and strokes (its inner shadows).
-type OverFills<'a> = Option<&'a dyn Fn(&mut Pixmap)>;
-
 /// A vector's network when any of its regions has paints or a paint frame of its own.
 fn region_painted(n: &Node) -> Option<&figcraft_doc::VectorNetwork> {
     match &n.kind {
@@ -1374,7 +1422,7 @@ fn fill_vector_regions(ctx: &Ctx, pix: &mut Pixmap, n: &Node, network: &figcraft
             path.apply_affine(frame.inverse());
             let Some(tp) = ts_path(&path) else { continue };
             let rule = if region.winding == figcraft_doc::WindingRule::EvenOdd { FillRule::EvenOdd } else { FillRule::Winding };
-            fill_with(pix, &tp, paints, pw, ph, xf * frame, rule, ctx, isolates_paints(n));
+            fill_with(pix, PaintArea::new(&tp, rule), paints, pw, ph, xf * frame, ctx, isolates_paints(n));
         }
     }
 }
@@ -1541,26 +1589,39 @@ fn fill_outline(ctx: &Ctx, pix: &mut Pixmap, n: &Node, paints: &[Paint], path: &
     let under = fill_to_stroke_middle(n, path, rule);
     let (path, rule) = under.as_ref().map_or((path, rule), |(p, r)| (&**p, *r));
     if let Some(tp) = ts_path(path) {
-        fill_with(pix, &tp, paints, n.width, n.height, xf, rule, ctx, isolates_paints(n));
+        fill_with(pix, PaintArea::new(&tp, rule), paints, n.width, n.height, xf, ctx, isolates_paints(n));
     }
 }
 
-/// Fills, `over_fills`, children (clipped), strokes and text of a node, without opacity/effects.
-fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize, over_fills: OverFills) {
+/// `n`'s fills with the rest of its `surface`, cut once by its closed outline `path` (see
+/// [`fill_outline`]). False when it can't be drawn so.
+fn cut_surface(ctx: &Ctx, pix: &mut Pixmap, n: &Node, surface: Surface, path: &BezPath, rule: FillRule, xf: Affine) -> bool {
+    let under = fill_to_stroke_middle(n, path, rule);
+    let (path, rule) = under.as_ref().map_or((path, rule), |(p, r)| (&**p, *r));
+    let Some(tp) = ts_path(path) else { return true };
+    surface.draw_cut(pix, path, rule, xf, |p, all, at| {
+        let area = PaintArea { path: all, rule: FillRule::Winding, within: tp.bounds() };
+        fill_with(p, area, &n.fills, n.width, n.height, at, ctx, isolates_paints(n));
+    })
+}
+
+/// Fills with the rest of the node's `surface`, children (clipped), strokes and text of a node,
+/// without opacity and its other effects.
+fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize, surface: Surface) {
     let doc = ctx.doc;
     let (w, h) = (n.width, n.height);
     match &n.kind {
-        NodeKind::Page { .. } => {
+        NodeKind::Page { .. } | NodeKind::Group => {
+            surface.draw_back(pix);
             draw_children(ctx, pix, n, xf, depth);
         }
-        NodeKind::Group => draw_children(ctx, pix, n, xf, depth),
         NodeKind::Text(_) if ctx.lod && lod::greeked(n, ctx.scale) => {
+            surface.draw_back(pix);
             lod::greek_text(pix, n, xf, text_box_bounds(n));
-            if let Some(f) = over_fills {
-                f(pix);
-            }
+            surface.draw_inner(pix);
         }
         NodeKind::Text(t) => {
+            surface.draw_back(pix);
             let Some((layout, dy)) = figcraft_text::layout_node(n) else { return };
             let gxf = xf * Affine::translate((0.0, dy));
             // Colour glyphs (emoji) carry their own ink, which draws instead of their outline: a
@@ -1608,15 +1669,13 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
                     }
                 }
             }
-            if let Some(f) = over_fills {
-                f(pix);
-            }
+            surface.draw_inner(pix);
             if n.has_visible_stroke() {
                 // Glyph outlines are closed: inside and outside strokes clip to them (#615).
                 for path in keys.iter().filter_map(|k| by_style.get(k)) {
                     let s = stroke_area(n, path, true);
                     if let Some(ts) = ts_path(&s) {
-                        fill_with(pix, &ts, &n.strokes, w, h, gxf, stroke_rule(n, true), ctx, isolates_paints(n));
+                        fill_with(pix, PaintArea::new(&ts, stroke_rule(n, true)), &n.strokes, w, h, gxf, ctx, isolates_paints(n));
                     }
                 }
             }
@@ -1630,7 +1689,17 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
             // The outline fills, clips children to rounded corners and strokes booleans.
             let outline =
                 if styled_network.is_some() || (splatted && !(clips && n.corners.uniform() != Some(0.0))) { None } else { node_outline(doc, n) };
-            if !splatted && closed {
+            // One outline cuts the whole surface at once, unless the shadows are cast from what it cuts.
+            let cut = surface.shares_edge()
+                && !splatted
+                && closed
+                && styled_network.is_none()
+                && !(surface.inner.is_some() && shadow::inner_from_pixels(doc, n))
+                && outline.as_ref().is_some_and(|(path, rule)| cut_surface(ctx, pix, n, surface, path, *rule, xf));
+            if !cut {
+                surface.draw_back(pix);
+            }
+            if !cut && !splatted && closed {
                 if let Some(network) = styled_network {
                     fill_vector_regions(ctx, pix, n, network, xf);
                 } else if let Some((path, rule)) = &outline {
@@ -1638,8 +1707,8 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
                     fill_outline(ctx, pix, n, &n.fills, snapped.as_ref().unwrap_or(path), *rule, xf);
                 }
             }
-            if let Some(f) = over_fills {
-                f(pix);
+            if !cut {
+                surface.draw_inner(pix);
             }
             let stroke = |pix: &mut Pixmap| {
                 if !n.has_visible_stroke() {
@@ -1652,7 +1721,7 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
                 if let Some(g) = geom {
                     let area = stroke_area(n, &g, closed);
                     if let Some(tp) = ts_path(&area) {
-                        fill_with(pix, &tp, &n.strokes, w, h, xf, stroke_rule(n, closed), ctx, isolates_paints(n));
+                        fill_with(pix, PaintArea::new(&tp, stroke_rule(n, closed)), &n.strokes, w, h, xf, ctx, isolates_paints(n));
                     }
                 }
             };
@@ -1755,11 +1824,11 @@ fn mask_pixels(ctx: &Ctx, m: &Node, (w, h): (u32, u32), xf: Affine, depth: usize
     } else if needs_layer(&m2) {
         let paint = PixmapPaint { opacity: m2.opacity, ..Default::default() };
         if let Some(mut tmp) = Pixmap::new(w, h) {
-            draw_content(ctx, &mut tmp, &m2, mxf, depth + 1, None);
+            draw_content(ctx, &mut tmp, &m2, mxf, depth + 1, Surface::default());
             mask_px.draw_pixmap(0, 0, tmp.as_ref(), &paint, Transform::identity(), None);
         }
     } else {
-        draw_content(ctx, &mut mask_px, &m2, mxf, depth + 1, None);
+        draw_content(ctx, &mut mask_px, &m2, mxf, depth + 1, Surface::default());
     }
     Some(mask_px)
 }

@@ -10,6 +10,7 @@ pub mod blur;
 pub mod boolean;
 pub mod dots;
 pub mod draw;
+mod edge;
 mod export_depth;
 pub mod fx;
 pub mod glass;
@@ -793,6 +794,8 @@ mod corner_fit_tests;
 mod dots_tests;
 #[cfg(test)]
 mod downscaled_image_tests;
+#[cfg(test)]
+mod edge_tests;
 #[cfg(test)]
 mod effect_order_tests;
 #[cfg(test)]
