@@ -1100,6 +1100,13 @@ fn command_reason(cmd: &str) -> Option<String> {
     if cmd == "image.place" || cmd == "image.replace" {
         return Some("reads an image file".into());
     }
+    // What it repeats may be any of these, and the session alone knows which.
+    if cmd == "edit.repeat" {
+        return Some("repeats the last command, which may read files".into());
+    }
+    if cmd == "node.createFromHtml" {
+        return Some("may read an HTML file and the images it names".into());
+    }
     None
 }
 
@@ -1157,7 +1164,7 @@ mod tests {
         assert!(approval("run_command", &json!({"command": "file.save"})).is_some());
         assert!(approval("run_command", &json!({"command": "collab.host"})).is_some());
         assert!(approval("save_file", &json!({})).is_some());
-        for cmd in ["plugins.runLast", "libraries.publish", "pref.publishServer"] {
+        for cmd in ["plugins.runLast", "libraries.publish", "pref.publishServer", "node.createFromHtml", "edit.repeat"] {
             assert!(approval("run_command", &json!({"command": cmd})).is_some(), "{cmd}");
         }
         assert!(approval("screenshot", &json!({})).is_none());

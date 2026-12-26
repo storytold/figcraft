@@ -406,10 +406,9 @@ pub fn create(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
-fn create_layer(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "node.create";
-    let t = string(p, "type").ok_or_else(|| bad(cmd, "`type` is required"))?;
-    let (mut kind, base) = kind_for(&t).ok_or_else(|| bad(cmd, format!("unknown type `{t}`")))?;
+/// The layer `p`'s `parent` names (default: the page) for a new layer, and the space its `x` and
+/// `y` are in: the frame's, as a group has none of its own.
+pub(super) fn parent_for(cmd: &str, s: &Session, p: &Value) -> Result<(NodeId, figcraft_geom::Affine)> {
     let page = s.page()?;
     let parent = crate::params::opt_id(cmd, p, "parent")?.unwrap_or(page);
     let doc = s.doc()?;
@@ -422,11 +421,18 @@ fn create_layer(s: &mut Session, p: &Value) -> Result<Value> {
     if pn.markdown.is_some() {
         return Err(bad(cmd, crate::markdown_doc::NO_LAYERS_IN));
     }
-    if base == "Section" && !doc.takes_sections(parent) {
+    let space = if pn.kind.bounds_follow_children() { doc.frame_relative(parent) } else { figcraft_geom::Affine::IDENTITY };
+    Ok((parent, space))
+}
+
+fn create_layer(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "node.create";
+    let t = string(p, "type").ok_or_else(|| bad(cmd, "`type` is required"))?;
+    let (mut kind, base) = kind_for(&t).ok_or_else(|| bad(cmd, format!("unknown type `{t}`")))?;
+    let (parent, space) = parent_for(cmd, s, p)?;
+    if base == "Section" && !s.doc()?.takes_sections(parent) {
         return Err(bad(cmd, "sections go on the page or in other sections"));
     }
-    // X and Y are in the frame's space: a group parent has none of its own.
-    let space = if pn.kind.bounds_follow_children() { doc.frame_relative(parent) } else { figcraft_geom::Affine::IDENTITY };
     let x = num_or(p, "x", 0.0);
     let y = num_or(p, "y", 0.0);
     let (mut w, mut h) = match base {
@@ -605,11 +611,22 @@ fn free_spot(s: &Session, w: f64, h: f64) -> Result<(f64, f64)> {
 /// An image file to place: no larger than a document takes an image from outside (#1114).
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn read_path(path: &str) -> Result<Vec<u8>> {
-    crate::file_access::read_capped(path, figcraft_doc::ImageData::MAX_BYTES)
+    read_path_up_to(path, figcraft_doc::ImageData::MAX_BYTES)
+}
+
+/// A file of at most `max` bytes.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn read_path_up_to(path: &str, max: u64) -> Result<Vec<u8>> {
+    crate::file_access::read_capped(path, max)
 }
 
 #[cfg(target_arch = "wasm32")]
 pub(super) fn read_path(path: &str) -> Result<Vec<u8>> {
+    read_path_up_to(path, 0)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) fn read_path_up_to(path: &str, _max: u64) -> Result<Vec<u8>> {
     Err(crate::EngineError::Other(format!("{path}: files can't be read in the browser")))
 }
 

@@ -15,6 +15,7 @@ use crate::{BatchStep, EngineError, Result, Session, bad, spec};
 
 mod clipboard;
 mod css;
+mod html;
 pub use css::{has_design_css_prefix, looks_like_design_css};
 pub mod design_images;
 pub mod generate_vector;
@@ -215,6 +216,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "{css, x?, y? (together, page coordinates), center? (center the pasted bounds at x/y)} → {ids, warnings}",
             true,
             css::paste
+        ),
+        spec!(
+            "node.createFromHtml",
+            "Create layers from HTML",
+            "{html (a page or a fragment, with its CSS in <style> elements and style attributes) | path (an HTML file), width? (px a page is laid out at; default 1280), height? (px of the view, for `vh` and percentages; a page is at least this tall), x?, y?, parent?, name?, select? (default true)} → {id, ids: {HTML id: layer id}, layers, width, height, warnings?}: elements become frames with auto layout (block flow, flex, grid; absolute parts ignore it), text layers, image fills and vector layers. Images are data URIs or local files, relative ones beside the HTML file; no script runs and nothing is loaded from the network. `warnings` names every element, selector and property that was left out",
+            true,
+            html::create
         ),
         spec!("image.applySourceRenditions", "Apply source image appearances", "{imageRenditions} → {applied}", true, source_renditions::apply),
         spec!(

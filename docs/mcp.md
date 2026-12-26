@@ -2480,6 +2480,47 @@ than once (or with a group it is in) gives one line. The result gives the file's
 included, or 20 columns; a cell over 10,000 characters; a file over 4 MiB). The file itself keeps
 everything; File ▸ Export says so in a toast and lists the limits in the export report.
 
+### Creating layers from HTML
+
+`run_command {command: "node.createFromHtml", params: {html | path, width?, height?, x?, y?, parent?,
+name?, select?}}` turns HTML with CSS into editable layers, in one undo step:
+
+```json
+{"command": "node.createFromHtml", "params": {"width": 360, "html": "<style>.card {padding: 24px; border-radius: 12px; background: #fff; box-shadow: 0 4px 12px rgba(0,0,0,.15)} h2 {margin: 0 0 8px; font-size: 20px} p {margin: 0}</style><div class=\"card\" id=\"card\"><h2 id=\"title\">Harbour tours</h2><p>Every day at <strong>ten</strong> from the old pier.</p></div>"}}
+```
+
+It returns `{id, ids, layers, width, height, warnings?}`. `ids` maps each HTML `id` to its layer, so
+later steps of a script can refer to `{"$ref": "card", "field": "ids/title"}` when this one has
+`as: "card"`. An inline element (`<em id>` in a paragraph) shares the paragraph's text layer. Pass `html`, or the `path` of an HTML file. A page is laid out
+`width` px wide (1280 without one); `height` is the height of the view, for `vh` and percentages. A
+fragment of one element becomes that element's layer; several elements, or a page with a `<body>`,
+become a frame around them.
+
+- Elements become frames with auto layout: block flow (margins collapse as in a browser) and `flex`
+  (direction, `gap`, `justify-content`, `align-items`, `align-self`, wrap, `flex-grow`) as vertical
+  or horizontal auto layout, `grid` with `px`, `fr` and `repeat()` columns as a grid. Parts with
+  `position: absolute` ignore auto layout and are placed by `top`, `right`, `bottom`, `left` and `inset`.
+- Text becomes text layers. A paragraph with `<strong>`, `<em>`, `<a>` or `<span>` in it stays one
+  layer with styled runs. List items are text layers with bullets or numbers.
+- `<img>` and `background-image` become image fills (`object-fit`, `background-size`), inline `<svg>`
+  vector layers.
+- Sizes, `min-`/`max-` sizes, `margin`, `padding`, colours, linear gradients, `border`,
+  `border-radius`, `box-shadow`, `opacity`, `overflow: hidden`, `z-index`, simple transforms and the
+  type properties are read, in `px`, `%`, `mm`, `cm`, `in`, `pt`, `em`, `rem`, `vw` and `vh`.
+- CSS comes from `<style>` elements and `style` attributes: element, class, id, descendant, child
+  and sibling selectors, `:first-child`, `:last-child` and `:nth-child()`, and variables (`var()`).
+
+`warnings` names what was left out, each kind once with examples: `calc()`, `float`, media queries,
+pseudo-elements, form controls, videos, linked style sheets and any other property or selector it
+doesn't know. Read it before you trust the result, and look at a render: this imports a layout and
+is not a browser, so lines can break at other words.
+
+No script runs and nothing is loaded from the network. Images are data URIs or local files, relative
+ones from the HTML file's folder, and every file read obeys the
+[read folders](#confining-file-access). An image that can't be read leaves a grey placeholder and a
+warning. HTML with more than 5,000 elements or more than 64 levels is refused, and so are
+styles that take more than 64 MB when counted for every element they reach.
+
 ### Importing SVG
 
 `open_file {path}` opens an SVG as a new document; `run_command {command: "file.import", params:

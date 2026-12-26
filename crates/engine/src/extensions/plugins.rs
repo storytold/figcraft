@@ -378,6 +378,10 @@ fn refusal(m: &Manifest, command: &str, params: &Value) -> Option<String> {
     if command == "image.place" && get(params, "path").is_some() {
         return Some("plugins can't read files: pass the image as `data`".into());
     }
+    // Images the markup names by file are files too.
+    if command == "node.createFromHtml" {
+        return Some("plugins can't read files, which HTML may name: create the layers with `node.create`".into());
+    }
     if command == "text.loadFont" && get(params, "path").is_some() {
         return Some("plugins can't read files: pass the font as `data`".into());
     }
