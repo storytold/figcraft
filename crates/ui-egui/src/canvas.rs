@@ -763,6 +763,8 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
         input::navigate(app, ui, &resp);
         false
     } else {
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::icons_panel::canvas_drop(app, &resp);
         input(app, ui, &resp)
     };
     // A browser names no dragged file until the drop, so documents there still say "import", or
