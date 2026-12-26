@@ -1091,7 +1091,8 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     let Some(_held) = crate::layer_budget::Held::take(lw, lh, 1) else { return };
     let Some(mut layer) = Pixmap::new(lw, lh) else { return };
     let lxf = Affine::translate((-f64::from(lx), -f64::from(ly))) * xf;
-    let shape = letters_on_pixels(n, lxf).or_else(|| node_outline(ctx.doc, n));
+    let letters = letters_on_pixels(n, lxf);
+    let shape = letters.clone().or_else(|| node_outline(ctx.doc, n));
     // Background blur and glass: the whole backdrop under the layer (every surface below this
     // one, composited), through the shape, under the content.
     let back_shape = if backdrop::has_effects(n) { backdrop::outline(ctx.doc, n) } else { None };
@@ -1209,7 +1210,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
             layer_effects(ctx, &mut c, n, id, lxf);
             c
         });
-        let caster = shadow::Caster::new(ctx.doc, n, content.as_ref().unwrap_or(&layer), lxf, ctx.scale);
+        let caster = shadow::Caster::new(ctx.doc, n, content.as_ref().unwrap_or(&layer), lxf, ctx.scale, letters.as_ref());
         let held = if blended { crate::layer_budget::Held::take(lw, lh, 1) } else { None };
         let mut group = held.as_ref().and_then(|_| Pixmap::new(lw, lh));
         for e in n.effects.iter().filter(|e| e.visible) {

@@ -208,9 +208,11 @@ pub fn hiding_cover(doc: &Document, n: &Node) -> Option<Vec<Outline>> {
 
 impl<'a> Caster<'a> {
     /// What casts node `n`'s drop shadows from its `layer` (local → pixels through `xf`).
-    pub fn new(doc: &Document, n: &Node, layer: &'a Pixmap, xf: Affine, scale: f64) -> Self {
-        let silhouette = if drop_shadows(n).any(|s| s.spread != 0.0) { silhouette(doc, n) } else { None };
-        let cover = hiding_cover(doc, n).and_then(|c| spread_alpha(&c, 0.0, xf, layer.width(), layer.height()));
+    /// `letters`: its outline as drawn, where that isn't the designed one (text on whole pixels).
+    pub fn new(doc: &Document, n: &Node, layer: &'a Pixmap, xf: Affine, scale: f64, letters: Option<&Outline>) -> Self {
+        let drawn = |designed: Vec<Outline>| letters.map_or(designed, |l| vec![l.clone()]);
+        let silhouette = if drop_shadows(n).any(|s| s.spread != 0.0) { silhouette(doc, n).map(drawn) } else { None };
+        let cover = hiding_cover(doc, n).map(drawn).and_then(|c| spread_alpha(&c, 0.0, xf, layer.width(), layer.height()));
         Caster { layer, xf, scale, silhouette, cover, opacity: n.opacity.clamp(0.0, 1.0) }
     }
 }

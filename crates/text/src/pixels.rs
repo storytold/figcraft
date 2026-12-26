@@ -5,7 +5,7 @@
 //!
 //! - the baseline is on a whole pixel, the first at or below its place;
 //! - a letter starts on a whole pixel or, at small sizes, on a fraction of one no coarser than 3%
-//!   of the size;
+//!   of the size, but never on more than five places in a pixel;
 //! - at whole sizes up to 18 pixels the small letters' and the capitals' heights are stretched to
 //!   whole pixels, where that changes them little;
 //! - curves are drawn as chords at most a quarter of a pixel off.

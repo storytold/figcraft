@@ -185,7 +185,8 @@ impl Exporter<'_> {
         let (w, h) = (view.width, view.height);
         let layer = figcraft_render::render_alone(doc, id, &view, Alone::Plain, self.masking > self.mask_scope)?;
         let xf = view.transform() * world;
-        let caster = shadow::Caster::new(doc, n, &layer, xf, view.scale);
+        // The page has text as vectors, as designed at any zoom.
+        let caster = shadow::Caster::new(doc, n, &layer, xf, view.scale, None);
         let shape = figcraft_render::node_outline(doc, n);
         let mut out = Shadows::default();
         for e in n.effects.iter().filter(|e| e.visible) {

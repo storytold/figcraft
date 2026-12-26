@@ -63,6 +63,33 @@ fn an_inner_shadow_lies_on_the_letters_as_drawn() {
     }
 }
 
+/// Drop shadows hide behind the letters, and spread from them, as they are drawn: letters on the
+/// same pixels have the same shadow wherever their box falls between pixels.
+#[test]
+fn a_drop_shadow_goes_by_the_letters_as_drawn() {
+    use figcraft_color::{Color, Paint};
+    use figcraft_doc::{Effect, EffectKind, Shadow};
+    let shaded = |y: f64, spread: f64| {
+        letter(40.0, y, |n, t| {
+            t.system_text = true;
+            n.fills = vec![Paint::solid(Color::WHITE)];
+            let s = Shadow { color: Color::BLACK, offset: (0.0, 0.0), radius: 0.0, spread, show_behind: false, ..Shadow::default() };
+            n.effects = vec![Effect { kind: EffectKind::DropShadow(s), visible: true }];
+        })
+    };
+    let plain = |y: f64| letter(40.0, y, |_, t| t.system_text = true);
+    let off = |a: &Pixmap, b: &Pixmap| a.data().iter().zip(b.data()).map(|(a, b)| a.abs_diff(*b)).max();
+    let ys: Vec<f64> = (0..10).map(|i| 20.0 + f64::from(i) / 10.0).collect();
+    let mut pairs = 0;
+    for w in ys.windows(2).filter(|w| off(&plain(w[0]), &plain(w[1])) == Some(0)) {
+        pairs += 1;
+        for spread in [0.0, 3.0] {
+            assert!(off(&shaded(w[0], spread), &shaded(w[1], spread)) <= Some(1), "spread {spread} at {w:?}");
+        }
+    }
+    assert!(pairs > 5, "{pairs}");
+}
+
 /// Text on a path is drawn as designed, even where a level path runs along its own baseline.
 #[test]
 fn letters_on_a_path_are_as_designed() {
