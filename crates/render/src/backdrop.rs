@@ -45,6 +45,9 @@ pub struct Under<'a> {
     pub at: (i32, i32),
     pub opacity: f32,
     pub blend: figcraft_color::BlendMode,
+    /// It goes on as the system's own graphics blend it
+    /// ([`figcraft_doc::Document::system_drawing`]).
+    pub system_drawing: bool,
     /// What this surface is clipped by when composited, in its own pixels.
     pub clip: Option<&'a Mask>,
     /// The surface started as a copy of `pix` there and goes back in its place through `clip`
@@ -57,7 +60,7 @@ pub struct Under<'a> {
 impl<'a> Under<'a> {
     /// A surface drawn at `at` onto `pix` (itself over `below`), as is.
     pub fn new(pix: &'a Pixmap, at: (i32, i32), below: Option<&'a Under<'a>>) -> Self {
-        Under { pix, at, opacity: 1.0, blend: figcraft_color::BlendMode::Normal, clip: None, replaces: false, below }
+        Under { pix, at, opacity: 1.0, blend: figcraft_color::BlendMode::Normal, system_drawing: false, clip: None, replaces: false, below }
     }
 }
 
@@ -106,7 +109,7 @@ fn onto(mut part: Pixmap, under: Option<&Under>, x: i32, y: i32) -> Option<Pixma
     if let Some(m) = u.clip {
         clip_at(&mut part, m, x, y);
     }
-    crate::paint::composite(&mut out, (0, 0), &part, u.opacity, u.blend);
+    crate::paint::composite_on(u.system_drawing, &mut out, (0, 0), &part, u.opacity, u.blend);
     Some(out)
 }
 

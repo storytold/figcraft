@@ -12,7 +12,7 @@ use tiny_skia::{FillRule, FilterQuality, IntRect, Mask, MaskType, Pixmap, Pixmap
 
 use crate::backdrop::{self, Under};
 use crate::boolean::{PathCache, locked};
-use crate::paint::{Prepared, composite, prepare_at, ts_blend};
+use crate::paint::{Prepared, prepare_at, ts_blend};
 use crate::{blur, grain, lod, shadow};
 
 /// Shared state for one render.
@@ -34,6 +34,8 @@ pub struct Ctx<'a, 'd> {
     /// A canvas preview at any zoom ([`crate::Options::lod`]): large images shown smaller than
     /// their pixels draw from smaller copies (see [`crate::images::shown`]).
     pub preview: bool,
+    /// For the canvas: `preview`, or a pattern's cell in one, whose images are an export's.
+    pub canvas: bool,
     pub magnified_image_pixels: bool,
     /// The surfaces under the one being drawn into, when it is an isolated layer (for backdrops).
     pub under: Option<&'a Under<'a>>,
@@ -52,6 +54,27 @@ pub struct Ctx<'a, 'd> {
     pub masking: bool,
     /// [`crate::Options::dark_sections`].
     pub dark_sections: bool,
+    /// The page drawn is one the system's own graphics draw ([`Document::system_drawing`]).
+    pub system_drawing: bool,
+    /// It is, and not for the canvas: its edges lie on the pixels where the system puts them.
+    pub system_edges: bool,
+}
+
+impl Ctx<'_, '_> {
+    /// This render for layer `id`, drawn as its page is ([`Document::system_drawing`]).
+    #[must_use]
+    pub fn on_page_of(self, id: NodeId) -> Self {
+        let system_drawing = self.doc.system_drawing(id);
+        Self { system_drawing, system_edges: system_drawing && !self.canvas, ..self }
+    }
+}
+
+impl Ctx<'_, '_> {
+    /// [`crate::paint::composite`] as this page is drawn: on one the system draws
+    /// ([`Ctx::system_drawing`]) plus lighter adds the alphas up with the colours.
+    fn composite(&self, dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32, blend: BlendMode) {
+        crate::paint::composite_on(self.system_drawing, dst, at, src, opacity, blend);
+    }
 }
 
 /// What one render works out about layers with children, which a walk down their subtree finds:
@@ -235,7 +258,8 @@ fn paint_each(
     let stretch = crate::paint::max_stretch(a, b, c, d);
     for p in paints {
         let k = if matches!(p.kind, PaintKind::Image(_)) { stretch } else { scale };
-        let Some(prep) = prepare_at(p, w, h, k, ctx.doc, (ctx.time, ctx.live.time), ctx.preview) else { continue };
+        let preview = if matches!(p.kind, PaintKind::Pattern(_)) { ctx.canvas } else { ctx.preview };
+        let Some(prep) = prepare_at(p, w, h, k, ctx.doc, (ctx.time, ctx.live.time), preview) else { continue };
         let prep = if ctx.magnified_image_pixels && matches!(p.kind, PaintKind::Image(_)) { pixels_when_magnified(prep, scale) } else { prep };
         let prep = if matches!(p.kind, PaintKind::Image(_)) { averaged_when_shrunk(prep, path, xf, (pix.width(), pix.height())) } else { prep };
         let paint = tiny_skia::Paint { shader: prep.shader(), anti_alias: true, blend_mode: ts_blend(p.blend), ..Default::default() };
@@ -254,7 +278,7 @@ fn paint_each(
             };
             let t = ts_transform(Affine::translate((-f64::from(r.x()), -f64::from(r.y()))) * xf);
             alone.fill_path(path, &tiny_skia::Paint { blend_mode: tiny_skia::BlendMode::SourceOver, ..paint }, rule, t, None);
-            crate::paint::composite(pix, (r.x(), r.y()), &alone, 1.0, p.blend);
+            ctx.composite(pix, (r.x(), r.y()), &alone, 1.0, p.blend);
             continue;
         }
         pix.fill_path(path, &paint, rule, ts_transform(xf), mask);
@@ -1065,7 +1089,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
             if (!hidden || s.show_behind)
                 && let Some((sh, at)) = shadow::outline_drop_shadow(outlines, cover.as_deref().unwrap_or(outlines), s, xf, ctx.scale, (pw, ph), 1.0)
             {
-                composite(pix, at, &sh, 1.0, s.blend);
+                ctx.composite(pix, at, &sh, 1.0, s.blend);
             }
         }
         draw_content(ctx, pix, n, xf, depth, None);
@@ -1123,14 +1147,14 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
                     }
                 {
                     // Blended by its own mode with the fills under it (a linear burn darkens them).
-                    composite(l, (0, 0), &inner, 1.0, s.blend);
+                    ctx.composite(l, (0, 0), &inner, 1.0, s.blend);
                 }
             }
         };
         let has_inner = shape.is_some() && n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::InnerShadow(_)));
         // Backdrops further down see this layer composited onto `pix` (over its backdrop, when
         // that is kept apart for now).
-        let under = Under { opacity: op, blend: n.blend, ..Under::new(pix, (lx, ly), ctx.under) };
+        let under = Under { opacity: op, blend: n.blend, system_drawing: ctx.system_drawing, ..Under::new(pix, (lx, ly), ctx.under) };
         let over_back = first_back.as_ref().filter(|_| casts).map(|b| Under::new(b, (0, 0), Some(&under)));
         let content_under = over_back.as_ref().unwrap_or(&under);
         let sub = Ctx { under: Some(content_under), casting: ctx.casting || through, ..*ctx };
@@ -1144,7 +1168,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
             if let EffectKind::InnerShadow(s) = &e.kind
                 && let Some(sh) = shadow::inner_shadow_of(&cover, ctx.scale, s)
             {
-                composite(&mut layer, (0, 0), &sh, 1.0, s.blend);
+                ctx.composite(&mut layer, (0, 0), &sh, 1.0, s.blend);
             }
         }
     }
@@ -1187,13 +1211,13 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         match grouped {
             Some((_held, mut g, (x0, y0))) => {
                 for ((sh, (x, y)), blend) in &shadows {
-                    composite(&mut g, (x - x0, y - y0), sh, 1.0, *blend);
+                    ctx.composite(&mut g, (x - x0, y - y0), sh, 1.0, *blend);
                 }
-                composite(pix, (x0, y0), &g, op, BlendMode::Normal);
+                ctx.composite(pix, (x0, y0), &g, op, BlendMode::Normal);
             }
             None => {
                 for ((sh, at), blend) in &shadows {
-                    composite(pix, *at, sh, op, *blend);
+                    ctx.composite(pix, *at, sh, op, *blend);
                 }
             }
         }
@@ -1217,13 +1241,13 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
                 && let Some(sh) = shadow::drop_shadow(&caster, s)
             {
                 match group.as_mut() {
-                    Some(g) => composite(g, (0, 0), &sh, 1.0, s.blend),
-                    None => composite(pix, (lx, ly), &sh, op, s.blend),
+                    Some(g) => ctx.composite(g, (0, 0), &sh, 1.0, s.blend),
+                    None => ctx.composite(pix, (lx, ly), &sh, op, s.blend),
                 }
             }
         }
         if let Some(g) = &group {
-            composite(pix, (lx, ly), g, op, BlendMode::Normal);
+            ctx.composite(pix, (lx, ly), g, op, BlendMode::Normal);
         }
     }
     if casts {
@@ -1243,7 +1267,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
                 if let EffectKind::InnerShadow(s) = &e.kind
                     && let Some(inner) = shape.as_ref().and_then(|sh| shadow::inner_shadow(sh, lw, lh, lxf, ctx.scale, s))
                 {
-                    composite(p, (lx, ly), &inner, 1.0, s.blend);
+                    ctx.composite(p, (lx, ly), &inner, 1.0, s.blend);
                 }
             }
         };
@@ -1251,7 +1275,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         draw_content(ctx, pix, n, xf, depth, has_inner.then_some(&inner as &dyn Fn(&mut Pixmap)));
         return;
     }
-    composite(pix, (lx, ly), &layer, op, n.blend);
+    ctx.composite(pix, (lx, ly), &layer, op, n.blend);
 }
 
 /// Whether pass-through layer `n` draws straight onto the canvas after its shadows instead of as
@@ -1481,8 +1505,13 @@ fn covering(edges: &Edges, side: usize, at: f64, (lo, hi): (f64, f64), tol: f64)
 /// what lies under them show through (#544). Sides whose stretches match round to the nearest
 /// pixel alike; a side meeting part of a longer one, which keeps its place, rounds outward over
 /// it when both are [`opaque_box`]es (translucent, the strip drawn twice would show darker) and
-/// stays put otherwise. A side, or part of one, meeting nothing keeps its exact coverage.
+/// stays put otherwise. A side, or part of one, meeting nothing keeps its exact coverage. An
+/// export of a page the system draws ([`Ctx::system_edges`]) moves none: its graphics fill each
+/// box where it lies, hairline and all.
 pub(crate) fn snapped_box(ctx: &Ctx, n: &Node, xf: Affine) -> Option<Rect> {
+    if ctx.system_edges {
+        return None;
+    }
     let b = snapping_box(n)?;
     let parent = n.parent?;
     if !lod::axis_aligned(xf) {
