@@ -359,9 +359,11 @@ fn render_one(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Opti
         casting: false,
         masking: false,
         dark_sections: opts.dark_sections,
-        system_drawing: doc.system_drawing(page),
+        system_drawing: false,
+        system_edges: false,
         bounds: &bounds,
-    };
+    }
+    .on_page_of(page);
     let xf = view.transform();
     let Some(p) = doc.node(page) else { return Some(pix) };
     match opts.solo.filter(|id| *id != page && doc.page_of(*id) == Some(page)) {
@@ -400,13 +402,14 @@ fn nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap, liv
         casting: false,
         masking,
         dark_sections: false,
-        system_drawing: ids.first().is_some_and(|id| doc.system_drawing(*id)),
+        system_drawing: false,
+        system_edges: false,
         bounds: &bounds,
     };
     // 0, but inside an exporter's [`at_layer_depth`] its depth: one cap for both (#1082).
     let depth = draw::layer_depth();
     for id in ids {
-        draw::draw_node(&ctx, pix, *id, view.transform() * parent_transform(doc, *id), depth);
+        draw::draw_node(&ctx.on_page_of(*id), pix, *id, view.transform() * parent_transform(doc, *id), depth);
     }
 }
 
