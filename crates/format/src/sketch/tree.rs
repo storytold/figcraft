@@ -193,6 +193,7 @@ pub(crate) fn layer(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, root: 
         "group" | "graphic" => "GROUP",
         // Shapes whose points were moved are paths.
         "rectangle" | "oval" if bool_field(l, "edited") == Some(true) => "VECTOR",
+        "rectangle" if !super::path::fills_box(l) => "VECTOR",
         "rectangle" | "bitmap" => "RECTANGLE",
         "oval" => "ELLIPSE",
         "slice" => "SLICE",

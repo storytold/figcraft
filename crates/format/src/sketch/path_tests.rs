@@ -250,3 +250,18 @@ fn shape_group_operands_lose_their_borders() {
         assert!(node(&doc, name).strokes.is_empty(), "{name}: {:?}", node(&doc, name).strokes);
     }
 }
+
+/// A rectangle's points can stop short of its box with nothing in the file calling it edited: it
+/// is drawn as far as they go.
+#[test]
+fn a_rectangle_is_drawn_as_far_as_its_points_go() {
+    let mut line = rect("Line", 0.0, 0.0, 40.0, 10.0);
+    line["points"] = json!([point(0.0, 0.0), point(1.0, 0.0), point(1.0, 0.5), point(0.0, 0.5)]);
+    let z = sketch_zip("2025.1", 173, document(&["P"]), &[page("P", "Page", vec![line, rect("Whole", 0.0, 20.0, 40.0, 10.0)])], &[]);
+    let (doc, _) = import(&z, "f").unwrap();
+    let named = |name: &str| doc.nodes().find(|n| n.name == name).unwrap();
+    let NodeKind::Vector { network } = &named("Line").kind else { panic!("{:?}", named("Line").kind) };
+    let farthest = network.vertices.iter().fold((0.0, 0.0), |(x, y): (f64, f64), v| (x.max(v.x), y.max(v.y)));
+    assert_eq!(farthest, (40.0, 5.0));
+    assert!(matches!(named("Whole").kind, NodeKind::Rectangle));
+}
