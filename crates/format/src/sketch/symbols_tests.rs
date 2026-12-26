@@ -464,7 +464,7 @@ fn an_instance_masks_the_layers_after_it() {
 }
 
 /// Masks inside masks: each one's drawn copy holds the copies in it, so thirty symbols would come to
-/// a billion layers. The work budget ends that.
+/// a billion layers. The file's budget ends that.
 #[test]
 fn instances_that_mask_inside_one_another_stop_at_the_budget() {
     let masking = |id: &str| {
@@ -477,6 +477,7 @@ fn instances_that_mask_inside_one_another_stop_at_the_budget() {
     for i in 1..30 {
         masters.push(master(&format!("M{i}"), &format!("S{i}"), "Shape", 40.0, 40.0, vec![masking(&format!("S{}", i - 1))]));
     }
-    let (_, warnings) = open(vec![masking("S29")], masters);
+    let z = sketch_zip("50.2", 103, document(&["P", "S"]), &[page("P", "Page", vec![masking("S29")]), page("S", "Symbols", masters)], &[]);
+    let (_, warnings) = super::import_within_nodes(&z, "f", 10_000).unwrap();
     assert!(warnings.iter().any(|w| w.contains("only mask")), "{warnings:?}");
 }

@@ -1134,18 +1134,19 @@ fn drawn_mask(n: &Value) -> Option<Value> {
     Some(copy)
 }
 
-/// Charge the copy of the instance `n` drawn under what it masks against the file's work budget:
-/// whether it may be made. Other masks hold no layers.
+/// Count the copy of the instance `n` drawn under what it masks against the file's layer and work
+/// budgets: whether it may be made. Other masks hold no layers.
 fn afford_mask(cx: &mut Cx, n: &Value) -> bool {
     if n.get("type").and_then(Value::as_str) != Some("INSTANCE") {
         return true;
     }
-    let cost = super::symbols::weight(n, 0);
-    if cost > cx.work_left() {
+    let (layers, work) = (layers_in(n, 0), super::symbols::weight(n, 0));
+    if cx.nodes.saturating_add(layers) > cx.max_nodes || work > cx.work_left() {
         cx.warn("instances used as masks past what the import handles only mask, without being drawn");
         return false;
     }
-    cx.work += cost;
+    cx.nodes += layers;
+    cx.work += work;
     true
 }
 
