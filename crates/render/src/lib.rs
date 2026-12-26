@@ -491,7 +491,10 @@ pub fn export_bounds(doc: &Document, id: NodeId) -> Option<Rect> {
         // counts with its box.
         let masks = n.is_mask && n.mask_type == figcraft_doc::MaskType::Vector;
         let whole = system && (masks || n.id == id && n.kind.is_frame_like());
-        (whole || !n.draws_nothing() && !holder(n)).then(|| drawn_bounds(doc, n, world).unwrap_or_else(|| n.own_export_bounds(world)))
+        (whole || !n.draws_nothing() && !holder(n)).then(|| {
+            let letters = || system.then(|| draw::system_text_bounds(n, world, n.id == id)).flatten().map(|b| n.grow_by_export_effects(b));
+            drawn_bounds(doc, n, world).or_else(letters).unwrap_or_else(|| n.own_export_bounds(world))
+        })
     };
     // A layer that draws nothing at all exports at its box.
     doc.world_render_bounds_with(id, &own, &|n, kids| n.grow_by_export_effects(kids))

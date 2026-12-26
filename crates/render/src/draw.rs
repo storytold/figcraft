@@ -1575,6 +1575,33 @@ fn letters_on_pixels(n: &Node, xf: Affine) -> Option<(BezPath, FillRule)> {
     Some((all, FillRule::Winding))
 }
 
+/// The page area text `n` counts for in an export under `world`, where its letters are drawn as the
+/// system draws them ([`has_letters_on_pixels`]); `None` elsewhere, and for text without letters.
+///
+/// Exported by itself (`alone`), that is what its letters cover, less an edge too thin to show. In
+/// another layer it is the text's box from its first line down, wider where a letter leaves it at a
+/// side. Letters under the box, which it has no room for, don't count.
+pub(crate) fn system_text_bounds(n: &Node, world: Affine, alone: bool) -> Option<Rect> {
+    use figcraft_geom::kurbo::Shape;
+    /// The part of a pixel that doesn't show.
+    const FAINT: f64 = 0.01;
+    let NodeKind::Text(t) = &n.kind else { return None };
+    if !has_letters_on_pixels(n, t) {
+        return None;
+    }
+    if alone {
+        let (mut letters, _) = letters_on_pixels(n, world)?;
+        letters.apply_affine(world);
+        let b = letters.bounding_box();
+        return (b.width() > 2.0 * FAINT && b.height() > 2.0 * FAINT).then(|| b.inset(-FAINT));
+    }
+    let (layout, dy) = figcraft_text::layout_node(n)?;
+    let letters = layout.to_path();
+    let ink = (!letters.elements().is_empty()).then(|| letters.bounding_box())?;
+    let b = Rect::new(ink.x0.min(0.0), dy.clamp(0.0, n.height), ink.x1.max(n.width), n.height);
+    Some(figcraft_geom::transform_rect_bbox(world, b))
+}
+
 /// Fills, `over_fills`, children (clipped), strokes and text of a node, without opacity/effects.
 fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize, over_fills: OverFills) {
     let doc = ctx.doc;

@@ -169,3 +169,45 @@ fn text_drawn_for_a_vector_export_has_its_letters_as_designed() {
     };
     assert!(off(Alone::Plain) <= 2 && off(Alone::WithEffects) > 20, "{} {}", off(Alone::Plain), off(Alone::WithEffects));
 }
+
+/// What a text counts for in an export of a page the system draws: by itself, the pixels its letters
+/// are in; in a frame, its box from its first line down, wider where a letter leaves it at a side.
+/// On other pages it is the box either way.
+#[test]
+fn a_text_counts_for_its_letters_in_an_export() {
+    let bounds = |system: bool, alone: bool, edit: &dyn Fn(&mut figcraft_doc::Node)| {
+        let (mut d, p, id) = scene(40.0, 20.0, |_, t| t.system_text = true);
+        if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(p).unwrap().kind {
+            *system_drawing = system;
+        }
+        edit(d.get_mut(id).unwrap());
+        let n = d.node(id).unwrap();
+        let (layout, dy) = figcraft_text::layout_node(n)?;
+        let ink = figcraft_geom::Shape::bounding_box(&layout.to_path());
+        // (Room to the left of the text's box, for a letter that leaves it there.)
+        let frame = d.create(p, NodeKind::Group, "Group", 0.0, 0.0, 1.0, 1.0).unwrap();
+        if !alone {
+            d.reparent(id, frame, None).unwrap();
+        }
+        let of = if alone { id } else { frame };
+        let n = d.node(id).unwrap();
+        (ink.width() > 0.0).then(|| (export_bounds(&d, of).unwrap(), Rect::new(ink.x0, ink.y0 + dy, ink.x1, ink.y1 + dy), (n.width, n.height)))
+    };
+    let Some((b, ink, _)) = bounds(true, true, &|_| {}) else { return }; // No font.
+    // The capital's height, not the line's.
+    assert!((b.height() - ink.height()).abs() < 2.0, "{b:?} for {ink:?}");
+    let (b, _, size) = bounds(false, true, &|_| {}).unwrap();
+    assert_eq!((b.width(), b.height()), size, "elsewhere, the box");
+    // In a frame: all of the box, and no more above where the lines start lower.
+    let (b, _, size) = bounds(true, false, &|_| {}).unwrap();
+    assert_eq!((b.width(), b.height()), size);
+    let low = |n: &mut figcraft_doc::Node| {
+        n.height += 30.0;
+        if let NodeKind::Text(t) = &mut n.kind {
+            (t.auto_resize, t.align_v) = (figcraft_doc::TextAutoResize::None, figcraft_doc::TextAlignV::Bottom);
+        }
+    };
+    let (b, _, (_, h)) = bounds(true, false, &low).unwrap();
+    assert_eq!(b.y1, 20.0 + h);
+    assert!((b.y0 - 50.0).abs() <= 1.0, "from the first line down: {b:?}");
+}
