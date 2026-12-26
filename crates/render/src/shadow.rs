@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use figcraft_color::{Paint, PaintKind};
 use figcraft_doc::{Document, EffectKind, Node, NodeKind, SPREAD_MITER_LIMIT, Shadow};
-use figcraft_geom::{Affine, BezPath};
+use figcraft_geom::{Affine, BezPath, Rect, Shape};
 use tiny_skia::{FillRule, Pixmap, PixmapPaint, Transform};
 
 use crate::draw::{fill_to_stroke_middle, hash_path, node_outline, stroke_area, stroke_rule, ts_path, ts_transform};
@@ -235,7 +235,7 @@ pub fn drop_shadow(c: &Caster, s: &Shadow) -> Option<Pixmap> {
         }
     };
     fx::blur_shadow(&mut sh, s.radius * c.scale, c.system);
-    fx::tint(&mut sh, color4(s.color));
+    fx::tint(&mut sh, color4(s.color), c.system);
     if !s.show_behind {
         match &c.cover {
             Some(cover) => fx::hide_behind(&mut sh, cover, c.layer, c.opacity),
@@ -262,7 +262,14 @@ pub fn inner_shadow(shape: &Outline, w: u32, h: u32, xf: Affine, scale: f64, sys
     let pad = if reach.is_finite() { reach.ceil().clamp(0.0, 2048.0) as u32 + 2 } else { 2 };
     let at = Affine::translate((f64::from(pad) + dx, f64::from(pad) + dy)) * xf;
     let big = spread_alpha(std::slice::from_ref(shape), -spread, at, w + pad * 2, h + pad * 2)?;
-    inner_from(big, pad, &spread_alpha(std::slice::from_ref(shape), 0.0, xf, w, h)?, scale, system, s)
+    // The system casts it from a frame round the shape, no wider than the shadow needs at the
+    // shape's edge: its blur falls a little short there.
+    let frame = system.then(|| {
+        let shift = Affine::translate((f64::from(pad), f64::from(pad))) * xf;
+        let round = (s.radius.abs() * scale).ceil() + spread.abs() * scale + dx.abs().max(dy.abs());
+        figcraft_geom::transform_rect_bbox(shift, Shape::bounding_box(&shape.0)).inflate(round, round)
+    });
+    inner_from(big, pad, &spread_alpha(std::slice::from_ref(shape), 0.0, xf, w, h)?, scale, system, s, frame)
 }
 
 /// An inner shadow for a layer that isn't one outline (a group): cast inwards from everything
@@ -280,13 +287,17 @@ pub fn inner_shadow_of(cover: &Pixmap, scale: f64, system: bool, s: &Shadow) -> 
     let mut big = Pixmap::new(cover.width() + pad * 2, cover.height() + pad * 2)?;
     big.draw_pixmap(at + whole_px(dx), at + whole_px(dy), cover.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
     fx::morph(&mut big, -whole_px(spread));
-    inner_from(big, pad, cover, scale, system, s)
+    inner_from(big, pad, cover, scale, system, s, None)
 }
 
 /// The inner shadow `s` from `big`: what casts it (the shape at the shadow's offset, less its
-/// spread), `pad` pixels larger each way than the layer, whose pixels `cover` the shape.
-fn inner_from(mut big: Pixmap, pad: u32, cover: &Pixmap, scale: f64, system: bool, s: &Shadow) -> Option<Pixmap> {
+/// spread), `pad` pixels larger each way than the layer, whose pixels `cover` the shape. Nothing
+/// outside `frame` casts it.
+fn inner_from(mut big: Pixmap, pad: u32, cover: &Pixmap, scale: f64, system: bool, s: &Shadow, frame: Option<Rect>) -> Option<Pixmap> {
     fx::invert_alpha(&mut big);
+    if let Some(f) = frame {
+        fx::keep_within(&mut big, f);
+    }
     fx::blur_shadow(&mut big, s.radius * scale, system);
     let mut out = Pixmap::new(cover.width(), cover.height())?;
     let pad = i32::try_from(pad).ok()?;
@@ -299,7 +310,7 @@ fn inner_from(mut big: Pixmap, pad: u32, cover: &Pixmap, scale: f64, system: boo
         None,
     );
     fx::mask_by(&mut out, cover, false);
-    fx::tint(&mut out, color4(s.color));
+    fx::tint(&mut out, color4(s.color), system);
     Some(out)
 }
 
@@ -480,10 +491,14 @@ pub fn outline_drop_shadow(
         span(((f64::from(y0) - reach - ay) / k).floor() - 1.0, ((f64::from(y0) + f64::from(h) + reach - ay) / k).ceil() + 1.0, MAX_SIDE + BLUR_ROOM)?;
     let small = Affine::new([c[0] / k, c[1] / k, c[2] / k, c[3] / k, (c[4] - ax) / k - f64::from(i0), (c[5] - ay) / k - f64::from(j0)]);
     let mut low = spread_alpha(outlines, spread, small, lw, lh)?;
-    // One drawn smaller is past the small ones, however few of the small pixels it spans.
-    fx::blur_shadow(&mut low, (s.radius * scale).min(2.0 * fx::MAX_SIGMA) / k, system && smaller == 1);
+    let radius = (s.radius * scale).min(2.0 * fx::MAX_SIGMA);
+    if system && smaller > 1 {
+        fx::part_box_blur(&mut low, fx::shadow_box(radius) / k);
+    } else {
+        fx::blur_shadow(&mut low, radius / k, system);
+    }
     let mut out = Pixmap::new(w, h)?;
-    let tints = fx::tints(color4(s.color));
+    let tints = fx::tints(color4(s.color), system);
     if smaller > 1 {
         // Device pixel centre → small pixel centres.
         let at = |v: i32, a: f64, first: i32| (f64::from(v) + 0.5 - a) / k - 0.5 - f64::from(first);

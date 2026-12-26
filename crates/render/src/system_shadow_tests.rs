@@ -15,7 +15,9 @@ fn across_edge(system: bool, radius: f64, inner: bool, fill: f32) -> [f64; 6] {
     if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
         *system_drawing = system;
     }
-    let id = d.create(page, NodeKind::Rectangle, "Box", 10.0, 10.0, 30.0, 30.0).unwrap();
+    // Wide enough that the shadow of one side ends before the other.
+    let side = 30.0_f64.max(radius * 5.0);
+    let id = d.create(page, NodeKind::Rectangle, "Box", 10.0, 10.0, side, side).unwrap();
     let n = d.get_mut(id).unwrap();
     n.fills = vec![Paint::solid(Color::WHITE)];
     n.fills[0].opacity = fill;
@@ -24,28 +26,36 @@ fn across_edge(system: bool, radius: f64, inner: bool, fill: f32) -> [f64; 6] {
     let kind = if inner { EffectKind::InnerShadow(s) } else { EffectKind::DropShadow(s) };
     n.effects = vec![Effect { kind, visible: true }];
     let opts = Options { background: Some(Color::WHITE), ..Default::default() };
-    let pix = render_view(&d, page, &View { origin: (0.0, 0.0), scale: 1.0, width: 60, height: 50 }, &opts).unwrap();
-    let edge = if inner { 20 } else { 50 };
-    std::array::from_fn(|i| 1.0 - f64::from(pix.pixel(edge - 3 + i as u32, 25).unwrap().red()) / 255.0)
+    let pix = render_view(&d, page, &View { origin: (0.0, 0.0), scale: 1.0, width: side as u32 + 30, height: side as u32 + 20 }, &opts).unwrap();
+    let edge = if inner { 20 } else { side as u32 + 20 };
+    std::array::from_fn(|i| 1.0 - f64::from(pix.pixel(edge - 3 + i as u32, 10 + side as u32 / 2).unwrap().red()) / 255.0)
 }
 
-/// A step blurred by a Gaussian of variance `var`: its mean over each of the six pixels round it.
-fn step(var: f64) -> [f64; 6] {
-    let density = |x: f64| (-x * x / (2.0 * var)).exp() / (2.0 * std::f64::consts::PI * var).sqrt();
-    let below = |x: f64| (0..4000).map(|i| x - (f64::from(i) + 0.5) * 0.005).map(density).sum::<f64>() * 0.005;
-    std::array::from_fn(|i| 1.0 - below(i as f64 - 2.5))
+/// A step averaged three times over a box `width` pixels wide, whose end pixels count in part: the
+/// six pixels round it.
+fn step(width: f64) -> [f64; 6] {
+    let side = (width - 1.0) / 2.0;
+    let (whole, part) = (side.floor() as i64, side.fract());
+    let mut line: Vec<f64> = (0..400).map(|i| if i < 200 { 1.0 } else { 0.0 }).collect();
+    for _ in 0..3 {
+        let at = |i: i64| line[i.clamp(0, 399) as usize];
+        line =
+            (0..400).map(|i| ((-whole..=whole).map(|k| at(i + k)).sum::<f64>() + part * (at(i - whole - 1) + at(i + whole + 1))) / width).collect();
+    }
+    std::array::from_fn(|i| line[197 + i])
 }
 
+/// The system averages a shadow three times each way over one box. The radii, and the width of the
+/// box measured on black shadows Core Graphics draws at each.
 #[test]
-fn small_shadows_are_as_soft_as_the_systems() {
-    // Radii, and the deviation of the system's blur at each.
-    for (radius, sigma) in [(1.0, 0.83), (2.0, 1.04), (4.0, 1.47)] {
-        let want = step(sigma * sigma);
+fn shadows_are_as_soft_as_the_systems() {
+    for (radius, width) in [(1.0, 1.4), (2.0, 1.6), (4.0, 3.05), (10.0, 9.87), (30.0, 26.62)] {
+        let want = step(width);
         // An opaque box's shadow is drawn from its outline, a translucent one's from its pixels.
-        for (inner, fill) in [(true, 1.0), (false, 1.0), (false, 0.999)] {
-            let got = across_edge(true, radius, inner, fill);
+        for fill in [1.0, 0.999] {
+            let got = across_edge(true, radius, false, fill);
             let off = got.iter().zip(want).map(|(g, w)| (g - w).abs()).fold(0.0, f64::max);
-            assert!(off < 0.02, "radius {radius}, inner {inner}, fill {fill}: {got:.2?}, want {want:.2?}");
+            assert!(off < 0.02, "radius {radius}, fill {fill}: {got:.2?}, want {want:.2?}");
         }
     }
     // Without a radius the edge is sharp, and on another page a radius of 1 is hardly soft.
@@ -54,19 +64,25 @@ fn small_shadows_are_as_soft_as_the_systems() {
     assert!(other[1] > 0.99, "{other:?}");
 }
 
-/// Past the small radii both pages draw the same shadow.
+/// An inner shadow is cast by a frame round the shape no wider than its radius, so at the shape's
+/// edge a soft one is a little fainter than one cast from everything outside.
 #[test]
-fn larger_shadows_are_the_same_on_every_page() {
-    // From 16 on, one cast from an outline is drawn at half its size.
-    for radius in [12.0, 16.0, 40.0] {
-        for (inner, fill) in [(true, 1.0), (false, 1.0), (false, 0.999)] {
-            assert_eq!(
-                across_edge(true, radius, inner, fill),
-                across_edge(false, radius, inner, fill),
-                "radius {radius}, inner {inner}, fill {fill}"
-            );
+fn an_inner_shadow_is_cast_from_a_narrow_frame() {
+    let at_edge = |system| {
+        let mut d = Document::new("inner");
+        let page = d.first_page().unwrap();
+        if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+            *system_drawing = system;
         }
-    }
+        let id = d.create(page, NodeKind::Rectangle, "Box", 0.0, 0.0, 200.0, 200.0).unwrap();
+        let s = Shadow { color: Color::BLACK, offset: (0.0, 0.0), radius: 30.0, spread: 0.0, ..Shadow::default() };
+        d.get_mut(id).unwrap().effects = vec![Effect { kind: EffectKind::InnerShadow(s), visible: true }];
+        d.get_mut(id).unwrap().fills = vec![Paint::solid(Color::WHITE)];
+        let pix = render_view(&d, page, &View { origin: (0.0, 0.0), scale: 1.0, width: 200, height: 200 }, &Options::default()).unwrap();
+        255 - pix.pixel(0, 100).unwrap().red()
+    };
+    let (system, other) = (at_edge(true), at_edge(false));
+    assert!(system < other && other - system < 12, "{system} and {other}");
 }
 
 /// A shadow softer than its radius shows further out than one that isn't: a shape just past the

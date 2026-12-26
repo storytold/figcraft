@@ -195,64 +195,138 @@ pub fn blur(p: &mut Pixmap, sigma: f64) {
     transpose(&a, p.data_mut().as_chunks_mut::<4>().0, h, w);
 }
 
-/// How wide the system's own graphics blur a small shadow: its radius in pixels, and the Gaussian
-/// deviation of what they draw. Measured on edges they shade; from the last radius on it is half
-/// the radius.
-const SMALL_SHADOWS: [(f64, f64); 7] = [(0.0, 0.75), (1.0, 0.83), (2.0, 1.04), (4.0, 1.47), (6.0, 2.31), (8.0, 3.28), (10.0, 5.0)];
-
-/// How many pixels further than one and a half times its radius ([`figcraft_doc::Shadow::reach`])
-/// a shadow blurred by [`SMALL_SHADOWS`] can show.
-pub(crate) const SMALL_SHADOW_TAIL: f64 = 3.0;
-
-/// Whether the system's own graphics blur a shadow of `radius` pixels by [`SMALL_SHADOWS`].
-pub(crate) fn small_shadow(radius: f64) -> bool {
-    SMALL_SHADOWS.last().is_some_and(|(end, _)| radius < *end)
-}
-
-/// Blur a shadow of `radius` pixels: [`blur`] at half the radius, or as the `system`'s own graphics
-/// blur one (see [`SMALL_SHADOWS`]).
-pub fn blur_shadow(p: &mut Pixmap, radius: f64, system: bool) {
-    let small = SMALL_SHADOWS.windows(2).find_map(|w| match *w {
-        [(from, low), (to, high)] if system && radius > 0.0 && (from..to).contains(&radius) => {
-            Some(low + (high - low) * (radius - from) / (to - from))
+/// Clear the pixels of `p` whose middles are outside `area`.
+pub(crate) fn keep_within(p: &mut Pixmap, area: figcraft_geom::Rect) {
+    let w = p.width() as usize;
+    let inside = |at: usize, lo: f64, hi: f64| (lo..hi).contains(&(at as f64 + 0.5));
+    for (y, row) in p.data_mut().as_chunks_mut::<4>().0.chunks_mut(w.max(1)).enumerate() {
+        if inside(y, area.y0, area.y1) {
+            row.iter_mut().enumerate().filter(|(x, _)| !inside(*x, area.x0, area.x1)).for_each(|(_, px)| *px = [0; 4]);
+        } else {
+            row.fill([0; 4]);
         }
-        _ => None,
-    });
-    match small {
-        Some(sigma) => small_gaussian(p, sigma),
-        None => blur(p, radius / 2.0),
     }
 }
 
-/// A true Gaussian blur of the whole pixmap: for a `sigma` of a pixel or two, where the box passes
-/// of [`blur`] are too coarse.
-fn small_gaussian(p: &mut Pixmap, sigma: f64) {
-    let reach = (sigma * 3.0).ceil() as usize;
-    let weights: Vec<f32> = (0..=2 * reach).map(|i| (-0.5 * ((i as f64 - reach as f64) / sigma).powi(2)).exp() as f32).collect();
-    let sum: f32 = weights.iter().sum();
+/// How the system's own graphics blur a shadow: its radius in pixels, and the width of the box they
+/// average it over three times each way, a pixel at either end counting in part. Measured on the
+/// edges of black shadows; between two radii, and past the last, the width goes on in a line.
+const SHADOW_BOXES: [(f64, f64); 17] = [
+    (0.0, 1.3),
+    (1.0, 1.4),
+    (2.0, 1.6),
+    (3.0, 2.05),
+    (4.0, 3.05),
+    (5.0, 3.55),
+    (6.0, 4.5),
+    (7.0, 5.45),
+    (8.0, 6.55),
+    (9.0, 7.8),
+    (9.5, 8.52),
+    (10.0, 9.87),
+    (16.0, 14.97),
+    (30.0, 26.62),
+    (60.0, 51.52),
+    (80.0, 69.7),
+    (100.0, 86.4),
+];
+
+/// The radius (pixels) from which a shadow the system blurs shows no further than one and a half
+/// times its radius ([`figcraft_doc::Shadow::reach`]); a smaller one can by [`SMALL_SHADOW_TAIL`].
+const SMALL_SHADOW: f64 = 10.0;
+
+/// How many pixels further than one and a half times its radius a small shadow can show.
+pub(crate) const SMALL_SHADOW_TAIL: f64 = 3.0;
+
+/// Whether a shadow of `radius` pixels the system's own graphics blur shows past one and a half
+/// times its radius.
+pub(crate) fn small_shadow(radius: f64) -> bool {
+    radius < SMALL_SHADOW
+}
+
+/// The width of the boxes the system blurs a shadow of `radius` pixels by ([`SHADOW_BOXES`]).
+pub(crate) fn shadow_box(radius: f64) -> f64 {
+    let on = |[(from, low), (to, high)]: [(f64, f64); 2]| low + (high - low) * (radius - from) / (to - from);
+    let steps = SHADOW_BOXES.array_windows::<2>();
+    steps.clone().find(|w| radius < w[1].0).or(steps.last()).map_or(1.0, |w| on(*w))
+}
+
+/// Blur a shadow of `radius` pixels: [`blur`] at half the radius, or as the `system`'s own graphics
+/// blur one (see [`SHADOW_BOXES`]).
+pub fn blur_shadow(p: &mut Pixmap, radius: f64, system: bool) {
+    if system && radius.is_finite() && radius > 0.0 {
+        part_box_blur(p, shadow_box(radius.min(2.0 * MAX_SIGMA)));
+    } else {
+        blur(p, radius / 2.0);
+    }
+}
+
+/// Three box passes along the rows, then three down the columns, by a box `width` pixels wide whose
+/// end pixels count in part: exact between the passes, unlike [`blur`]'s.
+pub(crate) fn part_box_blur(p: &mut Pixmap, width: f64) {
+    if !(width.is_finite() && width > 1.0) {
+        return;
+    }
     let (w, h) = (p.width() as usize, p.height() as usize);
-    // Transparent all round, as `blur` has it.
-    let rows = |src: &[[u8; 4]], dst: &mut [[u8; 4]], w: usize| {
-        let mut wide = vec![[0.0_f32; 4]; w + 2 * reach];
-        for (src, dst) in src.chunks_exact(w).zip(dst.chunks_exact_mut(w)) {
-            for (to, from) in wide.iter_mut().skip(reach).zip(src) {
-                *to = from.map(f32::from);
+    // Whole pixels to either side of the middle one, and how much the next one counts.
+    let side = (width - 1.0) / 2.0;
+    let (whole, part) = (side.floor().min(w.max(h) as f64) as usize, side.fract() as f32);
+    let n = p.data().len() / 4;
+    let mut a = vec![[0u8; 4]; n];
+    let mut b = vec![[0u8; 4]; n];
+    part_box_rows(p.data().as_chunks::<4>().0, &mut a, w, whole, part);
+    transpose(&a, &mut b, w, h);
+    part_box_rows(&b, &mut a, h, whole, part);
+    transpose(&a, p.data_mut().as_chunks_mut::<4>().0, h, w);
+}
+
+/// Each `w`-pixel row of `src` through three passes of [`part_box_blur`]'s box into `dst`.
+fn part_box_rows(src: &[[u8; 4]], dst: &mut [[u8; 4]], w: usize, whole: usize, part: f32) {
+    if w == 0 {
+        return;
+    }
+    row_jobs(src, dst, w, |s, d| {
+        // Room for what the passes push past the ends and take back in.
+        let room = 3 * (whole + 1);
+        let mut from = vec![[0.0_f32; 4]; w + 2 * room];
+        let mut to = from.clone();
+        for (s, d) in s.chunks(w).zip(d.chunks_mut(w)) {
+            if s.iter().all(|p| *p == [0; 4]) {
+                d.fill([0; 4]);
+                continue;
             }
-            for (under, out) in wide.windows(weights.len()).zip(dst) {
-                let mut at = [0.0_f32; 4];
-                for (px, k) in under.iter().zip(&weights) {
-                    at.iter_mut().zip(px).for_each(|(a, v)| *a += v * k);
-                }
-                *out = at.map(|v| (v / sum).round().clamp(0.0, 255.0) as u8);
+            from.fill([0.0; 4]);
+            from.iter_mut().skip(room).zip(s).for_each(|(o, p)| *o = p.map(f32::from));
+            for _ in 0..3 {
+                part_box(&from, &mut to, whole, part);
+                std::mem::swap(&mut from, &mut to);
+            }
+            for (o, p) in d.iter_mut().zip(from.iter().skip(room)) {
+                *o = p.map(|v| v.round().clamp(0.0, 255.0) as u8);
             }
         }
-    };
-    let mut a = vec![[0u8; 4]; w * h];
-    let mut b = vec![[0u8; 4]; w * h];
-    rows(p.data().as_chunks::<4>().0, &mut a, w);
-    transpose(&a, &mut b, w, h);
-    rows(&b, &mut a, h);
-    transpose(&a, p.data_mut().as_chunks_mut::<4>().0, h, w);
+    });
+}
+
+/// `src` averaged over `whole` pixels to either side and `part` of the next ones into `dst`.
+fn part_box(src: &[[f32; 4]], dst: &mut [[f32; 4]], whole: usize, part: f32) {
+    let width = 2.0 * (whole as f32 + part) + 1.0;
+    let at = |i: Option<usize>| i.and_then(|i| src.get(i)).copied().unwrap_or([0.0; 4]);
+    // The sum of the whole pixels: of whole bytes at first, and exact enough at 32 bits after.
+    let mut sum = [0.0_f64; 4];
+    let add = |sum: &mut [f64; 4], p: [f32; 4], by: f64| sum.iter_mut().zip(p).for_each(|(s, v)| *s += f64::from(v) * by);
+    for i in 0..=whole {
+        add(&mut sum, at(Some(i)), 1.0);
+    }
+    for (x, d) in dst.iter_mut().enumerate() {
+        let (before, after) = (at(x.checked_sub(whole + 1)), at(Some(x + whole + 1)));
+        for (i, o) in d.iter_mut().enumerate() {
+            let ends = (before.get(i).copied().unwrap_or(0.0) + after.get(i).copied().unwrap_or(0.0)) * part;
+            *o = (sum.get(i).copied().unwrap_or(0.0) as f32 + ends) / width;
+        }
+        add(&mut sum, after, 1.0);
+        add(&mut sum, at(x.checked_sub(whole)), -1.0);
+    }
 }
 
 /// For each `x`, the largest (`grow`) or smallest value of `src` over `x - r ..= x + r` (clipped
@@ -339,24 +413,25 @@ pub fn morph(p: &mut Pixmap, r: i32) {
     }
 }
 
-/// Replace every pixel with `color` (non-premultiplied RGBA 0..1) at the pixel's alpha × color alpha.
-pub fn tint(p: &mut Pixmap, color: [f32; 4]) {
-    let [r, g, b, a] = color;
+/// Replace every pixel with `color` (non-premultiplied RGBA 0..1) at the pixel's alpha × color alpha
+/// (`system`: rounded as the system's graphics do, see [`tints`]).
+pub fn tint(p: &mut Pixmap, color: [f32; 4], system: bool) {
+    let tints = tints(color, system);
     for px in p.data_mut().as_chunks_mut::<4>().0 {
-        let alpha = f32::from(px.get(3).copied().unwrap_or(0)) / 255.0 * a;
-        let q = |c: f32| (c * alpha * 255.0).round().clamp(0.0, 255.0) as u8;
-        px.copy_from_slice(&[q(r), q(g), q(b), (alpha * 255.0).round().clamp(0.0, 255.0) as u8]);
+        *px = tints.get(usize::from(px[3])).copied().unwrap_or_default();
     }
 }
 
-/// What [`tint`] makes of each alpha: the premultiplied pixel of `color` at that coverage.
-pub fn tints(color: [f32; 4]) -> [[u8; 4]; 256] {
+/// What [`tint`] makes of each alpha: the premultiplied pixel of `color` at that coverage. The
+/// `system`'s graphics round a half down, so the faint end of a shadow stops a little sooner.
+pub fn tints(color: [f32; 4], system: bool) -> [[u8; 4]; 256] {
     let [r, g, b, a] = color;
+    let round = |v: f32| if system { (v - 0.5 - 1e-3).ceil() } else { v.round() };
     let mut out = [[0u8; 4]; 256];
     for (i, px) in out.iter_mut().enumerate() {
         let alpha = i as f32 / 255.0 * a;
-        let q = |c: f32| (c * alpha * 255.0).round().clamp(0.0, 255.0) as u8;
-        *px = [q(r), q(g), q(b), (alpha * 255.0).round().clamp(0.0, 255.0) as u8];
+        let q = |c: f32| round(c * alpha * 255.0).clamp(0.0, 255.0) as u8;
+        *px = [q(r), q(g), q(b), q(1.0)];
     }
     out
 }
