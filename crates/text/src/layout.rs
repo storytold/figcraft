@@ -92,6 +92,13 @@ pub struct Line {
     /// The line ends in the middle of a word, where neither a space nor a hyphen (nor the word
     /// boundaries of text written without spaces) lets a line break: the word is wider than its box.
     pub splits_word: bool,
+    /// How much lower than its baseline a line of a system text ([`TextData::system_text`]) would
+    /// stand by its font's exact ascent and descent, which it takes in whole pixels. 0 for other text.
+    pub exact_lean: f64,
+    /// The same with its capitals in the middle of its height.
+    pub caps_lean: f64,
+    /// Whether the line has a height set in pixels.
+    pub fixed: bool,
 }
 
 /// A decoration line (underline/strikethrough) to paint with the style's fills.
@@ -223,6 +230,17 @@ pub struct TextLayout {
 /// Ratio of the "Auto" line height to the font size (font ascent+descent+gap, per face).
 fn natural_ratio(face: &Face) -> f64 {
     ((face.ascent + face.descent + face.line_gap.max(0.0)) / face.upem).max(0.5)
+}
+
+/// The ascent less the descent `face` has at `size` px, exactly. `None` where `text` isn't the
+/// system's, which takes them as they are.
+fn exact_rise(text: &TextData, face: Option<&Arc<Face>>, size: f64) -> Option<f64> {
+    face.filter(|_| text.system_text).map(|f| (f.ascent - f.descent) * size / f.upem)
+}
+
+/// The height of `face`'s capitals at `size` px, exactly. `None` where `text` isn't the system's.
+fn exact_caps(text: &TextData, face: Option<&Arc<Face>>, size: f64) -> Option<f64> {
+    face.filter(|_| text.system_text).map(|f| f.cap_height * size / f.upem)
 }
 
 /// A line's ascent, descent, height and cap height, the largest of the styles on the line (or of
@@ -1534,6 +1552,8 @@ fn finish_layout(out: &mut TextLayout, finish: LayoutFinish<'_>) {
             TextAlignH::Center => (align_width - line.width) / 2.0,
             TextAlignH::Right => align_width - line.width,
         };
+        // The system starts a line wider than its box at the box's side.
+        let dx = if text.system_text { dx.max(0.0) } else { dx };
         if dx != 0.0 {
             let (gs, ge) = (line.glyph_start, line.glyph_end);
             for g in out.glyphs.get_mut(gs..ge).unwrap_or(&mut []) {
@@ -1769,7 +1789,10 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
         let of_font = |st: usize| matches!(styles.get(st).unwrap_or(&default_style).line_height, LineHeight::Percent(_));
         // An empty last line has the style at the break before it, as its other metrics do.
         let line_style = items.get(*s).or_else(|| items.get(s.saturating_sub(1))).map_or(0, |it| it.style);
-        let baseline = if text.system_text && shared_px.is_none() && of_font(line_style) { y + lh - desc } else { y + lh / 2.0 + lean };
+        let on_descent = text.system_text && shared_px.is_none() && of_font(line_style);
+        let face = faces.get(line_style).and_then(Option::as_ref).or(default_face.as_ref());
+        let size = sanitize_size(styles.get(line_style).unwrap_or(&default_style).font_size);
+        let baseline = if on_descent { y + lh - desc } else { y + lh / 2.0 + lean };
         // Trailing spaces (and soft hyphens that draw nothing) don't count for width/alignment.
         let mut vis_end = *e;
         while vis_end > *s && items.get(vis_end - 1).is_some_and(|it| it.is_space() || it.is_hidden() || is_line_break(it.ch)) {
@@ -1930,6 +1953,9 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
             para_end: *para_end,
             break_after: line_break_after(&items, *e),
             rtl: rtl_line,
+            exact_lean: exact_rise(text, face, size).map_or(0.0, |rise| y + (lh + rise) / 2.0 - baseline),
+            caps_lean: exact_caps(text, face, size).map_or(0.0, |caps| y + (lh + caps) / 2.0 - baseline),
+            fixed: shared_px.is_some(),
             splits_word: !para_end
                 && e.checked_sub(1).and_then(|k| items.get(k)).zip(items.get(*e)).is_some_and(|(a, b)| policy.splits(&chars, a, b)),
         });

@@ -360,3 +360,53 @@ fn system_text_stands_on_its_fonts_whole_descent() {
     let baseline = layout(&t, None, None).lines[0].baseline;
     assert!((baseline - (40.0 - up - down) / 2.0 - up).abs() < 1e-9, "{baseline}");
 }
+
+/// Text centred in a box of another height than its lines has its capitals in the middle of it, the
+/// first baseline on the nearest whole pixel.
+#[test]
+fn system_text_in_a_taller_box_centres_its_capitals() {
+    let Some(f) = face() else { return };
+    let mut moved = 0;
+    for size in 9..40 {
+        for height in [60.0, 61.0, 80.5] {
+            let size = f64::from(size);
+            let mut t = text("Key", &f, size);
+            t.system_text = true;
+            (t.auto_resize, t.align_v) = (figcraft_doc::TextAutoResize::None, figcraft_doc::TextAlignV::Middle);
+            let n = figcraft_doc::Node::new(figcraft_doc::NodeId(1), figcraft_doc::NodeKind::Text(t.into()), "t", 100.0, height);
+            let (l, dy) = crate::layout_node(&n).unwrap();
+            let caps = f.cap_height * size / f.upem;
+            let baseline = dy + l.lines[0].baseline;
+            assert!((baseline - ((height + caps) / 2.0 + 0.5).floor()).abs() < 1e-9, "{size} px in {height}: {baseline}");
+            moved += usize::from(((height - l.height) / 2.0 - dy).abs() > 0.5);
+        }
+    }
+    assert!(moved > 0, "some lines stand elsewhere than by their ascent and descent");
+}
+
+/// Its first line is on a whole pixel of its box also where the line has a height given in pixels.
+#[test]
+fn system_text_of_a_set_line_height_stands_on_a_whole_pixel() {
+    let Some(f) = face() else { return };
+    for size in [11.0, 14.0, 17.0] {
+        let mut t = text("Key", &f, size);
+        (t.style.line_height, t.system_text) = (LineHeight::Pixels(21.0), true);
+        t.auto_resize = figcraft_doc::TextAutoResize::WidthAndHeight;
+        let n = figcraft_doc::Node::new(figcraft_doc::NodeId(1), figcraft_doc::NodeKind::Text(t.into()), "t", 100.0, 21.0);
+        let (l, dy) = crate::layout_node(&n).unwrap();
+        let baseline = dy + l.lines[0].baseline;
+        assert!((baseline - baseline.round()).abs() < 1e-9, "{size} px: {baseline}");
+    }
+}
+
+/// A line wider than its box starts at the box's side, however it is aligned.
+#[test]
+fn system_text_wider_than_its_box_starts_at_its_side() {
+    let Some(f) = face() else { return };
+    for align in [figcraft_doc::TextAlignH::Center, figcraft_doc::TextAlignH::Right] {
+        let mut t = text("Unbreakable", &f, 20.0);
+        (t.align_h, t.system_text) = (align, true);
+        let l = layout(&t, Some(10.0), None);
+        assert_eq!(l.lines[0].x, 0.0, "{align:?}");
+    }
+}
