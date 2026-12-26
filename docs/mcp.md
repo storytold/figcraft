@@ -225,8 +225,9 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   in a write root. If only the agent's request is restricted, the user can choose
   **File ▸ Save** in that tab. When the window itself was launched with automation
   roots, manual saves must also stay inside its write roots. Use **Save As** to
-  choose a permitted destination. This changes which file the tab edits. Reloading or reverting requires
-  read access, and **Revert to saved** discards unsaved changes.
+  choose a `.figcraft` file in a permitted folder. The tab then edits that file.
+  Choosing `.fig` exports a copy and leaves the tab’s path and unsaved changes intact.
+  Reloading or reverting requires read access, and **Revert to saved** discards unsaved changes.
 - **How paths are resolved:** a relative path is made absolute against the working directory of
   the process that runs the command (the attached app's, not the server's, when attached; a
   refusal says what the path was taken as), then its links are followed: the real path is what is compared and what is opened. For
