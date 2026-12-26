@@ -162,15 +162,16 @@ pub(crate) fn system(src: &Pixmap, m: Transform, area: IntRect, clip: Rect) -> O
     weighted(src, &cols, &rows)
 }
 
-/// `src` averaged two by two pixels; an odd last row or column is left out.
+/// `src` averaged two by two pixels; an odd last row or column is averaged alone.
 fn halved(src: &Pixmap) -> Option<Pixmap> {
     let row = src.width() as usize * 4;
-    let mut out = Pixmap::new(src.width() / 2, src.height() / 2)?;
+    let mut out = Pixmap::new(src.width().div_ceil(2), src.height().div_ceil(2))?;
     let line = out.width() as usize * 4;
-    for (two, line) in src.data().chunks_exact(row * 2).zip(out.data_mut().chunks_exact_mut(line)) {
+    for (two, line) in src.data().chunks(row * 2).zip(out.data_mut().chunks_exact_mut(line)) {
         let (above, below) = two.split_at(row);
-        for ((a, b), o) in above.chunks_exact(8).zip(below.chunks_exact(8)).zip(line.chunks_exact_mut(4)) {
-            let pair = |p: &[u8], c: usize| p.get(c).zip(p.get(c + 4)).map_or(0, |(l, r)| u16::from(*l) + u16::from(*r));
+        let below = if below.is_empty() { above } else { below };
+        for ((a, b), o) in above.chunks(8).zip(below.chunks(8)).zip(line.chunks_exact_mut(4)) {
+            let pair = |p: &[u8], c: usize| p.get(c).map_or(0, |l| u16::from(*l) + u16::from(*p.get(c + 4).unwrap_or(l)));
             for (c, o) in o.iter_mut().enumerate() {
                 *o = u8::try_from((pair(a, c) + pair(b, c) + 2) / 4).unwrap_or(u8::MAX);
             }

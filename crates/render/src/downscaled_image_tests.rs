@@ -232,17 +232,24 @@ fn a_fitted_image_scaled_as_the_system_does_is_opaque_to_its_edges() {
     assert_eq!(pix.pixels().iter().map(|p| p.alpha()).collect::<Vec<u8>>(), [0, 128, 255, 255, 128, 0]);
 }
 
-/// Halving an image, the system leaves out an odd last column; a smaller copy averaged first would
-/// have some of it.
+/// Halving an image, an odd last row or column is a pixel of its own: shown at half its size, it is
+/// not mixed with the one before it, and takes its share of the edge.
 #[test]
 fn an_image_of_odd_size_is_halved_from_its_own_pixels() {
-    let mut img = Pixmap::new(9, 9).unwrap();
-    for (i, c) in img.data_mut().chunks_exact_mut(4).enumerate() {
-        let v = if i % 9 == 8 { 255 } else { 0 };
-        c.copy_from_slice(&[v, v, v, 255]);
-    }
+    let nine = |lit: fn(usize) -> bool| {
+        let mut img = Pixmap::new(9, 9).unwrap();
+        for (i, c) in img.data_mut().chunks_exact_mut(4).enumerate() {
+            let v = if lit(i) { 255 } else { 0 };
+            c.copy_from_slice(&[v, v, v, 255]);
+        }
+        img
+    };
+    let (column, row) = (nine(|i| i % 9 == 8), nine(|i| i / 9 == 8));
     for mode in [ImageScaleMode::Fill, ImageScaleMode::Fit] {
-        let pix = system_export("nine", &img, mode, 0.5);
-        assert!(pix.pixels().iter().all(|p| p.red() == 0) && pix.pixel(3, 3).unwrap().alpha() == 255, "{mode:?}: {:?}", &pix.pixels()[..6]);
+        // Five pixels over four and a half: the fourth is 3/8 of the way to the last (a quarter of it).
+        let pix = system_export("column", &column, mode, 0.5);
+        assert_eq!((0..4).map(|x| pix.pixel(x, 1).unwrap().red()).collect::<Vec<u8>>(), [0, 0, 0, 64], "{mode:?}");
+        let pix = system_export("row", &row, mode, 0.5);
+        assert_eq!((0..4).map(|y| pix.pixel(1, y).unwrap().red()).collect::<Vec<u8>>(), [0, 0, 0, 64], "{mode:?}");
     }
 }
