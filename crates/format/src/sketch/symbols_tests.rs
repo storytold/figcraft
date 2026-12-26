@@ -450,6 +450,9 @@ fn swap_to_a_missing_symbol_keeps_the_original() {
 /// change of its size. A nested instance is scaled by both.
 #[test]
 fn a_scaled_instance_scales_what_it_holds() {
+    let mut star = json!({"_class": "star", "radius": 0.5});
+    super::scale::lengths(&mut star, 0.5, true);
+    assert_eq!(star["radius"], json!(0.5), "a share, not a length");
     let shadow = json!({"_class": "shadow", "isEnabled": true, "blurRadius": 8, "offsetX": 0, "offsetY": 4, "spread": 2,
         "color": color(0.0, 0.0, 0.0, 0.5), "contextSettings": {"_class": "graphicsContextSettings", "blendMode": 0, "opacity": 1}});
     let border = json!({"_class": "border", "isEnabled": true, "fillType": 0, "color": color(0.0, 0.0, 0.0, 1.0), "position": 1, "thickness": 2});

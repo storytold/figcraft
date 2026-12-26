@@ -63,9 +63,11 @@ fn walk(v: &mut Value, k: f64, deep: bool, depth: usize) {
     match v {
         Value::Array(a) => a.iter_mut().for_each(|v| walk(v, k, deep, depth + 1)),
         Value::Object(o) => {
+            // A star's `radius` is its inner one as a share of the outer.
+            let star = o.get("_class").and_then(Value::as_str) == Some("star");
             for (key, v) in o.iter_mut() {
                 let key = key.as_str();
-                if SKIPPED.contains(&key) || (key == "layers" && !deep) {
+                if SKIPPED.contains(&key) || (key == "layers" && !deep) || (key == "radius" && star) {
                     continue;
                 }
                 match v {
